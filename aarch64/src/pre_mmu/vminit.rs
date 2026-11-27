@@ -60,7 +60,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
         };
     root_page_table.entries[511] = Entry::table(root_page_table_pa);
 
-    let mut vmtrait_impl = IdentityVmTrait::default();
+    let vmtrait_impl = IdentityVmTrait::default();
 
     for (name, range, flags, page_size) in custom_map.iter() {
         putstr(name);
@@ -72,7 +72,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
 
         match root_page_table.map_phys_range(
             &mut physpage_allocator,
-            &mut vmtrait_impl,
+            &vmtrait_impl,
             *range,
             VaMapping::Offset(KZERO),
             *flags,
@@ -266,6 +266,13 @@ fn putpagetableerror(err: PageTableError) {
             putu64h(phys_range.end.0);
             putstr(" size: ");
             putu64h(page_size.size() as u64);
+        }
+        PageTableError::TableNotActive(root_page_table_type) => {
+            putstr("table not active. type: ");
+            putstr(match root_page_table_type {
+                RootPageTableType::User => "user",
+                RootPageTableType::Kernel => "kernel",
+            });
         }
     }
 }

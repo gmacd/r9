@@ -89,11 +89,11 @@ pub fn allocate_virtpage(
     let range = PhysRange::with_pa_len(page_pa, PAGE_SIZE_4K);
 
     let mut physpage_allocator = PhysPageAllocator {};
-    let mut vmtrait_impl = VmTraitImpl {};
+    let vmtrait_impl = VmTraitImpl {};
 
     match page_table.map_phys_range(
         &mut physpage_allocator,
-        &mut vmtrait_impl,
+        &vmtrait_impl,
         range,
         va,
         entry,

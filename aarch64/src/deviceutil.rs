@@ -13,11 +13,11 @@ pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Res
     let page_physrange = physrange.round(page_size.size());
 
     let mut physpage_allocator = PhysPageAllocator {};
-    let mut vmtrait_impl = VmTraitImpl {};
+    let vmtrait_impl = VmTraitImpl {};
 
     match vm::kernel_pagetable().map_phys_range(
         &mut physpage_allocator,
-        &mut vmtrait_impl,
+        &vmtrait_impl,
         page_physrange,
         vm::next_free_device_page4k(),
         vm::Entry::rw_device(),
@@ -42,11 +42,11 @@ pub fn alloc_device_page(page_size: vm::PageSize) -> Result<(VirtRange, PhysRang
     let page_physrange = PhysRange::with_pa_len(page_pa, page_size.size());
 
     let mut physpage_allocator = PhysPageAllocator {};
-    let mut vmtrait_impl = VmTraitImpl {};
+    let vmtrait_impl = VmTraitImpl {};
 
     match vm::kernel_pagetable().map_phys_range(
         &mut physpage_allocator,
-        &mut vmtrait_impl,
+        &vmtrait_impl,
         page_physrange,
         vm::next_free_device_page4k(),
         vm::Entry::rw_device(),
