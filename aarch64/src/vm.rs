@@ -182,6 +182,11 @@ impl Entry {
             .with_valid(true)
     }
 
+    /// Entry pointing to next level table at pa
+    pub fn table(pa: PhysAddr) -> Self {
+        Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true)
+    }
+
     pub const fn with_phys_addr(self, pa: PhysAddr) -> Self {
         Entry(self.0).with_addr(pa.addr() >> 12)
     }
@@ -351,7 +356,7 @@ impl Table {
 
         // Create a new page table and write the entry into the parent table
         let page_pa = page_allocator.alloc_physpage()?;
-        entry = Entry::rw_kernel_data().with_phys_addr(page_pa).with_page_or_table(true);
+        entry = Entry::table(page_pa);
         vmtrait_impl.write_entry(&mut self.entries[index], entry);
 
         // Clear out the new page and return it as the next table
@@ -526,9 +531,7 @@ pub unsafe fn init_user_page_tables() {
 /// address, but all we have is the virtual address
 unsafe fn init_empty_root_page_table(root_page_table: &mut RootPageTable) {
     unsafe {
-        let entry = Entry::rw_kernel_data()
-            .with_phys_addr(from_ptr_to_physaddr_offset_from_kzero(root_page_table))
-            .with_page_or_table(true);
+        let entry = Entry::table(from_ptr_to_physaddr_offset_from_kzero(root_page_table));
         write_volatile(&mut root_page_table.entries[511], entry);
     }
 }
@@ -661,7 +664,7 @@ impl VmTrait for VmTraitImpl {
 
     fn generate_temp_recursive_address(&self, table: &Table) -> Entry {
         let pa = from_ptr_to_physaddr_offset_from_kzero(table);
-        Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true)
+        Entry::table(pa)
     }
 
     fn resolve_entry_mut<T>(
@@ -698,9 +701,7 @@ impl VmTrait for IdentityVmTrait {
     }
 
     fn generate_temp_recursive_address(&self, table: &Table) -> Entry {
-        Entry::rw_kernel_data()
-            .with_phys_addr(PhysAddr(table as *const _ as u64))
-            .with_page_or_table(true)
+        Entry::table(PhysAddr(table as *const _ as u64))
     }
 
     fn resolve_entry_mut<T>(
