@@ -58,11 +58,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             putstr("error:vminit:init_vm: failed to alloc root_kernelpt4\n");
             panic!();
         };
-    root_page_table.entries[511] = Entry::empty()
-        .with_phys_addr(root_page_table_pa)
-        .with_accessed(true)
-        .with_valid(true)
-        .with_page_or_table(true);
+    root_page_table.entries[511] = Entry::table(root_page_table_pa);
 
     let mut vmtrait_impl = IdentityVmTrait::default();
 
