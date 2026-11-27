@@ -307,6 +307,7 @@ pub enum PageTableError {
     PhysRangeIsZero,
     PhysRangeIsNotOnPageBoundary(PhysRange, PageSize),
     MappingRecursiveIndex(usize),
+    TableNotActive(RootPageTableType),
 }
 
 impl From<PageAllocError> for PageTableError {
@@ -333,7 +334,7 @@ impl Table {
     fn next_mut<A: PageAllocator, B: VmTrait>(
         &mut self,
         page_allocator: &mut A,
-        vmtrait_impl: &mut B,
+        vmtrait_impl: &B,
         pgtype: RootPageTableType,
         level: Level,
         va: usize,
@@ -397,32 +398,28 @@ impl RootPageTable {
     }
 
     /// Ensure there's a mapping from va to entry, creating any intermediate
-    /// page tables that don't already exist.  If a mapping already exists,
-    /// return AlreadyMapped error.
-    /// root_page_table should be a direct va - not a recursive va.
+    /// page tables that don't already exist.
+    /// - self must be the active pgtype root, or TableNotActive will be returned.
+    /// - If a mapping already exists, return AlreadyMapped error.
+    /// - root_page_table should be a direct va - not a recursive va.
     fn map_to<A: PageAllocator, B: VmTrait>(
         &mut self,
         page_allocator: &mut A,
-        vmtrait_impl: &mut B,
+        vmtrait_impl: &B,
         entry: Entry,
         va: usize,
         page_size: PageSize,
         pgtype: RootPageTableType,
     ) -> Result<(), PageTableError> {
+        if !vmtrait_impl.is_table_active(self, pgtype) {
+            return Err(PageTableError::TableNotActive(pgtype));
+        }
+
         // The last root entry is the recursive entry.  Walking through it would
         // lead back to the root table, so nothing can be mapped there.
         if va_index(va, Level::Level0) == 511 {
             return Err(PageTableError::MappingRecursiveIndex(va));
         }
-
-        // We change the last entry of the root page table to the address of
-        // self for the duration of this method.  This allows us to work with
-        // this hierarchy of pagetables even if it's not the current translation
-        // table.  We *must* return it to its original state on exit.
-        // TODO Only do this if self != kernel_root()
-        let temp_recursive_entry = vmtrait_impl.generate_temp_recursive_address(self);
-        let old_recursive_entry =
-            vmtrait_impl.replace_recursive_entry(pgtype, temp_recursive_entry);
 
         let dest_entry = match page_size {
             PageSize::Page4K => self
@@ -437,22 +434,18 @@ impl RootPageTable {
             PageSize::Page1G => self
                 .next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level0, va)
                 .and_then(|t1| t1.entry_mut(Level::Level1, va)),
-        };
+        }?;
 
-        let result = dest_entry.and_then(|e| {
-            if e.valid() {
-                return Err(PageTableError::AlreadyMapped(va, *e));
-            }
-            // Entries at level 3 (where the page size is 4K) should have the page flag set.
-            // Larger page sizes set this to false.
-            let entry = entry.with_page_or_table(page_size == PageSize::Page4K);
-            vmtrait_impl.write_entry(e, entry);
-            Ok(())
-        });
+        if dest_entry.valid() {
+            return Err(PageTableError::AlreadyMapped(va, *dest_entry));
+        }
 
-        // Always put back the recursive entry
-        vmtrait_impl.write_recursive_entry(pgtype, old_recursive_entry);
-        result
+        // Entries at level 3 (where the page size is 4K) should have the page flag set.
+        // Larger page sizes set this to false.
+        let entry = entry.with_page_or_table(page_size == PageSize::Page4K);
+        vmtrait_impl.write_entry(dest_entry, entry);
+
+        Ok(())
     }
 
     /// Map the physical range using the requested page size.
@@ -464,7 +457,7 @@ impl RootPageTable {
     pub fn map_phys_range<A: PageAllocator, B: VmTrait>(
         &mut self,
         page_allocator: &mut A,
-        vmtrait_impl: &mut B,
+        vmtrait_impl: &B,
         range: PhysRange,
         va_mapping: VaMapping,
         entry: Entry,
@@ -613,12 +606,6 @@ impl PageAllocator for PhysPageAllocator {
 pub trait VmTrait {
     fn write_entry(&self, dest_entry: &mut Entry, entry: Entry);
 
-    fn replace_recursive_entry(&mut self, pgtype: RootPageTableType, entry: Entry) -> Entry;
-
-    fn write_recursive_entry(&mut self, pgtype: RootPageTableType, entry: Entry);
-
-    fn generate_temp_recursive_address(&self, table: &Table) -> Entry;
-
     /// Resolve the next table or page from an entry.  In the kernel, this uses recursive
     /// page table addressing.  In pre-mmu or test code, it uses the physical address directly
     /// from the entry (which would be a valid virtual address in these environments).
@@ -629,6 +616,8 @@ pub trait VmTrait {
         va: usize,
         level: Level,
     ) -> *mut T;
+
+    fn is_table_active(&self, table: &Table, pgtype: RootPageTableType) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -648,25 +637,6 @@ impl VmTrait for VmTraitImpl {
         };
     }
 
-    fn replace_recursive_entry(&mut self, pgtype: RootPageTableType, entry: Entry) -> Entry {
-        let page_table = root_page_table(pgtype);
-        let old_recursive_entry = page_table.entries[511];
-        self.write_recursive_entry(pgtype, entry);
-        old_recursive_entry
-    }
-
-    fn write_recursive_entry(&mut self, pgtype: RootPageTableType, entry: Entry) {
-        let page_table = root_page_table(pgtype);
-        unsafe { write_volatile(&mut page_table.entries[511], entry) };
-        // TODO Need to invalidate the single cache entry (+ optionally the recursive entry)
-        invalidate_all_tlb_entries();
-    }
-
-    fn generate_temp_recursive_address(&self, table: &Table) -> Entry {
-        let pa = from_ptr_to_physaddr_offset_from_kzero(table);
-        Entry::table(pa)
-    }
-
     fn resolve_entry_mut<T>(
         &self,
         _entry: Entry,
@@ -676,32 +646,25 @@ impl VmTrait for VmTraitImpl {
     ) -> *mut T {
         recursive_table_addr(pgtype, va, level) as *mut T
     }
+
+    fn is_table_active(&self, table: &Table, pgtype: RootPageTableType) -> bool {
+        let ttbr = match pgtype {
+            RootPageTableType::User => ttbr0_el1(),
+            RootPageTableType::Kernel => ttbr1_el1(),
+        };
+        let table_pa = from_ptr_to_physaddr_offset_from_kzero(table);
+        table_pa == ttbr
+    }
 }
 
 /// VmTrait implementation for use in pre-MMU VM and in tests
 #[derive(Default)]
-pub struct IdentityVmTrait {
-    recursive_entry: Entry,
-}
+pub struct IdentityVmTrait;
 
 impl VmTrait for IdentityVmTrait {
     fn write_entry(&self, dest_entry: &mut Entry, entry: Entry) {
         debug_assert!(!dest_entry.valid());
         *dest_entry = entry;
-    }
-
-    fn replace_recursive_entry(&mut self, _pgtype: RootPageTableType, entry: Entry) -> Entry {
-        let old_entry = self.recursive_entry;
-        self.recursive_entry = entry;
-        old_entry
-    }
-
-    fn write_recursive_entry(&mut self, _pgtype: RootPageTableType, entry: Entry) {
-        self.recursive_entry = entry;
-    }
-
-    fn generate_temp_recursive_address(&self, table: &Table) -> Entry {
-        Entry::table(PhysAddr(table as *const _ as u64))
     }
 
     fn resolve_entry_mut<T>(
@@ -713,6 +676,10 @@ impl VmTrait for IdentityVmTrait {
     ) -> *mut T {
         // Address is actually a valid virtual address
         entry.phys_addr().addr() as *mut T
+    }
+
+    fn is_table_active(&self, _: &Table, _: RootPageTableType) -> bool {
+        true // Every table is accessible by its physical address
     }
 }
 
@@ -815,12 +782,12 @@ mod tests {
         let mut table = RootPageTable::empty();
         let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
         let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
-        let mut test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait::default();
 
         let mapped_virtrange = table
             .map_phys_range(
                 &mut test_page_allocator,
-                &mut test_vmtrait_impl,
+                &test_vmtrait_impl,
                 PhysRange::with_end(4096, 8 * 4096),
                 VaMapping::Offset(KZERO),
                 Entry::rw_kernel_data(),
@@ -833,33 +800,33 @@ mod tests {
     }
 
     #[test]
-    fn map_to_restores_recursive_entry_when_allocation_fails() {
+    fn map_to_fails_cleanly_when_out_of_pages() {
         let mut table = RootPageTable::empty();
         let mut test_page_allocator = TestPageAllocator::new(&mut []);
-        let mut test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait::default();
 
         let result = table.map_to(
             &mut test_page_allocator,
-            &mut test_vmtrait_impl,
+            &test_vmtrait_impl,
             Entry::rw_kernel_data(),
             KZERO,
             PageSize::Page4K,
             RootPageTableType::Kernel,
         );
 
-        assert!(result.is_err());
-        assert_eq!(test_vmtrait_impl.recursive_entry, Entry::empty());
+        assert_eq!(result, Err(PageTableError::AllocationFailed(PageAllocError::OutOfSpace)));
+        assert!(table.entries.iter().all(|e| *e == Entry::empty()));
     }
 
     #[test]
     fn map_to_rejects_recursive_index() {
         let mut table = RootPageTable::empty();
         let mut test_page_allocator = TestPageAllocator::new(&mut []);
-        let mut test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait::default();
 
         let result = table.map_to(
             &mut test_page_allocator,
-            &mut test_vmtrait_impl,
+            &test_vmtrait_impl,
             Entry::rw_kernel_data(),
             0xffff_ff80_0000_0000,
             PageSize::Page4K,
@@ -875,12 +842,12 @@ mod tests {
         let mut table = RootPageTable::empty();
         let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
         let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
-        let mut test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait::default();
 
         let mapped_virtrange = table
             .map_phys_range(
                 &mut test_page_allocator,
-                &mut test_vmtrait_impl,
+                &test_vmtrait_impl,
                 PhysRange::with_end(4096, 8 * 4096),
                 VaMapping::Offset(KZERO),
                 Entry::rw_kernel_data(),
@@ -893,7 +860,7 @@ mod tests {
 
         let result = table.map_phys_range(
             &mut test_page_allocator,
-            &mut test_vmtrait_impl,
+            &test_vmtrait_impl,
             PhysRange::with_end(4096, 8 * 4096),
             VaMapping::Offset(KZERO),
             Entry::rw_kernel_data(),
