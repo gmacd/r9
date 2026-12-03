@@ -1,3 +1,4 @@
+use core::arch::asm;
 use core::fmt;
 
 use crate::reg::esr_el1::EsrEl1;
@@ -6,11 +7,14 @@ use port::println;
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("trap.S"));
 
+/// IRQ mask bit in DAIF.
+const DAIF_I: u64 = 1 << 7;
+
 pub fn init() {
     #[cfg(not(test))]
     unsafe {
         // Set up a vector table for any exception that is taken to EL1, then enable IRQ
-        core::arch::asm!(
+        asm!(
             "adr {tmp}, exception_vectors",
             "msr vbar_el1, {tmp}",
             "msr DAIFClr, #2",
@@ -119,4 +123,45 @@ fn trap(frame: &mut TrapFrame) {
     loop {
         core::hint::spin_loop();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IntrStatus {
+    Disabled,
+    Enabled,
+}
+
+/// Returns true if IRQs are enabled.
+pub fn islo() -> bool {
+    let daif: u64;
+    unsafe {
+        asm!("mrs {daif}, daif", daif = out(reg) daif, options(nomem, nostack, preserves_flags))
+    };
+    daif & DAIF_I == 0
+}
+
+/// Enable IRQs, returning the previous status.
+pub fn spllo() -> IntrStatus {
+    let prev = intrstatus();
+    unsafe { asm!("msr DAIFClr, #2", options(nomem, nostack, preserves_flags)) };
+    prev
+}
+
+/// Disable IRQs, returning the previous status.
+pub fn splhi() -> IntrStatus {
+    let prev = intrstatus();
+    unsafe { asm!("msr DAIFSet, #2", options(nomem, nostack, preserves_flags)) };
+    prev
+}
+
+/// Set the IRQ status to `x`, returning the previous status.
+pub fn splx(x: IntrStatus) -> IntrStatus {
+    match x {
+        IntrStatus::Disabled => splhi(),
+        IntrStatus::Enabled => spllo(),
+    }
+}
+
+fn intrstatus() -> IntrStatus {
+    if islo() { IntrStatus::Enabled } else { IntrStatus::Disabled }
 }

@@ -93,6 +93,16 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             }
         };
     }
+
+    if let Err(err) =
+        root_page_table.make_temp_mapping_tables(&mut physpage_allocator, &vmtrait_impl)
+    {
+        putstr("error:vminit:init_vm: make_temp_mapping_tables: ");
+        putpagetableerror(err);
+        putstr("\n");
+        panic!();
+    }
+
     // puttable(&root_page_table);
     // let page_table1: &Table =
     //     unsafe { &*(root_page_table.entries[256].phys_addr().addr() as *const Table) };
@@ -255,8 +265,8 @@ fn putpagetableerror(err: PageTableError) {
             putu64h(entry.0);
         }
         PageTableError::PhysRangeIsZero => putstr("range is empty"),
-        PageTableError::MappingRecursiveIndex(va) => {
-            putstr("va uses the recursive index: ");
+        PageTableError::MappingReservedIndex(va) => {
+            putstr("va uses a reserved index: ");
             putu64h(va as u64);
         }
         PageTableError::PhysRangeIsNotOnPageBoundary(phys_range, page_size) => {
