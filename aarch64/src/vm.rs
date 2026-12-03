@@ -7,6 +7,7 @@ use crate::{
     kmem::{from_ptr_to_physaddr_offset_from_kzero, physaddr_as_ptr_mut_offset_from_kzero},
     pagealloc,
     param::KZERO,
+    trap::{splhi, splx},
 };
 use bitstruct::bitstruct;
 use core::{arch::asm, fmt, ptr, sync::atomic::Ordering};
@@ -19,6 +20,11 @@ use port::{
 
 //static mut KERNEL_PAGETABLE: RootPageTable = RootPageTable::empty();
 static mut USER_PAGETABLE: RootPageTable = RootPageTable::empty();
+
+/// Kernel virtual address at which a physical page is temporarily mapped so
+/// that it can be cleared.  The page tables for this address are created
+/// before the MMU is enabled, so mapping a page here never allocates.
+const TMP_PAGE_VA: usize = 0xffff_ff00_0000_1000;
 
 pub fn kernel_pagetable() -> &'static mut RootPageTable {
     root_page_table(RootPageTableType::Kernel)
@@ -305,7 +311,7 @@ pub enum PageTableError {
     EntryIsNotTable(usize, Entry),
     PhysRangeIsZero,
     PhysRangeIsNotOnPageBoundary(PhysRange, PageSize),
-    MappingRecursiveIndex(usize),
+    MappingReservedIndex(usize),
     TableNotActive(RootPageTableType),
 }
 
@@ -342,30 +348,27 @@ impl Table {
         let index = va_index(va, level);
         let mut entry = self.entries[index];
 
-        if entry.valid() && !entry.is_table(level) {
-            return Err(PageTableError::EntryIsNotTable(va, entry));
-        }
-
         if entry.valid() {
+            if !entry.is_table(level) {
+                return Err(PageTableError::EntryIsNotTable(va, entry));
+            }
+
             // Return the address of the next table
             let next_level = level.next().unwrap();
             return Ok(unsafe {
-                &mut *vmtrait_impl.resolve_entry_mut::<Table>(entry, pgtype, va, next_level)
+                &mut *vmtrait_impl.resolve_entry_mut(entry, pgtype, va, next_level)
             });
         }
 
-        // Create a new page table and write the entry into the parent table
+        // Create a new page table, clearing it before it becomes visible to
+        // table walkers via the entry in the parent table.
         let page_pa = page_allocator.alloc_physpage()?;
+        vmtrait_impl.clear_unmapped_page(page_pa);
         entry = Entry::table(page_pa);
         vmtrait_impl.write_entry(&mut self.entries[index], entry);
 
-        // Clear out the new page and return it as the next table
         let next_level = level.next().unwrap();
-        let page = vmtrait_impl.resolve_entry_mut::<PhysPage4K>(entry, pgtype, va, next_level);
-        Ok(unsafe {
-            (*page).clear();
-            &mut *(page as *mut Table)
-        })
+        Ok(unsafe { &mut *vmtrait_impl.resolve_entry_mut(entry, pgtype, va, next_level) })
     }
 }
 
@@ -414,10 +417,13 @@ impl RootPageTable {
             return Err(PageTableError::TableNotActive(pgtype));
         }
 
-        // The last root entry is the recursive entry.  Walking through it would
+        // The last root entry (511) is the recursive entry.  Walking through it would
         // lead back to the root table, so nothing can be mapped there.
-        if va_index(va, Level::Level0) == 511 {
-            return Err(PageTableError::MappingRecursiveIndex(va));
+        // In the kernel table, entry 510 is used for temp mappings, so that's not for
+        // general use.
+        let l0idx = va_index(va, Level::Level0);
+        if l0idx == 511 || (l0idx == 510 && pgtype == RootPageTableType::Kernel) {
+            return Err(PageTableError::MappingReservedIndex(va));
         }
 
         let dest_entry = match page_size {
@@ -445,6 +451,20 @@ impl RootPageTable {
         vmtrait_impl.write_entry(dest_entry, entry);
 
         Ok(())
+    }
+
+    /// Create page tables needed to safely map pages temporarily
+    pub fn make_temp_mapping_tables<A: PageAllocator, B: VmTrait>(
+        &mut self,
+        page_allocator: &mut A,
+        vmtrait_impl: &B,
+    ) -> Result<(), PageTableError> {
+        let va = TMP_PAGE_VA;
+        let pgtype = RootPageTableType::Kernel;
+        self.next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level0, va)
+            .and_then(|t1| t1.next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level1, va))
+            .and_then(|t2| t2.next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level2, va))
+            .map(|_| ())
     }
 
     /// Map the physical range using the requested page size.
@@ -605,16 +625,19 @@ impl PageAllocator for PhysPageAllocator {
 pub trait VmTrait {
     fn write_entry(&self, dest_entry: &mut Entry, entry: Entry);
 
-    /// Resolve the next table or page from an entry.  In the kernel, this uses recursive
+    /// Clear a physical page that isn't mapped anywhere yet.
+    fn clear_unmapped_page(&self, pa: PhysAddr);
+
+    /// Resolve the next table from an entry.  In the kernel, this uses recursive
     /// page table addressing.  In pre-mmu or test code, it uses the physical address directly
     /// from the entry (which would be a valid virtual address in these environments).
-    fn resolve_entry_mut<T>(
+    fn resolve_entry_mut(
         &self,
         entry: Entry,
         pgtype: RootPageTableType,
         va: usize,
         level: Level,
-    ) -> *mut T;
+    ) -> *mut Table;
 
     fn is_table_active(&self, table: &Table, pgtype: RootPageTableType) -> bool;
 }
@@ -636,14 +659,41 @@ impl VmTrait for VmTraitImpl {
         };
     }
 
-    fn resolve_entry_mut<T>(
+    /// Map the page at TMP_PAGE_VA for long enough to clear it.  Interrupts
+    /// are masked so that nothing else on this CPU can use TMP_PAGE_VA.
+    fn clear_unmapped_page(&self, pa: PhysAddr) {
+        let va = TMP_PAGE_VA;
+        let table =
+            recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;
+        // At level 3, entry will refer to a page.
+        let entry = Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true);
+
+        let status = splhi();
+        unsafe {
+            let tmp_entry = &mut (*table).entries[va_index(va, Level::Level3)];
+            self.write_entry(tmp_entry, entry);
+            (*(va as *mut PhysPage4K)).clear();
+            write_volatile(tmp_entry, Entry::empty());
+            asm!(
+                "dsb nshst",
+                "tlbi vale1, {page}",
+                "dsb nsh",
+                "isb",
+                page = in(reg) (va >> 12) & 0xfff_ffff_ffff,
+                options(nostack, preserves_flags)
+            );
+        }
+        splx(status);
+    }
+
+    fn resolve_entry_mut(
         &self,
         _entry: Entry,
         pgtype: RootPageTableType,
         va: usize,
         level: Level,
-    ) -> *mut T {
-        recursive_table_addr(pgtype, va, level) as *mut T
+    ) -> *mut Table {
+        recursive_table_addr(pgtype, va, level) as *mut Table
     }
 
     fn is_table_active(&self, table: &Table, pgtype: RootPageTableType) -> bool {
@@ -666,15 +716,20 @@ impl VmTrait for IdentityVmTrait {
         *dest_entry = entry;
     }
 
-    fn resolve_entry_mut<T>(
+    fn clear_unmapped_page(&self, pa: PhysAddr) {
+        // Address is actually a valid virtual address
+        unsafe { (*(pa.addr() as *mut PhysPage4K)).clear() };
+    }
+
+    fn resolve_entry_mut(
         &self,
         entry: Entry,
         _pgtype: RootPageTableType,
         _va: usize,
         _level: Level,
-    ) -> *mut T {
+    ) -> *mut Table {
         // Address is actually a valid virtual address
-        entry.phys_addr().addr() as *mut T
+        entry.phys_addr().addr() as *mut Table
     }
 
     fn is_table_active(&self, _: &Table, _: RootPageTableType) -> bool {
@@ -818,11 +873,25 @@ mod tests {
     }
 
     #[test]
-    fn map_to_rejects_recursive_index() {
+    fn map_to_rejects_reserved_indices() {
         let mut table = RootPageTable::empty();
         let mut test_page_allocator = TestPageAllocator::new(&mut []);
         let test_vmtrait_impl = IdentityVmTrait;
 
+        // Map the temp mapping index
+        let result = table.map_to(
+            &mut test_page_allocator,
+            &test_vmtrait_impl,
+            Entry::rw_kernel_data(),
+            TMP_PAGE_VA,
+            PageSize::Page4K,
+            RootPageTableType::Kernel,
+        );
+
+        assert_eq!(result, Err(PageTableError::MappingReservedIndex(TMP_PAGE_VA)));
+        assert!(table.entries.iter().all(|e| *e == Entry::empty()));
+
+        // Map the recursive index
         let result = table.map_to(
             &mut test_page_allocator,
             &test_vmtrait_impl,
@@ -832,7 +901,7 @@ mod tests {
             RootPageTableType::Kernel,
         );
 
-        assert_eq!(result, Err(PageTableError::MappingRecursiveIndex(0xffff_ff80_0000_0000)));
+        assert_eq!(result, Err(PageTableError::MappingReservedIndex(0xffff_ff80_0000_0000)));
         assert!(table.entries.iter().all(|e| *e == Entry::empty()));
     }
 
