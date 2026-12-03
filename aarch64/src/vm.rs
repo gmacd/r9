@@ -9,7 +9,6 @@ use crate::{
     param::KZERO,
 };
 use bitstruct::bitstruct;
-use core::intrinsics::volatile_set_memory;
 use core::{arch::asm, fmt, ptr, sync::atomic::Ordering};
 use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
 use num_enum::{FromPrimitive, IntoPrimitive};
@@ -52,7 +51,7 @@ pub struct PhysPage4K([u8; PAGE_SIZE_4K]);
 
 impl PhysPage4K {
     pub fn clear(&mut self) {
-        unsafe { volatile_set_memory(&mut self.0, 0u8, 1) };
+        self.0.fill(0);
     }
 }
 
