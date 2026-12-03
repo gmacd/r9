@@ -781,7 +781,7 @@ mod tests {
         let mut table = RootPageTable::empty();
         let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
         let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
-        let test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait;
 
         let mapped_virtrange = table
             .map_phys_range(
@@ -802,7 +802,7 @@ mod tests {
     fn map_to_fails_cleanly_when_out_of_pages() {
         let mut table = RootPageTable::empty();
         let mut test_page_allocator = TestPageAllocator::new(&mut []);
-        let test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait;
 
         let result = table.map_to(
             &mut test_page_allocator,
@@ -821,7 +821,7 @@ mod tests {
     fn map_to_rejects_recursive_index() {
         let mut table = RootPageTable::empty();
         let mut test_page_allocator = TestPageAllocator::new(&mut []);
-        let test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait;
 
         let result = table.map_to(
             &mut test_page_allocator,
@@ -841,7 +841,7 @@ mod tests {
         let mut table = RootPageTable::empty();
         let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
         let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
-        let test_vmtrait_impl = IdentityVmTrait::default();
+        let test_vmtrait_impl = IdentityVmTrait;
 
         let mapped_virtrange = table
             .map_phys_range(
