@@ -55,7 +55,6 @@ pub fn init_page_allocator(
     let node = LockNode::new();
     let mut lock = PAGE_ALLOC.lock(&node);
     let page_alloc = &mut *lock;
-
     page_alloc.free_unused_ranges(available_mem, used_ranges)
 }
 
@@ -64,17 +63,7 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     let node = LockNode::new();
     let mut lock = PAGE_ALLOC.lock(&node);
     let page_alloc = &mut *lock;
-
-    match page_alloc.allocate() {
-        Ok(page_pa) => {
-            //println!("pagealloc:allocate_physpage pa:{:?}", page_pa);
-            Ok(page_pa)
-        }
-        Err(err) => {
-            println!("error:pagealloc:allocate_physpage:failed to allocate: {:?}", err);
-            Err(err)
-        }
-    }
+    page_alloc.allocate()
 }
 
 /// Try to allocate a physical page and map it into virtual memory at va.

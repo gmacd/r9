@@ -60,7 +60,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
         };
     root_page_table.entries[511] = Entry::table(root_page_table_pa);
 
-    let vmtrait_impl = IdentityVmTrait::default();
+    let vmtrait_impl = IdentityVmTrait;
 
     for (name, range, flags, page_size) in custom_map.iter() {
         putstr(name);
