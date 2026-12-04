@@ -88,16 +88,16 @@ el2:	// Now in EL2, so prepare jump to EL1
 	ldr	x0, =(SPSR_EL2_M_EL1H|SPSR_EL2_F|SPSR_EL2_I|SPSR_EL2_A|SPSR_EL2_D)
 	msr	spsr_el2, x0
 
-	// Enable FPU in EL1, EL0
-	ldr	x0, =CPACR_EL1_FPEN
-	msr	cpacr_el1, x0
-
 	// Return to EL1
 	adr	x0, el1
 	msr	elr_el2, x0
 	eret
 
 el1:	// In EL1
+
+	// Enable FPU in EL1, EL0 (kernel is soft-float, but user processes will use FP)
+	ldr	x0, =CPACR_EL1_FPEN
+	msr	cpacr_el1, x0
 
 	// Set up the initial stack using the physical address
 	ldr	x0, =stack
