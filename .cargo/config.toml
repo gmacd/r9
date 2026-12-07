@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --package xtask --"
+
+# Avoid the future-incompatibility warnings for sse and neon intrinsics in core
+[future-incompat-report]
+frequency = "never"
