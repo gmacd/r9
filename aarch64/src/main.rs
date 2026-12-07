@@ -40,6 +40,7 @@ use crate::kmem::{
     boottext_physrange, bss_physrange, data_physrange, earlyvm_pages_physrange, rodata_physrange,
     rwdata_physrange, text_physrange, total_kernel_physrange,
 };
+use crate::swtch::Context;
 use crate::vm::PageSize;
 
 #[cfg(not(test))]
@@ -234,17 +235,17 @@ fn test_sysexit() {
 
     // Initialise a Context struct on the process stack, at the end of the proc_stack_buffer.
     let ps_addr = &proc_stack as *const _ as u64;
-    let proc_stack_initial_ctx = ps_addr + (4096 - size_of::<swtch::Context>()) as u64;
-    let proc_context_ptr: *mut swtch::Context = proc_stack_initial_ctx as *mut swtch::Context;
+    let proc_stack_initial_ctx = ps_addr + (4096 - size_of::<Context>()) as u64;
+    let proc_context_ptr: *mut Context = proc_stack_initial_ctx as *mut Context;
 
     // Need to push a context object onto the stack, with x30 populated at the
     // address of proc_textbuf
-    let proc_context_ref: &mut swtch::Context = unsafe { &mut *proc_context_ptr };
+    let proc_context_ref: &mut Context = unsafe { &mut *proc_context_ptr };
     proc_context_ref.set_stack_pointer(&proc_context_ptr as *const _ as u64);
     proc_context_ref.set_return(user_text_va);
 
-    let mut kernel_context: *mut swtch::Context = null_mut();
-    let kernel_context_ptr: *mut *mut swtch::Context = &mut kernel_context;
+    let mut kernel_context: *mut Context = null_mut();
+    let kernel_context_ptr: *mut *mut Context = &mut kernel_context;
 
     //println!("proc ctx: {:#?}", proc_context_ref);
 
