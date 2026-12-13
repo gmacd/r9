@@ -109,7 +109,11 @@ fn print_table_at_level(
     pte_indices: PteIndices,
 ) {
     let indent = 2 + level.depth() * 2;
-    for (i, _) in page_table.entries.iter().enumerate() {
+
+    // clippy: The recursive root table ends at the top of the address space, so a
+    // slice iterator's end pointer would overflow.
+    #[expect(clippy::needless_range_loop)]
+    for i in 0..page_table.entries.len() {
         let pte = page_table.entries[i];
         if !pte.valid() {
             continue;

@@ -1,38 +1,59 @@
 use core::arch::naked_asm;
+use core::cell::SyncUnsafeCell;
 use core::fmt;
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Copy, Clone)]
+// Process state, saved/restored on call to swtch
 #[repr(C)]
-pub struct Context {
-    pub x19: u64,
-    pub x20: u64,
-    pub x21: u64,
-    pub x22: u64,
-    pub x23: u64,
-    pub x24: u64,
-    pub x25: u64,
-    pub x26: u64,
-    pub x27: u64,
-    pub x28: u64,
-    pub x29: u64, // Frame pointer
-    pub x30: u64, // Link register (return address)
-    pub sp: u64,
-    pub spsr: u64,
+pub struct Label {
+    x19: u64,
+    x20: u64,
+    x21: u64,
+    x22: u64,
+    x23: u64,
+    x24: u64,
+    x25: u64,
+    x26: u64,
+    x27: u64,
+    x28: u64,
+    x29: u64, // Frame pointer
+    x30: u64, // Link register (return address)
+    sp: u64,
 }
 
-impl Context {
-    pub fn set_return(&mut self, addr: u64) {
-        self.x30 = addr;
+impl Label {
+    pub const fn empty() -> Label {
+        Label {
+            x19: 0,
+            x20: 0,
+            x21: 0,
+            x22: 0,
+            x23: 0,
+            x24: 0,
+            x25: 0,
+            x26: 0,
+            x27: 0,
+            x28: 0,
+            x29: 0,
+            x30: 0,
+            sp: 0,
+        }
     }
 
-    pub fn set_stack_pointer(&mut self, addr: u64) {
-        self.sp = addr;
+    /// A label that starts `entry` on a new stack when first switched to.
+    pub fn new(stack_top: u64, entry: extern "C" fn() -> !) -> Label {
+        debug_assert!(
+            stack_top.is_multiple_of(16),
+            "stack top {stack_top:#x} isn't 16-byte aligned"
+        );
+        Label { x30: entry as usize as u64, sp: stack_top, ..Label::empty() }
     }
 }
 
-impl fmt::Debug for Context {
+impl fmt::Debug for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Context")
+        f.debug_struct("Label")
             .field("x19", &format_args!("{:#018x}", self.x19))
             .field("x20", &format_args!("{:#018x}", self.x20))
             .field("x21", &format_args!("{:#018x}", self.x21))
@@ -46,49 +67,92 @@ impl fmt::Debug for Context {
             .field("x29", &format_args!("{:#018x}", self.x29))
             .field("x30", &format_args!("{:#018x}", self.x30))
             .field("sp", &format_args!("{:#018x}", self.sp))
-            .field("spsr", &format_args!("{:#018x}", self.spsr))
             .finish()
     }
 }
 
+/// Suspend the running process state into `save` and resume `next` on return.
 #[unsafe(naked)]
-pub(crate) unsafe extern "C" fn swtch(from: *mut *mut Context, to: &Context) {
+pub(crate) unsafe extern "C" fn swtch(save: *mut Label, next: *const Label) {
     naked_asm!(
         r#"
-        // (1) Save callee-saved and other registers onto the caller's stack.
-        // We do this so that when we call swtch again (giving this stack pointer
-        // as the 'to' address),
-        stp x19, x20, [sp, #-16]!
-        stp x21, x22, [sp, #-16]!
-        stp x23, x24, [sp, #-16]!
-        stp x25, x26, [sp, #-16]!
-        stp x27, x28, [sp, #-16]!
-        stp x29, x30, [sp, #-16]!
-        mov x4, sp
-        mrs x5, spsr_el1
-        stp x4, x5, [sp, #-16]!
+        // Save the callee-saved registers and SP into `save`
+        stp x19, x20, [x0, #{x19}]
+        stp x21, x22, [x0, #{x21}]
+        stp x23, x24, [x0, #{x23}]
+        stp x25, x26, [x0, #{x25}]
+        stp x27, x28, [x0, #{x27}]
+        stp x29, x30, [x0, #{x29}]
+        mov x9, sp
+        str x9, [x0, #{sp}]
 
-        // (2) Switch stacks.  Once this section completes we will be in the
-        // context of the process referred to by the 'to' argument.
+        // Load them from `next`
+        ldp x19, x20, [x1, #{x19}]
+        ldp x21, x22, [x1, #{x21}]
+        ldp x23, x24, [x1, #{x23}]
+        ldp x25, x26, [x1, #{x25}]
+        ldp x27, x28, [x1, #{x27}]
+        ldp x29, x30, [x1, #{x29}]
+        ldr x9, [x1, #{sp}]
+        mov sp, x9
 
-        str x4, [x0]  // Store current SP to first argument (old context)
-        mov sp, x1    // Load new SP from second argument (new context)
-
-        // (3) Load the process registers (typically previously saved in (1) during
-        // a previous invocation of this subroutine).
-        ldp x19, x20, [sp], #16
-        ldp x21, x22, [sp], #16
-        ldp x23, x24, [sp], #16
-        ldp x25, x26, [sp], #16
-        ldp x27, x28, [sp], #16
-        ldp x29, x30, [sp], #16
-        ldp x4, x5, [sp], #16       // Discarding the sp - is that ok?
-        msr spsr_el1, x5
-
-        msr elr_el1, x30
-
-        // Return to location in elr_el1
-        eret
-"#,
+        ret
+        "#,
+        x19 = const offset_of!(Label, x19),
+        x21 = const offset_of!(Label, x21),
+        x23 = const offset_of!(Label, x23),
+        x25 = const offset_of!(Label, x25),
+        x27 = const offset_of!(Label, x27),
+        x29 = const offset_of!(Label, x29),
+        sp = const offset_of!(Label, sp),
     );
+}
+
+const SELFTEST_STACK_SIZE: usize = 4 * 4096;
+
+#[repr(C, align(16))]
+struct SelfTestStack([u8; SELFTEST_STACK_SIZE]);
+
+static SELFTEST_STACK: SyncUnsafeCell<SelfTestStack> =
+    SyncUnsafeCell::new(SelfTestStack([0; SELFTEST_STACK_SIZE]));
+static SELFTEST_BOOT: SyncUnsafeCell<Label> = SyncUnsafeCell::new(Label::empty());
+static SELFTEST_THREAD: SyncUnsafeCell<Label> = SyncUnsafeCell::new(Label::empty());
+static SELFTEST_STEP: AtomicUsize = AtomicUsize::new(0);
+
+fn selftest_step(expected: usize) {
+    let step = SELFTEST_STEP.fetch_add(1, Ordering::Relaxed);
+    assert!(step == expected, "swtch self-test: expected step {expected}, was at {step}");
+}
+
+/// Switch to a second stack and back, twice.
+pub(crate) fn selftest() {
+    let stack_top = SELFTEST_STACK.get().wrapping_add(1).addr() as u64;
+
+    unsafe {
+        SELFTEST_THREAD.get().write(Label::new(stack_top, selftest_thread));
+
+        selftest_step(0);
+        swtch(SELFTEST_BOOT.get(), SELFTEST_THREAD.get());
+        selftest_step(2);
+        swtch(SELFTEST_BOOT.get(), SELFTEST_THREAD.get());
+        selftest_step(4);
+    }
+}
+
+extern "C" fn selftest_thread() -> ! {
+    let local = 0u8;
+    let local_addr = (&raw const local).addr();
+    let stack = SELFTEST_STACK.get().addr();
+    assert!(
+        (stack..stack + SELFTEST_STACK_SIZE).contains(&local_addr),
+        "swtch self-test: not on the new stack"
+    );
+
+    unsafe {
+        selftest_step(1);
+        swtch(SELFTEST_THREAD.get(), SELFTEST_BOOT.get());
+        selftest_step(3);
+        swtch(SELFTEST_THREAD.get(), SELFTEST_BOOT.get());
+    }
+    panic!("swtch self-test: resumed a finished thread");
 }
