@@ -28,7 +28,6 @@ mod vmdebug;
 extern crate alloc;
 
 use alloc::boxed::Box;
-use core::ptr::null_mut;
 use param::KZERO;
 use port::fdt::DeviceTree;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
@@ -40,7 +39,6 @@ use crate::kmem::{
     boottext_physrange, bss_physrange, data_physrange, earlyvm_pages_physrange, rodata_physrange,
     rwdata_physrange, text_physrange, total_kernel_physrange,
 };
-use crate::swtch::Context;
 use crate::vm::PageSize;
 
 #[cfg(not(test))]
@@ -173,14 +171,13 @@ pub extern "C" fn main9(dtb_va: usize) {
     // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
     // vmdebug::print_recursive_tables(RootPageTableType::User);
 
-    println!("Set up a user process");
-
     unsafe {
         vm::init_user_page_tables();
         vm::switch(vm::user_pagetable(), RootPageTableType::User);
     }
 
-    test_sysexit();
+    // Temp code to test swtch
+    swtch::selftest();
 
     vmdebug::print_recursive_tables(RootPageTableType::Kernel);
     vmdebug::print_recursive_tables(RootPageTableType::User);
@@ -194,62 +191,3 @@ pub extern "C" fn main9(dtb_va: usize) {
 }
 
 mod runtime;
-
-fn test_sysexit() {
-    let page_table = vm::user_pagetable();
-
-    // Allocate pages for a user process
-    let user_text = {
-        let user_text = pagealloc::allocate_virtpage(
-            page_table,
-            "usertext",
-            Entry::rw_user_text(),
-            VaMapping::Addr(0x1000),
-            RootPageTableType::User,
-        )
-        .expect("couldn't allocate user_text");
-
-        // Machine code and assembly to call syscall exit
-        //   00 00 80 D2    ; mov x0, #0
-        //   21 00 80 D2    ; mov x1, #1
-        //   61 00 00 D4    ; svc #3
-        let proc_text_bytes: [u8; 12] =
-            [0x00, 0x00, 0x80, 0xd2, 0x21, 0x00, 0x80, 0xd2, 0x61, 0x00, 0x00, 0xd4];
-        user_text.0[..proc_text_bytes.len()].copy_from_slice(&proc_text_bytes);
-        user_text
-    };
-    let user_text_va = user_text as *const _ as u64;
-
-    let user_stack = pagealloc::allocate_virtpage(
-        page_table,
-        "userstack",
-        Entry::rw_user_data(),
-        VaMapping::Addr(KZERO - 0x1000),
-        RootPageTableType::User,
-    )
-    .expect("couldn't allocate user_stack");
-
-    // Executing user process!
-    println!("Executing user process");
-    let proc_stack = unsafe { core::slice::from_raw_parts_mut(user_stack, 4096) };
-
-    // Initialise a Context struct on the process stack, at the end of the proc_stack_buffer.
-    let ps_addr = &proc_stack as *const _ as u64;
-    let proc_stack_initial_ctx = ps_addr + (4096 - size_of::<Context>()) as u64;
-    let proc_context_ptr: *mut Context = proc_stack_initial_ctx as *mut Context;
-
-    // Need to push a context object onto the stack, with x30 populated at the
-    // address of proc_textbuf
-    let proc_context_ref: &mut Context = unsafe { &mut *proc_context_ptr };
-    proc_context_ref.set_stack_pointer(&proc_context_ptr as *const _ as u64);
-    proc_context_ref.set_return(user_text_va);
-
-    let mut kernel_context: *mut Context = null_mut();
-    let kernel_context_ptr: *mut *mut Context = &mut kernel_context;
-
-    //println!("proc ctx: {:#?}", proc_context_ref);
-
-    unsafe { swtch::swtch(kernel_context_ptr, &*proc_context_ptr) };
-
-    //println!("x30: {:#016x}", proc_context_ref.x30);
-}
