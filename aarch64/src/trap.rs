@@ -13,11 +13,11 @@ const DAIF_I: u64 = 1 << 7;
 pub fn init() {
     #[cfg(not(test))]
     unsafe {
-        // Set up a vector table for any exception that is taken to EL1, then enable IRQ
+        // Set up a vector table for any exception that is taken to EL1, but don't unmask interrupts
         asm!(
             "adr {tmp}, exception_vectors",
             "msr vbar_el1, {tmp}",
-            "msr DAIFClr, #2",
+            "isb",
             tmp = out(reg) _,
         );
     }

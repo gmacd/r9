@@ -37,6 +37,9 @@ KZERO				= 0xffff800000000000
 .section .boottext, "awx"
 .globl start
 start:
+	// Mask interrupts
+	msr	DAIFSet, #0xf
+
 	// We use some registers throught this assembly code.  They shouldn't be
 	// used by any code in this file.  Once we call main9, they can be
 	// used again.  There's also a couple that are best avoided out of
