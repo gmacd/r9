@@ -1,11 +1,123 @@
 use core::arch::asm;
 use core::fmt;
 
-use crate::reg::esr_el1::EsrEl1;
+use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
 use port::println;
 
 #[cfg(not(test))]
-core::arch::global_asm!(include_str!("trap.S"));
+mod entry {
+    use core::arch::naked_asm;
+    use core::mem::offset_of;
+
+    use super::{TrapFrame, trap_unsafe};
+
+    /// The exception vector table for exceptions taken to EL1: 16 entries of
+    /// 128 bytes (Arm ARM DDI 0487 M.d, D1.4.1.6).  Each entry makes room for
+    /// a `TrapFrame`, saves x0 and x1, and passes its index to `trap_entry`
+    /// in x1.
+    #[unsafe(naked)]
+    #[rustc_align(2048)]
+    pub(super) unsafe extern "C" fn exception_vectors() {
+        naked_asm!(
+            r#"
+        .irp vector, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        .balign 128
+        sub sp, sp, #{frame_size}
+        stp x0, x1, [sp, #{x0}]
+        mov x1, #\vector
+        b {trap_entry}
+        .endr
+        "#,
+            frame_size = const size_of::<TrapFrame>(),
+            x0 = const offset_of!(TrapFrame, x0),
+            trap_entry = sym trap_entry,
+        );
+    }
+
+    /// Save the rest of the `TrapFrame`, call `trap_unsafe`, then restore the
+    /// frame and return from the exception.  On entry SP points to the frame,
+    /// x0 and x1 are saved in it, and x1 holds the vector index.
+    #[unsafe(naked)]
+    unsafe extern "C" fn trap_entry() {
+        naked_asm!(
+            r#"
+        stp x2, x3, [sp, #{x2}]
+        stp x4, x5, [sp, #{x4}]
+        stp x6, x7, [sp, #{x6}]
+        stp x8, x9, [sp, #{x8}]
+        stp x10, x11, [sp, #{x10}]
+        stp x12, x13, [sp, #{x12}]
+        stp x14, x15, [sp, #{x14}]
+        stp x16, x17, [sp, #{x16}]
+        stp x18, x19, [sp, #{x18}]
+        stp x20, x21, [sp, #{x20}]
+        stp x22, x23, [sp, #{x22}]
+        stp x24, x25, [sp, #{x24}]
+        stp x26, x27, [sp, #{x26}]
+        stp x28, x29, [sp, #{x28}]
+
+        // x30, and SP as it was when the exception was taken
+        add x0, sp, #{frame_size}
+        stp x30, x0, [sp, #{x30}]
+
+        mrs x2, elr_el1
+        mrs x3, spsr_el1
+        stp x2, x3, [sp, #{elr_el1}]
+        mrs x2, esr_el1
+        mrs x3, far_el1
+        stp x2, x3, [sp, #{esr_el1}]
+
+        // trap_unsafe(frame, vector)
+        mov x0, sp
+        bl {trap_unsafe}
+
+        ldp x2, x3, [sp, #{elr_el1}]
+        msr elr_el1, x2
+        msr spsr_el1, x3
+
+        ldp x0, x1, [sp, #{x0}]
+        ldp x2, x3, [sp, #{x2}]
+        ldp x4, x5, [sp, #{x4}]
+        ldp x6, x7, [sp, #{x6}]
+        ldp x8, x9, [sp, #{x8}]
+        ldp x10, x11, [sp, #{x10}]
+        ldp x12, x13, [sp, #{x12}]
+        ldp x14, x15, [sp, #{x14}]
+        ldp x16, x17, [sp, #{x16}]
+        ldp x18, x19, [sp, #{x18}]
+        ldp x20, x21, [sp, #{x20}]
+        ldp x22, x23, [sp, #{x22}]
+        ldp x24, x25, [sp, #{x24}]
+        ldp x26, x27, [sp, #{x26}]
+        ldp x28, x29, [sp, #{x28}]
+        ldr x30, [sp, #{x30}]
+        add sp, sp, #{frame_size}
+
+        eret
+        "#,
+            frame_size = const size_of::<TrapFrame>(),
+            x0 = const offset_of!(TrapFrame, x0),
+            x2 = const offset_of!(TrapFrame, x2),
+            x4 = const offset_of!(TrapFrame, x4),
+            x6 = const offset_of!(TrapFrame, x6),
+            x8 = const offset_of!(TrapFrame, x8),
+            x10 = const offset_of!(TrapFrame, x10),
+            x12 = const offset_of!(TrapFrame, x12),
+            x14 = const offset_of!(TrapFrame, x14),
+            x16 = const offset_of!(TrapFrame, x16),
+            x18 = const offset_of!(TrapFrame, x18),
+            x20 = const offset_of!(TrapFrame, x20),
+            x22 = const offset_of!(TrapFrame, x22),
+            x24 = const offset_of!(TrapFrame, x24),
+            x26 = const offset_of!(TrapFrame, x26),
+            x28 = const offset_of!(TrapFrame, x28),
+            x30 = const offset_of!(TrapFrame, x30),
+            elr_el1 = const offset_of!(TrapFrame, elr_el1),
+            esr_el1 = const offset_of!(TrapFrame, esr_el1),
+            trap_unsafe = sym trap_unsafe,
+        );
+    }
+}
 
 /// IRQ mask bit in DAIF.
 const DAIF_I: u64 = 1 << 7;
@@ -15,10 +127,11 @@ pub fn init() {
     unsafe {
         // Set up a vector table for any exception that is taken to EL1, but don't unmask interrupts
         asm!(
-            "adr {tmp}, exception_vectors",
+            "adr {tmp}, {vectors}",
             "msr vbar_el1, {tmp}",
             "isb",
             tmp = out(reg) _,
+            vectors = sym entry::exception_vectors,
         );
     }
 }
@@ -55,18 +168,36 @@ pub struct TrapFrame {
     x26: u64,
     x27: u64,
     x28: u64,
-    frame_pointer: u64, // x29
-    link_register: u64, // x30
+    x29: u64,      // Frame pointer
+    x30: u64,      // Link register
+    sp: u64,       // SP_EL1 when the exception was taken
+    elr_el1: u64,  // Written back on return
+    spsr_el1: u64, // Written back on return
     esr_el1: EsrEl1,
-    elr_el1: u64,
     far_el1: u64,
-    interrupt_type: u64,
+}
+
+impl TrapFrame {
+    /// FAR_EL1 is UNKNOWN except for these exceptions (Arm ARM DDI 0487 M.d,
+    /// D1.4.2.1).
+    fn far_valid(&self) -> bool {
+        matches!(
+            self.esr_el1.exception_class_enum(),
+            Ok(ExceptionClass::InstructionAbortLowerEl
+                | ExceptionClass::InstructionAbortSameEl
+                | ExceptionClass::PcAlignmentFault
+                | ExceptionClass::DataAbortLowerEl
+                | ExceptionClass::DataAbortSameEl
+                | ExceptionClass::WatchpointLowerEl
+                | ExceptionClass::WatchpointSameEl)
+        )
+    }
 }
 
 impl fmt::Debug for TrapFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrapFrame")
-            .field("x0", &format_args!("{:#018x}", self.x0))
+        let mut s = f.debug_struct("TrapFrame");
+        s.field("x0", &format_args!("{:#018x}", self.x0))
             .field("x1", &format_args!("{:#018x}", self.x1))
             .field("x2", &format_args!("{:#018x}", self.x2))
             .field("x3", &format_args!("{:#018x}", self.x3))
@@ -95,34 +226,31 @@ impl fmt::Debug for TrapFrame {
             .field("x26", &format_args!("{:#018x}", self.x26))
             .field("x27", &format_args!("{:#018x}", self.x27))
             .field("x28", &format_args!("{:#018x}", self.x28))
-            .field("x29 (frame_pointer)", &format_args!("{:#018x}", self.frame_pointer))
-            .field("x30 (link_register)", &format_args!("{:#018x}", self.link_register))
-            .field("esr_el1", &format_args!("{:#?}", self.esr_el1))
-            .field("elr_el1", &format_args!("{:#018?}", self.elr_el1))
-            .field("far_el1", &format_args!("{:#018?}", self.far_el1))
-            .field("interrupt_type", &format_args!("{}", self.interrupt_type))
-            .finish()
+            .field("x29", &format_args!("{:#018x}", self.x29))
+            .field("x30", &format_args!("{:#018x}", self.x30))
+            .field("sp", &format_args!("{:#018x}", self.sp))
+            .field("elr_el1", &format_args!("{:#018x}", self.elr_el1))
+            .field("spsr_el1", &format_args!("{:#018x}", self.spsr_el1))
+            .field("esr_el1", &format_args!("{:#?}", self.esr_el1));
+        if self.far_valid() {
+            s.field("far_el1", &format_args!("{:#018x}", self.far_el1));
+        }
+        s.finish()
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn trap_unsafe(frame: *mut TrapFrame) {
-    unsafe { trap(frame.as_mut().unwrap()) }
+pub extern "C" fn trap_unsafe(frame: *mut TrapFrame, vector: u64) {
+    unsafe { trap(frame.as_mut().unwrap(), vector) }
 }
 
-fn trap(frame: &mut TrapFrame) {
-    if frame.esr_el1.ec() == 0x15 {
-        // Syscall
-        let syscallid = frame.esr_el1.iss();
-        println!("Syscall {syscallid}");
-    } else {
-        println!("{:#?}", frame);
-        println!("Unhandled interrupt");
-    }
+fn trap(frame: &mut TrapFrame, vector: u64) {
+    const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
+    const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
+    let vector = vector as usize;
 
-    loop {
-        core::hint::spin_loop();
-    }
+    println!("{:#?}", frame);
+    panic!("Unhandled {} from {}", KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

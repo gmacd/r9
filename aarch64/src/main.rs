@@ -4,6 +4,7 @@
 #![cfg_attr(not(any(test)), no_std)]
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(not(test), feature(alloc_error_handler))]
+#![cfg_attr(not(test), feature(fn_align))]
 #![feature(sync_unsafe_cell)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
@@ -30,7 +31,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use param::KZERO;
 use port::fdt::DeviceTree;
-use port::mem::{PhysAddr, PhysRange, VirtRange};
+use port::mem::{PhysAddr, PhysRange};
 use port::println;
 use reg::midr_el1::MidrEl1;
 use vm::{Entry, RootPageTableType, VaMapping};
@@ -94,19 +95,6 @@ fn print_board_info() {
     println!("  Firmware Rev:\t{fw_revision:#010x}");
 }
 
-fn print_stacks() {
-    unsafe extern "C" {
-        static interruptstackbase: [u64; 0];
-        static interruptstacksz: [u64; 0];
-    }
-
-    let interrupt_stack_base = unsafe { interruptstackbase.as_ptr().addr() };
-    let interrupt_stack_max = interrupt_stack_base + unsafe { interruptstacksz.as_ptr().addr() };
-    let range = VirtRange::new(interrupt_stack_base, interrupt_stack_max);
-    let range_size = range.size();
-    println!("Interrupt stack:\t {range} ({range_size:#x})");
-}
-
 /// dtb_va is the virtual address of the DTB structure.  The physical address is
 /// assumed to be dtb_va-KZERO.
 #[unsafe(no_mangle)]
@@ -136,8 +124,6 @@ pub extern "C" fn main9(dtb_va: usize) {
     println!("r9 from the Internet");
     println!("DTB found at: {:#x}", dtb_va);
     println!("midr_el1: {:?}", MidrEl1::read());
-
-    print_stacks();
 
     print_binary_sections();
 
@@ -179,8 +165,8 @@ pub extern "C" fn main9(dtb_va: usize) {
     // Temp code to test swtch
     swtch::selftest();
 
-    vmdebug::print_recursive_tables(RootPageTableType::Kernel);
-    vmdebug::print_recursive_tables(RootPageTableType::User);
+    // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
+    // vmdebug::print_recursive_tables(RootPageTableType::User);
 
     let _b = Box::new("ddododo");
 
