@@ -1,7 +1,7 @@
 use crate::config::Configuration;
 use config::{apply_to_build_step, apply_to_check_step, apply_to_clippy_step, apply_to_test_step};
 use std::{
-    env, fmt,
+    env, fmt, fs,
     path::{Path, PathBuf},
     process::{self, Command},
     str::FromStr,
@@ -258,6 +258,7 @@ fn main() {
                 ],
             ),
         )
+        .subcommand(netboot_command())
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .get_matches();
 
@@ -286,12 +287,35 @@ fn main() {
             }
             _ => Err("qemu-args is only supported for aarch64".into()),
         },
+        Some(("netboot", m)) => NetbootStep::new(m).and_then(|s3| {
+            BuildStep::new(m).run()?;
+            DistStep::new(m).run()?;
+            s3.run()
+        }),
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
     } {
         eprintln!("{e}");
         process::exit(1);
     }
+}
+
+/// The `netboot` subcommand and its arguments.
+fn netboot_command() -> clap::Command {
+    clap::Command::new("netboot")
+        .about("Lays out a TFTP directory that netboots a Raspberry Pi 5 family board")
+        .args(&[
+            clap::arg!(--release "Build a release version").conflicts_with("debug"),
+            clap::arg!(--debug "Build a debug version").conflicts_with("release"),
+            clap::arg!(--arch <arch> "Target architecture")
+                .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+            clap::arg!(--config <name> "Configuration")
+                .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                .default_value("default"),
+            clap::arg!(--dir <path> "TFTP root directory (default: target/netboot)")
+                .value_parser(clap::value_parser!(PathBuf)),
+            clap::arg!(--verbose "Print commands"),
+        ])
 }
 
 fn env_or(var: &str, default: &str) -> String {
@@ -633,6 +657,78 @@ impl QemuStep {
             }
         };
 
+        Ok(())
+    }
+}
+
+/// The kernel's file name in the TFTP root: the one the BCM2712 bootloader
+/// looks for first.
+const NETBOOT_KERNEL: &str = "kernel_2712.img";
+
+/// The device tree for the Pi 500 and 500+.  It comes from the board's own
+/// boot partition.
+const NETBOOT_DTB: &str = "bcm2712-rpi-500.dtb";
+
+/// Lays out a TFTP root directory for a Raspberry Pi 500 or 500+.
+struct NetbootStep {
+    arch: Arch,
+    profile: Profile,
+    dir: PathBuf,
+}
+
+impl NetbootStep {
+    fn new(matches: &clap::ArgMatches) -> Result<Self> {
+        let arch = Arch::from(matches);
+        if arch != Arch::Aarch64 {
+            return Err("netboot is only supported for aarch64: pass --arch aarch64".into());
+        }
+        let profile = Profile::from(matches);
+        let dir = matches
+            .get_one::<PathBuf>("dir")
+            .cloned()
+            .unwrap_or_else(|| workspace().join("target/netboot"));
+
+        Ok(Self { arch, profile, dir })
+    }
+
+    /// The firmware settings.  The kernel is linked to run at 0x80000, and
+    /// `enable_uart` stays unset because setting it can move the console off
+    /// the debug connector.
+    fn config_txt() -> String {
+        format!(
+            "kernel={NETBOOT_KERNEL}\n\
+             kernel_address=0x80000\n\
+             device_tree={NETBOOT_DTB}\n\
+             os_check=0\n\
+             uart_2ndstage=1\n"
+        )
+    }
+
+    fn run(self) -> Result<()> {
+        let image = workspace().join(format!(
+            "target/{}/{}/aarch64-qemu",
+            self.arch.target(),
+            self.profile.dir()
+        ));
+        fs::create_dir_all(&self.dir)?;
+        fs::copy(&image, self.dir.join(NETBOOT_KERNEL))?;
+        fs::write(self.dir.join("config.txt"), Self::config_txt())?;
+
+        let dir = fs::canonicalize(&self.dir)?;
+        println!("TFTP root: {}", dir.display());
+        println!("  wrote {NETBOOT_KERNEL}");
+        println!("  wrote config.txt");
+        if dir.join(NETBOOT_DTB).exists() {
+            println!("  found {NETBOOT_DTB}");
+        } else {
+            println!("  MISSING {NETBOOT_DTB}");
+        }
+        println!();
+        println!("Next steps (details in spike/hardware/H1.md):");
+        println!("  1. If {NETBOOT_DTB} is missing, copy it into the TFTP root from the");
+        println!("     Pi's own boot partition: /boot/firmware/{NETBOOT_DTB}");
+        println!("  2. Serve the TFTP root with DHCP and TFTP, for example with dnsmasq.");
+        println!("  3. Open the debug UART at 115200 8n1 and power on the Pi.");
         Ok(())
     }
 }
