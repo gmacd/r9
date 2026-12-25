@@ -389,6 +389,28 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
     daif & DAIF_I == 0
 }
 
+/// Point TPIDR_EL1 at this CPU's [`Mach`](port::mach::Mach), once, during
+/// boot.  The vector code does not touch TPIDR_EL1, so nothing depends on it
+/// before this runs, and [`arch_cpu_id`] reads it from here on.
+pub fn init_cpu() {
+    #[cfg(not(test))]
+    unsafe {
+        // SAFETY: writes TPIDR_EL1, touching nothing else.
+        asm!("msr tpidr_el1, {}", in(reg) port::mach::base(), options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
+    let tpidr: usize;
+    // SAFETY: reads TPIDR_EL1, touching nothing else.
+    unsafe {
+        asm!("mrs {tpidr}, tpidr_el1", tpidr = out(reg) tpidr, options(nomem, nostack, preserves_flags))
+    };
+    tpidr.wrapping_sub(port::mach::base()) / core::mem::size_of::<port::mach::Mach>()
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_MASKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -410,4 +432,10 @@ pub unsafe extern "Rust" fn arch_splx(enabled: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_islo() -> bool {
     TEST_MASKED.with(|masked| !masked.get())
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
+    0
 }
