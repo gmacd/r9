@@ -2,9 +2,9 @@
 
 Updated: 2026-12-25
 
-- Milestone: M2 (QEMU virt).
-- Subtask: M2-T6, xtask qemu --machine, with the implementer.
-- Done: M0, M1.
+- Milestone: M3 (kernel core). Hardware track H1 in preparation.
+- Subtask: M3-T1, machine interface and interrupt-safe locks, with the implementer.
+- Done: M0, M1, M2.
 - Waiting on Graham: nothing.
 
 ## How to resume

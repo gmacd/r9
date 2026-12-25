@@ -73,3 +73,5 @@ and this file is updated.
   independence, found while planning it: `virt` loads the kernel at
   0x4008_0000 and the Pi 500+ has its devices elsewhere again. M3 gains
   interrupt-safe locks.
+- After M2 (2026-12-25): no change to the order. M3 is planned with eight
+  subtasks. H1, the first hardware step, starts now beside M3.
