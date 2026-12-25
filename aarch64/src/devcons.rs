@@ -1,6 +1,7 @@
 // Racy to start.
 
 use crate::console::{self, Kind};
+use crate::pre_mmu::{early_uart, early_uart_chosen, early_uart_va, putb};
 use crate::uartmini::MiniUart;
 use crate::uartpl011::Pl011;
 use port::Result;
@@ -10,6 +11,32 @@ use port::fdt::{DeviceTree, Node};
 use port::once::Once;
 #[cfg(not(test))]
 use port::println;
+
+/// The early console, registered with `port::devcons` at the start of
+/// `main9`, so every `println!` and panic is visible until [`init`]
+/// replaces it with the real driver.  It writes through the fixed mapping
+/// `init_vm` made of the early UART's registers.
+pub struct EarlyConsole;
+
+impl Uart for EarlyConsole {
+    fn putb(&self, b: u8) {
+        let (kind, base) = early_uart();
+        putb(kind, early_uart_va(base), b);
+    }
+
+    fn getb(&self) -> Option<u8> {
+        None
+    }
+}
+
+/// Register the early console with `port::devcons`, so everything printed
+/// before the real driver is up is visible.  Does nothing when no early
+/// UART was chosen.
+pub fn register_early_console() {
+    if early_uart_chosen() {
+        Console::set_uart(&EarlyConsole);
+    }
+}
 
 // Useful links
 // - Raspberry Pi Processors

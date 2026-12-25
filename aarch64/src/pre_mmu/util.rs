@@ -6,7 +6,9 @@ use core::ops::{BitAndAssign, BitOrAssign};
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::console::{self, Kind};
+use crate::param::EARLY_CONSOLE_VA;
 use port::fdt::DeviceTree;
+use port::mem::PAGE_SIZE_4K;
 
 const MMIO_BASE: usize = 0xfe000000;
 const AUX: usize = MMIO_BASE + 0x00215000;
@@ -29,14 +31,56 @@ const PL011_DR: usize = 0x00;
 const PL011_FR: usize = 0x18;
 const PL011_FR_TXFF: u32 = 1 << 5;
 
-#[derive(Clone, Copy)]
-enum EarlyUart {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum EarlyUart {
     None,
     MiniUart,
     Pl011,
 }
 
 static EARLY_UART: SyncUnsafeCell<(EarlyUart, usize)> = SyncUnsafeCell::new((EarlyUart::None, 0));
+
+/// The early console's kind, and the physical base of its registers.  The
+/// pre-MMU putc writes through the physical base; `init_vm` maps the page of
+/// registers at a fixed kernel virtual address, and the console writes
+/// through that once the MMU is on.
+pub(crate) fn early_uart() -> (EarlyUart, usize) {
+    unsafe { *EARLY_UART.get() }
+}
+
+/// Whether the early console chose a UART.
+pub(crate) fn early_uart_chosen() -> bool {
+    early_uart().0 != EarlyUart::None
+}
+
+/// The virtual address of the early console's registers, once the MMU is on.
+/// `init_vm` maps the page containing the UART's registers at
+/// `EARLY_CONSOLE_VA`, so the register the pre-MMU code reaches at `base` is
+/// at this address plus the offset of `base` within its page.
+pub(crate) fn early_uart_va(base: usize) -> usize {
+    EARLY_CONSOLE_VA + (base & (PAGE_SIZE_4K - 1))
+}
+
+/// Write one byte to the early console of `kind`, whose registers start at
+/// `base`.  The pre-MMU putc passes the physical base; the post-MMU console
+/// passes [`early_uart_va`].  Only the base differs.
+pub(crate) fn putb(kind: EarlyUart, base: usize, b: u8) {
+    match kind {
+        EarlyUart::MiniUart => unsafe {
+            while read_volatile((base + MU_LSR) as *const u32) & MU_LSR_THRE == 0 {
+                core::hint::spin_loop();
+            }
+            write_volatile((base + MU_IO) as *mut u32, b as u32);
+        },
+        EarlyUart::Pl011 => unsafe {
+            while read_volatile((base + PL011_FR) as *const u32) & PL011_FR_TXFF != 0 {
+                core::hint::spin_loop();
+            }
+            write_volatile((base + PL011_DR) as *mut u32, b as u32);
+        },
+        EarlyUart::None => {}
+    }
+}
 
 /// Choose the early console from the device tree at `dtb_pa` and initialise it.
 /// The choice is the one the full console makes, [`console::choose`]: the
@@ -70,22 +114,8 @@ pub extern "C" fn init_early_uart(dtb_pa: u64) {
 /// chosen.
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart_putc(b: u8) {
-    let (kind, base) = unsafe { *EARLY_UART.get() };
-    match kind {
-        EarlyUart::MiniUart => unsafe {
-            while read_volatile((base + MU_LSR) as *const u32) & MU_LSR_THRE == 0 {
-                core::hint::spin_loop();
-            }
-            write_volatile((base + MU_IO) as *mut u32, b as u32);
-        },
-        EarlyUart::Pl011 => unsafe {
-            while read_volatile((base + PL011_FR) as *const u32) & PL011_FR_TXFF != 0 {
-                core::hint::spin_loop();
-            }
-            write_volatile((base + PL011_DR) as *mut u32, b as u32);
-        },
-        EarlyUart::None => {}
-    }
+    let (kind, base) = early_uart();
+    putb(kind, base, b);
 }
 
 pub fn putstr(s: &str) {

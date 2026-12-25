@@ -3,7 +3,7 @@ use core::arch::asm;
 use aarch64_cpu::registers::*;
 use port::{
     fdt::DeviceTree,
-    mem::{PhysAddr, PhysRange},
+    mem::{PAGE_SIZE_4K, PhysAddr, PhysRange},
     pagealloc::PageAllocError,
 };
 
@@ -12,8 +12,8 @@ use crate::{
         boottext_physrange, earlyvm_pages_physrange, load_offset, rodata_physrange,
         rwdata_physrange, text_physrange,
     },
-    param::KZERO,
-    pre_mmu::util::{fatal, putstr, putu64h},
+    param::{EARLY_CONSOLE_VA, KZERO},
+    pre_mmu::util::{EarlyUart, early_uart, fatal, putstr, putu64h},
     vm::{
         Entry, IdentityVmTrait, PageAllocator, PageSize, PageTableError, PhysPage4K, RootPageTable,
         RootPageTableType, VaMapping, invalidate_all_tlb_entries,
@@ -91,6 +91,33 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             }
             Err(err) => {
                 putstr("error:vminit:init_vm: map_phys_range failed: ");
+                putpagetableerror(err);
+                fatal("\n");
+            }
+        };
+    }
+
+    // The early console's registers, as device memory at a fixed kernel
+    // virtual address, so the console keeps working once the MMU is on.  The
+    // UART's register block may start partway into its page, so map the whole
+    // page and let the console add the offset.  It shares the table pages the
+    // mappings above already made where it can.
+    let (early_uart_kind, uart_base) = early_uart();
+    if early_uart_kind != EarlyUart::None {
+        let uart_page_pa = PhysAddr::new(uart_base as u64).round_down2(PAGE_SIZE_4K as u64);
+        let uart_physrange = PhysRange::with_pa_len(uart_page_pa, PAGE_SIZE_4K);
+        match root_page_table.map_phys_range(
+            &mut physpage_allocator,
+            &vmtrait_impl,
+            uart_physrange,
+            VaMapping::Addr(EARLY_CONSOLE_VA),
+            Entry::rw_device(),
+            PageSize::Page4K,
+            RootPageTableType::Kernel,
+        ) {
+            Ok(_) => {}
+            Err(err) => {
+                putstr("error:vminit:init_vm: early console map failed: ");
                 putpagetableerror(err);
                 fatal("\n");
             }

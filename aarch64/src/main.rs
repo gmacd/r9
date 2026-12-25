@@ -102,6 +102,9 @@ fn print_board_info() {
 /// dtb_va-KZERO plus the load offset.
 #[unsafe(no_mangle)]
 pub extern "C" fn main9(dtb_va: usize) {
+    devcons::register_early_console();
+    println!("main9: started");
+
     trap::init();
 
     // Parse the DTB before we set up memory so we can correctly map it
