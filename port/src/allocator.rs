@@ -7,7 +7,7 @@
 
 #![allow(clippy::too_long_first_doc_paragraph)]
 
-use alloc::alloc::{AllocError, Allocator, Layout};
+use alloc::alloc::Layout;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{mem, ptr};
@@ -91,8 +91,8 @@ impl BumpAlloc {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 first = base.wrapping_add(current);
                 adjust = first.align_offset(align);
-                let offset = current.checked_add(adjust).expect("alignment overflow");
-                let next = offset.checked_add(size).expect("size overflow");
+                let offset = current.checked_add(adjust)?;
+                let next = offset.checked_add(size)?;
                 (next <= self.arena.len()).then_some(next)
             })
             .ok()?;
@@ -100,20 +100,6 @@ impl BumpAlloc {
         let ptr = first.wrapping_add(adjust);
         let block = unsafe { Block::new_from_raw_parts(ptr, size) };
         Some((prefix, block))
-    }
-}
-
-/// BumpAlloc<T> implements the allocator interface, and is
-/// suitable for e.g. page allocators and so forth.  Dealloc is
-/// unimplemented and will panic.
-unsafe impl Allocator for BumpAlloc {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let (_, block) = self.try_alloc(layout.size(), layout.align()).ok_or(AllocError)?;
-        Ok(NonNull::slice_from_raw_parts(block.ptr, block.len()))
-    }
-
-    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
-        unimplemented!();
     }
 }
 
@@ -186,13 +172,20 @@ impl Header {
 /// describing current misc allocations.  As mentioned above,
 /// these last data are kept outside of the allocations to keep
 /// allocation simple.
-#[repr(C)]
 pub struct QuickFit {
     tail: BumpAlloc,
     qlists: [Option<NonNull<Header>>; NUM_QLISTS],
     misc: Option<NonNull<Header>>,
     allocated_misc: [Option<NonNull<Header>>; NUM_HASH_BUCKETS],
 }
+
+// SAFETY: QuickFit holds no thread-local state.  Every pointer in it names
+// memory in the arena it allocates from, which outlives the allocator and is
+// valid in any thread that holds it, and the rest is plain bookkeeping.  A
+// QuickFit is shared only behind a lock, which lets one thread use it at a
+// time and orders one holder's writes before the next holder's reads, so
+// moving one between threads and sharing it through the lock are safe.
+unsafe impl Send for QuickFit {}
 
 impl QuickFit {
     /// Constructs a QuickFit from the given `tail`.
@@ -473,13 +466,12 @@ impl QuickFit {
     }
 }
 
-#[cfg(not(test))]
 #[allow(clippy::large_unopt_stack_frames)]
 pub mod global {
-    use super::QuickFit;
+    use super::{Block, BumpAlloc, QuickFit};
+    use crate::mcslock::IrqLock;
     use alloc::alloc::{GlobalAlloc, Layout};
-    use core::ptr;
-    use core::sync::atomic::{AtomicPtr, Ordering};
+    use core::mem;
 
     const GLOBAL_HEAP_SIZE: usize = 4 * 1024 * 1024;
 
@@ -488,43 +480,54 @@ pub mod global {
     #[repr(C, align(4096))]
     pub struct GlobalHeap([u8; GLOBAL_HEAP_SIZE]);
     impl GlobalHeap {
+        #[allow(clippy::new_without_default)]
         pub const fn new() -> GlobalHeap {
             Self([0u8; GLOBAL_HEAP_SIZE])
         }
     }
 
-    impl Default for GlobalHeap {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
+    /// GlobalQuickAlloc is a QuickFit over a GlobalHeap, behind an
+    /// [`IrqLock`], that implements the [`GlobalAlloc`] trait.  The lock
+    /// masks interrupts while it is held, so an allocation from an
+    /// interrupt handler is safe, and a second thread or handler waits
+    /// for the heap instead of taking it away.
+    pub struct GlobalQuickAlloc(IrqLock<QuickFit>);
 
-    /// GlobalQuickAlloc is a wrapper around a QuickFit over a
-    /// GlobalHeap that uses interior mutability to implement
-    /// the GlobalAlloc trait.
-    pub struct GlobalQuickAlloc(pub AtomicPtr<QuickFit>);
     impl GlobalQuickAlloc {
-        fn with_allocator<F, R>(&self, thunk: F) -> R
-        where
-            F: FnOnce(&mut QuickFit) -> R,
-        {
-            let a = self.0.swap(ptr::null_mut(), Ordering::Relaxed);
-            assert!(!a.is_null(), "global allocator is nil");
-            let r = thunk(unsafe { &mut *a });
-            self.0.swap(a, Ordering::Relaxed);
-            r
+        /// Builds the global allocator over `heap`.
+        ///
+        /// # Safety
+        /// `heap` must point at a valid `GlobalHeap` of at least
+        /// `size_of::<GlobalHeap>()` bytes, aligned to its alignment,
+        /// which must outlive the allocator and must not be used
+        /// anywhere else.
+        pub const unsafe fn new(heap: *mut GlobalHeap) -> Self {
+            let block =
+                unsafe { Block::new_from_raw_parts(heap.cast(), mem::size_of::<GlobalHeap>()) };
+            Self(IrqLock::new("global_alloc", QuickFit::new(BumpAlloc::new(block))))
+        }
+
+        /// The process-wide allocator, over its own static heap.
+        pub fn global() -> &'static Self {
+            static ALLOC: GlobalQuickAlloc = unsafe {
+                GlobalQuickAlloc::new({
+                    static mut HEAP: GlobalHeap = GlobalHeap::new();
+                    &raw mut HEAP
+                })
+            };
+            &ALLOC
         }
     }
 
     unsafe impl GlobalAlloc for GlobalQuickAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            self.with_allocator(|quick| quick.malloc(layout))
+            self.0.with(|quick| quick.malloc(layout))
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            self.with_allocator(|quick| quick.free(ptr, layout));
+            self.0.with(|quick| quick.free(ptr, layout));
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            self.with_allocator(|quick| unsafe { quick.realloc(ptr, layout, new_size) })
+            self.0.with(|quick| unsafe { quick.realloc(ptr, layout, new_size) })
         }
     }
 }
@@ -532,6 +535,10 @@ pub mod global {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::alloc::GlobalAlloc;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::thread;
 
     const ARENA_SIZE: usize = 64 * 1024;
 
@@ -573,6 +580,22 @@ mod tests {
         assert_eq!(block2.as_ptr().align_offset(64), 0);
         assert_eq!(prefix2.as_ptr(), block1.as_ptr().wrapping_add(8));
         assert_eq!(prefix2.len(), 56);
+    }
+
+    /// A request whose size overflows the arena's offset arithmetic fails
+    /// instead of panicking, and so does one larger than the arena.  The
+    /// first small allocation moves the cursor off zero so that the huge
+    /// size overflows when it is added to the cursor.  A failed request
+    /// leaves the cursor where it was, so a normal one still succeeds
+    /// afterwards.
+    #[test]
+    fn try_alloc_returns_none_when_the_request_overflows() {
+        let mut arena = Arena::new();
+        let bump = BumpAlloc::new(arena.block());
+        assert!(bump.try_alloc(8, 8).is_some());
+        assert!(bump.try_alloc(usize::MAX, 8).is_none());
+        assert!(bump.try_alloc(ARENA_SIZE, 8).is_none());
+        assert!(bump.try_alloc(8, 8).is_some());
     }
 
     #[test]
@@ -658,5 +681,41 @@ mod tests {
         assert!(!p.is_null());
         let next = q.malloc(Layout::from_size_align(64, 64).unwrap());
         assert!(!overlaps(p, 1000, next, 64), "a later allocation overlaps the realloc'd block");
+    }
+
+    /// The global allocator hands its heap to one caller at a time, so
+    /// threads can allocate and free through it at once, and what one
+    /// thread writes is what another reads back.
+    #[test]
+    fn the_global_allocator_works_from_several_threads() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 64;
+        const HELD: usize = 16;
+
+        let galloc = global::GlobalQuickAlloc::global();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        thread::scope(|scope| {
+            for t in 0..THREADS {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let layout = Layout::from_size_align(64 + 97 * t, 8).unwrap();
+                    for _ in 0..ROUNDS {
+                        let mut held: [*mut u8; HELD] = [ptr::null_mut(); HELD];
+                        for (i, slot) in held.iter_mut().enumerate() {
+                            let p = unsafe { galloc.alloc(layout) };
+                            assert!(!p.is_null());
+                            unsafe { p.write_bytes((t + i) as u8 + 1, layout.size()) };
+                            *slot = p;
+                        }
+                        for (i, &p) in held.iter().enumerate() {
+                            let bytes = unsafe { core::slice::from_raw_parts(p, layout.size()) };
+                            assert!(bytes.iter().all(|&b| b == (t + i) as u8 + 1));
+                            unsafe { galloc.dealloc(p, layout) };
+                        }
+                    }
+                });
+            }
+        });
     }
 }
