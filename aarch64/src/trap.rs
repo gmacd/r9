@@ -1,21 +1,53 @@
 use core::arch::asm;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gic;
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
 use port::println;
+
+/// Set when the fatal path has been entered: the unhandled-trap branch of
+/// [`trap`].  Entered again, it prints one short line and halts instead of
+/// printing and faulting again.  A fault raised while the panic handler
+/// prints re-enters through the vectors into [`trap`], so the claim in
+/// `trap` bounds every re-entry into the fatal path.
+static FATAL_ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// Claim the fatal path.  Returns `true` for the first entry into it, and
+/// `false` when it has already been entered, so the caller prints one short
+/// line and halts instead of printing and faulting again.
+pub fn claim_fatal_path() -> bool {
+    !FATAL_ENTERED.swap(true, Ordering::Relaxed)
+}
+
+/// Halt forever, waiting for an interrupt that never comes.
+pub(crate) fn halt() -> ! {
+    loop {
+        // SAFETY: waits for an interrupt with no side effects beyond waiting.
+        unsafe { asm!("wfi", options(nomem, preserves_flags)) };
+    }
+}
 
 #[cfg(not(test))]
 mod entry {
     use core::arch::naked_asm;
     use core::mem::offset_of;
 
-    use super::{TrapFrame, trap_unsafe};
+    use super::{EMERGENCY_STACK_TOP, TrapFrame, stack_overflow, trap_unsafe};
 
     /// The exception vector table for exceptions taken to EL1: 16 entries of
     /// 128 bytes (Arm ARM DDI 0487 M.d, D1.4.1.6).  Each entry makes room for
-    /// a `TrapFrame`, saves x0 and x1, and passes its index to `trap_entry`
-    /// in x1.
+    /// a `TrapFrame`, tests that SP is still in a kernel stack rather than
+    /// in the guard below one, saves x0 and x1, and passes its index to
+    /// `trap_entry` in x1.  An entry whose stack has overflowed switches SP
+    /// to the emergency stack and calls `stack_overflow`.
+    ///
+    /// The test reads bit 14 of SP without a spare register: with S the new
+    /// SP and X the old x0, `add sp, sp, x0` leaves SP + X in SP, then
+    /// `sub x0, sp, x0` leaves S in x0 for `tbz` to test, and `sub x0, sp,
+    /// x0` with `sub sp, sp, x0` undo the pair, restoring x0 to X and SP to
+    /// S.  The overflow path may lose x0 and x1, which the panic path
+    /// allows.
     #[unsafe(naked)]
     #[rustc_align(2048)]
     pub(super) unsafe extern "C" fn exception_vectors() {
@@ -24,14 +56,26 @@ mod entry {
         .irp vector, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
         .balign 128
         sub sp, sp, #{frame_size}
+        add sp, sp, x0
+        sub x0, sp, x0
+        tbz x0, #14, .Lstack_overflow
+        sub x0, sp, x0
+        sub sp, sp, x0
         stp x0, x1, [sp, #{x0}]
         mov x1, #\vector
         b {trap_entry}
         .endr
+.Lstack_overflow:
+        adrp x0, {emergency_top}
+        add x0, x0, :lo12:{emergency_top}
+        mov sp, x0
+        b {stack_overflow}
         "#,
             frame_size = const size_of::<TrapFrame>(),
             x0 = const offset_of!(TrapFrame, x0),
+            emergency_top = sym EMERGENCY_STACK_TOP,
             trap_entry = sym trap_entry,
+            stack_overflow = sym stack_overflow,
         );
     }
 
@@ -118,6 +162,38 @@ mod entry {
             trap_unsafe = sym trap_unsafe,
         );
     }
+}
+
+#[cfg(not(test))]
+core::arch::global_asm!(
+    r#"
+    .pushsection .bss.emergency,"aw",@nobits
+    .balign 32768
+    .space 32768
+    .global EMERGENCY_STACK_TOP
+    EMERGENCY_STACK_TOP:
+    .popsection
+    "#
+);
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    /// The top of the emergency stack, defined by the `global_asm!` above.
+    static EMERGENCY_STACK_TOP: u8;
+}
+
+/// Called from the exception vector entry when the entry test finds SP out
+/// of a kernel stack: SP has been switched to the emergency stack, and this
+/// panics with a message that names the overflow.  The panic handler prints
+/// it and halts.
+///
+/// The emergency stack is 32 KiB of `.bss` aligned to 32 KiB, so bit 14 of
+/// every address in its upper 16 KiB is 1, like a kernel stack, and the
+/// entry test passes for exceptions taken on it.  Its lower 16 KiB is never
+/// used, so a panic path that outgrows the stack corrupts only this slack.
+#[cfg(not(test))]
+fn stack_overflow() -> ! {
+    panic!("kernel stack overflow")
 }
 
 /// IRQ mask bit in DAIF.
@@ -260,6 +336,11 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
         gic::irq();
         return;
+    }
+
+    if !claim_fatal_path() {
+        println!("fatal path re-entered");
+        halt();
     }
 
     println!("{:#?}", frame);

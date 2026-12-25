@@ -15,6 +15,7 @@ mod deviceutil;
 mod gic;
 mod io;
 mod kmem;
+mod kstack;
 mod mailbox;
 mod pagealloc;
 mod param;
@@ -125,6 +126,21 @@ pub extern "C" fn main9(dtb_va: usize) {
     if let Err(err) = pagealloc::init_page_allocator(&dt, physranges.into_iter()) {
         panic!("error:Couldn't mark unused pages as free: err: {:?}", err);
     }
+
+    let stack = match kstack::alloc() {
+        Ok(stack) => stack,
+        Err(err) => panic!("error:Couldn't allocate a kernel stack: {err}"),
+    };
+    let stack_top = stack.top();
+    // SAFETY: stack_top is the top of a freshly mapped, writable 16 KiB
+    // stack, and boot_main never returns.
+    unsafe { kstack::enter(stack_top, dtb_va, boot_main) };
+}
+
+/// The rest of boot, running on the kernel stack `main9` moved onto.  It
+/// never returns.  It re-parses the DTB at `dtb_va` for the drivers.
+extern "C" fn boot_main(dtb_va: usize) -> ! {
+    let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
 
     devcons::init(&dt);
     mailbox::init(&dt);

@@ -1,0 +1,241 @@
+//! Kernel stacks: 16 KiB of stack in a 32 KiB slot aligned to 32 KiB.  The
+//! lower 16 KiB of the slot, the guard, is never mapped, so an overflow
+//! faults at once; the upper 16 KiB is the stack, so bit 14 of any address
+//! in a stack is 1 and 0 in the guard below it, which the exception entry
+//! code in `trap` tests to detect an overflow.
+
+use core::arch::naked_asm;
+
+use crate::{pagealloc, param::KSTACK_VA, vm};
+use port::{
+    Result,
+    mcslock::IrqLock,
+    mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
+};
+
+/// A slot is 32 KiB: the 16 KiB guard below, then the 16 KiB stack.
+const SLOT_SIZE: usize = 32 * 1024;
+
+/// The stack half of a slot, and so the size of a stack.
+const STACK_SIZE: usize = 16 * 1024;
+
+/// The number of 4 KiB pages a stack is mapped with.
+const PAGES: usize = STACK_SIZE / PAGE_SIZE_4K;
+
+/// The number of slots the free list tracks.  The virtual region is much
+/// larger, so the number of slots can grow without moving the region.
+const NUM_SLOTS: usize = 64;
+
+/// The virtual address of slot `idx` of the region, 32 KiB-aligned.
+const fn slot_va(idx: usize) -> usize {
+    KSTACK_VA + idx * SLOT_SIZE
+}
+
+/// The virtual address of the bottom of the stack half of slot `idx`.
+const fn stack_va(idx: usize) -> usize {
+    slot_va(idx) + STACK_SIZE
+}
+
+/// The sentinel for no slot: the end of the free list, and the mark of the
+/// exhausted region.
+const NO_SLOT: usize = usize::MAX;
+
+/// The slot allocator state: `next` is the index of the next slot never
+/// handed out, and the free list is a chain of indices led by `free_head`,
+/// with the slot after `i` in the list at `free_next[i]`, ending at
+/// `NO_SLOT`.
+struct Slots {
+    next: usize,
+    free_head: usize,
+    free_next: [usize; NUM_SLOTS],
+}
+
+/// The slots behind an interrupt-masking lock, so taking and returning a
+/// slot is safe from an interrupt handler and correct for more than one CPU.
+static SLOTS: IrqLock<Slots> = IrqLock::new(
+    "kstack_slots",
+    Slots { next: 0, free_head: NO_SLOT, free_next: [NO_SLOT; NUM_SLOTS] },
+);
+
+/// Reserve the next slot, reusing one from the free list when there is one,
+/// and return its index.
+fn reserve_slot() -> Result<usize> {
+    SLOTS.with(|slots| {
+        if slots.free_head != NO_SLOT {
+            let idx = slots.free_head;
+            slots.free_head = slots.free_next[idx];
+            return Ok(idx);
+        }
+        if slots.next >= NUM_SLOTS {
+            return Err("kstack: out of slots");
+        }
+        let idx = slots.next;
+        slots.next += 1;
+        Ok(idx)
+    })
+}
+
+/// Return the slot at `idx` to the free list for reuse.
+fn release_slot(idx: usize) {
+    debug_assert!(idx < NUM_SLOTS);
+    SLOTS.with(|slots| {
+        slots.free_next[idx] = slots.free_head;
+        slots.free_head = idx;
+    });
+}
+
+/// An allocated kernel stack: the upper 16 KiB of one 32 KiB slot, mapped
+/// read-write and non-executable with 4 KiB pages.  The guard below it is
+/// left unmapped.
+pub struct KStack {
+    idx: usize,
+    pages: [PhysAddr; PAGES],
+}
+
+impl KStack {
+    /// The initial stack pointer: the top of the stack.
+    pub fn top(&self) -> usize {
+        slot_va(self.idx) + SLOT_SIZE
+    }
+
+    /// Unmap the stack's pages and free them, and return the slot to the free
+    /// list.  Nothing may run on the stack once `free` is called.
+    #[allow(dead_code)]
+    pub fn free(self) {
+        vm::with_kernel_pagetable(|table| {
+            table
+                .unmap_range(
+                    &vm::VmTraitImpl {},
+                    VirtRange::with_len(stack_va(self.idx), STACK_SIZE),
+                    vm::PageSize::Page4K,
+                    vm::RootPageTableType::Kernel,
+                    |_| {},
+                )
+                .ok()
+        });
+        for &pa in &self.pages {
+            pagealloc::free_physpage(pa).ok();
+        }
+        release_slot(self.idx);
+    }
+}
+
+/// Allocate a kernel stack: reserve the next slot of the region, allocate
+/// four physical pages, and map them 4 KiB read-write and non-executable
+/// over the stack half of the slot, with the kernel page table.  The stack
+/// lives until [`KStack::free`] returns its slot and pages.
+pub fn alloc() -> Result<KStack> {
+    let idx = reserve_slot()?;
+
+    let mut pages = [PhysAddr::new(0); PAGES];
+    for page in pages.iter_mut() {
+        match pagealloc::allocate_physpage() {
+            Ok(pa) => *page = pa,
+            Err(_) => {
+                release_slot(idx);
+                return Err("kstack: out of memory");
+            }
+        }
+    }
+
+    let mapped = vm::with_kernel_pagetable(|table| {
+        for (i, &pa) in pages.iter().enumerate() {
+            let va = stack_va(idx) + i * PAGE_SIZE_4K;
+            let mapped = table.map_phys_range(
+                &mut vm::PhysPageAllocator {},
+                &vm::VmTraitImpl {},
+                PhysRange::with_pa_len(pa, PAGE_SIZE_4K),
+                vm::VaMapping::Addr(va),
+                vm::Entry::rw_kernel_data(),
+                vm::PageSize::Page4K,
+                vm::RootPageTableType::Kernel,
+            );
+            if mapped.is_err() {
+                table
+                    .unmap_range(
+                        &vm::VmTraitImpl {},
+                        VirtRange::with_len(stack_va(idx), STACK_SIZE),
+                        vm::PageSize::Page4K,
+                        vm::RootPageTableType::Kernel,
+                        |_| {},
+                    )
+                    .ok();
+                return false;
+            }
+        }
+        true
+    });
+
+    if !mapped {
+        for pa in pages {
+            pagealloc::free_physpage(pa).ok();
+        }
+        release_slot(idx);
+        return Err("kstack: failed to map");
+    }
+
+    Ok(KStack { idx, pages })
+}
+
+/// Set SP to `stack_top` and call `f`, which never returns, with `arg` in
+/// x0.  The old stack is left behind and `stack_top` belongs to `f` for as
+/// long as it runs.  The arguments arrive in the ABI registers: x0
+/// `stack_top`, x1 `arg` and x2 `f`.
+///
+/// # Safety
+/// `stack_top` must be the top of a mapped, writable stack at least as large
+/// as `f` uses, and `f` must not return.
+#[unsafe(naked)]
+pub unsafe extern "C" fn enter(stack_top: usize, _arg: usize, _f: extern "C" fn(usize) -> !) -> ! {
+    naked_asm!("mov sp, x0", "mov x0, x1", "br x2",);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bit 14 of an address in a stack is set, and clear in the guard below
+    /// it.
+    const STACK_BIT: usize = 1 << 14;
+
+    /// Slots tile the region, each 32 KiB-aligned, with the stack in the
+    /// upper half and the guard in the lower half.
+    #[test]
+    fn slots_tile_the_region() {
+        assert_eq!(slot_va(0), KSTACK_VA);
+        assert_eq!(slot_va(1), KSTACK_VA + SLOT_SIZE);
+        for idx in 0..NUM_SLOTS {
+            let slot = slot_va(idx);
+            assert!(slot.is_multiple_of(SLOT_SIZE));
+            assert_eq!(stack_va(idx), slot + STACK_SIZE);
+            assert_eq!(slot + SLOT_SIZE, stack_va(idx) + STACK_SIZE);
+        }
+        assert!(NUM_SLOTS * SLOT_SIZE <= 0x2000_0000);
+    }
+
+    /// Bit 14 is set at every address of the stack half of a slot and clear
+    /// at every address of the guard below it, which is what the exception
+    /// entry code tests.
+    #[test]
+    fn bit_14_separates_stack_from_guard() {
+        for idx in 0..NUM_SLOTS {
+            let slot = slot_va(idx);
+            for va in (slot..slot + SLOT_SIZE).step_by(PAGE_SIZE_4K) {
+                if va < stack_va(idx) {
+                    assert_eq!(va & STACK_BIT, 0, "guard address {va:#x}");
+                } else {
+                    assert_eq!(va & STACK_BIT, STACK_BIT, "stack address {va:#x}");
+                }
+            }
+        }
+    }
+
+    /// The region sits above the early console's page and below the device VA
+    /// range `vm::reserve_device_va` hands out, which starts at
+    /// KZERO + 0x1000_0000_0000.
+    #[test]
+    fn region_claims_nothing_else() {
+        assert!(KSTACK_VA > crate::param::EARLY_CONSOLE_VA + PAGE_SIZE_4K);
+        assert!(slot_va(NUM_SLOTS - 1) + SLOT_SIZE <= crate::param::KZERO + 0x1000_0000_0000);
+    }
+}

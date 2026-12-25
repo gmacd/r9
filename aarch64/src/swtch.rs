@@ -108,9 +108,13 @@ pub(crate) unsafe extern "C" fn swtch(save: *mut Label, next: *const Label) {
     );
 }
 
-const SELFTEST_STACK_SIZE: usize = 4 * 4096;
+/// The self-test stack runs with interrupts on, so it lives in a 32 KiB
+/// slot aligned to 32 KiB, like a kernel stack: the lower 16 KiB is never
+/// used, and the upper 16 KiB is the stack, so bit 14 of any address in it
+/// is 1 and the exception entry test in trap.rs passes on it.
+const SELFTEST_STACK_SIZE: usize = 32 * 1024;
 
-#[repr(C, align(16))]
+#[repr(C, align(32768))]
 struct SelfTestStack([u8; SELFTEST_STACK_SIZE]);
 
 static SELFTEST_STACK: SyncUnsafeCell<SelfTestStack> =

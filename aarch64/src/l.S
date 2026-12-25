@@ -1,6 +1,10 @@
 // Aarch64 entry (Raspberry Pi 4 focused)
 
-STACKSZ = 4096*4
+// A kernel stack slot is 32 KiB aligned: the lower 16 KiB is the guard,
+// never used, and the upper 16 KiB is the stack, so bit 14 of any address
+// in the stack is 1 and 0 in the guard below it, which is what the
+// exception entry test in trap.rs checks.
+SLOTSZ = 32*1024
 
 CURRENTEL_EL			= (1<<3) | (1<<2)
 
@@ -149,12 +153,13 @@ el1:	// In EL1
 	ldr	x20, =boottext_pa
 	sub	x19, x19, x20
 
-	// Set up the initial stack using the physical address
+	// Set up the initial stack using the physical address: SP at the top
+	// of the slot, with the guard half of the slot below it unused.
 	ldr	x0, =stack
 	ldr	x2, =(KZERO)
 	sub	x0, x0, x2
 	add	x0, x0, x19
-	add	x0, x0, #STACKSZ
+	add	x0, x0, #SLOTSZ
 	mov	sp, x0
 
 	// Drop whatever firmware left in the caches for the memory boot is about
@@ -219,7 +224,7 @@ higher_half:
 	// Now that the kernel is mapped, the MMU is enabled and we're in the
 	// higher half, we can set up the initial stack using the virtual address.
 	ldr	x0, =stack
-	add	x0, x0, #STACKSZ
+	add	x0, x0, #SLOTSZ
 	mov	sp, x0
 
 	// Jump to rust, passing the DTB at the virtual address the kernel
@@ -255,5 +260,5 @@ dnr:	wfe
 	b	dnr
 
 .bss
-.balign	4096
-stack:	.space STACKSZ
+.balign	SLOTSZ
+stack:	.space SLOTSZ
