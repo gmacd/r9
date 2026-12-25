@@ -1,0 +1,21 @@
+#!/bin/sh
+# The merge gate. Every step must pass with no warnings.
+set -e
+cd "$(dirname "$0")/.."
+run() { echo "== $*"; "$@"; }
+nowarn() {
+    echo "== $*"
+    out=$("$@" 2>&1) || { echo "$out"; exit 1; }
+    if echo "$out" | grep -q "^warning"; then echo "$out"; echo "gate: warnings"; exit 1; fi
+}
+nowarn cargo xtask dist --arch aarch64
+nowarn cargo xtask clippy --arch aarch64
+nowarn cargo xtask dist --arch x86-64
+nowarn cargo xtask dist --arch riscv64
+nowarn cargo xtask clippy --arch x86-64
+nowarn cargo xtask clippy --arch riscv64
+run cargo xtask test
+for m in $(ls spike/boot-expect | sed 's/\.txt$//'); do
+    run spike/boot-check.sh "$m"
+done
+echo "gate: ok"

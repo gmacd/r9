@@ -1,0 +1,14 @@
+# Status
+
+Updated: 2026-12-25
+
+- Milestone: M1 (interrupts and time).
+- Subtask: M1-T1, GICv2 driver, with the implementer.
+- Done: M0.
+- Waiting on Graham: nothing.
+
+## How to resume
+
+Read `PLAN.md`, `PROCESS.md`, then the current milestone file. `git log
+r9-spike1` shows what has merged. Branches named `spike/m*-t*` are subtasks
+in flight.

@@ -1,0 +1,32 @@
+# Spike issues
+
+The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spike doesn't update Linear; these files are the record for spike work. New spike issues are named `S-<n>.md`.
+
+| ID | Title | Priority | Project | Milestone |
+| --- | --- | --- | --- | --- |
+| [R9O-5](R9O-5.md) | MCS unlock can hang forever | High | Port core | M1 |
+| [R9O-6](R9O-6.md) | Make Lock sound: unique lock nodes, no &mut to the shared MCSLock | High | Port core | M1 |
+| [R9O-7](R9O-7.md) | Global allocator: unsafe handoff between CPUs, and one copy in port | No priority | Port core | unassigned |
+| [R9O-8](R9O-8.md) | BumpAlloc::try_alloc panics on overflow instead of failing | No priority | Port core | unassigned |
+| [R9O-9](R9O-9.md) | Console: setup deadlocks on error, and set_uart forces unsafe statics | No priority | Port core | M1 |
+| [R9O-10](R9O-10.md) | Page allocator: RAM above 4 GiB, usage reporting, alignment contract | Low | Port core | unassigned |
+| [R9O-11](R9O-11.md) | Delete unused port code: dat.rs types, maths helpers, bitflags | No priority | Port core | M1 |
+| [R9O-12](R9O-12.md) | FDT: malformed input panics, and parent lookup rescans the tree | Low | Port core | unassigned |
+| [R9O-16](R9O-16.md) | Page tables are aliased &'static mut, and map operations are unlocked | Low | aarch64 | unassigned |
+| [R9O-18](R9O-18.md) | VM tests: simulate real recursive addressing, cover error paths and asm layouts | Medium | aarch64 | unassigned |
+| [R9O-19](R9O-19.md) | Exception entry clobbers x0, shares one stack, and unmasks IRQ too early | No priority | aarch64 | M1 (done) |
+| [R9O-21](R9O-21.md) | Boot: put CPU state in known values, and report pre-MMU failures | No priority | aarch64 | M1 |
+| [R9O-22](R9O-22.md) | Device mappings overlap, and device helpers panic | Medium | aarch64 | M1 |
+| [R9O-23](R9O-23.md) | Mini UART uses BCM2835 pull registers that BCM2711 doesn't have | No priority | aarch64 | M1 |
+| [R9O-24](R9O-24.md) | Mailbox messages are malformed and read unsoundly | No priority | aarch64 | unassigned |
+| [R9O-25](R9O-25.md) | MMIO helpers are safe functions that can write anywhere | No priority | aarch64 | M1 |
+| [R9O-26](R9O-26.md) | Delete aarch64 dead and debug code | No priority | aarch64 | M1 |
+| [R9O-40](R9O-40.md) | check and clippy analyse a different target from build | No priority | Build and CI | unassigned |
+| [R9O-43](R9O-43.md) | Editing a kernel.ld template doesn't trigger a relink | No priority | Build and CI | unassigned |
+| [R9O-46](R9O-46.md) | QEMU invocation quirks in xtask | No priority | Build and CI | unassigned |
+| [R9O-52](R9O-52.md) | Boot identity map is a 1 GiB writable block that stays live until the first user process | Medium | aarch64 | unassigned |
+| [R9O-53](R9O-53.md) | map_phys_range leaves earlier pages mapped when it fails partway | No priority | aarch64 | unassigned |
+| [R9O-54](R9O-54.md) | Boot writes data with the MMU off but doesn't invalidate the caches before reading it cacheable | No priority | aarch64 | unassigned |
+| [R9O-55](R9O-55.md) | Kernel stack has no guard page, and a fault in the fatal path recurses silently | No priority | aarch64 | unassigned |
+| [R9O-57](R9O-57.md) | GICv2 driver and IRQ dispatch | No priority | aarch64 | M1 |
+| [R9O-58](R9O-58.md) | Generic timer tick | No priority | aarch64 | M1 |

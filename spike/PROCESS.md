@@ -1,0 +1,56 @@
+# Process
+
+## Roles
+
+- **Planner** (Claude Code, Fable): plans milestones, writes subtask briefs,
+  adjudicates reviews, merges.
+- **Implementer** (opencode, `llama-local/qwen-4`): one subtask per session.
+- **Reviewer**: a fresh session that did not write the change.
+- Escalation when a subtask fails two rounds: Claude Opus, then Fable. Opus
+  agents may also implement subtasks in parallel worktrees. The local GPU
+  runs one session at a time.
+
+## A subtask
+
+1. The planner writes the brief in the milestone file: goal, files, interface,
+   acceptance checks, what is out of scope.
+2. The implementer works on a branch `spike/m<n>-t<k>-<name>` cut from
+   `r9-spike1`.
+3. `spike/gate.sh` must pass.
+4. The reviewer reads the diff against the brief and writes
+   `reviews/M<n>-T<k>.md`: findings, each marked blocker or note, and a
+   verdict.
+5. Blockers go back to the implementer. Notes become `S-n` issues or are
+   dropped, the planner decides.
+6. When implementer and reviewer agree and the gate is clean, the planner
+   merges to `r9-spike1` as one commit, or a few if that reads better.
+7. The planner then rereads the remaining subtasks of the milestone and
+   adjusts them.
+
+## Gate
+
+`spike/gate.sh` runs: aarch64 build and clippy, a build of x86_64 and
+riscv64, `cargo xtask test`, and the QEMU boot check for each supported
+machine.
+
+## Code rules
+
+- No inline comments in new code. A concise doc comment on a module,
+  function or struct is fine. Existing comments stay, and are updated when
+  the code under them changes.
+- New aarch64 code uses `asm!`, not the `aarch64-cpu` crate.
+- No `Vec` by reflex: fixed arrays where the size is known.
+- Few build `cfg`s: gate at one module.
+- No workarounds: if the proper fix belongs to another subtask, reorder.
+- Names are r9's own. Plan 9's observable behaviour is the reference, not
+  its quirks.
+
+## Commits
+
+Subject under 70 characters, a short body saying why, then trailers:
+
+    Harness: <claude-code | opencode>
+    Model: <model id>
+    Reviewed-by-model: <model id>
+
+No `Signed-off-by`.
