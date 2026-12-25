@@ -95,6 +95,15 @@ pub fn putstr(s: &str) {
     }
 }
 
+/// Print a message on the early UART and halt.  Used for fatal errors before
+/// the MMU is on, where the normal panic handler cannot run.
+pub fn fatal(msg: &str) -> ! {
+    putstr(msg);
+    loop {
+        unsafe { core::arch::asm!("wfe", options(nostack, preserves_flags)) };
+    }
+}
+
 pub fn putu64h(v: u64) {
     putstr("0x");
     for i in 0..16 {

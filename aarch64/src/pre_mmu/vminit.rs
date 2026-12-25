@@ -13,7 +13,7 @@ use crate::{
         text_physrange,
     },
     param::KZERO,
-    pre_mmu::util::{putstr, putu64h},
+    pre_mmu::util::{fatal, putstr, putu64h},
     vm::{
         AccessPermission, Entry, IdentityVmTrait, Mair, PageAllocator, PageSize, PageTableError,
         PhysPage4K, RootPageTable, RootPageTableType, Shareable, Table, VaMapping,
@@ -24,7 +24,10 @@ use crate::{
 #[unsafe(no_mangle)]
 pub extern "C" fn init_vm(dtb_pa: u64) {
     // Parse the DTB before we set up memory so we can correctly map it
-    let dt = unsafe { DeviceTree::from_usize(dtb_pa as usize).unwrap() };
+    let dt = match unsafe { DeviceTree::from_usize(dtb_pa as usize) } {
+        Ok(dt) => dt,
+        Err(_) => fatal("error:vminit:init_vm: failed to parse device tree\n"),
+    };
     let dtb_physrange = PhysRange::with_pa_len(PhysAddr::new(dtb_pa), dt.size());
 
     putstr("\nvminit:init_vm: calling init_kernel_page_tables\n");
@@ -55,8 +58,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
         if let Ok(page_pa) = physpage_allocator.alloc_physpage() {
             (page_pa, unsafe { &mut *(page_pa.0 as *mut RootPageTable) })
         } else {
-            putstr("error:vminit:init_vm: failed to alloc root_kernelpt4\n");
-            panic!();
+            fatal("error:vminit:init_vm: failed to alloc root_kernelpt4\n");
         };
     root_page_table.entries[511] = Entry::table(root_page_table_pa);
 
@@ -88,8 +90,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             Err(err) => {
                 putstr("error:vminit:init_vm: map_phys_range failed: ");
                 putpagetableerror(err);
-                putstr("\n");
-                panic!();
+                fatal("\n");
             }
         };
     }
@@ -99,8 +100,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
     {
         putstr("error:vminit:init_vm: make_temp_mapping_tables: ");
         putpagetableerror(err);
-        putstr("\n");
-        panic!();
+        fatal("\n");
     }
 
     // puttable(&root_page_table);
@@ -118,8 +118,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
     let (physicalpt3_pa, physicalpt3) = if let Ok(page_pa) = physpage_allocator.alloc_physpage() {
         (page_pa, unsafe { &mut *(page_pa.0 as *mut Table) })
     } else {
-        putstr("error:vminit:init_vm: failed to alloc physicalpt3\n");
-        panic!();
+        fatal("error:vminit:init_vm: failed to alloc physicalpt3\n");
     };
     //.quad	(0*2*GiB)
     // + (PT_BLOCK|PT_AF|PT_AP_KERNEL_RW|PT_ISH|PT_UXN|PT_MAIR_NORMAL)	// [0] (for kernel)
@@ -136,8 +135,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
     let (physicalpt4_pa, physicalpt4) = if let Ok(page_pa) = physpage_allocator.alloc_physpage() {
         (page_pa, unsafe { &mut *(page_pa.0 as *mut RootPageTable) })
     } else {
-        putstr("error:vminit:init_vm: failed to alloc physicalpt4\n");
-        panic!();
+        fatal("error:vminit:init_vm: failed to alloc physicalpt4\n");
     };
     //.quad	(physicalpt3)
     // + (PT_AF|PT_PAGE)	// [0] (for kernel)

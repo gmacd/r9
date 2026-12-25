@@ -17,6 +17,11 @@ SPSR_EL3_D			= (1<<9)		// Debug exception
 
 HCR_EL2_RW			= (1<<31)
 
+CNTHCTL_EL2_EL1PCTEN		= (1<<0)
+CNTHCTL_EL2_EL1PCEN		= (1<<1)
+
+CPTR_EL2_RES1			= 0x33ff
+
 SPSR_EL2_M_EL1H			= (1<<2) | (1<<0)	// Exception level and SP: EL1h
 SPSR_EL2_F			= (1<<6)		// FIQ
 SPSR_EL2_I			= (1<<7)		// IRQ
@@ -28,6 +33,15 @@ CPACR_EL1_FPEN			= (1<<21) | (1<<20)	// Don't trap FPU instr at EL1,0
 SCTLR_EL1_I			= (1 << 12)		// Instruction access cacheability
 SCTLR_EL1_C			= (1 << 2)		// Data cacheability
 SCTLR_EL1_M			= (1 << 0)		// Enable MMU
+SCTLR_EL1_SA			= (1 << 3)
+SCTLR_EL1_SA0			= (1 << 4)
+SCTLR_EL1_SED			= (1 << 8)
+SCTLR_EL1_EOS			= (1 << 11)
+SCTLR_EL1_TSCXT			= (1 << 20)
+SCTLR_EL1_EIS			= (1 << 22)
+SCTLR_EL1_SPAN			= (1 << 23)
+SCTLR_EL1_nTLSMD		= (1 << 28)
+SCTLR_EL1_LSMAOE		= (1 << 29)
 
 // This defines the kernel's virtual address location.
 // This value splits a 48 bit address space exactly in half, with the half
@@ -46,11 +60,9 @@ start:
 	// principle.
 
 	// x27: DTB address (physical address)
-	// x28: Entrypoint address
 	// x29: Frame pointer
 	// x30: Link register
 	mov	x27, x0			// Cache dtb pointer so we can pass to main9 later
-	mov	x28, x4			// Cache entrypoint (offset)
 
 	// All cores other than 0 should just hang
 	mrs	x0, mpidr_el1
@@ -74,6 +86,7 @@ start:
 	beq	el2
 
 	// Must be EL3, so prepare jump to EL2
+	msr	cptr_el3, xzr
 	ldr	x0, =(SCR_EL3_NS|SCR_EL3_SMD|SCR_EL3_HCE|SCR_EL3_RW)
 	msr	scr_el3, x0
 	ldr	x0, =(SPSR_EL3_M_EL2H|SPSR_EL3_F|SPSR_EL3_I|SPSR_EL3_A|SPSR_EL3_D)
@@ -82,18 +95,25 @@ start:
 	// Return to EL2
 	adr	x0, el2
 	msr	elr_el3, x0
+	isb
 	eret
 
 el2:	// Now in EL2, so prepare jump to EL1
 	// Enable AArch64 in EL1
 	ldr	x0, =HCR_EL2_RW
 	msr	hcr_el2, x0
+	ldr	x0, =(CNTHCTL_EL2_EL1PCTEN|CNTHCTL_EL2_EL1PCEN)
+	msr	cnthctl_el2, x0
+	msr	cntvoff_el2, xzr
+	ldr	x0, =CPTR_EL2_RES1
+	msr	cptr_el2, x0
 	ldr	x0, =(SPSR_EL2_M_EL1H|SPSR_EL2_F|SPSR_EL2_I|SPSR_EL2_A|SPSR_EL2_D)
 	msr	spsr_el2, x0
 
 	// Return to EL1
 	adr	x0, el1
 	msr	elr_el2, x0
+	isb
 	eret
 
 el1:	// In EL1
@@ -126,16 +146,13 @@ el1:	// In EL1
 
 	// Force changes to be be seen before MMU enabled, then enable MMU
 	dsb sy
-	mrs	x0, sctlr_el1
-	ldr	x1, =(SCTLR_EL1_I|SCTLR_EL1_C|SCTLR_EL1_M)
-	orr	x0, x0, x1
+	ldr	x0, =(SCTLR_EL1_LSMAOE|SCTLR_EL1_nTLSMD|SCTLR_EL1_SPAN|SCTLR_EL1_EIS|SCTLR_EL1_TSCXT|SCTLR_EL1_I|SCTLR_EL1_EOS|SCTLR_EL1_SED|SCTLR_EL1_SA0|SCTLR_EL1_SA|SCTLR_EL1_C|SCTLR_EL1_M)
 	msr	sctlr_el1, x0		// Enable MMU!
 
 	// Force changes to be be seen by next instruction.
 	// At this point the PC is still in the lower half, so we need to jump
 	// up to the higher half.
 	isb
-	mrs	x0, elr_el1
 	ldr	x20, =(higher_half)
 	br	x20
 
