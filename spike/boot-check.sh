@@ -1,6 +1,6 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
-# usage: boot-check.sh <machine>   (raspi4b | virt)
+# usage: boot-check.sh <machine>   (raspi4b | virt | virt-8g)
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.
 # If spike/boot-expect/<machine>.in exists, its contents are typed at the
@@ -19,6 +19,8 @@ raspi4b)
         -serial null -serial stdio ;;
 virt)
     set -- -M virt,gic-version=2 -cpu cortex-a72 -m 1G -serial stdio ;;
+virt-8g)
+    set -- -M virt,gic-version=2 -cpu cortex-a72 -m 8G -serial stdio ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
