@@ -7,13 +7,13 @@ use crate::{
     kmem::{from_ptr_to_physaddr_offset_from_kzero, physaddr_as_ptr_mut_offset_from_kzero},
     pagealloc,
     param::KZERO,
-    trap::{splhi, splx},
 };
 use bitstruct::bitstruct;
 use core::{arch::asm, fmt, ptr, sync::atomic::Ordering};
 use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use port::{
+    arch::{splhi, splx},
     maths::round_up2_usize,
     mem::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
     pagealloc::PageAllocError,

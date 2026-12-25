@@ -3,7 +3,7 @@
 //! their interrupt handlers with [`input`], and readers drain with
 //! [`getb`].
 
-use crate::mcslock::Lock;
+use crate::mcslock::IrqLock;
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ pub trait Uart: Sync {
     fn getb(&self) -> Option<u8>;
 }
 
-static CONS: Lock<Option<&'static dyn Uart>> = Lock::new("cons", None);
+static CONS: IrqLock<Option<&'static dyn Uart>> = IrqLock::new("cons", None);
 
 /// Console is what should be used in almost all cases, as it ensures threadsafe
 /// use of the console.

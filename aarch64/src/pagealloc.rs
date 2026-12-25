@@ -12,7 +12,7 @@ use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
-use port::{mcslock::Lock, mem::PAGE_SIZE_4K, println};
+use port::{mcslock::IrqLock, mem::PAGE_SIZE_4K, println};
 
 /// The bitmap page allocator: 128 bitmaps of 4 KiB each.  The bitmap costs
 /// 512 KiB of static memory and tracks 16 GiB of 4 KiB pages, which is the
@@ -27,7 +27,7 @@ const TRACKED_BYTES: usize = NUM_BITMAPS * BITMAP_SIZE * 8 * PAGE_SIZE_4K;
 /// handful of memory regions; any beyond this are left out.
 const MAX_MEMORY_RANGES: usize = 16;
 
-static PAGE_ALLOC: Lock<BitmapPageAlloc<NUM_BITMAPS, BITMAP_SIZE>> = Lock::new(
+static PAGE_ALLOC: IrqLock<BitmapPageAlloc<NUM_BITMAPS, BITMAP_SIZE>> = IrqLock::new(
     "page_alloc",
     const { BitmapPageAlloc::<NUM_BITMAPS, BITMAP_SIZE>::new_all_allocated(PAGE_SIZE_4K) },
 );

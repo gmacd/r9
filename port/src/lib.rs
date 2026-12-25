@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod allocator;
+pub mod arch;
 pub mod bitmapalloc;
 pub mod dat;
 pub mod devcons;

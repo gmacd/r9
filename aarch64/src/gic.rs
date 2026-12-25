@@ -8,13 +8,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use port::Result;
 use port::fdt::{DeviceTree, Node};
-use port::mcslock::Lock;
+use port::mcslock::IrqLock;
 use port::mem::PhysRange;
 use port::println;
 
 use crate::deviceutil::map_device_register;
 use crate::io::Mmio;
-use crate::trap::{splhi, splx};
 use crate::vm;
 
 const GICD_CTLR: usize = 0x000;
@@ -82,19 +81,10 @@ struct Gic {
     handlers: [Option<Handler>; MAX_IDS],
 }
 
-static GIC: Lock<Gic> = Lock::new("gic", Gic { regs: None, handlers: [None; MAX_IDS] });
-
-/// Call `f` with the GIC state locked.  IRQ is masked while the lock is held,
-/// because `irq` takes the same lock.
-fn with_gic<R>(f: impl FnOnce(&mut Gic) -> R) -> R {
-    let status = splhi();
-    let result = GIC.with(f);
-    splx(status);
-    result
-}
+static GIC: IrqLock<Gic> = IrqLock::new("gic", Gic { regs: None, handlers: [None; MAX_IDS] });
 
 fn regs() -> Regs {
-    with_gic(|gic| gic.regs).expect("gic: not initialised")
+    GIC.with(|gic| gic.regs).expect("gic: not initialised")
 }
 
 /// The GIC's reg entry at `index`, from either GICv2 compatible string: the
@@ -154,13 +144,13 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     cpu.write32(GICC_CTLR, CTLR_ENABLE);
     dist.write32(GICD_CTLR, CTLR_ENABLE);
 
-    with_gic(|gic| gic.regs = Some(Regs { dist, cpu, num_ids }));
+    GIC.with(|gic| gic.regs = Some(Regs { dist, cpu, num_ids }));
     Ok(())
 }
 
 /// Enable interrupt `id`, and call `handler` each time it is taken.
 pub fn enable(id: usize, handler: Handler) {
-    with_gic(|gic| {
+    GIC.with(|gic| {
         let regs = gic.regs.expect("gic: not initialised");
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
         assert!(gic.handlers[id].is_none(), "gic: interrupt {id} already has a handler");
@@ -171,7 +161,7 @@ pub fn enable(id: usize, handler: Handler) {
 
 /// Disable interrupt `id` and forget its handler.
 pub fn disable(id: usize) {
-    with_gic(|gic| {
+    GIC.with(|gic| {
         let regs = gic.regs.expect("gic: not initialised");
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
         regs.dist.write32(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
@@ -182,7 +172,7 @@ pub fn disable(id: usize) {
 /// Handle an IRQ exception: acknowledge the interrupt, call its handler with
 /// the GIC lock released, and signal end of interrupt after it returns.
 pub fn irq() {
-    let ack = with_gic(|gic| {
+    let ack = GIC.with(|gic| {
         let cpu = gic.regs.expect("gic: not initialised").cpu;
 
         let iar = cpu.read32(GICC_IAR);

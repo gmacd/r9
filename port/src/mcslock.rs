@@ -92,9 +92,10 @@ impl MCSLock {
     }
 }
 
-/// A lock protecting a `T`.  Whichever thread holds the lock uses the
-/// `T`, so a lock can only be shared between threads if `T` can be sent
-/// between them.
+/// A lock protecting a `T`, for data never touched from an interrupt
+/// handler; use [`IrqLock`] for data that is.  Whichever thread holds the
+/// lock uses the `T`, so a lock can only be shared between threads if `T`
+/// can be sent between them.
 pub struct Lock<T: ?Sized> {
     lock: MCSLock,
     data: UnsafeCell<T>,
@@ -128,6 +129,27 @@ impl<T> Lock<T> {
     }
 }
 
+/// A lock that masks interrupts while it is held, for data that interrupt
+/// handlers touch.
+pub struct IrqLock<T: ?Sized> {
+    lock: Lock<T>,
+}
+
+impl<T> IrqLock<T> {
+    pub const fn new(name: &'static str, data: T) -> IrqLock<T> {
+        IrqLock { lock: Lock::new(name, data) }
+    }
+
+    /// Call `f` with the data locked and interrupts masked, then release the
+    /// lock and restore the interrupt state.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let status = crate::arch::splhi();
+        let result = self.lock.with(f);
+        crate::arch::splx(status);
+        result
+    }
+}
+
 pub struct LockGuard<'a, T: ?Sized + 'a> {
     lock: &'a MCSLock,
     node: *mut LockNode,
@@ -157,11 +179,36 @@ impl<T: ?Sized> Drop for LockGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch::{islo, splhi, splx};
     use std::sync::Barrier;
     use std::thread;
 
     const THREADS: usize = 4;
     const INCREMENTS: usize = 1000;
+
+    #[test]
+    fn irq_lock_masks_interrupts_while_it_holds_the_lock() {
+        let lock: IrqLock<usize> = IrqLock::new("irq", 0);
+        assert!(islo());
+        lock.with(|counter| {
+            *counter += 1;
+            assert!(!islo());
+        });
+        assert!(islo());
+    }
+
+    #[test]
+    fn irq_lock_keeps_interrupts_masked_when_they_were_already() {
+        let lock: IrqLock<usize> = IrqLock::new("irq", 0);
+        let status = splhi();
+        lock.with(|counter| {
+            *counter += 1;
+            assert!(!islo());
+        });
+        assert!(!islo());
+        splx(status);
+        assert!(islo());
+    }
 
     #[test]
     fn counter_under_contention() {

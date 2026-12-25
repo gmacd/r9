@@ -6,6 +6,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod arch;
 mod cpu;
 mod dat;
 mod devcons;

@@ -121,6 +121,7 @@ mod entry {
 }
 
 /// IRQ mask bit in DAIF.
+#[cfg(not(test))]
 const DAIF_I: u64 = 1 << 7;
 
 pub fn init() {
@@ -265,43 +266,67 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     panic!("Unhandled {} from {}", KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IntrStatus {
-    Disabled,
-    Enabled,
+/// Unmask IRQs.
+pub fn spllo() {
+    // SAFETY: clears this CPU's IRQ mask bit in DAIF.
+    unsafe { asm!("msr DAIFClr, #2", options(nomem, nostack, preserves_flags)) };
 }
 
-/// Returns true if IRQs are enabled.
-pub fn islo() -> bool {
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_splhi() -> bool {
     let daif: u64;
+    // SAFETY: reads DAIF and sets its IRQ mask bit, touching nothing else.
+    unsafe {
+        asm!("mrs {daif}, daif", daif = out(reg) daif, options(nomem, nostack, preserves_flags));
+        asm!("msr DAIFSet, #2", options(nomem, nostack, preserves_flags));
+    }
+    daif & DAIF_I == 0
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_splx(enabled: bool) {
+    // SAFETY: sets or clears this CPU's IRQ mask bit in DAIF.
+    unsafe {
+        if enabled {
+            asm!("msr DAIFClr, #2", options(nomem, nostack, preserves_flags));
+        } else {
+            asm!("msr DAIFSet, #2", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_islo() -> bool {
+    let daif: u64;
+    // SAFETY: reads DAIF, touching nothing else.
     unsafe {
         asm!("mrs {daif}, daif", daif = out(reg) daif, options(nomem, nostack, preserves_flags))
     };
     daif & DAIF_I == 0
 }
 
-/// Enable IRQs, returning the previous status.
-pub fn spllo() -> IntrStatus {
-    let prev = intrstatus();
-    unsafe { asm!("msr DAIFClr, #2", options(nomem, nostack, preserves_flags)) };
-    prev
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MASKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// Disable IRQs, returning the previous status.
-pub fn splhi() -> IntrStatus {
-    let prev = intrstatus();
-    unsafe { asm!("msr DAIFSet, #2", options(nomem, nostack, preserves_flags)) };
-    prev
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_splhi() -> bool {
+    TEST_MASKED.with(|masked| !masked.replace(true))
 }
 
-/// Set the IRQ status to `x`, returning the previous status.
-pub fn splx(x: IntrStatus) -> IntrStatus {
-    match x {
-        IntrStatus::Disabled => splhi(),
-        IntrStatus::Enabled => spllo(),
-    }
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_splx(enabled: bool) {
+    TEST_MASKED.with(|masked| masked.set(!enabled));
 }
 
-fn intrstatus() -> IntrStatus {
-    if islo() { IntrStatus::Enabled } else { IntrStatus::Disabled }
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_islo() -> bool {
+    TEST_MASKED.with(|masked| !masked.get())
 }
