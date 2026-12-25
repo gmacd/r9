@@ -12,12 +12,24 @@ use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
-use port::{mcslock::Lock, mem::PAGE_SIZE_4K};
+use port::{mcslock::Lock, mem::PAGE_SIZE_4K, println};
 
-/// Set up bitmap page allocator assuming everything is allocated.
-static PAGE_ALLOC: Lock<BitmapPageAlloc<32, PAGE_SIZE_4K>> = Lock::new(
+/// The bitmap page allocator: 128 bitmaps of 4 KiB each.  The bitmap costs
+/// 512 KiB of static memory and tracks 16 GiB of 4 KiB pages, which is the
+/// whole of the Pi 500+'s RAM.
+const NUM_BITMAPS: usize = 128;
+const BITMAP_SIZE: usize = PAGE_SIZE_4K;
+
+/// The number of bytes of memory the bitmaps track.
+const TRACKED_BYTES: usize = NUM_BITMAPS * BITMAP_SIZE * 8 * PAGE_SIZE_4K;
+
+/// The most memory ranges taken from the device tree.  Trees describe only a
+/// handful of memory regions; any beyond this are left out.
+const MAX_MEMORY_RANGES: usize = 16;
+
+static PAGE_ALLOC: Lock<BitmapPageAlloc<NUM_BITMAPS, BITMAP_SIZE>> = Lock::new(
     "page_alloc",
-    const { BitmapPageAlloc::<32, PAGE_SIZE_4K>::new_all_allocated(PAGE_SIZE_4K) },
+    const { BitmapPageAlloc::<NUM_BITMAPS, BITMAP_SIZE>::new_all_allocated(PAGE_SIZE_4K) },
 );
 
 /// The bitmap allocator has all pages marked as allocated initially.  We'll
@@ -28,18 +40,69 @@ pub fn init_page_allocator(
     dt: &DeviceTree,
     used_ranges: impl Iterator<Item = PhysRange>,
 ) -> Result<(), PageAllocError> {
-    // Free unused pages in mem that aren't covered by the memory map.  Assumes
-    // that custom_map is sorted.
-    let Some(available_mem) = dt
-        .find_device_type("memory")
-        .flat_map(|memory| dt.property_translated_reg_iter(memory).flat_map(|r| r.regblock()))
-        .map(|memory| PhysRange::from(&memory))
-        .next()
-    else {
+    let mut memory = [None; MAX_MEMORY_RANGES];
+    let mut num_memory = 0;
+    'nodes: for node in dt.find_device_type("memory") {
+        for reg in dt.property_translated_reg_iter(node).flat_map(|reg| reg.regblock()) {
+            let range = PhysRange::from(&reg);
+            if range.size() == 0 {
+                continue;
+            }
+            if num_memory == MAX_MEMORY_RANGES {
+                break 'nodes;
+            }
+            memory[num_memory] = Some(range);
+            num_memory += 1;
+        }
+    }
+    if num_memory == 0 {
         panic!("error:pagealloc:free_unused_ranges: can't get memory from dtb\n");
-    };
+    }
 
-    PAGE_ALLOC.with(|page_alloc| page_alloc.free_unused_ranges(available_mem, used_ranges))
+    let left_out = clamp_to_tracked(&mut memory);
+    if left_out != 0 {
+        println!(
+            "r9: warning: {left_out} bytes of memory left out, more than the page allocator can track"
+        );
+    }
+
+    let reserved = dt.memreserve_ranges().chain(dt.reserved_memory_ranges());
+
+    PAGE_ALLOC.with(|page_alloc| {
+        page_alloc.free_unused_ranges(memory.into_iter().flatten(), reserved, used_ranges)
+    })
+}
+
+/// The bitmaps track a span of memory from the lowest address upwards.  If
+/// the memory ranges span more than the bitmaps can track, keep the ranges
+/// from the bottom of memory up to the limit the bitmaps cover, truncate the
+/// range that crosses the limit, and drop the ranges beyond it.  Return how
+/// many bytes of memory were left out.
+fn clamp_to_tracked(memory: &mut [Option<PhysRange>; MAX_MEMORY_RANGES]) -> u64 {
+    let mut min_addr = PhysAddr::new(u64::MAX);
+    let mut max_addr = PhysAddr::new(0);
+    for range in memory.iter().flatten() {
+        min_addr = min_addr.min(range.start);
+        max_addr = max_addr.max(range.end);
+    }
+    let limit = min_addr + TRACKED_BYTES as u64;
+    if max_addr <= limit {
+        return 0;
+    }
+
+    let mut left_out = 0u64;
+    for slot in memory.iter_mut() {
+        if let Some(range) = slot {
+            if range.start >= limit {
+                left_out += range.size() as u64;
+                *slot = None;
+            } else if range.end > limit {
+                left_out += range.end.addr() - limit.addr();
+                range.end = limit;
+            }
+        }
+    }
+    left_out
 }
 
 /// Try to allocate a physical page.  Note that this is NOT mapped.
@@ -50,4 +113,43 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
 /// Return a tuple of (bytes used, total bytes available) based on the page allocator.
 pub fn usage_bytes() -> (usize, usize) {
     PAGE_ALLOC.with(|page_alloc| page_alloc.usage_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 8 GiB of RAM starting at 1 GiB, as QEMU's virt machine with -m 8G
+    /// describes it: within the 16 GiB the bitmaps track.
+    #[test]
+    fn clamp_leaves_memory_that_fits() {
+        let mut memory = [None; MAX_MEMORY_RANGES];
+        memory[0] = Some(PhysRange::with_end(0x4000_0000, 0x2_4000_0000));
+        assert_eq!(clamp_to_tracked(&mut memory), 0);
+        assert_eq!(memory[0], Some(PhysRange::with_end(0x4000_0000, 0x2_4000_0000)));
+    }
+
+    /// 20 GiB of RAM from 0: the 4 GiB past the 16 GiB limit are left out,
+    /// and the range is truncated to the limit.
+    #[test]
+    fn clamp_truncates_the_range_that_crosses_the_limit() {
+        let mut memory = [None; MAX_MEMORY_RANGES];
+        memory[0] = Some(PhysRange::with_end(0, 0x5_0000_0000));
+        assert_eq!(clamp_to_tracked(&mut memory), 0x1_0000_0000);
+        assert_eq!(memory[0], Some(PhysRange::with_end(0, 0x4_0000_0000)));
+    }
+
+    /// A range within the limit, a range crossing it, and a range beyond it:
+    /// the last is dropped whole, the middle one truncated.
+    #[test]
+    fn clamp_drops_the_ranges_beyond_the_limit() {
+        let mut memory = [None; MAX_MEMORY_RANGES];
+        memory[0] = Some(PhysRange::with_end(0, 0x1_0000_0000));
+        memory[1] = Some(PhysRange::with_end(0x3_0000_0000, 0x4_2000_0000));
+        memory[2] = Some(PhysRange::with_end(0x6_0000_0000, 0x6_1000_0000));
+        assert_eq!(clamp_to_tracked(&mut memory), 0x2000_0000 + 0x1000_0000);
+        assert_eq!(memory[0], Some(PhysRange::with_end(0, 0x1_0000_0000)));
+        assert_eq!(memory[1], Some(PhysRange::with_end(0x3_0000_0000, 0x4_0000_0000)));
+        assert_eq!(memory[2], None);
+    }
 }

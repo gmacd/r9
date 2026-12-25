@@ -3,6 +3,7 @@ use port::mem::PhysRange;
 
 static TEST1_DTB: &[u8] = include_bytes!("../lib/test/fdt/test1.dtb");
 static TEST2_DTB: &[u8] = include_bytes!("../lib/test/fdt/test2.dtb");
+static TEST3_DTB: &[u8] = include_bytes!("../lib/test/fdt/test3.dtb");
 
 #[test]
 fn find_by_path() {
@@ -248,6 +249,42 @@ fn get_node_reg() {
     assert_eq!(reg, dt.find_compatible_reg("arm,pl011", 0).unwrap());
 
     assert_eq!(dt.node_reg(uart, 1), None);
+}
+
+/// The reservation block: one entry in the Raspberry Pi tree, none in the
+/// Pi 3 tree, and one in the test3 tree.
+#[test]
+fn get_memreserve_ranges() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+    let reserves = dt.memreserve_ranges().collect::<Vec<PhysRange>>();
+    assert_eq!(reserves, vec![PhysRange::with_end(0x0, 0x1000)]);
+
+    let dt = DeviceTree::new(TEST2_DTB).unwrap();
+    assert!(dt.memreserve_ranges().next().is_none());
+
+    let dt = DeviceTree::new(TEST3_DTB).unwrap();
+    let reserves = dt.memreserve_ranges().collect::<Vec<PhysRange>>();
+    assert_eq!(reserves, vec![PhysRange::with_end(0x8000_0000, 0x8000_2000)]);
+}
+
+/// The Raspberry Pi 3 tree's reserved-memory child has no reg, so nothing
+/// is reserved.  The test3 tree has a firmware range, a multi-cell cma
+/// range, and a child without a reg.
+#[test]
+fn get_reserved_memory_ranges() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+    assert!(dt.reserved_memory_ranges().next().is_none());
+
+    let dt = DeviceTree::new(TEST3_DTB).unwrap();
+    let reserved = dt.reserved_memory_ranges().collect::<Vec<PhysRange>>();
+    assert_eq!(
+        reserved,
+        vec![
+            PhysRange::with_end(0x8000_0000, 0x8000_2000),
+            PhysRange::with_end(0x9000_0000, 0x9010_0000),
+            PhysRange::with_end(0x1_0000_0000, 0x1_0020_0000),
+        ]
+    );
 }
 
 #[test]

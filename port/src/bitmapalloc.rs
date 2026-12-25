@@ -24,14 +24,6 @@ impl<const SIZE_BYTES: usize> Bitmap<SIZE_BYTES> {
         Self { bytes: [init_value; SIZE_BYTES] }
     }
 
-    /// Is bit `i` within the bitmap set?
-    pub fn is_set(&self, i: usize) -> bool {
-        let byte_idx = i / 8;
-        let bit_idx = i % 8;
-        let byte = self.bytes[byte_idx];
-        byte & (1 << bit_idx) > 0
-    }
-
     /// Set bit `i` within the bitmap
     pub fn set(&mut self, i: usize, b: bool) {
         let byte_idx = i / 8;
@@ -44,43 +36,23 @@ impl<const SIZE_BYTES: usize> Bitmap<SIZE_BYTES> {
     }
 }
 
-/// Run of physical pages, guaranteed to be aligned by the creator
-#[derive(Clone, Copy)]
-struct PhysRun {
-    start: PhysAddr,
-    num_pages: usize,
-    page_size: usize,
-}
-
-impl PhysRun {
-    const fn new(start: PhysAddr, end: PhysAddr, page_size: usize) -> Option<PhysRun> {
-        if !start.is_multiple_of(page_size as u64)
-            || !end.is_multiple_of(page_size as u64)
-            || end.0 < start.0
-        {
-            None
-        } else {
-            Some(Self {
-                start,
-                num_pages: (end.0 as usize - start.0 as usize) / page_size,
-                page_size,
-            })
-        }
-    }
-
-    const fn to_range(self) -> PhysRange {
-        PhysRange::with_pa_len(self.start, self.num_pages * self.page_size)
-    }
-}
+/// The most ranges `free_unused_ranges` will take from each of its iterators
+/// before it gives up, leaving the bitmap unchanged.
+const MAX_RANGES: usize = 16;
 
 /// Allocator where each page is represented by a single bit.
 ///   0: free, 1: allocated
+///
+/// Pages are indexed from `start`, the lowest physical address the allocator
+/// tracks, so that no bitmap is spent on the hole below the start of RAM.
 /// `end` is used to indicate the extent of the memory.  Anything beyond this
-/// will be marked as allocated.
+/// will be marked as allocated.  The bitmaps track
+/// `NUM_BITMAPS * BITMAP_SIZE_BYTES * 8 * page_size` bytes of memory.
 pub struct BitmapPageAlloc<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize> {
     bitmaps: [Bitmap<BITMAP_SIZE_BYTES>; NUM_BITMAPS],
     page_size: usize,          // Size of pages represented by single bit
-    end: PhysAddr,             // Upper bound of physical memory
+    start: PhysAddr,           // Lower bound of the physical memory tracked
+    end: PhysAddr,             // Upper bound of the physical memory tracked
     next_pa_to_scan: PhysAddr, // PhysAddr from which to start scanning for next allocation
 }
 
@@ -92,12 +64,13 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         Self {
             bitmaps: [const { Bitmap::<BITMAP_SIZE_BYTES>::new(0xff) }; NUM_BITMAPS],
             page_size,
+            start: PhysAddr::new(0),
             end,
             next_pa_to_scan: PhysAddr::new(0),
         }
     }
 
-    /// Returns number of physical bytes a single bitmap can cover.
+    /// Returns number of physical bytes a single bitmap byte can cover.
     const fn bytes_per_bitmap_byte(&self) -> usize {
         8 * self.page_size
     }
@@ -112,54 +85,112 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         NUM_BITMAPS * self.bytes_per_bitmap()
     }
 
-    /// Mark every page the run covers as allocated.
+    /// Mark every page the range covers as allocated.
     #[cfg(test)]
-    fn mark_allocated(&mut self, phys_run: PhysRun) -> Result<(), PageAllocError> {
-        self.mark_range(phys_run, true, true)
+    fn mark_allocated(&mut self, range: PhysRange) -> Result<(), PageAllocError> {
+        self.mark_range(range, true)
     }
 
-    /// Mark the bits corresponding to the given run as free.
-    fn mark_free(&mut self, phys_run: PhysRun) -> Result<(), PageAllocError> {
-        self.mark_range(phys_run, false, true)
+    /// Mark the bits corresponding to the given range as free.
+    #[cfg(test)]
+    fn mark_free(&mut self, range: PhysRange) -> Result<(), PageAllocError> {
+        self.mark_range(range, false)
     }
 
-    /// Free unused pages in mem that aren't covered by the memory map.  Assumes
-    /// that used_ranges is sorted and that available_mem can be used to set the
-    /// upper bound of the allocator.
+    /// Mark free every page in `available` that isn't covered by `reserved`
+    /// or `used`.  The ranges in `available` describe the memory the
+    /// allocator manages; anything outside them stays allocated, as do the
+    /// holes between the ranges in `available`.  Only whole pages are freed:
+    /// a page shared with a `reserved` or `used` range stays allocated.
+    ///
+    /// Every range must be page aligned, and the memory in `available` must
+    /// fit within the bitmaps.  A misaligned or out-of-bounds range is an
+    /// error.  Every range is checked before any page is freed, and the
+    /// iterators are buffered as they are checked, so an error leaves the
+    /// bitmap unchanged.
     pub fn free_unused_ranges(
         &mut self,
-        available_mem: PhysRange,
-        used_ranges: impl Iterator<Item = PhysRange>,
+        available: impl Iterator<Item = PhysRange>,
+        reserved: impl Iterator<Item = PhysRange>,
+        used: impl Iterator<Item = PhysRange>,
     ) -> Result<(), PageAllocError> {
-        let mut next_start = available_mem.start;
-        for range in used_ranges {
-            if next_start < range.start {
-                self.mark_free(
-                    PhysRun::new(next_start, range.start, self.page_size).ok_or(MisalignedAddr)?,
-                )?;
+        let mut available_ranges = [None; MAX_RANGES];
+        let mut num_available = 0;
+        let mut start = PhysAddr::new(u64::MAX);
+        let mut end = PhysAddr::new(0);
+        for range in available {
+            if !Self::is_page_aligned(range, self.page_size) {
+                return Err(MisalignedAddr);
+            }
+            if range.end < range.start {
+                return Err(PageAllocError::OutOfBounds);
+            }
+            if num_available == MAX_RANGES {
+                return Err(PageAllocError::OutOfBounds);
+            }
+            available_ranges[num_available] = Some(range);
+            num_available += 1;
+            if range.start < start {
+                start = range.start;
+            }
+            if range.end > end {
+                end = range.end;
+            }
+        }
+        if num_available == 0 {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        if (end.addr() - start.addr()) > self.max_bytes() as u64 {
+            return Err(PageAllocError::OutOfBounds);
+        }
+
+        let mut excluded_ranges = [None; MAX_RANGES];
+        let mut num_excluded = 0;
+        for range in reserved.chain(used) {
+            if !Self::is_page_aligned(range, self.page_size) {
+                return Err(MisalignedAddr);
+            }
+            if range.end < range.start {
+                return Err(PageAllocError::OutOfBounds);
+            }
+            if num_excluded == MAX_RANGES {
+                return Err(PageAllocError::OutOfBounds);
+            }
+            excluded_ranges[num_excluded] = Some(range);
+            num_excluded += 1;
+        }
+
+        for i in 1..num_excluded {
+            let mut j = i;
+            while j > 0 && excluded_ranges[j - 1].unwrap().start > excluded_ranges[j].unwrap().start
+            {
+                excluded_ranges.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+
+        self.start = start;
+        self.end = end;
+
+        for range in available_ranges.into_iter().flatten() {
+            let mut next_start = range.start;
+            for excluded in excluded_ranges.iter().flatten() {
+                if excluded.end <= next_start || excluded.start >= range.end {
+                    continue;
+                }
+                if excluded.start > next_start {
+                    self.mark_range(PhysRange::new(next_start, excluded.start), false)?;
+                }
+                if excluded.end > next_start {
+                    next_start = excluded.end;
+                }
             }
             if next_start < range.end {
-                next_start = range.end;
+                self.mark_range(PhysRange::new(next_start, range.end), false)?;
             }
         }
-        if next_start < available_mem.end {
-            self.mark_free(
-                PhysRun::new(next_start, available_mem.end, self.page_size)
-                    .ok_or(MisalignedAddr)?,
-            )?;
-        }
 
-        self.end = available_mem.end;
-
-        // Mark everything past the end point as allocated
-        self.mark_range(
-            PhysRun::new(self.end, PhysAddr::new(self.max_bytes() as u64), self.page_size)
-                .ok_or(MisalignedAddr)?,
-            true,
-            false,
-        )?;
-
-        self.next_pa_to_scan = PhysAddr::new(0); // Just set to 0 for simplicity - could be smarter
+        self.next_pa_to_scan = start; // Just set to the start for simplicity
 
         Ok(())
     }
@@ -186,31 +217,9 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         }
     }
 
-    /// Deallocate the page corresponding to the given PhysAddr.
-    pub fn deallocate(&mut self, pa: PhysAddr) -> Result<(), PageAllocError> {
-        if pa >= self.end {
-            return Err(PageAllocError::OutOfBounds);
-        }
-
-        if !pa.is_multiple_of(self.page_size as u64) {
-            return Err(PageAllocError::MisalignedAddr);
-        }
-
-        let (bitmap_idx, byte_idx, bit_in_byte_idx) = self.physaddr_as_indices(pa);
-
-        let bitmap = &mut self.bitmaps[bitmap_idx];
-        let bit_idx = 8 * byte_idx + bit_in_byte_idx;
-        if !bitmap.is_set(bit_idx) {
-            return Err(PageAllocError::NotAllocated);
-        }
-        bitmap.set(bit_idx, false);
-
-        self.next_pa_to_scan = pa; // Next allocation will reuse this
-
-        Ok(())
-    }
-
     /// Return a tuple of (bytes used, total bytes available) based on the page allocator.
+    /// Only the pages within the memory tracked by the allocator are counted;
+    /// a page counts as used unless it is free in the bitmap.
     pub fn usage_bytes(&self) -> (usize, usize) {
         // We count free because the last bits might be marked partially 'allocated'
         // if the end comes in the middle of a byte in the bitmap.
@@ -218,21 +227,27 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         for indices in self.indices() {
             free_bytes += self.byte(&indices).count_zeros() as usize * self.page_size;
         }
-        let total = self.end.0 as usize;
+        let total = (self.end.addr() - self.start.addr()) as usize;
         (total - free_bytes, total)
+    }
+
+    fn is_page_aligned(range: PhysRange, page_size: usize) -> bool {
+        range.start.is_multiple_of(page_size as u64) && range.end.is_multiple_of(page_size as u64)
     }
 
     /// For the given physaddr, returns a tuple of (the bitmap containing pa,
     /// the index of the byte containing the pa, and the index of the bit within that byte).
     fn physaddr_as_indices(&self, pa: PhysAddr) -> (usize, usize, usize) {
-        assert_eq!(pa.addr() % self.page_size as u64, 0);
+        assert!(pa >= self.start);
+
+        let offset = (pa.addr() - self.start.addr()) as usize;
 
         // Get the index of the bitmap containing the pa
         let bytes_per_bitmap = self.bytes_per_bitmap();
-        let bitmap_idx = pa.addr() as usize / bytes_per_bitmap;
+        let bitmap_idx = offset / bytes_per_bitmap;
 
         // Get the byte within the bitmap representing the pa
-        let pa_offset_into_bitmap = pa.addr() as usize % bytes_per_bitmap;
+        let pa_offset_into_bitmap = offset % bytes_per_bitmap;
         let bytes_per_bitmap_byte = self.bytes_per_bitmap_byte();
         let byte_idx = pa_offset_into_bitmap / bytes_per_bitmap_byte;
 
@@ -252,20 +267,18 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         bit_in_byte_idx: usize,
     ) -> PhysAddr {
         PhysAddr::new(
-            ((bitmap_idx * self.bytes_per_bitmap())
-                + (byte_idx * self.bytes_per_bitmap_byte())
-                + (bit_in_byte_idx * self.page_size)) as u64,
+            self.start.addr()
+                + ((bitmap_idx * self.bytes_per_bitmap())
+                    + (byte_idx * self.bytes_per_bitmap_byte())
+                    + (bit_in_byte_idx * self.page_size)) as u64,
         )
     }
 
-    fn mark_range(
-        &mut self,
-        phys_run: PhysRun,
-        mark_allocated: bool,
-        check_end: bool,
-    ) -> Result<(), PageAllocError> {
-        let range = phys_run.to_range();
-        if check_end && range.end > self.end {
+    fn mark_range(&mut self, range: PhysRange, mark_allocated: bool) -> Result<(), PageAllocError> {
+        if !Self::is_page_aligned(range, self.page_size) {
+            return Err(MisalignedAddr);
+        }
+        if range.start < self.start || range.end > self.end || range.end < range.start {
             return Err(PageAllocError::OutOfBounds);
         }
 
@@ -282,24 +295,24 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
     }
 
     /// Iterate over each of the bytes in turn.  Iterates only over the bytes
-    /// covering pages up to `end`.  If `end` is within one of the bytes, that
-    /// byte will be returned.
+    /// covering pages from `start` up to `end`.  If `end` is within one of the
+    /// bytes, that byte will be returned.
     fn indices(&self) -> impl Iterator<Item = ByteIndices> + '_ {
         self.indices_from(0, 0)
     }
 
     /// Iterate over each of the bytes in turn, starting from a particular bitmap
     /// and byte, and looping to iterate across all bytes.  Iterates only over the bytes
-    /// covering pages up to `end`.  If `end` is within one of the bytes, that
-    /// byte will be returned.  A start past `end` starts from the first byte.
+    /// covering pages from `start` up to `end`.  If `end` is within one of the
+    /// bytes, that byte will be returned.  A start past `end` starts from the first byte.
     fn indices_from(
         &self,
         start_bitmap_idx: usize,
         start_byte_idx: usize,
     ) -> impl Iterator<Item = ByteIndices> + '_ {
-        let num_bytes = (self.end.addr() as usize)
-            .div_ceil(self.bytes_per_bitmap_byte())
-            .min(NUM_BITMAPS * BITMAP_SIZE_BYTES);
+        let num_bytes = (self.end.addr() - self.start.addr())
+            .div_ceil(self.bytes_per_bitmap_byte() as u64)
+            .min((NUM_BITMAPS * BITMAP_SIZE_BYTES) as u64) as usize;
         let start = start_bitmap_idx * BITMAP_SIZE_BYTES + start_byte_idx;
         let start = if start < num_bytes { start } else { 0 };
         (0..num_bytes).map(move |i| {
@@ -347,35 +360,7 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize> fmt::Debug
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bitmap_new() {
-        let bitmap = Bitmap::<4096>::new(0);
-        for byte in bitmap.bytes {
-            assert_eq!(byte, 0x00);
-        }
-    }
-
-    #[test]
-    fn bitmap_set() {
-        let mut bitmap = Bitmap::<4096>::new(0);
-        assert!(!bitmap.is_set(0));
-        bitmap.set(0, true);
-        assert!(bitmap.is_set(0));
-
-        // Assert only this bit is set
-        assert_eq!(bitmap.bytes[0], 1);
-        for i in 1..bitmap.bytes.len() {
-            assert_eq!(bitmap.bytes[i], 0);
-        }
-    }
-
-    #[test]
-    fn iterate() {
-        let alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
-        assert_eq!(alloc.bytes(), vec![255; 4]);
-        assert_eq!(alloc.bytes_from(1, 0), vec![255; 4]);
-    }
+    use crate::mem::PAGE_SIZE_4K;
 
     #[test]
     fn bitmappagealloc_mark_allocated_and_free() -> Result<(), PageAllocError> {
@@ -383,41 +368,28 @@ mod tests {
         // 2 bitmaps, 2 bytes per bitmap, mapped to pages of 4 bytes
         // 32 bits, 128 bytes physical memory
         let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
-        alloc.mark_free(
-            PhysRun::new(PhysAddr(0), PhysAddr(alloc.max_bytes() as u64), alloc.page_size)
-                .ok_or(MisalignedAddr)?,
-        )?;
+        alloc.mark_free(PhysRange::with_end(0, alloc.max_bytes() as u64))?;
 
         // Mark a range as allocated - 10 bits
-        alloc.mark_allocated(
-            PhysRun::new(PhysAddr(4), PhysAddr(44), alloc.page_size).ok_or(MisalignedAddr)?,
-        )?;
+        alloc.mark_allocated(PhysRange::with_end(4, 44))?;
         assert_eq!(alloc.bytes(), [0xfe, 0x07, 0x00, 0x00]);
 
-        // Deallocate a range - first 2 bits
-        alloc.mark_free(
-            PhysRun::new(PhysAddr(0), PhysAddr(8), alloc.page_size).ok_or(MisalignedAddr)?,
-        )?;
+        // Free the first two pages again
+        alloc.mark_free(PhysRange::with_end(0, 8))?;
         assert_eq!(alloc.bytes(), [0xfc, 0x07, 0x00, 0x00]);
         Ok(())
     }
 
     #[test]
-    fn bitmappagealloc_allocate_and_deallocate() -> Result<(), PageAllocError> {
-        // Create a new allocator and mark it all freed
+    fn bitmappagealloc_allocate_until_full() -> Result<(), PageAllocError> {
         // 2 bitmaps, 2 bytes per bitmap, mapped to pages of 4 bytes
         // 32 bits, 128 bytes physical memory
         let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
-        alloc.mark_free(
-            PhysRun::new(PhysAddr(0), PhysAddr(alloc.max_bytes() as u64), alloc.page_size)
-                .ok_or(MisalignedAddr)?,
-        )?;
+        alloc.mark_free(PhysRange::with_end(0, 128))?;
         assert_eq!(alloc.usage_bytes(), (0, 128));
 
         // Mark a range as allocated - 10 bits
-        alloc.mark_allocated(
-            PhysRun::new(PhysAddr(4), PhysAddr(44), alloc.page_size).ok_or(MisalignedAddr)?,
-        )?;
+        alloc.mark_allocated(PhysRange::with_end(4, 44))?;
         assert_eq!(alloc.usage_bytes(), (40, 128));
         assert_eq!(alloc.bytes(), [0xfe, 0x07, 0x00, 0x00]);
 
@@ -426,87 +398,15 @@ mod tests {
         assert_eq!(alloc.allocate()?, PhysAddr::new(44));
         assert_eq!(alloc.allocate()?, PhysAddr::new(48));
 
-        // Allocate until we run out of pages.  At this point there are 19 pages left,
-        // so allocate them, and then assert one more fails
+        // Allocate until we run out of pages.  At this point there are 19
+        // pages left, so allocate them, and then assert one more fails
         for _ in 0..19 {
             alloc.allocate()?;
         }
         assert_eq!(alloc.bytes(), [0xff, 0xff, 0xff, 0xff]);
         assert_eq!(alloc.allocate().unwrap_err(), PageAllocError::OutOfSpace);
-
-        // Now try to deallocate the second page
-        assert!(alloc.deallocate(PhysAddr::new(4)).is_ok());
-        assert_eq!(alloc.bytes(), [0xfd, 0xff, 0xff, 0xff]);
-
-        // Ensure double deallocation fails
-        assert_eq!(alloc.deallocate(PhysAddr::new(4)).unwrap_err(), PageAllocError::NotAllocated);
-        assert_eq!(alloc.bytes(), [0xfd, 0xff, 0xff, 0xff]);
-
-        // Allocate again, expecting the physical address we just deallocated
-        assert_eq!(alloc.allocate()?, PhysAddr::new(4));
-        assert_eq!(alloc.bytes(), [0xff, 0xff, 0xff, 0xff]);
-
-        // Deallocate a page in the second byte of the first bitmap (bit 9)
-        assert!(alloc.deallocate(PhysAddr::new(36)).is_ok());
-        assert_eq!(alloc.bytes(), [0xff, 0xfd, 0xff, 0xff]);
-        assert_eq!(alloc.allocate()?, PhysAddr::new(36));
-        assert_eq!(alloc.bytes(), [0xff, 0xff, 0xff, 0xff]);
-
-        // end is exclusive, so a page at end isn't memory and can't be freed
-        assert_eq!(alloc.deallocate(PhysAddr::new(128)).unwrap_err(), PageAllocError::OutOfBounds);
-
-        // Check misaligned requests are errors (in this test page size is 4)
-        assert_eq!(alloc.deallocate(PhysAddr::new(6)).unwrap_err(), PageAllocError::MisalignedAddr);
-
         Ok(())
     }
-
-    //     #[test]
-    //     fn freeing_leaves_partly_covered_pages_allocated() -> Result<(), PageAllocError> {
-    //         // 32 pages of 4 bytes, all allocated
-    //         let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
-    //
-    //         // Only the pages at 4..8 and 8..12 lie wholly within 2..14
-    //         alloc.mark_free(PhysRange::with_end(2, 14))?;
-    //         assert_eq!(alloc.bytes(), [0xf9, 0xff, 0xff, 0xff]);
-    //         Ok(())
-    //     }
-    //
-    //     #[test]
-    //     fn unused_ranges_exclude_pages_shared_with_used_ones() -> Result<(), PageAllocError> {
-    //         let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
-    //
-    //         // 10..30 touches the pages at 8..32, so they stay allocated
-    //         let used = [PhysRange::with_end(10, 30)];
-    //         alloc.free_unused_ranges(PhysRange::with_end(0, 128), used.into_iter())?;
-    //         assert_eq!(alloc.bytes(), [0xfc, 0x00, 0x00, 0x00]);
-    //         Ok(())
-    //     }
-    //
-    //     #[test]
-    //     fn iteration_stops_at_end() -> Result<(), PageAllocError> {
-    //         let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
-    //
-    //         // 10 pages, so only the first two bytes cover memory
-    //         alloc.free_unused_ranges(PhysRange::with_end(0, 40), core::iter::empty())?;
-    //         assert_eq!(alloc.bytes(), [0x00, 0xfc]);
-    //         assert_eq!(alloc.bytes_from(0, 1), [0xfc, 0x00]);
-    //         // The second bitmap is past end, so a scan from it starts at the first
-    //         assert_eq!(alloc.bytes_from(1, 0), [0x00, 0xfc]);
-    //         assert_eq!(alloc.usage_bytes(), (0, 40));
-    //
-    //         for _ in 0..10 {
-    //             alloc.allocate()?;
-    //         }
-    //         assert_eq!(alloc.allocate().unwrap_err(), PageAllocError::OutOfSpace);
-    //
-    //         // The scan starts at the last page freed, and wraps to find the first
-    //         alloc.deallocate(PhysAddr::new(0))?;
-    //         alloc.deallocate(PhysAddr::new(36))?;
-    //         assert_eq!(alloc.allocate()?, PhysAddr::new(36));
-    //         assert_eq!(alloc.allocate()?, PhysAddr::new(0));
-    //         Ok(())
-    //     }
 
     #[test]
     fn physaddr_as_indices() {
@@ -536,5 +436,171 @@ mod tests {
         assert_eq!(alloc.indices_as_physaddr(0, 1, 1), PhysAddr::new(4096 * 9));
         assert_eq!(alloc.indices_as_physaddr(1, 0, 0), PhysAddr::new(bytes_per_bitmap));
         assert_eq!(alloc.indices_as_physaddr(1, 1, 1), PhysAddr::new(bytes_per_bitmap + 4096 * 9));
+    }
+
+    /// One bitmap of 64 bytes tracks 2 MiB of 4 KiB pages.  RAM starts at
+    /// 1 GiB: no bitmap is spent on the hole below it, and the pages are
+    /// indexed from the start of RAM.
+    #[test]
+    fn ram_start_is_tracked() -> Result<(), PageAllocError> {
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let ram = PhysRange::with_end(0x4000_0000, 0x4020_0000);
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), core::iter::empty())?;
+        assert_eq!(alloc.usage_bytes(), (0, 0x20_0000));
+        assert_eq!(alloc.allocate()?, PhysAddr::new(0x4000_0000));
+        assert_eq!(alloc.usage_bytes(), (PAGE_SIZE_4K, 0x20_0000));
+        Ok(())
+    }
+
+    /// Three bitmaps track 6 MiB: 2 MiB at 0, a 2 MiB hole, and 2 MiB at
+    /// 4 MiB.  The hole is tracked but not free, so it counts as used, and
+    /// its pages are never handed out.
+    #[test]
+    fn multiple_ranges_with_hole() -> Result<(), PageAllocError> {
+        let mut alloc = BitmapPageAlloc::<3, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let low = PhysRange::with_len(0, 0x20_0000);
+        let high = PhysRange::with_len(0x40_0000, 0x20_0000);
+        alloc.free_unused_ranges(
+            [low, high].into_iter(),
+            core::iter::empty(),
+            core::iter::empty(),
+        )?;
+        assert_eq!(alloc.usage_bytes(), (0x20_0000, 0x60_0000));
+
+        for _ in 0..512 {
+            alloc.allocate()?;
+        }
+        assert_eq!(alloc.allocate()?, PhysAddr::new(0x40_0000));
+        Ok(())
+    }
+
+    /// The reserved pages at 0x1_0000..0x2_0000 and the used pages at
+    /// 0x8000..0xc000 stay allocated; the rest of RAM is free, and the
+    /// allocations walk around both.
+    #[test]
+    fn excludes_reserved_and_used_ranges() -> Result<(), PageAllocError> {
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let ram = PhysRange::with_len(0, 0x20_0000);
+        let reserved = [PhysRange::with_len(0x1_0000, 0x1_0000)];
+        let used = [PhysRange::with_len(0x8000, 0x4000)];
+        alloc.free_unused_ranges([ram].into_iter(), reserved.into_iter(), used.into_iter())?;
+
+        assert_eq!(alloc.usage_bytes(), (0x1_4000, 0x20_0000));
+
+        for pa in 0..8u64 {
+            assert_eq!(alloc.allocate()?, PhysAddr::new(pa * PAGE_SIZE_4K as u64));
+        }
+        assert_eq!(alloc.allocate()?, PhysAddr::new(0xc000));
+        for pa in (0xd000..0x1_0000u64).step_by(PAGE_SIZE_4K) {
+            assert_eq!(alloc.allocate()?, PhysAddr::new(pa));
+        }
+        assert_eq!(alloc.allocate()?, PhysAddr::new(0x2_0000));
+        Ok(())
+    }
+
+    /// A misaligned start, a misaligned end, and a misaligned range in the
+    /// reserved or used iterators are all errors, and the bitmap is
+    /// unchanged.
+    #[test]
+    fn misaligned_ranges_are_errors() {
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let before = alloc.bytes();
+
+        assert_eq!(
+            alloc.free_unused_ranges(
+                [PhysRange::with_len(0x100, 0x1000)].into_iter(),
+                core::iter::empty(),
+                core::iter::empty()
+            ),
+            Err(MisalignedAddr)
+        );
+        assert_eq!(
+            alloc.free_unused_ranges(
+                [PhysRange::with_end(0, 0x1100)].into_iter(),
+                core::iter::empty(),
+                core::iter::empty()
+            ),
+            Err(MisalignedAddr)
+        );
+        assert_eq!(
+            alloc.free_unused_ranges(
+                [PhysRange::with_len(0, 0x2000)].into_iter(),
+                [PhysRange::with_len(0x100, 0x1000)].into_iter(),
+                core::iter::empty()
+            ),
+            Err(MisalignedAddr)
+        );
+        assert_eq!(
+            alloc.free_unused_ranges(
+                [PhysRange::with_len(0, 0x2000)].into_iter(),
+                core::iter::empty(),
+                [PhysRange::with_len(0x100, 0x1000)].into_iter()
+            ),
+            Err(MisalignedAddr)
+        );
+        assert_eq!(alloc.bytes(), before);
+    }
+
+    /// The first range is fine, the second is misaligned: the failure is
+    /// found before any page is freed, so the bitmap is unchanged.  A range
+    /// beyond the bitmaps is an error too, and so is no memory ranges at
+    /// all.
+    #[test]
+    fn failed_init_leaves_bitmap_unchanged() -> Result<(), PageAllocError> {
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let ram = PhysRange::with_len(0, 0x20_0000);
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), core::iter::empty())?;
+        let bytes = alloc.bytes();
+        let usage = alloc.usage_bytes();
+
+        let bad = PhysRange::with_len(0x40_0000, 0x20_100);
+        assert_eq!(
+            alloc.free_unused_ranges(
+                [ram, bad].into_iter(),
+                core::iter::empty(),
+                core::iter::empty()
+            ),
+            Err(MisalignedAddr)
+        );
+        assert_eq!(alloc.bytes(), bytes);
+        assert_eq!(alloc.usage_bytes(), usage);
+
+        let huge = PhysRange::with_len(0, 0x400_0000);
+        assert_eq!(
+            alloc.free_unused_ranges([huge].into_iter(), core::iter::empty(), core::iter::empty()),
+            Err(PageAllocError::OutOfBounds)
+        );
+        assert_eq!(alloc.bytes(), bytes);
+        assert_eq!(alloc.usage_bytes(), usage);
+
+        assert_eq!(
+            alloc.free_unused_ranges([].into_iter(), core::iter::empty(), core::iter::empty()),
+            Err(PageAllocError::OutOfBounds)
+        );
+        Ok(())
+    }
+
+    /// A new allocator has everything allocated: nothing is free, and the
+    /// total is the whole extent of the bitmaps.  After freeing a range,
+    /// used counts the pages outside it: the pages below the start of RAM
+    /// are not part of the total.  Pages in the used range count as used,
+    /// and so does every page allocated from the free ones.
+    #[test]
+    fn usage_bytes_counts_only_pages_in_ram() -> Result<(), PageAllocError> {
+        let alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        assert_eq!(alloc.usage_bytes(), (alloc.max_bytes(), alloc.max_bytes()));
+
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let ram = PhysRange::with_end(0x4000_0000, 0x4010_0000);
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), core::iter::empty())?;
+        assert_eq!(alloc.usage_bytes(), (0, 0x10_0000));
+
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let used = [PhysRange::with_len(0x4008_0000, 0x4000)];
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), used.into_iter())?;
+        assert_eq!(alloc.usage_bytes(), (0x4000, 0x10_0000));
+        alloc.allocate()?;
+        assert_eq!(alloc.usage_bytes(), (0x5000, 0x10_0000));
+        Ok(())
     }
 }

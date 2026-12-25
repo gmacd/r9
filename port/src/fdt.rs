@@ -408,6 +408,48 @@ impl<'a> DeviceTree<'a> {
         Some(PhysRange::from(&reg))
     }
 
+    /// Return the physical ranges in the device tree header's reservation
+    /// block, the `/memreserve/` entries.  The block is a sequence of
+    /// 16-byte entries, an address and a size, terminated by an entry with
+    /// both fields zero.
+    pub fn memreserve_ranges(&self) -> impl Iterator<Item = PhysRange> + '_ {
+        let mut offset = self.header.off_mem_rsvmap as usize;
+        let block_end = self.header.off_dt_struct as usize;
+        core::iter::from_fn(move || {
+            let end = offset.checked_add(16)?;
+            if end > block_end {
+                return None;
+            }
+            let entry = self.data.get(offset..end)?;
+            let addr = u64::from_be_bytes(entry[0..8].try_into().ok()?);
+            let size = u64::from_be_bytes(entry[8..16].try_into().ok()?);
+            if addr == 0 && size == 0 {
+                return None;
+            }
+            offset = end;
+            Some(PhysRange::with_len(addr, size as usize))
+        })
+    }
+
+    /// Return the physical ranges of the `reg` property of every child of
+    /// `/reserved-memory`, translated by the ranges of their parents.
+    /// Children without a `reg` are skipped.
+    pub fn reserved_memory_ranges(&self) -> impl Iterator<Item = PhysRange> + '_ {
+        let reserved = self.find_by_path("/reserved-memory");
+        self.nodes()
+            .filter(move |node| {
+                reserved.is_some_and(|r| {
+                    self.parent(node).is_some_and(|p| p == r)
+                        && self.property(node, "reg").is_some()
+                })
+            })
+            .flat_map(|node| {
+                self.property_translated_reg_iter(node)
+                    .flat_map(|reg| reg.regblock())
+                    .map(|reg| PhysRange::from(&reg))
+            })
+    }
+
     /// Return the `/chosen` node's `stdout-path`, with any `:options` suffix,
     /// such as `:115200n8`, dropped.  The value is a path or an alias.
     pub fn stdout_path(&self) -> Option<&str> {
