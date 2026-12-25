@@ -1,20 +1,6 @@
 use core::ptr::{read_volatile, write_volatile};
 use port::mem::VirtRange;
 
-#[allow(dead_code)]
-pub enum GpioPull {
-    Off = 0,
-    Down,
-    Up,
-}
-
-/// Delay for count cycles
-pub fn delay(count: u32) {
-    for _ in 0..count {
-        core::hint::spin_loop();
-    }
-}
-
 /// A handle to one mapped device register region.  Only device mapping can
 /// create one.
 #[derive(Clone, Copy)]

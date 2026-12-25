@@ -92,14 +92,19 @@ fn regs() -> Regs {
     with_gic(|gic| gic.regs).expect("gic: not initialised")
 }
 
+/// The GIC's reg entry at `index`, from either GICv2 compatible string: the
+/// distributor is entry 0 and the CPU interface is entry 1.
+fn find_gic_reg(dt: &DeviceTree, index: usize) -> Option<PhysRange> {
+    dt.find_compatible_reg("arm,gic-400", index)
+        .or_else(|| dt.find_compatible_reg("arm,cortex-a15-gic", index))
+}
+
 /// Find the GIC in the device tree, map it, and enable it with every
 /// interrupt disabled.  Only the CPU interface's first page is mapped, which
 /// holds every CPU register used here.
 pub fn init(dt: &DeviceTree) -> Result<()> {
-    let dist_physrange =
-        dt.find_compatible_reg("arm,gic-400", 0).ok_or("can't find gic distributor")?;
-    let cpu_physrange =
-        dt.find_compatible_reg("arm,gic-400", 1).ok_or("can't find gic cpu interface")?;
+    let dist_physrange = find_gic_reg(dt, 0).ok_or("can't find gic distributor")?;
+    let cpu_physrange = find_gic_reg(dt, 1).ok_or("can't find gic cpu interface")?;
 
     let cpu_physrange = PhysRange::with_pa_len(cpu_physrange.start, vm::PageSize::Page4K.size());
 

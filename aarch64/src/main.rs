@@ -144,7 +144,9 @@ pub extern "C" fn main9(dtb_va: usize) {
 
     print_binary_sections();
 
-    print_board_info();
+    if mailbox::present() {
+        print_board_info();
+    }
     print_memory_info();
 
     unsafe {

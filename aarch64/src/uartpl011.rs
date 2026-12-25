@@ -1,143 +1,138 @@
-use crate::deviceutil::map_device_register;
-use crate::io::{GpioPull, Mmio, delay};
-use crate::registers::{GPPUD, GPPUDCLK0};
-use crate::{mailbox, vm};
+//! Driver for the Arm PrimeCell PL011 UART (Arm DDI 0183).
+//!
+//! The baud rate is left to firmware or the machine: QEMU's `virt` machine
+//! and the Raspberry Pi's firmware set it before this driver runs.
+
 use port::Result;
 use port::devcons::Uart;
 use port::fdt::DeviceTree;
-use port::mem::PhysRange;
 
-#[cfg(not(test))]
-use port::println;
+use crate::deviceutil::map_device_register;
+use crate::io::Mmio;
+use crate::vm;
 
-// UART 0 (PL011) registers
-#[allow(unused)]
-pub const UART0_DR: usize = 0x00; // Data register
-#[allow(unused)]
-pub const UART0_FR: usize = 0x18; // Flag register
-pub const UART0_IBRD: usize = 0x24; // Integer baud rate divisor
-pub const UART0_FBRD: usize = 0x28; // Fractional baud rate divisor
-pub const UART0_LCRH: usize = 0x2c; // Line control register
-pub const UART0_CR: usize = 0x30; // Control register
-pub const UART0_IMSC: usize = 0x38; // Interrupt mask set clear register
-pub const UART0_ICR: usize = 0x44; // Interrupt clear register
+/// UART Data Register, offset 0x000: reading takes a byte from the receive
+/// FIFO, writing puts a byte in the transmit FIFO.
+const UARTDR: usize = 0x000;
 
-#[allow(dead_code)]
-pub struct Pl011Uart {
-    gpio: Mmio,
-    pl011: Mmio,
+/// UART Flag Register, offset 0x018.
+const UARTFR: usize = 0x018;
+
+/// UARTFR bit 4, RXFE: the receive FIFO is empty.
+const UARTFR_RXFE: u32 = 1 << 4;
+
+/// UARTFR bit 5, TXFF: the transmit FIFO is full.
+const UARTFR_TXFF: u32 = 1 << 5;
+
+/// UART Line Control Register, offset 0x02C.
+const UARTLCR_H: usize = 0x02C;
+
+/// UARTLCR_H bit 4, FEN: enable the transmit and receive FIFOs.
+const UARTLCR_H_FEN: u32 = 1 << 4;
+
+/// UARTLCR_H bits 6:5, WLEN: word length, 0b11 selects 8 data bits.
+const UARTLCR_H_WLEN_8: u32 = 0b11 << 5;
+
+/// UART Control Register, offset 0x030.
+const UARTCR: usize = 0x030;
+
+/// UARTCR bit 0, UARTEN: enable the UART.
+const UARTCR_UARTEN: u32 = 1 << 0;
+
+/// UARTCR bit 8, TXE: enable the transmit path.
+const UARTCR_TXE: u32 = 1 << 8;
+
+/// UARTCR bit 9, RXE: enable the receive path.
+const UARTCR_RXE: u32 = 1 << 9;
+
+/// UART Interrupt Mask Set or Clear register, offset 0x038.
+const UARTIMSC: usize = 0x038;
+
+/// UARTIMSC bit 4, RXIM: unmask the receive interrupt.
+const UARTIMSC_RXIM: u32 = 1 << 4;
+
+/// UARTIMSC bit 6, RTIM: unmask the receive-timeout interrupt.
+const UARTIMSC_RTIM: u32 = 1 << 6;
+
+/// UART Interrupt Clear Register, offset 0x044: writing a 1 clears the
+/// matching interrupt.
+const UARTICR: usize = 0x044;
+
+/// UARTICR bit 4, RXIC: clear the receive interrupt.
+const UARTICR_RXIC: u32 = 1 << 4;
+
+/// UARTICR bit 6, RTIC: clear the receive-timeout interrupt.
+const UARTICR_RTIC: u32 = 1 << 6;
+
+/// Every interrupt UARTICR can clear.
+const UARTICR_ALL: u32 = 0x7ff;
+
+/// The first PL011 in the device tree, mapped as device memory.
+pub struct Pl011 {
+    uart: Mmio,
 }
 
-/// PL011 is the default in qemu (UART0), but a bit fiddly to use on a real
-/// Raspberry Pi board, as it needs additional configuration in the config
-/// and EEPROM (rpi4) to assign to the serial GPIO pins.
-#[allow(dead_code)]
-impl Pl011Uart {
-    pub fn new(dt: &DeviceTree) -> Result<Pl011Uart> {
-        let gpio_physrange = Self::find_gpio_physrange(dt)?;
-        let gpio = match map_device_register(gpio_physrange, vm::PageSize::Page4K) {
-            Ok(gpio) => gpio,
-            Err(msg) => {
-                println!("can't map gpio {msg:?}");
-                return Err("can't create pl011");
-            }
-        };
-
-        let pl011_physrange = Self::find_pl011_physrange(dt)?;
-        let pl011 = match map_device_register(pl011_physrange, vm::PageSize::Page4K) {
-            Ok(pl011) => pl011,
-            Err(msg) => {
-                println!("can't map pl011 {msg:?}");
-                return Err("can't create pl011");
-            }
-        };
-
-        Ok(Pl011Uart { gpio, pl011 })
+impl Pl011 {
+    pub fn new(dt: &DeviceTree) -> Result<Pl011> {
+        let physrange = dt.find_compatible_reg("arm,pl011", 0).ok_or("can't find pl011")?;
+        let uart = map_device_register(physrange, vm::PageSize::Page4K)?;
+        Ok(Pl011 { uart })
     }
 
-    fn find_gpio_physrange(dt: &DeviceTree) -> Result<PhysRange> {
-        dt.find_compatible("brcm,bcm2835-gpio")
-            .next()
-            .and_then(|uart| dt.property_translated_reg_iter(uart).next())
-            .and_then(|reg| reg.regblock())
-            .map(|reg| PhysRange::from(&reg))
-            .ok_or("can't find gpio")
+    /// The PL011's interrupt, from its device tree node: the node's
+    /// `interrupts` property holds a GIC interrupt's three cells, type,
+    /// number and flags, and the type is an SPI (0), whose GIC interrupt ID
+    /// is 32 plus its number.
+    pub fn find_intid(dt: &DeviceTree) -> Result<usize> {
+        let node = dt.find_compatible("arm,pl011").next().ok_or("can't find pl011")?;
+        let interrupts = dt.property(&node, "interrupts").ok_or("pl011 has no interrupts")?;
+        let mut cells = dt.property_value_as_u32_iter(&interrupts);
+        match (cells.next(), cells.next()) {
+            (Some(0), Some(n)) => Ok(32 + n as usize),
+            _ => Err("pl011's interrupt isn't an SPI"),
+        }
     }
 
-    fn find_pl011_physrange(dt: &DeviceTree) -> Result<PhysRange> {
-        dt.find_compatible("arm,pl011")
-            .next()
-            .and_then(|uart| dt.property_translated_reg_iter(uart).next())
-            .and_then(|reg| reg.regblock())
-            .map(|reg| PhysRange::from(&reg))
-            .ok_or("can't find pl011")
-    }
-
+    /// Set 8 data bits with the FIFOs enabled and enable the UART for
+    /// transmit and receive.  The baud rate is left as firmware set it.  The
+    /// UART is disabled while the line control register is written, as the
+    /// TRM requires.
     pub fn init(&self) {
-        // Disable UART0
-        self.pl011.write32(UART0_CR, 0);
-
-        // Turn pull up/down off for pins 14/15 (tx/rx)
-        self.gpiosetpull(14, GpioPull::Off);
-        self.gpiosetpull(15, GpioPull::Off);
-
-        // Clear interrupts
-        self.pl011.write32(UART0_ICR, 0x7ff);
-
-        // Set the uart clock rate to 3MHz
-        let uart_clock_rate_hz = 3_000_000;
-        mailbox::set_clock_rate(2, uart_clock_rate_hz, 0);
-
-        // Set the baud rate via the integer and fractional baud rate regs
-        let baud_rate = 115200;
-        let baud_rate_divisor = (uart_clock_rate_hz as f32) / ((16 * baud_rate) as f32);
-        let int_brd = baud_rate_divisor as u32;
-        let frac_brd = (((baud_rate_divisor - (int_brd as f32)) * 64.0) + 0.5) as u32;
-        self.pl011.write32(UART0_IBRD, int_brd);
-        self.pl011.write32(UART0_FBRD, frac_brd);
-
-        // Enable FIFOs (tx and rx), 8 bit
-        self.pl011.write32(UART0_LCRH, 0x70);
-
-        // Mask all interrupts
-        self.pl011.write32(UART0_IMSC, 0x7f2);
-
-        // Enable UART0, receive only
-        self.pl011.write32(UART0_CR, 0x81);
+        self.uart.write32(UARTCR, 0);
+        self.uart.write32(UARTICR, UARTICR_ALL);
+        self.uart.write32(UARTLCR_H, UARTLCR_H_FEN | UARTLCR_H_WLEN_8);
+        self.uart.write32(UARTCR, UARTCR_UARTEN | UARTCR_TXE | UARTCR_RXE);
     }
 
-    fn gpiosetpull(&self, pin: u32, pull: GpioPull) {
-        // The GPIO pull up/down bits are spread across consecutive registers GPPUDCLK0 to GPPUDCLK1
-        // GPPUDCLK0: pins  0-31
-        // GPPUDCLK1: pins 32-53
-        let reg_offset = pin as usize / 32;
-        // Number of bits to shift pull, in order to affect the required pin (just 1 bit)
-        let pud_bit = 1 << (pin % 32);
-        // Which GPPUDCLK register to use
-        let gppudclk_reg = GPPUDCLK0 + reg_offset * 4;
+    /// Interrupt on every received byte and on the receive timeout.
+    pub fn enable_receive_interrupt(&self) {
+        self.uart.write32(UARTIMSC, UARTIMSC_RXIM | UARTIMSC_RTIM);
+    }
 
-        // You can't read the GPPUD registers, so to set the state we first set the PUD value we want...
-        self.pl011.write32(GPPUD, pull as u32);
-        // ...wait 150 cycles for it to set
-        delay(150);
-        // ...set the appropriate PUD bit
-        self.pl011.write32(gppudclk_reg, pud_bit);
-        // ...wait 150 cycles for it to set
-        delay(150);
-        // ...clear up
-        self.pl011.write32(GPPUD, 0);
-        self.pl011.write32(gppudclk_reg, 0);
+    /// Pass every byte the receive FIFO holds to the console's input, then
+    /// clear the receive and receive-timeout interrupts.
+    pub fn drain_input(&self) {
+        while self.uart.read32(UARTFR) & UARTFR_RXFE == 0 {
+            let b = self.uart.read32(UARTDR) as u8;
+            port::devcons::input(b);
+        }
+        self.uart.write32(UARTICR, UARTICR_RXIC | UARTICR_RTIC);
     }
 }
 
-impl Uart for Pl011Uart {
+impl Uart for Pl011 {
     fn putb(&self, b: u8) {
-        // Wait for UART to become ready to transmit.
-        while self.pl011.read32(UART0_FR) & (1 << 5) != 0 {}
-        self.pl011.write32(UART0_DR, b as u32);
+        while self.uart.read32(UARTFR) & UARTFR_TXFF != 0 {
+            core::hint::spin_loop();
+        }
+        self.uart.write32(UARTDR, b as u32);
     }
 
     fn getb(&self) -> Option<u8> {
-        None
+        if self.uart.read32(UARTFR) & UARTFR_RXFE == 0 {
+            Some(self.uart.read32(UARTDR) as u8)
+        } else {
+            None
+        }
     }
 }

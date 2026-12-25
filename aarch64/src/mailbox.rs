@@ -21,7 +21,8 @@ const MBOX_EMPTY: u32 = 0x4000_0000;
 static MAILBOX: Lock<Option<Mailbox>> = Lock::new("mailbox", None);
 
 /// Mailbox init.  Mainly initialises a lock to ensure only one mailbox request
-/// can be made at a time.
+/// can be made at a time.  A machine with no mailbox node, such as QEMU's
+/// `virt`, leaves the mailbox uninitialised, which is not an error.
 pub fn init(dt: &DeviceTree) {
     match Mailbox::new(dt) {
         Ok(mbox) => {
@@ -31,6 +32,12 @@ pub fn init(dt: &DeviceTree) {
             println!("can't initialise mailbox: {msg:?}");
         }
     }
+}
+
+/// Whether a mailbox was found and initialised.  Board information can only
+/// be read when this is true.
+pub fn present() -> bool {
+    MAILBOX.with(|mailbox| mailbox.is_some())
 }
 
 /// https://developer.arm.com/documentation/ddi0306/b/CHDGHAIG
@@ -156,6 +163,10 @@ where
 }
 
 // https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface#tags-arm-to-vc
+/// The mailbox property interface's tag ids.  The `Get` prefix is the
+/// protocol's own: these tags read values, and a future Set tag would write
+/// them, so the prefix says what each tag does.
+#[allow(clippy::enum_variant_names)]
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
 enum TagId {
@@ -164,34 +175,6 @@ enum TagId {
     GetBoardRevision = 0x0001_0002,
     GetBoardMacAddress = 0x0001_0003,
     GetBoardSerial = 0x0001_0004,
-    SetClockRate = 0x0003_8002,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct SetClockRateRequest {
-    clock_id: u32,
-    rate_hz: u32,
-    skip_setting_turbo: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct SetClockRateResponse {
-    clock_id: u32,
-    rate_hz: u32,
-}
-
-#[allow(dead_code)]
-pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_setting_turbo: u32) {
-    let tags = Tag::<SetClockRateRequest> {
-        tag_id0: TagId::SetClockRate,
-        tag_buffer_size0: 12,
-        tag_code0: 0,
-        body: SetClockRateRequest { clock_id, rate_hz, skip_setting_turbo },
-        end_tag: 0,
-    };
-    let _: SetClockRateResponse = request(0, &tags);
 }
 
 #[repr(C)]

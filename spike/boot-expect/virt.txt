@@ -1,2 +1,5 @@
-vminit:init_vm: calling init_kernel_page_tables
-vminit:init_vm: complete
+gic: self-test ok
+timer: self-test ok
+r9 from the Internet
+console: ready
+echo: ping
