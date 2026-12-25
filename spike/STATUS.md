@@ -3,8 +3,8 @@
 Updated: 2026-12-25
 
 - Milestone: M1 (interrupts and time).
-- Subtask: M1-T1, GICv2 driver, with the implementer.
-- Done: M0.
+- Subtask: M1-T2, MCS lock, with the implementer.
+- Done: M0, M1-T1.
 - Waiting on Graham: nothing.
 
 ## How to resume

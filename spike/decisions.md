@@ -11,3 +11,4 @@ Decisions the planner took without asking. Newest last.
 | 5 | 2026-12-25 | Block, framebuffer and input drivers are kernel devices; file systems and the window system are user-space 9P servers. | Plan 9's split, with QNX's user-space graphics as Graham chose. |
 | 6 | 2026-12-25 | Pi 500+ work runs as a hardware track beside the milestones. | It needs Graham at the board, so it must not block the QEMU work. |
 | 7 | 2026-12-25 | Netboot uses the Pi bootloader's own TFTP client; the host side is an `xtask` command. | The kernel needs no network stack, which is out of scope. |
+| 8 | 2026-12-25 | R9O-19 is closed without its BRK self-test. | The scripted boot check now covers a returning exception through the GIC self-test. |
