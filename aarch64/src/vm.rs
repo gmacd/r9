@@ -14,6 +14,7 @@ use core::{arch::asm, fmt, ptr, sync::atomic::Ordering};
 use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use port::{
+    maths::round_up2_usize,
     mem::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
     pagealloc::PageAllocError,
 };
@@ -493,14 +494,50 @@ impl RootPageTable {
 }
 
 // TODO this needs to be a real virtual address allocator...
-static next_free_device_page_va: AtomicUsize = AtomicUsize::new(KZERO + 0x100000000000);
-pub fn next_free_device_page4k() -> VaMapping {
-    next_free_device_page_va
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            Some(current + PageSize::Page4K.size())
-        })
-        .map(VaMapping::Addr)
-        .expect("next_free_device_page4k: unable to return new va")
+static next_free_device_va: AtomicUsize = AtomicUsize::new(KZERO + 0x100000000000);
+
+/// Reserve the device virtual-address range of `size` bytes, rounded up to
+/// `page_size`, and return a mapping at an address aligned to `page_size`, so
+/// that mappings placed at consecutive reservations never overlap.  Panics if
+/// the reservation overflows the device VA space.
+pub fn reserve_device_va(size: usize, page_size: PageSize) -> VaMapping {
+    let reserved = round_up2_usize(size, page_size.size());
+    let mut current = next_free_device_va.load(Ordering::Relaxed);
+    loop {
+        let start = round_up2_usize(current, page_size.size());
+        let end = start.checked_add(reserved).expect("device VA space exhausted");
+        match next_free_device_va.compare_exchange(
+            current,
+            end,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return VaMapping::Addr(start),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Reserve the device virtual-address range for `range` and map it there with
+/// `page_size` pages.  The reservation covers the whole range, so consecutive
+/// device mappings never overlap.
+pub fn map_device_range<A: PageAllocator, B: VmTrait>(
+    page_table: &mut RootPageTable,
+    page_allocator: &mut A,
+    vmtrait_impl: &B,
+    range: PhysRange,
+    page_size: PageSize,
+    pgtype: RootPageTableType,
+) -> Result<VirtRange, PageTableError> {
+    page_table.map_phys_range(
+        page_allocator,
+        vmtrait_impl,
+        range,
+        reserve_device_va(range.size(), page_size),
+        Entry::rw_device(),
+        page_size,
+        pgtype,
+    )
 }
 
 /// Return the root user or kernel level page table
@@ -920,5 +957,33 @@ mod tests {
             result,
             Err(PageTableError::AlreadyMapped(mapped_virtrange.start, expected_entry))
         );
+    }
+
+    #[test]
+    fn device_va_mappings_never_overlap() {
+        let mut table = RootPageTable::empty();
+        let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 16];
+        let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
+        let test_vmtrait_impl = IdentityVmTrait;
+
+        let mut map = |range: PhysRange, page_size: PageSize| {
+            map_device_range(
+                &mut table,
+                &mut test_page_allocator,
+                &test_vmtrait_impl,
+                range,
+                page_size,
+                RootPageTableType::Kernel,
+            )
+            .expect("device mapping failed")
+        };
+
+        let four_page = map(PhysRange::with_len(0x3f00_0000, 4 * PAGE_SIZE_4K), PageSize::Page4K);
+        let two_meg = map(PhysRange::with_len(0x4000_0000, PAGE_SIZE_2M), PageSize::Page2M);
+        let one_page = map(PhysRange::with_len(0x3f00_1000, PAGE_SIZE_4K), PageSize::Page4K);
+
+        assert!(four_page.end <= two_meg.start);
+        assert!(two_meg.end <= one_page.start);
+        assert!(two_meg.start.is_multiple_of(PAGE_SIZE_2M));
     }
 }

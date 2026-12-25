@@ -9,11 +9,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use port::Result;
 use port::fdt::DeviceTree;
 use port::mcslock::Lock;
-use port::mem::{PhysRange, VirtRange};
+use port::mem::PhysRange;
 use port::println;
 
 use crate::deviceutil::map_device_register;
-use crate::io::{read_reg, write_reg};
+use crate::io::Mmio;
 use crate::trap::{splhi, splx};
 use crate::vm;
 
@@ -67,8 +67,8 @@ pub type Handler = fn();
 
 #[derive(Clone, Copy)]
 struct Regs {
-    dist: VirtRange,
-    cpu: VirtRange,
+    dist: Mmio,
+    cpu: Mmio,
     num_ids: usize,
 }
 
@@ -108,27 +108,27 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     let dist = map_device_register(dist_physrange, vm::PageSize::Page4K)?;
     let cpu = map_device_register(cpu_physrange, vm::PageSize::Page4K)?;
 
-    write_reg(dist, GICD_CTLR, 0);
+    dist.write32(GICD_CTLR, 0);
 
-    let it_lines_number = (read_reg(dist, GICD_TYPER) & TYPER_IT_LINES_NUMBER) as usize;
+    let it_lines_number = (dist.read32(GICD_TYPER) & TYPER_IT_LINES_NUMBER) as usize;
     let num_ids = (32 * (it_lines_number + 1)).min(MAX_IDS);
 
     for n in 0..num_ids.div_ceil(32) {
-        write_reg(dist, GICD_ICENABLER + 4 * n, !0);
+        dist.write32(GICD_ICENABLER + 4 * n, !0);
     }
 
     for n in 0..num_ids.div_ceil(4) {
-        write_reg(dist, GICD_IPRIORITYR + 4 * n, PRIORITY * 0x0101_0101);
+        dist.write32(GICD_IPRIORITYR + 4 * n, PRIORITY * 0x0101_0101);
     }
 
-    let this_cpu = read_reg(dist, GICD_ITARGETSR) & 0xff;
+    let this_cpu = dist.read32(GICD_ITARGETSR) & 0xff;
     for n in FIRST_SPI / 4..num_ids.div_ceil(4) {
-        write_reg(dist, GICD_ITARGETSR + 4 * n, this_cpu * 0x0101_0101);
+        dist.write32(GICD_ITARGETSR + 4 * n, this_cpu * 0x0101_0101);
     }
 
-    write_reg(cpu, GICC_PMR, PRIORITY_MASK_NONE);
-    write_reg(cpu, GICC_CTLR, CTLR_ENABLE);
-    write_reg(dist, GICD_CTLR, CTLR_ENABLE);
+    cpu.write32(GICC_PMR, PRIORITY_MASK_NONE);
+    cpu.write32(GICC_CTLR, CTLR_ENABLE);
+    dist.write32(GICD_CTLR, CTLR_ENABLE);
 
     with_gic(|gic| gic.regs = Some(Regs { dist, cpu, num_ids }));
     Ok(())
@@ -141,7 +141,7 @@ pub fn enable(id: usize, handler: Handler) {
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
         assert!(gic.handlers[id].is_none(), "gic: interrupt {id} already has a handler");
         gic.handlers[id] = Some(handler);
-        write_reg(regs.dist, GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
+        regs.dist.write32(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
     })
 }
 
@@ -150,7 +150,7 @@ pub fn disable(id: usize) {
     with_gic(|gic| {
         let regs = gic.regs.expect("gic: not initialised");
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
-        write_reg(regs.dist, GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
+        regs.dist.write32(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
         gic.handlers[id] = None;
     })
 }
@@ -161,7 +161,7 @@ pub fn irq() {
     let ack = with_gic(|gic| {
         let cpu = gic.regs.expect("gic: not initialised").cpu;
 
-        let iar = read_reg(cpu, GICC_IAR);
+        let iar = cpu.read32(GICC_IAR);
         let id = (iar & IAR_INTERRUPT_ID) as usize;
         if id >= MAX_IDS {
             return None;
@@ -175,7 +175,7 @@ pub fn irq() {
 
     if let Some((cpu, iar, handler)) = ack {
         handler();
-        write_reg(cpu, GICC_EOIR, iar);
+        cpu.write32(GICC_EOIR, iar);
     }
 }
 
@@ -192,7 +192,7 @@ fn selftest_handler() {
 /// handler runs once.  IRQ must be unmasked.
 pub fn selftest() {
     enable(SELFTEST_SGI, selftest_handler);
-    write_reg(regs().dist, GICD_SGIR, SGIR_TO_SELF | SELFTEST_SGI as u32);
+    regs().dist.write32(GICD_SGIR, SGIR_TO_SELF | SELFTEST_SGI as u32);
 
     for _ in 0..SELFTEST_SPINS {
         if SELFTEST_COUNT.load(Ordering::Relaxed) != 0 {

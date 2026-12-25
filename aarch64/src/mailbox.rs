@@ -1,7 +1,7 @@
 use core::ptr::NonNull;
 
 use crate::deviceutil::{self, map_device_register};
-use crate::io::{read_reg, write_reg};
+use crate::io::Mmio;
 use crate::vm;
 use port::Result;
 use port::fdt::DeviceTree;
@@ -36,7 +36,7 @@ pub fn init(dt: &DeviceTree) {
 /// https://developer.arm.com/documentation/ddi0306/b/CHDGHAIG
 /// https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface
 struct Mailbox {
-    mbox_virtrange: VirtRange,
+    mbox: Mmio,
     req_buf_virtrange: VirtRange,
     req_buf_physrange: PhysRange,
 }
@@ -50,9 +50,7 @@ impl Mailbox {
 
         let mbox_physrange = Self::find_mbox_physrange(dt)?;
         let mbox = match map_device_register(mbox_physrange, vm::PageSize::Page4K) {
-            Ok(mbox_virtrange) => {
-                Ok(Mailbox { mbox_virtrange, req_buf_virtrange, req_buf_physrange })
-            }
+            Ok(mbox) => Ok(Mailbox { mbox, req_buf_virtrange, req_buf_physrange }),
             Err(msg) => {
                 println!("can't map mailbox {msg:?}");
                 Err("can't create mailbox")
@@ -74,19 +72,19 @@ impl Mailbox {
 
     fn request(&self) {
         // Read status register until full flag not set
-        while (read_reg(self.mbox_virtrange, MBOX_STATUS) & MBOX_FULL) != 0 {}
+        while (self.mbox.read32(MBOX_STATUS) & MBOX_FULL) != 0 {}
 
         // Write the request address combined with the channel to the write register
         let channel = ChannelId::ArmToVc as u32;
         let uart_mbox_u32 = self.req_buf_physrange.start.addr() as u32;
         let r = (uart_mbox_u32 & !0xF) | channel;
-        write_reg(self.mbox_virtrange, MBOX_WRITE, r);
+        self.mbox.write32(MBOX_WRITE, r);
 
         // Wait for response
         // FIXME: two infinite loops - could go awry
         loop {
-            while (read_reg(self.mbox_virtrange, MBOX_STATUS) & MBOX_EMPTY) != 0 {}
-            let response = read_reg(self.mbox_virtrange, MBOX_READ);
+            while (self.mbox.read32(MBOX_STATUS) & MBOX_EMPTY) != 0 {}
+            let response = self.mbox.read32(MBOX_READ);
             if response == r {
                 break;
             }

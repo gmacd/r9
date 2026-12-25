@@ -1,32 +1,34 @@
 use port::Result;
 use port::mem::{PhysRange, VirtRange};
 
+use crate::io::Mmio;
 use crate::vm::{PhysPageAllocator, VmTraitImpl};
 use crate::{pagealloc, vm};
 
 #[cfg(not(test))]
 use port::println;
 
-/// Map a device register to device memory
+/// Map a device register to device memory.  The returned `Mmio` is based on
+/// the requested range, so register offsets are relative to `physrange`, not
+/// to the page-rounded mapped range.
 /// TODO Maybe make this a macro and wrap the error reporting?
-pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Result<VirtRange> {
+pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Result<Mmio> {
     let page_physrange = physrange.round(page_size.size());
 
     let mut physpage_allocator = PhysPageAllocator {};
     let vmtrait_impl = VmTraitImpl {};
 
-    match vm::kernel_pagetable().map_phys_range(
+    match vm::map_device_range(
+        vm::kernel_pagetable(),
         &mut physpage_allocator,
         &vmtrait_impl,
         page_physrange,
-        vm::next_free_device_page4k(),
-        vm::Entry::rw_device(),
         page_size,
         vm::RootPageTableType::Kernel,
     ) {
         Ok(virtrange) => {
             let offset = virtrange.start - page_physrange.start.addr() as usize;
-            Ok(VirtRange::from_physrange(physrange, offset))
+            Ok(unsafe { Mmio::new(VirtRange::from_physrange(physrange, offset)) })
         }
         Err(err) => {
             println!("error:deviceutil:map_device_register:{page_physrange} {err:?}");
@@ -38,18 +40,23 @@ pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Res
 /// Map a buffer to device memory
 /// TODO Maybe make this a macro and wrap the error reporting?
 pub fn alloc_device_page(page_size: vm::PageSize) -> Result<(VirtRange, PhysRange)> {
-    let page_pa = pagealloc::allocate_physpage().expect("couldn't allocate page");
+    let page_pa = match pagealloc::allocate_physpage() {
+        Ok(page_pa) => page_pa,
+        Err(err) => {
+            println!("error:deviceutil:alloc_device_page:{err:?}");
+            return Err("failed to allocate device page");
+        }
+    };
     let page_physrange = PhysRange::with_pa_len(page_pa, page_size.size());
 
     let mut physpage_allocator = PhysPageAllocator {};
     let vmtrait_impl = VmTraitImpl {};
 
-    match vm::kernel_pagetable().map_phys_range(
+    match vm::map_device_range(
+        vm::kernel_pagetable(),
         &mut physpage_allocator,
         &vmtrait_impl,
         page_physrange,
-        vm::next_free_device_page4k(),
-        vm::Entry::rw_device(),
         page_size,
         vm::RootPageTableType::Kernel,
     ) {

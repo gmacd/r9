@@ -241,7 +241,7 @@ impl fmt::Debug for TrapFrame {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn trap_unsafe(frame: *mut TrapFrame, vector: u64) {
+pub unsafe extern "C" fn trap_unsafe(frame: *mut TrapFrame, vector: u64) {
     unsafe { trap(frame.as_mut().unwrap(), vector) }
 }
 
