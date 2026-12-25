@@ -66,11 +66,17 @@ pub fn init_page_allocator(
         );
     }
 
-    let reserved = dt.memreserve_ranges().chain(dt.reserved_memory_ranges());
+    let reserved = dt.memreserve_ranges().chain(dt.reserved_memory_ranges()).map(whole_pages);
 
     PAGE_ALLOC.with(|page_alloc| {
         page_alloc.free_unused_ranges(memory.into_iter().flatten(), reserved, used_ranges)
     })
+}
+
+/// The whole pages `range` touches.  Firmware can reserve a range of any size,
+/// and the page allocator refuses one that isn't page-aligned.
+fn whole_pages(range: PhysRange) -> PhysRange {
+    range.round(PAGE_SIZE_4K)
 }
 
 /// The bitmaps track a span of memory from the lowest address upwards.  If
@@ -118,6 +124,16 @@ pub fn usage_bytes() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reservation of a few bytes covers its page, one across a page
+    /// boundary covers both pages, and an empty one stays empty.
+    #[test]
+    fn whole_pages_covers_what_the_range_touches() {
+        let whole = |start, end| whole_pages(PhysRange::with_end(start, end));
+        assert_eq!(whole(0x3fd1_6d00, 0x3fd1_6d46), PhysRange::with_end(0x3fd1_6000, 0x3fd1_7000));
+        assert_eq!(whole(0x1ff0, 0x2010), PhysRange::with_end(0x1000, 0x3000));
+        assert_eq!(whole(0, 0), PhysRange::with_end(0, 0));
+    }
 
     /// 8 GiB of RAM starting at 1 GiB, as QEMU's virt machine with -m 8G
     /// describes it: within the 16 GiB the bitmaps track.
