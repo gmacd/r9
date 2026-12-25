@@ -67,7 +67,7 @@ const UARTICR_RTIC: u32 = 1 << 6;
 /// Every interrupt UARTICR can clear.
 const UARTICR_ALL: u32 = 0x7ff;
 
-/// The first PL011 in the device tree, mapped as device memory.
+/// The console's PL011, mapped as device memory.
 pub struct Pl011 {
     uart: Mmio,
 }
@@ -80,15 +80,20 @@ impl Pl011 {
         Ok(Pl011 { uart })
     }
 
-    /// Set 8 data bits with the FIFOs enabled and enable the UART for
-    /// transmit and receive.  The baud rate is left as firmware set it.  The
-    /// UART is disabled while the line control register is written, as the
-    /// TRM requires.
+    /// Enable the UART for transmit and receive.  A UART that is already
+    /// running keeps the line settings and FIFOs firmware gave it, because
+    /// they can't be changed while the early console's last bytes are still
+    /// being sent.  One that is not is set to 8 data bits with the FIFOs
+    /// enabled.  Bytes received before this are noise from power-on, and are
+    /// dropped.
     pub fn init(&self) {
-        self.uart.write32(UARTCR, 0);
+        let control = self.uart.read32(UARTCR);
+        if control & UARTCR_UARTEN == 0 {
+            self.uart.write32(UARTLCR_H, UARTLCR_H_FEN | UARTLCR_H_WLEN_8);
+        }
+        self.uart.write32(UARTCR, control | UARTCR_UARTEN | UARTCR_TXE | UARTCR_RXE);
+        while self.getb().is_some() {}
         self.uart.write32(UARTICR, UARTICR_ALL);
-        self.uart.write32(UARTLCR_H, UARTLCR_H_FEN | UARTLCR_H_WLEN_8);
-        self.uart.write32(UARTCR, UARTCR_UARTEN | UARTCR_TXE | UARTCR_RXE);
     }
 
     /// Interrupt on every received byte and on the receive timeout.
