@@ -42,18 +42,9 @@ pub fn init_page_allocator(
 ) -> Result<(), PageAllocError> {
     let mut memory = [None; MAX_MEMORY_RANGES];
     let mut num_memory = 0;
-    'nodes: for node in dt.find_device_type("memory") {
-        for reg in dt.property_translated_reg_iter(node).flat_map(|reg| reg.regblock()) {
-            let range = PhysRange::from(&reg);
-            if range.size() == 0 {
-                continue;
-            }
-            if num_memory == MAX_MEMORY_RANGES {
-                break 'nodes;
-            }
-            memory[num_memory] = Some(range);
-            num_memory += 1;
-        }
+    for range in memory_ranges(dt).take(MAX_MEMORY_RANGES) {
+        memory[num_memory] = Some(range);
+        num_memory += 1;
     }
     if num_memory == 0 {
         panic!("error:pagealloc:free_unused_ranges: can't get memory from dtb\n");
@@ -77,6 +68,18 @@ pub fn init_page_allocator(
 /// and the page allocator refuses one that isn't page-aligned.
 fn whole_pages(range: PhysRange) -> PhysRange {
     range.round(PAGE_SIZE_4K)
+}
+
+/// The memory ranges the enabled `memory` nodes describe, in the order the
+/// tree lists them.  Nodes marked disabled are left out, as are zero-sized
+/// ranges.
+fn memory_ranges<'a>(dt: &'a DeviceTree<'a>) -> impl Iterator<Item = PhysRange> + 'a {
+    dt.find_device_type("memory")
+        .filter(|node| dt.node_is_enabled(node))
+        .flat_map(|node| dt.property_translated_reg_iter(node))
+        .flat_map(|reg| reg.regblock())
+        .map(|reg| PhysRange::from(&reg))
+        .filter(|range| range.size() != 0)
 }
 
 /// The bitmaps track a span of memory from the lowest address upwards.  If
@@ -124,6 +127,17 @@ pub fn usage_bytes() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
+
+    /// Only the enabled memory nodes give ranges, in the order the tree
+    /// lists them, and a zero-sized range is left out.
+    #[test]
+    fn memory_ranges_skips_disabled_and_empty_nodes() {
+        let dt = DeviceTree::new(TEST5_DTB).unwrap();
+        let ranges = memory_ranges(&dt).collect::<Vec<PhysRange>>();
+        assert_eq!(ranges, vec![PhysRange::with_end(0x1000, 0x2000)]);
+    }
 
     /// A reservation of a few bytes covers its page, one across a page
     /// boundary covers both pages, and an empty one stays empty.

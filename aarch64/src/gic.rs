@@ -90,10 +90,15 @@ fn regs() -> Regs {
 }
 
 /// The GIC's reg entry at `index`, from either GICv2 compatible string: the
-/// distributor is entry 0 and the CPU interface is entry 1.
+/// distributor is entry 0 and the CPU interface is entry 1.  Nodes marked
+/// disabled are skipped.
 fn find_gic_reg(dt: &DeviceTree, index: usize) -> Option<PhysRange> {
-    dt.find_compatible_reg("arm,gic-400", index)
-        .or_else(|| dt.find_compatible_reg("arm,cortex-a15-gic", index))
+    fn first_enabled_node(dt: &DeviceTree, compatible: &str) -> Option<Node> {
+        dt.find_compatible(compatible).find(|node| dt.node_is_enabled(node))
+    }
+    let node = first_enabled_node(dt, "arm,gic-400")
+        .or_else(|| first_enabled_node(dt, "arm,cortex-a15-gic"))?;
+    dt.node_reg(node, index)
 }
 
 /// The GIC interrupt ID of the `interrupts` property entry at `index` of
@@ -233,6 +238,7 @@ mod tests {
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
     static BCM2712_LIKE_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test4.dtb");
+    static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
 
     #[test]
     fn intid_from_dt_turns_entries_into_gic_ids() {
@@ -271,5 +277,13 @@ mod tests {
 
         let soc = dt.find_by_path("/soc").unwrap();
         assert!(intid_from_dt(&dt, soc, 0).is_err());
+    }
+
+    /// A GIC marked disabled is not found.
+    #[test]
+    fn a_disabled_gic_is_not_found() {
+        let dt = DeviceTree::new(TEST5_DTB).unwrap();
+        assert!(find_gic_reg(&dt, 0).is_none());
+        assert!(find_gic_reg(&dt, 1).is_none());
     }
 }

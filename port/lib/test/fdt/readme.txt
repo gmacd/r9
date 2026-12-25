@@ -9,3 +9,5 @@ This folder contains test files for the devicetree code in the fdt module.  Each
 - test4.dtb: A small tree shaped like a Raspberry Pi 500+'s, with devices above
   4 GiB behind one and two levels of bus ranges.  Written for these tests, not
   taken from the board
+- test5.dtb: A small tree whose memory node, stdout UART and GIC carry a
+  status, for the code that skips disabled nodes.  Written for these tests

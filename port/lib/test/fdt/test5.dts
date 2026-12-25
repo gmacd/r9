@@ -1,0 +1,54 @@
+/dts-v1/;
+
+/ {
+	compatible = "test,disabled";
+	#address-cells = <0x01>;
+	#size-cells = <0x01>;
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	aliases {
+		serial0 = "/soc/serial@9000000";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x1000>;
+		status = "disabled";
+	};
+
+	memory@1000 {
+		device_type = "memory";
+		reg = <0x1000 0x1000>;
+	};
+
+	memory@2000 {
+		device_type = "memory";
+		reg = <0x2000 0x0>;
+	};
+
+	soc {
+		#address-cells = <0x01>;
+		#size-cells = <0x01>;
+
+		serial@9000000 {
+			compatible = "arm,pl011\0arm,primecell";
+			reg = <0x9000000 0x1000>;
+			status = "disabled";
+		};
+
+		serial@9001000 {
+			compatible = "arm,pl011\0arm,primecell";
+			reg = <0x9001000 0x1000>;
+			status = "ok";
+		};
+
+		gic@1000000 {
+			compatible = "arm,gic-400";
+			reg = <0x1000000 0x1000>, <0x1001000 0x2000>;
+			status = "disabled";
+		};
+	};
+};

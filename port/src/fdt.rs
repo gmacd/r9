@@ -477,6 +477,18 @@ impl<'a> DeviceTree<'a> {
         })
     }
 
+    /// Whether the node is enabled: true when it has no `status` property,
+    /// or when its `status` is `okay` or `ok`.  Any other `status`, and a
+    /// `status` that can't be read, means the node is disabled.
+    pub fn node_is_enabled(&self, node: &Node) -> bool {
+        match self.property(node, "status") {
+            None => true,
+            Some(prop) => self
+                .property_value_bytes(&prop)
+                .is_some_and(|bytes| matches!(bytes, b"okay\0" | b"ok\0")),
+        }
+    }
+
     fn inline_str(bytes: &[u8], start: usize) -> Option<&str> {
         let cstr = CStr::from_bytes_until_nul(bytes.get(start..)?).ok()?;
         cstr.to_str().ok()

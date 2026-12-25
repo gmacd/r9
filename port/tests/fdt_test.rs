@@ -5,6 +5,7 @@ static TEST1_DTB: &[u8] = include_bytes!("../lib/test/fdt/test1.dtb");
 static TEST2_DTB: &[u8] = include_bytes!("../lib/test/fdt/test2.dtb");
 static TEST3_DTB: &[u8] = include_bytes!("../lib/test/fdt/test3.dtb");
 static TEST4_DTB: &[u8] = include_bytes!("../lib/test/fdt/test4.dtb");
+static TEST5_DTB: &[u8] = include_bytes!("../lib/test/fdt/test5.dtb");
 
 #[test]
 fn find_by_path() {
@@ -321,4 +322,34 @@ fn get_stdout_node() {
 
     let console = dt.alias_node("console").unwrap();
     assert_eq!(dt.node_name(&console).unwrap(), "serial@9001000");
+}
+
+/// The status property decides whether a node is enabled: no status, "okay"
+/// and "ok" enable it, and anything else disables it.
+#[test]
+fn node_is_enabled() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+
+    let soc = dt.find_by_path("/soc").unwrap();
+    assert!(dt.node_is_enabled(&soc));
+
+    let txp = dt.find_by_path("/soc/txp@7e004000").unwrap();
+    assert!(!dt.node_is_enabled(&txp));
+
+    let cprman = dt.find_by_path("/soc/cprman@7e101000").unwrap();
+    assert!(dt.node_is_enabled(&cprman));
+
+    let dt = DeviceTree::new(TEST5_DTB).unwrap();
+
+    let ok = dt.find_by_path("/soc/serial@9001000").unwrap();
+    assert!(dt.node_is_enabled(&ok));
+
+    let disabled = dt.find_by_path("/soc/serial@9000000").unwrap();
+    assert!(!dt.node_is_enabled(&disabled));
+
+    let disabled_memory = dt.find_by_path("/memory@0").unwrap();
+    assert!(!dt.node_is_enabled(&disabled_memory));
+
+    let memory = dt.find_by_path("/memory@1000").unwrap();
+    assert!(dt.node_is_enabled(&memory));
 }
