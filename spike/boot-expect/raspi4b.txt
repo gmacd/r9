@@ -1,2 +1,3 @@
+gic: self-test ok
 r9 from the Internet
 looping now

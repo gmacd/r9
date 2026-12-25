@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::fmt;
 
+use crate::gic;
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
 use port::println;
 
@@ -244,10 +245,21 @@ pub extern "C" fn trap_unsafe(frame: *mut TrapFrame, vector: u64) {
     unsafe { trap(frame.as_mut().unwrap(), vector) }
 }
 
+/// Index in the vector table of an IRQ from EL1 with SP_EL1.
+const VECTOR_EL1_IRQ: usize = 5;
+
+/// Index in the vector table of an IRQ from EL0.
+const VECTOR_EL0_IRQ: usize = 9;
+
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
     let vector = vector as usize;
+
+    if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
+        gic::irq();
+        return;
+    }
 
     println!("{:#?}", frame);
     panic!("Unhandled {} from {}", KINDS[vector % 4], SOURCES[(vector / 4) % 4]);

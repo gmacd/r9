@@ -11,6 +11,7 @@
 mod allocator;
 mod devcons;
 mod deviceutil;
+mod gic;
 mod io;
 mod kmem;
 mod mailbox;
@@ -119,6 +120,12 @@ pub extern "C" fn main9(dtb_va: usize) {
 
     devcons::init(&dt);
     mailbox::init(&dt);
+
+    if let Err(err) = gic::init(&dt) {
+        panic!("error:Couldn't initialise the GIC: {err}");
+    }
+    trap::spllo();
+    gic::selftest();
 
     println!();
     println!("r9 from the Internet");
