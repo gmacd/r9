@@ -15,23 +15,44 @@ use num_enum::{FromPrimitive, IntoPrimitive};
 use port::{
     arch::{splhi, splx},
     maths::round_up2_usize,
+    mcslock::IrqLock,
     mem::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
     pagealloc::PageAllocError,
 };
 
 static mut USER_PAGETABLE: RootPageTable = RootPageTable::empty();
 
+/// Serialises operations on the kernel page table.  It masks interrupts
+/// while held, so an interrupt handler cannot start a map operation that
+/// interleaves with one already running.
+static KERNEL_PAGETABLE: IrqLock<()> = IrqLock::new("kernel_pagetable", ());
+
 /// Kernel virtual address at which a physical page is temporarily mapped so
 /// that it can be cleared.  The page tables for this address are created
 /// before the MMU is enabled, so mapping a page here never allocates.
 const TMP_PAGE_VA: usize = 0xffff_ff00_0000_1000;
 
-pub fn kernel_pagetable() -> &'static mut RootPageTable {
-    root_page_table(RootPageTableType::Kernel)
+/// Run `f` with the kernel root page table, with the table locked and
+/// interrupts masked, so that two map operations cannot interleave.  The
+/// kernel root lives inside the kernel image, so it is reached at KZERO plus
+/// its physical address.
+pub fn with_kernel_pagetable<R>(f: impl FnOnce(&mut RootPageTable) -> R) -> R {
+    KERNEL_PAGETABLE.with(|_| {
+        let page_table_pa = ttbr1_el1();
+        // SAFETY: the lock keeps the table stable for the duration of `f`,
+        // and the kernel root is mapped at KZERO plus its physical address.
+        let table =
+            unsafe { &mut *physaddr_as_ptr_mut_offset_from_kzero::<RootPageTable>(page_table_pa) };
+        f(table)
+    })
 }
 
-pub fn user_pagetable() -> &'static mut RootPageTable {
-    unsafe { &mut *ptr::addr_of_mut!(USER_PAGETABLE) }
+/// Run `f` with the user root page table.  M4 replaces this static table
+/// with per-process tables.
+pub fn with_user_pagetable<R>(f: impl FnOnce(&mut RootPageTable) -> R) -> R {
+    // SAFETY: USER_PAGETABLE is a static with no other live references, and
+    // nothing else touches it while `f` holds the only reference.
+    f(unsafe { &mut *ptr::addr_of_mut!(USER_PAGETABLE) })
 }
 
 #[allow(dead_code)]
@@ -435,6 +456,9 @@ impl RootPageTable {
     /// This aligns on page size boundaries, and rounds the requested range so
     /// that both the alignment requirements are met and the requested range are
     /// covered.
+    /// If mapping fails partway through, the pages this call mapped before the
+    /// failure are unmapped before the error is returned; the physical pages
+    /// are the caller's and are not touched.
     /// TODO Assuming some of these requests are dynamic, but should not fail,
     /// we should fall back to the smaller page sizes if the requested size fails.
     pub fn map_phys_range<A: PageAllocator, B: VmTrait>(
@@ -464,17 +488,119 @@ impl RootPageTable {
                 currva += page_size.size();
             }
             endva = currva + page_size.size();
-            self.map_to(
+            if let Err(err) = self.map_to(
                 page_allocator,
                 vmtrait_impl,
                 entry.with_phys_addr(pa),
                 currva,
                 page_size,
                 pgtype,
-            )?;
+            ) {
+                if let Some(start) = startva
+                    && let Err(rollback_err) = self.unmap_range(
+                        vmtrait_impl,
+                        VirtRange::new(start, currva),
+                        page_size,
+                        pgtype,
+                        |_| {},
+                    )
+                {
+                    return Err(rollback_err);
+                }
+                return Err(err);
+            }
         }
         let mapped_virtrange = startva.map(|startva| VirtRange::new(startva, endva));
         mapped_virtrange.ok_or(PageTableError::PhysRangeIsZero)
+    }
+
+    /// Unmap the virtual `range` mapped with `page_size` pages: clear every
+    /// leaf entry it covers, and invalidate the TLB entries for the virtual
+    /// addresses cleared.  Each physical page uncovered is passed to
+    /// `on_page`, which keeps it or frees it as it chooses.  Intermediate
+    /// tables are left in place.  Virtual addresses with nothing mapped are
+    /// left alone.  `page_size` must match the page size the range was mapped
+    /// with.  The whole range is processed even when a walk fails: the first
+    /// error is remembered and returned after the loop, and every page
+    /// uncovered on the way is still passed to `on_page`.
+    pub fn unmap_range<B: VmTrait>(
+        &mut self,
+        vmtrait_impl: &B,
+        range: VirtRange,
+        page_size: PageSize,
+        pgtype: RootPageTableType,
+        mut on_page: impl FnMut(PhysAddr),
+    ) -> Result<(), PageTableError> {
+        if !vmtrait_impl.is_table_active(self, pgtype) {
+            return Err(PageTableError::TableNotActive(pgtype));
+        }
+
+        let leaf_level = match page_size {
+            PageSize::Page4K => Level::Level3,
+            PageSize::Page2M => Level::Level2,
+            PageSize::Page1G => Level::Level1,
+        };
+
+        let mut va = range.start;
+        let mut first_err: Option<PageTableError> = None;
+        while va < range.end {
+            let l0idx = va_index(va, Level::Level0);
+            if l0idx == 511 || (l0idx == 510 && pgtype == RootPageTableType::Kernel) {
+                if first_err.is_none() {
+                    first_err = Some(PageTableError::MappingReservedIndex(va));
+                }
+            } else {
+                match self.leaf_entry_mut(vmtrait_impl, va, leaf_level, pgtype) {
+                    Ok(Some(entry)) => {
+                        if entry.valid() {
+                            let pa = entry.phys_addr();
+                            vmtrait_impl.clear_entry(entry, va);
+                            on_page(pa);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            va += page_size.size();
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Find the leaf entry covering `va` at `leaf_level`, creating nothing.
+    /// Returns `Ok(None)` when an entry on the way is invalid, meaning
+    /// nothing is mapped below it.
+    fn leaf_entry_mut<B: VmTrait>(
+        &mut self,
+        vmtrait_impl: &B,
+        va: usize,
+        leaf_level: Level,
+        pgtype: RootPageTableType,
+    ) -> Result<Option<&mut Entry>, PageTableError> {
+        let mut table: *mut Table = self;
+        let mut level = Level::Level0;
+        loop {
+            if level == leaf_level {
+                return Ok(Some(unsafe { &mut (*table).entries[va_index(va, level)] }));
+            }
+            let entry = unsafe { (*table).entries[va_index(va, level)] };
+            if !entry.valid() {
+                return Ok(None);
+            }
+            if !entry.is_table(level) {
+                return Err(PageTableError::EntryIsNotTable(va, entry));
+            }
+            let next_level = level.next().unwrap();
+            table = vmtrait_impl.resolve_entry_mut(entry, pgtype, va, next_level);
+            level = next_level;
+        }
     }
 }
 
@@ -525,17 +651,8 @@ pub fn map_device_range<A: PageAllocator, B: VmTrait>(
     )
 }
 
-/// Return the root user or kernel level page table
-pub fn root_page_table(pgtype: RootPageTableType) -> &'static mut RootPageTable {
-    let page_table_pa = match pgtype {
-        RootPageTableType::User => ttbr0_el1(),
-        RootPageTableType::Kernel => ttbr1_el1(),
-    };
-    unsafe { &mut *physaddr_as_ptr_mut_offset_from_kzero::<RootPageTable>(page_table_pa) }
-}
-
 pub unsafe fn init_user_page_tables() {
-    unsafe { init_empty_root_page_table(user_pagetable()) };
+    with_user_pagetable(|table| unsafe { init_empty_root_page_table(table) });
 }
 
 /// Given an empty, statically allocated page table.  We need to write a
@@ -554,18 +671,22 @@ pub enum RootPageTableType {
     Kernel,
 }
 
+/// The address field of a TTBR: the ASID (bits 63:48) and CnP (bit 0) are
+/// not part of the base address.
+const TTBR_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+
 /// Return the root user-level page table physical address
 fn ttbr0_el1() -> PhysAddr {
     let addr: u64;
     unsafe { asm!("mrs {value}, ttbr0_el1", value = out(reg) addr) };
-    PhysAddr::new(addr)
+    PhysAddr::new(addr & TTBR_ADDR_MASK)
 }
 
 /// Return the root kernel page table physical address
 fn ttbr1_el1() -> PhysAddr {
     let addr: u64;
     unsafe { asm!("mrs {value}, ttbr1_el1", value = out(reg) addr) };
-    PhysAddr::new(addr)
+    PhysAddr::new(addr & TTBR_ADDR_MASK)
 }
 
 pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
@@ -631,6 +752,12 @@ impl PageAllocator for PhysPageAllocator {
 pub trait VmTrait {
     fn write_entry(&self, dest_entry: &mut Entry, entry: Entry);
 
+    /// Make `dest_entry` invalid and invalidate the TLB entries that could
+    /// hold a translation for `va`, in the order the architecture requires:
+    /// store the entry, `dsb ishst`, `tlbi vae1is` for `va`, `dsb ish`,
+    /// `isb`.
+    fn clear_entry(&self, dest_entry: &mut Entry, va: usize);
+
     /// Clear a physical page that isn't mapped anywhere yet.
     fn clear_unmapped_page(&self, pa: PhysAddr);
 
@@ -663,6 +790,21 @@ impl VmTrait for VmTraitImpl {
             // - Discard previous faults on this address
             asm!("dsb ishst", "isb", options(nostack, preserves_flags))
         };
+    }
+
+    fn clear_entry(&self, dest_entry: &mut Entry, va: usize) {
+        debug_assert!(dest_entry.valid());
+        unsafe {
+            write_volatile(dest_entry, Entry::empty());
+            asm!(
+                "dsb ishst",
+                "tlbi vae1is, {va}",
+                "dsb ish",
+                "isb",
+                va = in(reg) (va >> 12) & 0xfff_ffff_ffff,
+                options(nostack, preserves_flags)
+            );
+        }
     }
 
     /// Map the page at TMP_PAGE_VA for long enough to clear it.  Interrupts
@@ -720,6 +862,11 @@ impl VmTrait for IdentityVmTrait {
     fn write_entry(&self, dest_entry: &mut Entry, entry: Entry) {
         debug_assert!(!dest_entry.valid());
         *dest_entry = entry;
+    }
+
+    fn clear_entry(&self, dest_entry: &mut Entry, _va: usize) {
+        debug_assert!(dest_entry.valid());
+        *dest_entry = Entry::empty();
     }
 
     fn clear_unmapped_page(&self, pa: PhysAddr) {
@@ -940,6 +1087,186 @@ mod tests {
             result,
             Err(PageTableError::AlreadyMapped(mapped_virtrange.start, expected_entry))
         );
+    }
+
+    #[test]
+    fn unmap_range_clears_leaf_entries_and_returns_pages() {
+        let mut table = RootPageTable::empty();
+        let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
+        let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
+        let test_vmtrait_impl = IdentityVmTrait;
+
+        let mapped_virtrange = table
+            .map_phys_range(
+                &mut test_page_allocator,
+                &test_vmtrait_impl,
+                PhysRange::with_end(4096, 8 * 4096),
+                VaMapping::Offset(KZERO),
+                Entry::rw_kernel_data(),
+                PageSize::Page4K,
+                RootPageTableType::Kernel,
+            )
+            .expect("error:init:mapping failed");
+
+        let mut unmapped = [PhysAddr::new(0); 7];
+        let mut count = 0;
+        table
+            .unmap_range(
+                &test_vmtrait_impl,
+                mapped_virtrange,
+                PageSize::Page4K,
+                RootPageTableType::Kernel,
+                |pa| {
+                    unmapped[count] = pa;
+                    count += 1;
+                },
+            )
+            .expect("unmap failed");
+
+        assert_eq!(count, 7);
+        assert_eq!(
+            unmapped,
+            [
+                PhysAddr::new(4096),
+                PhysAddr::new(8192),
+                PhysAddr::new(12288),
+                PhysAddr::new(16384),
+                PhysAddr::new(20480),
+                PhysAddr::new(24576),
+                PhysAddr::new(28672),
+            ]
+        );
+
+        for i in 0..7 {
+            let va = mapped_virtrange.start + i * PAGE_SIZE_4K;
+            let entry = table
+                .leaf_entry_mut(&test_vmtrait_impl, va, Level::Level3, RootPageTableType::Kernel)
+                .expect("walk failed")
+                .expect("leaf entry is gone");
+            assert!(!entry.valid());
+        }
+
+        let remapped = table
+            .map_phys_range(
+                &mut test_page_allocator,
+                &test_vmtrait_impl,
+                PhysRange::with_end(4096, 8 * 4096),
+                VaMapping::Offset(KZERO),
+                Entry::rw_kernel_data(),
+                PageSize::Page4K,
+                RootPageTableType::Kernel,
+            )
+            .expect("remapping after unmap failed");
+        assert_eq!(remapped, mapped_virtrange);
+    }
+
+    #[test]
+    fn unmap_range_rejects_reserved_indices() {
+        let mut table = RootPageTable::empty();
+        let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
+        let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
+        let test_vmtrait_impl = IdentityVmTrait;
+
+        let mapped_virtrange = table
+            .map_phys_range(
+                &mut test_page_allocator,
+                &test_vmtrait_impl,
+                PhysRange::with_end(4096, 8 * 4096),
+                VaMapping::Offset(KZERO),
+                Entry::rw_kernel_data(),
+                PageSize::Page4K,
+                RootPageTableType::Kernel,
+            )
+            .expect("error:init:mapping failed");
+
+        let result = table.unmap_range(
+            &test_vmtrait_impl,
+            VirtRange::with_len(TMP_PAGE_VA, PAGE_SIZE_4K),
+            PageSize::Page4K,
+            RootPageTableType::Kernel,
+            |_| {},
+        );
+        assert_eq!(result, Err(PageTableError::MappingReservedIndex(TMP_PAGE_VA)));
+
+        let result = table.unmap_range(
+            &test_vmtrait_impl,
+            VirtRange::with_len(0xffff_ff80_0000_0000, PAGE_SIZE_4K),
+            PageSize::Page4K,
+            RootPageTableType::Kernel,
+            |_| {},
+        );
+        assert_eq!(result, Err(PageTableError::MappingReservedIndex(0xffff_ff80_0000_0000)));
+
+        let entry = table
+            .leaf_entry_mut(
+                &test_vmtrait_impl,
+                mapped_virtrange.start,
+                Level::Level3,
+                RootPageTableType::Kernel,
+            )
+            .expect("walk failed")
+            .expect("leaf entry is gone");
+        assert!(entry.valid());
+    }
+
+    #[test]
+    fn map_phys_range_unmaps_what_it_mapped_when_it_fails() {
+        let mut table = RootPageTable::empty();
+        let test_vmtrait_impl = IdentityVmTrait;
+
+        let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 4];
+        let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
+
+        let range = PhysRange::with_len(0, 3 * PAGE_SIZE_2M);
+        let result = table.map_phys_range(
+            &mut test_page_allocator,
+            &test_vmtrait_impl,
+            range,
+            VaMapping::Offset(KZERO),
+            Entry::rw_kernel_data(),
+            PageSize::Page4K,
+            RootPageTableType::Kernel,
+        );
+        assert_eq!(result, Err(PageTableError::AllocationFailed(PageAllocError::OutOfSpace)));
+
+        for i in (0..2 * PAGE_SIZE_2M).step_by(PAGE_SIZE_4K) {
+            let entry = table
+                .leaf_entry_mut(
+                    &test_vmtrait_impl,
+                    KZERO + i,
+                    Level::Level3,
+                    RootPageTableType::Kernel,
+                )
+                .expect("walk failed")
+                .expect("leaf entry is gone");
+            assert!(!entry.valid());
+        }
+        assert!(
+            table
+                .leaf_entry_mut(
+                    &test_vmtrait_impl,
+                    KZERO + 2 * PAGE_SIZE_2M,
+                    Level::Level3,
+                    RootPageTableType::Kernel,
+                )
+                .expect("walk failed")
+                .is_none()
+        );
+
+        let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 16];
+        let mut test_page_allocator = TestPageAllocator::new(&mut free_pages);
+        let mapped = table
+            .map_phys_range(
+                &mut test_page_allocator,
+                &test_vmtrait_impl,
+                range,
+                VaMapping::Offset(KZERO),
+                Entry::rw_kernel_data(),
+                PageSize::Page4K,
+                RootPageTableType::Kernel,
+            )
+            .expect("mapping after cleanup failed");
+        assert_eq!(mapped, VirtRange::new(KZERO, KZERO + 3 * PAGE_SIZE_2M));
     }
 
     #[test]

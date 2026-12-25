@@ -119,6 +119,11 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     PAGE_ALLOC.with(|page_alloc| page_alloc.allocate())
 }
 
+/// Return a physical page to the allocator.
+pub fn free_physpage(pa: PhysAddr) -> Result<(), PageAllocError> {
+    PAGE_ALLOC.with(|page_alloc| page_alloc.deallocate(pa))
+}
+
 /// Return a tuple of (bytes used, total bytes available) based on the page allocator.
 pub fn usage_bytes() -> (usize, usize) {
     PAGE_ALLOC.with(|page_alloc| page_alloc.usage_bytes())

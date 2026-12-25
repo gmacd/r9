@@ -155,7 +155,7 @@ pub extern "C" fn main9(dtb_va: usize) {
 
     unsafe {
         vm::init_user_page_tables();
-        vm::switch(vm::user_pagetable(), RootPageTableType::User);
+        vm::with_user_pagetable(|table| vm::switch(table, RootPageTableType::User));
     }
 
     swtch::selftest();

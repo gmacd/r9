@@ -34,6 +34,13 @@ impl<const SIZE_BYTES: usize> Bitmap<SIZE_BYTES> {
             self.bytes[byte_idx] &= !(1 << bit_idx);
         }
     }
+
+    /// Get bit `i` within the bitmap
+    pub fn get(&self, i: usize) -> bool {
+        let byte_idx = i / 8;
+        let bit_idx = i % 8;
+        self.bytes[byte_idx] & (1 << bit_idx) != 0
+    }
 }
 
 /// The most ranges `free_unused_ranges` will take from each of its iterators
@@ -215,6 +222,28 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         } else {
             Err(PageAllocError::OutOfSpace)
         }
+    }
+
+    /// Return the page at `pa` to the free pool.  `pa` must be page aligned,
+    /// and it is an error to release a page that isn't allocated, or one
+    /// outside the memory the allocator tracks.
+    pub fn deallocate(&mut self, pa: PhysAddr) -> Result<(), PageAllocError> {
+        if !pa.addr().is_multiple_of(self.page_size as u64) {
+            return Err(MisalignedAddr);
+        }
+        if pa < self.start || pa >= self.end {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        let (bitmap_idx, byte_idx, bit_in_byte_idx) = self.physaddr_as_indices(pa);
+        if bitmap_idx >= self.bitmaps.len() {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        let bit = 8 * byte_idx + bit_in_byte_idx;
+        if !self.bitmaps[bitmap_idx].get(bit) {
+            return Err(PageAllocError::NotAllocated);
+        }
+        self.bitmaps[bitmap_idx].set(bit, false);
+        Ok(())
     }
 
     /// Return a tuple of (bytes used, total bytes available) based on the page allocator.
@@ -570,6 +599,33 @@ mod tests {
             alloc.free_unused_ranges([].into_iter(), core::iter::empty(), core::iter::empty()),
             Err(PageAllocError::OutOfBounds)
         );
+        Ok(())
+    }
+
+    /// A page handed out by `allocate` can be released with `deallocate`,
+    /// and the next allocation hands it out again.  Releasing a misaligned
+    /// address, a page that isn't allocated, or one outside the memory the
+    /// allocator tracks, is an error and leaves the bitmap unchanged.
+    #[test]
+    fn deallocate_returns_pages_to_the_pool() -> Result<(), PageAllocError> {
+        let mut alloc = BitmapPageAlloc::<1, 64>::new_all_allocated(PAGE_SIZE_4K);
+        let ram = PhysRange::with_len(0x4000_0000, 0x20_0000);
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), core::iter::empty())?;
+
+        let page = alloc.allocate()?;
+        assert_eq!(alloc.deallocate(page), Ok(()));
+        assert_eq!(alloc.usage_bytes(), (0, 0x20_0000));
+        assert_eq!(alloc.allocate()?, page);
+        assert_eq!(alloc.deallocate(page), Ok(()));
+
+        assert_eq!(alloc.deallocate(page), Err(PageAllocError::NotAllocated));
+        assert_eq!(
+            alloc.deallocate(PhysAddr::new(0x4000_0100)),
+            Err(PageAllocError::MisalignedAddr)
+        );
+        assert_eq!(alloc.deallocate(PhysAddr::new(0x1000)), Err(PageAllocError::OutOfBounds));
+        assert_eq!(alloc.deallocate(PhysAddr::new(0x6000_0000)), Err(PageAllocError::OutOfBounds));
+        assert_eq!(alloc.usage_bytes(), (0, 0x20_0000));
         Ok(())
     }
 

@@ -18,14 +18,18 @@ pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Res
     let mut physpage_allocator = PhysPageAllocator {};
     let vmtrait_impl = VmTraitImpl {};
 
-    match vm::map_device_range(
-        vm::kernel_pagetable(),
-        &mut physpage_allocator,
-        &vmtrait_impl,
-        page_physrange,
-        page_size,
-        vm::RootPageTableType::Kernel,
-    ) {
+    let result = vm::with_kernel_pagetable(|page_table| {
+        vm::map_device_range(
+            page_table,
+            &mut physpage_allocator,
+            &vmtrait_impl,
+            page_physrange,
+            page_size,
+            vm::RootPageTableType::Kernel,
+        )
+    });
+
+    match result {
         Ok(virtrange) => {
             let offset = virtrange.start - page_physrange.start.addr() as usize;
             Ok(unsafe { Mmio::new(VirtRange::from_physrange(physrange, offset)) })
@@ -52,16 +56,23 @@ pub fn alloc_device_page(page_size: vm::PageSize) -> Result<(VirtRange, PhysRang
     let mut physpage_allocator = PhysPageAllocator {};
     let vmtrait_impl = VmTraitImpl {};
 
-    match vm::map_device_range(
-        vm::kernel_pagetable(),
-        &mut physpage_allocator,
-        &vmtrait_impl,
-        page_physrange,
-        page_size,
-        vm::RootPageTableType::Kernel,
-    ) {
+    let result = vm::with_kernel_pagetable(|page_table| {
+        vm::map_device_range(
+            page_table,
+            &mut physpage_allocator,
+            &vmtrait_impl,
+            page_physrange,
+            page_size,
+            vm::RootPageTableType::Kernel,
+        )
+    });
+
+    match result {
         Ok(virtrange) => Ok((virtrange, page_physrange)),
         Err(err) => {
+            if let Err(free_err) = pagealloc::free_physpage(page_pa) {
+                println!("error:deviceutil:alloc_device_page:free {free_err:?}");
+            }
             println!("error:deviceutil:alloc_device_page:{page_physrange} {err:?}");
             Err("failed to map device buffer")
         }
