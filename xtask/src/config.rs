@@ -69,24 +69,12 @@ pub struct Config {
     pub dtb: Option<String>,
 }
 
-/// Qemu section
-/// Affects arguments to be passed to qemu - doesn't affect build artefacts.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Qemu {
-    /// Machine (`-M`) value for qemu: raspi4b, etc.
-    pub machine: Option<String>,
-
-    /// Filepath of DTB file relative to crate
-    pub dtb: Option<String>,
-}
-
 /// the TOML document
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Configuration {
     pub build: Option<Build>,
     pub config: Option<Config>,
     pub link: Option<HashMap<String, String>>,
-    pub qemu: Option<Qemu>,
 }
 
 impl Configuration {
@@ -264,19 +252,6 @@ fn apply_parallelism(rustflags: &mut Vec<String>) {
     rustflags.push(format!("--jobs-frontend={num_jobs}"));
 }
 
-fn apply_qemu_config(cmd: &mut Command, config: &Configuration) {
-    if let Some(config) = &config.qemu {
-        if let Some(machine) = &config.machine {
-            cmd.arg("-M");
-            cmd.arg(machine);
-        }
-        if let Some(dtb) = &config.dtb {
-            cmd.arg("-dtb");
-            cmd.arg(dtb);
-        }
-    }
-}
-
 fn apply_rustflags(cmd: &mut Command, rustflags: &[String]) {
     // pass the collected rustflags
     // !! this overrides the build.rustflags from the target Cargo.toml !!
@@ -319,8 +294,4 @@ pub fn apply_to_build_step(
     apply_link(&mut rustflags, config, target, profile, workspace_path);
     apply_parallelism(&mut rustflags);
     apply_rustflags(cmd, &rustflags);
-}
-
-pub fn apply_to_qemu_step(cmd: &mut Command, config: &Configuration) {
-    apply_qemu_config(cmd, config);
 }

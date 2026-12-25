@@ -1,8 +1,5 @@
 use crate::config::Configuration;
-use config::{
-    apply_to_build_step, apply_to_check_step, apply_to_clippy_step, apply_to_qemu_step,
-    apply_to_test_step,
-};
+use config::{apply_to_build_step, apply_to_check_step, apply_to_clippy_step, apply_to_test_step};
 use std::{
     env, fmt,
     path::{Path, PathBuf},
@@ -72,6 +69,36 @@ impl Arch {
 impl fmt::Display for Arch {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{self:?}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+enum Machine {
+    Virt,
+    Raspi4b,
+}
+
+impl Machine {
+    fn from(matches: &clap::ArgMatches) -> Self {
+        *matches.get_one::<Machine>("machine").unwrap_or(&Machine::Virt)
+    }
+}
+
+fn machine_qemu_args(machine: Machine) -> &'static [&'static str] {
+    match machine {
+        Machine::Virt => {
+            &["-M", "virt,gic-version=2", "-cpu", "cortex-a72", "-m", "1G", "-serial", "stdio"]
+        }
+        Machine::Raspi4b => &[
+            "-M",
+            "raspi4b",
+            "-dtb",
+            "aarch64/lib/bcm2711-rpi-4-b.dtb",
+            "-serial",
+            "null",
+            "-serial",
+            "stdio",
+        ],
     }
 }
 
@@ -209,15 +236,27 @@ fn main() {
                 clap::arg!(--debug "Build a debug version").conflicts_with("release"),
                 clap::arg!(--arch <arch> "Target architecture")
                     .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+                clap::arg!(--machine <machine> "QEMU machine")
+                    .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                    .default_value("virt"),
                 clap::arg!(--gdb "Wait for gdb connection on start"),
                 clap::arg!(--kvm "Run with KVM"),
-                clap::arg!(--config <name> "Configuration")
-                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
-                    .default_value("default"),
                 clap::arg!(--verbose "Print commands"),
+                clap::arg!(--"trace-interrupts" "Add -d int to the QEMU arguments"),
                 clap::arg!(--dump_dtb <file> "Dump the DTB from QEMU to a file")
                     .value_parser(clap::value_parser!(String)),
             ]),
+        )
+        .subcommand(
+            clap::Command::new("qemu-args").about("Print the QEMU arguments for a machine").args(
+                &[
+                    clap::arg!(--arch <arch> "Target architecture")
+                        .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+                    clap::arg!(--machine <machine> "QEMU machine")
+                        .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                        .default_value("virt"),
+                ],
+            ),
         )
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .get_matches();
@@ -240,6 +279,13 @@ fn main() {
             let s3 = QemuStep::new(m);
             s1.run().and_then(|_| s2.run()).and_then(|_| s3.run())
         }
+        Some(("qemu-args", m)) => match Arch::from(m) {
+            Arch::Aarch64 => {
+                println!("{}", machine_qemu_args(Machine::from(m)).join(" "));
+                Ok(())
+            }
+            _ => Err("qemu-args is only supported for aarch64".into()),
+        },
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
     } {
@@ -446,18 +492,19 @@ impl DistStep {
 
 struct QemuStep {
     arch: Arch,
-    config: Configuration,
+    machine: Machine,
     profile: Profile,
     wait_for_gdb: bool,
     kvm: bool,
     dump_dtb: String,
+    trace_interrupts: bool,
     verbose: bool,
 }
 
 impl QemuStep {
     fn new(matches: &clap::ArgMatches) -> Self {
         let arch = Arch::from(matches);
-        let config = load_config(arch, matches);
+        let machine = Machine::from(matches);
         let profile = Profile::from(matches);
         let wait_for_gdb = matches.get_flag("gdb");
         let kvm = matches.get_flag("kvm");
@@ -467,9 +514,10 @@ impl QemuStep {
             .flatten()
             .unwrap_or(&"".to_string())
             .clone();
+        let trace_interrupts = matches.get_flag("trace-interrupts");
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, wait_for_gdb, kvm, dump_dtb, verbose }
+        Self { arch, machine, profile, wait_for_gdb, kvm, dump_dtb, trace_interrupts, verbose }
     }
 
     fn run(self) -> Result<()> {
@@ -485,17 +533,9 @@ impl QemuStep {
             Arch::Aarch64 => {
                 let mut cmd = Command::new(qemu_system);
 
-                apply_to_qemu_step(&mut cmd, &self.config);
-
-                // TODO Choose UART at cmdline
-                // If using UART0 (PL011), this enables serial
-                cmd.arg("-nographic");
-
-                // If using UART1 (MiniUART), this enables serial
-                cmd.arg("-serial");
-                cmd.arg("null");
-                cmd.arg("-serial");
-                cmd.arg("mon:stdio");
+                cmd.args(machine_qemu_args(self.machine));
+                cmd.arg("-display").arg("none");
+                cmd.arg("-monitor").arg("none");
 
                 if self.wait_for_gdb {
                     cmd.arg("-s").arg("-S");
@@ -503,11 +543,12 @@ impl QemuStep {
                 cmd.arg("-kernel");
                 cmd.arg(format!("target/{target}/{dir}/aarch64-qemu.gz"));
                 cmd.current_dir(workspace());
-                if self.verbose {
+                if self.trace_interrupts {
                     // Show exception level change events in stdout
                     cmd.arg("-d");
                     cmd.arg("int");
-
+                }
+                if self.verbose {
                     println!("Executing {cmd:?}");
                 }
                 let status = annotated_status(&mut cmd)?;

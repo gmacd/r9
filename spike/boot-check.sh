@@ -14,16 +14,19 @@ limit=${BOOT_TIMEOUT:-30}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
-raspi4b)
-    set -- -M raspi4b -dtb "$root/aarch64/lib/bcm2711-rpi-4-b.dtb" \
-        -serial null -serial stdio ;;
-virt)
-    set -- -M virt,gic-version=2 -cpu cortex-a72 -m 1G -serial stdio ;;
-virt-8g)
-    set -- -M virt,gic-version=2 -cpu cortex-a72 -m 8G -serial stdio ;;
+raspi4b | virt | virt-8g) ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
+
+cd "$root"
+if [ "$machine" = virt-8g ]; then
+    args=$(cargo xtask qemu-args --arch aarch64 --machine virt) || exit 1
+    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/')
+else
+    args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine") || exit 1
+    set -- $args
+fi
 
 input="$root/spike/boot-expect/$machine.in"
 fifo=$(mktemp -u)
