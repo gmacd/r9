@@ -103,15 +103,6 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
         fatal("\n");
     }
 
-    // puttable(&root_page_table);
-    // let page_table1: &Table =
-    //     unsafe { &*(root_page_table.entries[256].phys_addr().addr() as *const Table) };
-    // puttable(page_table1);
-
-    // let page_table2: &Table =
-    //     unsafe { &*(page_table1.entries[0].phys_addr().addr() as *const Table) };
-    // puttable(page_table2);
-
     // Early page tables for identity mapping the kernel physical addresses.
     // Once we've jumped to the higher half, this will no longer be used.
 
@@ -142,65 +133,6 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
     physicalpt4.entries[0] =
         Entry::empty().with_phys_addr(physicalpt3_pa).with_valid(true).with_page_or_table(true);
 
-    // AArch64 memory management examples
-    //  https://developer.arm.com/documentation/102416/0100
-
-    // AArch64 Address Translation
-    //  https://developer.arm.com/documentation/100940/0101
-
-    // The kernel has been loaded at the entrypoint, but the
-    // addresses used in the elf are virtual addresses in the higher half.
-    // If we try to access them, the CPU will trap, so the next step is to
-    // enable the MMU and identity map the kernel virtual addresses to the
-    // physical addresses that the kernel was loaded into.
-
-    // The Aarch64 is super flexible.  We can have page tables (granules)
-    // of 4, 16, or 64KiB.  If we assume 4KiB granules, we would have:
-    //  [47-39] Index into L4 table, used to get address of the L3 table
-    //  [38-30] Index into L3 table, used to get address of the L2 table
-    //  [29-21] Index into L2 table, used to get address of the L1 table
-    //  [20-12] Index into L1 table, used to get address of physical page
-    //  [11-0]  Offset into physical page corresponding to virtual address
-    // L4-L1 simply refers to the page table with L1 always being the last
-    // to be translated, giving the address of the physical page.
-    // With a 4KiB granule, each index is 9 bits, so there are 512 (2^9)
-    // entries in each table.  In this example the physical page would
-    // also be 4KiB.
-
-    // If we reduce the number of page tables from 4 to 3 (L3 to L1),
-    // we have 21 bits [20-0] for the physical page offset, giving 2MiB
-    // pages.  If we reduce to 2 tables, we have 30 bits [29-0], giving
-    // 1GiB pages.
-
-    // If we use 16KiB granules, the virtual address is split as follows:
-    //  [46-36] Index into L3 table, used to get address of the L2 table
-    //  [35-25] Index into L2 table, used to get address of the L1 table
-    //  [24-14] Index into L1 table, used to get address of physical page
-    //  [13-0]  Offset into physical page corresponding to virtual address
-    // The 14 bits in the offset results in 16KiB pages.  Each table is
-    // 16KiB, consisting of 2048 entries, so requiring 11 bits per index.
-    // If we instead use only 2 levels, that gives us bits [24-0] for the
-    // offset into the physical page, which gives us 32MiB page size.
-
-    // Finally, if we use 64KiB granules, the virtual address is split as
-    // follows:
-    //  [41-29] Index into L2 table, used to get address of the L1 table
-    //  [28-16] Index into L1 table, used to get address of physical page
-    //  [15-0]  Offset into physical page corresponding to virtual address
-    // The 16 bits in the offset results in 64KiB pages.  Each table is
-    // 64KiB, consisting of 8192 entries, so requiring 13 bits per index.
-    // If we instead use only 1 level, that gives us bits [28-0] for the
-    // offset into the physical page, which gives us 512MiB page size.
-
-    // The address of the top level table is stored in the translation table
-    // base registers.  ttbr0_el1 stores the address for the user space,
-    // ttbr1_el1 stores the address for the kernel, both for EL1.
-    // By default, ttbr1_el1 is used when the virtual address bit 55 is 1
-    // otherwise ttbr0_el1 is used.
-
-    // Memory attributes are set per page table entry, and are hierarchical,
-    // so settings at a higher page affect those they reference.
-
     // Set up root tables for lower (ttbr0_el1) and higher (ttbr1_el1)
     // addresses.  kernelpt4 is the root of the page hierarchy for addresses
     // of the form 0xffff800000000000 (KZERO and above), while physicalpt4
@@ -222,7 +154,6 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             + TCR_EL1::SH1::Inner
             + TCR_EL1::ORGN1::WriteBack_ReadAlloc_WriteAlloc_Cacheable
             + TCR_EL1::IRGN1::WriteBack_ReadAlloc_WriteAlloc_Cacheable
-            // + TCR_EL1::EPD1::SET
             + TCR_EL1::T1SZ.val(16)
             + TCR_EL1::TG0::KiB_4
             + TCR_EL1::SH0::Inner

@@ -30,13 +30,12 @@ mod vmdebug;
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use param::KZERO;
 use port::fdt::DeviceTree;
 use port::mem::{PhysAddr, PhysRange};
 use port::println;
 use reg::midr_el1::MidrEl1;
-use vm::{Entry, RootPageTableType, VaMapping};
+use vm::RootPageTableType;
 
 use crate::kmem::{
     boottext_physrange, bss_physrange, data_physrange, earlyvm_pages_physrange, rodata_physrange,
@@ -143,45 +142,12 @@ pub extern "C" fn main9(dtb_va: usize) {
     print_board_info();
     print_memory_info();
 
-    // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
-    // vmdebug::print_recursive_tables(RootPageTableType::User);
-
-    {
-        let page_table = vm::kernel_pagetable();
-        let entry = Entry::rw_kernel_data();
-        for i in 0..3 {
-            let alloc_result = pagealloc::allocate_virtpage(
-                page_table,
-                "testkernel",
-                entry,
-                VaMapping::Offset(KZERO),
-                RootPageTableType::Kernel,
-            );
-            match alloc_result {
-                Ok(_allocated_page) => {}
-                Err(err) => {
-                    println!("Error allocating page in kernel space ({i}): {:?}", err);
-                    break;
-                }
-            }
-        }
-    }
-
-    // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
-    // vmdebug::print_recursive_tables(RootPageTableType::User);
-
     unsafe {
         vm::init_user_page_tables();
         vm::switch(vm::user_pagetable(), RootPageTableType::User);
     }
 
-    // Temp code to test swtch
     swtch::selftest();
-
-    // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
-    // vmdebug::print_recursive_tables(RootPageTableType::User);
-
-    let _b = Box::new("ddododo");
 
     println!("looping now");
 

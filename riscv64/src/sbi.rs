@@ -2,19 +2,22 @@
 //!
 //! Chapter 5: Legacy Extensions
 
-#![allow(dead_code)]
-
+#[allow(dead_code)]
 const SBI_SET_TIMER: usize = 0;
+#[allow(dead_code)]
 const SBI_CONSOLE_PUTCHAR: usize = 1;
+#[allow(dead_code)]
 const SBI_CONSOLE_GETCHAR: usize = 2;
 const _SBI_CLEAR_IPI: usize = 3;
 const _SBI_SEND_IPI: usize = 4;
 const _SBI_REMOTE_FENCE_I: usize = 5;
 const _SBI_REMOTE_SFENCE_VMA: usize = 6;
 const _SBI_REMOTE_SFENCE_VMA_ASID: usize = 7;
+#[allow(dead_code)]
 const SBI_SHUTDOWN: usize = 8;
 
 #[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
 fn sbi_call_legacy(eid: usize, arg0: usize, arg1: usize, arg2: usize) -> usize {
     let ret;
     unsafe {

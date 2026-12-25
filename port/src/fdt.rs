@@ -1,5 +1,6 @@
 #![allow(clippy::too_long_first_doc_paragraph)]
 
+use crate::mem::PhysRange;
 use core::ffi::CStr;
 
 #[derive(Debug)]
@@ -380,6 +381,14 @@ impl<'a> DeviceTree<'a> {
             }
             false
         })
+    }
+
+    /// Return the physical range of the `reg` property entry at `index` of the
+    /// first node matching the compatible string 'compatible'.
+    pub fn find_compatible_reg(&'a self, compatible: &'a str, index: usize) -> Option<PhysRange> {
+        let node = self.find_compatible(compatible).next()?;
+        let reg = self.property_translated_reg_iter(node).nth(index)?.regblock()?;
+        Some(PhysRange::from(&reg))
     }
 
     /// Return iterator of nodes matching the device_type string 'device_type'

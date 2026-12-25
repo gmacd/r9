@@ -77,8 +77,8 @@ bitstruct! {
     }
 }
 
-#[allow(dead_code)]
 impl EsrEl1IssInstructionAbort {
+    #[allow(dead_code)]
     pub fn from_esr_el1(r: EsrEl1) -> Option<EsrEl1IssInstructionAbort> {
         r.exception_class_enum()
             .ok()
@@ -86,6 +86,7 @@ impl EsrEl1IssInstructionAbort {
             .map(|_| EsrEl1IssInstructionAbort(r.iss()))
     }
 
+    #[allow(dead_code)]
     pub fn instruction_fault(&self) -> Result<InstructionFaultStatusCode, u8> {
         InstructionFaultStatusCode::try_from(self.ifsc()).map_err(|e| e.number)
     }

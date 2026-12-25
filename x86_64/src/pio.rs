@@ -1,5 +1,4 @@
-#![allow(unused_variables, dead_code)]
-
+#[allow(unused_variables)]
 pub unsafe fn outb(port: u16, b: u8) {
     #[cfg(not(test))]
     unsafe {
@@ -7,6 +6,7 @@ pub unsafe fn outb(port: u16, b: u8) {
     }
 }
 
+#[allow(unused_variables, dead_code)]
 pub unsafe fn outw(port: u16, w: u16) {
     #[cfg(not(test))]
     unsafe {
@@ -14,6 +14,7 @@ pub unsafe fn outw(port: u16, w: u16) {
     }
 }
 
+#[allow(unused_variables, dead_code)]
 pub unsafe fn outl(port: u16, l: u32) {
     #[cfg(not(test))]
     unsafe {

@@ -9,7 +9,6 @@ pub enum GpioPull {
 }
 
 /// Delay for count cycles
-#[allow(dead_code)]
 pub fn delay(count: u32) {
     for _ in 0..count {
         core::hint::spin_loop();

@@ -7,22 +7,12 @@
 ///    setting up the initial page tables.
 /// 2. `free_unused_ranges` to mark available ranges as the inverse of the
 ///    physical memory map within the bounds of the available memory.
-use crate::vm::Entry;
-use crate::vm::PhysPageAllocator;
-use crate::vm::RootPageTable;
-use crate::vm::RootPageTableType;
-use crate::vm::VaMapping;
-use crate::vm::VirtPage4K;
-use crate::vm::VmTraitImpl;
 use port::bitmapalloc::BitmapPageAlloc;
 use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
 use port::{mcslock::Lock, mem::PAGE_SIZE_4K};
-
-#[cfg(not(test))]
-use port::println;
 
 /// Set up bitmap page allocator assuming everything is allocated.
 static PAGE_ALLOC: Lock<BitmapPageAlloc<32, PAGE_SIZE_4K>> = Lock::new(
@@ -55,41 +45,6 @@ pub fn init_page_allocator(
 /// Try to allocate a physical page.  Note that this is NOT mapped.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     PAGE_ALLOC.with(|page_alloc| page_alloc.allocate())
-}
-
-/// Try to allocate a physical page and map it into virtual memory at va.
-pub fn allocate_virtpage(
-    page_table: &mut RootPageTable,
-    debug_name: &str,
-    entry: Entry,
-    va: VaMapping,
-    pgtype: RootPageTableType,
-) -> Result<&'static mut VirtPage4K, PageAllocError> {
-    let page_pa = allocate_physpage()?;
-    let range = PhysRange::with_pa_len(page_pa, PAGE_SIZE_4K);
-
-    let mut physpage_allocator = PhysPageAllocator {};
-    let vmtrait_impl = VmTraitImpl {};
-
-    match page_table.map_phys_range(
-        &mut physpage_allocator,
-        &vmtrait_impl,
-        range,
-        va,
-        entry,
-        crate::vm::PageSize::Page4K,
-        pgtype,
-    ) {
-        Ok(page_va) => {
-            // println!("pagealloc:allocate_virtpage:va:{:#x} -> physpage:{:?}", page_va.start(), page_pa);
-            let virtpage = page_va.start as *mut VirtPage4K;
-            Ok(unsafe { &mut *virtpage })
-        }
-        Err(err) => {
-            println!("error:pagealloc:allocate_virtpage:unable to map:{debug_name}, {err:?}");
-            Err(PageAllocError::UnableToMap)
-        }
-    }
 }
 
 /// Return a tuple of (bytes used, total bytes available) based on the page allocator.

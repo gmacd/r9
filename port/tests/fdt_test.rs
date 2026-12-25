@@ -1,4 +1,5 @@
 use port::fdt::{DeviceTree, Range, RangeMapping, RegBlock, TranslatedReg};
+use port::mem::PhysRange;
 
 static TEST1_DTB: &[u8] = include_bytes!("../lib/test/fdt/test1.dtb");
 
@@ -83,6 +84,22 @@ fn find_compatible() {
     assert!(
         dt.find_compatible("xxxx").flat_map(|n| dt.node_name(&n)).collect::<Vec<&str>>().is_empty()
     );
+}
+
+#[test]
+fn find_compatible_reg() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+
+    let uart = dt.find_compatible_reg("arm,pl011", 0).unwrap();
+    assert_eq!(uart, PhysRange::with_end(0x3f20_1000, 0x3f20_1000 + 0x200));
+
+    let watchdog = dt.find_compatible_reg("brcm,bcm2835-pm-wdt", 1).unwrap();
+    assert_eq!(watchdog, PhysRange::with_end(0x3f00_a000, 0x3f00_a000 + 0x24));
+
+    assert_eq!(dt.find_compatible_reg("arm,pl011", 1), None);
+
+    assert_eq!(dt.find_compatible_reg("xxxx", 0), None);
+    assert_eq!(dt.find_compatible_reg("brcm,bcm2837", 0), None);
 }
 
 #[test]

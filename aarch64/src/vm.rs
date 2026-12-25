@@ -19,7 +19,6 @@ use port::{
     pagealloc::PageAllocError,
 };
 
-//static mut KERNEL_PAGETABLE: RootPageTable = RootPageTable::empty();
 static mut USER_PAGETABLE: RootPageTable = RootPageTable::empty();
 
 /// Kernel virtual address at which a physical page is temporarily mapped so
@@ -61,11 +60,6 @@ impl PhysPage4K {
         self.0.fill(0);
     }
 }
-
-#[repr(C, align(4096))]
-pub struct VirtPage4K(pub [u8; PAGE_SIZE_4K]);
-
-impl VirtPage4K {}
 
 #[derive(Debug, IntoPrimitive, FromPrimitive)]
 #[repr(u8)]
@@ -237,15 +231,6 @@ impl Level {
             Level::Level1 => Some(Level::Level2),
             Level::Level2 => Some(Level::Level3),
             Level::Level3 => None,
-        }
-    }
-
-    pub fn depth(&self) -> usize {
-        match self {
-            Level::Level0 => 0,
-            Level::Level1 => 1,
-            Level::Level2 => 2,
-            Level::Level3 => 3,
         }
     }
 }
@@ -761,14 +746,6 @@ mod tests {
     #[test]
     fn can_break_down_va() {
         assert_eq!(va_indices(0xffff8000049fd000), (256, 0, 36, 509));
-    }
-
-    #[test]
-    fn test_to_use_for_debugging_vaddrs() {
-        // assert_eq!(va_indices(0xffffffffffe00000), (256, 0, 36, 509));
-        // assert_eq!(va_indices(0xfffffffffff00000), (256, 0, 36, 509));
-        // assert_eq!(va_indices(0xffffffffe0000000), (256, 0, 36, 509));
-        // assert_eq!(va_indices(0x1000), (0, 0, 0, 1));
     }
 
     #[test]

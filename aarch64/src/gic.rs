@@ -96,12 +96,10 @@ fn regs() -> Regs {
 /// interrupt disabled.  Only the CPU interface's first page is mapped, which
 /// holds every CPU register used here.
 pub fn init(dt: &DeviceTree) -> Result<()> {
-    let node = dt.find_compatible("arm,gic-400").next().ok_or("can't find gic")?;
-    let mut reg_iter = dt
-        .property_translated_reg_iter(node)
-        .map(|reg| reg.regblock().map(|regblock| PhysRange::from(&regblock)));
-    let dist_physrange = reg_iter.next().flatten().ok_or("can't find gic distributor")?;
-    let cpu_physrange = reg_iter.next().flatten().ok_or("can't find gic cpu interface")?;
+    let dist_physrange =
+        dt.find_compatible_reg("arm,gic-400", 0).ok_or("can't find gic distributor")?;
+    let cpu_physrange =
+        dt.find_compatible_reg("arm,gic-400", 1).ok_or("can't find gic cpu interface")?;
 
     let cpu_physrange = PhysRange::with_pa_len(cpu_physrange.start, vm::PageSize::Page4K.size());
 

@@ -33,7 +33,6 @@ pub struct MiniUart {
     pub miniuart: Mmio,
 }
 
-#[allow(dead_code)]
 impl MiniUart {
     pub fn new_with_map_ranges(dt: &DeviceTree) -> Result<MiniUart> {
         let gpio_physrange = Self::find_gpio_physrange(dt)?;
@@ -69,33 +68,19 @@ impl MiniUart {
     /// Bcm2835 and bcm2711 are essentially the same for our needs here.
     /// If fdt.rs supported aliases well, we could try to just look up 'gpio'.
     fn find_gpio_physrange(dt: &DeviceTree) -> Result<PhysRange> {
-        dt.find_compatible("brcm,bcm2835-gpio")
-            .next()
-            .or_else(|| dt.find_compatible("brcm,bcm2711-gpio").next())
-            .and_then(|uart| dt.property_translated_reg_iter(uart).next())
-            .and_then(|reg| reg.regblock())
-            .map(|reg| PhysRange::from(&reg))
+        dt.find_compatible_reg("brcm,bcm2835-gpio", 0)
+            .or_else(|| dt.find_compatible_reg("brcm,bcm2711-gpio", 0))
             .ok_or("can't find gpio")
     }
 
     /// Find a compatible aux
     fn find_aux_physrange(dt: &DeviceTree) -> Result<PhysRange> {
-        dt.find_compatible("brcm,bcm2835-aux")
-            .next()
-            .and_then(|uart| dt.property_translated_reg_iter(uart).next())
-            .and_then(|reg| reg.regblock())
-            .map(|reg| PhysRange::from(&reg))
-            .ok_or("can't find aux")
+        dt.find_compatible_reg("brcm,bcm2835-aux", 0).ok_or("can't find aux")
     }
 
     /// Find a compatible miniuart
     fn find_miniuart_physrange(dt: &DeviceTree) -> Result<PhysRange> {
-        dt.find_compatible("brcm,bcm2835-aux-uart")
-            .next()
-            .and_then(|uart| dt.property_translated_reg_iter(uart).next())
-            .and_then(|reg| reg.regblock())
-            .map(|reg| PhysRange::from(&reg))
-            .ok_or("can't find miniuart")
+        dt.find_compatible_reg("brcm,bcm2835-aux-uart", 0).ok_or("can't find miniuart")
     }
 
     pub fn init(&self) {
@@ -128,9 +113,6 @@ impl MiniUart {
         //   system_clock_freq / (8 * (baudrate_reg + 1))
         // For now we're making assumptions about the clock frequency
         // TODO Get the clock freq via the mailbox, and update if it changes.
-        // let arm_clock_rate = 500000000.0;
-        // let baud_rate_reg = arm_clock_rate / (8.0 * 115200.0) - 1.0;
-        //write_reg(self.miniuart_reg, AUX_MU_BAUD, baud_rate_reg as u32);
         self.miniuart.write32(AUX_MU_BAUD, 545);
 
         // Finally enable transmit
