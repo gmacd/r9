@@ -30,3 +30,9 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | [R9O-55](R9O-55.md) | Kernel stack has no guard page, and a fault in the fatal path recurses silently | No priority | aarch64 | unassigned |
 | [R9O-57](R9O-57.md) | GICv2 driver and IRQ dispatch | No priority | aarch64 | M1 |
 | [R9O-58](R9O-58.md) | Generic timer tick | No priority | aarch64 | M1 |
+
+## Raised by the spike
+
+| | Title | Milestone |
+|---|---|---|
+| S-1 | Messages printed before the console is set up are lost | M3 |
