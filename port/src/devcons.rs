@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::mcslock::{Lock, LockNode};
+use crate::mcslock::Lock;
 use core::fmt;
 
 const fn ctrl(b: u8) -> u8 {
@@ -32,21 +32,19 @@ impl Console {
     where
         F: FnOnce() -> Result<&'static mut dyn Uart>,
     {
-        let node = LockNode::new();
-        let mut cons = CONS.lock(&node);
-        *cons = uart_fn().ok();
+        CONS.with(|cons| *cons = uart_fn().ok());
     }
 
     pub fn putstr(&mut self, s: &str) {
         // XXX: Just for testing.
 
-        let node = LockNode::new();
-        let mut uart_guard = CONS.lock(&node);
-        if let Some(uart) = uart_guard.as_deref_mut() {
-            for b in s.bytes() {
-                putb(uart, b);
+        CONS.with(|cons| {
+            if let Some(uart) = cons.as_deref_mut() {
+                for b in s.bytes() {
+                    putb(uart, b);
+                }
             }
-        }
+        });
     }
 }
 

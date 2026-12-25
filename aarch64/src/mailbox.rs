@@ -5,7 +5,7 @@ use crate::io::{read_reg, write_reg};
 use crate::vm;
 use port::Result;
 use port::fdt::DeviceTree;
-use port::mcslock::{Lock, LockNode};
+use port::mcslock::Lock;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
 
 #[cfg(not(test))]
@@ -25,9 +25,7 @@ static MAILBOX: Lock<Option<Mailbox>> = Lock::new("mailbox", None);
 pub fn init(dt: &DeviceTree) {
     match Mailbox::new(dt) {
         Ok(mbox) => {
-            let node = LockNode::new();
-            let mut mailbox = MAILBOX.lock(&node);
-            *mailbox = Some(mbox);
+            MAILBOX.with(|mailbox| *mailbox = Some(mbox));
         }
         Err(msg) => {
             println!("can't initialise mailbox: {msg:?}");
@@ -142,25 +140,26 @@ where
     U: Copy,
 {
     let size = size_of::<Message<T, U>>() as u32;
-    let node = LockNode::new();
-    MAILBOX
-        .lock(&node)
-        .as_mut()
-        .map(|mb| {
-            let msg = unsafe {
-                let page_va_ptr = mb.req_buf_virtrange.start as u64 as *mut MessageWithTags<T, U>;
-                page_va_ptr.write_bytes(0, 1);
-                let msg = NonNull::new_unchecked(page_va_ptr).as_mut();
-                msg.request.size = size;
-                msg.request.code = code;
-                msg.request.tags = *tags;
-                msg
-            };
+    MAILBOX.with(|mailbox| {
+        mailbox
+            .as_mut()
+            .map(|mb| {
+                let msg = unsafe {
+                    let page_va_ptr =
+                        mb.req_buf_virtrange.start as u64 as *mut MessageWithTags<T, U>;
+                    page_va_ptr.write_bytes(0, 1);
+                    let msg = NonNull::new_unchecked(page_va_ptr).as_mut();
+                    msg.request.size = size;
+                    msg.request.code = code;
+                    msg.request.tags = *tags;
+                    msg
+                };
 
-            mb.request();
-            unsafe { msg.response.tags.body }
-        })
-        .expect("mailbox not initialised")
+                mb.request();
+                unsafe { msg.response.tags.body }
+            })
+            .expect("mailbox not initialised")
+    })
 }
 
 // https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface#tags-arm-to-vc

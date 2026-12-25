@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use port::Result;
 use port::fdt::DeviceTree;
-use port::mcslock::{Lock, LockNode};
+use port::mcslock::Lock;
 use port::mem::{PhysRange, VirtRange};
 use port::println;
 
@@ -83,8 +83,7 @@ static GIC: Lock<Gic> = Lock::new("gic", Gic { regs: None, handlers: [None; MAX_
 /// because `irq` takes the same lock.
 fn with_gic<R>(f: impl FnOnce(&mut Gic) -> R) -> R {
     let status = splhi();
-    let node = LockNode::new();
-    let result = f(&mut GIC.lock(&node));
+    let result = GIC.with(f);
     splx(status);
     result
 }

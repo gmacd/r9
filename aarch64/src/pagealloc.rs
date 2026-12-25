@@ -19,10 +19,7 @@ use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
-use port::{
-    mcslock::{Lock, LockNode},
-    mem::PAGE_SIZE_4K,
-};
+use port::{mcslock::Lock, mem::PAGE_SIZE_4K};
 
 #[cfg(not(test))]
 use port::println;
@@ -52,18 +49,12 @@ pub fn init_page_allocator(
         panic!("error:pagealloc:free_unused_ranges: can't get memory from dtb\n");
     };
 
-    let node = LockNode::new();
-    let mut lock = PAGE_ALLOC.lock(&node);
-    let page_alloc = &mut *lock;
-    page_alloc.free_unused_ranges(available_mem, used_ranges)
+    PAGE_ALLOC.with(|page_alloc| page_alloc.free_unused_ranges(available_mem, used_ranges))
 }
 
 /// Try to allocate a physical page.  Note that this is NOT mapped.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
-    let node = LockNode::new();
-    let mut lock = PAGE_ALLOC.lock(&node);
-    let page_alloc = &mut *lock;
-    page_alloc.allocate()
+    PAGE_ALLOC.with(|page_alloc| page_alloc.allocate())
 }
 
 /// Try to allocate a physical page and map it into virtual memory at va.
@@ -103,8 +94,5 @@ pub fn allocate_virtpage(
 
 /// Return a tuple of (bytes used, total bytes available) based on the page allocator.
 pub fn usage_bytes() -> (usize, usize) {
-    let node = LockNode::new();
-    let mut lock = PAGE_ALLOC.lock(&node);
-    let page_alloc = &mut *lock;
-    page_alloc.usage_bytes()
+    PAGE_ALLOC.with(|page_alloc| page_alloc.usage_bytes())
 }

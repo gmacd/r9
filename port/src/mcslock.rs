@@ -9,7 +9,7 @@
 
 use core::cell::UnsafeCell;
 use core::hint;
-use core::marker::{Send, Sized, Sync};
+use core::marker::{PhantomData, Send, Sized, Sync};
 use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -45,39 +45,50 @@ impl MCSLock {
         MCSLock { _name: name, queue: AtomicPtr::new(ptr::null_mut()) }
     }
 
-    pub fn lock<'a>(&self, node: &'a LockNode) -> &'a LockNode {
-        node.next.store(ptr::null_mut(), Ordering::Release);
-        node.locked.store(false, Ordering::Release);
-        let p = node as *const _ as *mut _;
-        let predecessor = self.queue.swap(p, Ordering::AcqRel);
-        if !predecessor.is_null() {
-            let predecessor = unsafe { &*predecessor };
-            node.locked.store(true, Ordering::Release);
-            predecessor.next.store(p, Ordering::Release);
-            while node.locked.load(Ordering::Acquire) {
-                hint::spin_loop();
+    /// Acquire the lock, linking `node` onto the wait queue and
+    /// spinning until the lock is held.
+    ///
+    /// # Safety
+    /// `node` must be a valid, aligned pointer to a `LockNode` that is
+    /// not in use by any other lock operation, and it must stay valid
+    /// and untouched until the corresponding `unlock`.
+    pub unsafe fn lock(&self, node: *mut LockNode) {
+        unsafe {
+            (*node).next.store(ptr::null_mut(), Ordering::Release);
+            (*node).locked.store(false, Ordering::Release);
+            let predecessor = self.queue.swap(node, Ordering::AcqRel);
+            if !predecessor.is_null() {
+                (*node).locked.store(true, Ordering::Release);
+                (*predecessor).next.store(node, Ordering::Release);
+                while (*node).locked.load(Ordering::Acquire) {
+                    hint::spin_loop();
+                }
             }
         }
-        node
     }
 
-    pub fn unlock(&self, node: &LockNode) {
-        if node.next.load(Ordering::Acquire).is_null() {
-            let p = node as *const _ as *mut _;
-            if self
-                .queue
-                .compare_exchange_weak(p, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
+    /// Release the lock, handing it to the next node in the queue.
+    ///
+    /// # Safety
+    /// `node` must be a valid, aligned pointer to a `LockNode` that was
+    /// acquired by `lock` on this lock and has not yet been released.
+    pub unsafe fn unlock(&self, node: *mut LockNode) {
+        unsafe {
+            if (*node).next.load(Ordering::Acquire).is_null() {
+                if self
+                    .queue
+                    .compare_exchange(node, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                while (*node).next.load(Ordering::Acquire).is_null() {
+                    hint::spin_loop();
+                }
             }
-            while node.next.load(Ordering::Acquire).is_null() {
-                hint::spin_loop();
-            }
+            let next = (*node).next.load(Ordering::Acquire);
+            (*next).locked.store(false, Ordering::Release);
         }
-        let next = node.next.load(Ordering::Acquire);
-        let next = unsafe { &*next };
-        next.locked.store(false, Ordering::Release);
     }
 }
 
@@ -85,7 +96,7 @@ impl MCSLock {
 /// `T`, so a lock can only be shared between threads if `T` can be sent
 /// between them.
 pub struct Lock<T: ?Sized> {
-    lock: UnsafeCell<MCSLock>,
+    lock: MCSLock,
     data: UnsafeCell<T>,
 }
 
@@ -97,36 +108,76 @@ unsafe impl<T: ?Sized + Send> Sync for Lock<T> {}
 
 impl<T> Lock<T> {
     pub const fn new(name: &'static str, data: T) -> Lock<T> {
-        Lock { lock: UnsafeCell::new(MCSLock::new(name)), data: UnsafeCell::new(data) }
+        Lock { lock: MCSLock::new(name), data: UnsafeCell::new(data) }
     }
 
-    pub fn lock<'a>(&'a self, node: &'a LockNode) -> LockGuard<'a, T> {
-        let node = unsafe { &mut *self.lock.get() }.lock(node);
-        LockGuard { lock: &self.lock, node, data: unsafe { &mut *self.data.get() } }
+    /// Acquire the lock, returning a guard that releases it on drop.
+    pub fn lock<'a>(&'a self, node: &'a mut LockNode) -> LockGuard<'a, T> {
+        let node = node as *mut LockNode;
+        unsafe { self.lock.lock(node) };
+        LockGuard { lock: &self.lock, node, _node: PhantomData, data: &self.data }
+    }
+
+    /// Call `f` with the data locked, then release the lock.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut node = LockNode::new();
+        let mut guard = self.lock(&mut node);
+        let result = f(&mut guard);
+        drop(guard);
+        result
     }
 }
 
 pub struct LockGuard<'a, T: ?Sized + 'a> {
-    lock: &'a UnsafeCell<MCSLock>,
-    node: &'a LockNode,
-    data: &'a mut T,
+    lock: &'a MCSLock,
+    node: *mut LockNode,
+    _node: PhantomData<&'a mut LockNode>,
+    data: &'a UnsafeCell<T>,
 }
 impl<T> Deref for LockGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.data
+        unsafe { &*self.data.get() }
     }
 }
 
 impl<T> DerefMut for LockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.data
+        unsafe { &mut *self.data.get() }
     }
 }
 
 impl<T: ?Sized> Drop for LockGuard<'_, T> {
     fn drop(&mut self) {
-        unsafe { &mut *self.lock.get() }.unlock(self.node);
+        unsafe { self.lock.unlock(self.node) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+
+    const THREADS: usize = 4;
+    const INCREMENTS: usize = 1000;
+
+    #[test]
+    fn counter_under_contention() {
+        let lock: Lock<usize> = Lock::new("counter", 0);
+        let barrier = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..INCREMENTS {
+                        lock.with(|counter| *counter += 1);
+                    }
+                });
+            }
+        });
+        let count = lock.with(|counter| *counter);
+        assert_eq!(count, THREADS * INCREMENTS);
     }
 }
