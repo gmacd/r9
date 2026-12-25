@@ -3,6 +3,8 @@
 # usage: boot-check.sh <machine>   (raspi4b)
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.
+# If spike/boot-expect/<machine>.in exists, its contents are typed at the
+# console once the line "console: ready" has been printed.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,22 +16,33 @@ kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 case "$machine" in
 raspi4b)
     set -- -M raspi4b -dtb "$root/aarch64/lib/bcm2711-rpi-4-b.dtb" \
-        -serial null -serial file:"$log" ;;
+        -serial null -serial stdio ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
 
-qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" &
+input="$root/spike/boot-expect/$machine.in"
+fifo=$(mktemp -u)
+mkfifo "$fifo"
+qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
 pid=$!
+exec 3>"$fifo"
+sent=0
 last=$(tail -n 1 "$expect")
 i=0
 while [ $i -lt $((limit * 5)) ]; do
     if grep -q -e "panic" "$log" || grep -qF -e "$last" "$log"; then break; fi
+    if [ $sent -eq 0 ] && [ -f "$input" ] && grep -qF -e "console: ready" "$log"; then
+        cat "$input" >&3
+        sent=1
+    fi
     sleep 0.2
     i=$((i + 1))
 done
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
+exec 3>&-
+rm -f "$fifo"
 
 status=0
 if grep -q -i "panic" "$log"; then
