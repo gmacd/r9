@@ -51,14 +51,19 @@ if grep -q -i "panic" "$log"; then
     echo "boot-check $machine: panic"; status=1
 fi
 pos=0
-while IFS= read -r want; do
+checked=0
+while IFS= read -r want || [ -n "$want" ]; do
     [ -z "$want" ] && continue
+    checked=$((checked + 1))
     n=$(tail -n +$((pos + 1)) "$log" | grep -nF -e "$want" | head -n 1 | cut -d: -f1)
     if [ -z "$n" ]; then
         echo "boot-check $machine: missing: $want"; status=1; break
     fi
     pos=$((pos + n))
 done < "$expect"
+if [ $checked -eq 0 ]; then
+    echo "boot-check $machine: nothing expected"; status=1
+fi
 if [ $status -ne 0 ]; then
     echo "---- console ----"; cat "$log"
 else

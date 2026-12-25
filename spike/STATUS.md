@@ -3,7 +3,7 @@
 Updated: 2026-12-25
 
 - Milestone: M2 (QEMU virt).
-- Subtask: M2-T1, early console and load address, with the implementer.
+- Subtask: M2-T2, map the kernel from its load address, with the implementer.
 - Done: M0, M1.
 - Waiting on Graham: nothing.
 
