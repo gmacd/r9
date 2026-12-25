@@ -43,6 +43,9 @@ SCTLR_EL1_SPAN			= (1 << 23)
 SCTLR_EL1_nTLSMD		= (1 << 28)
 SCTLR_EL1_LSMAOE		= (1 << 29)
 
+// Our SCTLR_EL1 value without the MMU and the caches
+SCTLR_EL1_MMU_OFF		= (SCTLR_EL1_LSMAOE|SCTLR_EL1_nTLSMD|SCTLR_EL1_SPAN|SCTLR_EL1_EIS|SCTLR_EL1_TSCXT|SCTLR_EL1_EOS|SCTLR_EL1_SED|SCTLR_EL1_SA0|SCTLR_EL1_SA)
+
 TCR_EL1_EPD0			= (1 << 7)
 
 MPIDR_EL1_AFF			= 0xff00ffffff		// Aff3, Aff2, Aff1 and Aff0
@@ -116,6 +119,17 @@ el2:	// Now in EL2, so prepare jump to EL1
 	msr	cntvoff_el2, xzr
 	ldr	x0, =CPTR_EL2_RES1
 	msr	cptr_el2, x0
+
+	// These reset to UNKNOWN values when EL2 is implemented (Arm ARM DDI
+	// 0487 M.d, D24.2.174, D24.2.218 and D24.2.220).  EL1 must start with
+	// its MMU off, and it reads its MIDR_EL1 and MPIDR_EL1 from the last two.
+	ldr	x0, =SCTLR_EL1_MMU_OFF
+	msr	sctlr_el1, x0
+	mrs	x0, midr_el1
+	msr	vpidr_el2, x0
+	mrs	x0, mpidr_el1
+	msr	vmpidr_el2, x0
+
 	ldr	x0, =(SPSR_EL2_M_EL1H|SPSR_EL2_F|SPSR_EL2_I|SPSR_EL2_A|SPSR_EL2_D)
 	msr	spsr_el2, x0
 
@@ -180,7 +194,7 @@ el1:	// In EL1
 	dsb	nsh
 	isb
 
-	ldr	x0, =(SCTLR_EL1_LSMAOE|SCTLR_EL1_nTLSMD|SCTLR_EL1_SPAN|SCTLR_EL1_EIS|SCTLR_EL1_TSCXT|SCTLR_EL1_I|SCTLR_EL1_EOS|SCTLR_EL1_SED|SCTLR_EL1_SA0|SCTLR_EL1_SA|SCTLR_EL1_C|SCTLR_EL1_M)
+	ldr	x0, =(SCTLR_EL1_MMU_OFF|SCTLR_EL1_I|SCTLR_EL1_C|SCTLR_EL1_M)
 	msr	sctlr_el1, x0		// Enable MMU!
 
 	// Force changes to be be seen by next instruction.
