@@ -3,7 +3,7 @@
 Updated: 2026-12-25
 
 - Milestone: M2 (QEMU virt).
-- Subtask: M2-T3, PL011 and virt to the echo loop, with the implementer.
+- Subtask: M2-T4, console from stdout-path, with the implementer.
 - Done: M0, M1.
 - Waiting on Graham: nothing.
 
