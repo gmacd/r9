@@ -59,6 +59,7 @@ start:
 	// used again.  There's also a couple that are best avoided out of
 	// principle.
 
+	// x19: physical load offset (computed in el1)
 	// x27: DTB address (physical address)
 	// x29: Frame pointer
 	// x30: Link register
@@ -122,21 +123,29 @@ el1:	// In EL1
 	ldr	x0, =CPACR_EL1_FPEN
 	msr	cpacr_el1, x0
 
+	adr	x19, start
+	ldr	x20, =boottext_pa
+	sub	x19, x19, x20
+
 	// Set up the initial stack using the physical address
 	ldr	x0, =stack
 	ldr	x2, =(KZERO)
 	sub	x0, x0, x2
+	add	x0, x0, x19
 	add	x0, x0, #STACKSZ
 	mov	sp, x0
 
 	// Clear BSS
 	ldr	x0, =bss_pa
 	ldr	x1, =ebss_pa
+	add	x0, x0, x19
+	add	x1, x1, x19
 1:	str	xzr, [x0], #8
 	cmp	x0, x1
 	b.ne	1b
 
-	bl	init_early_uart_rpi4
+	mov	x0, x27			// DTB pointer
+	bl	init_early_uart
 
 	mov	x0, #'.'
 	bl	init_early_uart_putc

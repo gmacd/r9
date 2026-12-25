@@ -1,39 +1,125 @@
 // Functions to be called in early bootup phase, typically before the MMU has been enabled.
 // This shouldn't normally be used for anything other than debugging at very early init.
 
+use core::cell::SyncUnsafeCell;
 use core::ops::{BitAndAssign, BitOrAssign};
 use core::ptr::{read_volatile, write_volatile};
 
-const MMIO_BASE: u32 = 0xfe000000;
-const AUX: u32 = MMIO_BASE + 0x00215000;
-const AUX_ENABLES: u32 = AUX + 0x04;
-const AUX_MU: u32 = AUX + 0x40;
-const AUX_MU_IO: u32 = AUX_MU; // AUX IO data register
-const AUX_MU_IER: u32 = AUX_MU + 0x04;
-const AUX_MU_IIR: u32 = AUX_MU + 0x08;
-const AUX_MU_LCR: u32 = AUX_MU + 0x0c;
-const AUX_MU_MCR: u32 = AUX_MU + 0x10;
-const AUX_MU_LSR: u32 = AUX_MU + 0x14;
-const AUX_MU_CNTL: u32 = AUX_MU + 0x20;
-const AUX_MU_BAUD: u32 = AUX_MU + 0x28;
+use port::fdt::DeviceTree;
 
-const GPIO: u32 = MMIO_BASE + 0x00200000;
-const GPFSEL1: u32 = GPIO + 0x04;
-const GPIO_PUP_PDN_CNTRL_REG0: u32 = GPIO + 0xe4;
+const MMIO_BASE: usize = 0xfe000000;
+const AUX: usize = MMIO_BASE + 0x00215000;
+const AUX_ENABLES: usize = AUX + 0x04;
+const GPIO: usize = MMIO_BASE + 0x00200000;
+const GPFSEL1: usize = GPIO + 0x04;
+const GPIO_PUP_PDN_CNTRL_REG0: usize = GPIO + 0xe4;
 
-// Set up a very early uart - the miniuart.  The full driver is in
-// uartmini.rs.  This code is just enough to help debug the early stage.
+const MU_IO: usize = 0x00;
+const MU_IER: usize = 0x04;
+const MU_IIR: usize = 0x08;
+const MU_LCR: usize = 0x0c;
+const MU_MCR: usize = 0x10;
+const MU_LSR: usize = 0x14;
+const MU_CNTL: usize = 0x20;
+const MU_BAUD: usize = 0x28;
+const MU_LSR_THRE: u32 = 1 << 5;
+
+const PL011_DR: usize = 0x00;
+const PL011_FR: usize = 0x18;
+const PL011_FR_TXFF: u32 = 1 << 5;
+
+#[derive(Clone, Copy)]
+enum EarlyUart {
+    None,
+    MiniUart,
+    Pl011,
+}
+
+static EARLY_UART: SyncUnsafeCell<(EarlyUart, usize)> = SyncUnsafeCell::new((EarlyUart::None, 0));
+
+/// Choose the early console from the device tree at `dtb_pa` and initialise it.
+/// The Pi mini UART (`brcm,bcm2835-aux-uart`) is preferred; failing that the
+/// first PL011 (`arm,pl011`) is used.  With neither node the console stays
+/// silent.
 #[unsafe(no_mangle)]
-pub extern "C" fn init_early_uart_rpi4() {
-    // Initialise the miniuart
+pub extern "C" fn init_early_uart(dtb_pa: u64) {
+    let dt = match unsafe { DeviceTree::from_usize(dtb_pa as usize) } {
+        Ok(dt) => dt,
+        Err(_) => return,
+    };
+
+    if let Some(range) = dt.find_compatible_reg("brcm,bcm2835-aux-uart", 0) {
+        let base = range.start.addr() as usize;
+        init_mini_uart(base);
+        unsafe { *EARLY_UART.get() = (EarlyUart::MiniUart, base) };
+    } else if let Some(range) = dt.find_compatible_reg("arm,pl011", 0) {
+        let base = range.start.addr() as usize;
+        unsafe { *EARLY_UART.get() = (EarlyUart::Pl011, base) };
+    }
+}
+
+/// Write one byte to the chosen early console, or nothing if no console was
+/// chosen.
+#[unsafe(no_mangle)]
+pub extern "C" fn init_early_uart_putc(b: u8) {
+    let (kind, base) = unsafe { *EARLY_UART.get() };
+    match kind {
+        EarlyUart::MiniUart => unsafe {
+            while read_volatile((base + MU_LSR) as *const u32) & MU_LSR_THRE == 0 {
+                core::hint::spin_loop();
+            }
+            write_volatile((base + MU_IO) as *mut u32, b as u32);
+        },
+        EarlyUart::Pl011 => unsafe {
+            while read_volatile((base + PL011_FR) as *const u32) & PL011_FR_TXFF != 0 {
+                core::hint::spin_loop();
+            }
+            write_volatile((base + PL011_DR) as *mut u32, b as u32);
+        },
+        EarlyUart::None => {}
+    }
+}
+
+pub fn putstr(s: &str) {
+    for b in s.bytes() {
+        init_early_uart_putc(b);
+    }
+}
+
+/// Print a message on the early UART and halt.  Used for fatal errors before
+/// the MMU is on, where the normal panic handler cannot run.
+pub fn fatal(msg: &str) -> ! {
+    putstr(msg);
+    loop {
+        unsafe { core::arch::asm!("wfe", options(nostack, preserves_flags)) };
+    }
+}
+
+pub fn putu64h(v: u64) {
+    putstr("0x");
+    for i in 0..16 {
+        let a = ((v >> ((15 - i) * 4)) & 0xf) as u8;
+        if a < 10 {
+            init_early_uart_putc(b'0' + a);
+        } else {
+            init_early_uart_putc(b'a' + a - 10);
+        }
+    }
+}
+
+/// Set up a very early uart - the miniuart.  The full driver is in
+/// uartmini.rs.  This code is just enough to help debug the early stage.
+/// Only the Pi 4 has this UART, so the AUX enable and GPIO registers are at
+/// their fixed Pi 4 addresses; only the UART's own registers follow `base`.
+fn init_mini_uart(base: usize) {
     unsafe {
         write_or_volatile(AUX_ENABLES as *mut u32, 1);
-        write_volatile(AUX_MU_CNTL as *mut u32, 0);
-        write_volatile(AUX_MU_LCR as *mut u32, 3);
-        write_volatile(AUX_MU_MCR as *mut u32, 0);
-        write_volatile(AUX_MU_IER as *mut u32, 0);
-        write_volatile(AUX_MU_IIR as *mut u32, 0xc6);
-        write_volatile(AUX_MU_BAUD as *mut u32, crate::uartmini::BAUD_REG);
+        write_volatile((base + MU_CNTL) as *mut u32, 0);
+        write_volatile((base + MU_LCR) as *mut u32, 3);
+        write_volatile((base + MU_MCR) as *mut u32, 0);
+        write_volatile((base + MU_IER) as *mut u32, 0);
+        write_volatile((base + MU_IIR) as *mut u32, 0xc6);
+        write_volatile((base + MU_BAUD) as *mut u32, crate::uartmini::BAUD_REG);
     }
 
     // Initialise GPIO pins for minuart
@@ -65,45 +151,7 @@ pub extern "C" fn init_early_uart_rpi4() {
 
     // Enable miniuart
     unsafe {
-        write_volatile(AUX_MU_CNTL as *mut u32, 3);
-    }
-}
-
-// Extern no mangle so we can call from asm if necessary
-#[unsafe(no_mangle)]
-pub extern "C" fn init_early_uart_putc(b: u8) {
-    unsafe {
-        while read_volatile(AUX_MU_LSR as *const u32) & (1 << 5) == 0 {
-            core::hint::spin_loop();
-        }
-        write_volatile(AUX_MU_IO as *mut u32, b as u32);
-    }
-}
-
-pub fn putstr(s: &str) {
-    for b in s.bytes() {
-        init_early_uart_putc(b);
-    }
-}
-
-/// Print a message on the early UART and halt.  Used for fatal errors before
-/// the MMU is on, where the normal panic handler cannot run.
-pub fn fatal(msg: &str) -> ! {
-    putstr(msg);
-    loop {
-        unsafe { core::arch::asm!("wfe", options(nostack, preserves_flags)) };
-    }
-}
-
-pub fn putu64h(v: u64) {
-    putstr("0x");
-    for i in 0..16 {
-        let a = ((v >> ((15 - i) * 4)) & 0xf) as u8;
-        if a < 10 {
-            init_early_uart_putc(b'0' + a);
-        } else {
-            init_early_uart_putc(b'a' + a - 10);
-        }
+        write_volatile((base + MU_CNTL) as *mut u32, 3);
     }
 }
 
