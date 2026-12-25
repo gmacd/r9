@@ -1,56 +1,44 @@
-use crate::Result;
+//! The console: output goes to the UART [`Console::set_uart`] registers,
+//! under the console lock; input is a ring buffer that drivers fill from
+//! their interrupt handlers with [`input`], and readers drain with
+//! [`getb`].
+
 use crate::mcslock::Lock;
+use core::cell::UnsafeCell;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-const fn ctrl(b: u8) -> u8 {
-    b - b'@'
-}
-
-#[allow(dead_code)]
-const BACKSPACE: u8 = ctrl(b'H');
-#[allow(dead_code)]
-const DELETE: u8 = 0x7F;
-#[allow(dead_code)]
-const CTLD: u8 = ctrl(b'D');
-#[allow(dead_code)]
-const CTLP: u8 = ctrl(b'P');
-#[allow(dead_code)]
-const CTLU: u8 = ctrl(b'U');
-
-pub trait Uart: Send {
+pub trait Uart: Sync {
     fn putb(&self, b: u8);
+    fn getb(&self) -> Option<u8>;
 }
 
-static CONS: Lock<Option<&'static mut dyn Uart>> = Lock::new("cons", None);
+static CONS: Lock<Option<&'static dyn Uart>> = Lock::new("cons", None);
 
 /// Console is what should be used in almost all cases, as it ensures threadsafe
 /// use of the console.
 pub struct Console;
 
 impl Console {
-    pub fn set_uart<F>(uart_fn: F)
-    where
-        F: FnOnce() -> Result<&'static mut dyn Uart>,
-    {
-        CONS.with(|cons| *cons = uart_fn().ok());
-    }
-
-    pub fn putstr(&mut self, s: &str) {
-        // XXX: Just for testing.
-
-        CONS.with(|cons| {
-            if let Some(uart) = cons.as_deref_mut() {
-                for b in s.bytes() {
-                    putb(uart, b);
-                }
-            }
-        });
+    /// Set the UART the console writes to.  The caller builds the UART
+    /// outside the console lock and passes a plain shared reference, so a
+    /// UART that fails to build can still print.
+    pub fn set_uart(uart: &'static dyn Uart) {
+        CONS.with(|cons| *cons = Some(uart));
     }
 }
 
-impl fmt::Write for Console {
+/// Writes to a UART directly, for use while the console lock is held, so
+/// that a whole print takes the lock once.
+struct UartWriter<'a> {
+    uart: &'a dyn Uart,
+}
+
+impl fmt::Write for UartWriter<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.putstr(s);
+        for b in s.bytes() {
+            putb(self.uart, b);
+        }
         Ok(())
     }
 }
@@ -58,8 +46,12 @@ impl fmt::Write for Console {
 pub fn print(args: fmt::Arguments) {
     // XXX: Just for testing.
     use fmt::Write;
-    let mut cons: Console = Console {};
-    cons.write_fmt(args).unwrap();
+    CONS.with(|cons| {
+        if let Some(uart) = *cons {
+            let mut writer = UartWriter { uart };
+            let _ = writer.write_fmt(args);
+        }
+    });
 }
 
 #[macro_export]
@@ -75,12 +67,143 @@ macro_rules! print {
     }};
 }
 
-fn putb(uart: &mut dyn Uart, b: u8) {
+fn putb(uart: &dyn Uart, b: u8) {
     if b == b'\n' {
         uart.putb(b'\r');
-    } else if b == BACKSPACE {
-        uart.putb(b);
-        uart.putb(b' ');
     }
     uart.putb(b);
+}
+
+/// The input ring holds this many bytes.
+const INPUT_SIZE: usize = 256;
+
+/// Console input: bytes a driver's interrupt handler puts in, and the
+/// oldest a reader takes out.  One producer and one consumer, so the ring
+/// is lock-free: `buf` is written only by the producer and read only by
+/// the consumer, each handover ordered by a release store to the index the
+/// other side acquires.
+struct Input {
+    buf: UnsafeCell<[u8; INPUT_SIZE]>,
+    /// Bytes put in, ever.  Written only by the producer.
+    head: AtomicUsize,
+    /// Bytes taken out, ever.  Written only by the consumer.
+    tail: AtomicUsize,
+}
+
+// SAFETY: the producer writes a slot only when the count of unread bytes is
+// below the ring's size, which the consumer's acquire load of `tail` shows
+// means the consumer has finished with that slot, and publishes the byte
+// with a release store to `head`.  The consumer reads a slot only after its
+// acquire load of `head` sees the producer's release store, and frees the
+// slot with a release store to `tail`.  So no two cores touch a slot at the
+// same time, and every read sees the byte that was written to it.
+unsafe impl Sync for Input {}
+
+impl Input {
+    const fn new() -> Self {
+        Self {
+            buf: UnsafeCell::new([0; INPUT_SIZE]),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Put `b` in the ring, dropping it when the ring is full.
+    fn input(&self, b: u8) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= INPUT_SIZE {
+            return;
+        }
+        // SAFETY: as the struct's safety comment says, the producer is the
+        // only writer of `buf`, and the count check above shows the
+        // consumer has finished with the slot at this index.
+        unsafe { (*self.buf.get())[head % INPUT_SIZE] = b };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Take the oldest byte the ring holds, or `None` when it's empty.
+    fn getb(&self) -> Option<u8> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        // SAFETY: as the struct's safety comment says, the consumer is the
+        // only reader of `buf`, and the acquire load of `head` above sees
+        // the producer's release store that wrote the slot at this index.
+        let b = unsafe { (*self.buf.get())[tail % INPUT_SIZE] };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(b)
+    }
+}
+
+static INPUT: Input = Input::new();
+
+/// Put `b` in the console input, as a driver's interrupt handler does.
+/// Drops `b` when the ring is full.
+pub fn input(b: u8) {
+    INPUT.input(b);
+}
+
+/// Take the oldest byte from the console input, or `None` when there is
+/// none.
+pub fn getb() -> Option<u8> {
+    INPUT.getb()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_come_out_in_the_order_they_went_in() {
+        let input = Input::new();
+        assert_eq!(input.getb(), None);
+        input.input(b'a');
+        input.input(b'b');
+        input.input(b'c');
+        assert_eq!(input.getb(), Some(b'a'));
+        assert_eq!(input.getb(), Some(b'b'));
+        assert_eq!(input.getb(), Some(b'c'));
+        assert_eq!(input.getb(), None);
+    }
+
+    #[test]
+    fn the_ring_wraps_around_its_end() {
+        let input = Input::new();
+        for i in 0..INPUT_SIZE {
+            input.input(i as u8);
+        }
+        for i in 0..100 {
+            assert_eq!(input.getb(), Some(i as u8));
+        }
+        for i in 100..200 {
+            input.input(i as u8);
+        }
+        for i in 100..INPUT_SIZE {
+            assert_eq!(input.getb(), Some(i as u8));
+        }
+        for i in 100..200 {
+            assert_eq!(input.getb(), Some(i as u8));
+        }
+        assert_eq!(input.getb(), None);
+    }
+
+    #[test]
+    fn a_full_ring_drops_rather_than_waiting() {
+        let input = Input::new();
+        for i in 0..INPUT_SIZE {
+            input.input(i as u8);
+        }
+        input.input(0xFF);
+        assert_eq!(input.getb(), Some(0));
+        input.input(0xFE);
+        assert_eq!(input.getb(), Some(1));
+        for i in 2..INPUT_SIZE {
+            assert_eq!(input.getb(), Some(i as u8));
+        }
+        assert_eq!(input.getb(), Some(0xFE));
+        assert_eq!(input.getb(), None);
+    }
 }

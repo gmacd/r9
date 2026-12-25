@@ -136,4 +136,8 @@ impl Uart for Pl011Uart {
         while self.pl011.read32(UART0_FR) & (1 << 5) != 0 {}
         self.pl011.write32(UART0_DR, b as u32);
     }
+
+    fn getb(&self) -> Option<u8> {
+        None
+    }
 }

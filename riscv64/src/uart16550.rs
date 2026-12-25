@@ -25,6 +25,10 @@ impl Uart for Uart16550 {
             ptr.add(0).write_volatile(b);
         }
     }
+
+    fn getb(&self) -> Option<u8> {
+        None
+    }
 }
 
 impl Uart16550 {

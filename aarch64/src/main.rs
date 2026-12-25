@@ -124,6 +124,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     if let Err(err) = gic::init(&dt) {
         panic!("error:Couldn't initialise the GIC: {err}");
     }
+    devcons::start(&dt);
     trap::spllo();
     gic::selftest();
 
@@ -149,10 +150,36 @@ pub extern "C" fn main9(dtb_va: usize) {
 
     swtch::selftest();
 
-    println!("looping now");
+    println!("console: ready");
 
-    #[allow(clippy::empty_loop)]
-    loop {}
+    let mut line = [0u8; MAX_LINE];
+    let mut len = 0;
+    loop {
+        match port::devcons::getb() {
+            Some(b'\n') | Some(b'\r') => {
+                println!(
+                    "echo: {}",
+                    core::str::from_utf8(&line[..len]).unwrap_or("<invalid utf-8>")
+                );
+                len = 0;
+            }
+            Some(b) if len < MAX_LINE => {
+                line[len] = b;
+                len += 1;
+            }
+            Some(_) => {}
+            None => wfi(),
+        }
+    }
+}
+
+/// The longest line the console echoes, not counting its terminator.
+const MAX_LINE: usize = 80;
+
+/// Wait for an interrupt.  The timer ticks wake the loop regularly, and a
+/// typed byte wakes it at once.
+fn wfi() {
+    unsafe { core::arch::asm!("wfi", options(nomem, preserves_flags)) };
 }
 
 mod runtime;

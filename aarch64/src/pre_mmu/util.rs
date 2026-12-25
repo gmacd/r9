@@ -25,11 +25,6 @@ const GPIO_PUP_PDN_CNTRL_REG0: u32 = GPIO + 0xe4;
 // uartmini.rs.  This code is just enough to help debug the early stage.
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart_rpi4() {
-    // Calculate the baudrate to be inserted into AUX_MU_BAUD
-    const UART_CLOCK: u32 = 500000000;
-    const UART_BAUDRATE: u32 = 115200;
-    const UART_BAUDRATE_REG: u32 = (UART_CLOCK / (UART_BAUDRATE * 8)) - 1;
-
     // Initialise the miniuart
     unsafe {
         write_or_volatile(AUX_ENABLES as *mut u32, 1);
@@ -38,7 +33,7 @@ pub extern "C" fn init_early_uart_rpi4() {
         write_volatile(AUX_MU_MCR as *mut u32, 0);
         write_volatile(AUX_MU_IER as *mut u32, 0);
         write_volatile(AUX_MU_IIR as *mut u32, 0xc6);
-        write_volatile(AUX_MU_BAUD as *mut u32, UART_BAUDRATE_REG);
+        write_volatile(AUX_MU_BAUD as *mut u32, crate::uartmini::BAUD_REG);
     }
 
     // Initialise GPIO pins for minuart

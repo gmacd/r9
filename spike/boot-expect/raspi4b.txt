@@ -1,4 +1,5 @@
 gic: self-test ok
 timer: self-test ok
 r9 from the Internet
-looping now
+console: ready
+echo: ping
