@@ -24,19 +24,9 @@ use crate::gic;
 /// second tick.
 pub const HZ: u64 = 120;
 
-/// A PPI number n is GIC interrupt ID 16 + n.
-const FIRST_PPI: usize = 16;
-
-/// Each `interrupts` entry is three cells: the interrupt controller's map
-/// cell, the interrupt number, and the flags.
-const CELLS_PER_ENTRY: usize = 3;
-
 /// The virtual timer is the third entry of the `arm,armv8-timer` node's
 /// `interrupts` property, after the secure and non-secure physical timers.
 const VIRTUAL_TIMER_ENTRY: usize = 2;
-
-/// The interrupt number is the second cell of an `interrupts` entry.
-const NUMBER_CELL: usize = 1;
 
 /// Bit 0 of CNTV_CTL_EL0 raises the timer's interrupt when the count reaches
 /// the compare value.
@@ -140,11 +130,7 @@ pub fn monotonic_ns() -> u64 {
 /// its number cell is a PPI number: GIC interrupt ID 16 plus the number.
 pub fn init(dt: &DeviceTree) -> Result<()> {
     let node = dt.find_compatible("arm,armv8-timer").next().ok_or("can't find timer")?;
-    let prop = dt.property(&node, "interrupts").ok_or("timer has no interrupts")?;
-    let mut cells = dt.property_value_as_u32_iter(&prop);
-    let ppi = cells
-        .nth(CELLS_PER_ENTRY * VIRTUAL_TIMER_ENTRY + NUMBER_CELL)
-        .ok_or("timer has too few interrupts")?;
+    let intid = gic::intid_from_dt(dt, node, VIRTUAL_TIMER_ENTRY)?;
 
     let freq = frequency();
     if freq == 0 {
@@ -155,7 +141,7 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     PERIOD.store(period, Ordering::Relaxed);
 
     write_control(0);
-    gic::enable(FIRST_PPI + ppi as usize, tick_handler);
+    gic::enable(intid, tick_handler);
     write_compare(counter() + period);
     write_control(CTL_ENABLE);
 

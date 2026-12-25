@@ -1,0 +1,31 @@
+/dts-v1/;
+
+/ {
+	compatible = "test,stdout";
+	#address-cells = <0x01>;
+	#size-cells = <0x01>;
+
+	aliases {
+		serial0 = "/soc/serial@9000000";
+		console = "/soc/serial@9001000";
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	soc {
+		#address-cells = <0x01>;
+		#size-cells = <0x01>;
+
+		serial@9000000 {
+			compatible = "arm,pl011\0arm,primecell";
+			reg = <0x9000000 0x1000>;
+		};
+
+		serial@9001000 {
+			compatible = "brcm,bcm2835-aux-uart";
+			reg = <0x9001000 0x100>;
+		};
+	};
+};

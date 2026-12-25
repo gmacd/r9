@@ -7,7 +7,7 @@ use core::hint::spin_loop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use port::Result;
-use port::fdt::DeviceTree;
+use port::fdt::{DeviceTree, Node};
 use port::mcslock::Lock;
 use port::mem::PhysRange;
 use port::println;
@@ -55,6 +55,11 @@ const MAX_IDS: usize = 1020;
 /// IDs 0-15 are SGIs and 16-31 are PPIs.  Both are per-CPU, and their
 /// targets are read-only, reading as this CPU's own (IHI 0048B.b, 4.3.12).
 const FIRST_SPI: usize = 32;
+const FIRST_PPI: usize = 16;
+
+/// Each `interrupts` property entry is three cells: the interrupt
+/// controller's map cell, the interrupt number, and the flags.
+const CELLS_PER_ENTRY: usize = 3;
 
 /// The priority given to every interrupt.  A lower value is a higher
 /// priority, and so it must be numerically lower than the GICC_PMR mask.
@@ -97,6 +102,22 @@ fn regs() -> Regs {
 fn find_gic_reg(dt: &DeviceTree, index: usize) -> Option<PhysRange> {
     dt.find_compatible_reg("arm,gic-400", index)
         .or_else(|| dt.find_compatible_reg("arm,cortex-a15-gic", index))
+}
+
+/// The GIC interrupt ID of the `interrupts` property entry at `index` of
+/// `node`.  Each entry is three cells, type, number and flags: type 0 is an
+/// SPI, ID 32 plus its number, and type 1 a PPI, ID 16 plus its number.
+pub fn intid_from_dt(dt: &DeviceTree, node: Node, index: usize) -> Result<usize> {
+    let prop = dt.property(&node, "interrupts").ok_or("node has no interrupts")?;
+    let mut cells = dt.property_value_as_u32_iter(&prop);
+    let type_cell = cells.nth(CELLS_PER_ENTRY * index);
+    let number_cell = cells.next();
+    match (type_cell, number_cell) {
+        (Some(0), Some(number)) => Ok(FIRST_SPI + number as usize),
+        (Some(1), Some(number)) => Ok(FIRST_PPI + number as usize),
+        (Some(_), Some(_)) => Err("interrupt is neither an SPI nor a PPI"),
+        _ => Err("node has too few interrupts"),
+    }
 }
 
 /// Find the GIC in the device tree, map it, and enable it with every
@@ -209,4 +230,36 @@ pub fn selftest() {
     assert!(count == 1, "gic self-test: handler ran {count} times, expected 1");
 
     println!("gic: self-test ok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
+
+    #[test]
+    fn intid_from_dt_turns_entries_into_gic_ids() {
+        let dt = DeviceTree::new(RPI4_DTB).unwrap();
+
+        let mini = dt.find_by_path("/soc/serial@7e215040").unwrap();
+        assert_eq!(intid_from_dt(&dt, mini, 0).unwrap(), 125);
+
+        let pl011 = dt.find_by_path("/soc/serial@7e201000").unwrap();
+        assert_eq!(intid_from_dt(&dt, pl011, 0).unwrap(), 153);
+
+        let timer = dt.find_compatible("arm,armv8-timer").next().unwrap();
+        assert_eq!(intid_from_dt(&dt, timer, 2).unwrap(), 27);
+    }
+
+    #[test]
+    fn intid_from_dt_rejects_what_it_cannot_read() {
+        let dt = DeviceTree::new(RPI4_DTB).unwrap();
+
+        let mini = dt.find_by_path("/soc/serial@7e215040").unwrap();
+        assert!(intid_from_dt(&dt, mini, 1).is_err());
+
+        let soc = dt.find_by_path("/soc").unwrap();
+        assert!(intid_from_dt(&dt, soc, 0).is_err());
+    }
 }

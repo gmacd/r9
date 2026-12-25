@@ -370,6 +370,17 @@ impl<'a> DeviceTree<'a> {
         self.root().and_then(|node| find_subpath(self, &mut path_iter, &node, next_path_element))
     }
 
+    /// Return the node the alias names: the `/aliases` node holds one
+    /// property per alias, its value a path to the node, which is then
+    /// found by path.
+    pub fn alias_node(&self, alias: &str) -> Option<Node> {
+        let aliases = self.find_by_path("/aliases")?;
+        let prop = self.property(&aliases, alias)?;
+        let bytes = self.property_value_bytes(&prop)?;
+        let path = CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()?;
+        self.find_by_path(path)
+    }
+
     /// Return the first node matching the compatible string 'comp'
     pub fn find_compatible(&'a self, comp: &'a str) -> impl Iterator<Item = Node> + 'a {
         // Iterate over all nodes.  For each node, iterate over all properties until we find a 'compatible'
@@ -387,8 +398,31 @@ impl<'a> DeviceTree<'a> {
     /// first node matching the compatible string 'compatible'.
     pub fn find_compatible_reg(&'a self, compatible: &'a str, index: usize) -> Option<PhysRange> {
         let node = self.find_compatible(compatible).next()?;
+        self.node_reg(node, index)
+    }
+
+    /// Return the physical range of the `reg` property entry at `index` of
+    /// `node`, translated by the ranges of its parents.
+    pub fn node_reg(&self, node: Node, index: usize) -> Option<PhysRange> {
         let reg = self.property_translated_reg_iter(node).nth(index)?.regblock()?;
         Some(PhysRange::from(&reg))
+    }
+
+    /// Return the `/chosen` node's `stdout-path`, with any `:options` suffix,
+    /// such as `:115200n8`, dropped.  The value is a path or an alias.
+    pub fn stdout_path(&self) -> Option<&str> {
+        let chosen = self.find_by_path("/chosen")?;
+        let prop = self.property(&chosen, "stdout-path")?;
+        let bytes = self.property_value_bytes(&prop)?;
+        let path = CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()?;
+        Some(path.split_once(':').map_or(path, |(path, _options)| path))
+    }
+
+    /// Return the node `/chosen`'s `stdout-path` names: a path if it starts
+    /// with '/', otherwise an alias resolved through `/aliases`.
+    pub fn stdout_node(&self) -> Option<Node> {
+        let path = self.stdout_path()?;
+        if path.starts_with('/') { self.find_by_path(path) } else { self.alias_node(path) }
     }
 
     /// Return iterator of nodes matching the device_type string 'device_type'

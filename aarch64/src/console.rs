@@ -1,0 +1,67 @@
+//! The console UART, chosen from the device tree.  The early console in
+//! `pre_mmu` and the full console in `devcons` both ask [`choose`], so they
+//! always run on the same UART.
+
+use port::fdt::{DeviceTree, Node};
+
+/// The Pi's mini UART.
+const MINI_UART: &str = "brcm,bcm2835-aux-uart";
+
+/// The Arm PL011 UART, as QEMU's `virt` machine provides it.
+const PL011: &str = "arm,pl011";
+
+/// Which of the two UARTs the console runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    MiniUart,
+    Pl011,
+}
+
+/// The console's UART, in the order the device tree states it: the
+/// `stdout-path` node if it names one of the two UARTs we drive, else the
+/// mini UART if the tree has one, else the first PL011.  Returns the kind
+/// and the node the driver is built from.  `None` when the tree has none of
+/// them, and the console stays silent.
+pub fn choose(dt: &DeviceTree) -> Option<(Kind, Node)> {
+    if let Some(node) = dt.stdout_node() {
+        if is_compatible(dt, node, MINI_UART) {
+            return Some((Kind::MiniUart, node));
+        }
+        if is_compatible(dt, node, PL011) {
+            return Some((Kind::Pl011, node));
+        }
+    }
+    if let Some(node) = dt.find_compatible(MINI_UART).next() {
+        return Some((Kind::MiniUart, node));
+    }
+    dt.find_compatible(PL011).next().map(|node| (Kind::Pl011, node))
+}
+
+fn is_compatible(dt: &DeviceTree, node: Node, compatible: &str) -> bool {
+    dt.find_compatible(compatible).any(|n| n == node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
+    static TEST2_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test2.dtb");
+
+    #[test]
+    fn the_pi_falls_back_to_its_mini_uart() {
+        let dt = DeviceTree::new(RPI4_DTB).unwrap();
+        assert_eq!(dt.stdout_node(), None);
+        let (kind, node) = choose(&dt).unwrap();
+        assert_eq!(kind, Kind::MiniUart);
+        assert_eq!(dt.node_name(&node).unwrap(), "serial@7e215040");
+    }
+
+    #[test]
+    fn the_stdout_path_node_wins_over_the_mini_uart() {
+        let dt = DeviceTree::new(TEST2_DTB).unwrap();
+        let (kind, node) = choose(&dt).unwrap();
+        assert_eq!(kind, Kind::Pl011);
+        assert_eq!(dt.node_name(&node).unwrap(), "serial@9000000");
+    }
+}

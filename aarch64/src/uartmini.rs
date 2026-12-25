@@ -1,6 +1,6 @@
 use port::Result;
 use port::devcons::Uart;
-use port::fdt::DeviceTree;
+use port::fdt::{DeviceTree, Node};
 use port::mem::PhysRange;
 
 use crate::deviceutil::map_device_register;
@@ -56,7 +56,10 @@ pub struct MiniUart {
 }
 
 impl MiniUart {
-    pub fn new_with_map_ranges(dt: &DeviceTree) -> Result<MiniUart> {
+    /// Build the driver from the console's device tree node: the UART's own
+    /// range comes from the node, while the GPIO and AUX blocks it needs are
+    /// found by their compatible strings.
+    pub fn new(dt: &DeviceTree, uart: Node) -> Result<MiniUart> {
         let gpio_physrange = Self::find_gpio_physrange(dt)?;
         let gpio = match map_device_register(gpio_physrange, vm::PageSize::Page4K) {
             Ok(gpio) => gpio,
@@ -75,7 +78,7 @@ impl MiniUart {
             }
         };
 
-        let miniuart_physrange = Self::find_miniuart_physrange(dt)?;
+        let miniuart_physrange = dt.node_reg(uart, 0).ok_or("miniuart has no reg")?;
         let miniuart = match map_device_register(miniuart_physrange, vm::PageSize::Page4K) {
             Ok(miniuart) => miniuart,
             Err(msg) => {
@@ -104,26 +107,6 @@ impl MiniUart {
     /// Find a compatible aux
     fn find_aux_physrange(dt: &DeviceTree) -> Result<PhysRange> {
         dt.find_compatible_reg("brcm,bcm2835-aux", 0).ok_or("can't find aux")
-    }
-
-    /// Find a compatible miniuart
-    fn find_miniuart_physrange(dt: &DeviceTree) -> Result<PhysRange> {
-        dt.find_compatible_reg("brcm,bcm2835-aux-uart", 0).ok_or("can't find miniuart")
-    }
-
-    /// The mini UART's interrupt, from its device tree node: the node's
-    /// `interrupts` property holds a GIC interrupt's three cells, type,
-    /// number and flags, and the type is an SPI (0), whose GIC interrupt ID
-    /// is 32 plus its number.
-    pub fn find_intid(dt: &DeviceTree) -> Result<usize> {
-        let node =
-            dt.find_compatible("brcm,bcm2835-aux-uart").next().ok_or("can't find miniuart")?;
-        let interrupts = dt.property(&node, "interrupts").ok_or("miniuart has no interrupts")?;
-        let mut cells = dt.property_value_as_u32_iter(&interrupts);
-        match (cells.next(), cells.next()) {
-            (Some(0), Some(n)) => Ok(32 + n as usize),
-            _ => Err("miniuart's interrupt isn't an SPI"),
-        }
     }
 
     /// Interrupt whenever the receive FIFO holds a byte.

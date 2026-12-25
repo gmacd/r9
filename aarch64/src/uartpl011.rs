@@ -5,7 +5,7 @@
 
 use port::Result;
 use port::devcons::Uart;
-use port::fdt::DeviceTree;
+use port::fdt::{DeviceTree, Node};
 
 use crate::deviceutil::map_device_register;
 use crate::io::Mmio;
@@ -73,24 +73,11 @@ pub struct Pl011 {
 }
 
 impl Pl011 {
-    pub fn new(dt: &DeviceTree) -> Result<Pl011> {
-        let physrange = dt.find_compatible_reg("arm,pl011", 0).ok_or("can't find pl011")?;
+    /// Build the driver from the console's device tree node.
+    pub fn new(dt: &DeviceTree, uart: Node) -> Result<Pl011> {
+        let physrange = dt.node_reg(uart, 0).ok_or("pl011 has no reg")?;
         let uart = map_device_register(physrange, vm::PageSize::Page4K)?;
         Ok(Pl011 { uart })
-    }
-
-    /// The PL011's interrupt, from its device tree node: the node's
-    /// `interrupts` property holds a GIC interrupt's three cells, type,
-    /// number and flags, and the type is an SPI (0), whose GIC interrupt ID
-    /// is 32 plus its number.
-    pub fn find_intid(dt: &DeviceTree) -> Result<usize> {
-        let node = dt.find_compatible("arm,pl011").next().ok_or("can't find pl011")?;
-        let interrupts = dt.property(&node, "interrupts").ok_or("pl011 has no interrupts")?;
-        let mut cells = dt.property_value_as_u32_iter(&interrupts);
-        match (cells.next(), cells.next()) {
-            (Some(0), Some(n)) => Ok(32 + n as usize),
-            _ => Err("pl011's interrupt isn't an SPI"),
-        }
     }
 
     /// Set 8 data bits with the FIFOs enabled and enable the UART for

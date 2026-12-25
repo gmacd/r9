@@ -5,6 +5,7 @@ use core::cell::SyncUnsafeCell;
 use core::ops::{BitAndAssign, BitOrAssign};
 use core::ptr::{read_volatile, write_volatile};
 
+use crate::console::{self, Kind};
 use port::fdt::DeviceTree;
 
 const MMIO_BASE: usize = 0xfe000000;
@@ -38,9 +39,10 @@ enum EarlyUart {
 static EARLY_UART: SyncUnsafeCell<(EarlyUart, usize)> = SyncUnsafeCell::new((EarlyUart::None, 0));
 
 /// Choose the early console from the device tree at `dtb_pa` and initialise it.
-/// The Pi mini UART (`brcm,bcm2835-aux-uart`) is preferred; failing that the
-/// first PL011 (`arm,pl011`) is used.  With neither node the console stays
-/// silent.
+/// The choice is the one the full console makes, [`console::choose`]: the
+/// `stdout-path` node if it names one of the two UARTs we drive, else the
+/// mini UART if the tree has one, else the first PL011.  With none of them
+/// the console stays silent.
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart(dtb_pa: u64) {
     let dt = match unsafe { DeviceTree::from_usize(dtb_pa as usize) } {
@@ -48,13 +50,19 @@ pub extern "C" fn init_early_uart(dtb_pa: u64) {
         Err(_) => return,
     };
 
-    if let Some(range) = dt.find_compatible_reg("brcm,bcm2835-aux-uart", 0) {
-        let base = range.start.addr() as usize;
-        init_mini_uart(base);
-        unsafe { *EARLY_UART.get() = (EarlyUart::MiniUart, base) };
-    } else if let Some(range) = dt.find_compatible_reg("arm,pl011", 0) {
-        let base = range.start.addr() as usize;
-        unsafe { *EARLY_UART.get() = (EarlyUart::Pl011, base) };
+    let Some((kind, node)) = console::choose(&dt) else {
+        return;
+    };
+    let Some(range) = dt.node_reg(node, 0) else {
+        return;
+    };
+    let base = range.start.addr() as usize;
+    match kind {
+        Kind::MiniUart => {
+            init_mini_uart(base);
+            unsafe { *EARLY_UART.get() = (EarlyUart::MiniUart, base) };
+        }
+        Kind::Pl011 => unsafe { *EARLY_UART.get() = (EarlyUart::Pl011, base) },
     }
 }
 

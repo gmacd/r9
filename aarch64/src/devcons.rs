@@ -1,11 +1,12 @@
 // Racy to start.
 
+use crate::console::{self, Kind};
 use crate::uartmini::MiniUart;
 use crate::uartpl011::Pl011;
 use port::Result;
 use port::devcons::Console;
 use port::devcons::Uart;
-use port::fdt::DeviceTree;
+use port::fdt::{DeviceTree, Node};
 use port::once::Once;
 #[cfg(not(test))]
 use port::println;
@@ -27,7 +28,8 @@ use port::println;
 // - UART3 PL011
 
 /// The console's UART, published by [`init`] and read by the receive
-/// interrupt's handler.
+/// interrupt's handler.  The device tree node it was chosen from is kept, so
+/// [`start`] can find its interrupt.
 static CONSOLE: Once<ConsoleUart> = Once::new();
 
 /// The two UARTs the console runs on: the Pi's mini UART, or the Arm PL011
@@ -35,37 +37,39 @@ static CONSOLE: Once<ConsoleUart> = Once::new();
 /// [`init`], [`Uart`], receive-interrupt and input-draining operations, so
 /// the console code below is written once over this enum.
 enum ConsoleUart {
-    Mini(MiniUart),
-    Pl011(Pl011),
+    Mini(MiniUart, Node),
+    Pl011(Pl011, Node),
 }
 
 impl ConsoleUart {
     fn init(&self) {
         match self {
-            ConsoleUart::Mini(uart) => uart.init(),
-            ConsoleUart::Pl011(uart) => uart.init(),
+            ConsoleUart::Mini(uart, _) => uart.init(),
+            ConsoleUart::Pl011(uart, _) => uart.init(),
         }
     }
 
-    /// The selected UART's interrupt, from its device tree node.
+    /// The selected UART's interrupt: entry 0 of the node it was chosen
+    /// from.
     fn find_intid(&self, dt: &DeviceTree) -> Result<usize> {
-        match self {
-            ConsoleUart::Mini(_) => MiniUart::find_intid(dt),
-            ConsoleUart::Pl011(_) => Pl011::find_intid(dt),
-        }
+        let node = match self {
+            ConsoleUart::Mini(_, node) => *node,
+            ConsoleUart::Pl011(_, node) => *node,
+        };
+        crate::gic::intid_from_dt(dt, node, 0)
     }
 
     fn enable_receive_interrupt(&self) {
         match self {
-            ConsoleUart::Mini(uart) => uart.enable_receive_interrupt(),
-            ConsoleUart::Pl011(uart) => uart.enable_receive_interrupt(),
+            ConsoleUart::Mini(uart, _) => uart.enable_receive_interrupt(),
+            ConsoleUart::Pl011(uart, _) => uart.enable_receive_interrupt(),
         }
     }
 
     fn drain_input(&self) {
         match self {
-            ConsoleUart::Mini(uart) => uart.drain_input(),
-            ConsoleUart::Pl011(uart) => uart.drain_input(),
+            ConsoleUart::Mini(uart, _) => uart.drain_input(),
+            ConsoleUart::Pl011(uart, _) => uart.drain_input(),
         }
     }
 }
@@ -73,26 +77,25 @@ impl ConsoleUart {
 impl Uart for ConsoleUart {
     fn putb(&self, b: u8) {
         match self {
-            ConsoleUart::Mini(uart) => uart.putb(b),
-            ConsoleUart::Pl011(uart) => uart.putb(b),
+            ConsoleUart::Mini(uart, _) => uart.putb(b),
+            ConsoleUart::Pl011(uart, _) => uart.putb(b),
         }
     }
 
     fn getb(&self) -> Option<u8> {
         match self {
-            ConsoleUart::Mini(uart) => uart.getb(),
-            ConsoleUart::Pl011(uart) => uart.getb(),
+            ConsoleUart::Mini(uart, _) => uart.getb(),
+            ConsoleUart::Pl011(uart, _) => uart.getb(),
         }
     }
 }
 
-/// Pick the console the way the early console does: the mini UART if the tree
-/// has one, else the first PL011.
+/// Build the console [`console::choose`] picked, from the node it chose.
 fn select(dt: &DeviceTree) -> Result<ConsoleUart> {
-    if dt.find_compatible_reg("brcm,bcm2835-aux-uart", 0).is_some() {
-        MiniUart::new_with_map_ranges(dt).map(ConsoleUart::Mini)
-    } else {
-        Pl011::new(dt).map(ConsoleUart::Pl011)
+    let (kind, node) = console::choose(dt).ok_or("can't find a console uart")?;
+    match kind {
+        Kind::MiniUart => MiniUart::new(dt, node).map(|uart| ConsoleUart::Mini(uart, node)),
+        Kind::Pl011 => Pl011::new(dt, node).map(|uart| ConsoleUart::Pl011(uart, node)),
     }
 }
 

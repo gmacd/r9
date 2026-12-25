@@ -2,6 +2,7 @@ use port::fdt::{DeviceTree, Range, RangeMapping, RegBlock, TranslatedReg};
 use port::mem::PhysRange;
 
 static TEST1_DTB: &[u8] = include_bytes!("../lib/test/fdt/test1.dtb");
+static TEST2_DTB: &[u8] = include_bytes!("../lib/test/fdt/test2.dtb");
 
 #[test]
 fn find_by_path() {
@@ -221,4 +222,48 @@ fn get_translated_reg() {
         uart_reg,
         vec![TranslatedReg::Translated(RegBlock { addr: 0x3f20_1000, len: Some(0x200) })]
     );
+}
+
+#[test]
+fn get_alias_node() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+
+    let serial0 = dt.alias_node("serial0").unwrap();
+    assert_eq!(dt.node_name(&serial0).unwrap(), "serial@7e215040");
+    assert_eq!(serial0, dt.find_by_path("/soc/serial@7e215040").unwrap());
+
+    let uart0 = dt.alias_node("uart0").unwrap();
+    assert_eq!(uart0, dt.find_by_path("/soc/serial@7e201000").unwrap());
+
+    assert_eq!(dt.alias_node("nosuchalias"), None);
+}
+
+#[test]
+fn get_node_reg() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+
+    let uart = dt.find_by_path("/soc/serial@7e201000").unwrap();
+    let reg = dt.node_reg(uart, 0).unwrap();
+    assert_eq!(reg, PhysRange::with_end(0x3f20_1000, 0x3f20_1200));
+    assert_eq!(reg, dt.find_compatible_reg("arm,pl011", 0).unwrap());
+
+    assert_eq!(dt.node_reg(uart, 1), None);
+}
+
+#[test]
+fn get_stdout_node() {
+    let dt = DeviceTree::new(TEST1_DTB).unwrap();
+    assert_eq!(dt.stdout_path(), None);
+    assert_eq!(dt.stdout_node(), None);
+
+    let dt = DeviceTree::new(TEST2_DTB).unwrap();
+    assert_eq!(dt.stdout_path(), Some("serial0"));
+
+    let node = dt.stdout_node().unwrap();
+    assert_eq!(dt.node_name(&node).unwrap(), "serial@9000000");
+    assert_eq!(node, dt.find_by_path("/soc/serial@9000000").unwrap());
+    assert_eq!(dt.node_reg(node, 0).unwrap(), PhysRange::with_end(0x0900_0000, 0x0900_1000));
+
+    let console = dt.alias_node("console").unwrap();
+    assert_eq!(dt.node_name(&console).unwrap(), "serial@9001000");
 }
