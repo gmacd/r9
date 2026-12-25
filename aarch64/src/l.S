@@ -45,6 +45,8 @@ SCTLR_EL1_LSMAOE		= (1 << 29)
 
 TCR_EL1_EPD0			= (1 << 7)
 
+MPIDR_EL1_AFF			= 0xff00ffffff		// Aff3, Aff2, Aff1 and Aff0
+
 // This defines the kernel's virtual address location.
 // This value splits a 48 bit address space exactly in half, with the half
 // beginning with 1 going to the kernel.
@@ -67,10 +69,14 @@ start:
 	// x30: Link register
 	mov	x27, x0			// Cache dtb pointer so we can pass to main9 later
 
-	// All cores other than 0 should just hang
+	// Only the core whose affinity is 0.0.0.0 boots; the others just hang.
+	// The core number is in Aff0 on a Cortex-A72 and in Aff1 on a
+	// Cortex-A76, so test every affinity field (Arm ARM DDI 0487 M.d,
+	// D24.2.137).
 	mrs	x0, mpidr_el1
-	and	x0, x0, #0xff
-	cbnz	x0, dnr
+	ldr	x1, =MPIDR_EL1_AFF
+	tst	x0, x1
+	b.ne	dnr
 
 	// Aarch64 has 4 exception levels:
 	//  EL0 - Application level
