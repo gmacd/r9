@@ -143,6 +143,11 @@ el1:	// In EL1
 	add	x0, x0, #STACKSZ
 	mov	sp, x0
 
+	// Drop whatever firmware left in the caches for the memory boot is about
+	// to write, so that no dirty line is written back over it (Arm ARM DDI
+	// 0487 M.d, B2.11).
+	bl	inval_boot_data
+
 	// Clear BSS
 	ldr	x0, =bss_pa
 	ldr	x1, =ebss_pa
@@ -164,8 +169,17 @@ el1:	// In EL1
 	mov	x0, x27			// DTB pointer
 	bl	init_vm
 
-	// Force changes to be be seen before MMU enabled, then enable MMU
-	dsb sy
+	// With the MMU off, boot's writes went straight to memory (D8.2.12.1).
+	// Drop any line fetched speculatively since, so that the kernel and the
+	// table walker don't read stale data once they use the caches (B2.11).
+	// This also completes every earlier write.
+	bl	inval_boot_data
+
+	// The instruction cache can hold lines even while it is off (D7.5.7)
+	ic	iallu
+	dsb	nsh
+	isb
+
 	ldr	x0, =(SCTLR_EL1_LSMAOE|SCTLR_EL1_nTLSMD|SCTLR_EL1_SPAN|SCTLR_EL1_EIS|SCTLR_EL1_TSCXT|SCTLR_EL1_I|SCTLR_EL1_EOS|SCTLR_EL1_SED|SCTLR_EL1_SA0|SCTLR_EL1_SA|SCTLR_EL1_C|SCTLR_EL1_M)
 	msr	sctlr_el1, x0		// Enable MMU!
 
@@ -200,6 +214,27 @@ higher_half:
 	add	x0, x0, x27
 	sub	x0, x0, x19
 	bl	main9
+
+// Invalidate, to the point of coherency, everything boot writes with the MMU
+// off: the BSS, which holds the early stack, and the early page tables that
+// follow it.  Both ends are page-aligned, so no other data shares a line.
+// Uses x0-x3, and no stack.
+inval_boot_data:
+	dsb	sy
+	ldr	x0, =bss_pa
+	ldr	x1, =eearlyvm_pagetables_pa
+	add	x0, x0, x19
+	add	x1, x1, x19
+	mrs	x2, ctr_el0		// DminLine is log2 of the line size in words (D24.2.41)
+	ubfx	x2, x2, #16, #4
+	mov	x3, #4
+	lsl	x2, x3, x2
+1:	dc	ivac, x0
+	add	x0, x0, x2
+	cmp	x0, x1
+	b.lo	1b
+	dsb	sy
+	ret
 
 .globl dnr
 dnr:	wfe

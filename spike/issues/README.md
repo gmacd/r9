@@ -26,7 +26,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | [R9O-46](R9O-46.md) | QEMU invocation quirks in xtask | No priority | Build and CI | unassigned |
 | [R9O-52](R9O-52.md) | Boot identity map is a 1 GiB writable block that stays live until the first user process | Medium | aarch64 | unassigned |
 | [R9O-53](R9O-53.md) | map_phys_range leaves earlier pages mapped when it fails partway | No priority | aarch64 | unassigned |
-| [R9O-54](R9O-54.md) | Boot writes data with the MMU off but doesn't invalidate the caches before reading it cacheable | No priority | aarch64 | unassigned |
+| [R9O-54](R9O-54.md) | Boot writes data with the MMU off but doesn't invalidate the caches before reading it cacheable | No priority | aarch64 | H1 (done) |
 | [R9O-55](R9O-55.md) | Kernel stack has no guard page, and a fault in the fatal path recurses silently | No priority | aarch64 | unassigned |
 | [R9O-57](R9O-57.md) | GICv2 driver and IRQ dispatch | No priority | aarch64 | M1 |
 | [R9O-58](R9O-58.md) | Generic timer tick | No priority | aarch64 | M1 |
