@@ -577,13 +577,19 @@ pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
     invalidate_all_tlb_entries();
 }
 
+/// Load TTBR0 and let it be walked again: boot sets TCR_EL1.EPD0 once the
+/// identity map has served the jump to the higher half.
 unsafe fn switch_ttbr0(pt_phys: u64) {
     unsafe {
         asm!(
             "dsb ishst",
             "msr ttbr0_el1, {pt_phys}",
+            "mrs {tcr}, tcr_el1",
+            "bic {tcr}, {tcr}, #0x80",
+            "msr tcr_el1, {tcr}",
             "isb",
             pt_phys = in(reg) pt_phys,
+            tcr = lateout(reg) _,
             options(nostack, preserves_flags)
         )
     };

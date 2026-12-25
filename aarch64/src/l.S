@@ -43,6 +43,8 @@ SCTLR_EL1_SPAN			= (1 << 23)
 SCTLR_EL1_nTLSMD		= (1 << 28)
 SCTLR_EL1_LSMAOE		= (1 << 29)
 
+TCR_EL1_EPD0			= (1 << 7)
+
 // This defines the kernel's virtual address location.
 // This value splits a 48 bit address space exactly in half, with the half
 // beginning with 1 going to the kernel.
@@ -144,6 +146,9 @@ el1:	// In EL1
 	cmp	x0, x1
 	b.ne	1b
 
+	mov	x0, x19			// Physical load offset
+	bl	init_load_offset
+
 	mov	x0, x27			// DTB pointer
 	bl	init_early_uart
 
@@ -166,15 +171,28 @@ el1:	// In EL1
 	br	x20
 
 higher_half:
+	// The TTBR0 identity map was only needed for the instructions between
+	// enabling the MMU and getting here.  Disable TTBR0 walks and flush the
+	// TLB until main9 installs the user page table.
+	mrs	x0, tcr_el1
+	orr	x0, x0, #TCR_EL1_EPD0
+	msr	tcr_el1, x0
+	isb
+	tlbi	vmalle1is
+	dsb	ish
+	isb
+
 	// Now that the kernel is mapped, the MMU is enabled and we're in the
 	// higher half, we can set up the initial stack using the virtual address.
 	ldr	x0, =stack
 	add	x0, x0, #STACKSZ
 	mov	sp, x0
 
-	// Jump to rust, passing DTB pointer (in x27, then map to upper half)
+	// Jump to rust, passing the DTB at the virtual address the kernel
+	// mappings give it: KZERO + physical address - load offset.
 	ldr	x0, =(KZERO)
 	add	x0, x0, x27
+	sub	x0, x0, x19
 	bl	main9
 
 .globl dnr

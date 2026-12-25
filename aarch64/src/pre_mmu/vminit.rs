@@ -9,18 +9,21 @@ use port::{
 
 use crate::{
     kmem::{
-        boottext_physrange, earlyvm_pages_physrange, rodata_physrange, rwdata_physrange,
-        text_physrange,
+        boottext_physrange, earlyvm_pages_physrange, load_offset, rodata_physrange,
+        rwdata_physrange, text_physrange,
     },
     param::KZERO,
     pre_mmu::util::{fatal, putstr, putu64h},
     vm::{
-        AccessPermission, Entry, IdentityVmTrait, Mair, PageAllocator, PageSize, PageTableError,
-        PhysPage4K, RootPageTable, RootPageTableType, Shareable, Table, VaMapping,
-        invalidate_all_tlb_entries,
+        Entry, IdentityVmTrait, PageAllocator, PageSize, PageTableError, PhysPage4K, RootPageTable,
+        RootPageTableType, VaMapping, invalidate_all_tlb_entries,
     },
 };
 
+/// Set up the kernel page tables and the identity map of the boot text.  The
+/// kernel image and the device tree are mapped at KZERO plus the physical
+/// address minus the load offset, so the image stays at its link-time virtual
+/// addresses on every machine.
 #[unsafe(no_mangle)]
 pub extern "C" fn init_vm(dtb_pa: u64) {
     // Parse the DTB before we set up memory so we can correctly map it
@@ -32,7 +35,6 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
 
     putstr("\nvminit:init_vm: calling init_kernel_page_tables\n");
 
-    // TODO leave the first page unmapped to catch null pointer dereferences in unsafe code
     let custom_map = {
         // The DTB range might not end on a page boundary, so round up.
         let dtb_page_size = PageSize::Page4K;
@@ -76,7 +78,7 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             &mut physpage_allocator,
             &vmtrait_impl,
             *range,
-            VaMapping::Offset(KZERO),
+            VaMapping::Offset(KZERO - load_offset()),
             *flags,
             *page_size,
             RootPageTableType::Kernel,
@@ -103,50 +105,47 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
         fatal("\n");
     }
 
-    // Early page tables for identity mapping the kernel physical addresses.
-    // Once we've jumped to the higher half, this will no longer be used.
-
-    let (physicalpt3_pa, physicalpt3) = if let Ok(page_pa) = physpage_allocator.alloc_physpage() {
-        (page_pa, unsafe { &mut *(page_pa.0 as *mut Table) })
-    } else {
-        fatal("error:vminit:init_vm: failed to alloc physicalpt3\n");
-    };
-    //.quad	(0*2*GiB)
-    // + (PT_BLOCK|PT_AF|PT_AP_KERNEL_RW|PT_ISH|PT_UXN|PT_MAIR_NORMAL)	// [0] (for kernel)
-    physicalpt3.entries[0] = Entry::empty()
-        .with_phys_addr(PhysAddr::new(0))
-        .with_valid(true)
-        .with_page_or_table(false)
-        .with_accessed(true)
-        .with_access_permission(AccessPermission::PrivRw)
-        .with_shareable(Shareable::Inner)
-        .with_uxn(true)
-        .with_mair_index(Mair::Normal);
-
-    let (physicalpt4_pa, physicalpt4) = if let Ok(page_pa) = physpage_allocator.alloc_physpage() {
+    // Identity map of the boot text, at its real physical address, read-only
+    // and executable: the instructions between enabling the MMU and the jump
+    // to the higher half are still fetched through TTBR0.  Once the jump is
+    // done, l.S disables TTBR0 walks until the user page table is installed.
+    let (identity_root_pa, identity_root) = if let Ok(page_pa) = physpage_allocator.alloc_physpage()
+    {
         (page_pa, unsafe { &mut *(page_pa.0 as *mut RootPageTable) })
     } else {
-        fatal("error:vminit:init_vm: failed to alloc physicalpt4\n");
+        fatal("error:vminit:init_vm: failed to alloc identity_root\n");
     };
-    //.quad	(physicalpt3)
-    // + (PT_AF|PT_PAGE)	// [0] (for kernel)
-    physicalpt4.entries[0] =
-        Entry::empty().with_phys_addr(physicalpt3_pa).with_valid(true).with_page_or_table(true);
+
+    match identity_root.map_phys_range(
+        &mut physpage_allocator,
+        &vmtrait_impl,
+        boottext_physrange().round(PageSize::Page2M.size()),
+        VaMapping::Offset(0),
+        Entry::ro_kernel_text(),
+        PageSize::Page2M,
+        RootPageTableType::User,
+    ) {
+        Ok(_) => {}
+        Err(err) => {
+            putstr("error:vminit:init_vm: identity map failed: ");
+            putpagetableerror(err);
+            fatal("\n");
+        }
+    };
 
     // Set up root tables for lower (ttbr0_el1) and higher (ttbr1_el1)
-    // addresses.  kernelpt4 is the root of the page hierarchy for addresses
-    // of the form 0xffff800000000000 (KZERO and above), while physicalpt4
-    // handles 0x0000000000000000 until KZERO.  Although what we really
-    // want is to move to virtual higher half addresses, we need to have
-    // ttbr0_el1 identity mapped during the transition until the PC is also
-    // in the higher half.  This is because the PC is still in the lower
-    // half immediately after the MMU is enabled.  Once we enter rust-land,
-    // we can define a new set of tables.
+    // addresses.  The kernel table is the root of the page hierarchy for
+    // addresses of the form 0xffff800000000000 (KZERO and above), while the
+    // identity table handles 0x0000000000000000 until KZERO.  Although what
+    // we really want is to move to virtual higher half addresses, we need to
+    // have ttbr0_el1 mapping the boot text during the transition until the PC
+    // is also in the higher half.  This is because the PC is still in the
+    // lower half immediately after the MMU is enabled.
 
     putstr("vminit:init_vm: switching\n");
 
     TTBR1_EL1.set(root_page_table_pa.addr());
-    TTBR0_EL1.set(physicalpt4_pa.addr());
+    TTBR0_EL1.set(identity_root_pa.addr());
 
     TCR_EL1.write(
         TCR_EL1::IPS::Bits_44

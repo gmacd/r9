@@ -38,8 +38,8 @@ use reg::midr_el1::MidrEl1;
 use vm::RootPageTableType;
 
 use crate::kmem::{
-    boottext_physrange, bss_physrange, data_physrange, earlyvm_pages_physrange, rodata_physrange,
-    rwdata_physrange, text_physrange, total_kernel_physrange,
+    boottext_physrange, bss_physrange, data_physrange, earlyvm_pages_physrange, load_offset,
+    rodata_physrange, rwdata_physrange, text_physrange, total_kernel_physrange,
 };
 use crate::vm::PageSize;
 
@@ -96,15 +96,19 @@ fn print_board_info() {
     println!("  Firmware Rev:\t{fw_revision:#010x}");
 }
 
-/// dtb_va is the virtual address of the DTB structure.  The physical address is
-/// assumed to be dtb_va-KZERO.
+/// dtb_va is the virtual address of the DTB structure, mapped at KZERO plus
+/// the physical address minus the load offset.  Its physical address is
+/// dtb_va-KZERO plus the load offset.
 #[unsafe(no_mangle)]
 pub extern "C" fn main9(dtb_va: usize) {
     trap::init();
 
     // Parse the DTB before we set up memory so we can correctly map it
     let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
-    let dtb_physrange = PhysRange::with_pa_len(PhysAddr::new((dtb_va - KZERO) as u64), dt.size());
+    let dtb_physrange = PhysRange::with_pa_len(
+        PhysAddr::new((dtb_va - KZERO) as u64 + load_offset() as u64),
+        dt.size(),
+    );
 
     // Set up page allocator
     let mut physranges = [
