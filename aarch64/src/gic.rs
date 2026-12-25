@@ -237,6 +237,7 @@ mod tests {
     use super::*;
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
+    static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
     static BCM2712_LIKE_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test4.dtb");
     static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
 
@@ -285,5 +286,26 @@ mod tests {
         let dt = DeviceTree::new(TEST5_DTB).unwrap();
         assert!(find_gic_reg(&dt, 0).is_none());
         assert!(find_gic_reg(&dt, 1).is_none());
+    }
+
+    /// The stock Pi 500 tree: the GIC and the console's interrupt are above
+    /// 4 GiB, and the timer's are per-CPU PPIs.
+    #[test]
+    fn the_stock_pi_500_tree_gives_the_gic_and_the_timer_interrupts() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        assert_eq!(
+            find_gic_reg(&dt, 0).unwrap(),
+            PhysRange::with_end(0x10_7fff_9000, 0x10_7fff_a000)
+        );
+        assert_eq!(
+            find_gic_reg(&dt, 1).unwrap(),
+            PhysRange::with_end(0x10_7fff_a000, 0x10_7fff_c000)
+        );
+        assert_eq!(intid_from_dt(&dt, dt.stdout_node().unwrap(), 0).unwrap(), 152);
+
+        let timer = dt.find_compatible("arm,armv8-timer").next().unwrap();
+        assert_eq!(intid_from_dt(&dt, timer, 0).unwrap(), 29);
+        assert_eq!(intid_from_dt(&dt, timer, 1).unwrap(), 30);
+        assert_eq!(intid_from_dt(&dt, timer, 2).unwrap(), 27);
     }
 }

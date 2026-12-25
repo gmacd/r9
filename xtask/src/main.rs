@@ -710,25 +710,21 @@ impl NetbootStep {
             self.arch.target(),
             self.profile.dir()
         ));
+        let dtb = workspace().join("aarch64/lib").join(NETBOOT_DTB);
         fs::create_dir_all(&self.dir)?;
         fs::copy(&image, self.dir.join(NETBOOT_KERNEL))?;
+        fs::copy(&dtb, self.dir.join(NETBOOT_DTB))?;
         fs::write(self.dir.join("config.txt"), Self::config_txt())?;
 
         let dir = fs::canonicalize(&self.dir)?;
         println!("TFTP root: {}", dir.display());
         println!("  wrote {NETBOOT_KERNEL}");
+        println!("  wrote {NETBOOT_DTB}");
         println!("  wrote config.txt");
-        if dir.join(NETBOOT_DTB).exists() {
-            println!("  found {NETBOOT_DTB}");
-        } else {
-            println!("  MISSING {NETBOOT_DTB}");
-        }
         println!();
         println!("Next steps (details in spike/hardware/H1.md):");
-        println!("  1. If {NETBOOT_DTB} is missing, copy it into the TFTP root from the");
-        println!("     Pi's own boot partition: /boot/firmware/{NETBOOT_DTB}");
-        println!("  2. Serve the TFTP root with DHCP and TFTP, for example with dnsmasq.");
-        println!("  3. Open the debug UART at 115200 8n1 and power on the Pi.");
+        println!("  1. Serve the TFTP root with DHCP and TFTP, for example with dnsmasq.");
+        println!("  2. Open the debug UART at 115200 8n1 and power on the Pi.");
         Ok(())
     }
 }

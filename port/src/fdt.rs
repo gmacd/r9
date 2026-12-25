@@ -431,15 +431,17 @@ impl<'a> DeviceTree<'a> {
         })
     }
 
-    /// Return the physical ranges of the `reg` property of every child of
-    /// `/reserved-memory`, translated by the ranges of their parents.
-    /// Children without a `reg` are skipped.
+    /// Return the physical ranges of the `reg` property of every enabled
+    /// child of `/reserved-memory`, translated by the ranges of their
+    /// parents.  Children without a `reg` are skipped, as are ranges of
+    /// size zero.
     pub fn reserved_memory_ranges(&self) -> impl Iterator<Item = PhysRange> + '_ {
         let reserved = self.find_by_path("/reserved-memory");
         self.nodes()
             .filter(move |node| {
                 reserved.is_some_and(|r| {
                     self.parent(node).is_some_and(|p| p == r)
+                        && self.node_is_enabled(node)
                         && self.property(node, "reg").is_some()
                 })
             })
@@ -447,6 +449,7 @@ impl<'a> DeviceTree<'a> {
                 self.property_translated_reg_iter(node)
                     .flat_map(|reg| reg.regblock())
                     .map(|reg| PhysRange::from(&reg))
+                    .filter(|range| range.size() != 0)
             })
     }
 

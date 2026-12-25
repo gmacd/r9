@@ -47,6 +47,7 @@ mod tests {
     use super::*;
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
+    static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
     static TEST2_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test2.dtb");
     static BCM2712_LIKE_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test4.dtb");
     static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
@@ -84,5 +85,16 @@ mod tests {
         let (kind, node) = choose(&dt).unwrap();
         assert_eq!(kind, Kind::Pl011);
         assert_eq!(dt.node_name(&node).unwrap(), "serial@9001000");
+    }
+
+    /// The stock Pi 500 tree: the console is the PL011 above 4 GiB that
+    /// `stdout-path` names.
+    #[test]
+    fn the_stock_pi_500_tree_gives_its_pl011() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        let (kind, node) = choose(&dt).unwrap();
+        assert_eq!(kind, Kind::Pl011);
+        assert_eq!(dt.node_name(&node).unwrap(), "serial@7d001000");
+        assert_eq!(dt.node_reg(node, 0).unwrap().start.addr(), 0x10_7d00_1000);
     }
 }

@@ -134,6 +134,7 @@ mod tests {
     use super::*;
 
     static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
+    static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
 
     /// Only the enabled memory nodes give ranges, in the order the tree
     /// lists them, and a zero-sized range is left out.
@@ -142,6 +143,17 @@ mod tests {
         let dt = DeviceTree::new(TEST5_DTB).unwrap();
         let ranges = memory_ranges(&dt).collect::<Vec<PhysRange>>();
         assert_eq!(ranges, vec![PhysRange::with_end(0x1000, 0x2000)]);
+    }
+
+    /// The stock Pi 500 tree: one 640 MiB memory range, and a single
+    /// 512 KiB reservation at 0.
+    #[test]
+    fn the_stock_pi_500_tree_describes_its_memory_and_reservations() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        let ranges = memory_ranges(&dt).collect::<Vec<PhysRange>>();
+        assert_eq!(ranges, vec![PhysRange::with_end(0, 0x2800_0000)]);
+        let reserved = dt.reserved_memory_ranges().map(whole_pages).collect::<Vec<PhysRange>>();
+        assert_eq!(reserved, vec![PhysRange::with_end(0, 0x80000)]);
     }
 
     /// A reservation of a few bytes covers its page, one across a page

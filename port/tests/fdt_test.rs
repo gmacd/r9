@@ -6,6 +6,7 @@ static TEST2_DTB: &[u8] = include_bytes!("../lib/test/fdt/test2.dtb");
 static TEST3_DTB: &[u8] = include_bytes!("../lib/test/fdt/test3.dtb");
 static TEST4_DTB: &[u8] = include_bytes!("../lib/test/fdt/test4.dtb");
 static TEST5_DTB: &[u8] = include_bytes!("../lib/test/fdt/test5.dtb");
+static PI500_DTB: &[u8] = include_bytes!("../../aarch64/lib/bcm2712-rpi-500.dtb");
 
 #[test]
 fn find_by_path() {
@@ -304,6 +305,16 @@ fn get_reserved_memory_ranges() {
             PhysRange::with_end(0x1_0000_0000, 0x1_0020_0000),
         ]
     );
+}
+
+/// The stock Pi 500 tree: its two disabled nvram children carry zero-sized
+/// ranges, and both the nodes and the ranges are skipped, leaving only the
+/// 512 KiB firmware range at 0.
+#[test]
+fn get_reserved_memory_ranges_of_the_pi_500() {
+    let dt = DeviceTree::new(PI500_DTB).unwrap();
+    let reserved = dt.reserved_memory_ranges().collect::<Vec<PhysRange>>();
+    assert_eq!(reserved, vec![PhysRange::with_end(0x0, 0x80000)]);
 }
 
 #[test]

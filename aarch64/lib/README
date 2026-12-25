@@ -1,0 +1,7 @@
+Device trees used by the tests, the boot checks and `cargo xtask netboot`.
+
+- bcm2712-rpi-500.dtb: the stock device tree of the Raspberry Pi 500, taken
+  unmodified from the Raspberry Pi firmware's /boot/firmware/.  It holds no
+  board identifiers.
+- bcm2711-rpi-4-b.dtb, and its .dts for reference: the Raspberry Pi 4 B's
+  device tree, used by the raspi4b boot check.
