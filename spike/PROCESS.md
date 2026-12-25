@@ -29,15 +29,19 @@
 
 ## Gate
 
-`spike/gate.sh` runs: aarch64 build and clippy, a build of x86_64 and
+`spike/gate.sh` runs: `cargo fmt --check`, aarch64 build and clippy, a build of x86_64 and
 riscv64, `cargo xtask test`, and the QEMU boot check for each supported
 machine.
 
 ## Code rules
 
+- Clean room: nothing is read or copied from another branch, remote, stash
+  or older commit of this repository, nor from another project. An agent
+  that does so has its change rejected.
 - No inline comments in new code. A concise doc comment on a module,
   function or struct is fine. Existing comments stay, and are updated when
-  the code under them changes.
+  the code under them changes. A `SAFETY:` comment on an unsafe block is
+  allowed.
 - New aarch64 code uses `asm!`, not the `aarch64-cpu` crate.
 - No `Vec` by reflex: fixed arrays where the size is known.
 - Few build `cfg`s: gate at one module.

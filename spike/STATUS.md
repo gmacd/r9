@@ -2,9 +2,9 @@
 
 Updated: 2026-12-25
 
-- Milestone: M1 (interrupts and time).
-- Subtask: M1-T7, console input, with the implementer.
-- Done: M0, M1-T1, M1-T2, M1-T3, M1-T4, M1-T5, M1-T6.
+- Milestone: M2 (QEMU virt).
+- Subtask: M2-T1, early console and load address, with the implementer.
+- Done: M0, M1.
 - Waiting on Graham: nothing.
 
 ## How to resume

@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 model=${SPIKE_MODEL:-llama-local/qwen-4}
 branch=$(git branch --show-current)
 common="This is subtask $m-$t of the r9 spike, in this git worktree on branch $branch. Read spike/PROCESS.md (the 'Code rules' bind you), then the '$t' section of spike/milestones/$m.md and the issue files under spike/issues/ that it names."
-never="Do not git commit, do not switch branches, and do not edit anything under spike/ except files in spike/boot-expect/."
+never="This is a clean-room branch: never read, show, diff, grep or copy from any other git branch, remote, tag, stash or older commit (no git show/log -p/checkout/cat-file of anything but HEAD and the working tree), and never copy code from another project. Write new code yourself. Do not git commit, do not switch branches, and do not edit anything under spike/ except files in spike/boot-expect/."
 case "$role" in
 impl)
     prompt="You are the IMPLEMENTER. $common Do what the brief lists under 'Do', and nothing it lists under 'Don't'. Keep the change as small as it can be. No inline comments in new code. Run spike/gate.sh and fix things until it prints 'gate: ok'. $never End with a short summary of what you changed, anything in the brief you could not do and why, and the last two lines of the gate output. $extra" ;;

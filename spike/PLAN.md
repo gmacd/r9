@@ -45,7 +45,7 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M0 | Spike setup | Tracking files, gate script, scripted boot check |
 | M1 | Interrupts and time | GICv2, timer tick, sound exception entry, UART input |
 | M2 | QEMU virt | One kernel boots on `virt` and `raspi4b`, chosen from the device tree |
-| M3 | Kernel core | Memory cleanup, per-CPU state, processes, scheduler, sleep and wakeup |
+| M3 | Kernel core | Memory cleanup, per-CPU state, interrupt-safe locks, processes, scheduler, sleep and wakeup |
 | M4 | User mode | Address spaces, EL0, system calls, ELF loader, first user program |
 | M5 | Files and namespaces | Chan and Dev, core devices, pipes, bind and mount, 9P client, boot ramfs |
 | M6 | User land | Runtime library, `rc`, the core commands, boot to a shell |
@@ -66,3 +66,10 @@ provides their software. M11 closes what remains.
 Each milestone is planned in detail when it starts, in
 `milestones/M<n>.md`. After each one, the remaining milestones are reviewed
 and this file is updated.
+
+## Milestone reviews
+
+- After M1 (2026-12-25): no change to the order. M2 gains load-address
+  independence, found while planning it: `virt` loads the kernel at
+  0x4008_0000 and the Pi 500+ has its devices elsewhere again. M3 gains
+  interrupt-safe locks.
