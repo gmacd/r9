@@ -21,6 +21,7 @@ mod pre_mmu;
 mod reg;
 mod registers;
 mod swtch;
+mod timer;
 mod trap;
 mod uartmini;
 mod uartpl011;
@@ -126,6 +127,11 @@ pub extern "C" fn main9(dtb_va: usize) {
     }
     trap::spllo();
     gic::selftest();
+
+    if let Err(err) = timer::init(&dt) {
+        panic!("error:Couldn't initialise the timer: {err}");
+    }
+    timer::selftest();
 
     println!();
     println!("r9 from the Internet");

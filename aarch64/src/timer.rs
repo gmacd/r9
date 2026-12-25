@@ -1,0 +1,225 @@
+//! The EL1 virtual timer: a periodic tick and a monotonic clock.
+//!
+//! The tick handler adds one period to the compare value rather than the
+//! period to the counter, so the tick rate does not drift with interrupt
+//! latency.  The monotonic clock is read from the counter, which never runs
+//! backwards.
+//!
+//! The registers are in the Arm ARM, DDI 0487 M.d, D24.10: CNTFRQ_EL0
+//! (D24.10.1), CNTVCT_EL0 (D24.10.26), CNTV_CTL_EL0 (D24.10.28), and
+//! CNTV_CVAL_EL0 (D24.10.29).  The EL2 timer controls are set by the boot
+//! code in `l.S`.
+
+use core::arch::asm;
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use port::Result;
+use port::fdt::DeviceTree;
+use port::println;
+
+use crate::gic;
+
+/// Ticks per second.  A multiple of 60, so a 60 Hz display can take every
+/// second tick.
+pub const HZ: u64 = 120;
+
+/// A PPI number n is GIC interrupt ID 16 + n.
+const FIRST_PPI: usize = 16;
+
+/// Each `interrupts` entry is three cells: the interrupt controller's map
+/// cell, the interrupt number, and the flags.
+const CELLS_PER_ENTRY: usize = 3;
+
+/// The virtual timer is the third entry of the `arm,armv8-timer` node's
+/// `interrupts` property, after the secure and non-secure physical timers.
+const VIRTUAL_TIMER_ENTRY: usize = 2;
+
+/// The interrupt number is the second cell of an `interrupts` entry.
+const NUMBER_CELL: usize = 1;
+
+/// Bit 0 of CNTV_CTL_EL0 raises the timer's interrupt when the count reaches
+/// the compare value.
+const CTL_ENABLE: u64 = 1;
+
+/// The number of ticks the self-test waits for.  At `HZ` ticks per second
+/// this is 100 ms.
+const SELFTEST_TICKS: u64 = 12;
+
+/// How long the self-test waits for the ticks, in nanoseconds, before
+/// failing.
+const SELFTEST_SPIN_BUDGET: u64 = 5_000_000_000;
+
+static FREQ: AtomicU64 = AtomicU64::new(0);
+static PERIOD: AtomicU64 = AtomicU64::new(0);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// The virtual count, CNTVCT_EL0.
+fn counter() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mrs {value}, cntvct_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// The counter frequency, CNTFRQ_EL0.
+fn frequency() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mrs {value}, cntfrq_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// The virtual timer's compare value, CNTV_CVAL_EL0.
+fn read_compare() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mrs {value}, cntv_cval_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Set the virtual timer's compare value, CNTV_CVAL_EL0.
+fn write_compare(value: u64) {
+    unsafe {
+        asm!("msr cntv_cval_el0, {value}", value = in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// The virtual timer's control, CNTV_CTL_EL0.
+fn write_control(value: u64) {
+    unsafe {
+        asm!("msr cntv_ctl_el0, {value}", value = in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Counter ticks in one tick period.
+fn tick_period(freq: u64) -> u64 {
+    freq / HZ
+}
+
+/// Counter ticks to nanoseconds.  Scaling the whole seconds separately from
+/// the remainder keeps both products small, so the result overflows only
+/// after hundreds of years of uptime, where a single
+/// `counter * 1_000_000_000` would overflow within minutes.
+fn counter_to_ns(counter: u64, freq: u64) -> u64 {
+    (counter / freq) * 1_000_000_000 + (counter % freq) * 1_000_000_000 / freq
+}
+
+/// The next compare value: the current one plus one period.
+fn next_compare(compare: u64, period: u64) -> u64 {
+    compare + period
+}
+
+/// Add one period to the compare value and count the tick.
+fn tick_handler() {
+    let compare = next_compare(read_compare(), PERIOD.load(Ordering::Relaxed));
+    write_compare(compare);
+    TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The number of ticks since [`init`].
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+/// Nanoseconds since boot, read from the counter.  [`init`] must have run
+/// first.
+pub fn monotonic_ns() -> u64 {
+    counter_to_ns(counter(), FREQ.load(Ordering::Relaxed))
+}
+
+/// Read the counter frequency, register the tick handler with the GIC, and
+/// arm the first tick.  The ticks need IRQ unmasked to arrive.
+///
+/// The `arm,armv8-timer` node's `interrupts` property holds four entries of
+/// three cells each: the secure physical, non-secure physical, virtual and
+/// hypervisor timer interrupts.  The third entry is the virtual timer's, and
+/// its number cell is a PPI number: GIC interrupt ID 16 plus the number.
+pub fn init(dt: &DeviceTree) -> Result<()> {
+    let node = dt.find_compatible("arm,armv8-timer").next().ok_or("can't find timer")?;
+    let prop = dt.property(&node, "interrupts").ok_or("timer has no interrupts")?;
+    let mut cells = dt.property_value_as_u32_iter(&prop);
+    let ppi = cells
+        .nth(CELLS_PER_ENTRY * VIRTUAL_TIMER_ENTRY + NUMBER_CELL)
+        .ok_or("timer has too few interrupts")?;
+
+    let freq = frequency();
+    if freq == 0 {
+        return Err("timer frequency is zero");
+    }
+    let period = tick_period(freq);
+    FREQ.store(freq, Ordering::Relaxed);
+    PERIOD.store(period, Ordering::Relaxed);
+
+    write_control(0);
+    gic::enable(FIRST_PPI + ppi as usize, tick_handler);
+    write_compare(counter() + period);
+    write_control(CTL_ENABLE);
+
+    Ok(())
+}
+
+/// Wait for the tick count to advance by [`SELFTEST_TICKS`] and check against
+/// the counter that this took between 90 and 200 ms.  The ticks need IRQ
+/// unmasked to arrive.
+pub fn selftest() {
+    let start_ticks = ticks();
+    let start_ns = monotonic_ns();
+
+    while ticks().wrapping_sub(start_ticks) < SELFTEST_TICKS {
+        if monotonic_ns().wrapping_sub(start_ns) > SELFTEST_SPIN_BUDGET {
+            break;
+        }
+        spin_loop();
+    }
+
+    let elapsed_ns = monotonic_ns().wrapping_sub(start_ns);
+    assert!(
+        (90_000_000..=200_000_000).contains(&elapsed_ns),
+        "timer self-test: {SELFTEST_TICKS} ticks took {elapsed_ns} ns, expected 90000000-200000000 ns"
+    );
+
+    println!("timer: self-test ok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QEMU_FREQ: u64 = 62_500_000;
+
+    #[test]
+    fn tick_period_is_the_frequency_over_hz() {
+        assert_eq!(tick_period(QEMU_FREQ), 520_833);
+        assert_eq!(tick_period(1_000_000_000), 8_333_333);
+        assert_eq!(HZ * tick_period(QEMU_FREQ), 62_499_960);
+    }
+
+    #[test]
+    fn the_compare_value_advances_one_period_per_tick() {
+        let period = tick_period(QEMU_FREQ);
+        let first = next_compare(1_000_000, period);
+        assert_eq!(first, 1_520_833);
+        assert_eq!(first + 11 * period, 1_000_000 + 12 * period);
+    }
+
+    #[test]
+    fn counter_to_ns_is_exact() {
+        assert_eq!(counter_to_ns(0, QEMU_FREQ), 0);
+        assert_eq!(counter_to_ns(QEMU_FREQ, QEMU_FREQ), 1_000_000_000);
+        assert_eq!(counter_to_ns(QEMU_FREQ + QEMU_FREQ / 2, QEMU_FREQ), 1_500_000_000);
+        assert_eq!(counter_to_ns(12 * tick_period(QEMU_FREQ), QEMU_FREQ), 99_999_936);
+    }
+
+    #[test]
+    fn counter_to_ns_does_not_overflow_soon() {
+        let hundred_years = 100 * 365 * 24 * 60 * 60 * QEMU_FREQ;
+        assert_eq!(
+            counter_to_ns(hundred_years, QEMU_FREQ),
+            100 * 365 * 24 * 60 * 60 * 1_000_000_000
+        );
+    }
+}
