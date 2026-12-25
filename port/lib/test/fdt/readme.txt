@@ -6,3 +6,6 @@ This folder contains test files for the devicetree code in the fdt module.  Each
 - test3.dtb: A small tree with a /memreserve/ entry and a /reserved-memory
   node whose children carry reg properties, for the page allocator's
   reserved-memory code
+- test4.dtb: A small tree shaped like a Raspberry Pi 500+'s, with devices above
+  4 GiB behind one and two levels of bus ranges.  Written for these tests, not
+  taken from the board

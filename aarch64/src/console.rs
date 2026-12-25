@@ -47,6 +47,7 @@ mod tests {
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
     static TEST2_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test2.dtb");
+    static BCM2712_LIKE_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test4.dtb");
 
     #[test]
     fn the_pi_falls_back_to_its_mini_uart() {
@@ -63,5 +64,13 @@ mod tests {
         let (kind, node) = choose(&dt).unwrap();
         assert_eq!(kind, Kind::Pl011);
         assert_eq!(dt.node_name(&node).unwrap(), "serial@9000000");
+    }
+
+    #[test]
+    fn a_bcm2712_tree_gives_the_pl011_above_4g() {
+        let dt = DeviceTree::new(BCM2712_LIKE_DTB).unwrap();
+        let (kind, node) = choose(&dt).unwrap();
+        assert_eq!(kind, Kind::Pl011);
+        assert_eq!(dt.node_reg(node, 0).unwrap().start.addr(), 0x10_7d00_1000);
     }
 }

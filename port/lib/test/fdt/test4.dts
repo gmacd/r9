@@ -1,0 +1,74 @@
+/dts-v1/;
+
+/ {
+	compatible = "test,bcm2712-like";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	chosen {
+		stdout-path = "serial10:115200n8";
+	};
+
+	aliases {
+		serial10 = "/soc@107c000000/serial@7d001000";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x4 0x0>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		firmware@0 {
+			reg = <0x0 0x0 0x0 0x80000>;
+			no-map;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 0xf08>, <1 14 0xf08>, <1 11 0xf08>, <1 10 0xf08>;
+	};
+
+	soc@107c000000 {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x10 0x0 0x80000000>;
+
+		serial@7d001000 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0x7d001000 0x200>;
+			interrupts = <0 120 4>;
+		};
+
+		gic: interrupt-controller@7fff9000 {
+			compatible = "arm,gic-400";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x7fff9000 0x1000>, <0x7fffa000 0x2000>;
+		};
+
+		bus@7c100000 {
+			compatible = "simple-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x100000 0x7c100000 0x100000>;
+
+			device@110000 {
+				compatible = "r9,test-nested";
+				reg = <0x110000 0x40>;
+			};
+
+			device@300000 {
+				compatible = "r9,test-unreachable";
+				reg = <0x300000 0x40>;
+			};
+		};
+	};
+};

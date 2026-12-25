@@ -33,8 +33,10 @@ const GICC_IAR: usize = 0x0c;
 const GICC_EOIR: usize = 0x10;
 
 /// Bit 0 of GICD_CTLR and of GICC_CTLR enables the interrupts this kernel can
-/// see.  This assumes a GIC that delivers Group 0 interrupts to this Non-secure
-/// EL1 kernel as-is, as QEMU's gic-400 does; Security-Extensions GICs need group configuration.
+/// see: every interrupt on a GIC without the Security Extensions, as in QEMU,
+/// and Group 1 when a Non-secure kernel runs on a GIC with them.  There, Secure
+/// firmware must already have put the interrupts in Group 1, because only it
+/// can (IHI 0048B.b, 4.3.1 and 4.4.1).
 const CTLR_ENABLE: u32 = 1;
 
 /// GICD_TYPER.ITLinesNumber (IHI 0048B.b, 4.3.2)
@@ -193,7 +195,10 @@ pub fn irq() {
     }
 }
 
-const SELFTEST_SGI: usize = 15;
+/// One of the SGIs reserved for Non-secure software.  Secure firmware may keep
+/// IDs 8 to 15 for itself, and this kernel then can't raise them (IHI 0048B.b,
+/// 2.2.1).
+const SELFTEST_SGI: usize = 0;
 const SELFTEST_SPINS: usize = 1_000_000;
 
 static SELFTEST_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -227,6 +232,7 @@ mod tests {
     use super::*;
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
+    static BCM2712_LIKE_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test4.dtb");
 
     #[test]
     fn intid_from_dt_turns_entries_into_gic_ids() {
@@ -240,6 +246,20 @@ mod tests {
 
         let timer = dt.find_compatible("arm,armv8-timer").next().unwrap();
         assert_eq!(intid_from_dt(&dt, timer, 2).unwrap(), 27);
+    }
+
+    #[test]
+    fn a_bcm2712_tree_gives_the_gic_above_4g() {
+        let dt = DeviceTree::new(BCM2712_LIKE_DTB).unwrap();
+        assert_eq!(
+            find_gic_reg(&dt, 0).unwrap(),
+            PhysRange::with_end(0x10_7fff_9000, 0x10_7fff_a000)
+        );
+        assert_eq!(
+            find_gic_reg(&dt, 1).unwrap(),
+            PhysRange::with_end(0x10_7fff_a000, 0x10_7fff_c000)
+        );
+        assert_eq!(intid_from_dt(&dt, dt.stdout_node().unwrap(), 0).unwrap(), 152);
     }
 
     #[test]

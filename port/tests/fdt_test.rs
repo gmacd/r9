@@ -4,6 +4,7 @@ use port::mem::PhysRange;
 static TEST1_DTB: &[u8] = include_bytes!("../lib/test/fdt/test1.dtb");
 static TEST2_DTB: &[u8] = include_bytes!("../lib/test/fdt/test2.dtb");
 static TEST3_DTB: &[u8] = include_bytes!("../lib/test/fdt/test3.dtb");
+static TEST4_DTB: &[u8] = include_bytes!("../lib/test/fdt/test4.dtb");
 
 #[test]
 fn find_by_path() {
@@ -249,6 +250,23 @@ fn get_node_reg() {
     assert_eq!(reg, dt.find_compatible_reg("arm,pl011", 0).unwrap());
 
     assert_eq!(dt.node_reg(uart, 1), None);
+}
+
+/// Two-cell parent addresses above 4 GiB, through one bus and through two,
+/// and a device its bus does not map.
+#[test]
+fn get_node_reg_above_4g() {
+    let dt = DeviceTree::new(TEST4_DTB).unwrap();
+
+    let uart = dt.stdout_node().unwrap();
+    assert_eq!(dt.node_name(&uart).unwrap(), "serial@7d001000");
+    assert_eq!(dt.node_reg(uart, 0).unwrap(), PhysRange::with_end(0x10_7d00_1000, 0x10_7d00_1200));
+
+    assert_eq!(
+        dt.find_compatible_reg("r9,test-nested", 0).unwrap(),
+        PhysRange::with_end(0x10_7c11_0000, 0x10_7c11_0040)
+    );
+    assert_eq!(dt.find_compatible_reg("r9,test-unreachable", 0), None);
 }
 
 /// The reservation block: one entry in the Raspberry Pi tree, none in the
