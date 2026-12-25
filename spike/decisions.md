@@ -12,3 +12,5 @@ Decisions the planner took without asking. Newest last.
 | 6 | 2026-12-25 | Pi 500+ work runs as a hardware track beside the milestones. | It needs Graham at the board, so it must not block the QEMU work. |
 | 7 | 2026-12-25 | Netboot uses the Pi bootloader's own TFTP client; the host side is an `xtask` command. | The kernel needs no network stack, which is out of scope. |
 | 8 | 2026-12-25 | R9O-19 is closed without its BRK self-test. | The scripted boot check now covers a returning exception through the GIC self-test. |
+| 9 | 2026-12-25 | `SCTLR_EL1.SPAN` is set, so exception entry does not turn on Privileged Access Never. | It is RES1 on the Cortex-A72, and it keeps user-memory copies simple. PAN can be added as hardening later. |
+| 10 | 2026-12-25 | The tick uses the EL1 virtual timer at 120 Hz. | The virtual timer works whether the kernel is entered at EL1 or EL2, and under a hypervisor. 120 divides evenly for a 60 Hz display. |
