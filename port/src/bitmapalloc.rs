@@ -329,13 +329,6 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
     fn bytes(&self) -> Vec<u8> {
         self.indices().map(|idx| self.byte(&idx)).collect::<Vec<u8>>()
     }
-
-    #[cfg(test)]
-    fn bytes_from(&self, start_bitmap_idx: usize, start_byte_idx: usize) -> Vec<u8> {
-        self.indices_from(start_bitmap_idx, start_byte_idx)
-            .map(|idx| self.byte(&idx))
-            .collect::<Vec<u8>>()
-    }
 }
 
 struct ByteIndices {
