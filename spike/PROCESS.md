@@ -58,3 +58,10 @@ Subject under 70 characters, a short body saying why, then trailers:
     Reviewed-by-model: <model id>
 
 No `Signed-off-by`.
+
+## Lessons
+
+- An intermittent failure is escalated to Opus if the local model has
+  reproduced it but not named a cause after thirty minutes.
+- Code that writes ELR_EL1 or SPSR_EL1 runs with interrupts masked until
+  the `eret`. Reviewers are asked to check this for any exception return.

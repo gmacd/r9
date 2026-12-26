@@ -14,3 +14,16 @@ Decisions the planner took without asking. Newest last.
 | 8 | 2026-12-25 | R9O-19 is closed without its BRK self-test. | The scripted boot check now covers a returning exception through the GIC self-test. |
 | 9 | 2026-12-25 | `SCTLR_EL1.SPAN` is set, so exception entry does not turn on Privileged Access Never. | It is RES1 on the Cortex-A72, and it keeps user-memory copies simple. PAN can be added as hardening later. |
 | 10 | 2026-12-25 | The tick uses the EL1 virtual timer at 120 Hz. | The virtual timer works whether the kernel is entered at EL1 or EL2, and under a hypervisor. 120 divides evenly for a 60 Hz display. |
+
+## 11. User programs are built without FP and SIMD for now
+
+EL0 use of FP or SIMD traps and ends the process (`CPACR_EL1.FPEN = 0b01`).
+User programs are built soft-float, like the kernel. Nothing saves FP
+state across a switch yet, so allowing it would leak registers between
+processes. Saving FP state is filed as S-4, for M9 at the latest.
+
+## 12. FIQ and SError from EL0 are kernel faults
+
+An SError is asynchronous and need not belong to the process that was
+running, and the kernel never enables FIQ. Both stop the kernel, as they
+do from EL1.
