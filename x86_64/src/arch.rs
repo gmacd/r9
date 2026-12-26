@@ -67,3 +67,52 @@ pub unsafe extern "Rust" fn arch_idle() {
 pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
     0
 }
+
+/// Make a user address space, or [`port::arch::NO_AS`] when the machine
+/// has none left.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_make() -> usize {
+    panic!("x86_64: address spaces are not implemented");
+}
+
+/// Map `perms` over the address space's user range at `base`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_map(
+    _aspace: usize,
+    _base: usize,
+    _len: usize,
+    _perms: port::segment::Perms,
+) -> bool {
+    panic!("x86_64: address spaces are not implemented");
+}
+
+/// Copy `len` bytes from the kernel's `src` into the address space's user
+/// address `addr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_copy_in(
+    _aspace: usize,
+    _addr: usize,
+    _src: *const u8,
+    _len: usize,
+) -> bool {
+    panic!("x86_64: address spaces are not implemented");
+}
+
+/// Free the address space and the pages mapped in it.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_free(_aspace: usize) {
+    panic!("x86_64: address spaces are not implemented");
+}
+
+/// Load the address space's root table so user addresses translate through
+/// it from here on.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_switch(_aspace: usize) {
+    panic!("x86_64: address spaces are not implemented");
+}
+
+/// Switch the machine to the kernel's address-space state.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_kernel() {
+    panic!("x86_64: address spaces are not implemented");
+}

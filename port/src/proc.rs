@@ -44,9 +44,13 @@
 
 use core::sync::atomic::Ordering;
 
-use crate::arch::{ArchContext, IntrStatus, KStackHandle, kstack_alloc, kstack_release};
+use crate::arch::{
+    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_free, aspace_kernel, aspace_switch,
+    kstack_alloc, kstack_release,
+};
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
+use crate::segment::Segments;
 
 /// The number of process table slots.
 pub const NPROC: usize = 64;
@@ -100,6 +104,13 @@ pub(crate) struct Proc {
     pub(crate) qnext: Pid,
     ctx: ArchContext,
     stack: Option<KStackHandle>,
+    /// The process's user segments: the fixed view of its user memory.
+    /// A kernel process holds none.
+    segments: Segments,
+    /// The process's user address space, or `None` for a kernel process:
+    /// kernel addresses translate through the one shared kernel table on
+    /// every machine, so only a process that runs a user program has one.
+    aspace: Option<AddrSpace>,
 }
 
 impl Proc {
@@ -113,6 +124,8 @@ impl Proc {
             qnext: 0,
             ctx: ArchContext::empty(),
             stack: None,
+            segments: Segments::new(),
+            aspace: None,
         }
     }
 }
@@ -241,6 +254,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.timeout = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
+        proc.segments = Segments::new();
+        proc.aspace = None;
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
         table.runq.push(pid);
@@ -404,9 +419,10 @@ fn pick_next() -> Option<Pid> {
 }
 
 /// Free a dead process's slot after the scheduler has switched away from
-/// it, and return its kernel stack for the caller to release outside the
-/// table lock.  A process that is not dead keeps its slot.
-fn reap(pid: Pid) -> Option<KStackHandle> {
+/// it, and return what the caller must release outside the table lock:
+/// the process's kernel stack and its user address space, each `None`
+/// when the process had none.  A process that is not dead keeps its slot.
+fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>)> {
     TABLE.with(|table| {
         let idx = table.slot_of(pid)?;
         let proc = &mut table.procs[idx];
@@ -414,9 +430,10 @@ fn reap(pid: Pid) -> Option<KStackHandle> {
             return None;
         }
         let stack = proc.stack.take();
+        let aspace = proc.aspace.take();
         proc.pid = 0;
         proc.state = State::Free;
-        stack
+        Some((stack, aspace))
     })
 }
 
@@ -424,31 +441,50 @@ fn reap(pid: Pid) -> Option<KStackHandle> {
 /// idle when there is none.  The idle runs with interrupts masked, as its
 /// contract in [`crate::arch::idle`] says: the wait ends when an interrupt
 /// becomes pending, and the scheduler unmasks after it returns so the
-/// pending handler runs before the next pick, and no wakeup is lost.  After
-/// a switch back from a process, free it first when it exited: the process
-/// is no longer running on its stack, so it can be freed then, with the
-/// stack released outside the table lock.  Never returns.
+/// pending handler runs before the next pick, and no wakeup is lost.  The
+/// address space follows the process: switching to one that has a user
+/// address space loads it, and switching to one that has none disables
+/// the machine's user-address walks rather than leaving the last process's
+/// table loaded, so a kernel process that touches a low user address
+/// faults at the access instead of silently reading or writing the
+/// previous process's user pages, and every kernel process runs in the
+/// address-space state the kernel boots in.  The idle establishes that state
+/// too, before waiting, so it never runs under the last process's table.
+/// After a switch back from a process, free it first when it exited: the
+/// process is no longer running on its stack, so it can be freed then, with
+/// its stack and address space released outside the table lock.  Never
+/// returns.
 pub fn scheduler() -> ! {
     let mach = mach();
     loop {
         let status = crate::arch::splhi();
         let Some(pid) = pick_next() else {
+            aspace_kernel();
             crate::arch::idle();
             crate::arch::splx(status);
             continue;
         };
 
-        let ctx = TABLE.with(|table| {
+        let (ctx, aspace) = TABLE.with(|table| {
             let idx = table.slot_of(pid).expect("scheduler: process missing");
-            &raw mut table.procs[idx].ctx
+            (&raw mut table.procs[idx].ctx, table.procs[idx].aspace)
         });
+        match aspace {
+            Some(aspace) => aspace_switch(aspace),
+            None => aspace_kernel(),
+        }
         // SAFETY: the scheduler's context is this CPU's own, and `ctx` is
         // the picked process's context, valid until the switch completes.
         // Interrupts are masked across the switch.
         unsafe { crate::arch::switch(mach.sched_ctx.get(), ctx) };
 
-        if let Some(stack) = reap(pid) {
-            kstack_release(stack);
+        if let Some((stack, aspace)) = reap(pid) {
+            if let Some(aspace) = aspace {
+                aspace_free(aspace);
+            }
+            if let Some(stack) = stack {
+                kstack_release(stack);
+            }
         }
         crate::arch::splx(status);
     }
@@ -793,7 +829,7 @@ mod tests {
         assert_eq!(pick_next(), Some(a));
 
         mark_dead(a);
-        assert_eq!(reap(a), Some(stack));
+        assert_eq!(reap(a), Some((Some(stack), None)));
 
         TABLE.with(|table| {
             assert_eq!(table.procs[0].state, State::Free);

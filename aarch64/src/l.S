@@ -212,7 +212,8 @@ el1:	// In EL1
 higher_half:
 	// The TTBR0 identity map was only needed for the instructions between
 	// enabling the MMU and getting here.  Disable TTBR0 walks and flush the
-	// TLB until main9 installs the user page table.
+	// TLB; the walks stay disabled until the scheduler loads the first
+	// process's user root table.
 	mrs	x0, tcr_el1
 	orr	x0, x0, #TCR_EL1_EPD0
 	msr	tcr_el1, x0

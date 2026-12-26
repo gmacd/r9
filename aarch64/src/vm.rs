@@ -9,7 +9,7 @@ use crate::{
     param::KZERO,
 };
 use bitstruct::bitstruct;
-use core::{arch::asm, fmt, ptr, sync::atomic::Ordering};
+use core::{arch::asm, fmt, sync::atomic::Ordering};
 use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use port::{
@@ -19,8 +19,6 @@ use port::{
     mem::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
     pagealloc::PageAllocError,
 };
-
-static mut USER_PAGETABLE: RootPageTable = RootPageTable::empty();
 
 /// Serialises operations on the kernel page table.  It masks interrupts
 /// while held, so an interrupt handler cannot start a map operation that
@@ -45,14 +43,6 @@ pub fn with_kernel_pagetable<R>(f: impl FnOnce(&mut RootPageTable) -> R) -> R {
             unsafe { &mut *physaddr_as_ptr_mut_offset_from_kzero::<RootPageTable>(page_table_pa) };
         f(table)
     })
-}
-
-/// Run `f` with the user root page table.  M4 replaces this static table
-/// with per-process tables.
-pub fn with_user_pagetable<R>(f: impl FnOnce(&mut RootPageTable) -> R) -> R {
-    // SAFETY: USER_PAGETABLE is a static with no other live references, and
-    // nothing else touches it while `f` holds the only reference.
-    f(unsafe { &mut *ptr::addr_of_mut!(USER_PAGETABLE) })
 }
 
 #[allow(dead_code)]
@@ -126,6 +116,10 @@ bitstruct! {
         pub access_permission: AccessPermission = 6..8;
         pub shareable: Shareable = 8..10;
         pub accessed: bool = 10; // Was accessed by code
+        /// Not Global: the translation belongs to one address space rather
+        /// than being shared by all of them.  Bits [11:10] of a table
+        /// descriptor are ignored, so only user leaf entries set it.
+        pub ng: bool = 11;
         pub addr: u64 = 12..48;
         pub pxn: bool = 53; // Privileged eXecute Never
         pub uxn: bool = 54; // Unprivileged eXecute Never
@@ -178,6 +172,38 @@ impl Entry {
             .with_uxn(true)
             .with_pxn(true)
             .with_mair_index(Mair::Device)
+            .with_valid(true)
+    }
+
+    /// A leaf entry for a user page EL0 can read and write: non-global and
+    /// marked accessed, since the hardware does not set the access flag, and
+    /// executable by neither EL0 nor EL1; a text segment clears UXN to make
+    /// the page executable.
+    pub fn rw_user_data() -> Self {
+        Entry(0)
+            .with_access_permission(AccessPermission::AllRw)
+            .with_shareable(Shareable::Inner)
+            .with_accessed(true)
+            .with_ng(true)
+            .with_uxn(true)
+            .with_pxn(true)
+            .with_mair_index(Mair::Normal)
+            .with_valid(true)
+    }
+
+    /// A leaf entry for a user page EL0 can read but not write: non-global
+    /// and marked accessed, since the hardware does not set the access flag,
+    /// and executable by neither EL0 nor EL1; a text segment clears UXN to
+    /// make the page executable.
+    pub fn ro_user_data() -> Self {
+        Entry(0)
+            .with_access_permission(AccessPermission::AllRo)
+            .with_shareable(Shareable::Inner)
+            .with_accessed(true)
+            .with_ng(true)
+            .with_uxn(true)
+            .with_pxn(true)
+            .with_mair_index(Mair::Normal)
             .with_valid(true)
     }
 
@@ -266,8 +292,10 @@ pub fn va_index(va: usize, level: Level) -> usize {
 }
 
 /// Return the virtual address for the page table at level `level` for the
-/// given virtual address, assuming the use of recursive page tables.
-fn recursive_table_addr(pgtype: RootPageTableType, va: usize, level: Level) -> usize {
+/// given virtual address, assuming the use of recursive page tables.  For a
+/// user table this is only valid while that table is the one loaded in
+/// TTBR0, since the walk goes through its recursive entry.
+pub fn recursive_table_addr(pgtype: RootPageTableType, va: usize, level: Level) -> usize {
     let indices_mask = 0x0000_ffff_ffff_f000;
     let indices = va & indices_mask;
     let shift = match level {
@@ -380,6 +408,7 @@ impl VaMapping {
 pub type RootPageTable = Table;
 
 impl RootPageTable {
+    #[cfg(test)]
     pub const fn empty() -> RootPageTable {
         RootPageTable { entries: [Entry::empty(); 512] }
     }
@@ -651,20 +680,6 @@ pub fn map_device_range<A: PageAllocator, B: VmTrait>(
     )
 }
 
-pub unsafe fn init_user_page_tables() {
-    with_user_pagetable(|table| unsafe { init_empty_root_page_table(table) });
-}
-
-/// Given an empty, statically allocated page table.  We need to write a
-/// recursive entry in the last entry.  To do this, we need to know the physical
-/// address, but all we have is the virtual address
-unsafe fn init_empty_root_page_table(root_page_table: &mut RootPageTable) {
-    unsafe {
-        let entry = Entry::table(from_ptr_to_physaddr_offset_from_kzero(root_page_table));
-        write_volatile(&mut root_page_table.entries[511], entry);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RootPageTableType {
     User,
@@ -689,15 +704,6 @@ fn ttbr1_el1() -> PhysAddr {
     PhysAddr::new(addr & TTBR_ADDR_MASK)
 }
 
-pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
-    let pt_phys = from_ptr_to_physaddr_offset_from_kzero(page_table).addr();
-    match pgtype {
-        RootPageTableType::User => unsafe { switch_ttbr0(pt_phys) },
-        RootPageTableType::Kernel => unsafe { switch_ttbr1(pt_phys) },
-    }
-    invalidate_all_tlb_entries();
-}
-
 /// Load TTBR0 and let it be walked again: boot sets TCR_EL1.EPD0 once the
 /// identity map has served the jump to the higher half.
 unsafe fn switch_ttbr0(pt_phys: u64) {
@@ -716,16 +722,57 @@ unsafe fn switch_ttbr0(pt_phys: u64) {
     };
 }
 
-unsafe fn switch_ttbr1(pt_phys: u64) {
+/// Load the user root table at `pa` into TTBR0, let TTBR0 be walked again,
+/// and flush the TLB, so the table's translations replace whatever TTBR0
+/// held before.
+pub fn load_user_root(pa: PhysAddr) {
+    unsafe { switch_ttbr0(pa.addr()) };
+    invalidate_all_tlb_entries();
+}
+
+/// Disable TTBR0 walks: user addresses fault wherever they are read or
+/// written, whatever TTBR0 holds.  This is the address-space state a kernel
+/// process runs in.
+pub fn disable_ttbr0_walks() {
     unsafe {
         asm!(
-            "dsb ishst",
-            "msr ttbr1_el1, {pt_phys}",
+            "mrs {tcr}, tcr_el1",
+            "orr {tcr}, {tcr}, #0x80",
+            "msr tcr_el1, {tcr}",
             "isb",
-            pt_phys = in(reg) pt_phys,
+            tcr = lateout(reg) _,
             options(nostack, preserves_flags)
         )
     };
+}
+
+/// Initialise a freshly allocated root table page for a user address space:
+/// clear it, and write its recursive entry, so that once the table is loaded
+/// into TTBR0 the walker can reach the table through itself.  The page is not
+/// mapped anywhere else yet, so this reaches it through the temp mapping at
+/// TMP_PAGE_VA, with interrupts masked so that nothing else on this CPU can
+/// use that address meanwhile.
+pub fn init_user_root_table(pa: PhysAddr) {
+    let va = TMP_PAGE_VA;
+    let table = recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;
+    let tmp_entry = Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true);
+    let vmtrait = VmTraitImpl {};
+    let status = splhi();
+    unsafe {
+        vmtrait.write_entry(&mut (*table).entries[va_index(va, Level::Level3)], tmp_entry);
+        (*(va as *mut PhysPage4K)).clear();
+        vmtrait.write_entry(&mut (*(va as *mut Table)).entries[511], Entry::table(pa));
+        write_volatile(&mut (*table).entries[va_index(va, Level::Level3)], Entry::empty());
+        asm!(
+            "dsb nshst",
+            "tlbi vale1, {page}",
+            "dsb nsh",
+            "isb",
+            page = in(reg) (va >> 12) & 0xfff_ffff_ffff,
+            options(nostack, preserves_flags)
+        );
+    }
+    splx(status);
 }
 
 pub fn invalidate_all_tlb_entries() {

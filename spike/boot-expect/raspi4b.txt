@@ -7,4 +7,5 @@ sched: self-test ok
 sleep: self-test ok
 qlock: self-test ok
 preempt: self-test ok
+addrspace: self-test ok
 echo: ping

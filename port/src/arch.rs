@@ -1,6 +1,6 @@
 //! The machine interface: the functions portable code needs from the
-//! machine, starting with interrupt masking and the scheduler's context
-//! switches.
+//! machine, starting with interrupt masking, the scheduler's context
+//! switches, and the user address spaces.
 //!
 //! Each kernel crate defines the `arch_*` functions with
 //! `#[unsafe(no_mangle)]`, and this module's wrappers are what kernel code
@@ -45,6 +45,20 @@ pub const NO_STACK: usize = usize::MAX;
 #[repr(transparent)]
 pub struct KStackHandle(usize);
 
+/// The value [`arch_aspace_make`] returns when the machine cannot make an
+/// address space.
+pub const NO_AS: usize = usize::MAX;
+
+/// An allocated user address space: the machine's root page table for one
+/// process's user addresses, plus the pages mapped in it.  The machine owns
+/// the pages and tables; the handle carries only the machine's number for the
+/// space, so the process table holds a plain value, with no raw pointer and
+/// no heap box.  A kernel process has none: kernel addresses translate
+/// through the one shared kernel table on every machine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct AddrSpace(usize);
+
 /// The state of interrupts when they were read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntrStatus {
@@ -64,6 +78,17 @@ unsafe extern "Rust" {
     fn arch_kstack_release(stack: usize);
     fn arch_idle();
     fn arch_monotonic_ns() -> u64;
+    fn arch_aspace_make() -> usize;
+    fn arch_aspace_map(
+        aspace: usize,
+        base: usize,
+        len: usize,
+        perms: crate::segment::Perms,
+    ) -> bool;
+    fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
+    fn arch_aspace_free(aspace: usize);
+    fn arch_aspace_switch(aspace: usize);
+    fn arch_aspace_kernel();
 }
 
 #[cfg(test)]
@@ -138,6 +163,38 @@ unsafe fn arch_kstack_release(_stack: usize) {}
 #[cfg(test)]
 unsafe fn arch_idle() {}
 
+#[cfg(test)]
+static TEST_AS_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+
+#[cfg(test)]
+unsafe fn arch_aspace_make() -> usize {
+    TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_map(
+    _aspace: usize,
+    _base: usize,
+    _len: usize,
+    _perms: crate::segment::Perms,
+) -> bool {
+    true
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_copy_in(_aspace: usize, _addr: usize, _src: *const u8, _len: usize) -> bool {
+    true
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_free(_aspace: usize) {}
+
+#[cfg(test)]
+unsafe fn arch_aspace_switch(_aspace: usize) {}
+
+#[cfg(test)]
+unsafe fn arch_aspace_kernel() {}
+
 /// Mask interrupts, returning their previous state.
 pub fn splhi() -> IntrStatus {
     let enabled = unsafe { arch_splhi() };
@@ -206,4 +263,55 @@ pub unsafe fn switch(save: *mut ArchContext, next: *const ArchContext) {
 /// before the next pick, so no wakeup is lost.
 pub fn idle() {
     unsafe { arch_idle() };
+}
+
+/// Make an empty user address space, or `None` when the machine has none
+/// left.
+pub fn aspace_make() -> Option<AddrSpace> {
+    let aspace = unsafe { arch_aspace_make() };
+    if aspace == NO_AS { None } else { Some(AddrSpace(aspace)) }
+}
+
+/// Map zeroed pages for `[base, base + len)` in `aspace` with `perms`, or
+/// `false` when the machine cannot map the range.
+pub fn aspace_map(
+    aspace: AddrSpace,
+    base: usize,
+    len: usize,
+    perms: crate::segment::Perms,
+) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed.
+    unsafe { arch_aspace_map(aspace.0, base, len, perms) }
+}
+
+/// Copy `src` into `aspace` at the user address `addr`, or `false` when the
+/// range is not mapped in `aspace`.
+pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed, and
+    // the slice names the bytes this function may read for the length of the
+    // call.
+    unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
+}
+
+/// Free `aspace` with every page and table it owns.  Nothing may use the
+/// handle afterwards.
+pub fn aspace_free(aspace: AddrSpace) {
+    // SAFETY: the handle came from aspace_make and has not been freed.
+    unsafe { arch_aspace_free(aspace.0) };
+}
+
+/// Switch to `aspace`: user addresses translate through it from here on,
+/// until the next switch.
+pub fn aspace_switch(aspace: AddrSpace) {
+    // SAFETY: the handle came from aspace_make and has not been freed.
+    unsafe { arch_aspace_switch(aspace.0) };
+}
+
+/// Switch the machine to the kernel's address-space state: no user address
+/// space is loaded and user addresses fault.  The scheduler calls this when
+/// it switches to a process that has none.
+pub fn aspace_kernel() {
+    // SAFETY: the machine state is the kernel's own, and the caller masks
+    // interrupts across the switch.
+    unsafe { arch_aspace_kernel() };
 }

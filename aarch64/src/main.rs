@@ -9,6 +9,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod aspace;
 mod console;
 mod devcons;
 mod deviceutil;
@@ -38,7 +39,6 @@ use port::fdt::DeviceTree;
 use port::mem::{PhysAddr, PhysRange};
 use port::println;
 use reg::midr_el1::MidrEl1;
-use vm::RootPageTableType;
 
 use crate::kmem::{
     boottext_physrange, bss_physrange, data_physrange, earlyvm_pages_physrange, load_offset,
@@ -171,11 +171,6 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     print_memory_info();
 
-    unsafe {
-        vm::init_user_page_tables();
-        vm::with_user_pagetable(|table| vm::switch(table, RootPageTableType::User));
-    }
-
     println!("console: ready");
 
     port::proc::kproc("boot", boot_process, 0);
@@ -190,6 +185,7 @@ fn boot_process(_arg: usize) {
     sleep_selftest();
     qlock_selftest();
     preempt_selftest();
+    addrspace_selftest();
     echo_loop(0);
 }
 
@@ -418,6 +414,71 @@ fn selftest_spin(_arg: usize) {
 /// return so the process exits.
 fn selftest_flag(_arg: usize) {
     PREEMPT_FLAG.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The user address the addrspace self-test maps one page at in each of its
+/// two address spaces.
+const ADDRSPACE_VA: usize = 0x1000;
+
+/// The addrspace self-test: a kernel process makes two address spaces, maps a
+/// page at the same user address in each, writes a different value through
+/// each after switching to it, reads both back, frees both, and checks the
+/// page allocator's used bytes returned to where they began, then prints
+/// `addrspace: self-test ok`.  Interrupts stay masked across the switches and
+/// the accesses, as the scheduler keeps them masked across a switch, so nothing
+/// runs under another space's table halfway through.
+fn addrspace_selftest() {
+    let start_used = pagealloc::usage_bytes().0;
+
+    let Some(space_a) = port::arch::aspace_make() else {
+        panic!("addrspace: self-test failed: cannot make the first address space");
+    };
+    let Some(space_b) = port::arch::aspace_make() else {
+        panic!("addrspace: self-test failed: cannot make the second address space");
+    };
+    let perms = port::segment::Perms::of(port::segment::Kind::Data);
+    assert!(
+        port::arch::aspace_map(space_a, ADDRSPACE_VA, port::mem::PAGE_SIZE_4K, perms),
+        "addrspace: self-test failed: cannot map the page in the first space"
+    );
+    assert!(
+        port::arch::aspace_map(space_b, ADDRSPACE_VA, port::mem::PAGE_SIZE_4K, perms),
+        "addrspace: self-test failed: cannot map the page in the second space"
+    );
+
+    let status = port::arch::splhi();
+    // SAFETY: interrupts are masked, so no context switch runs under another
+    // space's table; each aspace_switch loads that space's root table, and
+    // ADDRSPACE_VA is mapped read-write in it, so the volatile accesses below
+    // reach that space's page and nowhere else.
+    let (from_a, from_b) = unsafe {
+        port::arch::aspace_switch(space_a);
+        (ADDRSPACE_VA as *mut u8).write_volatile(b'a');
+        port::arch::aspace_switch(space_b);
+        (ADDRSPACE_VA as *mut u8).write_volatile(b'b');
+
+        port::arch::aspace_switch(space_a);
+        let from_a = (ADDRSPACE_VA as *const u8).read_volatile();
+        port::arch::aspace_switch(space_b);
+        let from_b = (ADDRSPACE_VA as *const u8).read_volatile();
+
+        port::arch::aspace_free(space_a);
+        port::arch::aspace_free(space_b);
+        (from_a, from_b)
+    };
+    port::arch::splx(status);
+
+    assert_eq!(from_a, b'a', "addrspace: self-test failed: first space reads {from_a:#x}, not 'a'");
+    assert_eq!(
+        from_b, b'b',
+        "addrspace: self-test failed: second space reads {from_b:#x}, not 'b'"
+    );
+    assert_eq!(
+        pagealloc::usage_bytes().0,
+        start_used,
+        "addrspace: self-test failed: used bytes did not return to {start_used:#x}"
+    );
+    println!("addrspace: self-test ok");
 }
 
 mod runtime;
