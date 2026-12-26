@@ -3,7 +3,7 @@
 Updated: 2026-12-25
 
 - Milestone: M3 (kernel core). Hardware step H1 is ready for Graham: `hardware/H1.md`.
-- Subtask: M3-T7, processes and the scheduler, with the implementer.
+- Subtask: M3-T8, sleep and wakeup, with the implementer.
 - Done: M0, M1, M2.
 - Waiting on Graham: run `hardware/H1.md` at the Pi 500+ when convenient. Not blocking.
 
