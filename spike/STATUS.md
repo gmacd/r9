@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-25
+Updated: 2026-12-26
 
 - Milestone: M4 (user mode). Hardware step H1 is ready for Graham: `hardware/H1.md`.
 - Subtask: M4-T1, stress the boot check and settle S-3, with the implementer.
