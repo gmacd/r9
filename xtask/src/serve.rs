@@ -1,48 +1,201 @@
-//! Serves a netboot directory to a board.
+//! Serves a netboot directory to a board, and follows the board's console.
 
 use crate::{
     Result,
+    expect::{Matcher, Script, Verdict},
+    terminal::Terminal,
     tftp::{self, Filter, Network, Server},
+    uart,
 };
 use std::{
-    env, fs,
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The arguments of the `netboot` subcommand that concern serving.
-pub fn args() -> [clap::Arg; 2] {
+pub fn args() -> [clap::Arg; 6] {
     [
         clap::arg!(--serve <network> "Serve the directory by TFTP, as this address/prefix length")
             .value_parser(clap::value_parser!(Network)),
         clap::arg!(--client <ipv4> "Serve only this address")
             .value_parser(clap::value_parser!(Ipv4Addr))
             .requires("serve"),
+        clap::arg!(--uart <device> "Print the board's console from this serial device")
+            .value_parser(clap::value_parser!(PathBuf))
+            .requires("serve"),
+        clap::arg!(--"uart-log" <path> "Raw console log (default: target/netboot/uart.log)")
+            .value_parser(clap::value_parser!(PathBuf))
+            .requires("uart"),
+        clap::arg!(--expect <file> "Stop when these lines have appeared on the console")
+            .value_parser(clap::value_parser!(PathBuf))
+            .requires("uart"),
+        clap::arg!(--timeout <seconds> "Time limit for --expect (default: 180)")
+            .value_parser(clap::value_parser!(u32))
+            .requires("expect"),
     ]
 }
 
-/// Serves a directory until interrupted.
+/// A serial device to follow, and where to log its raw output.
+struct Console {
+    device: PathBuf,
+    log: PathBuf,
+}
+
+/// Expected console output, and how long to wait for it.
+struct Check {
+    script: Script,
+    limit: Duration,
+}
+
+/// Serves a directory until interrupted, or until a console check is decided.
 pub struct ServeStep {
     network: Network,
     filter: Filter,
+    console: Option<Console>,
+    check: Option<Check>,
 }
 
 impl ServeStep {
     /// Returns `None` if serving was not asked for.
-    pub fn new(matches: &clap::ArgMatches) -> Result<Option<Self>> {
+    pub fn new(matches: &clap::ArgMatches, workspace: &Path) -> Result<Option<Self>> {
         let Some(&network) = matches.get_one::<Network>("serve") else { return Ok(None) };
         let filter = Filter::new(network, matches.get_one("client").copied())?;
-        Ok(Some(Self { network, filter }))
+        let console = matches.get_one::<PathBuf>("uart").map(|device| Console {
+            device: device.clone(),
+            log: matches
+                .get_one::<PathBuf>("uart-log")
+                .cloned()
+                .unwrap_or_else(|| workspace.join("target/netboot/uart.log")),
+        });
+        if let Some(console) = &console {
+            uart::check(&console.device)?;
+        }
+        let limit = matches.get_one::<u32>("timeout").copied().unwrap_or(180);
+        let check = match matches.get_one::<PathBuf>("expect") {
+            Some(path) => Some(Check {
+                script: Script::load(path)?,
+                limit: Duration::from_secs(limit.into()),
+            }),
+            None => None,
+        };
+        Ok(Some(Self { network, filter, console, check }))
     }
 
     /// Serves `root`, which must have passed [`check_root`].
     pub fn run(self, root: PathBuf) -> Result<()> {
-        let log = Arc::new(|line: &str| println!("tftp: {line}"));
+        let mut console = match &self.console {
+            Some(console) => {
+                let device = uart::open(&console.device)?;
+                if let Some(parent) = console.log.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let log = File::create(&console.log)
+                    .map_err(|e| format!("{}: {e}", console.log.display()))?;
+                Some((device, log))
+            }
+            None => None,
+        };
+
+        let terminal = Arc::new(Terminal::default());
+        let log = {
+            let terminal = terminal.clone();
+            Arc::new(move |line: &str| terminal.line(&format!("tftp: {line}")))
+        };
         let address = self.network.host();
         let server = Server::bind(address, tftp::PORT, self.filter, root, log)?;
-        println!("tftp: serving as {address}, press Ctrl-C to stop");
-        Err(format!("the TFTP server stopped: {}", server.run()).into())
+        terminal.line(&format!("tftp: serving as {address}, press Ctrl-C to stop"));
+
+        let (sender, events) = mpsc::sync_channel(16);
+        if let Some((device, _)) = &console {
+            let (device, sender) = (device.try_clone()?, sender.clone());
+            thread::spawn(move || read_console(device, &sender));
+        }
+        thread::spawn(move || sender.send(Event::ServerStopped(server.run())));
+
+        let mut check = self.check.map(|c| (c.script, Instant::now() + c.limit));
+        loop {
+            let wait = check.as_ref().map(|(_, end)| end.saturating_duration_since(Instant::now()));
+            let event = match wait {
+                Some(Duration::ZERO) => None,
+                Some(wait) => events.recv_timeout(wait).ok(),
+                None => Some(events.recv()?),
+            };
+            match (event, &mut console) {
+                (Some(Event::Console(bytes)), Some((device, log))) => {
+                    log.write_all(&bytes)?;
+                    terminal.console(&bytes);
+                    if let Some((script, _)) = &mut check {
+                        script.matcher.feed(&bytes);
+                        if script.matcher.ready()
+                            && let Some(input) = script.input.take()
+                        {
+                            device.write_all(&input)?;
+                        }
+                        if script.matcher.verdict().is_some() {
+                            return conclude(&terminal, &script.matcher);
+                        }
+                    }
+                }
+                (Some(Event::ConsoleClosed(e)), _) => {
+                    terminal.fresh_line();
+                    return Err(format!("lost the console: {e}").into());
+                }
+                (Some(Event::ServerStopped(e)), _) => {
+                    terminal.fresh_line();
+                    return Err(format!("the TFTP server stopped: {e}").into());
+                }
+                (_, _) => {
+                    if let Some((script, _)) = &mut check {
+                        script.matcher.end_line();
+                        return conclude(&terminal, &script.matcher);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reports the result of a console check.  No verdict means it ran out of time.
+fn conclude(terminal: &Terminal, matcher: &Matcher) -> Result<()> {
+    terminal.fresh_line();
+    let missing = matcher.missing().unwrap_or_default();
+    match matcher.verdict() {
+        Some(Verdict::Pass) => {
+            terminal.line("netboot: ok");
+            Ok(())
+        }
+        Some(Verdict::Panic) => Err(format!("netboot: panic, missing: {missing}").into()),
+        None => Err(format!("netboot: timed out, missing: {missing}").into()),
+    }
+}
+
+/// What the serving loop waits for.
+enum Event {
+    Console(Vec<u8>),
+    ConsoleClosed(io::Error),
+    ServerStopped(io::Error),
+}
+
+/// Passes on console output until the device fails or nobody listens.
+fn read_console(mut device: File, events: &mpsc::SyncSender<Event>) {
+    let mut buffer = [0; 1024];
+    loop {
+        let event = match device.read(&mut buffer) {
+            Ok(0) => Event::ConsoleClosed(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => Event::Console(buffer[..n].to_vec()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => Event::ConsoleClosed(e),
+        };
+        let closed = matches!(event, Event::ConsoleClosed(_));
+        if events.send(event).is_err() || closed {
+            return;
+        }
     }
 }
 
@@ -84,6 +237,26 @@ mod tests {
             &dir.path().join("missing"),
         ] {
             assert!(check_root(bad).is_err(), "{}", bad.display());
+        }
+    }
+
+    #[test]
+    fn arguments_depend_on_each_other() {
+        let parse =
+            |line: &str| crate::netboot_command().try_get_matches_from(line.split(' ')).map(|_| ());
+        assert!(parse("netboot --arch aarch64").is_ok());
+        assert!(parse("netboot --serve 192.168.42.1/24 --client 192.168.42.2").is_ok());
+        assert!(parse("netboot --serve 192.168.42.1/24 --uart u --expect e --timeout 9").is_ok());
+        for bad in [
+            "netboot --serve 192.168.42.1",
+            "netboot --client 192.168.42.2",
+            "netboot --uart u",
+            "netboot --serve 192.168.42.1/24 --uart-log l",
+            "netboot --serve 192.168.42.1/24 --expect e",
+            "netboot --serve 192.168.42.1/24 --uart u --timeout 9",
+            "netboot --serve 192.168.42.1/24 --uart u --expect e --timeout -1",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 }

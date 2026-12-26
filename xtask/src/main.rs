@@ -9,10 +9,13 @@ use std::{
 use target_lexicon::Triple;
 
 mod config;
+mod expect;
 mod serve;
+mod terminal;
 #[cfg(test)]
 mod testdir;
 mod tftp;
+mod uart;
 
 type DynError = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, DynError>;
@@ -696,7 +699,7 @@ impl NetbootStep {
             .get_one::<PathBuf>("dir")
             .cloned()
             .unwrap_or_else(|| workspace().join("target/netboot"));
-        let serve = serve::ServeStep::new(matches)?;
+        let serve = serve::ServeStep::new(matches, &workspace())?;
 
         Ok(Self { arch, profile, dir, serve })
     }
@@ -740,7 +743,7 @@ impl NetbootStep {
         }
         println!("Next steps (details in spike/hardware/H1.md):");
         println!("  1. Serve the TFTP root: run this again with --serve <ipv4>/<prefix-len>.");
-        println!("  2. Open the debug UART at 115200 8n1 and power on the Pi.");
+        println!("  2. Add --uart <device> to see the debug UART, and power on the Pi.");
         Ok(())
     }
 }
