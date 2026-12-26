@@ -186,6 +186,7 @@ fn boot_process(_arg: usize) {
     qlock_selftest();
     preempt_selftest();
     addrspace_selftest();
+    user_selftest();
     echo_loop(0);
 }
 
@@ -462,11 +463,12 @@ fn addrspace_selftest() {
         port::arch::aspace_switch(space_b);
         let from_b = (ADDRSPACE_VA as *const u8).read_volatile();
 
-        port::arch::aspace_free(space_a);
-        port::arch::aspace_free(space_b);
         (from_a, from_b)
     };
     port::arch::splx(status);
+
+    port::arch::aspace_free(space_a);
+    port::arch::aspace_free(space_b);
 
     assert_eq!(from_a, b'a', "addrspace: self-test failed: first space reads {from_a:#x}, not 'a'");
     assert_eq!(
@@ -479,6 +481,119 @@ fn addrspace_selftest() {
         "addrspace: self-test failed: used bytes did not return to {start_used:#x}"
     );
     println!("addrspace: self-test ok");
+}
+
+/// The user address the user self-test places each process's text at.
+const USER_TEXT_VA: usize = 0x1000;
+
+/// The user self-test's spinner: a branch to itself, spinning forever in EL0.
+const USER_CODE_SPIN: &[u8] = &[0x00, 0x00, 0x00, 0x14];
+
+/// The user self-test's syscall: `svc #0`, which ends the process until T4
+/// adds the syscall table.
+const USER_CODE_SVC: &[u8] = &[0x01, 0x00, 0x00, 0xd4];
+
+/// The user self-test's text write: `mov x0, #0x1000` then `str x0, [x0]`,
+/// a store to the process's own text page, which is read-only to it.
+const USER_CODE_WRITE: &[u8] = &[0x00, 0x00, 0x82, 0xd2, 0x00, 0x00, 0x00, 0xf9];
+
+/// The user self-test's FP instruction: `fadd s0, s0, s0`, which EL0's
+/// trapped FP ends the process with: EL0 may not use FP, the kernel is
+/// soft-float, and nothing saves FP state across a switch yet.
+const USER_CODE_FP: &[u8] = &[0x00, 0x28, 0x20, 0x1e];
+
+/// Make one user process of the user self-test: an address space with a text
+/// page at [`USER_TEXT_VA`] holding `code` and the user stack at the top of
+/// the user address space, and the process itself entering at the text with
+/// the stack pointer at the stack's top.  The mappings mask interrupts
+/// themselves; the fill stays masked here, as the scheduler keeps them
+/// masked across a switch, so nothing runs under another space's table
+/// halfway through.
+fn user_selftest_proc(name: &str, code: &[u8]) -> port::proc::Pid {
+    let Some(aspace) = port::arch::aspace_make() else {
+        panic!("user: self-test failed: cannot make the address space for {name}");
+    };
+    let text = port::segment::Segment::new(
+        port::segment::Kind::Text,
+        USER_TEXT_VA,
+        USER_TEXT_VA + port::mem::PAGE_SIZE_4K,
+        port::segment::Perms::of(port::segment::Kind::Text),
+    );
+    let stack = port::segment::Segment::new(
+        port::segment::Kind::Stack,
+        port::segment::USTKTOP - port::segment::USTACK_SIZE,
+        port::segment::USTKTOP,
+        port::segment::Perms::of(port::segment::Kind::Stack),
+    );
+
+    let mapped = port::arch::aspace_map(aspace, text.base, text.size(), text.perms)
+        && port::arch::aspace_map(aspace, stack.base, stack.size(), stack.perms);
+    let status = port::arch::splhi();
+    let filled = port::arch::aspace_fill_text(aspace, text.base, code);
+    port::arch::splx(status);
+    assert!(
+        mapped && filled,
+        "user: self-test failed: cannot map the text page, the stack, or fill the text of {name}"
+    );
+
+    let mut segments = port::segment::Segments::new();
+    assert!(segments.push(text).is_ok(), "user: self-test failed: the text segment of {name}");
+    assert!(segments.push(stack).is_ok(), "user: self-test failed: the stack segment of {name}");
+    port::proc::uproc(name, aspace, segments, text.base, stack.top)
+}
+
+/// The user self-test: a kernel process makes four user processes from
+/// hand-assembled instructions: one spins forever in EL0 and is seen to be
+/// preempted, as this test runs on while it spins, one executes `svc`, one
+/// writes to its own text segment and one executes an FP instruction, which
+/// the trap of FP at EL0 ends, and the test waits for each of the latter
+/// three with [`port::proc::wait`] and checks the reason it dies with, then
+/// kills the spinner through [`port::proc::kill`], which marks it to die at
+/// its next return to EL0, and checks the page allocator's used bytes
+/// returned to where they began.  Then it prints `user: self-test ok`.
+fn user_selftest() {
+    let start_used = pagealloc::usage_bytes().0;
+
+    let spinner = user_selftest_proc("uspinner", USER_CODE_SPIN);
+    let syscaller = user_selftest_proc("usyscall", USER_CODE_SVC);
+    let faultor = user_selftest_proc("ufault", USER_CODE_WRITE);
+    let floater = user_selftest_proc("ufloat", USER_CODE_FP);
+
+    let (pid, sys_reason) = port::proc::wait(syscaller);
+    assert_eq!(pid, syscaller);
+    assert!(
+        sys_reason.as_str() == "sys: bad syscall",
+        "user: self-test failed: the syscall process died with {sys_reason}, not a bad syscall"
+    );
+
+    let (pid, fault_reason) = port::proc::wait(faultor);
+    assert_eq!(pid, faultor);
+    assert!(
+        fault_reason.as_str().starts_with("fault: data abort"),
+        "user: self-test failed: the text-write process died with {fault_reason}, not a data abort"
+    );
+
+    let (pid, fp_reason) = port::proc::wait(floater);
+    assert_eq!(pid, floater);
+    assert!(
+        fp_reason.as_str() == "fault: FloatSimd",
+        "user: self-test failed: the FP process died with {fp_reason}, not a trapped FP"
+    );
+
+    port::proc::kill(spinner);
+    let (pid, kill_reason) = port::proc::wait(spinner);
+    assert_eq!(pid, spinner);
+    assert!(
+        kill_reason.as_str() == "killed",
+        "user: self-test failed: the spinner died with {kill_reason}, not killed"
+    );
+
+    assert_eq!(
+        pagealloc::usage_bytes().0,
+        start_used,
+        "user: self-test failed: used bytes did not return to {start_used:#x}"
+    );
+    println!("user: self-test ok");
 }
 
 mod runtime;

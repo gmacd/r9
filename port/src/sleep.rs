@@ -80,12 +80,29 @@ impl Rendez {
     /// alone.
     pub fn wakeup(&self) {
         with_table(|table| {
-            let pid = self.sleeper.swap(0, Ordering::Relaxed);
-            if pid == 0 {
-                return;
+            let pid = self.take_sleeper();
+            if pid != 0 {
+                wake_process(table, pid);
             }
-            wake_process(table, pid);
         });
+    }
+
+    /// Put `pid` in the sleeper field and return the pid that slept here
+    /// before, or 0 when no process did: a caller that already holds the
+    /// process table lock uses this to sleep on this point, and a pid it
+    /// gets back names a second sleeper the caller must reject.  The
+    /// caller marks the process asleep with [`sleep_process`] in the same
+    /// hold.
+    pub(crate) fn swap_sleeper(&self, pid: Pid) -> Pid {
+        self.sleeper.swap(pid, Ordering::Relaxed)
+    }
+
+    /// Take the sleeper out of this point, returning its pid, or 0 when no
+    /// process sleeps here: a caller that already holds the process table
+    /// lock uses this to wake the sleeper with [`wake_process`] in the same
+    /// hold.
+    pub(crate) fn take_sleeper(&self) -> Pid {
+        self.sleeper.swap(0, Ordering::Relaxed)
     }
 
     /// Whether a process sleeps here.  The answer is only as fresh as the
@@ -207,16 +224,21 @@ pub fn timer_tick() {
     });
 }
 
-/// Mark the running process asleep, asserting it is running.
-fn sleep_process(table: &mut proc::Table, pid: Pid) {
+/// Mark the running process asleep, asserting it is running.  The sleep
+/// points of this module and the wait rendez in a process slot
+/// ([`Rendez`](crate::proc::Proc)) use it in the one hold of the table
+/// lock that puts a process to sleep.
+pub(crate) fn sleep_process(table: &mut proc::Table, pid: Pid) {
     let idx = table.slot_of(pid).expect("sleep: sleeper has no slot");
     debug_assert!(table.procs[idx].state == State::Running);
     table.procs[idx].state = State::Sleeping;
 }
 
 /// Make the sleeping process `pid` ready and queue it, unless it is no
-/// longer asleep.
-fn wake_process(table: &mut proc::Table, pid: Pid) {
+/// longer asleep.  The sleep points of this module and the wait rendez in
+/// a process slot use it in the one hold of the table lock that wakes a
+/// sleeper.
+pub(crate) fn wake_process(table: &mut proc::Table, pid: Pid) {
     let Some(idx) = table.slot_of(pid) else {
         return;
     };

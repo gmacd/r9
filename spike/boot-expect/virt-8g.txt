@@ -8,4 +8,5 @@ sleep: self-test ok
 qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
+user: self-test ok
 echo: ping

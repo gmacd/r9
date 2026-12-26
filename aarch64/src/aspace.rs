@@ -12,10 +12,13 @@
 //! and a freshly allocated page is mapped nowhere else.  Every function here
 //! that touches a space loads its table into TTBR0 first, which also
 //! re-enables the TTBR0 walks; after freeing, the walks are disabled again
-//! so no freed table stays loaded.  Interrupts must be masked across every
-//! call that loads TTBR0 — the scheduler masks them across the switch, and
-//! the boot self-test masks them around the same steps — so that nothing
-//! preempts a call halfway and resumes it under another space's table.
+//! so no freed table stays loaded.  [`arch_aspace_map`], [`arch_aspace_copy_in`]
+//! and [`arch_aspace_free`] mask interrupts themselves for as long as they
+//! hold a user root loaded for walking, and restore the state they found, so
+//! no caller is preempted partway through and resumed under another space's
+//! table.  The other functions that load TTBR0 — [`arch_aspace_switch`] and
+//! [`arch_aspace_fill_text`] — still take their masking from the caller, as
+//! the scheduler masks them across the switch.
 //!
 //! The module also keeps track of which user root table is loaded in TTBR0,
 //! or that none is: switching to the kernel's address-space state flushes
@@ -140,24 +143,31 @@ pub unsafe extern "Rust" fn arch_aspace_map(
         return false;
     }
 
+    let status = port::arch::splhi();
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     let entry = user_entry(perms);
     let mut va = base;
-    while va < end {
+    let mut mapped = true;
+    while mapped && va < end {
         let page_pa = match pagealloc::allocate_physpage() {
             Ok(pa) => pa,
-            Err(_) => return false,
+            Err(_) => {
+                mapped = false;
+                break;
+            }
         };
         vmtrait.clear_unmapped_page(page_pa);
         if !map_user_leaf(va, entry.with_phys_addr(page_pa).with_page_or_table(true), &vmtrait) {
             pagealloc::free_physpage(page_pa).ok();
-            return false;
+            mapped = false;
+            break;
         }
         va += PAGE_SIZE_4K;
     }
-    true
+    port::arch::splx(status);
+    mapped
 }
 
 /// Walk the user table loaded in TTBR0 to the level-3 entry for `va`,
@@ -219,27 +229,77 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
         return false;
     }
 
+    let status = port::arch::splhi();
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);
     let mut offset = 0;
-    while offset < len {
+    let mut copied = true;
+    while copied && offset < len {
         let page_va = addr + offset;
         let Some(leaf) = user_leaf_entry(page_va) else {
-            return false;
+            copied = false;
+            break;
         };
         if !matches!(leaf.access_permission(), vm::AccessPermission::AllRw) {
-            return false;
+            copied = false;
+            break;
         }
         let within = PAGE_SIZE_4K - (page_va & (PAGE_SIZE_4K - 1));
         let chunk = within.min(len - offset);
         // SAFETY: the leaf found above maps `page_va` read-write in the space
-        // loaded in TTBR0, and interrupts are masked across the call, so the
-        // mapping cannot change while these bytes are written.
+        // loaded in TTBR0, and this call masks interrupts across the copy, so
+        // the mapping cannot change while these bytes are written.
         unsafe {
             core::ptr::copy_nonoverlapping(src.add(offset), page_va as *mut u8, chunk);
         }
         offset += chunk;
     }
+    port::arch::splx(status);
+    copied
+}
+
+/// Write `len` bytes from the kernel's `src` at the user address `addr` in
+/// the space, for filling a text segment with the instructions a user
+/// process will run: a text page is read-only at every privilege level, so
+/// the bytes go in through a temporary writable mapping at TMP_PAGE_VA
+/// rather than the space's own, and the page's translation is left
+/// untouched.  Returns `false` when the handle names no space, when `addr`
+/// is not mapped in the space as a page, or when the bytes do not fit in
+/// the page from `addr` on.  The space's table is loaded into TTBR0 for the
+/// walk and stays loaded, as [`arch_aspace_copy_in`] leaves it.  Interrupts
+/// must be masked across the call, as the scheduler and the boot self-test
+/// mask them.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_fill_text(
+    aspace: usize,
+    addr: usize,
+    src: *const u8,
+    len: usize,
+) -> bool {
+    let Some(idx) = slot_of(aspace) else {
+        return false;
+    };
+    let Some(root_pa) = AS_ROOTS.with(|roots| roots[idx]) else {
+        return false;
+    };
+
+    vm::load_user_root(root_pa);
+    record_loaded_root(root_pa);
+    let Some(leaf) = user_leaf_entry(addr) else {
+        return false;
+    };
+    let offset = addr & (PAGE_SIZE_4K - 1);
+    if len > PAGE_SIZE_4K - offset {
+        return false;
+    }
+
+    vm::with_tmp_page(leaf.phys_addr(), |page| {
+        // SAFETY: the temporary mapping maps the page read-write for the
+        // length of the call, and the bytes fit in the page from `addr`'s
+        // offset on, so they name memory this function may write.
+        unsafe { core::ptr::copy_nonoverlapping(src, page.add(offset), len) };
+    });
+
     true
 }
 
@@ -268,44 +328,49 @@ fn user_leaf_entry(va: usize) -> Option<vm::Entry> {
 /// Free the space with every page and table it owns: walk the user half,
 /// returning each leaf page and each intermediate table page — clearing and
 /// invalidating each entry as it goes — then the root table itself, then
-/// disable the TTBR0 walks so the freed table is not left loaded, and record
-/// that no user root is loaded.  Interrupts must be masked across the call,
-/// as the scheduler does.
+/// disable the TTBR0 walks so the freed table is not left loaded, flush the
+/// TLB so no translation of the freed pages survives — the walk left the
+/// recursive addresses it used and the pages it freed cached in the TLB, and
+/// those translations point at tables now freed — and record that no user
+/// root is loaded.  Panics when `aspace` names no space, as
+/// [`arch_aspace_switch`] does, rather than free nothing in silence.
+/// Interrupts are masked across the walk and the flush, so no caller is
+/// preempted partway through.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_free(aspace: usize) {
-    let Some(idx) = slot_of(aspace) else {
-        return;
-    };
-    let Some(root_pa) = AS_ROOTS.with(|roots| {
-        let root = roots[idx];
-        roots[idx] = None;
-        root
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| {
+        AS_ROOTS.with(|roots| {
+            let root = roots[idx];
+            roots[idx] = None;
+            root
+        })
     }) else {
-        return;
+        panic!("aspace: free of unknown address space {aspace}");
     };
 
+    let status = port::arch::splhi();
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     free_user_subtree(0, vm::Level::Level0, &vmtrait);
     pagealloc::free_physpage(root_pa).ok();
     vm::disable_ttbr0_walks();
+    vm::invalidate_all_tlb_entries();
     LOADED_USER_ROOT.store(NO_USER_ROOT, Ordering::Relaxed);
+    port::arch::splx(status);
 }
 
 /// Switch to `aspace`: load its root table into TTBR0, let TTBR0 be walked
 /// again, and flush the TLB, so user addresses translate through it from here
 /// on.  The flush invalidates the whole address space, a superset of the
 /// non-global entries the Arm ARM names for a table switch, and it follows the
-/// TTBR0 write in the order the Arm ARM requires.  Interrupts must be masked
-/// across the call, as the scheduler does.
+/// TTBR0 write in the order the Arm ARM requires.  Panics when `aspace` names
+/// no space, rather than leave the previous one loaded.  Interrupts must be
+/// masked across the call, as the scheduler does.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_switch(aspace: usize) {
-    let Some(idx) = slot_of(aspace) else {
-        return;
-    };
-    let Some(root_pa) = AS_ROOTS.with(|roots| roots[idx]) else {
-        return;
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
+        panic!("aspace: switch to unknown address space {aspace}");
     };
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);

@@ -98,6 +98,18 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     panic!("x86_64: address spaces are not implemented");
 }
 
+/// Write `len` bytes from the kernel's `src` into the text of the address
+/// space at the user address `addr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_fill_text(
+    _aspace: usize,
+    _addr: usize,
+    _src: *const u8,
+    _len: usize,
+) -> bool {
+    panic!("x86_64: address spaces are not implemented");
+}
+
 /// Free the address space and the pages mapped in it.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_free(_aspace: usize) {
@@ -115,4 +127,11 @@ pub unsafe extern "Rust" fn arch_aspace_switch(_aspace: usize) {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_kernel() {
     panic!("x86_64: address spaces are not implemented");
+}
+
+/// Enter the user mode at the user address `entry` with the user stack
+/// pointer `sp`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {
+    panic!("x86_64: user mode is not implemented");
 }

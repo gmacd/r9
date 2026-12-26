@@ -42,6 +42,14 @@ mod entry {
     /// `trap_entry` in x1.  An entry whose stack has overflowed switches SP
     /// to the emergency stack and calls `stack_overflow`.
     ///
+    /// On entry from EL0 the exception is taken on SP_EL1, not on the user
+    /// stack: the CPU switches the running stack pointer to SP_EL1 whatever
+    /// SP_EL0 held, and SP_EL1 is the kernel stack the context switch left
+    /// for the process — a slot of the kernel stack region, whose upper 16
+    /// KiB every address has bit 14 in.  The user stack pointer is saved in
+    /// the frame's `sp_el0` and restored on the way out, and the test below
+    /// reads bit 14 of the kernel stack SP as it does for any entry.
+    ///
     /// The test reads bit 14 of SP without a spare register: with S the new
     /// SP and X the old x0, `add sp, sp, x0` leaves SP + X in SP, then
     /// `sub x0, sp, x0` leaves S in x0 for `tbz` to test, and `sub x0, sp,
@@ -105,6 +113,10 @@ mod entry {
         add x0, sp, #{frame_size}
         stp x30, x0, [sp, #{x30}]
 
+        mrs x2, sp_el0
+        mrs x3, tpidr_el0
+        stp x2, x3, [sp, #{sp_el0}]
+
         mrs x2, elr_el1
         mrs x3, spsr_el1
         stp x2, x3, [sp, #{elr_el1}]
@@ -119,6 +131,10 @@ mod entry {
         ldp x2, x3, [sp, #{elr_el1}]
         msr elr_el1, x2
         msr spsr_el1, x3
+
+        ldp x2, x3, [sp, #{sp_el0}]
+        msr sp_el0, x2
+        msr tpidr_el0, x3
 
         ldp x0, x1, [sp, #{x0}]
         ldp x2, x3, [sp, #{x2}]
@@ -157,6 +173,7 @@ mod entry {
             x26 = const offset_of!(TrapFrame, x26),
             x28 = const offset_of!(TrapFrame, x28),
             x30 = const offset_of!(TrapFrame, x30),
+            sp_el0 = const offset_of!(TrapFrame, sp_el0),
             elr_el1 = const offset_of!(TrapFrame, elr_el1),
             esr_el1 = const offset_of!(TrapFrame, esr_el1),
             trap_unsafe = sym trap_unsafe,
@@ -246,9 +263,11 @@ pub struct TrapFrame {
     x26: u64,
     x27: u64,
     x28: u64,
-    x29: u64,      // Frame pointer
-    x30: u64,      // Link register
-    sp: u64,       // SP_EL1 when the exception was taken
+    x29: u64, // Frame pointer
+    x30: u64, // Link register
+    sp: u64,  // SP_EL1 when the exception was taken
+    sp_el0: u64,
+    tpidr_el0: u64,
     elr_el1: u64,  // Written back on return
     spsr_el1: u64, // Written back on return
     esr_el1: EsrEl1,
@@ -307,6 +326,8 @@ impl fmt::Debug for TrapFrame {
             .field("x29", &format_args!("{:#018x}", self.x29))
             .field("x30", &format_args!("{:#018x}", self.x30))
             .field("sp", &format_args!("{:#018x}", self.sp))
+            .field("sp_el0", &format_args!("{:#018x}", self.sp_el0))
+            .field("tpidr_el0", &format_args!("{:#018x}", self.tpidr_el0))
             .field("elr_el1", &format_args!("{:#018x}", self.elr_el1))
             .field("spsr_el1", &format_args!("{:#018x}", self.spsr_el1))
             .field("esr_el1", &format_args!("{:#?}", self.esr_el1));
@@ -328,15 +349,97 @@ const VECTOR_EL1_IRQ: usize = 5;
 /// Index in the vector table of an IRQ from EL0.
 const VECTOR_EL0_IRQ: usize = 9;
 
+/// The source index of a vector taken from EL0: vectors 8 to 11.
+const VECTOR_SOURCE_EL0: usize = 2;
+
+/// The exception class number of an `svc` taken from AArch64.  The
+/// [`ExceptionClass`] enum has no variant for it, so
+/// [`EsrEl1::exception_class_enum`] reports it as the error number 21.
+const EC_SVC: u8 = 21;
+
+/// The fault status code of an instruction or data abort: the low six bits
+/// of the ISS.
+const ABORT_STATUS: u32 = 0x3f;
+
+/// A fixed buffer that [`core::fmt`] writes into, truncating at the end of
+/// the buffer, so a short string can be formatted without allocating.
+struct ReasonWriter<'a> {
+    bytes: &'a mut [u8],
+    len: usize,
+}
+
+impl core::fmt::Write for ReasonWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// The short reason the running user process died from the exception in
+/// `frame`: an abort names the faulting address, the instruction that took
+/// it and the fault status code, an `svc` names the syscall path that is not
+/// there until T4, and any other exception from user mode gets a short form
+/// of what it was.  The reason is copied into a
+/// [`DeathReason`](port::proc::DeathReason)'s fixed buffer.
+fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
+    use core::fmt::Write as _;
+    let mut buf = [0u8; port::proc::DEATH_REASON_LEN];
+    let (far, pc) = (frame.far_el1, frame.elr_el1);
+    let status = frame.esr_el1.iss() & ABORT_STATUS;
+    let len = {
+        let mut writer = ReasonWriter { bytes: &mut buf, len: 0 };
+        match frame.esr_el1.exception_class_enum() {
+            Ok(ExceptionClass::DataAbortLowerEl) => {
+                let _ =
+                    write!(writer, "fault: data abort at {far:#x} pc {pc:#x} status {status:#x}");
+            }
+            Ok(ExceptionClass::InstructionAbortLowerEl) => {
+                let _ = write!(
+                    writer,
+                    "fault: instruction abort at {far:#x} pc {pc:#x} status {status:#x}"
+                );
+            }
+            Err(EC_SVC) => {
+                let _ = write!(writer, "sys: bad syscall");
+            }
+            Ok(class) => {
+                let _ = write!(writer, "fault: {class:?}");
+            }
+            Err(number) => {
+                let _ = write!(writer, "fault: exception class {number:#x}");
+            }
+        }
+        writer.len
+    };
+    port::proc::DeathReason::from_bytes(&buf[..len])
+}
+
+/// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
+/// GIC handler, and a synchronous exception from EL0 ends the process with
+/// a short reason.  An FIQ or SError taken from EL0 is a kernel fault,
+/// taken as it is from EL1: an SError is asynchronous and need not belong
+/// to the process that was running, and the kernel never enables FIQ, so
+/// both stop the kernel on the fatal path below, as they do from EL1.
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
     let vector = vector as usize;
+    let from_el0 = vector / 4 == VECTOR_SOURCE_EL0;
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
         gic::irq();
+        if from_el0 && port::proc::dying() {
+            port::proc::user_died(port::proc::DeathReason::from_bytes(b"killed"));
+        }
         port::proc::preempt_check();
         return;
+    }
+
+    if from_el0 && vector % 4 == 0 {
+        port::proc::user_died(user_death_reason(frame));
     }
 
     if !claim_fatal_path() {
@@ -412,6 +515,68 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
     tpidr.wrapping_sub(port::mach::base()) / core::mem::size_of::<port::mach::Mach>()
 }
 
+/// Drop into user mode at `entry` with stack pointer `sp`: SP_EL0,
+/// TPIDR_EL0, ELR_EL1 and SPSR_EL1 are set, the general registers are
+/// zeroed, and `eret` lands in user mode with interrupts unmasked.
+/// Interrupts are masked first and stay masked until the `eret`: taking one
+/// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
+/// kernel address the interrupt returned to.  This never returns: the
+/// process's next run enters here again, and the first return to user mode
+/// leaves the kernel for good.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user(entry: usize, sp: usize) {
+    // SAFETY: the machine operations are register writes and `eret` to the
+    // caller's target.  `entry` and `sp` are consumed into ELR_EL1 and
+    // SP_EL0 before the general registers are zeroed, so clearing them is
+    // safe, no interrupt can overwrite ELR_EL1 or SPSR_EL1 before the `eret`
+    // uses them, and SPSR_EL1's EL0t mode leaves interrupts unmasked.
+    unsafe {
+        asm!(
+            "msr DAIFSet, #2",
+            "msr sp_el0, {sp}",
+            "msr elr_el1, {entry}",
+            "mov x0, xzr",
+            "mov x1, xzr",
+            "mov x2, xzr",
+            "mov x3, xzr",
+            "mov x4, xzr",
+            "mov x5, xzr",
+            "mov x6, xzr",
+            "mov x7, xzr",
+            "mov x8, xzr",
+            "mov x9, xzr",
+            "mov x10, xzr",
+            "mov x11, xzr",
+            "mov x12, xzr",
+            "mov x13, xzr",
+            "mov x14, xzr",
+            "mov x15, xzr",
+            "mov x16, xzr",
+            "mov x17, xzr",
+            "mov x18, xzr",
+            "mov x19, xzr",
+            "mov x20, xzr",
+            "mov x21, xzr",
+            "mov x22, xzr",
+            "mov x23, xzr",
+            "mov x24, xzr",
+            "mov x25, xzr",
+            "mov x26, xzr",
+            "mov x27, xzr",
+            "mov x28, xzr",
+            "mov x29, xzr",
+            "mov x30, xzr",
+            "msr tpidr_el0, xzr",
+            "msr spsr_el1, xzr",
+            "eret",
+            sp = in(reg) sp,
+            entry = in(reg) entry,
+            options(noreturn),
+        );
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_MASKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -440,3 +605,7 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
 pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
     0
 }
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {}

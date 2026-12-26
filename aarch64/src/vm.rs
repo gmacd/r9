@@ -775,6 +775,37 @@ pub fn init_user_root_table(pa: PhysAddr) {
     splx(status);
 }
 
+/// Map the page at `pa` at TMP_PAGE_VA read-write for long enough to run
+/// `f` on the mapped page, then unmap it again, for writing to a page that
+/// is read-only at every privilege level and so has no writable mapping of
+/// its own.  Interrupts are masked so that nothing else on this CPU can use
+/// TMP_PAGE_VA meanwhile.
+pub fn with_tmp_page<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
+    let va = TMP_PAGE_VA;
+    let table = recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;
+    let entry = Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true);
+    let vmtrait = VmTraitImpl {};
+
+    let status = splhi();
+    let result = unsafe {
+        let tmp_entry = &mut (*table).entries[va_index(va, Level::Level3)];
+        vmtrait.write_entry(tmp_entry, entry);
+        let result = f(va as *mut u8);
+        write_volatile(tmp_entry, Entry::empty());
+        asm!(
+            "dsb nshst",
+            "tlbi vale1, {page}",
+            "dsb nsh",
+            "isb",
+            page = in(reg) (va >> 12) & 0xfff_ffff_ffff,
+            options(nostack, preserves_flags)
+        );
+        result
+    };
+    splx(status);
+    result
+}
+
 pub fn invalidate_all_tlb_entries() {
     unsafe {
         asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags))

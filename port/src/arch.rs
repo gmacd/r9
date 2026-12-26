@@ -86,9 +86,11 @@ unsafe extern "Rust" {
         perms: crate::segment::Perms,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
+    fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
+    fn arch_enter_user(entry: usize, sp: usize);
 }
 
 #[cfg(test)]
@@ -187,6 +189,16 @@ unsafe fn arch_aspace_copy_in(_aspace: usize, _addr: usize, _src: *const u8, _le
 }
 
 #[cfg(test)]
+unsafe fn arch_aspace_fill_text(
+    _aspace: usize,
+    _addr: usize,
+    _src: *const u8,
+    _len: usize,
+) -> bool {
+    true
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_free(_aspace: usize) {}
 
 #[cfg(test)]
@@ -194,6 +206,9 @@ unsafe fn arch_aspace_switch(_aspace: usize) {}
 
 #[cfg(test)]
 unsafe fn arch_aspace_kernel() {}
+
+#[cfg(test)]
+unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
 
 /// Mask interrupts, returning their previous state.
 pub fn splhi() -> IntrStatus {
@@ -293,6 +308,17 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
+/// Fill the text of `aspace` at the user address `addr` with `src`: the
+/// instructions a user process will run, written into a text page that is
+/// read-only at every privilege level, or `false` when `addr` is not mapped
+/// in `aspace` as a page or the bytes do not fit in the page from `addr` on.
+pub fn aspace_fill_text(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed, and
+    // the slice names the bytes this function may read for the length of the
+    // call.
+    unsafe { arch_aspace_fill_text(aspace.0, addr, src.as_ptr(), src.len()) }
+}
+
 /// Free `aspace` with every page and table it owns.  Nothing may use the
 /// handle afterwards.
 pub fn aspace_free(aspace: AddrSpace) {
@@ -314,4 +340,18 @@ pub fn aspace_kernel() {
     // SAFETY: the machine state is the kernel's own, and the caller masks
     // interrupts across the switch.
     unsafe { arch_aspace_kernel() };
+}
+
+/// Enter the user mode at the user address `entry`, with the user stack
+/// pointer `sp`: interrupts are enabled there and every general register is
+/// cleared.  This never returns to the caller: the machine runs user code
+/// until an exception takes it back to the kernel, which returns through the
+/// trap frame.
+///
+/// # Safety
+/// The process's user address space must be the one loaded, and `entry` and
+/// `sp` must name addresses mapped in it.
+pub unsafe fn enter_user(entry: usize, sp: usize) {
+    // SAFETY: as the function's safety comment says.
+    unsafe { arch_enter_user(entry, sp) };
 }
