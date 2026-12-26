@@ -7,8 +7,9 @@ use port::fdt::{DeviceTree, Node};
 /// The Pi's mini UART.
 const MINI_UART: &str = "brcm,bcm2835-aux-uart";
 
-/// The Arm PL011 UART, as QEMU's `virt` machine provides it.
-const PL011: &str = "arm,pl011";
+/// The Arm PL011 UART: as QEMU's `virt` machine and the Pi's SoC provide it,
+/// and as the Pi 5's RP1 chip does.
+const PL011: [&str; 2] = ["arm,pl011", "arm,pl011-axi"];
 
 /// Which of the two UARTs the console runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,29 +18,36 @@ pub enum Kind {
     Pl011,
 }
 
-/// The console's UART, in the order the device tree states it: the
+/// The console's UART, in the order the device tree states it: the first
+/// `console=` boot argument that names one of the two UARTs we drive, else the
 /// `stdout-path` node if it names one of the two UARTs we drive and is
 /// enabled, else the mini UART if the tree has an enabled one, else the
 /// first enabled PL011.  Returns the kind and the node the driver is built
-/// from.  `None` when the tree has none of them enabled, and the console
-/// stays silent.
+/// from.  `None` when the tree has none of them, and the console stays silent.
+///
+/// The node a boot argument names is used whatever its `status`: firmware can
+/// set up a UART without enabling its node.
 pub fn choose(dt: &DeviceTree) -> Option<(Kind, Node)> {
-    if let Some(node) = dt.stdout_node().filter(|node| dt.node_is_enabled(node)) {
-        if is_compatible(dt, node, MINI_UART) {
-            return Some((Kind::MiniUart, node));
-        }
-        if is_compatible(dt, node, PL011) {
-            return Some((Kind::Pl011, node));
-        }
-    }
-    if let Some(node) = dt.find_compatible(MINI_UART).find(|node| dt.node_is_enabled(node)) {
-        return Some((Kind::MiniUart, node));
-    }
-    dt.find_compatible(PL011).find(|node| dt.node_is_enabled(node)).map(|node| (Kind::Pl011, node))
+    let with_kind = |node| Some((kind(dt, &node)?, node));
+    let first_enabled = |wanted| {
+        dt.nodes()
+            .find(|node| kind(dt, node) == Some(wanted) && dt.node_is_enabled(node))
+            .map(|node| (wanted, node))
+    };
+
+    dt.boot_args("console")
+        .find_map(|name| dt.path_or_alias_node(name).and_then(with_kind))
+        .or_else(|| dt.stdout_node().filter(|node| dt.node_is_enabled(node)).and_then(with_kind))
+        .or_else(|| first_enabled(Kind::MiniUart))
+        .or_else(|| first_enabled(Kind::Pl011))
 }
 
-fn is_compatible(dt: &DeviceTree, node: Node, compatible: &str) -> bool {
-    dt.find_compatible(compatible).any(|n| n == node)
+/// Which of the two UARTs the node is, or `None` if it is neither.
+fn kind(dt: &DeviceTree, node: &Node) -> Option<Kind> {
+    if dt.node_is_compatible(node, MINI_UART) {
+        return Some(Kind::MiniUart);
+    }
+    PL011.iter().any(|compatible| dt.node_is_compatible(node, compatible)).then_some(Kind::Pl011)
 }
 
 #[cfg(test)]
@@ -96,5 +104,48 @@ mod tests {
         assert_eq!(kind, Kind::Pl011);
         assert_eq!(dt.node_name(&node).unwrap(), "serial@7d001000");
         assert_eq!(dt.node_reg(node, 0).unwrap().start.addr(), 0x10_7d00_1000);
+    }
+
+    /// The stock Pi 500 tree with `bootargs` replaced, in the space the
+    /// original takes.
+    fn pi_500_with_bootargs(bootargs: &str) -> Vec<u8> {
+        let stock = DeviceTree::new(PI500_DTB).unwrap().bootargs().unwrap().to_string();
+        let start = PI500_DTB.windows(stock.len()).position(|w| w == stock.as_bytes()).unwrap();
+        let mut dtb = PI500_DTB.to_vec();
+        let padded = format!("{bootargs:<width$}", width = stock.len());
+        dtb[start..start + stock.len()].copy_from_slice(padded.as_bytes());
+        dtb
+    }
+
+    fn chosen_address(dtb: &[u8]) -> u64 {
+        let dt = DeviceTree::new(dtb).unwrap();
+        let (kind, node) = choose(&dt).unwrap();
+        assert_eq!(kind, Kind::Pl011);
+        dt.node_reg(node, 0).unwrap().start.addr()
+    }
+
+    /// The header UART's node is disabled, and is used because the argument
+    /// names it.
+    #[test]
+    fn a_console_argument_chooses_the_header_uart() {
+        for bootargs in [
+            "console=serial0",
+            "console=serial0,115200 console=tty1 root=PARTUUID=1-2 quiet",
+            "console=tty1 console=ttyAMA0,115200 console=uart0 console=serial10",
+            "console=/axi/pcie@1000120000/rp1/serial@30000,115200",
+        ] {
+            let dtb = pi_500_with_bootargs(bootargs);
+            assert_eq!(chosen_address(&dtb), 0x1f_0003_0000, "{bootargs}");
+        }
+    }
+
+    /// A name that is no node, or a node that is not a UART we drive, leaves
+    /// the choice to `stdout-path`.
+    #[test]
+    fn a_console_argument_that_names_no_uart_is_ignored() {
+        for bootargs in ["", "console=", "console=tty1", "console=ethernet0 console=/", "serial0"] {
+            let dtb = pi_500_with_bootargs(bootargs);
+            assert_eq!(chosen_address(&dtb), 0x10_7d00_1000, "{bootargs}");
+        }
     }
 }

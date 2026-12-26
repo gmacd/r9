@@ -141,17 +141,40 @@ pub fn init(dt: &DeviceTree) {
     }
 }
 
-/// Take the console UART's receive interrupt for the console's input, once the
-/// GIC is set up.  Without a UART, or its interrupt, there's no input.
+/// Start the console's input, once the GIC is set up: from the console UART's
+/// receive interrupt if it is a GIC interrupt, else by polling.  Without a UART
+/// there's no input.
 pub fn start(dt: &DeviceTree) {
     let Some(uart) = CONSOLE.get() else {
         return;
     };
-    let Ok(intid) = uart.find_intid(dt) else {
+    match uart.find_intid(dt) {
+        Ok(intid) => {
+            crate::gic::enable(intid, rx_interrupt);
+            uart.enable_receive_interrupt();
+        }
+        Err(msg) => {
+            println!("console: polling for input: {msg}");
+            port::proc::kproc("conspoll", poll_input, 0);
+        }
+    }
+}
+
+/// How long the polling process asks to sleep.  It is shorter than a tick, and
+/// a timed sleep ends on a tick, so the process runs once a tick.
+const POLL_MS: u64 = 1;
+
+/// The kernel process that polls a console UART whose interrupt can't be
+/// taken.  At 115200 baud a tick is longer than a PL011's receive FIFO takes to
+/// fill, so typing is safe but pasted text can lose bytes.
+fn poll_input(_arg: usize) {
+    let Some(uart) = CONSOLE.get() else {
         return;
     };
-    crate::gic::enable(intid, rx_interrupt);
-    uart.enable_receive_interrupt();
+    loop {
+        uart.drain_input();
+        port::sleep::sleep_ms(POLL_MS);
+    }
 }
 
 /// The console UART's receive interrupt: every waiting byte goes to the

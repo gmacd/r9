@@ -83,10 +83,8 @@ pub(crate) fn putb(kind: EarlyUart, base: usize, b: u8) {
 }
 
 /// Choose the early console from the device tree at `dtb_pa` and initialise it.
-/// The choice is the one the full console makes, [`console::choose`]: the
-/// `stdout-path` node if it names one of the two UARTs we drive, else the
-/// mini UART if the tree has one, else the first PL011.  With none of them
-/// the console stays silent.
+/// The choice is the one the full console makes, [`console::choose`].  With no
+/// UART to choose the console stays silent.
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart(dtb_pa: u64) {
     let dt = match unsafe { DeviceTree::from_usize(dtb_pa as usize) } {

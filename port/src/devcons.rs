@@ -1,9 +1,10 @@
 //! The console: output goes to the UART [`Console::set_uart`] registers,
 //! under the console lock; input is a ring buffer that drivers fill from
-//! their interrupt handlers with [`input`], and readers take the oldest
-//! byte with [`getb`], which sleeps on a [`Rendez`] until one arrives, or
-//! with [`try_getb`], which does not.  The receive interrupt wakes the
-//! sleeper after it puts the bytes in, so a reader never misses a byte.
+//! their interrupt handlers, or from a process that polls, with [`input`],
+//! and readers take the oldest byte with [`getb`], which sleeps on a
+//! [`Rendez`] until one arrives, or with [`try_getb`], which does not.
+//! [`input`] wakes the sleeper after it puts the byte in, so a reader never
+//! misses a byte.
 
 use crate::mcslock::IrqLock;
 use crate::sleep::Rendez;
