@@ -1,8 +1,6 @@
 use core::arch::naked_asm;
-use core::cell::SyncUnsafeCell;
 use core::fmt;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 // Process state, saved/restored on call to swtch
 #[repr(C)]
@@ -106,57 +104,4 @@ pub(crate) unsafe extern "C" fn swtch(save: *mut Label, next: *const Label) {
         x29 = const offset_of!(Label, x29),
         sp = const offset_of!(Label, sp),
     );
-}
-
-/// The self-test stack runs with interrupts on, so it lives in a 32 KiB
-/// slot aligned to 32 KiB, like a kernel stack: the lower 16 KiB is never
-/// used, and the upper 16 KiB is the stack, so bit 14 of any address in it
-/// is 1 and the exception entry test in trap.rs passes on it.
-const SELFTEST_STACK_SIZE: usize = 32 * 1024;
-
-#[repr(C, align(32768))]
-struct SelfTestStack([u8; SELFTEST_STACK_SIZE]);
-
-static SELFTEST_STACK: SyncUnsafeCell<SelfTestStack> =
-    SyncUnsafeCell::new(SelfTestStack([0; SELFTEST_STACK_SIZE]));
-static SELFTEST_BOOT: SyncUnsafeCell<Label> = SyncUnsafeCell::new(Label::empty());
-static SELFTEST_THREAD: SyncUnsafeCell<Label> = SyncUnsafeCell::new(Label::empty());
-static SELFTEST_STEP: AtomicUsize = AtomicUsize::new(0);
-
-fn selftest_step(expected: usize) {
-    let step = SELFTEST_STEP.fetch_add(1, Ordering::Relaxed);
-    assert!(step == expected, "swtch self-test: expected step {expected}, was at {step}");
-}
-
-/// Switch to a second stack and back, twice.
-pub(crate) fn selftest() {
-    let stack_top = SELFTEST_STACK.get().wrapping_add(1).addr() as u64;
-
-    unsafe {
-        SELFTEST_THREAD.get().write(Label::new(stack_top, selftest_thread));
-
-        selftest_step(0);
-        swtch(SELFTEST_BOOT.get(), SELFTEST_THREAD.get());
-        selftest_step(2);
-        swtch(SELFTEST_BOOT.get(), SELFTEST_THREAD.get());
-        selftest_step(4);
-    }
-}
-
-extern "C" fn selftest_thread() -> ! {
-    let local = 0u8;
-    let local_addr = (&raw const local).addr();
-    let stack = SELFTEST_STACK.get().addr();
-    assert!(
-        (stack..stack + SELFTEST_STACK_SIZE).contains(&local_addr),
-        "swtch self-test: not on the new stack"
-    );
-
-    unsafe {
-        selftest_step(1);
-        swtch(SELFTEST_THREAD.get(), SELFTEST_BOOT.get());
-        selftest_step(3);
-        swtch(SELFTEST_THREAD.get(), SELFTEST_BOOT.get());
-    }
-    panic!("swtch self-test: resumed a finished thread");
 }

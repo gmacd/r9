@@ -1,23 +1,52 @@
 //! Per-CPU state: one [`Mach`] per CPU, in a static array reached through
 //! [`mach`].
 
-use crate::arch::cpu_id;
+use core::cell::SyncUnsafeCell;
+use core::sync::atomic::AtomicUsize;
+
+use crate::arch::{ArchContext, cpu_id};
 
 /// The greatest number of CPUs the kernel tracks.
 pub const MAX_CPUS: usize = 4;
 
+/// The value of [`Mach::current`] when no process runs on this CPU.
+pub const NO_PROCESS: usize = 0;
+
 /// One CPU's state.  The CPU number is fixed when the array is built, so it
-/// is a plain field.  Fields that change later will be atomics: they are
-/// sound without `unsafe`, and correct whether or not interrupts are masked
-/// around an access.
+/// is a plain field.  The fields that change later are an atomic and the
+/// scheduler's context cell: the atomic is sound without `unsafe` and
+/// correct whether or not interrupts are masked around an access, and the
+/// cell is touched by this CPU's scheduler and by the process-side switch
+/// that lands on it, with interrupts masked across every context switch
+/// that stores into or loads from it, so no other CPU or interrupt handler
+/// can see a half-written context.
 pub struct Mach {
     /// This CPU's number, in `0..MAX_CPUS`.
     pub cpu: usize,
+
+    /// The scheduler's saved context: where the scheduler loop of this CPU
+    /// resumes when a process switches back to it.
+    pub sched_ctx: SyncUnsafeCell<ArchContext>,
+
+    /// The process running on this CPU, a pid, or [`NO_PROCESS`].  The
+    /// scheduler sets it before switching to a process, and a process
+    /// clears it when it switches to the scheduler;
+    /// [`crate::proc::up`] reads it.
+    pub current: AtomicUsize,
+}
+
+impl Mach {
+    const fn new(cpu: usize) -> Mach {
+        Mach {
+            cpu,
+            sched_ctx: SyncUnsafeCell::new(ArchContext::empty()),
+            current: AtomicUsize::new(NO_PROCESS),
+        }
+    }
 }
 
 /// One [`Mach`] per CPU, each holding its own number.
-static MACHES: [Mach; MAX_CPUS] =
-    [Mach { cpu: 0 }, Mach { cpu: 1 }, Mach { cpu: 2 }, Mach { cpu: 3 }];
+static MACHES: [Mach; MAX_CPUS] = [Mach::new(0), Mach::new(1), Mach::new(2), Mach::new(3)];
 
 /// This CPU's [`Mach`], found through the machine interface's CPU number.
 pub fn mach() -> &'static Mach {

@@ -2,6 +2,7 @@
 #![allow(clippy::too_long_first_doc_paragraph)]
 #![cfg_attr(not(any(test)), no_std)]
 #![feature(step_trait)]
+#![feature(sync_unsafe_cell)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
@@ -18,5 +19,6 @@ pub mod mcslock;
 pub mod mem;
 pub mod once;
 pub mod pagealloc;
+pub mod proc;
 
 pub type Result<T> = core::result::Result<T, &'static str>;

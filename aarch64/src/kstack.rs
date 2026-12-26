@@ -100,8 +100,7 @@ impl KStack {
 
     /// Unmap the stack's pages and free them, and return the slot to the free
     /// list.  Nothing may run on the stack once `free` is called.
-    #[allow(dead_code)]
-    pub fn free(self) {
+    pub fn free(&mut self) {
         vm::with_kernel_pagetable(|table| {
             table
                 .unmap_range(

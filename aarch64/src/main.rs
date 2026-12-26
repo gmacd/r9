@@ -22,6 +22,7 @@ mod param;
 mod pre_mmu;
 mod reg;
 mod registers;
+mod sched;
 mod swtch;
 mod timer;
 mod trap;
@@ -175,10 +176,26 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         vm::with_user_pagetable(|table| vm::switch(table, RootPageTableType::User));
     }
 
-    swtch::selftest();
-
     println!("console: ready");
 
+    port::proc::kproc("boot", boot_process, 0);
+
+    port::proc::scheduler()
+}
+
+/// The first kernel process: run the scheduler self-test, then the echo
+/// loop.  [`boot_main`] creates it and becomes the scheduler.
+fn boot_process(_arg: usize) {
+    scheduler_selftest();
+    echo_loop(0);
+}
+
+/// The longest line the console echoes, not counting its terminator.
+const MAX_LINE: usize = 80;
+
+/// Echo console lines back, idling with `wfi` when there is no input.  T8
+/// replaces the idle with sleep.
+fn echo_loop(_arg: usize) {
     let mut line = [0u8; MAX_LINE];
     let mut len = 0;
     loop {
@@ -195,18 +212,60 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
                 len += 1;
             }
             Some(_) => {}
-            None => wfi(),
+            None => port::arch::idle(),
         }
     }
 }
 
-/// The longest line the console echoes, not counting its terminator.
-const MAX_LINE: usize = 80;
+/// The scheduler self-test's shared state: the buffer the two letter
+/// processes fill.
+struct Selftest {
+    buf: [u8; SELFTEST_LEN],
+    len: usize,
+}
 
-/// Wait for an interrupt.  The timer ticks wake the loop regularly, and a
-/// typed byte wakes it at once.
-fn wfi() {
-    unsafe { core::arch::asm!("wfi", options(nomem, preserves_flags)) };
+/// The buffer the two letter processes fill: each appends its letter three
+/// times, so the result is six bytes.
+const SELFTEST_LEN: usize = 6;
+
+static SELFTEST: port::mcslock::IrqLock<Selftest> =
+    port::mcslock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
+
+/// The scheduler self-test: two letter processes each append their letter
+/// three times, yielding between, then exit; the caller waits by yielding
+/// until both are dead and prints `sched: self-test ok` if the buffer is
+/// `ababab`, else panics.
+fn scheduler_selftest() {
+    let pid_a = port::proc::kproc("a", selftest_letter, b'a' as usize);
+    let pid_b = port::proc::kproc("b", selftest_letter, b'b' as usize);
+    while !port::proc::is_dead(pid_a) || !port::proc::is_dead(pid_b) {
+        port::proc::yield_now();
+    }
+
+    let ok = SELFTEST.with(|selftest| selftest.buf[..selftest.len] == *b"ababab");
+    if !ok {
+        let mut filled = [0u8; SELFTEST_LEN];
+        let filled_len = SELFTEST.with(|selftest| {
+            let len = selftest.len.min(SELFTEST_LEN);
+            filled[..len].copy_from_slice(&selftest.buf[..len]);
+            len
+        });
+        let filled = core::str::from_utf8(&filled[..filled_len]).unwrap_or("<invalid utf-8>");
+        panic!("sched: self-test failed: buffer is {filled:?}, not \"ababab\"");
+    }
+    println!("sched: self-test ok");
+}
+
+/// Append `arg` as a byte to the shared buffer three times, yielding between
+/// appends, then return so the process exits.
+fn selftest_letter(arg: usize) {
+    for _ in 0..3 {
+        SELFTEST.with(|selftest| {
+            selftest.buf[selftest.len] = arg as u8;
+            selftest.len += 1;
+        });
+        port::proc::yield_now();
+    }
 }
 
 mod runtime;

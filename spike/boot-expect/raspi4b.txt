@@ -3,4 +3,5 @@ gic: self-test ok
 timer: self-test ok
 r9 from the Internet
 console: ready
+sched: self-test ok
 echo: ping
