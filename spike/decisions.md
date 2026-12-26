@@ -27,3 +27,10 @@ processes. Saving FP state is filed as S-4, for M9 at the latest.
 An SError is asynchronous and need not belong to the process that was
 running, and the kernel never enables FIQ. Both stop the kernel, as they
 do from EL1.
+
+## 13. System calls take strings as pointer and length
+
+A string argument is a pointer and a byte length, not a null-terminated
+string. Rust strings carry their length and no terminator, so this needs
+no copy in the user library and no scan in the kernel. Plan 9's calls are
+the model for what exists, not for the C calling convention.
