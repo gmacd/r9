@@ -11,3 +11,5 @@ This folder contains test files for the devicetree code in the fdt module.  Each
   taken from the board
 - test5.dtb: A small tree whose memory node, stdout UART and GIC carry a
   status, for the code that skips disabled nodes.  Written for these tests
+- test6.dtb: A small tree with a PCI root complex, a bridge behind it, a
+  /chosen bootargs, and two interrupt controllers.  Written for these tests

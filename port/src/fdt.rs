@@ -186,9 +186,26 @@ impl<'a> DeviceTree<'a> {
         self.structs().get(start..end).and_then(bytes_fn)
     }
 
-    /// Return the reg values as u64 whether the size is 1 or 2 cells.
-    /// Doesn't support > 2 cells.
+    /// Read a bus address of `num_cells` cells.  Three cells are a PCI
+    /// address: a cell of flags, whose bits 25:24 are the address space, then
+    /// a two-cell address.
+    fn consume_address(&self, value_i: usize, num_cells: usize) -> Option<(BusSpace, u64)> {
+        if num_cells < PCI_ADDRESS_CELLS {
+            return Some((BusSpace(0), self.consume_cells(value_i, num_cells)?));
+        }
+        let flags = self.structs().get(value_i..).and_then(bytes_to_u32)?;
+        let addr = self.consume_cells(value_i + 4, 2)?;
+        Some((BusSpace((flags >> 24) & 3), addr))
+    }
+
+    /// Return the reg values as u64, for addresses of up to 3 cells and
+    /// lengths of up to 2.  The flags cell of a 3-cell address is dropped.
     pub fn property_reg_iter(&self, node: Node) -> impl Iterator<Item = RegBlock> + '_ {
+        self.bus_reg_iter(node).map(|(_, reg)| reg)
+    }
+
+    /// The reg values, each with the space of the parent bus it is in.
+    fn bus_reg_iter(&self, node: Node) -> impl Iterator<Item = (BusSpace, RegBlock)> + '_ {
         // Get the address-cells and size-cells from the parent
         let parent = self.parent(&node);
         let (address_cells, size_cells) = self.node_address_size_cells(parent);
@@ -201,7 +218,7 @@ impl<'a> DeviceTree<'a> {
 
         core::iter::from_fn(move || {
             // size_cells may be 0 for reg (implies no len)
-            if address_cells == 0 || address_cells > 2 || size_cells > 2 {
+            if address_cells == 0 || address_cells > PCI_ADDRESS_CELLS || size_cells > 2 {
                 return None;
             }
 
@@ -214,19 +231,24 @@ impl<'a> DeviceTree<'a> {
                 return None;
             }
 
-            let addr = self.consume_cells(value_i, address_cells)?;
+            let (space, addr) = self.consume_address(value_i, address_cells)?;
             value_i += address_size;
 
             let len = if size_cells > 0 { self.consume_cells(value_i, size_cells) } else { None };
             value_i += len_size;
 
-            Some(RegBlock { addr, len })
+            Some((space, RegBlock { addr, len }))
         })
     }
 
-    /// Return the ranges values as u64 whether the size is 1 or 2 cells.
-    /// Doesn't support > 2 cells.
+    /// Return the ranges values as u64, for addresses of up to 3 cells and
+    /// lengths of up to 2.  The flags cell of a 3-cell address is dropped.
     pub fn property_range_iter(&self, node: Node) -> impl Iterator<Item = Range> + '_ {
+        self.bus_range_iter(node).map(|bus_range| bus_range.range)
+    }
+
+    /// The ranges values, each with the spaces it maps between.
+    fn bus_range_iter(&self, node: Node) -> impl Iterator<Item = BusRange> + '_ {
         // Get the address-cells and size-cells from the parent
         let parent = self.parent(&node);
         let (parent_address_cells, _) = self.node_address_size_cells(parent);
@@ -246,16 +268,19 @@ impl<'a> DeviceTree<'a> {
             if is_identity {
                 if !identity_returned {
                     identity_returned = true;
-                    return Some(Range::Identity);
+                    return Some(BusRange { spaces: None, range: Range::Identity });
                 }
                 return None;
             }
 
             // size_cells must not be 0 for ranges
-            if address_cells == 0 || size_cells == 0 || address_cells > 2 || size_cells > 2 {
+            if address_cells == 0 || address_cells > PCI_ADDRESS_CELLS {
                 return None;
             }
-            if parent_address_cells == 0 || parent_address_cells > 2 {
+            if size_cells == 0 || size_cells > 2 {
+                return None;
+            }
+            if parent_address_cells == 0 || parent_address_cells > PCI_ADDRESS_CELLS {
                 return None;
             }
 
@@ -269,16 +294,20 @@ impl<'a> DeviceTree<'a> {
                 return None;
             }
 
-            let child_bus_addr = self.consume_cells(value_i, address_cells)?;
+            let (child_space, child_bus_addr) = self.consume_address(value_i, address_cells)?;
             value_i += address_size;
 
-            let parent_bus_addr = self.consume_cells(value_i, parent_address_cells)?;
+            let (parent_space, parent_bus_addr) =
+                self.consume_address(value_i, parent_address_cells)?;
             value_i += parent_address_size;
 
             let len = self.consume_cells(value_i, size_cells)?;
             value_i += len_size;
 
-            Some(Range::Translated(RangeMapping { child_bus_addr, parent_bus_addr, len }))
+            Some(BusRange {
+                spaces: Some((child_space, parent_space)),
+                range: Range::Translated(RangeMapping { child_bus_addr, parent_bus_addr, len }),
+            })
         })
     }
 
@@ -287,12 +316,12 @@ impl<'a> DeviceTree<'a> {
         &self,
         node: Node,
     ) -> impl Iterator<Item = TranslatedReg> + '_ {
-        let mut reg_iter = self.property_reg_iter(node);
+        let mut reg_iter = self.bus_reg_iter(node);
         let mut curr_reg = reg_iter.next();
 
         // Work on each reg element in turn
         core::iter::from_fn(move || {
-            if let Some(reg) = curr_reg {
+            if let Some((mut space, reg)) = curr_reg {
                 curr_reg = reg_iter.next();
 
                 // Walk from child to parents, translating by ranges at each step
@@ -306,8 +335,11 @@ impl<'a> DeviceTree<'a> {
 
                         // Find a range containing the regblock
                         let mut translated = false;
-                        for range in self.property_range_iter(parent) {
-                            if let Some(new_reg) = range.translate(translated_reg) {
+                        for bus_range in self.bus_range_iter(parent) {
+                            if let Some((new_space, new_reg)) =
+                                bus_range.translate(space, translated_reg)
+                            {
+                                space = new_space;
                                 translated_reg = new_reg;
                                 translated = true;
                                 break;
@@ -386,12 +418,38 @@ impl<'a> DeviceTree<'a> {
         // Iterate over all nodes.  For each node, iterate over all properties until we find a 'compatible'
         // property.  The 'compatible' property contains a list of null terminated strings.  If we find a matching
         // string, then return the node, otherwise return None.
-        self.nodes().filter(|n| {
-            if let Some(comp_prop) = self.property(n, "compatible") {
-                return self.property_value_contains(&comp_prop, comp);
-            }
-            false
+        self.nodes().filter(|n| self.node_is_compatible(n, comp))
+    }
+
+    /// Whether the node's `compatible` property lists the string `comp`.
+    pub fn node_is_compatible(&self, node: &Node, comp: &str) -> bool {
+        self.property(node, "compatible")
+            .is_some_and(|prop| self.property_value_contains(&prop, comp))
+    }
+
+    /// Return the node whose `phandle` property is `phandle`.
+    pub fn node_by_phandle(&self, phandle: u32) -> Option<Node> {
+        self.nodes().find(|n| {
+            self.property(n, "phandle").and_then(|p| self.property_value_as_u32(&p))
+                == Some(phandle)
         })
+    }
+
+    /// Return the interrupt controller the node's `interrupts` belong to:
+    /// the one the nearest `interrupt-parent` names, from the node upwards,
+    /// or the nearest ancestor that takes interrupts itself if that comes
+    /// first.
+    pub fn interrupt_controller(&self, node: &Node) -> Option<Node> {
+        let mut node = *node;
+        loop {
+            if let Some(prop) = self.property(&node, "interrupt-parent") {
+                return self.node_by_phandle(self.property_value_as_u32(&prop)?);
+            }
+            node = self.parent(&node)?;
+            if self.property(&node, "#interrupt-cells").is_some() {
+                return Some(node);
+            }
+        }
     }
 
     /// Return the physical range of the `reg` property entry at `index` of the
@@ -463,11 +521,34 @@ impl<'a> DeviceTree<'a> {
         Some(path.split_once(':').map_or(path, |(path, _options)| path))
     }
 
-    /// Return the node `/chosen`'s `stdout-path` names: a path if it starts
-    /// with '/', otherwise an alias resolved through `/aliases`.
+    /// Return the node `/chosen`'s `stdout-path` names.
     pub fn stdout_node(&self) -> Option<Node> {
-        let path = self.stdout_path()?;
-        if path.starts_with('/') { self.find_by_path(path) } else { self.alias_node(path) }
+        self.path_or_alias_node(self.stdout_path()?)
+    }
+
+    /// Return the node `name` names: a path if it starts with '/', otherwise
+    /// an alias resolved through `/aliases`.
+    pub fn path_or_alias_node(&self, name: &str) -> Option<Node> {
+        if name.starts_with('/') { self.find_by_path(name) } else { self.alias_node(name) }
+    }
+
+    /// Return the `/chosen` node's `bootargs`, the kernel's command line.
+    pub fn bootargs(&self) -> Option<&str> {
+        let chosen = self.find_by_path("/chosen")?;
+        let prop = self.property(&chosen, "bootargs")?;
+        let bytes = self.property_value_bytes(&prop)?;
+        CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()
+    }
+
+    /// Return the value of each `key=value` argument in `bootargs`, in order,
+    /// with any `,options` suffix, such as `,115200`, dropped.
+    pub fn boot_args<'b>(&'b self, key: &'b str) -> impl Iterator<Item = &'b str> + 'b {
+        self.bootargs()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .filter_map(|arg| arg.split_once('='))
+            .filter(move |(name, _)| *name == key)
+            .map(|(_, value)| value.split_once(',').map_or(value, |(value, _options)| value))
     }
 
     /// Return iterator of nodes matching the device_type string 'device_type'
@@ -850,5 +931,32 @@ impl Range {
                 None
             }
         }
+    }
+}
+
+/// The number of address cells on a PCI bus.
+const PCI_ADDRESS_CELLS: usize = 3;
+
+/// The address space of a bus address: configuration, I/O, 32-bit memory or
+/// 64-bit memory on a PCI bus, and always 0 on any other.  The same address
+/// in two spaces is two different places.
+#[derive(Debug, PartialEq, Copy, Clone)]
+struct BusSpace(u32);
+
+/// A range, with its child and parent spaces unless it is the identity.
+struct BusRange {
+    spaces: Option<(BusSpace, BusSpace)>,
+    range: Range,
+}
+
+impl BusRange {
+    /// Attempt to translate `reg`, an address in `space`.  If it can't be
+    /// mapped, return None.
+    fn translate(&self, space: BusSpace, reg: RegBlock) -> Option<(BusSpace, RegBlock)> {
+        let (child_space, parent_space) = self.spaces.unwrap_or((space, space));
+        if space != child_space {
+            return None;
+        }
+        Some((parent_space, self.range.translate(reg)?))
     }
 }

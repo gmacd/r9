@@ -6,6 +6,7 @@ static TEST2_DTB: &[u8] = include_bytes!("../lib/test/fdt/test2.dtb");
 static TEST3_DTB: &[u8] = include_bytes!("../lib/test/fdt/test3.dtb");
 static TEST4_DTB: &[u8] = include_bytes!("../lib/test/fdt/test4.dtb");
 static TEST5_DTB: &[u8] = include_bytes!("../lib/test/fdt/test5.dtb");
+static TEST6_DTB: &[u8] = include_bytes!("../lib/test/fdt/test6.dtb");
 static PI500_DTB: &[u8] = include_bytes!("../../aarch64/lib/bcm2712-rpi-500.dtb");
 
 #[test]
@@ -363,4 +364,95 @@ fn node_is_enabled() {
 
     let memory = dt.find_by_path("/memory@1000").unwrap();
     assert!(dt.node_is_enabled(&memory));
+}
+
+/// RP1's UART is behind a PCI root complex, whose bus has three address
+/// cells.  The debug UART is not.
+#[test]
+fn get_node_reg_behind_the_pi_500_root_complex() {
+    let dt = DeviceTree::new(PI500_DTB).unwrap();
+
+    let serial0 = dt.alias_node("serial0").unwrap();
+    assert_eq!(serial0, dt.find_by_path("/axi/pcie@1000120000/rp1/serial@30000").unwrap());
+    assert_eq!(
+        dt.node_reg(serial0, 0).unwrap(),
+        PhysRange::with_end(0x1f_0003_0000, 0x1f_0003_0100)
+    );
+
+    let debug = dt.stdout_node().unwrap();
+    assert_eq!(dt.node_reg(debug, 0).unwrap(), PhysRange::with_end(0x10_7d00_1000, 0x10_7d00_1200));
+}
+
+/// A PCI address is translated by the range of its own address space, though
+/// ranges of other spaces hold the same address.  Configuration space has no
+/// range.
+#[test]
+fn pci_ranges_translate_only_their_own_space() {
+    let dt = DeviceTree::new(TEST6_DTB).unwrap();
+
+    let uart = dt.find_compatible("arm,pl011-axi").next().unwrap();
+    assert_eq!(dt.node_reg(uart, 0).unwrap(), PhysRange::with_end(0x12_0003_0000, 0x12_0003_0100));
+
+    let device = dt.find_compatible("r9,test-pci-regs").next().unwrap();
+    assert_eq!(
+        dt.property_translated_reg_iter(device).collect::<Vec<TranslatedReg>>(),
+        vec![
+            TranslatedReg::Unreachable,
+            TranslatedReg::Translated(RegBlock { addr: 0x11_0000_0100, len: Some(0x10) }),
+            TranslatedReg::Translated(RegBlock { addr: 0x12_0000_0200, len: Some(0x20) }),
+            TranslatedReg::Translated(RegBlock { addr: 0x13_0000_0300, len: Some(0x30) }),
+        ]
+    );
+}
+
+#[test]
+fn boot_args_are_found_by_key() {
+    let values = |dtb, key| {
+        let dt = DeviceTree::new(dtb).unwrap();
+        dt.boot_args(key).map(str::to_string).collect::<Vec<String>>()
+    };
+
+    assert_eq!(values(TEST6_DTB, "console"), ["tty1", "/bus@0/gic@0", "uart"]);
+    assert_eq!(values(TEST6_DTB, "consoleblank"), ["0"]);
+    assert_eq!(values(TEST6_DTB, "root"), ["PARTUUID=1-2"]);
+    assert!(values(TEST6_DTB, "cons").is_empty());
+    assert!(values(TEST6_DTB, "quiet").is_empty());
+
+    assert_eq!(values(PI500_DTB, "reboot"), ["w"]);
+    assert!(values(PI500_DTB, "console").is_empty());
+}
+
+/// The test3 tree has no `/chosen`, and test2's has no `bootargs`.
+#[test]
+fn boot_args_without_any_are_empty() {
+    let dt = DeviceTree::new(TEST3_DTB).unwrap();
+    assert_eq!(dt.find_by_path("/chosen"), None);
+    assert_eq!(dt.boot_args("console").next(), None);
+
+    let dt = DeviceTree::new(TEST2_DTB).unwrap();
+    assert!(dt.find_by_path("/chosen").is_some());
+    assert_eq!(dt.boot_args("console").next(), None);
+}
+
+/// A controller is found through the root's `interrupt-parent`, through a
+/// parent that is a controller, and through a node's own.
+#[test]
+fn interrupt_controller() {
+    let dt = DeviceTree::new(TEST6_DTB).unwrap();
+    let gic = dt.node_by_phandle(1).unwrap();
+    assert_eq!(gic, dt.find_compatible("arm,gic-400").next().unwrap());
+    assert_eq!(dt.node_by_phandle(0x1234), None);
+
+    let timer = dt.find_by_path("/bus@0/timer@4000").unwrap();
+    assert_eq!(dt.interrupt_controller(&timer), Some(gic));
+
+    let uart = dt.path_or_alias_node("uart").unwrap();
+    assert_eq!(dt.interrupt_controller(&uart), dt.find_by_path("/pcie@1000000000"));
+
+    let dt = DeviceTree::new(PI500_DTB).unwrap();
+    let serial0 = dt.alias_node("serial0").unwrap();
+    assert_eq!(dt.interrupt_controller(&serial0), dt.find_by_path("/axi/pcie@1000120000/rp1"));
+
+    let dt = DeviceTree::new(TEST5_DTB).unwrap();
+    assert_eq!(dt.interrupt_controller(&dt.stdout_node().unwrap()), None);
 }

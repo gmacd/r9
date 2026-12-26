@@ -1,0 +1,67 @@
+/dts-v1/;
+
+/ {
+	compatible = "test,pci";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	chosen {
+		bootargs = "quiet consoleblank=0 console=tty1 earlyconsole=x console=/bus@0/gic@0 console=uart,115200n8 root=PARTUUID=1-2 console";
+	};
+
+	aliases {
+		uart = "/pcie@1000000000/bridge/serial@30000";
+	};
+
+	bus@0 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gic: gic@0 {
+			compatible = "arm,gic-400";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x0 0x1000 0x0 0x1000>, <0x0 0x2000 0x0 0x2000>;
+			phandle = <1>;
+		};
+
+		timer@4000 {
+			reg = <0x0 0x4000 0x0 0x1000>;
+			interrupts = <1 11 4>;
+		};
+	};
+
+	pcie@1000000000 {
+		device_type = "pci";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		/* I/O, 32-bit memory and 64-bit memory, all at the same PCI address. */
+		ranges = <0x01000000 0x0 0x0 0x11 0x0 0x0 0x10000>,
+			 <0x02000000 0x0 0x0 0x12 0x0 0x0 0x40000000>,
+			 <0x43000000 0x0 0x0 0x13 0x0 0x0 0x40000000>;
+
+		bridge {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges = <0xc0 0x40000000 0x02000000 0x0 0x0 0x0 0x400000>;
+
+			serial@30000 {
+				compatible = "arm,pl011-axi";
+				reg = <0xc0 0x40030000 0x0 0x100>;
+				interrupts = <2>;
+			};
+		};
+
+		device@1,0 {
+			compatible = "r9,test-pci-regs";
+			reg = <0x00000800 0x0 0x0 0x0 0x0>,
+			      <0x01000000 0x0 0x100 0x0 0x10>,
+			      <0x02000000 0x0 0x200 0x0 0x20>,
+			      <0x43000000 0x0 0x300 0x0 0x30>;
+		};
+	};
+};
