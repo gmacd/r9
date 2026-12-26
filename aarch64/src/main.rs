@@ -486,12 +486,32 @@ fn addrspace_selftest() {
 /// The user address the user self-test places each process's text at.
 const USER_TEXT_VA: usize = 0x1000;
 
+/// The user address the user self-test places the exits message's data
+/// segment at, right above the text page.
+const USER_DATA_VA: usize = 0x2000;
+
+/// The message the user self-test's `exits` process carries in its data
+/// segment: the parent collects exactly these bytes.
+const EXIT_MSG: &[u8] = b"exits: hello from user";
+
 /// The user self-test's spinner: a branch to itself, spinning forever in EL0.
 const USER_CODE_SPIN: &[u8] = &[0x00, 0x00, 0x00, 0x14];
 
-/// The user self-test's syscall: `svc #0`, which ends the process until T4
-/// adds the syscall table.
-const USER_CODE_SVC: &[u8] = &[0x01, 0x00, 0x00, 0xd4];
+/// The user self-test's `exits` with a message: `mov x0, #0x2fe9` then
+/// `svc #0`.  The registers enter cleared, so x8 holds the `exits` number
+/// and x0 the message's address in the data segment, where the message
+/// with its null ends at the segment's last byte.
+const USER_CODE_EXIT_OK: &[u8] = &[0x20, 0xfd, 0x85, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+
+/// The user self-test's `exits` with a bad pointer: `mov x0, #0x9000` then
+/// `svc #0`.  The address sits above the process's segments, so the
+/// dispatch ends the process with `sys: bad address`.
+const USER_CODE_EXIT_BAD: &[u8] = &[0x00, 0x00, 0x92, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+
+/// The user self-test's unknown syscall number: `mov x8, #999` then
+/// `svc #0`, which names no call and ends the process with `sys: bad
+/// syscall`.
+const USER_CODE_BADSYS: &[u8] = &[0xe8, 0x7c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 
 /// The user self-test's text write: `mov x0, #0x1000` then `str x0, [x0]`,
 /// a store to the process's own text page, which is read-only to it.
@@ -503,13 +523,14 @@ const USER_CODE_WRITE: &[u8] = &[0x00, 0x00, 0x82, 0xd2, 0x00, 0x00, 0x00, 0xf9]
 const USER_CODE_FP: &[u8] = &[0x00, 0x28, 0x20, 0x1e];
 
 /// Make one user process of the user self-test: an address space with a text
-/// page at [`USER_TEXT_VA`] holding `code` and the user stack at the top of
-/// the user address space, and the process itself entering at the text with
-/// the stack pointer at the stack's top.  The mappings mask interrupts
-/// themselves; the fill stays masked here, as the scheduler keeps them
+/// page at [`USER_TEXT_VA`] holding `code`, a data page at [`USER_DATA_VA`]
+/// holding `data` at the page's end when it is given, and the user stack at
+/// the top of the user address space, and the process itself entering at
+/// the text with the stack pointer at the stack's top.  The mappings mask interrupts
+/// themselves; the text fill stays masked here, as the scheduler keeps them
 /// masked across a switch, so nothing runs under another space's table
 /// halfway through.
-fn user_selftest_proc(name: &str, code: &[u8]) -> port::proc::Pid {
+fn user_selftest_proc(name: &str, code: &[u8], data: Option<&[u8]>) -> port::proc::Pid {
     let Some(aspace) = port::arch::aspace_make() else {
         panic!("user: self-test failed: cannot make the address space for {name}");
     };
@@ -519,6 +540,14 @@ fn user_selftest_proc(name: &str, code: &[u8]) -> port::proc::Pid {
         USER_TEXT_VA + port::mem::PAGE_SIZE_4K,
         port::segment::Perms::of(port::segment::Kind::Text),
     );
+    let data_seg = data.map(|_| {
+        port::segment::Segment::new(
+            port::segment::Kind::Data,
+            USER_DATA_VA,
+            USER_DATA_VA + port::mem::PAGE_SIZE_4K,
+            port::segment::Perms::of(port::segment::Kind::Data),
+        )
+    });
     let stack = port::segment::Segment::new(
         port::segment::Kind::Stack,
         port::segment::USTKTOP - port::segment::USTACK_SIZE,
@@ -526,54 +555,87 @@ fn user_selftest_proc(name: &str, code: &[u8]) -> port::proc::Pid {
         port::segment::Perms::of(port::segment::Kind::Stack),
     );
 
-    let mapped = port::arch::aspace_map(aspace, text.base, text.size(), text.perms)
+    let mut mapped = port::arch::aspace_map(aspace, text.base, text.size(), text.perms)
         && port::arch::aspace_map(aspace, stack.base, stack.size(), stack.perms);
+    if let Some(seg) = data_seg {
+        mapped &= port::arch::aspace_map(aspace, seg.base, seg.size(), seg.perms);
+    }
     let status = port::arch::splhi();
-    let filled = port::arch::aspace_fill_text(aspace, text.base, code);
+    let mut filled = port::arch::aspace_fill_text(aspace, text.base, code);
     port::arch::splx(status);
+    if let (Some(seg), Some(bytes)) = (data_seg, data) {
+        filled &= port::arch::aspace_copy_in(aspace, seg.top - bytes.len(), bytes);
+    }
     assert!(
         mapped && filled,
-        "user: self-test failed: cannot map the text page, the stack, or fill the text of {name}"
+        "user: self-test failed: cannot map the pages or fill the text or the data of {name}"
     );
 
     let mut segments = port::segment::Segments::new();
     assert!(segments.push(text).is_ok(), "user: self-test failed: the text segment of {name}");
+    if let Some(seg) = data_seg {
+        assert!(segments.push(seg).is_ok(), "user: self-test failed: the data segment of {name}");
+    }
     assert!(segments.push(stack).is_ok(), "user: self-test failed: the stack segment of {name}");
     port::proc::uproc(name, aspace, segments, text.base, stack.top)
 }
 
-/// The user self-test: a kernel process makes four user processes from
+/// The user self-test: a kernel process makes six user processes from
 /// hand-assembled instructions: one spins forever in EL0 and is seen to be
-/// preempted, as this test runs on while it spins, one executes `svc`, one
-/// writes to its own text segment and one executes an FP instruction, which
-/// the trap of FP at EL0 ends, and the test waits for each of the latter
-/// three with [`port::proc::wait`] and checks the reason it dies with, then
-/// kills the spinner through [`port::proc::kill`], which marks it to die at
-/// its next return to EL0, and checks the page allocator's used bytes
-/// returned to where they began.  Then it prints `user: self-test ok`.
+/// preempted, as this test runs on while it spins, one calls `exits` with a
+/// message in its data segment that ends at the segment's last byte and the
+/// test checks the parent collects exactly that message, one calls `exits`
+/// with a pointer outside its segments and dies with `sys: bad address`, one
+/// uses an unknown syscall
+/// number and dies with `sys: bad syscall`, one writes to its own text
+/// segment, and one executes an FP instruction, which the trap of FP at EL0
+/// ends.  The test waits for each of the latter five with
+/// [`port::proc::wait`] and checks the reason it dies with, then kills the
+/// spinner through [`port::proc::kill`], which marks it to die at its next
+/// return to EL0, and checks the page allocator's used bytes returned to
+/// where they began.  Then it prints `user: self-test ok`.
 fn user_selftest() {
     let start_used = pagealloc::usage_bytes().0;
 
-    let spinner = user_selftest_proc("uspinner", USER_CODE_SPIN);
-    let syscaller = user_selftest_proc("usyscall", USER_CODE_SVC);
-    let faultor = user_selftest_proc("ufault", USER_CODE_WRITE);
-    let floater = user_selftest_proc("ufloat", USER_CODE_FP);
+    let spinner = user_selftest_proc("uspinner", USER_CODE_SPIN, None);
+    let mut exit_data = [0u8; EXIT_MSG.len() + 1];
+    exit_data[..EXIT_MSG.len()].copy_from_slice(EXIT_MSG);
+    let exiter = user_selftest_proc("uexit", USER_CODE_EXIT_OK, Some(&exit_data));
+    let badexiter = user_selftest_proc("ubadexit", USER_CODE_EXIT_BAD, None);
+    let badsyser = user_selftest_proc("ubadsys", USER_CODE_BADSYS, None);
+    let faultor = user_selftest_proc("ufault", USER_CODE_WRITE, None);
+    let floater = user_selftest_proc("ufloat", USER_CODE_FP, None);
 
-    let (pid, sys_reason) = port::proc::wait(syscaller);
-    assert_eq!(pid, syscaller);
-    assert!(
-        sys_reason.as_str() == "sys: bad syscall",
-        "user: self-test failed: the syscall process died with {sys_reason}, not a bad syscall"
+    let (pid, exit_reason) = port::proc::wait(exiter).expect("the exits child died");
+    assert_eq!(pid, exiter);
+    assert_eq!(
+        exit_reason.as_bytes(),
+        EXIT_MSG,
+        "user: self-test failed: the exits process died with {exit_reason}, not its message"
     );
 
-    let (pid, fault_reason) = port::proc::wait(faultor);
+    let (pid, badaddr_reason) = port::proc::wait(badexiter).expect("the bad-address child died");
+    assert_eq!(pid, badexiter);
+    assert!(
+        badaddr_reason.as_str() == "sys: bad address",
+        "user: self-test failed: the bad-address process died with {badaddr_reason}, not a bad address"
+    );
+
+    let (pid, badsys_reason) = port::proc::wait(badsyser).expect("the bad-syscall child died");
+    assert_eq!(pid, badsyser);
+    assert!(
+        badsys_reason.as_str() == "sys: bad syscall",
+        "user: self-test failed: the unknown-number process died with {badsys_reason}, not a bad syscall"
+    );
+
+    let (pid, fault_reason) = port::proc::wait(faultor).expect("the fault child died");
     assert_eq!(pid, faultor);
     assert!(
         fault_reason.as_str().starts_with("fault: data abort"),
         "user: self-test failed: the text-write process died with {fault_reason}, not a data abort"
     );
 
-    let (pid, fp_reason) = port::proc::wait(floater);
+    let (pid, fp_reason) = port::proc::wait(floater).expect("the FP child died");
     assert_eq!(pid, floater);
     assert!(
         fp_reason.as_str() == "fault: FloatSimd",
@@ -581,7 +643,7 @@ fn user_selftest() {
     );
 
     port::proc::kill(spinner);
-    let (pid, kill_reason) = port::proc::wait(spinner);
+    let (pid, kill_reason) = port::proc::wait(spinner).expect("the spinner died");
     assert_eq!(pid, spinner);
     assert!(
         kill_reason.as_str() == "killed",

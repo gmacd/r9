@@ -591,18 +591,23 @@ pub fn dying() -> bool {
 /// wait for any child of the caller when `pid` is 0 and return the pid
 /// and reason of the child that died.  Each pass takes one hold of the
 /// table lock: the hold collects a zombie child the scheduler has reaped
-/// and that matches `pid`, and when there is none it puts the caller to
-/// sleep on the rendez in its own slot, so a child reaped after the hold
-/// finds the sleeper and wakes it.  A child that died before the call is
-/// collected at once.  A pid that is not a child of the caller is never
-/// collected, so waiting for it waits forever.  Panics when called with no
-/// process running.
-pub fn wait(pid: Pid) -> (Pid, DeathReason) {
+/// and that matches `pid`, and when there is none it checks whether the
+/// caller has a child at all: a caller with none returns an error instead
+/// of sleeping, and a caller with one puts itself to sleep on the rendez
+/// in its own slot, so a child reaped after the hold finds the sleeper and
+/// wakes it.  A child that died before the call is collected at once.  A
+/// pid that is not a child of the caller is never collected, so waiting
+/// for it waits while the caller has any other child.  Panics when called
+/// with no process running.
+pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
     let me = up().expect("wait: no process to wait");
     loop {
         let outcome = with_table(|table| {
             if let Some(collected) = collect_zombie(table, me, pid) {
                 return Wait::Collected(collected);
+            }
+            if !has_child(table, me) {
+                return Wait::NoChildren;
             }
             crate::sleep::sleep_process(table, me);
             let idx = table.slot_of(me).expect("wait: process has no slot");
@@ -612,7 +617,8 @@ pub fn wait(pid: Pid) -> (Pid, DeathReason) {
             Wait::Asleep
         });
         match outcome {
-            Wait::Collected((child, reason)) => return (child, reason),
+            Wait::Collected((child, reason)) => return Ok((child, reason)),
+            Wait::NoChildren => return Err("wait: no children"),
             Wait::Asleep => sched(),
         }
     }
@@ -622,8 +628,30 @@ pub fn wait(pid: Pid) -> (Pid, DeathReason) {
 enum Wait {
     /// A zombie child was collected: its pid and reason.
     Collected((Pid, DeathReason)),
+    /// The caller has no child to wait for.
+    NoChildren,
     /// The caller went to sleep on its own [`wait_rendez`](Proc::wait_rendez).
     Asleep,
+}
+
+/// Whether the process `pid` has a child in the table, live or a zombie
+/// the scheduler has not reaped yet: a process a child is waiting for.
+/// Called in one hold of the table lock.
+fn has_child(table: &Table, pid: Pid) -> bool {
+    table.procs.iter().any(|proc| proc.parent == pid)
+}
+
+/// The segments of the process running on this CPU, a copy taken under
+/// the table lock: the fixed view of its user memory, which the checked
+/// user memory access in [`crate::umem`] validates ranges against.  A
+/// kernel process holds none, so an empty set comes back.  Panics when no
+/// process runs.
+pub fn current_segments() -> Segments {
+    let me = up().expect("current_segments: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_segments: process has no slot");
+        table.procs[idx].segments
+    })
 }
 
 /// Free the slot of a zombie child of the process `me` that the scheduler
@@ -1277,7 +1305,7 @@ mod tests {
             assert_eq!(table.procs[idx].state, State::Zombie);
         });
 
-        assert_eq!(wait(child), (child, DeathReason::from_bytes(b"child reason")));
+        assert_eq!(wait(child), Ok((child, DeathReason::from_bytes(b"child reason"))));
 
         with_table(|table| {
             assert!(table.slot_of(child).is_none());
@@ -1323,7 +1351,24 @@ mod tests {
             assert!(!table.procs[idx].wait_rendez.is_sleeping());
         });
 
-        assert_eq!(wait(0), (child, DeathReason::new()));
+        assert_eq!(wait(0), Ok((child, DeathReason::new())));
+
+        reset_for_test();
+    }
+
+    /// A process that waits with no children gets an error value instead
+    /// of sleeping forever, whether it waits for any child or for a pid
+    /// that is not its own.
+    #[test]
+    fn wait_with_no_children_returns_an_error() {
+        let _guard = lock_for_test();
+        reset_for_test();
+
+        let solo = kproc("solo", noop, 0);
+        assert_eq!(pick_next(), Some(solo));
+
+        assert_eq!(wait(0), Err("wait: no children"));
+        assert_eq!(wait(solo), Err("wait: no children"));
 
         reset_for_test();
     }

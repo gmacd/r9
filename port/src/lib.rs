@@ -23,5 +23,7 @@ pub mod proc;
 pub mod qlock;
 pub mod segment;
 pub mod sleep;
+pub mod syscall;
+pub mod umem;
 
 pub type Result<T> = core::result::Result<T, &'static str>;

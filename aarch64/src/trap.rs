@@ -380,10 +380,10 @@ impl core::fmt::Write for ReasonWriter<'_> {
 
 /// The short reason the running user process died from the exception in
 /// `frame`: an abort names the faulting address, the instruction that took
-/// it and the fault status code, an `svc` names the syscall path that is not
-/// there until T4, and any other exception from user mode gets a short form
-/// of what it was.  The reason is copied into a
-/// [`DeathReason`](port::proc::DeathReason)'s fixed buffer.
+/// it and the fault status code, and any other exception from user mode
+/// gets a short form of what it was.  An `svc` never reaches this: the trap
+/// path runs it through the syscall dispatch first.  The reason is copied
+/// into a [`DeathReason`](port::proc::DeathReason)'s fixed buffer.
 fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
     use core::fmt::Write as _;
     let mut buf = [0u8; port::proc::DEATH_REASON_LEN];
@@ -402,9 +402,6 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
                     "fault: instruction abort at {far:#x} pc {pc:#x} status {status:#x}"
                 );
             }
-            Err(EC_SVC) => {
-                let _ = write!(writer, "sys: bad syscall");
-            }
             Ok(class) => {
                 let _ = write!(writer, "fault: {class:?}");
             }
@@ -418,11 +415,13 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 }
 
 /// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
-/// GIC handler, and a synchronous exception from EL0 ends the process with
-/// a short reason.  An FIQ or SError taken from EL0 is a kernel fault,
-/// taken as it is from EL1: an SError is asynchronous and need not belong
-/// to the process that was running, and the kernel never enables FIQ, so
-/// both stop the kernel on the fatal path below, as they do from EL1.
+/// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
+/// number and arguments from the frame and the result written back to x0,
+/// and any other synchronous exception from EL0 ends the process with a
+/// short reason.  An FIQ or SError taken from EL0 is a kernel fault, taken
+/// as it is from EL1: an SError is asynchronous and need not belong to the
+/// process that was running, and the kernel never enables FIQ, so both stop
+/// the kernel on the fatal path below, as they do from EL1.
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
@@ -439,6 +438,14 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     }
 
     if from_el0 && vector % 4 == 0 {
+        if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
+            let result = port::syscall::dispatch(
+                frame.x8,
+                [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5],
+            );
+            frame.x0 = result;
+            return;
+        }
         port::proc::user_died(user_death_reason(frame));
     }
 
