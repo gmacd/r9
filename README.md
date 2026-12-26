@@ -61,7 +61,15 @@ R9 has been run on the following hardware to a greater or lesser degree:
 
 ### Raspberry Pi, Netboot
 
-Assuming you can set up a TFTP server (good luck, it's incredibly fiddly, but for what it's worth, dnsmasq can work occasionally), and assuming the location of your netboot directory, you can build and copy the binary using the following command:
+For the Raspberry Pi 5 family, xtask builds the files and serves them by TFTP itself. Give it the address and prefix length of this machine on the network the Pi is on:
+
+```
+cargo xtask netboot --arch aarch64 --serve 192.168.42.1/24
+```
+
+The Pi's EEPROM settings and the other options are described in [H1](spike/hardware/H1.md).
+
+For the Raspberry Pi 4, you need your own TFTP server. Assuming the location of your netboot directory, you can build and copy the binary using the following command:
 
 ```
 cargo xtask dist --arch aarch64 --verbose && cp target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz ../netboot/kernel8.img
