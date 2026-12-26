@@ -37,3 +37,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 |---|---|---|
 | S-1 | Messages printed before the console is set up are lost | M3 |
 | S-2 | The page allocator uses memory nodes marked disabled | M3 |
+| S-3 | One raspi4b boot check in forty failed after preemption went in | M4 |

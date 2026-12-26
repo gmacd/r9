@@ -74,5 +74,6 @@ if [ $status -ne 0 ]; then
 else
     echo "boot-check $machine: ok"
 fi
+[ -n "${KEEP_LOG:-}" ] && cp "$log" "$KEEP_LOG"
 rm -f "$log"
 exit $status
