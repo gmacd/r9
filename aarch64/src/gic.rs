@@ -89,23 +89,32 @@ fn regs() -> Regs {
     GIC.with(|gic| gic.regs).expect("gic: not initialised")
 }
 
-/// The GIC's reg entry at `index`, from either GICv2 compatible string: the
-/// distributor is entry 0 and the CPU interface is entry 1.  Nodes marked
+/// The GIC's node, from either GICv2 compatible string.  Nodes marked
 /// disabled are skipped.
-fn find_gic_reg(dt: &DeviceTree, index: usize) -> Option<PhysRange> {
+fn find_gic(dt: &DeviceTree) -> Option<Node> {
     fn first_enabled_node(dt: &DeviceTree, compatible: &str) -> Option<Node> {
         dt.find_compatible(compatible).find(|node| dt.node_is_enabled(node))
     }
-    let node = first_enabled_node(dt, "arm,gic-400")
-        .or_else(|| first_enabled_node(dt, "arm,cortex-a15-gic"))?;
-    dt.node_reg(node, index)
+    first_enabled_node(dt, "arm,gic-400").or_else(|| first_enabled_node(dt, "arm,cortex-a15-gic"))
+}
+
+/// The GIC's reg entry at `index`: the distributor is entry 0 and the CPU
+/// interface is entry 1.
+fn find_gic_reg(dt: &DeviceTree, index: usize) -> Option<PhysRange> {
+    dt.node_reg(find_gic(dt)?, index)
 }
 
 /// The GIC interrupt ID of the `interrupts` property entry at `index` of
 /// `node`.  Each entry is three cells, type, number and flags: type 0 is an
-/// SPI, ID 32 plus its number, and type 1 a PPI, ID 16 plus its number.
+/// SPI, ID 32 plus its number, and type 1 a PPI, ID 16 plus its number.  An
+/// error if the node's interrupts belong to another interrupt controller,
+/// whose entries mean something else.
 pub fn intid_from_dt(dt: &DeviceTree, node: Node, index: usize) -> Result<usize> {
     let prop = dt.property(&node, "interrupts").ok_or("node has no interrupts")?;
+    let controller = dt.interrupt_controller(&node).ok_or("node has no interrupt controller")?;
+    if find_gic(dt) != Some(controller) {
+        return Err("interrupt is not a gic interrupt");
+    }
     let mut cells = dt.property_value_as_u32_iter(&prop);
     let type_cell = cells.nth(CELLS_PER_ENTRY * index);
     let number_cell = cells.next();
@@ -278,6 +287,15 @@ mod tests {
 
         let soc = dt.find_by_path("/soc").unwrap();
         assert!(intid_from_dt(&dt, soc, 0).is_err());
+    }
+
+    /// RP1's UART interrupts its own controller, so it has no GIC ID, though
+    /// its two cells could be misread as one.
+    #[test]
+    fn intid_from_dt_rejects_another_controllers_interrupt() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        let serial0 = dt.alias_node("serial0").unwrap();
+        assert_eq!(intid_from_dt(&dt, serial0, 0), Err("interrupt is not a gic interrupt"));
     }
 
     /// A GIC marked disabled is not found.
