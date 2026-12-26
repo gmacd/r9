@@ -3,7 +3,7 @@
 Updated: 2026-12-26
 
 - Milestone: M4 (user mode). Hardware step H1 is ready for Graham: `hardware/H1.md`.
-- Subtask: M4-T4, system calls, with the implementer.
+- Subtask: M4-T5, the user tree, with the implementer.
 - Done: M0, M1, M2, M3.
 - Waiting on Graham: run `hardware/H1.md` at the Pi 500+ when convenient. Not blocking.
 
