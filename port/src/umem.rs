@@ -1,9 +1,8 @@
 //! The checked user memory access: the only way the kernel reads and
 //! writes a user process's memory.  The copies validate the whole range
 //! against the calling process's segments and their permissions before
-//! touching it; the string read checks each byte's address as it reads it
-//! and stops at the null, so only the bytes a string touches are checked.
-//! A range that wraps or falls outside the segments is refused.
+//! touching it.  A range that wraps or falls outside the segments is
+//! refused.
 //!
 //! The access itself is a plain copy while the process's address space is
 //! loaded, as the machine's trap path keeps it for a system call: a fault
@@ -48,47 +47,6 @@ pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
     // panic.
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), user_addr as *mut u8, src.len()) };
     Ok(())
-}
-
-/// Read the string at `user_addr` into `buf`, up to `buf`'s length and up
-/// to the null byte that ends the string, which is not copied: each byte's
-/// address is checked against the calling process's segments as it is
-/// read, and the read stops at the null, so a string that ends within the
-/// segments is read even when `buf` reaches past them.  A string that runs
-/// off the segments or an address that wraps is refused.  Returns the
-/// number of bytes read.
-pub fn read_string(user_addr: usize, buf: &mut [u8]) -> crate::Result<usize> {
-    read_string_in(&proc::current_segments(), user_addr, buf)
-}
-
-/// Read the string at `user_addr` into `buf` against `segments`, checking
-/// each byte's address as it is read and stopping at the null, so only the
-/// bytes the string touches are checked.  Returns the number of bytes
-/// read, or an error when the string runs off the segments or the address
-/// wraps.
-fn read_string_in(segments: &Segments, user_addr: usize, buf: &mut [u8]) -> crate::Result<usize> {
-    // SAFETY: each byte is checked to lie in the calling process's
-    // segments just before it is read, and the caller runs with the
-    // process's address space loaded, so the reads stay inside mapped
-    // user memory.  A fault on an address that passed the check is a
-    // kernel bug and may panic.
-    unsafe {
-        let mut len = 0;
-        while len < buf.len() {
-            let addr = user_addr.checked_add(len).ok_or("umem: range wraps")?;
-            if segments.find(addr).is_none() {
-                return Err("umem: address outside segments");
-            }
-            let byte = addr as *const u8;
-            let b = byte.read_unaligned();
-            if b == 0 {
-                break;
-            }
-            buf[len] = b;
-            len += 1;
-        }
-        Ok(len)
-    }
 }
 
 /// Whether `[addr, addr + len)` passes the check: the range does not wrap,
@@ -186,36 +144,5 @@ mod tests {
         assert!(check_range(&segments(), 0x0800, 0x1000, false).is_err());
         assert!(check_range(&segments(), 0x3000, 0x100, false).is_err());
         assert!(check_range(&segments(), 0x0800, 0x2800, false).is_err());
-    }
-
-    /// A string that ends at the last byte of a segment is read, even
-    /// though a whole-window check from its start would run far past the
-    /// segment's end: the read checks each byte as it reads it and stops
-    /// at the null, so only the bytes the string touches are checked.
-    #[test]
-    fn read_string_takes_a_string_ending_at_the_segment_end() {
-        let mem: [u8; 6] = [0x11, 0x22, b'a', b'b', b'c', 0];
-        let base = mem.as_ptr() as usize;
-        let mut segs = Segments::new();
-        segs.push(Segment::new(Kind::Data, base, base + mem.len(), Perms::of(Kind::Data))).unwrap();
-
-        let mut buf = [0xeeu8; 64];
-        let len = read_string_in(&segs, base + 2, &mut buf).unwrap();
-        assert_eq!(len, 3);
-        assert_eq!(&buf[..len], b"abc");
-    }
-
-    /// A string that runs off the end of a segment is refused: the read
-    /// stops at the first byte whose address lies outside every segment,
-    /// before that byte is touched.
-    #[test]
-    fn read_string_refuses_a_string_running_off_the_end() {
-        let mem = [b'a'; 8];
-        let base = mem.as_ptr() as usize;
-        let mut segs = Segments::new();
-        segs.push(Segment::new(Kind::Data, base, base + mem.len(), Perms::of(Kind::Data))).unwrap();
-
-        let mut buf = [0xeeu8; 64];
-        assert!(read_string_in(&segs, base, &mut buf).is_err());
     }
 }

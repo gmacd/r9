@@ -397,6 +397,8 @@ impl BuildStep {
     }
 
     fn run(self) -> Result<()> {
+        build_user(self.arch, self.profile, self.verbose)?;
+
         let mut cmd = Command::new(cargo());
         cmd.arg("build");
 
@@ -426,6 +428,89 @@ impl BuildStep {
         }
         Ok(())
     }
+}
+
+/// Builds the user workspace for aarch64 and puts the `init` ELF at the
+/// one path the kernel embeds it from, `target/user/init.elf`, so the
+/// kernel build finds it.  The other arches embed nothing, so their builds
+/// skip this and leave the file untouched.  The copy happens only when the
+/// bytes change, so a rebuild that produces the same ELF does not make the
+/// kernel rebuild for want of a newer file.
+fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
+    if arch != Arch::Aarch64 {
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(cargo());
+    cmd.arg("build");
+    cmd.arg("--manifest-path").arg("user/Cargo.toml");
+    cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
+    cmd.arg("-Z").arg("build-std=core");
+    cmd.arg("-Z").arg("json-target-spec");
+    cmd.arg("--config")
+        .arg(format!("build.rustflags='-Clink-args=-T{}/user/lib/user.ld'", workspace().display()));
+    if profile == Profile::Release {
+        cmd.arg("--release");
+    }
+    cmd.current_dir(workspace());
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let status = annotated_status(&mut cmd)?;
+    if !status.success() {
+        return Err("build user failed".into());
+    }
+
+    let elf = fs::read(workspace().join(format!(
+        "user/target/{}/{}/init",
+        arch.target(),
+        profile.dir()
+    )))?;
+    let dir = workspace().join("target/user");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("init.elf");
+    if fs::read(&path).map(|old| old != elf).unwrap_or(true) {
+        fs::write(&path, elf)?;
+    }
+    Ok(())
+}
+
+/// Runs clippy and the format check over the user workspace, warning-free.
+/// Only aarch64 has a user workspace; the other arches skip it.
+fn lint_user(arch: Arch, verbose: bool) -> Result<()> {
+    if arch != Arch::Aarch64 {
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(cargo());
+    cmd.arg("clippy");
+    cmd.arg("--manifest-path").arg("user/Cargo.toml");
+    cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
+    cmd.arg("-Z").arg("build-std=core");
+    cmd.arg("-Z").arg("json-target-spec");
+    cmd.arg("--").arg("-Dwarnings");
+    cmd.current_dir(workspace());
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let status = annotated_status(&mut cmd)?;
+    if !status.success() {
+        return Err("clippy user failed".into());
+    }
+
+    let mut cmd = Command::new(cargo());
+    cmd.arg("fmt");
+    cmd.arg("--manifest-path").arg("user/Cargo.toml");
+    cmd.arg("--check");
+    cmd.current_dir(workspace());
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let status = annotated_status(&mut cmd)?;
+    if !status.success() {
+        return Err("format user failed".into());
+    }
+    Ok(())
 }
 
 struct DistStep {
@@ -764,6 +849,8 @@ impl ExpandStep {
     }
 
     fn run(self) -> Result<()> {
+        build_user(self.arch, self.profile, self.verbose)?;
+
         let mut cmd = Command::new(cargo());
         cmd.current_dir(workspace());
         cmd.arg("rustc");
@@ -802,6 +889,8 @@ impl KasmStep {
     }
 
     fn run(self) -> Result<()> {
+        build_user(self.arch, self.profile, self.verbose)?;
+
         let mut cmd = Command::new(cargo());
         cmd.current_dir(workspace());
         cmd.arg("rustc");
@@ -911,6 +1000,9 @@ impl ClippyStep {
     }
 
     fn run(self) -> Result<()> {
+        build_user(self.arch, self.profile, self.verbose)?;
+        lint_user(self.arch, self.verbose)?;
+
         let mut cmd = Command::new(cargo());
         cmd.arg("clippy");
 
@@ -951,6 +1043,8 @@ impl CheckStep {
     }
 
     fn run(self) -> Result<()> {
+        build_user(Arch::Aarch64, Profile::Debug, false)?;
+
         // To run check for bins and lib we use the default toolchain, which has
         // been set to the OS-independent arch toolchain in each Cargo.toml file.
         // The same applies to tests and benches for non-arch-specific lib packages.

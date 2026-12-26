@@ -10,6 +10,7 @@
 
 mod allocator;
 mod aspace;
+mod bootfiles;
 mod console;
 mod devcons;
 mod deviceutil;
@@ -172,6 +173,8 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     print_memory_info();
 
     println!("console: ready");
+    println!("init: embedded");
+    println!("init: {} bytes", bootfiles::INIT.len());
 
     port::proc::kproc("boot", boot_process, 0);
 
@@ -497,16 +500,19 @@ const EXIT_MSG: &[u8] = b"exits: hello from user";
 /// The user self-test's spinner: a branch to itself, spinning forever in EL0.
 const USER_CODE_SPIN: &[u8] = &[0x00, 0x00, 0x00, 0x14];
 
-/// The user self-test's `exits` with a message: `mov x0, #0x2fe9` then
-/// `svc #0`.  The registers enter cleared, so x8 holds the `exits` number
-/// and x0 the message's address in the data segment, where the message
-/// with its null ends at the segment's last byte.
-const USER_CODE_EXIT_OK: &[u8] = &[0x20, 0xfd, 0x85, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+/// The user self-test's `exits` with a message: `mov x0, #0x2fea` then
+/// `mov x1, #22` then `svc #0`.  The registers enter cleared, so x8
+/// holds the `exits` number, x0 the message's address in the data
+/// segment, where it ends at the segment's last byte, and x1 its length.
+const USER_CODE_EXIT_OK: &[u8] =
+    &[0x40, 0xfd, 0x85, 0xd2, 0xc1, 0x02, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 
-/// The user self-test's `exits` with a bad pointer: `mov x0, #0x9000` then
-/// `svc #0`.  The address sits above the process's segments, so the
-/// dispatch ends the process with `sys: bad address`.
-const USER_CODE_EXIT_BAD: &[u8] = &[0x00, 0x00, 0x92, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+/// The user self-test's `exits` with a bad pointer: `mov x0, #0x9000`
+/// then `mov x1, #1` then `svc #0`.  The address sits above the
+/// process's segments, so the dispatch ends the process with
+/// `sys: bad address`.
+const USER_CODE_EXIT_BAD: &[u8] =
+    &[0x00, 0x00, 0x92, 0xd2, 0x21, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 
 /// The user self-test's unknown syscall number: `mov x8, #999` then
 /// `svc #0`, which names no call and ends the process with `sys: bad
@@ -598,9 +604,7 @@ fn user_selftest() {
     let start_used = pagealloc::usage_bytes().0;
 
     let spinner = user_selftest_proc("uspinner", USER_CODE_SPIN, None);
-    let mut exit_data = [0u8; EXIT_MSG.len() + 1];
-    exit_data[..EXIT_MSG.len()].copy_from_slice(EXIT_MSG);
-    let exiter = user_selftest_proc("uexit", USER_CODE_EXIT_OK, Some(&exit_data));
+    let exiter = user_selftest_proc("uexit", USER_CODE_EXIT_OK, Some(EXIT_MSG));
     let badexiter = user_selftest_proc("ubadexit", USER_CODE_EXIT_BAD, None);
     let badsyser = user_selftest_proc("ubadsys", USER_CODE_BADSYS, None);
     let faultor = user_selftest_proc("ufault", USER_CODE_WRITE, None);

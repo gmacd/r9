@@ -3,6 +3,7 @@ gic: self-test ok
 timer: self-test ok
 r9 from the Internet
 console: ready
+init: embedded
 sched: self-test ok
 sleep: self-test ok
 qlock: self-test ok

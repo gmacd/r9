@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["libr9", "init"]
+
+# The embedded ELF is loaded and run as it is: no debug info and no
+# symbol table, so the kernel image does not carry them per program.
+[profile.dev]
+debug = false
+strip = true
+
+[profile.release]
+debug = false
+strip = true
