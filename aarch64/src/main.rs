@@ -173,16 +173,15 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     print_memory_info();
 
     println!("console: ready");
-    println!("init: embedded");
-    println!("init: {} bytes", bootfiles::INIT.len());
 
     port::proc::kproc("boot", boot_process, 0);
 
     port::proc::scheduler()
 }
 
-/// The first kernel process: run the self-tests, then the echo loop.
-/// [`boot_main`] creates it and becomes the scheduler.
+/// The first kernel process: run the self-tests, spawn the embedded
+/// `init`, then the echo loop.  [`boot_main`] creates it and becomes the
+/// scheduler.
 fn boot_process(_arg: usize) {
     scheduler_selftest();
     sleep_selftest();
@@ -190,7 +189,22 @@ fn boot_process(_arg: usize) {
     preempt_selftest();
     addrspace_selftest();
     user_selftest();
+    boot_init();
     echo_loop(0);
+}
+
+/// Spawn the embedded `init` image as a user process, wait for it to
+/// exit, and print the message it exited with: the reason the process
+/// table keeps for it.
+fn boot_init() {
+    let pid = match port::proc::spawn("init", bootfiles::INIT) {
+        Ok(pid) => pid,
+        Err(err) => panic!("init: cannot spawn: {err}"),
+    };
+    match port::proc::wait(pid) {
+        Ok((_pid, reason)) => println!("init: exited: {}", reason.as_str()),
+        Err(err) => panic!("init: cannot wait: {err}"),
+    }
 }
 
 /// The longest line the console echoes, not counting its terminator.

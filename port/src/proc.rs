@@ -65,12 +65,15 @@ use core::fmt;
 use core::sync::atomic::Ordering;
 
 use crate::arch::{
-    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_free, aspace_kernel, aspace_switch,
-    kstack_alloc, kstack_release,
+    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_copy_in, aspace_fill_text,
+    aspace_free, aspace_kernel, aspace_make, aspace_map, aspace_switch, kstack_alloc,
+    kstack_release, splhi, splx,
 };
+use crate::elf::{self, Executable, MACHINE, PF_X};
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
-use crate::segment::Segments;
+use crate::mem::PAGE_SIZE_4K;
+use crate::segment::{Kind, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
 
 /// The number of process table slots.
 pub const NPROC: usize = 64;
@@ -419,6 +422,91 @@ pub fn uproc(name: &str, aspace: AddrSpace, segments: Segments, entry: usize, sp
         table.runq.push(pid);
         pid
     })
+}
+
+/// Make a user process from a static ELF64 image: parse the image, build
+/// an address space from its `PT_LOAD` segments and the user stack, copy
+/// the file bytes in, and enter the image at its entry with the stack
+/// pointer at the stack top.  A segment that executes becomes a text
+/// segment, mapped read-execute and never writable, and filled through the
+/// text path; every other segment becomes a data segment, mapped
+/// read-write and never executable, and the tail of one whose memory size
+/// exceeds its file size is left zeroed by the mapping.  On any failure
+/// the address space built so far is freed and the error returned, and no
+/// process is made.  The stack pointer enters at the stack top, masked to a
+/// whole number of 16, which the stack top already is.  Panics when the
+/// process table or the kernel stacks are exhausted, as [`uproc`] does.
+pub fn spawn(name: &str, image: &[u8]) -> crate::Result<Pid> {
+    let exec = Executable::parse(image, MACHINE)?;
+    let aspace = aspace_make().ok_or("spawn: cannot make the address space")?;
+
+    let stack = Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
+    let result = build_address_space(aspace, &exec).and_then(|mut segments| {
+        segments.push(stack).map_err(|_| "spawn: no segment slot left for the stack")?;
+        if !aspace_map(aspace, stack.base, stack.size(), stack.perms) {
+            return Err("spawn: cannot map the stack");
+        }
+        Ok(segments)
+    });
+
+    let segments = match result {
+        Ok(segments) => segments,
+        Err(err) => {
+            aspace_free(aspace);
+            return Err(err);
+        }
+    };
+
+    let sp = stack.top & !0xf;
+    Ok(uproc(name, aspace, segments, exec.entry(), sp))
+}
+
+/// Build the address space of a parsed image: map and fill one segment per
+/// `PT_LOAD`, and return the segments built.  The caller frees the address
+/// space on any error.
+fn build_address_space(aspace: AddrSpace, exec: &Executable) -> crate::Result<Segments> {
+    let mut segments = Segments::new();
+    for i in 0..exec.nloads() {
+        let load = exec.load(i).expect("the load index is below the load count");
+        let kind = if load.flags & PF_X != 0 { Kind::Text } else { Kind::Data };
+        let perms = Perms::of(kind);
+        let len = load.mem_size.next_multiple_of(PAGE_SIZE_4K);
+        if !aspace_map(aspace, load.vaddr, len, perms) {
+            return Err("spawn: cannot map the segment");
+        }
+        let filled = if kind == Kind::Text {
+            fill_text(aspace, load)
+        } else {
+            aspace_copy_in(aspace, load.vaddr, load.bytes)
+        };
+        if !filled {
+            return Err("spawn: cannot fill the segment");
+        }
+        segments
+            .push(Segment::new(kind, load.vaddr, load.vaddr + len, perms))
+            .map_err(|_| "spawn: the segments do not fit")?;
+    }
+    Ok(segments)
+}
+
+/// Fill the text of a load into the address space, one page at a time: the
+/// machine's text fill writes the bytes that fit in the page from the
+/// address on, so a load spanning several pages is filled page by page.
+/// Interrupts are masked across the fills, as the machine's text fill
+/// requires: it walks the loaded user table without masking them itself.
+fn fill_text(aspace: AddrSpace, load: elf::Load) -> bool {
+    let status = splhi();
+    let mut filled = true;
+    let mut offset = 0;
+    while filled && offset < load.bytes.len() {
+        let addr = load.vaddr + offset;
+        let page_top = (addr | (PAGE_SIZE_4K - 1)) + 1;
+        let chunk = (page_top - addr).min(load.bytes.len() - offset);
+        filled = aspace_fill_text(aspace, addr, &load.bytes[offset..offset + chunk]);
+        offset += chunk;
+    }
+    splx(status);
+    filled
 }
 
 /// The process running on this CPU, or `None` when the scheduler itself is

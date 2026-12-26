@@ -436,7 +436,10 @@ impl BuildStep {
 /// kernel build finds it.  The other arches embed nothing, so their builds
 /// skip this and leave the file untouched.  The copy happens only when the
 /// bytes change, so a rebuild that produces the same ELF does not make the
-/// kernel rebuild for want of a newer file.
+/// kernel rebuild for want of a newer file.  The link caps the segment
+/// alignment at the 4 KiB page: lld's aarch64 default of 64 KiB pads the
+/// file out to the segment alignment, leaving the embedded image many
+/// times the size of the segments it loads.
 fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     if arch != Arch::Aarch64 {
         return Ok(());
@@ -448,8 +451,10 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
     cmd.arg("-Z").arg("build-std=core");
     cmd.arg("-Z").arg("json-target-spec");
-    cmd.arg("--config")
-        .arg(format!("build.rustflags='-Clink-args=-T{}/user/lib/user.ld'", workspace().display()));
+    cmd.arg("--config").arg(format!(
+        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
+        workspace().display()
+    ));
     if profile == Profile::Release {
         cmd.arg("--release");
     }

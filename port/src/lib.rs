@@ -12,6 +12,7 @@ pub mod arch;
 pub mod bitmapalloc;
 pub mod dat;
 pub mod devcons;
+pub mod elf;
 pub mod fdt;
 pub mod mach;
 pub mod maths;
