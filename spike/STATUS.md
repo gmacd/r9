@@ -5,6 +5,7 @@ Updated: 2026-12-26
 - Milestone: M4 (user mode). Hardware step H1 is ready for Graham: `hardware/H1.md`.
 - Subtask: M4-T5, the user tree, with the implementer.
 - Done: M0, M1, M2, M3.
+- Hardware: H3 (netboot served by xtask) is merged and checked against Raspberry Pi OS. H4 (console on the header UART) is planned in `hardware/H4.md`, not started; its step 0 is for Graham.
 - Waiting on Graham: run `hardware/H1.md` at the Pi 500+ when convenient. Not blocking.
 
 ## How to resume

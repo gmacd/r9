@@ -53,7 +53,8 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M8 | SMP | All cores scheduled, locking audited |
 | M9 | Graphics and input | Framebuffer, keyboard and mouse, compositor, rio-like windows |
 | M10 | Editor | acme-like editor |
-| M11 | Pi 500+ | Everything above on real hardware |
+| M11 | PCIe and RP1 | A PCIe root complex driver for BCM2712; RP1's clocks, pins, resets and interrupts; the header UART driven wholly by r9 |
+| M12 | Pi 500+ | Everything above on real hardware |
 
 Core commands: rc, ls, cat, echo, cp, mv, rm, mkdir, grep, sed, wc, ps, kill,
 bind, mount, date, ed.
@@ -61,7 +62,7 @@ bind, mount, date, ed.
 The Pi 500+ work is also a **hardware track** that runs beside the milestones,
 because it needs Graham at the board: H1 (netboot and a serial banner) is
 prepared straight after M2, and later steps follow the milestone that
-provides their software. M11 closes what remains.
+provides their software. M12 closes what remains.
 
 Each milestone is planned in detail when it starts, in
 `milestones/M<n>.md`. After each one, the remaining milestones are reviewed
@@ -87,3 +88,18 @@ and this file is updated.
 - H1 is with Graham. The device tree checks on his board's tree passed on
   the host. H2 put the stock tree in the repository.
 - Scheduling changes now need `spike/stress.sh`, not one gate run.
+
+### Hardware track (2026-12-26)
+
+- H3 merged: `cargo xtask netboot --serve` replaces dnsmasq. Graham proved
+  the probe, the console in both directions and a TFTP fetch against
+  Raspberry Pi OS, with the probe on the header UART.
+- Graham keeps the case closed, so r9's console moves to the header UART,
+  RP1's UART0. H4 (`hardware/H4.md`) does it with the firmware's set-up of
+  RP1 and polled input.
+- No milestone had PCIe. M11 (PCIe and RP1) is new, and the Pi 500+
+  milestone becomes M12. USB, Ethernet and the built-in keyboard all sit
+  behind RP1, and the NVMe drive behind another root complex, so M12 needs
+  it. M11's last subtask removes H4's temporary parts: the `config.txt`
+  settings `enable_rp1_uart=1` and `pciex4_reset=0`, and polling for
+  console input, which RP1's interrupts replace.
