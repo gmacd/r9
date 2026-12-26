@@ -11,21 +11,18 @@
 //! are safe to call from an interrupt handler.
 //!
 //! A process keeps its pending timed sleep in its process table slot, and
-//! the machine's time is whatever the last [`timer_tick`] reported, so the
-//! hook scans the process table and allocates nothing.
+//! the deadlines come from the machine's monotonic clock
+//! ([`monotonic_ns`](crate::arch::monotonic_ns)), so the hook scans the
+//! process table and allocates nothing.
 //!
 //! A sleeper's pid and its [`State::Sleeping`](crate::proc::State) state
 //! are set and cleared together under the table lock, so a [`Rendez`]'s
 //! sleeper field names the process asleep on it whenever that state holds.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::arch;
 use crate::proc::{self, Pid, SleepPoint, State, with_table};
-
-/// The machine's time in nanoseconds, as the last [`timer_tick`] reported.
-/// A machine that never ticks reports 0, and timed sleeps then last until
-/// the first tick.
-static NOW: AtomicU64 = AtomicU64::new(0);
 
 /// A sleep point: one process sleeps on it at a time, as in Plan 9.  Its
 /// fields are touched only under the process table lock, which
@@ -99,16 +96,17 @@ impl Rendez {
     }
 
     /// Sleep until `cond` is true or `ms` milliseconds have passed, and
-    /// return whether `cond` is true.  The time comes from the hook's
-    /// clock, so the sleep ends at the first tick at or after the
-    /// deadline.  A [`Rendez::wakeup`] that runs before the deadline ends
-    /// the sleep early, and the loop tests `cond` again.
+    /// return whether `cond` is true.  The deadline comes from the
+    /// machine's monotonic clock, so the sleep ends at the first tick at
+    /// or after the deadline, never before.  A [`Rendez::wakeup`] that runs
+    /// before the deadline ends the sleep early, and the loop tests `cond`
+    /// again.
     ///
     /// Panics when called with no process running, or when a second process
     /// sleeps on the same [`Rendez`].
     pub fn tsleep(&self, cond: impl Fn() -> bool, ms: u64) -> bool {
         let pid = proc::up().expect("tsleep: no process to sleep");
-        let deadline = NOW.load(Ordering::Relaxed).wrapping_add(ms.saturating_mul(1_000_000));
+        let deadline = arch::monotonic_ns().wrapping_add(ms.saturating_mul(1_000_000));
         let mut registered = false;
         loop {
             let outcome = with_table(|table| {
@@ -161,13 +159,13 @@ enum Outcome {
 }
 
 /// Sleep for `ms` milliseconds, without a condition, and return nothing.
-/// The time comes from the hook's clock, so the sleep ends at the first
-/// tick at or after the deadline.
+/// The deadline comes from the machine's monotonic clock, so the sleep ends
+/// at the first tick at or after the deadline, never before.
 ///
 /// Panics when called with no process running.
 pub fn sleep_ms(ms: u64) {
     let pid = proc::up().expect("sleep_ms: no process to sleep");
-    let deadline = NOW.load(Ordering::Relaxed).wrapping_add(ms.saturating_mul(1_000_000));
+    let deadline = arch::monotonic_ns().wrapping_add(ms.saturating_mul(1_000_000));
     with_table(|table| {
         sleep_process(table, pid);
         set_timeout(table, pid, deadline, None);
@@ -175,13 +173,13 @@ pub fn sleep_ms(ms: u64) {
     proc::sched();
 }
 
-/// The hook the timer tick drives: report the machine's current time and
+/// The hook the timer tick drives: read the machine's monotonic clock and
 /// wake every process whose deadline has passed, clearing the sleep point
 /// it sleeps on as it does.  Safe to call from an interrupt handler; it
 /// allocates nothing and scans the process table under its lock.
-pub fn timer_tick(now: u64) {
-    NOW.store(now, Ordering::Relaxed);
+pub fn timer_tick() {
     with_table(|table| {
+        let now = arch::monotonic_ns();
         let mut idx = 0;
         while idx < table.procs.len() {
             let Some(timeout) = table.procs[idx].timeout else {
@@ -411,7 +409,8 @@ mod tests {
             rendez.sleeper.store(pid, Ordering::Relaxed);
         });
 
-        timer_tick(200);
+        arch::set_test_monotonic_ns(200);
+        timer_tick();
 
         assert!(!rendez.is_sleeping());
         with_table(|table| {
@@ -436,7 +435,8 @@ mod tests {
             rendez.sleeper.store(pid, Ordering::Relaxed);
         });
 
-        timer_tick(200);
+        arch::set_test_monotonic_ns(200);
+        timer_tick();
         rendez.wakeup();
 
         assert!(!rendez.is_sleeping());
@@ -458,14 +458,16 @@ mod tests {
             set_timeout(table, pid, 100, None);
         });
 
-        timer_tick(50);
+        arch::set_test_monotonic_ns(50);
+        timer_tick();
         with_table(|table| {
             let idx = table.slot_of(pid).expect("process has a slot");
             assert_eq!(table.procs[idx].state, State::Sleeping);
             assert!(table.procs[idx].timeout.is_some());
         });
 
-        timer_tick(200);
+        arch::set_test_monotonic_ns(200);
+        timer_tick();
         with_table(|table| {
             let idx = table.slot_of(pid).expect("process has a slot");
             assert_eq!(table.procs[idx].state, State::Ready);
@@ -480,7 +482,7 @@ mod tests {
     fn sleep_ms_sleeps_until_the_hook_wakes_it() {
         let _guard = setup();
         let pid = running_process();
-        let now = NOW.load(Ordering::Relaxed);
+        arch::set_test_monotonic_ns(1_000);
 
         sleep_ms(50);
 
@@ -488,11 +490,42 @@ mod tests {
             let idx = table.slot_of(pid).expect("process has a slot");
             let timeout = table.procs[idx].timeout.expect("process has a timeout");
             assert_eq!(table.procs[idx].state, State::Sleeping);
-            assert_eq!(timeout.deadline, now.wrapping_add(50_000_000));
+            assert_eq!(timeout.deadline, 1_000 + 50_000_000);
             assert!(timeout.rendez.is_none());
         });
 
-        timer_tick(now.wrapping_add(50_000_000));
+        arch::set_test_monotonic_ns(1_000 + 50_000_000);
+        timer_tick();
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Ready);
+            assert!(table.procs[idx].timeout.is_none());
+        });
+    }
+
+    /// A sleep asked for just after a tick is not woken by the next tick
+    /// while its deadline has not passed: the deadline is the clock at the
+    /// ask, not the last tick's, so a tick before the deadline leaves the
+    /// sleeper asleep and the first tick at or after it wakes the process.
+    #[test]
+    fn a_tick_before_the_deadline_does_not_wake_the_sleeper() {
+        let _guard = setup();
+        let pid = running_process();
+        let start = 1_000_000_000;
+        arch::set_test_monotonic_ns(start);
+
+        sleep_ms(50);
+
+        arch::set_test_monotonic_ns(start + 49_000_000);
+        timer_tick();
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Sleeping);
+            assert!(table.procs[idx].timeout.is_some());
+        });
+
+        arch::set_test_monotonic_ns(start + 50_000_000);
+        timer_tick();
         with_table(|table| {
             let idx = table.slot_of(pid).expect("process has a slot");
             assert_eq!(table.procs[idx].state, State::Ready);

@@ -104,18 +104,18 @@ fn next_compare(compare: u64, period: u64) -> u64 {
 }
 
 /// Add one period to the compare value, count the tick, drive the sleep
-/// hook with the current time so timed sleeps end at their deadline, and
-/// count the tick against this CPU's slice in its
-/// [`Mach`](port::mach::Mach), marking a reschedule due once the running
-/// process has used a [`SLICE_TICKS`](port::proc::SLICE_TICKS)-tick slice.
-/// The mark is all the handler does about preemption: the IRQ return path
-/// calls [`preempt_check`](port::proc::preempt_check), which reads it after
-/// the handlers have run and the interrupt is ended at the GIC.
+/// hook so timed sleeps end at their deadline, and count the tick against
+/// this CPU's slice in its [`Mach`](port::mach::Mach), marking a reschedule
+/// due once the running process has used a
+/// [`SLICE_TICKS`](port::proc::SLICE_TICKS)-tick slice.  The mark is all the
+/// handler does about preemption: the IRQ return path calls
+/// [`preempt_check`](port::proc::preempt_check), which reads it after the
+/// handlers have run and the interrupt is ended at the GIC.
 fn tick_handler() {
     let compare = next_compare(read_compare(), PERIOD.load(Ordering::Relaxed));
     write_compare(compare);
     TICKS.fetch_add(1, Ordering::Relaxed);
-    port::sleep::timer_tick(monotonic_ns());
+    port::sleep::timer_tick();
     let mach = port::mach::mach();
     let used = mach.slice_ticks.fetch_add(1, Ordering::Relaxed) + 1;
     if used >= port::proc::SLICE_TICKS {
@@ -132,6 +132,18 @@ pub fn ticks() -> u64 {
 /// first.
 pub fn monotonic_ns() -> u64 {
     counter_to_ns(counter(), FREQ.load(Ordering::Relaxed))
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
+    monotonic_ns()
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
+    0
 }
 
 /// The length of one tick period in nanoseconds.  [`init`] must have run

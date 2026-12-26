@@ -63,6 +63,7 @@ unsafe extern "Rust" {
     fn arch_kstack_alloc() -> usize;
     fn arch_kstack_release(stack: usize);
     fn arch_idle();
+    fn arch_monotonic_ns() -> u64;
 }
 
 #[cfg(test)]
@@ -99,6 +100,21 @@ pub fn set_test_cpu_id(id: usize) {
 #[cfg(test)]
 unsafe fn arch_cpu_id() -> usize {
     TEST_CPU_ID.with(|cpu| cpu.get())
+}
+
+#[cfg(test)]
+static TEST_MONOTONIC_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Set the nanoseconds this test build's [`monotonic_ns`] reports, for
+/// tests of code that reads the clock.
+#[cfg(test)]
+pub fn set_test_monotonic_ns(ns: u64) {
+    TEST_MONOTONIC_NS.store(ns, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+unsafe fn arch_monotonic_ns() -> u64 {
+    TEST_MONOTONIC_NS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -141,6 +157,12 @@ pub fn islo() -> bool {
 /// The number of the CPU running the kernel.
 pub fn cpu_id() -> usize {
     unsafe { arch_cpu_id() }
+}
+
+/// The machine's monotonic clock in nanoseconds, the time the timed sleeps
+/// take their deadlines from.  A machine with no timer reports 0.
+pub fn monotonic_ns() -> u64 {
+    unsafe { arch_monotonic_ns() }
 }
 
 /// Make a context that starts `entry` on the kernel stack `stack`, ready

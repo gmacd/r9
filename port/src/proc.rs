@@ -148,10 +148,10 @@ impl RunQueue {
     }
 }
 
-/// One pending timed sleep: the deadline on the hook's clock, and the sleep
-/// point the process sleeps on when it sleeps on one.  A process has at
-/// most one timed sleep, held in its slot under the table lock, so the
-/// fields are plain.
+/// One pending timed sleep: the deadline on the machine's monotonic clock,
+/// and the sleep point the process sleeps on when it sleeps on one.  A
+/// process has at most one timed sleep, held in its slot under the table
+/// lock, so the fields are plain.
 #[derive(Clone, Copy)]
 pub(crate) struct Timeout {
     pub(crate) deadline: u64,

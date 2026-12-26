@@ -60,3 +60,10 @@ pub unsafe extern "Rust" fn arch_kstack_release(_stack: usize) {
 pub unsafe extern "Rust" fn arch_idle() {
     panic!("riscv64: idle is not implemented");
 }
+
+/// The machine's monotonic clock: this machine has no timer yet, so it
+/// reports 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
+    0
+}
