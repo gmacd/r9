@@ -3,7 +3,7 @@
 use crate::{
     Result,
     expect::{Matcher, Script, Verdict},
-    terminal::Terminal,
+    terminal::{self, RawMode, Terminal},
     tftp::{self, Filter, Network, Server},
     uart,
 };
@@ -19,7 +19,7 @@ use std::{
 };
 
 /// The arguments of the `netboot` subcommand that concern serving.
-pub fn args() -> [clap::Arg; 6] {
+pub fn args() -> [clap::Arg; 7] {
     [
         clap::arg!(--serve <network> "Serve the directory by TFTP, as this address/prefix length")
             .value_parser(clap::value_parser!(Network)),
@@ -38,6 +38,9 @@ pub fn args() -> [clap::Arg; 6] {
         clap::arg!(--timeout <seconds> "Time limit for --expect (default: 180)")
             .value_parser(clap::value_parser!(u32))
             .requires("expect"),
+        clap::arg!(--console "Send typed keys to the board; Ctrl-] exits")
+            .requires("uart")
+            .conflicts_with("expect"),
     ]
 }
 
@@ -53,12 +56,14 @@ struct Check {
     limit: Duration,
 }
 
-/// Serves a directory until interrupted, or until a console check is decided.
+/// Serves a directory until interrupted, until the exit key is typed, or until
+/// a console check is decided.
 pub struct ServeStep {
     network: Network,
     filter: Filter,
     console: Option<Console>,
     check: Option<Check>,
+    interactive: bool,
 }
 
 impl ServeStep {
@@ -84,7 +89,11 @@ impl ServeStep {
             }),
             None => None,
         };
-        Ok(Some(Self { network, filter, console, check }))
+        let interactive = matches.get_flag("console");
+        if interactive {
+            terminal::check_input()?;
+        }
+        Ok(Some(Self { network, filter, console, check, interactive }))
     }
 
     /// Serves `root`, which must have passed [`check_root`].
@@ -102,19 +111,25 @@ impl ServeStep {
             None => None,
         };
 
-        let terminal = Arc::new(Terminal::default());
+        let _raw_mode = if self.interactive { Some(RawMode::enter()?) } else { None };
+        let terminal = Arc::new(Terminal::new(self.interactive));
         let log = {
             let terminal = terminal.clone();
             Arc::new(move |line: &str| terminal.line(&format!("tftp: {line}")))
         };
         let address = self.network.host();
         let server = Server::bind(address, tftp::PORT, self.filter, root, log)?;
-        terminal.line(&format!("tftp: serving as {address}, press Ctrl-C to stop"));
+        let exit_key = if self.interactive { "Ctrl-]" } else { "Ctrl-C" };
+        terminal.line(&format!("tftp: serving as {address}, press {exit_key} to stop"));
 
         let (sender, events) = mpsc::sync_channel(16);
         if let Some((device, _)) = &console {
             let (device, sender) = (device.try_clone()?, sender.clone());
             thread::spawn(move || read_console(device, &sender));
+        }
+        if self.interactive {
+            let sender = sender.clone();
+            thread::spawn(move || read_keys(&sender));
         }
         thread::spawn(move || sender.send(Event::ServerStopped(server.run())));
 
@@ -141,6 +156,18 @@ impl ServeStep {
                             return conclude(&terminal, &script.matcher);
                         }
                     }
+                }
+                (Some(Event::Keys(bytes)), Some((device, _))) => {
+                    let (keys, exit) = terminal::typed(&bytes);
+                    device.write_all(keys)?;
+                    if exit {
+                        terminal.fresh_line();
+                        return Ok(());
+                    }
+                }
+                (Some(Event::KeysClosed(e)), _) => {
+                    terminal.fresh_line();
+                    return Err(format!("lost the terminal: {e}").into());
                 }
                 (Some(Event::ConsoleClosed(e)), _) => {
                     terminal.fresh_line();
@@ -179,22 +206,33 @@ fn conclude(terminal: &Terminal, matcher: &Matcher) -> Result<()> {
 enum Event {
     Console(Vec<u8>),
     ConsoleClosed(io::Error),
+    Keys(Vec<u8>),
+    KeysClosed(io::Error),
     ServerStopped(io::Error),
 }
 
 /// Passes on console output until the device fails or nobody listens.
-fn read_console(mut device: File, events: &mpsc::SyncSender<Event>) {
+fn read_console(device: File, events: &mpsc::SyncSender<Event>) {
+    let e = forward(device, |bytes| events.send(Event::Console(bytes)).is_ok());
+    let _ = events.send(Event::ConsoleClosed(e));
+}
+
+/// Passes on typed keys until the terminal fails or nobody listens.
+fn read_keys(events: &mpsc::SyncSender<Event>) {
+    let e = forward(io::stdin(), |bytes| events.send(Event::Keys(bytes)).is_ok());
+    let _ = events.send(Event::KeysClosed(e));
+}
+
+/// Reads until the source fails or ends, or `send` returns false.
+fn forward(mut source: impl Read, send: impl Fn(Vec<u8>) -> bool) -> io::Error {
     let mut buffer = [0; 1024];
     loop {
-        let event = match device.read(&mut buffer) {
-            Ok(0) => Event::ConsoleClosed(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => Event::Console(buffer[..n].to_vec()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => Event::ConsoleClosed(e),
-        };
-        let closed = matches!(event, Event::ConsoleClosed(_));
-        if events.send(event).is_err() || closed {
-            return;
+        match source.read(&mut buffer) {
+            Ok(0) => return io::ErrorKind::UnexpectedEof.into(),
+            Ok(n) if send(buffer[..n].to_vec()) => {}
+            Ok(_) => return io::ErrorKind::BrokenPipe.into(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return e,
         }
     }
 }
@@ -247,11 +285,14 @@ mod tests {
         assert!(parse("netboot --arch aarch64").is_ok());
         assert!(parse("netboot --serve 192.168.42.1/24 --client 192.168.42.2").is_ok());
         assert!(parse("netboot --serve 192.168.42.1/24 --uart u --expect e --timeout 9").is_ok());
+        assert!(parse("netboot --serve 192.168.42.1/24 --uart u --console").is_ok());
         for bad in [
             "netboot --serve 192.168.42.1",
             "netboot --client 192.168.42.2",
             "netboot --uart u",
             "netboot --serve 192.168.42.1/24 --uart-log l",
+            "netboot --serve 192.168.42.1/24 --console",
+            "netboot --serve 192.168.42.1/24 --uart u --console --expect e",
             "netboot --serve 192.168.42.1/24 --expect e",
             "netboot --serve 192.168.42.1/24 --uart u --timeout 9",
             "netboot --serve 192.168.42.1/24 --uart u --expect e --timeout -1",
