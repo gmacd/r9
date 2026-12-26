@@ -1,7 +1,7 @@
 use crate::config::Configuration;
 use config::{apply_to_build_step, apply_to_check_step, apply_to_clippy_step, apply_to_test_step};
 use std::{
-    env, fmt, fs,
+    env, fmt, fs, io,
     path::{Path, PathBuf},
     process::{self, Command},
     str::FromStr,
@@ -323,6 +323,7 @@ fn netboot_command() -> clap::Command {
                 .default_value("default"),
             clap::arg!(--dir <path> "TFTP root directory (default: target/netboot)")
                 .value_parser(clap::value_parser!(PathBuf)),
+            clap::arg!(--"header-uart" "Put the console on the 40-pin header's UART (GPIO 14/15)"),
             clap::arg!(--verbose "Print commands"),
         ])
         .args(serve::args())
@@ -764,12 +765,22 @@ const NETBOOT_KERNEL: &str = "kernel_2712.img";
 /// boot partition.
 const NETBOOT_DTB: &str = "bcm2712-rpi-500.dtb";
 
+/// The file whose text the firmware passes to the kernel as its boot
+/// arguments.
+const NETBOOT_CMDLINE: &str = "cmdline.txt";
+
+/// The boot arguments that put the console on the header UART.  Both names
+/// are aliases of the same UART.  The firmware can replace `serial0` with
+/// Linux's name for the device, which the kernel ignores, so `uart0` follows.
+const HEADER_UART_CMDLINE: &str = "console=serial0 console=uart0\n";
+
 /// Lays out a TFTP root directory for a Raspberry Pi 500 or 500+, and serves
 /// it if asked to.
 struct NetbootStep {
     arch: Arch,
     profile: Profile,
     dir: PathBuf,
+    header_uart: bool,
     serve: Option<serve::ServeStep>,
 }
 
@@ -784,22 +795,45 @@ impl NetbootStep {
             .get_one::<PathBuf>("dir")
             .cloned()
             .unwrap_or_else(|| workspace().join("target/netboot"));
+        let header_uart = matches.get_flag("header-uart");
         let serve = serve::ServeStep::new(matches, &workspace())?;
 
-        Ok(Self { arch, profile, dir, serve })
+        Ok(Self { arch, profile, dir, header_uart, serve })
     }
 
     /// The firmware settings.  The kernel is linked to run at 0x80000, and
     /// `enable_uart` stays unset because setting it can move the console off
-    /// the debug connector.
-    fn config_txt() -> String {
-        format!(
+    /// the debug connector.  For the header UART the firmware sets up RP1's
+    /// UART0, and leaves the PCIe link to RP1 running when it starts the
+    /// kernel.
+    fn config_txt(header_uart: bool) -> String {
+        let mut config = format!(
             "kernel={NETBOOT_KERNEL}\n\
              kernel_address=0x80000\n\
              device_tree={NETBOOT_DTB}\n\
              os_check=0\n\
              uart_2ndstage=1\n"
-        )
+        );
+        if header_uart {
+            config.push_str("enable_rp1_uart=1\npciex4_reset=0\n");
+        }
+        config
+    }
+
+    /// Writes the firmware's text files to `dir`: `config.txt`, and
+    /// `cmdline.txt` for the header UART.  Without it an old `cmdline.txt` is
+    /// removed, because the kernel would follow it.
+    fn write_settings(dir: &Path, header_uart: bool) -> Result<()> {
+        fs::write(dir.join("config.txt"), Self::config_txt(header_uart))?;
+        let cmdline = dir.join(NETBOOT_CMDLINE);
+        if header_uart {
+            fs::write(cmdline, HEADER_UART_CMDLINE)?;
+        } else if let Err(e) = fs::remove_file(cmdline)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     fn run(self) -> Result<()> {
@@ -816,19 +850,22 @@ impl NetbootStep {
         };
         fs::copy(&image, self.dir.join(NETBOOT_KERNEL))?;
         fs::copy(&dtb, self.dir.join(NETBOOT_DTB))?;
-        fs::write(self.dir.join("config.txt"), Self::config_txt())?;
+        Self::write_settings(&self.dir, self.header_uart)?;
 
         println!("TFTP root: {}", dir.display());
         println!("  wrote {NETBOOT_KERNEL}");
         println!("  wrote {NETBOOT_DTB}");
         println!("  wrote config.txt");
+        if self.header_uart {
+            println!("  wrote {NETBOOT_CMDLINE}");
+        }
         println!();
         if let Some(serve) = self.serve {
             return serve.run(dir);
         }
         println!("Next steps (details in spike/hardware/H1.md):");
         println!("  1. Serve the TFTP root: run this again with --serve <ipv4>/<prefix-len>.");
-        println!("  2. Add --uart <device> to see the debug UART, and power on the Pi.");
+        println!("  2. Add --uart <device> to see the console, and power on the Pi.");
         Ok(())
     }
 }
@@ -1165,4 +1202,47 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use testdir::TestDir;
+
+    const CONFIG: &str = "kernel=kernel_2712.img\n\
+                          kernel_address=0x80000\n\
+                          device_tree=bcm2712-rpi-500.dtb\n\
+                          os_check=0\n\
+                          uart_2ndstage=1\n";
+
+    #[test]
+    fn header_uart_is_a_netboot_flag() {
+        let flag = |args: &[&str]| {
+            netboot_command().try_get_matches_from(args).unwrap().get_flag("header-uart")
+        };
+        assert!(!flag(&["netboot"]));
+        assert!(flag(&["netboot", "--header-uart"]));
+    }
+
+    #[test]
+    fn header_uart_settings_are_written_and_removed() {
+        let dir = TestDir::new("settings");
+        let config = || fs::read_to_string(dir.path().join("config.txt")).unwrap();
+        let cmdline = || tftp::resolve(dir.path(), b"cmdline.txt");
+
+        NetbootStep::write_settings(dir.path(), false).unwrap();
+        assert_eq!(config(), CONFIG);
+        assert!(cmdline().is_err());
+
+        NetbootStep::write_settings(dir.path(), true).unwrap();
+        assert_eq!(config(), format!("{CONFIG}enable_rp1_uart=1\npciex4_reset=0\n"));
+        assert_eq!(
+            fs::read_to_string(cmdline().unwrap()).unwrap(),
+            "console=serial0 console=uart0\n"
+        );
+
+        NetbootStep::write_settings(dir.path(), false).unwrap();
+        assert_eq!(config(), CONFIG);
+        assert!(cmdline().is_err());
+    }
 }
