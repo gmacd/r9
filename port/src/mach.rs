@@ -2,7 +2,7 @@
 //! [`mach`].
 
 use core::cell::SyncUnsafeCell;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use crate::arch::{ArchContext, cpu_id};
 
@@ -33,6 +33,27 @@ pub struct Mach {
     /// clears it when it switches to the scheduler;
     /// [`crate::proc::up`] reads it.
     pub current: AtomicUsize,
+
+    /// Set by the timer tick when the running process has used up its time
+    /// slice, and read by [`crate::proc::preempt_check`] on the IRQ return
+    /// path, which switches to the scheduler when the mark stands.  The
+    /// scheduler clears it when it picks the next process: a mark left
+    /// from when no process ran on this CPU names no process's slice, and
+    /// a newly picked process should run its own slice before the next
+    /// tick marks one due.  Only this CPU's tick sets it and only this
+    /// CPU's scheduler and preempt check touch it, so it is per-CPU state
+    /// and an atomic is enough.
+    pub preempt_due: AtomicBool,
+
+    /// The timer ticks this CPU's running process has run since the last
+    /// reschedule mark was cleared.  The timer tick raises it by one and
+    /// marks [`preempt_due`] once the count reaches
+    /// [`crate::proc::SLICE_TICKS`]; the scheduler clears the mark and this
+    /// counter together when it picks the next process, so a process runs a
+    /// slice of `SLICE_TICKS` ticks before the next tick marks a reschedule
+    /// due.  Only this CPU's tick raises it and only this CPU's scheduler
+    /// clears it, so it is per-CPU state and an atomic is enough.
+    pub slice_ticks: AtomicU64,
 }
 
 impl Mach {
@@ -41,6 +62,8 @@ impl Mach {
             cpu,
             sched_ctx: SyncUnsafeCell::new(ArchContext::empty()),
             current: AtomicUsize::new(NO_PROCESS),
+            preempt_due: AtomicBool::new(false),
+            slice_ticks: AtomicU64::new(0),
         }
     }
 }

@@ -24,6 +24,20 @@
 //! interrupt becomes pending, and the scheduler unmasks after it returns so
 //! the pending handler runs before the next pick.
 //!
+//! Preemption: the machine's timer tick marks a reschedule due in the
+//! CPU's [`Mach`](crate::mach::Mach), and the machine's IRQ return path
+//! calls [`preempt_check`] once the interrupt handlers have run and the
+//! interrupt is ended at the controller.  Preemption happens only when
+//! the interrupt arrived with a process running, from a context with
+//! interrupts enabled, and outside any [`IrqLock`], and each of those
+//! holds on the IRQ return path: [`up`] says whether a process runs, and
+//! with none the check does nothing; an interrupt is taken only with
+//! interrupts enabled, since exception entry masks them and the state it
+//! masks from is what the exception return restores; and an [`IrqLock`]
+//! masks interrupts for as long as it is held, so no interrupt can arrive
+//! inside one.  A hold count is not needed: the masking makes the third
+//! condition follow from the first two.
+//!
 //! The saved-context type, context creation and switching, kernel stacks
 //! and idle come from [`crate::arch`]; that module's comment says why the
 //! machine interface is `extern "Rust"` functions rather than a trait.
@@ -36,6 +50,13 @@ use crate::mcslock::IrqLock;
 
 /// The number of process table slots.
 pub const NPROC: usize = 64;
+
+/// The time slice in ticks: the machine's timer tick counts the ticks the
+/// process then running has used in the CPU's
+/// [`Mach`](crate::mach::Mach) and marks a reschedule due once the count
+/// reaches this many, and the IRQ return path then preempts the process
+/// then running.  One tick for now, so every tick marks.
+pub const SLICE_TICKS: u64 = 1;
 
 /// The process name, in bytes, held in a fixed array.
 const NAME_LEN: usize = 28;
@@ -258,6 +279,52 @@ pub fn yield_now() {
     sched();
 }
 
+/// Preempt the running process when the timer tick has marked a reschedule
+/// due: requeue the process and switch to this CPU's scheduler.  The
+/// machine calls this from the IRQ return path, after the interrupt
+/// handlers have run and the interrupt is ended at the controller; the
+/// module comment says why preemption happens only with a process
+/// running, from a context with interrupts enabled, and outside any
+/// [`IrqLock`].
+///
+/// The requeue happens under the table lock and reads the process's state,
+/// so the two windows a wakeup can open are covered.  Only a
+/// [`Running`](State::Running) process is requeued, as [`Ready`](State::Ready)
+/// behind whatever is already queued, and only a requeued process is switched
+/// out here.  A process that has marked itself [`Sleeping`](State::Sleeping)
+/// but has not yet switched is not requeued: it switches out on its own, and
+/// its wakeup requeues it.  A process a wakeup has already made
+/// [`Ready`](State::Ready) in that window is not queued twice and likewise
+/// switches out on its own, so neither is left running and off the queue.
+///
+/// The switch saves the process's context where the interrupt caught it,
+/// on its kernel stack with the trap frame above it; the scheduler picks
+/// the process again and the switch lands back here, and the process
+/// returns through the normal exception return to the code the interrupt
+/// cut into.
+pub fn preempt_check() {
+    let Some(pid) = up() else {
+        return;
+    };
+    if !mach().preempt_due.load(Ordering::Relaxed) {
+        return;
+    }
+    let requeued = with_table(|table| {
+        let idx = table.slot_of(pid).expect("preempt: unknown process");
+        let proc = &mut table.procs[idx];
+        if proc.state == State::Running {
+            proc.state = State::Ready;
+            table.runq.push(pid);
+            true
+        } else {
+            false
+        }
+    });
+    if requeued {
+        sched();
+    }
+}
+
 /// Switch from the running process to this CPU's scheduler context.  The
 /// process clears this CPU's current-process field before the switch, so
 /// the scheduler and everything it runs see no current process until
@@ -317,6 +384,10 @@ fn exit(pid: Pid) -> ! {
 
 /// Pop the oldest ready process, mark it running and the current process
 /// of this CPU, and return its pid, or `None` when the run queue is empty.
+/// A reschedule marked due is cleared here, with the tick count the mark
+/// was built from: a mark left standing names no running process's slice,
+/// and the process just picked runs its own slice of [`SLICE_TICKS`] ticks
+/// before the next tick marks one due.
 fn pick_next() -> Option<Pid> {
     let mach = mach();
     TABLE.with(|table| {
@@ -326,6 +397,8 @@ fn pick_next() -> Option<Pid> {
         debug_assert!(proc.state == State::Ready);
         proc.state = State::Running;
         mach.current.store(pid, Ordering::Relaxed);
+        mach.preempt_due.store(false, Ordering::Relaxed);
+        mach.slice_ticks.store(0, Ordering::Relaxed);
         Some(pid)
     })
 }
@@ -398,14 +471,16 @@ pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Put the table back to its boot state: every slot free, an empty run
-/// queue, pids starting again at one, and this CPU with no current
-/// process.
+/// queue, pids starting again at one, this CPU with no current
+/// process, no reschedule marked due, and no ticks counted.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     TABLE.with(|table| {
         *table = Table::new();
     });
     mach().current.store(NO_PROCESS, Ordering::Relaxed);
+    mach().preempt_due.store(false, Ordering::Relaxed);
+    mach().slice_ticks.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -517,6 +592,173 @@ mod tests {
         assert_eq!(pick_next(), Some(a));
         assert_eq!(pick_next(), Some(b));
         assert_eq!(pick_next(), None);
+
+        reset_for_test();
+    }
+
+    /// A process running when the reschedule is marked due is requeued
+    /// ready, behind whatever is already queued, and switched to the
+    /// scheduler.  The test build's switch does nothing, so the caller
+    /// carries on after the check.
+    #[test]
+    fn preempt_requeues_a_running_process() {
+        let _guard = lock_for_test();
+        reset_for_test();
+
+        let a = kproc("a", noop, 0);
+        let b = kproc("b", noop, 0);
+        assert_eq!(pick_next(), Some(a));
+        mach().preempt_due.store(true, Ordering::Relaxed);
+
+        preempt_check();
+
+        assert_eq!(up(), None);
+        with_table(|table| {
+            let idx = table.slot_of(a).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Ready);
+            assert_eq!(table.runq.len, 2);
+        });
+        assert_eq!(pick_next(), Some(b));
+        assert_eq!(pick_next(), Some(a));
+        assert_eq!(pick_next(), None);
+
+        reset_for_test();
+    }
+
+    /// A process that has marked itself asleep but has not yet switched
+    /// is not requeued by preemption, and the check does not switch it
+    /// out: the process keeps running to its own `sched`, and its wakeup
+    /// requeues it.
+    #[test]
+    fn preempt_does_not_requeue_a_sleeping_process() {
+        let _guard = lock_for_test();
+        reset_for_test();
+
+        let pid = kproc("sleeper", noop, 0);
+        assert_eq!(pick_next(), Some(pid));
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            table.procs[idx].state = State::Sleeping;
+        });
+        mach().preempt_due.store(true, Ordering::Relaxed);
+
+        preempt_check();
+
+        assert_eq!(up(), Some(pid));
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Sleeping);
+            assert_eq!(table.runq.len, 0);
+        });
+
+        reset_for_test();
+    }
+
+    /// A process the check left to switch out on its own is woken and
+    /// picked again, and a later tick preempts it once: it is requeued and
+    /// switched out exactly once, never left running and off the run
+    /// queue, so it is not lost.
+    #[test]
+    fn a_sleeping_process_switches_out_once_after_being_woken() {
+        let _guard = lock_for_test();
+        reset_for_test();
+
+        let pid = kproc("sleeper", noop, 0);
+        assert_eq!(pick_next(), Some(pid));
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            table.procs[idx].state = State::Sleeping;
+        });
+        mach().preempt_due.store(true, Ordering::Relaxed);
+
+        preempt_check();
+
+        assert_eq!(up(), Some(pid));
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Sleeping);
+            assert_eq!(table.runq.len, 0);
+        });
+
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            table.procs[idx].state = State::Ready;
+            table.runq.push(pid);
+        });
+        assert_eq!(pick_next(), Some(pid));
+        assert_eq!(up(), Some(pid));
+
+        mach().preempt_due.store(true, Ordering::Relaxed);
+        preempt_check();
+
+        assert_eq!(up(), None);
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Ready);
+            assert_eq!(table.runq.len, 1);
+        });
+        assert_eq!(pick_next(), Some(pid));
+        assert_eq!(pick_next(), None);
+
+        reset_for_test();
+    }
+
+    /// A process already made ready by a wakeup in the window between
+    /// marking itself asleep and switching is not queued twice: it is
+    /// already on the run queue, and the check neither requeues nor
+    /// switches it, leaving it to switch out on its own.
+    #[test]
+    fn preempt_does_not_queue_a_ready_process_twice() {
+        let _guard = lock_for_test();
+        reset_for_test();
+
+        let pid = kproc("woken", noop, 0);
+        assert_eq!(pick_next(), Some(pid));
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            table.procs[idx].state = State::Ready;
+            table.runq.push(pid);
+        });
+        mach().preempt_due.store(true, Ordering::Relaxed);
+
+        preempt_check();
+
+        assert_eq!(up(), Some(pid));
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Ready);
+            assert_eq!(table.runq.len, 1);
+        });
+        assert_eq!(pick_next(), Some(pid));
+        assert_eq!(pick_next(), None);
+
+        reset_for_test();
+    }
+
+    /// With no process running the scheduler's own context is not
+    /// preempted, and with no reschedule marked due a running process is
+    /// left alone: the check does nothing in either case.
+    #[test]
+    fn preempt_does_nothing_without_a_process_or_a_mark() {
+        let _guard = lock_for_test();
+        reset_for_test();
+
+        let a = kproc("a", noop, 0);
+        mach().preempt_due.store(true, Ordering::Relaxed);
+        preempt_check();
+        TABLE.with(|table| {
+            let idx = table.slot_of(a).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Ready);
+            assert_eq!(table.runq.len, 1);
+        });
+
+        assert_eq!(pick_next(), Some(a));
+        preempt_check();
+        TABLE.with(|table| {
+            let idx = table.slot_of(a).expect("process has a slot");
+            assert_eq!(table.procs[idx].state, State::Running);
+            assert_eq!(table.runq.len, 0);
+        });
 
         reset_for_test();
     }

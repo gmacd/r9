@@ -335,6 +335,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
         gic::irq();
+        port::proc::preempt_check();
         return;
     }
 

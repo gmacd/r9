@@ -189,6 +189,7 @@ fn boot_process(_arg: usize) {
     scheduler_selftest();
     sleep_selftest();
     qlock_selftest();
+    preempt_selftest();
     echo_loop(0);
 }
 
@@ -234,8 +235,12 @@ static SELFTEST: port::mcslock::IrqLock<Selftest> =
 
 /// The scheduler self-test: two letter processes each append their letter
 /// three times, yielding between, then exit; the caller waits by yielding
-/// until both are dead and prints `sched: self-test ok` if the buffer is
-/// `ababab`, else panics.
+/// until both are dead and prints `sched: self-test ok` if the buffer holds
+/// three `a`s and three `b`s, else panics.  Preemption lets the two
+/// processes run in any interleave, so the letters need not alternate; each
+/// append is atomic under the buffer's lock and each process appends its
+/// letter three times, so three of each letter in any order is what
+/// preemption guarantees.
 fn scheduler_selftest() {
     let pid_a = port::proc::kproc("a", selftest_letter, b'a' as usize);
     let pid_b = port::proc::kproc("b", selftest_letter, b'b' as usize);
@@ -243,7 +248,17 @@ fn scheduler_selftest() {
         port::proc::yield_now();
     }
 
-    let ok = SELFTEST.with(|selftest| selftest.buf[..selftest.len] == *b"ababab");
+    let (mut a_count, mut b_count) = (0usize, 0usize);
+    SELFTEST.with(|selftest| {
+        for &byte in &selftest.buf[..selftest.len] {
+            match byte {
+                b'a' => a_count += 1,
+                b'b' => b_count += 1,
+                _ => {}
+            }
+        }
+    });
+    let ok = a_count == 3 && b_count == 3;
     if !ok {
         let mut filled = [0u8; SELFTEST_LEN];
         let filled_len = SELFTEST.with(|selftest| {
@@ -252,7 +267,7 @@ fn scheduler_selftest() {
             len
         });
         let filled = core::str::from_utf8(&filled[..filled_len]).unwrap_or("<invalid utf-8>");
-        panic!("sched: self-test failed: buffer is {filled:?}, not \"ababab\"");
+        panic!("sched: self-test failed: buffer is {filled:?}, not three a's and three b's");
     }
     println!("sched: self-test ok");
 }
@@ -351,6 +366,58 @@ fn selftest_qlock_contender(_arg: usize) {
     QLOCK_TEST.with(|count| {
         *count += QLOCK_INCREMENTS;
     });
+}
+
+/// The preempt self-test's flag: the process started after the spinner
+/// raises it, and the spinner, which never yields, watches for it.
+static PREEMPT_FLAG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The preempt self-test's record that the spinner saw the flag.
+static PREEMPT_SPUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// How long the preempt self-test's spinner waits for the flag, in
+/// nanoseconds.
+const PREEMPT_BUDGET: u64 = 500_000_000;
+
+/// The preempt self-test: a process spins in a loop that never yields
+/// while another, started after it, sets a flag; the spinner sees the flag
+/// within 500 ms by [`timer::monotonic_ns`], else panics.  The waker runs
+/// only because the tick's reschedule mark preempts the spinner, so the
+/// test passes only with preemption working, and prints `preempt:
+/// self-test ok`.
+fn preempt_selftest() {
+    let spinner = port::proc::kproc("spinner", selftest_spin, 0);
+    let waker = port::proc::kproc("waker", selftest_flag, 0);
+
+    while !port::proc::is_dead(spinner) || !port::proc::is_dead(waker) {
+        port::proc::yield_now();
+    }
+
+    assert!(
+        PREEMPT_SPUN.load(core::sync::atomic::Ordering::Relaxed),
+        "preempt: self-test failed: spinner never saw the flag"
+    );
+    println!("preempt: self-test ok");
+}
+
+/// The preempt self-test's spinner: spin without yielding until the flag
+/// is raised, panicking if the budget runs out first, then record that it
+/// saw the flag and return so the process exits.
+fn selftest_spin(_arg: usize) {
+    let start = timer::monotonic_ns();
+    while !PREEMPT_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
+        if timer::monotonic_ns().wrapping_sub(start) > PREEMPT_BUDGET {
+            panic!("preempt: self-test failed: spinner did not see the flag within 500 ms");
+        }
+        core::hint::spin_loop();
+    }
+    PREEMPT_SPUN.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The preempt self-test's waker: raise the flag the spinner watches, then
+/// return so the process exits.
+fn selftest_flag(_arg: usize) {
+    PREEMPT_FLAG.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 mod runtime;
