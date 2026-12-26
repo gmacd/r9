@@ -29,7 +29,7 @@ pub fn args() -> [clap::Arg; 7] {
         clap::arg!(--uart <device> "Print the board's console from this serial device")
             .value_parser(clap::value_parser!(PathBuf))
             .requires("serve"),
-        clap::arg!(--"uart-log" <path> "Raw console log (default: target/netboot/uart.log)")
+        clap::arg!(--"uart-log" <path> "Raw console log (default: target/netboot-uart.log)")
             .value_parser(clap::value_parser!(PathBuf))
             .requires("uart"),
         clap::arg!(--expect <file> "Stop when these lines have appeared on the console")
@@ -76,7 +76,7 @@ impl ServeStep {
             log: matches
                 .get_one::<PathBuf>("uart-log")
                 .cloned()
-                .unwrap_or_else(|| workspace.join("target/netboot/uart.log")),
+                .unwrap_or_else(|| workspace.join("target/netboot-uart.log")),
         });
         if let Some(console) = &console {
             uart::check(&console.device)?;
@@ -101,9 +101,7 @@ impl ServeStep {
         let mut console = match &self.console {
             Some(console) => {
                 let device = uart::open(&console.device)?;
-                if let Some(parent) = console.log.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                check_log(&console.log, &root)?;
                 let log = File::create(&console.log)
                     .map_err(|e| format!("{}: {e}", console.log.display()))?;
                 Some((device, log))
@@ -237,6 +235,24 @@ fn forward(mut source: impl Read, send: impl Fn(Vec<u8>) -> bool) -> io::Error {
     }
 }
 
+/// Makes the directory for the console log, and refuses a log inside the
+/// served directory, where any served host could fetch it.
+fn check_log(log: &Path, root: &Path) -> Result<()> {
+    let parent = match log.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    if fs::canonicalize(parent)?.starts_with(root) {
+        return Err(format!(
+            "{}: the console log may not be in the served directory",
+            log.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The canonical form of a directory that may be served.  The root directory,
 /// the home directory and the directories above it are refused.
 pub fn check_root(dir: &Path) -> Result<PathBuf> {
@@ -275,6 +291,19 @@ mod tests {
             &dir.path().join("missing"),
         ] {
             assert!(check_root(bad).is_err(), "{}", bad.display());
+        }
+    }
+
+    #[test]
+    fn console_log_stays_out_of_the_served_directory() {
+        let dir = TestDir::new("log");
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        symlink(&root, dir.path().join("link")).unwrap();
+        assert!(check_log(&dir.path().join("uart.log"), &root).is_ok());
+        assert!(check_log(&dir.path().join("new/uart.log"), &root).is_ok());
+        for bad in ["root/uart.log", "root/sub/uart.log", "link/uart.log"] {
+            assert!(check_log(&dir.path().join(bad), &root).is_err(), "{bad}");
         }
     }
 
