@@ -75,3 +75,15 @@ and this file is updated.
   interrupt-safe locks.
 - After M2 (2026-12-25): no change to the order. M3 is planned with eight
   subtasks. H1, the first hardware step, starts now beside M3.
+
+### After M3 (2026-12-26)
+
+- M4 planned in `milestones/M4.md`. `exec` moves to M5, where files exist;
+  M4 starts programs from images built into the kernel.
+- M5 is the largest remaining milestone and will be split when planned:
+  Chan and Dev with the console and a ramfs first, then pipes, then bind
+  and mount, then the 9P client.
+- M8 (SMP) has carried notes in `milestones/M8.md` from M3.
+- H1 is with Graham. The device tree checks on his board's tree passed on
+  the host. H2 put the stock tree in the repository.
+- Scheduling changes now need `spike/stress.sh`, not one gate run.
