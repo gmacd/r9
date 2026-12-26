@@ -9,6 +9,10 @@ use std::{
 use target_lexicon::Triple;
 
 mod config;
+mod serve;
+#[cfg(test)]
+mod testdir;
+mod tftp;
 
 type DynError = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, DynError>;
@@ -303,7 +307,9 @@ fn main() {
 /// The `netboot` subcommand and its arguments.
 fn netboot_command() -> clap::Command {
     clap::Command::new("netboot")
-        .about("Lays out a TFTP directory that netboots a Raspberry Pi 5 family board")
+        .about(
+            "Lays out, and can serve, a TFTP directory that netboots a Raspberry Pi 5 family board",
+        )
         .args(&[
             clap::arg!(--release "Build a release version").conflicts_with("debug"),
             clap::arg!(--debug "Build a debug version").conflicts_with("release"),
@@ -316,6 +322,7 @@ fn netboot_command() -> clap::Command {
                 .value_parser(clap::value_parser!(PathBuf)),
             clap::arg!(--verbose "Print commands"),
         ])
+        .args(serve::args())
 }
 
 fn env_or(var: &str, default: &str) -> String {
@@ -669,11 +676,13 @@ const NETBOOT_KERNEL: &str = "kernel_2712.img";
 /// boot partition.
 const NETBOOT_DTB: &str = "bcm2712-rpi-500.dtb";
 
-/// Lays out a TFTP root directory for a Raspberry Pi 500 or 500+.
+/// Lays out a TFTP root directory for a Raspberry Pi 500 or 500+, and serves
+/// it if asked to.
 struct NetbootStep {
     arch: Arch,
     profile: Profile,
     dir: PathBuf,
+    serve: Option<serve::ServeStep>,
 }
 
 impl NetbootStep {
@@ -687,8 +696,9 @@ impl NetbootStep {
             .get_one::<PathBuf>("dir")
             .cloned()
             .unwrap_or_else(|| workspace().join("target/netboot"));
+        let serve = serve::ServeStep::new(matches)?;
 
-        Ok(Self { arch, profile, dir })
+        Ok(Self { arch, profile, dir, serve })
     }
 
     /// The firmware settings.  The kernel is linked to run at 0x80000, and
@@ -712,18 +722,24 @@ impl NetbootStep {
         ));
         let dtb = workspace().join("aarch64/lib").join(NETBOOT_DTB);
         fs::create_dir_all(&self.dir)?;
+        let dir = match self.serve {
+            Some(_) => serve::check_root(&self.dir)?,
+            None => fs::canonicalize(&self.dir)?,
+        };
         fs::copy(&image, self.dir.join(NETBOOT_KERNEL))?;
         fs::copy(&dtb, self.dir.join(NETBOOT_DTB))?;
         fs::write(self.dir.join("config.txt"), Self::config_txt())?;
 
-        let dir = fs::canonicalize(&self.dir)?;
         println!("TFTP root: {}", dir.display());
         println!("  wrote {NETBOOT_KERNEL}");
         println!("  wrote {NETBOOT_DTB}");
         println!("  wrote config.txt");
         println!();
+        if let Some(serve) = self.serve {
+            return serve.run(dir);
+        }
         println!("Next steps (details in spike/hardware/H1.md):");
-        println!("  1. Serve the TFTP root with DHCP and TFTP, for example with dnsmasq.");
+        println!("  1. Serve the TFTP root: run this again with --serve <ipv4>/<prefix-len>.");
         println!("  2. Open the debug UART at 115200 8n1 and power on the Pi.");
         Ok(())
     }
@@ -804,7 +820,8 @@ impl KasmStep {
     }
 }
 
-/// Run tests for the current host toolchain.
+/// Run tests for the current host toolchain.  The xtask tests need sockets and
+/// processes, which Miri lacks, so they are left out when running under it.
 struct TestStep {
     json_output: bool,
     verbose: bool,
@@ -824,6 +841,13 @@ impl TestStep {
         let mut all_cmd_args = Vec::new();
 
         all_cmd_args.push(vec!["test".to_string(), "--package".to_string(), "port".to_string()]);
+        if !self.miri {
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "xtask".to_string(),
+            ]);
+        }
 
         let rustup_state = RustupState::new();
 
