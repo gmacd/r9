@@ -17,8 +17,6 @@
 //! `arch_cpu_id` returns the number of the CPU running the kernel; the
 //! per-CPU state in [`crate::mach`] is found through it.
 
-use core::ptr::NonNull;
-
 /// A saved machine context: the registers a context switch stores from the
 /// running process and loads into the next one.  The layout belongs to the
 /// machine, which treats it as its own label type; the size covers every
@@ -35,38 +33,17 @@ impl ArchContext {
     }
 }
 
-/// An allocated kernel stack, as the machine's pointer type.  Portable code
-/// never looks inside or dereferences it; it only holds a [`KStackHandle`]
-/// and passes it back to the machine.
-pub struct KStack;
+/// The value [`arch_kstack_alloc`] returns when the machine has no kernel
+/// stack left.
+pub const NO_STACK: usize = usize::MAX;
 
-/// A handle to an allocated kernel stack, safe to hold in the process table.
-/// The machine creates the stack and owns its memory; the handle only carries
-/// the machine's pointer around, and portable code never dereferences it, so
-/// it is `Send` and `Sync` and can sit in a `static` behind the table lock.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// An allocated kernel stack: a slot in the machine's fixed region of kernel
+/// stacks.  The machine owns the slot and the pages mapped for it; the handle
+/// carries only the slot's number, so the process table holds a plain value,
+/// with no raw pointer and no heap box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct KStackHandle(NonNull<KStack>);
-
-// SAFETY: the handle carries a machine pointer that portable code never
-// dereferences; the machine owns the stack and guarantees it outlives the
-// handle, and the table is only touched under its lock.
-unsafe impl Send for KStackHandle {}
-// SAFETY: as above; sharing a handle is just copying the pointer, which
-// portable code never uses to reach the stack.
-unsafe impl Sync for KStackHandle {}
-
-impl KStackHandle {
-    /// A handle to the kernel stack at the machine's pointer.
-    pub(crate) const fn new(ptr: NonNull<KStack>) -> KStackHandle {
-        KStackHandle(ptr)
-    }
-
-    /// The machine's pointer to the stack, for passing back to the machine.
-    pub(crate) fn ptr(self) -> *mut KStack {
-        self.0.as_ptr()
-    }
-}
+pub struct KStackHandle(usize);
 
 /// The state of interrupts when they were read.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,10 +58,10 @@ unsafe extern "Rust" {
     fn arch_splx(enabled: bool);
     fn arch_islo() -> bool;
     fn arch_cpu_id() -> usize;
-    fn arch_context_new(ctx: *mut ArchContext, stack: *mut KStack, entry: extern "C" fn() -> !);
+    fn arch_context_new(ctx: *mut ArchContext, stack: usize, entry: extern "C" fn() -> !);
     fn arch_switch(save: *mut ArchContext, next: *const ArchContext);
-    fn arch_kstack_alloc() -> *mut KStack;
-    fn arch_kstack_release(stack: *mut KStack);
+    fn arch_kstack_alloc() -> usize;
+    fn arch_kstack_release(stack: usize);
     fn arch_idle();
 }
 
@@ -125,12 +102,7 @@ unsafe fn arch_cpu_id() -> usize {
 }
 
 #[cfg(test)]
-unsafe fn arch_context_new(
-    _ctx: *mut ArchContext,
-    _stack: *mut KStack,
-    _entry: extern "C" fn() -> !,
-) {
-}
+unsafe fn arch_context_new(_ctx: *mut ArchContext, _stack: usize, _entry: extern "C" fn() -> !) {}
 
 #[cfg(test)]
 unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {}
@@ -139,13 +111,13 @@ unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {}
 static TEST_KSTACK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-unsafe fn arch_kstack_alloc() -> *mut KStack {
+unsafe fn arch_kstack_alloc() -> usize {
     let count = TEST_KSTACK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    (count as u64 + 1) as *mut KStack
+    count + 1
 }
 
 #[cfg(test)]
-unsafe fn arch_kstack_release(_stack: *mut KStack) {}
+unsafe fn arch_kstack_release(_stack: usize) {}
 
 #[cfg(test)]
 unsafe fn arch_idle() {}
@@ -175,20 +147,22 @@ pub fn cpu_id() -> usize {
 /// for [`switch`] to load into it the first time the process runs.
 pub fn context_new(ctx: &mut ArchContext, stack: KStackHandle, entry: extern "C" fn() -> !) {
     // SAFETY: the context belongs to the caller, which no process has been
-    // switched to yet, and the stack is a live allocation from kstack_alloc.
-    unsafe { arch_context_new(ctx, stack.ptr(), entry) };
+    // switched to yet, and the stack is a slot the machine allocated and has
+    // not released.
+    unsafe { arch_context_new(ctx, stack.0, entry) };
 }
 
 /// Allocate a kernel stack, or `None` when the machine has none left.
 pub fn kstack_alloc() -> Option<KStackHandle> {
-    NonNull::new(unsafe { arch_kstack_alloc() }).map(KStackHandle::new)
+    let slot = unsafe { arch_kstack_alloc() };
+    if slot == NO_STACK { None } else { Some(KStackHandle(slot)) }
 }
 
 /// Return a kernel stack from [`kstack_alloc`] to the machine.  Nothing may
 /// run on the stack once this returns.
 pub fn kstack_release(stack: KStackHandle) {
-    // SAFETY: the pointer came from kstack_alloc and has not been released.
-    unsafe { arch_kstack_release(stack.ptr()) };
+    // SAFETY: the slot came from kstack_alloc and has not been released.
+    unsafe { arch_kstack_release(stack.0) };
 }
 
 /// Suspend the running context into `save` and resume `next` on return.
@@ -201,8 +175,13 @@ pub unsafe fn switch(save: *mut ArchContext, next: *const ArchContext) {
     unsafe { arch_switch(save, next) };
 }
 
-/// Wait for an interrupt.  The machine enables interrupts around the wait,
-/// so a masked scheduler still wakes on the next timer tick or console byte.
+/// Wait for an interrupt.  The wait ends when an interrupt becomes pending,
+/// even while interrupts are masked: on aarch64 `wfi` wakes on a pending
+/// interrupt whatever the mask says.  The caller unmasks interrupts after
+/// the wait returns, so the pending handler can run.  The scheduler idles
+/// with interrupts masked this way: a wakeup that lands between the last
+/// run-queue pick and the wait still ends the wait, and the handler runs
+/// before the next pick, so no wakeup is lost.
 pub fn idle() {
     unsafe { arch_idle() };
 }

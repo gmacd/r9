@@ -103,11 +103,14 @@ fn next_compare(compare: u64, period: u64) -> u64 {
     compare + period
 }
 
-/// Add one period to the compare value and count the tick.
+/// Add one period to the compare value, count the tick, and drive the
+/// sleep hook with the current time, so timed sleeps end at their
+/// deadline.
 fn tick_handler() {
     let compare = next_compare(read_compare(), PERIOD.load(Ordering::Relaxed));
     write_compare(compare);
     TICKS.fetch_add(1, Ordering::Relaxed);
+    port::sleep::timer_tick(monotonic_ns());
 }
 
 /// The number of ticks since [`init`].
@@ -119,6 +122,12 @@ pub fn ticks() -> u64 {
 /// first.
 pub fn monotonic_ns() -> u64 {
     counter_to_ns(counter(), FREQ.load(Ordering::Relaxed))
+}
+
+/// The length of one tick period in nanoseconds.  [`init`] must have run
+/// first.
+pub fn tick_period_ns() -> u64 {
+    counter_to_ns(PERIOD.load(Ordering::Relaxed), FREQ.load(Ordering::Relaxed))
 }
 
 /// Read the counter frequency, register the tick handler with the GIC, and

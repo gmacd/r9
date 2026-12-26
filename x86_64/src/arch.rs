@@ -27,7 +27,7 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_context_new(
     _ctx: *mut port::arch::ArchContext,
-    _stack: *mut port::arch::KStack,
+    _stack: usize,
     _entry: extern "C" fn() -> !,
 ) {
     panic!("x86_64: context creation is not implemented");
@@ -42,15 +42,16 @@ pub unsafe extern "Rust" fn arch_switch(
     panic!("x86_64: context switch is not implemented");
 }
 
-/// Allocate a kernel stack, or null when the machine has none left.
+/// Allocate a kernel stack, or [`port::arch::NO_STACK`] when the machine
+/// has none left.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_kstack_alloc() -> *mut port::arch::KStack {
+pub unsafe extern "Rust" fn arch_kstack_alloc() -> usize {
     panic!("x86_64: kernel stacks are not implemented");
 }
 
 /// Return a kernel stack from [`arch_kstack_alloc`] to the machine.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_kstack_release(_stack: *mut port::arch::KStack) {
+pub unsafe extern "Rust" fn arch_kstack_release(_stack: usize) {
     panic!("x86_64: kernel stacks are not implemented");
 }
 

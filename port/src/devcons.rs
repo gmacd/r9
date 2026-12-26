@@ -1,9 +1,12 @@
 //! The console: output goes to the UART [`Console::set_uart`] registers,
 //! under the console lock; input is a ring buffer that drivers fill from
-//! their interrupt handlers with [`input`], and readers drain with
-//! [`getb`].
+//! their interrupt handlers with [`input`], and readers take the oldest
+//! byte with [`getb`], which sleeps on a [`Rendez`] until one arrives, or
+//! with [`try_getb`], which does not.  The receive interrupt wakes the
+//! sleeper after it puts the bytes in, so a reader never misses a byte.
 
 use crate::mcslock::IrqLock;
+use crate::sleep::Rendez;
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -122,6 +125,11 @@ impl Input {
         self.head.store(head.wrapping_add(1), Ordering::Release);
     }
 
+    /// Whether the ring holds any byte, without taking one.
+    fn is_empty(&self) -> bool {
+        self.tail.load(Ordering::Relaxed) == self.head.load(Ordering::Acquire)
+    }
+
     /// Take the oldest byte the ring holds, or `None` when it's empty.
     fn getb(&self) -> Option<u8> {
         let tail = self.tail.load(Ordering::Relaxed);
@@ -140,15 +148,32 @@ impl Input {
 
 static INPUT: Input = Input::new();
 
+/// The reader [`getb`] puts to sleep while the input is empty.
+static INPUT_RENDEZ: Rendez = Rendez::new();
+
 /// Put `b` in the console input, as a driver's interrupt handler does.
-/// Drops `b` when the ring is full.
+/// Drops `b` when the ring is full, and wakes a reader [`getb`] put to
+/// sleep on the empty input.  Safe to call from an interrupt handler.
 pub fn input(b: u8) {
     INPUT.input(b);
+    INPUT_RENDEZ.wakeup();
+}
+
+/// Take the oldest byte from the console input, sleeping until one
+/// arrives.  Only a kernel process can call this: the sleep needs a
+/// process to put to sleep.
+pub fn getb() -> u8 {
+    loop {
+        INPUT_RENDEZ.sleep(|| !INPUT.is_empty());
+        if let Some(b) = INPUT.getb() {
+            return b;
+        }
+    }
 }
 
 /// Take the oldest byte from the console input, or `None` when there is
-/// none.
-pub fn getb() -> Option<u8> {
+/// none, without sleeping.
+pub fn try_getb() -> Option<u8> {
     INPUT.getb()
 }
 

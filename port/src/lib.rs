@@ -20,5 +20,7 @@ pub mod mem;
 pub mod once;
 pub mod pagealloc;
 pub mod proc;
+pub mod qlock;
+pub mod sleep;
 
 pub type Result<T> = core::result::Result<T, &'static str>;

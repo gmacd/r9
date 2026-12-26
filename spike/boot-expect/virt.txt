@@ -4,4 +4,6 @@ timer: self-test ok
 r9 from the Internet
 console: ready
 sched: self-test ok
+sleep: self-test ok
+qlock: self-test ok
 echo: ping

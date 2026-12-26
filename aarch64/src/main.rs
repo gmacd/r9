@@ -183,36 +183,37 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     port::proc::scheduler()
 }
 
-/// The first kernel process: run the scheduler self-test, then the echo
-/// loop.  [`boot_main`] creates it and becomes the scheduler.
+/// The first kernel process: run the self-tests, then the echo loop.
+/// [`boot_main`] creates it and becomes the scheduler.
 fn boot_process(_arg: usize) {
     scheduler_selftest();
+    sleep_selftest();
+    qlock_selftest();
     echo_loop(0);
 }
 
 /// The longest line the console echoes, not counting its terminator.
 const MAX_LINE: usize = 80;
 
-/// Echo console lines back, idling with `wfi` when there is no input.  T8
-/// replaces the idle with sleep.
+/// Echo console lines back, sleeping on the console input while there is
+/// none.
 fn echo_loop(_arg: usize) {
     let mut line = [0u8; MAX_LINE];
     let mut len = 0;
     loop {
         match port::devcons::getb() {
-            Some(b'\n') | Some(b'\r') => {
+            b'\n' | b'\r' => {
                 println!(
                     "echo: {}",
                     core::str::from_utf8(&line[..len]).unwrap_or("<invalid utf-8>")
                 );
                 len = 0;
             }
-            Some(b) if len < MAX_LINE => {
+            b if len < MAX_LINE => {
                 line[len] = b;
                 len += 1;
             }
-            Some(_) => {}
-            None => port::arch::idle(),
+            _ => {}
         }
     }
 }
@@ -266,6 +267,90 @@ fn selftest_letter(arg: usize) {
         });
         port::proc::yield_now();
     }
+}
+
+/// The sleep self-test's sleep point and the flag the waker raises before
+/// it wakes the sleeper.
+static SLEEP_RENDEZ: port::sleep::Rendez = port::sleep::Rendez::new();
+static SLEEP_WAKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The sleep self-test: the caller sleeps on a [`port::sleep::Rendez`]
+/// until the waker process wakes it, then checks that [`port::sleep::sleep_ms`]
+/// waits at least the time it was asked for, and prints `sleep:
+/// self-test ok`.
+fn sleep_selftest() {
+    let waker = port::proc::kproc("waker", selftest_waker, 0);
+
+    SLEEP_RENDEZ.sleep(|| SLEEP_WAKED.load(core::sync::atomic::Ordering::Relaxed));
+
+    while !port::proc::is_dead(waker) {
+        port::proc::yield_now();
+    }
+
+    let start = timer::monotonic_ns();
+    port::sleep::sleep_ms(50);
+    let slept = timer::monotonic_ns().wrapping_sub(start);
+    assert!(
+        slept + timer::tick_period_ns() >= 50_000_000,
+        "sleep: self-test failed: sleep_ms(50) took {slept} ns"
+    );
+
+    println!("sleep: self-test ok");
+}
+
+/// The sleep self-test's waker: wait until the caller sleeps on the
+/// rendez, raise the flag its condition tests, and wake it, then return so
+/// the process exits.
+fn selftest_waker(_arg: usize) {
+    while !SLEEP_RENDEZ.is_sleeping() {
+        port::proc::yield_now();
+    }
+    SLEEP_WAKED.store(true, core::sync::atomic::Ordering::Relaxed);
+    SLEEP_RENDEZ.wakeup();
+}
+
+/// The qlock self-test's lock over the counter the two processes share.
+static QLOCK_TEST: port::qlock::QLock<usize> = port::qlock::QLock::new(0);
+
+/// The number of times each qlock self-test process increments the counter.
+const QLOCK_INCREMENTS: usize = 3;
+
+/// The qlock self-test: two processes each increment the counter a qlock
+/// guards, one of them holding the lock across a [`port::sleep::sleep_ms`],
+/// and the caller checks the counter reached twice the number of increments,
+/// then prints `qlock: self-test ok`.
+fn qlock_selftest() {
+    let holder = port::proc::kproc("holder", selftest_qlock_holder, 0);
+    let contender = port::proc::kproc("contender", selftest_qlock_contender, 0);
+
+    while !port::proc::is_dead(holder) || !port::proc::is_dead(contender) {
+        port::proc::yield_now();
+    }
+
+    let count = QLOCK_TEST.with(|count| *count);
+    assert!(
+        count == 2 * QLOCK_INCREMENTS,
+        "qlock: self-test failed: counter is {count}, expected {}",
+        2 * QLOCK_INCREMENTS
+    );
+    println!("qlock: self-test ok");
+}
+
+/// The qlock self-test's holder: take the lock, sleep across it while
+/// holding it, and increment the counter under it.
+fn selftest_qlock_holder(_arg: usize) {
+    QLOCK_TEST.with(|count| {
+        port::sleep::sleep_ms(20);
+        *count += QLOCK_INCREMENTS;
+    });
+}
+
+/// The qlock self-test's contender: increment the counter under the lock,
+/// queuing behind the holder if it is still held.
+fn selftest_qlock_contender(_arg: usize) {
+    QLOCK_TEST.with(|count| {
+        *count += QLOCK_INCREMENTS;
+    });
 }
 
 mod runtime;

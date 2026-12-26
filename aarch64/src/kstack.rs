@@ -87,6 +87,7 @@ fn release_slot(idx: usize) {
 /// An allocated kernel stack: the upper 16 KiB of one 32 KiB slot, mapped
 /// read-write and non-executable with 4 KiB pages.  The guard below it is
 /// left unmapped.
+#[derive(Clone, Copy)]
 pub struct KStack {
     idx: usize,
     pages: [PhysAddr; PAGES],
@@ -174,6 +175,38 @@ pub fn alloc() -> Result<KStack> {
     }
 
     Ok(KStack { idx, pages })
+}
+
+/// The stacks allocated by [`alloc_slot`], by slot number, so
+/// [`free_slot`] can unmap and free their pages.  The boot stack of
+/// [`alloc`] is not here: it is never freed and never handed to the
+/// scheduler.
+static STACKS: IrqLock<[Option<KStack>; NUM_SLOTS]> =
+    IrqLock::new("kstack_stacks", [None; NUM_SLOTS]);
+
+/// Allocate a kernel stack and register it under its slot number, and
+/// return the number, the handle [`port::proc`] carries.
+pub fn alloc_slot() -> Result<usize> {
+    let stack = alloc()?;
+    let idx = stack.idx;
+    STACKS.with(|stacks| stacks[idx] = Some(stack));
+    Ok(idx)
+}
+
+/// Unmap and free the stack allocated for slot `idx` by [`alloc_slot`]
+/// and free its slot for reuse.  Nothing may run on the stack once this
+/// returns.  Panics when the slot was not allocated.
+pub fn free_slot(idx: usize) {
+    let mut stack =
+        STACKS.with(|stacks| stacks[idx].take()).expect("kstack: slot was not allocated");
+    stack.free();
+}
+
+/// The initial stack pointer of slot `idx`, which [`alloc_slot`] must have
+/// allocated.
+pub fn slot_top(idx: usize) -> usize {
+    debug_assert!(idx < NUM_SLOTS);
+    slot_va(idx) + SLOT_SIZE
 }
 
 /// Set SP to `stack_top` and call `f`, which never returns, with `arg` in

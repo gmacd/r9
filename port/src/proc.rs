@@ -9,13 +9,20 @@
 //! interrupts are masked across one.  [`kproc`] and [`yield_now`] arrange
 //! the process under the lock, drop it, and only then switch; [`sched`]
 //! masks interrupts for the whole switch and restores the state it found on
-//! whichever side the switch lands.
+//! whichever side the switch lands.  A context pointer taken from a slot
+//! under the lock may still be switched to after the lock is dropped: the
+//! table is static memory whose slot states change only under the lock, a
+//! slot is freed only after the process that last ran on it has switched
+//! away from it, and interrupts are masked across the switch, so no other
+//! CPU or interrupt handler can free or reuse the slot while a switch to it
+//! is in flight.
 //!
 //! A process runs with interrupts enabled: the scheduler switches to it
 //! with them masked, and [`proc_start`] unmasks them on the process's first
 //! run, while [`sched`] restores the enabled state on each switch back.
-//! The scheduler itself idles with interrupts enabled, so a timer tick or
-//! a console byte wakes it.
+//! The scheduler idles with interrupts masked: the wait ends when an
+//! interrupt becomes pending, and the scheduler unmasks after it returns so
+//! the pending handler runs before the next pick.
 //!
 //! The saved-context type, context creation and switching, kernel stacks
 //! and idle come from [`crate::arch`]; that module's comment says why the
@@ -36,7 +43,7 @@ const NAME_LEN: usize = 28;
 /// A process identifier: never reused while the kernel runs.
 pub type Pid = usize;
 
-/// What a process is doing.  T8 adds the sleeping states.
+/// What a process is doing.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
     /// The slot is free for [`kproc`].
@@ -45,6 +52,9 @@ pub enum State {
     Ready,
     /// Running on its CPU.
     Running,
+    /// Asleep on a [`Rendez`](crate::sleep::Rendez) or in a timed sleep,
+    /// until a wakeup or a timeout makes it ready again.
+    Sleeping,
     /// Returned from its function.  The scheduler frees its stack and slot
     /// after switching away from it, never while running on it.
     Dead,
@@ -53,13 +63,20 @@ pub enum State {
 /// One process table slot: the process, its saved context, and its kernel
 /// stack.
 #[derive(Clone, Copy)]
-struct Proc {
-    pid: Pid,
+pub(crate) struct Proc {
+    pub(crate) pid: Pid,
     name: [u8; NAME_LEN],
-    state: State,
+    pub(crate) state: State,
     /// The function the process runs and its argument, kept until the
     /// process first runs.
     entry: Option<(fn(usize), usize)>,
+    /// The process's pending timed sleep, set while it sleeps with a
+    /// deadline and cleared when the sleep ends or the hook wakes it.
+    pub(crate) timeout: Option<Timeout>,
+    /// The next waiter behind this process in a
+    /// [`QLock`](crate::qlock::QLock) queue, or 0 when this process is the
+    /// last waiter or waits on no qlock.
+    pub(crate) qnext: Pid,
     ctx: ArchContext,
     stack: Option<KStackHandle>,
 }
@@ -71,6 +88,8 @@ impl Proc {
             name: [0; NAME_LEN],
             state: State::Free,
             entry: None,
+            timeout: None,
+            qnext: 0,
             ctx: ArchContext::empty(),
             stack: None,
         }
@@ -80,7 +99,7 @@ impl Proc {
 /// The FIFO run queue of ready processes: a ring of pids, the oldest at
 /// `head`.  It never holds more than `NPROC` pids, since a process is on
 /// the queue only while its slot exists.
-struct RunQueue {
+pub(crate) struct RunQueue {
     procs: [Pid; NPROC],
     head: usize,
     len: usize,
@@ -91,7 +110,7 @@ impl RunQueue {
         RunQueue { procs: [0; NPROC], head: 0, len: 0 }
     }
 
-    fn push(&mut self, pid: Pid) {
+    pub(crate) fn push(&mut self, pid: Pid) {
         debug_assert!(self.len < NPROC);
         self.procs[(self.head + self.len) % NPROC] = pid;
         self.len += 1;
@@ -108,11 +127,47 @@ impl RunQueue {
     }
 }
 
+/// One pending timed sleep: the deadline on the hook's clock, and the sleep
+/// point the process sleeps on when it sleeps on one.  A process has at
+/// most one timed sleep, held in its slot under the table lock, so the
+/// fields are plain.
+#[derive(Clone, Copy)]
+pub(crate) struct Timeout {
+    pub(crate) deadline: u64,
+    pub(crate) rendez: Option<SleepPoint>,
+}
+
+/// A sleep point a timed process sleeps on, held as a raw pointer for as
+/// long as the process is blocked in the sleep.  The sleep point outlives
+/// the sleep: a sleep point on the sleeper's own kernel stack is freed only
+/// when the process exits and its slot is freed, and a static sleep point
+/// lives as long as the kernel.  The pointer is dereferenced only under the
+/// table lock, by [`crate::sleep::timer_tick`] as it wakes the sleeper.
+#[derive(Clone, Copy)]
+pub(crate) struct SleepPoint(*const crate::sleep::Rendez);
+
+// SAFETY: the pointer names a sleep point that stays valid while a process
+// sleeps on it, and the table is only ever touched under its lock, so the
+// pointer crosses threads with the table and never races a sleep or a
+// wakeup.
+unsafe impl Send for SleepPoint {}
+
+impl SleepPoint {
+    pub(crate) fn new(rendez: &crate::sleep::Rendez) -> Self {
+        SleepPoint(rendez as *const crate::sleep::Rendez)
+    }
+
+    /// The sleep point this stands for.
+    pub(crate) const fn get(&self) -> *const crate::sleep::Rendez {
+        self.0
+    }
+}
+
 /// The process table and run queue, behind one interrupt-masking lock.
-struct Table {
+pub(crate) struct Table {
     next_pid: Pid,
-    procs: [Proc; NPROC],
-    runq: RunQueue,
+    pub(crate) procs: [Proc; NPROC],
+    pub(crate) runq: RunQueue,
 }
 
 impl Table {
@@ -127,12 +182,21 @@ impl Table {
     }
 
     /// The slot holding `pid`, or `None` when no live process holds it.
-    fn slot_of(&self, pid: Pid) -> Option<usize> {
+    pub(crate) fn slot_of(&self, pid: Pid) -> Option<usize> {
         self.procs.iter().position(|proc| proc.pid == pid)
     }
 }
 
 static TABLE: IrqLock<Table> = IrqLock::new("procs", Table::new());
+
+/// Run `f` with the process table, under its lock and with interrupts
+/// masked.  The sleeping operations in [`crate::sleep`] arrange a process's
+/// state and their own wait records in one hold of this lock, so a wakeup
+/// cannot run between the condition test and the process going to sleep.
+/// Callers must not switch context or block inside `f`.
+pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
+    TABLE.with(f)
+}
 
 /// Make a kernel process running `entry(arg)`: a free slot, a kernel stack
 /// and a context that starts [`proc_start`] on the stack.  The process is
@@ -153,6 +217,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.state = State::Ready;
         proc.entry = Some((entry, arg));
+        proc.timeout = None;
+        proc.qnext = 0;
         proc.stack = Some(stack);
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -217,10 +283,10 @@ pub fn sched() {
 /// The entry every kernel process starts on: it runs the process's function
 /// and then exits.  The scheduler has set this CPU's current process before
 /// switching here, so the function and argument are found through [`up`].
+/// The scheduler switches here with interrupts masked; a process runs with
+/// them enabled, and [`sched`] restores the enabled state on each switch
+/// back to the scheduler.
 extern "C" fn proc_start() -> ! {
-    // The scheduler switched here with interrupts masked; a process runs
-    // with them enabled, and sched() restores that state on each switch
-    // back to the scheduler.
     crate::arch::splx(IntrStatus::Enabled);
 
     let pid = up().expect("proc_start: no current process");
@@ -282,15 +348,20 @@ fn reap(pid: Pid) -> Option<KStackHandle> {
 }
 
 /// Run the scheduler loop for this CPU: pick the next ready process, or
-/// idle with interrupts enabled when there is none.  After a switch back
-/// from a process, free it first when it exited.  Never returns.
+/// idle when there is none.  The idle runs with interrupts masked, as its
+/// contract in [`crate::arch::idle`] says: the wait ends when an interrupt
+/// becomes pending, and the scheduler unmasks after it returns so the
+/// pending handler runs before the next pick, and no wakeup is lost.  After
+/// a switch back from a process, free it first when it exited: the process
+/// is no longer running on its stack, so it can be freed then, with the
+/// stack released outside the table lock.  Never returns.
 pub fn scheduler() -> ! {
     let mach = mach();
     loop {
         let status = crate::arch::splhi();
         let Some(pid) = pick_next() else {
-            crate::arch::splx(status);
             crate::arch::idle();
+            crate::arch::splx(status);
             continue;
         };
 
@@ -303,8 +374,6 @@ pub fn scheduler() -> ! {
         // Interrupts are masked across the switch.
         unsafe { crate::arch::switch(mach.sched_ctx.get(), ctx) };
 
-        // The process switched back: it is no longer running on its stack,
-        // so it can be freed now, with the stack released outside the lock.
         if let Some(stack) = reap(pid) {
             kstack_release(stack);
         }
@@ -312,29 +381,36 @@ pub fn scheduler() -> ! {
     }
 }
 
+/// The lock the tests of this crate's process table take, so the tests
+/// that share the one static table and this CPU's [`Mach`] run one at a
+/// time.  The tests in [`crate::sleep`] and [`crate::qlock`] take it too.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`TEST_LOCK`], recovering a guard even when an earlier test
+/// panicked while holding it.
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    match TEST_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Put the table back to its boot state: every slot free, an empty run
+/// queue, pids starting again at one, and this CPU with no current
+/// process.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    TABLE.with(|table| {
+        *table = Table::new();
+    });
+    mach().current.store(NO_PROCESS, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The tests share the one static table and this CPU's [`Mach`], so
-    /// they run one at a time.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
-        match TEST_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    /// Put the table back to its boot state: every slot free, an empty run
-    /// queue and pids starting again at one.
-    fn reset_for_test() {
-        TABLE.with(|table| {
-            *table = Table::new();
-        });
-        mach().current.store(NO_PROCESS, Ordering::Relaxed);
-    }
 
     fn noop(_arg: usize) {}
 
