@@ -75,3 +75,11 @@ and is walked there without consulting the mount table, as Plan 9's
 rest is cleaned lexically, with the device as its root, so a current
 directory under a `#` name works.
 
+## 19. The stat record is 9P2000's, byte for byte
+
+The first `ninep` stat codec ended strings with a zero byte and counted
+the size field in the size. T7a changes it to 9P2000 exactly, and adds
+the messages the same way, so r9 can talk to other 9P2000 systems (a
+host file server over virtio is the likely first one). No 9P2000.u or
+.L extensions.
+
