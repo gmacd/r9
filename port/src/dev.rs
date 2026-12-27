@@ -260,6 +260,7 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'w', dev: &crate::devwd::WATCHDOG },
     Device { letter: b'$', dev: &crate::devpci::Pci },
     Device { letter: b'p', dev: &crate::devproc::Processes },
+    Device { letter: b'f', dev: &crate::devfb::FRAMEBUFFER },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -291,9 +292,12 @@ pub const PCI: usize = 7;
 /// The index of the processes' device in [`DEVICES`].
 pub const PROC: usize = 8;
 
+/// The index of the framebuffer device in [`DEVICES`].
+pub const FB: usize = 9;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 9;
+pub const COUNTING: usize = 10;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.

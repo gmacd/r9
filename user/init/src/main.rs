@@ -96,12 +96,14 @@ const STAT_BUF_LEN: usize = 41 + 4 * (256 + 1);
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;
 
-/// The files `/dev` holds, the console's, the watchdog's and PCI's, in the order
+/// The files `/dev` holds, the console's, the watchdog's, PCI's and the
+/// screen's, in the order
 /// its read lists them.
-const DEV_FILES: [&str; 5] = ["cons", "null", "zero", "wdctl", "pci"];
+const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 7] = ["bind", "cat", "echo", "init", "kill", "ps", "unmount"];
+const BOOT_PROGRAMS: [&str; 8] =
+    ["bind", "cat", "echo", "init", "kill", "ps", "screentest", "unmount"];
 
 /// The records of the union of `/boot/bin` and `/dev`.
 const UNION_RECORDS: usize = BOOT_PROGRAMS.len() + DEV_FILES.len();
@@ -143,6 +145,7 @@ extern "C" fn main() {
     check_namespace();
     check_watchdog();
     check_pci();
+    check_screen();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -1499,6 +1502,30 @@ fn check_watchdog() {
     }
 }
 
+/// `screentest` draws its pattern if the machine has a screen.  While one Chan has
+/// `/dev/fb` open for writing, no other can.
+fn check_screen() {
+    let mut ctl = [0u8; 80];
+    let Some(fd) = libr9::open("/dev/fbctl", libr9::OREAD) else {
+        libr9::exits("init: the open of /dev/fbctl failed")
+    };
+    let len = libr9::read(fd, &mut ctl);
+    libr9::close(fd);
+    if len == Some(0) {
+        if libr9::open("/dev/fb", libr9::OREAD).is_some() {
+            libr9::exits("init: /dev/fb opened without a screen");
+        }
+        return run("/boot/bin/screentest", &[], "no screen");
+    }
+    let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
+        libr9::exits("init: the open of /dev/fb failed")
+    };
+    if libr9::open("/dev/fb", libr9::OWRITE).is_some() || !libr9::close(fb) {
+        libr9::exits("init: /dev/fb was open for writing twice");
+    }
+    run("/boot/bin/screentest", &[], "");
+}
+
 /// Each function in `/dev/pci`, of which a machine may have none, has the same IDs
 /// in its `ctl` file as in its `raw` file.
 fn check_pci() {
@@ -2312,6 +2339,7 @@ fn check_bind_and_unmount_commands() {
     run("/bin/unmount", &["/dev", "/bin"], "");
     run("/bin/unmount", &["#w", "/bin"], "");
     run("/bin/unmount", &["#$", "/bin"], "");
+    run("/bin/unmount", &["#f", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {
         libr9::exits("init: /bin/cons survived the unmount");

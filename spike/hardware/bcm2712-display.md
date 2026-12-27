@@ -21,7 +21,8 @@ Tags are from the public mailbox wiki and 9front's `bcm/vcore.c`.
   The set-vsync tag 0x4_800e answers in 7 us, so it doesn't wait. **Board**
   So the firmware has no way to draw without tearing.
 - Pixels are little-endian words with blue in bits 7:0, green in 15:8, red in
-  23:16. The pixel order tag answers 0. To be confirmed by eye.
+  23:16, when the pixel order tag 0x4_8006 is set to 0. The board answers 0
+  before anyone sets it, and QEMU 1, which swaps red and blue.
 - QEMU's `raspi4b` starts at 640x480 and 16 bits, and does change the depth.
 
 ## Speed of filling 1920x1080 at 32 bits **Board**

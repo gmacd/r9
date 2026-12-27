@@ -246,13 +246,14 @@ impl Default for Nspace {
 /// `/fd` and `#p` onto `/proc`, and `#e` onto `/env` and `#s` onto `/srv`,
 /// where files can be created.  Fails when there is no memory.
 pub fn boot() -> crate::Result<Arc<Nspace>> {
-    use crate::{cons, devdup, devenv, devpci, devproc, devroot, devsrv, devwd};
+    use crate::{cons, devdup, devenv, devfb, devpci, devproc, devroot, devsrv, devwd};
 
     let ns = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
     for (dev, root, name, place, path, flags) in [
         (dev::CONSOLE, cons::root_qid(), b"#c", devroot::dev_qid(), &b"/dev"[..], MREPL),
         (dev::WATCHDOG, devwd::root_qid(), b"#w", devroot::dev_qid(), b"/dev", MAFTER),
         (dev::PCI, devpci::root_qid(), b"#$", devroot::dev_qid(), b"/dev", MAFTER),
+        (dev::FB, devfb::root_qid(), b"#f", devroot::dev_qid(), b"/dev", MAFTER),
         (dev::ENV, devenv::root_qid(), b"#e", devroot::env_qid(), b"/env", MREPL | MCREATE),
         (dev::DUP, devdup::root_qid(), b"#d", devroot::fd_qid(), b"/fd", MREPL),
         (dev::SRV, devsrv::root_qid(), b"#s", devroot::srv_qid(), b"/srv", MREPL | MCREATE),
@@ -1007,7 +1008,7 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 15);
+        assert_eq!(at_every_failure(boot, || true), 17);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");

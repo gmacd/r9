@@ -169,6 +169,8 @@ pub enum Error {
     /// The firmware did not answer the tag, or its answer is too short.  This
     /// is the tag's response code.
     Unanswered(u32),
+    /// The firmware kept this pixel order, not the one asked for.
+    PixelOrder(u32),
 }
 
 impl fmt::Display for Error {
@@ -177,6 +179,7 @@ impl fmt::Display for Error {
             Error::NoMailbox => write!(f, "no mailbox"),
             Error::Refused(code) => write!(f, "request refused, code {code:#010x}"),
             Error::Unanswered(code) => write!(f, "not answered, code {code:#010x}"),
+            Error::PixelOrder(order) => write!(f, "pixel order {order}"),
         }
     }
 }
@@ -260,8 +263,13 @@ pub struct Framebuffer {
 const SET_PHYSICAL_SIZE: u32 = 0x0004_8003;
 const SET_VIRTUAL_SIZE: u32 = 0x0004_8004;
 const SET_DEPTH: u32 = 0x0004_8005;
+const SET_PIXEL_ORDER: u32 = 0x0004_8006;
 const ALLOCATE: u32 = 0x0004_0001;
 const GET_PITCH: u32 = 0x0004_0008;
+
+/// The pixel order with blue in a pixel's low byte, as [`port::screen::PIXEL_LEN`]
+/// says.
+const BLUE_LOW: u32 = 0;
 
 /// The alignment asked for the framebuffer, so that it can be mapped.
 const FRAMEBUFFER_ALIGN: u32 = PAGE_SIZE_4K as u32;
@@ -270,7 +278,7 @@ const FRAMEBUFFER_ALIGN: u32 = PAGE_SIZE_4K as u32;
 /// say how the VideoCore caches it.
 const ARM_ADDRESS: u32 = 0x3fff_ffff;
 
-type FramebufferMessage = [u32; 27];
+type FramebufferMessage = [u32; 31];
 
 fn framebuffer_request([width, height]: [u32; VALUE_WORDS]) -> FramebufferMessage {
     let size = size_of::<FramebufferMessage>() as u32;
@@ -280,6 +288,7 @@ fn framebuffer_request([width, height]: [u32; VALUE_WORDS]) -> FramebufferMessag
         SET_PHYSICAL_SIZE, 8, 0, width, height,
         SET_VIRTUAL_SIZE, 8, 0, width, height,
         SET_DEPTH, 4, 0, 32,
+        SET_PIXEL_ORDER, 4, 0, BLUE_LOW,
         ALLOCATE, 8, 0, FRAMEBUFFER_ALIGN, 0,
         GET_PITCH, 4, 0, 0,
         0, 0,
@@ -293,14 +302,17 @@ fn framebuffer_from_response(response: &FramebufferMessage) -> Answer<Framebuffe
     if response[1] != RESPONSE_OK {
         return Err(Error::Refused(response[1]));
     }
-    for (tag_code, len) in [(4, 8), (18, 8), (23, 4)] {
+    for (tag_code, len) in [(4, 8), (18, 4), (22, 8), (27, 4)] {
         let code = response[tag_code];
         if code & TAG_ANSWERED == 0 || code & !TAG_ANSWERED < len {
             return Err(Error::Unanswered(code));
         }
     }
-    let [width, height, pitch] = [5, 6, 24].map(|word| response[word] as usize);
-    let memory = PhysRange::with_len((response[19] & ARM_ADDRESS).into(), response[20] as usize);
+    if response[19] != BLUE_LOW {
+        return Err(Error::PixelOrder(response[19]));
+    }
+    let [width, height, pitch] = [5, 6, 28].map(|word| response[word] as usize);
+    let memory = PhysRange::with_len((response[23] & ARM_ADDRESS).into(), response[24] as usize);
     Ok(Framebuffer { geometry: Geometry { width, height, pitch }, memory })
 }
 
@@ -344,12 +356,12 @@ mod tests {
     fn framebuffer_response() -> FramebufferMessage {
         let mut response = framebuffer_request([1920, 1080]);
         response[1] = RESPONSE_OK;
-        for (word, len) in [(4, 8), (9, 8), (14, 4), (18, 8), (23, 4)] {
+        for (word, len) in [(4, 8), (9, 8), (14, 4), (18, 4), (22, 8), (27, 4)] {
             assert_eq!(response[word], 0);
             response[word] = TAG_ANSWERED | len;
         }
-        response[19..21].copy_from_slice(&[0x3f40_0000, 0x7e_9000]);
-        response[24] = 7680;
+        response[23..25].copy_from_slice(&[0x3f40_0000, 0x7e_9000]);
+        response[28] = 7680;
         response
     }
 
@@ -361,13 +373,13 @@ mod tests {
         assert_eq!(framebuffer.memory, PhysRange::with_len(0x3f40_0000, 0x7e_9000));
         assert_eq!(framebuffer.geometry.check(&framebuffer.memory), Ok(()));
         // The same memory, by an address of the VideoCore's.
-        response[19] |= 0xc000_0000;
+        response[23] |= 0xc000_0000;
         assert_eq!(framebuffer_from_response(&response), Ok(framebuffer));
     }
 
     #[test]
     fn a_framebuffer_the_firmware_did_not_give_is_an_error() {
-        for word in [4, 18, 23] {
+        for word in [4, 18, 22, 27] {
             let mut response = framebuffer_response();
             response[word] = 0;
             assert_eq!(framebuffer_from_response(&response), Err(Error::Unanswered(0)));
@@ -375,6 +387,9 @@ mod tests {
         let mut response = framebuffer_response();
         response[1] = 0x8000_0001;
         assert_eq!(framebuffer_from_response(&response), Err(Error::Refused(0x8000_0001)));
+        let mut response = framebuffer_response();
+        response[19] = 1;
+        assert_eq!(framebuffer_from_response(&response), Err(Error::PixelOrder(1)));
     }
 
     #[test]

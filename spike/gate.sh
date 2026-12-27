@@ -20,4 +20,5 @@ for m in $(ls spike/boot-expect | grep '\.txt$' | sed 's/\.txt$//'); do
     run spike/boot-check.sh "$m"
 done
 run spike/reset-check.sh
+run spike/screen-check.sh
 echo "gate: ok"
