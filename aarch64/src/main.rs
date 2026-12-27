@@ -19,6 +19,7 @@ mod io;
 mod kmem;
 mod kstack;
 mod mailbox;
+mod mip;
 mod pagealloc;
 mod param;
 mod pcie;
@@ -26,6 +27,7 @@ mod pre_mmu;
 mod psci;
 mod reg;
 mod registers;
+mod rp1;
 mod sched;
 mod swtch;
 mod timer;
@@ -157,8 +159,8 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
     psci::init(&dt);
     watchdog::init(&dt);
-    let rp1_is_up = pcie::init(&dt);
-    devcons::init(&dt, rp1_is_up);
+    let rp1 = pcie::init(&dt);
+    devcons::init(&dt, rp1.is_some());
     mailbox::init(&dt);
 
     if let Err(err) = gic::init(&dt) {
@@ -172,6 +174,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         panic!("error:Couldn't initialise the timer: {err}");
     }
     timer::selftest();
+    devcons::start_behind_rp1(&dt, rp1);
     watchdog::start();
 
     println!();

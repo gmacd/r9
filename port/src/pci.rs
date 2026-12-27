@@ -51,13 +51,71 @@ const NO_VENDOR: u16 = 0xffff;
 pub const NUM_BARS: usize = 6;
 
 /// The MSI-X capability's ID.
-pub const CAP_MSIX: u8 = 0x11;
+const CAP_MSIX: u8 = 0x11;
+
+/// The MSI-X capability's first word: the table's size less one in bits 26:16,
+/// a mask for every vector in bit 30, and the enable in bit 31.
+const MSIX_MASK_ALL: u32 = 1 << 30;
+const MSIX_ENABLE: u32 = 1 << 31;
+
+/// The size of an MSI-X table entry.
+const MSIX_ENTRY_LEN: usize = 16;
 
 /// The IDs that say what a function is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Id {
     pub vendor: u16,
     pub device: u16,
+}
+
+/// A function's MSI-X capability: message interrupts, one to a table entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Msix {
+    /// The register the capability starts at.
+    pub reg: usize,
+    pub vectors: usize,
+    pub enabled: bool,
+    /// The BAR the table is in, and its offset there.
+    pub table_bar: usize,
+    pub table_offset: u32,
+}
+
+impl Msix {
+    fn decode(reg: usize, control: u32, table: u32) -> Self {
+        Self {
+            reg,
+            vectors: (control >> 16 & 0x7ff) as usize + 1,
+            enabled: control & MSIX_ENABLE != 0,
+            table_bar: (table & 0b111) as usize,
+            table_offset: table & !0b111,
+        }
+    }
+
+    pub fn table_len(&self) -> usize {
+        self.vectors * MSIX_ENTRY_LEN
+    }
+}
+
+/// An entry of an MSI-X table, whose words are the address, low part first, the
+/// data, and a word whose bit 0 masks the vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixEntry {
+    pub address: u64,
+    pub data: u32,
+}
+
+impl MsixEntry {
+    pub const MASKED: u32 = 1;
+
+    /// Where in the table vector `n`'s words are.
+    pub fn registers(n: usize) -> [usize; 4] {
+        [0, 4, 8, 12].map(|word| n * MSIX_ENTRY_LEN + word)
+    }
+
+    /// The first three words of the entry.
+    pub fn message(&self) -> [u32; 3] {
+        [self.address as u32, (self.address >> 32) as u32, self.data]
+    }
 }
 
 /// Access to one function's config space.
@@ -148,6 +206,31 @@ pub trait ConfigSpace {
             next = header >> 8;
         }
         Ok(None)
+    }
+
+    /// The function's MSI-X capability, or `None` if it has none.
+    fn msix(&mut self) -> Result<Option<Msix>> {
+        let Some(reg) = self.capability(CAP_MSIX)? else {
+            return Ok(None);
+        };
+        Ok(Some(Msix::decode(reg, self.read32(reg)?, self.read32(reg + 4)?)))
+    }
+
+    /// Turn MSI-X on or off as a whole.  Each vector's own mask still applies
+    /// when it is on.
+    fn set_msix(&mut self, msix: &Msix, on: bool) -> Result<()> {
+        let wanted = if on { MSIX_ENABLE } else { 0 };
+        let both = MSIX_ENABLE | MSIX_MASK_ALL;
+        let control = self.read32(msix.reg)?;
+        if control & both == wanted {
+            return Ok(());
+        }
+        self.write32(msix.reg, control & !both | wanted)?;
+        if self.read32(msix.reg)? & both == wanted {
+            Ok(())
+        } else {
+            Err("the msi-x capability didn't take a write")
+        }
     }
 }
 
@@ -307,6 +390,32 @@ mod tests {
         assert_eq!(function.capability(0x10), Ok(Some(0x60)));
         assert_eq!(function.capability(0x01), Ok(Some(0x40)));
         assert_eq!(function.capability(0x05), Ok(None));
+    }
+
+    #[test]
+    fn msix_is_decoded_and_turned_on_and_off() {
+        let list = [(4, 0x0010_0000), (0x34, 0xb0), (0xb0, 0x403c_0011), (0xb4, 0x2003)];
+        let mut function = Device::new(&list, [0; NUM_BARS]);
+        let msix = function.msix().unwrap().unwrap();
+        let expected =
+            Msix { reg: 0xb0, vectors: 61, enabled: false, table_bar: 3, table_offset: 0x2000 };
+        assert_eq!(msix, expected);
+        assert_eq!(msix.table_len(), 976);
+
+        assert_eq!(function.set_msix(&msix, true), Ok(()));
+        assert!(function.msix().unwrap().unwrap().enabled);
+        assert_eq!(function.set_msix(&msix, true), Ok(()));
+        assert_eq!(function.set_msix(&msix, false), Ok(()));
+        assert_eq!(function.writes, [(0xb0, 0x803c_0011), (0xb0, 0x003c_0011)]);
+        assert_eq!(Device::new(&[], [0; NUM_BARS]).msix(), Ok(None));
+    }
+
+    #[test]
+    fn msix_entries_are_four_words() {
+        assert_eq!(MsixEntry::registers(0), [0, 4, 8, 12]);
+        assert_eq!(MsixEntry::registers(25), [0x190, 0x194, 0x198, 0x19c]);
+        let entry = MsixEntry { address: 0xff_ffff_f000, data: 25 };
+        assert_eq!(entry.message(), [0xffff_f000, 0xff, 25]);
     }
 
     #[test]

@@ -117,7 +117,6 @@ and this file is updated.
   milestone becomes M12. USB, Ethernet and the built-in keyboard all sit
   behind RP1, and the NVMe drive behind another root complex, so M12 needs
   it. M11's last subtask removes H4's temporary parts: the `config.txt`
-  settings `enable_rp1_uart=1` and `pciex4_reset=0`, and polling for console
-  input, which RP1's interrupts replace. The hard-coded RP1 address in the
-  served device tree went with M11-T4: r9 opens the PCIe window itself, so the
-  stock tree is right.
+  settings `enable_rp1_uart=1` and `pciex4_reset=0`. The hard-coded RP1
+  address in the served device tree went with M11-T4, and polling for console
+  input with M11-T5, except as a fallback.

@@ -57,9 +57,10 @@ const CONSOLE_CHILDREN: [(Qid, &str); 3] = [
 pub const LINE_LEN: usize = 256;
 
 /// The most bytes of a write that go out in one hold of the console lock,
-/// which masks interrupts: at 115200 baud this many take about 6 ms, less
-/// than a tick, or twice that when every one is a newline.
-const WRITE_CHUNK: usize = 64;
+/// which masks interrupts.  At 115200 baud this many take 1.4 ms, or twice that
+/// when every one is a newline, and a PL011's receive FIFO, which interrupts
+/// when it is an eighth full, has room for another 2.4 ms of input.
+const WRITE_CHUNK: usize = 16;
 
 /// The bytes the discipline acts on: backspace erases, `^U` kills the
 /// line, `^D` ends the file at the start of a line, and a newline ends

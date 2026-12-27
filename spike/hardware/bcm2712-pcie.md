@@ -279,6 +279,14 @@ pcie: rp1: chip 0x20001927
 - **A kernel from before T4 needs the old, changed tree**, so it is no use as a
   `--fallback` for one from after.
 
+After T5, on the same day:
+
+- The firmware leaves MISC_CTRL at 0xa800_3000, so inbound access is already on,
+  and 0x0188 at 0. T5 finds nothing to change in either.
+- UART0's source reaches the GIC as interrupt 185, and IACK brings the next
+  message. Without IACK only one arrives.
+- RP1's raw status doesn't show TEST: it read 0x40 with source 25 raised by it.
+
 Not known: whether the 0x4000 registers can be read while the bridge is held in
 reset, whether RP1's UART answers with its clock off, and what the root port
 needs in its memory range and command registers after a reset. T6 has to find

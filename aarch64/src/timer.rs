@@ -111,7 +111,7 @@ fn next_compare(compare: u64, period: u64) -> u64 {
 /// handler does about preemption: the IRQ return path calls
 /// [`preempt_check`](port::proc::preempt_check), which reads it after the
 /// handlers have run and the interrupt is ended at the GIC.
-fn tick_handler() {
+fn tick_handler(_id: usize) {
     let compare = next_compare(read_compare(), PERIOD.load(Ordering::Relaxed));
     write_compare(compare);
     TICKS.fetch_add(1, Ordering::Relaxed);
@@ -144,6 +144,21 @@ pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
     0
+}
+
+/// Wait until `done` gives true, for `limit_ns` nanoseconds at most.  Returns
+/// whether it did.  [`init`] must have run first.
+pub fn wait_for(limit_ns: u64, done: &mut dyn FnMut() -> bool) -> bool {
+    let start = monotonic_ns();
+    loop {
+        if done() {
+            return true;
+        }
+        if monotonic_ns().wrapping_sub(start) >= limit_ns {
+            return false;
+        }
+        spin_loop();
+    }
 }
 
 /// The length of one tick period in nanoseconds.  [`init`] must have run

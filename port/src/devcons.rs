@@ -149,8 +149,10 @@ fn putb(uart: &dyn Uart, b: u8) {
     uart.putb(b);
 }
 
-/// The input ring holds this many bytes.
-const INPUT_SIZE: usize = 256;
+/// The input ring holds this many bytes.  A reader that echoes what it reads
+/// sends more than it takes in, so it falls behind a paste, and the ring holds
+/// what is still to be read.
+const INPUT_SIZE: usize = 4096;
 
 /// Console input: bytes a driver's interrupt handler puts in, and the
 /// oldest a reader takes out.  One producer and one consumer, so the ring
@@ -390,6 +392,23 @@ mod tests {
             assert_eq!(input.getb(), Some(i as u8));
         }
         assert_eq!(input.getb(), None);
+    }
+
+    /// Half of a paste of twenty 80-character lines is still unread when its last
+    /// byte arrives.
+    #[test]
+    fn a_paste_fits_while_its_reader_is_half_way() {
+        let input = Input::new();
+        let paste: std::vec::Vec<u8> = (0..20 * 81).map(|i| i as u8).collect();
+        let mut taken = std::vec::Vec::new();
+        for (n, &b) in paste.iter().enumerate() {
+            input.input(b);
+            if n % 2 == 1 {
+                taken.extend(input.getb());
+            }
+        }
+        taken.extend(core::iter::from_fn(|| input.getb()));
+        assert_eq!(taken, paste);
     }
 
     #[test]

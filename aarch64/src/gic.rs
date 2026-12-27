@@ -12,7 +12,7 @@ use port::mcslock::IrqLock;
 use port::mem::PhysRange;
 use port::println;
 
-use crate::deviceutil::map_device_register;
+use crate::deviceutil::{Registers, map_device_register};
 use crate::io::Mmio;
 use crate::vm;
 
@@ -20,8 +20,11 @@ const GICD_CTLR: usize = 0x000;
 const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
+const GICD_ISPENDR: usize = 0x200;
+const GICD_ICPENDR: usize = 0x280;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICD_ITARGETSR: usize = 0x800;
+const GICD_ICFGR: usize = 0xc00;
 const GICD_SGIR: usize = 0xf00;
 
 const GICC_CTLR: usize = 0x00;
@@ -55,7 +58,7 @@ const MAX_IDS: usize = 1020;
 
 /// IDs 0-15 are SGIs and 16-31 are PPIs.  Both are per-CPU, and their
 /// targets are read-only, reading as this CPU's own (IHI 0048B.b, 4.3.12).
-const FIRST_SPI: usize = 32;
+pub const FIRST_SPI: usize = 32;
 const FIRST_PPI: usize = 16;
 
 /// Each `interrupts` property entry is three cells: the interrupt
@@ -69,7 +72,8 @@ const PRIORITY: u32 = 0xa0;
 /// GICC_PMR value that lets every priority through (IHI 0048B.b, 4.4.2).
 const PRIORITY_MASK_NONE: u32 = 0xff;
 
-pub type Handler = fn();
+/// What an interrupt runs.  It is given the interrupt's ID.
+pub type Handler = fn(usize);
 
 #[derive(Clone, Copy)]
 struct Regs {
@@ -91,7 +95,7 @@ fn regs() -> Regs {
 
 /// The GIC's node, from either GICv2 compatible string.  Nodes marked
 /// disabled are skipped.
-fn find_gic(dt: &DeviceTree) -> Option<Node> {
+pub fn find_gic(dt: &DeviceTree) -> Option<Node> {
     fn first_enabled_node(dt: &DeviceTree, compatible: &str) -> Option<Node> {
         dt.find_compatible(compatible).find(|node| dt.node_is_enabled(node))
     }
@@ -175,6 +179,57 @@ pub fn enable(id: usize, handler: Handler) {
     })
 }
 
+/// Enable interrupt `id` as an edge-triggered one, and call `handler` each time
+/// it is taken.  What is pending from before is dropped.  An error leaves it
+/// disabled, for a device that the kernel can do without.
+pub fn enable_edge(id: usize, handler: Handler) -> Result<()> {
+    GIC.with(|gic| {
+        let regs = gic.regs.ok_or("the gic is not initialised")?;
+        if id < FIRST_SPI || id >= regs.num_ids {
+            return Err("the gic has no such shared interrupt");
+        }
+        if gic.handlers[id].is_some() {
+            return Err("the gic interrupt already has a handler");
+        }
+        set_edge(&regs.dist, id)?;
+        gic.handlers[id] = Some(handler);
+        regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
+        Ok(())
+    })
+}
+
+/// Disable interrupt `id`, make it edge-triggered and drop what is pending.
+///
+/// The trigger may change only while the interrupt is disabled (IHI 0048B.b,
+/// 4.3.13).  An interrupt that secure firmware keeps in Group 0 reads as
+/// priority 0, where [`init`] wrote [`PRIORITY`], and takes no writes.
+fn set_edge<R: Registers>(dist: &R, id: usize) -> Result<()> {
+    if dist.read32(GICD_IPRIORITYR + 4 * (id / 4)) >> (8 * (id % 4)) & 0xff == 0 {
+        return Err("the firmware keeps the gic interrupt for itself");
+    }
+    let bit = 1 << (id % 32);
+    dist.write32_and_wait(GICD_ICENABLER + 4 * (id / 32), bit);
+
+    let (config, edge) = (GICD_ICFGR + 4 * (id / 16), 0b10 << (2 * (id % 16)));
+    if dist.write32_and_wait(config, dist.read32(config) | edge) & edge == 0 {
+        return Err("the gic interrupt can't be edge-triggered");
+    }
+    dist.write32(GICD_ICPENDR + 4 * (id / 32), bit);
+    Ok(())
+}
+
+/// Whether interrupt `id` is waiting to be taken.
+pub fn is_pending(id: usize) -> bool {
+    regs().dist.read32(GICD_ISPENDR + 4 * (id / 32)) & 1 << (id % 32) != 0
+}
+
+/// Disable interrupt `id` but keep its handler, for a device whose last
+/// interrupt may already be on its way to this CPU.  [`irq`] would panic on one
+/// without a handler.
+pub fn mask(id: usize) {
+    regs().dist.write32_and_wait(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
+}
+
 /// Disable interrupt `id` and forget its handler.
 pub fn disable(id: usize) {
     GIC.with(|gic| {
@@ -200,11 +255,11 @@ pub fn irq() {
         let Some(handler) = gic.handlers[id] else {
             panic!("gic: interrupt {id} has no handler");
         };
-        Some((cpu, iar, handler))
+        Some((cpu, iar, id, handler))
     });
 
-    if let Some((cpu, iar, handler)) = ack {
-        handler();
+    if let Some((cpu, iar, id, handler)) = ack {
+        handler(id);
         cpu.write32(GICC_EOIR, iar);
     }
 }
@@ -217,7 +272,7 @@ const SELFTEST_SPINS: usize = 1_000_000;
 
 static SELFTEST_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-fn selftest_handler() {
+fn selftest_handler(_id: usize) {
     SELFTEST_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -244,6 +299,83 @@ pub fn selftest() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// A distributor with one interrupt, 185, that acts as the GIC does.
+    struct Distributor {
+        priority: u32,
+        enabled: bool,
+        pending: bool,
+        config: u32,
+        can_be_edge: bool,
+    }
+
+    impl Distributor {
+        /// As the firmware might leave it: level-triggered, enabled and pending.
+        fn new() -> Self {
+            Self { priority: PRIORITY, enabled: true, pending: true, config: 0, can_be_edge: true }
+        }
+    }
+
+    struct FakeDistributor(RefCell<Distributor>);
+
+    impl Registers for FakeDistributor {
+        fn read32(&self, offset: usize) -> u32 {
+            let dist = self.0.borrow();
+            match offset {
+                0x4b8 => dist.priority << 8,
+                0x114 | 0x194 => u32::from(dist.enabled) << 25,
+                0xc2c => dist.config,
+                _ => panic!("a read of {offset:#x}"),
+            }
+        }
+
+        fn write32(&self, offset: usize, value: u32) {
+            let mut dist = self.0.borrow_mut();
+            match (offset, value) {
+                (0x194, 0x0200_0000) => dist.enabled = false,
+                (0xc2c, _) => {
+                    assert!(!dist.enabled, "the trigger changes while enabled");
+                    if dist.can_be_edge {
+                        dist.config = value;
+                    }
+                }
+                (0x294, 0x0200_0000) => {
+                    assert_ne!(dist.config & 1 << 19, 0, "cleared before it is an edge");
+                    dist.pending = false;
+                }
+                _ => panic!("a write of {value:#x} to {offset:#x}"),
+            }
+        }
+
+        fn map(&self, _range: PhysRange) -> Result<Self> {
+            Err("nothing to map")
+        }
+    }
+
+    #[test]
+    fn an_edge_is_set_while_disabled_and_what_was_pending_goes() {
+        let mut before = Distributor::new();
+        before.config = 0x0000_0002;
+        let dist = FakeDistributor(RefCell::new(before));
+        assert_eq!(set_edge(&dist, 185), Ok(()));
+        let dist = dist.0.into_inner();
+        assert_eq!(dist.config, 0x0008_0002);
+        assert!(!dist.enabled && !dist.pending);
+    }
+
+    #[test]
+    fn an_interrupt_that_cannot_be_an_edge_or_is_not_ours_is_refused() {
+        let firmware = Distributor { priority: 0, ..Distributor::new() };
+        let dist = FakeDistributor(RefCell::new(firmware));
+        assert!(set_edge(&dist, 185).is_err());
+        assert!(dist.0.into_inner().enabled);
+
+        let fixed = Distributor { can_be_edge: false, ..Distributor::new() };
+        let dist = FakeDistributor(RefCell::new(fixed));
+        assert!(set_edge(&dist, 185).is_err());
+        assert!(!dist.0.into_inner().enabled);
+    }
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");

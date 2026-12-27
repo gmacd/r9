@@ -1,7 +1,9 @@
 // Racy to start.
 
 use crate::console::{self, Kind};
+use crate::pcie;
 use crate::pre_mmu::{early_uart, early_uart_chosen, early_uart_va, putb};
+use crate::rp1;
 use crate::uartmini::MiniUart;
 use crate::uartpl011::Pl011;
 use port::Result;
@@ -76,14 +78,12 @@ impl ConsoleUart {
         }
     }
 
-    /// The selected UART's interrupt: entry 0 of the node it was chosen
-    /// from.
-    fn find_intid(&self, dt: &DeviceTree) -> Result<usize> {
-        let node = match self {
+    /// The device tree node the UART was chosen from.
+    fn node(&self) -> Node {
+        match self {
             ConsoleUart::Mini(_, node) => *node,
             ConsoleUart::Pl011(_, node) => *node,
-        };
-        crate::gic::intid_from_dt(dt, node, 0)
+        }
     }
 
     fn enable_receive_interrupt(&self) {
@@ -194,21 +194,55 @@ pub fn init(dt: &DeviceTree, rp1_is_up: bool) {
 
 /// Start the console's input, once the GIC is set up: from the console UART's
 /// receive interrupt if it is a GIC interrupt, else by polling.  Without a UART
-/// there's no input.
+/// there's no input, and one behind RP1 waits for [`start_behind_rp1`].
 pub fn start(dt: &DeviceTree) {
     let Some(uart) = CONSOLE.get() else {
         return;
     };
-    match uart.find_intid(dt) {
+    if console::is_behind_pci(dt, &uart.node()) {
+        return;
+    }
+    match crate::gic::intid_from_dt(dt, uart.node(), 0) {
         Ok(intid) => {
             crate::gic::enable(intid, rx_interrupt);
             uart.enable_receive_interrupt();
         }
-        Err(msg) => {
-            println!("console: polling for input: {msg}");
-            port::proc::kproc("conspoll", poll_input, 0);
-        }
+        Err(msg) => poll(msg),
     }
+}
+
+/// Start the input of a console UART behind RP1, from its receive interrupt if
+/// that passes a self-test, else by polling.  IRQ must be unmasked and the timer
+/// running.
+pub fn start_behind_rp1(dt: &DeviceTree, rp1: Option<pcie::Rp1>) {
+    let (Some(uart), Some(rp1)) = (CONSOLE.get(), rp1) else {
+        return;
+    };
+    if !console::is_behind_pci(dt, &uart.node()) {
+        return;
+    }
+    match enable_rp1_interrupt(dt, uart, rp1) {
+        Ok(()) => println!("rp1: interrupt self-test ok"),
+        Err(msg) => poll(msg),
+    }
+}
+
+/// Have the console UART's receive interrupt reach [`rx_interrupt`] through RP1.
+/// After an error the UART's interrupts are still masked, and so is its source
+/// in RP1.
+fn enable_rp1_interrupt(dt: &DeviceTree, uart: &ConsoleUart, rp1: pcie::Rp1) -> Result<()> {
+    let source = rp1::source_from_dt(dt, uart.node())?;
+    rp1::init(dt, rp1)?;
+    rp1::enable(source, rx_interrupt)?;
+    rp1::selftest(source)?;
+    uart.enable_receive_interrupt();
+    Ok(())
+}
+
+/// Start the process that polls for input, because of `msg`.
+fn poll(msg: &str) {
+    println!("console: polling for input: {msg}");
+    port::proc::kproc("conspoll", poll_input, 0);
 }
 
 /// How long the polling process asks to sleep.  It is shorter than a tick, and
@@ -230,7 +264,7 @@ fn poll_input(_arg: usize) {
 
 /// The console UART's receive interrupt: every waiting byte goes to the
 /// console's input.
-fn rx_interrupt() {
+fn rx_interrupt(_interrupt: usize) {
     if let Some(uart) = CONSOLE.get() {
         uart.drain_input();
     }

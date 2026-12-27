@@ -6,18 +6,17 @@
 //! Broadcom publishes no manual.  The registers are described in
 //! `spike/hardware/bcm2712-pcie.md`.
 
-use core::arch::asm;
 use core::array;
 use core::iter::successors;
 
 use port::Result;
 use port::fdt::{BusSpace, DeviceTree, Node, Range, RangeMapping};
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
-use port::pci::{self, COMMAND_MASTER, COMMAND_MEMORY, ConfigSpace, Id, NUM_BARS};
+use port::pci::{COMMAND_MASTER, COMMAND_MEMORY, ConfigSpace, Id, Msix, NUM_BARS, check_register};
 #[cfg(not(test))]
 use port::println;
 
-use crate::deviceutil::map_device_register;
+use crate::deviceutil::{Registers, complete_accesses, map_device_register};
 use crate::io::Mmio;
 use crate::vm;
 
@@ -41,6 +40,14 @@ const ROOT_MEMORY_RANGE: usize = 0x20;
 /// The root port's link status, in the top half: speed in bits 19:16, width in
 /// 25:20.
 const ROOT_LINK: usize = 0xac + 0x10;
+
+/// Bits 3:2 are the byte order of inbound window 2, where 0 is little-endian.
+const INBOUND_BYTE_ORDER: usize = 0x0188;
+const INBOUND_BYTE_ORDER_WINDOW_2: u32 = 0b11 << 2;
+
+/// MISC_CTRL: bit 12 lets the device's accesses in.
+const MISC_CTRL: usize = 0x4008;
+const MISC_CTRL_INBOUND: u32 = 1 << 12;
 
 /// PCIE_STATUS: bit 5 is data link active and bit 4 PHY link up.
 const PCIE_STATUS: usize = 0x4068;
@@ -220,6 +227,12 @@ impl Inbound {
         Ok(Self { pci, cpu, size })
     }
 
+    /// The CPU address the device reaches at the PCI address `pci`.
+    fn translate(&self, pci: u64) -> Option<u64> {
+        let offset = pci.checked_sub(self.pci)?;
+        (offset < self.size).then(|| self.cpu + offset)
+    }
+
     /// Whether the two windows share a PCI address.  Each is at a multiple of
     /// its size, so then the larger holds all of the smaller.
     fn overlaps(&self, other: &Self) -> bool {
@@ -304,8 +317,7 @@ impl Layout {
             .find(|(space, _)| *space == BusSpace::PCI_MEMORY_32)
             .ok_or("no 32-bit memory range in the tree")?;
 
-        let part = dt.find_compatible(RP1_PART).next().ok_or("no rp1 in the tree")?;
-        let rp1 = dt.parent(&part).ok_or("no rp1 in the tree")?;
+        let rp1 = find_rp1(dt).ok_or("no rp1 in the tree")?;
         let range = dt
             .bus_range_iter(rp1, "ranges")
             .find_map(|bus_range| match (bus_range.spaces, bus_range.range) {
@@ -400,30 +412,6 @@ fn inbound_windows(
     Ok(windows)
 }
 
-/// Access to device registers.  The tests have one that acts as the hardware
-/// does.
-trait Registers: Sized {
-    fn read32(&self, offset: usize) -> u32;
-    fn write32(&self, offset: usize, value: u32);
-
-    /// Map other registers, at `range`.
-    fn map(&self, range: PhysRange) -> Result<Self>;
-}
-
-impl Registers for Mmio {
-    fn read32(&self, offset: usize) -> u32 {
-        Mmio::read32(self, offset)
-    }
-
-    fn write32(&self, offset: usize, value: u32) {
-        Mmio::write32(self, offset, value)
-    }
-
-    fn map(&self, range: PhysRange) -> Result<Self> {
-        map_device_register(range, vm::PageSize::Page4K)
-    }
-}
-
 /// One root complex.  Its config space is that of the one device below it, and
 /// [`Rc::root`] gives the root port's own.
 ///
@@ -459,7 +447,7 @@ impl<R: Registers> Rc<R> {
     /// Check that the device's config register `reg` can be used, and point
     /// CONFIG_DATA at the device.
     fn select_device(&self, reg: usize) -> Result<()> {
-        pci::check_register(reg)?;
+        check_register(reg)?;
         let [_, secondary, subordinate] = bus_numbers(self.root().read32(ROOT_BUS_NUMBERS)?);
         if secondary != DEVICE_BUS || subordinate < DEVICE_BUS {
             return Err("the root port doesn't forward to the device");
@@ -535,15 +523,15 @@ impl<R: Registers> Rc<R> {
     fn map_page(&self, pci: u64) -> Result<R> {
         self.check_link()?;
         let range = page_physrange(&self.outbound(), pci).ok_or("no outbound window covers it")?;
-        // SAFETY: a barrier only orders memory accesses.
-        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        complete_accesses();
         self.regs.map(range)
     }
 
     /// Move RP1 to where `layout` has it, and check that it answers there.  RP1
     /// answers nowhere from before its BARs change until the windows lead to
-    /// its new place.  It is left unable to start accesses of its own.
-    fn place_rp1(&mut self, layout: &Layout) -> Result<()> {
+    /// its new place.  It is left unable to start accesses of its own.  Returns
+    /// where its BARs are.
+    fn place_rp1(&mut self, layout: &Layout) -> Result<[Bar; 3]> {
         self.check_link()?;
         let mut root = self.root();
         let (speed, width) = link_speed_width(root.read32(ROOT_LINK)?);
@@ -575,7 +563,30 @@ impl<R: Registers> Rc<R> {
         let [_, peripherals, _] = bars;
         let chip = self.map_page(peripherals.pci)?.read32(RP1_CHIP);
         println!("pcie: rp1: chip {chip:#010x}");
-        if chip == RP1_CHIP_ID { Ok(()) } else { Err("rp1 has the wrong chip id") }
+        if chip == RP1_CHIP_ID { Ok(bars) } else { Err("rp1 has the wrong chip id") }
+    }
+
+    /// Let the device's accesses in, with the byte order this CPU uses, and
+    /// print how the firmware left the two registers.
+    fn allow_inbound(&self) -> Result<()> {
+        self.check_link()?;
+        let control = self.regs.read32(MISC_CTRL);
+        let order = self.regs.read32(INBOUND_BYTE_ORDER);
+        println!("pcie: from the firmware: misc_ctrl {control:#010x}, 0x188 {order:#010x}");
+        self.change(MISC_CTRL, 0, MISC_CTRL_INBOUND)?;
+        self.change(INBOUND_BYTE_ORDER, INBOUND_BYTE_ORDER_WINDOW_2, 0)
+    }
+
+    /// Turn the bits `off` of a register off and the bits `on` on, unless they
+    /// are so already.
+    fn change(&self, reg: usize, off: u32, on: u32) -> Result<()> {
+        let before = self.regs.read32(reg);
+        let wanted = before & !off | on;
+        if before == wanted || self.regs.write32_and_wait(reg, wanted) & (off | on) == on {
+            Ok(())
+        } else {
+            Err("a root complex register didn't take a write")
+        }
     }
 }
 
@@ -600,13 +611,13 @@ struct RootPort<'a, R>(&'a Rc<R>);
 
 impl<R: Registers> ConfigSpace for RootPort<'_, R> {
     fn read32(&mut self, reg: usize) -> Result<u32> {
-        pci::check_register(reg)?;
+        check_register(reg)?;
         self.0.check_link()?;
         Ok(self.0.regs.read32(reg))
     }
 
     fn write32(&mut self, reg: usize, value: u32) -> Result<()> {
-        pci::check_register(reg)?;
+        check_register(reg)?;
         self.0.check_link()?;
         self.0.regs.write32(reg, value);
         Ok(())
@@ -615,51 +626,103 @@ impl<R: Registers> ConfigSpace for RootPort<'_, R> {
 
 /// Print where the device's MSI-X capability and its table are.
 fn report_msix(device: &mut impl ConfigSpace) -> Result<()> {
-    let Some(reg) = device.capability(pci::CAP_MSIX)? else {
+    let Some(Msix { reg, vectors, enabled, table_bar, table_offset }) = device.msix()? else {
         println!("pcie: msi-x: no capability");
         return Ok(());
     };
-    let control = device.read32(reg)?;
-    let table = device.read32(reg + 4)?;
     println!(
-        "pcie: msi-x: at {reg:#x}, {} vectors, enabled {}, masked {}, table in bar {} at {:#x}",
-        (control >> 16 & 0x7ff) + 1,
-        control >> 31,
-        control >> 30 & 1,
-        table & 0b111,
-        table & !0b111,
+        "pcie: msi-x: at {reg:#x}, {vectors} vectors, enabled {}, table in bar {table_bar} at {table_offset:#x}",
+        u8::from(enabled),
     );
     Ok(())
 }
 
+/// RP1, once it is where the device tree has it, with what its interrupts need
+/// of the link.  This is the only access to its config space.
+pub struct Rp1<R = Mmio> {
+    rc: Rc<R>,
+    bars: [Bar; 3],
+    inbound: [Option<Inbound>; INBOUND_WINDOWS],
+}
+
+impl<R: Registers> Rp1<R> {
+    fn new(mut rc: Rc<R>, layout: &Layout) -> Result<Self> {
+        let bars = rc.place_rp1(layout)?;
+        Ok(Self { rc, bars, inbound: layout.inbound })
+    }
+
+    /// Map the page of RP1's peripherals at `offset`.
+    pub fn map_peripherals(&self, offset: u64) -> Result<R> {
+        let [_, peripherals, _] = self.bars;
+        if offset >= u64::from(peripherals.size) {
+            return Err("no such rp1 peripheral");
+        }
+        self.rc.map_page(peripherals.pci + offset)
+    }
+
+    pub fn msix(&mut self) -> Result<Msix> {
+        self.rc.msix()?.ok_or("rp1 has no msi-x capability")
+    }
+
+    pub fn map_msix_table(&self, msix: &Msix) -> Result<R> {
+        let bar = self.bars.get(msix.table_bar).ok_or("rp1's msi-x table is in no known bar")?;
+        let offset = u64::from(msix.table_offset);
+        let len = msix.table_len();
+        if len > PAGE_SIZE_4K || offset + len as u64 > u64::from(bar.size) {
+            return Err("rp1's msi-x table doesn't fit its bar or a page");
+        }
+        self.rc.map_page(bar.pci + offset)
+    }
+
+    pub fn enable_msix(&mut self, msix: &Msix) -> Result<()> {
+        self.rc.set_msix(msix, true)
+    }
+
+    /// The CPU address that RP1 reaches at the PCI address `pci`.
+    pub fn inbound_address(&self, pci: u64) -> Option<u64> {
+        self.inbound.iter().flatten().find_map(|window| window.translate(pci))
+    }
+
+    /// Have the root complex let RP1's accesses in.  RP1 makes none until
+    /// [`Rp1::set_bus_master`] lets it.
+    pub fn allow_inbound(&self) -> Result<()> {
+        self.rc.allow_inbound()
+    }
+
+    /// Let RP1 start accesses of its own, which its messages are, or stop it.
+    pub fn set_bus_master(&mut self, on: bool) -> Result<()> {
+        let (off, on) = if on { (0, COMMAND_MASTER) } else { (COMMAND_MASTER, 0) };
+        self.rc.change_command(off, on)
+    }
+}
+
+/// RP1's node, which has no name of its own to look for.
+pub fn find_rp1(dt: &DeviceTree) -> Option<Node> {
+    dt.parent(&dt.find_compatible(RP1_PART).next()?)
+}
+
 /// The enabled root complex that RP1 is behind.  The firmware can enable the one
 /// for the NVMe drive too, which comes first in the tree.
-fn find(dt: &DeviceTree) -> Option<Node> {
-    let rp1_part = dt.find_compatible(RP1_PART).next()?;
-    successors(dt.parent(&rp1_part), |node| dt.parent(node))
+pub fn find(dt: &DeviceTree) -> Option<Node> {
+    successors(find_rp1(dt), |node| dt.parent(node))
         .find(|node| dt.node_is_compatible(node, COMPATIBLE))
         .filter(|node| dt.node_is_enabled(node))
 }
 
-/// Put RP1 where the device tree says it is.  Returns whether it answers there;
+/// Put RP1 where the device tree says it is.  Returns it if it answers there;
 /// if not, no address of RP1's may be used.  Does nothing on a machine without
 /// the root complex.
-pub fn init(dt: &DeviceTree) -> bool {
-    let Some(node) = find(dt) else {
-        return false;
-    };
-    let place = |layout| Rc::new(dt, node)?.place_rp1(&layout);
-    match Layout::new(dt, node).and_then(place) {
-        Ok(()) => true,
-        Err(msg) => {
-            println!("pcie: rp1 can't be used: {msg}");
-            false
-        }
-    }
+pub fn init(dt: &DeviceTree) -> Option<Rp1> {
+    let node = find(dt)?;
+    let place = |layout: Layout| Rp1::new(Rc::new(dt, node)?, &layout);
+    Layout::new(dt, node)
+        .and_then(place)
+        .inspect_err(|msg| println!("pcie: rp1 can't be used: {msg}"))
+        .ok()
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -678,6 +741,14 @@ mod tests {
     /// BAR sizes that fit the tree's range for RP1, which leaves BAR0's open.
     const BAR_SIZES: [u32; 6] = [0x4000, 0x40_0000, 0x1_0000, 0, 0, 0];
 
+    /// RP1's MSI-X table in BAR0, and its interrupt configuration in BAR1.
+    const TABLE_LEN: usize = 61 * 16;
+    const CONFIGURATION: u64 = 0x10_8008;
+    const RAW_STATUS: u64 = 0x10_8108;
+
+    const MIP: u64 = 0x10_0013_0000;
+    const MIP_LEN: u64 = 0xc0;
+
     fn stock_layout() -> Layout {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         Layout::new(&dt, find(&dt).unwrap()).unwrap()
@@ -687,19 +758,48 @@ mod tests {
         RangeMapping { child_bus_addr: pci, parent_bus_addr: cpu, len }
     }
 
-    /// The root complex and RP1 as the firmware leaves them.  It checks that
-    /// each access is one the hardware can take, and records the writes.
-    struct Board {
-        regs: HashMap<usize, u32>,
-        config: HashMap<usize, u32>,
+    /// One of RP1's interrupt sources: its configuration, whether its device
+    /// raises it, and whether RP1 waits for an acknowledgement.
+    #[derive(Clone, Copy, Default)]
+    pub struct Source {
+        pub configuration: u32,
+        pub raised: bool,
+        waiting: bool,
+        was_active: bool,
+    }
+
+    /// The root complex, RP1 and the MIP as the firmware leaves them.  It checks
+    /// that each access is one the hardware can take, and records the writes to
+    /// the root complex by offset, and others by CPU address.
+    pub struct Board {
+        pub regs: HashMap<usize, u32>,
+        pub config: HashMap<usize, u32>,
         bar_sizes: [u32; 6],
         chip: u32,
-        writes: Vec<(usize, u32)>,
+        pub writes: Vec<(usize, u32)>,
         chip_reads: usize,
+
+        pub sources: [Source; 64],
+        pub table: [u32; TABLE_LEN / 4],
+
+        /// The MIP's registers, and the writes that nothing shows to have arrived.
+        pub mip: HashMap<u64, u32>,
+        mip_on_its_way: Vec<(u64, u32)>,
+
+        /// The GIC's enabled and pending interrupts.
+        pub gic_enabled: Vec<usize>,
+        pub gic_pending: Vec<usize>,
+
+        /// Why messages didn't become interrupts, and how many RP1 sent.
+        pub lost: Vec<&'static str>,
+        pub messages: usize,
+
+        /// Messages sent from now on vanish.
+        pub drop_messages: bool,
     }
 
     impl Board {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let mut regs = HashMap::from([
                 (PCIE_STATUS, LINK_UP),
                 (ROOT_LINK, 0x7042_0000),
@@ -718,12 +818,29 @@ mod tests {
                 (0x18, 0x8040_0000),
                 (0x34, 0xb0),
                 (0xb0, 0x003c_0011),
+                (0xb4, 0),
             ]);
             let (bar_sizes, chip) = (BAR_SIZES, RP1_CHIP_ID);
-            Self { regs, config, bar_sizes, chip, writes: vec![], chip_reads: 0 }
+            Self {
+                regs,
+                config,
+                bar_sizes,
+                chip,
+                writes: vec![],
+                chip_reads: 0,
+                sources: [Source::default(); 64],
+                table: [0; TABLE_LEN / 4],
+                mip: HashMap::new(),
+                mip_on_its_way: vec![],
+                gic_enabled: vec![],
+                gic_pending: vec![],
+                lost: vec![],
+                messages: 0,
+                drop_messages: false,
+            }
         }
 
-        fn reg(&self, reg: usize) -> u32 {
+        pub fn reg(&self, reg: usize) -> u32 {
             self.regs.get(&reg).copied().unwrap_or(0)
         }
 
@@ -782,56 +899,179 @@ mod tests {
                     let size = self.bar_sizes[(reg - 0x10) / 4];
                     if size == 0 { 0 } else { value & !(size - 1) }
                 }
+                0xb0 => value & 0xc000_0000 | self.config(0xb0) & 0x3fff_ffff,
                 _ => panic!("a write to config register {reg:#x}"),
             };
             self.config.insert(reg, kept);
         }
 
-        /// Read RP1 at a CPU address, which has to lead to its chip ID.
-        fn read_memory(&mut self, cpu: u64) -> u32 {
+        /// The BAR of RP1's that a CPU address leads to, and the offset there.
+        fn rp1_place(&self, cpu: u64) -> (usize, u64) {
             let window = self.outbound(0).unwrap();
             let pci = cpu - window.cpu + window.pci;
             assert!(cpu >= window.cpu && cpu - window.cpu < window.size);
             let (range, mib) = (self.reg(ROOT_MEMORY_RANGE), pci >> 20);
             assert!((u64::from(range >> 4 & 0xfff)..=u64::from(range >> 20)).contains(&mib));
             assert_eq!(self.reg(0x04), 0b110, "the root port's command");
-            assert_eq!(self.config(0x04) & 0xffff, 0b010, "rp1's command");
-            assert_eq!(pci, u64::from(self.config(0x14)));
-            self.chip_reads += 1;
-            self.chip
+            assert_ne!(self.config(0x04) & 0b010, 0, "rp1 doesn't answer");
+            (0..3)
+                .find_map(|n| {
+                    let offset = pci.checked_sub(u64::from(self.config(0x10 + 4 * n)))?;
+                    (offset < u64::from(self.bar_sizes[n])).then_some((n, offset))
+                })
+                .expect("no bar there")
+        }
+
+        fn is_mip(cpu: u64) -> bool {
+            (MIP..MIP + MIP_LEN).contains(&cpu)
+        }
+
+        fn read_memory(&mut self, cpu: u64) -> u32 {
+            if Self::is_mip(cpu) {
+                for (reg, value) in core::mem::take(&mut self.mip_on_its_way) {
+                    self.mip.insert(reg, value);
+                }
+                return self.mip_reg(cpu - MIP);
+            }
+            match self.rp1_place(cpu) {
+                (0, offset) => self.table[offset as usize / 4],
+                (1, 0) => {
+                    self.chip_reads += 1;
+                    self.chip
+                }
+                (1, RAW_STATUS) => (0..32).map(|n| u32::from(self.is_active(n)) << n).sum::<u32>(),
+                (1, offset @ CONFIGURATION..RAW_STATUS) => {
+                    self.sources[(offset - CONFIGURATION) as usize / 4].configuration
+                }
+                place => panic!("a read of rp1 at {place:x?}"),
+            }
+        }
+
+        fn write_memory(&mut self, cpu: u64, value: u32) {
+            self.writes.push((cpu as usize, value));
+            if Self::is_mip(cpu) {
+                self.mip_on_its_way.push((cpu - MIP, value));
+                return;
+            }
+            match self.rp1_place(cpu) {
+                (0, offset) => self.table[offset as usize / 4] = value,
+                (1, offset @ CONFIGURATION..RAW_STATUS) => {
+                    let n = (offset - CONFIGURATION) as usize / 4;
+                    let source = &mut self.sources[n];
+                    source.configuration = value & 0b1011;
+                    source.waiting &= value & 0b100 == 0;
+                    self.look_at(n);
+                }
+                place => panic!("a write to rp1 at {place:x?}"),
+            }
+        }
+
+        fn mip_reg(&self, reg: u64) -> u32 {
+            self.mip.get(&reg).copied().unwrap_or(0)
+        }
+
+        fn is_active(&self, n: usize) -> bool {
+            self.sources[n].raised || self.sources[n].configuration & 0b10 != 0
+        }
+
+        /// Raise or drop a source, as its device does.
+        pub fn set_raised(&mut self, n: usize, raised: bool) {
+            self.sources[n].raised = raised;
+            self.look_at(n);
+        }
+
+        /// Send a message if source `n` calls for one: whenever it is active and
+        /// not waiting for an acknowledgement, or without IACK_EN when it becomes
+        /// active.
+        fn look_at(&mut self, n: usize) {
+            let active = self.is_active(n) && self.sources[n].configuration & 1 != 0;
+            let source = &mut self.sources[n];
+            let became_active = active && !source.was_active;
+            source.was_active = active;
+            let acknowledges = source.configuration & 0b1000 != 0;
+            if active && if acknowledges { !source.waiting } else { became_active } {
+                source.waiting = acknowledges;
+                self.messages += 1;
+                if let Err(why) = self.send(n) {
+                    self.lost.push(why);
+                }
+            }
+        }
+
+        /// Follow the message of vector `n` to the GIC.
+        fn send(&mut self, n: usize) -> core::result::Result<(), &'static str> {
+            let check = |ok, why| if ok { Ok(()) } else { Err(why) };
+            let entry = &self.table[4 * n..4 * n + 4];
+            check(!self.drop_messages, "dropped")?;
+            check(self.config(0xb0) >> 30 == 0b10, "msi-x is off")?;
+            check(entry[3] & 1 == 0, "the vector is masked")?;
+            check(self.config(0x04) & 0b100 != 0, "rp1 may not start accesses")?;
+            check(self.reg(MISC_CTRL) & 1 << 12 != 0, "inbound accesses are off")?;
+            check(self.reg(INBOUND_BYTE_ORDER) & 0b1100 == 0, "the byte order is wrong")?;
+            let window = self.config_window_3().ok_or("no window")?;
+            let to = window.translate(join(entry[0], entry[1])).ok_or("outside the window")?;
+            check(to == MIP, "not to the mip")?;
+
+            let data = entry[2] as usize;
+            let (word, bit) = ((data as u64) / 32 * 0x10, 1 << (data % 32));
+            check(self.mip_reg(0x20 + word) & bit != 0, "the mip has a level")?;
+            check(self.mip_reg(0x60 + word) & bit != 0, "the firmware gets it too")?;
+            check(self.mip_reg(0x40 + word) & bit == 0, "masked at the mip")?;
+            check(self.gic_enabled.contains(&(160 + data)), "disabled at the gic")?;
+            if !self.gic_pending.contains(&(160 + data)) {
+                self.gic_pending.push(160 + data);
+            }
+            Ok(())
+        }
+
+        fn config_window_3(&self) -> Option<Inbound> {
+            Inbound::decode(Inbound::registers(3).map(|reg| self.reg(reg))).unwrap()
         }
     }
 
-    /// The board's registers: the root complex's, or RP1's at a CPU address.
-    struct FakeRegisters {
-        board: Shared<RefCell<Board>>,
-        rp1_at: Option<u64>,
+    /// The board's registers: the root complex's, or others at a CPU address.
+    pub struct FakeRegisters {
+        pub board: Shared<RefCell<Board>>,
+        at: Option<u64>,
     }
 
     impl Registers for FakeRegisters {
         fn read32(&self, offset: usize) -> u32 {
             let mut board = self.board.borrow_mut();
-            match self.rp1_at {
+            match self.at {
                 Some(cpu) => board.read_memory(cpu + offset as u64),
                 None => board.read(offset),
             }
         }
 
         fn write32(&self, offset: usize, value: u32) {
-            assert_eq!(self.rp1_at, None);
-            self.board.borrow_mut().write(offset, value);
+            let mut board = self.board.borrow_mut();
+            match self.at {
+                Some(cpu) => board.write_memory(cpu + offset as u64, value),
+                None => board.write(offset, value),
+            }
         }
 
         fn map(&self, range: PhysRange) -> Result<Self> {
-            Ok(Self { board: self.board.clone(), rp1_at: Some(range.start.addr()) })
+            Ok(Self { board: self.board.clone(), at: Some(range.start.addr()) })
         }
+    }
+
+    /// RP1 where the tree has it, on a board the firmware left as `board`.
+    pub fn placed_rp1(board: Board) -> (Rp1<FakeRegisters>, Shared<RefCell<Board>>) {
+        let board = Shared::new(RefCell::new(board));
+        let rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
+        let rp1 = Rp1::new(rc, &stock_layout()).ok().unwrap();
+        board.borrow_mut().writes.clear();
+        (rp1, board)
     }
 
     /// Run the whole sequence on `board`.
     fn place_rp1(board: Board) -> (Result<()>, Board) {
         let board = Shared::new(RefCell::new(board));
-        let result = Rc { regs: FakeRegisters { board: board.clone(), rp1_at: None } }
-            .place_rp1(&stock_layout());
+        let result = Rc { regs: FakeRegisters { board: board.clone(), at: None } }
+            .place_rp1(&stock_layout())
+            .map(|_| ());
         (result, Shared::into_inner(board).unwrap().into_inner())
     }
 
@@ -844,7 +1084,7 @@ mod tests {
 
         let pi4 = DeviceTree::new(RPI4_DTB).unwrap();
         assert!(find(&pi4).is_none());
-        assert!(!init(&pi4));
+        assert!(init(&pi4).is_none());
     }
 
     #[test]
@@ -1136,9 +1376,31 @@ mod tests {
     }
 
     #[test]
+    fn inbound_accesses_are_let_in_and_other_bits_kept() {
+        for (control, order, writes) in [
+            (0x0030_0480, 0x0000_000d, &[(0x4008, 0x0030_1480), (0x0188, 1)][..]),
+            (0x0030_1480, 0x0000_0001, &[]),
+        ] {
+            let mut board = Board::new();
+            board.regs.extend([(MISC_CTRL, control), (INBOUND_BYTE_ORDER, order)]);
+            let (rp1, board) = placed_rp1(board);
+            assert_eq!(rp1.allow_inbound(), Ok(()));
+            assert_eq!(board.borrow().writes, writes);
+        }
+    }
+
+    #[test]
+    fn inbound_windows_lead_to_the_mip_and_memory() {
+        let (rp1, _) = placed_rp1(Board::new());
+        assert_eq!(rp1.inbound_address(0xff_ffff_f000), Some(MIP));
+        assert_eq!(rp1.inbound_address(0xff_ffff_efff), None);
+        assert_eq!(rp1.inbound_address(0x10_0000_1000), Some(0x1000));
+    }
+
+    #[test]
     fn config_space_needs_the_bus_numbers() {
         let board = Shared::new(RefCell::new(Board::new()));
-        let mut rc = Rc { regs: FakeRegisters { board: board.clone(), rp1_at: None } };
+        let mut rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
         assert!(rc.id().is_err());
         assert!(rc.write32(4, 0).is_err());
         assert!(rc.map_page(0).is_err());
