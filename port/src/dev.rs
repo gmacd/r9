@@ -12,9 +12,11 @@
 //! record with [`stat`](Dev::stat), and a read of a directory's Chan
 //! returns whole records.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, Qid};
+use crate::chan::{Chan, Node, Private, Qid};
 
 /// The most bytes a path holds: the limit the open path enforces.
 pub const PATH_MAX: usize = 256;
@@ -143,21 +145,42 @@ pub const OWNER: &str = "r9";
 
 /// A device: the files it serves in its own tree.  Every operation
 /// defaults to failing, so a device implements only what it serves.
+///
+/// A device may keep a state for each Chan, a [`Private`].  It makes one for a
+/// new Chan in [`attach`](Dev::attach), [`walk`](Dev::walk),
+/// [`clone`](Dev::clone) and [`create`](Dev::create), and gets each back
+/// exactly once: by [`close`](Dev::close) from a Chan that was opened or
+/// created, by [`release`](Dev::release) from any other, or by
+/// [`remove`](Dev::remove).  A step that fails keeps no state it made.
+///
+/// Every operation is called in process context with interrupts enabled and no
+/// name-space lock held, and may sleep.
 pub trait Dev: Sync {
-    /// The qid of the device's root, where the walk of a `#` name starts.
-    /// `spec` is what the name holds between the device letter and its
-    /// first `/`, and its meaning is the device's own.  The default refuses,
-    /// for a device with no root to walk.
-    fn attach(&self, _spec: &[u8]) -> crate::Result<Qid> {
+    /// The device's root, where the walk of a `#` name starts, for one new
+    /// Chan.  `spec` is what the name holds between the device letter and its
+    /// first `/`, and its meaning is the device's own.  The root is in the
+    /// tree of instance 0: a device with more trees makes the Chans of their
+    /// roots itself, with [`Chan::root`] and a [`new_instance`].  The default
+    /// refuses, for a device with no root to walk.
+    fn attach(&self, _spec: &[u8]) -> crate::Result<Node> {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// The qid of the child `elem` of the directory `dir`, or an error
+    /// The child `elem` of the directory `dir` for one new Chan, or an error
     /// when the device holds no such child: the device is served the
     /// directory's Chan as well as the element, so a device with more
-    /// than one directory can tell them apart.
-    fn walk(&self, _dir: &Chan, _elem: &[u8]) -> crate::Result<Qid> {
+    /// than one directory can tell them apart.  The state of `dir` stays its
+    /// own.
+    fn walk(&self, _dir: &Chan, _elem: &[u8]) -> crate::Result<Node> {
         Err(ERR_NOENT)
+    }
+
+    /// The state for a second Chan, not open, on the file `chan` names, for 9P
+    /// a walk of no names to a new fid.  `chan` is one the name space holds,
+    /// which is never open.  The default is none, for a device that knows a
+    /// file by its qid.
+    fn clone(&self, _chan: &Chan) -> crate::Result<Private> {
+        Ok(Private::None)
     }
 
     /// Write the 9P2000 stat record of `chan` into `buf`, returning its
@@ -171,6 +194,7 @@ pub trait Dev: Sync {
     /// That is `chan`, or, for a file that stands for another one, a Chan
     /// that is open already and keeps the mode it has: the device must check
     /// the access `mode` asks for against that one, and fail when it is more.
+    /// `chan` then drops, and is released, as it is when the open fails.
     /// For a directory it is always `chan`, which may hold a union.  The
     /// device serves [`OTRUNC`](crate::syscall::OTRUNC) here and
     /// [`ORCLOSE`](crate::syscall::ORCLOSE) in its [`close`](Dev::close), or
@@ -181,7 +205,8 @@ pub trait Dev: Sync {
 
     /// Make the file `name` in the directory `dir` with the permissions
     /// `perm`, where [`DMDIR`](ninep::DMDIR) asks for a directory, and return
-    /// a Chan for it, made with [`Chan::child`] and open with `mode`.  Fails
+    /// a Chan for it, made with [`Chan::child`] and open with `mode`.  The
+    /// state of `dir` stays its own, so the new Chan needs another.  Fails
     /// with [`ERR_EXISTS`] when the directory holds the name.
     fn create(
         &self,
@@ -193,14 +218,25 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Close `chan`, which was opened or created: a Chan that was only walked
-    /// to is dropped without this.  The default does nothing and succeeds: a
-    /// device with no close action serves every Chan it opens, and no device
-    /// fails a close, so the last reference to a Chan can run its device's
-    /// close as it drops.
+    /// Close `chan`, which was opened or created, and take back its state: a
+    /// Chan that was not is [released](Dev::release) instead.  The default does
+    /// nothing and succeeds: a device with no close action serves every Chan it
+    /// opens, and no device fails a close, so the last reference to a Chan can
+    /// run its device's close as it drops.
+    ///
+    /// The process that calls this may be ending, and may have no descriptor,
+    /// name-space or environment group by then, so a close must not ask for
+    /// them.  A device that waits for another process to answer must not wait
+    /// for one that cannot, such as the caller itself: a process may hold the
+    /// last reference to a file it serves.
     fn close(&self, _chan: &Chan) -> crate::Result<()> {
         Ok(())
     }
+
+    /// Take back the state of `chan`, which is going away and was never
+    /// opened.  The default does nothing.  What [`close`](Dev::close) says of
+    /// the process that calls it holds here too.
+    fn release(&self, _chan: &Chan) {}
 
     /// Read up to `buf.len()` bytes from `chan` at `offset` into `buf`,
     /// returning the number read; zero is the end of the file.  The
@@ -223,8 +259,13 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Remove the file `chan` names, which need not be open.
-    fn remove(&self, _chan: &Chan) -> crate::Result<()> {
+    /// Remove the file `chan` names, which need not be open, and take back
+    /// the state of `chan`, whether the remove succeeds or fails: a 9P remove
+    /// clunks either way.  The Chan is not closed or released after this.  A
+    /// remove that fails leaves the file, for another walk to find.  The
+    /// default takes the state back and refuses.
+    fn remove(&self, chan: &Chan) -> crate::Result<()> {
+        take_back(self, chan);
         Err(ERR_UNSUPPORTED)
     }
 
@@ -232,6 +273,16 @@ pub trait Dev: Sync {
     /// served yet.
     fn wstat(&self, _chan: &Chan, _buf: &[u8]) -> crate::Result<()> {
         Err(ERR_UNSUPPORTED)
+    }
+}
+
+/// Close `chan` when it is open and release it otherwise.  No device fails a
+/// close, so its result has nowhere to go.
+fn take_back(dev: &(impl Dev + ?Sized), chan: &Chan) {
+    if chan.mode().is_some() {
+        let _ = dev.close(chan);
+    } else {
+        dev.release(chan);
     }
 }
 
@@ -299,15 +350,32 @@ pub const FB: usize = 9;
 #[cfg(test)]
 pub const COUNTING: usize = 10;
 
-/// The qid of the child `elem` of the directory `dir`, or an error when
-/// the device holds no such child.
-pub fn walk(dev: usize, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
-    DEVICES[dev].dev.walk(dir, elem)
+/// The number the next instance of a device takes.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// A number for a new tree of a device, which no tree has had: files of two
+/// instances are different places, whatever their qids.  0 is for a device
+/// that has one tree.
+pub fn new_instance() -> u64 {
+    NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The qid of the root of the device `dev`, attached with `spec`.
-pub fn attach(dev: usize, spec: &[u8]) -> crate::Result<Qid> {
-    DEVICES[dev].dev.attach(spec)
+/// A new Chan, reached by `name` and not open, for the child `elem` of the
+/// directory `dir`, or an error when the device holds no such child.
+pub fn walk(dir: &Chan, elem: &[u8], name: &[u8]) -> crate::Result<Arc<Chan>> {
+    dir.sibling(DEVICES[dir.dev()].dev.walk(dir, elem)?, name)
+}
+
+/// A new Chan, reached by `name` and not open, for the root of the device
+/// `dev`, attached with `spec`.
+pub fn attach(dev: usize, spec: &[u8], name: &[u8]) -> crate::Result<Arc<Chan>> {
+    Chan::root(dev, 0, DEVICES[dev].dev.attach(spec)?, name)
+}
+
+/// The state of a second Chan on the file `chan` names, for
+/// [`Chan::again`] and [`Chan::of_union`], which make that Chan.
+pub(crate) fn clone(chan: &Chan) -> crate::Result<Private> {
+    DEVICES[chan.dev()].dev.clone(chan)
 }
 
 /// Write the 9P2000 stat record of `chan` into `buf`, asking its device.
@@ -346,14 +414,22 @@ pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Ar
     Ok(made)
 }
 
-/// Remove the file `chan` names, asking its device.
-pub fn remove(chan: &Chan) -> crate::Result<()> {
-    DEVICES[chan.dev()].dev.remove(chan)
+/// Remove the file `chan` names, asking its device, which takes back what it
+/// keeps for `chan` even when it fails, as [`Dev::remove`] says: nothing more
+/// can be done with `chan`, so this takes the caller's reference to it.  A
+/// remove by way of another reference fails.
+pub fn remove(chan: Arc<Chan>) -> crate::Result<()> {
+    if !chan.set_gone() {
+        return Err(ERR_NOENT);
+    }
+    DEVICES[chan.dev()].dev.remove(&chan)
 }
 
-/// Close the file `chan` names, asking its device.
-pub fn close(chan: &Chan) -> crate::Result<()> {
-    DEVICES[chan.dev()].dev.close(chan)
+/// Give back to its device what it keeps for `chan`, for the last reference as
+/// it drops, which must be with interrupts enabled.
+pub(crate) fn give_back(chan: &Chan) {
+    debug_assert!(crate::arch::islo(), "a Chan dropped with interrupts masked");
+    take_back(DEVICES[chan.dev()].dev, chan);
 }
 
 /// Read up to `buf.len()` bytes from the file `chan` names at `offset`
@@ -385,7 +461,7 @@ pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
 /// length a device's files carry in it.
 pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> ninep::Stat<'a> {
     ninep::Stat {
-        ty: qid.ty,
+        ty: qid.ty as u16,
         dev: dev as u32,
         qid,
         mode: if qid.is_dir() { ninep::DMDIR } else { 0 },
@@ -401,8 +477,9 @@ pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> 
 
 /// The most bytes a stat record holds: the header's bytes plus four
 /// strings of [`NAME_LEN`](crate::chan::NAME_LEN) bytes each with their
-/// terminators — the bound the directory read's scratch buffer holds.
-pub(crate) const RECORD_MAX: usize = ninep::HEADER_LEN + 4 * (crate::chan::NAME_LEN + 1);
+/// lengths — the bound the directory read's scratch buffer holds.
+pub(crate) const RECORD_MAX: usize =
+    ninep::HEADER_LEN + 4 * (ninep::STR_HEADER_LEN + crate::chan::NAME_LEN);
 
 /// Write the stat records of the directory's children into `buf`,
 /// returning the bytes written: whole records, as many as fit, the

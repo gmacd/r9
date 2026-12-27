@@ -202,10 +202,14 @@ unsafe fn arch_monotonic_ns() -> u64 {
 #[cfg(test)]
 unsafe fn arch_context_new(_ctx: *mut ArchContext, _stack: usize, _entry: extern "C" fn() -> !) {}
 
+/// The switch masks interrupts for the process that leaves, and the one that
+/// runs meanwhile has them enabled.
 #[cfg(test)]
 unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {
     if let Some(preempt) = TEST_PREEMPT.take() {
+        let masked = TEST_MASKED.replace(false);
         (preempt.other)();
+        TEST_MASKED.set(masked);
     }
 }
 

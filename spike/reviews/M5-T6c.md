@@ -34,3 +34,37 @@ copied under the table lock, the status widths, modes, and the changed
 tests.
 
 Verdict: approve
+
+## Round 2: fixes, and review of ps and kill
+
+A third claude-opus-5-6 agent fixed notes 1, 2, 3, 6, 8, 9, 10, 11 and
+12 and reviewed `user/ps`, `user/kill` and init's checks, which qwen-4
+had written. Notes 4, 5 and 7 are S-15, S-17 and a doc line.
+
+Found in the user programs and fixed:
+- BLOCKER: every failed open, read or parse was skipped as "process
+  gone". Only `process does not exist` is skipped now.
+- BLOCKER: `kill -x 5 foo` killed 5 and then reported a usage error.
+  All pids are parsed first.
+- The `ps` check matched the last word of a line and no pid; it now
+  checks pids, columns and order. New checks: `kill kill` prints
+  nothing, `kill -x` of a gone pid, a bad operand kills nothing.
+- `kill`'s helper for finding its own pid leaked a descriptor and
+  awaited any child.
+
+Left:
+- `kill` learns its own pid from a forked helper; another `ps` can see
+  the helper as a second `kill`. The console device should give the
+  caller's pid, as Plan 9's `#c/pid` does (M6).
+- `ps` and `kill` exit successfully when descriptor 1 fails.
+- `status` holds 27 bytes of a name, so `kill` never matches a longer
+  one.
+- The `/proc` helpers are copied between `ps`, `kill` and init (M6,
+  into libr9).
+
+Checks: gate ok; virt 40/40 and raspi4b 20/20 after the fixes; gate ok
+again by the planner. `init died: killed` shown by hand on virt only.
+Not verified: a bad directory record, names with spaces or over 27
+bytes, anything on hardware.
+
+Verdict: approve (planner, claude-fable-5-2)

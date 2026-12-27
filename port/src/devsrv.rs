@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADFD, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name};
 use crate::mcslock::IrqLock;
 use crate::syscall::{ORCLOSE, OTRUNC, OWRITE};
@@ -94,14 +94,14 @@ pub fn root_qid() -> Qid {
 
 impl Dev for Srv {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(dev::ERR_BADSPEC) }
     }
 
-    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         POSTS.with(|posts| {
             let found = posts.iter().flatten().find(|post| post.name.as_str().as_bytes() == elem);
-            found.map(Post::qid).ok_or(ERR_NOENT)
+            found.map(|post| post.qid().into()).ok_or(ERR_NOENT)
         })
     }
 
@@ -141,7 +141,7 @@ impl Dev for Srv {
         }
         let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
         let post = Post { path, name: Name::new(name)?, chan: None };
-        let chan = dir.child(post.qid(), name)?;
+        let chan = dir.child(Node::from(post.qid()), name)?;
         POSTS.with(|posts| {
             if posts.iter().flatten().any(|other| other.name.as_str() == post.name.as_str()) {
                 return Err(ERR_EXISTS);
@@ -242,8 +242,7 @@ mod tests {
     }
 
     fn walk(name: &str) -> crate::Result<Arc<Chan>> {
-        let qid = dev::walk(dev::SRV, &root(), name.as_bytes())?;
-        Ok(root().child(qid, name.as_bytes()).expect("there is memory"))
+        dev::walk(&root(), name.as_bytes(), format!("/srv/{name}").as_bytes())
     }
 
     fn open(name: &str, mode: u64) -> crate::Result<Arc<Chan>> {
@@ -251,7 +250,7 @@ mod tests {
     }
 
     fn remove(name: &str) -> crate::Result<()> {
-        dev::remove(&*walk(name)?)
+        dev::remove(walk(name)?)
     }
 
     /// The names a read of the directory lists.
@@ -264,7 +263,7 @@ mod tests {
             let stat = ninep::Stat::decode(rest).expect("a record");
             assert_eq!(stat.qid, walk(stat.name).expect("it is there").qid());
             names.push(stat.name.into());
-            rest = &rest[u16::from_le_bytes([rest[0], rest[1]]) as usize..];
+            rest = &rest[ninep::record_len(rest).expect("a size")..];
         }
         names
     }
@@ -309,7 +308,7 @@ mod tests {
         remove("x").expect("it goes");
         assert_eq!((closes(), masked_closes()), (before + 1, masked));
         assert_eq!(remove("x"), Err(ERR_NOENT));
-        assert_eq!(dev::remove(&root()), Err(ERR_UNSUPPORTED));
+        assert_eq!(dev::remove(root()), Err(ERR_UNSUPPORTED));
     }
 
     /// `ORCLOSE` on the create removes the file with the last reference to the
@@ -523,7 +522,7 @@ mod tests {
             dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
             group.close(0).expect("it closes");
             let gone = walk("x").expect("it is there");
-            let other = move || dev::remove(&gone).expect("it goes");
+            let other = move || dev::remove(gone).expect("it goes");
             let (opened, cut) = preempt_after(after, other, || open("x", mode));
             match opened {
                 Ok(opened) => {

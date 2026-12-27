@@ -600,15 +600,15 @@ pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
 
 /// Put the table back to its boot state: every slot free, an empty run
 /// queue, pids starting again at one, this CPU with no current
-/// process, no reschedule marked due, and no ticks counted.
+/// process, no reschedule marked due, and no ticks counted.  What the processes
+/// left held drops after the hold.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
-    TABLE.with(|table| {
-        *table = Table::new();
-    });
+    let left = TABLE.with(|table| core::mem::replace(table, Table::new()));
     mach().current.store(NO_PROCESS, Ordering::Relaxed);
     mach().preempt_due.store(false, Ordering::Relaxed);
     mach().slice_ticks.store(0, Ordering::Relaxed);
+    drop(left);
 }
 
 /// Make a user process with an empty descriptor group and make it this CPU's

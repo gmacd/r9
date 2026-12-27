@@ -26,25 +26,27 @@ impl Args {
         Args { bytes: [0; ARGS_LEN], len: 0 }
     }
 
-    /// The text of `args`.  A character the cut goes through is left out.
+    /// The text of `args`.  A character the cut goes through is left out, and
+    /// text that is not cut is kept whole.
     pub(super) fn join(args: &[&[u8]]) -> Args {
         let mut text = Args::new();
         for (i, arg) in args.iter().enumerate() {
-            if i > 0 {
-                text.push(b" ");
+            if (i > 0 && !text.push(b" ")) || !text.push(arg) {
+                break;
             }
-            text.push(arg);
         }
-        text.len = whole_chars(text.as_bytes()).len();
         text
     }
 
-    /// Add as much of `more` as fits.
-    fn push(&mut self, more: &[u8]) {
+    /// Add as much of `more` as fits, in whole characters when that is not
+    /// all, and return whether it is all.
+    fn push(&mut self, more: &[u8]) -> bool {
         let room = &mut self.bytes[self.len..];
-        let len = more.len().min(room.len());
-        room[..len].copy_from_slice(&more[..len]);
-        self.len += len;
+        let fits = more.len() <= room.len();
+        let more = if fits { more } else { whole_chars(&more[..room.len()]) };
+        room[..more.len()].copy_from_slice(more);
+        self.len += more.len();
+        fits
     }
 
     /// The text's bytes, which are what the process was given and may be no

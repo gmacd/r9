@@ -2,19 +2,18 @@
 //! first prints `init: hello`, then runs the file-descriptor checks, then
 //! the brk, sleep, nsec, preemption, tick, stat, boot archive, pipe,
 //! environment, descriptor device, posted file, process device and name-space
-//! checks — each
-//! leaving the data segment where it found it — then forks four children — one exits `one`, one `two`, one
-//! first writes a value to a static, forks a grandchild that reads the
-//! static, checks it sees the value the fork copied, changes its own copy
-//! of it, and exits `ok`, so the third exits `three` only if its
-//! grandchild exited `ok`, and a fourth that itself forks a child that
-//! exits `x` and collects it, twice in each of a tight loop of twenty
-//! iterations while the other children run, exiting `four` only if every
-//! await returned `x` — then awaits all four, in whatever order they
-//! finish, and, having collected exactly those four messages, reads lines
-//! from descriptor 0 and writes each back prefixed with `echo: `, until
-//! the end of the file, and exits `init: 4 children ok`; else it exits a
-//! message that says what it got.
+//! checks — each leaving the data segment where it found it — then forks four
+//! children — one exits `one`, one `two`, one first writes a value to a
+//! static, forks a grandchild that reads the static, checks it sees the
+//! value the fork copied, changes its own copy of it, and exits `ok`, so
+//! the third exits `three` only if its grandchild exited `ok`, and a fourth
+//! that itself forks a child that exits `x` and collects it, twice in each
+//! of a tight loop of twenty iterations while the other children run,
+//! exiting `four` only if every await returned `x` — then awaits all four,
+//! in whatever order they finish, and, having collected exactly those four
+//! messages, reads lines from descriptor 0 and writes each back prefixed
+//! with `echo: `, until the end of the file, and exits `init: 4 children
+//! ok`; else it exits a message that says what it got.
 
 #![no_std]
 #![no_main]
@@ -88,10 +87,10 @@ const EXEC_FAIL_ARGS: usize = 63;
 /// all exec, in milliseconds: time enough to fork them all.
 const EXEC_START_MS: i64 = 60;
 
-/// The most bytes a stat record holds: the header's 41 bytes plus four
-/// names of 256 bytes each with their terminators, the bound the kernel's
+/// The most bytes a stat record holds: the header's bytes plus four
+/// names of 256 bytes each with their lengths, the bound the kernel's
 /// record cap holds.
-const STAT_BUF_LEN: usize = 41 + 4 * (256 + 1);
+const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256);
 
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;
@@ -140,8 +139,8 @@ extern "C" fn main() {
     check_env();
     check_fd();
     check_srv();
-    check_proc();
-    check_ps_and_kill();
+    let own = check_proc();
+    check_ps_and_kill(own);
     check_namespace();
     check_watchdog();
     check_pci();
@@ -2043,40 +2042,66 @@ fn post_and_exit(fd: u64) -> ! {
 /// The most bytes a file of a process holds: its arguments.
 const PROC_BUF_LEN: usize = 128;
 
-/// The checks of `/proc`: a child execs `cat` on a pipe, where it blocks, and
-/// is found under its new name with its arguments.  Its parent is `init`, whose
-/// own status says so, and whose parent is a kernel process and cannot be
-/// killed.  Then the child is killed through its `ctl`.  A kill wakes nobody,
-/// so the end of the pipe wakes it, which alone would make `cat` exit with
-/// nothing to say.
-fn check_proc() {
-    let Some((r, w)) = libr9::pipe() else {
-        libr9::exits("init: the pipe of the check of /proc failed")
-    };
-    let child = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
-        Some(libr9::Forked::Child) => {
-            if !libr9::close(w) {
-                libr9::exits("the child did not close the pipe");
+/// A `cat` that a child execs on the read end of a new pipe, blocked there.
+struct BlockedCat {
+    r: u64,
+    w: u64,
+    pid: u64,
+    parent: u64,
+}
+
+impl BlockedCat {
+    /// Start the `cat` and wait until it sleeps under its new name.
+    fn start() -> BlockedCat {
+        let Some((r, w)) = libr9::pipe() else { libr9::exits("init: the pipe of a cat failed") };
+        let pid = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                if !libr9::close(w) {
+                    libr9::exits("the child did not close the pipe");
+                }
+                libr9::exec("/boot/bin/cat", &[fd_path(r, "", &mut [0u8; PATH_BUF_LEN])]);
+                libr9::exits("the exec of cat failed")
             }
-            libr9::exec("/boot/bin/cat", &[fd_path(r, "", &mut [0u8; PATH_BUF_LEN])]);
-            libr9::exits("the exec of cat failed")
+            Some(libr9::Forked::Parent(pid)) => pid,
+            None => libr9::exits("init: the fork for a cat failed"),
+        };
+        loop {
+            match process(pid, &mut [0u8; PROC_BUF_LEN]) {
+                Some(("cat", "Sleeping", parent)) => return BlockedCat { r, w, pid, parent },
+                Some(("init" | "cat", ..)) => libr9::sleep(1),
+                _ => libr9::exits("init: the status of a child was wrong"),
+            }
         }
-        Some(libr9::Forked::Parent(child)) => child,
-        None => libr9::exits("init: the fork for the check of /proc failed"),
-    };
+    }
+
+    /// Wake the `cat` with the end of its pipe, and check that it ends with
+    /// `want`: nothing unless it was killed.
+    fn end(self, want: &str) {
+        if !libr9::close(self.w) || !libr9::close(self.r) {
+            libr9::exits("init: the close of the pipe of a cat failed");
+        }
+        let mut msg = [0u8; AWAIT_BUF_LEN];
+        if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, want)) {
+            libr9::exits("init: a cat did not end as it should");
+        }
+    }
+}
+
+/// The checks of `/proc`, which return init's own pid: a child execs `cat` on a
+/// pipe, where it blocks, and is found under its new name with its arguments.
+/// Its parent is `init`, whose own status says so, and whose parent is a kernel
+/// process and cannot be killed.  Then the child is killed through its `ctl`.
+/// A kill wakes nobody, so the end of the pipe wakes it, which alone would make
+/// `cat` exit with nothing to say.  Last, a child kills itself.
+fn check_proc() -> u64 {
+    let cat = BlockedCat::start();
+    let (child, own) = (cat.pid, cat.parent);
     let mut buf = [0u8; PROC_BUF_LEN];
-    let own = loop {
-        match process(child, &mut buf) {
-            Some(("cat", "Sleeping", parent)) => break parent,
-            Some(("init" | "cat", ..)) => libr9::sleep(1),
-            _ => libr9::exits("init: the status of a child was wrong"),
-        }
-    };
     let Some(("init", "Running", kernel)) = process(own, &mut buf) else {
         libr9::exits("init: its own status was wrong")
     };
     let mut path = [0u8; PATH_BUF_LEN];
-    let want = [b"/boot/bin/cat ", fd_path(r, "", &mut path).as_bytes()];
+    let want = [b"/boot/bin/cat ", fd_path(cat.r, "", &mut path).as_bytes()];
     let args = read_proc(child, "/args", &mut buf).unwrap_or("").as_bytes();
     if args.strip_prefix(want[0]) != Some(want[1]) {
         libr9::exits("init: the arguments of a child were wrong");
@@ -2090,20 +2115,49 @@ fn check_proc() {
     if write_ctl(kernel, b"kill") || !last_error_is("permission denied") {
         libr9::exits("init: a kernel process was killed");
     }
-    if !write_ctl(child, b"kill") || !libr9::close(w) || !libr9::close(r) {
+    if !write_ctl(child, b"kill") {
         libr9::exits("init: the kill of a child failed");
     }
-    let mut msg = [0u8; AWAIT_BUF_LEN];
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "killed")) {
-        libr9::exits("init: a killed child did not end as killed");
-    }
+    cat.end("killed");
     if read_proc(child, "/status", &mut buf).is_some()
         || !last_error_is("process does not exist")
         || proc_lists(child)
     {
         libr9::exits("init: /proc held a process that ended");
     }
+    check_own_ctl();
     libr9::println!("proc: ok");
+    own
+}
+
+/// A child that writes `kill` to its own `ctl` ends as `killed` and never
+/// returns from the write.  It has its pid from its parent, through a pipe.
+fn check_own_ctl() {
+    let Some((r, w)) = libr9::pipe() else {
+        libr9::exits("init: the pipe of the check of its own ctl failed")
+    };
+    let child = match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            let mut pid = [0u8; 8];
+            if libr9::read(r, &mut pid) != Some(pid.len()) {
+                libr9::exits("the child did not get its pid");
+            }
+            write_ctl(u64::from_le_bytes(pid), b"kill");
+            libr9::exits("not killed")
+        }
+        Some(libr9::Forked::Parent(child)) => child,
+        None => libr9::exits("init: the fork for the check of its own ctl failed"),
+    };
+    if !libr9::write_all(w, &child.to_le_bytes()) {
+        libr9::exits("init: the write of a child's pid failed");
+    }
+    let mut msg = [0u8; AWAIT_BUF_LEN];
+    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "killed")) {
+        libr9::exits("init: a child that killed itself did not end as killed");
+    }
+    if !libr9::close(r) || !libr9::close(w) {
+        libr9::exits("init: the close of the pipe of a child failed");
+    }
 }
 
 /// The path in `/proc` of the process `pid`, with `end` after it.
@@ -2181,208 +2235,105 @@ fn proc_lists(pid: u64) -> bool {
 /// state, a space and the name of at most 27 bytes, the line ending.
 const PS_BUF_LEN: usize = 64 * 48;
 
-/// The checks of `ps` and `kill`: `ps` run by `exec` with its output on a
-/// pipe lists the processes; a child blocked reading an empty pipe is
-/// killed with `kill -x <pid>` run by `exec`, the pipe's write end then
-/// closed to wake it, and it ends as `killed`; `kill cat` run by `exec`
-/// while a `cat` is blocked prints the one line for that child; and
-/// `ps x` and `kill` with no arguments say how they are used.  None is
-/// timed.
-fn check_ps_and_kill() {
-    check_ps_lists();
+/// The checks of `ps` and `kill`, for init whose pid is `own`.  None is timed.
+fn check_ps_and_kill(own: u64) {
+    check_ps_lists(own);
     check_kill_x_kills();
     check_kill_name_prints();
     run("/boot/bin/ps", &["x"], "usage");
     run("/boot/bin/kill", &[], "usage");
 }
 
-/// `ps` run by `exec` with its output on a pipe: the listing holds a line
-/// whose name is `init` and a line whose name is `ps`, and `ps` exits
-/// well.
-fn check_ps_lists() {
-    let Some((r, w)) = libr9::pipe() else { libr9::exits("init: the pipe of the ps check failed") };
-    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+/// Run the program at `path` with `args` in a child, check that it exits well,
+/// and return what it wrote to its descriptor 1, in `buf`, and its pid.
+fn output_of<'a>(path: &str, args: &[&str], buf: &'a mut [u8; PS_BUF_LEN]) -> (&'a str, u64) {
+    let Some((r, w)) = libr9::pipe() else { libr9::exits("init: the pipe of a command failed") };
+    let child = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
         Some(libr9::Forked::Child) => {
             if libr9::dup(w, 1).is_none() || !libr9::close(w) || !libr9::close(r) {
                 libr9::exits("the child did not get ready to exec");
             }
-            libr9::exec("/boot/bin/ps", &[]);
-            libr9::exits("the exec of ps failed")
+            libr9::exec(path, args);
+            libr9::exits("the exec failed")
         }
-        Some(libr9::Forked::Parent(_)) => {}
-        None => libr9::exits("init: the fork for the ps check failed"),
-    }
+        Some(libr9::Forked::Parent(child)) => child,
+        None => libr9::exits("init: the fork for a command failed"),
+    };
     if !libr9::close(w) {
-        libr9::exits("init: the close of the ps pipe failed");
+        libr9::exits("init: the close of the pipe of a command failed");
     }
-    let mut buf = [0u8; PS_BUF_LEN];
     let mut len = 0;
     loop {
         if len == buf.len() {
-            libr9::exits("init: the ps listing was too long");
+            libr9::exits("init: a command printed too much");
         }
         match libr9::read(r, &mut buf[len..]) {
             Some(0) => break,
             Some(n) => len += n,
-            None => libr9::exits("init: the read of the ps pipe failed"),
+            None => libr9::exits("init: the read of the pipe of a command failed"),
         }
     }
     if !libr9::close(r) {
-        libr9::exits("init: the close of the ps pipe failed");
+        libr9::exits("init: the close of the pipe of a command failed");
     }
     let mut msg = [0u8; AWAIT_BUF_LEN];
     if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "")) {
-        libr9::exits("init: ps did not exit well");
+        libr9::exits("init: a command did not exit well");
     }
-    let mut saw_init = false;
-    let mut saw_ps = false;
-    for line in core::str::from_utf8(&buf[..len]).unwrap_or("").lines() {
-        match line.split_whitespace().next_back() {
-            Some("init") => saw_init = true,
-            Some("ps") => saw_ps = true,
-            _ => {}
+    (core::str::from_utf8(&buf[..len]).unwrap_or("not text"), child)
+}
+
+/// `ps` lists init, whose pid is `own`, and itself, running, each under its own
+/// pid and with its fields in their columns, and every pid is higher than the
+/// one before.
+fn check_ps_lists(own: u64) {
+    let mut buf = [0u8; PS_BUF_LEN];
+    let (text, ps) = output_of("/boot/bin/ps", &[], &mut buf);
+    let (mut last, mut saw_init, mut saw_ps) = (0, false, false);
+    for line in text.lines() {
+        let pid = line.get(..8).and_then(|pid| pid.trim_start().parse().ok());
+        let (Some(pid), Some(state), Some(name)) = (pid, line.get(8..20), line.get(20..)) else {
+            libr9::exits("init: ps printed a wrong line")
+        };
+        if pid <= last {
+            libr9::exits("init: ps did not list by pid");
         }
+        last = pid;
+        saw_init |= pid == own && name == "init";
+        saw_ps |= pid == ps && name == "ps" && state == " Running    ";
     }
     if !saw_init || !saw_ps {
         libr9::exits("init: ps did not list the processes");
     }
 }
 
-/// A child blocked reading an empty pipe is killed with `kill -x <pid>`
-/// run by `exec`, which writes to the child's `ctl`; the pipe's write end
-/// is then closed, which wakes the child, and it ends as `killed` — the
-/// same shape the check of `/proc` uses.
+/// `kill -x` ends a blocked `cat` as `killed`, and says of its pid then that
+/// the process does not exist.  With an operand that is no pid it kills none.
 fn check_kill_x_kills() {
-    let Some((r, w)) = libr9::pipe() else {
-        libr9::exits("init: the pipe of the kill check failed")
-    };
-    let child = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
-        Some(libr9::Forked::Child) => {
-            if !libr9::close(w) {
-                libr9::exits("the child did not close the pipe");
-            }
-            libr9::exec("/boot/bin/cat", &[fd_path(r, "", &mut [0u8; PATH_BUF_LEN])]);
-            libr9::exits("the exec of cat failed")
-        }
-        Some(libr9::Forked::Parent(child)) => child,
-        None => libr9::exits("init: the fork for the kill check failed"),
-    };
-    let mut buf = [0u8; PROC_BUF_LEN];
-    loop {
-        match process(child, &mut buf) {
-            Some(("cat", "Sleeping", _)) => break,
-            Some(("init" | "cat", ..)) => libr9::sleep(1),
-            _ => libr9::exits("init: the status of a child was wrong"),
-        }
-    }
     let mut digits = [0u8; 20];
-    let pid = pid_digits(child, &mut digits);
-    match libr9::rfork(libr9::RFPROC) {
-        Some(libr9::Forked::Child) => {
-            libr9::exec("/boot/bin/kill", &["-x", pid]);
-            libr9::exits("the exec of kill failed")
-        }
-        Some(libr9::Forked::Parent(_)) => {}
-        None => libr9::exits("init: the fork for the kill of a child failed"),
-    }
-    let mut msg = [0u8; AWAIT_BUF_LEN];
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "")) {
-        libr9::exits("init: kill did not exit well");
-    }
-    if !libr9::close(w) || !libr9::close(r) {
-        libr9::exits("init: the close of the kill pipe failed");
-    }
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "killed")) {
-        libr9::exits("init: a killed child did not end as killed");
-    }
+    let cat = BlockedCat::start();
+    run("/boot/bin/kill", &["-x", pid_digits(cat.pid, &mut digits), "x"], "usage");
+    cat.end("");
+    let cat = BlockedCat::start();
+    let pid = pid_digits(cat.pid, &mut digits);
+    run("/boot/bin/kill", &["-x", pid], "");
+    cat.end("killed");
+    run("/boot/bin/kill", &["-x", pid], "process does not exist");
 }
 
-/// `kill cat` run by `exec` while a `cat` is blocked reading an empty
-/// pipe prints exactly one line, `echo kill >/proc/<pid>/ctl`, and the
-/// pid in it is the child's.  The child is then killed through its `ctl`
-/// and the pipe's write end, and ends as `killed`.
+/// `kill cat` prints the one line for the only `cat`, which is blocked and
+/// which that leaves alone, and `kill kill` prints none for itself.
 fn check_kill_name_prints() {
-    let Some((r, w)) = libr9::pipe() else {
-        libr9::exits("init: the pipe of the kill by name check failed")
-    };
-    let child = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
-        Some(libr9::Forked::Child) => {
-            if !libr9::close(w) {
-                libr9::exits("the child did not close the pipe");
-            }
-            libr9::exec("/boot/bin/cat", &[fd_path(r, "", &mut [0u8; PATH_BUF_LEN])]);
-            libr9::exits("the exec of cat failed")
-        }
-        Some(libr9::Forked::Parent(child)) => child,
-        None => libr9::exits("init: the fork for the kill by name check failed"),
-    };
-    let mut buf = [0u8; PROC_BUF_LEN];
-    loop {
-        match process(child, &mut buf) {
-            Some(("cat", "Sleeping", _)) => break,
-            Some(("init" | "cat", ..)) => libr9::sleep(1),
-            _ => libr9::exits("init: the status of a child was wrong"),
-        }
+    let mut buf = [0u8; PS_BUF_LEN];
+    let cat = BlockedCat::start();
+    let (text, _) = output_of("/boot/bin/kill", &["cat"], &mut buf);
+    let pid = text.strip_prefix("echo kill >/proc/").and_then(|rest| rest.strip_suffix("/ctl\n"));
+    if pid != Some(pid_digits(cat.pid, &mut [0u8; 20])) {
+        libr9::exits("init: kill by name printed the wrong lines");
     }
-    let Some((r2, w2)) = libr9::pipe() else {
-        libr9::exits("init: the second pipe of the kill by name check failed")
-    };
-    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
-        Some(libr9::Forked::Child) => {
-            if !libr9::close(r2) || libr9::dup(w2, 1).is_none() || !libr9::close(w2) {
-                libr9::exits("the child did not get ready to exec");
-            }
-            libr9::exec("/boot/bin/kill", &["cat"]);
-            libr9::exits("the exec of kill failed")
-        }
-        Some(libr9::Forked::Parent(_)) => {}
-        None => libr9::exits("init: the fork for the kill by name failed"),
-    }
-    if !libr9::close(w2) {
-        libr9::exits("init: the close of the second pipe failed");
-    }
-    let mut out = [0u8; PS_BUF_LEN];
-    let mut len = 0;
-    loop {
-        if len == out.len() {
-            libr9::exits("init: the kill by name listing was too long");
-        }
-        match libr9::read(r2, &mut out[len..]) {
-            Some(0) => break,
-            Some(n) => len += n,
-            None => libr9::exits("init: the read of the second pipe failed"),
-        }
-    }
-    if !libr9::close(r2) {
-        libr9::exits("init: the close of the second pipe failed");
-    }
-    let mut msg = [0u8; AWAIT_BUF_LEN];
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "")) {
-        libr9::exits("init: kill did not exit well");
-    }
-    let mut lines = core::str::from_utf8(&out[..len]).unwrap_or("").lines();
-    let Some(line) = lines.next() else {
-        libr9::exits("init: kill by name printed nothing");
-    };
-    if lines.next().is_some() {
-        libr9::exits("init: kill by name printed more than one line");
-    }
-    let Some(number) =
-        line.strip_prefix("echo kill >/proc/").and_then(|rest| rest.strip_suffix("/ctl"))
-    else {
-        libr9::exits("init: kill by name printed the wrong line");
-    };
-    if number.parse() != Ok(child) {
-        libr9::exits("init: kill by name printed the wrong pid");
-    }
-    if !write_ctl(child, b"kill") {
-        libr9::exits("init: the kill of a child by name failed");
-    }
-    if !libr9::close(w) || !libr9::close(r) {
-        libr9::exits("init: the close of the kill by name pipe failed");
-    }
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "killed")) {
-        libr9::exits("init: a killed child did not end as killed");
+    cat.end("");
+    if !output_of("/boot/bin/kill", &["kill"], &mut buf).0.is_empty() {
+        libr9::exits("init: kill by name printed its own line");
     }
 }
 

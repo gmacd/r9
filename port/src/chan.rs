@@ -24,10 +24,13 @@
 //! through a Chan of its own that the open of the union opens and the drop of
 //! the union's Chan closes.
 //!
-//! The last reference to an open Chan runs its device's close as it drops,
-//! and one that was never opened drops without it.  A close may sleep — a 9P
-//! clunk will — so the last reference must be dropped in process context with
-//! no lock held and interrupts enabled.
+//! What a device keeps for a Chan is that Chan's alone: a second Chan on the
+//! same file is made by [`Chan::again`], which asks the device for a state of
+//! its own.  The last reference gives it back as it drops, once, by the
+//! device's close when the Chan is open and by its release when it is not,
+//! and by neither when a remove has given it back already.  Either may sleep —
+//! a 9P clunk will — so the last reference must be dropped in process context
+//! with no lock held and interrupts enabled.
 //! The paths that take Chans out of a descriptor group — the close call
 //! and the end of a process — take them out under the lock and drop them
 //! after releasing it, and [`FdGroup`](crate::fd::FdGroup) takes its
@@ -54,22 +57,44 @@ pub const NAME_LEN: usize = 256;
 /// are flags.
 const OPEN_MASK: u64 = 3;
 
-/// A file as a device gives it: the device's index in the device table and
-/// the file's qid.
+/// What a device hands back for a new Chan: the file's qid, and what the device
+/// keeps for that one Chan.  Whoever takes a node makes a Chan of it at once,
+/// since only a Chan gives the state back.
+#[must_use]
+pub struct Node {
+    /// The device's identity for the file.
+    pub qid: Qid,
+    /// What the device keeps for the Chan.
+    pub private: Private,
+}
+
+/// The node of a device that knows a file by its qid alone.
+impl From<Qid> for Node {
+    fn from(qid: Qid) -> Node {
+        Node { qid, private: Private::None }
+    }
+}
+
+/// Where a file is: the device's index in the device table, which of the
+/// device's trees the file is in, and the file's qid in that tree.
 #[derive(Clone, Copy)]
 pub struct Place {
     /// The index of the device in the device table.
     pub dev: usize,
+    /// The tree, 0 for a device that has one and otherwise a number
+    /// [`new_instance`](crate::dev::new_instance) gave.
+    pub instance: u64,
     /// The device's identity for the file.
     pub qid: Qid,
 }
 
 impl Place {
-    /// Whether `other` is the same file: the same device, qid path and qid
-    /// type.  The qid's version counts the file's changes, so it does not
-    /// tell files apart.
+    /// Whether `other` is the same file: the same device, instance, qid path
+    /// and qid type.  The qid's version counts the file's changes, so it does
+    /// not tell files apart.
     pub fn is(&self, other: Place) -> bool {
-        self.dev == other.dev && self.qid.path == other.qid.path && self.qid.ty == other.qid.ty
+        (self.dev, self.instance) == (other.dev, other.instance)
+            && (self.qid.path, self.qid.ty) == (other.qid.path, other.qid.ty)
     }
 }
 
@@ -78,14 +103,18 @@ pub type Members = [Option<Arc<Chan>>; NUNION];
 
 /// The parts of a Chan that change while it is open: the offset reads and
 /// writes go to, the mode it was opened with, which is `None` until it is
-/// open, and what the device keeps for the Chan.
+/// open, what the device keeps for the Chan, and whether a remove has given
+/// that back.
 struct State {
     offset: u64,
     mode: Option<u64>,
     private: Private,
+    gone: bool,
 }
 
-/// What a device keeps for one Chan, which is only for the device to use.
+/// What a device keeps for one Chan, which is only for the device to use.  A
+/// clone of it is another look at the same state and not a state for a second
+/// Chan, which [`Dev::clone`](crate::dev::Dev::clone) makes.
 #[derive(Clone, Default)]
 pub enum Private {
     /// Nothing.
@@ -93,6 +122,9 @@ pub enum Private {
     None,
     /// The environment group an open file of the environment device is in.
     Env(Arc<EnvGroup>),
+    /// The number the test device gave the Chan.
+    #[cfg(test)]
+    Counted(u64),
 }
 
 /// Where a read of a union directory starts: a member, by its index, and the
@@ -158,6 +190,7 @@ impl Reading {
 /// seeks take instead.
 pub struct Chan {
     dev: usize,
+    instance: u64,
     qid: Qid,
     name: [u8; NAME_LEN],
     name_len: usize,
@@ -167,28 +200,41 @@ pub struct Chan {
 }
 
 impl Chan {
-    /// A Chan of device `dev` for the file `qid`, reached by `name` and not
-    /// open.  The name is truncated to [`NAME_LEN`] bytes.
-    pub fn new(dev: usize, qid: Qid, name: &[u8]) -> crate::Result<Arc<Chan>> {
-        Chan::with_union(Place { dev, qid }, name, None, None)
+    /// A Chan, not open, for the root `node` of the tree `instance` of the
+    /// device `dev`, reached by `name`.  Only the device itself and
+    /// [`dev::attach`](crate::dev::attach) make one.
+    ///
+    /// Every constructor cuts the name at [`NAME_LEN`] bytes, and gives the
+    /// node's state back to the device when there is no memory for the Chan.
+    pub fn root(dev: usize, instance: u64, node: Node, name: &[u8]) -> crate::Result<Arc<Chan>> {
+        let Node { qid, private } = node;
+        Chan::make(Place { dev, instance, qid }, private, name, None, None)
     }
 
-    /// A Chan as [`Chan::new`] makes it, but open with `mode`, for a device
-    /// whose files are open from the start.  When there is no memory for the
-    /// Chan the file is closed, as by its drop.
+    /// A Chan of the first tree of the device `dev` for the file `qid`, open
+    /// with `mode`, for a device whose files are open from the start and that
+    /// knows them by qid.  When there is no memory for the Chan the file is
+    /// closed, as by its drop.
     pub fn new_open(dev: usize, qid: Qid, name: &[u8], mode: u64) -> crate::Result<Arc<Chan>> {
-        Chan::with_union(Place { dev, qid }, name, Some(mode), None)
+        Chan::make(Place { dev, instance: 0, qid }, Private::None, name, Some(mode), None)
     }
 
-    /// Another Chan on the same file, reached by `name` and not open.  It is
-    /// made from the device and qid, until a device can clone a Chan.
+    /// Another Chan on the same file, reached by `name` and not open, with a
+    /// state of its own that the device makes.  Not for a Chan that was
+    /// removed.  This may sleep.
     pub fn again(&self, name: &[u8]) -> crate::Result<Arc<Chan>> {
-        Chan::new(self.dev, self.qid, name)
+        self.sibling(Node { qid: self.qid, private: crate::dev::clone(self)? }, name)
     }
 
-    /// A Chan, not open, for the file `qid` that is `elem` in this directory,
+    /// A Chan, not open, for the file `node` in the same tree of the same
+    /// device, reached by `name`.
+    pub(crate) fn sibling(&self, node: Node, name: &[u8]) -> crate::Result<Arc<Chan>> {
+        Chan::root(self.dev, self.instance, node, name)
+    }
+
+    /// A Chan, not open, for the file `node` that is `elem` in this directory,
     /// named below the directory's name.
-    pub fn child(&self, qid: Qid, elem: &[u8]) -> crate::Result<Arc<Chan>> {
+    pub fn child(&self, node: Node, elem: &[u8]) -> crate::Result<Arc<Chan>> {
         let dir = self.name().strip_suffix(b"/").unwrap_or(self.name());
         let mut name = [0u8; NAME_LEN];
         let mut len = 0;
@@ -196,27 +242,29 @@ impl Chan {
             *slot = b;
             len += 1;
         }
-        Chan::new(self.dev, qid, &name[..len])
+        self.sibling(node, &name[..len])
     }
 
     /// A Chan for the union directory with these `members`, reached by
-    /// `name`: a Chan of the first member that holds them all, or a plain
-    /// one when there is no second.  Panics when there is no first.
+    /// `name`: a Chan of the first member, as [`Chan::again`] makes it, that
+    /// holds them all, or a plain one when there is no second.  Panics when
+    /// there is no first.
     pub fn of_union(members: Members, name: &[u8]) -> crate::Result<Arc<Chan>> {
-        let head = members[0].as_ref().expect("a union has a member").place();
-        let union = if members[1].is_some() {
-            let reading = Reading { next: Cursor::START, opened: [const { None }; NUNION] };
-            let union = Union { members, reading: QLock::new(reading) };
-            Some(Box::try_new(union).map_err(|_| ERR_NOMEM)?)
-        } else {
-            None
-        };
-        Chan::with_union(head, name, None, union)
+        let head = Arc::clone(members[0].as_ref().expect("a union has a member"));
+        if members[1].is_none() {
+            return head.again(name);
+        }
+        let reading = Reading { next: Cursor::START, opened: [const { None }; NUNION] };
+        let union = Union { members, reading: QLock::new(reading) };
+        let union = Box::try_new(union).map_err(|_| ERR_NOMEM)?;
+        Chan::make(head.place(), crate::dev::clone(&head)?, name, None, Some(union))
     }
 
-    /// The Chan [`Chan::new`], [`Chan::new_open`] and [`Chan::of_union`] make.
-    fn with_union(
+    /// The Chan every constructor makes.  When there is no memory for it, the
+    /// Chan that did not get its place drops and gives `private` back.
+    fn make(
         place: Place,
+        private: Private,
         name: &[u8],
         mode: Option<u64>,
         union: Option<Box<Union>>,
@@ -226,10 +274,11 @@ impl Chan {
         buf[..name_len].copy_from_slice(&name[..name_len]);
         Arc::try_new(Chan {
             dev: place.dev,
+            instance: place.instance,
             qid: place.qid,
             name: buf,
             name_len,
-            state: IrqLock::new("chan", State { offset: 0, mode, private: Private::None }),
+            state: IrqLock::new("chan", State { offset: 0, mode, private, gone: false }),
             reading: QLock::new(()),
             union,
         })
@@ -246,9 +295,9 @@ impl Chan {
         self.qid
     }
 
-    /// The device and qid of the file.
+    /// The device, instance and qid of the file.
     pub fn place(&self) -> Place {
-        Place { dev: self.dev, qid: self.qid }
+        Place { dev: self.dev, instance: self.instance, qid: self.qid }
     }
 
     /// The Chans of the members of the union directory the Chan was looked up
@@ -332,22 +381,36 @@ impl Chan {
     /// Read into `buf` at `offset`, leaving the Chan's own offset alone.  A
     /// directory reads only at its start or at the Chan's own offset, where a
     /// record starts, and takes its turn with the other reads, so the offset
-    /// cannot move between the check and the read.  This may sleep.
+    /// cannot move between the check and the read.  A read at its start takes
+    /// the Chan's own offset, and the member a union reads next, to just past
+    /// what it read, since a 9P server reads a directory only at 0 or where the
+    /// last read of the fid ended; one that fails moves nothing.  This may
+    /// sleep.
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         self.check_readable()?;
         let check = || {
             let aligned = offset == 0 || offset == self.offset();
             if aligned { Ok(()) } else { Err(crate::dev::ERR_BADARG) }
         };
+        let moved_to = |n: usize| self.state.with(|state| state.offset = n as u64);
         match &self.union {
             Some(union) => union.reading.with(|reading| {
                 check()?;
-                let from = if offset == 0 { Cursor::START } else { reading.next };
-                reading.read(from, buf).map(|(n, _)| n)
+                if offset != 0 {
+                    return reading.read(reading.next, buf).map(|(n, _)| n);
+                }
+                let (n, next) = reading.read(Cursor::START, buf)?;
+                reading.next = next;
+                moved_to(n);
+                Ok(n)
             }),
             None if self.qid.is_dir() => self.reading.with(|_| {
                 check()?;
-                crate::dev::read(self, offset, buf)
+                let n = crate::dev::read(self, offset, buf)?;
+                if offset == 0 {
+                    moved_to(n);
+                }
+                Ok(n)
             }),
             None => crate::dev::read(self, offset, buf),
         }
@@ -413,17 +476,28 @@ impl Chan {
         })
     }
 
+    /// Mark what the device keeps for the Chan as given back and return
+    /// whether it was not before.
+    pub(crate) fn set_gone(&self) -> bool {
+        self.state.with(|state| !core::mem::replace(&mut state.gone, true))
+    }
+
     /// Open the members of the union directory the Chan was looked up as, each
     /// through a Chan of its own, for the reads that follow.  A member that
-    /// does not open is passed over, but running out of memory for its Chan
-    /// fails.  This does nothing for a Chan that is not a union's.
+    /// has no second Chan or does not open is passed over, but running out of
+    /// memory for either fails.  This does nothing for a Chan that is not a
+    /// union's.
     pub(crate) fn open_members(&self) -> crate::Result<()> {
         let Some(union) = &self.union else {
             return Ok(());
         };
         let mut opened = [const { None }; NUNION];
         for (slot, member) in opened.iter_mut().zip(union.members.iter().flatten()) {
-            *slot = crate::dev::open(member.again(member.name())?, OREAD).ok();
+            let again = member.again(member.name());
+            *slot = match again.and_then(|chan| crate::dev::open(chan, OREAD)) {
+                Err(ERR_NOMEM) => return Err(ERR_NOMEM),
+                opened => opened.ok(),
+            };
         }
         union.reading.with(|reading| core::mem::swap(&mut reading.opened, &mut opened));
         Ok(())
@@ -434,34 +508,43 @@ impl Chan {
         self.state.with(|state| state.private.clone())
     }
 
-    /// Set what the device keeps for the Chan.
+    /// Set what the device keeps for the Chan.  What it replaces drops here and
+    /// is not given back to the device, so this is not for a Chan whose state
+    /// the device wants back, such as a fid.
     pub(crate) fn set_private(&self, private: Private) {
         let left = self.state.with(|state| core::mem::replace(&mut state.private, private));
         drop(left);
     }
 }
 
-/// The last reference to an open Chan runs its device's close as it drops, and
-/// one to a Chan that is not open has nothing to close.  No device fails a
-/// close and the default does nothing, so the result has nowhere to go; the
-/// drop must happen with no lock held and interrupts enabled, because a close
-/// may sleep.
+/// The last reference to a Chan gives back what its device keeps for it, unless
+/// a remove has.  The drop must happen with no lock held and interrupts
+/// enabled, because that may sleep.
 impl Drop for Chan {
     fn drop(&mut self) {
-        if self.mode().is_some() {
-            let _ = crate::dev::close(self);
+        if self.set_gone() {
+            crate::dev::give_back(self);
         }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use core::cell::Cell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use alloc::{format, string::String, sync::Arc};
 
-    use super::{Box, Chan, ERR_BADUSE, ORDWR, OREAD, OWRITE, QTDIR, Qid};
+    use super::{Box, Chan, ERR_BADUSE, Node, ORDWR, OREAD, OWRITE, Private, QTDIR, Qid};
     use crate::dev::{self, Dev};
+
+    impl Chan {
+        /// A Chan, not open and with no state, of the first tree of `dev` for a
+        /// qid the test makes up.
+        pub(crate) fn new(dev: usize, qid: Qid, name: &[u8]) -> crate::Result<Arc<Chan>> {
+            Chan::root(dev, 0, Node::from(qid), name)
+        }
+    }
 
     static CLOSES: AtomicUsize = AtomicUsize::new(0);
 
@@ -484,11 +567,223 @@ pub(crate) mod tests {
         MASKED_CLOSES.load(Ordering::Relaxed)
     }
 
-    /// A device that counts the closes it runs and never fails one, takes at
-    /// most [`WRITE_MAX`] bytes of a write, and refuses one that starts with
-    /// `!`.  Its directories open for reading, except at the qid path
-    /// [`SEALED`], and hold two files named by [`child_names`].
+    /// The states the counting device has made and been given back, by the call
+    /// that did it.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Calls {
+        pub(crate) attached: usize,
+        pub(crate) walked: usize,
+        pub(crate) cloned: usize,
+        pub(crate) created: usize,
+        pub(crate) released: usize,
+        pub(crate) closed: usize,
+        pub(crate) removed: usize,
+    }
+
+    /// What must not happen to the counting device: a call with interrupts
+    /// masked, one on a Chan with no state, one on a Chan whose state has
+    /// been given back, and a directory read out of turn.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct Faults {
+        masked: usize,
+        stateless: usize,
+        stale: usize,
+        misplaced: usize,
+    }
+
+    /// The most states of the counting device that are out at once.
+    const LIVE_MAX: usize = 512;
+
+    /// The book the counting device keeps of its states, one for each thread
+    /// so that tests do not share it, and in cells so that it allocates nothing.
+    /// A state that is out has a slot in `live`, and the end of the last read
+    /// with it is in the same slot of `ends`.
+    struct Ledger {
+        next: Cell<u64>,
+        first: Cell<u64>,
+        live: [Cell<u64>; LIVE_MAX],
+        ends: [Cell<u64>; LIVE_MAX],
+        calls: Cell<Calls>,
+        faults: Cell<Faults>,
+    }
+
+    std::thread_local! {
+        static LEDGER: Ledger = const {
+            Ledger {
+                next: Cell::new(1),
+                first: Cell::new(1),
+                live: [const { Cell::new(0) }; LIVE_MAX],
+                ends: [const { Cell::new(0) }; LIVE_MAX],
+                calls: Cell::new(Calls {
+                    attached: 0, walked: 0, cloned: 0, created: 0, released: 0, closed: 0, removed: 0,
+                }),
+                faults: Cell::new(Faults { masked: 0, stateless: 0, stale: 0, misplaced: 0 }),
+            }
+        };
+    }
+
+    impl Ledger {
+        fn count(&self, count: impl FnOnce(&mut Calls)) {
+            let mut calls = self.calls.get();
+            count(&mut calls);
+            self.calls.set(calls);
+        }
+
+        fn fault(&self, fault: impl FnOnce(&mut Faults)) {
+            let mut faults = self.faults.get();
+            fault(&mut faults);
+            self.faults.set(faults);
+        }
+
+        /// Note a call to the device, which must come with interrupts enabled.
+        fn called(&self) {
+            if !crate::arch::islo() {
+                self.fault(|faults| faults.masked += 1);
+            }
+        }
+
+        /// The slot of the state of `chan`, noting a fault when it has none that
+        /// is out.  A state from before the book was opened is no fault.
+        fn slot(&self, chan: &Chan) -> Option<usize> {
+            let Private::Counted(number) = chan.private() else {
+                self.fault(|faults| faults.stateless += 1);
+                return None;
+            };
+            let slot = self.live.iter().position(|slot| slot.get() == number);
+            if slot.is_none() && number >= self.first.get() {
+                self.fault(|faults| faults.stale += 1);
+            }
+            slot
+        }
+    }
+
+    /// Note a call on `chan`.
+    fn used(chan: &Chan) {
+        LEDGER.with(|ledger| {
+            ledger.called();
+            ledger.slot(chan);
+        });
+    }
+
+    /// Make a state, counted by `count`.
+    fn made(count: impl FnOnce(&mut Calls)) -> Private {
+        LEDGER.with(|ledger| {
+            ledger.called();
+            ledger.count(count);
+            let number = ledger.next.replace(ledger.next.get() + 1);
+            let slot = ledger.live.iter().position(|slot| slot.get() == 0).expect("a free slot");
+            ledger.live[slot].set(number);
+            ledger.ends[slot].set(0);
+            Private::Counted(number)
+        })
+    }
+
+    /// Take the state of `chan` back, counted by `count`.
+    fn taken_back(chan: &Chan, count: impl FnOnce(&mut Calls)) {
+        LEDGER.with(|ledger| {
+            ledger.called();
+            if let Some(slot) = ledger.slot(chan) {
+                ledger.live[slot].set(0);
+                ledger.count(count);
+            }
+        });
+    }
+
+    /// Run `read`, a read of the directory `chan` at `offset`, as a strict 9P
+    /// server does: only at the start or where the last read with the same state
+    /// ended.  A Chan with no state reads anywhere.
+    fn read_in_turn(
+        chan: &Chan,
+        offset: u64,
+        read: impl FnOnce() -> crate::Result<usize>,
+    ) -> crate::Result<usize> {
+        LEDGER.with(|ledger| {
+            ledger.called();
+            let end = ledger.slot(chan).map(|slot| &ledger.ends[slot]);
+            if end.is_some_and(|end| offset != 0 && offset != end.get()) {
+                ledger.fault(|faults| faults.misplaced += 1);
+                return Err("bad offset in directory read");
+            }
+            let n = read()?;
+            if let Some(end) = end {
+                end.set(offset + n as u64);
+            }
+            Ok(n)
+        })
+    }
+
+    /// What the counting device has done since the book was opened.
+    pub(crate) fn calls() -> Calls {
+        LEDGER.with(|ledger| ledger.calls.get())
+    }
+
+    /// The number of states that are out.
+    pub(crate) fn live() -> usize {
+        LEDGER.with(|ledger| ledger.live.iter().filter(|slot| slot.get() != 0).count())
+    }
+
+    /// Run `f` and check that every state the counting device made in it was
+    /// given back exactly once, that every Chan it was called with had one,
+    /// that no directory was read out of turn, and that no call came with
+    /// interrupts masked.
+    pub(crate) fn accounted(f: impl FnOnce()) -> Calls {
+        LEDGER.with(|ledger| {
+            ledger.first.set(ledger.next.get());
+            ledger.live.iter().for_each(|slot| slot.set(0));
+            ledger.calls.set(Calls::default());
+            ledger.faults.set(Faults::default());
+        });
+        f();
+        assert_eq!(LEDGER.with(|ledger| ledger.faults.get()), Faults::default());
+        assert_eq!(live(), 0, "states were left: {:?}", calls());
+        calls()
+    }
+
+    /// The root of a new tree of the counting device, as a mount of a second
+    /// server makes one.
+    pub(crate) fn new_tree(name: &[u8]) -> Arc<Chan> {
+        let node = Node { qid: root_qid(), private: made(|calls| calls.attached += 1) };
+        Chan::root(dev::COUNTING, dev::new_instance(), node, name).expect("there is memory")
+    }
+
+    /// A device that numbers the states it makes and keeps a book of them, as
+    /// [`accounted`] checks.  It counts the closes it runs and never fails one,
+    /// takes at most [`WRITE_MAX`] bytes of a write, and refuses one that starts
+    /// with `!`.  Its directories open for reading, except at the qid paths
+    /// [`SEALED`] and [`STARVED`], and list two files named by [`child_names`],
+    /// to reads that go on from one another.  Each of them
+    /// holds the directories `d0`, `d1` and so on and the files `f0`, `f1` and
+    /// so on, whose qid paths are the numbers.  A create of `new` works and of
+    /// any other name fails once the Chan is made.
     pub struct Counting;
+
+    /// The qid path of the file whose clone fails.
+    pub(crate) const LONE: u64 = 996;
+
+    /// The qid path of the file whose remove fails.
+    pub(crate) const KEPT: u64 = 995;
+
+    /// The qid path of the directory whose open runs out of memory.
+    pub(crate) const STARVED: u64 = 993;
+
+    /// The qid path of a file that was created.
+    const CREATED: u64 = 994;
+
+    /// The qid of the counting device's root.
+    fn root_qid() -> Qid {
+        Qid { ty: QTDIR, ..qid(1000) }
+    }
+
+    /// The qid of the file `elem` of any directory.
+    fn named(elem: &[u8]) -> Option<Qid> {
+        let (kind, number) = core::str::from_utf8(elem).ok()?.split_at_checked(1)?;
+        let ty = match kind {
+            "d" => QTDIR,
+            "f" => 0,
+            _ => return None,
+        };
+        Some(Qid { ty, ..qid(number.parse().ok()?) })
+    }
 
     /// The qid path of the directory the counting device does not open.
     pub(crate) const SEALED: u64 = 999;
@@ -516,7 +811,53 @@ pub(crate) mod tests {
     }
 
     impl Dev for Counting {
+        fn attach(&self, _spec: &[u8]) -> crate::Result<Node> {
+            Ok(Node { qid: root_qid(), private: made(|calls| calls.attached += 1) })
+        }
+
+        fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
+            used(dir);
+            let qid = named(elem).ok_or(dev::ERR_NOENT)?;
+            Ok(Node { qid, private: made(|calls| calls.walked += 1) })
+        }
+
+        fn clone(&self, chan: &Chan) -> crate::Result<Private> {
+            used(chan);
+            if chan.qid().path == LONE {
+                return Err(dev::ERR_PERM);
+            }
+            Ok(made(|calls| calls.cloned += 1))
+        }
+
+        fn release(&self, chan: &Chan) {
+            taken_back(chan, |calls| calls.released += 1);
+        }
+
+        fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
+            used(chan);
+            dev::record_of(dev::COUNTING, chan.qid(), "counted").encode(buf)
+        }
+
+        fn create(
+            &self,
+            dir: &Chan,
+            name: &[u8],
+            _mode: u64,
+            _perm: u32,
+        ) -> crate::Result<Arc<Chan>> {
+            used(dir);
+            let private = made(|calls| calls.created += 1);
+            let chan = dir.child(Node { qid: qid(CREATED), private }, name)?;
+            if name == b"new" { Ok(chan) } else { Err(dev::ERR_PERM) }
+        }
+
+        fn remove(&self, chan: &Chan) -> crate::Result<()> {
+            taken_back(chan, |calls| calls.removed += 1);
+            if chan.qid().path == KEPT { Err(dev::ERR_PERM) } else { Ok(()) }
+        }
+
         fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
+            used(&chan);
             if chan.qid().path == ALIAS {
                 if mode != OREAD {
                     return Err(dev::ERR_BADARG);
@@ -526,6 +867,9 @@ pub(crate) mod tests {
             if !chan.qid().is_dir() || chan.qid().path == SEALED {
                 return Err(dev::ERR_UNSUPPORTED);
             }
+            if chan.qid().path == STARVED {
+                return Err(dev::ERR_NOMEM);
+            }
             OPENS.fetch_add(1, Ordering::Relaxed);
             dev::open_directory(mode)?;
             Ok(chan)
@@ -534,10 +878,11 @@ pub(crate) mod tests {
         fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
             let names = child_names(chan.qid().path);
             let children = names.each_ref().map(|name| (Qid { ty: 0, ..chan.qid() }, &name[..]));
-            dev::read_records(dev::COUNTING, offset, buf, &children)
+            read_in_turn(chan, offset, || dev::read_records(dev::COUNTING, offset, buf, &children))
         }
 
-        fn close(&self, _chan: &Chan) -> crate::Result<()> {
+        fn close(&self, chan: &Chan) -> crate::Result<()> {
+            taken_back(chan, |calls| calls.closed += 1);
             CLOSES.fetch_add(1, Ordering::Relaxed);
             if !crate::arch::islo() {
                 MASKED_CLOSES.fetch_add(1, Ordering::Relaxed);
@@ -545,7 +890,8 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn write(&self, _chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
+        fn write(&self, chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
+            used(chan);
             if buf.first() == Some(&b'!') {
                 return Err(dev::ERR_BADARG);
             }
@@ -653,11 +999,14 @@ pub(crate) mod tests {
     fn a_child_is_named_below_its_directory() {
         for (dir, name) in [(&b"/"[..], &b"/x"[..]), (b"/env", b"/env/x"), (b"#e", b"#e/x")] {
             let dir = Chan::new(dev::COUNTING, qid(1), dir).expect("there is memory");
-            assert_eq!(dir.child(qid(2), b"x").expect("there is memory").name(), name);
+            assert_eq!(dir.child(Node::from(qid(2)), b"x").expect("there is memory").name(), name);
         }
         let dir =
             Chan::new(dev::COUNTING, qid(1), &[b'a'; super::NAME_LEN]).expect("there is memory");
-        assert_eq!(dir.child(qid(2), b"x").expect("there is memory").name(), dir.name());
+        assert_eq!(
+            dir.child(Node::from(qid(2)), b"x").expect("there is memory").name(),
+            dir.name()
+        );
     }
 
     /// A write at the Chan's own offset goes where the last one ended: the
@@ -690,7 +1039,7 @@ pub(crate) mod tests {
         use core::mem::size_of;
 
         assert_eq!(size_of::<Option<Box<Union>>>(), size_of::<usize>());
-        let plain = 2 * size_of::<usize>() + size_of::<Qid>() + NAME_LEN;
+        let plain = 2 * size_of::<usize>() + size_of::<u64>() + size_of::<Qid>() + NAME_LEN;
         let locks = size_of::<IrqLock<State>>() + size_of::<QLock<()>>();
         assert_eq!(size_of::<Chan>(), plain + locks + size_of::<usize>());
     }

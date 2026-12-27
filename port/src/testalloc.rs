@@ -1,5 +1,5 @@
 //! The allocator of the host tests: the host's own, which a test can tell to
-//! run out with [`with_allocations`].
+//! run out with [`with_allocations`] or to fail once with [`without_allocation`].
 
 use core::cell::Cell;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -11,6 +11,7 @@ static ALLOCATOR: Limited = Limited;
 
 std::thread_local! {
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static ONCE: Cell<bool> = const { Cell::new(false) };
 }
 
 // SAFETY: every block comes from and goes back to the host's allocator.
@@ -19,6 +20,9 @@ unsafe impl GlobalAlloc for Limited {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let left = LEFT.get();
         if left == 0 && !std::thread::panicking() {
+            if ONCE.replace(false) {
+                LEFT.set(usize::MAX);
+            }
             return core::ptr::null_mut();
         }
         LEFT.set(left.saturating_sub(1));
@@ -38,11 +42,20 @@ struct Restore(usize);
 impl Drop for Restore {
     fn drop(&mut self) {
         LEFT.set(self.0);
+        ONCE.set(false);
     }
 }
 
 /// Run `f` with memory for no more than `n` allocations by this thread.
 pub(crate) fn with_allocations<R>(n: usize, f: impl FnOnce() -> R) -> R {
     let _restore = Restore(LEFT.replace(n));
+    f()
+}
+
+/// Run `f` with the allocation of this thread that comes after `n` others
+/// failing, and memory for all that follow.
+pub(crate) fn without_allocation<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _restore = Restore(LEFT.replace(n));
+    ONCE.set(true);
     f()
 }

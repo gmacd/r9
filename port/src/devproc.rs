@@ -11,7 +11,9 @@
 //! kernel does not keep; the pids are r9's own.
 //!
 //! `args` reads as the arguments the process's last exec was given, as
-//! [`Args`](crate::proc::Args) keeps them, with nothing after the last.
+//! [`Args`](crate::proc::Args) keeps them, with nothing after the last.  They
+//! are joined with single spaces, so where one ends is ambiguous when an argument
+//! is empty or holds a space, and they may hold any bytes.
 //!
 //! `ctl` takes the message `kill`, with space around it or not, which marks
 //! the process to die as [`kill`](crate::proc::kill) says: one that is asleep
@@ -24,15 +26,17 @@
 //! show the later process with its pid, and a qid has room for 62 bits of it.
 //!
 //! What a read needs is copied out of the process table, and formatted after
-//! its lock is released.  A read of the root lists the processes there are at
-//! that moment, by table slot, so when processes come or go between two reads
-//! an entry may be missed or given twice.
+//! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
+//! root is an exact snapshot, all processes in one hold of the lock.  A listing
+//! read in pieces is by table slot, so when processes come or go between two
+//! reads an entry may be missed or given twice, and a status read in pieces can
+//! mix two moments.
 
 use core::fmt::Write;
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Name};
 use crate::proc::{self, Pid, State};
 use crate::syscall::{OREAD, OTRUNC, OWRITE};
@@ -65,17 +69,26 @@ enum File {
 const FILES: [(File, &str); 3] =
     [(File::Status, "status"), (File::Ctl, "ctl"), (File::Args, "args")];
 
+const _: () = assert!(FILES.len() < 1 << FILE_BITS, "a qid path has no room for another file");
+
 /// The qid of `file` of the process `pid`.
 fn qid_of(pid: Pid, file: File) -> Qid {
     let ty = if file == File::Dir { QTDIR } else { 0 };
     Qid { path: (pid as u64) << FILE_BITS | file as u64, version: 0, ty }
 }
 
-/// The process and the file `chan`, which is not the root, names.
+/// The process and the file `chan`, which is not the root, names.  Panics for
+/// a file number [`qid_of`] never gives.
 fn file_of(chan: &Chan) -> (Pid, File) {
     let path = chan.qid().path;
-    let found = FILES.iter().find(|(file, _)| *file as u64 == path & ((1 << FILE_BITS) - 1));
-    ((path >> FILE_BITS) as Pid, found.map_or(File::Dir, |(file, _)| *file))
+    let file = match path & ((1 << FILE_BITS) - 1) {
+        0 => File::Dir,
+        number => {
+            let found = FILES.iter().find(|(file, _)| *file as u64 == number);
+            found.expect("file_of: no file has the number").0
+        }
+    };
+    ((path >> FILE_BITS) as Pid, file)
 }
 
 /// The qid of the device's root, the directory of the processes, which has the
@@ -168,20 +181,20 @@ fn read_at(text: &[u8], offset: u64, buf: &mut [u8]) -> usize {
 
 impl Dev for Processes {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(dev::ERR_BADSPEC) }
     }
 
-    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         if is_root(dir) {
             let pid = pid_of(elem).ok_or(ERR_NOENT)?;
             proc::info(pid)?;
-            return Ok(qid_of(pid, File::Dir));
+            return Ok(qid_of(pid, File::Dir).into());
         }
         let (pid, _) = file_of(dir);
         proc::info(pid)?;
         let found = FILES.iter().find(|(_, name)| name.as_bytes() == elem);
-        found.map(|(file, _)| qid_of(pid, *file)).ok_or(ERR_NOENT)
+        found.map(|(file, _)| qid_of(pid, *file).into()).ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
@@ -286,8 +299,8 @@ mod tests {
     fn walk(path: &str) -> crate::Result<Arc<Chan>> {
         let mut chan = Chan::new(dev::PROC, root_qid(), b"/proc").expect("there is memory");
         for elem in path.split('/').filter(|elem| !elem.is_empty()) {
-            let qid = dev::walk(dev::PROC, &chan, elem.as_bytes())?;
-            chan = chan.child(qid, elem.as_bytes()).expect("there is memory");
+            let name = [chan.name(), b"/", elem.as_bytes()].concat();
+            chan = dev::walk(&chan, elem.as_bytes(), &name)?;
         }
         Ok(chan)
     }
@@ -317,7 +330,7 @@ mod tests {
             assert_eq!(ninep::Stat::decode(&own[..n]).expect("a record").name, stat.name);
             assert_eq!(chan.qid(), stat.qid);
             names.push(stat.name.into());
-            rest = &rest[u16::from_le_bytes([rest[0], rest[1]]) as usize..];
+            rest = &rest[ninep::record_len(rest).expect("a size")..];
         }
         names
     }
@@ -350,6 +363,20 @@ mod tests {
         let short = child("\u{e9}");
         let line = contents(&format!("{short}/status")).expect("it reads");
         assert_eq!((line.len(), &line[..3], &line[28..33]), (100, "\u{e9} ", "Ready"));
+    }
+
+    /// The longest line there is, with two pids of twenty digits, fits whole.
+    #[test]
+    fn a_status_line_holds_the_widest_pids() {
+        let (_guard, maker) = setup();
+        let mut info = proc::info(maker).expect("it lives");
+        info.pid = Pid::MAX;
+        info.parent = Pid::MAX - 1;
+        let text = status_line(&info);
+        let line = core::str::from_utf8(text.as_bytes()).expect("it is text");
+        assert_eq!(line.len(), LINE_MAX);
+        let numbers = format!("{} {} {2:>11} {2:>11} {2:>11}\n", Pid::MAX, Pid::MAX - 1, 0);
+        assert_eq!(line[40..], numbers);
     }
 
     /// A file reads in pieces and ends.
@@ -419,7 +446,7 @@ mod tests {
         }
         assert_eq!(walk("2").err(), Some(ERR_GONE));
         assert_eq!(walk("1/nope").err(), Some(ERR_NOENT));
-        assert_eq!(dev::attach(dev::PROC, b"1").err(), Some(dev::ERR_BADSPEC));
+        assert_eq!(dev::attach(dev::PROC, b"1", b"#p1").err(), Some(dev::ERR_BADSPEC));
     }
 
     /// Whatever was walked to or opened while a process lived fails once it has
@@ -448,7 +475,7 @@ mod tests {
             for chan in &opened[..3] {
                 assert_eq!(dev::read(chan, 0, &mut buf), Err(ERR_GONE));
             }
-            assert_eq!(dev::walk(dev::PROC, &opened[0], b"status").err(), Some(ERR_GONE));
+            assert_eq!(dev::walk(&opened[0], b"status", b"status").err(), Some(ERR_GONE));
             for message in [&b"kill"[..], b"nonsense"] {
                 assert_eq!(dev::write(&opened[3], 0, message), Err(ERR_GONE));
             }
@@ -498,6 +525,18 @@ mod tests {
         assert_eq!(made(b"/proc/2/ctl"), Some(ERR_GONE));
     }
 
+    /// Nothing under `/proc` can be removed, and the process lives on.
+    #[test]
+    fn a_remove_is_refused() {
+        let (_guard, maker) = setup();
+        let ns = crate::namespace::boot().expect("there is memory");
+        for path in ["/proc/1", "/proc/1/status", "/proc/1/ctl", "/proc/1/args"] {
+            assert_eq!(crate::namespace::remove(&ns, path.as_bytes()), Err(ERR_UNSUPPORTED));
+        }
+        assert!(!is_dying_for_test(maker));
+        assert_eq!(listing("1"), ["status", "ctl", "args"]);
+    }
+
     /// A process that ends wherever a write of `kill` to it can be cut into is
     /// marked or gone, and the one that takes its slot is never marked.
     #[test]
@@ -509,10 +548,13 @@ mod tests {
             let ctl = open(&format!("{pid}/ctl"), OWRITE).expect("it opens");
             let next = Rc::new(Cell::new(0));
             let sink = Rc::clone(&next);
+            let slot = |pid| with_table(|table| table.slot_of(pid));
             let other = move || {
+                let old = slot(pid);
                 end_for_test(pid);
                 crate::proc::wait(pid).expect("it ended");
                 sink.set(child("next"));
+                assert!(old.is_some() && slot(sink.get()) == old);
             };
             let (wrote, cut) = preempt_after(after, other, || dev::write(&ctl, 0, b"kill"));
             took |= wrote == Ok(4);

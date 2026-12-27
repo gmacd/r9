@@ -17,6 +17,8 @@ env: ok
 fd: ok
 srv: ok
 proc: ok
+usage: kill name ... | kill -x pid ...
+: process does not exist
 usage: ps
 usage: kill name ... | kill -x pid ...
 hello from bind

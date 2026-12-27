@@ -90,4 +90,11 @@ No `Signed-off-by`.
 - A host test that passes or fails by test order is a gate flake: when a
   gate fails in a test the subtask did not touch, run the suite many
   times before blaming the change.
+- **A format someone else defined is checked against their document.**
+  The 9P message codec passed 28 tests and its gate while wrong in six
+  ways, because its "hand-written" bytes came from the same memory as
+  the code. Before a subtask that implements a published format or
+  protocol, the planner fetches the specification into
+  `spike/reference/` and the brief names it; byte tests are written
+  from that sheet.
 

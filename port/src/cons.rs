@@ -29,7 +29,7 @@
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED};
 use crate::devcons;
 use crate::mcslock::IrqLock;
@@ -85,15 +85,15 @@ const EOF: u8 = 0x04;
 
 impl Dev for Console {
     /// The console has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(dev::ERR_BADSPEC) }
     }
 
-    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         CONSOLE_CHILDREN
             .iter()
             .find(|(_, name)| name.as_bytes() == elem)
-            .map(|(qid, _)| *qid)
+            .map(|(qid, _)| (*qid).into())
             .ok_or(ERR_NOENT)
     }
 
@@ -407,9 +407,9 @@ mod tests {
         let cons = Console;
         let dev = Chan::new(crate::dev::CONSOLE, Qid { path: 1, version: 0, ty: QTDIR }, b"/dev")
             .expect("there is memory");
-        assert_eq!(cons.walk(&dev, b"cons").expect("cons").path, CONS_PATH);
-        assert_eq!(cons.walk(&dev, b"null").expect("null").path, NULL_PATH);
-        assert_eq!(cons.walk(&dev, b"zero").expect("zero").path, ZERO_PATH);
+        assert_eq!(cons.walk(&dev, b"cons").expect("cons").qid.path, CONS_PATH);
+        assert_eq!(cons.walk(&dev, b"null").expect("null").qid.path, NULL_PATH);
+        assert_eq!(cons.walk(&dev, b"zero").expect("zero").qid.path, ZERO_PATH);
         assert!(cons.walk(&dev, b"nope").is_err());
     }
 
@@ -432,14 +432,14 @@ mod tests {
 
         let mut buf = [0u8; 512];
         let n = Console.read(&dev, 0, &mut buf).expect("the directory reads");
-        let first = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+        let first = ninep::record_len(&buf).expect("a size");
         assert_eq!(ninep::Stat::decode(&buf[..first]).expect("the first record").name, "cons");
-        let second = first + u16::from_le_bytes([buf[first], buf[first + 1]]) as usize;
+        let second = first + ninep::record_len(&buf[first..]).expect("a size");
         assert_eq!(
             ninep::Stat::decode(&buf[first..second]).expect("the second record").name,
             "null"
         );
-        let third = second + u16::from_le_bytes([buf[second], buf[second + 1]]) as usize;
+        let third = second + ninep::record_len(&buf[second..]).expect("a size");
         assert_eq!(
             ninep::Stat::decode(&buf[second..third]).expect("the third record").name,
             "zero"

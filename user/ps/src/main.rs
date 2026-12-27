@@ -20,6 +20,12 @@ const STATUS_BUF_LEN: usize = 128;
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;
 
+/// The most bytes an error string takes: the kernel's limit.
+const ERR_BUF_LEN: usize = 64;
+
+/// The error string for a process that is not there any more.
+const ERR_GONE: &str = "process does not exist";
+
 /// The program's main: the runtime's `_start` calls it.  Any argument is a
 /// usage error.
 #[unsafe(no_mangle)]
@@ -44,23 +50,16 @@ fn listing(pids: &mut [u64; 64]) -> usize {
         None => libr9::fail("ps"),
     };
     let mut buf = [0u8; DIR_BUF_LEN];
-    let read = libr9::read(dir, &mut buf);
+    let Some(bytes) = libr9::read(dir, &mut buf) else { libr9::fail("ps") };
     if !libr9::close(dir) {
-        libr9::exits("ps: the close of /proc failed");
+        libr9::fail("ps")
     }
-    let bytes = match read {
-        Some(bytes) => bytes,
-        None => libr9::exits("ps: the read of /proc failed"),
-    };
     let mut count = 0;
     let mut pos = 0;
-    while pos + 2 <= bytes && count < pids.len() {
-        let size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-        if pos + size > bytes {
-            break;
-        }
-        let Ok(stat) = libr9::Stat::decode(&buf[pos..pos + size]) else {
-            break;
+    while pos < bytes && count < pids.len() {
+        let records = &buf[pos..bytes];
+        let (Ok(stat), Ok(len)) = (libr9::Stat::decode(records), libr9::record_len(records)) else {
+            libr9::exits("ps: bad record in /proc")
         };
         if stat.qid.is_dir()
             && let Ok(pid) = stat.name.parse()
@@ -68,30 +67,33 @@ fn listing(pids: &mut [u64; 64]) -> usize {
             pids[count] = pid;
             count += 1;
         }
-        pos += size;
+        pos += len;
     }
     count
 }
 
 /// The line of the process `pid`: its pid right-aligned in 8 columns, a
 /// space, its state left-aligned in 10, a space, and its name.  A process
-/// that is gone between the listing and the read is skipped.
+/// that is gone between the listing and the read is skipped, and any other
+/// error ends the program.
 fn print_process(pid: u64) {
     let mut path = [0u8; PATH_BUF_LEN];
-    let Some(fd) = libr9::open(status_path(pid, &mut path), libr9::OREAD) else {
-        return;
-    };
     let mut buf = [0u8; STATUS_BUF_LEN];
-    let read = libr9::read(fd, &mut buf);
-    if !libr9::close(fd) {
-        libr9::exits("ps: the close of a status failed");
-    }
-    let (name, state) = match read {
-        Some(n) => match status_fields(&buf[..n]) {
-            Some(fields) => fields,
-            None => return,
-        },
-        None => return,
+    let read = libr9::open(status_path(pid, &mut path), libr9::OREAD).and_then(|fd| {
+        let read = libr9::read(fd, &mut buf);
+        if !libr9::close(fd) {
+            libr9::fail("ps")
+        }
+        read
+    });
+    let Some(len) = read else {
+        if libr9::errstr(&mut [0u8; ERR_BUF_LEN]) == Some(ERR_GONE) {
+            return;
+        }
+        libr9::fail("ps")
+    };
+    let Some((name, state)) = status_fields(&buf[..len]) else {
+        libr9::exits("ps: bad status line")
     };
     libr9::println!("{:>8} {:<10} {}", pid, state, name);
 }
@@ -100,8 +102,8 @@ fn print_process(pid: u64) {
 /// trimmed of the spaces that fill its field: the name in the first 27 bytes
 /// and the state in the 11 after the space that follows them.
 fn status_fields(line: &[u8]) -> Option<(&str, &str)> {
-    let name = core::str::from_utf8(line.get(..27)?).ok()?.trim_end();
-    let state = core::str::from_utf8(line.get(28..39)?).ok()?.trim_end();
+    let name = core::str::from_utf8(line.get(..27)?).ok()?.trim_end_matches(' ');
+    let state = core::str::from_utf8(line.get(28..39)?).ok()?.trim_end_matches(' ');
     Some((name, state))
 }
 

@@ -16,7 +16,7 @@ use core::fmt::Write;
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, Text};
 use crate::once::Once;
 use crate::pci::{CONFIG_LEN, NUM_BARS};
@@ -181,11 +181,11 @@ pub fn root_qid() -> Qid {
 
 impl Dev for Pci {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(ERR_BADSPEC) }
     }
 
-    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         let found = match File::of(dir) {
             File::Root if elem == b"pci" => Some(File::Directory),
             File::Directory => {
@@ -193,7 +193,7 @@ impl Dev for Pci {
             }
             _ => None,
         };
-        found.map(File::qid).ok_or(ERR_NOENT)
+        found.map(|file| file.qid().into()).ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {

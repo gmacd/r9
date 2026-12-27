@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::chan::{Chan, Private, QTDIR, Qid};
+use crate::chan::{Chan, Node, Private, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Name};
 use crate::qlock::QLock;
 use crate::syscall::{ENV_VALUE_MAX, OEXEC, ORCLOSE, ORDWR, OTRUNC};
@@ -183,14 +183,14 @@ fn check_mode(mode: u64) -> crate::Result<()> {
 
 impl Dev for Env {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(dev::ERR_BADSPEC) }
     }
 
-    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         EnvGroup::of(dir).vars.with(|vars| {
             let found = vars.iter().find(|var| var.name.as_str().as_bytes() == elem);
-            found.map(Var::qid).ok_or(ERR_NOENT)
+            found.map(|var| var.qid().into()).ok_or(ERR_NOENT)
         })
     }
 
@@ -232,7 +232,7 @@ impl Dev for Env {
         }
         let group = EnvGroup::of(dir);
         let qid = Qid { path: new_path(), version: 0, ty: 0 };
-        let chan = dir.child(qid, name)?;
+        let chan = dir.child(Node::from(qid), name)?;
         group.make(qid.path, name)?;
         chan.set_private(Private::Env(group));
         Ok(chan)
@@ -330,10 +330,7 @@ mod tests {
     /// The Chan of the variable `name` in the running process's group, not
     /// open.
     fn walk(name: &str) -> crate::Result<Arc<Chan>> {
-        let root = root();
-        Ok(root
-            .child(dev::walk(dev::ENV, &root, name.as_bytes())?, name.as_bytes())
-            .expect("there is memory"))
+        dev::walk(&root(), name.as_bytes(), format!("/env/{name}").as_bytes())
     }
 
     fn open(name: &str, mode: u64) -> crate::Result<Arc<Chan>> {
@@ -360,7 +357,7 @@ mod tests {
         while !rest.is_empty() {
             let stat = ninep::Stat::decode(rest).expect("a record");
             names.push((stat.name.into(), stat.length));
-            rest = &rest[u16::from_le_bytes([rest[0], rest[1]]) as usize..];
+            rest = &rest[ninep::record_len(rest).expect("a size")..];
         }
         names
     }
@@ -439,7 +436,7 @@ mod tests {
             make(&format!("v{n}"), OWRITE).expect("it is made");
         }
         refused(b"x", OWRITE, 0, ERR_FULL);
-        dev::remove(&*walk("v7").expect("it is there")).expect("it goes");
+        dev::remove(walk("v7").expect("it is there")).expect("it goes");
         make("x", OWRITE).expect("there is room again");
         assert_eq!(listing().len(), NENV);
     }
@@ -452,17 +449,18 @@ mod tests {
         let _guard = setup();
         let old = make("v", ORDWR).expect("it is made");
         make("w", OWRITE).expect("it is made");
-        dev::remove(&old).expect("it goes");
+        dev::remove(Arc::clone(&old)).expect("it goes");
         assert_eq!(listing(), [("w".into(), 0)]);
         let new = make("v", ORDWR).expect("it is made again");
         assert_ne!(new.qid().path, old.qid().path);
         assert_eq!(read(&old, 0), Err(ERR_NOENT));
         assert_eq!(dev::write(&old, 0, b"x"), Err(ERR_NOENT));
-        assert_eq!(dev::remove(&old), Err(ERR_NOENT));
+        assert_eq!(dev::remove(old), Err(ERR_NOENT));
         assert_eq!(listing(), [("w".into(), 0), ("v".into(), 0)]);
-        dev::remove(&new).expect("it goes");
-        assert_ne!(make("v", ORDWR).expect("it is made again").qid().path, new.qid().path);
-        assert_eq!(dev::remove(&root()), Err(ERR_UNSUPPORTED));
+        let path = new.qid().path;
+        dev::remove(new).expect("it goes");
+        assert_ne!(make("v", ORDWR).expect("it is made again").qid().path, path);
+        assert_eq!(dev::remove(root()), Err(ERR_UNSUPPORTED));
     }
 
     /// `ORCLOSE` removes the variable when the last reference to the Chan
@@ -489,7 +487,7 @@ mod tests {
             make("v", OWRITE).expect("the other has one too");
             drop(second);
             assert!(walk("v").is_ok());
-            dev::remove(&*walk("v").expect("it is there")).expect("it goes");
+            dev::remove(walk("v").expect("it is there")).expect("it goes");
             run(owner);
             assert_eq!(walk("v").err(), Some(ERR_NOENT));
         }
@@ -511,7 +509,7 @@ mod tests {
         assert_eq!(read(&copied, 0).expect("the copy reads"), b"old");
         dev::write(&copied, 0, b"NEW").expect("it writes");
         assert_eq!(value("v").expect("it reads"), b"old");
-        dev::remove(&var).expect("it goes");
+        dev::remove(var).expect("it goes");
         assert_eq!(read(&copied, 0).expect("the copy reads"), b"NEW");
         let (a, b) = {
             let mine = make("b", OWRITE).expect("it is made");

@@ -27,6 +27,12 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// drop closes the Chans its mounts hold, and any of them may sleep, so
 /// the process does this while it is still running, with interrupts
 /// enabled, before [`die`] marks it.
+///
+/// They drop in that order, the descriptors first.  A process that serves files
+/// holds its end of the connection as a descriptor: once that has closed, a
+/// release of its current directory or of a mount in the tree it serves finds
+/// the connection gone, where it would otherwise wait for an answer from the
+/// process that is making it.
 pub(super) fn close_files(pid: Pid) {
     let files = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");
@@ -90,7 +96,9 @@ fn free_children(table: &mut Table, pid: Pid) {
 /// Mark the process `pid` to die at its next return to user mode, where
 /// [`end_if_killed`] ends it.  A process in a system call runs the call to
 /// its end first, and one asleep in a call stays asleep until its own
-/// wakeup.  Fails with [`ERR_GONE`] when no live process is `pid`, and with
+/// wakeup.  Success means the process is marked, not that it will end as
+/// `killed`: one that exits or faults first ends with that reason.  Fails with
+/// [`ERR_GONE`] when no live process is `pid`, and with
 /// [`ERR_PERM`] for a kernel process, which never returns to user mode.
 pub fn kill(pid: Pid) -> crate::Result<()> {
     with_live(pid, |proc| {
