@@ -101,7 +101,6 @@ fn print_board_info() {
     print_board_value("Board Name", board_revision.map(pi_name));
     let hex = |value| fmt::from_fn(move |f| write!(f, "{value:#010x}"));
     print_board_value("Board Rev", board_revision.map(hex));
-    print_board_value("Board Model", mailbox::get_board_model().map(hex));
     let serial = mailbox::get_board_serial();
     print_board_value("Serial Num", serial.map(|n| fmt::from_fn(move |f| write!(f, "{n:#018x}"))));
     print_board_value("MAC Address", mailbox::get_board_macaddr());

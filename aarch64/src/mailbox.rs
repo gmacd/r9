@@ -148,7 +148,6 @@ const TAG_ANSWERED: u32 = 1 << 31;
 #[derive(Debug, Clone, Copy)]
 enum TagId {
     GetFirmwareRevision = 0x0000_0001,
-    GetBoardModel = 0x0001_0001,
     GetBoardRevision = 0x0001_0002,
     GetBoardMacAddress = 0x0001_0003,
     GetBoardSerial = 0x0001_0004,
@@ -208,10 +207,6 @@ fn get(tag: TagId, len: u32) -> Answer<[u32; VALUE_WORDS]> {
 
 pub fn get_firmware_revision() -> Answer<u32> {
     get(TagId::GetFirmwareRevision, 4).map(|[revision, _]| revision)
-}
-
-pub fn get_board_model() -> Answer<u32> {
-    get(TagId::GetBoardModel, 4).map(|[model, _]| model)
 }
 
 pub fn get_board_revision() -> Answer<u32> {
