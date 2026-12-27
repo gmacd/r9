@@ -864,8 +864,10 @@ impl NetbootStep {
     }
 
     fn run(self) -> Result<()> {
+        // The firmware unpacks a gzipped kernel, which it knows by its first
+        // bytes and not by its name.
         let image = workspace().join(format!(
-            "target/{}/{}/aarch64-qemu",
+            "target/{}/{}/aarch64-qemu.gz",
             self.arch.target(),
             self.profile.dir()
         ));
