@@ -164,8 +164,14 @@ n's is at 0x008 + 4n:
 | Bit | Name | |
 |---|---|---|
 | 0 | ENABLE | |
+| 1 | TEST | ORed with the source, to raise it by hand |
 | 2 | IACK | write 1 to look at the source again; clears itself |
 | 3 | IACK_EN | needed for a level source: no second message is sent until IACK |
+
+With IACK_EN, a source is masked when it raises its message, and IACK unmasks it.
+If the source is still raised at that moment, a new message follows, so nothing is
+missed [rp1 6.2]. To enable a level source: set IACK_EN, then ENABLE, then IACK
+[linux]. Only 61 of the sources have an MSI-X vector [board].
 
 Writing to an offset plus 0x800 sets the bits written, plus 0xc00 clears them
 [linux]. The raw state of sources 31:0 is at 0x108 and 63:32 at 0x10c [rp1].
@@ -183,6 +189,19 @@ Writing to an offset plus 0x800 sets the bits written, plus 0xc00 clears them
 | 0x80 | host status |
 
 Raise and clear are one word apart, so for those two the high word isn't known.
+Linux unmasks all 64 for the host, masks all for the firmware's processor and sets
+all to edge, once. It never writes raise or clear, and masks in the GIC [linux].
+
+In the tree, `reg` entry 1 is the message address, and `msi-ranges` is the GIC, a
+type, the first SPI, the flags and the count [tree]. A message's data is the MIP's
+interrupt number, which for MIP0 is the vector's.
+
+**Order.** MISC_CTRL bit 12 and the MIP's inbound window, then RP1's command bit 2,
+then the MSI-X entry, then MSI-X on, then the source.
+
+**GICD_ICFGR**, at 0xc00 + 4(ID / 16), has two bits for each interrupt. The upper
+one is 1 for edge, and changes only while the interrupt is disabled
+(IHI 0048B.b, 4.3.13).
 
 **The GIC.** A Non-secure read of the priority of an interrupt in Group 0 gives
 0, and a write does nothing (IHI 0048B.b). `gic::init` gives every interrupt
