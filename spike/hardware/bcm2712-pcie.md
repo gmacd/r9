@@ -50,6 +50,18 @@ space or a window of the device while it is down faults the CPU.
   so: primary in 7:0, secondary in 15:8, subordinate in 23:16 [pcie]. The
   firmware leaves all three 0, though its memory window works [board].
 
+### Root port registers that forward memory [pcie]
+
+In the root complex's own config space, as in any PCI bridge:
+
+| Offset | Bits |
+|---|---|
+| 0x04 | 1 forward memory accesses down; 2 forward the device's accesses up. The top half is status: a 1 written there clears a bit, so write 0 |
+| 0x20 | memory range passed down: 15:4 first MiB, 31:20 last MiB, inclusive, below 4 GiB |
+
+Whether this root port obeys them isn't known: the firmware's window works, and
+T2 didn't read them.
+
 ### Outbound windows, CPU to PCI [linux]
 
 Four, n from 0 to 3. An address is split at 1 MiB: `mb = address >> 20`.
@@ -127,6 +139,12 @@ The three the tree asks for have size codes 7 (4 MiB), 21 (64 GiB) and 0x1c
   address 0x4000_0000 + x is at BAR1 + x. BAR2 is the shared SRAM [rp1 2.3.1].
 - The tree puts BAR1 at PCI 0 and BAR2 at PCI 0x40_0000 [tree]. The firmware
   puts them elsewhere, inside its window 0.
+- **Moving a BAR** [pcie]. Turn off command bit 1 first, so that the device
+  answers nowhere. For its size, write all ones, read back, clear bits 3:0,
+  invert and add 1; a result of 0 means there is no such BAR. A BAR's address
+  is a multiple of its size. Then turn bit 1 on again.
+- Command bit 2 lets the device start accesses of its own: DMA and MSI-X
+  messages. While it is off the device can't write to memory.
 - MSI-X is standard: capability 0x11, table size in bits 26:16 of its first
   word, less one; its second word is the table's offset, with the BAR number
   in 2:0. A table entry is four words: address low, address high, data, and a
