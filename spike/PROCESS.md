@@ -87,4 +87,7 @@ No `Signed-off-by`.
   fix round cleared in 9 to 15 minutes. Subtasks that are mostly locking
   or object lifetimes go to Opus for implementation, with a different
   Opus agent and qwen-4 reviewing; qwen-4 keeps the rest.
+- A host test that passes or fails by test order is a gate flake: when a
+  gate fails in a test the subtask did not touch, run the suite many
+  times before blaming the change.
 
