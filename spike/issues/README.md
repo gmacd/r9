@@ -48,3 +48,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-14 | QLock releases its lock before sched: unsafe on several CPUs | M9 |
 | S-15 | A removed mount point strands its mount | unassigned |
 | S-16 | The srv table is global with no owners | unassigned |
+| S-17 | proc and srv files have no owner or mode | unassigned |
