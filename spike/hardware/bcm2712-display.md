@@ -61,25 +61,46 @@ Channel `n`'s registers start at 0x100 + 0x40 * n. Channel 0 is HDMI0's.
 | 0x18 | status: scan line in bits 12:0, mode in 14:13 (2 is running), frame count in 21:16 |
 | 0x1c | the display list in use, a word index in bits 11:0 |
 
-Display lists are words from 0x4000. The firmware's is one plane at word 672
-(**Board**), and an entry with bit 31 set would end it:
+Display lists are 32-bit words from 0x4000, 4096 of them. Word indexes below count
+from there. A list is a chain of entries. In an entry's first word:
+
+- bit 31: the end of the list, and nothing else in the entry counts
+- bit 30: the entry is a plane to show; without it, it is skipped
+- bits 29:24: how many words further on the next entry is
+
+The firmware's lists (**Board**) put an entry every 32 words: a plane, seven
+skipped entries and an end, 257 words in all. They start at 32, 352, 672 and
+992, and the last ends at 1248. Channel 0 used the one at 672. Channel 1 was
+running at 640x480 with nothing plugged in, on the empty list at 0. Words from
+1280 up are free.
+
+The plane that shows the framebuffer:
 
 | Word | Value read | Meaning |
 |---|---|---|
-| 0 | 0x600c_c007 | control: valid, 6 words follow the first two, no scaling |
+| 0 | 0x600c_c007 | the bits above; no scaling; the pixel format |
 | 1 | 0 | position |
 | 2 | 0x0000_fff0 | alpha |
 | 3 | 0x0437_077f | source size less one: 1080, 1920 |
-| 4 | 0x8000_018e | the hardware's own |
-| 5 | 0 | address bits 39:32, and buffer settings |
+| 4 | changes | the hardware's own |
+| 5 | 0 | address bits 39:32 in bits 7:0, and buffer settings |
 | 6 | 0x3f40_0000 | address bits 31:0 |
 | 7 | 0x0000_1e00 | pitch |
 
-- The scaler has already started the next frame when the front porch interrupt
-  comes: its line reads 0 to 8 and it is running. So an address written in the
-  handler is shown from the *next* interrupt on, and the old buffer is free only
-  then.
-- Writing word 6 in every interrupt, between the framebuffer and a buffer in
-  ordinary memory at 0x3000_0000, showed a moving bar at 60 frames a second. The
-  error registers 0x2c and 0x230 stayed 0 for 600 frames, and Graham saw it on
-  the monitor. **Board**
+The address is the Arm's physical address.
+
+## Flipping
+
+- Use two lists that differ in the plane's address. Writing a list's index to
+  "the display list to use next" (0x10) takes effect when the scaler starts its
+  next frame, whichever line it is on, and 0x1c then reads as that index.
+- The scaler has already started a frame when the front porch interrupt comes:
+  the line reads 0 to 8. So 0x1c in the handler says which list the frame now
+  starting uses, and if it is the new one, the old buffer is free.
+- 300 flips from a process, asked for at lines from 30 to 975: each showed at the
+  next interrupt, in 4985 ms for all. The error registers 0x2c and 0x230 of the
+  scaler stayed 0. **Board**
+- Changing the address in the list in use works too, at 60 frames a second, but
+  nothing then says which address a frame took.
+- Resetting the board with the second list and buffer in use is fine: the
+  firmware sets the display up again. **Board**
