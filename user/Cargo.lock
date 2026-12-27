@@ -31,6 +31,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kill"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "libr9"
 version = "0.1.0"
 dependencies = [
@@ -40,6 +47,13 @@ dependencies = [
 [[package]]
 name = "ninep"
 version = "0.1.0"
+
+[[package]]
+name = "ps"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
 
 [[package]]
 name = "unmount"

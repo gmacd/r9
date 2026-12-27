@@ -1,5 +1,7 @@
+use super::info::with_live;
 use super::*;
 use crate::arch::{IntrStatus, splx};
+use crate::dev::ERR_PERM;
 
 /// End the running process with `reason`: close its files, mark it dead or
 /// a zombie, and switch to the scheduler.  This never returns.  The machine
@@ -88,18 +90,16 @@ fn free_children(table: &mut Table, pid: Pid) {
 /// Mark the process `pid` to die at its next return to user mode, where
 /// [`end_if_killed`] ends it.  A process in a system call runs the call to
 /// its end first, and one asleep in a call stays asleep until its own
-/// wakeup.  A process that is already dead keeps no mark.  The mark has no
-/// effect on a kernel process, which never returns to user mode.
-pub fn kill(pid: Pid) {
-    with_table(|table| {
-        let Some(idx) = table.slot_of(pid) else {
-            return;
-        };
-        let proc = &mut table.procs[idx];
-        if !matches!(proc.state, State::Dead | State::Zombie) {
-            proc.dying = true;
+/// wakeup.  Fails with [`ERR_GONE`] when no live process is `pid`, and with
+/// [`ERR_PERM`] for a kernel process, which never returns to user mode.
+pub fn kill(pid: Pid) -> crate::Result<()> {
+    with_live(pid, |proc| {
+        if proc.aspace.is_none() {
+            return Err(ERR_PERM);
         }
-    });
+        proc.dying = true;
+        Ok(())
+    })
 }
 
 /// End the process running on this CPU with the reason `killed` when

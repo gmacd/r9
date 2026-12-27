@@ -242,11 +242,11 @@ impl Default for Nspace {
 }
 
 /// The boot name space every user process starts with: `/` is the root
-/// device, `#c` is bound onto `/dev` with `#w` and `#$` after it, `#d` onto `/fd`, and `#e` onto `/env` and
-/// `#s` onto `/srv`, where files can be created.  Fails when there is no
-/// memory.
+/// device, `#c` is bound onto `/dev` with `#w` and `#$` after it, `#d` onto
+/// `/fd` and `#p` onto `/proc`, and `#e` onto `/env` and `#s` onto `/srv`,
+/// where files can be created.  Fails when there is no memory.
 pub fn boot() -> crate::Result<Arc<Nspace>> {
-    use crate::{cons, devdup, devenv, devpci, devroot, devsrv, devwd};
+    use crate::{cons, devdup, devenv, devpci, devproc, devroot, devsrv, devwd};
 
     let ns = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
     for (dev, root, name, place, path, flags) in [
@@ -256,6 +256,7 @@ pub fn boot() -> crate::Result<Arc<Nspace>> {
         (dev::ENV, devenv::root_qid(), b"#e", devroot::env_qid(), b"/env", MREPL | MCREATE),
         (dev::DUP, devdup::root_qid(), b"#d", devroot::fd_qid(), b"/fd", MREPL),
         (dev::SRV, devsrv::root_qid(), b"#s", devroot::srv_qid(), b"/srv", MREPL | MCREATE),
+        (dev::PROC, devproc::root_qid(), b"#p", devroot::proc_qid(), b"/proc", MREPL),
     ] {
         ns.bind(&Chan::new(dev, root, name)?, &Chan::new(dev::ROOT, place, path)?, flags)?;
     }
@@ -1006,7 +1007,7 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 13);
+        assert_eq!(at_every_failure(boot, || true), 15);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");

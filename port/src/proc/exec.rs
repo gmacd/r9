@@ -14,7 +14,8 @@ pub const MAX_ARGS: usize = 64;
 /// A user image loaded into a fresh address space: the space itself and
 /// the segments it holds, the address the program enters at, the stack
 /// pointer it enters with, and the argument count and argument array
-/// address its entry takes in x0 and x1.
+/// address its entry takes in x0 and x1, and the arguments as the process
+/// keeps them.
 pub struct Loaded {
     pub aspace: AddrSpace,
     pub segments: Segments,
@@ -22,6 +23,7 @@ pub struct Loaded {
     pub sp: usize,
     pub argc: usize,
     pub argv: usize,
+    pub args: Args,
 }
 
 /// Load a static ELF64 image into a fresh address space: parse the image,
@@ -65,7 +67,7 @@ pub fn load_image(image: &[u8], args: &[&[u8]]) -> crate::Result<Loaded> {
         }
     };
 
-    Ok(Loaded { aspace, segments, entry: exec.entry(), sp, argc, argv })
+    Ok(Loaded { aspace, segments, entry: exec.entry(), sp, argc, argv, args: Args::join(args) })
 }
 
 /// Free `aspace`, a space built for a call that has failed, and load the
@@ -136,7 +138,7 @@ fn place_args(
 
 /// Give the running process a new image, as an exec does: the process keeps
 /// its identity, its descriptors and its parent, but takes `loaded`'s
-/// address space and segments and the name `name`.  The address space the
+/// address space, segments and arguments and the name `name`.  The address space the
 /// process ran before comes back for the caller to free, and the caller must
 /// switch the machine to `loaded.aspace` before it enters the new image,
 /// since until then the machine still translates user addresses through the
@@ -154,6 +156,7 @@ pub fn replace_image(loaded: Loaded, name: &[u8]) -> AddrSpace {
         let len = name.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&name[..len]);
+        proc.args = loaded.args;
         old
     })
 }

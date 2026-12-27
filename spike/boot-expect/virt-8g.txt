@@ -16,6 +16,9 @@ pipeline check
 env: ok
 fd: ok
 srv: ok
+proc: ok
+usage: ps
+usage: kill name ... | kill -x pid ...
 hello from bind
 unmount: bad path
 usage: bind [-abc] new old

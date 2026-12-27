@@ -818,7 +818,7 @@ fn kill_in_pipe_selftest() {
         reader
     });
     for reader in readers {
-        port::proc::kill(reader);
+        port::proc::kill(reader).expect("the reader lives");
         assert!(
             port::proc::is_asleep(reader),
             "user: self-test failed: a kill woke a reader of a pipe"
@@ -833,7 +833,7 @@ fn kill_in_pipe_selftest() {
 /// Kill the user process `pid`, a child of the caller, wait for it, and
 /// check it died with `killed`.
 fn kill_and_collect(pid: port::proc::Pid) {
-    port::proc::kill(pid);
+    port::proc::kill(pid).expect("the process to kill lives");
     collect_killed(pid);
 }
 
