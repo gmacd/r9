@@ -7,6 +7,7 @@
 //! misses a byte.
 
 use crate::mcslock::IrqLock;
+use crate::once::Once;
 use crate::sleep::Rendez;
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -162,13 +163,63 @@ impl Input {
 
 static INPUT: Input = Input::new();
 
+/// Ctrl-T, which starts the reset keys.
+const CTRL_T: u8 = 0x14;
+
+/// Watches the console input for the keys that reset the machine: Ctrl-T
+/// twice, then `r`, as on Plan 9.
+struct ResetKeys {
+    /// How many Ctrl-T came just before, up to two.
+    ctrl_t: AtomicUsize,
+}
+
+impl ResetKeys {
+    const fn new() -> Self {
+        Self { ctrl_t: AtomicUsize::new(0) }
+    }
+
+    /// Whether `b` completes the keys.
+    fn completed_by(&self, b: u8) -> bool {
+        let before = self.ctrl_t.load(Ordering::Relaxed);
+        let now = if b == CTRL_T { (before + 1).min(2) } else { 0 };
+        self.ctrl_t.store(now, Ordering::Relaxed);
+        before == 2 && b == b'r'
+    }
+}
+
+static RESET_KEYS: ResetKeys = ResetKeys::new();
+
+/// What resets the machine, on machines that can.
+static RESET: Once<fn()> = Once::new();
+
+/// Call `reset` when the reset keys arrive.  It can be called from an
+/// interrupt handler or after a panic, so it must not sleep.
+pub fn set_reset(reset: fn()) {
+    let _ = RESET.set(reset);
+}
+
+/// Note a byte of console input, and reset the machine if it completes the
+/// reset keys.  [`input`] does this for every byte.  After a panic, when
+/// nobody reads the input, the panic handler does it alone.
+pub fn watch_for_reset(b: u8) {
+    if RESET_KEYS.completed_by(b)
+        && let Some(reset) = RESET.get()
+    {
+        reset();
+    }
+}
+
 /// The reader [`getb`] puts to sleep while the input is empty.
 static INPUT_RENDEZ: Rendez = Rendez::new();
 
 /// Put `b` in the console input, as a driver's interrupt handler does.
 /// Drops `b` when the ring is full, and wakes a reader [`getb`] put to
 /// sleep on the empty input.  Safe to call from an interrupt handler.
+///
+/// The reset keys work whether or not anybody reads the input, and a reader
+/// sees them too.
 pub fn input(b: u8) {
+    watch_for_reset(b);
     INPUT.input(b);
     INPUT_RENDEZ.wakeup();
 }
@@ -207,6 +258,22 @@ mod tests {
         assert_eq!(input.getb(), Some(b'b'));
         assert_eq!(input.getb(), Some(b'c'));
         assert_eq!(input.getb(), None);
+    }
+
+    #[test]
+    fn reset_keys_are_two_ctrl_t_and_r() {
+        let completes = |keys: &[u8]| {
+            let reset_keys = ResetKeys::new();
+            keys.iter().filter(|b| reset_keys.completed_by(**b)).count()
+        };
+        assert_eq!(completes(b"\x14\x14r"), 1);
+        assert_eq!(completes(b"ping\n\x14\x14\x14r"), 1);
+        assert_eq!(completes(b"\x14\x14r\x14\x14r"), 2);
+        for other in [&b"r"[..], b"\x14r", b"\x14x\x14r", b"\x14\x14xr", b"\x14\x14R", b"\x14\x14"]
+        {
+            assert_eq!(completes(other), 0, "{other:?}");
+        }
+        assert_eq!(completes(b"\x14\x14rr"), 1);
     }
 
     #[test]

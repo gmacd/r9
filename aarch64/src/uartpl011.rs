@@ -18,6 +18,9 @@ const UARTDR: usize = 0x000;
 /// UART Flag Register, offset 0x018.
 const UARTFR: usize = 0x018;
 
+/// UARTFR bit 3, BUSY: the UART is sending.
+const UARTFR_BUSY: u32 = 1 << 3;
+
 /// UARTFR bit 4, RXFE: the receive FIFO is empty.
 const UARTFR_RXFE: u32 = 1 << 4;
 
@@ -99,6 +102,13 @@ impl Pl011 {
     /// Interrupt on every received byte and on the receive timeout.
     pub fn enable_receive_interrupt(&self) {
         self.uart.write32(UARTIMSC, UARTIMSC_RXIM | UARTIMSC_RTIM);
+    }
+
+    /// Wait until every byte written has been sent.
+    pub fn flush(&self) {
+        while self.uart.read32(UARTFR) & UARTFR_BUSY != 0 {
+            core::hint::spin_loop();
+        }
     }
 
     /// Pass every byte the receive FIFO holds to the console's input, then

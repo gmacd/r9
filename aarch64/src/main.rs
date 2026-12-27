@@ -22,6 +22,7 @@ mod mailbox;
 mod pagealloc;
 mod param;
 mod pre_mmu;
+mod psci;
 mod reg;
 mod registers;
 mod sched;
@@ -152,6 +153,7 @@ pub extern "C" fn main9(dtb_va: usize) {
 extern "C" fn boot_main(dtb_va: usize) -> ! {
     let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
 
+    psci::init(&dt);
     devcons::init(&dt);
     mailbox::init(&dt);
 

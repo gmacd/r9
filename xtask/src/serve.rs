@@ -2,7 +2,7 @@
 
 use crate::{
     Result,
-    expect::{Matcher, Script, Verdict},
+    expect::{Answer, Matcher, Script, Verdict},
     terminal::{self, RawMode, Terminal},
     tftp::{self, Filter, Network, Server},
     uart,
@@ -18,8 +18,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The keys that make r9 reset the board: Ctrl-T twice, then `r`.
+const RESET_KEYS: &[u8] = b"\x14\x14r";
+
+/// What r9 prints when it gets them.
+const RESET_ANSWER: &str = "console: resetting";
+
+/// How long r9 may take to answer them.
+const RESET_LIMIT: Duration = Duration::from_secs(5);
+
 /// The arguments of the `netboot` subcommand that concern serving.
-pub fn args() -> [clap::Arg; 7] {
+pub fn args() -> [clap::Arg; 8] {
     [
         clap::arg!(--serve <network> "Serve the directory by TFTP, as this address/prefix length")
             .value_parser(clap::value_parser!(Network)),
@@ -41,6 +50,7 @@ pub fn args() -> [clap::Arg; 7] {
         clap::arg!(--console "Send typed keys to the board; Ctrl-] exits")
             .requires("uart")
             .conflicts_with("expect"),
+        clap::arg!(--reboot "Make the r9 that is running reset the board").requires("uart"),
     ]
 }
 
@@ -64,6 +74,7 @@ pub struct ServeStep {
     console: Option<Console>,
     check: Option<Check>,
     interactive: bool,
+    reboot: bool,
 }
 
 impl ServeStep {
@@ -93,7 +104,8 @@ impl ServeStep {
         if interactive {
             terminal::check_input()?;
         }
-        Ok(Some(Self { network, filter, console, check, interactive }))
+        let reboot = matches.get_flag("reboot");
+        Ok(Some(Self { network, filter, console, check, interactive, reboot }))
     }
 
     /// Serves `root`, which must have passed [`check_root`].
@@ -131,9 +143,28 @@ impl ServeStep {
         }
         thread::spawn(move || sender.send(Event::ServerStopped(server.run())));
 
+        // Until r9 answers the reset keys, output comes from the old boot, and
+        // the check must not see it.
+        let mut reset = None;
+        if self.reboot
+            && let Some((device, _)) = &mut console
+        {
+            device.write_all(RESET_KEYS)?;
+            reset = Some((Answer::new(RESET_ANSWER), Instant::now() + RESET_LIMIT));
+        }
+
         let mut check = self.check.map(|c| (c.script, Instant::now() + c.limit));
         loop {
-            let wait = check.as_ref().map(|(_, end)| end.saturating_duration_since(Instant::now()));
+            if reset.as_ref().is_some_and(|(_, end)| *end <= Instant::now()) {
+                terminal.line("netboot: r9 did not answer the reset keys: power-cycle the board");
+                reset = None;
+            }
+            let ends = [check.as_ref().map(|(_, end)| *end), reset.as_ref().map(|(_, end)| *end)];
+            let wait = ends
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|end| end.saturating_duration_since(Instant::now()));
             let event = match wait {
                 Some(Duration::ZERO) => None,
                 Some(wait) => events.recv_timeout(wait).ok(),
@@ -143,8 +174,18 @@ impl ServeStep {
                 (Some(Event::Console(bytes)), Some((device, log))) => {
                     log.write_all(&bytes)?;
                     terminal.console(&bytes);
+                    let bytes = match &mut reset {
+                        Some((answer, _)) => match answer.feed(&bytes) {
+                            Some(rest) => {
+                                reset = None;
+                                rest
+                            }
+                            None => continue,
+                        },
+                        None => &bytes,
+                    };
                     if let Some((script, _)) = &mut check {
-                        script.matcher.feed(&bytes);
+                        script.matcher.feed(bytes);
                         if script.matcher.ready()
                             && let Some(input) = script.input.take()
                         {
@@ -176,7 +217,9 @@ impl ServeStep {
                     return Err(format!("the TFTP server stopped: {e}").into());
                 }
                 (_, _) => {
-                    if let Some((script, _)) = &mut check {
+                    if let Some((script, end)) = &mut check
+                        && *end <= Instant::now()
+                    {
                         script.matcher.end_line();
                         return conclude(&terminal, &script.matcher);
                     }
@@ -315,12 +358,15 @@ mod tests {
         assert!(parse("netboot --serve 192.168.42.1/24 --client 192.168.42.2").is_ok());
         assert!(parse("netboot --serve 192.168.42.1/24 --uart u --expect e --timeout 9").is_ok());
         assert!(parse("netboot --serve 192.168.42.1/24 --uart u --console").is_ok());
+        assert!(parse("netboot --serve 192.168.42.1/24 --uart u --console --reboot").is_ok());
+        assert!(parse("netboot --serve 192.168.42.1/24 --uart u --expect e --reboot").is_ok());
         for bad in [
             "netboot --serve 192.168.42.1",
             "netboot --client 192.168.42.2",
             "netboot --uart u",
             "netboot --serve 192.168.42.1/24 --uart-log l",
             "netboot --serve 192.168.42.1/24 --console",
+            "netboot --serve 192.168.42.1/24 --reboot",
             "netboot --serve 192.168.42.1/24 --uart u --console --expect e",
             "netboot --serve 192.168.42.1/24 --expect e",
             "netboot --serve 192.168.42.1/24 --uart u --timeout 9",

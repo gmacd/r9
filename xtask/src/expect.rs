@@ -87,6 +87,35 @@ fn contains(line: &[u8], part: &[u8]) -> bool {
     line.windows(part.len()).any(|window| window == part)
 }
 
+/// Finds the end of the line that contains an answer, so that output from
+/// before it can be left out.
+pub struct Answer {
+    text: &'static str,
+    line: Vec<u8>,
+}
+
+impl Answer {
+    pub fn new(text: &'static str) -> Self {
+        Self { text, line: Vec::new() }
+    }
+
+    /// Adds output from the console.  Returns the output that follows the
+    /// answer's line, once it has appeared.
+    pub fn feed<'a>(&mut self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        for (i, &byte) in bytes.iter().enumerate() {
+            self.line.push(byte);
+            if byte == b'\n' || self.line.len() == MAX_LINE {
+                let found = contains(&self.line, self.text.as_bytes());
+                self.line.clear();
+                if found {
+                    return Some(&bytes[i + 1..]);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// An expected-output file and the input that goes with it.
 pub struct Script {
     pub matcher: Matcher,
@@ -170,6 +199,21 @@ mod tests {
         assert_eq!(matcher.line.len(), 5);
         matcher.feed(b"\none\n");
         assert_eq!(matcher.verdict(), Some(&Verdict::Pass));
+    }
+
+    #[test]
+    fn an_answer_splits_the_output() {
+        let output = b"old\r\necho: console: resetting\r\nnew\r\n";
+        assert_eq!(Answer::new("resetting").feed(output), Some(&b"new\r\n"[..]));
+        assert_eq!(Answer::new("other").feed(output), None);
+        for split in 0..=output.len() {
+            let mut answer = Answer::new("resetting");
+            let rest = match answer.feed(&output[..split]) {
+                Some(rest) => [rest, &output[split..]].concat(),
+                None => answer.feed(&output[split..]).unwrap().to_vec(),
+            };
+            assert_eq!(rest, b"new\r\n", "{split}");
+        }
     }
 
     #[test]

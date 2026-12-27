@@ -101,6 +101,34 @@ impl ConsoleUart {
     }
 }
 
+/// Reset the machine, because the reset keys were typed.  `cargo xtask netboot
+/// --reboot` looks for the first message.
+fn reset() {
+    if !crate::psci::present() {
+        println!("console: can't reset: no psci");
+        return;
+    }
+    println!("console: resetting");
+    if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
+        uart.flush();
+    }
+    if let Err(msg) = crate::psci::system_reset() {
+        println!("console: can't reset: {msg}");
+    }
+}
+
+/// Wait for the reset keys after a panic, with interrupts masked.  Nothing
+/// else runs, so this reads the UART itself.
+#[cfg(not(test))]
+pub fn wait_for_reset() -> ! {
+    loop {
+        if let Some(b) = CONSOLE.get().and_then(|uart| uart.getb()) {
+            port::devcons::watch_for_reset(b);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 impl Uart for ConsoleUart {
     fn putb(&self, b: u8) {
         match self {
@@ -139,6 +167,7 @@ pub fn init(dt: &DeviceTree) {
     if let Ok(uart) = CONSOLE.set(uart) {
         Console::set_uart(uart);
     }
+    port::devcons::set_reset(reset);
 }
 
 /// Start the console's input, once the GIC is set up: from the console UART's
