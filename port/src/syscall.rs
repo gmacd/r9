@@ -43,6 +43,9 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         EXITS => exits(args[0], args[1]),
         RFORK => rfork(args[0], frame),
         AWAIT => r#await(args[0], args[1]),
+        BRK => brk(args[0]),
+        SLEEP => sleep(args[0]),
+        NSEC => nsec(),
         _ => unknown(),
     }
 }
@@ -149,6 +152,65 @@ fn format_await(
     write!(writer, "{pid} ").ok()?;
     writer.write_bytes(reason.as_bytes()).ok()?;
     Some(writer.len)
+}
+
+/// Move the running process's data segment end to `new_top`, returning 0 or
+/// [`ERR`]: the checked bounds and the page ranges to map or unmap come from
+/// [`crate::segment::brk_move`], the machine maps the growing pages eagerly
+/// one page at a time and unmaps and frees the shrinking ones, and the
+/// segment's end is set only once the pages are in place.  A grow that runs
+/// out partway frees the pages mapped so far and changes nothing.  A shrink
+/// cannot fail: the range it unmaps is always fully mapped, every accepted
+/// move leaving the data segment mapped up to its end and no other path
+/// unmapping user pages, so the unmap check is a guard rather than a failure
+/// path.
+fn brk(new_top: u64) -> u64 {
+    let new_top = new_top as usize;
+    let segments = crate::proc::current_segments();
+    let Ok(mv) = crate::segment::brk_move(&segments, new_top) else {
+        return ERR;
+    };
+    let Some(aspace) = crate::proc::current_aspace() else {
+        return ERR;
+    };
+    let perms = crate::segment::Perms::of(crate::segment::Kind::Bss);
+    if let Some((base, end)) = mv.grow() {
+        let mut va = base;
+        while va < end {
+            if !crate::arch::aspace_map(aspace, va, crate::mem::PAGE_SIZE_4K, perms) {
+                crate::arch::aspace_unmap(aspace, base, va - base);
+                return ERR;
+            }
+            va += crate::mem::PAGE_SIZE_4K;
+        }
+    }
+    if let Some((base, end)) = mv.shrink()
+        && !crate::arch::aspace_unmap(aspace, base, end - base)
+    {
+        return ERR;
+    }
+    crate::proc::set_bss_top(mv.top);
+    0
+}
+
+/// Put the running process to sleep for `ms` milliseconds, or yield the
+/// processor when `ms` is 0, and return 0: the timed sleep ends at the first
+/// timer tick at or after the deadline the machine's clock sets.
+fn sleep(ms: u64) -> u64 {
+    if ms == 0 {
+        crate::proc::yield_now();
+    } else {
+        crate::sleep::sleep_ms(ms);
+    }
+    0
+}
+
+/// The machine's monotonic clock in nanoseconds, the value the `nsec` call
+/// returns: there is no real time clock yet, so it counts from boot and says
+/// nothing about the time of day.  The user program reads the value as an
+/// `i64`.
+fn nsec() -> u64 {
+    crate::arch::monotonic_ns()
 }
 
 /// End the running process with `sys: bad syscall` as the reason its

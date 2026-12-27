@@ -89,6 +89,7 @@ unsafe extern "Rust" {
         len: usize,
         perms: crate::segment::Perms,
     ) -> bool;
+    fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_copy(aspace: usize) -> usize;
     fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
@@ -188,6 +189,11 @@ unsafe fn arch_aspace_map(
     _len: usize,
     _perms: crate::segment::Perms,
 ) -> bool {
+    true
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_unmap(_aspace: usize, _base: usize, _len: usize) -> bool {
     true
 }
 
@@ -325,6 +331,13 @@ pub fn aspace_map(
 ) -> bool {
     // SAFETY: the handle came from aspace_make and has not been freed.
     unsafe { arch_aspace_map(aspace.0, base, len, perms) }
+}
+
+/// Unmap the pages for `[base, base + len)` in `aspace`, or `false` when
+/// the machine cannot unmap the range.
+pub fn aspace_unmap(aspace: AddrSpace, base: usize, len: usize) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed.
+    unsafe { arch_aspace_unmap(aspace.0, base, len) }
 }
 
 /// Copy `src` into `aspace` at the user address `addr`, or `false` when the

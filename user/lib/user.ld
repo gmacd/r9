@@ -1,6 +1,8 @@
 /*
  * Linker script for r9 user programs: text at UTZERO, then the read-only
  * data, the data and the bss, each page-aligned, and the entry _start.
+ * The `end` symbol names the page-aligned top of the bss, where the
+ * program's data ends and the room `brk` grows begins.
  * The stack is the kernel's: it maps one at the top of the user address
  * space and enters the program with the stack pointer at its top.
  */
@@ -33,6 +35,8 @@ SECTIONS {
 		*(COMMON)
 		. = ALIGN(4096);
 	}
+
+	end = .;
 
 	/DISCARD/ : {
 		*(.eh_frame .eh_frame_hdr .note.GNU-stack)

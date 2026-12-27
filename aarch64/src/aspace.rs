@@ -12,13 +12,13 @@
 //! and a freshly allocated page is mapped nowhere else.  Every function here
 //! that touches a space loads its table into TTBR0 first, which also
 //! re-enables the TTBR0 walks; after freeing, the walks are disabled again
-//! so no freed table stays loaded.  [`arch_aspace_map`], [`arch_aspace_copy_in`]
-//! and [`arch_aspace_free`] mask interrupts themselves for as long as they
-//! hold a user root loaded for walking, and restore the state they found, so
-//! no caller is preempted partway through and resumed under another space's
-//! table.  The other functions that load TTBR0 — [`arch_aspace_switch`] and
-//! [`arch_aspace_fill_text`] — still take their masking from the caller, as
-//! the scheduler masks them across the switch.
+//! so no freed table stays loaded.  [`arch_aspace_map`], [`arch_aspace_unmap`],
+//! [`arch_aspace_copy_in`] and [`arch_aspace_free`] mask interrupts themselves
+//! for as long as they hold a user root loaded for walking, and restore the
+//! state they found, so no caller is preempted partway through and resumed
+//! under another space's table.  The other functions that load TTBR0 —
+//! [`arch_aspace_switch`] and [`arch_aspace_fill_text`] — still take their
+//! masking from the caller, as the scheduler masks them across the switch.
 //!
 //! The module also keeps track of which user root table is loaded in TTBR0,
 //! or that none is: switching to the kernel's address-space state flushes
@@ -168,6 +168,80 @@ pub unsafe extern "Rust" fn arch_aspace_map(
     }
     port::arch::splx(status);
     mapped
+}
+
+/// Unmap the pages of `[base, base + len)` from the space: each leaf entry
+/// is made invalid and its TLB entry invalidated in the order the
+/// architecture requires, and the page is returned to the allocator.
+/// Returns `false` when the handle names no space, when `base` or `len` is
+/// not a multiple of [`port::mem::PAGE_SIZE_4K`], or when an entry on the
+/// walk to a page is missing or is not a table: the pages unmapped before
+/// the failure stay unmapped, as [`arch_aspace_map`] leaves the pages mapped
+/// before its failure.  Interrupts are masked across the walk, as
+/// [`arch_aspace_map`] masks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
+    let Some(idx) = slot_of(aspace) else {
+        return false;
+    };
+    let Some(root_pa) = AS_ROOTS.with(|roots| roots[idx]) else {
+        return false;
+    };
+    if !base.is_multiple_of(PAGE_SIZE_4K) || !len.is_multiple_of(PAGE_SIZE_4K) {
+        return false;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    if end > port::segment::USTKTOP {
+        return false;
+    }
+
+    let status = port::arch::splhi();
+    vm::load_user_root(root_pa);
+    record_loaded_root(root_pa);
+    let vmtrait = vm::VmTraitImpl {};
+    let mut va = base;
+    let mut unmapped = true;
+    while unmapped && va < end {
+        let Some(slot) = user_leaf_entry_slot(va) else {
+            unmapped = false;
+            break;
+        };
+        let entry = *slot;
+        if !entry.valid() || !entry.page_or_table() {
+            unmapped = false;
+            break;
+        }
+        vmtrait.clear_entry(slot, va);
+        pagealloc::free_physpage(entry.phys_addr()).ok();
+        va += PAGE_SIZE_4K;
+    }
+    port::arch::splx(status);
+    unmapped
+}
+
+/// Walk the user table loaded in TTBR0 to the level-3 entry for `va`, and
+/// return the entry's slot, whether it holds a page or not.  Returns `None`
+/// when an entry on the way is missing or is a valid entry that is not a
+/// table.
+fn user_leaf_entry_slot(va: usize) -> Option<&'static mut vm::Entry> {
+    let mut level = vm::Level::Level0;
+    loop {
+        // SAFETY: the caller has loaded the space's root table into TTBR0, so
+        // this recursive address translates to the table at `level` on the
+        // walk to `va`, through the root's own recursive entry.
+        let table = unsafe { &mut *(user_table_va(va, level) as *mut vm::Table) };
+        let index = vm::va_index(va, level);
+        let entry = table.entries[index];
+        let Some(next) = level.next() else {
+            return Some(&mut table.entries[index]);
+        };
+        if !entry.valid() || !entry.is_table(level) {
+            return None;
+        }
+        level = next;
+    }
 }
 
 /// Walk the user table loaded in TTBR0 to the level-3 entry for `va`,

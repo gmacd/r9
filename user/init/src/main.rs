@@ -1,13 +1,15 @@
-//! The first user program: the fork test.  It forks four children — one
-//! exits `one`, one `two`, one first writes a value to a static, forks a
-//! grandchild that reads the static, checks it sees the value the fork
-//! copied, changes its own copy of it, and exits `ok`, so the third exits
-//! `three` only if its grandchild exited `ok`, and a fourth that itself
-//! forks a child that exits `x` and collects it, twice in each of a tight
-//! loop of twenty iterations while the other children run, exiting `four`
-//! only if every await returned `x` — then awaits all four, in whatever
-//! order they finish, and exits `init: 4 children ok` if it collected
-//! exactly those four messages, else a message that says what it got.
+//! The first user program: the checks and the fork test.  It first runs
+//! the brk, sleep and nsec checks — each leaving the data segment where it
+//! found it — then forks four children — one exits `one`, one `two`, one
+//! first writes a value to a static, forks a grandchild that reads the
+//! static, checks it sees the value the fork copied, changes its own copy
+//! of it, and exits `ok`, so the third exits `three` only if its
+//! grandchild exited `ok`, and a fourth that itself forks a child that
+//! exits `x` and collects it, twice in each of a tight loop of twenty
+//! iterations while the other children run, exiting `four` only if every
+//! await returned `x` — then awaits all four, in whatever order they
+//! finish, and exits `init: 4 children ok` if it collected exactly those
+//! four messages, else a message that says what it got.
 
 #![no_std]
 #![no_main]
@@ -35,14 +37,17 @@ const EXITS_MSG_LEN: usize = 64;
 /// iteration it forks a child that exits `x` and collects it.
 const FORK_LOOP_COUNT: u64 = 20;
 
-/// The program's main: the runtime's `_start` calls it, and it is the
-/// fork test.  Each child goes on from the call that made it, so the
-/// call site is the child's role: the first fork's child exits `one`,
-/// the second's `two`, the third's runs the third child, the fourth's
-/// the fourth; the maker goes on to the next fork and, having made all
-/// four, collects them.
+/// The program's main: the runtime's `_start` calls it.  It first runs the
+/// brk, sleep and nsec checks, then the fork test.  Each child of the fork
+/// test goes on from the call that made it, so the call site is the child's
+/// role: the first fork's child exits `one`, the second's `two`, the third's
+/// runs the third child, the fourth's the fourth; the maker goes on to the
+/// next fork and, having made all four, collects them.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    check_brk();
+    check_sleep_and_nsec();
+    check_preemption();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -144,6 +149,168 @@ fn exited_with(msg: &str, want: &str) -> bool {
     match msg.find(' ') {
         Some(space) => &msg[space + 1..] == want,
         None => false,
+    }
+}
+
+/// One page in bytes, the unit the data segment grows in.
+const PAGE: usize = 4096;
+
+/// The nanoseconds in a millisecond.
+const NS_PER_MS: i64 = 1_000_000;
+
+/// The brk checks: a grow of three pages returns memory that reads as zero
+/// and holds what is written, a fork after the grow gives the child the
+/// written values, shrinking back and growing again gives zeroed memory,
+/// and a brk into the stack fails.  Each leaves the data segment where it
+/// found it, so the fork test that follows sees the program as it was.
+fn check_brk() {
+    let grown = grow_three_pages();
+    check_written(grown);
+    check_fork_sees_written(grown);
+    check_shrink_grow_zeroed(grown);
+    check_brk_into_stack_fails();
+}
+
+/// Grow the data segment by three pages and return the start of the new
+/// memory — the end the segment grew from.
+fn grow_three_pages() -> usize {
+    // SAFETY: the pages the kernel maps for the grow lie at the returned
+    // address, whole and writable, so the reads and writes below stay in
+    // the segment.
+    match libr9::sbrk(3 * PAGE as isize) {
+        Some(base) => base,
+        None => libr9::exits("init: sbrk grow failed"),
+    }
+}
+
+/// The memory a grow returns reads as zero and holds what is written to
+/// it, byte for byte.
+fn check_written(base: usize) {
+    let bytes = base as *mut u8;
+    // SAFETY: the range is the three pages the grow mapped; it is whole and
+    // writable, so the reads and writes stay in the segment.
+    unsafe {
+        for i in 0..3 * PAGE {
+            if bytes.add(i).read_volatile() != 0 {
+                libr9::exits("init: grown memory not zero");
+            }
+        }
+        for i in 0..3 * PAGE {
+            bytes.add(i).write_volatile((i & 0xff) as u8);
+        }
+        for i in 0..3 * PAGE {
+            if bytes.add(i).read_volatile() != (i & 0xff) as u8 {
+                libr9::exits("init: grown memory lost a write");
+            }
+        }
+    }
+}
+
+/// A fork after the grow gives the child the written values: the child
+/// reads the pattern the maker wrote and exits `ok`, and the maker waits
+/// for it.
+fn check_fork_sees_written(base: usize) {
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            let bytes = base as *const u8;
+            // SAFETY: the range is the three pages the fork copied into the
+            // child, whole and readable.
+            unsafe {
+                for i in 0..3 * PAGE {
+                    if bytes.add(i).read_volatile() != (i & 0xff) as u8 {
+                        libr9::exits("init: child did not see the written values");
+                    }
+                }
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: fork-after-grow child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: fork-after-grow fork failed"),
+    }
+}
+
+/// Shrinking back and growing again gives zeroed memory: the pages the
+/// shrink frees come back zeroed, not holding the pattern the maker wrote.
+fn check_shrink_grow_zeroed(base: usize) {
+    if !libr9::brk(base) {
+        libr9::exits("init: shrink to the initial end failed");
+    }
+    let regrown = match libr9::sbrk(3 * PAGE as isize) {
+        Some(base) => base,
+        None => libr9::exits("init: sbrk regrow failed"),
+    };
+    // SAFETY: the range is the three pages the regrow mapped; it is whole
+    // and readable.
+    let bytes = regrown as *const u8;
+    unsafe {
+        for i in 0..3 * PAGE {
+            if bytes.add(i).read_volatile() != 0 {
+                libr9::exits("init: regrown memory not zeroed");
+            }
+        }
+    }
+    if !libr9::brk(base) {
+        libr9::exits("init: final shrink failed");
+    }
+}
+
+/// A brk into the stack fails: the kernel refuses an end that would meet
+/// the stack segment, and the data segment does not move.  The address of
+/// `probe` lies in the stack segment, so an end there meets the stack.
+fn check_brk_into_stack_fails() {
+    let probe = 0u8;
+    let into_stack = core::ptr::addr_of!(probe) as usize;
+    if libr9::brk(into_stack) {
+        libr9::exits("init: brk into the stack did not fail");
+    }
+}
+
+/// The sleep and nsec checks: `nsec` reads a monotonic clock, and
+/// `sleep(20)` returns with at least 20 ms elapsed by it.
+fn check_sleep_and_nsec() {
+    let start = libr9::nsec();
+    libr9::sleep(20);
+    let elapsed = libr9::nsec().wrapping_sub(start);
+    if elapsed < 20 * NS_PER_MS {
+        libr9::exits("init: sleep(20) returned early");
+    }
+}
+
+/// The preemption check: a child spins reading `nsec` until 60 ms have
+/// passed and exits; the maker, which called `sleep(10)` straight after the
+/// fork, wakes with less than 50 ms elapsed — the spinning child was
+/// preempted — and then awaits it.
+fn check_preemption() {
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            let start = libr9::nsec();
+            loop {
+                if libr9::nsec().wrapping_sub(start) >= 60 * NS_PER_MS {
+                    break;
+                }
+            }
+            libr9::exits("spun")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let start = libr9::nsec();
+            libr9::sleep(10);
+            let elapsed = libr9::nsec().wrapping_sub(start);
+            if elapsed >= 50 * NS_PER_MS {
+                libr9::exits("init: sleep(10) was not preempted");
+            }
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "spun") => {}
+                _ => libr9::exits("init: preemption child did not exit spun"),
+            }
+        }
+        None => libr9::exits("init: preemption fork failed"),
     }
 }
 

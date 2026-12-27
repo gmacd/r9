@@ -7,6 +7,7 @@
 //! call is an `svc #0`.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 include!("../../../lib/syscalls.rs");
 
@@ -96,4 +97,103 @@ pub fn await_child(buf: &mut [u8]) -> Option<&str> {
         return None;
     }
     core::str::from_utf8(&buf[..n as usize]).ok()
+}
+
+unsafe extern "C" {
+    static end: u8;
+}
+
+/// The current end of the data segment, kept in the library so [`sbrk`] can
+/// build on [`brk`]: its initial value is the linker script's `end` symbol —
+/// the page-aligned top of the program's data and bss, where the room a
+/// [`brk`] grows begins — read on first use, and every move [`brk`] or
+/// [`sbrk`] makes updates it.  One process runs this library single-threaded,
+/// and a fork copies it, so a plain atomic needs no ordering.
+static CURRENT_END: AtomicUsize = AtomicUsize::new(0);
+
+/// The current end of the data segment, reading the `end` symbol into the
+/// library on the first call.
+fn current_end() -> usize {
+    let cur = CURRENT_END.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    let end_addr = core::ptr::addr_of!(end) as usize;
+    CURRENT_END.store(end_addr, Ordering::Relaxed);
+    end_addr
+}
+
+/// Set the end of the data segment to `addr`, as the kernel's `brk` call
+/// does, returning whether the kernel accepted the move: a move below the
+/// segment's initial end, one that would meet the stack or leave the user
+/// address space, and one that runs out of memory partway are refused, and
+/// change nothing.  A move it accepts updates the end [`sbrk`] builds on.
+pub fn brk(addr: usize) -> bool {
+    // SAFETY: the call is the kernel's convention: the `brk` number in x8,
+    // the new end in x0, and an `svc #0`; the result comes back in x0, the
+    // same register the new end went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") BRK => _,
+            inlateout("x0") addr as u64 => result,
+            options(nostack)
+        );
+    }
+    if result != u64::MAX {
+        CURRENT_END.store(addr, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Move the end of the data segment by `incr` bytes and return the end it
+/// moved from — the start of the memory a grow adds — or `None` when the
+/// kernel refuses the move, which changes nothing.  The move is [`brk`] to
+/// the current end plus `incr`; the library keeps the current end, its
+/// initial value the linker script's `end` symbol.
+pub fn sbrk(incr: isize) -> Option<usize> {
+    let old = current_end();
+    let new = old.checked_add_signed(incr)?;
+    if !brk(new) {
+        return None;
+    }
+    Some(old)
+}
+
+/// Put the process to sleep for at least `ms` milliseconds; 0 yields the
+/// processor.  The kernel's `sleep` call always returns 0.
+pub fn sleep(ms: u64) {
+    // SAFETY: the call is the kernel's convention: the `sleep` number in
+    // x8, the milliseconds in x0, and an `svc #0`.  The call always returns
+    // 0, so the result register is discarded.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") SLEEP => _,
+            inlateout("x0") ms => _,
+            options(nostack)
+        );
+    }
+}
+
+/// The machine's monotonic clock in nanoseconds, the kernel's `nsec` call:
+/// there is no real time clock yet, so the value counts from boot and says
+/// nothing about the time of day.
+pub fn nsec() -> i64 {
+    // SAFETY: the call is the kernel's convention: the `nsec` number in x8
+    // and an `svc #0`; the clock comes back in x0, read as the call's
+    // output.  The value is nanoseconds since boot, far below i64::MAX.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") NSEC => _,
+            lateout("x0") result,
+            options(nostack)
+        );
+    }
+    result as i64
 }

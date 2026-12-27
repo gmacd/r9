@@ -86,6 +86,12 @@ pub unsafe extern "Rust" fn arch_aspace_map(
     panic!("riscv64: address spaces are not implemented");
 }
 
+/// Unmap the address space's user range at `base`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_unmap(_aspace: usize, _base: usize, _len: usize) -> bool {
+    panic!("riscv64: address spaces are not implemented");
+}
+
 /// Copy `len` bytes from the kernel's `src` into the address space's user
 /// address `addr`.
 #[unsafe(no_mangle)]

@@ -13,6 +13,19 @@ pub const RFORK: u64 = 1;
 /// caller's buffer, returning its length.
 pub const AWAIT: u64 = 2;
 
+/// The number of the `brk` call: it sets the end of the caller's data
+/// segment to the address its first argument names, returning 0 or -1.
+pub const BRK: u64 = 3;
+
+/// The number of the `sleep` call: the caller sleeps for the number of
+/// milliseconds its first argument names — 0 yields the processor — and
+/// returns 0.
+pub const SLEEP: u64 = 4;
+
+/// The number of the `nsec` call: it returns the machine's monotonic
+/// clock in nanoseconds.  There is no real time clock yet.
+pub const NSEC: u64 = 5;
+
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the two flags below, returns -1.
 /// The number is Plan 9's.

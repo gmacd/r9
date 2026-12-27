@@ -6,6 +6,14 @@
 //! [`UTZERO`], and a stack of [`USTACK_SIZE`] bytes sits at the top of the
 //! user address space, growing down from [`USTKTOP`].  The top root table
 //! index is the machine's recursive entry, so user mappings stop below it.
+//!
+//! The data segment — the [`Bss`](Kind::Bss) segment — is the room a `brk`
+//! moves: it starts empty at the end of the program's data, the `end`
+//! symbol of the program's linker script, and grows up from it.  Its pages
+//! are mapped eagerly, whole pages from its base up, so a checked move in
+//! [`brk_move`] carries the page ranges the machine maps and unmaps.
+
+use crate::mem::PAGE_SIZE_4K;
 
 /// What a segment is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,12 +151,78 @@ impl Segments {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// The segment of `kind` held, or `None` when the set holds none.
+    pub fn find_kind(&self, kind: Kind) -> Option<&Segment> {
+        self.segs[..self.len].iter().find(|seg| seg.kind == kind)
+    }
+
+    /// The segment of `kind` held, or `None` when the set holds none.
+    pub fn find_kind_mut(&mut self, kind: Kind) -> Option<&mut Segment> {
+        self.segs[..self.len].iter_mut().find(|seg| seg.kind == kind)
+    }
 }
 
 impl Default for Segments {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a [`brk_move`] decided: the new end of the data segment, and the
+/// whole pages the machine maps when the move grows the segment or unmaps
+/// when it shrinks.  The move changes nothing by itself: the caller maps
+/// and unmaps the ranges and sets the segment's end to [`BrkMove::top`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BrkMove {
+    /// The new end of the segment: the exact address `brk` was asked for,
+    /// which need not be page-aligned.
+    pub top: usize,
+    /// The whole pages to map when the move grows the segment:
+    /// `[round_up_pages(old_top), round_up_pages(new_top))`, empty when the
+    /// move does not grow.
+    pub grow: (usize, usize),
+    /// The whole pages to unmap when the move shrinks the segment:
+    /// `[max(round_up_pages(new_top), base), round_up_pages(old_top))`,
+    /// empty when the move does not shrink; the page straddling the new end
+    /// is kept, so what it holds above the new end stays mapped.
+    pub shrink: (usize, usize),
+}
+
+impl BrkMove {
+    /// The range of whole pages to map, or `None` when the move does not
+    /// grow the segment.
+    pub fn grow(&self) -> Option<(usize, usize)> {
+        (self.grow.0 < self.grow.1).then_some(self.grow)
+    }
+
+    /// The range of whole pages to unmap, or `None` when the move does not
+    /// shrink the segment.
+    pub fn shrink(&self) -> Option<(usize, usize)> {
+        (self.shrink.0 < self.shrink.1).then_some(self.shrink)
+    }
+}
+
+/// The move `brk` makes to the data segment of `segs`, setting its end to
+/// `new_top`, or `Err` when the move is refused: the set holds no data
+/// segment or no stack segment, the new end is below the segment's initial
+/// end, would meet the stack segment, or leaves the user address space.
+/// The move itself changes nothing: the caller maps and unmaps the page
+/// ranges [`BrkMove`] names and sets the segment's end to `top`.
+pub fn brk_move(segs: &Segments, new_top: usize) -> crate::Result<BrkMove> {
+    let bss = segs.find_kind(Kind::Bss).ok_or("brk_move: no data segment")?;
+    let stack = segs.find_kind(Kind::Stack).ok_or("brk_move: no stack segment")?;
+    if new_top < bss.base || new_top >= stack.base || new_top > USTKTOP {
+        return Err("brk_move: the end is out of the user range");
+    }
+    let mapped_top = bss.top.next_multiple_of(PAGE_SIZE_4K);
+    let grow_to = new_top.next_multiple_of(PAGE_SIZE_4K);
+    let shrink_from = new_top.next_multiple_of(PAGE_SIZE_4K).max(bss.base);
+    Ok(BrkMove {
+        top: new_top,
+        grow: if grow_to > mapped_top { (mapped_top, grow_to) } else { (0, 0) },
+        shrink: if mapped_top > shrink_from { (shrink_from, mapped_top) } else { (0, 0) },
+    })
 }
 
 #[cfg(test)]
@@ -220,5 +294,118 @@ mod tests {
                 .size(),
             USTACK_SIZE
         );
+    }
+
+    /// The base a spawned process's data segment starts at: the page after
+    /// a page of text at [`UTZERO`].
+    const BSS_BASE: usize = 0x1_0000;
+
+    /// A segment set shaped like a spawned process: the data segment
+    /// `[BSS_BASE, bss_top)` and the stack at the top of the user address
+    /// space.
+    fn spawned_set(bss_top: usize) -> Segments {
+        let mut segs = Segments::new();
+        segs.push(seg(Kind::Bss, BSS_BASE, bss_top)).unwrap();
+        segs.push(seg(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP)).unwrap();
+        segs
+    }
+
+    /// A move that grows the segment maps the whole pages from the old
+    /// mapped top up, and the new end is the exact address asked for.
+    #[test]
+    fn brk_move_grows_in_whole_pages() {
+        let segs = spawned_set(BSS_BASE);
+        let mv = brk_move(&segs, BSS_BASE + 0x2800).unwrap();
+        assert_eq!(mv.top, BSS_BASE + 0x2800);
+        assert_eq!(mv.grow(), Some((BSS_BASE, BSS_BASE + 0x3000)));
+        assert_eq!(mv.shrink(), None);
+
+        let grown = spawned_set(BSS_BASE + 0x2800);
+        let mv = brk_move(&grown, BSS_BASE + 0x4200).unwrap();
+        assert_eq!(mv.top, BSS_BASE + 0x4200);
+        assert_eq!(mv.grow(), Some((BSS_BASE + 0x3000, BSS_BASE + 0x5000)));
+        assert_eq!(mv.shrink(), None);
+    }
+
+    /// A move that shrinks the segment unmaps the whole pages past the new
+    /// end and keeps the page straddling it, whatever the old end was.
+    #[test]
+    fn brk_move_shrinks_in_whole_pages() {
+        let segs = spawned_set(BSS_BASE + 0x2800);
+        let mv = brk_move(&segs, BSS_BASE + 0x1800).unwrap();
+        assert_eq!(mv.top, BSS_BASE + 0x1800);
+        assert_eq!(mv.grow(), None);
+        assert_eq!(mv.shrink(), Some((BSS_BASE + 0x2000, BSS_BASE + 0x3000)));
+
+        let aligned = spawned_set(BSS_BASE + 0x3000);
+        let mv = brk_move(&aligned, BSS_BASE + 0x1000).unwrap();
+        assert_eq!(mv.top, BSS_BASE + 0x1000);
+        assert_eq!(mv.shrink(), Some((BSS_BASE + 0x1000, BSS_BASE + 0x3000)));
+    }
+
+    /// A move within the page straddling the current end maps and unmaps
+    /// nothing, and a move back to the initial end unmaps every mapped
+    /// page.
+    #[test]
+    fn brk_move_within_a_page_and_back_to_the_initial_end() {
+        let segs = spawned_set(BSS_BASE + 0x1800);
+        let mv = brk_move(&segs, BSS_BASE + 0x1400).unwrap();
+        assert_eq!(mv.top, BSS_BASE + 0x1400);
+        assert_eq!(mv.grow(), None);
+        assert_eq!(mv.shrink(), None);
+
+        let back = brk_move(&segs, BSS_BASE).unwrap();
+        assert_eq!(back.top, BSS_BASE);
+        assert_eq!(back.grow(), None);
+        assert_eq!(back.shrink(), Some((BSS_BASE, BSS_BASE + 0x2000)));
+    }
+
+    /// A new end below the segment's initial end is refused: the segment
+    /// never moves back past where the program's data ends.
+    #[test]
+    fn brk_move_refuses_to_go_below_the_initial_end() {
+        let segs = spawned_set(BSS_BASE + 0x2000);
+        assert!(brk_move(&segs, BSS_BASE - 1).is_err());
+        assert!(brk_move(&segs, 0).is_err());
+    }
+
+    /// A new end that would meet the stack segment is refused, and one
+    /// that stops short of it is allowed.
+    #[test]
+    fn brk_move_refuses_to_meet_the_stack() {
+        let stack_base = USTKTOP - USTACK_SIZE;
+        let segs = spawned_set(BSS_BASE);
+        assert!(brk_move(&segs, stack_base).is_err());
+        assert!(brk_move(&segs, stack_base + 1).is_err());
+        let mv = brk_move(&segs, stack_base - 1).unwrap();
+        assert_eq!(mv.top, stack_base - 1);
+    }
+
+    /// A new end that leaves the user address space is refused.  A spawned
+    /// process's stack sits at the top of the space, so the stack check
+    /// catches that case first; the set here places the stack above the
+    /// top to reach the check itself.
+    #[test]
+    fn brk_move_refuses_to_leave_the_user_range() {
+        let mut segs = Segments::new();
+        segs.push(seg(Kind::Bss, BSS_BASE, BSS_BASE)).unwrap();
+        segs.push(seg(Kind::Stack, USTKTOP + 0x1000, USTKTOP + 0x2000)).unwrap();
+        assert!(brk_move(&segs, USTKTOP + 0x800).is_err());
+        assert!(brk_move(&segs, USTKTOP).is_ok());
+    }
+
+    /// A set that holds no data segment or no stack segment refuses every
+    /// move: a process that holds neither has no room `brk` can move.
+    #[test]
+    fn brk_move_refuses_a_set_without_a_data_or_stack_segment() {
+        let mut no_bss = Segments::new();
+        no_bss.push(seg(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP)).unwrap();
+        assert!(brk_move(&no_bss, BSS_BASE).is_err());
+
+        let mut no_stack = Segments::new();
+        no_stack.push(seg(Kind::Bss, BSS_BASE, BSS_BASE)).unwrap();
+        assert!(brk_move(&no_stack, BSS_BASE).is_err());
+
+        assert!(brk_move(&Segments::new(), BSS_BASE).is_err());
     }
 }

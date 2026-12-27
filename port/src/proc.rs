@@ -524,6 +524,7 @@ pub fn spawn(name: &str, image: &[u8]) -> crate::Result<Pid> {
 
     let stack = Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
     let result = build_address_space(aspace, &exec).and_then(|mut segments| {
+        push_bss(&mut segments)?;
         segments.push(stack).map_err(|_| "spawn: no segment slot left for the stack")?;
         if !aspace_map(aspace, stack.base, stack.size(), stack.perms) {
             return Err("spawn: cannot map the stack");
@@ -569,6 +570,22 @@ fn build_address_space(aspace: AddrSpace, exec: &Executable) -> crate::Result<Se
             .map_err(|_| "spawn: the segments do not fit")?;
     }
     Ok(segments)
+}
+
+/// Push the empty data segment — the room a `brk` moves — at the top of
+/// the highest data segment: every data segment's top is rounded to a
+/// whole number of pages, so the segment starts empty there, at the `end`
+/// symbol of the image's linker script, and grows up from it.  An image
+/// with no data segment gets none: `brk` has no room to move.
+fn push_bss(segments: &mut Segments) -> crate::Result<()> {
+    let Some(data_top) =
+        segments.iter().filter(|seg| seg.kind == Kind::Data).map(|seg| seg.top).max()
+    else {
+        return Ok(());
+    };
+    segments
+        .push(Segment::new(Kind::Bss, data_top, data_top, Perms::of(Kind::Bss)))
+        .map_err(|_| "spawn: no segment slot left for the data segment")
 }
 
 /// Fill the text of a load into the address space, one page at a time: the
@@ -821,6 +838,33 @@ pub fn current_segments() -> Segments {
     with_table(|table| {
         let idx = table.slot_of(me).expect("current_segments: process has no slot");
         table.procs[idx].segments
+    })
+}
+
+/// The address space of the process running on this CPU, a copy taken under
+/// the table lock: the space the `brk` call maps and unmaps pages in.  A
+/// kernel process holds none, so `None` comes back for it.  Panics when no
+/// process runs.
+pub fn current_aspace() -> Option<AddrSpace> {
+    let me = up().expect("current_aspace: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_aspace: process has no slot");
+        table.procs[idx].aspace
+    })
+}
+
+/// Set the end of the running process's data segment to `top`, in one hold
+/// of the table lock: the `brk` call does this once the pages the move maps
+/// or unmaps are in place, so the segment's recorded end always matches the
+/// pages the address space holds.  A process with no data segment holds
+/// none to set, so nothing changes.  Panics when no process runs.
+pub fn set_bss_top(top: usize) {
+    let me = up().expect("set_bss_top: no process to update");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("set_bss_top: process has no slot");
+        if let Some(bss) = table.procs[idx].segments.find_kind_mut(Kind::Bss) {
+            bss.top = top;
+        }
     })
 }
 
