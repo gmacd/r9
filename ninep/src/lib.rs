@@ -1,7 +1,9 @@
-//! The 9P2000 stat record: the [`Qid`] a device gives a file and the
-//! [`Stat`] that describes it, with the [`encode`](Stat::encode) and
-//! [`decode`](Stat::decode) that carry a record over the wire.  A record
-//! is, with every number little-endian and its width in bytes in brackets:
+//! The 9P2000 wire format.  The messages a client and a server exchange are
+//! in [`msg`].  Here are the [`Qid`] a device gives a file and the [`Stat`]
+//! that describes it, with the [`encode`](Stat::encode) and
+//! [`decode`](Stat::decode) that carry a stat record over the wire.  A
+//! record is, with every number little-endian and its width in bytes in
+//! brackets:
 //!
 //! ```text
 //! size[2] type[2] dev[4] qid.type[1] qid.vers[4] qid.path[8] mode[4]
@@ -9,32 +11,65 @@
 //! ```
 //!
 //! where `[s]` is a two-byte length and then that many bytes of UTF-8
-//! text, with no terminator.  The size counts the bytes after itself, so
-//! the whole record, whose length [`record_len`] gives, is two bytes
-//! longer.  Both directions check every length: a buffer too small to
-//! encode into is refused, and the decode refuses a record cut short of
-//! the size it names, one whose size is not exactly what its fields and
-//! strings take, and one that holds a string that is not text.
+//! text, with no terminator and no NUL in it.  The size counts the bytes
+//! after itself, so the whole record, whose length [`record_len`] gives, is
+//! two bytes longer, and at most [`RECORD_MAX`].  Both directions check
+//! every length and string: a buffer too small to encode into is refused,
+//! and the decode refuses a record cut short of the size it names, one whose
+//! size is not exactly what its fields and strings take, and one that holds
+//! a string that is not text or has a NUL in it.
 
 #![no_std]
 
-/// The bit of a [`Qid`]'s type that marks a directory.
-pub const QTDIR: u8 = 1 << 7;
+pub mod msg;
+
+/// The bit of a [`Qid`]'s type that marks a directory.  A qid's type is the
+/// top byte of the file's mode.
+pub const QTDIR: u8 = 0x80;
+
+/// The bit of a [`Qid`]'s type that marks an append-only file.
+pub const QTAPPEND: u8 = 0x40;
+
+/// The bit of a [`Qid`]'s type that marks a file one fid at a time may open.
+pub const QTEXCL: u8 = 0x20;
+
+/// The bit of a [`Qid`]'s type that marks an authentication file.
+pub const QTAUTH: u8 = 0x08;
+
+/// The bit of a [`Qid`]'s type that marks a temporary file.
+pub const QTTMP: u8 = 0x04;
+
+/// The type of a [`Qid`] with none of the bits: a plain file.
+pub const QTFILE: u8 = 0;
 
 /// The bit of a [`Stat`]'s mode that marks a directory.
-pub const DMDIR: u32 = 1 << 31;
+pub const DMDIR: u32 = 0x8000_0000;
 
-/// The error for a buffer too small to encode the record into.
+/// The bit of a [`Stat`]'s mode that marks an append-only file.
+pub const DMAPPEND: u32 = 0x4000_0000;
+
+/// The bit of a [`Stat`]'s mode that marks a file one fid at a time may open.
+pub const DMEXCL: u32 = 0x2000_0000;
+
+/// The bit of a [`Stat`]'s mode that marks an authentication file.
+pub const DMAUTH: u32 = 0x0800_0000;
+
+/// The bit of a [`Stat`]'s mode that marks a temporary file.
+pub const DMTMP: u32 = 0x0400_0000;
+
+/// The error for a buffer too small to encode the record or message into.
 pub const ERR_SHORT: &str = "buffer too short";
 
-/// The error for a record too long for the size field, or one whose size
-/// is not exactly what its fields and strings take.
-pub const ERR_BADLEN: &str = "bad record length";
+/// The error for a record, message or string too long for the field that
+/// gives its length, or for a record or message whose size is not exactly
+/// what its fields take.
+pub const ERR_BADLEN: &str = "bad length";
 
-/// The error for a buffer that ends before the record in it does.
-pub const ERR_TRUNCATED: &str = "truncated record";
+/// The error for a buffer that does not hold the whole record or message
+/// yet: more bytes may complete it.
+pub const ERR_TRUNCATED: &str = "truncated";
 
-/// The error for a string in a record that is not valid text.
+/// The error for a string that is not valid text or has a NUL in it.
 pub const ERR_BADSTR: &str = "bad string";
 
 /// The identity of a file a device gives: the device's path number for
@@ -42,13 +77,13 @@ pub const ERR_BADSTR: &str = "bad string";
 /// with [`QTDIR`] for a directory.  The path number is the device's own:
 /// two devices may give the same number to two different files.  On the
 /// wire the qid goes type, version, path, each little-endian.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Qid {
     /// The device's path number for the file.
     pub path: u64,
     /// The version of the file, which changes when the file changes.
     pub version: u32,
-    /// The type of the file, with [`QTDIR`] for a directory.
+    /// The type of the file, of the `QT` bits: [`QTDIR`] for a directory.
     pub ty: u8,
 }
 
@@ -71,7 +106,7 @@ pub struct Stat<'a> {
     pub dev: u32,
     /// The device's identity for the file.
     pub qid: Qid,
-    /// The file's mode, with [`DMDIR`] for a directory.
+    /// The file's permissions and `DM` bits: [`DMDIR`] for a directory.
     pub mode: u32,
     /// The time the file was last read, zero until there is a clock.
     pub atime: u32,
@@ -100,6 +135,10 @@ pub const HEADER_LEN: usize = 41;
 /// The bytes of the length ahead of the text of each string.
 pub const STR_HEADER_LEN: usize = 2;
 
+/// The most bytes of a whole record, its size field included: a stat message
+/// gives that length in two bytes.
+pub const RECORD_MAX: usize = u16::MAX as usize;
+
 /// The whole length of the record at the front of `buf`, its size field
 /// included, which is how far on the next record starts.  Only the size
 /// field is read: the record may run past the end of `buf`.  Fails when
@@ -110,19 +149,44 @@ pub fn record_len(buf: &[u8]) -> Result<usize, &'static str> {
 }
 
 impl Stat<'_> {
-    /// Write the record into `buf`, returning its whole length, or an error
-    /// when the record is too long for the size field or the buffer is
-    /// too small to hold it: nothing is written then.
-    pub fn encode(&self, buf: &mut [u8]) -> Result<usize, &'static str> {
+    /// The record that asks a wstat to change nothing: every number all ones
+    /// and every string empty.  A wstat sets the fields to change over it.
+    pub const fn unchanged() -> Stat<'static> {
+        Stat {
+            ty: u16::MAX,
+            dev: u32::MAX,
+            qid: Qid { path: u64::MAX, version: u32::MAX, ty: u8::MAX },
+            mode: u32::MAX,
+            atime: u32::MAX,
+            mtime: u32::MAX,
+            length: u64::MAX,
+            name: "",
+            uid: "",
+            gid: "",
+            muid: "",
+        }
+    }
+
+    /// The whole length of the record on the wire, its size field included,
+    /// or an error when that is over [`RECORD_MAX`] or a string has a NUL in
+    /// it.
+    pub fn encoded_len(&self) -> Result<usize, &'static str> {
         let mut len = HEADER_LEN;
         for s in [self.name, self.uid, self.gid, self.muid] {
-            len += STR_HEADER_LEN + s.len();
+            len += str_len(s)?;
         }
-        let size = u16::try_from(len - SIZE_LEN).map_err(|_| ERR_BADLEN)?;
+        if len > RECORD_MAX { Err(ERR_BADLEN) } else { Ok(len) }
+    }
+
+    /// Write the record into `buf`, returning its whole length, or an error
+    /// when [`encoded_len`](Stat::encoded_len) refuses the record or the
+    /// buffer is too small to hold it: nothing is written then.
+    pub fn encode(&self, buf: &mut [u8]) -> Result<usize, &'static str> {
+        let len = self.encoded_len()?;
         if buf.len() < len {
             return Err(ERR_SHORT);
         }
-        put_u16(&mut buf[0..2], size);
+        put_u16(&mut buf[0..2], (len - SIZE_LEN) as u16);
         put_u16(&mut buf[2..4], self.ty);
         put_u32(&mut buf[4..8], self.dev);
         buf[8] = self.qid.ty;
@@ -144,12 +208,13 @@ impl Stat<'_> {
 
     /// Read the record at the start of `buf`, returning the [`Stat`] it
     /// holds with its strings borrowed from `buf`, or an error when the
-    /// record is cut short of the size it names, names a size that is not
-    /// exactly what its fields and strings take, or holds a string that is
-    /// not text.  Bytes past the end of the record are left alone.
+    /// record is cut short of the size it names, names a size that is over
+    /// [`RECORD_MAX`] or not exactly what its fields and strings take, or
+    /// holds a string that is not text or has a NUL in it.  Bytes past the
+    /// end of the record are left alone.
     pub fn decode(buf: &[u8]) -> Result<Stat<'_>, &'static str> {
         let len = record_len(buf)?;
-        if len < HEADER_LEN {
+        if !(HEADER_LEN..=RECORD_MAX).contains(&len) {
             return Err(ERR_BADLEN);
         }
         let buf = buf.get(..len).ok_or(ERR_TRUNCATED)?;
@@ -171,12 +236,28 @@ impl Stat<'_> {
     }
 }
 
-/// Split off the string at the front of `bytes`, the rest of a record,
-/// returning its text and what follows it, or an error when the record
-/// ends before the string does or the string is not text.
-fn take_str(bytes: &[u8]) -> Result<(&str, &[u8]), &'static str> {
+/// The bytes the string `text` takes on the wire, its length included, or
+/// an error when it is too long for that length or has a NUL in it.
+pub(crate) fn str_len(text: &str) -> Result<usize, &'static str> {
+    if text.len() > u16::MAX as usize {
+        return Err(ERR_BADLEN);
+    }
+    if text.as_bytes().contains(&0) {
+        return Err(ERR_BADSTR);
+    }
+    Ok(STR_HEADER_LEN + text.len())
+}
+
+/// Split off the string at the front of `bytes`, the rest of a record or
+/// message, returning its text and what follows it, or an error when the
+/// bytes end before the string does or the string is not text or has a NUL
+/// in it.
+pub(crate) fn take_str(bytes: &[u8]) -> Result<(&str, &[u8]), &'static str> {
     let (len, rest) = bytes.split_at_checked(STR_HEADER_LEN).ok_or(ERR_BADLEN)?;
     let (text, rest) = rest.split_at_checked(get_u16(len) as usize).ok_or(ERR_BADLEN)?;
+    if text.contains(&0) {
+        return Err(ERR_BADSTR);
+    }
     Ok((core::str::from_utf8(text).map_err(|_| ERR_BADSTR)?, rest))
 }
 
@@ -192,15 +273,15 @@ fn put_u64(bytes: &mut [u8], value: u64) {
     bytes.copy_from_slice(&value.to_le_bytes());
 }
 
-fn get_u16(bytes: &[u8]) -> u16 {
+pub(crate) fn get_u16(bytes: &[u8]) -> u16 {
     u16::from_le_bytes([bytes[0], bytes[1]])
 }
 
-fn get_u32(bytes: &[u8]) -> u32 {
+pub(crate) fn get_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn get_u64(bytes: &[u8]) -> u64 {
+pub(crate) fn get_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ])
@@ -279,20 +360,30 @@ mod tests {
         assert!(stat.encode(&mut buf).is_ok());
     }
 
-    /// A record too long for the size field refuses the encode, however
-    /// large the buffer: the longest there is has a size of all ones.
+    /// A record over 65535 bytes in all refuses both directions, however large
+    /// the buffer, though its size field could hold two bytes more.
     #[test]
-    fn a_record_too_long_for_the_size_field_refuses_the_encode() {
+    fn a_record_too_long_refuses_both_directions() {
         static LONG: [u8; 65_600] = [b'x'; 65_600];
         let long = core::str::from_utf8(&LONG).unwrap();
         let named = |len| Stat { name: &long[..len], ..sample() };
         let mut buf = [0u8; 65_700];
-        let most = 0xffff + 2 - 55;
-        assert_eq!(named(most).encode(&mut buf), Ok(0xffff + 2));
-        assert_eq!(buf[..2], [0xff, 0xff]);
+        let most = 65_535 - 55;
+        assert_eq!(named(most).encode(&mut buf), Ok(65_535));
+        assert_eq!(buf[..2], [0xfd, 0xff]);
         assert_eq!(Stat::decode(&buf), Ok(named(most)));
+        assert_eq!(named(most + 1).encoded_len(), Err(ERR_BADLEN));
         assert_eq!(named(most + 1).encode(&mut buf), Err(ERR_BADLEN));
         assert_eq!(named(long.len()).encode(&mut buf), Err(ERR_BADLEN));
+        for (total, fits) in [(65_535usize, true), (65_536, false), (65_537, false)] {
+            let mut buf = [0u8; 65_700];
+            let name = total - 49;
+            put_u16(&mut buf[..2], (total - 2) as u16);
+            put_u16(&mut buf[41..43], name as u16);
+            buf[43..43 + name].fill(b'x');
+            let decoded = Stat::decode(&buf).map(|stat| stat.name.len());
+            assert_eq!(decoded, if fits { Ok(name) } else { Err(ERR_BADLEN) }, "{total}");
+        }
     }
 
     /// A record cut short of the size it names refuses the decode, wherever
@@ -378,6 +469,54 @@ mod tests {
         let n = stat.encode(&mut buf).expect("the buffer holds the record");
         assert_eq!(buf[..n], bytes);
         assert_eq!(Stat::decode(&bytes), Ok(stat));
+    }
+
+    /// The qid and mode bits are the protocol's numbers.
+    #[test]
+    fn the_type_and_mode_bits_are_the_protocols() {
+        assert_eq!(
+            [QTDIR, QTAPPEND, QTEXCL, QTAUTH, QTTMP, QTFILE],
+            [0x80, 0x40, 0x20, 0x08, 0x04, 0x00]
+        );
+        assert_eq!(
+            [DMDIR, DMAPPEND, DMEXCL, DMAUTH, DMTMP],
+            [0x8000_0000, 0x4000_0000, 0x2000_0000, 0x0800_0000, 0x0400_0000]
+        );
+    }
+
+    /// A NUL in any of the four strings refuses both directions, and the
+    /// encode writes nothing.
+    #[test]
+    fn a_nul_in_a_string_refuses_both_directions() {
+        for at in 0..4 {
+            let with = |text| {
+                let mut strings = ["r9"; 4];
+                strings[at] = text;
+                let [name, uid, gid, muid] = strings;
+                Stat { name, uid, gid, muid, ..sample() }
+            };
+            let mut buf = [0xa5u8; 64];
+            assert_eq!(with("a\0").encoded_len(), Err(ERR_BADSTR));
+            assert_eq!(with("a\0").encode(&mut buf), Err(ERR_BADSTR));
+            assert!(buf.iter().all(|&b| b == 0xa5));
+            let n = with("aZ").encode(&mut buf).expect("the buffer holds the record");
+            let nul = buf[..n].iter().position(|&b| b == b'Z').expect("the marker");
+            buf[nul] = 0;
+            assert_eq!(Stat::decode(&buf[..n]), Err(ERR_BADSTR));
+        }
+    }
+
+    /// The record that changes nothing is all ones and four empty strings.
+    #[test]
+    fn the_unchanged_record_is_all_ones_and_empty_strings() {
+        let mut bytes = [0xffu8; 49];
+        bytes[..2].copy_from_slice(&[0x2f, 0x00]);
+        bytes[41..].fill(0);
+        let mut buf = [0u8; 49];
+        assert_eq!(Stat::unchanged().encoded_len(), Ok(49));
+        assert_eq!(Stat::unchanged().encode(&mut buf), Ok(49));
+        assert_eq!(buf, bytes);
+        assert_eq!(Stat::decode(&bytes), Ok(Stat::unchanged()));
     }
 
     /// Bytes past the end of the record are left alone: an oversized
