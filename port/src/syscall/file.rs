@@ -200,7 +200,7 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
         return failed(crate::dev::ERR_BADARG);
     }
     let at = if own { chan.offset() } else { offset };
-    let mut iobuf = [0u8; IOUNIT];
+    let mut iobuf = alloc::vec![0u8; len];
     let n = match crate::dev::read(&chan, at, &mut iobuf[..len]) {
         Ok(n) => n,
         Err(err) => return failed(err),
@@ -245,7 +245,7 @@ pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     };
     let own = offset as i64 == -1;
     let at = if own { chan.offset() } else { offset };
-    let mut iobuf = [0u8; IOUNIT];
+    let mut iobuf = alloc::vec![0u8; len];
     if crate::umem::copy_in(buf as usize, &mut iobuf[..len]).is_err() {
         return failed(crate::dev::ERR_BADADDR);
     }

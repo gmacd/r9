@@ -82,7 +82,7 @@ fn load_exec(
     argc: usize,
 ) -> crate::Result<crate::proc::Loaded> {
     let pair_len = argc * 2 * core::mem::size_of::<u64>();
-    let mut pair_bytes = [0u8; crate::proc::MAX_ARGS * 2 * core::mem::size_of::<u64>()];
+    let mut pair_bytes = alloc::vec![0u8; crate::proc::MAX_ARGS * 2 * core::mem::size_of::<u64>()];
     if argc > 0 {
         crate::umem::copy_in(argv as usize, &mut pair_bytes[..pair_len])
             .map_err(|_| crate::dev::ERR_BADADDR)?;
@@ -104,7 +104,7 @@ fn load_exec(
             .map_err(|_| crate::dev::ERR_BADADDR)?;
         at += len;
     }
-    let mut args: [&[u8]; crate::proc::MAX_ARGS] = [&[]; crate::proc::MAX_ARGS];
+    let mut args: alloc::vec::Vec<&[u8]> = alloc::vec![&[]; crate::proc::MAX_ARGS];
     let mut at = 0usize;
     for (i, arg) in args.iter_mut().enumerate().take(argc) {
         let len = arg_len(&pair_bytes, i);

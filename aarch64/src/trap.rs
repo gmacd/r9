@@ -423,7 +423,11 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 /// — the handle a call that makes a child of the running process builds
 /// the child's saved state from — and the result written back to x0, and
 /// any other synchronous exception from EL0 ends the process with a short
-/// reason.  An `svc` whose dispatch comes back returns through the frame's
+/// reason.  An `svc` from EL0 runs its dispatch with interrupts enabled,
+/// masked again before the frame is restored, so a long call does not block
+/// the tick and an interrupt taken in the call nests on the stack below the
+/// frame; a call killed while it runs ends at this return, as the IRQ path
+/// ends it.  An `svc` whose dispatch comes back returns through the frame's
 /// link, already the instruction after the `svc`, as the exception saved
 /// it when it was taken: the `exits` call and an unknown number end the
 /// process before the dispatch comes back, so every call that reaches the
@@ -450,9 +454,14 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     if from_el0 && vector % 4 == 0 {
         if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
             let args = [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5];
+            spllo();
             let result =
                 port::syscall::dispatch(frame.x8, args, core::ptr::addr_of!(*frame) as usize);
+            port::arch::splhi();
             frame.x0 = result;
+            if port::proc::dying() {
+                port::proc::user_died(port::proc::DeathReason::from_bytes(b"killed"));
+            }
             return;
         }
         port::proc::user_died(user_death_reason(frame));

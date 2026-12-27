@@ -1,6 +1,6 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep, nsec, stat and boot archive checks — each leaving the
+//! the brk, sleep, nsec, preemption, tick, stat and boot archive checks — each leaving the
 //! data segment where it found it — then forks four children — one exits `one`, one
 //! `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
@@ -53,6 +53,25 @@ const ERR_BUF_LEN: usize = 64;
 /// 64 slots.
 const BAD_FD: u64 = 63;
 
+/// The number of 8 KiB preads each of the two load children of the tick
+/// check makes.
+const TICK_PREAD_COUNT: u64 = 2000;
+
+/// The bytes each pread of the tick check's load children moves.
+const TICK_IO: usize = 8 * 1024;
+
+/// The number of sleeps the timing child of the tick check makes.
+const TICK_SLEEP_COUNT: u64 = 20;
+
+/// The length of each sleep the timing child of the tick check makes, in
+/// milliseconds.
+const TICK_SLEEP_MS: i64 = 10;
+
+/// The most a sleep of the timing child may overrun, in milliseconds,
+/// before the child exits `late`: a sleep that overruns by more than this
+/// under the load of the calls says the tick was not running.
+const TICK_OVERRUN_MS: i64 = 30;
+
 /// The most bytes a stat record holds: the header's 41 bytes plus four
 /// names of 256 bytes each with their terminators, the bound the kernel's
 /// record cap holds.
@@ -87,6 +106,7 @@ extern "C" fn main() {
     check_brk();
     check_sleep_and_nsec();
     check_preemption();
+    check_tick_under_load();
     check_stat();
     check_boot();
     match libr9::rfork(libr9::RFPROC) {
@@ -449,6 +469,88 @@ fn check_preemption() {
         }
         None => libr9::exits("init: preemption fork failed"),
     }
+}
+
+/// The tick under system call load: two children each do 2,000 8 KiB
+/// `pread`s from `/dev/zero` — the load of the calls — while a third sleeps
+/// 10 ms twenty times and checks by `nsec` that no sleep overran by more
+/// than 30 ms, exiting `late` if one did.  The maker waits for the three and
+/// exits a message that says what it got unless both load children exited
+/// `zero` and the timing child exited `tick`; a `late` exits the check as
+/// failed.  The tick must run across the calls, so a sleeping child wakes
+/// within the overrun the timing child allows.
+fn check_tick_under_load() {
+    let a = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => tick_pread_child(),
+        Some(libr9::Forked::Parent(a)) => a,
+        None => libr9::exits("init: tick load fork a failed"),
+    };
+    let b = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => tick_pread_child(),
+        Some(libr9::Forked::Parent(b)) => b,
+        None => libr9::exits("init: tick load fork b failed"),
+    };
+    let c = match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => tick_sleeper_child(),
+        Some(libr9::Forked::Parent(c)) => c,
+        None => libr9::exits("init: tick load fork c failed"),
+    };
+    let mut bufs = [[0u8; AWAIT_BUF_LEN]; 3];
+    let mut zeros = 0u8;
+    let mut ticked = false;
+    for buf in bufs.iter_mut() {
+        let Some(msg) = libr9::await_child(buf) else {
+            libr9::exits("init: tick await failed");
+        };
+        let (pid, text) = match msg.split_once(' ') {
+            Some((p, t)) => (p.parse::<u64>().ok(), t),
+            None => (None, ""),
+        };
+        if text == "late" {
+            libr9::exits("init: a sleep overran under the tick load");
+        }
+        match (pid, text) {
+            (Some(p), "zero") if p == a || p == b => zeros += 1,
+            (Some(p), "tick") if p == c => ticked = true,
+            _ => libr9::exits("init: a tick load child did not exit as it should"),
+        }
+    }
+    if zeros != 2 || !ticked {
+        libr9::exits("init: the tick load children did not all report");
+    }
+}
+
+/// A load child of the tick check: it does 2,000 8 KiB `pread`s of
+/// `/dev/zero`, each at the file's own offset, and exits `zero` only if
+/// every one returned the whole 8 KiB.
+fn tick_pread_child() -> ! {
+    let fd = match libr9::open("/dev/zero", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("tick: open of /dev/zero failed"),
+    };
+    let mut buf = [0u8; TICK_IO];
+    for _ in 0..TICK_PREAD_COUNT {
+        match libr9::pread(fd, &mut buf, -1) {
+            Some(TICK_IO) => {}
+            _ => libr9::exits("tick: pread of /dev/zero failed"),
+        }
+    }
+    libr9::exits("zero")
+}
+
+/// The timing child of the tick check: it sleeps 10 ms twenty times, each
+/// time checking by `nsec` that the sleep did not overrun by more than
+/// 30 ms, and exits `late` if one did, `tick` if none did.
+fn tick_sleeper_child() -> ! {
+    for _ in 0..TICK_SLEEP_COUNT {
+        let start = libr9::nsec();
+        libr9::sleep(TICK_SLEEP_MS as u64);
+        let elapsed = libr9::nsec().wrapping_sub(start);
+        if elapsed > (TICK_SLEEP_MS + TICK_OVERRUN_MS) * NS_PER_MS {
+            libr9::exits("late");
+        }
+    }
+    libr9::exits("tick")
 }
 
 /// The stat checks: the stat of a file names it and says whether it is a
