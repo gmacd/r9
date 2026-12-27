@@ -95,9 +95,9 @@ const STAT_BUF_LEN: usize = 41 + 4 * (256 + 1);
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;
 
-/// The files `/dev` holds, the console's and then the watchdog's, in the order
+/// The files `/dev` holds, the console's, the watchdog's and PCI's, in the order
 /// its read lists them.
-const DEV_FILES: [&str; 4] = ["cons", "null", "zero", "wdctl"];
+const DEV_FILES: [&str; 5] = ["cons", "null", "zero", "wdctl", "pci"];
 
 /// The programs of `/boot/bin`, in the archive's order.
 const BOOT_PROGRAMS: [&str; 5] = ["bind", "cat", "echo", "init", "unmount"];
@@ -139,6 +139,7 @@ extern "C" fn main() {
     check_srv();
     check_namespace();
     check_watchdog();
+    check_pci();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -1495,6 +1496,53 @@ fn check_watchdog() {
     }
 }
 
+/// Each function in `/dev/pci`, of which a machine may have none, has the same IDs
+/// in its `ctl` file as in its `raw` file.
+fn check_pci() {
+    let Some(dir) = libr9::open("/dev/pci", libr9::OREAD) else {
+        libr9::exits("init: the open of /dev/pci failed")
+    };
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let read = libr9::read_dir(dir, &mut buf, |st| {
+        if let Some(function) = st.name.strip_suffix("ctl") {
+            check_pci_function(function);
+        }
+    });
+    if read.is_none() || !libr9::close(dir) {
+        libr9::exits("init: the read of /dev/pci failed");
+    }
+}
+
+/// Check the files of the function that `/dev/pci` names `function`.
+fn check_pci_function(function: &str) {
+    let (mut ctl, mut raw) = ([0u8; 256], [0u8; 4]);
+    if !libr9::chdir("/dev/pci") {
+        libr9::exits("init: the chdir to /dev/pci failed");
+    }
+    let mut name = [0u8; 16];
+    let mut read = |kind: &str, buf: &mut [u8]| {
+        let len = function.len() + kind.len();
+        name[..function.len()].copy_from_slice(function.as_bytes());
+        name[function.len()..len].copy_from_slice(kind.as_bytes());
+        let fd = libr9::open(core::str::from_utf8(&name[..len]).ok()?, libr9::OREAD)?;
+        let n = libr9::read(fd, buf);
+        libr9::close(fd);
+        n
+    };
+    let line = read("ctl", &mut ctl).and_then(|n| core::str::from_utf8(&ctl[..n]).ok());
+    let ids = line.and_then(|line| line.split(' ').nth(1)?.split_once('/'));
+    let ids = ids.and_then(|(vendor, device)| {
+        Some((u16::from_str_radix(vendor, 16).ok()?, u16::from_str_radix(device, 16).ok()?))
+    });
+    let in_raw = read("raw", &mut raw)
+        .filter(|&n| n == raw.len())
+        .map(|_| (u16::from_le_bytes([raw[0], raw[1]]), u16::from_le_bytes([raw[2], raw[3]])));
+    if ids.is_none() || ids != in_raw || !libr9::chdir("/") {
+        libr9::exits("init: the ctl and raw files of a pci function differ");
+    }
+    libr9::print!("pci {function} {}", line.unwrap_or(""));
+}
+
 /// Whether the variable `name` holds `want`, or is not there for `None`.
 fn env_is(name: &str, want: Option<&str>) -> bool {
     let mut buf = [0u8; ENV_BUF_LEN];
@@ -1887,7 +1935,7 @@ fn check_no_walk_through_a_file() {
 /// then the files of `/dev` after them, and a read lists the one and then the
 /// other.  An `unmount` with an empty name is refused and takes nothing,
 /// `unmount /dev /bin` takes the first member of `/dev`, the console, away
-/// again and `unmount '#w' /bin` the watchdog, `bind -bc` puts both first, `unmount /bin` empties it, and one more is refused.
+/// again, one of `#w` and one of `#$` the others, `bind -bc` puts all first, `unmount /bin` empties it, and one more is refused.
 fn check_bind_and_unmount_commands() {
     run("/boot/bin/bind", &["/boot/bin", "/bin"], "");
     run("/boot/bin/bind", &["-a", "/dev", "/bin"], "");
@@ -1898,6 +1946,7 @@ fn check_bind_and_unmount_commands() {
     check_bin_lists(&[&BOOT_PROGRAMS, &DEV_FILES]);
     run("/bin/unmount", &["/dev", "/bin"], "");
     run("/bin/unmount", &["#w", "/bin"], "");
+    run("/bin/unmount", &["#$", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {
         libr9::exits("init: /bin/cons survived the unmount");

@@ -7,7 +7,7 @@
 use crate::Result;
 
 /// The bytes of config space a function has.
-const CONFIG_LEN: usize = 0x1000;
+pub const CONFIG_LEN: usize = 0x1000;
 
 /// Vendor ID in bits 15:0, device ID in 31:16.
 const ID: usize = 0x00;

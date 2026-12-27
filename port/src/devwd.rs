@@ -17,12 +17,10 @@
 //! enabled.  Here a hang of the kernel is caught all the time, and one of user
 //! space while a program has taken over.
 
-use core::fmt::Write;
-
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
 use crate::mcslock::IrqLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
@@ -87,21 +85,6 @@ impl State {
 /// The most bytes `wdctl` reads as.
 const LINE_MAX: usize = "enabled 18446744073709551615 restarts\n".len();
 
-/// Text of at most [`LINE_MAX`] bytes.
-struct Line {
-    bytes: [u8; LINE_MAX],
-    len: usize,
-}
-
-impl Write for Line {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        let end = self.len + text.len();
-        self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?.copy_from_slice(text.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
 const ROOT_PATH: u64 = 0;
 
 /// The files of the directory.
@@ -142,16 +125,14 @@ impl Watchdogs {
     }
 
     /// What `wdctl` reads as.
-    fn line(&self) -> Line {
+    fn line(&self) -> Text<LINE_MAX> {
         let state =
             self.0.with(|state| state.as_ref().map(|state| (state.enabled, state.restarts)));
-        let mut line = Line { bytes: [0; LINE_MAX], len: 0 };
-        let _ = match state {
-            Some((true, restarts)) => writeln!(line, "enabled {restarts} restarts"),
-            Some((false, _)) => writeln!(line, "disabled"),
-            None => Ok(()),
-        };
-        line
+        match state {
+            Some((true, restarts)) => Text::format(format_args!("enabled {restarts} restarts\n")),
+            Some((false, _)) => Text::format(format_args!("disabled\n")),
+            None => Text::format(format_args!("")),
+        }
     }
 }
 
@@ -205,11 +186,7 @@ impl Dev for Watchdogs {
         if chan.qid().is_dir() {
             return dev::read_records(dev::WATCHDOG, offset, buf, &CHILDREN);
         }
-        let Line { bytes, len } = self.line();
-        let start = usize::try_from(offset).unwrap_or(len).min(len);
-        let n = buf.len().min(len - start);
-        buf[..n].copy_from_slice(&bytes[start..start + n]);
-        Ok(n)
+        Ok(self.line().read_at(offset, buf))
     }
 
     /// One message, with or without a newline after it.  The offset means

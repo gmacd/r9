@@ -161,6 +161,9 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     watchdog::init(&dt);
     let rp1 = pcie::init(&dt);
     devcons::init(&dt, rp1.as_ref());
+    if let Some(rp1) = &rp1 {
+        pcie::serve(rp1);
+    }
     mailbox::init(&dt);
 
     if let Err(err) = gic::init(&dt) {

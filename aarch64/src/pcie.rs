@@ -11,8 +11,10 @@ use core::array;
 use core::iter::successors;
 
 use port::Result;
+use port::devpci;
 use port::fdt::{BusSpace, DeviceTree, Node, Range, RangeMapping};
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
+use port::once::Once;
 use port::pci::{COMMAND_MASTER, COMMAND_MEMORY, ConfigSpace, Id, Msix, NUM_BARS, check_register};
 #[cfg(not(test))]
 use port::println;
@@ -1038,6 +1040,48 @@ impl<R: Registers> Rp1<R> {
     pub fn set_bus_master(&mut self, on: bool) -> Result<()> {
         let (off, on) = if on { (0, COMMAND_MASTER) } else { (COMMAND_MASTER, 0) };
         self.rc.change_command(off, on)
+    }
+}
+
+/// The root port and RP1, for programs to read about through the PCI device.  Its
+/// root complex is the one [`Rp1`] has.  Both may read the device's config space
+/// at any time, because there is only one device to select.
+struct Served<R> {
+    rc: Rc<R>,
+    functions: [devpci::Function; 2],
+}
+
+impl<R: Registers> Served<R> {
+    fn new(rc: Rc<R>, bars: [Bar; 3]) -> Self {
+        let root = devpci::Function { bus: 0, device: 0, function: 0, bars: [None; NUM_BARS] };
+        let mut rp1 = devpci::Function { bus: DEVICE_BUS, ..root };
+        for (slot, Bar { pci, size }) in rp1.bars.iter_mut().zip(bars) {
+            *slot = Some(devpci::Bar { address: pci, size: size.into() });
+        }
+        Self { rc, functions: [root, rp1] }
+    }
+}
+
+impl<R: Registers + Sync> devpci::Bus for Served<R> {
+    fn functions(&self) -> &[devpci::Function] {
+        &self.functions
+    }
+
+    fn read32(&self, n: usize, reg: usize) -> Result<u32> {
+        self.rc.check_link()?;
+        if n == 0 {
+            return self.rc.root().read32(reg);
+        }
+        self.rc.select_device(reg)?;
+        Ok(self.rc.regs.read32(CONFIG_DATA + reg))
+    }
+}
+
+/// Have the PCI device serve the root port and RP1.
+pub fn serve(rp1: &Rp1) {
+    static SERVED: Once<Served<Mmio>> = Once::new();
+    if let Ok(served) = SERVED.set(Served::new(Rc { regs: rp1.rc.regs }, rp1.bars)) {
+        devpci::register(served);
     }
 }
 

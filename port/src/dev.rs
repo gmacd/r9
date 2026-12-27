@@ -91,6 +91,50 @@ impl AsRef<str> for Name {
     }
 }
 
+/// Text of at most `MAX` bytes, for a file whose contents are made up when it is
+/// read.  What doesn't fit is an error to write.
+pub struct Text<const MAX: usize> {
+    bytes: [u8; MAX],
+    len: usize,
+}
+
+impl<const MAX: usize> Text<MAX> {
+    /// The text `args` gives, up to the first piece that doesn't fit.
+    pub fn format(args: core::fmt::Arguments) -> Self {
+        let mut text = Text { bytes: [0; MAX], len: 0 };
+        let _ = core::fmt::write(&mut text, args);
+        text
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// Copy what follows `offset` into `buf`, as a read of a file does, and
+    /// return how much that is.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let start = usize::try_from(offset).unwrap_or(self.len).min(self.len);
+        let n = buf.len().min(self.len - start);
+        buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+        n
+    }
+}
+
+impl<const MAX: usize> AsRef<str> for Text<MAX> {
+    fn as_ref(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+impl<const MAX: usize> core::fmt::Write for Text<MAX> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.len + text.len();
+        self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// The owner's name a device gives its files, until there are users.
 pub const OWNER: &str = "r9";
 
@@ -198,7 +242,7 @@ pub struct Device {
 
 /// The device table, by the letter the device goes by: `r` is the root,
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
-/// open descriptors, `s` is the posted files and `w` is the watchdog.  A Chan
+/// open descriptors, `s` is the posted files, `w` is the watchdog and `$` is PCI.  A Chan
 /// names its device by its index here.
 /// The test build holds one more device, `t`, whose close the test of
 /// the Chan's drop counts.
@@ -210,6 +254,7 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'd', dev: &crate::devdup::Dup },
     Device { letter: b's', dev: &crate::devsrv::Srv },
     Device { letter: b'w', dev: &crate::devwd::WATCHDOG },
+    Device { letter: b'$', dev: &crate::devpci::Pci },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -235,9 +280,12 @@ pub const SRV: usize = 5;
 /// The index of the watchdog device in [`DEVICES`].
 pub const WATCHDOG: usize = 6;
 
+/// The index of the PCI device in [`DEVICES`].
+pub const PCI: usize = 7;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 7;
+pub const COUNTING: usize = 8;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.
