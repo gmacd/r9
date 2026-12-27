@@ -303,6 +303,203 @@ pub unsafe extern "Rust" fn arch_aspace_fill_text(
     true
 }
 
+/// The most leaf pages an address-space copy records: a user space holds a
+/// text and a data segment and the 2 MiB user stack, some 520 pages, and
+/// the stack is the most of it, so the bound is what a copy can hold.  The
+/// records live in a static, not on the stack: the kernel stack is 16 KiB
+/// and a record array of that size would not fit.  One CPU runs the
+/// kernel, the copy runs with interrupts masked, and [`arch_aspace_copy`]
+/// never nests, so the static is sound.
+const COPY_RECORDS_MAX: usize = 1024;
+
+/// One leaf page of an address-space copy being made: the user address,
+/// the source's leaf entry, and the new page the source's bytes were
+/// copied into.
+#[derive(Clone, Copy)]
+struct CopyRecord {
+    va: usize,
+    entry: vm::Entry,
+    new_pa: PhysAddr,
+}
+
+impl CopyRecord {
+    const EMPTY: CopyRecord =
+        CopyRecord { va: 0, entry: vm::Entry::empty(), new_pa: PhysAddr::new(0) };
+}
+
+/// The pages an address-space copy has recorded, by slot.  The copy walks
+/// the source with its root loaded, allocating and copying one page at a
+/// time, and records each so the new space can map it once its root is
+/// loaded; a copy that fails frees the records it has made.
+static COPY_RECORDS: IrqLock<[CopyRecord; COPY_RECORDS_MAX]> =
+    IrqLock::new("copy_records", [const { CopyRecord::EMPTY }; COPY_RECORDS_MAX]);
+
+/// Copy the space `aspace` into a new space: the new space holds the same
+/// pages mapped with the same permissions and the bytes copied, so a child
+/// of [`port::proc::rfork`] runs on the copy.  The copy runs in two passes
+/// with the two roots loaded in turn: the first walks the source, giving
+/// every leaf page a fresh page with its bytes copied in and recording the
+/// three, and the second maps the records into the new space, creating the
+/// intermediate tables on the way.  Any failure — no page, no slot, no
+/// record left, or an entry that is not what a user space holds — frees
+/// every page and table made so far and returns [`port::arch::NO_AS`]; the
+/// caller's own space is the one loaded when this returns, as the copy
+/// loads the source's root and leaves it.  Interrupts are masked across
+/// the copy, so no caller is preempted partway through and resumed under
+/// another space's table.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_copy(aspace: usize) -> usize {
+    let Some(idx) = slot_of(aspace) else {
+        return port::arch::NO_AS;
+    };
+    let Some(src_root) = AS_ROOTS.with(|roots| roots[idx]) else {
+        return port::arch::NO_AS;
+    };
+    // SAFETY: the machine makes the new space itself, and the handle names a
+    // slot it has filled.
+    let new_handle = unsafe { arch_aspace_make() };
+    if new_handle == port::arch::NO_AS {
+        return port::arch::NO_AS;
+    }
+    COPY_RECORDS.with(|records| copy_space(src_root, new_handle, records))
+}
+
+/// Copy the space rooted at `src_root` into the new space `new_handle`,
+/// recording each copied page in `records`: with the source's root loaded,
+/// walk its user table and give every leaf page a fresh page with its
+/// bytes copied in; then with the new space's root loaded, map each
+/// recorded page at its address with the source's entry and the new page's
+/// physical address.  On success the source's root is loaded again, as the
+/// caller resumes under its own space, and `new_handle` comes back; on any
+/// failure every page the copy made is freed — the unmapped ones directly,
+/// the space's mapped ones and tables with its root — the source's root is
+/// loaded again, and [`port::arch::NO_AS`] comes back.  The record that
+/// failed to map is among the unmapped ones freed directly, as
+/// `mapped_count` counts only the records the space holds.  Interrupts are
+/// masked across the copy, as [`arch_aspace_copy`]'s lock holds them.
+fn copy_space(
+    src_root: PhysAddr,
+    new_handle: usize,
+    records: &mut [CopyRecord; COPY_RECORDS_MAX],
+) -> usize {
+    let Some(new_idx) = slot_of(new_handle) else {
+        return port::arch::NO_AS;
+    };
+    let Some(new_root) = AS_ROOTS.with(|roots| roots[new_idx]) else {
+        return port::arch::NO_AS;
+    };
+
+    vm::load_user_root(src_root);
+    record_loaded_root(src_root);
+    let mut count = 0;
+    let walked = copy_user_subtree(0, vm::Level::Level0, records, &mut count);
+
+    let mut mapped_count = 0;
+    let ok = match walked {
+        Ok(()) => {
+            vm::load_user_root(new_root);
+            record_loaded_root(new_root);
+            let vmtrait = vm::VmTraitImpl {};
+            while mapped_count < count {
+                let record = records[mapped_count];
+                let leaf = record.entry.with_phys_addr(record.new_pa);
+                if !map_user_leaf(record.va, leaf, &vmtrait) {
+                    break;
+                }
+                mapped_count += 1;
+            }
+            mapped_count == count
+        }
+        Err(()) => false,
+    };
+
+    if ok {
+        vm::load_user_root(src_root);
+        record_loaded_root(src_root);
+        return new_handle;
+    }
+
+    for record in &records[mapped_count..count] {
+        pagealloc::free_physpage(record.new_pa).ok();
+    }
+    // SAFETY: the handle names the space this function just made, and the
+    // machine owns it.
+    unsafe { arch_aspace_free(new_handle) };
+    vm::load_user_root(src_root);
+    record_loaded_root(src_root);
+    port::arch::NO_AS
+}
+
+/// Record every leaf page of the user table loaded in TTBR0 at `level` on
+/// the walk to `va`: each leaf page gets a fresh page from the page
+/// allocator with the leaf's bytes copied in through the temporary mapping,
+/// and the address, the source's entry, and the new page are recorded.  The
+/// root's own recursive entry is skipped, as [`free_user_subtree`] skips
+/// it: it belongs to the root and points at the root, not at a page of the
+/// space.  Returns `Err(())` when the page allocator or the records are
+/// exhausted, or when an entry on the way is neither a table nor, at the
+/// last level, a page, which a user space this machine built never holds.
+fn copy_user_subtree(
+    va: usize,
+    level: vm::Level,
+    records: &mut [CopyRecord],
+    count: &mut usize,
+) -> Result<(), ()> {
+    // SAFETY: the caller has loaded the source's root table into TTBR0, so
+    // this recursive address translates to the table at `level` on the walk
+    // to `va`, through the root's own recursive entry.
+    let table = unsafe { &mut *(user_table_va(va, level) as *mut vm::Table) };
+    for (index, entry_slot) in table.entries.iter().enumerate() {
+        if level == vm::Level::Level0 && index == 511 {
+            continue;
+        }
+        let entry = *entry_slot;
+        if !entry.valid() {
+            continue;
+        }
+        let child_va = va | (index << level_shift(level));
+        match (level.next(), entry) {
+            (Some(next), entry) if entry.is_table(level) => {
+                copy_user_subtree(child_va, next, records, count)?;
+            }
+            (None, entry) if entry.page_or_table() => {
+                if *count >= records.len() {
+                    return Err(());
+                }
+                let new_pa = match pagealloc::allocate_physpage() {
+                    Ok(pa) => pa,
+                    Err(_) => return Err(()),
+                };
+                vm::with_tmp_page(new_pa, |page| {
+                    // SAFETY: the source's root is loaded, so the word at
+                    // `child_va + word * 8` is in the leaf page being copied
+                    // and readable; `child_va` is page-aligned, so the words
+                    // are aligned; and the temporary mapping maps the fresh
+                    // page for the length of the call, so the words land in
+                    // it.  The copy is volatile word by word: the leaf may
+                    // sit at user address 0 — a user text segment lies at
+                    // `UTZERO` — and a plain copy's non-null requirement
+                    // would reject the source there.
+                    unsafe {
+                        let src = child_va as *const u64;
+                        let dst = page as *mut u64;
+                        for word in 0..PAGE_SIZE_4K / core::mem::size_of::<u64>() {
+                            core::ptr::write_volatile(
+                                dst.add(word),
+                                core::ptr::read_volatile(src.add(word)),
+                            );
+                        }
+                    }
+                });
+                records[*count] = CopyRecord { va: child_va, entry, new_pa };
+                *count += 1;
+            }
+            (_, _) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
 /// The level-3 entry for the user address `va` in the table loaded in TTBR0,
 /// or `None` when an entry on the way is missing or is not a table, or the
 /// leaf is missing or is not a page.

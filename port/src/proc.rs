@@ -40,11 +40,13 @@
 //!
 //! A user process differs from a kernel process in two ways: it owns an
 //! address space, and the segments that are its fixed view of the user
-//! memory, and its first run enters the machine's user mode at the entry
+//! memory, and its first run enters the machine's user mode: at the entry
 //! address and stack pointer its maker gave, with interrupts enabled there
-//! and every general register cleared.  An exception from user mode that is
-//! not an interrupt ends the process with a short [`DeathReason`] the
-//! machine formats from the trap frame.
+//! and every general register cleared, or — for a child of [`rfork`] —
+//! from the parent's saved register state with the call's return value
+//! zeroed.  An exception from user mode that is not an interrupt ends the
+//! process with a short [`DeathReason`] the machine formats from the trap
+//! frame.
 //!
 //! Every process records the pid of its maker, its parent, and a process
 //! that dies leaves its slot in the table as a zombie holding its reason
@@ -65,15 +67,17 @@ use core::fmt;
 use core::sync::atomic::Ordering;
 
 use crate::arch::{
-    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_copy_in, aspace_fill_text,
-    aspace_free, aspace_kernel, aspace_make, aspace_map, aspace_switch, kstack_alloc,
-    kstack_release, splhi, splx,
+    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_copy, aspace_copy_in,
+    aspace_fill_text, aspace_free, aspace_kernel, aspace_make, aspace_map, aspace_switch,
+    fork_state, fork_state_free, kstack_alloc, kstack_release, splhi, splx,
 };
 use crate::elf::{self, Executable, MACHINE, PF_X};
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{Kind, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
+
+include!("../../lib/syscalls.rs");
 
 /// The number of process table slots.
 pub const NPROC: usize = 64;
@@ -192,6 +196,11 @@ pub(crate) struct Proc {
     /// The user address and stack pointer a user process enters user mode
     /// at, kept until the process first runs.  A kernel process holds none.
     user_entry: Option<(usize, usize)>,
+    /// The machine's saved user state a child of [`rfork`] enters user
+    /// mode from: the parent's register state with the call's return
+    /// value zeroed, kept until the process first runs, which frees it.
+    /// A process made otherwise holds none.
+    user_state: Option<usize>,
     /// Set by [`kill`] on a process marked to die at its next return to
     /// user mode: the machine's trap path checks the mark on the way back
     /// from an interrupt taken from user mode, and the scheduler checks it
@@ -234,6 +243,7 @@ impl Proc {
             parent: 0,
             entry: None,
             user_entry: None,
+            user_state: None,
             dying: false,
             reason: DeathReason::new(),
             wait_rendez: crate::sleep::Rendez::new(),
@@ -370,6 +380,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
+        proc.user_state = None;
         proc.dying = false;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
@@ -409,6 +420,7 @@ pub fn uproc(name: &str, aspace: AddrSpace, segments: Segments, entry: usize, sp
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
         proc.user_entry = Some((entry, sp));
+        proc.user_state = None;
         proc.dying = false;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
@@ -422,6 +434,76 @@ pub fn uproc(name: &str, aspace: AddrSpace, segments: Segments, entry: usize, sp
         table.runq.push(pid);
         pid
     })
+}
+
+/// Make a child of the running process that is a copy of it: a copy of
+/// its address space with every mapped page copied, the same segments,
+/// and the caller's register state with the call's return value zeroed,
+/// so the child returns from the call with 0 and the caller gets the
+/// child's pid.  `frame` is the machine's opaque handle to the trap frame
+/// of the call that made the fork, which the machine builds the child's
+/// saved state from.  `flags` has passed the checks the system call
+/// dispatch makes: [`RFPROC`] is set, and nothing but [`RFNOWAIT`] beside
+/// it, which makes the child parentless, so nobody collects it.  On
+/// failure everything made so far is freed and the error returned.  Panics
+/// when called with no process running.
+pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
+    let me = up().expect("rfork: no process to fork from");
+    let (parent_aspace, parent_segments) = with_table(|table| {
+        let idx = table.slot_of(me).expect("rfork: process has no slot");
+        (table.procs[idx].aspace, table.procs[idx].segments)
+    });
+    let Some(parent_aspace) = parent_aspace else {
+        return Err("rfork: the caller has no address space");
+    };
+    let child_aspace = aspace_copy(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let child_state = match fork_state(frame) {
+        Some(state) => state,
+        None => {
+            aspace_free(child_aspace);
+            return Err("rfork: cannot make the child's saved state");
+        }
+    };
+    let child = TABLE.with(|table| {
+        let Some(idx) = table.free_slot() else {
+            return Err("rfork: out of processes");
+        };
+        let stack = match kstack_alloc() {
+            Some(stack) => stack,
+            None => return Err("rfork: out of kernel stacks"),
+        };
+        let pid = table.next_pid;
+        table.next_pid += 1;
+
+        let proc = &mut table.procs[idx];
+        proc.pid = pid;
+        proc.name = [0; NAME_LEN];
+        proc.state = State::Ready;
+        proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
+        proc.entry = None;
+        proc.user_entry = None;
+        proc.user_state = Some(child_state);
+        proc.dying = false;
+        proc.reason = DeathReason::new();
+        proc.wait_rendez = crate::sleep::Rendez::new();
+        proc.timeout = None;
+        proc.qnext = 0;
+        proc.stack = Some(stack);
+        proc.segments = parent_segments;
+        proc.aspace = Some(child_aspace);
+        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+
+        table.runq.push(pid);
+        Ok(pid)
+    });
+    match child {
+        Ok(pid) => Ok(pid),
+        Err(err) => {
+            fork_state_free(child_state);
+            aspace_free(child_aspace);
+            Err(err)
+        }
+    }
 }
 
 /// Make a user process from a static ELF64 image: parse the image, build
@@ -798,23 +880,32 @@ pub fn sched() {
 
 /// The entry every process starts on: a kernel process runs its function
 /// and then exits, and a user process enters the machine's user mode at
-/// its entry address.  The scheduler has set this CPU's current process
-/// before switching here, so the process's entry is found through [`up`].
-/// The scheduler switches here with interrupts masked; a process runs with
-/// them enabled, and [`sched`] restores the enabled state on each switch
-/// back to the scheduler.
+/// its entry address, or from the saved user state a child of [`rfork`]
+/// holds.  The scheduler has set this CPU's current process before
+/// switching here, so the process's entry is found through [`up`].  The
+/// scheduler loads the process's address space before the switch, so the
+/// user entry and stack pointer — and the saved state, the parent's, from
+/// the same address space this process's copy was made from — name
+/// addresses mapped in it.  The run that enters a saved user state frees
+/// it, so the slot holds none from here on: a later reap of this process
+/// finds no state to free a second time.  The scheduler switches here
+/// with interrupts masked; a process runs with them enabled, and [`sched`]
+/// restores the enabled state on each switch back to the scheduler.
 extern "C" fn proc_start() -> ! {
     crate::arch::splx(IntrStatus::Enabled);
 
     let pid = up().expect("proc_start: no current process");
     let start = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("proc_start: unknown process");
-        let proc = &table.procs[idx];
-        match (proc.entry, proc.user_entry) {
-            (Some((entry, arg)), None) => Start::Kernel(entry, arg),
-            (None, Some((entry, sp))) => Start::User(entry, sp),
+        let proc = &mut table.procs[idx];
+        let start = match (proc.entry, proc.user_entry, proc.user_state) {
+            (Some((entry, arg)), None, None) => Start::Kernel(entry, arg),
+            (None, Some((entry, sp)), None) => Start::User(entry, sp),
+            (None, None, Some(state)) => Start::UserState(state),
             _ => panic!("proc_start: process without an entry"),
-        }
+        };
+        proc.user_state = None;
+        start
     });
     match start {
         Start::Kernel(entry, arg) => {
@@ -830,14 +921,22 @@ extern "C" fn proc_start() -> ! {
             unsafe { crate::arch::enter_user(entry, sp) };
             unreachable!("enter_user returned to the kernel");
         }
+        Start::UserState(state) => {
+            // SAFETY: as `crate::arch::enter_user_state`'s safety comment
+            // says.
+            unsafe { crate::arch::enter_user_state(state) };
+            unreachable!("enter_user_state returned to the kernel");
+        }
     }
 }
 
 /// What a process's first run does: run a kernel function with an
-/// argument, or enter user mode at an address and stack pointer.
+/// argument, enter user mode at an address and stack pointer, or enter
+/// user mode from a saved state.
 enum Start {
     Kernel(fn(usize), usize),
     User(usize, usize),
+    UserState(usize),
 }
 
 /// Exit the running process: mark it dead or a zombie with an empty
@@ -883,12 +982,15 @@ fn pick_next() -> Option<Pid> {
         match picked {
             Picked::Empty => return None,
             Picked::Killed(pid) => {
-                if let Some((stack, aspace)) = reap(pid) {
+                if let Some((stack, aspace, state)) = reap(pid) {
                     if let Some(aspace) = aspace {
                         aspace_free(aspace);
                     }
                     if let Some(stack) = stack {
                         kstack_release(stack);
+                    }
+                    if let Some(state) = state {
+                        fork_state_free(state);
                     }
                 }
             }
@@ -909,17 +1011,19 @@ enum Picked {
     Running(Pid),
 }
 
-/// Free a dead process's stack and address space after the scheduler has
-/// switched away from it, and return what the caller must release outside
-/// the table lock.  A [`Dead`](State::Dead) process has its slot freed at
-/// once.  A [`Zombie`](State::Zombie) process keeps its slot, which holds
-/// its reason until the parent collects it with [`wait`]: when a parent
-/// that can still collect it lives, this hold wakes the sleeper of the
-/// parent's [`wait_rendez`](Proc::wait_rendez); a zombie whose parent is
-/// gone or cannot collect it has its slot freed here, as no one will
-/// collect it.  A process that is neither keeps its slot and returns
-/// `None`.
-fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>)> {
+/// Free a dead process's stack, address space and saved user state after
+/// the scheduler has switched away from it, and return what the caller
+/// must release outside the table lock.  A [`Dead`](State::Dead) process
+/// has its slot freed at once.  A [`Zombie`](State::Zombie) process keeps
+/// its slot, which holds its reason until the parent collects it with
+/// [`wait`]: when a parent that can still collect it lives, this hold
+/// wakes the sleeper of the parent's [`wait_rendez`](Proc::wait_rendez);
+/// a zombie whose parent is gone or cannot collect it has its slot freed
+/// here, as no one will collect it.  A process that is neither keeps its
+/// slot and returns `None`.  A process holds a saved user state only
+/// until its first run, which frees it, so a state comes back only for a
+/// process killed before it ran.
+fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>, Option<usize>)> {
     TABLE.with(|table| {
         let idx = table.slot_of(pid)?;
         match table.procs[idx].state {
@@ -927,9 +1031,10 @@ fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>)> {
                 let proc = &mut table.procs[idx];
                 let stack = proc.stack.take();
                 let aspace = proc.aspace.take();
+                let state = proc.user_state.take();
                 proc.pid = 0;
                 proc.state = State::Free;
-                Some((stack, aspace))
+                Some((stack, aspace, state))
             }
             State::Zombie => {
                 let parent = table.procs[idx].parent;
@@ -956,7 +1061,8 @@ fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>)> {
                 let proc = &mut table.procs[idx];
                 let stack = proc.stack.take();
                 let aspace = proc.aspace.take();
-                Some((stack, aspace))
+                let state = proc.user_state.take();
+                Some((stack, aspace, state))
             }
             _ => None,
         }
@@ -1004,12 +1110,15 @@ pub fn scheduler() -> ! {
         // Interrupts are masked across the switch.
         unsafe { crate::arch::switch(mach.sched_ctx.get(), ctx) };
 
-        if let Some((stack, aspace)) = reap(pid) {
+        if let Some((stack, aspace, state)) = reap(pid) {
             if let Some(aspace) = aspace {
                 aspace_free(aspace);
             }
             if let Some(stack) = stack {
                 kstack_release(stack);
+            }
+            if let Some(state) = state {
+                fork_state_free(state);
             }
         }
         crate::arch::splx(status);
@@ -1355,7 +1464,7 @@ mod tests {
         assert_eq!(pick_next(), Some(a));
 
         with_table(|table| die(table, a, DeathReason::new()));
-        assert_eq!(reap(a), Some((Some(stack), None)));
+        assert_eq!(reap(a), Some((Some(stack), None, None)));
 
         TABLE.with(|table| {
             assert_eq!(table.procs[0].state, State::Free);

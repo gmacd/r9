@@ -4,6 +4,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gic;
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
+#[cfg(not(test))]
+use port::mcslock::IrqLock;
 use port::println;
 
 /// Set when the fatal path has been entered: the unhandled-trap branch of
@@ -232,6 +234,7 @@ pub fn init() {
 }
 
 /// Register frame at time interrupt was taken
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
 pub struct TrapFrame {
     x0: u64,
@@ -416,12 +419,19 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 
 /// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
-/// number and arguments from the frame and the result written back to x0,
-/// and any other synchronous exception from EL0 ends the process with a
-/// short reason.  An FIQ or SError taken from EL0 is a kernel fault, taken
-/// as it is from EL1: an SError is asynchronous and need not belong to the
-/// process that was running, and the kernel never enables FIQ, so both stop
-/// the kernel on the fatal path below, as they do from EL1.
+/// number and arguments from the frame and the frame itself as its handle
+/// — the handle a call that makes a child of the running process builds
+/// the child's saved state from — and the result written back to x0, and
+/// any other synchronous exception from EL0 ends the process with a short
+/// reason.  An `svc` whose dispatch comes back returns through the frame's
+/// link, already the instruction after the `svc`, as the exception saved
+/// it when it was taken: the `exits` call and an unknown number end the
+/// process before the dispatch comes back, so every call that reaches the
+/// return is one that returns.
+/// An FIQ or SError taken from EL0 is a kernel fault, taken as it is from
+/// EL1: an SError is asynchronous and need not belong to the process that
+/// was running, and the kernel never enables FIQ, so both stop the kernel
+/// on the fatal path below, as they do from EL1.
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
@@ -439,10 +449,9 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
 
     if from_el0 && vector % 4 == 0 {
         if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
-            let result = port::syscall::dispatch(
-                frame.x8,
-                [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5],
-            );
+            let args = [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5];
+            let result =
+                port::syscall::dispatch(frame.x8, args, core::ptr::addr_of!(*frame) as usize);
             frame.x0 = result;
             return;
         }
@@ -583,6 +592,178 @@ pub unsafe extern "Rust" fn arch_enter_user(entry: usize, sp: usize) {
         );
     }
 }
+
+/// The number of saved user states the machine keeps: one for every
+/// process slot, so every child [`port::proc::rfork`] makes can hold its
+/// state until it first runs.  A state is a trap frame — some 300 bytes —
+/// in a static array, because the kernel stack is 16 KiB and a state
+/// outlives the call that made it.
+#[cfg(not(test))]
+const FORK_STATES_MAX: usize = port::proc::NPROC;
+
+/// The saved user states by slot, `None` a free slot.  The lock masks
+/// interrupts while held, so two state operations cannot interleave.
+#[cfg(not(test))]
+static FORK_STATES: IrqLock<[Option<TrapFrame>; FORK_STATES_MAX]> =
+    IrqLock::new("fork_states", [const { None }; FORK_STATES_MAX]);
+
+/// Make the saved user state a child of [`port::proc::rfork`] starts
+/// from: the trap frame the handle `frame` names — the running process's
+/// current system call's, on its kernel stack — with the call's return
+/// value zeroed, so the child returns from the call with 0 and goes on at
+/// the instruction after it.  The frame's link is already that
+/// instruction — the `svc` exception saved it as it was taken — so it is
+/// left as it is.  Returns the state's handle, or
+/// [`port::arch::NO_FORK_STATE`] when the machine has none left.
+///
+/// # Safety
+/// `frame` must name the running process's current system call's trap
+/// frame, readable for the length of the call: the state holds a copy, so
+/// the frame itself is left as the trap path finds it.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fork_state(frame: usize) -> usize {
+    // SAFETY: as the function's safety comment says.
+    let mut frame = unsafe { *(frame as *const TrapFrame) };
+    frame.x0 = 0;
+    FORK_STATES.with(|states| {
+        for (idx, slot) in states.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(frame);
+                return idx + 1;
+            }
+        }
+        port::arch::NO_FORK_STATE
+    })
+}
+
+/// Free the saved user state `handle` names, so its slot holds no state
+/// again.  Panics when the handle names no state, as [`arch_aspace_free`]
+/// does for a space it does not hold, rather than free nothing in
+/// silence.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fork_state_free(handle: usize) {
+    let Some(idx) = handle.checked_sub(1).filter(|idx| *idx < FORK_STATES_MAX) else {
+        panic!("fork: free of unknown saved state {handle}");
+    };
+    FORK_STATES.with(|states| {
+        if states[idx].take().is_none() {
+            panic!("fork: saved state {handle} was already freed");
+        }
+    });
+}
+
+/// Enter the user mode from the saved user state `handle`: the state's
+/// registers are loaded — SP_EL0, TPIDR_EL0, ELR_EL1 and SPSR_EL1 among
+/// them — the state is freed, and `eret` lands in the user program at the
+/// state's link with the state's interrupt state, so a child of
+/// [`port::proc::rfork`] returns from the call it was forked in with 0
+/// and goes on from there.  This never returns: the state named a system
+/// call's frame, and the user program runs until an exception takes it
+/// back to the kernel.  The state is taken out of its slot before the
+/// registers are loaded, so the slot holds no state once the child runs
+/// it: the run that enters it frees the state, and a later reap finds
+/// none to free a second time.  Interrupts are masked first and stay
+/// masked until the `eret`, as [`arch_enter_user`] masks them: taking one
+/// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
+/// kernel address the interrupt returned to.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
+    let Some(idx) = handle.checked_sub(1).filter(|idx| *idx < FORK_STATES_MAX) else {
+        panic!("fork: enter of unknown saved state {handle}");
+    };
+    let frame = FORK_STATES
+        .with(|states| states[idx].take())
+        .unwrap_or_else(|| panic!("fork: saved state {handle} was already freed"));
+    // SAFETY: the frame is a local copy the state owned, read for the
+    // length of the call, and the machine's registers are loaded from it
+    // and the call never returns to here.
+    unsafe { enter_user_frame(core::ptr::addr_of!(frame)) };
+}
+
+/// Load the registers of the saved frame at `frame` — in x0, the first
+/// argument as the machine's convention has it — and `eret` into the user
+/// program they name.  This is naked, as the trap path's entry is: the
+/// loads write every general register, so the frame's address is read
+/// from x0 until the last load, the pair that restores x0 and x1, which
+/// reads its address before it writes them; the four system registers go
+/// first through x1, whose own value the last pair restores.  Interrupts
+/// are masked first and stay masked until the `eret`, as
+/// [`arch_enter_user`] masks them: taking one overwrites ELR_EL1 and
+/// SPSR_EL1, and the `eret` would then go to the kernel address the
+/// interrupt returned to.  The frame's SPSR_EL1 is the parent's at the
+/// call — an EL0 mode with interrupts unmasked, since user mode cannot
+/// mask them — so user mode starts with them enabled.
+///
+/// # Safety
+/// `frame` must name a readable trap frame for the length of the call.
+#[cfg(not(test))]
+#[unsafe(naked)]
+unsafe extern "C" fn enter_user_frame(_frame: *const TrapFrame) {
+    core::arch::naked_asm!(
+        "msr DAIFSet, #2",
+        "ldr x1, [x0, #{o_sp_el0}]",
+        "msr sp_el0, x1",
+        "ldr x1, [x0, #{o_tpidr}]",
+        "msr tpidr_el0, x1",
+        "ldr x1, [x0, #{o_elr}]",
+        "msr elr_el1, x1",
+        "ldr x1, [x0, #{o_spsr}]",
+        "msr spsr_el1, x1",
+        "ldp x2, x3, [x0, #{o_x2}]",
+        "ldp x4, x5, [x0, #{o_x4}]",
+        "ldp x6, x7, [x0, #{o_x6}]",
+        "ldp x8, x9, [x0, #{o_x8}]",
+        "ldp x10, x11, [x0, #{o_x10}]",
+        "ldp x12, x13, [x0, #{o_x12}]",
+        "ldp x14, x15, [x0, #{o_x14}]",
+        "ldp x16, x17, [x0, #{o_x16}]",
+        "ldp x18, x19, [x0, #{o_x18}]",
+        "ldp x20, x21, [x0, #{o_x20}]",
+        "ldp x22, x23, [x0, #{o_x22}]",
+        "ldp x24, x25, [x0, #{o_x24}]",
+        "ldp x26, x27, [x0, #{o_x26}]",
+        "ldp x28, x29, [x0, #{o_x28}]",
+        "ldr x30, [x0, #{o_x30}]",
+        "ldp x0, x1, [x0]",
+        "eret",
+        o_sp_el0 = const core::mem::offset_of!(TrapFrame, sp_el0),
+        o_tpidr = const core::mem::offset_of!(TrapFrame, tpidr_el0),
+        o_elr = const core::mem::offset_of!(TrapFrame, elr_el1),
+        o_spsr = const core::mem::offset_of!(TrapFrame, spsr_el1),
+        o_x2 = const core::mem::offset_of!(TrapFrame, x2),
+        o_x4 = const core::mem::offset_of!(TrapFrame, x4),
+        o_x6 = const core::mem::offset_of!(TrapFrame, x6),
+        o_x8 = const core::mem::offset_of!(TrapFrame, x8),
+        o_x10 = const core::mem::offset_of!(TrapFrame, x10),
+        o_x12 = const core::mem::offset_of!(TrapFrame, x12),
+        o_x14 = const core::mem::offset_of!(TrapFrame, x14),
+        o_x16 = const core::mem::offset_of!(TrapFrame, x16),
+        o_x18 = const core::mem::offset_of!(TrapFrame, x18),
+        o_x20 = const core::mem::offset_of!(TrapFrame, x20),
+        o_x22 = const core::mem::offset_of!(TrapFrame, x22),
+        o_x24 = const core::mem::offset_of!(TrapFrame, x24),
+        o_x26 = const core::mem::offset_of!(TrapFrame, x26),
+        o_x28 = const core::mem::offset_of!(TrapFrame, x28),
+        o_x30 = const core::mem::offset_of!(TrapFrame, x30),
+    );
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fork_state(_frame: usize) -> usize {
+    port::arch::NO_FORK_STATE
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fork_state_free(_handle: usize) {}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {}
 
 #[cfg(test)]
 std::thread_local! {

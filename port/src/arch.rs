@@ -49,6 +49,10 @@ pub struct KStackHandle(usize);
 /// address space.
 pub const NO_AS: usize = usize::MAX;
 
+/// The value [`arch_fork_state`] returns when the machine cannot make a
+/// child's saved user state.
+pub const NO_FORK_STATE: usize = 0;
+
 /// An allocated user address space: the machine's root page table for one
 /// process's user addresses, plus the pages mapped in it.  The machine owns
 /// the pages and tables; the handle carries only the machine's number for the
@@ -86,11 +90,15 @@ unsafe extern "Rust" {
         perms: crate::segment::Perms,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
+    fn arch_aspace_copy(aspace: usize) -> usize;
     fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
     fn arch_enter_user(entry: usize, sp: usize);
+    fn arch_fork_state(frame: usize) -> usize;
+    fn arch_fork_state_free(handle: usize);
+    fn arch_enter_user_state(handle: usize);
 }
 
 #[cfg(test)]
@@ -189,6 +197,11 @@ unsafe fn arch_aspace_copy_in(_aspace: usize, _addr: usize, _src: *const u8, _le
 }
 
 #[cfg(test)]
+unsafe fn arch_aspace_copy(_aspace: usize) -> usize {
+    TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_fill_text(
     _aspace: usize,
     _addr: usize,
@@ -206,6 +219,21 @@ unsafe fn arch_aspace_switch(_aspace: usize) {}
 
 #[cfg(test)]
 unsafe fn arch_aspace_kernel() {}
+
+#[cfg(test)]
+static TEST_FORK_STATE_NEXT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(1);
+
+#[cfg(test)]
+unsafe fn arch_fork_state(_frame: usize) -> usize {
+    TEST_FORK_STATE_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+unsafe fn arch_fork_state_free(_handle: usize) {}
+
+#[cfg(test)]
+unsafe fn arch_enter_user_state(_handle: usize) {}
 
 #[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
@@ -308,6 +336,15 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
+/// Copy `aspace` into a new address space: the new space has the same pages
+/// mapped with the same permissions and the bytes copied, or `None` when
+/// the machine has no page or no space left.
+pub fn aspace_copy(aspace: AddrSpace) -> Option<AddrSpace> {
+    // SAFETY: the handle came from aspace_make and has not been freed.
+    let copied = unsafe { arch_aspace_copy(aspace.0) };
+    if copied == NO_AS { None } else { Some(AddrSpace(copied)) }
+}
+
 /// Fill the text of `aspace` at the user address `addr` with `src`: the
 /// instructions a user process will run, written into a text page that is
 /// read-only at every privilege level, or `false` when `addr` is not mapped
@@ -354,4 +391,39 @@ pub fn aspace_kernel() {
 pub unsafe fn enter_user(entry: usize, sp: usize) {
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user(entry, sp) };
+}
+
+/// Make the saved user state a child of the running process starts from:
+/// the machine's copy of the trap frame the handle `frame` — the
+/// machine's opaque handle to the trap frame of the process's current
+/// system call — names, with the call's return value zeroed, so the child
+/// returns from the call with 0, or [`NO_FORK_STATE`] when the machine has
+/// none left.
+pub fn fork_state(frame: usize) -> Option<usize> {
+    // SAFETY: `frame` is the machine's handle to the running process's
+    // current system call's trap frame, which the machine's trap path
+    // keeps valid for the length of the call, and the machine copies the
+    // frame into the saved state, so the handle need not name a frame
+    // once this returns.
+    let handle = unsafe { arch_fork_state(frame) };
+    if handle == NO_FORK_STATE { None } else { Some(handle) }
+}
+
+/// Free the saved user state `handle` names, when the child that would
+/// have run it was not made.  Nothing may use the handle afterwards.
+pub fn fork_state_free(handle: usize) {
+    // SAFETY: the handle came from fork_state and has not been freed.
+    unsafe { arch_fork_state_free(handle) };
+}
+
+/// Enter the user mode from the saved user state `handle`: the machine
+/// loads the state's registers, frees the state, and returns to the user
+/// program through them.  This never returns to the caller.
+///
+/// # Safety
+/// The process's user address space must be the one loaded, and `handle`
+/// must name a state [`fork_state`] made and not yet freed.
+pub unsafe fn enter_user_state(handle: usize) {
+    // SAFETY: as the function's safety comment says.
+    unsafe { arch_enter_user_state(handle) };
 }

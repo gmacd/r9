@@ -98,6 +98,13 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     panic!("x86_64: address spaces are not implemented");
 }
 
+/// Copy the address space into a new one: the new space holds the same
+/// pages mapped with the same permissions and the bytes copied.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_copy(_aspace: usize) -> usize {
+    panic!("x86_64: address spaces are not implemented");
+}
+
 /// Write `len` bytes from the kernel's `src` into the text of the address
 /// space at the user address `addr`.
 #[unsafe(no_mangle)]
@@ -134,4 +141,26 @@ pub unsafe extern "Rust" fn arch_aspace_kernel() {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {
     panic!("x86_64: user mode is not implemented");
+}
+
+/// Make the saved user state a child of a fork starts from: the machine's
+/// copy of the trap frame the handle `frame` — the machine's opaque handle
+/// to the current system call's trap frame — names, with the call's
+/// return value zeroed.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fork_state(_frame: usize) -> usize {
+    panic!("x86_64: fork is not implemented");
+}
+
+/// Free the saved user state `handle` names.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fork_state_free(_handle: usize) {
+    panic!("x86_64: fork is not implemented");
+}
+
+/// Enter the user mode from the saved user state `handle`: load its
+/// registers, free the state, and return to the user program through them.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {
+    panic!("x86_64: fork is not implemented");
 }

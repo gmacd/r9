@@ -8,7 +8,7 @@
 
 mod syscall;
 
-pub use syscall::exits;
+pub use syscall::{Forked, RFNOWAIT, RFPROC, await_child, exits, rfork};
 
 unsafe extern "C" {
     fn main();

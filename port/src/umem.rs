@@ -49,6 +49,17 @@ pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
     Ok(())
 }
 
+/// Check that `[user_addr, user_addr + len)` is user memory the calling
+/// process may write: the range does not wrap, every address of it lies in
+/// one of the caller's segments, and every segment it touches allows
+/// writes.  A zero length touches no address and passes wherever it sits.
+/// Checking changes nothing, so a call can hold a range's worth before it
+/// writes: a buffer that fails this check fails the copy-out that follows
+/// it too.
+pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
+    check_range(&proc::current_segments(), user_addr, len, true)
+}
+
 /// Whether `[addr, addr + len)` passes the check: the range does not wrap,
 /// every address of it lies in one of `segments`, and `write` asks that
 /// every segment the range touches allows writes, which text does not.  A

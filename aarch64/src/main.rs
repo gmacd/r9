@@ -195,8 +195,12 @@ fn boot_process(_arg: usize) {
 
 /// Spawn the embedded `init` image as a user process, wait for it to
 /// exit, and print the message it exited with: the reason the process
-/// table keeps for it.
+/// table keeps for it.  The page allocator's used bytes must return to
+/// where they began once init is collected: init collects its children
+/// before it exits, and a child that leaks a page of its fork fails the
+/// boot check.
 fn boot_init() {
+    let start_used = pagealloc::usage_bytes().0;
     let pid = match port::proc::spawn("init", bootfiles::INIT) {
         Ok(pid) => pid,
         Err(err) => panic!("init: cannot spawn: {err}"),
@@ -205,6 +209,11 @@ fn boot_init() {
         Ok((_pid, reason)) => println!("init: exited: {}", reason.as_str()),
         Err(err) => panic!("init: cannot wait: {err}"),
     }
+    assert_eq!(
+        pagealloc::usage_bytes().0,
+        start_used,
+        "init: used bytes did not return to {start_used:#x}"
+    );
 }
 
 /// The longest line the console echoes, not counting its terminator.
