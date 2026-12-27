@@ -102,8 +102,8 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 8] =
-    ["bind", "cat", "echo", "init", "kill", "ps", "screentest", "unmount"];
+const BOOT_PROGRAMS: [&str; 9] =
+    ["bind", "cat", "echo", "fbtext", "init", "kill", "ps", "screentest", "unmount"];
 
 /// The records of the union of `/boot/bin` and `/dev`.
 const UNION_RECORDS: usize = BOOT_PROGRAMS.len() + DEV_FILES.len();
@@ -1502,28 +1502,98 @@ fn check_watchdog() {
     }
 }
 
-/// `screentest` draws its pattern if the machine has a screen.  While one Chan has
-/// `/dev/fb` open for writing, no other can.
+/// The programs that draw work if the machine has a screen, and say so if it has
+/// none.  While one Chan has `/dev/fb` open for writing, no other can.
+/// `screentest` comes last, because `spike/screen-check.sh` looks at its picture.
 fn check_screen() {
-    let mut ctl = [0u8; 80];
-    let Some(fd) = libr9::open("/dev/fbctl", libr9::OREAD) else {
-        libr9::exits("init: the open of /dev/fbctl failed")
-    };
-    let len = libr9::read(fd, &mut ctl);
-    libr9::close(fd);
-    if len == Some(0) {
+    let Some(screen) = libr9::screen::screen() else {
         if libr9::open("/dev/fb", libr9::OREAD).is_some() {
             libr9::exits("init: /dev/fb opened without a screen");
         }
+        run("/boot/bin/fbtext", &[], "no screen");
         return run("/boot/bin/screentest", &[], "no screen");
-    }
+    };
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("init: the open of /dev/fb failed")
     };
     if libr9::open("/dev/fb", libr9::OWRITE).is_some() || !libr9::close(fb) {
         libr9::exits("init: /dev/fb was open for writing twice");
     }
+    check_text(&screen);
     run("/boot/bin/screentest", &[], "");
+}
+
+/// The pixels of `r9` in the font of `fbtext`.
+#[rustfmt::skip]
+const TEXT_PIXELS: [&str; 20] = [
+    "....................",
+    "....................",
+    "....................",
+    ".............####...",
+    "............##..##..",
+    "...........##....##.",
+    "...........##....##.",
+    "...........##....##.",
+    ".##.####...##....##.",
+    "..###..##...##..###.",
+    "..##.........###.##.",
+    "..##.............##.",
+    "..##.............##.",
+    "..##........#....##.",
+    "..##........##..##..",
+    "..##.........####...",
+    "....................",
+    "....................",
+    "....................",
+    "....................",
+];
+
+/// More lines than any screen has rows of text.
+const TEXT_LINES: usize = 200;
+
+/// `fbtext` scrolls, and shows the last line it was given at the bottom.
+fn check_text(screen: &libr9::screen::Screen) {
+    use libr9::screen::PIXEL_LEN;
+
+    let Some((read, write)) = libr9::pipe() else { libr9::exits("init: the pipe failed") };
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => {
+            libr9::close(write);
+            if libr9::dup(read, 0).is_none() || !libr9::close(read) {
+                libr9::exits("the dup failed");
+            }
+            libr9::exec("/boot/bin/fbtext", &[]);
+            libr9::exits("the exec failed")
+        }
+        Some(libr9::Forked::Parent(_)) => {}
+        None => libr9::exits("init: the fork for fbtext failed"),
+    }
+    libr9::close(read);
+    let sent = (0..TEXT_LINES).all(|_| libr9::write_all(write, b"scrolls away\n"))
+        && libr9::write_all(write, b"r9");
+    libr9::close(write);
+    let mut buf = [0u8; AWAIT_BUF_LEN];
+    let ended = libr9::await_child(&mut buf).is_some_and(|msg| exited_with(msg, ""));
+    if !sent || !ended {
+        libr9::exits("init: fbtext did not take its text");
+    }
+
+    let Some(fb) = libr9::open("/dev/fb", libr9::OREAD) else {
+        libr9::exits("init: the open of /dev/fb failed")
+    };
+    let top = (screen.height / TEXT_PIXELS.len() - 1) * TEXT_PIXELS.len();
+    for (y, want) in TEXT_PIXELS.iter().enumerate() {
+        let mut row = [[0u8; PIXEL_LEN]; 20];
+        let got = libr9::pread(fb, row.as_flattened_mut(), screen.offset(0, top + y));
+        let same = row.iter().zip(want.bytes()).all(|(pixel, want)| {
+            *pixel == if want == b'#' { [0xff; PIXEL_LEN] } else { [0, 0, 0, 0xff] }
+        });
+        if got != Some(row.len() * PIXEL_LEN) || !same {
+            libr9::exits("init: fbtext drew the wrong pixels");
+        }
+    }
+    libr9::close(fb);
+    libr9::println!("fbtext: ok");
 }
 
 /// Each function in `/dev/pci`, of which a machine may have none, has the same IDs

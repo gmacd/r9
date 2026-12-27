@@ -1,0 +1,226 @@
+//! Show standard input as text on the whole screen, white on black, until it
+//! ends.  Long lines wrap, and the text scrolls when the screen is full.
+//!
+//! `font.bin` is the 10x20 font of Plan 9's `lib/font/bit/fixed`, which came from
+//! XFree86 and was marked as public domain there.  It holds the characters
+//! U+0020 to U+007E and U+00A0 to U+00FF, each as 20 little-endian 16-bit rows
+//! from the top, whose top bit is the leftmost pixel.
+
+#![no_std]
+#![no_main]
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+use libr9::screen::{PIXEL_LEN, Screen};
+
+const GLYPH_WIDTH: usize = 10;
+const GLYPH_HEIGHT: usize = 20;
+const GLYPH_LEN: usize = GLYPH_HEIGHT * 2;
+
+static FONT: &[u8; (95 + 96) * GLYPH_LEN] = include_bytes!("font.bin");
+
+/// The most characters shown, enough for a screen of 3840 by 2160.  A larger
+/// screen has text in its top left part only.
+const MAX_COLUMNS: usize = 384;
+const MAX_ROWS: usize = 108;
+
+const TAB: usize = 8;
+
+const BLACK: [u8; PIXEL_LEN] = [0, 0, 0, 0xff];
+const WHITE: [u8; PIXEL_LEN] = [0xff; PIXEL_LEN];
+
+/// The most bytes one read takes.
+const READ_LEN: usize = 8 * 1024;
+
+/// The most bytes a character of UTF-8 takes, less one.
+const MAX_PARTIAL: usize = 3;
+
+/// The program's main: the runtime's `_start` calls it.  It takes no arguments.
+#[unsafe(no_mangle)]
+extern "C" fn main() {
+    let mut flags = libr9::flags();
+    if flags.next_flag().is_some() || flags.operands().next().is_some() {
+        libr9::eprintln!("usage: fbtext");
+        libr9::exits("usage")
+    }
+    let Some(screen) = libr9::screen::screen() else { libr9::exits("no screen") };
+    let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else { libr9::fail("fbtext") };
+    clear(fb, &screen);
+    let mut text = Text::new(&screen);
+    let mut buf = [0u8; MAX_PARTIAL + READ_LEN];
+    let mut partial = 0;
+    loop {
+        let n = match libr9::read(0, &mut buf[partial..]) {
+            Some(0) => return,
+            Some(n) => n,
+            None => libr9::fail("fbtext"),
+        };
+        let len = partial + n;
+        let left = text.put_bytes(&buf[..len]);
+        buf.copy_within(len - left..len, 0);
+        partial = left;
+        text.draw(fb, &screen);
+    }
+}
+
+/// The characters on the screen, and where the next one goes.
+struct Text {
+    columns: usize,
+    rows: usize,
+    /// Characters as U+0000 to U+00FF, which is what the font has.
+    cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
+    /// The rows whose cells changed since they were drawn.
+    changed: [bool; MAX_ROWS],
+    column: usize,
+    /// One past the last row after a newline there: the text scrolls only once
+    /// there is more to show.
+    row: usize,
+}
+
+impl Text {
+    fn new(screen: &Screen) -> Self {
+        let columns = (screen.width / GLYPH_WIDTH).min(MAX_COLUMNS);
+        let rows = (screen.height / GLYPH_HEIGHT).min(MAX_ROWS);
+        if columns == 0 || rows == 0 {
+            libr9::exits("fbtext: the screen is too small");
+        }
+        Self {
+            columns,
+            rows,
+            cells: [[b' '; MAX_COLUMNS]; MAX_ROWS],
+            changed: [false; MAX_ROWS],
+            column: 0,
+            row: 0,
+        }
+    }
+
+    /// Add UTF-8 text, with a `?` for what isn't valid.  Return how many bytes
+    /// at the end are the start of a character whose rest is yet to come.
+    fn put_bytes(&mut self, mut bytes: &[u8]) -> usize {
+        loop {
+            match core::str::from_utf8(bytes) {
+                Ok(valid) => {
+                    valid.chars().for_each(|c| self.put(c));
+                    return 0;
+                }
+                Err(err) => {
+                    let (valid, rest) = bytes.split_at(err.valid_up_to());
+                    if let Ok(valid) = core::str::from_utf8(valid) {
+                        valid.chars().for_each(|c| self.put(c));
+                    }
+                    let Some(bad) = err.error_len() else { return rest.len() };
+                    self.put('?');
+                    bytes = &rest[bad..];
+                }
+            }
+        }
+    }
+
+    /// Add one character.  Control characters without a meaning here are left
+    /// out, and a character that the font lacks shows as `?`.
+    fn put(&mut self, c: char) {
+        match c {
+            '\n' => self.newline(),
+            '\r' => self.column = 0,
+            '\u{8}' => self.column = self.column.saturating_sub(1),
+            '\t' => {
+                let stop = (self.column / TAB + 1) * TAB;
+                while self.column < stop.min(self.columns) {
+                    self.set(b' ');
+                }
+            }
+            c if c.is_control() => {}
+            c => {
+                if self.column == self.columns {
+                    self.newline();
+                }
+                self.set(u8::try_from(c).unwrap_or(b'?'));
+            }
+        }
+    }
+
+    fn newline(&mut self) {
+        self.scroll_if_full();
+        self.column = 0;
+        self.row += 1;
+    }
+
+    /// Put `c` in the next cell, which is in a column that exists.
+    fn set(&mut self, c: u8) {
+        self.scroll_if_full();
+        self.cells[self.row][self.column] = c;
+        self.changed[self.row] = true;
+        self.column += 1;
+    }
+
+    /// Move the text up a row if the next one is past the end.
+    fn scroll_if_full(&mut self) {
+        if self.row == self.rows {
+            self.cells.copy_within(1..self.rows, 0);
+            self.cells[self.rows - 1].fill(b' ');
+            self.changed[..self.rows].fill(true);
+            self.row -= 1;
+        }
+    }
+
+    /// Draw the rows that changed.
+    fn draw(&mut self, fb: u64, screen: &Screen) {
+        let mut line = [BLACK; MAX_COLUMNS * GLYPH_WIDTH];
+        for row in 0..self.rows {
+            if !core::mem::take(&mut self.changed[row]) {
+                continue;
+            }
+            for y in 0..GLYPH_HEIGHT {
+                let cells = &self.cells[row][..self.columns];
+                let (glyphs, _) = line.as_chunks_mut::<GLYPH_WIDTH>();
+                for (pixels, &c) in glyphs.iter_mut().zip(cells) {
+                    let bits = glyph_row(c, y);
+                    for (x, pixel) in pixels.iter_mut().enumerate() {
+                        *pixel = if bits & 0x8000 >> x != 0 { WHITE } else { BLACK };
+                    }
+                }
+                let pixels = &line[..self.columns * GLYPH_WIDTH];
+                write_pixels(fb, screen, row * GLYPH_HEIGHT + y, pixels);
+            }
+        }
+    }
+}
+
+/// Row `y` of the glyph for `c`, or of the one for `?`.
+fn glyph_row(c: u8, y: usize) -> u16 {
+    let index = match c {
+        0x20..=0x7e => c - 0x20,
+        0xa0..=0xff => c - 0xa0 + 95,
+        _ => b'?' - 0x20,
+    };
+    let at = usize::from(index) * GLYPH_LEN + y * 2;
+    u16::from_le_bytes([FONT[at], FONT[at + 1]])
+}
+
+/// Make the whole screen black.
+fn clear(fb: u64, screen: &Screen) {
+    let black = [BLACK; 1024];
+    for y in 0..screen.height {
+        for x in (0..screen.width).step_by(black.len()) {
+            let run = black.len().min(screen.width - x);
+            write_at(fb, screen.offset(x, y), black[..run].as_flattened());
+        }
+    }
+}
+
+/// Write `pixels` from the left end of row `y`.
+fn write_pixels(fb: u64, screen: &Screen, y: usize, pixels: &[[u8; PIXEL_LEN]]) {
+    write_at(fb, screen.offset(0, y), pixels.as_flattened());
+}
+
+/// Write all of `bytes` at `offset`, or end the program.
+fn write_at(fb: u64, mut offset: i64, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match libr9::pwrite(fb, bytes, offset) {
+            Some(n) if n > 0 => {
+                bytes = &bytes[n..];
+                offset += n as i64;
+            }
+            _ => libr9::fail("fbtext"),
+        }
+    }
+}

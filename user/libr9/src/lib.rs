@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod env;
 mod flags;
+pub mod screen;
 mod syscall;
 
 pub use env::{getenv, putenv};

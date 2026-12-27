@@ -8,7 +8,7 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-const PIXEL_LEN: usize = 4;
+use libr9::screen::PIXEL_LEN;
 
 /// The pixels drawn with one write, fewer bytes than one write can take.
 const RUN: usize = 512;
@@ -33,7 +33,8 @@ extern "C" fn main() {
         libr9::eprintln!("usage: screentest");
         libr9::exits("usage")
     }
-    let Some([width, height, pitch]) = geometry() else { libr9::exits("no screen") };
+    let Some(screen) = libr9::screen::screen() else { libr9::exits("no screen") };
+    let (width, height) = (screen.width, screen.height);
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else { libr9::fail("screentest") };
     let mut bytes = [0u8; RUN * PIXEL_LEN];
     for y in 0..height {
@@ -43,26 +44,13 @@ extern "C" fn main() {
             {
                 *pixel = colour(start + i, y, width, height).to_le_bytes();
             }
-            let offset = y * pitch + start * PIXEL_LEN;
             let len = run * PIXEL_LEN;
-            if libr9::pwrite(fb, &bytes[..len], offset as i64) != Some(len) {
+            if libr9::pwrite(fb, &bytes[..len], screen.offset(start, y)) != Some(len) {
                 libr9::fail("screentest");
             }
         }
     }
     libr9::println!("screentest: drew {width}x{height}");
-}
-
-/// The screen's width, height and pitch, or `None` if there is no screen.
-fn geometry() -> Option<[usize; 3]> {
-    let fd = libr9::open("/dev/fbctl", libr9::OREAD)?;
-    let mut buf = [0u8; 80];
-    let n = libr9::read(fd, &mut buf)?;
-    libr9::close(fd);
-    let mut fields = core::str::from_utf8(&buf[..n]).ok()?.split_ascii_whitespace();
-    let mut number = || fields.next()?.parse().ok();
-    let sizes = [number()?, number()?, number()?];
-    (fields.next() == Some("x8r8g8b8")).then_some(sizes)
 }
 
 /// The colour of the pixel at `x`, `y`.
