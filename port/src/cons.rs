@@ -463,7 +463,8 @@ mod tests {
     }
 
     /// A write longer than a chunk goes out whole and in order, a newline
-    /// with a carriage return before it.
+    /// with a carriage return before it.  The recorder first gets what other
+    /// tests printed while there was no UART.
     #[test]
     fn a_long_write_goes_out_in_chunks() {
         let _lock = crate::proc::lock_for_test();
@@ -475,9 +476,10 @@ mod tests {
         text[3 * WRITE_CHUNK] = b'z';
 
         devcons::Console::set_uart(&RECORDER);
+        let before = RECORDER.0.lock().expect("the recorder").len();
         assert_eq!(Console.write(&chan, 0, &text), Ok(text.len()));
 
-        let written = RECORDER.0.lock().expect("the recorder").clone();
+        let written = RECORDER.0.lock().expect("the recorder")[before..].to_vec();
         let mut want = text.to_vec();
         want.insert(WRITE_CHUNK, b'\r');
         assert_eq!(written, want);

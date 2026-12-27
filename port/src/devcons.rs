@@ -1,5 +1,6 @@
 //! The console: output goes to the UART [`Console::set_uart`] registers,
-//! under the console lock; input is a ring buffer that drivers fill from
+//! under the console lock, and is kept in an [`EarlyLog`] until there is one;
+//! input is a ring buffer that drivers fill from
 //! their interrupt handlers, or from a process that polls, with [`input`],
 //! and readers take the oldest byte with [`getb`], which sleeps on a
 //! [`Rendez`] until one arrives, or with [`try_getb`], which does not.
@@ -18,18 +19,72 @@ pub trait Uart: Sync {
     fn getb(&self) -> Option<u8>;
 }
 
-static CONS: IrqLock<Option<&'static dyn Uart>> = IrqLock::new("cons", None);
+/// The early log holds this many bytes.
+const EARLY_LOG_SIZE: usize = 16 * 1024;
+
+/// What was printed before the console had a UART.  When it is full it keeps
+/// the oldest bytes, and counts the ones it drops.
+struct EarlyLog {
+    buf: [u8; EARLY_LOG_SIZE],
+    len: usize,
+    dropped: usize,
+}
+
+impl EarlyLog {
+    const fn new() -> Self {
+        Self { buf: [0; EARLY_LOG_SIZE], len: 0, dropped: 0 }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let kept = bytes.len().min(EARLY_LOG_SIZE - self.len);
+        self.buf[self.len..self.len + kept].copy_from_slice(&bytes[..kept]);
+        self.len += kept;
+        self.dropped += bytes.len() - kept;
+    }
+
+    /// Write the log to `uart`, and empty it.
+    fn replay(&mut self, uart: &dyn Uart) {
+        use fmt::Write;
+        for &b in &self.buf[..self.len] {
+            putb(uart, b);
+        }
+        if self.dropped > 0 {
+            let _ = writeln!(UartWriter { uart }, "\nconsole: dropped {} bytes", self.dropped);
+        }
+        self.len = 0;
+        self.dropped = 0;
+    }
+}
+
+impl fmt::Write for EarlyLog {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Where console output goes: to the UART, or to the log until there is one.
+struct Output {
+    uart: Option<&'static dyn Uart>,
+    log: EarlyLog,
+}
+
+static CONS: IrqLock<Output> = IrqLock::new("cons", Output { uart: None, log: EarlyLog::new() });
 
 /// Console is what should be used in almost all cases, as it ensures threadsafe
 /// use of the console.
 pub struct Console;
 
 impl Console {
-    /// Set the UART the console writes to.  The caller builds the UART
+    /// Set the UART the console writes to, and write to it what was printed
+    /// while there was none.  The caller builds the UART
     /// outside the console lock and passes a plain shared reference, so a
     /// UART that fails to build can still print.
     pub fn set_uart(uart: &'static dyn Uart) {
-        CONS.with(|cons| *cons = Some(uart));
+        CONS.with(|cons| {
+            cons.log.replay(uart);
+            cons.uart = Some(uart);
+        });
     }
 }
 
@@ -53,10 +108,12 @@ impl fmt::Write for UartWriter<'_> {
 /// write calls this with a little at a time.
 pub fn write_bytes(bytes: &[u8]) {
     CONS.with(|cons| {
-        if let Some(uart) = *cons {
-            for &b in bytes {
-                putb(uart, b);
-            }
+        let Some(uart) = cons.uart else {
+            cons.log.push(bytes);
+            return;
+        };
+        for &b in bytes {
+            putb(uart, b);
         }
     });
 }
@@ -65,10 +122,10 @@ pub fn print(args: fmt::Arguments) {
     // XXX: Just for testing.
     use fmt::Write;
     CONS.with(|cons| {
-        if let Some(uart) = *cons {
-            let mut writer = UartWriter { uart };
-            let _ = writer.write_fmt(args);
-        }
+        let _ = match cons.uart {
+            Some(uart) => UartWriter { uart }.write_fmt(args),
+            None => cons.log.write_fmt(args),
+        };
     });
 }
 
@@ -246,6 +303,44 @@ pub fn try_getb() -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Recorder(std::sync::Mutex<std::vec::Vec<u8>>);
+
+    impl Uart for Recorder {
+        fn putb(&self, b: u8) {
+            self.0.lock().unwrap().push(b);
+        }
+
+        fn getb(&self) -> Option<u8> {
+            None
+        }
+    }
+
+    fn replayed(log: &mut EarlyLog) -> std::string::String {
+        let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
+        log.replay(&uart);
+        std::string::String::from_utf8(uart.0.into_inner().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn early_log_is_replayed_once_in_order() {
+        let mut log = EarlyLog::new();
+        log.push(b"one\n");
+        log.push(b"two\n");
+        assert_eq!(replayed(&mut log), "one\r\ntwo\r\n");
+        assert_eq!(replayed(&mut log), "");
+    }
+
+    #[test]
+    fn full_early_log_keeps_the_oldest_and_counts_the_rest() {
+        let mut log = EarlyLog::new();
+        log.push(b"first");
+        log.push(&[b'x'; EARLY_LOG_SIZE]);
+        log.push(b"last");
+        let text = replayed(&mut log);
+        assert!(text.starts_with("firstxxx"));
+        assert!(text.ends_with("x\r\nconsole: dropped 9 bytes\r\n"));
+    }
 
     #[test]
     fn bytes_come_out_in_the_order_they_went_in() {

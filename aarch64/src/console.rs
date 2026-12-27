@@ -42,6 +42,15 @@ pub fn choose(dt: &DeviceTree) -> Option<(Kind, Node)> {
         .or_else(|| first_enabled(Kind::Pl011))
 }
 
+/// Whether the node is behind a PCI root complex, and so can't be reached until
+/// the link to it is up.
+pub fn is_behind_pci(dt: &DeviceTree, node: &Node) -> bool {
+    core::iter::successors(dt.parent(node), |node| dt.parent(node)).any(|node| {
+        dt.property(&node, "device_type").and_then(|prop| dt.property_value_bytes(&prop))
+            == Some(b"pci\0".as_slice())
+    })
+}
+
 /// Which of the two UARTs the node is, or `None` if it is neither.
 fn kind(dt: &DeviceTree, node: &Node) -> Option<Kind> {
     if dt.node_is_compatible(node, MINI_UART) {
@@ -53,6 +62,14 @@ fn kind(dt: &DeviceTree, node: &Node) -> Option<Kind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_header_uart_is_behind_pci() {
+        let pi500 = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
+        let behind = |alias| is_behind_pci(&pi500, &pi500.alias_node(alias).unwrap());
+        assert!(behind("uart0"));
+        assert!(!behind("serial10"));
+    }
 
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");

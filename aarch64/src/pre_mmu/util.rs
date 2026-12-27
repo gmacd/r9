@@ -84,7 +84,8 @@ pub(crate) fn putb(kind: EarlyUart, base: usize, b: u8) {
 
 /// Choose the early console from the device tree at `dtb_pa` and initialise it.
 /// The choice is the one the full console makes, [`console::choose`].  With no
-/// UART to choose the console stays silent.
+/// UART to choose the console stays silent.  A UART behind PCI is not used:
+/// `port::devcons` keeps what is printed until the full console is up.
 #[unsafe(no_mangle)]
 pub extern "C" fn init_early_uart(dtb_pa: u64) {
     let dt = match unsafe { DeviceTree::from_usize(dtb_pa as usize) } {
@@ -95,6 +96,9 @@ pub extern "C" fn init_early_uart(dtb_pa: u64) {
     let Some((kind, node)) = console::choose(&dt) else {
         return;
     };
+    if console::is_behind_pci(&dt, &node) {
+        return;
+    }
     let Some(range) = dt.node_reg(node, 0) else {
         return;
     };
