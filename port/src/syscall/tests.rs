@@ -1,4 +1,5 @@
 use super::*;
+use alloc::string::String;
 
 /// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
 /// [`RFFDG`], [`RFCFDG`], [`RFNAMEG`] and [`RFCNAMEG`] may come beside
@@ -224,4 +225,221 @@ fn a_relative_path_follows_the_name_that_reached_the_directory() {
         assert_eq!(path_of(&mut page, fd), path);
     }
     assert_eq!(path_call(&mut page, OPEN, b"/bin/null", [OREAD, 0]), 2);
+}
+
+/// Read the directory `fd` with calls of at most `len` bytes until one gives
+/// nothing, and return the names each call gave.
+fn listing(page: &mut [u8], fd: u64, len: usize) -> alloc::vec::Vec<alloc::vec::Vec<String>> {
+    let mut reads = alloc::vec::Vec::new();
+    for _ in 0..LISTING_MAX {
+        let at = page.as_mut_ptr() as u64;
+        let n = dispatch(PREAD, [fd, at, len as u64, u64::MAX, 0, 0], 0);
+        assert_ne!(n, ERR);
+        if n == 0 {
+            return reads;
+        }
+        reads.push(names_in(&page[..n as usize]));
+    }
+    panic!("the directory has no end");
+}
+
+/// More reads than any directory of these tests takes.
+const LISTING_MAX: usize = 16;
+
+/// The names of the whole records `bytes` holds.
+fn names_in(mut bytes: &[u8]) -> alloc::vec::Vec<String> {
+    let mut names = alloc::vec::Vec::new();
+    while !bytes.is_empty() {
+        names.push(ninep::Stat::decode(bytes).expect("a whole record").name.into());
+        bytes = &bytes[u16::from_le_bytes([bytes[0], bytes[1]]) as usize..];
+    }
+    names
+}
+
+/// Mount the counting device's directories at `paths` on `/bin`, in order, in
+/// the current process's name space.
+fn union_on_bin(paths: &[u64]) {
+    let ns = crate::proc::current_ns();
+    let bin = crate::namespace::lookup(&ns, b"/bin", false).expect("bin walks");
+    for (i, &path) in paths.iter().enumerate() {
+        let qid = crate::chan::Qid { path, version: 0, ty: crate::chan::QTDIR };
+        let member = crate::chan::Chan::new(crate::dev::COUNTING, qid, b"member", 0);
+        ns.bind(&member, &bin, if i == 0 { MREPL } else { MAFTER }).expect("the bind takes");
+    }
+}
+
+/// A union lists its members in order and one read never mixes two.  A buffer
+/// that holds one record gives them one at a time, and a member that does not
+/// open is passed over.  A seek to the start lists them all again, and any
+/// other seek fails.
+#[test]
+fn a_union_reads_its_members_in_order() {
+    use crate::chan::tests::{SEALED, child_names};
+
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    union_on_bin(&[101, SEALED, 102]);
+    let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
+    let len = page.len();
+    let whole = [child_names(101).to_vec(), child_names(102).to_vec()];
+    assert_eq!(listing(&mut page, fd, len), whole);
+    assert!(listing(&mut page, fd, len).is_empty());
+
+    assert_eq!(dispatch(SEEK, [fd, 5, SEEK_SET, 0, 0, 0], 0), ERR);
+    assert_eq!(dispatch(SEEK, [fd, 0, SEEK_SET, 0, 0, 0], 0), 0);
+    let single: alloc::vec::Vec<_> =
+        whole.concat().into_iter().map(|name| alloc::vec![name]).collect();
+    assert_eq!(listing(&mut page, fd, 70), single);
+}
+
+/// A buffer too short for the next record fails the read and loses nothing,
+/// in the first member and in a later one.  A read at offset 0 gives the
+/// start of the union, one at the Chan's own offset gives what comes next,
+/// neither moves the offset, and one anywhere else fails.
+#[test]
+fn a_union_read_that_does_not_move_on_loses_nothing() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    union_on_bin(&[101, 102]);
+    let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
+    let mut read = |len: u64, offset: u64| {
+        let n = dispatch(PREAD, [fd, page.as_mut_ptr() as u64, len, offset, 0, 0], 0);
+        if n == ERR { (n, alloc::vec::Vec::new()) } else { (n, names_in(&page[..n as usize])) }
+    };
+    let own = u64::MAX;
+    let mut at = 0;
+    for name in ["a101", "b101", "a102", "b102"] {
+        assert_eq!(read(8, own).0, ERR);
+        assert_eq!(crate::proc::current_errstr().as_bytes(), ninep::ERR_SHORT.as_bytes());
+        assert_eq!(read(70, 0).1, ["a101"]);
+        assert_eq!(read(70, at).1, [name]);
+        assert_eq!(read(70, at + 1).0, ERR);
+        let (n, names) = read(70, own);
+        assert_eq!(names, [name]);
+        at += n;
+    }
+    assert_eq!(read(70, own).0, 0);
+}
+
+/// Each member opens once, when a read first reaches it, however often the
+/// union is read again, and closes once, with the union's Chan and with
+/// interrupts enabled.  An unmount in between takes nothing from the reader:
+/// the union's Chan holds the table's Chans until it closes too.
+#[test]
+fn the_members_close_with_the_union() {
+    use crate::chan::tests::{closes, masked_closes, opens};
+
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    union_on_bin(&[101, 102]);
+    let (opened, masked) = (opens(), masked_closes());
+    let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
+    assert_eq!(opens(), opened + 1);
+    let closed = closes();
+    page[..4].copy_from_slice(b"/bin");
+    let at = page.as_ptr() as u64;
+    assert_eq!(dispatch(UNMOUNT, [0, 0, at, 4, 0, 0], 0), 0);
+
+    for _ in 0..3 {
+        assert_eq!(listing(&mut page, fd, 1024).len(), 2);
+        assert_eq!(dispatch(SEEK, [fd, 0, SEEK_SET, 0, 0, 0], 0), 0);
+    }
+    assert_eq!((opens(), closes()), (opened + 3, closed));
+    assert_eq!(dispatch(CLOSE, [fd, 0, 0, 0, 0, 0], 0), 0);
+    assert_eq!((closes(), masked_closes()), (closed + 5, masked));
+}
+
+/// A read needs a mode that reads and a write one that writes, whatever
+/// flags come with the mode and even when there is nothing to move.  A
+/// descriptor that names no file moves nothing either.
+#[test]
+fn the_open_mode_is_kept_to() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 64];
+    let _fdg = current_process_with(0, &mut page);
+    let at = page.as_mut_ptr() as u64;
+    for (mode, reads, writes) in [
+        (OREAD, true, false),
+        (OWRITE, false, true),
+        (ORDWR, true, true),
+        (OREAD | OCEXEC, true, false),
+        (OWRITE | OCEXEC, false, true),
+    ] {
+        let fd = path_call(&mut page, OPEN, b"/dev/null", [mode, 0]);
+        for (number, allowed) in [(PREAD, reads), (PWRITE, writes)] {
+            for (len, offset) in [(1, 0), (1, u64::MAX), (0, 0), (0, u64::MAX)] {
+                crate::proc::set_errstr("");
+                let ok = dispatch(number, [fd, at, len, offset, 0, 0], 0) != ERR;
+                assert_eq!(ok, allowed);
+                let err = if allowed { "" } else { "file not open for that" };
+                assert_eq!(crate::proc::current_errstr().as_bytes(), err.as_bytes());
+            }
+        }
+    }
+    for number in [PREAD, PWRITE] {
+        assert_eq!(dispatch(number, [40, at, 0, 0, 0, 0], 0), ERR);
+        assert_eq!(crate::proc::current_errstr().as_bytes(), crate::dev::ERR_BADFD.as_bytes());
+    }
+    let exec =
+        crate::chan::Chan::new(crate::dev::ROOT, crate::devroot::root_qid(), b"/", OEXEC | OCEXEC);
+    assert!(exec.check_readable().is_ok() && exec.check_writable().is_err());
+}
+
+/// The stat of a mount point names it by the path, not by what is mounted
+/// there, and a buffer too short for that name is refused.
+#[test]
+fn stat_names_the_last_element_of_the_path() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    assert_eq!(bind_call(&mut page, b"/fd", b"/proc", MREPL), 0);
+    let buf = page.as_mut_ptr() as u64 + 512;
+    for (path, name) in [(&b"/proc"[..], "proc"), (b"/fd", "fd"), (b"/", "/"), (b"#c", "#c")] {
+        let n = path_call(&mut page, STATH, path, [buf, 512]);
+        assert_ne!(n, ERR);
+        assert_eq!(names_in(&page[512..512 + n as usize]), [name]);
+        assert_eq!(path_call(&mut page, STATH, path, [buf, n - 1]), ERR);
+    }
+}
+
+/// The `unmount` call takes away the member its first path names, crossed as
+/// the bind crossed it, or everything when there is no first path, and says
+/// when there is nothing to take.  An empty first path is a bad path, not the
+/// lack of one, and takes nothing.
+#[test]
+fn unmount_takes_away_what_bind_put_there() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    let unmount = |page: &mut [u8], new: Option<&[u8]>, old: &[u8]| {
+        let name = new.unwrap_or(b"");
+        page[..name.len()].copy_from_slice(name);
+        page[name.len()..name.len() + old.len()].copy_from_slice(old);
+        let (at, newlen) = (page.as_ptr() as u64, name.len() as u64);
+        let new = if new.is_some() { at } else { 0 };
+        dispatch(UNMOUNT, [new, newlen, at + newlen, old.len() as u64, 0, 0], 0)
+    };
+    assert_eq!(bind_call(&mut page, b"/", b"/bin", MREPL), 0);
+    assert_eq!(bind_call(&mut page, b"/dev", b"/bin", MAFTER), 0);
+    assert_ne!(path_call(&mut page, OPEN, b"/bin/cons", [OREAD, 0]), ERR);
+
+    assert_eq!(unmount(&mut page, Some(b""), b"/bin"), ERR);
+    assert_eq!(crate::proc::current_errstr().as_bytes(), crate::dev::ERR_BADPATH.as_bytes());
+    for path in [&b"/bin/cons"[..], b"/bin/tmp"] {
+        assert_ne!(path_call(&mut page, OPEN, path, [OREAD, 0]), ERR);
+    }
+
+    assert_eq!(unmount(&mut page, Some(b"/dev"), b"/bin"), 0);
+    assert_eq!(path_call(&mut page, OPEN, b"/bin/cons", [OREAD, 0]), ERR);
+    assert_ne!(path_call(&mut page, OPEN, b"/bin/tmp", [OREAD, 0]), ERR);
+
+    assert_eq!(unmount(&mut page, None, b"/bin"), 0);
+    assert_eq!(path_call(&mut page, OPEN, b"/bin/tmp", [OREAD, 0]), ERR);
+    for new in [None, Some(&b"/dev"[..])] {
+        assert_eq!(unmount(&mut page, new, b"/bin"), ERR);
+        assert_eq!(crate::proc::current_errstr().as_bytes(), b"not mounted");
+    }
 }

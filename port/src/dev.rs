@@ -32,6 +32,9 @@ pub const ERR_NOTDIR: &str = "not a directory";
 /// The error string for a descriptor that names no open file.
 pub const ERR_BADFD: &str = "bad file descriptor";
 
+/// The error string for a read or write the open mode does not allow.
+pub const ERR_BADUSE: &str = "file not open for that";
+
 /// The error string for an argument a call does not accept.
 pub const ERR_BADARG: &str = "bad argument";
 
@@ -169,6 +172,16 @@ pub fn attach(dev: usize, spec: &[u8]) -> crate::Result<Qid> {
 /// Write the 9P2000 stat record of `chan` into `buf`, asking its device.
 pub fn stat(chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.stat(chan, buf)
+}
+
+/// Write the 9P2000 stat record of `chan` into `buf` with `name` in place of
+/// the name its device gives it: the file at a mount point is known by the
+/// path that reached it.
+pub fn stat_as(chan: &Chan, name: &[u8], buf: &mut [u8]) -> crate::Result<usize> {
+    let name = core::str::from_utf8(name).map_err(|_| ERR_BADPATH)?;
+    let mut record = [0u8; RECORD_MAX];
+    let n = stat(chan, &mut record)?;
+    ninep::Stat { name, ..ninep::Stat::decode(&record[..n])? }.encode(buf)
 }
 
 /// Open the file `chan` names with `mode`, asking its device, and keep the

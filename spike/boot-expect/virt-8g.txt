@@ -14,5 +14,14 @@ dup: ok
 hello from exec
 pipeline check
 hello from bind
+unmount: bad path
+usage: bind [-abc] new old
+usage: bind [-abc] new old
+usage: bind [-abc] new old
+usage: bind [-abc] new old
+usage: unmount [new] old
+usage: unmount [new] old
+usage: unmount [new] old
+unmount: not mounted
 echo: ping
 init: exited: init: 4 children ok

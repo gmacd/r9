@@ -15,6 +15,10 @@
 //! lock: a read can sleep until input arrives, and must not hold off a write
 //! to the same Chan.
 //!
+//! The Chan of a union directory reads its members one after another, each
+//! through a Chan of its own that the first read to reach it opens and the
+//! drop of the union's Chan closes.
+//!
 //! The last reference to a Chan runs its device's close as it drops, and
 //! a close may sleep — a 9P clunk will — so the last reference must be
 //! dropped in process context with no lock held and interrupts enabled.
@@ -23,10 +27,13 @@
 //! after releasing it, and [`FdGroup`](crate::fd::FdGroup) takes its
 //! Chans out under the lock for its own drop.
 
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 
+use crate::dev::ERR_BADUSE;
 use crate::mcslock::IrqLock;
+use crate::namespace::NUNION;
 use crate::qlock::QLock;
+use crate::syscall::{ORDWR, OREAD, OWRITE};
 
 /// The identity of a file a device gives, [`Qid`], and the bit of its
 /// type that marks a directory, [`QTDIR`]: the one definition lives in
@@ -35,6 +42,32 @@ pub use ninep::{QTDIR, Qid};
 
 /// The most bytes a Chan's name holds, not counting the terminator.
 pub const NAME_LEN: usize = 256;
+
+/// The bits of an open mode that say read, write, both or execute; the rest
+/// are flags.
+const OPEN_MASK: u64 = 3;
+
+/// A file as a device gives it: the device's index in the device table and
+/// the file's qid.
+#[derive(Clone, Copy)]
+pub struct Place {
+    /// The index of the device in the device table.
+    pub dev: usize,
+    /// The device's identity for the file.
+    pub qid: Qid,
+}
+
+impl Place {
+    /// Whether `other` is the same file: the same device, qid path and qid
+    /// type.  The qid's version counts the file's changes, so it does not
+    /// tell files apart.
+    pub fn is(&self, other: Place) -> bool {
+        self.dev == other.dev && self.qid.path == other.qid.path && self.qid.ty == other.qid.ty
+    }
+}
+
+/// The Chans of a union's members in order, the empty slots last.
+pub type Members = [Option<Arc<Chan>>; NUNION];
 
 /// The parts of a Chan that change while it is open: the offset reads and
 /// writes go to, the mode it was opened with, and the device-private word
@@ -46,13 +79,92 @@ struct State {
     private: u64,
 }
 
+/// Where a read of a union directory starts: a member, by its index, and the
+/// offset in that member.
+#[derive(Clone, Copy)]
+struct Cursor {
+    member: usize,
+    offset: u64,
+}
+
+impl Cursor {
+    /// The start of the first member.
+    const START: Cursor = Cursor { member: 0, offset: 0 };
+}
+
+/// How far the reads of a union directory have come: where the next one
+/// starts, and the Chans of the members read so far, each opened by the
+/// first read to reach it and closed with the union's Chan.
+struct Reading {
+    next: Cursor,
+    opened: Members,
+}
+
+/// What the Chan of a union directory holds beyond a plain one's: the Chans
+/// of the members, taken from the mount table when the union was looked up,
+/// and the sleeping lock every read and seek of the union takes turns on.
+struct Union {
+    members: Members,
+    reading: QLock<Reading>,
+}
+
+impl Union {
+    /// Read into `buf` at `from` and return the number of bytes read and
+    /// where the read after this one starts.  A read gives records of one
+    /// member, the first from `from` on that has any left.  A member that
+    /// does not open or read is passed over, as in Plan 9, but a buffer too
+    /// short for the next record fails the read, so that no record is lost.
+    fn read(
+        &self,
+        opened: &mut Members,
+        from: Cursor,
+        buf: &mut [u8],
+    ) -> crate::Result<(usize, Cursor)> {
+        let mut at = from;
+        while let Some(Some(member)) = self.members.get(at.member) {
+            match read_member(member, &mut opened[at.member], at.offset, buf) {
+                Ok(n) if n > 0 => return Ok((n, Cursor { offset: at.offset + n as u64, ..at })),
+                Err(ninep::ERR_SHORT) => return Err(ninep::ERR_SHORT),
+                _ => at = Cursor { member: at.member + 1, offset: 0 },
+            }
+        }
+        Ok((0, at))
+    }
+}
+
+/// Read into `buf` at `offset` of `member` through the Chan in `opened`,
+/// which the first read opens and puts there.
+fn read_member(
+    member: &Chan,
+    opened: &mut Option<Arc<Chan>>,
+    offset: u64,
+    buf: &mut [u8],
+) -> crate::Result<usize> {
+    let chan = match opened {
+        Some(chan) => chan,
+        None => opened.insert(open_member(member)?),
+    };
+    crate::dev::read(chan, offset, buf)
+}
+
+/// A Chan of its own on the file of `member`, open for reading.  It is made
+/// from the member's device and qid, until a device can clone a Chan.
+fn open_member(member: &Chan) -> crate::Result<Arc<Chan>> {
+    let chan = Chan::new(member.dev, member.qid, member.name(), OREAD);
+    crate::dev::open(&chan, OREAD)?;
+    Ok(chan)
+}
+
 /// An open file: the device that serves it, the device's identity for it,
 /// the name it was reached by, its mutable state behind a lock, and the
 /// sleeping lock the reads at the Chan's own offset take turns on.  The
 /// device index is an index into the device table in [`crate::dev`], and
 /// the device serves the Chan's reads and writes.  The sleeping lock covers
-/// the reads at the Chan's own offset and a directory's seeks; a write at the
-/// Chan's own offset reserves its range under the state lock instead.
+/// the reads at the Chan's own offset and every read and seek of a
+/// directory; a write at the Chan's own offset reserves its range under the
+/// state lock instead.  The Chan of a union directory names the first member
+/// and holds the rest in a [`Union`], whose own sleeping lock its reads and
+/// seeks take instead.
 pub struct Chan {
     dev: usize,
     qid: Qid,
@@ -60,22 +172,41 @@ pub struct Chan {
     name_len: usize,
     state: IrqLock<State>,
     reading: QLock<()>,
+    union: Option<Box<Union>>,
 }
 
 impl Chan {
     /// A Chan of device `dev` for the file `qid`, reached by `name`,
     /// opened with `mode`.  The name is truncated to [`NAME_LEN`] bytes.
     pub fn new(dev: usize, qid: Qid, name: &[u8], mode: u64) -> Arc<Chan> {
+        Chan::with_union(Place { dev, qid }, name, mode, None)
+    }
+
+    /// A Chan for the union directory with these `members`, reached by
+    /// `name`: a Chan of the first member that holds them all, or a plain
+    /// one when there is no second.  Panics when there is no first.
+    pub fn of_union(members: Members, name: &[u8]) -> Arc<Chan> {
+        let head = members[0].as_ref().expect("a union has a member").place();
+        let union = members[1].is_some().then(|| {
+            let reading = Reading { next: Cursor::START, opened: [const { None }; NUNION] };
+            Box::new(Union { members, reading: QLock::new(reading) })
+        });
+        Chan::with_union(head, name, 0, union)
+    }
+
+    /// The Chan [`Chan::new`] and [`Chan::of_union`] make.
+    fn with_union(place: Place, name: &[u8], mode: u64, union: Option<Box<Union>>) -> Arc<Chan> {
         let name_len = name.len().min(NAME_LEN);
         let mut buf = [0u8; NAME_LEN];
         buf[..name_len].copy_from_slice(&name[..name_len]);
         Arc::new(Chan {
-            dev,
-            qid,
+            dev: place.dev,
+            qid: place.qid,
             name: buf,
             name_len,
             state: IrqLock::new("chan", State { offset: 0, mode, private: 0 }),
             reading: QLock::new(()),
+            union,
         })
     }
 
@@ -89,6 +220,17 @@ impl Chan {
         self.qid
     }
 
+    /// The device and qid of the file.
+    pub fn place(&self) -> Place {
+        Place { dev: self.dev, qid: self.qid }
+    }
+
+    /// The Chans of the members of the union directory the Chan was looked up
+    /// as, or `None` when it is not one.
+    pub fn members(&self) -> Option<&Members> {
+        self.union.as_ref().map(|union| &union.members)
+    }
+
     /// The name the Chan was reached by.
     pub fn name(&self) -> &[u8] {
         &self.name[..self.name_len]
@@ -100,14 +242,59 @@ impl Chan {
         self.state.with(|state| state.offset)
     }
 
+    /// Whether the mode the Chan was opened with allows a read, as an error
+    /// when it does not: every mode but [`OWRITE`] does.
+    pub fn check_readable(&self) -> crate::Result<()> {
+        if self.mode() & OPEN_MASK == OWRITE { Err(ERR_BADUSE) } else { Ok(()) }
+    }
+
+    /// Whether the mode the Chan was opened with allows a write, as an error
+    /// when it does not: [`OWRITE`] and [`ORDWR`] do.
+    pub fn check_writable(&self) -> crate::Result<()> {
+        if matches!(self.mode() & OPEN_MASK, OWRITE | ORDWR) { Ok(()) } else { Err(ERR_BADUSE) }
+    }
+
     /// Read into `buf` at the Chan's own offset and advance it by the number
     /// of bytes the device returned, one reader at a time.  This may sleep.
     pub(crate) fn read_next(&self, buf: &mut [u8]) -> crate::Result<usize> {
-        self.reading.with(|_| {
-            let n = crate::dev::read(self, self.offset(), buf)?;
-            self.state.with(|state| state.offset = state.offset.saturating_add(n as u64));
+        let advance =
+            |n| self.state.with(|state| state.offset = state.offset.saturating_add(n as u64));
+        let Some(union) = &self.union else {
+            return self.reading.with(|_| {
+                let n = crate::dev::read(self, self.offset(), buf)?;
+                advance(n);
+                Ok(n)
+            });
+        };
+        union.reading.with(|reading| {
+            let (n, next) = union.read(&mut reading.opened, reading.next, buf)?;
+            reading.next = next;
+            advance(n);
             Ok(n)
         })
+    }
+
+    /// Read into `buf` at `offset`, leaving the Chan's own offset alone.  A
+    /// directory reads only at its start or at the Chan's own offset, where a
+    /// record starts, and takes its turn with the other reads, so the offset
+    /// cannot move between the check and the read.  This may sleep.
+    pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        let check = || {
+            let aligned = offset == 0 || offset == self.offset();
+            if aligned { Ok(()) } else { Err(crate::dev::ERR_BADARG) }
+        };
+        match &self.union {
+            Some(union) => union.reading.with(|reading| {
+                check()?;
+                let from = if offset == 0 { Cursor::START } else { reading.next };
+                union.read(&mut reading.opened, from, buf).map(|(n, _)| n)
+            }),
+            None if self.qid.is_dir() => self.reading.with(|_| {
+                check()?;
+                crate::dev::read(self, offset, buf)
+            }),
+            None => crate::dev::read(self, offset, buf),
+        }
     }
 
     /// Write `buf` at the Chan's own offset.  The range is reserved in one
@@ -133,7 +320,8 @@ impl Chan {
     /// one hold of the state lock, and return the new offset; an error from
     /// `to` leaves the offset where it was.  On a directory the move waits
     /// its turn with the reads, so it cannot land in the middle of one and
-    /// leave the offset inside a record.  `to` must not sleep.
+    /// leave the offset inside a record, and a move to 0 takes a union back to
+    /// its first member.  `to` must not sleep.
     pub(crate) fn seek(&self, to: impl Fn(u64) -> crate::Result<u64>) -> crate::Result<u64> {
         let step = || {
             self.state.with(|state| {
@@ -141,7 +329,17 @@ impl Chan {
                 Ok(state.offset)
             })
         };
-        if self.qid.is_dir() { self.reading.with(|_| step()) } else { step() }
+        match &self.union {
+            Some(union) => union.reading.with(|reading| {
+                let offset = step()?;
+                if offset == 0 {
+                    reading.next = Cursor::START;
+                }
+                Ok(offset)
+            }),
+            None if self.qid.is_dir() => self.reading.with(|_| step()),
+            None => step(),
+        }
     }
 
     /// The mode the Chan was opened with.
@@ -179,9 +377,9 @@ impl Drop for Chan {
 pub(crate) mod tests {
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    use alloc::sync::Arc;
+    use alloc::{format, string::String, sync::Arc};
 
-    use super::{Chan, Qid};
+    use super::{Box, Chan, Qid};
     use crate::dev::{self, Dev};
 
     static CLOSES: AtomicUsize = AtomicUsize::new(0);
@@ -207,10 +405,40 @@ pub(crate) mod tests {
 
     /// A device that counts the closes it runs and never fails one, takes at
     /// most [`WRITE_MAX`] bytes of a write, and refuses one that starts with
-    /// `!`.
+    /// `!`.  Its directories open for reading, except at the qid path
+    /// [`SEALED`], and hold two files named by [`child_names`].
     pub struct Counting;
 
+    /// The qid path of the directory the counting device does not open.
+    pub(crate) const SEALED: u64 = 999;
+
+    static OPENS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The number of opens the counting device has run so far.
+    pub(crate) fn opens() -> usize {
+        OPENS.load(Ordering::Relaxed)
+    }
+
+    /// The names of the files in the counting device's directory `path`.
+    pub(crate) fn child_names(path: u64) -> [String; 2] {
+        [format!("a{path}"), format!("b{path}")]
+    }
+
     impl Dev for Counting {
+        fn open(&self, chan: &Chan, mode: u64) -> crate::Result<()> {
+            if !chan.qid().is_dir() || chan.qid().path == SEALED {
+                return Err(dev::ERR_UNSUPPORTED);
+            }
+            OPENS.fetch_add(1, Ordering::Relaxed);
+            dev::open_directory(mode)
+        }
+
+        fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+            let names = child_names(chan.qid().path);
+            let children = names.each_ref().map(|name| (Qid { ty: 0, ..chan.qid() }, &name[..]));
+            dev::read_records(dev::COUNTING, offset, buf, &children)
+        }
+
         fn close(&self, _chan: &Chan) -> crate::Result<()> {
             CLOSES.fetch_add(1, Ordering::Relaxed);
             if !crate::arch::islo() {
@@ -267,5 +495,100 @@ pub(crate) mod tests {
         assert_eq!(chan.seek(|at| Ok(at + 6)), Ok(20));
         assert!(chan.seek(|_| Err(dev::ERR_BADARG)).is_err());
         assert_eq!(chan.offset(), 20);
+    }
+
+    /// A plain Chan pays one pointer for unions, whose state is in a box of
+    /// its own: far less than the arrays of the members would take.
+    #[test]
+    fn a_plain_chan_pays_a_pointer_for_unions() {
+        use super::{IrqLock, NAME_LEN, QLock, State, Union};
+        use core::mem::size_of;
+
+        assert_eq!(size_of::<Option<Box<Union>>>(), size_of::<usize>());
+        let plain = 2 * size_of::<usize>() + size_of::<Qid>() + NAME_LEN;
+        let locks = size_of::<IrqLock<State>>() + size_of::<QLock<()>>();
+        assert_eq!(size_of::<Chan>(), plain + locks + size_of::<usize>());
+    }
+
+    /// Two processes that read one union at once get each record once, in
+    /// order between them, wherever the second cuts into the first: it reads
+    /// in full, or waits for its turn and reads after.  It is unwound when it
+    /// has read or where it switched out, and in that case its next read takes
+    /// up the place it kept in the queue.
+    #[test]
+    fn two_readers_of_a_union_share_its_records() {
+        use crate::proc::{State, kproc, reset_for_test, with_table};
+        use core::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        use std::{rc::Rc, vec::Vec};
+
+        struct SwitchedOut;
+
+        let run = |pid| {
+            with_table(|table| {
+                let idx = table.slot_of(pid).expect("the process has a slot");
+                table.procs[idx].state = State::Running;
+            });
+            crate::mach::mach().current.store(pid, Ordering::Relaxed);
+        };
+        let read = |chan: &Chan| {
+            let mut buf = [0u8; 70];
+            let n = chan.read_next(&mut buf).expect("the union reads");
+            (n > 0).then(|| String::from(ninep::Stat::decode(&buf[..n]).expect("a record").name))
+        };
+
+        let _lock = crate::proc::lock_for_test();
+        let (mut waited, mut read_at_once) = (false, false);
+        for after in 0.. {
+            reset_for_test();
+            let (a, b) = (kproc("a", |_| {}, 0), kproc("b", |_| {}, 0));
+            run(a);
+            let member = |path| {
+                let qid = Qid { path, version: 0, ty: super::QTDIR };
+                Some(Chan::new(dev::COUNTING, qid, b"member", 0))
+            };
+            let mut members = [const { None }; crate::namespace::NUNION];
+            (members[0], members[1]) = (member(1), member(2));
+            let union = Chan::of_union(members, b"/bin");
+
+            let second = Rc::new(RefCell::new(None));
+            let (sink, shared) = (Rc::clone(&second), Arc::clone(&union));
+            let other = move || {
+                run(b);
+                let switched_out = || resume_unwind(Box::new(SwitchedOut));
+                let unwound = catch_unwind(AssertUnwindSafe(|| {
+                    crate::arch::preempt_after(usize::MAX, switched_out, || {
+                        *sink.borrow_mut() = read(&shared);
+                    })
+                }));
+                let payload = unwound.err().expect("the second reader is unwound");
+                assert!(payload.is::<SwitchedOut>(), "the second reader panicked");
+                crate::arch::splx(crate::arch::IntrStatus::Enabled);
+                crate::mach::mach().current.store(a, Ordering::Relaxed);
+            };
+            let (first, cut) = crate::arch::preempt_after(after, other, || read(&union));
+            let mut names = Vec::from([first.expect("the first reader's record")]);
+            match second.take() {
+                Some(name) => {
+                    read_at_once |= cut;
+                    names.push(name);
+                }
+                None => {
+                    waited = true;
+                    run(b);
+                    names.extend(read(&union));
+                }
+            }
+            names.sort();
+            assert_eq!(names, ["a1", "b1"]);
+            run(a);
+            assert_eq!([read(&union), read(&union)], [Some("a2".into()), Some("b2".into())]);
+            assert_eq!(read(&union), None);
+            if !cut {
+                break;
+            }
+        }
+        assert!(waited && read_at_once, "the second reader did not cut in everywhere");
+        reset_for_test();
     }
 }

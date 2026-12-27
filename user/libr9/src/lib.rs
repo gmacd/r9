@@ -1,8 +1,8 @@
 //! The user program runtime: the entry point, the system call stubs, the
-//! printing on descriptor 1, and the panic handler.  A program links this
-//! library and defines `main`; the kernel enters the program at [`_start`]
-//! with its stack ready and the arguments it was entered with in x0 and
-//! x1, which [`_start`] keeps for [`args`].
+//! printing on descriptors 1 and 2, the command-line flags, and the panic
+//! handler.  A program links this library and defines `main`; the kernel
+//! enters the program at [`_start`] with its stack ready and the arguments
+//! it was entered with in x0 and x1, which [`_start`] keeps for [`args`].
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -10,14 +10,16 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+mod flags;
 mod syscall;
 
+pub use flags::{Flags, flags};
 pub use ninep::{DMDIR, Stat};
 pub use syscall::{
     Forked, MAFTER, MBEFORE, MCREATE, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
     RFCFDG, RFCNAMEG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, await_child,
     bind, brk, chdir, close, dup, errstr, exec, exits, fd2path, fstat, nsec, open, pipe, pread,
-    pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat, write, write_all,
+    pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat, unmount, write, write_all,
 };
 
 unsafe extern "C" {
@@ -81,28 +83,41 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     exits("panic")
 }
 
+/// The most bytes of an error string [`fail`] reports: what `exits` carries.
+const FAIL_LEN: usize = 64;
+
+/// End the program `name` because a system call failed: print its error
+/// string to descriptor 2 as `<name>: <error>` and exit with it.
+pub fn fail(name: &str) -> ! {
+    let mut buf = [0u8; FAIL_LEN];
+    let err = errstr(&mut buf).unwrap_or("unknown error");
+    eprintln!("{name}: {err}");
+    exits(err)
+}
+
 /// The most bytes the print buffer holds at once.
 const PRINT_BUF_LEN: usize = 256;
 
 /// The writer [`print`] fills and [`print!`] and [`println!`] write
 /// through: it collects the formatted bytes into a fixed buffer, with no
-/// heap, and writes them to descriptor 1 — the console — when the buffer
-/// fills, when a newline ends a line, and when [`print`] returns.
+/// heap, and writes them to the descriptor `fd` when the buffer fills, when
+/// a newline ends a line, and when [`print`] returns.
 struct PrintBuf {
+    fd: u64,
     bytes: [u8; PRINT_BUF_LEN],
     len: usize,
 }
 
 impl PrintBuf {
-    /// A fresh empty buffer.
-    fn new() -> PrintBuf {
-        PrintBuf { bytes: [0; PRINT_BUF_LEN], len: 0 }
+    /// A fresh empty buffer for the descriptor `fd`.
+    fn new(fd: u64) -> PrintBuf {
+        PrintBuf { fd, bytes: [0; PRINT_BUF_LEN], len: 0 }
     }
 
-    /// Write the collected bytes to descriptor 1 and empty the buffer.
+    /// Write the collected bytes to the descriptor and empty the buffer.
     fn flush(&mut self) {
         if self.len > 0 {
-            let _ = write_all(1, &self.bytes[..self.len]);
+            let _ = write_all(self.fd, &self.bytes[..self.len]);
             self.len = 0;
         }
     }
@@ -124,12 +139,12 @@ impl core::fmt::Write for PrintBuf {
     }
 }
 
-/// Print `args` to descriptor 1, the console: the bytes go out as they
+/// Print `args` to the descriptor `fd`: the bytes go out as they
 /// are formatted, a line ending at each newline, and the buffer's end
 /// flushing what is left.  A write that fails is dropped: there is
 /// nowhere else for the error to go.
-pub fn print(args: core::fmt::Arguments) {
-    let mut buf = PrintBuf::new();
+pub fn print(fd: u64, args: core::fmt::Arguments) {
+    let mut buf = PrintBuf::new(fd);
     let _ = buf.write_fmt(args);
     buf.flush();
 }
@@ -138,7 +153,7 @@ pub fn print(args: core::fmt::Arguments) {
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {
-        $crate::print(format_args!($($arg)*))
+        $crate::print(1, format_args!($($arg)*))
     };
 }
 
@@ -147,9 +162,20 @@ macro_rules! print {
 #[macro_export]
 macro_rules! println {
     () => {
-        $crate::print(format_args!("\n"))
+        $crate::print(1, format_args!("\n"))
     };
     ($($arg:tt)*) => {
-        $crate::print(format_args!("{}\n", format_args!($($arg)*)))
+        $crate::print(1, format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+/// Print `args` and a newline to descriptor 2, where errors go.
+#[macro_export]
+macro_rules! eprintln {
+    () => {
+        $crate::print(2, format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::print(2, format_args!("{}\n", format_args!($($arg)*)))
     };
 }

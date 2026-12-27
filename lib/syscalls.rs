@@ -38,22 +38,22 @@ pub const OPEN: u64 = 6;
 /// open file.
 pub const CLOSE: u64 = 7;
 
-/// The number of the `pread` call: it reads at most the number of bytes
-/// in its second argument from the file the descriptor in its first
-/// argument names into the buffer at its third argument, at the offset
-/// in its fourth argument — -1 meaning the Chan's own offset, which the
-/// call advances, and any other offset leaving it alone — and returns
-/// the number of bytes read, or -1.  A request longer than the kernel's
-/// buffer is a short read of at most that many bytes.
+/// The number of the `pread` call: it reads from the file the descriptor in
+/// its first argument names into the buffer at its second argument, at most
+/// the number of bytes in its third argument, at the offset in its fourth
+/// argument — -1 meaning the Chan's own offset, which the call advances, and
+/// any other offset leaving it alone — and returns the number of bytes read,
+/// or -1.  A request longer than the kernel's buffer is a short read of at
+/// most that many bytes.
 pub const PREAD: u64 = 8;
 
-/// The number of the `pwrite` call: it writes at most the number of
-/// bytes in its second argument from the buffer at its third argument to
-/// the file the descriptor in its first argument names, at the offset in
-/// its fourth argument — -1 meaning the Chan's own offset, which the
-/// call advances, and any other offset leaving it alone — and returns
-/// the number of bytes written, or -1.  A request longer than the
-/// kernel's buffer is a short write of at most that many bytes.
+/// The number of the `pwrite` call: it writes to the file the descriptor in
+/// its first argument names from the buffer at its second argument, at most
+/// the number of bytes in its third argument, at the offset in its fourth
+/// argument — -1 meaning the Chan's own offset, which the call advances, and
+/// any other offset leaving it alone — and returns the number of bytes
+/// written, or -1.  A request longer than the kernel's buffer is a short
+/// write of at most that many bytes.
 pub const PWRITE: u64 = 9;
 
 /// The number of the `seek` call: it moves the offset of the file the
@@ -126,6 +126,7 @@ pub const PIPE: u64 = 18;
 /// [`MCREATE`] is stored with the member and has no effect yet; any other
 /// flag bit fails the call, and so do [`MBEFORE`] and [`MAFTER`] together.  A file binds only onto a file and a directory
 /// only onto a directory, and [`MBEFORE`] and [`MAFTER`] need directories.
+/// When `new` is a union, all of its members are bound, in order.
 /// The number is Plan 9's.
 pub const BIND: u64 = 19;
 
@@ -149,6 +150,16 @@ pub const MAFTER: u64 = 2;
 /// The `bind` flag stored with the member it comes with: it has no effect
 /// yet.  The number is Plan 9's.
 pub const MCREATE: u64 = 4;
+
+/// The number of the `unmount` call: its arguments are two paths, `new` and
+/// `old`, each a pointer and a byte length.  With a null pointer for `new` it
+/// removes everything mounted on `old`; otherwise it removes one member of the
+/// union there, the first that is the file `new` names, and an empty `new` is
+/// a bad path.  A `new` that is itself a union names its first member, so
+/// undoing the bind of a union takes a call for each member.  A union left
+/// with nothing but `old` itself is removed whole.  It returns 0, or -1 when
+/// `old` has nothing mounted on it or `new` is not there.
+pub const UNMOUNT: u64 = 20;
 
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.
@@ -198,12 +209,11 @@ pub const OEXEC: u64 = 3;
 /// The `open` mode that truncates the file to zero length.
 pub const OTRUNC: u64 = 16;
 
-/// The `open` mode that creates the file if it is missing, and truncates
-/// it if it is there.
+/// The `open` flag that closes the descriptor when the process calls `exec`.
 pub const OCEXEC: u64 = 32;
 
-/// The `open` mode that closes the file descriptor when the last
-/// descriptor for the file is closed.
+/// The `open` flag that removes the file when its last descriptor closes.  No
+/// device serves it yet.
 pub const ORCLOSE: u64 = 64;
 
 /// The `seek` position that measures from the start of the file.

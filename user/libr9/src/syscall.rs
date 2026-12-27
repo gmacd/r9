@@ -580,6 +580,33 @@ pub fn bind(new: &str, old: &str, flag: u64) -> bool {
     result != u64::MAX
 }
 
+/// Remove from what is mounted on `old` the one member `new` names, or all of
+/// it when `new` is `None`, returning whether the kernel accepted: the string
+/// [`errstr`] carries says why an unmount is refused.  An empty `new` is a bad
+/// path, and one that is a union names its first member.
+pub fn unmount(new: Option<&str>, old: &str) -> bool {
+    let (new, newlen) = new.map_or((core::ptr::null(), 0), |new| (new.as_ptr(), new.len()));
+    // SAFETY: the call is the kernel's convention: the `unmount` number in
+    // x8, the new path's address in x0 and its length in x1, the old path's
+    // address in x2 and its length in x3, and an `svc #0`; a null new path
+    // is none, which the kernel does not read.  The result comes
+    // back in x0, the same register the new path's address went in, so it is
+    // read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") UNMOUNT => _,
+            inlateout("x0") new as u64 => result,
+            in("x1") newlen,
+            in("x2") old.as_ptr(),
+            in("x3") old.len(),
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
 /// Visit the stat records of the directory the descriptor `fd` names,
 /// one [`ninep::Stat`] at a time, decoded from the records the kernel
 /// reads through `buf`, and return the number visited, or `None` when
