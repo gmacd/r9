@@ -381,7 +381,7 @@ pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
 /// length a device's files carry in it.
 pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> ninep::Stat<'a> {
     ninep::Stat {
-        ty: qid.ty,
+        ty: qid.ty as u16,
         dev: dev as u32,
         qid,
         mode: if qid.is_dir() { ninep::DMDIR } else { 0 },
@@ -397,8 +397,9 @@ pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> 
 
 /// The most bytes a stat record holds: the header's bytes plus four
 /// strings of [`NAME_LEN`](crate::chan::NAME_LEN) bytes each with their
-/// terminators — the bound the directory read's scratch buffer holds.
-pub(crate) const RECORD_MAX: usize = ninep::HEADER_LEN + 4 * (crate::chan::NAME_LEN + 1);
+/// lengths — the bound the directory read's scratch buffer holds.
+pub(crate) const RECORD_MAX: usize =
+    ninep::HEADER_LEN + 4 * (ninep::STR_HEADER_LEN + crate::chan::NAME_LEN);
 
 /// Write the stat records of the directory's children into `buf`,
 /// returning the bytes written: whole records, as many as fit, the

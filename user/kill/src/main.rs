@@ -188,17 +188,17 @@ fn listing(pids: &mut [u64; 64]) -> usize {
     let mut count = 0;
     let mut pos = 0;
     while pos < bytes && count < pids.len() {
-        let Ok(stat) = libr9::Stat::decode(&buf[pos..bytes]) else {
+        let records = &buf[pos..bytes];
+        let (Ok(stat), Ok(len)) = (libr9::Stat::decode(records), libr9::record_len(records)) else {
             libr9::exits("kill: bad record in /proc")
         };
-        let size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
         if stat.qid.is_dir()
             && let Ok(pid) = stat.name.parse()
         {
             pids[count] = pid;
             count += 1;
         }
-        pos += size;
+        pos += len;
     }
     count
 }

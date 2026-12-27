@@ -87,10 +87,10 @@ const EXEC_FAIL_ARGS: usize = 63;
 /// all exec, in milliseconds: time enough to fork them all.
 const EXEC_START_MS: i64 = 60;
 
-/// The most bytes a stat record holds: the header's 41 bytes plus four
-/// names of 256 bytes each with their terminators, the bound the kernel's
+/// The most bytes a stat record holds: the header's bytes plus four
+/// names of 256 bytes each with their lengths, the bound the kernel's
 /// record cap holds.
-const STAT_BUF_LEN: usize = 41 + 4 * (256 + 1);
+const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256);
 
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;

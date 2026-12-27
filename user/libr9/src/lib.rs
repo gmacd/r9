@@ -16,7 +16,7 @@ mod syscall;
 
 pub use env::{getenv, putenv};
 pub use flags::{Flags, flags};
-pub use ninep::{DMDIR, Stat};
+pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD,
     OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC, SEEK_CUR,

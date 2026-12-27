@@ -672,17 +672,10 @@ pub fn read_dir(
         }
         let mut pos = 0;
         while pos < n {
-            if n - pos < 2 {
-                return None;
-            }
-            let size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-            let stop = pos.checked_add(size)?;
-            if stop > n {
-                return None;
-            }
-            visit(ninep::Stat::decode(&buf[pos..stop]).ok()?);
+            let records = &buf[pos..n];
+            visit(ninep::Stat::decode(records).ok()?);
             count += 1;
-            pos = stop;
+            pos += ninep::record_len(records).ok()?;
         }
     }
 }

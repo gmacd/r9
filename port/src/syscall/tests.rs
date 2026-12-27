@@ -266,7 +266,7 @@ fn names_in(mut bytes: &[u8]) -> alloc::vec::Vec<String> {
     let mut names = alloc::vec::Vec::new();
     while !bytes.is_empty() {
         names.push(ninep::Stat::decode(bytes).expect("a whole record").name.into());
-        bytes = &bytes[u16::from_le_bytes([bytes[0], bytes[1]]) as usize..];
+        bytes = &bytes[ninep::record_len(bytes).expect("a size")..];
     }
     names
 }

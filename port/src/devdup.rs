@@ -235,7 +235,7 @@ mod tests {
             let stat = ninep::Stat::decode(rest).expect("a record");
             assert_eq!(stat.qid, walk(stat.name).expect("it is there").qid());
             names.push(stat.name.into());
-            rest = &rest[u16::from_le_bytes([rest[0], rest[1]]) as usize..];
+            rest = &rest[ninep::record_len(rest).expect("a size")..];
         }
         names
     }

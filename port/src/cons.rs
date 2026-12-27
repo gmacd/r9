@@ -432,14 +432,14 @@ mod tests {
 
         let mut buf = [0u8; 512];
         let n = Console.read(&dev, 0, &mut buf).expect("the directory reads");
-        let first = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+        let first = ninep::record_len(&buf).expect("a size");
         assert_eq!(ninep::Stat::decode(&buf[..first]).expect("the first record").name, "cons");
-        let second = first + u16::from_le_bytes([buf[first], buf[first + 1]]) as usize;
+        let second = first + ninep::record_len(&buf[first..]).expect("a size");
         assert_eq!(
             ninep::Stat::decode(&buf[first..second]).expect("the second record").name,
             "null"
         );
-        let third = second + u16::from_le_bytes([buf[second], buf[second + 1]]) as usize;
+        let third = second + ninep::record_len(&buf[second..]).expect("a size");
         assert_eq!(
             ninep::Stat::decode(&buf[second..third]).expect("the third record").name,
             "zero"

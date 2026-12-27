@@ -330,7 +330,7 @@ mod tests {
             assert_eq!(ninep::Stat::decode(&own[..n]).expect("a record").name, stat.name);
             assert_eq!(chan.qid(), stat.qid);
             names.push(stat.name.into());
-            rest = &rest[u16::from_le_bytes([rest[0], rest[1]]) as usize..];
+            rest = &rest[ninep::record_len(rest).expect("a size")..];
         }
         names
     }

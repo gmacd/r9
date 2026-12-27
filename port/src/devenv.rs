@@ -360,7 +360,7 @@ mod tests {
         while !rest.is_empty() {
             let stat = ninep::Stat::decode(rest).expect("a record");
             names.push((stat.name.into(), stat.length));
-            rest = &rest[u16::from_le_bytes([rest[0], rest[1]]) as usize..];
+            rest = &rest[ninep::record_len(rest).expect("a size")..];
         }
         names
     }

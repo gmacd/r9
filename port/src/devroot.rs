@@ -290,9 +290,9 @@ mod tests {
     }
 
     /// The size a stat record of `name` encodes to: the header, the name
-    /// and the three owner strings, each with its terminator.
+    /// and the three owner strings, each with its length.
     fn record_len(name: &str) -> usize {
-        ninep::HEADER_LEN + name.len() + 1 + 3 * (dev::OWNER.len() + 1)
+        ninep::HEADER_LEN + 2 + name.len() + 3 * (2 + dev::OWNER.len())
     }
 
     /// The names a read of the directory at `path` lists.
