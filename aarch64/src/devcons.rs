@@ -4,6 +4,7 @@ use crate::console::{self, Kind};
 use crate::pcie;
 use crate::pre_mmu::{early_uart, early_uart_chosen, early_uart_va, putb};
 use crate::rp1;
+use crate::timer;
 use crate::uartmini::MiniUart;
 use crate::uartpl011::Pl011;
 use port::Result;
@@ -148,35 +149,44 @@ impl Uart for ConsoleUart {
     }
 }
 
-/// Check that the UART at `node` can be used.  One behind PCI faults the CPU
-/// unless RP1 is up.
-fn check_reachable(dt: &DeviceTree, node: &Node, rp1_is_up: bool) -> Result<()> {
-    if rp1_is_up || !console::is_behind_pci(dt, node) {
-        Ok(())
+/// What the UART at `node` is behind: `rp1`, or `None` if it isn't behind PCI.
+/// One that is faults the CPU unless RP1 is up, so then it is an error.
+fn behind<T>(dt: &DeviceTree, node: &Node, rp1: Option<T>) -> Result<Option<T>> {
+    if console::is_behind_pci(dt, node) {
+        rp1.map(Some).ok_or("it is behind pcie, which isn't up")
     } else {
-        Err("it is behind pcie, which isn't up")
+        Ok(None)
     }
 }
 
-/// Build the console UART that [`console::choose`] picked.
-fn build(dt: &DeviceTree, kind: Kind, node: Node, rp1_is_up: bool) -> Result<ConsoleUart> {
-    check_reachable(dt, &node, rp1_is_up)?;
-    match kind {
-        Kind::MiniUart => MiniUart::new(dt, node).map(|uart| ConsoleUart::Mini(uart, node)),
-        Kind::Pl011 => Pl011::new(dt, node).map(|uart| ConsoleUart::Pl011(uart, node)),
+/// Build the console UART that [`console::choose`] picked.  Nothing has set up
+/// one in RP1 since the link's reset, so its clock comes first, before any
+/// access to it.
+fn build(dt: &DeviceTree, kind: Kind, node: Node, rp1: Option<&pcie::Rp1>) -> Result<ConsoleUart> {
+    let rp1 = behind(dt, &node, rp1)?;
+    match (kind, rp1) {
+        (Kind::MiniUart, None) => MiniUart::new(dt, node).map(|uart| ConsoleUart::Mini(uart, node)),
+        (Kind::MiniUart, Some(_)) => Err("rp1 has no mini uart"),
+        (Kind::Pl011, None) => Pl011::new(dt, node).map(|uart| ConsoleUart::Pl011(uart, node)),
+        (Kind::Pl011, Some(rp1)) => {
+            let clock_hz = rp1::set_up_uart0(dt, node, rp1)?;
+            let uart = Pl011::new(dt, node)?;
+            uart.set_baud_rate(clock_hz, &timer::wait_for)?;
+            Ok(ConsoleUart::Pl011(uart, node))
+        }
     }
 }
 
-/// Set up the console, on a UART behind PCI only if `rp1_is_up`.  The watchdog
-/// may be fed from here on, unless the device tree names a console and it can't
-/// be used.
-pub fn init(dt: &DeviceTree, rp1_is_up: bool) {
+/// Set up the console, on a UART behind PCI only if there is an `rp1`.  The
+/// watchdog may be fed from here on, unless the device tree names a console and
+/// it can't be used.
+pub fn init(dt: &DeviceTree, rp1: Option<&pcie::Rp1>) {
     let Some((kind, node)) = console::choose(dt) else {
         println!("can't find a console uart");
         crate::watchdog::allow_feeding();
         return;
     };
-    let uart = match build(dt, kind, node, rp1_is_up) {
+    let uart = match build(dt, kind, node, rp1) {
         Ok(uart) => uart,
         Err(msg) => {
             println!("can't initialise uart: {msg:?}");
@@ -279,8 +289,9 @@ mod tests {
         let dt = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
         let header = dt.alias_node("uart0").unwrap();
         let debug = dt.alias_node("serial10").unwrap();
-        assert!(check_reachable(&dt, &header, false).is_err());
-        assert_eq!(check_reachable(&dt, &header, true), Ok(()));
-        assert_eq!(check_reachable(&dt, &debug, false), Ok(()));
+        assert!(behind(&dt, &header, None::<()>).is_err());
+        assert_eq!(behind(&dt, &header, Some(())), Ok(Some(())));
+        assert_eq!(behind(&dt, &debug, None::<()>), Ok(None));
+        assert_eq!(behind(&dt, &debug, Some(())), Ok(None));
     }
 }

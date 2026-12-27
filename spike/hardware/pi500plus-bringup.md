@@ -53,7 +53,7 @@ No Pi 500+ was tested for this document.
 | `uart_2ndstage=1` | verbose firmware log on the UART | [boot-doc] |
 | `enable_uart` | defaults to 0 on 2712; `1` moves the *OS* console to GPIO 14/15 if no debug cable is detected. Leave unset | [notes] [uart-doc] |
 | `enable_rp1_uart=1` | sets up RP1 UART0 on GPIO 14/15 and redirects firmware output there. Leave unset when using the debug connector | [boot-doc] [notes] |
-| `pciex4_reset=0` | **important**: keeps the RP1 PCIe link configured for the kernel | [boot-doc] |
+| `pciex4_reset=0` | keeps the RP1 PCIe link configured for the kernel. Not needed since M11-T6, where r9 brings the link up | [boot-doc] |
 | `framebuffer_depth=32` | see section 6 | [fw1904] |
 
 Suggested file:
@@ -63,7 +63,6 @@ kernel_address=0x80000
 device_tree=bcm2712-rpi-500.dtb
 os_check=0
 uart_2ndstage=1
-pciex4_reset=0
 framebuffer_depth=32
 ```
 

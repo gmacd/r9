@@ -312,7 +312,14 @@ After T5, on the same day:
   message. Without IACK only one arrives.
 - RP1's raw status doesn't show TEST: it read 0x40 with source 25 raised by it.
 
+After T6, on the same day, without either firmware setting:
+
+- The order in section 1 brings the link up at speed 2 and width 4, and RP1
+  answers after it, with the same BAR sizes and MSI-X table. It needs nothing
+  loaded again.
+- The clock, pads and pins in section 4 are all UART0 needs. Its second clock in
+  the tree, `apb_pclk`, and RP1's own reset registers were left alone.
+- The bridge's reset status, at offset 8 of its bank, follows the line.
+
 Not known: whether the 0x4000 registers can be read while the bridge is held in
-reset, whether RP1's UART answers with its clock off, and what the root port
-needs in its memory range and command registers after a reset. T6 has to find
-out.
+reset, and whether RP1's UART answers with its clock off. r9 does neither.

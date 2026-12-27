@@ -47,6 +47,10 @@ const MAX_CAPABILITIES: usize = (0x100 - FIRST_CAPABILITY) / 4;
 /// What a read gives when no function answers it.
 const NO_VENDOR: u16 = 0xffff;
 
+/// The vendor a read of the ID gives while the function asks for a retry, which
+/// it may do for a time after its reset.
+const RETRY_VENDOR: u16 = 0x0001;
+
 /// The number of BARs in the config space of a function that is not a bridge.
 pub const NUM_BARS: usize = 6;
 
@@ -133,6 +137,11 @@ pub trait ConfigSpace {
         let id = self.read32(ID)?;
         let (vendor, device) = (id as u16, (id >> 16) as u16);
         if vendor == NO_VENDOR { Err("no pci function answers") } else { Ok(Id { vendor, device }) }
+    }
+
+    /// Whether a function answers, which one that was reset may not do yet.
+    fn answers(&mut self) -> Result<bool> {
+        Ok(!matches!(self.read32(ID)? as u16, NO_VENDOR | RETRY_VENDOR))
     }
 
     /// Turn the command bits `off` off and the bits `on` on.  The status

@@ -1,7 +1,8 @@
 //! Driver for the Arm PrimeCell PL011 UART (Arm DDI 0183).
 //!
-//! The baud rate is left to firmware or the machine: QEMU's `virt` machine
-//! and the Raspberry Pi's firmware set it before this driver runs.
+//! The baud rate is left to firmware or the machine, which set it before this
+//! driver runs, but for a UART that nothing has set up: see
+//! [`Pl011::set_baud_rate`].
 
 use port::Result;
 use port::devcons::Uart;
@@ -9,6 +10,7 @@ use port::fdt::{DeviceTree, Node};
 
 use crate::deviceutil::{Registers, map_device_register};
 use crate::io::Mmio;
+use crate::timer::Wait;
 use crate::vm;
 
 /// UART Data Register, offset 0x000: reading takes a byte from the receive
@@ -27,7 +29,16 @@ const UARTFR_RXFE: u32 = 1 << 4;
 /// UARTFR bit 5, TXFF: the transmit FIFO is full.
 const UARTFR_TXFF: u32 = 1 << 5;
 
-/// UART Line Control Register, offset 0x02C.
+/// UART Integer Baud Rate Register, offset 0x024: bits 15:0 are the whole part
+/// of the divisor.
+const UARTIBRD: usize = 0x024;
+
+/// UART Fractional Baud Rate Register, offset 0x028: bits 5:0 are the 64ths of
+/// the divisor.
+const UARTFBRD: usize = 0x028;
+
+/// UART Line Control Register, offset 0x02C.  A write to it is what makes new
+/// baud rate divisors take effect.
 const UARTLCR_H: usize = 0x02C;
 
 /// UARTLCR_H bit 4, FEN: enable the transmit and receive FIFOs.
@@ -77,6 +88,24 @@ const UARTICR_RTIC: u32 = 1 << 6;
 /// Every interrupt UARTICR can clear.
 const UARTICR_ALL: u32 = 0x7ff;
 
+/// The console's baud rate.
+const BAUD: u64 = 115_200;
+
+/// How long a running UART gets to send what it holds, which takes 3 ms.
+const SEND_LIMIT_NS: u64 = 10_000_000;
+
+/// The baud rate divisor, in whole and 64ths, of a UART whose clock runs at
+/// `clock_hz`: the clock over 16 times the baud rate, to the nearest 64th.
+fn baud_divisors(clock_hz: u32) -> Result<(u32, u32)> {
+    let in_64ths = (u64::from(clock_hz) * 4 + BAUD / 2) / BAUD;
+    let (whole, fraction) = ((in_64ths / 64) as u32, (in_64ths % 64) as u32);
+    if (1..=0xfffe).contains(&whole) {
+        Ok((whole, fraction))
+    } else {
+        Err("the uart's clock doesn't suit the baud rate")
+    }
+}
+
 /// The console's PL011, mapped as device memory.
 pub struct Pl011<R = Mmio> {
     uart: R,
@@ -90,6 +119,13 @@ impl Pl011 {
         Ok(Pl011 { uart })
     }
 
+    /// Pass every byte the receive FIFO holds to the console's input.
+    pub fn drain_input(&self) {
+        self.drain(port::devcons::input);
+    }
+}
+
+impl<R: Registers> Pl011<R> {
     /// Enable the UART for transmit and receive.  A UART that is already
     /// running keeps the line settings and FIFOs firmware gave it, because
     /// they can't be changed while the early console's last bytes are still
@@ -103,8 +139,25 @@ impl Pl011 {
             self.uart.write32(UARTLCR_H, UARTLCR_H_FEN | UARTLCR_H_WLEN_8);
         }
         self.uart.write32(UARTCR, control | UARTCR_UARTEN | UARTCR_TXE | UARTCR_RXE);
-        while self.getb().is_some() {}
+        while self.uart.read32(UARTFR) & UARTFR_RXFE == 0 {
+            self.uart.read32(UARTDR);
+        }
         self.uart.write32(UARTICR, UARTICR_ALL);
+    }
+
+    /// Set the baud rate to 115200, given the rate of the UART's clock, which
+    /// must be on.  A UART that is running is stopped once it has sent what it
+    /// holds, or after a time limit if it can't.  [`Pl011::init`] must follow: it
+    /// writes the line control register, which the divisors wait for, and
+    /// starts the UART.
+    pub fn set_baud_rate(&self, clock_hz: u32, wait: &Wait<'_>) -> Result<()> {
+        let (whole, fraction) = baud_divisors(clock_hz)?;
+        wait(SEND_LIMIT_NS, &mut || self.uart.read32(UARTFR) & UARTFR_BUSY == 0);
+        self.uart.write32(UARTCR, 0);
+        self.uart.write32(UARTLCR_H, 0);
+        self.uart.write32(UARTIBRD, whole);
+        self.uart.write32(UARTFBRD, fraction);
+        Ok(())
     }
 
     /// Wait until every byte written has been sent.
@@ -114,13 +167,6 @@ impl Pl011 {
         }
     }
 
-    /// Pass every byte the receive FIFO holds to the console's input.
-    pub fn drain_input(&self) {
-        self.drain(port::devcons::input);
-    }
-}
-
-impl<R: Registers> Pl011<R> {
     /// Interrupt when the receive FIFO is an eighth full, which leaves the most
     /// room for what arrives before the interrupt is taken, and when bytes have
     /// waited in it for the receive timeout.
@@ -171,6 +217,8 @@ mod tests {
         late: Cell<Option<u8>>,
         raised: Cell<u32>,
         writes: RefCell<Vec<(usize, u32)>>,
+        control: Cell<u32>,
+        busy: Cell<bool>,
     }
 
     impl FakeUart {
@@ -180,6 +228,8 @@ mod tests {
                 late: Cell::new(late),
                 raised: Cell::new(UARTICR_RXIC),
                 writes: RefCell::new(vec![]),
+                control: Cell::new(0),
+                busy: Cell::new(false),
             }
         }
     }
@@ -189,6 +239,7 @@ mod tests {
             let mut fifo = self.fifo.borrow_mut();
             match offset {
                 UARTDR => u32::from(fifo.pop_front().unwrap()),
+                UARTFR if self.busy.get() => UARTFR_BUSY,
                 UARTFR if !fifo.is_empty() => 0,
                 UARTFR => {
                     if let Some(b) = self.late.take() {
@@ -198,14 +249,20 @@ mod tests {
                     UARTFR_RXFE
                 }
                 UARTIFLS => 0b010_010,
+                UARTCR => self.control.get(),
                 _ => panic!("a read of {offset:#x}"),
             }
         }
 
         fn write32(&self, offset: usize, value: u32) {
             self.writes.borrow_mut().push((offset, value));
-            if offset == UARTICR {
-                self.raised.set(self.raised.get() & !value);
+            match offset {
+                UARTICR => self.raised.set(self.raised.get() & !value),
+                UARTCR => self.control.set(value),
+                UARTIBRD | UARTFBRD | UARTLCR_H => {
+                    assert_eq!(self.control.get() & UARTCR_UARTEN, 0, "{offset:#x} while enabled");
+                }
+                _ => {}
             }
         }
 
@@ -224,6 +281,55 @@ mod tests {
         uart.drain(|b| input.borrow_mut().push(b));
         assert_eq!(*input.borrow(), b"ping!");
         assert_eq!(uart.uart.raised.get(), 0);
+    }
+
+    #[test]
+    fn baud_divisors_are_to_the_nearest_64th() {
+        assert_eq!(baud_divisors(50_000_000), Ok((27, 8)));
+        assert_eq!(baud_divisors(48_000_000), Ok((26, 3)));
+        assert_eq!(baud_divisors(115_200 * 16), Ok((1, 0)));
+        assert!(baud_divisors(0).is_err());
+        assert!(baud_divisors(1_000_000).is_err());
+        assert_eq!(baud_divisors(u32::MAX), Ok((2330, 11)));
+    }
+
+    /// The line control register is written last, with the UART stopped.
+    #[test]
+    fn a_new_baud_rate_takes_effect_before_the_uart_starts() {
+        for (control, sends) in [(0, true), (0xc301, true), (0xc301, false)] {
+            let uart = Pl011 { uart: FakeUart::new(b"noise", None) };
+            uart.uart.control.set(control);
+            uart.uart.busy.set(control != 0);
+            let wait = |limit, done: &mut dyn FnMut() -> bool| {
+                assert_eq!(limit, 10_000_000);
+                assert_eq!(done(), control == 0);
+                uart.uart.busy.set(!sends);
+                done()
+            };
+            assert_eq!(uart.set_baud_rate(50_000_000, &wait), Ok(()));
+            uart.uart.busy.set(false);
+            uart.init();
+            let expected = [
+                (0x030, 0),
+                (0x02c, 0),
+                (0x024, 27),
+                (0x028, 8),
+                (0x038, 0),
+                (0x02c, 0x70),
+                (0x030, 0x301),
+                (0x044, 0x7ff),
+            ];
+            assert_eq!(*uart.uart.writes.borrow(), expected);
+            assert!(uart.uart.fifo.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_running_uart_keeps_its_line_settings_without_a_new_baud_rate() {
+        let uart = Pl011 { uart: FakeUart::new(b"", None) };
+        uart.uart.control.set(UARTCR_UARTEN);
+        uart.init();
+        assert_eq!(*uart.uart.writes.borrow(), [(0x038, 0), (0x030, 0x301), (0x044, 0x7ff)]);
     }
 
     #[test]

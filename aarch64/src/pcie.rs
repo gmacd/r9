@@ -1,7 +1,8 @@
 //! The BCM2712's PCIe root complex, and the Pi 5 family's RP1 chip below it.
 //!
-//! The firmware brings the link up.  [`init`] then moves RP1 from where the
-//! firmware put it to where the device tree says it is.
+//! [`init`] resets the root complex, brings the link up, and puts RP1 where the
+//! device tree says it is.  It does so whatever the firmware left: a root complex
+//! still held in reset, or a link that works.
 //!
 //! Broadcom publishes no manual.  The registers are described in
 //! `spike/hardware/bcm2712-pcie.md`.
@@ -18,6 +19,7 @@ use port::println;
 
 use crate::deviceutil::{Registers, complete_accesses, map_device_register};
 use crate::io::Mmio;
+use crate::timer::{self, Wait};
 use crate::vm;
 
 const COMPATIBLE: &str = "brcm,bcm2712-pcie";
@@ -41,17 +43,82 @@ const ROOT_MEMORY_RANGE: usize = 0x20;
 /// 25:20.
 const ROOT_LINK: usize = 0xac + 0x10;
 
+/// The root port's link control 2: the speed to aim for in bits 3:0.  The top
+/// half is status, where a 1 written clears a bit.
+const ROOT_LINK_CONTROL_2: usize = 0xac + 0x30;
+const ROOT_LINK_CONTROL_2_SPEED: u32 = 0xf;
+const ROOT_LINK_CONTROL_2_STATUS: u32 = 0xffff << 16;
+
 /// Bits 3:2 are the byte order of inbound window 2, where 0 is little-endian.
 const INBOUND_BYTE_ORDER: usize = 0x0188;
 const INBOUND_BYTE_ORDER_WINDOW_2: u32 = 0b11 << 2;
 
-/// MISC_CTRL: bit 12 lets the device's accesses in.
+/// The root port's class code, in bits 23:0, and the code of a PCI bridge.
+const CLASS_CODE: usize = 0x043c;
+const CLASS_CODE_MASK: u32 = 0xff_ffff;
+const CLASS_CODE_BRIDGE: u32 = 0x06_0400;
+
+/// What the root port offers for the link: the top speed in bits 3:0, the width
+/// in 8:4, and in bit 10 the power saving state L0s.
+const LINK_CAPABILITY: usize = 0x04dc;
+const LINK_CAPABILITY_SPEED: u32 = 0xf;
+const LINK_CAPABILITY_WIDTH: u32 = 0x1f << 4;
+const LINK_CAPABILITY_L0S: u32 = 1 << 10;
+
+/// Bit 3 is set when the width in LINK_CAPABILITY is changed.
+const LINK_WIDTH: usize = 0x1804;
+const LINK_WIDTH_CHANGED: u32 = 1 << 3;
+
+/// The PHY's registers are behind these two.  The address has the register in
+/// bits 15:0 and the port, which is 0, in 19:16.  Bit 31 of the data starts a
+/// write, and clears when it is done.
+const PHY_ADDRESS: usize = 0x1100;
+const PHY_WRITE: usize = 0x1104;
+const PHY_WRITE_START: u32 = 1 << 31;
+
+/// The PHY's registers and their values for the board's 54 MHz crystal.
+const PHY_CLOCK: [(u32, u32); 8] = [
+    (0x1f, 0x1600),
+    (0x16, 0x50b9),
+    (0x17, 0xbda1),
+    (0x18, 0x0094),
+    (0x19, 0x97b4),
+    (0x1b, 0x5030),
+    (0x1c, 0x5030),
+    (0x1e, 0x0007),
+];
+
+/// The period of the power management clock, in bits 7:0, and its value for
+/// 54 MHz.
+const CLOCK_PERIOD: usize = 0x184c;
+const CLOCK_PERIOD_MASK: u32 = 0xff;
+const CLOCK_PERIOD_54_MHZ: u32 = 0x12;
+
+/// MISC_CTRL: bit 7 has reads completed on 64-byte boundaries, bit 10 in pieces
+/// sized by the maximum payload, bit 12 lets the device's accesses in, and bit
+/// 13 has a failed config read give all ones, not a fault.  Bits 21:20 are the
+/// burst size, where 2 is 512 bytes, and 31:27 the size code of the memory
+/// behind inbound window 2.
 const MISC_CTRL: usize = 0x4008;
-const MISC_CTRL_INBOUND: u32 = 1 << 12;
+const MISC_CTRL_ON: u32 = 1 << 7 | 1 << 10 | 1 << 12 | 1 << 13;
+const MISC_CTRL_BURST: u32 = 0b11 << 20;
+const MISC_CTRL_BURST_512: u32 = 2 << 20;
+const MISC_CTRL_MEMORY_SHIFT: u32 = 27;
+const MISC_CTRL_MEMORY: u32 = 0x1f << MISC_CTRL_MEMORY_SHIFT;
+
+/// PCIE_CTRL: bit 2 is PERST#, which holds the device in reset while it is 0.
+const PCIE_CTRL: usize = 0x4064;
+const PCIE_CTRL_PERST_N: u32 = 1 << 2;
 
 /// PCIE_STATUS: bit 5 is data link active and bit 4 PHY link up.
 const PCIE_STATUS: usize = 0x4068;
 const PCIE_STATUS_UP: u32 = 0b11 << 4;
+
+/// HARD_DEBUG: bit 27 powers the SerDes down.  Bits 1 and 21 choose what CLKREQ#
+/// does, where 0 in both keeps the reference clock on.
+const HARD_DEBUG: usize = 0x4304;
+const HARD_DEBUG_SERDES_OFF: u32 = 1 << 27;
+const HARD_DEBUG_CLKREQ: u32 = 1 << 1 | 1 << 21;
 
 /// The device's config space, once CONFIG_INDEX selects the device.
 const CONFIG_DATA: usize = 0x8000;
@@ -78,6 +145,44 @@ const OUTBOUND_CPU_END: u64 = 1 << 40;
 const PCI_32_END: u64 = 1 << 32;
 
 const RP1: Id = Id { vendor: 0x1de4, device: 0x0001 };
+
+/// The reset controllers, as the device tree names them.
+const RESCAL_COMPATIBLE: &str = "brcm,bcm7216-pcie-sata-rescal";
+const BRIDGE_RESET_COMPATIBLE: &str = "brcm,brcmstb-reset";
+
+/// The rescal reset: bit 0 starts it, and bit 0 of the status says it is done.
+const RESCAL_START: usize = 0x0;
+const RESCAL_STATUS: usize = 0x8;
+const RESCAL_BIT: u32 = 1 << 0;
+
+/// Reset lines are 32 to a bank.  In each bank a 1 written to one register
+/// asserts a line, and to the next releases it, and a 1 in the third says that
+/// it is asserted.  Zeros written change nothing.
+const RESET_BANK_LINES: usize = 32;
+const RESET_BANK_LEN: usize = 0x18;
+const RESET_ASSERT: usize = 0x0;
+const RESET_RELEASE: usize = 0x4;
+const RESET_STATUS: usize = 0x8;
+
+/// How long a reset line gets to read back as it was set.
+const RESET_LIMIT_NS: u64 = 1_000_000;
+const RESCAL_LIMIT_NS: u64 = 1_000_000;
+
+/// How long the bridge is held in reset.
+const BRIDGE_RESET_NS: u64 = 100_000;
+const SERDES_POWER_UP_NS: u64 = 100_000;
+
+/// How long one write to the PHY may take.
+const PHY_WRITE_LIMIT_NS: u64 = 1_000_000;
+const PHY_CLOCK_SETTLE_NS: u64 = 100_000;
+
+/// The device is left alone for this long after its reset, and then the link has
+/// as long again to come up.
+const PERST_SETTLE_NS: u64 = 100_000_000;
+const LINK_LIMIT_NS: u64 = 100_000_000;
+
+/// How long the device may answer config reads with a retry after its reset.
+const ANSWER_LIMIT_NS: u64 = 1_000_000_000;
 
 /// RP1's chip ID, the first register of its peripherals.
 const RP1_CHIP: usize = 0;
@@ -202,13 +307,16 @@ impl Inbound {
         }))
     }
 
+    fn size_code(&self) -> u32 {
+        let log2 = self.size.trailing_zeros();
+        if log2 < 16 { log2 - 12 + 0x1c } else { log2 - 15 }
+    }
+
     /// The registers that describe this window, whose size is one that
     /// [`Inbound::from_range`] accepts.
     fn encode(&self) -> [u32; 4] {
-        let log2 = self.size.trailing_zeros();
-        let size_code = if log2 < 16 { log2 - 12 + 0x1c } else { log2 - 15 };
         [
-            self.pci as u32 | size_code,
+            self.pci as u32 | self.size_code(),
             (self.pci >> 32) as u32,
             self.cpu as u32 | 1,
             (self.cpu >> 32) as u32,
@@ -412,6 +520,164 @@ fn inbound_windows(
     Ok(windows)
 }
 
+/// The link the device tree asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct LinkGoal {
+    /// The speed code, where 2 is 5 GT/s.
+    speed: u32,
+    lanes: u32,
+}
+
+impl LinkGoal {
+    fn new(dt: &DeviceTree, rc: Node) -> Result<Self> {
+        let speed = property_u32(dt, rc, "max-link-speed")
+            .filter(|speed| (1..=LINK_CAPABILITY_SPEED).contains(speed))
+            .ok_or("no valid link speed in the tree")?;
+        let lanes = property_u32(dt, rc, "num-lanes")
+            .filter(|lanes| matches!(lanes, 1 | 2 | 4 | 8 | 16))
+            .ok_or("no valid link width in the tree")?;
+        Ok(Self { speed, lanes })
+    }
+}
+
+/// Where the root complex's resets are.
+#[derive(Debug, PartialEq)]
+struct ResetPlaces {
+    rescal: PhysRange,
+
+    /// The reset controller that has the bridge's line, and the line.
+    bridge: PhysRange,
+    line: usize,
+}
+
+impl ResetPlaces {
+    fn new(dt: &DeviceTree, rc: Node) -> Result<Self> {
+        let (node, _) = find_reset(dt, rc, "rescal")
+            .filter(|(node, line)| dt.node_is_compatible(node, RESCAL_COMPATIBLE) && line.is_none())
+            .ok_or("no rescal reset in the tree")?;
+        let rescal = dt
+            .node_reg(node, 0)
+            .filter(|range| range.size() >= RESCAL_STATUS + 4)
+            .ok_or("the rescal reset has too few registers in the tree")?;
+
+        let (node, line) = find_reset(dt, rc, "bridge")
+            .filter(|(node, _)| dt.node_is_compatible(node, BRIDGE_RESET_COMPATIBLE))
+            .and_then(|(node, line)| Some((node, line? as usize)))
+            .ok_or("no bridge reset in the tree")?;
+        let bank_end = (line / RESET_BANK_LINES + 1) * RESET_BANK_LEN;
+        let bridge = dt
+            .node_reg(node, 0)
+            .filter(|range| range.size() >= bank_end)
+            .ok_or("the bridge's reset line has no registers in the tree")?;
+        Ok(Self { rescal, bridge, line })
+    }
+}
+
+/// The controller of the reset `name` of `node`, and which of its lines it is, or
+/// `None` for a controller that has only the one.
+fn find_reset(dt: &DeviceTree, node: Node, name: &str) -> Option<(Node, Option<u32>)> {
+    let names = dt.property(&node, "reset-names")?;
+    let resets = dt.property(&node, "resets")?;
+    let mut cells = dt.property_value_as_u32_iter(&resets);
+    for reset_name in dt.property_value_bytes(&names)?.split(|b| *b == 0) {
+        let controller = dt.node_by_phandle(cells.next()?)?;
+        let line = match property_u32(dt, controller, "#reset-cells")? {
+            0 => None,
+            1 => Some(cells.next()?),
+            _ => return None,
+        };
+        if reset_name == name.as_bytes() {
+            return Some((controller, line));
+        }
+    }
+    None
+}
+
+fn property_u32(dt: &DeviceTree, node: Node, name: &str) -> Option<u32> {
+    dt.property(&node, name).and_then(|prop| dt.property_value_as_u32(&prop))
+}
+
+/// All that the device tree says, worked out before the first register is
+/// touched.
+struct Plan {
+    layout: Layout,
+    link: LinkGoal,
+    resets: ResetPlaces,
+
+    /// The size code of the memory that the device reaches.
+    memory_size_code: u32,
+}
+
+impl Plan {
+    fn new(dt: &DeviceTree, rc: Node) -> Result<Self> {
+        let layout = Layout::new(dt, rc)?;
+        let memory = layout.inbound[1].ok_or("no inbound range for memory in the tree")?;
+        Ok(Self {
+            layout,
+            link: LinkGoal::new(dt, rc)?,
+            resets: ResetPlaces::new(dt, rc)?,
+            memory_size_code: memory.size_code(),
+        })
+    }
+}
+
+/// Wait for `ns` nanoseconds.  A write that the time counts from must have been
+/// read back.
+fn delay(wait: &Wait<'_>, ns: u64) {
+    wait(ns, &mut || false);
+}
+
+/// The root complex's resets, which are two blocks of registers outside it.
+/// Each operation ends with a completed read of the last register written or its
+/// status, so what follows can touch another block.
+struct Resets<R> {
+    rescal: R,
+    bridge: R,
+    line: usize,
+}
+
+impl<R: Registers> Resets<R> {
+    /// Hold the bridge in reset, or release it.  The status shows that the write
+    /// has arrived.  The registers written aren't read, since what that gives
+    /// isn't known.
+    fn set_bridge(&self, asserted: bool, wait: &Wait<'_>) -> Result<()> {
+        let bank = self.line / RESET_BANK_LINES * RESET_BANK_LEN;
+        let bit = 1 << (self.line % RESET_BANK_LINES);
+        let (reg, failed) = if asserted {
+            (RESET_ASSERT, "the bridge doesn't go into reset")
+        } else {
+            (RESET_RELEASE, "the bridge doesn't come out of reset")
+        };
+        self.bridge.write32(bank + reg, bit);
+        let done = wait(RESET_LIMIT_NS, &mut || {
+            (self.bridge.read32(bank + RESET_STATUS) & bit != 0) == asserted
+        });
+        complete_accesses();
+        if done { Ok(()) } else { Err(failed) }
+    }
+
+    /// Run the rescal reset.  The bridge must be out of reset.
+    fn rescal(&self, wait: &Wait<'_>) -> Result<()> {
+        let idle = self.rescal.read32(RESCAL_START) & !RESCAL_BIT;
+        self.rescal.write32_and_wait(RESCAL_START, idle | RESCAL_BIT);
+        let done =
+            wait(RESCAL_LIMIT_NS, &mut || self.rescal.read32(RESCAL_STATUS) & RESCAL_BIT != 0);
+        self.rescal.write32_and_wait(RESCAL_START, idle);
+        if done { Ok(()) } else { Err("the rescal reset doesn't finish") }
+    }
+
+    /// Take the bridge through a reset, which clears the root complex's registers
+    /// and holds the device in reset.  The bridge is released first, because
+    /// rescal needs that and the firmware may have left it held.
+    fn reset(&self, wait: &Wait<'_>) -> Result<()> {
+        self.set_bridge(false, wait)?;
+        self.rescal(wait)?;
+        self.set_bridge(true, wait)?;
+        delay(wait, BRIDGE_RESET_NS);
+        self.set_bridge(false, wait)
+    }
+}
+
 /// One root complex.  Its config space is that of the one device below it, and
 /// [`Rc::root`] gives the root port's own.
 ///
@@ -527,11 +793,92 @@ impl<R: Registers> Rc<R> {
         self.regs.map(range)
     }
 
+    /// Reset the root complex and the device, and bring the link up.  The root
+    /// complex isn't touched until its bridge is out of reset, because what an
+    /// access does before that isn't known.  Each write that a wait counts from is
+    /// read back before it.
+    fn bring_up(&self, resets: &Resets<R>, plan: &Plan, wait: &Wait<'_>) -> Result<()> {
+        resets.reset(wait)?;
+
+        self.change(HARD_DEBUG, HARD_DEBUG_SERDES_OFF, 0, "the serdes doesn't power up")?;
+        delay(wait, SERDES_POWER_UP_NS);
+
+        let memory = plan.memory_size_code << MISC_CTRL_MEMORY_SHIFT;
+        self.change(
+            MISC_CTRL,
+            MISC_CTRL_BURST | MISC_CTRL_MEMORY,
+            MISC_CTRL_ON | MISC_CTRL_BURST_512 | memory,
+            "misc_ctrl didn't take a write",
+        )?;
+        self.offer_link(&plan.link);
+        self.set_bits(CLASS_CODE, CLASS_CODE_MASK, CLASS_CODE_BRIDGE);
+        self.change(
+            INBOUND_BYTE_ORDER,
+            INBOUND_BYTE_ORDER_WINDOW_2,
+            0,
+            "the byte order didn't take a write",
+        )?;
+
+        for (register, value) in PHY_CLOCK {
+            self.write_phy(register, value, wait)?;
+        }
+        delay(wait, PHY_CLOCK_SETTLE_NS);
+        self.set_bits(CLOCK_PERIOD, CLOCK_PERIOD_MASK, CLOCK_PERIOD_54_MHZ);
+
+        self.change(PCIE_CTRL, 0, PCIE_CTRL_PERST_N, "perst# isn't released")?;
+        delay(wait, PERST_SETTLE_NS);
+        if !wait(LINK_LIMIT_NS, &mut || self.check_link().is_ok()) {
+            return Err("the link doesn't come up");
+        }
+        self.change(HARD_DEBUG, HARD_DEBUG_CLKREQ, 0, "the clkreq# mode didn't take a write")
+    }
+
+    /// Have the root port offer the speed and width of `link`, and no power
+    /// saving.
+    fn offer_link(&self, link: &LinkGoal) {
+        let width = link.lanes << LINK_CAPABILITY_WIDTH.trailing_zeros();
+        let changed = self.regs.read32(LINK_CAPABILITY) & LINK_CAPABILITY_WIDTH != width;
+        self.set_bits(
+            LINK_CAPABILITY,
+            LINK_CAPABILITY_SPEED | LINK_CAPABILITY_WIDTH | LINK_CAPABILITY_L0S,
+            link.speed | width,
+        );
+        if changed {
+            self.set_bits(LINK_WIDTH, 0, LINK_WIDTH_CHANGED);
+        }
+        self.set_bits(
+            ROOT_LINK_CONTROL_2,
+            ROOT_LINK_CONTROL_2_STATUS | ROOT_LINK_CONTROL_2_SPEED,
+            link.speed,
+        );
+    }
+
+    fn write_phy(&self, register: u32, value: u32, wait: &Wait<'_>) -> Result<()> {
+        self.regs.write32_and_wait(PHY_ADDRESS, register);
+        self.regs.write32(PHY_WRITE, PHY_WRITE_START | value);
+        if wait(PHY_WRITE_LIMIT_NS, &mut || self.regs.read32(PHY_WRITE) & PHY_WRITE_START == 0) {
+            Ok(())
+        } else {
+            Err("a write to the phy doesn't finish")
+        }
+    }
+
+    /// Wait until the device answers config reads, which it may put off for a time
+    /// after its reset.
+    fn wait_for_answer(&mut self, wait: &Wait<'_>) -> Result<()> {
+        let mut answers = Ok(false);
+        wait(ANSWER_LIMIT_NS, &mut || {
+            answers = self.answers();
+            answers != Ok(false)
+        });
+        if answers? { Ok(()) } else { Err("the device doesn't answer") }
+    }
+
     /// Move RP1 to where `layout` has it, and check that it answers there.  RP1
     /// answers nowhere from before its BARs change until the windows lead to
     /// its new place.  It is left unable to start accesses of its own.  Returns
     /// where its BARs are.
-    fn place_rp1(&mut self, layout: &Layout) -> Result<[Bar; 3]> {
+    fn place_rp1(&mut self, layout: &Layout, wait: &Wait<'_>) -> Result<[Bar; 3]> {
         self.check_link()?;
         let mut root = self.root();
         let (speed, width) = link_speed_width(root.read32(ROOT_LINK)?);
@@ -539,6 +886,7 @@ impl<R: Registers> Rc<R> {
         let buses = with_device_bus(root.read32(ROOT_BUS_NUMBERS)?);
         root.write32(ROOT_BUS_NUMBERS, buses)?;
 
+        self.wait_for_answer(wait)?;
         let id = self.id()?;
         println!("pcie: device: {:04x}:{:04x}", id.vendor, id.device);
         if id != RP1 {
@@ -566,27 +914,15 @@ impl<R: Registers> Rc<R> {
         if chip == RP1_CHIP_ID { Ok(bars) } else { Err("rp1 has the wrong chip id") }
     }
 
-    /// Let the device's accesses in, with the byte order this CPU uses, and
-    /// print how the firmware left the two registers.
-    fn allow_inbound(&self) -> Result<()> {
-        self.check_link()?;
-        let control = self.regs.read32(MISC_CTRL);
-        let order = self.regs.read32(INBOUND_BYTE_ORDER);
-        println!("pcie: from the firmware: misc_ctrl {control:#010x}, 0x188 {order:#010x}");
-        self.change(MISC_CTRL, 0, MISC_CTRL_INBOUND)?;
-        self.change(INBOUND_BYTE_ORDER, INBOUND_BYTE_ORDER_WINDOW_2, 0)
+    /// Turn the bits `off` of a register off and the bits `on` on, and wait until
+    /// the write has arrived.  Returns what the register then reads.
+    fn set_bits(&self, reg: usize, off: u32, on: u32) -> u32 {
+        self.regs.write32_and_wait(reg, self.regs.read32(reg) & !off | on)
     }
 
-    /// Turn the bits `off` of a register off and the bits `on` on, unless they
-    /// are so already.
-    fn change(&self, reg: usize, off: u32, on: u32) -> Result<()> {
-        let before = self.regs.read32(reg);
-        let wanted = before & !off | on;
-        if before == wanted || self.regs.write32_and_wait(reg, wanted) & (off | on) == on {
-            Ok(())
-        } else {
-            Err("a root complex register didn't take a write")
-        }
+    /// As [`Rc::set_bits`], and give the error `failed` unless the bits read back.
+    fn change(&self, reg: usize, off: u32, on: u32, failed: &'static str) -> Result<()> {
+        if self.set_bits(reg, off, on) & (off | on) == on { Ok(()) } else { Err(failed) }
     }
 }
 
@@ -646,9 +982,24 @@ pub struct Rp1<R = Mmio> {
 }
 
 impl<R: Registers> Rp1<R> {
-    fn new(mut rc: Rc<R>, layout: &Layout) -> Result<Self> {
-        let bars = rc.place_rp1(layout)?;
-        Ok(Self { rc, bars, inbound: layout.inbound })
+    /// Bring up the link to RP1 and place it.  All registers are mapped before
+    /// the first is touched.  `wait` is [`timer::wait_for`].
+    fn new(mut rc: Rc<R>, plan: &Plan, wait: &Wait<'_>) -> Result<Self> {
+        let resets = Resets {
+            rescal: rc.regs.map(plan.resets.rescal)?,
+            bridge: rc.regs.map(plan.resets.bridge)?,
+            line: plan.resets.line,
+        };
+        rc.bring_up(&resets, plan, wait)?;
+        let bars = rc.place_rp1(&plan.layout, wait)?;
+        Ok(Self { rc, bars, inbound: plan.layout.inbound })
+    }
+
+    /// The CPU address of RP1's peripherals.
+    pub fn peripherals_address(&self) -> Option<u64> {
+        let [_, Bar { pci, size }, _] = self.bars;
+        let windows = self.rc.outbound();
+        windows.iter().flatten().find_map(|window| window.translate(pci, u64::from(size)))
     }
 
     /// Map the page of RP1's peripherals at `offset`.
@@ -683,12 +1034,6 @@ impl<R: Registers> Rp1<R> {
         self.inbound.iter().flatten().find_map(|window| window.translate(pci))
     }
 
-    /// Have the root complex let RP1's accesses in.  RP1 makes none until
-    /// [`Rp1::set_bus_master`] lets it.
-    pub fn allow_inbound(&self) -> Result<()> {
-        self.rc.allow_inbound()
-    }
-
     /// Let RP1 start accesses of its own, which its messages are, or stop it.
     pub fn set_bus_master(&mut self, on: bool) -> Result<()> {
         let (off, on) = if on { (0, COMMAND_MASTER) } else { (COMMAND_MASTER, 0) };
@@ -709,16 +1054,17 @@ pub fn find(dt: &DeviceTree) -> Option<Node> {
         .filter(|node| dt.node_is_enabled(node))
 }
 
-/// Put RP1 where the device tree says it is.  Returns it if it answers there;
-/// if not, no address of RP1's may be used.  Does nothing on a machine without
-/// the root complex.
+/// Bring up the link to RP1 and put RP1 where the device tree says it is.
+/// Returns it if it answers there; if not, no address of RP1's may be used.  Does
+/// nothing on a machine without the root complex.
 pub fn init(dt: &DeviceTree) -> Option<Rp1> {
     let node = find(dt)?;
-    let place = |layout: Layout| Rp1::new(Rc::new(dt, node)?, &layout);
-    Layout::new(dt, node)
-        .and_then(place)
-        .inspect_err(|msg| println!("pcie: rp1 can't be used: {msg}"))
-        .ok()
+    let bring_up = || {
+        timer::checked_frequency()?;
+        let plan = Plan::new(dt, node)?;
+        Rp1::new(Rc::new(dt, node)?, &plan, &timer::wait_for)
+    };
+    bring_up().inspect_err(|msg| println!("pcie: rp1 can't be used: {msg}")).ok()
 }
 
 #[cfg(test)]
@@ -735,7 +1081,51 @@ pub mod tests {
     const FIRMWARE_WINDOW: [u32; 5] = [0x1c, 0x3ff0_0000, 0x1c, 0, 0x8000_0000];
     const CLOSED_WINDOW: [u32; 5] = [0, 0x10, 0, 0, 0];
 
+    /// PCIE_STATUS with the link up, and without.
     const LINK_UP: u32 = 0xb0;
+    const LINK_DOWN: u32 = 0x80;
+
+    const RESCAL: u64 = 0x10_0011_9500;
+    const RESCAL_DONE: u64 = RESCAL + 8;
+    const RESCAL_END: u64 = RESCAL + 0x10;
+
+    /// The bank of reset lines that has the bridge's, and its bit there.
+    const BRIDGE: u64 = 0x10_0150_4330;
+    const BRIDGE_RELEASE: u64 = BRIDGE + 4;
+    const BRIDGE_STATUS: u64 = BRIDGE + 8;
+    const BRIDGE_END: u64 = BRIDGE + 0x18;
+    const BRIDGE_BIT: u32 = 1 << 12;
+
+    /// Under this address, which no register has, the waits are recorded among
+    /// the writes, each with its limit in microseconds.
+    pub const WAIT: usize = 0xa17;
+
+    /// A time that never comes.
+    const NEVER: u64 = u64::MAX;
+
+    /// What the model's registers hold after a reset.  Where the sheet doesn't
+    /// say, it is what the driver has to change, with other bits it has to keep.
+    const RESET_REGS: [(usize, u32); 8] = [
+        (0x00dc, 0x0001_0043),
+        (0x0188, 0x0000_000d),
+        (0x043c, 0x0110_0000),
+        (0x04dc, 0x0000_0c13),
+        (0x184c, 0x0000_0164),
+        (MISC_CTRL, 0x0830_0001),
+        (HARD_DEBUG, 0x0820_0006),
+        (PCIE_CTRL, 0x0000_0001),
+    ];
+
+    /// RP1's registers for UART0's clock, pins and pads.  At reset a pad neither
+    /// drives nor reads its pin.
+    const RP1_RESET_REGS: [(u64, u32); 6] = [
+        (0x1_8054, 0x1000_0020),
+        (0x1_8058, 5),
+        (0xd_0074, 0x0000_f09f),
+        (0xd_007c, 0x0000_f09f),
+        (0xf_003c, 0x9a),
+        (0xf_0040, 0x96),
+    ];
     const STATUS_AND_COMMAND: u32 = 0x0010_0006;
 
     /// BAR sizes that fit the tree's range for RP1, which leaves BAR0's open.
@@ -747,11 +1137,15 @@ pub mod tests {
     const RAW_STATUS: u64 = 0x10_8108;
 
     const MIP: u64 = 0x10_0013_0000;
-    const MIP_LEN: u64 = 0xc0;
+    const MIP_END: u64 = MIP + 0xc0;
+
+    fn stock_plan() -> Plan {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        Plan::new(&dt, find(&dt).unwrap()).unwrap()
+    }
 
     fn stock_layout() -> Layout {
-        let dt = DeviceTree::new(PI500_DTB).unwrap();
-        Layout::new(&dt, find(&dt).unwrap()).unwrap()
+        stock_plan().layout
     }
 
     fn mapping(pci: u64, cpu: u64, len: u64) -> RangeMapping {
@@ -768,10 +1162,65 @@ pub mod tests {
         was_active: bool,
     }
 
-    /// The root complex, RP1 and the MIP as the firmware leaves them.  It checks
-    /// that each access is one the hardware can take, and records the writes to
-    /// the root complex by offset, and others by CPU address.
+    /// A block of registers that a write can be on its way to while an access to
+    /// another arrives.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Block {
+        RootComplex,
+        Rescal,
+        Bridge,
+        Rp1,
+        Mip,
+    }
+
+    impl Block {
+        fn at(cpu: u64) -> Self {
+            match cpu {
+                RESCAL..RESCAL_END => Self::Rescal,
+                BRIDGE..BRIDGE_END => Self::Bridge,
+                MIP..MIP_END => Self::Mip,
+                _ => Self::Rp1,
+            }
+        }
+    }
+
+    /// The root complex, its resets, RP1 and the MIP as the firmware leaves them,
+    /// with the link up.  It checks that each access is one the hardware can take,
+    /// and records the writes to the root complex by offset, and others by CPU
+    /// address.
     pub struct Board {
+        /// The time in nanoseconds, which only [`wait_on`] moves on.
+        now: u64,
+
+        /// The blocks with a write that no read has followed.
+        unread: Vec<Block>,
+
+        bridge_held: bool,
+        rescal_done_at: Option<u64>,
+
+        /// The PHY's registers, when it has done the last write, and whether the
+        /// address has been read back.
+        phy: Vec<(u32, u32)>,
+        phy_done_at: u64,
+        phy_address_read: bool,
+
+        /// When the link is up, and when RP1 answers config reads, from the
+        /// release of PERST# on.
+        link_up_at: u64,
+        answers_at: u64,
+
+        /// How long each of these takes, or [`NEVER`].
+        rescal_ns: u64,
+        phy_ns: u64,
+        link_ns: u64,
+        answer_ns: u64,
+
+        /// The bridge's line stays as it is.
+        bridge_stuck: bool,
+
+        /// RP1's registers but those of its interrupts, by offset in BAR1.
+        pub rp1_regs: HashMap<u64, u32>,
+
         pub regs: HashMap<usize, u32>,
         pub config: HashMap<usize, u32>,
         bar_sizes: [u32; 6],
@@ -801,7 +1250,8 @@ pub mod tests {
     impl Board {
         pub fn new() -> Self {
             let mut regs = HashMap::from([
-                (PCIE_STATUS, LINK_UP),
+                (HARD_DEBUG, 0),
+                (PCIE_CTRL, PCIE_CTRL_PERST_N),
                 (ROOT_LINK, 0x7042_0000),
                 (0x4034, 0x3b00_0008),
                 (0x40b4, 0x3b00_0001),
@@ -822,6 +1272,21 @@ pub mod tests {
             ]);
             let (bar_sizes, chip) = (BAR_SIZES, RP1_CHIP_ID);
             Self {
+                now: 0,
+                unread: vec![],
+                bridge_held: false,
+                rescal_done_at: None,
+                phy: vec![],
+                phy_done_at: 0,
+                phy_address_read: false,
+                link_up_at: 0,
+                answers_at: 0,
+                rescal_ns: 50_000,
+                phy_ns: 2_000,
+                link_ns: 120_000_000,
+                answer_ns: 300_000_000,
+                bridge_stuck: false,
+                rp1_regs: RP1_RESET_REGS.into(),
                 regs,
                 config,
                 bar_sizes,
@@ -852,32 +1317,161 @@ pub mod tests {
             Outbound::decode(Outbound::registers(n).map(|reg| self.reg(reg)))
         }
 
-        fn check_config_access(&self) {
-            assert!(link_is_up(self.reg(PCIE_STATUS)), "config access with the link down");
+        /// The board with the bridge held in reset, as the firmware may leave it.
+        fn in_reset() -> Self {
+            let mut board = Self::new();
+            board.hold_bridge();
+            board
+        }
+
+        /// Reset the root complex, whose registers clear, and with it RP1, as
+        /// PERST# is asserted.  What a device in RP1 raises is left to the test.
+        fn hold_bridge(&mut self) {
+            self.bridge_held = true;
+            self.regs = RESET_REGS.into();
+            for n in 0..OUTBOUND_WINDOWS {
+                self.regs.extend(Outbound::registers(n).into_iter().zip(CLOSED_WINDOW));
+            }
+            self.phy.clear();
+            (self.link_up_at, self.answers_at) = (NEVER, NEVER);
+
+            self.config.insert(0x04, STATUS_AND_COMMAND & !0xffff);
+            self.config.insert(0xb0, 0x003c_0011);
+            for reg in [0x10, 0x14, 0x18] {
+                self.config.insert(reg, 0);
+            }
+            self.rp1_regs = RP1_RESET_REGS.into();
+            self.table = [0; TABLE_LEN / 4];
+            for source in &mut self.sources {
+                *source = Source { raised: source.raised, ..Source::default() };
+            }
+        }
+
+        /// Start the link, which comes up if the PHY has been set up.
+        fn release_perst(&mut self) {
+            let ready = self.reg(HARD_DEBUG) & 1 << 27 == 0
+                && self.phy == PHY_CLOCK
+                && self.reg(CLOCK_PERIOD) & 0xff == 0x12
+                && self.reg(LINK_CAPABILITY) & 0x5ff == 0x42;
+            self.link_up_at = if ready { self.now.saturating_add(self.link_ns) } else { NEVER };
+            self.answers_at = self.now.saturating_add(self.answer_ns);
+            self.regs.insert(ROOT_LINK, 0x7042_0000);
+        }
+
+        fn link_is_up(&self) -> bool {
+            self.now >= self.link_up_at
+        }
+
+        /// Check that no write to another of the resets' or the root complex's
+        /// registers can still be on its way.
+        fn check_order(&self, block: Block) {
+            for other in [Block::Rescal, Block::Bridge, Block::RootComplex] {
+                let ordered = block == other || !self.unread.contains(&other);
+                assert!(ordered, "{block:?} is accessed with a write to {other:?} on its way");
+            }
+        }
+
+        fn note_read(&mut self, block: Block) {
+            self.check_order(block);
+            self.unread.retain(|unread| *unread != block);
+        }
+
+        fn note_write(&mut self, block: Block) {
+            self.check_order(block);
+            if !self.unread.contains(&block) {
+                self.unread.push(block);
+            }
+        }
+
+        pub fn check_all_arrived(&self) {
+            assert_eq!(self.unread, []);
+        }
+
+        fn read_reset(&mut self, cpu: u64) -> u32 {
+            match (Block::at(cpu), cpu) {
+                (Block::Rescal, RESCAL) => u32::from(self.rescal_done_at.is_some()),
+                (Block::Rescal, RESCAL_DONE) => {
+                    u32::from(self.rescal_done_at.is_some_and(|at| self.now >= at))
+                }
+                (Block::Bridge, BRIDGE_STATUS) => 0x8000_0001 | u32::from(self.bridge_held) << 12,
+                _ => panic!("a read of a reset at {cpu:#x}"),
+            }
+        }
+
+        fn write_reset(&mut self, cpu: u64, value: u32) {
+            match (Block::at(cpu), cpu) {
+                (Block::Rescal, RESCAL) => {
+                    assert!(!self.bridge_held, "rescal with the bridge in reset");
+                    let done_at = self.now.saturating_add(self.rescal_ns);
+                    self.rescal_done_at = (value & 1 != 0).then_some(done_at);
+                }
+                (Block::Bridge, BRIDGE | BRIDGE_RELEASE) => {
+                    assert_eq!(value, BRIDGE_BIT, "another reset line");
+                    match cpu {
+                        _ if self.bridge_stuck => {}
+                        BRIDGE => self.hold_bridge(),
+                        _ => self.bridge_held = false,
+                    }
+                }
+                _ => panic!("a write to a reset at {cpu:#x}"),
+            }
+        }
+
+        fn check_config_access(&self, reg: usize) {
+            assert!(self.link_is_up(), "config access with the link down");
+            assert!(reg == 0 || self.now >= self.answers_at, "config access before rp1 answers");
             assert_eq!(self.reg(ROOT_BUS_NUMBERS), 0x01_0100);
             assert_eq!(self.reg(CONFIG_INDEX), 0x10_0000);
         }
 
-        fn read(&self, reg: usize) -> u32 {
-            if (CONFIG_DATA..CONFIG_INDEX).contains(&reg) {
-                self.check_config_access();
-                return self.config(reg - CONFIG_DATA);
+        fn read(&mut self, reg: usize) -> u32 {
+            self.note_read(Block::RootComplex);
+            assert!(!self.bridge_held, "a read of {reg:#x} with the bridge in reset");
+            match reg {
+                CONFIG_DATA..CONFIG_INDEX => {
+                    self.check_config_access(reg - CONFIG_DATA);
+                    if self.now < self.answers_at {
+                        return 0xffff_0001;
+                    }
+                    self.config(reg - CONFIG_DATA)
+                }
+                PCIE_STATUS if self.link_is_up() => LINK_UP,
+                PCIE_STATUS => LINK_DOWN,
+                PHY_ADDRESS => {
+                    self.phy_address_read = true;
+                    self.reg(reg)
+                }
+                PHY_WRITE if self.now < self.phy_done_at => self.reg(reg),
+                PHY_WRITE => self.reg(reg) & !(1 << 31),
+                _ => self.reg(reg),
             }
-            self.reg(reg)
         }
 
         fn write(&mut self, reg: usize, value: u32) {
+            self.note_write(Block::RootComplex);
+            assert!(!self.bridge_held, "a write to {reg:#x} with the bridge in reset");
             if reg == CONFIG_INDEX {
                 self.regs.insert(reg, value);
                 return;
             }
             self.writes.push((reg, value));
             if (CONFIG_DATA..CONFIG_INDEX).contains(&reg) {
-                self.check_config_access();
+                self.check_config_access(reg - CONFIG_DATA);
                 self.write_config(reg - CONFIG_DATA, value);
                 return;
             }
-            self.regs.insert(reg, value);
+            let before = self.regs.insert(reg, value).unwrap_or(0);
+            match reg {
+                PHY_ADDRESS => self.phy_address_read = false,
+                PHY_WRITE => {
+                    assert!(self.phy_address_read && self.now >= self.phy_done_at);
+                    assert_ne!(value & 1 << 31, 0);
+                    self.phy.push((self.reg(PHY_ADDRESS), value & 0xffff));
+                    self.phy_done_at = self.now.saturating_add(self.phy_ns);
+                }
+                PCIE_CTRL if value & !before & 1 << 2 != 0 => self.release_perst(),
+                _ => {}
+            }
             let window = self.outbound(0);
             let firmware = Outbound::decode(FIRMWARE_WINDOW);
             let known = [None, firmware, Some(stock_layout().outbound)];
@@ -907,6 +1501,7 @@ pub mod tests {
 
         /// The BAR of RP1's that a CPU address leads to, and the offset there.
         fn rp1_place(&self, cpu: u64) -> (usize, u64) {
+            assert!(!self.bridge_held && self.link_is_up(), "rp1 is accessed with the link down");
             let window = self.outbound(0).unwrap();
             let pci = cpu - window.cpu + window.pci;
             assert!(cpu >= window.cpu && cpu - window.cpu < window.size);
@@ -922,16 +1517,18 @@ pub mod tests {
                 .expect("no bar there")
         }
 
-        fn is_mip(cpu: u64) -> bool {
-            (MIP..MIP + MIP_LEN).contains(&cpu)
-        }
-
         fn read_memory(&mut self, cpu: u64) -> u32 {
-            if Self::is_mip(cpu) {
-                for (reg, value) in core::mem::take(&mut self.mip_on_its_way) {
-                    self.mip.insert(reg, value);
+            let block = Block::at(cpu);
+            self.note_read(block);
+            match block {
+                Block::Rescal | Block::Bridge => return self.read_reset(cpu),
+                Block::Mip => {
+                    for (reg, value) in core::mem::take(&mut self.mip_on_its_way) {
+                        self.mip.insert(reg, value);
+                    }
+                    return self.mip_reg(cpu - MIP);
                 }
-                return self.mip_reg(cpu - MIP);
+                _ => {}
             }
             match self.rp1_place(cpu) {
                 (0, offset) => self.table[offset as usize / 4],
@@ -943,15 +1540,19 @@ pub mod tests {
                 (1, offset @ CONFIGURATION..RAW_STATUS) => {
                     self.sources[(offset - CONFIGURATION) as usize / 4].configuration
                 }
+                (1, offset) if self.rp1_regs.contains_key(&offset) => self.rp1_regs[&offset],
                 place => panic!("a read of rp1 at {place:x?}"),
             }
         }
 
         fn write_memory(&mut self, cpu: u64, value: u32) {
             self.writes.push((cpu as usize, value));
-            if Self::is_mip(cpu) {
-                self.mip_on_its_way.push((cpu - MIP, value));
-                return;
+            let block = Block::at(cpu);
+            self.note_write(block);
+            match block {
+                Block::Rescal | Block::Bridge => return self.write_reset(cpu, value),
+                Block::Mip => return self.mip_on_its_way.push((cpu - MIP, value)),
+                _ => {}
             }
             match self.rp1_place(cpu) {
                 (0, offset) => self.table[offset as usize / 4] = value,
@@ -961,6 +1562,9 @@ pub mod tests {
                     source.configuration = value & 0b1011;
                     source.waiting &= value & 0b100 == 0;
                     self.look_at(n);
+                }
+                (1, offset) if self.rp1_regs.contains_key(&offset) => {
+                    self.rp1_regs.insert(offset, value);
                 }
                 place => panic!("a write to rp1 at {place:x?}"),
             }
@@ -1057,21 +1661,48 @@ pub mod tests {
         }
     }
 
-    /// RP1 where the tree has it, on a board the firmware left as `board`.
-    pub fn placed_rp1(board: Board) -> (Rp1<FakeRegisters>, Shared<RefCell<Board>>) {
-        let board = Shared::new(RefCell::new(board));
-        let rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
-        let rp1 = Rp1::new(rc, &stock_layout()).ok().unwrap();
-        board.borrow_mut().writes.clear();
-        (rp1, board)
+    /// [`timer::wait_for`] on the board's time.  Time passes only once every write
+    /// has been read back.
+    pub fn wait_on(
+        board: &Shared<RefCell<Board>>,
+    ) -> impl Fn(u64, &mut dyn FnMut() -> bool) -> bool + use<> {
+        let board = board.clone();
+        move |limit_ns, done| {
+            let end = board.borrow().now + limit_ns;
+            board.borrow_mut().writes.push((WAIT, (limit_ns / 1000) as u32));
+            loop {
+                if done() {
+                    return true;
+                }
+                let mut board = board.borrow_mut();
+                assert_eq!(board.unread, [], "a wait starts with a write on its way");
+                if board.now >= end {
+                    return false;
+                }
+                board.now += limit_ns / 100;
+            }
+        }
     }
 
     /// Run the whole sequence on `board`.
-    fn place_rp1(board: Board) -> (Result<()>, Board) {
+    fn try_init(board: Board) -> (Result<Rp1<FakeRegisters>>, Shared<RefCell<Board>>) {
         let board = Shared::new(RefCell::new(board));
-        let result = Rc { regs: FakeRegisters { board: board.clone(), at: None } }
-            .place_rp1(&stock_layout())
-            .map(|_| ());
+        let rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
+        let rp1 = Rp1::new(rc, &stock_plan(), &wait_on(&board));
+        (rp1, board)
+    }
+
+    /// RP1 where the tree has it, on a board the firmware left as `board`.
+    pub fn placed_rp1(board: Board) -> (Rp1<FakeRegisters>, Shared<RefCell<Board>>) {
+        let (rp1, board) = try_init(board);
+        board.borrow_mut().writes.clear();
+        (rp1.ok().unwrap(), board)
+    }
+
+    /// Run the whole sequence on `board`, and return what came of it.
+    fn bring_up(board: Board) -> (Result<()>, Board) {
+        let (result, board) = try_init(board);
+        let result = result.map(|_| ());
         (result, Shared::into_inner(board).unwrap().into_inner())
     }
 
@@ -1297,19 +1928,93 @@ pub mod tests {
         assert!(far.place_bars(sizes(BAR_SIZES)).is_err());
     }
 
-    /// The model board checks each access, so this also shows that RP1 answers
-    /// nowhere while its BARs change, and that no window is ever open at an
+    #[test]
+    fn the_stock_tree_gives_the_link_and_its_resets() {
+        let plan = stock_plan();
+        assert_eq!(plan.link, LinkGoal { speed: 2, lanes: 4 });
+        assert_eq!(plan.memory_size_code, 21);
+        let resets = ResetPlaces {
+            rescal: PhysRange::with_end(0x10_0011_9500, 0x10_0011_9510),
+            bridge: PhysRange::with_end(0x10_0150_4318, 0x10_0150_4348),
+            line: 44,
+        };
+        assert_eq!(plan.resets, resets);
+    }
+
+    #[test]
+    fn a_tree_without_the_link_or_its_resets_is_an_error() {
+        for name in [
+            "max-link-speed\0",
+            "num-lanes\0",
+            "reset-names\0",
+            "resets\0",
+            "bridge\0",
+            "rescal\0",
+            "brcm,brcmstb-reset\0",
+            "brcm,bcm7216-pcie-sata-rescal\0",
+        ] {
+            let mut dtb = PI500_DTB.to_vec();
+            for at in 0..dtb.len() - name.len() {
+                if dtb[at..].starts_with(name.as_bytes()) {
+                    dtb[at] = b'x';
+                }
+            }
+            let dt = DeviceTree::new(&dtb).unwrap();
+            assert!(Plan::new(&dt, find(&dt).unwrap()).is_err(), "{name}");
+        }
+    }
+
+    /// The writes and waits from the start to the link being up.
+    fn bring_up_writes() -> Vec<(usize, u32)> {
+        let (rescal, assert, release) = (0x10_0011_9500, 0x10_0150_4330, 0x10_0150_4334);
+        let mut expected = vec![
+            (release, 0x1000),
+            (WAIT, 1000),
+            (rescal, 1),
+            (WAIT, 1000),
+            (rescal, 0),
+            (assert, 0x1000),
+            (WAIT, 1000),
+            (WAIT, 100),
+            (release, 0x1000),
+            (WAIT, 1000),
+            (0x4304, 0x0020_0006),
+            (WAIT, 100),
+            (0x4008, 0xa820_3481),
+            (0x04dc, 0x0842),
+            (0x1804, 0b1000),
+            (0x00dc, 0x0042),
+            (0x043c, 0x0106_0400),
+            (0x0188, 1),
+        ];
+        for (register, value) in [
+            (0x1f, 0x8000_1600),
+            (0x16, 0x8000_50b9),
+            (0x17, 0x8000_bda1),
+            (0x18, 0x8000_0094),
+            (0x19, 0x8000_97b4),
+            (0x1b, 0x8000_5030),
+            (0x1c, 0x8000_5030),
+            (0x1e, 0x8000_0007),
+        ] {
+            expected.extend([(0x1100, register), (0x1104, value), (WAIT, 1000)]);
+        }
+        expected.extend([(WAIT, 100), (0x184c, 0x0112), (0x4064, 0b101)]);
+        expected.extend([(WAIT, 100_000), (WAIT, 100_000), (0x4304, 0x0000_0004)]);
+        expected
+    }
+
+    /// The model board checks each access, so this also shows that the root
+    /// complex isn't touched while its bridge is in reset nor RP1 while the link is
+    /// down, that each wait starts after the write before it has arrived, that RP1
+    /// answers nowhere while its BARs change, and that no window is ever open at an
     /// address between its old and new ones.
     #[test]
-    fn rp1_is_placed_by_these_writes_in_this_order() {
-        let (result, board) = place_rp1(Board::new());
-        assert_eq!(result, Ok(()));
-        assert_eq!(board.chip_reads, 1);
-
-        let mut expected = vec![(0x18, 0x0001_0100), (0x8004, 0)];
-        for (n, before) in [0x8041_0000, 0x8000_0000, 0x8040_0000, 0, 0, 0].into_iter().enumerate()
-        {
-            expected.extend([(0x8010 + 4 * n, !0), (0x8010 + 4 * n, before)]);
+    fn rp1_is_brought_up_by_these_writes_in_this_order() {
+        let mut expected = bring_up_writes();
+        expected.extend([(0x18, 0x0001_0100), (WAIT, 1_000_000), (0x8004, 0)]);
+        for n in 0..6 {
+            expected.extend([(0x8010 + 4 * n, !0), (0x8010 + 4 * n, 0)]);
         }
         expected.extend([(0x8010, 0x41_0000), (0x8014, 0), (0x8018, 0x40_0000)]);
         expected.extend([(0x20, 0xfff0_0000), (0x04, 0b110)]);
@@ -1331,17 +2036,70 @@ pub mod tests {
         expected.extend([(0x40b8, 0), (0x40b4, 1), (0x4038, 0x10), (0x4034, 21)]);
         expected.extend([(0x40c0, 0x10), (0x40bc, 0x13_0001), (0x4040, 0xff)]);
         expected.extend([(0x403c, 0xffff_f01c), (0x8004, 0b010)]);
-        assert_eq!(board.writes, expected);
+
+        for board in [Board::new(), Board::in_reset()] {
+            let (result, board) = bring_up(board);
+            assert_eq!(result, Ok(()));
+            assert_eq!(board.chip_reads, 1);
+            assert_eq!(board.writes, expected);
+        }
+    }
+
+    /// A step that never ends gives its own error, and nothing after it is
+    /// touched: the last write is the one before the wait, or what ends the
+    /// step.
+    #[test]
+    fn each_wait_ends_and_names_its_step() {
+        let all = bring_up_writes();
+        let up_to = |at: usize| all[..at].to_vec();
+        let phy = all.iter().position(|write| write.0 == 0x1100).unwrap();
+        for (change, error, writes) in [
+            (
+                (|board| board.rescal_ns = NEVER) as fn(&mut Board),
+                "the rescal reset doesn't finish",
+                up_to(5),
+            ),
+            (|board| board.bridge_stuck = true, "the bridge doesn't go into reset", up_to(7)),
+            (|board| board.phy_ns = NEVER, "a write to the phy doesn't finish", up_to(phy + 3)),
+            (|board| board.link_ns = NEVER, "the link doesn't come up", up_to(all.len() - 1)),
+        ] {
+            let mut board = Board::new();
+            change(&mut board);
+            let (result, board) = bring_up(board);
+            assert_eq!(result, Err(error));
+            assert_eq!(board.writes, writes, "{error}");
+        }
+
+        let mut board = Board::in_reset();
+        board.bridge_stuck = true;
+        let (result, board) = bring_up(board);
+        assert_eq!(result, Err("the bridge doesn't come out of reset"));
+        assert_eq!(board.writes, up_to(2));
     }
 
     #[test]
-    fn nothing_is_touched_with_the_link_down() {
-        let mut board = Board::new();
-        board.regs.insert(PCIE_STATUS, 0x80);
-        let (result, board) = place_rp1(board);
-        assert!(result.is_err());
-        assert!(board.writes.is_empty());
-        assert_eq!(board.reg(CONFIG_INDEX), 0);
+    fn the_link_and_rp1_have_a_time_limit() {
+        for (link_ns, ok) in [(0, true), (199_000_000, true), (201_000_000, false)] {
+            let board = Board { link_ns, ..Board::new() };
+            assert_eq!(bring_up(board).0.is_ok(), ok, "{link_ns}");
+        }
+        for (answer_ns, ok) in [(0, true), (1_000_000_000, true), (NEVER, false)] {
+            let (result, board) = bring_up(Board { answer_ns, ..Board::new() });
+            assert_eq!(result.is_ok(), ok, "{answer_ns}");
+            if !ok {
+                assert_eq!(result, Err("the device doesn't answer"));
+                assert_eq!(board.writes.last(), Some(&(WAIT, 1_000_000)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_width_is_marked_as_changed_only_if_it_was() {
+        let board = Shared::new(RefCell::new(Board::new()));
+        let rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
+        board.borrow_mut().regs.insert(LINK_CAPABILITY, 0x43);
+        rc.offer_link(&LinkGoal { speed: 2, lanes: 4 });
+        assert_eq!(board.borrow().writes, [(0x04dc, 0x42), (0x00dc, 2)]);
     }
 
     #[test]
@@ -1349,9 +2107,12 @@ pub mod tests {
         for id in [0x0002_1de4, !0] {
             let mut board = Board::new();
             board.config.insert(0, id);
-            let (result, board) = place_rp1(board);
+            let (result, board) = bring_up(board);
             assert!(result.is_err());
-            assert_eq!(board.writes, [(0x18, 0x0001_0100)]);
+            assert_eq!(
+                board.writes[bring_up_writes().len()..],
+                [(0x18, 0x0001_0100), (WAIT, 1_000_000)]
+            );
         }
     }
 
@@ -1359,10 +2120,10 @@ pub mod tests {
     fn unexpected_bars_leave_rp1_off_and_the_windows_alone() {
         let mut board = Board::new();
         board.bar_sizes[1] = 0x80_0000;
-        let (result, board) = place_rp1(board);
+        let (result, board) = bring_up(board);
         assert!(result.is_err());
         assert_eq!(board.config(0x04) & 0xffff, 0);
-        assert_eq!(board.outbound(0), Outbound::decode(FIRMWARE_WINDOW));
+        assert_eq!(board.outbound(0), None);
         assert_eq!(board.chip_reads, 0);
     }
 
@@ -1370,23 +2131,9 @@ pub mod tests {
     fn a_wrong_chip_id_is_an_error() {
         let mut board = Board::new();
         board.chip = !0;
-        let (result, board) = place_rp1(board);
+        let (result, board) = bring_up(board);
         assert!(result.is_err());
         assert_eq!(board.chip_reads, 1);
-    }
-
-    #[test]
-    fn inbound_accesses_are_let_in_and_other_bits_kept() {
-        for (control, order, writes) in [
-            (0x0030_0480, 0x0000_000d, &[(0x4008, 0x0030_1480), (0x0188, 1)][..]),
-            (0x0030_1480, 0x0000_0001, &[]),
-        ] {
-            let mut board = Board::new();
-            board.regs.extend([(MISC_CTRL, control), (INBOUND_BYTE_ORDER, order)]);
-            let (rp1, board) = placed_rp1(board);
-            assert_eq!(rp1.allow_inbound(), Ok(()));
-            assert_eq!(board.borrow().writes, writes);
-        }
     }
 
     #[test]
@@ -1395,6 +2142,7 @@ pub mod tests {
         assert_eq!(rp1.inbound_address(0xff_ffff_f000), Some(MIP));
         assert_eq!(rp1.inbound_address(0xff_ffff_efff), None);
         assert_eq!(rp1.inbound_address(0x10_0000_1000), Some(0x1000));
+        assert_eq!(rp1.peripherals_address(), Some(0x1f_0000_0000));
     }
 
     #[test]

@@ -839,28 +839,23 @@ impl NetbootStep {
 
     /// The firmware settings.  The kernel is linked to run at 0x80000, and
     /// `enable_uart` stays unset because setting it can move the console off
-    /// the debug connector.  For the header UART the firmware sets up RP1's
-    /// UART0, and leaves the PCIe link to RP1 running when it starts the
-    /// kernel.
-    fn config_txt(header_uart: bool) -> String {
-        let mut config = format!(
+    /// the debug connector.  The header UART needs none, because the kernel
+    /// brings up the PCIe link to RP1 and sets up the UART itself.
+    fn config_txt() -> String {
+        format!(
             "kernel={NETBOOT_KERNEL}\n\
              kernel_address=0x80000\n\
              device_tree={NETBOOT_DTB}\n\
              os_check=0\n\
              uart_2ndstage=1\n"
-        );
-        if header_uart {
-            config.push_str("enable_rp1_uart=1\npciex4_reset=0\n");
-        }
-        config
+        )
     }
 
     /// Writes the firmware's text files to `dir`: `config.txt`, and
     /// `cmdline.txt` for the header UART.  Without it an old `cmdline.txt` is
     /// removed, because the kernel would follow it.
     fn write_settings(dir: &Path, header_uart: bool) -> Result<()> {
-        fs::write(dir.join("config.txt"), Self::config_txt(header_uart))?;
+        fs::write(dir.join("config.txt"), Self::config_txt())?;
         let cmdline = dir.join(NETBOOT_CMDLINE);
         if header_uart {
             fs::write(cmdline, HEADER_UART_CMDLINE)?;
@@ -1274,7 +1269,7 @@ mod tests {
         assert!(cmdline().is_err());
 
         NetbootStep::write_settings(dir.path(), true).unwrap();
-        assert_eq!(config(), format!("{CONFIG}enable_rp1_uart=1\npciex4_reset=0\n"));
+        assert_eq!(config(), CONFIG);
         assert_eq!(
             fs::read_to_string(cmdline().unwrap()).unwrap(),
             "console=serial0 console=uart0\n"

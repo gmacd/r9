@@ -1,4 +1,5 @@
-//! The interrupts of RP1, the Pi 5 family's I/O chip.
+//! RP1, the Pi 5 family's I/O chip: its interrupts, and the clock and pins of its
+//! UART0.
 //!
 //! RP1 has no wires to the GIC.  When a source is raised, RP1 writes a message,
 //! MSI-X vector n for source n, to the MIP, which raises the GIC interrupt that
@@ -29,7 +30,8 @@ use port::println;
 use crate::deviceutil::Registers;
 use crate::io::Mmio;
 use crate::mip::{self, Mip};
-use crate::{gic, pcie, timer};
+use crate::timer::{self, Wait};
+use crate::{gic, pcie};
 
 /// The interrupt configuration registers, among RP1's peripherals.
 const CONFIGURATION: u64 = 0x10_8000;
@@ -70,6 +72,85 @@ const SELFTEST_QUIET_NS: u64 = 1_000_000;
 
 /// A source that interrupts more often than this in the self-test doesn't stop.
 const SELFTEST_MAX_TAKEN: usize = 16;
+
+/// UART0's registers, among RP1's peripherals.
+const UART0_REGISTERS: u64 = 0x3_0000;
+
+/// The page of the clock registers, and UART0's there.  Its control has the
+/// enable in bit 11 and the source in 9:5, where 2 is the crystal.
+const CLOCKS: u64 = 0x1_8000;
+const CLOCK_CONTROL: usize = 0x54;
+const CLOCK_DIVISOR: usize = 0x58;
+const CLOCK_ENABLE: u32 = 1 << 11;
+const CLOCK_SOURCE: u32 = 0x1f << 5;
+const CLOCK_SOURCE_CRYSTAL: u32 = 2 << 5;
+const CLOCK_DIVISOR_MASK: u32 = 0xff;
+
+/// The page of the pins' controls.  Bits 4:0 are the function, and 15:14 and
+/// 13:12 override what it does with the output, unless they are 0.
+const PINS: u64 = 0xd_0000;
+const PIN_FUNCTION: u32 = 0x1f;
+const PIN_FUNCTION_UART0: u32 = 4;
+const PIN_OVERRIDES: u32 = 0b1111 << 12;
+
+/// The page of the pins' pads.
+const PADS: u64 = 0xf_0000;
+const PAD_OUTPUT_OFF: u32 = 1 << 7;
+const PAD_INPUT_ON: u32 = 1 << 6;
+const PAD_PULL_UP: u32 = 1 << 3;
+const PAD_PULL_DOWN: u32 = 1 << 2;
+const PAD_CONNECTION: u32 = PAD_OUTPUT_OFF | PAD_INPUT_ON | PAD_PULL_UP | PAD_PULL_DOWN;
+
+/// UART0's pins, each with its pad's settings.  The transmit pin is only an
+/// output, without a pull, and the receive pin only an input, pulled up.
+const UART0_PINS: [(usize, u32); 2] = [(14, 0), (15, PAD_OUTPUT_OFF | PAD_INPUT_ON | PAD_PULL_UP)];
+
+const CLOCKS_COMPATIBLE: &str = "raspberrypi,rp1-clocks";
+const CRYSTAL_COMPATIBLE: &str = "fixed-clock";
+
+/// The rate of the crystal that RP1's clocks come from, given the node of a
+/// device in RP1 that has one of them.
+fn crystal_hz(dt: &DeviceTree, node: Node) -> Option<u32> {
+    let property = |node: Node, name| {
+        dt.property(&node, name).and_then(|prop| dt.property_value_as_u32(&prop))
+    };
+    let first_clock = |node, compatible| {
+        dt.node_by_phandle(property(node, "clocks")?)
+            .filter(|clock| dt.node_is_compatible(clock, compatible))
+    };
+    let clocks = first_clock(node, CLOCKS_COMPATIBLE)?;
+    property(first_clock(clocks, CRYSTAL_COMPATIBLE)?, "clock-frequency")
+}
+
+/// Turn the bits `off` of a register off and the bits `on` on, and wait until the
+/// write has arrived.
+fn set_bits(regs: &impl Registers, reg: usize, off: u32, on: u32) {
+    regs.write32_and_wait(reg, regs.read32(reg) & !off | on);
+}
+
+/// Start UART0's clock, from the crystal, and connect the UART to GPIO 14 and 15.
+/// `node` must be UART0's.  Returns the clock's rate.  The UART's registers may be
+/// used after this and not before, and none is touched here.
+pub fn set_up_uart0<R: Registers>(dt: &DeviceTree, node: Node, rp1: &pcie::Rp1<R>) -> Result<u32> {
+    let place = rp1.peripherals_address().map(|start| start + UART0_REGISTERS);
+    if place.is_none() || dt.node_reg(node, 0).map(|range| range.start.addr()) != place {
+        return Err("the uart is not rp1's uart0");
+    }
+    let clock_hz = crystal_hz(dt, node).ok_or("no rate for rp1's crystal in the tree")?;
+    let clocks = rp1.map_peripherals(CLOCKS)?;
+    let pads = rp1.map_peripherals(PADS)?;
+    let pins = rp1.map_peripherals(PINS)?;
+
+    set_bits(&clocks, CLOCK_CONTROL, CLOCK_ENABLE, 0);
+    set_bits(&clocks, CLOCK_DIVISOR, CLOCK_DIVISOR_MASK, 1);
+    set_bits(&clocks, CLOCK_CONTROL, CLOCK_SOURCE, CLOCK_SOURCE_CRYSTAL);
+    set_bits(&clocks, CLOCK_CONTROL, 0, CLOCK_ENABLE);
+    for (pin, pad) in UART0_PINS {
+        set_bits(&pads, 4 + 4 * pin, PAD_CONNECTION, pad);
+        set_bits(&pins, 4 + 8 * pin, PIN_FUNCTION | PIN_OVERRIDES, PIN_FUNCTION_UART0);
+    }
+    Ok(clock_hz)
+}
 
 /// The configuration register of a source.
 fn configuration_register(source: usize) -> usize {
@@ -159,7 +240,6 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
         }
         let mip_registers = configuration.map(registers)?;
 
-        rp1.allow_inbound()?;
         let mip = Mip::new(mip_registers);
         for vector in 0..msix.vectors {
             let [.., control] = MsixEntry::registers(vector);
@@ -300,10 +380,6 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
         }
     }
 }
-
-/// Waits until a condition is true, for some nanoseconds at most, and returns
-/// whether it became so.
-type Wait<'a> = dyn Fn(u64, &mut dyn FnMut() -> bool) -> bool + 'a;
 
 /// RP1's interrupts, once [`init`] has set them up.  Handlers run with the lock
 /// released.
@@ -523,13 +599,39 @@ mod tests {
         assert!(source_from_dt(&dt, pcie::find_rp1(&dt).unwrap()).is_err());
     }
 
+    /// The clock is off while its source changes, and other bits are kept.
+    #[test]
+    fn uart0_gets_its_clock_and_then_its_pins() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        let (rp1, board) = placed_rp1(Board::new());
+        let set_up = |alias| set_up_uart0(&dt, dt.alias_node(alias).unwrap(), &rp1);
+
+        assert!(set_up("uart1").is_err());
+        assert!(set_up("serial10").is_err());
+        assert!(board.borrow().writes.is_empty());
+
+        assert_eq!(set_up("uart0"), Ok(50_000_000));
+        let expected = [
+            (0x1f_0001_8054, 0x1000_0020),
+            (0x1f_0001_8058, 1),
+            (0x1f_0001_8054, 0x1000_0040),
+            (0x1f_0001_8054, 0x1000_0840),
+            (0x1f_000f_003c, 0x12),
+            (0x1f_000d_0074, 0x84),
+            (0x1f_000f_0040, 0xda),
+            (0x1f_000d_007c, 0x84),
+        ];
+        assert_eq!(board.borrow().writes, expected);
+        board.borrow().check_all_arrived();
+    }
+
     #[test]
     fn a_source_is_enabled_from_the_far_end() {
         let (_, board) = enabled(Board::new());
         let board = board.borrow();
 
         let mip = 0x10_0013_0000;
-        let mut expected = vec![(0x4008, 0x1000)];
+        let mut expected = vec![];
         for reg in [0x40, 0x50, 0x60, 0x70, 0x20, 0x30] {
             expected.push((mip + reg, !0));
         }

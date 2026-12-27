@@ -116,7 +116,7 @@ and this file is updated.
 - No milestone had PCIe. M11 (PCIe and RP1) is new, and the Pi 500+
   milestone becomes M12. USB, Ethernet and the built-in keyboard all sit
   behind RP1, and the NVMe drive behind another root complex, so M12 needs
-  it. M11's last subtask removes H4's temporary parts: the `config.txt`
-  settings `enable_rp1_uart=1` and `pciex4_reset=0`. The hard-coded RP1
-  address in the served device tree went with M11-T4, and polling for console
-  input with M11-T5, except as a fallback.
+  it. M11 removed H4's temporary parts: the hard-coded RP1 address in the
+  served device tree with T4, polling for console input with T5, except as a
+  fallback, and the `config.txt` settings `enable_rp1_uart=1` and
+  `pciex4_reset=0` with T6.

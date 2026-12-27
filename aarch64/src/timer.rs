@@ -53,6 +53,19 @@ fn counter() -> u64 {
     value
 }
 
+/// The virtual count, read after every instruction before this one is done.
+/// Without the barrier the count may be read early, and a wait that follows a
+/// device access would start before it.
+fn counter_in_order() -> u64 {
+    let value: u64;
+    // SAFETY: reading the count has no side effects, and the barrier only orders
+    // instructions.
+    unsafe {
+        asm!("isb", "mrs {value}, cntvct_el0", value = out(reg) value, options(nostack, preserves_flags));
+    }
+    value
+}
+
 /// The counter frequency, CNTFRQ_EL0.
 fn frequency() -> u64 {
     let value: u64;
@@ -146,15 +159,34 @@ pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
     0
 }
 
+/// Waits until a condition is true, for some nanoseconds at most, and returns
+/// whether it became so.  This is [`wait_for`], or a test's own.
+pub type Wait<'a> = dyn Fn(u64, &mut dyn FnMut() -> bool) -> bool + 'a;
+
+/// The counter's frequency, an error if firmware didn't set the register.
+pub fn checked_frequency() -> Result<u64> {
+    match frequency() {
+        0 => Err("timer frequency is zero"),
+        freq => Ok(freq),
+    }
+}
+
+/// Whether `limit_ns` nanoseconds lie between two readings of the counter.
+fn has_passed(start: u64, now: u64, freq: u64, limit_ns: u64) -> bool {
+    counter_to_ns(now.wrapping_sub(start), freq) >= limit_ns
+}
+
 /// Wait until `done` gives true, for `limit_ns` nanoseconds at most.  Returns
-/// whether it did.  [`init`] must have run first.
+/// whether it did.  This works before [`init`], but [`checked_frequency`] must
+/// give no error.
 pub fn wait_for(limit_ns: u64, done: &mut dyn FnMut() -> bool) -> bool {
-    let start = monotonic_ns();
+    let freq = frequency();
+    let start = counter_in_order();
     loop {
         if done() {
             return true;
         }
-        if monotonic_ns().wrapping_sub(start) >= limit_ns {
+        if has_passed(start, counter_in_order(), freq, limit_ns) {
             return false;
         }
         spin_loop();
@@ -178,10 +210,7 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     let node = dt.find_compatible("arm,armv8-timer").next().ok_or("can't find timer")?;
     let intid = gic::intid_from_dt(dt, node, VIRTUAL_TIMER_ENTRY)?;
 
-    let freq = frequency();
-    if freq == 0 {
-        return Err("timer frequency is zero");
-    }
+    let freq = checked_frequency()?;
     let period = tick_period(freq);
     FREQ.store(freq, Ordering::Relaxed);
     PERIOD.store(period, Ordering::Relaxed);
@@ -244,6 +273,16 @@ mod tests {
         assert_eq!(counter_to_ns(QEMU_FREQ, QEMU_FREQ), 1_000_000_000);
         assert_eq!(counter_to_ns(QEMU_FREQ + QEMU_FREQ / 2, QEMU_FREQ), 1_500_000_000);
         assert_eq!(counter_to_ns(12 * tick_period(QEMU_FREQ), QEMU_FREQ), 99_999_936);
+    }
+
+    #[test]
+    fn a_wait_lasts_its_limit() {
+        const PI_FREQ: u64 = 54_000_000;
+        assert!(!has_passed(1000, 1000 + 5399, PI_FREQ, 100_000));
+        assert!(has_passed(1000, 1000 + 5400, PI_FREQ, 100_000));
+        assert!(has_passed(1000, 1000, PI_FREQ, 0));
+        assert!(!has_passed(u64::MAX, 5398, PI_FREQ, 100_000));
+        assert!(has_passed(u64::MAX, 5399, PI_FREQ, 100_000));
     }
 
     #[test]
