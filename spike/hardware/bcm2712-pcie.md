@@ -28,7 +28,7 @@ the first enabled one.
 
 | Offset | Name here | Bits |
 |---|---|---|
-| 0x4008 | MISC_CTRL | 7 completions on 64-byte boundaries; 10 completions sized by max payload; 12 inbound access on; 13 a failed config read returns all ones, not a fault; 21:20 burst size, 2 for 512 bytes |
+| 0x4008 | MISC_CTRL | 7 completions on 64-byte boundaries; 10 completions sized by max payload; 12 inbound access on; 13 a failed config read returns all ones, not a fault; 21:20 burst size, 2 for 512 bytes; 31:27 size code of the memory behind inbound window 2, coded as for the windows, so 21 for 64 GiB |
 | 0x4064 | PCIE_CTRL | 2 PERST#, active low: 0 holds the device in reset, 1 releases it |
 | 0x4068 | PCIE_STATUS | 7 is a root port; 5 data link active; 4 PHY link up |
 | 0x406c | REVISION | hardware revision |
@@ -117,20 +117,35 @@ The three the tree asks for have size codes 7 (4 MiB), 21 (64 GiB) and 0x1c
 
 ### Bringing the link up from reset, for T6 [linux]
 
-1. Rescal, `pcie_rescal` in the tree: set bit 0 of its word 0, wait up to 1 ms
-   for bit 0 of its word 8, clear bit 0 of word 0.
-2. Bridge reset, line 44 of `bcm_reset`: lines come 32 to a bank, banks are
-   0x18 apart, and in each a 1 written to word 0 asserts and to word 4
-   releases. So bit 12 at 0x18, wait 100 us, bit 12 at 0x1c.
+1. Rescal, `pcie_rescal` in the tree, at 0x10_0011_9500: set bit 0 at offset 0,
+   wait up to 1 ms for bit 0 at offset 8, clear bit 0 at offset 0. The bridge is
+   out of reset while this runs.
+2. Bridge reset, line 44 of `bcm_reset`, at 0x10_0150_4318: lines come 32 to a
+   bank, banks are 0x18 apart, and in each a 1 written at offset 0 asserts, at 4
+   releases, and one read at 8 says it is asserted. So bit 12 at 0x18, wait
+   100 us, bit 12 at 0x1c. Zeros written change nothing.
 3. Clear bit 27 of HARD_DEBUG, wait 100 us.
-4. MISC_CTRL: set bits 7, 10, 12, 13, and burst size 2.
+4. MISC_CTRL: set bits 7, 10, 12, 13, burst size 2, and the memory's size code.
+   The firmware leaves 0xa800_3000, which is without bits 7 and 10 and has burst
+   size 0 [board].
 5. Inbound windows, link capability, class code, outbound windows, byte order.
+   The link capability is for 5 GT/s and 4 lanes, by `max-link-speed` and
+   `num-lanes`; the root port's link control 2, at 0xac + 0x30, has the same speed
+   in bits 3:0, and its top half is status.
 6. The PHY's clock, for the board's 54 MHz crystal, by MDIO to port 0:
    register 0x1f = 0x1600, then 0x16 = 0x50b9, 0x17 = 0xbda1, 0x18 = 0x0094,
    0x19 = 0x97b4, 0x1b = 0x5030, 0x1c = 0x5030, 0x1e = 0x0007. Wait 100 us, then
    write the clock period.
 7. Release PERST#. Wait 100 ms, then up to 100 ms more for the link.
 8. Set the CLKREQ# mode.
+
+The controller starts with PERST# asserted after its bridge reset, so Linux
+doesn't assert it on this chip [linux]. The firmware's default, without
+`pciex4_reset=0`, is to reset this root complex before it starts the kernel, and
+Linux brings RP1 back from that.
+
+A device may answer config reads with a retry for up to 1 s after its reset. A
+read of the ID then gives vendor 0x0001, or all ones [pcie].
 
 ## 2. RP1 as a PCI device
 
@@ -217,7 +232,17 @@ Offsets from BAR1.
 | 0x1_8054 | clk_uart control: 11 on; 9:5 source, 0 system PLL, 1 video PLL, 2 the 50 MHz crystal [linux] |
 | 0x1_8058 | clk_uart divisor, 8 bits [linux] |
 | 0x3_0024, 0x3_0028 | the UART's baud rate divisors, whole and 64ths (Arm DDI 0183) |
-| 0xd_0004 + 8n | GPIO n control: 4:0 function; 14 and 15 are UART0's at function 4 [rp1 3.1, Table 4] |
+| 0xd_0004 + 8n | GPIO n control: 4:0 function; 14 and 15 are UART0's at function 4 [rp1 3.1, Table 4]; 13:12 output override and 15:14 output enable override, both 0 to leave them to the function [linux] |
+| 0xf_0004 + 4n | GPIO n pad: 7 output off; 6 input on; 5:4 drive strength; 3 pull up; 2 pull down; 1 Schmitt trigger; 0 fast slew. At reset, output is off and input is off [rp1 3.1.4] |
+
+The tree wants no pull on GPIO 14, the transmit pin, and a pull up on 15, the
+receive pin. The crystal is a fixed clock of 50 MHz in the tree [tree].
+
+To set clk_uart: enable off, divisor 1, source 2, enable on. Linux changes the
+source without turning the clock off [linux]; off first is the careful order.
+
+The PL011's baud rate divisors take effect at the next write of its line control
+register, and are to be changed only while the UART is disabled (Arm DDI 0183).
 
 The UART's clock is 115200 x 16 x (whole + 64ths / 64), so the divisors the
 firmware left tell the rate: 26 and 3 for 48 MHz, 27 and 8 for 50 MHz.
