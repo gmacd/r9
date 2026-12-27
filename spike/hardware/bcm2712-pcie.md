@@ -1,0 +1,186 @@
+# BCM2712 PCIe and RP1: reference sheet
+
+What M11's driver is written from. Facts only, in our own words: where things
+are, what the bits mean, and the order that is required. The rules on sources
+are in `../milestones/M11.md`.
+
+Sources, named in brackets:
+
+- [tree] `aarch64/lib/bcm2712-rpi-500.dtb`
+- [rp1] RP1 Peripherals datasheet, build 2023-11-07
+- [pcie] the PCI Express Base Specification's standard registers
+- [linux] Linux 7.2-rc2's drivers `pcie-brcmstb`, `irq-bcm2712-mip`,
+  `reset-brcmstb`, `reset-brcmstb-rescal`, `rp1_pci`, `clk-rp1`. Broadcom
+  publishes no manual, so these facts are observations of working code.
+- [board] seen on the Pi 500+
+
+All registers are 32 bits wide and little-endian. Offsets are in bytes.
+
+## 1. Root complex
+
+Node `brcm,bcm2712-pcie`. The one RP1 is behind is at 0x10_0012_0000, length
+0x9310, and is the only enabled one in the stock tree [tree].
+
+### Status and control [linux]
+
+| Offset | Name here | Bits |
+|---|---|---|
+| 0x4008 | MISC_CTRL | 7 completions on 64-byte boundaries; 10 completions sized by max payload; 12 inbound access on; 13 a failed config read returns all ones, not a fault; 21:20 burst size, 2 for 512 bytes |
+| 0x4064 | PCIE_CTRL | 2 PERST#, active low: 0 holds the device in reset, 1 releases it |
+| 0x4068 | PCIE_STATUS | 7 is a root port; 5 data link active; 4 PHY link up |
+| 0x406c | REVISION | hardware revision |
+| 0x4304 | HARD_DEBUG | 27 powers the SerDes down; 1 and 21 choose the CLKREQ# mode, both 0 is no power saving, reference clock always on |
+
+**The link is up when bits 5 and 4 of PCIE_STATUS are both 1.** Touching config
+space or a window of the device while it is down faults the CPU.
+
+### Config space
+
+- The root complex's own config space is at offset 0 of its registers.
+  Its PCI Express capability is at 0xac, so link status is the top half of the
+  word at 0xac + 0x10: bits 19:16 speed (2 is 5 GT/s), 25:20 width
+  [linux] [pcie].
+- The device's: write `bus << 20 | device << 15 | function << 12` to 0x9000,
+  then read or write at 0x8000 + register, for registers 0 to 0xfff [linux].
+  RP1 is bus 1, device 0, function 0. Nothing else may use 0x9000 in between.
+- The root port forwards to bus 1 only if its bus number register, 0x18, says
+  so: primary in 7:0, secondary in 15:8, subordinate in 23:16 [pcie].
+
+### Outbound windows, CPU to PCI [linux]
+
+Four, n from 0 to 3. An address is split at 1 MiB: `mb = address >> 20`.
+
+| Offset | Contents |
+|---|---|
+| 0x400c + 8n | PCI address, low 32 bits |
+| 0x4010 + 8n | PCI address, high 32 bits |
+| 0x4070 + 4n | 15:4 first CPU `mb`, low 12 bits; 31:20 last CPU `mb`, low 12 bits |
+| 0x4080 + 8n | 7:0 first CPU `mb` >> 12 |
+| 0x4084 + 8n | 7:0 last CPU `mb` >> 12 |
+
+The last address is inclusive. What the firmware left, as `--header-uart` sets
+it up [board]:
+
+| n | PCI low | PCI high | base/limit | base high | limit high |
+|---|---|---|---|---|---|
+| 0 | 0x8000_0000 | 0 | 0x3ff0_0000 | 0x1c | 0x1c |
+| 1 to 3 | 0 | 0 | 0x10 | 0 | 0 |
+
+So window 0 is CPU 0x1c_0000_0000 to 0x1c_3fff_ffff. The others are closed:
+their first address is above their last.
+
+### Inbound windows, PCI to CPU [linux]
+
+Ten, numbered from 1. Each has a PCI side and a CPU side.
+
+| Window | PCI side, low then high | CPU side, low then high |
+|---|---|---|
+| 1 to 3 | 0x402c + 8(n - 1) | 0x40ac + 8(n - 1) |
+| 4 to 10 | 0x40d4 + 8(n - 4) | 0x410c + 8(n - 4) |
+
+- PCI side, low word: address in the high bits, size code in 4:0.
+- Size code: 0 is off; for 4 KiB to 32 KiB, log2(size) - 12 + 0x1c; for 64 KiB
+  to 64 GiB, log2(size) - 15. The size is a power of two.
+- CPU side, low word: address bits 31:12, and bit 0 turns the window on.
+
+The three the tree asks for have size codes 7 (4 MiB), 21 (64 GiB) and 0x1c
+(4 KiB).
+
+### Other set-up registers, for T4 and T6 [linux]
+
+| Offset | What |
+|---|---|
+| 0x0188 | 3:2 byte order of inbound window 2; 0 is little-endian |
+| 0x043c | 23:0 class code; 0x060400 makes it a PCI bridge |
+| 0x04dc | link capability: 3:0 top speed, 8:4 width, 10 offers L0s, which the tree's `aspm-no-l0s` forbids |
+| 0x1100 | MDIO address: 15:0 register, 19:16 port, 20 is 1 to read; read it back after writing it |
+| 0x1104 | MDIO write data; set bit 31, which clears when it is done |
+| 0x1108 | MDIO read data; bit 31 is set when it is there |
+| 0x1804 | bit 3, set when the width in 0x04dc is changed |
+| 0x184c | 7:0 power management clock period in ns; 0x12 for 54 MHz |
+
+### Bringing the link up from reset, for T6 [linux]
+
+1. Rescal, `pcie_rescal` in the tree: set bit 0 of its word 0, wait up to 1 ms
+   for bit 0 of its word 8, clear bit 0 of word 0.
+2. Bridge reset, line 44 of `bcm_reset`: lines come 32 to a bank, banks are
+   0x18 apart, and in each a 1 written to word 0 asserts and to word 4
+   releases. So bit 12 at 0x18, wait 100 us, bit 12 at 0x1c.
+3. Clear bit 27 of HARD_DEBUG, wait 100 us.
+4. MISC_CTRL: set bits 7, 10, 12, 13, and burst size 2.
+5. Inbound windows, link capability, class code, outbound windows, byte order.
+6. The PHY's clock, for the board's 54 MHz crystal, by MDIO to port 0:
+   register 0x1f = 0x1600, then 0x16 = 0x50b9, 0x17 = 0xbda1, 0x18 = 0x0094,
+   0x19 = 0x97b4, 0x1b = 0x5030, 0x1c = 0x5030, 0x1e = 0x0007. Wait 100 us, then
+   write the clock period.
+7. Release PERST#. Wait 100 ms, then up to 100 ms more for the link.
+8. Set the CLKREQ# mode.
+
+## 2. RP1 as a PCI device
+
+- Vendor 0x1de4, device 0x0001 [bring-up notes].
+- Three 32-bit, non-prefetchable BARs [rp1 6]. BAR1 is the peripherals: RP1
+  address 0x4000_0000 + x is at BAR1 + x. BAR2 is the shared SRAM [rp1 2.3.1].
+- The tree puts BAR1 at PCI 0 and BAR2 at PCI 0x40_0000 [tree]. The firmware
+  puts them elsewhere, inside its window 0.
+- MSI-X is standard: capability 0x11, table size in bits 26:16 of its first
+  word, less one; its second word is the table's offset, with the BAR number
+  in 2:0. A table entry is four words: address low, address high, data, and a
+  word whose bit 0 masks it. Bit 31 of the capability's first word enables
+  MSI-X and bit 30 masks every vector [pcie].
+
+## 3. Interrupts
+
+RP1 source n → MSI-X vector n → a write of n to PCI 0xff_ffff_f000 → MIP0 →
+GIC SPI 128 + n, INTID 160 + n, edge [tree] [linux].
+
+UART0 is source 25, level, so INTID 185.
+
+**RP1's configuration registers** are at BAR1 + 0x10_8000 [rp1 6.1, 6.2]. Source
+n's is at 0x008 + 4n:
+
+| Bit | Name | |
+|---|---|---|
+| 0 | ENABLE | |
+| 2 | IACK | write 1 to look at the source again; clears itself |
+| 3 | IACK_EN | needed for a level source: no second message is sent until IACK |
+
+Writing to an offset plus 0x800 sets the bits written, plus 0xc00 clears them
+[linux]. The raw state of sources 31:0 is at 0x108 and 63:32 at 0x10c [rp1].
+
+**MIP0**, at 0x10_0013_0000 [tree]. Each has a low word for 31:0, and a high word
+0x10 further on for 63:32 [linux]:
+
+| Offset | What |
+|---|---|
+| 0x00 | raise |
+| 0x10 | clear |
+| 0x20 | host configuration: 1 is edge |
+| 0x40 | host mask: 1 is masked |
+| 0x60 | the firmware processor's mask: 1 is masked |
+| 0x80 | host status |
+
+Raise and clear are one word apart, so for those two the high word isn't known.
+
+**The GIC.** A Non-secure read of the priority of an interrupt in Group 0 gives
+0, and a write does nothing (IHI 0048B.b). `gic::init` gives every interrupt
+priority 0xa0, so one that then reads 0 isn't ours to use.
+
+## 4. UART0's clock and pins
+
+Offsets from BAR1.
+
+| Offset | What |
+|---|---|
+| 0x0 | chip ID, 0x2000_1927 [bring-up notes] |
+| 0x1_8054 | clk_uart control: 11 on; 9:5 source, 0 system PLL, 1 video PLL, 2 the 50 MHz crystal [linux] |
+| 0x1_8058 | clk_uart divisor, 8 bits [linux] |
+| 0x3_0024, 0x3_0028 | the UART's baud rate divisors, whole and 64ths (Arm DDI 0183) |
+| 0xd_0004 + 8n | GPIO n control: 4:0 function; 14 and 15 are UART0's at function 4 [rp1 3.1, Table 4] |
+
+The UART's clock is 115200 x 16 x (whole + 64ths / 64), so the divisors the
+firmware left tell the rate: 26 and 3 for 48 MHz, 27 and 8 for 50 MHz.
+
+## 5. What the board reports
+
+To be filled in by T2.
