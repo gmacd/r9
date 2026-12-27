@@ -1,17 +1,34 @@
 use super::*;
+use crate::arch::{IntrStatus, splx};
 
-/// End the running process with `reason`: mark it dead or a zombie, and
-/// switch to the scheduler.  This never returns.  The machine calls this
-/// from the trap path when an exception from user mode that is not an
-/// interrupt ends the process, and from the IRQ return path when [`kill`]
-/// has marked the process to die.
+/// End the running process with `reason`: close its files, mark it dead or
+/// a zombie, and switch to the scheduler.  This never returns.  The machine
+/// calls this from the trap path when an exception from user mode that is
+/// not an interrupt ends the process, and [`end_if_killed`] calls it when
+/// [`kill`] has marked the process to die.  The caller holds no lock and
+/// nothing the process must release, since its stack is never unwound.
+/// Interrupts are enabled here, whatever state the caller ran in, because
+/// closing the files may sleep.
 pub fn user_died(reason: DeathReason) -> ! {
     let pid = up().expect("user_died: no process to end");
-    let (fdg, cwd) = with_table(|table| die(table, pid, reason));
-    drop(fdg);
-    drop(cwd);
+    splx(IntrStatus::Enabled);
+    close_files(pid);
+    with_table(|table| die(table, pid, reason));
     sched();
     unreachable!("user_died: a dead process was scheduled again");
+}
+
+/// Take the file-descriptor group and the current directory out of the
+/// running process `pid`, in one hold of the table lock, and drop them after
+/// releasing it.  A group's drop closes its files and a Chan's drop closes
+/// its device, and either may sleep, so the process does this while it is
+/// still running, with interrupts enabled, before [`die`] marks it.
+pub(super) fn close_files(pid: Pid) {
+    let files = with_table(|table| {
+        let idx = table.slot_of(pid).expect("close_files: process has no slot");
+        (table.procs[idx].fdg.take(), table.procs[idx].cwd.take())
+    });
+    drop(files);
 }
 
 /// Mark the process `pid` dead with `reason`, in one hold of the table
@@ -24,24 +41,15 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// frees its slot at once.  Either way the process frees its reaped zombie
 /// children, whose parents will not collect them, and gives its live
 /// children to the table by making their parent 0, so they are freed when
-/// they die.  The process takes its file-descriptor group and its current
-/// directory's Chan out of the slot and returns them, so its descriptors
-/// close and its directory reference goes with it: the caller drops them
-/// after releasing the table lock, because a group's drop closes the files
-/// and a Chan's drop closes its device, and either may sleep.
-pub(super) fn die(
-    table: &mut Table,
-    pid: Pid,
-    reason: DeathReason,
-) -> (Option<Arc<FdGroup>>, Option<Arc<Chan>>) {
+/// they die.  [`close_files`] has already emptied the slot of its Chans, so
+/// neither this nor the scheduler ever drops one.
+pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
     let idx = table.slot_of(pid).expect("die: process has no slot");
+    debug_assert!(table.procs[idx].fdg.is_none() && table.procs[idx].cwd.is_none());
     table.procs[idx].reason = reason;
-    let fdg = table.procs[idx].fdg.take();
-    let cwd = table.procs[idx].cwd.take();
     free_children(table, pid);
     let has_parent = table.procs[idx].parent != 0;
     table.procs[idx].state = if has_parent { State::Zombie } else { State::Dead };
-    (fdg, cwd)
 }
 
 /// Free the reaped zombie children of the process `pid` that is dying,
@@ -69,12 +77,11 @@ fn free_children(table: &mut Table, pid: Pid) {
     }
 }
 
-/// Mark the process `pid` to die at its next return to user mode: the
-/// machine's trap path checks the mark on the way back from an interrupt
-/// taken from user mode, and the scheduler checks it when it picks the
-/// process, ending a marked process with a short reason instead of running
-/// it.  A process that is already dead keeps no mark; a process that never
-/// returns to user mode keeps the mark with no effect.
+/// Mark the process `pid` to die at its next return to user mode, where
+/// [`end_if_killed`] ends it.  A process in a system call runs the call to
+/// its end first, and one asleep in a call stays asleep until its own
+/// wakeup.  A process that is already dead keeps no mark.  The mark has no
+/// effect on a kernel process, which never returns to user mode.
 pub fn kill(pid: Pid) {
     with_table(|table| {
         let Some(idx) = table.slot_of(pid) else {
@@ -87,19 +94,23 @@ pub fn kill(pid: Pid) {
     });
 }
 
-/// Whether the process running on this CPU is marked to die at its next
-/// return to user mode, or no process runs: the machine's trap path checks
-/// this on the way back from an interrupt taken from user mode, and the
-/// scheduler checks it when it picks the process, ending a marked process
-/// with a short reason instead of running it.
-pub fn dying() -> bool {
+/// End the process running on this CPU with the reason `killed` when
+/// [`kill`] has marked it to die, and do nothing otherwise.  Every return to
+/// user mode calls this with interrupts masked, and keeps them masked until
+/// user mode is entered, so no mark can be set between the check and the
+/// entry.  The caller holds no lock, and nothing on its stack that must be
+/// released, as [`user_died`] says.
+pub fn end_if_killed() {
     let Some(pid) = up() else {
-        return false;
+        return;
     };
-    with_table(|table| {
-        let idx = table.slot_of(pid).expect("dying: unknown process");
+    let dying = with_table(|table| {
+        let idx = table.slot_of(pid).expect("end_if_killed: unknown process");
         table.procs[idx].dying
-    })
+    });
+    if dying {
+        user_died(DeathReason::from_bytes(b"killed"));
+    }
 }
 
 /// Wait for the process `pid` to die and return its [`DeathReason`], or

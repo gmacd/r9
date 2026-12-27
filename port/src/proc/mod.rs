@@ -17,12 +17,13 @@
 //! CPU or interrupt handler can free or reuse the slot while a switch to it
 //! is in flight.
 //!
-//! A process runs with interrupts enabled: the scheduler switches to it
-//! with them masked, and [`proc_start`](sched::proc_start) unmasks them on
-//! the process's first run, while [`sched`] restores the enabled state on
-//! each switch back.  The scheduler idles with interrupts masked: the wait
-//! ends when an interrupt becomes pending, and the scheduler unmasks after
-//! it returns so the pending handler runs before the next pick.
+//! A process runs with interrupts enabled: the scheduler switches to it with
+//! them masked, and [`proc_start`](sched::proc_start) unmasks them on a
+//! kernel process's first run, and the entry to user mode on a user
+//! process's, while [`sched`] restores the enabled state on each switch
+//! back.  The scheduler idles with interrupts masked: the wait ends when an
+//! interrupt becomes pending, and the scheduler unmasks after it returns so
+//! the pending handler runs before the next pick.
 //!
 //! Preemption: the machine's timer tick marks a reschedule due in the
 //! CPU's [`Mach`](crate::mach::Mach), and the machine's IRQ return path
@@ -54,10 +55,15 @@
 //! no parent is freed at once, a process that dies frees its zombie
 //! children and gives its live children to the table to free when they
 //! die, and the parent sleeps on a rendez in its own slot until a child
-//! dies.  [`kill`] marks a process to die at its next return to user mode:
-//! the machine's trap path checks the mark on the way back from an
-//! interrupt taken from user mode, and the scheduler checks it when it
-//! picks the process, so a marked process never runs user code again.
+//! dies.  [`kill`] marks a process to die at its next return to user mode.
+//! Every path to user mode calls [`end_if_killed`] with interrupts masked:
+//! the return from an interrupt taken from user mode, once the preemption
+//! check is done, the return from a system call, the entry to a new program
+//! in `exec`, and a process's first run.  A marked process therefore
+//! finishes the system call it is in, releasing the locks and memory the
+//! call holds, and never runs user code again.  A process asleep in a call
+//! stays asleep until its own wakeup.  A kernel process never returns to
+//! user mode, so the mark has no effect on it.
 //!
 //! The saved-context type, context creation and switching, kernel stacks
 //! and idle come from [`crate::arch`]; that module's comment says why the
@@ -80,8 +86,8 @@ mod exit;
 mod fork;
 mod sched;
 
-pub use exec::{Loaded, MAX_ARGS, load_image, replace_image};
-pub use exit::{dying, kill, user_died, wait};
+pub use exec::{Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
+pub use exit::{end_if_killed, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 
@@ -252,10 +258,7 @@ pub(crate) struct Proc {
     /// A process made otherwise holds none.
     user_state: Option<usize>,
     /// Set by [`kill`] on a process marked to die at its next return to
-    /// user mode: the machine's trap path checks the mark on the way back
-    /// from an interrupt taken from user mode, and the scheduler checks it
-    /// when it picks the process, so a marked process never runs user code
-    /// again.
+    /// user mode, where [`end_if_killed`] checks the mark.
     dying: bool,
     /// The reason this process died, held in its slot while it is a
     /// [`Zombie`](State::Zombie) until its parent collects it with
@@ -292,8 +295,8 @@ pub(crate) struct Proc {
     /// the directory, which `chdir` changes and a fork shares by
     /// reference, like Plan 9's dot.  A process [`uproc`] makes starts at
     /// `/`; a kernel process holds none.  The process that ends takes the
-    /// Chan out of its slot and drops it with no lock held, as it does
-    /// its [`fdg`](Proc::fdg).
+    /// Chan out of its slot and drops it with interrupts enabled and no
+    /// lock held, as it does its [`fdg`](Proc::fdg).
     cwd: Option<Arc<Chan>>,
     /// The last error the process's calls set, copied out by `errstr`.
     errstr: ErrStr,
@@ -468,8 +471,8 @@ pub fn current_cwd() -> Option<Arc<Chan>> {
 /// in one hold of the table lock: the `chdir` call does this once the new
 /// directory's Chan is made.  The directory the process left goes with
 /// the slot's old reference out and drops after the lock is released, as
-/// [`die`](exit::die) does, because a Chan's drop closes its device and
-/// may sleep.  Panics when no process runs.
+/// [`close_files`](exit::close_files) does, because a Chan's drop closes
+/// its device and may sleep.  Panics when no process runs.
 pub fn set_cwd(cwd: Arc<Chan>) {
     let me = up().expect("set_cwd: no process to update");
     let left = with_table(|table| {

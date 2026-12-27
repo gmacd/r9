@@ -35,6 +35,9 @@ pub const ERR_BADARG: &str = "bad argument";
 /// The error string for a user address the checked copy refuses.
 pub const ERR_BADADDR: &str = "bad address";
 
+/// The error string for a call the kernel has no memory to serve.
+pub const ERR_NOMEM: &str = "out of memory";
+
 /// The error string for an operation the device does not serve.
 pub const ERR_UNSUPPORTED: &str = "unsupported";
 

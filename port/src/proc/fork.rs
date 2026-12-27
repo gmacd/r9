@@ -1,6 +1,6 @@
 use super::sched::proc_start;
 use super::*;
-use crate::arch::{aspace_copy, aspace_free, fork_state, fork_state_free, kstack_alloc};
+use crate::arch::{aspace_copy, fork_state, fork_state_free, kstack_alloc};
 use crate::chan::Chan;
 use crate::dev;
 use crate::devroot;
@@ -132,7 +132,8 @@ pub fn uproc_args(
 /// Without either flag the child shares the caller's table itself.  The
 /// child shares the caller's current directory, like Plan 9's dot: a
 /// `chdir` in either process changes only its own.  On failure everything
-/// made so far is freed and the error returned.  Panics when called with
+/// made so far is freed, the caller's own address space is loaded again, and
+/// the error returned.  Panics when called with
 /// no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
@@ -152,7 +153,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
-            aspace_free(child_aspace);
+            discard_aspace(child_aspace);
             return Err("rfork: cannot make the child's saved state");
         }
     };
@@ -205,7 +206,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         Ok(pid) => Ok(pid),
         Err(err) => {
             fork_state_free(child_state);
-            aspace_free(child_aspace);
+            discard_aspace(child_aspace);
             Err(err)
         }
     }

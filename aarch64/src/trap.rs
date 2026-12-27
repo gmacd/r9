@@ -419,23 +419,25 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 
 /// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
-/// number and arguments from the frame and the frame itself as its handle
-/// — the handle a call that makes a child of the running process builds
-/// the child's saved state from — and the result written back to x0, and
-/// any other synchronous exception from EL0 ends the process with a short
-/// reason.  An `svc` from EL0 runs its dispatch with interrupts enabled,
-/// masked again before the frame is restored, so a long call does not block
-/// the tick and an interrupt taken in the call nests on the stack below the
-/// frame; a call killed while it runs ends at this return, as the IRQ path
-/// ends it.  An `svc` whose dispatch comes back returns through the frame's
-/// link, already the instruction after the `svc`, as the exception saved
-/// it when it was taken: the `exits` call and an unknown number end the
-/// process before the dispatch comes back, so every call that reaches the
-/// return is one that returns.
-/// An FIQ or SError taken from EL0 is a kernel fault, taken as it is from
-/// EL1: an SError is asynchronous and need not belong to the process that
-/// was running, and the kernel never enables FIQ, so both stop the kernel
-/// on the fatal path below, as they do from EL1.
+/// number and arguments from the frame and the frame itself as its handle —
+/// the handle a call that makes a child of the running process builds the
+/// child's saved state from — and the result written back to x0, and any
+/// other synchronous exception from EL0 ends the process with a short
+/// reason.  An IRQ from EL0 that finds the process killed ends it after the
+/// preemption check, so a process killed while it was switched out there
+/// ends as soon as it runs again.  An `svc` from EL0 runs its dispatch with
+/// interrupts enabled, masked again before the frame is restored, so a long
+/// call does not block the tick and an interrupt taken in the call nests on
+/// the stack below the frame; a process killed during the call ends at this
+/// return, once the call has released what it holds.  An `svc` whose
+/// dispatch comes back returns through the frame's link, already the
+/// instruction after the `svc`, as the exception saved it when it was taken:
+/// the `exits` call and an unknown number end the process before the
+/// dispatch comes back, so every call that reaches the return is one that
+/// returns.  An FIQ or SError taken from EL0 is a kernel fault, taken as it
+/// is from EL1: an SError is asynchronous and need not belong to the process
+/// that was running, and the kernel never enables FIQ, so both stop the
+/// kernel on the fatal path below, as they do from EL1.
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
@@ -444,10 +446,10 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
         gic::irq();
-        if from_el0 && port::proc::dying() {
-            port::proc::user_died(port::proc::DeathReason::from_bytes(b"killed"));
-        }
         port::proc::preempt_check();
+        if from_el0 {
+            port::proc::end_if_killed();
+        }
         return;
     }
 
@@ -459,9 +461,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
                 port::syscall::dispatch(frame.x8, args, core::ptr::addr_of!(*frame) as usize);
             port::arch::splhi();
             frame.x0 = result;
-            if port::proc::dying() {
-                port::proc::user_died(port::proc::DeathReason::from_bytes(b"killed"));
-            }
+            port::proc::end_if_killed();
             return;
         }
         port::proc::user_died(user_death_reason(frame));

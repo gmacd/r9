@@ -472,6 +472,7 @@ pub mod global {
     use crate::mcslock::IrqLock;
     use alloc::alloc::{GlobalAlloc, Layout};
     use core::mem;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     const GLOBAL_HEAP_SIZE: usize = 4 * 1024 * 1024;
 
@@ -490,8 +491,12 @@ pub mod global {
     /// [`IrqLock`], that implements the [`GlobalAlloc`] trait.  The lock
     /// masks interrupts while it is held, so an allocation from an
     /// interrupt handler is safe, and a second thread or handler waits
-    /// for the heap instead of taking it away.
-    pub struct GlobalQuickAlloc(IrqLock<QuickFit>);
+    /// for the heap instead of taking it away.  It counts the bytes in use,
+    /// so a caller can check that work it ran gave its memory back.
+    pub struct GlobalQuickAlloc {
+        quick: IrqLock<QuickFit>,
+        used: AtomicUsize,
+    }
 
     impl GlobalQuickAlloc {
         /// Builds the global allocator over `heap`.
@@ -504,7 +509,16 @@ pub mod global {
         pub const unsafe fn new(heap: *mut GlobalHeap) -> Self {
             let block =
                 unsafe { Block::new_from_raw_parts(heap.cast(), mem::size_of::<GlobalHeap>()) };
-            Self(IrqLock::new("global_alloc", QuickFit::new(BumpAlloc::new(block))))
+            Self {
+                quick: IrqLock::new("global_alloc", QuickFit::new(BumpAlloc::new(block))),
+                used: AtomicUsize::new(0),
+            }
+        }
+
+        /// The bytes allocated and not yet freed, as the callers asked for
+        /// them, without the allocator's rounding.
+        pub fn used_bytes(&self) -> usize {
+            self.used.load(Ordering::Relaxed)
         }
 
         /// The process-wide allocator, over its own static heap.
@@ -521,13 +535,23 @@ pub mod global {
 
     unsafe impl GlobalAlloc for GlobalQuickAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            self.0.with(|quick| quick.malloc(layout))
+            let ptr = self.quick.with(|quick| quick.malloc(layout));
+            if !ptr.is_null() {
+                self.used.fetch_add(layout.size(), Ordering::Relaxed);
+            }
+            ptr
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            self.0.with(|quick| quick.free(ptr, layout));
+            self.quick.with(|quick| quick.free(ptr, layout));
+            self.used.fetch_sub(layout.size(), Ordering::Relaxed);
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            self.0.with(|quick| unsafe { quick.realloc(ptr, layout, new_size) })
+            let new = self.quick.with(|quick| unsafe { quick.realloc(ptr, layout, new_size) });
+            if !new.is_null() {
+                self.used.fetch_add(new_size, Ordering::Relaxed);
+                self.used.fetch_sub(layout.size(), Ordering::Relaxed);
+            }
+            new
         }
     }
 }

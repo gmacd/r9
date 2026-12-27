@@ -16,9 +16,9 @@
 //! [`arch_aspace_copy_in`] and [`arch_aspace_free`] mask interrupts themselves
 //! for as long as they hold a user root loaded for walking, and restore the
 //! state they found, so no caller is preempted partway through and resumed
-//! under another space's table.  The other functions that load TTBR0 —
-//! [`arch_aspace_switch`] and [`arch_aspace_fill_text`] — still take their
-//! masking from the caller, as the scheduler masks them across the switch.
+//! under another space's table.  [`arch_aspace_switch`] masks them too, so
+//! the table loaded and the record of it change together.
+//! [`arch_aspace_fill_text`] still takes its masking from the caller.
 //!
 //! The module also keeps track of which user root table is loaded in TTBR0,
 //! or that none is: switching to the kernel's address-space state flushes
@@ -636,15 +636,18 @@ pub unsafe extern "Rust" fn arch_aspace_free(aspace: usize) {
 /// on.  The flush invalidates the whole address space, a superset of the
 /// non-global entries the Arm ARM names for a table switch, and it follows the
 /// TTBR0 write in the order the Arm ARM requires.  Panics when `aspace` names
-/// no space, rather than leave the previous one loaded.  Interrupts must be
-/// masked across the call, as the scheduler does.
+/// no space, rather than leave the previous one loaded.  Interrupts are
+/// masked across the load and the record of it: a switch to a kernel process
+/// between the two would find no user root recorded and skip its flush.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_switch(aspace: usize) {
     let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
         panic!("aspace: switch to unknown address space {aspace}");
     };
+    let status = port::arch::splhi();
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);
+    port::arch::splx(status);
 }
 
 /// Switch the machine to the kernel's address-space state: disable the TTBR0

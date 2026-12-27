@@ -1,6 +1,7 @@
 use super::*;
 use crate::chan::Chan;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// Open the file the path at `path`, a pointer, and `len` its byte length
 /// names, with `mode`, and return the new descriptor, or [`ERR`]: the
@@ -168,18 +169,18 @@ pub(super) fn dup(oldfd: u64, newfd: u64) -> u64 {
     }
 }
 
-/// Read at most `len` bytes from the file the descriptor `fd` names into
-/// the buffer at `buf`, returning the number read, or [`ERR`]: an offset
-/// of -1 reads at the Chan's own offset and advances it by what the read
-/// moved, and any other offset reads there and leaves the Chan's own
-/// offset alone, as Plan 9's pread does.  On a directory an explicit
-/// offset reads at offset 0 or at the Chan's own offset, the only offsets
-/// that keep the record stream aligned, and any other fails.  A request
-/// longer than [`IOUNIT`] is a short read of at most that many bytes,
-/// which callers that need more loop over.  The whole buffer is checked
-/// writable before the device is read, so a bad pointer loses nothing; the
-/// device fills an [`IOUNIT`] kernel buffer and the call copies what it
-/// read out.
+/// Read at most `len` bytes from the file the descriptor `fd` names into the
+/// buffer at `buf`, returning the number read, or [`ERR`]: an offset of -1
+/// reads at the Chan's own offset and advances it by what the read moved,
+/// one reader of a shared Chan at a time, and any other offset reads there
+/// and leaves the Chan's own offset alone, as Plan 9's pread does.  On a
+/// directory an explicit offset reads at offset 0 or at the Chan's own
+/// offset, the only offsets that keep the record stream aligned, and any
+/// other fails.  A request longer than [`IOUNIT`] is a short read of at most
+/// that many bytes, which callers that need more loop over.  The whole
+/// buffer is checked writable before the device is read, so a bad pointer
+/// loses nothing; the device fills a kernel buffer from [`bounce_buffer`]
+/// and the call copies what it read out.
 pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     if len == 0 {
         return 0;
@@ -199,15 +200,16 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     if !own && chan.qid().is_dir() && offset != 0 && offset != chan.offset() {
         return failed(crate::dev::ERR_BADARG);
     }
-    let at = if own { chan.offset() } else { offset };
-    let mut iobuf = alloc::vec![0u8; len];
-    let n = match crate::dev::read(&chan, at, &mut iobuf[..len]) {
+    let mut iobuf = match bounce_buffer(len) {
+        Ok(iobuf) => iobuf,
+        Err(err) => return failed(err),
+    };
+    let read =
+        if own { chan.read_next(&mut iobuf) } else { crate::dev::read(&chan, offset, &mut iobuf) };
+    let n = match read {
         Ok(n) => n,
         Err(err) => return failed(err),
     };
-    if own {
-        chan.advance(n as u64);
-    }
     match crate::umem::copy_out(buf as usize, &iobuf[..n]) {
         Ok(()) => n as u64,
         Err(_) => failed(crate::dev::ERR_BADADDR),
@@ -222,15 +224,25 @@ pub(super) fn transfer_len(len: u64) -> usize {
     len.min(IOUNIT as u64) as usize
 }
 
+/// A zeroed kernel buffer of `len` bytes for one read or write, at most
+/// [`IOUNIT`], from the heap because the kernel stack has no room for it, or
+/// an error when the heap has none.
+fn bounce_buffer(len: usize) -> crate::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| crate::dev::ERR_NOMEM)?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
 /// Write at most `len` bytes from the buffer at `buf` to the file the
 /// descriptor `fd` names, returning the number written, or [`ERR`]: an
-/// offset of -1 writes at the Chan's own offset and advances it by what
-/// the write moved, and any other offset writes there and leaves the
-/// Chan's own offset alone, as Plan 9's pwrite does.  A request longer
-/// than [`IOUNIT`] is a short write of at most that many bytes, which
-/// callers that need more loop over.  The call copies the bytes in
-/// through an [`IOUNIT`] kernel buffer before it asks the device to
-/// write them.
+/// offset of -1 writes at the Chan's own offset and advances it by what the
+/// write moved, each writer of a shared Chan at a range of its own, and any
+/// other offset writes there and leaves the Chan's own offset alone, as Plan
+/// 9's pwrite does.  A request longer than [`IOUNIT`] is a short write of at
+/// most that many bytes, which callers that need more loop over.  The call
+/// copies the bytes into a kernel buffer from [`bounce_buffer`] before it
+/// asks the device to write them.
 pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     if len == 0 {
         return 0;
@@ -243,27 +255,27 @@ pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
         Ok(chan) => chan,
         Err(err) => return failed(err),
     };
-    let own = offset as i64 == -1;
-    let at = if own { chan.offset() } else { offset };
-    let mut iobuf = alloc::vec![0u8; len];
-    if crate::umem::copy_in(buf as usize, &mut iobuf[..len]).is_err() {
+    let mut iobuf = match bounce_buffer(len) {
+        Ok(iobuf) => iobuf,
+        Err(err) => return failed(err),
+    };
+    if crate::umem::copy_in(buf as usize, &mut iobuf).is_err() {
         return failed(crate::dev::ERR_BADADDR);
     }
-    match crate::dev::write(&chan, at, &iobuf[..len]) {
-        Ok(n) => {
-            if own {
-                chan.advance(n as u64);
-            }
-            n as u64
-        }
+    let own = offset as i64 == -1;
+    let written =
+        if own { chan.write_next(&iobuf) } else { crate::dev::write(&chan, offset, &iobuf) };
+    match written {
+        Ok(n) => n as u64,
         Err(err) => failed(err),
     }
 }
 
 /// Move the offset of the file the descriptor `fd` names by `offset`, the
 /// signed move, measured from where `whence` says — [`SEEK_SET`] from the
-/// start, [`SEEK_CUR`] from the current offset — and return the new
-/// offset, or [`ERR`].  On a directory a seek succeeds only as a rewind
+/// start, [`SEEK_CUR`] from the current offset — and return the new offset,
+/// or [`ERR`].  The offset is read and set in one step, so two seeks of a
+/// shared Chan both count.  On a directory a seek succeeds only as a rewind
 /// to offset 0, the only offset that keeps the record stream aligned, and
 /// any other move fails.  Seeking from the end of a file needs the file's
 /// length, which these devices do not serve, so [`SEEK_END`] fails.
@@ -275,14 +287,13 @@ pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> u64 {
         Ok(chan) => chan,
         Err(err) => return failed(err),
     };
-    match seek_from(chan.offset(), offset as i64, whence) {
-        Ok(new) => {
-            if chan.qid().is_dir() && new != 0 {
-                return failed(crate::dev::ERR_BADARG);
-            }
-            chan.set_offset(new);
-            new
-        }
+    let is_dir = chan.qid().is_dir();
+    let moved = chan.seek(|at| match seek_from(at, offset as i64, whence) {
+        Ok(new) if is_dir && new != 0 => Err(crate::dev::ERR_BADARG),
+        result => result,
+    });
+    match moved {
+        Ok(new) => new,
         Err(err) => failed(err),
     }
 }

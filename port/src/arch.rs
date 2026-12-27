@@ -110,6 +110,7 @@ use core::cell::Cell;
 std::thread_local! {
     static TEST_MASKED: Cell<bool> = const { Cell::new(false) };
     static TEST_CPU_ID: Cell<usize> = const { Cell::new(0) };
+    static TEST_LOADED_ASPACE: Cell<Option<AddrSpace>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -218,14 +219,28 @@ unsafe fn arch_aspace_fill_text(
     true
 }
 
+/// The address space this thread's test build has loaded: the one last
+/// switched to, or `None` after a free or a switch to the kernel's state, as
+/// on the real machine.
 #[cfg(test)]
-unsafe fn arch_aspace_free(_aspace: usize) {}
+pub fn test_loaded_aspace() -> Option<AddrSpace> {
+    TEST_LOADED_ASPACE.with(|loaded| loaded.get())
+}
 
 #[cfg(test)]
-unsafe fn arch_aspace_switch(_aspace: usize) {}
+unsafe fn arch_aspace_free(_aspace: usize) {
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
+}
 
 #[cfg(test)]
-unsafe fn arch_aspace_kernel() {}
+unsafe fn arch_aspace_switch(aspace: usize) {
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_kernel() {
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
+}
 
 #[cfg(test)]
 static TEST_FORK_STATE_NEXT: core::sync::atomic::AtomicUsize =
@@ -374,7 +389,8 @@ pub fn aspace_fill_text(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
 }
 
 /// Free `aspace` with every page and table it owns.  Nothing may use the
-/// handle afterwards.
+/// handle afterwards.  No user address space is loaded when this returns, so
+/// a caller that goes back to user mode switches to its own first.
 pub fn aspace_free(aspace: AddrSpace) {
     // SAFETY: the handle came from aspace_make and has not been freed.
     unsafe { arch_aspace_free(aspace.0) };

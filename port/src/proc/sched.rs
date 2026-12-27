@@ -1,4 +1,4 @@
-use super::exit::die;
+use super::exit::{close_files, die, end_if_killed};
 use super::*;
 use crate::arch::{
     AddrSpace, IntrStatus, KStackHandle, aspace_free, aspace_kernel, aspace_switch,
@@ -128,13 +128,22 @@ pub fn sched() {
 /// the same address space this process's copy was made from — name
 /// addresses mapped in it.  The run that enters a saved user state frees
 /// it, so the slot holds none from here on: a later reap of this process
-/// finds no state to free a second time.  The scheduler switches here
-/// with interrupts masked; a process runs with them enabled, and [`sched`]
-/// restores the enabled state on each switch back to the scheduler.
+/// finds no state to free a second time.  A user process [`kill`] marked
+/// before it first ran ends here instead, before its saved state is taken
+/// out of the slot, so the reap frees the state.  The scheduler switches
+/// here with interrupts masked: a kernel process runs with them enabled, a
+/// user process keeps them masked until it enters user mode, which enables
+/// them, and [`sched`] restores the enabled state on each switch back to
+/// the scheduler.
 pub(super) extern "C" fn proc_start() -> ! {
-    crate::arch::splx(IntrStatus::Enabled);
-
     let pid = up().expect("proc_start: no current process");
+    let is_user = TABLE.with(|table| {
+        let idx = table.slot_of(pid).expect("proc_start: unknown process");
+        table.procs[idx].entry.is_none()
+    });
+    if is_user {
+        end_if_killed();
+    }
     let start = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("proc_start: unknown process");
         let proc = &mut table.procs[idx];
@@ -149,14 +158,15 @@ pub(super) extern "C" fn proc_start() -> ! {
     });
     match start {
         Start::Kernel(entry, arg) => {
+            crate::arch::splx(IntrStatus::Enabled);
             entry(arg);
             exit(pid);
         }
         Start::User(entry, sp, args) => {
             // The scheduler loaded the process's address space before the
-            // switch here, so `entry` and `sp` name addresses mapped in it,
-            // and the process runs with interrupts enabled: user mode starts
-            // with them enabled and every general register cleared, except
+            // switch here, so `entry` and `sp` name addresses mapped in it:
+            // user mode starts with interrupts enabled and every general
+            // register cleared, except
             // that a process carrying arguments takes the count in x0 and the
             // pair array's address in x1.
             // SAFETY: as `crate::arch::enter_user`'s and
@@ -188,14 +198,11 @@ enum Start {
     UserState(usize),
 }
 
-/// Exit the running process: mark it dead or a zombie with an empty
-/// reason, drop its file-descriptor group and its current directory
-/// outside the table lock, and switch to the scheduler.  This never
-/// returns.
+/// Exit the running process: close its files, mark it dead or a zombie with
+/// an empty reason, and switch to the scheduler.  This never returns.
 fn exit(pid: Pid) -> ! {
-    let (fdg, cwd) = with_table(|table| die(table, pid, DeathReason::new()));
-    drop(fdg);
-    drop(cwd);
+    close_files(pid);
+    with_table(|table| die(table, pid, DeathReason::new()));
     sched();
     unreachable!("exit: a dead process was scheduled again");
 }
@@ -205,65 +212,21 @@ fn exit(pid: Pid) -> ! {
 /// A reschedule marked due is cleared here, with the tick count the mark
 /// was built from: a mark left standing names no running process's slice,
 /// and the process just picked runs its own slice of [`SLICE_TICKS`] ticks
-/// before the next tick marks one due.
-///
-/// A picked process [`kill`] has marked to die is never run: it is ended
-/// with a short "killed" reason and reaped here, its descriptor group,
-/// current directory, stack and address space dropped outside the table
-/// lock, and the next process picked.  A process is on the run queue only once it has
-/// switched away or never ran, so its slot is safe to free here, and no
-/// process runs while this happens.
+/// before the next tick marks one due.  A process [`kill`] has marked to die
+/// is picked like any other: it may hold locks in the middle of a system
+/// call, so it runs on to its next return to user mode and ends there.
 pub(super) fn pick_next() -> Option<Pid> {
-    loop {
-        let (picked, fdg, cwd) = TABLE.with(|table| {
-            let Some(pid) = table.runq.pop() else {
-                return (Picked::Empty, None, None);
-            };
-            let idx = table.slot_of(pid).expect("scheduler: queued process missing");
-            if table.procs[idx].dying {
-                let (fdg, cwd) = die(table, pid, DeathReason::from_bytes(b"killed"));
-                return (Picked::Killed(pid), fdg, cwd);
-            }
-            let proc = &mut table.procs[idx];
-            debug_assert!(proc.state == State::Ready);
-            proc.state = State::Running;
-            mach().current.store(pid, Ordering::Relaxed);
-            mach().preempt_due.store(false, Ordering::Relaxed);
-            mach().slice_ticks.store(0, Ordering::Relaxed);
-            (Picked::Running(pid), None, None)
-        });
-        match picked {
-            Picked::Empty => return None,
-            Picked::Killed(pid) => {
-                drop(fdg);
-                drop(cwd);
-                if let Some((stack, aspace, state)) = reap(pid) {
-                    if let Some(aspace) = aspace {
-                        aspace_free(aspace);
-                    }
-                    if let Some(stack) = stack {
-                        kstack_release(stack);
-                    }
-                    if let Some(state) = state {
-                        fork_state_free(state);
-                    }
-                }
-            }
-            Picked::Running(pid) => return Some(pid),
-        }
-    }
-}
-
-/// What one pick of [`pick_next`] decided.
-enum Picked {
-    /// The run queue was empty.
-    Empty,
-    /// A process marked to die was picked and ended as killed; the
-    /// scheduler reaps it and picks again.
-    Killed(Pid),
-    /// A process was picked, marked running and the current process of
-    /// this CPU.
-    Running(Pid),
+    TABLE.with(|table| {
+        let pid = table.runq.pop()?;
+        let idx = table.slot_of(pid).expect("scheduler: queued process missing");
+        let proc = &mut table.procs[idx];
+        debug_assert!(proc.state == State::Ready);
+        proc.state = State::Running;
+        mach().current.store(pid, Ordering::Relaxed);
+        mach().preempt_due.store(false, Ordering::Relaxed);
+        mach().slice_ticks.store(0, Ordering::Relaxed);
+        Some(pid)
+    })
 }
 
 /// Free a dead process's stack, address space and saved user state after

@@ -9,4 +9,18 @@ mod global {
             &raw mut HEAP
         })
     };
+
+    /// The bytes of the kernel heap in use.
+    pub fn used_bytes() -> usize {
+        GLOBAL_ALLOCATOR.used_bytes()
+    }
+}
+
+#[cfg(not(test))]
+pub use global::used_bytes;
+
+/// The host tests run on the host's own allocator, which has no count.
+#[cfg(test)]
+pub fn used_bytes() -> usize {
+    0
 }

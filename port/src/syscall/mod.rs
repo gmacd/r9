@@ -33,8 +33,8 @@ const ERR: u64 = u64::MAX;
 const AWAIT_MSG_LEN: usize = 24 + 1 + crate::proc::DEATH_REASON_LEN;
 
 /// The most bytes a read or a write moves through the kernel: the calls
-/// read and write the device through a buffer of this size, and a request
-/// longer than it is a short transfer of this many bytes.
+/// read and write the device through a heap buffer of the request's length,
+/// and a request longer than this is a short transfer of this many bytes.
 const IOUNIT: usize = 8 * 1024;
 
 /// The most bytes the `exec` call reads of an image into its kernel

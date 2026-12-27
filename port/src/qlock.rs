@@ -96,6 +96,9 @@ impl<T> QLock<T> {
                         inner.head = table.procs[idx].qnext;
                         table.procs[idx].qnext = 0;
                     });
+                    if inner.head == 0 {
+                        inner.tail = 0;
+                    }
                     return true;
                 }
                 with_table(|table| {
@@ -274,6 +277,40 @@ mod tests {
             let idx = table.slot_of(second).expect("waiter has a slot");
             assert_eq!(table.procs[idx].state, State::Ready);
         });
+    }
+
+    /// A waiter that takes the lock and leaves nobody behind it empties
+    /// the queue, so the next waiter becomes the head and the release wakes
+    /// it: contend, drain, and contend again.
+    #[test]
+    fn a_drained_queue_takes_waiters_again() {
+        let _guard = setup();
+        let holder = running_process();
+        let first = kproc("first", noop, 0);
+        let second = kproc("second", noop, 0);
+        let lock = QLock::new(0usize);
+
+        lock.acquire();
+        queue_waiter(&lock, first);
+        lock.release();
+        mach().current.store(first, Ordering::Relaxed);
+        lock.acquire();
+        assert_eq!(lock.inner.with(|inner| (inner.head, inner.tail)), (0, 0));
+
+        queue_waiter(&lock, second);
+        assert_eq!(lock.inner.with(|inner| (inner.head, inner.tail)), (second, second));
+        lock.release();
+        with_table(|table| {
+            let idx = table.slot_of(second).expect("waiter has a slot");
+            assert_eq!(table.procs[idx].state, State::Ready);
+        });
+
+        mach().current.store(second, Ordering::Relaxed);
+        lock.acquire();
+        lock.release();
+        mach().current.store(holder, Ordering::Relaxed);
+        lock.with(|value| *value += 1);
+        assert_eq!(lock.with(|value| *value), 1);
     }
 
     /// The queue holds more waiters than a fixed array ever could, in

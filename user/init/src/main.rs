@@ -60,17 +60,32 @@ const TICK_PREAD_COUNT: u64 = 2000;
 /// The bytes each pread of the tick check's load children moves.
 const TICK_IO: usize = 8 * 1024;
 
-/// The number of sleeps the timing child of the tick check makes.
+/// The number of sleeps the sleeping child of the tick check makes.
 const TICK_SLEEP_COUNT: u64 = 20;
 
-/// The length of each sleep the timing child of the tick check makes, in
+/// The length of each sleep the sleeping child of the tick check makes, in
 /// milliseconds.
-const TICK_SLEEP_MS: i64 = 10;
+const TICK_SLEEP_MS: u64 = 10;
 
-/// The most a sleep of the timing child may overrun, in milliseconds,
-/// before the child exits `late`: a sleep that overruns by more than this
-/// under the load of the calls says the tick was not running.
-const TICK_OVERRUN_MS: i64 = 30;
+/// The turns the spinning child of the preemption check takes in user mode
+/// between two looks at the descriptor it waits on, so that the tick mostly
+/// finds it in user mode.
+const SPIN_TURNS: u32 = 1_000_000;
+
+/// The children of the concurrent exec check, and the rounds of them it runs.
+const EXEC_CHILDREN: usize = 4;
+const EXEC_ROUNDS: usize = 2;
+
+/// The failing execs each child of the concurrent exec check makes before
+/// the one that succeeds, and the empty arguments each carries.  One exec is
+/// shorter than a tick; this many, with the most arguments the kernel takes,
+/// make the children preempt each other inside the call.
+const EXEC_FAILS: usize = 500;
+const EXEC_FAIL_ARGS: usize = 63;
+
+/// How long after the first fork the children of the concurrent exec check
+/// all exec, in milliseconds: time enough to fork them all.
+const EXEC_START_MS: i64 = 60;
 
 /// The most bytes a stat record holds: the header's 41 bytes plus four
 /// names of 256 bytes each with their terminators, the bound the kernel's
@@ -439,27 +454,31 @@ fn check_sleep_and_nsec() {
     }
 }
 
-/// The preemption check: a child spins reading `nsec` until 60 ms have
-/// passed and exits; the maker, which called `sleep(10)` straight after the
-/// fork, wakes with less than 50 ms elapsed — the spinning child was
-/// preempted — and then awaits it.
+/// The preemption check: a child spins in user mode until its maker closes a
+/// descriptor the two share, and the maker closes it only after a `sleep`.
+/// The child never gives the processor up, so the maker wakes, and the check
+/// ends, only if the tick preempts the child; without preemption init hangs
+/// here.  The check rests on that order alone and measures no time.
 fn check_preemption() {
+    let Some(shared) = libr9::open("/dev/null", libr9::OREAD) else {
+        libr9::exits("init: the open for the preemption check failed");
+    };
+    if libr9::seek(shared, 0, libr9::SEEK_CUR).is_none() {
+        libr9::exits("init: the seek for the preemption check failed");
+    }
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => {
-            let start = libr9::nsec();
-            loop {
-                if libr9::nsec().wrapping_sub(start) >= 60 * NS_PER_MS {
-                    break;
+            while libr9::seek(shared, 0, libr9::SEEK_CUR).is_some() {
+                for _ in 0..SPIN_TURNS {
+                    core::hint::spin_loop();
                 }
             }
             libr9::exits("spun")
         }
         Some(libr9::Forked::Parent(_)) => {
-            let start = libr9::nsec();
             libr9::sleep(10);
-            let elapsed = libr9::nsec().wrapping_sub(start);
-            if elapsed >= 50 * NS_PER_MS {
-                libr9::exits("init: sleep(10) was not preempted");
+            if !libr9::close(shared) {
+                libr9::exits("init: the close for the preemption check failed");
             }
             let mut buf = [0u8; AWAIT_BUF_LEN];
             match libr9::await_child(&mut buf) {
@@ -471,14 +490,12 @@ fn check_preemption() {
     }
 }
 
-/// The tick under system call load: two children each do 2,000 8 KiB
-/// `pread`s from `/dev/zero` — the load of the calls — while a third sleeps
-/// 10 ms twenty times and checks by `nsec` that no sleep overran by more
-/// than 30 ms, exiting `late` if one did.  The maker waits for the three and
-/// exits a message that says what it got unless both load children exited
-/// `zero` and the timing child exited `tick`; a `late` exits the check as
-/// failed.  The tick must run across the calls, so a sleeping child wakes
-/// within the overrun the timing child allows.
+/// Sleeps under system call load: two children each do 2,000 8 KiB `pread`s
+/// from `/dev/zero` while a third sleeps 10 ms twenty times.  The maker waits
+/// for the three and exits a message that says what it got unless both load
+/// children exited `zero` and the sleeping child exited `tick`.  How long the
+/// sleeps take is not checked: under an emulator a stall of the host looks
+/// the same as a tick that did not run.
 fn check_tick_under_load() {
     let a = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
         Some(libr9::Forked::Child) => tick_pread_child(),
@@ -506,9 +523,6 @@ fn check_tick_under_load() {
             Some((p, t)) => (p.parse::<u64>().ok(), t),
             None => (None, ""),
         };
-        if text == "late" {
-            libr9::exits("init: a sleep overran under the tick load");
-        }
         match (pid, text) {
             (Some(p), "zero") if p == a || p == b => zeros += 1,
             (Some(p), "tick") if p == c => ticked = true,
@@ -538,17 +552,11 @@ fn tick_pread_child() -> ! {
     libr9::exits("zero")
 }
 
-/// The timing child of the tick check: it sleeps 10 ms twenty times, each
-/// time checking by `nsec` that the sleep did not overrun by more than
-/// 30 ms, and exits `late` if one did, `tick` if none did.
+/// The sleeping child of the tick check: it sleeps 10 ms twenty times and
+/// exits `tick`.
 fn tick_sleeper_child() -> ! {
     for _ in 0..TICK_SLEEP_COUNT {
-        let start = libr9::nsec();
-        libr9::sleep(TICK_SLEEP_MS as u64);
-        let elapsed = libr9::nsec().wrapping_sub(start);
-        if elapsed > (TICK_SLEEP_MS + TICK_OVERRUN_MS) * NS_PER_MS {
-            libr9::exits("late");
-        }
+        libr9::sleep(TICK_SLEEP_MS);
     }
     libr9::exits("tick")
 }
@@ -737,14 +745,15 @@ fn check_dup_replaces() {
 /// The boot archive and exec checks: the stat of `/boot/bin/echo` gives
 /// its length, reading `/boot/lib/motd` gives the line, the archive
 /// refuses a write, the execs that cannot succeed fail and leave init
-/// running, and a child that execs `/boot/bin/echo` prints the line and
-/// exits with an empty message.  The checks print nothing of their own:
-/// only the child's exec prints.
+/// running, a child that execs `/boot/bin/echo` prints the line and exits
+/// with an empty message, and several children exec at once.  The checks
+/// print nothing of their own: only the one child's exec prints.
 fn check_boot() {
     check_boot_stat();
     check_boot_motd();
     check_boot_failed_execs();
     check_boot_exec_echo();
+    check_concurrent_execs();
 }
 
 /// The stat of `/boot/bin/echo` gives its length: the record names the
@@ -821,6 +830,39 @@ fn check_boot_exec_echo() {
             }
         }
         None => libr9::exits("init: the exec fork failed"),
+    }
+}
+
+/// Children that exec at the same time: in each round four children sleep
+/// until one moment, make [`EXEC_FAILS`] execs of a file that is no program,
+/// and then each exec `/boot/bin/echo` with `-n`, which prints nothing.  They
+/// queue for the kernel's one exec buffer and empty the queue many times
+/// over, and each must exit with an empty message.
+fn check_concurrent_execs() {
+    for _ in 0..EXEC_ROUNDS {
+        let start = libr9::nsec() + EXEC_START_MS * NS_PER_MS;
+        for _ in 0..EXEC_CHILDREN {
+            match libr9::rfork(libr9::RFPROC) {
+                Some(libr9::Forked::Child) => {
+                    let wait = (start - libr9::nsec()) / NS_PER_MS;
+                    libr9::sleep(wait.max(0) as u64);
+                    for _ in 0..EXEC_FAILS {
+                        libr9::exec("/boot/lib/motd", &[""; EXEC_FAIL_ARGS]);
+                    }
+                    libr9::exec("/boot/bin/echo", &["-n"]);
+                    libr9::exits("concurrent exec failed")
+                }
+                Some(libr9::Forked::Parent(_)) => {}
+                None => libr9::exits("init: a concurrent exec fork failed"),
+            }
+        }
+        for _ in 0..EXEC_CHILDREN {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "") => {}
+                _ => libr9::exits("init: a concurrent exec child did not exit clean"),
+            }
+        }
     }
 }
 

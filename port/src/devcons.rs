@@ -47,6 +47,19 @@ impl fmt::Write for UartWriter<'_> {
     }
 }
 
+/// Write `bytes` to the console in one hold of the console lock, which
+/// masks interrupts until the UART has taken them all: a caller with much to
+/// write calls this with a little at a time.
+pub fn write_bytes(bytes: &[u8]) {
+    CONS.with(|cons| {
+        if let Some(uart) = *cons {
+            for &b in bytes {
+                putb(uart, b);
+            }
+        }
+    });
+}
+
 pub fn print(args: fmt::Arguments) {
     // XXX: Just for testing.
     use fmt::Write;

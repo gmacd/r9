@@ -12,7 +12,12 @@
 //!
 //! A write prints the valid UTF-8 prefix of its bytes and returns the
 //! prefix's length: bytes that are not valid UTF-8 are not printed, and
-//! the writer is told how many of its bytes went out.
+//! the writer is told how many of its bytes went out.  The bytes go out
+//! [`WRITE_CHUNK`] at a time, so interrupts are not masked for the length of a
+//! long write, and a qlock held across the whole write keeps another
+//! process's write out of the middle of it.  The kernel's own prints do not
+//! take the qlock, since they come from interrupt handlers too, so one can
+//! land between two chunks.
 //!
 //! The discipline holds one line in one global buffer, and a qlock
 //! serialises readers: the read path holds the qlock for the length of
@@ -50,6 +55,11 @@ const CONSOLE_CHILDREN: [(Qid, &str); 3] = [
 
 /// The most bytes a cooked line holds, not counting its terminator.
 pub const LINE_LEN: usize = 256;
+
+/// The most bytes of a write that go out in one hold of the console lock,
+/// which masks interrupts: at 115200 baud this many take about 6 ms, less
+/// than a tick, or twice that when every one is a newline.
+const WRITE_CHUNK: usize = 64;
 
 /// The bytes the discipline acts on: backspace erases, `^U` kills the
 /// line, `^D` ends the file at the start of a line, and a newline ends
@@ -120,7 +130,8 @@ impl Dev for Console {
                     Ok(text) => text,
                     Err(e) => core::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or(""),
                 };
-                devcons::print(format_args!("{}", text));
+                WRITERS
+                    .with(|_| text.as_bytes().chunks(WRITE_CHUNK).for_each(devcons::write_bytes));
                 Ok(text.len())
             }
             NULL_PATH | ZERO_PATH => Ok(buf.len()),
@@ -238,6 +249,10 @@ static LINE: IrqLock<Line> = IrqLock::new("line", Line { buf: [0; LINE_LEN], len
 /// on the input queue's single sleeper.
 static READERS: QLock<()> = QLock::new(());
 
+/// The qlock that serialises console writers, held for the length of one
+/// write.
+static WRITERS: QLock<()> = QLock::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +265,29 @@ mod tests {
             line.len = 0;
             line.eof = false;
         });
+    }
+
+    /// A UART that records the bytes written to it.
+    struct Recorder(std::sync::Mutex<Vec<u8>>);
+
+    static RECORDER: Recorder = Recorder(std::sync::Mutex::new(Vec::new()));
+
+    impl devcons::Uart for Recorder {
+        fn putb(&self, b: u8) {
+            self.0.lock().expect("the recorder").push(b);
+        }
+
+        fn getb(&self) -> Option<u8> {
+            None
+        }
+    }
+
+    /// Put the table back to its boot state and make a running process in it,
+    /// which a write needs to take the writers' qlock.
+    fn running_process() {
+        crate::proc::reset_for_test();
+        let pid = crate::proc::kproc("writer", |_| {}, 0);
+        crate::mach::mach().current.store(pid, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The bytes of the line the discipline holds.
@@ -412,6 +450,8 @@ mod tests {
     /// its bytes went out.
     #[test]
     fn write_returns_the_length_of_the_bytes_it_prints() {
+        let _lock = crate::proc::lock_for_test();
+        running_process();
         let chan_cons =
             Chan::new(crate::dev::CONSOLE, Qid { path: CONS_PATH, version: 0, ty: 0 }, b"cons", 0);
         assert_eq!(Console.write(&chan_cons, 0, b"ok"), Ok(2));
@@ -419,5 +459,28 @@ mod tests {
         assert_eq!(Console.write(&chan_cons, 0, b"\xff"), Ok(0));
         assert_eq!(Console.write(&chan_cons, 0, b"a\xe2\x82"), Ok(1));
         assert_eq!(Console.write(&chan_cons, 0, b""), Ok(0));
+        crate::proc::reset_for_test();
+    }
+
+    /// A write longer than a chunk goes out whole and in order, a newline
+    /// with a carriage return before it.
+    #[test]
+    fn a_long_write_goes_out_in_chunks() {
+        let _lock = crate::proc::lock_for_test();
+        running_process();
+        let chan =
+            Chan::new(crate::dev::CONSOLE, Qid { path: CONS_PATH, version: 0, ty: 0 }, b"cons", 0);
+        let mut text = [b'a'; 3 * WRITE_CHUNK + 1];
+        text[WRITE_CHUNK] = b'\n';
+        text[3 * WRITE_CHUNK] = b'z';
+
+        devcons::Console::set_uart(&RECORDER);
+        assert_eq!(Console.write(&chan, 0, &text), Ok(text.len()));
+
+        let written = RECORDER.0.lock().expect("the recorder").clone();
+        let mut want = text.to_vec();
+        want.insert(WRITE_CHUNK, b'\r');
+        assert_eq!(written, want);
+        crate::proc::reset_for_test();
     }
 }

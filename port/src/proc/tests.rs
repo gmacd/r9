@@ -1,4 +1,4 @@
-use super::exit::{collect_zombie, die};
+use super::exit::{close_files, collect_zombie, die};
 use super::sched::{pick_next, reap};
 use super::*;
 
@@ -484,6 +484,83 @@ fn a_dying_parent_frees_its_zombie_children() {
     with_table(|table| {
         assert!(table.slot_of(un_reaped).is_none());
     });
+
+    reset_for_test();
+}
+
+/// A process marked to die is picked and run like any other, so it reaches
+/// the end of the system call it was switched out in: the scheduler neither
+/// ends it nor frees its slot.
+#[test]
+fn a_killed_process_is_still_picked() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let pid = kproc("marked", noop, 0);
+    kill(pid);
+
+    assert_eq!(pick_next(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Running);
+        assert!(table.procs[idx].dying);
+    });
+
+    reset_for_test();
+}
+
+/// A process that ends closes its files while it is still running: once
+/// `close_files` returns, the device's closes have run, the slot holds no
+/// Chan, and the process is not yet marked dead.
+#[test]
+fn files_close_before_the_process_is_marked_dead() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let counted = |path| {
+        let qid = crate::chan::Qid { path, version: 0, ty: 0 };
+        Chan::new(crate::dev::COUNTING, qid, b"counted", 0)
+    };
+    let pid = kproc("files", noop, 0);
+    assert_eq!(pick_next(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        let fdg = FdGroup::with_std(counted(1), counted(2), counted(3));
+        table.procs[idx].fdg = Some(Arc::new(fdg));
+        table.procs[idx].cwd = Some(counted(4));
+    });
+
+    let before = crate::chan::tests::closes();
+    close_files(pid);
+
+    assert_eq!(crate::chan::tests::closes(), before + 4);
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert!(table.procs[idx].fdg.is_none() && table.procs[idx].cwd.is_none());
+        assert_eq!(table.procs[idx].state, State::Running);
+    });
+
+    reset_for_test();
+}
+
+/// Discarding the address space of a failed call loads the running
+/// process's own again, and for a kernel process loads none.
+#[test]
+fn discarding_an_aspace_loads_the_callers_own() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let own = crate::arch::aspace_make().expect("a space");
+    let kernel = kproc("kernel", noop, 0);
+    let user = uproc("user", own, Segments::new(), 0, 0, None);
+
+    assert_eq!(pick_next(), Some(kernel));
+    discard_aspace(crate::arch::aspace_make().expect("a space"));
+    assert_eq!(crate::arch::test_loaded_aspace(), None);
+
+    assert_eq!(pick_next(), Some(user));
+    discard_aspace(crate::arch::aspace_make().expect("a space"));
+    assert_eq!(crate::arch::test_loaded_aspace(), Some(own));
 
     reset_for_test();
 }

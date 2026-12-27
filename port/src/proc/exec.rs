@@ -1,6 +1,7 @@
 use super::*;
 use crate::arch::{
-    aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, splhi, splx,
+    aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, aspace_switch, splhi,
+    splx,
 };
 use crate::elf::{self, Executable, MACHINE, PF_X};
 use crate::mem::PAGE_SIZE_4K;
@@ -32,8 +33,8 @@ pub struct Loaded {
 /// never writable, and filled through the text path; every other segment
 /// becomes a data segment, mapped read-write and never executable, and the
 /// tail of one whose memory size exceeds its file size is left zeroed by
-/// the mapping.  On any failure the address space built so far is freed and
-/// the error returned.
+/// the mapping.  On any failure the address space built so far is discarded
+/// with [`discard_aspace`] and the error returned.
 pub fn load_image(image: &[u8], args: &[&[u8]]) -> crate::Result<Loaded> {
     let exec = Executable::parse(image, MACHINE)?;
     let aspace = aspace_make().ok_or("load: cannot make the address space")?;
@@ -51,7 +52,7 @@ pub fn load_image(image: &[u8], args: &[&[u8]]) -> crate::Result<Loaded> {
     let segments = match result {
         Ok(segments) => segments,
         Err(err) => {
-            aspace_free(aspace);
+            discard_aspace(aspace);
             return Err(err);
         }
     };
@@ -59,12 +60,24 @@ pub fn load_image(image: &[u8], args: &[&[u8]]) -> crate::Result<Loaded> {
     let (sp, argc, argv) = match place_args(aspace, stack, args) {
         Ok(placed) => placed,
         Err(err) => {
-            aspace_free(aspace);
+            discard_aspace(aspace);
             return Err(err);
         }
     };
 
     Ok(Loaded { aspace, segments, entry: exec.entry(), sp, argc, argv })
+}
+
+/// Free `aspace`, a space built for a call that has failed, and load the
+/// running process's own space again.  The free leaves the machine with no
+/// user space loaded, and the failed call goes back to user mode without
+/// passing through the scheduler, which would load it.  A kernel process has
+/// no space to load, so for one this only frees.
+pub fn discard_aspace(aspace: AddrSpace) {
+    aspace_free(aspace);
+    if let Some(own) = current_aspace() {
+        aspace_switch(own);
+    }
 }
 
 /// Place `args` at the top of the new stack: each argument's bytes copied
