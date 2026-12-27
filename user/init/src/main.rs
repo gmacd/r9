@@ -1,8 +1,8 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep, nsec, preemption, tick, stat, boot archive and pipe checks — each leaving the
-//! data segment where it found it — then forks four children — one exits `one`, one
-//! `two`, one
+//! the brk, sleep, nsec, preemption, tick, stat, boot archive, pipe and
+//! name-space checks — each leaving the data segment where it found it —
+//! then forks four children — one exits `one`, one `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
 //! static, checks it sees the value the fork copied, changes its own copy
 //! of it, and exits `ok`, so the third exits `three` only if its
@@ -125,6 +125,7 @@ extern "C" fn main() {
     check_stat();
     check_boot();
     check_pipes();
+    check_namespace();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -1381,5 +1382,354 @@ fn echo_lines() {
         if !libr9::write_all(1, &out[..ECHO_PREFIX.len() + n]) {
             libr9::exits("init: echo write failed");
         }
+    }
+}
+
+/// The name-space checks: `#` names, binds, unions and their order, and the
+/// groups `rfork` shares, copies and replaces.  They print nothing of their
+/// own but the one exec's line.
+fn check_namespace() {
+    check_hash_cons();
+    check_opens_of_dev_are_apart();
+    check_bind_bin();
+    check_bind_union_before();
+    check_chdir_under_a_bind();
+    check_bind_order();
+    check_bind_deep();
+    check_bind_mismatch();
+    check_rfnameg_binds_private();
+    check_shared_bind();
+    check_rfcnameg_sees_no_binds();
+    check_bind_union_fills();
+}
+
+/// `#c/cons` opens: the `#` name attaches to the console's root and walks
+/// the file there.  After a `chdir` to `#c` a relative path is walked there
+/// too, and a `..` stops at the device.
+fn check_hash_cons() {
+    let cons = match libr9::open("#c/cons", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: open of #c/cons failed"),
+    };
+    if !libr9::close(cons) {
+        libr9::exits("init: close of #c/cons failed");
+    }
+    if !libr9::chdir("#c") {
+        libr9::exits("init: the chdir to #c failed");
+    }
+    check_open_is_named("../null", "#c/null");
+    if !libr9::chdir("/") {
+        libr9::exits("init: the chdir back to / failed");
+    }
+}
+
+/// `path` opens, and `fd2path` gives `name` for it.
+fn check_open_is_named(path: &str, name: &str) {
+    let fd = match libr9::open(path, libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of a named file failed"),
+    };
+    let mut buf = [0u8; PATH_BUF_LEN];
+    match libr9::fd2path(fd, &mut buf) {
+        Some(n) if &buf[..n] == name.as_bytes() => {}
+        _ => libr9::exits("init: fd2path did not give the path walked"),
+    }
+    if !libr9::close(fd) {
+        libr9::exits("init: the close of a named file failed");
+    }
+}
+
+/// Two opens of `/dev`, a mount point, read apart: the second starts at
+/// the beginning when the first is at the end.
+fn check_opens_of_dev_are_apart() {
+    let (first, second) =
+        match (libr9::open("/dev", libr9::OREAD), libr9::open("/dev", libr9::OREAD)) {
+            (Some(first), Some(second)) => (first, second),
+            _ => libr9::exits("init: the two opens of /dev failed"),
+        };
+    for fd in [first, second] {
+        let mut buf = [0u8; STAT_BUF_LEN];
+        if libr9::read_dir(fd, &mut buf, |_| {}) != Some(DEV_FILES.len()) {
+            libr9::exits("init: an open of /dev did not read from the start");
+        }
+        if !libr9::close(fd) {
+            libr9::exits("init: the close of /dev failed");
+        }
+    }
+}
+
+/// `bind /boot/bin /bin` makes the archive's `bin` directory the whole of
+/// `/bin`: a child execs `/bin/echo` and prints its line, and the `fd2path`
+/// of `/bin/echo` opened for reading gives the name the file was reached
+/// by.
+fn check_bind_bin() {
+    if !libr9::bind("/boot/bin", "/bin", libr9::MREPL) {
+        libr9::exits("init: the bind of /boot/bin onto /bin failed");
+    }
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            libr9::exec("/bin/echo", &["hello", "from", "bind"]);
+            libr9::exits("init: the exec of /bin/echo failed")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "") => {}
+                _ => libr9::exits("init: the /bin/echo child did not exit with an empty message"),
+            }
+        }
+        None => libr9::exits("init: the bind exec fork failed"),
+    }
+    let echo = match libr9::open("/bin/echo", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of /bin/echo under the bind failed"),
+    };
+    let mut path = [0u8; PATH_BUF_LEN];
+    match libr9::fd2path(echo, &mut path) {
+        Some(n) if &path[..n] == b"/bin/echo" => {}
+        _ => libr9::exits("init: fd2path did not give /bin/echo"),
+    }
+    if !libr9::close(echo) {
+        libr9::exits("init: the close of /bin/echo under the bind failed");
+    }
+}
+
+/// `MBEFORE /dev /bin` puts the console before the archive in the union
+/// mounted on `/bin`: `/bin/cons` opens and `/bin/echo` opens, the console
+/// walking the one the archive the other.
+fn check_bind_union_before() {
+    if !libr9::bind("/dev", "/bin", libr9::MBEFORE) {
+        libr9::exits("init: the before bind of /dev onto /bin failed");
+    }
+    check_union_finds("/bin/cons");
+    check_union_finds("/bin/echo");
+}
+
+/// After `chdir("/bin")`, a mount point, a relative open walks the union
+/// and is named under `/bin`.
+fn check_chdir_under_a_bind() {
+    if !libr9::chdir("/bin") {
+        libr9::exits("init: the chdir to /bin failed");
+    }
+    check_open_is_named("cons", "/bin/cons");
+    check_open_is_named("echo", "/bin/echo");
+    if !libr9::chdir("/") {
+        libr9::exits("init: the chdir back to / failed");
+    }
+}
+
+/// `MAFTER / /boot` adds the root's directories to `/boot` behind its own:
+/// `/boot/tmp` is there, and `/boot/bin` is still the archive's and not the
+/// root's empty one.  `MBEFORE` puts the empty one first.  A child does
+/// this in a fresh group, where nothing else is bound.
+fn check_bind_order() {
+    match libr9::rfork(libr9::RFPROC | libr9::RFCNAMEG) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::bind("/", "/boot", libr9::MAFTER) {
+                libr9::exits("init: the after bind of / onto /boot failed");
+            }
+            check_union_finds("/boot/tmp");
+            check_union_finds("/boot/bin/echo");
+            if !libr9::bind("/", "/boot", libr9::MBEFORE) {
+                libr9::exits("init: the before bind of / onto /boot failed");
+            }
+            check_union_finds("/boot/lib/motd");
+            if libr9::open("/boot/bin/echo", libr9::OREAD).is_some() {
+                libr9::exits("init: the before bind did not come first");
+            }
+            if libr9::bind("/", "/boot", libr9::MBEFORE | libr9::MAFTER) {
+                libr9::exits("init: a bind both before and after was made");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the bind order child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: the bind order fork failed"),
+    }
+}
+
+/// `bind /boot /env` serves the archive two directories down: a file of a
+/// directory of the archive opens under `/env` and is named there.
+fn check_bind_deep() {
+    if !libr9::bind("/boot", "/env", libr9::MREPL) {
+        libr9::exits("init: the bind of /boot onto /env failed");
+    }
+    check_open_is_named("/env/lib/motd", "/env/lib/motd");
+    check_open_is_named("/env/bin/echo", "/env/bin/echo");
+}
+
+/// One file of a union opens: the walk asks the members in
+/// order and the first whose device holds the file wins.
+fn check_union_finds(path: &str) {
+    let fd = match libr9::open(path, libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of the union file failed"),
+    };
+    if !libr9::close(fd) {
+        libr9::exits("init: the close of the union file failed");
+    }
+}
+
+/// A file binds only onto a file: the file onto `/bin` fails with
+/// the mismatch string, and the union on `/bin` still serves its files.
+fn check_bind_mismatch() {
+    if libr9::bind("/boot/lib/motd", "/bin", libr9::MREPL) {
+        libr9::exits("init: the file onto the directory was bound");
+    }
+    let mut err = [0u8; ERR_BUF_LEN];
+    if libr9::errstr(&mut err) != Some("bind: file and directory mismatch") {
+        libr9::exits("init: the error string after the mismatch was wrong");
+    }
+    check_union_finds("/bin/echo");
+}
+
+/// A child with `RFNAMEG` binds in a group of its own: it opens the file
+/// under its bind, and the parent finds no bind of its own on `/tmp` and
+/// keeps the one it made on `/srv`.
+fn check_rfnameg_binds_private() {
+    if !libr9::bind("/boot/lib", "/srv", libr9::MREPL) {
+        libr9::exits("init: the bind of /boot/lib onto /srv failed");
+    }
+    match libr9::rfork(libr9::RFPROC | libr9::RFNAMEG) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::bind("/boot/bin", "/tmp", libr9::MREPL) {
+                libr9::exits("init: the child's bind of /boot/bin onto /tmp failed");
+            }
+            let echo = match libr9::open("/tmp/echo", libr9::OREAD) {
+                Some(fd) => fd,
+                None => libr9::exits("init: the child's open of /tmp/echo failed"),
+            };
+            if !libr9::close(echo) {
+                libr9::exits("init: the child's close of /tmp/echo failed");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the RFNAMEG child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: the RFNAMEG fork failed"),
+    }
+    let motd = match libr9::open("/srv/motd", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of /srv/motd failed"),
+    };
+    if !libr9::close(motd) {
+        libr9::exits("init: the close of /srv/motd failed");
+    }
+    if libr9::open("/tmp/echo", libr9::OREAD).is_some() {
+        libr9::exits("init: the parent saw the child's bind");
+    }
+}
+
+/// A child without `RFNAMEG` binds in the shared group: the parent finds
+/// the child's bind of `/boot/lib` onto `/mnt`.
+fn check_shared_bind() {
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::bind("/boot/lib", "/mnt", libr9::MREPL) {
+                libr9::exits("init: the shared child's bind failed");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the shared child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: the shared bind fork failed"),
+    }
+    let motd = match libr9::open("/mnt/motd", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of /mnt/motd under the child's bind failed"),
+    };
+    if !libr9::close(motd) {
+        libr9::exits("init: the close of /mnt/motd failed");
+    }
+}
+
+/// A child with `RFCNAMEG` starts with a fresh boot group: it does not
+/// see the parent's binds, and the boot group's own `/dev` still serves
+/// the console.
+fn check_rfcnameg_sees_no_binds() {
+    match libr9::rfork(libr9::RFPROC | libr9::RFCNAMEG) {
+        Some(libr9::Forked::Child) => {
+            if libr9::open("/srv/motd", libr9::OREAD).is_some() {
+                libr9::exits("init: the RFCNAMEG child saw the parent's bind");
+            }
+            let cons = match libr9::open("/dev/cons", libr9::OREAD) {
+                Some(fd) => fd,
+                None => libr9::exits("init: the RFCNAMEG child's open of /dev/cons failed"),
+            };
+            if !libr9::close(cons) {
+                libr9::exits("init: the RFCNAMEG child's close failed");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the RFCNAMEG child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: the RFCNAMEG fork failed"),
+    }
+}
+
+/// Binding until the union is full fails cleanly: a child with `RFNAMEG`
+/// fills the union on `/tmp` to its most members — the archive's `bin` and
+/// `lib` and six more directories — and the next bind fails with the
+/// out-of-memory string while `/tmp` still serves the archive's files.
+/// The child's group leaves the parent's untouched: the parent finds no
+/// bind on `/tmp`.
+fn check_bind_union_fills() {
+    match libr9::rfork(libr9::RFPROC | libr9::RFNAMEG) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::bind("/boot/bin", "/tmp", libr9::MREPL) {
+                libr9::exits("init: the filling child's first bind failed");
+            }
+            for place in ["/boot/lib", "/boot", "/proc", "/fd", "/env", "/", "/srv"] {
+                if !libr9::bind(place, "/tmp", libr9::MBEFORE) {
+                    libr9::exits("init: a bind of the filling child failed too early");
+                }
+            }
+            if libr9::bind("/mnt", "/tmp", libr9::MBEFORE) {
+                libr9::exits("init: the bind past the full union was made");
+            }
+            let mut err = [0u8; ERR_BUF_LEN];
+            if libr9::errstr(&mut err) != Some("out of memory") {
+                libr9::exits("init: the error string after the full union was wrong");
+            }
+            let echo = match libr9::open("/tmp/echo", libr9::OREAD) {
+                Some(fd) => fd,
+                None => libr9::exits("init: the full union no longer serves /tmp/echo"),
+            };
+            if !libr9::close(echo) {
+                libr9::exits("init: the filling child's close failed");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the filling child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: the filling fork failed"),
+    }
+    if libr9::open("/tmp/echo", libr9::OREAD).is_some() {
+        libr9::exits("init: the parent saw the filling child's bind");
     }
 }

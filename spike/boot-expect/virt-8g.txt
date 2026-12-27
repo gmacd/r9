@@ -13,5 +13,6 @@ init: hello
 dup: ok
 hello from exec
 pipeline check
+hello from bind
 echo: ping
 init: exited: init: 4 children ok

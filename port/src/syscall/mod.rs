@@ -82,6 +82,7 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         DUP => dup(args[0], args[1]),
         EXEC => exec(args[0], args[1], args[2], args[3]),
         PIPE => pipe(args[0]),
+        BIND => bind(args[0], args[1], args[2], args[3], args[4]),
         _ => unknown(),
     }
 }

@@ -6,9 +6,10 @@
 //! `null` reads the end of the file and discards writes; `zero` reads
 //! zeros and discards writes.
 //!
-//! The console also serves the one directory the root delegates to it,
-//! `/dev`: the directory's stat is named `dev` while its qid stays the
-//! root's, and a read of it lists the three files.
+//! The console also serves its own root directory, the one `#c` attaches
+//! to and the boot name-space binds onto `/dev`: the directory's stat is
+//! named with the last component of the Chan's name and carries the
+//! directory bits, and a read of it lists the three files.
 //!
 //! A write prints the valid UTF-8 prefix of its bytes and returns the
 //! prefix's length: bytes that are not valid UTF-8 are not printed, and
@@ -26,7 +27,7 @@
 //! panicking on the input queue's single sleeper.  A line longer than
 //! [`LINE_LEN`] bytes keeps its first [`LINE_LEN`] bytes.
 
-use crate::chan::{Chan, Qid};
+use crate::chan::{Chan, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED};
 use crate::devcons;
 use crate::mcslock::IrqLock;
@@ -35,6 +36,14 @@ use crate::syscall::{ORDWR, OREAD, OWRITE};
 
 /// The console device: the files of `#c`.
 pub struct Console;
+
+/// The qid of the console's root directory: the directory `#c` attaches
+/// to and the boot name-space binds onto `/dev`.  Its path number is the
+/// `cons` file's, and the directory bit tells it from the file, which the
+/// stat, the read and the open branch on before they match by path.
+pub fn root_qid() -> Qid {
+    Qid { path: CONS_PATH, version: 0, ty: QTDIR }
+}
 
 /// The path number of the console's `cons` file.
 pub const CONS_PATH: u64 = 1;
@@ -45,9 +54,12 @@ pub const NULL_PATH: u64 = 2;
 /// The path number of the console's `zero` file.
 pub const ZERO_PATH: u64 = 3;
 
+/// The most children the console's root directory holds.
+pub const CHILDREN_MAX: usize = 3;
+
 /// The console's files, by the qid the device gives them and their
 /// names: the one list the walk, the stat and the directory read share.
-const CONSOLE_CHILDREN: [(Qid, &str); 3] = [
+const CONSOLE_CHILDREN: [(Qid, &str); CHILDREN_MAX] = [
     (Qid { path: CONS_PATH, version: 0, ty: 0 }, "cons"),
     (Qid { path: NULL_PATH, version: 0, ty: 0 }, "null"),
     (Qid { path: ZERO_PATH, version: 0, ty: 0 }, "zero"),
@@ -69,6 +81,11 @@ const KILL: u8 = 0x15;
 const EOF: u8 = 0x04;
 
 impl Dev for Console {
+    /// The console has one root and takes no attach spec.
+    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
+        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    }
+
     fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
         CONSOLE_CHILDREN
             .iter()
@@ -80,7 +97,8 @@ impl Dev for Console {
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
         let qid = chan.qid();
         let name = if qid.is_dir() {
-            "dev"
+            core::str::from_utf8(crate::devroot::last_component(chan.name()))
+                .map_err(|_| ERR_NOENT)?
         } else {
             CONSOLE_CHILDREN
                 .iter()

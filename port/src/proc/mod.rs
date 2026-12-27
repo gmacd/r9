@@ -298,6 +298,13 @@ pub(crate) struct Proc {
     /// Chan out of its slot and drops it with interrupts enabled and no
     /// lock held, as it does its [`fdg`](Proc::fdg).
     cwd: Option<Arc<Chan>>,
+    /// The name-space group the process's paths look through and `bind`
+    /// changes, shared by reference count with the children a fork gives
+    /// it to: a fork without `RFNAMEG` shares the group itself, one with
+    /// it copies the table, and one with `RFCNAMEG` takes a fresh boot
+    /// group.  A user process [`uproc_args`] makes starts with the boot
+    /// group; a kernel process holds none.
+    ns: Option<Arc<crate::namespace::Nspace>>,
     /// The last error the process's calls set, copied out by `errstr`.
     errstr: ErrStr,
 }
@@ -324,6 +331,7 @@ impl Proc {
             aspace: None,
             fdg: None,
             cwd: None,
+            ns: None,
             errstr: ErrStr::new(),
         }
     }
@@ -473,6 +481,19 @@ pub fn current_cwd() -> Option<Arc<Chan>> {
         let idx = table.slot_of(me).expect("current_cwd: process has no slot");
         table.procs[idx].cwd.clone()
     })
+}
+
+/// The name-space group of the process running on this CPU, a copy of the
+/// `Arc` taken under the table lock.  Panics when no process runs, or when
+/// the one that does is a kernel process, which has no group: every user
+/// process holds one until it ends.
+pub fn current_ns() -> Arc<crate::namespace::Nspace> {
+    let me = up().expect("current_ns: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_ns: process has no slot");
+        table.procs[idx].ns.clone()
+    })
+    .expect("current_ns: process has no name-space group")
 }
 
 /// Set the current directory of the process running on this CPU to `cwd`,

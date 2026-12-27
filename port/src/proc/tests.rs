@@ -511,7 +511,7 @@ fn a_killed_process_is_still_picked() {
 
 /// A process that ends closes its files while it is still running: once
 /// `close_files` returns, the device's closes have run, the slot holds no
-/// Chan, and the process is not yet marked dead.
+/// Chan and no name-space group, and the process is not yet marked dead.
 #[test]
 fn files_close_before_the_process_is_marked_dead() {
     let _guard = lock_for_test();
@@ -521,6 +521,8 @@ fn files_close_before_the_process_is_marked_dead() {
         let qid = crate::chan::Qid { path, version: 0, ty: 0 };
         Chan::new(crate::dev::COUNTING, qid, b"counted", 0)
     };
+    let ns = Arc::new(crate::namespace::Nspace::new());
+    ns.bind(&counted(5), &counted(6), crate::syscall::MREPL).expect("the bind takes");
     let pid = kproc("files", noop, 0);
     assert_eq!(pick_next(), Some(pid));
     with_table(|table| {
@@ -528,15 +530,17 @@ fn files_close_before_the_process_is_marked_dead() {
         let fdg = FdGroup::with_std(counted(1), counted(2), counted(3));
         table.procs[idx].fdg = Some(Arc::new(fdg));
         table.procs[idx].cwd = Some(counted(4));
+        table.procs[idx].ns = Some(ns);
     });
 
     let before = crate::chan::tests::closes();
     close_files(pid);
 
-    assert_eq!(crate::chan::tests::closes(), before + 4);
+    assert_eq!(crate::chan::tests::closes(), before + 5);
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert!(table.procs[idx].fdg.is_none() && table.procs[idx].cwd.is_none());
+        assert!(table.procs[idx].ns.is_none());
         assert_eq!(table.procs[idx].state, State::Running);
     });
 
@@ -563,4 +567,60 @@ fn discarding_an_aspace_loads_the_callers_own() {
     assert_eq!(crate::arch::test_loaded_aspace(), Some(own));
 
     reset_for_test();
+}
+
+/// An `rfork` that finds the table full drops the name-space group it made
+/// with no lock held.  The parent's group is replaced under the copy by
+/// another process, at each point where one could cut in, so that the copy
+/// may hold the last reference to the Chan in it.
+#[test]
+fn a_failed_rfork_drops_its_name_space_after_the_hold() {
+    use crate::arch::preempt_after;
+    use crate::chan::{Chan, Qid, tests};
+
+    let _guard = lock_for_test();
+    let chan = |dev, path| Chan::new(dev, Qid { path, version: 0, ty: 0 }, b"file", 0);
+    let mut held_by_the_copy = 0;
+    for after in 0.. {
+        reset_for_test();
+        let aspace = crate::arch::aspace_make().expect("a space");
+        let parent = uproc("parent", aspace, Segments::new(), 0, 0, None);
+        while with_table(|table| table.free_slot().is_some()) {
+            kproc("filler", noop, 0);
+        }
+        assert_eq!(pick_next(), Some(parent));
+        let place = chan(crate::dev::ROOT, 100);
+        let ns = current_ns();
+        ns.bind(&chan(crate::dev::COUNTING, 1), &place, 0).expect("the bind takes");
+
+        let (before, masked) = (tests::closes(), tests::masked_closes());
+        let closed = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let other_closed = Arc::clone(&closed);
+        let other = move || {
+            ns.bind(&chan(crate::dev::ROOT, 2), &place, 0).expect("the bind takes");
+            other_closed.store(tests::closes() == before + 1, Ordering::Relaxed);
+        };
+        let (result, cut_in) = preempt_after(after, other, || rfork(RFPROC | RFNAMEG, 1));
+        assert_eq!(result, Err("rfork: out of processes"));
+        assert_eq!(tests::closes(), before + 1);
+        assert_eq!(tests::masked_closes(), masked);
+        if !cut_in {
+            break;
+        }
+        held_by_the_copy += !closed.load(Ordering::Relaxed) as usize;
+    }
+    assert!(held_by_the_copy > 0);
+    reset_for_test();
+}
+
+/// A process without a name-space group has nothing to look a path up in,
+/// which is a kernel bug and not an error for the caller.
+#[test]
+#[should_panic(expected = "process has no name-space group")]
+fn a_process_needs_a_name_space() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let pid = kproc("kernel", noop, 0);
+    assert_eq!(pick_next(), Some(pid));
+    current_ns();
 }

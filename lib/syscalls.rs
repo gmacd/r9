@@ -117,6 +117,39 @@ pub const EXEC: u64 = 17;
 /// read from the other, both ways.
 pub const PIPE: u64 = 18;
 
+/// The number of the `bind` call: it makes what the path its first two
+/// arguments name — `new`, a pointer and a byte length — the whole of, or a
+/// member of, what the path its third and fourth arguments name — `old`,
+/// the mount point it names — under the flag in its fifth argument, and
+/// returns 0 or -1.  [`MREPL`] makes `new` the whole of `old`,
+/// [`MBEFORE`] and [`MAFTER`] put it before or after what is there, and
+/// [`MCREATE`] is stored with the member and has no effect yet; any other
+/// flag bit fails the call, and so do [`MBEFORE`] and [`MAFTER`] together.  A file binds only onto a file and a directory
+/// only onto a directory, and [`MBEFORE`] and [`MAFTER`] need directories.
+/// The number is Plan 9's.
+pub const BIND: u64 = 19;
+
+/// The `bind` flag that makes `new` the whole of what `old` names: the
+/// place mounted on holds `new` and nothing else.  It is the value zero,
+/// so a bind without flags is a replace.  The number is Plan 9's.
+pub const MREPL: u64 = 0;
+
+/// The `bind` flag that puts `new` before what is mounted on the place
+/// `old` names, the old contents staying visible after it.  The first
+/// before a place with nothing mounted makes a union of the place itself
+/// and `new`.  The number is Plan 9's.
+pub const MBEFORE: u64 = 1;
+
+/// The `bind` flag that puts `new` after what is mounted on the place
+/// `old` names, the old contents staying visible after it.  The first
+/// after a place with nothing mounted makes a union of the place itself
+/// and `new`.  The number is Plan 9's.
+pub const MAFTER: u64 = 2;
+
+/// The `bind` flag stored with the member it comes with: it has no effect
+/// yet.  The number is Plan 9's.
+pub const MCREATE: u64 = 4;
+
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.
 /// The number is Plan 9's.
@@ -132,6 +165,19 @@ pub const RFFDG: u64 = 1 << 2;
 /// rather than shared or a copy.  It wins over [`RFFDG`] when both are
 /// set.  The number is Plan 9's.
 pub const RFCFDG: u64 = 1 << 12;
+
+/// The `rfork` flag that copies the caller's name-space group into the
+/// child, so the child's binds are its own from the copy: the copy shares
+/// the Chans the groups hold, not the table they sit in.  Without it the
+/// child shares the caller's group, and a bind in either is seen by both.
+/// The number is Plan 9's.
+pub const RFNAMEG: u64 = 1 << 9;
+
+/// The `rfork` flag that gives the child a fresh boot name space, rather
+/// than shared or a copy, so the child does not see the parent's binds.
+/// [`RFNAMEG`] with it is an error, the call refused with `bad flags`.
+/// The number is Plan 9's.
+pub const RFCNAMEG: u64 = 1 << 11;
 
 /// The `rfork` flag that makes the child parentless, so nobody collects
 /// it.  The number is Plan 9's.

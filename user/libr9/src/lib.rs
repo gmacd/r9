@@ -14,10 +14,10 @@ mod syscall;
 
 pub use ninep::{DMDIR, Stat};
 pub use syscall::{
-    Forked, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCFDG, RFFDG, RFNOWAIT, RFPROC,
-    SEEK_CUR, SEEK_END, SEEK_SET, await_child, brk, chdir, close, dup, errstr, exec, exits,
-    fd2path, fstat, nsec, open, pipe, pread, pwrite, read, read_dir, rfork, sbrk, seek, sleep,
-    stat, write, write_all,
+    Forked, MAFTER, MBEFORE, MCREATE, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
+    RFCFDG, RFCNAMEG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, await_child,
+    bind, brk, chdir, close, dup, errstr, exec, exits, fd2path, fstat, nsec, open, pipe, pread,
+    pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat, write, write_all,
 };
 
 unsafe extern "C" {

@@ -207,8 +207,9 @@ fn boot_process(_arg: usize) {
 /// three opens of `/dev/cons` the kernel makes for it, so it reads the
 /// console on 0 and writes it on 1 and 2.
 fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
+    let ns = port::namespace::boot();
     let open_cons = |mode: u64| {
-        let chan = port::devroot::lookup(b"/dev/cons").expect("the console walks");
+        let chan = port::namespace::lookup(&ns, b"/dev/cons", true).expect("the console walks");
         port::dev::open(&chan, mode).expect("the console opens");
         chan
     };
@@ -225,8 +226,8 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
 /// the process table keeps for it.  The used bytes of the page allocator and
 /// of the kernel heap must return to where they began once init is collected:
 /// init collects its children before it exits, and a child that leaks a page
-/// of its fork, or a reference that keeps a Chan or a descriptor group on the
-/// heap, fails the boot check.
+/// of its fork, or a reference that keeps a Chan, a descriptor group or a
+/// name-space group on the heap, fails the boot check.
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
@@ -771,7 +772,8 @@ fn kill_in_call_selftest() {
     port::sleep::sleep_ms(10);
     kill_and_collect(sleeper);
 
-    let zero = || port::devroot::lookup(b"/dev/zero").expect("the zero file walks");
+    let ns = port::namespace::boot();
+    let zero = || port::namespace::lookup(&ns, b"/dev/zero", true).expect("the zero file walks");
     let fdg = alloc::sync::Arc::new(port::fd::FdGroup::with_std(zero(), zero(), zero()));
     for _ in 0..KILL_ROUNDS {
         let reader = user_selftest_proc("ureader", USER_CODE_READ, None, Some(fdg.clone()));

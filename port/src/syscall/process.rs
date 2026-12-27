@@ -35,9 +35,12 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
 }
 
 /// Whether `flags` names the calls [`rfork`] makes: [`RFPROC`] set, and
-/// nothing but [`RFNOWAIT`], [`RFFDG`] and [`RFCFDG`] beside it.
+/// nothing but [`RFNOWAIT`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`] and
+/// [`RFCNAMEG`] beside it, and [`RFNAMEG`] and [`RFCNAMEG`] not both.
 pub(super) fn rfork_flags_ok(flags: u64) -> bool {
-    flags & RFPROC != 0 && flags & !(RFPROC | RFNOWAIT | RFFDG | RFCFDG) == 0
+    flags & RFPROC != 0
+        && flags & !(RFPROC | RFNOWAIT | RFFDG | RFCFDG | RFNAMEG | RFCNAMEG) == 0
+        && !(flags & RFNAMEG != 0 && flags & RFCNAMEG != 0)
 }
 
 /// Wait for any child of the running process to exit and write the wait

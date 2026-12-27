@@ -25,6 +25,7 @@ pub mod mach;
 pub mod maths;
 pub mod mcslock;
 pub mod mem;
+pub mod namespace;
 pub mod once;
 pub mod pagealloc;
 pub mod path;

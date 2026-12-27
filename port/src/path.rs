@@ -1,10 +1,12 @@
 //! Lexical path names: [`clean`] is Plan 9's `cleanname` over a fixed
 //! buffer.  It joins a relative path to the current directory's name,
 //! removes empty and `.` elements, resolves `..` lexically by removing
-//! the element before it, and never rises above `/`, so the result is
+//! the element before it, and never rises above the root, so the result is
 //! always an absolute path with one `/` between elements, no `.` and no
-//! `..` but the last.  A result too long for the buffer is refused, and
-//! nothing is written then.
+//! `..`.  The root is `/`, or, for a name that starts with `#`, the device
+//! the name attaches to: everything up to the first `/`, as `#c` in
+//! `#c/cons`.  A result too long for the buffer is refused, and nothing is
+//! written then.
 
 use crate::dev::ERR_BADPATH;
 
@@ -19,20 +21,29 @@ const MAX_ELEMS: usize = crate::dev::PATH_MAX.div_ceil(2) + crate::chan::NAME_LE
 
 /// Clean `path` against the current directory's name `cwd`, writing the
 /// result into `out` and returning it, or an error when the result is
-/// too long for `out`: nothing is written then.  `path` is absolute it
-/// is cleaned on its own; a relative one is joined to `cwd`, whose name
-/// is an absolute path.  Empty elements and `.` are removed, `..`
-/// removes the element before it, and a `..` with no element before it
-/// at the root is removed too, so the result never rises above `/`.
+/// too long for `out`: nothing is written then.  A path that starts with
+/// `/` or `#` is cleaned on its own; any other is joined to `cwd`, whose
+/// name starts with one of them.  Empty elements and `.` are removed, `..`
+/// removes the element before it, and a `..` with no element before it is
+/// removed too, so the result never rises above its root.
 pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'a [u8]> {
     if out.is_empty() {
         return Err(ERR_BADPATH);
     }
-    let rooted = path.first() == Some(&b'/');
-    let sources: [&[u8]; 2] = if rooted { [path, b""] } else { [cwd, path] };
+    let rooted = matches!(path.first(), Some(b'/' | b'#'));
+    let (from, rest): (&[u8], &[u8]) = if rooted { (path, b"") } else { (cwd, path) };
+    let device = match from.first() {
+        Some(b'#') => from.iter().position(|&b| b == b'/').unwrap_or(from.len()),
+        _ => 0,
+    };
+    let (root, from) = from.split_at(device);
+    let sources = [from, rest];
+    if root.len() > out.len() {
+        return Err(ERR_BADPATH);
+    }
     let mut lens = [0usize; MAX_ELEMS];
     let mut depth = 0;
-    let mut len = 0;
+    let mut len = root.len();
     for source in sources {
         for elem in source.split(|&b| b == b'/') {
             if elem.is_empty() || elem == b"." {
@@ -56,14 +67,15 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
             }
         }
     }
-    let mut len = 0;
+    out[..root.len()].copy_from_slice(root);
+    let mut len = root.len();
     for source in sources {
         for elem in source.split(|&b| b == b'/') {
             if elem.is_empty() || elem == b"." {
                 continue;
             }
             if elem == b".." {
-                len = pop(out, len);
+                len = pop(out, root.len(), len);
             } else {
                 out[len] = b'/';
                 out[len + 1..len + 1 + elem.len()].copy_from_slice(elem);
@@ -80,11 +92,11 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
 
 /// Remove the last element of the cleaned path in `out`, returning the
 /// new length: the element's `/` goes with it, and a path with no
-/// element — the root — stays as it is, so a `..` never rises above
-/// `/`.
-fn pop(out: &[u8], len: usize) -> usize {
-    if len == 0 {
-        return 0;
+/// element — the root, the first `root` bytes — stays as it is, so a `..`
+/// never rises above it.
+fn pop(out: &[u8], root: usize, len: usize) -> usize {
+    if len == root {
+        return root;
     }
     let mut i = len - 1;
     while i > 0 && out[i] != b'/' {
@@ -130,6 +142,24 @@ mod tests {
         assert_eq!(cleans(b"../..", b"/a", 32), b"/");
         assert_eq!(cleans(b"/../../..", b"/", 32), b"/");
         assert_eq!(cleans(b"..", b"/dev", 32), b"/");
+    }
+
+    /// A `#` name is cleaned below its device, in the path and in the
+    /// current directory's name alike, and a `..` stops at the device.
+    #[test]
+    fn a_device_name_is_a_root() {
+        assert_eq!(cleans(b"#c", b"/dev", 32), b"#c");
+        assert_eq!(cleans(b"#c/", b"/dev", 32), b"#c");
+        assert_eq!(cleans(b"#c//./cons", b"/dev", 32), b"#c/cons");
+        assert_eq!(cleans(b"#c/../../x", b"/dev", 32), b"#c/x");
+        assert_eq!(cleans(b"#c/..", b"/dev", 32), b"#c");
+        assert_eq!(cleans(b"#cspec/a/../b", b"/dev", 32), b"#cspec/b");
+        assert_eq!(cleans(b"cons", b"#c", 32), b"#c/cons");
+        assert_eq!(cleans(b"../../cons", b"#cspec/a", 32), b"#cspec/cons");
+        assert_eq!(cleans(b"", b"#c", 32), b"#c");
+        assert_eq!(cleans(b"/dev", b"#c", 32), b"/dev");
+        assert!(clean(b"#cspec", b"/", &mut [0u8; 5]).is_err());
+        assert!(clean(b"cons", b"#c", &mut [0u8; 6]).is_err());
     }
 
     /// Empty elements and `.` are removed, and a trailing slash walks

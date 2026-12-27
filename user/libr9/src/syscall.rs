@@ -551,6 +551,35 @@ pub fn pipe() -> Option<(u64, u64)> {
     if result == u64::MAX { None } else { Some((fds[0] as u64, fds[1] as u64)) }
 }
 
+/// Bind the file `new` names onto the file `old` names under `flag`,
+/// returning whether the kernel accepted: [`MREPL`] makes `new` the whole
+/// of what `old` names, [`MBEFORE`] and [`MAFTER`] put it before or after
+/// what is there, and [`MCREATE`] is stored with the member and has no
+/// effect yet.  A file binds only onto a file and a directory only onto
+/// a directory, and the string [`errstr`] carries says why a bind is
+/// refused.
+pub fn bind(new: &str, old: &str, flag: u64) -> bool {
+    // SAFETY: the call is the kernel's convention: the `bind` number in
+    // x8, the new path's address in x0 and its length in x1, the old
+    // path's address in x2 and its length in x3, the flag in x4, and an
+    // `svc #0`; the result comes back in x0, the same register the new
+    // path's address went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") BIND => _,
+            inlateout("x0") new.as_ptr() as u64 => result,
+            in("x1") new.len(),
+            in("x2") old.as_ptr(),
+            in("x3") old.len(),
+            in("x4") flag,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
 /// Visit the stat records of the directory the descriptor `fd` names,
 /// one [`ninep::Stat`] at a time, decoded from the records the kernel
 /// reads through `buf`, and return the number visited, or `None` when

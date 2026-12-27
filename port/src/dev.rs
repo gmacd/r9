@@ -20,6 +20,9 @@ pub const PATH_MAX: usize = 256;
 /// The error string for a path that is not absolute or holds a `..`.
 pub const ERR_BADPATH: &str = "bad path";
 
+/// The error string for an attach spec the device does not know.
+pub const ERR_BADSPEC: &str = "bad attach specifier";
+
 /// The error string for a name the directory does not hold.
 pub const ERR_NOENT: &str = "file does not exist";
 
@@ -47,8 +50,11 @@ pub const OWNER: &str = "r9";
 /// A device: the files it serves in its own tree.  Every operation
 /// defaults to failing, so a device implements only what it serves.
 pub trait Dev: Sync {
-    /// Attach the device at `path`: not served yet.
-    fn attach(&self, _path: &[u8]) -> crate::Result<()> {
+    /// The qid of the device's root, where the walk of a `#` name starts.
+    /// `spec` is what the name holds between the device letter and its
+    /// first `/`, and its meaning is the device's own.  The default refuses,
+    /// for a device with no root to walk.
+    fn attach(&self, _spec: &[u8]) -> crate::Result<Qid> {
         Err(ERR_UNSUPPORTED)
     }
 
@@ -155,14 +161,24 @@ pub fn walk(dev: usize, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
     DEVICES[dev].dev.walk(dir, elem)
 }
 
+/// The qid of the root of the device `dev`, attached with `spec`.
+pub fn attach(dev: usize, spec: &[u8]) -> crate::Result<Qid> {
+    DEVICES[dev].dev.attach(spec)
+}
+
 /// Write the 9P2000 stat record of `chan` into `buf`, asking its device.
 pub fn stat(chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.stat(chan, buf)
 }
 
-/// Open the file `chan` names with `mode`, asking its device.
+/// Open the file `chan` names with `mode`, asking its device, and keep the
+/// mode in the Chan.  The device is not shown
+/// [`OCEXEC`](crate::syscall::OCEXEC), which is about the descriptor and not
+/// the file.
 pub fn open(chan: &Chan, mode: u64) -> crate::Result<()> {
-    DEVICES[chan.dev()].dev.open(chan, mode)
+    DEVICES[chan.dev()].dev.open(chan, mode & !crate::syscall::OCEXEC)?;
+    chan.set_mode(mode);
+    Ok(())
 }
 
 /// Close the file `chan` names, asking its device.
@@ -227,32 +243,18 @@ pub fn read_records(
     buf: &mut [u8],
     children: &[(Qid, &str)],
 ) -> crate::Result<usize> {
-    write_records(dev, offset, buf, children.iter().map(|&(qid, name)| (qid, name, 0)))
+    read_records_with_len(dev, offset, buf, children.iter().map(|&(qid, name)| (qid, name, 0)))
 }
 
 /// [`read_records`] over children that carry their length: each child
 /// is a qid, a name and the file's byte length, and the records are
 /// written with [`record_with_len`].
-pub fn read_records_with_len(
+pub fn read_records_with_len<'a>(
     dev: usize,
     offset: u64,
     buf: &mut [u8],
-    children: &[(Qid, &str, u64)],
+    children: impl Iterator<Item = (Qid, &'a str, u64)>,
 ) -> crate::Result<usize> {
-    write_records(dev, offset, buf, children.iter().copied())
-}
-
-/// The loop both of the record readers run: whole records into `buf`
-/// while they fit, the offset counting the bytes before it.
-fn write_records<'a, I>(
-    dev: usize,
-    offset: u64,
-    buf: &mut [u8],
-    children: I,
-) -> crate::Result<usize>
-where
-    I: IntoIterator<Item = (Qid, &'a str, u64)>,
-{
     let mut written = 0;
     let mut before = 0u64;
     for (qid, name, length) in children {

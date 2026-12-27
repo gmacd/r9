@@ -26,13 +26,19 @@ pub(super) fn open(path: u64, len: u64, mode: u64) -> u64 {
 }
 
 /// The Chan of the file the path at `path`, a pointer, and `len` its byte
-/// length names: the kernel copies the bytes in, cleans the path against
-/// the running process's current directory — a process that holds none,
-/// which cleans against `/` — and walks the result from the root.  The
-/// path holds at most [`PATH_MAX`](crate::dev::PATH_MAX) bytes, and the
-/// clean result cannot rise above `/`, so `..` above the root stays at
-/// the root.
+/// length names, with the final Chan crossed with what is mounted on it:
+/// [`walk_ns`](walk_ns) with [`cross_last`](walk_ns) true, as the calls
+/// that open, stat, change directory into and execute a file ask.
 pub(super) fn walk_path(path: u64, len: u64) -> crate::Result<Arc<Chan>> {
+    walk_ns(path, len, true)
+}
+
+/// The Chan of the file the path at `path`, a pointer, and `len` its byte
+/// length names: the kernel copies the bytes in, cleans them against the
+/// running process's current directory, and looks the result up in its
+/// name-space group.  `cross_last` is [`lookup`](crate::namespace::lookup)'s.
+/// A path holds at most [`PATH_MAX`](crate::dev::PATH_MAX) bytes.
+fn walk_ns(path: u64, len: u64, cross_last: bool) -> crate::Result<Arc<Chan>> {
     if len == 0 || len > crate::dev::PATH_MAX as u64 {
         return Err(crate::dev::ERR_BADPATH);
     }
@@ -46,9 +52,9 @@ pub(super) fn walk_path(path: u64, len: u64) -> crate::Result<Arc<Chan>> {
         Some(cwd) => cwd.name(),
         None => b"/",
     };
-    let mut clean = [0u8; crate::dev::PATH_MAX];
-    let clean = crate::path::clean(&raw[..len], dir, &mut clean)?;
-    crate::devroot::lookup(clean)
+    let mut cleaned = [0u8; crate::dev::PATH_MAX];
+    let clean = crate::path::clean(&raw[..len], dir, &mut cleaned)?;
+    crate::namespace::lookup(&crate::proc::current_ns(), clean, cross_last)
 }
 
 /// Write the stat record of the file the path at `path`, a pointer, and
@@ -118,6 +124,27 @@ pub(super) fn chdir(path: u64, len: u64) -> u64 {
     }
     crate::proc::set_cwd(chan);
     0
+}
+
+/// Bind the file the path at `new`, a pointer, and `newlen` its byte
+/// length names onto the file the path at `old`, a pointer, and `oldlen`
+/// its byte length names, under the flag in `flag`, and return 0 or
+/// [`ERR`]: both paths are walked as [`walk_ns`] walks them, `new` crossed
+/// with what is mounted on the place it names and `old` not, for it names
+/// the mount point, and the process's name-space group takes the mount.
+pub(super) fn bind(new: u64, newlen: u64, old: u64, oldlen: u64, flag: u64) -> u64 {
+    let new_chan = match walk_ns(new, newlen, true) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    let old_chan = match walk_ns(old, oldlen, false) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    match crate::proc::current_ns().bind(&new_chan, &old_chan, flag) {
+        Ok(()) => 0,
+        Err(err) => failed(err),
+    }
 }
 
 /// Close the descriptor `fd` and return 0, or [`ERR`] when it names no

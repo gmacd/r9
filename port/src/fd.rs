@@ -281,6 +281,29 @@ mod tests {
         assert!(group.dup(0, NFD as u64).is_err());
     }
 
+    /// An open keeps its mode in the Chan, so the close-on-exec flag finds
+    /// the descriptors opened with it, and only those.  A failed open keeps
+    /// nothing.
+    #[test]
+    fn close_on_exec_closes_what_was_opened_with_it() {
+        use crate::syscall::{OCEXEC, OEXEC, OREAD, OWRITE};
+
+        let group = FdGroup::new();
+        for mode in [OREAD, OREAD | OCEXEC, OWRITE | OCEXEC, OWRITE] {
+            let null = chan(crate::cons::NULL_PATH);
+            crate::dev::open(&null, mode).expect("the file opens");
+            assert_eq!(null.mode(), mode);
+            group.alloc(&null).expect("a free slot");
+        }
+        group.close_flagged(OCEXEC);
+        let open = (0..4).map(|fd| group.get(fd).is_ok());
+        assert!(open.eq([true, false, false, true]));
+
+        let refused = chan(crate::cons::NULL_PATH);
+        assert!(crate::dev::open(&refused, OEXEC | OCEXEC).is_err());
+        assert_eq!(refused.mode(), 0);
+    }
+
     /// The group's own drop closes the files it holds: the last group
     /// reference dropping takes the Chans out under the lock and drops
     /// them after, running each file's device close once.  A file another

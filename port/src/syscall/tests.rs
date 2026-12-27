@@ -1,21 +1,25 @@
 use super::*;
 
 /// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
-/// [`RFFDG`] and [`RFCFDG`] may come beside it: no flags at all,
-/// [`RFNOWAIT`] alone, and [`RFPROC`] with any other flag beside it
-/// are refused.
+/// [`RFFDG`], [`RFCFDG`], [`RFNAMEG`] and [`RFCNAMEG`] may come beside
+/// it: no flags at all, [`RFNOWAIT`] alone, [`RFPROC`] with any other
+/// flag beside it, and [`RFNAMEG`] with [`RFCNAMEG`] together are
+/// refused.
 #[test]
-fn rfork_flags_take_rfork_and_the_fd_flags() {
+fn rfork_flags_take_rfork_and_the_group_flags() {
     assert!(rfork_flags_ok(RFPROC));
     assert!(rfork_flags_ok(RFPROC | RFNOWAIT));
     assert!(rfork_flags_ok(RFPROC | RFFDG));
     assert!(rfork_flags_ok(RFPROC | RFCFDG));
-    assert!(rfork_flags_ok(RFPROC | RFNOWAIT | RFFDG | RFCFDG));
+    assert!(rfork_flags_ok(RFPROC | RFNAMEG));
+    assert!(rfork_flags_ok(RFPROC | RFCNAMEG));
+    assert!(rfork_flags_ok(RFPROC | RFNOWAIT | RFFDG | RFCFDG | RFNAMEG));
 
     assert!(!rfork_flags_ok(0));
     assert!(!rfork_flags_ok(RFNOWAIT));
     assert!(!rfork_flags_ok(RFPROC | 1));
     assert!(!rfork_flags_ok(RFPROC | (1 << 1)));
+    assert!(!rfork_flags_ok(RFPROC | RFNAMEG | RFCNAMEG));
     assert!(!rfork_flags_ok(u64::MAX));
 }
 
@@ -87,7 +91,8 @@ fn current_process_with(used: usize, page: &mut [u8]) -> alloc::sync::Arc<crate:
 
     crate::proc::reset_for_test();
     let fdg = alloc::sync::Arc::new(crate::fd::FdGroup::new());
-    let null = crate::devroot::lookup(b"/dev/null").expect("the null file walks");
+    let null = crate::namespace::lookup(&crate::namespace::boot(), b"/dev/null", true)
+        .expect("the null file walks");
     for _ in 0..used {
         fdg.alloc(&null).expect("a free descriptor");
     }
@@ -157,4 +162,66 @@ fn a_failed_pipe_leaves_nothing_behind() {
     assert!(fdg.get(3).is_err());
     drop(pipes);
     assert_eq!(free_pipes(), crate::devpipe::NPIPES);
+}
+
+/// Make a system call that takes the path `path`, written to the start of
+/// `page`, and then `rest`.
+fn path_call(page: &mut [u8], number: u64, path: &[u8], rest: [u64; 2]) -> u64 {
+    page[..path.len()].copy_from_slice(path);
+    let at = page.as_ptr() as u64;
+    dispatch(number, [at, path.len() as u64, rest[0], rest[1], 0, 0], 0)
+}
+
+/// Bind `new` onto `old` with `flags`, both written to `page`.
+fn bind_call(page: &mut [u8], new: &[u8], old: &[u8], flags: u64) -> u64 {
+    page[..new.len()].copy_from_slice(new);
+    page[new.len()..new.len() + old.len()].copy_from_slice(old);
+    let at = page.as_ptr() as u64;
+    let (newlen, oldlen) = (new.len() as u64, old.len() as u64);
+    dispatch(BIND, [at, newlen, at + newlen, oldlen, flags, 0], 0)
+}
+
+/// The path `fd2path` gives for `fd`, through `page`.
+fn path_of(page: &mut [u8], fd: u64) -> alloc::vec::Vec<u8> {
+    let n = dispatch(FD2PATH, [fd, page.as_mut_ptr() as u64, page.len() as u64, 0, 0, 0], 0);
+    page[..n as usize].to_vec()
+}
+
+/// Two opens of a mount point have an offset each: the second reads the
+/// directory from its start after the first has read it to the end.
+#[test]
+fn opens_of_a_mount_point_have_their_own_offsets() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    let first = path_call(&mut page, OPEN, b"/dev", [OREAD, 0]);
+    let second = path_call(&mut page, OPEN, b"/dev", [OREAD, 0]);
+    assert_eq!((first, second), (0, 1));
+
+    let (buf, len) = (page.as_mut_ptr() as u64, page.len() as u64);
+    let read = |fd| dispatch(PREAD, [fd, buf, len, u64::MAX, 0, 0], 0);
+    let n = read(first);
+    assert!(n != 0 && n != ERR);
+    assert_eq!(read(first), 0);
+    assert_eq!(read(second), n);
+}
+
+/// The name of the current directory is the path that reached it, so a
+/// relative open below a bind and below a `#` name finds the file, and a
+/// `..` stops at the root of the device.
+#[test]
+fn a_relative_path_follows_the_name_that_reached_the_directory() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 1024];
+    let _fdg = current_process_with(0, &mut page);
+    assert_eq!(bind_call(&mut page, b"/dev", b"/bin", MREPL), 0);
+
+    let cases = [(&b"/bin"[..], &b"cons"[..], &b"/bin/cons"[..]), (b"#c", b"../zero", b"#c/zero")];
+    for (dir, file, path) in cases {
+        assert_eq!(path_call(&mut page, CHDIR, dir, [0, 0]), 0);
+        let fd = path_call(&mut page, OPEN, file, [OREAD, 0]);
+        assert_ne!(fd, ERR);
+        assert_eq!(path_of(&mut page, fd), path);
+    }
+    assert_eq!(path_call(&mut page, OPEN, b"/bin/null", [OREAD, 0]), 2);
 }

@@ -149,6 +149,11 @@ impl Chan {
         self.state.with(|state| state.mode)
     }
 
+    /// Set the mode the Chan is open with.
+    pub(crate) fn set_mode(&self, mode: u64) {
+        self.state.with(|state| state.mode = mode);
+    }
+
     /// The device-private word.
     pub fn private(&self) -> u64 {
         self.state.with(|state| state.private)
@@ -181,6 +186,8 @@ pub(crate) mod tests {
 
     static CLOSES: AtomicUsize = AtomicUsize::new(0);
 
+    static MASKED_CLOSES: AtomicUsize = AtomicUsize::new(0);
+
     /// The offset of the last write the counting device took.
     static WRITTEN_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -192,6 +199,12 @@ pub(crate) mod tests {
         CLOSES.load(Ordering::Relaxed)
     }
 
+    /// The number of those closes that ran with interrupts masked, as they
+    /// are while an `IrqLock` is held.
+    pub(crate) fn masked_closes() -> usize {
+        MASKED_CLOSES.load(Ordering::Relaxed)
+    }
+
     /// A device that counts the closes it runs and never fails one, takes at
     /// most [`WRITE_MAX`] bytes of a write, and refuses one that starts with
     /// `!`.
@@ -200,6 +213,9 @@ pub(crate) mod tests {
     impl Dev for Counting {
         fn close(&self, _chan: &Chan) -> crate::Result<()> {
             CLOSES.fetch_add(1, Ordering::Relaxed);
+            if !crate::arch::islo() {
+                MASKED_CLOSES.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         }
 

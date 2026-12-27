@@ -38,6 +38,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.aspace = None;
         proc.fdg = None;
         proc.cwd = None;
+        proc.ns = None;
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -52,8 +53,9 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 /// no arguments: the entry takes a count of zero in x0 and a null
 /// pointer in x1.  The group is set before the process is queued, so it
 /// holds its descriptors when it first runs; a process made without one
-/// holds none.  The process starts at `/` as its current directory.  The
-/// process is ready to run as soon as this returns.
+/// holds none.  The process starts at `/` as its current directory and
+/// with a fresh boot name space.  The process is ready to run as soon as
+/// this returns.
 /// Panics when the table or the kernel stacks are exhausted.
 pub fn uproc(
     name: &str,
@@ -111,6 +113,7 @@ pub fn uproc_args(
         proc.aspace = Some(aspace);
         proc.fdg = fdg;
         proc.cwd = Some(Chan::new(dev::ROOT, devroot::root_qid(), b"/", 0));
+        proc.ns = Some(crate::namespace::boot());
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -129,12 +132,17 @@ pub fn uproc_args(
 /// dispatch makes: [`RFPROC`] is set, [`RFNOWAIT`] makes the child
 /// parentless so nobody collects it, [`RFFDG`] gives the child a copy of
 /// the caller's file-descriptor table, and [`RFCFDG`] gives it none.
-/// Without either flag the child shares the caller's table itself.  The
-/// child shares the caller's current directory, like Plan 9's dot: a
-/// `chdir` in either process changes only its own.  On failure everything
-/// made so far is freed, the caller's own address space is loaded again, and
-/// the error returned.  Panics when called with
-/// no process running.
+/// Without either flag the child shares the caller's table itself.
+/// [`RFNAMEG`] gives the child a copy of the caller's name-space group —
+/// the table's mounts in a group of their own, the Chans shared — and
+/// [`RFCNAMEG`] gives it a fresh boot group; without either the child
+/// shares the caller's group itself.  The group is made before the hold of
+/// the table lock that makes the child, and dropped after it when there is
+/// no child to take it, since its drop may close Chans.  The child shares
+/// the caller's current directory, like Plan 9's dot: a `chdir` in either
+/// process changes only its own.  On failure everything made so far is
+/// freed, the caller's own address space is loaded again, and the error
+/// returned.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
     let (parent_aspace, parent_segments, parent_fdg, parent_cwd) = with_table(|table| {
@@ -157,6 +165,13 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             return Err("rfork: cannot make the child's saved state");
         }
     };
+    let mut child_ns = Some(if flags & RFCNAMEG != 0 {
+        crate::namespace::boot()
+    } else if flags & RFNAMEG != 0 {
+        current_ns().copy()
+    } else {
+        current_ns()
+    });
     let child = TABLE.with(|table| {
         let Some(idx) = table.free_slot() else {
             return Err("rfork: out of processes");
@@ -196,6 +211,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             parent_fdg
         };
         proc.cwd = parent_cwd;
+        proc.ns = child_ns.take();
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -205,6 +221,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     match child {
         Ok(pid) => Ok(pid),
         Err(err) => {
+            drop(child_ns);
             fork_state_free(child_state);
             discard_aspace(child_aspace);
             Err(err)
