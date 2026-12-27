@@ -244,18 +244,24 @@ impl<'a> DeviceTree<'a> {
     /// Return the ranges values as u64, for addresses of up to 3 cells and
     /// lengths of up to 2.  The flags cell of a 3-cell address is dropped.
     pub fn property_range_iter(&self, node: Node) -> impl Iterator<Item = Range> + '_ {
-        self.bus_range_iter(node).map(|bus_range| bus_range.range)
+        self.bus_range_iter(node, "ranges").map(|bus_range| bus_range.range)
     }
 
-    /// The ranges values, each with the spaces it maps between.
-    fn bus_range_iter(&self, node: Node) -> impl Iterator<Item = BusRange> + '_ {
+    /// The values of the property `name`, which is `ranges` or has its format,
+    /// as `dma-ranges` does, each with the spaces it maps between.  An empty or
+    /// missing property gives the identity.
+    pub fn bus_range_iter<'b>(
+        &'b self,
+        node: Node,
+        name: &str,
+    ) -> impl Iterator<Item = BusRange> + use<'a, 'b> {
         // Get the address-cells and size-cells from the parent
         let parent = self.parent(&node);
         let (parent_address_cells, _) = self.node_address_size_cells(parent);
         let (address_cells, size_cells) = self.node_address_size_cells(Some(node));
 
         // If ranges doesn't exist, start and len will be zero and None will be returned from the iter
-        let prop = self.property(&node, "ranges");
+        let prop = self.property(&node, name);
         let (value_start, value_len) = prop.map_or((0, 0), |p| (p.value_start, p.value_len));
         let mut value_i = value_start;
         let value_end = value_start + value_len;
@@ -335,7 +341,7 @@ impl<'a> DeviceTree<'a> {
 
                         // Find a range containing the regblock
                         let mut translated = false;
-                        for bus_range in self.bus_range_iter(parent) {
+                        for bus_range in self.bus_range_iter(parent, "ranges") {
                             if let Some((new_space, new_reg)) =
                                 bus_range.translate(space, translated_reg)
                             {
@@ -941,12 +947,21 @@ const PCI_ADDRESS_CELLS: usize = 3;
 /// 64-bit memory on a PCI bus, and always 0 on any other.  The same address
 /// in two spaces is two different places.
 #[derive(Debug, PartialEq, Copy, Clone)]
-struct BusSpace(u32);
+pub struct BusSpace(u32);
+
+impl BusSpace {
+    /// PCI memory with 32-bit addresses.
+    pub const PCI_MEMORY_32: Self = Self(2);
+
+    /// PCI memory with 64-bit addresses.
+    pub const PCI_MEMORY_64: Self = Self(3);
+}
 
 /// A range, with its child and parent spaces unless it is the identity.
-struct BusRange {
-    spaces: Option<(BusSpace, BusSpace)>,
-    range: Range,
+#[derive(Debug, PartialEq, Copy, Clone)]
+pub struct BusRange {
+    pub spaces: Option<(BusSpace, BusSpace)>,
+    pub range: Range,
 }
 
 impl BusRange {

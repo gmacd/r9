@@ -238,6 +238,28 @@ pcie: gic: 64 of the mip's 64 interrupts are ours
 - UART0's pins are set. Its interrupt is off, and the MIP is set to level and
   masks nothing. All 64 of the MIP's interrupts are ours.
 
+After T4, on the same day, with the stock tree:
+
+```
+pcie: link: speed 2, width 4
+pcie: device: 1de4:0001
+pcie: bar 0: pci 0x410000, size 0x4000
+pcie: bar 1: pci 0x0, size 0x400000
+pcie: bar 2: pci 0x400000, size 0x10000
+pcie: msi-x: at 0xb0, 61 vectors, enabled 0, masked 0, table in bar 0 at 0x0
+pcie: outbound 0: cpu 0x1f00000000 to pci 0x0, size 0x100000000
+pcie: inbound 1: pci 0x0 to cpu 0x1f00000000, size 0x400000
+pcie: inbound 2: pci 0x1000000000 to cpu 0x0, size 0x1000000000
+pcie: inbound 3: pci 0xfffffff000 to cpu 0x1000130000, size 0x1000
+pcie: rp1: chip 0x20001927
+```
+
+- RP1's three BARs are 16 KiB, 4 MiB and 64 KiB, and its MSI-X table is at the
+  start of BAR0, with 61 vectors.
+- The root port's command bits read back. All windows read back as written.
+- **A kernel from before T4 needs the old, changed tree**, so it is no use as a
+  `--fallback` for one from after.
+
 Not known: whether the 0x4000 registers can be read while the bridge is held in
 reset, whether RP1's UART answers with its clock off, and what the root port
 needs in its memory range and command registers after a reset. T6 has to find

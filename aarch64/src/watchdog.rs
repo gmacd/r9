@@ -7,6 +7,10 @@
 //! scheduler stop.  After a panic, the panic handler keeps it from running out,
 //! so that the message can be read.
 //!
+//! Neither does so until [`allow_feeding`] is called.  On a machine whose
+//! console could not be brought up it never is, so the board resets, rather
+//! than run on where nobody can reach it.
+//!
 //! The registers are not in a public BCM2712 manual.  They are the BCM2835's,
 //! by the names and values that Linux's and TF-A's drivers use.
 //!
@@ -14,6 +18,7 @@
 //! soon as the reset is enabled, so only the Pi 5's is used.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use port::fdt::DeviceTree;
 use port::mem::PhysRange;
@@ -53,6 +58,9 @@ const FEED_MS: u64 = 1000;
 /// The registers, once they are mapped.
 static WATCHDOG: Once<Mmio> = Once::new();
 
+/// Whether [`feed`] restarts the countdown.
+static FEEDING_ALLOWED: AtomicBool = AtomicBool::new(false);
+
 fn find(dt: &DeviceTree) -> Option<PhysRange> {
     dt.find_compatible_reg(COMPATIBLE, 0)
 }
@@ -89,24 +97,31 @@ pub extern "C" fn arm_early(dtb_pa: u64) {
     }
 }
 
-/// Map the registers, so that [`feed`] works.
+/// Map the registers, so that [`feed`] works, and start the countdown again.
 pub fn init(dt: &DeviceTree) {
     let Some(range) = find(dt) else {
         return;
     };
     match map_device_register(range, vm::PageSize::Page4K) {
         Ok(regs) => {
+            regs.write32(PM_WDOG, wdog_value());
             let _ = WATCHDOG.set(regs);
-            feed();
             println!("watchdog: resets the board after {TIMEOUT_SECONDS} s without the scheduler");
         }
         Err(msg) => println!("watchdog: can't map it, so the board will reset: {msg}"),
     }
 }
 
-/// Start the countdown again.
+/// Let [`feed`] work: the console is up, or the machine has none to miss.
+pub fn allow_feeding() {
+    FEEDING_ALLOWED.store(true, Ordering::Relaxed);
+}
+
+/// Start the countdown again, if [`allow_feeding`] has been called.
 pub fn feed() {
-    if let Some(regs) = WATCHDOG.get() {
+    if FEEDING_ALLOWED.load(Ordering::Relaxed)
+        && let Some(regs) = WATCHDOG.get()
+    {
         regs.write32(PM_WDOG, wdog_value());
     }
 }
@@ -128,6 +143,7 @@ fn feed_forever(_arg: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use port::mem::VirtRange;
 
     #[test]
     fn only_the_pi_5_family_has_it() {
@@ -135,6 +151,20 @@ mod tests {
         assert_eq!(find(&pi500).unwrap().start.addr(), 0x10_7d20_0000);
         let pi4 = DeviceTree::new(include_bytes!("../lib/bcm2711-rpi-4-b.dtb")).unwrap();
         assert!(find(&pi4).is_none());
+    }
+
+    #[test]
+    fn it_is_not_fed_until_that_is_allowed() {
+        let words = Box::leak(Box::new([0u32; 16]));
+        let range = VirtRange::with_len(words.as_mut_ptr() as usize, size_of_val(words));
+        // SAFETY: the memory is never freed, and is aligned for 32-bit access.
+        let regs = unsafe { Mmio::new(range) };
+        assert!(WATCHDOG.set(regs).is_ok());
+        feed();
+        assert_eq!(regs.read32(PM_WDOG), 0);
+        allow_feeding();
+        feed();
+        assert_eq!(regs.read32(PM_WDOG), wdog_value());
     }
 
     #[test]

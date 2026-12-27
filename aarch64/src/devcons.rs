@@ -119,7 +119,8 @@ fn reset() {
 
 /// Wait for the reset keys after a panic, with interrupts masked.  Nothing
 /// else runs, so this reads the UART itself, and keeps the watchdog from
-/// resetting the board before anybody has read the panic.
+/// resetting the board before anybody has read the panic.  Without a console
+/// that could show it, the watchdog isn't fed, and resets the board.
 #[cfg(not(test))]
 pub fn wait_for_reset() -> ! {
     loop {
@@ -147,17 +148,35 @@ impl Uart for ConsoleUart {
     }
 }
 
-/// Build the console [`console::choose`] picked, from the node it chose.
-fn select(dt: &DeviceTree) -> Result<ConsoleUart> {
-    let (kind, node) = console::choose(dt).ok_or("can't find a console uart")?;
+/// Check that the UART at `node` can be used.  One behind PCI faults the CPU
+/// unless RP1 is up.
+fn check_reachable(dt: &DeviceTree, node: &Node, rp1_is_up: bool) -> Result<()> {
+    if rp1_is_up || !console::is_behind_pci(dt, node) {
+        Ok(())
+    } else {
+        Err("it is behind pcie, which isn't up")
+    }
+}
+
+/// Build the console UART that [`console::choose`] picked.
+fn build(dt: &DeviceTree, kind: Kind, node: Node, rp1_is_up: bool) -> Result<ConsoleUart> {
+    check_reachable(dt, &node, rp1_is_up)?;
     match kind {
         Kind::MiniUart => MiniUart::new(dt, node).map(|uart| ConsoleUart::Mini(uart, node)),
         Kind::Pl011 => Pl011::new(dt, node).map(|uart| ConsoleUart::Pl011(uart, node)),
     }
 }
 
-pub fn init(dt: &DeviceTree) {
-    let uart = match select(dt) {
+/// Set up the console, on a UART behind PCI only if `rp1_is_up`.  The watchdog
+/// may be fed from here on, unless the device tree names a console and it can't
+/// be used.
+pub fn init(dt: &DeviceTree, rp1_is_up: bool) {
+    let Some((kind, node)) = console::choose(dt) else {
+        println!("can't find a console uart");
+        crate::watchdog::allow_feeding();
+        return;
+    };
+    let uart = match build(dt, kind, node, rp1_is_up) {
         Ok(uart) => uart,
         Err(msg) => {
             println!("can't initialise uart: {msg:?}");
@@ -170,6 +189,7 @@ pub fn init(dt: &DeviceTree) {
         Console::set_uart(uart);
     }
     port::devcons::set_reset(reset);
+    crate::watchdog::allow_feeding();
 }
 
 /// Start the console's input, once the GIC is set up: from the console UART's
@@ -213,5 +233,20 @@ fn poll_input(_arg: usize) {
 fn rx_interrupt() {
     if let Some(uart) = CONSOLE.get() {
         uart.drain_input();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_uart_behind_pci_needs_rp1() {
+        let dt = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
+        let header = dt.alias_node("uart0").unwrap();
+        let debug = dt.alias_node("serial10").unwrap();
+        assert!(check_reachable(&dt, &header, false).is_err());
+        assert_eq!(check_reachable(&dt, &header, true), Ok(()));
+        assert_eq!(check_reachable(&dt, &debug, false), Ok(()));
     }
 }

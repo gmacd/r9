@@ -1,36 +1,42 @@
 //! The BCM2712's PCIe root complex, and the Pi 5 family's RP1 chip below it.
 //!
-//! For now this only reports what the firmware left.  The console may be behind
-//! this link, so the one register written is the config index.
+//! The firmware brings the link up.  [`init`] then moves RP1 from where the
+//! firmware put it to where the device tree says it is.
 //!
 //! Broadcom publishes no manual.  The registers are described in
 //! `spike/hardware/bcm2712-pcie.md`.
 
+use core::arch::asm;
 use core::array;
 use core::iter::successors;
-use core::ops::Range;
 
 use port::Result;
-use port::fdt::{DeviceTree, Node};
+use port::fdt::{BusSpace, DeviceTree, Node, Range, RangeMapping};
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
-use port::pci::{self, ConfigSpace, Id};
+use port::pci::{self, COMMAND_MASTER, COMMAND_MEMORY, ConfigSpace, Id, NUM_BARS};
 #[cfg(not(test))]
 use port::println;
 
 use crate::deviceutil::map_device_register;
-use crate::gic;
 use crate::io::Mmio;
 use crate::vm;
 
 const COMPATIBLE: &str = "brcm,bcm2712-pcie";
-const MIP_COMPATIBLE: &str = "brcm,bcm2712-mip";
 
 /// A device that is only in RP1.
 const RP1_PART: &str = "raspberrypi,rp1-gpio";
 
+/// RP1's shared SRAM, among the devices in RP1.
+const RP1_SRAM: &str = "mmio-sram";
+
 /// The root port's bus numbers: primary in bits 7:0, secondary in 15:8,
 /// subordinate in 23:16.
 const ROOT_BUS_NUMBERS: usize = 0x18;
+const ROOT_BUS_NUMBERS_MASK: u32 = 0xff_ffff;
+
+/// The memory the root port passes down: the first MiB in bits 15:4, and the
+/// last in 31:20.
+const ROOT_MEMORY_RANGE: usize = 0x20;
 
 /// The root port's link status, in the top half: speed in bits 19:16, width in
 /// 25:20.
@@ -56,47 +62,19 @@ const INBOUND_WINDOWS: usize = 10;
 
 /// Outbound windows are placed and sized in units of 1 MiB.
 const MIB_SHIFT: u32 = 20;
+const MIB: u64 = 1 << MIB_SHIFT;
+
+/// The CPU addresses an outbound window can hold end here.
+const OUTBOUND_CPU_END: u64 = 1 << 40;
+
+/// 32-bit PCI addresses end here.
+const PCI_32_END: u64 = 1 << 32;
 
 const RP1: Id = Id { vendor: 0x1de4, device: 0x0001 };
 
-/// Command register bit 1: the device answers at its memory BARs.
-const COMMAND_MEMORY: u16 = 1 << 1;
-
-/// Pages of RP1's peripherals, as offsets from BAR1.
-const RP1_CHIP: u64 = 0;
-const RP1_CLOCKS: u64 = 0x1_8000;
-const RP1_UART0: u64 = 0x3_0000;
-const RP1_GPIO: u64 = 0xd_0000;
-const RP1_INTERRUPTS: u64 = 0x10_8000;
-
-/// Offsets in the page RP1_CLOCKS.
-const CLK_UART_CTRL: usize = 0x54;
-const CLK_UART_DIV: usize = 0x58;
-
-/// CLK_UART_CTRL bit 11: the clock is on.
-const CLK_UART_CTRL_ON: u32 = 1 << 11;
-
-/// The PL011's baud rate divisors, whole and 64ths.
-const UART_IBRD: usize = 0x24;
-const UART_FBRD: usize = 0x28;
-
-/// The rate the firmware set the UART to.
-const UART_BAUD: u64 = 115_200;
-
-/// UART0's interrupt, as a source of RP1 and as a GIC interrupt.
-const UART0_SOURCE: usize = 25;
-
-/// The GIC interrupts the MIP raises, one for each source of RP1.
-const MIP_INTIDS: Range<usize> = 160..224;
-const UART0_INTID: usize = MIP_INTIDS.start + UART0_SOURCE;
-
-/// The MIP's host configuration, host mask and firmware mask.  Each has the bits
-/// for vectors 31:0, and those for 63:32 a further MIP_HIGH on.
-const MIP_EDGE: usize = 0x20;
-const MIP_MASK: usize = 0x40;
-const MIP_FIRMWARE_MASK: usize = 0x60;
-const MIP_HIGH: usize = 0x10;
-const MIP_LEN: usize = MIP_FIRMWARE_MASK + MIP_HIGH + 4;
+/// RP1's chip ID, the first register of its peripherals.
+const RP1_CHIP: usize = 0;
+const RP1_CHIP_ID: u32 = 0x2000_1927;
 
 /// An open window through which the CPU reaches PCI addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,13 +85,18 @@ struct Outbound {
 }
 
 impl Outbound {
-    /// The registers of window `n`, in the order [`Outbound::decode`] takes.
+    /// The registers of a closed window: its first address is above its last.
+    const CLOSED: [u32; 5] = [0, 0x10, 0, 0, 0];
+
+    /// The registers of window `n`, in the order [`Outbound::decode`] takes and
+    /// [`Rc::close`] needs: the end's high part, the low parts of the start and
+    /// the end, the start's high part, and the PCI address, high part first.
     fn registers(n: usize) -> [usize; 5] {
-        [0x400c + 8 * n, 0x4010 + 8 * n, 0x4070 + 4 * n, 0x4080 + 8 * n, 0x4084 + 8 * n]
+        [0x4084 + 8 * n, 0x4070 + 4 * n, 0x4080 + 8 * n, 0x4010 + 8 * n, 0x400c + 8 * n]
     }
 
     /// The window the registers describe, or `None` if it is closed.
-    fn decode([pci_low, pci_high, base_limit, base_high, limit_high]: [u32; 5]) -> Option<Self> {
+    fn decode([limit_high, base_limit, base_high, pci_high, pci_low]: [u32; 5]) -> Option<Self> {
         let mib = |high: u32, low: u32| u64::from((high & 0xff) << 12 | low & 0xfff);
         let first = mib(base_high, base_limit >> 4);
         let last = mib(limit_high, base_limit >> 20);
@@ -125,18 +108,47 @@ impl Outbound {
         })
     }
 
+    /// The registers that describe this window.
+    fn encode(&self) -> [u32; 5] {
+        let first = self.cpu >> MIB_SHIFT;
+        let last = (self.cpu + self.size - 1) >> MIB_SHIFT;
+        [
+            (last >> 12) as u32,
+            range_register(first, last),
+            (first >> 12) as u32,
+            (self.pci >> 32) as u32,
+            self.pci as u32,
+        ]
+    }
+
+    /// The window for a range of 32-bit PCI memory in the device tree.  A size
+    /// that isn't a whole number of MiB is rounded up.
+    fn from_range(range: &RangeMapping) -> Result<Self> {
+        let (pci, cpu) = (range.child_bus_addr, range.parent_bus_addr);
+        if !pci.is_multiple_of(MIB) || !cpu.is_multiple_of(MIB) {
+            return Err("the tree's outbound range doesn't start at a whole mib");
+        }
+        let fits = |start: u64, size: u64, end| start.checked_add(size).is_some_and(|e| e <= end);
+        range
+            .len
+            .checked_next_multiple_of(MIB)
+            .filter(|&size| size != 0)
+            .filter(|&size| fits(pci, size, PCI_32_END) && fits(cpu, size, OUTBOUND_CPU_END))
+            .map(|size| Self { pci, cpu, size })
+            .ok_or("the tree's outbound range has no valid size")
+    }
+
+    /// The value of ROOT_MEMORY_RANGE that passes this window down.
+    fn root_memory_range(&self) -> u32 {
+        range_register(self.pci >> MIB_SHIFT, (self.pci + self.size - 1) >> MIB_SHIFT)
+    }
+
     /// The CPU address of `len` bytes at the PCI address `pci`, if this window
     /// covers them all.
     fn translate(&self, pci: u64, len: u64) -> Option<u64> {
         let offset = pci.checked_sub(self.pci)?;
         let end = offset.checked_add(len)?;
         (end <= self.size).then(|| self.cpu + offset)
-    }
-
-    /// The PCI address the CPU reaches at `cpu`, if this window covers it.
-    fn pci_address(&self, cpu: u64) -> Option<u64> {
-        let offset = cpu.checked_sub(self.cpu).filter(|offset| *offset < self.size)?;
-        self.pci.checked_add(offset)
     }
 }
 
@@ -149,8 +161,12 @@ struct Inbound {
 }
 
 impl Inbound {
+    /// The registers of a closed window.
+    const CLOSED: [u32; 4] = [0; 4];
+
     /// The registers of window `n`, counted from 1, in the order
-    /// [`Inbound::decode`] takes.
+    /// [`Inbound::decode`] takes and [`Rc::close`] needs.  The first holds the
+    /// size, and closes the window when it is 0.
     fn registers(n: usize) -> [usize; 4] {
         let (pci, cpu) = if n <= 3 {
             (0x402c + 8 * (n - 1), 0x40ac + 8 * (n - 1))
@@ -178,10 +194,48 @@ impl Inbound {
             size,
         }))
     }
+
+    /// The registers that describe this window, whose size is one that
+    /// [`Inbound::from_range`] accepts.
+    fn encode(&self) -> [u32; 4] {
+        let log2 = self.size.trailing_zeros();
+        let size_code = if log2 < 16 { log2 - 12 + 0x1c } else { log2 - 15 };
+        [
+            self.pci as u32 | size_code,
+            (self.pci >> 32) as u32,
+            self.cpu as u32 | 1,
+            (self.cpu >> 32) as u32,
+        ]
+    }
+
+    /// The window for a range of PCI memory in the device tree's `dma-ranges`.
+    fn from_range(range: &RangeMapping) -> Result<Self> {
+        let RangeMapping { child_bus_addr: pci, parent_bus_addr: cpu, len: size } = *range;
+        if !size.is_power_of_two() || !(12..=36).contains(&size.trailing_zeros()) {
+            return Err("an inbound range in the tree has no valid size");
+        }
+        if !pci.is_multiple_of(size) || !cpu.is_multiple_of(size) {
+            return Err("an inbound range in the tree isn't at a multiple of its size");
+        }
+        Ok(Self { pci, cpu, size })
+    }
+
+    /// Whether the two windows share a PCI address.  Each is at a multiple of
+    /// its size, so then the larger holds all of the smaller.
+    fn overlaps(&self, other: &Self) -> bool {
+        let size = self.size.max(other.size);
+        self.pci / size == other.pci / size
+    }
 }
 
 fn join(low: u32, high: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
+}
+
+/// The low 12 bits of the first and the last MiB of a range, as both the
+/// outbound windows and ROOT_MEMORY_RANGE hold them.
+fn range_register(first: u64, last: u64) -> u32 {
+    ((first & 0xfff) << 4 | (last & 0xfff) << 20) as u32
 }
 
 fn link_is_up(status: u32) -> bool {
@@ -194,14 +248,15 @@ fn bus_numbers(reg: u32) -> [u8; 3] {
     [primary, secondary, subordinate]
 }
 
+/// The value of ROOT_BUS_NUMBERS that has the root port on bus 0 forward to the
+/// device's bus, given the register's present value.
+fn with_device_bus(reg: u32) -> u32 {
+    reg & !ROOT_BUS_NUMBERS_MASK | u32::from_le_bytes([0, DEVICE_BUS, DEVICE_BUS, 0])
+}
+
 /// The link's speed code and its width in lanes.
 fn link_speed_width(reg: u32) -> (u32, u32) {
     (reg >> 16 & 0xf, reg >> 20 & 0x3f)
-}
-
-/// The PCI address a 32-bit memory BAR holds.
-fn memory_bar(bar: u32) -> Option<u64> {
-    (bar & 0b111 == 0).then_some(u64::from(bar & !0xf))
 }
 
 /// Where the CPU finds the page at `pci`, through any of `windows`.
@@ -211,33 +266,206 @@ fn page_physrange(windows: &[Option<Outbound>], pci: u64) -> Option<PhysRange> {
     start.is_multiple_of(PAGE_SIZE_4K as u64).then(|| PhysRange::with_pa_len(start, PAGE_SIZE_4K))
 }
 
-/// The UART clock that gives [`UART_BAUD`] with these baud rate divisors.
-fn uart_clock_hz(whole: u32, sixty_fourths: u32) -> u64 {
-    UART_BAUD * 16 * (u64::from(whole) * 64 + u64::from(sixty_fourths)) / 64
+/// A BAR of RP1's, by its PCI address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bar {
+    pci: u64,
+    size: u32,
 }
 
-/// One root complex.  Its config space is that of the one device below it.
-struct Rc {
-    regs: Mmio,
+impl Bar {
+    fn end(&self) -> u64 {
+        self.pci.saturating_add(u64::from(self.size))
+    }
 }
 
-impl Rc {
+/// What the device tree says about the link to RP1.
+#[derive(Debug, PartialEq, Eq)]
+struct Layout {
+    outbound: Outbound,
+
+    /// The inbound windows, from window 1 on.
+    inbound: [Option<Inbound>; INBOUND_WINDOWS],
+
+    /// The PCI address of RP1's peripherals, where the range for RP1 starts.
+    peripherals: u64,
+
+    /// The PCI address of RP1's shared SRAM.
+    sram: u64,
+
+    /// Where the range for RP1 ends.
+    rp1_end: u64,
+}
+
+impl Layout {
+    /// Read the layout from the tree, given the root complex's node.
+    fn new(dt: &DeviceTree, rc: Node) -> Result<Self> {
+        let outbound = memory_ranges(dt, rc, "ranges")
+            .find(|(space, _)| *space == BusSpace::PCI_MEMORY_32)
+            .ok_or("no 32-bit memory range in the tree")?;
+
+        let part = dt.find_compatible(RP1_PART).next().ok_or("no rp1 in the tree")?;
+        let rp1 = dt.parent(&part).ok_or("no rp1 in the tree")?;
+        let range = dt
+            .bus_range_iter(rp1, "ranges")
+            .find_map(|bus_range| match (bus_range.spaces, bus_range.range) {
+                (Some((_, BusSpace::PCI_MEMORY_32)), Range::Translated(range)) => Some(range),
+                _ => None,
+            })
+            .ok_or("no range for rp1 in the tree")?;
+        let sram = dt
+            .children(&rp1)
+            .find(|node| dt.node_is_compatible(node, RP1_SRAM))
+            .and_then(|node| dt.property_reg_iter(node).next())
+            .and_then(|reg| reg.addr.checked_sub(range.child_bus_addr))
+            .filter(|offset| *offset < range.len)
+            .and_then(|offset| range.parent_bus_addr.checked_add(offset))
+            .ok_or("no rp1 sram in the tree")?;
+
+        Ok(Self {
+            outbound: Outbound::from_range(&outbound.1)?,
+            inbound: inbound_windows(memory_ranges(dt, rc, "dma-ranges").map(|(_, range)| range))?,
+            peripherals: range.parent_bus_addr,
+            sram,
+            rp1_end: range.parent_bus_addr.checked_add(range.len).ok_or("rp1's range is bad")?,
+        })
+    }
+
+    /// Where RP1's BARs go, given their sizes: BAR1 is the peripherals and BAR2
+    /// the shared SRAM, where the tree has them, and BAR0 goes above both.
+    fn place_bars(&self, sizes: [Option<u32>; NUM_BARS]) -> Result<[Bar; 3]> {
+        let [Some(size0), Some(size1), Some(size2), None, None, None] = sizes else {
+            return Err("rp1 doesn't have the three bars expected");
+        };
+        let bar1 = Bar { pci: self.peripherals, size: size1 };
+        let bar2 = Bar { pci: self.sram, size: size2 };
+        let above = bar1.end().max(bar2.end());
+        let pci = above.checked_next_multiple_of(u64::from(size0)).ok_or("no room for bar 0")?;
+        let bars = [Bar { pci, size: size0 }, bar1, bar2];
+
+        for bar in &bars {
+            let size = u64::from(bar.size);
+            if !size.is_power_of_two() || !bar.pci.is_multiple_of(size) {
+                return Err("an rp1 bar wouldn't be at a multiple of its size");
+            }
+            if self.outbound.translate(bar.pci, size).is_none() {
+                return Err("an rp1 bar doesn't fit the outbound window");
+            }
+        }
+        let (first, second) = if bar1.pci <= bar2.pci { (bar1, bar2) } else { (bar2, bar1) };
+        if first.end() > second.pci {
+            return Err("rp1's bars would overlap");
+        }
+        if first.pci > self.peripherals
+            || first.end() < second.pci.min(self.rp1_end)
+            || second.end() < self.rp1_end
+        {
+            return Err("rp1's bars don't cover its range in the tree");
+        }
+        Ok(bars)
+    }
+}
+
+/// The ranges of PCI memory in the property `name` of the root complex's node,
+/// each with its space.
+fn memory_ranges<'a>(
+    dt: &'a DeviceTree,
+    rc: Node,
+    name: &'a str,
+) -> impl Iterator<Item = (BusSpace, RangeMapping)> + 'a {
+    dt.bus_range_iter(rc, name).filter_map(|bus_range| match (bus_range.spaces, bus_range.range) {
+        (
+            Some((space @ (BusSpace::PCI_MEMORY_32 | BusSpace::PCI_MEMORY_64), _)),
+            Range::Translated(range),
+        ) => Some((space, range)),
+        _ => None,
+    })
+}
+
+/// The inbound windows for `ranges`, in the same order.
+fn inbound_windows(
+    ranges: impl Iterator<Item = RangeMapping>,
+) -> Result<[Option<Inbound>; INBOUND_WINDOWS]> {
+    let mut windows = [None; INBOUND_WINDOWS];
+    for (n, range) in ranges.enumerate() {
+        let window = Inbound::from_range(&range)?;
+        if windows.iter().flatten().any(|other| window.overlaps(other)) {
+            return Err("inbound ranges in the tree overlap");
+        }
+        *windows.get_mut(n).ok_or("too many inbound ranges in the tree")? = Some(window);
+    }
+    if windows[0].is_none() {
+        return Err("no inbound ranges in the tree");
+    }
+    Ok(windows)
+}
+
+/// Access to device registers.  The tests have one that acts as the hardware
+/// does.
+trait Registers: Sized {
+    fn read32(&self, offset: usize) -> u32;
+    fn write32(&self, offset: usize, value: u32);
+
+    /// Map other registers, at `range`.
+    fn map(&self, range: PhysRange) -> Result<Self>;
+}
+
+impl Registers for Mmio {
+    fn read32(&self, offset: usize) -> u32 {
+        Mmio::read32(self, offset)
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        Mmio::write32(self, offset, value)
+    }
+
+    fn map(&self, range: PhysRange) -> Result<Self> {
+        map_device_register(range, vm::PageSize::Page4K)
+    }
+}
+
+/// One root complex.  Its config space is that of the one device below it, and
+/// [`Rc::root`] gives the root port's own.
+///
+/// Its registers, config space included, are one block of device memory, so
+/// accesses to them reach it in program order.  A write to the device's config
+/// space is known to have arrived once the same register has been read back,
+/// which the operations in [`port::pci`] do.  An access through a window is to
+/// other addresses, and nothing orders it after those: see [`Rc::map_page`].
+struct Rc<R> {
+    regs: R,
+}
+
+impl Rc<Mmio> {
     fn new(dt: &DeviceTree, node: Node) -> Result<Self> {
-        Ok(Self { regs: map_start(dt, node, REGS_LEN)? })
+        let range = dt.node_reg(node, 0).ok_or("no registers in the device tree")?;
+        if range.size() < REGS_LEN {
+            return Err("too few registers in the device tree");
+        }
+        let range = PhysRange::with_pa_len(range.start, REGS_LEN);
+        Ok(Self { regs: map_device_register(range, vm::PageSize::Page4K)? })
     }
+}
 
-    fn status(&self) -> u32 {
-        self.regs.read32(PCIE_STATUS)
-    }
-
+impl<R: Registers> Rc<R> {
     fn check_link(&self) -> Result<()> {
-        if link_is_up(self.status()) { Ok(()) } else { Err("the link is down") }
+        if link_is_up(self.regs.read32(PCIE_STATUS)) { Ok(()) } else { Err("the link is down") }
     }
 
-    /// Read a register of the root port's own config space.
-    fn read_root(&self, reg: usize) -> Result<u32> {
-        self.check_link()?;
-        Ok(self.regs.read32(reg))
+    fn root(&self) -> RootPort<'_, R> {
+        RootPort(self)
+    }
+
+    /// Check that the device's config register `reg` can be used, and point
+    /// CONFIG_DATA at the device.
+    fn select_device(&self, reg: usize) -> Result<()> {
+        pci::check_register(reg)?;
+        let [_, secondary, subordinate] = bus_numbers(self.root().read32(ROOT_BUS_NUMBERS)?);
+        if secondary != DEVICE_BUS || subordinate < DEVICE_BUS {
+            return Err("the root port doesn't forward to the device");
+        }
+        self.regs.write32(CONFIG_INDEX, DEVICE_INDEX);
+        Ok(())
     }
 
     fn outbound(&self) -> [Option<Outbound>; OUTBOUND_WINDOWS] {
@@ -251,148 +479,148 @@ impl Rc {
         Inbound::decode(Inbound::registers(n).map(|reg| self.regs.read32(reg)))
     }
 
-    /// Map the page of the device at the PCI address `pci`.
-    fn map_page(&self, pci: u64) -> Result<Mmio> {
+    /// Write a window's registers in order.  The first ones close it, so it is
+    /// never open at a mixture of its old and new addresses.
+    fn close<const N: usize>(&self, registers: [usize; N], closed: [u32; N]) {
+        for (reg, value) in registers.into_iter().zip(closed) {
+            self.regs.write32(reg, value);
+        }
+    }
+
+    /// Write a closed window's registers, in the opposite order to
+    /// [`Rc::close`], so that the last write opens it.
+    fn open<const N: usize>(&self, registers: [usize; N], values: [u32; N]) {
+        for (reg, value) in registers.into_iter().zip(values).rev() {
+            self.regs.write32(reg, value);
+        }
+    }
+
+    /// Close every window, then open those of `layout`.
+    fn set_windows(&self, layout: &Layout) {
+        for n in 0..OUTBOUND_WINDOWS {
+            self.close(Outbound::registers(n), Outbound::CLOSED);
+        }
+        for n in 1..=INBOUND_WINDOWS {
+            self.close(Inbound::registers(n), Inbound::CLOSED);
+        }
+        self.open(Outbound::registers(0), layout.outbound.encode());
+        for (n, window) in (1..).zip(layout.inbound.iter().flatten()) {
+            self.open(Inbound::registers(n), window.encode());
+        }
+    }
+
+    /// Print the open windows as they read back, and check that they are those
+    /// of `layout`.
+    fn check_windows(&self, layout: &Layout) -> Result<()> {
+        let outbound = self.outbound();
+        for (n, window) in outbound.iter().enumerate() {
+            if let Some(Outbound { pci, cpu, size }) = window {
+                println!("pcie: outbound {n}: cpu {cpu:#x} to pci {pci:#x}, size {size:#x}");
+            }
+        }
+        let mut matches = outbound == [Some(layout.outbound), None, None, None];
+        for (n, expected) in (1..).zip(layout.inbound) {
+            let window = self.inbound(n)?;
+            if let Some(Inbound { pci, cpu, size }) = window {
+                println!("pcie: inbound {n}: pci {pci:#x} to cpu {cpu:#x}, size {size:#x}");
+            }
+            matches &= window == expected;
+        }
+        if matches { Ok(()) } else { Err("the windows don't read back as written") }
+    }
+
+    /// Map the page of the device at the PCI address `pci`, through a window
+    /// that reads back as open there.  The barrier completes that read, and so
+    /// every register write before it, ahead of any access to the page.
+    fn map_page(&self, pci: u64) -> Result<R> {
         self.check_link()?;
         let range = page_physrange(&self.outbound(), pci).ok_or("no outbound window covers it")?;
-        map_device_register(range, vm::PageSize::Page4K)
+        // SAFETY: a barrier only orders memory accesses.
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        self.regs.map(range)
+    }
+
+    /// Move RP1 to where `layout` has it, and check that it answers there.  RP1
+    /// answers nowhere from before its BARs change until the windows lead to
+    /// its new place.  It is left unable to start accesses of its own.
+    fn place_rp1(&mut self, layout: &Layout) -> Result<()> {
+        self.check_link()?;
+        let mut root = self.root();
+        let (speed, width) = link_speed_width(root.read32(ROOT_LINK)?);
+        println!("pcie: link: speed {speed}, width {width}");
+        let buses = with_device_bus(root.read32(ROOT_BUS_NUMBERS)?);
+        root.write32(ROOT_BUS_NUMBERS, buses)?;
+
+        let id = self.id()?;
+        println!("pcie: device: {:04x}:{:04x}", id.vendor, id.device);
+        if id != RP1 {
+            return Err("the device is not an rp1");
+        }
+        self.change_command(COMMAND_MEMORY | COMMAND_MASTER, 0)?;
+        let bars = layout.place_bars(self.bar_sizes()?)?;
+        for (n, bar) in bars.iter().enumerate() {
+            let address = u32::try_from(bar.pci).map_err(|_| "an rp1 bar is above 4 gib")?;
+            self.place_bar(n, address)?;
+            println!("pcie: bar {n}: pci {address:#x}, size {:#x}", bar.size);
+        }
+        report_msix(self)?;
+
+        let mut root = self.root();
+        root.write32(ROOT_MEMORY_RANGE, layout.outbound.root_memory_range())?;
+        root.change_command(0, COMMAND_MEMORY | COMMAND_MASTER)?;
+        self.set_windows(layout);
+        self.check_windows(layout)?;
+
+        self.change_command(0, COMMAND_MEMORY)?;
+        let [_, peripherals, _] = bars;
+        let chip = self.map_page(peripherals.pci)?.read32(RP1_CHIP);
+        println!("pcie: rp1: chip {chip:#010x}");
+        if chip == RP1_CHIP_ID { Ok(()) } else { Err("rp1 has the wrong chip id") }
     }
 }
 
-impl ConfigSpace for Rc {
+impl<R: Registers> ConfigSpace for Rc<R> {
     /// Reading the device's config space faults the CPU if the link is down, and
     /// may if the root port doesn't forward to the device's bus.
     fn read32(&mut self, reg: usize) -> Result<u32> {
-        pci::check_register(reg)?;
-        let [_, secondary, subordinate] = bus_numbers(self.read_root(ROOT_BUS_NUMBERS)?);
-        if secondary != DEVICE_BUS || subordinate < DEVICE_BUS {
-            return Err("the root port doesn't forward to the device");
-        }
-        self.regs.write32(CONFIG_INDEX, DEVICE_INDEX);
+        self.select_device(reg)?;
         Ok(self.regs.read32(CONFIG_DATA + reg))
     }
-}
 
-/// Map the first `len` bytes of the node's first register range.
-fn map_start(dt: &DeviceTree, node: Node, len: usize) -> Result<Mmio> {
-    let range = dt.node_reg(node, 0).ok_or("no registers in the device tree")?;
-    if range.size() < len {
-        return Err("too few registers in the device tree");
+    fn write32(&mut self, reg: usize, value: u32) -> Result<()> {
+        self.select_device(reg)?;
+        self.regs.write32(CONFIG_DATA + reg, value);
+        Ok(())
     }
-    map_device_register(PhysRange::with_pa_len(range.start, len), vm::PageSize::Page4K)
 }
 
-/// The enabled root complex that RP1 is behind.  The firmware can enable the one
-/// for the NVMe drive too, which comes first in the tree.
-fn find(dt: &DeviceTree) -> Option<Node> {
-    let rp1_part = dt.find_compatible(RP1_PART).next()?;
-    successors(dt.parent(&rp1_part), |node| dt.parent(node))
-        .find(|node| dt.node_is_compatible(node, COMPATIBLE))
-        .filter(|node| dt.node_is_enabled(node))
+/// The root port's own config space, at the start of the root complex's
+/// registers.
+struct RootPort<'a, R>(&'a Rc<R>);
+
+impl<R: Registers> ConfigSpace for RootPort<'_, R> {
+    fn read32(&mut self, reg: usize) -> Result<u32> {
+        pci::check_register(reg)?;
+        self.0.check_link()?;
+        Ok(self.0.regs.read32(reg))
+    }
+
+    fn write32(&mut self, reg: usize, value: u32) -> Result<()> {
+        pci::check_register(reg)?;
+        self.0.check_link()?;
+        self.0.regs.write32(reg, value);
+        Ok(())
+    }
 }
 
-/// The CPU address of RP1's peripherals, according to the device tree.
-fn rp1_from_tree(dt: &DeviceTree) -> Option<u64> {
-    dt.find_compatible_reg(RP1_PART, 0)?.start.addr().checked_sub(RP1_GPIO)
-}
-
-/// The MIP that turns the MSI-X messages of the root complex `rc` into GIC
-/// interrupts.
-fn find_mip(dt: &DeviceTree, rc: Node) -> Option<Node> {
-    let phandle = dt.property_value_as_u32(&dt.property(&rc, "msi-parent")?)?;
-    dt.node_by_phandle(phandle).filter(|node| dt.node_is_compatible(node, MIP_COMPATIBLE))
-}
-
-/// Print what the firmware left of the link to RP1, of RP1 and of its
-/// interrupts.  Prints nothing on a machine without the root complex.
-pub fn report(dt: &DeviceTree) {
-    let Some(node) = find(dt) else {
-        return;
+/// Print where the device's MSI-X capability and its table are.
+fn report_msix(device: &mut impl ConfigSpace) -> Result<()> {
+    let Some(reg) = device.capability(pci::CAP_MSIX)? else {
+        println!("pcie: msi-x: no capability");
+        return Ok(());
     };
-    if let Some(range) = dt.node_reg(node, 0) {
-        println!("pcie: root complex at {:#x}", range.start.addr());
-    }
-    let rp1 = rp1_from_tree(dt);
-    print_failure("root complex", Rc::new(dt, node).map(|mut rc| report_rc(&mut rc, rp1)));
-    let mip = find_mip(dt, node).ok_or("not in the device tree");
-    print_failure("mip0", mip.and_then(|mip| map_start(dt, mip, MIP_LEN)).map(|r| report_mip(&r)));
-    match gic::priority(UART0_INTID) {
-        Some(priority) => println!("pcie: gic: interrupt {UART0_INTID} priority {priority:#04x}"),
-        None => println!("pcie: gic: no interrupt {UART0_INTID}"),
-    }
-    let ours = MIP_INTIDS.filter(|&id| gic::priority(id).is_some_and(|p| p != 0)).count();
-    println!("pcie: gic: {ours} of the mip's {} interrupts are ours", MIP_INTIDS.len());
-}
-
-fn print_failure(step: &str, result: Result<()>) {
-    if let Err(msg) = result {
-        println!("pcie: {step}: {msg}");
-    }
-}
-
-/// Report the root complex and RP1, whose peripherals are at the CPU address
-/// `rp1` according to the device tree.  That address serves when config space
-/// can't be read to find them.
-fn report_rc(rc: &mut Rc, rp1: Option<u64>) {
-    report_windows(rc);
-    print_failure("link", report_link(rc));
-    let bar1 = report_device(rc).or_else(|msg| {
-        println!("pcie: device: {msg}");
-        let find = |cpu| rc.outbound().iter().flatten().find_map(|w| w.pci_address(cpu));
-        rp1.and_then(find).ok_or("no outbound window covers it")
-    });
-    print_failure("rp1", bar1.map(|bar1| report_rp1(rc, bar1)));
-}
-
-fn report_windows(rc: &Rc) {
-    for (n, window) in rc.outbound().iter().enumerate() {
-        if let Some(Outbound { pci, cpu, size }) = window {
-            println!("pcie: outbound {n}: cpu {cpu:#x} to pci {pci:#x}, size {size:#x}");
-        }
-    }
-    for n in 1..=INBOUND_WINDOWS {
-        match rc.inbound(n) {
-            Ok(Some(Inbound { pci, cpu, size })) => {
-                println!("pcie: inbound {n}: pci {pci:#x} to cpu {cpu:#x}, size {size:#x}");
-            }
-            Ok(None) => {}
-            Err(msg) => println!("pcie: inbound {n}: {msg}"),
-        }
-    }
-}
-
-fn report_link(rc: &Rc) -> Result<()> {
-    let (speed, width) = link_speed_width(rc.read_root(ROOT_LINK)?);
-    let [primary, secondary, subordinate] = bus_numbers(rc.read_root(ROOT_BUS_NUMBERS)?);
-    println!("pcie: link: up, speed {speed}, width {width}, status {:#010x}", rc.status());
-    println!("pcie: buses: primary {primary}, secondary {secondary}, subordinate {subordinate}");
-    Ok(())
-}
-
-/// Report the device's config space.  Returns the PCI address of RP1's
-/// peripherals, or an error if they can't be read.
-fn report_device(rc: &mut Rc) -> Result<u64> {
-    let id = rc.id()?;
-    let command = rc.command()?;
-    println!("pcie: device: {:04x}:{:04x}, command {command:#06x}", id.vendor, id.device);
-    let bars = rc.bars()?;
-    let [bar0, bar1, bar2, bar3, bar4, bar5] = bars;
-    println!("pcie: bars: {bar0:#010x} {bar1:#010x} {bar2:#010x} {bar3:#x} {bar4:#x} {bar5:#x}");
-    print_failure("msi-x", report_msix(rc));
-
-    if id != RP1 {
-        return Err("not an rp1");
-    }
-    if command & COMMAND_MEMORY == 0 {
-        return Err("memory access is off");
-    }
-    memory_bar(bar1).ok_or("bar 1 is not a 32-bit memory bar")
-}
-
-fn report_msix(rc: &mut Rc) -> Result<()> {
-    let reg = rc.capability(pci::CAP_MSIX)?.ok_or("no capability")?;
-    let control = rc.read32(reg)?;
-    let table = rc.read32(reg + 4)?;
+    let control = device.read32(reg)?;
+    let table = device.read32(reg + 4)?;
     println!(
         "pcie: msi-x: at {reg:#x}, {} vectors, enabled {}, masked {}, table in bar {} at {:#x}",
         (control >> 16 & 0x7ff) + 1,
@@ -404,103 +632,250 @@ fn report_msix(rc: &mut Rc) -> Result<()> {
     Ok(())
 }
 
-/// Report RP1's own registers, given the PCI address its peripherals are at.
-fn report_rp1(rc: &Rc, bar1: u64) {
-    println!("pcie: rp1: peripherals at pci {bar1:#x}");
-    let page = |offset| rc.map_page(bar1 + offset);
-    print_failure("rp1", page(RP1_CHIP).map(|r| println!("pcie: rp1: chip {:#010x}", r.read32(0))));
-    print_failure("uart0", report_uart0(page));
-    print_failure("gpio", page(RP1_GPIO).map(|r| report_gpio(&r)));
-    print_failure("rp1 interrupts", page(RP1_INTERRUPTS).map(|r| report_interrupt(&r)));
+/// The enabled root complex that RP1 is behind.  The firmware can enable the one
+/// for the NVMe drive too, which comes first in the tree.
+fn find(dt: &DeviceTree) -> Option<Node> {
+    let rp1_part = dt.find_compatible(RP1_PART).next()?;
+    successors(dt.parent(&rp1_part), |node| dt.parent(node))
+        .find(|node| dt.node_is_compatible(node, COMPATIBLE))
+        .filter(|node| dt.node_is_enabled(node))
 }
 
-/// The UART's own registers are left alone if its clock is off, since they may
-/// not answer then.
-fn report_uart0(page: impl Fn(u64) -> Result<Mmio>) -> Result<()> {
-    let clocks = page(RP1_CLOCKS)?;
-    let control = clocks.read32(CLK_UART_CTRL);
-    let source = control >> 5 & 0x1f;
-    let divisor = clocks.read32(CLK_UART_DIV);
-    println!("pcie: uart0: clock {control:#010x}, source {source}, divisor {divisor:#x}");
-    if control & CLK_UART_CTRL_ON == 0 {
-        return Err("the clock is off");
+/// Put RP1 where the device tree says it is.  Returns whether it answers there;
+/// if not, no address of RP1's may be used.  Does nothing on a machine without
+/// the root complex.
+pub fn init(dt: &DeviceTree) -> bool {
+    let Some(node) = find(dt) else {
+        return false;
+    };
+    let place = |layout| Rc::new(dt, node)?.place_rp1(&layout);
+    match Layout::new(dt, node).and_then(place) {
+        Ok(()) => true,
+        Err(msg) => {
+            println!("pcie: rp1 can't be used: {msg}");
+            false
+        }
     }
-
-    let uart = page(RP1_UART0)?;
-    let whole = uart.read32(UART_IBRD) & 0xffff;
-    let sixty_fourths = uart.read32(UART_FBRD) & 0x3f;
-    let hz = uart_clock_hz(whole, sixty_fourths);
-    println!("pcie: uart0: baud divisors {whole} {sixty_fourths}, {hz} Hz if at {UART_BAUD} baud");
-    Ok(())
-}
-
-fn report_gpio(gpio: &Mmio) {
-    for n in [14, 15] {
-        let control = gpio.read32(4 + 8 * n);
-        println!("pcie: gpio {n}: function {}, control {control:#010x}", control & 0x1f);
-    }
-}
-
-fn report_interrupt(interrupts: &Mmio) {
-    let configuration = interrupts.read32(8 + 4 * UART0_SOURCE);
-    println!("pcie: rp1 interrupt {UART0_SOURCE}: configuration {configuration:#010x}");
-}
-
-fn report_mip(mip: &Mmio) {
-    let read = |offset| join(mip.read32(offset), mip.read32(offset + MIP_HIGH));
-    println!("pcie: mip0: edge {:#018x}", read(MIP_EDGE));
-    println!("pcie: mip0: masked {:#018x}", read(MIP_MASK));
-    println!("pcie: mip0: masked for the firmware {:#018x}", read(MIP_FIRMWARE_MASK));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use port::mem::VirtRange;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc as Shared;
 
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
 
     /// Window 0 as the firmware leaves it, and a closed one.
-    const FIRMWARE_WINDOW: [u32; 5] = [0x8000_0000, 0, 0x3ff0_0000, 0x1c, 0x1c];
-    const CLOSED_WINDOW: [u32; 5] = [0, 0, 0x10, 0, 0];
+    const FIRMWARE_WINDOW: [u32; 5] = [0x1c, 0x3ff0_0000, 0x1c, 0, 0x8000_0000];
+    const CLOSED_WINDOW: [u32; 5] = [0, 0x10, 0, 0, 0];
 
-    const LINK_UP: (usize, u32) = (PCIE_STATUS, 0xb0);
-    const BUS_1: (usize, u32) = (ROOT_BUS_NUMBERS, 0x0001_0100);
+    const LINK_UP: u32 = 0xb0;
+    const STATUS_AND_COMMAND: u32 = 0x0010_0006;
 
-    /// A root complex whose registers are ordinary memory, and that memory.
-    fn fake_rc(registers: &[(usize, u32)]) -> (Rc, *mut [u32]) {
-        let words = Box::leak(vec![0u32; REGS_LEN / 4].into_boxed_slice());
-        for (reg, value) in registers {
-            words[reg / 4] = *value;
-        }
-        let words: *mut [u32] = words;
-        let range = VirtRange::with_len(words.cast::<u32>() as usize, REGS_LEN);
-        // SAFETY: the memory is never freed, and is aligned for 32-bit access.
-        (Rc { regs: unsafe { Mmio::new(range) } }, words)
+    /// BAR sizes that fit the tree's range for RP1, which leaves BAR0's open.
+    const BAR_SIZES: [u32; 6] = [0x4000, 0x40_0000, 0x1_0000, 0, 0, 0];
+
+    fn stock_layout() -> Layout {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        Layout::new(&dt, find(&dt).unwrap()).unwrap()
     }
 
-    fn contents(words: *mut [u32]) -> Vec<u32> {
-        // SAFETY: the memory is never freed, and one thread uses it.
-        unsafe { (*words).to_vec() }
+    fn mapping(pci: u64, cpu: u64, len: u64) -> RangeMapping {
+        RangeMapping { child_bus_addr: pci, parent_bus_addr: cpu, len }
+    }
+
+    /// The root complex and RP1 as the firmware leaves them.  It checks that
+    /// each access is one the hardware can take, and records the writes.
+    struct Board {
+        regs: HashMap<usize, u32>,
+        config: HashMap<usize, u32>,
+        bar_sizes: [u32; 6],
+        chip: u32,
+        writes: Vec<(usize, u32)>,
+        chip_reads: usize,
+    }
+
+    impl Board {
+        fn new() -> Self {
+            let mut regs = HashMap::from([
+                (PCIE_STATUS, LINK_UP),
+                (ROOT_LINK, 0x7042_0000),
+                (0x4034, 0x3b00_0008),
+                (0x40b4, 0x3b00_0001),
+            ]);
+            regs.extend(Outbound::registers(0).into_iter().zip(FIRMWARE_WINDOW));
+            for n in 1..OUTBOUND_WINDOWS {
+                regs.extend(Outbound::registers(n).into_iter().zip(CLOSED_WINDOW));
+            }
+            let config = HashMap::from([
+                (0x00, 0x0001_1de4),
+                (0x04, STATUS_AND_COMMAND),
+                (0x10, 0x8041_0000),
+                (0x14, 0x8000_0000),
+                (0x18, 0x8040_0000),
+                (0x34, 0xb0),
+                (0xb0, 0x003c_0011),
+            ]);
+            let (bar_sizes, chip) = (BAR_SIZES, RP1_CHIP_ID);
+            Self { regs, config, bar_sizes, chip, writes: vec![], chip_reads: 0 }
+        }
+
+        fn reg(&self, reg: usize) -> u32 {
+            self.regs.get(&reg).copied().unwrap_or(0)
+        }
+
+        fn config(&self, reg: usize) -> u32 {
+            self.config.get(&reg).copied().unwrap_or(0)
+        }
+
+        fn outbound(&self, n: usize) -> Option<Outbound> {
+            Outbound::decode(Outbound::registers(n).map(|reg| self.reg(reg)))
+        }
+
+        fn check_config_access(&self) {
+            assert!(link_is_up(self.reg(PCIE_STATUS)), "config access with the link down");
+            assert_eq!(self.reg(ROOT_BUS_NUMBERS), 0x01_0100);
+            assert_eq!(self.reg(CONFIG_INDEX), 0x10_0000);
+        }
+
+        fn read(&self, reg: usize) -> u32 {
+            if (CONFIG_DATA..CONFIG_INDEX).contains(&reg) {
+                self.check_config_access();
+                return self.config(reg - CONFIG_DATA);
+            }
+            self.reg(reg)
+        }
+
+        fn write(&mut self, reg: usize, value: u32) {
+            if reg == CONFIG_INDEX {
+                self.regs.insert(reg, value);
+                return;
+            }
+            self.writes.push((reg, value));
+            if (CONFIG_DATA..CONFIG_INDEX).contains(&reg) {
+                self.check_config_access();
+                self.write_config(reg - CONFIG_DATA, value);
+                return;
+            }
+            self.regs.insert(reg, value);
+            let window = self.outbound(0);
+            let firmware = Outbound::decode(FIRMWARE_WINDOW);
+            let known = [None, firmware, Some(stock_layout().outbound)];
+            assert!(known.contains(&window), "{reg:#x} opens {window:x?}");
+            for n in 1..OUTBOUND_WINDOWS {
+                assert_eq!(self.outbound(n), None);
+            }
+        }
+
+        fn write_config(&mut self, reg: usize, value: u32) {
+            let command = self.config(0x04) & 0xffff;
+            let kept = match reg {
+                0x04 => {
+                    assert_eq!(value >> 16, 0, "a write to the status register");
+                    STATUS_AND_COMMAND & 0xffff_0000 | value
+                }
+                0x10..0x28 => {
+                    assert_eq!(command & 0b110, 0, "a bar changed while rp1 answers at it");
+                    let size = self.bar_sizes[(reg - 0x10) / 4];
+                    if size == 0 { 0 } else { value & !(size - 1) }
+                }
+                _ => panic!("a write to config register {reg:#x}"),
+            };
+            self.config.insert(reg, kept);
+        }
+
+        /// Read RP1 at a CPU address, which has to lead to its chip ID.
+        fn read_memory(&mut self, cpu: u64) -> u32 {
+            let window = self.outbound(0).unwrap();
+            let pci = cpu - window.cpu + window.pci;
+            assert!(cpu >= window.cpu && cpu - window.cpu < window.size);
+            let (range, mib) = (self.reg(ROOT_MEMORY_RANGE), pci >> 20);
+            assert!((u64::from(range >> 4 & 0xfff)..=u64::from(range >> 20)).contains(&mib));
+            assert_eq!(self.reg(0x04), 0b110, "the root port's command");
+            assert_eq!(self.config(0x04) & 0xffff, 0b010, "rp1's command");
+            assert_eq!(pci, u64::from(self.config(0x14)));
+            self.chip_reads += 1;
+            self.chip
+        }
+    }
+
+    /// The board's registers: the root complex's, or RP1's at a CPU address.
+    struct FakeRegisters {
+        board: Shared<RefCell<Board>>,
+        rp1_at: Option<u64>,
+    }
+
+    impl Registers for FakeRegisters {
+        fn read32(&self, offset: usize) -> u32 {
+            let mut board = self.board.borrow_mut();
+            match self.rp1_at {
+                Some(cpu) => board.read_memory(cpu + offset as u64),
+                None => board.read(offset),
+            }
+        }
+
+        fn write32(&self, offset: usize, value: u32) {
+            assert_eq!(self.rp1_at, None);
+            self.board.borrow_mut().write(offset, value);
+        }
+
+        fn map(&self, range: PhysRange) -> Result<Self> {
+            Ok(Self { board: self.board.clone(), rp1_at: Some(range.start.addr()) })
+        }
+    }
+
+    /// Run the whole sequence on `board`.
+    fn place_rp1(board: Board) -> (Result<()>, Board) {
+        let board = Shared::new(RefCell::new(board));
+        let result = Rc { regs: FakeRegisters { board: board.clone(), rp1_at: None } }
+            .place_rp1(&stock_layout());
+        (result, Shared::into_inner(board).unwrap().into_inner())
     }
 
     #[test]
-    fn rp1_and_its_root_complex_are_found() {
+    fn rp1s_root_complex_is_found() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
-        let node = find(&dt).unwrap();
-        let range = dt.node_reg(node, 0).unwrap();
+        let range = dt.node_reg(find(&dt).unwrap(), 0).unwrap();
         assert_eq!(range.start.addr(), 0x10_0012_0000);
         assert!(range.size() >= REGS_LEN);
 
-        let mip = dt.node_reg(find_mip(&dt, node).unwrap(), 0).unwrap();
-        assert_eq!(mip.start.addr(), 0x10_0013_0000);
-        assert!(mip.size() >= MIP_LEN);
-
-        assert_eq!(rp1_from_tree(&dt), Some(0x1f_0000_0000));
         let pi4 = DeviceTree::new(RPI4_DTB).unwrap();
         assert!(find(&pi4).is_none());
-        assert_eq!(rp1_from_tree(&pi4), None);
+        assert!(!init(&pi4));
+    }
+
+    #[test]
+    fn the_stock_tree_gives_the_layout() {
+        let inbound = |pci, cpu, size| Some(Inbound { pci, cpu, size });
+        let mut windows = [None; INBOUND_WINDOWS];
+        windows[0] = inbound(0, 0x1f_0000_0000, 4 << 20);
+        windows[1] = inbound(0x10_0000_0000, 0, 64 << 30);
+        windows[2] = inbound(0xff_ffff_f000, 0x10_0013_0000, 4096);
+        let expected = Layout {
+            outbound: Outbound { pci: 0, cpu: 0x1f_0000_0000, size: 1 << 32 },
+            inbound: windows,
+            peripherals: 0,
+            sram: 0x40_0000,
+            rp1_end: 0x41_0000,
+        };
+        assert_eq!(stock_layout(), expected);
+    }
+
+    #[test]
+    fn a_tree_without_the_ranges_is_an_error() {
+        for name in ["dma-ranges\0", "mmio-sram\0"] {
+            let mut dtb = PI500_DTB.to_vec();
+            for at in 0..dtb.len() - name.len() {
+                if dtb[at..].starts_with(name.as_bytes()) {
+                    dtb[at] = b'x';
+                }
+            }
+            let dt = DeviceTree::new(&dtb).unwrap();
+            assert!(Layout::new(&dt, find(&dt).unwrap()).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -516,6 +891,8 @@ mod tests {
         assert_eq!(link_speed_width(0x7042_ffff), (2, 4));
         assert_eq!(link_speed_width(!0), (15, 63));
         assert_eq!(bus_numbers(0xff03_0201), [1, 2, 3]);
+        assert_eq!(with_device_bus(0), 0x0001_0100);
+        assert_eq!(with_device_bus(0xff03_0201), 0xff01_0100);
     }
 
     #[test]
@@ -523,41 +900,96 @@ mod tests {
         let window = Outbound::decode(FIRMWARE_WINDOW).unwrap();
         let expected = Outbound { pci: 0x8000_0000, cpu: 0x1c_0000_0000, size: 0x4000_0000 };
         assert_eq!(window, expected);
+        assert_eq!(window.encode(), FIRMWARE_WINDOW);
+        assert_eq!(window.root_memory_range(), 0xbff0_8000);
         assert_eq!(Outbound::decode(CLOSED_WINDOW), None);
+        assert_eq!(Outbound::CLOSED, CLOSED_WINDOW);
 
         assert_eq!(window.translate(0x8000_0000, 4), Some(0x1c_0000_0000));
         assert_eq!(window.translate(0xbfff_f000, 0x1000), Some(0x1c_3fff_f000));
         assert_eq!(window.translate(0xbfff_f000, 0x1001), None);
         assert_eq!(window.translate(0x7fff_ffff, 4), None);
         assert_eq!(window.translate(u64::MAX, 4), None);
-
-        assert_eq!(window.pci_address(0x1c_0003_0000), Some(0x8003_0000));
-        assert_eq!(window.pci_address(0x1c_4000_0000), None);
-        assert_eq!(window.pci_address(0x1b_ffff_ffff), None);
     }
 
     #[test]
     fn any_outbound_register_values_are_decoded() {
-        let all = Outbound::decode([!0, !0, 0xfff0_0000, 0, !0]).unwrap();
+        let all = Outbound::decode([!0, 0xfff0_0000, 0, !0, !0]).unwrap();
         assert_eq!(all, Outbound { pci: u64::MAX, cpu: 0, size: 1 << 40 });
         assert_eq!(all.translate(u64::MAX, u64::MAX), None);
         assert_eq!(Outbound::decode([!0; 5]).unwrap().size, 1 << 20);
-        assert_eq!(Outbound::decode([0, 0, 0xfff0, 0xff, 0]), None);
+        assert_eq!(Outbound::decode([0, 0xfff0, 0xff, 0, 0]), None);
     }
 
     #[test]
-    fn the_trees_inbound_windows_are_decoded() {
+    fn outbound_ranges_are_checked_and_rounded_up() {
+        let window = Outbound::from_range(&mapping(0x10_0000, 0x1f_0020_0000, 1)).unwrap();
+        assert_eq!(window, Outbound { pci: 0x10_0000, cpu: 0x1f_0020_0000, size: 1 << 20 });
+        assert_eq!(window.encode(), [0x1f, 0x0020_0020, 0x1f, 0, 0x10_0000]);
+        assert_eq!(window.root_memory_range(), 0x0010_0010);
+        assert_eq!(Outbound::decode(window.encode()), Some(window));
+
+        for (pci, cpu, len) in [
+            (0, 0x1f_0000_0000, 0),
+            (0, 0x1f_0000_0000, (1 << 32) + 1),
+            (0, 0x1f_0000_0000, u64::MAX),
+            (0x10_0000, 0x1f_0000_0000, 0xffff_fffc),
+            (0, 0xff_fff0_0000, 0x10_0001),
+            (0, 0x1f_0008_0000, 0x10_0000),
+            (0x8_0000, 0x1f_0000_0000, 0x10_0000),
+            (0, !0xf_ffff, 0x20_0000),
+        ] {
+            assert!(Outbound::from_range(&mapping(pci, cpu, len)).is_err(), "{pci:#x} {len:#x}");
+        }
+    }
+
+    #[test]
+    fn the_trees_inbound_windows_are_encoded_and_decoded() {
         for (registers, pci, cpu, size) in [
             ([7, 0, 1, 0x1f], 0, 0x1f_0000_0000, 4 << 20),
             ([21, 0x10, 1, 0], 0x10_0000_0000, 0, 64 << 30),
             ([0xffff_f01c, 0xff, 0x0013_0001, 0x10], 0xff_ffff_f000, 0x10_0013_0000, 4096),
         ] {
-            assert_eq!(Inbound::decode(registers), Ok(Some(Inbound { pci, cpu, size })));
+            let window = Inbound { pci, cpu, size };
+            assert_eq!(Inbound::decode(registers), Ok(Some(window)));
+            assert_eq!(window.encode(), registers);
         }
     }
 
     #[test]
+    fn every_inbound_size_is_encoded() {
+        for log2 in 12..=36 {
+            let window = Inbound::from_range(&mapping(1 << log2, 0, 1 << log2)).unwrap();
+            assert_eq!(Inbound::decode(window.encode()), Ok(Some(window)), "{log2}");
+        }
+        for (pci, cpu, len) in [
+            (0, 0, 0),
+            (0, 0, 1 << 11),
+            (0, 0, 1 << 37),
+            (0, 0, 0x3000),
+            (0x1000, 0, 0x2000),
+            (0, 0x1000, 0x2000),
+        ] {
+            assert!(Inbound::from_range(&mapping(pci, cpu, len)).is_err(), "{pci:#x} {len:#x}");
+        }
+    }
+
+    #[test]
+    fn inbound_ranges_must_exist_fit_and_not_overlap() {
+        let page = |n: u64| mapping(n << 12, 0, 0x1000);
+        let windows = inbound_windows((0..10).map(page)).unwrap();
+        assert_eq!(windows[9].unwrap().pci, 0x9000);
+        assert!(inbound_windows((0..11).map(page)).is_err());
+        assert!(inbound_windows((0..0).map(page)).is_err());
+        let large = mapping(0, 0, 0x4000);
+        assert!(inbound_windows([large, page(3)].into_iter()).is_err());
+        assert!(inbound_windows([page(3), large].into_iter()).is_err());
+        assert!(inbound_windows([large, page(4)].into_iter()).is_ok());
+    }
+
+    #[test]
     fn closed_and_unknown_inbound_windows() {
+        assert_eq!(Inbound::decode(Inbound::CLOSED), Ok(None));
         assert_eq!(Inbound::decode([0, 0x10, 1, 0]), Ok(None));
         assert_eq!(Inbound::decode([7, 0, 0, 0x1f]), Ok(None));
         for code in 1..0x20 {
@@ -570,8 +1002,8 @@ mod tests {
 
     #[test]
     fn window_registers_are_where_the_sheet_says() {
-        assert_eq!(Outbound::registers(0), [0x400c, 0x4010, 0x4070, 0x4080, 0x4084]);
-        assert_eq!(Outbound::registers(3), [0x4024, 0x4028, 0x407c, 0x4098, 0x409c]);
+        assert_eq!(Outbound::registers(0), [0x4084, 0x4070, 0x4080, 0x4010, 0x400c]);
+        assert_eq!(Outbound::registers(3), [0x409c, 0x407c, 0x4098, 0x4028, 0x4024]);
         assert_eq!(Inbound::registers(1), [0x402c, 0x4030, 0x40ac, 0x40b0]);
         assert_eq!(Inbound::registers(3), [0x403c, 0x4040, 0x40bc, 0x40c0]);
         assert_eq!(Inbound::registers(4), [0x40d4, 0x40d8, 0x410c, 0x4110]);
@@ -588,64 +1020,129 @@ mod tests {
         assert_eq!(page_physrange(&windows, 0x8000_0002), None);
     }
 
+    fn sizes(sizes: [u32; 6]) -> [Option<u32>; 6] {
+        sizes.map(|size| (size != 0).then_some(size))
+    }
+
     #[test]
-    fn only_a_32_bit_memory_bar_is_taken() {
-        assert_eq!(memory_bar(0x8000_0000), Some(0x8000_0000));
-        assert_eq!(memory_bar(0x8000_0008), Some(0x8000_0000));
-        for bar in [0x8000_0001, 0x8000_0004, !0] {
-            assert_eq!(memory_bar(bar), None);
+    fn bars_go_where_the_tree_has_them_and_bar_0_above() {
+        let layout = stock_layout();
+        let place = |size0| {
+            let bars = layout.place_bars(sizes([size0, 0x40_0000, 0x1_0000, 0, 0, 0])).unwrap();
+            assert_eq!([bars[1].pci, bars[2].pci], [0, 0x40_0000]);
+            bars[0].pci
+        };
+        assert_eq!(place(0x4000), 0x41_0000);
+        assert_eq!(place(0x2_0000), 0x42_0000);
+        assert_eq!(place(0x8000_0000), 0x8000_0000);
+    }
+
+    #[test]
+    fn bars_that_do_not_suit_the_tree_are_refused() {
+        let layout = stock_layout();
+        for bad in [
+            [0, 0x40_0000, 0x1_0000, 0, 0, 0],
+            [0x4000, 0x40_0000, 0x1_0000, 0x1000, 0, 0],
+            [0x4000, 0x80_0000, 0x1_0000, 0, 0, 0],
+            [0x4000, 0x20_0000, 0x1_0000, 0, 0, 0],
+            [0x4000, 0x40_0000, 0x8000, 0, 0, 0],
+            [0x4000, 0x40_0000, 0x80_0000, 0, 0, 0],
+        ] {
+            assert!(layout.place_bars(sizes(bad)).is_err(), "{bad:x?}");
+        }
+        let outbound = Outbound { size: 0x41_0000, ..layout.outbound };
+        let full = Layout { outbound, ..layout };
+        assert!(full.place_bars(sizes(BAR_SIZES)).is_err());
+        let far = Layout { peripherals: u64::MAX, sram: u64::MAX, ..full };
+        assert!(far.place_bars(sizes(BAR_SIZES)).is_err());
+    }
+
+    /// The model board checks each access, so this also shows that RP1 answers
+    /// nowhere while its BARs change, and that no window is ever open at an
+    /// address between its old and new ones.
+    #[test]
+    fn rp1_is_placed_by_these_writes_in_this_order() {
+        let (result, board) = place_rp1(Board::new());
+        assert_eq!(result, Ok(()));
+        assert_eq!(board.chip_reads, 1);
+
+        let mut expected = vec![(0x18, 0x0001_0100), (0x8004, 0)];
+        for (n, before) in [0x8041_0000, 0x8000_0000, 0x8040_0000, 0, 0, 0].into_iter().enumerate()
+        {
+            expected.extend([(0x8010 + 4 * n, !0), (0x8010 + 4 * n, before)]);
+        }
+        expected.extend([(0x8010, 0x41_0000), (0x8014, 0), (0x8018, 0x40_0000)]);
+        expected.extend([(0x20, 0xfff0_0000), (0x04, 0b110)]);
+        for n in 0..4 {
+            expected.extend([(0x4084 + 8 * n, 0), (0x4070 + 4 * n, 0x10), (0x4080 + 8 * n, 0)]);
+            expected.extend([(0x4010 + 8 * n, 0), (0x400c + 8 * n, 0)]);
+        }
+        for n in 0..3 {
+            expected.extend([(0x402c + 8 * n, 0), (0x4030 + 8 * n, 0)]);
+            expected.extend([(0x40ac + 8 * n, 0), (0x40b0 + 8 * n, 0)]);
+        }
+        for n in 0..7 {
+            expected.extend([(0x40d4 + 8 * n, 0), (0x40d8 + 8 * n, 0)]);
+            expected.extend([(0x410c + 8 * n, 0), (0x4110 + 8 * n, 0)]);
+        }
+        expected.extend([(0x400c, 0), (0x4010, 0), (0x4080, 0x1f)]);
+        expected.extend([(0x4070, 0xfff0_0000), (0x4084, 0x1f)]);
+        expected.extend([(0x40b0, 0x1f), (0x40ac, 1), (0x4030, 0), (0x402c, 7)]);
+        expected.extend([(0x40b8, 0), (0x40b4, 1), (0x4038, 0x10), (0x4034, 21)]);
+        expected.extend([(0x40c0, 0x10), (0x40bc, 0x13_0001), (0x4040, 0xff)]);
+        expected.extend([(0x403c, 0xffff_f01c), (0x8004, 0b010)]);
+        assert_eq!(board.writes, expected);
+    }
+
+    #[test]
+    fn nothing_is_touched_with_the_link_down() {
+        let mut board = Board::new();
+        board.regs.insert(PCIE_STATUS, 0x80);
+        let (result, board) = place_rp1(board);
+        assert!(result.is_err());
+        assert!(board.writes.is_empty());
+        assert_eq!(board.reg(CONFIG_INDEX), 0);
+    }
+
+    #[test]
+    fn another_device_is_left_alone() {
+        for id in [0x0002_1de4, !0] {
+            let mut board = Board::new();
+            board.config.insert(0, id);
+            let (result, board) = place_rp1(board);
+            assert!(result.is_err());
+            assert_eq!(board.writes, [(0x18, 0x0001_0100)]);
         }
     }
 
     #[test]
-    fn baud_divisors_give_the_clock() {
-        assert_eq!(uart_clock_hz(26, 3), 48_009_600);
-        assert_eq!(uart_clock_hz(27, 8), 49_996_800);
-        assert_eq!(uart_clock_hz(0xffff, 0x3f), 120_795_926_400);
+    fn unexpected_bars_leave_rp1_off_and_the_windows_alone() {
+        let mut board = Board::new();
+        board.bar_sizes[1] = 0x80_0000;
+        let (result, board) = place_rp1(board);
+        assert!(result.is_err());
+        assert_eq!(board.config(0x04) & 0xffff, 0);
+        assert_eq!(board.outbound(0), Outbound::decode(FIRMWARE_WINDOW));
+        assert_eq!(board.chip_reads, 0);
     }
 
     #[test]
-    fn config_space_is_not_touched_without_a_link_and_a_bus() {
-        let id = (CONFIG_DATA, 0x0001_1de4);
-        for registers in [&[BUS_1, id][..], &[LINK_UP, id], &[LINK_UP, id, (0x18, 0x0002_0200)]] {
-            let (mut rc, words) = fake_rc(registers);
-            assert!(rc.id().is_err());
-            assert_eq!(contents(words)[CONFIG_INDEX / 4], 0);
-        }
-        let (rc, _) = fake_rc(&[BUS_1]);
-        assert!(rc.read_root(ROOT_LINK).is_err());
+    fn a_wrong_chip_id_is_an_error() {
+        let mut board = Board::new();
+        board.chip = !0;
+        let (result, board) = place_rp1(board);
+        assert!(result.is_err());
+        assert_eq!(board.chip_reads, 1);
+    }
+
+    #[test]
+    fn config_space_needs_the_bus_numbers() {
+        let board = Shared::new(RefCell::new(Board::new()));
+        let mut rc = Rc { regs: FakeRegisters { board: board.clone(), rp1_at: None } };
+        assert!(rc.id().is_err());
+        assert!(rc.write32(4, 0).is_err());
         assert!(rc.map_page(0).is_err());
-    }
-
-    /// The report as far as config space, on registers like those the firmware
-    /// leaves, writes the config index and nothing else.
-    #[test]
-    fn the_report_writes_only_the_config_index() {
-        let mut registers = vec![
-            LINK_UP,
-            BUS_1,
-            (ROOT_LINK, 0x7042_0000),
-            (CONFIG_DATA, 0x0001_1de4),
-            (CONFIG_DATA + 0x04, 0x0010_0006),
-            (CONFIG_DATA + 0x14, 0x8000_0000),
-            (CONFIG_DATA + 0x34, 0xb0),
-            (CONFIG_DATA + 0xb0, 0x003c_0011),
-            (0x4034, 21),
-            (0x4038, 0x10),
-            (0x40b4, 1),
-        ];
-        registers.extend(Outbound::registers(0).into_iter().zip(FIRMWARE_WINDOW));
-        for n in 1..OUTBOUND_WINDOWS {
-            registers.extend(Outbound::registers(n).into_iter().zip(CLOSED_WINDOW));
-        }
-        let (mut rc, words) = fake_rc(&registers);
-        let mut expected = contents(words);
-
-        report_windows(&rc);
-        assert_eq!(report_link(&rc), Ok(()));
-        assert_eq!(report_device(&mut rc), Ok(0x8000_0000));
-
-        expected[CONFIG_INDEX / 4] = 0x10_0000;
-        assert_eq!(contents(words), expected);
+        assert_eq!(board.borrow().reg(CONFIG_INDEX), 0);
+        assert!(board.borrow().writes.is_empty());
     }
 }

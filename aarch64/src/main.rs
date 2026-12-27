@@ -156,14 +156,14 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
 
     psci::init(&dt);
-    devcons::init(&dt);
     watchdog::init(&dt);
+    let rp1_is_up = pcie::init(&dt);
+    devcons::init(&dt, rp1_is_up);
     mailbox::init(&dt);
 
     if let Err(err) = gic::init(&dt) {
         panic!("error:Couldn't initialise the GIC: {err}");
     }
-    pcie::report(&dt);
     devcons::start(&dt);
     trap::spllo();
     gic::selftest();

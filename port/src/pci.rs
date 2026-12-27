@@ -15,6 +15,14 @@ const ID: usize = 0x00;
 /// Command in bits 15:0, status in 31:16.
 const COMMAND_STATUS: usize = 0x04;
 
+/// Command bit 1: a device answers at its memory BARs, and a bridge forwards
+/// memory accesses to the bus below it.
+pub const COMMAND_MEMORY: u16 = 1 << 1;
+
+/// Command bit 2: a device starts accesses of its own, which are DMA and
+/// message interrupts, and a bridge forwards those from below it.
+pub const COMMAND_MASTER: u16 = 1 << 2;
+
 /// Status bit 4: the function has a capability list.
 const STATUS_CAPABILITIES: u32 = 1 << (16 + 4);
 
@@ -23,6 +31,11 @@ const HEADER: usize = 0x0c;
 const HEADER_TYPE: u32 = 0x7f << 16;
 
 const BAR0: usize = 0x10;
+
+/// BAR bits 2:0 are 0 for memory with a 32-bit address, and bit 3 says whether
+/// it can be prefetched.
+const BAR_KIND: u32 = 0b111;
+const BAR_FLAGS: u32 = 0xf;
 
 /// The offset of the first capability, in bits 7:0.
 const CAPABILITIES: usize = 0x34;
@@ -54,6 +67,9 @@ pub trait ConfigSpace {
     /// the function in a register of its own first.
     fn read32(&mut self, reg: usize) -> Result<u32>;
 
+    /// Write the 32-bit register at `reg`, under the same conditions.
+    fn write32(&mut self, reg: usize, value: u32) -> Result<()>;
+
     /// The function's vendor and device ID, or an error if none answers.
     fn id(&mut self) -> Result<Id> {
         let id = self.read32(ID)?;
@@ -61,22 +77,56 @@ pub trait ConfigSpace {
         if vendor == NO_VENDOR { Err("no pci function answers") } else { Ok(Id { vendor, device }) }
     }
 
-    /// The command register.
-    fn command(&mut self) -> Result<u16> {
-        Ok(self.read32(COMMAND_STATUS)? as u16)
+    /// Turn the command bits `off` off and the bits `on` on.  The status
+    /// register beside them is written as 0, which leaves it alone.  Reading
+    /// the bits back shows that the function has taken the write, so what
+    /// depends on it can follow.
+    fn change_command(&mut self, off: u16, on: u16) -> Result<()> {
+        let command = self.read32(COMMAND_STATUS)? as u16 & !off | on;
+        self.write32(COMMAND_STATUS, u32::from(command))?;
+        if self.read32(COMMAND_STATUS)? as u16 & (off | on) == on {
+            Ok(())
+        } else {
+            Err("the pci command register didn't take a write")
+        }
     }
 
-    /// The BARs as they stand, or an error if the function is a bridge, which
-    /// has other registers there.
-    fn bars(&mut self) -> Result<[u32; NUM_BARS]> {
+    /// The sizes of the memory BARs, `None` where there is no BAR.  An error if
+    /// the function is a bridge, which has other registers there, or has a BAR
+    /// that isn't 32-bit memory.
+    ///
+    /// A BAR gives its size after all ones are written to it, and is put back
+    /// after that.  [`COMMAND_MEMORY`] must be off, or the function would answer
+    /// at the wrong addresses meanwhile.
+    fn bar_sizes(&mut self) -> Result<[Option<u32>; NUM_BARS]> {
         if self.read32(HEADER)? & HEADER_TYPE != 0 {
             return Err("pci function is not a plain device");
         }
-        let mut bars = [0; NUM_BARS];
-        for (n, bar) in bars.iter_mut().enumerate() {
-            *bar = self.read32(BAR0 + 4 * n)?;
+        let mut sizes = [None; NUM_BARS];
+        for (n, size) in sizes.iter_mut().enumerate() {
+            let reg = BAR0 + 4 * n;
+            let before = self.read32(reg)?;
+            self.write32(reg, !0)?;
+            let ones = self.read32(reg)?;
+            self.write32(reg, before)?;
+            *size = bar_size(ones)?;
         }
-        Ok(bars)
+        Ok(sizes)
+    }
+
+    /// Put memory BAR `n` at the PCI address `address`, a multiple of its size.
+    /// [`COMMAND_MEMORY`] must be off.
+    fn place_bar(&mut self, n: usize, address: u32) -> Result<()> {
+        if n >= NUM_BARS {
+            return Err("no such pci bar");
+        }
+        let reg = BAR0 + 4 * n;
+        self.write32(reg, address)?;
+        if self.read32(reg)? & !BAR_FLAGS == address {
+            Ok(())
+        } else {
+            Err("a pci bar didn't take its address")
+        }
     }
 
     /// The register the capability `id` starts at, or `None` if the function
@@ -99,6 +149,19 @@ pub trait ConfigSpace {
         }
         Ok(None)
     }
+}
+
+/// The size of a memory BAR that reads `ones` after all ones are written to it,
+/// or `None` if there is no BAR.
+fn bar_size(ones: u32) -> Result<Option<u32>> {
+    if ones == 0 {
+        return Ok(None);
+    }
+    if ones & BAR_KIND != 0 {
+        return Err("a pci bar is not 32-bit memory");
+    }
+    let size = (ones & !BAR_FLAGS).wrapping_neg();
+    if size.is_power_of_two() { Ok(Some(size)) } else { Err("a pci bar has no valid size") }
 }
 
 /// Check that `reg` is an aligned 32-bit register in config space.
@@ -131,6 +194,45 @@ mod tests {
             check_register(reg)?;
             Ok(self.0[reg / 4])
         }
+
+        fn write32(&mut self, reg: usize, value: u32) -> Result<()> {
+            check_register(reg)?;
+            self.0[reg / 4] = value;
+            Ok(())
+        }
+    }
+
+    /// A function whose BARs keep only the bits in `masks`, plus `flags`, and
+    /// whose command register keeps only `command`.
+    struct Device {
+        memory: Memory,
+        masks: [u32; NUM_BARS],
+        flags: [u32; NUM_BARS],
+        command: u32,
+        writes: Vec<(usize, u32)>,
+    }
+
+    impl Device {
+        fn new(registers: &[(usize, u32)], masks: [u32; NUM_BARS]) -> Self {
+            let memory = Memory::new(registers);
+            Self { memory, masks, flags: [0; NUM_BARS], command: 0xffff, writes: vec![] }
+        }
+    }
+
+    impl ConfigSpace for Device {
+        fn read32(&mut self, reg: usize) -> Result<u32> {
+            self.memory.read32(reg)
+        }
+
+        fn write32(&mut self, reg: usize, value: u32) -> Result<()> {
+            self.writes.push((reg, value));
+            let kept = match reg {
+                0x04 => value & self.command,
+                0x10..0x28 => value & self.masks[(reg - 0x10) / 4] | self.flags[(reg - 0x10) / 4],
+                _ => value,
+            };
+            self.memory.write32(reg, kept)
+        }
     }
 
     #[test]
@@ -143,22 +245,55 @@ mod tests {
     }
 
     #[test]
-    fn id_and_command_are_split() {
-        let mut function = Memory::new(&[(0, 0x0001_1de4), (4, 0x0010_0006)]);
+    fn the_id_is_split() {
+        let mut function = Memory::new(&[(0, 0x0001_1de4)]);
         assert_eq!(function.id(), Ok(Id { vendor: 0x1de4, device: 1 }));
-        assert_eq!(function.command(), Ok(6));
         assert!(Memory::new(&[(0, !0)]).id().is_err());
     }
 
     #[test]
-    fn bars_are_read_in_order_and_not_from_a_bridge() {
-        let bars = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
-        let mut registers: Vec<_> =
-            bars.iter().enumerate().map(|(n, bar)| (0x10 + 4 * n, *bar)).collect();
-        registers.push((0x0c, 0x0080_0010));
-        assert_eq!(Memory::new(&registers).bars(), Ok(bars));
-        registers.push((0x0c, 0x0001_0000));
-        assert!(Memory::new(&registers).bars().is_err());
+    fn changing_the_command_keeps_other_bits_and_leaves_the_status() {
+        let mut function = Device::new(&[(4, 0xf010_0106)], [0; NUM_BARS]);
+        assert_eq!(function.change_command(COMMAND_MEMORY | COMMAND_MASTER, 0), Ok(()));
+        assert_eq!(function.change_command(COMMAND_MASTER, COMMAND_MEMORY), Ok(()));
+        assert_eq!(function.writes, [(4, 0x100), (4, 0x102)]);
+        function.command = 0;
+        assert!(function.change_command(0, COMMAND_MEMORY).is_err());
+    }
+
+    #[test]
+    fn bar_sizes_are_found_and_the_bars_put_back() {
+        let before = [(0x10, 0x8041_0000), (0x14, 0x8000_0000), (0x18, 0x8040_0000)];
+        let masks = [0xffff_c000, 0xffc0_0000, 0xffff_0000, 0, 0, 0x8000_0000];
+        let mut function = Device::new(&before, masks);
+        let sizes = [Some(0x4000), Some(0x40_0000), Some(0x1_0000), None, None, Some(1 << 31)];
+        assert_eq!(function.bar_sizes(), Ok(sizes));
+        for (reg, value) in before {
+            assert_eq!(function.read32(reg), Ok(value));
+        }
+        assert_eq!(function.writes[..4], [(0x10, !0), before[0], (0x14, !0), before[1]]);
+        assert_eq!(function.writes.len(), 2 * NUM_BARS);
+    }
+
+    #[test]
+    fn only_32_bit_memory_bars_of_a_plain_device_have_a_size() {
+        assert_eq!(bar_size(0xffff_fff8), Ok(Some(16)));
+        for ones in [!0, 0xffff_ff01, 0xffff_0004, 0x0000_0008, 0xff0f_0000, 0x000f_0000] {
+            assert!(bar_size(ones).is_err(), "{ones:#x}");
+        }
+        let mut bridge = Device::new(&[(0x0c, 0x0001_0000)], [!0xfff; NUM_BARS]);
+        assert!(bridge.bar_sizes().is_err());
+        assert!(bridge.writes.is_empty());
+    }
+
+    #[test]
+    fn a_bar_must_take_its_address() {
+        let mut function = Device::new(&[], [0xffff_0000; NUM_BARS]);
+        function.flags[2] = 8;
+        assert_eq!(function.place_bar(2, 0x40_0000), Ok(()));
+        assert_eq!(function.writes, [(0x18, 0x40_0000)]);
+        assert!(function.place_bar(2, 0x40_1000).is_err());
+        assert!(function.place_bar(NUM_BARS, 0).is_err());
     }
 
     #[test]

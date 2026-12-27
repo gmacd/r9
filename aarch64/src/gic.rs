@@ -185,14 +185,6 @@ pub fn disable(id: usize) {
     })
 }
 
-/// The priority the GIC reads back for interrupt `id`, or `None` if there is no
-/// such interrupt.
-pub fn priority(id: usize) -> Option<u8> {
-    let regs = regs();
-    let read = || regs.dist.read32(GICD_IPRIORITYR + (id & !3)) >> (8 * (id % 4));
-    (id < regs.num_ids).then(|| read() as u8)
-}
-
 /// Handle an IRQ exception: acknowledge the interrupt, call its handler with
 /// the GIC lock released, and signal end of interrupt after it returns.
 pub fn irq() {
