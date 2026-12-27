@@ -35,6 +35,8 @@ mod vmdebug;
 
 extern crate alloc;
 
+use core::fmt;
+
 use param::KZERO;
 use port::fdt::DeviceTree;
 use port::mem::{PhysAddr, PhysRange};
@@ -74,30 +76,36 @@ fn print_memory_info() {
 }
 
 // https://github.com/raspberrypi/documentation/blob/develop/documentation/asciidoc/computers/raspberry-pi/revision-codes.adoc
-fn print_pi_name(board_revision: u32) {
-    let name = match board_revision {
+fn pi_name(board_revision: u32) -> &'static str {
+    match board_revision {
         0xa21041 => "Raspberry Pi 2B",
         0xa02082 => "Raspberry Pi 3B",
         0xb03115 => "Raspberry Pi 4B",
         0xa220a0 => "Raspberry Compute Module 3",
+        0xe04190 => "Raspberry Pi 500+",
         _ => "Unrecognised",
-    };
-    println!("  Board Name:\t{name}");
+    }
+}
+
+/// Print one line of board information, or why the firmware didn't give it.
+fn print_board_value(name: &str, value: Result<impl fmt::Display, mailbox::Error>) {
+    match value {
+        Ok(value) => println!("  {name}:\t{value}"),
+        Err(err) => println!("  {name}:\tunavailable: {err}"),
+    }
 }
 
 fn print_board_info() {
     println!("Board information:");
     let board_revision = mailbox::get_board_revision();
-    print_pi_name(board_revision);
-    println!("  Board Rev:\t{board_revision:#010x}");
-    let model = mailbox::get_board_model();
-    println!("  Board Model:\t{model:#010x}");
+    print_board_value("Board Name", board_revision.map(pi_name));
+    let hex = |value| fmt::from_fn(move |f| write!(f, "{value:#010x}"));
+    print_board_value("Board Rev", board_revision.map(hex));
+    print_board_value("Board Model", mailbox::get_board_model().map(hex));
     let serial = mailbox::get_board_serial();
-    println!("  Serial Num:\t{serial:#010x}");
-    let mailbox::MacAddress { a, b, c, d, e, f } = mailbox::get_board_macaddr();
-    println!("  MAC Address:\t{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}");
-    let fw_revision = mailbox::get_firmware_revision();
-    println!("  Firmware Rev:\t{fw_revision:#010x}");
+    print_board_value("Serial Num", serial.map(|n| fmt::from_fn(move |f| write!(f, "{n:#018x}"))));
+    print_board_value("MAC Address", mailbox::get_board_macaddr());
+    print_board_value("Firmware Rev", mailbox::get_firmware_revision().map(hex));
 }
 
 /// dtb_va is the virtual address of the DTB structure, mapped at KZERO plus

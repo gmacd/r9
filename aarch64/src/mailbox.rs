@@ -1,4 +1,7 @@
-use core::ptr::NonNull;
+//! The Raspberry Pi firmware's mailbox, used to ask about the board.
+
+use core::arch::asm;
+use core::fmt;
 
 use crate::deviceutil::{self, map_device_register};
 use crate::io::Mmio;
@@ -6,7 +9,7 @@ use crate::vm;
 use port::Result;
 use port::fdt::DeviceTree;
 use port::mcslock::Lock;
-use port::mem::{PhysRange, VirtRange};
+use port::mem::PhysRange;
 
 #[cfg(not(test))]
 use port::println;
@@ -44,27 +47,32 @@ pub fn present() -> bool {
 /// https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface
 struct Mailbox {
     mbox: Mmio,
-    req_buf_virtrange: VirtRange,
-    req_buf_physrange: PhysRange,
+    /// The page that holds the message, mapped as device memory.
+    buf: Mmio,
+    /// The page's physical address, which the mailbox takes in 32 bits.
+    buf_pa: u32,
 }
 
 impl Mailbox {
     fn new(dt: &DeviceTree) -> Result<Self> {
-        // Allocate a page of device memory for the mailbox request/response buffer
-        // TODO Split this into multiple buffers to allow parallel requests.
-        let (req_buf_virtrange, req_buf_physrange) =
-            deviceutil::alloc_device_page(vm::PageSize::Page4K)?;
-
         let mbox_physrange = Self::find_mbox_physrange(dt)?;
         let mbox = match map_device_register(mbox_physrange, vm::PageSize::Page4K) {
-            Ok(mbox) => Ok(Mailbox { mbox, req_buf_virtrange, req_buf_physrange }),
+            Ok(mbox) => mbox,
             Err(msg) => {
                 println!("can't map mailbox {msg:?}");
-                Err("can't create mailbox")
+                return Err("can't create mailbox");
             }
-        }?;
+        };
 
-        Ok(mbox)
+        // Allocate a page of device memory for the mailbox request/response buffer
+        // TODO Split this into multiple buffers to allow parallel requests.
+        let (buf_virtrange, buf_physrange) = deviceutil::alloc_device_page(vm::PageSize::Page4K)?;
+        let buf_pa = u32::try_from(buf_physrange.start.addr())
+            .map_err(|_| "mailbox buffer is out of the firmware's reach")?;
+        // SAFETY: the page was just mapped as device memory, for this alone.
+        let buf = unsafe { Mmio::new(buf_virtrange) };
+
+        Ok(Mailbox { mbox, buf, buf_pa })
     }
 
     /// Get the physical range required for this device
@@ -72,97 +80,66 @@ impl Mailbox {
         dt.find_compatible_reg("brcm,bcm2835-mbox", 0).ok_or("can't find mbox")
     }
 
-    fn request(&self) {
+    /// Send `message` to the firmware, and return what it left in its place.
+    fn exchange(&self, message: &Message) -> Message {
+        for (i, word) in message.iter().enumerate() {
+            self.buf.write32(i * 4, *word);
+        }
+        // The firmware must find the whole message once it hears of it.
+        // SAFETY: a barrier has no other effect.
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+
         // Read status register until full flag not set
         while (self.mbox.read32(MBOX_STATUS) & MBOX_FULL) != 0 {}
 
         // Write the request address combined with the channel to the write register
-        let channel = ChannelId::ArmToVc as u32;
-        let uart_mbox_u32 = self.req_buf_physrange.start.addr() as u32;
-        let r = (uart_mbox_u32 & !0xF) | channel;
+        let r = (self.buf_pa & !0xF) | CHANNEL_ARM_TO_VC;
         self.mbox.write32(MBOX_WRITE, r);
 
         // Wait for response
         // FIXME: two infinite loops - could go awry
         loop {
             while (self.mbox.read32(MBOX_STATUS) & MBOX_EMPTY) != 0 {}
-            let response = self.mbox.read32(MBOX_READ);
-            if response == r {
+            if self.mbox.read32(MBOX_READ) == r {
                 break;
             }
         }
+
+        // Don't read the answer from before the firmware said it was there.
+        // SAFETY: a barrier has no other effect.
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        core::array::from_fn(|i| self.buf.read32(i * 4))
     }
 }
 
-#[repr(u8)]
-enum ChannelId {
-    ArmToVc = 8,
-}
+/// The mailbox channel for property requests from the Arm cores.
+const CHANNEL_ARM_TO_VC: u32 = 8;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct Request<T> {
-    size: u32, // size in bytes
-    code: u32, // request code (0)
-    tags: T,
-}
+/// The size of the value buffer in a message.  It fits the longest value we
+/// ask for.  The protocol lets a buffer be longer than its value.
+const VALUE_WORDS: usize = 2;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct Response<T> {
-    size: u32, // size in bytes
-    code: u32, // response code
-    tags: T,
-}
+/// A property message with one tag, as 32-bit words:
+///
+/// | Word | Request | Response |
+/// |---|---|---|
+/// | 0 | size of the whole message in bytes | |
+/// | 1 | 0 | `RESPONSE_OK`, or an error |
+/// | 2 | tag ID | |
+/// | 3 | size of the value buffer in bytes | |
+/// | 4 | 0 | `TAG_ANSWERED` plus the value's length in bytes |
+/// | 5, 6 | 0 | the value |
+/// | 7 | 0, the end tag | |
+///
+/// <https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface>
+type Message = [u32; 6 + VALUE_WORDS];
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct Tag<T> {
-    tag_id0: TagId,
-    tag_buffer_size0: u32,
-    tag_code0: u32,
-    body: T,
-    end_tag: u32,
-}
+/// Message word 1 when the firmware has processed the request.
+const RESPONSE_OK: u32 = 0x8000_0000;
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-union Message<T: Copy, U: Copy> {
-    request: Request<T>,
-    response: Response<U>,
-}
+/// Bit 31 of message word 4: the firmware has answered the tag.
+const TAG_ANSWERED: u32 = 1 << 31;
 
-type MessageWithTags<T, U> = Message<Tag<T>, Tag<U>>;
-
-fn request<T, U>(code: u32, tags: &Tag<T>) -> U
-where
-    T: Copy,
-    U: Copy,
-{
-    let size = size_of::<Message<T, U>>() as u32;
-    MAILBOX.with(|mailbox| {
-        mailbox
-            .as_mut()
-            .map(|mb| {
-                let msg = unsafe {
-                    let page_va_ptr =
-                        mb.req_buf_virtrange.start as u64 as *mut MessageWithTags<T, U>;
-                    page_va_ptr.write_bytes(0, 1);
-                    let msg = NonNull::new_unchecked(page_va_ptr).as_mut();
-                    msg.request.size = size;
-                    msg.request.code = code;
-                    msg.request.tags = *tags;
-                    msg
-                };
-
-                mb.request();
-                unsafe { msg.response.tags.body }
-            })
-            .expect("mailbox not initialised")
-    })
-}
-
-// https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface#tags-arm-to-vc
 /// The mailbox property interface's tag ids.  The `Get` prefix is the
 /// protocol's own: these tags read values, and a future Set tag would write
 /// them, so the prefix says what each tag does.
@@ -177,75 +154,133 @@ enum TagId {
     GetBoardSerial = 0x0001_0004,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct EmptyRequest {}
+/// A value from the firmware, or why there is none.
+type Answer<T> = core::result::Result<T, Error>;
 
-pub fn get_firmware_revision() -> u32 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetFirmwareRevision,
-        tag_buffer_size0: 4,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, u32>(0, &tags)
+/// Why the firmware gave no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// There is no mailbox.
+    NoMailbox,
+    /// The firmware refused the message, with this response code.
+    Refused(u32),
+    /// The firmware did not answer the tag, or its answer is too short.  This
+    /// is the tag's response code.
+    Unanswered(u32),
 }
 
-pub fn get_board_model() -> u32 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardModel,
-        tag_buffer_size0: 4,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, u32>(0, &tags)
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NoMailbox => write!(f, "no mailbox"),
+            Error::Refused(code) => write!(f, "request refused, code {code:#010x}"),
+            Error::Unanswered(code) => write!(f, "not answered, code {code:#010x}"),
+        }
+    }
 }
 
-pub fn get_board_revision() -> u32 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardRevision,
-        tag_buffer_size0: 4,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, u32>(0, &tags)
+/// The message that asks for the value of `tag`.
+fn request_message(tag: TagId) -> Message {
+    let size = size_of::<Message>() as u32;
+    let value_size = (VALUE_WORDS * size_of::<u32>()) as u32;
+    [size, 0, tag as u32, value_size, 0, 0, 0, 0]
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct MacAddress {
-    pub a: u8,
-    pub b: u8,
-    pub c: u8,
-    pub d: u8,
-    pub e: u8,
-    pub f: u8,
+/// The value in a response, if the firmware gave at least `len` bytes of it.
+fn response_value(response: &Message, len: u32) -> Answer<[u32; VALUE_WORDS]> {
+    let [_, code, _, _, tag_code, low, high, _] = *response;
+    if code != RESPONSE_OK {
+        return Err(Error::Refused(code));
+    }
+    if tag_code & TAG_ANSWERED == 0 || tag_code & !TAG_ANSWERED < len {
+        return Err(Error::Unanswered(tag_code));
+    }
+    Ok([low, high])
 }
 
-pub fn get_board_macaddr() -> MacAddress {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardMacAddress,
-        tag_buffer_size0: 6,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, MacAddress>(0, &tags)
+/// Ask the firmware for the value of `tag`, which is `len` bytes long.
+fn get(tag: TagId, len: u32) -> Answer<[u32; VALUE_WORDS]> {
+    let response = MAILBOX
+        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&request_message(tag))))
+        .ok_or(Error::NoMailbox)?;
+    response_value(&response, len)
 }
 
-pub fn get_board_serial() -> u64 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardSerial,
-        tag_buffer_size0: 8,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    // FIXME: Treating this a `u64` gets us a memory address. Pointer fun ahead.
-    // Wrapping in a struct holding a single u64 doesn't work either.
-    let res: [u32; 2] = request(0, &tags);
-    ((res[0] as u64) << 32) | res[1] as u64
+pub fn get_firmware_revision() -> Answer<u32> {
+    get(TagId::GetFirmwareRevision, 4).map(|[revision, _]| revision)
+}
+
+pub fn get_board_model() -> Answer<u32> {
+    get(TagId::GetBoardModel, 4).map(|[model, _]| model)
+}
+
+pub fn get_board_revision() -> Answer<u32> {
+    get(TagId::GetBoardRevision, 4).map(|[revision, _]| revision)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacAddress([u8; 6]);
+
+impl MacAddress {
+    /// The address in a response's value, which holds it in network order.
+    fn from_value([low, high]: [u32; VALUE_WORDS]) -> Self {
+        let [a, b, c, d] = low.to_le_bytes();
+        let [e, f, ..] = high.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+}
+
+impl fmt::Display for MacAddress {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, f] = self.0;
+        write!(out, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
+    }
+}
+
+pub fn get_board_macaddr() -> Answer<MacAddress> {
+    get(TagId::GetBoardMacAddress, 6).map(MacAddress::from_value)
+}
+
+/// The serial number in a response's value: 64 bits, low half first.
+fn serial_from_value([low, high]: [u32; VALUE_WORDS]) -> u64 {
+    (high as u64) << 32 | low as u64
+}
+
+pub fn get_board_serial() -> Answer<u64> {
+    get(TagId::GetBoardSerial, 8).map(serial_from_value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_describes_its_whole_length() {
+        let message = request_message(TagId::GetBoardSerial);
+        assert_eq!(size_of_val(&message), 32);
+        assert_eq!(message, [32, 0, 0x0001_0004, 8, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn response_is_checked() {
+        let response = |code, tag_code| [32, code, 0x0001_0002, 8, tag_code, 0xe0_4190, 7, 0];
+        assert_eq!(response_value(&response(RESPONSE_OK, 0x8000_0004), 4), Ok([0xe0_4190, 7]));
+        // Longer than asked for is fine, shorter is not.
+        assert!(response_value(&response(RESPONSE_OK, 0x8000_0008), 4).is_ok());
+        let short = response_value(&response(RESPONSE_OK, 0x8000_0004), 8);
+        assert_eq!(short, Err(Error::Unanswered(0x8000_0004)));
+        assert_eq!(response_value(&response(RESPONSE_OK, 0), 4), Err(Error::Unanswered(0)));
+        assert_eq!(response_value(&response(RESPONSE_OK, 4), 4), Err(Error::Unanswered(4)));
+        // Untouched, and the firmware's parse error.
+        for code in [0, 0x8000_0001] {
+            assert_eq!(response_value(&response(code, 0x8000_0004), 4), Err(Error::Refused(code)));
+        }
+    }
+
+    #[test]
+    fn values_are_decoded() {
+        let mac = MacAddress::from_value([0x0033_2211, 0xffff_5544]);
+        assert_eq!(mac.0, [0x11, 0x22, 0x33, 0x00, 0x44, 0x55]);
+        assert_eq!(serial_from_value([0x89ab_cdef, 0x0123_4567]), 0x0123_4567_89ab_cdef);
+    }
 }

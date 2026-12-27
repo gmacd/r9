@@ -18,7 +18,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | [R9O-21](R9O-21.md) | Boot: put CPU state in known values, and report pre-MMU failures | No priority | aarch64 | M1 (done) |
 | [R9O-22](R9O-22.md) | Device mappings overlap, and device helpers panic | Medium | aarch64 | M1 |
 | [R9O-23](R9O-23.md) | Mini UART uses BCM2835 pull registers that BCM2711 doesn't have | No priority | aarch64 | M1 (done) |
-| [R9O-24](R9O-24.md) | Mailbox messages are malformed and read unsoundly | No priority | aarch64 | unassigned |
+| [R9O-24](R9O-24.md) | Mailbox messages are malformed and read unsoundly | No priority | aarch64 | H4 (done) |
 | [R9O-25](R9O-25.md) | MMIO helpers are safe functions that can write anywhere | No priority | aarch64 | M1 (done) |
 | [R9O-26](R9O-26.md) | Delete aarch64 dead and debug code | No priority | aarch64 | M1 (done) |
 | [R9O-40](R9O-40.md) | check and clippy analyse a different target from build | No priority | Build and CI | unassigned |
