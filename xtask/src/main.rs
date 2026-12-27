@@ -779,6 +779,28 @@ const NETBOOT_CMDLINE: &str = "cmdline.txt";
 /// Linux's name for the device, which the kernel ignores, so `uart0` follows.
 const HEADER_UART_CMDLINE: &str = "console=serial0 console=uart0\n";
 
+/// The start of the first `ranges` entry of the PCIe root complex that leads
+/// to RP1, in the stock device tree: PCI memory address 0 is at CPU address
+/// 0x1f_0000_0000.
+const RP1_WINDOW_STOCK: [u32; 7] = [0x0200_0000, 0, 0, 0x1f, 0, 0, 0xffff_fffc];
+
+/// The same entry with RP1 where the firmware leaves it: at CPU address
+/// 0x1c_0000_0000, the only window it opens.  An operating system with a PCIe
+/// driver opens the window the stock tree describes, but r9 has none yet.
+const RP1_WINDOW_FIRMWARE: [u32; 7] = [0x0200_0000, 0, 0, 0x1c, 0, 0, 0xffff_fffc];
+
+/// The stock device tree `dtb`, changed to say where the firmware leaves RP1.
+fn with_firmware_rp1_window(mut dtb: Vec<u8>) -> Result<Vec<u8>> {
+    let bytes = |cells: [u32; 7]| cells.map(u32::to_be_bytes).concat();
+    let stock = bytes(RP1_WINDOW_STOCK);
+    let mut found = dtb.windows(stock.len()).enumerate().filter(|(_, window)| *window == stock);
+    let (Some((at, _)), None) = (found.next(), found.next()) else {
+        return Err(format!("{NETBOOT_DTB}: expected exactly one PCIe window for RP1").into());
+    };
+    dtb[at..at + stock.len()].copy_from_slice(&bytes(RP1_WINDOW_FIRMWARE));
+    Ok(dtb)
+}
+
 /// Lays out a TFTP root directory for a Raspberry Pi 500 or 500+, and serves
 /// it if asked to.
 struct NetbootStep {
@@ -854,7 +876,11 @@ impl NetbootStep {
             None => fs::canonicalize(&self.dir)?,
         };
         fs::copy(&image, self.dir.join(NETBOOT_KERNEL))?;
-        fs::copy(&dtb, self.dir.join(NETBOOT_DTB))?;
+        let mut dtb = fs::read(&dtb)?;
+        if self.header_uart {
+            dtb = with_firmware_rp1_window(dtb)?;
+        }
+        fs::write(self.dir.join(NETBOOT_DTB), dtb)?;
         Self::write_settings(&self.dir, self.header_uart)?;
 
         println!("TFTP root: {}", dir.display());
@@ -1228,6 +1254,18 @@ mod tests {
         };
         assert!(!flag(&["netboot"]));
         assert!(flag(&["netboot", "--header-uart"]));
+    }
+
+    #[test]
+    fn header_uart_moves_only_the_rp1_window() {
+        let stock = fs::read(workspace().join("aarch64/lib").join(NETBOOT_DTB)).unwrap();
+        let moved = with_firmware_rp1_window(stock.clone()).unwrap();
+        assert_eq!(moved.len(), stock.len());
+        let changes: Vec<_> = stock.iter().zip(&moved).filter(|(a, b)| a != b).collect();
+        assert_eq!(changes, [(&0x1f, &0x1c)]);
+        // There is no stock window left to move, or too many to choose from.
+        assert!(with_firmware_rp1_window(moved).is_err());
+        assert!(with_firmware_rp1_window([&stock[..], &stock[..]].concat()).is_err());
     }
 
     #[test]

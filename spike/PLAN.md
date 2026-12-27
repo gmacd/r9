@@ -117,5 +117,8 @@ and this file is updated.
   milestone becomes M12. USB, Ethernet and the built-in keyboard all sit
   behind RP1, and the NVMe drive behind another root complex, so M12 needs
   it. M11's last subtask removes H4's temporary parts: the `config.txt`
-  settings `enable_rp1_uart=1` and `pciex4_reset=0`, and polling for
-  console input, which RP1's interrupts replace.
+  settings `enable_rp1_uart=1` and `pciex4_reset=0`, the hard-coded RP1
+  address 0x1c_0000_0000 that `cargo xtask netboot --header-uart` writes into
+  the served device tree (`with_firmware_rp1_window` in `xtask/src/main.rs`),
+  and polling for console input, which RP1's interrupts replace. Once r9 opens
+  the PCIe window itself, the stock device tree's 0x1f_0000_0000 is right.
