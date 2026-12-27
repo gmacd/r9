@@ -36,7 +36,7 @@ use core::fmt::Write;
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Name};
 use crate::proc::{self, Pid, State};
 use crate::syscall::{OREAD, OTRUNC, OWRITE};
@@ -181,20 +181,20 @@ fn read_at(text: &[u8], offset: u64, buf: &mut [u8]) -> usize {
 
 impl Dev for Processes {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(dev::ERR_BADSPEC) }
     }
 
-    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         if is_root(dir) {
             let pid = pid_of(elem).ok_or(ERR_NOENT)?;
             proc::info(pid)?;
-            return Ok(qid_of(pid, File::Dir));
+            return Ok(qid_of(pid, File::Dir).into());
         }
         let (pid, _) = file_of(dir);
         proc::info(pid)?;
         let found = FILES.iter().find(|(_, name)| name.as_bytes() == elem);
-        found.map(|(file, _)| qid_of(pid, *file)).ok_or(ERR_NOENT)
+        found.map(|(file, _)| qid_of(pid, *file).into()).ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
@@ -299,8 +299,8 @@ mod tests {
     fn walk(path: &str) -> crate::Result<Arc<Chan>> {
         let mut chan = Chan::new(dev::PROC, root_qid(), b"/proc").expect("there is memory");
         for elem in path.split('/').filter(|elem| !elem.is_empty()) {
-            let qid = dev::walk(dev::PROC, &chan, elem.as_bytes())?;
-            chan = chan.child(qid, elem.as_bytes()).expect("there is memory");
+            let name = [chan.name(), b"/", elem.as_bytes()].concat();
+            chan = dev::walk(&chan, elem.as_bytes(), &name)?;
         }
         Ok(chan)
     }
@@ -446,7 +446,7 @@ mod tests {
         }
         assert_eq!(walk("2").err(), Some(ERR_GONE));
         assert_eq!(walk("1/nope").err(), Some(ERR_NOENT));
-        assert_eq!(dev::attach(dev::PROC, b"1").err(), Some(dev::ERR_BADSPEC));
+        assert_eq!(dev::attach(dev::PROC, b"1", b"#p1").err(), Some(dev::ERR_BADSPEC));
     }
 
     /// Whatever was walked to or opened while a process lived fails once it has
@@ -475,7 +475,7 @@ mod tests {
             for chan in &opened[..3] {
                 assert_eq!(dev::read(chan, 0, &mut buf), Err(ERR_GONE));
             }
-            assert_eq!(dev::walk(dev::PROC, &opened[0], b"status").err(), Some(ERR_GONE));
+            assert_eq!(dev::walk(&opened[0], b"status", b"status").err(), Some(ERR_GONE));
             for message in [&b"kill"[..], b"nonsense"] {
                 assert_eq!(dev::write(&opened[3], 0, message), Err(ERR_GONE));
             }

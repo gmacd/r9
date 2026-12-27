@@ -13,8 +13,8 @@
 //! The table is under one [`IrqLock`] per group, held only to read or
 //! change it: a lookup copies a union's `Arc`s out under the lock and walks
 //! with the lock released, because a device walk may sleep.  No `Arc<Chan>`
-//! is dropped under the lock, because a close may sleep too: a displaced
-//! member is carried out of the hold and dropped after.
+//! is dropped under the lock, because a close or a release may sleep too: a
+//! displaced member is carried out of the hold and dropped after.
 
 use alloc::sync::Arc;
 
@@ -246,19 +246,18 @@ impl Default for Nspace {
 /// `/fd` and `#p` onto `/proc`, and `#e` onto `/env` and `#s` onto `/srv`,
 /// where files can be created.  Fails when there is no memory.
 pub fn boot() -> crate::Result<Arc<Nspace>> {
-    use crate::{cons, devdup, devenv, devpci, devproc, devroot, devsrv, devwd};
-
     let ns = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
-    for (dev, root, name, place, path, flags) in [
-        (dev::CONSOLE, cons::root_qid(), b"#c", devroot::dev_qid(), &b"/dev"[..], MREPL),
-        (dev::WATCHDOG, devwd::root_qid(), b"#w", devroot::dev_qid(), b"/dev", MAFTER),
-        (dev::PCI, devpci::root_qid(), b"#$", devroot::dev_qid(), b"/dev", MAFTER),
-        (dev::ENV, devenv::root_qid(), b"#e", devroot::env_qid(), b"/env", MREPL | MCREATE),
-        (dev::DUP, devdup::root_qid(), b"#d", devroot::fd_qid(), b"/fd", MREPL),
-        (dev::SRV, devsrv::root_qid(), b"#s", devroot::srv_qid(), b"/srv", MREPL | MCREATE),
-        (dev::PROC, devproc::root_qid(), b"#p", devroot::proc_qid(), b"/proc", MREPL),
+    let root = crate::devroot::root()?;
+    for (dev, name, path, flags) in [
+        (dev::CONSOLE, b"#c", &b"/dev"[..], MREPL),
+        (dev::WATCHDOG, b"#w", b"/dev", MAFTER),
+        (dev::PCI, b"#$", b"/dev", MAFTER),
+        (dev::ENV, b"#e", b"/env", MREPL | MCREATE),
+        (dev::DUP, b"#d", b"/fd", MREPL),
+        (dev::SRV, b"#s", b"/srv", MREPL | MCREATE),
+        (dev::PROC, b"#p", b"/proc", MREPL),
     ] {
-        ns.bind(&Chan::new(dev, root, name)?, &Chan::new(dev::ROOT, place, path)?, flags)?;
+        ns.bind(&dev::attach(dev, b"", name)?, &dev::walk(&root, &path[1..], path)?, flags)?;
     }
     Ok(ns)
 }
@@ -280,24 +279,22 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
         return Err(ERR_BADPATH);
     }
     let mut end = elem_end(path, 0);
-    let (dev, qid, name, mounts) = match &path[..end] {
-        [] => (dev::ROOT, crate::devroot::root_qid(), &b"/"[..], Some(ns)),
+    let (mut chan, mounts) = match &path[..end] {
+        [] => (crate::devroot::root()?, Some(ns)),
         name @ [b'#', letter, spec @ ..] => {
             let dev =
                 dev::DEVICES.iter().position(|dev| dev.letter == *letter).ok_or(ERR_BADPATH)?;
-            (dev, dev::attach(dev, spec)?, name, None)
+            (dev::attach(dev, spec, name)?, None)
         }
         _ => return Err(ERR_BADPATH),
     };
-    let mut chan = Chan::new(dev, qid, name)?;
     while end + 1 < path.len() {
         if !chan.qid().is_dir() {
             return Err(ERR_NOTDIR);
         }
         let start = end + 1;
         end = elem_end(path, start);
-        let Place { dev, qid } = step(mounts, &chan, &path[start..end])?;
-        chan = Chan::new(dev, qid, &path[..end])?;
+        chan = step(mounts, &chan, &path[start..end], &path[..end])?;
     }
     if cross_last && let Some(union) = mounts.and_then(|ns| ns.union_on(&chan)) {
         chan = Chan::of_union(union, chan.name())?;
@@ -312,10 +309,12 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// member bound with [`MCREATE`].  When the device does not make it and the
 /// file is there after all, because another process made it since, that one is
 /// opened.  The other way round there is no second try: a file that another
-/// process removes after the walk found it fails the call.
+/// process removes after the walk found it fails the call.  A walk that ran out
+/// of memory says nothing about the file, so it fails the call too.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
     let missing = match lookup(ns, path, true) {
         Ok(chan) => return dev::open(chan, mode | OTRUNC),
+        Err(ERR_NOMEM) => return Err(ERR_NOMEM),
         Err(err) => err,
     };
     let slash = path.iter().rposition(|&b| b == b'/').ok_or(missing)?;
@@ -344,7 +343,7 @@ pub fn remove(ns: &Nspace, path: &[u8]) -> crate::Result<()> {
     if ns.union_on(&chan).is_some() {
         return Err(ERR_MOUNTPOINT);
     }
-    dev::remove(&chan)
+    dev::remove(chan)
 }
 
 /// Where the element of `path` that starts at `start` ends.
@@ -352,16 +351,19 @@ fn elem_end(path: &[u8], start: usize) -> usize {
     path[start..].iter().position(|&b| b == b'/').map_or(path.len(), |len| start + len)
 }
 
-/// The place of `elem` in the directory `dir`, crossing what
-/// `mounts` holds on it, as [`lookup`] says.
-fn step(mounts: Option<&Nspace>, dir: &Chan, elem: &[u8]) -> crate::Result<Place> {
+/// A new Chan, reached by `name`, for `elem` in the directory `dir`, crossing
+/// what `mounts` holds on it, as [`lookup`] says.  A member that finds the file
+/// and has no memory for its Chan fails the step, so that no later member's
+/// file is taken for it.
+fn step(mounts: Option<&Nspace>, dir: &Chan, elem: &[u8], name: &[u8]) -> crate::Result<Arc<Chan>> {
     let Some(union) = mounts.and_then(|ns| ns.union_on(dir)) else {
-        return Ok(Place { dev: dir.dev(), qid: dev::walk(dir.dev(), dir, elem)? });
+        return dev::walk(dir, elem, name);
     };
     let mut first_err = None;
     for member in union.iter().flatten() {
-        match dev::walk(member.dev(), member, elem) {
-            Ok(qid) => return Ok(Place { dev: member.dev(), qid }),
+        match dev::walk(member, elem, name) {
+            Ok(chan) => return Ok(chan),
+            Err(ERR_NOMEM) => return Err(ERR_NOMEM),
             Err(err) => {
                 first_err.get_or_insert(err);
             }
@@ -1007,7 +1009,7 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 15);
+        assert_eq!(at_every_failure(boot, || true), 16);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");
@@ -1031,5 +1033,23 @@ mod tests {
         );
         assert!(needed > 4, "the create allocated only {needed} times");
         assert!(found(&ns, b"/env/new"));
+    }
+
+    /// A create whose walk runs out of memory fails for that, though there is
+    /// memory again for what would follow, and leaves the file as it was.
+    #[test]
+    fn create_does_not_take_a_lack_of_memory_for_a_missing_file() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        let file = create(&ns, b"/env/v", OWRITE, 0).expect("it is made");
+        dev::write(&file, 0, b"value").expect("it writes");
+        for failing in 0..3 {
+            let made =
+                crate::testalloc::without_allocation(failing, || create(&ns, b"/env/v", OWRITE, 0));
+            assert_eq!(made.err(), Some(ERR_NOMEM), "with allocation {failing} failing");
+            let file = lookup(&ns, b"/env/v", true).expect("it is there");
+            let file = dev::open(file, OREAD).expect("it opens");
+            assert_eq!(dev::read(&file, 0, &mut [0u8; 8]), Ok(5));
+        }
     }
 }

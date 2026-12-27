@@ -27,6 +27,12 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// drop closes the Chans its mounts hold, and any of them may sleep, so
 /// the process does this while it is still running, with interrupts
 /// enabled, before [`die`] marks it.
+///
+/// They drop in that order, the descriptors first.  A process that serves files
+/// holds its end of the connection as a descriptor: once that has closed, a
+/// release of its current directory or of a mount in the tree it serves finds
+/// the connection gone, where it would otherwise wait for an answer from the
+/// process that is making it.
 pub(super) fn close_files(pid: Pid) {
     let files = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");

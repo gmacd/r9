@@ -290,9 +290,10 @@ pub(super) fn pipe(buf: u64) -> u64 {
 /// reads at the Chan's own offset and advances it by what the read moved,
 /// one reader of a shared Chan at a time, and any other offset reads there
 /// and leaves the Chan's own offset alone, as Plan 9's pread does.  On a
-/// directory an explicit offset reads at offset 0 or at the Chan's own
-/// offset, the only offsets that keep the record stream aligned, and any
-/// other fails.  A descriptor opened only for writing does not read.  A
+/// directory an explicit offset reads at the Chan's own offset or at offset 0,
+/// the only offsets that keep the record stream aligned, and any other fails;
+/// a read at 0 takes the directory back to its start, so the Chan's own offset
+/// then follows what it read.  A descriptor opened only for writing does not read.  A
 /// request longer than [`IOUNIT`] is a short read of at most
 /// that many bytes, which callers that need more loop over.  The whole
 /// buffer is checked writable before the device is read, so a bad pointer

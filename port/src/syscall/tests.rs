@@ -1,6 +1,8 @@
 use super::*;
 use alloc::string::String;
 
+mod states;
+
 /// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
 /// [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
 /// [`RFCENVG`] may come beside it: no flags at all, [`RFNOWAIT`] alone, [`RFPROC`] with any other
@@ -310,14 +312,14 @@ fn a_union_reads_its_members_in_order() {
 }
 
 /// A buffer too short for the next record fails the read and loses nothing,
-/// in the first member and in a later one.  A read at offset 0 gives the
-/// start of the union, one at the Chan's own offset gives what comes next,
-/// neither moves the offset, and one anywhere else fails.
+/// in the first member and in a later one.  A read at offset 0 takes the union
+/// back to its start, one at the Chan's own offset gives what comes next and
+/// does not move the offset, and one anywhere else fails.
 #[test]
 fn a_union_read_that_does_not_move_on_loses_nothing() {
     let _lock = crate::proc::lock_for_test();
     let mut page = [0u8; 1024];
-    let _fdg = current_process_with(0, &mut page);
+    let fdg = current_process_with(0, &mut page);
     union_on_bin(&[101, 102]);
     let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
     let mut read = |len: u64, offset: u64| {
@@ -325,18 +327,29 @@ fn a_union_read_that_does_not_move_on_loses_nothing() {
         if n == ERR { (n, alloc::vec::Vec::new()) } else { (n, names_in(&page[..n as usize])) }
     };
     let own = u64::MAX;
+    let names = ["a101", "b101", "a102", "b102"];
     let mut at = 0;
-    for name in ["a101", "b101", "a102", "b102"] {
+    for name in names {
         assert_eq!(read(8, own).0, ERR);
         assert_eq!(crate::proc::current_errstr().as_bytes(), ninep::ERR_SHORT.as_bytes());
-        assert_eq!(read(70, 0).1, ["a101"]);
-        assert_eq!(read(70, at).1, [name]);
         assert_eq!(read(70, at + 1).0, ERR);
-        let (n, names) = read(70, own);
-        assert_eq!(names, [name]);
+        let (n, given) = read(70, own);
+        assert_eq!(given, [name]);
         at += n;
     }
     assert_eq!(read(70, own).0, 0);
+
+    for next in 1..names.len() {
+        let (mut at, given) = read(70, 0);
+        assert_eq!(given, names[..1]);
+        for name in &names[1..next] {
+            let (n, given) = read(70, own);
+            assert_eq!(given, [*name]);
+            at += n;
+        }
+        assert_eq!(read(70, at).1, [names[next]]);
+        assert_eq!(fdg.get(fd).expect("it is open").offset(), at);
+    }
 }
 
 /// Each member opens once, with the union, however often the union is read,

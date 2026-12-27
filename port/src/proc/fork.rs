@@ -1,8 +1,6 @@
 use super::sched::proc_start;
 use super::*;
 use crate::arch::{aspace_copy, fork_state, fork_state_free, kstack_alloc};
-use crate::chan::Chan;
-use crate::dev;
 use crate::devroot;
 
 /// Make a kernel process running `entry(arg)`: a free slot, a kernel stack
@@ -88,7 +86,7 @@ pub fn uproc_args(
     fdg: Option<Arc<FdGroup>>,
     args: Option<(usize, usize)>,
 ) -> Pid {
-    let cwd = Chan::new(dev::ROOT, devroot::root_qid(), b"/").expect("uproc: out of memory");
+    let cwd = devroot::root().expect("uproc: out of memory");
     let ns = crate::namespace::boot().expect("uproc: out of memory");
     let env = EnvGroup::new().expect("uproc: out of memory");
     TABLE.with(|table| {
@@ -156,7 +154,7 @@ pub fn uproc_args(
 /// returned.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, parent_fdg, parent_cwd) = with_table(|table| {
+    let (parent_aspace, parent_segments, parent_fdg, mut child_cwd) = with_table(|table| {
         let idx = table.slot_of(me).expect("rfork: process has no slot");
         (
             table.procs[idx].aspace,
@@ -232,7 +230,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
         proc.fdg = child_fdg.take();
-        proc.cwd = parent_cwd;
+        proc.cwd = child_cwd.take();
         proc.ns = child_ns.take();
         proc.env = child_env.take();
         proc.errstr = ErrStr::new();
@@ -244,7 +242,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     match child {
         Ok(pid) => Ok(pid),
         Err(err) => {
-            drop((child_fdg, child_ns, child_env));
+            drop((child_fdg, child_cwd, child_ns, child_env));
             fork_state_free(child_state);
             discard_aspace(child_aspace);
             Err(err)

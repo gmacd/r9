@@ -12,7 +12,7 @@
 use alloc::sync::Arc;
 
 use crate::bootfs;
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_NOENT, ERR_NOTDIR};
 use crate::mcslock::IrqLock;
 use crate::syscall::{OEXEC, OREAD};
@@ -96,7 +96,7 @@ fn place(qid: Qid) -> crate::Result<Place> {
 }
 
 impl Dev for Devroot {
-    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         let child = match place(dir.qid())? {
             Place::Root => {
                 ROOT_CHILDREN.iter().find(|(_, name)| name.as_bytes() == elem).map(|(qid, _)| *qid)
@@ -107,7 +107,7 @@ impl Dev for Devroot {
                 .map(|(qid, _, _)| qid),
             Place::BootFile(..) => return Err(ERR_NOTDIR),
         };
-        child.ok_or(ERR_NOENT)
+        child.map(Node::from).ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
@@ -158,34 +158,17 @@ pub fn root_qid() -> Qid {
     dir(0)
 }
 
+/// A new Chan for `/`, where every walk that is not of a `#` name starts.  The
+/// device has no `#` name of its own, so this is how it is attached.
+pub fn root() -> crate::Result<Arc<Chan>> {
+    Chan::root(dev::ROOT, 0, Node::from(root_qid()), b"/")
+}
+
 /// The qid of the root's `dev` directory: the place the boot name space
 /// binds `#c` onto.
-pub fn dev_qid() -> Qid {
+#[cfg(test)]
+pub(crate) fn dev_qid() -> Qid {
     dir(1)
-}
-
-/// The qid of the root's `env` directory: the place the boot name space
-/// binds `#e` onto.
-pub fn env_qid() -> Qid {
-    dir(5)
-}
-
-/// The qid of the root's `fd` directory: the place the boot name space
-/// binds `#d` onto.
-pub fn fd_qid() -> Qid {
-    dir(7)
-}
-
-/// The qid of the root's `proc` directory: the place the boot name space
-/// binds `#p` onto.
-pub fn proc_qid() -> Qid {
-    dir(6)
-}
-
-/// The qid of the root's `srv` directory: the place the boot name space
-/// binds `#s` onto.
-pub fn srv_qid() -> Qid {
-    dir(8)
 }
 
 /// The children of the boot archive's directory at `path`, each a qid, a
@@ -253,7 +236,7 @@ mod tests {
             ("srv", 8),
             ("mnt", 9),
         ] {
-            let qid = Devroot.walk(&root, name.as_bytes()).expect("the root holds it");
+            let Node { qid, .. } = Devroot.walk(&root, name.as_bytes()).expect("the root holds it");
             assert_eq!(qid, dir(path));
             assert!(qid.is_dir());
         }

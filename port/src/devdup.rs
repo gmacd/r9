@@ -17,7 +17,7 @@
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, NAME_LEN, QTDIR, Qid};
+use crate::chan::{Chan, NAME_LEN, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADFD, ERR_NOENT};
 use crate::fd::{FdGroup, NFD};
 use crate::syscall::OREAD;
@@ -124,13 +124,13 @@ pub fn root_qid() -> Qid {
 
 impl Dev for Dup {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(dev::ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(dev::ERR_BADSPEC) }
     }
 
-    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         let found = files()?.find(|file| file.name().as_bytes() == elem);
-        found.map(File::qid).ok_or(ERR_NOENT)
+        found.map(|file| file.qid().into()).ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
@@ -212,7 +212,7 @@ mod tests {
     }
 
     fn walk(name: &str) -> crate::Result<Arc<Chan>> {
-        root().child(dev::walk(dev::DUP, &root(), name.as_bytes())?, name.as_bytes())
+        dev::walk(&root(), name.as_bytes(), format!("/fd/{name}").as_bytes())
     }
 
     fn open(name: &str, mode: u64) -> crate::Result<Arc<Chan>> {

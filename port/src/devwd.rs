@@ -19,7 +19,7 @@
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, QTDIR, Qid};
+use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
 use crate::mcslock::IrqLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
@@ -138,13 +138,13 @@ impl Watchdogs {
 
 impl Dev for Watchdogs {
     /// The device has one root and takes no attach spec.
-    fn attach(&self, spec: &[u8]) -> crate::Result<Qid> {
-        if spec.is_empty() { Ok(root_qid()) } else { Err(ERR_BADSPEC) }
+    fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
+        if spec.is_empty() { Ok(root_qid().into()) } else { Err(ERR_BADSPEC) }
     }
 
-    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         let found = CHILDREN.iter().find(|(_, name)| name.as_bytes() == elem);
-        found.map(|(qid, _)| *qid).ok_or(ERR_NOENT)
+        found.map(|(qid, _)| (*qid).into()).ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
