@@ -75,6 +75,23 @@ impl<T> QLock<T> {
         result
     }
 
+    /// Run `f` as [`QLock::with`] does when the lock is free and nobody waits
+    /// for it, and otherwise give `None` without sleeping.
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let taken = self.inner.with(|inner| {
+            let is_free = !inner.held && inner.head == 0;
+            inner.held |= is_free;
+            is_free
+        });
+        if !taken {
+            return None;
+        }
+        // SAFETY: as in `with`: the lock is held.
+        let result = unsafe { f(&mut *self.data.get()) };
+        self.release();
+        Some(result)
+    }
+
     /// Whether a process holds the lock, for a test that must not wait for it.
     #[cfg(test)]
     pub(crate) fn is_held(&self) -> bool {
@@ -347,5 +364,36 @@ mod tests {
         lock.acquire();
         assert!(lock.inner.with(|inner| inner.held));
         assert_eq!(lock.inner.with(|inner| inner.head), waiters[1]);
+    }
+
+    /// `try_with` takes a free lock and gives it back, and leaves one that is
+    /// held, or that a waiter is about to take, alone.
+    #[test]
+    fn try_with_does_not_wait_or_overtake() {
+        let _guard = setup();
+        let holder = kproc("holder", noop, 0);
+        let waiter = kproc("waiter", noop, 0);
+        let run = |pid| {
+            with_table(|table| {
+                let idx = table.slot_of(pid).expect("process has a slot");
+                table.procs[idx].state = State::Running;
+            });
+            mach().current.store(pid, Ordering::Relaxed);
+        };
+        run(holder);
+        let lock = std::rc::Rc::new(QLock::new(0));
+        assert_eq!(lock.try_with(|n| core::mem::replace(n, 1)), Some(0));
+        assert_eq!(lock.with(|n| (*n, lock.try_with(|_| ()))), (1, None));
+
+        let shared = std::rc::Rc::clone(&lock);
+        let released = move || {
+            assert!(shared.try_with(|_| ()).is_none(), "a waiter was overtaken");
+            run(waiter);
+        };
+        lock.inner.with(|inner| (inner.head, inner.tail) = (waiter, waiter));
+        run(holder);
+        released();
+        assert_eq!(lock.with(|n| *n), 1);
+        assert_eq!(lock.try_with(|n| *n), Some(1));
     }
 }

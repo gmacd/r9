@@ -60,8 +60,36 @@ pub const ERR_UNSUPPORTED: &str = "unsupported";
 /// The error string for an operation the caller may not do.
 pub const ERR_PERM: &str = "permission denied";
 
+/// The error a device returns for one that a file server gave, whose text the
+/// device has put in the process's error string already.  The system calls leave
+/// that string alone, and no server's text is ever taken for an error of the
+/// kernel's own.
+pub const ERR_SERVER: &str = "error from file server";
+
 /// The error string for a name longer than [`NAME_MAX`].
 pub const ERR_LONGNAME: &str = "name too long";
+
+/// The error of a step that failed, kept while others are tried that may leave
+/// the text of a server's error in the process in its place.
+pub(crate) struct KeptError {
+    err: &'static str,
+    text: Option<crate::proc::ErrStr>,
+}
+
+impl KeptError {
+    /// Keep `err`, the last error of the running process.
+    pub(crate) fn new(err: &'static str) -> KeptError {
+        KeptError { err, text: (err == ERR_SERVER).then(crate::proc::current_errstr) }
+    }
+
+    /// The error, whose text is the process's error string again.
+    pub(crate) fn give(self) -> &'static str {
+        if let Some(text) = self.text {
+            crate::proc::set_errstr(core::str::from_utf8(text.as_bytes()).unwrap_or(""));
+        }
+        self.err
+    }
+}
 
 /// The most bytes the name of a file a device makes holds.
 pub const NAME_MAX: usize = 27;
@@ -296,11 +324,11 @@ pub struct Device {
 
 /// The device table, by the letter the device goes by: `r` is the root,
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
-/// open descriptors, `s` is the posted files, `w` is the watchdog, `$` is PCI
-/// and `p` is the processes.  A Chan
+/// open descriptors, `s` is the posted files, `w` is the watchdog, `$` is PCI,
+/// `p` is the processes and `M` is what is mounted from file servers.  A Chan
 /// names its device by its index here.
-/// The test build holds one more device, `t`, whose close the test of
-/// the Chan's drop counts.
+/// The test build holds two more devices: `t`, which counts what it is asked
+/// to do, and `T`, a connection to a file server the tests script.
 pub static DEVICES: &[Device] = &[
     Device { letter: b'r', dev: &crate::devroot::Devroot },
     Device { letter: b'c', dev: &crate::cons::Console },
@@ -312,8 +340,11 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'$', dev: &crate::devpci::Pci },
     Device { letter: b'p', dev: &crate::devproc::Processes },
     Device { letter: b'f', dev: &crate::devfb::FRAMEBUFFER },
+    Device { letter: b'M', dev: &crate::devmnt::Mount },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
+    #[cfg(test)]
+    Device { letter: b'T', dev: &crate::devmnt::tests::Script },
 ];
 
 /// The index of the root device in [`DEVICES`].
@@ -346,9 +377,16 @@ pub const PROC: usize = 8;
 /// The index of the framebuffer device in [`DEVICES`].
 pub const FB: usize = 9;
 
-/// The index of the test device in [`DEVICES`].
+/// The index of the mount device in [`DEVICES`].
+pub const MOUNT: usize = 10;
+
+/// The index of the counting test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 10;
+pub const COUNTING: usize = 11;
+
+/// The index of the scripted connection in [`DEVICES`].
+#[cfg(test)]
+pub const SCRIPT: usize = 12;
 
 /// The number the next instance of a device takes.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);

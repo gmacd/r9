@@ -53,6 +53,8 @@ use exec::*;
 use file::*;
 use process::*;
 
+pub(crate) use file::bounce_buffer;
+
 /// Dispatch the system call `number` with `args`, the arguments in the
 /// user's x0-x5, and `frame`, the machine's opaque handle to the trap
 /// frame of this call — the frame a call that makes a child builds the
@@ -86,16 +88,20 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         UNMOUNT => unmount(args[0], args[1], args[2], args[3]),
         CREATE => create(args[0], args[1], args[2], args[3]),
         REMOVE => remove(args[0], args[1]),
+        MOUNT => mount(args),
         _ => unknown(),
     }
 }
 
-/// Fail the running process's call: set its error string to `msg` and
-/// return [`ERR`], the value a failed call returns.  Every failing call
+/// Fail the running process's call: set its error string to `msg`, unless
+/// that is [`ERR_SERVER`](crate::dev::ERR_SERVER), whose text is there already,
+/// and return [`ERR`], the value a failed call returns.  Every failing call
 /// comes back through here, so the `errstr` call always has the last
 /// error the process met.
 fn failed(msg: &str) -> u64 {
-    crate::proc::set_errstr(msg);
+    if msg != crate::dev::ERR_SERVER {
+        crate::proc::set_errstr(msg);
+    }
     ERR
 }
 

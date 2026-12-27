@@ -574,7 +574,7 @@ impl T<'_> {
 
     /// The whole length of the message, its size field included, or an error
     /// when a string or stat record in it cannot be carried.
-    fn encoded_len(&self) -> Result<usize, &'static str> {
+    pub fn encoded_len(&self) -> Result<usize, &'static str> {
         let body = match self {
             T::Version { version, .. } => 4 + str_len(version)?,
             T::Auth { uname, aname, .. } => 4 + str_len(uname)? + str_len(aname)?,

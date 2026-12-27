@@ -19,7 +19,9 @@
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Members, Place};
-use crate::dev::{self, ERR_BADARG, ERR_BADPATH, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, PATH_MAX};
+use crate::dev::{
+    self, ERR_BADARG, ERR_BADPATH, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, KeptError, PATH_MAX,
+};
 use crate::mcslock::IrqLock;
 use crate::syscall::{MAFTER, MBEFORE, MCREATE, MREPL, OTRUNC};
 
@@ -329,7 +331,8 @@ pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<A
         None => dir,
     };
     dev::create(&dir, &path[slash + 1..], mode, perm).or_else(|err| {
-        let made_since = lookup(ns, path, true).map_err(|_| err)?;
+        let kept = KeptError::new(err);
+        let made_since = lookup(ns, path, true).map_err(|_| kept.give())?;
         dev::open(made_since, mode | OTRUNC)
     })
 }
@@ -366,11 +369,11 @@ fn step(mounts: Option<&Nspace>, dir: &Chan, elem: &[u8], name: &[u8]) -> crate:
             Ok(chan) => return Ok(chan),
             Err(ERR_NOMEM) => return Err(ERR_NOMEM),
             Err(err) => {
-                first_err.get_or_insert(err);
+                first_err.get_or_insert_with(|| KeptError::new(err));
             }
         }
     }
-    Err(first_err.unwrap_or(ERR_NOENT))
+    Err(first_err.map_or(ERR_NOENT, KeptError::give))
 }
 
 #[cfg(test)]

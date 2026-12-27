@@ -3,6 +3,9 @@ use crate::chan::Chan;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+/// The error string for a mount with a descriptor to authenticate on.
+pub const ERR_NOAUTH: &str = "no authentication";
+
 /// Open the file the path at `path`, a pointer, and `len` its byte length
 /// names, with `mode`, and return the new descriptor, or [`ERR`]: the
 /// path is cleaned against the caller's current directory and walked
@@ -184,6 +187,48 @@ pub(super) fn bind(new: u64, newlen: u64, old: u64, oldlen: u64, flag: u64) -> u
     }
 }
 
+/// The bytes of the (pointer, length) pair the `mount` call finds its tree's
+/// name by.
+const PAIR_LEN: usize = 16;
+
+/// Mount the tree a file server serves, as [`MOUNT`] says of the arguments, and
+/// return 0 or [`ERR`].  The server is asked last, when all else is known to be
+/// in order, and what it gave is let go of when the bind fails.
+pub(super) fn mount(args: [u64; 6]) -> u64 {
+    match mount_on(args) {
+        Ok(()) => 0,
+        Err(err) => failed(err),
+    }
+}
+
+/// Do what [`mount`] says.
+fn mount_on([fd, afd, old, oldlen, flag, aname]: [u64; 6]) -> crate::Result<()> {
+    if afd != u64::MAX {
+        return Err(ERR_NOAUTH);
+    }
+    let mut buf = [0u8; crate::dev::PATH_MAX];
+    let aname = copy_name(aname, &mut buf)?;
+    let conn = crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd)?;
+    let old = walk_ns(old, oldlen, false)?;
+    let root = crate::devmnt::attach(&conn, aname)?;
+    crate::proc::current_ns().bind(&root, &old, flag)
+}
+
+/// Copy into `buf` the text of the (pointer, length) pair at `pair`, or give the
+/// empty text when `pair` is null.
+fn copy_name(pair: u64, buf: &mut [u8]) -> crate::Result<&str> {
+    if pair == 0 {
+        return Ok("");
+    }
+    let mut raw = [0u8; PAIR_LEN];
+    crate::umem::copy_in(pair as usize, &mut raw).map_err(|_| crate::dev::ERR_BADADDR)?;
+    let raw = u128::from_le_bytes(raw);
+    let (at, len) = (raw as u64 as usize, (raw >> 64) as usize);
+    let text = buf.get_mut(..len).ok_or(crate::dev::ERR_LONGNAME)?;
+    crate::umem::copy_in(at, text).map_err(|_| crate::dev::ERR_BADADDR)?;
+    core::str::from_utf8(text).map_err(|_| crate::dev::ERR_BADARG)
+}
+
 /// Remove from the file the path at `old`, a pointer, and `oldlen` its byte
 /// length names what is mounted on it, and return 0 or [`ERR`]: all of it
 /// when `new` is a null pointer, and otherwise one member, the file the path
@@ -292,8 +337,9 @@ pub(super) fn pipe(buf: u64) -> u64 {
 /// and leaves the Chan's own offset alone, as Plan 9's pread does.  On a
 /// directory an explicit offset reads at the Chan's own offset or at offset 0,
 /// the only offsets that keep the record stream aligned, and any other fails;
-/// a read at 0 takes the directory back to its start, so the Chan's own offset
-/// then follows what it read.  A descriptor opened only for writing does not read.  A
+/// a read at 0 takes the directory back to its start, and the Chan's own offset
+/// follows what either read.  A connection mounted from is the kernel's, and does
+/// not read.  A descriptor opened only for writing does not read.  A
 /// request longer than [`IOUNIT`] is a short read of at most
 /// that many bytes, which callers that need more loop over.  The whole
 /// buffer is checked writable before the device is read, so a bad pointer
@@ -322,7 +368,9 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
         Err(err) => return failed(err),
     };
     let own = offset as i64 == -1;
-    let read = if own { chan.read_next(&mut iobuf) } else { chan.read_at(offset, &mut iobuf) };
+    let read = chan.for_process(|| {
+        if own { chan.read_next(&mut iobuf) } else { chan.read_at(offset, &mut iobuf) }
+    });
     let n = match read {
         Ok(n) => n,
         Err(err) => return failed(err),
@@ -341,10 +389,10 @@ pub(super) fn transfer_len(len: u64) -> usize {
     len.min(IOUNIT as u64) as usize
 }
 
-/// A zeroed kernel buffer of `len` bytes for one read or write, at most
-/// [`IOUNIT`], from the heap because the kernel stack has no room for it, or
+/// A zeroed kernel buffer of `len` bytes for one read or write or one message,
+/// from the heap because the kernel stack has no room for it, or
 /// an error when the heap has none.
-fn bounce_buffer(len: usize) -> crate::Result<Vec<u8>> {
+pub(crate) fn bounce_buffer(len: usize) -> crate::Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).map_err(|_| crate::dev::ERR_NOMEM)?;
     buf.resize(len, 0);
@@ -356,7 +404,8 @@ fn bounce_buffer(len: usize) -> crate::Result<Vec<u8>> {
 /// offset of -1 writes at the Chan's own offset and advances it by what the
 /// write moved, each writer of a shared Chan at a range of its own, and any
 /// other offset writes there and leaves the Chan's own offset alone, as Plan
-/// 9's pwrite does.  A descriptor not opened for writing does not write.  A
+/// 9's pwrite does.  A descriptor not opened for writing does not write, nor
+/// does a connection mounted from.  A
 /// request longer than [`IOUNIT`] is a short write of at
 /// most that many bytes, which callers that need more loop over.  The call
 /// copies the bytes into a kernel buffer from [`bounce_buffer`] before it
@@ -384,8 +433,9 @@ pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
         return failed(crate::dev::ERR_BADADDR);
     }
     let own = offset as i64 == -1;
-    let written =
-        if own { chan.write_next(&iobuf) } else { crate::dev::write(&chan, offset, &iobuf) };
+    let written = chan.for_process(|| {
+        if own { chan.write_next(&iobuf) } else { crate::dev::write(&chan, offset, &iobuf) }
+    });
     match written {
         Ok(n) => n as u64,
         Err(err) => failed(err),

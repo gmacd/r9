@@ -59,3 +59,14 @@ pub(crate) fn without_allocation<R>(n: usize, f: impl FnOnce() -> R) -> R {
     ONCE.set(true);
     f()
 }
+
+/// Run `f`, a part of the test itself, with all the memory it wants, and leave
+/// the limit as it was.
+pub(crate) fn unlimited<R>(f: impl FnOnce() -> R) -> R {
+    let once = ONCE.replace(false);
+    let restore = Restore(LEFT.replace(usize::MAX));
+    let result = f();
+    drop(restore);
+    ONCE.set(once);
+    result
+}

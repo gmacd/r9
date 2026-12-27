@@ -20,6 +20,7 @@ pub mod devcons;
 pub mod devdup;
 pub mod devenv;
 pub mod devfb;
+pub mod devmnt;
 pub mod devpci;
 pub mod devpipe;
 pub mod devproc;

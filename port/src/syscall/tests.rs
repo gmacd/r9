@@ -1,6 +1,7 @@
 use super::*;
 use alloc::string::String;
 
+mod mount;
 mod states;
 
 /// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
@@ -313,8 +314,8 @@ fn a_union_reads_its_members_in_order() {
 
 /// A buffer too short for the next record fails the read and loses nothing,
 /// in the first member and in a later one.  A read at offset 0 takes the union
-/// back to its start, one at the Chan's own offset gives what comes next and
-/// does not move the offset, and one anywhere else fails.
+/// back to its start, one at the Chan's own offset gives what comes next, both
+/// move the offset past what they read, and one anywhere else fails.
 #[test]
 fn a_union_read_that_does_not_move_on_loses_nothing() {
     let _lock = crate::proc::lock_for_test();
@@ -347,8 +348,10 @@ fn a_union_read_that_does_not_move_on_loses_nothing() {
             assert_eq!(given, [*name]);
             at += n;
         }
-        assert_eq!(read(70, at).1, [names[next]]);
-        assert_eq!(fdg.get(fd).expect("it is open").offset(), at);
+        let (n, given) = read(70, at);
+        assert_eq!(given, [names[next]]);
+        assert_eq!(fdg.get(fd).expect("it is open").offset(), at + n);
+        assert_eq!(read(70, own).1.first().map(String::as_str), names.get(next + 1).copied());
     }
 }
 

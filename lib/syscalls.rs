@@ -42,9 +42,9 @@ pub const CLOSE: u64 = 7;
 /// its first argument names into the buffer at its second argument, at most
 /// the number of bytes in its third argument, at the offset in its fourth
 /// argument — -1 meaning the Chan's own offset, which the call advances, and
-/// any other offset leaving it alone — and returns the number of bytes read,
-/// or -1.  A request longer than the kernel's buffer is a short read of at
-/// most that many bytes.
+/// any other offset leaving it alone except on a directory — and returns the
+/// number of bytes read, or -1.  A request longer than the kernel's buffer is a
+/// short read of at most that many bytes.
 pub const PREAD: u64 = 8;
 
 /// The number of the `pwrite` call: it writes to the file the descriptor in
@@ -173,6 +173,19 @@ pub const CREATE: u64 = 21;
 /// arguments name, a pointer and a byte length, and returns 0 or -1.  A file
 /// something is mounted on is refused.
 pub const REMOVE: u64 = 22;
+
+/// The number of the `mount` call: it makes the tree a 9P2000 file server
+/// serves appear in the name space.  The first argument is a descriptor open to
+/// read and write whose other end the server holds, such as one end of a pipe,
+/// and the second is a descriptor to authenticate on, which must be -1.  The
+/// path its third and fourth arguments name, a pointer and a byte length, is
+/// what the tree is mounted on, under the flags of [`BIND`] in the fifth.  The
+/// sixth is the address of a (pointer, length) pair of 64-bit integers for the
+/// name of the tree to ask the server for, or null for the empty name.  It
+/// returns 0 or -1, and waits for the server, so the server must be another
+/// process.  The connection belongs to the kernel afterwards: a [`PREAD`] or
+/// [`PWRITE`] of it fails.
+pub const MOUNT: u64 = 23;
 
 /// The most bytes the value of an environment variable holds.
 pub const ENV_VALUE_MAX: usize = 8 * 1024;

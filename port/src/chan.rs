@@ -40,6 +40,7 @@ use alloc::{boxed::Box, sync::Arc};
 
 use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_NOMEM};
 use crate::devenv::EnvGroup;
+use crate::devmnt::Mounted;
 use crate::mcslock::IrqLock;
 use crate::namespace::NUNION;
 use crate::qlock::QLock;
@@ -52,6 +53,13 @@ pub use ninep::{QTDIR, Qid};
 
 /// The most bytes a Chan's name holds, not counting the terminator.
 pub const NAME_LEN: usize = 256;
+
+/// The error string for a read or write a process asks for on a connection the
+/// kernel has claimed.
+pub const ERR_CLAIMED: &str = "file is a mounted connection";
+
+/// The error string for claiming a connection a process is reading or writing.
+pub const ERR_INUSE: &str = "file is in use";
 
 /// The bits of an open mode that say read, write, both or execute; the rest
 /// are flags.
@@ -103,13 +111,16 @@ pub type Members = [Option<Arc<Chan>>; NUNION];
 
 /// The parts of a Chan that change while it is open: the offset reads and
 /// writes go to, the mode it was opened with, which is `None` until it is
-/// open, what the device keeps for the Chan, and whether a remove has given
-/// that back.
+/// open, what the device keeps for the Chan, whether a remove has given that
+/// back, whether the Chan is a connection the kernel has claimed, and the number
+/// of reads and writes that processes have under way on it.
 struct State {
     offset: u64,
     mode: Option<u64>,
     private: Private,
     gone: bool,
+    claimed: bool,
+    transfers: usize,
 }
 
 /// What a device keeps for one Chan, which is only for the device to use.  A
@@ -122,6 +133,8 @@ pub enum Private {
     None,
     /// The environment group an open file of the environment device is in.
     Env(Arc<EnvGroup>),
+    /// The session and the fid of a file in a mounted tree.
+    Mount(Mounted),
     /// The number the test device gave the Chan.
     #[cfg(test)]
     Counted(u64),
@@ -278,7 +291,10 @@ impl Chan {
             qid: place.qid,
             name: buf,
             name_len,
-            state: IrqLock::new("chan", State { offset: 0, mode, private, gone: false }),
+            state: IrqLock::new(
+                "chan",
+                State { offset: 0, mode, private, gone: false, claimed: false, transfers: 0 },
+            ),
             reading: QLock::new(()),
             union,
         })
@@ -378,38 +394,63 @@ impl Chan {
         })
     }
 
-    /// Read into `buf` at `offset`, leaving the Chan's own offset alone.  A
-    /// directory reads only at its start or at the Chan's own offset, where a
-    /// record starts, and takes its turn with the other reads, so the offset
-    /// cannot move between the check and the read.  A read at its start takes
-    /// the Chan's own offset, and the member a union reads next, to just past
-    /// what it read, since a 9P server reads a directory only at 0 or where the
-    /// last read of the fid ended; one that fails moves nothing.  This may
-    /// sleep.
+    /// Claim the Chan for the kernel, as the connection to a file server: from
+    /// now on no process reads or writes it.  Fails while one does.
+    pub(crate) fn claim(&self) -> crate::Result<()> {
+        self.state.with(|state| {
+            state.claimed |= state.transfers == 0;
+            if state.claimed { Ok(()) } else { Err(ERR_INUSE) }
+        })
+    }
+
+    /// Run `transfer`, a read or write of the Chan that a process asked for,
+    /// unless the kernel has claimed the Chan.
+    pub(crate) fn for_process<R>(
+        &self,
+        transfer: impl FnOnce() -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        self.state.with(|state| {
+            if state.claimed {
+                return Err(ERR_CLAIMED);
+            }
+            state.transfers += 1;
+            Ok(())
+        })?;
+        let result = transfer();
+        self.state.with(|state| state.transfers -= 1);
+        result
+    }
+
+    /// Read into `buf` at `offset`, leaving the Chan's own offset alone unless
+    /// the Chan is a directory.  A directory reads only at its start or at the
+    /// Chan's own offset, where a record starts, and takes its turn with the
+    /// other reads, so the offset cannot move between the check and the read.
+    /// The read takes the Chan's own offset, and the member a union reads next,
+    /// to just past what it read, since a 9P server reads a directory only at 0
+    /// or where the last read of the fid ended; one that fails moves nothing.
+    /// This may sleep.
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         self.check_readable()?;
         let check = || {
             let aligned = offset == 0 || offset == self.offset();
             if aligned { Ok(()) } else { Err(crate::dev::ERR_BADARG) }
         };
-        let moved_to = |n: usize| self.state.with(|state| state.offset = n as u64);
+        let read_on = |n: usize| {
+            self.state.with(|state| state.offset = offset.saturating_add(n as u64));
+        };
         match &self.union {
             Some(union) => union.reading.with(|reading| {
                 check()?;
-                if offset != 0 {
-                    return reading.read(reading.next, buf).map(|(n, _)| n);
-                }
-                let (n, next) = reading.read(Cursor::START, buf)?;
+                let from = if offset == 0 { Cursor::START } else { reading.next };
+                let (n, next) = reading.read(from, buf)?;
                 reading.next = next;
-                moved_to(n);
+                read_on(n);
                 Ok(n)
             }),
             None if self.qid.is_dir() => self.reading.with(|_| {
                 check()?;
                 let n = crate::dev::read(self, offset, buf)?;
-                if offset == 0 {
-                    moved_to(n);
-                }
+                read_on(n);
                 Ok(n)
             }),
             None => crate::dev::read(self, offset, buf),
