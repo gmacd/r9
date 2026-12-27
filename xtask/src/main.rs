@@ -795,7 +795,7 @@ impl QemuStep {
 
 /// The kernel's file name in the TFTP root: the one the BCM2712 bootloader
 /// looks for first.
-const NETBOOT_KERNEL: &str = "kernel_2712.img";
+pub(crate) const NETBOOT_KERNEL: &str = "kernel_2712.img";
 
 /// The device tree for the Pi 500 and 500+.  It comes from the board's own
 /// boot partition.

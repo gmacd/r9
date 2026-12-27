@@ -1,7 +1,7 @@
 //! Serves a netboot directory to a board, and follows the board's console.
 
 use crate::{
-    Result,
+    NETBOOT_KERNEL, Result,
     expect::{Answer, Matcher, Script, Verdict},
     terminal::{self, RawMode, Terminal},
     tftp::{self, Filter, Network, Server},
@@ -13,7 +13,11 @@ use std::{
     io::{self, Read, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,8 +31,18 @@ const RESET_ANSWER: &str = "console: resetting";
 /// How long r9 may take to answer them.
 const RESET_LIMIT: Duration = Duration::from_secs(5);
 
+/// What r9 prints when it is up.
+const READY_LINE: &str = "console: ready";
+
+/// How long the board may take to boot the fallback kernel.  A hung r9 resets
+/// itself after 15 seconds, and a boot takes about 25.
+const FALLBACK_LIMIT: Duration = Duration::from_secs(120);
+
+/// How often to ask for a reset until the board fetches the fallback kernel.
+const FALLBACK_RETRY: Duration = Duration::from_secs(10);
+
 /// The arguments of the `netboot` subcommand that concern serving.
-pub fn args() -> [clap::Arg; 8] {
+pub fn args() -> [clap::Arg; 9] {
     [
         clap::arg!(--serve <network> "Serve the directory by TFTP, as this address/prefix length")
             .value_parser(clap::value_parser!(Network)),
@@ -46,6 +60,9 @@ pub fn args() -> [clap::Arg; 8] {
             .requires("uart"),
         clap::arg!(--timeout <seconds> "Time limit for --expect (default: 180)")
             .value_parser(clap::value_parser!(u32))
+            .requires("expect"),
+        clap::arg!(--fallback <kernel> "Leave the board running this kernel if --expect fails")
+            .value_parser(clap::value_parser!(PathBuf))
             .requires("expect"),
         clap::arg!(--console "Send typed keys to the board; Ctrl-] exits")
             .requires("uart")
@@ -66,6 +83,48 @@ struct Check {
     limit: Duration,
 }
 
+/// A kernel to serve after a failed check, and whether it has been sent.  The
+/// server's log is what tells, so it holds the line to look for.
+struct Fallback {
+    kernel: Vec<u8>,
+    sent_line: Mutex<Option<String>>,
+    sent: AtomicBool,
+}
+
+impl Fallback {
+    /// Reads the kernel now, so that it may be the one served last time, which
+    /// this run replaces.
+    fn load(path: &Path) -> Result<Self> {
+        let kernel = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if kernel.is_empty() {
+            return Err(format!("{}: empty", path.display()).into());
+        }
+        Ok(Self { kernel, sent_line: Mutex::new(None), sent: AtomicBool::new(false) })
+    }
+
+    /// Replaces the kernel in `root`.  The rename leaves a transfer that is
+    /// under way with the old file.
+    fn install(&self, root: &Path) -> Result<()> {
+        let new = root.join("fallback.tmp");
+        fs::write(&new, &self.kernel)?;
+        fs::rename(&new, root.join(NETBOOT_KERNEL))?;
+        let line = format!("{NETBOOT_KERNEL}: sent {} bytes", self.kernel.len());
+        *self.sent_line.lock().unwrap() = Some(line);
+        Ok(())
+    }
+
+    /// Notes a line of the server's log.
+    fn watch(&self, line: &str) {
+        if self.sent_line.lock().unwrap().as_ref().is_some_and(|sent| line.ends_with(sent)) {
+            self.sent.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn sent(&self) -> bool {
+        self.sent.load(Ordering::Relaxed)
+    }
+}
+
 /// Serves a directory until interrupted, until the exit key is typed, or until
 /// a console check is decided.
 pub struct ServeStep {
@@ -75,6 +134,7 @@ pub struct ServeStep {
     check: Option<Check>,
     interactive: bool,
     reboot: bool,
+    fallback: Option<Arc<Fallback>>,
 }
 
 impl ServeStep {
@@ -105,7 +165,11 @@ impl ServeStep {
             terminal::check_input()?;
         }
         let reboot = matches.get_flag("reboot");
-        Ok(Some(Self { network, filter, console, check, interactive, reboot }))
+        let fallback = match matches.get_one::<PathBuf>("fallback") {
+            Some(path) => Some(Arc::new(Fallback::load(path)?)),
+            None => None,
+        };
+        Ok(Some(Self { network, filter, console, check, interactive, reboot, fallback }))
     }
 
     /// Serves `root`, which must have passed [`check_root`].
@@ -124,11 +188,16 @@ impl ServeStep {
         let _raw_mode = if self.interactive { Some(RawMode::enter()?) } else { None };
         let terminal = Arc::new(Terminal::new(self.interactive));
         let log = {
-            let terminal = terminal.clone();
-            Arc::new(move |line: &str| terminal.line(&format!("tftp: {line}")))
+            let (terminal, fallback) = (terminal.clone(), self.fallback.clone());
+            Arc::new(move |line: &str| {
+                if let Some(fallback) = &fallback {
+                    fallback.watch(line);
+                }
+                terminal.line(&format!("tftp: {line}"));
+            })
         };
         let address = self.network.host();
-        let server = Server::bind(address, tftp::PORT, self.filter, root, log)?;
+        let server = Server::bind(address, tftp::PORT, self.filter, root.clone(), log)?;
         let exit_key = if self.interactive { "Ctrl-]" } else { "Ctrl-C" };
         terminal.line(&format!("tftp: serving as {address}, press {exit_key} to stop"));
 
@@ -154,7 +223,7 @@ impl ServeStep {
         }
 
         let mut check = self.check.map(|c| (c.script, Instant::now() + c.limit));
-        loop {
+        let result = loop {
             if reset.as_ref().is_some_and(|(_, end)| *end <= Instant::now()) {
                 terminal.line("netboot: r9 did not answer the reset keys: power-cycle the board");
                 reset = None;
@@ -192,7 +261,7 @@ impl ServeStep {
                             device.write_all(&input)?;
                         }
                         if script.matcher.verdict().is_some() {
-                            return conclude(&terminal, &script.matcher);
+                            break conclude(&terminal, &script.matcher);
                         }
                     }
                 }
@@ -221,12 +290,66 @@ impl ServeStep {
                         && *end <= Instant::now()
                     {
                         script.matcher.end_line();
-                        return conclude(&terminal, &script.matcher);
+                        break conclude(&terminal, &script.matcher);
                     }
                 }
             }
+        };
+
+        if let (Err(e), Some(fallback), Some((device, log))) =
+            (&result, &self.fallback, &mut console)
+        {
+            terminal.line(&e.to_string());
+            fallback.install(&root)?;
+            recover(&terminal, &events, device, log, fallback)?;
+        }
+        result
+    }
+}
+
+/// Resets the board until it has booted the fallback kernel.  If r9 has hung,
+/// the board's watchdog resets it instead.
+fn recover(
+    terminal: &Terminal,
+    events: &mpsc::Receiver<Event>,
+    device: &mut File,
+    log: &mut File,
+    fallback: &Fallback,
+) -> Result<()> {
+    terminal.line("netboot: booting the fallback kernel");
+    let end = Instant::now() + FALLBACK_LIMIT;
+    let mut retry = Instant::now();
+    let mut ready = Answer::new(READY_LINE);
+    while Instant::now() < end {
+        if !fallback.sent() && retry <= Instant::now() {
+            device.write_all(RESET_KEYS)?;
+            retry = Instant::now() + FALLBACK_RETRY;
+        }
+        match events.recv_timeout(Duration::from_secs(1)) {
+            Ok(Event::Console(bytes)) => {
+                log.write_all(&bytes)?;
+                terminal.console(&bytes);
+                let mut rest = bytes.as_slice();
+                while let Some(after) = ready.feed(rest) {
+                    if fallback.sent() {
+                        terminal.fresh_line();
+                        terminal.line("netboot: the fallback kernel is running");
+                        return Ok(());
+                    }
+                    ready = Answer::new(READY_LINE);
+                    rest = after;
+                }
+            }
+            Ok(Event::ConsoleClosed(e)) => return Err(format!("lost the console: {e}").into()),
+            Ok(Event::ServerStopped(e)) => {
+                return Err(format!("the TFTP server stopped: {e}").into());
+            }
+            Ok(Event::Keys(_) | Event::KeysClosed(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => return Err(e.into()),
         }
     }
+    terminal.fresh_line();
+    Err("netboot: the board did not boot the fallback kernel: power-cycle it".into())
 }
 
 /// Reports the result of a console check.  No verdict means it ran out of time.
@@ -318,6 +441,26 @@ pub fn check_root(dir: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_is_installed_and_its_transfer_noticed() {
+        let root = env::temp_dir().join(format!("r9-fallback-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let served = root.join(NETBOOT_KERNEL);
+        fs::write(&served, b"good").unwrap();
+        let fallback = Fallback::load(&served).unwrap();
+        fs::write(&served, b"tested").unwrap();
+
+        fallback.watch("10.0.0.2 kernel_2712.img: sent 4 bytes");
+        assert!(!fallback.sent());
+        fallback.install(&root).unwrap();
+        assert_eq!(fs::read(&served).unwrap(), b"good");
+        fallback.watch("10.0.0.2 kernel_2712.img: sent 6 bytes");
+        assert!(!fallback.sent());
+        fallback.watch("10.0.0.2 kernel_2712.img: sent 4 bytes");
+        assert!(fallback.sent());
+        fs::remove_dir_all(&root).unwrap();
+    }
     use crate::testdir::TestDir;
     use std::os::unix::fs::symlink;
 
