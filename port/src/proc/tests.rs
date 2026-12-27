@@ -511,7 +511,7 @@ fn a_killed_process_is_still_picked() {
 
 /// A process that ends closes its files while it is still running: once
 /// `close_files` returns, the device's closes have run, the slot holds no
-/// Chan, and the process is not yet marked dead.
+/// Chan, no name-space group and no environment group, and the process is not yet marked dead.
 #[test]
 fn files_close_before_the_process_is_marked_dead() {
     let _guard = lock_for_test();
@@ -519,8 +519,10 @@ fn files_close_before_the_process_is_marked_dead() {
 
     let counted = |path| {
         let qid = crate::chan::Qid { path, version: 0, ty: 0 };
-        Chan::new(crate::dev::COUNTING, qid, b"counted", 0)
+        Chan::new_open(crate::dev::COUNTING, qid, b"counted", 0).expect("there is memory")
     };
+    let ns = Arc::new(crate::namespace::Nspace::new());
+    ns.bind(&counted(5), &counted(6), crate::syscall::MREPL).expect("the bind takes");
     let pid = kproc("files", noop, 0);
     assert_eq!(pick_next(), Some(pid));
     with_table(|table| {
@@ -528,15 +530,18 @@ fn files_close_before_the_process_is_marked_dead() {
         let fdg = FdGroup::with_std(counted(1), counted(2), counted(3));
         table.procs[idx].fdg = Some(Arc::new(fdg));
         table.procs[idx].cwd = Some(counted(4));
+        table.procs[idx].ns = Some(ns);
+        table.procs[idx].env = Some(EnvGroup::new().expect("a group"));
     });
 
     let before = crate::chan::tests::closes();
     close_files(pid);
 
-    assert_eq!(crate::chan::tests::closes(), before + 4);
+    assert_eq!(crate::chan::tests::closes(), before + 5);
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert!(table.procs[idx].fdg.is_none() && table.procs[idx].cwd.is_none());
+        assert!(table.procs[idx].ns.is_none() && table.procs[idx].env.is_none());
         assert_eq!(table.procs[idx].state, State::Running);
     });
 
@@ -562,5 +567,165 @@ fn discarding_an_aspace_loads_the_callers_own() {
     discard_aspace(crate::arch::aspace_make().expect("a space"));
     assert_eq!(crate::arch::test_loaded_aspace(), Some(own));
 
+    reset_for_test();
+}
+
+/// An `rfork` that finds the table full drops the name-space group it made
+/// with no lock held.  The parent's group is replaced under the copy by
+/// another process, at each point where one could cut in, so that the copy
+/// may hold the last reference to the Chan in it.
+#[test]
+fn a_failed_rfork_drops_its_name_space_after_the_hold() {
+    use crate::arch::preempt_after;
+    use crate::chan::{Chan, Qid, tests};
+
+    let _guard = lock_for_test();
+    let chan = |dev, path| {
+        Chan::new_open(dev, Qid { path, version: 0, ty: 0 }, b"file", 0).expect("there is memory")
+    };
+    let mut held_by_the_copy = 0;
+    for after in 0.. {
+        reset_for_test();
+        let aspace = crate::arch::aspace_make().expect("a space");
+        let parent = uproc("parent", aspace, Segments::new(), 0, 0, None);
+        while with_table(|table| table.free_slot().is_some()) {
+            kproc("filler", noop, 0);
+        }
+        assert_eq!(pick_next(), Some(parent));
+        let place = chan(crate::dev::ROOT, 100);
+        let ns = current_ns();
+        ns.bind(&chan(crate::dev::COUNTING, 1), &place, 0).expect("the bind takes");
+
+        let (before, masked) = (tests::closes(), tests::masked_closes());
+        let closed = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let other_closed = Arc::clone(&closed);
+        let other = move || {
+            ns.bind(&chan(crate::dev::ROOT, 2), &place, 0).expect("the bind takes");
+            other_closed.store(tests::closes() == before + 1, Ordering::Relaxed);
+        };
+        let (result, cut_in) = preempt_after(after, other, || rfork(RFPROC | RFNAMEG, 1));
+        assert_eq!(result, Err("rfork: out of processes"));
+        assert_eq!(tests::closes(), before + 1);
+        assert_eq!(tests::masked_closes(), masked);
+        if !cut_in {
+            break;
+        }
+        held_by_the_copy += !closed.load(Ordering::Relaxed) as usize;
+    }
+    assert!(held_by_the_copy > 0);
+    reset_for_test();
+}
+
+/// A process without a name-space group has nothing to look a path up in,
+/// which is a kernel bug and not an error for the caller.
+#[test]
+#[should_panic(expected = "process has no name-space group")]
+fn a_process_needs_a_name_space() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let pid = kproc("kernel", noop, 0);
+    assert_eq!(pick_next(), Some(pid));
+    current_ns();
+}
+
+/// A child shares its parent's environment group, takes a copy of it with
+/// `RFENVG`, or an empty one with `RFCENVG`.  A child that ends, and an `rfork`
+/// that finds the table full, leave no reference to a group behind.
+#[test]
+fn rfork_shares_copies_or_empties_the_environment() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let parent = uproc("parent", aspace, Segments::new(), 0, 0, None);
+    assert_eq!(pick_next(), Some(parent));
+    let ns = current_ns();
+    let found = || crate::namespace::lookup(&ns, b"/env/v", true).is_ok();
+    crate::namespace::create(&ns, b"/env/v", OWRITE, 0).expect("it is made");
+    let env = current_env();
+    let held = Arc::strong_count(&env);
+
+    for (flag, shares, finds) in [(0, true, true), (RFENVG, false, true), (RFCENVG, false, false)] {
+        let child = rfork(RFPROC | flag, 1).expect("a child");
+        mach().current.store(child, Ordering::Relaxed);
+        let own = current_env();
+        assert_eq!((Arc::ptr_eq(&own, &env), found()), (shares, finds));
+        close_files(child);
+        assert_eq!(Arc::strong_count(&own), if shares { held + 1 } else { 1 });
+        drop(own);
+        assert_eq!(Arc::strong_count(&env), held);
+        mach().current.store(parent, Ordering::Relaxed);
+    }
+    while with_table(|table| table.free_slot().is_some()) {
+        kproc("filler", noop, 0);
+    }
+    assert!(rfork(RFPROC, 1).is_err());
+    assert_eq!(Arc::strong_count(&env), held);
+    reset_for_test();
+}
+
+/// An `rfork` that finds no memory for a group it makes fails, whichever group
+/// and allocation it is, and leaves no process and no reference behind.
+#[test]
+fn an_rfork_without_memory_changes_nothing() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let fdg = Arc::new(FdGroup::new());
+    let parent = uproc("parent", aspace, Segments::new(), 0, 0, Some(Arc::clone(&fdg)));
+    assert_eq!(pick_next(), Some(parent));
+    let file = crate::namespace::create(&current_ns(), b"/env/v", ORDWR, 0).expect("it is made");
+    crate::dev::write(&file, 0, b"value").expect("it writes");
+    fdg.alloc(&file, false).expect("a free slot");
+    let env = current_env();
+    let held = || {
+        let processes = with_table(|t| t.procs.iter().filter(|p| p.state != State::Free).count());
+        let references = [Arc::strong_count(&fdg), Arc::strong_count(&file)];
+        (processes, references, Arc::strong_count(&env), Arc::strong_count(&current_ns()))
+    };
+
+    for (flags, needs) in [
+        (0, 0),
+        (RFFDG, 1),
+        (RFCFDG, 1),
+        (RFNAMEG, 1),
+        (RFCNAMEG, 9),
+        (RFENVG, 3),
+        (RFCENVG, 1),
+        (RFFDG | RFNAMEG | RFENVG, 5),
+    ] {
+        let before = held();
+        for allocations in 0..needs {
+            let child =
+                crate::testalloc::with_allocations(allocations, || rfork(RFPROC | flags, 1));
+            assert_eq!(child, Err(crate::dev::ERR_NOMEM));
+            assert_eq!(held(), before);
+        }
+        let child = crate::testalloc::with_allocations(needs, || rfork(RFPROC | flags, 1));
+        close_files(child.expect("a child"));
+    }
+    reset_for_test();
+}
+
+/// A file open with [`ORCLOSE`] goes when the process that holds it ends.
+#[test]
+fn a_process_that_ends_removes_what_it_must() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let fdg = Arc::new(FdGroup::new());
+    let parent = uproc("parent", aspace, Segments::new(), 0, 0, Some(fdg));
+    assert_eq!(pick_next(), Some(parent));
+    let ns = current_ns();
+    let found = || crate::namespace::lookup(&ns, b"/env/v", true).is_ok();
+
+    let child = rfork(RFPROC | RFCFDG, 1).expect("a child");
+    mach().current.store(child, Ordering::Relaxed);
+    let file = crate::namespace::create(&ns, b"/env/v", OWRITE | ORCLOSE, 0).expect("it is made");
+    current_fds().expect("a group").alloc(&file, true).expect("a free slot");
+    drop(file);
+    assert!(found());
+    close_files(child);
+    mach().current.store(parent, Ordering::Relaxed);
+    assert!(!found());
     reset_for_test();
 }

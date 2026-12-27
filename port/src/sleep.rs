@@ -32,7 +32,9 @@ use crate::proc::{self, Pid, SleepPoint, State, with_table};
 /// The condition passed to [`Rendez::sleep`] and [`Rendez::tsleep`] runs
 /// under the process table lock, so it must not sleep, take a
 /// [`QLock`](crate::qlock::QLock), or call into [`crate::proc`]: doing so
-/// sleeps or switches with the lock held, or takes it a second time.
+/// sleeps or switches with the lock held, or takes it a second time.  It
+/// may take an [`IrqLock`](crate::mcslock::IrqLock) whose holders never
+/// take the process table lock or wake anyone.
 pub struct Rendez {
     /// The pid of the one process sleeping here, or 0 when none does.
     sleeper: AtomicUsize,
@@ -48,8 +50,8 @@ impl Rendez {
     /// and return once it is.  A [`Rendez::wakeup`] that runs between the
     /// test and the switch still ends the sleep: the test and the sleep
     /// happen in one hold of the process table lock, which [`wakeup`] also
-    /// takes.  `cond` must not block or take a lock, since it runs under
-    /// that lock.
+    /// takes.  `cond` runs under that lock, so it keeps to what [`Rendez`]
+    /// says a condition may do.
     ///
     /// Panics when called with no process running, when a second process
     /// sleeps on the same [`Rendez`], or when the sleeper's slot is gone.

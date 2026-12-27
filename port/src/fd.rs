@@ -5,21 +5,39 @@
 //! slot.  The group is shared as an `Arc<FdGroup>`: a fork without the
 //! copy flag shares the group itself, and a fork with it copies the
 //! table's descriptors into a group of its own.
+//!
+//! Whether an exec closes a descriptor is kept in its slot and not in the
+//! Chan, which other descriptors may name too.
 
 use alloc::sync::Arc;
 
 use crate::chan::Chan;
-use crate::dev::ERR_BADFD;
+use crate::dev::{ERR_BADFD, ERR_NOMEM};
 use crate::mcslock::IrqLock;
 
 /// The number of descriptors in a group.
 pub const NFD: usize = 64;
 
+/// A descriptor in use: the open file it names, and whether an exec closes it.
+#[derive(Clone)]
+struct Descriptor {
+    chan: Arc<Chan>,
+    close_on_exec: bool,
+}
+
+impl Descriptor {
+    /// A descriptor for `chan`, with a reference of its own, that an exec
+    /// leaves open.
+    fn new(chan: &Arc<Chan>) -> Descriptor {
+        Descriptor { chan: Arc::clone(chan), close_on_exec: false }
+    }
+}
+
 /// The open files of a group: the fixed table of slots, each holding a
-/// Chan or nothing, behind a lock so a group shared between processes
+/// descriptor or nothing, behind a lock so a group shared between processes
 /// keeps one table.
 pub struct FdGroup {
-    fds: IrqLock<[Option<Arc<Chan>>; NFD]>,
+    fds: IrqLock<[Option<Descriptor>; NFD]>,
 }
 
 impl FdGroup {
@@ -33,29 +51,34 @@ impl FdGroup {
     pub fn with_std(a: Arc<Chan>, b: Arc<Chan>, c: Arc<Chan>) -> FdGroup {
         let group = FdGroup::new();
         group.fds.with(|fds| {
-            fds[0] = Some(a);
-            fds[1] = Some(b);
-            fds[2] = Some(c);
+            fds[0] = Some(Descriptor::new(&a));
+            fds[1] = Some(Descriptor::new(&b));
+            fds[2] = Some(Descriptor::new(&c));
         });
         group
     }
 
-    /// A copy of `from`: the same Chans in the same slots, in a group
-    /// of its own.  The copy takes both groups' locks nested, with
+    /// An empty group to share, or an error when there is no memory.
+    pub fn shared() -> crate::Result<Arc<FdGroup>> {
+        Arc::try_new(FdGroup::new()).map_err(|_| ERR_NOMEM)
+    }
+
+    /// A copy of `from`: the same Chans in the same slots, closed by an exec
+    /// or not as they were, in a group of its own, or an error when there is
+    /// no memory.  The copy takes both groups' locks nested, with
     /// interrupts masked, across the [`NFD`] clones: bounded latency and
-    /// no lock cycle, but a namespace-group copy in T5 should know the
-    /// shape, and no Chan drops here, the slots of the new group all
+    /// no lock cycle.  No Chan drops here, the slots of the new group all
     /// starting empty.
-    pub fn copy(from: &FdGroup) -> FdGroup {
-        let group = FdGroup::new();
+    pub fn copy(from: &FdGroup) -> crate::Result<Arc<FdGroup>> {
+        let group = FdGroup::shared()?;
         from.fds.with(|src| {
             group.fds.with(|dst| {
-                for (slot, chan) in dst.iter_mut().zip(src.iter()) {
-                    *slot = chan.clone();
+                for (slot, descriptor) in dst.iter_mut().zip(src.iter()) {
+                    *slot = descriptor.clone();
                 }
             })
         });
-        group
+        Ok(group)
     }
 
     /// The Chan the descriptor `fd` names, or an error when it names no
@@ -65,21 +88,42 @@ impl FdGroup {
         if fd >= NFD {
             return Err(ERR_BADFD);
         }
-        self.fds.with(|fds| fds[fd].clone().ok_or(ERR_BADFD))
+        self.fds.with(|fds| fds[fd].as_ref().map(|fd| Arc::clone(&fd.chan)).ok_or(ERR_BADFD))
     }
 
-    /// Put `chan` in the lowest free descriptor slot, returning the
-    /// slot, or an error when the group is full: the group takes its own
-    /// reference and the caller keeps its own, so a full group turns the
-    /// open away with the Chan's last reference still in the caller's
-    /// hands, to drop outside the lock.
-    pub fn alloc(&self, chan: &Arc<Chan>) -> crate::Result<usize> {
+    /// Which descriptors name an open file, all in one hold of the lock.
+    pub fn in_use(&self) -> [bool; NFD] {
+        self.fds.with(|fds| fds.each_ref().map(Option::is_some))
+    }
+
+    /// Put `chan` in the lowest free descriptor slot, to be closed by an exec
+    /// or not as `close_on_exec` says, returning the slot, or an error when
+    /// the group is full: the group takes its own reference and the caller
+    /// keeps its own, so a full group turns the open away with the Chan's last
+    /// reference still in the caller's hands, to drop outside the lock.
+    pub fn alloc(&self, chan: &Arc<Chan>, close_on_exec: bool) -> crate::Result<usize> {
         self.fds.with(|fds| {
             let Some(fd) = fds.iter().position(|slot| slot.is_none()) else {
                 return Err(ERR_BADFD);
             };
-            fds[fd] = Some(Arc::clone(chan));
+            fds[fd] = Some(Descriptor { close_on_exec, ..Descriptor::new(chan) });
             Ok(fd)
+        })
+    }
+
+    /// Put `a` and `b` in the two lowest free slots in one hold of the lock,
+    /// returning the slots, or an error, with the group as it was, when it
+    /// has no two free.  The references are taken as [`FdGroup::alloc`]
+    /// takes them.
+    pub fn alloc_pair(&self, a: &Arc<Chan>, b: &Arc<Chan>) -> crate::Result<(usize, usize)> {
+        self.fds.with(|fds| {
+            let mut free = (0..NFD).filter(|&fd| fds[fd].is_none());
+            let (Some(first), Some(second)) = (free.next(), free.next()) else {
+                return Err(ERR_BADFD);
+            };
+            fds[first] = Some(Descriptor::new(a));
+            fds[second] = Some(Descriptor::new(b));
+            Ok((first, second))
         })
     }
 
@@ -97,26 +141,19 @@ impl FdGroup {
         if chan.is_some() { Ok(()) } else { Err(ERR_BADFD) }
     }
 
-    /// Close every descriptor whose Chan was opened with a mode carrying
-    /// the flag bit `flag`, as an exec does with the descriptors opened with
-    /// the close-on-exec flag that the new program does not inherit.  The
+    /// Close every descriptor opened to be closed by an exec, which the new
+    /// program does not inherit, and no other that names the same Chan.  The
     /// Chans leave their slots under the lock and drop after releasing it,
     /// as [`FdGroup::close`] does, so a device's close, which may sleep,
     /// runs with no lock held.
-    pub fn close_flagged(&self, flag: u64) {
-        let mut taken: [Option<Arc<Chan>>; NFD] = [const { None }; NFD];
-        self.fds.with(|fds| {
-            for (slot, chan) in taken.iter_mut().zip(fds.iter_mut()) {
-                let flagged = match chan.as_ref() {
-                    Some(chan) => chan.mode() & flag != 0,
-                    None => false,
-                };
-                if flagged {
-                    *slot = chan.take();
-                }
-            }
-        });
-        drop(taken);
+    pub fn close_on_exec(&self) {
+        drop(self.take_if(|descriptor| descriptor.close_on_exec));
+    }
+
+    /// Take the descriptors `which` picks out of their slots, for the caller
+    /// to drop with no lock held.
+    fn take_if(&self, which: impl Fn(&Descriptor) -> bool) -> [Option<Descriptor>; NFD] {
+        self.fds.with(|fds| fds.each_mut().map(|slot| slot.take_if(|fd| which(fd))))
     }
 
     /// Put the Chan the descriptor `oldfd` names into the descriptor
@@ -124,7 +161,8 @@ impl FdGroup {
     /// the lowest free slot, and a `newfd` naming an open descriptor
     /// replaces it, the Chan that was there leaving the slot under the
     /// lock and dropping after releasing it, as [`FdGroup::close`] does,
-    /// so a device's close, which may sleep, runs with no lock held.  The
+    /// so a device's close, which may sleep, runs with no lock held.  An exec
+    /// leaves the new descriptor open, whatever it does with `oldfd`.  The
     /// group takes its own reference to the Chan, and the errors are the
     /// bad file descriptor of `oldfd` or `newfd` and, for -1, a full
     /// group.
@@ -140,7 +178,7 @@ impl FdGroup {
                 }
                 slot
             };
-            Ok((slot, fds[slot].replace(Arc::clone(&chan))))
+            Ok((slot, fds[slot].replace(Descriptor::new(&chan))))
         })?;
         drop(replaced);
         Ok(slot)
@@ -153,13 +191,7 @@ impl FdGroup {
 /// still holds only loses its own references here.
 impl Drop for FdGroup {
     fn drop(&mut self) {
-        let mut taken: [Option<Arc<Chan>>; NFD] = [const { None }; NFD];
-        self.fds.with(|fds| {
-            for (slot, chan) in taken.iter_mut().zip(fds.iter_mut()) {
-                *slot = chan.take();
-            }
-        });
-        drop(taken);
+        drop(self.take_if(|_| true));
     }
 }
 
@@ -174,15 +206,18 @@ mod tests {
     use super::*;
     use crate::chan::Chan;
     use crate::dev::CONSOLE;
+    use alloc::vec::Vec;
 
     /// A Chan of the console device for the file `path`.
     fn chan(path: u64) -> Arc<Chan> {
-        Chan::new(CONSOLE, crate::chan::Qid { path, version: 0, ty: 0 }, b"cons", 0)
+        Chan::new(CONSOLE, crate::chan::Qid { path, version: 0, ty: 0 }, b"cons")
+            .expect("there is memory")
     }
 
-    /// A Chan of the counting device for the file `path`.
+    /// An open Chan of the counting device for the file `path`.
     fn counting_chan(path: u64) -> Arc<Chan> {
-        Chan::new(crate::dev::COUNTING, crate::chan::Qid { path, version: 0, ty: 0 }, b"counted", 0)
+        let qid = crate::chan::Qid { path, version: 0, ty: 0 };
+        Chan::new_open(crate::dev::COUNTING, qid, b"counted", 0).expect("there is memory")
     }
 
     /// An open takes the lowest free slot, a close frees its slot for the
@@ -193,8 +228,8 @@ mod tests {
         let a = chan(1);
         let b = chan(2);
         let c = chan(3);
-        assert_eq!(group.alloc(&a), Ok(0));
-        assert_eq!(group.alloc(&b), Ok(1));
+        assert_eq!(group.alloc(&a, false), Ok(0));
+        assert_eq!(group.alloc(&b, false), Ok(1));
         assert!(Arc::ptr_eq(&group.get(0).expect("slot 0"), &a));
         assert!(Arc::ptr_eq(&group.get(1).expect("slot 1"), &b));
         assert!(group.get(2).is_err());
@@ -202,13 +237,13 @@ mod tests {
 
         assert_eq!(group.close(0), Ok(()));
         assert!(group.close(0).is_err());
-        assert_eq!(group.alloc(&c), Ok(0));
+        assert_eq!(group.alloc(&c, false), Ok(0));
 
         let full = FdGroup::new();
         for path in 0..NFD as u64 {
-            assert_eq!(full.alloc(&chan(path)), Ok(path as usize));
+            assert_eq!(full.alloc(&chan(path), false), Ok(path as usize));
         }
-        assert!(full.alloc(&chan(99)).is_err());
+        assert!(full.alloc(&chan(99), false).is_err());
     }
 
     /// A copy holds the same Chans in the same slots, so the two groups
@@ -217,7 +252,7 @@ mod tests {
     #[test]
     fn copy_shares_the_chans_not_the_table() {
         let group = FdGroup::with_std(chan(1), chan(2), chan(3));
-        let copy = FdGroup::copy(&group);
+        let copy = FdGroup::copy(&group).expect("there is memory");
 
         for fd in 0..3u64 {
             assert!(Arc::ptr_eq(
@@ -231,7 +266,7 @@ mod tests {
         assert!(group.get(1).is_ok());
         assert!(copy.get(1).is_err());
 
-        assert_eq!(group.alloc(&chan(4)), Ok(3));
+        assert_eq!(group.alloc(&chan(4), false), Ok(3));
         assert!(copy.get(1).is_err());
     }
 
@@ -246,8 +281,8 @@ mod tests {
         let _lock = crate::proc::lock_for_test();
         let group = FdGroup::new();
         let cons = chan(1);
-        assert_eq!(group.alloc(&cons), Ok(0));
-        assert_eq!(group.alloc(&chan(2)), Ok(1));
+        assert_eq!(group.alloc(&cons, false), Ok(0));
+        assert_eq!(group.alloc(&chan(2), false), Ok(1));
 
         assert_eq!(group.dup(0, u64::MAX), Ok(2));
         assert!(Arc::ptr_eq(&group.get(2).expect("the new slot"), &cons));
@@ -255,7 +290,7 @@ mod tests {
 
         let before = crate::chan::tests::closes();
         let counted = counting_chan(7);
-        assert_eq!(group.alloc(&counted), Ok(3));
+        assert_eq!(group.alloc(&counted, false), Ok(3));
         drop(counted);
         assert_eq!(group.dup(0, 3), Ok(3));
         assert!(Arc::ptr_eq(&group.get(3).expect("the duped slot"), &cons));
@@ -263,6 +298,48 @@ mod tests {
 
         assert!(group.dup(9, u64::MAX).is_err());
         assert!(group.dup(0, NFD as u64).is_err());
+    }
+
+    /// An open keeps its mode in the Chan, and a failed one keeps nothing.
+    #[test]
+    fn an_open_keeps_its_mode() {
+        use crate::syscall::{OEXEC, OREAD, OWRITE};
+
+        for mode in [OREAD, OWRITE] {
+            let null = crate::dev::open(chan(crate::cons::NULL_PATH), mode);
+            assert_eq!(null.expect("the file opens").mode(), Some(mode));
+        }
+        let refused = chan(crate::cons::NULL_PATH);
+        assert!(crate::dev::open(refused.clone(), OEXEC).is_err());
+        assert_eq!(refused.mode(), None);
+    }
+
+    /// An exec closes the descriptors marked for it and no others, though they
+    /// name the same Chan, which closes once with its last.  A dup is not
+    /// marked, and takes the mark off a slot it goes into, and a copy of the
+    /// group has the marks.
+    #[test]
+    fn close_on_exec_is_the_descriptors_own() {
+        let _lock = crate::proc::lock_for_test();
+        let before = crate::chan::tests::closes();
+        let open = |group: &FdGroup| (0..6).map(|fd| group.get(fd).is_ok()).collect::<Vec<_>>();
+        let group = FdGroup::new();
+        let (shared, other) = (counting_chan(1), counting_chan(2));
+        for (chan, marked) in [(&shared, true), (&shared, false), (&other, true), (&other, true)] {
+            group.alloc(chan, marked).expect("a free slot");
+        }
+        drop((shared, other));
+        assert_eq!(group.dup(0, u64::MAX), Ok(4));
+        assert_eq!(group.dup(1, 3), Ok(3));
+
+        let copy = FdGroup::copy(&group).expect("there is memory");
+        for group in [&group, &copy] {
+            group.close_on_exec();
+            assert_eq!(open(group), [false, true, false, true, true, false]);
+        }
+        assert_eq!(crate::chan::tests::closes(), before + 1);
+        drop((group, copy));
+        assert_eq!(crate::chan::tests::closes(), before + 2);
     }
 
     /// The group's own drop closes the files it holds: the last group

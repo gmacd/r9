@@ -220,6 +220,51 @@ pub fn open(path: &str, mode: u64) -> Option<u64> {
     if result == u64::MAX { None } else { Some(result) }
 }
 
+/// Open the file the path names with `mode`, truncated when it exists and
+/// otherwise made with the permissions `perm`, where [`DMDIR`](crate::DMDIR)
+/// asks for a directory, returning its new descriptor, or `None` when the
+/// kernel refuses: the string [`errstr`] carries says why.
+pub fn create(path: &str, mode: u64, perm: u32) -> Option<u64> {
+    // SAFETY: the call is the kernel's convention: the `create` number in x8,
+    // the path's address in x0 and its length in x1, the mode in x2, the
+    // permissions in x3, and an `svc #0`; the descriptor comes back in x0, the
+    // same register the path's address went in, so it is read as the call's
+    // output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") CREATE => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            in("x2") mode,
+            in("x3") perm as u64,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result) }
+}
+
+/// Remove the file the path names, returning whether the kernel accepted: the
+/// string [`errstr`] carries says why it did not.
+pub fn remove(path: &str) -> bool {
+    // SAFETY: the call is the kernel's convention: the `remove` number in x8,
+    // the path's address in x0 and its length in x1, and an `svc #0`; the
+    // result comes back in x0, the same register the path's address went in,
+    // so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") REMOVE => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
 /// Close the descriptor `fd`, returning whether the kernel accepted: a
 /// descriptor that names no open file is refused, and the string
 /// [`errstr`] carries says why.
@@ -298,9 +343,25 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Option<usize> {
 }
 
 /// Write `buf` to the file the descriptor `fd` names, at the file's own
-/// offset, which the write advances: [`pwrite`] at -1.
+/// offset, which the write advances: [`pwrite`] at -1.  This is one call,
+/// and the kernel may take less than the whole buffer; [`write_all`] writes
+/// the rest.
 pub fn write(fd: u64, buf: &[u8]) -> Option<usize> {
     pwrite(fd, buf, -1)
+}
+
+/// Write the whole of `buf` to the file the descriptor `fd` names, in as
+/// many [`write`]s as it takes, returning whether all of it was written: a
+/// write that fails, or takes nothing, ends it.
+pub fn write_all(fd: u64, buf: &[u8]) -> bool {
+    let mut written = 0;
+    while written < buf.len() {
+        match write(fd, &buf[written..]) {
+            Some(n) if n > 0 => written += n,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Move the offset of the file the descriptor `fd` names by `offset`,
@@ -507,6 +568,88 @@ pub fn exec(path: &str, args: &[&str]) {
             options(nostack)
         );
     }
+}
+
+/// Make a pipe and place its two ends in the process's descriptor group,
+/// returning the two descriptors — what one end writes the other reads,
+/// both ways — or `None` when the kernel refuses: the string [`errstr`]
+/// carries says why, such as a full table of pipes or a group without two
+/// free descriptors.
+pub fn pipe() -> Option<(u64, u64)> {
+    let mut fds = [0u32; 2];
+    // SAFETY: the call is the kernel's convention: the `pipe` number in
+    // x8, the buffer's address in x0, and an `svc #0`.  The kernel writes
+    // the two descriptors into the buffer as 32-bit integers, and the
+    // result comes back in x0, the same register the buffer's address went
+    // in, so it is read as the call's output.  The buffer is the caller's
+    // own, on its stack, and lives for the duration of the call, which is
+    // what the kernel writes the descriptors through.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") PIPE => _,
+            inlateout("x0") fds.as_mut_ptr() as u64 => result,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some((fds[0] as u64, fds[1] as u64)) }
+}
+
+/// Bind the file `new` names onto the file `old` names under `flag`,
+/// returning whether the kernel accepted: [`MREPL`] makes `new` the whole
+/// of what `old` names, [`MBEFORE`] and [`MAFTER`] put it before or after
+/// what is there, and [`MCREATE`] is stored with the member and has no
+/// effect yet.  A file binds only onto a file and a directory only onto
+/// a directory, and the string [`errstr`] carries says why a bind is
+/// refused.
+pub fn bind(new: &str, old: &str, flag: u64) -> bool {
+    // SAFETY: the call is the kernel's convention: the `bind` number in
+    // x8, the new path's address in x0 and its length in x1, the old
+    // path's address in x2 and its length in x3, the flag in x4, and an
+    // `svc #0`; the result comes back in x0, the same register the new
+    // path's address went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") BIND => _,
+            inlateout("x0") new.as_ptr() as u64 => result,
+            in("x1") new.len(),
+            in("x2") old.as_ptr(),
+            in("x3") old.len(),
+            in("x4") flag,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
+/// Remove from what is mounted on `old` the one member `new` names, or all of
+/// it when `new` is `None`, returning whether the kernel accepted: the string
+/// [`errstr`] carries says why an unmount is refused.  An empty `new` is a bad
+/// path, and one that is a union names its first member.
+pub fn unmount(new: Option<&str>, old: &str) -> bool {
+    let (new, newlen) = new.map_or((core::ptr::null(), 0), |new| (new.as_ptr(), new.len()));
+    // SAFETY: the call is the kernel's convention: the `unmount` number in
+    // x8, the new path's address in x0 and its length in x1, the old path's
+    // address in x2 and its length in x3, and an `svc #0`; a null new path
+    // is none, which the kernel does not read.  The result comes
+    // back in x0, the same register the new path's address went in, so it is
+    // read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") UNMOUNT => _,
+            inlateout("x0") new as u64 => result,
+            in("x1") newlen,
+            in("x2") old.as_ptr(),
+            in("x3") old.len(),
+            options(nostack)
+        );
+    }
+    result != u64::MAX
 }
 
 /// Visit the stat records of the directory the descriptor `fd` names,

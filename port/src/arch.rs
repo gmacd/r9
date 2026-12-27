@@ -111,6 +111,37 @@ std::thread_local! {
     static TEST_MASKED: Cell<bool> = const { Cell::new(false) };
     static TEST_CPU_ID: Cell<usize> = const { Cell::new(0) };
     static TEST_LOADED_ASPACE: Cell<Option<AddrSpace>> = const { Cell::new(None) };
+    static TEST_PREEMPT: Cell<Option<TestPreempt>> = const { Cell::new(None) };
+    static TEST_PREEMPTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What another process does when it cuts into the code under test, and how
+/// many times interrupts come back on before it does.
+#[cfg(test)]
+struct TestPreempt {
+    after: usize,
+    other: std::boxed::Box<dyn FnOnce()>,
+}
+
+/// Run `op`, and in the middle of it run `other`, as another process that
+/// the tick let in would: the tick can come wherever interrupts come back
+/// on, and `other` runs when they have done so `after` times before.  It
+/// runs at the latest when `op` switches to the scheduler or returns.
+/// Returns what `op` returned and whether `other` ran where interrupts came
+/// back on.
+#[cfg(test)]
+pub fn preempt_after<R>(
+    after: usize,
+    other: impl FnOnce() + 'static,
+    op: impl FnOnce() -> R,
+) -> (R, bool) {
+    TEST_PREEMPT.set(Some(TestPreempt { after, other: std::boxed::Box::new(other) }));
+    TEST_PREEMPTED.set(false);
+    let result = op();
+    if let Some(preempt) = TEST_PREEMPT.take() {
+        (preempt.other)();
+    }
+    (result, TEST_PREEMPTED.get())
 }
 
 #[cfg(test)]
@@ -121,6 +152,19 @@ unsafe fn arch_splhi() -> bool {
 #[cfg(test)]
 unsafe fn arch_splx(enabled: bool) {
     TEST_MASKED.with(|masked| masked.set(!enabled));
+    if !enabled {
+        return;
+    }
+    match TEST_PREEMPT.take() {
+        Some(preempt) if preempt.after > 0 => {
+            TEST_PREEMPT.set(Some(TestPreempt { after: preempt.after - 1, ..preempt }));
+        }
+        Some(preempt) => {
+            (preempt.other)();
+            TEST_PREEMPTED.set(true);
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]
@@ -159,7 +203,11 @@ unsafe fn arch_monotonic_ns() -> u64 {
 unsafe fn arch_context_new(_ctx: *mut ArchContext, _stack: usize, _entry: extern "C" fn() -> !) {}
 
 #[cfg(test)]
-unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {}
+unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {
+    if let Some(preempt) = TEST_PREEMPT.take() {
+        (preempt.other)();
+    }
+}
 
 #[cfg(test)]
 static TEST_KSTACK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "bind"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "cat"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [
@@ -26,3 +40,10 @@ dependencies = [
 [[package]]
 name = "ninep"
 version = "0.1.0"
+
+[[package]]
+name = "unmount"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]

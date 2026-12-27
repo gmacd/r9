@@ -49,13 +49,10 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
         return failed("too many arguments");
     }
     let argc = argc as usize;
-    let chan = match walk_path(path, len) {
+    let chan = match walk_path(path, len).and_then(|chan| crate::dev::open(chan, OEXEC)) {
         Ok(chan) => chan,
         Err(err) => return failed(err),
     };
-    if let Err(err) = crate::dev::open(&chan, OEXEC) {
-        return failed(err);
-    }
     let loaded = match EXEC_BUF.with(|buf| load_exec(buf, &chan, argv, argc)) {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
@@ -68,7 +65,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
         crate::proc::discard_aspace(aspace);
         return failed(crate::dev::ERR_BADFD);
     };
-    fdg.close_flagged(OCEXEC);
+    fdg.close_on_exec();
     drop(fdg);
     let old = crate::proc::replace_image(loaded, name);
     drop(chan);

@@ -1,6 +1,7 @@
 #![allow(clippy::upper_case_acronyms)]
 #![allow(clippy::too_long_first_doc_paragraph)]
 #![cfg_attr(not(any(test)), no_std)]
+#![feature(allocator_ext)]
 #![feature(step_trait)]
 #![feature(sync_unsafe_cell)]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -16,7 +17,11 @@ pub mod cons;
 pub mod dat;
 pub mod dev;
 pub mod devcons;
+pub mod devdup;
+pub mod devenv;
+pub mod devpipe;
 pub mod devroot;
+pub mod devsrv;
 pub mod elf;
 pub mod fd;
 pub mod fdt;
@@ -24,6 +29,7 @@ pub mod mach;
 pub mod maths;
 pub mod mcslock;
 pub mod mem;
+pub mod namespace;
 pub mod once;
 pub mod pagealloc;
 pub mod path;
@@ -33,6 +39,8 @@ pub mod qlock;
 pub mod segment;
 pub mod sleep;
 pub mod syscall;
+#[cfg(test)]
+mod testalloc;
 pub mod umem;
 
 pub type Result<T> = core::result::Result<T, &'static str>;

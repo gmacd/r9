@@ -12,6 +12,8 @@
 //! record with [`stat`](Dev::stat), and a read of a directory's Chan
 //! returns whole records.
 
+use alloc::sync::Arc;
+
 use crate::chan::{Chan, Qid};
 
 /// The most bytes a path holds: the limit the open path enforces.
@@ -20,14 +22,26 @@ pub const PATH_MAX: usize = 256;
 /// The error string for a path that is not absolute or holds a `..`.
 pub const ERR_BADPATH: &str = "bad path";
 
+/// The error string for a path with a control character in it.
+pub const ERR_BADCHAR: &str = "bad character in file name";
+
+/// The error string for an attach spec the device does not know.
+pub const ERR_BADSPEC: &str = "bad attach specifier";
+
 /// The error string for a name the directory does not hold.
 pub const ERR_NOENT: &str = "file does not exist";
+
+/// The error string for making a file under a name that is taken.
+pub const ERR_EXISTS: &str = "file already exists";
 
 /// The error string for a walk into something that is not a directory.
 pub const ERR_NOTDIR: &str = "not a directory";
 
 /// The error string for a descriptor that names no open file.
 pub const ERR_BADFD: &str = "bad file descriptor";
+
+/// The error string for a read or write the open mode does not allow.
+pub const ERR_BADUSE: &str = "file not open for that";
 
 /// The error string for an argument a call does not accept.
 pub const ERR_BADARG: &str = "bad argument";
@@ -41,14 +55,53 @@ pub const ERR_NOMEM: &str = "out of memory";
 /// The error string for an operation the device does not serve.
 pub const ERR_UNSUPPORTED: &str = "unsupported";
 
+/// The error string for a name longer than [`NAME_MAX`].
+pub const ERR_LONGNAME: &str = "name too long";
+
+/// The most bytes the name of a file a device makes holds.
+pub const NAME_MAX: usize = 27;
+
+/// The name of a file a device makes: text of one to [`NAME_MAX`] bytes.
+#[derive(Clone, Copy)]
+pub struct Name {
+    bytes: [u8; NAME_MAX],
+    len: u8,
+}
+
+impl Name {
+    /// The name `name`, or an error when it is empty, too long or not text.
+    pub fn new(name: &[u8]) -> crate::Result<Name> {
+        if name.is_empty() || core::str::from_utf8(name).is_err() {
+            return Err(ERR_BADPATH);
+        }
+        let mut bytes = [0u8; NAME_MAX];
+        bytes.get_mut(..name.len()).ok_or(ERR_LONGNAME)?.copy_from_slice(name);
+        Ok(Name { bytes, len: name.len() as u8 })
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// The owner's name a device gives its files, until there are users.
 pub const OWNER: &str = "r9";
 
 /// A device: the files it serves in its own tree.  Every operation
 /// defaults to failing, so a device implements only what it serves.
 pub trait Dev: Sync {
-    /// Attach the device at `path`: not served yet.
-    fn attach(&self, _path: &[u8]) -> crate::Result<()> {
+    /// The qid of the device's root, where the walk of a `#` name starts.
+    /// `spec` is what the name holds between the device letter and its
+    /// first `/`, and its meaning is the device's own.  The default refuses,
+    /// for a device with no root to walk.
+    fn attach(&self, _spec: &[u8]) -> crate::Result<Qid> {
         Err(ERR_UNSUPPORTED)
     }
 
@@ -67,20 +120,37 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Open `chan` with `mode`.
-    fn open(&self, _chan: &Chan, _mode: u64) -> crate::Result<()> {
+    /// Open the file `chan` names with `mode` and return the Chan to use.
+    /// That is `chan`, or, for a file that stands for another one, a Chan
+    /// that is open already and keeps the mode it has: the device must check
+    /// the access `mode` asks for against that one, and fail when it is more.
+    /// For a directory it is always `chan`, which may hold a union.  The
+    /// device serves [`OTRUNC`](crate::syscall::OTRUNC) here and
+    /// [`ORCLOSE`](crate::syscall::ORCLOSE) in its [`close`](Dev::close), or
+    /// refuses them.
+    fn open(&self, _chan: Arc<Chan>, _mode: u64) -> crate::Result<Arc<Chan>> {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Create `chan` with `mode`: not served yet.
-    fn create(&self, _chan: &Chan, _mode: u64) -> crate::Result<Qid> {
+    /// Make the file `name` in the directory `dir` with the permissions
+    /// `perm`, where [`DMDIR`](ninep::DMDIR) asks for a directory, and return
+    /// a Chan for it, made with [`Chan::child`] and open with `mode`.  Fails
+    /// with [`ERR_EXISTS`] when the directory holds the name.
+    fn create(
+        &self,
+        _dir: &Chan,
+        _name: &[u8],
+        _mode: u64,
+        _perm: u32,
+    ) -> crate::Result<Arc<Chan>> {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Close `chan`.  The default does nothing and succeeds: a device
-    /// with no close action serves every Chan it opens, and no device
-    /// fails a close, so the last reference to a Chan can run its
-    /// device's close as it drops.
+    /// Close `chan`, which was opened or created: a Chan that was only walked
+    /// to is dropped without this.  The default does nothing and succeeds: a
+    /// device with no close action serves every Chan it opens, and no device
+    /// fails a close, so the last reference to a Chan can run its device's
+    /// close as it drops.
     fn close(&self, _chan: &Chan) -> crate::Result<()> {
         Ok(())
     }
@@ -92,7 +162,9 @@ pub trait Dev: Sync {
     /// read at and never reads the Chan's own.  A read of a directory's
     /// Chan returns whole stat records, as many as fit, the offset
     /// counting the bytes of records returned so far; a buffer too
-    /// small for the next record is an error when nothing fits.
+    /// small for the next record is an error when nothing fits.  The
+    /// records are always whole, but a directory that changes between two
+    /// reads, or during one, may have an entry missed or given twice.
     fn read(&self, _chan: &Chan, _offset: u64, _buf: &mut [u8]) -> crate::Result<usize> {
         Err(ERR_UNSUPPORTED)
     }
@@ -104,7 +176,7 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Remove `chan`: not served yet.
+    /// Remove the file `chan` names, which need not be open.
     fn remove(&self, _chan: &Chan) -> crate::Result<()> {
         Err(ERR_UNSUPPORTED)
     }
@@ -124,13 +196,19 @@ pub struct Device {
     pub dev: &'static dyn Dev,
 }
 
-/// The device table, by the letter the device goes by: `r` is the root
-/// and `c` is the console.  A Chan names its device by its index here.
+/// The device table, by the letter the device goes by: `r` is the root,
+/// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
+/// open descriptors and `s` is the posted files.  A Chan names its device by
+/// its index here.
 /// The test build holds one more device, `t`, whose close the test of
 /// the Chan's drop counts.
 pub static DEVICES: &[Device] = &[
     Device { letter: b'r', dev: &crate::devroot::Devroot },
     Device { letter: b'c', dev: &crate::cons::Console },
+    Device { letter: b'|', dev: &crate::devpipe::Pipes },
+    Device { letter: b'e', dev: &crate::devenv::Env },
+    Device { letter: b'd', dev: &crate::devdup::Dup },
+    Device { letter: b's', dev: &crate::devsrv::Srv },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -141,9 +219,21 @@ pub const ROOT: usize = 0;
 /// The index of the console device in [`DEVICES`].
 pub const CONSOLE: usize = 1;
 
+/// The index of the pipe device in [`DEVICES`].
+pub const PIPE: usize = 2;
+
+/// The index of the environment device in [`DEVICES`].
+pub const ENV: usize = 3;
+
+/// The index of the descriptor device in [`DEVICES`].
+pub const DUP: usize = 4;
+
+/// The index of the posted files' device in [`DEVICES`].
+pub const SRV: usize = 5;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 2;
+pub const COUNTING: usize = 6;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.
@@ -151,14 +241,50 @@ pub fn walk(dev: usize, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
     DEVICES[dev].dev.walk(dir, elem)
 }
 
+/// The qid of the root of the device `dev`, attached with `spec`.
+pub fn attach(dev: usize, spec: &[u8]) -> crate::Result<Qid> {
+    DEVICES[dev].dev.attach(spec)
+}
+
 /// Write the 9P2000 stat record of `chan` into `buf`, asking its device.
 pub fn stat(chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.stat(chan, buf)
 }
 
-/// Open the file `chan` names with `mode`, asking its device.
-pub fn open(chan: &Chan, mode: u64) -> crate::Result<()> {
-    DEVICES[chan.dev()].dev.open(chan, mode)
+/// Write the 9P2000 stat record of `chan` into `buf` with `name` in place of
+/// the name its device gives it: the file at a mount point is known by the
+/// path that reached it.
+pub fn stat_as(chan: &Chan, name: &[u8], buf: &mut [u8]) -> crate::Result<usize> {
+    let name = core::str::from_utf8(name).map_err(|_| ERR_BADPATH)?;
+    let mut record = [0u8; RECORD_MAX];
+    let n = stat(chan, &mut record)?;
+    ninep::Stat { name, ..ninep::Stat::decode(&record[..n])? }.encode(buf)
+}
+
+/// Open the file `chan` names with `mode`, asking its device, and return the
+/// Chan to use from now on, which keeps the mode.  The members of a union
+/// directory are opened with it.  [`OCEXEC`](crate::syscall::OCEXEC) is about
+/// the descriptor and not the file, so it is no part of `mode`.
+pub fn open(chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
+    let opened = DEVICES[chan.dev()].dev.open(chan, mode)?;
+    if opened.set_open(mode) {
+        opened.open_members()?;
+    }
+    Ok(opened)
+}
+
+/// Make the file `name` in the directory `dir` with `perm`, asking the
+/// directory's device, and return the Chan of it, open with `mode`, as
+/// [`open`] does.
+pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+    let made = DEVICES[dir.dev()].dev.create(dir, name, mode, perm)?;
+    made.set_open(mode);
+    Ok(made)
+}
+
+/// Remove the file `chan` names, asking its device.
+pub fn remove(chan: &Chan) -> crate::Result<()> {
+    DEVICES[chan.dev()].dev.remove(chan)
 }
 
 /// Close the file `chan` names, asking its device.
@@ -167,13 +293,16 @@ pub fn close(chan: &Chan) -> crate::Result<()> {
 }
 
 /// Read up to `buf.len()` bytes from the file `chan` names at `offset`
-/// into `buf`, asking its device.
+/// into `buf`, asking its device.  Fails unless the Chan is open to read.
 pub fn read(chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    chan.check_readable()?;
     DEVICES[chan.dev()].dev.read(chan, offset, buf)
 }
 
-/// Write `buf` to the file `chan` names at `offset`, asking its device.
+/// Write `buf` to the file `chan` names at `offset`, asking its device.  Fails
+/// unless the Chan is open to write.
 pub fn write(chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
+    chan.check_writable()?;
     DEVICES[chan.dev()].dev.write(chan, offset, buf)
 }
 
@@ -223,7 +352,7 @@ pub fn read_records(
     buf: &mut [u8],
     children: &[(Qid, &str)],
 ) -> crate::Result<usize> {
-    write_records(dev, offset, buf, children.iter().map(|&(qid, name)| (qid, name, 0)))
+    read_records_with_len(dev, offset, buf, children.iter().map(|&(qid, name)| (qid, name, 0)))
 }
 
 /// [`read_records`] over children that carry their length: each child
@@ -233,27 +362,13 @@ pub fn read_records_with_len(
     dev: usize,
     offset: u64,
     buf: &mut [u8],
-    children: &[(Qid, &str, u64)],
+    children: impl Iterator<Item = (Qid, impl AsRef<str>, u64)>,
 ) -> crate::Result<usize> {
-    write_records(dev, offset, buf, children.iter().copied())
-}
-
-/// The loop both of the record readers run: whole records into `buf`
-/// while they fit, the offset counting the bytes before it.
-fn write_records<'a, I>(
-    dev: usize,
-    offset: u64,
-    buf: &mut [u8],
-    children: I,
-) -> crate::Result<usize>
-where
-    I: IntoIterator<Item = (Qid, &'a str, u64)>,
-{
     let mut written = 0;
     let mut before = 0u64;
     for (qid, name, length) in children {
         let mut scratch = [0u8; RECORD_MAX];
-        let n = record_with_len(dev, qid, name, length).encode(&mut scratch)?;
+        let n = record_with_len(dev, qid, name.as_ref(), length).encode(&mut scratch)?;
         if before + n as u64 <= offset {
             before += n as u64;
             continue;
@@ -272,12 +387,9 @@ where
 }
 
 /// The open a directory's device serves: reading, which lists the
-/// directory's stat records, and nothing that writes — a directory holds
-/// records, not bytes, so a mode that writes fails.
+/// directory's stat records, and nothing else — a directory holds records,
+/// not bytes, so a mode that writes or truncates fails, and no device removes
+/// one on close.
 pub fn open_directory(mode: u64) -> crate::Result<()> {
-    if mode & (crate::syscall::OWRITE | crate::syscall::ORDWR) != 0 {
-        Err(ERR_BADARG)
-    } else {
-        Ok(())
-    }
+    if mode == crate::syscall::OREAD { Ok(()) } else { Err(ERR_BADARG) }
 }

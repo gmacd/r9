@@ -38,22 +38,22 @@ pub const OPEN: u64 = 6;
 /// open file.
 pub const CLOSE: u64 = 7;
 
-/// The number of the `pread` call: it reads at most the number of bytes
-/// in its second argument from the file the descriptor in its first
-/// argument names into the buffer at its third argument, at the offset
-/// in its fourth argument — -1 meaning the Chan's own offset, which the
-/// call advances, and any other offset leaving it alone — and returns
-/// the number of bytes read, or -1.  A request longer than the kernel's
-/// buffer is a short read of at most that many bytes.
+/// The number of the `pread` call: it reads from the file the descriptor in
+/// its first argument names into the buffer at its second argument, at most
+/// the number of bytes in its third argument, at the offset in its fourth
+/// argument — -1 meaning the Chan's own offset, which the call advances, and
+/// any other offset leaving it alone — and returns the number of bytes read,
+/// or -1.  A request longer than the kernel's buffer is a short read of at
+/// most that many bytes.
 pub const PREAD: u64 = 8;
 
-/// The number of the `pwrite` call: it writes at most the number of
-/// bytes in its second argument from the buffer at its third argument to
-/// the file the descriptor in its first argument names, at the offset in
-/// its fourth argument — -1 meaning the Chan's own offset, which the
-/// call advances, and any other offset leaving it alone — and returns
-/// the number of bytes written, or -1.  A request longer than the
-/// kernel's buffer is a short write of at most that many bytes.
+/// The number of the `pwrite` call: it writes to the file the descriptor in
+/// its first argument names from the buffer at its second argument, at most
+/// the number of bytes in its third argument, at the offset in its fourth
+/// argument — -1 meaning the Chan's own offset, which the call advances, and
+/// any other offset leaving it alone — and returns the number of bytes
+/// written, or -1.  A request longer than the kernel's buffer is a short
+/// write of at most that many bytes.
 pub const PWRITE: u64 = 9;
 
 /// The number of the `seek` call: it moves the offset of the file the
@@ -110,6 +110,73 @@ pub const DUP: u64 = 16;
 /// running.
 pub const EXEC: u64 = 17;
 
+/// The number of the `pipe` call: it makes a pipe — two connected files,
+/// each a byte stream — and writes the descriptor of the read end and the
+/// descriptor of the write end as two 32-bit integers into the buffer at
+/// its first argument, returning 0 or -1.  What is written to one end is
+/// read from the other, both ways.
+pub const PIPE: u64 = 18;
+
+/// The number of the `bind` call: it makes what the path its first two
+/// arguments name — `new`, a pointer and a byte length — the whole of, or a
+/// member of, what the path its third and fourth arguments name — `old`,
+/// the mount point it names — under the flag in its fifth argument, and
+/// returns 0 or -1.  [`MREPL`] makes `new` the whole of `old`,
+/// [`MBEFORE`] and [`MAFTER`] put it before or after what is there, and
+/// [`MCREATE`] lets files be created in `new` through `old`; any other
+/// flag bit fails the call, and so do [`MBEFORE`] and [`MAFTER`] together.  A file binds only onto a file and a directory
+/// only onto a directory, and [`MBEFORE`] and [`MAFTER`] need directories.
+/// When `new` is a union, all of its members are bound, in order.
+/// The number is Plan 9's.
+pub const BIND: u64 = 19;
+
+/// The `bind` flag that makes `new` the whole of what `old` names: the
+/// place mounted on holds `new` and nothing else.  It is the value zero,
+/// so a bind without flags is a replace.  The number is Plan 9's.
+pub const MREPL: u64 = 0;
+
+/// The `bind` flag that puts `new` before what is mounted on the place
+/// `old` names, the old contents staying visible after it.  The first
+/// before a place with nothing mounted makes a union of the place itself
+/// and `new`.  The number is Plan 9's.
+pub const MBEFORE: u64 = 1;
+
+/// The `bind` flag that puts `new` after what is mounted on the place
+/// `old` names, the old contents staying visible after it.  The first
+/// after a place with nothing mounted makes a union of the place itself
+/// and `new`.  The number is Plan 9's.
+pub const MAFTER: u64 = 2;
+
+/// The `bind` flag that lets files be created in the member it comes with: a
+/// [`CREATE`] in a mounted directory makes the file in the first member bound
+/// with it, and fails when there is none.  The number is Plan 9's.
+pub const MCREATE: u64 = 4;
+
+/// The number of the `unmount` call: its arguments are two paths, `new` and
+/// `old`, each a pointer and a byte length.  With a null pointer for `new` it
+/// removes everything mounted on `old`; otherwise it removes one member of the
+/// union there, the first that is the file `new` names, and an empty `new` is
+/// a bad path.  A `new` that is itself a union names its first member, so
+/// undoing the bind of a union takes a call for each member.  A union left
+/// with nothing but `old` itself is removed whole.  It returns 0, or -1 when
+/// `old` has nothing mounted on it or `new` is not there.
+pub const UNMOUNT: u64 = 20;
+
+/// The number of the `create` call: it opens the file the path its first two
+/// arguments name, a pointer and a byte length, with the mode in its third
+/// argument, truncating the file when it exists and making it with the
+/// permissions in its fourth argument when it does not, where `DMDIR` asks for
+/// a directory.  It returns the file descriptor, or -1.
+pub const CREATE: u64 = 21;
+
+/// The number of the `remove` call: it removes the file the path its first two
+/// arguments name, a pointer and a byte length, and returns 0 or -1.  A file
+/// something is mounted on is refused.
+pub const REMOVE: u64 = 22;
+
+/// The most bytes the value of an environment variable holds.
+pub const ENV_VALUE_MAX: usize = 8 * 1024;
+
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.
 /// The number is Plan 9's.
@@ -125,6 +192,29 @@ pub const RFFDG: u64 = 1 << 2;
 /// rather than shared or a copy.  It wins over [`RFFDG`] when both are
 /// set.  The number is Plan 9's.
 pub const RFCFDG: u64 = 1 << 12;
+
+/// The `rfork` flag that copies the caller's name-space group into the
+/// child, so the child's binds are its own from the copy: the copy shares
+/// the Chans the groups hold, not the table they sit in.  Without it the
+/// child shares the caller's group, and a bind in either is seen by both.
+/// The number is Plan 9's.
+pub const RFNAMEG: u64 = 1 << 0;
+
+/// The `rfork` flag that gives the child a fresh boot name space, rather
+/// than shared or a copy, so the child does not see the parent's binds.
+/// [`RFNAMEG`] with it is an error, the call refused with `bad flags`.
+/// The number is Plan 9's.
+pub const RFCNAMEG: u64 = 1 << 10;
+
+/// The `rfork` flag that copies the caller's environment variables into a
+/// group of the child's own.  Without it the child shares the caller's group,
+/// and a change in either is seen by both.  The number is Plan 9's.
+pub const RFENVG: u64 = 1 << 1;
+
+/// The `rfork` flag that gives the child an empty environment, rather than
+/// shared or a copy.  [`RFENVG`] with it is an error, the call refused with
+/// `bad flags`.  The number is Plan 9's.
+pub const RFCENVG: u64 = 1 << 11;
 
 /// The `rfork` flag that makes the child parentless, so nobody collects
 /// it.  The number is Plan 9's.
@@ -145,12 +235,11 @@ pub const OEXEC: u64 = 3;
 /// The `open` mode that truncates the file to zero length.
 pub const OTRUNC: u64 = 16;
 
-/// The `open` mode that creates the file if it is missing, and truncates
-/// it if it is there.
+/// The `open` flag that closes the descriptor when the process calls `exec`.
 pub const OCEXEC: u64 = 32;
 
-/// The `open` mode that closes the file descriptor when the last
-/// descriptor for the file is closed.
+/// The `open` flag that removes the file when its last descriptor closes.  A
+/// device whose files cannot be removed refuses it.
 pub const ORCLOSE: u64 = 64;
 
 /// The `seek` position that measures from the start of the file.

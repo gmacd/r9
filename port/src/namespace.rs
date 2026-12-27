@@ -1,0 +1,1032 @@
+//! The name-space group: the mount table that turns a path into a Chan.
+//! A group is shared as an `Arc<Nspace>` the way the descriptor group is:
+//! a fork without `RFNAMEG` shares it, with `RFNAMEG` copies the table but
+//! shares the Chans in it, and with `RFCNAMEG` starts from [`boot`].  A
+//! mount point is a file or directory something is mounted on, and an
+//! ordered union of up to [`NUNION`] members, each a Chan with the flags it
+//! was bound with.
+//!
+//! The members are private to the table: [`lookup`] gives out a new Chan
+//! for the file it reaches, named with the path it walked, so two opens of
+//! a mount point share neither an offset nor a name.
+//!
+//! The table is under one [`IrqLock`] per group, held only to read or
+//! change it: a lookup copies a union's `Arc`s out under the lock and walks
+//! with the lock released, because a device walk may sleep.  No `Arc<Chan>`
+//! is dropped under the lock, because a close may sleep too: a displaced
+//! member is carried out of the hold and dropped after.
+
+use alloc::sync::Arc;
+
+use crate::chan::{Chan, Members, Place};
+use crate::dev::{self, ERR_BADARG, ERR_BADPATH, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, PATH_MAX};
+use crate::mcslock::IrqLock;
+use crate::syscall::{MAFTER, MBEFORE, MCREATE, MREPL, OTRUNC};
+
+/// The number of mount points a group holds.
+pub const NMOUNT: usize = 32;
+
+/// The most members one union holds.
+pub const NUNION: usize = 8;
+
+/// The error string for an unmount of what is not mounted.
+pub const ERR_NOTMOUNTED: &str = "not mounted";
+
+/// The error string for making a file where no member of the union mounted
+/// there was bound with [`MCREATE`].
+pub const ERR_NOCREATE: &str = "mounted directory forbids creation";
+
+/// The error string for removing a file something is mounted on.
+pub const ERR_MOUNTPOINT: &str = "is a mount point";
+
+/// One member of a union: the Chan bound and the flags of its bind.
+struct Member {
+    chan: Arc<Chan>,
+    flags: u64,
+}
+
+/// The members of a union in order, the empty slots last.
+type Union = [Option<Member>; NUNION];
+
+/// One mount point: the file mounted on, and the union mounted there.
+struct Mount {
+    place: Place,
+    members: Union,
+}
+
+impl Mount {
+    /// Whether this is the mount point of the file `chan` names.
+    fn is_on(&self, chan: &Chan) -> bool {
+        self.place.is(chan.place())
+    }
+
+    /// Whether nothing is mounted here but, at most, the place itself, once.
+    fn is_bare(&self) -> bool {
+        let mut members = self.members.iter().flatten();
+        members.next().is_none_or(|member| self.is_on(&member.chan)) && members.next().is_none()
+    }
+}
+
+/// A name-space group: the mount table behind one lock, shared by
+/// reference count as the descriptor group is.
+pub struct Nspace {
+    mounts: IrqLock<[Option<Mount>; NMOUNT]>,
+}
+
+impl Nspace {
+    /// A group with no mounts.
+    pub const fn new() -> Nspace {
+        Nspace { mounts: IrqLock::new("ns", [const { None }; NMOUNT]) }
+    }
+
+    /// A copy of the group: a table of its own holding the same Chans.  The
+    /// two groups' locks are held nested, and nothing drops under them,
+    /// since the new table starts empty.  Fails when there is no memory.
+    pub fn copy(&self) -> crate::Result<Arc<Nspace>> {
+        let copy = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
+        self.mounts.with(|src| {
+            copy.mounts.with(|dst| {
+                for (from, to) in src.iter().zip(dst.iter_mut()) {
+                    *to = from.as_ref().map(|mount| Mount {
+                        place: mount.place,
+                        members: mount.members.each_ref().map(|slot| {
+                            slot.as_ref().map(|member| Member {
+                                chan: Arc::clone(&member.chan),
+                                flags: member.flags,
+                            })
+                        }),
+                    });
+                }
+            })
+        });
+        Ok(copy)
+    }
+
+    /// Bind `new` onto the file `old` names.  [`MBEFORE`] and [`MAFTER`]
+    /// put it before or after what is mounted there, the first of either
+    /// making a union of `old` itself and `new`; without them, which is
+    /// [`MREPL`](crate::syscall::MREPL), `new` replaces the whole union.
+    /// [`MCREATE`] is kept with the member, and lets [`create`] make files
+    /// there.  Both must be files or both directories, and a union needs
+    /// directories.
+    /// When `new` is a union, its members all go in, in order, and
+    /// [`MCREATE`] stays with the first, as in Plan 9.
+    /// Fails, with the table as it was, on any other flag, on `MBEFORE`
+    /// with `MAFTER`, and when there is no free mount point or too few free
+    /// members.  What a replace displaces is dropped after the hold.
+    pub fn bind(&self, new: &Arc<Chan>, old: &Arc<Chan>, flags: u64) -> crate::Result<()> {
+        if new.qid().is_dir() != old.qid().is_dir() {
+            return Err("bind: file and directory mismatch");
+        }
+        let order = flags & (MBEFORE | MAFTER);
+        if flags & !(MBEFORE | MAFTER | MCREATE) != 0
+            || order == MBEFORE | MAFTER
+            || order != 0 && !old.qid().is_dir()
+        {
+            return Err(ERR_BADARG);
+        }
+        let mut bound = members_of(new, flags);
+        let added = bound.iter().flatten().count();
+        self.mounts.with(|table| {
+            let at = table
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|mount| mount.is_on(old)))
+                .or_else(|| table.iter().position(|slot| slot.is_none()))
+                .ok_or(ERR_NOMEM)?;
+            let held = table[at].as_ref().map_or(1, |mount| mount.members.iter().flatten().count());
+            if order != 0 && held + added > NUNION {
+                return Err(ERR_NOMEM);
+            }
+            let mount = table[at].get_or_insert_with(|| {
+                let mut members = [const { None }; NUNION];
+                if order != 0 {
+                    members[0] = Some(Member { chan: Arc::clone(old), flags: 0 });
+                }
+                Mount { place: old.place(), members }
+            });
+            if order == 0 {
+                core::mem::swap(&mut bound, &mut mount.members);
+                return Ok(());
+            }
+            let start = if order == MBEFORE {
+                mount.members.rotate_right(added);
+                0
+            } else {
+                held
+            };
+            mount.members[start..start + added].swap_with_slice(&mut bound[..added]);
+            Ok(())
+        })?;
+        drop(bound);
+        Ok(())
+    }
+
+    /// Remove what is mounted on the file `old` names: the whole union, or
+    /// with `new` the first member that is the file `new` names, and no more
+    /// than that one, even when `new` is a union that was bound whole.  A union
+    /// left with nothing but the place itself is removed too.  Fails, with
+    /// the table as it was, when nothing is mounted on `old` or `new` is not
+    /// there.  What is removed is dropped after the hold.
+    pub fn unmount(&self, new: Option<&Chan>, old: &Chan) -> crate::Result<()> {
+        let removed = self.mounts.with(|table| {
+            let slot = table
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|mount| mount.is_on(old)))
+                .ok_or(ERR_NOTMOUNTED)?;
+            let mut member = None;
+            if let (Some(new), Some(mount)) = (new, slot.as_mut()) {
+                let at = mount
+                    .members
+                    .iter()
+                    .flatten()
+                    .position(|member| member.chan.place().is(new.place()))
+                    .ok_or(ERR_NOTMOUNTED)?;
+                member = mount.members[at].take();
+                mount.members[at..].rotate_left(1);
+            }
+            let whole = slot.take_if(|mount| new.is_none() || mount.is_bare());
+            Ok((member, whole))
+        })?;
+        drop(removed);
+        Ok(())
+    }
+
+    /// The first member of the union mounted on the file `chan` names that was
+    /// bound with [`MCREATE`], [`ERR_NOCREATE`] when none was, or `Ok(None)`
+    /// when nothing is mounted there.
+    fn creator_on(&self, chan: &Chan) -> crate::Result<Option<Arc<Chan>>> {
+        self.mounts.with(|table| {
+            let Some(mount) = table.iter().flatten().find(|mount| mount.is_on(chan)) else {
+                return Ok(None);
+            };
+            let mut members = mount.members.iter().flatten();
+            let creator = members.find(|member| member.flags & MCREATE != 0).ok_or(ERR_NOCREATE)?;
+            Ok(Some(Arc::clone(&creator.chan)))
+        })
+    }
+
+    /// The Chans of the union mounted on the file `chan` names, in order, or
+    /// `None` when nothing is mounted there.
+    fn union_on(&self, chan: &Chan) -> Option<Members> {
+        self.mounts.with(|table| {
+            table.iter().flatten().find(|mount| mount.is_on(chan)).map(|mount| {
+                mount
+                    .members
+                    .each_ref()
+                    .map(|slot| slot.as_ref().map(|member| Arc::clone(&member.chan)))
+            })
+        })
+    }
+}
+
+/// The members a bind of `new` with `flags` adds: `new` itself, or each
+/// member of the union it is.
+fn members_of(new: &Arc<Chan>, flags: u64) -> Union {
+    let Some(members) = new.members() else {
+        let mut one = [const { None }; NUNION];
+        one[0] = Some(Member { chan: Arc::clone(new), flags });
+        return one;
+    };
+    let mut flags = flags;
+    members.each_ref().map(|slot| {
+        let member = Member { chan: Arc::clone(slot.as_ref()?), flags };
+        flags &= !MCREATE;
+        Some(member)
+    })
+}
+
+impl Default for Nspace {
+    fn default() -> Nspace {
+        Nspace::new()
+    }
+}
+
+/// The boot name space every user process starts with: `/` is the root
+/// device, `#c` is bound onto `/dev`, `#d` onto `/fd`, and `#e` onto `/env` and
+/// `#s` onto `/srv`, where files can be created.  Fails when there is no
+/// memory.
+pub fn boot() -> crate::Result<Arc<Nspace>> {
+    use crate::{cons, devdup, devenv, devroot, devsrv};
+
+    let ns = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
+    for (dev, root, name, place, path, flags) in [
+        (dev::CONSOLE, cons::root_qid(), b"#c", devroot::dev_qid(), &b"/dev"[..], MREPL),
+        (dev::ENV, devenv::root_qid(), b"#e", devroot::env_qid(), b"/env", MREPL | MCREATE),
+        (dev::DUP, devdup::root_qid(), b"#d", devroot::fd_qid(), b"/fd", MREPL),
+        (dev::SRV, devsrv::root_qid(), b"#s", devroot::srv_qid(), b"/srv", MREPL | MCREATE),
+    ] {
+        ns.bind(&Chan::new(dev, root, name)?, &Chan::new(dev::ROOT, place, path)?, flags)?;
+    }
+    Ok(ns)
+}
+
+/// A new Chan for the file `path` names in the name space `ns`, named with
+/// the path.  The path must be one [`clean`](crate::path::clean) gives.
+/// The walk starts at the root device, or, for a name that starts with `#`,
+/// a device letter and an attach spec, at the root of that device.  Each
+/// element is looked for in the union mounted on the directory reached so
+/// far, in order, or in the directory itself when nothing is mounted there;
+/// when no member holds it, the first member's error comes back.
+/// `cross_last` says whether a mount on the last file is crossed too, to
+/// the head of its union: the mount point of a bind asks for the file
+/// itself.  A Chan that crosses to a union holds its members, as
+/// [`Chan::of_union`] says.  A `#` name crosses no mount at all, and nothing
+/// is walked from a file that is not a directory.
+pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<Chan>> {
+    if path.is_empty() || path.len() > PATH_MAX {
+        return Err(ERR_BADPATH);
+    }
+    let mut end = elem_end(path, 0);
+    let (dev, qid, name, mounts) = match &path[..end] {
+        [] => (dev::ROOT, crate::devroot::root_qid(), &b"/"[..], Some(ns)),
+        name @ [b'#', letter, spec @ ..] => {
+            let dev =
+                dev::DEVICES.iter().position(|dev| dev.letter == *letter).ok_or(ERR_BADPATH)?;
+            (dev, dev::attach(dev, spec)?, name, None)
+        }
+        _ => return Err(ERR_BADPATH),
+    };
+    let mut chan = Chan::new(dev, qid, name)?;
+    while end + 1 < path.len() {
+        if !chan.qid().is_dir() {
+            return Err(ERR_NOTDIR);
+        }
+        let start = end + 1;
+        end = elem_end(path, start);
+        let Place { dev, qid } = step(mounts, &chan, &path[start..end])?;
+        chan = Chan::new(dev, qid, &path[..end])?;
+    }
+    if cross_last && let Some(union) = mounts.and_then(|ns| ns.union_on(&chan)) {
+        chan = Chan::of_union(union, chan.name())?;
+    }
+    Ok(chan)
+}
+
+/// Open the file `path` names in the name space `ns` with `mode`, truncated
+/// when it exists and otherwise made with the permissions `perm`, and return
+/// its open Chan.  The path is one [`lookup`] takes.  A new file is made in the
+/// directory that holds it, or, when something is mounted there, in the first
+/// member bound with [`MCREATE`].  When the device does not make it and the
+/// file is there after all, because another process made it since, that one is
+/// opened.  The other way round there is no second try: a file that another
+/// process removes after the walk found it fails the call.
+pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+    let missing = match lookup(ns, path, true) {
+        Ok(chan) => return dev::open(chan, mode | OTRUNC),
+        Err(err) => err,
+    };
+    let slash = path.iter().rposition(|&b| b == b'/').ok_or(missing)?;
+    let dir = lookup(ns, &path[..slash.max(1)], false)?;
+    if !dir.qid().is_dir() {
+        return Err(ERR_NOTDIR);
+    }
+    let member = if path.starts_with(b"/") { ns.creator_on(&dir)? } else { None };
+    let dir = match member {
+        Some(member) => member.again(dir.name())?,
+        None => dir,
+    };
+    dev::create(&dir, &path[slash + 1..], mode, perm).or_else(|err| {
+        let made_since = lookup(ns, path, true).map_err(|_| err)?;
+        dev::open(made_since, mode | OTRUNC)
+    })
+}
+
+/// Remove the file `path` names in the name space `ns`, looked up as
+/// [`lookup`] does but with no mount on the file itself crossed.  A file
+/// something is mounted on is refused with [`ERR_MOUNTPOINT`]: without its
+/// place the mount could never be undone.  A bind that comes after that check
+/// is not held off by it.
+pub fn remove(ns: &Nspace, path: &[u8]) -> crate::Result<()> {
+    let chan = lookup(ns, path, false)?;
+    if ns.union_on(&chan).is_some() {
+        return Err(ERR_MOUNTPOINT);
+    }
+    dev::remove(&chan)
+}
+
+/// Where the element of `path` that starts at `start` ends.
+fn elem_end(path: &[u8], start: usize) -> usize {
+    path[start..].iter().position(|&b| b == b'/').map_or(path.len(), |len| start + len)
+}
+
+/// The place of `elem` in the directory `dir`, crossing what
+/// `mounts` holds on it, as [`lookup`] says.
+fn step(mounts: Option<&Nspace>, dir: &Chan, elem: &[u8]) -> crate::Result<Place> {
+    let Some(union) = mounts.and_then(|ns| ns.union_on(dir)) else {
+        return Ok(Place { dev: dir.dev(), qid: dev::walk(dir.dev(), dir, elem)? });
+    };
+    let mut first_err = None;
+    for member in union.iter().flatten() {
+        match dev::walk(member.dev(), member, elem) {
+            Ok(qid) => return Ok(Place { dev: member.dev(), qid }),
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    Err(first_err.unwrap_or(ERR_NOENT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chan::tests::{closes, masked_closes, opens};
+    use crate::chan::{QTDIR, Qid};
+    use crate::syscall::{ORCLOSE, OREAD, OWRITE};
+
+    /// A directory Chan of the root device at the qid path `path`, the
+    /// qids the table tests fabricate: the bind never walks them, so the
+    /// device need only tell the places apart.
+    fn dir_at(path: u64) -> Arc<Chan> {
+        Chan::new(dev::ROOT, Qid { path, version: 0, ty: QTDIR }, b"dir").expect("there is memory")
+    }
+
+    /// A directory Chan of the counting device at the qid path `path`,
+    /// for the tests that bind onto a directory: the device refuses every
+    /// walk, so a member made of it is the one that refuses.  The Chan is
+    /// open, though a bind takes one that is not, because the device counts
+    /// the closes, so these tests take the process-table lock.
+    fn counted_dir(path: u64) -> Arc<Chan> {
+        Chan::new_open(dev::COUNTING, Qid { path, version: 0, ty: QTDIR }, b"counted", 0)
+            .expect("there is memory")
+    }
+
+    /// The qid paths of the members mounted on `chan`, in order.
+    fn member_paths(ns: &Nspace, chan: &Chan) -> alloc::vec::Vec<u64> {
+        ns.union_on(chan)
+            .expect("something is mounted")
+            .into_iter()
+            .flatten()
+            .map(|member| member.qid().path)
+            .collect()
+    }
+
+    /// A replace makes `new` the whole of the place, and [`MBEFORE`] and
+    /// [`MAFTER`] keep the members in the order the binds left them: the
+    /// first before sits at the head and each later before pushes the
+    /// rest along, while an after joins the tail.
+    #[test]
+    fn the_table_keeps_the_order_binds_leave() {
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        let a = dir_at(101);
+        let b = dir_at(102);
+        let c = dir_at(103);
+        let d = dir_at(104);
+
+        ns.bind(&a, &place, MREPL).expect("the place takes the bind");
+        assert_eq!(member_paths(&ns, &place), [101]);
+
+        ns.bind(&b, &place, MBEFORE).expect("the place takes the bind");
+        ns.bind(&c, &place, MBEFORE).expect("the place takes the bind");
+        assert_eq!(member_paths(&ns, &place), [103, 102, 101]);
+
+        ns.bind(&d, &place, MAFTER).expect("the place takes the bind");
+        assert_eq!(member_paths(&ns, &place), [103, 102, 101, 104]);
+    }
+
+    /// The first [`MBEFORE`] on a place with nothing mounted makes a
+    /// union of the place itself and `new`, `new` first, and the first
+    /// [`MAFTER`] puts the place first and `new` after it, so the old
+    /// contents stay visible either way.
+    #[test]
+    fn a_first_before_or_after_unions_the_place_with_new() {
+        let before = Nspace::new();
+        let place = dir_at(100);
+        before.bind(&dir_at(101), &place, MBEFORE).expect("the place takes the bind");
+        assert_eq!(member_paths(&before, &place), [101, 100]);
+
+        let after = Nspace::new();
+        let place = dir_at(100);
+        after.bind(&dir_at(101), &place, MAFTER).expect("the place takes the bind");
+        assert_eq!(member_paths(&after, &place), [100, 101]);
+    }
+
+    /// The table holds [`NMOUNT`] mounts and no more: a bind onto a place
+    /// already mounted joins it, and a bind onto a place with no mount
+    /// point left fails and leaves every mount as it was.
+    #[test]
+    fn the_table_fills_and_the_bind_fails() {
+        let ns = Nspace::new();
+        let places = 100..100 + NMOUNT as u64;
+        for path in places.clone() {
+            ns.bind(&dir_at(path + 100), &dir_at(path), MREPL).expect("the table takes the bind");
+        }
+        for flags in [MREPL, MBEFORE, MAFTER] {
+            assert_eq!(ns.bind(&dir_at(300), &dir_at(300), flags), Err(ERR_NOMEM));
+        }
+        assert!(ns.union_on(&dir_at(300)).is_none());
+        for path in places {
+            assert_eq!(member_paths(&ns, &dir_at(path)), [path + 100]);
+        }
+        ns.bind(&dir_at(301), &dir_at(100), MREPL).expect("the known place takes the bind");
+        assert_eq!(member_paths(&ns, &dir_at(100)), [301]);
+    }
+
+    /// A union holds [`NUNION`] members and no more: the bind that would
+    /// make it one more fails, whether the member comes before or after,
+    /// and leaves the union as it was.
+    #[test]
+    fn the_union_fills_and_the_bind_fails() {
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        ns.bind(&dir_at(101), &place, MREPL).expect("the place takes the bind");
+        for path in 102..101 + NUNION as u64 {
+            ns.bind(&dir_at(path), &place, MAFTER).expect("the union takes the member");
+        }
+        let full = member_paths(&ns, &place);
+        assert_eq!(full, (101..101 + NUNION as u64).collect::<alloc::vec::Vec<_>>());
+        assert_eq!(ns.bind(&dir_at(200), &place, MBEFORE), Err(ERR_NOMEM));
+        assert_eq!(ns.bind(&dir_at(201), &place, MAFTER), Err(ERR_NOMEM));
+        assert_eq!(member_paths(&ns, &place), full);
+    }
+
+    /// Before and after at once is refused, and mounts nothing.
+    #[test]
+    fn before_and_after_do_not_mix() {
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        for flags in [MBEFORE | MAFTER, MBEFORE | MAFTER | MCREATE] {
+            assert_eq!(ns.bind(&dir_at(101), &place, flags), Err(ERR_BADARG));
+        }
+        assert!(ns.union_on(&place).is_none());
+    }
+
+    /// Each member keeps the flags of its own bind, in the group and in a
+    /// copy of it: a later bind does not change an earlier member's.
+    #[test]
+    fn a_member_keeps_its_own_flags() {
+        let flags_of = |ns: &Nspace| -> alloc::vec::Vec<u64> {
+            ns.mounts.with(|table| {
+                let mount = table[0].as_ref().expect("the first bind is here");
+                mount.members.iter().flatten().map(|member| member.flags).collect()
+            })
+        };
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        ns.bind(&dir_at(101), &place, MAFTER | MCREATE).expect("the place takes the bind");
+        ns.bind(&dir_at(102), &place, MBEFORE).expect("the union takes the member");
+        assert_eq!(member_paths(&ns, &place), [102, 100, 101]);
+        assert_eq!(flags_of(&ns), [MBEFORE, 0, MAFTER | MCREATE]);
+        assert_eq!(flags_of(&ns.copy().expect("there is memory")), [MBEFORE, 0, MAFTER | MCREATE]);
+    }
+
+    /// A place is its device, qid path and qid type: a new version of it is
+    /// the same place, to a bind and to a walk, and another device's file
+    /// or a file of the other type is not.
+    #[test]
+    fn a_place_is_its_device_path_and_type() {
+        let _lock = crate::proc::lock_for_test();
+        let ns = Nspace::new();
+        let newer = Chan::new(dev::ROOT, Qid { path: 100, version: 7, ty: QTDIR }, b"dir")
+            .expect("there is memory");
+        ns.bind(&dir_at(101), &dir_at(100), MREPL).expect("the place takes the bind");
+        assert_eq!(member_paths(&ns, &newer), [101]);
+        ns.bind(&dir_at(102), &newer, MAFTER).expect("the union takes the member");
+        assert_eq!(member_paths(&ns, &dir_at(100)), [101, 102]);
+
+        let file = Chan::new(dev::ROOT, Qid { path: 100, version: 0, ty: 0 }, b"file")
+            .expect("there is memory");
+        assert!(ns.union_on(&file).is_none());
+        assert!(ns.union_on(&counted_dir(100)).is_none());
+    }
+
+    /// A file binds only onto a file and a directory only onto a
+    /// directory: the mismatch comes back with its own string.
+    /// [`MBEFORE`] and [`MAFTER`] need directories, and a flag that is
+    /// none of the four fails the call, while [`MCREATE`] is stored with
+    /// the member and changes nothing.
+    #[test]
+    fn a_file_and_a_directory_do_not_mix() {
+        let ns = Nspace::new();
+        let dir = dir_at(100);
+        let file = Chan::new(dev::ROOT, Qid { path: 101, version: 0, ty: 0 }, b"file")
+            .expect("there is memory");
+        let file2 = Chan::new(dev::ROOT, Qid { path: 102, version: 0, ty: 0 }, b"file2")
+            .expect("there is memory");
+
+        assert_eq!(ns.bind(&file, &dir, MREPL), Err("bind: file and directory mismatch"));
+        assert_eq!(ns.bind(&dir, &file, MREPL), Err("bind: file and directory mismatch"));
+        assert_eq!(ns.bind(&file2, &file, MBEFORE), Err(ERR_BADARG));
+        assert_eq!(ns.bind(&file2, &file, MAFTER), Err(ERR_BADARG));
+        assert_eq!(ns.bind(&dir_at(103), &dir, 8), Err(ERR_BADARG));
+
+        ns.bind(&dir_at(104), &dir, MCREATE).expect("MCREATE is stored");
+        assert_eq!(member_paths(&ns, &dir), [104]);
+    }
+
+    /// A copy shares the Chans the table holds but not the table: the
+    /// copy's binds change the copy alone and the original's change the
+    /// original alone, while the two see the same Chans while they share
+    /// a mount.
+    #[test]
+    fn a_copy_shares_the_chans_not_the_table() {
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        let a = dir_at(101);
+        ns.bind(&a, &place, MREPL).expect("the place takes the bind");
+
+        let copy = ns.copy().expect("there is memory");
+        let head =
+            copy.union_on(&place).expect("the copy holds the mount").into_iter().flatten().next();
+        assert!(head.is_some_and(|head| Arc::ptr_eq(&head, &a)));
+
+        copy.bind(&dir_at(102), &place, MREPL).expect("the copy takes the bind");
+        assert_eq!(member_paths(&copy, &place), [102]);
+        assert_eq!(member_paths(&ns, &place), [101]);
+
+        ns.bind(&dir_at(103), &place, MREPL).expect("the place takes the bind");
+        assert_eq!(member_paths(&ns, &place), [103]);
+        assert_eq!(member_paths(&copy, &place), [102]);
+    }
+
+    /// The members a replace displaces close once, when the table's was the
+    /// last reference, and with interrupts enabled: the drop runs after the
+    /// hold of the table's lock, which masks them.  The process-table lock
+    /// keeps the counts apart from the other tests that use the device.
+    #[test]
+    fn a_displaced_member_closes_after_the_hold() {
+        let _lock = crate::proc::lock_for_test();
+        let (before, masked) = (closes(), masked_closes());
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        ns.bind(&counted_dir(101), &place, MREPL).expect("the place takes the bind");
+        ns.bind(&counted_dir(102), &place, MAFTER).expect("the union takes the member");
+        assert_eq!(closes(), before);
+
+        ns.bind(&counted_dir(103), &place, MREPL).expect("the place takes the bind");
+        assert_eq!(closes(), before + 2);
+        drop(ns);
+        assert_eq!(closes(), before + 3);
+        assert_eq!(masked_closes(), masked);
+    }
+
+    /// The boot group's walk crosses the mount on `/dev`: the `dev`
+    /// element keeps the root's qid and the device the root gives it,
+    /// and the `cons` element is walked by the console, the Chan the walk
+    /// makes named with the path it walked.
+    #[test]
+    fn the_walk_crosses_a_mount() {
+        let ns = boot().expect("there is memory");
+
+        let dev_dir = lookup(&ns, b"/dev", false).expect("dev walks");
+        assert_eq!(dev_dir.dev(), dev::ROOT);
+        assert_eq!(dev_dir.qid(), crate::devroot::dev_qid());
+        assert!(dev_dir.qid().is_dir());
+        assert_eq!(dev_dir.name(), b"/dev");
+
+        let cons_file = lookup(&ns, b"/dev/cons", true).expect("cons walks");
+        assert_eq!(cons_file.dev(), dev::CONSOLE);
+        assert_eq!(cons_file.qid().path, crate::cons::CONS_PATH);
+        assert!(!cons_file.qid().is_dir());
+        assert_eq!(cons_file.name(), b"/dev/cons");
+
+        assert!(lookup(&ns, b"/dev/nope", true).is_err());
+    }
+
+    /// `cross_last` takes the walk to the head of the union mounted on the
+    /// last file, and without it the walk ends at the file itself.  Either
+    /// way the Chan is a new one named with the path walked, `/` when
+    /// nothing was walked, and not the member the table holds.
+    #[test]
+    fn the_last_chan_crosses_only_when_asked() {
+        let _guard = with_process();
+        let ns = Nspace::new();
+        let place = Chan::new(dev::ROOT, Qid { path: 3, version: 0, ty: QTDIR }, b"/bin")
+            .expect("there is memory");
+        let head = dir_at(102);
+        ns.bind(&dir_at(101), &place, MREPL).expect("the place takes the bind");
+        ns.bind(&head, &place, MBEFORE).expect("the union takes the member");
+
+        let plain = lookup(&ns, b"/bin", false).expect("bin walks");
+        assert_eq!((plain.dev(), plain.qid()), (dev::ROOT, place.qid()));
+        assert_eq!(plain.name(), b"/bin");
+
+        let first = lookup(&ns, b"/bin", true).expect("bin walks");
+        let second = lookup(&ns, b"/bin", true).expect("bin walks");
+        assert_eq!((first.dev(), first.qid()), (dev::ROOT, head.qid()));
+        assert_eq!(first.name(), b"/bin");
+        assert!(!Arc::ptr_eq(&first, &head) && !Arc::ptr_eq(&first, &second));
+        first.seek(|_| Ok(9)).expect("the Chan seeks");
+        assert_eq!((second.offset(), head.offset()), (0, 0));
+
+        let root =
+            Chan::new(dev::ROOT, crate::devroot::root_qid(), b"old").expect("there is memory");
+        ns.bind(&head, &root, MREPL).expect("the root takes the bind");
+        let crossed = lookup(&ns, b"/", true).expect("the root walks");
+        assert_eq!((crossed.qid(), crossed.name()), (head.qid(), &b"/"[..]));
+    }
+
+    /// The walk asks the candidates in order and the first whose device
+    /// walks the element wins, even when a member before it refuses: a
+    /// member the counting device makes holds no children, and the
+    /// console's root walks `cons` past it.
+    #[test]
+    fn the_union_walks_past_a_member_that_refuses() {
+        let _lock = crate::proc::lock_for_test();
+        let ns = Nspace::new();
+        let place = Chan::new(dev::ROOT, Qid { path: 3, version: 0, ty: QTDIR }, b"/bin")
+            .expect("there is memory");
+        let console =
+            Chan::new(dev::CONSOLE, crate::cons::root_qid(), b"/dev").expect("there is memory");
+        ns.bind(&console, &place, MREPL).expect("the place takes the bind");
+        ns.bind(&counted_dir(101), &place, MBEFORE).expect("the union takes the member");
+
+        let cons = lookup(&ns, b"/bin/cons", true).expect("the union walks");
+        assert_eq!(cons.dev(), dev::CONSOLE);
+        assert_eq!(cons.qid().path, crate::cons::CONS_PATH);
+        assert_eq!(cons.name(), b"/bin/cons");
+    }
+
+    /// A `#` name attaches to the device its letter names and walks the
+    /// rest there: `#c` is the console's root, named with the two bytes,
+    /// and `#c/cons` the file the root holds.  `#|` refuses — the pipe
+    /// device has no root — and an unknown letter, a lone `#` and a
+    /// relative path are bad paths.
+    #[test]
+    fn a_hash_name_attaches_to_its_device() {
+        let ns = boot().expect("there is memory");
+
+        let root = lookup(&ns, b"#c", true).expect("the console attaches");
+        assert_eq!(root.dev(), dev::CONSOLE);
+        assert_eq!(root.qid(), crate::cons::root_qid());
+        assert_eq!(root.name(), b"#c");
+
+        let cons = lookup(&ns, b"#c/cons", true).expect("the file walks");
+        assert_eq!(cons.dev(), dev::CONSOLE);
+        assert_eq!(cons.qid().path, crate::cons::CONS_PATH);
+        assert_eq!(cons.name(), b"#c/cons");
+
+        for path in [&b"#ccons"[..], b"#cspec/cons"] {
+            assert_eq!(lookup(&ns, path, true).err(), Some(dev::ERR_BADSPEC));
+        }
+        assert_eq!(lookup(&ns, b"#|", true).err(), Some(dev::ERR_UNSUPPORTED));
+        assert_eq!(lookup(&ns, b"#z", true).err(), Some(ERR_BADPATH));
+        assert_eq!(lookup(&ns, b"#", true).err(), Some(ERR_BADPATH));
+        assert_eq!(lookup(&ns, b"dev/cons", true).err(), Some(ERR_BADPATH));
+        assert_eq!(lookup(&ns, b"", true).err(), Some(ERR_BADPATH));
+    }
+
+    /// A `#` name crosses no mount, on the way or at its end, while a path
+    /// that reaches the same file from `/` does.
+    #[test]
+    fn a_hash_name_crosses_no_mount() {
+        let ns = boot().expect("there is memory");
+        let hash = lookup(&ns, b"#c", false).expect("the console attaches");
+        let cons = lookup(&ns, b"#c/cons", false).expect("the file walks");
+        ns.bind(&dir_at(crate::devroot::root_qid().path), &hash, MREPL).expect("the bind takes");
+        let null = lookup(&ns, b"#c/null", false).expect("the file walks");
+        ns.bind(&null, &cons, MREPL).expect("the bind takes");
+
+        let after = lookup(&ns, b"#c", true).expect("the console attaches");
+        assert_eq!((after.dev(), after.qid()), (hash.dev(), hash.qid()));
+        let after = lookup(&ns, b"#c/cons", true).expect("the file walks");
+        assert_eq!((after.dev(), after.qid()), (cons.dev(), cons.qid()));
+
+        let crossed = lookup(&ns, b"/dev/cons", true).expect("the file walks");
+        assert_eq!((crossed.qid(), crossed.name()), (null.qid(), &b"/dev/cons"[..]));
+    }
+
+    /// The walk takes clean paths: an empty element names no file, and a
+    /// path over the limit is refused.
+    #[test]
+    fn the_walk_refuses_what_is_not_clean() {
+        let ns = boot().expect("there is memory");
+        assert_eq!(lookup(&ns, b"/dev//cons", true).err(), Some(ERR_NOENT));
+        assert_eq!(lookup(&ns, &[b'/'; PATH_MAX + 1], true).err(), Some(ERR_BADPATH));
+    }
+
+    /// An unmount with a member takes that member alone and keeps the order of
+    /// the rest, one without takes them all, and one of what is not there
+    /// fails and leaves the union as it was.
+    #[test]
+    fn unmount_takes_one_member_or_all() {
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        assert_eq!(ns.unmount(None, &place), Err(ERR_NOTMOUNTED));
+        assert_eq!(ns.unmount(Some(&dir_at(101)), &place), Err(ERR_NOTMOUNTED));
+
+        for path in [101, 102, 103] {
+            ns.bind(&dir_at(path), &place, if path == 101 { MREPL } else { MAFTER })
+                .expect("the bind takes");
+        }
+        assert_eq!(ns.unmount(Some(&dir_at(104)), &place), Err(ERR_NOTMOUNTED));
+        assert_eq!(member_paths(&ns, &place), [101, 102, 103]);
+        assert_eq!(ns.unmount(Some(&dir_at(102)), &place), Ok(()));
+        assert_eq!(member_paths(&ns, &place), [101, 103]);
+        ns.bind(&dir_at(105), &place, MAFTER).expect("the bind takes");
+        assert_eq!(member_paths(&ns, &place), [101, 103, 105]);
+
+        assert_eq!(ns.unmount(None, &place), Ok(()));
+        assert!(ns.union_on(&place).is_none());
+        assert_eq!(ns.unmount(None, &place), Err(ERR_NOTMOUNTED));
+    }
+
+    /// The mount goes with its last member, and with the last but the place
+    /// itself, so the table's slot is free again; one other member keeps it.
+    #[test]
+    fn a_bare_place_is_no_longer_mounted() {
+        let place = dir_at(100);
+        for flags in [MREPL, MBEFORE, MAFTER] {
+            let ns = Nspace::new();
+            ns.bind(&dir_at(101), &place, flags).expect("the bind takes");
+            assert_eq!(ns.unmount(Some(&dir_at(101)), &place), Ok(()));
+            assert!(ns.union_on(&place).is_none());
+            assert!(ns.mounts.with(|table| table.iter().all(|slot| slot.is_none())));
+        }
+        let ns = Nspace::new();
+        ns.bind(&dir_at(101), &place, MAFTER).expect("the bind takes");
+        assert_eq!(ns.unmount(Some(&place), &place), Ok(()));
+        assert_eq!(member_paths(&ns, &place), [101]);
+    }
+
+    /// What an unmount removes closes once and with interrupts enabled, after
+    /// the hold of the table's lock, which masks them.
+    #[test]
+    fn an_unmounted_member_closes_after_the_hold() {
+        let _lock = crate::proc::lock_for_test();
+        let ns = Nspace::new();
+        let place = dir_at(100);
+        ns.bind(&counted_dir(101), &place, MREPL).expect("the bind takes");
+        ns.bind(&counted_dir(102), &place, MAFTER).expect("the bind takes");
+        ns.bind(&counted_dir(103), &place, MAFTER).expect("the bind takes");
+        let probe = counted_dir(102);
+        let (before, masked) = (closes(), masked_closes());
+
+        ns.unmount(Some(&probe), &place).expect("the member goes");
+        assert_eq!(closes(), before + 1);
+        ns.unmount(None, &place).expect("the rest go");
+        assert_eq!((closes(), masked_closes()), (before + 3, masked));
+    }
+
+    /// A bind of a union binds all of its members in order, wherever they go,
+    /// and create stays with the first.  The members are the very Chans the
+    /// union had when it was looked up.
+    #[test]
+    fn a_bind_of_a_union_takes_every_member() {
+        let ns = Nspace::new();
+        let bin = lookup(&ns, b"/bin", false).expect("bin walks");
+        let (one, two) = (dir_at(101), dir_at(102));
+        ns.bind(&one, &bin, MREPL).expect("the bind takes");
+        ns.bind(&two, &bin, MAFTER).expect("the bind takes");
+        let union = lookup(&ns, b"/bin", true).expect("bin walks");
+        ns.unmount(None, &bin).expect("the union goes");
+
+        for (flags, want) in [
+            (MREPL | MCREATE, &[101, 102][..]),
+            (MBEFORE | MCREATE, &[101, 102, 200]),
+            (MAFTER | MCREATE, &[200, 101, 102]),
+        ] {
+            let ns = Nspace::new();
+            let place = dir_at(200);
+            ns.bind(&union, &place, flags).expect("the bind takes");
+            assert_eq!(member_paths(&ns, &place), want);
+            let bound = ns.union_on(&place).expect("something is mounted");
+            for chan in [&one, &two] {
+                assert!(bound.iter().flatten().any(|member| Arc::ptr_eq(member, chan)));
+            }
+            let creators = ns.mounts.with(|table| {
+                let mount = table[0].as_ref().expect("the bind is here");
+                mount.members.each_ref().map(|slot| {
+                    slot.as_ref().and_then(|m| (m.flags & MCREATE != 0).then(|| m.chan.qid().path))
+                })
+            });
+            assert_eq!(creators.into_iter().flatten().collect::<alloc::vec::Vec<_>>(), [101]);
+        }
+    }
+
+    /// A union that does not fit whole is not bound at all, onto a place with
+    /// nothing mounted, which would count itself, or onto a union.
+    #[test]
+    fn a_union_that_does_not_fit_is_refused_whole() {
+        let ns = Nspace::new();
+        let bin = lookup(&ns, b"/bin", false).expect("bin walks");
+        ns.bind(&dir_at(101), &bin, MREPL).expect("the bind takes");
+        for path in 102..101 + NUNION as u64 {
+            ns.bind(&dir_at(path), &bin, MAFTER).expect("the bind takes");
+        }
+        let full = lookup(&ns, b"/bin", true).expect("bin walks");
+        let (bare, held) = (dir_at(200), dir_at(300));
+        ns.bind(&dir_at(301), &held, MREPL).expect("the bind takes");
+        for flags in [MBEFORE, MAFTER] {
+            assert_eq!(ns.bind(&full, &bare, flags), Err(ERR_NOMEM));
+            assert!(ns.union_on(&bare).is_none());
+            assert_eq!(ns.bind(&full, &held, flags), Err(ERR_NOMEM));
+            assert_eq!(member_paths(&ns, &held), [301]);
+        }
+        ns.bind(&full, &bare, MREPL).expect("a replace has room");
+        assert_eq!(member_paths(&ns, &bare).len(), NUNION);
+    }
+
+    /// Nothing is walked from a file, bound or not, though the console's walk
+    /// does not look at the directory it is given.
+    #[test]
+    fn a_file_is_not_walked_through() {
+        let ns = boot().expect("there is memory");
+        for path in [&b"/dev/cons/null"[..], b"#c/cons/null", b"/dev/null/x/y"] {
+            assert_eq!(lookup(&ns, path, true).err(), Some(ERR_NOTDIR));
+        }
+        let cons = lookup(&ns, b"/dev/cons", false).expect("cons walks");
+        let zero = lookup(&ns, b"/dev/zero", true).expect("zero walks");
+        ns.bind(&zero, &cons, MREPL).expect("the bind takes");
+        assert_eq!(lookup(&ns, b"/dev/cons/null", true).err(), Some(ERR_NOTDIR));
+    }
+
+    /// Make a user process current, for the tests that use its environment.
+    fn with_process() -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        let aspace = crate::arch::aspace_make().expect("a space");
+        let segments = crate::segment::Segments::new();
+        let pid = crate::proc::uproc("creator", aspace, segments, 0, 0, None);
+        crate::mach::mach().current.store(pid, core::sync::atomic::Ordering::Relaxed);
+        guard
+    }
+
+    /// Whether `path` names a file in `ns`.
+    fn found(ns: &Nspace, path: &[u8]) -> bool {
+        lookup(ns, path, true).is_ok()
+    }
+
+    /// A create makes the file in a plain directory and in the boot name
+    /// space's `/env`, open and named by its path, and opens one that exists.
+    /// It fails where there is no directory, where a file is in its place, and
+    /// where the device makes nothing.
+    #[test]
+    fn create_makes_a_file_in_its_directory() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        for path in [&b"/env/a"[..], b"#e/b"] {
+            let made = create(&ns, path, OWRITE, 0).expect("it is made");
+            assert_eq!((made.name(), made.mode()), (path, Some(OWRITE)));
+            let again = create(&ns, path, OWRITE, 0).expect("it opens");
+            assert_eq!(again.place().qid.path, made.qid().path);
+        }
+        assert!(found(&ns, b"#e/a") && found(&ns, b"/env/b"));
+        assert_eq!(create(&ns, b"/env/a/x", OWRITE, 0).err(), Some(ERR_NOTDIR));
+        assert_eq!(create(&ns, b"/no/x", OWRITE, 0).err(), Some(ERR_NOENT));
+        assert_eq!(create(&ns, b"/x", OWRITE, 0).err(), Some(dev::ERR_UNSUPPORTED));
+        for path in [&b"/"[..], b"#e", b"/env"] {
+            assert_eq!(create(&ns, path, OWRITE, 0).err(), Some(ERR_BADARG));
+        }
+        assert_eq!(create(&ns, b"#z", OWRITE, 0).err(), Some(ERR_BADPATH));
+    }
+
+    /// A create in a union makes the file in the first member bound with
+    /// [`MCREATE`], whatever is before or after it, and fails when no member
+    /// was, leaving nothing.  A `#` name asks no mount.
+    #[test]
+    fn create_in_a_union_needs_a_member_that_allows_it() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        let bin = lookup(&ns, b"/bin", false).expect("bin walks");
+        let (env, cons) =
+            (lookup(&ns, b"#e", true).expect("env"), lookup(&ns, b"#c", true).expect("cons"));
+        let cases: [(&[(&Arc<Chan>, u64)], _); 5] = [
+            (&[(&env, MREPL)], Some(ERR_NOCREATE)),
+            (&[(&env, MAFTER), (&cons, MBEFORE)], Some(ERR_NOCREATE)),
+            (&[(&env, MREPL | MCREATE)], None),
+            (&[(&cons, MREPL), (&env, MAFTER | MCREATE)], None),
+            (&[(&cons, MREPL | MCREATE), (&env, MAFTER | MCREATE)], Some(dev::ERR_UNSUPPORTED)),
+        ];
+        for (binds, err) in cases {
+            for (new, flags) in binds {
+                ns.bind(new, &bin, *flags).expect("the bind takes");
+            }
+            let made = create(&ns, b"/bin/x", OWRITE | ORCLOSE, 0);
+            assert_eq!(made.as_ref().err(), err.as_ref());
+            assert_eq!(found(&ns, b"#e/x"), err.is_none());
+            if let Ok(made) = made {
+                assert_eq!((made.dev(), made.name()), (dev::ENV, &b"/bin/x"[..]));
+            }
+            ns.unmount(None, &bin).expect("the union goes");
+        }
+        ns.bind(&env, &env, MREPL).expect("the bind takes");
+        assert!(create(&ns, b"#e/y", OWRITE, 0).is_ok());
+    }
+
+    /// A create opens the file when another process makes it after the walk
+    /// did not find it, wherever the other cuts in but where it would wait for
+    /// the group.
+    #[test]
+    fn create_opens_what_was_made_meanwhile() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        for after in 0.. {
+            let other_ns = Arc::clone(&ns);
+            let other = move || {
+                if !crate::proc::current_env().is_busy() {
+                    create(&other_ns, b"/env/x", OWRITE, 0).expect("the other makes it");
+                }
+            };
+            let op = || create(&ns, b"/env/x", OWRITE | ORCLOSE, 0);
+            let (made, cut) = crate::arch::preempt_after(after, other, op);
+            assert!(made.is_ok(), "cut {after}: {:?}", made.err());
+            drop(made);
+            if !cut {
+                break;
+            }
+            assert!(!found(&ns, b"/env/x"));
+        }
+    }
+
+    /// Run `op` with memory for no allocation, then for one, and so on until it
+    /// succeeds, and return how many it needed.  Before that it must fail for
+    /// lack of memory, with `unchanged` true after.
+    fn at_every_failure<R>(
+        op: impl Fn() -> crate::Result<R>,
+        unchanged: impl Fn() -> bool,
+    ) -> usize {
+        for allocations in 0..32 {
+            match crate::testalloc::with_allocations(allocations, &op) {
+                Ok(_) => return allocations,
+                Err(err) => assert_eq!(err, ERR_NOMEM),
+            }
+            assert!(unchanged(), "a failure after {allocations} allocations changed something");
+        }
+        panic!("the operation always fails");
+    }
+
+    /// A lookup, an open of a union, a create, a copy of the group and a boot
+    /// group fail when any of their allocations does, and leave nothing made,
+    /// open or changed.
+    #[test]
+    fn running_out_of_memory_changes_nothing() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        create(&ns, b"/env/v", OWRITE, 0).expect("it is made");
+        let bin = lookup(&ns, b"/bin", false).expect("bin walks");
+        for (path, flags) in [(101, MREPL), (102, MAFTER)] {
+            let qid = Qid { path, version: 0, ty: QTDIR };
+            let member = Chan::new(dev::COUNTING, qid, b"member").expect("there is memory");
+            ns.bind(&member, &bin, flags).expect("the bind takes");
+        }
+
+        assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
+        assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
+        assert_eq!(at_every_failure(boot, || true), 9);
+        assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
+
+        let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");
+        for allocations in 0..2 {
+            let (union, before) = (unopened(), (opens(), closes()));
+            let opened =
+                crate::testalloc::with_allocations(allocations, || dev::open(union, OREAD));
+            assert_eq!(opened.err(), Some(ERR_NOMEM));
+            assert_eq!(opens() - before.0, allocations + 1);
+            assert_eq!(closes() - before.1, allocations + 1);
+        }
+        let opened = crate::testalloc::with_allocations(2, {
+            let union = unopened();
+            || dev::open(union, OREAD)
+        });
+        assert!(opened.is_ok());
+
+        let needed = at_every_failure(
+            || create(&ns, b"/env/new", OWRITE, 0),
+            || !found(&ns, b"/env/new") && found(&ns, b"/env/v"),
+        );
+        assert!(needed > 4, "the create allocated only {needed} times");
+        assert!(found(&ns, b"/env/new"));
+    }
+}

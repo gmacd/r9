@@ -1,35 +1,23 @@
-//! The root of the tree: the fixed read-only `/` and the walk that
-//! finds the Chan a path names.  The root holds nine directories —
-//! `/dev`, `/boot`, `/bin`, `/tmp`, `/env`, `/proc`, `/fd`, `/srv` and
-//! `/mnt` — and only `/dev` is populated.  Binding `/dev` to a device of
-//! its own comes in T5, so for now the root delegates the `dev`
-//! directory to the console device, which serves its files.  `/boot`
-//! serves the boot archive: the image [`set_boot`] sets, read-only,
-//! with the directories implied by the entry paths, the files carrying
-//! their length in their stat, and nothing that writes.
+//! The root of the tree: the fixed read-only `/`.  The root holds nine
+//! directories — `/dev`, `/boot`, `/bin`, `/tmp`, `/env`, `/proc`, `/fd`,
+//! `/srv` and `/mnt` — all empty but `/boot`, which serves the boot archive
+//! [`set_boot`] sets; the name space binds the other devices onto them.
+//! The archive's files are read-only, and its directories are the ones the
+//! entry paths imply.
 //!
-//! The walk asks the device that serves the directory it is in, and the
-//! root's walk is the one truth for the qids of the top level: `/dev`
-//! carries the qid the root gives it, whichever route reaches it.  The
-//! root delegates the `dev` directory to the console, so the Chan of
-//! `/dev` and of everything under it is served by the console, while the
-//! qid of `/dev` itself stays the root's.  A `..` resolves lexically:
-//! the walk climbs back out of the element it finds, to the Chan that
-//! directory's parent was walked to, so `/dev/../bin` walks to `/bin`
-//! on the root.  Every step names its Chan with the whole path walked so
-//! far, so the Chan of `/dev/cons` is named `/dev/cons` and the full
-//! path can be recovered from it.
+//! A file is served by its qid alone, never by the name of its Chan, so it
+//! is the same file wherever a bind puts it: [`place`] turns the qid back
+//! into what it stands for.
 
 use alloc::sync::Arc;
 
-use crate::bootfs::{self, BOOTFS_PATH_MAX};
-use crate::chan::{Chan, NAME_LEN, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADPATH, ERR_NOENT, ERR_NOTDIR, ERR_UNSUPPORTED, PATH_MAX};
+use crate::bootfs;
+use crate::chan::{Chan, QTDIR, Qid};
+use crate::dev::{self, Dev, ERR_NOENT, ERR_NOTDIR};
 use crate::mcslock::IrqLock;
 use crate::syscall::{OEXEC, OREAD};
 
-/// The root device: the fixed tree of directories, with nothing to open
-/// and no file to read or write.
+/// The root device.
 pub struct Devroot;
 
 /// The nine directories of the root, by the qid the root gives them and
@@ -47,89 +35,115 @@ const ROOT_CHILDREN: [(Qid, &str); 9] = [
     (dir(9), "mnt"),
 ];
 
-/// The lowest qid path number the boot archive gives: the root's own
-/// qids run from 0 to 9, so the boot qids start above them and the two
-/// never collide on the one device.
-const BOOT_QID_BASE: u64 = 16;
+/// The qid path number of `/boot` in [`ROOT_CHILDREN`].
+const BOOT_PATH: u64 = 2;
 
-/// The lowest path number a boot directory's qid carries: far above any
-/// path number a file can hold — the reader bounds the entry count by
-/// the image's size, and the embedded image is only megabytes — so a
-/// directory's qid never meets a file's on the one device.
-const BOOT_DIR_QID_BASE: u64 = 0x8000_0000;
+/// The qid path number of the archive's first file: the files are numbered
+/// by entry from here, above the root's own directories.
+const BOOT_FILE_BASE: u64 = 16;
 
-/// The number of path numbers a boot directory's qid spreads over: the
-/// hash of the directory's own path picks one, and an archive implies
-/// far fewer directories than this, so each implied directory gets its
-/// own qid.
-const BOOT_DIR_QID_SPAN: u64 = 1 << 32;
+/// The lowest qid path number of the archive's directories, above any
+/// file's.
+const BOOT_DIR_BASE: u64 = 0x8000_0000;
 
-/// The most children one boot directory read lists: the listing is
-/// built on the kernel stack, so a directory holding more children than
-/// this lists the first this many and no more.
-const BOOT_LIST_MAX: usize = 32;
+/// The path numbers each entry has for the directories it implies: one for
+/// every length its path may be cut at.
+const BOOT_DIR_SPAN: u64 = bootfs::BOOTFS_PATH_MAX as u64 + 1;
 
-/// The boot archive image the root serves under `/boot`, set once at
-/// boot from the image the kernel embeds: `None` until it is set, and
-/// every `/boot` path serves nothing until then.
-static BOOT: IrqLock<Option<&'static [u8]>> = IrqLock::new("boot", None);
+/// The boot archive image the root serves under `/boot`, empty until the
+/// kernel sets it at boot.
+static BOOT: IrqLock<&'static [u8]> = IrqLock::new("boot", &[]);
 
 /// Set the boot archive image the root serves under `/boot`.  The
 /// kernel calls it once, at boot, with the image it embeds.
 pub fn set_boot(image: &'static [u8]) {
-    BOOT.with(|slot| *slot = Some(image));
+    BOOT.with(|slot| *slot = image);
 }
 
-/// The boot archive image, or `None` when none is set.
-fn boot_image() -> Option<&'static [u8]> {
-    BOOT.with(|slot| *slot)
+/// What a qid of the root device stands for.
+enum Place {
+    /// `/` itself.
+    Root,
+    /// One of the root's empty directories, by name.
+    Empty(&'static str),
+    /// The boot archive's directory at this path in the archive.
+    BootDir(&'static [u8]),
+    /// The boot archive's file with this path in the archive and these
+    /// bytes.
+    BootFile(&'static [u8], &'static [u8]),
+}
+
+/// What `qid` stands for, or an error when it is not one the device gave.
+fn place(qid: Qid) -> crate::Result<Place> {
+    let entry = |index: u64| bootfs::entry(BOOT.with(|image| *image), usize::try_from(index).ok()?);
+    let found = if !qid.is_dir() {
+        qid.path
+            .checked_sub(BOOT_FILE_BASE)
+            .and_then(entry)
+            .map(|(path, data)| Place::BootFile(path, data))
+    } else if let Some(n) = qid.path.checked_sub(BOOT_DIR_BASE) {
+        entry(n / BOOT_DIR_SPAN)
+            .and_then(|(path, _)| path.get(..(n % BOOT_DIR_SPAN) as usize))
+            .map(Place::BootDir)
+    } else if qid == root_qid() {
+        Some(Place::Root)
+    } else if qid.path == BOOT_PATH {
+        Some(Place::BootDir(b""))
+    } else {
+        ROOT_CHILDREN.iter().find(|(child, _)| *child == qid).map(|(_, name)| Place::Empty(name))
+    };
+    found.ok_or(ERR_NOENT)
 }
 
 impl Dev for Devroot {
     fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
-        if let Some(rel) = boot_rel(dir.name()) {
-            return boot_walk(rel, elem);
-        }
-        ROOT_CHILDREN
-            .iter()
-            .find(|(_, name)| name.as_bytes() == elem)
-            .map(|(qid, _)| *qid)
-            .ok_or(ERR_NOENT)
+        let child = match place(dir.qid())? {
+            Place::Root => {
+                ROOT_CHILDREN.iter().find(|(_, name)| name.as_bytes() == elem).map(|(qid, _)| *qid)
+            }
+            Place::Empty(_) => None,
+            Place::BootDir(path) => boot_children(path)
+                .find(|(_, name, _)| name.as_bytes() == elem)
+                .map(|(qid, _, _)| qid),
+            Place::BootFile(..) => return Err(ERR_NOTDIR),
+        };
+        child.ok_or(ERR_NOENT)
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
-        if let Some(rel) = boot_rel(chan.name())
-            && !rel.is_empty()
-        {
-            return boot_stat(chan, rel, buf);
-        }
-        let qid = chan.qid();
-        let (_, name) =
-            ROOT_CHILDREN.iter().find(|(child, _)| child.path == qid.path).ok_or(ERR_NOENT)?;
-        dev::record_of(dev::ROOT, qid, name).encode(buf)
+        let (name, length) = match place(chan.qid())? {
+            Place::Root => ("/", 0),
+            Place::Empty(name) => (name, 0),
+            Place::BootDir(b"") => ("boot", 0),
+            Place::BootDir(path) => (text(last_component(path))?, 0),
+            Place::BootFile(path, data) => (text(last_component(path))?, data.len() as u64),
+        };
+        dev::record_with_len(dev::ROOT, chan.qid(), name, length).encode(buf)
     }
 
-    fn open(&self, chan: &Chan, mode: u64) -> crate::Result<()> {
-        if let Some(rel) = boot_rel(chan.name())
-            && !rel.is_empty()
-        {
-            return boot_open(chan, mode);
+    fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
+        match place(chan.qid())? {
+            Place::BootFile(..) if mode == OREAD || mode == OEXEC => {}
+            Place::BootFile(..) => return Err(dev::ERR_BADARG),
+            _ => dev::open_directory(mode)?,
         }
-        if chan.qid().is_dir() { dev::open_directory(mode) } else { Err(ERR_UNSUPPORTED) }
+        Ok(chan)
     }
 
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        if let Some(rel) = boot_rel(chan.name()) {
-            return if chan.qid().is_dir() {
-                boot_list(rel, offset, buf)
-            } else {
-                boot_file_read(rel, offset, buf)
-            };
+        match place(chan.qid())? {
+            Place::Root => dev::read_records(dev::ROOT, offset, buf, &ROOT_CHILDREN),
+            Place::Empty(_) => Ok(0),
+            Place::BootDir(path) => {
+                dev::read_records_with_len(dev::ROOT, offset, buf, boot_children(path))
+            }
+            Place::BootFile(_, data) => {
+                let start = usize::try_from(offset).unwrap_or(data.len()).min(data.len());
+                let n = (data.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
         }
-        if !chan.qid().is_dir() {
-            return Err(ERR_NOTDIR);
-        }
-        dev::read_records(dev::ROOT, offset, buf, &ROOT_CHILDREN)
     }
 }
 
@@ -144,349 +158,84 @@ pub fn root_qid() -> Qid {
     dir(0)
 }
 
-/// The Chan a path names, walked from the root: the path must be
-/// absolute and hold at most [`PATH_MAX`] bytes.  Empty elements and `.`
-/// are skipped, so `//`, `/./` and a trailing `/` walk as one would
-/// expect, and a `..` climbs back out of the element before it, to the
-/// Chan the walk made for the parent directory, never rising above `/`.
-/// Each step asks the device that serves the directory it is in, so the
-/// qid of `/dev` is the one the root's walk gives it.  The root delegates
-/// the `dev` directory to the console, which serves the files under it,
-/// while the qid of `/dev` itself stays the root's.  Every Chan the walk
-/// makes is named with the whole path walked so far.
-pub fn lookup(path: &[u8]) -> crate::Result<Arc<Chan>> {
-    if path.is_empty() || path.len() > PATH_MAX || path[0] != b'/' {
-        return Err(ERR_BADPATH);
-    }
-    let mut walked = [0u8; NAME_LEN];
-    let mut walked_len = 0;
-    let mut chan = Chan::new(dev::ROOT, root_qid(), b"/", 0);
-    let mut parents: [Option<Arc<Chan>>; MAX_DEPTH] = [const { None }; MAX_DEPTH];
-    let mut depth = 0;
-    let mut rest = &path[1..];
-    loop {
-        let (elem, after) = split_first(rest);
-        rest = after;
-        if elem.is_empty() {
-            if rest.is_empty() {
-                return Ok(chan);
-            }
-            continue;
-        }
-        if elem == b"." {
-            continue;
-        }
-        if elem == b".." {
-            if depth > 0 {
-                depth -= 1;
-                chan = parents[depth].take().expect("the stack holds the parent Chan");
-                walked_len = pop_elem(&walked, walked_len);
-            }
-            continue;
-        }
-        let qid = dev::walk(chan.dev(), &chan, elem)?;
-        let served_by =
-            if chan.dev() == dev::ROOT && elem == b"dev" { dev::CONSOLE } else { chan.dev() };
-        if depth == parents.len() {
-            return Err(ERR_BADPATH);
-        }
-        parents[depth] = Some(Arc::clone(&chan));
-        depth += 1;
-        walked_len = push_elem(&mut walked, walked_len, elem);
-        chan = Chan::new(served_by, qid, &walked[..walked_len], 0);
-    }
+/// The qid of the root's `dev` directory: the place the boot name space
+/// binds `#c` onto.
+pub fn dev_qid() -> Qid {
+    dir(1)
 }
 
-/// The most Chans a walk holds on its stack of parents: a path holds at
-/// most [`PATH_MAX`] bytes, and every descent into a directory costs a
-/// `/` and an element byte at least, so a walk never descends deeper.
-const MAX_DEPTH: usize = PATH_MAX / 2;
-
-/// Append `elem` to the walked path in `walked`, returning the new
-/// length: a `/` then the element's bytes.  The walked path is always a
-/// prefix of the path being walked, which holds at most [`PATH_MAX`]
-/// bytes and so fits [`NAME_LEN`], but the append is bounded anyway, so
-/// an over-long walk keeps the prefix it has rather than running past the
-/// buffer.
-fn push_elem(walked: &mut [u8; NAME_LEN], walked_len: usize, elem: &[u8]) -> usize {
-    let total = walked_len + 1 + elem.len();
-    if total > NAME_LEN {
-        return walked_len;
-    }
-    walked[walked_len] = b'/';
-    walked[walked_len + 1..total].copy_from_slice(elem);
-    total
+/// The qid of the root's `env` directory: the place the boot name space
+/// binds `#e` onto.
+pub fn env_qid() -> Qid {
+    dir(5)
 }
 
-/// Remove the last element of the walked path in `walked`, returning the
-/// new length: the element's `/` goes with it, and a path with no element
-/// — the root — stays as it is, so a `..` never climbs above `/`.
-fn pop_elem(walked: &[u8; NAME_LEN], walked_len: usize) -> usize {
-    if walked_len == 0 {
-        return 0;
-    }
-    let mut i = walked_len - 1;
-    while i > 0 && walked[i] != b'/' {
-        i -= 1;
-    }
-    i
+/// The qid of the root's `fd` directory: the place the boot name space
+/// binds `#d` onto.
+pub fn fd_qid() -> Qid {
+    dir(7)
 }
 
-/// Split off the first element of `path`, returning it and the rest
-/// after the separator that followed it.
-fn split_first(path: &[u8]) -> (&[u8], &[u8]) {
-    match path.iter().position(|&b| b == b'/') {
-        Some(i) => (&path[..i], &path[i + 1..]),
-        None => (path, &[]),
-    }
+/// The qid of the root's `srv` directory: the place the boot name space
+/// binds `#s` onto.
+pub fn srv_qid() -> Qid {
+    dir(8)
 }
 
-/// The path relative to `/boot` that `name` names — `Some(b"")` for
-/// `/boot` itself and `Some(rest)` for `/boot/rest` — or `None` when
-/// `name` is not under `/boot`.
-fn boot_rel(name: &[u8]) -> Option<&[u8]> {
-    let rest = name.strip_prefix(b"/boot")?;
-    match rest.first() {
-        None => Some(rest),
-        Some(&b'/') => Some(&rest[1..]),
-        Some(_) => None,
-    }
-}
-
-/// The qid of the boot file at entry `index`: the path number above the
-/// root's, no version, and no directory bit.
-fn file_qid(index: usize) -> Qid {
-    Qid { path: BOOT_QID_BASE + index as u64, version: 0, ty: 0 }
-}
-
-/// The qid of the boot directory at the relative path `rel`: a stable
-/// FNV-1a hash of the directory's own path picks a path number in the
-/// range above the files', and the directory bit tells the directory
-/// from a file.  Every walk and listing of the directory derives the
-/// qid from the same path, so they agree, and two directories no
-/// longer share a qid by sharing a first entry's index.
-fn dir_qid(rel: &[u8]) -> Qid {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in rel {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Qid { path: BOOT_DIR_QID_BASE + hash % BOOT_DIR_QID_SPAN, version: 0, ty: QTDIR }
-}
-
-/// The entry of `image` whose path is `path`, as its index and its
-/// bytes, or `None` when the image holds no such entry: a record that
-/// does not fit ends the search, so a corrupted image reads as a missing
-/// entry.
-fn boot_entry<'a>(image: &'a [u8], path: &[u8]) -> Option<(usize, &'a [u8])> {
-    let count = bootfs::count(image)?;
-    for index in 0..count {
-        let (entry_path, data) = bootfs::entry(image, index)?;
-        if entry_path == path {
-            return Some((index, data));
-        }
-    }
-    None
-}
-
-/// The index of the first entry under the directory `rel`, or `None`
-/// when the image holds none: an entry whose path starts with `rel` and
-/// a `/`.
-fn boot_first_child(image: &[u8], rel: &[u8]) -> Option<usize> {
-    let count = bootfs::count(image).unwrap_or(0);
-    for index in 0..count {
-        let (path, _) = match bootfs::entry(image, index) {
-            Some(entry) => entry,
-            None => break,
+/// The children of the boot archive's directory at `path`, each a qid, a
+/// name and a length: the files in it, and the directories in it, each
+/// given once, by the first entry below it.  The list ends at an entry the
+/// reader refuses, and leaves out a name that is not text.
+fn boot_children(path: &'static [u8]) -> impl Iterator<Item = (Qid, &'static str, u64)> {
+    let image = BOOT.with(|image| *image);
+    let entries = move || (0..).map_while(move |index| bootfs::entry(image, index));
+    entries().enumerate().filter_map(move |(index, (entry, data))| {
+        let rest = below(path, entry)?;
+        let Some(len) = rest.iter().position(|&b| b == b'/') else {
+            let qid = Qid { path: BOOT_FILE_BASE + index as u64, version: 0, ty: 0 };
+            return Some((qid, text(rest).ok()?, data.len() as u64));
         };
-        if path.len() > rel.len() && path[..rel.len()] == *rel && path[rel.len()] == b'/' {
-            return Some(index);
+        let cut = entry.len() - rest.len() + len;
+        if entries().position(|(other, _)| below(&entry[..cut], other).is_some()) != Some(index) {
+            return None;
         }
-    }
-    None
+        let qid = dir(BOOT_DIR_BASE + index as u64 * BOOT_DIR_SPAN + cut as u64);
+        Some((qid, text(&rest[..len]).ok()?, 0))
+    })
 }
 
-/// Whether the image holds an entry under the directory `rel`: an entry
-/// whose path starts with `rel` and a `/`.
-fn boot_child(image: &[u8], rel: &[u8]) -> bool {
-    boot_first_child(image, rel).is_some()
+/// The path of `entry` relative to the archive's directory at `path`, or
+/// `None` when it is not below it.
+fn below<'a>(path: &[u8], entry: &'a [u8]) -> Option<&'a [u8]> {
+    if path.is_empty() { Some(entry) } else { entry.strip_prefix(path)?.strip_prefix(b"/") }
 }
 
-/// The path of the child `elem` of the boot directory `rel` — `rel`, a
-/// `/` and `elem`, or `elem` alone for `/boot` itself — written into
-/// `out`, returning its length, or `None` when the result would not fit
-/// in the buffer an entry path holds.
-fn boot_child_path(rel: &[u8], elem: &[u8], out: &mut [u8; BOOTFS_PATH_MAX]) -> Option<usize> {
-    let total = rel.len() + if rel.is_empty() { 0 } else { 1 } + elem.len();
-    if total > out.len() {
-        return None;
-    }
-    let mut at = 0;
-    out[at..at + rel.len()].copy_from_slice(rel);
-    at += rel.len();
-    if !rel.is_empty() {
-        out[at] = b'/';
-        at += 1;
-    }
-    out[at..at + elem.len()].copy_from_slice(elem);
-    Some(total)
+/// The name `bytes` as text.
+fn text(bytes: &[u8]) -> crate::Result<&str> {
+    core::str::from_utf8(bytes).map_err(|_| ERR_NOENT)
 }
 
-/// The qid the walk gives the child `elem` of the boot directory `rel`:
-/// the file entry's own qid, or the qid of the first entry under it when
-/// the child is a directory the entries imply.  A walk into a file is
-/// not a directory, and a child the image holds neither as a file nor as
-/// a directory does not exist.
-fn boot_walk(rel: &[u8], elem: &[u8]) -> crate::Result<Qid> {
-    let Some(image) = boot_image() else {
-        return Err(ERR_NOENT);
-    };
-    if !rel.is_empty() && boot_entry(image, rel).is_some() {
-        return Err(ERR_NOTDIR);
-    }
-    let mut child = [0u8; BOOTFS_PATH_MAX];
-    let len = boot_child_path(rel, elem, &mut child).ok_or(ERR_NOENT)?;
-    let child = &child[..len];
-    if let Some((index, _)) = boot_entry(image, child) {
-        return Ok(file_qid(index));
-    }
-    match boot_first_child(image, child) {
-        Some(_) => Ok(dir_qid(child)),
-        None => Err(ERR_NOENT),
-    }
-}
-
-/// The stat record of the boot file or directory `rel`: the record the
-/// Chan's qid makes, with the entry's length for a file and the last
-/// component of the path as the name.
-fn boot_stat(chan: &Chan, rel: &[u8], buf: &mut [u8]) -> crate::Result<usize> {
-    let Some(image) = boot_image() else {
-        return Err(ERR_NOENT);
-    };
-    let length = match boot_entry(image, rel) {
-        Some((_, data)) => Some(data.len() as u64),
-        None if boot_child(image, rel) => None,
-        None => return Err(ERR_NOENT),
-    };
-    let name = core::str::from_utf8(last_component(rel)).map_err(|_| ERR_NOENT)?;
-    match length {
-        Some(length) => dev::record_with_len(dev::ROOT, chan.qid(), name, length).encode(buf),
-        None => dev::record_of(dev::ROOT, chan.qid(), name).encode(buf),
-    }
-}
-
-/// The open the boot file or directory `chan` takes: a file reads and
-/// executes — the `exec` call opens with [`OEXEC`] — and nothing that
-/// writes, while a directory takes what [`dev::open_directory`] takes.
-fn boot_open(chan: &Chan, mode: u64) -> crate::Result<()> {
-    if chan.qid().is_dir() {
-        dev::open_directory(mode)
-    } else if mode == OREAD || mode == OEXEC {
-        Ok(())
-    } else {
-        Err(dev::ERR_BADARG)
-    }
-}
-
-/// The bytes of the boot file `rel`: the entry's data from the read's
-/// offset, as many bytes as the buffer and the file hold, and zero at
-/// the file's end and past it.
-fn boot_file_read(rel: &[u8], offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-    let Some(image) = boot_image() else {
-        return Err(ERR_NOENT);
-    };
-    let Some((_, data)) = boot_entry(image, rel) else {
-        return Err(ERR_NOENT);
-    };
-    let start = usize::try_from(offset).unwrap_or(data.len()).min(data.len());
-    let n = data.len().saturating_sub(start).min(buf.len());
-    buf[..n].copy_from_slice(&data[start..start + n]);
-    Ok(n)
-}
-
-/// The listing of the boot directory `rel`: the files it holds directly
-/// and the directories its entry paths imply, each listed once — a
-/// directory under the first entry that holds it — with the file's
-/// length in its record.  The listing holds at most [`BOOT_LIST_MAX`]
-/// children, and an entry whose name is not text is not listed.
-fn boot_list(rel: &[u8], offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-    let Some(image) = boot_image() else {
-        return Err(ERR_NOENT);
-    };
-    let count = bootfs::count(image).unwrap_or(0);
-    let mut kids: [(Qid, &str, u64); BOOT_LIST_MAX] =
-        [(Qid { path: 0, version: 0, ty: 0 }, "", 0); BOOT_LIST_MAX];
-    let mut dirs: [&[u8]; BOOT_LIST_MAX] = [NO_PATH; BOOT_LIST_MAX];
-    let mut dirs_len = 0;
-    let mut n = 0;
-    for index in 0..count {
-        let Some((path, data)) = bootfs::entry(image, index) else {
-            break;
-        };
-        let rest = if rel.is_empty() {
-            path
-        } else if path.len() > rel.len() && path[..rel.len()] == *rel && path[rel.len()] == b'/' {
-            &path[rel.len() + 1..]
-        } else {
-            continue;
-        };
-        match rest.iter().position(|&b| b == b'/') {
-            Some(i) => {
-                let head = &rest[..i];
-                if dirs[..dirs_len].contains(&head) {
-                    continue;
-                }
-                let text = match core::str::from_utf8(head) {
-                    Ok(text) => text,
-                    Err(_) => continue,
-                };
-                if n == BOOT_LIST_MAX {
-                    break;
-                }
-                let child_at = rel.len() + if rel.is_empty() { 0 } else { 1 } + i;
-                dirs[dirs_len] = head;
-                dirs_len += 1;
-                kids[n] = (dir_qid(&path[..child_at]), text, 0);
-                n += 1;
-            }
-            None => {
-                let text = match core::str::from_utf8(rest) {
-                    Ok(text) => text,
-                    Err(_) => continue,
-                };
-                if n == BOOT_LIST_MAX {
-                    break;
-                }
-                kids[n] = (file_qid(index), text, data.len() as u64);
-                n += 1;
-            }
-        }
-    }
-    dev::read_records_with_len(dev::ROOT, offset, buf, &kids[..n])
-}
-
-/// The empty path, for the slots a directory listing has not filled.
-const NO_PATH: &[u8] = &[];
-
-/// The last component of the path `rel`: the bytes after its last `/`,
-/// or the whole path when it holds none.
-pub(crate) fn last_component(rel: &[u8]) -> &[u8] {
-    match rel.iter().rposition(|&b| b == b'/') {
-        Some(i) => &rel[i + 1..],
-        None => rel,
+/// The last component of `path`: the bytes after its last `/`, or the whole
+/// path when it holds none or is `/` itself.
+pub(crate) fn last_component(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) if path.len() > 1 => &path[i + 1..],
+        _ => path,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::namespace::{Nspace, lookup};
 
     /// The root holds the nine directories and nothing else, and a walk
-    /// into any of them gives a directory qid on the device that serves
-    /// it: the console for `dev`, the root for the rest.
+    /// into any of them gives its directory qid: the console serves the
+    /// `dev` directory's files through the name space, and the root
+    /// serves the rest, all of them empty.
     #[test]
     fn the_root_holds_nine_directories() {
-        let root = lookup(b"/").expect("the root walks");
+        let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
         for (name, path) in [
             ("dev", 1u64),
             ("boot", 2),
@@ -505,91 +254,22 @@ mod tests {
         assert!(Devroot.walk(&root, b"nope").is_err());
     }
 
-    /// The walk finds the Chan a path names: the root itself, the dev
-    /// directory on the console device under the one qid the root gives
-    /// it, the console's files, and the empty directories on the root.
-    /// Every Chan is named with the whole path walked so far.
-    #[test]
-    fn the_walk_finds_the_chan_a_path_names() {
-        let root = lookup(b"/").expect("the root walks");
-        assert_eq!(root.dev(), dev::ROOT);
-        assert_eq!(root.qid(), root_qid());
-        assert_eq!(root.name(), b"/");
-
-        let dev = lookup(b"/dev").expect("dev walks");
-        assert_eq!(dev.dev(), dev::CONSOLE);
-        assert_eq!(dev.qid(), dir(1));
-        assert_eq!(dev.qid(), Devroot.walk(&root, b"dev").expect("the root holds dev"));
-        assert!(dev.qid().is_dir());
-        assert_eq!(dev.name(), b"/dev");
-
-        let cons = lookup(b"/dev/cons").expect("cons walks");
-        assert_eq!(cons.dev(), dev::CONSOLE);
-        assert_eq!(cons.qid().path, 1);
-        assert_eq!(cons.name(), b"/dev/cons");
-
-        for (name, walked) in [(b"/dev/null", "/dev/null"), (b"/dev/zero", "/dev/zero")] {
-            let chan = lookup(name).expect("the console holds it");
-            assert_eq!(chan.dev(), dev::CONSOLE);
-            assert_eq!(chan.name(), walked.as_bytes());
-        }
-
-        let bin = lookup(b"/bin").expect("bin walks");
-        assert_eq!(bin.dev(), dev::ROOT);
-        assert!(bin.qid().is_dir());
-        assert_eq!(bin.name(), b"/bin");
-    }
-
-    /// A `..` climbs back out of the element before it, lexically: the
-    /// Chan the parent directory was walked to comes back, with its own
-    /// device and qid, and the walked name loses the element.  A `..`
-    /// above the root stays at the root.
-    #[test]
-    fn the_walk_climbs_back_out_of_dotdot() {
-        let bin = lookup(b"/dev/../bin").expect("the climb walks");
-        assert_eq!(bin.dev(), dev::ROOT);
-        assert_eq!(bin.qid(), dir(3));
-        assert_eq!(bin.name(), b"/bin");
-
-        let dev = lookup(b"/dev/..").expect("the climb walks");
-        assert_eq!(dev.dev(), dev::ROOT);
-        assert_eq!(dev.qid(), root_qid());
-        assert_eq!(dev.name(), b"/");
-
-        let root = lookup(b"/dev/../../..").expect("the climb walks");
-        assert_eq!(root.qid(), root_qid());
-        assert_eq!(root.name(), b"/");
-
-        let cons = lookup(b"/dev/../dev/cons").expect("the way back in walks");
-        assert_eq!(cons.dev(), dev::CONSOLE);
-        assert_eq!(cons.qid().path, 1);
-        assert_eq!(cons.name(), b"/dev/cons");
-
-        assert!(lookup(b"/dev/../cons").is_err());
-    }
-
-    /// Empty elements and `.` are skipped and a trailing slash walks the
-    /// same Chan, while a relative path, an empty path and a path over
-    /// the limit are refused.
-    #[test]
-    fn the_walk_skips_what_says_nothing_and_refuses_the_rest() {
-        assert_eq!(lookup(b"/dev//cons").expect("walks").qid().path, 1);
-        assert_eq!(lookup(b"/./dev/./cons").expect("walks").qid().path, 1);
-        assert_eq!(lookup(b"/dev/cons/").expect("walks").qid().path, 1);
-
-        assert!(lookup(b"dev/cons").is_err());
-        assert!(lookup(b"").is_err());
-        let long = [b'/'; PATH_MAX + 1];
-        assert!(lookup(&long).is_err());
-    }
-
     /// A name the device does not hold is refused, and so is a walk into
     /// one of the empty directories.
     #[test]
-    fn the_walk_refuses_what_is_not_there() {
-        assert!(lookup(b"/nope").is_err());
-        assert!(lookup(b"/dev/nope").is_err());
-        assert!(lookup(b"/bin/nope").is_err());
+    fn the_root_refuses_what_is_not_there() {
+        let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
+        let bin = Chan::new(dev::ROOT, dir(3), b"/bin").expect("there is memory");
+        assert!(Devroot.walk(&root, b"dev").is_ok());
+        assert!(Devroot.walk(&root, b"nope").is_err());
+        assert!(Devroot.walk(&bin, b"nope").is_err());
+    }
+
+    /// The Chan the path names in a group with no mounts: the boot
+    /// archive serves under the root's own tree, where the name space
+    /// mounts nothing, so the walk is the root's walk.
+    fn boot_lookup(path: &[u8]) -> crate::Result<alloc::sync::Arc<Chan>> {
+        lookup(&Nspace::new(), path, true)
     }
 
     /// Pack `entries` into a boot image and hand it to [`set_boot`],
@@ -609,15 +289,101 @@ mod tests {
         ninep::HEADER_LEN + name.len() + 1 + 3 * (dev::OWNER.len() + 1)
     }
 
+    /// The names a read of the directory at `path` lists.
+    fn names(ns: &Nspace, path: &[u8]) -> alloc::vec::Vec<alloc::string::String> {
+        let chan = lookup(ns, path, true).and_then(|chan| dev::open(chan, OREAD));
+        let chan = chan.expect("the directory opens");
+        let mut buf = [0u8; 1024];
+        let n = dev::read(&chan, 0, &mut buf).expect("the directory reads");
+        let mut names = alloc::vec::Vec::new();
+        let mut at = 0;
+        while at < n {
+            let rec = ninep::Stat::decode(&buf[at..n]).expect("the record decodes");
+            names.push(rec.name.into());
+            at += record_len(rec.name);
+        }
+        names
+    }
+
+    /// The bytes of the file at `path`.
+    fn contents(ns: &Nspace, path: &[u8]) -> alloc::vec::Vec<u8> {
+        let chan = lookup(ns, path, true).expect("the file walks");
+        let chan = dev::open(chan, OREAD).expect("the file opens");
+        let mut buf = [0u8; 64];
+        let n = dev::read(&chan, 0, &mut buf).expect("the file reads");
+        buf[..n].to_vec()
+    }
+
+    /// The root's directories are empty until something is bound onto them,
+    /// and `/` has a stat of its own.
+    #[test]
+    fn the_empty_directories_hold_nothing() {
+        let ns = Nspace::new();
+        for (_, name) in ROOT_CHILDREN.iter().filter(|(qid, _)| qid.path != BOOT_PATH) {
+            let path = [b"/", name.as_bytes()].concat();
+            assert!(names(&ns, &path).is_empty());
+            for child in [&b"/dev"[..], b"/bin", b"/nope"] {
+                let path = [&path, child].concat();
+                assert_eq!(lookup(&ns, &path, true).err(), Some(ERR_NOENT));
+            }
+        }
+        assert_eq!(names(&ns, b"/").len(), ROOT_CHILDREN.len());
+        let mut buf = [0u8; dev::RECORD_MAX];
+        let n =
+            dev::stat(&Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory"), &mut buf)
+                .expect("it stats");
+        assert_eq!(ninep::Stat::decode(&buf[..n]).expect("the record decodes").name, "/");
+    }
+
+    /// A boot file is served by its qid, whatever name reached it: below a
+    /// bind of a boot directory at any depth, and below a bind onto a boot
+    /// directory.
+    #[test]
+    fn a_bind_moves_the_boot_files() {
+        let _lock = crate::proc::lock_for_test();
+        set_test_boot(&[
+            ("bin/echo", b"echo"),
+            ("bin/aux/deep/halt", b"halt"),
+            ("bin/aux/init", b"init"),
+            ("lib/motd", b"motd"),
+        ]);
+        let ns = Nspace::new();
+        let bind = |new: &[u8], old: &[u8]| {
+            let new = lookup(&ns, new, true).expect("new walks");
+            let old = lookup(&ns, old, false).expect("old walks");
+            ns.bind(&new, &old, crate::syscall::MREPL).expect("the bind takes");
+        };
+
+        bind(b"/boot", b"/mnt");
+        assert_eq!(names(&ns, b"/mnt"), ["bin", "lib"]);
+        assert_eq!(names(&ns, b"/mnt/bin"), ["echo", "aux"]);
+        assert_eq!(names(&ns, b"/mnt/bin/aux"), ["deep", "init"]);
+        assert_eq!(contents(&ns, b"/mnt/bin/aux/deep/halt"), b"halt");
+        assert_eq!(contents(&ns, b"/mnt/lib/motd"), b"motd");
+
+        bind(b"/boot/lib", b"/boot/bin/aux");
+        assert_eq!(names(&ns, b"/boot/bin/aux"), ["motd"]);
+        assert_eq!(contents(&ns, b"/boot/bin/aux/motd"), b"motd");
+        assert!(lookup(&ns, b"/boot/bin/aux/init", true).is_err());
+
+        bind(b"/tmp", b"/boot/bin");
+        assert!(names(&ns, b"/boot/bin").is_empty());
+        assert!(lookup(&ns, b"/boot/bin/echo", true).is_err());
+        set_boot(&[]);
+    }
+
     /// The boot archive serves under `/boot`: the walk finds the files
     /// and the directories the entries imply, the stat carries the
     /// file's length, the reads return the bytes and the listings, and
-    /// the writes fail — while a corrupted image serves nothing and a
+    /// the writes fail — a boot file is served by its qid under the name
+    /// a bind gave it too, and a corrupted image serves nothing while a
     /// missing one serves the paths as missing.
     #[test]
     fn the_boot_archive_serves_under_boot() {
-        assert!(lookup(b"/boot/bin/echo").is_err());
-        assert!(lookup(b"/boot/lib").is_err());
+        let _lock = crate::proc::lock_for_test();
+        set_boot(&[]);
+        assert!(boot_lookup(b"/boot/bin/echo").is_err());
+        assert!(boot_lookup(b"/boot/lib").is_err());
 
         let image = set_test_boot(&[
             ("bin/echo", b"echo bytes"),
@@ -625,27 +391,26 @@ mod tests {
             ("lib/motd", b"message of the day\n"),
         ]);
 
-        let boot = lookup(b"/boot").expect("boot walks");
+        let boot = boot_lookup(b"/boot").expect("boot walks");
         assert_eq!(boot.qid(), dir(2));
         assert!(boot.qid().is_dir());
         assert_eq!(boot.dev(), dev::ROOT);
 
-        let bin = lookup(b"/boot/bin").expect("bin walks");
+        let bin = boot_lookup(b"/boot/bin").expect("bin walks");
         assert!(bin.qid().is_dir());
-        assert_eq!(bin.qid(), dir_qid(b"bin"));
         assert_eq!(bin.name(), b"/boot/bin");
 
-        let echo = lookup(b"/boot/bin/echo").expect("echo walks");
+        let echo = boot_lookup(b"/boot/bin/echo").expect("echo walks");
         assert!(!echo.qid().is_dir());
-        assert_eq!(echo.qid().path, BOOT_QID_BASE);
+        assert_eq!(echo.qid().path, BOOT_FILE_BASE);
         assert_eq!(echo.name(), b"/boot/bin/echo");
 
-        let motd = lookup(b"/boot/lib/motd").expect("motd walks");
-        assert_eq!(motd.qid().path, BOOT_QID_BASE + 2);
+        let motd = boot_lookup(b"/boot/lib/motd").expect("motd walks");
+        assert_eq!(motd.qid().path, BOOT_FILE_BASE + 2);
 
-        assert!(lookup(b"/boot/bin/echo/x").is_err());
-        assert!(lookup(b"/boot/bin/nope").is_err());
-        assert!(lookup(b"/boot/nope").is_err());
+        assert!(boot_lookup(b"/boot/bin/echo/x").is_err());
+        assert!(boot_lookup(b"/boot/bin/nope").is_err());
+        assert!(boot_lookup(b"/boot/nope").is_err());
 
         let mut buf = [0u8; dev::RECORD_MAX];
         let n = dev::stat(&echo, &mut buf).expect("the file stats");
@@ -661,13 +426,13 @@ mod tests {
         assert!(rec.qid.is_dir());
         assert_eq!(rec.qid, bin.qid());
 
-        assert_eq!(Devroot.open(&echo, OREAD), Ok(()));
-        assert_eq!(Devroot.open(&echo, OEXEC), Ok(()));
-        assert!(Devroot.open(&echo, crate::syscall::OWRITE).is_err());
-        assert!(Devroot.open(&echo, crate::syscall::ORDWR).is_err());
-        assert_eq!(Devroot.open(&bin, OREAD), Ok(()));
-        assert!(Devroot.open(&bin, crate::syscall::OWRITE).is_err());
-        assert_eq!(Devroot.open(&boot, OREAD), Ok(()));
+        assert!(Devroot.open(echo.clone(), OREAD).is_ok());
+        assert!(Devroot.open(echo.clone(), OEXEC).is_ok());
+        assert!(Devroot.open(echo.clone(), crate::syscall::OWRITE).is_err());
+        assert!(Devroot.open(echo.clone(), crate::syscall::ORDWR).is_err());
+        assert!(Devroot.open(bin.clone(), OREAD).is_ok());
+        assert!(Devroot.open(bin.clone(), crate::syscall::OWRITE).is_err());
+        assert!(Devroot.open(boot.clone(), OREAD).is_ok());
 
         let mut buf = [0u8; 64];
         let n = Devroot.read(&echo, 0, &mut buf).expect("the file reads");
@@ -682,11 +447,11 @@ mod tests {
         assert_eq!(n, record_len("bin") + record_len("lib"));
         let first = ninep::Stat::decode(&buf).expect("the first record decodes");
         assert_eq!(first.name, "bin");
-        assert_eq!(first.qid, dir_qid(b"bin"));
+        assert_eq!(first.qid, bin.qid());
         let second =
             ninep::Stat::decode(&buf[record_len("bin")..]).expect("the second record decodes");
         assert_eq!(second.name, "lib");
-        assert_eq!(second.qid, dir_qid(b"lib"));
+        assert_eq!(second.qid, boot_lookup(b"/boot/lib").expect("lib walks").qid());
 
         let n = Devroot.read(&bin, 0, &mut buf).expect("the listing reads");
         assert_eq!(n, record_len("echo") + record_len("init"));
@@ -701,12 +466,26 @@ mod tests {
         assert!(Devroot.write(&echo, 0, b"x").is_err());
         assert!(Devroot.write(&bin, 0, b"x").is_err());
 
+        let bound = Chan::new(dev::ROOT, echo.qid(), b"/bin/echo").expect("there is memory");
+        let mut buf = [0u8; dev::RECORD_MAX];
+        let n = dev::stat(&bound, &mut buf).expect("the bound file stats");
+        let rec = ninep::Stat::decode(&buf[..n]).expect("the record decodes");
+        assert_eq!(rec.name, "echo");
+        assert_eq!(rec.length, b"echo bytes".len() as u64);
+        assert_eq!(rec.qid, echo.qid());
+        assert!(Devroot.open(bound.clone(), OREAD).is_ok());
+        assert!(Devroot.open(bound.clone(), OEXEC).is_ok());
+        assert!(Devroot.open(bound.clone(), crate::syscall::OWRITE).is_err());
+        let n = Devroot.read(&bound, 0, &mut buf).expect("the bound file reads");
+        assert_eq!(&buf[..n], &b"echo bytes"[..]);
+
         let mut broken = image.to_vec();
         broken[crate::bootfs::BOOTFS_HEADER] = 0;
         set_boot(alloc::boxed::Box::leak(broken.into_boxed_slice()));
-        assert!(lookup(b"/boot/bin/echo").is_err());
-        assert!(lookup(b"/boot/lib/motd").is_err());
-        let boot = lookup(b"/boot").expect("boot walks");
+        assert!(boot_lookup(b"/boot/bin/echo").is_err());
+        assert!(boot_lookup(b"/boot/lib/motd").is_err());
+        let boot = boot_lookup(b"/boot").expect("boot walks");
         assert_eq!(Devroot.read(&boot, 0, &mut buf).expect("the listing reads"), 0);
+        assert!(Devroot.open(bound.clone(), OREAD).is_err());
     }
 }

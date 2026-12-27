@@ -76,6 +76,7 @@ use core::sync::atomic::Ordering;
 
 use crate::arch::{AddrSpace, ArchContext, KStackHandle};
 use crate::chan::Chan;
+use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
@@ -298,6 +299,20 @@ pub(crate) struct Proc {
     /// Chan out of its slot and drops it with interrupts enabled and no
     /// lock held, as it does its [`fdg`](Proc::fdg).
     cwd: Option<Arc<Chan>>,
+    /// The name-space group the process's paths look through and `bind`
+    /// changes, shared by reference count with the children a fork gives
+    /// it to: a fork without `RFNAMEG` shares the group itself, one with
+    /// it copies the table, and one with `RFCNAMEG` takes a fresh boot
+    /// group.  A user process [`uproc_args`] makes starts with the boot
+    /// group; a kernel process holds none.
+    ns: Option<Arc<crate::namespace::Nspace>>,
+    /// The group of environment variables the process sees under `/env`,
+    /// shared by reference count with the children a fork gives it to: a fork
+    /// without `RFENVG` shares the group itself, one with it copies the
+    /// variables, and one with `RFCENVG` starts an empty group.  A user
+    /// process [`uproc_args`] makes starts with an empty group; a kernel
+    /// process holds none.
+    env: Option<Arc<EnvGroup>>,
     /// The last error the process's calls set, copied out by `errstr`.
     errstr: ErrStr,
 }
@@ -324,6 +339,8 @@ impl Proc {
             aspace: None,
             fdg: None,
             cwd: None,
+            ns: None,
+            env: None,
             errstr: ErrStr::new(),
         }
     }
@@ -417,6 +434,14 @@ pub fn is_dead(pid: Pid) -> bool {
     })
 }
 
+/// Whether the process `pid` is asleep, for a self-test that waits until
+/// another process has blocked.
+pub fn is_asleep(pid: Pid) -> bool {
+    TABLE.with(|table| {
+        table.slot_of(pid).is_some_and(|idx| table.procs[idx].state == State::Sleeping)
+    })
+}
+
 /// The segments of the process running on this CPU, a copy taken under
 /// the table lock: the fixed view of its user memory, which the checked
 /// user memory access in [`crate::umem`] validates ranges against.  A
@@ -465,6 +490,31 @@ pub fn current_cwd() -> Option<Arc<Chan>> {
         let idx = table.slot_of(me).expect("current_cwd: process has no slot");
         table.procs[idx].cwd.clone()
     })
+}
+
+/// The name-space group of the process running on this CPU, a copy of the
+/// `Arc` taken under the table lock.  Panics when no process runs, or when
+/// the one that does is a kernel process, which has no group: every user
+/// process holds one until it ends.
+pub fn current_ns() -> Arc<crate::namespace::Nspace> {
+    let me = up().expect("current_ns: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_ns: process has no slot");
+        table.procs[idx].ns.clone()
+    })
+    .expect("current_ns: process has no name-space group")
+}
+
+/// The environment group of the process running on this CPU, a copy of the
+/// `Arc` taken under the table lock.  Panics when no process runs, or when the
+/// one that does is a kernel process, which has no group.
+pub fn current_env() -> Arc<EnvGroup> {
+    let me = up().expect("current_env: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_env: process has no slot");
+        table.procs[idx].env.clone()
+    })
+    .expect("current_env: process has no environment group")
 }
 
 /// Set the current directory of the process running on this CPU to `cwd`,
@@ -547,6 +597,17 @@ pub(crate) fn reset_for_test() {
     mach().current.store(NO_PROCESS, Ordering::Relaxed);
     mach().preempt_due.store(false, Ordering::Relaxed);
     mach().slice_ticks.store(0, Ordering::Relaxed);
+}
+
+/// Make a user process with an empty descriptor group and make it this CPU's
+/// running one, returning the group.
+#[cfg(test)]
+pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
+    let group = FdGroup::shared().expect("there is memory");
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let pid = uproc(name, aspace, Segments::new(), 0, 0, Some(Arc::clone(&group)));
+    mach().current.store(pid, Ordering::Relaxed);
+    group
 }
 
 #[cfg(test)]

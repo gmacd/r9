@@ -75,6 +75,12 @@ impl<T> QLock<T> {
         result
     }
 
+    /// Whether a process holds the lock, for a test that must not wait for it.
+    #[cfg(test)]
+    pub(crate) fn is_held(&self) -> bool {
+        self.inner.with(|inner| inner.held)
+    }
+
     /// Take the lock, joining the queue and sleeping until it is this
     /// process's turn.  Never returns with the lock untaken.  A waiter at
     /// the head of the queue finds the lock free, for a release frees it

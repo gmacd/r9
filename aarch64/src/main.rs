@@ -215,10 +215,10 @@ fn boot_process(_arg: usize) {
 /// three opens of `/dev/cons` the kernel makes for it, so it reads the
 /// console on 0 and writes it on 1 and 2.
 fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
+    let ns = port::namespace::boot().expect("there is memory");
     let open_cons = |mode: u64| {
-        let chan = port::devroot::lookup(b"/dev/cons").expect("the console walks");
-        port::dev::open(&chan, mode).expect("the console opens");
-        chan
+        let chan = port::namespace::lookup(&ns, b"/dev/cons", true).expect("the console walks");
+        port::dev::open(chan, mode).expect("the console opens")
     };
     alloc::sync::Arc::new(port::fd::FdGroup::with_std(
         open_cons(port::syscall::OREAD),
@@ -233,8 +233,8 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
 /// the process table keeps for it.  The used bytes of the page allocator and
 /// of the kernel heap must return to where they began once init is collected:
 /// init collects its children before it exits, and a child that leaks a page
-/// of its fork, or a reference that keeps a Chan or a descriptor group on the
-/// heap, fails the boot check.
+/// of its fork, or a reference that keeps a Chan, a descriptor group or a
+/// name-space group on the heap, fails the boot check.
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
@@ -593,6 +593,13 @@ const USER_CODE_READ: &[u8] = &[
     0x08, 0x01, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0xfb, 0xff, 0xff, 0x17,
 ];
 
+/// The user self-test's pipe reader: [`USER_CODE_READ`] with `mov x3, #0`, a
+/// `pread` at offset 0.
+const USER_CODE_READ_AT: &[u8] = &[
+    0xe1, 0x0b, 0x40, 0xd1, 0x00, 0x00, 0x80, 0xd2, 0x02, 0x00, 0x84, 0xd2, 0x03, 0x00, 0x80, 0xd2,
+    0x08, 0x01, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0xfb, 0xff, 0xff, 0x17,
+];
+
 /// The user self-test's failing exec: `sub x2, sp, #0x400`, then in a loop
 /// `mov x0, #0x2ff2`, `mov x1, #14`, `mov x3, #64`, `mov x8, #17` and
 /// `svc #0`, an `exec` of [`EXEC_PATH`], which the data segment ends with,
@@ -762,8 +769,9 @@ const KILL_ROUNDS: usize = 8;
 /// One is killed before it first runs, and one asleep in `sleep`.  Then
 /// [`KILL_ROUNDS`] are killed in a loop of `pread`s of the one Chan they all
 /// share, and as many in a loop of failing `exec`s, each after 10 ms, when
-/// the tick has preempted it wherever it was.  A lock left held stops the
-/// next round, or init, whose own reads and execs follow.
+/// the tick has preempted it wherever it was.  Then
+/// [`kill_in_pipe_selftest`] runs.  A lock left held stops the next round, or
+/// init, whose own reads and execs follow.
 fn kill_in_call_selftest() {
     kill_and_collect(user_selftest_proc("unrun", USER_CODE_SPIN, None, None));
 
@@ -771,7 +779,11 @@ fn kill_in_call_selftest() {
     port::sleep::sleep_ms(10);
     kill_and_collect(sleeper);
 
-    let zero = || port::devroot::lookup(b"/dev/zero").expect("the zero file walks");
+    let ns = port::namespace::boot().expect("there is memory");
+    let zero = || {
+        let chan = port::namespace::lookup(&ns, b"/dev/zero", true).expect("the zero file walks");
+        port::dev::open(chan, port::syscall::OREAD).expect("the zero file opens")
+    };
     let fdg = alloc::sync::Arc::new(port::fd::FdGroup::with_std(zero(), zero(), zero()));
     for _ in 0..KILL_ROUNDS {
         let reader = user_selftest_proc("ureader", USER_CODE_READ, None, Some(fdg.clone()));
@@ -783,12 +795,48 @@ fn kill_in_call_selftest() {
         port::sleep::sleep_ms(10);
         kill_and_collect(execer);
     }
+    kill_in_pipe_selftest();
+}
+
+/// Kill two processes blocked in `pread`s at an explicit offset, which take
+/// no turns on the Chan, of one empty pipe: one sleeps for data and the other
+/// for its turn.  The kills wake neither; the close of the other end does,
+/// and both end with `killed`.
+fn kill_in_pipe_selftest() {
+    let (read_end, write_end) =
+        port::devpipe::make().expect("user: self-test failed: the kill pipe was not made");
+    let readers = [(); 2].map(|_| {
+        let end = || read_end.clone();
+        let fdg = alloc::sync::Arc::new(port::fd::FdGroup::with_std(end(), end(), end()));
+        let reader = user_selftest_proc("upipereader", USER_CODE_READ_AT, None, Some(fdg));
+        while !port::proc::is_asleep(reader) {
+            port::proc::yield_now();
+        }
+        reader
+    });
+    for reader in readers {
+        port::proc::kill(reader);
+        assert!(
+            port::proc::is_asleep(reader),
+            "user: self-test failed: a kill woke a reader of a pipe"
+        );
+    }
+    drop(write_end);
+    for reader in readers {
+        collect_killed(reader);
+    }
 }
 
 /// Kill the user process `pid`, a child of the caller, wait for it, and
 /// check it died with `killed`.
 fn kill_and_collect(pid: port::proc::Pid) {
     port::proc::kill(pid);
+    collect_killed(pid);
+}
+
+/// Wait for the killed process `pid`, a child of the caller, and check it
+/// died with `killed`.
+fn collect_killed(pid: port::proc::Pid) {
     let (died, reason) = port::proc::wait(pid).expect("the killed child died");
     assert_eq!(died, pid);
     assert!(
