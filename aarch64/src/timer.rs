@@ -2,8 +2,10 @@
 //!
 //! The tick handler adds one period to the compare value rather than the
 //! period to the counter, so the tick rate does not drift with interrupt
-//! latency.  The monotonic clock is read from the counter, which never runs
-//! backwards.
+//! latency.  Ticks that fall due while interrupts are masked or the machine is
+//! stalled are not lost: they are taken one after another until the compare
+//! value is ahead of the counter again.  The monotonic clock is read from the
+//! counter, which never runs backwards.
 //!
 //! The registers are in the Arm ARM, DDI 0487 M.d, D24.10: CNTFRQ_EL0
 //! (D24.10.1), CNTVCT_EL0 (D24.10.26), CNTV_CTL_EL0 (D24.10.28), and
@@ -32,13 +34,13 @@ const VIRTUAL_TIMER_ENTRY: usize = 2;
 /// the compare value.
 const CTL_ENABLE: u64 = 1;
 
-/// The number of ticks the self-test waits for.  At `HZ` ticks per second
-/// this is 100 ms.
+/// The number of ticks the self-test waits for.
 const SELFTEST_TICKS: u64 = 12;
 
-/// How long the self-test waits for the ticks, in nanoseconds, before
-/// failing.
-const SELFTEST_SPIN_BUDGET: u64 = 5_000_000_000;
+/// How many times in a row the self-test may find the same tick overdue before
+/// failing.  It counts looks rather than time, so it is not used up while the
+/// machine is stalled.
+const SELFTEST_OVERDUE_LOOKS: u64 = 10_000_000;
 
 static FREQ: AtomicU64 = AtomicU64::new(0);
 static PERIOD: AtomicU64 = AtomicU64::new(0);
@@ -223,25 +225,85 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     Ok(())
 }
 
-/// Wait for the tick count to advance by [`SELFTEST_TICKS`] and check against
-/// the counter that this took between 90 and 200 ms.  The ticks need IRQ
-/// unmasked to arrive.
-pub fn selftest() {
-    let start_ticks = ticks();
-    let start_ns = monotonic_ns();
+/// The timer's state at one moment, with no tick between the readings.
+#[derive(Clone, Copy)]
+struct Snapshot {
+    /// The count before the other readings.
+    before: u64,
+    ticks: u64,
+    compare: u64,
+    /// The count after the other readings.
+    after: u64,
+}
 
-    while ticks().wrapping_sub(start_ticks) < SELFTEST_TICKS {
-        if monotonic_ns().wrapping_sub(start_ns) > SELFTEST_SPIN_BUDGET {
-            break;
-        }
-        spin_loop();
+impl Snapshot {
+    /// Read the timer with IRQ masked.
+    fn take() -> Self {
+        let status = port::arch::splhi();
+        let before = counter_in_order();
+        let ticks = ticks();
+        let compare = read_compare();
+        let after = counter_in_order();
+        port::arch::splx(status);
+        Self { before, ticks, compare, after }
     }
 
-    let elapsed_ns = monotonic_ns().wrapping_sub(start_ns);
-    assert!(
-        (90_000_000..=200_000_000).contains(&elapsed_ns),
-        "timer self-test: {SELFTEST_TICKS} ticks took {elapsed_ns} ns, expected 90000000-200000000 ns"
-    );
+    /// Whether the next tick is due but not yet taken.
+    fn is_overdue(&self) -> bool {
+        self.after >= self.compare
+    }
+
+    /// Check this snapshot against an earlier one: the count has not gone
+    /// backwards, the compare value has moved exactly one period per tick, and
+    /// the last tick was not taken before it was due.
+    fn check_since(&self, earlier: &Self, period: u64) -> Result<()> {
+        if self.before < earlier.after || self.after < self.before {
+            return Err("the counter went backwards");
+        }
+        let ticks = self.ticks.wrapping_sub(earlier.ticks);
+        if self.compare.wrapping_sub(earlier.compare) != ticks.wrapping_mul(period) {
+            return Err("the compare value did not move one period per tick");
+        }
+        if self.before < self.compare.wrapping_sub(period) {
+            return Err("a tick came before it was due");
+        }
+        Ok(())
+    }
+}
+
+/// Wait for [`SELFTEST_TICKS`] ticks, checking every [`Snapshot`] against the
+/// one before and that the monotonic clock does not go backwards.  A tick that
+/// is due but never comes fails the test.  No check depends on how long the
+/// ticks take.  The ticks need IRQ unmasked to arrive.
+pub fn selftest() {
+    let period = tick_period(frequency());
+    let start = Snapshot::take();
+    let mut last = start;
+    let mut last_ns = monotonic_ns();
+    let mut overdue_looks = 0;
+
+    while last.ticks.wrapping_sub(start.ticks) < SELFTEST_TICKS {
+        spin_loop();
+        let now = Snapshot::take();
+        if let Err(err) = now.check_since(&last, period) {
+            panic!("timer self-test: {err}");
+        }
+        let now_ns = monotonic_ns();
+        assert!(now_ns >= last_ns, "timer self-test: the clock went from {last_ns} to {now_ns} ns");
+
+        if now.ticks != last.ticks {
+            overdue_looks = 0;
+        } else if now.is_overdue() {
+            overdue_looks += 1;
+        }
+        assert!(
+            overdue_looks < SELFTEST_OVERDUE_LOOKS,
+            "timer self-test: tick {} of {SELFTEST_TICKS} never came",
+            now.ticks.wrapping_sub(start.ticks) + 1
+        );
+        last = now;
+        last_ns = now_ns;
+    }
 
     println!("timer: self-test ok");
 }
@@ -273,6 +335,30 @@ mod tests {
         assert_eq!(counter_to_ns(QEMU_FREQ, QEMU_FREQ), 1_000_000_000);
         assert_eq!(counter_to_ns(QEMU_FREQ + QEMU_FREQ / 2, QEMU_FREQ), 1_500_000_000);
         assert_eq!(counter_to_ns(12 * tick_period(QEMU_FREQ), QEMU_FREQ), 99_999_936);
+    }
+
+    #[test]
+    fn a_burst_of_overdue_ticks_passes_the_self_test() {
+        let start = Snapshot { before: 1000, ticks: 5, compare: 1090, after: 1001 };
+        let stalled = Snapshot { before: 9000, ticks: 5, compare: 1090, after: 9001 };
+        let caught_up = Snapshot { before: 9002, ticks: 85, compare: 9090, after: 9003 };
+        assert!(!start.is_overdue());
+        assert!(stalled.is_overdue());
+        assert!(stalled.check_since(&start, 100).is_ok());
+        assert!(caught_up.check_since(&stalled, 100).is_ok());
+        assert!(!caught_up.is_overdue());
+    }
+
+    #[test]
+    fn a_faulty_timer_fails_the_self_test() {
+        let start = Snapshot { before: 1000, ticks: 5, compare: 1090, after: 1001 };
+        let half_a_period = Snapshot { before: 1100, ticks: 6, compare: 1140, after: 1101 };
+        let not_rearmed = Snapshot { before: 1100, ticks: 6, compare: 1090, after: 1101 };
+        let early = Snapshot { before: 1080, ticks: 6, compare: 1190, after: 1081 };
+        let backwards = Snapshot { before: 999, ticks: 5, compare: 1090, after: 1002 };
+        for faulty in [half_a_period, not_rearmed, early, backwards] {
+            assert!(faulty.check_since(&start, 100).is_err());
+        }
     }
 
     #[test]
