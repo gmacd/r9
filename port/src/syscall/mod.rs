@@ -1,0 +1,99 @@
+//! The system call path: the numbers of the calls and the dispatch the
+//! machine calls with the number and up to six arguments, returning the
+//! value for the user's x0.
+//!
+//! The numbers come from `lib/syscalls.rs`, the one file both this
+//! dispatch and the user runtime's stubs include, so the two sides cannot
+//! drift apart.
+//!
+//! The convention on aarch64: the number comes in x8, the arguments in
+//! x0-x5, the result in x0, and the call is an `svc #0`.  An unknown
+//! number ends the process with `sys: bad syscall`.  A call that fails
+//! returns -1 and sets the process's error string, which the `errstr`
+//! call copies out.
+//!
+//! [`exits`] ends the process with the message it reads from user memory,
+//! a pointer and a byte length, as the reason its parent collects, so it
+//! never returns; the machine's trap path runs the dispatch with the
+//! process's address space loaded, which is what the checked user memory
+//! access reads through.  [`rfork`] and the `await` call return their
+//! value like any other call.
+
+include!("../../../lib/syscalls.rs");
+
+/// The most bytes the `exits` message carries.
+const EXITS_MSG_LEN: usize = 64;
+
+/// The value a failed call returns: -1 in the caller's x0.
+const ERR: u64 = u64::MAX;
+
+/// The most bytes the `await` wait message `<pid> <message>` carries: the
+/// pid in decimal, a space, and a [`DeathReason`](crate::proc::DeathReason)'s
+/// whole buffer.
+const AWAIT_MSG_LEN: usize = 24 + 1 + crate::proc::DEATH_REASON_LEN;
+
+/// The most bytes a read or a write moves through the kernel: the calls
+/// read and write the device through a buffer of this size on the kernel
+/// stack, and a request longer than it is a short transfer of this many
+/// bytes.
+const IOUNIT: usize = 8 * 1024;
+
+/// The most bytes the `exec` call reads of an image into its kernel
+/// buffer: an image with bytes past the buffer fails.
+const EXEC_IMAGE_MAX: usize = 4 * 1024 * 1024;
+
+/// The most bytes the `exec` call's arguments carry between them: the
+/// argument bytes the call copies out of the caller's memory.
+const EXEC_ARGS_MAX: usize = 8 * 1024;
+
+mod exec;
+mod file;
+mod process;
+
+use exec::*;
+use file::*;
+use process::*;
+
+/// Dispatch the system call `number` with `args`, the arguments in the
+/// user's x0-x5, and `frame`, the machine's opaque handle to the trap
+/// frame of this call — the frame a call that makes a child builds the
+/// child's saved state from — and return the value for the user's x0.  An
+/// unknown number ends the process with `sys: bad syscall`, and [`exits`]
+/// ends the process with its message, so those two calls do not return;
+/// every other call returns its value, or [`ERR`] with the process's
+/// error string set.
+pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
+    match number {
+        EXITS => exits(args[0], args[1]),
+        RFORK => rfork(args[0], frame),
+        AWAIT => r#await(args[0], args[1]),
+        BRK => brk(args[0]),
+        SLEEP => sleep(args[0]),
+        NSEC => nsec(),
+        OPEN => open(args[0], args[1], args[2]),
+        CLOSE => close(args[0]),
+        PREAD => pread(args[0], args[1], args[2], args[3]),
+        PWRITE => pwrite(args[0], args[1], args[2], args[3]),
+        SEEK => seek(args[0], args[1], args[2]),
+        ERRSTR => errstr(args[0], args[1]),
+        STATH => stath(args[0], args[1], args[2], args[3]),
+        FSTAT => fstat(args[0], args[1], args[2]),
+        CHDIR => chdir(args[0], args[1]),
+        FD2PATH => fd2path(args[0], args[1], args[2]),
+        DUP => dup(args[0], args[1]),
+        EXEC => exec(args[0], args[1], args[2], args[3]),
+        _ => unknown(),
+    }
+}
+
+/// Fail the running process's call: set its error string to `msg` and
+/// return [`ERR`], the value a failed call returns.  Every failing call
+/// comes back through here, so the `errstr` call always has the last
+/// error the process met.
+fn failed(msg: &str) -> u64 {
+    crate::proc::set_errstr(msg);
+    ERR
+}
+
+#[cfg(test)]
+mod tests;

@@ -11,5 +11,6 @@ addrspace: self-test ok
 user: self-test ok
 init: hello
 dup: ok
+hello from exec
 echo: ping
 init: exited: init: 4 children ok

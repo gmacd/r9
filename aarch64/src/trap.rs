@@ -593,6 +593,108 @@ pub unsafe extern "Rust" fn arch_enter_user(entry: usize, sp: usize) {
     }
 }
 
+/// Enter the user mode at `entry` with the stack pointer `sp`, starting the
+/// program with its arguments: the argument count goes to x0 and the user
+/// address of the (pointer, length) pair array to x1, every other general
+/// register is zeroed, and `eret` lands in user mode with interrupts
+/// unmasked.  Interrupts are masked first and stay masked until the `eret`:
+/// taking one overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go
+/// to the kernel address the interrupt returned to.  This never returns: the
+/// process's next run enters here again, and the first return to user mode
+/// leaves the kernel for good.
+///
+/// The kernel stack is reset to the top of the slot the call runs on
+/// before the `eret`, with `mov sp`: at EL1 the kernel runs on SP_EL1 —
+/// SPSel.SP is 1 — and that is the current stack pointer, which `mov sp`
+/// writes; the SP_EL1 system register is only accessible from EL2 and
+/// above, where `msr sp_el1` is defined, and the instruction is UNDEFINED
+/// at EL1.  Every other return to user mode goes through the trap path's
+/// epilogue, which restores the stack to the depth the exception was taken
+/// at; this `eret` bypasses that epilogue, so without the reset the stack
+/// would stay where the deepest call of the exec path left it, and the new
+/// program's first exception — taken on it, with its frame and the trap
+/// path's chain below it — would run into the guard under the stack.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user_args(
+    entry: usize,
+    sp: usize,
+    argc: usize,
+    argv: usize,
+) {
+    let sp_now: usize;
+    // SAFETY: reads the stack pointer into a register and writes nothing.
+    unsafe {
+        asm!(
+            "mov {sp}, sp",
+            sp = out(reg) sp_now,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let ksp = crate::kstack::slot_top_at(sp_now);
+    // SAFETY: the machine operations are register writes, a write of the
+    // stack pointer, and `eret` to the caller's target.  `entry`, `sp`,
+    // `argc` and `argv` are consumed into ELR_EL1, SP_EL0, x0 and x1
+    // before the other general registers are zeroed — x0 and x1 hold the
+    // argument count and the pair array's address, so they are not zeroed
+    // — so clearing the rest is safe, no interrupt can overwrite ELR_EL1
+    // or SPSR_EL1 before the `eret` uses them, and SPSR_EL1's EL0t mode
+    // leaves interrupts unmasked.  The interrupts are masked before the
+    // stack is moved to the top of the slot the call runs on, the depth
+    // the exception entry test passes at and the context switch starts a
+    // run at; the move writes no register the `eret` reads, and nothing
+    // uses the stack after it, since the remaining instructions touch no
+    // memory.
+    unsafe {
+        asm!(
+            "msr DAIFSet, #2",
+            "msr sp_el0, {sp}",
+            "mov sp, {ksp}",
+            "msr elr_el1, {entry}",
+            "mov x0, {argc}",
+            "mov x1, {argv}",
+            "mov x2, xzr",
+            "mov x3, xzr",
+            "mov x4, xzr",
+            "mov x5, xzr",
+            "mov x6, xzr",
+            "mov x7, xzr",
+            "mov x8, xzr",
+            "mov x9, xzr",
+            "mov x10, xzr",
+            "mov x11, xzr",
+            "mov x12, xzr",
+            "mov x13, xzr",
+            "mov x14, xzr",
+            "mov x15, xzr",
+            "mov x16, xzr",
+            "mov x17, xzr",
+            "mov x18, xzr",
+            "mov x19, xzr",
+            "mov x20, xzr",
+            "mov x21, xzr",
+            "mov x22, xzr",
+            "mov x23, xzr",
+            "mov x24, xzr",
+            "mov x25, xzr",
+            "mov x26, xzr",
+            "mov x27, xzr",
+            "mov x28, xzr",
+            "mov x29, xzr",
+            "mov x30, xzr",
+            "msr tpidr_el0, xzr",
+            "msr spsr_el1, xzr",
+            "eret",
+            sp = in(reg) sp,
+            ksp = in(reg) ksp,
+            entry = in(reg) entry,
+            argc = in(reg) argc,
+            argv = in(reg) argv,
+            options(noreturn),
+        );
+    }
+}
+
 /// The number of saved user states the machine keeps: one for every
 /// process slot, so every child [`port::proc::rfork`] makes can hold its
 /// state until it first runs.  A state is a trap frame — some 300 bytes —
@@ -797,3 +899,13 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
 #[cfg(test)]
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user_args(
+    _entry: usize,
+    _sp: usize,
+    _argc: usize,
+    _argv: usize,
+) {
+}

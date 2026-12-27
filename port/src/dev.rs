@@ -176,11 +176,18 @@ pub fn write(chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
 
 /// The stat record of the file `name` on device `dev` with qid `qid`:
 /// the record every file of the spike carries — the qid, the name, the
-/// owner [`OWNER`], no times and no length yet, and the directory bit
-/// in the mode when the qid says directory.  Devices encode it with
+/// owner [`OWNER`], no times and no length, and the directory bit in the
+/// mode when the qid says directory.  Devices encode it with
 /// [`Stat::encode`](ninep::Stat::encode), and a directory read hands
 /// its children to [`read_records`].
 pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
+    record_with_len(dev, qid, name, 0)
+}
+
+/// The stat record of the file `name` on device `dev` with qid `qid`
+/// and the byte length `length`, as [`record_of`] is but with the
+/// length a device's files carry in it.
+pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> ninep::Stat<'a> {
     ninep::Stat {
         ty: qid.ty,
         dev: dev as u32,
@@ -188,7 +195,7 @@ pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
         mode: if qid.is_dir() { ninep::DMDIR } else { 0 },
         atime: 0,
         mtime: 0,
-        length: 0,
+        length,
         name,
         uid: OWNER,
         gid: OWNER,
@@ -213,11 +220,37 @@ pub fn read_records(
     buf: &mut [u8],
     children: &[(Qid, &str)],
 ) -> crate::Result<usize> {
+    write_records(dev, offset, buf, children.iter().map(|&(qid, name)| (qid, name, 0)))
+}
+
+/// [`read_records`] over children that carry their length: each child
+/// is a qid, a name and the file's byte length, and the records are
+/// written with [`record_with_len`].
+pub fn read_records_with_len(
+    dev: usize,
+    offset: u64,
+    buf: &mut [u8],
+    children: &[(Qid, &str, u64)],
+) -> crate::Result<usize> {
+    write_records(dev, offset, buf, children.iter().copied())
+}
+
+/// The loop both of the record readers run: whole records into `buf`
+/// while they fit, the offset counting the bytes before it.
+fn write_records<'a, I>(
+    dev: usize,
+    offset: u64,
+    buf: &mut [u8],
+    children: I,
+) -> crate::Result<usize>
+where
+    I: IntoIterator<Item = (Qid, &'a str, u64)>,
+{
     let mut written = 0;
     let mut before = 0u64;
-    for &(qid, name) in children {
+    for (qid, name, length) in children {
         let mut scratch = [0u8; RECORD_MAX];
-        let n = record_of(dev, qid, name).encode(&mut scratch)?;
+        let n = record_with_len(dev, qid, name, length).encode(&mut scratch)?;
         if before + n as u64 <= offset {
             before += n as u64;
             continue;

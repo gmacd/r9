@@ -209,6 +209,16 @@ pub fn slot_top(idx: usize) -> usize {
     slot_va(idx) + SLOT_SIZE
 }
 
+/// The top of the slot that contains `sp`: slots tile the region in 32 KiB
+/// tiles, so the top of the slot holding `sp` is the tile boundary above
+/// it.  `sp` must be an address in a slot's stack half — bit 14 set —
+/// which is what the exception entry test guarantees of any SP a trap can
+/// be taken on.
+pub fn slot_top_at(sp: usize) -> usize {
+    debug_assert!(sp >= KSTACK_VA, "sp {sp:#x} is below the kernel stack region");
+    (sp & !(SLOT_SIZE - 1)) + SLOT_SIZE
+}
+
 /// Set SP to `stack_top` and call `f`, which never returns, with `arg` in
 /// x0.  The old stack is left behind and `stack_top` belongs to `f` for as
 /// long as it runs.  The arguments arrive in the ABI registers: x0
@@ -258,6 +268,18 @@ mod tests {
                 } else {
                     assert_eq!(va & STACK_BIT, STACK_BIT, "stack address {va:#x}");
                 }
+            }
+        }
+    }
+
+    /// Every address of a slot's stack half has that slot's top as the tile
+    /// boundary above it, which is what the exec entry resets the kernel
+    /// stack to.
+    #[test]
+    fn slot_top_at_finds_the_slot_top() {
+        for idx in 0..NUM_SLOTS {
+            for sp in (stack_va(idx)..slot_va(idx) + SLOT_SIZE).step_by(PAGE_SIZE_4K) {
+                assert_eq!(slot_top_at(sp), slot_top(idx));
             }
         }
     }

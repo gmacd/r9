@@ -1,35 +1,77 @@
 //! The user program runtime: the entry point, the system call stubs, the
 //! printing on descriptor 1, and the panic handler.  A program links this
 //! library and defines `main`; the kernel enters the program at [`_start`]
-//! with its stack already ready, so the runtime sets up nothing.
+//! with its stack ready and the arguments it was entered with in x0 and
+//! x1, which [`_start`] keeps for [`args`].
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod syscall;
 
 pub use ninep::{DMDIR, Stat};
 pub use syscall::{
     Forked, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCFDG, RFFDG, RFNOWAIT, RFPROC,
-    SEEK_CUR, SEEK_END, SEEK_SET, await_child, brk, chdir, close, dup, errstr, exits, fd2path,
-    fstat, nsec, open, pread, pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat, write,
+    SEEK_CUR, SEEK_END, SEEK_SET, await_child, brk, chdir, close, dup, errstr, exec, exits,
+    fd2path, fstat, nsec, open, pread, pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat,
+    write,
 };
 
 unsafe extern "C" {
     fn main();
 }
 
-/// The entry point the kernel enters at: it sets up nothing the kernel has
-/// not already, the stack is ready, so it calls the program's `main` and
-/// then exits with an empty message, which is success.
+/// The argument count and the pair array's address the kernel entered the
+/// process with, kept for [`args`].  One process runs this library
+/// single-threaded, and a fork copies it, so a plain atomic needs no
+/// ordering.
+static ARGC: AtomicUsize = AtomicUsize::new(0);
+static ARGV: AtomicUsize = AtomicUsize::new(0);
+
+/// The entry point the kernel enters at: it keeps the argument count and
+/// pair array address the kernel entered it with — the process's
+/// arguments, as [`args`] reads them — then calls the program's `main`
+/// and exits with an empty message, which is success.  A program entered
+/// without arguments keeps a count of zero.
 #[unsafe(no_mangle)]
-extern "C" fn _start() -> ! {
+extern "C" fn _start(argc: usize, argv: usize) -> ! {
+    ARGC.store(argc, Ordering::Relaxed);
+    ARGV.store(argv, Ordering::Relaxed);
     // SAFETY: `main` is the program's own entry, defined in the program
     // that links this runtime; calling it is the runtime's whole work.
     unsafe { main() };
     exits("")
+}
+
+/// The arguments the process was entered with, in order: the byte strings
+/// the kernel placed at the top of the process's stack, read back through
+/// the pair array [`_start`] kept.  The strings live on the process's
+/// stack, which lives as long as the process runs, so they live as long
+/// as the process.  Bytes that are not text end the process with a
+/// message: there is nowhere else for the error to go.
+pub fn args() -> impl Iterator<Item = &'static str> {
+    let argc = ARGC.load(Ordering::Relaxed);
+    let argv = ARGV.load(Ordering::Relaxed);
+    (0..argc).map(move |i| {
+        let pair = (argv + i * 2 * core::mem::size_of::<u64>()) as *const u64;
+        // SAFETY: the pair array holds `argc` (pointer, length) pairs the
+        // kernel wrote, 16-byte aligned, and lives on the process's stack
+        // for as long as the process runs, so the two reads at the pair's
+        // address stay in bounds and aligned.
+        let (ptr, len) = unsafe { (pair.read(), pair.add(1).read()) };
+        // SAFETY: the pair names `len` bytes the kernel wrote at the top
+        // of the process's stack, in the segment the process runs in, so
+        // the slice is whole and readable for as long as the process runs.
+        let bytes: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+        match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => exits("args: not text"),
+        }
+    })
 }
 
 /// The panic handler: a panic ends the process with `panic` as the reason

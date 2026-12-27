@@ -102,6 +102,14 @@ pub const FD2PATH: u64 = 15;
 /// -1.  A descriptor that was open in the slot is closed.
 pub const DUP: u64 = 16;
 
+/// The number of the `exec` call: it loads the program the path its first
+/// two arguments — a pointer and a byte length — name, with `argc`
+/// arguments the `argc` (pointer, length) pairs at `argv` give, replaces
+/// the caller's address space with the program's, and enters it; on
+/// success it never returns.  A failure returns -1 and leaves the caller
+/// running.
+pub const EXEC: u64 = 17;
+
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.
 /// The number is Plan 9's.

@@ -149,6 +149,18 @@ pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {
     panic!("riscv64: user mode is not implemented");
 }
 
+/// Enter the user mode at the user address `entry` with the user stack
+/// pointer `sp`, giving the program its arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_enter_user_args(
+    _entry: usize,
+    _sp: usize,
+    _argc: usize,
+    _argv: usize,
+) {
+    panic!("riscv64: user mode is not implemented");
+}
+
 /// Make the saved user state a child of a fork starts from: the machine's
 /// copy of the trap frame the handle `frame` — the machine's opaque handle
 /// to the current system call's trap frame — names, with the call's

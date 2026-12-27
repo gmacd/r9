@@ -1,11 +1,12 @@
-//! The user programs embedded in the kernel image: `xtask` builds the user
-//! workspace and puts the `init` ELF at `target/user/init.elf`, and this
-//! module includes its bytes so the kernel image carries the program.  The
-//! kernel spawns it as a user process when it boots.  Under `cfg(test)`
-//! there is no built ELF to include, so the program is empty.
+//! The boot archive embedded in the kernel image: `xtask` builds the user
+//! workspace, packs every program as `bin/<name>` and `lib/motd` into
+//! `target/user/boot.img`, and this module includes its bytes so the kernel
+//! image carries the archive.  The root device serves it under `/boot` and
+//! the kernel loads `init` from it when it boots.  Under `cfg(test)` there
+//! is no built archive to include, so it is empty.
 
 #[cfg(not(test))]
-pub static INIT: &[u8] = include_bytes!("../../target/user/init.elf");
+pub static BOOT: &[u8] = include_bytes!("../../target/user/boot.img");
 
 #[cfg(test)]
-pub static INIT: &[u8] = b"";
+pub static BOOT: &[u8] = b"";

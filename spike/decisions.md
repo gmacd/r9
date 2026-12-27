@@ -58,3 +58,11 @@ and `sse` (x86-64) for a kernel without FP. No r9 code triggers it, and
 the report is already silenced in `.cargo/config.toml`. Fixing it means
 changing how the soft-float targets are declared, which is a toolchain
 question for Graham, not spike work.
+
+## 17. System calls run with interrupts enabled
+
+Found in M5-T3's review: the trap path ran every system call with
+interrupts masked. Plan 9 enables them for the length of the call, and so
+does r9 from M5-T3b: a long call must not hold off the tick, and a
+device's close may sleep. The cost is that every system call path is now
+preemptible and its shared state needs a lock.

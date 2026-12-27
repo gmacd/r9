@@ -467,6 +467,48 @@ pub fn dup(oldfd: u64, newfd: i64) -> Option<u64> {
     if result == u64::MAX { None } else { Some(result) }
 }
 
+/// The most arguments the kernel's `exec` call takes: the pair array
+/// built here holds this many (pointer, length) pairs, the path counting
+/// as the first argument.
+const MAX_ARGS: usize = 64;
+
+/// Replace the running process with the program the path names, run with
+/// `args` as its arguments: the pair array the kernel's `exec` reads is
+/// built here on the caller's stack — the path as the first argument,
+/// then `args` — and the kernel opens the file, reads it into its buffer,
+/// builds the new address space, and enters the program.  On success this
+/// never returns: the call comes back only when the kernel refuses — the
+/// path names no file, the file is not an executable image, or the
+/// arguments are too many or too long — and the string [`errstr`] carries
+/// says why, leaving the process as it was.
+pub fn exec(path: &str, args: &[&str]) {
+    let count = args.len() + 1;
+    let mut pairs: [(u64, u64); MAX_ARGS] = [(0, 0); MAX_ARGS];
+    pairs[0] = (path.as_ptr() as u64, path.len() as u64);
+    for (slot, arg) in pairs[1..count.min(MAX_ARGS)].iter_mut().zip(args) {
+        *slot = (arg.as_ptr() as u64, arg.len() as u64);
+    }
+    // SAFETY: the call is the kernel's convention: the `exec` number in
+    // x8, the path's address in x0 and its length in x1, the pair array's
+    // address in x2 and the argument count in x3, and an `svc #0`; the
+    // result comes back in x0 and is dropped, for the call returns only
+    // on refusal, which carries no more than [`errstr`] says.  The pair
+    // array is the caller's own, on its stack, and stays there for the
+    // duration of the call, which is what the kernel reads the pairs
+    // through.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") EXEC => _,
+            inlateout("x0") path.as_ptr() as u64 => _,
+            in("x1") path.len(),
+            in("x2") pairs.as_ptr(),
+            in("x3") count,
+            options(nostack)
+        );
+    }
+}
+
 /// Visit the stat records of the directory the descriptor `fd` names,
 /// one [`ninep::Stat`] at a time, decoded from the records the kernel
 /// reads through `buf`, and return the number visited, or `None` when

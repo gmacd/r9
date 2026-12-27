@@ -1,0 +1,212 @@
+use super::sched::proc_start;
+use super::*;
+use crate::arch::{aspace_copy, aspace_free, fork_state, fork_state_free, kstack_alloc};
+use crate::chan::Chan;
+use crate::dev;
+use crate::devroot;
+
+/// Make a kernel process running `entry(arg)`: a free slot, a kernel stack
+/// and a context that starts [`proc_start`] on the stack.  The process is
+/// ready to run as soon as this returns.  Panics when the table or the
+/// kernel stacks are exhausted.
+pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
+    TABLE.with(|table| {
+        let idx = table.free_slot().expect("kproc: out of processes");
+        let stack = kstack_alloc().expect("kproc: out of kernel stacks");
+        let pid = table.next_pid;
+        table.next_pid += 1;
+
+        let proc = &mut table.procs[idx];
+        proc.pid = pid;
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(NAME_LEN);
+        proc.name = [0; NAME_LEN];
+        proc.name[..len].copy_from_slice(&bytes[..len]);
+        proc.state = State::Ready;
+        proc.parent = up().unwrap_or(0);
+        proc.entry = Some((entry, arg));
+        proc.user_entry = None;
+        proc.user_args = None;
+        proc.user_state = None;
+        proc.dying = false;
+        proc.reason = DeathReason::new();
+        proc.wait_rendez = crate::sleep::Rendez::new();
+        proc.timeout = None;
+        proc.qnext = 0;
+        proc.stack = Some(stack);
+        proc.segments = Segments::new();
+        proc.aspace = None;
+        proc.fdg = None;
+        proc.cwd = None;
+        proc.errstr = ErrStr::new();
+        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+
+        table.runq.push(pid);
+        pid
+    })
+}
+
+/// Make a user process running at the user address `entry` with the user
+/// stack pointer `sp`, in the address space `aspace` with the segments
+/// `segments` and the file-descriptor group `fdg`, entering user mode with
+/// no arguments: the entry takes a count of zero in x0 and a null
+/// pointer in x1.  The group is set before the process is queued, so it
+/// holds its descriptors when it first runs; a process made without one
+/// holds none.  The process starts at `/` as its current directory.  The
+/// process is ready to run as soon as this returns.
+/// Panics when the table or the kernel stacks are exhausted.
+pub fn uproc(
+    name: &str,
+    aspace: AddrSpace,
+    segments: Segments,
+    entry: usize,
+    sp: usize,
+    fdg: Option<Arc<FdGroup>>,
+) -> Pid {
+    uproc_args(name, aspace, segments, entry, sp, fdg, None)
+}
+
+/// Make a user process running at the user address `entry` with the user
+/// stack pointer `sp`, in the address space `aspace` with the segments
+/// `segments` and the file-descriptor group `fdg`, whose first run enters
+/// the machine's user mode through [`crate::arch::enter_user_args`] with
+/// `args`, the argument count and the address of the argument array the
+/// entry takes in x0 and x1, or with no arguments when `args` is `None`.
+/// The rest is as [`uproc`] says.
+/// Panics when the table or the kernel stacks are exhausted.
+pub fn uproc_args(
+    name: &str,
+    aspace: AddrSpace,
+    segments: Segments,
+    entry: usize,
+    sp: usize,
+    fdg: Option<Arc<FdGroup>>,
+    args: Option<(usize, usize)>,
+) -> Pid {
+    TABLE.with(|table| {
+        let idx = table.free_slot().expect("uproc: out of processes");
+        let stack = kstack_alloc().expect("uproc: out of kernel stacks");
+        let pid = table.next_pid;
+        table.next_pid += 1;
+
+        let proc = &mut table.procs[idx];
+        proc.pid = pid;
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(NAME_LEN);
+        proc.name = [0; NAME_LEN];
+        proc.name[..len].copy_from_slice(&bytes[..len]);
+        proc.state = State::Ready;
+        proc.parent = up().unwrap_or(0);
+        proc.entry = None;
+        proc.user_entry = Some((entry, sp));
+        proc.user_args = args;
+        proc.user_state = None;
+        proc.dying = false;
+        proc.reason = DeathReason::new();
+        proc.wait_rendez = crate::sleep::Rendez::new();
+        proc.timeout = None;
+        proc.qnext = 0;
+        proc.stack = Some(stack);
+        proc.segments = segments;
+        proc.aspace = Some(aspace);
+        proc.fdg = fdg;
+        proc.cwd = Some(Chan::new(dev::ROOT, devroot::root_qid(), b"/", 0));
+        proc.errstr = ErrStr::new();
+        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+
+        table.runq.push(pid);
+        pid
+    })
+}
+
+/// Make a child of the running process that is a copy of it: a copy of
+/// its address space with every mapped page copied, the same segments,
+/// and the caller's register state with the call's return value zeroed,
+/// so the child returns from the call with 0 and the caller gets the
+/// child's pid.  `frame` is the machine's opaque handle to the trap frame
+/// of the call that made the fork, which the machine builds the child's
+/// saved state from.  `flags` has passed the checks the system call
+/// dispatch makes: [`RFPROC`] is set, [`RFNOWAIT`] makes the child
+/// parentless so nobody collects it, [`RFFDG`] gives the child a copy of
+/// the caller's file-descriptor table, and [`RFCFDG`] gives it none.
+/// Without either flag the child shares the caller's table itself.  The
+/// child shares the caller's current directory, like Plan 9's dot: a
+/// `chdir` in either process changes only its own.  On failure everything
+/// made so far is freed and the error returned.  Panics when called with
+/// no process running.
+pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
+    let me = up().expect("rfork: no process to fork from");
+    let (parent_aspace, parent_segments, parent_fdg, parent_cwd) = with_table(|table| {
+        let idx = table.slot_of(me).expect("rfork: process has no slot");
+        (
+            table.procs[idx].aspace,
+            table.procs[idx].segments,
+            table.procs[idx].fdg.clone(),
+            table.procs[idx].cwd.clone(),
+        )
+    });
+    let Some(parent_aspace) = parent_aspace else {
+        return Err("rfork: the caller has no address space");
+    };
+    let child_aspace = aspace_copy(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let child_state = match fork_state(frame) {
+        Some(state) => state,
+        None => {
+            aspace_free(child_aspace);
+            return Err("rfork: cannot make the child's saved state");
+        }
+    };
+    let child = TABLE.with(|table| {
+        let Some(idx) = table.free_slot() else {
+            return Err("rfork: out of processes");
+        };
+        let stack = match kstack_alloc() {
+            Some(stack) => stack,
+            None => return Err("rfork: out of kernel stacks"),
+        };
+        let pid = table.next_pid;
+        table.next_pid += 1;
+
+        let proc = &mut table.procs[idx];
+        proc.pid = pid;
+        proc.name = [0; NAME_LEN];
+        proc.state = State::Ready;
+        proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
+        proc.entry = None;
+        proc.user_entry = None;
+        proc.user_args = None;
+        proc.user_state = Some(child_state);
+        proc.dying = false;
+        proc.reason = DeathReason::new();
+        proc.wait_rendez = crate::sleep::Rendez::new();
+        proc.timeout = None;
+        proc.qnext = 0;
+        proc.stack = Some(stack);
+        proc.segments = parent_segments;
+        proc.aspace = Some(child_aspace);
+        proc.fdg = if flags & RFCFDG != 0 {
+            Some(Arc::new(FdGroup::new()))
+        } else if flags & RFFDG != 0 {
+            Some(match parent_fdg {
+                Some(group) => Arc::new(FdGroup::copy(&group)),
+                None => Arc::new(FdGroup::new()),
+            })
+        } else {
+            parent_fdg
+        };
+        proc.cwd = parent_cwd;
+        proc.errstr = ErrStr::new();
+        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+
+        table.runq.push(pid);
+        Ok(pid)
+    });
+    match child {
+        Ok(pid) => Ok(pid),
+        Err(err) => {
+            fork_state_free(child_state);
+            aspace_free(child_aspace);
+            Err(err)
+        }
+    }
+}

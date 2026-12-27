@@ -181,13 +181,15 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
     println!("console: ready");
 
+    port::devroot::set_boot(bootfiles::BOOT);
+
     port::proc::kproc("boot", boot_process, 0);
 
     port::proc::scheduler()
 }
 
-/// The first kernel process: run the self-tests, then spawn the embedded
-/// `init`, which echoes the console lines itself, and wait for it to
+/// The first kernel process: run the self-tests, then load `init` from the
+/// boot archive, which echoes the console lines itself, and wait for it to
 /// exit.  [`boot_main`] creates it and becomes the scheduler.
 fn boot_process(_arg: usize) {
     scheduler_selftest();
@@ -215,18 +217,37 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
     ))
 }
 
-/// Spawn the embedded `init` image as a user process with the console as
-/// its descriptors 0, 1 and 2, wait for it to exit, and print the message
-/// it exited with: the reason the process table keeps for it.  The page
-/// allocator's used bytes must return to where they began once init is
-/// collected: init collects its children before it exits, and a child that
-/// leaks a page of its fork fails the boot check.
+/// Load the `bin/init` entry of the boot archive as a user process with
+/// the console as its descriptors 0, 1 and 2 and the one argument `init`,
+/// wait for it to exit, and print the message it exited with: the reason
+/// the process table keeps for it.  The page allocator's used bytes must
+/// return to where they began once init is collected: init collects its
+/// children before it exits, and a child that leaks a page of its fork
+/// fails the boot check.
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
-    let pid = match port::proc::spawn("init", bootfiles::INIT, Some(init_fds())) {
-        Ok(pid) => pid,
-        Err(err) => panic!("init: cannot spawn: {err}"),
+    let image = bootfiles::BOOT;
+    let init = (0..port::bootfs::count(image).unwrap_or(0))
+        .filter_map(|i| port::bootfs::entry(image, i))
+        .find(|(path, _)| *path == b"bin/init")
+        .map(|(_, data)| data);
+    let Some(init) = init else {
+        panic!("init: the boot archive holds no bin/init");
     };
+    let loaded = match port::proc::load_image(init, &[b"init"]) {
+        Ok(loaded) => loaded,
+        Err(err) => panic!("init: cannot load: {err}"),
+    };
+    let (entry, sp, argc, argv) = (loaded.entry, loaded.sp, loaded.argc, loaded.argv);
+    let pid = port::proc::uproc_args(
+        "init",
+        loaded.aspace,
+        loaded.segments,
+        entry,
+        sp,
+        Some(init_fds()),
+        Some((argc, argv)),
+    );
     match port::proc::wait(pid) {
         Ok((_pid, reason)) => println!("init: exited: {}", reason.as_str()),
         Err(err) => panic!("init: cannot wait: {err}"),

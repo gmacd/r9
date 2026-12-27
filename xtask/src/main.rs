@@ -8,6 +8,7 @@ use std::{
 };
 use target_lexicon::Triple;
 
+mod bootfs;
 mod config;
 mod expect;
 mod serve;
@@ -431,15 +432,15 @@ impl BuildStep {
     }
 }
 
-/// Builds the user workspace for aarch64 and puts the `init` ELF at the
-/// one path the kernel embeds it from, `target/user/init.elf`, so the
-/// kernel build finds it.  The other arches embed nothing, so their builds
-/// skip this and leave the file untouched.  The copy happens only when the
-/// bytes change, so a rebuild that produces the same ELF does not make the
-/// kernel rebuild for want of a newer file.  The link caps the segment
-/// alignment at the 4 KiB page: lld's aarch64 default of 64 KiB pads the
-/// file out to the segment alignment, leaving the embedded image many
-/// times the size of the segments it loads.
+/// Builds the user workspace for aarch64 and packs every program in
+/// `user/` as `bin/<name>`, plus the one-line `lib/motd`, into the boot
+/// image at `target/user/boot.img`, which the kernel embeds.  The other
+/// arches embed nothing, so their builds skip this.  The copy happens
+/// only when the bytes change, so a rebuild that produces the same image
+/// does not make the kernel rebuild for want of a newer file.  The link
+/// caps the segment alignment at the 4 KiB page: lld's aarch64 default
+/// of 64 KiB pads the files out to the segment alignment, leaving the
+/// embedded image many times the size of the segments it loads.
 fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     if arch != Arch::Aarch64 {
         return Ok(());
@@ -467,16 +468,46 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
         return Err("build user failed".into());
     }
 
-    let elf = fs::read(workspace().join(format!(
-        "user/target/{}/{}/init",
-        arch.target(),
-        profile.dir()
-    )))?;
+    let mut names: Vec<String> = Vec::new();
+    for dir in fs::read_dir(workspace().join("user"))? {
+        let dir = dir?;
+        if dir.file_type()?.is_dir() && dir.path().join("src/main.rs").is_file() {
+            names.push(dir.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+
+    struct Program {
+        path: String,
+        data: Vec<u8>,
+    }
+    let mut programs: Vec<Program> = Vec::new();
+    for name in &names {
+        let data = fs::read(workspace().join(format!(
+            "user/target/{}/{}/{}",
+            arch.target(),
+            profile.dir(),
+            name
+        )))?;
+        programs.push(Program { path: format!("bin/{name}"), data });
+    }
+    programs.push(Program { path: "lib/motd".into(), data: b"message of the day\n".to_vec() });
+
+    let entries: Vec<(&str, &[u8])> =
+        programs.iter().map(|p| (p.path.as_str(), p.data.as_slice())).collect();
+    let bound = crate::bootfs::BOOTFS_HEADER
+        + entries.iter().map(|(path, data)| 4 + path.len() + 16 + data.len() + 8).sum::<usize>();
+    let mut image = vec![0u8; bound];
+    let size = crate::bootfs::Writer::new(&mut image, &entries)
+        .build()
+        .map_err(|e| format!("boot image: {e:?}"))?;
+    image.truncate(size);
+
     let dir = workspace().join("target/user");
     fs::create_dir_all(&dir)?;
-    let path = dir.join("init.elf");
-    if fs::read(&path).map(|old| old != elf).unwrap_or(true) {
-        fs::write(&path, elf)?;
+    let path = dir.join("boot.img");
+    if fs::read(&path).map(|old| old != image).unwrap_or(true) {
+        fs::write(&path, image)?;
     }
     Ok(())
 }
