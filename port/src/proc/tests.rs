@@ -777,4 +777,6 @@ fn the_arguments_kept_are_cut_at_a_character() {
     assert_eq!(kept(&[&long[2..], "\u{e9}".as_bytes()]), [&long[2..], b" "].concat());
     assert_eq!(kept(&[&long[3..], "\u{e9}".as_bytes()]), [&long[3..], b" \xc3\xa9"].concat());
     assert_eq!(kept(&[b"\xff", b"\x80"]), b"\xff \x80");
+    assert_eq!(kept(&[b"\xc3"]), b"\xc3");
+    assert_eq!(kept(&["\u{e9}".repeat(ARGS_LEN).as_bytes(), b"y"]).len(), ARGS_LEN - 1);
 }

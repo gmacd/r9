@@ -230,14 +230,20 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
     ))
 }
 
+/// The message init exits with when all it did went well.
+const INIT_OK: &str = "init: 4 children ok";
+
 /// Load the `bin/init` entry of the boot archive as a user process with
 /// the console as its descriptors 0, 1 and 2 and the one argument `init`,
 /// wait for it to exit, and print the message it exited with: the reason
-/// the process table keeps for it.  The used bytes of the page allocator and
-/// of the kernel heap must return to where they began once init is collected:
-/// init collects its children before it exits, and a child that leaks a page
-/// of its fork, or a reference that keeps a Chan, a descriptor group or a
-/// name-space group on the heap, fails the boot check.
+/// the process table keeps for it.  When that is [`INIT_OK`], the used bytes
+/// of the page allocator and of the kernel heap must have returned to where
+/// they began: init collects its children before it exits so, and a child that
+/// leaks a page of its fork, or a reference that keeps a Chan, a descriptor
+/// group or a name-space group on the heap, fails the boot check.  An init
+/// that ended in any other way, killed or by a failed check, may leave
+/// children and files behind, so then the one line `init died: <reason>` is
+/// all there is.
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
@@ -263,10 +269,15 @@ fn boot_init() {
         Some(init_fds()),
         Some((argc, argv)),
     );
-    match port::proc::wait(pid) {
-        Ok((_pid, reason)) => println!("init: exited: {}", reason.as_str()),
+    let reason = match port::proc::wait(pid) {
+        Ok((_pid, reason)) => reason,
         Err(err) => panic!("init: cannot wait: {err}"),
+    };
+    if reason.as_str() != INIT_OK {
+        println!("init died: {}", reason.as_str());
+        return;
     }
+    println!("init: exited: {}", reason.as_str());
     assert_eq!(
         pagealloc::usage_bytes().0,
         start_used,

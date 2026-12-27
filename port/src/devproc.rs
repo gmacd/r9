@@ -11,7 +11,9 @@
 //! kernel does not keep; the pids are r9's own.
 //!
 //! `args` reads as the arguments the process's last exec was given, as
-//! [`Args`](crate::proc::Args) keeps them, with nothing after the last.
+//! [`Args`](crate::proc::Args) keeps them, with nothing after the last.  They
+//! are joined with single spaces, so where one ends is ambiguous when an argument
+//! is empty or holds a space, and they may hold any bytes.
 //!
 //! `ctl` takes the message `kill`, with space around it or not, which marks
 //! the process to die as [`kill`](crate::proc::kill) says: one that is asleep
@@ -24,9 +26,11 @@
 //! show the later process with its pid, and a qid has room for 62 bits of it.
 //!
 //! What a read needs is copied out of the process table, and formatted after
-//! its lock is released.  A read of the root lists the processes there are at
-//! that moment, by table slot, so when processes come or go between two reads
-//! an entry may be missed or given twice.
+//! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
+//! root is an exact snapshot, all processes in one hold of the lock.  A listing
+//! read in pieces is by table slot, so when processes come or go between two
+//! reads an entry may be missed or given twice, and a status read in pieces can
+//! mix two moments.
 
 use core::fmt::Write;
 
@@ -65,17 +69,26 @@ enum File {
 const FILES: [(File, &str); 3] =
     [(File::Status, "status"), (File::Ctl, "ctl"), (File::Args, "args")];
 
+const _: () = assert!(FILES.len() < 1 << FILE_BITS, "a qid path has no room for another file");
+
 /// The qid of `file` of the process `pid`.
 fn qid_of(pid: Pid, file: File) -> Qid {
     let ty = if file == File::Dir { QTDIR } else { 0 };
     Qid { path: (pid as u64) << FILE_BITS | file as u64, version: 0, ty }
 }
 
-/// The process and the file `chan`, which is not the root, names.
+/// The process and the file `chan`, which is not the root, names.  Panics for
+/// a file number [`qid_of`] never gives.
 fn file_of(chan: &Chan) -> (Pid, File) {
     let path = chan.qid().path;
-    let found = FILES.iter().find(|(file, _)| *file as u64 == path & ((1 << FILE_BITS) - 1));
-    ((path >> FILE_BITS) as Pid, found.map_or(File::Dir, |(file, _)| *file))
+    let file = match path & ((1 << FILE_BITS) - 1) {
+        0 => File::Dir,
+        number => {
+            let found = FILES.iter().find(|(file, _)| *file as u64 == number);
+            found.expect("file_of: no file has the number").0
+        }
+    };
+    ((path >> FILE_BITS) as Pid, file)
 }
 
 /// The qid of the device's root, the directory of the processes, which has the
@@ -352,6 +365,20 @@ mod tests {
         assert_eq!((line.len(), &line[..3], &line[28..33]), (100, "\u{e9} ", "Ready"));
     }
 
+    /// The longest line there is, with two pids of twenty digits, fits whole.
+    #[test]
+    fn a_status_line_holds_the_widest_pids() {
+        let (_guard, maker) = setup();
+        let mut info = proc::info(maker).expect("it lives");
+        info.pid = Pid::MAX;
+        info.parent = Pid::MAX - 1;
+        let text = status_line(&info);
+        let line = core::str::from_utf8(text.as_bytes()).expect("it is text");
+        assert_eq!(line.len(), LINE_MAX);
+        let numbers = format!("{} {} {2:>11} {2:>11} {2:>11}\n", Pid::MAX, Pid::MAX - 1, 0);
+        assert_eq!(line[40..], numbers);
+    }
+
     /// A file reads in pieces and ends.
     #[test]
     fn a_status_reads_in_pieces() {
@@ -498,6 +525,18 @@ mod tests {
         assert_eq!(made(b"/proc/2/ctl"), Some(ERR_GONE));
     }
 
+    /// Nothing under `/proc` can be removed, and the process lives on.
+    #[test]
+    fn a_remove_is_refused() {
+        let (_guard, maker) = setup();
+        let ns = crate::namespace::boot().expect("there is memory");
+        for path in ["/proc/1", "/proc/1/status", "/proc/1/ctl", "/proc/1/args"] {
+            assert_eq!(crate::namespace::remove(&ns, path.as_bytes()), Err(ERR_UNSUPPORTED));
+        }
+        assert!(!is_dying_for_test(maker));
+        assert_eq!(listing("1"), ["status", "ctl", "args"]);
+    }
+
     /// A process that ends wherever a write of `kill` to it can be cut into is
     /// marked or gone, and the one that takes its slot is never marked.
     #[test]
@@ -509,10 +548,13 @@ mod tests {
             let ctl = open(&format!("{pid}/ctl"), OWRITE).expect("it opens");
             let next = Rc::new(Cell::new(0));
             let sink = Rc::clone(&next);
+            let slot = |pid| with_table(|table| table.slot_of(pid));
             let other = move || {
+                let old = slot(pid);
                 end_for_test(pid);
                 crate::proc::wait(pid).expect("it ended");
                 sink.set(child("next"));
+                assert!(old.is_some() && slot(sink.get()) == old);
             };
             let (wrote, cut) = preempt_after(after, other, || dev::write(&ctl, 0, b"kill"));
             took |= wrote == Ok(4);

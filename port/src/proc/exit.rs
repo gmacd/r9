@@ -90,7 +90,9 @@ fn free_children(table: &mut Table, pid: Pid) {
 /// Mark the process `pid` to die at its next return to user mode, where
 /// [`end_if_killed`] ends it.  A process in a system call runs the call to
 /// its end first, and one asleep in a call stays asleep until its own
-/// wakeup.  Fails with [`ERR_GONE`] when no live process is `pid`, and with
+/// wakeup.  Success means the process is marked, not that it will end as
+/// `killed`: one that exits or faults first ends with that reason.  Fails with
+/// [`ERR_GONE`] when no live process is `pid`, and with
 /// [`ERR_PERM`] for a kernel process, which never returns to user mode.
 pub fn kill(pid: Pid) -> crate::Result<()> {
     with_live(pid, |proc| {

@@ -36,14 +36,15 @@ static EXEC_BUF: QLock<ExecBuf> = QLock::new(ExecBuf {
 /// array of (pointer, length) pairs followed by the bytes.  Only when all
 /// of that has succeeded does it close the descriptors opened with
 /// [`OCEXEC`], replace the process's address space and segments, set the
-/// process's name to the last path element, free the old address space,
-/// and enter the program with the argument count in x0, the pair array's
-/// address in x1, and the stack pointer 16-byte aligned below them; that
-/// entry never returns, so every reference the call holds is dropped before
-/// it.  A process killed during the call ends there instead of entering the
-/// program.  Any failure before it returns [`ERR`] with the process's error
-/// string set and leaves the caller intact, its own address space loaded,
-/// and a new address space built before a failure is freed.
+/// process's name to the last path element and its recorded arguments to
+/// the ones given, as [`Args`](crate::proc::Args) keeps them, free the old
+/// address space, and enter the program with the argument count in x0, the
+/// pair array's address in x1, and the stack pointer 16-byte aligned below
+/// them; that entry never returns, so every reference the call holds is
+/// dropped before it.  A process killed during the call ends there instead
+/// of entering the program.  Any failure before it returns [`ERR`] with the
+/// process's error string set and leaves the caller intact, its own address
+/// space loaded, and a new address space built before a failure is freed.
 pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     if argc > MAX_ARGS as u64 {
         return failed("too many arguments");

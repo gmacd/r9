@@ -1,7 +1,7 @@
 //! Plan 9's `kill`: `kill name ...` prints, for each live process whose name
 //! is one of the names, the line `echo kill >/proc/<pid>/ctl`, in ascending
-//! pid order, as Plan 9's does, and never its own process.  `kill -x pid ...`
-//! — r9's own flag, until there is a shell to run the printed lines — writes
+//! pid order, as Plan 9's does, and never its own process.  `kill -x pid ...`,
+//! r9's own flag until there is a shell to run the printed lines, writes
 //! `kill` to each `/proc/<pid>/ctl` itself.
 
 #![no_std]
@@ -23,6 +23,12 @@ const PATH_BUF_LEN: usize = 256;
 /// The most bytes an error string takes: the kernel's limit.
 const ERR_BUF_LEN: usize = 64;
 
+/// The error string for a process that is not there any more.
+const ERR_GONE: &str = "process does not exist";
+
+/// The most operands there are: the arguments one exec takes.
+const MAX_OPERANDS: usize = 64;
+
 /// The most bytes a wait message takes: the pid in its digits, the space,
 /// and the message the child leaves.
 const AWAIT_BUF_LEN: usize = 24 + 1 + 64;
@@ -40,28 +46,38 @@ extern "C" fn main() {
             _ => usage(),
         }
     }
-    let mut names = flags.operands();
-    let Some(first) = names.next() else { usage() };
-    let names = core::iter::once(first).chain(names);
-    if by_pid { kill_by_pid(names) } else { print_lines(names) }
+    let mut names = [""; MAX_OPERANDS];
+    let mut count = 0;
+    for (slot, name) in names.iter_mut().zip(flags.operands()) {
+        *slot = name;
+        count += 1;
+    }
+    match &names[..count] {
+        [] => usage(),
+        names if by_pid => kill_by_pid(names),
+        names => print_lines(names),
+    }
 }
 
 /// Write `kill` to the `ctl` of the process of each pid in `names`: a pid
-/// that is not a number is a usage error, and a write that fails is
-/// reported as `kill: <pid>: <error string>` on descriptor 2, with the
-/// exit status set to the last such error.
-fn kill_by_pid(names: impl Iterator<Item = &'static str>) {
+/// that is not a number is a usage error, found before any process is
+/// killed, and a write that fails is reported as `kill: <pid>: <error string>`
+/// on descriptor 2, with the exit status set to the last such error.
+fn kill_by_pid(names: &[&str]) {
+    let mut pids = [0u64; MAX_OPERANDS];
+    for (pid, name) in pids.iter_mut().zip(names) {
+        *pid = name.parse().unwrap_or_else(|_| usage());
+    }
     let mut last = [0u8; ERR_BUF_LEN];
     let mut last_len = 0;
-    for name in names {
-        let Ok(pid) = name.parse::<u64>() else { usage() };
+    for &pid in &pids[..names.len()] {
         let mut path = [0u8; PATH_BUF_LEN];
         let mut err = [0u8; ERR_BUF_LEN];
         let written = match libr9::open(proc_path(pid, "/ctl", &mut path), libr9::OWRITE) {
             Some(ctl) => {
                 let written = libr9::write(ctl, b"kill") == Some(4);
                 if !libr9::close(ctl) {
-                    libr9::exits("kill: the close of a ctl failed")
+                    libr9::fail("kill")
                 }
                 written
             }
@@ -81,89 +97,79 @@ fn kill_by_pid(names: impl Iterator<Item = &'static str>) {
 
 /// This process's pid.  The kernel has no call that gives a process its own
 /// pid, so the pid comes from the status of a helper: a child forked to
-/// block reading an empty pipe, whose status names its parent — this
-/// process.  The write end of the pipe is then closed to end the helper,
-/// which is awaited before it can appear in any listing.
+/// block reading an empty pipe, whose status names its parent, this
+/// process.  The helper shares this process's descriptors, so the close of the
+/// pipe's write end here ends it, and it is awaited before the caller takes a
+/// listing it could be in.
 fn own_pid() -> u64 {
-    let Some((r, w)) = libr9::pipe() else {
-        libr9::exits("kill: the pipe of the own-pid check failed")
-    };
-    let helper = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+    let Some((r, w)) = libr9::pipe() else { libr9::fail("kill") };
+    let helper = match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => {
-            if !libr9::close(w) {
-                libr9::exits("the helper did not close the pipe")
-            }
-            let mut byte = [0u8; 1];
-            if libr9::read(r, &mut byte).is_none() || !libr9::close(r) {
-                libr9::exits("the helper's read of the pipe failed")
-            }
-            libr9::exits("the helper ended")
+            libr9::read(r, &mut [0u8; 1]);
+            libr9::exits("")
         }
         Some(libr9::Forked::Parent(pid)) => pid,
-        None => libr9::exits("kill: the fork of the helper failed"),
+        None => libr9::fail("kill"),
     };
-    let mut buf = [0u8; STATUS_BUF_LEN];
-    let own = match status(helper, &mut buf) {
-        Some((_, parent)) => parent,
-        None => libr9::exits("kill: the status of the helper was wrong"),
-    };
+    let Some((_, own)) = status(helper, &mut [0u8; STATUS_BUF_LEN]) else { libr9::fail("kill") };
     if !libr9::close(w) {
-        libr9::exits("kill: the close of the pipe failed")
+        libr9::fail("kill")
     }
-    let mut msg = [0u8; AWAIT_BUF_LEN];
-    if libr9::await_child(&mut msg).is_none() {
-        libr9::exits("kill: the helper did not end")
+    let mut ended = None;
+    while ended != Some(helper) {
+        let mut msg = [0u8; AWAIT_BUF_LEN];
+        let Some(msg) = libr9::await_child(&mut msg) else { libr9::fail("kill") };
+        ended = msg.split(' ').next().and_then(|pid| pid.parse().ok());
+    }
+    if !libr9::close(r) {
+        libr9::fail("kill")
     }
     own
 }
 
-/// The name and the parent of the process `pid`, from its one status line:
-/// the name is the first 27 bytes trimmed of the spaces that fill its
-/// field, the parent is the second of the numbers after the state, and the
-/// line must say the process is `pid`.
+/// The name and the parent of the process `pid`, or `None` when it is gone;
+/// any other error ends the program.
 fn status(pid: u64, buf: &mut [u8; STATUS_BUF_LEN]) -> Option<(&str, u64)> {
     let mut path = [0u8; PATH_BUF_LEN];
-    let fd = libr9::open(proc_path(pid, "/status", &mut path), libr9::OREAD)?;
-    let read = libr9::read(fd, buf);
-    if !libr9::close(fd) {
-        libr9::exits("kill: the close of a status failed")
-    }
-    let line = core::str::from_utf8(&buf[..read?]).ok()?.strip_suffix('\n')?;
-    let mut fields = line.get(40..)?.split_whitespace().map(|field| field.parse().ok());
-    if fields.next()? != Some(pid) {
-        return None;
-    }
-    Some((line.get(..27)?.trim_end(), fields.next()??))
+    let read = libr9::open(proc_path(pid, "/status", &mut path), libr9::OREAD).and_then(|fd| {
+        let read = libr9::read(fd, buf);
+        if !libr9::close(fd) {
+            libr9::fail("kill")
+        }
+        read
+    });
+    let Some(len) = read else {
+        if libr9::errstr(&mut [0u8; ERR_BUF_LEN]) == Some(ERR_GONE) {
+            return None;
+        }
+        libr9::fail("kill")
+    };
+    let fields = status_fields(&buf[..len]);
+    Some(fields.unwrap_or_else(|| libr9::exits("kill: bad status line")))
+}
+
+/// The name and the parent's pid of a status line: the name in the first 27
+/// bytes, without the spaces that fill its field, and the parent's pid the
+/// second of the numbers after the state.
+fn status_fields(line: &[u8]) -> Option<(&str, u64)> {
+    let line = core::str::from_utf8(line).ok()?;
+    let parent = line.get(40..)?.split_whitespace().nth(1)?.parse().ok()?;
+    Some((line.get(..27)?.trim_end_matches(' '), parent))
 }
 
 /// Print the `echo` line of every live process whose name is one of `names`,
 /// in ascending pid order, and never this process's own line.  A name that
 /// is no process prints nothing, and a process that is gone between the
 /// listing and the read of its status is skipped.
-fn print_lines(names: impl Iterator<Item = &'static str>) {
+fn print_lines(names: &[&str]) {
     let own = own_pid();
     let mut pids = [0u64; 64];
     let count = listing(&mut pids);
     pids[..count].sort_unstable();
-    let mut matched = [0u64; 64];
-    let mut found = 0;
-    let mut buf = [0u8; STATUS_BUF_LEN];
-    for name in names {
-        for &pid in &pids[..count] {
-            if pid == own || matched[..found].contains(&pid) {
-                continue;
-            }
-            if let Some((proc_name, _)) = status(pid, &mut buf)
-                && proc_name == name
-            {
-                matched[found] = pid;
-                found += 1;
-            }
+    for &pid in pids[..count].iter().filter(|&&pid| pid != own) {
+        if status(pid, &mut [0u8; STATUS_BUF_LEN]).is_some_and(|(name, _)| names.contains(&name)) {
+            libr9::println!("echo kill >/proc/{pid}/ctl");
         }
-    }
-    matched[..found].sort_unstable();
-    for &pid in &matched[..found] {
-        libr9::println!("echo kill >/proc/{pid}/ctl");
     }
 }
 
@@ -175,24 +181,17 @@ fn listing(pids: &mut [u64; 64]) -> usize {
         None => libr9::fail("kill"),
     };
     let mut buf = [0u8; DIR_BUF_LEN];
-    let read = libr9::read(dir, &mut buf);
+    let Some(bytes) = libr9::read(dir, &mut buf) else { libr9::fail("kill") };
     if !libr9::close(dir) {
-        libr9::exits("kill: the close of /proc failed");
+        libr9::fail("kill")
     }
-    let bytes = match read {
-        Some(bytes) => bytes,
-        None => libr9::exits("kill: the read of /proc failed"),
-    };
     let mut count = 0;
     let mut pos = 0;
-    while pos + 2 <= bytes && count < pids.len() {
-        let size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-        if pos + size > bytes {
-            break;
-        }
-        let Ok(stat) = libr9::Stat::decode(&buf[pos..pos + size]) else {
-            break;
+    while pos < bytes && count < pids.len() {
+        let Ok(stat) = libr9::Stat::decode(&buf[pos..bytes]) else {
+            libr9::exits("kill: bad record in /proc")
         };
+        let size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
         if stat.qid.is_dir()
             && let Ok(pid) = stat.name.parse()
         {
@@ -209,10 +208,13 @@ fn proc_path<'a>(pid: u64, end: &str, buf: &'a mut [u8; PATH_BUF_LEN]) -> &'a st
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     let mut left = pid;
-    while left > 0 {
+    loop {
         at -= 1;
         digits[at] = b'0' + (left % 10) as u8;
         left /= 10;
+        if left == 0 {
+            break;
+        }
     }
     let mut len = 0;
     for part in [b"/proc/".as_slice(), &digits[at..], end.as_bytes()] {
