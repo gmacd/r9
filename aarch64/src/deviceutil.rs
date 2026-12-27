@@ -91,8 +91,25 @@ pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Res
     }
 }
 
+/// Write what the caches hold of `range` to memory, and drop it from them.  This
+/// works by physical address, however `range` is mapped.
+pub fn clean_and_invalidate(range: VirtRange) {
+    let cache_type: usize;
+    // SAFETY: CTR_EL0 is readable and reading it has no side effects.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) cache_type, options(nomem, nostack, preserves_flags))
+    };
+    let line = 4 << (cache_type >> 16 & 0xf);
+    for addr in (range.start & !(line - 1)..range.end).step_by(line) {
+        // SAFETY: the operation changes no data that a load can see.
+        unsafe { asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags)) };
+    }
+    complete_accesses();
+}
+
 /// Map memory that a device reads by itself, such as a framebuffer.  `range`
-/// must start at a page, and must not be mapped in another way.
+/// must start at a page.  If it was mapped in another way before,
+/// [`clean_and_invalidate`] must come before the first access.
 pub fn map_uncached(range: PhysRange) -> Result<VirtRange> {
     if !range.start.is_multiple_of(vm::PageSize::Page4K.size() as u64) {
         return Err("memory to map uncached is not page-aligned");

@@ -87,6 +87,20 @@ struct Gic {
     handlers: [Option<Handler>; MAX_IDS],
 }
 
+impl Gic {
+    /// The registers, if `id` is a shared interrupt that has no handler yet.
+    fn regs_for_new(&self, id: usize) -> Result<Regs> {
+        let regs = self.regs.ok_or("the gic is not initialised")?;
+        if id < FIRST_SPI || id >= regs.num_ids {
+            return Err("the gic has no such shared interrupt");
+        }
+        if self.handlers[id].is_some() {
+            return Err("the gic interrupt already has a handler");
+        }
+        Ok(regs)
+    }
+}
+
 static GIC: IrqLock<Gic> = IrqLock::new("gic", Gic { regs: None, handlers: [None; MAX_IDS] });
 
 fn regs() -> Regs {
@@ -179,18 +193,23 @@ pub fn enable(id: usize, handler: Handler) {
     })
 }
 
+/// Enable shared interrupt `id` as [`enable`] does, for a device that the kernel
+/// can do without: an error leaves it disabled.
+pub fn try_enable(id: usize, handler: Handler) -> Result<()> {
+    GIC.with(|gic| {
+        let regs = gic.regs_for_new(id)?;
+        gic.handlers[id] = Some(handler);
+        regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
+        Ok(())
+    })
+}
+
 /// Enable interrupt `id` as an edge-triggered one, and call `handler` each time
 /// it is taken.  What is pending from before is dropped.  An error leaves it
 /// disabled, for a device that the kernel can do without.
 pub fn enable_edge(id: usize, handler: Handler) -> Result<()> {
     GIC.with(|gic| {
-        let regs = gic.regs.ok_or("the gic is not initialised")?;
-        if id < FIRST_SPI || id >= regs.num_ids {
-            return Err("the gic has no such shared interrupt");
-        }
-        if gic.handlers[id].is_some() {
-            return Err("the gic interrupt already has a handler");
-        }
+        let regs = gic.regs_for_new(id)?;
         set_edge(&regs.dist, id)?;
         gic.handlers[id] = Some(handler);
         regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));

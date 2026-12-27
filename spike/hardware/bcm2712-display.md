@@ -46,7 +46,7 @@ firmware runs them.
 | Interrupt enable | 0x24 | bit 7: start of the vertical front porch, when the last visible row has been sent |
 | Interrupt status | 0x28 | the same bits; write 1 to clear |
 
-With bit 7 enabled: 120 interrupts in 2 s, every gap 16,666 us. **Board**
+The firmware leaves the enable register at 0. With bit 7 enabled: 120 interrupts in 2 s, every gap 16,666 us. **Board**
 
 ## The scaler (HVS), which reads the pixels
 

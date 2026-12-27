@@ -224,6 +224,32 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         }
     }
 
+    /// Allocate `count` pages that follow each other, the lowest that are free,
+    /// and return the address of the first.  All of them are below `limit`.
+    pub fn allocate_run(
+        &mut self,
+        count: usize,
+        limit: PhysAddr,
+    ) -> Result<PhysAddr, PageAllocError> {
+        let end = limit.min(self.end).max(self.start).addr();
+        let pages = ((end - self.start.addr()) as usize).min(self.max_bytes()) / self.page_size;
+        let pages_per_bitmap = BITMAP_SIZE_BYTES * 8;
+        let mut free = 0;
+        for page in 0..pages {
+            if self.bitmaps[page / pages_per_bitmap].get(page % pages_per_bitmap) {
+                free = 0;
+                continue;
+            }
+            free += 1;
+            if free == count {
+                let first = self.start + ((page + 1 - count) * self.page_size) as u64;
+                self.mark_range(PhysRange::with_pa_len(first, count * self.page_size), true)?;
+                return Ok(first);
+            }
+        }
+        Err(PageAllocError::OutOfSpace)
+    }
+
     /// Return the page at `pa` to the free pool.  `pa` must be page aligned,
     /// and it is an error to release a page that isn't allocated, or one
     /// outside the memory the allocator tracks.
@@ -626,6 +652,34 @@ mod tests {
         assert_eq!(alloc.deallocate(PhysAddr::new(0x1000)), Err(PageAllocError::OutOfBounds));
         assert_eq!(alloc.deallocate(PhysAddr::new(0x6000_0000)), Err(PageAllocError::OutOfBounds));
         assert_eq!(alloc.usage_bytes(), (0, 0x20_0000));
+        Ok(())
+    }
+
+    /// A run skips gaps that are too short, crosses from one bitmap to the next,
+    /// ends below the limit, and can be released page by page.
+    #[test]
+    fn a_run_is_free_pages_in_a_row() -> Result<(), PageAllocError> {
+        // 32 pages of 4 bytes from 0x100 on, of which 2, 6 and 7 are in use.
+        let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
+        let ram = PhysRange::with_len(0x100, 128);
+        let used = [PhysRange::with_len(0x108, 4), PhysRange::with_len(0x118, 8)];
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), used.into_iter())?;
+        let limit = PhysAddr::new(0x180);
+
+        assert_eq!(alloc.allocate_run(3, limit)?, PhysAddr::new(0x10c));
+        assert_eq!(alloc.bytes(), [0xfc, 0x00, 0x00, 0x00]);
+        assert_eq!(alloc.allocate_run(12, PhysAddr::new(0x14f)), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(12, PhysAddr::new(0x150))?, PhysAddr::new(0x120));
+        assert_eq!(alloc.bytes(), [0xfc, 0xff, 0x0f, 0x00]);
+        assert_eq!(alloc.allocate_run(13, limit), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(1, PhysAddr::new(0x80)), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(0, limit), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate()?, PhysAddr::new(0x100));
+
+        for page in 0..12 {
+            alloc.deallocate(PhysAddr::new(0x120 + 4 * page))?;
+        }
+        assert_eq!(alloc.allocate_run(24, PhysAddr::new(u64::MAX))?, PhysAddr::new(0x120));
         Ok(())
     }
 

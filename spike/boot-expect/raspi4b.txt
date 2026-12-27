@@ -30,6 +30,8 @@ usage: unmount [new] old
 usage: unmount [new] old
 unmount: not mounted
 fbtext: ok
+fbflip: 30 frames
+flip: ok
 screentest: drew
 echo: ping
 init: exited: init: 4 children ok

@@ -102,8 +102,8 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 9] =
-    ["bind", "cat", "echo", "fbtext", "init", "kill", "ps", "screentest", "unmount"];
+const BOOT_PROGRAMS: [&str; 10] =
+    ["bind", "cat", "echo", "fbflip", "fbtext", "init", "kill", "ps", "screentest", "unmount"];
 
 /// The records of the union of `/boot/bin` and `/dev`.
 const UNION_RECORDS: usize = BOOT_PROGRAMS.len() + DEV_FILES.len();
@@ -1511,6 +1511,7 @@ fn check_screen() {
             libr9::exits("init: /dev/fb opened without a screen");
         }
         run("/boot/bin/fbtext", &[], "no screen");
+        run("/boot/bin/fbflip", &["30"], "no screen");
         return run("/boot/bin/screentest", &[], "no screen");
     };
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
@@ -1520,11 +1521,54 @@ fn check_screen() {
         libr9::exits("init: /dev/fb was open for writing twice");
     }
     check_text(&screen);
+    run("/boot/bin/fbflip", &["30"], "");
+    check_flip();
     run("/boot/bin/screentest", &[], "");
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("init: /dev/fb stayed open after screentest")
     };
     libr9::close(fb);
+}
+
+/// After a flip `/dev/fb` is the buffer that was shown before, and after a close the
+/// one that is shown.  The messages work only while `/dev/fb` is open for writing.
+fn check_flip() {
+    let Some(ctl) = libr9::open("/dev/fbctl", libr9::OWRITE) else {
+        libr9::exits("init: the open of /dev/fbctl failed")
+    };
+    if libr9::write(ctl, b"double").is_some() || !last_error_is("fb is not open for writing") {
+        libr9::exits("init: /dev/fbctl took a message with /dev/fb closed");
+    }
+    let Some(fb) = libr9::open("/dev/fb", libr9::ORDWR) else {
+        libr9::exits("init: the open of /dev/fb failed")
+    };
+    if libr9::write(ctl, b"flip").is_some() || !last_error_is("no hidden buffer") {
+        libr9::exits("init: /dev/fbctl flipped to no buffer");
+    }
+    let send = |message: &[u8]| libr9::write(ctl, message) == Some(message.len());
+    let draw = |value| libr9::pwrite(fb, &[value; 64], 0) == Some(64);
+    if !send(b"double\n") || !draw(1) || !send(b"flip") || !draw(2) || !send(b"flip\n") {
+        libr9::exits("init: the screen did not flip");
+    }
+    if !fb_starts_with(fb, 1) {
+        libr9::exits("init: the hidden buffer lost its picture");
+    }
+    libr9::close(fb);
+    let Some(fb) = libr9::open("/dev/fb", libr9::OREAD) else {
+        libr9::exits("init: the open of /dev/fb failed")
+    };
+    if !fb_starts_with(fb, 2) {
+        libr9::exits("init: /dev/fb is not what was shown last");
+    }
+    libr9::close(fb);
+    libr9::close(ctl);
+    libr9::println!("flip: ok");
+}
+
+/// Whether `fb` starts with 64 bytes of `value`.
+fn fb_starts_with(fb: u64, value: u8) -> bool {
+    let mut buf = [0u8; 64];
+    libr9::pread(fb, &mut buf, 0) == Some(buf.len()) && buf == [value; 64]
 }
 
 /// The pixels of `r9` in the font of `fbtext`.

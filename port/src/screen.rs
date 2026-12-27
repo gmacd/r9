@@ -41,10 +41,26 @@ impl Geometry {
 }
 
 /// A screen, and where its pixels are mapped.
-#[derive(Debug)]
 pub struct Screen {
     pub geometry: Geometry,
     pub pixels: VirtRange,
+    /// A buffer to draw in while the other is shown, if there is memory for one.
+    pub second: Option<Second>,
+}
+
+/// A screen's second buffer, as long as its first.
+pub struct Second {
+    pub pixels: VirtRange,
+    /// What changes the buffer that is shown.  Without it the first always is.
+    pub display: Option<&'static dyn Flip>,
+}
+
+/// Display hardware that shows one of a screen's two buffers.
+pub trait Flip: Sync {
+    /// Show `buffer`, 0 for the first and 1 for the second, and wait until the
+    /// display has stopped reading the other.  After an error the display goes
+    /// on with the other.  The calls come one at a time, from a process.
+    fn show(&self, buffer: usize) -> Result<()>;
 }
 
 static SCREEN: Once<Screen> = Once::new();

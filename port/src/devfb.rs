@@ -7,13 +7,24 @@
 //!
 //! One program at a time can have `fb` open for writing.  On a machine without a
 //! screen `fbctl` reads as nothing and `fb` can't be opened.
-
-use core::sync::atomic::{AtomicUsize, Ordering};
+//!
+//! While a program has, a write to `fbctl` is one of two messages, for drawing
+//! without tearing:
+//!
+//! - `double` makes `fb` a hidden buffer, for reads too.  It holds an unknown
+//!   picture at first.
+//! - `flip` shows the hidden buffer, and hides the one that was shown.  It returns
+//!   once the display has stopped reading that, so that it can be drawn in.  It
+//!   still holds its picture, the one from before the picture now shown.
+//!
+//! Once `fb` is closed, it is the shown buffer again.
 
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
+use crate::mem::VirtRange;
+use crate::qlock::QLock;
 use crate::screen::{self, Geometry, Screen};
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
@@ -23,9 +34,64 @@ pub const ERR_NOSCREEN: &str = "no screen";
 /// The error for a second program that opens `fb` for writing.
 pub const ERR_INUSE: &str = "file in use";
 
-/// The framebuffer device.  It holds the address of the Chan that has `fb` open
-/// for writing, or 0.
-pub struct Framebuffer(AtomicUsize);
+/// The error for a message while no program has `fb` open for writing.
+pub const ERR_NOWRITER: &str = "fb is not open for writing";
+
+/// The error for `double` on a screen with one buffer, and for `flip` before
+/// `double`.
+pub const ERR_NOHIDDEN: &str = "no hidden buffer";
+
+/// The framebuffer device.  A transfer, a flip and a close wait for each other, so
+/// a flip never changes the buffer under a write, or outlasts its writer.
+pub struct Framebuffer(QLock<State>);
+
+/// Who draws, and on which buffer.
+struct State {
+    /// The address of the Chan that has `fb` open for writing.
+    writer: Option<usize>,
+    /// The buffer that is shown: 0 for the screen's first, 1 for its second.
+    shown: usize,
+    /// Whether `fb` is the other one.
+    double: bool,
+}
+
+impl State {
+    /// The pixels that `fb` is.
+    fn pixels(&self, screen: &Screen) -> VirtRange {
+        match &screen.second {
+            Some(second) if (self.shown == 1) != self.double => second.pixels,
+            _ => screen.pixels,
+        }
+    }
+
+    /// Do what `message` asks.
+    fn control(&mut self, screen: &Screen, message: &[u8]) -> crate::Result<()> {
+        if self.writer.is_none() {
+            return Err(ERR_NOWRITER);
+        }
+        match message {
+            b"double" if screen.second.is_some() => self.double = true,
+            b"flip" if self.double => self.flip(screen)?,
+            b"double" | b"flip" => return Err(ERR_NOHIDDEN),
+            _ => return Err(ERR_BADARG),
+        }
+        Ok(())
+    }
+
+    /// Show the hidden buffer.  Where the display can't, exchange the pictures, so
+    /// that a program finds the older one in the hidden buffer on any machine.
+    fn flip(&mut self, screen: &Screen) -> crate::Result<()> {
+        let second = screen.second.as_ref().ok_or(ERR_NOHIDDEN)?;
+        match second.display {
+            Some(display) => {
+                display.show(1 - self.shown)?;
+                self.shown = 1 - self.shown;
+            }
+            None => exchange(screen.pixels, second.pixels),
+        }
+        Ok(())
+    }
+}
 
 /// The machine's framebuffer device.
 pub static FRAMEBUFFER: Framebuffer = Framebuffer::new();
@@ -67,56 +133,104 @@ fn file_len(screen: Option<&Screen>, qid: Qid) -> u64 {
 }
 
 /// Where in memory a transfer of up to `len` bytes at `offset` is, and how many
-/// bytes of it are on the screen.
-fn transfer(screen: &Screen, offset: u64, len: usize) -> (*mut u8, usize) {
-    let size = screen.pixels.size();
+/// bytes of it are in `pixels`.
+fn transfer(pixels: VirtRange, offset: u64, len: usize) -> (*mut u8, usize) {
+    let size = pixels.size();
     let start = usize::try_from(offset).unwrap_or(size).min(size);
-    (core::ptr::with_exposed_provenance_mut(screen.pixels.start + start), len.min(size - start))
+    (core::ptr::with_exposed_provenance_mut(pixels.start + start), len.min(size - start))
 }
 
-fn read_pixels(screen: &Screen, offset: u64, buf: &mut [u8]) -> usize {
-    let (from, n) = transfer(screen, offset, buf.len());
-    // SAFETY: the `n` bytes are inside the screen's pixels, which stay mapped,
+fn read_pixels(pixels: VirtRange, offset: u64, buf: &mut [u8]) -> usize {
+    let (from, n) = transfer(pixels, offset, buf.len());
+    // SAFETY: the `n` bytes are inside a buffer of the screen, which stays mapped,
     // and no reference to them exists.  `buf` is other memory.
     unsafe { core::ptr::copy_nonoverlapping(from, buf.as_mut_ptr(), n) };
     n
 }
 
-fn write_pixels(screen: &Screen, offset: u64, buf: &[u8]) -> usize {
-    let (to, n) = transfer(screen, offset, buf.len());
-    // SAFETY: as in `read_pixels`.  Any bytes are valid pixels, so two writes at
-    // once can only mix their pictures.
+fn write_pixels(pixels: VirtRange, offset: u64, buf: &[u8]) -> usize {
+    let (to, n) = transfer(pixels, offset, buf.len());
+    // SAFETY: as in `read_pixels`.  Any bytes are valid pixels.
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), to, n) };
     n
 }
 
+/// Exchange the pictures of a screen's two buffers.
+fn exchange(first: VirtRange, second: VirtRange) {
+    let (a, len) = transfer(first, 0, second.size());
+    let (b, _) = transfer(second, 0, len);
+    // SAFETY: both buffers have `len` bytes and stay mapped, they are different
+    // memory, and no reference to them exists.
+    unsafe { core::ptr::swap_nonoverlapping(a, b, len) };
+}
+
 impl Framebuffer {
     const fn new() -> Self {
-        Self(AtomicUsize::new(0))
+        Self(QLock::new(State { writer: None, shown: 0, double: false }))
     }
 
     /// Make `chan` the one that writes, if there is none.
     fn take(&self, chan: &Chan) -> crate::Result<()> {
-        self.0
-            .compare_exchange(0, address(chan), Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| ())
-            .map_err(|_| ERR_INUSE)
-    }
-
-    /// Let another Chan write, if `chan` is the one that does.
-    fn release(&self, chan: &Chan) {
-        let _ = self.0.compare_exchange(address(chan), 0, Ordering::Release, Ordering::Relaxed);
+        self.0.with(|state| match state.writer {
+            Some(_) => Err(ERR_INUSE),
+            None => {
+                state.writer = Some(address(chan));
+                Ok(())
+            }
+        })
     }
 
     /// Open the file `chan` names on `screen`.
     fn open_on(&self, screen: Option<&Screen>, chan: &Chan, mode: u64) -> crate::Result<()> {
         match (chan.qid().path, mode & !OTRUNC) {
             (ROOT_PATH, _) => dev::open_directory(mode),
-            (FBCTL_PATH, OREAD) => Ok(()),
+            (FBCTL_PATH, OREAD | OWRITE | ORDWR) => Ok(()),
             (FB_PATH, OREAD | OWRITE | ORDWR) if screen.is_none() => Err(ERR_NOSCREEN),
             (FB_PATH, OREAD) => Ok(()),
             (FB_PATH, OWRITE | ORDWR) => self.take(chan),
             _ => Err(ERR_BADARG),
+        }
+    }
+
+    fn read_on(
+        &self,
+        screen: Option<&Screen>,
+        chan: &Chan,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> crate::Result<usize> {
+        match chan.qid().path {
+            FB_PATH => {
+                let screen = screen.ok_or(ERR_NOSCREEN)?;
+                Ok(self.0.with(|state| read_pixels(state.pixels(screen), offset, buf)))
+            }
+            FBCTL_PATH => Ok(line(screen).read_at(offset, buf)),
+            _ => {
+                let children = CHILDREN.map(|(qid, name)| (qid, name, file_len(screen, qid)));
+                dev::read_records_with_len(dev::FB, offset, buf, children.into_iter())
+            }
+        }
+    }
+
+    fn write_on(
+        &self,
+        screen: Option<&Screen>,
+        chan: &Chan,
+        offset: u64,
+        buf: &[u8],
+    ) -> crate::Result<usize> {
+        if chan.qid().is_dir() {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let screen = screen.ok_or(ERR_NOSCREEN)?;
+        if chan.qid().path == FBCTL_PATH {
+            let message = buf.strip_suffix(b"\n").unwrap_or(buf);
+            self.0.with(|state| state.control(screen, message))?;
+            return Ok(buf.len());
+        }
+        match self.0.with(|state| write_pixels(state.pixels(screen), offset, buf)) {
+            0 if !buf.is_empty() => Err(ERR_BADARG),
+            n => Ok(n),
         }
     }
 }
@@ -153,47 +267,64 @@ impl Dev for Framebuffer {
         Ok(chan)
     }
 
+    /// Let another Chan write, if `chan` is the one that does, and make `fb` the
+    /// shown buffer again.
     fn close(&self, chan: &Chan) -> crate::Result<()> {
-        self.release(chan);
+        if chan.qid().path == FB_PATH {
+            self.0.with(|state| {
+                if state.writer == Some(address(chan)) {
+                    (state.writer, state.double) = (None, false);
+                }
+            });
+        }
         Ok(())
     }
 
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        let screen = screen::get();
-        match chan.qid().path {
-            FB_PATH => Ok(read_pixels(screen.ok_or(ERR_NOSCREEN)?, offset, buf)),
-            FBCTL_PATH => Ok(line(screen).read_at(offset, buf)),
-            _ => {
-                let children = CHILDREN.map(|(qid, name)| (qid, name, file_len(screen, qid)));
-                dev::read_records_with_len(dev::FB, offset, buf, children.into_iter())
-            }
-        }
+        self.read_on(screen::get(), chan, offset, buf)
     }
 
-    /// Write pixels.  What is past the end of the screen is not written, and a
-    /// write that starts there is an error.
+    /// Write pixels, or one message with or without a newline after it.  Pixels
+    /// past the end of the screen are not written, and a write that starts there
+    /// is an error.
     fn write(&self, chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
-        if chan.qid().path != FB_PATH {
-            return Err(ERR_UNSUPPORTED);
-        }
-        match write_pixels(screen::get().ok_or(ERR_NOSCREEN)?, offset, buf) {
-            0 if !buf.is_empty() => Err(ERR_BADARG),
-            n => Ok(n),
-        }
+        self.write_on(screen::get(), chan, offset, buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::VirtRange;
+    use crate::mach::mach;
+    use crate::proc::{State as ProcState, kproc, lock_for_test, reset_for_test, with_table};
+    use crate::screen::{Flip, Second};
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::MutexGuard;
 
-    /// A screen of 3 by 2 pixels with a word between its rows, in `memory`.
-    fn screen(memory: &mut [u8; 32]) -> Screen {
-        Screen {
-            geometry: Geometry { width: 3, height: 2, pitch: 16 },
-            pixels: VirtRange::with_len(memory.as_mut_ptr().expose_provenance(), memory.len()),
-        }
+    /// A process to run the test as, because only a process can wait for a lock.
+    fn setup() -> MutexGuard<'static, ()> {
+        let guard = lock_for_test();
+        reset_for_test();
+        let pid = kproc("test", |_| {}, 0);
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("the process has a slot");
+            table.procs[idx].state = ProcState::Running;
+        });
+        mach().current.store(pid, Ordering::Relaxed);
+        guard
+    }
+
+    /// The pixels of a buffer that lasts as long as the tests.
+    fn buffer() -> VirtRange {
+        let memory = Box::leak(Box::new([0u8; 32]));
+        VirtRange::with_len(memory.as_mut_ptr().expose_provenance(), memory.len())
+    }
+
+    /// A screen of 3 by 2 pixels with a word between its rows.
+    fn screen(second: Option<Second>) -> Screen {
+        let geometry = Geometry { width: 3, height: 2, pitch: 16 };
+        Screen { geometry, pixels: buffer(), second }
     }
 
     fn chan(path: u64) -> Arc<Chan> {
@@ -202,46 +333,46 @@ mod tests {
 
     #[test]
     fn fbctl_describes_the_screen() {
-        let mut memory = [0; 32];
-        assert_eq!(line(Some(&screen(&mut memory))).as_ref(), "3 2 16 x8r8g8b8\n");
+        assert_eq!(line(Some(&screen(None))).as_ref(), "3 2 16 x8r8g8b8\n");
         assert_eq!(line(None).as_ref(), "");
         let most = Screen {
             geometry: Geometry { width: usize::MAX, height: usize::MAX, pitch: usize::MAX },
             pixels: VirtRange::with_len(0, 0),
+            second: None,
         };
         assert_eq!(line(Some(&most)).as_bytes().len(), LINE_MAX);
     }
 
     #[test]
     fn pixels_are_written_and_read_back() {
-        let mut memory = [0; 32];
-        let screen = screen(&mut memory);
-        assert_eq!(write_pixels(&screen, 5, &[1, 2, 3]), 3);
+        let pixels = buffer();
+        assert_eq!(write_pixels(pixels, 5, &[1, 2, 3]), 3);
         let mut buf = [9; 5];
-        assert_eq!(read_pixels(&screen, 4, &mut buf), 5);
+        assert_eq!(read_pixels(pixels, 4, &mut buf), 5);
         assert_eq!(buf, [0, 1, 2, 3, 0]);
     }
 
     #[test]
     fn transfers_end_with_the_screen() {
-        let mut memory = [7; 32];
-        let screen = screen(&mut memory);
+        let pixels = buffer();
+        write_pixels(pixels, 0, &[7; 32]);
         let mut buf = [0; 8];
-        assert_eq!(read_pixels(&screen, 30, &mut buf), 2);
+        assert_eq!(read_pixels(pixels, 30, &mut buf), 2);
         assert_eq!(buf, [7, 7, 0, 0, 0, 0, 0, 0]);
         for offset in [32, 33, u64::MAX] {
-            assert_eq!(read_pixels(&screen, offset, &mut buf), 0);
-            assert_eq!(write_pixels(&screen, offset, &buf), 0);
+            assert_eq!(read_pixels(pixels, offset, &mut buf), 0);
+            assert_eq!(write_pixels(pixels, offset, &buf), 0);
         }
-        assert_eq!(write_pixels(&screen, 31, &[0; 8]), 1);
-        assert_eq!(memory[30..], [7, 0]);
+        assert_eq!(write_pixels(pixels, 31, &[0; 8]), 1);
+        assert_eq!(read_pixels(pixels, 30, &mut buf), 2);
+        assert_eq!(buf[..2], [7, 0]);
     }
 
     #[test]
     fn one_chan_at_a_time_writes() {
-        let mut memory = [0; 32];
-        let screen = Some(screen(&mut memory));
-        let screen = screen.as_ref();
+        let _guard = setup();
+        let screen = screen(None);
+        let screen = Some(&screen);
         let device = Framebuffer::new();
         let (first, second) = (chan(FB_PATH), chan(FB_PATH));
         assert_eq!(device.open_on(screen, &first, OWRITE), Ok(()));
@@ -260,8 +391,168 @@ mod tests {
             assert_eq!(device.open_on(None, &chan(FB_PATH), mode), Err(ERR_NOSCREEN));
         }
         assert_eq!(device.open_on(None, &chan(FBCTL_PATH), OREAD), Ok(()));
-        assert_eq!(device.open_on(None, &chan(FBCTL_PATH), OWRITE), Err(ERR_BADARG));
-        assert_eq!(device.write(&chan(FB_PATH), 0, &[1]), Err(ERR_NOSCREEN));
+        assert_eq!(device.write_on(None, &chan(FBCTL_PATH), 0, b"double"), Err(ERR_NOSCREEN));
+        assert_eq!(device.write_on(None, &chan(FB_PATH), 0, &[1]), Err(ERR_NOSCREEN));
         assert_eq!(file_len(None, CHILDREN[0].0), 0);
+    }
+
+    /// A device and its open files, on a screen.
+    struct Files<'a> {
+        device: &'a Framebuffer,
+        screen: Screen,
+        fb: Arc<Chan>,
+        fbctl: Arc<Chan>,
+    }
+
+    impl<'a> Files<'a> {
+        fn open(device: &'a Framebuffer, second: Option<Second>) -> Self {
+            let files = Files {
+                device,
+                screen: screen(second),
+                fb: chan(FB_PATH),
+                fbctl: chan(FBCTL_PATH),
+            };
+            files.reopen();
+            files
+        }
+
+        fn reopen(&self) {
+            assert_eq!(self.device.open_on(Some(&self.screen), &self.fb, ORDWR), Ok(()));
+        }
+
+        fn send(&self, message: &[u8]) -> crate::Result<usize> {
+            self.device.write_on(Some(&self.screen), &self.fbctl, 9, message)
+        }
+
+        /// Fill `fb` with `value`.
+        fn draw(&self, value: u8) {
+            assert_eq!(self.device.write_on(Some(&self.screen), &self.fb, 0, &[value; 32]), Ok(32));
+        }
+
+        /// What all of `fb` holds.
+        fn read(&self) -> u8 {
+            let mut buf = [0; 32];
+            assert_eq!(
+                self.device.read_on(Some(&self.screen), &self.fb, 0, &mut buf),
+                Ok(buf.len())
+            );
+            assert_eq!(buf, [buf[0]; 32]);
+            buf[0]
+        }
+    }
+
+    #[test]
+    fn messages_need_a_writer_and_a_second_buffer() {
+        let _guard = setup();
+        let device = Framebuffer::new();
+        let files = Files::open(&device, None);
+        assert_eq!(files.send(b"double"), Err(ERR_NOHIDDEN));
+        assert_eq!(files.send(b"flip"), Err(ERR_NOHIDDEN));
+        assert_eq!(files.send(b"flop"), Err(ERR_BADARG));
+        files.draw(1);
+        assert_eq!(files.read(), 1);
+        device.close(&files.fb).unwrap();
+
+        let files = Files::open(&device, Some(Second { pixels: buffer(), display: None }));
+        assert_eq!(files.send(b"flip"), Err(ERR_NOHIDDEN));
+        assert_eq!(files.send(b"double\n"), Ok(7));
+        device.close(&files.fbctl).unwrap();
+        assert_eq!(files.send(b"flip"), Ok(4));
+        device.close(&files.fb).unwrap();
+        assert_eq!(files.send(b"flip"), Err(ERR_NOWRITER));
+        files.reopen();
+        assert_eq!(files.send(b"flip"), Err(ERR_NOHIDDEN));
+    }
+
+    /// Draw, flip and close: `fb` is the hidden buffer until the close.
+    fn check_pictures(files: &Files) {
+        files.draw(1);
+        assert_eq!(files.send(b"double"), Ok(6));
+        files.draw(2);
+        assert_eq!(files.send(b"flip"), Ok(4));
+        assert_eq!(files.read(), 1);
+        files.draw(3);
+        assert_eq!(files.send(b"flip"), Ok(4));
+        assert_eq!(files.read(), 2);
+        assert_eq!(files.send(b"flip"), Ok(4));
+        assert_eq!(files.read(), 3);
+        files.device.close(&files.fb).unwrap();
+        assert_eq!(files.read(), 2);
+        files.reopen();
+        files.draw(4);
+        assert_eq!(files.read(), 4);
+    }
+
+    #[test]
+    fn pictures_are_exchanged_where_the_display_cannot_flip() {
+        let _guard = setup();
+        let device = Framebuffer::new();
+        let files = Files::open(&device, Some(Second { pixels: buffer(), display: None }));
+        check_pictures(&files);
+        let mut buf = [0; 1];
+        read_pixels(files.screen.pixels, 0, &mut buf);
+        assert_eq!(buf, [4]);
+    }
+
+    /// A display that checks that a close would wait for it.
+    struct FakeDisplay {
+        device: Framebuffer,
+        shown: AtomicUsize,
+        stuck: AtomicBool,
+    }
+
+    impl Flip for FakeDisplay {
+        fn show(&self, buffer: usize) -> crate::Result<()> {
+            assert!(self.device.0.is_held());
+            if self.stuck.load(Ordering::Relaxed) {
+                return Err("stuck");
+            }
+            assert_eq!(self.shown.swap(buffer, Ordering::Relaxed), 1 - buffer);
+            Ok(())
+        }
+    }
+
+    fn fake_display() -> &'static FakeDisplay {
+        Box::leak(Box::new(FakeDisplay {
+            device: Framebuffer::new(),
+            shown: AtomicUsize::new(0),
+            stuck: AtomicBool::new(false),
+        }))
+    }
+
+    #[test]
+    fn the_display_flips_and_a_close_leaves_what_it_shows() {
+        let _guard = setup();
+        let display = fake_display();
+        let second = Second { pixels: buffer(), display: Some(display) };
+        let files = Files::open(&display.device, Some(second));
+        check_pictures(&files);
+        assert_eq!(display.shown.load(Ordering::Relaxed), 1);
+        let shown = files.screen.second.as_ref().unwrap().pixels;
+        let mut buf = [0; 1];
+        read_pixels(shown, 0, &mut buf);
+        assert_eq!(buf, [4]);
+    }
+
+    /// After a flip that failed, the same buffer is still the hidden one.
+    #[test]
+    fn a_failed_flip_changes_nothing() {
+        let _guard = setup();
+        let display = fake_display();
+        let second = Second { pixels: buffer(), display: Some(display) };
+        let files = Files::open(&display.device, Some(second));
+        files.draw(1);
+        files.send(b"double").unwrap();
+        files.draw(2);
+        display.stuck.store(true, Ordering::Relaxed);
+        assert_eq!(files.send(b"flip"), Err("stuck"));
+        assert_eq!(files.read(), 2);
+        display.stuck.store(false, Ordering::Relaxed);
+        assert_eq!(files.send(b"flip"), Ok(4));
+        assert_eq!(files.read(), 1);
+        display.stuck.store(true, Ordering::Relaxed);
+        assert_eq!(files.send(b"flip"), Err("stuck"));
+        display.device.close(&files.fb).unwrap();
+        assert_eq!(files.read(), 2);
     }
 }

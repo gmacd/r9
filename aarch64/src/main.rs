@@ -14,6 +14,7 @@ mod bootfiles;
 mod console;
 mod devcons;
 mod deviceutil;
+mod display;
 mod gic;
 mod io;
 mod kmem;
@@ -166,7 +167,6 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         pcie::serve(rp1);
     }
     mailbox::init(&dt);
-    screen::init(&dt);
 
     if let Err(err) = gic::init(&dt) {
         panic!("error:Couldn't initialise the GIC: {err}");
@@ -179,6 +179,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         panic!("error:Couldn't initialise the timer: {err}");
     }
     timer::selftest();
+    screen::init(&dt);
     devcons::start_behind_rp1(&dt, rp1);
     watchdog::start();
 
