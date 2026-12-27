@@ -46,3 +46,6 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-8 | Kernel allocations panic when memory runs out | unassigned |
 | S-9 | Timing windows in self-tests can fail on a stalled host | unassigned |
 | S-10 | The flat kernel image seems to carry .bss as file bytes | unassigned |
+| S-11 | The open mode is stored but not enforced | M5 |
+| S-12 | The console walks through a file | M5 |
+| S-13 | stat of a bound directory gives the bound name | M5 |

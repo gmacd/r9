@@ -66,3 +66,12 @@ interrupts masked. Plan 9 enables them for the length of the call, and so
 does r9 from M5-T3b: a long call must not hold off the tick, and a
 device's close may sleep. The cost is that every system call path is now
 preemptible and its shared state needs a lock.
+
+## 18. `#` names cross no mount
+
+A path that starts with `#` and a device letter attaches to that device
+and is walked there without consulting the mount table, as Plan 9's
+`namec` does. The bytes up to the first `/` are the attach specifier. The
+rest is cleaned lexically, with the device as its root, so a current
+directory under a `#` name works.
+
