@@ -81,3 +81,10 @@ No `Signed-off-by`.
   Agent-tool subagent gets a time budget and a status request after 20
   minutes of silence.
 - A trailer names a reviewer only after that review exists.
+- qwen-4 has been sound on self-contained work (codecs, loaders, user
+  programs) and weak on concurrency: on M5-T3b, T4 and T5a it took about
+  50 minutes and review then found four to six blockers, which an Opus
+  fix round cleared in 9 to 15 minutes. Subtasks that are mostly locking
+  or object lifetimes go to Opus for implementation, with a different
+  Opus agent and qwen-4 reviewing; qwen-4 keeps the rest.
+
