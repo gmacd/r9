@@ -45,3 +45,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-7 | rfork copies the address space with interrupts masked | unassigned |
 | S-8 | Kernel allocations panic when memory runs out | unassigned |
 | S-9 | Timing windows in self-tests can fail on a stalled host | unassigned |
+| S-10 | The flat kernel image seems to carry .bss as file bytes | unassigned |
