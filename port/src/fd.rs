@@ -83,6 +83,22 @@ impl FdGroup {
         })
     }
 
+    /// Put `a` and `b` in the two lowest free slots in one hold of the lock,
+    /// returning the slots, or an error, with the group as it was, when it
+    /// has no two free.  The references are taken as [`FdGroup::alloc`]
+    /// takes them.
+    pub fn alloc_pair(&self, a: &Arc<Chan>, b: &Arc<Chan>) -> crate::Result<(usize, usize)> {
+        self.fds.with(|fds| {
+            let mut free = (0..NFD).filter(|&fd| fds[fd].is_none());
+            let (Some(first), Some(second)) = (free.next(), free.next()) else {
+                return Err(ERR_BADFD);
+            };
+            fds[first] = Some(Arc::clone(a));
+            fds[second] = Some(Arc::clone(b));
+            Ok((first, second))
+        })
+    }
+
     /// Free the descriptor `fd`, or return an error when it names no
     /// open file.  The Chan leaves the slot under the lock and drops
     /// after releasing it: when this was the group's last reference the

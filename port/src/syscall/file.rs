@@ -169,6 +169,37 @@ pub(super) fn dup(oldfd: u64, newfd: u64) -> u64 {
     }
 }
 
+/// Make a pipe and place its two ends in the caller's descriptor group,
+/// writing the two descriptors as 32-bit integers into the buffer at `buf`,
+/// a pointer, and returning 0 or [`ERR`].  The buffer is checked writable
+/// first, and both descriptors are taken in one step, so a call that fails
+/// has placed nothing: there is no descriptor to close again, which another
+/// process sharing the group could have closed and reused by then.  The
+/// check covers the copy out, since only the caller changes its segments.
+pub(super) fn pipe(buf: u64) -> u64 {
+    let mut out = [0u8; 8];
+    if crate::umem::check_writable(buf as usize, out.len()).is_err() {
+        return failed(crate::dev::ERR_BADADDR);
+    }
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let (a, b) = match crate::devpipe::make() {
+        Ok(ends) => ends,
+        Err(err) => return failed(err),
+    };
+    let (a_fd, b_fd) = match fdg.alloc_pair(&a, &b) {
+        Ok(fds) => fds,
+        Err(err) => return failed(err),
+    };
+    out[..4].copy_from_slice(&(a_fd as u32).to_le_bytes());
+    out[4..].copy_from_slice(&(b_fd as u32).to_le_bytes());
+    match crate::umem::copy_out(buf as usize, &out) {
+        Ok(()) => 0,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
+
 /// Read at most `len` bytes from the file the descriptor `fd` names into the
 /// buffer at `buf`, returning the number read, or [`ERR`]: an offset of -1
 /// reads at the Chan's own offset and advances it by what the read moved,

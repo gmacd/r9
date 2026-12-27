@@ -110,6 +110,13 @@ pub const DUP: u64 = 16;
 /// running.
 pub const EXEC: u64 = 17;
 
+/// The number of the `pipe` call: it makes a pipe — two connected files,
+/// each a byte stream — and writes the descriptor of the read end and the
+/// descriptor of the write end as two 32-bit integers into the buffer at
+/// its first argument, returning 0 or -1.  What is written to one end is
+/// read from the other, both ways.
+pub const PIPE: u64 = 18;
+
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.
 /// The number is Plan 9's.

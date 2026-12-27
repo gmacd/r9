@@ -298,9 +298,25 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Option<usize> {
 }
 
 /// Write `buf` to the file the descriptor `fd` names, at the file's own
-/// offset, which the write advances: [`pwrite`] at -1.
+/// offset, which the write advances: [`pwrite`] at -1.  This is one call,
+/// and the kernel may take less than the whole buffer; [`write_all`] writes
+/// the rest.
 pub fn write(fd: u64, buf: &[u8]) -> Option<usize> {
     pwrite(fd, buf, -1)
+}
+
+/// Write the whole of `buf` to the file the descriptor `fd` names, in as
+/// many [`write`]s as it takes, returning whether all of it was written: a
+/// write that fails, or takes nothing, ends it.
+pub fn write_all(fd: u64, buf: &[u8]) -> bool {
+    let mut written = 0;
+    while written < buf.len() {
+        match write(fd, &buf[written..]) {
+            Some(n) if n > 0 => written += n,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Move the offset of the file the descriptor `fd` names by `offset`,
@@ -507,6 +523,32 @@ pub fn exec(path: &str, args: &[&str]) {
             options(nostack)
         );
     }
+}
+
+/// Make a pipe and place its two ends in the process's descriptor group,
+/// returning the two descriptors — what one end writes the other reads,
+/// both ways — or `None` when the kernel refuses: the string [`errstr`]
+/// carries says why, such as a full table of pipes or a group without two
+/// free descriptors.
+pub fn pipe() -> Option<(u64, u64)> {
+    let mut fds = [0u32; 2];
+    // SAFETY: the call is the kernel's convention: the `pipe` number in
+    // x8, the buffer's address in x0, and an `svc #0`.  The kernel writes
+    // the two descriptors into the buffer as 32-bit integers, and the
+    // result comes back in x0, the same register the buffer's address went
+    // in, so it is read as the call's output.  The buffer is the caller's
+    // own, on its stack, and lives for the duration of the call, which is
+    // what the kernel writes the descriptors through.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") PIPE => _,
+            inlateout("x0") fds.as_mut_ptr() as u64 => result,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some((fds[0] as u64, fds[1] as u64)) }
 }
 
 /// Visit the stat records of the directory the descriptor `fd` names,

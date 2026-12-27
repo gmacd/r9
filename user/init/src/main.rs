@@ -1,6 +1,6 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep, nsec, preemption, tick, stat and boot archive checks — each leaving the
+//! the brk, sleep, nsec, preemption, tick, stat, boot archive and pipe checks — each leaving the
 //! data segment where it found it — then forks four children — one exits `one`, one
 //! `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
@@ -124,6 +124,7 @@ extern "C" fn main() {
     check_tick_under_load();
     check_stat();
     check_boot();
+    check_pipes();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -707,9 +708,8 @@ fn check_dup_prints() {
     if fd != 3 {
         libr9::exits("init: the dup did not take the lowest free descriptor");
     }
-    match libr9::write(fd, b"dup: ok\n") {
-        Some(8) => {}
-        _ => libr9::exits("init: the duplicated descriptor did not print"),
+    if !libr9::write_all(fd, b"dup: ok\n") {
+        libr9::exits("init: the duplicated descriptor did not print");
     }
     if !libr9::close(fd) {
         libr9::exits("init: the close of the duplicated descriptor failed");
@@ -866,6 +866,464 @@ fn check_concurrent_execs() {
     }
 }
 
+/// The number of bytes the big-transfer check moves: many times the ring,
+/// so both sides block.
+const BIG_TRANSFER: usize = 64 * 1024;
+
+/// The sizes of the big-transfer check's writes: small ones, and ones that
+/// take the kernel several calls each.
+const SMALL_WRITE: usize = 1024;
+const LONG_WRITE: usize = 32 * 1024;
+
+/// The period of the big-transfer check's pattern: a prime, so that bytes
+/// from another lap of the ring do not match.
+const PATTERN_PERIOD: usize = 251;
+
+/// The number of bytes one read of the big-transfer check moves: the ring
+/// a pipe's queue holds.
+const BIG_READ: usize = 8 * 1024;
+
+/// The length of one record of the untorn-records check.
+const RECORD_LEN: usize = 100;
+
+/// The number of children of the untorn-records check and the records each
+/// writes: together about ten times the ring, whose length no number of
+/// records fills, so writers block in the middle of a record.  All the
+/// children are alive at once, blocked, and with init they use the eight
+/// address spaces the kernel has.
+const RECORD_CHILDREN: usize = 7;
+const RECORDS_PER_CHILD: usize = 120;
+
+/// The number of pipes the kernel has, and the number whose descriptors fit
+/// in a group beside init's own three, one descriptor staying free.
+const PIPE_TABLE: usize = 32;
+const PIPES_PER_GROUP: usize = 30;
+
+/// The number of pipes the parent holds in the check that uses them all;
+/// its child makes the rest.
+const PIPES_HELD: usize = 16;
+
+/// The seed the parent of the untorn-records check stores before each
+/// fork: the child fills its records with the seed it finds, so a record
+/// that holds bytes of two children is torn and fails the check.
+static RECORD_SEED: AtomicU64 = AtomicU64::new(0);
+
+/// The pipe checks: a write then a read on the two ends of one pipe,
+/// both directions over one pipe, a 64 KiB transfer that blocks both
+/// sides and ends at the end of the file, the end of the file after the
+/// writer exits without closing, a write to a pipe whose reader has
+/// closed failing with the closed-pipe string, a pipeline of three
+/// processes passing a line along two pipes, seven children writing
+/// 100-byte records to one pipe with no record torn, and the pipes and
+/// descriptors running out and coming back.  Each check closes
+/// the descriptors it made, so init's own descriptors stay 0, 1 and 2,
+/// and only the pipeline's last stage prints: the line it copies to
+/// descriptor 1.
+fn check_pipes() {
+    check_pipe_write_then_read();
+    check_pipe_both_directions();
+    check_pipe_big_transfer::<SMALL_WRITE>();
+    check_pipe_big_transfer::<LONG_WRITE>();
+    check_pipe_eof_after_writer_exits();
+    check_pipe_write_after_reader_closed();
+    check_pipe_pipeline();
+    check_pipe_records_untorn();
+    check_pipe_descriptors_run_out();
+    check_pipe_table_runs_out();
+}
+
+/// A write then a read on the two ends of one pipe: what the write end
+/// takes, the read end gives, in the order it went in.
+fn check_pipe_write_then_read() {
+    let (r, w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: pipe failed"),
+    };
+    if !libr9::write_all(w, b"pipe: one\n") {
+        libr9::exits("init: the write to the pipe failed");
+    }
+    let mut buf = [0u8; 16];
+    match libr9::read(r, &mut buf) {
+        Some(n) if &buf[..n] == b"pipe: one\n" => {}
+        _ => libr9::exits("init: the read from the pipe did not give what was written"),
+    }
+    if !libr9::close(r) || !libr9::close(w) {
+        libr9::exits("init: the closes of the first pipe failed");
+    }
+}
+
+/// Both directions over one pipe: the pipe holds two queues, one per
+/// direction, so what is written to the read end the write end reads, and
+/// what is written to the write end the read end reads.
+fn check_pipe_both_directions() {
+    let (r, w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipe for the directions check failed"),
+    };
+    if !libr9::write_all(r, b"back\n") {
+        libr9::exits("init: the write to the read end failed");
+    }
+    let mut buf = [0u8; 8];
+    match libr9::read(w, &mut buf) {
+        Some(n) if &buf[..n] == b"back\n" => {}
+        _ => libr9::exits("init: the read from the write end did not give what was written"),
+    }
+    if !libr9::write_all(w, b"forth\n") {
+        libr9::exits("init: the second write to the pipe failed");
+    }
+    match libr9::read(r, &mut buf) {
+        Some(n) if &buf[..n] == b"forth\n" => {}
+        _ => libr9::exits("init: the second read from the pipe did not give what was written"),
+    }
+    if !libr9::close(r) || !libr9::close(w) {
+        libr9::exits("init: the closes of the directions pipe failed");
+    }
+}
+
+/// A child that writes 64 KiB, `CHUNK` bytes at a time, while the parent
+/// reads until the end of the file: the writer blocks while the ring is full
+/// and the reader while it is empty, many times over, the parent counts
+/// the bytes and checks their pattern, and the end of the file comes when
+/// the child exits without closing its end.
+fn check_pipe_big_transfer<const CHUNK: usize>() {
+    let (r, w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipe for the big transfer failed"),
+    };
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => {
+            let mut chunk = [0u8; CHUNK];
+            for at in (0..BIG_TRANSFER).step_by(CHUNK) {
+                for (i, byte) in chunk.iter_mut().enumerate() {
+                    *byte = ((at + i) % PATTERN_PERIOD) as u8;
+                }
+                if !libr9::write_all(w, &chunk) {
+                    libr9::exits("init: the big transfer write failed");
+                }
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            if !libr9::close(w) {
+                libr9::exits("init: the close of the big transfer write end failed");
+            }
+            let mut buf = [0u8; BIG_READ];
+            let mut filled = 0;
+            let mut pattern = true;
+            loop {
+                let n = match libr9::read(r, &mut buf) {
+                    Some(0) => break,
+                    Some(n) => n,
+                    None => libr9::exits("init: the big transfer read failed"),
+                };
+                for (i, &byte) in buf[..n].iter().enumerate() {
+                    if byte != ((filled + i) % PATTERN_PERIOD) as u8 {
+                        pattern = false;
+                    }
+                }
+                filled += n;
+            }
+            if filled != BIG_TRANSFER || !pattern {
+                libr9::exits("init: the big transfer did not give its bytes");
+            }
+            let mut await_buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut await_buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the big transfer child did not exit ok"),
+            }
+            if !libr9::close(r) {
+                libr9::exits("init: the close of the big transfer read end failed");
+            }
+        }
+        None => libr9::exits("init: the big transfer fork failed"),
+    }
+}
+
+/// The end of the file after the writer exits without closing explicitly:
+/// a child that writes a line and exits, and the parent reads the line and
+/// then the end of the file.
+fn check_pipe_eof_after_writer_exits() {
+    let (r, w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipe for the end-of-file check failed"),
+    };
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::write_all(w, b"bye\n") {
+                libr9::exits("init: the end-of-file write failed");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            if !libr9::close(w) {
+                libr9::exits("init: the close for the end-of-file check failed");
+            }
+            let mut buf = [0u8; 8];
+            let mut got = 0;
+            while got < 4 {
+                match libr9::read(r, &mut buf[got..]) {
+                    Some(0) => libr9::exits("init: the end-of-file check hit the end early"),
+                    Some(n) => got += n,
+                    None => libr9::exits("init: the end-of-file read failed"),
+                }
+            }
+            if &buf[..4] != b"bye\n" {
+                libr9::exits("init: the end-of-file check did not get the line");
+            }
+            match libr9::read(r, &mut buf) {
+                Some(0) => {}
+                _ => libr9::exits("init: the pipe did not end at the end of the file"),
+            }
+            let mut await_buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut await_buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: the end-of-file child did not exit ok"),
+            }
+            if !libr9::close(r) {
+                libr9::exits("init: the close after the end-of-file check failed");
+            }
+        }
+        None => libr9::exits("init: the end-of-file fork failed"),
+    }
+}
+
+/// A write to a pipe whose reader has closed fails with the closed-pipe
+/// string: the parent closes the read end, the write fails, and the error
+/// string the process carries is `write on closed pipe`.
+fn check_pipe_write_after_reader_closed() {
+    let (r, w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipe for the closed-reader check failed"),
+    };
+    if !libr9::close(r) {
+        libr9::exits("init: the close of the closed-reader check failed");
+    }
+    if libr9::write(w, b"x").is_some() {
+        libr9::exits("init: the write to the closed pipe did not fail");
+    }
+    let mut err = [0u8; ERR_BUF_LEN];
+    match libr9::errstr(&mut err) {
+        Some("write on closed pipe") => {}
+        _ => libr9::exits("init: the error string after the closed-pipe write was wrong"),
+    }
+    if !libr9::close(w) {
+        libr9::exits("init: the close after the closed-reader check failed");
+    }
+}
+
+/// The pipeline of three processes: the head execs `/boot/bin/echo`, whose
+/// output the middle `cat` copies along the second pipe to the tail `cat`,
+/// which writes the line to the console.  Each stage is a child with a copy
+/// of the descriptor group that places a pipe end on descriptor 0 or 1 with
+/// `dup`, closes the ends it does not use, and execs; the maker closes its
+/// own two ends of each pipe — for a pipe ends at the end of the file only
+/// when its last write end closes — and then waits for the three, so the
+/// line reaches the console between the boot check's and the echo's.
+fn check_pipe_pipeline() {
+    let (p1r, p1w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipeline's first pipe failed"),
+    };
+    let (p2r, p2w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipeline's second pipe failed"),
+    };
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => {
+            if libr9::dup(p1w, 1).is_none() {
+                libr9::exits("init: the pipeline head's dup failed")
+            }
+            if !libr9::close(p1r) || !libr9::close(p2r) || !libr9::close(p2w) {
+                libr9::exits("init: the pipeline head's closes failed")
+            }
+            libr9::exec("/boot/bin/echo", &["pipeline", "check"]);
+            libr9::exits("init: the pipeline head's exec failed")
+        }
+        Some(libr9::Forked::Parent(_)) => match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                if libr9::dup(p1r, 0).is_none() || libr9::dup(p2w, 1).is_none() {
+                    libr9::exits("init: the pipeline middle's dup failed")
+                }
+                if !libr9::close(p1w) || !libr9::close(p2r) {
+                    libr9::exits("init: the pipeline middle's closes failed")
+                }
+                libr9::exec("/boot/bin/cat", &[]);
+                libr9::exits("init: the pipeline middle's exec failed")
+            }
+            Some(libr9::Forked::Parent(_)) => match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+                Some(libr9::Forked::Child) => {
+                    if libr9::dup(p2r, 0).is_none() {
+                        libr9::exits("init: the pipeline tail's dup failed")
+                    }
+                    if !libr9::close(p1r) || !libr9::close(p1w) || !libr9::close(p2w) {
+                        libr9::exits("init: the pipeline tail's closes failed")
+                    }
+                    libr9::exec("/boot/bin/cat", &[]);
+                    libr9::exits("init: the pipeline tail's exec failed")
+                }
+                Some(libr9::Forked::Parent(_)) => {
+                    if !libr9::close(p1r) || !libr9::close(p1w) {
+                        libr9::exits("init: the pipeline's first pipe close failed")
+                    }
+                    if !libr9::close(p2r) || !libr9::close(p2w) {
+                        libr9::exits("init: the pipeline's second pipe close failed")
+                    }
+                    let mut await_buf = [0u8; AWAIT_BUF_LEN];
+                    for _ in 0..3 {
+                        match libr9::await_child(&mut await_buf) {
+                            Some(msg) if exited_with(msg, "") => {}
+                            _ => libr9::exits("init: a pipeline stage did not exit clean"),
+                        }
+                    }
+                }
+                None => libr9::exits("init: the pipeline tail fork failed"),
+            },
+            None => libr9::exits("init: the pipeline middle fork failed"),
+        },
+        None => libr9::exits("init: the pipeline head fork failed"),
+    }
+}
+
+/// Seven children writing 100-byte records to one pipe while the parent
+/// reads until the end of the file: each child fills its records with the
+/// seed the parent stored before the fork, so a record that holds bytes of
+/// two children is torn, and none is.
+fn check_pipe_records_untorn() {
+    let (r, w) = match libr9::pipe() {
+        Some(fds) => fds,
+        None => libr9::exits("init: the pipe for the records check failed"),
+    };
+    for seed in 1..=RECORD_CHILDREN as u64 {
+        RECORD_SEED.store(seed, Ordering::Relaxed);
+        match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                let seed = RECORD_SEED.load(Ordering::Relaxed) as u8;
+                let record = [seed; RECORD_LEN];
+                for _ in 0..RECORDS_PER_CHILD {
+                    if libr9::write(w, &record) != Some(RECORD_LEN) {
+                        libr9::exits("init: a records write failed");
+                    }
+                }
+                libr9::exits("ok")
+            }
+            Some(libr9::Forked::Parent(_)) => {}
+            None => libr9::exits("init: the records fork failed"),
+        }
+    }
+    if !libr9::close(w) {
+        libr9::exits("init: the close of the records write end failed");
+    }
+    let mut records = 0;
+    while let Some(record) = read_record(r) {
+        if record.iter().any(|&byte| byte != record[0]) {
+            libr9::exits("init: a record was torn");
+        }
+        records += 1;
+    }
+    if records != RECORD_CHILDREN * RECORDS_PER_CHILD {
+        libr9::exits("init: the records did not all arrive");
+    }
+    for _ in 0..RECORD_CHILDREN {
+        let mut await_buf = [0u8; AWAIT_BUF_LEN];
+        match libr9::await_child(&mut await_buf) {
+            Some(msg) if exited_with(msg, "ok") => {}
+            _ => libr9::exits("init: a records child did not exit ok"),
+        }
+    }
+    if !libr9::close(r) {
+        libr9::exits("init: the close of the records read end failed");
+    }
+}
+
+/// The next whole record from the pipe end `fd`, or `None` at the end of
+/// the file.
+fn read_record(fd: u64) -> Option<[u8; RECORD_LEN]> {
+    let mut record = [0u8; RECORD_LEN];
+    let mut filled = 0;
+    while filled < RECORD_LEN {
+        match libr9::read(fd, &mut record[filled..]) {
+            Some(0) if filled == 0 => return None,
+            Some(0) => libr9::exits("init: the records ended inside a record"),
+            Some(n) => filled += n,
+            None => libr9::exits("init: the records read failed"),
+        }
+    }
+    Some(record)
+}
+
+/// Make pipes into `pipes` until it is full.
+fn make_pipes(pipes: &mut [(u64, u64)]) {
+    for pipe in pipes {
+        *pipe = match libr9::pipe() {
+            Some(fds) => fds,
+            None => libr9::exits("init: a pipe that should fit failed"),
+        };
+    }
+}
+
+/// Close both ends of all of `pipes`.
+fn close_pipes(pipes: &[(u64, u64)]) {
+    for &(a, b) in pipes {
+        if !libr9::close(a) || !libr9::close(b) {
+            libr9::exits("init: the close of one of many pipes failed");
+        }
+    }
+}
+
+/// A pipe that must fail, with the error string `want`.
+fn check_pipe_refused(want: &str) {
+    if libr9::pipe().is_some() {
+        libr9::exits("init: a pipe that should not fit was made");
+    }
+    let mut err = [0u8; ERR_BUF_LEN];
+    if libr9::errstr(&mut err) != Some(want) {
+        libr9::exits("init: the error string after a refused pipe was wrong");
+    }
+}
+
+/// With one descriptor free a pipe fails and leaves that descriptor free.
+/// The second round finds every pipe and descriptor of the first given back.
+fn check_pipe_descriptors_run_out() {
+    for _ in 0..2 {
+        let mut pipes = [(0, 0); PIPES_PER_GROUP];
+        make_pipes(&mut pipes);
+        check_pipe_refused("bad file descriptor");
+        match libr9::dup(0, -1) {
+            Some(fd) if libr9::close(fd) => {}
+            _ => libr9::exits("init: a refused pipe kept a descriptor"),
+        }
+        close_pipes(&pipes);
+    }
+}
+
+/// With every pipe in use one more fails.  The parent holds half of them and
+/// a child, whose own descriptors for those are closed, makes the rest.  The
+/// second round finds every pipe of the first given back, the child's by its
+/// exit.
+fn check_pipe_table_runs_out() {
+    for _ in 0..2 {
+        let mut held = [(0, 0); PIPES_HELD];
+        make_pipes(&mut held);
+        match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                close_pipes(&held);
+                make_pipes(&mut [(0, 0); PIPE_TABLE - PIPES_HELD]);
+                check_pipe_refused("out of memory");
+                libr9::exits("ok")
+            }
+            Some(libr9::Forked::Parent(_)) => {
+                let mut buf = [0u8; AWAIT_BUF_LEN];
+                match libr9::await_child(&mut buf) {
+                    Some(msg) if exited_with(msg, "ok") => {}
+                    _ => libr9::exits("init: the child that used up the pipes did not exit ok"),
+                }
+            }
+            None => libr9::exits("init: the fork to use up the pipes failed"),
+        }
+        close_pipes(&held);
+    }
+}
+
 /// init: it awaits all four children, in whatever order they finish, and,
 /// having the four wait messages the children exit with, each from its own
 /// pid, echoes the console lines back and exits `init: 4 children ok`;
@@ -920,7 +1378,7 @@ fn echo_lines() {
         let mut out = [0u8; ECHO_PREFIX.len() + LINE_BUF_LEN];
         out[..ECHO_PREFIX.len()].copy_from_slice(ECHO_PREFIX);
         out[ECHO_PREFIX.len()..ECHO_PREFIX.len() + n].copy_from_slice(&line[..n]);
-        if libr9::write(1, &out[..ECHO_PREFIX.len() + n]).is_none() {
+        if !libr9::write_all(1, &out[..ECHO_PREFIX.len() + n]) {
             libr9::exits("init: echo write failed");
         }
     }

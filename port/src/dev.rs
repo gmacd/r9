@@ -131,6 +131,7 @@ pub struct Device {
 pub static DEVICES: &[Device] = &[
     Device { letter: b'r', dev: &crate::devroot::Devroot },
     Device { letter: b'c', dev: &crate::cons::Console },
+    Device { letter: b'|', dev: &crate::devpipe::Pipes },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -141,9 +142,12 @@ pub const ROOT: usize = 0;
 /// The index of the console device in [`DEVICES`].
 pub const CONSOLE: usize = 1;
 
+/// The index of the pipe device in [`DEVICES`].
+pub const PIPE: usize = 2;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 2;
+pub const COUNTING: usize = 3;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.

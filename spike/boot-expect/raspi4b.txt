@@ -12,5 +12,6 @@ user: self-test ok
 init: hello
 dup: ok
 hello from exec
+pipeline check
 echo: ping
 init: exited: init: 4 children ok

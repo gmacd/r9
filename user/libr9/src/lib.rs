@@ -16,8 +16,8 @@ pub use ninep::{DMDIR, Stat};
 pub use syscall::{
     Forked, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCFDG, RFFDG, RFNOWAIT, RFPROC,
     SEEK_CUR, SEEK_END, SEEK_SET, await_child, brk, chdir, close, dup, errstr, exec, exits,
-    fd2path, fstat, nsec, open, pread, pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat,
-    write,
+    fd2path, fstat, nsec, open, pipe, pread, pwrite, read, read_dir, rfork, sbrk, seek, sleep,
+    stat, write, write_all,
 };
 
 unsafe extern "C" {
@@ -102,7 +102,7 @@ impl PrintBuf {
     /// Write the collected bytes to descriptor 1 and empty the buffer.
     fn flush(&mut self) {
         if self.len > 0 {
-            let _ = syscall::pwrite(1, &self.bytes[..self.len], -1);
+            let _ = write_all(1, &self.bytes[..self.len]);
             self.len = 0;
         }
     }

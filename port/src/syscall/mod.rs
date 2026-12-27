@@ -35,7 +35,7 @@ const AWAIT_MSG_LEN: usize = 24 + 1 + crate::proc::DEATH_REASON_LEN;
 /// The most bytes a read or a write moves through the kernel: the calls
 /// read and write the device through a heap buffer of the request's length,
 /// and a request longer than this is a short transfer of this many bytes.
-const IOUNIT: usize = 8 * 1024;
+pub const IOUNIT: usize = 8 * 1024;
 
 /// The most bytes the `exec` call reads of an image into its kernel
 /// buffer: an image with bytes past the buffer fails.
@@ -81,6 +81,7 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         FD2PATH => fd2path(args[0], args[1], args[2]),
         DUP => dup(args[0], args[1]),
         EXEC => exec(args[0], args[1], args[2], args[3]),
+        PIPE => pipe(args[0]),
         _ => unknown(),
     }
 }

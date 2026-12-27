@@ -417,6 +417,14 @@ pub fn is_dead(pid: Pid) -> bool {
     })
 }
 
+/// Whether the process `pid` is asleep, for a self-test that waits until
+/// another process has blocked.
+pub fn is_asleep(pid: Pid) -> bool {
+    TABLE.with(|table| {
+        table.slot_of(pid).is_some_and(|idx| table.procs[idx].state == State::Sleeping)
+    })
+}
+
 /// The segments of the process running on this CPU, a copy taken under
 /// the table lock: the fixed view of its user memory, which the checked
 /// user memory access in [`crate::umem`] validates ranges against.  A

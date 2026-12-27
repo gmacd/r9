@@ -16,6 +16,7 @@ pub mod cons;
 pub mod dat;
 pub mod dev;
 pub mod devcons;
+pub mod devpipe;
 pub mod devroot;
 pub mod elf;
 pub mod fd;
