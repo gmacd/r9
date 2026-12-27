@@ -27,6 +27,7 @@ pub mod mem;
 pub mod once;
 pub mod pagealloc;
 pub mod path;
+pub mod pci;
 pub mod proc;
 pub mod qlock;
 pub mod segment;

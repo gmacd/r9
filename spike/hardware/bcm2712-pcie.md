@@ -19,7 +19,10 @@ All registers are 32 bits wide and little-endian. Offsets are in bytes.
 ## 1. Root complex
 
 Node `brcm,bcm2712-pcie`. The one RP1 is behind is at 0x10_0012_0000, length
-0x9310, and is the only enabled one in the stock tree [tree].
+0x9310, and is the only enabled one in the stock tree [tree]. The firmware also
+enables another in the tree it hands over, probably the NVMe drive's, and that
+one comes first and has no link [board]. So look for the one RP1 is below, not
+the first enabled one.
 
 ### Status and control [linux]
 
@@ -44,7 +47,8 @@ space or a window of the device while it is down faults the CPU.
   then read or write at 0x8000 + register, for registers 0 to 0xfff [linux].
   RP1 is bus 1, device 0, function 0. Nothing else may use 0x9000 in between.
 - The root port forwards to bus 1 only if its bus number register, 0x18, says
-  so: primary in 7:0, secondary in 15:8, subordinate in 23:16 [pcie].
+  so: primary in 7:0, secondary in 15:8, subordinate in 23:16 [pcie]. The
+  firmware leaves all three 0, though its memory window works [board].
 
 ### Outbound windows, CPU to PCI [linux]
 
@@ -183,4 +187,40 @@ firmware left tell the rate: 26 and 3 for 48 MHz, 27 and 8 for 50 MHz.
 
 ## 5. What the board reports
 
-To be filled in by T2.
+On 2026-12-27, with `--header-uart` (`enable_rp1_uart=1`, `pciex4_reset=0`):
+
+```
+pcie: root complex at 0x1000120000
+pcie: outbound 0: cpu 0x1c00000000 to pci 0x80000000, size 0x40000000
+pcie: inbound 2: pci 0x3b000000 to cpu 0x3b000000, size 0x800000
+pcie: link: up, speed 2, width 4, status 0x0003e0b0
+pcie: buses: primary 0, secondary 0, subordinate 0
+pcie: device: the root port doesn't forward to the device
+pcie: rp1: peripherals at pci 0x80000000
+pcie: rp1: chip 0x20001927
+pcie: uart0: clock 0x10000840, source 2, divisor 0x1
+pcie: uart0: baud divisors 27 8, 49996800 Hz if at 115200 baud
+pcie: gpio 14: function 4, control 0x00000084
+pcie: gpio 15: function 4, control 0x00000084
+pcie: rp1 interrupt 25: configuration 0x00000000
+pcie: mip0: edge 0x0000000000000000
+pcie: mip0: masked 0x0000000000000000
+pcie: mip0: masked for the firmware 0x0000000000000000
+pcie: gic: interrupt 185 priority 0xa0
+pcie: gic: 64 of the mip's 64 interrupts are ours
+```
+
+- **RP1's config space can't be read yet**, as the bus numbers are 0. Its IDs,
+  BARs and MSI-X capability are still to be seen. Setting the numbers is a
+  write, so it falls to T4.
+- **One inbound window is open**, 8 MiB of memory at 0x3b00_0000. RP1 can reach
+  neither the MIP nor the rest of memory until T4 opens the tree's windows.
+- **The UART's clock is 50 MHz**, straight from the crystal. The baud rate
+  divisors and the clock's source agree.
+- UART0's pins are set. Its interrupt is off, and the MIP is set to level and
+  masks nothing. All 64 of the MIP's interrupts are ours.
+
+Not known: whether the 0x4000 registers can be read while the bridge is held in
+reset, whether RP1's UART answers with its clock off, and what the root port
+needs in its memory range and command registers after a reset. T6 has to find
+out.

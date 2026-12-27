@@ -21,6 +21,7 @@ mod kstack;
 mod mailbox;
 mod pagealloc;
 mod param;
+mod pcie;
 mod pre_mmu;
 mod psci;
 mod reg;
@@ -162,6 +163,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     if let Err(err) = gic::init(&dt) {
         panic!("error:Couldn't initialise the GIC: {err}");
     }
+    pcie::report(&dt);
     devcons::start(&dt);
     trap::spllo();
     gic::selftest();
