@@ -9,6 +9,8 @@
 //! is the same file wherever a bind puts it: [`place`] turns the qid back
 //! into what it stands for.
 
+use alloc::sync::Arc;
+
 use crate::bootfs;
 use crate::chan::{Chan, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_NOENT, ERR_NOTDIR};
@@ -119,12 +121,13 @@ impl Dev for Devroot {
         dev::record_with_len(dev::ROOT, chan.qid(), name, length).encode(buf)
     }
 
-    fn open(&self, chan: &Chan, mode: u64) -> crate::Result<()> {
+    fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         match place(chan.qid())? {
-            Place::BootFile(..) if mode == OREAD || mode == OEXEC => Ok(()),
-            Place::BootFile(..) => Err(dev::ERR_BADARG),
-            _ => dev::open_directory(mode),
+            Place::BootFile(..) if mode == OREAD || mode == OEXEC => {}
+            Place::BootFile(..) => return Err(dev::ERR_BADARG),
+            _ => dev::open_directory(mode)?,
         }
+        Ok(chan)
     }
 
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
@@ -159,6 +162,12 @@ pub fn root_qid() -> Qid {
 /// binds `#c` onto.
 pub fn dev_qid() -> Qid {
     dir(1)
+}
+
+/// The qid of the root's `env` directory: the place the boot name space
+/// binds `#e` onto.
+pub fn env_qid() -> Qid {
+    dir(5)
 }
 
 /// The children of the boot archive's directory at `path`, each a qid, a
@@ -214,7 +223,7 @@ mod tests {
     /// serves the rest, all of them empty.
     #[test]
     fn the_root_holds_nine_directories() {
-        let root = Chan::new(dev::ROOT, root_qid(), b"/", 0);
+        let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
         for (name, path) in [
             ("dev", 1u64),
             ("boot", 2),
@@ -237,8 +246,8 @@ mod tests {
     /// one of the empty directories.
     #[test]
     fn the_root_refuses_what_is_not_there() {
-        let root = Chan::new(dev::ROOT, root_qid(), b"/", 0);
-        let bin = Chan::new(dev::ROOT, dir(3), b"/bin", 0);
+        let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
+        let bin = Chan::new(dev::ROOT, dir(3), b"/bin").expect("there is memory");
         assert!(Devroot.walk(&root, b"dev").is_ok());
         assert!(Devroot.walk(&root, b"nope").is_err());
         assert!(Devroot.walk(&bin, b"nope").is_err());
@@ -270,7 +279,8 @@ mod tests {
 
     /// The names a read of the directory at `path` lists.
     fn names(ns: &Nspace, path: &[u8]) -> alloc::vec::Vec<alloc::string::String> {
-        let chan = lookup(ns, path, true).expect("the directory walks");
+        let chan = lookup(ns, path, true).and_then(|chan| dev::open(chan, OREAD));
+        let chan = chan.expect("the directory opens");
         let mut buf = [0u8; 1024];
         let n = dev::read(&chan, 0, &mut buf).expect("the directory reads");
         let mut names = alloc::vec::Vec::new();
@@ -286,7 +296,7 @@ mod tests {
     /// The bytes of the file at `path`.
     fn contents(ns: &Nspace, path: &[u8]) -> alloc::vec::Vec<u8> {
         let chan = lookup(ns, path, true).expect("the file walks");
-        dev::open(&chan, OREAD).expect("the file opens");
+        let chan = dev::open(chan, OREAD).expect("the file opens");
         let mut buf = [0u8; 64];
         let n = dev::read(&chan, 0, &mut buf).expect("the file reads");
         buf[..n].to_vec()
@@ -307,7 +317,9 @@ mod tests {
         }
         assert_eq!(names(&ns, b"/").len(), ROOT_CHILDREN.len());
         let mut buf = [0u8; dev::RECORD_MAX];
-        let n = dev::stat(&Chan::new(dev::ROOT, root_qid(), b"/", 0), &mut buf).expect("it stats");
+        let n =
+            dev::stat(&Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory"), &mut buf)
+                .expect("it stats");
         assert_eq!(ninep::Stat::decode(&buf[..n]).expect("the record decodes").name, "/");
     }
 
@@ -402,13 +414,13 @@ mod tests {
         assert!(rec.qid.is_dir());
         assert_eq!(rec.qid, bin.qid());
 
-        assert_eq!(Devroot.open(&echo, OREAD), Ok(()));
-        assert_eq!(Devroot.open(&echo, OEXEC), Ok(()));
-        assert!(Devroot.open(&echo, crate::syscall::OWRITE).is_err());
-        assert!(Devroot.open(&echo, crate::syscall::ORDWR).is_err());
-        assert_eq!(Devroot.open(&bin, OREAD), Ok(()));
-        assert!(Devroot.open(&bin, crate::syscall::OWRITE).is_err());
-        assert_eq!(Devroot.open(&boot, OREAD), Ok(()));
+        assert!(Devroot.open(echo.clone(), OREAD).is_ok());
+        assert!(Devroot.open(echo.clone(), OEXEC).is_ok());
+        assert!(Devroot.open(echo.clone(), crate::syscall::OWRITE).is_err());
+        assert!(Devroot.open(echo.clone(), crate::syscall::ORDWR).is_err());
+        assert!(Devroot.open(bin.clone(), OREAD).is_ok());
+        assert!(Devroot.open(bin.clone(), crate::syscall::OWRITE).is_err());
+        assert!(Devroot.open(boot.clone(), OREAD).is_ok());
 
         let mut buf = [0u8; 64];
         let n = Devroot.read(&echo, 0, &mut buf).expect("the file reads");
@@ -442,16 +454,16 @@ mod tests {
         assert!(Devroot.write(&echo, 0, b"x").is_err());
         assert!(Devroot.write(&bin, 0, b"x").is_err());
 
-        let bound = Chan::new(dev::ROOT, echo.qid(), b"/bin/echo", 0);
+        let bound = Chan::new(dev::ROOT, echo.qid(), b"/bin/echo").expect("there is memory");
         let mut buf = [0u8; dev::RECORD_MAX];
         let n = dev::stat(&bound, &mut buf).expect("the bound file stats");
         let rec = ninep::Stat::decode(&buf[..n]).expect("the record decodes");
         assert_eq!(rec.name, "echo");
         assert_eq!(rec.length, b"echo bytes".len() as u64);
         assert_eq!(rec.qid, echo.qid());
-        assert_eq!(Devroot.open(&bound, OREAD), Ok(()));
-        assert_eq!(Devroot.open(&bound, OEXEC), Ok(()));
-        assert!(Devroot.open(&bound, crate::syscall::OWRITE).is_err());
+        assert!(Devroot.open(bound.clone(), OREAD).is_ok());
+        assert!(Devroot.open(bound.clone(), OEXEC).is_ok());
+        assert!(Devroot.open(bound.clone(), crate::syscall::OWRITE).is_err());
         let n = Devroot.read(&bound, 0, &mut buf).expect("the bound file reads");
         assert_eq!(&buf[..n], &b"echo bytes"[..]);
 
@@ -462,6 +474,6 @@ mod tests {
         assert!(boot_lookup(b"/boot/lib/motd").is_err());
         let boot = boot_lookup(b"/boot").expect("boot walks");
         assert_eq!(Devroot.read(&boot, 0, &mut buf).expect("the listing reads"), 0);
-        assert!(Devroot.open(&bound, OREAD).is_err());
+        assert!(Devroot.open(bound.clone(), OREAD).is_err());
     }
 }

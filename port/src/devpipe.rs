@@ -287,8 +287,9 @@ impl Dev for Pipes {
 }
 
 /// Make a pipe and return a Chan on each end, both open for reading and
-/// writing as in Plan 9, or [`dev::ERR_NOMEM`] when every slot is in use.
-/// Dropping a Chan closes its end.
+/// writing as in Plan 9, or [`dev::ERR_NOMEM`] when every slot is in use or
+/// there is no memory for a Chan.  Dropping a Chan closes its end, and so does
+/// failing to make it, so both are tried before either error is returned.
 pub fn make() -> crate::Result<(Arc<Chan>, Arc<Chan>)> {
     let (slot, generation) = PIPES
         .iter()
@@ -297,9 +298,10 @@ pub fn make() -> crate::Result<(Arc<Chan>, Arc<Chan>)> {
         .ok_or(dev::ERR_NOMEM)?;
     let chan = |end: usize| {
         let qid = End { slot, end }.qid(generation);
-        Chan::new(dev::PIPE, qid, PATHS[end].as_bytes(), crate::syscall::ORDWR)
+        Chan::new_open(dev::PIPE, qid, PATHS[end].as_bytes(), crate::syscall::ORDWR)
     };
-    Ok((chan(0), chan(1)))
+    let (a, b) = (chan(0), chan(1));
+    Ok((a?, b?))
 }
 
 #[cfg(test)]
@@ -689,5 +691,16 @@ mod tests {
         assert_eq!(state_of(B), State::Ready);
         run(B);
         assert_eq!(read(&b, 1), b"2");
+    }
+
+    /// A pipe whose Chans find no memory is not made, and gives its slot back.
+    #[test]
+    fn a_pipe_without_memory_gives_its_slot_back() {
+        let _guard = setup();
+        for allocations in [0, 1] {
+            let made = crate::testalloc::with_allocations(allocations, super::make);
+            assert_eq!(made.err(), Some(dev::ERR_NOMEM));
+            assert_eq!(free_slots(), NPIPES);
+        }
     }
 }

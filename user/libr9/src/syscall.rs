@@ -220,6 +220,51 @@ pub fn open(path: &str, mode: u64) -> Option<u64> {
     if result == u64::MAX { None } else { Some(result) }
 }
 
+/// Open the file the path names with `mode`, truncated when it exists and
+/// otherwise made with the permissions `perm`, where [`DMDIR`](crate::DMDIR)
+/// asks for a directory, returning its new descriptor, or `None` when the
+/// kernel refuses: the string [`errstr`] carries says why.
+pub fn create(path: &str, mode: u64, perm: u32) -> Option<u64> {
+    // SAFETY: the call is the kernel's convention: the `create` number in x8,
+    // the path's address in x0 and its length in x1, the mode in x2, the
+    // permissions in x3, and an `svc #0`; the descriptor comes back in x0, the
+    // same register the path's address went in, so it is read as the call's
+    // output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") CREATE => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            in("x2") mode,
+            in("x3") perm as u64,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result) }
+}
+
+/// Remove the file the path names, returning whether the kernel accepted: the
+/// string [`errstr`] carries says why it did not.
+pub fn remove(path: &str) -> bool {
+    // SAFETY: the call is the kernel's convention: the `remove` number in x8,
+    // the path's address in x0 and its length in x1, and an `svc #0`; the
+    // result comes back in x0, the same register the path's address went in,
+    // so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") REMOVE => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
 /// Close the descriptor `fd`, returning whether the kernel accepted: a
 /// descriptor that names no open file is refused, and the string
 /// [`errstr`] carries says why.

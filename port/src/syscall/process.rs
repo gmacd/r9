@@ -35,12 +35,17 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
 }
 
 /// Whether `flags` names the calls [`rfork`] makes: [`RFPROC`] set, and
-/// nothing but [`RFNOWAIT`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`] and
-/// [`RFCNAMEG`] beside it, and [`RFNAMEG`] and [`RFCNAMEG`] not both.
+/// nothing but [`RFNOWAIT`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`],
+/// [`RFCNAMEG`], [`RFENVG`] and [`RFCENVG`] beside it, and for no group both
+/// its copy and its fresh start.
 pub(super) fn rfork_flags_ok(flags: u64) -> bool {
+    const GROUPS: u64 = RFFDG | RFCFDG | RFNAMEG | RFCNAMEG | RFENVG | RFCENVG;
+    let both = |copy, clean| flags & copy != 0 && flags & clean != 0;
     flags & RFPROC != 0
-        && flags & !(RFPROC | RFNOWAIT | RFFDG | RFCFDG | RFNAMEG | RFCNAMEG) == 0
-        && !(flags & RFNAMEG != 0 && flags & RFCNAMEG != 0)
+        && flags & !(RFPROC | RFNOWAIT | GROUPS) == 0
+        && !both(RFFDG, RFCFDG)
+        && !both(RFNAMEG, RFCNAMEG)
+        && !both(RFENVG, RFCENVG)
 }
 
 /// Wait for any child of the running process to exit and write the wait

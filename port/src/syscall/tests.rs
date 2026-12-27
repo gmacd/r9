@@ -2,10 +2,10 @@ use super::*;
 use alloc::string::String;
 
 /// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
-/// [`RFFDG`], [`RFCFDG`], [`RFNAMEG`] and [`RFCNAMEG`] may come beside
-/// it: no flags at all, [`RFNOWAIT`] alone, [`RFPROC`] with any other
-/// flag beside it, and [`RFNAMEG`] with [`RFCNAMEG`] together are
-/// refused.
+/// [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
+/// [`RFCENVG`] may come beside it: no flags at all, [`RFNOWAIT`] alone, [`RFPROC`] with any other
+/// flag beside it, and [`RFNAMEG`] with [`RFCNAMEG`] or [`RFENVG`] with
+/// [`RFCENVG`] are refused.
 #[test]
 fn rfork_flags_take_rfork_and_the_group_flags() {
     assert!(rfork_flags_ok(RFPROC));
@@ -14,14 +14,25 @@ fn rfork_flags_take_rfork_and_the_group_flags() {
     assert!(rfork_flags_ok(RFPROC | RFCFDG));
     assert!(rfork_flags_ok(RFPROC | RFNAMEG));
     assert!(rfork_flags_ok(RFPROC | RFCNAMEG));
-    assert!(rfork_flags_ok(RFPROC | RFNOWAIT | RFFDG | RFCFDG | RFNAMEG));
+    assert!(rfork_flags_ok(RFPROC | RFENVG));
+    assert!(rfork_flags_ok(RFPROC | RFCENVG | RFNAMEG));
+    assert!(rfork_flags_ok(RFPROC | RFNOWAIT | RFFDG | RFNAMEG));
 
     assert!(!rfork_flags_ok(0));
     assert!(!rfork_flags_ok(RFNOWAIT));
-    assert!(!rfork_flags_ok(RFPROC | 1));
-    assert!(!rfork_flags_ok(RFPROC | (1 << 1)));
+    assert!(!rfork_flags_ok(RFPROC | (1 << 3)));
+    assert!(!rfork_flags_ok(RFPROC | (1 << 5)));
+    assert!(!rfork_flags_ok(RFPROC | RFFDG | RFCFDG));
+    assert!(!rfork_flags_ok(RFPROC | RFENVG | RFCENVG));
     assert!(!rfork_flags_ok(RFPROC | RFNAMEG | RFCNAMEG));
     assert!(!rfork_flags_ok(u64::MAX));
+}
+
+/// The `rfork` flags have the values of Plan 9's `libc.h`.
+#[test]
+fn the_rfork_flags_are_plan_9s() {
+    let flags = [RFNAMEG, RFENVG, RFFDG, RFPROC, RFNOWAIT, RFCNAMEG, RFCENVG, RFCFDG];
+    assert_eq!(flags, [0x1, 0x2, 0x4, 0x10, 0x40, 0x400, 0x800, 0x1000]);
 }
 
 /// The wait message is the pid in decimal, a space, and the reason's
@@ -92,10 +103,14 @@ fn current_process_with(used: usize, page: &mut [u8]) -> alloc::sync::Arc<crate:
 
     crate::proc::reset_for_test();
     let fdg = alloc::sync::Arc::new(crate::fd::FdGroup::new());
-    let null = crate::namespace::lookup(&crate::namespace::boot(), b"/dev/null", true)
-        .expect("the null file walks");
+    let null = crate::namespace::lookup(
+        &crate::namespace::boot().expect("there is memory"),
+        b"/dev/null",
+        true,
+    )
+    .expect("the null file walks");
     for _ in 0..used {
-        fdg.alloc(&null).expect("a free descriptor");
+        fdg.alloc(&null, false).expect("a free descriptor");
     }
     let base = page.as_mut_ptr() as usize;
     let mut segments = Segments::new();
@@ -263,7 +278,8 @@ fn union_on_bin(paths: &[u64]) {
     let bin = crate::namespace::lookup(&ns, b"/bin", false).expect("bin walks");
     for (i, &path) in paths.iter().enumerate() {
         let qid = crate::chan::Qid { path, version: 0, ty: crate::chan::QTDIR };
-        let member = crate::chan::Chan::new(crate::dev::COUNTING, qid, b"member", 0);
+        let member =
+            crate::chan::Chan::new(crate::dev::COUNTING, qid, b"member").expect("there is memory");
         ns.bind(&member, &bin, if i == 0 { MREPL } else { MAFTER }).expect("the bind takes");
     }
 }
@@ -323,8 +339,8 @@ fn a_union_read_that_does_not_move_on_loses_nothing() {
     assert_eq!(read(70, own).0, 0);
 }
 
-/// Each member opens once, when a read first reaches it, however often the
-/// union is read again, and closes once, with the union's Chan and with
+/// Each member opens once, with the union, however often the union is read,
+/// and closes once, with the union's Chan and with
 /// interrupts enabled.  An unmount in between takes nothing from the reader:
 /// the union's Chan holds the table's Chans until it closes too.
 #[test]
@@ -337,7 +353,7 @@ fn the_members_close_with_the_union() {
     union_on_bin(&[101, 102]);
     let (opened, masked) = (opens(), masked_closes());
     let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
-    assert_eq!(opens(), opened + 1);
+    assert_eq!(opens(), opened + 3);
     let closed = closes();
     page[..4].copy_from_slice(b"/bin");
     let at = page.as_ptr() as u64;
@@ -349,7 +365,7 @@ fn the_members_close_with_the_union() {
     }
     assert_eq!((opens(), closes()), (opened + 3, closed));
     assert_eq!(dispatch(CLOSE, [fd, 0, 0, 0, 0, 0], 0), 0);
-    assert_eq!((closes(), masked_closes()), (closed + 5, masked));
+    assert_eq!((closes(), masked_closes()), (closed + 3, masked));
 }
 
 /// A read needs a mode that reads and a write one that writes, whatever
@@ -383,8 +399,13 @@ fn the_open_mode_is_kept_to() {
         assert_eq!(dispatch(number, [40, at, 0, 0, 0, 0], 0), ERR);
         assert_eq!(crate::proc::current_errstr().as_bytes(), crate::dev::ERR_BADFD.as_bytes());
     }
-    let exec =
-        crate::chan::Chan::new(crate::dev::ROOT, crate::devroot::root_qid(), b"/", OEXEC | OCEXEC);
+    let exec = crate::chan::Chan::new_open(
+        crate::dev::ROOT,
+        crate::devroot::root_qid(),
+        b"/",
+        OEXEC | OCEXEC,
+    )
+    .expect("there is memory");
     assert!(exec.check_readable().is_ok() && exec.check_writable().is_err());
 }
 
@@ -442,4 +463,134 @@ fn unmount_takes_away_what_bind_put_there() {
         assert_eq!(unmount(&mut page, new, b"/bin"), ERR);
         assert_eq!(crate::proc::current_errstr().as_bytes(), b"not mounted");
     }
+}
+
+/// The error string of the last call that failed.
+fn last_error() -> alloc::vec::Vec<u8> {
+    crate::proc::current_errstr().as_bytes().to_vec()
+}
+
+/// Write `bytes` through `page` to `fd` at its own offset.
+fn write_call(page: &mut [u8], fd: u64, bytes: &[u8]) -> u64 {
+    page[..bytes.len()].copy_from_slice(bytes);
+    dispatch(PWRITE, [fd, page.as_ptr() as u64, bytes.len() as u64, u64::MAX, 0, 0], 0)
+}
+
+/// The bytes of the file at `path`, or `None` when it does not open.
+fn contents(page: &mut [u8], path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let fd = path_call(page, OPEN, path, [OREAD, 0]);
+    if fd == ERR {
+        return None;
+    }
+    let n = dispatch(PREAD, [fd, page.as_mut_ptr() as u64, page.len() as u64, 0, 0, 0], 0);
+    assert_eq!(dispatch(CLOSE, [fd, 0, 0, 0, 0, 0], 0), 0);
+    Some(page[..n as usize].to_vec())
+}
+
+/// A `create` makes a file and a second one empties it, both open with the mode
+/// asked for and named by the path.  An `open` with [`OTRUNC`] empties it too,
+/// and a `remove` takes it away.
+#[test]
+fn create_makes_or_empties_a_file() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 256];
+    let _fdg = current_process_with(0, &mut page);
+    let refill = [(CREATE, OWRITE), (CREATE, OWRITE), (OPEN, OWRITE | OTRUNC)];
+    for (fd, (call, mode)) in refill.into_iter().enumerate() {
+        assert_eq!(path_call(&mut page, call, b"/env/v", [mode, 0o666]), fd as u64);
+        assert_eq!(path_of(&mut page, fd as u64), b"/env/v");
+        assert_eq!(contents(&mut page, b"/env/v").expect("it opens"), b"");
+        assert_eq!(write_call(&mut page, fd as u64, b"value"), 5);
+        assert_eq!(contents(&mut page, b"/env/v").expect("it opens"), b"value");
+        let at = page.as_mut_ptr() as u64;
+        assert_eq!(dispatch(PREAD, [fd as u64, at, 1, 0, 0, 0], 0), ERR);
+        assert_eq!(last_error(), crate::dev::ERR_BADUSE.as_bytes());
+    }
+    assert_eq!(path_call(&mut page, CREATE, b"/dev/null", [OWRITE, 0o666]), 3);
+    assert_eq!(path_call(&mut page, CREATE, b"/env/w", [OWRITE, 1 << 32]), ERR);
+    assert_eq!(contents(&mut page, b"/env/w"), None);
+
+    assert_eq!(path_call(&mut page, REMOVE, b"/env/v", [0, 0]), 0);
+    assert_eq!(contents(&mut page, b"/env/v"), None);
+    assert_eq!(path_call(&mut page, REMOVE, b"/env/v", [0, 0]), ERR);
+    assert_eq!(last_error(), crate::dev::ERR_NOENT.as_bytes());
+    assert_eq!(path_call(&mut page, REMOVE, b"/boot", [0, 0]), ERR);
+}
+
+/// A `remove` of a file something is mounted on is refused, by either name, and
+/// leaves the mount to be undone, after which the file goes.  What is mounted
+/// there can go.
+#[test]
+fn remove_refuses_a_mount_point() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 256];
+    let _fdg = current_process_with(0, &mut page);
+    for path in [b"/env/new", b"/env/old"] {
+        let fd = path_call(&mut page, CREATE, path, [OWRITE, 0]);
+        assert_eq!(write_call(&mut page, fd, path), 8);
+    }
+    assert_eq!(bind_call(&mut page, b"/env/new", b"/env/old", MREPL), 0);
+    for path in [&b"/env/old"[..], b"#e/old", b"/env"] {
+        assert_eq!(path_call(&mut page, REMOVE, path, [0, 0]), ERR);
+        assert_eq!(last_error(), b"is a mount point");
+    }
+    assert_eq!(contents(&mut page, b"/env/old").expect("it opens"), b"/env/new");
+    assert_eq!(path_call(&mut page, REMOVE, b"/env/new", [0, 0]), 0);
+    page[..8].copy_from_slice(b"/env/old");
+    assert_eq!(dispatch(UNMOUNT, [0, 0, page.as_ptr() as u64, 8, 0, 0], 0), 0);
+    assert_eq!(contents(&mut page, b"/env/old").expect("it opens"), b"/env/old");
+    assert_eq!(path_call(&mut page, REMOVE, b"/env/old", [0, 0]), 0);
+}
+
+/// A file opened with [`ORCLOSE`] goes with the last descriptor that names it:
+/// neither the close of one after a `dup`, nor the end of a process that
+/// shares the group, nor a copy of the group removes it.  An open that finds no
+/// free descriptor closes it at once.
+#[test]
+fn remove_on_close_waits_for_the_last_descriptor() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 256];
+    let fdg = current_process_with(0, &mut page);
+    let there = |page: &mut [u8]| contents(page, b"/env/v").is_some();
+    let close = |fd| assert_eq!(dispatch(CLOSE, [fd, 0, 0, 0, 0, 0], 0), 0);
+
+    assert_eq!(path_call(&mut page, CREATE, b"/env/v", [OWRITE | ORCLOSE, 0]), 0);
+    assert_eq!(dispatch(DUP, [0, u64::MAX, 0, 0, 0, 0], 0), 1);
+    close(0);
+    assert!(there(&mut page));
+    let copy = crate::fd::FdGroup::copy(&fdg).expect("there is memory");
+    close(1);
+    assert!(there(&mut page));
+    drop(copy.clone());
+    assert!(there(&mut page));
+    drop(copy);
+    assert!(!there(&mut page));
+
+    for _ in 0..crate::fd::NFD {
+        assert_ne!(path_call(&mut page, OPEN, b"/dev/null", [OREAD, 0]), ERR);
+    }
+    assert_eq!(path_call(&mut page, CREATE, b"/env/v", [OWRITE | ORCLOSE, 0]), ERR);
+    close(0);
+    assert!(!there(&mut page));
+}
+
+/// Two opens of one file, one with [`OCEXEC`]: an exec closes that descriptor
+/// and leaves the other and a `dup` of the closed one.  With [`ORCLOSE`] too,
+/// the file goes when the exec closes the descriptor.
+#[test]
+fn an_exec_closes_by_the_descriptor() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 256];
+    let fdg = current_process_with(0, &mut page);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD | OCEXEC, 0]), 0);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD, 0]), 1);
+    assert_eq!(dispatch(DUP, [0, u64::MAX, 0, 0, 0, 0], 0), 2);
+    assert_eq!(path_call(&mut page, CREATE, b"/env/v", [OWRITE | ORCLOSE | OCEXEC, 0]), 3);
+    assert_eq!(fdg.get(0).expect("it is open").mode(), Some(OREAD));
+    assert_eq!(fdg.get(3).expect("it is open").mode(), Some(OWRITE | ORCLOSE));
+
+    assert!(contents(&mut page, b"/env/v").is_some());
+    fdg.close_on_exec();
+    assert!((0..4).map(|fd| fdg.get(fd).is_ok()).eq([false, true, true, false]));
+    assert!(contents(&mut page, b"/env/v").is_none());
 }

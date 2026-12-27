@@ -76,6 +76,7 @@ use core::sync::atomic::Ordering;
 
 use crate::arch::{AddrSpace, ArchContext, KStackHandle};
 use crate::chan::Chan;
+use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
@@ -305,6 +306,13 @@ pub(crate) struct Proc {
     /// group.  A user process [`uproc_args`] makes starts with the boot
     /// group; a kernel process holds none.
     ns: Option<Arc<crate::namespace::Nspace>>,
+    /// The group of environment variables the process sees under `/env`,
+    /// shared by reference count with the children a fork gives it to: a fork
+    /// without `RFENVG` shares the group itself, one with it copies the
+    /// variables, and one with `RFCENVG` starts an empty group.  A user
+    /// process [`uproc_args`] makes starts with an empty group; a kernel
+    /// process holds none.
+    env: Option<Arc<EnvGroup>>,
     /// The last error the process's calls set, copied out by `errstr`.
     errstr: ErrStr,
 }
@@ -332,6 +340,7 @@ impl Proc {
             fdg: None,
             cwd: None,
             ns: None,
+            env: None,
             errstr: ErrStr::new(),
         }
     }
@@ -494,6 +503,18 @@ pub fn current_ns() -> Arc<crate::namespace::Nspace> {
         table.procs[idx].ns.clone()
     })
     .expect("current_ns: process has no name-space group")
+}
+
+/// The environment group of the process running on this CPU, a copy of the
+/// `Arc` taken under the table lock.  Panics when no process runs, or when the
+/// one that does is a kernel process, which has no group.
+pub fn current_env() -> Arc<EnvGroup> {
+    let me = up().expect("current_env: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_env: process has no slot");
+        table.procs[idx].env.clone()
+    })
+    .expect("current_env: process has no environment group")
 }
 
 /// Set the current directory of the process running on this CPU to `cwd`,

@@ -1,6 +1,6 @@
 //! The user program runtime: the entry point, the system call stubs, the
-//! printing on descriptors 1 and 2, the command-line flags, and the panic
-//! handler.  A program links this library and defines `main`; the kernel
+//! printing on descriptors 1 and 2, the command-line flags, the environment
+//! variables, and the panic handler.  A program links this library and defines `main`; the kernel
 //! enters the program at [`_start`] with its stack ready and the arguments
 //! it was entered with in x0 and x1, which [`_start`] keeps for [`args`].
 
@@ -10,16 +10,19 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+mod env;
 mod flags;
 mod syscall;
 
+pub use env::{getenv, putenv};
 pub use flags::{Flags, flags};
 pub use ninep::{DMDIR, Stat};
 pub use syscall::{
-    Forked, MAFTER, MBEFORE, MCREATE, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
-    RFCFDG, RFCNAMEG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, await_child,
-    bind, brk, chdir, close, dup, errstr, exec, exits, fd2path, fstat, nsec, open, pipe, pread,
-    pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat, unmount, write, write_all,
+    ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD,
+    OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC, SEEK_CUR,
+    SEEK_END, SEEK_SET, await_child, bind, brk, chdir, close, create, dup, errstr, exec, exits,
+    fd2path, fstat, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork, sbrk, seek,
+    sleep, stat, unmount, write, write_all,
 };
 
 unsafe extern "C" {

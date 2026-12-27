@@ -12,6 +12,8 @@
 //! record with [`stat`](Dev::stat), and a read of a directory's Chan
 //! returns whole records.
 
+use alloc::sync::Arc;
+
 use crate::chan::{Chan, Qid};
 
 /// The most bytes a path holds: the limit the open path enforces.
@@ -25,6 +27,9 @@ pub const ERR_BADSPEC: &str = "bad attach specifier";
 
 /// The error string for a name the directory does not hold.
 pub const ERR_NOENT: &str = "file does not exist";
+
+/// The error string for making a file under a name that is taken.
+pub const ERR_EXISTS: &str = "file already exists";
 
 /// The error string for a walk into something that is not a directory.
 pub const ERR_NOTDIR: &str = "not a directory";
@@ -76,20 +81,37 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Open `chan` with `mode`.
-    fn open(&self, _chan: &Chan, _mode: u64) -> crate::Result<()> {
+    /// Open the file `chan` names with `mode` and return the Chan to use.
+    /// That is `chan`, or, for a file that stands for another one, a Chan
+    /// that is open already and keeps the mode it has: the device must check
+    /// the access `mode` asks for against that one, and fail when it is more.
+    /// For a directory it is always `chan`, which may hold a union.  The
+    /// device serves [`OTRUNC`](crate::syscall::OTRUNC) here and
+    /// [`ORCLOSE`](crate::syscall::ORCLOSE) in its [`close`](Dev::close), or
+    /// refuses them.
+    fn open(&self, _chan: Arc<Chan>, _mode: u64) -> crate::Result<Arc<Chan>> {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Create `chan` with `mode`: not served yet.
-    fn create(&self, _chan: &Chan, _mode: u64) -> crate::Result<Qid> {
+    /// Make the file `name` in the directory `dir` with the permissions
+    /// `perm`, where [`DMDIR`](ninep::DMDIR) asks for a directory, and return
+    /// a Chan for it, made with [`Chan::child`] and open with `mode`.  Fails
+    /// with [`ERR_EXISTS`] when the directory holds the name.
+    fn create(
+        &self,
+        _dir: &Chan,
+        _name: &[u8],
+        _mode: u64,
+        _perm: u32,
+    ) -> crate::Result<Arc<Chan>> {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Close `chan`.  The default does nothing and succeeds: a device
-    /// with no close action serves every Chan it opens, and no device
-    /// fails a close, so the last reference to a Chan can run its
-    /// device's close as it drops.
+    /// Close `chan`, which was opened or created: a Chan that was only walked
+    /// to is dropped without this.  The default does nothing and succeeds: a
+    /// device with no close action serves every Chan it opens, and no device
+    /// fails a close, so the last reference to a Chan can run its device's
+    /// close as it drops.
     fn close(&self, _chan: &Chan) -> crate::Result<()> {
         Ok(())
     }
@@ -113,7 +135,7 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Remove `chan`: not served yet.
+    /// Remove the file `chan` names, which need not be open.
     fn remove(&self, _chan: &Chan) -> crate::Result<()> {
         Err(ERR_UNSUPPORTED)
     }
@@ -133,14 +155,16 @@ pub struct Device {
     pub dev: &'static dyn Dev,
 }
 
-/// The device table, by the letter the device goes by: `r` is the root
-/// and `c` is the console.  A Chan names its device by its index here.
+/// The device table, by the letter the device goes by: `r` is the root,
+/// `c` is the console, `|` is the pipes and `e` is the environment.  A Chan
+/// names its device by its index here.
 /// The test build holds one more device, `t`, whose close the test of
 /// the Chan's drop counts.
 pub static DEVICES: &[Device] = &[
     Device { letter: b'r', dev: &crate::devroot::Devroot },
     Device { letter: b'c', dev: &crate::cons::Console },
     Device { letter: b'|', dev: &crate::devpipe::Pipes },
+    Device { letter: b'e', dev: &crate::devenv::Env },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -154,9 +178,12 @@ pub const CONSOLE: usize = 1;
 /// The index of the pipe device in [`DEVICES`].
 pub const PIPE: usize = 2;
 
+/// The index of the environment device in [`DEVICES`].
+pub const ENV: usize = 3;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 3;
+pub const COUNTING: usize = 4;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.
@@ -184,14 +211,30 @@ pub fn stat_as(chan: &Chan, name: &[u8], buf: &mut [u8]) -> crate::Result<usize>
     ninep::Stat { name, ..ninep::Stat::decode(&record[..n])? }.encode(buf)
 }
 
-/// Open the file `chan` names with `mode`, asking its device, and keep the
-/// mode in the Chan.  The device is not shown
-/// [`OCEXEC`](crate::syscall::OCEXEC), which is about the descriptor and not
-/// the file.
-pub fn open(chan: &Chan, mode: u64) -> crate::Result<()> {
-    DEVICES[chan.dev()].dev.open(chan, mode & !crate::syscall::OCEXEC)?;
-    chan.set_mode(mode);
-    Ok(())
+/// Open the file `chan` names with `mode`, asking its device, and return the
+/// Chan to use from now on, which keeps the mode.  The members of a union
+/// directory are opened with it.  [`OCEXEC`](crate::syscall::OCEXEC) is about
+/// the descriptor and not the file, so it is no part of `mode`.
+pub fn open(chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
+    let opened = DEVICES[chan.dev()].dev.open(chan, mode)?;
+    if opened.set_open(mode) {
+        opened.open_members()?;
+    }
+    Ok(opened)
+}
+
+/// Make the file `name` in the directory `dir` with `perm`, asking the
+/// directory's device, and return the Chan of it, open with `mode`, as
+/// [`open`] does.
+pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+    let made = DEVICES[dir.dev()].dev.create(dir, name, mode, perm)?;
+    made.set_open(mode);
+    Ok(made)
+}
+
+/// Remove the file `chan` names, asking its device.
+pub fn remove(chan: &Chan) -> crate::Result<()> {
+    DEVICES[chan.dev()].dev.remove(chan)
 }
 
 /// Close the file `chan` names, asking its device.
@@ -200,13 +243,16 @@ pub fn close(chan: &Chan) -> crate::Result<()> {
 }
 
 /// Read up to `buf.len()` bytes from the file `chan` names at `offset`
-/// into `buf`, asking its device.
+/// into `buf`, asking its device.  Fails unless the Chan is open to read.
 pub fn read(chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    chan.check_readable()?;
     DEVICES[chan.dev()].dev.read(chan, offset, buf)
 }
 
-/// Write `buf` to the file `chan` names at `offset`, asking its device.
+/// Write `buf` to the file `chan` names at `offset`, asking its device.  Fails
+/// unless the Chan is open to write.
 pub fn write(chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
+    chan.check_writable()?;
     DEVICES[chan.dev()].dev.write(chan, offset, buf)
 }
 
@@ -291,12 +337,9 @@ pub fn read_records_with_len<'a>(
 }
 
 /// The open a directory's device serves: reading, which lists the
-/// directory's stat records, and nothing that writes — a directory holds
-/// records, not bytes, so a mode that writes fails.
+/// directory's stat records, and nothing else — a directory holds records,
+/// not bytes, so a mode that writes or truncates fails, and no device removes
+/// one on close.
 pub fn open_directory(mode: u64) -> crate::Result<()> {
-    if mode & (crate::syscall::OWRITE | crate::syscall::ORDWR) != 0 {
-        Err(ERR_BADARG)
-    } else {
-        Ok(())
-    }
+    if mode == crate::syscall::OREAD { Ok(()) } else { Err(ERR_BADARG) }
 }

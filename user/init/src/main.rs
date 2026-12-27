@@ -1,7 +1,7 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep, nsec, preemption, tick, stat, boot archive, pipe and
-//! name-space checks — each leaving the data segment where it found it —
+//! the brk, sleep, nsec, preemption, tick, stat, boot archive, pipe,
+//! environment and name-space checks — each leaving the data segment where it found it —
 //! then forks four children — one exits `one`, one `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
 //! static, checks it sees the value the fork copied, changes its own copy
@@ -134,6 +134,7 @@ extern "C" fn main() {
     check_stat();
     check_boot();
     check_pipes();
+    check_env();
     check_namespace();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
@@ -1448,6 +1449,203 @@ fn echo_lines() {
             libr9::exits("init: echo write failed");
         }
     }
+}
+
+/// The most bytes of a value the environment checks read back.
+const ENV_BUF_LEN: usize = 32;
+
+/// The environment checks: the variables of `/env`, the groups `rfork` shares,
+/// copies and empties, and `create` and `remove`.  They leave no variable
+/// behind and print `env: ok`.
+fn check_env() {
+    check_putenv_and_getenv();
+    check_env_groups();
+    check_env_survives_exec();
+    check_env_lists(&["first", "second"]);
+    check_create_through_a_bind();
+    check_remove_on_close();
+    for name in ["/env/first", "/env/second"] {
+        if !libr9::remove(name) {
+            libr9::exits("init: the remove of a variable failed");
+        }
+    }
+    if libr9::remove("/env/first") || !last_error_is("file does not exist") {
+        libr9::exits("init: a removed variable was removed again");
+    }
+    check_env_lists(&[]);
+    libr9::println!("env: ok");
+}
+
+/// Whether the variable `name` holds `want`, or is not there for `None`.
+fn env_is(name: &str, want: Option<&str>) -> bool {
+    let mut buf = [0u8; ENV_BUF_LEN];
+    libr9::getenv(name, &mut buf) == want.map(str::as_bytes)
+}
+
+/// A variable holds what was last put there, whole, and one never put is not
+/// there.
+fn check_putenv_and_getenv() {
+    if !libr9::putenv("first", b"a long value") || !env_is("first", Some("a long value")) {
+        libr9::exits("init: a variable did not hold its value");
+    }
+    if !libr9::putenv("first", b"one") || !env_is("first", Some("one")) {
+        libr9::exits("init: a variable did not take a shorter value");
+    }
+    if libr9::putenv("first", &[b'x'; libr9::ENV_VALUE_MAX + 1]) || !env_is("first", Some("one")) {
+        libr9::exits("init: a value too long took the old one's place");
+    }
+    if !libr9::putenv("second", b"") || !env_is("second", Some("")) {
+        libr9::exits("init: a variable did not hold an empty value");
+    }
+    if !env_is("third", None) || !last_error_is("file does not exist") {
+        libr9::exits("init: a variable that was never put was there");
+    }
+}
+
+/// A child with no flag changes the parent's variable.  One with `RFENVG` sees
+/// it and changes a copy, and one with `RFCENVG` sees nothing and puts one of
+/// its own.
+fn check_env_groups() {
+    for (flag, sees, then) in [
+        (0, Some("one"), "child"),
+        (libr9::RFENVG, Some("child"), "child"),
+        (libr9::RFCENVG, None, "child"),
+    ] {
+        match libr9::rfork(libr9::RFPROC | flag) {
+            Some(libr9::Forked::Child) => {
+                if !env_is("first", sees) {
+                    libr9::exits("the child saw the wrong variable");
+                }
+                let value = if flag == 0 { "child" } else { "private" };
+                if !libr9::putenv("first", value.as_bytes()) || !env_is("first", Some(value)) {
+                    libr9::exits("the child did not change the variable");
+                }
+                libr9::exits("ok")
+            }
+            Some(libr9::Forked::Parent(_)) => {
+                let mut buf = [0u8; AWAIT_BUF_LEN];
+                match libr9::await_child(&mut buf) {
+                    Some(msg) if exited_with(msg, "ok") => {}
+                    _ => libr9::exits("init: an environment child did not exit ok"),
+                }
+            }
+            None => libr9::exits("init: the fork of an environment child failed"),
+        }
+        if !env_is("first", Some(then)) {
+            libr9::exits("init: a child left the wrong variable");
+        }
+    }
+    if libr9::rfork(libr9::RFPROC | libr9::RFENVG | libr9::RFCENVG).is_some() {
+        libr9::exits("init: an environment was both copied and empty");
+    }
+}
+
+/// A child with a copy of the environment puts a variable of its own and execs
+/// `cat` of its file, which writes the value to a pipe.
+fn check_env_survives_exec() {
+    let Some((r, w)) = libr9::pipe() else {
+        libr9::exits("init: the pipe of the environment check failed")
+    };
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG | libr9::RFENVG) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::putenv("kept", b"by exec") || libr9::dup(w, 1).is_none() {
+                libr9::exits("the child did not get ready to exec");
+            }
+            libr9::exec("/boot/bin/cat", &["/env/kept"]);
+            libr9::exits("the exec of cat failed")
+        }
+        Some(libr9::Forked::Parent(_)) => {}
+        None => libr9::exits("init: the fork for the environment's exec failed"),
+    }
+    if !libr9::close(w) {
+        libr9::exits("init: the close of the environment's pipe failed");
+    }
+    let mut got = [0u8; ENV_BUF_LEN];
+    let mut len = 0;
+    loop {
+        match libr9::read(r, &mut got[len..]) {
+            Some(0) => break,
+            Some(n) => len += n,
+            None => libr9::exits("init: the read of the environment's pipe failed"),
+        }
+    }
+    let mut buf = [0u8; AWAIT_BUF_LEN];
+    let clean = libr9::await_child(&mut buf).is_some_and(|msg| exited_with(msg, ""));
+    if !clean || &got[..len] != b"by exec" || !libr9::close(r) {
+        libr9::exits("init: the variable did not survive the exec");
+    }
+}
+
+/// A read of `/env` lists the variables `names` and no others.
+fn check_env_lists(names: &[&str]) {
+    let Some(env) = libr9::open("/env", libr9::OREAD) else {
+        libr9::exits("init: the open of /env failed")
+    };
+    let mut want = names.iter();
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let read = libr9::read_dir(env, &mut buf, |st| {
+        if want.next() != Some(&st.name) {
+            libr9::exits("init: /env listed what is not there");
+        }
+    });
+    if read != Some(names.len()) || !libr9::close(env) {
+        libr9::exits("init: /env did not list what is there");
+    }
+}
+
+/// A file created to be removed on close goes when the process that made it
+/// ends, and when it execs if the descriptor is to be closed then: the `cat`
+/// it execs does not find the file.
+fn check_remove_on_close() {
+    for (flag, want) in [(0, "ok"), (libr9::OCEXEC, "cat: open failed")] {
+        match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                let mode = libr9::OWRITE | libr9::ORCLOSE | flag;
+                if libr9::create("/env/brief", mode, 0o666).is_none() || !env_is("brief", Some(""))
+                {
+                    libr9::exits("the create failed");
+                }
+                if flag != 0 {
+                    libr9::exec("/boot/bin/cat", &["/env/brief"]);
+                }
+                libr9::exits("ok")
+            }
+            Some(libr9::Forked::Parent(_)) => {
+                let mut buf = [0u8; AWAIT_BUF_LEN];
+                match libr9::await_child(&mut buf) {
+                    Some(msg) if exited_with(msg, want) => {}
+                    _ => libr9::exits("init: a file was not removed on close"),
+                }
+            }
+            None => libr9::exits("init: the fork for the remove on close failed"),
+        }
+        if !env_is("brief", None) {
+            libr9::exits("init: a file outlived its last descriptor");
+        }
+    }
+}
+
+/// With `/env` bound after `/bin`, a create in `/bin` makes a variable when
+/// the bind was made with `-c`, and is refused when it was not.
+fn check_create_through_a_bind() {
+    run("/boot/bin/bind", &["-a", "/env", "/bin"], "");
+    if libr9::create("/bin/made", libr9::OWRITE, 0o666).is_some()
+        || !last_error_is("mounted directory forbids creation")
+        || !env_is("made", None)
+    {
+        libr9::exits("init: a create was made where none is allowed");
+    }
+    run("/boot/bin/unmount", &["/bin"], "");
+    run("/boot/bin/bind", &["-ac", "/env", "/bin"], "");
+    let made = libr9::create("/bin/made", libr9::OWRITE, 0o666);
+    let Some(fd) = made else { libr9::exits("init: the create in /bin failed") };
+    if !libr9::write_all(fd, b"here") || !libr9::close(fd) || !env_is("made", Some("here")) {
+        libr9::exits("init: the create in /bin did not make a variable");
+    }
+    if !libr9::remove("/bin/made") || !env_is("made", None) {
+        libr9::exits("init: the remove in /bin did not remove the variable");
+    }
+    run("/boot/bin/unmount", &["/bin"], "");
 }
 
 /// The name-space checks: `#` names, binds, unions and their order, and the

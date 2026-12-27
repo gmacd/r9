@@ -123,7 +123,7 @@ pub const PIPE: u64 = 18;
 /// the mount point it names — under the flag in its fifth argument, and
 /// returns 0 or -1.  [`MREPL`] makes `new` the whole of `old`,
 /// [`MBEFORE`] and [`MAFTER`] put it before or after what is there, and
-/// [`MCREATE`] is stored with the member and has no effect yet; any other
+/// [`MCREATE`] lets files be created in `new` through `old`; any other
 /// flag bit fails the call, and so do [`MBEFORE`] and [`MAFTER`] together.  A file binds only onto a file and a directory
 /// only onto a directory, and [`MBEFORE`] and [`MAFTER`] need directories.
 /// When `new` is a union, all of its members are bound, in order.
@@ -147,8 +147,9 @@ pub const MBEFORE: u64 = 1;
 /// and `new`.  The number is Plan 9's.
 pub const MAFTER: u64 = 2;
 
-/// The `bind` flag stored with the member it comes with: it has no effect
-/// yet.  The number is Plan 9's.
+/// The `bind` flag that lets files be created in the member it comes with: a
+/// [`CREATE`] in a mounted directory makes the file in the first member bound
+/// with it, and fails when there is none.  The number is Plan 9's.
 pub const MCREATE: u64 = 4;
 
 /// The number of the `unmount` call: its arguments are two paths, `new` and
@@ -160,6 +161,21 @@ pub const MCREATE: u64 = 4;
 /// with nothing but `old` itself is removed whole.  It returns 0, or -1 when
 /// `old` has nothing mounted on it or `new` is not there.
 pub const UNMOUNT: u64 = 20;
+
+/// The number of the `create` call: it opens the file the path its first two
+/// arguments name, a pointer and a byte length, with the mode in its third
+/// argument, truncating the file when it exists and making it with the
+/// permissions in its fourth argument when it does not, where `DMDIR` asks for
+/// a directory.  It returns the file descriptor, or -1.
+pub const CREATE: u64 = 21;
+
+/// The number of the `remove` call: it removes the file the path its first two
+/// arguments name, a pointer and a byte length, and returns 0 or -1.  A file
+/// something is mounted on is refused.
+pub const REMOVE: u64 = 22;
+
+/// The most bytes the value of an environment variable holds.
+pub const ENV_VALUE_MAX: usize = 8 * 1024;
 
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.
@@ -182,13 +198,23 @@ pub const RFCFDG: u64 = 1 << 12;
 /// the Chans the groups hold, not the table they sit in.  Without it the
 /// child shares the caller's group, and a bind in either is seen by both.
 /// The number is Plan 9's.
-pub const RFNAMEG: u64 = 1 << 9;
+pub const RFNAMEG: u64 = 1 << 0;
 
 /// The `rfork` flag that gives the child a fresh boot name space, rather
 /// than shared or a copy, so the child does not see the parent's binds.
 /// [`RFNAMEG`] with it is an error, the call refused with `bad flags`.
 /// The number is Plan 9's.
-pub const RFCNAMEG: u64 = 1 << 11;
+pub const RFCNAMEG: u64 = 1 << 10;
+
+/// The `rfork` flag that copies the caller's environment variables into a
+/// group of the child's own.  Without it the child shares the caller's group,
+/// and a change in either is seen by both.  The number is Plan 9's.
+pub const RFENVG: u64 = 1 << 1;
+
+/// The `rfork` flag that gives the child an empty environment, rather than
+/// shared or a copy.  [`RFENVG`] with it is an error, the call refused with
+/// `bad flags`.  The number is Plan 9's.
+pub const RFCENVG: u64 = 1 << 11;
 
 /// The `rfork` flag that makes the child parentless, so nobody collects
 /// it.  The number is Plan 9's.
@@ -212,8 +238,8 @@ pub const OTRUNC: u64 = 16;
 /// The `open` flag that closes the descriptor when the process calls `exec`.
 pub const OCEXEC: u64 = 32;
 
-/// The `open` flag that removes the file when its last descriptor closes.  No
-/// device serves it yet.
+/// The `open` flag that removes the file when its last descriptor closes.  A
+/// device whose files cannot be removed refuses it.
 pub const ORCLOSE: u64 = 64;
 
 /// The `seek` position that measures from the start of the file.

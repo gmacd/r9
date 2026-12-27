@@ -9,19 +9,43 @@ use alloc::vec::Vec;
 /// from the root by [`walk_path`], the file's device opens it, and the
 /// process's descriptor group takes the Chan.
 pub(super) fn open(path: u64, len: u64, mode: u64) -> u64 {
-    let chan = match walk_path(path, len) {
-        Ok(chan) => chan,
-        Err(err) => return failed(err),
+    let opened = walk_path(path, len).and_then(|chan| crate::dev::open(chan, mode & !OCEXEC));
+    descriptor_for(opened, mode)
+}
+
+/// Make the file the path at `path`, a pointer, and `len` its byte length
+/// names, with the permissions `perm`, or open it truncated when it exists, as
+/// [`create`](crate::namespace::create) says, and return the new descriptor,
+/// or [`ERR`].  With no free descriptor the file stays made, as in Plan 9.
+pub(super) fn create(path: u64, len: u64, mode: u64, perm: u64) -> u64 {
+    let Ok(perm) = u32::try_from(perm) else {
+        return failed(crate::dev::ERR_BADARG);
     };
-    if let Err(err) = crate::dev::open(&chan, mode) {
-        return failed(err);
+    let made =
+        on_path(path, len, |ns, path| crate::namespace::create(ns, path, mode & !OCEXEC, perm));
+    descriptor_for(made, mode)
+}
+
+/// Remove the file the path at `path`, a pointer, and `len` its byte length
+/// names, as [`remove`](crate::namespace::remove) says, and return 0 or
+/// [`ERR`].
+pub(super) fn remove(path: u64, len: u64) -> u64 {
+    match on_path(path, len, crate::namespace::remove) {
+        Ok(()) => 0,
+        Err(err) => failed(err),
     }
-    match crate::proc::current_fds() {
-        Some(fdg) => match fdg.alloc(&chan) {
-            Ok(fd) => fd as u64,
-            Err(err) => failed(err),
-        },
-        None => failed(crate::dev::ERR_BADFD),
+}
+
+/// Put the Chan an open gave in the process's descriptor group and return the
+/// descriptor it took, or [`ERR`].  [`OCEXEC`] in the `mode` the open was asked
+/// for is kept with the descriptor.
+fn descriptor_for(opened: crate::Result<Arc<Chan>>, mode: u64) -> u64 {
+    let placed = opened.and_then(|chan| {
+        crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.alloc(&chan, mode & OCEXEC != 0)
+    });
+    match placed {
+        Ok(fd) => fd as u64,
+        Err(err) => failed(err),
     }
 }
 
@@ -34,11 +58,21 @@ pub(super) fn walk_path(path: u64, len: u64) -> crate::Result<Arc<Chan>> {
 }
 
 /// The Chan of the file the path at `path`, a pointer, and `len` its byte
-/// length names: the kernel copies the bytes in, cleans them against the
-/// running process's current directory, and looks the result up in its
-/// name-space group.  `cross_last` is [`lookup`](crate::namespace::lookup)'s.
-/// A path holds at most [`PATH_MAX`](crate::dev::PATH_MAX) bytes.
+/// length names, looked up in the running process's name-space group.
+/// `cross_last` is [`lookup`](crate::namespace::lookup)'s.
 fn walk_ns(path: u64, len: u64, cross_last: bool) -> crate::Result<Arc<Chan>> {
+    on_path(path, len, |ns, path| crate::namespace::lookup(ns, path, cross_last))
+}
+
+/// Run `f` with the running process's name-space group and the path at `path`,
+/// a pointer, and `len` its byte length: the kernel copies the bytes in and
+/// cleans them against the process's current directory.  A path holds at most
+/// [`PATH_MAX`](crate::dev::PATH_MAX) bytes.
+fn on_path<R>(
+    path: u64,
+    len: u64,
+    f: impl FnOnce(&crate::namespace::Nspace, &[u8]) -> crate::Result<R>,
+) -> crate::Result<R> {
     if len == 0 || len > crate::dev::PATH_MAX as u64 {
         return Err(crate::dev::ERR_BADPATH);
     }
@@ -54,7 +88,7 @@ fn walk_ns(path: u64, len: u64, cross_last: bool) -> crate::Result<Arc<Chan>> {
     };
     let mut cleaned = [0u8; crate::dev::PATH_MAX];
     let clean = crate::path::clean(&raw[..len], dir, &mut cleaned)?;
-    crate::namespace::lookup(&crate::proc::current_ns(), clean, cross_last)
+    f(&crate::proc::current_ns(), clean)
 }
 
 /// Write the stat record of the file the path at `path`, a pointer, and

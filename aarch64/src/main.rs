@@ -207,11 +207,10 @@ fn boot_process(_arg: usize) {
 /// three opens of `/dev/cons` the kernel makes for it, so it reads the
 /// console on 0 and writes it on 1 and 2.
 fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
-    let ns = port::namespace::boot();
+    let ns = port::namespace::boot().expect("there is memory");
     let open_cons = |mode: u64| {
         let chan = port::namespace::lookup(&ns, b"/dev/cons", true).expect("the console walks");
-        port::dev::open(&chan, mode).expect("the console opens");
-        chan
+        port::dev::open(chan, mode).expect("the console opens")
     };
     alloc::sync::Arc::new(port::fd::FdGroup::with_std(
         open_cons(port::syscall::OREAD),
@@ -772,8 +771,11 @@ fn kill_in_call_selftest() {
     port::sleep::sleep_ms(10);
     kill_and_collect(sleeper);
 
-    let ns = port::namespace::boot();
-    let zero = || port::namespace::lookup(&ns, b"/dev/zero", true).expect("the zero file walks");
+    let ns = port::namespace::boot().expect("there is memory");
+    let zero = || {
+        let chan = port::namespace::lookup(&ns, b"/dev/zero", true).expect("the zero file walks");
+        port::dev::open(chan, port::syscall::OREAD).expect("the zero file opens")
+    };
     let fdg = alloc::sync::Arc::new(port::fd::FdGroup::with_std(zero(), zero(), zero()));
     for _ in 0..KILL_ROUNDS {
         let reader = user_selftest_proc("ureader", USER_CODE_READ, None, Some(fdg.clone()));

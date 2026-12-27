@@ -13,6 +13,7 @@ init: hello
 dup: ok
 hello from exec
 pipeline check
+env: ok
 hello from bind
 unmount: bad path
 usage: bind [-abc] new old
