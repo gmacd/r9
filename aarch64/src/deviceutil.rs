@@ -73,6 +73,7 @@ pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Res
             &mut physpage_allocator,
             &vmtrait_impl,
             page_physrange,
+            vm::Entry::rw_device(),
             page_size,
             vm::RootPageTableType::Kernel,
         )
@@ -88,6 +89,30 @@ pub fn map_device_register(physrange: PhysRange, page_size: vm::PageSize) -> Res
             Err("failed to map device register")
         }
     }
+}
+
+/// Map memory that a device reads by itself, such as a framebuffer.  `range`
+/// must start at a page, and must not be mapped in another way.
+pub fn map_uncached(range: PhysRange) -> Result<VirtRange> {
+    if !range.start.is_multiple_of(vm::PageSize::Page4K.size() as u64) {
+        return Err("memory to map uncached is not page-aligned");
+    }
+    let pages = range.round(vm::PageSize::Page4K.size());
+    let mapped = vm::with_kernel_pagetable(|page_table| {
+        vm::map_device_range(
+            page_table,
+            &mut PhysPageAllocator {},
+            &VmTraitImpl {},
+            pages,
+            vm::Entry::rw_uncached(),
+            vm::PageSize::Page4K,
+            vm::RootPageTableType::Kernel,
+        )
+    });
+    mapped.map_err(|err| {
+        println!("error:deviceutil:map_uncached:{pages} {err:?}");
+        "failed to map uncached memory"
+    })
 }
 
 /// Map a buffer to device memory
@@ -111,6 +136,7 @@ pub fn alloc_device_page(page_size: vm::PageSize) -> Result<(VirtRange, PhysRang
             &mut physpage_allocator,
             &vmtrait_impl,
             page_physrange,
+            vm::Entry::rw_device(),
             page_size,
             vm::RootPageTableType::Kernel,
         )

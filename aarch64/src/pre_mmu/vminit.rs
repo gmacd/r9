@@ -192,7 +192,8 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
     // referenced by index in the page table entries:
     //  [0] 0xff - Normal
     //  [1] 0x00 - Device (Non-gathering, non-reordering, no early write acknowledgement (most restrictive))
-    MAIR_EL1.set(0x00ff);
+    //  [2] 0x44 - Normal, uncached
+    MAIR_EL1.set(0x4400ff);
 
     unsafe { asm!("isb", options(nostack, preserves_flags)) };
     invalidate_all_tlb_entries();

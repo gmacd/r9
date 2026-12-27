@@ -78,6 +78,8 @@ pub enum Mair {
     #[num_enum(default)]
     Normal = 0,
     Device = 1,
+    /// Memory that isn't cached.  The CPU may merge and reorder writes to it.
+    Uncached = 2,
 }
 
 #[derive(Debug, IntoPrimitive, FromPrimitive)]
@@ -173,6 +175,11 @@ impl Entry {
             .with_pxn(true)
             .with_mair_index(Mair::Device)
             .with_valid(true)
+    }
+
+    /// Memory that a device reads without looking in the caches.
+    pub fn rw_uncached() -> Self {
+        Self::rw_device().with_mair_index(Mair::Uncached)
     }
 
     /// A leaf entry for a user page EL0 can read and write: non-global and
@@ -659,13 +666,14 @@ pub fn reserve_device_va(size: usize, page_size: PageSize) -> VaMapping {
 }
 
 /// Reserve the device virtual-address range for `range` and map it there with
-/// `page_size` pages.  The reservation covers the whole range, so consecutive
+/// `page_size` pages, each like `entry`.  The reservation covers the whole range, so consecutive
 /// device mappings never overlap.
 pub fn map_device_range<A: PageAllocator, B: VmTrait>(
     page_table: &mut RootPageTable,
     page_allocator: &mut A,
     vmtrait_impl: &B,
     range: PhysRange,
+    entry: Entry,
     page_size: PageSize,
     pgtype: RootPageTableType,
 ) -> Result<VirtRange, PageTableError> {
@@ -674,7 +682,7 @@ pub fn map_device_range<A: PageAllocator, B: VmTrait>(
         vmtrait_impl,
         range,
         reserve_device_va(range.size(), page_size),
-        Entry::rw_device(),
+        entry,
         page_size,
         pgtype,
     )
@@ -1360,6 +1368,7 @@ mod tests {
                 &mut test_page_allocator,
                 &test_vmtrait_impl,
                 range,
+                Entry::rw_device(),
                 page_size,
                 RootPageTableType::Kernel,
             )

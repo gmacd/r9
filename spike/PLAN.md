@@ -105,6 +105,11 @@ and this file is updated.
 - R9O-49 is established and left open (decision 16).
 - No change to the order of M7 to M12.
 
+### M9's screen (2026-12-27)
+
+- Started early, beside M5, on `spike/m9-screen`: `milestones/M9.md`. Drawing
+  without tearing, shared memory and a screen on `virt` are its steps T5 to T7.
+
 ### Hardware track (2026-12-26)
 
 - H3 merged: `cargo xtask netboot --serve` replaces dnsmasq. Graham proved

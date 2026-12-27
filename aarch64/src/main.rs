@@ -29,6 +29,7 @@ mod reg;
 mod registers;
 mod rp1;
 mod sched;
+mod screen;
 mod swtch;
 mod timer;
 mod trap;
@@ -165,6 +166,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         pcie::serve(rp1);
     }
     mailbox::init(&dt);
+    screen::init(&dt);
 
     if let Err(err) = gic::init(&dt) {
         panic!("error:Couldn't initialise the GIC: {err}");

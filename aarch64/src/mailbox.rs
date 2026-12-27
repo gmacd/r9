@@ -9,7 +9,8 @@ use crate::vm;
 use port::Result;
 use port::fdt::DeviceTree;
 use port::mcslock::Lock;
-use port::mem::PhysRange;
+use port::mem::{PAGE_SIZE_4K, PhysRange};
+use port::screen::Geometry;
 
 #[cfg(not(test))]
 use port::println;
@@ -81,7 +82,8 @@ impl Mailbox {
     }
 
     /// Send `message` to the firmware, and return what it left in its place.
-    fn exchange(&self, message: &Message) -> Message {
+    fn exchange<const N: usize>(&self, message: &[u32; N]) -> [u32; N] {
+        const { assert!(N * size_of::<u32>() <= PAGE_SIZE_4K) };
         for (i, word) in message.iter().enumerate() {
             self.buf.write32(i * 4, *word);
         }
@@ -151,6 +153,7 @@ enum TagId {
     GetBoardRevision = 0x0001_0002,
     GetBoardMacAddress = 0x0001_0003,
     GetBoardSerial = 0x0001_0004,
+    GetPhysicalSize = 0x0004_0003,
 }
 
 /// A value from the firmware, or why there is none.
@@ -245,6 +248,71 @@ pub fn get_board_serial() -> Answer<u64> {
     get(TagId::GetBoardSerial, 8).map(serial_from_value)
 }
 
+/// The firmware's framebuffer: the screen's sizes, and the memory it shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Framebuffer {
+    pub geometry: Geometry,
+    pub memory: PhysRange,
+}
+
+/// The tags of a framebuffer request, which only work together in one message,
+/// in this order.
+const SET_PHYSICAL_SIZE: u32 = 0x0004_8003;
+const SET_VIRTUAL_SIZE: u32 = 0x0004_8004;
+const SET_DEPTH: u32 = 0x0004_8005;
+const ALLOCATE: u32 = 0x0004_0001;
+const GET_PITCH: u32 = 0x0004_0008;
+
+/// The alignment asked for the framebuffer, so that it can be mapped.
+const FRAMEBUFFER_ALIGN: u32 = PAGE_SIZE_4K as u32;
+
+/// The Arm cores' address in an address the firmware gives, whose bits 31:30 can
+/// say how the VideoCore caches it.
+const ARM_ADDRESS: u32 = 0x3fff_ffff;
+
+type FramebufferMessage = [u32; 27];
+
+fn framebuffer_request([width, height]: [u32; VALUE_WORDS]) -> FramebufferMessage {
+    let size = size_of::<FramebufferMessage>() as u32;
+    #[rustfmt::skip]
+    let message = [
+        size, 0,
+        SET_PHYSICAL_SIZE, 8, 0, width, height,
+        SET_VIRTUAL_SIZE, 8, 0, width, height,
+        SET_DEPTH, 4, 0, 32,
+        ALLOCATE, 8, 0, FRAMEBUFFER_ALIGN, 0,
+        GET_PITCH, 4, 0, 0,
+        0, 0,
+    ];
+    message
+}
+
+/// The framebuffer in the firmware's response.  The Pi 500+ keeps the depth that
+/// `config.txt` sets and still says it changed it, so the depth isn't used.
+fn framebuffer_from_response(response: &FramebufferMessage) -> Answer<Framebuffer> {
+    if response[1] != RESPONSE_OK {
+        return Err(Error::Refused(response[1]));
+    }
+    for (tag_code, len) in [(4, 8), (18, 8), (23, 4)] {
+        let code = response[tag_code];
+        if code & TAG_ANSWERED == 0 || code & !TAG_ANSWERED < len {
+            return Err(Error::Unanswered(code));
+        }
+    }
+    let [width, height, pitch] = [5, 6, 24].map(|word| response[word] as usize);
+    let memory = PhysRange::with_len((response[19] & ARM_ADDRESS).into(), response[20] as usize);
+    Ok(Framebuffer { geometry: Geometry { width, height, pitch }, memory })
+}
+
+/// Ask for a framebuffer of the display's own size.
+pub fn get_framebuffer() -> Answer<Framebuffer> {
+    let size = get(TagId::GetPhysicalSize, 8)?;
+    let response = MAILBOX
+        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&framebuffer_request(size))))
+        .ok_or(Error::NoMailbox)?;
+    framebuffer_from_response(&response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +338,43 @@ mod tests {
         for code in [0, 0x8000_0001] {
             assert_eq!(response_value(&response(code, 0x8000_0004), 4), Err(Error::Refused(code)));
         }
+    }
+
+    /// What the Pi 500+ answers with `framebuffer_depth=32` in `config.txt`.
+    fn framebuffer_response() -> FramebufferMessage {
+        let mut response = framebuffer_request([1920, 1080]);
+        response[1] = RESPONSE_OK;
+        for (word, len) in [(4, 8), (9, 8), (14, 4), (18, 8), (23, 4)] {
+            assert_eq!(response[word], 0);
+            response[word] = TAG_ANSWERED | len;
+        }
+        response[19..21].copy_from_slice(&[0x3f40_0000, 0x7e_9000]);
+        response[24] = 7680;
+        response
+    }
+
+    #[test]
+    fn a_framebuffer_is_decoded() {
+        let mut response = framebuffer_response();
+        let framebuffer = framebuffer_from_response(&response).unwrap();
+        assert_eq!(framebuffer.geometry, Geometry { width: 1920, height: 1080, pitch: 7680 });
+        assert_eq!(framebuffer.memory, PhysRange::with_len(0x3f40_0000, 0x7e_9000));
+        assert_eq!(framebuffer.geometry.check(&framebuffer.memory), Ok(()));
+        // The same memory, by an address of the VideoCore's.
+        response[19] |= 0xc000_0000;
+        assert_eq!(framebuffer_from_response(&response), Ok(framebuffer));
+    }
+
+    #[test]
+    fn a_framebuffer_the_firmware_did_not_give_is_an_error() {
+        for word in [4, 18, 23] {
+            let mut response = framebuffer_response();
+            response[word] = 0;
+            assert_eq!(framebuffer_from_response(&response), Err(Error::Unanswered(0)));
+        }
+        let mut response = framebuffer_response();
+        response[1] = 0x8000_0001;
+        assert_eq!(framebuffer_from_response(&response), Err(Error::Refused(0x8000_0001)));
     }
 
     #[test]

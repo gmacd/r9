@@ -840,14 +840,16 @@ impl NetbootStep {
     /// The firmware settings.  The kernel is linked to run at 0x80000, and
     /// `enable_uart` stays unset because setting it can move the console off
     /// the debug connector.  The header UART needs none, because the kernel
-    /// brings up the PCIe link to RP1 and sets up the UART itself.
+    /// brings up the PCIe link to RP1 and sets up the UART itself.  The kernel
+    /// can't change the screen's depth, which would be 16 bits.
     fn config_txt() -> String {
         format!(
             "kernel={NETBOOT_KERNEL}\n\
              kernel_address=0x80000\n\
              device_tree={NETBOOT_DTB}\n\
              os_check=0\n\
-             uart_2ndstage=1\n"
+             uart_2ndstage=1\n\
+             framebuffer_depth=32\n"
         )
     }
 
@@ -1247,7 +1249,8 @@ mod tests {
                           kernel_address=0x80000\n\
                           device_tree=bcm2712-rpi-500.dtb\n\
                           os_check=0\n\
-                          uart_2ndstage=1\n";
+                          uart_2ndstage=1\n\
+                          framebuffer_depth=32\n";
 
     #[test]
     fn header_uart_is_a_netboot_flag() {

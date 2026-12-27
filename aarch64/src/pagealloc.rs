@@ -82,6 +82,11 @@ fn memory_ranges<'a>(dt: &'a DeviceTree<'a>) -> impl Iterator<Item = PhysRange> 
         .filter(|range| range.size() != 0)
 }
 
+/// Whether any of `range` is in the memory that the tree gives r9.
+pub fn is_memory(dt: &DeviceTree, range: &PhysRange) -> bool {
+    memory_ranges(dt).any(|memory| range.start < memory.end && memory.start < range.end)
+}
+
 /// The bitmaps track a span of memory from the lowest address upwards.  If
 /// the memory ranges span more than the bitmaps can track, keep the ranges
 /// from the bottom of memory up to the limit the bitmaps cover, truncate the
@@ -198,5 +203,14 @@ mod tests {
         assert_eq!(memory[0], Some(PhysRange::with_end(0, 0x1_0000_0000)));
         assert_eq!(memory[1], Some(PhysRange::with_end(0x3_0000_0000, 0x4_0000_0000)));
         assert_eq!(memory[2], None);
+    }
+
+    #[test]
+    fn firmware_memory_is_not_r9s() {
+        let dt = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
+        let is_memory = |start, len| is_memory(&dt, &PhysRange::with_len(start, len));
+        assert!(is_memory(0, 1));
+        assert!(is_memory(0x27ff_f000, 0x2000));
+        assert!(!is_memory(0x2800_0000, 0x7e_9000));
     }
 }

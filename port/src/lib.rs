@@ -38,6 +38,7 @@ pub mod path;
 pub mod pci;
 pub mod proc;
 pub mod qlock;
+pub mod screen;
 pub mod segment;
 pub mod sleep;
 pub mod syscall;
