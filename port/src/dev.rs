@@ -22,6 +22,9 @@ pub const PATH_MAX: usize = 256;
 /// The error string for a path that is not absolute or holds a `..`.
 pub const ERR_BADPATH: &str = "bad path";
 
+/// The error string for a path with a control character in it.
+pub const ERR_BADCHAR: &str = "bad character in file name";
+
 /// The error string for an attach spec the device does not know.
 pub const ERR_BADSPEC: &str = "bad attach specifier";
 
@@ -51,6 +54,42 @@ pub const ERR_NOMEM: &str = "out of memory";
 
 /// The error string for an operation the device does not serve.
 pub const ERR_UNSUPPORTED: &str = "unsupported";
+
+/// The error string for a name longer than [`NAME_MAX`].
+pub const ERR_LONGNAME: &str = "name too long";
+
+/// The most bytes the name of a file a device makes holds.
+pub const NAME_MAX: usize = 27;
+
+/// The name of a file a device makes: text of one to [`NAME_MAX`] bytes.
+#[derive(Clone, Copy)]
+pub struct Name {
+    bytes: [u8; NAME_MAX],
+    len: u8,
+}
+
+impl Name {
+    /// The name `name`, or an error when it is empty, too long or not text.
+    pub fn new(name: &[u8]) -> crate::Result<Name> {
+        if name.is_empty() || core::str::from_utf8(name).is_err() {
+            return Err(ERR_BADPATH);
+        }
+        let mut bytes = [0u8; NAME_MAX];
+        bytes.get_mut(..name.len()).ok_or(ERR_LONGNAME)?.copy_from_slice(name);
+        Ok(Name { bytes, len: name.len() as u8 })
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
 
 /// The owner's name a device gives its files, until there are users.
 pub const OWNER: &str = "r9";
@@ -123,7 +162,9 @@ pub trait Dev: Sync {
     /// read at and never reads the Chan's own.  A read of a directory's
     /// Chan returns whole stat records, as many as fit, the offset
     /// counting the bytes of records returned so far; a buffer too
-    /// small for the next record is an error when nothing fits.
+    /// small for the next record is an error when nothing fits.  The
+    /// records are always whole, but a directory that changes between two
+    /// reads, or during one, may have an entry missed or given twice.
     fn read(&self, _chan: &Chan, _offset: u64, _buf: &mut [u8]) -> crate::Result<usize> {
         Err(ERR_UNSUPPORTED)
     }
@@ -156,8 +197,9 @@ pub struct Device {
 }
 
 /// The device table, by the letter the device goes by: `r` is the root,
-/// `c` is the console, `|` is the pipes and `e` is the environment.  A Chan
-/// names its device by its index here.
+/// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
+/// open descriptors and `s` is the posted files.  A Chan names its device by
+/// its index here.
 /// The test build holds one more device, `t`, whose close the test of
 /// the Chan's drop counts.
 pub static DEVICES: &[Device] = &[
@@ -165,6 +207,8 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'c', dev: &crate::cons::Console },
     Device { letter: b'|', dev: &crate::devpipe::Pipes },
     Device { letter: b'e', dev: &crate::devenv::Env },
+    Device { letter: b'd', dev: &crate::devdup::Dup },
+    Device { letter: b's', dev: &crate::devsrv::Srv },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -181,9 +225,15 @@ pub const PIPE: usize = 2;
 /// The index of the environment device in [`DEVICES`].
 pub const ENV: usize = 3;
 
+/// The index of the descriptor device in [`DEVICES`].
+pub const DUP: usize = 4;
+
+/// The index of the posted files' device in [`DEVICES`].
+pub const SRV: usize = 5;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 4;
+pub const COUNTING: usize = 6;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.
@@ -308,17 +358,17 @@ pub fn read_records(
 /// [`read_records`] over children that carry their length: each child
 /// is a qid, a name and the file's byte length, and the records are
 /// written with [`record_with_len`].
-pub fn read_records_with_len<'a>(
+pub fn read_records_with_len(
     dev: usize,
     offset: u64,
     buf: &mut [u8],
-    children: impl Iterator<Item = (Qid, &'a str, u64)>,
+    children: impl Iterator<Item = (Qid, impl AsRef<str>, u64)>,
 ) -> crate::Result<usize> {
     let mut written = 0;
     let mut before = 0u64;
     for (qid, name, length) in children {
         let mut scratch = [0u8; RECORD_MAX];
-        let n = record_with_len(dev, qid, name, length).encode(&mut scratch)?;
+        let n = record_with_len(dev, qid, name.as_ref(), length).encode(&mut scratch)?;
         if before + n as u64 <= offset {
             before += n as u64;
             continue;

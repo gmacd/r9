@@ -91,6 +91,11 @@ impl FdGroup {
         self.fds.with(|fds| fds[fd].as_ref().map(|fd| Arc::clone(&fd.chan)).ok_or(ERR_BADFD))
     }
 
+    /// Which descriptors name an open file, all in one hold of the lock.
+    pub fn in_use(&self) -> [bool; NFD] {
+        self.fds.with(|fds| fds.each_ref().map(Option::is_some))
+    }
+
     /// Put `chan` in the lowest free descriptor slot, to be closed by an exec
     /// or not as `close_on_exec` says, returning the slot, or an error when
     /// the group is full: the group takes its own reference and the caller

@@ -170,6 +170,18 @@ pub fn env_qid() -> Qid {
     dir(5)
 }
 
+/// The qid of the root's `fd` directory: the place the boot name space
+/// binds `#d` onto.
+pub fn fd_qid() -> Qid {
+    dir(7)
+}
+
+/// The qid of the root's `srv` directory: the place the boot name space
+/// binds `#s` onto.
+pub fn srv_qid() -> Qid {
+    dir(8)
+}
+
 /// The children of the boot archive's directory at `path`, each a qid, a
 /// name and a length: the files in it, and the directories in it, each
 /// given once, by the first entry below it.  The list ends at an entry the

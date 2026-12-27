@@ -1,8 +1,8 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
 //! the brk, sleep, nsec, preemption, tick, stat, boot archive, pipe,
-//! environment and name-space checks — each leaving the data segment where it found it —
-//! then forks four children — one exits `one`, one `two`, one
+//! environment, descriptor device, posted file and name-space checks — each
+//! leaving the data segment where it found it — then forks four children — one exits `one`, one `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
 //! static, checks it sees the value the fork copied, changes its own copy
 //! of it, and exits `ok`, so the third exits `three` only if its
@@ -135,6 +135,8 @@ extern "C" fn main() {
     check_boot();
     check_pipes();
     check_env();
+    check_fd();
+    check_srv();
     check_namespace();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
@@ -1461,7 +1463,7 @@ fn check_env() {
     check_putenv_and_getenv();
     check_env_groups();
     check_env_survives_exec();
-    check_env_lists(&["first", "second"]);
+    check_lists("/env", &["first", "second"]);
     check_create_through_a_bind();
     check_remove_on_close();
     for name in ["/env/first", "/env/second"] {
@@ -1472,7 +1474,7 @@ fn check_env() {
     if libr9::remove("/env/first") || !last_error_is("file does not exist") {
         libr9::exits("init: a removed variable was removed again");
     }
-    check_env_lists(&[]);
+    check_lists("/env", &[]);
     libr9::println!("env: ok");
 }
 
@@ -1576,20 +1578,20 @@ fn check_env_survives_exec() {
     }
 }
 
-/// A read of `/env` lists the variables `names` and no others.
-fn check_env_lists(names: &[&str]) {
-    let Some(env) = libr9::open("/env", libr9::OREAD) else {
-        libr9::exits("init: the open of /env failed")
+/// A read of the directory `path` lists `names`, in order, and no others.
+fn check_lists(path: &str, names: &[&str]) {
+    let Some(dir) = libr9::open(path, libr9::OREAD) else {
+        libr9::exits("init: the open of a directory to list failed")
     };
     let mut want = names.iter();
     let mut buf = [0u8; STAT_BUF_LEN];
-    let read = libr9::read_dir(env, &mut buf, |st| {
+    let read = libr9::read_dir(dir, &mut buf, |st| {
         if want.next() != Some(&st.name) {
-            libr9::exits("init: /env listed what is not there");
+            libr9::exits("init: a directory listed what is not there");
         }
     });
-    if read != Some(names.len()) || !libr9::close(env) {
-        libr9::exits("init: /env did not list what is there");
+    if read != Some(names.len()) || !libr9::close(dir) {
+        libr9::exits("init: a directory did not list what is there");
     }
 }
 
@@ -1646,6 +1648,183 @@ fn check_create_through_a_bind() {
         libr9::exits("init: the remove in /bin did not remove the variable");
     }
     run("/boot/bin/unmount", &["/bin"], "");
+}
+
+/// The most bytes of a line of an `nctl` file: the descriptor, the access and
+/// the device's letter, each with a space after it, and a path and a newline.
+const CTL_BUF_LEN: usize = "63 rw c ".len() + PATH_BUF_LEN + "\n".len();
+
+/// What `/fd` lists while the check of it has a file and a pipe open: init's
+/// three descriptors, those three, and the one `/fd` is read through.
+const FD_FILES: [&str; 14] =
+    ["0", "0ctl", "1", "1ctl", "2", "2ctl", "3", "3ctl", "4", "4ctl", "5", "5ctl", "6", "6ctl"];
+
+/// The checks of `/fd`: `/fd/1` opens for writing and shares what descriptor 1
+/// holds, a descriptor's `ctl` file describes it, a read lists the open
+/// descriptors, and a closed one is not there.
+fn check_fd() {
+    let Some(out) = libr9::open("/fd/1", libr9::OWRITE) else {
+        libr9::exits("init: the open of /fd/1 failed")
+    };
+    if !libr9::write_all(out, b"fd: ok\n") || !libr9::close(out) {
+        libr9::exits("init: the write through /fd/1 failed");
+    }
+    let (Some(null), Some((r, w))) = (libr9::open("/dev/null", libr9::OWRITE), libr9::pipe())
+    else {
+        libr9::exits("init: the opens for the check of /fd failed")
+    };
+    check_fd_ctl(null, "w c /dev/null");
+    check_fd_ctl(r, "rw | #|/data");
+    check_lists("/fd", &FD_FILES);
+    let mut path = [0u8; PATH_BUF_LEN];
+    if libr9::open(fd_path(null, "", &mut path), libr9::OREAD).is_some()
+        || !last_error_is("file not open for that")
+    {
+        libr9::exits("init: /fd opened a file for more than it was open for");
+    }
+    for fd in [null, r, w] {
+        if !libr9::close(fd) {
+            libr9::exits("init: a close of the check of /fd failed");
+        }
+    }
+    if libr9::open(fd_path(null, "ctl", &mut path), libr9::OREAD).is_some()
+        || !last_error_is("file does not exist")
+    {
+        libr9::exits("init: /fd held a descriptor that was closed");
+    }
+}
+
+/// The path in `/fd` of the descriptor `fd`, which is below 100, with `end`
+/// after it.
+fn fd_path<'a>(fd: u64, end: &str, buf: &'a mut [u8; PATH_BUF_LEN]) -> &'a str {
+    let digits = [b'0' + (fd / 10) as u8, b'0' + (fd % 10) as u8];
+    let digits = &digits[usize::from(fd < 10)..];
+    let mut len = 0;
+    for part in [b"/fd/", digits, end.as_bytes()] {
+        buf[len..len + part.len()].copy_from_slice(part);
+        len += part.len();
+    }
+    core::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+/// The `ctl` file of the descriptor `fd` reads as the number and `want`.
+fn check_fd_ctl(fd: u64, want: &str) {
+    let mut path = [0u8; PATH_BUF_LEN];
+    let Some(ctl) = libr9::open(fd_path(fd, "ctl", &mut path), libr9::OREAD) else {
+        libr9::exits("init: the open of a ctl file failed")
+    };
+    let mut buf = [0u8; CTL_BUF_LEN];
+    let n = libr9::read(ctl, &mut buf).unwrap_or(0);
+    let line = core::str::from_utf8(&buf[..n]).ok().and_then(|line| line.strip_suffix('\n'));
+    let fields = line.and_then(|line| line.split_once(' '));
+    if !fields.is_some_and(|(number, rest)| number.parse() == Ok(fd) && rest == want) {
+        libr9::exits("init: a ctl file did not describe its descriptor");
+    }
+    if libr9::read(ctl, &mut buf) != Some(0) || !libr9::close(ctl) {
+        libr9::exits("init: a ctl file did not end after its line");
+    }
+}
+
+/// The checks of `/srv`: a child posts one end of a pipe and ends, and the
+/// file holds that end, which nobody else has open, until it is removed.
+/// Whoever has opened it by then keeps it, and the pipe ends with the last.
+/// A read lists the file while it is there.
+fn check_srv() {
+    check_echo_posts();
+    let Some((held, writer)) = libr9::pipe() else {
+        libr9::exits("init: the pipe of the check of /srv failed")
+    };
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => post_and_exit(held),
+        Some(libr9::Forked::Parent(_)) => {}
+        None => libr9::exits("init: the fork for the check of /srv failed"),
+    }
+    let mut buf = [0u8; AWAIT_BUF_LEN];
+    if !libr9::close(held)
+        || !libr9::await_child(&mut buf).is_some_and(|msg| exited_with(msg, "ok"))
+    {
+        libr9::exits("init: the child did not post its pipe");
+    }
+    check_lists("/srv", &["pipe"]);
+    let Some(opened) = libr9::open("/srv/pipe", libr9::OREAD) else {
+        libr9::exits("init: the open of the posted pipe failed")
+    };
+    if libr9::create("/srv/pipe", libr9::OWRITE, 0o666).is_some()
+        || !last_error_is("file already exists")
+    {
+        libr9::exits("init: a posted file was made again");
+    }
+    if !libr9::remove("/srv/pipe")
+        || libr9::open("/srv/pipe", libr9::OREAD).is_some()
+        || !last_error_is("file does not exist")
+    {
+        libr9::exits("init: a removed post was still there");
+    }
+    check_lists("/srv", &[]);
+    if !libr9::write_all(writer, b"srv: ok\n") {
+        libr9::exits("init: the write to the posted pipe failed");
+    }
+    match libr9::read(opened, &mut buf) {
+        Some(n) if &buf[..n] == b"srv: ok\n" && libr9::write_all(1, &buf[..n]) => {}
+        _ => libr9::exits("init: the posted pipe gave the wrong bytes"),
+    }
+    if !libr9::close(opened) || libr9::read(writer, &mut buf) != Some(0) || !libr9::close(writer) {
+        libr9::exits("init: the posted pipe outlived its last descriptor");
+    }
+}
+
+/// `echo` writes its line in one write: two numbers are refused whole, though
+/// the first alone would post, and one number posts.
+fn check_echo_posts() {
+    let (Some(null), Some(post)) = (
+        libr9::open("/dev/null", libr9::OWRITE),
+        libr9::create("/srv/echoed", libr9::OWRITE, 0o666),
+    ) else {
+        libr9::exits("init: the opens for the post by echo failed")
+    };
+    let mut path = [0u8; PATH_BUF_LEN];
+    let number = fd_path(null, "", &mut path).trim_start_matches("/fd/");
+    for (args, want) in [(&[number, number][..], "bad argument"), (&[number], "")] {
+        match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                if libr9::dup(post, 1).is_none() || !libr9::close(2) {
+                    libr9::exits("the child did not get ready to post");
+                }
+                libr9::exec("/boot/bin/echo", args);
+                libr9::exits("the exec of echo failed")
+            }
+            Some(libr9::Forked::Parent(_)) => {}
+            None => libr9::exits("init: the fork for the post by echo failed"),
+        }
+        let mut buf = [0u8; AWAIT_BUF_LEN];
+        if !libr9::await_child(&mut buf).is_some_and(|msg| exited_with(msg, want)) {
+            libr9::exits("init: echo did not write its line in one write");
+        }
+    }
+    let Some(opened) = libr9::open("/srv/echoed", libr9::OWRITE) else {
+        libr9::exits("init: echo did not post the descriptor")
+    };
+    if !libr9::remove("/srv/echoed") {
+        libr9::exits("init: the remove of what echo posted failed");
+    }
+    for fd in [null, post, opened] {
+        if !libr9::close(fd) {
+            libr9::exits("init: a close after the post by echo failed");
+        }
+    }
+}
+
+/// The child of [`check_srv`]: post the descriptor `fd` as `/srv/pipe`, find
+/// that a second post is refused, and end.
+fn post_and_exit(fd: u64) -> ! {
+    let Some(post) = libr9::create("/srv/pipe", libr9::OWRITE, 0o666) else {
+        libr9::exits("the create in /srv failed")
+    };
+    libr9::print(post, format_args!("{fd}"));
+    if libr9::write(post, b"0").is_some() || !last_error_is("already posted") {
+        libr9::exits("a second post was taken");
+    }
+    libr9::exits("ok")
 }
 
 /// The name-space checks: `#` names, binds, unions and their order, and the

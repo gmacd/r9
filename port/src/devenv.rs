@@ -1,5 +1,5 @@
 //! The environment device `#e`: Plan 9's `env(3)`, a flat directory with a
-//! file for each variable of an [`EnvGroup`].  A name is at most [`NAME_MAX`]
+//! file for each variable of an [`EnvGroup`].  A name is at most [`dev::NAME_MAX`]
 //! bytes of text, a value at most [`ENV_VALUE_MAX`] bytes of anything.  Every
 //! step that needs memory and gets none fails and changes nothing.
 //!
@@ -23,21 +23,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::chan::{Chan, Private, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Name};
 use crate::qlock::QLock;
 use crate::syscall::{ENV_VALUE_MAX, OEXEC, ORCLOSE, ORDWR, OTRUNC};
 
 /// The most variables a group holds.
 pub const NENV: usize = 64;
 
-/// The most bytes a variable's name holds.
-pub const NAME_MAX: usize = 27;
-
 /// The error string for making a variable in a group that holds [`NENV`].
 pub const ERR_FULL: &str = "environment full";
-
-/// The error string for a name longer than [`NAME_MAX`].
-pub const ERR_LONGNAME: &str = "name too long";
 
 /// The error string for a write past [`ENV_VALUE_MAX`].
 pub const ERR_LONGVALUE: &str = "value too long";
@@ -67,8 +61,7 @@ pub struct EnvGroup {
 struct Var {
     path: u64,
     version: u32,
-    name: [u8; NAME_MAX],
-    name_len: u8,
+    name: Name,
     value: Vec<u8>,
 }
 
@@ -76,11 +69,6 @@ impl Var {
     /// The variable's qid as it is now: the version counts its changes.
     fn qid(&self) -> Qid {
         Qid { path: self.path, version: self.version, ty: 0 }
-    }
-
-    /// The variable's name, which was text when the variable was made.
-    fn name(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
     }
 
     /// A copy with a value of its own, or an error when there is no memory.
@@ -166,27 +154,16 @@ impl EnvGroup {
 
     /// Make the empty variable `name` with the qid path `path`.
     fn make(&self, path: u64, name: &[u8]) -> crate::Result<()> {
-        if name.is_empty() || core::str::from_utf8(name).is_err() {
-            return Err(dev::ERR_BADPATH);
-        }
-        let mut bytes = [0u8; NAME_MAX];
-        bytes.get_mut(..name.len()).ok_or(ERR_LONGNAME)?.copy_from_slice(name);
+        let name = Name::new(name)?;
         self.vars.with(|vars| {
-            if vars.iter().any(|var| var.name().as_bytes() == name) {
+            if vars.iter().any(|var| var.name.as_str() == name.as_str()) {
                 return Err(ERR_EXISTS);
             }
             if vars.len() == NENV {
                 return Err(ERR_FULL);
             }
             vars.try_reserve(1).map_err(|_| ERR_NOMEM)?;
-            let var = Var {
-                path,
-                version: 0,
-                name: bytes,
-                name_len: name.len() as u8,
-                value: Vec::new(),
-            };
-            vars.push(var);
+            vars.push(Var { path, version: 0, name, value: Vec::new() });
             Ok(())
         })
     }
@@ -212,7 +189,7 @@ impl Dev for Env {
 
     fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
         EnvGroup::of(dir).vars.with(|vars| {
-            let found = vars.iter().find(|var| var.name().as_bytes() == elem);
+            let found = vars.iter().find(|var| var.name.as_str().as_bytes() == elem);
             found.map(Var::qid).ok_or(ERR_NOENT)
         })
     }
@@ -223,7 +200,7 @@ impl Dev for Env {
             return dev::record_of(dev::ENV, root_qid(), name.map_err(|_| ERR_NOENT)?).encode(buf);
         }
         EnvGroup::of(chan).with_var(chan, |var| {
-            dev::record_with_len(dev::ENV, var.qid(), var.name(), var.value.len() as u64)
+            dev::record_with_len(dev::ENV, var.qid(), var.name.as_str(), var.value.len() as u64)
                 .encode(buf)
         })
     }
@@ -273,7 +250,7 @@ impl Dev for Env {
         if chan.qid().is_dir() {
             return group.vars.with(|vars| {
                 let children =
-                    vars.iter().map(|var| (var.qid(), var.name(), var.value.len() as u64));
+                    vars.iter().map(|var| (var.qid(), var.name.as_str(), var.value.len() as u64));
                 dev::read_records_with_len(dev::ENV, offset, buf, children)
             });
         }
@@ -314,6 +291,7 @@ mod tests {
 
     use super::*;
     use crate::arch::preempt_after;
+    use crate::dev::{ERR_LONGNAME, NAME_MAX};
     use crate::proc::{Pid, State, lock_for_test, reset_for_test, up, uproc, with_table};
     use crate::syscall::{OREAD, OWRITE};
     use crate::testalloc::with_allocations;

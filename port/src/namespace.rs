@@ -242,16 +242,21 @@ impl Default for Nspace {
 }
 
 /// The boot name space every user process starts with: `/` is the root
-/// device, `#c` is bound onto `/dev`, and `#e` onto `/env`, where files can be
-/// created.  Fails when there is no memory.
+/// device, `#c` is bound onto `/dev`, `#d` onto `/fd`, and `#e` onto `/env` and
+/// `#s` onto `/srv`, where files can be created.  Fails when there is no
+/// memory.
 pub fn boot() -> crate::Result<Arc<Nspace>> {
+    use crate::{cons, devdup, devenv, devroot, devsrv};
+
     let ns = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
-    let cons = Chan::new(dev::CONSOLE, crate::cons::root_qid(), b"#c")?;
-    let place = Chan::new(dev::ROOT, crate::devroot::dev_qid(), b"/dev")?;
-    ns.bind(&cons, &place, MREPL)?;
-    let env = Chan::new(dev::ENV, crate::devenv::root_qid(), b"#e")?;
-    let place = Chan::new(dev::ROOT, crate::devroot::env_qid(), b"/env")?;
-    ns.bind(&env, &place, MREPL | MCREATE)?;
+    for (dev, root, name, place, path, flags) in [
+        (dev::CONSOLE, cons::root_qid(), b"#c", devroot::dev_qid(), &b"/dev"[..], MREPL),
+        (dev::ENV, devenv::root_qid(), b"#e", devroot::env_qid(), b"/env", MREPL | MCREATE),
+        (dev::DUP, devdup::root_qid(), b"#d", devroot::fd_qid(), b"/fd", MREPL),
+        (dev::SRV, devsrv::root_qid(), b"#s", devroot::srv_qid(), b"/srv", MREPL | MCREATE),
+    ] {
+        ns.bind(&Chan::new(dev, root, name)?, &Chan::new(dev::ROOT, place, path)?, flags)?;
+    }
     Ok(ns)
 }
 
@@ -625,6 +630,7 @@ mod tests {
     /// nothing was walked, and not the member the table holds.
     #[test]
     fn the_last_chan_crosses_only_when_asked() {
+        let _guard = with_process();
         let ns = Nspace::new();
         let place = Chan::new(dev::ROOT, Qid { path: 3, version: 0, ty: QTDIR }, b"/bin")
             .expect("there is memory");
@@ -998,7 +1004,7 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 5);
+        assert_eq!(at_every_failure(boot, || true), 9);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");

@@ -14,6 +14,8 @@ dup: ok
 hello from exec
 pipeline check
 env: ok
+fd: ok
+srv: ok
 hello from bind
 unmount: bad path
 usage: bind [-abc] new old

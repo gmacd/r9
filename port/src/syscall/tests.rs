@@ -594,3 +594,18 @@ fn an_exec_closes_by_the_descriptor() {
     assert!((0..4).map(|fd| fdg.get(fd).is_ok()).eq([false, true, true, false]));
     assert!(contents(&mut page, b"/env/v").is_none());
 }
+
+/// An open of a file of `/fd` with [`OCEXEC`] marks the new descriptor and not
+/// the one it was opened from, though they share the Chan.
+#[test]
+fn an_open_of_a_descriptor_marks_only_the_new_one() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = [0u8; 64];
+    let fdg = current_process_with(0, &mut page);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD, 0]), 0);
+    assert_eq!(path_call(&mut page, OPEN, b"/fd/0", [OREAD | OCEXEC, 0]), 1);
+    let (old, new) = (fdg.get(0).expect("it is open"), fdg.get(1).expect("it is open"));
+    assert!(alloc::sync::Arc::ptr_eq(&old, &new));
+    fdg.close_on_exec();
+    assert_eq!((fdg.get(0).is_ok(), fdg.get(1).is_ok()), (true, false));
+}

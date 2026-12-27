@@ -599,5 +599,16 @@ pub(crate) fn reset_for_test() {
     mach().slice_ticks.store(0, Ordering::Relaxed);
 }
 
+/// Make a user process with an empty descriptor group and make it this CPU's
+/// running one, returning the group.
+#[cfg(test)]
+pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
+    let group = FdGroup::shared().expect("there is memory");
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let pid = uproc(name, aspace, Segments::new(), 0, 0, Some(Arc::clone(&group)));
+    mach().current.store(pid, Ordering::Relaxed);
+    group
+}
+
 #[cfg(test)]
 mod tests;

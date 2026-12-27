@@ -35,12 +35,12 @@
 
 use alloc::{boxed::Box, sync::Arc};
 
-use crate::dev::{ERR_BADUSE, ERR_NOMEM};
+use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_NOMEM};
 use crate::devenv::EnvGroup;
 use crate::mcslock::IrqLock;
 use crate::namespace::NUNION;
 use crate::qlock::QLock;
-use crate::syscall::{ORDWR, OREAD, OWRITE};
+use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The identity of a file a device gives, [`Qid`], and the bit of its
 /// type that marks a directory, [`QTDIR`]: the one definition lives in
@@ -91,8 +91,6 @@ pub enum Private {
     /// Nothing.
     #[default]
     None,
-    /// A number of the device's own.
-    Word(u64),
     /// The environment group an open file of the environment device is in.
     Env(Arc<EnvGroup>),
 }
@@ -288,6 +286,26 @@ impl Chan {
             Some(mode) if matches!(mode & OPEN_MASK, OWRITE | ORDWR) => Ok(()),
             _ => Err(ERR_BADUSE),
         }
+    }
+
+    /// Whether an open with `mode` may be given this Chan, which is open
+    /// already and keeps the mode it has, as an error when it may not.  That
+    /// mode must allow the reads and writes asked for, and a write for
+    /// [`OTRUNC`].  Any other flag is refused, and so is
+    /// [`OEXEC`](crate::syscall::OEXEC): an exec needs a file it can read
+    /// without waiting, which a shared Chan need not be.
+    pub fn check_access(&self, mode: u64) -> crate::Result<()> {
+        let access = mode & !OTRUNC;
+        if access > ORDWR {
+            return Err(ERR_BADARG);
+        }
+        if access != OWRITE {
+            self.check_readable()?;
+        }
+        if mode != OREAD {
+            self.check_writable()?;
+        }
+        Ok(())
     }
 
     /// Read into `buf` at the Chan's own offset and advance it by the number
@@ -603,6 +621,31 @@ pub(crate) mod tests {
         assert_eq!(closes(), before);
         drop(opened);
         assert_eq!(closes(), before + 1);
+    }
+
+    /// An open is given a shared Chan only for what the Chan's own mode allows,
+    /// whatever flags are kept in that mode.  A truncation counts as a write.
+    #[test]
+    fn a_shared_chan_gives_no_more_than_its_mode() {
+        use super::{ERR_BADARG, OTRUNC};
+        use crate::syscall::{OEXEC, ORCLOSE};
+
+        let _lock = crate::proc::lock_for_test();
+        let asked = [OREAD, OWRITE, ORDWR, OREAD | OTRUNC, OWRITE | OTRUNC, ORDWR | OTRUNC];
+        for (mode, allowed) in [
+            (OREAD, [true, false, false, false, false, false]),
+            (OEXEC, [true, false, false, false, false, false]),
+            (OWRITE | ORCLOSE, [false, true, false, false, true, false]),
+            (ORDWR | OTRUNC, [true; 6]),
+        ] {
+            let chan = Chan::new_open(dev::COUNTING, qid(1), b"file", mode).expect("it is made");
+            assert_eq!(asked.map(|asked| chan.check_access(asked).is_ok()), allowed);
+            for refused in [OEXEC, OREAD | ORCLOSE, 128] {
+                assert_eq!(chan.check_access(refused), Err(ERR_BADARG));
+            }
+        }
+        let walked = Chan::new(dev::COUNTING, qid(1), b"file").expect("it is made");
+        assert!(asked.iter().all(|&asked| walked.check_access(asked) == Err(ERR_BADUSE)));
     }
 
     /// The name of a child is below the directory's, and cut at the limit.

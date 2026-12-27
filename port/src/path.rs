@@ -5,10 +5,11 @@
 //! always an absolute path with one `/` between elements, no `.` and no
 //! `..`.  The root is `/`, or, for a name that starts with `#`, the device
 //! the name attaches to: everything up to the first `/`, as `#c` in
-//! `#c/cons`.  A result too long for the buffer is refused, and nothing is
-//! written then.
+//! `#c/cons`.  A result too long for the buffer is refused, and so is a path
+//! with a control character, which would garble a line that holds the name;
+//! nothing is written then.
 
-use crate::dev::ERR_BADPATH;
+use crate::dev::{ERR_BADCHAR, ERR_BADPATH};
 
 /// The most elements the count pass tracks: the path holds at most
 /// [`PATH_MAX`](crate::dev::PATH_MAX) bytes and the current directory at
@@ -21,7 +22,9 @@ const MAX_ELEMS: usize = crate::dev::PATH_MAX.div_ceil(2) + crate::chan::NAME_LE
 
 /// Clean `path` against the current directory's name `cwd`, writing the
 /// result into `out` and returning it, or an error when the result is
-/// too long for `out`: nothing is written then.  A path that starts with
+/// too long for `out` or `path` has a byte below 0x20 or 0x7f anywhere, even
+/// in an element a `..` removes: nothing is written then.  `cwd` is a name
+/// that was cleaned before.  A path that starts with
 /// `/` or `#` is cleaned on its own; any other is joined to `cwd`, whose
 /// name starts with one of them.  Empty elements and `.` are removed, `..`
 /// removes the element before it, and a `..` with no element before it is
@@ -29,6 +32,9 @@ const MAX_ELEMS: usize = crate::dev::PATH_MAX.div_ceil(2) + crate::chan::NAME_LE
 pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'a [u8]> {
     if out.is_empty() {
         return Err(ERR_BADPATH);
+    }
+    if path.iter().any(u8::is_ascii_control) {
+        return Err(ERR_BADCHAR);
     }
     let rooted = matches!(path.first(), Some(b'/' | b'#'));
     let (from, rest): (&[u8], &[u8]) = if rooted { (path, b"") } else { (cwd, path) };
@@ -171,6 +177,23 @@ mod tests {
         assert_eq!(cleans(b"/dev/cons/", b"/", 32), b"/dev/cons");
         assert_eq!(cleans(b"/", b"/", 32), b"/");
         assert_eq!(cleans(b"", b"/dev", 32), b"/dev");
+    }
+
+    /// A control character anywhere in the path is refused, and every other
+    /// byte is taken.
+    #[test]
+    fn a_control_character_is_refused() {
+        for byte in 0..=u8::MAX {
+            let refused = byte < 0x20 || byte == 0x7f;
+            for path in [&[b'/', b'a', byte, b'b'][..], &[b'a', byte], &[b'#', b'c', byte]] {
+                let mut out = [0u8; 32];
+                let cleaned = clean(path, b"/dev", &mut out).map(|_| ());
+                assert_eq!(cleaned, if refused { Err(ERR_BADCHAR) } else { Ok(()) }, "{byte}");
+            }
+        }
+        let mut out = [b'-'; 32];
+        assert_eq!(clean(b"/dev/x\n/../cons", b"/", &mut out), Err(ERR_BADCHAR));
+        assert_eq!(out, [b'-'; 32]);
     }
 
     /// A result too long for the buffer is refused, and one byte more
