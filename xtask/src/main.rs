@@ -975,6 +975,7 @@ impl TestStep {
         let mut all_cmd_args = Vec::new();
 
         all_cmd_args.push(vec!["test".to_string(), "--package".to_string(), "port".to_string()]);
+        all_cmd_args.push(vec!["test".to_string(), "--package".to_string(), "ninep".to_string()]);
         if !self.miri {
             all_cmd_args.push(vec![
                 "test".to_string(),

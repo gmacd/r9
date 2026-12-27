@@ -96,6 +96,33 @@ impl FdGroup {
         let chan = self.fds.with(|fds| fds[fd].take());
         if chan.is_some() { Ok(()) } else { Err(ERR_BADFD) }
     }
+
+    /// Put the Chan the descriptor `oldfd` names into the descriptor
+    /// `newfd`, returning the slot: a `newfd` of -1 — `u64::MAX` — takes
+    /// the lowest free slot, and a `newfd` naming an open descriptor
+    /// replaces it, the Chan that was there leaving the slot under the
+    /// lock and dropping after releasing it, as [`FdGroup::close`] does,
+    /// so a device's close, which may sleep, runs with no lock held.  The
+    /// group takes its own reference to the Chan, and the errors are the
+    /// bad file descriptor of `oldfd` or `newfd` and, for -1, a full
+    /// group.
+    pub fn dup(&self, oldfd: u64, newfd: u64) -> crate::Result<usize> {
+        let chan = self.get(oldfd)?;
+        let (slot, replaced) = self.fds.with(|fds| {
+            let slot = if newfd == u64::MAX {
+                fds.iter().position(|slot| slot.is_none()).ok_or(ERR_BADFD)?
+            } else {
+                let slot = newfd as usize;
+                if slot >= NFD {
+                    return Err(ERR_BADFD);
+                }
+                slot
+            };
+            Ok((slot, fds[slot].replace(Arc::clone(&chan))))
+        })?;
+        drop(replaced);
+        Ok(slot)
+    }
 }
 
 /// The group's own drop takes every Chan out of the table under the lock
@@ -184,6 +211,36 @@ mod tests {
 
         assert_eq!(group.alloc(&chan(4)), Ok(3));
         assert!(copy.get(1).is_err());
+    }
+
+    /// A dup with -1 takes the lowest free slot and holds the same Chan,
+    /// a dup onto a free slot takes it, and a dup onto an open
+    /// descriptor replaces it: the Chan that was there is then the
+    /// group's only reference — counted here, with the process-table
+    /// lock keeping the other close-counting tests apart — so its
+    /// device's close runs.  A bad descriptor names no slot.
+    #[test]
+    fn dup_takes_a_slot_and_replaces_what_was_there() {
+        let _lock = crate::proc::lock_for_test();
+        let group = FdGroup::new();
+        let cons = chan(1);
+        assert_eq!(group.alloc(&cons), Ok(0));
+        assert_eq!(group.alloc(&chan(2)), Ok(1));
+
+        assert_eq!(group.dup(0, u64::MAX), Ok(2));
+        assert!(Arc::ptr_eq(&group.get(2).expect("the new slot"), &cons));
+        assert!(Arc::ptr_eq(&group.get(0).expect("the old slot"), &cons));
+
+        let before = crate::chan::tests::closes();
+        let counted = counting_chan(7);
+        assert_eq!(group.alloc(&counted), Ok(3));
+        drop(counted);
+        assert_eq!(group.dup(0, 3), Ok(3));
+        assert!(Arc::ptr_eq(&group.get(3).expect("the duped slot"), &cons));
+        assert_eq!(crate::chan::tests::closes(), before + 1);
+
+        assert!(group.dup(9, u64::MAX).is_err());
+        assert!(group.dup(0, NFD as u64).is_err());
     }
 
     /// The group's own drop closes the files it holds: the last group

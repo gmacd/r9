@@ -10,10 +10,11 @@ use core::fmt::Write as _;
 
 mod syscall;
 
+pub use ninep::{DMDIR, Stat};
 pub use syscall::{
     Forked, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCFDG, RFFDG, RFNOWAIT, RFPROC,
-    SEEK_CUR, SEEK_END, SEEK_SET, await_child, brk, close, errstr, exits, nsec, open, pread,
-    pwrite, read, rfork, sbrk, seek, sleep, write,
+    SEEK_CUR, SEEK_END, SEEK_SET, await_child, brk, chdir, close, dup, errstr, exits, fd2path,
+    fstat, nsec, open, pread, pwrite, read, read_dir, rfork, sbrk, seek, sleep, stat, write,
 };
 
 unsafe extern "C" {

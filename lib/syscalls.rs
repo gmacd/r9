@@ -27,7 +27,8 @@ pub const SLEEP: u64 = 4;
 pub const NSEC: u64 = 5;
 
 /// The number of the `open` call: it walks the path its first two
-/// arguments name — a pointer and a byte length — from the root, opens
+/// arguments name — a pointer and a byte length — cleaning it against
+/// the caller's current directory and then walking from the root, opens
 /// the file it reaches with the mode in its third argument, and returns
 /// the file descriptor of the new Chan, or -1.
 pub const OPEN: u64 = 6;
@@ -67,6 +68,39 @@ pub const SEEK: u64 = 10;
 /// string into the buffer at its first argument, at most the number of
 /// bytes in its second argument, and returns the number copied.
 pub const ERRSTR: u64 = 11;
+
+/// The number of the `stath` call: it writes the stat record of the
+/// file the path its first two arguments name — a pointer and a byte
+/// length, cleaned against the caller's current directory — into the
+/// buffer at its third argument, at most the number of bytes in its
+/// fourth argument, and returns the number of bytes written, or -1.
+/// The record is the 9P2000 one [`ninep::Stat`] encodes and decodes.
+pub const STATH: u64 = 12;
+
+/// The number of the `fstat` call: it writes the stat record of the
+/// file the descriptor in its first argument names into the buffer at
+/// its second argument, at most the number of bytes in its third
+/// argument, and returns the number of bytes written, or -1.
+pub const FSTAT: u64 = 13;
+
+/// The number of the `chdir` call: it makes the directory the path its
+/// first two arguments name — a pointer and a byte length, cleaned
+/// against the caller's current directory — the caller's current
+/// directory, and returns 0, or -1 when the path names no directory
+/// that is open or walkable.
+pub const CHDIR: u64 = 14;
+
+/// The number of the `fd2path` call: it writes the path of the file the
+/// descriptor in its first argument names into the buffer at its second
+/// argument, at most the number of bytes in its third argument, and
+/// returns the number of bytes written, or -1.
+pub const FD2PATH: u64 = 15;
+
+/// The number of the `dup` call: it puts the Chan the descriptor in its
+/// first argument names into the descriptor in its second argument — -1
+/// meaning the lowest free one — and returns the descriptor it took, or
+/// -1.  A descriptor that was open in the slot is closed.
+pub const DUP: u64 = 16;
 
 /// The `rfork` flag that makes a child process.  A call without it, or
 /// with any flag that is not one of the flags below, returns -1.

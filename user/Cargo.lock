@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "libr9"
 version = "0.1.0"
+dependencies = [
+ "ninep",
+]
+
+[[package]]
+name = "ninep"
+version = "0.1.0"

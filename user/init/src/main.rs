@@ -1,7 +1,8 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep and nsec checks — each leaving the data segment where it
-//! found it — then forks four children — one exits `one`, one `two`, one
+//! the brk, sleep, nsec and stat checks — each leaving the data segment
+//! where it found it — then forks four children — one exits `one`, one
+//! `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
 //! static, checks it sees the value the fork copied, changes its own copy
 //! of it, and exits `ok`, so the third exits `three` only if its
@@ -52,17 +53,33 @@ const ERR_BUF_LEN: usize = 64;
 /// 64 slots.
 const BAD_FD: u64 = 63;
 
+/// The most bytes a stat record holds: the header's 41 bytes plus four
+/// names of 256 bytes each with their terminators, the bound the kernel's
+/// record cap holds.
+const STAT_BUF_LEN: usize = 41 + 4 * (256 + 1);
+
+/// The most bytes a path takes: the kernel's limit.
+const PATH_BUF_LEN: usize = 256;
+
+/// The files the console's `/dev` directory holds, in the order the
+/// directory's read lists them.
+const DEV_FILES: [&str; 3] = ["cons", "null", "zero"];
+
+/// The directories the root holds, in the order the root's read lists
+/// them.
+const ROOT_DIRS: [&str; 9] = ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt"];
+
 /// The prefix the echo writes before each line it reads from descriptor
 /// 0.
 const ECHO_PREFIX: &[u8] = b"echo: ";
 
 /// The program's main: the runtime's `_start` calls it.  It prints
-/// `init: hello`, runs the file-descriptor, brk, sleep and nsec checks,
-/// then the fork test.  Each child of the fork test goes on from the call
-/// that made it, so the call site is the child's role: the first fork's
-/// child exits `one`, the second's `two`, the third's runs the third
-/// child, the fourth's the fourth; the maker goes on to the next fork and,
-/// having made all four, collects them.
+/// `init: hello`, runs the file-descriptor, brk, sleep, nsec and stat
+/// checks, then the fork test.  Each child of the fork test goes on from
+/// the call that made it, so the call site is the child's role: the first
+/// fork's child exits `one`, the second's `two`, the third's runs the
+/// third child, the fourth's the fourth; the maker goes on to the next
+/// fork and, having made all four, collects them.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     libr9::println!("init: hello");
@@ -70,6 +87,7 @@ extern "C" fn main() {
     check_brk();
     check_sleep_and_nsec();
     check_preemption();
+    check_stat();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -429,6 +447,187 @@ fn check_preemption() {
             }
         }
         None => libr9::exits("init: preemption fork failed"),
+    }
+}
+
+/// The stat checks: the stat of a file names it and says whether it is a
+/// directory, the directory reads list a directory's children in the
+/// device's order, `chdir` and the relative opens and `fd2path` walk the
+/// tree, a `chdir` to a file fails, and `dup` gives a descriptor that
+/// prints and one that replaces what was open.
+fn check_stat() {
+    check_stat_names_cons();
+    check_stat_dev_is_dir();
+    check_dev_lists_its_files();
+    check_root_lists_its_directories();
+    check_chdir_opens_and_fd2path();
+    check_chdir_to_a_file_fails();
+    check_dup_prints();
+    check_dup_replaces();
+}
+
+/// The stat of `/dev/cons` names `cons` and is not a directory: the
+/// record carries the name the walk gave it and no directory bit in the
+/// mode or the qid.
+fn check_stat_names_cons() {
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let n = match libr9::stat("/dev/cons", &mut buf) {
+        Some(n) => n,
+        None => libr9::exits("init: stat of /dev/cons failed"),
+    };
+    match libr9::Stat::decode(&buf[..n]) {
+        Ok(st) if st.name == "cons" && st.mode & libr9::DMDIR == 0 && !st.qid.is_dir() => {}
+        _ => libr9::exits("init: the stat of /dev/cons was wrong"),
+    }
+}
+
+/// The stat of `/dev` is a directory: the record carries the name the
+/// root gives it and the directory bit in the mode and the qid.
+fn check_stat_dev_is_dir() {
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let n = match libr9::stat("/dev", &mut buf) {
+        Some(n) => n,
+        None => libr9::exits("init: stat of /dev failed"),
+    };
+    match libr9::Stat::decode(&buf[..n]) {
+        Ok(st) if st.name == "dev" && st.mode & libr9::DMDIR != 0 && st.qid.is_dir() => {}
+        _ => libr9::exits("init: the stat of /dev was not a directory"),
+    }
+}
+
+/// Reading `/dev` lists exactly `cons`, `null` and `zero`, in the
+/// device's order: the directory read yields the records of the
+/// directory's children until the end.
+fn check_dev_lists_its_files() {
+    let dev = match libr9::open("/dev", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: open of /dev for reading failed"),
+    };
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let mut got = 0;
+    let mut wrong = false;
+    if libr9::read_dir(dev, &mut buf, |st| {
+        if got >= DEV_FILES.len() || st.name != DEV_FILES[got] {
+            wrong = true;
+        }
+        got += 1;
+    })
+    .is_none()
+    {
+        libr9::exits("init: reading /dev failed");
+    }
+    if got != DEV_FILES.len() || wrong {
+        libr9::exits("init: /dev did not list exactly cons, null and zero");
+    }
+    if !libr9::close(dev) {
+        libr9::exits("init: close of /dev failed");
+    }
+}
+
+/// Reading `/` lists the root's nine directories, in the root's order.
+fn check_root_lists_its_directories() {
+    let root = match libr9::open("/", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: open of / for reading failed"),
+    };
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let mut got = 0;
+    let mut wrong = false;
+    if libr9::read_dir(root, &mut buf, |st| {
+        if got >= ROOT_DIRS.len() || st.name != ROOT_DIRS[got] {
+            wrong = true;
+        }
+        got += 1;
+    })
+    .is_none()
+    {
+        libr9::exits("init: reading / failed");
+    }
+    if got != ROOT_DIRS.len() || wrong {
+        libr9::exits("init: / did not list the root's directories");
+    }
+    if !libr9::close(root) {
+        libr9::exits("init: close of / failed");
+    }
+}
+
+/// After `chdir("/dev")`, the relative open of `null` and the climb back
+/// out through `../dev/zero` work — the paths clean against the current
+/// directory — and `fd2path` gives the zero its whole walked path.
+fn check_chdir_opens_and_fd2path() {
+    if !libr9::chdir("/dev") {
+        libr9::exits("init: chdir to /dev failed");
+    }
+    let null = match libr9::open("null", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of null after the chdir failed"),
+    };
+    if !libr9::close(null) {
+        libr9::exits("init: the close of null after the chdir failed");
+    }
+    let zero = match libr9::open("../dev/zero", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of ../dev/zero after the chdir failed"),
+    };
+    let mut path = [0u8; PATH_BUF_LEN];
+    match libr9::fd2path(zero, &mut path) {
+        Some(n) if &path[..n] == b"/dev/zero" => {}
+        _ => libr9::exits("init: fd2path did not give /dev/zero"),
+    }
+    if !libr9::close(zero) {
+        libr9::exits("init: the close of ../dev/zero failed");
+    }
+}
+
+/// A `chdir` to a file fails: `/dev/cons` is a file, not a directory.
+fn check_chdir_to_a_file_fails() {
+    if libr9::chdir("/dev/cons") {
+        libr9::exits("init: the chdir to a file did not fail");
+    }
+}
+
+/// `dup(1, -1)` takes the lowest free descriptor, and the descriptor it
+/// takes prints: the copy of the console writes what the dup gave it.
+fn check_dup_prints() {
+    let fd = match libr9::dup(1, -1) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the dup of descriptor 1 failed"),
+    };
+    if fd != 3 {
+        libr9::exits("init: the dup did not take the lowest free descriptor");
+    }
+    match libr9::write(fd, b"dup: ok\n") {
+        Some(8) => {}
+        _ => libr9::exits("init: the duplicated descriptor did not print"),
+    }
+    if !libr9::close(fd) {
+        libr9::exits("init: the close of the duplicated descriptor failed");
+    }
+}
+
+/// A `dup` onto an open descriptor closes what was there: the descriptor
+/// that held `/dev/zero` now holds the console, and the zero is gone from
+/// the slot.
+fn check_dup_replaces() {
+    let zero = match libr9::open("/dev/zero", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: the open of /dev/zero failed"),
+    };
+    let mut path = [0u8; PATH_BUF_LEN];
+    match libr9::fd2path(zero, &mut path) {
+        Some(n) if &path[..n] == b"/dev/zero" => {}
+        _ => libr9::exits("init: the descriptor did not name /dev/zero"),
+    }
+    match libr9::dup(1, zero as i64) {
+        Some(fd) if fd == zero => {}
+        _ => libr9::exits("init: the dup onto the open descriptor failed"),
+    }
+    match libr9::fd2path(zero, &mut path) {
+        Some(n) if &path[..n] == b"/dev/cons" => {}
+        _ => libr9::exits("init: the dup onto the open descriptor did not replace it"),
+    }
+    if !libr9::close(zero) {
+        libr9::exits("init: the close after the replacing dup failed");
     }
 }
 

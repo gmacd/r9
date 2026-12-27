@@ -73,6 +73,9 @@ use crate::arch::{
     aspace_fill_text, aspace_free, aspace_kernel, aspace_make, aspace_map, aspace_switch,
     fork_state, fork_state_free, kstack_alloc, kstack_release, splhi, splx,
 };
+use crate::chan::Chan;
+use crate::dev;
+use crate::devroot;
 use crate::elf::{self, Executable, MACHINE, PF_X};
 use crate::fd::FdGroup;
 use crate::mach::{NO_PROCESS, mach};
@@ -277,6 +280,13 @@ pub(crate) struct Proc {
     /// the table.  A process that ends drops its group; a kernel process
     /// holds none.
     pub(crate) fdg: Option<Arc<FdGroup>>,
+    /// The directory the process's relative paths walk from: the Chan of
+    /// the directory, which `chdir` changes and a fork shares by
+    /// reference, like Plan 9's dot.  A process [`uproc`] makes starts at
+    /// `/`; a kernel process holds none.  The process that ends takes the
+    /// Chan out of its slot and drops it with no lock held, as it does
+    /// its [`fdg`](Proc::fdg).
+    cwd: Option<Arc<Chan>>,
     /// The last error the process's calls set, copied out by `errstr`.
     errstr: ErrStr,
 }
@@ -301,6 +311,7 @@ impl Proc {
             segments: Segments::new(),
             aspace: None,
             fdg: None,
+            cwd: None,
             errstr: ErrStr::new(),
         }
     }
@@ -439,6 +450,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.segments = Segments::new();
         proc.aspace = None;
         proc.fdg = None;
+        proc.cwd = None;
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -455,7 +467,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 /// [`crate::arch::enter_user`] instead of running a kernel function.  The
 /// group is set before the process is queued, so it holds its
 /// descriptors when it first runs; a process made without one holds none.
-/// The process is ready to run as soon as this returns.
+/// The process starts at `/` as its current directory.  The process is
+/// ready to run as soon as this returns.
 /// Panics when the table or the kernel stacks are exhausted.
 pub fn uproc(
     name: &str,
@@ -491,6 +504,7 @@ pub fn uproc(
         proc.segments = segments;
         proc.aspace = Some(aspace);
         proc.fdg = fdg;
+        proc.cwd = Some(Chan::new(dev::ROOT, devroot::root_qid(), b"/", 0));
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -509,14 +523,21 @@ pub fn uproc(
 /// dispatch makes: [`RFPROC`] is set, [`RFNOWAIT`] makes the child
 /// parentless so nobody collects it, [`RFFDG`] gives the child a copy of
 /// the caller's file-descriptor table, and [`RFCFDG`] gives it none.
-/// Without either flag the child shares the caller's table itself.  On
-/// failure everything made so far is freed and the error returned.  Panics
-/// when called with no process running.
+/// Without either flag the child shares the caller's table itself.  The
+/// child shares the caller's current directory, like Plan 9's dot: a
+/// `chdir` in either process changes only its own.  On failure everything
+/// made so far is freed and the error returned.  Panics when called with
+/// no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, parent_fdg) = with_table(|table| {
+    let (parent_aspace, parent_segments, parent_fdg, parent_cwd) = with_table(|table| {
         let idx = table.slot_of(me).expect("rfork: process has no slot");
-        (table.procs[idx].aspace, table.procs[idx].segments, table.procs[idx].fdg.clone())
+        (
+            table.procs[idx].aspace,
+            table.procs[idx].segments,
+            table.procs[idx].fdg.clone(),
+            table.procs[idx].cwd.clone(),
+        )
     });
     let Some(parent_aspace) = parent_aspace else {
         return Err("rfork: the caller has no address space");
@@ -566,6 +587,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         } else {
             parent_fdg
         };
+        proc.cwd = parent_cwd;
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -769,8 +791,9 @@ pub fn preempt_check() {
 /// has marked the process to die.
 pub fn user_died(reason: DeathReason) -> ! {
     let pid = up().expect("user_died: no process to end");
-    let fdg = with_table(|table| die(table, pid, reason));
+    let (fdg, cwd) = with_table(|table| die(table, pid, reason));
     drop(fdg);
+    drop(cwd);
     sched();
     unreachable!("user_died: a dead process was scheduled again");
 }
@@ -785,18 +808,24 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// frees its slot at once.  Either way the process frees its reaped zombie
 /// children, whose parents will not collect them, and gives its live
 /// children to the table by making their parent 0, so they are freed when
-/// they die.  The process takes its file-descriptor group out of the slot
-/// and returns it, so its descriptors close with it: the caller drops the
-/// group after releasing the table lock, because the group's drop closes
-/// the files and a device's close may sleep.
-fn die(table: &mut Table, pid: Pid, reason: DeathReason) -> Option<Arc<FdGroup>> {
+/// they die.  The process takes its file-descriptor group and its current
+/// directory's Chan out of the slot and returns them, so its descriptors
+/// close and its directory reference goes with it: the caller drops them
+/// after releasing the table lock, because a group's drop closes the files
+/// and a Chan's drop closes its device, and either may sleep.
+fn die(
+    table: &mut Table,
+    pid: Pid,
+    reason: DeathReason,
+) -> (Option<Arc<FdGroup>>, Option<Arc<Chan>>) {
     let idx = table.slot_of(pid).expect("die: process has no slot");
     table.procs[idx].reason = reason;
     let fdg = table.procs[idx].fdg.take();
+    let cwd = table.procs[idx].cwd.take();
     free_children(table, pid);
     let has_parent = table.procs[idx].parent != 0;
     table.procs[idx].state = if has_parent { State::Zombie } else { State::Dead };
-    fdg
+    (fdg, cwd)
 }
 
 /// Free the reaped zombie children of the process `pid` that is dying,
@@ -947,6 +976,33 @@ pub fn current_fds() -> Option<Arc<FdGroup>> {
         let idx = table.slot_of(me).expect("current_fds: process has no slot");
         table.procs[idx].fdg.clone()
     })
+}
+
+/// The current directory of the process running on this CPU, a copy of
+/// the `Arc` taken under the table lock: the directory the path calls
+/// walk a relative path from and [`set_cwd`] changes.  A kernel process
+/// holds none, so `None` comes back for it.  Panics when no process runs.
+pub fn current_cwd() -> Option<Arc<Chan>> {
+    let me = up().expect("current_cwd: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_cwd: process has no slot");
+        table.procs[idx].cwd.clone()
+    })
+}
+
+/// Set the current directory of the process running on this CPU to `cwd`,
+/// in one hold of the table lock: the `chdir` call does this once the new
+/// directory's Chan is made.  The directory the process left goes with
+/// the slot's old reference out and drops after the lock is released, as
+/// [`die`] does, because a Chan's drop closes its device and may sleep.
+/// Panics when no process runs.
+pub fn set_cwd(cwd: Arc<Chan>) {
+    let me = up().expect("set_cwd: no process to update");
+    let left = with_table(|table| {
+        let idx = table.slot_of(me).expect("set_cwd: process has no slot");
+        table.procs[idx].cwd.replace(cwd)
+    });
+    drop(left);
 }
 
 /// Set the last error string of the process running on this CPU, which
@@ -1102,11 +1158,13 @@ enum Start {
 }
 
 /// Exit the running process: mark it dead or a zombie with an empty
-/// reason, drop its file-descriptor group outside the table lock, and
-/// switch to the scheduler.  This never returns.
+/// reason, drop its file-descriptor group and its current directory
+/// outside the table lock, and switch to the scheduler.  This never
+/// returns.
 fn exit(pid: Pid) -> ! {
-    let fdg = with_table(|table| die(table, pid, DeathReason::new()));
+    let (fdg, cwd) = with_table(|table| die(table, pid, DeathReason::new()));
     drop(fdg);
+    drop(cwd);
     sched();
     unreachable!("exit: a dead process was scheduled again");
 }
@@ -1120,20 +1178,20 @@ fn exit(pid: Pid) -> ! {
 ///
 /// A picked process [`kill`] has marked to die is never run: it is ended
 /// with a short "killed" reason and reaped here, its descriptor group,
-/// stack and address space dropped outside the table lock, and the next
-/// process picked.  A process is on the run queue only once it has
+/// current directory, stack and address space dropped outside the table
+/// lock, and the next process picked.  A process is on the run queue only once it has
 /// switched away or never ran, so its slot is safe to free here, and no
 /// process runs while this happens.
 fn pick_next() -> Option<Pid> {
     loop {
-        let (picked, fdg) = TABLE.with(|table| {
+        let (picked, fdg, cwd) = TABLE.with(|table| {
             let Some(pid) = table.runq.pop() else {
-                return (Picked::Empty, None);
+                return (Picked::Empty, None, None);
             };
             let idx = table.slot_of(pid).expect("scheduler: queued process missing");
             if table.procs[idx].dying {
-                let fdg = die(table, pid, DeathReason::from_bytes(b"killed"));
-                return (Picked::Killed(pid), fdg);
+                let (fdg, cwd) = die(table, pid, DeathReason::from_bytes(b"killed"));
+                return (Picked::Killed(pid), fdg, cwd);
             }
             let proc = &mut table.procs[idx];
             debug_assert!(proc.state == State::Ready);
@@ -1141,12 +1199,13 @@ fn pick_next() -> Option<Pid> {
             mach().current.store(pid, Ordering::Relaxed);
             mach().preempt_due.store(false, Ordering::Relaxed);
             mach().slice_ticks.store(0, Ordering::Relaxed);
-            (Picked::Running(pid), None)
+            (Picked::Running(pid), None, None)
         });
         match picked {
             Picked::Empty => return None,
             Picked::Killed(pid) => {
                 drop(fdg);
+                drop(cwd);
                 if let Some((stack, aspace, state)) = reap(pid) {
                     if let Some(aspace) = aspace {
                         aspace_free(aspace);

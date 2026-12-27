@@ -18,32 +18,13 @@ use alloc::sync::Arc;
 
 use crate::mcslock::IrqLock;
 
+/// The identity of a file a device gives, [`Qid`], and the bit of its
+/// type that marks a directory, [`QTDIR`]: the one definition lives in
+/// the 9P crate, which the stat records and the Chans share.
+pub use ninep::{QTDIR, Qid};
+
 /// The most bytes a Chan's name holds, not counting the terminator.
 pub const NAME_LEN: usize = 256;
-
-/// The bit of a [`Qid`]'s type that marks a directory.
-pub const QTDIR: u8 = 1 << 7;
-
-/// The identity of a file a device gives: the device's path number for
-/// the file, a version that changes when the file changes, and a type
-/// with [`QTDIR`] for a directory.  The path number is the device's own:
-/// two devices may give the same number to two different files.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Qid {
-    /// The device's path number for the file.
-    pub path: u64,
-    /// The version of the file, which changes when the file changes.
-    pub version: u32,
-    /// The type of the file, with [`QTDIR`] for a directory.
-    pub ty: u8,
-}
-
-impl Qid {
-    /// Whether the qid names a directory.
-    pub fn is_dir(&self) -> bool {
-        self.ty & QTDIR != 0
-    }
-}
 
 /// The parts of a Chan that change while it is open: the offset reads and
 /// writes go to, the mode it was opened with, and the device-private word

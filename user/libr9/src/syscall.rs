@@ -349,3 +349,155 @@ pub fn errstr(buf: &mut [u8]) -> Option<&str> {
     }
     core::str::from_utf8(&buf[..n as usize]).ok()
 }
+
+/// Write the stat record of the file the path names into `buf`,
+/// returning its length, or `None` when the kernel refuses: the path is
+/// cleaned against the process's current directory, and a buffer too
+/// small for the record fails, the string [`errstr`] carries saying why.
+/// The record is the 9P2000 one [`ninep::Stat`] encodes and decodes.
+pub fn stat(path: &str, buf: &mut [u8]) -> Option<usize> {
+    // SAFETY: the call is the kernel's convention: the `stath` number in
+    // x8, the path's address in x0 and its length in x1, the buffer's
+    // address in x2 and its length in x3, and an `svc #0`; the record's
+    // length comes back in x0, the same register the path's address went
+    // in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") STATH => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            in("x2") buf.as_mut_ptr(),
+            in("x3") buf.len(),
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result as usize) }
+}
+
+/// Write the stat record of the file the descriptor `fd` names into
+/// `buf`, returning its length, or `None` when the kernel refuses: the
+/// record is the 9P2000 one [`ninep::Stat`] encodes and decodes, as the
+/// [`stat`] call's is.
+pub fn fstat(fd: u64, buf: &mut [u8]) -> Option<usize> {
+    // SAFETY: the call is the kernel's convention: the `fstat` number in
+    // x8, the descriptor in x0, the buffer's address in x1 and its length
+    // in x2, and an `svc #0`; the record's length comes back in x0, the
+    // same register the descriptor went in, so it is read as the call's
+    // output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") FSTAT => _,
+            inlateout("x0") fd => result,
+            in("x1") buf.as_mut_ptr(),
+            in("x2") buf.len(),
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result as usize) }
+}
+
+/// Make the directory the path names the process's current directory,
+/// returning whether the kernel accepted: a path that names no
+/// directory is refused, and the string [`errstr`] carries says why.
+pub fn chdir(path: &str) -> bool {
+    // SAFETY: the call is the kernel's convention: the `chdir` number in
+    // x8, the path's address in x0 and its length in x1, and an `svc
+    // #0`; the result comes back in x0, the same register the path's
+    // address went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") CHDIR => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
+/// Write the path of the file the descriptor `fd` names into `buf`,
+/// returning the number of bytes written, or `None` when the kernel
+/// refuses: the path is the absolute name the walk gave the file, and a
+/// buffer too short truncates it, as [`errstr`] truncates its string.
+pub fn fd2path(fd: u64, buf: &mut [u8]) -> Option<usize> {
+    // SAFETY: the call is the kernel's convention: the `fd2path` number
+    // in x8, the descriptor in x0, the buffer's address in x1 and its
+    // length in x2, and an `svc #0`; the number written comes back in x0,
+    // the same register the descriptor went in, so it is read as the
+    // call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") FD2PATH => _,
+            inlateout("x0") fd => result,
+            in("x1") buf.as_mut_ptr(),
+            in("x2") buf.len(),
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result as usize) }
+}
+
+/// Put the Chan the descriptor `oldfd` names into the descriptor `newfd`
+/// — -1 for the lowest free one — returning the descriptor it took, or
+/// `None` when the kernel refuses: a descriptor that was open in the
+/// slot closes, and the string [`errstr`] carries says why.
+pub fn dup(oldfd: u64, newfd: i64) -> Option<u64> {
+    // SAFETY: the call is the kernel's convention: the `dup` number in
+    // x8, the old descriptor in x0 and the new one in x1, and an `svc
+    // #0`; the descriptor taken comes back in x0, the same register the
+    // old descriptor went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") DUP => _,
+            inlateout("x0") oldfd => result,
+            in("x1") newfd as u64,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result) }
+}
+
+/// Visit the stat records of the directory the descriptor `fd` names,
+/// one [`ninep::Stat`] at a time, decoded from the records the kernel
+/// reads through `buf`, and return the number visited, or `None` when
+/// the kernel refuses or a record does not decode: the directory is
+/// read at its own offset, which the reads advance, until the end, and
+/// a record too big for `buf` fails the kernel's read, so `buf` holds
+/// at least one record.
+pub fn read_dir(
+    fd: u64,
+    buf: &mut [u8],
+    mut visit: impl for<'a> FnMut(ninep::Stat<'a>),
+) -> Option<usize> {
+    let mut count = 0;
+    loop {
+        let n = pread(fd, buf, -1)?;
+        if n == 0 {
+            return Some(count);
+        }
+        let mut pos = 0;
+        while pos < n {
+            if n - pos < 2 {
+                return None;
+            }
+            let size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+            let stop = pos.checked_add(size)?;
+            if stop > n {
+                return None;
+            }
+            visit(ninep::Stat::decode(&buf[pos..stop]).ok()?);
+            count += 1;
+            pos = stop;
+        }
+    }
+}

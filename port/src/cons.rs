@@ -6,6 +6,10 @@
 //! `null` reads the end of the file and discards writes; `zero` reads
 //! zeros and discards writes.
 //!
+//! The console also serves the one directory the root delegates to it,
+//! `/dev`: the directory's stat is named `dev` while its qid stays the
+//! root's, and a read of it lists the three files.
+//!
 //! A write prints the valid UTF-8 prefix of its bytes and returns the
 //! prefix's length: bytes that are not valid UTF-8 are not printed, and
 //! the writer is told how many of its bytes went out.
@@ -18,7 +22,7 @@
 //! [`LINE_LEN`] bytes keeps its first [`LINE_LEN`] bytes.
 
 use crate::chan::{Chan, Qid};
-use crate::dev::{Dev, ERR_NOENT};
+use crate::dev::{self, Dev, ERR_NOENT, ERR_UNSUPPORTED};
 use crate::devcons;
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
@@ -35,6 +39,14 @@ pub const NULL_PATH: u64 = 2;
 /// The path number of the console's `zero` file.
 pub const ZERO_PATH: u64 = 3;
 
+/// The console's files, by the qid the device gives them and their
+/// names: the one list the walk, the stat and the directory read share.
+const CONSOLE_CHILDREN: [(Qid, &str); 3] = [
+    (Qid { path: CONS_PATH, version: 0, ty: 0 }, "cons"),
+    (Qid { path: NULL_PATH, version: 0, ty: 0 }, "null"),
+    (Qid { path: ZERO_PATH, version: 0, ty: 0 }, "zero"),
+];
+
 /// The most bytes a cooked line holds, not counting its terminator.
 pub const LINE_LEN: usize = 256;
 
@@ -46,24 +58,40 @@ const KILL: u8 = 0x15;
 const EOF: u8 = 0x04;
 
 impl Dev for Console {
-    fn walk(&self, elem: &[u8]) -> crate::Result<Qid> {
-        match elem {
-            b"cons" => Ok(Qid { path: CONS_PATH, version: 0, ty: 0 }),
-            b"null" => Ok(Qid { path: NULL_PATH, version: 0, ty: 0 }),
-            b"zero" => Ok(Qid { path: ZERO_PATH, version: 0, ty: 0 }),
-            _ => Err(ERR_NOENT),
-        }
+    fn walk(&self, _dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+        CONSOLE_CHILDREN
+            .iter()
+            .find(|(_, name)| name.as_bytes() == elem)
+            .map(|(qid, _)| *qid)
+            .ok_or(ERR_NOENT)
     }
 
-    fn open(&self, _chan: &Chan, _mode: u64) -> crate::Result<()> {
-        Ok(())
+    fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
+        let qid = chan.qid();
+        let name = if qid.is_dir() {
+            "dev"
+        } else {
+            CONSOLE_CHILDREN
+                .iter()
+                .find(|(child, _)| child.path == qid.path)
+                .map(|(_, name)| *name)
+                .ok_or(ERR_NOENT)?
+        };
+        dev::record_of(dev::CONSOLE, qid, name).encode(buf)
+    }
+
+    fn open(&self, chan: &Chan, mode: u64) -> crate::Result<()> {
+        if chan.qid().is_dir() { dev::open_directory(mode) } else { Ok(()) }
     }
 
     fn close(&self, _chan: &Chan) -> crate::Result<()> {
         Ok(())
     }
 
-    fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        if chan.qid().is_dir() {
+            return dev::read_records(dev::CONSOLE, offset, buf, &CONSOLE_CHILDREN);
+        }
         match chan.qid().path {
             CONS_PATH => cons_read(buf),
             NULL_PATH => Ok(0),
@@ -76,6 +104,9 @@ impl Dev for Console {
     }
 
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
+        if chan.qid().is_dir() {
+            return Err(ERR_UNSUPPORTED);
+        }
         match chan.qid().path {
             CONS_PATH => {
                 let text = match core::str::from_utf8(buf) {
@@ -203,6 +234,7 @@ static READERS: QLock<()> = QLock::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chan::QTDIR;
 
     /// A reset of the held line, for the tests that cook into it.
     fn reset() {
@@ -306,10 +338,49 @@ mod tests {
     #[test]
     fn the_console_holds_three_files() {
         let cons = Console;
-        assert_eq!(cons.walk(b"cons").expect("cons").path, CONS_PATH);
-        assert_eq!(cons.walk(b"null").expect("null").path, NULL_PATH);
-        assert_eq!(cons.walk(b"zero").expect("zero").path, ZERO_PATH);
-        assert!(cons.walk(b"nope").is_err());
+        let dev =
+            Chan::new(crate::dev::CONSOLE, Qid { path: 1, version: 0, ty: QTDIR }, b"/dev", 0);
+        assert_eq!(cons.walk(&dev, b"cons").expect("cons").path, CONS_PATH);
+        assert_eq!(cons.walk(&dev, b"null").expect("null").path, NULL_PATH);
+        assert_eq!(cons.walk(&dev, b"zero").expect("zero").path, ZERO_PATH);
+        assert!(cons.walk(&dev, b"nope").is_err());
+    }
+
+    /// The console serves the root's `/dev` as a directory: its stat
+    /// names it `dev` and carries the directory bits, and a read of it
+    /// returns the stat records of `cons`, `null` and `zero` in order,
+    /// a read at an offset starting past the first record returning the
+    /// records after it.
+    #[test]
+    fn the_dev_directory_lists_the_console_files() {
+        let dev =
+            Chan::new(crate::dev::CONSOLE, Qid { path: 1, version: 0, ty: QTDIR }, b"/dev", 0);
+
+        let mut buf = [0u8; 64];
+        let n = Console.stat(&dev, &mut buf).expect("the directory stats");
+        let stat = ninep::Stat::decode(&buf[..n]).expect("the record decodes");
+        assert_eq!(stat.name, "dev");
+        assert_eq!(stat.qid, Qid { path: 1, version: 0, ty: QTDIR });
+        assert_eq!(stat.mode & ninep::DMDIR, ninep::DMDIR);
+
+        let mut buf = [0u8; 512];
+        let n = Console.read(&dev, 0, &mut buf).expect("the directory reads");
+        let first = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+        assert_eq!(ninep::Stat::decode(&buf[..first]).expect("the first record").name, "cons");
+        let second = first + u16::from_le_bytes([buf[first], buf[first + 1]]) as usize;
+        assert_eq!(
+            ninep::Stat::decode(&buf[first..second]).expect("the second record").name,
+            "null"
+        );
+        let third = second + u16::from_le_bytes([buf[second], buf[second + 1]]) as usize;
+        assert_eq!(
+            ninep::Stat::decode(&buf[second..third]).expect("the third record").name,
+            "zero"
+        );
+        assert_eq!(third, n);
+
+        let n = Console.read(&dev, first as u64, &mut buf).expect("the directory reads");
+        assert_eq!(ninep::Stat::decode(&buf[..n]).expect("the record decodes").name, "null");
     }
 
     /// `null` reads the end of the file and takes writes, and `zero`

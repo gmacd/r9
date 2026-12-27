@@ -3,6 +3,14 @@
 //! read and write the Chan path runs through.  Every operation of the
 //! trait defaults to failing with a fixed string, so a device implements
 //! only what it serves.
+//!
+//! The walk asks the device that serves the directory it is in, and the
+//! device is served the directory's Chan as well as the element, so a
+//! device with more than one directory can tell them apart.  The stat
+//! and directory reads deal in 9P2000 stat records, the [`ninep`] crate's
+//! [`Stat`](ninep::Stat) and its encode and decode: a device writes one
+//! record with [`stat`](Dev::stat), and a read of a directory's Chan
+//! returns whole records.
 
 use crate::chan::{Chan, Qid};
 
@@ -30,13 +38,8 @@ pub const ERR_BADADDR: &str = "bad address";
 /// The error string for an operation the device does not serve.
 pub const ERR_UNSUPPORTED: &str = "unsupported";
 
-/// The stat of a file: its type and its length in bytes.
-pub struct Stat {
-    /// The type of the file, with the directory bit for a directory.
-    pub ty: u8,
-    /// The length of the file in bytes.
-    pub length: u64,
-}
+/// The owner's name a device gives its files, until there are users.
+pub const OWNER: &str = "r9";
 
 /// A device: the files it serves in its own tree.  Every operation
 /// defaults to failing, so a device implements only what it serves.
@@ -46,14 +49,18 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// The qid of the child `elem` of one of the device's directories,
-    /// or an error when the device holds no such child.
-    fn walk(&self, _elem: &[u8]) -> crate::Result<Qid> {
+    /// The qid of the child `elem` of the directory `dir`, or an error
+    /// when the device holds no such child: the device is served the
+    /// directory's Chan as well as the element, so a device with more
+    /// than one directory can tell them apart.
+    fn walk(&self, _dir: &Chan, _elem: &[u8]) -> crate::Result<Qid> {
         Err(ERR_NOENT)
     }
 
-    /// The stat of `chan`: not served yet.
-    fn stat(&self, _chan: &Chan) -> crate::Result<Stat> {
+    /// Write the 9P2000 stat record of `chan` into `buf`, returning its
+    /// length, or an error when the device does not serve the stat or
+    /// the buffer is too small to hold the record.
+    fn stat(&self, _chan: &Chan, _buf: &mut [u8]) -> crate::Result<usize> {
         Err(ERR_UNSUPPORTED)
     }
 
@@ -79,7 +86,10 @@ pub trait Dev: Sync {
     /// returning the number read; zero is the end of the file.  The
     /// syscall picks the offset: the Chan's own when the call asked for
     /// -1, the caller's otherwise.  A device is served the offset to
-    /// read at and never reads the Chan's own.
+    /// read at and never reads the Chan's own.  A read of a directory's
+    /// Chan returns whole stat records, as many as fit, the offset
+    /// counting the bytes of records returned so far; a buffer too
+    /// small for the next record is an error when nothing fits.
     fn read(&self, _chan: &Chan, _offset: u64, _buf: &mut [u8]) -> crate::Result<usize> {
         Err(ERR_UNSUPPORTED)
     }
@@ -96,8 +106,9 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Set the stat of `chan`: not served yet.
-    fn wstat(&self, _chan: &Chan, _stat: &Stat) -> crate::Result<()> {
+    /// Set the stat of `chan` from the 9P2000 record in `buf`: not
+    /// served yet.
+    fn wstat(&self, _chan: &Chan, _buf: &[u8]) -> crate::Result<()> {
         Err(ERR_UNSUPPORTED)
     }
 }
@@ -131,10 +142,15 @@ pub const CONSOLE: usize = 1;
 #[cfg(test)]
 pub const COUNTING: usize = 2;
 
-/// The qid of the child `elem` of the device `dev`, or an error when
+/// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.
-pub fn walk(dev: usize, elem: &[u8]) -> crate::Result<Qid> {
-    DEVICES[dev].dev.walk(elem)
+pub fn walk(dev: usize, dir: &Chan, elem: &[u8]) -> crate::Result<Qid> {
+    DEVICES[dev].dev.walk(dir, elem)
+}
+
+/// Write the 9P2000 stat record of `chan` into `buf`, asking its device.
+pub fn stat(chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
+    DEVICES[chan.dev()].dev.stat(chan, buf)
 }
 
 /// Open the file `chan` names with `mode`, asking its device.
@@ -156,4 +172,76 @@ pub fn read(chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
 /// Write `buf` to the file `chan` names at `offset`, asking its device.
 pub fn write(chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.write(chan, offset, buf)
+}
+
+/// The stat record of the file `name` on device `dev` with qid `qid`:
+/// the record every file of the spike carries — the qid, the name, the
+/// owner [`OWNER`], no times and no length yet, and the directory bit
+/// in the mode when the qid says directory.  Devices encode it with
+/// [`Stat::encode`](ninep::Stat::encode), and a directory read hands
+/// its children to [`read_records`].
+pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
+    ninep::Stat {
+        ty: qid.ty,
+        dev: dev as u32,
+        qid,
+        mode: if qid.is_dir() { ninep::DMDIR } else { 0 },
+        atime: 0,
+        mtime: 0,
+        length: 0,
+        name,
+        uid: OWNER,
+        gid: OWNER,
+        muid: OWNER,
+    }
+}
+
+/// The most bytes a stat record holds: the header's bytes plus four
+/// strings of [`NAME_LEN`](crate::chan::NAME_LEN) bytes each with their
+/// terminators — the bound the directory read's scratch buffer holds.
+pub(crate) const RECORD_MAX: usize = ninep::HEADER_LEN + 4 * (crate::chan::NAME_LEN + 1);
+
+/// Write the stat records of the directory's children into `buf`,
+/// returning the bytes written: whole records, as many as fit, the
+/// offset counting the bytes of the records before it.  A buffer too
+/// small for the first record is an error; one too small for the next
+/// record ends the read, and a read at or past the last record is the
+/// end of the directory.
+pub fn read_records(
+    dev: usize,
+    offset: u64,
+    buf: &mut [u8],
+    children: &[(Qid, &str)],
+) -> crate::Result<usize> {
+    let mut written = 0;
+    let mut before = 0u64;
+    for &(qid, name) in children {
+        let mut scratch = [0u8; RECORD_MAX];
+        let n = record_of(dev, qid, name).encode(&mut scratch)?;
+        if before + n as u64 <= offset {
+            before += n as u64;
+            continue;
+        }
+        if written + n > buf.len() {
+            if written == 0 {
+                return Err(ninep::ERR_SHORT);
+            }
+            break;
+        }
+        buf[written..written + n].copy_from_slice(&scratch[..n]);
+        written += n;
+        before += n as u64;
+    }
+    Ok(written)
+}
+
+/// The open a directory's device serves: reading, which lists the
+/// directory's stat records, and nothing that writes — a directory holds
+/// records, not bytes, so a mode that writes fails.
+pub fn open_directory(mode: u64) -> crate::Result<()> {
+    if mode & (crate::syscall::OWRITE | crate::syscall::ORDWR) != 0 {
+        Err(ERR_BADARG)
+    } else {
+        Ok(())
+    }
 }
