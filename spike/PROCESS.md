@@ -65,3 +65,19 @@ No `Signed-off-by`.
   reproduced it but not named a cause after thirty minutes.
 - Code that writes ELR_EL1 or SPSR_EL1 runs with interrupts masked until
   the `eret`. Reviewers are asked to check this for any exception return.
+- Boot stress finds races that timing can hit at a few percent. It does
+  not find a state that needs a second contention, a kill or a failure to
+  reach: M5-T3b passed 160 boots with four blockers in it. Changes to
+  locking, interrupt state or the exit path are reviewed by Opus, and
+  each fix shows a test failing with the fix removed.
+- Stress runs are for changes to scheduling, interrupts or locking: 120
+  boots on `virt` and 40 on raspi4b, side by side. Other subtasks run the
+  gate only. A fix round reruns stress only if it touched those areas.
+- No check may assert a fixed time margin inside QEMU: a host stall looks
+  the same as a kernel fault. Use order, not duration.
+- Budgets: keep the Mac awake with `caffeinate`; check every 5 minutes;
+  stop an implementer with no file written in 20 minutes or no gate pass
+  in 45, and split or escalate; 15 minutes on one bug, then Opus; an
+  Agent-tool subagent gets a time budget and a status request after 20
+  minutes of silence.
+- A trailer names a reviewer only after that review exists.

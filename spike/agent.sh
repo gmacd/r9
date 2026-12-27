@@ -19,4 +19,21 @@ review)
 *) echo "usage: agent.sh impl|fix|review M<n> T<k> [extra]" >&2; exit 2 ;;
 esac
 git add -N . 2>/dev/null
-exec opencode run --auto -m "$model" --title "$m-$t $role" "$prompt"
+# Short provider timeouts: opencode's defaults wait 5 minutes for headers
+# and 15 between chunks, four times over, when the model server stalls.
+# The override is read only by a private server, hence --standalone.
+cfg=$(mktemp "${TMPDIR:-/tmp}/spike-opencode.XXXXXX")
+python3 -I - "$cfg" "${model%%/*}" <<'PY' || exit 1
+import json, os, sys
+out, provider = sys.argv[1], sys.argv[2]
+base = os.environ.get("OPENCODE_CONFIG") or os.path.expanduser("~/.config/opencode/opencode.json")
+config = json.load(open(base))
+settings = config["providers"][provider].setdefault("settings", {})
+settings["headerTimeout"] = int(os.environ.get("SPIKE_HEADER_TIMEOUT_MS", "180000"))
+settings["chunkTimeout"] = int(os.environ.get("SPIKE_CHUNK_TIMEOUT_MS", "90000"))
+json.dump(config, open(out, "w"))
+PY
+OPENCODE_CONFIG=$cfg opencode run --standalone --auto -m "$model" --title "$m-$t $role" "$prompt"
+status=$?
+rm -f "$cfg"
+exit $status

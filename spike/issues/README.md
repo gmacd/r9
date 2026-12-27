@@ -41,3 +41,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-3 | One raspi4b boot check in forty failed after preemption went in | M4 |
 | S-4 | User programs cannot use FP or SIMD | M9 |
 | S-5 | exec reads the whole program into one static buffer | unassigned |
+| S-6 | A killed process that is asleep stays asleep | M6 |
+| S-7 | rfork copies the address space with interrupts masked | unassigned |
+| S-8 | Kernel allocations panic when memory runs out | unassigned |
+| S-9 | Timing windows in self-tests can fail on a stalled host | unassigned |
