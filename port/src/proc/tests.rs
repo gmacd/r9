@@ -1,0 +1,489 @@
+use super::exit::{collect_zombie, die};
+use super::sched::{pick_next, reap};
+use super::*;
+
+fn noop(_arg: usize) {}
+
+/// `kproc` gives each process a new pid, a free slot in the ready state
+/// and the name it was given.
+#[test]
+fn kproc_allocates_slots_and_names() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    let b = kproc("b", noop, 0);
+    assert_eq!(a, 1);
+    assert_eq!(b, 2);
+
+    TABLE.with(|table| {
+        assert_eq!(table.runq.len, 2);
+        for (idx, proc) in table.procs.iter().enumerate() {
+            match proc.pid {
+                0 => assert_eq!(proc.state, State::Free),
+                pid if pid == a || pid == b => {
+                    assert_eq!(proc.state, State::Ready);
+                    assert_eq!(idx, if pid == a { 0 } else { 1 });
+                }
+                other => panic!("unexpected pid {other}"),
+            }
+        }
+        assert_eq!(&table.procs[0].name[..1], b"a");
+        assert_eq!(&table.procs[1].name[..1], b"b");
+    });
+
+    reset_for_test();
+}
+
+/// A name longer than [`NAME_LEN`] is truncated, not rejected.
+#[test]
+fn kproc_truncates_long_names() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let long = "x".repeat(NAME_LEN + 10);
+    let pid = kproc(&long, noop, 0);
+    TABLE.with(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert_eq!(&table.procs[idx].name[..], &long.as_bytes()[..NAME_LEN]);
+    });
+
+    reset_for_test();
+}
+
+/// The table holds [`NPROC`] processes; the next `kproc` panics.
+#[test]
+#[should_panic(expected = "kproc: out of processes")]
+fn kproc_panics_when_the_table_is_full() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    for _ in 0..NPROC {
+        kproc("p", noop, 0);
+    }
+    kproc("overflow", noop, 0);
+}
+
+/// The run queue hands processes out oldest first, and the pick marks
+/// the process running and current.
+#[test]
+fn run_queue_is_fifo() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    let b = kproc("b", noop, 0);
+    let c = kproc("c", noop, 0);
+
+    assert_eq!(pick_next(), Some(a));
+    assert_eq!(pick_next(), Some(b));
+    assert_eq!(pick_next(), Some(c));
+    assert_eq!(pick_next(), None);
+    assert_eq!(up(), Some(c));
+
+    TABLE.with(|table| {
+        assert_eq!(table.runq.len, 0);
+        assert_eq!(table.procs[0].state, State::Running);
+    });
+
+    reset_for_test();
+}
+
+/// `yield_now` puts the caller back on the run queue behind the
+/// processes already there.  The test build's context switch does
+/// nothing, so the caller simply carries on after yielding.
+#[test]
+fn yield_now_requeues_the_caller() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    let b = kproc("b", noop, 0);
+
+    assert_eq!(pick_next(), Some(a));
+    yield_now();
+    assert_eq!(pick_next(), Some(b));
+    yield_now();
+    assert_eq!(pick_next(), Some(a));
+    assert_eq!(pick_next(), Some(b));
+    assert_eq!(pick_next(), None);
+
+    reset_for_test();
+}
+
+/// A process running when the reschedule is marked due is requeued
+/// ready, behind whatever is already queued, and switched to the
+/// scheduler.  The test build's switch does nothing, so the caller
+/// carries on after the check.
+#[test]
+fn preempt_requeues_a_running_process() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    let b = kproc("b", noop, 0);
+    assert_eq!(pick_next(), Some(a));
+    mach().preempt_due.store(true, Ordering::Relaxed);
+
+    preempt_check();
+
+    assert_eq!(up(), None);
+    with_table(|table| {
+        let idx = table.slot_of(a).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Ready);
+        assert_eq!(table.runq.len, 2);
+    });
+    assert_eq!(pick_next(), Some(b));
+    assert_eq!(pick_next(), Some(a));
+    assert_eq!(pick_next(), None);
+
+    reset_for_test();
+}
+
+/// A process that has marked itself asleep but has not yet switched
+/// is not requeued by preemption, and the check does not switch it
+/// out: the process keeps running to its own `sched`, and its wakeup
+/// requeues it.
+#[test]
+fn preempt_does_not_requeue_a_sleeping_process() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let pid = kproc("sleeper", noop, 0);
+    assert_eq!(pick_next(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        table.procs[idx].state = State::Sleeping;
+    });
+    mach().preempt_due.store(true, Ordering::Relaxed);
+
+    preempt_check();
+
+    assert_eq!(up(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Sleeping);
+        assert_eq!(table.runq.len, 0);
+    });
+
+    reset_for_test();
+}
+
+/// A process the check left to switch out on its own is woken and
+/// picked again, and a later tick preempts it once: it is requeued and
+/// switched out exactly once, never left running and off the run
+/// queue, so it is not lost.
+#[test]
+fn a_sleeping_process_switches_out_once_after_being_woken() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let pid = kproc("sleeper", noop, 0);
+    assert_eq!(pick_next(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        table.procs[idx].state = State::Sleeping;
+    });
+    mach().preempt_due.store(true, Ordering::Relaxed);
+
+    preempt_check();
+
+    assert_eq!(up(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Sleeping);
+        assert_eq!(table.runq.len, 0);
+    });
+
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        table.procs[idx].state = State::Ready;
+        table.runq.push(pid);
+    });
+    assert_eq!(pick_next(), Some(pid));
+    assert_eq!(up(), Some(pid));
+
+    mach().preempt_due.store(true, Ordering::Relaxed);
+    preempt_check();
+
+    assert_eq!(up(), None);
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Ready);
+        assert_eq!(table.runq.len, 1);
+    });
+    assert_eq!(pick_next(), Some(pid));
+    assert_eq!(pick_next(), None);
+
+    reset_for_test();
+}
+
+/// A process already made ready by a wakeup in the window between
+/// marking itself asleep and switching is not queued twice: it is
+/// already on the run queue, and the check neither requeues nor
+/// switches it, leaving it to switch out on its own.
+#[test]
+fn preempt_does_not_queue_a_ready_process_twice() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let pid = kproc("woken", noop, 0);
+    assert_eq!(pick_next(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        table.procs[idx].state = State::Ready;
+        table.runq.push(pid);
+    });
+    mach().preempt_due.store(true, Ordering::Relaxed);
+
+    preempt_check();
+
+    assert_eq!(up(), Some(pid));
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Ready);
+        assert_eq!(table.runq.len, 1);
+    });
+    assert_eq!(pick_next(), Some(pid));
+    assert_eq!(pick_next(), None);
+
+    reset_for_test();
+}
+
+/// With no process running the scheduler's own context is not
+/// preempted, and with no reschedule marked due a running process is
+/// left alone: the check does nothing in either case.
+#[test]
+fn preempt_does_nothing_without_a_process_or_a_mark() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    mach().preempt_due.store(true, Ordering::Relaxed);
+    preempt_check();
+    TABLE.with(|table| {
+        let idx = table.slot_of(a).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Ready);
+        assert_eq!(table.runq.len, 1);
+    });
+
+    assert_eq!(pick_next(), Some(a));
+    preempt_check();
+    TABLE.with(|table| {
+        let idx = table.slot_of(a).expect("process has a slot");
+        assert_eq!(table.procs[idx].state, State::Running);
+        assert_eq!(table.runq.len, 0);
+    });
+
+    reset_for_test();
+}
+
+/// A process switching to the scheduler leaves this CPU with no current
+/// process: on the scheduler side [`up`] reports `None` until the
+/// scheduler picks the next process.
+#[test]
+fn sched_clears_the_current_process() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    assert_eq!(pick_next(), Some(a));
+    assert_eq!(up(), Some(a));
+
+    sched();
+    assert_eq!(up(), None);
+
+    reset_for_test();
+}
+
+/// A process that exits becomes dead, the reap frees its slot and
+/// returns its stack, and the next `kproc` reuses the slot.
+#[test]
+fn slot_is_reused_after_exit() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let a = kproc("a", noop, 0);
+    let stack = TABLE.with(|table| table.procs[0].stack.expect("process has a stack"));
+    assert_eq!(pick_next(), Some(a));
+
+    with_table(|table| die(table, a, DeathReason::new()));
+    assert_eq!(reap(a), Some((Some(stack), None, None)));
+
+    TABLE.with(|table| {
+        assert_eq!(table.procs[0].state, State::Free);
+        assert_eq!(table.procs[0].pid, 0);
+    });
+
+    let b = kproc("b", noop, 0);
+    assert_ne!(b, a);
+    TABLE.with(|table| {
+        assert_eq!(table.procs[0].pid, b);
+        assert_eq!(table.procs[0].state, State::Ready);
+    });
+
+    reset_for_test();
+}
+
+/// A parent that waits collects a zombie child that died before the
+/// call: `wait` frees the child's slot and returns the child's pid and
+/// the reason it held.
+#[test]
+fn wait_collects_a_zombie_child() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let parent = kproc("parent", noop, 0);
+    assert_eq!(pick_next(), Some(parent));
+    let child = kproc("child", noop, 0);
+    assert_eq!(child, 2);
+
+    with_table(|table| die(table, child, DeathReason::from_bytes(b"child reason")));
+    reap(child);
+
+    with_table(|table| {
+        let idx = table.slot_of(child).expect("zombie child has a slot");
+        assert_eq!(table.procs[idx].state, State::Zombie);
+    });
+
+    assert_eq!(wait(child), Ok((child, DeathReason::from_bytes(b"child reason"))));
+
+    with_table(|table| {
+        assert!(table.slot_of(child).is_none());
+        let idx = table.slot_of(parent).expect("parent has a slot");
+        assert_eq!(table.procs[idx].state, State::Running);
+    });
+
+    reset_for_test();
+}
+
+/// A parent that waits for a child that has not died yet sleeps on the
+/// rendez in its own slot, and the reap of the child wakes it: the test
+/// drives the hold of [`wait`] stepwise, because the test build's switch
+/// does nothing and a `wait` with no zombie would loop forever.
+#[test]
+fn wait_sleeps_until_a_child_is_reaped() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let parent = kproc("parent", noop, 0);
+    assert_eq!(pick_next(), Some(parent));
+    let child = kproc("child", noop, 0);
+
+    let slept = with_table(|table| {
+        assert!(collect_zombie(table, parent, 0).is_none());
+        crate::sleep::sleep_process(table, parent);
+        let idx = table.slot_of(parent).expect("parent has a slot");
+        table.procs[idx].wait_rendez.swap_sleeper(parent) == 0
+    });
+    assert!(slept);
+    with_table(|table| {
+        let idx = table.slot_of(parent).expect("parent has a slot");
+        assert_eq!(table.procs[idx].state, State::Sleeping);
+        assert!(table.procs[idx].wait_rendez.is_sleeping());
+    });
+
+    with_table(|table| die(table, child, DeathReason::new()));
+    reap(child);
+
+    with_table(|table| {
+        let idx = table.slot_of(parent).expect("parent has a slot");
+        assert_eq!(table.procs[idx].state, State::Ready);
+        assert!(!table.procs[idx].wait_rendez.is_sleeping());
+    });
+
+    assert_eq!(wait(0), Ok((child, DeathReason::new())));
+
+    reset_for_test();
+}
+
+/// A process that waits with no children gets an error value instead
+/// of sleeping forever, whether it waits for any child or for a pid
+/// that is not its own.
+#[test]
+fn wait_with_no_children_returns_an_error() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let solo = kproc("solo", noop, 0);
+    assert_eq!(pick_next(), Some(solo));
+
+    assert_eq!(wait(0), Err("wait: no children"));
+    assert_eq!(wait(solo), Err("wait: no children"));
+
+    reset_for_test();
+}
+
+/// A child whose parent died is given to the table with parent 0, and
+/// when it dies its slot is freed at once: no one is left to collect a
+/// zombie, so it never becomes one.
+#[test]
+fn an_orphan_child_is_freed_at_once_when_it_dies() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let parent = kproc("parent", noop, 0);
+    assert_eq!(pick_next(), Some(parent));
+    let child = kproc("child", noop, 0);
+
+    with_table(|table| die(table, parent, DeathReason::new()));
+    reap(parent);
+
+    with_table(|table| {
+        let idx = table.slot_of(child).expect("child has a slot");
+        assert_eq!(table.procs[idx].parent, 0);
+    });
+
+    with_table(|table| die(table, child, DeathReason::new()));
+    with_table(|table| {
+        let idx = table.slot_of(child).expect("child has a slot");
+        assert_eq!(table.procs[idx].state, State::Dead);
+    });
+    reap(child);
+
+    with_table(|table| {
+        assert!(table.slot_of(child).is_none());
+    });
+
+    reset_for_test();
+}
+
+/// A parent that dies frees a zombie child it has left behind: the
+/// child's slot was reaped and waits for a parent that will never
+/// collect it, so the parent's death frees the slot instead.  A child
+/// the scheduler has not reaped yet keeps its slot until its own reap
+/// finds its parent gone.
+#[test]
+fn a_dying_parent_frees_its_zombie_children() {
+    let _guard = lock_for_test();
+    reset_for_test();
+
+    let parent = kproc("parent", noop, 0);
+    assert_eq!(pick_next(), Some(parent));
+    let reaped = kproc("reaped", noop, 0);
+    let un_reaped = kproc("unreaped", noop, 0);
+
+    with_table(|table| die(table, reaped, DeathReason::new()));
+    reap(reaped);
+    with_table(|table| {
+        let idx = table.slot_of(reaped).expect("zombie child has a slot");
+        assert_eq!(table.procs[idx].state, State::Zombie);
+    });
+
+    with_table(|table| die(table, un_reaped, DeathReason::new()));
+    with_table(|table| die(table, parent, DeathReason::new()));
+
+    with_table(|table| {
+        assert!(table.slot_of(reaped).is_none());
+        let idx = table.slot_of(un_reaped).expect("un-reaped child has a slot");
+        assert_eq!(table.procs[idx].state, State::Zombie);
+        assert_eq!(table.procs[idx].parent, 0);
+    });
+
+    reap(un_reaped);
+    with_table(|table| {
+        assert!(table.slot_of(un_reaped).is_none());
+    });
+
+    reset_for_test();
+}

@@ -1,0 +1,331 @@
+use super::*;
+use crate::chan::Chan;
+use alloc::sync::Arc;
+
+/// Open the file the path at `path`, a pointer, and `len` its byte length
+/// names, with `mode`, and return the new descriptor, or [`ERR`]: the
+/// path is cleaned against the caller's current directory and walked
+/// from the root by [`walk_path`], the file's device opens it, and the
+/// process's descriptor group takes the Chan.
+pub(super) fn open(path: u64, len: u64, mode: u64) -> u64 {
+    let chan = match walk_path(path, len) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    if let Err(err) = crate::dev::open(&chan, mode) {
+        return failed(err);
+    }
+    match crate::proc::current_fds() {
+        Some(fdg) => match fdg.alloc(&chan) {
+            Ok(fd) => fd as u64,
+            Err(err) => failed(err),
+        },
+        None => failed(crate::dev::ERR_BADFD),
+    }
+}
+
+/// The Chan of the file the path at `path`, a pointer, and `len` its byte
+/// length names: the kernel copies the bytes in, cleans the path against
+/// the running process's current directory — a process that holds none,
+/// which cleans against `/` — and walks the result from the root.  The
+/// path holds at most [`PATH_MAX`](crate::dev::PATH_MAX) bytes, and the
+/// clean result cannot rise above `/`, so `..` above the root stays at
+/// the root.
+pub(super) fn walk_path(path: u64, len: u64) -> crate::Result<Arc<Chan>> {
+    if len == 0 || len > crate::dev::PATH_MAX as u64 {
+        return Err(crate::dev::ERR_BADPATH);
+    }
+    let len = len as usize;
+    let mut raw = [0u8; crate::dev::PATH_MAX];
+    if crate::umem::copy_in(path as usize, &mut raw[..len]).is_err() {
+        return Err(crate::dev::ERR_BADADDR);
+    }
+    let cwd = crate::proc::current_cwd();
+    let dir: &[u8] = match &cwd {
+        Some(cwd) => cwd.name(),
+        None => b"/",
+    };
+    let mut clean = [0u8; crate::dev::PATH_MAX];
+    let clean = crate::path::clean(&raw[..len], dir, &mut clean)?;
+    crate::devroot::lookup(clean)
+}
+
+/// Write the stat record of the file the path at `path`, a pointer, and
+/// `len` its byte length names — cleaned against the caller's current
+/// directory and walked from the root — into the buffer at `buf`, at most
+/// the number of bytes in `buflen`, and return the record's length, or
+/// [`ERR`]: the device writes the record into a kernel buffer of at most
+/// [`RECORD_MAX`](crate::dev::RECORD_MAX) bytes and the call copies what
+/// it wrote out, so a buffer too small for the record fails the encode
+/// and a bad pointer loses nothing.
+pub(super) fn stath(path: u64, len: u64, buf: u64, buflen: u64) -> u64 {
+    let chan = match walk_path(path, len) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    stat_into(&chan, buf, buflen)
+}
+
+/// Write the stat record of the file the descriptor `fd` names into the
+/// buffer at `buf`, at most the number of bytes in `buflen`, and return
+/// the record's length, or [`ERR`]: the call writes the record through
+/// [`stat_into`], like the `stath` call.
+pub(super) fn fstat(fd: u64, buf: u64, buflen: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    stat_into(&chan, buf, buflen)
+}
+
+/// Write the stat record of the file `chan` names into the buffer at
+/// `buf`, at most `buflen` bytes, and return the record's length, or
+/// [`ERR`]: the device writes the record into a kernel buffer capped at
+/// [`RECORD_MAX`](crate::dev::RECORD_MAX) bytes — the most a record
+/// holds — and a buffer smaller than the record fails the device's
+/// encode, so the call never copies a partial record out.
+fn stat_into(chan: &Arc<Chan>, buf: u64, buflen: u64) -> u64 {
+    let len = (buflen as usize).min(crate::dev::RECORD_MAX);
+    let mut kbuf = [0u8; crate::dev::RECORD_MAX];
+    let n = match crate::dev::stat(chan, &mut kbuf[..len]) {
+        Ok(n) => n,
+        Err(err) => return failed(err),
+    };
+    match crate::umem::copy_out(buf as usize, &kbuf[..n]) {
+        Ok(()) => n as u64,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
+
+/// Make the directory the path at `path`, a pointer, and `len` its byte
+/// length names — cleaned against the caller's current directory and
+/// walked from the root — the caller's current directory, and return 0
+/// or [`ERR`]: a path that names no file fails the walk and one that
+/// names a file that is not a directory fails the directory check, and
+/// the directory the process left drops with the slot's old reference
+/// out, as [`set_cwd`](crate::proc::set_cwd) says.
+pub(super) fn chdir(path: u64, len: u64) -> u64 {
+    let chan = match walk_path(path, len) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    if !chan.qid().is_dir() {
+        return failed(crate::dev::ERR_NOTDIR);
+    }
+    crate::proc::set_cwd(chan);
+    0
+}
+
+/// Close the descriptor `fd` and return 0, or [`ERR`] when it names no
+/// open file: the Chan leaves the process's descriptor group, and it
+/// closes with the group when the last process holding it ends.
+pub(super) fn close(fd: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    match fdg.close(fd) {
+        Ok(()) => 0,
+        Err(err) => failed(err),
+    }
+}
+
+/// Write the path of the file the descriptor `fd` names into the buffer
+/// at `buf`, a pointer, and `len` its byte length, returning the number
+/// of bytes written, or [`ERR`]: the path is the name the walk gave the
+/// Chan, absolute and whole, truncated to what fits, as the `errstr`
+/// call truncates its string.
+pub(super) fn fd2path(fd: u64, buf: u64, len: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    let name = chan.name();
+    let n = name.len().min(len as usize);
+    match crate::umem::copy_out(buf as usize, &name[..n]) {
+        Ok(()) => n as u64,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
+
+/// Put the Chan the descriptor `oldfd` names into the descriptor `newfd`
+/// — -1, `u64::MAX`, meaning the lowest free one — and return the
+/// descriptor it took, or [`ERR`]: a descriptor that was open in the
+/// slot closes, its Chan leaving the slot under the group's lock and
+/// dropping after the lock is released, as [`FdGroup::dup`] says.
+pub(super) fn dup(oldfd: u64, newfd: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    match fdg.dup(oldfd, newfd) {
+        Ok(fd) => fd as u64,
+        Err(err) => failed(err),
+    }
+}
+
+/// Read at most `len` bytes from the file the descriptor `fd` names into
+/// the buffer at `buf`, returning the number read, or [`ERR`]: an offset
+/// of -1 reads at the Chan's own offset and advances it by what the read
+/// moved, and any other offset reads there and leaves the Chan's own
+/// offset alone, as Plan 9's pread does.  On a directory an explicit
+/// offset reads at offset 0 or at the Chan's own offset, the only offsets
+/// that keep the record stream aligned, and any other fails.  A request
+/// longer than [`IOUNIT`] is a short read of at most that many bytes,
+/// which callers that need more loop over.  The whole buffer is checked
+/// writable before the device is read, so a bad pointer loses nothing; the
+/// device fills an [`IOUNIT`] kernel buffer and the call copies what it
+/// read out.
+pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let len = transfer_len(len);
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    if crate::umem::check_writable(buf as usize, len).is_err() {
+        return failed(crate::dev::ERR_BADADDR);
+    }
+    let own = offset as i64 == -1;
+    if !own && chan.qid().is_dir() && offset != 0 && offset != chan.offset() {
+        return failed(crate::dev::ERR_BADARG);
+    }
+    let at = if own { chan.offset() } else { offset };
+    let mut iobuf = [0u8; IOUNIT];
+    let n = match crate::dev::read(&chan, at, &mut iobuf[..len]) {
+        Ok(n) => n,
+        Err(err) => return failed(err),
+    };
+    if own {
+        chan.advance(n as u64);
+    }
+    match crate::umem::copy_out(buf as usize, &iobuf[..n]) {
+        Ok(()) => n as u64,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
+
+/// The length a read or write request moves: a request longer than
+/// [`IOUNIT`] is a short transfer of at most that many bytes, and the
+/// checked copy and the range the device is served are both limited to
+/// it, so a larger request short-transfers instead of failing.
+pub(super) fn transfer_len(len: u64) -> usize {
+    len.min(IOUNIT as u64) as usize
+}
+
+/// Write at most `len` bytes from the buffer at `buf` to the file the
+/// descriptor `fd` names, returning the number written, or [`ERR`]: an
+/// offset of -1 writes at the Chan's own offset and advances it by what
+/// the write moved, and any other offset writes there and leaves the
+/// Chan's own offset alone, as Plan 9's pwrite does.  A request longer
+/// than [`IOUNIT`] is a short write of at most that many bytes, which
+/// callers that need more loop over.  The call copies the bytes in
+/// through an [`IOUNIT`] kernel buffer before it asks the device to
+/// write them.
+pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let len = transfer_len(len);
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    let own = offset as i64 == -1;
+    let at = if own { chan.offset() } else { offset };
+    let mut iobuf = [0u8; IOUNIT];
+    if crate::umem::copy_in(buf as usize, &mut iobuf[..len]).is_err() {
+        return failed(crate::dev::ERR_BADADDR);
+    }
+    match crate::dev::write(&chan, at, &iobuf[..len]) {
+        Ok(n) => {
+            if own {
+                chan.advance(n as u64);
+            }
+            n as u64
+        }
+        Err(err) => failed(err),
+    }
+}
+
+/// Move the offset of the file the descriptor `fd` names by `offset`, the
+/// signed move, measured from where `whence` says — [`SEEK_SET`] from the
+/// start, [`SEEK_CUR`] from the current offset — and return the new
+/// offset, or [`ERR`].  On a directory a seek succeeds only as a rewind
+/// to offset 0, the only offset that keeps the record stream aligned, and
+/// any other move fails.  Seeking from the end of a file needs the file's
+/// length, which these devices do not serve, so [`SEEK_END`] fails.
+pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    match seek_from(chan.offset(), offset as i64, whence) {
+        Ok(new) => {
+            if chan.qid().is_dir() && new != 0 {
+                return failed(crate::dev::ERR_BADARG);
+            }
+            chan.set_offset(new);
+            new
+        }
+        Err(err) => failed(err),
+    }
+}
+
+/// The offset a seek from `at` by the signed `offset` gives, or an error:
+/// [`SEEK_SET`] sets it to `offset`, which must not be negative, and
+/// [`SEEK_CUR`] moves it by `offset`, refusing a move before the start or
+/// one that would overflow the offset.  [`SEEK_END`] fails: the end of a
+/// file has no length to measure from here.  Any other whence is a bad
+/// argument.
+pub(super) fn seek_from(at: u64, offset: i64, whence: u64) -> crate::Result<u64> {
+    match whence {
+        SEEK_SET => {
+            if offset < 0 {
+                Err(crate::dev::ERR_BADARG)
+            } else {
+                Ok(offset as u64)
+            }
+        }
+        SEEK_CUR => {
+            if offset < 0 {
+                let back = offset.unsigned_abs();
+                if back > at { Err(crate::dev::ERR_BADARG) } else { Ok(at - back) }
+            } else {
+                at.checked_add(offset as u64).ok_or(crate::dev::ERR_BADARG)
+            }
+        }
+        SEEK_END => Err(crate::dev::ERR_UNSUPPORTED),
+        _ => Err(crate::dev::ERR_BADARG),
+    }
+}
+
+/// Copy the process's last error string into the buffer at `buf`, a
+/// pointer, and `len` its byte length, returning the number of bytes
+/// copied, or [`ERR`] when the buffer fails the checked copy-out: the
+/// string is truncated to what fits, so a short buffer still gets its
+/// bytes.
+pub(super) fn errstr(buf: u64, len: u64) -> u64 {
+    let err = crate::proc::current_errstr();
+    let bytes = err.as_bytes();
+    let n = bytes.len().min(len as usize);
+    match crate::umem::copy_out(buf as usize, &bytes[..n]) {
+        Ok(()) => n as u64,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
