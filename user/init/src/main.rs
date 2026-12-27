@@ -1521,6 +1521,10 @@ fn check_screen() {
     }
     check_text(&screen);
     run("/boot/bin/screentest", &[], "");
+    let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
+        libr9::exits("init: /dev/fb stayed open after screentest")
+    };
+    libr9::close(fb);
 }
 
 /// The pixels of `r9` in the font of `fbtext`.
@@ -2496,8 +2500,10 @@ fn union_reader(bin: u64) -> ! {
 
 /// Run the program at `path` with `args` in a child that shares the name
 /// space, and check that it exits with `want`.
+/// The program has its own copy of the descriptors, so what it leaves open closes
+/// with it.
 fn run(path: &str, args: &[&str], want: &str) {
-    match libr9::rfork(libr9::RFPROC) {
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
         Some(libr9::Forked::Child) => {
             libr9::exec(path, args);
             libr9::exits("the exec failed")
