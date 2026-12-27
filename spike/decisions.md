@@ -34,3 +34,27 @@ A string argument is a pointer and a byte length, not a null-terminated
 string. Rust strings carry their length and no terminator, so this needs
 no copy in the user library and no scan in the kernel. Plan 9's calls are
 the model for what exists, not for the C calling convention.
+
+## 14. Path names are lexical
+
+A path is cleaned before it is walked: `.` and `..` are resolved against
+the name the current directory was reached by, and no device is asked for
+a parent. This is Plan 9's later behaviour (Pike, "Lexical File Names in
+Plan 9"), taken from the start because it keeps `..` out of every device
+and out of the mount table.
+
+## 15. Reads and writes go through a kernel buffer
+
+A read or write system call moves at most `IOUNIT` (8 KiB) through a
+kernel buffer and the checked copy; a longer request is a short read or
+write. Devices never see a user pointer. It costs a copy; it keeps user
+memory checks in one place.
+
+## 16. R9O-49 stays open and is not fixed in the spike
+
+The future-incompatibility warning is in the toolchain's own `core`,
+rebuilt from source against target files that turn off `neon` (aarch64)
+and `sse` (x86-64) for a kernel without FP. No r9 code triggers it, and
+the report is already silenced in `.cargo/config.toml`. Fixing it means
+changing how the soft-float targets are declared, which is a toolchain
+question for Graham, not spike work.

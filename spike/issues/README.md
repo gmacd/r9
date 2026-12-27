@@ -24,6 +24,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | [R9O-40](R9O-40.md) | check and clippy analyse a different target from build | No priority | Build and CI | unassigned |
 | [R9O-43](R9O-43.md) | Editing a kernel.ld template doesn't trigger a relink | No priority | Build and CI | unassigned |
 | [R9O-46](R9O-46.md) | QEMU invocation quirks in xtask | No priority | Build and CI | unassigned |
+| [R9O-49](R9O-49.md) | Code that a future Rust will reject | No priority | x86-64 | not planned (decision 16) |
 | [R9O-52](R9O-52.md) | Boot identity map is a 1 GiB writable block that stays live until the first user process | Medium | aarch64 | unassigned |
 | [R9O-53](R9O-53.md) | map_phys_range leaves earlier pages mapped when it fails partway | No priority | aarch64 | unassigned |
 | [R9O-54](R9O-54.md) | Boot writes data with the MMU off but doesn't invalidate the caches before reading it cacheable | No priority | aarch64 | H1 (done) |

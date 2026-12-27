@@ -89,6 +89,22 @@ and this file is updated.
   the host. H2 put the stock tree in the repository.
 - Scheduling changes now need `spike/stress.sh`, not one gate run.
 
+### After M4 (2026-12-27)
+
+- M4 closed with eight subtasks. A program built from `user/` is loaded
+  from ELF, runs at EL0, forks, waits, grows its heap and sleeps. `init`
+  is the test: the boot check fails if any of its checks do, or if running
+  it leaks a page.
+- M5 planned in `milestones/M5.md` with eight subtasks. It takes `exec`
+  and the boot file archive, and ends with a ramfs server in user space
+  mounted over 9P, which was listed under M6 or later before.
+- M6 gains notes (Plan 9's signals): the interrupt key and `kill` need
+  them. M6 is then `rc`, the commands, and boot to a shell.
+- M9 needs the segment device for shared window buffers and FP for user
+  programs (S-4). Unchanged otherwise.
+- R9O-49 is established and left open (decision 16).
+- No change to the order of M7 to M12.
+
 ### Hardware track (2026-12-26)
 
 - H3 merged: `cargo xtask netboot --serve` replaces dnsmasq. Graham proved
