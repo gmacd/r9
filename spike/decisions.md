@@ -83,3 +83,13 @@ the messages the same way, so r9 can talk to other 9P2000 systems (a
 host file server over virtio is the likely first one). No 9P2000.u or
 .L extensions.
 
+## 20. A server's error text goes to the process, not through the kernel's error type
+
+Kernel errors are `&'static str` and some code decides by them
+(`ERR_NOMEM`, `ERR_SHORT`). A mounted server's Rerror text is neither
+static nor the kernel's. The mount device copies it into the calling
+process's error string and returns one marker error that means "the
+text is already there"; the system-call layer leaves the string alone
+for that marker. No device signature changes, and a server's "out of
+memory" is never taken for the kernel's.
+
