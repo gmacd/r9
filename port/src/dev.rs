@@ -198,8 +198,8 @@ pub struct Device {
 
 /// The device table, by the letter the device goes by: `r` is the root,
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
-/// open descriptors and `s` is the posted files.  A Chan names its device by
-/// its index here.
+/// open descriptors, `s` is the posted files and `w` is the watchdog.  A Chan
+/// names its device by its index here.
 /// The test build holds one more device, `t`, whose close the test of
 /// the Chan's drop counts.
 pub static DEVICES: &[Device] = &[
@@ -209,6 +209,7 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'e', dev: &crate::devenv::Env },
     Device { letter: b'd', dev: &crate::devdup::Dup },
     Device { letter: b's', dev: &crate::devsrv::Srv },
+    Device { letter: b'w', dev: &crate::devwd::WATCHDOG },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -231,9 +232,12 @@ pub const DUP: usize = 4;
 /// The index of the posted files' device in [`DEVICES`].
 pub const SRV: usize = 5;
 
+/// The index of the watchdog device in [`DEVICES`].
+pub const WATCHDOG: usize = 6;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 6;
+pub const COUNTING: usize = 7;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.

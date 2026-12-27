@@ -22,6 +22,7 @@ pub mod devenv;
 pub mod devpipe;
 pub mod devroot;
 pub mod devsrv;
+pub mod devwd;
 pub mod elf;
 pub mod fd;
 pub mod fdt;

@@ -218,7 +218,7 @@ fn opens_of_a_mount_point_have_their_own_offsets() {
     let read = |fd| dispatch(PREAD, [fd, buf, len, u64::MAX, 0, 0], 0);
     let n = read(first);
     assert!(n != 0 && n != ERR);
-    assert_eq!(read(first), 0);
+    while read(first) != 0 {}
     assert_eq!(read(second), n);
 }
 

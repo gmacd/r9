@@ -2,9 +2,10 @@
 //! management block that resets the board when it runs out.
 //!
 //! [`arm_early`] starts it among the kernel's first steps, so a hang anywhere
-//! after that resets the board.  [`start`] makes a kernel process that restarts
-//! the countdown once a second, so it runs out if interrupts, the timer or the
-//! scheduler stop.  After a panic, the panic handler keeps it from running out,
+//! after that resets the board.  [`start`] gives the countdown to the watchdog
+//! device, [`port::devwd`], and makes a kernel process that has the device
+//! restart it once a second, so it runs out if interrupts, the timer or the
+//! scheduler stop.  A program can take that over, or stop the countdown.  After a panic, the panic handler keeps it from running out,
 //! so that the message can be read.
 //!
 //! Neither does so until [`allow_feeding`] is called.  On a machine whose
@@ -20,6 +21,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use port::devwd::Countdown;
 use port::fdt::DeviceTree;
 use port::mem::PhysRange;
 use port::once::Once;
@@ -76,6 +78,12 @@ fn rstc_value(current: u32) -> u32 {
     PM_PASSWORD | (current & !0xff00_0000 & !PM_RSTC_WRCFG) | PM_RSTC_WRCFG_FULL_RESET
 }
 
+/// The value that makes the end of the countdown do nothing, given the
+/// register's present value.
+fn rstc_off_value(current: u32) -> u32 {
+    PM_PASSWORD | (current & !0xff00_0000 & !PM_RSTC_WRCFG)
+}
+
 /// Start the countdown, with the MMU still off, if the board has the watchdog.
 #[unsafe(no_mangle)]
 pub extern "C" fn arm_early(dtb_pa: u64) {
@@ -117,6 +125,34 @@ pub fn allow_feeding() {
     FEEDING_ALLOWED.store(true, Ordering::Relaxed);
 }
 
+/// The watchdog device's countdown, once the registers are mapped.
+struct PiCountdown;
+
+impl PiCountdown {
+    /// Set what happens at the end of the countdown to what `value` makes of the
+    /// control register.
+    fn control(&self, value: fn(u32) -> u32) {
+        if let Some(regs) = WATCHDOG.get() {
+            regs.write32(PM_RSTC, value(regs.read32(PM_RSTC)));
+        }
+    }
+}
+
+impl Countdown for PiCountdown {
+    fn start(&self) {
+        feed();
+        self.control(rstc_value);
+    }
+
+    fn restart(&self) {
+        feed();
+    }
+
+    fn stop(&self) {
+        self.control(rstc_off_value);
+    }
+}
+
 /// Start the countdown again, if [`allow_feeding`] has been called.
 pub fn feed() {
     if FEEDING_ALLOWED.load(Ordering::Relaxed)
@@ -126,16 +162,18 @@ pub fn feed() {
     }
 }
 
-/// Make the kernel process that calls [`feed`].
+/// Hand the countdown to the watchdog device, and make the kernel process that
+/// keeps it alive.
 pub fn start() {
     if WATCHDOG.get().is_some() {
+        port::devwd::WATCHDOG.register(&PiCountdown);
         port::proc::kproc("watchdog", feed_forever, 0);
     }
 }
 
 fn feed_forever(_arg: usize) {
     loop {
-        feed();
+        port::devwd::WATCHDOG.keep_alive();
         port::sleep::sleep_ms(FEED_MS);
     }
 }
@@ -165,6 +203,11 @@ mod tests {
         allow_feeding();
         feed();
         assert_eq!(regs.read32(PM_WDOG), wdog_value());
+
+        PiCountdown.start();
+        assert_eq!(regs.read32(PM_RSTC), 0x5a00_0020);
+        PiCountdown.stop();
+        assert_eq!(regs.read32(PM_RSTC), 0x5a00_0000);
     }
 
     #[test]
@@ -175,5 +218,6 @@ mod tests {
         // The password replaces what is read, and other bits are kept.
         assert_eq!(rstc_value(0x0000_0102), 0x5a00_0122);
         assert_eq!(rstc_value(0xff00_0132), 0x5a00_0122);
+        assert_eq!(rstc_off_value(0xff00_0132), 0x5a00_0102);
     }
 }

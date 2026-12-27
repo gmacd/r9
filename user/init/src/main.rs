@@ -95,9 +95,9 @@ const STAT_BUF_LEN: usize = 41 + 4 * (256 + 1);
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;
 
-/// The files the console's `/dev` directory holds, in the order the
-/// directory's read lists them.
-const DEV_FILES: [&str; 3] = ["cons", "null", "zero"];
+/// The files `/dev` holds, the console's and then the watchdog's, in the order
+/// its read lists them.
+const DEV_FILES: [&str; 4] = ["cons", "null", "zero", "wdctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
 const BOOT_PROGRAMS: [&str; 5] = ["bind", "cat", "echo", "init", "unmount"];
@@ -138,6 +138,7 @@ extern "C" fn main() {
     check_fd();
     check_srv();
     check_namespace();
+    check_watchdog();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -676,8 +677,7 @@ fn check_stat_dev_is_dir() {
     }
 }
 
-/// Reading `/dev` lists exactly `cons`, `null` and `zero`, in the
-/// device's order: the directory read yields the records of the
+/// Reading `/dev` lists exactly [`DEV_FILES`], in order: the directory read yields the records of the
 /// directory's children until the end.
 fn check_dev_lists_its_files() {
     let dev = match libr9::open("/dev", libr9::OREAD) {
@@ -698,7 +698,7 @@ fn check_dev_lists_its_files() {
         libr9::exits("init: reading /dev failed");
     }
     if got != DEV_FILES.len() || wrong {
-        libr9::exits("init: /dev did not list exactly cons, null and zero");
+        libr9::exits("init: /dev did not list exactly its files");
     }
     if !libr9::close(dev) {
         libr9::exits("init: close of /dev failed");
@@ -1478,6 +1478,23 @@ fn check_env() {
     libr9::println!("env: ok");
 }
 
+/// `/dev/wdctl` says that the watchdog is enabled, or nothing on a machine
+/// without one, and refuses a message it doesn't know.
+fn check_watchdog() {
+    let Some(wdctl) = libr9::open("/dev/wdctl", libr9::ORDWR) else {
+        libr9::exits("init: the open of /dev/wdctl failed")
+    };
+    let mut buf = [0u8; 64];
+    match libr9::pread(wdctl, &mut buf, 0).map(|n| &buf[..n]) {
+        Some(b"") => {}
+        Some(line) if line.starts_with(b"enabled ") && line.ends_with(b" restarts\n") => {}
+        _ => libr9::exits("init: /dev/wdctl did not read as it should"),
+    }
+    if libr9::write(wdctl, b"nonsense").is_some() || !libr9::close(wdctl) {
+        libr9::exits("init: /dev/wdctl took a message it doesn't know");
+    }
+}
+
 /// Whether the variable `name` holds `want`, or is not there for `None`.
 fn env_is(name: &str, want: Option<&str>) -> bool {
     let mut buf = [0u8; ENV_BUF_LEN];
@@ -1867,10 +1884,10 @@ fn check_no_walk_through_a_file() {
 }
 
 /// `/bin` through the commands: `bind` puts the archive's programs there and
-/// then the console's files after them, and a read lists the one and then the
+/// then the files of `/dev` after them, and a read lists the one and then the
 /// other.  An `unmount` with an empty name is refused and takes nothing,
-/// `unmount /dev /bin` takes the console's files away again, `bind -bc` puts
-/// them first, `unmount /bin` empties it, and one more is refused.
+/// `unmount /dev /bin` takes the first member of `/dev`, the console, away
+/// again and `unmount '#w' /bin` the watchdog, `bind -bc` puts both first, `unmount /bin` empties it, and one more is refused.
 fn check_bind_and_unmount_commands() {
     run("/boot/bin/bind", &["/boot/bin", "/bin"], "");
     run("/boot/bin/bind", &["-a", "/dev", "/bin"], "");
@@ -1880,6 +1897,7 @@ fn check_bind_and_unmount_commands() {
     check_command_usage();
     check_bin_lists(&[&BOOT_PROGRAMS, &DEV_FILES]);
     run("/bin/unmount", &["/dev", "/bin"], "");
+    run("/bin/unmount", &["#w", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {
         libr9::exits("init: /bin/cons survived the unmount");
