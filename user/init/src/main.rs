@@ -1,7 +1,7 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep, nsec and stat checks — each leaving the data segment
-//! where it found it — then forks four children — one exits `one`, one
+//! the brk, sleep, nsec, stat and boot archive checks — each leaving the
+//! data segment where it found it — then forks four children — one exits `one`, one
 //! `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
 //! static, checks it sees the value the fork copied, changes its own copy
@@ -74,8 +74,8 @@ const ROOT_DIRS: [&str; 9] = ["dev", "boot", "bin", "tmp", "env", "proc", "fd", 
 const ECHO_PREFIX: &[u8] = b"echo: ";
 
 /// The program's main: the runtime's `_start` calls it.  It prints
-/// `init: hello`, runs the file-descriptor, brk, sleep, nsec and stat
-/// checks, then the fork test.  Each child of the fork test goes on from
+/// `init: hello`, runs the file-descriptor, brk, sleep, nsec, stat and
+/// boot archive checks, then the fork test.  Each child of the fork test goes on from
 /// the call that made it, so the call site is the child's role: the first
 /// fork's child exits `one`, the second's `two`, the third's runs the
 /// third child, the fourth's the fourth; the maker goes on to the next
@@ -88,6 +88,7 @@ extern "C" fn main() {
     check_sleep_and_nsec();
     check_preemption();
     check_stat();
+    check_boot();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -628,6 +629,96 @@ fn check_dup_replaces() {
     }
     if !libr9::close(zero) {
         libr9::exits("init: the close after the replacing dup failed");
+    }
+}
+
+/// The boot archive and exec checks: the stat of `/boot/bin/echo` gives
+/// its length, reading `/boot/lib/motd` gives the line, the archive
+/// refuses a write, the execs that cannot succeed fail and leave init
+/// running, and a child that execs `/boot/bin/echo` prints the line and
+/// exits with an empty message.  The checks print nothing of their own:
+/// only the child's exec prints.
+fn check_boot() {
+    check_boot_stat();
+    check_boot_motd();
+    check_boot_failed_execs();
+    check_boot_exec_echo();
+}
+
+/// The stat of `/boot/bin/echo` gives its length: the record names the
+/// program, is not a directory, and carries its length.
+fn check_boot_stat() {
+    let mut buf = [0u8; STAT_BUF_LEN];
+    let n = match libr9::stat("/boot/bin/echo", &mut buf) {
+        Some(n) => n,
+        None => libr9::exits("init: stat of /boot/bin/echo failed"),
+    };
+    match libr9::Stat::decode(&buf[..n]) {
+        Ok(st) if st.name == "echo" && st.mode & libr9::DMDIR == 0 && st.length > 0 => {}
+        _ => libr9::exits("init: the stat of /boot/bin/echo was wrong"),
+    }
+}
+
+/// Reading `/boot/lib/motd` gives the line: the file holds one line of
+/// text and the read returns it whole, ending at the newline; the open
+/// for writing is refused, for the archive is read-only.
+fn check_boot_motd() {
+    let motd = match libr9::open("/boot/lib/motd", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: open of /boot/lib/motd failed"),
+    };
+    let mut buf = [0u8; 256];
+    match libr9::read(motd, &mut buf) {
+        Some(n) if n > 0 && buf[n - 1] == b'\n' => {}
+        _ => libr9::exits("init: reading /boot/lib/motd did not give the line"),
+    }
+    if !libr9::close(motd) {
+        libr9::exits("init: close of /boot/lib/motd failed");
+    }
+    if libr9::open("/boot/lib/motd", libr9::OWRITE).is_some() {
+        libr9::exits("init: the open of /boot/lib/motd for writing did not fail");
+    }
+}
+
+/// The execs that cannot succeed fail and leave init running: a missing
+/// file, `/boot/lib/motd` — not an executable image — and the `/boot/bin`
+/// directory each come back refused, with the error string set.
+fn check_boot_failed_execs() {
+    check_failed_exec("/boot/bin/no-such-program");
+    check_failed_exec("/boot/lib/motd");
+    check_failed_exec("/boot/bin");
+}
+
+/// One exec that must fail: the call comes back — a success replaces the
+/// process and never returns — the error string the process carries is a
+/// non-empty string, and init goes on.
+fn check_failed_exec(path: &str) {
+    libr9::exec(path, &[]);
+    let mut err = [0u8; ERR_BUF_LEN];
+    match libr9::errstr(&mut err) {
+        Some(s) if !s.is_empty() => {}
+        _ => libr9::exits("init: the errstr after a failed exec was empty"),
+    }
+}
+
+/// A child that execs `/boot/bin/echo` with `hello`, `from`, `exec`:
+/// echo prints the arguments after its name, space-separated, and exits
+/// with an empty message; the maker waits for it, so the line goes out
+/// before the checks that follow.
+fn check_boot_exec_echo() {
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            libr9::exec("/boot/bin/echo", &["hello", "from", "exec"]);
+            libr9::exits("init: the exec of /boot/bin/echo failed")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "") => {}
+                _ => libr9::exits("init: the exec child did not exit with an empty message"),
+            }
+        }
+        None => libr9::exits("init: the exec fork failed"),
     }
 }
 

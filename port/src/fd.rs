@@ -97,6 +97,28 @@ impl FdGroup {
         if chan.is_some() { Ok(()) } else { Err(ERR_BADFD) }
     }
 
+    /// Close every descriptor whose Chan was opened with a mode carrying
+    /// the flag bit `flag`, as an exec does with the descriptors opened with
+    /// the close-on-exec flag that the new program does not inherit.  The
+    /// Chans leave their slots under the lock and drop after releasing it,
+    /// as [`FdGroup::close`] does, so a device's close, which may sleep,
+    /// runs with no lock held.
+    pub fn close_flagged(&self, flag: u64) {
+        let mut taken: [Option<Arc<Chan>>; NFD] = [const { None }; NFD];
+        self.fds.with(|fds| {
+            for (slot, chan) in taken.iter_mut().zip(fds.iter_mut()) {
+                let flagged = match chan.as_ref() {
+                    Some(chan) => chan.mode() & flag != 0,
+                    None => false,
+                };
+                if flagged {
+                    *slot = chan.take();
+                }
+            }
+        });
+        drop(taken);
+    }
+
     /// Put the Chan the descriptor `oldfd` names into the descriptor
     /// `newfd`, returning the slot: a `newfd` of -1 — `u64::MAX` — takes
     /// the lowest free slot, and a `newfd` naming an open descriptor

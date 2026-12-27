@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod allocator;
 pub mod arch;
 pub mod bitmapalloc;
+pub mod bootfs;
 pub mod chan;
 pub mod cons;
 pub mod dat;

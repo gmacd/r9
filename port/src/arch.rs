@@ -97,6 +97,7 @@ unsafe extern "Rust" {
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
     fn arch_enter_user(entry: usize, sp: usize);
+    fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize);
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
     fn arch_enter_user_state(handle: usize);
@@ -243,6 +244,9 @@ unsafe fn arch_enter_user_state(_handle: usize) {}
 
 #[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
+
+#[cfg(test)]
+unsafe fn arch_enter_user_args(_entry: usize, _sp: usize, _argc: usize, _argv: usize) {}
 
 /// Mask interrupts, returning their previous state.
 pub fn splhi() -> IntrStatus {
@@ -404,6 +408,22 @@ pub fn aspace_kernel() {
 pub unsafe fn enter_user(entry: usize, sp: usize) {
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user(entry, sp) };
+}
+
+/// Enter the user mode at the user address `entry`, with the user stack
+/// pointer `sp`, starting the program with `argc` arguments: the machine
+/// holds the argument count in x0 and the user address of the (pointer,
+/// length) pair array in x1, and every other general register is cleared.
+/// This never returns to the caller: the machine runs user code until an
+/// exception takes it back to the kernel, which returns through the trap
+/// frame.
+///
+/// # Safety
+/// The process's user address space must be the one loaded, and `entry`,
+/// `sp` and the pair array at `argv` must name addresses mapped in it.
+pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
+    // SAFETY: as the function's safety comment says.
+    unsafe { arch_enter_user_args(entry, sp, argc, argv) };
 }
 
 /// Make the saved user state a child of the running process starts from:

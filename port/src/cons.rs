@@ -22,10 +22,11 @@
 //! [`LINE_LEN`] bytes keeps its first [`LINE_LEN`] bytes.
 
 use crate::chan::{Chan, Qid};
-use crate::dev::{self, Dev, ERR_NOENT, ERR_UNSUPPORTED};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED};
 use crate::devcons;
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
+use crate::syscall::{ORDWR, OREAD, OWRITE};
 
 /// The console device: the files of `#c`.
 pub struct Console;
@@ -81,7 +82,13 @@ impl Dev for Console {
     }
 
     fn open(&self, chan: &Chan, mode: u64) -> crate::Result<()> {
-        if chan.qid().is_dir() { dev::open_directory(mode) } else { Ok(()) }
+        if chan.qid().is_dir() {
+            dev::open_directory(mode)
+        } else if mode == OREAD || mode == OWRITE || mode == ORDWR {
+            Ok(())
+        } else {
+            Err(ERR_BADARG)
+        }
     }
 
     fn close(&self, _chan: &Chan) -> crate::Result<()> {

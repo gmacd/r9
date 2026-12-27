@@ -238,6 +238,12 @@ pub(crate) struct Proc {
     /// The user address and stack pointer a user process enters user mode
     /// at, kept until the process first runs.  A kernel process holds none.
     user_entry: Option<(usize, usize)>,
+    /// The argument count and the address of the argument array a user
+    /// process's entry takes in x0 and x1, kept until the process first
+    /// runs: the process the boot starts through [`load_image`] carries its
+    /// one argument this way.  A process made otherwise holds none and
+    /// enters with both registers zero, as [`crate::arch::enter_user`] does.
+    user_args: Option<(usize, usize)>,
     /// The machine's saved user state a child of [`rfork`] enters user
     /// mode from: the parent's register state with the call's return
     /// value zeroed, kept until the process first runs, which frees it.
@@ -300,6 +306,7 @@ impl Proc {
             parent: 0,
             entry: None,
             user_entry: None,
+            user_args: None,
             user_state: None,
             dying: false,
             reason: DeathReason::new(),
@@ -440,6 +447,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
+        proc.user_args = None;
         proc.user_state = None;
         proc.dying = false;
         proc.reason = DeathReason::new();
@@ -461,14 +469,12 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 
 /// Make a user process running at the user address `entry` with the user
 /// stack pointer `sp`, in the address space `aspace` with the segments
-/// `segments` and the file-descriptor group `fdg`: a free slot, a kernel
-/// stack and a context that starts [`proc_start`] on the stack, whose
-/// first run enters the machine's user mode through
-/// [`crate::arch::enter_user`] instead of running a kernel function.  The
-/// group is set before the process is queued, so it holds its
-/// descriptors when it first runs; a process made without one holds none.
-/// The process starts at `/` as its current directory.  The process is
-/// ready to run as soon as this returns.
+/// `segments` and the file-descriptor group `fdg`, entering user mode with
+/// no arguments: the entry takes a count of zero in x0 and a null
+/// pointer in x1.  The group is set before the process is queued, so it
+/// holds its descriptors when it first runs; a process made without one
+/// holds none.  The process starts at `/` as its current directory.  The
+/// process is ready to run as soon as this returns.
 /// Panics when the table or the kernel stacks are exhausted.
 pub fn uproc(
     name: &str,
@@ -477,6 +483,26 @@ pub fn uproc(
     entry: usize,
     sp: usize,
     fdg: Option<Arc<FdGroup>>,
+) -> Pid {
+    uproc_args(name, aspace, segments, entry, sp, fdg, None)
+}
+
+/// Make a user process running at the user address `entry` with the user
+/// stack pointer `sp`, in the address space `aspace` with the segments
+/// `segments` and the file-descriptor group `fdg`, whose first run enters
+/// the machine's user mode through [`crate::arch::enter_user_args`] with
+/// `args`, the argument count and the address of the argument array the
+/// entry takes in x0 and x1, or with no arguments when `args` is `None`.
+/// The rest is as [`uproc`] says.
+/// Panics when the table or the kernel stacks are exhausted.
+pub fn uproc_args(
+    name: &str,
+    aspace: AddrSpace,
+    segments: Segments,
+    entry: usize,
+    sp: usize,
+    fdg: Option<Arc<FdGroup>>,
+    args: Option<(usize, usize)>,
 ) -> Pid {
     TABLE.with(|table| {
         let idx = table.free_slot().expect("uproc: out of processes");
@@ -494,6 +520,7 @@ pub fn uproc(
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
         proc.user_entry = Some((entry, sp));
+        proc.user_args = args;
         proc.user_state = None;
         proc.dying = false;
         proc.reason = DeathReason::new();
@@ -568,6 +595,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;
+        proc.user_args = None;
         proc.user_state = Some(child_state);
         proc.dying = false;
         proc.reason = DeathReason::new();
@@ -604,29 +632,44 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     }
 }
 
-/// Make a user process from a static ELF64 image: parse the image, build
-/// an address space from its `PT_LOAD` segments and the user stack, copy
-/// the file bytes in, and enter the image at its entry with the stack
-/// pointer at the stack top, with the file-descriptor group `fdg` as its
-/// descriptors.  A segment that executes becomes a text segment, mapped
-/// read-execute and never writable, and filled through the text path;
-/// every other segment becomes a data segment, mapped read-write and
-/// never executable, and the tail of one whose memory size exceeds its
-/// file size is left zeroed by the mapping.  On any failure the address
-/// space built so far is freed and the error returned, and no process is
-/// made.  The stack pointer enters at the stack top, masked to a whole
-/// number of 16, which the stack top already is.  Panics when the process
-/// table or the kernel stacks are exhausted, as [`uproc`] does.
-pub fn spawn(name: &str, image: &[u8], fdg: Option<Arc<FdGroup>>) -> crate::Result<Pid> {
+/// The most arguments a process's entry takes: the `exec` call's limit,
+/// and the most the argument array placed at the top of a new stack holds.
+pub const MAX_ARGS: usize = 64;
+
+/// A user image loaded into a fresh address space: the space itself and
+/// the segments it holds, the address the program enters at, the stack
+/// pointer it enters with, and the argument count and argument array
+/// address its entry takes in x0 and x1.
+pub struct Loaded {
+    pub aspace: AddrSpace,
+    pub segments: Segments,
+    pub entry: usize,
+    pub sp: usize,
+    pub argc: usize,
+    pub argv: usize,
+}
+
+/// Load a static ELF64 image into a fresh address space: parse the image,
+/// build an address space from its `PT_LOAD` segments and the user stack,
+/// copy the file bytes in, and place `args` at the top of the new stack as
+/// an array of (pointer, length) pairs followed by the bytes themselves,
+/// the array below them and the stack pointer 16-byte aligned below both.
+/// A segment that executes becomes a text segment, mapped read-execute and
+/// never writable, and filled through the text path; every other segment
+/// becomes a data segment, mapped read-write and never executable, and the
+/// tail of one whose memory size exceeds its file size is left zeroed by
+/// the mapping.  On any failure the address space built so far is freed and
+/// the error returned.
+pub fn load_image(image: &[u8], args: &[&[u8]]) -> crate::Result<Loaded> {
     let exec = Executable::parse(image, MACHINE)?;
-    let aspace = aspace_make().ok_or("spawn: cannot make the address space")?;
+    let aspace = aspace_make().ok_or("load: cannot make the address space")?;
 
     let stack = Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
     let result = build_address_space(aspace, &exec).and_then(|mut segments| {
         push_bss(&mut segments)?;
-        segments.push(stack).map_err(|_| "spawn: no segment slot left for the stack")?;
+        segments.push(stack).map_err(|_| "load: no segment slot left for the stack")?;
         if !aspace_map(aspace, stack.base, stack.size(), stack.perms) {
-            return Err("spawn: cannot map the stack");
+            return Err("load: cannot map the stack");
         }
         Ok(segments)
     });
@@ -639,8 +682,93 @@ pub fn spawn(name: &str, image: &[u8], fdg: Option<Arc<FdGroup>>) -> crate::Resu
         }
     };
 
-    let sp = stack.top & !0xf;
-    Ok(uproc(name, aspace, segments, exec.entry(), sp, fdg))
+    let (sp, argc, argv) = match place_args(aspace, stack, args) {
+        Ok(placed) => placed,
+        Err(err) => {
+            aspace_free(aspace);
+            return Err(err);
+        }
+    };
+
+    Ok(Loaded { aspace, segments, entry: exec.entry(), sp, argc, argv })
+}
+
+/// Place `args` at the top of the new stack: each argument's bytes copied
+/// down from the stack top, then the array of (pointer, length) pairs
+/// below them, 16-byte aligned, and return the stack pointer — the array's
+/// address, 16-byte aligned — with the argument count and the array
+/// address.  An image with no arguments enters at the stack top, masked to
+/// a whole number of 16, which the stack top already is, with a count of
+/// zero.  The placement stays inside the stack segment, and one that would
+/// run off its bottom fails.
+fn place_args(
+    aspace: AddrSpace,
+    stack: Segment,
+    args: &[&[u8]],
+) -> crate::Result<(usize, usize, usize)> {
+    if args.is_empty() {
+        let sp = stack.top & !0xf;
+        return Ok((sp, 0, sp));
+    }
+    if args.len() > MAX_ARGS {
+        return Err("load: too many arguments");
+    }
+
+    let mut pos = stack.top;
+    let mut ptrs = [0usize; MAX_ARGS];
+    for (i, arg) in args.iter().enumerate() {
+        pos = pos
+            .checked_sub(arg.len())
+            .filter(|&pos| pos >= stack.base)
+            .ok_or("load: the arguments do not fit the stack")?;
+        if !arg.is_empty() && !aspace_copy_in(aspace, pos, arg) {
+            return Err("load: cannot copy the arguments");
+        }
+        ptrs[i] = pos;
+    }
+
+    let arr = pos
+        .checked_sub(args.len() * 2 * core::mem::size_of::<u64>())
+        .map(|arr| arr & !0xf)
+        .filter(|&arr| arr >= stack.base)
+        .ok_or("load: the arguments do not fit the stack")?;
+
+    let mut pairs = [0u8; MAX_ARGS * 2 * core::mem::size_of::<u64>()];
+    for (i, arg) in args.iter().enumerate() {
+        let pair = &mut pairs[i * 2 * core::mem::size_of::<u64>()..];
+        pair[..core::mem::size_of::<u64>()].copy_from_slice(&ptrs[i].to_le_bytes());
+        pair[core::mem::size_of::<u64>()..2 * core::mem::size_of::<u64>()]
+            .copy_from_slice(&(arg.len() as u64).to_le_bytes());
+    }
+    if !aspace_copy_in(aspace, arr, &pairs[..args.len() * 2 * core::mem::size_of::<u64>()]) {
+        return Err("load: cannot copy the argument array");
+    }
+
+    Ok((arr, args.len(), arr))
+}
+
+/// Give the running process a new image, as an exec does: the process keeps
+/// its identity, its descriptors and its parent, but takes `loaded`'s
+/// address space and segments and the name `name`.  The address space the
+/// process ran before comes back for the caller to free, and the caller must
+/// switch the machine to `loaded.aspace` before it enters the new image,
+/// since until then the machine still translates user addresses through the
+/// space the process ran before.  Panics when no process runs.
+pub fn replace_image(loaded: Loaded, name: &[u8]) -> AddrSpace {
+    let me = up().expect("replace_image: no process to replace");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("replace_image: process has no slot");
+        let proc = &mut table.procs[idx];
+        let old = proc
+            .aspace
+            .replace(loaded.aspace)
+            .expect("replace_image: process has no address space");
+        proc.segments = loaded.segments;
+        let len = name.len().min(NAME_LEN);
+        proc.name = [0; NAME_LEN];
+        proc.name[..len].copy_from_slice(&name[..len]);
+        old
+    })
 }
 
 /// Build the address space of a parsed image: map and fill one segment per
@@ -654,7 +782,7 @@ fn build_address_space(aspace: AddrSpace, exec: &Executable) -> crate::Result<Se
         let perms = Perms::of(kind);
         let len = load.mem_size.next_multiple_of(PAGE_SIZE_4K);
         if !aspace_map(aspace, load.vaddr, len, perms) {
-            return Err("spawn: cannot map the segment");
+            return Err("load: cannot map the segment");
         }
         let filled = if kind == Kind::Text {
             fill_text(aspace, load)
@@ -662,11 +790,11 @@ fn build_address_space(aspace: AddrSpace, exec: &Executable) -> crate::Result<Se
             aspace_copy_in(aspace, load.vaddr, load.bytes)
         };
         if !filled {
-            return Err("spawn: cannot fill the segment");
+            return Err("load: cannot fill the segment");
         }
         segments
             .push(Segment::new(kind, load.vaddr, load.vaddr + len, perms))
-            .map_err(|_| "spawn: the segments do not fit")?;
+            .map_err(|_| "load: the segments do not fit")?;
     }
     Ok(segments)
 }
@@ -684,7 +812,7 @@ fn push_bss(segments: &mut Segments) -> crate::Result<()> {
     };
     segments
         .push(Segment::new(Kind::Bss, data_top, data_top, Perms::of(Kind::Bss)))
-        .map_err(|_| "spawn: no segment slot left for the data segment")
+        .map_err(|_| "load: no segment slot left for the data segment")
 }
 
 /// Fill the text of a load into the address space, one page at a time: the
@@ -1116,10 +1244,10 @@ extern "C" fn proc_start() -> ! {
     let start = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("proc_start: unknown process");
         let proc = &mut table.procs[idx];
-        let start = match (proc.entry, proc.user_entry, proc.user_state) {
-            (Some((entry, arg)), None, None) => Start::Kernel(entry, arg),
-            (None, Some((entry, sp)), None) => Start::User(entry, sp),
-            (None, None, Some(state)) => Start::UserState(state),
+        let start = match (proc.entry, proc.user_entry, proc.user_state, proc.user_args) {
+            (Some((entry, arg)), None, None, None) => Start::Kernel(entry, arg),
+            (None, Some((entry, sp)), None, args) => Start::User(entry, sp, args),
+            (None, None, Some(state), None) => Start::UserState(state),
             _ => panic!("proc_start: process without an entry"),
         };
         proc.user_state = None;
@@ -1130,13 +1258,21 @@ extern "C" fn proc_start() -> ! {
             entry(arg);
             exit(pid);
         }
-        Start::User(entry, sp) => {
+        Start::User(entry, sp, args) => {
             // The scheduler loaded the process's address space before the
             // switch here, so `entry` and `sp` name addresses mapped in it,
             // and the process runs with interrupts enabled: user mode starts
-            // with them enabled and every general register cleared.
-            // SAFETY: as `crate::arch::enter_user`'s safety comment says.
-            unsafe { crate::arch::enter_user(entry, sp) };
+            // with them enabled and every general register cleared, except
+            // that a process carrying arguments takes the count in x0 and the
+            // pair array's address in x1.
+            // SAFETY: as `crate::arch::enter_user`'s and
+            // `crate::arch::enter_user_args`'s safety comments say.
+            unsafe {
+                match args {
+                    None => crate::arch::enter_user(entry, sp),
+                    Some((argc, argv)) => crate::arch::enter_user_args(entry, sp, argc, argv),
+                }
+            };
             unreachable!("enter_user returned to the kernel");
         }
         Start::UserState(state) => {
@@ -1149,11 +1285,12 @@ extern "C" fn proc_start() -> ! {
 }
 
 /// What a process's first run does: run a kernel function with an
-/// argument, enter user mode at an address and stack pointer, or enter
-/// user mode from a saved state.
+/// argument, enter user mode at an address and stack pointer — carrying the
+/// argument count and the address of the argument array in x0 and x1 when
+/// it holds them — or enter user mode from a saved state.
 enum Start {
     Kernel(fn(usize), usize),
-    User(usize, usize),
+    User(usize, usize, Option<(usize, usize)>),
     UserState(usize),
 }
 
