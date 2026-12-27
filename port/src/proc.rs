@@ -63,6 +63,8 @@
 //! and idle come from [`crate::arch`]; that module's comment says why the
 //! machine interface is `extern "Rust"` functions rather than a trait.
 
+use alloc::sync::Arc;
+
 use core::fmt;
 use core::sync::atomic::Ordering;
 
@@ -72,6 +74,7 @@ use crate::arch::{
     fork_state, fork_state_free, kstack_alloc, kstack_release, splhi, splx,
 };
 use crate::elf::{self, Executable, MACHINE, PF_X};
+use crate::fd::FdGroup;
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
@@ -154,6 +157,42 @@ impl fmt::Display for DeathReason {
     }
 }
 
+/// The length of a process's error string buffer.
+pub const ERRSTR_LEN: usize = 64;
+
+/// The last error a call set for a process: a short string in a fixed
+/// buffer, set by every failing call and copied out by the `errstr` call.
+#[derive(Clone, Copy)]
+pub struct ErrStr {
+    bytes: [u8; ERRSTR_LEN],
+    len: usize,
+}
+
+impl ErrStr {
+    /// An empty error string.
+    const fn new() -> ErrStr {
+        ErrStr { bytes: [0; ERRSTR_LEN], len: 0 }
+    }
+
+    /// Set the error string to `msg`, truncated to [`ERRSTR_LEN`].
+    pub fn set(&mut self, msg: &str) {
+        let len = msg.len().min(ERRSTR_LEN);
+        self.bytes[..len].copy_from_slice(&msg.as_bytes()[..len]);
+        self.len = len;
+    }
+
+    /// The error string's bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Default for ErrStr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What a process is doing.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
@@ -232,6 +271,14 @@ pub(crate) struct Proc {
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     aspace: Option<AddrSpace>,
+    /// The group of open files the process's descriptors name, shared by
+    /// reference count with the children a fork gives it to: a fork
+    /// without `RFFDG` shares the group itself, and one with it copies
+    /// the table.  A process that ends drops its group; a kernel process
+    /// holds none.
+    pub(crate) fdg: Option<Arc<FdGroup>>,
+    /// The last error the process's calls set, copied out by `errstr`.
+    errstr: ErrStr,
 }
 
 impl Proc {
@@ -253,6 +300,8 @@ impl Proc {
             stack: None,
             segments: Segments::new(),
             aspace: None,
+            fdg: None,
+            errstr: ErrStr::new(),
         }
     }
 }
@@ -389,6 +438,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.stack = Some(stack);
         proc.segments = Segments::new();
         proc.aspace = None;
+        proc.fdg = None;
+        proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
         table.runq.push(pid);
@@ -398,12 +449,22 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 
 /// Make a user process running at the user address `entry` with the user
 /// stack pointer `sp`, in the address space `aspace` with the segments
-/// `segments`: a free slot, a kernel stack and a context that starts
-/// [`proc_start`] on the stack, whose first run enters the machine's user
-/// mode through [`crate::arch::enter_user`] instead of running a kernel
-/// function.  The process is ready to run as soon as this returns.
+/// `segments` and the file-descriptor group `fdg`: a free slot, a kernel
+/// stack and a context that starts [`proc_start`] on the stack, whose
+/// first run enters the machine's user mode through
+/// [`crate::arch::enter_user`] instead of running a kernel function.  The
+/// group is set before the process is queued, so it holds its
+/// descriptors when it first runs; a process made without one holds none.
+/// The process is ready to run as soon as this returns.
 /// Panics when the table or the kernel stacks are exhausted.
-pub fn uproc(name: &str, aspace: AddrSpace, segments: Segments, entry: usize, sp: usize) -> Pid {
+pub fn uproc(
+    name: &str,
+    aspace: AddrSpace,
+    segments: Segments,
+    entry: usize,
+    sp: usize,
+    fdg: Option<Arc<FdGroup>>,
+) -> Pid {
     TABLE.with(|table| {
         let idx = table.free_slot().expect("uproc: out of processes");
         let stack = kstack_alloc().expect("uproc: out of kernel stacks");
@@ -429,6 +490,8 @@ pub fn uproc(name: &str, aspace: AddrSpace, segments: Segments, entry: usize, sp
         proc.stack = Some(stack);
         proc.segments = segments;
         proc.aspace = Some(aspace);
+        proc.fdg = fdg;
+        proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
         table.runq.push(pid);
@@ -443,15 +506,17 @@ pub fn uproc(name: &str, aspace: AddrSpace, segments: Segments, entry: usize, sp
 /// child's pid.  `frame` is the machine's opaque handle to the trap frame
 /// of the call that made the fork, which the machine builds the child's
 /// saved state from.  `flags` has passed the checks the system call
-/// dispatch makes: [`RFPROC`] is set, and nothing but [`RFNOWAIT`] beside
-/// it, which makes the child parentless, so nobody collects it.  On
+/// dispatch makes: [`RFPROC`] is set, [`RFNOWAIT`] makes the child
+/// parentless so nobody collects it, [`RFFDG`] gives the child a copy of
+/// the caller's file-descriptor table, and [`RFCFDG`] gives it none.
+/// Without either flag the child shares the caller's table itself.  On
 /// failure everything made so far is freed and the error returned.  Panics
 /// when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments) = with_table(|table| {
+    let (parent_aspace, parent_segments, parent_fdg) = with_table(|table| {
         let idx = table.slot_of(me).expect("rfork: process has no slot");
-        (table.procs[idx].aspace, table.procs[idx].segments)
+        (table.procs[idx].aspace, table.procs[idx].segments, table.procs[idx].fdg.clone())
     });
     let Some(parent_aspace) = parent_aspace else {
         return Err("rfork: the caller has no address space");
@@ -491,6 +556,17 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.stack = Some(stack);
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
+        proc.fdg = if flags & RFCFDG != 0 {
+            Some(Arc::new(FdGroup::new()))
+        } else if flags & RFFDG != 0 {
+            Some(match parent_fdg {
+                Some(group) => Arc::new(FdGroup::copy(&group)),
+                None => Arc::new(FdGroup::new()),
+            })
+        } else {
+            parent_fdg
+        };
+        proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
         table.runq.push(pid);
@@ -509,16 +585,17 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
 /// Make a user process from a static ELF64 image: parse the image, build
 /// an address space from its `PT_LOAD` segments and the user stack, copy
 /// the file bytes in, and enter the image at its entry with the stack
-/// pointer at the stack top.  A segment that executes becomes a text
-/// segment, mapped read-execute and never writable, and filled through the
-/// text path; every other segment becomes a data segment, mapped
-/// read-write and never executable, and the tail of one whose memory size
-/// exceeds its file size is left zeroed by the mapping.  On any failure
-/// the address space built so far is freed and the error returned, and no
-/// process is made.  The stack pointer enters at the stack top, masked to a
-/// whole number of 16, which the stack top already is.  Panics when the
-/// process table or the kernel stacks are exhausted, as [`uproc`] does.
-pub fn spawn(name: &str, image: &[u8]) -> crate::Result<Pid> {
+/// pointer at the stack top, with the file-descriptor group `fdg` as its
+/// descriptors.  A segment that executes becomes a text segment, mapped
+/// read-execute and never writable, and filled through the text path;
+/// every other segment becomes a data segment, mapped read-write and
+/// never executable, and the tail of one whose memory size exceeds its
+/// file size is left zeroed by the mapping.  On any failure the address
+/// space built so far is freed and the error returned, and no process is
+/// made.  The stack pointer enters at the stack top, masked to a whole
+/// number of 16, which the stack top already is.  Panics when the process
+/// table or the kernel stacks are exhausted, as [`uproc`] does.
+pub fn spawn(name: &str, image: &[u8], fdg: Option<Arc<FdGroup>>) -> crate::Result<Pid> {
     let exec = Executable::parse(image, MACHINE)?;
     let aspace = aspace_make().ok_or("spawn: cannot make the address space")?;
 
@@ -541,7 +618,7 @@ pub fn spawn(name: &str, image: &[u8]) -> crate::Result<Pid> {
     };
 
     let sp = stack.top & !0xf;
-    Ok(uproc(name, aspace, segments, exec.entry(), sp))
+    Ok(uproc(name, aspace, segments, exec.entry(), sp, fdg))
 }
 
 /// Build the address space of a parsed image: map and fill one segment per
@@ -692,7 +769,8 @@ pub fn preempt_check() {
 /// has marked the process to die.
 pub fn user_died(reason: DeathReason) -> ! {
     let pid = up().expect("user_died: no process to end");
-    with_table(|table| die(table, pid, reason));
+    let fdg = with_table(|table| die(table, pid, reason));
+    drop(fdg);
     sched();
     unreachable!("user_died: a dead process was scheduled again");
 }
@@ -707,13 +785,18 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// frees its slot at once.  Either way the process frees its reaped zombie
 /// children, whose parents will not collect them, and gives its live
 /// children to the table by making their parent 0, so they are freed when
-/// they die.
-fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
+/// they die.  The process takes its file-descriptor group out of the slot
+/// and returns it, so its descriptors close with it: the caller drops the
+/// group after releasing the table lock, because the group's drop closes
+/// the files and a device's close may sleep.
+fn die(table: &mut Table, pid: Pid, reason: DeathReason) -> Option<Arc<FdGroup>> {
     let idx = table.slot_of(pid).expect("die: process has no slot");
     table.procs[idx].reason = reason;
+    let fdg = table.procs[idx].fdg.take();
     free_children(table, pid);
     let has_parent = table.procs[idx].parent != 0;
     table.procs[idx].state = if has_parent { State::Zombie } else { State::Dead };
+    fdg
 }
 
 /// Free the reaped zombie children of the process `pid` that is dying,
@@ -853,6 +936,41 @@ pub fn current_aspace() -> Option<AddrSpace> {
     })
 }
 
+/// The file-descriptor group of the process running on this CPU, a copy of
+/// the `Arc` taken under the table lock: the group the open calls add to
+/// and the read, write and seek calls take their descriptors from.  A
+/// kernel process holds none, so `None` comes back for it.  Panics when no
+/// process runs.
+pub fn current_fds() -> Option<Arc<FdGroup>> {
+    let me = up().expect("current_fds: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_fds: process has no slot");
+        table.procs[idx].fdg.clone()
+    })
+}
+
+/// Set the last error string of the process running on this CPU, which
+/// every failing call does before it returns its error.  Panics when no
+/// process runs.
+pub fn set_errstr(msg: &str) {
+    let me = up().expect("set_errstr: no process to update");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("set_errstr: process has no slot");
+        table.procs[idx].errstr.set(msg);
+    })
+}
+
+/// The last error string of the process running on this CPU, a copy taken
+/// under the table lock: the string the `errstr` call copies out.  Panics
+/// when no process runs.
+pub fn current_errstr() -> ErrStr {
+    let me = up().expect("current_errstr: no process to read");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("current_errstr: process has no slot");
+        table.procs[idx].errstr
+    })
+}
+
 /// Set the end of the running process's data segment to `top`, in one hold
 /// of the table lock: the `brk` call does this once the pages the move maps
 /// or unmaps are in place, so the segment's recorded end always matches the
@@ -984,9 +1102,11 @@ enum Start {
 }
 
 /// Exit the running process: mark it dead or a zombie with an empty
-/// reason, and switch to the scheduler.  This never returns.
+/// reason, drop its file-descriptor group outside the table lock, and
+/// switch to the scheduler.  This never returns.
 fn exit(pid: Pid) -> ! {
-    with_table(|table| die(table, pid, DeathReason::new()));
+    let fdg = with_table(|table| die(table, pid, DeathReason::new()));
+    drop(fdg);
     sched();
     unreachable!("exit: a dead process was scheduled again");
 }
@@ -999,21 +1119,21 @@ fn exit(pid: Pid) -> ! {
 /// before the next tick marks one due.
 ///
 /// A picked process [`kill`] has marked to die is never run: it is ended
-/// with a short "killed" reason and reaped here, its stack and address
-/// space freed outside the table lock, and the next process picked.  A
-/// process is on the run queue only once it has switched away or never
-/// ran, so its slot is safe to free here, and no process runs while this
-/// happens.
+/// with a short "killed" reason and reaped here, its descriptor group,
+/// stack and address space dropped outside the table lock, and the next
+/// process picked.  A process is on the run queue only once it has
+/// switched away or never ran, so its slot is safe to free here, and no
+/// process runs while this happens.
 fn pick_next() -> Option<Pid> {
     loop {
-        let picked = TABLE.with(|table| {
+        let (picked, fdg) = TABLE.with(|table| {
             let Some(pid) = table.runq.pop() else {
-                return Picked::Empty;
+                return (Picked::Empty, None);
             };
             let idx = table.slot_of(pid).expect("scheduler: queued process missing");
             if table.procs[idx].dying {
-                die(table, pid, DeathReason::from_bytes(b"killed"));
-                return Picked::Killed(pid);
+                let fdg = die(table, pid, DeathReason::from_bytes(b"killed"));
+                return (Picked::Killed(pid), fdg);
             }
             let proc = &mut table.procs[idx];
             debug_assert!(proc.state == State::Ready);
@@ -1021,11 +1141,12 @@ fn pick_next() -> Option<Pid> {
             mach().current.store(pid, Ordering::Relaxed);
             mach().preempt_due.store(false, Ordering::Relaxed);
             mach().slice_ticks.store(0, Ordering::Relaxed);
-            Picked::Running(pid)
+            (Picked::Running(pid), None)
         });
         match picked {
             Picked::Empty => return None,
             Picked::Killed(pid) => {
+                drop(fdg);
                 if let Some((stack, aspace, state)) = reap(pid) {
                     if let Some(aspace) = aspace {
                         aspace_free(aspace);
@@ -1171,7 +1292,8 @@ pub fn scheduler() -> ! {
 
 /// The lock the tests of this crate's process table take, so the tests
 /// that share the one static table and this CPU's [`Mach`] run one at a
-/// time.  The tests in [`crate::sleep`] and [`crate::qlock`] take it too.
+/// time.  The tests in [`crate::sleep`], [`crate::qlock`], [`crate::cons`],
+/// [`crate::chan`] and [`crate::fd`] take it too.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

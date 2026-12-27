@@ -1,4 +1,5 @@
-//! The first user program: the checks and the fork test.  It first runs
+//! The first user program: the checks, the fork test, and the echo.  It
+//! first prints `init: hello`, then runs the file-descriptor checks, then
 //! the brk, sleep and nsec checks — each leaving the data segment where it
 //! found it — then forks four children — one exits `one`, one `two`, one
 //! first writes a value to a static, forks a grandchild that reads the
@@ -8,8 +9,10 @@
 //! exits `x` and collects it, twice in each of a tight loop of twenty
 //! iterations while the other children run, exiting `four` only if every
 //! await returned `x` — then awaits all four, in whatever order they
-//! finish, and exits `init: 4 children ok` if it collected exactly those
-//! four messages, else a message that says what it got.
+//! finish, and, having collected exactly those four messages, reads lines
+//! from descriptor 0 and writes each back prefixed with `echo: `, until
+//! the end of the file, and exits `init: 4 children ok`; else it exits a
+//! message that says what it got.
 
 #![no_std]
 #![no_main]
@@ -37,14 +40,33 @@ const EXITS_MSG_LEN: usize = 64;
 /// iteration it forks a child that exits `x` and collects it.
 const FORK_LOOP_COUNT: u64 = 20;
 
-/// The program's main: the runtime's `_start` calls it.  It first runs the
-/// brk, sleep and nsec checks, then the fork test.  Each child of the fork
-/// test goes on from the call that made it, so the call site is the child's
-/// role: the first fork's child exits `one`, the second's `two`, the third's
-/// runs the third child, the fourth's the fourth; the maker goes on to the
-/// next fork and, having made all four, collects them.
+/// The most bytes a line read from descriptor 0 takes: the console's line
+/// discipline holds at most this many, its newline included.
+const LINE_BUF_LEN: usize = 256;
+
+/// The most bytes an error string takes: the kernel's limit.
+const ERR_BUF_LEN: usize = 64;
+
+/// A descriptor that names no open file, for the check that a `pread` on
+/// one fails: init's own descriptors are 0, 1 and 2, and the group holds
+/// 64 slots.
+const BAD_FD: u64 = 63;
+
+/// The prefix the echo writes before each line it reads from descriptor
+/// 0.
+const ECHO_PREFIX: &[u8] = b"echo: ";
+
+/// The program's main: the runtime's `_start` calls it.  It prints
+/// `init: hello`, runs the file-descriptor, brk, sleep and nsec checks,
+/// then the fork test.  Each child of the fork test goes on from the call
+/// that made it, so the call site is the child's role: the first fork's
+/// child exits `one`, the second's `two`, the third's runs the third
+/// child, the fourth's the fourth; the maker goes on to the next fork and,
+/// having made all four, collects them.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    libr9::println!("init: hello");
+    check_files();
     check_brk();
     check_sleep_and_nsec();
     check_preemption();
@@ -52,6 +74,102 @@ extern "C" fn main() {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
         None => libr9::exits("init: first fork failed"),
+    }
+}
+
+/// The file-descriptor checks: opening a missing file fails and the error
+/// string says why, `/dev/null` reads the end of the file, `/dev/zero`
+/// reads zeros, a `pread` on a descriptor that names no open file fails,
+/// and a child made with [`RFFDG`] closing descriptor 1 leaves the
+/// parent's open.
+fn check_files() {
+    check_missing_file_fails();
+    check_null_reads_eof();
+    check_zero_reads_zeros();
+    check_bad_fd_pread_fails();
+    check_rffdg_close_leaves_parent_open();
+}
+
+/// Opening a missing file fails, and the error string the process carries
+/// is a non-empty string saying why.
+fn check_missing_file_fails() {
+    if libr9::open("/no/such/file", libr9::OREAD).is_some() {
+        libr9::exits("init: open of a missing file did not fail");
+    }
+    let mut err = [0u8; ERR_BUF_LEN];
+    match libr9::errstr(&mut err) {
+        Some(s) if !s.is_empty() => {}
+        _ => libr9::exits("init: errstr after the failed open was empty"),
+    }
+}
+
+/// `/dev/null` reads the end of the file: the read returns nothing.
+fn check_null_reads_eof() {
+    let null = match libr9::open("/dev/null", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: open of /dev/null failed"),
+    };
+    let mut buf = [0u8; 8];
+    match libr9::read(null, &mut buf) {
+        Some(0) => {}
+        _ => libr9::exits("init: /dev/null did not read the end of the file"),
+    }
+    if !libr9::close(null) {
+        libr9::exits("init: close of /dev/null failed");
+    }
+}
+
+/// `/dev/zero` reads zeros: the read fills the buffer with zero bytes.
+fn check_zero_reads_zeros() {
+    let zero = match libr9::open("/dev/zero", libr9::OREAD) {
+        Some(fd) => fd,
+        None => libr9::exits("init: open of /dev/zero failed"),
+    };
+    let mut buf = [0xff; 16];
+    match libr9::read(zero, &mut buf) {
+        Some(16) if buf.iter().all(|&b| b == 0) => {}
+        _ => libr9::exits("init: /dev/zero did not read zeros"),
+    }
+    if !libr9::close(zero) {
+        libr9::exits("init: close of /dev/zero failed");
+    }
+}
+
+/// A `pread` on a descriptor that names no open file fails.
+fn check_bad_fd_pread_fails() {
+    let mut buf = [0u8; 8];
+    if libr9::pread(BAD_FD, &mut buf, -1).is_some() {
+        libr9::exits("init: pread on a bad descriptor did not fail");
+    }
+}
+
+/// A child made with [`RFFDG`] gets a copy of the file-descriptor group,
+/// so the child closing descriptor 1 leaves the parent's open: the child
+/// closes its own 1, checks the close took and that descriptor 1 now
+/// names no open file, and exits `ok`; the parent waits for it and checks
+/// its own descriptor 1 still names its open file.
+fn check_rffdg_close_leaves_parent_open() {
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => {
+            if !libr9::close(1) {
+                libr9::exits("rffdg: close of descriptor 1 failed");
+            }
+            if libr9::write(1, b"x").is_some() {
+                libr9::exits("rffdg: descriptor 1 survived the close");
+            }
+            libr9::exits("ok")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => {}
+                _ => libr9::exits("init: rffdg child did not exit ok"),
+            }
+            if libr9::seek(1, 0, libr9::SEEK_CUR).is_none() {
+                libr9::exits("init: the rffdg child closed the parent's descriptor 1");
+            }
+        }
+        None => libr9::exits("init: rffdg fork failed"),
     }
 }
 
@@ -314,10 +432,10 @@ fn check_preemption() {
     }
 }
 
-/// init: it awaits all four children, in whatever order they finish,
-/// and exits `init: 4 children ok` if the four wait messages are the
-/// four the children exit with, each from its own pid, else a message
-/// that says what it got.
+/// init: it awaits all four children, in whatever order they finish, and,
+/// having the four wait messages the children exit with, each from its own
+/// pid, echoes the console lines back and exits `init: 4 children ok`;
+/// else it exits a message that says what it got.
 fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
     let mut bufs = [[0u8; AWAIT_BUF_LEN]; 4];
     let mut matched = 0u8;
@@ -347,9 +465,29 @@ fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
         got[got_len..got_len + take].copy_from_slice(&bytes[..take]);
         got_len += take;
     }
-    if matched == 0b1111 {
-        libr9::exits("init: 4 children ok")
-    } else {
+    if matched != 0b1111 {
         libr9::exits(core::str::from_utf8(&got[..got_len]).unwrap_or("<invalid utf-8>"))
+    }
+    echo_lines();
+    libr9::exits("init: 4 children ok")
+}
+
+/// Read lines from descriptor 0 and write each back prefixed with
+/// `echo: `, until the end of the file: `^D` at the start of a line ends
+/// the file, and the read returns nothing.
+fn echo_lines() {
+    let mut line = [0u8; LINE_BUF_LEN];
+    loop {
+        let n = match libr9::read(0, &mut line) {
+            Some(0) => return,
+            Some(n) => n,
+            None => libr9::exits("init: echo read failed"),
+        };
+        let mut out = [0u8; ECHO_PREFIX.len() + LINE_BUF_LEN];
+        out[..ECHO_PREFIX.len()].copy_from_slice(ECHO_PREFIX);
+        out[ECHO_PREFIX.len()..ECHO_PREFIX.len() + n].copy_from_slice(&line[..n]);
+        if libr9::write(1, &out[..ECHO_PREFIX.len() + n]).is_none() {
+            libr9::exits("init: echo write failed");
+        }
     }
 }

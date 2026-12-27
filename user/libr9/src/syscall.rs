@@ -197,3 +197,155 @@ pub fn nsec() -> i64 {
     }
     result as i64
 }
+
+/// Open the file the path names with `mode`, returning its new
+/// descriptor, or `None` when the kernel refuses: the string [`errstr`]
+/// carries says why.
+pub fn open(path: &str, mode: u64) -> Option<u64> {
+    // SAFETY: the call is the kernel's convention: the `open` number in
+    // x8, the path's address in x0 and its length in x1, the mode in x2,
+    // and an `svc #0`; the descriptor comes back in x0, the same register
+    // the path's address went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") OPEN => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            in("x2") mode,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result) }
+}
+
+/// Close the descriptor `fd`, returning whether the kernel accepted: a
+/// descriptor that names no open file is refused, and the string
+/// [`errstr`] carries says why.
+pub fn close(fd: u64) -> bool {
+    // SAFETY: the call is the kernel's convention: the `close` number in
+    // x8, the descriptor in x0, and an `svc #0`; the result comes back in
+    // x0, the same register the descriptor went in, so it is read as the
+    // call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") CLOSE => _,
+            inlateout("x0") fd => result,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
+/// Read at most `buf.len()` bytes from the file the descriptor `fd`
+/// names into `buf`, at `offset` — -1 for the file's own offset, which
+/// the read advances — returning the number read, or `None` when the
+/// kernel refuses: the string [`errstr`] carries says why.
+pub fn pread(fd: u64, buf: &mut [u8], offset: i64) -> Option<usize> {
+    // SAFETY: the call is the kernel's convention: the `pread` number in
+    // x8, the descriptor in x0, the buffer's address in x1 and its length
+    // in x2, the offset in x3, and an `svc #0`; the number read comes
+    // back in x0, the same register the descriptor went in, so it is read
+    // as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") PREAD => _,
+            inlateout("x0") fd => result,
+            in("x1") buf.as_mut_ptr(),
+            in("x2") buf.len(),
+            in("x3") offset as u64,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result as usize) }
+}
+
+/// Write `buf` to the file the descriptor `fd` names, at `offset` — -1
+/// for the file's own offset, which the write advances — returning the
+/// number written, or `None` when the kernel refuses: the string
+/// [`errstr`] carries says why.
+pub fn pwrite(fd: u64, buf: &[u8], offset: i64) -> Option<usize> {
+    // SAFETY: the call is the kernel's convention: the `pwrite` number in
+    // x8, the descriptor in x0, the buffer's address in x1 and its length
+    // in x2, the offset in x3, and an `svc #0`; the number written comes
+    // back in x0, the same register the descriptor went in, so it is read
+    // as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") PWRITE => _,
+            inlateout("x0") fd => result,
+            in("x1") buf.as_ptr(),
+            in("x2") buf.len(),
+            in("x3") offset as u64,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result as usize) }
+}
+
+/// Read at most `buf.len()` bytes from the file the descriptor `fd`
+/// names into `buf`, at the file's own offset, which the read advances:
+/// [`pread`] at -1.
+pub fn read(fd: u64, buf: &mut [u8]) -> Option<usize> {
+    pread(fd, buf, -1)
+}
+
+/// Write `buf` to the file the descriptor `fd` names, at the file's own
+/// offset, which the write advances: [`pwrite`] at -1.
+pub fn write(fd: u64, buf: &[u8]) -> Option<usize> {
+    pwrite(fd, buf, -1)
+}
+
+/// Move the offset of the file the descriptor `fd` names by `offset`,
+/// measured from where `whence` says — [`SEEK_SET`], [`SEEK_CUR`] or
+/// [`SEEK_END`] — returning the new offset, or `None` when the kernel
+/// refuses: the string [`errstr`] carries says why.
+pub fn seek(fd: u64, offset: i64, whence: u64) -> Option<u64> {
+    // SAFETY: the call is the kernel's convention: the `seek` number in
+    // x8, the descriptor in x0, the offset in x1 and the whence in x2,
+    // and an `svc #0`; the new offset comes back in x0, the same register
+    // the descriptor went in, so it is read as the call's output.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") SEEK => _,
+            inlateout("x0") fd => result,
+            in("x1") offset as u64,
+            in("x2") whence,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { None } else { Some(result) }
+}
+
+/// Copy the process's last error string into `buf` and return it as
+/// text, or `None` when the kernel refuses or the bytes are not text:
+/// the string a failed call set, the reason the call gave.
+pub fn errstr(buf: &mut [u8]) -> Option<&str> {
+    // SAFETY: the call is the kernel's convention: the `errstr` number in
+    // x8, the buffer's address in x0 and its length in x1, and an `svc
+    // #0`; the number copied comes back in x0, the same register the
+    // buffer's address went in, so it is read as the call's output.
+    let n: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") ERRSTR => _,
+            inlateout("x0") buf.as_mut_ptr() as u64 => n,
+            in("x1") buf.len(),
+            options(nostack)
+        );
+    }
+    if n == u64::MAX {
+        return None;
+    }
+    core::str::from_utf8(&buf[..n as usize]).ok()
+}

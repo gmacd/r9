@@ -179,9 +179,9 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     port::proc::scheduler()
 }
 
-/// The first kernel process: run the self-tests, spawn the embedded
-/// `init`, then the echo loop.  [`boot_main`] creates it and becomes the
-/// scheduler.
+/// The first kernel process: run the self-tests, then spawn the embedded
+/// `init`, which echoes the console lines itself, and wait for it to
+/// exit.  [`boot_main`] creates it and becomes the scheduler.
 fn boot_process(_arg: usize) {
     scheduler_selftest();
     sleep_selftest();
@@ -190,18 +190,33 @@ fn boot_process(_arg: usize) {
     addrspace_selftest();
     user_selftest();
     boot_init();
-    echo_loop(0);
 }
 
-/// Spawn the embedded `init` image as a user process, wait for it to
-/// exit, and print the message it exited with: the reason the process
-/// table keeps for it.  The page allocator's used bytes must return to
-/// where they began once init is collected: init collects its children
-/// before it exits, and a child that leaks a page of its fork fails the
-/// boot check.
+/// The descriptor group init starts with: descriptors 0, 1 and 2, the
+/// three opens of `/dev/cons` the kernel makes for it, so it reads the
+/// console on 0 and writes it on 1 and 2.
+fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
+    let open_cons = |mode: u64| {
+        let chan = port::devroot::lookup(b"/dev/cons").expect("the console walks");
+        port::dev::open(&chan, mode).expect("the console opens");
+        chan
+    };
+    alloc::sync::Arc::new(port::fd::FdGroup::with_std(
+        open_cons(port::syscall::OREAD),
+        open_cons(port::syscall::OWRITE),
+        open_cons(port::syscall::OWRITE),
+    ))
+}
+
+/// Spawn the embedded `init` image as a user process with the console as
+/// its descriptors 0, 1 and 2, wait for it to exit, and print the message
+/// it exited with: the reason the process table keeps for it.  The page
+/// allocator's used bytes must return to where they began once init is
+/// collected: init collects its children before it exits, and a child that
+/// leaks a page of its fork fails the boot check.
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
-    let pid = match port::proc::spawn("init", bootfiles::INIT) {
+    let pid = match port::proc::spawn("init", bootfiles::INIT, Some(init_fds())) {
         Ok(pid) => pid,
         Err(err) => panic!("init: cannot spawn: {err}"),
     };
@@ -214,32 +229,6 @@ fn boot_init() {
         start_used,
         "init: used bytes did not return to {start_used:#x}"
     );
-}
-
-/// The longest line the console echoes, not counting its terminator.
-const MAX_LINE: usize = 80;
-
-/// Echo console lines back, sleeping on the console input while there is
-/// none.
-fn echo_loop(_arg: usize) {
-    let mut line = [0u8; MAX_LINE];
-    let mut len = 0;
-    loop {
-        match port::devcons::getb() {
-            b'\n' | b'\r' => {
-                println!(
-                    "echo: {}",
-                    core::str::from_utf8(&line[..len]).unwrap_or("<invalid utf-8>")
-                );
-                len = 0;
-            }
-            b if len < MAX_LINE => {
-                line[len] = b;
-                len += 1;
-            }
-            _ => {}
-        }
-    }
 }
 
 /// The scheduler self-test's shared state: the buffer the two letter
@@ -606,7 +595,7 @@ fn user_selftest_proc(name: &str, code: &[u8], data: Option<&[u8]>) -> port::pro
         assert!(segments.push(seg).is_ok(), "user: self-test failed: the data segment of {name}");
     }
     assert!(segments.push(stack).is_ok(), "user: self-test failed: the stack segment of {name}");
-    port::proc::uproc(name, aspace, segments, text.base, stack.top)
+    port::proc::uproc(name, aspace, segments, text.base, stack.top, None)
 }
 
 /// The user self-test: a kernel process makes six user processes from

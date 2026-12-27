@@ -8,8 +8,9 @@
 //!
 //! The convention on aarch64: the number comes in x8, the arguments in
 //! x0-x5, the result in x0, and the call is an `svc #0`.  An unknown
-//! number ends the process with `sys: bad syscall`.  Errors return -1;
-//! the error string mechanism comes in M5.
+//! number ends the process with `sys: bad syscall`.  A call that fails
+//! returns -1 and sets the process's error string, which the `errstr`
+//! call copies out.
 //!
 //! [`exits`] ends the process with the message it reads from user memory,
 //! a pointer and a byte length, as the reason its parent collects, so it
@@ -31,13 +32,20 @@ const ERR: u64 = u64::MAX;
 /// whole buffer.
 const AWAIT_MSG_LEN: usize = 24 + 1 + crate::proc::DEATH_REASON_LEN;
 
+/// The most bytes a read or a write moves through the kernel: the calls
+/// read and write the device through a buffer of this size on the kernel
+/// stack, and a request longer than it is a short transfer of this many
+/// bytes.
+const IOUNIT: usize = 8 * 1024;
+
 /// Dispatch the system call `number` with `args`, the arguments in the
 /// user's x0-x5, and `frame`, the machine's opaque handle to the trap
 /// frame of this call — the frame a call that makes a child builds the
 /// child's saved state from — and return the value for the user's x0.  An
 /// unknown number ends the process with `sys: bad syscall`, and [`exits`]
 /// ends the process with its message, so those two calls do not return;
-/// [`rfork`] and the `await` call return their value.
+/// every other call returns its value, or [`ERR`] with the process's
+/// error string set.
 pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
     match number {
         EXITS => exits(args[0], args[1]),
@@ -46,8 +54,23 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         BRK => brk(args[0]),
         SLEEP => sleep(args[0]),
         NSEC => nsec(),
+        OPEN => open(args[0], args[1], args[2]),
+        CLOSE => close(args[0]),
+        PREAD => pread(args[0], args[1], args[2], args[3]),
+        PWRITE => pwrite(args[0], args[1], args[2], args[3]),
+        SEEK => seek(args[0], args[1], args[2]),
+        ERRSTR => errstr(args[0], args[1]),
         _ => unknown(),
     }
+}
+
+/// Fail the running process's call: set its error string to `msg` and
+/// return [`ERR`], the value a failed call returns.  Every failing call
+/// comes back through here, so the `errstr` call always has the last
+/// error the process met.
+fn failed(msg: &str) -> u64 {
+    crate::proc::set_errstr(msg);
+    ERR
 }
 
 /// End the running process with the message at `msg` as the reason its
@@ -76,18 +99,18 @@ fn exits(msg: u64, len: u64) -> u64 {
 /// child cannot be made: on the second, everything made so far is freed.
 fn rfork(flags: u64, frame: usize) -> u64 {
     if !rfork_flags_ok(flags) {
-        return ERR;
+        return failed("bad flags");
     }
     match crate::proc::rfork(flags, frame) {
         Ok(pid) => pid as u64,
-        Err(_) => ERR,
+        Err(err) => failed(err),
     }
 }
 
 /// Whether `flags` names the calls [`rfork`] makes: [`RFPROC`] set, and
-/// nothing but [`RFNOWAIT`] beside it.
+/// nothing but [`RFNOWAIT`], [`RFFDG`] and [`RFCFDG`] beside it.
 fn rfork_flags_ok(flags: u64) -> bool {
-    flags & RFPROC != 0 && flags & !(RFPROC | RFNOWAIT) == 0
+    flags & RFPROC != 0 && flags & !(RFPROC | RFNOWAIT | RFFDG | RFCFDG) == 0
 }
 
 /// Wait for any child of the running process to exit and write the wait
@@ -102,21 +125,22 @@ fn rfork_flags_ok(flags: u64) -> bool {
 /// the call comes back [`ERR`].
 fn r#await(buf: u64, len: u64) -> u64 {
     if crate::umem::check_writable(buf as usize, len as usize).is_err() {
-        return ERR;
+        return failed(crate::dev::ERR_BADADDR);
     }
-    let Ok((pid, reason)) = crate::proc::wait(0) else {
-        return ERR;
+    let (pid, reason) = match crate::proc::wait(0) {
+        Ok(pair) => pair,
+        Err(err) => return failed(err),
     };
     let mut msg = [0u8; AWAIT_MSG_LEN];
     let Some(n) = format_await(pid, &reason, &mut msg) else {
-        return ERR;
+        return failed("message too long");
     };
     if (len as usize) < n {
-        return ERR;
+        return failed("buffer too small");
     }
     match crate::umem::copy_out(buf as usize, &msg[..n]) {
         Ok(()) => n as u64,
-        Err(_) => ERR,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
     }
 }
 
@@ -168,10 +192,10 @@ fn brk(new_top: u64) -> u64 {
     let new_top = new_top as usize;
     let segments = crate::proc::current_segments();
     let Ok(mv) = crate::segment::brk_move(&segments, new_top) else {
-        return ERR;
+        return failed("bad brk");
     };
     let Some(aspace) = crate::proc::current_aspace() else {
-        return ERR;
+        return failed("bad brk");
     };
     let perms = crate::segment::Perms::of(crate::segment::Kind::Bss);
     if let Some((base, end)) = mv.grow() {
@@ -179,7 +203,7 @@ fn brk(new_top: u64) -> u64 {
         while va < end {
             if !crate::arch::aspace_map(aspace, va, crate::mem::PAGE_SIZE_4K, perms) {
                 crate::arch::aspace_unmap(aspace, base, va - base);
-                return ERR;
+                return failed("bad brk");
             }
             va += crate::mem::PAGE_SIZE_4K;
         }
@@ -187,7 +211,7 @@ fn brk(new_top: u64) -> u64 {
     if let Some((base, end)) = mv.shrink()
         && !crate::arch::aspace_unmap(aspace, base, end - base)
     {
-        return ERR;
+        return failed("bad brk");
     }
     crate::proc::set_bss_top(mv.top);
     0
@@ -213,6 +237,200 @@ fn nsec() -> u64 {
     crate::arch::monotonic_ns()
 }
 
+/// Open the file the path at `path`, a pointer, and `len` its byte length
+/// names, with `mode`, and return the new descriptor, or [`ERR`]: the
+/// path is walked from the root, the file's device opens it, and the
+/// process's descriptor group takes the Chan.  The path holds at most
+/// [`PATH_MAX`](crate::dev::PATH_MAX) bytes.
+fn open(path: u64, len: u64, mode: u64) -> u64 {
+    if len == 0 || len > crate::dev::PATH_MAX as u64 {
+        return failed(crate::dev::ERR_BADPATH);
+    }
+    let len = len as usize;
+    let mut path_buf = [0u8; crate::dev::PATH_MAX];
+    if crate::umem::copy_in(path as usize, &mut path_buf[..len]).is_err() {
+        return failed(crate::dev::ERR_BADADDR);
+    }
+    let chan = match crate::devroot::lookup(&path_buf[..len]) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    if let Err(err) = crate::dev::open(&chan, mode) {
+        return failed(err);
+    }
+    match crate::proc::current_fds() {
+        Some(fdg) => match fdg.alloc(&chan) {
+            Ok(fd) => fd as u64,
+            Err(err) => failed(err),
+        },
+        None => failed(crate::dev::ERR_BADFD),
+    }
+}
+
+/// Close the descriptor `fd` and return 0, or [`ERR`] when it names no
+/// open file: the Chan leaves the process's descriptor group, and it
+/// closes with the group when the last process holding it ends.
+fn close(fd: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    match fdg.close(fd) {
+        Ok(()) => 0,
+        Err(err) => failed(err),
+    }
+}
+
+/// Read at most `len` bytes from the file the descriptor `fd` names into
+/// the buffer at `buf`, returning the number read, or [`ERR`]: an offset
+/// of -1 reads at the Chan's own offset and advances it by what the read
+/// moved, and any other offset reads there and leaves the Chan's own
+/// offset alone, as Plan 9's pread does.  A request longer than
+/// [`IOUNIT`] is a short read of at most that many bytes, which callers
+/// that need more loop over.  The whole buffer is checked writable before
+/// the device is read, so a bad pointer loses nothing; the device fills
+/// an [`IOUNIT`] kernel buffer and the call copies what it read out.
+fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let len = transfer_len(len);
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    if crate::umem::check_writable(buf as usize, len).is_err() {
+        return failed(crate::dev::ERR_BADADDR);
+    }
+    let own = offset as i64 == -1;
+    let at = if own { chan.offset() } else { offset };
+    let mut iobuf = [0u8; IOUNIT];
+    let n = match crate::dev::read(&chan, at, &mut iobuf[..len]) {
+        Ok(n) => n,
+        Err(err) => return failed(err),
+    };
+    if own {
+        chan.advance(n as u64);
+    }
+    match crate::umem::copy_out(buf as usize, &iobuf[..n]) {
+        Ok(()) => n as u64,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
+
+/// The length a read or write request moves: a request longer than
+/// [`IOUNIT`] is a short transfer of at most that many bytes, and the
+/// checked copy and the range the device is served are both limited to
+/// it, so a larger request short-transfers instead of failing.
+fn transfer_len(len: u64) -> usize {
+    len.min(IOUNIT as u64) as usize
+}
+
+/// Write at most `len` bytes from the buffer at `buf` to the file the
+/// descriptor `fd` names, returning the number written, or [`ERR`]: an
+/// offset of -1 writes at the Chan's own offset and advances it by what
+/// the write moved, and any other offset writes there and leaves the
+/// Chan's own offset alone, as Plan 9's pwrite does.  A request longer
+/// than [`IOUNIT`] is a short write of at most that many bytes, which
+/// callers that need more loop over.  The call copies the bytes in
+/// through an [`IOUNIT`] kernel buffer before it asks the device to
+/// write them.
+fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let len = transfer_len(len);
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    let own = offset as i64 == -1;
+    let at = if own { chan.offset() } else { offset };
+    let mut iobuf = [0u8; IOUNIT];
+    if crate::umem::copy_in(buf as usize, &mut iobuf[..len]).is_err() {
+        return failed(crate::dev::ERR_BADADDR);
+    }
+    match crate::dev::write(&chan, at, &iobuf[..len]) {
+        Ok(n) => {
+            if own {
+                chan.advance(n as u64);
+            }
+            n as u64
+        }
+        Err(err) => failed(err),
+    }
+}
+
+/// Move the offset of the file the descriptor `fd` names by `offset`, the
+/// signed move, measured from where `whence` says — [`SEEK_SET`] from the
+/// start, [`SEEK_CUR`] from the current offset — and return the new
+/// offset, or [`ERR`].  Seeking from the end of a file needs the file's
+/// length, which these devices do not serve, so [`SEEK_END`] fails.
+fn seek(fd: u64, offset: u64, whence: u64) -> u64 {
+    let Some(fdg) = crate::proc::current_fds() else {
+        return failed(crate::dev::ERR_BADFD);
+    };
+    let chan = match fdg.get(fd) {
+        Ok(chan) => chan,
+        Err(err) => return failed(err),
+    };
+    match seek_from(chan.offset(), offset as i64, whence) {
+        Ok(new) => {
+            chan.set_offset(new);
+            new
+        }
+        Err(err) => failed(err),
+    }
+}
+
+/// The offset a seek from `at` by the signed `offset` gives, or an error:
+/// [`SEEK_SET`] sets it to `offset`, which must not be negative, and
+/// [`SEEK_CUR`] moves it by `offset`, refusing a move before the start or
+/// one that would overflow the offset.  [`SEEK_END`] fails: the end of a
+/// file has no length to measure from here.  Any other whence is a bad
+/// argument.
+fn seek_from(at: u64, offset: i64, whence: u64) -> crate::Result<u64> {
+    match whence {
+        SEEK_SET => {
+            if offset < 0 {
+                Err(crate::dev::ERR_BADARG)
+            } else {
+                Ok(offset as u64)
+            }
+        }
+        SEEK_CUR => {
+            if offset < 0 {
+                let back = offset.unsigned_abs();
+                if back > at { Err(crate::dev::ERR_BADARG) } else { Ok(at - back) }
+            } else {
+                at.checked_add(offset as u64).ok_or(crate::dev::ERR_BADARG)
+            }
+        }
+        SEEK_END => Err(crate::dev::ERR_UNSUPPORTED),
+        _ => Err(crate::dev::ERR_BADARG),
+    }
+}
+
+/// Copy the process's last error string into the buffer at `buf`, a
+/// pointer, and `len` its byte length, returning the number of bytes
+/// copied, or [`ERR`] when the buffer fails the checked copy-out: the
+/// string is truncated to what fits, so a short buffer still gets its
+/// bytes.
+fn errstr(buf: u64, len: u64) -> u64 {
+    let err = crate::proc::current_errstr();
+    let bytes = err.as_bytes();
+    let n = bytes.len().min(len as usize);
+    match crate::umem::copy_out(buf as usize, &bytes[..n]) {
+        Ok(()) => n as u64,
+        Err(_) => failed(crate::dev::ERR_BADADDR),
+    }
+}
+
 /// End the running process with `sys: bad syscall` as the reason its
 /// parent collects: the number named no call.  This never returns.
 fn unknown() -> u64 {
@@ -223,18 +441,22 @@ fn unknown() -> u64 {
 mod tests {
     use super::*;
 
-    /// Only [`RFPROC`], with nothing but [`RFNOWAIT`] beside it, names
-    /// the calls [`rfork`] makes: no flags at all, [`RFNOWAIT`] alone,
-    /// and [`RFPROC`] with any other flag beside it are refused.
+    /// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
+    /// [`RFFDG`] and [`RFCFDG`] may come beside it: no flags at all,
+    /// [`RFNOWAIT`] alone, and [`RFPROC`] with any other flag beside it
+    /// are refused.
     #[test]
-    fn rfork_flags_take_rfork_and_rfnowait_only() {
+    fn rfork_flags_take_rfork_and_the_fd_flags() {
         assert!(rfork_flags_ok(RFPROC));
         assert!(rfork_flags_ok(RFPROC | RFNOWAIT));
+        assert!(rfork_flags_ok(RFPROC | RFFDG));
+        assert!(rfork_flags_ok(RFPROC | RFCFDG));
+        assert!(rfork_flags_ok(RFPROC | RFNOWAIT | RFFDG | RFCFDG));
 
         assert!(!rfork_flags_ok(0));
         assert!(!rfork_flags_ok(RFNOWAIT));
         assert!(!rfork_flags_ok(RFPROC | 1));
-        assert!(!rfork_flags_ok(RFPROC | RFNOWAIT | (1 << 2)));
+        assert!(!rfork_flags_ok(RFPROC | (1 << 1)));
         assert!(!rfork_flags_ok(u64::MAX));
     }
 
@@ -261,5 +483,41 @@ mod tests {
         let reason = crate::proc::DeathReason::from_bytes(b"one");
         let mut msg = [0u8; 4];
         assert_eq!(format_await(5, &reason, &mut msg), None);
+    }
+
+    /// A seek sets the offset from where [`SEEK_SET`] says, moves it by
+    /// the signed [`SEEK_CUR`] offset and refuses to go before the start
+    /// or to overflow the offset, and fails for a negative [`SEEK_SET`]
+    /// offset and for any other whence, the end of a file having no
+    /// length to measure from.
+    #[test]
+    fn seek_moves_from_where_whence_says() {
+        assert_eq!(seek_from(10, 3, SEEK_SET), Ok(3));
+        assert_eq!(seek_from(10, 0, SEEK_SET), Ok(0));
+        assert_eq!(seek_from(10, 2, SEEK_CUR), Ok(12));
+        assert_eq!(seek_from(10, -2, SEEK_CUR), Ok(8));
+        assert_eq!(seek_from(10, 0, SEEK_CUR), Ok(10));
+
+        assert_eq!(seek_from(10, -1, SEEK_SET), Err(crate::dev::ERR_BADARG));
+        assert_eq!(seek_from(0, -1, SEEK_CUR), Err(crate::dev::ERR_BADARG));
+        assert_eq!(seek_from(0, i64::MIN, SEEK_CUR), Err(crate::dev::ERR_BADARG));
+        assert_eq!(seek_from(u64::MAX, 1, SEEK_CUR), Err(crate::dev::ERR_BADARG));
+        assert_eq!(seek_from(10, 0, SEEK_END), Err(crate::dev::ERR_UNSUPPORTED));
+        assert_eq!(seek_from(10, 0, 9), Err(crate::dev::ERR_BADARG));
+    }
+
+    /// A read or write request longer than the kernel buffer is a short
+    /// transfer of at most [`IOUNIT`] bytes, not a refusal: the calls
+    /// limit the checked copy and the range the device is served to what
+    /// this returns, and a request within the buffer moves its whole
+    /// length.
+    #[test]
+    fn longer_requests_short_transfer_at_iounit() {
+        assert_eq!(transfer_len(0), 0);
+        assert_eq!(transfer_len(1), 1);
+        assert_eq!(transfer_len(IOUNIT as u64 - 1), IOUNIT - 1);
+        assert_eq!(transfer_len(IOUNIT as u64), IOUNIT);
+        assert_eq!(transfer_len(IOUNIT as u64 + 1), IOUNIT);
+        assert_eq!(transfer_len(u64::MAX), IOUNIT);
     }
 }

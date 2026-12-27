@@ -9,5 +9,6 @@ qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
 user: self-test ok
-init: exited: init: 4 children ok
+init: hello
 echo: ping
+init: exited: init: 4 children ok

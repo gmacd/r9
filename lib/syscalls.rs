@@ -26,11 +26,98 @@ pub const SLEEP: u64 = 4;
 /// clock in nanoseconds.  There is no real time clock yet.
 pub const NSEC: u64 = 5;
 
+/// The number of the `open` call: it walks the path its first two
+/// arguments name — a pointer and a byte length — from the root, opens
+/// the file it reaches with the mode in its third argument, and returns
+/// the file descriptor of the new Chan, or -1.
+pub const OPEN: u64 = 6;
+
+/// The number of the `close` call: it closes the file descriptor in its
+/// first argument and returns 0, or -1 when the descriptor names no
+/// open file.
+pub const CLOSE: u64 = 7;
+
+/// The number of the `pread` call: it reads at most the number of bytes
+/// in its second argument from the file the descriptor in its first
+/// argument names into the buffer at its third argument, at the offset
+/// in its fourth argument — -1 meaning the Chan's own offset, which the
+/// call advances, and any other offset leaving it alone — and returns
+/// the number of bytes read, or -1.  A request longer than the kernel's
+/// buffer is a short read of at most that many bytes.
+pub const PREAD: u64 = 8;
+
+/// The number of the `pwrite` call: it writes at most the number of
+/// bytes in its second argument from the buffer at its third argument to
+/// the file the descriptor in its first argument names, at the offset in
+/// its fourth argument — -1 meaning the Chan's own offset, which the
+/// call advances, and any other offset leaving it alone — and returns
+/// the number of bytes written, or -1.  A request longer than the
+/// kernel's buffer is a short write of at most that many bytes.
+pub const PWRITE: u64 = 9;
+
+/// The number of the `seek` call: it moves the offset of the file the
+/// descriptor in its first argument names by the signed offset in its
+/// second argument, measured from where the third argument says — the
+/// start of the file or the current offset — and returns the new offset,
+/// or -1.  [`SEEK_END`] is unsupported: the end of a file has no length
+/// to measure from here, so the call fails.
+pub const SEEK: u64 = 10;
+
+/// The number of the `errstr` call: it copies the process's last error
+/// string into the buffer at its first argument, at most the number of
+/// bytes in its second argument, and returns the number copied.
+pub const ERRSTR: u64 = 11;
+
 /// The `rfork` flag that makes a child process.  A call without it, or
-/// with any flag that is not one of the two flags below, returns -1.
+/// with any flag that is not one of the flags below, returns -1.
 /// The number is Plan 9's.
 pub const RFPROC: u64 = 1 << 4;
+
+/// The `rfork` flag that copies the caller's file-descriptor group into
+/// the child, so the child's descriptors are its own from the copy.
+/// Without it the child shares the caller's group.  The number is
+/// Plan 9's.
+pub const RFFDG: u64 = 1 << 2;
+
+/// The `rfork` flag that makes the child's file-descriptor group empty,
+/// rather than shared or a copy.  It wins over [`RFFDG`] when both are
+/// set.  The number is Plan 9's.
+pub const RFCFDG: u64 = 1 << 12;
 
 /// The `rfork` flag that makes the child parentless, so nobody collects
 /// it.  The number is Plan 9's.
 pub const RFNOWAIT: u64 = 1 << 6;
+
+/// The `open` mode that opens a file for reading.
+pub const OREAD: u64 = 0;
+
+/// The `open` mode that opens a file for writing.
+pub const OWRITE: u64 = 1;
+
+/// The `open` mode that opens a file for reading and writing.
+pub const ORDWR: u64 = 2;
+
+/// The `open` mode that opens a file to execute.
+pub const OEXEC: u64 = 3;
+
+/// The `open` mode that truncates the file to zero length.
+pub const OTRUNC: u64 = 16;
+
+/// The `open` mode that creates the file if it is missing, and truncates
+/// it if it is there.
+pub const OCEXEC: u64 = 32;
+
+/// The `open` mode that closes the file descriptor when the last
+/// descriptor for the file is closed.
+pub const ORCLOSE: u64 = 64;
+
+/// The `seek` position that measures from the start of the file.
+pub const SEEK_SET: u64 = 0;
+
+/// The `seek` position that measures from the file's current offset.
+pub const SEEK_CUR: u64 = 1;
+
+/// The `seek` position that measures from the end of the file.  It is
+/// unsupported: the seek call fails with it, the end of a file having no
+/// length to measure from.
+pub const SEEK_END: u64 = 2;
