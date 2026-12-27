@@ -21,6 +21,7 @@ pub mod devdup;
 pub mod devenv;
 pub mod devpci;
 pub mod devpipe;
+pub mod devproc;
 pub mod devroot;
 pub mod devsrv;
 pub mod devwd;

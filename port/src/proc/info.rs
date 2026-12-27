@@ -1,0 +1,111 @@
+//! What the process table tells others about its processes.  Each function
+//! copies what it reads out in one hold of the table lock, so the caller
+//! formats it with no lock held, and what it holds may be out of date by then.
+//! A process that has ended is not there, whether its parent has collected it
+//! or not.
+
+use super::*;
+
+/// The most bytes of its arguments a process keeps.
+pub const ARGS_LEN: usize = 127;
+
+/// The error string for a pid no live process has.
+pub const ERR_GONE: &str = "process does not exist";
+
+/// The arguments a process was started with: a space between each and the
+/// next, cut to [`ARGS_LEN`] bytes.
+#[derive(Clone, Copy)]
+pub struct Args {
+    bytes: [u8; ARGS_LEN],
+    len: usize,
+}
+
+impl Args {
+    /// No arguments.
+    pub(super) const fn new() -> Args {
+        Args { bytes: [0; ARGS_LEN], len: 0 }
+    }
+
+    /// The text of `args`.  A character the cut goes through is left out.
+    pub(super) fn join(args: &[&[u8]]) -> Args {
+        let mut text = Args::new();
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                text.push(b" ");
+            }
+            text.push(arg);
+        }
+        text.len = whole_chars(text.as_bytes()).len();
+        text
+    }
+
+    /// Add as much of `more` as fits.
+    fn push(&mut self, more: &[u8]) {
+        let room = &mut self.bytes[self.len..];
+        let len = more.len().min(room.len());
+        room[..len].copy_from_slice(&more[..len]);
+        self.len += len;
+    }
+
+    /// The text's bytes, which are what the process was given and may be no
+    /// UTF-8.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// `bytes` without the character at its end that is only there in part.
+fn whole_chars(bytes: &[u8]) -> &[u8] {
+    match core::str::from_utf8(bytes) {
+        Err(err) if err.error_len().is_none() => &bytes[..err.valid_up_to()],
+        _ => bytes,
+    }
+}
+
+/// One process as it was at one moment.
+#[derive(Clone, Copy)]
+pub struct Info {
+    pub pid: Pid,
+    pub parent: Pid,
+    pub state: State,
+    name: [u8; NAME_LEN],
+}
+
+impl Info {
+    /// The first `max` bytes of the process's name, without a character the
+    /// cut goes through.
+    pub fn name(&self, max: usize) -> &str {
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(NAME_LEN);
+        core::str::from_utf8(whole_chars(&self.name[..end.min(max)])).unwrap_or("")
+    }
+}
+
+/// Run `f` with the live process `pid`, or fail when there is none.  This
+/// holds the table lock.
+pub(super) fn with_live<R>(
+    pid: Pid,
+    f: impl FnOnce(&mut Proc) -> crate::Result<R>,
+) -> crate::Result<R> {
+    with_table(|table| {
+        let mut live = table.procs.iter_mut().filter(|proc| proc.is_live());
+        f(live.find(|proc| proc.pid == pid).ok_or(ERR_GONE)?)
+    })
+}
+
+/// The live process `pid`.
+pub fn info(pid: Pid) -> crate::Result<Info> {
+    with_live(pid, |proc| Ok(Info { pid, parent: proc.parent, state: proc.state, name: proc.name }))
+}
+
+/// The arguments the live process `pid` was given by its last exec, or by that
+/// of the process it was forked from.  A process that came from no exec has
+/// none.
+pub fn args(pid: Pid) -> crate::Result<Args> {
+    with_live(pid, |proc| Ok(proc.args))
+}
+
+/// The pids of all live processes at one moment, by slot, with 0 for a slot
+/// that has none.
+pub fn pids() -> [Pid; NPROC] {
+    with_table(|table| table.procs.each_ref().map(|proc| if proc.is_live() { proc.pid } else { 0 }))
+}

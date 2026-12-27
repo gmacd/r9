@@ -22,6 +22,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         let len = bytes.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
+        proc.args = Args::new();
         proc.state = State::Ready;
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
@@ -102,6 +103,7 @@ pub fn uproc_args(
         let len = bytes.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
+        proc.args = Args::new();
         proc.state = State::Ready;
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
@@ -148,7 +150,8 @@ pub fn uproc_args(
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  On failure everything made so far is
+/// own.  It has the caller's name and arguments until it execs.
+/// On failure everything made so far is
 /// freed, the caller's own address space is loaded again, and the error
 /// returned.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
@@ -205,12 +208,15 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             Some(stack) => stack,
             None => return Err("rfork: out of kernel stacks"),
         };
+        let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
+        let (name, args) = (parent.name, parent.args);
         let pid = table.next_pid;
         table.next_pid += 1;
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
-        proc.name = [0; NAME_LEN];
+        proc.name = name;
+        proc.args = args;
         proc.state = State::Ready;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;

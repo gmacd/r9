@@ -55,6 +55,9 @@ pub const ERR_NOMEM: &str = "out of memory";
 /// The error string for an operation the device does not serve.
 pub const ERR_UNSUPPORTED: &str = "unsupported";
 
+/// The error string for an operation the caller may not do.
+pub const ERR_PERM: &str = "permission denied";
+
 /// The error string for a name longer than [`NAME_MAX`].
 pub const ERR_LONGNAME: &str = "name too long";
 
@@ -242,7 +245,8 @@ pub struct Device {
 
 /// The device table, by the letter the device goes by: `r` is the root,
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
-/// open descriptors, `s` is the posted files, `w` is the watchdog and `$` is PCI.  A Chan
+/// open descriptors, `s` is the posted files, `w` is the watchdog, `$` is PCI
+/// and `p` is the processes.  A Chan
 /// names its device by its index here.
 /// The test build holds one more device, `t`, whose close the test of
 /// the Chan's drop counts.
@@ -255,6 +259,7 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b's', dev: &crate::devsrv::Srv },
     Device { letter: b'w', dev: &crate::devwd::WATCHDOG },
     Device { letter: b'$', dev: &crate::devpci::Pci },
+    Device { letter: b'p', dev: &crate::devproc::Processes },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
 ];
@@ -283,9 +288,12 @@ pub const WATCHDOG: usize = 6;
 /// The index of the PCI device in [`DEVICES`].
 pub const PCI: usize = 7;
 
+/// The index of the processes' device in [`DEVICES`].
+pub const PROC: usize = 8;
+
 /// The index of the test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 8;
+pub const COUNTING: usize = 9;
 
 /// The qid of the child `elem` of the directory `dir`, or an error when
 /// the device holds no such child.

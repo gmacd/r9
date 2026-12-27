@@ -496,8 +496,9 @@ fn a_killed_process_is_still_picked() {
     let _guard = lock_for_test();
     reset_for_test();
 
-    let pid = kproc("marked", noop, 0);
-    kill(pid);
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let pid = uproc("marked", aspace, Segments::new(), 0, 0, None);
+    assert_eq!(kill(pid), Ok(()));
 
     assert_eq!(pick_next(), Some(pid));
     with_table(|table| {
@@ -688,7 +689,7 @@ fn an_rfork_without_memory_changes_nothing() {
         (RFFDG, 1),
         (RFCFDG, 1),
         (RFNAMEG, 1),
-        (RFCNAMEG, 13),
+        (RFCNAMEG, 15),
         (RFENVG, 3),
         (RFCENVG, 1),
         (RFFDG | RFNAMEG | RFENVG, 5),
@@ -728,4 +729,52 @@ fn a_process_that_ends_removes_what_it_must() {
     mach().current.store(parent, Ordering::Relaxed);
     assert!(!found());
     reset_for_test();
+}
+
+/// An exec gives the process its name and arguments, and a fork's child has its
+/// parent's until it execs itself.
+#[test]
+fn an_exec_names_the_process_and_a_fork_copies_the_name() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let aspace = || crate::arch::aspace_make().expect("a space");
+    let parent = uproc("parent", aspace(), Segments::new(), 0, 0, None);
+    assert_eq!(pick_next(), Some(parent));
+    let is = |pid, name: &str, text: &[u8]| {
+        assert_eq!(info(pid).expect("it lives").name(NAME_LEN), name);
+        assert_eq!(args(pid).expect("it lives").as_bytes(), text);
+    };
+    let exec = |name: &[u8], args: &[&[u8]]| {
+        let args = Args::join(args);
+        let segments = Segments::new();
+        let loaded = Loaded { aspace: aspace(), segments, entry: 0, sp: 0, argc: 0, argv: 0, args };
+        replace_image(loaded, name);
+    };
+    is(parent, "parent", b"");
+    exec(b"cat", &[b"/bin/cat", b"", b"a b"]);
+    is(parent, "cat", b"/bin/cat  a b");
+
+    let child = rfork(RFPROC, 1).expect("a child");
+    is(child, "cat", b"/bin/cat  a b");
+    exec(b"ls", &[]);
+    is(parent, "ls", b"");
+    is(child, "cat", b"/bin/cat  a b");
+    assert_eq!(kproc("kernel", noop, 0), child + 1);
+    is(child + 1, "kernel", b"");
+    reset_for_test();
+}
+
+/// The arguments a process keeps are cut at [`ARGS_LEN`] bytes, before a
+/// character that does not fit whole, and are otherwise the bytes given.
+#[test]
+fn the_arguments_kept_are_cut_at_a_character() {
+    let kept = |args: &[&[u8]]| Args::join(args).as_bytes().to_vec();
+    let long = [b'x'; ARGS_LEN];
+    assert_eq!(kept(&[&long]), long);
+    assert_eq!(kept(&[&long, b"y"]), long);
+    assert_eq!(kept(&[&long[..ARGS_LEN - 1], b"y"]), [&long[..ARGS_LEN - 1], b" "].concat());
+    assert_eq!(kept(&[&long[1..], "\u{e9}".as_bytes()]), [&long[1..], b" "].concat());
+    assert_eq!(kept(&[&long[2..], "\u{e9}".as_bytes()]), [&long[2..], b" "].concat());
+    assert_eq!(kept(&[&long[3..], "\u{e9}".as_bytes()]), [&long[3..], b" \xc3\xa9"].concat());
+    assert_eq!(kept(&[b"\xff", b"\x80"]), b"\xff \x80");
 }

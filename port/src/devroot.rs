@@ -176,6 +176,12 @@ pub fn fd_qid() -> Qid {
     dir(7)
 }
 
+/// The qid of the root's `proc` directory: the place the boot name space
+/// binds `#p` onto.
+pub fn proc_qid() -> Qid {
+    dir(6)
+}
+
 /// The qid of the root's `srv` directory: the place the boot name space
 /// binds `#s` onto.
 pub fn srv_qid() -> Qid {

@@ -63,7 +63,7 @@
 //! finishes the system call it is in, releasing the locks and memory the
 //! call holds, and never runs user code again.  A process asleep in a call
 //! stays asleep until its own wakeup.  A kernel process never returns to
-//! user mode, so the mark has no effect on it.
+//! user mode, so [`kill`] refuses to mark one.
 //!
 //! The saved-context type, context creation and switching, kernel stacks
 //! and idle come from [`crate::arch`]; that module's comment says why the
@@ -85,11 +85,13 @@ use crate::segment::{Kind, Segments};
 mod exec;
 mod exit;
 mod fork;
+mod info;
 mod sched;
 
 pub use exec::{Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{end_if_killed, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
+pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 
 include!("../../../lib/syscalls.rs");
@@ -232,7 +234,11 @@ pub enum State {
 /// stack.
 pub(crate) struct Proc {
     pub(crate) pid: Pid,
+    /// What the process runs: the last element of the path its last exec
+    /// named, or what its maker called it.  A fork's child has its parent's.
     name: [u8; NAME_LEN],
+    /// The arguments of that exec.
+    args: Args,
     pub(crate) state: State,
     /// The pid of the process that made this one, its parent, or 0 for a
     /// process made at boot or given to the table when its parent died.
@@ -322,6 +328,7 @@ impl Proc {
         Proc {
             pid: 0,
             name: [0; NAME_LEN],
+            args: Args::new(),
             state: State::Free,
             parent: 0,
             entry: None,
@@ -343,6 +350,11 @@ impl Proc {
             env: None,
             errstr: ErrStr::new(),
         }
+    }
+
+    /// Whether the slot holds a process that has not ended.
+    fn is_live(&self) -> bool {
+        !matches!(self.state, State::Free | State::Dead | State::Zombie)
     }
 }
 
@@ -608,6 +620,21 @@ pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
     let pid = uproc(name, aspace, Segments::new(), 0, 0, Some(Arc::clone(&group)));
     mach().current.store(pid, Ordering::Relaxed);
     group
+}
+
+/// End the process `pid`, which need not run, and let the scheduler reap it: a
+/// child of a live process then waits to be collected.
+#[cfg(test)]
+pub(crate) fn end_for_test(pid: Pid) {
+    exit::close_files(pid);
+    with_table(|table| exit::die(table, pid, DeathReason::new()));
+    sched::reap(pid);
+}
+
+/// Whether the live process `pid` is marked to die.
+#[cfg(test)]
+pub(crate) fn is_dying_for_test(pid: Pid) -> bool {
+    info::with_live(pid, |proc| Ok(proc.dying)).expect("the process lives")
 }
 
 #[cfg(test)]
