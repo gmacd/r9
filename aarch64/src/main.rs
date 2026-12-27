@@ -33,6 +33,7 @@ mod uartmini;
 mod uartpl011;
 mod vm;
 mod vmdebug;
+mod watchdog;
 
 extern crate alloc;
 
@@ -155,6 +156,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
     psci::init(&dt);
     devcons::init(&dt);
+    watchdog::init(&dt);
     mailbox::init(&dt);
 
     if let Err(err) = gic::init(&dt) {
@@ -168,6 +170,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         panic!("error:Couldn't initialise the timer: {err}");
     }
     timer::selftest();
+    watchdog::start();
 
     println!();
     println!("r9 from the Internet");

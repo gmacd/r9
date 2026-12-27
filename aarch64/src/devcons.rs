@@ -118,10 +118,12 @@ fn reset() {
 }
 
 /// Wait for the reset keys after a panic, with interrupts masked.  Nothing
-/// else runs, so this reads the UART itself.
+/// else runs, so this reads the UART itself, and keeps the watchdog from
+/// resetting the board before anybody has read the panic.
 #[cfg(not(test))]
 pub fn wait_for_reset() -> ! {
     loop {
+        crate::watchdog::feed();
         if let Some(b) = CONSOLE.get().and_then(|uart| uart.getb()) {
             port::devcons::watch_for_reset(b);
         }

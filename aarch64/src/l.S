@@ -182,6 +182,9 @@ el1:	// In EL1
 	bl	init_load_offset
 
 	mov	x0, x27			// DTB pointer
+	bl	arm_early		// Watchdog
+
+	mov	x0, x27			// DTB pointer
 	bl	init_early_uart
 
 	mov	x0, #'.'

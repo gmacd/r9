@@ -5,6 +5,9 @@ use std::{fs, path::Path};
 /// The line after which the kernel reads its console.
 const READY: &[u8] = b"console: ready";
 
+/// The first line the kernel prints on every boot.
+const STARTED: &[u8] = b"main9: started";
+
 /// The longest line kept.  A longer one is checked in pieces, so output
 /// without newlines cannot use up memory.
 const MAX_LINE: usize = 4096;
@@ -14,17 +17,21 @@ const MAX_LINE: usize = 4096;
 pub enum Verdict {
     Pass,
     Panic,
+    /// The board reset and booted again.
+    Restart,
 }
 
 /// Matches console output, in pieces of any size, against expected lines.
 ///
 /// It passes when every expected line has appeared, in order, each inside a
-/// line of its own.  It fails at a line that contains "panic" in any case.
+/// line of its own.  It fails at a line that contains "panic" in any case, and
+/// when the kernel starts for a second time.
 pub struct Matcher {
     expected: Vec<String>,
     matched: usize,
     line: Vec<u8>,
     ready: bool,
+    started: bool,
     verdict: Option<Verdict>,
 }
 
@@ -37,7 +44,14 @@ impl Matcher {
         if expected.is_empty() {
             return Err("nothing expected".into());
         }
-        Ok(Self { expected, matched: 0, line: Vec::new(), ready: false, verdict: None })
+        Ok(Self {
+            expected,
+            matched: 0,
+            line: Vec::new(),
+            ready: false,
+            started: false,
+            verdict: None,
+        })
     }
 
     /// Adds output from the console.  Nothing after the verdict counts.
@@ -58,6 +72,8 @@ impl Matcher {
             self.ready |= contains(&self.line, READY);
             if contains(&self.line.to_ascii_lowercase(), b"panic") {
                 self.verdict = Some(Verdict::Panic);
+            } else if self.started && contains(&self.line, STARTED) {
+                self.verdict = Some(Verdict::Restart);
             } else if contains(&self.line, self.expected[self.matched].as_bytes()) {
                 self.matched += 1;
                 if self.matched == self.expected.len() {
@@ -65,6 +81,7 @@ impl Matcher {
                 }
             }
         }
+        self.started |= contains(&self.line, STARTED);
         self.line.clear();
     }
 
@@ -183,6 +200,15 @@ mod tests {
             assert_eq!(run("one\ntwo", output).verdict(), Some(&Verdict::Panic));
         }
         assert_eq!(run("one", b"one\npanic\n").verdict(), Some(&Verdict::Pass));
+    }
+
+    #[test]
+    fn a_second_start_fails() {
+        let expected = "main9: started\ntwo";
+        let matcher = run(expected, b"main9: started\nfirmware\nmain9: started\ntwo\n");
+        assert_eq!(matcher.verdict(), Some(&Verdict::Restart));
+        assert_eq!(matcher.missing(), Some("two"));
+        assert_eq!(run(expected, b"main9: started\ntwo\n").verdict(), Some(&Verdict::Pass));
     }
 
     #[test]

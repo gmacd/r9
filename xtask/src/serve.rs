@@ -239,6 +239,9 @@ fn conclude(terminal: &Terminal, matcher: &Matcher) -> Result<()> {
             Ok(())
         }
         Some(Verdict::Panic) => Err(format!("netboot: panic, missing: {missing}").into()),
+        Some(Verdict::Restart) => {
+            Err(format!("netboot: the board reset, missing: {missing}").into())
+        }
         None => Err(format!("netboot: timed out, missing: {missing}").into()),
     }
 }
