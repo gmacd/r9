@@ -141,12 +141,19 @@ impl Refusal {
 /// Maps a requested name to a regular file inside `root`, which must be
 /// canonical.
 ///
+/// One leading `/` means the root: the Pi's firmware asks for some files both
+/// with it and without.
+///
 /// A name that breaks the rules is an access violation.  A well-formed name
 /// that leads to nothing, to a directory or out of the root is not found, so
 /// the answer says nothing about files outside the root.
 pub fn resolve(root: &Path, name: &[u8]) -> Result<PathBuf, Refusal> {
     let name = std::str::from_utf8(name).map_err(|_| Refusal::AccessViolation)?;
-    if name.is_empty() || name.len() > MAX_NAME || !name.split('/').all(valid_component) {
+    if name.len() > MAX_NAME {
+        return Err(Refusal::AccessViolation);
+    }
+    let name = name.strip_prefix('/').unwrap_or(name);
+    if !name.split('/').all(valid_component) {
         return Err(Refusal::AccessViolation);
     }
     let path = fs::canonicalize(root.join(name)).map_err(|_| Refusal::NotFound)?;
@@ -630,6 +637,8 @@ mod tests {
         symlink("config.txt", dir.path().join("inside")).unwrap();
         for name in ["config.txt", "overlays/a_b-c+d.dtb"] {
             assert_eq!(resolve(dir.path(), name.as_bytes()), Ok(dir.path().join(name)));
+            let rooted = format!("/{name}");
+            assert_eq!(resolve(dir.path(), rooted.as_bytes()), Ok(dir.path().join(name)));
         }
         assert_eq!(resolve(dir.path(), b"inside"), Ok(dir.path().join("config.txt")));
     }
@@ -646,9 +655,10 @@ mod tests {
             b"../config.txt",
             b"a/../config.txt",
             b"./config.txt",
-            b"/config.txt",
-            b"/etc/passwd",
+            b"/",
             b"//config.txt",
+            b"/../config.txt",
+            b"/./config.txt",
             b"a//b",
             b"config.txt/",
             b"..\\config.txt",
@@ -678,7 +688,16 @@ mod tests {
         symlink(outside.path().join("secret"), dir.path().join("file")).unwrap();
         symlink(outside.path(), dir.path().join("dir")).unwrap();
         symlink("/nonexistent", dir.path().join("dangling")).unwrap();
-        for name in ["sub", "file", "dir/secret", "dangling", "missing", "sub/missing"] {
+        for name in [
+            "sub",
+            "file",
+            "dir/secret",
+            "dangling",
+            "missing",
+            "sub/missing",
+            "/file",
+            "/etc/passwd",
+        ] {
             assert_eq!(resolve(dir.path(), name.as_bytes()), Err(Refusal::NotFound), "{name}");
         }
         let longest = "a".repeat(MAX_NAME);
