@@ -1,0 +1,9 @@
+main9: started
+sd0: card, 
+console: ready
+init: starting rc
+geometry 
+rc: /dev/sd0/data: permission denied
+counted twice
+!counts differ
+the card is read
