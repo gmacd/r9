@@ -638,14 +638,53 @@ fn check_sed() {
         (&["-n", "$=;$p", "b", "a", "empty"], "6\nthree\n"),
         (&["-n", "$p", "b"], "five\n"),
         (&["-n", "$s/x.*y$/ok/p", "long"], "ok\n"),
+        (&["1!G;h;$!d", "a"], "three\ntwo\none\n"),
+        (&["-n", "$!{h;d;};x;p", "a"], "two\n"),
+        (&["$!N;s/^t.*\\n/>&/;P;D", "a", "b"], "one\n>two\n>three\nfour\n\nfive\n"),
+        (&["$!N;2,3c\\\ngone", "a", "b"], "gone\nthree\nfour\n\nfive\n"),
+        (&["$!N;s/\\n/+/", "a", "b"], "one+two\nthree+four\n+five\n"),
+        (&[":a;N;$!ba;s/\\n/,/g", "a"], "one,two,three\n"),
+        (&["$!{:a;N;$!ba};s/\\n/,/g", "a"], "one,two,three\n"),
+        (&["-e", ":a", "-e", "s/e(-*)$/-\\1/;ta", "a"], "on-\ntwo\nthr--\n"),
+        (&["-n", "s/o/0/;t\np", "a"], "three\n"),
+        (&["-e", "1r b", "-e", "$r none", "a"], "one\nfour\n\nfivetwo\nthree\n"),
+        (&["-e", "1r empty", "-e", "1a\\", "-e", "x", "a"], "one\nx\ntwo\nthree\n"),
+        (&["r /tmp", "a"], "one\ntwo\nthree\n"),
+        (&["w /dev/null", "a"], "one\ntwo\nthree\n"),
+        (&["-n", "$r long", "a"], &format!("{long}\n{long}")),
     ] {
         prints("sed", args, output);
     }
+    check_sed_writes();
     capture(SED, &["$s/$/!/"], b"one\n\ntwo").expect_ok("one\n\ntwo!\n");
     capture(SED, &["-n", "p"], b"").expect_ok("");
     check_sed_errors();
     leave("/tmp/sed");
     libr9::println!("sed: ok");
+}
+
+/// The files that `sed` writes.
+fn check_sed_writes() {
+    make_file("old", b"old\n", 0o644);
+    let script = ["-n", "-e", "/o$/w old", "-e", "s/e/3/gw new", "-e", "9w none"];
+    capture(SED, &[&script[..], &["a", "b"]].concat(), b"").expect_ok("");
+    expect(read_file("old") == b"two\n", "sed wrote a file wrong");
+    expect(read_file("new") == b"on3\nthr33\nfiv3\n", "sed wrote a file wrong");
+    expect(read_file("none") == b"", "sed did not create a file");
+    prints(
+        "sed",
+        &["-e", "w new", "-e", "r new", "a"],
+        "one\none\ntwo\none\ntwo\nthree\none\ntwo\nthree\n",
+    );
+    works("rm", &["old", "new", "none"]);
+
+    fails("sed", &["w none/x", "a"], &[("none/x", NOT_FOUND)]);
+    capture(SED, &["-e", "w old", "-e", "bx", "a"], b"").expect_error(
+        "",
+        "sed: line 2: undefined label: x\n",
+        "undefined label: x",
+    );
+    expect(is_gone("old"), "sed created a file for a wrong script");
 }
 
 /// What `sed` reports, and what it goes on after.
@@ -660,7 +699,8 @@ fn check_sed_errors() {
     for (args, line, error) in [
         (&["z", "a"][..], "", "unknown function: z"),
         (&["s/(/x/", "a"], "", "unmatched ("),
-        (&["g", "a"], "", "not yet: g"),
+        (&["r", "a"], "", "missing blank and file name after r"),
+        (&["b # x", "a"], "", "undefined label: # x"),
         (&["-e", "p", "-e", "{", "a"], "line 2: ", "unmatched {"),
         (&["-f", "blank", "a"], "line 3: ", "unknown function: z"),
         (&["-f", "script", "-e", "1,2q", "a"], "line 5: ", "extra address for q"),
