@@ -2,7 +2,7 @@
 
 Updated: 2026-12-28
 
-- Milestone: M7 (storage), planned in `milestones/M7.md`. T1 to T4 are merged.
+- Milestone: M7 (storage), planned in `milestones/M7.md`. T1 to T4 and T8 are merged.
 - Beside it, in sessions of their own: M8 on `spike/m8-smp`, M13 on `spike/usb`.
 - M9 belongs to another session; its shared memory, windows, screen and scheduler are merged here.
 - Done: M0, M1, M2, M3, M4, M5, M6.
@@ -14,7 +14,6 @@ Updated: 2026-12-28
 ## Next in M7
 
 - The board: M7-T4 is done with the Pi 500+; M13-T1 is next.
-- T8, the move into `lib/`: agree the moment with the sessions on M8, M9 and M13.
 - T5: first `#S` refuses a second open of `data` for writing (S-31).
 - All command checks: 6.3 s in memory, 31.3 s on a virtio disk, 26.1 s with
   flushes free on the host (one run each). Flushing is not the main cost, so
