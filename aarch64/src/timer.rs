@@ -143,10 +143,12 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
-/// Nanoseconds since boot, read from the counter.  [`init`] must have run
-/// first.
+/// Nanoseconds since boot, read from the counter, or 0 before [`init`].
 pub fn monotonic_ns() -> u64 {
-    counter_to_ns(counter(), FREQ.load(Ordering::Relaxed))
+    match FREQ.load(Ordering::Relaxed) {
+        0 => 0,
+        freq => counter_to_ns(counter(), freq),
+    }
 }
 
 #[cfg(not(test))]

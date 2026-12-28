@@ -204,7 +204,6 @@ fn a_fork_copies_every_page() {
         let copy = space_of(pid as usize);
         assert_eq!(testspace::pages(copy), testspace::pages(own));
         crate::proc::end_for_test(pid as usize);
-        testspace::free(copy);
         assert!(cut, "nobody came in during the copy");
         if copied.load(Ordering::Relaxed) == 2 * COPY_PAGES {
             break;
@@ -247,10 +246,8 @@ fn a_note_during_a_copy_misses_no_child() {
                 in_copy += usize::from(copied.load(Ordering::Relaxed) > 0);
             } else {
                 assert_eq!(copied.load(Ordering::Relaxed), PAGES, "the child missed it");
-                testspace::free(space_of(pid as usize));
                 crate::proc::end_for_test(pid as usize);
             }
-            testspace::free(own);
             crate::proc::end_for_test(other);
             crate::proc::end_for_test(me);
             if !cut || pid != ERR {

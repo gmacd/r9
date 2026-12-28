@@ -1,7 +1,7 @@
 //! Kernel processes and the scheduler: the process table, the run queue,
 //! and the loop that runs ready processes on each CPU.
 //!
-//! A fixed table of [`NPROC`] [`Proc`]s and one FIFO run queue sit behind a
+//! A fixed table of [`NPROC`] [`Proc`]s and one run queue sit behind a
 //! single interrupt-masking [`IrqLock`], so finding a free slot, queueing a
 //! process and picking the next one are atomic against interrupts.
 //!
@@ -37,7 +37,9 @@
 //! masks from is what the exception return restores; and an [`IrqLock`]
 //! masks interrupts for as long as it is held, so no interrupt can arrive
 //! inside one.  A hold count is not needed: the masking makes the third
-//! condition follow from the first two.
+//! condition follow from the first two.  A process that is woken also marks a
+//! reschedule due when the one that runs has used up a slice before, as
+//! [`RunQueue`](sched::RunQueue) says.
 //!
 //! A user process differs from a kernel process in two ways: it owns an
 //! address space, and the segments that are its fixed view of the user
@@ -74,11 +76,12 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use core::fmt;
 use core::sync::atomic::Ordering;
 
-use crate::arch::{AddrSpace, ArchContext, KStackHandle};
+use crate::arch::{AddrSpace, ArchContext, FpState, KStackHandle};
 use crate::chan::Chan;
 use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
@@ -87,6 +90,7 @@ use crate::mcslock::IrqLock;
 use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 
+mod attach;
 mod exec;
 mod exit;
 mod fork;
@@ -94,6 +98,7 @@ mod info;
 pub mod note;
 mod sched;
 
+pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{check_interrupted, kill, user_died, wait};
 pub use fork::{kproc, regroup, rfork, uproc, uproc_args};
@@ -110,8 +115,9 @@ pub const NPROC: usize = 64;
 /// process then running has used in the CPU's
 /// [`Mach`](crate::mach::Mach) and marks a reschedule due once the count
 /// reaches this many, and the IRQ return path then preempts the process
-/// then running.  One tick for now, so every tick marks.
-pub const SLICE_TICKS: u64 = 1;
+/// then running.  The first tick may come right after the process starts to run, so with
+/// two it has a whole tick at least.
+pub const SLICE_TICKS: u64 = 2;
 
 /// The process name, in bytes, held in a fixed array.
 const NAME_LEN: usize = 28;
@@ -266,6 +272,10 @@ pub(crate) struct Proc {
     /// one argument this way.  A process made otherwise holds none and
     /// enters with both registers zero, as [`crate::arch::enter_user`] does.
     user_args: Option<(usize, usize)>,
+    /// Whether it has used up a slice, or yielded, and not slept since.
+    is_spent: bool,
+    /// How long it has run in its turn among those, in nanoseconds.
+    turn: u64,
     /// The machine's saved user state a child of [`rfork`] enters user
     /// mode from: the parent's register state with the call's return
     /// value zeroed, kept until the process first runs, which frees it.
@@ -303,14 +313,19 @@ pub(crate) struct Proc {
     /// last waiter or waits on no qlock.
     pub(crate) qnext: Pid,
     ctx: ArchContext,
+    /// The floating-point and vector registers of a user process while another runs.
+    fp: FpState,
     stack: Option<KStackHandle>,
-    /// The process's user segments: the fixed view of its user memory.
+    /// The process's own user segments: the view of its user memory without what it
+    /// has attached.
     /// A kernel process holds none.
     segments: Segments,
     /// The process's user address space, or `None` for a kernel process:
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     aspace: Option<AddrSpace>,
+    /// The shared memory the process maps.
+    attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
     /// reference count with the children a fork gives it to: a fork
     /// without `RFFDG` shares the group itself, and one with it copies
@@ -353,6 +368,8 @@ impl Proc {
             entry: None,
             user_entry: None,
             user_args: None,
+            is_spent: false,
+            turn: 0,
             user_state: None,
             dying: false,
             notes: None,
@@ -364,9 +381,11 @@ impl Proc {
             sleep_point: None,
             qnext: 0,
             ctx: ArchContext::empty(),
+            fp: FpState::new(),
             stack: None,
             segments: Segments::new(),
             aspace: None,
+            attached: Vec::new(),
             fdg: None,
             cwd: None,
             ns: None,
@@ -492,16 +511,14 @@ pub fn is_asleep(pid: Pid) -> bool {
     })
 }
 
-/// The segments of the process running on this CPU, a copy taken under
-/// the table lock: the fixed view of its user memory, which the checked
-/// user memory access in [`crate::umem`] validates ranges against.  A
-/// kernel process holds none, so an empty set comes back.  Panics when no
-/// process runs.
-pub fn current_segments() -> Segments {
-    let me = up().expect("current_segments: no process to read");
+/// Run `f` with the layout of the user memory of the process running on this CPU, under
+/// the table lock: what the checked user memory access in [`crate::umem`] validates
+/// ranges against.  That of a kernel process is empty.  Panics when no process runs.
+pub fn with_layout<R>(f: impl FnOnce(Layout) -> R) -> R {
+    let me = up().expect("with_layout: no process to read");
     with_table(|table| {
-        let idx = table.slot_of(me).expect("current_segments: process has no slot");
-        table.procs[idx].segments
+        let idx = table.slot_of(me).expect("with_layout: process has no slot");
+        f(Layout::of(&table.procs[idx]))
     })
 }
 
@@ -660,13 +677,28 @@ pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
     group
 }
 
+/// Give the running process `segments`.
+#[cfg(test)]
+pub(crate) fn set_segments_for_test(segments: Segments) {
+    let me = up().expect("a process");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("it has a slot");
+        table.procs[idx].segments = segments;
+    });
+}
+
 /// End the process `pid`, which need not run, and let the scheduler reap it: a
 /// child of a live process then waits to be collected.
 #[cfg(test)]
 pub(crate) fn end_for_test(pid: Pid) {
     exit::close_files(pid);
     with_table(|table| exit::die(table, pid, DeathReason::new()));
-    sched::reap(pid);
+    if let Some((_, Some(aspace), _)) = sched::reap(pid) {
+        crate::arch::aspace_free(aspace);
+        if let Some(own) = up().filter(|&me| me != pid).and_then(|_| current_aspace()) {
+            crate::arch::aspace_switch(own);
+        }
+    }
 }
 
 /// Mark the live process `pid` to die as [`kill`] does, a kernel process too, for

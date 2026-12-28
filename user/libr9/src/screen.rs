@@ -1,6 +1,9 @@
-//! The screen, as `/dev/fbctl` describes it.
+//! The screen: its sizes, as `/dev/fbctl` describes them, and its pixels in memory.
 
-use crate::{Error, File, OREAD};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::{Error, File, MBEFORE, MREPL, ORDWR, OREAD, last_error};
 
 /// The bytes of a pixel in `/dev/fb`: blue, green, red, and one that is all ones.
 pub const PIXEL_LEN: usize = 4;
@@ -26,17 +29,188 @@ impl Screen {
 /// The machine's screen.  It is an error to have none, or one that this library
 /// does not know how to draw on.
 pub fn screen() -> Result<Screen, Error> {
-    let mut buf = [0u8; 80];
-    let len = File::open("/dev/fbctl", OREAD)?.read(&mut buf)?;
+    Ok(describe(&File::open("/dev/fbctl", OREAD)?)?.0)
+}
+
+/// Have the new window that `spec` describes, which `server`, `/srv/wsys`, makes, be the
+/// screen in this name space.  The screen there was is hidden, so that nothing draws on it
+/// once the window is gone: `/dev/fb` and `/dev/fbctl` are then `/dev/null`.
+pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
+    for path in ["/dev/fb", "/dev/fbctl", "/dev/fbmem"] {
+        if crate::path_stat(path).is_ok() {
+            crate::path_bind("/dev/null", path, MREPL)?;
+        }
+    }
+    crate::path_mount(server, "/dev", MBEFORE, Some(&alloc::format!("new {spec}")))
+}
+
+/// What `ctl`, which is `/dev/fbctl`, says: the screen, and where in its memory
+/// `/dev/fb` starts.
+fn describe(ctl: &File) -> Result<(Screen, usize), Error> {
+    let mut buf = [0u8; 120];
+    let len = crate::pread(ctl.fd(), &mut buf, 0).ok_or_else(last_error)?;
     if len == 0 {
         return Err("no screen".into());
     }
     Ok(parse(&buf[..len]).ok_or("unknown kind of screen")?)
 }
 
-fn parse(sizes: &[u8]) -> Option<Screen> {
+/// The screen, for drawing without tearing: a picture is drawn while the other one is
+/// shown.  Only one program at a time can have it.  The screen may be a window, and it
+/// may be on another machine.
+pub struct Pixels {
+    memory: Memory,
+    /// Keeps the screen this program's.  It is closed after the memory is detached.
+    fb: File,
+    ctl: File,
+    screen: Screen,
+}
+
+/// Where the hidden picture is drawn.
+enum Memory {
+    /// In the screen's own memory, which is attached at `at`, from `hidden` bytes on.
+    Attached { at: *mut u8, hidden: usize },
+    /// In this program, which writes the rows that may have changed.
+    Own { pictures: [Picture; 2], hidden: usize },
+}
+
+/// A picture that is a copy of one of the screen's.
+struct Picture {
+    pixels: Vec<u32>,
+    is_changed: Vec<bool>,
+}
+
+impl Picture {
+    /// One that is not known to be the same in any row.
+    fn new(screen: &Screen) -> Picture {
+        Picture {
+            pixels: vec![0; screen.width * screen.height],
+            is_changed: vec![true; screen.height],
+        }
+    }
+}
+
+impl Pixels {
+    /// Take the screen.  The hidden picture is an unknown one at first.
+    pub fn open() -> Result<Pixels, Error> {
+        let fb = File::open("/dev/fb", ORDWR)?;
+        let ctl = File::open("/dev/fbctl", ORDWR)?;
+        let screen = describe(&ctl)?.0;
+        if !screen.pitch.is_multiple_of(PIXEL_LEN) {
+            return Err("unknown kind of screen".into());
+        }
+        let memory = match crate::segattach(fb.fd()).or_else(attach_window) {
+            Some(at) => Memory::Attached { at, hidden: 0 },
+            None => {
+                Memory::Own { pictures: [Picture::new(&screen), Picture::new(&screen)], hidden: 0 }
+            }
+        };
+        let mut pixels = Pixels { memory, fb, ctl, screen };
+        pixels.ctl.write(b"double")?;
+        pixels.find_hidden()?;
+        Ok(pixels)
+    }
+
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// Whether the screen's memory is attached, so that a child has it too.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.memory, Memory::Attached { .. })
+    }
+
+    /// The descriptors this needs.
+    pub fn fds(&self) -> [u64; 2] {
+        [self.fb.fd(), self.ctl.fd()]
+    }
+
+    /// The row `y` of the hidden picture: words with blue in bits 7:0, green, red, and
+    /// ones in 31:24.  Reading them is slow.
+    pub fn row(&mut self, y: usize) -> &mut [u32] {
+        let Screen { width, height, pitch } = self.screen;
+        assert!(y < height, "no such row");
+        match &mut self.memory {
+            Memory::Attached { at, hidden } => {
+                // SAFETY: the row is in the attached memory, which holds whole pictures, and
+                // it starts at a word.  Nothing else writes it: the memory is given to one
+                // program, and changes only in a flip.
+                unsafe {
+                    let row = at.add(*hidden + y * pitch).cast();
+                    core::slice::from_raw_parts_mut(row, width)
+                }
+            }
+            Memory::Own { pictures, hidden } => {
+                let picture = &mut pictures[*hidden];
+                picture.is_changed[y] = true;
+                &mut picture.pixels[y * width..][..width]
+            }
+        }
+    }
+
+    /// Show the hidden picture, and hide the one that was shown.  That is then the one
+    /// from before the picture now shown.
+    pub fn flip(&mut self) -> Result<(), Error> {
+        if let Memory::Own { pictures, hidden } = &mut self.memory {
+            send(&mut pictures[*hidden], &self.screen, &self.fb)?;
+            *hidden = 1 - *hidden;
+        }
+        self.show()?;
+        self.find_hidden()
+    }
+
+    /// Show the hidden picture for another process, which shares the screen's memory and
+    /// calls [`find_hidden`](Pixels::find_hidden) before it draws again.
+    pub fn show(&self) -> Result<(), Error> {
+        self.ctl.write(b"flip")
+    }
+
+    /// Find which picture is hidden, after another process has called
+    /// [`show`](Pixels::show).
+    pub fn find_hidden(&mut self) -> Result<(), Error> {
+        if let Memory::Attached { hidden, .. } = &mut self.memory {
+            *hidden = describe(&self.ctl)?.1;
+        }
+        Ok(())
+    }
+}
+
+/// Attach the memory of the window that this program's screen is, if it is one on this
+/// machine.
+fn attach_window() -> Option<*mut u8> {
+    let mut path = [0; 128];
+    let len = File::open("/dev/fbmem", OREAD).ok()?.read(&mut path).ok()?;
+    let path = core::str::from_utf8(&path[..len]).ok()?.trim_end();
+    crate::segattach(File::open(path, ORDWR).ok()?.fd())
+}
+
+/// Write the rows of `picture` that may have changed to `fb`.
+fn send(picture: &mut Picture, screen: &Screen, fb: &File) -> Result<(), Error> {
+    let mut bytes = Vec::with_capacity(screen.width * PIXEL_LEN);
+    for (y, row) in picture.pixels.chunks_exact(screen.width).enumerate() {
+        if core::mem::take(&mut picture.is_changed[y]) {
+            bytes.clear();
+            bytes.extend(row.iter().flat_map(|pixel| pixel.to_le_bytes()));
+            fb.write_at(&bytes, screen.offset(0, y))?;
+        }
+    }
+    Ok(())
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Memory::Attached { at, .. } = self {
+            let _ = crate::segdetach(*at);
+        }
+    }
+}
+
+fn parse(sizes: &[u8]) -> Option<(Screen, usize)> {
     let mut fields = core::str::from_utf8(sizes).ok()?.split_ascii_whitespace();
     let mut number = || fields.next()?.parse().ok();
     let screen = Screen { width: number()?, height: number()?, pitch: number()? };
-    (fields.next() == Some("x8r8g8b8")).then_some(screen)
+    if fields.next() != Some("x8r8g8b8") {
+        return None;
+    }
+    Some((screen, fields.next()?.parse().ok()?))
 }

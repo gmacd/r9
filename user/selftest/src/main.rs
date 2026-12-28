@@ -36,7 +36,10 @@ mod interrupt;
 mod notes;
 mod ramfs;
 mod scripts;
+mod segments;
 mod shell;
+mod vectors;
+mod windows;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -129,7 +132,7 @@ fn dev_files() -> &'static [&'static str] {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 32] = [
+const BOOT_PROGRAMS: [&str; 34] = [
     "basename",
     "bind",
     "cat",
@@ -162,6 +165,8 @@ const BOOT_PROGRAMS: [&str; 32] = [
     "touch",
     "unmount",
     "wc",
+    "window",
+    "wsys",
 ];
 
 /// The most records of the union of `/boot/bin` and `/dev`.
@@ -190,6 +195,9 @@ const LEFT_PAUSE_MS: u64 = 10;
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    if libr9::args().any(|arg| arg == vectors::NEW) {
+        vectors::check_new();
+    }
     let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
     match libr9::fork(libr9::RFPROC | groups) {
@@ -269,6 +277,8 @@ fn check_all() {
     commands::check();
     shell::check();
     scripts::check();
+    segments::check();
+    vectors::check();
     check_namespace();
     check_watchdog();
     check_pci();
@@ -1749,6 +1759,7 @@ fn check_screen() {
         }
         run("/boot/bin/fbtext", &[], "no screen");
         run("/boot/bin/fbflip", &["30"], "no screen");
+        run("/boot/bin/wsys", &[], "no screen");
         return run("/boot/bin/screentest", &[], "no screen");
     };
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
@@ -1760,6 +1771,8 @@ fn check_screen() {
     check_text(&screen);
     run("/boot/bin/fbflip", &["30"], "");
     check_flip();
+    segments::check_screen(&screen);
+    windows::check(&screen);
     run("/boot/bin/screentest", &[], "");
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("selftest: /dev/fb stayed open after screentest")

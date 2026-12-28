@@ -108,10 +108,10 @@ impl Program {
 /// of that has succeeded does it close the descriptors opened with
 /// [`OCEXEC`], replace the process's address space and segments, set the
 /// process's name to the last path element and its recorded arguments to
-/// the ones given, as [`Args`](crate::proc::Args) keeps them, free the old
-/// address space, and enter the program with the argument count in x0, the
-/// pair array's address in x1, and the stack pointer 16-byte aligned below
-/// them; that entry never returns, so every reference the call holds is
+/// the ones given, as [`Args`](crate::proc::Args) keeps them, detach its shared
+/// memory, free the old address space, and enter the program with the argument
+/// count in x0, the pair array's address in x1, and the stack pointer 16-byte
+/// aligned below them; that entry never returns, so every reference the call holds is
 /// dropped before it.  A process killed during the call ends there instead
 /// of entering the program, and so does one with a note, since the handler goes
 /// with the old program.  Any failure before it returns [`ERR`] with the
@@ -143,7 +143,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     drop(fdg);
     let old = crate::proc::replace_image(loaded, name);
     drop(chan);
-    crate::arch::aspace_free(old);
+    crate::proc::free_replaced(old);
     crate::arch::aspace_switch(aspace);
     crate::arch::splhi();
     crate::proc::note::before_user(None);

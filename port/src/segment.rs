@@ -26,6 +26,8 @@ pub enum Kind {
     Bss,
     /// The stack: read and write.
     Stack,
+    /// Memory shared with other processes: read, and write when the attach asked.
+    Shared,
 }
 
 /// What a segment allows: write and execute.  A mapped user page is always
@@ -46,7 +48,9 @@ impl Perms {
     pub const fn of(kind: Kind) -> Perms {
         match kind {
             Kind::Text => Perms { write: false, exec: true },
-            Kind::Data | Kind::Bss | Kind::Stack => Perms { write: true, exec: false },
+            Kind::Data | Kind::Bss | Kind::Stack | Kind::Shared => {
+                Perms { write: true, exec: false }
+            }
         }
     }
 }
@@ -87,7 +91,7 @@ impl Segment {
     }
 }
 
-/// The most segments one address space holds.
+/// The most segments a program has of its own.
 pub const MAX_SEGMENTS: usize = 8;
 
 /// The first user address: programs are linked here and nothing is mapped
@@ -171,6 +175,21 @@ impl Default for Segments {
     }
 }
 
+/// The highest address where `len` bytes, a whole number of pages, fit below the stack in
+/// `segs` and between the others there, or `None` when there is no room or no stack.  A
+/// page below the stack stays free, so that a stack that overflows faults.
+pub fn room_for<'a>(segs: impl Iterator<Item = &'a Segment> + Clone, len: usize) -> Option<usize> {
+    let stack = segs.clone().find(|seg| seg.kind == Kind::Stack)?;
+    let mut top = stack.base - PAGE_SIZE_4K;
+    loop {
+        let base = top.checked_sub(len).filter(|&base| base >= UZERO)?;
+        match segs.clone().find(|seg| seg.base < top && base < seg.top) {
+            Some(seg) => top = seg.base,
+            None => return Some(base),
+        }
+    }
+}
+
 /// What a [`brk_move`] decided: the new end of the data segment, and the
 /// whole pages the machine maps when the move grows the segment or unmaps
 /// when it shrinks.  The move changes nothing by itself: the caller maps
@@ -208,7 +227,7 @@ impl BrkMove {
 /// The move `brk` makes to the data segment of `segs`, setting its end to
 /// `new_top`, or `Err` when the move is refused: the set holds no data
 /// segment or no stack segment, the new end is below the segment's initial
-/// end, would meet the stack segment, or leaves the user address space.
+/// end, would meet a segment above it, or leaves the user address space.
 /// The move itself changes nothing: the caller maps and unmaps the page
 /// ranges [`BrkMove`] names and sets the segment's end to `top`.
 pub fn brk_move(segs: &Segments, new_top: usize) -> crate::Result<BrkMove> {
@@ -216,6 +235,9 @@ pub fn brk_move(segs: &Segments, new_top: usize) -> crate::Result<BrkMove> {
     let stack = segs.find_kind(Kind::Stack).ok_or("brk_move: no stack segment")?;
     if new_top < bss.base.max(UZERO) || new_top >= stack.base || new_top > USTKTOP {
         return Err("brk_move: the end is out of the user range");
+    }
+    if segs.iter().any(|seg| seg.kind != Kind::Bss && seg.base >= bss.base && seg.base < new_top) {
+        return Err("brk_move: the end is in another segment");
     }
     let mapped_top = bss.top.next_multiple_of(PAGE_SIZE_4K);
     let grow_to = new_top.next_multiple_of(PAGE_SIZE_4K);
@@ -275,7 +297,7 @@ mod tests {
     /// The set holds [`MAX_SEGMENTS`] segments; the next push fails and
     /// changes nothing.
     #[test]
-    fn push_rejects_the_ninth_segment() {
+    fn push_rejects_one_segment_too_many() {
         let mut segs = Segments::new();
         for i in 0..MAX_SEGMENTS {
             segs.push(seg(Kind::Bss, (i + 1) * 0x1000, (i + 2) * 0x1000)).unwrap();
@@ -410,5 +432,25 @@ mod tests {
         assert!(brk_move(&no_stack, BSS_BASE).is_err());
 
         assert!(brk_move(&Segments::new(), BSS_BASE).is_err());
+    }
+
+    /// Room is found from below the stack down, between what is there.
+    #[test]
+    fn room_is_below_the_stack() {
+        let set = |bases: &[usize]| {
+            let mut segs = spawned_set(BSS_BASE);
+            for &base in bases {
+                segs.push(seg(Kind::Shared, base, base + 0x2000)).unwrap();
+            }
+            segs
+        };
+        let top = USTKTOP - USTACK_SIZE - PAGE_SIZE_4K;
+        let (high, middle, low) = (top - 0x2000, top - 0x4000, top - 0x6000);
+        assert_eq!(room_for(set(&[]).iter(), 0x2000), Some(high));
+        assert_eq!(room_for(set(&[high]).iter(), 0x2000), Some(middle));
+        assert_eq!(room_for(set(&[low, high]).iter(), 0x2000), Some(middle));
+        assert_eq!(room_for(set(&[low, high]).iter(), 0x3000), Some(low - 0x3000));
+        assert_eq!(room_for(set(&[]).iter(), USTKTOP), None);
+        assert_eq!(room_for(Segments::new().iter(), 1), None);
     }
 }

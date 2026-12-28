@@ -11,8 +11,8 @@
 //! - It must not allocate or free memory, print, or use [`Output`](crate::Output),
 //!   [`report`](crate::report) or [`fork`](crate::fork), whose state may be half
 //!   changed.  Doing so ends the program, with a line on descriptor 2 that says so.
-//! - Floating point is no more use there than anywhere: the kernel does not let a
-//!   program use its registers, so there are none to save.
+//! - It may use floating point and vectors: the kernel keeps what the program has in
+//!   those registers, and the handler starts with them zero.
 //! - Notes that come while it runs wait until it is done, but one that it causes itself,
 //!   by a write to a closed pipe, ends the program.
 //!

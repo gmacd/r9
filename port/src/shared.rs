@@ -1,0 +1,169 @@
+//! Memory that several processes map at once: the pages of a segment of
+//! [`devseg`](crate::devseg), or the screen's.
+//!
+//! The pages belong to a [`Shared`] or a device, and not to the address spaces that map them:
+//! a space that is copied leaves them out, and one that is freed leaves them be.
+//! Those of a `Shared` are freed with the last reference to it, so whoever maps it
+//! keeps a reference until the mapping is gone.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::arch::{self, AddrSpace};
+use crate::chan::Chan;
+use crate::dev::ERR_NOMEM;
+use crate::mem::{PAGE_SIZE_4K, PhysRange};
+use crate::segment::Perms;
+
+/// The most pages mapped or unmapped in one go, since the machine masks interrupts
+/// for as long as that takes.
+const STRETCH: usize = 64;
+
+const PAGE: u64 = PAGE_SIZE_4K as u64;
+
+/// Whole pages that processes can map.
+pub struct Shared(Pages);
+
+enum Pages {
+    /// The physical address of each page, in order.  They are freed with the `Shared`.
+    Own(Vec<u64>),
+    /// Memory that stays with its device, one range after the other.
+    Device {
+        ranges: [Option<PhysRange>; 2],
+        /// The file it was attached from, which stays open until nobody maps it.
+        _file: Arc<Chan>,
+    },
+}
+
+impl Shared {
+    /// Zeroed pages for `len` bytes, which is more than 0, or [`ERR_NOMEM`].
+    pub fn new(len: usize) -> crate::Result<Arc<Shared>> {
+        let count = len.div_ceil(PAGE_SIZE_4K);
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(count).map_err(|_| ERR_NOMEM)?;
+        let mut shared = Shared(Pages::Own(pages));
+        if let Pages::Own(pages) = &mut shared.0 {
+            for _ in 0..count {
+                pages.push(arch::page_alloc().ok_or(ERR_NOMEM)?);
+            }
+        }
+        Arc::try_new(shared).map_err(|_| ERR_NOMEM)
+    }
+
+    /// The memory of a device at `ranges`, which start at pages and stay for good.  It is
+    /// mapped uncached.  `file` is kept as long as the memory is.
+    pub fn device(ranges: [Option<PhysRange>; 2], file: Arc<Chan>) -> crate::Result<Arc<Shared>> {
+        assert!(ranges.iter().flatten().all(|range| range.start.is_multiple_of(PAGE)));
+        Arc::try_new(Shared(Pages::Device { ranges, _file: file })).map_err(|_| ERR_NOMEM)
+    }
+
+    /// The number of pages.
+    fn count(&self) -> usize {
+        match &self.0 {
+            Pages::Own(pages) => pages.len(),
+            Pages::Device { ranges, .. } => ranges.iter().flatten().map(pages_in).sum(),
+        }
+    }
+
+    /// The physical address of the page `index`.
+    fn page(&self, index: usize) -> u64 {
+        match (&self.0, index) {
+            (Pages::Own(pages), index) => pages[index],
+            (Pages::Device { ranges: [Some(first), Some(second)], .. }, index)
+                if index >= pages_in(first) =>
+            {
+                second.start.addr() + (index - pages_in(first)) as u64 * PAGE
+            }
+            (Pages::Device { ranges, .. }, index) => {
+                let first = ranges.iter().flatten().next().expect("shared: no such page");
+                first.start.addr() + index as u64 * PAGE
+            }
+        }
+    }
+
+    /// The size in bytes, a whole number of pages.
+    pub fn size(&self) -> usize {
+        self.count() * PAGE_SIZE_4K
+    }
+
+    /// Map the pages at `base` in `aspace`, or map none and return false when a page
+    /// is mapped there or there is no memory for the tables.  The machine may be left
+    /// with `aspace` loaded.
+    pub fn map(&self, aspace: AddrSpace, base: usize, perms: Perms) -> bool {
+        let is_uncached = matches!(self.0, Pages::Device { .. });
+        for start in (0..self.count()).step_by(STRETCH) {
+            let mut pages = [0; STRETCH];
+            let pages = &mut pages[..STRETCH.min(self.count() - start)];
+            for (index, page) in (start..).zip(pages.iter_mut()) {
+                *page = self.page(index);
+            }
+            let va = base + start * PAGE_SIZE_4K;
+            if !arch::aspace_share(aspace, va, pages, perms, is_uncached) {
+                unmap(aspace, base, va - base);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Unmap the pages, which [`map`](Shared::map) mapped at `base` in `aspace`.
+    pub fn unmap(&self, aspace: AddrSpace, base: usize) {
+        unmap(aspace, base, self.size());
+    }
+}
+
+/// Unmap the `len` bytes at `base` a stretch at a time.
+fn unmap(aspace: AddrSpace, base: usize, len: usize) {
+    for offset in (0..len).step_by(STRETCH * PAGE_SIZE_4K) {
+        let len = (len - offset).min(STRETCH * PAGE_SIZE_4K);
+        let unmapped = arch::aspace_unmap(aspace, base + offset, len);
+        assert!(unmapped, "shared: a page was not mapped");
+    }
+}
+
+/// The pages that hold `range`, which starts at one.
+fn pages_in(range: &PhysRange) -> usize {
+    range.size().div_ceil(PAGE_SIZE_4K)
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Pages::Own(pages) = &self.0 {
+            pages.iter().for_each(|&page| arch::page_free(page));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::{aspace_free, aspace_make, test_aspace_number};
+    use crate::chan::Qid;
+    use crate::testspace;
+
+    /// A device's memory is its ranges, one after the other in whole pages, and its file
+    /// is open for as long.
+    #[test]
+    fn device_memory_is_mapped_in_order() {
+        let file = Chan::new(crate::dev::FB, Qid { path: 1, version: 0, ty: 0 }, b"/dev/fb");
+        let file = file.expect("there is memory");
+        let ranges = [(0x100_0000, 70 * PAGE_SIZE_4K - 5), (0x10_0000, 2 * PAGE_SIZE_4K)];
+        let ranges = ranges.map(|(start, len)| Some(PhysRange::with_len(start, len)));
+        let memory = Shared::device(ranges, Arc::clone(&file)).expect("there is memory");
+        assert_eq!((memory.size(), Arc::strong_count(&file)), (72 * PAGE_SIZE_4K, 2));
+
+        let aspace = aspace_make().expect("a space");
+        assert!(memory.map(aspace, 0x40_0000, Perms { write: true, exec: false }));
+        let mapped = testspace::pages(test_aspace_number(aspace));
+        let mapped: Vec<_> = mapped.iter().map(|(&va, page)| (va, page.shared)).collect();
+        let page =
+            |i: usize| if i < 70 { 0x100_0000 + i * 4096 } else { 0x10_0000 + (i - 70) * 4096 };
+        let expected: Vec<_> =
+            (0..72).map(|i| (0x40_0000 + i * 4096, Some(page(i) as u64))).collect();
+        assert_eq!(mapped, expected);
+        memory.unmap(aspace, 0x40_0000);
+        aspace_free(aspace);
+        drop(memory);
+        assert_eq!(Arc::strong_count(&file), 1);
+    }
+}

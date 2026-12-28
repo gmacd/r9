@@ -99,7 +99,7 @@ pub use syscall::{
     RFENVG, RFFDG, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, alarm,
     await_child, bind, brk, chdir, close, create, dup, errstr, exec, fd2path, fstat, fwstat, mount,
     noted, notify, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork, sbrk, seek,
-    sleep, stat, unmount, write, write_all, wstat,
+    segattach, segdetach, sleep, stat, unmount, write, write_all, wstat,
 };
 
 unsafe extern "C" {

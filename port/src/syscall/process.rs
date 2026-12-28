@@ -127,18 +127,17 @@ pub(super) fn format_await(
 
 /// Move the running process's data segment end to `new_top`, returning 0 or
 /// [`ERR`]: the checked bounds and the page ranges to map or unmap come from
-/// [`crate::segment::brk_move`], the machine maps the growing pages eagerly
+/// [`Layout::brk_move`](crate::proc::Layout::brk_move), the machine maps the growing pages eagerly
 /// one page at a time and unmaps and frees the shrinking ones, and the
 /// segment's end is set only once the pages are in place.  A grow that runs
 /// out partway frees the pages mapped so far and changes nothing.  A shrink
 /// cannot fail: the range it unmaps is always fully mapped, every accepted
 /// move leaving the data segment mapped up to its end and no other path
-/// unmapping user pages, so the unmap check is a guard rather than a failure
+/// unmapping its pages, so the unmap check is a guard rather than a failure
 /// path.
 pub(super) fn brk(new_top: u64) -> u64 {
     let new_top = new_top as usize;
-    let segments = crate::proc::current_segments();
-    let Ok(mv) = crate::segment::brk_move(&segments, new_top) else {
+    let Ok(mv) = crate::proc::with_layout(|layout| layout.brk_move(new_top)) else {
         return failed("bad brk");
     };
     let Some(aspace) = crate::proc::current_aspace() else {
@@ -162,6 +161,22 @@ pub(super) fn brk(new_top: u64) -> u64 {
     }
     crate::proc::set_bss_top(mv.top);
     0
+}
+
+/// Map the memory of the open file `fd` in the running process, to write too when the
+/// descriptor is open for that, and return its address or [`ERR`].
+pub(super) fn segattach(fd: u64) -> u64 {
+    let attach = || {
+        let chan = crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd)?;
+        let memory = crate::dev::memory(&chan)?;
+        crate::proc::attach(memory, chan.check_writable().is_ok())
+    };
+    attach().map_or_else(failed, |base| base as u64)
+}
+
+/// Unmap the attached memory that holds `addr`, and return 0 or [`ERR`].
+pub(super) fn segdetach(addr: u64) -> u64 {
+    crate::proc::detach(addr as usize).map_or_else(failed, |()| 0)
 }
 
 /// Put the running process to sleep for `ms` milliseconds, or yield the

@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, Qid};
+use crate::shared::Shared;
 use crate::sleep::Wait;
 
 /// The most bytes a path holds: the limit the open path enforces.
@@ -326,6 +327,11 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
+    /// The memory that the file `chan` names stands for, for a process to attach.
+    fn memory(&self, _chan: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
+        Err(ERR_UNSUPPORTED)
+    }
+
     /// The device as a carrier of 9P, when its files can be.
     fn connection(&self) -> Option<&dyn Connection> {
         None
@@ -387,7 +393,7 @@ pub struct Device {
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
 /// open descriptors, `s` is the posted files, `w` is the watchdog, `$` is PCI,
 /// `p` is the processes, `f` is the framebuffer, `M` is what is mounted from
-/// file servers and `S` is the disks.  A Chan
+/// file servers, `g` is the segments and `S` is the disks.  A Chan
 /// names its device by its index here.
 /// The test build holds two more devices: `t`, which counts what it is asked
 /// to do, and `T`, a connection to a file server the tests script.
@@ -403,6 +409,7 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'p', dev: &crate::devproc::Processes },
     Device { letter: b'f', dev: &crate::devfb::FRAMEBUFFER },
     Device { letter: b'M', dev: &crate::devmnt::Mount },
+    Device { letter: b'g', dev: &crate::devseg::Segments },
     Device { letter: b'S', dev: &crate::devsd::DISKS },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
@@ -443,16 +450,19 @@ pub const FB: usize = 9;
 /// The index of the mount device in [`DEVICES`].
 pub const MOUNT: usize = 10;
 
+/// The index of the segment device in [`DEVICES`].
+pub const SEGMENT: usize = 11;
+
 /// The index of the disk device in [`DEVICES`].
-pub const SD: usize = 11;
+pub const SD: usize = 12;
 
 /// The index of the counting test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 12;
+pub const COUNTING: usize = 13;
 
 /// The index of the scripted connection in [`DEVICES`].
 #[cfg(test)]
-pub const SCRIPT: usize = 13;
+pub const SCRIPT: usize = 14;
 
 /// The number the next instance of a device takes.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -553,6 +563,13 @@ pub fn remove(chan: Arc<Chan>) -> crate::Result<()> {
 pub(crate) fn give_back(chan: &Chan) {
     debug_assert!(crate::arch::islo(), "a Chan dropped with interrupts masked");
     take_back(DEVICES[chan.dev()].dev, chan);
+}
+
+/// The memory that the file `chan` names stands for, asking its device.  Fails unless
+/// the Chan is open to read.
+pub fn memory(chan: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
+    chan.check_readable()?;
+    DEVICES[chan.dev()].dev.memory(chan)
 }
 
 /// The device of `chan` as a carrier of 9P, when its files can be.
