@@ -12,6 +12,7 @@ use target_lexicon::Triple;
 
 mod bootfs;
 mod config;
+mod cross;
 mod cuts;
 mod disk;
 mod expect;
@@ -1142,7 +1143,8 @@ impl KasmStep {
 /// The slowest of port's unit tests under Miri, by what their names contain.
 const MIRI_PORT_PARTS: [&str; 3] = ["devmnt::", "proc::", "syscall::"];
 
-/// Run tests for the current host toolchain.  The xtask tests need sockets and
+/// Run tests for the current host toolchain, and those of the aarch64 crate also on Linux
+/// hosts of another architecture, under emulation.  The xtask tests need sockets and
 /// processes, which Miri lacks, so they are left out when running under it.
 struct TestStep {
     json_output: bool,
@@ -1189,9 +1191,23 @@ impl TestStep {
         let target = target.to_string();
         all_cmd_args.push(vec!["test", "--package", arch, "--bins", "--target", &target]);
 
+        let mut vars = Vec::new();
+        if arch != "aarch64" && env::consts::OS == "linux" {
+            let path = env::var_os("PATH").unwrap_or_default();
+            vars = cross::environment(
+                |var| env::var_os(var).is_some(),
+                |program| cross::is_in_path(&path, program),
+            )?;
+            let args = ["test", "--package", "aarch64", "--bins", "--target", cross::TARGET];
+            all_cmd_args.push(args.to_vec());
+        } else if arch != "aarch64" {
+            eprintln!("test: the aarch64 crate's tests don't run on this host");
+        }
+
         for cmd_args in all_cmd_args {
             let mut cmd = Command::new(cargo());
             cmd.current_dir(workspace());
+            cmd.envs(vars.iter().copied());
 
             cmd.args(cmd_args);
 
