@@ -70,8 +70,13 @@ dependencies = [
 name = "fbtext"
 version = "0.1.0"
 dependencies = [
+ "font",
  "libr9",
 ]
+
+[[package]]
+name = "font"
+version = "0.1.0"
 
 [[package]]
 name = "grep"

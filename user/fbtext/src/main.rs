@@ -1,10 +1,5 @@
 //! Show standard input as text on the whole screen, white on black, until it
 //! ends.  Long lines wrap, and the text scrolls when the screen is full.
-//!
-//! `font.bin` is the 10x20 font of Plan 9's `lib/font/bit/fixed`, which came from
-//! XFree86 and was marked as public domain there.  It holds the characters
-//! U+0020 to U+007E and U+00A0 to U+00FF, each as 20 little-endian 16-bit rows
-//! from the top, whose top bit is the leftmost pixel.
 
 #![no_std]
 #![no_main]
@@ -13,11 +8,8 @@
 use libr9::File;
 use libr9::screen::{PIXEL_LEN, Screen};
 
-const GLYPH_WIDTH: usize = 10;
-const GLYPH_HEIGHT: usize = 20;
-const GLYPH_LEN: usize = GLYPH_HEIGHT * 2;
-
-static FONT: &[u8; (95 + 96) * GLYPH_LEN] = include_bytes!("font.bin");
+const GLYPH_WIDTH: usize = font::WIDTH;
+const GLYPH_HEIGHT: usize = font::HEIGHT;
 
 /// The most characters shown, enough for a screen of 3840 by 2160.  A larger
 /// screen has text in its top left part only.
@@ -174,7 +166,7 @@ impl Text {
                 let cells = &self.cells[row][..self.columns];
                 let (glyphs, _) = line.as_chunks_mut::<GLYPH_WIDTH>();
                 for (pixels, &c) in glyphs.iter_mut().zip(cells) {
-                    let bits = glyph_row(c, y);
+                    let bits = font::row(c, y);
                     for (x, pixel) in pixels.iter_mut().enumerate() {
                         *pixel = if bits & 0x8000 >> x != 0 { WHITE } else { BLACK };
                     }
@@ -184,17 +176,6 @@ impl Text {
             }
         }
     }
-}
-
-/// Row `y` of the glyph for `c`, or of the one for `?`.
-fn glyph_row(c: u8, y: usize) -> u16 {
-    let index = match c {
-        0x20..=0x7e => c - 0x20,
-        0xa0..=0xff => c - 0xa0 + 95,
-        _ => b'?' - 0x20,
-    };
-    let at = usize::from(index) * GLYPH_LEN + y * 2;
-    u16::from_le_bytes([FONT[at], FONT[at + 1]])
 }
 
 /// Make the whole screen black.

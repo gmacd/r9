@@ -1,6 +1,6 @@
 # M9, second part: windows
 
-Status: approved 2026-12-28; T8 done. Follows T1 to T7 of `M9.md`.
+Status: approved 2026-12-28; T8 and T9 done. Follows T1 to T7 of `M9.md`.
 
 Result: several programs draw at once, each in its own window, without tearing.
 Windows overlap, and are moved and raised by writing to files, from the serial console
