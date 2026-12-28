@@ -5,39 +5,41 @@ use crate::arch::{
     fork_state_free, kstack_release,
 };
 
-/// How long a process that has used up its slice waits, in nanoseconds, before it goes
-/// ahead of those that have not.
+/// How long the processes that have used up their slices wait, in nanoseconds, before one
+/// of them goes ahead of those that have not.
 pub(super) const PATIENCE_NS: u64 = 100_000_000;
 
 /// The ready processes, in two queues, each the oldest first.  Those that have used up a
 /// slice and not slept since are in `spent`, and run when `fresh` is empty.  So a program
-/// that waits for something runs soon after it comes, whatever else computes.  The
-/// first of `spent` goes ahead once it has waited for [`PATIENCE_NS`], so it always gets on.
+/// that waits for something runs soon after it comes, whatever else computes.
 ///
-/// A process that holds a lock may be in `spent`, and then keeps who waits for the lock
-/// waiting that long at most for each slice it needs.
+/// A wake cuts the slice of a process of `spent` short.  When none of them has had a whole
+/// slice for [`PATIENCE_NS`], the first goes ahead of `fresh` and has one.  They share
+/// that, so with `n` of them each gets on at least every `n` times that long, and `fresh`
+/// has its turn in between.  A process that holds a lock may be one of them, and whoever
+/// waits for the lock then waits as long.
 pub(crate) struct RunQueue {
     fresh: Ring,
     spent: Ring,
+    /// When a process of `spent` last had a whole slice, or the first of them came.
+    spent_since: u64,
 }
 
 impl RunQueue {
     pub(super) const fn new() -> RunQueue {
-        RunQueue { fresh: Ring::new(), spent: Ring::new() }
+        RunQueue { fresh: Ring::new(), spent: Ring::new(), spent_since: 0 }
     }
 
-    fn push(&mut self, pid: Pid, is_spent: bool, now: u64) {
-        let ring = if is_spent { &mut self.spent } else { &mut self.fresh };
-        ring.push(pid, now);
-    }
-
-    /// Take the process to run next, and say whether it goes ahead for its long wait.
+    /// Take the process to run next, and say whether it goes ahead for the long wait.
     pub(super) fn pop(&mut self, now: u64) -> Option<(Pid, bool)> {
-        let is_due = |since: u64| now.saturating_sub(since) >= PATIENCE_NS;
-        if self.fresh.len > 0 && !self.spent.first_since().is_some_and(is_due) {
+        let is_due = now.saturating_sub(self.spent_since) >= PATIENCE_NS;
+        if self.fresh.len > 0 && (self.spent.len == 0 || !is_due) {
             return self.fresh.pop().map(|pid| (pid, false));
         }
         let goes_ahead = self.fresh.len > 0;
+        if goes_ahead {
+            self.spent_since = now;
+        }
         self.spent.pop().map(|pid| (pid, goes_ahead))
     }
 
@@ -47,34 +49,30 @@ impl RunQueue {
     }
 }
 
-/// A queue of pids, each with the time it came, the oldest at `head`.  It never holds
-/// more than `NPROC`, since a process is on a queue only while its slot exists.
+/// A queue of pids, the oldest at `head`.  It never holds more than `NPROC`, since a
+/// process is on a queue only while its slot exists.
 struct Ring {
-    procs: [(Pid, u64); NPROC],
+    procs: [Pid; NPROC],
     head: usize,
     len: usize,
 }
 
 impl Ring {
     const fn new() -> Ring {
-        Ring { procs: [(0, 0); NPROC], head: 0, len: 0 }
+        Ring { procs: [0; NPROC], head: 0, len: 0 }
     }
 
-    fn push(&mut self, pid: Pid, now: u64) {
+    fn push(&mut self, pid: Pid) {
         debug_assert!(self.len < NPROC);
-        self.procs[(self.head + self.len) % NPROC] = (pid, now);
+        self.procs[(self.head + self.len) % NPROC] = pid;
         self.len += 1;
-    }
-
-    fn first_since(&self) -> Option<u64> {
-        (self.len > 0).then(|| self.procs[self.head].1)
     }
 
     fn pop(&mut self) -> Option<Pid> {
         if self.len == 0 {
             return None;
         }
-        let (pid, _) = self.procs[self.head];
+        let pid = self.procs[self.head];
         self.head = (self.head + 1) % NPROC;
         self.len -= 1;
         Some(pid)
@@ -86,19 +84,28 @@ impl Table {
     /// a whole slice.  When the one that runs now has used up its own, a reschedule is
     /// due, so that an interrupt that wakes a process returns to that one.
     pub(crate) fn make_ready(&mut self, idx: usize) {
-        self.queue(idx, false);
+        let proc = &mut self.procs[idx];
+        proc.state = State::Ready;
+        proc.is_spent = false;
+        self.runq.fresh.push(proc.pid);
         let running = up().and_then(|pid| self.slot_of(pid)).map(|idx| &self.procs[idx]);
         if running.is_some_and(|proc| proc.state == State::Running && proc.is_spent) {
             mach().preempt_due.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Put the process in the slot `idx` on the run queue.
-    fn queue(&mut self, idx: usize, is_spent: bool) {
+    /// Put the running process, in the slot `idx`, behind those that have used up their
+    /// slices.  `had_slice` says that it has just had a whole one, and not that another
+    /// process cut it short.
+    fn requeue(&mut self, idx: usize, had_slice: bool) {
         let proc = &mut self.procs[idx];
         proc.state = State::Ready;
-        proc.is_spent = is_spent;
-        self.runq.push(proc.pid, is_spent, crate::arch::monotonic_ns());
+        let was_spent = core::mem::replace(&mut proc.is_spent, true);
+        let starts_wait = if was_spent { had_slice } else { self.runq.spent.len == 0 };
+        if starts_wait {
+            self.runq.spent_since = crate::arch::monotonic_ns();
+        }
+        self.runq.spent.push(proc.pid);
     }
 }
 
@@ -109,7 +116,7 @@ pub fn yield_now() {
     TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("yield_now: unknown process");
         debug_assert!(table.procs[idx].state == State::Running);
-        table.queue(idx, true);
+        table.requeue(idx, true);
     });
     sched();
 }
@@ -146,10 +153,9 @@ pub fn preempt_check() {
     }
     let requeued = with_table(|table| {
         let idx = table.slot_of(pid).expect("preempt: unknown process");
-        let proc = &table.procs[idx];
-        if proc.state == State::Running {
-            let has_used_slice = mach().slice_ticks.load(Ordering::Relaxed) >= SLICE_TICKS;
-            table.queue(idx, proc.is_spent || has_used_slice);
+        if table.procs[idx].state == State::Running {
+            let had_slice = mach().slice_ticks.load(Ordering::Relaxed) >= SLICE_TICKS;
+            table.requeue(idx, had_slice);
             true
         } else {
             false

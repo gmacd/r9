@@ -899,28 +899,163 @@ fn a_woken_process_goes_ahead_of_busy_ones() {
     reset_for_test();
 }
 
-/// A busy process gets a whole slice in every [`PATIENCE_NS`], however many others are
-/// woken.
+/// The length of a tick, in nanoseconds.
+const TICK_NS: u64 = 8_333_334;
+
+/// Do what a tick does at the time `now`, and pick the next process if it ends a slice.
+fn tick(now: u64) {
+    crate::arch::set_test_monotonic_ns(now);
+    crate::sleep::timer_tick();
+    let used = mach().slice_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+    if used >= SLICE_TICKS {
+        mach().preempt_due.store(true, Ordering::Relaxed);
+    }
+    preempt_check();
+    if up().is_none() {
+        pick_next();
+    }
+}
+
+/// Put the running process to sleep until the time `until`, and pick the next.
+fn sleep_until(pid: Pid, until: u64) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("it has a slot");
+        table.procs[idx].timeout = Some(until);
+    });
+    sleep_and_pick(pid);
+}
+
+/// However many processes compute, one that sleeps runs at the tick that wakes it, or when
+/// the slice of one that went ahead is over.
 #[test]
-fn a_busy_process_waits_no_longer_than_its_patience() {
+fn busy_processes_hold_off_no_sleeper() {
+    let _guard = lock_for_test();
+    for busy in [1, 2, 6, 7, 8, 9, 20, NPROC - 1] {
+        reset_for_test();
+        crate::arch::set_test_monotonic_ns(0);
+        let sleeper = kproc("sleeper", noop, 0);
+        for _ in 0..busy {
+            kproc("busy", noop, 0);
+        }
+        pick_next();
+        let mut due = 0;
+        for now in (0..1200).map(|ticks| ticks * TICK_NS) {
+            tick(now);
+            if up() == Some(sleeper) {
+                due = now + 50_000_000;
+                sleep_until(sleeper, due);
+            }
+            // The first turns are of new processes, each with a slice of its own.
+            let is_new = now < 2 * (busy as u64 + 1) * SLICE_TICKS * TICK_NS;
+            assert!(is_new || now < due + 4 * TICK_NS, "{busy} busy: late at {now}");
+        }
+    }
+    crate::arch::set_test_monotonic_ns(0);
+    reset_for_test();
+}
+
+/// Busy processes take turns at a whole slice every [`PATIENCE_NS`](sched::PATIENCE_NS),
+/// when another computes for most of each tick and sleeps for the rest.
+#[test]
+fn busy_processes_get_on_however_short_the_gaps() {
+    let _guard = lock_for_test();
+    for busy in [1, 3] {
+        reset_for_test();
+        crate::arch::set_test_monotonic_ns(0);
+        let hog = kproc("hog", noop, 0);
+        let mut slices: Vec<(Pid, usize)> =
+            (0..busy).map(|_| (kproc("busy", noop, 0), 0)).collect();
+        pick_next();
+        let mut last = None;
+        for ticks in 0..1200 {
+            tick(ticks * TICK_NS);
+            let now = up();
+            if now == Some(hog) {
+                sleep_until(hog, ticks * TICK_NS + TICK_NS / 2);
+            } else if now == last {
+                let slice = slices.iter_mut().find(|(pid, _)| Some(*pid) == now);
+                slice.expect("a busy one runs").1 += 1;
+            }
+            last = now;
+        }
+        let expected = 1200 * TICK_NS / (sched::PATIENCE_NS + 3 * TICK_NS) / busy;
+        for (pid, slices) in slices {
+            assert!(slices as u64 >= expected - 1, "{pid}: {slices} slices of {expected}");
+        }
+    }
+    crate::arch::set_test_monotonic_ns(0);
+    reset_for_test();
+}
+
+/// A process that yields lets all others go first, new ones too.
+#[test]
+fn a_process_that_yields_is_behind_all_others() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let [polite, spent] = ["polite", "spent"].map(|name| kproc(name, noop, 0));
+    pick_next();
+    yield_now();
+    assert_eq!(pick_next(), Some(spent));
+    use_up_slice();
+    assert_eq!(pick_next(), Some(polite));
+    let new = kproc("new", noop, 0);
+    yield_now();
+    assert_eq!([pick_next(), pick_next(), pick_next()], [new, spent, polite].map(Some));
+    reset_for_test();
+}
+
+/// A process that has used up a slice and then sleeps is as good as new when it wakes, and
+/// has a whole slice, whatever was left of the last one's.
+#[test]
+fn a_sleep_makes_up_for_a_slice() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let [pid, busy] = ["pid", "busy"].map(|name| kproc(name, noop, 0));
+    pick_next();
+    use_up_slice();
+    assert_eq!(pick_next(), Some(busy));
+    use_up_slice();
+    assert_eq!(pick_next(), Some(pid));
+    assert_eq!(sleep_and_pick(pid), Some(busy));
+    mach().slice_ticks.store(SLICE_TICKS - 1, Ordering::Relaxed);
+    wake(pid);
+    preempt_check();
+    assert_eq!(pick_next(), Some(pid));
+    for ticks in 1..SLICE_TICKS {
+        tick(ticks);
+        assert_eq!(up(), Some(pid), "its slice is whole");
+    }
+    let other = kproc("other", noop, 0);
+    preempt_check();
+    assert_eq!(up(), Some(pid), "it is not one to be cut short");
+    tick(SLICE_TICKS);
+    assert_eq!(up(), Some(other));
+    reset_for_test();
+}
+
+/// The slice of a busy process that went ahead for its long wait is whole, though others
+/// are woken.
+#[test]
+fn a_slice_after_a_long_wait_is_whole() {
     let _guard = lock_for_test();
     reset_for_test();
     crate::arch::set_test_monotonic_ns(0);
     let [busy, a, b] = ["busy", "a", "b"].map(|name| kproc(name, noop, 0));
     assert_eq!(pick_next(), Some(busy));
     use_up_slice();
-    let mut running = pick_next().expect("a runs");
-    for (now, want) in [(1, b), (sched::PATIENCE_NS - 1, a), (sched::PATIENCE_NS, busy)] {
-        crate::arch::set_test_monotonic_ns(now);
-        let next = sleep_and_pick(running).expect("one is ready");
-        assert_eq!(next, want);
-        wake(running);
-        running = next;
-    }
+    assert_eq!(pick_next(), Some(a));
+    crate::arch::set_test_monotonic_ns(sched::PATIENCE_NS - 1);
+    assert_eq!(sleep_and_pick(a), Some(b));
+    wake(a);
+    crate::arch::set_test_monotonic_ns(sched::PATIENCE_NS);
+    assert_eq!(sleep_and_pick(b), Some(busy));
+    wake(b);
     preempt_check();
-    assert_eq!(up(), Some(busy), "its slice is whole");
+    assert_eq!(up(), Some(busy), "a wake cut it short");
     use_up_slice();
-    assert_eq!(pick_next(), Some(b));
+    assert_eq!([pick_next(), pick_next(), pick_next()], [a, b, busy].map(Some));
     crate::arch::set_test_monotonic_ns(0);
     reset_for_test();
 }

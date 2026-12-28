@@ -1,7 +1,7 @@
 //! Kernel processes and the scheduler: the process table, the run queue,
 //! and the loop that runs ready processes on each CPU.
 //!
-//! A fixed table of [`NPROC`] [`Proc`]s and one FIFO run queue sit behind a
+//! A fixed table of [`NPROC`] [`Proc`]s and one run queue sit behind a
 //! single interrupt-masking [`IrqLock`], so finding a free slot, queueing a
 //! process and picking the next one are atomic against interrupts.
 //!
