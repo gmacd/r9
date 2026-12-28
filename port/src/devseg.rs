@@ -427,6 +427,9 @@ mod tests {
         let _guard = setup();
         make("big", OREAD).expect("it is made");
         control("big", "size 1048576").expect("it has a size");
+        let segment = memory("big");
+        assert_eq!(with_allocations(0, || attach(segment, true)), Err(ERR_NOMEM));
+        assert_eq!(mapped(0).0, 0);
         for free in 0..4 {
             let segment = memory("big");
             assert_eq!(with_free_pages(free, || attach(segment, true)), Err(ERR_NOMEM));

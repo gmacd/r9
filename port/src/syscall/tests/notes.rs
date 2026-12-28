@@ -155,6 +155,23 @@ fn a_note_keeps_the_fp_registers() {
     }
 }
 
+/// A program starts with its floating-point registers clean, whatever had them before.
+#[test]
+fn a_new_program_has_clean_fp_registers() {
+    use crate::arch::{enter_user, enter_user_args, fp_for_test, set_fp_for_test};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let _lock = crate::proc::lock_for_test();
+    // SAFETY: in a test these enter nothing.
+    let enter = || unsafe { enter_user(0, 0) };
+    // SAFETY: as above.
+    let enter_args = || unsafe { enter_user_args(0, 0, 0, 0) };
+    for start in [&enter as &dyn Fn(), &enter_args] {
+        set_fp_for_test(7);
+        let _ = catch_unwind(AssertUnwindSafe(start));
+        assert_eq!(fp_for_test(), Some(0));
+    }
+}
+
 /// Notes that come while a handler runs wait, wake nobody, and are handled after it, in
 /// order.  A kill ends a sleep of the handler.
 #[test]

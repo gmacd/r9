@@ -168,6 +168,9 @@ const ECHO_PREFIX: &[u8] = b"echo: ";
 /// fork and, having made all four, collects them.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    if libr9::args().any(|arg| arg == vectors::NEW) {
+        vectors::check_new();
+    }
     libr9::println!("init: hello");
     notes::go_on();
     check_files();
