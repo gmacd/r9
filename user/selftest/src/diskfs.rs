@@ -45,6 +45,9 @@ fn check_format() {
     fails(&[IMAGE], "", "not a file system");
     capture(DISKFS, &["-f", IMAGE], b"").expect_ok("");
     fails(&["-f", IMAGE], "", "has a file system already: -F replaces it");
+    let refused = "is all one file system: -W writes the table all the same";
+    let error = format!("prep: {IMAGE}: {refused}\n");
+    capture("/boot/bin/prep", &["-w", IMAGE, "fs", "-"], b"").expect_error("", &error, refused);
     let cut = Stat { length: SIZE - 1, ..Stat::unchanged() };
     libr9::path_wstat(IMAGE, &cut).unwrap_or_else(|err| libr9::fail(IMAGE, err));
     fails(&[IMAGE], "", "disk smaller than its file system");

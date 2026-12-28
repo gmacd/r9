@@ -322,6 +322,8 @@ fn main() {
                 clap::arg!(<size> "Its size in bytes, or with a K, M or G"),
                 clap::arg!([dir] "Directory to fill it from")
                     .value_parser(clap::value_parser!(PathBuf)),
+                clap::arg!(--part <name> "Put the file system in a partition of this name")
+                    .required(false),
             ]),
         )
         .subcommand(clap::Command::new("fsck").about("Checks an image of a file system").args(&[
@@ -364,7 +366,9 @@ fn main() {
         Some(("mkfs", m)) => {
             let path = |name| m.get_one::<PathBuf>(name).map(PathBuf::as_path);
             let size = m.get_one::<String>("size").unwrap();
-            disk::mkfs(path("image").unwrap(), size, path("dir")).map(|made| println!("{made}"))
+            let part = m.get_one::<String>("part").map(String::as_str);
+            disk::mkfs(path("image").unwrap(), size, path("dir"), part)
+                .map(|made| println!("{made}"))
         }
         Some(("fsck", m)) => {
             let image = m.get_one::<PathBuf>("image").unwrap();
@@ -1172,6 +1176,7 @@ impl TestStep {
             "ed",
             "rc",
             "diskfs",
+            "disktable",
             "fileserver",
             "xtask",
         ];
@@ -1232,6 +1237,7 @@ impl TestStep {
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
+        runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs

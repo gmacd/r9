@@ -120,6 +120,7 @@ disk: markers ok
 disk: pattern ok
 disk: end ok
 disk: one writer ok
+disk: partitions ok
 disk: writers ok
 disk: kill ok
 statuses: ok

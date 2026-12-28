@@ -7,7 +7,7 @@ use alloc::{vec, vec::Vec};
 use libr9::File;
 
 use super::*;
-use crate::harness::expect;
+use crate::harness::{capture, expect};
 use crate::interrupt::child;
 
 /// The files of the disk.
@@ -48,6 +48,7 @@ pub fn check() {
     check_pattern();
     check_end();
     check_one_writer();
+    check_partitions();
     check_writers();
     check_kill();
 }
@@ -81,8 +82,8 @@ fn write(disk: &File, at: usize, bytes: &[u8]) {
 
 /// `ctl` gives the geometry, and takes `flush` and nothing it doesn't know.
 fn check_files() {
-    let line = alloc::format!("geometry {SECTORS} {SECTOR}\n");
-    expect(harness::read_file(CTL) == line.as_bytes(), "the geometry is not the image's");
+    let text = alloc::format!("geometry {SECTORS} {SECTOR}\npart data 0 {SECTORS}\n");
+    expect(harness::read_file(CTL) == text.as_bytes(), "ctl does not say what the image is");
     let ctl = File::open(CTL, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(CTL, err));
     expect(ctl.write(b"flush").is_ok(), "the disk was not flushed");
     expect(ctl.write(b"nonsense").is_err(), "ctl took a message it doesn't know");
@@ -131,6 +132,42 @@ fn check_end() {
         "a write passed the end",
     );
     libr9::println!("disk: end ok");
+}
+
+/// `prep` writes a table and prints it for `ctl`, a partition is its part of the disk, and it
+/// can't be written beside another that shares a sector with it.
+fn check_partitions() {
+    const PREP: &str = "/boot/bin/prep";
+    const FS: &str = "/dev/sd0/fs";
+    capture(PREP, &["-p", DATA], b"").expect_ok("");
+    capture(PREP, &["-w", DATA, "one", "1M", "fs", "-"], b"").expect_ok("");
+    let lines = alloc::format!("part one 8 2056\npart fs 2056 {SECTORS}\n");
+    capture(PREP, &["-p", DATA], b"").expect_ok(&lines);
+    let ctl = File::open(CTL, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(CTL, err));
+    let tell = alloc::format!("{PREP} -p {DATA} >{CTL}");
+    capture("/boot/bin/rc", &["-c", &tell], b"").expect_ok("");
+    expect(harness::read_file(CTL).ends_with(lines.as_bytes()), "ctl has not the partitions");
+    capture(PREP, &["-p", FS], b"").expect_error(
+        "",
+        &alloc::format!("prep: {FS}: not a whole disk\n"),
+        "not a whole disk",
+    );
+
+    let part = File::open(FS, libr9::ORDWR).unwrap_or_else(|err| libr9::fail(FS, err));
+    let is_in_use = |file| File::open(file, libr9::OWRITE).is_err_and(|err| err == "file in use");
+    expect(is_in_use(DATA) && !is_in_use("/dev/sd0/one"), "the wrong partitions are in use");
+    expect(ctl.write(b"delpart fs").is_err(), "an open partition was deleted");
+    write(&part, 5000, b"in a partition");
+    drop(part);
+    let disk = open();
+    expect(read(&disk, 2056 * SECTOR + 5000, 14) == b"in a partition", "a partition is elsewhere");
+    write(&disk, SECTOR, &[0; SECTOR]);
+    for name in ["one", "fs"] {
+        let message = alloc::format!("delpart {name}");
+        ctl.write(message.as_bytes()).unwrap_or_else(|err| libr9::fail(CTL, err));
+    }
+    expect(libr9::path_stat(FS).is_err(), "a deleted partition is still there");
+    libr9::println!("disk: partitions ok");
 }
 
 /// The disk is open for writing once, by whatever process, and any number of times for

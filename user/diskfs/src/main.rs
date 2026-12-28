@@ -1,15 +1,16 @@
 //! `diskfs [-r] [-s name] file` serves the file system that is on the disk `file`, such as
-//! `/dev/sd0/data`, or in any other file that can be read and written at an offset.  It
-//! posts the connection as `/srv/name`, for `mount`, and ends.  With no `-s` the name is
-//! the last two elements of the file's path put together, such as `sd0data`.
+//! `/dev/sd0/data` or the partition `/dev/sd0/fs`, or in any other file that can be read and
+//! written at an offset.  It posts the connection as `/srv/name`, for `mount`, and ends.
+//! With no `-s` the name is the last two elements of the file's path put together, such as
+//! `sd0data`.
 //!
-//! The file system is checked first, and when anything is wrong with it that is printed
-//! and nothing is served.  `-r` repairs it, prints what that was, and serves it, unless
-//! something cannot be repaired: then nothing is changed.  Neither is done when `/srv` has
-//! the name already.  A disk that is served can't be opened for writing, so it is not served
-//! again, repaired or formatted.  Any other file can be: that destroys files.  The check
-//! needs memory: a bit for each block of 4096 bytes and a byte for every four, which is 104
-//! kilobytes for a gigabyte.
+//! The file system is checked first, and when anything is wrong with it that is printed and
+//! nothing is served.  `-r` repairs it, prints what that was, and serves it, unless something
+//! cannot be repaired: then nothing is changed.  Neither is done when `/srv` has the name
+//! already.  A partition that is served can't be opened for writing, nor can one that shares
+//! a sector with it, so it is not served again, repaired or formatted.  Any other file can
+//! be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a
+//! byte for every four, which is 104 kilobytes for a gigabyte.
 //!
 //! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
 //! It refuses a file that has one already, which `-F` replaces.
@@ -25,7 +26,7 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 
 use diskfs::{BLOCK, Block, By, Device, Finding, Fs};
 use fileserver::Server;
@@ -143,7 +144,7 @@ fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<(), Error> {
     }
 }
 
-/// The blocks of a file.  When it is the `data` of a disk, the disk may hold back what is
+/// The blocks of a file.  When it is a partition of a disk, the disk may hold back what is
 /// written, and write it in another order, until it is told to flush by its `ctl`.
 ///
 /// A file system needs its writes in order, so there is a flush after each.  Formatting
@@ -161,12 +162,14 @@ struct Disk {
 impl Disk {
     fn open(name: &str) -> Result<Disk, Error> {
         let file = File::open(name, libr9::ORDWR)?;
-        let path: String = file.path()?;
+        let (path, stat) = (file.path()?, file.stat()?);
         let control = match path::disk_dir(&path) {
-            Some(dir) => Some(File::open(&format!("{dir}/ctl"), libr9::OWRITE)?),
-            None => None,
+            Some(dir) if stat.ty == u16::from(b'S') => {
+                Some(File::open(&format!("{dir}/ctl"), libr9::OWRITE)?)
+            }
+            _ => None,
         };
-        let count = u32::try_from(file.stat()?.length / BLOCK as u64).unwrap_or(u32::MAX);
+        let count = u32::try_from(stat.length / BLOCK as u64).unwrap_or(u32::MAX);
         Ok(Disk { file, control, count, is_ordered: true, is_changed: false })
     }
 }
