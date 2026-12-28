@@ -308,6 +308,7 @@ pub(crate) mod tests {
     /// Each file opens only for what it does.
     #[test]
     fn a_file_opens_for_what_it_does() {
+        let _lock = crate::proc::lock_for_test();
         for (path, right) in [
             (CONS_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC][..]),
             (TIME_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC]),

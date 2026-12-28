@@ -7,10 +7,10 @@
 //!
 //! # Locks
 //!
-//! The input lock guards the lines, the mode, the echo that waits, the note group of
-//! the interrupt key, who owns the console and what waits for the owner.  Processes change
-//! the mode and take lines while an interrupt handler adds to them, so it masks
-//! interrupts.  The output lock guards the UART, and masks them too.
+//! The input lock guards the lines, the mode, the note group of the interrupt key, the
+//! echo that waits and whether a source owns the echo.  Processes change the mode and
+//! take lines while an interrupt handler adds to them, so it masks interrupts.  The
+//! output lock guards the UART, and masks them too.
 //!
 //! A source works in steps, and gives up each lock before it takes the next: the
 //! input lock for an edit, the process table lock to wake a reader and again to send the
@@ -700,6 +700,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// The rest of a character whose start was dropped is not echoed in the next run
+    /// either, and the character after it is, as is what the other source types.
+    #[test]
+    fn a_new_run_echoes_the_next_whole_character() {
+        let mut echoes = Echoes::new();
+        (0..ECHO_LEN).for_each(|_| echoes.push(Source::Uart, Echo::Byte(b'a')));
+        echoes.push(Source::Uart, Echo::Byte(0xc3));
+        assert_eq!(echoes.len, ECHO_LEN);
+        echoes.start();
+        echoes.push(Source::Uart, Echo::Byte(0xa9));
+        assert_eq!(echoes.len, 0, "a part of the character is echoed");
+        for source in [Source::Keyboard, Source::Uart] {
+            "é".bytes().for_each(|b| echoes.push(source, Echo::Byte(b)));
+        }
+        let shown: std::vec::Vec<Echo> = std::iter::from_fn(|| echoes.pop()).collect();
+        assert_eq!(shown, "éé".bytes().map(Echo::Byte).collect::<std::vec::Vec<_>>());
+    }
+
     static RESETS: AtomicUsize = AtomicUsize::new(0);
 
     /// How often the reset keys have reset, once there is something to.
@@ -780,30 +798,49 @@ pub(crate) mod tests {
     }
 
     /// An owner that gets no further holds up the echo and nothing else: what the other
-    /// source types is a line at once, and its interrupt key drops one.
+    /// source types is a line at once, which wakes the reader, and its interrupt key drops
+    /// a line and sends its note.
     #[test]
     fn only_the_echo_waits_for_its_owner() {
+        const READER: crate::proc::Pid = 1;
         let _lock = crate::proc::lock_for_test();
-        crate::proc::reset_for_test();
         for after in 0.. {
+            crate::proc::reset_for_test();
             record();
-            let uart = || {
-                type_keys(b"\x03ab\n");
-                assert!(taken().ends_with(b"ab\n"), "the line waits");
+            assert_eq!(crate::proc::kproc("reader", |_| {}, 0), READER);
+            let _files = crate::proc::run_for_test("noted");
+            let noted = crate::proc::up().expect("it runs");
+            set_note_group(note::group(noted).expect("it lives"));
+            crate::proc::with_table(|table| table.procs[0].state = crate::proc::State::Running);
+            crate::mach::mach().current.store(READER, Ordering::Relaxed);
+
+            let was_owned = std::rc::Rc::new(std::cell::Cell::new(false));
+            let uart = {
+                let was_owned = std::rc::Rc::clone(&was_owned);
+                move || {
+                    was_owned.set(INPUT.with_leaf(|input| input.is_owned));
+                    assert!(crate::proc::is_asleep(READER), "nobody waits for the line");
+                    type_keys(b"\x03ab\n");
+                    assert!(!crate::proc::is_asleep(READER), "the reader sleeps on");
+                    assert!(crate::proc::has_note_for_test(noted), "the note waits");
+                }
             };
-            let ((), cut) = crate::arch::preempt_after(after, uart, || receive_key('x'));
+            let keyboard = move || {
+                crate::arch::preempt_next(after, uart);
+                receive_key('x');
+            };
+            let mut buf = [0; 8];
+            let (got, _) = crate::arch::preempt_after(usize::MAX, keyboard, || read(&mut buf));
+            assert_eq!(got.map(|len| &buf[..len]), Ok(&b"ab\n"[..]));
             assert!(is_free());
-            type_keys(b"\n");
-            match &taken()[..] {
-                b"\n" => assert_eq!(echoed(), "x^C\r\nab\r\n\r\n"),
-                b"x\n" => assert_eq!(echoed(), "^C\r\nab\r\nx\r\n"),
-                other => panic!("{after}: {other:?}"),
-            }
-            if !cut {
+            assert_eq!(echoed(), "x^C\r\nab\r\n");
+            if !was_owned.get() {
                 assert!(after > 2, "the source was hardly cut");
                 break;
             }
         }
+        crate::proc::reset_for_test();
+        reset();
     }
 
     /// The other source's edits that fill the owner's run are all done.  As much of their
@@ -905,17 +942,30 @@ pub(crate) mod tests {
         reset();
     }
 
+    /// Sets its flag when it is dropped, by a panic too, so that nobody waits for ever.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     /// The echo of what is typed just as the owner on another CPU gives it up is written.
     #[test]
     fn no_echo_is_left_as_its_owner_gives_it_up() {
         static MAY_END: AtomicBool = AtomicBool::new(false);
+        static HAS_ENDED: AtomicBool = AtomicBool::new(false);
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
         record();
         MAY_END.store(false, Ordering::Relaxed);
+        HAS_ENDED.store(false, Ordering::Relaxed);
         let is_owned = || INPUT.with_leaf(|input| input.is_owned);
         std::thread::scope(|scope| {
+            let _let_end = SetOnDrop(&MAY_END);
             scope.spawn(|| {
+                let _ended = SetOnDrop(&HAS_ENDED);
                 crate::arch::set_test_cpu_id(1);
                 let byte = std::cell::Cell::new(Some(b'u'));
                 receive(|| {
@@ -926,14 +976,15 @@ pub(crate) mod tests {
                     b
                 });
             });
-            while !is_owned() {
-                std::thread::yield_now();
-            }
-            let give_up = move || {
-                MAY_END.store(true, Ordering::Release);
-                while is_owned() {
+            let wait_while_owned = move |owned: bool| {
+                while is_owned() == owned && !HAS_ENDED.load(Ordering::Acquire) {
                     std::thread::yield_now();
                 }
+            };
+            wait_while_owned(false);
+            let give_up = move || {
+                MAY_END.store(true, Ordering::Release);
+                wait_while_owned(true);
             };
             crate::arch::preempt_after(0, give_up, || receive_key('k'));
         });

@@ -164,7 +164,8 @@ impl Line {
     ///
     /// A character there is no room for is dropped, whole when it has more bytes than
     /// one.  One that is taken leaves room for what completes its line, so that always
-    /// can be.
+    /// can be.  One of several bytes that is taken can still lose its end, when the other
+    /// source fills the line in between.
     pub fn input(&mut self, source: Source, b: u8) -> Effect {
         let before = core::mem::replace(&mut self.before[source as usize], Before::NOTHING);
         let is_refused = before.is_refused && is_continuation(b);
