@@ -181,28 +181,34 @@ fn mount_disk() -> Result<bool, Error> {
     Ok(false)
 }
 
-/// Give the kernel the partition table of each disk, and return the files that may have a file
-/// system: the partitions of a disk that has some, and else all of it.  What is wrong with
-/// a table is reported, and its disk has none.
+/// The files that may have a file system, of all disks.  A disk that something is wrong with is
+/// reported and has none.
 fn partitions() -> Result<Vec<String>, Error> {
     let mut files = Vec::new();
     for disk in Dir::open("#S")?.read_all()? {
         let dir = format!("/dev/{}", disk.name);
-        let data = format!("{dir}/{WHOLE}");
-        let control = File::open(&format!("{dir}/ctl"), libr9::OWRITE)?;
-        run_to("/bin/prep", &["-p", &data], 0, Some(&control))?;
-        let names = Dir::open(&dir)?.read_all()?.into_iter().map(|file| file.name);
-        let before = files.len();
-        files.extend(
-            names
-                .filter(|name| ![WHOLE, "ctl"].contains(&&name[..]))
-                .map(|name| format!("{dir}/{name}")),
-        );
-        if files.len() == before {
-            files.push(data);
+        match disk_partitions(&dir) {
+            Ok(partitions) => files.extend(partitions),
+            Err(err) => libr9::report(&dir, err),
         }
     }
     Ok(files)
+}
+
+/// Give the kernel the partition table of the disk whose directory is `dir`, and return its
+/// partitions, or all of the disk when it has no table.  When the table can't be read there
+/// may be partitions all the same.  Then to repair the whole disk could destroy them, so that is
+/// an error.
+fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
+    let data = format!("{dir}/{WHOLE}");
+    let control = File::open(&format!("{dir}/ctl"), libr9::OWRITE)?;
+    if !run_to("/bin/prep", &["-p", &data], 0, Some(&control))?.is_empty() {
+        return Err("not used, as its partitions are not known".into());
+    }
+    let names = Dir::open(dir)?.read_all()?.into_iter().map(|file| file.name);
+    let is_part = |name: &String| ![WHOLE, "ctl"].contains(&&name[..]);
+    let files: Vec<_> = names.filter(is_part).map(|name| format!("{dir}/{name}")).collect();
+    Ok(if files.is_empty() { alloc::vec![data] } else { files })
 }
 
 /// Make the user's home on the disk, if it isn't there.  Something else of its name is an

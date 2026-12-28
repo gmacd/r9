@@ -8,6 +8,7 @@
 # those that needs a repair is booted: init repairs it, and the files are there.
 # Three halts in the middle of writes leave nothing to repair.  That one is a matter of
 # chance: a halt that does cut a write is seen in most runs, not in all.
+# A disk whose table is damaged is not repaired as a whole, which could destroy a partition.
 set -u
 part=${1:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -98,4 +99,22 @@ for halt in 1 2 3; do
     grep -q "server did not end" "$log" && fail "init did not let go of the disk"
     found=$(cargo -q xtask fsck "$dir/cut" 2>&1) || fail "a halt left something to repair: $found"
 done
+# Boot the disk $1, of which no more than a table is spoiled, and want nothing on it changed.
+untouched() {
+    cp "$1" "$dir/left"
+    start=$((start + 1))
+    boot -drive "if=none,file=$1,format=raw,id=d0"
+    await "init: starting rc" $start
+    await "/dev/sd0: not used, as its partitions are not known" 1
+    kill $pid
+    wait $pid 2>/dev/null
+    exec 3>&-
+    pid=
+    cmp "$1" "$dir/left" || fail "a disk with a bad table was changed"
+}
+
+printf 'part old 8 16384\npart fs 16384 32769\n' |
+    dd of="$dir/cut" bs=512 seek=1 conv=notrunc 2>/dev/null
+printf spoil | dd of="$dir/cut" bs=4096 seek=4095 conv=notrunc 2>/dev/null
+untouched "$dir/cut"
 echo "disk-check${part:+ $part}: ok, $(echo "$said" | tail -n 1)"

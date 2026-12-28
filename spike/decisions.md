@@ -185,4 +185,6 @@ can't be repaired is left alone and not mounted. Without a disk the home is
 may overlap, as all do with `data`; the one writer (26) is of a sector. Unlike in
 Plan 9, `data` can't be deleted, `part` for a partition that is there already is no
 error, and `prep -p` without a table prints nothing, where Plan 9's deletes every
-partition. `prep` has no editor. A disk with partitions is not tried as a whole.
+partition. `prep` has no editor, and `-w` refuses a disk that is all one file system.
+A disk with partitions, or with a table that is damaged, is not tried as a whole: the
+repair of an old file system there would destroy what is in the partitions.

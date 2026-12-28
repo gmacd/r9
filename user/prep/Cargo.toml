@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+diskfs = { path = "../../lib/diskfs" }
 disktable = { path = "../../lib/disktable" }
 libr9 = { path = "../libr9" }

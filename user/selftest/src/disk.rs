@@ -144,9 +144,8 @@ fn check_partitions() {
     let lines = alloc::format!("part one 8 2056\npart fs 2056 {SECTORS}\n");
     capture(PREP, &["-p", DATA], b"").expect_ok(&lines);
     let ctl = File::open(CTL, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(CTL, err));
-    for line in lines.lines() {
-        ctl.write(line.as_bytes()).unwrap_or_else(|err| libr9::fail(CTL, err));
-    }
+    let tell = alloc::format!("{PREP} -p {DATA} >{CTL}");
+    capture("/boot/bin/rc", &["-c", &tell], b"").expect_ok("");
     expect(harness::read_file(CTL).ends_with(lines.as_bytes()), "ctl has not the partitions");
     capture(PREP, &["-p", FS], b"").expect_error(
         "",

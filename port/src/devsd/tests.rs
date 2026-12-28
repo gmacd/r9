@@ -366,23 +366,32 @@ fn ctl_is_read_in_pieces() {
 #[test]
 fn a_partition_is_its_sectors() {
     let _guard = setup();
-    let (device, disk) = one_disk(false);
-    tell(&device, "part fs 3 5").unwrap();
-    let fs = chan(part(&device, "fs").unwrap());
-    let before = disk.bytes.lock().unwrap().clone();
-    assert_eq!(device.write(&fs, 1000, &[0xaa; 100]), Ok(24));
-    assert_eq!(device.write(&fs, 1024, b"x"), Err(ERR_PAST_END));
+    for sector_size in [512, 4096] {
+        let disk = Box::leak(Box::new(Memory::new(16, sector_size)));
+        let device = Disks::new();
+        device.register(disk).unwrap();
+        check_sectors(&device, disk, sector_size);
+    }
+}
+
+/// Look at the partition of the sectors 3 and 4 of `device`, which has `disk`.
+fn check_sectors(device: &Disks, disk: &Memory, sector_size: usize) {
+    let (start, len) = (3 * sector_size, 2 * sector_size);
+    tell(device, "part fs 3 5").unwrap();
+    let fs = chan(part(device, "fs").unwrap());
+    assert_eq!(device.length(&fs), Ok(len as u64));
+    let mut want = disk.bytes.lock().unwrap().clone();
+    assert_eq!(device.write(&fs, len as u64 - 24, &[0xaa; 100]), Ok(24));
+    assert_eq!(device.write(&fs, len as u64, b"x"), Err(ERR_PAST_END));
     assert_eq!(device.write(&fs, u64::MAX, b"x"), Err(ERR_PAST_END));
     assert_eq!(device.write(&fs, u64::MAX, b""), Ok(0));
-    let mut want = before.clone();
-    want[3 * 512 + 1000..5 * 512].fill(0xaa);
+    want[start + len - 24..start + len].fill(0xaa);
     assert!(*disk.bytes.lock().unwrap() == want);
-    let mut buf = [0; 2000];
-    assert_eq!(device.read(&fs, 0, &mut buf), Ok(1024));
-    assert!(buf[..1024] == want[3 * 512..5 * 512] && buf[1024..] == [0; 976]);
-    assert_eq!(device.read(&fs, 1024, &mut buf), Ok(0));
+    let mut buf = vec![0; len + 900];
+    assert_eq!(device.read(&fs, 0, &mut buf), Ok(len));
+    assert!(buf[..len] == want[start..start + len] && buf[len..] == [0; 900]);
+    assert_eq!(device.read(&fs, len as u64, &mut buf), Ok(0));
     assert_eq!(device.read(&fs, u64::MAX, &mut buf), Ok(0));
-    disk.bytes.lock().unwrap().copy_from_slice(&before);
 }
 
 /// A sector has one writer, whatever the partitions that it is opened by.
@@ -406,7 +415,10 @@ fn partitions_that_overlap_have_one_writer() {
     let data = open("data", OWRITE).unwrap();
     assert_eq!(open("a", OWRITE).err(), Some(ERR_INUSE));
     device.close(&data).unwrap();
-    assert!(open("c", OWRITE).is_ok());
+    device.close(&open("c", OWRITE).unwrap()).unwrap();
+    for message in ["delpart a", "delpart b", "delpart c"] {
+        assert_eq!(tell(&device, message), Ok(()), "a refused open is no open");
+    }
 }
 
 #[test]

@@ -45,7 +45,8 @@ pub fn head(path: &str) -> &str {
 }
 
 /// The directory of the disk of which the file `path` is a partition, in which `ctl` controls
-/// it: for `/dev/sd0/data` that is `/dev/sd0`.  `None` when `path` is `ctl` or is not in a
+/// it: for `/dev/sd0/data` that is `/dev/sd0`.  Whether the file is on such a device its stat
+/// says.  `None` when `path` is `ctl` or is not in a
 /// directory called `sd` and a number.
 pub fn disk_dir(path: &str) -> Option<&str> {
     let (dir, name) = path.rsplit_once('/')?;

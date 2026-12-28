@@ -1,5 +1,6 @@
 //! Images of `diskfs` file systems: `mkfs` makes one, and `fsck` looks one over.  The file system
-//! is in the first partition of an image that has a table, and else it is all of the image.
+//! is in the first partition of an image that has a table, and else it is all of the image.  An
+//! image has sectors of 512 bytes: the table of a disk with larger ones is not found.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -280,6 +281,8 @@ mod tests {
         assert!(fs.walk(ROOT, "hello").is_ok());
         assert!(mkfs(image, "1M", None, Some("a/b")).is_err());
 
+        let two = [&[0; 512][..], b"part a 8 80\npart b 80 2048\n", &[0; 485]].concat();
+        assert_eq!(blocks(&two, 1 << 20).unwrap(), 1..10);
         let odd = [&[0; 512][..], b"part fs 9 20\n", &[0; 499]].concat();
         assert!(blocks(&odd, 1 << 20).is_err());
     }
