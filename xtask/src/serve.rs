@@ -254,12 +254,7 @@ impl ServeStep {
                         None => &bytes,
                     };
                     if let Some((script, _)) = &mut check {
-                        script.matcher.feed(bytes);
-                        if script.matcher.ready()
-                            && let Some(input) = script.input.take()
-                        {
-                            device.write_all(&input)?;
-                        }
+                        device.write_all(&script.feed(bytes))?;
                         if script.matcher.verdict().is_some() {
                             break conclude(&terminal, &script.matcher);
                         }
@@ -362,6 +357,9 @@ fn conclude(terminal: &Terminal, matcher: &Matcher) -> Result<()> {
             Ok(())
         }
         Some(Verdict::Panic) => Err(format!("netboot: panic, missing: {missing}").into()),
+        Some(Verdict::Unwanted(text)) => {
+            Err(format!("netboot: must not appear before {missing}: {text}").into())
+        }
         Some(Verdict::Restart) => {
             Err(format!("netboot: the board reset, missing: {missing}").into())
         }
@@ -463,6 +461,21 @@ mod tests {
     }
     use crate::testdir::TestDir;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_failed_check_names_the_text() {
+        let conclusion = |output: &[u8]| {
+            let mut matcher = Matcher::new("one\n!no\\0010\ntwo").unwrap();
+            matcher.feed(output);
+            conclude(&Terminal::new(false), &matcher).map_err(|e| e.to_string())
+        };
+        assert_eq!(conclusion(b"one\ntwo\n"), Ok(()));
+        assert_eq!(
+            conclusion(b"one\nno\x08\n"),
+            Err("netboot: must not appear before two: no\\0010".into())
+        );
+        assert_eq!(conclusion(b"one\n"), Err("netboot: timed out, missing: two".into()));
+    }
 
     #[test]
     fn check_root_refuses_broad_directories() {
