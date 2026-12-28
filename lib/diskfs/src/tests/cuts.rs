@@ -14,7 +14,7 @@ use std::vec::Vec;
 
 use ninep::{DMDIR, Stat};
 
-use super::steps;
+use super::{Random, steps};
 use crate::*;
 
 pub(super) const BY: By<'static> = By { uid: "ken", time: 77 };
@@ -455,13 +455,14 @@ fn crash_findings(tape: &mut Tape) -> Result<Summary, String> {
     }
 }
 
-/// The writes `log` to `image` with the steps of each, the sectors of every other one backwards.
+/// The writes `log` to `image` with the steps of each.
 fn in_steps(image: &[Box<Block>], log: Vec<(u32, Box<Block>)>) -> Vec<(u32, Box<Block>)> {
     let mut now = BTreeMap::new();
     let mut all = Vec::new();
-    for (n, (at, data)) in log.into_iter().enumerate() {
+    let mut random = Random::new(log.len() as u64);
+    for (at, data) in log {
         let old = now.get(&at).unwrap_or(&image[at as usize]);
-        let steps = steps(old, &data, n % 2 == 1);
+        let steps = steps(old, &data, &mut random);
         all.extend(steps.into_iter().map(|step| (at, Box::new(step))));
         now.insert(at, data);
     }

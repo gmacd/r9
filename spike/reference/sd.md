@@ -89,7 +89,7 @@ are written together: transfer mode with command, block size with block count.
 - **Status, R1:** errors are 31:26, 24:19, 16, 15 and 3; 12:9 the state, in which 4 is `tran` and 7
   `prg`; 8 ready for data (4.10.1). Most errors are told once: those of a transfer of many blocks in the
   answer to the CMD12 that ends it, and not in the next status. A read of the last block may
-  say 31, out of range, for nothing (4.3.3).
+  say 31, out of range, for nothing (4.3.3), in that answer or the next one (H 3.7.1.2).
 - **Times:** 100 ms for a read, 250 ms for a write, 500 ms on larger cards (4.6.2).
 - **Lasting:** a card's cache is off until the host enables it (4.17, table 5-30). Without it,
   what was written stays once the card is no longer busy.

@@ -36,8 +36,8 @@ enum Fault {
     Stuck(usize),
     /// The card's status says that programming failed.
     Program,
-    /// The card says so as it stops, and not in its status.
-    Stop,
+    /// The card says these bits as it stops, and not in its status.
+    Stop(u32),
     /// The card's answer has an error.
     Refused,
 }
@@ -61,6 +61,11 @@ struct Inner {
     is_in_data: bool,
     /// It was told what it can't do now, which its next status says.
     is_illegal: bool,
+    /// It says that it was out of range in its next answer, not as it stops.
+    is_late: bool,
+    is_out_of_range: bool,
+    /// How many times it does not hear that it is to stop.
+    deaf: usize,
     is_selected: bool,
     has_width: bool,
     write_error: bool,
@@ -88,6 +93,9 @@ impl Device {
             is_app: false,
             is_in_data: false,
             is_illegal: false,
+            is_late: false,
+            is_out_of_range: false,
+            deaf: 0,
             is_selected: false,
             has_width: false,
             write_error: false,
@@ -153,7 +161,7 @@ impl Inner {
         let is_app = std::mem::take(&mut self.is_app);
         self.commands.push(index);
 
-        let error = if index == 13 { std::mem::take(&mut self.is_illegal) } else { false };
+        let was_illegal = if index == 13 { std::mem::take(&mut self.is_illegal) } else { false };
         let answer = match (index, is_app) {
             (0, _) => Some(0),
             _ if self.kind == Kind::Absent => None,
@@ -199,20 +207,30 @@ impl Inner {
             }
             (13, _) => {
                 assert_eq!(argument, RCA);
-                let error =
-                    u32::from(std::mem::take(&mut self.write_error)) << 19 | u32::from(error) << 22;
-                let is_busy = self.programming > 0;
-                self.programming = self.programming.saturating_sub(1);
-                Some(match () {
-                    _ if self.is_in_data => error | 5 << 9,
-                    _ if is_busy => error | 7 << 9,
-                    _ => error | 0x900,
-                })
+                let busy = self.programming;
+                self.programming = busy.saturating_sub(1);
+                let state = match busy {
+                    _ if self.is_in_data => 5 << 9,
+                    0 => 0x900,
+                    _ if busy % 2 == 1 => 7 << 9 | 0x100,
+                    _ => 4 << 9,
+                };
+                let write_error = std::mem::take(&mut self.write_error);
+                let is_out_of_range = std::mem::take(&mut self.is_out_of_range);
+                Some(
+                    state
+                        | u32::from(write_error) << 19
+                        | u32::from(was_illegal) << 22
+                        | u32::from(is_out_of_range) << 31,
+                )
             }
             (12, _) => {
                 assert_eq!(value >> 22 & 3, 3, "a stop that is no abort");
+                assert!(self.transfer.is_none(), "a stop while the controller has the lines");
                 self.is_illegal |= !self.is_in_data;
-                std::mem::take(&mut self.is_in_data).then_some(0xb00)
+                let hears = self.deaf == 0;
+                self.deaf = self.deaf.saturating_sub(1);
+                (hears && std::mem::take(&mut self.is_in_data)).then_some(0xb00)
             }
             (17 | 18 | 24 | 25, _) => Some(self.begin(index, argument, value)),
             _ => panic!("command {index} is not known"),
@@ -248,6 +266,9 @@ impl Inner {
         assert_eq!(value & 0x3f, if is_many { 0x26 } else { 0 } | u32::from(is_read) << 4);
         if self.fault == Some(Fault::Refused) {
             self.fault = None;
+            return 0x900 | 1 << 31;
+        }
+        if std::mem::take(&mut self.is_out_of_range) {
             return 0x900 | 1 << 31;
         }
         self.is_in_data = true;
@@ -289,8 +310,9 @@ impl Inner {
             self.raise(2);
             if self.regs[1] >> 16 > 1 {
                 let is_at_end = is_read && at + 4 == self.disk.len();
-                let failed = self.fault == Some(Fault::Stop);
-                self.regs[7] = 0xb00 | u32::from(is_at_end) << 31 | u32::from(failed) << 19;
+                let error = if let Some(Fault::Stop(error)) = self.fault { error } else { 0 };
+                self.is_out_of_range = is_at_end && self.is_late;
+                self.regs[7] = 0xb00 | u32::from(is_at_end && !self.is_late) << 31 | error;
             }
             if self.fault == Some(Fault::Program) {
                 self.fault = None;
@@ -502,7 +524,7 @@ fn a_read_gives_the_bytes_asked_for() {
             served(&device, &driver, || driver.read(sector, skip, &mut buf)).unwrap();
             assert_eq!(buf, disk_bytes(sector as usize * 512 + skip, len), "{sector} {skip} {len}");
         }
-        assert_eq!(device.inner().commands, [17, 18, 17, 18, 17, 18, 18]);
+        assert_eq!(device.inner().commands, [17, 18, 17, 18, 13, 17, 18, 18]);
     }
 }
 
@@ -575,11 +597,48 @@ fn a_write_that_the_card_could_not_program_fails() {
 fn a_write_that_fails_as_the_card_stops_fails() {
     let _guard = setup();
     let (device, driver) = started(|_| {});
-    device.inner().fault = Some(Fault::Stop);
-    let write = || served(&device, &driver, || driver.write(8, &[1; 4096]));
-    assert_eq!(write(), Err(ERR_IO));
+    let last = SECTORS as u64 - 8;
+    let write = |sector| served(&device, &driver, || driver.write(sector, &[1; 4096]));
+    let read = |sector| served(&device, &driver, || driver.read(sector, 0, &mut [0; 4096]));
+    for error in [1 << 19, 1 << 31] {
+        device.inner().fault = Some(Fault::Stop(error));
+        assert_eq!([write(8), write(last), read(8)], [Err(ERR_IO); 3], "{error:#x}");
+    }
+    device.inner().fault = Some(Fault::Stop(1 << 19));
+    assert_eq!(read(last), Err(ERR_IO));
     device.inner().fault = None;
-    assert_eq!(write(), Ok(()));
+    assert_eq!([write(8), write(last), read(8), read(last)], [Ok(()); 4]);
+}
+
+/// After the last block a card says that it is out of range, some with the next answer.
+#[test]
+fn a_read_of_the_end_does_not_fail_what_follows() {
+    let _guard = setup();
+    for is_late in [false, true] {
+        let (device, driver) = started(|inner| inner.is_late = is_late);
+        for _ in 0..2 {
+            let read = || driver.read(SECTORS as u64 - 8, 0, &mut [0; 4096]);
+            assert_eq!(served(&device, &driver, read), Ok(()));
+        }
+        assert_eq!(served(&device, &driver, || driver.write(8, &[1; 4096])), Ok(()));
+    }
+}
+
+#[test]
+fn a_card_is_told_twice_to_stop() {
+    let _guard = setup();
+    let (device, driver) = started(|_| {});
+    device.inner().fault = Some(Fault::Crc(3));
+    device.inner().deaf = 1;
+    assert_eq!(served(&device, &driver, || driver.read(8, 0, &mut [0; 4096])), Err(ERR_IO));
+    assert!(!device.inner().is_in_data);
+}
+
+#[test]
+fn a_silent_controller_does_not_interrupt() {
+    let device = Device::new(|inner| inner.regs[0x38 / 4] = 0x33);
+    super::silence(&device);
+    assert_eq!(device.inner().regs[0x38 / 4], 0);
 }
 
 /// Registers of cards of 2, 64 and 512 GB, and one that is protected until it has no power.

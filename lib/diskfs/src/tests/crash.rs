@@ -146,12 +146,13 @@ impl Op {
     }
 }
 
-/// The writes `log` to `disk` with the steps of each, the sectors of every other one backwards.
+/// The writes `log` to `disk` with the steps of each.
 fn in_steps(disk: &Disk, log: Vec<disk::Write>) -> Vec<disk::Write> {
     let mut disk = disk.clone();
     let mut all = Vec::new();
-    for (n, (at, data)) in log.into_iter().enumerate() {
-        let steps = steps(&disk.block(at), &data, n % 2 == 1);
+    let mut random = Random::new(log.len() as u64);
+    for (at, data) in log {
+        let steps = steps(&disk.block(at), &data, &mut random);
         all.extend(steps.into_iter().map(|step| (at, Rc::new(step))));
         disk.set(&(at, data));
     }

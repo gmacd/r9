@@ -143,7 +143,7 @@ impl<R: Registers> Card<R> {
     ///
     /// The card says how a transfer of many blocks went as it stops, and only then: the errors
     /// are gone from its status after that.  It may say that it is out of range after a read of
-    /// its last block, which means nothing (P 4.3.3).
+    /// its last block, then or in its next answer, which means nothing (P 4.3.3, H 3.7.1.2).
     fn transfer(&self, sector: u64, data: Data) -> crate::Result<()> {
         let is_read = matches!(data, Data::Read { .. });
         let command = match (is_read, data.blocks() > 1) {
@@ -152,9 +152,10 @@ impl<R: Registers> Card<R> {
             (false, false) => WRITE,
             (false, true) => WRITE_MANY,
         };
-        let is_last = sector + data.blocks() as u64 == self.geometry.sectors;
-        let ignored = if is_read && is_last { OUT_OF_RANGE } else { 0 };
         let is_many = data.blocks() > 1;
+        let is_last = sector + data.blocks() as u64 == self.geometry.sectors;
+        let ignores_range = is_many && is_read && is_last;
+        let ignored = if ignores_range { OUT_OF_RANGE } else { 0 };
         let unit = if self.counts_blocks { 1 } else { BLOCK as u64 };
         let argument = u32::try_from(sector * unit).map_err(|_| ERR_IO)?;
         let done = self
@@ -164,11 +165,19 @@ impl<R: Registers> Card<R> {
                 true => checked(self.controller.stop_answer() & !ignored),
                 false => Ok(()),
             })
-            .and_then(|()| if is_read { Ok(()) } else { self.settle() });
+            .and_then(|()| match (is_read, ignores_range) {
+                (false, _) => self.settle(),
+                (true, true) => checked(self.status()? & !ignored),
+                (true, false) => Ok(()),
+            });
         done.map_err(|_| {
             self.recover();
             ERR_IO
         })
+    }
+
+    fn status(&self) -> crate::Result<u32> {
+        self.controller.command(SEND_STATUS, self.address)
     }
 
     /// Have the card wait for a command after an error (H 3.8.1).
@@ -176,8 +185,7 @@ impl<R: Registers> Card<R> {
         self.controller.free_lines();
         for _ in 0..2 {
             self.controller.stop();
-            let status = self.controller.command(SEND_STATUS, self.address);
-            if status.is_ok_and(|status| state(status) == TRANSFER) {
+            if self.status().is_ok_and(|status| state(status) == TRANSFER) {
                 return;
             }
         }
@@ -187,7 +195,7 @@ impl<R: Registers> Card<R> {
     /// went wrong.
     fn settle(&self) -> crate::Result<()> {
         let is_done = self.controller.wait_for(PROGRAM_MS, || {
-            let status = self.controller.command(SEND_STATUS, self.address)?;
+            let status = self.status()?;
             checked(status)?;
             Ok(status & READY_FOR_DATA != 0 && state(status) == TRANSFER)
         })?;
