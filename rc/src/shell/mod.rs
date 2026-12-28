@@ -8,7 +8,12 @@
 //!   true, and a process that ends with one ends with an empty one.
 //! - `!` makes a true status `false`, and any other empty.  `~` gives `no match`.
 //! - What fails before it runs prints `rc: what: error`, and its status is the error.
-//!   The commands after it run.
+//! - A script goes on after a program that isn't found or can't be executed, and after a
+//!   built-in that fails.  It ends, with the error as its status, when the shell can't do
+//!   its own part: words that come to nothing sensible, a redirection, a pipe or a child
+//!   that can't be made, an error of syntax, also in `eval` and `.`, an `if not` with no
+//!   `if`, and commands nested too deeply.  An interactive shell then reads its next line.
+//! - An assignment that the environment refuses is made, and changes no status.
 //! - `if` and `while` whose condition is false at first, `for` over nothing, `switch`
 //!   with no match, `{}` and `fn` have an empty one.  After `while` it is that of the
 //!   last body.  In the body of `if not` it starts as that of the condition.
@@ -20,6 +25,8 @@
 //! - Built-ins, functions, blocks and what is made of them run in the shell.  The
 //!   commands of a pipeline, `@`, backquotes, pipe names and `&` run in children, whose
 //!   variables, functions and environment are copies.
+//! - Children that ended and that nobody waits for are collected as others start, once
+//!   there are 16.
 //! - `<{...}` and `>{...}` are `/fd/n`, open until the command they are an argument of
 //!   ends.  Nothing waits for their commands but `wait` with no argument.
 //! - A here document is written to a pipe by a child of its own, so one longer than a
@@ -30,9 +37,11 @@
 //!
 //! # Descriptors
 //!
-//! Redirections are made in the shell, in order, and undone when the command ends.
+//! Redirections are made in the shell, in order, and undone when the command ends, or at
+//! once if there is none.  Those of `exec` with no program stay.
 //! Commands may use the descriptors below 32; those above are the shell's, for what it
-//! has put aside and for pipes.
+//! has put aside and for pipes.  Those of them that are open when the shell starts are
+//! left alone, as they may be the `/fd/n` among its arguments.
 //!
 //! # Environment
 //!
@@ -51,13 +60,18 @@
 //! other ends with the note as its status.  `sigexit` runs when the shell ends, but not
 //! when a child does.
 //!
+//! Three things are left as they are.  A note that comes just before a read of standard
+//! input is seen only after that read, whose input is then dropped.  When two notes with
+//! no function come at once the second ends `sigexit`.  The shell remembers each command
+//! with `&` until a `wait` asks for it, so a loop that makes them without end grows.
+//!
 //! # Built-ins
 //!
 //! | command | what it does |
 //! |---|---|
 //! | `. file ...` | runs a file, found through `$path`, with the rest as `$*` |
 //! | `builtin command ...` | runs a command that no function hides |
-//! | `cd [dir]` | goes to `dir`, looked for in `$cdpath` and then as it is, or to `$home` |
+//! | `cd [dir]` | goes to `dir`, looked for in `$cdpath` and then as it is, or to `$home`; prints where a `$cdpath` other than `.` led |
 //! | `eval ...` | runs its arguments, joined with blanks |
 //! | `exec ...` | becomes a program; with none, its redirections stay |
 //! | `exit [status]` | ends the shell |
@@ -66,6 +80,9 @@
 //! | `shift [n]` | drops the first of `$*`, or `n` of them |
 //! | `wait [pid]` | waits for a command with `&`, or for every child |
 //! | `whatis name ...` | prints what names are, as commands |
+//!
+//! `wait` with no argument does not return while a `>{...}` is open that is an argument of
+//! the function it is in, as that command waits for the end of its input.
 //!
 //! `builtin ~` is `~`.  A `~` that isn't written as the first word, as in `$x`, takes its
 //! patterns as they are, with nothing special in them.
@@ -87,10 +104,7 @@ mod tests;
 
 use alloc::{collections::BTreeMap, format, rc::Rc, vec::Vec};
 
-use crate::{
-    Command, Directories, End, Error, List, Mode, World, encode, join, print_assignment,
-    print_function,
-};
+use crate::{Command, Directories, End, Error, List, Mode, World, encode, join, print_function};
 
 pub use start::run;
 
@@ -122,11 +136,15 @@ pub trait Machine: Directories {
 
     /// Start a child that does [`run_job`] with copies of the descriptors, the
     /// environment and `state`, and ends with the status that returns.  Return its pid.
+    /// Nothing waits for a [`Task::Write`], so it leaves no status.
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error>;
 
     /// Become the program at `path`.  This returns only an error, or, on a machine that
     /// has run the program already, its status.
     fn exec(&mut self, path: &[u8], arguments: &[Vec<u8>]) -> Result<Vec<u8>, Error>;
+
+    /// Whether this child has ended, so that a wait would not block.
+    fn has_ended(&mut self, pid: u64) -> bool;
 
     /// Wait for any child to end.
     fn wait(&mut self) -> Result<Waited, Error>;
@@ -207,6 +225,12 @@ pub struct State {
     pipes: Vec<u32>,
     /// The ends of pipes that commands know as `/fd/n`.
     names: Vec<u32>,
+    /// How many of `names` are of the commands that the current one is in.
+    outer_names: usize,
+    /// The descriptors from [`OWN`] that were open when the shell started, a bit for each.
+    inherited: u64,
+    /// The children that no wait has returned.
+    started: Vec<u64>,
     /// The children whose statuses somebody may want.
     children: Vec<Child>,
     /// The status of the last backquote of a command.
@@ -243,8 +267,10 @@ enum Stop {
     Exit,
     /// The process has been another program, and ends as that.
     Replaced,
-    /// An interactive shell reads its next command.
+    /// An interrupt has an interactive shell drop its input and read its next command.
     Interrupted,
+    /// An error of the shell's own has an interactive one read its next command.
+    Failed,
 }
 
 type Run<T = ()> = Result<T, Stop>;
@@ -254,6 +280,10 @@ const OWN: core::ops::Range<u32> = 32..64;
 
 /// The most commands that may run inside one another, which functions can do without end.
 const MAX_RUNNING: usize = 200;
+
+/// How many children there are before the shell collects those that ended each time it
+/// starts one.
+const MANY_CHILDREN: usize = 16;
 
 /// Variables that are not in the environment.
 const PRIVATE: [&[u8]; 4] = [b"*", b"status", b"pid", b"apid"];
@@ -281,10 +311,13 @@ impl Shell<'_> {
             self.machine.copy(from, to)?;
         }
         self.close_own();
-        if matches!(job.task, Task::List(_) | Task::Write(_)) {
-            for descriptor in core::mem::take(&mut self.state.names) {
-                let _ = self.machine.close(descriptor);
-            }
+        let names = match job.task {
+            Task::List(_) => self.state.outer_names,
+            Task::Write(_) => 0,
+            Task::Command(_) | Task::Program { .. } => self.state.names.len(),
+        };
+        for descriptor in self.state.names.split_off(names) {
+            let _ = self.machine.close(descriptor);
         }
         if job.is_background {
             let null = self.machine.open(b"/dev/null", Mode::Read)?;
@@ -294,6 +327,7 @@ impl Shell<'_> {
             }
         }
         self.state.children.clear();
+        self.state.started.clear();
         self.state.notes.clear();
         self.state.is_interactive = false;
         self.state.is_child = true;
@@ -343,8 +377,41 @@ impl Shell<'_> {
     }
 
     fn start(&mut self, task: Task, copies: &[(u32, u32)]) -> Result<u64, Error> {
-        let job = Job { task, copies: copies.to_vec(), is_background: false };
-        self.machine.start(self.state, &job)
+        self.start_job(&Job { task, copies: copies.to_vec(), is_background: false })
+    }
+
+    /// Do `call` again as long as a note that has a function interrupts it.
+    fn uninterrupted<T>(
+        &mut self,
+        mut call: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        loop {
+            match call(self) {
+                Err(error) if error.message() == "interrupted" && !self.is_given_up() => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn start_job(&mut self, job: &Job) -> Result<u64, Error> {
+        if self.state.started.len() >= MANY_CHILDREN {
+            self.collect_ended();
+        }
+        let pid = self.uninterrupted(|shell| shell.machine.start(shell.state, job))?;
+        if !matches!(job.task, Task::Write(_)) {
+            self.state.started.push(pid);
+        }
+        Ok(pid)
+    }
+
+    /// Wait for the children that ended, as each takes a place among the processes.
+    fn collect_ended(&mut self) {
+        let machine = &mut *self.machine;
+        let count = self.state.started.iter().filter(|&&pid| machine.has_ended(pid)).count();
+        for _ in 0..count {
+            let Ok(Waited::Ended(pid, status)) = self.machine.wait() else { return };
+            self.keep_status(pid, status);
+        }
     }
 
     /// Print `rc: what: error`, and have the error be the status.  A call that a note
@@ -362,6 +429,24 @@ impl Shell<'_> {
     /// `result` if it is a value, or else [`Shell::fail`] with its error.
     fn check<T>(&mut self, what: &[u8], result: Result<T, Error>) -> Option<T> {
         result.map_err(|error| self.fail(what, &error)).ok()
+    }
+
+    /// `result` if it is a value.  Otherwise the shell can't do what it was told: it says
+    /// so, and a script is over, as is the line of an interactive shell.
+    fn require<T>(&mut self, what: &[u8], result: Result<T, Error>) -> Run<T> {
+        result.map_err(|error| self.give_up(what, &error))
+    }
+
+    /// [`Shell::fail`], and end what [`Shell::require`] says.  A note that gives commands
+    /// up comes first.
+    fn give_up(&mut self, what: &[u8], error: &Error) -> Stop {
+        self.fail(what, error);
+        if self.is_given_up()
+            && let Err(stop) = self.check_note()
+        {
+            return stop;
+        }
+        if self.state.is_interactive { Stop::Failed } else { Stop::Exit }
     }
 
     fn status(&self) -> Vec<u8> {
@@ -401,17 +486,22 @@ impl Shell<'_> {
         }
     }
 
+    /// Set a variable, or have it be one that was never assigned.
+    fn restore(&mut self, name: &[u8], value: Option<Vec<Vec<u8>>>) {
+        let is_assigned = value.is_some();
+        self.set(name, value.unwrap_or_default());
+        if !is_assigned {
+            self.state.variables.remove(name);
+        }
+    }
+
     /// Set a variable, and say so if the environment doesn't take it.
     fn set(&mut self, name: &[u8], value: Vec<Vec<u8>>) {
         if !PRIVATE.contains(&name) {
             let entry = encode(&value);
             self.export(name, name, entry);
         }
-        if value.is_empty() {
-            self.state.variables.remove(name);
-        } else {
-            self.set_private(name, value);
-        }
+        self.set_private(name, value);
     }
 
     fn set_function(&mut self, name: &[u8], body: Option<Rc<List>>) {
@@ -437,16 +527,22 @@ impl Shell<'_> {
 
     /// Copy a descriptor to one of the shell's own.
     fn own_copy(&mut self, from: u32) -> Result<u32, Error> {
+        let own = self.free_own()?;
+        self.machine.copy(from, own)?;
+        Ok(own)
+    }
+
+    /// A descriptor of the shell's own that is not in use.
+    pub(super) fn free_own(&self) -> Result<u32, Error> {
         let state = &*self.state;
         let is_used = |own: &u32| {
-            state.saved.iter().any(|saved| saved.1 == Some(*own))
+            state.inherited & (1 << own) != 0
+                || state.saved.iter().any(|saved| saved.1 == Some(*own))
                 || state.pipes.contains(own)
                 || state.names.contains(own)
         };
         let own = OWN.rev().find(|own| !is_used(own));
-        let own = own.ok_or_else(|| Error::new("too many open files"))?;
-        self.machine.copy(from, own)?;
-        Ok(own)
+        own.ok_or_else(|| Error::new("too many open files"))
     }
 
     /// Make a pipe of descriptors of the shell's own, and return the end to read and the
@@ -553,8 +649,9 @@ impl Shell<'_> {
         Ok(true)
     }
 
-    /// Keep the status of a child if it is expected.
+    /// Note that a child ended, and keep its status if it is expected.
     fn keep_status(&mut self, pid: u64, status: Vec<u8>) {
+        self.state.started.retain(|&started| started != pid);
         if let Some(child) = self.state.children.iter_mut().find(|child| child.pid == pid) {
             child.status = Some(status);
         }
@@ -588,6 +685,7 @@ impl Shell<'_> {
         loop {
             match self.machine.wait()? {
                 Waited::Ended(ended, status) if ended == pid => {
+                    self.state.started.retain(|&started| started != pid);
                     self.state.output_status = status;
                     return Ok(output);
                 }
@@ -658,9 +756,4 @@ impl World for Shell<'_> {
 /// The bit of the flag with this letter.
 fn flag_bit(flag: u8) -> Option<u64> {
     flag.is_ascii_alphabetic().then(|| 1 << (flag - b'A'))
-}
-
-/// The text of a variable, or nothing if it has no value.
-fn assignment(name: &[u8], value: &[Vec<u8>]) -> Vec<u8> {
-    if value.is_empty() { Vec::new() } else { print_assignment(name, value) }
 }

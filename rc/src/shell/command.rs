@@ -9,12 +9,15 @@ use crate::{
     print_words,
 };
 
+/// The value of a variable.
+type Value = Vec<Vec<u8>>;
+
 /// What a command changed that ends with it.
 struct Scope {
     /// How many descriptors were put aside before.
     saved: usize,
-    /// The variables it assigned, and what they were.
-    variables: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    /// The variables it assigned, and what they were if they had been assigned before.
+    variables: Vec<(Vec<u8>, Option<Value>)>,
 }
 
 impl Shell<'_> {
@@ -33,11 +36,10 @@ impl Shell<'_> {
         self.check_note()?;
         self.state.last_if = Condition::Missing;
         let job = Job { task: Task::Command(command), copies: Vec::new(), is_background: true };
-        let started = self.machine.start(self.state, &job);
-        if let Some(pid) = self.check(b"", started) {
-            self.expect(pid, true);
-            self.set_private(b"apid", Vec::from([format!("{pid}").into_bytes()]));
-        }
+        let started = self.start_job(&job);
+        let pid = self.require(b"", started)?;
+        self.expect(pid, true);
+        self.set_private(b"apid", Vec::from([format!("{pid}").into_bytes()]));
         Ok(())
     }
 
@@ -46,13 +48,14 @@ impl Shell<'_> {
     pub(super) fn command(&mut self, command: &Command, is_last: bool) -> Run {
         self.check_note()?;
         if self.state.depth == MAX_RUNNING {
-            self.fail(b"", &Error::new("commands nested too deeply"));
-            return Err(if self.state.is_interactive { Stop::Interrupted } else { Stop::Exit });
+            return Err(self.give_up(b"", &Error::new("commands nested too deeply")));
         }
         self.state.depth += 1;
         let names = self.state.names.len();
+        let outer_names = core::mem::replace(&mut self.state.outer_names, names);
         let result = self.command_of_any_kind(command, is_last);
         self.close_names(names);
+        self.state.outer_names = outer_names;
         self.state.depth -= 1;
         if !matches!(command, Command::If { .. } | Command::IfNot(_)) {
             self.state.last_if = Condition::Missing;
@@ -67,19 +70,16 @@ impl Shell<'_> {
                 self.check_failure()
             }
             Command::Match { subject, patterns: words } => {
-                self.matching(core::slice::from_ref(subject), words);
+                self.matching(core::slice::from_ref(subject), words)?;
                 self.check_failure()
             }
             Command::Block(list) => self.list_or_nothing(list),
             Command::Scoped(scoped) => {
                 let mut scope = self.open_scope();
-                let result = if self.assign(&mut scope, &scoped.assignments)
-                    && self.redirect(&scoped.redirections)
-                {
-                    self.command(&scoped.command, false)
-                } else {
-                    self.check_failure()
-                };
+                let result = self
+                    .assign(&mut scope, &scoped.assignments)
+                    .and_then(|()| self.redirect(&scoped.redirections))
+                    .and_then(|()| self.command(&scoped.command, false));
                 self.close_scope(scope);
                 result
             }
@@ -96,11 +96,10 @@ impl Shell<'_> {
             }
             Command::Subshell(command) => {
                 let started = self.start(Task::Command(command), &[]);
-                if let Some(pid) = self.check(b"", started) {
-                    self.expect(pid, false);
-                    let status = self.wait_for(pid)?;
-                    self.set_status(&status);
-                }
+                let pid = self.require(b"", started)?;
+                self.expect(pid, false);
+                let status = self.wait_for(pid)?;
+                self.set_status(&status);
                 self.check_failure()
             }
             Command::If { condition, body } => {
@@ -118,8 +117,7 @@ impl Shell<'_> {
             }
             Command::IfNot(body) => match core::mem::take(&mut self.state.last_if) {
                 Condition::Missing => {
-                    self.fail(b"", &Error::new("if not does not follow if"));
-                    self.check_failure()
+                    Err(self.give_up(b"", &Error::new("if not does not follow if")))
                 }
                 Condition::True => {
                     self.state.last_if = Condition::True;
@@ -132,10 +130,9 @@ impl Shell<'_> {
             },
             Command::For { name, words, body } => {
                 let values = match words {
-                    Some(words) => self.arguments(words),
-                    None => Some(self.variable(b"*").to_vec()),
+                    Some(words) => self.arguments(words)?,
+                    None => self.variable(b"*").to_vec(),
                 };
-                let Some(values) = values else { return self.check_failure() };
                 if values.is_empty() {
                     self.set_status(b"");
                 }
@@ -160,14 +157,18 @@ impl Shell<'_> {
                 Ok(())
             }
             Command::Switch { subject, cases } => self.switch(subject, cases),
-            Command::Function { name, body } => {
+            Command::Function { names, body } => {
                 self.set_status(b"");
-                self.set_function(name, Some(body.clone()));
+                for name in names {
+                    self.set_function(name, Some(body.clone()));
+                }
                 Ok(())
             }
-            Command::RemoveFunction { name } => {
+            Command::RemoveFunction { names } => {
                 self.set_status(b"");
-                self.set_function(name, None);
+                for name in names {
+                    self.set_function(name, None);
+                }
                 Ok(())
             }
         }
@@ -181,10 +182,14 @@ impl Shell<'_> {
         result
     }
 
-    /// Do what `-e` and `-s` ask for after a command that may have failed.
+    /// Do what `-e` and `-s` ask for after a command that may have failed.  A note that
+    /// gives commands up comes first, as it may be why this one failed.
     fn check_failure(&mut self) -> Run {
         if self.state.conditions > 0 || self.is_true() {
             return Ok(());
+        }
+        if self.is_given_up() {
+            return self.check_note();
         }
         if self.has_flag(b's') {
             let line = [&self.status()[..], b"\n"].concat();
@@ -262,19 +267,19 @@ impl Shell<'_> {
             statuses.push(self.wait_for(pid)?);
         }
         match failure {
-            Some(error) => self.fail(b"", &error),
-            None => self.set_status(&statuses.join(&b'|')),
+            Some(error) => Err(self.give_up(b"", &error)),
+            None => {
+                self.set_status(&statuses.join(&b'|'));
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn switch(&mut self, subject: &Word, cases: &[Case]) -> Run {
-        let Some(subject) = self.arguments(core::slice::from_ref(subject)) else {
-            return self.check_failure();
-        };
+        let subject = self.arguments(core::slice::from_ref(subject))?;
         for case in cases {
             let patterns = patterns(&case.patterns, self);
-            let Some(patterns) = self.check(b"", patterns) else { return self.check_failure() };
+            let patterns = self.require(b"", patterns)?;
             if matches_any(&subject, &patterns) {
                 return self.list_or_nothing(&case.body);
             }
@@ -284,10 +289,10 @@ impl Shell<'_> {
     }
 
     /// `~`, with the subject as a list of one word, or none if it is missing.
-    fn matching(&mut self, subject: &[Word], words: &[Word]) {
-        let Some(subject) = self.arguments(subject) else { return };
+    fn matching(&mut self, subject: &[Word], words: &[Word]) -> Run {
+        let subject = self.arguments(subject)?;
         let patterns = patterns(words, self);
-        let Some(patterns) = self.check(b"", patterns) else { return };
+        let patterns = self.require(b"", patterns)?;
         if self.has_flag(b'x') {
             let mut line = Vec::from([b"~".to_vec()]);
             line.extend(subject.iter().cloned());
@@ -298,25 +303,25 @@ impl Shell<'_> {
         }
         let is_match = matches_any(&subject, &patterns);
         self.set_status(if is_match { b"" } else { b"no match" });
+        Ok(())
     }
 
-    /// The arguments that words come to, unless that fails.
-    pub(super) fn arguments(&mut self, words: &[Word]) -> Option<Vec<Vec<u8>>> {
+    /// The arguments that words come to.
+    pub(super) fn arguments(&mut self, words: &[Word]) -> Run<Vec<Vec<u8>>> {
         let values = arguments(words, self).and_then(|values| {
             if values.iter().any(|value| value.contains(&0)) {
                 return Err(Error::new("null in argument"));
             }
             Ok(values)
         });
-        self.check(b"", values)
+        self.require(b"", values)
     }
 
     fn simple(&mut self, simple: &Simple, is_last: bool) -> Run {
         let mut scope = self.open_scope();
         let mut is_kept = false;
         let result = if simple.words.is_empty() {
-            is_kept = self.settle(&mut scope, simple);
-            Ok(())
+            self.settle(&mut scope, simple)
         } else {
             self.simple_with_words(&mut scope, simple, is_last, &mut is_kept)
         };
@@ -328,17 +333,18 @@ impl Shell<'_> {
         result
     }
 
-    /// Do a command of only assignments and redirections, which stay if none fails.
-    fn settle(&mut self, scope: &mut Scope, simple: &Simple) -> bool {
+    /// Do a command of only assignments, which stay if nothing fails, and redirections,
+    /// which don't.
+    fn settle(&mut self, scope: &mut Scope, simple: &Simple) -> Run {
         self.state.output_status.clear();
-        if !self.assign(scope, &simple.assignments) || !self.redirect(&simple.redirections) {
-            return false;
-        }
+        self.assign(scope, &simple.assignments)?;
+        self.redirect(&simple.redirections)?;
+        scope.variables.clear();
         if !simple.assignments.iter().any(|assignment| assignment.name == b"status") {
             let status = core::mem::take(&mut self.state.output_status);
             self.set_status(&status);
         }
-        true
+        Ok(())
     }
 
     fn simple_with_words(
@@ -348,26 +354,20 @@ impl Shell<'_> {
         is_last: bool,
         is_kept: &mut bool,
     ) -> Run {
-        if !self.assign(scope, &simple.assignments) {
-            return Ok(());
-        }
+        self.assign(scope, &simple.assignments)?;
         if let [first, second, rest @ ..] = &simple.words[..]
             && is_unquoted(first, b"builtin")
             && is_unquoted(second, b"~")
         {
-            if self.redirect(&simple.redirections) {
-                let (subject, words) = rest.split_at(rest.len().min(1));
-                self.matching(subject, words);
-            }
-            return Ok(());
+            self.redirect(&simple.redirections)?;
+            let (subject, words) = rest.split_at(rest.len().min(1));
+            return self.matching(subject, words);
         }
-        let Some(words) = self.arguments(&simple.words) else { return Ok(()) };
+        let words = self.arguments(&simple.words)?;
         if self.has_flag(b'x') {
             self.trace(&words);
         }
-        if !self.redirect(&simple.redirections) {
-            return Ok(());
-        }
+        self.redirect(&simple.redirections)?;
         match words.split_first() {
             Some((name, arguments)) => self.call_by_name(name, arguments, is_last, is_kept),
             None => {
@@ -409,11 +409,10 @@ impl Shell<'_> {
             return self.become_program(name, &path, arguments);
         }
         let started = self.start(Task::Program { name, path: &path, arguments }, &[]);
-        if let Some(pid) = self.check(name, started) {
-            self.expect(pid, false);
-            let status = self.wait_for(pid)?;
-            self.set_status(&status);
-        }
+        let pid = self.require(name, started)?;
+        self.expect(pid, false);
+        let status = self.wait_for(pid)?;
+        self.set_status(&status);
         Ok(())
     }
 
@@ -450,7 +449,7 @@ impl Shell<'_> {
         }
         for (name, value) in scope.variables.into_iter().rev() {
             if name != b"status" {
-                self.set(&name, value);
+                self.restore(&name, value);
             }
         }
     }
@@ -469,25 +468,25 @@ impl Shell<'_> {
         }
     }
 
-    /// Make assignments, in order, and say whether they all worked.
-    fn assign(&mut self, scope: &mut Scope, assignments: &[Assignment]) -> bool {
-        assignments.iter().all(|Assignment { name, value }| {
-            let Some(value) = self.arguments(core::slice::from_ref(value)) else { return false };
+    /// Make assignments, in order.
+    fn assign(&mut self, scope: &mut Scope, assignments: &[Assignment]) -> Run {
+        assignments.iter().try_for_each(|Assignment { name, value }| {
+            let value = self.arguments(core::slice::from_ref(value))?;
             if self.has_flag(b'x') {
                 let _ = self.machine.write(2, &print_assignment(name, &value));
             }
-            scope.variables.push((name.clone(), self.variable(name).to_vec()));
+            scope.variables.push((name.clone(), self.state.variables.get(name).cloned()));
             self.set(name, value);
-            true
+            Ok(())
         })
     }
 
-    /// Make redirections, in order, and say whether they all worked.
-    fn redirect(&mut self, redirections: &[Redirection]) -> bool {
-        redirections.iter().all(|redirection| {
+    /// Make redirections, in order.
+    fn redirect(&mut self, redirections: &[Redirection]) -> Run {
+        redirections.iter().try_for_each(|redirection| {
             let mut what = Vec::new();
             let result = self.redirect_one(redirection, &mut what);
-            self.check(&what, result).is_some()
+            self.require(&what, result)
         })
     }
 
@@ -503,7 +502,7 @@ impl Shell<'_> {
                     return Err(Error::new("null in argument"));
                 }
                 *what = file;
-                let opened = self.machine.open(what, *mode)?;
+                let opened = self.uninterrupted(|shell| shell.machine.open(what, *mode))?;
                 self.redirect_to(opened, *descriptor)
             }
             Redirection::Here { descriptor, document } => {
@@ -551,8 +550,9 @@ impl Shell<'_> {
         if descriptor >= OWN.start {
             return Err(Error::new("descriptor too large"));
         }
-        let copy = self.own_copy(descriptor).ok();
-        self.state.saved.push((descriptor, copy));
+        let own = self.free_own()?;
+        let is_open = self.machine.copy(descriptor, own).is_ok();
+        self.state.saved.push((descriptor, is_open.then_some(own)));
         Ok(())
     }
 }

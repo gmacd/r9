@@ -2,7 +2,7 @@
 
 use alloc::{format, vec::Vec};
 
-use super::{Machine, PRIVATE, Run, Shell, State, Stop};
+use super::{Machine, OWN, PRIVATE, Run, Shell, State, Stop};
 use crate::{Command, Error, Mode, Parsed, World, decode, parse};
 
 /// The bytes that one read of standard input asks for.
@@ -41,14 +41,6 @@ pub fn run(machine: &mut dyn Machine, name: &[u8], arguments: &[Vec<u8>]) -> Vec
         }
     }
     shell.last_status()
-}
-
-/// What was done with some input.
-struct Read {
-    /// The length of the commands, which is 0 if they need more.
-    len: usize,
-    /// They have an error of syntax, and didn't run.
-    is_wrong: bool,
 }
 
 impl Shell<'_> {
@@ -112,6 +104,11 @@ impl Shell<'_> {
         let own = options.operands.get(usize::from(is_file)..).unwrap_or_default();
         self.set_private(b"*", own.to_vec());
         self.state.is_interactive = options.is_interactive;
+        for descriptor in OWN {
+            if self.machine.copy(descriptor, descriptor).is_ok() {
+                self.state.inherited |= 1 << descriptor;
+            }
+        }
     }
 
     /// Take an entry of the environment.  With `-v` one that is no function, but is named
@@ -126,7 +123,8 @@ impl Shell<'_> {
         if let Parsed::Complete(list, len) = parse(value, true)
             && value[len..].iter().all(|byte| byte.is_ascii_whitespace())
             && let [item] = &list.items[..]
-            && let Command::Function { name, body } = &item.command
+            && let Command::Function { names, body } = &item.command
+            && let [name] = &names[..]
             && name == function
         {
             self.state.functions.insert(name.clone(), body.clone());
@@ -147,7 +145,7 @@ impl Shell<'_> {
             if self.machine.exists(&profile).unwrap_or(false) {
                 let text = self.read_file(&profile);
                 if let Some(text) = self.check(&profile, text) {
-                    self.unless_interrupted(|shell| shell.text(&text).map(|_| ()))?;
+                    self.unless_interrupted(|shell| shell.text(&text))?;
                 }
             }
         }
@@ -160,45 +158,46 @@ impl Shell<'_> {
         self.whole(&text)
     }
 
-    /// Run a whole script.  An interactive shell goes on to standard input when a note
-    /// ends it.
+    /// Run a whole script.  An interrupt that an interactive shell gets ends it as if it
+    /// were over.
     fn whole(&mut self, text: &[u8]) -> Run {
-        self.unless_interrupted(|shell| shell.text(text).map(|_| ()))
+        self.unless_interrupted(|shell| shell.text(text))
     }
 
-    /// Run commands, and have an interrupt that gives them up do no more.
+    /// Run commands, and have an interactive shell that gives them up go on.
     fn unless_interrupted(&mut self, run: impl FnOnce(&mut Self) -> Run) -> Run {
         let (conditions, depth) = (self.state.conditions, self.state.depth);
         match run(self) {
-            Err(Stop::Interrupted) => {
+            Err(stop @ (Stop::Interrupted | Stop::Failed)) => {
                 (self.state.conditions, self.state.depth) = (conditions, depth);
                 self.state.children.retain(|child| child.is_background);
-                let _ = self.machine.write(2, b"\n");
+                if stop == Stop::Interrupted {
+                    let _ = self.machine.write(2, b"\n");
+                }
                 Ok(())
             }
             result => result,
         }
     }
 
-    /// Run the commands of `text`, and say whether all of it could be read.
-    pub(super) fn text(&mut self, text: &[u8]) -> Run<bool> {
+    /// Run the commands of `text`, up to one that can't be read.
+    pub(super) fn text(&mut self, text: &[u8]) -> Run {
         let (mut at, mut line) = (0, 0);
         while at < text.len() {
-            let read = self.next_command(&text[at..], true, &mut line)?;
-            if read.is_wrong {
-                return Ok(false);
-            }
-            at += read.len;
+            let (len, result) = self.next_command(&text[at..], true, &mut line);
+            result?;
+            at += len;
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Run the first line of commands of `input`.  `line` counts the lines before it.
-    fn next_command(&mut self, input: &[u8], is_last: bool, line: &mut usize) -> Run<Read> {
+    /// Run the first line of commands of `input`, and return its length too, which is 0 if
+    /// it needs more.  `line` counts the lines before it.
+    fn next_command(&mut self, input: &[u8], is_last: bool, line: &mut usize) -> (usize, Run) {
         let before = *line;
         let (len, commands) = match parse(input, is_last) {
             Parsed::Complete(list, len) => (len, Ok(list)),
-            Parsed::NeedMore => return Ok(Read { len: 0, is_wrong: false }),
+            Parsed::NeedMore => return (0, Ok(())),
             Parsed::Error(error) => {
                 let lines = input.split_inclusive(|&byte| byte == b'\n');
                 let len = lines.take(error.line().unwrap_or(1)).map(<[u8]>::len).sum();
@@ -209,36 +208,33 @@ impl Shell<'_> {
         if self.has_flag(b'v') {
             let _ = self.machine.write(2, &input[..len]);
         }
-        let is_wrong = commands.is_err();
-        match commands {
-            Ok(list) => self.list(&list)?,
+        let result = match commands {
+            Ok(list) => self.list(&list),
             Err(error) => {
                 let number = before + error.line().unwrap_or(1);
-                self.fail(b"", &Error::on_line(number, error.message()));
+                Err(self.give_up(b"", &Error::on_line(number, error.message())))
             }
-        }
-        Ok(Read { len, is_wrong })
+        };
+        (len, result)
     }
 
     /// Run what standard input gives, as it gives it.  An interactive shell goes on after
-    /// the line that has an error of syntax, and drops what it has when it is interrupted.
+    /// the line that has an error, and drops what it has when it is interrupted.
     fn standard_input(&mut self) -> Run {
         let mut input = Vec::new();
         let mut line = 0;
         let mut is_last = false;
         loop {
-            let mut read = Read { len: input.len(), is_wrong: false };
+            let mut done = 0;
             if !input.is_empty() {
                 self.unless_interrupted(|shell| {
-                    read = shell.next_command(&input, is_last, &mut line)?;
-                    Ok(())
+                    let (len, result) = shell.next_command(&input, is_last, &mut line);
+                    done = if result == Err(Stop::Interrupted) { input.len() } else { len };
+                    result
                 })?;
             }
-            if read.is_wrong && !self.state.is_interactive {
-                return Err(Stop::Exit);
-            }
-            input.drain(..read.len);
-            if read.len > 0 && !input.is_empty() {
+            input.drain(..done);
+            if done > 0 && !input.is_empty() {
                 continue;
             }
             if is_last {
@@ -269,7 +265,11 @@ impl Shell<'_> {
             input.resize(start + PIECE, 0);
             let read = self.machine.read(0, &mut input[start..]);
             input.truncate(start + *read.as_ref().unwrap_or(&0));
-            match (read, self.check_note()) {
+            let noted = match self.check_note() {
+                Err(Stop::Failed) => Ok(()),
+                noted => noted,
+            };
+            match (read, noted) {
                 (_, Err(Stop::Interrupted)) => {
                     input.clear();
                     let _ = self.machine.write(2, b"\n");

@@ -32,6 +32,7 @@ fn check_all() {
     check_commands();
     check_descriptors();
     check_children();
+    check_limits();
     check_state();
     check_files();
     remove_all(&["/tmp/rc-words"]);
@@ -142,6 +143,19 @@ fn check_children() {
     remove_all(&["/tmp/rc-x", "/tmp/rc-y"]);
 }
 
+/// Pipes that functions and scripts get by name, and more children than there can be
+/// processes.
+fn check_limits() {
+    expect_outputs(&[
+        ("fn f {x=`{cat $1}; echo $x}; f <{echo a}", "a\n"),
+        ("rc -c 'echo b | cat; cat $1' <{echo a}", "b\na\n"),
+        ("x=(a a a a a a a a); x=($x $x $x $x $x $x $x $x)", ""),
+        ("fn rc {}", ""),
+        ("for(i in $x) {{} &; while(. /proc/$apid/status >[2]/dev/null) {}}", ""),
+        ("fn rc; wait; echo $#x", "64\n"),
+    ]);
+}
+
 /// Functions and the environment, here and in a shell that this one starts.
 fn check_state() {
     expect_outputs(&[
@@ -172,6 +186,12 @@ fn check_files() {
         "a\n",
         "rc: line 2: unexpected )\n",
         "line 2: unexpected )",
+    );
+    write_file("/tmp/rc-b", b"echo a\necho b </tmp/none\necho next\n");
+    capture(RC, &["/tmp/rc-b"], b"").expect_error(
+        "a\n",
+        "rc: /tmp/none: file does not exist\n",
+        "file does not exist",
     );
     remove_all(&["/tmp/rc-a", "/tmp/rc-b"]);
 }

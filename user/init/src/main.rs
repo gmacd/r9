@@ -116,7 +116,7 @@ const DEV_FILES: [&str; 11] =
     ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 22] = [
+const BOOT_PROGRAMS: [&str; 23] = [
     "bind",
     "cat",
     "cp",

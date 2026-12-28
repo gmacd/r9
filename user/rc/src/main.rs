@@ -24,7 +24,7 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use libr9::{Dir, File, Forked};
-use rc::{Directories, Entry, Error, Job, Machine, Mode, State, Waited};
+use rc::{Directories, Entry, Error, Job, Machine, Mode, State, Task, Waited};
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -150,23 +150,39 @@ impl Machine for System {
         })
     }
 
+    /// A note that comes while this is done goes to the child too, which forgets only
+    /// those that came before.
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
         let group = if job.is_background { libr9::RFNOTEG } else { 0 };
-        let flags = libr9::RFPROC | libr9::RFFDG | libr9::RFENVG | group;
+        let is_write = matches!(job.task, Task::Write(_));
+        let parent = if is_write { libr9::RFNOWAIT } else { 0 };
+        let flags = libr9::RFPROC | libr9::RFFDG | libr9::RFENVG | group | parent;
+        let came = CAME.load(Ordering::Relaxed);
         match libr9::fork(flags).map_err(error)? {
             Forked::Parent(pid) => Ok(pid),
             Forked::Child => {
-                CAME.store(0, Ordering::Relaxed);
+                CAME.fetch_and(!came, Ordering::Relaxed);
                 exits(&rc::run_job(self, state, job))
             }
         }
     }
 
+    /// A note that the shell has not looked at ends the process, as it would the program.
     fn exec(&mut self, path: &[u8], arguments: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
         let arguments: Result<Vec<_>, _> =
             arguments.iter().map(|argument| text(argument)).collect();
-        libr9::exec(text(path)?, &arguments?);
+        let (path, arguments) = (text(path)?, arguments?);
+        libr9::notify(None);
+        if let Some(note) = self.take_note() {
+            exits(&note);
+        }
+        libr9::exec(path, &arguments);
         Err(error(libr9::last_error()))
+    }
+
+    /// `/proc` leaves out a process that ended, also before its parent has waited for it.
+    fn has_ended(&mut self, pid: u64) -> bool {
+        matches!(libr9::process(pid), Ok(None))
     }
 
     fn wait(&mut self) -> Result<Waited, Error> {

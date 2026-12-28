@@ -2,8 +2,8 @@
 
 use alloc::{format, vec::Vec};
 
-use super::{Run, Shell, Stop, assignment, command::path_in, flag_bit};
-use crate::{Error, World, join, matches_any, print_function, value::number};
+use super::{Run, Shell, Stop, command::path_in, flag_bit};
+use crate::{Error, World, join, matches_any, print_assignment, print_function, value::number};
 
 /// The built-ins, but for `~`, which mostly is a command of its own kind.
 const BUILTINS: [&[u8]; 12] = [
@@ -40,10 +40,8 @@ impl Shell<'_> {
             }
             b"eval" => {
                 self.set_status(b"");
-                if let Some(text) = self.check(name, join(arguments)) {
-                    self.text(&text)?;
-                }
-                return Ok(());
+                let text = self.require(name, join(arguments))?;
+                return self.text(&text);
             }
             b"exec" => {
                 let Some((name, rest)) = arguments.split_first() else {
@@ -105,7 +103,7 @@ impl Shell<'_> {
         self.set_private(b"*", rest.to_vec());
         let result = self.text(&text);
         self.set_private(b"*", old);
-        result.map(|_| ())
+        result
     }
 
     /// The path of a file for `.`, which need not be executable.
@@ -157,7 +155,11 @@ impl Shell<'_> {
             .any(|start| directory.starts_with(start) || matches!(&directory[..], b"." | b".."));
         let places = if is_rooted { Vec::new() } else { self.variable(b"cdpath").to_vec() };
         for place in places {
-            if self.machine.change_directory(&path_in(&place, directory)).is_ok() {
+            let path = path_in(&place, directory);
+            if self.machine.change_directory(&path).is_ok() {
+                if !matches!(&place[..], b"" | b".") {
+                    self.machine.write(1, &[&path[..], b"\n"].concat())?;
+                }
                 return Ok(true);
             }
         }
@@ -202,7 +204,8 @@ impl Shell<'_> {
         self.set_status(b"");
         let mut is_known = true;
         for name in names {
-            let mut text = assignment(name, self.variable(name));
+            let value = self.state.variables.get(name);
+            let mut text = value.map_or(Vec::new(), |value| print_assignment(name, value));
             if let Some(body) = self.state.functions.get(name) {
                 text.extend(print_function(name, body));
             } else if BUILTINS.contains(&&name[..]) {

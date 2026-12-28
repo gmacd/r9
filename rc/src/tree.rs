@@ -64,14 +64,14 @@ pub enum Command {
         subject: Word,
         cases: Vec<Case>,
     },
-    /// `fn name{body}`
+    /// `fn name ... {body}`
     Function {
-        name: Vec<u8>,
+        names: Vec<Vec<u8>>,
         body: Rc<List>,
     },
-    /// `fn name`
+    /// `fn name ...`
     RemoveFunction {
-        name: Vec<u8>,
+        names: Vec<Vec<u8>>,
     },
 }
 

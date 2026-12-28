@@ -4,9 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{
-    Dir, Error, File, Forked, OREAD, Process, RFFDG, RFNOTEG, RFPROC, last_error, syscall,
-};
+use crate::{Dir, Error, File, Forked, OREAD, Process, RFNOTEG, last_error, syscall};
 
 /// The error for a process that is not there any more.
 const ERR_GONE: &str = "process does not exist";
@@ -30,24 +28,12 @@ pub fn new_note_group() -> Result<(), Error> {
     syscall::rfork(RFNOTEG).map(|_| ()).ok_or_else(last_error)
 }
 
-/// The pid of this process.  The kernel tells a process only its children's pids, so
-/// this makes one and asks `/proc` who its parent is.  Another child that ends meanwhile
-/// is collected and lost.
+/// The pid of this process.
 pub fn own_pid() -> Result<u64, Error> {
-    let (reader, writer) = File::pipe()?;
-    match fork(RFPROC | RFFDG)? {
-        Forked::Child => {
-            drop(writer);
-            let _ = reader.read(&mut [0]);
-            syscall::exits("")
-        }
-        Forked::Parent(pid) => {
-            let child = process(pid);
-            drop(writer);
-            while wait()?.pid != pid {}
-            Ok(child?.ok_or(ERR_GONE)?.parent)
-        }
-    }
+    let mut text = [0; 20];
+    let len = File::open("#c/pid", OREAD)?.read(&mut text)?;
+    let pid = core::str::from_utf8(&text[..len]).ok().and_then(|pid| pid.trim().parse().ok());
+    pid.ok_or_else(|| "bad pid".into())
 }
 
 /// A child that has ended, and its status, which is empty for success.

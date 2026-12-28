@@ -22,7 +22,7 @@
 //! | `switch(a){case b; c}` | [`Command::Switch`] |
 //! | `~ a b c` | [`Command::Match`] |
 //! | `{a; b}` | [`Command::Block`] |
-//! | `fn a{b}`, `fn a` | [`Command::Function`], [`Command::RemoveFunction`] |
+//! | `fn a b{c}`, `fn a b` | [`Command::Function`], [`Command::RemoveFunction`] |
 //!
 //! - `|` binds tightest, then `!` and `@`, then `&&` and `||`, which are equal and group
 //!   from the left.  The manual gives `if`, `for` and `while` no place among them.  Here

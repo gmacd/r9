@@ -109,13 +109,16 @@ is `cc -^$flags $stem^.c`.
   top-level `case` or the brace run.
 - `{list}` groups.
 - `fn name{list}` defines a function: called by name, `$*` is saved
-  and set to the rest of the arguments. `fn name` removes it.
+  and set to the rest of the arguments. `fn name` removes it. Both
+  take several names.
 - `fn note{list}`: functions named `sighup` (hangup), `sigint`
   (interrupt), `sigalrm` (alarm), `sigfpe` are called when rc gets the
   note; `fn note` alone restores the default. `sigexit` is called
   when rc is about to end.
 - `name=argument command`: assignments and redirections may precede
-  any command and last until it ends; with no command they stay.
+  any command and last until it ends. With no command assignments
+  stay; redirections are made and undone, so `>file` makes or empties
+  the file and no more.
 - Precedence: `|` binds tightest; `!` and `@` are between; `&&` and
   `||` are lowest. Silent on `&&` against `||`.
 
@@ -126,6 +129,8 @@ is `cc -^$flags $stem^.c`.
 - `builtin command ...`: the built-in, ignoring a function of the
   name.
 - `cd [dir]`: default `$home`; `dir` is looked for through `$cdpath`.
+  The directory is printed when an entry other than the empty one or
+  `.` led to it.
 - `eval [arg ...]`: the arguments joined by spaces are run as input.
 - `exec [command ...]`: rc is replaced by the command.
 - `flag f [+-]`: set, clear or test the flag `f`.

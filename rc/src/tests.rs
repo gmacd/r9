@@ -118,10 +118,16 @@ fn show_command(command: &Command) -> String {
             }
             text + ")"
         }
-        Command::Function { name: function, body } => {
-            format!("fn({}: {})", name(function), show(body))
+        Command::Function { names, body } => {
+            format!(
+                "fn({}: {})",
+                names.iter().map(|n| name(n)).collect::<Vec<_>>().join("+"),
+                show(body)
+            )
         }
-        Command::RemoveFunction { name: function } => format!("fn({})", name(function)),
+        Command::RemoveFunction { names } => {
+            format!("fn({})", names.iter().map(|n| name(n)).collect::<Vec<_>>().join("+"))
+        }
     }
 }
 
@@ -338,6 +344,9 @@ fn commands_are_read() {
         ("fn a{b;c}", "fn(a: b; c)"),
         ("fn a {\n\tb $*\n}", "fn(a: b $*)"),
         ("fn a", "fn(a)"),
+        ("fn a b 'c d'", "fn(a+b+c d)"),
+        ("fn a b{c}", "fn(a+b: c)"),
+        ("fn a b {c}", "fn(a+b: c)"),
         ("fn 'a b'; fn 'fn' {}", "fn(a b); fn(fn: )"),
         ("echo `{a | b; c}", "echo `{(a |1>0 b); c}"),
         ("echo (\na b)", "echo (a b)"),
@@ -392,7 +401,7 @@ fn errors_say_what_and_where() {
         ("{a} b\n", "line 1: unexpected word"),
         ("{a}{b}\n", "line 1: unexpected {"),
         ("fn a{b} c\n", "line 1: unexpected word"),
-        ("fn a b\n", "line 1: unexpected word"),
+        ("fn a $b\n", "line 1: bad name"),
         ("fn\n", "line 1: missing name"),
         ("fn $x{a}\n", "line 1: bad name"),
         ("fn ''{a}\n", "line 1: bad name"),
@@ -1365,8 +1374,8 @@ fn values_are_printed_as_assignments() {
 fn a_function_goes_to_the_environment() {
     let text = b"fn f {\n\tcat <<E\n$x }\nE\n\tif(~ $1 a*) echo 'b c'\n}\n";
     let Parsed::Complete(list, _) = parse(text, false) else { panic!() };
-    let Command::Function { name, body } = &list.items[0].command else { panic!() };
-    let entry = print_function(name, body);
+    let Command::Function { names, body } = &list.items[0].command else { panic!() };
+    let entry = print_function(&names[0], body);
     assert_eq!(parse(&entry, true), Parsed::Complete(list.clone(), entry.len()));
 }
 
@@ -1511,6 +1520,12 @@ impl Random {
         }
     }
 
+    fn names(&mut self) -> Vec<Vec<u8>> {
+        let mut names = self.some(2, |random| random.name());
+        names.push(self.name());
+        names
+    }
+
     /// A command that is neither simple nor joined of others.
     fn compound(&mut self, depth: usize, follow: Follow) -> Command {
         let less = depth - 1;
@@ -1532,8 +1547,8 @@ impl Random {
                 });
                 Command::Switch { subject: self.word(less), cases }
             }
-            3 => Command::Function { name: self.name(), body: Rc::new(self.list(less)) },
-            4 => Command::RemoveFunction { name: self.name() },
+            3 => Command::Function { names: self.names(), body: Rc::new(self.list(less)) },
+            4 => Command::RemoveFunction { names: self.names() },
             5 => Command::Not(Box::new(self.command(less, 1, follow))),
             6 => Command::Subshell(Box::new(self.command(less, 1, follow))),
             kind => {

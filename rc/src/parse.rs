@@ -281,12 +281,16 @@ impl<'a> Parser<'a> {
             b"for" => self.for_loop(),
             b"switch" => self.switch(),
             b"fn" => {
-                let name = self.name()?;
+                let mut names = Vec::from([self.name()?]);
                 self.scanner.skip_blanks()?;
-                if !self.scanner.skip(b'{')? {
-                    return Ok(Command::RemoveFunction { name });
+                while self.is_at_argument()? {
+                    names.push(self.name()?);
+                    self.scanner.skip_blanks()?;
                 }
-                Ok(Command::Function { name, body: Rc::new(self.list(Close::Brace)?) })
+                if !self.scanner.skip(b'{')? {
+                    return Ok(Command::RemoveFunction { names });
+                }
+                Ok(Command::Function { names, body: Rc::new(self.list(Close::Brace)?) })
             }
             _ => {
                 let keyword = String::from_utf8_lossy(keyword);

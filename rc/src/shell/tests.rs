@@ -7,6 +7,8 @@ use alloc::{
 };
 use core::cell::RefCell;
 
+mod manual;
+
 type Bytes = Rc<RefCell<VecDeque<u8>>>;
 
 /// An open file.
@@ -145,10 +147,13 @@ impl Fake {
             Task2::Program(name, path, arguments) => Task::Program { name, path, arguments },
             Task2::Write(bytes) => Task::Write(bytes),
         };
+        let is_write = matches!(task, Task::Write(_));
         let status = run_job(self, &mut state, &Job { task, copies, is_background });
         self.run_waiting();
         self.process = parent;
-        self.process.ended.push_back((pid, status));
+        if !is_write {
+            self.process.ended.push_back((pid, status));
+        }
     }
 
     fn run_waiting(&mut self) {
@@ -379,6 +384,9 @@ impl Machine for Fake {
     }
 
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
+        if self.process.ended.len() == 60 {
+            return Err(Error::new("no processes"));
+        }
         self.children_left =
             self.children_left.checked_sub(1).ok_or_else(|| Error::new("no processes"))?;
         self.last_pid += 1;
@@ -420,6 +428,10 @@ impl Machine for Fake {
         let name = path.rsplit('/').next().unwrap_or_default();
         let result = self.program(name, arguments);
         Ok(result.err().map_or(Vec::new(), |error| error.message().into()))
+    }
+
+    fn has_ended(&mut self, pid: u64) -> bool {
+        self.process.ended.iter().any(|ended| ended.0 == pid)
     }
 
     fn wait(&mut self) -> Result<Waited, Error> {
@@ -540,9 +552,9 @@ fn simple_commands_run() {
         ("echo a^(b c)", "ab ac\n", "", ""),
         (
             "echo (a b)^(c d e); echo $status",
-            "mismatched list lengths in concatenation\n",
-            "rc: mismatched list lengths in concatenation\n",
             "",
+            "rc: mismatched list lengths in concatenation\n",
+            "mismatched list lengths in concatenation",
         ),
         ("echo $$none", "", "rc: variable name not singleton\n", "variable name not singleton"),
         ("echo a\0b", "", "rc: null in argument\n", "null in argument"),
@@ -580,15 +592,15 @@ fn variables_have_scopes() {
         ("x=`{echo a} y=`{exit b}; echo $x $status", "a b\n", "", ""),
         (
             "x=(a b)^(c d e); echo $status $#x",
-            "mismatched list lengths in concatenation 0\n",
-            "rc: mismatched list lengths in concatenation\n",
             "",
+            "rc: mismatched list lengths in concatenation\n",
+            "mismatched list lengths in concatenation",
         ),
         (
             "x=1; x=2 y=(a b)^(c d e) echo no; echo $x",
-            "1\n",
-            "rc: mismatched list lengths in concatenation\n",
             "",
+            "rc: mismatched list lengths in concatenation\n",
+            "mismatched list lengths in concatenation",
         ),
         ("x=1; x=2 for(i in a) echo $x; echo $x", "2\n1\n", "", ""),
         ("x=1; x=2 if(~ $x 2) echo yes; echo $x", "yes\n1\n", "", ""),
@@ -646,9 +658,9 @@ fn control_flows() {
         ("switch(()){case *; echo a}", "", "", ""),
         (
             "switch(a){case (a b)^(); echo a}; echo $status",
-            "mismatched list lengths in concatenation\n",
-            "rc: mismatched list lengths in concatenation\n",
             "",
+            "rc: mismatched list lengths in concatenation\n",
+            "mismatched list lengths in concatenation",
         ),
         ("true && echo a", "a\n", "", ""),
         ("false && echo a", "", "", "false"),
@@ -724,7 +736,7 @@ fn redirections_are_made_and_undone() {
         ("echo a >x; echo b >>x; cat <x", "a\nb\n", "", ""),
         ("echo a >>x; echo b >x; cat x", "b\n", "", ""),
         ("cat <two", "one\ntwo\n", "", ""),
-        ("cat <none; echo $status", "file does not exist\n", "rc: none: file does not exist\n", ""),
+        ("cat <none; echo $status", "", "rc: none: file does not exist\n", "file does not exist"),
         ("echo a >none/x", "", "rc: none/x: file does not exist\n", "file does not exist"),
         ("warn a >[2]x; echo b; cat x", "b\na\n", "", ""),
         ("warn a >x >[2=1]; cat x", "a\n", "", ""),
@@ -748,13 +760,18 @@ fn redirections_are_made_and_undone() {
         ("if(true) {echo a} >x; echo b; cat x", "b\na\n", "", ""),
         (">x for(i in 1 2) echo $i; cat x", "1\n2\n", "", ""),
         (">x ~ a b; echo $status", "no match\n", "", ""),
-        (">x; echo a; cat x >[1=2]", "", "a\n", ""),
+        (">x; echo a; cat x >[1=2]", "a\n", "", ""),
         ("exec >x; echo a; cat x >[1=2]", "", "a\n", ""),
         ("x=1 exec >y; echo $x; cat y >[1=2]", "", "1\n", ""),
-        ("{>x; echo a}; {echo b >[1=2]} >y; echo c; cat x >[1=2]", "", "b\na\nc\n", ""),
+        ("{>x; echo a}; {echo b >[1=2]} >y; echo c; cat x >[1=2]", "a\nc\n", "b\n", ""),
         ("{exec >x; echo a} >y; echo b; cat x y", "b\na\n", "", ""),
-        (">x <none; echo a", "a\n", "rc: none: file does not exist\n", ""),
-        (">[5]x; fds; echo a >[1=5]; cat x", "0 1 2 5\na\n", "", ""),
+        (">x <none; echo a", "", "rc: none: file does not exist\n", "file does not exist"),
+        (
+            ">[5]x; fds; echo a >[1=5]; cat x",
+            "0 1 2\n",
+            "rc: 5: bad file descriptor\n",
+            "bad file descriptor",
+        ),
         (
             "echo a >(x y)",
             "",
@@ -767,7 +784,12 @@ fn redirections_are_made_and_undone() {
             "rc: redirection needs one file name\n",
             "redirection needs one file name",
         ),
-        ("echo a >*.c; echo b >t*; cat two", "b\n", "rc: redirection needs one file name\n", ""),
+        (
+            "echo a >*.c; echo b >t*; cat two",
+            "",
+            "rc: redirection needs one file name\n",
+            "redirection needs one file name",
+        ),
         ("x=y echo $x >$x; cat y", "y\n", "", ""),
         ("echo a >/bin", "", "rc: /bin: file is a directory\n", "file is a directory"),
         ("echo a >/dev/null", "", "", ""),
@@ -884,12 +906,7 @@ fn builtins_run() {
         ),
         (". none; echo $status", "file does not exist\n", "rc: .: none: file does not exist\n", ""),
         (".", "", "rc: .: missing file name\n", "missing file name"),
-        (
-            ". wrong; echo $status",
-            "before\nline 2: unexpected )\n",
-            "rc: line 2: unexpected )\n",
-            "",
-        ),
+        (". wrong; echo $status", "before\n", "rc: line 2: unexpected )\n", "line 2: unexpected )"),
         (". <{echo exit z}; echo no", "", "", "z"),
         ("builtin echo a", "a\n", "", ""),
         ("builtin builtin ~ a a; builtin ~ a b*", "", "", "no match"),
@@ -908,17 +925,17 @@ fn builtins_run() {
         ("home=/lib; cd; pwd", "/lib\n", "", ""),
         ("home=/none; cd", "", "rc: cd: file does not exist\n", "file does not exist"),
         ("cd a b", "", "rc: cd: too many arguments\n", "too many arguments"),
-        ("cdpath=(/none /tmp); cd /; cd d; pwd", "/tmp/d\n", "", ""),
-        ("cdpath=/; cd bin; pwd; cd ../tmp; pwd", "/bin\n/tmp\n", "", ""),
+        ("cdpath=(/none /tmp); cd /; cd d; pwd", "/tmp/d\n/tmp/d\n", "", ""),
+        ("cdpath=/; cd bin; pwd; cd ../tmp; pwd", "/bin\n/bin\n/tmp\n", "", ""),
         ("cdpath=/; cd d; pwd", "/tmp/d\n", "", ""),
         ("eval echo a ';' echo b", "a\nb\n", "", ""),
         ("x='$1'; eval echo $x", "one\n", "", ""),
         ("eval 'y=2'; echo $y; eval; args $status", "2\n<>\n", "", ""),
         (
             "eval 'echo ('; echo $status",
-            "line 1: unexpected end of input\n",
-            "rc: line 1: unexpected end of input\n",
             "",
+            "rc: line 1: unexpected end of input\n",
+            "line 1: unexpected end of input",
         ),
         ("eval exit a; echo no", "", "", "a"),
         ("exec echo a; echo b", "a\n", "", ""),
@@ -1160,7 +1177,7 @@ fn arguments_choose_the_input() {
         (
             &["-i"],
             &["fn f {f}; f\n", "echo a\n"],
-            ("a\n", "% rc: commands nested too deeply\n\n% % ", ""),
+            ("a\n", "% rc: commands nested too deeply\n% % ", ""),
         ),
         (&["-i"], &["if(false) echo a\n", "if not echo b\n"], ("b\n", "% % % ", "")),
         (&["-ie"], &["false\n", "echo a\n"], ("", "% ", "false")),
@@ -1281,7 +1298,7 @@ fn a_here_document_in_a_function_is_exported() {
     let mut shell = Shell { machine: &mut fake, state: &mut state };
     shell.set_function(b"f", Some(Rc::new(body.clone())));
     let entry = &fake.process.environment[&b"fn#f"[..]];
-    let function = Command::Function { name: b"f".to_vec(), body: Rc::new(body) };
+    let function = Command::Function { names: vec![b"f".to_vec()], body: Rc::new(body) };
     let list = List { items: vec![crate::Item { command: function, is_background: false }] };
     assert_eq!(*entry, print(&list));
 }
