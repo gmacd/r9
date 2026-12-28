@@ -226,7 +226,7 @@ fn a_note_during_a_copy_misses_no_child() {
     };
     for interrupt in [kill as fn(usize, usize), note] {
         let mut in_copy = 0;
-        for after in (0..).step_by(7) {
+        for after in (0..).step_by(if cfg!(miri) { 1 } else { 7 }) {
             let mut page = UserPage::new(256);
             let _fdg = current_process_with(0, &mut page);
             let me = up().expect("it runs");
