@@ -46,6 +46,8 @@ struct Inner {
     kind: Kind,
     is_protected: bool,
     base_mhz: u32,
+    /// The rate of the clock, which is what the controller says unless that is 0.
+    real_hertz: u32,
     /// How many times ACMD41 says that the card is busy, and CMD13 that it programs.
     busy: usize,
     programming: usize,
@@ -83,6 +85,7 @@ impl Device {
             kind: Kind::High,
             is_protected: false,
             base_mhz: 52,
+            real_hertz: 52_000_000,
             busy: 2,
             programming: 0,
             fault: None,
@@ -138,7 +141,7 @@ impl Inner {
     fn hertz(&self) -> u32 {
         let clock = self.regs[0x2c / 4];
         let half = clock >> 8 & 0xff | (clock >> 6 & 3) << 8;
-        self.base_mhz * 1_000_000 / (2 * half).max(1)
+        self.real_hertz / (2 * half).max(1)
     }
 
     fn command(&mut self, value: u32) {
@@ -390,7 +393,7 @@ impl Registers for Arc<Device> {
 type Driver = Arc<Card<Arc<Device>>>;
 
 fn start(device: &Arc<Device>) -> crate::Result<Option<Driver>> {
-    Ok(Card::start(Arc::clone(device))?.map(Arc::new))
+    Ok(Card::start(Arc::clone(device), None)?.map(Arc::new))
 }
 
 /// A device with a card, and its driver once it has interrupts.
@@ -497,6 +500,33 @@ fn a_card_that_cannot_be_used_is_given_up() {
     let error = |change: fn(&mut Inner)| start(&Device::new(change)).err();
     assert_eq!(error(|inner| inner.busy = usize::MAX), Some("the card does not get ready"));
     assert_eq!(error(|inner| inner.base_mhz = 0), Some("the controller does not say its clock"));
+}
+
+/// The clock from elsewhere counts only when the controller says none.
+#[test]
+fn a_clock_can_come_from_elsewhere() {
+    let _guard = setup();
+    for (base_mhz, clock, want) in [(0, 200_000_000, 25_000_000), (52, 200_000_000, 13_000_000)] {
+        let device = Device::new(|inner| inner.base_mhz = base_mhz);
+        device.inner().real_hertz = if base_mhz == 0 { clock } else { base_mhz * 1_000_000 };
+        assert!(Card::start(Arc::clone(&device), Some(clock)).unwrap().is_some());
+        assert_eq!(device.inner().hertz(), want);
+    }
+    let device = Device::new(|inner| inner.base_mhz = 0);
+    assert!(Card::start(device, Some(0)).is_err());
+}
+
+#[test]
+fn a_card_can_be_made_read_only() {
+    let _guard = setup();
+    let device = Device::new(|_| {});
+    let card = Card::start(Arc::clone(&device), None).unwrap().unwrap();
+    assert!(!card.geometry().is_read_only);
+    let card = card.read_only();
+    assert!(card.geometry().is_read_only);
+    device.inner().commands.clear();
+    assert_eq!(card.write(0, &[0; 512]), Err(crate::dev::ERR_PERM));
+    assert!(device.inner().commands.is_empty());
 }
 
 #[test]
