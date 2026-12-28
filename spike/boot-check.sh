@@ -20,7 +20,11 @@ machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
 expect="$root/spike/boot-expect/$machine.txt"
 log=$(mktemp)
-limit=${BOOT_TIMEOUT:-90}
+# raspi4b takes twice as long as virt, and longer on a busy host.
+case "$machine" in
+raspi4b*) limit=${BOOT_TIMEOUT:-240} ;;
+*) limit=${BOOT_TIMEOUT:-90} ;;
+esac
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
