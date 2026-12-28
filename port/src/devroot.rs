@@ -1,7 +1,8 @@
-//! The root of the tree: the fixed read-only `/`.  The root holds ten
+//! The root of the tree: the fixed read-only `/`.  The root holds eleven
 //! directories — `/dev`, `/boot`, `/bin`, `/tmp`, `/env`, `/proc`, `/fd`,
-//! `/srv`, `/mnt` and `/rc` — all empty but `/boot`, which serves the boot archive
-//! [`set_boot`] sets; the name space binds the other devices onto them.
+//! `/srv`, `/mnt`, `/rc` and `/n` — all empty but `/boot`, which serves the boot archive
+//! [`set_boot`] sets, and `/n`, which has the empty directory `disk` for `init` to mount
+//! a disk on; the name space binds the other devices onto them.
 //! The archive's files are read-only, and its directories are the ones the
 //! entry paths imply.
 //!
@@ -20,10 +21,10 @@ use crate::syscall::{OEXEC, OREAD};
 /// The root device.
 pub struct Devroot;
 
-/// The ten directories of the root, by the qid the root gives them and
+/// The eleven directories of the root, by the qid the root gives them and
 /// their names: the one list the walk, the stat and the directory read
 /// share.
-const ROOT_CHILDREN: [(Qid, &str); 10] = [
+const ROOT_CHILDREN: [(Qid, &str); 11] = [
     (dir(1), "dev"),
     (dir(2), "boot"),
     (dir(3), "bin"),
@@ -34,7 +35,14 @@ const ROOT_CHILDREN: [(Qid, &str); 10] = [
     (dir(8), "srv"),
     (dir(9), "mnt"),
     (dir(10), "rc"),
+    (dir(11), "n"),
 ];
+
+/// The qid path number of `/n` in [`ROOT_CHILDREN`].
+const MOUNTS_PATH: u64 = 11;
+
+/// What `/n` holds.
+const MOUNTS: [(Qid, &str); 1] = [(dir(12), "disk")];
 
 /// The qid path number of `/boot` in [`ROOT_CHILDREN`].
 const BOOT_PATH: u64 = 2;
@@ -65,7 +73,9 @@ pub fn set_boot(image: &'static [u8]) {
 enum Place {
     /// `/` itself.
     Root,
-    /// One of the root's empty directories, by name.
+    /// `/n`.
+    Mounts,
+    /// One of the empty directories, by name.
     Empty(&'static str),
     /// The boot archive's directory at this path in the archive.
     BootDir(&'static [u8]),
@@ -90,18 +100,23 @@ fn place(qid: Qid) -> crate::Result<Place> {
         Some(Place::Root)
     } else if qid.path == BOOT_PATH {
         Some(Place::BootDir(b""))
+    } else if qid.path == MOUNTS_PATH {
+        Some(Place::Mounts)
     } else {
-        ROOT_CHILDREN.iter().find(|(child, _)| *child == qid).map(|(_, name)| Place::Empty(name))
+        let mut empty = ROOT_CHILDREN.iter().chain(&MOUNTS);
+        empty.find(|(child, _)| *child == qid).map(|(_, name)| Place::Empty(name))
     };
     found.ok_or(ERR_NOENT)
 }
 
 impl Dev for Devroot {
     fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
+        let find = |children: &[(Qid, &str)]| {
+            children.iter().find(|(_, name)| name.as_bytes() == elem).map(|(qid, _)| *qid)
+        };
         let child = match place(dir.qid())? {
-            Place::Root => {
-                ROOT_CHILDREN.iter().find(|(_, name)| name.as_bytes() == elem).map(|(qid, _)| *qid)
-            }
+            Place::Root => find(&ROOT_CHILDREN),
+            Place::Mounts => find(&MOUNTS),
             Place::Empty(_) => None,
             Place::BootDir(path) => boot_children(path)
                 .find(|(_, name, _)| name.as_bytes() == elem)
@@ -114,6 +129,7 @@ impl Dev for Devroot {
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
         let (name, length) = match place(chan.qid())? {
             Place::Root => ("/", 0),
+            Place::Mounts => ("n", 0),
             Place::Empty(name) => (name, 0),
             Place::BootDir(b"") => ("boot", 0),
             Place::BootDir(path) => (text(last_component(path))?, 0),
@@ -143,6 +159,7 @@ impl Dev for Devroot {
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         match place(chan.qid())? {
             Place::Root => dev::read_records(dev::ROOT, offset, buf, &ROOT_CHILDREN),
+            Place::Mounts => dev::read_records(dev::ROOT, offset, buf, &MOUNTS),
             Place::Empty(_) => Ok(0),
             Place::BootDir(path) => {
                 dev::read_records_with_len(dev::ROOT, offset, buf, boot_children(path))
@@ -230,12 +247,12 @@ mod tests {
     use std::sync::OnceLock;
     use std::vec::Vec;
 
-    /// The root holds the ten directories and nothing else, and a walk
+    /// The root holds the eleven directories and nothing else, and a walk
     /// into any of them gives its directory qid: the console serves the
     /// `dev` directory's files through the name space, and the root
     /// serves the rest, all of them empty.
     #[test]
-    fn the_root_holds_ten_directories() {
+    fn the_root_holds_eleven_directories() {
         let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
         for (name, path) in [
             ("dev", 1u64),
@@ -248,6 +265,7 @@ mod tests {
             ("srv", 8),
             ("mnt", 9),
             ("rc", 10),
+            ("n", 11),
         ] {
             let Node { qid, .. } = Devroot.walk(&root, name.as_bytes()).expect("the root holds it");
             assert_eq!(qid, dir(path));
@@ -318,7 +336,10 @@ mod tests {
     #[test]
     fn the_empty_directories_hold_nothing() {
         let ns = Nspace::new();
-        for (_, name) in ROOT_CHILDREN.iter().filter(|(qid, _)| qid.path != BOOT_PATH) {
+        assert_eq!(names(&ns, b"/n"), ["disk"]);
+        let is_empty = |qid: Qid| ![BOOT_PATH, MOUNTS_PATH].contains(&qid.path);
+        let empty = ROOT_CHILDREN.iter().filter(|(qid, _)| is_empty(*qid));
+        for name in empty.map(|(_, name)| *name).chain(["n/disk"]) {
             let path = [b"/", name.as_bytes()].concat();
             assert!(names(&ns, &path).is_empty());
             for child in [&b"/dev"[..], b"/bin", b"/nope"] {

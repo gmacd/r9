@@ -68,13 +68,14 @@ fn mount(args: &[&str], name: &str) {
     remove_all(&[&post]);
 }
 
-/// Unmount the disk and wait until its server has ended.
+/// Unmount the disk and wait until its server has ended.  An older one is the machine's own.
 #[track_caller]
 fn unmount() {
     capture("/boot/bin/unmount", &["/mnt"], b"").expect_ok("");
+    let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
     let is_served = || {
         let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-        processes.iter().any(|process| process.name == "diskfs")
+        processes.iter().any(|process| process.name == "diskfs" && process.pid > own)
     };
     while is_served() {
         libr9::sleep(1);
