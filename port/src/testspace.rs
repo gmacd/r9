@@ -7,10 +7,12 @@
 //! that is to be copied first, and a write to one fails.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::vec::Vec;
 
 use crate::arch::{Forked, Owned};
+use crate::mcslock::IrqLock;
 use crate::mem::{PAGE_SIZE_4K, PhysAddr};
 use crate::pagecount::PageCounts;
 use crate::segment::{Perms, USTKTOP, UZERO};
@@ -35,6 +37,14 @@ impl Page {
     }
 }
 
+/// A page of shared memory: its bytes, none while they are all zero, and whether they can
+/// be executed.
+#[derive(Default)]
+struct SharedPage {
+    bytes: Vec<u8>,
+    is_text: bool,
+}
+
 /// The pages of one space by address.
 pub(crate) type Space = BTreeMap<usize, Page>;
 
@@ -42,12 +52,18 @@ std::thread_local! {
     static SPACES: RefCell<BTreeMap<usize, Space>> = const { RefCell::new(BTreeMap::new()) };
     static FREE_SPACES: Cell<usize> = const { Cell::new(usize::MAX) };
     static FREE_PAGES: Cell<usize> = const { Cell::new(usize::MAX) };
-    static SHARED: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    static SHARED: RefCell<BTreeMap<u64, SharedPage>> = const { RefCell::new(BTreeMap::new()) };
     /// The tables each space has for shared memory: a page for each stretch.
     static TABLES: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
-    static NEXT_SHARED: Cell<u64> = const { Cell::new(0) };
+    static NEXT_SHARED: Cell<u64> = Cell::new(THREADS.fetch_add(1, Ordering::Relaxed) << 32);
     static OWNED: RefCell<OwnedPages> = const { RefCell::new(OwnedPages::new()) };
 }
+
+/// The threads that have had shared memory: its pages have numbers that no two threads have.
+static THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// Stands for the lock of the machine's page allocator, which nobody can take who holds a leaf.
+static ALLOCATOR: IrqLock<()> = IrqLock::new("test pages", ());
 
 /// The pages that spaces own, by number.
 struct OwnedPages {
@@ -141,24 +157,66 @@ pub(crate) fn free(aspace: usize) {
 
 /// The pages of `aspace`.
 pub(crate) fn pages(aspace: usize) -> Space {
-    unlimited(|| with_space(aspace, |space| space.clone()).unwrap_or_default())
+    unlimited(|| {
+        let mut space = with_space(aspace, |space| space.clone()).unwrap_or_default();
+        SHARED.with_borrow(|shared| {
+            for page in space.values_mut() {
+                if let Some(memory) = page.shared.and_then(|number| shared.get(&number)) {
+                    page.bytes.clone_from(&memory.bytes);
+                }
+            }
+        });
+        space
+    })
 }
 
 /// A page of shared memory.
 pub(crate) fn page_alloc() -> Option<u64> {
     let left = FREE_PAGES.get().checked_sub(1)?;
+    ALLOCATOR.with(|()| ());
     FREE_PAGES.set(left);
     let page = NEXT_SHARED.replace(NEXT_SHARED.get() + 1);
-    aside(|| SHARED.with(|shared| shared.borrow_mut().insert(page)));
+    aside(|| SHARED.with(|shared| shared.borrow_mut().insert(page, SharedPage::default())));
     Some(page)
 }
 
-/// Free a page of shared memory, which must be there and in no space.
+/// Free a page of shared memory, which must be there and in no space.  One of a thread that
+/// has ended, whose test left it in a process, went with that.  Nothing is checked while a
+/// failed test unwinds, since a second panic would end the tests of every thread.
 pub(crate) fn page_free(page: u64) {
+    if page >> 32 != NEXT_SHARED.get() >> 32 {
+        return;
+    }
+    if std::thread::panicking() {
+        return;
+    }
+    ALLOCATOR.with(|()| ());
     assert_eq!(mappings(page), 0, "a shared page was freed while it was mapped");
-    let was_there = aside(|| SHARED.with(|shared| shared.borrow_mut().remove(&page)));
+    let was_there = aside(|| SHARED.with(|shared| shared.borrow_mut().remove(&page).is_some()));
     assert!(was_there, "a shared page was freed twice");
     FREE_PAGES.set(FREE_PAGES.get().saturating_add(1));
+}
+
+/// Write `src` at `offset` in the shared page `page`, which must be there and in no space.
+pub(crate) fn page_write(page: u64, offset: usize, src: &[u8]) {
+    assert_eq!(mappings(page), 0, "a shared page was written while it was mapped");
+    aside(|| {
+        SHARED.with_borrow_mut(|shared| {
+            let memory = shared.get_mut(&page).expect("the page is there");
+            memory.is_text = false;
+            memory.bytes.resize(PAGE_SIZE_4K, 0);
+            memory.bytes[offset..offset + src.len()].copy_from_slice(src);
+        });
+    });
+}
+
+/// Have the shared `pages` be ready to execute.
+pub(crate) fn pages_to_text(pages: &[u64]) {
+    SHARED.with_borrow_mut(|shared| {
+        for page in pages {
+            shared.get_mut(page).expect("the page is there").is_text = true;
+        }
+    });
 }
 
 /// How many times this thread's spaces map the shared page `page`.
@@ -184,12 +242,16 @@ pub(crate) fn share(
 ) -> bool {
     let share = |space: &mut Space| {
         let at = |i: usize| base + i * PAGE_SIZE_4K;
-        if FREE_PAGES.get() == 0 || (0..pages.len()).any(|i| space.contains_key(&at(i))) {
+        if perms.write && perms.exec
+            || FREE_PAGES.get() == 0
+            || (0..pages.len()).any(|i| space.contains_key(&at(i)))
+        {
             return false;
         }
         for (i, &page) in pages.iter().enumerate() {
-            let is_there = SHARED.with(|shared| shared.borrow().contains(&page));
-            assert!(is_uncached || is_there, "a freed page");
+            let is_text = SHARED.with_borrow(|shared| shared.get(&page).map(|page| page.is_text));
+            assert!(is_uncached || is_text.is_some(), "a freed page");
+            assert!(!perms.exec || is_text == Some(true), "a page that is not ready to execute");
             space.insert(at(i), Page::new(perms, Some(page), 0));
         }
         FREE_PAGES.set(FREE_PAGES.get() - 1);
@@ -200,9 +262,10 @@ pub(crate) fn share(
 }
 
 /// Map the pages of `[base, base + len)` as the machine does: whole pages of
-/// user memory, none of them mapped yet, up to the first that fails.
+/// user memory that don't execute, none of them mapped yet, up to the first that fails.
 pub(crate) fn map(aspace: usize, base: usize, len: usize, perms: Perms) -> bool {
-    if base < UZERO || !base.is_multiple_of(PAGE_SIZE_4K) || !len.is_multiple_of(PAGE_SIZE_4K) {
+    let is_whole = base.is_multiple_of(PAGE_SIZE_4K) && len.is_multiple_of(PAGE_SIZE_4K);
+    if base < UZERO || !is_whole || perms.exec {
         return false;
     }
     let Some(end) = base.checked_add(len).filter(|&end| end <= USTKTOP) else {
@@ -321,10 +384,9 @@ pub(crate) fn unmap(aspace: usize, base: usize, len: usize) -> bool {
     aside(|| with_space(aspace, unmap)).unwrap_or(false)
 }
 
-/// Write `src` at `addr`, into pages that are all mapped and, unless `is_text`,
-/// writable.  A text fill stays in one page.  Nothing below user memory is
-/// written, whatever is mapped there.
-pub(crate) fn fill(aspace: usize, addr: usize, src: &[u8], is_text: bool) -> bool {
+/// Write `src` at `addr`, into pages that are all mapped, writable and the space's own.
+/// Nothing below user memory is written, whatever is mapped there.
+pub(crate) fn fill(aspace: usize, addr: usize, src: &[u8]) -> bool {
     if addr < UZERO {
         return false;
     }
@@ -336,7 +398,7 @@ pub(crate) fn fill(aspace: usize, addr: usize, src: &[u8], is_text: bool) -> boo
             let Some(page) = space.get_mut(&(addr + done - offset)) else {
                 return false;
             };
-            if is_text && len < src.len() || !is_text && (!page.perms.write || page.copies) {
+            if !page.perms.write || page.copies {
                 return false;
             }
             page.bytes.resize(PAGE_SIZE_4K, 0);
@@ -357,9 +419,15 @@ pub(crate) fn bytes(aspace: usize, addr: usize, len: usize) -> Vec<u8> {
             let offset = at % PAGE_SIZE_4K;
             let n = (PAGE_SIZE_4K - offset).min(len - bytes.len());
             let page = &space[&(at - offset)];
-            match page.bytes.get(offset..offset + n) {
+            let mut take = |from: &[u8]| match from.get(offset..offset + n) {
                 Some(written) => bytes.extend_from_slice(written),
                 None => bytes.resize(bytes.len() + n, 0),
+            };
+            match page.shared {
+                Some(number) => SHARED.with_borrow(|shared| {
+                    take(shared.get(&number).map_or(&[][..], |memory| &memory.bytes));
+                }),
+                None => take(&page.bytes),
             }
         }
         bytes

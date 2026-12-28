@@ -1,17 +1,15 @@
 //! The `exec` call on scripts, whose files a server gives: what the interpreter is
 //! entered with, what is refused, and that nothing is given up before all is well.
 
-use super::exec::{PARTS, exec_call};
+use super::exec::{PARTS, exec_call, without_each_allocation};
 use super::mount::{failed_with, in_a_process, live, mount_call};
 use super::*;
 use crate::arch::{TestEntered, test_aspace_number, test_loaded_aspace};
 use crate::chan::Chan;
-use crate::dev::ERR_NOMEM;
 use crate::devmnt::tests::{encoded, server};
 use crate::proc::tests::load::program;
 use crate::proc::up;
 use crate::segment::UZERO;
-use crate::testalloc::without_allocation;
 use crate::testspace;
 use alloc::vec::Vec;
 use ninep::msg::{R, T};
@@ -227,23 +225,38 @@ fn a_kill_goes_before_a_bad_first_line() {
 }
 
 /// An exec of a script that finds no memory, whichever allocation it is, leaves
-/// nothing behind.
+/// nothing behind.  It does without that for a question about the version of a file.
 #[test]
 fn a_script_without_memory_changes_nothing() {
+    let failures = without_each_allocation(|page, conn| with_script(page, conn, b"#!/bin/f2 -e\n"));
+    assert!(failures > if cfg!(miri) { 1 } else { 10 }, "hardly an allocation");
+}
+
+/// Two processes that run a script share the text of its interpreter.
+#[test]
+fn scripts_share_the_text_of_their_interpreter() {
     in_a_process(|page, conn| {
         with_script(page, conn, b"#!/bin/f2 -e\n");
-        let own = crate::proc::current_aspace().expect("a space");
-        crate::arch::aspace_switch(own);
-        let usage = testspace::usage();
-        for failing in (0..).step_by(if cfg!(miri) { 8 } else { 1 }) {
-            let called = without_allocation(failing, || exec_call(page, b"/bin/f1", &[b"f1"]));
-            let Err(called) = called else {
-                assert!(failing > 10, "hardly an allocation");
-                break;
-            };
-            failed_with(called, ERR_NOMEM);
-            assert_eq!((testspace::usage(), live(conn)), (usage, 1));
-            assert_eq!(test_loaded_aspace(), Some(own));
-        }
+        server(conn, |server| {
+            let mut files = server.script.take().expect("it has the files");
+            server.script = Some(Box::new(move |tag, request: &T| match *request {
+                T::Stat { .. } => {
+                    let qid = crate::chan::Qid { path: 1, version: 1, ty: 0 };
+                    let stat = crate::dev::record_of(crate::dev::MOUNT, qid, "f");
+                    Some(encoded(tag, &R::Stat { stat }))
+                }
+                _ => files(tag, request),
+            }));
+        });
+        let me = up().expect("a process");
+        let runs = [(); 2].map(|_| {
+            let child = dispatch(RFORK, [RFPROC, 0, 0, 0, 0, 0], 0) as usize;
+            crate::proc::tests::set_running(child);
+            exec_call(page, b"/bin/f1", &[b"f1"]).expect("it is entered");
+            crate::proc::tests::set_running(me);
+            (child, testspace::shared_pages())
+        });
+        assert!(runs[0].1 > 0 && runs[0].1 == runs[1].1);
+        runs.into_iter().for_each(|(child, _)| crate::proc::end_for_test(child));
     });
 }

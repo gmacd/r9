@@ -42,7 +42,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-4 | User programs cannot use FP or SIMD | done |
 | S-5 | exec reads the whole program into one static buffer | done |
 | S-6 | A killed process that is asleep stays asleep | done (M6-T1) |
-| S-7 | rfork copies the address space with interrupts masked | unassigned |
+| S-7 | rfork copies the address space with interrupts masked | done (M8-T1) |
 | S-9 | Timing windows in self-tests can fail on a stalled host | done |
 | S-10 | The flat kernel image seems to carry .bss as file bytes | unassigned |
 | S-14 | QLock releases its lock before sched: unsafe on several CPUs | M9 |
@@ -52,7 +52,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-18 | rfork and the boot name space use most of a kernel stack | done |
 | S-19 | What the mount device does not do | M6 |
 | S-20 | Large address spaces mask interrupts, and cannot fork | unassigned |
-| S-21 | Program text is not shared | unassigned |
+| S-21 | Program text is not shared | done (M8-T2) |
 | S-22 | No exclusive create | unassigned |
 | S-23 | A kernel device's stat has no device letter and no permissions | done |
 | S-24 | A write tried again after a handled note: shared offsets, and a server saying `interrupted` | unassigned |

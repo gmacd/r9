@@ -1,16 +1,14 @@
 //! Calls whose process is killed, or gets a note: each returns [`ERR`] with the error
 //! string for an interrupted call, and leaves nothing behind.
 
-use super::exec::{PARTS, exec_call, serve};
+use super::exec::{exec_call, serve_versions};
 use super::mount::{failed_with, in_a_process, live, mount_call};
 use super::*;
 use crate::arch::{at_next_switch, preempt_after, test_loaded_aspace};
 use crate::dev::ERR_INTERRUPTED;
 use crate::devmnt::tests::{has_killed, stall_in_request};
-use crate::proc::tests::load::program;
 use crate::proc::tests::set_running;
 use crate::proc::{Pid, end_for_test, is_asleep, kill_for_test, kproc, note, up};
-use crate::segment::UZERO;
 use crate::testspace;
 
 /// Send the process `pid` a note.
@@ -97,7 +95,7 @@ fn a_console_read_is_interrupted() {
 
 /// An `exec` whose process is killed, or gets a note, while the server does not answer,
 /// whichever of its requests that is, fails with the old program and its memory as they
-/// were.
+/// were.  The file has a version, so the last request asks whether it still has it.
 #[test]
 fn an_exec_is_interrupted_in_every_request() {
     for interrupt in [kill_for_test, note_for_test] {
@@ -113,7 +111,7 @@ fn an_exec_is_ended_in_every_request(interrupt: fn(Pid)) {
             assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
             let own = crate::proc::current_aspace().expect("a space");
             crate::arch::aspace_switch(own);
-            serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
+            serve_versions(conn, |_, _| {});
             let usage = testspace::usage();
             let me = up().expect("a process");
             stall_in_request(conn, n, move || interrupt(me));

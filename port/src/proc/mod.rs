@@ -97,11 +97,14 @@ mod fork;
 mod info;
 pub mod note;
 mod sched;
+pub mod text;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
-pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
+pub use exec::{
+    ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
+};
 pub use exit::{check_interrupted, kill, user_died, wait};
-pub use fork::{kproc, regroup, rfork, uproc, uproc_args};
+pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
@@ -243,6 +246,16 @@ pub enum State {
     Zombie,
 }
 
+/// How a program starts: the address it enters at, its stack pointer, and the argument
+/// count and the address of the argument array, which its entry takes.
+#[derive(Clone, Copy)]
+struct UserEntry {
+    entry: usize,
+    sp: usize,
+    argc: usize,
+    argv: usize,
+}
+
 /// One process table slot: the process, its saved context, and its kernel
 /// stack.
 pub(crate) struct Proc {
@@ -263,15 +276,9 @@ pub(crate) struct Proc {
     /// process first runs.  A kernel process holds one; a user process
     /// holds none.
     entry: Option<(fn(usize), usize)>,
-    /// The user address and stack pointer a user process enters user mode
-    /// at, kept until the process first runs.  A kernel process holds none.
-    user_entry: Option<(usize, usize)>,
-    /// The argument count and the address of the argument array a user
-    /// process's entry takes in x0 and x1, kept until the process first
-    /// runs: the process the boot starts through [`load_image`] carries its
-    /// one argument this way.  A process made otherwise holds none and
-    /// enters with both registers zero, as [`crate::arch::enter_user`] does.
-    user_args: Option<(usize, usize)>,
+    /// How a process that [`uproc_loaded`] made enters user mode, kept until it first
+    /// runs.  A kernel process and a child of [`rfork`] hold none.
+    user_entry: Option<UserEntry>,
     /// Whether it has used up a slice, or yielded, and not slept since.
     is_spent: bool,
     /// How long it has run in its turn among those, in nanoseconds.
@@ -324,6 +331,8 @@ pub(crate) struct Proc {
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     aspace: Option<AddrSpace>,
+    /// The hold on the text the process maps, for one that runs a program that was loaded.
+    text: Option<text::Hold>,
     /// The shared memory the process maps.
     attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
@@ -334,7 +343,7 @@ pub(crate) struct Proc {
     pub(crate) fdg: Option<Arc<FdGroup>>,
     /// The directory the process's relative paths walk from: the Chan of
     /// the directory, which `chdir` changes and a fork shares by
-    /// reference, like Plan 9's dot.  A process [`uproc`] makes starts at
+    /// reference, like Plan 9's dot.  A process [`uproc_loaded`] makes starts at
     /// `/`; a kernel process holds none.  The process that ends takes the
     /// Chan out of its slot and drops it with interrupts enabled and no
     /// lock held, as it does its [`fdg`](Proc::fdg).
@@ -343,14 +352,14 @@ pub(crate) struct Proc {
     /// changes, shared by reference count with the children a fork gives
     /// it to: a fork without `RFNAMEG` shares the group itself, one with
     /// it copies the table, and one with `RFCNAMEG` takes a fresh boot
-    /// group.  A user process [`uproc_args`] makes starts with the boot
+    /// group.  A user process [`uproc_loaded`] makes starts with the boot
     /// group; a kernel process holds none.
     ns: Option<Arc<crate::namespace::Nspace>>,
     /// The group of environment variables the process sees under `/env`,
     /// shared by reference count with the children a fork gives it to: a fork
     /// without `RFENVG` shares the group itself, one with it copies the
     /// variables, and one with `RFCENVG` starts an empty group.  A user
-    /// process [`uproc_args`] makes starts with an empty group; a kernel
+    /// process [`uproc_loaded`] makes starts with an empty group; a kernel
     /// process holds none.
     env: Option<Arc<EnvGroup>>,
     /// The last error the process's calls set, copied out by `errstr`.
@@ -367,7 +376,6 @@ impl Proc {
             parent: 0,
             entry: None,
             user_entry: None,
-            user_args: None,
             is_spent: false,
             turn: 0,
             user_state: None,
@@ -385,6 +393,7 @@ impl Proc {
             stack: None,
             segments: Segments::new(),
             aspace: None,
+            text: None,
             attached: Vec::new(),
             fdg: None,
             cwd: None,
@@ -685,6 +694,45 @@ pub(crate) fn set_segments_for_test(segments: Segments) {
         let idx = table.slot_of(me).expect("it has a slot");
         table.procs[idx].segments = segments;
     });
+}
+
+/// Make a user process that enters at `entry` with the stack pointer `sp`, without text or
+/// arguments, as [`uproc_loaded`] does.
+#[cfg(test)]
+pub(crate) fn uproc(
+    name: &str,
+    aspace: AddrSpace,
+    segments: Segments,
+    entry: usize,
+    sp: usize,
+    fdg: Option<Arc<FdGroup>>,
+) -> Pid {
+    let args = Args::new();
+    let loaded = Loaded { aspace, text: None, segments, entry, sp, argc: 0, argv: 0, args };
+    uproc_loaded(name, loaded, fdg)
+}
+
+/// The segments of the running process.
+#[cfg(test)]
+pub(crate) fn segments_for_test() -> Segments {
+    info::with_live(up().expect("a process"), |proc| Ok(proc.segments)).expect("it lives")
+}
+
+/// Give the running process a hold on `text`, which its space maps.
+#[cfg(test)]
+pub(crate) fn set_text_for_test(text: text::Hold) {
+    let me = up().expect("a process");
+    let old = info::with_live(me, |proc| Ok(proc.text.replace(text))).expect("it lives");
+    drop(old);
+}
+
+/// Unmap the text of the running process and let go of it.
+#[cfg(test)]
+pub(crate) fn end_text_for_test() {
+    let me = up().expect("a process");
+    let text = info::with_live(me, |proc| Ok(proc.text.take())).expect("it lives");
+    let text = text.expect("it has a text");
+    text.unmap(current_aspace().expect("a space"));
 }
 
 /// End the process `pid`, which need not run, and let the scheduler reap it: a

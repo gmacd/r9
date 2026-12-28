@@ -1,10 +1,8 @@
 use super::exit::check_interrupted;
+use super::text::{Edition, Hold, is_text};
 use super::*;
-use crate::arch::{
-    aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, aspace_switch, splhi,
-    splx,
-};
-use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE, PF_X};
+use crate::arch::{aspace_copy_in, aspace_free, aspace_make, aspace_map, aspace_switch};
+use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE};
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{Kind, MAX_SEGMENTS, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
 use crate::syscall::{IOUNIT, bounce_buffer};
@@ -16,6 +14,13 @@ pub const MAX_ARGS: usize = 64;
 /// The error string for a file that ends before what its headers name.
 pub const ERR_CUT_SHORT: &str = "load: the file ends early";
 
+/// The error string for a file that changed while the rest of a program was read whose text
+/// another process had read before.
+pub const ERR_CHANGED: &str = "load: the file changed";
+
+/// The error string for a load that finds no page.
+const ERR_NOPAGES: &str = "load: out of memory for pages";
+
 /// The most bytes a load maps in one call, which zeroes them with interrupts
 /// masked: 64 pages.
 const MAP_MOST: usize = 64 * PAGE_SIZE_4K;
@@ -24,13 +29,14 @@ const MAP_MOST: usize = 64 * PAGE_SIZE_4K;
 const STACK: Segment =
     Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
 
-/// A user image loaded into a fresh address space: the space itself and
-/// the segments it holds, the address the program enters at, the stack
+/// A user image loaded into a fresh address space: the space itself, the hold on
+/// the text it maps, the segments it holds, the address the program enters at, the stack
 /// pointer it enters with, and the argument count and argument array
 /// address its entry takes in x0 and x1, and the arguments as the process
 /// keeps them.
 pub struct Loaded {
     pub aspace: AddrSpace,
+    pub text: Option<Hold>,
     pub segments: Segments,
     pub entry: usize,
     pub sp: usize,
@@ -39,12 +45,27 @@ pub struct Loaded {
     pub args: Args,
 }
 
+impl Loaded {
+    /// Free the image, which nobody will run, as [`discard_aspace`] does, and then let go of
+    /// its text.
+    pub fn discard(self) {
+        discard_aspace(self.aspace);
+        drop(self.text);
+    }
+}
+
 /// A file that holds a program, which [`load_image`] reads a piece at a time.
 pub trait Image {
     /// Read up to `buf.len()` bytes of the file at `offset` into `buf` and
     /// return the number read, which may be fewer; zero is the end of the
     /// file.  This may sleep.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize>;
+
+    /// What the file holds now, or `None`, which is the default, for one that can't tell.
+    /// This may sleep.
+    fn edition(&self) -> Option<Edition> {
+        None
+    }
 }
 
 /// A file that is in memory whole.
@@ -61,7 +82,7 @@ impl Image for &[u8] {
 /// how much.  The end of the file is an error, since only bytes the headers name
 /// are asked for, and so is a count that is more than `buf` holds.  A process that must
 /// not stay asleep stops here though its read did not have to sleep.
-fn read_some(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+pub(super) fn read_some(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     let n = image.read_at(offset, buf)?;
     check_interrupted()?;
     match n {
@@ -87,7 +108,7 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// an array of (pointer, length) pairs followed by the bytes themselves,
 /// the array below them and the stack pointer 16-byte aligned below both.
 /// A segment that executes becomes a text segment, mapped read-execute and
-/// never writable, and filled through the text path; every other segment
+/// never writable; every other segment
 /// becomes a data segment, mapped read-write and never executable, and the
 /// tail of one whose memory size exceeds its file size is left zeroed by
 /// the mapping.
@@ -100,32 +121,71 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// for it have come.  On any failure the space built so far is discarded with
 /// [`discard_aspace`] and the error returned.
 ///
+/// `edition` is what the file held before the first read of it, whoever made that.  With one,
+/// the text is shared, as [`text`](super::text) says: that of a process that runs the same is
+/// taken and only the rest is read, and one that was read here is offered to others at the
+/// end, unless the file has changed by then.  A change while the rest is read for a text that
+/// was taken fails the load with [`ERR_CHANGED`], since the two do not go together, and the
+/// caller loads the file again with no edition.
+///
 /// A load stops between two reads for whatever would interrupt a sleep, and fails
 /// with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED).  The exec returns to the
 /// old program, which is as it was, and there a process that was killed ends and
 /// one with a note takes it.
-pub fn load_image(image: &dyn Image, args: &[&[u8]]) -> crate::Result<Loaded> {
+pub fn load_image(
+    image: &dyn Image,
+    edition: Option<Edition>,
+    args: &[&[u8]],
+) -> crate::Result<Loaded> {
     let mut buf = bounce_buffer(IOUNIT)?;
     let parsed = read_headers(image, &mut buf);
     let exec = parsed.as_ref().map_err(|err| *err)?;
     let mut segments = Segments::new();
     lay_out(exec, &mut segments)?;
     let aspace = aspace_make().ok_or("load: cannot make the address space")?;
-
-    let filled = exec
-        .loads()
-        .iter()
-        .try_for_each(|load| fill_segment(aspace, load, image, &mut buf))
-        .and_then(|()| map_pages(aspace, STACK.base, STACK.top, STACK.perms));
-    let (sp, argc, argv) = match filled.and_then(|()| place_args(aspace, STACK, args)) {
-        Ok(placed) => placed,
+    let (text, (sp, argc, argv)) = match fill(aspace, exec.loads(), image, edition, args, &mut buf)
+    {
+        Ok(filled) => filled,
         Err(err) => {
             discard_aspace(aspace);
             return Err(err);
         }
     };
+    let (text, entry) = (Some(text), exec.entry());
+    Ok(Loaded { aspace, text, segments, entry, sp, argc, argv, args: Args::join(args) })
+}
 
-    Ok(Loaded { aspace, segments, entry: exec.entry(), sp, argc, argv, args: Args::join(args) })
+/// Fill the new space `aspace` as [`load_image`] says, and return the hold on its text, which
+/// is mapped last, and what [`place_args`] gives.  After a failure `aspace` maps no text.
+fn fill(
+    aspace: AddrSpace,
+    loads: &[Load],
+    image: &dyn Image,
+    edition: Option<Edition>,
+    args: &[&[u8]],
+    buf: &mut [u8],
+) -> crate::Result<(Hold, (usize, usize, usize))> {
+    let found = edition.and_then(|edition| Hold::find(edition, loads));
+    let is_found = found.is_some();
+    let mut text = match found {
+        Some(text) => text,
+        None => Hold::read(image, edition, loads, buf)?,
+    };
+    for load in loads.iter().filter(|load| !is_text(load)) {
+        fill_segment(aspace, load, image, buf)?;
+    }
+    map_pages(aspace, STACK.base, STACK.top, STACK.perms)?;
+    let placed = place_args(aspace, STACK, args)?;
+    if let Some(edition) = edition {
+        let is_same = image.edition().is_some_and(|now| now.is(&edition));
+        check_interrupted()?;
+        match (is_found, is_same) {
+            (true, false) => return Err(ERR_CHANGED),
+            (false, true) => text = text.offer(),
+            _ => {}
+        }
+    }
+    if text.map(aspace) { Ok((text, placed)) } else { Err(ERR_NOPAGES) }
 }
 
 /// Free `aspace`, a space built for a call that has failed, and load the
@@ -191,8 +251,8 @@ fn place_args(
 
 /// Give the running process a new image, as an exec does: the process keeps its
 /// identity, its descriptors and its parent, but takes `loaded`'s address space,
-/// segments and arguments and the name `name`, and has no note handler.  The address
-/// space the process ran before comes back, with what is attached there, for
+/// text, segments and arguments and the name `name`, and has no note handler.  The address
+/// space the process ran before comes back, with its text and what is attached there, for
 /// [`free_replaced`], and the caller must
 /// switch the machine to `loaded.aspace` before it enters the new image, since until
 /// then the machine still translates user addresses through the space the process ran
@@ -214,7 +274,8 @@ pub fn replace_image(loaded: Loaded, name: &[u8]) -> Replaced {
         if let Some(notes) = &mut proc.notes {
             notes.forget_handler();
         }
-        Replaced::new(old, core::mem::take(&mut proc.attached))
+        let text = core::mem::replace(&mut proc.text, loaded.text);
+        Replaced::new(old, core::mem::take(&mut proc.attached), text)
     })
 }
 
@@ -232,7 +293,7 @@ fn read_headers(image: &dyn Image, buf: &mut [u8]) -> crate::Result<Executable> 
 /// The kind of segment `load` becomes: text when it executes, and data
 /// otherwise.
 fn kind_of(load: &Load) -> Kind {
-    if load.flags & PF_X != 0 { Kind::Text } else { Kind::Data }
+    if is_text(&load) { Kind::Text } else { Kind::Data }
 }
 
 /// Put the segments of a parsed image into `segments`, in whole pages: one for each `PT_LOAD`; the
@@ -277,13 +338,13 @@ fn push(segments: &mut Segments, kind: Kind, base: usize, top: usize) -> crate::
 fn map_pages(aspace: AddrSpace, base: usize, top: usize, perms: Perms) -> crate::Result<()> {
     for at in (base..top).step_by(MAP_MOST) {
         if !aspace_map(aspace, at, MAP_MOST.min(top - at), perms) {
-            return Err("load: out of memory for pages");
+            return Err(ERR_NOPAGES);
         }
     }
     Ok(())
 }
 
-/// Map the pages of `load` and read its file bytes from `image` into them, as
+/// Map the pages of `load`, which is data, and read its file bytes from `image` into them, as
 /// many at a time as `buf` holds and a read gives.  A read may sleep and other
 /// processes run meanwhile, so each piece is in `buf` before `aspace` is touched,
 /// and its pages are mapped then and not before.
@@ -293,8 +354,7 @@ fn fill_segment(
     image: &dyn Image,
     buf: &mut [u8],
 ) -> crate::Result<()> {
-    let kind = kind_of(load);
-    let perms = Perms::of(kind);
+    let perms = Perms::of(Kind::Data);
     let mut mapped = load.vaddr;
     let mut done = 0;
     while done < load.file_size {
@@ -304,35 +364,11 @@ fn fill_segment(
         let needed = (addr + n).next_multiple_of(PAGE_SIZE_4K);
         map_pages(aspace, mapped, needed, perms)?;
         mapped = needed;
-        let filled = if kind == Kind::Text {
-            fill_text(aspace, addr, &buf[..n])
-        } else {
-            aspace_copy_in(aspace, addr, &buf[..n])
-        };
-        if !filled {
+        if !aspace_copy_in(aspace, addr, &buf[..n]) {
             return Err("load: cannot fill the segment");
         }
         done += n;
     }
     let top = (load.vaddr + load.mem_size).next_multiple_of(PAGE_SIZE_4K);
     map_pages(aspace, mapped, top, perms)
-}
-
-/// Write `bytes` into the text pages of the address space from `start` on, one
-/// page at a time: the machine's text fill writes no further than the end of
-/// the page.  Interrupts are masked across the fills, as the machine's text
-/// fill requires: it walks the loaded user table without masking them itself.
-fn fill_text(aspace: AddrSpace, start: usize, bytes: &[u8]) -> bool {
-    let status = splhi();
-    let mut filled = true;
-    let mut offset = 0;
-    while filled && offset < bytes.len() {
-        let addr = start + offset;
-        let page_top = (addr | (PAGE_SIZE_4K - 1)) + 1;
-        let chunk = (page_top - addr).min(bytes.len() - offset);
-        filled = aspace_fill_text(aspace, addr, &bytes[offset..offset + chunk]);
-        offset += chunk;
-    }
-    splx(status);
-    filled
 }

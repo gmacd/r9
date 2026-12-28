@@ -1087,6 +1087,21 @@ impl Dev for Mount {
         dev::length_in_stat(self, chan)
     }
 
+    /// The server is asked, since the qid of the Chan is as old as the walk, or as the bind
+    /// that it came by.  Version 0 is that of the files whose server counts no changes, so it
+    /// says nothing, and a server that gives another one is believed.  It stands for nothing
+    /// outside this mount, whose number is in the [`Place`](crate::chan::Place).
+    fn version(&self, chan: &Chan) -> Option<u32> {
+        let before = crate::proc::current_errstr();
+        let mut record = [0u8; dev::RECORD_MAX];
+        let read = self.stat(chan, &mut record);
+        let qid = read.and_then(|n| Ok(ninep::Stat::decode(&record[..n])?.qid));
+        if qid.is_err() {
+            crate::proc::set_errstr(core::str::from_utf8(before.as_bytes()).unwrap_or(""));
+        }
+        qid.ok().map(|qid| qid.version).filter(|&version| version != 0)
+    }
+
     /// The Chan is the same one: the qid of the reply is not looked at.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         let mounted = Mounted::of(&chan)?;

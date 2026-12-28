@@ -3,6 +3,7 @@ use super::sched::{pick_next, reap};
 use super::*;
 
 pub(crate) mod load;
+mod text;
 
 fn noop(_arg: usize) {}
 
@@ -761,7 +762,16 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     let exec = |name: &[u8], args: &[&[u8]]| {
         let args = Args::join(args);
         let segments = Segments::new();
-        let loaded = Loaded { aspace: aspace(), segments, entry: 0, sp: 0, argc: 0, argv: 0, args };
+        let loaded = Loaded {
+            aspace: aspace(),
+            text: None,
+            segments,
+            entry: 0,
+            sp: 0,
+            argc: 0,
+            argv: 0,
+            args,
+        };
         free_replaced(replace_image(loaded, name));
     };
     is(parent, "parent", b"");
@@ -796,8 +806,16 @@ fn an_exec_lets_go_of_shared_memory() {
 
     let aspace = crate::arch::aspace_make().expect("a space");
     let segments = Segments::new();
-    let loaded =
-        Loaded { aspace, segments, entry: 0, sp: 0, argc: 0, argv: 0, args: Args::join(&[]) };
+    let loaded = Loaded {
+        aspace,
+        text: None,
+        segments,
+        entry: 0,
+        sp: 0,
+        argc: 0,
+        argv: 0,
+        args: Args::join(&[]),
+    };
     free_replaced(replace_image(loaded, b"new"));
     assert_eq!(shared_pages(), 0);
     reset_for_test();

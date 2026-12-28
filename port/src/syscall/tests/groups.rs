@@ -6,17 +6,18 @@ use crate::arch::{Owned, preempt_after, test_aspace_number, test_loaded_aspace};
 use crate::chan::tests::{closes, masked_closes};
 use crate::dev::ERR_NOMEM;
 use crate::devenv::EnvGroup;
+use crate::elf::{Load, PF_X};
 use crate::fd::FdGroup;
 use crate::mach::mach;
 use crate::mem::PAGE_SIZE_4K;
 use crate::namespace::Nspace;
 use crate::proc::{
-    State, current_aspace, current_env, current_fds, current_ns, note, up, with_table,
+    State, current_aspace, current_env, current_fds, current_ns, note, text::Hold, up, with_table,
 };
 use crate::segment::{Kind, Perms, Segment, Segments, UZERO};
 use crate::testalloc::without_allocation;
 use crate::testspace::{
-    self, FORK_PAGES, Page, own_page, owned_pages, set_others, with_free_pages, with_free_spaces,
+    self, FORK_PAGES, Page, own_page, set_others, with_free_pages, with_free_spaces,
 };
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -151,29 +152,39 @@ fn the_old_group_goes_after_the_hold() {
 /// Where the data of the large program is.
 const DATA: usize = UZERO + (1 << 30);
 
-/// The pages of the large program: more than one piece of the fork, and in the host's
-/// own time more than the 1024 that were once the most.
-const PAGES: usize = if cfg!(miri) { 2 * FORK_PAGES + 3 } else { 1500 };
+/// The pages of the text of the large program.
+const TEXT: usize = if cfg!(miri) { 3 } else { FORK_PAGES + 1 };
+
+/// The pages of its data, which its space owns: at least three pieces of the fork, and in
+/// the host's own time more than the 1024 that were once the most.
+const OWNED: usize = if cfg!(miri) { 2 * FORK_PAGES + 3 } else { 1500 };
+
+/// All its pages.
+const PAGES: usize = TEXT + OWNED;
+
+/// The pages there are, those that spaces own and the text they share.
+fn owned_pages() -> usize {
+    testspace::owned_pages() + testspace::shared_pages()
+}
 
 /// Give the running process [`PAGES`] more pages in two runs, text and data, with
 /// different bytes in each, and return its space's number.
 fn grow() -> usize {
     let aspace = current_aspace().expect("a space");
-    let text = FORK_PAGES + 1;
-    for (base, count, kind) in [(UZERO, text, Kind::Text), (DATA, PAGES - text, Kind::Data)] {
-        assert!(crate::arch::aspace_map(aspace, base, count * PAGE_SIZE_4K, Perms::of(kind)));
-        for i in 0..count {
-            let bytes = (base / PAGE_SIZE_4K + i).to_le_bytes();
-            let status = crate::arch::splhi();
-            let filled = match kind {
-                Kind::Text => {
-                    crate::arch::aspace_fill_text(aspace, base + i * PAGE_SIZE_4K, &bytes)
-                }
-                _ => crate::arch::aspace_copy_in(aspace, base + i * PAGE_SIZE_4K, &bytes),
-            };
-            crate::arch::splx(status);
-            assert!(filled);
-        }
+    let mut image = std::vec![0; TEXT * PAGE_SIZE_4K];
+    for (i, page) in image.chunks_mut(PAGE_SIZE_4K).enumerate() {
+        page[..8].copy_from_slice(&(UZERO / PAGE_SIZE_4K + i).to_le_bytes());
+    }
+    let len = image.len();
+    let load = Load { vaddr: UZERO, mem_size: len, offset: 0, file_size: len, flags: PF_X };
+    let hold = Hold::read(&&image[..], None, &[load], &mut [0; IOUNIT]).expect("there is memory");
+    assert!(hold.map(aspace));
+    crate::proc::set_text_for_test(hold);
+    let perms = Perms::of(Kind::Data);
+    assert!(crate::arch::aspace_map(aspace, DATA, OWNED * PAGE_SIZE_4K, perms));
+    for i in 0..OWNED {
+        let bytes = (DATA / PAGE_SIZE_4K + i).to_le_bytes();
+        assert!(crate::arch::aspace_copy_in(aspace, DATA + i * PAGE_SIZE_4K, &bytes));
     }
     crate::arch::aspace_switch(aspace);
     test_aspace_number(aspace)
@@ -189,7 +200,7 @@ fn space_of(pid: usize) -> usize {
 
 /// A program of many pieces is all in the child, each page with its permissions, and
 /// interrupts come in between the pieces.  No page is copied: both have the same ones, of
-/// which those that can be written are to be copied first.
+/// which those that can be written are to be copied first, and they have one text.
 #[test]
 fn a_fork_shares_every_page() {
     let _lock = crate::proc::lock_for_test();
@@ -249,7 +260,7 @@ fn a_note_during_a_copy_misses_no_child() {
                 assert_eq!(last_error(), crate::dev::ERR_INTERRUPTED.as_bytes());
                 assert_eq!((testspace::usage(), processes()), before);
                 assert_eq!(test_aspace_number(test_loaded_aspace().expect("a space")), own);
-                in_copy += usize::from(copied.load(Ordering::Relaxed) > 0);
+                in_copy += usize::from((1..OWNED).contains(&copied.load(Ordering::Relaxed)));
             } else {
                 assert_eq!(copied.load(Ordering::Relaxed), PAGES, "the child missed it");
                 crate::proc::end_for_test(pid as usize);
@@ -260,7 +271,7 @@ fn a_note_during_a_copy_misses_no_child() {
                 break;
             }
         }
-        assert!(in_copy > PAGES / FORK_PAGES / 8, "hardly cut");
+        assert!(in_copy > OWNED / FORK_PAGES / 8, "hardly cut");
     }
 }
 
@@ -302,7 +313,8 @@ fn a_failed_fork_leaves_the_caller_all_its_pages() {
     };
     assert!(with_free_spaces(0, fails));
     let tables = (0..).take_while(|&pages| with_free_pages(pages, fails)).count();
-    assert_eq!(tables, if cfg!(miri) { 2 } else { 4 });
+    let (of_data, of_text) = (OWNED.div_ceil(512), TEXT.div_ceil(64));
+    assert_eq!(tables, of_data + of_text, "one for each 2 MiB, one for each stretch");
 }
 
 /// A fork fails when one of the pages, in the first piece or a later one, is in as many
@@ -314,8 +326,11 @@ fn a_fork_that_can_not_count_a_page_fails() {
     let _fdg = current_process_with(0, &mut page);
     let own = grow();
     let before = (testspace::usage(), owned_pages(), processes());
-    let numbers: Vec<usize> = testspace::pages(own).values().map(|page| page.number).collect();
-    for at in [0, 1, FORK_PAGES - 1, FORK_PAGES, PAGES - 1] {
+    let pages = testspace::pages(own);
+    let owned = pages.values().filter(|page| page.shared.is_none());
+    let numbers: Vec<usize> = owned.map(|page| page.number).collect();
+    assert_eq!(numbers.len(), OWNED);
+    for at in [0, 1, FORK_PAGES - 1, FORK_PAGES, OWNED - 1] {
         assert_eq!(set_others(numbers[at], u8::MAX), 0);
         assert_eq!(rfork_call(RFPROC), ERR);
         assert_eq!(set_others(numbers[at], 0), u8::MAX);
@@ -331,9 +346,9 @@ fn page_at(aspace: usize, va: usize) -> Page {
 
 /// Write at `va` in the space `aspace`, as a program does.
 fn write_at(aspace: usize, va: usize) {
-    assert!(page_at(aspace, va).copies != testspace::fill(aspace, va, &[1], false));
+    assert!(page_at(aspace, va).copies != testspace::fill(aspace, va, &[1]));
     assert_eq!(own_page(aspace, va), Owned::Yes);
-    assert!(testspace::fill(aspace, va, &[1], false));
+    assert!(testspace::fill(aspace, va, &[1]));
 }
 
 /// A process, its child and its grandchild have one page until they write to it, and then

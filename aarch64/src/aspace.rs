@@ -8,13 +8,15 @@
 //! page mapped in the space, but for those that [`arch_aspace_share`] mapped.
 //!
 //! The spaces that forks make of each other own pages together, and the page allocator
-//! counts how many have each.  A leaf entry of a page that a space owns is one of three:
+//! counts how many have each.  A leaf entry of a page that a space owns is one of two:
 //! - Writable: no other space has the page.
 //! - Copy on write, and read-only: others may have it.  [`arch_own_page`] makes it writable
 //!   before the first write, by the program or by the kernel, with a copy of the page if
 //!   others have it.
-//! - Read-only: text, which others may have.  It is never written once a program runs in
-//!   the space.
+//!
+//! Text is never a space's own.  [`arch_page_write`] writes it in pages that no space maps,
+//! [`arch_pages_to_text`] has every CPU see it as instructions, and only then does
+//! [`arch_aspace_share`] map it.
 //!
 //! Only the process whose space it is changes the entries, or the scheduler once that has
 //! ended, with interrupts masked.  Only a space that has a page can add another to its count,
@@ -32,7 +34,6 @@
 //! [`arch_aspace_fork_pages`], so no caller is preempted partway through and resumed
 //! under another space's table.  [`arch_aspace_switch`] masks them too, so
 //! the table loaded and the record of it change together.
-//! [`arch_aspace_fill_text`] still takes its masking from the caller.
 //!
 //! The module also keeps track of which user root table is loaded in TTBR0,
 //! or that none is: switching to the kernel's address-space state flushes
@@ -41,7 +42,7 @@
 //! process must not inherit the previous process's user pages.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     pagealloc,
@@ -76,24 +77,14 @@ const NO_USER_ROOT: u64 = u64::MAX;
 /// sound without `unsafe`.
 static LOADED_USER_ROOT: AtomicU64 = AtomicU64::new(NO_USER_ROOT);
 
-/// Whether instructions have been written since the instruction caches were last
-/// invalidated.  Set and cleared with interrupts masked, as
-/// [`LOADED_USER_ROOT`] is.
-static TEXT_WRITTEN: AtomicBool = AtomicBool::new(false);
-
-/// Make the `len` bytes at `text`, instructions just written there or zeroed,
-/// reach the point of unification, where instruction fetches see them, and note
-/// that the instruction caches are out of date.  `text` is the mapping they were
-/// written through, not the one they run at.  With [`invalidate_stale_text`]
-/// this is the sequence of the Arm ARM (DDI 0487, B2.2.5 and B2.7.4.2): `dc
-/// cvau` for each line, `dsb ish`, `ic ialluis`, `dsb ish`, `isb`.  The
-/// invalidation is of everything, since one by address through another mapping
-/// does not reach a cache indexed by virtual address (D8.18.2).
+/// Make the page at `text`, instructions just written there or zeroed, reach the point of
+/// unification, where instruction fetches see it once the instruction caches have been
+/// invalidated.  `text` is the mapping it was written through, not the one it runs at.
 ///
 /// # Safety
-/// The bytes must be mapped readable, with interrupts masked for as long as
-/// they are.
-unsafe fn clean_text(text: *const u8, len: usize) {
+/// The page must be mapped readable, and interrupts masked for as long as it is.  Masked
+/// interrupts also keep the barrier on the CPU that cleaned the lines.
+unsafe fn clean_text(text: *const u8) {
     let cache_type: usize;
     // SAFETY: CTR_EL0 is readable and reading it has no side effects.
     unsafe {
@@ -101,28 +92,13 @@ unsafe fn clean_text(text: *const u8, len: usize) {
     };
     let line = 4 << (cache_type >> 16 & 0xf);
     let start = text as usize;
-    for addr in (start & !(line - 1)..start + len).step_by(line) {
+    for addr in (start..start + PAGE_SIZE_4K).step_by(line) {
         // SAFETY: the line holds bytes the caller says are mapped, and the
         // operation changes no data that a load can see.
         unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
     }
     // SAFETY: a barrier has no other effect.
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
-    TEXT_WRITTEN.store(true, Ordering::Relaxed);
-}
-
-/// Invalidate the instruction caches if [`clean_text`] has run since the last
-/// time.  Every way to user mode in a new space or a new image passes
-/// [`arch_aspace_switch`], which calls this, so an exec pays for one
-/// invalidation however many pages it wrote.  Interrupts are masked.
-fn invalidate_stale_text() {
-    if TEXT_WRITTEN.swap(false, Ordering::Relaxed) {
-        // SAFETY: dropping what the instruction caches hold only makes later
-        // fetches read memory again.
-        unsafe {
-            asm!("ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags));
-        }
-    }
 }
 
 /// Record that the user root table at `pa` is loaded in TTBR0.
@@ -166,9 +142,8 @@ pub unsafe extern "Rust" fn arch_aspace_make() -> usize {
 }
 
 /// The leaf entry a user page gets for `perms`: readable and writable or
-/// read-only, executable by EL0 only when `perms` allows it, and never both
-/// writable and executable, so text is not writable and executable
-/// together; [`arch_aspace_map`] refuses such permissions before calling.
+/// read-only, and executable by EL0 only when `perms` allows it.  The callers have
+/// refused permissions both to write and to execute.
 fn user_entry(perms: port::segment::Perms) -> vm::Entry {
     let mut entry = if perms.write { vm::Entry::rw_user_data() } else { vm::Entry::ro_user_data() };
     if perms.exec {
@@ -178,7 +153,7 @@ fn user_entry(perms: port::segment::Perms) -> vm::Entry {
 }
 
 /// Map zeroed pages for `[base, base + len)` in the space, with `perms`,
-/// refusing permissions that are both writable and executable, and a `base`
+/// refusing permissions to execute, which only [`arch_aspace_share`] gives, and a `base`
 /// or `len` that is not a multiple of [`port::mem::PAGE_SIZE_4K`], so the
 /// mapped pages lie in the range itself.  The whole range must lie from
 /// [`port::segment::UZERO`] up to [`port::segment::USTKTOP`], above which the
@@ -192,7 +167,7 @@ pub unsafe extern "Rust" fn arch_aspace_map(
     len: usize,
     perms: port::segment::Perms,
 ) -> bool {
-    if perms.write && perms.exec {
+    if perms.exec {
         return false;
     }
     if !base.is_multiple_of(PAGE_SIZE_4K) || !len.is_multiple_of(PAGE_SIZE_4K) {
@@ -227,11 +202,6 @@ pub unsafe extern "Rust" fn arch_aspace_map(
             }
         };
         vmtrait.clear_unmapped_page(page_pa);
-        if perms.exec {
-            // SAFETY: the page is mapped for the length of the call, which
-            // masks interrupts.
-            vm::with_tmp_page(page_pa, |page| unsafe { clean_text(page, PAGE_SIZE_4K) });
-        }
         if !map_user_leaf(va, entry.with_phys_addr(page_pa).with_page_or_table(true), &vmtrait) {
             pagealloc::free_physpage(page_pa).ok();
             mapped = false;
@@ -316,9 +286,45 @@ pub unsafe extern "Rust" fn arch_page_free(page: u64) {
     freed.expect("aspace: a shared page was already free");
 }
 
+/// Write `len` bytes from the kernel's `src` at `offset` in the page at `page`, which no
+/// space maps, through a temporary mapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
+    vm::with_tmp_page(PhysAddr::new(page), |page| {
+        // SAFETY: the temporary mapping maps the page read-write for the length of the
+        // call, the caller's bytes fit in it from the offset on, and nothing else uses it.
+        unsafe { core::ptr::copy_nonoverlapping(src, page.add(offset), len) };
+    });
+}
+
+/// Have every CPU see what was written in the `count` pages whose physical addresses are at
+/// `pages` as instructions, by the sequence of the Arm ARM (DDI 0487, B2.2.5 and B2.7.4.2):
+/// `dc cvau` for each line and `dsb ish`, as [`clean_text`] does for a page, then `ic ialluis`
+/// and `dsb ish`.  The invalidation is of everything, since one by address through another
+/// mapping does not reach a cache indexed by virtual address (D8.18.2), and it is complete on
+/// every CPU when this returns.  The `isb` that each CPU needs before it runs the text is the
+/// return to user mode, which no program can run without.  Interrupts are masked a page at a
+/// time.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_pages_to_text(pages: *const u64, count: usize) {
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    for &page in pages {
+        // SAFETY: the page is mapped for the length of the call, which masks interrupts.
+        vm::with_tmp_page(PhysAddr::new(page), |page| unsafe { clean_text(page) });
+    }
+    let status = port::arch::splhi();
+    // SAFETY: dropping what the instruction caches hold only makes later fetches read memory
+    // again.
+    unsafe { asm!("ic ialluis", "dsb ish", options(nostack, preserves_flags)) };
+    port::arch::splx(status);
+}
+
 /// Map the `count` pages whose physical addresses are at `pages`, from `base` up in
 /// the space, with `perms`, and mark them as shared, so that the space never frees or
-/// copies them.  A device's memory is uncached, as the kernel maps it.  Fails, with none of them mapped, as [`arch_aspace_map`] does.
+/// copies them.  A device's memory is uncached, as the kernel maps it.  Pages to execute are
+/// refused when they can be written too, and [`arch_pages_to_text`] has seen to them.
+/// Fails, with none of them mapped, as [`arch_aspace_map`] does.
 /// Interrupts are masked for as long as it takes.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_share(
@@ -335,7 +341,7 @@ pub unsafe extern "Rust" fn arch_aspace_share(
     let end = count.checked_mul(PAGE_SIZE_4K).and_then(|len| base.checked_add(len));
     let is_user =
         base >= port::segment::UZERO && end.is_some_and(|end| end <= port::segment::USTKTOP);
-    if !is_user || !base.is_multiple_of(PAGE_SIZE_4K) || perms.exec {
+    if !is_user || !base.is_multiple_of(PAGE_SIZE_4K) || perms.write && perms.exec {
         return false;
     }
     // SAFETY: the caller's slice names these pages for the length of the call.
@@ -470,55 +476,6 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     }
     port::arch::splx(status);
     copied
-}
-
-/// Write `len` bytes from the kernel's `src` at the user address `addr` in
-/// the space, which has not forked, for filling a text segment with the instructions a user
-/// process will run: a text page is read-only at every privilege level, so
-/// the bytes go in through a temporary writable mapping at TMP_PAGE_VA
-/// rather than the space's own, and the page's translation is left
-/// untouched.  The instruction caches learn of them as [`clean_text`] says.
-/// Returns `false` when the handle names no space, when `addr` is not
-/// mapped in the space as a page, or when the bytes do not fit in the page
-/// from `addr` on.  The space's table is loaded into TTBR0 for the
-/// walk and stays loaded, as [`arch_aspace_copy_in`] leaves it.  Interrupts
-/// must be masked across the call, as the scheduler and the boot self-test
-/// mask them.
-#[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_aspace_fill_text(
-    aspace: usize,
-    addr: usize,
-    src: *const u8,
-    len: usize,
-) -> bool {
-    let Some(idx) = slot_of(aspace) else {
-        return false;
-    };
-    let Some(root_pa) = AS_ROOTS.with(|roots| roots[idx]) else {
-        return false;
-    };
-
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
-    let Some(leaf) = user_leaf_entry(addr) else {
-        return false;
-    };
-    let offset = addr & (PAGE_SIZE_4K - 1);
-    if addr < port::segment::UZERO || len > PAGE_SIZE_4K - offset {
-        return false;
-    }
-
-    vm::with_tmp_page(leaf.phys_addr(), |page| {
-        // SAFETY: the temporary mapping maps the page read-write for the
-        // length of the call, and the bytes fit in the page from `addr`'s
-        // offset on, so they name memory this function may write.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, page.add(offset), len);
-            clean_text(page.add(offset), len);
-        }
-    });
-
-    true
 }
 
 /// The most pages one call of [`arch_aspace_fork_pages`] shares.  With [`FORK_ENTRIES`] it
@@ -722,6 +679,104 @@ pub fn selftest() {
     port::println!("fork: self-test ok");
 }
 
+/// The self-test of text, which several spaces map and none owns.  A text of two pages, the
+/// second of which is only partly from the file, is mapped in two spaces: both have the
+/// bytes at the same pages, for user mode to execute and not to write, and a fork leaves them
+/// out.  The pages outlast the spaces and go with the last hold.  Where one of its
+/// pages is taken, none is mapped.  A page to write and execute is refused, and so is one of
+/// a space's own to execute.  At the end all memory is back.  Then it prints
+/// `text: self-test ok`.
+pub fn text_selftest() {
+    use port::elf::{Load, PF_X};
+    use port::proc::text::Hold;
+    use port::segment::{Kind, Perms};
+
+    const BASE: usize = port::segment::UZERO;
+    const LEN: usize = PAGE_SIZE_4K + 8;
+    let used = pagealloc::usage_bytes().0;
+    let make = || aspace_make().expect("text: self-test failed: no address space");
+    let load =
+        Load { vaddr: BASE, mem_size: 2 * PAGE_SIZE_4K, offset: 0, file_size: LEN, flags: PF_X };
+    let read = |byte: u8| {
+        let hold = Hold::read(&Repeated(byte), None, &[load], &mut [0; 100]);
+        hold.unwrap_or_else(|err| panic!("text: self-test failed: {err}"))
+    };
+    let hold = read(1);
+    let spaces = [make(), make()];
+    for space in spaces {
+        assert!(hold.map(space), "text: self-test failed: it is not mapped");
+        assert!(!hold.map(space), "text: self-test failed: it is mapped twice");
+    }
+    let pages = spaces.map(|space| selftest_text(space, 1, LEN));
+    assert!(pages[0] == pages[1], "text: self-test failed: two spaces have a text each");
+
+    let child = make();
+    let forked = aspace_fork_pages(spaces[0], child, 0);
+    assert!(forked == Forked::All, "text: self-test failed: {forked:?}");
+    assert!(hold.map(child), "text: self-test failed: a fork took the text");
+    for space in [child, spaces[0]] {
+        aspace_free(space);
+    }
+    let other = read(2);
+    assert!(selftest_text(spaces[1], 1, LEN) == pages[1], "text: self-test failed: it moved");
+    drop(other);
+
+    let mut perms = Perms::of(Kind::Text);
+    let at = BASE + 4 * PAGE_SIZE_4K;
+    let is_own = aspace_map(spaces[1], at, PAGE_SIZE_4K, perms);
+    perms.write = true;
+    let page = [pages[1][0].addr()];
+    let is_writable = port::arch::aspace_share(spaces[1], at, &page, perms, false);
+    assert!(!is_own && !is_writable, "text: self-test failed: a page to write and execute");
+    aspace_free(spaces[1]);
+
+    let space = make();
+    let data = Perms::of(Kind::Data);
+    let is_taken = aspace_map(space, BASE + PAGE_SIZE_4K, PAGE_SIZE_4K, data);
+    assert!(is_taken && !hold.map(space), "text: self-test failed: it is mapped over a page");
+    let is_free = aspace_map(space, BASE, PAGE_SIZE_4K, data);
+    assert!(is_free, "text: self-test failed: a part of it stays mapped");
+    aspace_free(space);
+    drop(hold);
+
+    let left = pagealloc::usage_bytes().0;
+    assert!(left == used, "text: self-test failed: {left:#x} bytes used, not {used:#x}");
+    port::println!("text: self-test ok");
+}
+
+/// A file without an end that holds one byte, over and over.
+struct Repeated(u8);
+
+impl port::proc::Image for Repeated {
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> port::Result<usize> {
+        buf.fill(self.0);
+        Ok(buf.len())
+    }
+}
+
+/// Check that `space` maps two pages of text with `len` bytes of `byte` and then zeroes, which
+/// user mode can execute and nobody can write, and return the pages.
+fn selftest_text(space: AddrSpace, byte: u8, len: usize) -> [PhysAddr; 2] {
+    let base = port::segment::UZERO;
+    let status = port::arch::splhi();
+    port::arch::aspace_switch(space);
+    let pages = [0, 1].map(|page| {
+        let va = base + page * PAGE_SIZE_4K;
+        let leaf = user_leaf_entry(va).expect("text: self-test failed: a page is gone");
+        let mapped = vm::Entry::ro_user_data().with_uxn(false).with_page_or_table(true);
+        let is_text = leaf.with_phys_addr(PhysAddr::new(0)) == mapped.with_shared(true);
+        assert!(is_text, "text: self-test failed: page {page} is mapped as {leaf:?}");
+        leaf.phys_addr()
+    });
+    // SAFETY: both pages are mapped readable in the space, which stays loaded while interrupts
+    // are masked, and nobody writes them.
+    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, 2 * PAGE_SIZE_4K) };
+    let is_right = bytes.iter().enumerate().all(|(at, &b)| b == if at < len { byte } else { 0 });
+    port::arch::splx(status);
+    assert!(is_right, "text: self-test failed: wrong bytes");
+    pages
+}
+
 /// Write `byte` in a page of the self-test, the one numbered `page`, as the process of
 /// `space` would, and return the page that has it then and the byte that was there.
 fn selftest_write(space: AddrSpace, page: usize, byte: u8) -> (PhysAddr, u8) {
@@ -868,7 +923,6 @@ pub unsafe extern "Rust" fn arch_aspace_switch(aspace: usize) {
     let status = port::arch::splhi();
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);
-    invalidate_stale_text();
     port::arch::splx(status);
 }
 

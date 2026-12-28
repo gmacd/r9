@@ -1,7 +1,9 @@
 use super::sched::proc_start;
+use super::text::Hold;
 use super::*;
 use crate::arch::{
-    Forked, aspace_fork_pages, aspace_make, fork_state, fork_state_free, kstack_alloc,
+    Forked, aspace_fork_pages, aspace_make, aspace_switch, fork_state, fork_state_free,
+    kstack_alloc,
 };
 use crate::devroot;
 
@@ -26,7 +28,6 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
-        proc.user_args = None;
         proc.user_state = None;
         proc.dying = false;
         proc.notes = None;
@@ -52,45 +53,16 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
     })
 }
 
-/// Make a user process running at the user address `entry` with the user
-/// stack pointer `sp`, in the address space `aspace` with the segments
-/// `segments` and the file-descriptor group `fdg`, entering user mode with
-/// no arguments: the entry takes a count of zero in x0 and a null
-/// pointer in x1.  The group is set before the process is queued, so it
-/// holds its descriptors when it first runs; a process made without one
-/// holds none.  The process starts at `/` as its current directory and
+/// Make a user process that runs `loaded` with the file-descriptor group `fdg`, whose
+/// first run enters the machine's user mode through [`crate::arch::enter_user_args`].  No
+/// exec gave it its arguments, so it has none to show.  The group is set before the
+/// process is queued, so it holds its descriptors when it first runs; a process made
+/// without one holds none.  The process starts at `/` as its current directory and
 /// with a fresh boot name space, an empty environment and a note group of its
 /// own.  The process is ready to run as soon as this returns.
-/// Panics when the table, the kernel stacks or the heap are exhausted.
-pub fn uproc(
-    name: &str,
-    aspace: AddrSpace,
-    segments: Segments,
-    entry: usize,
-    sp: usize,
-    fdg: Option<Arc<FdGroup>>,
-) -> Pid {
-    uproc_args(name, aspace, segments, entry, sp, fdg, None)
-}
-
-/// Make a user process running at the user address `entry` with the user
-/// stack pointer `sp`, in the address space `aspace` with the segments
-/// `segments` and the file-descriptor group `fdg`, whose first run enters
-/// the machine's user mode through [`crate::arch::enter_user_args`] with
-/// `args`, the argument count and the address of the argument array the
-/// entry takes in x0 and x1, or with no arguments when `args` is `None`.
-/// The rest is as [`uproc`] says.
 /// Panics when the table, the kernel stacks or the heap are exhausted, so no
 /// system call makes a process this way.
-pub fn uproc_args(
-    name: &str,
-    aspace: AddrSpace,
-    segments: Segments,
-    entry: usize,
-    sp: usize,
-    fdg: Option<Arc<FdGroup>>,
-    args: Option<(usize, usize)>,
-) -> Pid {
+pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pid {
     let cwd = devroot::root().expect("uproc: out of memory");
     let ns = crate::namespace::boot().expect("uproc: out of memory");
     let env = EnvGroup::new().expect("uproc: out of memory");
@@ -111,8 +83,12 @@ pub fn uproc_args(
         proc.args = Args::new();
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
-        proc.user_entry = Some((entry, sp));
-        proc.user_args = args;
+        proc.user_entry = Some(UserEntry {
+            entry: loaded.entry,
+            sp: loaded.sp,
+            argc: loaded.argc,
+            argv: loaded.argv,
+        });
         proc.user_state = None;
         proc.dying = false;
         proc.notes = Some(notes);
@@ -124,8 +100,9 @@ pub fn uproc_args(
         proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
-        proc.segments = segments;
-        proc.aspace = Some(aspace);
+        proc.segments = loaded.segments;
+        proc.aspace = Some(loaded.aspace);
+        proc.text = loaded.text;
         proc.fdg = fdg;
         proc.cwd = Some(cwd);
         proc.ns = Some(ns);
@@ -208,23 +185,22 @@ pub fn regroup(flags: u64) -> crate::Result<()> {
 }
 
 /// Make a new address space with the pages of `from`, the running process's, each of
-/// which is copied when one of them first writes it, or give `None` with nothing left of
-/// it when the machine has no space or page for it.  The machine takes a few pages at a
-/// time and interrupts come in between, so a large program holds off nobody.  Neither
-/// space changes meanwhile: the process is in this call, and nobody else knows the new one.
-fn fork_aspace(from: AddrSpace) -> Option<AddrSpace> {
+/// which is copied when one of them first writes it, and with its text `text`, or give `None`
+/// with nothing left of it when the machine has no space or page for it.  The machine takes a
+/// few pages at a time and interrupts come in between, so a large program holds off nobody.
+/// Neither space changes meanwhile: the process is in this call, and nobody else knows the new one.
+fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
     let to = aspace_make()?;
-    let mut at = 0;
-    loop {
-        match aspace_fork_pages(from, to, at) {
-            Forked::To(next) => at = next,
-            Forked::All => return Some(to),
-            Forked::Failed => {
-                discard_aspace(to);
-                return None;
-            }
-        }
+    let mut forked = Forked::To(0);
+    while let Forked::To(at) = forked {
+        forked = aspace_fork_pages(from, to, at);
     }
+    if forked == Forked::Failed || !text.is_none_or(|text| text.map(to)) {
+        discard_aspace(to);
+        return None;
+    }
+    aspace_switch(from);
+    Some(to)
 }
 
 /// Make a child of the running process that is a copy of it: a copy of
@@ -241,7 +217,8 @@ fn fork_aspace(from: AddrSpace) -> Option<AddrSpace> {
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  It shares the memory the caller has attached, at the same addresses.
+/// own.  It shares the text the caller runs and the memory it has attached, at the same
+/// addresses.
 /// It has the caller's name and arguments until it execs.  It has the
 /// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
@@ -252,16 +229,17 @@ fn fork_aspace(from: AddrSpace) -> Option<AddrSpace> {
 /// returned.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, mut child_cwd) = with_table(|table| {
-        let idx = table.slot_of(me).expect("rfork: process has no slot");
-        (table.procs[idx].aspace, table.procs[idx].segments, table.procs[idx].cwd.clone())
+    let (parent_aspace, parent_segments, mut child_text, mut child_cwd) = with_table(|table| {
+        let proc = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
+        (proc.aspace, proc.segments, proc.text.clone(), proc.cwd.clone())
     });
     let Some(parent_aspace) = parent_aspace else {
         return Err("rfork: the caller has no address space");
     };
     let mut groups = Groups::new(flags)?;
     let mut child_notes = Some(note::Notes::new()?);
-    let child_aspace = fork_aspace(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let child_aspace = fork_aspace(parent_aspace, child_text.as_ref())
+        .ok_or("rfork: cannot copy the address space")?;
     let mut child_attached = attach::share(parent_aspace, child_aspace)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
@@ -299,7 +277,6 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;
-        proc.user_args = None;
         proc.user_state = Some(child_state);
         crate::arch::fp_save(&mut proc.fp);
         proc.dying = false;
@@ -314,6 +291,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.stack = Some(stack);
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
+        proc.text = child_text.take();
         proc.attached = core::mem::take(&mut child_attached);
         proc.cwd = child_cwd.take();
         groups.swap(proc);
@@ -329,6 +307,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             drop((groups, child_cwd, child_notes));
             fork_state_free(child_state);
             attach::discard_child(child_attached, child_aspace);
+            drop(child_text);
             Err(err)
         }
     }

@@ -256,10 +256,10 @@ pub(super) extern "C" fn proc_start() -> ! {
     let start = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("proc_start: unknown process");
         let proc = &mut table.procs[idx];
-        let start = match (proc.entry, proc.user_entry, proc.user_state, proc.user_args) {
-            (Some((entry, arg)), None, None, None) => Start::Kernel(entry, arg),
-            (None, Some((entry, sp)), None, args) => Start::User(entry, sp, args),
-            (None, None, Some(state), None) => Start::UserState(state),
+        let start = match (proc.entry, proc.user_entry, proc.user_state) {
+            (Some((entry, arg)), None, None) => Start::Kernel(entry, arg),
+            (None, Some(entry), None) => Start::User(entry),
+            (None, None, Some(state)) => Start::UserState(state),
             _ => panic!("proc_start: process without an entry"),
         };
         proc.user_state = None;
@@ -271,22 +271,11 @@ pub(super) extern "C" fn proc_start() -> ! {
             entry(arg);
             exit(pid);
         }
-        Start::User(entry, sp, args) => {
-            // The scheduler loaded the process's address space before the
-            // switch here, so `entry` and `sp` name addresses mapped in it:
-            // user mode starts with interrupts enabled and every general
-            // register cleared, except
-            // that a process carrying arguments takes the count in x0 and the
-            // pair array's address in x1.
-            // SAFETY: as `crate::arch::enter_user`'s and
-            // `crate::arch::enter_user_args`'s safety comments say.
-            unsafe {
-                match args {
-                    None => crate::arch::enter_user(entry, sp),
-                    Some((argc, argv)) => crate::arch::enter_user_args(entry, sp, argc, argv),
-                }
-            };
-            unreachable!("enter_user returned to the kernel");
+        Start::User(UserEntry { entry, sp, argc, argv }) => {
+            // SAFETY: the scheduler loaded the process's address space before the
+            // switch here, and whoever made the process gave addresses mapped in it.
+            unsafe { crate::arch::enter_user_args(entry, sp, argc, argv) };
+            unreachable!("enter_user_args returned to the kernel");
         }
         Start::UserState(state) => {
             // SAFETY: as `crate::arch::enter_user_state`'s safety comment
@@ -298,12 +287,10 @@ pub(super) extern "C" fn proc_start() -> ! {
 }
 
 /// What a process's first run does: run a kernel function with an
-/// argument, enter user mode at an address and stack pointer — carrying the
-/// argument count and the address of the argument array in x0 and x1 when
-/// it holds them — or enter user mode from a saved state.
+/// argument, start a program, or enter user mode from a saved state.
 enum Start {
     Kernel(fn(usize), usize),
-    User(usize, usize, Option<(usize, usize)>),
+    User(UserEntry),
     UserState(usize),
 }
 

@@ -9,6 +9,7 @@ qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
 fork: self-test ok
+text: self-test ok
 user: self-test ok
 init: starting rc
 selftest: hello

@@ -147,6 +147,11 @@ impl Dev for Devroot {
         dev::length_in_stat(self, chan)
     }
 
+    /// The archive never changes, so the one version its files have stands for their bytes.
+    fn version(&self, chan: &Chan) -> Option<u32> {
+        Some(chan.qid().version)
+    }
+
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         match place(chan.qid())? {
             Place::BootFile(..) if mode == OREAD || mode == OEXEC => {}
@@ -298,6 +303,19 @@ mod tests {
         let mut out = [0u8; 4096];
         let size = crate::bootfs::Writer::new(&mut out, entries).build().expect("the image packs");
         set_boot(image.get_or_init(|| out[..size].to_vec()));
+    }
+
+    /// The files of the archive have a version, since they never change, and those of the
+    /// devices whose files do without counting it, or count it for one group, have none.
+    #[test]
+    fn only_a_file_that_is_known_by_its_version_has_one() {
+        let chan = |dev, path| Chan::new(dev, Qid { path, version: 0, ty: 0 }, b"file").unwrap();
+        for dev in 0..dev::DEVICES.len() {
+            let want = (dev == dev::ROOT).then_some(0);
+            if dev != dev::MOUNT {
+                assert_eq!(dev::version(&chan(dev, BOOT_FILE_BASE)), want, "device {dev}");
+            }
+        }
     }
 
     /// The size a stat record of `name` encodes to: the header, the name

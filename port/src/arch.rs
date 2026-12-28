@@ -156,6 +156,8 @@ unsafe extern "Rust" {
     fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool;
     fn arch_page_alloc() -> u64;
     fn arch_page_free(page: u64);
+    fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize);
+    fn arch_pages_to_text(pages: *const u64, count: usize);
     fn arch_aspace_share(
         aspace: usize,
         base: usize,
@@ -167,11 +169,9 @@ unsafe extern "Rust" {
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
     fn arch_own_page(addr: usize) -> Owned;
-    fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
-    fn arch_enter_user(entry: usize, sp: usize);
     fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize);
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
@@ -364,6 +364,19 @@ unsafe fn arch_page_free(page: u64) {
 }
 
 #[cfg(test)]
+unsafe fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    let src = unsafe { core::slice::from_raw_parts(src, len) };
+    crate::testspace::page_write(page, offset, src);
+}
+
+#[cfg(test)]
+unsafe fn arch_pages_to_text(pages: *const u64, count: usize) {
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    crate::testspace::pages_to_text(unsafe { core::slice::from_raw_parts(pages, count) });
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_share(
     aspace: usize,
     base: usize,
@@ -374,15 +387,18 @@ unsafe fn arch_aspace_share(
 ) -> bool {
     // SAFETY: the caller's slice names these pages for the length of the call.
     let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    let status = splhi();
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
-    crate::testspace::share(aspace, base, pages, perms, is_uncached)
+    let mapped = crate::testspace::share(aspace, base, pages, perms, is_uncached);
+    splx(status);
+    mapped
 }
 
 #[cfg(test)]
 unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
     // SAFETY: the caller's slice names these bytes for the length of the call.
     let src = unsafe { core::slice::from_raw_parts(src, len) };
-    crate::testspace::fill(aspace, addr, src, false)
+    crate::testspace::fill(aspace, addr, src)
 }
 
 #[cfg(test)]
@@ -401,15 +417,6 @@ unsafe fn arch_own_page(addr: usize) -> Owned {
     let owned = loaded.map_or(Owned::Yes, |aspace| crate::testspace::own_page(aspace.0, addr));
     splx(status);
     owned
-}
-
-/// The machine takes the masking of this one from its caller.
-#[cfg(test)]
-unsafe fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
-    assert!(!islo(), "text filled with interrupts enabled");
-    // SAFETY: the caller's slice names these bytes for the length of the call.
-    let src = unsafe { core::slice::from_raw_parts(src, len) };
-    crate::testspace::fill(aspace, addr, src, true)
 }
 
 /// The number the machine knows `aspace` by, for a test to look at its pages.
@@ -536,9 +543,6 @@ pub(crate) fn fp_for_test() -> Option<u64> {
     words.iter().all(|&word| word == words[0]).then_some(words[0])
 }
 
-#[cfg(test)]
-unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
-
 /// Run `f` when this thread next enters a program with [`enter_user_args`],
 /// before the unwinding that ends the call there frees anything.
 #[cfg(test)]
@@ -645,8 +649,9 @@ pub fn aspace_make() -> Option<AddrSpace> {
     if aspace == NO_AS { None } else { Some(AddrSpace(aspace)) }
 }
 
-/// Map zeroed pages for `[base, base + len)` in `aspace` with `perms`, or
-/// `false` when the machine cannot map the range.
+/// Map zeroed pages for `[base, base + len)` in `aspace` with `perms`, which do not
+/// execute, or `false` when the machine cannot map the range.  Text comes by
+/// [`aspace_share`].
 pub fn aspace_map(
     aspace: AddrSpace,
     base: usize,
@@ -674,11 +679,30 @@ pub fn page_free(page: u64) {
     unsafe { arch_page_free(page) };
 }
 
+/// Write `src` at `offset` in `page`, which [`page_alloc`] gave and no address space maps
+/// yet.  The bytes must fit there.
+pub fn page_write(page: u64, offset: usize, src: &[u8]) {
+    assert!(offset + src.len() <= crate::mem::PAGE_SIZE_4K, "arch: a write past a page");
+    // SAFETY: the page is the caller's alone, and the slice names the bytes for the length
+    // of the call.
+    unsafe { arch_page_write(page, offset, src.as_ptr(), src.len()) };
+}
+
+/// Have every CPU see what was written in `pages`, which [`page_alloc`] gave, as the
+/// instructions there, once it has next entered user mode.  This is done after the last
+/// write and before an address space maps them to execute.
+pub fn pages_to_text(pages: &[u64]) {
+    // SAFETY: the pages are the caller's, and the slice names them for the length of the
+    // call.
+    unsafe { arch_pages_to_text(pages.as_ptr(), pages.len()) };
+}
+
 /// Map `pages`, which [`page_alloc`] gave or, when `is_uncached`, which are the memory
 /// of a device, one after the other from `base` up in
 /// `aspace`, or map none and return `false` when the machine cannot.  `aspace` doesn't
 /// own them: a copy of it does not have them, and [`aspace_unmap`] and
-/// [`aspace_free`] don't free them.
+/// [`aspace_free`] don't free them.  Those to execute can't be written, and
+/// [`pages_to_text`] comes first.
 pub fn aspace_share(
     aspace: AddrSpace,
     base: usize,
@@ -727,17 +751,6 @@ pub fn own_page(addr: usize) -> Owned {
     unsafe { arch_own_page(addr) }
 }
 
-/// Fill the text of `aspace` at the user address `addr` with `src`: the
-/// instructions a user process will run, written into a text page that is
-/// read-only at every privilege level, or `false` when `addr` is not mapped
-/// in `aspace` as a page or the bytes do not fit in the page from `addr` on.
-pub fn aspace_fill_text(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
-    // SAFETY: the handle came from aspace_make and has not been freed, and
-    // the slice names the bytes this function may read for the length of the
-    // call.
-    unsafe { arch_aspace_fill_text(aspace.0, addr, src.as_ptr(), src.len()) }
-}
-
 /// Free `aspace` with every page and table it owns, a fixed number at most in
 /// each stretch with interrupts masked, for a caller that has them enabled.
 /// Nothing may use the handle afterwards.  No user address space is loaded when this returns, so
@@ -761,21 +774,6 @@ pub fn aspace_kernel() {
     // SAFETY: the machine state is the kernel's own, and the caller masks
     // interrupts across the switch.
     unsafe { arch_aspace_kernel() };
-}
-
-/// Enter the user mode at the user address `entry`, with the user stack
-/// pointer `sp`: interrupts are enabled there and every register is
-/// cleared.  This never returns to the caller: the machine runs user code
-/// until an exception takes it back to the kernel, which returns through the
-/// trap frame.
-///
-/// # Safety
-/// The process's user address space must be the one loaded, and `entry` and
-/// `sp` must name addresses mapped in it.
-pub unsafe fn enter_user(entry: usize, sp: usize) {
-    fp_clear();
-    // SAFETY: as the function's safety comment says.
-    unsafe { arch_enter_user(entry, sp) };
 }
 
 /// Enter the user mode at the user address `entry`, with the user stack

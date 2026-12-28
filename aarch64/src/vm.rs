@@ -191,8 +191,7 @@ impl Entry {
 
     /// A leaf entry for a user page EL0 can read and write: non-global and
     /// marked accessed, since the hardware does not set the access flag, and
-    /// executable by neither EL0 nor EL1; a text segment clears UXN to make
-    /// the page executable.
+    /// executable by neither EL0 nor EL1.
     pub fn rw_user_data() -> Self {
         Entry(0)
             .with_access_permission(AccessPermission::AllRw)
@@ -808,10 +807,9 @@ pub fn init_user_root_table(pa: PhysAddr) {
 }
 
 /// Map the page at `pa` at TMP_PAGE_VA read-write for long enough to run
-/// `f` on the mapped page, then unmap it again, for writing to a page that
-/// is read-only at every privilege level and so has no writable mapping of
-/// its own.  Interrupts are masked so that nothing else on this CPU can use
-/// TMP_PAGE_VA meanwhile.
+/// `f` on the mapped page, then unmap it again, for a page that nothing else
+/// maps, or that no mapping lets the kernel write.  Interrupts are masked so
+/// that nothing else on this CPU can use TMP_PAGE_VA meanwhile.
 pub fn with_tmp_page<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
     let va = TMP_PAGE_VA;
     let table = recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;

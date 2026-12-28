@@ -588,68 +588,6 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
     tpidr.wrapping_sub(port::mach::base()) / core::mem::size_of::<port::mach::Mach>()
 }
 
-/// Drop into user mode at `entry` with stack pointer `sp`: SP_EL0,
-/// TPIDR_EL0, ELR_EL1 and SPSR_EL1 are set, the general registers are
-/// zeroed, and `eret` lands in user mode with interrupts unmasked.
-/// Interrupts are masked first and stay masked until the `eret`: taking one
-/// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
-/// kernel address the interrupt returned to.  This never returns: the
-/// process's next run enters here again, and the first return to user mode
-/// leaves the kernel for good.
-#[cfg(not(test))]
-#[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_enter_user(entry: usize, sp: usize) {
-    // SAFETY: the machine operations are register writes and `eret` to the
-    // caller's target.  `entry` and `sp` are consumed into ELR_EL1 and
-    // SP_EL0 before the general registers are zeroed, so clearing them is
-    // safe, no interrupt can overwrite ELR_EL1 or SPSR_EL1 before the `eret`
-    // uses them, and SPSR_EL1's EL0t mode leaves interrupts unmasked.
-    unsafe {
-        asm!(
-            "msr DAIFSet, #2",
-            "msr sp_el0, {sp}",
-            "msr elr_el1, {entry}",
-            "mov x0, xzr",
-            "mov x1, xzr",
-            "mov x2, xzr",
-            "mov x3, xzr",
-            "mov x4, xzr",
-            "mov x5, xzr",
-            "mov x6, xzr",
-            "mov x7, xzr",
-            "mov x8, xzr",
-            "mov x9, xzr",
-            "mov x10, xzr",
-            "mov x11, xzr",
-            "mov x12, xzr",
-            "mov x13, xzr",
-            "mov x14, xzr",
-            "mov x15, xzr",
-            "mov x16, xzr",
-            "mov x17, xzr",
-            "mov x18, xzr",
-            "mov x19, xzr",
-            "mov x20, xzr",
-            "mov x21, xzr",
-            "mov x22, xzr",
-            "mov x23, xzr",
-            "mov x24, xzr",
-            "mov x25, xzr",
-            "mov x26, xzr",
-            "mov x27, xzr",
-            "mov x28, xzr",
-            "mov x29, xzr",
-            "mov x30, xzr",
-            "msr tpidr_el0, xzr",
-            "msr spsr_el1, xzr",
-            "eret",
-            sp = in(reg) sp,
-            entry = in(reg) entry,
-            options(noreturn),
-        );
-    }
-}
-
 /// Enter the user mode at `entry` with the stack pointer `sp`, starting the
 /// program with its arguments: the argument count goes to x0 and the user
 /// address of the (pointer, length) pair array to x1, every other general
@@ -824,7 +762,7 @@ pub unsafe extern "Rust" fn arch_fork_state_free(handle: usize) {
 /// registers are loaded, so the slot holds no state once the child runs
 /// it: the run that enters it frees the state, and a later reap finds
 /// none to free a second time.  Interrupts are masked first and stay
-/// masked until the `eret`, as [`arch_enter_user`] masks them: taking one
+/// masked until the `eret`, as [`arch_enter_user_args`] masks them: taking one
 /// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
 /// kernel address the interrupt returned to.
 #[cfg(not(test))]
@@ -850,7 +788,7 @@ pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
 /// reads its address before it writes them; the four system registers go
 /// first through x1, whose own value the last pair restores.  Interrupts
 /// are masked first and stay masked until the `eret`, as
-/// [`arch_enter_user`] masks them: taking one overwrites ELR_EL1 and
+/// [`arch_enter_user_args`] masks them: taking one overwrites ELR_EL1 and
 /// SPSR_EL1, and the `eret` would then go to the kernel address the
 /// interrupt returned to.  The frame's SPSR_EL1 is the parent's at the
 /// call — an EL0 mode with interrupts unmasked, since user mode cannot
@@ -926,7 +864,7 @@ pub unsafe extern "Rust" fn arch_user_sp(frame: usize) -> usize {
 
 /// Copy `frame` whole to `kept`, and change it so that the exception return enters
 /// `handler` with the stack pointer and first argument `sp` and the second `len`.
-/// SPSR_EL1 is that of [`arch_enter_user`]: EL0 with every interrupt unmasked.  The other
+/// SPSR_EL1 is that of [`arch_enter_user_args`]: EL0 with every interrupt unmasked.  The other
 /// general registers are zeroed, and TPIDR_EL0 stays.
 ///
 /// # Safety
@@ -1014,10 +952,6 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
 pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
     0
 }
-
-#[cfg(test)]
-#[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {}
 
 #[cfg(test)]
 #[unsafe(no_mangle)]

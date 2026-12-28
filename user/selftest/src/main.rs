@@ -43,6 +43,7 @@ mod ramfs;
 mod scripts;
 mod segments;
 mod shell;
+mod texts;
 mod vectors;
 mod windows;
 
@@ -292,6 +293,7 @@ fn check_all() {
     scripts::check();
     segments::check();
     forks::check();
+    texts::check();
     vectors::check();
     check_namespace();
     check_watchdog();

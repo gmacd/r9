@@ -1136,7 +1136,7 @@ impl KasmStep {
 }
 
 /// The slowest of port's unit tests under Miri, by what their names contain.
-const MIRI_PORT_PARTS: [&str; 3] = ["devmnt::", "proc::", "syscall::"];
+const MIRI_PORT_PARTS: [&str; 4] = ["devmnt::", "proc::tests::text::", "proc::", "syscall::"];
 
 /// Run tests for the current host toolchain.  The xtask tests need sockets and
 /// processes, which Miri lacks, so they are left out when running under it.

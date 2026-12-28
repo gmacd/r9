@@ -222,6 +222,7 @@ fn boot_process(_arg: usize) {
     preempt_selftest();
     addrspace_selftest();
     aspace::selftest();
+    aspace::text_selftest();
     user_selftest();
     boot_init();
 }
@@ -271,20 +272,11 @@ fn boot_init() {
     let Some(init) = init else {
         panic!("init: the boot archive holds no bin/init");
     };
-    let loaded = match port::proc::load_image(&init, &[b"init"]) {
+    let loaded = match port::proc::load_image(&init, None, &[b"init"]) {
         Ok(loaded) => loaded,
         Err(err) => panic!("init: cannot load: {err}"),
     };
-    let (entry, sp, argc, argv) = (loaded.entry, loaded.sp, loaded.argc, loaded.argv);
-    let pid = port::proc::uproc_args(
-        "init",
-        loaded.aspace,
-        loaded.segments,
-        entry,
-        sp,
-        Some(init_fds()),
-        Some((argc, argv)),
-    );
+    let pid = port::proc::uproc_loaded("init", loaded, Some(init_fds()));
     let reason = match port::proc::wait(pid) {
         Ok((_pid, reason)) => reason,
         Err(err) => panic!("init: cannot wait: {err}"),
@@ -649,9 +641,7 @@ const USER_CODE_SLEEP: &[u8] = &[
 /// holding `data` at the page's end when it is given, and the user stack at
 /// the top of the user address space, and the process itself entering at
 /// the text with the stack pointer at the stack's top.  The mappings mask interrupts
-/// themselves; the text fill stays masked here, as the scheduler keeps them
-/// masked across a switch, so nothing runs under another space's table
-/// halfway through.  The process holds the descriptors of `fdg`, if any.
+/// themselves.  The process holds the descriptors of `fdg`, if any.
 fn user_selftest_proc(
     name: &str,
     code: &[u8],
@@ -682,14 +672,22 @@ fn user_selftest_proc(
         port::segment::Perms::of(port::segment::Kind::Stack),
     );
 
-    let mut mapped = port::arch::aspace_map(aspace, text.base, text.size(), text.perms)
-        && port::arch::aspace_map(aspace, stack.base, stack.size(), stack.perms);
+    let load = port::elf::Load {
+        vaddr: text.base,
+        mem_size: text.size(),
+        offset: 0,
+        file_size: code.len(),
+        flags: port::elf::PF_X,
+    };
+    let mut buf = [0u8; 64];
+    let hold = port::proc::text::Hold::read(&code, None, &[load], &mut buf)
+        .unwrap_or_else(|err| panic!("user: self-test failed: the text of {name}: {err}"));
+    let mut mapped =
+        hold.map(aspace) && port::arch::aspace_map(aspace, stack.base, stack.size(), stack.perms);
     if let Some(seg) = data_seg {
         mapped &= port::arch::aspace_map(aspace, seg.base, seg.size(), seg.perms);
     }
-    let status = port::arch::splhi();
-    let mut filled = port::arch::aspace_fill_text(aspace, text.base, code);
-    port::arch::splx(status);
+    let mut filled = true;
     if let (Some(seg), Some(bytes)) = (data_seg, data) {
         filled &= port::arch::aspace_copy_in(aspace, seg.top - bytes.len(), bytes);
     }
@@ -704,7 +702,17 @@ fn user_selftest_proc(
         assert!(segments.push(seg).is_ok(), "user: self-test failed: the data segment of {name}");
     }
     assert!(segments.push(stack).is_ok(), "user: self-test failed: the stack segment of {name}");
-    port::proc::uproc(name, aspace, segments, text.base, stack.top, fdg)
+    let loaded = port::proc::Loaded {
+        aspace,
+        text: Some(hold),
+        segments,
+        entry: text.base,
+        sp: stack.top,
+        argc: 0,
+        argv: 0,
+        args: port::proc::Args::join(&[]),
+    };
+    port::proc::uproc_loaded(name, loaded, fdg)
 }
 
 /// The user self-test: a kernel process makes six user processes from

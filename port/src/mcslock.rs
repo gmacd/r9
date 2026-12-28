@@ -157,7 +157,10 @@ impl<T> IrqLock<T> {
     /// lock and restore the interrupt state.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         #[cfg(test)]
-        assert!(!tests::IS_IN_LEAF.get(), "a lock is taken under one that is a leaf");
+        assert!(
+            !tests::IS_IN_LEAF.get() || std::thread::panicking(),
+            "a lock is taken under one that is a leaf"
+        );
         let status = crate::arch::splhi();
         let result = self.lock.with(f);
         crate::arch::splx(status);
