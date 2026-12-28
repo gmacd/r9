@@ -162,7 +162,7 @@ Second boot, which read both controllers, stopped them, reset them and read thei
 
 Third boot, the same kernel, with a mouse in one of the sockets:
 - **The mouse is on port 1 of the first controller, 0x1f_0020_0000**, at full speed: PORTSC
-  0x0020_0603 from the firmware, 0x0002_06e1 after r9's reset. Which socket that is hasn't been
-  written down yet.
+  0x0020_0603 from the firmware, 0x0002_06e1 after r9's reset. It was in the third USB socket
+  from the left, looking at the back of the machine. The other sockets haven't been tried.
 - The keyboard is where it was, and the other two USB 2 ports are empty. So the two devices are on
   different controllers, and r9 has to drive both.

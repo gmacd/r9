@@ -1,6 +1,6 @@
 use super::*;
 use crate::proc::{kproc, lock_for_test, reset_for_test};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// A disk in memory that keeps what it was asked: whether it was a write, the sector and
 /// the bytes.
@@ -366,8 +366,9 @@ fn ctl_is_read_in_pieces() {
 #[test]
 fn a_partition_is_its_sectors() {
     let _guard = setup();
-    for sector_size in [512, 4096] {
-        let disk = Box::leak(Box::new(Memory::new(16, sector_size)));
+    static DISKS: [OnceLock<Memory>; 2] = [const { OnceLock::new() }; 2];
+    for (disk, sector_size) in DISKS.iter().zip([512, 4096]) {
+        let disk = disk.get_or_init(|| Memory::new(16, sector_size));
         let device = Disks::new();
         device.register(disk).unwrap();
         check_sectors(&device, disk, sector_size);

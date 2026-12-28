@@ -14,6 +14,7 @@ use std::vec::Vec;
 
 use ninep::{DMDIR, Stat};
 
+use super::{Random, steps};
 use crate::*;
 
 pub(super) const BY: By<'static> = By { uid: "ken", time: 77 };
@@ -188,8 +189,8 @@ pub(super) fn scan(image: &[Box<Block>]) -> Result<Scan, String> {
             let Some(&block) = maps[&dir].get(&index) else {
                 continue;
             };
-            for slot in 0..15 {
-                let raw = &image[block as usize][slot * 264..(slot + 1) * 264];
+            for slot in 0..8 {
+                let raw = &image[block as usize][slot * 512..(slot + 1) * 512];
                 let ino = word(raw, 0);
                 if ino == 0 {
                     continue;
@@ -421,10 +422,10 @@ fn compare(found: &Scan, before: &Tree, after: &Tree) -> Result<(), String> {
                 new.len()
             ));
         }
-        for (i, block) in bytes.chunks(BLOCK).enumerate() {
-            let at = i * BLOCK..i * BLOCK + block.len();
-            if *block != old[at.clone()] && *block != new[at] {
-                return Err(format!("{path}: block {i} is neither old nor new"));
+        for (i, sector) in bytes.chunks(SECTOR).enumerate() {
+            let at = i * SECTOR..i * SECTOR + sector.len();
+            if *sector != old[at.clone()] && *sector != new[at] {
+                return Err(format!("{path}: sector {i} is neither old nor new"));
             }
         }
     }
@@ -452,6 +453,20 @@ fn crash_findings(tape: &mut Tape) -> Result<Summary, String> {
         Some(finding) => Err(format!("found {finding:?}")),
         None => Ok(summary),
     }
+}
+
+/// The writes `log` to `image` with the steps of each.
+fn in_steps(image: &[Box<Block>], log: Vec<(u32, Box<Block>)>) -> Vec<(u32, Box<Block>)> {
+    let mut now = BTreeMap::new();
+    let mut all = Vec::new();
+    let mut random = Random::new(log.len() as u64);
+    for (at, data) in log {
+        let old = now.get(&at).unwrap_or(&image[at as usize]);
+        let steps = steps(old, &data, &mut random);
+        all.extend(steps.into_iter().map(|step| (at, Box::new(step))));
+        now.insert(at, data);
+    }
+    all
 }
 
 /// How much of what a crash can leave has been seen.
@@ -495,7 +510,7 @@ fn judge(
     grown(&image, before, after, ids, false, tally).map_err(|err| format!("unrepaired: {err}"))?;
     let mut memory = scratch(&mut tape);
     repair(&mut tape, &mut memory, |_| {}).map_err(|err| format!("repair: {err}"))?;
-    let writes = core::mem::take(&mut tape.reel().log);
+    let writes = in_steps(&image, core::mem::take(&mut tape.reel().log));
     let mut partial = image;
     for (block, data) in &writes {
         settle(&partial, before, after)?;
@@ -623,7 +638,7 @@ pub(super) fn enumerate(name: &str, count: u32, from: usize, full: usize, ops: &
         if i < from {
             continue;
         }
-        let writes = core::mem::take(&mut run.tape.reel().log);
+        let writes = in_steps(&image, core::mem::take(&mut run.tape.reel().log));
         for (cut, (block, data)) in writes.iter().enumerate() {
             if (i + cut).is_multiple_of(CUTS) {
                 judge(image.clone(), &before, &run.tree, &given, &mut tally).unwrap_or_else(
@@ -1089,4 +1104,68 @@ fn goes_on_after_a_failed_read() {
         }
     }
     std::println!("{failed} failed reads");
+}
+
+/// A write that a failed read ends may have changed the file, whose version says so.
+#[test]
+fn a_write_that_ends_early_raises_the_version() {
+    let by = By { uid: "none", time: 1 };
+    let mut fs = Fs::mount({
+        let mut tape = Tape::blank(96);
+        crate::format(&mut tape, by).unwrap();
+        tape
+    })
+    .unwrap();
+    let id = fs.create(ROOT, "a", 0o644, by).unwrap();
+    fs.write(id, 0, &[1; 16 * BLOCK], by).unwrap();
+    let start = fs.into_device().image();
+    let mut changed = 0;
+    for bad in 1.. {
+        let tape = Tape::new(start.clone());
+        let mut fs = Fs::mount(tape.clone()).unwrap();
+        let look = |fs: &mut Fs<Tape>| {
+            let (mut stat, mut data) = ([0; 200], vec![0; 16 * BLOCK]);
+            let len = fs.stat(id, &mut stat).unwrap();
+            assert_eq!(fs.read(id, 0, &mut data).unwrap(), data.len());
+            (Stat::decode(&stat[..len]).unwrap().qid.version, data)
+        };
+        let before = look(&mut fs);
+        tape.reel().reads = 0;
+        tape.reel().bad_read = bad;
+        let result = fs.write(id, 0, &[2; 15 * BLOCK + 9], by);
+        tape.reel().bad_read = 0;
+        if result.is_ok() {
+            break;
+        }
+        let after = look(&mut fs);
+        assert!(after.1 == before.1 || after.0 != before.0, "read {bad} fails");
+        changed += usize::from(after.1 != before.1);
+    }
+    assert!(changed > 0, "no write ended early");
+}
+
+/// A write that the disk fails ends all changes, so what the version of a file says can't be kept,
+/// and each has 0, which stands for no contents.
+#[test]
+fn a_stopped_disk_gives_no_versions() {
+    let tape = {
+        let mut tape = Tape::blank(96);
+        crate::format(&mut tape, BY).unwrap();
+        tape
+    };
+    let mut fs = Fs::mount(tape.clone()).unwrap();
+    let id = fs.create(ROOT, "a", 0o644, BY).unwrap();
+    fs.write(id, 0, &[1; 3 * BLOCK], BY).unwrap();
+    let versions = |fs: &mut Fs<Tape>| {
+        let (mut stat, mut entry) = ([0; 200], [0; 200]);
+        let stat_len = fs.stat(id, &mut stat).unwrap();
+        let (entry_len, _) = fs.read_dir(ROOT, 0, &mut entry).unwrap();
+        let version = |bytes: &[u8]| Stat::decode(bytes).unwrap().qid.version;
+        [fs.qid(id).unwrap().version, version(&stat[..stat_len]), version(&entry[..entry_len])]
+    };
+    assert_eq!(versions(&mut fs), [1; 3]);
+    tape.reel().left = 1;
+    assert!(fs.write(id, 0, &[2; 3 * BLOCK], BY).is_err());
+    tape.reel().left = usize::MAX;
+    assert_eq!(versions(&mut fs), [0; 3]);
 }
