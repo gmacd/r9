@@ -145,9 +145,12 @@ On the Pi 500+ at 1920x1080, 2026-12-28, 300 frames of `fbflip` in each window:
 | Two, 960x540, and one busy program | 2.6 ms | 60; 10 and 15 before |
 | Two, 960x540, and two busy programs | 2.6 ms | 60; 7.5 before |
 
-The last two are why the run queue is in two parts: a process that has slept since it
-last used up a slice goes ahead of those that have not, and cuts their slices short. One
-that has waited 100 ms goes ahead of all, for a whole slice. A slice is two ticks.
+Ten busy programs change nothing either.
+
+The busy ones are why the run queue is in two parts: a process that has slept since it
+last used up a slice goes ahead of those that have not, and cuts their slices short. When
+those got less than 10 ms between them for 100 ms, one of them goes ahead for a whole
+slice. A slice is two ticks.
 
 ## Steps
 

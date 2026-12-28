@@ -5,42 +5,67 @@ use crate::arch::{
     fork_state_free, kstack_release,
 };
 
-/// How long the processes that have used up their slices wait, in nanoseconds, before one
-/// of them goes ahead of those that have not.
+/// How long the processes that have used up their slices may go without [`SHARE_NS`], in
+/// nanoseconds, before one of them goes ahead of those that have not.
 pub(super) const PATIENCE_NS: u64 = 100_000_000;
+
+/// The time the processes that have used up their slices get in every [`PATIENCE_NS`] at
+/// least, between them.
+pub(super) const SHARE_NS: u64 = 10_000_000;
 
 /// The ready processes, in two queues, each the oldest first.  Those that have used up a
 /// slice and not slept since are in `spent`, and run when `fresh` is empty.  So a program
 /// that waits for something runs soon after it comes, whatever else computes.
 ///
-/// A wake cuts the slice of a process of `spent` short.  When none of them has had a whole
-/// slice for [`PATIENCE_NS`], the first goes ahead of `fresh` and has one.  They share
-/// that, so with `n` of them each gets on at least every `n` times that long, and `fresh`
-/// has its turn in between.  A process that holds a lock may be one of them, and whoever
-/// waits for the lock then waits as long.
+/// A wake cuts the slice of a process of `spent` short, so they get what is left between
+/// the others.  When that was less than [`SHARE_NS`] for [`PATIENCE_NS`], the first goes
+/// ahead of `fresh` for a whole slice, and then `fresh` has its turn.  With `n` of them one
+/// may have to wait `n` times that long.  It may hold a lock, and whoever waits
+/// for the lock then waits as long.
 pub(crate) struct RunQueue {
     fresh: Ring,
     spent: Ring,
-    /// When a process of `spent` last had a whole slice, or the first of them came.
-    spent_since: u64,
+    /// When the processes of `spent` last had their share, or the first of them came.
+    share_since: u64,
+    /// How long they have run since then, in nanoseconds.
+    share: u64,
+    /// When the process that runs was taken off.
+    popped_at: u64,
 }
 
 impl RunQueue {
     pub(super) const fn new() -> RunQueue {
-        RunQueue { fresh: Ring::new(), spent: Ring::new(), spent_since: 0 }
+        RunQueue { fresh: Ring::new(), spent: Ring::new(), share_since: 0, share: 0, popped_at: 0 }
     }
 
     /// Take the process to run next, and say whether it goes ahead for the long wait.
     pub(super) fn pop(&mut self, now: u64) -> Option<(Pid, bool)> {
-        let is_due = now.saturating_sub(self.spent_since) >= PATIENCE_NS;
+        self.popped_at = now;
+        let is_due = now.saturating_sub(self.share_since) >= PATIENCE_NS;
         if self.fresh.len > 0 && (self.spent.len == 0 || !is_due) {
             return self.fresh.pop().map(|pid| (pid, false));
         }
         let goes_ahead = self.fresh.len > 0;
         if goes_ahead {
-            self.spent_since = now;
+            self.start_share(now);
         }
         self.spent.pop().map(|pid| (pid, goes_ahead))
+    }
+
+    /// Put the running process `pid` in `spent`, where it was before if `was_spent`.
+    fn push_spent(&mut self, pid: Pid, was_spent: bool, now: u64) {
+        if was_spent {
+            self.share += now.saturating_sub(self.popped_at);
+        }
+        if self.share >= SHARE_NS || (!was_spent && self.spent.len == 0) {
+            self.start_share(now);
+        }
+        self.spent.push(pid);
+    }
+
+    fn start_share(&mut self, now: u64) {
+        self.share_since = now;
+        self.share = 0;
     }
 
     #[cfg(test)]
@@ -95,17 +120,12 @@ impl Table {
     }
 
     /// Put the running process, in the slot `idx`, behind those that have used up their
-    /// slices.  `had_slice` says that it has just had a whole one, and not that another
-    /// process cut it short.
-    fn requeue(&mut self, idx: usize, had_slice: bool) {
+    /// slices.
+    fn requeue(&mut self, idx: usize) {
         let proc = &mut self.procs[idx];
         proc.state = State::Ready;
         let was_spent = core::mem::replace(&mut proc.is_spent, true);
-        let starts_wait = if was_spent { had_slice } else { self.runq.spent.len == 0 };
-        if starts_wait {
-            self.runq.spent_since = crate::arch::monotonic_ns();
-        }
-        self.runq.spent.push(proc.pid);
+        self.runq.push_spent(proc.pid, was_spent, crate::arch::monotonic_ns());
     }
 }
 
@@ -116,7 +136,7 @@ pub fn yield_now() {
     TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("yield_now: unknown process");
         debug_assert!(table.procs[idx].state == State::Running);
-        table.requeue(idx, true);
+        table.requeue(idx);
     });
     sched();
 }
@@ -154,8 +174,7 @@ pub fn preempt_check() {
     let requeued = with_table(|table| {
         let idx = table.slot_of(pid).expect("preempt: unknown process");
         if table.procs[idx].state == State::Running {
-            let had_slice = mach().slice_ticks.load(Ordering::Relaxed) >= SLICE_TICKS;
-            table.requeue(idx, had_slice);
+            table.requeue(idx);
             true
         } else {
             false
