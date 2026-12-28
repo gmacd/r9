@@ -1,0 +1,76 @@
+//! Fetches and builds Doom, for `--doom`.  Its C is under the GPL, so it is kept out of the
+//! repository, in `target/doom`, and a kernel that has it must not be given away without it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const URL: &str = "https://github.com/ozkl/doomgeneric";
+const COMMIT: &str = "e257a09527062bfb986b6e5e0780839b6cbd5b71";
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// The C files at the pinned commit, fetched if they aren't there yet.
+pub fn source(workspace: &Path) -> Result<PathBuf> {
+    let dir = workspace.join("target/doom/doomgeneric");
+    if !dir.join(".git").exists() {
+        fs::create_dir_all(&dir)?;
+        git(&dir, &["init", "--quiet"])?;
+    }
+    if git(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().as_deref() != Some(COMMIT) {
+        println!("Fetching {URL} at {COMMIT}");
+        git(&dir, &["fetch", "--quiet", "--depth", "1", URL, COMMIT])?;
+        git(&dir, &["checkout", "--quiet", "--detach", COMMIT])?;
+    }
+    if !git(&dir, &["status", "--porcelain"])?.is_empty() {
+        return Err(
+            format!("{}: it was changed: remove it to fetch it again", dir.display()).into()
+        );
+    }
+    Ok(dir.join("doomgeneric"))
+}
+
+/// Run git on the repository in `dir`, and return what it prints.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(dir.join(".git")).arg("--work-tree").arg(dir).args(args);
+    let out = cmd.current_dir(dir).output().map_err(|err| format!("git: {err}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {}: {}", args[0], why.trim()).into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+}
+
+/// The game at `path`: its name in lower case, by which Doom knows it, and its bytes.
+pub fn game(path: &Path) -> Result<(String, Vec<u8>)> {
+    let name = path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase);
+    let name = name.filter(|name| name.ends_with(".wad"));
+    let name = name.ok_or_else(|| format!("{}: its name must end in .wad", path.display()))?;
+    let data = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if !data.starts_with(b"IWAD") {
+        return Err(format!("{}: not the data of a game", path.display()).into());
+    }
+    Ok((name, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+
+    #[test]
+    fn a_game_is_known_by_its_name_and_its_start() {
+        let dir = TestDir::new("doom-game");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let good = game(&write("DOOM1.WAD", b"IWAD1234")).unwrap();
+        assert_eq!(good, ("doom1.wad".to_string(), b"IWAD1234".to_vec()));
+        assert!(game(&write("other.wad", b"PWAD1234")).is_err());
+        assert!(game(&write("doom1.zip", b"IWAD")).is_err());
+        assert!(game(&dir.path().join("none.wad")).is_err());
+    }
+}

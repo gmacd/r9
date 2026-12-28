@@ -27,16 +27,23 @@ pub type Main = unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char) -> c_i
 ///
 /// `main` is a C program's, which keeps C's rules.
 pub unsafe fn run(main: Main) -> ! {
+    let (argc, argv) = arguments(libr9::args());
+    // SAFETY: these are the arguments as C has them.
+    exit(unsafe { main(argc, argv) })
+}
+
+/// `args` as C has them: their count, and a list of strings that ends in a null pointer.  They
+/// stay until the program ends.
+pub fn arguments<A: AsRef<str>>(args: impl Iterator<Item = A>) -> (c_int, *mut *mut c_char) {
     let mut argv = Vec::new();
-    for arg in libr9::args() {
-        let mut bytes = Vec::from(arg.as_bytes());
+    for arg in args {
+        let mut bytes = Vec::from(arg.as_ref().as_bytes());
         bytes.push(0);
         argv.push(bytes.leak().as_mut_ptr().cast::<c_char>());
     }
     let argc = argv.len() as c_int;
     argv.push(core::ptr::null_mut());
-    // SAFETY: the arguments end in zero bytes, the list in a null pointer, and both stay.
-    exit(unsafe { main(argc, argv.leak().as_mut_ptr()) })
+    (argc, argv.leak().as_mut_ptr())
 }
 
 /// End the program.  Its status is empty, which is success, for 0, and otherwise the number.
