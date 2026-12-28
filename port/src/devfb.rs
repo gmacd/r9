@@ -132,6 +132,15 @@ fn file_len(screen: Option<&Screen>, qid: Qid) -> u64 {
     }
 }
 
+/// What can be done with the file `qid` names: nothing with `fb` when there is no screen.
+fn perm_on(screen: Option<&Screen>, qid: Qid) -> u32 {
+    match qid.path {
+        ROOT_PATH => 0o555,
+        FB_PATH if screen.is_none() => 0,
+        _ => 0o666,
+    }
+}
+
 /// Where in memory a transfer of up to `len` bytes at `offset` is, and how many
 /// bytes of it are in `pixels`.
 fn transfer(pixels: VirtRange, offset: u64, len: usize) -> (*mut u8, usize) {
@@ -259,6 +268,17 @@ impl Dev for Framebuffer {
                 .map_err(|_| ERR_NOENT)?,
         };
         dev::record_with_len(dev::FB, qid, name, file_len(screen::get(), qid)).encode(buf)
+    }
+
+    fn perm(&self, qid: Qid) -> u32 {
+        perm_on(screen::get(), qid)
+    }
+
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        match chan.qid().path {
+            FB_PATH => Ok(file_len(screen::get(), chan.qid())),
+            _ => Err(ERR_UNSUPPORTED),
+        }
     }
 
     /// `OTRUNC` does nothing, because the screen has the length it has.
@@ -396,6 +416,8 @@ mod tests {
         assert_eq!(device.write_on(None, &chan(FBCTL_PATH), 0, b"double"), Err(ERR_NOSCREEN));
         assert_eq!(device.write_on(None, &chan(FB_PATH), 0, &[1]), Err(ERR_NOSCREEN));
         assert_eq!(file_len(None, CHILDREN[0].0), 0);
+        assert_eq!(CHILDREN.map(|(qid, _)| perm_on(None, qid)), [0, 0o666]);
+        assert_eq!(CHILDREN.map(|(qid, _)| perm_on(Some(&screen(None)), qid)), [0o666; 2]);
     }
 
     /// A device and its open files, on a screen.

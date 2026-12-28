@@ -505,15 +505,16 @@ fn a_process_reads_its_own_pid() {
 
 /// A child has the handler and none of the notes.  When it is made in a handler it is in
 /// that handler, and goes back to what that interrupted, with the error string of then.
+/// A process with a note to handle makes none.
 #[test]
 fn a_child_has_the_handler() {
     let _lock = crate::proc::lock_for_test();
     let mut page = UserPage::new(1024);
     let me = start(&mut page);
     call(NOTIFY, HANDLER);
-    note(me, "for the parent");
     let child = fork(0);
-    assert!(!crate::proc::has_note_for_test(child));
+    note(me, "for the parent");
+    failed_with(dispatch(RFORK, [RFPROC, 0, 0, 0, 0, 0], 1), ERR_INTERRUPTED);
 
     call(CLOSE, 9);
     let error = last_error();
@@ -521,7 +522,9 @@ fn a_child_has_the_handler() {
     go_back(&mut frame);
     noted_call(&mut frame, 2);
     assert_ne!(last_error(), error);
+    note(me, "for the parent too");
     let within = fork(0);
+    assert!(!crate::proc::has_note_for_test(within));
     let own = frame;
     for (pid, runs) in [(child, false), (within, true)] {
         set_running(pid);

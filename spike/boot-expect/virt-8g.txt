@@ -78,6 +78,14 @@ grep: ok
 sed: ok
 ed: ok
 rc: ok
+scripts: run ok
+scripts: refused ok
+scripts: groups ok
+scripts: union ok
+scripts: large fork ok
+scripts: shrunk fork ok
+scripts: stat ok
+scripts: seek ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

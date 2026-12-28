@@ -120,6 +120,25 @@ impl KStack {
     }
 }
 
+/// The pages of a stack, each from `allocate`, or `None` when one is not to be had, and
+/// then those before it go back through `free`.
+fn stack_pages(
+    mut allocate: impl FnMut() -> Option<PhysAddr>,
+    free: impl FnMut(PhysAddr),
+) -> Option<[PhysAddr; PAGES]> {
+    let mut pages = [PhysAddr::new(0); PAGES];
+    for i in 0..PAGES {
+        match allocate() {
+            Some(pa) => pages[i] = pa,
+            None => {
+                pages[..i].iter().copied().for_each(free);
+                return None;
+            }
+        }
+    }
+    Some(pages)
+}
+
 /// Allocate a kernel stack: reserve the next slot of the region, allocate
 /// four physical pages, and map them 4 KiB read-write and non-executable
 /// over the stack half of the slot, with the kernel page table.  The stack
@@ -127,16 +146,12 @@ impl KStack {
 pub fn alloc() -> Result<KStack> {
     let idx = reserve_slot()?;
 
-    let mut pages = [PhysAddr::new(0); PAGES];
-    for page in pages.iter_mut() {
-        match pagealloc::allocate_physpage() {
-            Ok(pa) => *page = pa,
-            Err(_) => {
-                release_slot(idx);
-                return Err("kstack: out of memory");
-            }
-        }
-    }
+    let allocate = || pagealloc::allocate_physpage().ok();
+    let free = |pa| drop(pagealloc::free_physpage(pa));
+    let Some(pages) = stack_pages(allocate, free) else {
+        release_slot(idx);
+        return Err("kstack: out of memory");
+    };
 
     let mapped = vm::with_kernel_pagetable(|table| {
         for (i, &pa) in pages.iter().enumerate() {
@@ -239,6 +254,23 @@ mod tests {
     /// Bit 14 of an address in a stack is set, and clear in the guard below
     /// it.
     const STACK_BIT: usize = 1 << 14;
+
+    /// A stack that finds only some of its pages gives back each of those once.
+    #[test]
+    fn a_stack_without_memory_keeps_no_page() {
+        for left in 0..=PAGES {
+            let mut free: std::vec::Vec<u64> = (1..=left as u64).collect();
+            let all = free.clone();
+            let free = core::cell::RefCell::new(&mut free);
+            let allocate = || free.borrow_mut().pop().map(PhysAddr::new);
+            let pages = stack_pages(allocate, |pa| free.borrow_mut().push(pa.addr()));
+            assert_eq!(pages.is_some(), left == PAGES);
+            if pages.is_none() {
+                free.borrow_mut().sort();
+                assert_eq!(**free.borrow(), all);
+            }
+        }
+    }
 
     /// Slots tile the region, each 32 KiB-aligned, with the stack in the
     /// upper half and the guard in the lower half.

@@ -223,6 +223,20 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
+    /// The permissions of the device's file `qid`, which its stat records show: what
+    /// can be done with it, since the device itself checks nothing against them.  The
+    /// default is a directory where no file can be made and a file that reads and
+    /// writes.
+    fn perm(&self, qid: Qid) -> u32 {
+        if qid.is_dir() { 0o555 } else { 0o666 }
+    }
+
+    /// How long the file `chan` names is now, or an error when the device knows no
+    /// length for it, which is the default.
+    fn length(&self, _chan: &Chan) -> crate::Result<u64> {
+        Err(ERR_UNSUPPORTED)
+    }
+
     /// Open the file `chan` names with `mode` and return the Chan to use.
     /// That is `chan`, or, for a file that stands for another one, a Chan
     /// that is open already and keeps the mode it has: the device must check
@@ -469,6 +483,19 @@ pub fn stat(chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.stat(chan, buf)
 }
 
+/// How long the file `chan` names is now, asking its device.  This may sleep.
+pub fn length(chan: &Chan) -> crate::Result<u64> {
+    DEVICES[chan.dev()].dev.length(chan)
+}
+
+/// The length in the stat record that `dev` gives for `chan`, for the
+/// [`length`](Dev::length) of a device whose records have it.
+pub(crate) fn length_in_stat(dev: &impl Dev, chan: &Chan) -> crate::Result<u64> {
+    let mut record = [0u8; RECORD_MAX];
+    let n = dev.stat(chan, &mut record)?;
+    Ok(ninep::Stat::decode(&record[..n])?.length)
+}
+
 /// Write the 9P2000 stat record of `chan` into `buf` with `name` in place of
 /// the name its device gives it: the file at a mount point is known by the
 /// path that reached it.
@@ -543,10 +570,10 @@ pub fn write(chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.write(chan, offset, buf)
 }
 
-/// The stat record of the file `name` on device `dev` with qid `qid`:
-/// the record every file of the spike carries — the qid, the name, the
-/// owner [`OWNER`], no times and no length, and the directory bit in the
-/// mode when the qid says directory.  Devices encode it with
+/// The stat record of the file `name` on device `dev` with qid `qid`: the
+/// device's letter as the type and instance 0 as the device number, the mode
+/// [`Dev::perm`] gives, with the directory bit when the qid says directory, the
+/// owner [`OWNER`], and no times and no length.  Devices encode it with
 /// [`Stat::encode`](ninep::Stat::encode), and a directory read hands
 /// its children to [`read_records`].
 pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
@@ -557,11 +584,12 @@ pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
 /// and the byte length `length`, as [`record_of`] is but with the
 /// length a device's files carry in it.
 pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> ninep::Stat<'a> {
+    let Device { letter, dev } = &DEVICES[dev];
     ninep::Stat {
-        ty: qid.ty as u16,
-        dev: dev as u32,
+        ty: (*letter).into(),
+        dev: 0,
         qid,
-        mode: if qid.is_dir() { ninep::DMDIR } else { 0 },
+        mode: dev.perm(qid) | if qid.is_dir() { ninep::DMDIR } else { 0 },
         atime: 0,
         mtime: 0,
         length,

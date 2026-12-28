@@ -104,10 +104,13 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     panic!("x86_64: address spaces are not implemented");
 }
 
-/// Copy the address space into a new one: the new space holds the same
-/// pages mapped with the same permissions and the bytes copied.
+/// Copy the next pages of one address space, from an address up, into another.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_aspace_copy(_aspace: usize) -> usize {
+pub unsafe extern "Rust" fn arch_aspace_copy_pages(
+    _from: usize,
+    _to: usize,
+    _at: usize,
+) -> port::arch::Copied {
     panic!("x86_64: address spaces are not implemented");
 }
 

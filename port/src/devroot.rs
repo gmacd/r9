@@ -121,6 +121,15 @@ impl Dev for Devroot {
         dev::record_with_len(dev::ROOT, chan.qid(), name, length).encode(buf)
     }
 
+    /// The archive's files are read or run.
+    fn perm(&self, _qid: Qid) -> u32 {
+        0o555
+    }
+
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        dev::length_in_stat(self, chan)
+    }
+
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         match place(chan.qid())? {
             Place::BootFile(..) if mode == OREAD || mode == OEXEC => {}

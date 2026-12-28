@@ -139,7 +139,7 @@ fn check_children() {
         "rc: commands nested too deeply\n",
         "commands nested too deeply",
     );
-    expect_all("rfork n", "", "rc: rfork: bad flags\n", "bad flags");
+    expect_outputs(&[("rfork n; bind /boot/bin /tmp; ls /tmp/rc", "/tmp/rc\n")]);
     remove_all(&["/tmp/rc-x", "/tmp/rc-y"]);
 }
 

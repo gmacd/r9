@@ -56,7 +56,7 @@ fn descriptor_for(opened: crate::Result<Arc<Chan>>, mode: u64) -> u64 {
 /// length names, with the final Chan crossed with what is mounted on it:
 /// [`walk_ns`](walk_ns) with [`cross_last`](walk_ns) true, as the calls
 /// that open, stat, change directory into and execute a file ask.
-pub(super) fn walk_path(path: u64, len: u64) -> crate::Result<Arc<Chan>> {
+fn walk_path(path: u64, len: u64) -> crate::Result<Arc<Chan>> {
     walk_ns(path, len, true)
 }
 
@@ -76,21 +76,37 @@ fn on_path<R>(
     len: u64,
     f: impl FnOnce(&crate::namespace::Nspace, &[u8]) -> crate::Result<R>,
 ) -> crate::Result<R> {
+    let mut raw = [0u8; crate::dev::PATH_MAX];
+    on_raw_path(copy_path(path, len, &mut raw)?, f)
+}
+
+/// Copy the path at `path`, a pointer, and `len` its byte length into `raw`, and
+/// return it as it was given.
+pub(super) fn copy_path(
+    path: u64,
+    len: u64,
+    raw: &mut [u8; crate::dev::PATH_MAX],
+) -> crate::Result<&[u8]> {
     if len == 0 || len > crate::dev::PATH_MAX as u64 {
         return Err(crate::dev::ERR_BADPATH);
     }
-    let len = len as usize;
-    let mut raw = [0u8; crate::dev::PATH_MAX];
-    if crate::umem::copy_in(path as usize, &mut raw[..len]).is_err() {
-        return Err(crate::dev::ERR_BADADDR);
-    }
+    let raw = &mut raw[..len as usize];
+    crate::umem::copy_in(path as usize, raw).map_err(|_| crate::dev::ERR_BADADDR)?;
+    Ok(raw)
+}
+
+/// Run `f` as [`on_path`] does, with the path `raw` that is in the kernel already.
+pub(super) fn on_raw_path<R>(
+    raw: &[u8],
+    f: impl FnOnce(&crate::namespace::Nspace, &[u8]) -> crate::Result<R>,
+) -> crate::Result<R> {
     let cwd = crate::proc::current_cwd();
     let dir: &[u8] = match &cwd {
         Some(cwd) => cwd.name(),
         None => b"/",
     };
     let mut cleaned = [0u8; crate::dev::PATH_MAX];
-    let clean = crate::path::clean(&raw[..len], dir, &mut cleaned)?;
+    let clean = crate::path::clean(raw, dir, &mut cleaned)?;
     f(&crate::proc::current_ns(), clean)
 }
 
@@ -495,12 +511,14 @@ pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
 
 /// Move the offset of the file the descriptor `fd` names by `offset`, the
 /// signed move, measured from where `whence` says — [`SEEK_SET`] from the
-/// start, [`SEEK_CUR`] from the current offset — and return the new offset,
-/// or [`ERR`].  The offset is read and set in one step, so two seeks of a
-/// shared Chan both count.  On a directory a seek succeeds only as a rewind
-/// to offset 0, the only offset that keeps the record stream aligned, and
-/// any other move fails.  Seeking from the end of a file needs the file's
-/// length, which these devices do not serve, so [`SEEK_END`] fails.
+/// start, [`SEEK_CUR`] from the current offset, [`SEEK_END`] from the end — and
+/// return the new offset, or [`ERR`].  The offset is read and set in one step,
+/// so two seeks of a shared Chan both count.  On a directory a seek succeeds
+/// only as a rewind to offset 0 from the start, the only offset that keeps the
+/// record stream aligned, and any other move fails.  The end is where the device
+/// says it is before that step, since the answer may take a sleep: what is
+/// appended meanwhile is past the new offset, and a write there replaces it.  A
+/// device that knows no length for the file fails [`SEEK_END`].
 pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> u64 {
     let Some(fdg) = crate::proc::current_fds() else {
         return failed(crate::dev::ERR_BADFD);
@@ -510,9 +528,16 @@ pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> u64 {
         Err(err) => return failed(err),
     };
     let is_dir = chan.qid().is_dir();
-    let moved = chan.seek(|at| match seek_from(at, offset as i64, whence) {
-        Ok(new) if is_dir && new != 0 => Err(crate::dev::ERR_BADARG),
-        result => result,
+    let end = match whence {
+        SEEK_END if is_dir => Err(crate::dev::ERR_BADARG),
+        SEEK_END => crate::dev::length(&chan),
+        _ => Ok(0),
+    };
+    let moved = end.and_then(|end| {
+        chan.seek(|at| match seek_from(at, end, offset as i64, whence) {
+            Ok(new) if is_dir && new != 0 => Err(crate::dev::ERR_BADARG),
+            result => result,
+        })
     });
     match moved {
         Ok(new) => new,
@@ -520,32 +545,17 @@ pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> u64 {
     }
 }
 
-/// The offset a seek from `at` by the signed `offset` gives, or an error:
-/// [`SEEK_SET`] sets it to `offset`, which must not be negative, and
-/// [`SEEK_CUR`] moves it by `offset`, refusing a move before the start or
-/// one that would overflow the offset.  [`SEEK_END`] fails: the end of a
-/// file has no length to measure from here.  Any other whence is a bad
-/// argument.
-pub(super) fn seek_from(at: u64, offset: i64, whence: u64) -> crate::Result<u64> {
-    match whence {
-        SEEK_SET => {
-            if offset < 0 {
-                Err(crate::dev::ERR_BADARG)
-            } else {
-                Ok(offset as u64)
-            }
-        }
-        SEEK_CUR => {
-            if offset < 0 {
-                let back = offset.unsigned_abs();
-                if back > at { Err(crate::dev::ERR_BADARG) } else { Ok(at - back) }
-            } else {
-                at.checked_add(offset as u64).ok_or(crate::dev::ERR_BADARG)
-            }
-        }
-        SEEK_END => Err(crate::dev::ERR_UNSUPPORTED),
-        _ => Err(crate::dev::ERR_BADARG),
-    }
+/// The offset a seek by the signed `offset` gives in a file whose offset is `at`
+/// and whose length is `end`, or an error when that is before the start or
+/// overflows, or `whence` is not one of the three.
+pub(super) fn seek_from(at: u64, end: u64, offset: i64, whence: u64) -> crate::Result<u64> {
+    let from = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => at,
+        SEEK_END => end,
+        _ => return Err(crate::dev::ERR_BADARG),
+    };
+    from.checked_add_signed(offset).ok_or(crate::dev::ERR_BADARG)
 }
 
 /// Copy the process's last error string into the buffer at `buf`, a

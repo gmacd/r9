@@ -368,6 +368,11 @@ impl Dev for Pipes {
         Ok(())
     }
 
+    /// An end is for the processes that hold it.
+    fn perm(&self, _qid: Qid) -> u32 {
+        0o600
+    }
+
     /// The stat record of an end: its length is the bytes waiting for it.
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
         let end = End::of(chan);

@@ -58,7 +58,12 @@ struct File {
 impl File {
     /// The file `chan`, which is not the directory, names.
     fn of(chan: &Chan) -> File {
-        let n = chan.qid().path - ROOT_PATH - 1;
+        File::at(chan.qid())
+    }
+
+    /// The file `qid`, which is not the directory's, is of.
+    fn at(qid: Qid) -> File {
+        let n = qid.path - ROOT_PATH - 1;
         File { fd: (n / 2) as usize, is_ctl: n % 2 == 1 }
     }
 
@@ -143,6 +148,15 @@ impl Dev for Dup {
             file.name()
         };
         dev::record_of(dev::DUP, chan.qid(), name).encode(buf)
+    }
+
+    /// What can be done with `n` is what the descriptor was opened for.
+    fn perm(&self, qid: Qid) -> u32 {
+        if qid.is_dir() {
+            return 0o555;
+        }
+        let file = File::at(qid);
+        if file.is_ctl { 0o400 } else { file.held().map_or(0, |held| held.access_bits() * 0o100) }
     }
 
     /// Open `n` as [`Chan::check_access`] allows, which leaves the file as it

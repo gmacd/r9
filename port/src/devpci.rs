@@ -209,6 +209,18 @@ impl Dev for Pci {
         dev::record_with_len(dev::PCI, chan.qid(), name, file.len()).encode(buf)
     }
 
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        match File::of(chan) {
+            file @ File::Raw(_) => Ok(file.len()),
+            _ => Err(dev::ERR_UNSUPPORTED),
+        }
+    }
+
+    /// Nothing here is written.
+    fn perm(&self, qid: Qid) -> u32 {
+        if qid.is_dir() { 0o555 } else { 0o444 }
+    }
+
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if mode == OREAD { Ok(chan) } else { Err(ERR_BADARG) }
     }

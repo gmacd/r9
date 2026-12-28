@@ -205,6 +205,15 @@ impl Dev for Env {
         })
     }
 
+    /// Variables are made in the directory.
+    fn perm(&self, qid: Qid) -> u32 {
+        if qid.is_dir() { 0o777 } else { 0o666 }
+    }
+
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        dev::length_in_stat(self, chan)
+    }
+
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         let group = EnvGroup::of(&chan);
         if chan.qid().is_dir() {

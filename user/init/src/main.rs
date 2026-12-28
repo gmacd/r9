@@ -29,6 +29,7 @@ mod harness;
 mod interrupt;
 mod notes;
 mod ramfs;
+mod scripts;
 mod shell;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -186,6 +187,7 @@ extern "C" fn main() {
     notes::check(own);
     commands::check();
     shell::check();
+    scripts::check();
     check_namespace();
     check_watchdog();
     check_pci();
