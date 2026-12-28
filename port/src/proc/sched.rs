@@ -107,7 +107,11 @@ pub fn sched() {
     let pid = up().expect("sched: no process to switch from");
     let ctx = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("sched: unknown process");
-        &raw mut table.procs[idx].ctx
+        let proc = &mut table.procs[idx];
+        if proc.aspace.is_some() {
+            crate::arch::fp_save(&mut proc.fp);
+        }
+        &raw mut proc.ctx
     });
     mach().current.store(NO_PROCESS, Ordering::Relaxed);
     // SAFETY: `ctx` is the running process's context, which stays valid
@@ -298,6 +302,8 @@ pub(super) fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>,
 /// previous process's user pages, and every kernel process runs in the
 /// address-space state the kernel boots in.  The idle establishes that state
 /// too, before waiting, so it never runs under the last process's table.
+/// The floating-point and vector registers of a process with a user address space are
+/// loaded with it, and [`sched`] saves them; the kernel does not use them.
 /// After a switch back from a process, free it first when it exited: the
 /// process is no longer running on its stack, so it can be freed then, with
 /// its stack and address space released outside the table lock.  Never
@@ -315,7 +321,11 @@ pub fn scheduler() -> ! {
 
         let (ctx, aspace) = TABLE.with(|table| {
             let idx = table.slot_of(pid).expect("scheduler: process missing");
-            (&raw mut table.procs[idx].ctx, table.procs[idx].aspace)
+            let proc = &mut table.procs[idx];
+            if proc.aspace.is_some() {
+                crate::arch::fp_load(&proc.fp);
+            }
+            (&raw mut proc.ctx, proc.aspace)
         });
         match aspace {
             Some(aspace) => aspace_switch(aspace),

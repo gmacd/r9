@@ -234,3 +234,15 @@ pub unsafe extern "Rust" fn arch_note_leave(
 ) -> u64 {
     panic!("riscv64: notes are not implemented");
 }
+
+/// Copy the running program's floating-point and vector registers to `state`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fp_save(_state: *mut port::arch::FpState) {
+    panic!("riscv64: user mode is not implemented");
+}
+
+/// Load the running program's floating-point and vector registers from `state`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_fp_load(_state: *const port::arch::FpState) {
+    panic!("riscv64: user mode is not implemented");
+}

@@ -1,6 +1,6 @@
 # M9, second part: windows
 
-Status: proposed, not built. Follows T1 to T7 of `M9.md`.
+Status: approved 2026-12-28, not built. Follows T1 to T7 of `M9.md`.
 
 Result: several programs draw at once, each in its own window, without tearing.
 Windows overlap, and are moved and raised by writing to files, from the serial console
@@ -93,8 +93,8 @@ Composing works on what changed:
    process table's lock, and doesn't copy `Segments` to the kernel's stack.
 2. **`fbctl` takes `flip x y width height`.**
 
-FP is not needed: windows are opaque, and copies are of whole words. S-4 can wait for
-scaled or smooth text.
+Windows are opaque in this part. Programs have vectors (decision 22), so blending and
+smooth text can follow.
 
 ## What goes wrong, and then what
 

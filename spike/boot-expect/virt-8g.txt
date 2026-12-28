@@ -78,6 +78,7 @@ grep: ok
 sed: ok
 ed: ok
 segments: ok
+vectors: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

@@ -446,6 +446,10 @@ impl BuildStep {
     }
 }
 
+/// The target user programs are built for: Armv8.0 with its floating point and Advanced
+/// SIMD, which is what every machine has.  The kernel's own target has neither.
+const USER_TARGET: &str = "aarch64-unknown-none";
+
 /// Builds the user workspace for aarch64 and packs every program in
 /// `user/` as `bin/<name>`, plus the one-line `lib/motd`, into the boot
 /// image at `target/user/boot.img`, which the kernel embeds.  The other
@@ -463,9 +467,8 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     let mut cmd = Command::new(cargo());
     cmd.arg("build");
     cmd.arg("--manifest-path").arg("user/Cargo.toml");
-    cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
+    cmd.arg("--target").arg(USER_TARGET);
     cmd.arg("-Z").arg("build-std=core,alloc");
-    cmd.arg("-Z").arg("json-target-spec");
     cmd.arg("--config").arg(format!(
         "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
         workspace().display()
@@ -499,7 +502,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     for name in &names {
         let data = fs::read(workspace().join(format!(
             "user/target/{}/{}/{}",
-            arch.target(),
+            USER_TARGET,
             profile.dir(),
             name
         )))?;
@@ -536,9 +539,8 @@ fn lint_user(arch: Arch, verbose: bool) -> Result<()> {
     let mut cmd = Command::new(cargo());
     cmd.arg("clippy");
     cmd.arg("--manifest-path").arg("user/Cargo.toml");
-    cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
+    cmd.arg("--target").arg(USER_TARGET);
     cmd.arg("-Z").arg("build-std=core,alloc");
-    cmd.arg("-Z").arg("json-target-spec");
     cmd.arg("--").arg("-Dwarnings");
     cmd.current_dir(workspace());
     if verbose {

@@ -17,6 +17,8 @@ Decisions the planner took without asking. Newest last.
 
 ## 11. User programs are built without FP and SIMD for now
 
+Replaced by decision 22.
+
 EL0 use of FP or SIMD traps and ends the process (`CPACR_EL1.FPEN = 0b01`).
 User programs are built soft-float, like the kernel. Nothing saves FP
 state across a switch yet, so allowing it would leak registers between
@@ -109,3 +111,17 @@ bottom of the address space unmapped for the same reason.
 - The environment table may stay growable, capped at 64 entries.
 - The stat record is 9P2000's (decision 19).
 
+## 22. User programs may use Armv8.0 floating point and Advanced SIMD
+
+Graham's choice, 2026-12-28. It is the most that every machine has: QEMU's
+`raspi4b` is a Cortex-A72 whatever `-cpu` says, and its checks are needed.
+Programs are built for `aarch64-unknown-none`: 32 vector registers of 128
+bits, single and double precision, fused multiply-add.
+
+The Pi 500+ (Cortex-A76) also has half precision, dot products and the
+Armv8.1 atomics. A program that uses them needs a check and another way.
+Nothing tells a program yet what the CPU has, and nothing needs it. No
+machine has SVE.
+
+The kernel stays soft-float, so the registers are only saved when another
+program runs, when a note handler starts, and for a fork.

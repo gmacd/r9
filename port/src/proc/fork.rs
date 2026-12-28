@@ -242,6 +242,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.user_entry = None;
         proc.user_args = None;
         proc.user_state = Some(child_state);
+        crate::arch::fp_save(&mut proc.fp);
         proc.dying = false;
         proc.notes = child_notes.take();
         proc.note_group = note_group;

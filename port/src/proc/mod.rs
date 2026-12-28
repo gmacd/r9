@@ -78,7 +78,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::Ordering;
 
-use crate::arch::{AddrSpace, ArchContext, KStackHandle};
+use crate::arch::{AddrSpace, ArchContext, FpState, KStackHandle};
 use crate::chan::Chan;
 use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
@@ -304,6 +304,8 @@ pub(crate) struct Proc {
     /// last waiter or waits on no qlock.
     pub(crate) qnext: Pid,
     ctx: ArchContext,
+    /// The floating-point and vector registers of a user process while another runs.
+    fp: FpState,
     stack: Option<KStackHandle>,
     /// The process's user segments: the fixed view of its user memory.
     /// A kernel process holds none.
@@ -367,6 +369,7 @@ impl Proc {
             sleep_point: None,
             qnext: 0,
             ctx: ArchContext::empty(),
+            fp: FpState::new(),
             stack: None,
             segments: Segments::new(),
             aspace: None,

@@ -76,6 +76,34 @@ impl UserContext {
     }
 }
 
+/// The floating-point and vector registers of a program.  The kernel is built not to
+/// use them, so while a program runs in the kernel they still hold what is its own.
+/// The layout belongs to the machine.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C, align(16))]
+pub struct FpState([u64; FP_WORDS]);
+
+/// The words of an [`FpState`]: 32 vector registers of 16 bytes, the control register
+/// and the status register.
+const FP_WORDS: usize = 66;
+
+impl FpState {
+    /// What a program starts with: every register zero, which rounds to the nearest
+    /// and traps nothing.
+    pub const fn new() -> FpState {
+        FpState([0; FP_WORDS])
+    }
+}
+
+impl Default for FpState {
+    fn default() -> FpState {
+        FpState::new()
+    }
+}
+
+/// What a program starts with, to load from.
+static NEW_FP_STATE: FpState = FpState::new();
+
 /// The state of interrupts when they were read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntrStatus {
@@ -127,6 +155,8 @@ unsafe extern "Rust" {
     fn arch_user_sp(frame: usize) -> usize;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
+    fn arch_fp_save(state: *mut FpState);
+    fn arch_fp_load(state: *const FpState);
 }
 
 #[cfg(test)]
@@ -140,6 +170,7 @@ std::thread_local! {
     static TEST_PREEMPT: Cell<Option<TestPreempt>> = const { Cell::new(None) };
     static TEST_ENTRY: Cell<Option<std::boxed::Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static TEST_PREEMPTED: Cell<bool> = const { Cell::new(false) };
+    static TEST_FP: Cell<FpState> = const { Cell::new(FpState::new()) };
 }
 
 /// What another process does when it cuts into the code under test, and how
@@ -445,6 +476,31 @@ unsafe fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64 {
 }
 
 #[cfg(test)]
+unsafe fn arch_fp_save(state: *mut FpState) {
+    // SAFETY: the caller's state is writable.
+    unsafe { state.write(TEST_FP.get()) };
+}
+
+#[cfg(test)]
+unsafe fn arch_fp_load(state: *const FpState) {
+    // SAFETY: the caller's state is readable.
+    TEST_FP.set(unsafe { state.read() });
+}
+
+/// Fill the registers this thread's programs compute with, as a program would.
+#[cfg(test)]
+pub(crate) fn set_fp_for_test(word: u64) {
+    TEST_FP.set(FpState([word; FP_WORDS]));
+}
+
+/// What [`set_fp_for_test`] filled the registers with, or `None` when they differ.
+#[cfg(test)]
+pub(crate) fn fp_for_test() -> Option<u64> {
+    let words = TEST_FP.get().0;
+    words.iter().all(|&word| word == words[0]).then_some(words[0])
+}
+
+#[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
 
 /// Run `f` when this thread next enters a program with [`enter_user_args`],
@@ -660,7 +716,7 @@ pub fn aspace_kernel() {
 }
 
 /// Enter the user mode at the user address `entry`, with the user stack
-/// pointer `sp`: interrupts are enabled there and every general register is
+/// pointer `sp`: interrupts are enabled there and every register is
 /// cleared.  This never returns to the caller: the machine runs user code
 /// until an exception takes it back to the kernel, which returns through the
 /// trap frame.
@@ -669,6 +725,7 @@ pub fn aspace_kernel() {
 /// The process's user address space must be the one loaded, and `entry` and
 /// `sp` must name addresses mapped in it.
 pub unsafe fn enter_user(entry: usize, sp: usize) {
+    fp_clear();
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user(entry, sp) };
 }
@@ -676,7 +733,7 @@ pub unsafe fn enter_user(entry: usize, sp: usize) {
 /// Enter the user mode at the user address `entry`, with the user stack
 /// pointer `sp`, starting the program with `argc` arguments: the machine
 /// holds the argument count in x0 and the user address of the (pointer,
-/// length) pair array in x1, and every other general register is cleared.
+/// length) pair array in x1, and every other register is cleared.
 /// This never returns to the caller: the machine runs user code until an
 /// exception takes it back to the kernel, which returns through the trap
 /// frame.
@@ -685,6 +742,7 @@ pub unsafe fn enter_user(entry: usize, sp: usize) {
 /// The process's user address space must be the one loaded, and `entry`,
 /// `sp` and the pair array at `argv` must name addresses mapped in it.
 pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
+    fp_clear();
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user_args(entry, sp, argc, argv) };
 }
@@ -722,6 +780,24 @@ pub fn fork_state_free(handle: usize) {
 pub unsafe fn enter_user_state(handle: usize) {
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user_state(handle) };
+}
+
+/// Copy the running program's floating-point and vector registers to `state`.
+pub fn fp_save(state: &mut FpState) {
+    // SAFETY: the state is the caller's alone.
+    unsafe { arch_fp_save(state) };
+}
+
+/// Have the running program's floating-point and vector registers be `state`.
+pub fn fp_load(state: &FpState) {
+    // SAFETY: the kernel holds nothing in these registers.
+    unsafe { arch_fp_load(state) };
+}
+
+/// Have the running program's floating-point and vector registers be those a program
+/// starts with.
+pub fn fp_clear() {
+    fp_load(&NEW_FP_STATE);
 }
 
 /// The user stack pointer in `frame`, the machine's handle to the trap frame of the
