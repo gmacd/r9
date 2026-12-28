@@ -1184,6 +1184,7 @@ impl TestStep {
             "diskfs",
             "disktable",
             "fileserver",
+            "usb",
             "xtask",
         ];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
@@ -1245,6 +1246,7 @@ impl TestStep {
         runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
+        runs.push((strings(&["--package", "usb"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }

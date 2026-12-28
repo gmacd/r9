@@ -40,6 +40,7 @@ mod timer;
 mod trap;
 mod uartmini;
 mod uartpl011;
+mod usb;
 mod v2m;
 mod virtio;
 mod vm;
@@ -186,6 +187,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     timer::selftest();
     screen::init(&dt);
+    usb::init(&dt, rp1.as_ref());
     devcons::start_behind_rp1(&dt, rp1);
     watchdog::start();
     rtc::init(&dt);
