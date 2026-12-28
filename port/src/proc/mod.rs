@@ -274,6 +274,8 @@ pub(crate) struct Proc {
     user_args: Option<(usize, usize)>,
     /// Whether it has used up a slice, or yielded, and not slept since.
     is_spent: bool,
+    /// How long it has run in its turn among those, in nanoseconds.
+    turn: u64,
     /// The machine's saved user state a child of [`rfork`] enters user
     /// mode from: the parent's register state with the call's return
     /// value zeroed, kept until the process first runs, which frees it.
@@ -367,6 +369,7 @@ impl Proc {
             user_entry: None,
             user_args: None,
             is_spent: false,
+            turn: 0,
             user_state: None,
             dying: false,
             notes: None,

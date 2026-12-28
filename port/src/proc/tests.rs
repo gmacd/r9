@@ -890,12 +890,14 @@ fn a_woken_process_goes_ahead_of_busy_ones() {
     assert_eq!(pick_next(), Some(waiter), "it waits for no second slice");
 
     assert_eq!(sleep_and_pick(waiter), Some(busy));
-    for next in [other, busy, other] {
+    for (turns, next) in (1..).zip([other, busy, other]) {
+        crate::arch::set_test_monotonic_ns(turns * sched::SHARE_NS);
         wake(waiter);
         preempt_check();
         assert_eq!(pick_next(), Some(waiter));
         assert_eq!(sleep_and_pick(waiter), Some(next), "the busy ones take turns");
     }
+    crate::arch::set_test_monotonic_ns(0);
     reset_for_test();
 }
 
@@ -954,36 +956,46 @@ fn busy_processes_hold_off_no_sleeper() {
     reset_for_test();
 }
 
-/// Run busy processes beside one that computes for `percent` of each tick and sleeps for
-/// the rest, and give how many whole slices each of the busy ones had in 1200 ticks, and
-/// how often the other was late.
-fn run_beside(percent: u64, busy: usize) -> (Vec<u64>, usize) {
+/// What a busy process had in [`run_beside`].
+#[derive(Clone, Copy, Debug)]
+struct Had {
+    pid: Pid,
+    whole_slices: u64,
+    time: u64,
+}
+
+/// Run busy processes for 1200 ticks beside one that computes for a part of each tick,
+/// the `percents` in turn, and sleeps for the rest.  Give what each of the busy ones
+/// had, and how often the other was late.
+fn run_beside(percents: [u64; 2], busy: usize) -> (Vec<Had>, usize) {
     reset_for_test();
     crate::arch::set_test_monotonic_ns(0);
     let hog = kproc("hog", noop, 0);
-    let mut slices: Vec<(Pid, u64)> = (0..busy).map(|_| (kproc("busy", noop, 0), 0)).collect();
+    let new = |_| Had { pid: kproc("busy", noop, 0), whole_slices: 0, time: 0 };
+    let mut had: Vec<Had> = (0..busy).map(new).collect();
     pick_next();
     let mut late = 0;
     let mut last = None;
-    for ticks in 0..1200 {
+    for (ticks, percent) in (0..1200).zip(percents.into_iter().cycle()) {
         tick(ticks * TICK_NS);
-        let now = up();
-        if now == Some(hog) {
-            let end = ticks * TICK_NS + TICK_NS * percent / 100;
+        let at_tick = up();
+        let mut gap = TICK_NS;
+        if at_tick == Some(hog) {
+            gap -= TICK_NS * percent / 100;
+            let end = (ticks + 1) * TICK_NS - gap;
             crate::arch::set_test_monotonic_ns(end);
             sleep_until(hog, end + 1);
         } else {
             late += 1;
-            if now == last {
-                let slice = slices.iter_mut().find(|(pid, _)| Some(*pid) == now);
-                slice.expect("a busy one runs").1 += 1;
-            }
         }
-        last = now;
+        let running = had.iter_mut().find(|had| Some(had.pid) == up()).expect("a busy one runs");
+        running.time += gap;
+        running.whole_slices += u64::from(at_tick == last && at_tick != Some(hog));
+        last = at_tick;
     }
     crate::arch::set_test_monotonic_ns(0);
     reset_for_test();
-    (slices.into_iter().map(|(_, slices)| slices).collect(), late)
+    (had, late)
 }
 
 /// Busy processes take turns at a whole slice every [`PATIENCE_NS`](sched::PATIENCE_NS),
@@ -993,8 +1005,8 @@ fn busy_processes_get_on_however_short_the_gaps() {
     let _guard = lock_for_test();
     for busy in [1, 3] {
         let expected = 1200 * TICK_NS / (sched::PATIENCE_NS + 3 * TICK_NS) / busy as u64;
-        let (slices, _) = run_beside(99, busy);
-        assert!(slices.iter().all(|&slices| slices >= expected - 1), "{slices:?} of {expected}");
+        let (had, _) = run_beside([99, 99], busy);
+        assert!(had.iter().all(|had| had.whole_slices >= expected - 1), "{expected}: {had:?}");
     }
 }
 
@@ -1003,10 +1015,69 @@ fn busy_processes_get_on_however_short_the_gaps() {
 fn busy_processes_with_their_share_go_ahead_of_nobody() {
     let _guard = lock_for_test();
     for busy in [1, 2, 10] {
-        let (_, late) = run_beside(50, busy);
+        let (_, late) = run_beside([50, 50], busy);
         let first_turns = 2 * SLICE_TICKS as usize * (busy + 1);
         assert!(late <= first_turns, "{busy} busy: late {late} times");
     }
+}
+
+/// Busy processes get as much time as each other, though long and short gaps take turns as
+/// they do.
+#[test]
+fn busy_processes_share_uneven_gaps_evenly() {
+    let _guard = lock_for_test();
+    for (percents, busy) in [([1, 99], 2), ([1, 99], 4), ([40, 99], 2), ([1, 99], 10)] {
+        let (had, _) = run_beside(percents, busy);
+        let times = had.iter().map(|had| had.time);
+        let (least, most) = (times.clone().min().unwrap(), times.max().unwrap());
+        assert!(most - least < 6 * TICK_NS, "{percents:?}: {had:?}");
+    }
+}
+
+/// New processes that each use up a slice do not put off the one that waits longest.
+#[test]
+fn new_busy_processes_do_not_put_off_an_old_one() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let old = kproc("old", noop, 0);
+    assert_eq!(pick_next(), Some(old));
+    use_up_slice();
+    let slice = SLICE_TICKS * TICK_NS;
+    let runs = (1..).map(|slices| {
+        kproc("new", noop, 0);
+        kproc("new", noop, 0);
+        let next = pick_next();
+        crate::arch::set_test_monotonic_ns(slices * slice);
+        use_up_slice();
+        next
+    });
+    let before = runs.take(20).position(|next| next == Some(old));
+    assert_eq!(before, Some(sched::PATIENCE_NS.div_ceil(slice) as usize));
+    crate::arch::set_test_monotonic_ns(0);
+    reset_for_test();
+}
+
+/// A busy process that runs because nobody else wants to is cut short, however long the
+/// last share was ago.
+#[test]
+fn a_busy_process_that_went_ahead_of_nobody_is_cut_short() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let [busy, waiter] = ["busy", "waiter"].map(|name| kproc(name, noop, 0));
+    assert_eq!(pick_next(), Some(busy));
+    use_up_slice();
+    assert_eq!(pick_next(), Some(waiter));
+    crate::arch::set_test_monotonic_ns(2 * sched::PATIENCE_NS);
+    assert_eq!(sleep_and_pick(waiter), Some(busy));
+    crate::arch::set_test_monotonic_ns(2 * sched::PATIENCE_NS + sched::SHARE_NS);
+    wake(waiter);
+    preempt_check();
+    assert_eq!(up(), None);
+    assert_eq!(pick_next(), Some(waiter));
+    crate::arch::set_test_monotonic_ns(0);
+    reset_for_test();
 }
 
 /// A process that yields lets all others go first, new ones too.

@@ -9,8 +9,9 @@ use crate::arch::{
 /// nanoseconds, before one of them goes ahead of those that have not.
 pub(super) const PATIENCE_NS: u64 = 100_000_000;
 
-/// The time the processes that have used up their slices get in every [`PATIENCE_NS`] at
-/// least, between them.
+/// The time the processes that have used up their slices get between them in every
+/// [`PATIENCE_NS`], give or take the slice that runs then, and the time each has
+/// before it is the next one's turn.
 pub(super) const SHARE_NS: u64 = 10_000_000;
 
 /// The ready processes, in two queues, each the oldest first.  Those that have used up a
@@ -18,16 +19,17 @@ pub(super) const SHARE_NS: u64 = 10_000_000;
 /// that waits for something runs soon after it comes, whatever else computes.
 ///
 /// A wake cuts the slice of a process of `spent` short, so they get what is left between
-/// the others.  When that was less than [`SHARE_NS`] for [`PATIENCE_NS`], the first goes
-/// ahead of `fresh` for a whole slice, and then `fresh` has its turn.  With `n` of them one
-/// may have to wait `n` times that long.  It may hold a lock, and whoever waits
-/// for the lock then waits as long.
+/// the others.  Such a process stays the first until it has run for [`SHARE_NS`], so that
+/// each gets as much, however long and short the gaps are in turn.  When all of them had
+/// less than that for [`PATIENCE_NS`], the first goes ahead of `fresh` for a whole slice,
+/// and then `fresh` has its turn.  With `n` of them one may have to wait about `n` times
+/// that long.  It may hold a lock, and whoever waits for the lock then waits as long.
 pub(crate) struct RunQueue {
     fresh: Ring,
     spent: Ring,
     /// When the processes of `spent` last had their share, or the first of them came.
     share_since: u64,
-    /// How long they have run since then, in nanoseconds.
+    /// How long those that are in `spent` again have run since then, in nanoseconds.
     share: u64,
     /// When the process that runs was taken off.
     popped_at: u64,
@@ -52,15 +54,12 @@ impl RunQueue {
         self.spent.pop().map(|pid| (pid, goes_ahead))
     }
 
-    /// Put the running process `pid` in `spent`, where it was before if `was_spent`.
-    fn push_spent(&mut self, pid: Pid, was_spent: bool, now: u64) {
-        if was_spent {
-            self.share += now.saturating_sub(self.popped_at);
-        }
-        if self.share >= SHARE_NS || (!was_spent && self.spent.len == 0) {
+    /// Count `ran`, for how long a process of `spent` has just run.
+    fn count_share(&mut self, ran: u64, now: u64) {
+        self.share += ran;
+        if self.share >= SHARE_NS {
             self.start_share(now);
         }
-        self.spent.push(pid);
     }
 
     fn start_share(&mut self, now: u64) {
@@ -93,6 +92,13 @@ impl Ring {
         self.len += 1;
     }
 
+    fn push_first(&mut self, pid: Pid) {
+        debug_assert!(self.len < NPROC);
+        self.head = (self.head + NPROC - 1) % NPROC;
+        self.procs[self.head] = pid;
+        self.len += 1;
+    }
+
     fn pop(&mut self) -> Option<Pid> {
         if self.len == 0 {
             return None;
@@ -119,13 +125,26 @@ impl Table {
         }
     }
 
-    /// Put the running process, in the slot `idx`, behind those that have used up their
-    /// slices.
-    fn requeue(&mut self, idx: usize) {
+    /// Put the running process, in the slot `idx`, among those that have used up their
+    /// slices: behind them, unless it is one, its turn is not over and it does not yield.
+    fn requeue(&mut self, idx: usize, yields: bool) {
+        let now = crate::arch::monotonic_ns();
         let proc = &mut self.procs[idx];
         proc.state = State::Ready;
-        let was_spent = core::mem::replace(&mut proc.is_spent, true);
-        self.runq.push_spent(proc.pid, was_spent, crate::arch::monotonic_ns());
+        if proc.is_spent {
+            let ran = now.saturating_sub(self.runq.popped_at);
+            proc.turn += ran;
+            self.runq.count_share(ran, now);
+            if proc.turn < SHARE_NS && !yields {
+                self.runq.spent.push_first(proc.pid);
+                return;
+            }
+        } else if self.runq.spent.len == 0 {
+            self.runq.start_share(now);
+        }
+        proc.is_spent = true;
+        proc.turn = 0;
+        self.runq.spent.push(proc.pid);
     }
 }
 
@@ -136,7 +155,7 @@ pub fn yield_now() {
     TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("yield_now: unknown process");
         debug_assert!(table.procs[idx].state == State::Running);
-        table.requeue(idx);
+        table.requeue(idx, true);
     });
     sched();
 }
@@ -151,8 +170,7 @@ pub fn yield_now() {
 ///
 /// The requeue happens under the table lock and reads the process's state,
 /// so the two windows a wakeup can open are covered.  Only a
-/// [`Running`](State::Running) process is requeued, as [`Ready`](State::Ready)
-/// behind whatever is already queued, and only a requeued process is switched
+/// [`Running`](State::Running) process is requeued, as [`Ready`](State::Ready), and only a requeued process is switched
 /// out here.  A process that has marked itself [`Sleeping`](State::Sleeping)
 /// but has not yet switched is not requeued: it switches out on its own, and
 /// its wakeup requeues it.  A process a wakeup has already made
@@ -174,7 +192,7 @@ pub fn preempt_check() {
     let requeued = with_table(|table| {
         let idx = table.slot_of(pid).expect("preempt: unknown process");
         if table.procs[idx].state == State::Running {
-            table.requeue(idx);
+            table.requeue(idx, false);
             true
         } else {
             false
