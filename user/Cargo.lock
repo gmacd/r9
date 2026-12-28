@@ -59,6 +59,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "grep"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "regexp",
+]
+
+[[package]]
 name = "heap"
 version = "0.1.0"
 
@@ -139,6 +147,10 @@ dependencies = [
  "libr9",
  "memfs",
 ]
+
+[[package]]
+name = "regexp"
+version = "0.1.0"
 
 [[package]]
 name = "rm"

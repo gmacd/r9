@@ -16,6 +16,7 @@ pub fn check() {
     check_mv();
     check_ls();
     check_date();
+    check_grep();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -491,4 +492,114 @@ fn check_date() {
     ];
     misused("date", "[-un] [seconds]", &wrong);
     libr9::println!("date: ok");
+}
+
+/// The lines `grep` selects, how it prints them, the expressions it takes, and its
+/// status.
+fn check_grep() {
+    const NONE: &str = "no matches";
+    enter("/tmp/grep");
+    make_file("a", b"one\ntwo\nThree *x\n", 0o644);
+    make_file("b", b"-e\nfour\ntwo two\n\nlast one", 0o644);
+    make_file("empty", b"", 0o644);
+    make_file("pats", b"^t\n*e *\nur$", 0o644);
+    make_file("bad", b"ok\n(\n", 0o644);
+    make_file("blank", b"ok\n\n", 0o644);
+    let long = "x".repeat(20_000);
+    make_file("long", format!("{long}y\n{long}\n").as_bytes(), 0o644);
+
+    for (args, output) in [
+        (&["two", "a"][..], "two\n"),
+        (&["two", "a", "b"], "a:two\nb:two two\n"),
+        (&["-h", "two", "a", "b"], "two\ntwo two\n"),
+        (&["-n", "two", "a"], "2:two\n"),
+        (&["-n", "two", "a", "b"], "a:2:two\nb:3:two two\n"),
+        (&["-hbn", "two", "a", "b"], "2:two\n3:two two\n"),
+        (&["-c", "o", "b"], "3\n"),
+        (&["-c", "T", "a", "b", "empty"], "a:1\nb:0\nempty:0\n"),
+        (&["-ch", "T", "a", "b"], "1\n0\n"),
+        (&["-l", "one|T", "a", "empty", "b"], "a\nb\n"),
+        (&["-L", "T", "a", "empty", "b"], "empty\nb\n"),
+        (&["-lL", "T", "a", "b"], "a\nb\n"),
+        (&["-lcn", "o", "a"], "a\n"),
+        (&["-v", "o", "a"], "Three *x\n"),
+        (&["-vn", "o", "b"], "1:-e\n4:\n"),
+        (&["-vc", "o", "b"], "2\n"),
+        (&["-i", "^t", "a"], "two\nThree *x\n"),
+        (&["-i", "[S-T]H", "a"], "Three *x\n"),
+        (&["-s", "two", "a"], ""),
+        (&["-snc", "two", "a", "b"], ""),
+        (&["-e", "two", "-e", "^o", "a"], "one\ntwo\n"),
+        (&["-f", "pats", "a", "b"], "a:two\na:Three *x\nb:four\nb:two two\n"),
+        (&["-fpats", "-eone", "a"], "one\ntwo\nThree *x\n"),
+        (&["one\n*e *", "a"], "one\nThree *x\n"),
+        (&["-e", "-e", "b"], "-e\n"),
+        (&["--", "-e", "b"], "-e\n"),
+        (&["**x", "a"], "Three *x\n"),
+        (&["one$", "b"], "last one\n"),
+        (&["^one", "a", "b"], "a:one\n"),
+        (&["^$", "b"], "\n"),
+        (&["^[^a-n]", "a"], "one\ntwo\nThree *x\n"),
+        (&["(two ?)+$", "b"], "two two\n"),
+        (&["-c", "^x*$", "long"], "1\n"),
+    ] {
+        prints("grep", args, output);
+    }
+    for (args, output) in [
+        (&["zero", "a", "b"][..], ""),
+        (&["-c", "zero", "a", "b"], "a:0\nb:0\n"),
+        (&["-l", "zero", "a"], ""),
+        (&["-L", "zero", "a"], "a\n"),
+        (&["-s", "zero", "a"], ""),
+        (&["-v", ".*", "a"], ""),
+    ] {
+        capture(GREP, args, b"").expect_error(output, "", NONE);
+    }
+    check_grep_input();
+    check_grep_errors();
+    leave("/tmp/grep");
+    libr9::println!("grep: ok");
+}
+
+const GREP: &str = "/boot/bin/grep";
+
+/// What `grep` does with standard input.
+fn check_grep_input() {
+    let input = b"one\ntwo\none more";
+    capture(GREP, &["one"], input).expect_ok("one\none more\n");
+    capture(GREP, &["-n", "one"], input).expect_ok("1:one\n3:one more\n");
+    capture(GREP, &["-c", "one"], input).expect_ok("2\n");
+    capture(GREP, &["-l", "one"], input).expect_ok("stdin\n");
+    capture(GREP, &["one"], b"").expect_error("", "", "no matches");
+}
+
+/// What `grep` reports, and what it goes on after.
+fn check_grep_errors() {
+    let missing = "grep: none: file does not exist\n";
+    let found = "a:two\nb:two two\n";
+    capture(GREP, &["two", "a", "none", "b"], b"").expect_error(found, missing, NOT_FOUND);
+    capture(GREP, &["zero", "none"], b"").expect_error("", missing, NOT_FOUND);
+    capture(GREP, &["-s", "two", "a", "none"], b"").expect_error("", "", NOT_FOUND);
+    fails("grep", &["-f", "none", "a"], &[("none", NOT_FOUND)]);
+    fails("grep", &["-f", "bad", "a"], &[("bad", "unmatched (")]);
+    fails("grep", &["-f", "blank", "a"], &[("blank", "empty pattern")]);
+
+    for (pattern, error) in [
+        ("(", "unmatched ("),
+        ("a|*", "missing operand"),
+        ("*", "empty pattern"),
+        ("", "empty pattern"),
+        ("a\n)", "unmatched )"),
+        ("[b-a]", "descending range"),
+    ] {
+        capture(GREP, &[pattern, "a"], b"").expect_error("", &format!("grep: {error}\n"), error);
+        capture(GREP, &["-s", pattern, "a"], b"").expect_error("", "", error);
+    }
+    capture(GREP, &["-f", "empty", "a"], b"").expect_error(
+        "",
+        "grep: empty pattern\n",
+        "empty pattern",
+    );
+    let synopsis = "[-bchiLlnsv] [-e pattern] [-f file] [pattern] [file ...]";
+    misused("grep", synopsis, &[&[], &["-n"], &["-z", "a"], &["-e"], &["-f"]]);
 }

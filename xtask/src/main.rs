@@ -1019,7 +1019,7 @@ impl TestStep {
             return self.run_miri();
         }
 
-        let packages = ["port", "ninep", "heap", "memfs", "command", "xtask"];
+        let packages = ["port", "ninep", "heap", "memfs", "command", "regexp", "xtask"];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
 
         let rustup_state = RustupState::new();
@@ -1071,6 +1071,7 @@ impl TestStep {
         runs.push((strings(&["--package", "heap"]), vec![]));
         runs.push((strings(&["--package", "memfs"]), vec![]));
         runs.push((strings(&["--package", "command"]), vec![]));
+        runs.push((strings(&["--package", "regexp"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }

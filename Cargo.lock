@@ -252,6 +252,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "regexp"
+version = "0.1.0"
+
+[[package]]
 name = "riscv64"
 version = "0.1.0"
 dependencies = [
