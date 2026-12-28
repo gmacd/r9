@@ -166,7 +166,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
     psci::init(&dt);
     watchdog::init(&dt);
-    let rp1 = pcie::init(&dt);
+    let mut rp1 = pcie::init(&dt);
     devcons::init(&dt, rp1.as_ref());
     if let Some(rp1) = &rp1 {
         pcie::serve(rp1);
@@ -185,7 +185,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     timer::selftest();
     screen::init(&dt);
-    usb::init(&dt, rp1.as_ref());
+    usb::init(&dt, rp1.as_mut());
     devcons::start_behind_rp1(&dt, rp1);
     watchdog::start();
     rtc::init(&dt);

@@ -981,6 +981,9 @@ pub struct Rp1<R = Mmio> {
     rc: Rc<R>,
     bars: [Bar; 3],
     inbound: [Option<Inbound>; INBOUND_WINDOWS],
+
+    /// A device in it may still use memory that the firmware gave it.
+    kept_from_memory: bool,
 }
 
 impl<R: Registers> Rp1<R> {
@@ -994,7 +997,7 @@ impl<R: Registers> Rp1<R> {
         };
         rc.bring_up(&resets, plan, wait)?;
         let bars = rc.place_rp1(&plan.layout, wait)?;
-        Ok(Self { rc, bars, inbound: plan.layout.inbound })
+        Ok(Self { rc, bars, inbound: plan.layout.inbound, kept_from_memory: false })
     }
 
     /// The CPU address of RP1's peripherals.
@@ -1050,8 +1053,16 @@ impl<R: Registers> Rp1<R> {
         self.inbound.iter().flatten().find_map(|window| window.translate(pci))
     }
 
+    /// Have [`Rp1::set_bus_master`] refuse to let RP1 start accesses from now on.
+    pub fn keep_from_memory(&mut self) {
+        self.kept_from_memory = true;
+    }
+
     /// Let RP1 start accesses of its own, which its messages are, or stop it.
     pub fn set_bus_master(&mut self, on: bool) -> Result<()> {
+        if on && self.kept_from_memory {
+            return Err("rp1 is kept from memory, as a device in it may still run");
+        }
         let (off, on) = if on { (0, COMMAND_MASTER) } else { (COMMAND_MASTER, 0) };
         self.rc.change_command(off, on)
     }
@@ -2259,6 +2270,16 @@ pub mod tests {
             assert!(map(start, end).is_err(), "{start:#x} {end:#x}");
         }
         assert!(board.borrow().writes.is_empty());
+    }
+
+    #[test]
+    fn rp1_can_be_kept_from_memory() {
+        let (mut rp1, board) = placed_rp1(Board::new());
+        assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
+        rp1.keep_from_memory();
+        assert!(rp1.set_bus_master(true).is_err());
+        assert_eq!(rp1.set_bus_master(false), Ok(()));
+        assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
     }
 
     #[test]
