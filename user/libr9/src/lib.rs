@@ -33,6 +33,8 @@
 //! missing, so a command that counts bytes, as `wc` does, or copies exactly reads
 //! by [`Input::block`].
 //!
+//! `cp` and `mv` take their operands with [`each_target`] and copy with [`Copying`].
+//!
 //! A command that decides by an error asks it, as in `err.is_not_found()`, and does
 //! not compare its text.
 //!
@@ -58,6 +60,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod allocator;
+mod copy;
 mod dir;
 mod env;
 mod error;
@@ -70,6 +73,7 @@ pub mod screen;
 mod syscall;
 
 pub use command::{Date, Error, Flags, OwnedStat, Process, path};
+pub use copy::{Copying, Fault, each_target};
 pub use dir::Dir;
 pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, report, reported, usage};

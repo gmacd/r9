@@ -2,12 +2,16 @@
 //! directory is removed only when empty; with `-r` a directory's whole contents
 //! are removed first, and `-r` on a plain file removes the file.  `-f` reports
 //! nothing for a file that is not there.  A file that cannot be removed is
-//! reported and the next gets its turn.
+//! reported and the next gets its turn, in a directory too, and then each directory
+//! above it is reported as not empty.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+use alloc::format;
 use libr9::{Dir, Error, path, path_remove};
 
 /// The program's main: the runtime's `_start` calls it.  The exit status is the
@@ -29,11 +33,7 @@ extern "C" fn main() {
         usage()
     }
     for name in names {
-        remove(name, recursive).unwrap_or_else(|err| {
-            if !force || !err.is_not_found() {
-                libr9::report(name, err)
-            }
-        });
+        remove(name, force, recursive);
     }
 }
 
@@ -41,22 +41,31 @@ fn usage() -> ! {
     libr9::usage("rm [-fr] file ...")
 }
 
-/// Remove the file or directory `name`, with the whole contents of a directory
-/// first when `recursive`: its entries are all collected before any is removed,
-/// so the directory may change while the tree goes.
-fn remove(name: &str, recursive: bool) -> Result<(), Error> {
-    if recursive {
-        match Dir::open(name) {
-            Ok(mut dir) => {
-                let mut buf = [0; path::PATH_MAX];
-                for entry in dir.read_all()? {
-                    let child = path::join(name, &entry.name, &mut buf)?;
-                    remove(child, true)?;
-                }
-            }
-            Err(err) if !err.is_not_directory() => return Err(err),
-            Err(_) => {}
+/// Remove the file or directory `name`, with the contents of a directory first when
+/// `recursive`, and report what goes wrong.
+fn remove(name: &str, force: bool, recursive: bool) {
+    let emptied = if recursive { remove_contents(name, force) } else { Ok(()) };
+    if let Err(err) = emptied.and_then(|()| path_remove(name))
+        && !(force && err.is_not_found())
+    {
+        libr9::report(name, err)
+    }
+}
+
+/// Remove all that is in `name`, which is nothing for a plain file.  The directory
+/// is closed before its entries are removed, or a deep tree would take more
+/// descriptors than there are.
+fn remove_contents(name: &str, force: bool) -> Result<(), Error> {
+    let entries = match Dir::open(name) {
+        Ok(mut dir) => dir.read_all()?,
+        Err(err) if err.is_not_directory() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        match path::join(name, &entry.name, &mut [0; path::PATH_MAX]) {
+            Ok(path) => remove(path, force, true),
+            Err(err) => libr9::report(&format!("{name}/{}", entry.name), err),
         }
     }
-    path_remove(name)
+    Ok(())
 }

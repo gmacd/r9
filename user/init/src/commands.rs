@@ -1,6 +1,10 @@
 //! The checks of the file commands, one function for each.  Each works in `/tmp`,
 //! leaves nothing there, and prints a line when its command is well.
 
+use alloc::{format, string::String, vec::Vec};
+
+use libr9::{File, OwnedStat, Stat, path_stat};
+
 use crate::harness::{capture, expect, read_file, remove_all, write_file};
 
 /// Run every check.
@@ -85,300 +89,266 @@ fn check_mkdir() {
     libr9::println!("mkdir: ok");
 }
 
+/// Make the directory `dir` and work there, so that names in it are short.
+fn enter(dir: &str) {
+    make_dir(dir);
+    libr9::path_chdir(dir).unwrap_or_else(|err| libr9::fail(dir, err));
+}
+
+/// Remove the directory `dir` that [`enter`] made, and all that is in it.
+fn leave(dir: &str) {
+    libr9::path_chdir("/").unwrap_or_else(|err| libr9::fail("/", err));
+    capture("/boot/bin/rm", &["-r", dir], b"").expect_ok("");
+    expect(is_gone(dir), "a check left its directory");
+}
+
+fn make_dir(path: &str) {
+    let made = File::create(path, libr9::OREAD, libr9::DMDIR | 0o755);
+    made.map(drop).unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+fn make_file(path: &str, data: &[u8], perm: u32) {
+    let made = File::create(path, libr9::OWRITE, perm).and_then(|file| file.write(data));
+    made.unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+fn is_gone(path: &str) -> bool {
+    path_stat(path).is_err_and(|err| err.is_not_found())
+}
+
+/// Expect the file `path` to hold `data` and have the permissions `perm`.
+#[track_caller]
+fn expect_file(path: &str, data: &[u8], perm: u32) {
+    expect(path_stat(path).is_ok_and(|stat| stat.mode == perm), "a file has the wrong mode");
+    expect(read_file(path) == data, "a file has the wrong contents");
+}
+
+/// Expect the program `name` to do its work on `args` and say nothing.
+#[track_caller]
+fn works(name: &str, args: &[&str]) {
+    capture(&format!("/boot/bin/{name}"), args, b"").expect_ok("");
+}
+
+/// Expect the program `name`, run on `args`, to report `faults`, each a path and an
+/// error, and exit with the last of them.
+#[track_caller]
+fn fails(name: &str, args: &[&str], faults: &[(&str, &str)]) {
+    let errors: String =
+        faults.iter().map(|(path, err)| format!("{name}: {path}: {err}\n")).collect();
+    let status = faults.last().map_or("", |fault| fault.1);
+    capture(&format!("/boot/bin/{name}"), args, b"").expect_error("", &errors, status);
+}
+
+/// Expect the program `name` to refuse each of the command lines `wrong`.
+#[track_caller]
+fn misused(name: &str, synopsis: &str, wrong: &[&[&str]]) {
+    for args in wrong {
+        let errors = format!("usage: {name} {synopsis}\n");
+        capture(&format!("/boot/bin/{name}"), args, b"").expect_error("", &errors, "usage");
+    }
+}
+
+const NOT_FOUND: &str = "file does not exist";
+const IS_DIR: &str = "is a directory";
+const MOUNT_POINT: &str = "is a mount point";
+const NOT_EMPTY: &str = "directory not empty";
+
+/// More directories in each other than a program can have open.
+const DEPTH: usize = 80;
+
 /// What `rm` removes, what it refuses, and what `-f` and `-r` do.
 fn check_rm() {
-    const RM: &str = "/boot/bin/rm";
-    const A: &str = "/tmp/rm-a";
-    const B: &str = "/tmp/rm-b";
-    const NONE: &str = "/tmp/rm-none";
-    const DIR: &str = "/tmp/rm-dir";
-    const FILE: &str = "/tmp/rm-dir/one";
-    const TREE: &str = "/tmp/rm-tree";
-    const DEEP: &str = "/tmp/rm-tree/one/two/three";
-    let made = |path| {
-        let dir = libr9::create(path, libr9::OREAD, libr9::DMDIR | 0o755);
-        expect(dir.is_some_and(libr9::close), "rm's check could not make a directory");
-    };
-    let gone = |path| libr9::path_stat(path).is_err_and(|err| err.is_not_found());
+    enter("/tmp/rm");
+    make_file("a", b"a", 0o644);
+    make_file("b", b"b", 0o644);
+    make_dir("empty");
+    fails("rm", &["a", "none", "empty/", "no/b", "b"], &[("none", NOT_FOUND), ("no/b", NOT_FOUND)]);
+    expect(["a", "b", "empty"].into_iter().all(is_gone), "rm left a file");
 
-    write_file(A, b"a");
-    capture(RM, &[A], b"").expect_ok("");
-    expect(gone(A), "rm left the file");
-    write_file(A, b"a");
-    write_file(B, b"b");
-    capture(RM, &[A, B], b"").expect_ok("");
-    expect(gone(A) && gone(B), "rm left the two files");
+    make_file("a", b"a", 0o644);
+    works("rm", &["-f", "none", "no/b"]);
+    fails("rm", &["-f", "a/x", ""], &[("a/x", "not a directory"), ("", "bad path")]);
+    works("rm", &["-r", "a"]);
+    expect(is_gone("a"), "rm -r left a plain file");
 
-    write_file(A, b"a");
-    let missing = "rm: /tmp/rm-none: file does not exist\n";
-    capture(RM, &[NONE, A], b"").expect_error("", missing, "file does not exist");
-    expect(gone(A), "rm stopped at the missing file");
-    capture(RM, &["-f", NONE], b"").expect_ok("");
-
-    made(DIR);
-    capture(RM, &[DIR], b"").expect_ok("");
-    expect(gone(DIR), "rm left the empty directory");
-    made(DIR);
-    write_file(FILE, b"x");
-    let errors = "rm: /tmp/rm-dir: directory not empty\n";
-    capture(RM, &[DIR], b"").expect_error("", errors, "directory not empty");
-    capture(RM, &["-f", DIR], b"").expect_error("", errors, "directory not empty");
-
-    made(TREE);
-    made("/tmp/rm-tree/one");
-    made("/tmp/rm-tree/one/two");
-    made(DEEP);
-    write_file("/tmp/rm-tree/f1", b"1");
-    write_file("/tmp/rm-tree/one/f2", b"2");
-    write_file("/tmp/rm-tree/one/two/f3", b"3");
-    write_file("/tmp/rm-tree/one/two/three/f4", b"4");
-    capture(RM, &["-r", TREE], b"").expect_ok("");
-    expect(gone(TREE), "rm -r left the tree");
-
-    write_file(B, b"b");
-    capture(RM, &["-r", B], b"").expect_ok("");
-    expect(gone(B), "rm -r left the plain file");
-
-    let usage = "usage: rm [-fr] file ...\n";
-    let wrong: [&[&str]; 2] = [&[], &["-z", A]];
-    for args in wrong {
-        capture(RM, args, b"").expect_error("", usage, "usage");
+    make_dir("d");
+    make_dir("d/sub");
+    for path in ["d/1", "d/sub/2", "d/sub/3", "d/sub/4", "d/5"] {
+        make_file(path, b"x", 0o644);
     }
+    fails("rm", &["-f", "d"], &[("d", NOT_EMPTY)]);
+    bind_null("d/sub/3");
+    let faults = [("d/sub/3", MOUNT_POINT), ("d/sub", NOT_EMPTY), ("d", NOT_EMPTY)];
+    fails("rm", &["-rf", "d"], &faults);
+    let is_right = ["d/1", "d/sub/2", "d/sub/4", "d/5"].into_iter().all(is_gone);
+    unbind("d/sub/3");
+    expect(is_right, "rm -r stopped at a file it could not remove");
+    expect_file("d/sub/3", b"x", 0o644);
+    works("rm", &["-r", "d/"]);
+    expect(is_gone("d"), "rm -r left a tree");
 
-    remove_all(&[FILE, DIR]);
+    let mut path = String::from("deep");
+    make_dir(&path);
+    for _ in 1..DEPTH {
+        path.push_str("/d");
+        make_dir(&path);
+    }
+    works("rm", &["-r", "deep"]);
+    expect(is_gone("deep"), "rm -r left a deep tree");
+
+    let name = "n".repeat(240);
+    make_dir("l");
+    make_file(&format!("l/{name}"), b"x", 0o644);
+    rename("l", "longer-by-far");
+    let path = format!("/tmp/rm/longer-by-far/{name}");
+    let faults = [(&*path, "name too long"), ("/tmp/rm/longer-by-far", NOT_EMPTY)];
+    fails("rm", &["-r", "/tmp/rm/longer-by-far"], &faults);
+    rename("longer-by-far", "l");
+
+    misused("rm", "[-fr] file ...", &[&[], &["-f"], &["-z", "l"]]);
+    expect(!is_gone("l"), "rm removed a file when it was used wrongly");
+    leave("/tmp/rm");
     libr9::println!("rm: ok");
 }
 
+/// Have the file `path` be `/dev/null`, which cannot be removed or renamed there.
+fn bind_null(path: &str) {
+    let bound = libr9::path_bind("/dev/null", path, libr9::MREPL);
+    bound.unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+fn unbind(path: &str) {
+    libr9::path_unmount(None, path).unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+fn rename(path: &str, name: &str) {
+    let renamed = libr9::path_wstat(path, &Stat { name, ..Stat::unchanged() });
+    renamed.unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+/// Make the file `large`, of [`LARGE`] zeros, and mount a tree on the new directory
+/// `full` that does not hold it.
+fn make_large() {
+    make_file("large", b"", 0o644);
+    let grown = libr9::path_wstat("large", &Stat { length: LARGE, ..Stat::unchanged() });
+    grown.unwrap_or_else(|err| libr9::fail("large", err));
+    make_dir("full");
+    works("ramfs", &["-m", "1", "full"]);
+}
+
+/// The bytes of a file that does not fit in a tree of a megabyte.
+const LARGE: u64 = 1200 * 1024;
+
 /// What `cp` copies, what it keeps, and what it refuses.
 fn check_cp() {
-    const CP: &str = "/boot/bin/cp";
-    const SRC1: &str = "/tmp/cp-src1";
-    const DST1: &str = "/tmp/cp-dst1";
-    const SRC2: &str = "/tmp/cp-src2";
-    const DST2: &str = "/tmp/cp-dst2";
-    const S1: &str = "/tmp/cp-s1";
-    const S2: &str = "/tmp/cp-s2";
-    const DIR: &str = "/tmp/cp-dir";
-    const GOOD: &str = "/tmp/cp-good";
-    const NONE: &str = "/tmp/cp-none";
-    const DIR2: &str = "/tmp/cp-dir2";
-    const SELF: &str = "/tmp/cp-self";
-    const XS: &str = "/tmp/cp-xs";
-    const XD: &str = "/tmp/cp-xd";
-    let file = |path: &str, data: &[u8], perm: u32| {
-        let made = libr9::File::create(path, libr9::OWRITE, perm).and_then(|file| {
-            file.write(data)?;
-            file.close()
-        });
-        made.unwrap_or_else(|err| libr9::fail(path, err));
-    };
-    let dir = |path: &str| {
-        let made = libr9::create(path, libr9::OREAD, libr9::DMDIR | 0o755);
-        expect(made.is_some_and(libr9::close), "cp's check could not make a directory");
-    };
-    let mode = |path: &str| libr9::path_stat(path).map(|stat| stat.mode & 0o777).unwrap_or(0);
+    const SELF: &str = "cannot copy a file onto itself";
+    enter("/tmp/cp");
+    let data: Vec<u8> = (0..20_000).map(|at| (at % 251) as u8).collect();
+    make_file("a", &data, 0o600);
+    make_file("b", b"old, and longer than new", 0o755);
+    make_file("new", b"new", 0o640);
+    make_file("empty", b"", 0o644);
+    works("cp", &["a", "copy"]);
+    expect_file("copy", &data, 0o600);
+    works("cp", &["new", "b"]);
+    expect_file("b", b"new", 0o755);
+    works("cp", &["-x", "empty", "b"]);
+    expect_file("b", b"", 0o644);
 
-    let mut data = [0u8; 20_000];
-    for (byte, slot) in data.iter_mut().enumerate() {
-        *slot = (byte % 251) as u8;
+    make_dir("d");
+    make_dir("d/new");
+    fails(
+        "cp",
+        &["none", "a", "new", "d", "b//", "d/"],
+        &[("none", NOT_FOUND), ("d/new", IS_DIR), ("d", IS_DIR)],
+    );
+    expect_file("d/a", &data, 0o600);
+    expect_file("d/b", b"", 0o644);
+    fails("cp", &["/", "..", "d"], &[("/", IS_DIR), ("..", IS_DIR)]);
+    fails("cp", &["a", "no/a"], &[("no/a", NOT_FOUND)]);
+    expect(is_gone("d/cp"), "cp copied a directory");
+
+    for (file, target) in [("a", "a"), ("a", "/tmp/cp/./a"), ("d/a", "d"), ("a/", ".")] {
+        fails("cp", &[file, target], &[(file, SELF)]);
     }
-    file(SRC1, &data, 0o600);
-    capture(CP, &[SRC1, DST1], b"").expect_ok("");
-    expect(read_file(DST1) == data, "cp did not copy the bytes");
-    expect(mode(DST1) == 0o600, "cp did not give the copy the source's mode");
+    expect_file("a", &data, 0o600);
+    expect_file("d/a", &data, 0o600);
 
-    file(SRC2, b"new", 0o600);
-    file(DST2, b"old", 0o755);
-    capture(CP, &[SRC2, DST2], b"").expect_ok("");
-    expect(read_file(DST2) == b"new", "cp did not replace the contents");
-    expect(mode(DST2) == 0o755, "cp changed the mode of an existing file");
+    make_large();
+    fails("cp", &["large", "new", "full"], &[("full/large", "file system full")]);
+    let is_part = |stat: OwnedStat| stat.length > 0 && stat.length < LARGE;
+    expect(path_stat("full/large").is_ok_and(is_part), "cp did not leave the part it wrote");
+    expect_file("full/new", b"new", 0o640);
+    unbind("full");
 
-    file(S1, b"one", 0o644);
-    file(S2, b"two", 0o644);
-    dir(DIR);
-    capture(CP, &[S1, S2, DIR], b"").expect_ok("");
-    expect(
-        read_file("/tmp/cp-dir/cp-s1") == b"one",
-        "cp did not copy the first file into the directory",
-    );
-    expect(
-        read_file("/tmp/cp-dir/cp-s2") == b"two",
-        "cp did not copy the second file into the directory",
-    );
-
-    file(GOOD, b"good", 0o644);
-    let missing = "cp: /tmp/cp-none: file does not exist\n";
-    capture(CP, &[NONE, GOOD, DIR], b"").expect_error("", missing, "file does not exist");
-    expect(read_file("/tmp/cp-dir/cp-good") == b"good", "cp stopped at the missing file");
-
-    dir(DIR2);
-    let is_dir = "cp: /tmp/cp-dir2: is a directory\n";
-    capture(CP, &[DIR2, DST1], b"").expect_error("", is_dir, "is a directory");
-
-    file(SELF, b"keep", 0o644);
-    let same = "cp: /tmp/cp-self: cannot copy a file onto itself\n";
-    capture(CP, &[SELF, SELF], b"").expect_error("", same, "cannot copy a file onto itself");
-    capture(CP, &[SELF, "/tmp/./cp-self"], b"").expect_error(
-        "",
-        same,
-        "cannot copy a file onto itself",
-    );
-    expect(read_file(SELF) == b"keep", "cp emptied a file it was copying onto itself");
-
-    file(XS, b"x", 0o600);
-    file(XD, b"y", 0o755);
-    capture(CP, &["-x", XS, XD], b"").expect_ok("");
-    expect(read_file(XD) == b"x", "cp -x did not copy the contents");
-    expect(mode(XD) == 0o600, "cp -x did not set the mode from the source");
-
-    let usage = "usage: cp [-x] file1 file2 | cp [-x] file ... directory\n";
-    let wrong: [&[&str]; 4] = [&[SRC1], &["-g", SRC1, DST1], &[SRC1, DST1, SRC1], &["-x"]];
-    for args in wrong {
-        capture(CP, args, b"").expect_error("", usage, "usage");
-    }
-
-    remove_all(&[
-        SRC1,
-        DST1,
-        SRC2,
-        DST2,
-        S1,
-        S2,
-        "/tmp/cp-dir/cp-s1",
-        "/tmp/cp-dir/cp-s2",
-        "/tmp/cp-dir/cp-good",
-        GOOD,
-        SELF,
-        XS,
-        XD,
-        DIR,
-        DIR2,
-    ]);
+    let wrong: [&[&str]; 5] = [&[], &["-x"], &["a"], &["-g", "a", "c"], &["a", "b", "c"]];
+    misused("cp", "[-x] file ... target", &wrong);
+    expect(is_gone("c"), "cp made a file when it was used wrongly");
+    leave("/tmp/cp");
     libr9::println!("cp: ok");
 }
 
 /// What `mv` renames, moves across directories, and refuses.
 fn check_mv() {
-    const MV: &str = "/boot/bin/mv";
-    const A: &str = "/tmp/mv-a";
-    const B: &str = "/tmp/mv-b";
-    const F: &str = "/tmp/mv-a/f";
-    const G: &str = "/tmp/mv-a/g";
-    const H: &str = "/tmp/mv-a/h";
-    const D: &str = "/tmp/mv-a/d";
-    const INNER: &str = "/tmp/mv-a/d/inner";
-    const E: &str = "/tmp/mv-a/e";
-    const DIR: &str = "/tmp/mv-dir";
-    const S1: &str = "/tmp/mv-s1";
-    const S2: &str = "/tmp/mv-s2";
-    const NONE: &str = "/tmp/mv-none";
-    const GOOD: &str = "/tmp/mv-good";
-    const SELF: &str = "/tmp/mv-self";
-    let file = |path: &str, data: &[u8], perm: u32| {
-        let made = libr9::File::create(path, libr9::OWRITE, perm).and_then(|file| {
-            file.write(data)?;
-            file.close()
-        });
-        made.unwrap_or_else(|err| libr9::fail(path, err));
-    };
-    let dir = |path: &str| {
-        let made = libr9::create(path, libr9::OREAD, libr9::DMDIR | 0o755);
-        expect(made.is_some_and(libr9::close), "mv's check could not make a directory");
-    };
-    let gone = |path: &str| libr9::path_stat(path).is_err_and(|err| err.is_not_found());
-    let mode = |path: &str| libr9::path_stat(path).map(|stat| stat.mode & 0o777).unwrap_or(0);
+    const SELF: &str = "cannot move a file onto itself";
+    const ACROSS: &str = "cannot move a directory to another directory";
+    enter("/tmp/mv");
+    make_file("a", b"one", 0o600);
+    make_file("b", b"old", 0o644);
+    let id = |path| path_stat(path).map(|stat| stat.qid.path).ok();
+    let first = id("a");
+    works("mv", &["a", "b"]);
+    works("mv", &["b", "/tmp/mv/no/../c/"]);
+    expect_file("c", b"one", 0o600);
+    expect(is_gone("a") && is_gone("b") && id("c") == first, "mv did not rename a file");
 
-    dir(A);
-    dir(B);
-    file(F, b"one", 0o644);
-    capture(MV, &[F, G], b"").expect_ok("");
-    expect(gone(F) && read_file(G) == b"one", "mv did not rename in one directory");
-    file(H, b"old", 0o644);
-    capture(MV, &[G, H], b"").expect_ok("");
-    expect(gone(G) && read_file(H) == b"one", "mv did not rename onto an existing file");
+    make_dir("d");
+    make_file("d/in", b"in", 0o644);
+    works("mv", &["d", "/tmp/./mv/e"]);
+    expect(is_gone("d"), "mv left a directory it renamed");
+    expect_file("e/in", b"in", 0o644);
 
-    dir(D);
-    write_file(INNER, b"in");
-    capture(MV, &[D, E], b"").expect_ok("");
-    let is_dir = libr9::path_stat(E).is_ok_and(|stat| stat.is_dir());
-    expect(
-        gone(D) && is_dir && read_file("/tmp/mv-a/e/inner") == b"in",
-        "mv did not rename a directory in place with its contents",
-    );
+    make_file("e/c", b"old", 0o644);
+    make_file("f", b"f", 0o640);
+    fails("mv", &["none", "c", "f", "e"], &[("none", NOT_FOUND)]);
+    expect_file("e/c", b"one", 0o600);
+    expect_file("e/f", b"f", 0o640);
+    expect(is_gone("c") && is_gone("f"), "mv left a file it moved");
 
-    file(F, b"two", 0o600);
-    capture(MV, &[F, "/tmp/mv-b/g"], b"").expect_ok("");
-    expect(
-        gone(F) && read_file("/tmp/mv-b/g") == b"two" && mode("/tmp/mv-b/g") == 0o600,
-        "mv did not move a file across directories",
-    );
-
-    file(S1, b"s1", 0o644);
-    dir(DIR);
-    capture(MV, &[S1, DIR], b"").expect_ok("");
-    expect(
-        gone(S1) && read_file("/tmp/mv-dir/mv-s1") == b"s1",
-        "mv did not move a file into a directory",
-    );
-    file(S1, b"a", 0o644);
-    file(S2, b"b", 0o644);
-    capture(MV, &[S1, S2, DIR], b"").expect_ok("");
-    expect(
-        gone(S1)
-            && gone(S2)
-            && read_file("/tmp/mv-dir/mv-s1") == b"a"
-            && read_file("/tmp/mv-dir/mv-s2") == b"b",
-        "mv did not move two files into a directory",
-    );
-
-    file(GOOD, b"good", 0o644);
-    let missing = "mv: /tmp/mv-none: file does not exist\n";
-    capture(MV, &[NONE, GOOD, DIR], b"").expect_error("", missing, "file does not exist");
-    expect(read_file("/tmp/mv-dir/mv-good") == b"good", "mv stopped at the missing file");
-
-    dir("/tmp/mv-x");
-    dir(D);
-    let across = "mv: /tmp/mv-a/d: cannot move a directory to another directory\n";
-    capture(MV, &[D, "/tmp/mv-x"], b"").expect_error(
-        "",
-        across,
-        "cannot move a directory to another directory",
-    );
-    expect(
-        libr9::path_stat(D).is_ok_and(|stat| stat.is_dir()),
-        "mv moved a directory across directories",
-    );
-
-    file(SELF, b"keep", 0o644);
-    let same = "mv: /tmp/mv-self: cannot move a file onto itself\n";
-    capture(MV, &[SELF, SELF], b"").expect_error("", same, "cannot move a file onto itself");
-    capture(MV, &[SELF, "/tmp/./mv-self"], b"").expect_error(
-        "",
-        same,
-        "cannot move a file onto itself",
-    );
-    expect(read_file(SELF) == b"keep", "mv changed a file it was moving onto itself");
-
-    let usage = "usage: mv file ... target\n";
-    let wrong: [&[&str]; 4] = [&[S1], &["-z", S1, S2], &[S1, S2, S1], &[]];
-    for args in wrong {
-        capture(MV, args, b"").expect_error("", usage, "usage");
+    make_dir("d");
+    make_dir("d/in");
+    fails("mv", &["d", "e"], &[("d", ACROSS)]);
+    fails("mv", &["e/in", "d"], &[("d/in", IS_DIR)]);
+    expect_file("e/in", b"in", 0o644);
+    fails("mv", &["e/f", "no/f"], &[("no/f", NOT_FOUND)]);
+    fails("mv", &["/", "/tmp"], &[("/tmp", IS_DIR)]);
+    for (file, target) in [("e/f", "e/f"), ("e/f", "/tmp/mv/./e//f"), ("e/f", "e"), ("e", ".")] {
+        fails("mv", &[file, target], &[(file, SELF)]);
+    }
+    expect_file("e/f", b"f", 0o640);
+    for (file, target) in [("e/.", "e/x"), ("/tmp/mv/.", "x"), (".", "x")] {
+        fails("mv", &[file, target], &[(file, ACROSS)]);
     }
 
-    remove_all(&[
-        "/tmp/mv-a/e/inner",
-        H,
-        SELF,
-        "/tmp/mv-dir/mv-s1",
-        "/tmp/mv-dir/mv-s2",
-        "/tmp/mv-dir/mv-good",
-        "/tmp/mv-b/g",
-        E,
-        D,
-        "/tmp/mv-x",
-        DIR,
-        B,
-        A,
-    ]);
+    make_file("a", b"a", 0o644);
+    make_file("b", b"b", 0o644);
+    bind_null("a");
+    let faults = [("b", "removed but not replaced"), ("a", "unsupported")];
+    fails("mv", &["a", "b"], &faults);
+    unbind("a");
+    expect_file("a", b"a", 0o644);
+
+    make_large();
+    fails("mv", &["large", "a", "full"], &[("full/large", "file system full")]);
+    expect(is_gone("full/large") && is_gone("a"), "mv left a file");
+    expect_file("full/a", b"a", 0o644);
+    let is_whole = path_stat("large").is_ok_and(|stat| stat.length == LARGE);
+    expect(is_whole, "mv changed a file it could not move");
+    unbind("full");
+
+    let wrong: [&[&str]; 4] = [&[], &["large"], &["-z", "large", "c"], &["large", "e/f", "c"]];
+    misused("mv", "file ... target", &wrong);
+    expect(is_gone("c"), "mv made a file when it was used wrongly");
+    leave("/tmp/mv");
     libr9::println!("mv: ok");
 }

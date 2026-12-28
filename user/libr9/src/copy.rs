@@ -1,0 +1,91 @@
+//! What `cp` and `mv` share: the operands `file ... target`, and the copy of a
+//! file.
+
+use alloc::vec::Vec;
+
+use crate::{Error, File, OREAD, OWRITE, Stat, path, path_stat, report};
+
+/// The path of the file at fault, and what went wrong with it.
+pub type Fault<'a> = (&'a str, Error);
+
+/// The bytes a copy reads and writes at once.
+const BLOCK: usize = 8192;
+
+/// Do `work` on each file of the operands `file ... target` and the path it goes
+/// to: `target`, or the file's own name in `target` when that is a directory.  A
+/// fault is [`report`]ed and the next file gets its turn.  Returns whether the
+/// operands were right: at least two, and only two when `target` is no directory.
+pub fn each_target<'a>(
+    operands: impl Iterator<Item = &'a str>,
+    mut work: impl for<'b> FnMut(&'b str, &'b str) -> Result<(), Fault<'b>>,
+) -> bool {
+    let operands: Vec<&str> = operands.collect();
+    let Some((target, files @ [_, more @ ..])) = operands.split_last() else { return false };
+    let is_dir = path_stat(target).is_ok_and(|stat| stat.is_dir());
+    if !is_dir && !more.is_empty() {
+        return false;
+    }
+    for file in files {
+        let mut buf = [0; path::PATH_MAX];
+        let dest = if is_dir { path_in(target, file, &mut buf) } else { Ok(*target) };
+        let done = dest.map_err(|err| (*file, err)).and_then(|dest| work(file, dest));
+        if let Err((path, err)) = done {
+            report(path, err)
+        }
+    }
+    true
+}
+
+/// The path of `file` in the directory `dir`, written into `buf`.  The name is that
+/// of its stat, for the last element of `file` may be `..`.
+fn path_in<'a>(dir: &str, file: &str, buf: &'a mut [u8]) -> Result<&'a str, Error> {
+    path::join(dir, &path_stat(file)?.name, buf)
+}
+
+/// A copy of a plain file that has been started: the target is there, and empty.
+pub struct Copying<'a> {
+    source: &'a str,
+    dest: &'a str,
+    input: File,
+    output: File,
+    mode: u32,
+    is_new: bool,
+}
+
+impl<'a> Copying<'a> {
+    /// Open `source`, and then make `dest` with its mode, or empty it when it is
+    /// there.  A directory as either is refused, and so are two paths of one file.
+    pub fn start(source: &'a str, dest: &'a str) -> Result<Copying<'a>, Fault<'a>> {
+        let stat = path_stat(source).map_err(|err| (source, err))?;
+        if stat.is_dir() {
+            return Err((source, "is a directory".into()));
+        }
+        let old = path_stat(dest).ok();
+        if let Some(old) = &old {
+            if old.is_same_file(&stat) {
+                return Err((source, "cannot copy a file onto itself".into()));
+            }
+            if old.is_dir() {
+                return Err((dest, "is a directory".into()));
+            }
+        }
+        let input = File::open(source, OREAD).map_err(|err| (source, err))?;
+        let output = File::create(dest, OWRITE, stat.mode).map_err(|err| (dest, err))?;
+        Ok(Copying { source, dest, input, output, mode: stat.mode, is_new: old.is_none() })
+    }
+
+    /// Copy the bytes, give a target that was there the source's mode too with
+    /// `preserve`, and close it.  After a fault the target has what was written before it.
+    pub fn finish(self, preserve: bool) -> Result<(), Fault<'a>> {
+        let mut block = [0; BLOCK];
+        loop {
+            match self.input.read(&mut block).map_err(|err| (self.source, err))? {
+                0 => break,
+                len => self.output.write(&block[..len]).map_err(|err| (self.dest, err))?,
+            }
+        }
+        let change = Stat { mode: self.mode, ..Stat::unchanged() };
+        let set = if preserve && !self.is_new { self.output.wstat(&change) } else { Ok(()) };
+        set.and_then(|()| self.output.close()).map_err(|err| (self.dest, err))
+    }
+}
