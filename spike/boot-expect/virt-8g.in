@@ -23,7 +23,9 @@ echo script $*|\0003s/script/edited/p\n
 echo edited $*|w\nq\nhi c\n
 edited c|\0004
 init: rc ended|cat /env/x >[2]/dev/null || echo x is^' 'gone\n
-x is gone|mkdir /tmp/lib; echo '. /rc/lib/profile; cd /loop; while() {}' >/tmp/lib/profile\nexit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0303\0251'\n
+x is gone|mkdir $home/lib; echo '. /rc/lib/profile; cd /loop; while() {}' >$home/lib/profile\nexit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0303\0251'\n
 rc: cd: /loop: file does not exist|\0003echo a third^' 'shell\n
 a third shell|lc /rc\n
-bin lib|ramfs -s ram; cat /dev/zero >/dev/null &\nhalt\n
+bin lib|cat /n/disk/hello\n
+made by the host|cp /n/disk/sub/numbers $home/copy; wc $home/copy; diskfs /dev/sd1/data; diskfs -F /dev/sd1/data; echo the disk^' 'is well\n
+the disk is well|ramfs -s ram; cat /dev/zero >/dev/null &\nhalt\n

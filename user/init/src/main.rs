@@ -6,6 +6,10 @@
 //! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
 //! programs, a `ramfs` on `/tmp`, and the variables of a user.
 //!
+//! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
+//! stopped in the middle of a change.  The user's home is then on it, `/n/disk/usr/none`, and
+//! outlasts the machine's work.  Without such a disk it is `/tmp`.
+//!
 //! The shell is a login, so the profile sets its prompt and its functions.  After several in
 //! a row that ended at once the next reads no profile, as that may be what ends them.
 //!
@@ -17,7 +21,8 @@
 //! such a process when it ends.
 //!
 //! A shell that ends with `halt` ends the machine's work: `init` ends every other
-//! process, and then itself, with nothing left behind.
+//! process, and then itself, with nothing left behind.  The servers of disks come last, and
+//! have time to end by themselves, so that a disk is left in order.
 
 #![no_std]
 #![no_main]
@@ -25,7 +30,7 @@
 
 extern crate alloc;
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 
 use libr9::{Dir, Error, File, Forked};
 
@@ -44,9 +49,28 @@ const BINDS: [(&str, &str, u64); 3] = [
     ("/rc/bin", "/bin", libr9::MAFTER),
 ];
 
-/// The variables of a shell, whose elements a `\x01` separates.
-const VARIABLES: [(&str, &str); 4] =
-    [("path", ".\x01/bin"), ("home", "/tmp"), ("user", "none"), ("service", "terminal")];
+/// The variables of a shell but `home`, whose elements a `\x01` separates.
+const VARIABLES: [(&str, &str); 3] =
+    [("path", ".\x01/bin"), ("user", "none"), ("service", "terminal")];
+
+/// Where the disk is mounted, and the directories on it that lead to the user's home.
+const DISK: &str = "/n/disk";
+const HOMES: [&str; 2] = ["/n/disk/usr", "/n/disk/usr/none"];
+
+/// The home without a disk.
+const NO_DISK_HOME: &str = "/tmp";
+
+/// The program that serves a disk, and the name in `/srv` that `init` gives its connection
+/// until that is mounted.
+const DISKFS: &str = "diskfs";
+const POST: &str = "initdisk";
+
+/// The partition that is all of a disk.
+const WHOLE: &str = "data";
+
+/// How long the servers of disks have to end at a halt, in nanoseconds.  That is far more than
+/// one needs, as a server that is killed at work leaves a disk to repair.
+const SERVER_LIMIT: i64 = 15_000_000_000;
 
 /// How often a shell that can't be started is tried again, as memory may be short, and how
 /// many that end at once are enough to do without a profile.
@@ -90,10 +114,16 @@ extern "C" fn main() {
             short_lives = 0;
         }
     }
-    while !end_all().unwrap_or_else(|err| {
+    let halted = libr9::nsec();
+    let mut is_late = false;
+    while !end_all(is_late).unwrap_or_else(|err| {
         libr9::eprintln!("init: {HALT}: {err}");
         false
     }) {
+        if !is_late && libr9::nsec() - halted > SERVER_LIMIT {
+            is_late = true;
+            libr9::eprintln!("init: a disk's server did not end");
+        }
         libr9::sleep(1);
     }
     libr9::exits("init: halt")
@@ -112,18 +142,101 @@ fn set_up() {
         Ok(status) => libr9::eprintln!("init: /tmp: {status}"),
         Err(err) => libr9::report("/tmp", err),
     }
-    for (name, value) in VARIABLES {
+    let home = match mount_disk().and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
+        Ok(home) => home.unwrap_or(NO_DISK_HOME),
+        Err(err) => {
+            libr9::report(DISK, err);
+            NO_DISK_HOME
+        }
+    };
+    for (name, value) in VARIABLES.into_iter().chain([("home", home)]) {
         if let Err(err) = libr9::putenv(name, value.as_bytes()) {
             libr9::report(name, err);
         }
     }
 }
 
+/// Mount the first disk that has a file system, and return whether there is one.  What is wrong
+/// with the others is reported.
+fn mount_disk() -> Result<bool, Error> {
+    let post = format!("/srv/{POST}");
+    let mount = || {
+        let server = File::open(&post, libr9::ORDWR);
+        let _ = libr9::path_remove(&post);
+        libr9::path_mount(&server?, DISK, libr9::MREPL | libr9::MCREATE, None)
+    };
+    for data in partitions()? {
+        let status = run(&format!("/bin/{DISKFS}"), &["-r", "-s", POST, &data], 0)?;
+        if !status.is_empty() {
+            continue;
+        }
+        match mount() {
+            Ok(()) => {
+                libr9::println!("init: {data} is on {DISK}");
+                return Ok(true);
+            }
+            Err(err) => libr9::report(&data, err),
+        }
+    }
+    Ok(false)
+}
+
+/// The files that may have a file system, of all disks.  A disk that something is wrong with is
+/// reported and has none.
+fn partitions() -> Result<Vec<String>, Error> {
+    let mut files = Vec::new();
+    for disk in Dir::open("#S")?.read_all()? {
+        let dir = format!("/dev/{}", disk.name);
+        match disk_partitions(&dir) {
+            Ok(partitions) => files.extend(partitions),
+            Err(err) => libr9::report(&dir, err),
+        }
+    }
+    Ok(files)
+}
+
+/// Give the kernel the partition table of the disk whose directory is `dir`, and return its
+/// partitions, or all of the disk when it has no table.  When the table can't be read there
+/// may be partitions all the same.  Then to repair the whole disk could destroy them, so that is
+/// an error.
+fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
+    let data = format!("{dir}/{WHOLE}");
+    let control = File::open(&format!("{dir}/ctl"), libr9::OWRITE)?;
+    if !run_to("/bin/prep", &["-p", &data], 0, Some(&control))?.is_empty() {
+        return Err("not used, as its partitions are not known".into());
+    }
+    let names = Dir::open(dir)?.read_all()?.into_iter().map(|file| file.name);
+    let is_part = |name: &String| ![WHOLE, "ctl"].contains(&&name[..]);
+    let files: Vec<_> = names.filter(is_part).map(|name| format!("{dir}/{name}")).collect();
+    Ok(if files.is_empty() { alloc::vec![data] } else { files })
+}
+
+/// Make the user's home on the disk, if it isn't there.  Something else of its name is an
+/// error.
+fn make_home() -> Result<&'static str, Error> {
+    for dir in HOMES {
+        match libr9::path_stat(dir) {
+            Ok(stat) if stat.mode & libr9::DMDIR != 0 => {}
+            Ok(_) => return Err("not a directory".into()),
+            Err(_) => drop(File::create(dir, libr9::OREAD, libr9::DMDIR | 0o775)?),
+        }
+    }
+    Ok(HOMES[HOMES.len() - 1])
+}
+
 /// Run the program at `path` in a child made with `flags`, and return its status, which
 /// is [`NO_SHELL`] if the program could not be started.
 fn run(path: &str, args: &[&str], flags: u64) -> Result<String, Error> {
+    run_to(path, args, flags, None)
+}
+
+/// Do as [`run`] does, with what the program prints going to `output`, or to the console.
+fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Result<String, Error> {
     let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG | flags)? {
         Forked::Child => {
+            if let Some(Err(err)) = output.map(|output| output.dup_to(1)) {
+                libr9::fail(path, err);
+            }
             libr9::exec(path, args);
             libr9::report(path, libr9::last_error());
             libr9::exits(NO_SHELL)
@@ -139,17 +252,20 @@ fn run(path: &str, args: &[&str], flags: u64) -> Result<String, Error> {
     }
 }
 
-/// Unmount `/tmp`, take away what is posted in `/srv`, and kill every process but this one
-/// and the kernel's, which can't be.  Return whether there was none.
-fn end_all() -> Result<bool, Error> {
+/// Unmount `/tmp` and the disk, take away what is posted in `/srv`, and kill every process but
+/// this one and the kernel's, which can't be.  Return whether there was none.  The servers
+/// of disks are only waited for, unless `is_late`.
+fn end_all(is_late: bool) -> Result<bool, Error> {
     let _ = libr9::path_unmount(None, "/tmp");
+    let _ = libr9::path_unmount(None, DISK);
     for posted in Dir::open("/srv")?.read_all()? {
         let _ = libr9::path_remove(&format!("/srv/{}", posted.name));
     }
     let own = libr9::own_pid()?;
     let others = libr9::processes()?.into_iter().filter(|process| process.pid != own);
     let is_there = |pid| !kill(pid).is_err_and(|err| err != "interrupted");
-    Ok(others.filter(|process| is_there(process.pid)).count() == 0)
+    let is_spared = |name: &str| name == DISKFS && !is_late;
+    Ok(others.filter(|process| is_spared(&process.name) || is_there(process.pid)).count() == 0)
 }
 
 fn kill(pid: u64) -> Result<(), Error> {

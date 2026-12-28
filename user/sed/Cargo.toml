@@ -6,7 +6,7 @@ autobins = false
 
 [dependencies]
 libr9 = { path = "../libr9" }
-sed = { path = "../../sed" }
+sed = { path = "../../lib/sed" }
 
 [[bin]]
 name = "sed"
