@@ -12,7 +12,11 @@ extern crate alloc;
 use alloc::{format, vec::Vec};
 use core::ffi::{CStr, VaList, c_char, c_int};
 
-use libr9::Output;
+mod memory;
+mod stream;
+mod text;
+
+use stream::print;
 
 /// C's `main`.
 pub type Main = unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char) -> c_int;
@@ -105,9 +109,8 @@ unsafe fn format_to(
 /// As C has it: `format` is a string, and `args` has what it says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vprintf(format: *const c_char, mut args: VaList) -> c_int {
-    let mut out = Output::stdout();
     // SAFETY: the caller's.
-    unsafe { format_to(&mut |bytes| out.write(bytes), format, &mut args) }
+    unsafe { format_to(&mut print, format, &mut args) }
 }
 
 /// # Safety
@@ -166,18 +169,44 @@ pub unsafe extern "C" fn snprintf(
 
 /// # Safety
 ///
-/// `text` is a C string.
+/// `line` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn puts(text: *const c_char) -> c_int {
-    let mut out = Output::stdout();
+pub unsafe extern "C" fn puts(line: *const c_char) -> c_int {
     // SAFETY: the caller's.
-    out.write(unsafe { CStr::from_ptr(text) }.to_bytes());
-    out.write(b"\n");
+    print(unsafe { text::bytes(line) });
+    print(b"\n");
     0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn putchar(byte: c_int) -> c_int {
-    Output::stdout().write(&[byte as u8]);
+    print(&[byte as u8]);
     c_int::from(byte as u8)
+}
+
+/// End the program as one that failed.
+#[unsafe(no_mangle)]
+pub extern "C" fn abort() -> ! {
+    libr9::exits("abort")
+}
+
+/// # Safety
+///
+/// Both are C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __assert_failed(
+    what: *const c_char,
+    file: *const c_char,
+    line: c_int,
+) -> ! {
+    // SAFETY: the caller's.
+    let (what, file) = unsafe { (text::bytes(what), text::bytes(file)) };
+    let name = |bytes| core::str::from_utf8(bytes).unwrap_or("?");
+    libr9::fail(name(file), format!("line {line}: {} does not hold", name(what)).as_str().into())
+}
+
+/// There is no shell that C can count on, so this always fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn system(_: *const c_char) -> c_int {
+    -1
 }

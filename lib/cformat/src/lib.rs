@@ -1,4 +1,5 @@
-//! The formats of C's `printf`, without the printing or C's way to pass arguments.
+//! The formats of C's `printf`, without the printing or C's way to pass arguments, and the reading
+//! of numbers.
 //!
 //! There are the conversions `d i u o x X c s p f F e E g G %`, all flags, widths and
 //! precisions, and the lengths `hh h l ll j z t`.  `long` has 64 bits.  A conversion that isn't
@@ -6,6 +7,8 @@
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), forbid(unsafe_code))]
+
+pub mod number;
 
 use core::fmt::{self, Write as _};
 
