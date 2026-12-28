@@ -37,6 +37,13 @@ then install `llvm` separate from the rust toolchain and set:
 OBJCOPY=$(which llvm-objcopy) cargo xtask qemukvm
 ```
 
+The aarch64 build also needs `clang`, for the user programs in C. Any recent one will do; set
+`CLANG` to use one that isn't in your path:
+
+```
+CLANG=/path/to/clang cargo xtask dist --arch aarch64
+```
+
 If `No such file or directory (os error 2)` messages persist,
 check to ensure `qemu` or `qemu-kvm` is installed and the
 `qemu-system-x86_64` binary is in your path (or `qemu-system-aarch64` in the case of aarch64).

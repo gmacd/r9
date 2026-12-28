@@ -1,0 +1,8 @@
+[package]
+name = "libc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cformat = { path = "../../lib/cformat" }
+libr9 = { path = "../libr9" }

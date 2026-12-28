@@ -137,10 +137,11 @@ fn dev_files() -> &'static [&'static str] {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 36] = [
+const BOOT_PROGRAMS: [&str; 37] = [
     "basename",
     "bind",
     "cat",
+    "chello",
     "cp",
     "date",
     "diskfs",
