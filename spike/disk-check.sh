@@ -4,7 +4,8 @@
 # One boot writes a file, the machine is reset, and the next boot reads it.  That one makes
 # copies of a file until QEMU is killed.  From QEMU's log of what was written and flushed,
 # `cargo xtask cuts` looks at every disk that a loss of power could have left.  The last of
-# those that needs a repair is booted: init repairs it, and the files are there.
+# those that needs a repair is booted: init repairs it, and the files are there.  A halt in
+# the middle of a write leaves nothing to repair.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -72,14 +73,18 @@ said=$(cargo -q xtask cuts "$dir/before" "$dir/writes" "$dir/files" sub/numbers 
 boot -drive "if=none,file=$dir/cut,format=raw,id=d0"
 await "init: starting rc" 3
 grep -q '^diskfs: /dev/sd0/data: [0-9]* repaired' "$log" || fail "nothing was repaired"
-echo "cat \$home/note /n/disk/hello; wc /n/disk/copies/10; halt" >&3
+echo "cat \$home/note /n/disk/hello; wc /n/disk/copies/10" >&3
 await "by the first boot" 2
 await "made by the host" 1
 await "   5000    5000   23893 /n/disk/copies/10" 1
+echo "while() cat /dev/zero >/n/disk/zeros &" >&3
+echo "sleep 1; echo bu^'sy'" >&3
+await "busy" 1
+echo "halt" >&3
 await "init: all memory was given back" 1
 kill $pid
 wait $pid 2>/dev/null
 exec 3>&-
 pid=
-found=$(cargo -q xtask fsck "$dir/cut" 2>&1) || fail "the file system is not whole: $found"
+found=$(cargo -q xtask fsck "$dir/cut" 2>&1) || fail "a halt left something to repair: $found"
 echo "disk-check: ok, $(echo "$said" | tail -n 1)"
