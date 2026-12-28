@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::{Card, Registers};
 use crate::arch::{at_next_switch, preempt_after, set_test_monotonic_ns};
@@ -81,7 +81,7 @@ impl Device {
             has_width: false,
             write_error: false,
             transfer: None,
-            disk: (0..SECTORS * 512).map(byte).collect(),
+            disk: fresh_disk().to_vec(),
             commands: Vec::new(),
         };
         change(&mut inner);
@@ -93,8 +93,21 @@ impl Device {
     }
 }
 
-fn byte(at: usize) -> u8 {
-    (at / 512 + at % 7) as u8
+/// What each disk begins with: bytes that tell places in a sector apart, and the sector's number in
+/// each 64 of them.  It is made once and copied, which is quick under Miri.
+fn fresh_disk() -> &'static [u8] {
+    static DISK: OnceLock<Vec<u8>> = OnceLock::new();
+    DISK.get_or_init(|| {
+        let mut sector: Vec<u8> = (0..512).map(|at| (at % 251) as u8).collect();
+        let mut disk = Vec::with_capacity(SECTORS * 512);
+        for n in 0..SECTORS as u16 {
+            for part in sector.chunks_mut(64) {
+                part[..2].copy_from_slice(&n.to_le_bytes());
+            }
+            disk.extend_from_slice(&sector);
+        }
+        disk
+    })
 }
 
 impl Inner {
@@ -260,7 +273,7 @@ impl Registers for Arc<Device> {
     fn read32(&self, offset: usize) -> u32 {
         let mut inner = self.inner();
         // Time passes with each look, so that a wait without interrupts ends.
-        inner.pass(10_000);
+        inner.pass(100_000);
         match offset {
             0x20 => inner.port(true, 0),
             0x24 => 0x1fa_0000 | u32::from(inner.transfer.is_some()) << 1,
@@ -349,7 +362,7 @@ fn serve(device: Arc<Device>, driver: Driver, is_over: Rc<Cell<bool>>) {
         if device.inner().status != 0 {
             driver.interrupt();
         } else {
-            device.inner().pass(1_000_000);
+            device.inner().pass(50_000_000);
             crate::sleep::timer_tick();
         }
     }
@@ -374,8 +387,8 @@ fn served<T>(device: &Arc<Device>, driver: &Driver, op: impl FnOnce() -> T) -> T
     preempt_after(usize::MAX, move || serve(device, driver, over), op).0
 }
 
-fn disk_bytes(at: usize, len: usize) -> Vec<u8> {
-    (at..at + len).map(byte).collect()
+fn disk_bytes(at: usize, len: usize) -> &'static [u8] {
+    &fresh_disk()[at..at + len]
 }
 
 #[test]
@@ -446,8 +459,8 @@ fn a_write_changes_its_sectors_and_waits_for_the_card() {
             assert_eq!(inner.programming, 0, "the write did not wait");
             let end = (20 + blocks) * 512;
             assert_eq!(inner.disk[20 * 512..end], data);
-            assert_eq!(inner.disk[..20 * 512], disk_bytes(0, 20 * 512));
-            assert_eq!(inner.disk[end..], disk_bytes(end, SECTORS * 512 - end));
+            assert_eq!(&inner.disk[..20 * 512], disk_bytes(0, 20 * 512));
+            assert_eq!(&inner.disk[end..], disk_bytes(end, SECTORS * 512 - end));
             let write = if blocks == 1 { 24 } else { 25 };
             assert_eq!(inner.commands, [write, 13, 13, 13, 13]);
         }
@@ -474,12 +487,12 @@ fn after_a_failure_the_next_request_works() {
             let mut buf = [0; 4096];
             let result = served(&device, &driver, || match is_read {
                 true => driver.read(8, 0, &mut buf),
-                false => driver.write(8, &disk_bytes(8 * 512, 4096)),
+                false => driver.write(8, disk_bytes(8 * 512, 4096)),
             });
             assert_eq!(result, Err(ERR_IO));
             assert!(device.inner().transfer.is_none(), "a transfer was left");
             served(&device, &driver, || driver.read(8, 0, &mut buf)).unwrap();
-            assert_eq!(buf[..], disk_bytes(8 * 512, 4096));
+            assert_eq!(&buf[..], disk_bytes(8 * 512, 4096));
         }
     }
 }
