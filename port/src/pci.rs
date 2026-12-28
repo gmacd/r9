@@ -15,6 +15,9 @@ const ID: usize = 0x00;
 /// Command in bits 15:0, status in 31:16.
 const COMMAND_STATUS: usize = 0x04;
 
+/// Command bit 0: a device answers at its I/O BARs.
+pub const COMMAND_IO: u16 = 1 << 0;
+
 /// Command bit 1: a device answers at its memory BARs, and a bridge forwards
 /// memory accesses to the bus below it.
 pub const COMMAND_MEMORY: u16 = 1 << 1;
@@ -26,15 +29,24 @@ pub const COMMAND_MASTER: u16 = 1 << 2;
 /// Status bit 4: the function has a capability list.
 const STATUS_CAPABILITIES: u32 = 1 << (16 + 4);
 
-/// Header type in bits 22:16.
+/// Class code in bits 31:8, revision in 7:0.
+const CLASS_REVISION: usize = 0x08;
+
+/// Header type in bits 22:16.  Bit 23 says that the device has more functions
+/// than its function 0.
 const HEADER: usize = 0x0c;
 const HEADER_TYPE: u32 = 0x7f << 16;
+const HEADER_MULTI_FUNCTION: u32 = 1 << 23;
 
 const BAR0: usize = 0x10;
 
-/// BAR bits 2:0 are 0 for memory with a 32-bit address, and bit 3 says whether
-/// it can be prefetched.
-const BAR_KIND: u32 = 0b111;
+/// BAR bit 0 is set for I/O, whose bit 1 is reserved.  For memory, bits 2:1 are
+/// the width of the address, and bit 3 says whether it can be prefetched.
+const BAR_IO: u32 = 1 << 0;
+const BAR_IO_RESERVED: u32 = 1 << 1;
+const BAR_WIDTH: u32 = 0b11 << 1;
+const BAR_WIDTH_32: u32 = 0b00 << 1;
+const BAR_WIDTH_64: u32 = 0b10 << 1;
 const BAR_FLAGS: u32 = 0xf;
 
 /// The offset of the first capability, in bits 7:0.
@@ -122,6 +134,73 @@ impl MsixEntry {
     }
 }
 
+/// What a BAR is for, and its size in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarKind {
+    /// I/O, whose size isn't asked for.
+    Io,
+    Memory32(u32),
+    /// Memory whose address takes the next BAR's register too.
+    Memory64(u64),
+}
+
+impl BarKind {
+    /// Decode what a BAR reads after all ones are written to it, or `None` if
+    /// there is no BAR.  `high` gives the same for the register after it.
+    fn decode(ones: u32, high: impl FnOnce() -> Result<u32>) -> Result<Option<Self>> {
+        if ones == 0 {
+            return Ok(None);
+        }
+        if ones & BAR_IO != 0 {
+            let valid = ones & BAR_IO_RESERVED == 0;
+            return if valid { Ok(Some(Self::Io)) } else { Err("a pci bar is of no known kind") };
+        }
+        let low = ones & !BAR_FLAGS;
+        let kind = match ones & BAR_WIDTH {
+            BAR_WIDTH_32 => Self::Memory32(low.wrapping_neg()),
+            BAR_WIDTH_64 => {
+                Self::Memory64((u64::from(high()?) << 32 | u64::from(low)).wrapping_neg())
+            }
+            _ => return Err("a pci bar is of no known kind"),
+        };
+        let valid = match kind {
+            Self::Io => true,
+            Self::Memory32(size) => size.is_power_of_two(),
+            Self::Memory64(size) => size.is_power_of_two(),
+        };
+        if valid { Ok(Some(kind)) } else { Err("a pci bar has no valid size") }
+    }
+}
+
+/// Addresses on a PCI bus that nothing answers at yet, given out from the
+/// lowest up.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    next: u64,
+    end: u64,
+}
+
+impl Window {
+    pub fn new(start: u64, len: u64) -> Result<Self> {
+        let end = start.checked_add(len).ok_or("a pci window is too long")?;
+        Ok(Self { next: start, end })
+    }
+
+    /// Take `size` bytes, a power of two, at a multiple of `size`, as a BAR has
+    /// to be.  An error takes nothing.
+    pub fn take(&mut self, size: u64) -> Result<u64> {
+        if !size.is_power_of_two() {
+            return Err("a pci bar has no valid size");
+        }
+        let start = self.next.checked_next_multiple_of(size);
+        let place = start.and_then(|start| Some((start, start.checked_add(size)?)));
+        let (start, end) =
+            place.filter(|(_, end)| *end <= self.end).ok_or("no room for a pci bar")?;
+        self.next = end;
+        Ok(start)
+    }
+}
+
 /// Access to one function's config space.
 pub trait ConfigSpace {
     /// Read the 32-bit register at `reg`, an error unless [`check_register`]
@@ -158,25 +237,60 @@ pub trait ConfigSpace {
         }
     }
 
-    /// The sizes of the memory BARs, `None` where there is no BAR.  An error if
-    /// the function is a bridge, which has other registers there, or has a BAR
-    /// that isn't 32-bit memory.
+    /// The class code: class, subclass and programming interface, a byte each.
+    fn class(&mut self) -> Result<u32> {
+        Ok(self.read32(CLASS_REVISION)? >> 8)
+    }
+
+    /// Whether the device whose function 0 this is may have others.
+    fn has_more_functions(&mut self) -> Result<bool> {
+        Ok(self.read32(HEADER)? & HEADER_MULTI_FUNCTION != 0)
+    }
+
+    /// The BARs, `None` where there is none, and for the second register of a
+    /// [`BarKind::Memory64`].  An error if the function is a bridge, which has
+    /// other registers there, or if a BAR makes no sense.
     ///
     /// A BAR gives its size after all ones are written to it, and is put back
-    /// after that.  [`COMMAND_MEMORY`] must be off, or the function would answer
-    /// at the wrong addresses meanwhile.
-    fn bar_sizes(&mut self) -> Result<[Option<u32>; NUM_BARS]> {
+    /// after that.  [`COMMAND_MEMORY`] must be off, and [`COMMAND_IO`] if the
+    /// function has I/O BARs, or it would answer at the wrong addresses meanwhile.
+    fn bars(&mut self) -> Result<[Option<BarKind>; NUM_BARS]> {
         if self.read32(HEADER)? & HEADER_TYPE != 0 {
             return Err("pci function is not a plain device");
         }
+        let mut bars = [None; NUM_BARS];
+        let mut n = 0;
+        while n < NUM_BARS {
+            let ones = self.probe_bar(n)?;
+            bars[n] = BarKind::decode(ones, || self.probe_bar(n + 1))?;
+            n += if let Some(BarKind::Memory64(_)) = bars[n] { 2 } else { 1 };
+        }
+        Ok(bars)
+    }
+
+    /// What the register of BAR `n` reads after all ones are written to it.
+    fn probe_bar(&mut self, n: usize) -> Result<u32> {
+        if n >= NUM_BARS {
+            return Err("no such pci bar");
+        }
+        let reg = BAR0 + 4 * n;
+        let before = self.read32(reg)?;
+        self.write32(reg, !0)?;
+        let ones = self.read32(reg)?;
+        self.write32(reg, before)?;
+        Ok(ones)
+    }
+
+    /// The sizes of the BARs, `None` where there is none, for a function that may
+    /// only have 32-bit memory BARs.  Otherwise as [`ConfigSpace::bars`].
+    fn bar_sizes(&mut self) -> Result<[Option<u32>; NUM_BARS]> {
         let mut sizes = [None; NUM_BARS];
-        for (n, size) in sizes.iter_mut().enumerate() {
-            let reg = BAR0 + 4 * n;
-            let before = self.read32(reg)?;
-            self.write32(reg, !0)?;
-            let ones = self.read32(reg)?;
-            self.write32(reg, before)?;
-            *size = bar_size(ones)?;
+        for (size, bar) in sizes.iter_mut().zip(self.bars()?) {
+            *size = match bar {
+                None => None,
+                Some(BarKind::Memory32(size)) => Some(size),
+                Some(_) => return Err("a pci bar is not 32-bit memory"),
+            };
         }
         Ok(sizes)
     }
@@ -194,6 +308,17 @@ pub trait ConfigSpace {
         } else {
             Err("a pci bar didn't take its address")
         }
+    }
+
+    /// As [`ConfigSpace::place_bar`], for a [`BarKind::Memory64`].
+    fn place_wide_bar(&mut self, n: usize, address: u64) -> Result<()> {
+        if n + 1 >= NUM_BARS {
+            return Err("no such pci bar");
+        }
+        self.place_bar(n, address as u32)?;
+        let (reg, high) = (BAR0 + 4 * (n + 1), (address >> 32) as u32);
+        self.write32(reg, high)?;
+        if self.read32(reg)? == high { Ok(()) } else { Err("a pci bar didn't take its address") }
     }
 
     /// The register the capability `id` starts at, or `None` if the function
@@ -241,19 +366,6 @@ pub trait ConfigSpace {
             Err("the msi-x capability didn't take a write")
         }
     }
-}
-
-/// The size of a memory BAR that reads `ones` after all ones are written to it,
-/// or `None` if there is no BAR.
-fn bar_size(ones: u32) -> Result<Option<u32>> {
-    if ones == 0 {
-        return Ok(None);
-    }
-    if ones & BAR_KIND != 0 {
-        return Err("a pci bar is not 32-bit memory");
-    }
-    let size = (ones & !BAR_FLAGS).wrapping_neg();
-    if size.is_power_of_two() { Ok(Some(size)) } else { Err("a pci bar has no valid size") }
 }
 
 /// Check that `reg` is an aligned 32-bit register in config space.
@@ -367,15 +479,102 @@ mod tests {
         assert_eq!(function.writes.len(), 2 * NUM_BARS);
     }
 
+    fn decode(low: u32, high: u32) -> Result<Option<BarKind>> {
+        BarKind::decode(low, || Ok(high))
+    }
+
+    #[test]
+    fn bars_are_decoded_by_kind() {
+        assert_eq!(decode(0, !0), Ok(None));
+        assert_eq!(decode(0xffff_fff8, 0), Ok(Some(BarKind::Memory32(16))));
+        assert_eq!(decode(0xffff_c004, !0), Ok(Some(BarKind::Memory64(0x4000))));
+        assert_eq!(decode(0x0000_000c, 0xffff_fffe), Ok(Some(BarKind::Memory64(1 << 33))));
+        assert_eq!(decode(0xffff_ff01, 0), Ok(Some(BarKind::Io)));
+        for (low, high) in [
+            (!0, !0),
+            (0x0000_0008, 0),
+            (0xff0f_0000, 0),
+            (0x000f_0000, 0),
+            (0xffff_0002, 0),
+            (0xffff_0006, !0),
+            (0xffff_0004, 0),
+            (0x0000_0004, 0),
+            (0xffff_0004, 0xffff_fffe),
+        ] {
+            assert!(decode(low, high).is_err(), "{low:#x} {high:#x}");
+        }
+    }
+
     #[test]
     fn only_32_bit_memory_bars_of_a_plain_device_have_a_size() {
-        assert_eq!(bar_size(0xffff_fff8), Ok(Some(16)));
-        for ones in [!0, 0xffff_ff01, 0xffff_0004, 0x0000_0008, 0xff0f_0000, 0x000f_0000] {
-            assert!(bar_size(ones).is_err(), "{ones:#x}");
+        for flag in [1, 4] {
+            let mut function = Device::new(&[], [0xffff_0000, !0, 0, 0, 0, 0]);
+            function.flags[0] = flag;
+            assert!(function.bar_sizes().is_err(), "{flag}");
         }
         let mut bridge = Device::new(&[(0x0c, 0x0001_0000)], [!0xfff; NUM_BARS]);
         assert!(bridge.bar_sizes().is_err());
         assert!(bridge.writes.is_empty());
+    }
+
+    #[test]
+    fn a_wide_bar_takes_two_registers() {
+        let mut function = Device::new(&[(0x1c, 7)], [!0xff, 0xffff_c000, !0, 0, !0xfff, 0]);
+        function.flags = [1, 4, 0, 0, 0, 0];
+        let expected = [
+            Some(BarKind::Io),
+            Some(BarKind::Memory64(0x4000)),
+            None,
+            None,
+            Some(BarKind::Memory32(0x1000)),
+            None,
+        ];
+        assert_eq!(function.bars(), Ok(expected));
+
+        function.writes.clear();
+        assert_eq!(function.place_wide_bar(1, 0x80_1000_4000), Ok(()));
+        assert_eq!(function.writes, [(0x14, 0x1000_4000), (0x18, 0x80)]);
+        assert!(function.place_wide_bar(1, 0x80_1000_2000).is_err());
+        function.masks[2] = 0;
+        assert!(function.place_wide_bar(1, 0x80_1000_4000).is_err());
+        assert!(function.place_wide_bar(5, 0).is_err());
+
+        let mut last = Device::new(&[], [0, 0, 0, 0, 0, !0xf]);
+        last.flags[5] = 4;
+        assert!(last.bars().is_err());
+    }
+
+    #[test]
+    fn a_window_gives_aligned_places_that_do_not_overlap() {
+        let mut window = Window::new(0x1000_0010, 0x1_0000).unwrap();
+        assert_eq!(window.take(0x10), Ok(0x1000_0010));
+        assert_eq!(window.take(0x4000), Ok(0x1000_4000));
+        assert_eq!(window.take(0x1000), Ok(0x1000_8000));
+        assert_eq!(window.take(0x1000), Ok(0x1000_9000));
+        assert!(window.take(0x1_0000).is_err());
+        assert!(window.take(0x8000).is_err());
+        assert_eq!(window.take(0x4000), Ok(0x1000_c000));
+        assert_eq!(window.take(0x10), Ok(0x1001_0000));
+        assert!(window.take(1).is_err());
+        assert!(window.take(0).is_err());
+        assert!(window.take(3).is_err());
+    }
+
+    #[test]
+    fn a_window_at_the_end_of_the_addresses_does_not_wrap() {
+        assert!(Window::new(u64::MAX, 2).is_err());
+        let mut window = Window::new(u64::MAX - 0xfff, 0xfff).unwrap();
+        assert!(window.take(0x1000).is_err());
+        assert!(window.take(1 << 63).is_err());
+        assert_eq!(window.take(0x800), Ok(u64::MAX - 0xfff));
+    }
+
+    #[test]
+    fn the_class_and_more_functions_are_read() {
+        let mut function = Memory::new(&[(0x08, 0x0c03_3001), (0x0c, 0x0080_0000)]);
+        assert_eq!(function.class(), Ok(0x0c_0330));
+        assert_eq!(function.has_more_functions(), Ok(true));
+        assert_eq!(Memory::new(&[(0x0c, 0x007f_0000)]).has_more_functions(), Ok(false));
     }
 
     #[test]
