@@ -208,7 +208,7 @@ pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<Strin
 /// The client that the server's own tests use.
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../../fileserver/tests/common/client.rs"]
+#[path = "../../lib/fileserver/tests/common/client.rs"]
 mod client;
 
 #[cfg(test)]
