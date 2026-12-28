@@ -20,7 +20,7 @@ pub(super) const SHARE_NS: u64 = 10_000_000;
 ///
 /// A wake cuts the slice of a process of `spent` short, so they get what is left between
 /// the others.  Such a process stays the first until it has run for [`SHARE_NS`], so that
-/// each gets as much, however long and short the gaps are in turn.  When all of them had
+/// each gets that much in its turn, however long and short the gaps are.  When all of them had
 /// less than that for [`PATIENCE_NS`], the first goes ahead of `fresh` for a whole slice,
 /// and then `fresh` has its turn.  With `n` of them one may have to wait about `n` times
 /// that long.  It may hold a lock, and whoever waits for the lock then waits as long.
@@ -170,12 +170,12 @@ pub fn yield_now() {
 ///
 /// The requeue happens under the table lock and reads the process's state,
 /// so the two windows a wakeup can open are covered.  Only a
-/// [`Running`](State::Running) process is requeued, as [`Ready`](State::Ready), and only a requeued process is switched
-/// out here.  A process that has marked itself [`Sleeping`](State::Sleeping)
-/// but has not yet switched is not requeued: it switches out on its own, and
-/// its wakeup requeues it.  A process a wakeup has already made
-/// [`Ready`](State::Ready) in that window is not queued twice and likewise
-/// switches out on its own, so neither is left running and off the queue.
+/// [`Running`](State::Running) process is requeued, as [`Ready`](State::Ready), and
+/// only a requeued process is switched out here.  A process that has marked itself
+/// [`Sleeping`](State::Sleeping) but has not yet switched is not requeued: it switches
+/// out on its own, and its wakeup requeues it.  A process a wakeup has already made
+/// [`Ready`](State::Ready) in that window is not queued twice and likewise switches out
+/// on its own, so neither is left running and off the queue.
 ///
 /// The switch saves the process's context where the interrupt caught it,
 /// on its kernel stack with the trap frame above it; the scheduler picks
