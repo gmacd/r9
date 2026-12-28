@@ -15,7 +15,8 @@
 //! nothing has begun.  The second can't: the device has the slot's memory until it says
 //! otherwise, and it soon does.  So a slot always goes back by the process that took it,
 //! after the device is done with it, and a killed process leaves nothing behind.  A device
-//! that never answers holds its callers for ever.
+//! that never answers holds its callers for ever, also one that says that it needs a reset
+//! or loses count in the used ring, of which the console is told once.
 //!
 //! One interrupt-masking lock guards the queue and the slots' states.  It is a leaf, which
 //! sleep conditions take under the process table lock.  The interrupt handler changes the
@@ -27,19 +28,28 @@
 //! # Features
 //!
 //! Besides VERSION_1 the driver takes RO, BLK_SIZE and FLUSH.  It takes none of the others:
-//! SIZE_MAX, SEG_MAX, GEOMETRY and TOPOLOGY say nothing that matters to a request of one
-//! page in one buffer; MQ, INDIRECT_DESC, EVENT_IDX, RING_PACKED, IN_ORDER and
-//! NOTIFICATION_DATA are for more speed than this needs; DISCARD, WRITE_ZEROES,
-//! SECURE_ERASE, LIFETIME and CONFIG_WCE have no user; and ACCESS_PLATFORM is for a device
-//! behind an IOMMU, which the kernel does not drive.
+//!
+//! - SIZE_MAX would matter only if it were below a page, the most a buffer has here.  Such
+//!   a limit is not seen, and the device may fail the requests that break it.
+//! - SEG_MAX, GEOMETRY and TOPOLOGY say nothing that matters to a request with one buffer
+//!   of data.
+//! - MQ, INDIRECT_DESC, EVENT_IDX, RING_PACKED, IN_ORDER, NOTIFICATION_DATA and
+//!   NOTIF_CONFIG_DATA are for more speed than this needs.
+//! - DISCARD, WRITE_ZEROES, SECURE_ERASE, LIFETIME, CONFIG_WCE and RING_RESET have no user.
+//! - SR_IOV is for PCI.
+//! - ACCESS_PLATFORM is for a device behind an IOMMU, which the kernel does not drive.
+//! - ORDER_PLATFORM is for a device that needs the barriers of hardware.  [`Registers`] has
+//!   those, but no such device has been tried.  One may refuse to start without it.
 
 use super::queue::{self, Buffer, QUEUE_LEN, Queue, SIZE_MAX, Shared};
-use super::{CONFIG, DRIVER_OK, Registers};
+use super::{CONFIG, CONFIG_CHANGE, DEVICE_NEEDS_RESET, DRIVER_OK, Registers, STATUS};
 use crate::devsd::{Disk, Geometry, PIECE};
 use crate::mcslock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
+use crate::println;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The error string for a request that the device could not do.
 pub const ERR_IO: &str = "disk i/o error";
@@ -120,13 +130,18 @@ pub struct Block<R> {
     turn: QLock<()>,
     free: Rendez,
     done: [Rendez; SLOTS],
+
+    /// Whether the console was told that the device needs a reset, and that it lost count.
+    told_of_reset: AtomicBool,
+    told_of_index: AtomicBool,
 }
 
 impl<R: Registers> Block<R> {
     /// Start the block device behind `regs`, which is reset first.  `allocate` gives
     /// [`SHARED_LEN`] bytes, and is called at most once, when only it can still fail.
     /// The device is given up on an error.  Its interrupt must call
-    /// [`interrupt`](Block::interrupt) before the first request.
+    /// [`interrupt`](Block::interrupt) before the first request, and so must the caller
+    /// once that is enabled, for what the device had to say before.
     pub fn start(
         regs: R,
         allocate: impl FnOnce() -> crate::Result<Shared>,
@@ -144,6 +159,8 @@ impl<R: Registers> Block<R> {
             turn: QLock::new(()),
             free: Rendez::new(),
             done: [const { Rendez::new() }; SLOTS],
+            told_of_reset: AtomicBool::new(false),
+            told_of_index: AtomicBool::new(false),
         })
     }
 
@@ -175,23 +192,33 @@ impl<R: Registers> Block<R> {
     /// Take the device's interrupt: finish the requests it is done with, and wake who
     /// waits for them.  An interrupt for nothing does nothing.
     pub fn interrupt(&self) {
-        if !super::acknowledge_interrupt(&self.regs) {
+        let events = super::acknowledge_interrupt(&self.regs);
+        if events == 0 {
             return;
         }
+        if events & CONFIG_CHANGE != 0 && self.regs.read32(STATUS) & DEVICE_NEEDS_RESET != 0 {
+            tell_once(&self.told_of_reset, "the device needs a reset");
+        }
         self.regs.barrier();
-        let done = self.state.with(|state| self.finish(state));
+        let (done, end) = self.state.with_leaf(|state| self.finish(state));
+        if let Err(err) = end {
+            tell_once(&self.told_of_index, err);
+        }
         for (_, rendez) in self.done.iter().enumerate().filter(|(n, _)| done & 1 << n != 0) {
             rendez.wakeup();
         }
     }
 
-    /// Mark the requests that the device is done with, and give their slots as bits.  What
-    /// names no request of the device's is passed over.
-    fn finish(&self, state: &mut State) -> u32 {
+    /// Mark the requests that the device is done with, and give their slots as bits, and
+    /// whether the used ring made sense.  What names no request of the device's is passed
+    /// over.
+    fn finish(&self, state: &mut State) -> (u32, crate::Result<()>) {
         let mut done = 0;
         for _ in 0..state.queue.size {
-            let Some(used) = state.queue.take_used(&self.regs, &self.memory) else {
-                break;
+            let used = match state.queue.take_used(&self.regs, &self.memory) {
+                Ok(Some(used)) => used,
+                Ok(None) => break,
+                Err(err) => return (done, Err(err)),
             };
             let (n, first) = (used.head as usize / CHAIN, used.head as usize % CHAIN);
             if let (0, Some(slot)) = (first, state.slots.get_mut(n))
@@ -205,7 +232,7 @@ impl<R: Registers> Block<R> {
                 done |= 1 << n;
             }
         }
-        done
+        (done, Ok(()))
     }
 
     /// Run `f` with a slot, waiting for one if need be, or fail when that wait is
@@ -214,7 +241,7 @@ impl<R: Registers> Block<R> {
         let is_free = |slot: &Slot| *slot == Slot::Free;
         let n = self.turn.with_interruptible(|_| {
             loop {
-                let taken = self.state.with(|state| {
+                let taken = self.state.with_leaf(|state| {
                     let n = state.slots[..self.slots].iter().position(is_free)?;
                     state.slots[n] = Slot::Taken;
                     Some(n)
@@ -223,7 +250,7 @@ impl<R: Registers> Block<R> {
                     return Ok(n);
                 }
                 self.free.sleep(|| {
-                    self.state.with(|state| state.slots[..self.slots].iter().any(is_free))
+                    self.state.with_leaf(|state| state.slots[..self.slots].iter().any(is_free))
                 })?;
             }
         })?;
@@ -234,7 +261,7 @@ impl<R: Registers> Block<R> {
 
     /// Free the slot `n`, and wake who waits for one.
     fn give_back(&self, n: usize) {
-        self.state.with(|state| state.slots[n] = Slot::Free);
+        self.state.with_leaf(|state| state.slots[n] = Slot::Free);
         self.free.wakeup();
     }
 
@@ -258,19 +285,26 @@ impl<R: Registers> Block<R> {
             queue::describe(&self.memory, head, &[header, data, status]);
         }
 
-        self.state.with(|state| {
+        self.state.with_leaf(|state| {
             state.slots[n] = Slot::Asked(if is_read { len + 1 } else { 1 });
             state.queue.offer(&self.regs, &self.memory, head);
         });
         queue::notify(&self.regs, &self.memory);
         let result = || {
-            self.state.with(|state| match state.slots[n] {
+            self.state.with_leaf(|state| match state.slots[n] {
                 Slot::Done(result) => Some(result),
                 _ => None,
             })
         };
         self.done[n].sleep_uninterrupted(|| result().is_some());
         result().expect("only its process takes a slot back")
+    }
+}
+
+/// Say on the console what is wrong with a device, unless `told` says that it was said.
+fn tell_once(told: &AtomicBool, what: &str) {
+    if !told.swap(true, Ordering::Relaxed) {
+        println!("virtio-blk: {what}; its requests may never end");
     }
 }
 
@@ -323,7 +357,7 @@ impl<R: Registers + Sync> Disk for Block<R> {
 impl<R: Registers> Block<R> {
     /// Take every slot, for processes that a test does without.
     pub(super) fn take_all(&self) {
-        self.state.with(|state| state.slots = [Slot::Taken; SLOTS]);
+        self.state.with_leaf(|state| state.slots = [Slot::Taken; SLOTS]);
     }
 
     /// Give the slot `n` back for one of them.
@@ -333,15 +367,20 @@ impl<R: Registers> Block<R> {
 
     /// Have the indexes of the rings begin at `index`.
     pub(super) fn set_indexes(&self, index: u16) {
-        self.state.with(|state| (state.queue.available, state.queue.used) = (index, index));
+        self.state.with_leaf(|state| (state.queue.available, state.queue.used) = (index, index));
     }
 
     pub(super) fn slots(&self) -> usize {
         self.slots
     }
 
+    /// Whether the console was told that the device needs a reset, and that it lost count.
+    pub(super) fn told(&self) -> (bool, bool) {
+        (self.told_of_reset.load(Ordering::Relaxed), self.told_of_index.load(Ordering::Relaxed))
+    }
+
     /// How many slots are not free.
     pub(super) fn busy(&self) -> usize {
-        self.state.with(|state| state.slots.iter().filter(|slot| **slot != Slot::Free).count())
+        self.state.with_leaf(|state| state.slots.iter().filter(|slot| **slot != Slot::Free).count())
     }
 }

@@ -172,13 +172,13 @@ impl Queue {
             return Err("the device's queue is in use");
         }
         let most = (regs.read32(QUEUE_NUM_MAX) as usize).min(SIZE_MAX);
-        if most < least {
+        let size = most.checked_ilog2().map_or(0, |log| 1 << log);
+        if size < least {
             return Err("the device's queue is too short");
         }
-        let size = 1 << most.ilog2();
         let memory = allocate()?;
         memory.clear();
-        regs.write32(QUEUE_NUM, size);
+        regs.write32(QUEUE_NUM, size as u32);
         for (register, offset) in [(QUEUE_DESC, 0), (QUEUE_DRIVER, AVAILABLE), (QUEUE_DEVICE, USED)]
         {
             let address = memory.address(offset);
@@ -199,17 +199,24 @@ impl Queue {
         memory.write(AVAILABLE + INDEX, self.available);
     }
 
-    /// The next chain that the device has used, if there is one.  An index that is ahead
-    /// by more than the ring holds is no index, and gives none.
-    pub(super) fn take_used(&mut self, regs: &impl Registers, memory: &Shared) -> Option<Used> {
+    /// The next chain that the device has used, if there is one.  Fails when the device's
+    /// index is ahead by more than the ring holds.
+    pub(super) fn take_used(
+        &mut self,
+        regs: &impl Registers,
+        memory: &Shared,
+    ) -> crate::Result<Option<Used>> {
         let ahead = memory.read::<u16>(USED + INDEX).wrapping_sub(self.used);
-        if ahead == 0 || ahead > self.size {
-            return None;
+        if ahead == 0 {
+            return Ok(None);
+        }
+        if ahead > self.size {
+            return Err("the device's used index is out of range");
         }
         regs.barrier();
         let entry = USED + RING + USED_ENTRY_LEN * usize::from(self.used % self.size);
         self.used = self.used.wrapping_add(1);
-        Some(Used { head: memory.read(entry), len: memory.read(entry + 4) })
+        Ok(Some(Used { head: memory.read(entry), len: memory.read(entry + 4) }))
     }
 }
 

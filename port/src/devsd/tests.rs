@@ -27,6 +27,7 @@ impl Memory {
     fn ask(&self, is_write: bool, sector: u64, len: usize) -> crate::Result<usize> {
         self.geometry.check(sector, len)?;
         assert_ne!(len, 0);
+        crate::arch::splx(crate::arch::splhi());
         self.asked.lock().unwrap().push((is_write, sector, len));
         let count = (len / self.geometry.sector_size) as u64;
         if (sector..sector + count).contains(&self.bad) {
@@ -240,9 +241,38 @@ fn a_read_only_disk_is_not_written() {
     assert_eq!(device.perm(File::Data(0).qid()), 0o440);
 }
 
-/// Another writer is let in only when the whole write is done.
+/// Another writer is let in only when the whole write is done: wherever another process
+/// can run in the middle of a write of two pieces, the turn is taken.
 #[test]
 fn a_writer_has_its_turn() {
+    let mut in_the_middle = 0;
+    for after in 0.. {
+        let _guard = setup();
+        let (device, disk) = one_disk(false);
+        let device = Arc::new(device);
+        disk.asked();
+        let is_in_the_middle = Arc::new(Mutex::new(false));
+        let other = {
+            let (device, is_in_the_middle) = (Arc::clone(&device), Arc::clone(&is_in_the_middle));
+            move || {
+                let asked = disk.asked.lock().unwrap().len();
+                *is_in_the_middle.lock().unwrap() = (1..4).contains(&asked);
+                assert!(asked % 4 == 0 || device.0[0].writing.is_held(), "after {asked}");
+            }
+        };
+        let write = || device.write(&chan(File::Data(0)), 100, &[1; 6000]);
+        let (wrote, was_cut) = crate::arch::preempt_after(after, other, write);
+        assert_eq!((wrote, disk.asked().len()), (Ok(6000), 4));
+        in_the_middle += usize::from(*is_in_the_middle.lock().unwrap());
+        if !was_cut {
+            break;
+        }
+    }
+    assert!(in_the_middle >= 3, "the write was hardly cut");
+}
+
+#[test]
+fn a_wait_for_the_turn_ends_with_a_kill() {
     let _guard = setup();
     let (device, _) = one_disk(false);
     device.0[0].writing.hold_for_test();

@@ -193,6 +193,36 @@ impl RustupState {
     }
 }
 
+/// The commands `qemu` and `qemu-args`.
+fn qemu_commands() -> [clap::Command; 2] {
+    [
+        clap::Command::new("qemu").about("Run r9 under QEMU").args(&[
+            clap::arg!(--release "Build a release version").conflicts_with("debug"),
+            clap::arg!(--debug "Build a debug version").conflicts_with("release"),
+            clap::arg!(--arch <arch> "Target architecture")
+                .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+            clap::arg!(--machine <machine> "QEMU machine")
+                .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                .default_value("virt"),
+            clap::arg!(--disk <file> "Raw disk image for the virt machine"),
+            clap::arg!(--gdb "Wait for gdb connection on start"),
+            clap::arg!(--kvm "Run with KVM"),
+            clap::arg!(--verbose "Print commands"),
+            clap::arg!(--"trace-interrupts" "Add -d int to the QEMU arguments"),
+            clap::arg!(--dump_dtb <file> "Dump the DTB from QEMU to a file")
+                .value_parser(clap::value_parser!(String)),
+        ]),
+        clap::Command::new("qemu-args").about("Print the QEMU arguments for a machine").args(&[
+            clap::arg!(--arch <arch> "Target architecture")
+                .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+            clap::arg!(--machine <machine> "QEMU machine")
+                .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                .default_value("virt"),
+            clap::arg!(--disk <file> "Raw disk image for the virt machine"),
+        ]),
+    ]
+}
+
 fn main() {
     let matches = clap::Command::new("xtask")
         .version("0.1.0")
@@ -264,36 +294,7 @@ fn main() {
             clap::arg!(--json "Output messages as json"),
             clap::arg!(--verbose "Print commands"),
         ]))
-        .subcommand(
-            clap::Command::new("qemu").about("Run r9 under QEMU").args(&[
-                clap::arg!(--release "Build a release version").conflicts_with("debug"),
-                clap::arg!(--debug "Build a debug version").conflicts_with("release"),
-                clap::arg!(--arch <arch> "Target architecture")
-                    .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
-                clap::arg!(--machine <machine> "QEMU machine")
-                    .value_parser(clap::builder::EnumValueParser::<Machine>::new())
-                    .default_value("virt"),
-                clap::arg!(--disk <file> "Raw disk image for the virt machine"),
-                clap::arg!(--gdb "Wait for gdb connection on start"),
-                clap::arg!(--kvm "Run with KVM"),
-                clap::arg!(--verbose "Print commands"),
-                clap::arg!(--"trace-interrupts" "Add -d int to the QEMU arguments"),
-                clap::arg!(--dump_dtb <file> "Dump the DTB from QEMU to a file")
-                    .value_parser(clap::value_parser!(String)),
-            ]),
-        )
-        .subcommand(
-            clap::Command::new("qemu-args").about("Print the QEMU arguments for a machine").args(
-                &[
-                    clap::arg!(--arch <arch> "Target architecture")
-                        .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
-                    clap::arg!(--machine <machine> "QEMU machine")
-                        .value_parser(clap::builder::EnumValueParser::<Machine>::new())
-                        .default_value("virt"),
-                    clap::arg!(--disk <file> "Raw disk image for the virt machine"),
-                ],
-            ),
-        )
+        .subcommands(qemu_commands())
         .subcommand(
             clap::Command::new("mkfs").about("Makes an image of a file system").args(&[
                 clap::arg!(<image> "The file to make").value_parser(clap::value_parser!(PathBuf)),
@@ -796,6 +797,9 @@ impl QemuStep {
 
         if self.kvm && self.arch != Arch::X86_64 {
             return Err("KVM only supported under x86-64".into());
+        }
+        if self.disk.is_some() && self.arch != Arch::Aarch64 {
+            return Err("--disk is only supported for aarch64".into());
         }
 
         match self.arch {

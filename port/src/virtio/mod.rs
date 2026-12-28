@@ -56,6 +56,7 @@ const ACKNOWLEDGE: u32 = 1;
 const DRIVER: u32 = 2;
 const DRIVER_OK: u32 = 4;
 const FEATURES_OK: u32 = 8;
+const DEVICE_NEEDS_RESET: u32 = 64;
 const FAILED: u32 = 128;
 
 /// The bits of [`INTERRUPT_STATUS`]: a buffer was used, and the configuration changed.
@@ -146,13 +147,23 @@ fn read_config<T>(regs: &impl Registers, read: impl Fn() -> T) -> crate::Result<
     Err("the device's configuration does not settle")
 }
 
-/// Take the device's interrupt: acknowledge what it is for, and give whether it was for
-/// anything.  This comes before the look at the used ring, so that a buffer the device
-/// uses after that look interrupts again.
-fn acknowledge_interrupt(regs: &impl Registers) -> bool {
-    let events = regs.read32(INTERRUPT_STATUS) & (USED_BUFFER | CONFIG_CHANGE);
-    if events != 0 {
-        regs.write32(INTERRUPT_ACK, events);
+/// Take the device's interrupt: acknowledge what it is for until nothing is left, and give
+/// what that was, as bits of [`INTERRUPT_STATUS`].
+///
+/// The line is high while any bit is set (VIRTIO 4.2.3.4), and an interrupt controller that
+/// takes edges sees the next event only if the line has fallen.  A bit that is set between
+/// the read and the acknowledgement keeps it high, so only a read of 0 will do, which also
+/// says that the acknowledgement has arrived.  The look at the used ring comes after this,
+/// so that a buffer the device uses after that look interrupts again.
+fn acknowledge_interrupt(regs: &impl Registers) -> u32 {
+    let mut events = 0;
+    for _ in 0..TRIES {
+        let new = regs.read32(INTERRUPT_STATUS) & (USED_BUFFER | CONFIG_CHANGE);
+        if new == 0 {
+            break;
+        }
+        regs.write32(INTERRUPT_ACK, new);
+        events |= new;
     }
-    events != 0
+    events
 }

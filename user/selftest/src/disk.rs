@@ -32,9 +32,11 @@ const PATTERN_AT: usize = 3 * 4096 - 301;
 const WRITERS_AT: usize = 64 * 1024 + 77;
 const KILLED_AT: usize = 256 * 1024 + 9;
 
-/// The processes killed at work on the disk: more than the kernel has places for
-/// requests, so that places which a kill took away would be missed.
+/// The processes killed at work on the disk, and those that read it at once afterwards,
+/// each this many times.  The kernel has places for as many requests as there are readers.
 const KILLED: usize = 12;
+const READERS: usize = 10;
+const READS: usize = 20;
 
 /// Run every check, or say that there is no disk.
 pub fn check() {
@@ -164,6 +166,10 @@ fn collect(want: &str) {
 /// Processes killed while they read or write the disk end, and it goes on.  Each says when
 /// it is at work and is killed at a later tick, wherever it is then.  A disk may be too fast
 /// for its process to be seen asleep.
+///
+/// Then many read at once, which ends if the kills left any place for a request.  It does
+/// not show that they left every one: a reader waits for a place, so fewer only make it
+/// slower.
 fn check_kill() {
     let disk = open();
     for round in 0..KILLED {
@@ -181,6 +187,7 @@ fn check_kill() {
                 }
             }
         });
+        drop(writer);
         expect(reader.read(&mut [0]) == Ok(1), "a child did not get to work");
         libr9::sleep(1);
         expect(write_ctl(pid, b"kill"), "a kill failed");
@@ -188,5 +195,16 @@ fn check_kill() {
         write(&disk, KILLED_AT, &[0xaa; 1000]);
         expect(read(&disk, KILLED_AT, 1000) == [0xaa; 1000], "the disk did not go on");
     }
+    for _ in 0..READERS {
+        child(libr9::RFFDG, || {
+            let disk = open();
+            for _ in 0..READS {
+                let is_whole = read(&disk, KILLED_AT, 1000) == [0xaa; 1000];
+                expect(is_whole, "a reader after the kills found something else");
+            }
+            libr9::exits("found");
+        });
+    }
+    (0..READERS).for_each(|_| collect("found"));
     libr9::println!("disk: kill ok");
 }

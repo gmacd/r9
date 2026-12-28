@@ -66,8 +66,16 @@ if [ "$machine" = virt-8g ]; then
     trap 'rm -f "$disk"' EXIT
     trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
-    args=$(qemu_args virt --disk "$disk") || exit 1
+    args=$(qemu_args virt --disk @disk@) || exit 1
     set -- $(echo "$args" | sed 's/-m 1G/-m 8G/')
+    file=$(printf '%s' "$disk" | sed 's/,/,,/g')
+    for arg; do
+        shift
+        case "$arg" in
+        *@disk@*) arg="${arg%%@disk@*}$file${arg#*@disk@}" ;;
+        esac
+        set -- "$@" "$arg"
+    done
 else
     args=$(qemu_args "$machine") || exit 1
     set -- $args

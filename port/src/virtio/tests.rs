@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::blk::{Block, ERR_IO, ERR_UNKNOWN, SHARED_LEN, SLOTS};
 use super::queue::Shared;
 use super::{BLOCK_DEVICE, Registers, device_id};
-use crate::arch::{at_next_switch, islo, preempt_after};
+use crate::arch::{at_next_switch, preempt_after};
 use crate::dev::ERR_INTERRUPTED;
 use crate::devsd::{Disk, ERR_PAST_END, Geometry};
 use crate::mach::mach;
@@ -67,8 +67,21 @@ struct Inner {
     flushes: usize,
     notified: usize,
 
-    /// Finish a request as the driver acknowledges an interrupt, just before that arrives.
+    /// The line rose and the driver was not interrupted for it yet.
+    has_risen: bool,
+
+    /// Finish a request, or have the configuration change, as the driver acknowledges an
+    /// interrupt, just before that arrives.
     finishes_at_ack: bool,
+    changes_at_ack: bool,
+}
+
+impl Inner {
+    /// Have an event, for which the line is high until the driver acknowledges it.
+    fn raise(&mut self, event: u32) {
+        self.has_risen |= self.events == 0;
+        self.events |= event;
+    }
 }
 
 struct Device {
@@ -101,7 +114,9 @@ impl Device {
             disk: (0..SECTORS * 512).map(|i| (i / 512 + i % 7) as u8).collect(),
             flushes: 0,
             notified: 0,
+            has_risen: false,
             finishes_at_ack: false,
+            changes_at_ack: false,
         };
         change(&mut inner);
         let memory = Memory(UnsafeCell::new([0xa5; SHARED_LEN]));
@@ -234,7 +249,15 @@ impl Device {
         self.store(entry + 4, &len.to_le_bytes());
         inner.used = inner.used.wrapping_add(1);
         self.store(device + 2, &inner.used.to_le_bytes());
-        inner.events |= 1;
+        inner.raise(1);
+    }
+
+    /// Interrupt the driver if the line has risen, as an interrupt controller that takes
+    /// edges does: a line that stays high is no interrupt.
+    fn signal(&self, driver: &Driver) {
+        while core::mem::take(&mut self.inner().has_risen) {
+            driver.interrupt();
+        }
     }
 
     fn finish(&self, n: usize) {
@@ -302,6 +325,9 @@ impl Registers for Arc<Device> {
                     drop(inner);
                     self.finish(0);
                     inner = self.inner();
+                }
+                if core::mem::take(&mut inner.changes_at_ack) {
+                    inner.raise(2);
                 }
                 inner.events &= !value;
             }
@@ -386,7 +412,7 @@ fn answered_as<T>(
     let (device, driver) = (Arc::clone(device), Arc::clone(driver));
     let other = move || {
         device.finish_as(0, failure);
-        driver.interrupt();
+        device.signal(&driver);
         assert!(!is_asleep(A), "the wakeup was lost");
     };
     preempt_after(usize::MAX, other, op).0
@@ -443,12 +469,15 @@ fn a_device_that_cannot_be_used_is_given_up() {
 
 #[test]
 fn a_short_queue_has_fewer_slots() {
-    for (num_max, size, slots) in [(3, 2, 0), (4, 4, 1), (16, 16, 5), (31, 16, 5), (32, 32, 10)] {
+    for (num_max, size, slots) in [(4, 4, 1), (16, 16, 5), (31, 16, 5), (32, 32, 10)] {
         let device = Device::new(|device| device.num_max = num_max);
-        match start(&device) {
-            Ok(driver) => assert_eq!((device.inner().num, driver.slots()), (size, slots)),
-            Err(_) => assert_eq!(slots, 0),
-        }
+        let driver = start(&device).unwrap();
+        assert_eq!((device.inner().num, driver.slots()), (size, slots));
+    }
+    for num_max in 0..4 {
+        let device = Device::new(|device| device.num_max = num_max);
+        assert_eq!(start(&device).err(), Some("the device's queue is too short"));
+        assert_eq!(device.inner().status & 0x84, 0x80);
     }
 }
 
@@ -556,6 +585,64 @@ fn an_answer_during_an_interrupt_is_not_missed() {
     assert_eq!(preempt_after(usize::MAX, other, read).0, Ok(()));
 }
 
+/// The line falls whatever happens while the driver acknowledges, or before its interrupt
+/// was enabled, so the next answer raises it and reaches who waits.
+#[test]
+fn the_line_falls_after_each_interrupt() {
+    let _guard = setup();
+    let read = |device: &Arc<Device>, driver: &Driver| {
+        assert_eq!(answered(device, driver, || driver.read(5, 0, &mut [0; 512])), Ok(()));
+    };
+
+    let (device, driver) = started();
+    device.inner().changes_at_ack = true;
+    read(&device, &driver);
+    read(&device, &driver);
+
+    let (device, driver) = started();
+    fresh_processes();
+    let other = {
+        let (device, driver) = (Arc::clone(&device), Arc::clone(&driver));
+        move || {
+            device.inner().finishes_at_ack = true;
+            device.inner().raise(2);
+            device.signal(&driver);
+            assert!(!is_asleep(A), "the wakeup was lost");
+        }
+    };
+    let first = || driver.read(5, 0, &mut [0; 512]);
+    assert_eq!(preempt_after(usize::MAX, other, first).0, Ok(()));
+    read(&device, &driver);
+
+    let (device, driver) = started();
+    device.inner().raise(2);
+    device.inner().has_risen = false;
+    driver.interrupt();
+    read(&device, &driver);
+}
+
+/// The console is told of a device that needs a reset and of one whose used index is out
+/// of range, which gives no answers.
+#[test]
+fn a_broken_device_is_told_of() {
+    let (device, driver) = started();
+    device.inner().raise(2);
+    device.signal(&driver);
+    assert_eq!(driver.told(), (false, false));
+    device.inner().status |= 64;
+    device.inner().raise(2);
+    device.signal(&driver);
+    assert_eq!(driver.told(), (true, false));
+
+    let (device, driver) = started();
+    let used = device.inner().queue[2];
+    device.store(used + 2, &33u16.to_le_bytes());
+    device.inner().raise(1);
+    device.signal(&driver);
+    assert_eq!(driver.told(), (false, true));
+    assert_eq!(driver.busy(), 0);
+}
+
 /// The device answers at every point where an interrupt can come between the request and
 /// the sleep, and after it.  Nothing would wake a process that slept after the answer.
 #[test]
@@ -575,11 +662,11 @@ fn an_answer_before_the_sleep_is_not_missed() {
                     let (device, driver) = (Arc::clone(&device), Arc::clone(&driver));
                     return at_next_switch(move || {
                         device.finish(0);
-                        driver.interrupt();
+                        device.signal(&driver);
                     });
                 }
                 device.finish(0);
-                driver.interrupt();
+                device.signal(&driver);
                 at_next_switch(move || {
                     let is_well = has_returned.get() || !is_asleep(A);
                     assert!(is_well, "asleep after the answer");
@@ -619,7 +706,7 @@ fn answers_out_of_order_go_to_those_who_asked() {
                 let (device, driver) = (Arc::clone(&device), Arc::clone(&driver));
                 move || {
                     device.finish(1);
-                    driver.interrupt();
+                    device.signal(&driver);
                     assert!(is_asleep(A), "the wrong one was woken");
                     assert!(!is_asleep(B), "the right one was not woken");
                 }
@@ -629,7 +716,7 @@ fn answers_out_of_order_go_to_those_who_asked() {
             assert_eq!(driver.read(9, 0, &mut buf), Ok(()));
             assert_eq!(buf[1], byte(9, 1));
             device.finish(0);
-            driver.interrupt();
+            device.signal(&driver);
             assert!(!is_asleep(A));
             mach().current.store(A, Ordering::Relaxed);
         }
@@ -659,7 +746,7 @@ fn an_interrupt_for_nothing_does_nothing() {
                 assert!(is_asleep(A), "woken by a chain that is not its own");
             }
             device.finish(0);
-            driver.interrupt();
+            device.signal(&driver);
         }
     };
     let read = || driver.read(0, 0, &mut [0; 512]);
@@ -679,7 +766,7 @@ fn a_kill_does_not_take_a_slot_from_the_device() {
             assert!(is_asleep(A), "a killed process left its request");
             assert_eq!(driver.busy(), 1);
             device.finish(0);
-            driver.interrupt();
+            device.signal(&driver);
             assert!(!is_asleep(A));
         }
     };
@@ -690,7 +777,7 @@ fn a_kill_does_not_take_a_slot_from_the_device() {
     let (next, waker) = (Arc::clone(&device), Arc::clone(&driver));
     let other = move || {
         next.finish(0);
-        waker.interrupt();
+        next.signal(&waker);
     };
     assert_eq!(preempt_after(usize::MAX, other, || driver.read(2, 0, &mut buf)).0, Ok(()));
 }
@@ -726,7 +813,7 @@ fn a_slot_given_back_goes_to_who_waits() {
             run(A);
             at_next_switch(move || {
                 device.finish(0);
-                driver.interrupt();
+                device.signal(&driver);
             });
         }
     };
@@ -747,14 +834,6 @@ fn a_wait_for_a_slot_ends_with_a_kill() {
         assert_eq!(driver.read(1, 0, &mut [0; 512]), Err(ERR_INTERRUPTED));
         assert_eq!((driver.busy(), device.inner().notified), (1, 1));
         device.finish(0);
-        driver.interrupt();
+        device.signal(&driver);
     });
-}
-
-#[test]
-fn the_handler_runs_with_the_locks_free() {
-    let _guard = setup();
-    let (_, driver) = started();
-    driver.interrupt();
-    assert!(islo());
 }

@@ -41,7 +41,6 @@ static DEVICES: [Once<BlockDevice>; NDISKS] = [const { Once::new() }; NDISKS];
 
 /// Start every block device, and serve it as a disk.  One that can't be is left alone.
 pub fn init(dt: &DeviceTree) {
-    let mut places = DEVICES.iter();
     for node in dt.find_compatible("virtio,mmio").filter(|node| dt.node_is_enabled(node)) {
         let regs = match find(dt, node) {
             Ok(Some(regs)) => regs,
@@ -51,7 +50,7 @@ pub fn init(dt: &DeviceTree) {
                 continue;
             }
         };
-        let Some(place) = places.next() else {
+        let Some(place) = DEVICES.iter().find(|place| place.get().is_none()) else {
             println!("virtio: no more than {NDISKS} disks are served");
             return;
         };
@@ -71,13 +70,14 @@ fn find(dt: &DeviceTree, node: Node) -> Result<Option<Mmio>> {
     Ok((device_id(&regs)? == Some(BLOCK_DEVICE)).then_some(regs))
 }
 
-/// Start the block device of `node`, keep it in `place` and serve it.  The device must read and
-/// write memory through the caches, as the kernel does.
+/// Start the block device of `node`, keep it in `place` once it has started, and serve it.
+/// The device must read and write memory through the caches, as the kernel does.
 fn start(dt: &DeviceTree, node: Node, regs: Mmio, place: &'static Once<BlockDevice>) -> Result<()> {
     if dt.property(&node, "dma-coherent").is_none() {
         return Err("it is not coherent with the caches");
     }
     let interrupt = gic::intid_from_dt(dt, node, 0)?;
+    let trigger = gic::trigger_from_dt(dt, node, 0)?;
     let disk = Block::start(regs, || {
         let (range, physical) = alloc_coherent(SHARED_LEN)?;
         // SAFETY: the pages were just allocated and mapped, for this device alone, and are
@@ -85,7 +85,8 @@ fn start(dt: &DeviceTree, node: Node, regs: Mmio, place: &'static Once<BlockDevi
         Ok(unsafe { Shared::new(range, physical.start) })
     })?;
     let device = place.set(BlockDevice { interrupt, disk }).map_err(|_| "its place is taken")?;
-    gic::enable_edge(interrupt, handle)?;
+    gic::enable_as(interrupt, trigger, handle)?;
+    device.disk.interrupt();
     let n = DISKS.register(&device.disk)?;
     let geometry = device.disk.geometry();
     println!("sd{n}: virtio, {} sectors of {}", geometry.sectors, geometry.sector_size);
