@@ -1090,3 +1090,41 @@ fn goes_on_after_a_failed_read() {
     }
     std::println!("{failed} failed reads");
 }
+
+/// A write that a failed read ends may have changed the file, whose version says so.
+#[test]
+fn a_write_that_ends_early_raises_the_version() {
+    let by = By { uid: "none", time: 1 };
+    let mut fs = Fs::mount({
+        let mut tape = Tape::blank(96);
+        crate::format(&mut tape, by).unwrap();
+        tape
+    })
+    .unwrap();
+    let id = fs.create(ROOT, "a", 0o644, by).unwrap();
+    fs.write(id, 0, &[1; 16 * BLOCK], by).unwrap();
+    let start = fs.into_device().image();
+    let mut changed = 0;
+    for bad in 1.. {
+        let tape = Tape::new(start.clone());
+        let mut fs = Fs::mount(tape.clone()).unwrap();
+        let mut look = |fs: &mut Fs<Tape>| {
+            let (mut stat, mut data) = ([0; 200], vec![0; 16 * BLOCK]);
+            let len = fs.stat(id, &mut stat).unwrap();
+            assert_eq!(fs.read(id, 0, &mut data).unwrap(), data.len());
+            (Stat::decode(&stat[..len]).unwrap().qid.version, data)
+        };
+        let before = look(&mut fs);
+        tape.reel().reads = 0;
+        tape.reel().bad_read = bad;
+        let result = fs.write(id, 0, &[2; 15 * BLOCK + 9], by);
+        tape.reel().bad_read = 0;
+        if result.is_ok() {
+            break;
+        }
+        let after = look(&mut fs);
+        assert!(after.1 == before.1 || after.0 != before.0, "read {bad} fails");
+        changed += usize::from(after.1 != before.1);
+    }
+    assert!(changed > 0, "no write ended early");
+}

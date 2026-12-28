@@ -303,7 +303,9 @@ impl<D: Device> Fs<D> {
         bytes: &[u8; SLOT_LEN],
     ) -> Result<(), &'static str> {
         let within = (slot % SLOTS) as usize * SLOT_LEN;
-        self.store(dir, (slot / SLOTS) as u64 * BLOCK as u64 + within as u64, bytes)?;
+        let offset = (slot / SLOTS) as u64 * BLOCK as u64 + within as u64;
+        self.make_room(dir, offset, bytes.len())?;
+        self.store(dir, offset, bytes)?;
         dir.length = dir.length.next_multiple_of(BLOCK as u64);
         Ok(())
     }
@@ -450,7 +452,8 @@ impl<D: Device> Fs<D> {
 
     /// Write all of `data` to the file `id` at `offset`, with zeros before it when that
     /// is past the end, or at the end when the file is one to append to.  Writing
-    /// nothing changes nothing.
+    /// nothing changes nothing.  After an error some of what the file had may be written
+    /// over, for which its version is raised, unless the disk takes no more writes.
     pub fn write(
         &mut self,
         id: Id,
@@ -469,9 +472,18 @@ impl<D: Device> Fs<D> {
             return Ok(());
         }
         let user = owner(by.uid)?;
-        self.store(&mut inode, offset, data)?;
-        touch(&mut inode, user, by.time);
-        self.write_inode(ino, &inode)?;
+        self.make_room(&inode, offset, data.len())?;
+        let mut old = inode;
+        let stored = self.store(&mut inode, offset, data).and_then(|()| {
+            touch(&mut inode, user, by.time);
+            self.write_inode(ino, &inode)
+        });
+        if stored.is_err() {
+            touch(&mut old, user, by.time);
+            let _ = self.write_inode(ino, &old);
+            let _ = self.flush();
+            return stored;
+        }
         self.flush()
     }
 
