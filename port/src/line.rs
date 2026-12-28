@@ -184,6 +184,13 @@ impl Line {
         }
     }
 
+    /// Take what is typed next as another keyboard's.  What was typed before it says
+    /// nothing about it: a newline is not part of the other's return.
+    pub fn change_source(&mut self) {
+        self.is_after_return = false;
+        self.is_refused = false;
+    }
+
     /// Put `slot` after the pending line and make both ready.
     fn complete(&mut self, slot: Slot, echo: Echo) -> Effect {
         if !self.has_room(1) {
@@ -243,8 +250,7 @@ impl Line {
     /// this returns whether there was one.  What was typed before it says nothing about
     /// what is typed after.
     pub fn hold_raw(&mut self) -> bool {
-        self.is_after_return = false;
-        self.is_refused = false;
+        self.change_source();
         self.raw += 1;
         let had_pending = self.pending() > 0;
         self.ready = self.end;

@@ -110,6 +110,7 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+input: ok
 disk: none
 fbtext: ok
 fbflip: 30 frames
@@ -133,6 +134,12 @@ xy\0010 \0010
 cons: type vw, backspace and return
 vw\0010 \0010
 cons: raw mode ok
+typed
+cons: type half and return
+half
+cons: type the digits and return in raw mode
+^C
+input: typing ok
 cons: type gone and ^C
 gone^C
 cons: interrupt ok
