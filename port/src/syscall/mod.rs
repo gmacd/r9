@@ -37,10 +37,6 @@ const AWAIT_MSG_LEN: usize = 24 + 1 + crate::proc::DEATH_REASON_LEN;
 /// and a request longer than this is a short transfer of this many bytes.
 pub const IOUNIT: usize = 8 * 1024;
 
-/// The most bytes the `exec` call reads of an image into its kernel
-/// buffer: an image with bytes past the buffer fails.
-const EXEC_IMAGE_MAX: usize = 4 * 1024 * 1024;
-
 /// The most bytes the `exec` call's arguments carry between them: the
 /// argument bytes the call copies out of the caller's memory.
 const EXEC_ARGS_MAX: usize = 8 * 1024;

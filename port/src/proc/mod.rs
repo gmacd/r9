@@ -88,7 +88,7 @@ mod fork;
 mod info;
 mod sched;
 
-pub use exec::{Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
+pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{end_if_killed, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
@@ -638,4 +638,4 @@ pub(crate) fn is_dying_for_test(pid: Pid) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

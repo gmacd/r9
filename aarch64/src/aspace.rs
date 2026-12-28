@@ -37,8 +37,10 @@ use port::{
     mem::{PAGE_SIZE_4K, PhysAddr},
 };
 
-/// The number of user address spaces the machine keeps.
-const MAX_AS: usize = 8;
+/// The number of user address spaces the machine keeps: one for each process
+/// and one more that it is building, since any number of processes may fork or
+/// exec at once.
+const MAX_AS: usize = 2 * port::proc::NPROC;
 
 /// The root table of each space, by slot; `None` is a free slot.  The lock
 /// masks interrupts while held, so two space operations cannot interleave.

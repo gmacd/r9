@@ -1,5 +1,6 @@
 //! The allocator of the host tests: the host's own, which a test can tell to
-//! run out with [`with_allocations`] or to fail once with [`without_allocation`].
+//! run out with [`with_allocations`] or to fail once with [`without_allocation`],
+//! and which counts what each thread has allocated.
 
 use core::cell::Cell;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -12,6 +13,7 @@ static ALLOCATOR: Limited = Limited;
 std::thread_local! {
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
     static ONCE: Cell<bool> = const { Cell::new(false) };
+    static IN_USE: Cell<isize> = const { Cell::new(0) };
 }
 
 // SAFETY: every block comes from and goes back to the host's allocator.
@@ -26,14 +28,21 @@ unsafe impl GlobalAlloc for Limited {
             return core::ptr::null_mut();
         }
         LEFT.set(left.saturating_sub(1));
+        IN_USE.set(IN_USE.get() + layout.size() as isize);
         // SAFETY: the caller keeps to the allocator's contract.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        IN_USE.set(IN_USE.get() - layout.size() as isize);
         // SAFETY: the block came from the host's allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
+}
+
+/// The bytes this thread has allocated less those it has freed.
+pub(crate) fn in_use() -> isize {
+    IN_USE.get()
 }
 
 /// Puts the limit back when it drops, so that a panic does too.

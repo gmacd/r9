@@ -911,8 +911,8 @@ fn check_boot_exec_echo() {
 /// Children that exec at the same time: in each round four children sleep
 /// until one moment, make [`EXEC_FAILS`] execs of a file that is no program,
 /// and then each exec `/boot/bin/echo` with `-n`, which prints nothing.  They
-/// queue for the kernel's one exec buffer and empty the queue many times
-/// over, and each must exit with an empty message.
+/// load side by side, each with a new address space beside its own, and each
+/// must exit with an empty message.
 fn check_concurrent_execs() {
     for _ in 0..EXEC_ROUNDS {
         let start = libr9::nsec() + EXEC_START_MS * NS_PER_MS;
@@ -964,8 +964,7 @@ const RECORD_LEN: usize = 100;
 /// The number of children of the untorn-records check and the records each
 /// writes: together about ten times the ring, whose length no number of
 /// records fills, so writers block in the middle of a record.  All the
-/// children are alive at once, blocked, and with init they use the eight
-/// address spaces the kernel has.
+/// children are alive at once, blocked.
 const RECORD_CHILDREN: usize = 7;
 const RECORDS_PER_CHILD: usize = 120;
 

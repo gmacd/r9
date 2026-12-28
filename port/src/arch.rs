@@ -233,42 +233,53 @@ static TEST_AS_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 
 #[cfg(test)]
 unsafe fn arch_aspace_make() -> usize {
-    TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    let aspace = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::testspace::make(aspace, Default::default());
+    aspace
 }
 
 #[cfg(test)]
 unsafe fn arch_aspace_map(
-    _aspace: usize,
-    _base: usize,
-    _len: usize,
-    _perms: crate::segment::Perms,
+    aspace: usize,
+    base: usize,
+    len: usize,
+    perms: crate::segment::Perms,
 ) -> bool {
-    true
+    crate::testspace::map(aspace, base, len, perms)
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_unmap(_aspace: usize, _base: usize, _len: usize) -> bool {
-    true
+unsafe fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
+    crate::testspace::unmap(aspace, base, len)
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_copy_in(_aspace: usize, _addr: usize, _src: *const u8, _len: usize) -> bool {
-    true
+unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    let src = unsafe { core::slice::from_raw_parts(src, len) };
+    crate::testspace::fill(aspace, addr, src, false)
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_copy(_aspace: usize) -> usize {
-    TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+unsafe fn arch_aspace_copy(aspace: usize) -> usize {
+    let copied = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::testspace::make(copied, crate::testspace::pages(aspace));
+    copied
 }
 
+/// The machine takes the masking of this one from its caller.
 #[cfg(test)]
-unsafe fn arch_aspace_fill_text(
-    _aspace: usize,
-    _addr: usize,
-    _src: *const u8,
-    _len: usize,
-) -> bool {
-    true
+unsafe fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
+    assert!(!islo(), "text filled with interrupts enabled");
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    let src = unsafe { core::slice::from_raw_parts(src, len) };
+    crate::testspace::fill(aspace, addr, src, true)
+}
+
+/// The number the machine knows `aspace` by, for a test to look at its pages.
+#[cfg(test)]
+pub(crate) fn test_aspace_number(aspace: AddrSpace) -> usize {
+    aspace.0
 }
 
 /// The address space this thread's test build has loaded: the one last
@@ -280,7 +291,8 @@ pub fn test_loaded_aspace() -> Option<AddrSpace> {
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_free(_aspace: usize) {
+unsafe fn arch_aspace_free(aspace: usize) {
+    crate::testspace::free(aspace);
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
 }
 
@@ -312,8 +324,22 @@ unsafe fn arch_enter_user_state(_handle: usize) {}
 #[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
 
+/// What a call that enters a program unwinds with in a test, since it does not
+/// return: the arguments of [`enter_user_args`].
 #[cfg(test)]
-unsafe fn arch_enter_user_args(_entry: usize, _sp: usize, _argc: usize, _argv: usize) {}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TestEntered {
+    pub entry: usize,
+    pub sp: usize,
+    pub argc: usize,
+    pub argv: usize,
+}
+
+#[cfg(test)]
+unsafe fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
+    let entered = TestEntered { entry, sp, argc, argv };
+    std::panic::resume_unwind(crate::testalloc::unlimited(|| std::boxed::Box::new(entered)));
+}
 
 /// Mask interrupts, returning their previous state.
 pub fn splhi() -> IntrStatus {

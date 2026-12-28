@@ -258,7 +258,7 @@ fn boot_init() {
     let Some(init) = init else {
         panic!("init: the boot archive holds no bin/init");
     };
-    let loaded = match port::proc::load_image(init, &[b"init"]) {
+    let loaded = match port::proc::load_image(&init, &[b"init"]) {
         Ok(loaded) => loaded,
         Err(err) => panic!("init: cannot load: {err}"),
     };

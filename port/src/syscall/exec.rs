@@ -1,38 +1,28 @@
 use super::file::walk_path;
 use super::*;
 use crate::chan::Chan;
-use crate::proc::MAX_ARGS;
-use crate::qlock::QLock;
+use crate::proc::{Image, MAX_ARGS};
 use alloc::sync::Arc;
 
 /// The bytes of one (pointer, length) argument pair in user memory.
 const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
 
-/// The buffer the `exec` call reads an image into and copies the argument
-/// pairs and the argument bytes into.
-struct ExecBuf {
-    image: [u8; EXEC_IMAGE_MAX],
-    pairs: [u8; MAX_ARGS * PAIR_LEN],
-    args: [u8; EXEC_ARGS_MAX],
+/// The file an exec loads, read through its device.  The Chan is the exec's own:
+/// no open with [`OEXEC`] gives one that is shared.
+impl Image for Arc<Chan> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        crate::dev::read(self, offset, buf)
+    }
 }
-
-/// The [`ExecBuf`] the `exec` call works in, behind a sleeping lock: the
-/// image read may sleep, and a process preempted in the call must not
-/// share the buffer with another exec.
-static EXEC_BUF: QLock<ExecBuf> = QLock::new(ExecBuf {
-    image: [0; EXEC_IMAGE_MAX],
-    pairs: [0; MAX_ARGS * PAIR_LEN],
-    args: [0; EXEC_ARGS_MAX],
-});
 
 /// Replace the running process with the program the path at `path`, a
 /// pointer, and `len` its byte length names: `argv` points to `argc`
 /// pairs of (pointer, length) in the caller's memory, at most
 /// [`MAX_ARGS`] arguments carrying at most
 /// [`EXEC_ARGS_MAX`] bytes between them.  The call opens the file with
-/// [`OEXEC`], reads it through its Chan into the exec buffer — an image
-/// with bytes past the buffer fails — parses it and builds the new address
-/// space, with the arguments placed at the top of the new stack as an
+/// [`OEXEC`] and builds the new address space from it with
+/// [`load_image`](crate::proc::load_image), a piece at a time and with no lock
+/// held, with the arguments placed at the top of the new stack as an
 /// array of (pointer, length) pairs followed by the bytes.  Only when all
 /// of that has succeeded does it close the descriptors opened with
 /// [`OCEXEC`], replace the process's address space and segments, set the
@@ -54,7 +44,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
         Ok(chan) => chan,
         Err(err) => return failed(err),
     };
-    let loaded = match EXEC_BUF.with(|buf| load_exec(buf, &chan, argv, argc)) {
+    let loaded = match load_exec(&chan, argv, argc) {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
     };
@@ -81,33 +71,26 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     unreachable!("exec entered the program")
 }
 
-/// Under the exec lock: copy the caller's argument pairs and their bytes
-/// out of user memory, read the image through the Chan into the buffer,
-/// and build the new address space from them.  The caller's address space
-/// is still loaded, which is what the checked copies read through, and the
-/// buffer is the lock's, so no other exec shares it.
-fn load_exec(
-    buf: &mut ExecBuf,
-    chan: &Arc<Chan>,
-    argv: u64,
-    argc: usize,
-) -> crate::Result<crate::proc::Loaded> {
-    let pair_bytes = &mut buf.pairs[..argc * PAIR_LEN];
-    crate::umem::copy_in(argv as usize, pair_bytes).map_err(|_| crate::dev::ERR_BADADDR)?;
-    let pair_bytes = &buf.pairs[..];
+/// Copy the caller's argument pairs and their bytes out of user memory, into
+/// heap buffers of this call's own, and build the new address space from them
+/// and the file.  The caller's address space is still loaded for the copies,
+/// which the checked copies read through.
+fn load_exec(chan: &Arc<Chan>, argv: u64, argc: usize) -> crate::Result<crate::proc::Loaded> {
+    let mut pair_bytes = bounce_buffer(argc * PAIR_LEN)?;
+    crate::umem::copy_in(argv as usize, &mut pair_bytes).map_err(|_| crate::dev::ERR_BADADDR)?;
     let mut total = 0usize;
     for i in 0..argc {
-        total = total.saturating_add(arg_len(pair_bytes, i));
+        total = total.saturating_add(arg_len(&pair_bytes, i));
     }
     if total > EXEC_ARGS_MAX {
         return Err("too many argument bytes");
     }
-    let args_buf: &mut [u8] = &mut buf.args;
+    let mut args_buf = bounce_buffer(total)?;
     let mut at = 0usize;
     for i in 0..argc {
         let pair = &pair_bytes[i * PAIR_LEN..];
         let ptr = usize::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
-        let len = arg_len(pair_bytes, i);
+        let len = arg_len(&pair_bytes, i);
         crate::umem::copy_in(ptr, &mut args_buf[at..at + len])
             .map_err(|_| crate::dev::ERR_BADADDR)?;
         at += len;
@@ -115,18 +98,11 @@ fn load_exec(
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut at = 0usize;
     for (i, arg) in args.iter_mut().enumerate().take(argc) {
-        let len = arg_len(pair_bytes, i);
+        let len = arg_len(&pair_bytes, i);
         *arg = &args_buf[at..at + len];
         at += len;
     }
-    let n = crate::dev::read(chan, 0, &mut buf.image)?;
-    if n == EXEC_IMAGE_MAX {
-        let mut probe = [0u8; 1];
-        if crate::dev::read(chan, EXEC_IMAGE_MAX as u64, &mut probe)? > 0 {
-            return Err("image too large");
-        }
-    }
-    crate::proc::load_image(&buf.image[..n], &args[..argc])
+    crate::proc::load_image(chan, &args[..argc])
 }
 
 /// The length of argument `i` in the copied pair bytes: the second u64 of

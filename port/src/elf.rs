@@ -1,14 +1,15 @@
-//! The parser for static ELF64 executables: a view over the image bytes
-//! with no allocation, for the loader that makes a user process from an
-//! image.
+//! The parser for static ELF64 executables: the header and the program
+//! headers, with no allocation, for the loader that makes a user process from
+//! an image.  It is given those two parts of the file and never the segments'
+//! bytes, which the loader reads into place itself.
 //!
-//! The file is checked as it is read: the header must be a 64-bit
-//! little-endian executable of the machine the caller gives, every program
-//! header must lie in the file, and every `PT_LOAD` must name file bytes
-//! the file holds and a memory range inside the user address range, below
+//! What is parsed is not trusted: the header must be a 64-bit little-endian
+//! executable of the machine the caller gives, with at most [`MAX_PHDRS`]
+//! program headers, and every `PT_LOAD` must name a file range that does not
+//! wrap and a memory range inside the user address range, below
 //! [`USTKTOP`](crate::segment::USTKTOP).  A file that fails any check is an
-//! error, never a panic: nothing in the parser indexes or slices without a
-//! check first.
+//! error, never a panic.  Whether the file holds the bytes a load names is
+//! known only when they are read.
 //!
 //! A `PT_LOAD` that asks for write and execute together is refused: the
 //! segments the loader makes are text, read and execute, or data, read and
@@ -38,10 +39,14 @@ pub const MACHINE: u16 = 62;
 pub const MACHINE: u16 = 243;
 
 /// The length of the ELF64 header.
-const HEADER_LEN: usize = 64;
+pub const HEADER_LEN: usize = 64;
 
 /// The length of one ELF64 program header entry.
 const PHENT_LEN: usize = 56;
+
+/// The most program headers an image has: what one read's worth of the file
+/// holds, so that the loader's buffer takes the whole table.
+pub const MAX_PHDRS: usize = crate::syscall::IOUNIT / PHENT_LEN;
 
 /// The offset of the class byte in the ELF identification.
 const EI_CLASS: usize = 4;
@@ -89,40 +94,37 @@ pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 
 /// One `PT_LOAD` of a parsed image: the memory range it fills, the file
-/// bytes that fill it, the size of the memory range, and its flag bits.
-/// The memory range may be larger than the file bytes: the tail past them
-/// is zeroed.
+/// range that fills it, and its flag bits.  The memory range may be larger
+/// than the file range: the tail past it is zeroed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Load<'a> {
+pub struct Load {
     /// The first user address of the range.
     pub vaddr: usize,
-    /// The file bytes that fill the range from its start.
-    pub bytes: &'a [u8],
     /// The size of the memory range, in bytes.
     pub mem_size: usize,
+    /// The offset in the file of the bytes that fill the range from its start.
+    /// The offset plus `file_size` does not wrap.
+    pub offset: u64,
+    /// The number of those bytes, at most `mem_size`.
+    pub file_size: usize,
     /// The segment's flag bits, the `PF_` bits of its program header.
     pub flags: u32,
 }
 
-/// A parsed static ELF64 executable: the entry address and the `PT_LOAD`
-/// segments, every offset and size of which was checked against the image
-/// bytes.  The image outlives the parse: the loads borrow its bytes.
-#[derive(Clone, Copy)]
-pub struct Executable<'a> {
+/// A checked ELF64 header: the entry address and the place of the program
+/// header table in the file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Header {
     entry: usize,
-    loads: [Load<'a>; MAX_SEGMENTS],
-    nloads: usize,
+    table_offset: u64,
+    phnum: usize,
 }
 
-impl<'a> Executable<'a> {
-    /// Parse the static ELF64 little-endian executable in `bytes`, whose
-    /// machine number the caller gives: the header is checked for the 64-bit
-    /// class, the little-endian encoding, the executable type and the
-    /// machine, then every program header for its place in the file, then
-    /// every `PT_LOAD` for its file bytes, its memory range inside the user
-    /// address range, and its permissions.  A file that fails any check is
-    /// an error, never a panic.
-    pub fn parse(bytes: &'a [u8], machine: u16) -> crate::Result<Executable<'a>> {
+impl Header {
+    /// Parse the header in `bytes`, the start of a file, which must be of a
+    /// static ELF64 little-endian executable for `machine`, with program
+    /// headers of the size this parser knows and no more than [`MAX_PHDRS`].
+    pub fn parse(bytes: &[u8], machine: u16) -> crate::Result<Header> {
         if bytes.len() < HEADER_LEN {
             return Err("elf: file shorter than the header");
         }
@@ -138,33 +140,72 @@ impl<'a> Executable<'a> {
         if read_u16(bytes, E_MACHINE)? != machine {
             return Err("elf: machine mismatch");
         }
-        let entry = read_u64(bytes, E_ENTRY)? as usize;
-        let phoff = read_u64(bytes, E_PHOFF)? as usize;
-        let phentsize = read_u16(bytes, E_PHENTSIZE)?;
-        let phnum = read_u16(bytes, E_PHNUM)? as usize;
-
-        if phentsize as usize != PHENT_LEN {
+        if read_u16(bytes, E_PHENTSIZE)? as usize != PHENT_LEN {
             return Err("elf: program header entry size");
         }
-        let table_len = phnum.checked_mul(PHENT_LEN).ok_or("elf: program headers wrap")?;
-        let table_end = phoff.checked_add(table_len).ok_or("elf: program headers wrap")?;
-        if table_end > bytes.len() {
+        let header = Header {
+            entry: read_u64(bytes, E_ENTRY)? as usize,
+            table_offset: read_u64(bytes, E_PHOFF)?,
+            phnum: read_u16(bytes, E_PHNUM)? as usize,
+        };
+        if header.phnum > MAX_PHDRS {
+            return Err("elf: too many program headers");
+        }
+        header
+            .table_offset
+            .checked_add(header.table_len() as u64)
+            .ok_or("elf: program headers wrap")?;
+        Ok(header)
+    }
+
+    /// The offset in the file of the program header table.  The offset plus
+    /// [`table_len`](Header::table_len) does not wrap.
+    pub fn table_offset(&self) -> u64 {
+        self.table_offset
+    }
+
+    /// The length of the program header table in bytes, at most
+    /// [`IOUNIT`](crate::syscall::IOUNIT).
+    pub fn table_len(&self) -> usize {
+        self.phnum * PHENT_LEN
+    }
+}
+
+/// A parsed static ELF64 executable: the entry address and the `PT_LOAD`
+/// segments, every offset and size of which was checked.
+#[derive(Clone, Copy)]
+pub struct Executable {
+    entry: usize,
+    loads: [Load; MAX_SEGMENTS],
+    nloads: usize,
+}
+
+impl Executable {
+    /// Parse `table`, the program header table that `header` names: every
+    /// `PT_LOAD` is checked for its file range, its memory range, which must be
+    /// inside the user address range and apart from the others, and its
+    /// permissions.
+    pub fn parse(header: &Header, table: &[u8]) -> crate::Result<Executable> {
+        if table.len() < header.table_len() {
             return Err("elf: program headers past the end");
         }
 
-        let mut image =
-            Executable { entry, loads: [const { Load::empty() }; MAX_SEGMENTS], nloads: 0 };
-        for i in 0..phnum {
-            let ph = phoff + i * PHENT_LEN;
-            let p_type = read_u32(bytes, ph)?;
+        let mut image = Executable {
+            entry: header.entry,
+            loads: [const { Load::empty() }; MAX_SEGMENTS],
+            nloads: 0,
+        };
+        for i in 0..header.phnum {
+            let ph = i * PHENT_LEN;
+            let p_type = read_u32(table, ph)?;
             if p_type != PT_LOAD {
                 continue;
             }
-            let flags = read_u32(bytes, ph + 4)?;
-            let offset = read_u64(bytes, ph + 8)? as usize;
-            let vaddr = read_u64(bytes, ph + 16)? as usize;
-            let filesz = read_u64(bytes, ph + 32)? as usize;
-            let memsz = read_u64(bytes, ph + 40)? as usize;
+            let flags = read_u32(table, ph + 4)?;
+            let offset = read_u64(table, ph + 8)?;
+            let vaddr = read_u64(table, ph + 16)? as usize;
+            let filesz = read_u64(table, ph + 32)? as usize;
+            let memsz = read_u64(table, ph + 40)? as usize;
 
             if flags & PF_W != 0 && flags & PF_X != 0 {
                 return Err("elf: segment writes and executes");
@@ -176,11 +217,8 @@ impl<'a> Executable<'a> {
             if mem_end > USTKTOP {
                 return Err("elf: segment outside the user range");
             }
-            let file_end = offset.checked_add(filesz).ok_or("elf: segment file range wraps")?;
-            if file_end > bytes.len() {
-                return Err("elf: segment past the end of the file");
-            }
-            let load = Load { vaddr, bytes: &bytes[offset..file_end], mem_size: memsz, flags };
+            offset.checked_add(filesz as u64).ok_or("elf: segment file range wraps")?;
+            let load = Load { vaddr, mem_size: memsz, offset, file_size: filesz, flags };
             for held in image.loads[..image.nloads].iter() {
                 if held.vaddr < mem_end && vaddr < held.vaddr + held.mem_size {
                     return Err("elf: segments overlap");
@@ -200,22 +238,16 @@ impl<'a> Executable<'a> {
         self.entry
     }
 
-    /// The number of `PT_LOAD` segments the image holds.
-    pub fn nloads(&self) -> usize {
-        self.nloads
-    }
-
-    /// The `i`th `PT_LOAD` segment, in the order the program headers hold
-    /// them, or `None` when `i` is past the last.
-    pub fn load(&self, i: usize) -> Option<Load<'a>> {
-        if i < self.nloads { Some(self.loads[i]) } else { None }
+    /// The `PT_LOAD` segments, in the order the program headers hold them.
+    pub fn loads(&self) -> &[Load] {
+        &self.loads[..self.nloads]
     }
 }
 
-impl Load<'_> {
+impl Load {
     /// An empty load, the value every slot of a fresh image holds.
-    const fn empty() -> Load<'static> {
-        Load { vaddr: 0, bytes: &[], mem_size: 0, flags: 0 }
+    const fn empty() -> Load {
+        Load { vaddr: 0, mem_size: 0, offset: 0, file_size: 0, flags: 0 }
     }
 }
 
@@ -270,8 +302,13 @@ mod tests {
         read_u64(INIT_ELF, E_PHOFF).expect("the fixture's header names the table") as usize
     }
 
-    /// The length of one program header entry.
-    const PHENT: usize = 56;
+    /// Parse the headers of the whole file in `bytes`, as the loader does.
+    fn parse(bytes: &[u8], machine: u16) -> crate::Result<Executable> {
+        let header = Header::parse(bytes, machine)?;
+        let start = (header.table_offset() as usize).min(bytes.len());
+        let end = start.saturating_add(header.table_len()).min(bytes.len());
+        Executable::parse(&header, &bytes[start..end])
+    }
 
     /// The field offsets within a program header entry.
     const P_FLAGS: usize = 4;
@@ -300,7 +337,7 @@ mod tests {
     /// Sets the `i`th program header's field at `off` in `bytes` to
     /// `value`.
     fn write_phdr(bytes: &mut [u8], i: usize, off: usize, value: u64) {
-        let ph = fixture_phoff() + i * PHENT;
+        let ph = fixture_phoff() + i * PHENT_LEN;
         bytes[ph + off..ph + off + 8].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -311,24 +348,22 @@ mod tests {
     /// of memory.
     #[test]
     fn fixture_parses() {
-        let image = Executable::parse(INIT_ELF, INIT_MACHINE).expect("the fixture parses");
+        let image = parse(INIT_ELF, INIT_MACHINE).expect("the fixture parses");
 
         assert_eq!(image.entry(), 0xb0);
-        assert_eq!(image.nloads(), 2);
+        assert_eq!(image.loads().len(), 2);
 
-        let text = image.load(0).expect("the text load");
+        let text = image.loads()[0];
         assert_eq!(text.vaddr, 0);
         assert_eq!(text.mem_size, 0x1000);
-        assert_eq!(text.bytes.len(), 0x1000);
+        assert_eq!(text.file_size, 0x1000);
         assert_eq!(text.flags, PF_R | PF_X);
 
-        let rodata = image.load(1).expect("the rodata load");
+        let rodata = image.loads()[1];
         assert_eq!(rodata.vaddr, 0x1000);
         assert_eq!(rodata.mem_size, 0x1000);
-        assert_eq!(rodata.bytes.len(), 0x1000);
+        assert_eq!(rodata.file_size, 0x1000);
         assert_eq!(rodata.flags, PF_R);
-
-        assert_eq!(image.load(2), None);
     }
 
     /// An image whose machine number is not the one the caller gives is
@@ -336,35 +371,65 @@ mod tests {
     /// name: a 32-bit class, a big-endian file, and a shared object.
     #[test]
     fn header_checks() {
-        assert!(Executable::parse(INIT_ELF, 62).is_err());
+        assert!(parse(INIT_ELF, 62).is_err());
 
         let wrong_class = corrupt(EI_CLASS, 1, 1);
-        assert!(Executable::parse(&wrong_class, INIT_MACHINE).is_err());
+        assert!(parse(&wrong_class, INIT_MACHINE).is_err());
 
         let wrong_endianness = corrupt(EI_DATA, 2, 1);
-        assert!(Executable::parse(&wrong_endianness, INIT_MACHINE).is_err());
+        assert!(parse(&wrong_endianness, INIT_MACHINE).is_err());
 
         let shared = corrupt(E_TYPE, 3, 2);
-        assert!(Executable::parse(&shared, INIT_MACHINE).is_err());
+        assert!(parse(&shared, INIT_MACHINE).is_err());
     }
 
     /// A file shorter than the header, and one whose program header table
     /// runs past its end, are refused.
     #[test]
     fn truncated_file() {
-        assert!(Executable::parse(&INIT_ELF[..HEADER_LEN - 1], INIT_MACHINE).is_err());
-        assert!(Executable::parse(&INIT_ELF[..fixture_phoff() + PHENT], INIT_MACHINE).is_err());
+        assert!(parse(&INIT_ELF[..HEADER_LEN - 1], INIT_MACHINE).is_err());
+        assert!(parse(&INIT_ELF[..fixture_phoff() + PHENT_LEN], INIT_MACHINE).is_err());
     }
 
-    /// A segment whose file bytes run past the end of the file, or whose
-    /// file range wraps the address space, is refused.
+    /// A header table that wraps, holds more entries than [`MAX_PHDRS`], or
+    /// has entries of another size is refused, and one of the most entries is
+    /// not longer than one read.
     #[test]
-    fn segment_past_the_end() {
-        let past = corrupt_phdr(1, P_OFFSET, 0x3000);
-        assert!(Executable::parse(&past, INIT_MACHINE).is_err());
+    fn header_table_limits() {
+        let refused = |off, value, len, err| {
+            let bytes = corrupt(off, value, len);
+            assert_eq!(Header::parse(&bytes, INIT_MACHINE), Err(err));
+        };
+        refused(E_PHOFF, u64::MAX, 8, "elf: program headers wrap");
+        refused(E_PHNUM, MAX_PHDRS as u64 + 1, 2, "elf: too many program headers");
+        refused(E_PHNUM, u16::MAX as u64, 2, "elf: too many program headers");
+        refused(E_PHENTSIZE, 55, 2, "elf: program header entry size");
 
+        let most = corrupt(E_PHNUM, MAX_PHDRS as u64, 2);
+        let header = Header::parse(&most, INIT_MACHINE).expect("the header parses");
+        assert!(header.table_len() <= crate::syscall::IOUNIT);
+    }
+
+    /// More loads than a segment set holds are refused.
+    #[test]
+    fn too_many_loads() {
+        let mut table = [0u8; (MAX_SEGMENTS + 1) * PHENT_LEN];
+        for (i, entry) in table.chunks_exact_mut(PHENT_LEN).enumerate() {
+            entry[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            entry[P_VADDR..P_VADDR + 8].copy_from_slice(&(i as u64 * 0x1000).to_le_bytes());
+            entry[P_MEMSZ..P_MEMSZ + 8].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let header = |phnum| Header { entry: 0, table_offset: 0, phnum };
+        assert!(Executable::parse(&header(MAX_SEGMENTS), &table).is_ok());
+        let refused = Executable::parse(&header(MAX_SEGMENTS + 1), &table).err();
+        assert_eq!(refused, Some("elf: too many segments"));
+    }
+
+    /// A segment whose file range wraps is refused.
+    #[test]
+    fn segment_file_range_wraps() {
         let wrapped = corrupt_phdr(1, P_OFFSET, u64::MAX);
-        assert!(Executable::parse(&wrapped, INIT_MACHINE).is_err());
+        assert!(parse(&wrapped, INIT_MACHINE).is_err());
     }
 
     /// Two segments whose memory ranges share an address are refused,
@@ -372,10 +437,10 @@ mod tests {
     #[test]
     fn overlapping_segments() {
         let into = corrupt_phdr(1, P_VADDR, 0x800);
-        assert!(Executable::parse(&into, INIT_MACHINE).is_err());
+        assert!(parse(&into, INIT_MACHINE).is_err());
 
         let holds = corrupt_phdr(0, P_MEMSZ, 0x2000);
-        assert!(Executable::parse(&holds, INIT_MACHINE).is_err());
+        assert!(parse(&holds, INIT_MACHINE).is_err());
     }
 
     /// A segment whose memory size exceeds its file bytes parses with the
@@ -388,10 +453,10 @@ mod tests {
         write_phdr(&mut bytes, 1, P_VADDR, 0x1800);
         write_phdr(&mut bytes, 0, P_MEMSZ, 0x1800);
 
-        let image = Executable::parse(&bytes, INIT_MACHINE).expect("the image parses");
-        let text = image.load(0).expect("the first load");
+        let image = parse(&bytes, INIT_MACHINE).expect("the image parses");
+        let text = image.loads()[0];
         assert_eq!(text.mem_size, 0x1800);
-        assert_eq!(text.bytes.len(), 0x1000);
+        assert_eq!(text.file_size, 0x1000);
     }
 
     /// A segment whose memory range reaches past the top of the user
@@ -399,10 +464,10 @@ mod tests {
     #[test]
     fn segment_outside_the_user_range() {
         let past_top = corrupt_phdr(1, P_VADDR, USTKTOP as u64 - 0x800);
-        assert!(Executable::parse(&past_top, INIT_MACHINE).is_err());
+        assert!(parse(&past_top, INIT_MACHINE).is_err());
 
         let wrapped = corrupt_phdr(1, P_VADDR, u64::MAX);
-        assert!(Executable::parse(&wrapped, INIT_MACHINE).is_err());
+        assert!(parse(&wrapped, INIT_MACHINE).is_err());
     }
 
     /// A segment that asks to write and execute together is refused, as is
@@ -410,9 +475,9 @@ mod tests {
     #[test]
     fn write_and_execute_together() {
         let both = corrupt_phdr(0, P_FLAGS, (PF_W | PF_X) as u64);
-        assert!(Executable::parse(&both, INIT_MACHINE).is_err());
+        assert!(parse(&both, INIT_MACHINE).is_err());
 
         let big_file = corrupt_phdr(0, P_FILESZ, 0x2000);
-        assert!(Executable::parse(&big_file, INIT_MACHINE).is_err());
+        assert!(parse(&big_file, INIT_MACHINE).is_err());
     }
 }

@@ -3,13 +3,17 @@ use crate::arch::{
     aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, aspace_switch, splhi,
     splx,
 };
-use crate::elf::{self, Executable, MACHINE, PF_X};
+use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE, PF_X};
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{Kind, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
+use crate::syscall::{IOUNIT, bounce_buffer};
 
 /// The most arguments a process's entry takes: the `exec` call's limit,
 /// and the most the argument array placed at the top of a new stack holds.
 pub const MAX_ARGS: usize = 64;
+
+/// The error string for a file that ends before what its headers name.
+pub const ERR_CUT_SHORT: &str = "load: the file ends early";
 
 /// A user image loaded into a fresh address space: the space itself and
 /// the segments it holds, the address the program enters at, the stack
@@ -26,23 +30,68 @@ pub struct Loaded {
     pub args: Args,
 }
 
-/// Load a static ELF64 image into a fresh address space: parse the image,
-/// build an address space from its `PT_LOAD` segments and the user stack,
-/// copy the file bytes in, and place `args` at the top of the new stack as
+/// A file that holds a program, which [`load_image`] reads a piece at a time.
+pub trait Image {
+    /// Read up to `buf.len()` bytes of the file at `offset` into `buf` and
+    /// return the number read, which may be fewer; zero is the end of the
+    /// file.  This may sleep.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize>;
+}
+
+/// A file that is in memory whole.
+impl Image for &[u8] {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        let start = usize::try_from(offset).unwrap_or(self.len()).min(self.len());
+        let n = buf.len().min(self.len() - start);
+        buf[..n].copy_from_slice(&self[start..start + n]);
+        Ok(n)
+    }
+}
+
+/// Read some of `image` at `offset` into `buf`, which is not empty, and return
+/// how much.  The end of the file is an error: only bytes the headers name are
+/// asked for.
+fn read_some(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    match image.read_at(offset, buf)? {
+        0 => Err(ERR_CUT_SHORT),
+        n => Ok(n),
+    }
+}
+
+/// Fill `buf` from `image` at `offset`, in as many reads as that takes.  The
+/// range must not wrap.
+fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        done += read_some(image, offset + done as u64, &mut buf[done..])?;
+    }
+    Ok(())
+}
+
+/// Load a static ELF64 image into a fresh address space: read and parse its
+/// headers, build an address space from its `PT_LOAD` segments and the user
+/// stack, read the file bytes in, and place `args` at the top of the new stack as
 /// an array of (pointer, length) pairs followed by the bytes themselves,
 /// the array below them and the stack pointer 16-byte aligned below both.
 /// A segment that executes becomes a text segment, mapped read-execute and
 /// never writable, and filled through the text path; every other segment
 /// becomes a data segment, mapped read-write and never executable, and the
 /// tail of one whose memory size exceeds its file size is left zeroed by
-/// the mapping.  On any failure the address space built so far is discarded
-/// with [`discard_aspace`] and the error returned.
-pub fn load_image(image: &[u8], args: &[&[u8]]) -> crate::Result<Loaded> {
-    let exec = Executable::parse(image, MACHINE)?;
+/// the mapping.
+///
+/// The file is read through one heap buffer of [`IOUNIT`] bytes, and no lock is
+/// held, so loads run side by side and one whose file does not answer holds up
+/// no other.  The size of a program is bounded only by the user address space
+/// and the free pages.  No address space is made until the headers have been
+/// read and found good.  On any failure the one built so far is discarded with
+/// [`discard_aspace`] and the error returned.
+pub fn load_image(image: &dyn Image, args: &[&[u8]]) -> crate::Result<Loaded> {
+    let mut buf = bounce_buffer(IOUNIT)?;
+    let exec = read_headers(image, &mut buf)?;
     let aspace = aspace_make().ok_or("load: cannot make the address space")?;
 
     let stack = Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
-    let result = build_address_space(aspace, &exec).and_then(|mut segments| {
+    let result = build_address_space(aspace, &exec, image, &mut buf).and_then(|mut segments| {
         push_bss(&mut segments)?;
         segments.push(stack).map_err(|_| "load: no segment slot left for the stack")?;
         if !aspace_map(aspace, stack.base, stack.size(), stack.perms) {
@@ -161,32 +210,68 @@ pub fn replace_image(loaded: Loaded, name: &[u8]) -> AddrSpace {
     })
 }
 
-/// Build the address space of a parsed image: map and fill one segment per
-/// `PT_LOAD`, and return the segments built.  The caller frees the address
-/// space on any error.
-fn build_address_space(aspace: AddrSpace, exec: &Executable) -> crate::Result<Segments> {
+/// Read the ELF header of `image` and then the program header table, wherever
+/// in the file it is, into `buf`, and parse them.  The table is no longer than
+/// `buf`, which holds [`IOUNIT`] bytes.
+fn read_headers(image: &dyn Image, buf: &mut [u8]) -> crate::Result<Executable> {
+    read_full(image, 0, &mut buf[..HEADER_LEN])?;
+    let header = Header::parse(&buf[..HEADER_LEN], MACHINE)?;
+    let table = &mut buf[..header.table_len()];
+    read_full(image, header.table_offset(), table)?;
+    Executable::parse(&header, table)
+}
+
+/// Build the address space of a parsed image: map one segment per `PT_LOAD`
+/// and fill it from `image` through `buf`, and return the segments built.  The
+/// caller frees the address space on any error.
+fn build_address_space(
+    aspace: AddrSpace,
+    exec: &Executable,
+    image: &dyn Image,
+    buf: &mut [u8],
+) -> crate::Result<Segments> {
     let mut segments = Segments::new();
-    for i in 0..exec.nloads() {
-        let load = exec.load(i).expect("the load index is below the load count");
+    for load in exec.loads() {
         let kind = if load.flags & PF_X != 0 { Kind::Text } else { Kind::Data };
         let perms = Perms::of(kind);
         let len = load.mem_size.next_multiple_of(PAGE_SIZE_4K);
         if !aspace_map(aspace, load.vaddr, len, perms) {
             return Err("load: cannot map the segment");
         }
-        let filled = if kind == Kind::Text {
-            fill_text(aspace, load)
-        } else {
-            aspace_copy_in(aspace, load.vaddr, load.bytes)
-        };
-        if !filled {
-            return Err("load: cannot fill the segment");
-        }
+        fill_segment(aspace, load, kind, image, buf)?;
         segments
             .push(Segment::new(kind, load.vaddr, load.vaddr + len, perms))
             .map_err(|_| "load: the segments do not fit")?;
     }
     Ok(segments)
+}
+
+/// Read the file bytes of `load` from `image` into its mapped pages, as many at
+/// a time as `buf` holds and a read gives.  A read may sleep and other processes
+/// run meanwhile, so each piece is in `buf` before `aspace` is touched.
+fn fill_segment(
+    aspace: AddrSpace,
+    load: &Load,
+    kind: Kind,
+    image: &dyn Image,
+    buf: &mut [u8],
+) -> crate::Result<()> {
+    let mut done = 0;
+    while done < load.file_size {
+        let most = buf.len().min(load.file_size - done);
+        let n = read_some(image, load.offset + done as u64, &mut buf[..most])?;
+        let addr = load.vaddr + done;
+        let filled = if kind == Kind::Text {
+            fill_text(aspace, addr, &buf[..n])
+        } else {
+            aspace_copy_in(aspace, addr, &buf[..n])
+        };
+        if !filled {
+            return Err("load: cannot fill the segment");
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 /// Push the empty data segment — the room a `brk` moves — at the top of
@@ -205,20 +290,19 @@ fn push_bss(segments: &mut Segments) -> crate::Result<()> {
         .map_err(|_| "load: no segment slot left for the data segment")
 }
 
-/// Fill the text of a load into the address space, one page at a time: the
-/// machine's text fill writes the bytes that fit in the page from the
-/// address on, so a load spanning several pages is filled page by page.
-/// Interrupts are masked across the fills, as the machine's text fill
-/// requires: it walks the loaded user table without masking them itself.
-fn fill_text(aspace: AddrSpace, load: elf::Load) -> bool {
+/// Write `bytes` into the text pages of the address space from `start` on, one
+/// page at a time: the machine's text fill writes no further than the end of
+/// the page.  Interrupts are masked across the fills, as the machine's text
+/// fill requires: it walks the loaded user table without masking them itself.
+fn fill_text(aspace: AddrSpace, start: usize, bytes: &[u8]) -> bool {
     let status = splhi();
     let mut filled = true;
     let mut offset = 0;
-    while filled && offset < load.bytes.len() {
-        let addr = load.vaddr + offset;
+    while filled && offset < bytes.len() {
+        let addr = start + offset;
         let page_top = (addr | (PAGE_SIZE_4K - 1)) + 1;
-        let chunk = (page_top - addr).min(load.bytes.len() - offset);
-        filled = aspace_fill_text(aspace, addr, &load.bytes[offset..offset + chunk]);
+        let chunk = (page_top - addr).min(bytes.len() - offset);
+        filled = aspace_fill_text(aspace, addr, &bytes[offset..offset + chunk]);
         offset += chunk;
     }
     splx(status);

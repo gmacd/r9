@@ -47,6 +47,8 @@ pub mod sleep;
 pub mod syscall;
 #[cfg(test)]
 mod testalloc;
+#[cfg(test)]
+mod testspace;
 pub mod umem;
 
 pub type Result<T> = core::result::Result<T, &'static str>;

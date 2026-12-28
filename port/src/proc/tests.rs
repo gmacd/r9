@@ -2,6 +2,8 @@ use super::exit::{close_files, collect_zombie, die};
 use super::sched::{pick_next, reap};
 use super::*;
 
+pub(crate) mod load;
+
 fn noop(_arg: usize) {}
 
 /// `kproc` gives each process a new pid, a free slot in the ready state

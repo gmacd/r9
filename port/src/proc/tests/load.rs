@@ -1,0 +1,315 @@
+//! Loading an image: from files that give it in pieces, that fail, that end
+//! early and that are not what they say.
+
+use std::boxed::Box;
+use std::cell::Cell;
+use std::vec;
+use std::vec::Vec;
+
+use super::*;
+use crate::arch::{preempt_after, test_aspace_number, test_loaded_aspace};
+use crate::dev::ERR_NOMEM;
+use crate::elf::{MACHINE, PF_R, PF_W, PF_X};
+use crate::mem::PAGE_SIZE_4K as PAGE;
+use crate::segment::{Kind, Segment, USTACK_SIZE, USTKTOP};
+use crate::syscall::IOUNIT;
+use crate::testalloc::{in_use, without_allocation};
+use crate::testspace::{self, Space, with_free_pages};
+
+/// The lengths of an ELF64 header and a program header.
+const HEADER: usize = 64;
+const PHDR: usize = 56;
+
+/// A program header field's place in its entry, and the header's own fields the
+/// tests spoil.
+const P_OFFSET: usize = 8;
+const P_VADDR: usize = 16;
+const P_FILESZ: usize = 32;
+const P_MEMSZ: usize = 40;
+const E_PHOFF: usize = 32;
+const E_PHNUM: usize = 56;
+
+/// A segment of a made-up program: its flags, its address, the bytes of it the
+/// file holds and its size in memory.
+pub(crate) type Part = (u32, usize, usize, usize);
+
+/// Byte `i` of segment `part` in the file.
+fn byte(part: usize, i: usize) -> u8 {
+    (i % 251 + i / PAGE + part) as u8
+}
+
+/// The file bytes of segment `part`, which are `len`.
+pub(crate) fn part_bytes(part: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|i| byte(part, i)).collect()
+}
+
+/// A program for this machine with the segments `parts`, which enters at
+/// `entry`: the header, `gap` bytes, the program headers and the segments' bytes
+/// one after another.
+pub(crate) fn program(entry: usize, gap: usize, parts: &[Part]) -> Vec<u8> {
+    let table = HEADER + gap;
+    let mut file = vec![0; table + parts.len() * PHDR];
+    file[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    file[16..18].copy_from_slice(&2u16.to_le_bytes());
+    file[18..20].copy_from_slice(&MACHINE.to_le_bytes());
+    put(&mut file, 24, entry);
+    put(&mut file, E_PHOFF, table);
+    file[54..56].copy_from_slice(&(PHDR as u16).to_le_bytes());
+    file[E_PHNUM..E_PHNUM + 2].copy_from_slice(&(parts.len() as u16).to_le_bytes());
+    for (i, &(flags, vaddr, file_size, mem_size)) in parts.iter().enumerate() {
+        let at = table + i * PHDR;
+        file[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        file[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+        let offset = file.len();
+        put(&mut file, at + P_OFFSET, offset);
+        put(&mut file, at + P_VADDR, vaddr);
+        put(&mut file, at + P_FILESZ, file_size);
+        put(&mut file, at + P_MEMSZ, mem_size);
+        file.extend(part_bytes(i, file_size));
+    }
+    file
+}
+
+/// Write `value` at `at` in `file` as the eight bytes of a field.
+fn put(file: &mut [u8], at: usize, value: usize) {
+    file[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+}
+
+/// Three segments whose file bytes end within a piece, at the end of a page and
+/// within a page that has more memory after it.
+const PARTS: [Part; 3] = [
+    (PF_R | PF_X, 0, 2 * IOUNIT + 100, 2 * IOUNIT + 100),
+    (PF_R, 8 * PAGE, PAGE, PAGE),
+    (PF_R | PF_W, 16 * PAGE, IOUNIT + 7, 5 * PAGE + 9),
+];
+
+/// A file whose reads give at most `most` bytes, and fail from `fails_at` on.
+/// Each is made with interrupts enabled, for at most [`IOUNIT`] bytes, and lets
+/// another process in before the bytes come and after.
+struct Slow<'a> {
+    bytes: &'a [u8],
+    most: usize,
+    fails_at: usize,
+}
+
+const BROKEN: &str = "the disk is broken";
+
+impl<'a> Slow<'a> {
+    fn new(bytes: &'a [u8], most: usize) -> Slow<'a> {
+        Slow { bytes, most, fails_at: usize::MAX }
+    }
+}
+
+impl Image for Slow<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        assert!(crate::arch::islo() && !buf.is_empty() && buf.len() <= IOUNIT);
+        crate::arch::splx(crate::arch::splhi());
+        let room = self.fails_at.saturating_sub(offset as usize);
+        if room == 0 {
+            return Err(BROKEN);
+        }
+        let len = buf.len().min(self.most).min(room);
+        let read = self.bytes.read_at(offset, &mut buf[..len]);
+        crate::arch::splx(crate::arch::splhi());
+        read
+    }
+}
+
+/// What a test compares of a loaded image, whose space it frees.
+fn taken(loaded: Loaded) -> (Vec<Segment>, usize, usize, usize, Space) {
+    let pages = testspace::pages(test_aspace_number(loaded.aspace));
+    discard_aspace(loaded.aspace);
+    (loaded.segments.iter().copied().collect(), loaded.entry, loaded.sp, loaded.argc, pages)
+}
+
+/// Check that `loaded` holds the bytes of `parts`, each with zeros after it to
+/// the end of its last page.
+fn check_parts(loaded: &Loaded, parts: &[Part]) {
+    let aspace = test_aspace_number(loaded.aspace);
+    for (i, &(_, vaddr, file_size, mem_size)) in parts.iter().enumerate() {
+        let mut bytes = part_bytes(i, file_size);
+        bytes.resize(mem_size.next_multiple_of(PAGE), 0);
+        assert!(testspace::bytes(aspace, vaddr, bytes.len()) == bytes, "segment {i}");
+    }
+}
+
+/// Run `f` as a user process, and check that its address space is loaded after
+/// it and that no other space, page or heap block is left.
+fn in_a_process(f: impl FnOnce()) {
+    let _guard = lock_for_test();
+    reset_for_test();
+    let own = crate::arch::aspace_make().expect("a space");
+    assert_eq!(kproc("other", noop, 0), 1);
+    let user = uproc("user", own, Segments::new(), 0, 0, None);
+    mach().current.store(user, Ordering::Relaxed);
+    crate::arch::aspace_switch(own);
+    let before = (testspace::usage(), in_use());
+    f();
+    assert_eq!((testspace::usage(), in_use()), before, "spaces and pages, heap");
+    assert_eq!(test_loaded_aspace(), Some(own));
+    reset_for_test();
+    crate::arch::aspace_free(own);
+}
+
+/// Check that a load of `image` fails with `err` and leaves nothing.
+fn refused(image: &dyn Image, err: &str) {
+    let own = test_loaded_aspace();
+    let before = (testspace::usage(), in_use());
+    assert_eq!(load_image(image, &[b"x"]).err(), Some(err));
+    assert_eq!((testspace::usage(), in_use()), before, "spaces and pages, heap");
+    assert_eq!(test_loaded_aspace(), own);
+}
+
+/// An image is loaded the same however few bytes each read gives, and wherever
+/// in the file its program headers are.
+#[test]
+fn short_reads_load_the_same_image() {
+    in_a_process(|| {
+        for gap in [0, 3 * IOUNIT + 1] {
+            let file = program(0x40, gap, &PARTS);
+            let load = |image: &dyn Image| {
+                let loaded = load_image(image, &[b"a", b"bc"]).expect("it loads");
+                check_parts(&loaded, &PARTS);
+                taken(loaded)
+            };
+            let whole = load(&&file[..]);
+            assert_eq!((whole.1, whole.3), (0x40, 2));
+            let kinds = [Kind::Text, Kind::Data, Kind::Data, Kind::Bss, Kind::Stack];
+            assert!(whole.0.iter().map(|segment| segment.kind).eq(kinds));
+            for most in [1, 7, PAGE - 1, 8168, usize::MAX] {
+                assert!(load(&Slow::new(&file, most)) == whole, "reads of {most}");
+            }
+        }
+    });
+}
+
+/// A file that ends early or fails in the header, in the program headers, or at
+/// the start, in the middle or at the last byte of any segment gives the error
+/// and leaves nothing.
+#[test]
+fn a_file_that_ends_or_fails_leaves_nothing() {
+    in_a_process(|| {
+        let file = program(0, 0, &PARTS);
+        let mut at = HEADER + PARTS.len() * PHDR;
+        let mut places = vec![0, 1, HEADER - 1, HEADER, HEADER + PHDR, at - 1];
+        for (_, _, len, _) in PARTS {
+            places.extend([at, at + 1, at + len / 2, at + len - 1]);
+            at += len;
+        }
+        assert_eq!(at, file.len());
+        for place in places {
+            for most in [PAGE - 1, usize::MAX] {
+                refused(&Slow::new(&file[..place], most), ERR_CUT_SHORT);
+                refused(&Slow { fails_at: place, ..Slow::new(&file, most) }, BROKEN);
+            }
+        }
+    });
+}
+
+/// Whichever page or heap allocation a load finds no memory for, nothing is left.
+#[test]
+fn a_load_without_memory_leaves_nothing() {
+    in_a_process(|| {
+        let file = program(0, 0, &PARTS);
+        let image = Slow::new(&file, usize::MAX);
+        without_allocation(0, || refused(&image, ERR_NOMEM));
+        let loaded = without_allocation(1, || load_image(&image, &[])).expect("one buffer");
+        let needed = taken(loaded).4.len();
+        assert_eq!(needed, 5 + 1 + 6 + USTACK_SIZE / PAGE);
+        for n in (0..14).chain([needed - 1]) {
+            let err =
+                if n < 12 { "load: cannot map the segment" } else { "load: cannot map the stack" };
+            with_free_pages(n, || refused(&image, err));
+        }
+        let loaded = with_free_pages(needed, || load_image(&image, &[]));
+        taken(loaded.expect("enough pages"));
+    });
+}
+
+/// A header that asks for what no program may have is refused before the file is
+/// read any further.
+#[test]
+fn a_bad_header_is_refused() {
+    in_a_process(|| {
+        let good = program(0, 0, &PARTS);
+        let phdr = |i: usize, field: usize| HEADER + i * PHDR + field;
+        let cases = [
+            (E_PHOFF, usize::MAX, "elf: program headers wrap"),
+            (E_PHOFF, usize::MAX - 3 * PHDR, ERR_CUT_SHORT),
+            (E_PHOFF, good.len(), ERR_CUT_SHORT),
+            (phdr(0, P_OFFSET), usize::MAX, "elf: segment file range wraps"),
+            (phdr(1, P_OFFSET), good.len(), ERR_CUT_SHORT),
+            (phdr(1, P_OFFSET), 1 << 63, ERR_CUT_SHORT),
+            (phdr(1, P_VADDR), usize::MAX, "elf: segment range wraps"),
+            (phdr(1, P_VADDR), USTKTOP, "elf: segment outside the user range"),
+            (phdr(1, P_VADDR), USTKTOP - PAGE, "load: no segment slot left for the stack"),
+            (phdr(1, P_VADDR), 8 * PAGE + 1, "load: cannot map the segment"),
+            (phdr(1, P_VADDR), PAGE, "elf: segments overlap"),
+            (phdr(1, P_FILESZ), PAGE + 1, "elf: segment file size exceeds memory size"),
+            (phdr(1, P_FILESZ), usize::MAX, "elf: segment file size exceeds memory size"),
+            (phdr(2, P_MEMSZ), usize::MAX, "elf: segment range wraps"),
+        ];
+        for (at, value, err) in cases {
+            let mut file = good.clone();
+            put(&mut file, at, value);
+            refused(&&file[..], err);
+        }
+        let mut many = good.clone();
+        many[E_PHNUM..E_PHNUM + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        refused(&&many[..], "elf: too many program headers");
+
+        let mut huge = good.clone();
+        put(&mut huge, phdr(2, P_MEMSZ), USTKTOP / 2);
+        with_free_pages(1000, || refused(&&huge[..], "load: cannot map the segment"));
+    });
+}
+
+/// A program is not refused for its size.
+#[test]
+fn a_large_program_loads() {
+    in_a_process(|| {
+        let parts =
+            [(PF_R | PF_X, 0, 5 << 20, 5 << 20), (PF_R | PF_W, 6 << 20, (1 << 20) + 5, 2 << 20)];
+        let file = program(0, 0, &parts);
+        let loaded = load_image(&Slow::new(&file, 8168), &[]).expect("it loads");
+        check_parts(&loaded, &parts);
+        taken(loaded);
+    });
+}
+
+/// Another process loads another image, start to end, wherever it can cut into a
+/// load, which includes every read: neither waits for the other or sees its
+/// bytes.
+#[test]
+fn two_loads_do_not_meet() {
+    std::thread_local! {
+        static OTHER: Cell<Option<Loaded>> = const { Cell::new(None) };
+    }
+    const OTHERS: [Part; 2] =
+        [(PF_R | PF_W, 0, 3 * PAGE, 3 * PAGE), (PF_R | PF_X, 9 * PAGE, IOUNIT + 1, 3 * PAGE)];
+    in_a_process(|| {
+        let file = program(0x10, 0, &PARTS);
+        let me = mach().current.load(Ordering::Relaxed);
+        for after in 0.. {
+            let other = Box::new(move || {
+                mach().current.store(1, Ordering::Relaxed);
+                let theirs = program(0x20, 0, &OTHERS);
+                let loaded = load_image(&Slow::new(&theirs, 1000), &[b"b"]);
+                OTHER.set(Some(loaded.expect("the other loads")));
+                mach().current.store(me, Ordering::Relaxed);
+            });
+            let load = || load_image(&Slow::new(&file, usize::MAX), &[b"a"]);
+            let (mine, cut_in) = preempt_after(after, other, load);
+            let (mine, theirs) = (mine.expect("it loads"), OTHER.take().expect("it ran"));
+            assert_eq!((mine.entry, theirs.entry), (0x10, 0x20));
+            check_parts(&mine, &PARTS);
+            check_parts(&theirs, &OTHERS);
+            taken(mine);
+            taken(theirs);
+            if !cut_in {
+                assert!(after > 8, "hardly a place to cut in");
+                break;
+            }
+        }
+    });
+}

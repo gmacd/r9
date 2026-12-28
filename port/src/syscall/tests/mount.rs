@@ -19,7 +19,7 @@ const PAIR: usize = 1536;
 
 /// Run `f` in a process that has a connection to a new server as descriptor 0,
 /// end the process, and check that nothing is left of any mount.
-fn in_a_process(f: impl FnOnce(&mut [u8], &Arc<Chan>)) {
+pub(super) fn in_a_process(f: impl FnOnce(&mut [u8], &Arc<Chan>)) {
     let _lock = crate::proc::lock_for_test();
     let mut page = [0u8; 2048];
     let fds = current_process_with(0, &mut page);
@@ -32,7 +32,7 @@ fn in_a_process(f: impl FnOnce(&mut [u8], &Arc<Chan>)) {
 }
 
 /// Mount the tree `aname` of the server at the other end of `fd` on `old`.
-fn mount_call(page: &mut [u8], fd: u64, old: &[u8], flags: u64, aname: &[u8]) -> u64 {
+pub(super) fn mount_call(page: &mut [u8], fd: u64, old: &[u8], flags: u64, aname: &[u8]) -> u64 {
     page[..old.len()].copy_from_slice(old);
     page[ANAME..ANAME + aname.len()].copy_from_slice(aname);
     let at = page.as_ptr() as u64;
@@ -52,12 +52,12 @@ fn close_call(fd: u64) {
 }
 
 /// The call that gave `result` must have failed with `err`.
-fn failed_with(result: u64, err: &str) {
+pub(super) fn failed_with(result: u64, err: &str) {
     assert_eq!((result, String::from_utf8(last_error()).expect("text")), (ERR, err.into()));
 }
 
 /// The number of fids the server at the other end of `conn` knows.
-fn live(conn: &Chan) -> usize {
+pub(super) fn live(conn: &Chan) -> usize {
     server(conn, |server| server.live())
 }
 
