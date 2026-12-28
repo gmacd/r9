@@ -97,13 +97,13 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// no other.  The size of a program is bounded only by the user address space
 /// and the free pages.  No address space is made until the headers have been
 /// read and the segments found to fit, and a page is mapped only when the bytes
-/// for it have come.  A load stops
-/// between two reads for whatever would interrupt a sleep, and fails with
-/// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): the exec returns to the old
-/// program, which is as it was, and there a process that was killed ends and one
-/// with a note takes it.  On
-/// any failure the space built so far is discarded with [`discard_aspace`] and
-/// the error returned.
+/// for it have come.  On any failure the space built so far is discarded with
+/// [`discard_aspace`] and the error returned.
+///
+/// A load stops between two reads for whatever would interrupt a sleep, and fails
+/// with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED).  The exec returns to the
+/// old program, which is as it was, and there a process that was killed ends and
+/// one with a note takes it.
 pub fn load_image(image: &dyn Image, args: &[&[u8]]) -> crate::Result<Loaded> {
     let mut buf = bounce_buffer(IOUNIT)?;
     let parsed = read_headers(image, &mut buf);

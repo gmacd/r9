@@ -397,6 +397,12 @@ impl Chan {
         })
     }
 
+    /// The lock the reads at the Chan's own offset take turns on.
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> &QLock<()> {
+        &self.reading
+    }
+
     /// Claim the Chan for the kernel, as the connection to a file server: from
     /// now on no process reads or writes it.  Fails while one does.
     pub(crate) fn claim(&self) -> crate::Result<()> {

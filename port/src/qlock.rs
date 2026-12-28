@@ -182,6 +182,18 @@ impl<T> QLock<T> {
         self.inner.with(|inner| inner.held)
     }
 
+    /// Take the free lock for a process that a test does without.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self) {
+        self.inner.with(|inner| assert!(!core::mem::replace(&mut inner.held, true)));
+    }
+
+    /// Free the lock that [`hold_for_test`](QLock::hold_for_test) took.
+    #[cfg(test)]
+    pub(crate) fn release_for_test(&self) {
+        self.release();
+    }
+
     /// Have the waiter `pid`, which a test unwound where it slept, take its turn if it
     /// has one, and give it up.
     #[cfg(test)]

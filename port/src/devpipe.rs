@@ -13,10 +13,11 @@
 //! A [`Rendez`] holds one sleeper, so the readers of a direction take turns
 //! on a sleeping lock held for a whole read, its sleep included, and the
 //! writers on another held for a whole write, which also keeps a write's
-//! bytes together.  The sleeps and the waits for a turn can be interrupted.  A process
-//! that must not stay asleep does not read either, though there is something: what is in
-//! the pipe is left for a reader that lives to use it.  A write that has room does not
-//! sleep and is not interrupted.
+//! bytes together.  The sleeps and the waits for a turn can be interrupted.  A read
+//! that is interrupted, while it waits for its turn, for data, or before it takes data
+//! that is there, takes nothing: the data stays for the next.  What a read has taken
+//! goes with the process when a kill comes after.  A write that has room does not sleep
+//! and is not interrupted.
 //!
 //! The pipes are a fixed table of [`NPIPES`], so making one allocates no
 //! ring and running out is an error, [`dev::ERR_NOMEM`].  The rings are a

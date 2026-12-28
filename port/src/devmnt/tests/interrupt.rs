@@ -103,8 +103,8 @@ fn an_interrupted_request_is_flushed() {
 }
 
 /// An interruption at every point of a request, with replies in pieces of any size:
-/// the request is answered or it is not, the next message starts where it should,
-/// and another process goes on with the session.
+/// the request is not sent, or it is answered or it is not, the next message starts
+/// where it should, and another process goes on with the session.
 #[test]
 fn an_interruption_anywhere_leaves_the_session_whole() {
     let _guard = setup();
@@ -115,6 +115,7 @@ fn an_interruption_anywhere_leaves_the_session_whole() {
             let root = mount(&conn);
             let session = session_of(&root).0;
             server(&conn, |server| server.piece = piece);
+            let before = server(&conn, |server| server.sent.len());
             if is_stalled {
                 stall(&conn);
                 when_idle(&conn, || {});
@@ -128,7 +129,10 @@ fn an_interruption_anywhere_leaves_the_session_whole() {
             );
             match name {
                 Ok(name) => assert_eq!((name.as_str(), flushes(&conn)), ("n1000", 0)),
-                Err(err) => assert_eq!((err, is_stalled), (ERR_INTERRUPTED, true)),
+                Err(err) => {
+                    let is_sent = server(&conn, |server| server.sent.len()) > before;
+                    assert_eq!((err, is_stalled || !is_sent), (ERR_INTERRUPTED, true));
+                }
             }
             assert_idle(&session);
             server(&conn, Server::resume);
@@ -702,4 +706,130 @@ fn an_interrupted_second_walk_fails_the_create() {
         }
     }
     assert!(was_second, "the second walk was not interrupted");
+}
+
+/// With every tag taken, a process that waits for one holds `writing`, and the flush
+/// that will free one goes past it.
+#[test]
+fn a_flush_goes_past_who_waits_for_a_tag() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let (session, fid) = session_of(&root);
+    stall(&conn);
+    let stat = T::Stat { fid };
+    let tags = [(); NTAG].map(|_| session.send(&stat, 0).expect("it is sent"));
+    let shared = Arc::clone(&session);
+    when_idle(&conn, move || {
+        assert!(as_process(B, A, || shared.send(&T::Stat { fid }, 0)).is_none());
+        assert!(shared.writing.is_held() && shared.tag_wait.is_sleeping());
+        kill_and_go_on(A);
+    });
+    assert_eq!(session.receive(tags[0]), Err(ERR_INTERRUPTED));
+    assert_eq!(flushes(&conn), 1);
+    assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
+    run(C);
+    session.writing.release_for_test();
+    server(&conn, Server::resume);
+    assert!(tags[1..].iter().all(|&tag| session.receive(tag).is_ok()));
+    assert_idle(&session);
+    drop((session, root));
+    assert_over(conn);
+}
+
+/// Have [`A`] do `op`, which needs `lock`, while another holds it, and kill it at
+/// every stop: it fails and leaves the lock alone, and then [`B`] can do `op`.
+fn is_interrupted_in_the_queue<T>(
+    name: &str,
+    lock: &QLock<T>,
+    op: impl Fn() -> Option<&'static str>,
+) {
+    for after in 0.. {
+        fresh();
+        lock.hold_for_test();
+        let (failed, cut) = preempt_after(after, || kill_and_go_on(A), &op);
+        assert_eq!(failed, Some(ERR_INTERRUPTED), "{name}");
+        assert!(lock.is_held(), "{name}");
+        lock.release_for_test();
+        run(B);
+        assert_eq!(op(), None, "{name}");
+        if !cut {
+            assert!(after > 0, "{name}");
+            return;
+        }
+    }
+}
+
+/// Each lock that is held over a wait for the server lets a killed waiter go.
+#[test]
+fn a_wait_for_a_turn_is_interrupted() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let (dir, file) = (open(&root, "d1", OREAD).unwrap(), open(&root, "f9", OREAD).unwrap());
+    let session = session_of(&root).0;
+    let listed = Mounted::of(&dir).expect("mounted").file;
+    is_interrupted_in_the_queue("starting", &session.starting, || Session::on(&conn).err());
+    is_interrupted_in_the_queue("writing", &session.writing, || name_of(&root).err());
+    is_interrupted_in_the_queue("listing", &listed.listing, || {
+        dev::read(&dir, 0, &mut [0; 1024]).err()
+    });
+    is_interrupted_in_the_queue("reading", file.turns(), || file.read_next(&mut [0; 8]).err());
+    assert_idle(&session);
+    drop((session, listed, dir, file, root));
+    assert_over(conn);
+}
+
+/// The last close of a directory does not wait for who reads its records.
+#[test]
+fn a_clunk_does_not_wait_for_a_listing() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let dir = open(&root, "d1", OREAD).expect("it opens");
+    let file = Mounted::of(&dir).expect("mounted").file;
+    file.listing.hold_for_test();
+    as_process(B, A, move || drop(dir)).expect("a clunk does not sleep");
+    assert_eq!(server(&conn, |server| server.live()), 1);
+    run(A);
+    drop((file, root));
+    assert_over(conn);
+}
+
+/// A process that is killed while it waits for its turn to read, at every stop, and gets
+/// the turn all the same, before or after the kill, sends nothing.
+#[test]
+fn a_dying_process_sends_nothing() {
+    let _guard = setup();
+    for (is_dir, kill_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        for after in 0.. {
+            fresh();
+            let conn = connection();
+            let root = mount(&conn);
+            let chan = open(&root, if is_dir { "d1" } else { "f9" }, OREAD).expect("it opens");
+            let sent = server(&conn, |server| server.sent.len());
+            chan.turns().hold_for_test();
+            let shared = Arc::clone(&chan);
+            let other = move || {
+                if kill_first {
+                    kill_for_test(A);
+                }
+                shared.turns().release_for_test();
+                kill_and_go_on(A);
+                at_next_switch(|| run(A));
+            };
+            let read = || chan.read_next(&mut [0; 1024]);
+            let (read, cut) = preempt_after(after, other, read);
+            assert_eq!(read, Err(ERR_INTERRUPTED));
+            assert_eq!(server(&conn, |server| server.sent.len()), sent, "it sent a request");
+            assert!(!chan.turns().is_held());
+            run(B);
+            drop((chan, root));
+            assert_over(conn);
+            if !cut {
+                assert!(after > 0);
+                break;
+            }
+        }
+    }
 }

@@ -289,9 +289,10 @@ impl State {
 /// clunk knows whether somebody will try again after it.  So the one process that
 /// waits for a tag, on `tag_wait`, holds it, and a tag whose message was not sent
 /// after all is given back by a process that holds it, when nobody can be waiting for
-/// one.  The process whose request has the tag `n` waits on `waits[n]`.  `state` is taken with none but
-/// the process table lock held, and nothing is woken, and only a file's own link
-/// locked, in a hold of it.
+/// one.  A flush must never take `writing`: the process that holds it may wait for
+/// the very tag that the flush is to free.  The process whose request has the tag
+/// `n` waits on `waits[n]`.  `state` is taken with none but the process table lock
+/// held, and nothing is woken, and only a file's own link locked, in a hold of it.
 pub(crate) struct Session {
     conn: Arc<Chan>,
     wire: &'static dyn Connection,
@@ -498,8 +499,10 @@ impl Session {
     }
 
     /// Send `request` and give its tag, for a [`receive`](Session::receive) that
-    /// must follow.  An error means that nothing was sent.
+    /// must follow.  An error means that nothing was sent.  A process that must not
+    /// stay asleep sends nothing, since it could not wait for the reply.
     fn send(&self, request: &T, room: usize) -> crate::Result<usize> {
+        crate::proc::check_interrupted()?;
         let len = request.encoded_len()?;
         if len > self.msize.load(Ordering::Relaxed) as usize {
             return Err(ERR_TOOLONG);
