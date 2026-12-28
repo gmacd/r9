@@ -13,7 +13,8 @@ const PIECE: usize = 8 * 1024;
 struct Options {
     command: Option<Vec<u8>>,
     is_login: bool,
-    is_interactive: bool,
+    /// What `-i` and `-I` say, if either is there.
+    is_interactive: Option<bool>,
     /// What `-c` doesn't take: a file and its arguments.
     operands: Vec<Vec<u8>>,
 }
@@ -69,8 +70,8 @@ impl Shell<'_> {
                         self.set_flag(letter, true);
                         break;
                     }
-                    b'i' => options.is_interactive = true,
-                    b'I' => options.is_interactive = false,
+                    b'i' => options.is_interactive = Some(true),
+                    b'I' => options.is_interactive = Some(false),
                     b'l' => options.is_login = true,
                     b'd' | b'e' | b'p' | b'r' | b's' | b'v' | b'V' | b'x' => {}
                     _ => return None,
@@ -103,7 +104,9 @@ impl Shell<'_> {
         let is_file = options.command.is_none() && !options.operands.is_empty();
         let own = options.operands.get(usize::from(is_file)..).unwrap_or_default();
         self.set_private(b"*", own.to_vec());
-        self.state.is_interactive = options.is_interactive;
+        self.state.is_interactive = options.is_interactive.unwrap_or_else(|| {
+            options.command.is_none() && options.operands.is_empty() && self.machine.is_console(0)
+        });
         for descriptor in OWN {
             if self.machine.copy(descriptor, descriptor).is_ok() {
                 self.state.inherited |= 1 << descriptor;
@@ -135,9 +138,6 @@ impl Shell<'_> {
 
     /// Run the profile, and then what the options say.
     fn input(&mut self, options: &Options) -> Run {
-        if self.state.is_interactive {
-            self.machine.claim_console();
-        }
         if options.is_login
             && let [home, ..] = self.variable(b"home")
         {
@@ -246,17 +246,29 @@ impl Shell<'_> {
         }
     }
 
+    /// Prompt, once the console's keys are for this shell: a program that it ran may have
+    /// taken them.
     fn prompt(&mut self, index: usize) {
         if self.state.is_interactive {
+            self.machine.claim_console();
             let prompt = self.variable(b"prompt").get(index).cloned().unwrap_or_default();
             let _ = self.machine.write(2, &prompt);
         }
     }
 
     /// Read once from standard input, and say whether there was anything.  An interrupt
-    /// drops what is there of a command.
+    /// drops what is there of a command, but not a line that this read got: it was typed
+    /// after the key, which drops what was typed before.
     fn read_more(&mut self, input: &mut Vec<u8>) -> Run<bool> {
         let start = input.len();
+        match self.note_at_prompt() {
+            Err(Stop::Interrupted) => {
+                input.clear();
+                let _ = self.machine.write(2, b"\n");
+                return Ok(true);
+            }
+            noted => noted?,
+        }
         loop {
             if input.try_reserve_exact(PIECE).is_err() {
                 self.fail(b"", &Error::new("out of memory"));
@@ -265,13 +277,9 @@ impl Shell<'_> {
             input.resize(start + PIECE, 0);
             let read = self.machine.read(0, &mut input[start..]);
             input.truncate(start + *read.as_ref().unwrap_or(&0));
-            let noted = match self.check_note() {
-                Err(Stop::Failed) => Ok(()),
-                noted => noted,
-            };
-            match (read, noted) {
+            match (read, self.note_at_prompt()) {
                 (_, Err(Stop::Interrupted)) => {
-                    input.clear();
+                    input.drain(..start);
                     let _ = self.machine.write(2, b"\n");
                     return Ok(true);
                 }
@@ -283,6 +291,15 @@ impl Shell<'_> {
                     return Err(Stop::Exit);
                 }
             }
+        }
+    }
+
+    /// Do what a note that came asks for, where there is no line that an error in its
+    /// function could end.
+    fn note_at_prompt(&mut self) -> Run {
+        match self.check_note() {
+            Err(Stop::Failed) => Ok(()),
+            noted => noted,
         }
     }
 

@@ -12,8 +12,13 @@ const LARGE: usize = 100 * 1024;
 /// The bytes of the file each of two processes writes at once with the other.
 const SHARED: usize = 48 * 1024;
 
-/// Run every check.  A `ramfs` is mounted on `/tmp` after them, for [`end`].
-pub fn check() {
+/// The pid of the process that runs the checks.
+static FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// Run every check.  A `ramfs` is mounted on `/tmp` after them, for [`end`].  The pid
+/// of this process is `own`.
+pub fn check(own: u64) {
+    FIRST.store(own, Ordering::Relaxed);
     run("/boot/bin/ramfs", &["-s"], "usage");
     run("/boot/bin/ramfs", &["-m", "0"], "usage");
     run("/boot/bin/ramfs", &[], "");
@@ -173,7 +178,9 @@ fn check_exec() {
 /// end of a pipe, so neither has written before both are there.
 fn check_two_writers() {
     let paths = ["/tmp/first", "/tmp/second"];
-    let Some(ends) = libr9::pipe() else { libr9::exits("init: the pipe of the writers failed") };
+    let Some(ends) = libr9::pipe() else {
+        libr9::exits("selftest: the pipe of the writers failed")
+    };
     let ends = [ends.0, ends.1];
     for (seed, path) in paths.into_iter().enumerate() {
         match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
@@ -190,7 +197,7 @@ fn check_two_writers() {
                 libr9::exits(if read_file(path) == data { "ok" } else { "wrong bytes" })
             }
             Some(libr9::Forked::Parent(_)) => {}
-            None => libr9::exits("init: the fork of a writer failed"),
+            None => libr9::exits("selftest: the fork of a writer failed"),
         }
     }
     expect(ends.into_iter().all(libr9::close), "the writers' pipe did not close");
@@ -280,7 +287,7 @@ fn check_ends_with_name_space() {
             libr9::exits(if servers().len() == before.len() + 1 { "ok" } else { "no server" })
         }
         Some(libr9::Forked::Parent(_)) => {}
-        None => libr9::exits("init: the fork for a private ramfs failed"),
+        None => libr9::exits("selftest: the fork for a private ramfs failed"),
     }
     let mut buf = [0; AWAIT_BUF_LEN];
     let msg = libr9::await_child(&mut buf);
@@ -314,8 +321,8 @@ fn check_posted() {
     wait_for_servers(&[]);
 }
 
-/// The pids of the processes called `ramfs`, which are servers when no command is
-/// running.
+/// The pids of the processes called `ramfs` that are younger than [`FIRST`], which are
+/// servers when no command is running.  One that serves the shell is older.
 fn servers() -> Vec<u64> {
     let mut pids = Vec::new();
     let mut buf = [0; STAT_BUF_LEN];
@@ -324,7 +331,7 @@ fn servers() -> Vec<u64> {
     expect(read.is_some() && libr9::close(dir), "/proc was not read");
     let is_server =
         |pid: &u64| process(*pid, &mut [0; PROC_BUF_LEN]).is_some_and(|(name, ..)| name == "ramfs");
-    pids.retain(is_server);
+    pids.retain(|pid| *pid > FIRST.load(Ordering::Relaxed) && is_server(pid));
     pids
 }
 

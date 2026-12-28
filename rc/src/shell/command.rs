@@ -98,7 +98,7 @@ impl Shell<'_> {
                 let started = self.start(Task::Command(command), &[]);
                 let pid = self.require(b"", started)?;
                 self.expect(pid, false);
-                let status = self.wait_for(pid)?;
+                let status = self.wait_for(pid, false)?;
                 self.set_status(&status);
                 self.check_failure()
             }
@@ -264,7 +264,7 @@ impl Shell<'_> {
         }
         let mut statuses = Vec::new();
         for pid in pids {
-            statuses.push(self.wait_for(pid)?);
+            statuses.push(self.wait_for(pid, false)?);
         }
         match failure {
             Some(error) => Err(self.give_up(b"", &error)),
@@ -411,7 +411,7 @@ impl Shell<'_> {
         let started = self.start(Task::Program { name, path: &path, arguments }, &[]);
         let pid = self.require(name, started)?;
         self.expect(pid, false);
-        let status = self.wait_for(pid)?;
+        let status = self.wait_for(pid, false)?;
         self.set_status(&status);
         Ok(())
     }

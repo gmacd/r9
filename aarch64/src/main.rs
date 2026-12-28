@@ -207,7 +207,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 }
 
 /// The first kernel process: run the self-tests, then load `init` from the
-/// boot archive, which echoes the console lines itself, and wait for it to
+/// boot archive, which keeps a shell on the console, and wait for it to
 /// exit.  [`boot_main`] creates it and becomes the scheduler.
 fn boot_process(_arg: usize) {
     scheduler_selftest();
@@ -235,17 +235,18 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
     ))
 }
 
-/// The message init exits with when all it did went well.
-const INIT_OK: &str = "init: 4 children ok";
+/// The message init exits with when a shell asked it to stop.
+const INIT_OK: &str = "init: halt";
 
 /// Load the `bin/init` entry of the boot archive as a user process with
 /// the console as its descriptors 0, 1 and 2 and the one argument `init`,
 /// wait for it to exit, and print the message it exited with: the reason
 /// the process table keeps for it.  When that is [`INIT_OK`], the used bytes
 /// of the page allocator and of the kernel heap must have returned to where
-/// they began: init collects its children before it exits so, and a child that
+/// they began: init ends every other process before it exits so, and one that
 /// leaks a page of its fork, or a reference that keeps a Chan, a descriptor
-/// group or a name-space group on the heap, fails the boot check.  An init
+/// group or a name-space group on the heap, fails the boot check.  The last line
+/// printed says that they have.  An init
 /// that ended in any other way, killed or by a failed check, may leave
 /// children and files behind, so then the one line `init died: <reason>` is
 /// all there is.
@@ -293,6 +294,7 @@ fn boot_init() {
         start_heap,
         "init: heap bytes did not return to {start_heap:#x}"
     );
+    println!("init: all memory was given back");
 }
 
 /// The scheduler self-test's shared state: the buffer the two letter

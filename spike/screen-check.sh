@@ -1,6 +1,6 @@
 #!/bin/sh
-# Boot the aarch64 kernel on QEMU's raspi4b, wait until `screentest` has drawn,
-# and compare a screenshot with the pattern it should draw.
+# Boot the aarch64 kernel on QEMU's raspi4b, run `screentest` from the shell, wait
+# until it has drawn, and compare a screenshot with the pattern it should draw.
 # usage: screen-check.sh
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -9,13 +9,14 @@ dir=$(mktemp -d)
 limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 args=$(cargo xtask qemu-args --arch aarch64 --machine raspi4b) || exit 1
-set -- $(echo "$args" | sed "s|-serial stdio|-serial file:$dir/log|")
+set -- $args
 
-mkfifo "$dir/monitor"
-qemu-system-aarch64 "$@" -display none -monitor stdio -kernel "$kernel" \
-    <"$dir/monitor" >"$dir/qemu" 2>&1 &
+mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"
+qemu-system-aarch64 "$@" -display none -monitor "pipe:$dir/monitor" -kernel "$kernel" \
+    <"$dir/keys" >"$dir/log" 2>&1 &
 pid=$!
-exec 3>"$dir/monitor"
+exec 4>"$dir/keys"
+exec 3>"$dir/monitor.in"
 
 # Wait until the command given succeeds.
 wait_for() {
@@ -43,7 +44,9 @@ pattern() {
 }
 
 status=1
-if ! wait_for grep -qF 'screentest: drew 640x480' "$dir/log"; then
+if ! wait_for grep -qF 'init: starting rc' "$dir/log"; then
+    echo "screen-check: no shell was started"
+elif ! { echo screentest >&4; wait_for grep -qF 'screentest: drew 640x480' "$dir/log"; }; then
     echo "screen-check: nothing was drawn"
 else
     echo "screendump $dir/shot.ppm" >&3
@@ -66,7 +69,7 @@ else
 fi
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
-exec 3>&-
+exec 3>&- 4>&-
 if [ $status -ne 0 ]; then
     echo "---- console ----"; cat "$dir/log"
     [ -n "${KEEP_SHOT:-}" ] && cp "$dir/shot.ppm" "$KEEP_SHOT"

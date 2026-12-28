@@ -20,11 +20,11 @@ pub fn check() {
     check_held();
 }
 
-/// End init, saying that `what` went wrong, unless `is_right`.
+/// End the program, saying that `what` went wrong, unless `is_right`.
 fn expect(is_right: bool, what: &str) {
     if !is_right {
-        libr9::eprintln!("init: interrupt: {what}");
-        libr9::exits("init: a check of interruption failed");
+        libr9::eprintln!("selftest: interrupt: {what}");
+        libr9::exits("selftest: a check of interruption failed");
     }
 }
 
@@ -36,7 +36,7 @@ pub(super) fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
             libr9::exits("not blocked")
         }
         Some(libr9::Forked::Parent(pid)) => pid,
-        None => libr9::exits("init: the fork for a check of interruption failed"),
+        None => libr9::exits("selftest: the fork for a check of interruption failed"),
     }
 }
 
@@ -58,7 +58,7 @@ fn kill_asleep(pid: u64) {
 
 /// A child that reads an empty pipe, which stays open.
 fn check_pipe() {
-    let Some((r, w)) = libr9::pipe() else { libr9::exits("init: a pipe was not made") };
+    let Some((r, w)) = libr9::pipe() else { libr9::exits("selftest: a pipe was not made") };
     kill_asleep(child(0, || {
         let _ = libr9::read(r, &mut [0; 8]);
     }));
@@ -74,7 +74,7 @@ fn check_pipe() {
 /// is written then.
 fn check_queued_reader() {
     for offset in [-1, 0] {
-        let Some((r, w)) = libr9::pipe() else { libr9::exits("init: a pipe was not made") };
+        let Some((r, w)) = libr9::pipe() else { libr9::exits("selftest: a pipe was not made") };
         let [_, second] = [(); 2].map(|_| {
             let pid = child(0, || {
                 let mut buf = [0; 8];
@@ -109,7 +109,7 @@ fn check_sleep() {
 /// before its last reply is written, which is no failure.
 fn check_held() {
     let (Some((ours, theirs)), Some((held, holds))) = (libr9::pipe(), libr9::pipe()) else {
-        libr9::exits("init: the pipes of a held server were not made")
+        libr9::exits("selftest: the pipes of a held server were not made")
     };
     let flags = libr9::RFFDG | libr9::RFCNAMEG;
     child(flags, || {

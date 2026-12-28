@@ -9,7 +9,8 @@ qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
 user: self-test ok
-init: hello
+init: starting rc
+selftest: hello
 cat: stdin: bad file descriptor
 heap: ok
 dup: ok
@@ -33,7 +34,7 @@ ramfs: directory ok
 ramfs: remove ok
 ramfs: large file ok
 ramfs: cat ok
-init: /tmp/missing: file does not exist
+selftest: /tmp/missing: file does not exist
 ramfs: exec ok
 ramfs: two writers ok
 ramfs: rename ok
@@ -60,13 +61,13 @@ notes: default ok
 notes: held ok
 notes: written by the exit of a handler
 notes: exits ok
-init: note handler: cannot allocate or free
+selftest: note handler: cannot allocate or free
 notes: wrong handlers ok
 notes: closed pipe ok
 notes: kill ok
 notes: own note in a handler ok
 notes: write goes on ok
-notes: init goes on ok
+notes: selftest goes on ok
 wc: ok
 mkdir: ok
 rm: ok
@@ -106,7 +107,7 @@ flip: ok
 screentest: drew
 cons: pid ok
 cons: time ok
-init: echoes each line until ^D
+selftest: echoes each line until ^D
 ping
 echo: ping
 wrong\0010 \0010\0010 \0010\0010 \0010\0010 \0010\0010 \0010pg\0010 \0010ing
@@ -122,4 +123,24 @@ cons: raw mode ok
 cons: type gone and ^C
 gone^C
 cons: interrupt ok
-init: exited: init: 4 children ok
+selftest: ok
+pipeline 1
+script a b
+x is mine
+in the foreground
+!not ended
+after an interrupt
+!file does not exist
+after a dropped line
+the background goes on
+killed in the background
+in ed
+echo script $*
+?
+echo edited $*
+edited c
+init: rc ended
+x is gone
+!init: rc ended
+init: exited: init: halt
+init: all memory was given back

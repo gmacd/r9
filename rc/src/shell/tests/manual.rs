@@ -351,7 +351,7 @@ fn builtins_are_as_the_manual_says() {
         ("flag e +; false; echo no", "", "", "false"),
         ("flag e +; flag e -; false; echo yes", "yes\n", "", ""),
         ("rfork s; echo $status", "\n", "", ""),
-        ("rfork n; echo $status", "bad flags\n", "rc: rfork: bad flags\n", ""),
+        ("rfork n; echo $status", "\n", "", ""),
         ("rfork q", "", "rc: rfork: bad flags\n", "bad flags"),
         ("whatis cd", "builtin cd\n", "", ""),
         ("whatis echo", "/bin/echo\n", "", ""),

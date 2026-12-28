@@ -140,7 +140,7 @@ fn time() -> [i64; 4] {
         let field = text.get(at..at + width).and_then(|field| core::str::from_utf8(field).ok());
         at += width;
         let number = field.and_then(|field| field.strip_suffix(' ')?.trim_start().parse().ok());
-        number.unwrap_or_else(|| libr9::exits("init: /dev/time is not four numbers"))
+        number.unwrap_or_else(|| libr9::exits("selftest: /dev/time is not four numbers"))
     })
 }
 

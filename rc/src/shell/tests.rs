@@ -17,7 +17,8 @@ enum Open {
     Null,
     Reader(Bytes),
     Writer(Bytes),
-    /// Standard input, by what each read gives.  A piece that starts with ^ is a note.
+    /// Standard input, by what each read gives.  A piece that starts with ^ is a note, and
+    /// what comes after its line is read all the same.
     Pieces(Rc<RefCell<VecDeque<Vec<u8>>>>),
     File {
         path: String,
@@ -60,6 +61,9 @@ struct Fake {
     errors: Bytes,
     /// How many children can still be started.
     children_left: usize,
+    is_on_console: bool,
+    /// How many times a shell took the console's keys.
+    claims: usize,
 }
 
 const PROGRAMS: [&str; 16] = [
@@ -104,7 +108,17 @@ impl Fake {
             waiting: Vec::new(),
         };
         let notes = VecDeque::new();
-        Fake { process, files, notes, last_pid: 1, output, errors, children_left: 1000 }
+        Fake {
+            process,
+            files,
+            notes,
+            last_pid: 1,
+            output,
+            errors,
+            children_left: 1000,
+            is_on_console: false,
+            claims: 0,
+        }
     }
 
     fn path(&self, path: &[u8]) -> Result<String, Error> {
@@ -327,8 +341,14 @@ impl Machine for Fake {
                 let mut pieces = pieces.borrow_mut();
                 let Some(mut piece) = pieces.pop_front() else { return Ok(0) };
                 if piece.starts_with(b"^") {
-                    self.notes.push_back(piece.split_off(1));
-                    return Err(Error::new("interrupted"));
+                    let end = piece.iter().position(|&byte| byte == b'\n');
+                    let rest = piece.split_off(end.map_or(piece.len(), |end| end + 1));
+                    let note = piece.strip_suffix(b"\n").unwrap_or(&piece);
+                    self.notes.push_back(note[1..].to_vec());
+                    if rest.is_empty() {
+                        return Err(Error::new("interrupted"));
+                    }
+                    piece = rest;
                 }
                 let len = piece.len().min(buffer.len());
                 buffer[..len].copy_from_slice(&piece[..len]);
@@ -444,7 +464,8 @@ impl Machine for Fake {
     }
 
     fn rfork(&mut self, letters: &[u8]) -> Result<(), Error> {
-        if letters == b"s" { Ok(()) } else { Err(Error::new("bad flags")) }
+        let is_known = letters.iter().all(|letter| b"nNeEsfF".contains(letter));
+        if is_known { Ok(()) } else { Err(Error::new("bad flags")) }
     }
 
     fn environment(&mut self) -> Result<Vec<Entry>, Error> {
@@ -465,7 +486,13 @@ impl Machine for Fake {
         Ok(())
     }
 
-    fn claim_console(&mut self) {}
+    fn claim_console(&mut self) {
+        self.claims += 1;
+    }
+
+    fn is_console(&mut self, descriptor: u32) -> bool {
+        descriptor == 0 && self.is_on_console
+    }
 
     fn take_note(&mut self) -> Option<Vec<u8>> {
         self.notes.pop_front()
@@ -965,7 +992,9 @@ fn builtins_run() {
         ("flag 1", "", "rc: flag: bad flag\n", "bad flag"),
         ("flag c", "", "", ""),
         ("rfork s; args $status", "<>\n", "", ""),
-        ("rfork; echo $status", "bad flags\n", "rc: rfork: bad flags\n", ""),
+        ("rfork; echo $status", "\n", "", ""),
+        ("rfork nNeEsfF; echo $status", "\n", "", ""),
+        ("rfork m; echo $status", "bad flags\n", "rc: rfork: bad flags\n", ""),
         ("shift; echo $*; shift; args $*; shift; args $status", "two\n\n<>\n", "", ""),
         ("*=(a b c); shift 2; echo $*; shift 9; args $*", "c\n\n", "", ""),
         ("shift 0; echo $*", "one two\n", "", ""),
@@ -1162,6 +1191,8 @@ fn arguments_choose_the_input() {
         (&["-i"], &["prompt=(a b)\n", "{\n", "}\n"], ("", "% aba", "")),
         (&["-i"], &["prompt=()\n", "{\n", "}\n"], ("", "% ", "")),
         (&["-i"], &["{\n", "^interrupt", "echo a\n"], ("a\n", "%  \n% % ", "")),
+        (&["-i"], &["{\n", "^interrupt\necho a\n"], ("a\n", "%  \n% ", "")),
+        (&["-i"], &["^interrupt", "^interrupt", "echo a\n"], ("a\n", "% \n% \n% % ", "")),
         (&["-i"], &["x=1; note interrupt; echo no\n", "echo $x\n"], ("1\n", "% \n% % ", "")),
         (
             &["-i"],
@@ -1194,6 +1225,44 @@ fn arguments_choose_the_input() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// A shell that reads its commands from the console prompts, and takes the keys for each
+/// prompt.  `-i` has any other do so, and `-I` none.
+#[test]
+fn a_shell_on_the_console_is_interactive() {
+    for (arguments, is_on_console, claims) in [
+        (&[][..], true, 3),
+        (&[], false, 0),
+        (&["-i"], false, 3),
+        (&["-I"], true, 0),
+        (&["-c", "true"], true, 0),
+        (&["script"], true, 0),
+    ] {
+        let mut fake = Fake::new(&["true\n", "true\n"]);
+        fake.is_on_console = is_on_console;
+        let (_, errors, _) = outcome(&mut fake, arguments);
+        assert_eq!((fake.claims, errors), (claims, "% ".repeat(claims)), "{arguments:?}");
+    }
+}
+
+/// An interrupt that comes during a foreground command does not end the wait for it.
+#[test]
+fn an_interrupted_command_is_waited_for() {
+    for script in ["note interrupt\n", "@ note interrupt\n", "note interrupt | cat\n"] {
+        let mut fake = Fake::new(&[script]);
+        outcome(&mut fake, &["-i"]);
+        assert!(fake.process.ended.is_empty(), "{script}");
+    }
+}
+
+/// The shell sees a note that came after its last command before it reads a line.
+#[test]
+fn a_note_before_a_read_loses_no_line() {
+    let mut fake = Fake::new(&["echo a\n"]);
+    fake.notes.push_back(b"interrupt".to_vec());
+    let found = outcome(&mut fake, &["-i"]);
+    assert_eq!(found, ("a\n".into(), "% \n% % ".into(), "".into()));
 }
 
 #[test]

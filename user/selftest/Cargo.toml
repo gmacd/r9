@@ -1,0 +1,8 @@
+[package]
+name = "selftest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libr9 = { path = "../libr9" }
+memfs = { path = "../../memfs" }

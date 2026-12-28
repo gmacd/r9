@@ -8,10 +8,8 @@
 //! argument that is not text.  The kernel takes 63 arguments of 8 KiB together, and a
 //! variable of 8 KiB.
 //!
-//! - A program that is a script with `#!` can't be executed yet: `rc file` and `. file`
-//!   run one.
-//! - `rfork s` works.  The kernel refuses the other letters without a child.
-//! - `-i` claims the console through `/dev/consctl`, if there is one.
+//! An interactive shell takes the console's interrupt key for the note group that it is in
+//! before each prompt.  `rfork` refuses `m`, which the kernel has nothing for.
 
 #![no_std]
 #![no_main]
@@ -235,9 +233,13 @@ impl Machine for System {
     }
 
     fn claim_console(&mut self) {
-        let _ = libr9::new_note_group();
-        let _ = File::open("/dev/consctl", libr9::OWRITE)
-            .and_then(|console| console.write(b"notegroup"));
+        let _ =
+            File::open("#c/consctl", libr9::OWRITE).and_then(|console| console.write(b"notegroup"));
+    }
+
+    fn is_console(&mut self, descriptor: u32) -> bool {
+        let stat = borrowed(descriptor).stat();
+        stat.is_ok_and(|stat| stat.ty == u16::from(b'c') && stat.name == "cons")
     }
 
     fn take_note(&mut self) -> Option<Vec<u8>> {

@@ -122,7 +122,7 @@ impl Shell<'_> {
     /// `wait [pid]`.  The status is that of the command, or empty for all of them.
     fn wait(&mut self, arguments: &[Vec<u8>]) -> Run {
         let Some(argument) = arguments.first() else {
-            while self.wait_for_any()? {}
+            while self.wait_for_any(true)? {}
             self.state.children.retain(|child| !child.is_background);
             self.set_status(b"");
             return Ok(());
@@ -134,7 +134,7 @@ impl Shell<'_> {
             self.fail(b"wait", &Error::new("no such child"));
             return Ok(());
         };
-        let status = self.wait_for(pid)?;
+        let status = self.wait_for(pid, true)?;
         self.set_status(&status);
         Ok(())
     }

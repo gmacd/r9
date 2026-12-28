@@ -53,17 +53,18 @@
 //!
 //! # Notes
 //!
-//! The shell looks for a note before each command and when a wait is interrupted.  If
-//! there is a function `sigint`, `sighup`, `sigalrm` or `sigfpe` for it, that runs when
-//! the command is over, with the descriptors that the next one has, and the shell goes
-//! on.  Otherwise an interactive shell gives up what it does for an `interrupt`, and any
-//! other ends with the note as its status.  `sigexit` runs when the shell ends, but not
-//! when a child does.
+//! The shell looks for a note before each command, before it reads standard input, and
+//! when `wait` is interrupted.  A foreground command gets the console's notes too, and the
+//! shell waits until it ends, as it may handle them.  If there is a function `sigint`,
+//! `sighup`, `sigalrm` or `sigfpe` for a note, that runs when the command is over, with
+//! the descriptors that the next one has, and the shell goes on.  Otherwise an interactive
+//! shell gives up what it does for an `interrupt`, and any other ends with the note as its
+//! status.  `sigexit` runs when the shell ends, but not when a child does.
 //!
-//! Three things are left as they are.  A note that comes just before a read of standard
-//! input is seen only after that read, whose input is then dropped.  When two notes with
-//! no function come at once the second ends `sigexit`.  The shell remembers each command
-//! with `&` until a `wait` asks for it, so a loop that makes them without end grows.
+//! Three things are left as they are.  A note that comes between the last look and the
+//! read of standard input is seen only after that read, whose line then runs.  When two
+//! notes with no function come at once the second ends `sigexit`.  The shell remembers each
+//! command with `&` until a `wait` asks for it, so a loop that makes them without end grows.
 //!
 //! # Built-ins
 //!
@@ -92,8 +93,9 @@
 //! `-c`, `-e`, `-i`, `-I`, `-l`, `-s`, `-v` and `-x` are the manual's; `-d`, `-m`, `-p`,
 //! `-r` and `-V` do nothing.  `-e`, and `-s`, look at every simple command, pipeline and
 //! `@`, outside of conditions, `!`, and what is left of `&&` and `||`.  `-x` prints a
-//! command after its words are evaluated, without its redirections.  Only `-i` makes a
-//! shell interactive: it prompts on descriptor 2, and goes on after an error of syntax.
+//! command after its words are evaluated, without its redirections.  A shell with `-i` is
+//! interactive, and so is one that reads its commands from the console without `-I`: it
+//! prompts on descriptor 2, and goes on after an error of syntax.
 
 mod builtin;
 mod command;
@@ -158,8 +160,11 @@ pub trait Machine: Directories {
     /// Write the entry `name` of the environment, or remove it if there is one.
     fn set_environment(&mut self, name: &[u8], value: Option<&[u8]>) -> Result<(), Error>;
 
-    /// Have the notes that the console's keys make go to this shell and its children.
+    /// Have the notes that the console's keys make go to this shell's note group.
     fn claim_console(&mut self);
+
+    /// Whether the open file `descriptor` is the console.
+    fn is_console(&mut self, descriptor: u32) -> bool;
 
     /// A note that came since the last call.
     fn take_note(&mut self) -> Option<Vec<u8>>;
@@ -611,13 +616,15 @@ impl Shell<'_> {
         self.state.children.push(Child { pid, status: None, is_background });
     }
 
-    /// Wait for an expected child to end, and return its status.
-    fn wait_for(&mut self, pid: u64) -> Run<Vec<u8>> {
+    /// Wait for an expected child to end, and return its status.  An interrupt gives up the
+    /// wait only if the child `is_background`: any other gets the note too, and the
+    /// terminal is its own until it ends, which it need not do.
+    fn wait_for(&mut self, pid: u64, is_background: bool) -> Run<Vec<u8>> {
         loop {
             if let Some(status) = self.take_status(pid) {
                 return Ok(status);
             }
-            if !self.wait_for_any()? {
+            if !self.wait_for_any(is_background)? {
                 self.state.children.retain(|child| child.pid != pid);
                 return Ok(b"no such child".to_vec());
             }
@@ -631,12 +638,13 @@ impl Shell<'_> {
         self.state.children.remove(place).status
     }
 
-    /// Wait until a child ends or a note comes.  Return false if there was no child.
-    fn wait_for_any(&mut self) -> Run<bool> {
+    /// Wait until a child ends or a note comes, and do what the note asks for if this
+    /// `can_give_up`.  Return false if there was no child.
+    fn wait_for_any(&mut self, can_give_up: bool) -> Run<bool> {
         match self.machine.wait() {
             Ok(Waited::Ended(pid, status)) => self.keep_status(pid, status),
             Ok(Waited::Interrupted) => {
-                if self.is_given_up() {
+                if self.is_given_up() && can_give_up {
                     self.check_note()?;
                 }
             }

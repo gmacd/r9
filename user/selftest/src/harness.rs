@@ -72,13 +72,13 @@ fn try_capture(path: &str, args: &[&str], stdin: &[u8]) -> Result<Ran, Error> {
     Ok(Ran { pid: ended.pid, output, errors, status: ended.status })
 }
 
-/// End init, saying where and that `what` went wrong, unless `is_right`.
+/// End the program, saying where and that `what` went wrong, unless `is_right`.
 #[track_caller]
 pub fn expect(is_right: bool, what: &str) {
     if !is_right {
         let at = Location::caller();
-        libr9::eprintln!("init: {}:{}: {what}", at.file(), at.line());
-        libr9::exits("init: a check failed");
+        libr9::eprintln!("selftest: {}:{}: {what}", at.file(), at.line());
+        libr9::exits("selftest: a check failed");
     }
 }
 
@@ -120,5 +120,5 @@ fn read_to_end(file: File) -> Result<Vec<u8>, Error> {
 
 /// `bytes` as text, which all that a command prints is.
 fn text(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|_| libr9::exits("init: a program printed no text"))
+    String::from_utf8(bytes).unwrap_or_else(|_| libr9::exits("selftest: a program printed no text"))
 }

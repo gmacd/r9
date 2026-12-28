@@ -448,7 +448,7 @@ fn check_ls_columns() {
     prints("ls", &["-lF", "c"], &lines.concat());
     prints("ls", &["-ld", "c"], &long("d-rwxr-xr-x", 0, "c"));
 
-    let Ok(stat) = path_stat("c/m") else { libr9::exits("init: c/m is not there") };
+    let Ok(stat) = path_stat("c/m") else { libr9::exits("selftest: c/m is not there") };
     let qid = format!("({:016x} {} 80)", stat.qid.path, stat.qid.version);
     prints("ls", &["-dq", "c/m"], &format!("{qid} c/m\n"));
     let line = long("d-rwxr-xr-x", 0, "m");
