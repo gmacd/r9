@@ -163,6 +163,8 @@ pub extern "C" fn main9(dtb_va: usize) {
 extern "C" fn boot_main(dtb_va: usize) -> ! {
     let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
 
+    pagealloc::init_page_counts();
+
     psci::init(&dt);
     watchdog::init(&dt);
     let rp1 = pcie::init(&dt);
@@ -219,6 +221,7 @@ fn boot_process(_arg: usize) {
     qlock_selftest();
     preempt_selftest();
     addrspace_selftest();
+    aspace::selftest();
     user_selftest();
     boot_init();
 }

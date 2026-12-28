@@ -1,7 +1,7 @@
 use super::sched::proc_start;
 use super::*;
 use crate::arch::{
-    Copied, aspace_copy_pages, aspace_make, fork_state, fork_state_free, kstack_alloc,
+    Forked, aspace_fork_pages, aspace_make, fork_state, fork_state_free, kstack_alloc,
 };
 use crate::devroot;
 
@@ -207,19 +207,19 @@ pub fn regroup(flags: u64) -> crate::Result<()> {
     Ok(())
 }
 
-/// Copy `from`, the running process's address space, into a new one, or give `None`
-/// with nothing left of it when the machine has no space or page for it.  The machine
-/// copies a few pages at a time and interrupts come in between, so a large program holds
-/// off nobody.  Neither space changes meanwhile: the process is in this call, and nobody
-/// else knows the new one.
-fn copy_aspace(from: AddrSpace) -> Option<AddrSpace> {
+/// Make a new address space with the pages of `from`, the running process's, each of
+/// which is copied when one of them first writes it, or give `None` with nothing left of
+/// it when the machine has no space or page for it.  The machine takes a few pages at a
+/// time and interrupts come in between, so a large program holds off nobody.  Neither
+/// space changes meanwhile: the process is in this call, and nobody else knows the new one.
+fn fork_aspace(from: AddrSpace) -> Option<AddrSpace> {
     let to = aspace_make()?;
     let mut at = 0;
     loop {
-        match aspace_copy_pages(from, to, at) {
-            Copied::To(next) => at = next,
-            Copied::All => return Some(to),
-            Copied::Failed => {
+        match aspace_fork_pages(from, to, at) {
+            Forked::To(next) => at = next,
+            Forked::All => return Some(to),
+            Forked::Failed => {
                 discard_aspace(to);
                 return None;
             }
@@ -228,7 +228,7 @@ fn copy_aspace(from: AddrSpace) -> Option<AddrSpace> {
 }
 
 /// Make a child of the running process that is a copy of it: a copy of
-/// its address space with every mapped page copied, the same segments,
+/// its address space, whose pages are copied as they are written, the same segments,
 /// and the caller's register state with the call's return value zeroed,
 /// so the child returns from the call with 0 and the caller gets the
 /// child's pid.  `frame` is the machine's opaque handle to the trap frame
@@ -261,7 +261,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     };
     let mut groups = Groups::new(flags)?;
     let mut child_notes = Some(note::Notes::new()?);
-    let child_aspace = copy_aspace(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let child_aspace = fork_aspace(parent_aspace).ok_or("rfork: cannot copy the address space")?;
     let mut child_attached = attach::share(parent_aspace, child_aspace)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,

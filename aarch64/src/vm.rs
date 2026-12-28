@@ -128,6 +128,10 @@ bitstruct! {
         /// The page is shared memory, which the address space doesn't own.  The
         /// hardware ignores bits [58:55].
         pub shared: bool = 55;
+        /// The page is to be copied before it is written, since other address spaces
+        /// may have it too.  The access permission says read-only then, and the space
+        /// owns the page together with those others.
+        pub copy_on_write: bool = 56;
     }
 }
 
@@ -215,6 +219,23 @@ impl Entry {
             .with_pxn(true)
             .with_mair_index(Mair::Normal)
             .with_valid(true)
+    }
+
+    /// This leaf entry of a page that a space owns, as it is in each space that has the
+    /// page from now on: nobody writes to it.
+    pub fn for_many(self) -> Self {
+        match self.access_permission() {
+            AccessPermission::AllRw => {
+                self.with_access_permission(AccessPermission::AllRo).with_copy_on_write(true)
+            }
+            _ => self,
+        }
+    }
+
+    /// This leaf entry, which is copy on write, as it is once the page is the space's alone.
+    pub fn for_one(self) -> Self {
+        debug_assert!(self.copy_on_write());
+        self.with_access_permission(AccessPermission::AllRw).with_copy_on_write(false)
     }
 
     /// Entry pointing to next level table at pa
@@ -817,6 +838,37 @@ pub fn with_tmp_page<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
     result
 }
 
+/// Change the access permission in the valid user leaf entry at `slot` to that of `entry`,
+/// which names the same page.  [`invalidate_user_pages`] must follow, and until it has
+/// returned any CPU may use either permission.  The entry need not be made invalid in
+/// between: the changes that need break-before-make are of the memory type, the Shareability,
+/// the Cacheability, the output address or the block size, or to a global entry that may
+/// overlap others, and a change of the permission is not among them (Arm ARM DDI 0487 N.a,
+/// D8.17.2, R_WHZWS).
+pub fn change_permission(slot: &mut Entry, entry: Entry) {
+    debug_assert!(slot.valid() && slot.phys_addr() == entry.phys_addr());
+    // SAFETY: the slot is a reference, and a store of 64 bits is seen whole by the walkers.
+    unsafe { write_volatile(slot, entry) };
+}
+
+/// Have no CPU use what it knew of the user `pages`, given by address, before their entries
+/// were changed: `dsb ishst`, so that the walkers see the entries, `tlbi vae1is` for each
+/// page, `dsb ish`, which waits until every CPU has done with the old translations, and `isb`.
+pub fn invalidate_user_pages(pages: impl Iterator<Item = usize>) {
+    // SAFETY: barriers and TLB invalidations only make the next accesses walk the tables.
+    unsafe {
+        asm!("dsb ishst", options(nostack, preserves_flags));
+        for va in pages {
+            asm!(
+                "tlbi vae1is, {va}",
+                va = in(reg) (va >> 12) & 0xfff_ffff_ffff,
+                options(nostack, preserves_flags)
+            );
+        }
+        asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+}
+
 pub fn invalidate_all_tlb_entries() {
     unsafe {
         asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags))
@@ -1033,6 +1085,24 @@ mod tests {
             )),
             (511, 256, 0, 64)
         );
+    }
+
+    /// A page that can be written is read-only and copy on write in a space that shares it,
+    /// a page that can't is the same, and nothing else in the entry changes either way.
+    #[test]
+    fn a_shared_page_is_not_written() {
+        let pa = PhysAddr::new(0x1234_5000);
+        let data = Entry::rw_user_data().with_phys_addr(pa).with_page_or_table(true);
+        let many = data.for_many();
+        assert!(matches!(many.access_permission(), AccessPermission::AllRo));
+        assert!(many.copy_on_write() && !many.shared());
+        assert_eq!(many.0 ^ data.0, 1 << 56 | 1 << 7);
+        assert_eq!(many.for_many(), many);
+        assert_eq!(many.for_one(), data);
+
+        let text = Entry::ro_user_data().with_uxn(false).with_phys_addr(pa);
+        assert_eq!(text.for_many(), text);
+        assert!(!text.copy_on_write());
     }
 
     // Holds a raw pointer to its pages rather than a reference: any use of a

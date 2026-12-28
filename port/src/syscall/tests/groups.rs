@@ -1,8 +1,8 @@
-//! The `rfork` call: the groups a process changes for itself, and the copy of a
-//! program that is larger than one piece.
+//! The `rfork` call: the groups a process changes for itself, and the pages that a program
+//! larger than one piece has in common with its child until one of them writes.
 
 use super::*;
-use crate::arch::{preempt_after, test_aspace_number, test_loaded_aspace};
+use crate::arch::{Owned, preempt_after, test_aspace_number, test_loaded_aspace};
 use crate::chan::tests::{closes, masked_closes};
 use crate::dev::ERR_NOMEM;
 use crate::devenv::EnvGroup;
@@ -13,9 +13,11 @@ use crate::namespace::Nspace;
 use crate::proc::{
     State, current_aspace, current_env, current_fds, current_ns, note, up, with_table,
 };
-use crate::segment::{Kind, Perms, UZERO};
+use crate::segment::{Kind, Perms, Segment, Segments, UZERO};
 use crate::testalloc::without_allocation;
-use crate::testspace::{self, COPY_PAGES, with_free_pages, with_free_spaces};
+use crate::testspace::{
+    self, FORK_PAGES, Page, own_page, owned_pages, set_others, with_free_pages, with_free_spaces,
+};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -146,18 +148,19 @@ fn the_old_group_goes_after_the_hold() {
     assert_eq!((closes(), masked_closes()), (closed + 1, masked));
 }
 
-/// The pages of the large program: more than one piece of the copy, and in the host's
+/// Where the data of the large program is.
+const DATA: usize = UZERO + (1 << 30);
+
+/// The pages of the large program: more than one piece of the fork, and in the host's
 /// own time more than the 1024 that were once the most.
-const PAGES: usize = if cfg!(miri) { 2 * COPY_PAGES + 3 } else { 1500 };
+const PAGES: usize = if cfg!(miri) { 2 * FORK_PAGES + 3 } else { 1500 };
 
 /// Give the running process [`PAGES`] more pages in two runs, text and data, with
 /// different bytes in each, and return its space's number.
 fn grow() -> usize {
     let aspace = current_aspace().expect("a space");
-    let text = COPY_PAGES + 1;
-    for (base, count, kind) in
-        [(UZERO, text, Kind::Text), (UZERO + (1 << 30), PAGES - text, Kind::Data)]
-    {
+    let text = FORK_PAGES + 1;
+    for (base, count, kind) in [(UZERO, text, Kind::Text), (DATA, PAGES - text, Kind::Data)] {
         assert!(crate::arch::aspace_map(aspace, base, count * PAGE_SIZE_4K, Perms::of(kind)));
         for i in 0..count {
             let bytes = (base / PAGE_SIZE_4K + i).to_le_bytes();
@@ -184,10 +187,11 @@ fn space_of(pid: usize) -> usize {
     test_aspace_number(aspace)
 }
 
-/// A program of many pieces is copied whole, each page once with its permissions, and
-/// interrupts come in between the pieces.
+/// A program of many pieces is all in the child, each page with its permissions, and
+/// interrupts come in between the pieces.  No page is copied: both have the same ones, of
+/// which those that can be written are to be copied first.
 #[test]
-fn a_fork_copies_every_page() {
+fn a_fork_shares_every_page() {
     let _lock = crate::proc::lock_for_test();
     let mut page = UserPage::new(256);
     let _fdg = current_process_with(0, &mut page);
@@ -203,9 +207,11 @@ fn a_fork_copies_every_page() {
         assert_eq!(testspace::usage().1, 2 * PAGES);
         let copy = space_of(pid as usize);
         assert_eq!(testspace::pages(copy), testspace::pages(own));
+        assert!(testspace::pages(own).values().all(|page| page.copies == page.perms.write));
+        assert_eq!(owned_pages(), PAGES);
         crate::proc::end_for_test(pid as usize);
-        assert!(cut, "nobody came in during the copy");
-        if copied.load(Ordering::Relaxed) == 2 * COPY_PAGES {
+        assert!(cut, "nobody came in during the fork");
+        if copied.load(Ordering::Relaxed) == 2 * FORK_PAGES {
             break;
         }
     }
@@ -225,7 +231,7 @@ fn a_note_during_a_copy_misses_no_child() {
     };
     for interrupt in [kill as fn(usize, usize), note] {
         let mut in_copy = 0;
-        for after in (0..).step_by(if cfg!(miri) { 1 } else { 7 }) {
+        for after in (0..).step_by(if cfg!(miri) { 1 } else { 3 }) {
             let mut page = UserPage::new(256);
             let _fdg = current_process_with(0, &mut page);
             let me = up().expect("it runs");
@@ -254,29 +260,185 @@ fn a_note_during_a_copy_misses_no_child() {
                 break;
             }
         }
-        assert!(in_copy > PAGES / COPY_PAGES / 8, "hardly cut");
+        assert!(in_copy > PAGES / FORK_PAGES / 8, "hardly cut");
     }
 }
 
-/// A fork that runs out of pages, in the first piece or a later one, or finds no space,
-/// gives back all it took and leaves the caller's own space loaded.
+/// Write each page the process whose space is `aspace` may write, without any memory for
+/// a copy.
+fn write_everything(aspace: usize) {
+    with_free_pages(0, || {
+        for (va, page) in testspace::pages(aspace) {
+            let want = if page.perms.write { Owned::Yes } else { Owned::NotWritable };
+            assert_eq!(own_page(aspace, va), want);
+        }
+    });
+    assert!(testspace::pages(aspace).values().all(|page| !page.copies));
+}
+
+/// A fork that runs out of pages, at whichever table of the child, or finds no space,
+/// gives back all it took and leaves the caller's own space loaded.  The caller can
+/// still write all its memory, and needs no more for that.
 #[test]
-fn a_failed_fork_frees_every_page() {
+fn a_failed_fork_leaves_the_caller_all_its_pages() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(256);
+    let _fdg = current_process_with(0, &mut page);
+    let own = grow();
+    let loaded = current_aspace();
+    let before = (testspace::usage(), owned_pages(), processes());
+    let fails = || {
+        let child = rfork_call(RFPROC);
+        let failed = child == ERR;
+        if !failed {
+            crate::proc::end_for_test(child as usize);
+        } else {
+            assert_eq!(last_error(), b"rfork: cannot copy the address space");
+            assert_eq!((testspace::usage(), owned_pages(), processes()), before);
+            assert_eq!(test_loaded_aspace(), loaded);
+            write_everything(own);
+        }
+        failed
+    };
+    assert!(with_free_spaces(0, fails));
+    let tables = (0..).take_while(|&pages| with_free_pages(pages, fails)).count();
+    assert_eq!(tables, if cfg!(miri) { 2 } else { 4 });
+}
+
+/// A fork fails when one of the pages, in the first piece or a later one, is in as many
+/// spaces as can be counted.  The count stays, and those of the other pages go back.
+#[test]
+fn a_fork_that_can_not_count_a_page_fails() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(256);
+    let _fdg = current_process_with(0, &mut page);
+    let own = grow();
+    let before = (testspace::usage(), owned_pages(), processes());
+    let numbers: Vec<usize> = testspace::pages(own).values().map(|page| page.number).collect();
+    for at in [0, 1, FORK_PAGES - 1, FORK_PAGES, PAGES - 1] {
+        assert_eq!(set_others(numbers[at], u8::MAX), 0);
+        assert_eq!(rfork_call(RFPROC), ERR);
+        assert_eq!(set_others(numbers[at], 0), u8::MAX);
+        assert_eq!((testspace::usage(), owned_pages(), processes()), before);
+        write_everything(own);
+    }
+}
+
+/// The page at `va` of the space `aspace`.
+fn page_at(aspace: usize, va: usize) -> Page {
+    testspace::pages(aspace).remove(&va).expect("it is mapped")
+}
+
+/// Write at `va` in the space `aspace`, as a program does.
+fn write_at(aspace: usize, va: usize) {
+    assert!(page_at(aspace, va).copies != testspace::fill(aspace, va, &[1], false));
+    assert_eq!(own_page(aspace, va), Owned::Yes);
+    assert!(testspace::fill(aspace, va, &[1], false));
+}
+
+/// A process, its child and its grandchild have one page until they write to it, and then
+/// each has another.  The page is copied for all but the last, who keeps it.
+#[test]
+fn each_process_writes_its_own_page() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(256);
+    let _fdg = current_process_with(0, &mut page);
+    let own = grow();
+    let me = up().expect("it runs");
+    let child = rfork_call(RFPROC) as usize;
+    crate::proc::tests::set_running(child);
+    let grandchild = rfork_call(RFPROC) as usize;
+    crate::proc::tests::set_running(me);
+    let spaces = [own, space_of(child), space_of(grandchild)];
+    let numbers = || spaces.map(|space| page_at(space, DATA).number);
+    let first = numbers()[0];
+    assert_eq!((numbers(), owned_pages()), ([first; 3], PAGES));
+
+    write_at(spaces[1], DATA);
+    let second = numbers()[1];
+    assert_ne!(second, first);
+    assert_eq!((numbers(), owned_pages()), ([first, second, first], PAGES + 1));
+    assert!([own, spaces[2]].map(|space| page_at(space, DATA).copies) == [true; 2]);
+    write_at(own, DATA);
+    let third = numbers()[0];
+    assert!(third != first && third != second);
+    with_free_pages(0, || write_at(spaces[2], DATA));
+    assert_eq!((numbers(), owned_pages()), ([third, second, first], PAGES + 2));
+
+    crate::proc::end_for_test(grandchild);
+    crate::proc::end_for_test(child);
+    assert_eq!(owned_pages(), PAGES);
+    write_everything(own);
+}
+
+/// Memory that goes with a `brk` stays with the child, and is freed with the last of them.
+#[test]
+fn a_brk_leaves_the_pages_of_the_child() {
     let _lock = crate::proc::lock_for_test();
     let mut page = UserPage::new(256);
     let _fdg = current_process_with(0, &mut page);
     grow();
-    let own = current_aspace();
-    let before = (testspace::usage(), processes());
-    let refused = || {
-        assert_eq!(rfork_call(RFPROC), ERR);
-        assert_eq!(last_error(), b"rfork: cannot copy the address space");
-        assert_eq!((testspace::usage(), processes()), before);
-        assert_eq!(test_loaded_aspace(), own);
-    };
-    for pages in [0, 1, COPY_PAGES, COPY_PAGES + 1, PAGES - 1] {
-        with_free_pages(pages, refused);
+    let child = rfork_call(RFPROC) as usize;
+    let copy = space_of(child);
+    let aspace = current_aspace().expect("a space");
+    assert!(crate::arch::aspace_unmap(aspace, DATA, 2 * PAGE_SIZE_4K));
+    assert_eq!(owned_pages(), PAGES);
+    assert_eq!(testspace::bytes(copy, DATA, 8), (DATA / PAGE_SIZE_4K).to_le_bytes());
+    crate::proc::end_for_test(child);
+    assert_eq!(owned_pages(), PAGES - 2);
+}
+
+/// Let calls of the process that runs have the first four pages of its data.
+fn four_data_pages() {
+    let mut segments = Segments::new();
+    let data = Segment::new(Kind::Data, DATA, DATA + 4 * PAGE_SIZE_4K, Perms::of(Kind::Data));
+    segments.push(data).expect("there is room");
+    crate::proc::set_segments_for_test(segments);
+}
+
+/// An `await` with a large buffer has only the pages that a message can reach copied, and
+/// needs memory for no others.
+#[test]
+fn an_await_owns_only_what_a_message_needs() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(256);
+    let _fdg = current_process_with(0, &mut page);
+    let own = grow();
+    four_data_pages();
+    assert_ne!(rfork_call(RFPROC | RFNOWAIT), ERR);
+
+    let at = DATA + PAGE_SIZE_4K - 4;
+    let wait = |len: usize| dispatch(AWAIT, [at as u64, len as u64, 0, 0, 0, 0], 0);
+    let copies = || [0, 1, 2, 3].map(|i| page_at(own, DATA + i * PAGE_SIZE_4K).copies);
+    for (len, left) in [(4, [false, true, true, true]), (8192, [false, false, true, true])] {
+        assert_eq!(with_free_pages(1, || wait(len)), ERR);
+        assert_eq!((last_error(), copies()), (b"wait: no children".into(), left));
     }
-    with_free_spaces(0, refused);
-    assert_ne!(with_free_pages(PAGES, || rfork_call(RFPROC)), ERR);
+}
+
+/// A call that is to write into pages the process shares has them for its own before it
+/// does anything, and says when there is no memory for that.  From then on it needs none.
+#[test]
+fn a_call_owns_the_pages_it_will_write() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(256);
+    let _fdg = current_process_with(0, &mut page);
+    let own = grow();
+    four_data_pages();
+    assert_ne!(rfork_call(RFPROC), ERR);
+
+    let at = DATA + 2 * PAGE_SIZE_4K - 4;
+    let pipes = free_pipes();
+    for free in [0, 1] {
+        assert_eq!(with_free_pages(free, || crate::umem::check_writable(at, 8)), Err(ERR_NOMEM));
+        assert_eq!(with_free_pages(0, || dispatch(PIPE, [at as u64, 0, 0, 0, 0, 0], 0)), ERR);
+        assert_eq!((last_error(), free_pipes()), (ERR_NOMEM.into(), pipes));
+        assert_eq!(with_free_pages(0, || crate::umem::copy_out(at, &[0; 8])), Err(ERR_NOMEM));
+    }
+    assert_eq!(with_free_pages(1, || crate::umem::check_writable(at, 8)), Ok(()));
+    assert_eq!(with_free_pages(0, || crate::umem::check_writable(at, 8)), Ok(()));
+    let copies = |i: usize| page_at(own, DATA + i * PAGE_SIZE_4K).copies;
+    assert_eq!([0, 1, 2, 3].map(copies), [true, false, false, true]);
+    let outside = crate::umem::check_writable(DATA + 4 * PAGE_SIZE_4K - 1, 2);
+    assert_eq!((outside, copies(3)), (Err(crate::dev::ERR_BADADDR), true));
 }

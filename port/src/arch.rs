@@ -104,15 +104,27 @@ impl Default for FpState {
 /// What a program starts with, to load from.
 static NEW_FP_STATE: FpState = FpState::new();
 
-/// How far a call of [`aspace_copy_pages`] came.
+/// How far a call of [`aspace_fork_pages`] came.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Copied {
-    /// The pages below this address are copied, and there may be more.
+pub enum Forked {
+    /// The pages below this address are in both spaces, and there may be more.
     To(usize),
-    /// Every page is copied.
+    /// Every page is in both.
     All,
-    /// There is no page left for the copy, or for a table of the new space.
+    /// There is no page left for a table of the new space, or a page is in as many spaces
+    /// as can be counted.
     Failed,
+}
+
+/// Whether a page can be written after a call of [`own_page`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Owned {
+    /// It can, and no other space sees what is written, but for shared memory.
+    Yes,
+    /// The space maps no page there, or one that is never written.
+    NotWritable,
+    /// It is to be copied first, and there is no page left for that.
+    NoMemory,
 }
 
 /// The state of interrupts when they were read.
@@ -153,7 +165,8 @@ unsafe extern "Rust" {
         is_uncached: bool,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
-    fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied;
+    fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
+    fn arch_own_page(addr: usize) -> Owned;
     fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
@@ -373,12 +386,21 @@ unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: u
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied {
+unsafe fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked {
     let status = splhi();
-    let copied = crate::testspace::copy_pages(from, to, at);
+    let forked = crate::testspace::fork_pages(from, to, at);
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(from))));
     splx(status);
-    copied
+    forked
+}
+
+#[cfg(test)]
+unsafe fn arch_own_page(addr: usize) -> Owned {
+    let status = splhi();
+    let loaded = test_loaded_aspace();
+    let owned = loaded.map_or(Owned::Yes, |aspace| crate::testspace::own_page(aspace.0, addr));
+    splx(status);
+    owned
 }
 
 /// The machine takes the masking of this one from its caller.
@@ -685,14 +707,24 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
-/// Copy the next pages of `from`, from the address `at` up, into `to`, which has none
-/// there, but for those of [`aspace_share`]: each is mapped there with the same permissions and holds the same bytes.
-/// One call copies a fixed number of pages at most, with interrupts masked, and leaves
-/// `from` loaded.  Nothing may change either space until the last call.  What a call
-/// that fails has copied is in `to`, to be freed with it.
-pub fn aspace_copy_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Copied {
+/// Map the next pages of `from`, from the address `at` up, in `to` too, which has none
+/// there, but for those of [`aspace_share`].  Those that `from` may write are copied when
+/// either space first writes them, as [`own_page`] says, so each space sees only what it
+/// writes itself.
+/// One call takes a fixed number of pages at most, with interrupts masked, and leaves
+/// `from` loaded.  Nothing may change either space until the last call.  What a call that
+/// fails has mapped is in `to`, to be freed with it, and `from` can write what it could.
+pub fn aspace_fork_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Forked {
     // SAFETY: the handles came from aspace_make and have not been freed.
-    unsafe { arch_aspace_copy_pages(from.0, to.0, at) }
+    unsafe { arch_aspace_fork_pages(from.0, to.0, at) }
+}
+
+/// Have the page that holds the user address `addr` be written by the running process,
+/// whose space is loaded: one that a fork left in other spaces too is copied, or taken
+/// over when no other has it any more.  It stays so until the process forks again.
+pub fn own_page(addr: usize) -> Owned {
+    // SAFETY: the caller runs with the process's address space loaded.
+    unsafe { arch_own_page(addr) }
 }
 
 /// Fill the text of `aspace` at the user address `addr` with `src`: the

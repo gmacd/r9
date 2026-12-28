@@ -31,6 +31,7 @@ extern crate alloc;
 mod commands;
 mod cons;
 mod disk;
+mod forks;
 mod harness;
 mod interrupt;
 mod notes;
@@ -278,6 +279,7 @@ fn check_all() {
     shell::check();
     scripts::check();
     segments::check();
+    forks::check();
     vectors::check();
     check_namespace();
     check_watchdog();
@@ -613,8 +615,8 @@ fn check_fork_sees_written(base: usize) {
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => {
             let bytes = base as *const u8;
-            // SAFETY: the range is the three pages the fork copied into the
-            // child, whole and readable.
+            // SAFETY: the range is the three pages the child has from the
+            // fork, whole and readable.
             unsafe {
                 for i in 0..3 * PAGE {
                     if bytes.add(i).read_volatile() != (i & 0xff) as u8 {

@@ -159,7 +159,7 @@ fn stat_into(buf: u64, buflen: u64, stat: impl FnOnce(&mut [u8]) -> crate::Resul
     };
     match crate::umem::copy_out(buf as usize, &kbuf[..n]) {
         Ok(()) => n as u64,
-        Err(_) => failed(crate::dev::ERR_BADADDR),
+        Err(err) => failed(err),
     }
 }
 
@@ -347,7 +347,7 @@ pub(super) fn fd2path(fd: u64, buf: u64, len: u64) -> u64 {
     let n = name.len().min(len as usize);
     match crate::umem::copy_out(buf as usize, &name[..n]) {
         Ok(()) => n as u64,
-        Err(_) => failed(crate::dev::ERR_BADADDR),
+        Err(err) => failed(err),
     }
 }
 
@@ -375,8 +375,8 @@ pub(super) fn dup(oldfd: u64, newfd: u64) -> u64 {
 /// check covers the copy out, since only the caller changes its segments.
 pub(super) fn pipe(buf: u64) -> u64 {
     let mut out = [0u8; 8];
-    if crate::umem::check_writable(buf as usize, out.len()).is_err() {
-        return failed(crate::dev::ERR_BADADDR);
+    if let Err(err) = crate::umem::check_writable(buf as usize, out.len()) {
+        return failed(err);
     }
     let Some(fdg) = crate::proc::current_fds() else {
         return failed(crate::dev::ERR_BADFD);
@@ -393,7 +393,7 @@ pub(super) fn pipe(buf: u64) -> u64 {
     out[4..].copy_from_slice(&(b_fd as u32).to_le_bytes());
     match crate::umem::copy_out(buf as usize, &out) {
         Ok(()) => 0,
-        Err(_) => failed(crate::dev::ERR_BADADDR),
+        Err(err) => failed(err),
     }
 }
 
@@ -427,8 +427,8 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     if len == 0 {
         return 0;
     }
-    if crate::umem::check_writable(buf as usize, len).is_err() {
-        return failed(crate::dev::ERR_BADADDR);
+    if let Err(err) = crate::umem::check_writable(buf as usize, len) {
+        return failed(err);
     }
     let mut iobuf = match bounce_buffer(len) {
         Ok(iobuf) => iobuf,
@@ -444,7 +444,7 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     };
     match crate::umem::copy_out(buf as usize, &iobuf[..n]) {
         Ok(()) => n as u64,
-        Err(_) => failed(crate::dev::ERR_BADADDR),
+        Err(err) => failed(err),
     }
 }
 
@@ -569,6 +569,6 @@ pub(super) fn errstr(buf: u64, len: u64) -> u64 {
     let n = bytes.len().min(len as usize);
     match crate::umem::copy_out(buf as usize, &bytes[..n]) {
         Ok(()) => n as u64,
-        Err(_) => failed(crate::dev::ERR_BADADDR),
+        Err(err) => failed(err),
     }
 }

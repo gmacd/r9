@@ -129,13 +129,19 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     panic!("riscv64: address spaces are not implemented");
 }
 
-/// Copy the next pages of one address space, from an address up, into another.
+/// Map the next pages of one address space, from an address up, in another too.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_aspace_copy_pages(
+pub unsafe extern "Rust" fn arch_aspace_fork_pages(
     _from: usize,
     _to: usize,
     _at: usize,
-) -> port::arch::Copied {
+) -> port::arch::Forked {
+    panic!("riscv64: address spaces are not implemented");
+}
+
+/// Have the page at the user address `addr` be written by the running process.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_own_page(_addr: usize) -> port::arch::Owned {
     panic!("riscv64: address spaces are not implemented");
 }
 

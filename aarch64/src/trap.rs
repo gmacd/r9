@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gic;
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
+use port::arch::Owned;
 #[cfg(not(test))]
 use port::mcslock::IrqLock;
 use port::println;
@@ -364,6 +365,20 @@ const EC_SVC: u8 = 21;
 /// of the ISS.
 const ABORT_STATUS: u32 = 0x3f;
 
+/// The fault status code of a permission fault at level 3, where the user pages are mapped.
+const PERMISSION_FAULT_LEVEL3: u32 = 0xf;
+
+/// The WnR bit of the ISS of a data abort: the access was a write.  An instruction that reads
+/// and writes has it unless the read alone would have faulted.
+const ABORT_WRITE: u32 = 1 << 6;
+
+/// Whether `esr` is of a write by a program to a page it may only read (Arm ARM DDI 0487, the
+/// ISS encoding for an exception from a Data Abort).
+fn is_write_to_read_only(esr: &EsrEl1) -> bool {
+    esr.exception_class_enum() == Ok(ExceptionClass::DataAbortLowerEl)
+        && esr.iss() & (ABORT_STATUS | ABORT_WRITE) == PERMISSION_FAULT_LEVEL3 | ABORT_WRITE
+}
+
 /// A fixed buffer that [`core::fmt`] writes into, truncating at the end of
 /// the buffer, so a short string can be formatted without allocating.
 struct ReasonWriter<'a> {
@@ -417,11 +432,35 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
     port::proc::DeathReason::from_bytes(&buf[..len])
 }
 
+/// The reason the running user process died when there was no memory for the copy of a page
+/// that the write in `frame` needs.
+fn no_memory_reason(frame: &TrapFrame) -> port::proc::DeathReason {
+    use core::fmt::Write as _;
+    let mut buf = [0u8; port::proc::DEATH_REASON_LEN];
+    let mut writer = ReasonWriter { bytes: &mut buf, len: 0 };
+    let (far, pc) = (frame.far_el1, frame.elr_el1);
+    let _ = write!(writer, "fault: out of memory for a write at {far:#x} pc {pc:#x}");
+    let len = writer.len;
+    port::proc::DeathReason::from_bytes(&buf[..len])
+}
+
+/// The reason the running user process ends with after the exception in `frame`, when `owned`
+/// says what became of the page it was to write, or `None` when it can make the write again.
+fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathReason> {
+    match owned {
+        Owned::Yes => None,
+        Owned::NotWritable => Some(user_death_reason(frame)),
+        Owned::NoMemory => Some(no_memory_reason(frame)),
+    }
+}
+
 /// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
 /// number and arguments from the frame and the frame itself as its handle —
 /// the handle a call that makes a child of the running process builds the
-/// child's saved state from — and the result written back to x0, and any
+/// child's saved state from — and the result written back to x0, a write
+/// from EL0 to a page that is to be copied first is made again once
+/// [`port::arch::own_page`] has done that, with interrupts masked all the while, and any
 /// other synchronous exception from EL0 ends the process with a short
 /// reason.  An IRQ from EL0 that finds the process killed ends it after the
 /// preemption check, so a process killed while it was switched out there
@@ -429,7 +468,7 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 /// interrupts enabled, masked again before the frame is restored, so a long
 /// call does not block the tick and an interrupt taken in the call nests on
 /// the stack below the frame; a process killed during the call ends at this
-/// return, once the call has released what it holds.  Notes are delivered at both
+/// return, once the call has released what it holds.  Notes are delivered at all these
 /// returns, which may change the frame to enter a handler.  An `svc` whose
 /// dispatch comes back returns through the frame's link, already the
 /// instruction after the `svc`, as the exception saved it when it was taken:
@@ -464,7 +503,16 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             port::proc::note::before_user(Some(&raw mut *frame as usize));
             return;
         }
-        port::proc::user_died(user_death_reason(frame));
+        let owned = if is_write_to_read_only(&frame.esr_el1) {
+            port::arch::own_page(frame.far_el1 as usize)
+        } else {
+            Owned::NotWritable
+        };
+        if let Some(reason) = end_after_fault(frame, owned) {
+            port::proc::user_died(reason);
+        }
+        port::proc::note::before_user(Some(&raw mut *frame as usize));
+        return;
     }
 
     if !claim_fatal_path() {
@@ -985,6 +1033,35 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
 mod tests {
     use super::*;
     use port::arch::{UserContext, note_enter, note_leave, user_sp};
+
+    /// Only a write from EL0 that a level 3 permission stops is one to a page that may be
+    /// copied: not a read, a fetch, another fault or an abort in the kernel.
+    #[test]
+    fn only_a_write_stopped_by_a_permission_is_retried() {
+        let is_it = |class: u64, iss: u64| is_write_to_read_only(&EsrEl1(class << 26 | iss));
+        assert!(is_it(0x24, 0x4f));
+        assert!(is_it(0x24, 1 << 24 | 0x4f));
+        for (class, iss) in [(0x24, 0x0f), (0x24, 0x47), (0x24, 0x4b), (0x24, 0x4e)] {
+            assert!(!is_it(class, iss), "{class:#x} {iss:#x}");
+        }
+        assert!(!is_it(0x25, 0x4f) && !is_it(0x20, 0x4f) && !is_it(0x15, 0x4f));
+    }
+
+    /// A process goes on after a fault only when it has the page, and otherwise ends with a
+    /// reason that says whether it was for want of memory.
+    #[test]
+    fn a_write_without_memory_ends_the_process() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        frame.esr_el1 = EsrEl1(0x24 << 26 | 0x4f);
+        (frame.far_el1, frame.elr_el1) = (0x5000, 0x1000);
+        let end = |owned| end_after_fault(&frame, owned).map(|reason| reason.to_string());
+        assert_eq!(end(Owned::Yes), None);
+        let refused = "fault: data abort at 0x5000 pc 0x1000 status 0xf";
+        assert_eq!(end(Owned::NotWritable).as_deref(), Some(refused));
+        let no_memory = "fault: out of memory for a write at 0x5000 pc 0x1000";
+        assert_eq!(end(Owned::NoMemory).as_deref(), Some(no_memory));
+    }
 
     /// A frame with a different value in each word.
     fn numbered() -> [u64; size_of::<TrapFrame>() / 8] {

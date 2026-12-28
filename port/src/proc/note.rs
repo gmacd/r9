@@ -409,8 +409,10 @@ fn enter_handler(frame: usize, handler: usize, note: &Note) {
     }
     let text = note.as_bytes();
     let at = sp.wrapping_sub(text.len()) & !(STACK_ALIGN - 1);
-    if crate::umem::copy_out(at, text).is_err() {
-        user_died(DeathReason::from_bytes(b"sys: bad address"));
+    match crate::umem::copy_out(at, text) {
+        Ok(()) => {}
+        Err(crate::dev::ERR_NOMEM) => user_died(DeathReason::from_bytes(b"sys: out of memory")),
+        Err(_) => user_died(DeathReason::from_bytes(b"sys: bad address")),
     }
     with_me(|proc| {
         let notes = proc.notes.as_mut().expect("note: a running process has its notes");

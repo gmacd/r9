@@ -119,9 +119,11 @@ impl Image for Slow<'_> {
     }
 }
 
-/// What a test compares of a loaded image, whose space it frees.
+/// What a test compares of a loaded image, whose space it frees.  Which pages it got does
+/// not matter.
 fn taken(loaded: Loaded) -> (Vec<Segment>, usize, usize, usize, Space) {
-    let pages = testspace::pages(test_aspace_number(loaded.aspace));
+    let mut pages = testspace::pages(test_aspace_number(loaded.aspace));
+    pages.values_mut().for_each(|page| page.number = 0);
     discard_aspace(loaded.aspace);
     (loaded.segments.iter().copied().collect(), loaded.entry, loaded.sp, loaded.argc, pages)
 }
