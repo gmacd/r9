@@ -49,6 +49,7 @@ pub(crate) struct Server {
     iounit: u32,
     piece: usize,
     pub(crate) hung_up: bool,
+    full: bool,
     pub(crate) closes: usize,
 }
 
@@ -87,6 +88,7 @@ pub(crate) fn connection() -> Arc<Chan> {
             iounit: 0,
             piece: usize::MAX,
             hung_up: false,
+            full: false,
             closes: 0,
         };
         servers.borrow_mut().insert(path, server);
@@ -114,7 +116,7 @@ pub(crate) fn listed(path: u64) -> [String; 5] {
 
 /// The record of the file `name` in the directory listing or a stat.
 fn record(qid: Qid, name: &str) -> Vec<u8> {
-    let mut buf = vec![0; 512];
+    let mut buf = vec![0; 2 * dev::RECORD_MAX];
     let n = dev::record_of(3, qid, name).encode(&mut buf).expect("a record");
     buf.truncate(n);
     buf
@@ -359,11 +361,30 @@ impl Dev for Script {
         })
     }
 
+    fn connection(&self) -> Option<&dyn Connection> {
+        Some(self)
+    }
+
     fn close(&self, chan: &Chan) -> crate::Result<()> {
         if is_known(chan) {
             server(chan, |server| server.closes += 1);
         }
         Ok(())
+    }
+}
+
+impl Connection for Script {
+    fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
+        if is_known(chan) && server(chan, |server| server.full) {
+            return Ok(false);
+        }
+        self.write(chan, 0, message).map(|_| true)
+    }
+
+    fn hang_up(&self, chan: &Chan) {
+        if is_known(chan) {
+            server(chan, |server| server.hung_up = true);
+        }
     }
 }
 
@@ -591,6 +612,10 @@ fn a_mount_refuses_other_versions() {
         answer_with(&conn, |request| matches!(request, T::Version { .. }), reply);
         assert_eq!(attach(&conn, "").err(), Some(err));
         assert_eq!(server(&conn, |server| server.sent.len()), 1);
+        let is_kept = err != ERR_BADREPLY;
+        assert_eq!(server(&conn, |server| server.hung_up), !is_kept);
+        server(&conn, |server| server.script = None);
+        assert_eq!(attach(&conn, "").map(drop).is_ok(), is_kept);
         assert_over(conn);
     };
     refused(Box::new(version(MSIZE, "unknown")), ERR_VERSION);
@@ -603,6 +628,8 @@ fn a_mount_refuses_other_versions() {
     refused(Box::new(|_| encoded(1, &R::Clunk).repeat(NTAG + 1)), ERR_BADREPLY);
     refused(Box::new(|tag| encoded(tag, &R::Error { name: "go away" })), ERR_SERVER);
     assert_eq!(error_text(), "go away");
+    refused(Box::new(|tag| encoded(tag, &R::Error { name: &"x".repeat(1000) })), ERR_SERVER);
+    assert_eq!(error_text(), "x".repeat(crate::proc::ERRSTR_LEN));
 
     let conn = connection();
     server(&conn, |server| server.msize = MSIZE_MIN);
@@ -615,10 +642,10 @@ fn a_mount_refuses_other_versions() {
     assert_over(conn);
 }
 
-/// Only a stream that is open both ways, and is not in a mounted tree, carries a
-/// session, and there are [`NSESSION`] at once.
+/// Only a pipe that is open both ways carries a session, and no file of a mounted
+/// tree or another device, and there are [`NSESSION`] at once.
 #[test]
-fn a_connection_is_an_open_stream() {
+fn a_connection_is_an_open_pipe() {
     let _guard = setup();
     let conn = connection();
     let root = mount(&conn);
@@ -628,9 +655,11 @@ fn a_connection_is_an_open_stream() {
     assert_eq!(attach(&dir, "").err(), Some(ERR_BADCONN));
     let qid = Qid { path: 0, version: 0, ty: 0 };
     for mode in [OREAD, OWRITE] {
-        let half = Chan::new_open(dev::ROOT, qid, b"half", mode).expect("memory");
+        let half = Chan::new_open(dev::SCRIPT, qid, b"half", mode).expect("memory");
         assert_eq!(attach(&half, "").err(), Some(ERR_BADUSE));
     }
+    let other = Chan::new_open(dev::ROOT, qid, b"other", ORDWR).expect("memory");
+    assert_eq!(attach(&other, "").err(), Some(ERR_BADCONN));
     let more: Vec<_> = (1..NSESSION).map(|_| mount(&connection())).collect();
     let extra = connection();
     assert_eq!(attach(&extra, "").err(), Some(ERR_FULL));
@@ -831,6 +860,7 @@ fn a_dead_connection_fails_every_waiter() {
     assert!(session.receive(tags[2]).is_ok());
 
     let sent = server(&conn, |server| server.sent.len());
+    assert_eq!(session.send(&T::Stat { fid }, 0), Err(ERR_HUNGUP));
     assert_eq!(name_of(&root), Err(ERR_HUNGUP));
     assert_eq!(walk(&root, "f1").err(), Some(ERR_HUNGUP));
     assert_eq!(attach(&conn, "").err(), Some(ERR_HUNGUP));
@@ -1005,9 +1035,92 @@ fn a_servers_error_is_text() {
     assert_over(conn);
 }
 
+/// An error text longer than the buffer for the reply is an error like any other,
+/// wherever the buffer cuts it, and one with no text gets some.  A text that is
+/// not text, or a length that is not its own, is still a bad reply.
+#[test]
+fn an_error_of_any_length_is_an_error() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let stat_after = |reply: Box<dyn FnMut(u16) -> Vec<u8>>| {
+        crate::proc::set_errstr("before");
+        answer_with(&conn, |request| matches!(request, T::Stat { .. }), reply);
+        let result = name_of(&root).err();
+        server(&conn, |server| server.script = None);
+        assert_eq!(name_of(&root), Ok("n1000".into()));
+        (result, error_text())
+    };
+    let room = REPLY_MIN - ERROR_HEADER;
+    for (front, len) in [(0, 0), (0, room), (0, room + 1), (0, 8000), (1, 8000), (2, 8000)] {
+        let name = format!("{}{}", "x".repeat(front), "\u{20ac}".repeat(len / 3 + 1));
+        let kept = &name[..name.floor_char_boundary(crate::proc::ERRSTR_LEN)];
+        let sent = name.clone();
+        let reply = move |tag| encoded(tag, &R::Error { name: &sent });
+        assert_eq!(stat_after(Box::new(reply)), (Some(ERR_SERVER), kept.into()));
+    }
+    let empty = stat_after(Box::new(|tag| encoded(tag, &R::Error { name: "" })));
+    assert_eq!(empty, (Some(ERR_SERVER), UNSAID.into()));
+
+    for (at, byte) in [(20, 0xff), (20, 0), (HEADER, 7)] {
+        let reply = move |tag| {
+            let mut reply = encoded(tag, &R::Error { name: &"x".repeat(8000) });
+            reply[at] = byte;
+            reply
+        };
+        assert_eq!(stat_after(Box::new(reply)).0, Some(ERR_BADREPLY));
+    }
+    drop(root);
+    assert_over(conn);
+}
+
+/// The names no path can hold, for a record.
+const BAD_NAMES: [&str; 8] = ["", ".", "..", "a/b", "/a", "a\nb", "a\x7f", "\x1b[2J"];
+
+/// A record with a name no path can hold, or too long for the kernel's buffers, is
+/// a bad reply, whether of a stat or in a directory.  A root is called `/` in its
+/// stat, and a name longer than the kernel's own is a name.
+#[test]
+fn a_record_has_a_name_a_path_can_hold() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let dir = open(&root, "d1", OREAD).expect("it opens");
+    let longest = "x".repeat(dev::RECORD_MAX - record(ROOT, "").len());
+    let too_long = format!("{longest}x");
+    let both = |name: &str| {
+        let bad = record(ROOT, name);
+        answer_with(&conn, |request| matches!(request, T::Read { .. } | T::Stat { .. }), {
+            let mut is_stat = true;
+            move |tag| {
+                let stat = ninep::Stat::decode(&bad).expect("a record");
+                let reply = if is_stat { R::Stat { stat } } else { R::Read { data: &bad } };
+                is_stat = !is_stat;
+                encoded(tag, &reply)
+            }
+        });
+        let mut buf = [0u8; 2 * dev::RECORD_MAX];
+        let stat = dev::stat(&root, &mut buf);
+        let read = dir.read_at(0, &mut buf);
+        server(&conn, |server| server.script = None);
+        (stat, read)
+    };
+    for name in BAD_NAMES.into_iter().chain([too_long.as_str()]) {
+        assert_eq!(both(name), (Err(ERR_BADREPLY), Err(ERR_BADREPLY)), "{name:?}");
+    }
+    assert!(longest.len() > dev::NAME_MAX);
+    for name in ["...", "a b", "\u{e9}", longest.as_str()] {
+        let len = record(ROOT, name).len();
+        assert_eq!(both(name), (Ok(len), Ok(len)), "{name:?}");
+    }
+    assert_eq!(both("/"), (Ok(record(ROOT, "/").len()), Err(ERR_BADREPLY)));
+    drop((root, dir));
+    assert_over(conn);
+}
+
 /// Closing never waits, whatever is under way: with every tag taken, with a
-/// message being written, and with a pipe's worth of requests unanswered, the
-/// clunk is left for later, and is sent, once, when that is over.
+/// message being written, and with no room in the pipe, the clunk is left for
+/// later, and is sent, once, when that is over.
 #[test]
 fn a_clunk_does_not_wait() {
     let _guard = setup();
@@ -1031,18 +1144,16 @@ fn a_clunk_does_not_wait() {
     assert_eq!(name_of(&root), Ok("n1000".into()));
     assert_eq!(clunks(), before + 1);
 
-    let big = open(&root, "f1", ORDWR).expect("it opens");
-    let file = walk(&root, "f1").expect("it walks");
-    let (session, fid) = session_of(&big);
-    server(&conn, |server| server.held = Some(Vec::new()));
-    let data = vec![0; max_data(MSIZE) as usize];
-    let tag = session.send(&T::Write { fid, offset: 0, data: &data }, 0).expect("it is sent");
-    drop(file);
+    let files = ["f1", "f2"].map(|name| walk(&root, name).expect("it walks"));
+    server(&conn, |server| server.full = true);
+    drop(files);
     assert_eq!(clunks(), before + 1);
-    server(&conn, |server| server.release(&[0]));
-    assert!(session.receive(tag).is_ok());
-    assert_eq!(clunks(), before + 2);
-    drop((session, big, root));
+    assert_eq!(name_of(&root), Ok("n1000".into()));
+    assert_eq!(clunks(), before + 1);
+    server(&conn, |server| server.full = false);
+    assert_eq!(name_of(&root), Ok("n1000".into()));
+    assert_eq!(clunks(), before + 3);
+    drop(root);
     assert_over(conn);
 }
 
@@ -1081,6 +1192,7 @@ fn a_clunk_is_not_forgotten() {
             drop(root);
             assert_over(conn);
             if !cut {
+                assert!(after > 5, "the operation was hardly cut");
                 break;
             }
         }
@@ -1106,6 +1218,7 @@ fn a_clunk_does_not_wait_for_anothers_reply() {
         drop((session, root));
         assert_over(conn);
         if !cut {
+            assert!(after > 5, "the operation was hardly cut");
             return;
         }
     }
@@ -1127,14 +1240,21 @@ fn a_request_waits_for_a_tag() {
     server(&conn, |server| server.release(&all));
 
     let shared = Arc::clone(&session);
-    assert!(as_process(B, A, move || shared.send(&T::Stat { fid }, 0)).is_none());
-    assert_eq!(state_of(B), ProcState::Sleeping);
+    let other = move || {
+        assert_eq!(state_of(B), ProcState::Sleeping);
+        run(A);
+        for tag in tags {
+            assert!(shared.receive(tag).is_ok());
+        }
+        assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
+        run(B);
+    };
+    run(B);
+    let (reply, cut) = preempt_after(usize::MAX, other, || session.call(&stat, 0));
+    assert!(!cut && reply.is_ok());
     run(A);
-    for tag in tags {
-        assert!(session.receive(tag).is_ok());
-    }
-    assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
     drop((session, root));
+    assert_over(conn);
 }
 
 /// A tag given back by a process that did not have to read, since its reply had
@@ -1153,14 +1273,27 @@ fn a_tag_is_given_back_without_reading() {
     server(&conn, |server| server.release(&all));
     assert!(session.receive(tags[NTAG - 1]).is_ok());
     server(&conn, |server| server.held = Some(Vec::new()));
-    session.send(&stat, 0).expect("it is sent");
+    let last = session.send(&stat, 0).expect("it is sent");
 
-    let shared = Arc::clone(&session);
-    assert!(as_process(B, A, move || shared.send(&T::Stat { fid }, 0)).is_none());
+    let (shared, first) = (Arc::clone(&session), tags[0]);
+    let other = move || {
+        assert_eq!(state_of(B), ProcState::Sleeping);
+        run(A);
+        assert!(shared.receive(first).is_ok());
+        assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
+        run(B);
+    };
+    run(B);
+    let (tag, cut) = preempt_after(usize::MAX, other, || session.send(&stat, 0));
+    assert!(!cut && tag == Ok(first));
+    server(&conn, |server| server.release(&[1, 0]));
+    assert!(session.receive(first).is_ok());
     run(A);
-    assert_eq!(state_of(B), ProcState::Sleeping);
-    assert!(session.receive(tags[0]).is_ok());
-    assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
+    for &tag in tags[1..NTAG - 1].iter().chain([&last]) {
+        assert!(session.receive(tag).is_ok());
+    }
+    drop((session, root));
+    assert_over(conn);
 }
 
 /// A read of a directory gives whole records whatever the size of the buffer,
@@ -1237,9 +1370,12 @@ fn a_directory_is_read_ahead_and_checked() {
     for _ in 0..5 {
         assert_eq!(dir.read_next(&mut buf[..one]), Ok(one));
     }
-    assert_eq!(reads(), 1);
+    let kept = || Mounted::of(&dir).expect("ours").file.listing.with(|kept| kept.reply.capacity());
+    assert_eq!((reads(), kept()), (1, 0));
     assert_eq!(dir.read_next(&mut buf), Ok(0));
-    assert_eq!(reads(), 2);
+    assert_eq!((reads(), kept()), (2, 0));
+    assert_eq!(dir.read_at(0, &mut buf[..one]), Ok(one));
+    assert_ne!(kept(), 0);
 
     let good = record(ROOT, "a1");
     let mut nul = good.clone();
@@ -1402,4 +1538,174 @@ fn a_pipe_carries_a_session() {
     drop(serve);
     assert_eq!(session.call(&T::Remove { fid: 1 }, 0), Err(ERR_HUNGUP));
     drop(session);
+}
+
+/// Two first mounts of one connection exchange versions once: the second waits for
+/// the first to be done and shares its session, wherever it cuts in.
+#[test]
+fn racing_first_mounts_share_the_start() {
+    let _guard = setup();
+    let mut waited = false;
+    for after in 0.. {
+        fresh();
+        let conn = connection();
+        let got = Rc::new(Cell::new(None));
+        let (sink, wire) = (Rc::clone(&got), Arc::clone(&conn));
+        let other = move || {
+            sink.set(as_process(B, A, || Session::on(&wire)));
+            assert_ne!(state_of(A), ProcState::Sleeping, "a wakeup was lost");
+        };
+        let (one, cut) = preempt_after(after, other, || Session::on(&conn));
+        let two = got.take().unwrap_or_else(|| {
+            waited = true;
+            assert_eq!(state_of(B), ProcState::Ready, "the wakeup was lost");
+            as_process(B, A, || Session::on(&conn)).expect("the session has started")
+        });
+        run(A);
+        let (one, two) = (one.expect("a session"), two.expect("a session"));
+        assert!(Arc::ptr_eq(&one, &two) && !one.is_dead());
+        let sent = server(&conn, |server| server.requests());
+        assert_eq!(sent.iter().filter(|request| request.contains("Version")).count(), 1);
+        drop((one, two));
+        assert_over(conn);
+        if !cut {
+            assert!(after > 5 && waited, "the start was hardly cut");
+            return;
+        }
+    }
+}
+
+/// Write `replies`, each with its tag, to the end `theirs`, for requests that are
+/// still to come.
+fn answer_ahead(theirs: &Chan, replies: &[(u16, R)]) {
+    for (tag, reply) in replies {
+        let reply = encoded(*tag, reply);
+        assert_eq!(dev::write(theirs, 0, &reply), Ok(reply.len()));
+    }
+}
+
+/// The next `n` requests that have come to the end `theirs`, as text.
+fn take_requests(theirs: &Chan, n: usize) -> Vec<String> {
+    let next = |len: usize| {
+        let mut buf = vec![0; len];
+        let mut got = 0;
+        while got < len {
+            got += dev::read(theirs, 0, &mut buf[got..]).expect("a request");
+        }
+        buf
+    };
+    let mut requests = Vec::new();
+    for _ in 0..n {
+        let mut message = next(HEADER);
+        let len = message_len(&message).expect("a request");
+        message.extend(next(len - HEADER));
+        requests.push(format!("{:?}", T::decode(&message).expect("a request").1));
+    }
+    requests
+}
+
+/// A mount of a real pipe, with the root's fid 0 and a file's fid 1, and the
+/// server's end, which has nothing left to read.
+fn pipe_mount() -> (Arc<Chan>, Arc<Chan>, Arc<Chan>, Arc<Chan>) {
+    let (ours, theirs) = crate::devpipe::make().expect("a pipe");
+    let file = Qid { path: 1, version: 0, ty: 0 };
+    let version = R::Version { msize: MSIZE, version: VERSION };
+    let walked = R::Walk { qids: Qids::new(&[file]).expect("one qid") };
+    answer_ahead(&theirs, &[(NOTAG, version), (0, R::Attach { qid: ROOT }), (0, walked)]);
+    let root = mount(&ours);
+    let file = walk(&root, "f1").expect("it walks");
+    take_requests(&theirs, 3);
+    (ours, theirs, root, file)
+}
+
+/// A server that answers a large write before it has read it leaves the pipe
+/// full with nothing unanswered.  A close returns all the same, and its clunk goes
+/// out whole, once, after the server has read, or not at all when the last file
+/// goes first.
+#[test]
+fn a_close_returns_when_the_pipe_is_full() {
+    let _guard = setup();
+    for server_reads in [true, false] {
+        fresh();
+        let (ours, theirs, root, file) = pipe_mount();
+        let most = max_data(MSIZE);
+        answer_ahead(&theirs, &[(0, R::Write { count: most })]);
+        assert_eq!(Mount.write(&root, 0, &vec![0; most as usize]), Ok(most as usize));
+        as_process(B, A, move || drop(file)).expect("a close does not sleep");
+        run(A);
+        if server_reads {
+            assert!(take_requests(&theirs, 1)[0].contains("Write"));
+            let qid = ROOT;
+            answer_ahead(&theirs, &[(0, R::Stat { stat: dev::record_of(3, qid, "/") })]);
+            assert_eq!(name_of(&root), Ok("/".into()));
+            let sent = take_requests(&theirs, 2);
+            assert_eq!(sent, ["Stat { fid: 0 }", "Clunk { fid: 1 }"]);
+        }
+        as_process(B, A, move || drop(root)).expect("a close does not sleep");
+        run(A);
+        assert_eq!(sessions(), 0);
+        drop(ours);
+        let last = if server_reads { "Clunk { fid: 0 }" } else { "Write" };
+        assert!(take_requests(&theirs, 1)[0].contains(last));
+        assert_eq!(dev::read(&theirs, 0, &mut [0; 9]), Ok(0));
+    }
+}
+
+/// A clunk wakes a server that sleeps until there is something to read.
+#[test]
+fn a_clunk_wakes_the_server() {
+    let _guard = setup();
+    let (_ours, theirs, root, file) = pipe_mount();
+    let other = move || {
+        assert_eq!(state_of(B), ProcState::Sleeping);
+        run(A);
+        drop(file);
+        assert_eq!(state_of(B), ProcState::Ready, "the server was not told");
+        run(B);
+    };
+    run(B);
+    let (read, cut) = preempt_after(usize::MAX, other, || dev::read(&theirs, 0, &mut [0; 99]));
+    assert_eq!((read, cut), (Ok(CLUNK_LEN), false));
+    run(A);
+    drop(root);
+}
+
+/// A bad frame that comes while a process sleeps in the connection's write, the
+/// pipe being full, ends that write, and the server reads what was written and
+/// then the end of the file, though the process still has the connection open.
+#[test]
+fn a_dead_session_hangs_up() {
+    let _guard = setup();
+    let (ours, theirs, root, _file) = pipe_mount();
+    let (session, fid) = session_of(&root);
+    let data = vec![0; max_data(MSIZE) as usize];
+    let tag = session.send(&T::Write { fid, offset: 0, data: &data }, 0).expect("it is sent");
+    let shared = Arc::clone(&session);
+    let other = {
+        let theirs = Arc::clone(&theirs);
+        move || {
+            assert_eq!(state_of(B), ProcState::Sleeping, "the pipe has room");
+            run(A);
+            assert_eq!(dev::write(&theirs, 0, &[0; HEADER]), Ok(HEADER));
+            assert_eq!(shared.receive(tag), Err(ERR_HUNGUP));
+            assert_eq!(state_of(B), ProcState::Ready, "the writer was not told");
+            run(B);
+        }
+    };
+    run(B);
+    let (reply, cut) = preempt_after(usize::MAX, other, || session.call(&T::Stat { fid }, 0));
+    assert_eq!((reply, cut), (Err(ERR_HUNGUP), false));
+    run(A);
+    assert!(take_requests(&theirs, 1)[0].contains("Write"));
+    let mut buf = [0u8; 99];
+    let part = dev::read(&theirs, 0, &mut buf).expect("the front of the stat");
+    assert!(part < HEADER + 4);
+    let end = as_process(C, A, {
+        let theirs = Arc::clone(&theirs);
+        move || dev::read(&theirs, 0, &mut [0; 9])
+    });
+    assert_eq!(end, Some(Ok(0)), "the server waits for more");
+    run(A);
+    assert!(dev::write(&theirs, 0, b"x").is_err());
+    drop((ours, session));
 }

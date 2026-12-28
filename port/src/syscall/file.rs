@@ -192,8 +192,12 @@ pub(super) fn bind(new: u64, newlen: u64, old: u64, oldlen: u64, flag: u64) -> u
 const PAIR_LEN: usize = 16;
 
 /// Mount the tree a file server serves, as [`MOUNT`] says of the arguments, and
-/// return 0 or [`ERR`].  The server is asked last, when all else is known to be
-/// in order, and what it gave is let go of when the bind fails.
+/// return 0 or [`ERR`].  The arguments are checked before the server is asked.
+/// What is left for the bind to find is a mount table or union with no room, and
+/// a server's file on a directory or the other way round: what the server gave is
+/// let go of then.  A mount that fails once the server was asked leaves the pipe
+/// with the kernel, as one that works does, and it can be mounted from again
+/// unless the server broke the protocol.
 pub(super) fn mount(args: [u64; 6]) -> u64 {
     match mount_on(args) {
         Ok(()) => 0,
@@ -210,6 +214,7 @@ fn mount_on([fd, afd, old, oldlen, flag, aname]: [u64; 6]) -> crate::Result<()> 
     let aname = copy_name(aname, &mut buf)?;
     let conn = crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd)?;
     let old = walk_ns(old, oldlen, false)?;
+    crate::namespace::check_flags(&old, flag)?;
     let root = crate::devmnt::attach(&conn, aname)?;
     crate::proc::current_ns().bind(&root, &old, flag)
 }

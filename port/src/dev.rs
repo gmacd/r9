@@ -302,6 +302,24 @@ pub trait Dev: Sync {
     fn wstat(&self, _chan: &Chan, _buf: &[u8]) -> crate::Result<()> {
         Err(ERR_UNSUPPORTED)
     }
+
+    /// The device as a carrier of 9P, when its files can be.
+    fn connection(&self) -> Option<&dyn Connection> {
+        None
+    }
+}
+
+/// What a device whose files can carry 9P does for the mount device, besides
+/// reading and writing.  Neither call sleeps.
+pub trait Connection: Sync {
+    /// Write the whole of `message` to `chan` and return true, or write nothing
+    /// and return false when there is no room for all of it now.
+    fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool>;
+
+    /// End the stream, both ways, as the close of `chan` will: whoever sleeps in
+    /// a read or write of either end is woken, and the other end reads what it
+    /// has not read yet and then the end of the file.
+    fn hang_up(&self, chan: &Chan);
 }
 
 /// Close `chan` when it is open and release it otherwise.  No device fails a
@@ -325,7 +343,8 @@ pub struct Device {
 /// The device table, by the letter the device goes by: `r` is the root,
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
 /// open descriptors, `s` is the posted files, `w` is the watchdog, `$` is PCI,
-/// `p` is the processes and `M` is what is mounted from file servers.  A Chan
+/// `p` is the processes, `f` is the framebuffer and `M` is what is mounted from
+/// file servers.  A Chan
 /// names its device by its index here.
 /// The test build holds two more devices: `t`, which counts what it is asked
 /// to do, and `T`, a connection to a file server the tests script.
@@ -468,6 +487,11 @@ pub fn remove(chan: Arc<Chan>) -> crate::Result<()> {
 pub(crate) fn give_back(chan: &Chan) {
     debug_assert!(crate::arch::islo(), "a Chan dropped with interrupts masked");
     take_back(DEVICES[chan.dev()].dev, chan);
+}
+
+/// The device of `chan` as a carrier of 9P, when its files can be.
+pub fn connection(chan: &Chan) -> Option<&'static dyn Connection> {
+    DEVICES[chan.dev()].dev.connection()
 }
 
 /// Read up to `buf.len()` bytes from the file `chan` names at `offset`

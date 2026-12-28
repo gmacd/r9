@@ -105,11 +105,14 @@ fn a_mount_that_fails_leaves_nothing() {
         failed_with(mount_call(page, 0, b"/none", MREPL, b""), ERR_NOENT);
         failed_with(mount_call(page, 0, b"/bin", MREPL, &[b'x'; 257]), ERR_LONGNAME);
         failed_with(mount_call(page, 0, b"/bin", MREPL, b"\xff"), ERR_BADARG);
+        failed_with(mount_call(page, 0, b"/bin", MBEFORE | MAFTER, b""), ERR_BADARG);
+        failed_with(mount_call(page, 0, b"/bin", 1 << 9, b""), ERR_BADARG);
+        failed_with(mount_call(page, 0, b"/dev/null", MAFTER, b"f1"), ERR_BADARG);
+        assert_eq!(path_call(page, OPEN, b"/dev/null", [ORDWR, 0]), 1);
+        failed_with(mount_call(page, 1, b"/bin", MREPL, b""), crate::devmnt::ERR_BADCONN);
         assert_eq!(server(conn, |server| server.sent.len()), 0);
         assert_eq!(conn.for_process(|| Ok(())), Ok(()));
 
-        failed_with(mount_call(page, 0, b"/bin", MBEFORE | MAFTER, b""), ERR_BADARG);
-        failed_with(mount_call(page, 0, b"/bin", 1 << 9, b""), ERR_BADARG);
         let mismatch = "bind: file and directory mismatch";
         failed_with(mount_call(page, 0, b"/bin", MREPL, b"f1"), mismatch);
         assert_eq!((sessions(), live(conn)), (0, 0));
@@ -317,5 +320,37 @@ fn the_last_mount_lets_go_of_the_connection() {
         assert_eq!((sessions(), live(conn)), (0, 0));
         let sent = server(conn, |server| server.requests());
         assert!(sent.last().expect("a request").contains("Clunk"));
+    });
+}
+
+/// A read of a union whose member runs out of memory fails, and the next one goes
+/// on from there: no member is passed over.
+#[test]
+fn a_union_read_without_memory_loses_nothing() {
+    in_a_process(|page, _| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b"d1"), 0);
+        assert_eq!(mount_call(page, 0, b"/bin", MAFTER, b"d2"), 0);
+        let fd = path_call(page, OPEN, b"/bin", [OREAD, 0]);
+        let at = page.as_mut_ptr() as u64;
+        let mut names = alloc::vec::Vec::new();
+        let mut failures = 0;
+        loop {
+            let read = |failing| {
+                without_allocation(failing, || dispatch(PREAD, [fd, at, 2048, u64::MAX, 0, 0], 0))
+            };
+            let n = (0..).map(read).find(|&n| {
+                if n == ERR {
+                    assert_eq!(last_error(), ERR_NOMEM.as_bytes());
+                    failures += 1;
+                }
+                n != ERR
+            });
+            match n.expect("a read") as usize {
+                0 => break,
+                n => names.extend(names_in(&page[..n])),
+            }
+        }
+        assert_eq!(names, [listed(1), listed(2)].concat());
+        assert!(failures > 2);
     });
 }

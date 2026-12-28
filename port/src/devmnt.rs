@@ -1,13 +1,15 @@
 //! The mount device: the kernel's 9P2000 client, after Plan 9's `devmnt`.  Each
 //! operation on a file of a mounted tree becomes a request to the server at the
-//! other end of a connection, a byte stream such as a pipe's end, and waits for
-//! the reply.  Only [`attach`], which the `mount` call uses, gives a way in: the
-//! device has no root to name.
+//! other end of a connection, which is a pipe, and waits for the reply.  Only
+//! [`attach`], which the `mount` call uses, gives a way in: the device has no root
+//! to name.
 //!
 //! A [`Session`] is what the kernel keeps for one connection, shared by all that
 //! is mounted from it.  The Chans of the trees hold it, so it goes with the last
 //! of them, and the kernel's reference to the connection with it.  A Chan has a
-//! [`File`] besides, with the fid the server knows it by.  Fids are not reused.
+//! [`File`] besides, with the fid the server knows it by.  Fids are not reused, so
+//! a session has 2^32 - 1 of them, one for each walk, attach and create, and
+//! after that only a new session does.
 //!
 //! The processes that wait for a reply share the reading of the connection:
 //!
@@ -22,31 +24,43 @@
 //!   every process that waits.  The first of them to run takes the role, and the
 //!   others sleep again.
 //! - When the session dies the reader and the waiters are woken, and each fails
-//!   with [`ERR_HUNGUP`], unless its reply has come already.
+//!   with [`ERR_HUNGUP`], unless its reply has come already.  The kernel's end of
+//!   the connection is hung up, which wakes a process that is writing to it too.
+//!
+//! There are [`NTAG`] tags.  While that many requests are unanswered, such as
+//! reads of a terminal, every other request of the session waits, those of other
+//! mounts of the connection included.
 //!
 //! A sleeper tests its condition and goes to sleep in one step, and whoever
 //! makes the condition true wakes it after, so no wakeup is lost.
 //!
 //! A clunk must not wait: the process that closes a file may be ending, or may
-//! be the server.  It is sent at once when that cannot sleep, which needs a free
-//! tag, nobody writing, and room in a pipe for all that is unanswered.  Otherwise
-//! it stays on a list in the session, and whoever ends one of those conditions
-//! sends it.  When only replies to clunks are outstanding that is the next
-//! request, since nobody reads until then.
+//! be the server.  It is sent at once when a tag is free, nobody is writing, and
+//! the pipe takes the whole of it there and then.  Otherwise it stays on a list in
+//! the session, and whoever ends a write or gets a reply tries again.  With
+//! [`NTAG`] clunks unanswered nobody reads the replies, so those after them go
+//! with the next request.  When the last Chan goes before that they are not sent:
+//! a server whose connection stays open keeps their fids until the next version.
 //!
 //! The server is not trusted.  A reply that does not fit its request fails the
-//! request, and one that cannot be framed ends the session.  There is no flush:
-//! a process waits until the server answers or the connection closes.
+//! request, and one that cannot be framed ends the session.  What does not
+//! fit includes a record longer than [`RECORD_MAX`](dev::RECORD_MAX), and one with
+//! a name no path could hold: empty, `.`, `..`, or with a `/` or a control character in it, but
+//! that a root may be called `/` in its own stat.  A name longer than the kernel's
+//! own files have, [`NAME_MAX`](dev::NAME_MAX), is allowed.  There is no flush: a
+//! process waits until the server answers or the connection closes.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use ninep::msg::{IOHDRSZ, NOFID, NOTAG, Names, R, T, VERSION, max_data, message_len};
+use ninep::msg::{IOHDRSZ, NOFID, NOTAG, Names, R, RERROR, T, VERSION, max_data, message_len};
 
 use crate::chan::{Chan, Node, Private, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_NOMEM, ERR_SERVER};
+use crate::dev::{
+    self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_NOMEM, ERR_SERVER,
+};
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
@@ -68,12 +82,14 @@ pub const ERR_TOOLONG: &str = "request too long for file server";
 /// The error string for a mount when there are [`NSESSION`] connections.
 pub const ERR_FULL: &str = "too many mounted connections";
 
-/// The error string for a file that cannot carry 9P: a directory, or a file that
-/// is itself in a mounted tree, since each such mount would nest the kernel's
-/// calls one deeper.
+/// The error string for a file that cannot carry 9P, which is any but a pipe's
+/// end.
 pub const ERR_BADCONN: &str = "cannot mount that file";
 
-/// The error string for a request when a connection has had every fid.
+/// The text of a server's error that has none.
+pub const UNSAID: &str = "file server error";
+
+/// The error string for a request when a session has had every fid.
 pub const ERR_NOFIDS: &str = "out of fids";
 
 /// The number of connections that carry a session at once.
@@ -100,15 +116,15 @@ const READ_HEADER: usize = HEADER + 4;
 /// The bytes of an Rstat ahead of its record.
 const STAT_HEADER: usize = HEADER + 2;
 
+/// The bytes of an Rerror ahead of its text.
+const ERROR_HEADER: usize = HEADER + 2;
+
 /// The bytes of a Tclunk.
 const CLUNK_LEN: usize = HEADER + 4;
 
 /// The least room for a reply, enough for any without data or a record and for
 /// the text of an error.
 const REPLY_MIN: usize = 512;
-
-/// The bytes of a pipe, which hold what is unanswered without a writer waiting.
-const PIPE_ROOM: usize = IOUNIT;
 
 /// The mount device.
 pub struct Mount;
@@ -151,10 +167,14 @@ impl Listing {
         &self.reply[self.start..self.end]
     }
 
-    /// Go past the next `n` bytes.
+    /// Go past the next `n` bytes, and give the buffer back when they are the
+    /// last.
     fn pass(&mut self, n: usize) {
-        self.start += n;
         self.at += n as u64;
+        self.start += n;
+        if self.start == self.end {
+            *self = Listing { at: self.at, ..Listing::new() };
+        }
     }
 }
 
@@ -162,34 +182,26 @@ impl Listing {
 enum Slot {
     /// No request has it.
     Free,
-    /// A clunk of `len` bytes has it, and nobody waits for the reply.
-    Unwanted { len: usize },
-    /// A request of `len` bytes has it, and the reply goes into `reply`.
-    Wanted { len: usize, reply: Vec<u8> },
-    /// The reader is filling the buffer of a request of `len` bytes.
-    Arriving { len: usize },
-    /// The reply is here, whole, or empty when the buffer had no room for it.
+    /// A clunk has it, and nobody waits for the reply.
+    Unwanted,
+    /// A request has it, and the reply goes into the buffer.
+    Wanted(Vec<u8>),
+    /// The reader is filling the buffer of the request.
+    Arriving,
+    /// The reply is here, or as much of its front as the buffer had room for.
     Arrived(Vec<u8>),
 }
 
-impl Slot {
-    /// The bytes of the request when it is unanswered.
-    fn unanswered(&self) -> usize {
-        match self {
-            Slot::Unwanted { len } | Slot::Wanted { len, .. } | Slot::Arriving { len } => *len,
-            Slot::Free | Slot::Arrived(_) => 0,
-        }
-    }
-}
-
 /// The parts of a session that change: the requests by tag, whether a process
-/// reads the connection, whether the session has died, and the files whose
-/// clunks wait to be sent.
+/// reads the connection, whether the session has died, the files whose clunks wait
+/// to be sent, and whether somebody has asked for those to be tried since the last
+/// try began.
 struct State {
     slots: [Slot; NTAG],
     reading: bool,
     dead: bool,
     unsent: Option<Arc<File>>,
+    clunks_due: bool,
 }
 
 impl State {
@@ -211,19 +223,18 @@ impl State {
         (0..NTAG).any(|tag| self.has_arrived(tag))
     }
 
-    /// The tag for a clunk when one waits and can be sent without sleeping.
-    fn clunk_tag(&self) -> Option<usize> {
-        let unanswered: usize = self.slots.iter().map(Slot::unanswered).sum();
-        let fits = unanswered + CLUNK_LEN <= PIPE_ROOM;
-        if self.unsent.is_none() || !fits { None } else { self.usable_tag() }
+    /// Put `file` first of those whose clunks wait.
+    fn put_clunk(&mut self, file: Arc<File>) {
+        file.next.with(|next| *next = self.unsent.take());
+        self.unsent = Some(file);
     }
 
-    /// Take the first clunk that waits, with a tag, when it can be sent.
+    /// Take the first clunk that waits, with a tag, when there is one.
     fn take_clunk(&mut self) -> Option<(usize, Arc<File>)> {
-        let tag = self.clunk_tag()?;
+        let tag = self.usable_tag()?;
         let file = self.unsent.take()?;
         self.unsent = file.next.with(Option::take);
-        self.slots[tag] = Slot::Unwanted { len: CLUNK_LEN };
+        self.slots[tag] = Slot::Unwanted;
         Some((tag, file))
     }
 }
@@ -237,6 +248,7 @@ impl State {
 /// locked, in a hold of it.
 pub(crate) struct Session {
     conn: Arc<Chan>,
+    wire: &'static dyn Connection,
     msize: AtomicU32,
     next_fid: AtomicU32,
     starting: QLock<()>,
@@ -270,16 +282,14 @@ enum Next {
 }
 
 impl Session {
-    /// The session of the connection `conn`, started, or a new one when it has
-    /// none.
-    fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
-        if conn.qid().is_dir() || conn.dev() == dev::MOUNT {
-            return Err(ERR_BADCONN);
-        }
-        conn.check_readable()?;
-        conn.check_writable()?;
-        let new = Arc::try_new(Session {
+    /// A session on `conn` that has not started, made in the heap, since it is
+    /// large for a stack.
+    #[inline(never)]
+    fn new(conn: &Arc<Chan>, wire: &'static dyn Connection) -> crate::Result<Arc<Session>> {
+        let mut new = Arc::try_new_uninit().map_err(|_| ERR_NOMEM)?;
+        Arc::get_mut(&mut new).expect("no other has it").write(Session {
             conn: Arc::clone(conn),
+            wire,
             msize: AtomicU32::new(0),
             next_fid: AtomicU32::new(0),
             starting: QLock::new(()),
@@ -294,10 +304,21 @@ impl Session {
                     reading: false,
                     dead: false,
                     unsent: None,
+                    clunks_due: false,
                 },
             ),
-        })
-        .map_err(|_| ERR_NOMEM)?;
+        });
+        // SAFETY: the whole session has just been written.
+        Ok(unsafe { new.assume_init() })
+    }
+
+    /// The session of the connection `conn`, started, or a new one when it has
+    /// none.
+    fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
+        let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
+        conn.check_readable()?;
+        conn.check_writable()?;
+        let new = Session::new(conn, wire)?;
         let session = SESSIONS.with(|table| {
             let ours = table.iter().flatten().filter(|entry| entry.conn == Arc::as_ptr(conn));
             if let Some(session) = ours.filter_map(|entry| entry.session.upgrade()).next() {
@@ -313,7 +334,8 @@ impl Session {
 
     /// Exchange versions with the server, unless that is done, and take the
     /// connection for the kernel, for good.  When the exchange fails so does the
-    /// session, with any other mount that waits for it.
+    /// session, with any other mount that waits for it.  A server that only
+    /// refuses is not hung up on, and can be asked again.
     fn start(&self) -> crate::Result<()> {
         self.starting.with(|_| {
             if self.is_dead() {
@@ -324,7 +346,9 @@ impl Session {
             }
             let mut buf = bounce_buffer(REPLY_MIN)?;
             self.conn.claim()?;
-            let msize = self.exchange_versions(&mut buf).inspect_err(|_| self.die())?;
+            let msize = self.exchange_versions(&mut buf).inspect_err(|&err| {
+                if matches!(err, ERR_VERSION | ERR_SERVER) { self.end() } else { self.die() }
+            })?;
             self.msize.store(msize, Ordering::Relaxed);
             Ok(())
         })
@@ -341,8 +365,8 @@ impl Session {
                 self.discard(len - HEADER)?;
                 continue;
             }
-            self.read_full(buf.get_mut(HEADER..len).ok_or(ERR_BADREPLY)?)?;
-            return match decode(&buf[..len])? {
+            let kept = self.read_body(buf, len)?;
+            return match decode(&buf[..kept])? {
                 R::Version { msize, version: VERSION } if (MSIZE_MIN..=MSIZE).contains(&msize) => {
                     Ok(msize)
                 }
@@ -358,9 +382,15 @@ impl Session {
         self.state.with(|state| state.dead)
     }
 
+    /// End the session and hang up, since the connection is of no more use.
+    fn die(&self) {
+        self.end();
+        self.wire.hang_up(&self.conn);
+    }
+
     /// End the session: every request fails from now on, and so does every
     /// process that waits for a reply that has not come.
-    fn die(&self) {
+    fn end(&self) {
         let mut unsent = self.state.with(|state| {
             state.dead = true;
             state.unsent.take()
@@ -374,10 +404,7 @@ impl Session {
     /// Wake every process that waits for a reply that has not come, or for a tag.
     fn wake_waiters(&self) {
         let waited = self.state.with(|state| {
-            state
-                .slots
-                .each_ref()
-                .map(|slot| matches!(slot, Slot::Wanted { .. } | Slot::Arriving { .. }))
+            state.slots.each_ref().map(|slot| matches!(slot, Slot::Wanted(_) | Slot::Arriving))
         });
         for (wait, _) in self.waits.iter().zip(waited).filter(|(_, waited)| *waited) {
             wait.wakeup();
@@ -399,13 +426,9 @@ impl Session {
 
     /// A fid that no file of the session has had.
     fn new_fid(&self) -> crate::Result<u32> {
-        let fid = self.next_fid.load(Ordering::Relaxed);
-        if fid == NOFID {
-            return Err(ERR_NOFIDS);
-        }
-        let taken =
-            self.next_fid.compare_exchange(fid, fid + 1, Ordering::Relaxed, Ordering::Relaxed);
-        if taken.is_ok() { Ok(fid) } else { self.new_fid() }
+        self.next_fid
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |fid| (fid != NOFID).then(|| fid + 1))
+            .map_err(|_| ERR_NOFIDS)
     }
 
     /// Send `request` and give what `take` makes of the reply, which has at most
@@ -437,7 +460,7 @@ impl Session {
         }
         let mut message = bounce_buffer(len)?;
         request.encode(0, &mut message)?;
-        let tag = self.take_tag(len, bounce_buffer(room.max(REPLY_MIN))?)?;
+        let tag = self.take_tag(bounce_buffer(room.max(REPLY_MIN))?)?;
         message[HEADER - 2..HEADER].copy_from_slice(&(tag as u16).to_le_bytes());
         if self.writing.with(|_| self.write(&message)).is_err() {
             self.die();
@@ -446,12 +469,12 @@ impl Session {
         Ok(tag)
     }
 
-    /// Take a tag for a request of `len` bytes, whose reply goes into `reply`,
+    /// Take a tag for a request whose reply goes into `reply`,
     /// waiting for one when there is none.  This reads the connection only while
     /// every tag has a request that is unanswered: one that is answered gives
     /// its tag back without another message.
-    fn take_tag(&self, len: usize, reply: Vec<u8>) -> crate::Result<usize> {
-        let mut slot = Slot::Wanted { len, reply };
+    fn take_tag(&self, reply: Vec<u8>) -> crate::Result<usize> {
+        let mut slot = Slot::Wanted(reply);
         self.tag_turn.with(|_| {
             loop {
                 let taken = self.state.with(|state| {
@@ -537,16 +560,14 @@ impl Session {
         let tag = tag as usize;
         let buffer = self.state.with(|state| {
             let slot = state.slots.get_mut(tag).ok_or(ERR_BADREPLY)?;
-            match core::mem::replace(slot, Slot::Free) {
-                Slot::Wanted { len, reply } => {
-                    *slot = Slot::Arriving { len };
+            match slot {
+                Slot::Unwanted => Ok(None),
+                Slot::Wanted(reply) => {
+                    let reply = core::mem::take(reply);
+                    *slot = Slot::Arriving;
                     Ok(Some(reply))
                 }
-                other => {
-                    let is_clunk = matches!(other, Slot::Unwanted { .. });
-                    *slot = other;
-                    if is_clunk { Ok(None) } else { Err(ERR_BADREPLY) }
-                }
+                _ => Err(ERR_BADREPLY),
             }
         })?;
         let Some(mut reply) = buffer else {
@@ -555,16 +576,11 @@ impl Session {
             self.tag_wait.wakeup();
             return Ok(());
         };
-        if let Some(body) = reply.get_mut(HEADER..len) {
-            self.read_full(body)?;
-            reply[..HEADER].copy_from_slice(&header);
-            reply.truncate(len);
-        } else {
-            self.discard(len - HEADER)?;
-            reply.clear();
-        }
+        reply[..HEADER].copy_from_slice(&header);
+        let kept = self.read_body(&mut reply, len)?;
+        reply.truncate(kept);
         self.state.with(|state| {
-            if let slot @ Slot::Arriving { .. } = &mut state.slots[tag] {
+            if let slot @ Slot::Arriving = &mut state.slots[tag] {
                 *slot = Slot::Arrived(core::mem::take(&mut reply));
             }
         });
@@ -581,6 +597,16 @@ impl Session {
             return Err(ERR_BADREPLY);
         }
         Ok((u16::from_le_bytes([buf[HEADER - 2], buf[HEADER - 1]]), len))
+    }
+
+    /// Read the rest of a message of `len` bytes, whose header is in `buf`, into
+    /// `buf`, drop what it has no room for, and give how much of the message it
+    /// holds.
+    fn read_body(&self, buf: &mut [u8], len: usize) -> crate::Result<usize> {
+        let kept = len.min(buf.len());
+        self.read_full(&mut buf[HEADER..kept])?;
+        self.discard(len - kept)?;
+        Ok(kept)
     }
 
     /// Fill `buf` from the connection, however many reads that takes.
@@ -621,8 +647,7 @@ impl Session {
             if !state.dead
                 && let Some(file) = file.take()
             {
-                file.next.with(|next| *next = state.unsent.take());
-                state.unsent = Some(file);
+                state.put_clunk(file);
             }
         });
         self.send_clunks();
@@ -630,20 +655,37 @@ impl Session {
 
     /// Send the clunks that wait, as far as that can be done without sleeping.
     /// Everyone who has written to the connection or freed a tag does this
-    /// after, so a clunk that finds somebody writing is sent by them.
+    /// after.  One who finds somebody writing has left word in `clunks_due`, which
+    /// the writer sees when it has done writing and does this itself.
     fn send_clunks(&self) {
-        loop {
-            let held = self.writing.try_with(|_| {
-                while let Some((tag, file)) = self.state.with(State::take_clunk) {
-                    let mut message = [0u8; CLUNK_LEN];
-                    let encoded = T::Clunk { fid: file.fid }.encode(tag as u16, &mut message);
-                    if encoded.is_err() || self.write(&message).is_err() {
-                        self.die();
-                    }
-                }
-            });
-            if held.is_none() || self.state.with(|state| state.clunk_tag().is_none()) {
+        self.state.with(|state| state.clunks_due = true);
+        while self.state.with(|state| state.clunks_due) {
+            if self.writing.try_with(|_| self.offer_clunks()).is_none() {
                 return;
+            }
+        }
+    }
+
+    /// Send the clunks that wait until there is no tag or no room for the next,
+    /// for a caller that holds `writing`.
+    fn offer_clunks(&self) {
+        self.state.with(|state| state.clunks_due = false);
+        while let Some((tag, file)) = self.state.with(State::take_clunk) {
+            let mut message = [0u8; CLUNK_LEN];
+            let sent = T::Clunk { fid: file.fid }
+                .encode(tag as u16, &mut message)
+                .and_then(|_| self.wire.offer(&self.conn, &message));
+            match sent {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.state.with(|state| {
+                        state.slots[tag] = Slot::Free;
+                        state.put_clunk(file);
+                    });
+                    self.tag_wait.wakeup();
+                    return;
+                }
+                Err(_) => self.die(),
             }
         }
     }
@@ -659,22 +701,40 @@ impl Drop for Session {
             table.iter_mut().find_map(|slot| slot.take_if(is_own))
         });
         drop(entry);
-        self.die();
+        self.end();
     }
 }
 
 /// The reply in `message`.  The text of an error goes to the running process,
 /// and [`ERR_SERVER`] stands for it.
 fn decode(message: &[u8]) -> crate::Result<R<'_>> {
-    match R::decode(message) {
-        Ok((_, R::Error { name })) => {
-            let len = name.floor_char_boundary(crate::proc::ERRSTR_LEN);
-            crate::proc::set_errstr(&name[..len]);
-            Err(ERR_SERVER)
-        }
-        Ok((_, reply)) => Ok(reply),
-        Err(_) => Err(ERR_BADREPLY),
+    let name = match R::decode(message) {
+        Ok((_, R::Error { name })) => name,
+        Ok((_, reply)) => return Ok(reply),
+        Err(_) => cut_error(message).ok_or(ERR_BADREPLY)?,
+    };
+    let len = name.floor_char_boundary(crate::proc::ERRSTR_LEN);
+    crate::proc::set_errstr(if name.is_empty() { UNSAID } else { &name[..len] });
+    Err(ERR_SERVER)
+}
+
+/// The front of the text of the error in `message`, which has lost its end for
+/// want of room.
+fn cut_error(message: &[u8]) -> Option<&str> {
+    let (header, text) = message.split_at_checked(ERROR_HEADER)?;
+    let size = message_len(message).ok()?;
+    let len = u16::from_le_bytes([header[HEADER], header[HEADER + 1]]) as usize;
+    if header[4] != RERROR || size <= message.len() || size != ERROR_HEADER + len {
+        return None;
     }
+    let text = match core::str::from_utf8(text) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() => {
+            core::str::from_utf8(&text[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    (!text.contains('\0')).then_some(text)
 }
 
 /// The mode the server is asked to open a file with for the open mode `mode`.  A
@@ -686,11 +746,19 @@ fn open_mode(mode: u64, is_dir: bool) -> crate::Result<u8> {
     if mode & !(3 | OTRUNC | ORCLOSE) != 0 { Err(ERR_BADARG) } else { Ok(mode as u8) }
 }
 
-/// Whether `bytes` are whole records.
+/// Whether a path can reach a file called `name`.
+fn is_name(name: &str) -> bool {
+    let is_bad = |b: u8| b == b'/' || b.is_ascii_control();
+    !matches!(name, "" | "." | "..") && !name.bytes().any(is_bad)
+}
+
+/// Whether `bytes` are whole records the kernel takes, as the module says.
 fn are_records(mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         match (ninep::Stat::decode(bytes), ninep::record_len(bytes)) {
-            (Ok(_), Ok(len)) => bytes = &bytes[len..],
+            (Ok(stat), Ok(len)) if len <= dev::RECORD_MAX && is_name(stat.name) => {
+                bytes = &bytes[len..];
+            }
             _ => return false,
         }
     }
@@ -790,10 +858,13 @@ impl Mounted {
                 listing.at = u64::MAX;
                 return Err(ERR_BADREPLY);
             }
+            if reply.len() == READ_HEADER {
+                return Ok(0);
+            }
             (listing.start, listing.end) = (READ_HEADER, reply.len());
             listing.reply = reply;
         }
-        if listing.left().is_empty() { Ok(0) } else { ninep::record_len(listing.left()) }
+        ninep::record_len(listing.left())
     }
 
     /// Read whole records of the directory at `offset` into `buf`.  A read at 0
@@ -849,14 +920,14 @@ impl Dev for Mount {
         Ok(Private::Mount(Mounted::of(chan)?.walk(&[])?.0))
     }
 
-    /// The record the server gives.  One with longer names than the kernel's
-    /// records have is a bad reply.
+    /// The record the server gives, when the kernel takes it, as the module says.
+    /// The buffer for the reply has no room for one that is too long.
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
         let mounted = Mounted::of(chan)?;
         let request = T::Stat { fid: mounted.file.fid };
         let reply = mounted.session.call(&request, STAT_HEADER + dev::RECORD_MAX)?;
         match decode(&reply)? {
-            R::Stat { stat } => stat.encode(buf),
+            R::Stat { stat } if stat.name == "/" || is_name(stat.name) => stat.encode(buf),
             _ => Err(ERR_BADREPLY),
         }
     }
@@ -950,7 +1021,7 @@ impl Dev for Mount {
     }
 }
 
-const _: () = assert!(MSIZE_MIN > IOHDRSZ && MSIZE as usize <= PIPE_ROOM);
+const _: () = assert!(MSIZE_MIN > IOHDRSZ && MSIZE as usize <= IOUNIT);
 
 #[cfg(test)]
 pub(crate) mod tests;

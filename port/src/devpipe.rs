@@ -26,7 +26,7 @@ use core::cell::UnsafeCell;
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Qid};
-use crate::dev::{self, Dev};
+use crate::dev::{self, Connection, Dev};
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
@@ -183,11 +183,11 @@ impl End {
 
     /// Take up to `buf.len()` of the bytes waiting for this end, or `None`
     /// when it must wait for some.  Zero is the end of the file: nothing is
-    /// waiting and the other end is closed.
+    /// waiting and an end is closed.
     fn take(self, buf: &mut [u8]) -> Option<usize> {
         self.with_ring(self.peer(), |state, ring| {
             let fill = &mut state.fills[self.peer()];
-            if fill.len == 0 && state.open[self.peer()] {
+            if fill.len == 0 && state.open == [true; 2] {
                 return None;
             }
             let n = fill.len.min(buf.len());
@@ -201,14 +201,18 @@ impl End {
     }
 
     /// Put as much of `buf` as there is room for in the ring for the other
-    /// end, or fail when that end is closed.
-    fn put(self, buf: &[u8]) -> crate::Result<usize> {
+    /// end, or nothing when that is less than `least`, and return how much.
+    /// Fail when an end is closed.
+    fn put(self, buf: &[u8], least: usize) -> crate::Result<usize> {
         self.with_ring(self.end, |state, ring| {
-            if !state.open[self.peer()] {
+            if state.open != [true; 2] {
                 return Err(ERR_CLOSED);
             }
             let fill = &mut state.fills[self.end];
             let n = (IOUNIT - fill.len).min(buf.len());
+            if n < least {
+                return Ok(0);
+            }
             let at = (fill.head + fill.len) % IOUNIT;
             let first = n.min(IOUNIT - at);
             ring[at..at + first].copy_from_slice(&buf[..first]);
@@ -216,6 +220,32 @@ impl End {
             fill.len += n;
             Ok(n)
         })
+    }
+
+    /// Mark this end closed and wake all who sleep on the pipe.
+    fn hang_up(self) {
+        self.with(|state| state.open[self.end] = false);
+        for queue in &self.pipe().queues {
+            queue.data.wakeup();
+            queue.space.wakeup();
+        }
+    }
+}
+
+impl Connection for Pipes {
+    fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
+        let end = End::of(chan);
+        let queue = &end.pipe().queues[end.end];
+        let put = queue.writers.try_with(|_| end.put(message, message.len()));
+        let is_whole = put.transpose()? == Some(message.len());
+        if is_whole {
+            queue.data.wakeup();
+        }
+        Ok(is_whole)
+    }
+
+    fn hang_up(&self, chan: &Chan) {
+        End::of(chan).hang_up();
     }
 }
 
@@ -233,7 +263,7 @@ impl Dev for Pipes {
                     return Ok(n);
                 }
                 queue.data.sleep(|| {
-                    end.with(|state| state.fills[end.peer()].len > 0 || !state.open[end.peer()])
+                    end.with(|state| state.fills[end.peer()].len > 0 || state.open != [true; 2])
                 });
             }
         })
@@ -248,10 +278,10 @@ impl Dev for Pipes {
         queue.writers.with(|_| {
             let mut written = 0;
             while written < buf.len() {
-                match end.put(&buf[written..]) {
+                match end.put(&buf[written..], 0) {
                     Ok(0) => queue.space.sleep(|| {
                         end.with(|state| {
-                            state.fills[end.end].len < IOUNIT || !state.open[end.peer()]
+                            state.fills[end.end].len < IOUNIT || state.open != [true; 2]
                         })
                     }),
                     Ok(n) => {
@@ -266,14 +296,16 @@ impl Dev for Pipes {
         })
     }
 
+    fn connection(&self) -> Option<&dyn Connection> {
+        Some(self)
+    }
+
     /// Close an end and wake the other end's reader and writer.  Giving up
     /// the end's share of the slot is the last access to it, so the slot
     /// cannot be taken again while a close still uses it.
     fn close(&self, chan: &Chan) -> crate::Result<()> {
         let end = End::of(chan);
-        end.with(|state| state.open[end.end] = false);
-        end.pipe().queues[end.end].data.wakeup();
-        end.pipe().queues[end.peer()].space.wakeup();
+        end.hang_up();
         end.with(|state| state.ends -= 1);
         Ok(())
     }
@@ -589,6 +621,58 @@ mod tests {
             assert_eq!(wrote, Err(ERR_CLOSED));
             cut
         });
+    }
+
+    /// An offered message goes in whole or not at all, and never into the middle of
+    /// another writer's.
+    #[test]
+    fn an_offer_is_whole_or_nothing() {
+        let _guard = setup();
+        let (a, b) = super::make().expect("a free slot");
+        let offer = |bytes: &[u8]| dev::connection(&a).expect("a pipe").offer(&a, bytes);
+        write(&a, &[b'f'; IOUNIT - 4]).expect("the fill");
+        assert_eq!(offer(b"12345"), Ok(false));
+        assert_eq!(length(&b), IOUNIT as u64 - 4);
+        assert_eq!(offer(b"1234"), Ok(true));
+        assert_eq!(offer(b"5"), Ok(false));
+        assert!(read(&b, IOUNIT).ends_with(b"ff1234"));
+
+        write(&a, &[b'f'; IOUNIT - 2]).expect("the fill");
+        let (ours, theirs) = (Arc::clone(&a), Arc::clone(&b));
+        let other = move || {
+            as_b(|| {
+                assert_eq!(read(&theirs, 100).len(), 100);
+                let offered = dev::connection(&ours).expect("a pipe").offer(&ours, b"no");
+                assert_eq!(offered, Ok(false));
+            })
+        };
+        assert_eq!(preempt_after(usize::MAX, other, || write(&a, b"more")).0, Ok(4));
+        run(A);
+        assert!(read(&b, IOUNIT).ends_with(b"ffmore"));
+        drop(b);
+        assert_eq!(offer(b"x"), Err(ERR_CLOSED));
+    }
+
+    /// A pipe hung up at one end is closed for both, a read of either that sleeps
+    /// is woken, and the close of the end still frees the slot once.
+    #[test]
+    fn a_hang_up_ends_both_directions() {
+        let _guard = setup();
+        let free = free_slots();
+        for own_end in [true, false] {
+            at_every_cut(|after| {
+                let (a, b) = super::make().expect("a free slot");
+                let end = Arc::clone(&a);
+                let other = move || as_b(|| dev::connection(&end).expect("a pipe").hang_up(&end));
+                let waiting = if own_end { &a } else { &b };
+                let (got, cut) = preempt_after(after, other, || read(waiting, 8));
+                assert_eq!(got, b"");
+                run(A);
+                assert_eq!([&a, &b].map(|chan| write(chan, b"x")), [Err(ERR_CLOSED); 2]);
+                cut
+            });
+        }
+        assert_eq!(free_slots(), free);
     }
 
     /// Two ends that close at once free the slot once.  One close stops at

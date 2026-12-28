@@ -176,15 +176,16 @@ pub const REMOVE: u64 = 22;
 
 /// The number of the `mount` call: it makes the tree a 9P2000 file server
 /// serves appear in the name space.  The first argument is a descriptor open to
-/// read and write whose other end the server holds, such as one end of a pipe,
-/// and the second is a descriptor to authenticate on, which must be -1.  The
+/// read and write that is one end of a pipe whose other end the server holds, and
+/// the second is a descriptor to authenticate on, which must be -1.  The
 /// path its third and fourth arguments name, a pointer and a byte length, is
 /// what the tree is mounted on, under the flags of [`BIND`] in the fifth.  The
 /// sixth is the address of a (pointer, length) pair of 64-bit integers for the
 /// name of the tree to ask the server for, or null for the empty name.  It
 /// returns 0 or -1, and waits for the server, so the server must be another
-/// process.  The connection belongs to the kernel afterwards: a [`PREAD`] or
-/// [`PWRITE`] of it fails.
+/// process.  The end of the pipe belongs to the kernel once the server has been
+/// asked, whether the mount works or not: a [`PREAD`] or [`PWRITE`] of it fails,
+/// and it can be mounted from again unless the server broke the protocol.
 pub const MOUNT: u64 = 23;
 
 /// The most bytes the value of an environment variable holds.

@@ -174,8 +174,8 @@ impl Reading {
     /// where the read after this one starts.  A read gives records of one
     /// member, the first from `from` on that has any left.  A member that
     /// did not open or does not read is passed over, as in Plan 9, but a
-    /// buffer too short for the next record fails the read, so that no record
-    /// is lost.
+    /// buffer too short for the next record, and running out of memory, fail the
+    /// read, so that no record is lost.
     fn read(&self, from: Cursor, buf: &mut [u8]) -> crate::Result<(usize, Cursor)> {
         let mut at = from;
         while let Some(member) = self.opened.get(at.member) {
@@ -183,7 +183,7 @@ impl Reading {
                 Some(Ok(n)) if n > 0 => {
                     return Ok((n, Cursor { offset: at.offset + n as u64, ..at }));
                 }
-                Some(Err(ninep::ERR_SHORT)) => return Err(ninep::ERR_SHORT),
+                Some(Err(err @ (ninep::ERR_SHORT | ERR_NOMEM))) => return Err(err),
                 _ => at = Cursor { member: at.member + 1, offset: 0 },
             }
         }

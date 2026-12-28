@@ -120,13 +120,7 @@ impl Nspace {
         if new.qid().is_dir() != old.qid().is_dir() {
             return Err("bind: file and directory mismatch");
         }
-        let order = flags & (MBEFORE | MAFTER);
-        if flags & !(MBEFORE | MAFTER | MCREATE) != 0
-            || order == MBEFORE | MAFTER
-            || order != 0 && !old.qid().is_dir()
-        {
-            return Err(ERR_BADARG);
-        }
+        let order = check_flags(old, flags)?;
         let mut bound = members_of(new, flags);
         let added = bound.iter().flatten().count();
         self.mounts.with(|table| {
@@ -219,6 +213,15 @@ impl Nspace {
             })
         })
     }
+}
+
+/// Which of [`MBEFORE`] and [`MAFTER`], if either, a bind onto the file `old`
+/// names with `flags` asks for, or an error for flags it cannot have, as
+/// [`Nspace::bind`] says.
+pub fn check_flags(old: &Chan, flags: u64) -> crate::Result<u64> {
+    let order = flags & (MBEFORE | MAFTER);
+    let is_known = flags & !(MBEFORE | MAFTER | MCREATE) == 0 && order != MBEFORE | MAFTER;
+    if is_known && (order == 0 || old.qid().is_dir()) { Ok(order) } else { Err(ERR_BADARG) }
 }
 
 /// The members a bind of `new` with `flags` adds: `new` itself, or each
