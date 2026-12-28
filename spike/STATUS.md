@@ -15,7 +15,7 @@ Updated: 2026-12-28
 
 - The board: M7-T4 is done with the Pi 500+; M13-T1 is next.
 - The SD card was only tried under QEMU (S-50), and is slow (S-33). The Pi 500+ has another
-  controller, which is M12's.
+  controller, with which it works, read-only (M12-T1).
 - `diskfs` is at version 2 of its format: an image made before T7 has to be made again.
 - All command checks: 6.3 s in memory, 31.3 s on a virtio disk, 26.1 s with
   flushes free on the host (one run each). Flushing is not the main cost, so

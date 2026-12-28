@@ -101,10 +101,16 @@ ERSTSZ is set before.
 
 ## 4. DMA
 
-- **The address RP1 uses for memory is the physical address**, for memory below
-  64 GiB. By the tree, RP1's 0 is PCI 0x10_0000_0000, which is CPU 0 [tree]. M11
-  opened that window. The driver should work it out from the two `dma-ranges`,
-  and refuse memory outside them.
+- **The address RP1 uses for memory at CPU x is 0x10_0000_0000 + x**, for memory below 64 GiB.
+  That is the first entry of RP1's `dma-ranges` that covers it [tree]. It leaves RP1 as the same
+  PCI address, since RP1 maps its addresses below 512 GiB straight to PCI [rp1, table 1], and
+  arrives through the root complex's one window to memory, PCI 0x10_0000_0000 to CPU 0 (seen on
+  the board, `bcm2712-pcie.md`). The driver works it out from the two `dma-ranges`, and refuses
+  memory outside them.
+- The tree has a later entry that gives x itself. By the datasheet that would leave as PCI x,
+  where no window to memory is, so it isn't used. An earlier version of this sheet had it as
+  the address to use. DCBAAP as the firmware leaves it would show which one the firmware takes;
+  T4b can print it.
 - **It is not coherent.** Neither RP1's nodes nor the root complex above has
   `dma-coherent` [tree]. That answers the question M11 left open. So rings,
   contexts and buffers are uncached normal memory, as the framebuffer is.
