@@ -154,7 +154,8 @@ fn mount_disk() -> Result<bool, Error> {
     let post = format!("/srv/{POST}");
     for disk in Dir::open("#S")?.read_all()? {
         let data = format!("/dev/{}/data", disk.name);
-        if run(&format!("/bin/{DISKFS}"), &["-r", "-s", POST, &data], 0)? != "" {
+        let status = run(&format!("/bin/{DISKFS}"), &["-r", "-s", POST, &data], 0)?;
+        if !status.is_empty() {
             continue;
         }
         let server = File::open(&post, libr9::ORDWR);

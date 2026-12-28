@@ -7,8 +7,9 @@
 //! and nothing is served.  `-r` repairs it, prints what that was, and serves it, unless
 //! something cannot be repaired: then nothing is changed.  Neither is done when `/srv` has
 //! the name already.  A disk that is served can't be opened for writing, so it is not served
-//! again, repaired or formatted.  Any other file can be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a byte
-//! for every four, which is 104 kilobytes for a gigabyte.
+//! again, repaired or formatted.  Any other file can be: that destroys files.  The check
+//! needs memory: a bit for each block of 4096 bytes and a byte for every four, which is 104
+//! kilobytes for a gigabyte.
 //!
 //! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
 //! It refuses a file that has one already, which `-F` replaces.
