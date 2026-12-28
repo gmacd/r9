@@ -81,11 +81,21 @@ impl Nspace {
         Nspace { mounts: IrqLock::new("ns", [const { None }; NMOUNT]) }
     }
 
+    /// A group with no mounts to share, or an error when there is no memory.
+    /// It is made in the heap, since it is large for a stack.
+    #[inline(never)]
+    fn shared() -> crate::Result<Arc<Nspace>> {
+        let mut new = Arc::try_new_uninit().map_err(|_| ERR_NOMEM)?;
+        Arc::get_mut(&mut new).expect("no other has it").write(Nspace::new());
+        // SAFETY: the whole group has just been written.
+        Ok(unsafe { new.assume_init() })
+    }
+
     /// A copy of the group: a table of its own holding the same Chans.  The
     /// two groups' locks are held nested, and nothing drops under them,
     /// since the new table starts empty.  Fails when there is no memory.
     pub fn copy(&self) -> crate::Result<Arc<Nspace>> {
-        let copy = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
+        let copy = Nspace::shared()?;
         self.mounts.with(|src| {
             copy.mounts.with(|dst| {
                 for (from, to) in src.iter().zip(dst.iter_mut()) {
@@ -251,7 +261,7 @@ impl Default for Nspace {
 /// `/fd` and `#p` onto `/proc`, and `#e` onto `/env` and `#s` onto `/srv`,
 /// where files can be created.  Fails when there is no memory.
 pub fn boot() -> crate::Result<Arc<Nspace>> {
-    let ns = Arc::try_new(Nspace::new()).map_err(|_| ERR_NOMEM)?;
+    let ns = Nspace::shared()?;
     let root = crate::devroot::root()?;
     for (dev, name, path, flags) in [
         (dev::CONSOLE, b"#c", &b"/dev"[..], MREPL),

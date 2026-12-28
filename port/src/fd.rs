@@ -35,7 +35,9 @@ impl Descriptor {
 
 /// The open files of a group: the fixed table of slots, each holding a
 /// descriptor or nothing, behind a lock so a group shared between processes
-/// keeps one table.
+/// keeps one table.  When the last process lets go of the group its files drop
+/// where they are, one after another, and since nobody else has the group no lock
+/// is held, so a device's close may sleep.
 pub struct FdGroup {
     fds: IrqLock<[Option<Descriptor>; NFD]>,
 }
@@ -58,9 +60,14 @@ impl FdGroup {
         group
     }
 
-    /// An empty group to share, or an error when there is no memory.
+    /// An empty group to share, or an error when there is no memory.  It is
+    /// made in the heap, since it is large for a stack.
+    #[inline(never)]
     pub fn shared() -> crate::Result<Arc<FdGroup>> {
-        Arc::try_new(FdGroup::new()).map_err(|_| ERR_NOMEM)
+        let mut new = Arc::try_new_uninit().map_err(|_| ERR_NOMEM)?;
+        Arc::get_mut(&mut new).expect("no other has it").write(FdGroup::new());
+        // SAFETY: the whole group has just been written.
+        Ok(unsafe { new.assume_init() })
     }
 
     /// A copy of `from`: the same Chans in the same slots, closed by an exec
@@ -143,17 +150,16 @@ impl FdGroup {
 
     /// Close every descriptor opened to be closed by an exec, which the new
     /// program does not inherit, and no other that names the same Chan.  The
-    /// Chans leave their slots under the lock and drop after releasing it,
-    /// as [`FdGroup::close`] does, so a device's close, which may sleep,
-    /// runs with no lock held.
+    /// Chans leave their slots under the lock, all in one hold, and drop after
+    /// releasing it, as [`FdGroup::close`] does, so a device's close, which may
+    /// sleep, runs with no lock held.
     pub fn close_on_exec(&self) {
-        drop(self.take_if(|descriptor| descriptor.close_on_exec));
-    }
-
-    /// Take the descriptors `which` picks out of their slots, for the caller
-    /// to drop with no lock held.
-    fn take_if(&self, which: impl Fn(&Descriptor) -> bool) -> [Option<Descriptor>; NFD] {
-        self.fds.with(|fds| fds.each_mut().map(|slot| slot.take_if(|fd| which(fd))))
+        let mut taken = [const { None::<Arc<Chan>> }; NFD];
+        self.fds.with(|fds| {
+            for (slot, chan) in fds.iter_mut().zip(&mut taken) {
+                *chan = slot.take_if(|fd| fd.close_on_exec).map(|fd| fd.chan);
+            }
+        });
     }
 
     /// Put the Chan the descriptor `oldfd` names into the descriptor
@@ -182,16 +188,6 @@ impl FdGroup {
         })?;
         drop(replaced);
         Ok(slot)
-    }
-}
-
-/// The group's own drop takes every Chan out of the table under the lock
-/// and drops them after releasing it, so the device closes the group's
-/// files — which may sleep — with no lock held.  A group another process
-/// still holds only loses its own references here.
-impl Drop for FdGroup {
-    fn drop(&mut self) {
-        drop(self.take_if(|_| true));
     }
 }
 

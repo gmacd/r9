@@ -28,7 +28,8 @@ const MAX_ELEMS: usize = crate::dev::PATH_MAX.div_ceil(2) + crate::chan::NAME_LE
 /// `/` or `#` is cleaned on its own; any other is joined to `cwd`, whose
 /// name starts with one of them.  Empty elements and `.` are removed, `..`
 /// removes the element before it, and a `..` with no element before it is
-/// removed too, so the result never rises above its root.
+/// removed too, so the result never rises above its root.  An element longer
+/// than 65535 bytes is refused as too long, whatever the length of `out`.
 pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'a [u8]> {
     if out.is_empty() {
         return Err(ERR_BADPATH);
@@ -47,7 +48,7 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
     if root.len() > out.len() {
         return Err(ERR_BADPATH);
     }
-    let mut lens = [0usize; MAX_ELEMS];
+    let mut lens = [0u16; MAX_ELEMS];
     let mut depth = 0;
     let mut len = root.len();
     for source in sources {
@@ -58,7 +59,7 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
             if elem == b".." {
                 if depth > 0 {
                     depth -= 1;
-                    len -= 1 + lens[depth];
+                    len -= 1 + usize::from(lens[depth]);
                 }
             } else {
                 if depth == MAX_ELEMS {
@@ -67,7 +68,7 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
                 if len + 1 + elem.len() > out.len() {
                     return Err(ERR_BADPATH);
                 }
-                lens[depth] = elem.len();
+                lens[depth] = u16::try_from(elem.len()).map_err(|_| ERR_BADPATH)?;
                 depth += 1;
                 len += 1 + elem.len();
             }

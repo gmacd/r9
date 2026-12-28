@@ -11,6 +11,7 @@ use target_lexicon::Triple;
 mod bootfs;
 mod config;
 mod expect;
+mod frames;
 mod serve;
 mod terminal;
 #[cfg(test)]
@@ -340,7 +341,13 @@ fn cargo() -> String {
 }
 
 fn objcopy() -> String {
-    let llvm_objcopy = {
+    llvm_tool("OBJCOPY", "llvm-objcopy")
+}
+
+/// The LLVM tool `name`: what the environment variable `var` says, or the
+/// toolchain's own when it has one.
+fn llvm_tool(var: &str, name: &str) -> String {
+    let tool = {
         let toolchain = env_or("RUSTUP_TOOLCHAIN", "nightly-x86_64-unknown-none");
 
         // find host architecture by taking last 3 segments from toolchain
@@ -356,14 +363,10 @@ fn objcopy() -> String {
         path.push("rustlib");
         path.push(host);
         path.push("bin");
-        path.push("llvm-objcopy");
-        if path.exists() {
-            path.into_os_string().into_string().unwrap()
-        } else {
-            "llvm-objcopy".into()
-        }
+        path.push(name);
+        if path.exists() { path.into_os_string().into_string().unwrap() } else { name.into() }
     };
-    env_or("OBJCOPY", &llvm_objcopy)
+    env_or(var, &tool)
 }
 
 fn load_config(arch: Arch, matches: &clap::ArgMatches) -> Configuration {
@@ -567,6 +570,11 @@ impl DistStep {
     fn run(self) -> Result<()> {
         match self.arch {
             Arch::Aarch64 => {
+                if self.profile == Profile::Debug {
+                    let kernel = format!("target/{}/debug/aarch64", self.arch.target());
+                    frames::check(&workspace().join(kernel), self.verbose)?;
+                }
+
                 // Qemu needs a flat binary in order to handle device tree files correctly
                 let mut cmd = Command::new(objcopy());
                 cmd.arg("-O");
