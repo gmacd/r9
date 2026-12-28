@@ -53,3 +53,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-19 | What the mount device does not do | M6 |
 | S-20 | Large address spaces mask interrupts, and cannot fork | unassigned |
 | S-21 | Program text is not shared | unassigned |
+| S-22 | No exclusive create | unassigned |
