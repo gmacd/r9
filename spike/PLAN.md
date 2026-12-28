@@ -150,8 +150,10 @@ and this file is updated.
   the first minute, then virtio-blk, a disk file system of r9's own
   (decision 22) with a host tool, its server, and SD on the Pi 4.
 - Copy on write and shared text (S-7, S-20, S-21) stay before M8. The
-  other session's work in `r9-spike1-segments` is in that area and is
-  not merged; M8's plan waits for it.
+  other session's segments are merged, and are shared memory (`#g`,
+  `segattach`) only: `rfork` still copies every page a process owns, and
+  `exec` still reads a copy of the text for each. Checked on 2026-12-28.
+  Nothing is left to wait for, so M8 starts with this work.
 - M8 gains notes from M6: what holds only on one CPU in the fork copy,
   the console's single caller, and the one-CPU halt path of `init`.
 - M12 gains: a paste on a real UART, an interactive session on the
