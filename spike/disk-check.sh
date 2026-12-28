@@ -1,13 +1,16 @@
 #!/bin/sh
 # Check that files on a disk outlast the machine, on QEMU's virt.
-# usage: disk-check.sh
+# usage: disk-check.sh [partition]
+# With a name the file system is in that partition, and else it is the whole disk.
 # One boot writes a file, the machine is reset, and the next boot reads it.  That one makes
 # copies of a file until QEMU is killed.  From QEMU's log of what was written and flushed,
 # `cargo xtask cuts` looks at every disk that a loss of power could have left.  The last of
 # those that needs a repair is booted: init repairs it, and the files are there.
 # Three halts in the middle of writes leave nothing to repair.  That one is a matter of
 # chance: a halt that does cut a write is seen in most runs, not in all.
+# A disk whose table is damaged is not repaired as a whole, which could destroy a partition.
 set -u
+part=${1:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 dir=$(mktemp -d)
@@ -50,7 +53,7 @@ await() {
 mkdir -p "$dir/files/sub"
 echo "made by the host" >"$dir/files/hello"
 seq 5000 >"$dir/files/sub/numbers"
-cargo xtask mkfs "$dir/disk" 16M "$dir/files" >/dev/null 2>&1 || fail "no image"
+cargo xtask mkfs ${part:+--part "$part"} "$dir/disk" 16M "$dir/files" >/dev/null 2>&1 || fail "no image"
 cp "$dir/disk" "$dir/before"
 : >"$dir/writes"
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt 2>/dev/null) || fail "no arguments"
@@ -78,7 +81,7 @@ for halt in 1 2 3; do
     boot -drive "if=none,file=$dir/cut,format=raw,id=d0"
     await "init: starting rc" $start
     if [ $halt = 1 ]; then
-        grep -q '^diskfs: /dev/sd0/data: [0-9]* repaired' "$log" || fail "nothing was repaired"
+        grep -q '^diskfs: /dev/sd0/'"${part:-data}"': [0-9]* repaired' "$log" || fail "nothing was repaired"
         echo "cat \$home/note /n/disk/hello; wc /n/disk/copies/10; rm -f /n/disk/copies/*" >&3
         await "by the first boot" 2
         await "made by the host" 1
@@ -96,4 +99,22 @@ for halt in 1 2 3; do
     grep -q "server did not end" "$log" && fail "init did not let go of the disk"
     found=$(cargo -q xtask fsck "$dir/cut" 2>&1) || fail "a halt left something to repair: $found"
 done
-echo "disk-check: ok, $(echo "$said" | tail -n 1)"
+# Boot the disk $1, of which no more than a table is spoiled, and want nothing on it changed.
+untouched() {
+    cp "$1" "$dir/left"
+    start=$((start + 1))
+    boot -drive "if=none,file=$1,format=raw,id=d0"
+    await "init: starting rc" $start
+    await "/dev/sd0: not used, as its partitions are not known" 1
+    kill $pid
+    wait $pid 2>/dev/null
+    exec 3>&-
+    pid=
+    cmp "$1" "$dir/left" || fail "a disk with a bad table was changed"
+}
+
+printf 'part old 8 16384\npart fs 16384 32769\n' |
+    dd of="$dir/cut" bs=512 seek=1 conv=notrunc 2>/dev/null
+printf spoil | dd of="$dir/cut" bs=4096 seek=4095 conv=notrunc 2>/dev/null
+untouched "$dir/cut"
+echo "disk-check${part:+ $part}: ok, $(echo "$said" | tail -n 1)"

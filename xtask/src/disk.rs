@@ -1,14 +1,18 @@
-//! Images of `diskfs` file systems: `mkfs` makes one, and `fsck` looks one over.
+//! Images of `diskfs` file systems: `mkfs` makes one, and `fsck` looks one over.  The file system
+//! is in the first partition of an image that has a table, and else it is all of the image.  An
+//! image has sectors of 512 bytes: the table of a disk with larger ones is not found.
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    ops::Range,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use diskfs::{BLOCK, Block, By, Device, Finding, Fs, Id, ROOT, Summary};
+use disktable::Table;
 use ninep::{DMDIR, Stat};
 
 use crate::Result;
@@ -16,16 +20,41 @@ use crate::Result;
 /// The user and group of the files `mkfs` makes.
 const OWNER: &str = "none";
 
-/// An image file.  A write to it is on the host's disk only after a sync.
+/// The blocks of the file system in an image file, the first of which is the image's `first`.
+/// A write is on the host's disk only after a sync.
 struct Image {
     file: File,
+    first: u64,
     count: u32,
 }
 
 impl Image {
     fn new(file: File) -> Result<Image> {
-        let count = u32::try_from(file.metadata()?.len() / BLOCK as u64)?;
-        Ok(Image { file, count })
+        let mut table = [0; 2 * disktable::SECTOR_LEN];
+        let len = file.metadata()?.len();
+        if len >= table.len() as u64 {
+            file.read_exact_at(&mut table, 0)?;
+        }
+        let blocks = blocks(&table, len)?;
+        Ok(Image { file, first: blocks.start, count: u32::try_from(blocks.end - blocks.start)? })
+    }
+
+    fn offset(&self, block: u32) -> u64 {
+        (self.first + u64::from(block)) * BLOCK as u64
+    }
+}
+
+/// The blocks that the file system has of an image of `len` bytes that starts with `start`.
+pub fn blocks(start: &[u8], len: u64) -> Result<Range<u64>> {
+    const PER_BLOCK: u64 = (BLOCK / disktable::SECTOR_LEN) as u64;
+    let sector = start.get(disktable::SECTOR_LEN..2 * disktable::SECTOR_LEN).unwrap_or(&[]);
+    let table = Table::decode(sector, len / disktable::SECTOR_LEN as u64)?;
+    match table.partitions() {
+        [] => Ok(0..len / BLOCK as u64),
+        [first, ..] if first.start.is_multiple_of(PER_BLOCK) => {
+            Ok(first.start / PER_BLOCK..first.end / PER_BLOCK)
+        }
+        _ => Err("the first partition does not start at a block".into()),
     }
 }
 
@@ -35,13 +64,11 @@ impl Device for Image {
     }
 
     fn read(&mut self, block: u32, data: &mut Block) -> std::result::Result<(), &'static str> {
-        let offset = block as u64 * BLOCK as u64;
-        self.file.read_exact_at(data, offset).map_err(|_| "cannot read image")
+        self.file.read_exact_at(data, self.offset(block)).map_err(|_| "cannot read image")
     }
 
     fn write(&mut self, block: u32, data: &Block) -> std::result::Result<(), &'static str> {
-        let offset = block as u64 * BLOCK as u64;
-        self.file.write_all_at(data, offset).map_err(|_| "cannot write image")
+        self.file.write_all_at(data, self.offset(block)).map_err(|_| "cannot write image")
     }
 
     fn flush(&mut self) -> std::result::Result<(), &'static str> {
@@ -49,17 +76,9 @@ impl Device for Image {
     }
 }
 
-/// The bytes that `text` says: a number, and a K, M or G for that many times 1024, its
-/// square or its cube.
+/// The bytes that `text` says, which must be blocks that a file system can have.
 fn parse_size(text: &str) -> Result<u64> {
-    let (number, unit) = match text.char_indices().last() {
-        Some((at, 'K' | 'k')) => (&text[..at], 1 << 10),
-        Some((at, 'M' | 'm')) => (&text[..at], 1 << 20),
-        Some((at, 'G' | 'g')) => (&text[..at], 1 << 30),
-        _ => (text, 1),
-    };
-    let size = number.parse::<u64>().ok().and_then(|number| number.checked_mul(unit));
-    let size = size.ok_or_else(|| format!("bad size: {text}"))?;
+    let size = disktable::parse_size(text).ok_or_else(|| format!("bad size: {text}"))?;
     if !size.is_multiple_of(BLOCK as u64) {
         return Err(format!("size is not a multiple of {BLOCK}: {text}").into());
     }
@@ -70,8 +89,9 @@ fn parse_size(text: &str) -> Result<u64> {
 }
 
 /// Make the file `image` a file system of `size` bytes, with a copy of what is in `dir` if
-/// that is given, and say what was made.  When it fails there is no `image`.
-pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>) -> Result<String> {
+/// that is given, and say what was made.  With `part` it is in a partition of that name, which
+/// is all of the image but its first block.  When it fails there is no `image`.
+pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>, part: Option<&str>) -> Result<String> {
     let size = parse_size(size)?;
     if image.exists() && !image.is_file() {
         return Err(format!("{}: not a file", image.display()).into());
@@ -87,7 +107,7 @@ pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>) -> Result<String> {
         return Err(format!("{}: is in {}", image.display(), dir.display()).into());
     }
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(image)?;
-    let made = fill_image(file, size, dir);
+    let made = fill_image(file, size, dir, part);
     if made.is_err() {
         let _ = fs::remove_file(image);
     }
@@ -105,8 +125,13 @@ fn is_in(image: &Path, dir: &Path) -> Result<bool> {
     Ok(place.starts_with(fs::canonicalize(dir)?))
 }
 
-fn fill_image(file: File, size: u64, dir: Option<&Path>) -> Result<String> {
+fn fill_image(file: File, size: u64, dir: Option<&Path>, part: Option<&str>) -> Result<String> {
     file.set_len(size)?;
+    if let Some(part) = part {
+        let mut table = Table::new(size / disktable::SECTOR_LEN as u64);
+        table.append(part, None)?;
+        file.write_all_at(&table.encode()?, disktable::SECTOR * disktable::SECTOR_LEN as u64)?;
+    }
     let mut disk = Image::new(file)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let layout = diskfs::format(&mut disk, By { uid: OWNER, time: seconds(now as i64) })?;
@@ -236,6 +261,32 @@ mod tests {
         }
     }
 
+    /// The file system in a partition is as good as one in all of an image, and what is before
+    /// the partition stays.
+    #[test]
+    fn an_image_has_a_partition() {
+        let dir = TestDir::new("part");
+        let image = &dir.path().join("image");
+        let from = &dir.path().join("from");
+        fs::create_dir(from).unwrap();
+        fs::write(from.join("hello"), "hello").unwrap();
+        mkfs(image, "1M", Some(from), Some("fs")).unwrap();
+        let bytes = fs::read(image).unwrap();
+        assert_eq!(bytes.len(), 1 << 20);
+        assert!(bytes[512..].starts_with(b"part fs 8 2048\n\0"));
+        assert_eq!(blocks(&bytes, 1 << 20).unwrap(), 1..256);
+        let (result, out) = check(image, false);
+        assert!(result.unwrap().ends_with("nothing wrong"), "{out}");
+        let mut fs = Fs::mount(Image::new(File::open(image).unwrap()).unwrap()).unwrap();
+        assert!(fs.walk(ROOT, "hello").is_ok());
+        assert!(mkfs(image, "1M", None, Some("a/b")).is_err());
+
+        let two = [&[0; 512][..], b"part a 8 80\npart b 80 2048\n", &[0; 485]].concat();
+        assert_eq!(blocks(&two, 1 << 20).unwrap(), 1..10);
+        let odd = [&[0; 512][..], b"part fs 9 20\n", &[0; 499]].concat();
+        assert!(blocks(&odd, 1 << 20).is_err());
+    }
+
     #[test]
     fn an_image_has_the_files_of_a_directory() {
         let dir = TestDir::new("mkfs");
@@ -250,7 +301,7 @@ mod tests {
         File::open(from.join("small")).unwrap().set_modified(time).unwrap();
         File::open(from.join("sub")).unwrap().set_modified(time).unwrap();
 
-        let said = mkfs(image, "1M", Some(from)).unwrap();
+        let said = mkfs(image, "1M", Some(from), None).unwrap();
         assert!(said.ends_with("image: 256 blocks, 64 inodes, 170 blocks free"), "{said}");
         assert_eq!(image.metadata().unwrap().len(), 1 << 20);
         let (result, out) = check(image, false);
@@ -327,7 +378,7 @@ mod tests {
             fs::write(from.join(name), data).unwrap();
         }
         fs::set_permissions(from.join("motd"), fs::Permissions::from_mode(0o440)).unwrap();
-        mkfs(image, "1M", Some(from)).unwrap();
+        mkfs(image, "1M", Some(from), None).unwrap();
         let open = || {
             let file = OpenOptions::new().read(true).write(true).open(image).unwrap();
             Client::new(Fs::mount(Image::new(file).unwrap()).unwrap())
@@ -356,7 +407,7 @@ mod tests {
         let from = &dir.path().join("from");
         fs::create_dir_all(from.join("sub")).unwrap();
         let fails = |size: &str, from: &Path, want: &str| {
-            let err = mkfs(image, size, Some(from)).unwrap_err().to_string();
+            let err = mkfs(image, size, Some(from), None).unwrap_err().to_string();
             assert!(err.contains(want), "{err}");
             assert!(!image.exists());
         };
@@ -373,17 +424,19 @@ mod tests {
         fails("1M", dir.path(), "image: is in");
         let inside = &from.join("sub/kept");
         fs::write(inside, "kept").unwrap();
-        assert!(mkfs(inside, "1M", Some(from)).unwrap_err().to_string().contains("is in"));
+        assert!(mkfs(inside, "1M", Some(from), None).unwrap_err().to_string().contains("is in"));
         assert_eq!(fs::read(inside).unwrap(), b"kept");
-        assert!(mkfs(from, "1M", None).unwrap_err().to_string().ends_with("from: not a file"));
-        mkfs(image, "1M", None).unwrap();
+        assert!(
+            mkfs(from, "1M", None, None).unwrap_err().to_string().ends_with("from: not a file")
+        );
+        mkfs(image, "1M", None, None).unwrap();
     }
 
     #[test]
     fn a_repair_mends_an_image_and_a_check_does_not() {
         let dir = TestDir::new("fsck");
         let image = &dir.path().join("image");
-        mkfs(image, "1M", None).unwrap();
+        mkfs(image, "1M", None, None).unwrap();
         let file = OpenOptions::new().read(true).write(true).open(image).unwrap();
         file.write_all_at(&[3], 2 * BLOCK as u64 + 20).unwrap();
         for _ in 0..2 {

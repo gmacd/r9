@@ -16,12 +16,12 @@
 //! system can't go by its order then, so a second write before a flush is an error.  With
 //! none, what a cut may leave is the disk as of each write.
 
-use std::{collections::HashMap, fs, path::Path, result::Result as StdResult};
+use std::{collections::HashMap, fs, ops::Range, path::Path, result::Result as StdResult};
 
 use diskfs::{BLOCK, Block, Device, Fs, Id, ROOT};
 use ninep::{DMDIR, Stat};
 
-use crate::Result;
+use crate::{Result, disk};
 
 const MAGIC: u64 = 0x006a_7366_7773_6872;
 const FLUSH: u64 = 1;
@@ -83,27 +83,42 @@ fn check_idle(log: &[u8]) -> Result<()> {
     }
 }
 
-/// A disk in memory that keeps what is written to it apart from what it had.
+/// A disk in memory that keeps what is written to it apart from what it had.  As a device it is
+/// the blocks of its file system.
 #[derive(Clone)]
 struct Disk<'a> {
     before: &'a [u8],
+    blocks: Range<u32>,
     written: HashMap<u32, Box<Block>>,
 }
 
-impl Disk<'_> {
+impl<'a> Disk<'a> {
+    fn new(before: &'a [u8]) -> Result<Disk<'a>> {
+        let blocks = disk::blocks(before, before.len() as u64)?;
+        let blocks = u32::try_from(blocks.start)?..u32::try_from(blocks.end)?;
+        Ok(Disk { before, blocks, written: HashMap::new() })
+    }
+
+    /// The block `number` of the whole disk.
+    fn block(&self, number: usize) -> StdResult<Block, &'static str> {
+        if let Some(written) = self.written.get(&(number as u32)) {
+            return Ok(**written);
+        }
+        self.before.as_chunks().0.get(number).copied().ok_or("past the end")
+    }
+
     /// Write `data` at the byte `offset`, which must be on the disk.
     fn put(&mut self, offset: usize, data: &[u8]) -> Result<()> {
-        if offset + data.len() > self.count() as usize * BLOCK {
+        if offset + data.len() > self.before.len() {
             return Err("a write is past the end of the image".into());
         }
         let mut done = 0;
         while done < data.len() {
             let (number, skip) = ((offset + done) / BLOCK, (offset + done) % BLOCK);
             let len = (BLOCK - skip).min(data.len() - done);
-            let mut block = [0; BLOCK];
-            self.read(number as u32, &mut block)?;
+            let mut block = self.block(number)?;
             block[skip..skip + len].copy_from_slice(&data[done..done + len]);
-            self.write(number as u32, &block)?;
+            self.written.insert(number as u32, Box::new(block));
             done += len;
         }
         Ok(())
@@ -122,20 +137,16 @@ impl Disk<'_> {
 
 impl Device for Disk<'_> {
     fn count(&self) -> u32 {
-        (self.before.len() / BLOCK) as u32
+        self.blocks.end - self.blocks.start
     }
 
     fn read(&mut self, block: u32, data: &mut Block) -> StdResult<(), &'static str> {
-        let at = block as usize * BLOCK;
-        match self.written.get(&block) {
-            Some(written) => *data = **written,
-            None => data.copy_from_slice(self.before.get(at..at + BLOCK).ok_or("past the end")?),
-        }
+        *data = self.block((self.blocks.start + block) as usize)?;
         Ok(())
     }
 
     fn write(&mut self, block: u32, data: &Block) -> StdResult<(), &'static str> {
-        self.written.insert(block, Box::new(*data));
+        self.written.insert(self.blocks.start + block, Box::new(*data));
         Ok(())
     }
 
@@ -260,7 +271,7 @@ pub fn cuts(
 
 /// Do as [`cuts`] says, and give the image to keep.
 fn replay(before: &[u8], entries: &[Entry], copies: &Copies) -> Result<(String, Vec<u8>)> {
-    let mut disk = Disk { before, written: HashMap::new() };
+    let mut disk = Disk::new(before)?;
     let (mut looks, mut repairs, mut made) = (0, 0, 0);
     let mut is_flushed = true;
     let mut keep = None;
