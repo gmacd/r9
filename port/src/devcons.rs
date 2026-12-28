@@ -24,6 +24,8 @@
 //! the print's hold of the lock is over.  A reader there, or one that preempts the
 //! process that polls, can print before the echo of the line it read.
 //!
+//! After a panic one CPU has the output for good, with [`seize`], whoever held the lock.
+//!
 //! No wakeup is lost: a line is ready before its reader is woken, both the wakeup and
 //! the reader's test take the process table lock, and the reader tests in the hold that
 //! puts it to sleep.  So the test sees the line, or the wakeup finds the sleeper.
@@ -43,12 +45,14 @@
 //! Processes run in between the calls, until the next interrupt, for as long as the FIFO
 //! takes to have in it what raises that.
 
+use crate::arch::cpu_id;
 use crate::line::{Echo, Line, is_continuation};
-use crate::mcslock::IrqLock;
+use crate::mcslock::{IrqLock, LockNode};
 use crate::once::Once;
 use crate::proc::note;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
+use core::cell::SyncUnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -101,13 +105,96 @@ impl fmt::Write for EarlyLog {
     }
 }
 
-/// Where console output goes: to the UART, or to the log until there is one.
-struct Output {
-    uart: Option<&'static dyn Uart>,
-    log: EarlyLog,
+/// The value of [`Cons::seized_by`] while every CPU can print.
+const NOBODY: usize = usize::MAX;
+
+/// Where console output goes, to the UART or to the log until there is one, and the CPU that
+/// took it for good, if one has.
+struct Cons {
+    /// Whoever writes to either holds this lock, but for the CPU that took the output.
+    log: IrqLock<EarlyLog>,
+    /// Outside the lock, so that CPU makes no reference to what the holder may still use.
+    uart: SyncUnsafeCell<Option<&'static dyn Uart>>,
+    /// The place of that CPU in the lock's queue, which it never leaves.
+    seizer: LockNode,
+    seized_by: AtomicUsize,
 }
 
-static CONS: IrqLock<Output> = IrqLock::new("cons", Output { uart: None, log: EarlyLog::new() });
+impl Cons {
+    const fn new() -> Cons {
+        Cons {
+            log: IrqLock::new("cons", EarlyLog::new()),
+            uart: SyncUnsafeCell::new(None),
+            seizer: LockNode::new(),
+            seized_by: AtomicUsize::new(NOBODY),
+        }
+    }
+
+    /// Whether this CPU has the output for good.  Only one that masks interrupts from then
+    /// on does, so nothing that asks this can move away from it.
+    fn is_seized_here(&self) -> bool {
+        let cpu = self.seized_by.load(Ordering::Relaxed);
+        cpu != NOBODY && cpu == cpu_id()
+    }
+
+    /// The UART, for a CPU that holds the lock or has the output for good.
+    fn uart(&self) -> Option<&'static dyn Uart> {
+        // SAFETY: this only copies it, and `set_uart` changes it with the lock held, while
+        // boot runs on the only CPU.
+        unsafe { *self.uart.get() }
+    }
+
+    /// Do what [`Console::set_uart`] says.
+    fn set_uart(&self, uart: &'static dyn Uart) {
+        self.log.with(|log| {
+            log.replay(uart);
+            // SAFETY: whoever reads it holds the lock too, or is the CPU that this runs on.
+            unsafe { *self.uart.get() = Some(uart) };
+        });
+    }
+
+    /// Print `args`, under the lock unless this CPU has the output for good.  That one prints
+    /// whatever another may still print from before, and nothing if there is no UART, since
+    /// nobody replays the log any more.
+    fn print(&self, args: fmt::Arguments) {
+        // XXX: Just for testing.
+        use fmt::Write;
+        if self.is_seized_here() {
+            if let Some(uart) = self.uart() {
+                let _ = UartWriter { uart }.write_fmt(args);
+            }
+            return;
+        }
+        self.log.with(|log| {
+            let _ = match self.uart() {
+                Some(uart) => UartWriter { uart }.write_fmt(args),
+                None => log.write_fmt(args),
+            };
+        });
+    }
+
+    /// Do what [`seize`] says.
+    fn seize(&'static self, wait: impl FnOnce(&mut dyn FnMut() -> bool)) {
+        if self.is_seized_here() {
+            return;
+        }
+        self.seized_by.store(cpu_id(), Ordering::Relaxed);
+        // SAFETY: only the first CPU to seize the output gets here, and only once.
+        unsafe { self.log.join_for_good(&self.seizer) };
+        wait(&mut || self.seizer.has_lock());
+    }
+}
+
+static CONS: Cons = Cons::new();
+
+/// Have only this CPU print from now on, after a panic, whoever holds the output lock, itself
+/// included.  `wait` calls what it is given until that gives true, once the holder is done, or
+/// until it has waited long enough.  Whoever else prints later waits for good.
+///
+/// Only one CPU may call this, which masks interrupts for good before.
+pub fn seize(wait: impl FnOnce(&mut dyn FnMut() -> bool)) {
+    CONS.seize(wait);
+}
 
 /// Console is what should be used in almost all cases, as it ensures threadsafe
 /// use of the console.
@@ -115,14 +202,11 @@ pub struct Console;
 
 impl Console {
     /// Set the UART the console writes to, and write to it what was printed
-    /// while there was none.  The caller builds the UART
+    /// while there was none.  Only boot does this, on the only CPU.  The caller builds the UART
     /// outside the console lock and passes a plain shared reference, so a
     /// UART that fails to build can still print.
     pub fn set_uart(uart: &'static dyn Uart) {
-        CONS.with(|cons| {
-            cons.log.replay(uart);
-            cons.uart = Some(uart);
-        });
+        CONS.set_uart(uart);
     }
 }
 
@@ -145,26 +229,22 @@ impl fmt::Write for UartWriter<'_> {
 /// masks interrupts until the UART has taken them all: a caller with much to
 /// write calls this with a little at a time.
 pub fn write_bytes(bytes: &[u8]) {
-    CONS.with(|cons| {
-        let Some(uart) = cons.uart else {
-            cons.log.push(bytes);
-            return;
-        };
-        for &b in bytes {
-            putb(uart, b);
-        }
-    });
+    CONS.log.with(|log| write_bytes_to(CONS.uart(), log, bytes));
+}
+
+/// Write `bytes` to `uart`, or to `log` if there is none.
+fn write_bytes_to(uart: Option<&dyn Uart>, log: &mut EarlyLog, bytes: &[u8]) {
+    let Some(uart) = uart else {
+        log.push(bytes);
+        return;
+    };
+    for &b in bytes {
+        putb(uart, b);
+    }
 }
 
 pub fn print(args: fmt::Arguments) {
-    // XXX: Just for testing.
-    use fmt::Write;
-    CONS.with(|cons| {
-        let _ = match cons.uart {
-            Some(uart) => UartWriter { uart }.write_fmt(args),
-            None => cons.log.write_fmt(args),
-        };
-    });
+    CONS.print(args);
 }
 
 #[macro_export]
@@ -411,6 +491,7 @@ impl RawHold {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::arch::{on_test_cpu, splhi, splx};
 
     /// Forget all input, the mode and the note group.
     pub(crate) fn reset() {
@@ -449,6 +530,97 @@ pub(crate) mod tests {
         let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
         log.replay(&uart);
         std::string::String::from_utf8(uart.0.into_inner().unwrap()).unwrap()
+    }
+
+    /// A console of its own that writes to a [`Recorder`], for the life of the tests, and a
+    /// place in the queue of its lock.
+    fn recorded() -> (&'static Cons, &'static Recorder, &'static LockNode) {
+        let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
+        let uart: &'static Recorder = std::boxed::Box::leak(std::boxed::Box::new(uart));
+        let cons: &'static Cons = std::boxed::Box::leak(std::boxed::Box::new(Cons::new()));
+        cons.set_uart(uart);
+        (cons, uart, std::boxed::Box::leak(std::boxed::Box::new(LockNode::new())))
+    }
+
+    /// A CPU that panics in the middle of a print has its message out, and those that ask for
+    /// the output later, or asked before, never get it.
+    #[test]
+    fn a_cpu_that_panics_in_a_print_prints() {
+        let status = splhi();
+        let (cons, uart, other) = recorded();
+        cons.log.with(|_| {
+            // SAFETY: the node is new.
+            on_test_cpu(1, || unsafe { cons.log.join_for_good(other) });
+            let mut looks = 0;
+            cons.seize(|done| looks = (0..3).take_while(|_| !done()).count());
+            assert_eq!(looks, 3, "it had the lock already");
+            assert!(cons.is_seized_here());
+            cons.print(format_args!("panic"));
+            cons.seize(|_| panic!("it waits again"));
+            cons.print(format_args!("ked"));
+        });
+        assert_eq!(*uart.0.lock().unwrap(), b"panicked");
+        let (cons, _, late) = recorded();
+        cons.seize(|done| assert!(done()));
+        // SAFETY: the node is new.
+        on_test_cpu(1, || unsafe { cons.log.join_for_good(late) });
+        assert!(!late.has_lock());
+        splx(status);
+    }
+
+    /// Have CPU 1 hold the lock of `cons` until it is told to finish, then print `other.` and
+    /// be done.  This gives what tells it to, and the thread that is CPU 1.
+    fn print_slowly(
+        cons: &'static Cons,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (is_held, held) = std::sync::mpsc::channel();
+        let (finish, is_to_finish) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            crate::arch::set_test_cpu_id(1);
+            cons.log.with(|log| {
+                is_held.send(()).unwrap();
+                is_to_finish.recv().unwrap();
+                assert!(!cons.is_seized_here());
+                write_bytes_to(cons.uart(), log, b"other.");
+            });
+        });
+        held.recv().unwrap();
+        (finish, other)
+    }
+
+    /// The print of another CPU is over before the message, when it ends in time, and the
+    /// other does not have the output for its own.
+    #[test]
+    fn the_message_waits_for_the_print_of_another_cpu() {
+        let status = splhi();
+        let (cons, uart, _) = recorded();
+        let (finish, other) = print_slowly(cons);
+        cons.seize(|done| {
+            assert!(!done());
+            finish.send(()).unwrap();
+            while !done() {
+                std::thread::yield_now();
+            }
+        });
+        cons.print(format_args!("panic"));
+        assert_eq!(*uart.0.lock().unwrap(), b"other.panic");
+        other.join().unwrap();
+        splx(status);
+    }
+
+    /// The message does not wait for good for a CPU that is too slow, which may go on after it.
+    #[test]
+    fn the_message_does_not_wait_for_a_slow_cpu() {
+        let status = splhi();
+        let (cons, uart, _) = recorded();
+        let (finish, other) = print_slowly(cons);
+        cons.seize(|done| assert!(!done()));
+        cons.print(format_args!("panic"));
+        finish.send(()).unwrap();
+        other.join().unwrap();
+        cons.print(format_args!("ked"));
+        assert_eq!(*uart.0.lock().unwrap(), b"panicother.ked");
+        splx(status);
     }
 
     /// A UART whose line has as much to receive as it sends: a byte of `paste` comes for

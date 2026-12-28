@@ -2,8 +2,8 @@ use super::sched::start_context;
 use super::text::Hold;
 use super::*;
 use crate::arch::{
-    Forked, aspace_fork_pages, aspace_make, aspace_switch, fork_state, fork_state_free,
-    kstack_alloc,
+    Forked, aspace_fork_pages, aspace_kernel, aspace_make, aspace_switch, fork_state,
+    fork_state_free, kstack_alloc,
 };
 use crate::devroot;
 
@@ -60,6 +60,10 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 /// without one holds none.  The process starts at `/` as its current directory and
 /// with a fresh boot name space, an empty environment and a note group of its
 /// own.  The process is ready to run as soon as this returns.
+///
+/// Only a kernel process calls this.  This CPU has the space of `loaded` loaded from filling
+/// it, and unloads it before the process is queued, since that may run and end on another CPU,
+/// which then frees the space.
 /// Panics when the table, the kernel stacks or the heap are exhausted, so no
 /// system call makes a process this way.
 pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pid {
@@ -110,6 +114,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.errstr = ErrStr::new();
         start_context(idx, stack);
 
+        aspace_kernel();
         table.make_ready(idx);
         pid
     })

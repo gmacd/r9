@@ -15,6 +15,7 @@ mod console;
 mod devcons;
 mod deviceutil;
 mod display;
+mod fatal;
 mod fp;
 mod gic;
 mod io;
@@ -123,11 +124,9 @@ fn print_board_info() {
 /// dtb_va-KZERO plus the load offset.
 #[unsafe(no_mangle)]
 pub extern "C" fn main9(dtb_va: usize) {
-    trap::init_cpu();
+    trap::init_cpu(0);
     devcons::register_early_console();
     println!("main9: started");
-
-    trap::init();
 
     // Parse the DTB before we set up memory so we can correctly map it
     let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
@@ -178,6 +177,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
         panic!("error:Couldn't initialise the GIC: {err}");
     }
     devcons::start(&dt);
+    fatal::join();
     trap::spllo();
     gic::selftest();
 

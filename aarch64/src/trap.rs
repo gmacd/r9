@@ -1,49 +1,51 @@
 use core::arch::asm;
+#[cfg(not(test))]
+use core::cell::SyncUnsafeCell;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::gic;
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
+use crate::{fatal, gic};
 use port::arch::Owned;
+use port::mach::MAX_CPUS;
 #[cfg(not(test))]
 use port::mcslock::IrqLock;
-use port::println;
 
-/// Set when the fatal path has been entered: the unhandled-trap branch of
-/// [`trap`].  Entered again, it prints one short line and halts instead of
-/// printing and faulting again.  A fault raised while the panic handler
-/// prints re-enters through the vectors into [`trap`], so the claim in
-/// `trap` bounds every re-entry into the fatal path.
-static FATAL_ENTERED: AtomicBool = AtomicBool::new(false);
-
-/// Claim the fatal path.  Returns `true` for the first entry into it, and
-/// `false` when it has already been entered, so the caller prints one short
-/// line and halts instead of printing and faulting again.
-pub fn claim_fatal_path() -> bool {
-    !FATAL_ENTERED.swap(true, Ordering::Relaxed)
+/// A stack for the panic of a CPU whose kernel stack has overflowed.
+///
+/// It is 32 KiB aligned to 32 KiB, so bit 14 of every address in its upper
+/// 16 KiB is 1, like a kernel stack, and the entry test passes for exceptions
+/// taken on it.  Its lower 16 KiB is never used, so a panic path that outgrows
+/// the stack corrupts only this slack, and one that faults in it starts again
+/// at the top.
+#[cfg(not(test))]
+#[repr(align(32768))]
+struct EmergencyStack {
+    _bytes: [u8; EMERGENCY_STACK_SIZE],
 }
 
-/// Halt forever, waiting for an interrupt that never comes.
-pub(crate) fn halt() -> ! {
-    loop {
-        // SAFETY: waits for an interrupt with no side effects beyond waiting.
-        unsafe { asm!("wfi", options(nomem, preserves_flags)) };
-    }
-}
+#[cfg(not(test))]
+const EMERGENCY_STACK_SIZE: usize = 32 * 1024;
+
+/// The emergency stack of each CPU, by number.
+#[cfg(not(test))]
+static EMERGENCY_STACKS: SyncUnsafeCell<[EmergencyStack; MAX_CPUS]> =
+    SyncUnsafeCell::new([const { EmergencyStack { _bytes: [0; EMERGENCY_STACK_SIZE] } }; MAX_CPUS]);
 
 #[cfg(not(test))]
 mod entry {
     use core::arch::naked_asm;
     use core::mem::offset_of;
 
-    use super::{EMERGENCY_STACK_TOP, TrapFrame, stack_overflow, trap_unsafe};
+    use port::mach::Mach;
+
+    use super::{EMERGENCY_STACK_SIZE, EMERGENCY_STACKS, TrapFrame, stack_overflow, trap_unsafe};
 
     /// The exception vector table for exceptions taken to EL1: 16 entries of
     /// 128 bytes (Arm ARM DDI 0487 M.d, D1.4.1.6).  Each entry makes room for
     /// a `TrapFrame`, tests that SP is still in a kernel stack rather than
     /// in the guard below one, saves x0 and x1, and passes its index to
     /// `trap_entry` in x1.  An entry whose stack has overflowed switches SP
-    /// to the emergency stack and calls `stack_overflow`.
+    /// to this CPU's emergency stack and calls `stack_overflow`.
     ///
     /// On entry from EL0 the exception is taken on SP_EL1, not on the user
     /// stack: the CPU switches the running stack pointer to SP_EL1 whatever
@@ -57,8 +59,8 @@ mod entry {
     /// SP and X the old x0, `add sp, sp, x0` leaves SP + X in SP, then
     /// `sub x0, sp, x0` leaves S in x0 for `tbz` to test, and `sub x0, sp,
     /// x0` with `sub sp, sp, x0` undo the pair, restoring x0 to X and SP to
-    /// S.  The overflow path may lose x0 and x1, which the panic path
-    /// allows.
+    /// S.  The overflow path never returns, so it may use x0 and x1.  It finds the number of
+    /// the CPU through TPIDR_EL1, which `init_cpu` sets before the CPU has these vectors.
     #[unsafe(naked)]
     #[rustc_align(2048)]
     pub(super) unsafe extern "C" fn exception_vectors() {
@@ -77,14 +79,20 @@ mod entry {
         b {trap_entry}
         .endr
 .Lstack_overflow:
-        adrp x0, {emergency_top}
-        add x0, x0, :lo12:{emergency_top}
+        mrs x0, tpidr_el1
+        ldr x0, [x0, #{cpu}]
+        add x0, x0, #1
+        adrp x1, {stacks}
+        add x1, x1, :lo12:{stacks}
+        add x0, x1, x0, lsl #{stack_shift}
         mov sp, x0
         b {stack_overflow}
         "#,
             frame_size = const size_of::<TrapFrame>(),
             x0 = const offset_of!(TrapFrame, x0),
-            emergency_top = sym EMERGENCY_STACK_TOP,
+            cpu = const offset_of!(Mach, cpu),
+            stacks = sym EMERGENCY_STACKS,
+            stack_shift = const EMERGENCY_STACK_SIZE.ilog2(),
             trap_entry = sym trap_entry,
             stack_overflow = sym stack_overflow,
         );
@@ -184,33 +192,10 @@ mod entry {
     }
 }
 
-#[cfg(not(test))]
-core::arch::global_asm!(
-    r#"
-    .pushsection .bss.emergency,"aw",@nobits
-    .balign 32768
-    .space 32768
-    .global EMERGENCY_STACK_TOP
-    EMERGENCY_STACK_TOP:
-    .popsection
-    "#
-);
-
-#[cfg(not(test))]
-unsafe extern "C" {
-    /// The top of the emergency stack, defined by the `global_asm!` above.
-    static EMERGENCY_STACK_TOP: u8;
-}
-
 /// Called from the exception vector entry when the entry test finds SP out
-/// of a kernel stack: SP has been switched to the emergency stack, and this
+/// of a kernel stack: SP has been switched to this CPU's [`EmergencyStack`], and this
 /// panics with a message that names the overflow.  The panic handler prints
 /// it and halts.
-///
-/// The emergency stack is 32 KiB of `.bss` aligned to 32 KiB, so bit 14 of
-/// every address in its upper 16 KiB is 1, like a kernel stack, and the
-/// entry test passes for exceptions taken on it.  Its lower 16 KiB is never
-/// used, so a panic path that outgrows the stack corrupts only this slack.
 #[cfg(not(test))]
 fn stack_overflow() -> ! {
     panic!("kernel stack overflow")
@@ -219,20 +204,6 @@ fn stack_overflow() -> ! {
 /// IRQ mask bit in DAIF.
 #[cfg(not(test))]
 const DAIF_I: u64 = 1 << 7;
-
-pub fn init() {
-    #[cfg(not(test))]
-    unsafe {
-        // Set up a vector table for any exception that is taken to EL1, but don't unmask interrupts
-        asm!(
-            "adr {tmp}, {vectors}",
-            "msr vbar_el1, {tmp}",
-            "isb",
-            tmp = out(reg) _,
-            vectors = sym entry::exception_vectors,
-        );
-    }
-}
 
 /// Register frame at time interrupt was taken
 #[derive(Clone, Copy)]
@@ -454,7 +425,8 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
     }
 }
 
-/// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
+/// Dispatch one exception taken to EL1 by its vector.  An IRQ stops this CPU if another
+/// has panicked, before anything that takes a lock, and else goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
 /// number and arguments from the frame and the frame itself as its handle —
 /// the handle a call that makes a child of the running process builds the
@@ -485,6 +457,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     let from_el0 = vector / 4 == VECTOR_SOURCE_EL0;
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
+        fatal::stop_after_panic();
         gic::irq();
         port::proc::preempt_check();
         if from_el0 {
@@ -515,13 +488,8 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
         return;
     }
 
-    if !claim_fatal_path() {
-        println!("fatal path re-entered");
-        halt();
-    }
-
-    println!("{:#?}", frame);
-    panic!("Unhandled {} from {}", KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
+    let (kind, source) = (KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
+    fatal::die(format_args!("{frame:#?}\npanic: Unhandled {kind} from {source}\n"));
 }
 
 /// Unmask IRQs.
@@ -566,14 +534,30 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
     daif & DAIF_I == 0
 }
 
-/// Point TPIDR_EL1 at this CPU's [`Mach`](port::mach::Mach), once, during
-/// boot.  The vector code does not touch TPIDR_EL1, so nothing depends on it
-/// before this runs, and [`arch_cpu_id`] reads it from here on.
-pub fn init_cpu() {
+/// Make this CPU the one numbered `cpu`, the first thing it does in Rust with the MMU on: point
+/// TPIDR_EL1 at its [`Mach`](port::mach::Mach), where [`arch_cpu_id`] and the vectors find the
+/// number, and then take exceptions through the vectors.  Interrupts stay masked.
+///
+/// Both registers hold any value after a reset (Arm ARM DDI 0487 N.a, D24.2.211 and D24.2.220),
+/// so an exception before this is lost, and the CPU with it.
+pub fn init_cpu(cpu: usize) {
+    assert!(cpu < MAX_CPUS);
     #[cfg(not(test))]
+    // SAFETY: the pointer is to this CPU's own element of the array, and the vectors are
+    // complete.
     unsafe {
-        // SAFETY: writes TPIDR_EL1, touching nothing else.
-        asm!("msr tpidr_el1, {}", in(reg) port::mach::base(), options(nomem, nostack, preserves_flags));
+        asm!(
+            "msr tpidr_el1, {mach}",
+            "isb",
+            "adrp {tmp}, {vectors}",
+            "add {tmp}, {tmp}, :lo12:{vectors}",
+            "msr vbar_el1, {tmp}",
+            "isb",
+            mach = in(reg) port::mach::base() + cpu * size_of::<port::mach::Mach>(),
+            tmp = out(reg) _,
+            vectors = sym entry::exception_vectors,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -927,6 +911,13 @@ pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {}
 #[cfg(test)]
 std::thread_local! {
     static TEST_MASKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_CPU_ID: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Set the number of the CPU that this thread is.
+#[cfg(test)]
+pub fn set_test_cpu_id(id: usize) {
+    TEST_CPU_ID.set(id);
 }
 
 #[cfg(test)]
@@ -950,7 +941,7 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
 #[cfg(test)]
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
-    0
+    TEST_CPU_ID.get()
 }
 
 #[cfg(test)]

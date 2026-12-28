@@ -35,11 +35,13 @@
 //! under another space's table.  [`arch_aspace_switch`] masks them too, so
 //! the table loaded and the record of it change together.
 //!
-//! The module also keeps track of which user root table is loaded in TTBR0,
-//! or that none is: switching to the kernel's address-space state flushes
-//! the TLB only when a user root was loaded, because disabling the TTBR0
-//! walks leaves the translations they cached in the TLB, and a kernel
-//! process must not inherit the previous process's user pages.
+//! The module also keeps track of which user root table each CPU has loaded in its TTBR0,
+//! or that it has none: disabling the TTBR0 walks leaves the translations they cached in the
+//! TLB, and a kernel process must not inherit the previous process's user pages.  So the TLB is
+//! flushed whenever a root that was loaded gives way, to another or to none, and only then.
+//! A function changes only what its own CPU has loaded, so before a space is freed no other
+//! may have it loaded: each CPU unloads it after the switch away from its process, and
+//! [`port::proc::uproc_loaded`] before the process it makes can run elsewhere.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +51,10 @@ use crate::{
     vm::{self, VmTrait},
 };
 use port::{
-    arch::{AddrSpace, Forked, Owned, aspace_fork_pages, aspace_free, aspace_make, aspace_map},
+    arch::{
+        AddrSpace, Forked, Owned, aspace_fork_pages, aspace_free, aspace_make, aspace_map, cpu_id,
+    },
+    mach::MAX_CPUS,
     mcslock::IrqLock,
     mem::{PAGE_SIZE_4K, PhysAddr},
 };
@@ -64,18 +69,21 @@ const MAX_AS: usize = 2 * port::proc::NPROC;
 static AS_ROOTS: IrqLock<[Option<PhysAddr>; MAX_AS]> =
     IrqLock::new("as_roots", [const { None }; MAX_AS]);
 
-/// The value [`LOADED_USER_ROOT`] holds when no user root table is loaded:
+/// The value [`LOADED_USER_ROOTS`] holds when no user root table is loaded:
 /// no physical page has this address.
 const NO_USER_ROOT: u64 = u64::MAX;
 
-/// The physical address of the user root table loaded in TTBR0, or
-/// [`NO_USER_ROOT`] when none is loaded.  Every call that loads a user root
-/// records it here, and [`arch_aspace_kernel`] flushes the TLB only when it
-/// clears a loaded user root, so a kernel-to-kernel switch pays no flush.
-/// One CPU runs the kernel and every call that touches this runs with
-/// interrupts masked, so nothing races on it; the atomic keeps the access
-/// sound without `unsafe`.
-static LOADED_USER_ROOT: AtomicU64 = AtomicU64::new(NO_USER_ROOT);
+/// The physical address of the user root table loaded in each CPU's TTBR0, or
+/// [`NO_USER_ROOT`] when none is loaded and its TTBR0 walks are disabled.  Only
+/// [`change_root`] changes it.
+static LOADED_USER_ROOTS: Roots = no_roots();
+
+/// A root for each CPU, by number.
+type Roots = [AtomicU64; MAX_CPUS];
+
+const fn no_roots() -> Roots {
+    [const { AtomicU64::new(NO_USER_ROOT) }; MAX_CPUS]
+}
 
 /// Make the page at `text`, instructions just written there or zeroed, reach the point of
 /// unification, where instruction fetches see it once the instruction caches have been
@@ -101,9 +109,64 @@ unsafe fn clean_text(text: *const u8) {
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 
-/// Record that the user root table at `pa` is loaded in TTBR0.
-fn record_loaded_root(pa: PhysAddr) {
-    LOADED_USER_ROOT.store(pa.addr(), Ordering::Relaxed);
+/// What [`change_root`] does to this CPU's TTBR0 walks and its TLB.
+trait Walks {
+    /// Load `root` and let it be walked.
+    fn enable(&self, root: PhysAddr);
+    /// Keep TTBR0 from being walked.
+    fn disable(&self);
+    fn flush(&self);
+}
+
+struct Ttbr0;
+
+impl Walks for Ttbr0 {
+    fn enable(&self, root: PhysAddr) {
+        vm::load_user_root(root);
+    }
+
+    fn disable(&self) {
+        vm::disable_ttbr0_walks();
+    }
+
+    fn flush(&self) {
+        vm::invalidate_all_tlb_entries();
+    }
+}
+
+/// Have this CPU walk the user root table at `root`, or none for [`NO_USER_ROOT`], and record
+/// it in `roots`.  Interrupts must be masked, so that this is all of one CPU and no switch comes in
+/// between.
+///
+/// The TLB never has translations of two spaces, which it could not tell apart: the walks of
+/// the old one are disabled, and all it left is flushed, before the new one can be walked.
+/// If that is loaded already, there is nothing to do, since whoever changes an entry of a
+/// loaded space invalidates it.
+fn change_root(walks: &impl Walks, roots: &Roots, root: u64) {
+    debug_assert!(!port::arch::islo());
+    let loaded = &roots[cpu_id()];
+    let old = loaded.load(Ordering::Relaxed);
+    if root == old {
+        return;
+    }
+    if old != NO_USER_ROOT {
+        walks.disable();
+        walks.flush();
+    }
+    if root != NO_USER_ROOT {
+        walks.enable(PhysAddr::new(root));
+    }
+    loaded.store(root, Ordering::Relaxed);
+}
+
+/// Have this CPU walk the user root table at `pa`, as [`change_root`] says.
+fn load_root(pa: PhysAddr) {
+    change_root(&Ttbr0, &LOADED_USER_ROOTS, pa.addr());
+}
+
+/// Have this CPU walk no user root table, as [`change_root`] says.
+fn unload_root() {
+    change_root(&Ttbr0, &LOADED_USER_ROOTS, NO_USER_ROOT);
 }
 
 /// The handle naming slot `idx`, which is never the machine's "no space"
@@ -187,8 +250,7 @@ pub unsafe extern "Rust" fn arch_aspace_map(
     }
 
     let status = port::arch::splhi();
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
+    load_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     let entry = user_entry(perms);
     let mut va = base;
@@ -242,8 +304,7 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: u
     }
 
     let status = port::arch::splhi();
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
+    load_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     let mut va = base;
     let mut unmapped = true;
@@ -352,8 +413,7 @@ pub unsafe extern "Rust" fn arch_aspace_share(
     }
 
     let status = port::arch::splhi();
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
+    load_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     let map = |(va, page): (usize, &u64)| {
         map_user_leaf(va, entry.with_phys_addr(PhysAddr::new(*page)), &vmtrait)
@@ -450,8 +510,7 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     }
 
     let status = port::arch::splhi();
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
+    load_root(root_pa);
     let mut offset = 0;
     let mut copied = true;
     while copied && offset < len {
@@ -481,7 +540,7 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
 /// The most pages one call of [`arch_aspace_fork_pages`] shares.  With [`FORK_ENTRIES`] it
 /// bounds the call's time with interrupts masked: for each page a count, two entries and a TLB
 /// invalidation, and at most the tables above it to make, the entries looked at, and
-/// three loads of a root table.
+/// two changes of the root table.
 const FORK_PAGES: usize = 64;
 
 /// The most table entries one call of [`arch_aspace_fork_pages`] looks at, eight tables'
@@ -503,8 +562,7 @@ pub unsafe extern "Rust" fn arch_aspace_fork_pages(from: usize, to: usize, at: u
     };
     let status = port::arch::splhi();
     let forked = fork_pages(from, to, at);
-    vm::load_user_root(from);
-    record_loaded_root(from);
+    load_root(from);
     port::arch::splx(status);
     forked
 }
@@ -516,8 +574,7 @@ pub unsafe extern "Rust" fn arch_aspace_fork_pages(from: usize, to: usize, at: u
 /// The share of a page that does not get into `to` is given up here, and the entry in `from`
 /// stays copy on write, which its next write ends without a copy.
 fn fork_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Forked {
-    vm::load_user_root(from);
-    record_loaded_root(from);
+    load_root(from);
     let mut pages = [(0, vm::Entry::empty()); FORK_PAGES];
     let mut count = 0;
     let mut left = FORK_ENTRIES;
@@ -544,8 +601,7 @@ fn fork_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Forked {
 
     let mut mapped = 0;
     if forked != Forked::Failed {
-        vm::load_user_root(to);
-        record_loaded_root(to);
+        load_root(to);
         let vmtrait = vm::VmTraitImpl {};
         let map = |&&(va, entry): &&(usize, vm::Entry)| map_user_leaf(va, entry, &vmtrait);
         mapped = pages.iter().take_while(map).count();
@@ -879,10 +935,13 @@ fn user_leaf_entry(va: usize) -> Option<vm::Entry> {
 ///
 /// This goes in stretches of [`FREE_PAGES`] pages with interrupts masked, and what the
 /// caller found is restored in between.  The entries of the freed pages are cleared, so
-/// the next stretch passes over them.  At the end of each the TTBR0 walks are
-/// disabled, so that no freed table is left loaded, the TLB is flushed, because it may
-/// still have the recursive addresses of tables now freed, and it is recorded that no
-/// user root is loaded.  Another process may run then and load its own.
+/// the next stretch passes over them.  At the end of each the root is unloaded, and another
+/// process may run then and load its own.
+///
+/// A table page is freed after that.  Until the flush this CPU may still walk through it to a
+/// recursive address, which clearing its entry does not invalidate, and another CPU that had
+/// the page could write what such a walk takes for entries.  The one flush serves all the
+/// tables of a stretch.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_free(aspace: usize) {
     let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx].take()))
@@ -893,25 +952,22 @@ pub unsafe extern "Rust" fn arch_aspace_free(aspace: usize) {
     let mut is_empty = false;
     while !is_empty {
         let status = port::arch::splhi();
-        vm::load_user_root(root_pa);
-        record_loaded_root(root_pa);
-        let mut left = FREE_PAGES;
-        is_empty = free_user_subtree(0, vm::Level::Level0, &vm::VmTraitImpl {}, &mut left);
+        load_root(root_pa);
+        let mut stretch = Stretch::new();
+        is_empty = free_user_subtree(0, vm::Level::Level0, &vm::VmTraitImpl {}, &mut stretch);
+        unload_root();
+        for &table in &stretch.tables[..stretch.table_count] {
+            pagealloc::free_physpage(table).ok();
+        }
         if is_empty {
             pagealloc::free_physpage(root_pa).ok();
         }
-        vm::disable_ttbr0_walks();
-        vm::invalidate_all_tlb_entries();
-        LOADED_USER_ROOT.store(NO_USER_ROOT, Ordering::Relaxed);
         port::arch::splx(status);
     }
 }
 
-/// Switch to `aspace`: load its root table into TTBR0, let TTBR0 be walked
-/// again, and flush the TLB, so user addresses translate through it from here
-/// on.  The flush invalidates the whole address space, a superset of the
-/// non-global entries the Arm ARM names for a table switch, and it follows the
-/// TTBR0 write in the order the Arm ARM requires.  Panics when `aspace` names
+/// Switch to `aspace`, as [`change_root`] says, so user addresses translate through it from
+/// here on.  Panics when `aspace` names
 /// no space, rather than leave the previous one loaded.  Interrupts are
 /// masked across the load and the record of it: a switch to a kernel process
 /// between the two would find no user root recorded and skip its flush.
@@ -921,8 +977,7 @@ pub unsafe extern "Rust" fn arch_aspace_switch(aspace: usize) {
         panic!("aspace: switch to unknown address space {aspace}");
     };
     let status = port::arch::splhi();
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
+    load_root(root_pa);
     port::arch::splx(status);
 }
 
@@ -937,20 +992,33 @@ pub unsafe extern "Rust" fn arch_aspace_switch(aspace: usize) {
 /// cached in the TLB, so this flushes the TLB too when a user root was
 /// loaded, after the walks are disabled, in the order the architecture
 /// requires; when no user root was loaded there is nothing stale to flush,
-/// so a kernel-to-kernel switch pays no flush.
+/// so a kernel-to-kernel switch pays no flush.  Interrupts must be masked.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_kernel() {
-    vm::disable_ttbr0_walks();
-    if LOADED_USER_ROOT.load(Ordering::Relaxed) != NO_USER_ROOT {
-        vm::invalidate_all_tlb_entries();
-    }
-    LOADED_USER_ROOT.store(NO_USER_ROOT, Ordering::Relaxed);
+    unload_root();
 }
 
-/// Free what the table at `level` on the walk to `va` holds below it, at most `left`
-/// pages, which this counts down, and return whether that was all: each leaf entry
+/// What one stretch of [`arch_aspace_free`] may still do, and what it has left to free.
+struct Stretch {
+    /// How many more pages it may take from the space.
+    left: usize,
+    /// The table pages that no entry leads to any more.
+    tables: [PhysAddr; FREE_PAGES],
+    table_count: usize,
+}
+
+impl Stretch {
+    fn new() -> Stretch {
+        Stretch { left: FREE_PAGES, tables: [PhysAddr::new(0); FREE_PAGES], table_count: 0 }
+    }
+}
+
+/// Free what the table at `level` on the walk to `va` holds below it, as far as `stretch`
+/// goes, and return whether that was all: each leaf entry
 /// is cleared and its page given up, which frees it unless other spaces have it, and each
-/// table page is cleared from its parent and freed once its own subtree is.  Shared memory
+/// table page is cleared from its parent once its own subtree is, and left to the caller to
+/// free.  A leaf page can be freed at once: only its own address leads to it, and no CPU has
+/// a translation of that when the entry has been cleared.  Shared memory
 /// is only unmapped.  The recursive entry at the top index of the root table is
 /// skipped: it belongs to the root and points at the root, not at a page this walk
 /// owns.
@@ -958,7 +1026,7 @@ fn free_user_subtree(
     va: usize,
     level: vm::Level,
     vmtrait: &vm::VmTraitImpl,
-    left: &mut usize,
+    stretch: &mut Stretch,
 ) -> bool {
     // SAFETY: the caller has loaded the space's root table into TTBR0, so
     // this recursive address translates to the table at `level` on the walk
@@ -975,16 +1043,19 @@ fn free_user_subtree(
         let child_va = va | (index << level_shift(level));
         let below = level.next().filter(|_| entry.is_table(level));
         if let Some(next) = below
-            && !free_user_subtree(child_va, next, vmtrait, left)
+            && !free_user_subtree(child_va, next, vmtrait, stretch)
         {
             return false;
         }
-        if *left == 0 {
+        if stretch.left == 0 {
             return false;
         }
-        *left -= 1;
+        stretch.left -= 1;
         vmtrait.clear_entry(entry_slot, child_va);
-        if below.is_some() || !entry.shared() {
+        if below.is_some() {
+            stretch.tables[stretch.table_count] = entry.phys_addr();
+            stretch.table_count += 1;
+        } else if !entry.shared() {
             pagealloc::free_physpage(entry.phys_addr()).ok();
         }
     }
@@ -1006,4 +1077,72 @@ const fn level_shift(level: vm::Level) -> u32 {
 /// the one loaded: the address walks through the root's own recursive entry.
 fn user_table_va(va: usize, level: vm::Level) -> usize {
     vm::recursive_table_addr(vm::RootPageTableType::User, va, level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trap::set_test_cpu_id;
+    use std::{cell::RefCell, format, string::String};
+
+    /// Writes down what is done to the walks and the TLB.
+    struct Recorder(RefCell<String>);
+
+    impl Walks for Recorder {
+        fn enable(&self, root: PhysAddr) {
+            self.0.borrow_mut().push_str(&format!("walk {:x}.", root.addr()));
+        }
+
+        fn disable(&self) {
+            self.0.borrow_mut().push_str("off.");
+        }
+
+        fn flush(&self) {
+            self.0.borrow_mut().push_str("flush.");
+        }
+    }
+
+    /// What the CPU `cpu` does to have `root` loaded.
+    fn change_on(roots: &Roots, cpu: usize, root: u64) -> String {
+        let status = port::arch::splhi();
+        set_test_cpu_id(cpu);
+        let walks = Recorder(RefCell::new(String::new()));
+        change_root(&walks, roots, root);
+        port::arch::splx(status);
+        walks.0.into_inner()
+    }
+
+    /// A root that gives way is no longer walked, and then flushed, before the next one is
+    /// walked.  Nothing else costs a flush.
+    #[test]
+    fn a_root_that_gives_way_is_flushed() {
+        let roots = no_roots();
+        assert_eq!(change_on(&roots, 0, NO_USER_ROOT), "");
+        assert_eq!(change_on(&roots, 0, 0x1000), "walk 1000.");
+        assert_eq!(change_on(&roots, 0, 0x1000), "");
+        assert_eq!(change_on(&roots, 0, 0x2000), "off.flush.walk 2000.");
+        assert_eq!(change_on(&roots, 0, NO_USER_ROOT), "off.flush.");
+        assert_eq!(change_on(&roots, 0, NO_USER_ROOT), "");
+        assert_eq!(change_on(&roots, 0, 0x2000), "walk 2000.");
+        assert_eq!(change_on(&roots, 0, NO_USER_ROOT), "off.flush.");
+    }
+
+    /// Each CPU knows of the root that it has loaded itself, whatever the others load or
+    /// unload meanwhile.
+    #[test]
+    fn each_cpu_has_its_own_root() {
+        let roots = no_roots();
+        for cpu in 1..MAX_CPUS {
+            assert_eq!(
+                change_on(&roots, cpu, 0x1000),
+                "walk 1000.",
+                "cpu {cpu} has another's root"
+            );
+        }
+        assert_eq!(change_on(&roots, 1, NO_USER_ROOT), "off.flush.");
+        for cpu in 2..MAX_CPUS {
+            assert_eq!(change_on(&roots, cpu, 0x1000), "", "cpu {cpu} lost its root");
+            assert_eq!(change_on(&roots, cpu, NO_USER_ROOT), "off.flush.");
+        }
+    }
 }

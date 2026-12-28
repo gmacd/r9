@@ -13,7 +13,8 @@ use core::{arch::asm, fmt, sync::atomic::Ordering};
 use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use port::{
-    arch::{splhi, splx},
+    arch::{cpu_id, islo, splhi, splx},
+    mach::MAX_CPUS,
     maths::round_up2_usize,
     mcslock::IrqLock,
     mem::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
@@ -25,10 +26,32 @@ use port::{
 /// interleaves with one already running.
 static KERNEL_PAGETABLE: IrqLock<()> = IrqLock::new("kernel_pagetable", ());
 
-/// Kernel virtual address at which a physical page is temporarily mapped so
-/// that it can be cleared.  The page tables for this address are created
-/// before the MMU is enabled, so mapping a page here never allocates.
+/// The kernel virtual address at which CPU 0 temporarily maps a physical page, for
+/// [`with_tmp_page`].  That of each other CPU is a page above that of the one before.  The
+/// page tables for these addresses are created before the MMU is enabled, so mapping a page
+/// there never allocates.
+///
+/// Each CPU invalidates only its own TLB after it.  Another may have the translation from a
+/// speculative walk (Arm ARM DDI 0487 N.a, D8.16) and keep it, but no program there uses the
+/// address, so it can only read the page by speculation, which reports no fault (D8.17.2) and
+/// writes nothing.  Its cache is coherent with every cached use of the page.  A page to use
+/// uncached (B2.11) must be allocated before other CPUs run.
 const TMP_PAGE_VA: usize = 0xffff_ff00_0000_1000;
+
+/// The temporary page of the CPU `cpu`.
+const fn tmp_page_va(cpu: usize) -> usize {
+    TMP_PAGE_VA + cpu * PAGE_SIZE_4K
+}
+
+const _: () = assert!(TMP_PAGE_VA >> 21 == tmp_page_va(MAX_CPUS - 1) >> 21, "one level 3 table");
+
+/// This CPU's temporary page, and its entry in `table`, the level 3 table for all of them.
+/// Interrupts must be masked for as long as either is used.
+fn tmp_page_and_slot(table: *mut Table) -> (usize, *mut Entry) {
+    debug_assert!(!islo());
+    let va = tmp_page_va(cpu_id());
+    (va, table.cast::<Entry>().wrapping_add(va_index(va, Level::Level3)))
+}
 
 /// Run `f` with the kernel root page table, with the table locked and
 /// interrupts masked, so that two map operations cannot interleave.  The
@@ -463,7 +486,7 @@ impl RootPageTable {
 
         // The last root entry (511) is the recursive entry.  Walking through it would
         // lead back to the root table, so nothing can be mapped there.
-        // In the kernel table, entry 510 is used for temp mappings, so that's not for
+        // In the kernel table, entry 510 is used for every CPU's temp mapping, so that's not for
         // general use.
         let l0idx = va_index(va, Level::Level0);
         if l0idx == 511 || (l0idx == 510 && pgtype == RootPageTableType::Kernel) {
@@ -497,7 +520,8 @@ impl RootPageTable {
         Ok(())
     }
 
-    /// Create page tables needed to safely map pages temporarily
+    /// Create page tables needed to safely map pages temporarily.  Those for the first of
+    /// the addresses are for them all.
     pub fn make_temp_mapping_tables<A: PageAllocator, B: VmTrait>(
         &mut self,
         page_allocator: &mut A,
@@ -736,29 +760,27 @@ fn ttbr1_el1() -> PhysAddr {
 }
 
 /// Load TTBR0 and let it be walked again: boot sets TCR_EL1.EPD0 once the
-/// identity map has served the jump to the higher half.
-unsafe fn switch_ttbr0(pt_phys: u64) {
+/// identity map has served the jump to the higher half.  `pa` is that of a user root table.
+///
+/// The walks must be disabled and the TLB must have no user translation.  The first `isb`
+/// keeps the old TTBR0, whose table may be freed by now, from being walked: nothing else
+/// orders writes to two registers (Arm ARM DDI 0487 N.a, D24.1.2).
+pub fn load_user_root(pa: PhysAddr) {
+    // SAFETY: a user root table maps no kernel address.
     unsafe {
         asm!(
             "dsb ishst",
             "msr ttbr0_el1, {pt_phys}",
+            "isb",
             "mrs {tcr}, tcr_el1",
             "bic {tcr}, {tcr}, #0x80",
             "msr tcr_el1, {tcr}",
             "isb",
-            pt_phys = in(reg) pt_phys,
+            pt_phys = in(reg) pa.addr(),
             tcr = lateout(reg) _,
             options(nostack, preserves_flags)
         )
     };
-}
-
-/// Load the user root table at `pa` into TTBR0, let TTBR0 be walked again,
-/// and flush the TLB, so the table's translations replace whatever TTBR0
-/// held before.
-pub fn load_user_root(pa: PhysAddr) {
-    unsafe { switch_ttbr0(pa.addr()) };
-    invalidate_all_tlb_entries();
 }
 
 /// Disable TTBR0 walks: user addresses fault wherever they are read or
@@ -780,50 +802,45 @@ pub fn disable_ttbr0_walks() {
 /// Initialise a freshly allocated root table page for a user address space:
 /// clear it, and write its recursive entry, so that once the table is loaded
 /// into TTBR0 the walker can reach the table through itself.  The page is not
-/// mapped anywhere else yet, so this reaches it through the temp mapping at
-/// TMP_PAGE_VA, with interrupts masked so that nothing else on this CPU can
-/// use that address meanwhile.
+/// mapped anywhere else yet, so this reaches it as [`with_tmp_page`] does.
 pub fn init_user_root_table(pa: PhysAddr) {
-    let va = TMP_PAGE_VA;
-    let table = recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;
-    let tmp_entry = Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true);
-    let vmtrait = VmTraitImpl {};
-    let status = splhi();
-    unsafe {
-        vmtrait.write_entry(&mut (*table).entries[va_index(va, Level::Level3)], tmp_entry);
-        (*(va as *mut PhysPage4K)).clear();
-        vmtrait.write_entry(&mut (*(va as *mut Table)).entries[511], Entry::table(pa));
-        write_volatile(&mut (*table).entries[va_index(va, Level::Level3)], Entry::empty());
-        asm!(
-            "dsb nshst",
-            "tlbi vale1, {page}",
-            "dsb nsh",
-            "isb",
-            page = in(reg) (va >> 12) & 0xfff_ffff_ffff,
-            options(nostack, preserves_flags)
-        );
-    }
-    splx(status);
+    with_tmp_page(pa, |page| {
+        // SAFETY: the page is mapped writable for the length of the call, and nothing else
+        // uses it.
+        let entries = unsafe {
+            page.write_bytes(0, PAGE_SIZE_4K);
+            &mut (*page.cast::<Table>()).entries
+        };
+        VmTraitImpl {}.write_entry(&mut entries[511], Entry::table(pa));
+    });
 }
 
-/// Map the page at `pa` at TMP_PAGE_VA read-write for long enough to run
+/// Map the page at `pa` read-write at this CPU's temporary page for long enough to run
 /// `f` on the mapped page, then unmap it again, for a page that nothing else
-/// maps, or that no mapping lets the kernel write.  Interrupts are masked so
-/// that nothing else on this CPU can use TMP_PAGE_VA meanwhile.
+/// maps, or that no mapping lets the kernel write.  Interrupts are masked, so that the call
+/// stays on this CPU and nothing else there can use the address meanwhile.
+///
+/// If the page is to be a table, whoever called this stores the entry that leads to it next,
+/// and the walkers of every CPU must find in it what `f` wrote.  So the first barrier is for
+/// them all: a walker sees a write for sure only after a `dsb` of its shareability domain
+/// (Arm ARM DDI 0487 N.a, D8.2.6, R_SPVBD).
+///
+/// The invalidation is complete at the `isb`, before the address can be mapped again.  An
+/// invalid entry is never in a TLB, so the new one needs none before it (D8.16 and D8.17.9).
 pub fn with_tmp_page<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
-    let va = TMP_PAGE_VA;
-    let table = recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;
+    let table = recursive_table_addr(RootPageTableType::Kernel, TMP_PAGE_VA, Level::Level3);
     let entry = Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true);
-    let vmtrait = VmTraitImpl {};
 
     let status = splhi();
+    let (va, slot) = tmp_page_and_slot(table as *mut Table);
+    // SAFETY: the slot is this CPU's in the table that boot made for it, and with interrupts
+    // masked nothing else uses it or the address.
     let result = unsafe {
-        let tmp_entry = &mut (*table).entries[va_index(va, Level::Level3)];
-        vmtrait.write_entry(tmp_entry, entry);
+        VmTraitImpl {}.write_entry(&mut *slot, entry);
         let result = f(va as *mut u8);
-        write_volatile(tmp_entry, Entry::empty());
+        write_volatile(slot, Entry::empty());
         asm!(
-            "dsb nshst",
+            "dsb ishst",
             "tlbi vale1, {page}",
             "dsb nsh",
             "isb",
@@ -946,31 +963,9 @@ impl VmTrait for VmTraitImpl {
         }
     }
 
-    /// Map the page at TMP_PAGE_VA for long enough to clear it.  Interrupts
-    /// are masked so that nothing else on this CPU can use TMP_PAGE_VA.
     fn clear_unmapped_page(&self, pa: PhysAddr) {
-        let va = TMP_PAGE_VA;
-        let table =
-            recursive_table_addr(RootPageTableType::Kernel, va, Level::Level3) as *mut Table;
-        // At level 3, entry will refer to a page.
-        let entry = Entry::rw_kernel_data().with_phys_addr(pa).with_page_or_table(true);
-
-        let status = splhi();
-        unsafe {
-            let tmp_entry = &mut (*table).entries[va_index(va, Level::Level3)];
-            self.write_entry(tmp_entry, entry);
-            (*(va as *mut PhysPage4K)).clear();
-            write_volatile(tmp_entry, Entry::empty());
-            asm!(
-                "dsb nshst",
-                "tlbi vale1, {page}",
-                "dsb nsh",
-                "isb",
-                page = in(reg) (va >> 12) & 0xfff_ffff_ffff,
-                options(nostack, preserves_flags)
-            );
-        }
-        splx(status);
+        // SAFETY: the page is mapped writable for the length of the call.
+        with_tmp_page(pa, |page| unsafe { page.write_bytes(0, PAGE_SIZE_4K) });
     }
 
     fn resolve_entry_mut(
@@ -1205,6 +1200,51 @@ mod tests {
 
         assert_eq!(result, Err(PageTableError::MappingReservedIndex(0xffff_ff80_0000_0000)));
         assert!(table.entries.iter().all(|e| *e == Entry::empty()));
+    }
+
+    /// The temporary page of no CPU can be mapped or unmapped as other addresses are, and boot
+    /// makes the tables that lead to all of them.
+    #[test]
+    fn the_temporary_pages_are_reserved_and_have_their_tables() {
+        let mut table = RootPageTable::empty();
+        let mut free_pages = [const { PhysPage4K([0; PAGE_SIZE_4K]) }; 3];
+        let mut pages = TestPageAllocator::new(&mut free_pages);
+        table.make_temp_mapping_tables(&mut pages, &IdentityVmTrait).expect("three tables");
+        for va in (0..MAX_CPUS).map(tmp_page_va) {
+            let entry = Entry::rw_kernel_data();
+            let kernel = RootPageTableType::Kernel;
+            let mapped =
+                table.map_to(&mut pages, &IdentityVmTrait, entry, va, PageSize::Page4K, kernel);
+            assert_eq!(mapped, Err(PageTableError::MappingReservedIndex(va)));
+            let range = VirtRange::with_len(va, PAGE_SIZE_4K);
+            let unmapped =
+                table.unmap_range(&IdentityVmTrait, range, PageSize::Page4K, kernel, |_| {});
+            assert_eq!(unmapped, Err(PageTableError::MappingReservedIndex(va)));
+            let leaf = table.leaf_entry_mut(&IdentityVmTrait, va, Level::Level3, kernel);
+            assert_eq!(leaf, Ok(Some(&mut Entry::empty())));
+        }
+    }
+
+    /// Every CPU has a page mapped at its temporary page at once, and each reaches its own.
+    #[test]
+    fn each_cpu_has_its_own_temporary_page() {
+        let status = splhi();
+        let mut table = Table { entries: [Entry::empty(); 512] };
+        let entry = |cpu| Entry::rw_kernel_data().with_phys_addr(PhysAddr::new((cpu as u64) << 12));
+        let on = |cpu, table: &mut Table| {
+            crate::trap::set_test_cpu_id(cpu);
+            tmp_page_and_slot(table)
+        };
+        for cpu in 0..MAX_CPUS {
+            let (_, slot) = on(cpu, &mut table);
+            // SAFETY: the slot is one of the table's entries.
+            IdentityVmTrait.write_entry(unsafe { &mut *slot }, entry(cpu));
+        }
+        for cpu in 0..MAX_CPUS {
+            let (va, _) = on(cpu, &mut table);
+            assert_eq!(table.entries[va_index(va, Level::Level3)], entry(cpu));
+        }
+        splx(status);
     }
 
     #[test]

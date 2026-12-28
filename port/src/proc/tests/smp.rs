@@ -34,6 +34,22 @@ fn state_of(pid: Pid) -> Option<State> {
     with_table(|table| table.slot_of(pid).map(|idx| table.procs[idx].state))
 }
 
+/// A process that a kernel process makes can run and end on another CPU at once, so its maker's
+/// CPU has its space loaded no more.
+#[test]
+fn a_new_process_is_not_loaded_where_it_was_made() {
+    let _guard = setup();
+    run_new("maker");
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let perms = crate::segment::Perms::of(crate::segment::Kind::Data);
+    let base = crate::segment::UZERO;
+    assert!(crate::arch::aspace_map(aspace, base, crate::mem::PAGE_SIZE_4K, perms));
+    assert_eq!(crate::arch::test_loaded_aspace(), Some(aspace));
+    let child = uproc("child", aspace, Segments::new(), 0, 0, None);
+    assert_eq!(crate::arch::test_loaded_aspace(), None);
+    assert_eq!(state_of(child), Some(State::Ready));
+}
+
 /// Have the running process, which `leaves` this CPU, be made ready by `wake` on another
 /// before its switch is complete, and be picked there at once.
 #[track_caller]

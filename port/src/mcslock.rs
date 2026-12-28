@@ -26,6 +26,11 @@ impl LockNode {
     pub const fn new() -> LockNode {
         LockNode { next: AtomicPtr::new(ptr::null_mut()), locked: AtomicBool::new(false) }
     }
+
+    /// Whether the lock whose wait queue the node is on has come to it.
+    pub(crate) fn has_lock(&self) -> bool {
+        !self.locked.load(Ordering::Acquire)
+    }
 }
 
 impl Default for LockNode {
@@ -54,15 +59,25 @@ impl MCSLock {
     /// and untouched until the corresponding `unlock`.
     pub unsafe fn lock(&self, node: *mut LockNode) {
         unsafe {
+            self.join(node);
+            while !(*node).has_lock() {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    /// Link `node` onto the wait queue.  The lock is held once [`LockNode::has_lock`].
+    ///
+    /// # Safety
+    /// As for [`lock`](MCSLock::lock).
+    unsafe fn join(&self, node: *mut LockNode) {
+        unsafe {
             (*node).next.store(ptr::null_mut(), Ordering::Release);
             (*node).locked.store(false, Ordering::Release);
             let predecessor = self.queue.swap(node, Ordering::AcqRel);
             if !predecessor.is_null() {
                 (*node).locked.store(true, Ordering::Release);
                 (*predecessor).next.store(node, Ordering::Release);
-                while (*node).locked.load(Ordering::Acquire) {
-                    hint::spin_loop();
-                }
             }
         }
     }
@@ -151,6 +166,17 @@ impl<T> IrqLock<T> {
             tests::IS_IN_LEAF.set(false);
             result
         })
+    }
+
+    /// Wait for the lock with `node`, and never give it up: whoever asks for it from now on
+    /// waits for good.  This returns at once, and [`LockNode::has_lock`] says when those
+    /// that were before are done with it.
+    ///
+    /// # Safety
+    /// `node` must never have been used.
+    pub(crate) unsafe fn join_for_good(&self, node: &'static LockNode) {
+        // SAFETY: the node lives for good and is on no other queue, and all in it is atomic.
+        unsafe { self.lock.lock.join(ptr::from_ref(node).cast_mut()) };
     }
 
     /// Call `f` with the data locked and interrupts masked, then release the

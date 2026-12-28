@@ -122,7 +122,6 @@ fn reset() {
 /// else runs, so this reads the UART itself, and keeps the watchdog from
 /// resetting the board before anybody has read the panic.  Without a console
 /// that could show it, the watchdog isn't fed, and resets the board.
-#[cfg(not(test))]
 pub fn wait_for_reset() -> ! {
     loop {
         crate::watchdog::feed();

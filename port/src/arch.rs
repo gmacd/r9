@@ -389,6 +389,7 @@ unsafe fn arch_aspace_map(
     perms: crate::segment::Perms,
 ) -> bool {
     let status = splhi();
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
     let mapped = crate::testspace::map(aspace, base, len, perms);
     splx(status);
     mapped
@@ -445,6 +446,7 @@ unsafe fn arch_aspace_share(
 unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
     // SAFETY: the caller's slice names these bytes for the length of the call.
     let src = unsafe { core::slice::from_raw_parts(src, len) };
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
     crate::testspace::fill(aspace, addr, src)
 }
 
@@ -819,8 +821,8 @@ pub fn aspace_switch(aspace: AddrSpace) {
 }
 
 /// Switch the machine to the kernel's address-space state: no user address
-/// space is loaded and user addresses fault.  The scheduler calls this after
-/// each switch back from a process.
+/// space is loaded and user addresses fault.  Interrupts must be masked.  The scheduler calls
+/// this after each switch back from a process.
 pub fn aspace_kernel() {
     // SAFETY: the machine state is the kernel's own, and the caller masks
     // interrupts across the switch.

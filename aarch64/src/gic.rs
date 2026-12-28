@@ -10,9 +10,10 @@ use port::Result;
 use port::fdt::{DeviceTree, Node};
 use port::mcslock::IrqLock;
 use port::mem::PhysRange;
+use port::once::Once;
 use port::println;
 
-use crate::deviceutil::{Registers, map_device_register};
+use crate::deviceutil::{Registers, complete_accesses, map_device_register};
 use crate::io::Mmio;
 use crate::vm;
 
@@ -51,6 +52,10 @@ const IAR_INTERRUPT_ID: u32 = 0x3ff;
 /// GICD_SGIR.TargetListFilter value that forwards the SGI only to the CPU
 /// that wrote it (IHI 0048B.b, 4.3.15).
 const SGIR_TO_SELF: u32 = 0b10 << 24;
+
+/// GICD_SGIR.TargetListFilter value that forwards the SGI to every CPU but the
+/// one that wrote it.
+const SGIR_TO_OTHERS: u32 = 0b01 << 24;
 
 /// Interrupt IDs run from 0 to 1019.  IDs 1020-1023 are reserved, and are
 /// what GICC_IAR returns for a spurious interrupt (IHI 0048B.b, 3.2.5).
@@ -97,14 +102,13 @@ struct Regs {
 }
 
 struct Gic {
-    regs: Option<Regs>,
     handlers: [Option<Handler>; MAX_IDS],
 }
 
 impl Gic {
     /// The registers, if `id` is a shared interrupt that has no handler yet.
     fn regs_for_new(&self, id: usize) -> Result<Regs> {
-        let regs = self.regs.ok_or("the gic is not initialised")?;
+        let regs = *REGS.get().ok_or("the gic is not initialised")?;
         if id < FIRST_SPI || id >= regs.num_ids {
             return Err("the gic has no such shared interrupt");
         }
@@ -115,10 +119,14 @@ impl Gic {
     }
 }
 
-static GIC: IrqLock<Gic> = IrqLock::new("gic", Gic { regs: None, handlers: [None; MAX_IDS] });
+static GIC: IrqLock<Gic> = IrqLock::new("gic", Gic { handlers: [None; MAX_IDS] });
+
+/// The registers, once they are mapped.  They are outside the lock, so that a CPU that
+/// panics while it holds that can still stop the others.
+static REGS: Once<Regs> = Once::new();
 
 fn regs() -> Regs {
-    GIC.with(|gic| gic.regs).expect("gic: not initialised")
+    *REGS.get().expect("gic: not initialised")
 }
 
 /// The GIC's node, from either GICv2 compatible string.  Nodes marked
@@ -170,8 +178,9 @@ pub fn trigger_from_dt(dt: &DeviceTree, node: Node, index: usize) -> Result<Trig
 }
 
 /// Find the GIC in the device tree, map it, and enable it with every
-/// interrupt disabled.  Only the CPU interface's first page is mapped, which
-/// holds every CPU register used here.
+/// interrupt disabled but the one that [`interrupt_others`] raises.  Only the
+/// CPU interface's first page is mapped, which holds every CPU register used
+/// here.
 pub fn init(dt: &DeviceTree) -> Result<()> {
     let dist_physrange = find_gic_reg(dt, 0).ok_or("can't find gic distributor")?;
     let cpu_physrange = find_gic_reg(dt, 1).ok_or("can't find gic cpu interface")?;
@@ -203,14 +212,15 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     cpu.write32(GICC_CTLR, CTLR_ENABLE);
     dist.write32(GICD_CTLR, CTLR_ENABLE);
 
-    GIC.with(|gic| gic.regs = Some(Regs { dist, cpu, num_ids }));
+    let _ = REGS.set(Regs { dist, cpu, num_ids });
+    enable(STOP_SGI, |_| ());
     Ok(())
 }
 
 /// Enable interrupt `id`, and call `handler` each time it is taken.
 pub fn enable(id: usize, handler: Handler) {
     GIC.with(|gic| {
-        let regs = gic.regs.expect("gic: not initialised");
+        let regs = regs();
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
         assert!(gic.handlers[id].is_none(), "gic: interrupt {id} already has a handler");
         gic.handlers[id] = Some(handler);
@@ -285,7 +295,7 @@ pub fn mask(id: usize) {
 /// Disable interrupt `id` and forget its handler.
 pub fn disable(id: usize) {
     GIC.with(|gic| {
-        let regs = gic.regs.expect("gic: not initialised");
+        let regs = regs();
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
         regs.dist.write32(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
         gic.handlers[id] = None;
@@ -296,7 +306,7 @@ pub fn disable(id: usize) {
 /// the GIC lock released, and signal end of interrupt after it returns.
 pub fn irq() {
     let ack = GIC.with(|gic| {
-        let cpu = gic.regs.expect("gic: not initialised").cpu;
+        let cpu = regs().cpu;
 
         let iar = cpu.read32(GICC_IAR);
         let id = (iar & IAR_INTERRUPT_ID) as usize;
@@ -313,6 +323,22 @@ pub fn irq() {
     if let Some((cpu, iar, id, handler)) = ack {
         handler(id);
         cpu.write32(GICC_EOIR, iar);
+    }
+}
+
+/// The SGI of [`interrupt_others`], which Non-secure software may use as it may
+/// [`SELFTEST_SGI`].
+const STOP_SGI: usize = 1;
+
+/// Interrupt every other CPU, for [`fatal`](crate::fatal).  What the others are to find is
+/// written before, and they look at that whenever they take an interrupt, so this one has
+/// nothing to do.  A CPU whose interface is off takes none.
+///
+/// This takes no lock, and does nothing before [`init`].
+pub fn interrupt_others() {
+    if let Some(regs) = REGS.get() {
+        complete_accesses();
+        regs.dist.write32(GICD_SGIR, SGIR_TO_OTHERS | STOP_SGI as u32);
     }
 }
 
