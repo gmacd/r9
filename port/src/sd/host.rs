@@ -141,6 +141,9 @@ impl Data<'_> {
 pub struct Controller<R> {
     regs: R,
 
+    /// The rate of its clock in hertz, from which the card's is made.
+    base: u32,
+
     /// The events that the controller had and no wait has taken.  Its holders do nothing else, so
     /// that the condition of a sleep can take it.
     events: IrqLock<u32>,
@@ -171,13 +174,19 @@ pub fn silence(regs: &impl Registers) {
 }
 
 impl<R: Registers> Controller<R> {
-    /// Reset the controller, and give the card power and a clock of at most `hertz`.
-    pub fn start(regs: R, hertz: u32) -> crate::Result<Controller<R>> {
+    /// Reset the controller, and give the card power and a clock of at most `hertz`.  `clock` is
+    /// the rate of the controller's own, which counts when it doesn't say one.
+    pub fn start(regs: R, clock: Option<u32>, hertz: u32) -> crate::Result<Controller<R>> {
         if regs.read32(VERSION) >> 16 & 0xff < 2 {
             return Err("the controller is older than version 3");
         }
+        let base = match regs.read32(CAPABILITIES) >> 8 & 0xff {
+            0 => clock.ok_or("the controller does not say its clock")?,
+            mhz => mhz * 1_000_000,
+        };
         let controller = Controller {
             regs,
+            base,
             events: IrqLock::new("sd events", 0),
             changed: Rendez::new(),
             is_live: AtomicBool::new(false),
@@ -213,11 +222,7 @@ impl<R: Registers> Controller<R> {
 
     /// Give the card a clock of at most `hertz` (H 3.2).
     pub fn set_clock(&self, hertz: u32) -> crate::Result<()> {
-        let base = (self.regs.read32(CAPABILITIES) >> 8 & 0xff) * 1_000_000;
-        if base == 0 {
-            return Err("the controller does not say its clock");
-        }
-        let half = if base <= hertz { 0 } else { base.div_ceil(2 * hertz) };
+        let half = if self.base <= hertz { 0 } else { self.base.div_ceil(2 * hertz) };
         if half > 0x3ff {
             return Err("the controller's clock is too fast");
         }

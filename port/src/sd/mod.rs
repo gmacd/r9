@@ -86,9 +86,10 @@ pub struct Card<R> {
 
 impl<R: Registers> Card<R> {
     /// Start the controller behind `regs` and the card in it.  `None` is that there is no card.
-    /// The interrupts stay off.
-    pub fn start(regs: R) -> crate::Result<Option<Card<R>>> {
-        let controller = Controller::start(regs, SLOW)?;
+    /// The interrupts stay off.  `clock` is the rate of the controller's clock in hertz, for one
+    /// that doesn't say it.
+    pub fn start(regs: R, clock: Option<u32>) -> crate::Result<Option<Card<R>>> {
+        let controller = Controller::start(regs, clock, SLOW)?;
         let ask = |command, argument| controller.command(command, argument);
         ask(GO_IDLE, 0)?;
         let is_version_2 = match ask(SEND_IF_COND, IF_COND) {
@@ -125,6 +126,12 @@ impl<R: Registers> Card<R> {
         controller.set_clock(FULL)?;
         let turn = QLock::new(());
         Ok(Some(Card { controller, geometry, address, counts_blocks, turn }))
+    }
+
+    /// The card as one that can't be written.
+    pub fn read_only(mut self) -> Card<R> {
+        self.geometry.is_read_only = true;
+        self
     }
 
     /// Have the controller interrupt from now on, for which [`interrupt`](Card::interrupt) must
