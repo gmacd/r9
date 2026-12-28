@@ -1,7 +1,8 @@
 //! Plan 9's `date`: `date [-un] [seconds]` prints the date and time.  With an operand
-//! it prints that many seconds since the epoch; with none it prints the time since
-//! boot, for there is no clock yet.  `-n` prints the seconds as a decimal number.
-//! `-u` is accepted and does nothing, for the date is always GMT.
+//! it prints that many seconds since the epoch; with none it prints the time
+//! `#c/time` gives, which is since boot on a machine whose clock nobody set.  `-n`
+//! prints the seconds as a decimal number.  `-u` is accepted and does nothing, for the
+//! date is always GMT.
 
 #![no_std]
 #![no_main]
@@ -9,8 +10,8 @@
 
 use libr9::Date;
 
-/// The nanoseconds in a second.
-const NS_PER_SEC: i64 = 1_000_000_000;
+/// The file whose first number is the seconds since the epoch.
+const TIME: &str = "#c/time";
 
 /// The program's main: the runtime's `_start` calls it.  The exit status is the last
 /// error reported.
@@ -27,7 +28,10 @@ extern "C" fn main() {
     }
     let mut operands = flags.operands().peekable();
     let seconds = match operands.next() {
-        None => libr9::nsec().div_euclid(NS_PER_SEC),
+        None => match libr9::file_number(TIME) {
+            Ok(seconds) => seconds.cast_signed(),
+            Err(err) => libr9::fail(TIME, err),
+        },
         Some(text) if operands.peek().is_none() => match decimal(text) {
             Some(seconds) => seconds,
             None => usage(),

@@ -438,6 +438,71 @@ fn a_note_group_gets_a_note() {
     assert_ne!(group(me), group(a));
 }
 
+/// The interrupt key sends its note to every process of the group that asked for it last,
+/// the one it interrupts too, though nobody reads the console, and to no other.  With no
+/// group, or one whose processes have ended, it only drops the line.
+#[test]
+fn the_interrupt_key_notes_a_group() {
+    let _lock = crate::proc::lock_for_test();
+    crate::devcons::tests::reset();
+    let mut page = UserPage::new(1024);
+    let me = start(&mut page);
+    let (child, apart) = (fork(0), fork(RFNOTEG));
+    let press = || b"line\x03".iter().for_each(|&b| crate::devcons::input(b));
+    let has = || [me, child, apart].map(crate::proc::has_note_for_test);
+    let take = || [me, child, apart].map(crate::proc::take_notes_for_test);
+    press();
+    assert_eq!(has(), [false; 3]);
+
+    let consctl = path_call(&mut page, OPEN, b"/dev/consctl", [OWRITE, 0]);
+    assert_eq!(write_call(&mut page, consctl, b"notegroup"), 9);
+    press();
+    assert_eq!(has(), [true, true, false]);
+    take();
+    call(CLOSE, consctl);
+    press();
+    assert_eq!(has(), [true, true, false]);
+    take();
+    call(RFORK, RFNOTEG);
+    press();
+    assert_eq!(has(), [false, true, false]);
+    take();
+
+    set_running(apart);
+    let consctl = path_call(&mut page, OPEN, b"/dev/consctl", [OWRITE, 0]);
+    assert_eq!(write_call(&mut page, consctl, b"notegroup"), 9);
+    press();
+    assert_eq!(has(), [false, false, true]);
+    take();
+    end_for_test(apart);
+    set_running(me);
+    press();
+    assert!(!crate::proc::has_note_for_test(me) && !crate::proc::has_note_for_test(child));
+    let cons = path_call(&mut page, OPEN, b"/dev/cons", [OREAD, 0]);
+    b"\n".iter().for_each(|&b| crate::devcons::input(b));
+    let at = page.as_mut_ptr() as u64;
+    assert_eq!(dispatch(PREAD, [cons, at, 8, u64::MAX, 0, 0], 0), 1);
+    crate::devcons::tests::reset();
+}
+
+/// `pid` and `ppid` are of the process that reads, whoever opened the file.
+#[test]
+fn a_process_reads_its_own_pid() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(1024);
+    let me = start(&mut page);
+    let fds = [&b"/dev/pid"[..], b"/dev/ppid"].map(|p| path_call(&mut page, OPEN, p, [OREAD, 0]));
+    let child = fork(0);
+    let at = page.as_mut_ptr() as u64;
+    for (pid, want) in [(me, [me, 0]), (child, [child, me])] {
+        set_running(pid);
+        for (fd, want) in fds.into_iter().zip(want) {
+            let n = dispatch(PREAD, [fd, at, 32, 0, 0, 0], 0);
+            assert_eq!(page[..n as usize], *format!("{want}").as_bytes());
+        }
+    }
+}
+
 /// A child has the handler and none of the notes.  When it is made in a handler it is in
 /// that handler, and goes back to what that interrupted, with the error string of then.
 #[test]
@@ -589,7 +654,7 @@ fn a_killable_sleep_ignores_a_note() {
 }
 
 /// A note a handler causes itself ends the process with it, whatever other note comes
-/// meanwhile, and the handler is not entered again.
+/// meanwhile, and the handler is not entered again.  A kill that comes after still wins.
 #[test]
 fn an_own_note_in_a_handler_ends_the_process() {
     let _lock = crate::proc::lock_for_test();
@@ -613,7 +678,13 @@ fn an_own_note_in_a_handler_ends_the_process() {
         failed_with(written, crate::devpipe::ERR_CLOSED);
         assert_eq!(send(me, "note", b"later"), Err(ERR_GONE));
         failed_with(call(SLEEP, 50), ERR_INTERRUPTED);
-        assert_eq!(dies(|| go_back(&mut frame)), NOTE_CLOSED_PIPE);
+        assert!(!crate::proc::is_killed_for_test(me));
+        let is_killed = after % 2 == 1;
+        if is_killed {
+            crate::proc::kill(me).expect("it lives");
+        }
+        let status = if is_killed { "killed" } else { NOTE_CLOSED_PIPE };
+        assert_eq!(dies(|| go_back(&mut frame)), status);
         if !cut {
             assert!(after > 1);
             return;
@@ -636,6 +707,11 @@ fn an_alarm_waits_for_room() {
     call(ALARM, 10);
     for now in [10, 20] {
         set_test_monotonic_ns(now * MS);
+        timer_tick();
+        assert_eq!(call(ALARM, 10), 1);
+        assert_eq!(call(ALARM, 0), 10);
+        call(ALARM, 10);
+        set_test_monotonic_ns((now + 10) * MS);
         timer_tick();
     }
     for _ in 0..NNOTE {

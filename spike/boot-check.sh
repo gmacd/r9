@@ -3,14 +3,16 @@
 # usage: boot-check.sh <machine>   (raspi4b | virt | virt-8g)
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.
-# If spike/boot-expect/<machine>.in exists, its contents are typed at the
-# console once the line "console: ready" has been printed.
+# If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
+# a text to wait for on the console, a "|", and the keys to type once it has
+# been printed, with the escapes of printf's %b, such as \0003 for ^C.  Wait for
+# a whole line, or the echo of the keys can land inside it.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
 expect="$root/spike/boot-expect/$machine.txt"
 log=$(mktemp)
-limit=${BOOT_TIMEOUT:-30}
+limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
@@ -60,14 +62,16 @@ mkfifo "$fifo"
 qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
 pid=$!
 exec 3>"$fifo"
-sent=0
+step=1
+next=$(sed -n 1p "$input" 2>/dev/null)
 last=$(tail -n 1 "$expect")
 i=0
 while [ $i -lt $((limit * 5)) ]; do
     if grep -q -e "panic" "$log" || grep -qF -e "$last" "$log"; then break; fi
-    if [ $sent -eq 0 ] && [ -f "$input" ] && grep -qF -e "console: ready" "$log"; then
-        cat "$input" >&3
-        sent=1
+    if [ -n "$next" ] && grep -qF -e "${next%%|*}" "$log"; then
+        printf '%b' "${next#*|}" >&3
+        step=$((step + 1))
+        next=$(sed -n "${step}p" "$input")
     fi
     sleep 0.2
     i=$((i + 1))

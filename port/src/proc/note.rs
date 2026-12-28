@@ -91,6 +91,9 @@ const MILLISECOND: u64 = 1_000_000;
 /// The note a write on a pipe nobody reads sends the writer.
 pub const CLOSED_PIPE: Note = Note::of(NOTE_CLOSED_PIPE);
 
+/// The note the interrupt key of the console sends.
+pub const INTERRUPT: Note = Note::of("interrupt");
+
 /// The note the alarm clock sends.
 const ALARM_NOTE: Note = Note::of("alarm");
 
@@ -277,19 +280,40 @@ pub fn post_group(pid: Pid, note: &Note) -> crate::Result<()> {
         if group == 0 {
             return Err(ERR_PERM);
         }
-        let mut result = Ok(());
-        for idx in 0..table.procs.len() {
-            let proc = &table.procs[idx];
-            if proc.is_live()
-                && proc.note_group == group
-                && Some(proc.pid) != me
-                && post_in(table, idx, note) == Err(ERR_FULL)
-            {
-                result = Err(ERR_FULL);
-            }
-        }
-        result
+        post_to_all(table, group, me, note)
     })
+}
+
+/// Send `note` to every process in the note group `group`, of which there may be none,
+/// as an interrupt handler does: the running process is no sender.  One whose queue is
+/// full does without it.
+pub fn post_to_group(group: usize, note: &Note) {
+    if group != 0 {
+        with_table(|table| {
+            let _ = post_to_all(table, group, None, note);
+        });
+    }
+}
+
+/// Send `note` to every process in the note group `group` but `sender`.
+fn post_to_all(
+    table: &mut Table,
+    group: usize,
+    sender: Option<Pid>,
+    note: &Note,
+) -> crate::Result<()> {
+    let mut result = Ok(());
+    for idx in 0..table.procs.len() {
+        let proc = &table.procs[idx];
+        if proc.is_live()
+            && proc.note_group == group
+            && Some(proc.pid) != sender
+            && post_in(table, idx, note) == Err(ERR_FULL)
+        {
+            result = Err(ERR_FULL);
+        }
+    }
+    result
 }
 
 /// The number of the note group of the live process `pid`, or 0 for a kernel process,
@@ -320,6 +344,7 @@ pub fn set_handler(handler: usize) {
 
 /// Have `alarm` sent to the running process in `ms` milliseconds, or not at all when
 /// that is 0, whatever was set before, and return how long that had to go, rounded up.
+/// One that is overdue, since the queue is full or no tick has come, had 1 to go.
 pub fn set_alarm(ms: u64) -> u64 {
     with_me(|proc| {
         let Some(notes) = &mut proc.notes else {
@@ -328,7 +353,7 @@ pub fn set_alarm(ms: u64) -> u64 {
         let now = arch::monotonic_ns();
         let at = now.saturating_add(ms.saturating_mul(MILLISECOND));
         let before = core::mem::replace(&mut notes.alarm, (ms > 0).then_some(at));
-        before.map_or(0, |at| at.saturating_sub(now).div_ceil(MILLISECOND))
+        before.map_or(0, |at| at.saturating_sub(now).div_ceil(MILLISECOND).max(1))
     })
 }
 

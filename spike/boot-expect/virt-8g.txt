@@ -89,5 +89,15 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+cons: pid ok
+cons: time ok
+init: echoes each line until ^D
+ping
 echo: ping
+cons: line ok
+cons: end of file ok
+cons: raw mode ok
+cons: type gone and ^C
+gone^C
+cons: interrupt ok
 init: exited: init: 4 children ok

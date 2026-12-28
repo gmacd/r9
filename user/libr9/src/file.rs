@@ -113,6 +113,16 @@ impl Drop for File {
     }
 }
 
+/// The decimal number that the file at `path`, such as `#c/pid`, starts with, after any
+/// blanks.
+pub fn file_number(path: &str) -> Result<u64, Error> {
+    let mut buf = [0; 128];
+    let len = File::open(path, crate::OREAD)?.read(&mut buf)?;
+    let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+    let number = text.split_ascii_whitespace().next().and_then(|word| word.parse().ok());
+    number.ok_or_else(|| "not a number".into())
+}
+
 /// The stat of the file at `path`.
 pub fn path_stat(path: &str) -> Result<OwnedStat, Error> {
     whole_stat(|buf| syscall::stat(path, buf))
