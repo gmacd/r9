@@ -15,6 +15,7 @@ mod console;
 mod devcons;
 mod deviceutil;
 mod display;
+mod emmc;
 mod fp;
 mod gic;
 mod io;
@@ -188,6 +189,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     watchdog::start();
     rtc::init(&dt);
     virtio::init(&dt);
+    emmc::init(&dt);
 
     println!();
     println!("r9 from the Internet");

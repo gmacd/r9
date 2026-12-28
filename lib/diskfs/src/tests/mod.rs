@@ -153,3 +153,24 @@ fn add(fs: &mut Fs<Disk>, name: &str, data: &[u8]) -> Id {
     fs.write(id, 0, data, BY).unwrap();
     id
 }
+
+/// What the block `old` may hold as `new` is written over it, and `new` at the end: every set of
+/// the sectors that change, or some when there are more than three.
+fn steps(old: &Block, new: &Block, random: &mut Random) -> Vec<Block> {
+    let sector = |block: &Block, n: usize| block[n * SECTOR..][..SECTOR].to_vec();
+    let changed: Vec<usize> =
+        (0..BLOCK / SECTOR).filter(|&n| sector(old, n) != sector(new, n)).collect();
+    let all = (1_u64 << changed.len()) - 1;
+    let sets: Vec<u64> = match changed.len() {
+        0..=3 => (1..all).collect(),
+        _ => (0..10).map(|_| random.below(all)).collect(),
+    };
+    let step = |set: u64| {
+        let mut block = *old;
+        for (_, &n) in changed.iter().enumerate().filter(|(bit, _)| set >> bit & 1 != 0) {
+            block[n * SECTOR..][..SECTOR].copy_from_slice(&sector(new, n));
+        }
+        block
+    };
+    sets.into_iter().map(step).chain([*new]).collect()
+}

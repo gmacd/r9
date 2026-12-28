@@ -47,7 +47,7 @@ fn the_structures_are_the_bytes_the_format_says() {
     let block = fs.dev.block(1);
     assert_eq!(&block[..8], b"r9diskfs");
     let numbers: Vec<_> = (2..10).map(|at| crate::layout::get(&block, 4 * at)).collect();
-    assert_eq!(numbers[..7], [1, 4096, 100, 32, 2, 3, 5]);
+    assert_eq!(numbers[..7], [2, 4096, 100, 32, 2, 3, 5]);
     let hash = block[..36]
         .iter()
         .fold(0x811c_9dc5u32, |hash, &b| (hash ^ b as u32).wrapping_mul(16_777_619));
@@ -642,7 +642,7 @@ fn a_check_says_what_it_finds_and_mends_what_it_can() {
     let bit = file_block as usize;
     let bits = [0xff ^ 1 << (bit % 8)];
     assert!(found(2, bit / 8, &bits).contains(&Finding::UnmarkedBlock { block: file_block }));
-    let lost = found(root_block, 264, &[0; 4]);
+    let lost = found(root_block, 512, &[0; 4]);
     assert_eq!(lost[0], Finding::LostFile { ino: file });
     assert_eq!(lost.len(), 1 + 14);
     let past = found(table, inode_at(file) + 24, &(12 * BLOCK as u32).to_le_bytes());

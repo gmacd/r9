@@ -3,7 +3,7 @@
 
 use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP};
 
-use crate::{BLOCK, Block, ERR_BADNAME, ERR_BADOWNER, ERR_DAMAGED, ERR_FORMAT, ERR_SMALL};
+use crate::{BLOCK, Block, ERR_BADNAME, ERR_BADOWNER, ERR_DAMAGED, ERR_FORMAT, ERR_SMALL, SECTOR};
 
 /// The most bytes in a name.
 pub const NAME_MAX: usize = 255;
@@ -41,8 +41,8 @@ pub(crate) const INODES: u32 = (BLOCK / INODE_LEN) as u32;
 /// The inode of the root.
 pub(crate) const ROOT_INO: u32 = 1;
 
-/// The bytes of a directory slot.
-pub(crate) const SLOT_LEN: usize = 264;
+/// The bytes of a directory slot, those of a sector.
+pub(crate) const SLOT_LEN: usize = SECTOR;
 
 /// The slots of one block.
 pub(crate) const SLOTS: u32 = (BLOCK / SLOT_LEN) as u32;
@@ -64,7 +64,7 @@ pub(crate) const FILE_BLOCKS: u32 = DIRECT as u32 + FANOUT + FANOUT * FANOUT;
 pub const FILE_MAX: u64 = FILE_BLOCKS as u64 * BLOCK as u64;
 
 const MAGIC: &[u8; 8] = b"r9diskfs";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The bytes of the superblock its sum is taken of.
 const SUM_AT: usize = 36;
@@ -75,6 +75,7 @@ const NAME_AT: usize = 5;
 
 const _: () = assert!(POINTERS_AT + 4 * POINTERS <= INODE_LEN);
 const _: () = assert!(NAME_AT + NAME_MAX <= SLOT_LEN);
+const _: () = assert!(SECTOR.is_multiple_of(INODE_LEN) && BLOCK.is_multiple_of(SECTOR));
 
 pub(crate) fn get(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
