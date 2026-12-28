@@ -1,5 +1,6 @@
 //! The checks of the file commands, one function for each.  Each works in `/tmp`,
-//! leaves nothing there, and prints a line when its command is well.
+//! leaves nothing there, and prints a line when its command is well.  [`check_in`] has them
+//! work in another directory.
 
 mod tools;
 
@@ -9,6 +10,33 @@ use libr9::{Date, File, Forked, OwnedStat, Stat, path_stat};
 
 use crate::harness::{capture, expect, read_file, remove_all, write_file};
 use crate::interrupt::wait_asleep;
+use crate::scripts::in_child;
+
+/// Run every check in the directory `dir`, which must hold nothing: in a name space of its
+/// own, it is `/tmp`.
+pub fn check_in(dir: &str) {
+    as_tmp(dir, check);
+}
+
+/// Run some of the checks in the directory `dir`, which need no more than a small and slow
+/// disk.
+pub fn check_some_in(dir: &str) {
+    as_tmp(dir, || {
+        check_wc();
+        check_mkdir();
+    });
+}
+
+/// Run `f` where the directory `dir` is `/tmp` and `/bin` is empty, as it is for the rest of
+/// the checks, so that `ed` finds no shell.
+fn as_tmp(dir: &str, f: impl FnOnce()) {
+    in_child(libr9::RFNAMEG, || {
+        let bound = libr9::path_bind(dir, "/tmp", libr9::MREPL | libr9::MCREATE);
+        bound.unwrap_or_else(|err| libr9::fail(dir, err));
+        while libr9::path_unmount(None, "/bin").is_ok() {}
+        f();
+    });
+}
 
 /// Run every check.
 pub fn check() {
@@ -98,9 +126,11 @@ fn check_mkdir() {
     libr9::println!("mkdir: ok");
 }
 
-/// Make the directory `dir` and work there, so that names in it are short.
+/// Make the directory `dir`, in which files can have any permission, and work there, so
+/// that names in it are short.
 fn enter(dir: &str) {
-    make_dir(dir);
+    let made = File::create(dir, libr9::OREAD, libr9::DMDIR | 0o777);
+    made.map(drop).unwrap_or_else(|err| libr9::fail(dir, err));
     libr9::path_chdir(dir).unwrap_or_else(|err| libr9::fail(dir, err));
 }
 
@@ -119,6 +149,12 @@ fn make_dir(path: &str) {
 fn make_file(path: &str, data: &[u8], perm: u32) {
     let made = File::create(path, libr9::OWRITE, perm).and_then(|file| file.write(data));
     made.unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+/// Have the file `path` be last written at `mtime`.
+fn set_time(path: &str, mtime: u32) {
+    let set = libr9::path_wstat(path, &Stat { mtime, ..Stat::unchanged() });
+    set.unwrap_or_else(|err| libr9::fail(path, err));
 }
 
 fn is_gone(path: &str) -> bool {
@@ -377,6 +413,7 @@ fn check_ls() {
     make_dir("d");
     for name in ["b", "é", "a b", "Z"] {
         make_file(&format!("d/{name}"), b"x", 0o644);
+        set_time(&format!("d/{name}"), 0);
     }
     make_dir("empty");
 
@@ -436,6 +473,9 @@ fn check_ls_columns() {
     }
     make_dir("c/m");
     make_file("-x", b"x", 0o001);
+    for name in ["c/0", "c/1", "c/k", "c/l", "c/m", "c"] {
+        set_time(name, 0);
+    }
 
     prints("ls", &["-s", "c"], "   0 c/0\n   1 c/1\n   1 c/k\n   2 c/l\n   0 c/m\n");
     prints("ls", &["-F", "--", "-x"], "-x*\n");

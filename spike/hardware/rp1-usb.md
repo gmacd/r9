@@ -57,7 +57,8 @@ What the tree asks for, and what it becomes [tree] [linux]:
 
 **Order.** PHY registers with both suspend bits 0; GCTL; GSBUSCFG1; GUCTL1; the
 role; power off on every root port, so that the reset doesn't make it glitch;
-then xHCI's own reset and start [xhci 4.2]. Linux allows the PHYs to suspend
+then xHCI's own reset and start [xhci 4.2]. The power is written while the controller is
+halted, which xHCI 5.4.8 tells software not to do; Linux does it on this core. Linux allows the PHYs to suspend
 again once the controller runs. That only saves power.
 
 No soft reset of the core and no PHY set-up is needed for a host-only core.
@@ -86,7 +87,12 @@ ERSTSZ is set before.
 | 43 | 0xd_804c | 0xf_8028 |
 
   The bits are those in M11's sheet. Linux turns both pads' input and output on
-  and clears the output overrides. The tree asks for no pull.
+  and clears the output overrides. **It leaves the pulls as they are**: the tree says nothing of
+  them, where UART0's pin 14 has an explicit `bias-disable`. GPIO 43 is an input that turns
+  the ports' power off, so it must not be left floating by us.
+- The datasheet's address map has `usbhost0_cfg` at 0x4016_0000, `usbhost1_cfg` at 0x4016_4000 and
+  `vbusctrl` at 0x4017_0000, and describes none [rp1]. r9 leaves them alone. If power doesn't
+  reach the sockets, `vbusctrl` is the first suspect.
 - Whether the built-in keyboard's power hangs on VBUS_EN too isn't known.
 
 ## 4. DMA
