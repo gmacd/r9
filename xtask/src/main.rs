@@ -1145,7 +1145,8 @@ const MIRI_PORT_PARTS: [&str; 3] = ["devmnt::", "proc::", "syscall::"];
 
 /// Run tests for the current host toolchain, and those of the aarch64 crate also on Linux
 /// hosts of another architecture, under emulation.  The xtask tests need sockets and
-/// processes, which Miri lacks, so they are left out when running under it.
+/// processes, which Miri lacks, so they are left out when running under it, and so are the
+/// aarch64 crate's on another host.
 struct TestStep {
     json_output: bool,
     verbose: bool,
@@ -1192,16 +1193,19 @@ impl TestStep {
         all_cmd_args.push(vec!["test", "--package", arch, "--bins", "--target", &target]);
 
         let mut vars = Vec::new();
-        if arch != "aarch64" && env::consts::OS == "linux" {
-            let path = env::var_os("PATH").unwrap_or_default();
-            vars = cross::environment(
-                |var| env::var_os(var).is_some(),
-                |program| cross::is_in_path(&path, program),
-            )?;
-            let args = ["test", "--package", "aarch64", "--bins", "--target", cross::TARGET];
-            all_cmd_args.push(args.to_vec());
-        } else if arch != "aarch64" {
-            eprintln!("test: the aarch64 crate's tests don't run on this host");
+        match cross::needed(arch, env::consts::OS) {
+            cross::Need::Native => {}
+            cross::Need::Emulated => {
+                let path = env::var_os("PATH").unwrap_or_default();
+                vars = cross::environment(
+                    |var| env::var_os(var).is_some_and(|value| !value.is_empty()),
+                    |program| cross::is_in_path(&path, program),
+                )?;
+                all_cmd_args.push(cross::TEST_ARGS.to_vec());
+            }
+            cross::Need::Impossible => {
+                eprintln!("test: the aarch64 crate's tests don't run on this host");
+            }
         }
 
         for cmd_args in all_cmd_args {
@@ -1263,6 +1267,9 @@ impl TestStep {
     /// processors, and print what each says when it is done.
     fn run_miri(&self) -> Result<()> {
         let arch = std::env::consts::ARCH;
+        if arch != "aarch64" {
+            eprintln!("miri: the aarch64 crate's tests run only on an aarch64 host");
+        }
         let rustup_state = RustupState::new();
         let target = rustup_state.std_supported_target(arch)?.to_string();
         let runs = Mutex::new(Self::miri_runs(arch, &target).into_iter());
