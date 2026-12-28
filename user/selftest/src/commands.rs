@@ -13,12 +13,9 @@ use crate::interrupt::wait_asleep;
 use crate::scripts::in_child;
 
 /// Run every check in the directory `dir`, which must hold nothing: in a name space of its
-/// own, it is `/tmp`.  `/bin` is empty there, as it is at boot, so that `ed` finds no shell.
+/// own, it is `/tmp`.
 pub fn check_in(dir: &str) {
-    as_tmp(dir, || {
-        let _ = libr9::path_unmount(None, "/bin");
-        check();
-    });
+    as_tmp(dir, check);
 }
 
 /// Run some of the checks in the directory `dir`, which need no more than a small and slow
@@ -31,7 +28,7 @@ pub fn check_some_in(dir: &str) {
 }
 
 /// Run `f` where the directory `dir` is `/tmp` and `/bin` is empty, as it is for the rest of
-/// the checks.
+/// the checks, so that `ed` finds no shell.
 fn as_tmp(dir: &str, f: impl FnOnce()) {
     in_child(libr9::RFNAMEG, || {
         let bound = libr9::path_bind(dir, "/tmp", libr9::MREPL | libr9::MCREATE);

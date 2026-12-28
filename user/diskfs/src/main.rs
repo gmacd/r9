@@ -8,9 +8,8 @@
 //! something cannot be repaired: then nothing is changed.  Neither is done when `/srv` has
 //! the name already, since the server of that may be changing the disk.  A second server of
 //! one disk by another name is not noticed, nor is formatting a disk that is served: either
-//! destroys files.  The check needs memory: a bit
-//! for each block of 4096 bytes and a byte for every four, which is 104 kilobytes for a
-//! gigabyte.
+//! destroys files.  The check needs memory: a bit for each block of 4096 bytes and a byte
+//! for every four, which is 104 kilobytes for a gigabyte.
 //!
 //! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
 //! It refuses a file that has one already, which `-F` replaces.
