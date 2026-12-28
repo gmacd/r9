@@ -527,7 +527,9 @@ fn files() {
         ("e", "?\n", "[]", &[]),
         ("ef", "?\n", "[]", &[]),
         ("e empty\n$=", "0\n0\n", "[]", &[]),
-        ("e part", "2\n", "[x]", &[]),
+        ("e part\nq", "3\n", "x [y]", &[]),
+        ("e part\nw", "3\n4\n", "x [y]", &[("part", "x\ny\n")]),
+        ("e f\n1r part", "10\n3\n", "a x [y] b c d e", &[]),
         ("e nul", "4\n", "ab []", &[]),
         ("e f\ne g", "10\n4\n", "x [y]", &[]),
         ("e f\ne none\np\nf", "10\n?none\ne\nnone\n", "a b c d [e]", &[]),
@@ -566,7 +568,7 @@ fn files() {
         ("!echo x", "x\n!\n", "[]", &[]),
         ("!sleep", "?\n", "[]", &[]),
         ("!", "?\n", "[]", &[]),
-        ("e f\n2\n!echo x\\\np", "10\nb\nx\\\np\n!\n", "a [b] c d e", &[]),
+        ("e f\n2\n!echo x\\\np", "10\nb\nx\\\n!\nb\n", "a [b] c d e", &[]),
         ("p", "?\n", "[]", &[]),
         ("d", "?\n", "[]", &[]),
         ("", "?\n", "[]", &[]),
@@ -676,6 +678,413 @@ fn interrupt_returns_to_command_level() {
     assert_eq!(memory.output, "?\nx\n?\n6\n");
     assert_eq!(state(&editor), "a b c d e [x]");
     assert!(editor.is_changed());
+}
+
+/// The lines that most sessions start from.
+const A: &str = "a|b|c|d|e";
+/// The lines that sessions of `s` start from.
+const S: &str = "aaa|bab|ccc";
+
+/// The lines before, what is typed, the output, the lines after, and dot.  A `|` is a
+/// newline.
+const LINES: &[(&str, &str, &str, &str, usize)] = &[
+    (A, "2", "b", A, 2),
+    (A, "2,4p", "b|c|d", A, 4),
+    (A, "$", "e", A, 5),
+    (A, "2|.", "b|b", A, 2),
+    (A, "2|+", "b|c", A, 3),
+    (A, "2|-", "b|a", A, 1),
+    (A, "5|---", "e|b", A, 2),
+    (A, "1|+++", "a|d", A, 4),
+    (A, "5|^^", "e|c", A, 3),
+    (A, "1|+2", "a|c", A, 3),
+    (A, "5|-3", "e|b", A, 2),
+    (A, "1+2p", "c", A, 3),
+    (A, "1|.2p", "a|c", A, 3),
+    (A, "$-1p", "d", A, 4),
+    (A, "$--p", "c", A, 3),
+    (A, "2+-+p", "c", A, 3),
+    (A, "1|/c/", "a|c", A, 3),
+    (A, "4|/a/", "d|a", A, 1),
+    (A, "2|?a?", "b|a", A, 1),
+    (A, "2|?d?", "b|d", A, 4),
+    (A, "3|/c/", "c|c", A, 3),
+    (A, "/zz/", "?", A, 5),
+    (A, "/a/+1p", "b", A, 2),
+    (A, "/a/+p", "b", A, 2),
+    (A, "/b/;//p", "b", A, 2),
+    ("x|a|x|b|x", "1|/x/|//", "x|x|x", "x|a|x|b|x", 5),
+    ("x|a|x|b|x", "2/x/p", "x", "x|a|x|b|x", 3),
+    ("x|a|x|b|x", "4?x?p", "x", "x|a|x|b|x", 3),
+    ("x|a|x|b|x", "/a//x/p", "x", "x|a|x|b|x", 3),
+    ("x|a|x|b|x", "1|/x/+", "x|b", "x|a|x|b|x", 4),
+    (A, ",p", A, A, 5),
+    (A, ",3p", "a|b|c", A, 3),
+    (A, "3,p", "c|d|e", A, 5),
+    (A, "2|;p", "b|a|b|c|d|e", A, 5),
+    (A, "1,2,4p", "b|c|d", A, 4),
+    (A, "1,2,3,4p", "c|d", A, 4),
+    (A, "4,2p", "?", A, 5),
+    (A, "0p", "?", A, 5),
+    (A, "0", "?", A, 5),
+    (A, "6p", "?", A, 5),
+    (A, "1,6p", "?", A, 5),
+    (A, "1-1p", "?", A, 5),
+    (A, "1-2p", "?", A, 5),
+    (A, "2;+1p", "b|c", A, 3),
+    (A, "1|2,+1p", "a|b", A, 2),
+    (A, "4,+p", "?", A, 5),
+    (A, "0,2p", "?", A, 5),
+    (A, "'ap", "?", A, 5),
+    (A, "2ka|.=|'a", "5|b", A, 2),
+    (A, "2ka|4kb|'a,'bp", "b|c|d", A, 4),
+    (A, "2,3ka|'a", "c", A, 3),
+    (A, "1,2q", "?", A, 5),
+    (A, "2f", "?", A, 5),
+    (A, "2e x", "?", A, 5),
+    (A, "2!x", "?", A, 5),
+    (A, "2Q", "?", A, 5),
+    (A, "1|", "a|b", A, 2),
+    (A, "5|", "e|?", A, 5),
+    (A, "1,3", "c", A, 3),
+    (A, " 2 , 3 p", "b|c", A, 3),
+    (A, "2|/e/-1,/e/p", "b|d|e", A, 5),
+    (A, "$-2,$-1p", "c|d", A, 4),
+    (A, "3|-,+p", "c|b|c|d", A, 4),
+    (A, "2a|x|y|.", "", "a|b|x|y|c|d|e", 4),
+    (A, "0a|x|.", "", "x|a|b|c|d|e", 1),
+    (A, "a|x|.", "", "a|b|c|d|e|x", 6),
+    (A, "2a|.", "", A, 2),
+    (A, "0a|.", "", A, 0),
+    (A, "2i|x|.", "", "a|x|b|c|d|e", 2),
+    (A, "2i|.", "", A, 1),
+    (A, "1i|.", "", A, 0),
+    (A, "0i|x|.", "", "x|a|b|c|d|e", 1),
+    (A, "2,3c|x|.", "", "a|x|d|e", 2),
+    (A, "2,3c|.", "", "a|d|e", 1),
+    (A, "1,2c|.", "", "c|d|e", 0),
+    (A, "4,5c|x|.", "", "a|b|c|x", 4),
+    (A, "c|x|.", "", "a|b|c|d|x", 5),
+    (A, ",c|.", "", "", 0),
+    (A, "0c|x|.", "?|?|e", A, 5),
+    (A, "1a|..| .|.", "", "a|..| .|b|c|d|e", 3),
+    (A, "ax", "?", A, 5),
+    (A, "5ap|x|.", "x", "a|b|c|d|e|x", 6),
+    ("", "a|x|.", "", "x", 1),
+    ("", "i|x|.", "", "x", 1),
+    (A, "2,3a|x|.", "", "a|b|c|x|d|e", 4),
+    (A, "1a|x\\|y|.", "", "a|x\\|y|b|c|d|e", 3),
+    (A, "9a|x|.", "?|?|e", A, 5),
+    (A, "2d", "", "a|c|d|e", 2),
+    (A, "5d", "", "a|b|c|d", 4),
+    (A, "2,4d", "", "a|e", 2),
+    (A, ",d", "", "", 0),
+    (A, "d", "", "a|b|c|d", 4),
+    (A, "0d", "?", A, 5),
+    (A, "2dp", "c", "a|c|d|e", 2),
+    (A, "5dp", "d", "a|b|c|d", 4),
+    (A, "4,5d", "", "a|b|c", 3),
+    ("", "d", "?", "", 0),
+    ("", "p", "?", "", 0),
+    ("", "", "?", "", 0),
+    ("", "=", "0", "", 0),
+    ("", ",p", "?", "", 0),
+    (A, "2j", "", A, 2),
+    (A, "2|j", "b", "a|bc|d|e", 2),
+    (A, "2,4j", "", "a|bcd|e", 2),
+    (A, "5j", "", A, 5),
+    (A, "j", "?", A, 5),
+    (A, "2,2j", "", A, 2),
+    (A, "1jp", "a", A, 1),
+    (A, "1,2jp", "ab", "ab|c|d|e", 1),
+    (A, ",jp", "abcde", "abcde", 1),
+    (A, "1m3", "", "b|c|a|d|e", 3),
+    (A, "4,5m0", "", "d|e|a|b|c", 2),
+    (A, "2,4m3", "?", A, 5),
+    (A, "2,4m2", "?", A, 5),
+    (A, "2,4m4", "", A, 4),
+    (A, "2,4m1", "", A, 4),
+    (A, "2m$", "", "a|c|d|e|b", 5),
+    (A, "1|2m.", "a", A, 2),
+    (A, "2m", "?", A, 5),
+    (A, "1m9", "?", A, 5),
+    (A, "1m3p", "a", "b|c|a|d|e", 3),
+    (A, "1,2m/d/", "", "c|d|a|b|e", 4),
+    (A, "0m2", "?", A, 5),
+    (A, "1t.", "", "a|b|c|d|e|a", 6),
+    (A, "2,3t0", "", "b|c|a|b|c|d|e", 2),
+    (A, "1,3t2", "", "a|b|a|b|c|c|d|e", 5),
+    (A, "1t1", "", "a|a|b|c|d|e", 2),
+    (A, "1t0p", "a", "a|a|b|c|d|e", 1),
+    (A, "2t", "?", A, 5),
+    (A, "2ka|2m$|'a", "b", "a|c|d|e|b", 5),
+    (A, "2ka|2d|'a", "?", "a|c|d|e", 2),
+    (A, "2ka|2t$|'a=", "2", "a|b|c|d|e|b", 6),
+    (A, "2ka|2s/b/x/|'a=", "2", "a|x|c|d|e", 2),
+    (A, "4ka|1d|'a=", "3", "b|c|d|e", 1),
+    (A, "2ka|1,3m$|'a=", "4", "d|e|a|b|c", 5),
+    (A, "0ka", "?", A, 5),
+    (A, "k", "?", A, 5),
+    (A, "2ka|3ka|'a", "c", A, 3),
+    (A, "2ka|2c|x|.|'a", "?", "a|x|c|d|e", 2),
+    (S, "1s/a/x/", "", "xaa|bab|ccc", 1),
+    (S, "1s/a/x/p", "xaa", "xaa|bab|ccc", 1),
+    (S, "1s2/a/x/p", "axa", "axa|bab|ccc", 1),
+    (S, "1s/a/x/gp", "xxx", "xxx|bab|ccc", 1),
+    (S, "1s2/a/x/gp", "axx", "axx|bab|ccc", 1),
+    (S, "1s/a/x", "xaa", "xaa|bab|ccc", 1),
+    (S, ",s/a/x/", "", "xaa|bxb|ccc", 2),
+    (S, "3s/a/x/", "?", S, 3),
+    (S, "1|3s/a/x/", "aaa|?", S, 1),
+    (S, ",s/z/x/", "?", S, 3),
+    (S, "1s/a/[&]/gp", "[a][a][a]", "[a][a][a]|bab|ccc", 1),
+    (S, "1s/a/\\&/p", "&aa", "&aa|bab|ccc", 1),
+    (S, "2s/(b)(a)/\\2\\1/p", "abb", "aaa|abb|ccc", 2),
+    (S, "1s/a/\\//p", "/aa", "/aa|bab|ccc", 1),
+    (S, "1s,a,\\,,p", ",aa", ",aa|bab|ccc", 1),
+    ("a/b", "s/\\//x/p", "axb", "axb", 1),
+    (S, "1s/a/\\\\/p", "\\aa", "\\aa|bab|ccc", 1),
+    (S, "2s/a/x\\|y/", "", "aaa|bx|yb|ccc", 3),
+    (S, "2s/a/\\|\\|/", "", "aaa|b||b|ccc", 4),
+    (S, "2s/a/x\\|y/p", "yb", "aaa|bx|yb|ccc", 3),
+    (S, "1s/a/\\|/g", "", "||||bab|ccc", 4),
+    (S, ",s/a/x\\|y/", "", "x|yaa|bx|yb|ccc", 4),
+    (S, "1s/a/x/|2s//y/p", "byb", "xaa|byb|ccc", 2),
+    (S, "//p", "?", S, 3),
+    (S, "s//x/", "?", S, 3),
+    (S, "/c/|s//x/gp", "ccc|xxx", "aaa|bab|xxx", 3),
+    (S, ",s/a/x/g|=", "3", "xxx|bxb|ccc", 2),
+    (S, "1s/a//g", "", "|bab|ccc", 1),
+    (S, "1s/a//gp", "~", "|bab|ccc", 1),
+    (S, "3s/z*/-/gp", "-c-c-c-", "aaa|bab|-c-c-c-", 3),
+    (S, "3s4/c/x/", "?", S, 3),
+    (S, "1s/a/x/n", "1\txaa", "xaa|bab|ccc", 1),
+    (S, "1sxaxbx", "", "baa|bab|ccc", 1),
+    (S, "1s/^/>/p", ">aaa", ">aaa|bab|ccc", 1),
+    (S, "1s/$/</p", "aaa<", "aaa<|bab|ccc", 1),
+    (S, "1s/^a/x/gp", "xaa", "xaa|bab|ccc", 1),
+    (S, "0s/a/x/", "?", S, 3),
+    (S, "1s/(a/x/", "?", S, 3),
+    (S, "1s/a/x/z", "?", S, 3),
+    (S, "2s/b(a)b/<\\1&>/p", "<abab>", "aaa|<abab>|ccc", 2),
+    (S, "1s/a/x/|u", "", S, 1),
+    (S, ",s/a/x/|u", "", "xaa|bab|ccc", 2),
+    (S, ",s/a/x/|1u", "?", "xaa|bxb|ccc", 2),
+    (S, "u", "?", S, 3),
+    (S, "1s/a/x/|2d|1u", "", "aaa|ccc", 1),
+    (S, "1s/a/x/|1d|u", "?", "bab|ccc", 1),
+    (S, "1s/a/x/|1m$|3u", "", "bab|ccc|aaa", 3),
+    (S, "1s/a/x/|up", "aaa", S, 1),
+    (S, "1s/a/x/g|1s/x/y/|1up", "xxx", "xxx|bab|ccc", 1),
+    (A, "g/[bd]/p", "b|d", A, 4),
+    (A, "g/[bd]/", "b|d", A, 4),
+    (A, "g/[bd]", "b|d", A, 4),
+    (A, "v/[bd]/p", "a|c|e", A, 5),
+    (A, "v/[bd]/", "a|c|e", A, 5),
+    (A, "g/[bd]/d", "", "a|c|e", 3),
+    (A, "g/[ab]/.,+1d", "", "c|d|e", 1),
+    (A, "g/./m0", "", "e|d|c|b|a", 1),
+    (A, "g/./t.", "", "a|a|b|b|c|c|d|d|e|e", 10),
+    (A, "g/b/a\\|x\\|y", "", "a|b|x|y|c|d|e", 4),
+    (A, "g/b/a\\|x\\|.", "", "a|b|x|c|d|e", 3),
+    (A, "g/[bd]/a\\|x\\|.\\|.=", "3|6", "a|b|x|c|d|x|e", 6),
+    (A, "g/[bd]/s/$/!/\\|p", "b!|d!", "a|b!|c|d!|e", 4),
+    (A, "g/b/g/c/p", "?", A, 2),
+    (A, "g/b/v/c/p", "?", A, 2),
+    (A, "2,3g/./p", "b|c", A, 3),
+    (A, "g/z/p", "", A, 5),
+    (A, "g/[ae]/s/e/x/p", "x", "a|b|c|d|x", 5),
+    (A, "g/[bd]/9p", "?", A, 2),
+    (A, "g/[ac]/1d", "", "c|d|e", 1),
+    (A, "g/b/c\\|X\\|Y", "", "a|X|Y|c|d|e", 3),
+    (A, "g/[abc]/j", "", "ab|cd|e", 2),
+    (A, "g/c/i\\|x", "", "a|b|x|c|d|e", 3),
+    (A, "g/[bd]/=", "5|5", A, 4),
+    (A, "g/[bd]/.=", "2|4", A, 4),
+    (A, "g/b/kx|'x", "b", A, 2),
+    (A, "g/[bd]/-p", "a|c", A, 3),
+    (A, "g/b/+", "c", A, 3),
+    (A, "g/a/s//x/p", "x", "x|b|c|d|e", 1),
+    (A, "g/c/1,.d", "", "d|e", 1),
+    (A, "g/./.,$d", "", "", 0),
+    (A, "v/a/d", "", "a", 1),
+    (A, "g/[ac]/m$", "", "b|d|e|a|c", 5),
+    (A, "g/./s/./&\\\\\\|x/|1", "a", "a|x|b|x|c|x|d|x|e|x", 1),
+    (A, "g/[ab]/+m0", "", A, 1),
+    (A, "g/a/$d", "", "a|b|c|d", 4),
+    ("", "g/a/p", "", "", 0),
+    (A, "g/(/p", "?", A, 5),
+    (A, "g", "?", A, 5),
+    (A, "2n", "2\tb", A, 2),
+    (A, "2,3n", "2\tb|3\tc", A, 3),
+    (A, "2ln", "2\tb", A, 2),
+    (A, "3P", "c", A, 3),
+    ("a\tb", "l", "a\\tb", "a\tb", 1),
+    ("a\x08b", "l", "a\\bb", "a\x08b", 1),
+    ("a\\b", "l", "a\\\\b", "a\\b", 1),
+    ("a\x01b", "l", "a\\x0001b", "a\x01b", 1),
+    ("a ", "l", "a \\n", "a ", 1),
+    (A, "=", "5", A, 5),
+    (A, "2=", "2", A, 5),
+    (A, ".=", "5", A, 5),
+    (A, "2,3=", "3", A, 5),
+    (A, "/c/=", "3", A, 5),
+    (A, "2pn", "2\tb", A, 2),
+    (A, "2dn", "2\tc", "a|c|d|e", 2),
+    (A, "1,2pp", "a|b", A, 2),
+    (A, "z", "?", A, 5),
+    (A, "2px", "?", A, 5),
+    (A, "qx", "?", A, 5),
+    (A, "1|9p", "a|?", A, 1),
+    (A, "2p\\|3p", "?|c", A, 3),
+    (A, "2a\\|3p", "?|c", A, 3),
+    (A, "f x\\y|f", "x\\y|x\\y", A, 5),
+    (A, "f x\\|3p", "x\\|c", A, 3),
+    (A, "2ka\\|3p", "?|c", A, 3),
+    (A, "2d\\|3p", "?|c", A, 3),
+    (A, "\\|3p", "?|c", A, 3),
+    (S, "1s/a\\|1p", "?|aaa", S, 1),
+    (S, "1s/a/x/\\|1p", "?|aaa", S, 1),
+    (S, "/a\\|1p", "?|aaa", S, 1),
+    (S, "1s/a/x\\|y/\\|1p", "?|aaa", S, 1),
+    (S, "s\\|1p", "?|aaa", S, 1),
+    (S, "1s/a/x\\\\|1p", "x\\aa|x\\aa", "x\\aa|bab|ccc", 1),
+    (S, "/b/s,b,\\|,p", "ab", "aaa||ab|ccc", 3),
+    (S, "/s/|1s2/a/g\\|/p", "?|a", "ag|a|bab|ccc", 2),
+    (A, "'as/a/x\\|3p/|3p", "?|c", A, 3),
+    (A, "2kg|'gs/b/x\\|y/", "", "a|x|y|c|d|e", 3),
+    (A, "g/b/p\\\\\\|p", "?", A, 2),
+    (A, "g/b/s/b/x\\\\\\|y/\\|p", "y", "a|x|y|c|d|e", 3),
+    (A, "2b", "b|c|d|e", A, 5),
+    (A, "2b2", "b|c", A, 3),
+    (A, "4b-2", "c|d", A, 4),
+    (A, "2b+2n", "2\tb|3\tc", A, 3),
+    (A, "1b2|3b", "a|b|c|d", A, 4),
+    (A, "1b2n|3b", "1\ta|2\tb|3\tc|4\td", A, 4),
+];
+type Files = &'static [(&'static str, &'static str)];
+const F0: Files = &[("f", "a|b|c|d|e")];
+/// The files before, what is typed, the output, the files after, and whether the editor
+/// goes on.
+const FILES: &[(Files, &str, &str, Files, bool)] = &[
+    (F0, "e f", "10", F0, true),
+    (F0, "e f|w g", "10|10", &[("f", A), ("g", A)], true),
+    (F0, "e f|2,3w g", "10|4", &[("f", A), ("g", "b|c")], true),
+    (F0, "r f|,p", "10|a|b|c|d|e", F0, true),
+    (
+        &[("f", A), ("g", "x")],
+        "e f|0r g|.=|w",
+        "10|2|1|12",
+        &[("f", "x|a|b|c|d|e"), ("g", "x")],
+        true,
+    ),
+    (&[("f", A), ("g", "x")], "e f|2r g|.=", "10|2|3", &[("f", A), ("g", "x")], true),
+    (
+        &[("f", A), ("g", "x")],
+        "e f|1|r g|.=|w",
+        "10|a|2|6|12",
+        &[("f", "a|b|c|d|e|x"), ("g", "x")],
+        true,
+    ),
+    (F0, "w", "?", F0, true),
+    (F0, "e", "?", F0, true),
+    (F0, "r", "?", F0, true),
+    (F0, "f", "~", F0, true),
+    (F0, "e no", "?no", F0, true),
+    (F0, "r no", "?no", F0, true),
+    (F0, "f x|f", "x|x", F0, true),
+    (F0, "e f|f", "10|f", F0, true),
+    (&[("f", A), ("g", "x")], "e f|r g|f", "10|2|f", &[("f", A), ("g", "x")], true),
+    (F0, "r f|f", "10|f", F0, true),
+    (F0, "a|x|.|w h|f", "2|h", &[("f", A), ("h", "x")], true),
+    (F0, "e f|w g|f", "10|10|f", &[("f", A), ("g", A)], true),
+    (F0, "e f|w g|1d|w", "10|10|8", &[("f", "b|c|d|e"), ("g", A)], true),
+    (F0, "e f|1d|e f", "10|?", F0, true),
+    (F0, "e f|1d|e f|e f", "10|?|10", F0, true),
+    (F0, "e f|1d|e f|p|e f", "10|?|b|?", F0, true),
+    (F0, "e f|1d|E f", "10|10", F0, true),
+    (F0, "e f|1d|w|q", "10|8", &[("f", "b|c|d|e")], false),
+    (F0, "e f|q", "10", F0, false),
+    (F0, "e f|1d|q", "10|?", F0, true),
+    (F0, "e f|1d|q|q", "10|?", F0, false),
+    (F0, "e f|1d|q|=|q", "10|?|4|?", F0, true),
+    (F0, "e f|1d|q|=|q|q", "10|?|4|?", F0, false),
+    (F0, "e f|1d|Q", "10", F0, false),
+    (F0, "e f|1d|q|e f", "10|?|?", F0, true),
+    (F0, "e f|1d|q|x|q", "10|?|?|?", F0, true),
+    (F0, "e f|1d|q||q", "10|?|c|?", F0, true),
+    (F0, "e f|1d|1w g|q", "10|2|?", &[("f", A), ("g", "b")], true),
+    (F0, "e f|W g", "10|10", &[("f", A), ("g", A)], true),
+    (&[("f", A), ("g", "x")], "e f|1,2W g", "10|4", &[("f", A), ("g", "x|a|b")], true),
+    (&[("z", "a\0b")], "e z|w|p", "3|3|ab", &[("z", "ab")], true),
+    (F0, "e f|!x", "10|?", F0, true),
+    (F0, "e f|r nofile|f", "10|?nofile|f", F0, true),
+    (F0, "e f|g/b/.w g", "10|2", &[("f", A), ("g", "b")], true),
+    (F0, "e f|w bad|1", "10|?bad|a", F0, true),
+    (F0, "e f|1d|w bad|q", "10|?bad|?", F0, true),
+    (F0, "r f|q", "10|?", F0, true),
+    (F0, "e f|e no|1", "10|?no|a", F0, true),
+    (&[("z", "")], "e z|=|a|x|.|w", "0|0|2", &[("z", "x")], true),
+    (F0, "e f|1s/a/z/|u|q", "10|?", F0, true),
+    (F0, "e f|2ka|q", "10", F0, false),
+    (F0, "e f|g/b/d|q", "10|?", F0, true),
+    (F0, "e f|0w g", "10|?", F0, true),
+    (F0, "e f|E no|1d|w", "10|?no|8", &[("f", A), ("no", "b|c|d|e")], true),
+    (F0, "e f|1d|q|2p\\|q", "10|?|?|?", F0, true),
+    (F0, "e f|1d|q|s\\|q", "10|?|?|?", F0, true),
+];
+
+/// The lines that `text` stands for: none when it is empty, one empty one when it is `~`.
+fn with_newlines(text: &str) -> String {
+    match text {
+        "" => String::new(),
+        "~" => "\n".into(),
+        _ => text.replace('|', "\n") + "\n",
+    }
+}
+
+/// Sessions written from the manual by another hand than the tables above.
+#[test]
+fn sessions_on_lines() {
+    let mut wrong = String::new();
+    for &(before, typed, output, after, dot) in LINES {
+        let (mut editor, mut memory) = (Editor::new(true), Memory::new());
+        memory.set("start", with_newlines(before).as_bytes());
+        editor.edit("start", &mut memory);
+        type_lines(&mut editor, typed.replace('|', "\n").as_bytes(), &mut memory);
+        editor.check();
+        let printed = core::mem::take(&mut memory.output);
+        editor.line(b"w end", &mut memory);
+        let left = String::from_utf8_lossy(memory.get("end").unwrap()).into_owned();
+        let got = (printed, left, editor.dot);
+        let expected = (with_newlines(output), with_newlines(after), dot);
+        if got != expected {
+            wrong += &format!("{typed:?} on {before:?}: {got:?}, not {expected:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// As [`sessions_on_lines`], in a new editor that prints counts.
+#[test]
+fn sessions_on_files() {
+    let mut wrong = String::new();
+    for &(before, typed, output, after, goes_on) in FILES {
+        let (mut editor, mut memory) = (Editor::new(false), Memory::new());
+        let contents = |files: Files| -> Vec<(String, Vec<u8>)> {
+            files.iter().map(|file| (file.0.into(), with_newlines(file.1).into_bytes())).collect()
+        };
+        memory.files = contents(before);
+        let is_on = type_lines(&mut editor, typed.replace('|', "\n").as_bytes(), &mut memory);
+        editor.check();
+        memory.files.sort();
+        let got = (memory.output, memory.files, is_on);
+        let expected = (with_newlines(output), contents(after), goes_on);
+        if got != expected {
+            wrong += &format!("{typed:?}: {got:?}, not {expected:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
 }
 
 /// The time a test of [`scale`] may take, far more than it does unless that grows as
@@ -789,6 +1198,8 @@ impl Random {
     }
 }
 
+/// Random sessions never panic and keep what [`Editor::check`] expects.  A list with a `t`
+/// is interrupted after a few lines, as `g/./,t.` doubles the buffer at each.
 #[test]
 fn fuzz() {
     const LIKELY: &[u8] = b"abcdefgijklmnpqrstuvwPWEQ=!,;.$+-^/?'\\ &()[]*123\x00\xff\xc3\xa9";
@@ -806,7 +1217,10 @@ fn fuzz() {
                 _ => random.command().into_bytes(),
             };
             memory.output.clear();
+            let may_double = line.contains(&b't') && line.iter().any(|byte| b"gv".contains(byte));
+            memory.interrupt_after = may_double.then_some(4);
             type_lines(&mut editor, &line, &mut memory);
+            memory.interrupt_after = None;
             refused += usize::from(memory.output.ends_with("?\n"));
             editor.check();
             if random.below(50) == 0 {

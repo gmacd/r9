@@ -9,6 +9,9 @@
 //! `!` has `/bin/rc` do its command, and is `?` when that is not there.  An interrupt
 //! prints `?` and goes back to taking commands.
 //!
+//! `w` empties the file and then writes it: when that fails halfway, `?name`, the file has
+//! only a part of the text, which is still in the buffer to be written elsewhere.
+//!
 //! The end of standard input is `q`, but there is nobody to ask again: when the buffer
 //! has changes that are not written they are lost, and the program says so and ends with
 //! the status `buffer not written`.
@@ -137,9 +140,9 @@ impl World for Terminal {
         pieces: &mut dyn Iterator<Item = &[u8]>,
     ) -> Result<(), Failed> {
         let write = || -> Result<(), Error> {
-            let file = if is_appended { open_end(name)? } else { create(name)? };
             let mut block = Vec::new();
             block.try_reserve_exact(BLOCK_LEN).map_err(|_| "out of memory")?;
+            let file = if is_appended { open_end(name)? } else { create(name)? };
             for piece in pieces {
                 if block.len() + piece.len() > BLOCK_LEN {
                     file.write(&block)?;

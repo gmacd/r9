@@ -110,6 +110,30 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Whether the command, of which a line ended in a `\`, goes on with the next: it does
+    /// in the list of a `g` or `v`, and in the new text of an `s`.
+    pub fn goes_on(mut self) -> Result<bool, Error> {
+        loop {
+            match self.next() {
+                Some(delimiter @ (b'/' | b'?')) => {
+                    self.field(&[delimiter])?;
+                }
+                Some(b'\'') => {
+                    self.next();
+                }
+                Some(b'0'..=b'9' | b'.' | b'$' | b'+' | b'-' | b'^' | b',' | b';') => {}
+                Some(byte) if byte.is_ascii_whitespace() => {}
+                Some(b'g' | b'v') => return Ok(true),
+                Some(b's') => break,
+                _ => return Ok(false),
+            }
+        }
+        self.skip_blanks();
+        self.number();
+        let Ok(delimiter) = self.delimiter() else { return Ok(false) };
+        Ok(self.field(delimiter)?.is_closed && !self.field(delimiter)?.is_closed)
+    }
+
     /// The bytes of the next character, or none at the end.
     fn character(&mut self) -> &'a [u8] {
         let (character, rest) = self.rest.split_at(character_len(self.rest));

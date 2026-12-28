@@ -730,7 +730,7 @@ fn check_ed() {
         (&["none"], "f\na\nx\n.\nw\n", "?none\nnone\n2\n"),
         (&["/tmp"], "=\n", "?/tmp\n0\n"),
         (&["none/x"], "w\nW\n", "?none/x\n?none/x\n?none/x\n"),
-        (&["part"], ",p\n", "8\none\ntwo\n"),
+        (&["part"], ",p\nw\n", "12\none\ntwo\nlost\n13\n"),
         (&["long"], "s/x/z/g\nw new\n", "20001\n20001\n"),
         (&["b"], "!echo x\n$p\n", "10\n?\nthrEe\n"),
         (&["b"], "d\nq\nz\nq\nq\np\n", "10\n?\n?\n?\n"),
@@ -742,6 +742,7 @@ fn check_ed() {
     expect_file("a", b"onE\ntw0\nthrEe\nonE\nthrEe\n", 0o666);
     expect(read_file("b") == b"onE\nthrEe\n", "ed wrote a file wrong");
     expect(read_file("none") == b"x\n", "ed wrote a file wrong");
+    expect(read_file("part") == b"one\ntwo\nlost\n", "ed wrote a file wrong");
     let new = format!("{}\n", long.replace('x', "z"));
     expect(read_file("new") == new.as_bytes(), "ed wrote a file wrong");
 

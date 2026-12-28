@@ -10,8 +10,10 @@
 //! # Commands
 //!
 //! A command is `[address [, address]] letter [argument]`, with blanks anywhere between
-//! those.  When a line ends in a `\` that has none before it to escape it, the command
-//! goes on with the next line.  What the lines are by default is in parentheses.
+//! those.  The list of a `g` or `v`, and the new text of an `s`, go on with the next line
+//! when a line of them ends in a `\` that has none before it to escape it.  Such a `\` at
+//! the end of another command is an error, but a part of the name of a file, of a shell
+//! command, and of a line in input mode.  What the lines are by default is in parentheses.
 //!
 //! | command | what it does | dot after it |
 //! |---|---|---|
@@ -68,9 +70,10 @@
 //!
 //! `e`, `E` and `f` have the name of their file remembered, and so do `r`, `w` and `W`
 //! when there is none yet.  A command without a name takes that one.  A name is all that
-//! is left of the line after the blanks.  What is read loses its NULs, and what follows
-//! its last newline.  A file that cannot be read leaves the buffer as it is.  The number
-//! printed is that of the bytes put in the buffer, or written.
+//! is left of the line after the blanks.  What is read loses its NULs.  What follows its
+//! last newline is a line too, unlike in Plan 9, and is written with a newline.  A file that
+//! cannot be read leaves the buffer as it is.  The number printed is that of the bytes read,
+//! without the NULs, or written.
 //!
 //! `q` and `e` fail when the buffer has changed since the last `w` of all of it, `e` or
 //! `E`, but not when the same command comes again as the next one.
@@ -266,7 +269,7 @@ impl Editor {
         }
         self.partial.try_reserve(line.len() + 1)?;
         self.partial.extend_from_slice(line);
-        if trailing_backslashes(line) % 2 == 1 {
+        if trailing_backslashes(line) % 2 == 1 && Cursor::new(&self.partial).goes_on()? {
             self.partial.push(b'\n');
             return Ok(());
         }
@@ -915,7 +918,7 @@ fn read_list(text: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(list)
 }
 
-/// The lines of the file `name`, and how many bytes they are.
+/// The lines of the file `name`, and how many bytes of it they are.
 fn read_lines(name: &str, world: &mut dyn World) -> Result<(Buffer, usize), Error> {
     let mut lines = Buffer::default();
     let mut line = Vec::new();
@@ -943,6 +946,10 @@ fn read_lines(name: &str, world: &mut dyn World) -> Result<(Buffer, usize), Erro
     });
     kept?;
     read.map_err(|_| Error::File(name.into()))?;
+    if !line.is_empty() {
+        count += line.len();
+        lines.insert(lines.len(), line)?;
+    }
     Ok((lines, count))
 }
 
