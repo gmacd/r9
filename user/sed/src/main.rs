@@ -13,6 +13,10 @@
 //! the exit status is the error.  A wrong script ends the program with what is wrong as
 //! its status, printed as `sed: line 2: unmatched {`, or without the line when the
 //! script has only one.
+//!
+//! The files that the script writes are emptied before the first line is read, so one
+//! that is also read has nothing in it.  One that cannot be created, or a write that
+//! fails, ends the program with the error.
 
 #![no_std]
 #![no_main]
@@ -22,8 +26,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use libr9::{Error, Input, Output};
-use sed::{Lines, Options, Script, Sink};
+use libr9::{Error, File, Input, Output};
+use sed::{Files, Lines, Options, Script, Sink};
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -56,7 +60,7 @@ extern "C" fn main() {
     let is_one_line = !text.contains(&b'\n');
     let script = Script::parse(&text, options).unwrap_or_else(|err| end(&err, is_one_line));
     script
-        .run(&mut Files::new(operands), &mut Stdout(Output::stdout()))
+        .run(&mut Operands::new(operands), &mut Stdout(Output::stdout()), &mut Named(Vec::new()))
         .unwrap_or_else(|err| end(&err, is_one_line));
 }
 
@@ -89,7 +93,7 @@ fn add_file(text: &mut Vec<u8>, path: &str) -> Result<(), Error> {
 }
 
 /// The lines of the files that `paths` names, each opened when it is come to.
-struct Files<P> {
+struct Operands<P> {
     paths: P,
     /// The file being read and its name.
     file: Option<(&'static str, Input)>,
@@ -99,14 +103,14 @@ struct Files<P> {
     is_ahead: bool,
 }
 
-impl<P: Iterator<Item = &'static str>> Files<P> {
+impl<P: Iterator<Item = &'static str>> Operands<P> {
     /// The files of `paths`, or standard input when there are none.
-    fn new(mut paths: P) -> Files<P> {
+    fn new(mut paths: P) -> Operands<P> {
         let file = match paths.next() {
             Some(path) => open(path),
             None => Some(("stdin", Input::stdin())),
         };
-        Files { paths, file, line: Vec::new(), is_ahead: false }
+        Operands { paths, file, line: Vec::new(), is_ahead: false }
     }
 
     /// Have the next line in `line`, or say that there is none.
@@ -143,7 +147,7 @@ fn open(path: &'static str) -> Option<(&'static str, Input)> {
     }
 }
 
-impl<P: Iterator<Item = &'static str>> Lines for Files<P> {
+impl<P: Iterator<Item = &'static str>> Lines for Operands<P> {
     fn next_line(&mut self) -> Result<Option<&[u8]>, sed::Error> {
         let has_line = self.is_ahead || self.read()?;
         self.is_ahead = false;
@@ -155,6 +159,29 @@ impl<P: Iterator<Item = &'static str>> Lines for Files<P> {
             self.is_ahead = self.read()?;
         }
         Ok(!self.is_ahead)
+    }
+}
+
+/// The files that the script names: those it writes are kept open, in order.
+struct Named(Vec<Output>);
+
+impl Files for Named {
+    fn create(&mut self, name: &str) -> Result<(), sed::Error> {
+        let file = File::create(name, libr9::OWRITE, 0o666);
+        self.0.push(Output::new(file.unwrap_or_else(|err| libr9::fail(name, err))));
+        Ok(())
+    }
+
+    fn append(&mut self, file: usize, bytes: &[u8]) -> Result<(), sed::Error> {
+        self.0[file].write(bytes);
+        Ok(())
+    }
+
+    fn read(&mut self, name: &str, output: &mut dyn Sink) {
+        let Ok(mut input) = Input::open(name) else { return };
+        while let Ok(Some(block)) = input.block() {
+            output.write(block);
+        }
     }
 }
 

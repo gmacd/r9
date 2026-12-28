@@ -22,17 +22,30 @@
 //!
 //! | function | what it does |
 //! |---|---|
-//! | `a\` text | writes the text at the end of the cycle, or before `n` reads a line |
+//! | `a\` text | writes the text at the end of the cycle, or before `n` or `N` reads a line |
 //! | `c\` text | deletes the pattern space, writes the text, at the end of the range when there are two addresses, and starts the next cycle |
 //! | `d` | deletes the pattern space and starts the next cycle |
+//! | `D` | deletes the pattern space through its first newline and starts the next cycle on what is left, without reading a line; when there is no newline it is `d` |
+//! | `g`, `G` | replaces the pattern space with the hold space, or adds a newline and the hold space to it |
+//! | `h`, `H` | replaces the hold space with the pattern space, or adds a newline and the pattern space to it |
 //! | `i\` text | writes the text |
 //! | `n` | writes the pattern space, unless quiet, and replaces it with the next line; when there is none it is `q` |
+//! | `N` | adds a newline and the next line to the pattern space; when there is none it is `q` |
 //! | `p` | writes the pattern space |
+//! | `P` | writes the pattern space through its first newline, or all of it and a newline when there is none |
 //! | `q` | goes to the end of the cycle, and there is no other |
-//! | `s/re/replacement/` | replaces the first match as [`regexp::substitute`] does; then `g` replaces all, and `p` writes the pattern space if there was one |
+//! | `r` file | writes what is in the file when an `a` text would be written, in order with those; one that cannot be read is passed over |
+//! | `s/re/replacement/` | replaces the first match as [`regexp::substitute`] does; then `g` replaces all, `p` writes the pattern space if there was one, and `w` file, which is the last, adds it to the file |
+//! | `w` file | adds the pattern space and a newline to the file |
+//! | `x` | exchanges the pattern space and the hold space |
 //! | `y/abc/xyz/` | replaces each character of the first list with the one at its place in the second |
 //! | `=` | writes the line's number |
 //! | `{` commands `}` | does the commands |
+//! | `:` label | marks a place, and takes no address |
+//! | `b` label | goes on from the label, or from the end of the script when it is empty |
+//! | `t` label | is `b` if an `s` has replaced anything since a cycle last read its line or a `t` went to its label |
+//!
+//! The hold space starts empty and is kept from cycle to cycle.
 //!
 //! A text is the lines after the function's, each but the last ending in `\`.  Blanks
 //! that start a line are dropped, and a `\` keeps the character after it as it is, a
@@ -44,7 +57,13 @@
 //! before it.  In the lists of `y`, `\n` is a newline, and `\` before any other
 //! character is that character.
 //!
-//! The functions `b D g G h H N P r t w x :` and the flag `w` of `s` are refused.
+//! A label is the rest of the line after `:`, a `;` too, so the next command is on the
+//! next line; after `b` and `t` it ends before a `;` or a `}`.  Blanks around it do not
+//! count.  It has at most 64 bytes.
+//!
+//! The name of a file is the rest of the line after exactly one blank.  The files that
+//! a script writes, at most 120, are all emptied, or created, before a line is read.
+//! What `r` reads is written as it is, without a newline when the file ends in none.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -76,6 +95,19 @@ pub trait Lines {
 pub trait Sink {
     /// Add `bytes` to the output.
     fn write(&mut self, bytes: &[u8]);
+}
+
+/// The files that a script names.
+pub trait Files {
+    /// Create the file `name`, or empty it.  This is asked once for each file that the
+    /// script writes, before the first line is read.
+    fn create(&mut self, name: &str) -> Result<(), Error>;
+
+    /// Add `bytes` to the file that was the `file`th created, counted from 0.
+    fn append(&mut self, file: usize, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Write what is in the file `name` to `output`, or nothing if it cannot be read.
+    fn read(&mut self, name: &str, output: &mut dyn Sink);
 }
 
 /// What is wrong with a script, or what ended a run.
@@ -129,6 +161,8 @@ pub struct Options {
 /// A script, ready to run.
 pub struct Script {
     commands: Vec<Command>,
+    /// The names of the files to write.
+    files: Vec<String>,
     is_quiet: bool,
 }
 
@@ -150,20 +184,33 @@ enum Address {
     Match(Rc<Regexp>),
 }
 
-/// Texts have the newline of their last line.
+/// Texts have the newline of their last line.  Files to write are indices of
+/// [`Script::files`], and places to go to are indices of [`Script::commands`].
 enum Function {
     Append(Vec<u8>),
+    Branch(usize),
+    BranchIfSubstituted(usize),
     Change(Vec<u8>),
     Delete,
+    DeleteLine,
+    Exchange,
+    GetHold,
+    GetHoldAfter,
+    Hold,
+    HoldAfter,
     Insert(Vec<u8>),
     Next,
+    NextAfter,
     Number,
     Print,
+    PrintLine,
     Quit,
+    ReadFile(String),
     Substitute(Substitution),
     /// Characters, as [`rune::decode`] numbers them, and what replaces each.
     Transliterate(Vec<(u32, u32)>),
-    /// The commands after this one, up to the index it holds.
+    WriteFile(usize),
+    /// The commands after this one, up to the place it holds.
     Block(usize),
 }
 
@@ -172,24 +219,45 @@ struct Substitution {
     replacement: Vec<u8>,
     is_global: bool,
     is_printed: bool,
+    file: Option<usize>,
 }
 
 impl Script {
     /// Read a whole script.
     pub fn parse(text: &[u8], options: Options) -> Result<Script, Error> {
-        let commands = parse::commands(text, options.global)?;
-        Ok(Script { commands, is_quiet: options.quiet })
+        parse::script(text, options)
     }
 
-    /// Run the script over the lines of `input`.
-    pub fn run(&self, input: &mut dyn Lines, output: &mut dyn Sink) -> Result<(), Error> {
+    /// Run the script over the lines of `input`.  A script can loop for ever.
+    pub fn run(
+        &self,
+        input: &mut dyn Lines,
+        output: &mut dyn Sink,
+        files: &mut dyn Files,
+    ) -> Result<(), Error> {
+        self.run_within(usize::MAX, input, output, files)
+    }
+
+    /// Run the script, or give up once its commands have gone over `work` bytes, where
+    /// each command counts as one more.
+    fn run_within(
+        &self,
+        work: usize,
+        input: &mut dyn Lines,
+        output: &mut dyn Sink,
+        files: &mut dyn Files,
+    ) -> Result<(), Error> {
         let runner = Runner {
             script: self,
             input,
             output,
+            files,
+            work,
             in_range: vec![false; self.commands.len()],
             number: 0,
+            is_substituted: false,
             pattern: Vec::new(),
+            hold: Vec::new(),
             spare: Vec::new(),
             appended: Vec::new(),
         };
@@ -197,21 +265,37 @@ impl Script {
     }
 }
 
+const TOO_MUCH_WORK: &str = "too much work";
+
 /// The state of a run.
 struct Runner<'a> {
     script: &'a Script,
     input: &'a mut dyn Lines,
     output: &'a mut dyn Sink,
+    files: &'a mut dyn Files,
+    /// What is left of the work the run may do.
+    work: usize,
     /// For each command, whether the next line is in the range its addresses began.
     in_range: Vec<bool>,
     /// The number of the last line read.
     number: usize,
+    /// The flag of `t`.
+    is_substituted: bool,
     /// The pattern space.
     pattern: Vec<u8>,
+    /// The hold space.
+    hold: Vec<u8>,
     /// Where the next pattern space is made.
     spare: Vec<u8>,
-    /// The texts to write before the next line is read.
-    appended: Vec<&'a [u8]>,
+    /// What to write before the next line is read.
+    appended: Vec<Appended<'a>>,
+}
+
+/// What `a` or `r` adds to the output.
+enum Appended<'a> {
+    Text(&'a [u8]),
+    /// What is in the file of this name.
+    File(&'a str),
 }
 
 /// How the commands of a cycle ended.
@@ -220,29 +304,45 @@ enum End {
     Reached,
     /// The pattern space is deleted.
     Deleted,
+    /// The next cycle is to start on the pattern space as it is.
+    Restarted,
     /// The pattern space is to be written, and this is the last cycle.
     Quit,
 }
 
 impl Runner<'_> {
     fn run(mut self) -> Result<(), Error> {
-        while self.read_line()? {
+        for name in &self.script.files {
+            self.files.create(name)?;
+        }
+        let mut has_line = self.start_cycle()?;
+        while has_line {
             let end = self.run_commands()?;
-            if !matches!(end, End::Deleted) {
+            if let End::Reached | End::Quit = end {
                 self.write_unless_quiet();
             }
             self.write_appended();
-            if matches!(end, End::Quit) {
-                break;
-            }
+            has_line = match end {
+                End::Reached | End::Deleted => self.start_cycle()?,
+                End::Restarted => true,
+                End::Quit => false,
+            };
         }
         Ok(())
+    }
+
+    /// Read a line to start a cycle on, or say that there is none.
+    fn start_cycle(&mut self) -> Result<bool, Error> {
+        self.is_substituted = false;
+        self.pattern.clear();
+        self.read_line()
     }
 
     fn run_commands(&mut self) -> Result<End, Error> {
         let script = self.script;
         let mut at = 0;
         while let Some(command) = script.commands.get(at) {
+            self.count_work()?;
             let is_selected = self.selects(at, command)?;
             let is_in_range = self.in_range[at];
             at += 1;
@@ -254,7 +354,13 @@ impl Runner<'_> {
             }
             match &command.function {
                 Function::Block(_) => {}
-                Function::Append(text) => self.appended.push(text),
+                Function::Append(text) => self.appended.push(Appended::Text(text)),
+                Function::Branch(to) => at = *to,
+                Function::BranchIfSubstituted(to) => {
+                    if core::mem::take(&mut self.is_substituted) {
+                        at = *to;
+                    }
+                }
                 Function::Change(text) => {
                     if !is_in_range || self.input.is_last()? {
                         self.output.write(text);
@@ -262,23 +368,57 @@ impl Runner<'_> {
                     return Ok(End::Deleted);
                 }
                 Function::Delete => return Ok(End::Deleted),
+                Function::DeleteLine => {
+                    let Some(end) = self.first_line_end() else { return Ok(End::Deleted) };
+                    self.pattern.drain(..=end);
+                    return Ok(End::Restarted);
+                }
+                Function::Exchange => core::mem::swap(&mut self.pattern, &mut self.hold),
+                Function::GetHold => {
+                    self.pattern.clear();
+                    extend(&mut self.pattern, &self.hold)?;
+                }
+                Function::GetHoldAfter => add_line(&mut self.pattern, &self.hold)?,
+                Function::Hold => {
+                    self.hold.clear();
+                    extend(&mut self.hold, &self.pattern)?;
+                }
+                Function::HoldAfter => add_line(&mut self.hold, &self.pattern)?,
                 Function::Insert(text) => self.output.write(text),
-                Function::Next => {
+                Function::Next | Function::NextAfter => {
                     if self.input.is_last()? {
                         return Ok(End::Quit);
                     }
-                    self.write_unless_quiet();
+                    if let Function::Next = command.function {
+                        self.write_unless_quiet();
+                        self.pattern.clear();
+                    } else {
+                        extend(&mut self.pattern, b"\n")?;
+                    }
                     self.write_appended();
                     self.read_line()?;
                 }
                 Function::Number => self.write_number(),
                 Function::Print => self.write_pattern(),
+                Function::PrintLine => {
+                    let end = self.first_line_end().unwrap_or(self.pattern.len());
+                    self.output.write(&self.pattern[..end]);
+                    self.output.write(b"\n");
+                }
                 Function::Quit => return Ok(End::Quit),
+                Function::ReadFile(name) => self.appended.push(Appended::File(name)),
                 Function::Substitute(substitution) => self.substitute(substitution)?,
                 Function::Transliterate(pairs) => self.transliterate(pairs)?,
+                Function::WriteFile(file) => self.write_file(*file)?,
             }
         }
         Ok(End::Reached)
+    }
+
+    fn count_work(&mut self) -> Result<(), Error> {
+        let work = 1 + self.pattern.len() + self.hold.len();
+        self.work = self.work.checked_sub(work).ok_or_else(|| Error::new(TOO_MUCH_WORK))?;
+        Ok(())
     }
 
     /// Whether the command at the index `at` is to be done.
@@ -313,17 +453,21 @@ impl Runner<'_> {
         }
     }
 
-    /// Read the next line to the pattern space, or say that there is none.
+    /// Where the first newline of the pattern space is.
+    fn first_line_end(&self) -> Option<usize> {
+        self.pattern.iter().position(|&byte| byte == b'\n')
+    }
+
+    /// Add the next line to the pattern space, or say that there is none.
     fn read_line(&mut self) -> Result<bool, Error> {
         let Some(line) = self.input.next_line()? else { return Ok(false) };
         self.number += 1;
-        self.pattern.clear();
         extend(&mut self.pattern, line)?;
         Ok(true)
     }
 
     fn substitute(&mut self, substitution: &Substitution) -> Result<(), Error> {
-        let Substitution { regexp, replacement, is_global, is_printed } = substitution;
+        let Substitution { regexp, replacement, is_global, is_printed, file } = substitution;
         let limit = if *is_global { usize::MAX } else { 1 };
         let mut copied = None;
         self.spare.clear();
@@ -335,10 +479,11 @@ impl Runner<'_> {
         let Some(copied) = copied else { return Ok(()) };
         extend(&mut self.spare, &self.pattern[copied..])?;
         core::mem::swap(&mut self.pattern, &mut self.spare);
+        self.is_substituted = true;
         if *is_printed {
             self.write_pattern();
         }
-        Ok(())
+        file.map_or(Ok(()), |file| self.write_file(file))
     }
 
     fn transliterate(&mut self, pairs: &[(u32, u32)]) -> Result<(), Error> {
@@ -365,9 +510,18 @@ impl Runner<'_> {
     }
 
     fn write_appended(&mut self) {
-        for text in self.appended.drain(..) {
-            self.output.write(text);
+        for appended in self.appended.drain(..) {
+            match appended {
+                Appended::Text(text) => self.output.write(text),
+                Appended::File(name) => self.files.read(name, self.output),
+            }
         }
+    }
+
+    /// Add the pattern space to the file of the index `file`.
+    fn write_file(&mut self, file: usize) -> Result<(), Error> {
+        self.files.append(file, &self.pattern)?;
+        self.files.append(file, b"\n")
     }
 
     fn write_number(&mut self) {
@@ -383,6 +537,12 @@ impl fmt::Write for Text<'_> {
         self.0.write(text.as_bytes());
         Ok(())
     }
+}
+
+/// Add a newline and `line` to `out`.
+fn add_line(out: &mut Vec<u8>, line: &[u8]) -> Result<(), Error> {
+    extend(out, b"\n")?;
+    extend(out, line)
 }
 
 fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {

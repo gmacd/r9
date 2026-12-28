@@ -4,21 +4,30 @@ use alloc::{format, rc::Rc, string::String, vec::Vec};
 
 use regexp::Regexp;
 
-use crate::{Address, Addresses, Command, Error, Function, Substitution, rune};
+use crate::{Address, Addresses, Command, Error, Function, Options, Script, Substitution, rune};
 
-/// The commands of the script `text`.  With `is_global` every `s` has the flag `g`.
-pub fn commands(text: &[u8], is_global: bool) -> Result<Vec<Command>, Error> {
+/// The most bytes in a label.
+const MAX_LABEL: usize = 64;
+
+/// The most files a script writes.
+const MAX_FILES: usize = 120;
+
+/// Read the script `text`.
+pub fn script(text: &[u8], options: Options) -> Result<Script, Error> {
     let mut parser = Parser {
         text,
         at: 0,
         start: 0,
-        is_global,
+        is_global: options.global,
         commands: Vec::new(),
+        files: Vec::new(),
         blocks: Vec::new(),
+        labels: Vec::new(),
+        branches: Vec::new(),
         regexp: None,
     };
     parser.script()?;
-    Ok(parser.commands)
+    Ok(Script { commands: parser.commands, files: parser.files, is_quiet: options.quiet })
 }
 
 struct Parser<'a> {
@@ -28,10 +37,24 @@ struct Parser<'a> {
     start: usize,
     is_global: bool,
     commands: Vec<Command>,
+    /// The names of the files to write.
+    files: Vec<String>,
     /// The index of each open `{`, and where its command starts.
     blocks: Vec<(usize, usize)>,
+    /// Each label, and the index of the command after it.
+    labels: Vec<(&'a [u8], usize)>,
+    branches: Vec<Branch<'a>>,
     /// The last expression.
     regexp: Option<Rc<Regexp>>,
+}
+
+/// A `b` or `t` whose label is yet to be found.
+struct Branch<'a> {
+    label: &'a [u8],
+    /// The index of the command.
+    index: usize,
+    /// Where the command starts.
+    start: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -41,7 +64,9 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 None => break,
                 Some(b'\n' | b';') => self.at += 1,
-                Some(b'#') => self.skip_comment(),
+                Some(b'#') => {
+                    self.rest_until(b"\n");
+                }
                 Some(_) => self.command()?,
             }
         }
@@ -49,7 +74,7 @@ impl<'a> Parser<'a> {
             self.start = start;
             return Err(self.error("unmatched {"));
         }
-        Ok(())
+        self.resolve_branches()
     }
 
     fn command(&mut self) -> Result<(), Error> {
@@ -69,11 +94,14 @@ impl<'a> Parser<'a> {
         if count > max_addresses(letter) {
             return Err(self.error(format!("extra address for {}", char::from(letter))));
         }
-        if letter == b'}' {
+        if let b'}' | b':' = letter {
             if is_negated {
                 return Err(self.error("missing function"));
             }
             self.at += 1;
+            if letter == b':' {
+                return self.label();
+            }
             self.close_block()?;
             return self.end(letter);
         }
@@ -94,15 +122,25 @@ impl<'a> Parser<'a> {
             b'a' => return self.lines(letter).map(Function::Append),
             b'c' => return self.lines(letter).map(Function::Change),
             b'i' => return self.lines(letter).map(Function::Insert),
+            b'b' => return Ok(Function::Branch(self.branch())),
+            b't' => return Ok(Function::BranchIfSubstituted(self.branch())),
+            b'r' => return self.file_name(letter).map(Function::ReadFile),
+            b'w' => return self.written_file().map(Function::WriteFile),
             b'=' => Function::Number,
             b'd' => Function::Delete,
+            b'D' => Function::DeleteLine,
+            b'g' => Function::GetHold,
+            b'G' => Function::GetHoldAfter,
+            b'h' => Function::Hold,
+            b'H' => Function::HoldAfter,
+            b'x' => Function::Exchange,
+            b'N' => Function::NextAfter,
+            b'P' => Function::PrintLine,
             b'n' => Function::Next,
             b'p' => Function::Print,
             b'q' => Function::Quit,
             b's' => self.substitution()?,
             b'y' => self.transliteration()?,
-            b'b' | b'D' | b'g' | b'G' | b'h' | b'H' | b'N' | b'P' | b'r' | b't' | b'w' | b'x'
-            | b':' => return Err(self.error(format!("not yet: {}", char::from(letter)))),
             _ => return Err(self.unknown("function", start)),
         };
         self.end(letter)?;
@@ -116,6 +154,76 @@ impl<'a> Parser<'a> {
         };
         self.commands[open].function = Function::Block(self.commands.len());
         Ok(())
+    }
+
+    fn label(&mut self) -> Result<(), Error> {
+        let label = self.rest_until(b"\n").trim_ascii();
+        if label.is_empty() {
+            return Err(self.error("missing label"));
+        }
+        if label.len() > MAX_LABEL {
+            return Err(self.error("label too long"));
+        }
+        if self.labels.iter().any(|other| other.0 == label) {
+            return Err(self.wrong_label("duplicate", label));
+        }
+        self.labels.push((label, self.commands.len()));
+        Ok(())
+    }
+
+    /// Read the label of the next command, and return where that goes to until the
+    /// label is found.
+    fn branch(&mut self) -> usize {
+        let label = self.rest_until(b"\n;}").trim_ascii();
+        self.branches.push(Branch { label, index: self.commands.len(), start: self.start });
+        0
+    }
+
+    /// Have each branch go to its label, or without one to the end of the script.
+    fn resolve_branches(&mut self) -> Result<(), Error> {
+        for Branch { label, index, start } in core::mem::take(&mut self.branches) {
+            let place = self.labels.iter().find(|other| other.0 == label);
+            let end = label.is_empty().then_some(self.commands.len());
+            let Some(place) = place.map(|place| place.1).or(end) else {
+                self.start = start;
+                return Err(self.wrong_label("undefined", label));
+            };
+            if let Function::Branch(to) | Function::BranchIfSubstituted(to) =
+                &mut self.commands[index].function
+            {
+                *to = place;
+            }
+        }
+        Ok(())
+    }
+
+    fn wrong_label(&self, what: &str, label: &[u8]) -> Error {
+        self.error(format!("{what} label: {}", String::from_utf8_lossy(label)))
+    }
+
+    /// The name of a file after exactly one blank: all the rest of the line.
+    fn file_name(&mut self, letter: u8) -> Result<String, Error> {
+        let has_blank = self.skip(b' ') || self.skip(b'\t');
+        let name = self.rest_until(b"\n");
+        if !has_blank || name.is_empty() {
+            let letter = char::from(letter);
+            return Err(self.error(format!("missing blank and file name after {letter}")));
+        }
+        let name = core::str::from_utf8(name).map_err(|_| self.error("file name is not UTF-8"))?;
+        Ok(name.into())
+    }
+
+    /// The index of the file whose name comes after a `w`.
+    fn written_file(&mut self) -> Result<usize, Error> {
+        let name = self.file_name(b'w')?;
+        if let Some(file) = self.files.iter().position(|other| *other == name) {
+            return Ok(file);
+        }
+        if self.files.len() == MAX_FILES {
+            return Err(self.error("too many files"));
+        }
+        self.files.push(name);
+        Ok(self.files.len() - 1)
     }
 
     /// Expect no more of the command with the function `letter`.
@@ -191,12 +299,17 @@ impl<'a> Parser<'a> {
             replacement: self.field(delimiter)?,
             is_global: self.is_global,
             is_printed: false,
+            file: None,
         };
         loop {
             match self.peek() {
                 Some(b'g') => substitution.is_global = true,
                 Some(b'p') => substitution.is_printed = true,
-                Some(b'w') => return Err(self.error("not yet: w")),
+                Some(b'w') => {
+                    self.at += 1;
+                    substitution.file = Some(self.written_file()?);
+                    break;
+                }
                 None | Some(b' ' | b'\t' | b'\n' | b';' | b'#' | b'}') => break,
                 Some(_) => return Err(self.unknown("flag", self.at)),
             }
@@ -282,10 +395,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_comment(&mut self) {
-        while !matches!(self.peek(), None | Some(b'\n')) {
-            self.at += 1;
-        }
+    /// The text up to one of the bytes `ends` or the end of the script.
+    fn rest_until(&mut self, ends: &[u8]) -> &'a [u8] {
+        let rest = &self.text[self.at..];
+        let len = rest.iter().position(|byte| ends.contains(byte)).unwrap_or(rest.len());
+        self.at += len;
+        &rest[..len]
     }
 
     /// Pass over `byte` if it is next, and say whether it was.
