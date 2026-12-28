@@ -7,8 +7,8 @@
 //! of the child, which is what went wrong, and ends with that status.
 //!
 //! Some counts are of the whole machine.  The checks fail when something is posted in
-//! `/srv`, when other processes hold more than two pipes, one of which is the shell's
-//! `/tmp`, when a `cat` or a `kill` is running, and when a process that is not one of
+//! `/srv`, when other processes hold more than four pipes, two of which are the shell's
+//! `/tmp` and `/n/disk`, when a `cat` or a `kill` is running, and when a process that is not one of
 //! theirs starts meanwhile and stays.
 //!
 //! The child runs one check after another, and then four children at once: one exits
@@ -183,8 +183,8 @@ const ONE_RECORD_LEN: usize = 100;
 
 /// The directories the root holds, in the order the root's read lists
 /// them.
-const ROOT_DIRS: [&str; 10] =
-    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc"];
+const ROOT_DIRS: [&str; 11] =
+    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc", "n"];
 
 /// The prefix the echo writes before each line it reads from descriptor
 /// 0.
@@ -1196,9 +1196,10 @@ const RECORD_LEN: usize = 100;
 const RECORD_CHILDREN: usize = 7;
 const RECORDS_PER_CHILD: usize = 120;
 
-/// The number of pipes whose descriptors fit in a group beside selftest's own three, one
-/// descriptor staying free.
-const PIPES_PER_GROUP: usize = 30;
+/// The number of pipes, and of copies of a descriptor, that fit in a group beside selftest's
+/// own three, one descriptor staying free.  Pipes alone would, but other processes have some.
+const PIPES_PER_GROUP: usize = 28;
+const COPIES_PER_GROUP: usize = 4;
 
 /// The number of pipes the parent holds in the check that uses them all;
 /// its child makes the rest.
@@ -1589,10 +1590,17 @@ fn check_pipe_descriptors_run_out() {
     for _ in 0..2 {
         let mut pipes = [(0, 0); PIPES_PER_GROUP];
         make_pipes(&mut pipes);
+        let copies = [(); COPIES_PER_GROUP].map(|()| match libr9::dup(0, -1) {
+            Some(fd) => fd,
+            None => libr9::exits("selftest: a copy that should fit failed"),
+        });
         check_pipe_refused("bad file descriptor");
         match libr9::dup(0, -1) {
             Some(fd) if libr9::close(fd) => {}
             _ => libr9::exits("selftest: a refused pipe kept a descriptor"),
+        }
+        if !copies.into_iter().all(libr9::close) {
+            libr9::exits("selftest: the close of a copy failed");
         }
         close_pipes(&pipes);
     }

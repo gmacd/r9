@@ -3,7 +3,8 @@
 //!
 //! - `data` is the disk's bytes.  It is read and written at any offset and length, and
 //!   its length is the disk's.  A read past the end gives nothing and a write there fails;
-//!   one that crosses the end stops at it.
+//!   one that crosses the end stops at it.  It is open for writing once at a time, so that
+//!   two file servers can't have one disk.  The copies of that descriptor all write.
 //! - `ctl` reads as `geometry 32768 512`, the number of sectors and the bytes of one.  A
 //!   write of `flush` returns when all that was written before is on the disk for good.
 //!
@@ -30,6 +31,8 @@ use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Text,
 };
+use crate::devfb::ERR_INUSE;
+use crate::mcslock::IrqLock;
 use crate::once::Once;
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
@@ -87,10 +90,11 @@ pub trait Disk: Sync {
     fn flush(&self) -> crate::Result<()>;
 }
 
-/// A disk and its writers' turn, which comes with room for a piece that starts or ends
-/// inside a sector.
+/// A disk, the [`address`] of the Chan that has it open for writing, and its writers' turn,
+/// which comes with room for a piece that starts or ends inside a sector.
 struct Unit {
     disk: Once<&'static dyn Disk>,
+    writer: IrqLock<Option<usize>>,
     writing: QLock<[u8; PIECE]>,
 }
 
@@ -241,6 +245,11 @@ impl File {
     }
 }
 
+/// The address that tells an open Chan from the others.
+fn address(chan: &Chan) -> usize {
+    core::ptr::from_ref(chan).addr()
+}
+
 /// The name of the directory of the disk `n`.
 fn name(n: usize) -> Text<NAME_MAX> {
     Text::format(format_args!("sd{n}"))
@@ -253,7 +262,15 @@ pub fn root_qid() -> Qid {
 
 impl Disks {
     const fn new() -> Disks {
-        Disks([const { Unit { disk: Once::new(), writing: QLock::new([0; PIECE]) } }; NDISKS])
+        Disks(
+            [const {
+                Unit {
+                    disk: Once::new(),
+                    writer: IrqLock::new("disk writer", None),
+                    writing: QLock::new([0; PIECE]),
+                }
+            }; NDISKS],
+        )
     }
 
     /// Serve `disk`, and give its number.  Fails when there are [`NDISKS`] already.
@@ -265,6 +282,18 @@ impl Disks {
     fn unit(&self, n: usize) -> crate::Result<(&'static dyn Disk, &QLock<[u8; PIECE]>)> {
         let unit = self.0.get(n).ok_or(ERR_NOENT)?;
         Ok((*unit.disk.get().ok_or(ERR_NOENT)?, &unit.writing))
+    }
+
+    /// Make `chan` the one that writes the disk `n`, if there is none.
+    fn take(&self, n: usize, chan: &Chan) -> crate::Result<()> {
+        let unit = self.0.get(n).ok_or(ERR_NOENT)?;
+        unit.writer.with(|writer| match writer {
+            Some(_) => Err(ERR_INUSE),
+            None => {
+                *writer = Some(address(chan));
+                Ok(())
+            }
+        })
     }
 
     /// The numbers of the disks there are.
@@ -342,10 +371,25 @@ impl Dev for Disks {
             OREAD => Ok(chan),
             OWRITE | ORDWR => match file {
                 File::Data(n) if self.unit(n)?.0.geometry().is_read_only => Err(ERR_PERM),
+                File::Data(n) => self.take(n, &chan).map(|()| chan),
                 _ => Ok(chan),
             },
             _ => Err(ERR_BADARG),
         }
+    }
+
+    /// Let another open the disk for writing when `chan` was the one that did.
+    fn close(&self, chan: &Chan) -> crate::Result<()> {
+        if let File::Data(n) = File::of(chan.qid())
+            && let Some(unit) = self.0.get(n)
+        {
+            unit.writer.with(|writer| {
+                if *writer == Some(address(chan)) {
+                    *writer = None;
+                }
+            });
+        }
+        Ok(())
     }
 
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {

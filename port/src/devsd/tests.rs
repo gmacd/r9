@@ -241,6 +241,29 @@ fn a_read_only_disk_is_not_written() {
     assert_eq!(device.perm(File::Data(0).qid()), 0o440);
 }
 
+/// One Chan at a time has a disk open for writing, and readers don't count.
+#[test]
+fn a_disk_is_open_for_writing_once() {
+    let _guard = setup();
+    let (device, disk) = one_disk(false);
+    assert_eq!(device.register(disk), Ok(1));
+    let open = |file, mode| device.open(chan(file), mode);
+    let reader = open(File::Data(0), OREAD).unwrap();
+    let writer = open(File::Data(0), ORDWR).unwrap();
+    for mode in [OWRITE, ORDWR, OWRITE | OTRUNC] {
+        assert_eq!(open(File::Data(0), mode).err(), Some(ERR_INUSE));
+    }
+    let others =
+        [open(File::Data(0), OREAD), open(File::Ctl(0), ORDWR), open(File::Data(1), OWRITE)];
+    for other in others {
+        device.close(&other.unwrap()).unwrap();
+    }
+    device.close(&reader).unwrap();
+    assert_eq!(open(File::Data(0), OWRITE).err(), Some(ERR_INUSE));
+    device.close(&writer).unwrap();
+    assert!(open(File::Data(0), OWRITE).is_ok());
+}
+
 /// Another writer is let in only when the whole write is done: wherever another process
 /// can run in the middle of a write of two pieces, the turn is taken.
 #[test]

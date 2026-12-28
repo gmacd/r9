@@ -47,6 +47,7 @@ pub fn check() {
     check_markers();
     check_pattern();
     check_end();
+    check_one_writer();
     check_writers();
     check_kill();
 }
@@ -54,6 +55,11 @@ pub fn check() {
 /// The open `data`.
 fn open() -> File {
     File::open(DATA, libr9::ORDWR).unwrap_or_else(|err| libr9::fail(DATA, err))
+}
+
+/// `data` open for reading.
+fn reader() -> File {
+    File::open(DATA, libr9::OREAD).unwrap_or_else(|err| libr9::fail(DATA, err))
 }
 
 /// The `len` bytes at `at`, all of which must be there.
@@ -127,6 +133,24 @@ fn check_end() {
     libr9::println!("disk: end ok");
 }
 
+/// The disk is open for writing once, by whatever process, and any number of times for
+/// reading.
+fn check_one_writer() {
+    let disk = open();
+    child(libr9::RFFDG, || {
+        for mode in [libr9::OWRITE, libr9::ORDWR] {
+            let is_refused = File::open(DATA, mode).is_err_and(|err| err == "file in use");
+            expect(is_refused, "the disk was opened for writing twice");
+        }
+        read(&reader(), 0, SECTOR);
+        libr9::exits("refused");
+    });
+    collect("refused");
+    drop(disk);
+    drop(open());
+    libr9::println!("disk: one writer ok");
+}
+
 /// Processes that write at once, to sectors they share, each find what they wrote, and so
 /// does their maker when all are done.
 fn check_writers() {
@@ -140,9 +164,9 @@ fn check_writers() {
             expect(is_whole, "what a writer wrote is not there");
         }
     };
+    let disk = open();
     for writer in 0..WRITERS {
         child(libr9::RFFDG, || {
-            let disk = open();
             for n in 0..PIECES {
                 write(&disk, piece_at(writer, n), &piece(writer, n));
             }
@@ -151,7 +175,6 @@ fn check_writers() {
         });
     }
     (0..WRITERS).for_each(|_| collect("found"));
-    let disk = open();
     (0..WRITERS).for_each(|writer| find_all(&disk, writer));
     libr9::println!("disk: writers ok");
 }
@@ -176,7 +199,6 @@ fn check_kill() {
         let pipe = File::pipe();
         let (reader, writer) = pipe.unwrap_or_else(|err| libr9::fail("pipe", err));
         let pid = child(libr9::RFFDG, || {
-            let disk = open();
             read(&disk, KILLED_AT, 5000);
             expect(writer.write(b"x").is_ok(), "a pipe was not written");
             loop {
@@ -197,7 +219,7 @@ fn check_kill() {
     }
     for _ in 0..READERS {
         child(libr9::RFFDG, || {
-            let disk = open();
+            let disk = reader();
             for _ in 0..READS {
                 let is_whole = read(&disk, KILLED_AT, 1000) == [0xaa; 1000];
                 expect(is_whole, "a reader after the kills found something else");
