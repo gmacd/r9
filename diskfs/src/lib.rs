@@ -163,6 +163,9 @@ pub const ERR_TOOMANY: &str = "too many open files";
 /// The error for a disk that has no superblock.
 pub const ERR_FORMAT: &str = "not a file system";
 
+/// The error for a disk with fewer blocks than the file system on it.
+pub const ERR_CUT: &str = "disk smaller than its file system";
+
 /// The error for a disk with fewer blocks than [`BLOCKS_MIN`].
 pub const ERR_SMALL: &str = "disk too small";
 

@@ -112,10 +112,13 @@ pub(crate) fn read_layout<D: Device>(dev: &mut D) -> Result<(Layout, [bool; 2]),
             dev.read(layout.copy(), &mut block)?;
             Ok((layout, [true, layout.is_encoded(&block)]))
         }
-        Err(_) => {
+        Err(err) => {
+            let is_cut = Layout::decode(&block, u32::MAX).is_ok();
             dev.read(count - 1, &mut block)?;
-            let layout = Layout::decode(&block, count)?;
-            if layout.blocks == count { Ok((layout, [false, true])) } else { Err(ERR_FORMAT) }
+            match Layout::decode(&block, count) {
+                Ok(layout) if layout.blocks == count => Ok((layout, [false, true])),
+                _ => Err(if is_cut { ERR_CUT } else { err }),
+            }
         }
     }
 }

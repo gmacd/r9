@@ -5,7 +5,10 @@
 //!
 //! The file system is checked first, and when anything is wrong with it that is printed
 //! and nothing is served.  `-r` repairs it, prints what that was, and serves it, unless
-//! something cannot be repaired: then nothing is changed.  The check needs memory: a bit
+//! something cannot be repaired: then nothing is changed.  Neither is done when `/srv` has
+//! the name already, since the server of that may be changing the disk.  A second server of
+//! one disk by another name is not noticed, nor is formatting a disk that is served: either
+//! destroys files.  The check needs memory: a bit
 //! for each block of 4096 bytes and a byte for every four, which is 104 kilobytes for a
 //! gigabyte.
 //!
@@ -31,6 +34,9 @@ use libr9::{Clock, Error, File, path};
 
 /// The error for a file that `-f` would wipe.
 const ERR_FORMATTED: &str = "has a file system already: -F replaces it";
+
+/// The error for a name that `/srv` has.
+const ERR_POSTED: &str = "/srv has a server of that name already";
 
 /// The error for a file system that a repair can put in order.
 const ERR_REPAIR: &str = "needs a repair: -r does it";
@@ -71,8 +77,8 @@ fn usage() -> ! {
 fn make(file: &str, is_forced: bool) -> Result<(), Error> {
     let mut disk = Disk::open(file)?;
     match diskfs::scratch_len(&mut disk) {
-        Ok(_) if !is_forced => return Err(ERR_FORMATTED.into()),
-        Ok(_) | Err(diskfs::ERR_FORMAT) => {}
+        Ok(_) | Err(diskfs::ERR_CUT) if !is_forced => return Err(ERR_FORMATTED.into()),
+        Ok(_) | Err(diskfs::ERR_CUT | diskfs::ERR_FORMAT) => {}
         Err(err) => return Err(err.into()),
     }
     let mut user = [0; diskfs::OWNER_MAX];
@@ -94,6 +100,9 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
             format!("{dir}{last}")
         }
     };
+    if libr9::path_stat(&format!("/srv/{name}")).is_ok() {
+        return Err(ERR_POSTED.into());
+    }
     check(file, &mut disk, is_repair)?;
     let data = disk.file.fd();
     let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
@@ -117,15 +126,14 @@ fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<(), Error> {
     scratch.try_reserve_exact(len).map_err(|_| diskfs::ERR_SCRATCH)?;
     scratch.resize(len, 0);
     let report = |finding: Finding| {
-        let note = match finding.is_repairable() {
-            true if is_repair => ": repaired",
-            true => "",
-            false => ": cannot be repaired",
-        };
+        let note = if finding.is_repairable() { "" } else { ": cannot be repaired" };
         libr9::eprintln!("diskfs: {file}: {finding}{note}");
     };
     if is_repair {
-        diskfs::repair(disk, &mut scratch, report)?;
+        let repaired = diskfs::repair(disk, &mut scratch, report)?.repairable;
+        if repaired > 0 {
+            libr9::eprintln!("diskfs: {file}: {repaired} repaired");
+        }
         return Ok(());
     }
     let summary = diskfs::check(disk, &mut scratch, report)?;

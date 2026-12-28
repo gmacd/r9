@@ -79,7 +79,6 @@ fn a_version_takes_the_smaller_msize_and_drops_every_fid() {
     client.refused(walk(0, 2, &["brief"]), ERR_NOENT);
 }
 
-/// Not under Miri, where so many messages take minutes.
 #[test]
 fn a_create_refuses_bad_names_and_modes_and_makes_nothing() {
     let mut client = new_client();

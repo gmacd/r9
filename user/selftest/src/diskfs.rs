@@ -7,6 +7,7 @@ use libr9::{File, Stat, path_stat};
 
 use crate::commands;
 use crate::harness::{capture, expect, read_file, remove_all, write_file};
+use crate::scripts::in_child;
 
 const DISKFS: &str = "/boot/bin/diskfs";
 
@@ -44,6 +45,11 @@ fn check_format() {
     fails(&[IMAGE], "", "not a file system");
     capture(DISKFS, &["-f", IMAGE], b"").expect_ok("");
     fails(&["-f", IMAGE], "", "has a file system already: -F replaces it");
+    let cut = Stat { length: SIZE - 1, ..Stat::unchanged() };
+    libr9::path_wstat(IMAGE, &cut).unwrap_or_else(|err| libr9::fail(IMAGE, err));
+    fails(&[IMAGE], "", "disk smaller than its file system");
+    fails(&["-f", IMAGE], "", "has a file system already: -F replaces it");
+    libr9::path_wstat(IMAGE, &size).unwrap_or_else(|err| libr9::fail(IMAGE, err));
     capture(DISKFS, &["-F", IMAGE], b"").expect_ok("");
     for args in [&[][..], &["-f"], &["-r", "-f", IMAGE], &["-s"], &[IMAGE, IMAGE]] {
         let errors = "usage: diskfs [-r] [-s name] file | diskfs -f|-F file\n";
@@ -95,7 +101,24 @@ fn check_serve() {
     expect(path_stat("/mnt/gone").is_err(), "a removed file was on the disk");
     remove_all(&["/mnt/large", "/mnt/old"]);
     unmount();
+    check_interrupted();
     libr9::println!("diskfs: serve ok");
+}
+
+/// A server goes on when those that were with the process that started it get a note, such as
+/// that of a ^C.
+fn check_interrupted() {
+    in_child(libr9::RFNOTEG, || {
+        capture(DISKFS, &[IMAGE], b"").expect_ok("");
+        let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("#c/pid", err));
+        write_file(&format!("/proc/{own}/notepg"), b"interrupt");
+    });
+    capture("/boot/bin/mount", &["-c", "/srv/tmpimage", "/mnt"], b"").expect_ok("");
+    remove_all(&["/srv/tmpimage"]);
+    write_file("/mnt/after", b"after");
+    expect(read_file("/mnt/after") == b"after", "a server did not go on after a note");
+    remove_all(&["/mnt/after"]);
+    unmount();
 }
 
 /// Commands do on a disk what they do in memory.  All of them take a minute or more on a
@@ -108,19 +131,32 @@ fn check_commands() {
 }
 
 /// A disk with something wrong is not served until it is repaired.  Here that is a block in
-/// use by nothing.
+/// use by nothing.  Nor is it repaired while its name is in `/srv`, or when
+/// an inode is bad too, that of the free file 5.
 fn check_repair() {
     let bitmap = 2 * BLOCK;
     let image = read_file(IMAGE);
     let at = image[bitmap..].iter().position(|&byte| byte == 0).unwrap_or(0);
     drop(image);
-    let marked = File::open(IMAGE, libr9::OWRITE);
-    let marked = marked.and_then(|file| file.write_at(&[1], (bitmap + at) as i64));
-    marked.unwrap_or_else(|err| libr9::fail(IMAGE, err));
+    let poke = |at: usize, byte| {
+        let poked = File::open(IMAGE, libr9::OWRITE);
+        let poked = poked.and_then(|file| file.write_at(&[byte], at as i64));
+        poked.unwrap_or_else(|err| libr9::fail(IMAGE, err));
+    };
+    poke(bitmap + at, 1);
     let found = format!("diskfs: {IMAGE}: block {}: in use by nothing", 8 * at);
     fails(&[IMAGE], &format!("{found}\n"), "needs a repair: -r does it");
+    let post = File::create("/srv/tmpimage", libr9::OWRITE, 0o600);
+    post.map(drop).unwrap_or_else(|err| libr9::fail("/srv/tmpimage", err));
+    fails(&["-r", IMAGE], "", "/srv has a server of that name already");
+    remove_all(&["/srv/tmpimage"]);
+    let in_use = 3 * BLOCK + 5 * 256 + 12;
+    poke(in_use, 7);
+    let bad = format!("diskfs: {IMAGE}: file 5: bad inode: cannot be repaired\n{found}\n");
+    fails(&["-r", IMAGE], &bad, "file system damaged");
+    poke(in_use, 0);
     let ran = capture(DISKFS, &["-r", IMAGE], b"");
-    ran.expect_error("", &format!("{found}: repaired\n"), "");
+    ran.expect_error("", &format!("{found}\ndiskfs: {IMAGE}: 1 repaired\n"), "");
     capture("/boot/bin/mount", &["/srv/tmpimage", "/mnt"], b"").expect_ok("");
     remove_all(&["/srv/tmpimage"]);
     unmount();
