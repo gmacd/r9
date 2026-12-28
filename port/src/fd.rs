@@ -338,9 +338,9 @@ mod tests {
         assert_eq!(crate::chan::tests::closes(), before + 2);
     }
 
-    /// The group's own drop closes the files it holds: the last group
-    /// reference dropping takes the Chans out under the lock and drops
-    /// them after, running each file's device close once.  A file another
+    /// The last reference to a group closes the files it holds: it drops the
+    /// Chans in place, with no lock held and interrupts on, running each
+    /// file's device close once.  A file another
     /// reference still holds only loses the group's reference, and closes
     /// with the last reference to it.  The process-table lock keeps the
     /// test apart from the other test that counts the device's closes.
@@ -348,11 +348,13 @@ mod tests {
     fn the_groups_drop_closes_its_files() {
         let _lock = crate::proc::lock_for_test();
         let before = crate::chan::tests::closes();
+        let masked = crate::chan::tests::masked_closes();
         let shared = counting_chan(4);
         let group = FdGroup::with_std(Arc::clone(&shared), counting_chan(5), counting_chan(6));
         drop(group);
         assert_eq!(crate::chan::tests::closes(), before + 2);
         drop(shared);
         assert_eq!(crate::chan::tests::closes(), before + 3);
+        assert_eq!(crate::chan::tests::masked_closes(), masked);
     }
 }

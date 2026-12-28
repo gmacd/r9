@@ -31,10 +31,10 @@
 //! and by neither when a remove has given it back already.  Either may sleep —
 //! a 9P clunk will — so the last reference must be dropped in process context
 //! with no lock held and interrupts enabled.
-//! The paths that take Chans out of a descriptor group — the close call
-//! and the end of a process — take them out under the lock and drop them
-//! after releasing it, and [`FdGroup`](crate::fd::FdGroup) takes its
-//! Chans out under the lock for its own drop.
+//! What takes a Chan out of a descriptor group that lives on, a close or an
+//! exec, takes it out under the lock and drops it after releasing it.  The last
+//! reference to an [`FdGroup`](crate::fd::FdGroup) drops the group's Chans in
+//! place, with no lock held.
 
 use alloc::{boxed::Box, sync::Arc};
 

@@ -27,15 +27,13 @@ struct Allowance {
 }
 
 /// The functions that may take more than [`LIMIT`].  A name is that of the
-/// disassembly without a `.llvm` suffix, and must be there.
+/// disassembly without a `.llvm` suffix, and must be there and need its allowance.
 ///
 /// - The vector table is sixteen entries of one 304-byte trap frame each, of
 ///   which an exception takes one.
 /// - The page allocator, the PCIe link and RP1 are each set up once, as the
 ///   kernel starts and before any process runs, near the top of its stack.
-/// - `load_image` is on the path of an exec and is too large.  It is to shrink,
-///   and its allowance is to go when it has.
-const ALLOWED: [Allowance; 5] = [
+const ALLOWED: [Allowance; 4] = [
     Allowance { name: "aarch64::trap::entry::exception_vectors", limit: 5120 },
     Allowance {
         name: "aarch64::pagealloc::init_page_allocator::<core::array::iter::IntoIter<port::mem::PhysRange, 4>>",
@@ -43,7 +41,6 @@ const ALLOWED: [Allowance; 5] = [
     },
     Allowance { name: "aarch64::pcie::init", limit: 2560 },
     Allowance { name: "aarch64::rp1::init", limit: 2560 },
-    Allowance { name: "port::proc::exec::load_image", limit: 2560 },
 ];
 
 /// The hand-written functions that set the stack pointer in ways of their own,
@@ -60,7 +57,8 @@ const HAND_WRITTEN: [&str; 6] = [
 ];
 
 /// Fail, naming each function and its frame, when a function of the aarch64
-/// kernel at `kernel` takes more than its limit.
+/// kernel at `kernel` takes more than its limit, or no more than [`LIMIT`] when it
+/// has an allowance.
 pub fn check(kernel: &Path, verbose: bool) -> Result<()> {
     let mut cmd = Command::new(llvm_tool("OBJDUMP", "llvm-objdump"));
     cmd.args(["-d", "--demangle", "--no-show-raw-insn", "--no-leading-addr"]);
@@ -79,6 +77,7 @@ pub fn check(kernel: &Path, verbose: bool) -> Result<()> {
     let frames = frames(&text)?;
     let known = ALLOWED.iter().map(|allowed| allowed.name).chain(HAND_WRITTEN);
     check_present(&frames, known)?;
+    check_needed(&frames)?;
     let large = too_large(&frames);
     if large.is_empty() {
         return Ok(());
@@ -93,6 +92,16 @@ fn check_present(frames: &[(&str, u64)], names: impl Iterator<Item = &'static st
     for name in names {
         if !frames.iter().any(|frame| frame.0 == name) {
             return Err(format!("no function {name} in the disassembly").into());
+        }
+    }
+    Ok(())
+}
+
+/// Fail when a function of `frames` that has an allowance does without it.
+fn check_needed(frames: &[(&str, u64)]) -> Result<()> {
+    for (name, size) in frames {
+        if *size <= LIMIT && ALLOWED.iter().any(|allowed| allowed.name == *name) {
+            return Err(format!("{name} takes {size} bytes and needs no allowance").into());
         }
     }
     Ok(())
@@ -259,6 +268,14 @@ mod tests {
         let Allowance { name, limit } = ALLOWED[0];
         assert_eq!(too_large(&[("exact", LIMIT), (name, limit)]), []);
         assert_eq!(too_large(&[(name, limit + 1)]), [(name, limit + 1)]);
+    }
+
+    #[test]
+    fn an_allowance_that_is_not_needed_is_an_error() {
+        let name = ALLOWED[0].name;
+        assert!(check_needed(&[(name, LIMIT + 1), ("port::small", 16)]).is_ok());
+        assert!(check_needed(&[(name, LIMIT)]).is_err());
+        assert!(check_needed(&[("port::small", 16), (name, 0)]).is_err());
     }
 
     #[test]

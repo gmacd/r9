@@ -2,6 +2,7 @@ use super::file::walk_path;
 use super::*;
 use crate::chan::Chan;
 use crate::proc::{Image, MAX_ARGS};
+use alloc::vec::Vec;
 
 /// The bytes of one (pointer, length) argument pair in user memory.
 const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
@@ -72,8 +73,9 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
 
 /// Copy the caller's argument pairs and their bytes out of user memory, into
 /// heap buffers of this call's own, and build the new address space from them
-/// and the file.  The caller's address space is still loaded for the copies,
-/// which the checked copies read through.
+/// and the file.  The slices of the arguments are in the heap too, since
+/// [`MAX_ARGS`] of them are large for a stack.  The caller's address space is
+/// still loaded for the copies, which the checked copies read through.
 fn load_exec(chan: &Chan, argv: u64, argc: usize) -> crate::Result<crate::proc::Loaded> {
     let mut pair_bytes = bounce_buffer(argc * PAIR_LEN)?;
     crate::umem::copy_in(argv as usize, &mut pair_bytes).map_err(|_| crate::dev::ERR_BADADDR)?;
@@ -85,23 +87,18 @@ fn load_exec(chan: &Chan, argv: u64, argc: usize) -> crate::Result<crate::proc::
         return Err("too many argument bytes");
     }
     let mut args_buf = bounce_buffer(total)?;
-    let mut at = 0usize;
+    let mut args: Vec<&[u8]> = Vec::new();
+    args.try_reserve_exact(argc).map_err(|_| crate::dev::ERR_NOMEM)?;
+    let mut rest = &mut args_buf[..];
     for i in 0..argc {
         let pair = &pair_bytes[i * PAIR_LEN..];
         let ptr = usize::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
-        let len = arg_len(&pair_bytes, i);
-        crate::umem::copy_in(ptr, &mut args_buf[at..at + len])
-            .map_err(|_| crate::dev::ERR_BADADDR)?;
-        at += len;
+        let (arg, after) = rest.split_at_mut(arg_len(&pair_bytes, i));
+        crate::umem::copy_in(ptr, arg).map_err(|_| crate::dev::ERR_BADADDR)?;
+        args.push(arg);
+        rest = after;
     }
-    let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut at = 0usize;
-    for (i, arg) in args.iter_mut().enumerate().take(argc) {
-        let len = arg_len(&pair_bytes, i);
-        *arg = &args_buf[at..at + len];
-        at += len;
-    }
-    crate::proc::load_image(chan, &args[..argc])
+    crate::proc::load_image(chan, &args)
 }
 
 /// The length of argument `i` in the copied pair bytes: the second u64 of
