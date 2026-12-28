@@ -397,26 +397,28 @@ fn objcopy() -> String {
 /// The LLVM tool `name`: what the environment variable `var` says, or the
 /// toolchain's own when it has one.
 fn llvm_tool(var: &str, name: &str) -> String {
-    let tool = {
-        let toolchain = env_or("RUSTUP_TOOLCHAIN", "nightly-x86_64-unknown-none");
+    let toolchain = env_or("RUSTUP_TOOLCHAIN", "nightly-x86_64-unknown-none");
+    let rustlib = PathBuf::from(env_or("RUSTUP_HOME", ""))
+        .join("toolchains")
+        .join(toolchain)
+        .join("lib/rustlib");
+    let tool =
+        toolchain_tool(&rustlib, name).and_then(|path| path.into_os_string().into_string().ok());
+    env_or(var, &tool.unwrap_or_else(|| name.into()))
+}
 
-        // find host architecture by taking last 3 segments from toolchain
-        let mut arch_segments: Box<[_]> = toolchain.split('-').rev().take(3).collect();
-        arch_segments.reverse();
-        let host = arch_segments.join("-");
-
-        let home = env_or("RUSTUP_HOME", "");
-        let mut path = PathBuf::from(home);
-        path.push("toolchains");
-        path.push(toolchain);
-        path.push("lib");
-        path.push("rustlib");
-        path.push(host);
-        path.push("bin");
-        path.push(name);
-        if path.exists() { path.into_os_string().into_string().unwrap() } else { name.into() }
-    };
-    env_or(var, &tool)
+/// The tool `name` of the toolchain whose `lib/rustlib` is `rustlib`. A
+/// toolchain keeps its tools under the directory named for its host there, so
+/// that is found by looking and not from the toolchain's name, whose host may
+/// have three parts or four.
+fn toolchain_tool(rustlib: &Path, name: &str) -> Option<PathBuf> {
+    let mut tools: Vec<PathBuf> = fs::read_dir(rustlib)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path().join("bin").join(name)))
+        .filter(|tool| tool.is_file())
+        .collect();
+    tools.sort();
+    tools.into_iter().next()
 }
 
 fn load_config(arch: Arch, matches: &clap::ArgMatches) -> Configuration {
@@ -1444,6 +1446,23 @@ mod tests {
                           os_check=0\n\
                           uart_2ndstage=1\n\
                           framebuffer_depth=32\n";
+
+    #[test]
+    fn a_toolchains_tool_is_found_whatever_its_host_is_called() {
+        for host in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+            let dir = TestDir::new(&format!("tool-{host}"));
+            fs::create_dir_all(dir.path().join("aarch64-unknown-none/lib")).unwrap();
+            fs::create_dir_all(dir.path().join("etc")).unwrap();
+            fs::write(dir.path().join("components"), "").unwrap();
+            assert_eq!(toolchain_tool(dir.path(), "llvm-objdump"), None);
+            let bin = dir.path().join(host).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join("llvm-objcopy"), "").unwrap();
+            assert_eq!(toolchain_tool(dir.path(), "llvm-objdump"), None);
+            assert_eq!(toolchain_tool(dir.path(), "llvm-objcopy"), Some(bin.join("llvm-objcopy")));
+        }
+        assert_eq!(toolchain_tool(Path::new("/nowhere/at/all"), "llvm-objcopy"), None);
+    }
 
     #[test]
     fn a_tree_is_archived_by_its_paths() {
