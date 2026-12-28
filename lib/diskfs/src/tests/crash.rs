@@ -1,8 +1,9 @@
-//! Cuts between every two writes.  A write that the cut tears has the old contents, so
-//! it is the same as a cut before it.
+//! Cuts between every two writes, and in them between the sectors.  A sector that the cut tears
+//! has the old contents, so it is the same as a cut before it.
 
 use super::*;
 use std::println;
+use std::rc::Rc;
 
 /// Every how many cuts are looked at.
 const CUTS: usize = if cfg!(miri) { 20 } else { 1 };
@@ -137,15 +138,27 @@ impl Op {
             return;
         }
         assert_eq!(now.len(), old.len(), "{self:?}");
-        for (index, now) in now.chunks(BLOCK).enumerate() {
+        for (index, now) in now.chunks(SECTOR).enumerate() {
             let is_part_of =
-                |data: &[u8]| data.get(index * BLOCK..).is_some_and(|data| data.starts_with(now));
-            assert!(is_part_of(old) || is_part_of(new), "{self:?}: block {index}");
+                |data: &[u8]| data.get(index * SECTOR..).is_some_and(|data| data.starts_with(now));
+            assert!(is_part_of(old) || is_part_of(new), "{self:?}: sector {index}");
         }
     }
 }
 
-/// Cut `ops`, done to `disk`, after every write, and give how many cuts that made.
+/// The writes `log` to `disk` with the steps of each, the sectors of every other one backwards.
+fn in_steps(disk: &Disk, log: Vec<disk::Write>) -> Vec<disk::Write> {
+    let mut disk = disk.clone();
+    let mut all = Vec::new();
+    for (n, (at, data)) in log.into_iter().enumerate() {
+        let steps = steps(&disk.block(at), &data, n % 2 == 1);
+        all.extend(steps.into_iter().map(|step| (at, Rc::new(step))));
+        disk.set(&(at, data));
+    }
+    all
+}
+
+/// Cut `ops`, done to `disk`, after every write and in it, and give how many cuts that made.
 fn cut_everywhere(disk: Disk, ops: &[Op]) -> usize {
     let mut fs = Fs::mount(disk.clone()).unwrap();
     let mut files = all_files(&mut fs);
@@ -159,7 +172,7 @@ fn cut_everywhere(disk: Disk, ops: &[Op]) -> usize {
             Err(ERR_FULL) => assert_eq!(fs.dev.log, Some(vec![]), "{op:?}"),
             Err(err) => panic!("{op:?}: {err}"),
         }
-        for write in fs.dev.log.take().unwrap() {
+        for write in in_steps(&disk, fs.dev.log.take().unwrap()) {
             if cuts.is_multiple_of(CUTS) {
                 check_cut(&disk, op, &old, &files);
             }
@@ -194,7 +207,7 @@ fn check_cut(disk: &Disk, op: &Op, old: &Files, new: &Files) {
     let mut repaired = disk.clone();
     repaired.log = Some(Vec::new());
     repair_disk(&mut repaired).unwrap();
-    for write in repaired.log.take().unwrap() {
+    for write in in_steps(&disk, repaired.log.take().unwrap()) {
         disk.set(&write);
         let mut again = disk.clone();
         repair_disk(&mut again).unwrap();
@@ -305,6 +318,22 @@ fn a_cut_in_a_rename_leaves_one_name() {
         wstat("empty", "moved", None),
     ];
     assert!(cut_everywhere(used_disk(200), &ops) > 10);
+}
+
+/// The longest names, in every slot of two blocks.
+#[test]
+fn a_cut_while_long_names_come_and_go_leaves_the_others() {
+    let long = |index: u32, byte: &str| format!("/{index:02}{}", byte.repeat(NAME_MAX - 2));
+    let count = if cfg!(miri) { 3 } else { 2 * crate::layout::SLOTS };
+    let ops: Vec<_> = (0..count)
+        .map(|index| Create(long(index, "a"), 0o600))
+        .chain((0..count).map(|index| {
+            let name = long(index, "b");
+            Wstat(long(index, "a"), name[1..].to_string(), None)
+        }))
+        .chain((0..count).map(|index| Remove(long(index, "b"))))
+        .collect();
+    assert!(cut_everywhere(new_fs(100).dev, &ops) > ops.len());
 }
 
 /// A directory with more blocks than its inode points to.

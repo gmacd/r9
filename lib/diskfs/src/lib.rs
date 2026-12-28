@@ -24,7 +24,7 @@
 //! | superblock | |
 //! |---|---|
 //! | 0 | `r9diskfs` |
-//! | 8, 12 | the version of the format, 1, and the bytes of a block |
+//! | 8, 12 | the version of the format, 2, and the bytes of a block |
 //! | 16, 20 | how many blocks and inodes there are |
 //! | 24, 28, 32 | the first block of the bitmap, of the inodes and of the data |
 //! | 36 | the FNV-1a hash of the bytes before |
@@ -47,9 +47,9 @@
 //! and inode 1 is the root.  The path of a qid is the generation in the high half and
 //! the inode in the low one, so it is given again only after 2^32 files in one inode.
 //!
-//! A directory is a file of whole blocks, each with 15 slots of 264 bytes: the inode in
-//! four, 0 when the slot is free, the length of the name in one, and up to
-//! [`NAME_MAX`] of name.  No entry is ever in two blocks.
+//! A directory is a file of whole blocks, each with 8 slots of [`SECTOR`] bytes: the inode
+//! in four, 0 when the slot is free, the length of the name in one, and up to
+//! [`NAME_MAX`] of name.  So no entry is in two sectors, and neither is an inode.
 //!
 //! The superblock changes only when a disk is formatted or repaired.  Formatting wipes
 //! both, writes all else, then the copy, and the first one last, so a crash
@@ -59,9 +59,9 @@
 //!
 //! # A crash
 //!
-//! There is no journal.  A device must write a block whole or not at all, and must not
-//! let a write overtake one before it.  Every operation makes its writes in the order
-//! below, so that after a cut between any two of them:
+//! There is no journal.  A device must write each sector of a block whole or not at all, in
+//! any order, and must not let a write of a block overtake one before it.  Every operation
+//! makes its writes in the order below, so that after a cut between any two of them or in one:
 //!
 //! 1. [`repair`] puts the file system in order, and finds only three things wrong:
 //!    blocks in use that nothing has, files that no directory has, and pointers past
@@ -88,10 +88,12 @@
 //! - The length of a file that grows is written last, in the write that has its
 //!   topmost pointers.  Before that, what is new is past the end, where nobody reads.
 //! - Files share a block only in the inode table and in a directory.  Such a block is
-//!   written in one piece, with nothing changed but the one inode or slot.
+//!   written with nothing changed but the one inode or slot, which is in one sector.
+//! - The marks and the pointers of one write may be in several sectors.  Each counts for
+//!   itself, so any of them may be missing after a cut.
 //!
 //! What a write or a change of length was doing when it was cut may be half done: each
-//! block it wrote over has the old bytes or the new.  A file that was to grow has its old
+//! sector it wrote over has the old bytes or the new.  A file that was to grow has its old
 //! length or all of the new bytes.  A wstat that renames may have changed all
 //! but the name.
 //!
@@ -120,6 +122,9 @@ pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER
 /// The bytes of a block.
 pub const BLOCK: usize = 4096;
 
+/// The bytes that a device writes whole or not at all.
+pub const SECTOR: usize = 512;
+
 /// What a block holds.
 pub type Block = [u8; BLOCK];
 
@@ -131,8 +136,8 @@ pub trait Device {
     /// Copy the block `block` to `data`.
     fn read(&mut self, block: u32, data: &mut Block) -> Result<(), &'static str>;
 
-    /// Put `data` in the block `block`, all of it or nothing, and after all that was
-    /// written before.
+    /// Put `data` in the block `block`, after all that was written before.  A loss of power
+    /// may leave any of its sectors as they were, but each whole.
     fn write(&mut self, block: u32, data: &Block) -> Result<(), &'static str>;
 
     /// Wait until all that was written will outlast a loss of power.

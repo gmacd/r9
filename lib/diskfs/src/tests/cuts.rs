@@ -14,6 +14,7 @@ use std::vec::Vec;
 
 use ninep::{DMDIR, Stat};
 
+use super::steps;
 use crate::*;
 
 pub(super) const BY: By<'static> = By { uid: "ken", time: 77 };
@@ -188,8 +189,8 @@ pub(super) fn scan(image: &[Box<Block>]) -> Result<Scan, String> {
             let Some(&block) = maps[&dir].get(&index) else {
                 continue;
             };
-            for slot in 0..15 {
-                let raw = &image[block as usize][slot * 264..(slot + 1) * 264];
+            for slot in 0..8 {
+                let raw = &image[block as usize][slot * 512..(slot + 1) * 512];
                 let ino = word(raw, 0);
                 if ino == 0 {
                     continue;
@@ -421,10 +422,10 @@ fn compare(found: &Scan, before: &Tree, after: &Tree) -> Result<(), String> {
                 new.len()
             ));
         }
-        for (i, block) in bytes.chunks(BLOCK).enumerate() {
-            let at = i * BLOCK..i * BLOCK + block.len();
-            if *block != old[at.clone()] && *block != new[at] {
-                return Err(format!("{path}: block {i} is neither old nor new"));
+        for (i, sector) in bytes.chunks(SECTOR).enumerate() {
+            let at = i * SECTOR..i * SECTOR + sector.len();
+            if *sector != old[at.clone()] && *sector != new[at] {
+                return Err(format!("{path}: sector {i} is neither old nor new"));
             }
         }
     }
@@ -452,6 +453,19 @@ fn crash_findings(tape: &mut Tape) -> Result<Summary, String> {
         Some(finding) => Err(format!("found {finding:?}")),
         None => Ok(summary),
     }
+}
+
+/// The writes `log` to `image` with the steps of each, the sectors of every other one backwards.
+fn in_steps(image: &[Box<Block>], log: Vec<(u32, Box<Block>)>) -> Vec<(u32, Box<Block>)> {
+    let mut now = BTreeMap::new();
+    let mut all = Vec::new();
+    for (n, (at, data)) in log.into_iter().enumerate() {
+        let old = now.get(&at).unwrap_or(&image[at as usize]);
+        let steps = steps(old, &data, n % 2 == 1);
+        all.extend(steps.into_iter().map(|step| (at, Box::new(step))));
+        now.insert(at, data);
+    }
+    all
 }
 
 /// How much of what a crash can leave has been seen.
@@ -495,7 +509,7 @@ fn judge(
     grown(&image, before, after, ids, false, tally).map_err(|err| format!("unrepaired: {err}"))?;
     let mut memory = scratch(&mut tape);
     repair(&mut tape, &mut memory, |_| {}).map_err(|err| format!("repair: {err}"))?;
-    let writes = core::mem::take(&mut tape.reel().log);
+    let writes = in_steps(&image, core::mem::take(&mut tape.reel().log));
     let mut partial = image;
     for (block, data) in &writes {
         settle(&partial, before, after)?;
@@ -623,7 +637,7 @@ pub(super) fn enumerate(name: &str, count: u32, from: usize, full: usize, ops: &
         if i < from {
             continue;
         }
-        let writes = core::mem::take(&mut run.tape.reel().log);
+        let writes = in_steps(&image, core::mem::take(&mut run.tape.reel().log));
         for (cut, (block, data)) in writes.iter().enumerate() {
             if (i + cut).is_multiple_of(CUTS) {
                 judge(image.clone(), &before, &run.tree, &given, &mut tally).unwrap_or_else(
@@ -1108,7 +1122,7 @@ fn a_write_that_ends_early_raises_the_version() {
     for bad in 1.. {
         let tape = Tape::new(start.clone());
         let mut fs = Fs::mount(tape.clone()).unwrap();
-        let mut look = |fs: &mut Fs<Tape>| {
+        let look = |fs: &mut Fs<Tape>| {
             let (mut stat, mut data) = ([0; 200], vec![0; 16 * BLOCK]);
             let len = fs.stat(id, &mut stat).unwrap();
             assert_eq!(fs.read(id, 0, &mut data).unwrap(), data.len());

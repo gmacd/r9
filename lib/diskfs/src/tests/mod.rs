@@ -153,3 +153,26 @@ fn add(fs: &mut Fs<Disk>, name: &str, data: &[u8]) -> Id {
     fs.write(id, 0, data, BY).unwrap();
     id
 }
+
+/// What the block `old` holds as `new` is written over it: with one of the sectors that change,
+/// with all but one, and with all.  They are written from the last on if `is_backwards`.
+fn steps(old: &Block, new: &Block, is_backwards: bool) -> Vec<Block> {
+    let parts = |block: &Block, n: usize| block[n * SECTOR..][..SECTOR].to_vec();
+    let mut changed: Vec<usize> =
+        (0..BLOCK / SECTOR).filter(|&n| parts(old, n) != parts(new, n)).collect();
+    if is_backwards {
+        changed.reverse();
+    }
+    let mut block = *old;
+    let mut steps = Vec::new();
+    for (done, n) in changed.iter().enumerate() {
+        block[n * SECTOR..][..SECTOR].copy_from_slice(&parts(new, *n));
+        if done == 0 || done + 2 >= changed.len() {
+            steps.push(block);
+        }
+    }
+    if steps.is_empty() {
+        steps.push(*new);
+    }
+    steps
+}

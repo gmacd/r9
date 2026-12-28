@@ -408,14 +408,14 @@ fn slots() {
             verdict
         };
         let targets = [0, 1, ino, inos["a"], inos["e"], inos["p/q"], 14, 31, 32, u32::MAX];
-        for slot in [0, 1, 2, 14] {
+        for slot in [0, 1, 2, 7] {
             for target in targets.into_iter().step_by(if cfg!(miri) { 5 } else { 1 }) {
-                let poked = poke(&image, block, slot * 264, &target.to_le_bytes());
+                let poked = poke(&image, block, slot * 512, &target.to_le_bytes());
                 let verdict = try_one(format!("{slot} has inode {target}"), &poked);
-                let was = word(&image[block as usize][..], slot * 264);
+                let was = word(&image[block as usize][..], slot * 512);
                 assert_eq!(verdict == Verdict::Clean, was == target, "{slot}: {target}");
             }
-            if word(&image[block as usize][..], slot * 264) == 0 {
+            if word(&image[block as usize][..], slot * 512) == 0 {
                 continue;
             }
             let names: [&[u8]; 14] = [
@@ -435,19 +435,19 @@ fn slots() {
                 b"\x01 ",
             ];
             for name in names.into_iter().step_by(if cfg!(miri) { 7 } else { 1 }) {
-                let poked = poke(&image, block, slot * 264 + 4, name);
+                let poked = poke(&image, block, slot * 512 + 4, name);
                 let verdict = try_one(format!("{slot} is called {name:?}"), &poked);
                 let is_good = &name[1..] == b" ";
                 assert_eq!(verdict == Verdict::Clean, is_good, "{name:?}");
             }
             let mut long = vec![255];
             long.extend([b'n'; 255]);
-            let poked = poke(&image, block, slot * 264 + 4, &long);
+            let poked = poke(&image, block, slot * 512 + 4, &long);
             assert_eq!(try_one(format!("{slot} is 255 long"), &poked), Verdict::Clean);
         }
         if ino != 1 {
-            let tail = poke(&image, block, 15 * 264, &[0xFF; 136]);
-            try_one("the rest of the block".to_string(), &tail);
+            let tail = poke(&image, block, 7 * 512 + 264, &[0xFF; 248]);
+            try_one("the rest of a slot".to_string(), &tail);
         }
     }
     std::println!("slots: {tally:?}");
