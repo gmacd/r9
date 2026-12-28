@@ -49,13 +49,15 @@ impl File {
     }
 
     /// Read once into `buf`, and return the number of bytes, 0 at the end of the
-    /// file.  Buffered output is written first.
+    /// file.  Buffered output is written first.  A note that the program handles ends
+    /// this with the error `interrupted`.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
         output::flush();
         syscall::read(self.0, buf).ok_or_else(last_error)
     }
 
-    /// Write all of `bytes` at once, after buffered output.
+    /// Write all of `bytes` at once, after buffered output.  A note that the program
+    /// handles does not end this.
     pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
         output::flush();
         write_whole(self.0, bytes, -1)
@@ -160,11 +162,18 @@ fn whole_stat(read: impl FnOnce(&mut [u8]) -> Option<usize>) -> Result<OwnedStat
     Ok(OwnedStat::from(&Stat::decode(&record[..len])?))
 }
 
+/// The error for a call that a note, or a kill, ended.
+const ERR_INTERRUPTED: &str = "interrupted";
+
 /// Write all of `bytes` to `fd`, at `offset`, or where the file is when that is
-/// -1.
+/// -1.  A write that fails for a note has written nothing, and the program goes on
+/// only when it has handled the note, so the write is tried again.
 pub(crate) fn write_whole(fd: u64, mut bytes: &[u8], mut offset: i64) -> Result<(), Error> {
     while !bytes.is_empty() {
-        let count = syscall::pwrite(fd, bytes, offset).ok_or_else(last_error)?;
+        let count = match syscall::pwrite(fd, bytes, offset).ok_or_else(last_error) {
+            Err(err) if err == ERR_INTERRUPTED => continue,
+            result => result?,
+        };
         if count == 0 {
             return Err("nothing was written".into());
         }

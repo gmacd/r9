@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{Dir, Error, File, Forked, OREAD, Process, last_error, syscall};
+use crate::{Dir, Error, File, Forked, OREAD, Process, RFNOTEG, last_error, syscall};
 
 /// The error for a process that is not there any more.
 const ERR_GONE: &str = "process does not exist";
@@ -16,10 +16,16 @@ const STATUS_LEN: usize = 256;
 /// longest when it is a note.
 const WAIT_LEN: usize = 20 + 1 + 96;
 
-/// Make a child process, with [`RFPROC`](crate::RFPROC) in `flags`, or change what
-/// this one shares.  A child has no error reported and no output buffered.
+/// Make a child process, with [`RFPROC`](crate::RFPROC) in `flags`.  A child has no error
+/// reported and no output buffered.
 pub fn fork(flags: u64) -> Result<Forked, Error> {
     syscall::rfork(flags).ok_or_else(last_error)
+}
+
+/// Leave the note group this process is in for a new one, which its later children are
+/// in too.
+pub fn new_note_group() -> Result<(), Error> {
+    syscall::rfork(RFNOTEG).map(|_| ()).ok_or_else(last_error)
 }
 
 /// A child that has ended, and its status, which is empty for success.

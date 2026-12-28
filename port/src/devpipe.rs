@@ -348,8 +348,8 @@ impl Dev for Pipes {
             }
             Ok(written)
         });
-        if let (Err(ERR_CLOSED), Some(me)) = (written, crate::proc::up()) {
-            let _ = note::post(me, &note::CLOSED_PIPE);
+        if written == Err(ERR_CLOSED) {
+            note::post_own(&note::CLOSED_PIPE);
         }
         written
     }

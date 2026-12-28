@@ -1,7 +1,7 @@
 //! The checks of notes: what a handler sees and does, what the program finds after it,
 //! and what a program without one ends with.
 
-use super::interrupt::{child, wait_asleep};
+use super::interrupt::{self, wait_asleep};
 use super::*;
 
 /// How long a sleep or an alarm that must not come to its end is: an hour.
@@ -17,13 +17,26 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static HANDLER_READS: AtomicU64 = AtomicU64::new(BAD_FD);
 static HANDLER_WRITES: AtomicU64 = AtomicU64::new(BAD_FD);
 
-/// Have a write to a closed pipe only fail, in this process and those forked from it.
-pub fn ignore_closed_pipes() {
-    expect(libr9::on_note(|note| note == libr9::NOTE_CLOSED_PIPE), "no room for a handler");
+/// Whether this process is init, or a child that has not said otherwise.
+static IS_INIT: AtomicBool = AtomicBool::new(true);
+
+/// Have init go on whatever note it gets, since the machine ends with it.  The children
+/// it forks here end for any note but that of a closed pipe.
+pub fn go_on() {
+    let ignore = |note: &str| IS_INIT.load(Ordering::Relaxed) || note == libr9::NOTE_CLOSED_PIPE;
+    expect(libr9::on_note(ignore), "no room for a handler");
 }
 
-/// Run every check.
-pub fn check() {
+/// A child, made with `flags`, that does `blocks`, which must not return.
+fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
+    interrupt::child(flags, || {
+        IS_INIT.store(false, Ordering::Relaxed);
+        blocks()
+    })
+}
+
+/// Run every check.  The pid of init is `own`.
+pub fn check(own: u64) {
     check_running();
     check_read();
     check_uncaught();
@@ -35,6 +48,9 @@ pub fn check() {
     check_wrong_handlers();
     check_closed_pipe();
     check_kill();
+    check_own_note();
+    check_write_goes_on();
+    check_init(own);
 }
 
 /// End init, saying that `what` went wrong, unless `is_right`.
@@ -54,7 +70,13 @@ fn send(pid: u64, file: &str, note: &str) {
 
 /// Wait for a child, which must end with `status`.
 fn collect(status: &str) {
-    match libr9::wait() {
+    let ended = loop {
+        match libr9::wait() {
+            Err(err) if err == "interrupted" => {}
+            ended => break ended,
+        }
+    };
+    match ended {
         Ok(ended) if ended.status == status => {}
         Ok(ended) => {
             libr9::eprintln!("init: notes: {:?} and not {status:?}", ended.status);
@@ -162,7 +184,8 @@ fn check_alarm() {
 /// A note to a group gets to all that are in it but the one that sends it, and to
 /// nobody else.
 fn check_group() {
-    child(libr9::RFFDG | libr9::RFNOTEG, || {
+    child(libr9::RFFDG, || {
+        expect(libr9::new_note_group().is_ok(), "no new note group was made");
         libr9::notify(None);
         let pids = [(); 2].map(|_| child(libr9::RFFDG, block));
         pids.into_iter().for_each(wait_asleep);
@@ -311,4 +334,59 @@ fn check_kill() {
     statuses.sort();
     expect(statuses == ["", "hangup"], "kill did not send its note");
     libr9::println!("notes: kill ok");
+}
+
+/// A handler that writes to a closed pipe, which sends the note it handles, ends the
+/// program and is not called again.
+fn check_own_note() {
+    let (r, w) = pipe();
+    expect(libr9::close(r), "a close failed");
+    HANDLER_WRITES.store(w, Ordering::Relaxed);
+    child(libr9::RFFDG, || {
+        let write = |_: &str| libr9::write(HANDLER_WRITES.load(Ordering::Relaxed), b"x").is_none();
+        expect(libr9::on_note(write), "a child did not start");
+        write("");
+    });
+    collect(libr9::NOTE_CLOSED_PIPE);
+    expect(libr9::close(w), "a close failed");
+    libr9::println!("notes: own note in a handler ok");
+}
+
+/// How many bytes are written to a pipe that has room for a few of them.
+const LONG_WRITE: usize = 40_000;
+
+/// Handled notes in the middle of buffered writes lose and repeat no byte of them.
+fn check_write_goes_on() {
+    let (r, w) = pipe();
+    let nth = |i: usize| (i % 251) as u8;
+    let pid = child(libr9::RFFDG, || {
+        expect(libr9::on_note(count), "a child did not start");
+        let mut out = libr9::Output::new(libr9::File::from_fd(w));
+        (0..LONG_WRITE).for_each(|i| out.write(&[nth(i)]));
+        drop(out);
+        libr9::exits(if COUNT.load(Ordering::Relaxed) == 3 { "written" } else { "miscounted" })
+    });
+    expect(libr9::close(w), "a close failed");
+    for _ in 0..3 {
+        wait_asleep(pid);
+        send(pid, "note", "count");
+    }
+    let (mut got, mut buf) = (0, [0; 512]);
+    while let Some(len @ 1..) = libr9::read(r, &mut buf) {
+        expect(buf[..len].iter().enumerate().all(|(i, &b)| b == nth(got + i)), "a byte is wrong");
+        got += len;
+    }
+    expect(got == LONG_WRITE && libr9::close(r), "a write was not whole");
+    collect("written");
+    libr9::println!("notes: write goes on ok");
+}
+
+/// A stray note does not end init, whose pid is `own`.
+fn check_init(own: u64) {
+    child(libr9::RFFDG, || {
+        send(own, "note", "interrupt");
+        libr9::exits("sent")
+    });
+    collect("sent");
+    libr9::println!("notes: init goes on ok");
 }

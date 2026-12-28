@@ -17,6 +17,14 @@
 //! is ending, or is marked to die with [`ERR_GONE`].  A process that ends gives its
 //! [`Notes`] up first, and its alarm with them.
 //!
+//! An alarm that finds the queue full stays set, so the next tick tries again.
+//!
+//! A note that the process itself causes, by a write to a closed pipe, is sent with
+//! [`post_own`].  While a handler runs that note cannot wait: the handler would be
+//! called for it again and again, each time causing the next.  It is kept as the end of
+//! the process instead, which counts as a mark to die from then on and is carried out
+//! at the next way to user mode, with the note as the status.
+//!
 //! # Delivery
 //!
 //! A note is delivered by the process it is for, never by the sender, in
@@ -64,7 +72,11 @@ pub const NNOTE: usize = 5;
 /// The error string for a note to a process that has [`NNOTE`] waiting.
 pub const ERR_FULL: &str = "note queue full";
 
-/// The error string for a note that is empty or not text.
+/// The most bytes a note is made of.  A longer write would come in several, each of
+/// them a note.
+const SOURCE_LEN: usize = 4 * NOTE_LEN;
+
+/// The error string for a note that is empty, far too long, or not text.
 pub const ERR_BADNOTE: &str = "bad note";
 
 /// The error string for a [`noted`] with no handler running.
@@ -102,11 +114,12 @@ impl Note {
     }
 
     /// The note in `bytes`, which ends at a NUL or with them, and is cut to
-    /// [`NOTE_LEN`] bytes, at a whole character.
+    /// [`NOTE_LEN`] bytes, at a whole character.  More than [`SOURCE_LEN`] bytes are no
+    /// note.
     pub fn new(bytes: &[u8]) -> crate::Result<Note> {
         let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
         match core::str::from_utf8(&bytes[..end]) {
-            Ok(text) if !text.is_empty() => {
+            Ok(text) if !text.is_empty() && bytes.len() <= SOURCE_LEN => {
                 Ok(Note::of(&text[..text.floor_char_boundary(NOTE_LEN)]))
             }
             _ => Err(ERR_BADNOTE),
@@ -128,7 +141,7 @@ impl Note {
 /// What a user process has for notes: the address of its handler or 0, the notes that
 /// wait, the oldest first, and the time its alarm goes off.  While the handler runs
 /// there are also the note it was given, and the user context and the error string to
-/// go back to.
+/// go back to, and the note it caused itself, which ends the process.
 pub(crate) struct Notes {
     handler: usize,
     waiting: [Note; NNOTE],
@@ -138,6 +151,7 @@ pub(crate) struct Notes {
     current: Note,
     context: UserContext,
     errstr: ErrStr,
+    fatal: Option<Note>,
 }
 
 impl Notes {
@@ -154,6 +168,7 @@ impl Notes {
             current: Note::EMPTY,
             context: UserContext::empty(),
             errstr: ErrStr::new(),
+            fatal: None,
         });
         // SAFETY: the whole of it has just been written.
         Ok(unsafe { new.assume_init() })
@@ -177,6 +192,11 @@ impl Notes {
     /// Whether a note is to be delivered.
     pub(super) fn is_due(&self) -> bool {
         self.count > 0 && !self.is_handling
+    }
+
+    /// Whether the process caused itself a note that ends it.
+    pub(super) fn is_fatal(&self) -> bool {
+        self.fatal.is_some()
     }
 
     /// Put `note` after those that wait.
@@ -207,7 +227,7 @@ fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> R {
 /// Send `note` to the process in the slot `idx`, and end its sleep.
 fn post_in(table: &mut Table, idx: usize, note: &Note) -> crate::Result<()> {
     let proc = &mut table.procs[idx];
-    if !proc.is_live() || proc.dying {
+    if !proc.is_live() || proc.is_dying() {
         return Err(ERR_GONE);
     }
     if proc.aspace.is_none() {
@@ -228,6 +248,22 @@ pub fn post(pid: Pid, note: &Note) -> crate::Result<()> {
     with_table(|table| {
         let idx = live_slot(table, pid)?;
         post_in(table, idx, note)
+    })
+}
+
+/// Send the running process `note`, which it caused itself.  When its handler runs, the
+/// process ends with the note at its next way to user mode.  One whose queue is full
+/// does without the note, and so does a kernel process.
+pub fn post_own(note: &Note) {
+    let Some(me) = up() else {
+        return;
+    };
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("note: process has no slot");
+        match table.procs[idx].notes.as_mut().filter(|notes| notes.is_handling) {
+            Some(notes) => notes.fatal = Some(*note),
+            None => drop(post_in(table, idx, note)),
+        }
     })
 }
 
@@ -296,12 +332,15 @@ pub fn set_alarm(ms: u64) -> u64 {
     })
 }
 
-/// Send `alarm` to the process in the slot `idx` when its alarm goes off by `now`.
-/// One that finds the queue full is lost.  The clock tick calls this.
+/// Send `alarm` to the process in the slot `idx` when its alarm goes off by `now`.  One
+/// that finds the queue full stays set.  The clock tick calls this.
 pub(crate) fn ring(table: &mut Table, idx: usize, now: u64) {
-    let notes = table.procs[idx].notes.as_mut();
-    if notes.is_some_and(|notes| notes.alarm.take_if(|at| *at <= now).is_some()) {
-        let _ = post_in(table, idx, &ALARM_NOTE);
+    let alarm = table.procs[idx].notes.as_ref().and_then(|notes| notes.alarm);
+    if alarm.is_some_and(|at| at <= now)
+        && post_in(table, idx, &ALARM_NOTE) != Err(ERR_FULL)
+        && let Some(notes) = &mut table.procs[idx].notes
+    {
+        notes.alarm = None;
     }
 }
 
@@ -313,12 +352,13 @@ enum Next {
 }
 
 /// End the running process when [`kill`] has marked it to die, with `killed` as its
-/// status, or when it has a note and no handler, with that; and have a handler called
-/// for the oldest note, by changing `frame`, the machine's handle to what the return to
-/// user mode restores.  Every way to user mode calls this with interrupts masked, and keeps
-/// them masked until user mode is entered.  One that restores no frame gives `None`,
-/// and the handler is called at the next that does.  The caller holds no lock,
-/// and nothing on its stack that must be released, as [`user_died`] says.
+/// status, or when its handler caused a note or it has one and no handler, with that;
+/// and have a handler called for the oldest note, by changing `frame`, the machine's
+/// handle to what the return to user mode restores.  Every way to user mode calls this
+/// with interrupts masked, and keeps them masked until user mode is entered.  One that
+/// restores no frame gives `None`, and the handler is called at the next that does.
+/// The caller holds no lock, and nothing on its stack that must be released, as
+/// [`user_died`] says.
 pub fn before_user(frame: Option<usize>) {
     if up().is_none() {
         return;
@@ -326,6 +366,9 @@ pub fn before_user(frame: Option<usize>) {
     let next = with_me(|proc| {
         if proc.dying {
             return Next::End(DeathReason::from_bytes(b"killed"));
+        }
+        if let Some(note) = proc.notes.as_mut().and_then(|notes| notes.fatal.take()) {
+            return Next::End(note.reason());
         }
         match proc.notes.as_mut().filter(|notes| notes.is_due()) {
             Some(notes) if notes.handler == 0 => Next::End(notes.take().reason()),

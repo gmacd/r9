@@ -8,15 +8,18 @@ use crate::arch::{TestFrame, at_next_switch, at_test_entry, preempt_after, set_t
 use crate::chan::Chan;
 use crate::dev::{ERR_BADARG, ERR_INTERRUPTED, ERR_PERM};
 use crate::devmnt::tests::{jam, resume, server, stall_in_request};
-use crate::proc::note::{ERR_BADNOTE, ERR_FULL, ERR_NOT_HANDLING, NNOTE, before_user, group};
+use crate::proc::note::{ERR_BADNOTE, ERR_FULL, ERR_NOT_HANDLING, NNOTE, Note, before_user, group};
 use crate::proc::tests::load::program;
 use crate::proc::tests::set_running;
 use crate::proc::{ERR_GONE, Pid, end_for_test, is_asleep, kproc, status_for_test, up};
 use crate::segment::UZERO;
 use crate::sleep::{Rendez, Wait, timer_tick};
+use ninep::msg::T;
 use std::boxed::Box;
+use std::cell::Cell;
 use std::format;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 
 /// The handler of the tests, which nothing runs.
 const HANDLER: u64 = 0x1_2340;
@@ -301,6 +304,9 @@ fn a_note_is_text() {
         assert_eq!(send(me, "note", bad), Err(ERR_BADNOTE));
         assert_eq!(send(me, "notepg", bad), Err(ERR_BADNOTE));
     }
+    for file in ["note", "notepg"] {
+        assert_eq!(send(me, file, &[b'a'; 4 * NOTE_LEN + 1]), Err(ERR_BADNOTE));
+    }
     let long = format!("a{}", "\u{e9}".repeat(NOTE_LEN));
     for (sent, text) in [("cut\0\u{e9}", "cut"), ("line\n", "line\n"), (&long, &long[..127])] {
         note(me, sent);
@@ -433,7 +439,7 @@ fn a_note_group_gets_a_note() {
 }
 
 /// A child has the handler and none of the notes.  When it is made in a handler it is in
-/// that handler, and goes back to what that interrupted.
+/// that handler, and goes back to what that interrupted, with the error string of then.
 #[test]
 fn a_child_has_the_handler() {
     let _lock = crate::proc::lock_for_test();
@@ -444,8 +450,12 @@ fn a_child_has_the_handler() {
     let child = fork(0);
     assert!(!crate::proc::has_note_for_test(child));
 
+    call(CLOSE, 9);
+    let error = last_error();
     let mut frame = program_in(&mut page);
     go_back(&mut frame);
+    noted_call(&mut frame, 2);
+    assert_ne!(last_error(), error);
     let within = fork(0);
     let own = frame;
     for (pid, runs) in [(child, false), (within, true)] {
@@ -453,6 +463,7 @@ fn a_child_has_the_handler() {
         let mut frame = own;
         assert_eq!(noted_call(&mut frame, NCONT) != ERR, runs);
         assert_eq!(frame == program_in(&mut page), runs);
+        assert_eq!(last_error() == error, runs);
     }
 }
 
@@ -577,8 +588,112 @@ fn a_killable_sleep_ignores_a_note() {
     assert!(!POINT.is_sleeping());
 }
 
-/// A write that fails because nobody reads the pipe sends the writer a note, and one that
-/// the pipe has taken some of does not.
+/// A note a handler causes itself ends the process with it, whatever other note comes
+/// meanwhile, and the handler is not entered again.
+#[test]
+fn an_own_note_in_a_handler_ends_the_process() {
+    let _lock = crate::proc::lock_for_test();
+    for after in 0.. {
+        let mut page = UserPage::new(1024);
+        let me = start(&mut page);
+        let at = page.as_mut_ptr() as u64;
+        call(NOTIFY, HANDLER);
+        call(PIPE, at);
+        call(CLOSE, 0);
+        let write = || dispatch(PWRITE, [1, at, 8, 0, 0, 0], 0);
+        write();
+        let mut frame = program_in(&mut page);
+        go_back(&mut frame);
+        assert_eq!(given(&page, &frame), NOTE_CLOSED_PIPE);
+        let other = move || {
+            let _ = crate::proc::note::post(me, &Note::new(b"other").expect("text"));
+        };
+        let (written, cut) = preempt_after(after, other, write);
+        set_running(me);
+        failed_with(written, crate::devpipe::ERR_CLOSED);
+        assert_eq!(send(me, "note", b"later"), Err(ERR_GONE));
+        failed_with(call(SLEEP, 50), ERR_INTERRUPTED);
+        assert_eq!(dies(|| go_back(&mut frame)), NOTE_CLOSED_PIPE);
+        if !cut {
+            assert!(after > 1);
+            return;
+        }
+    }
+}
+
+/// An alarm that goes off while the queue is full comes when there is room.
+#[test]
+fn an_alarm_waits_for_room() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(1024);
+    let me = start(&mut page);
+    call(NOTIFY, HANDLER);
+    let mut frame = program_in(&mut page);
+    note(me, "first");
+    go_back(&mut frame);
+    (0..NNOTE).for_each(|_| note(me, "held"));
+    set_test_monotonic_ns(0);
+    call(ALARM, 10);
+    for now in [10, 20] {
+        set_test_monotonic_ns(now * MS);
+        timer_tick();
+    }
+    for _ in 0..NNOTE {
+        noted_call(&mut frame, NCONT);
+        go_back(&mut frame);
+        assert_eq!(given(&page, &frame), "held");
+        timer_tick();
+    }
+    for text in [Some("alarm"), None] {
+        noted_call(&mut frame, NCONT);
+        timer_tick();
+        go_back(&mut frame);
+        assert_eq!((frame.pc == HANDLER).then(|| given(&page, &frame)).as_deref(), text);
+    }
+    set_test_monotonic_ns(0);
+}
+
+/// A process that ends takes no note while its files close.
+#[test]
+fn the_notes_go_before_the_files() {
+    in_a_process(|page, conn| {
+        let me = up().expect("a process");
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        assert_ne!(path_call(page, OPEN, b"/bin/f1", [OREAD, 0]), ERR);
+        let sent = Rc::new(Cell::new(None));
+        let seen = Rc::clone(&sent);
+        let script = move |_, request: &T| {
+            if matches!(request, T::Clunk { .. }) {
+                seen.set(Some(crate::proc::note::post(me, &crate::proc::note::CLOSED_PIPE)));
+            }
+            None
+        };
+        server(conn, |server| server.script = Some(Box::new(script)));
+        crate::proc::close_files_for_test(me);
+        assert_eq!(sent.get(), Some(Err(ERR_GONE)));
+    });
+}
+
+/// Who uses a connection whose other end has closed gets the error and no note: it did
+/// not write to a pipe.
+#[test]
+fn a_dead_connection_sends_no_note() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(64);
+    let me = start(&mut page);
+    let (near, far) = crate::devpipe::make().expect("a free slot");
+    drop(far);
+    let wire = crate::dev::connection(&near).expect("a pipe");
+    for wait in [Wait::Interruptible, Wait::Killable] {
+        assert_eq!(wire.send(&near, b"message", wait), Err(crate::devpipe::ERR_CLOSED));
+    }
+    assert_eq!(wire.offer(&near, b"message"), Err(crate::devpipe::ERR_CLOSED));
+    assert_eq!(wire.offer_spare(&near, b"message"), Err(crate::devpipe::ERR_CLOSED));
+    assert!(!crate::proc::has_note_for_test(me));
+}
+
+/// A write that fails because nobody reads the pipe sends the writer one note, and one
+/// that the pipe has taken some of before its other end closed sends none.
 #[test]
 fn a_closed_pipe_notes_the_writer() {
     let _lock = crate::proc::lock_for_test();
@@ -593,6 +708,29 @@ fn a_closed_pipe_notes_the_writer() {
     failed_with(write(8), crate::devpipe::ERR_CLOSED);
     let mut frame = program_in(&mut page);
     assert_eq!(dies(|| go_back(&mut frame)), NOTE_CLOSED_PIPE);
+
+    let me = start(&mut page);
+    call(NOTIFY, HANDLER);
+    assert_eq!(call(PIPE, at), 0);
+    (0..IOUNIT / 1024 - 1).for_each(|_| assert_eq!(write(1024), 1024));
+    assert_eq!(write(1016), 1016);
+    let reader = crate::proc::current_fds().expect("descriptors").get(0).expect("it is open");
+    assert_eq!(call(CLOSE, 0), 0);
+    at_next_switch(move || {
+        assert!(is_asleep(me));
+        drop(reader);
+        assert!(!is_asleep(me), "it sleeps on");
+        set_running(me);
+    });
+    assert_eq!(write(16), 8);
+    assert!(!crate::proc::has_note_for_test(me));
+
+    failed_with(write(16), crate::devpipe::ERR_CLOSED);
+    let mut frame = program_in(&mut page);
+    go_back(&mut frame);
+    assert_eq!(given(&page, &frame), NOTE_CLOSED_PIPE);
+    noted_call(&mut frame, NCONT);
+    assert!(!crate::proc::has_note_for_test(me));
 }
 
 /// A note that comes at any point of the delivery of another is delivered after it, once.

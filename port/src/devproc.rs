@@ -21,10 +21,11 @@
 //!
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
-//! a NUL and cut to 128 bytes, and otherwise as it is, a newline too.  Both open to
-//! write only, by anybody.  `noteid` reads as the number of the group, in decimal, which
-//! is 0 for a kernel process, and nothing after it.  Of Plan 9's files, the read of
-//! `note` and the write of `noteid` are left out.
+//! a NUL and cut to 128 bytes, and otherwise as it is, a newline too.  A write of more
+//! than 512 bytes is refused.  Both open to write only, by anybody.  `noteid` reads as
+//! the number of the group, in decimal, which is 0 for a kernel process, and nothing
+//! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
+//! out.
 //!
 //! The device keeps no state.  A qid holds the pid, and every call looks the
 //! process up again, so a file outlives its process but then only fails.  A

@@ -29,7 +29,7 @@ mod ramfs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The value the third child writes to [`MARK`] for its grandchild: the
 /// grandchild checks it sees the value — the copy the fork made — and
@@ -150,7 +150,7 @@ const ECHO_PREFIX: &[u8] = b"echo: ";
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     libr9::println!("init: hello");
-    notes::ignore_closed_pipes();
+    notes::go_on();
     check_files();
     check_brk();
     check_heap();
@@ -167,7 +167,7 @@ extern "C" fn main() {
     check_ps_and_kill(own);
     ramfs::check();
     interrupt::check();
-    notes::check();
+    notes::check(own);
     check_namespace();
     check_watchdog();
     check_pci();

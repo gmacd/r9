@@ -378,12 +378,13 @@ impl Proc {
     /// true calls [`interrupt`](crate::sleep::interrupt) in the same hold of the
     /// table lock.
     pub(crate) fn must_wake(&self) -> bool {
-        self.dying || self.notes.as_ref().is_some_and(|notes| notes.is_due())
+        self.is_dying() || self.notes.as_ref().is_some_and(|notes| notes.is_due())
     }
 
-    /// Whether the process is marked to die.
+    /// Whether the process ends at its next way to user mode: it is marked to die, or
+    /// its note handler caused it a note.
     pub(crate) fn is_dying(&self) -> bool {
-        self.dying
+        self.dying || self.notes.as_ref().is_some_and(|notes| notes.is_fatal())
     }
 
     /// Whether the slot holds a process that has not ended.

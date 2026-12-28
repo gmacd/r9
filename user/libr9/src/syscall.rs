@@ -55,6 +55,9 @@ pub enum Forked {
 /// string until the error string mechanism, so there is nothing to say.
 /// Buffered output is written first, so that the child has none of it, and an
 /// error the parent has reported is not the child's.
+///
+/// Without [`RFPROC`] there is no child, and `Forked` has no word for that: such flags
+/// have functions of their own, as [`new_note_group`](crate::new_note_group).
 #[must_use]
 pub fn rfork(flags: u64) -> Option<Forked> {
     crate::output::flush();

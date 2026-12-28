@@ -6,10 +6,10 @@ use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 /// a zombie, and switch to the scheduler.  This never returns.  The machine
 /// calls this from the trap path when an exception from user mode that is
 /// not an interrupt ends the process, and [`note::before_user`] calls it when
-/// [`kill`] has marked the process to die or a note ends it.  The caller holds no lock and
-/// nothing the process must release, since its stack is never unwound.
-/// Interrupts are enabled here, whatever state the caller ran in, because
-/// closing the files may sleep.  Its notes go first, so none ends such a sleep.
+/// [`kill`] has marked the process to die or a note ends it.  The caller holds no
+/// lock and nothing the process must release, since its stack is never unwound.
+/// Interrupts are enabled here, whatever state the caller ran in, because closing
+/// the files may sleep.  Its notes go first, so none ends such a sleep.
 pub fn user_died(reason: DeathReason) -> ! {
     let pid = up().expect("user_died: no process to end");
     splx(IntrStatus::Enabled);
@@ -19,13 +19,12 @@ pub fn user_died(reason: DeathReason) -> ! {
     unreachable!("user_died: a dead process was scheduled again");
 }
 
-/// Take the notes, the file-descriptor group, the current directory, the name-space
-/// group and the environment group out of the running process `pid`, in one
-/// hold of the table lock, and drop them after releasing it.  A group's drop closes
-/// its files, a Chan's drop closes its device, and a name-space group's
-/// drop closes the Chans its mounts hold, and any of them may sleep, so
-/// the process does this while it is still running, with interrupts
-/// enabled, before [`die`] marks it.
+/// Take the notes, the file-descriptor group, the current directory, the
+/// name-space group and the environment group out of the running process `pid`, in
+/// one hold of the table lock, and drop them after releasing it.  A group's drop
+/// closes its files, a Chan's drop closes its device, and a name-space group's drop
+/// closes the Chans its mounts hold, and any of them may sleep, so the process does
+/// this while it is still running, with interrupts enabled, before [`die`] marks it.
 ///
 /// They drop in that order, the descriptors first.  A process that serves files
 /// holds its end of the connection as a descriptor: once that has closed, a

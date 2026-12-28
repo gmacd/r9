@@ -58,8 +58,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 /// pointer in x1.  The group is set before the process is queued, so it
 /// holds its descriptors when it first runs; a process made without one
 /// holds none.  The process starts at `/` as its current directory and
-/// with a fresh boot name space, an empty environment and a note group of its own.  The process is
-/// ready to run as soon as this returns.
+/// with a fresh boot name space, an empty environment and a note group of its
+/// own.  The process is ready to run as soon as this returns.
 /// Panics when the table, the kernel stacks or the heap are exhausted.
 pub fn uproc(
     name: &str,

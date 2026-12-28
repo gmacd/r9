@@ -67,6 +67,9 @@ init: note handler: cannot allocate or free
 notes: wrong handlers ok
 notes: closed pipe ok
 notes: kill ok
+notes: own note in a handler ok
+notes: write goes on ok
+notes: init goes on ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

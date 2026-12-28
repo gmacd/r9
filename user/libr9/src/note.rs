@@ -13,12 +13,15 @@
 //!   changed.  Doing so ends the program, with a line on descriptor 2 that says so.
 //! - Floating point is no more use there than anywhere: the kernel does not let a
 //!   program use its registers, so there are none to save.
-//! - Notes that come while it runs wait until it is done.
+//! - Notes that come while it runs wait until it is done, but one that it causes itself,
+//!   by a write to a closed pipe, ends the program.
 //!
 //! A system call that a note interrupts fails with `interrupted`, and the program goes
-//! on from there.  A write of [`Output`](crate::Output) that this happens to ends the
-//! program as any failed write does.  An exec forgets the handlers, and a fork keeps
-//! them.
+//! on from there.  A write of [`Output`](crate::Output), [`print`](crate::print()) or
+//! [`File::write`](crate::File::write) is tried again then, and loses and repeats
+//! nothing.  A read of [`File`](crate::File) or [`Input`](crate::Input) is not: it gives
+//! the error, so that a shell can give up its line for an `interrupt`.  An exec forgets
+//! the handlers, and a fork keeps them.
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
