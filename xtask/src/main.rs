@@ -96,8 +96,11 @@ impl Machine {
     }
 }
 
-fn machine_qemu_args(machine: Machine) -> &'static [&'static str] {
-    match machine {
+/// QEMU's arguments for `machine`, with the raw image `disk`, if there is one, as the block
+/// device of a `virt`.  Its virtio transports are of the current version, not the legacy
+/// one that is QEMU's default.
+fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>> {
+    let args: &[&str] = match machine {
         Machine::Virt => &[
             "-M",
             "virt,gic-version=2",
@@ -107,6 +110,8 @@ fn machine_qemu_args(machine: Machine) -> &'static [&'static str] {
             "1G",
             "-serial",
             "stdio",
+            "-global",
+            "virtio-mmio.force-legacy=false",
             "-device",
             "ramfb",
         ],
@@ -120,7 +125,17 @@ fn machine_qemu_args(machine: Machine) -> &'static [&'static str] {
             "-serial",
             "stdio",
         ],
+    };
+    let mut args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+    if let Some(disk) = disk {
+        if machine != Machine::Virt {
+            return Err("only the virt machine takes a disk".into());
+        }
+        let file = disk.replace(',', ",,");
+        args.extend(["-drive".into(), format!("if=none,file={file},format=raw,id=d0")]);
+        args.extend(["-device".into(), "virtio-blk-device,drive=d0".into()]);
     }
+    Ok(args)
 }
 
 struct RustupState {
@@ -178,6 +193,36 @@ impl RustupState {
             _ => arch,
         }
     }
+}
+
+/// The commands `qemu` and `qemu-args`.
+fn qemu_commands() -> [clap::Command; 2] {
+    [
+        clap::Command::new("qemu").about("Run r9 under QEMU").args(&[
+            clap::arg!(--release "Build a release version").conflicts_with("debug"),
+            clap::arg!(--debug "Build a debug version").conflicts_with("release"),
+            clap::arg!(--arch <arch> "Target architecture")
+                .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+            clap::arg!(--machine <machine> "QEMU machine")
+                .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                .default_value("virt"),
+            clap::arg!(--disk <file> "Raw disk image for the virt machine"),
+            clap::arg!(--gdb "Wait for gdb connection on start"),
+            clap::arg!(--kvm "Run with KVM"),
+            clap::arg!(--verbose "Print commands"),
+            clap::arg!(--"trace-interrupts" "Add -d int to the QEMU arguments"),
+            clap::arg!(--dump_dtb <file> "Dump the DTB from QEMU to a file")
+                .value_parser(clap::value_parser!(String)),
+        ]),
+        clap::Command::new("qemu-args").about("Print the QEMU arguments for a machine").args(&[
+            clap::arg!(--arch <arch> "Target architecture")
+                .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+            clap::arg!(--machine <machine> "QEMU machine")
+                .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                .default_value("virt"),
+            clap::arg!(--disk <file> "Raw disk image for the virt machine"),
+        ]),
+    ]
 }
 
 fn main() {
@@ -251,34 +296,7 @@ fn main() {
             clap::arg!(--json "Output messages as json"),
             clap::arg!(--verbose "Print commands"),
         ]))
-        .subcommand(
-            clap::Command::new("qemu").about("Run r9 under QEMU").args(&[
-                clap::arg!(--release "Build a release version").conflicts_with("debug"),
-                clap::arg!(--debug "Build a debug version").conflicts_with("release"),
-                clap::arg!(--arch <arch> "Target architecture")
-                    .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
-                clap::arg!(--machine <machine> "QEMU machine")
-                    .value_parser(clap::builder::EnumValueParser::<Machine>::new())
-                    .default_value("virt"),
-                clap::arg!(--gdb "Wait for gdb connection on start"),
-                clap::arg!(--kvm "Run with KVM"),
-                clap::arg!(--verbose "Print commands"),
-                clap::arg!(--"trace-interrupts" "Add -d int to the QEMU arguments"),
-                clap::arg!(--dump_dtb <file> "Dump the DTB from QEMU to a file")
-                    .value_parser(clap::value_parser!(String)),
-            ]),
-        )
-        .subcommand(
-            clap::Command::new("qemu-args").about("Print the QEMU arguments for a machine").args(
-                &[
-                    clap::arg!(--arch <arch> "Target architecture")
-                        .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
-                    clap::arg!(--machine <machine> "QEMU machine")
-                        .value_parser(clap::builder::EnumValueParser::<Machine>::new())
-                        .default_value("virt"),
-                ],
-            ),
-        )
+        .subcommands(qemu_commands())
         .subcommand(
             clap::Command::new("mkfs").about("Makes an image of a file system").args(&[
                 clap::arg!(<image> "The file to make").value_parser(clap::value_parser!(PathBuf)),
@@ -314,10 +332,8 @@ fn main() {
             s1.run().and_then(|_| s2.run()).and_then(|_| s3.run())
         }
         Some(("qemu-args", m)) => match Arch::from(m) {
-            Arch::Aarch64 => {
-                println!("{}", machine_qemu_args(Machine::from(m)).join(" "));
-                Ok(())
-            }
+            Arch::Aarch64 => machine_qemu_args(Machine::from(m), disk(m))
+                .map(|args| println!("{}", args.join(" "))),
             _ => Err("qemu-args is only supported for aarch64".into()),
         },
         Some(("netboot", m)) => NetbootStep::new(m).and_then(|s3| {
@@ -733,9 +749,15 @@ impl DistStep {
     }
 }
 
+/// The disk image that the arguments name.
+fn disk(matches: &clap::ArgMatches) -> Option<&str> {
+    matches.get_one::<String>("disk").map(String::as_str)
+}
+
 struct QemuStep {
     arch: Arch,
     machine: Machine,
+    disk: Option<String>,
     profile: Profile,
     wait_for_gdb: bool,
     kvm: bool,
@@ -748,6 +770,7 @@ impl QemuStep {
     fn new(matches: &clap::ArgMatches) -> Self {
         let arch = Arch::from(matches);
         let machine = Machine::from(matches);
+        let disk = disk(matches).map(String::from);
         let profile = Profile::from(matches);
         let wait_for_gdb = matches.get_flag("gdb");
         let kvm = matches.get_flag("kvm");
@@ -760,7 +783,17 @@ impl QemuStep {
         let trace_interrupts = matches.get_flag("trace-interrupts");
         let verbose = verbose(matches);
 
-        Self { arch, machine, profile, wait_for_gdb, kvm, dump_dtb, trace_interrupts, verbose }
+        Self {
+            arch,
+            machine,
+            disk,
+            profile,
+            wait_for_gdb,
+            kvm,
+            dump_dtb,
+            trace_interrupts,
+            verbose,
+        }
     }
 
     fn run(self) -> Result<()> {
@@ -771,12 +804,15 @@ impl QemuStep {
         if self.kvm && self.arch != Arch::X86_64 {
             return Err("KVM only supported under x86-64".into());
         }
+        if self.disk.is_some() && self.arch != Arch::Aarch64 {
+            return Err("--disk is only supported for aarch64".into());
+        }
 
         match self.arch {
             Arch::Aarch64 => {
                 let mut cmd = Command::new(qemu_system);
 
-                cmd.args(machine_qemu_args(self.machine));
+                cmd.args(machine_qemu_args(self.machine, self.disk.as_deref())?);
                 cmd.arg("-display").arg("none");
                 cmd.arg("-monitor").arg("none");
 

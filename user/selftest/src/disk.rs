@@ -1,130 +1,210 @@
-//! The checks of `diskfs`, the file server of a disk, on a file in `/tmp` that stands for
-//! one.  Each prints a line, and nothing is left.
+//! The checks of the disk, `/dev/sd0`, for a machine that has one: the image that
+//! `spike/boot-check.sh` makes, whose first and last sectors begin with a line that says so.
+//! They write between the two.
 
-use alloc::{format, vec};
+use alloc::{vec, vec::Vec};
 
-use libr9::{File, Stat, path_stat};
+use libr9::File;
 
-use crate::commands;
-use crate::harness::{capture, expect, read_file, remove_all, write_file};
+use super::*;
+use crate::harness::expect;
+use crate::interrupt::child;
 
-const DISKFS: &str = "/boot/bin/diskfs";
+/// The files of the disk.
+const DATA: &str = "/dev/sd0/data";
+const CTL: &str = "/dev/sd0/ctl";
 
-/// The file that is the disk.
-const IMAGE: &str = "/tmp/image";
+/// The image: its sectors, their bytes, and the lines in it.
+const SECTORS: usize = 32768;
+const SECTOR: usize = 512;
+const FIRST: &[u8] = b"r9 disk: first sector\n";
+const LAST: &[u8] = b"r9 disk: last sector\n";
 
-/// The bytes of a block.
-const BLOCK: usize = 4096;
+/// The writers that work at once, the pieces each writes, and the bytes of a piece, which
+/// no sector and no page is a multiple of.  The pieces of all take turns on the disk, so
+/// most sectors have two writers.
+const WRITERS: usize = 4;
+const PIECES: usize = 12;
+const PIECE: usize = 700;
 
-/// The bytes of the disk.
-const SIZE: u64 = 1024 * 1024;
+/// Where the checks write.
+const PATTERN_AT: usize = 3 * 4096 - 301;
+const WRITERS_AT: usize = 64 * 1024 + 77;
+const KILLED_AT: usize = 256 * 1024 + 9;
 
-/// Run every check.
+/// The processes killed at work on the disk, and those that read it at once afterwards,
+/// each this many times.  The kernel has places for as many requests as there are readers.
+const KILLED: usize = 12;
+const READERS: usize = 10;
+const READS: usize = 20;
+
+/// Run every check, or say that there is no disk.
 pub fn check() {
-    check_format();
-    check_serve();
-    check_commands();
-    check_repair();
-    remove_all(&[IMAGE]);
-}
-
-/// Expect `diskfs` with `args` to fail with `error` and print `errors` before that.
-#[track_caller]
-fn fails(args: &[&str], errors: &str, error: &str) {
-    let errors = format!("{errors}diskfs: {IMAGE}: {error}\n");
-    capture(DISKFS, args, b"").expect_error("", &errors, error);
-}
-
-/// A disk is formatted when it has no file system, or when that is forced.
-fn check_format() {
-    write_file(IMAGE, b"");
-    fails(&["-f", IMAGE], "", "disk too small");
-    let size = Stat { length: SIZE, ..Stat::unchanged() };
-    libr9::path_wstat(IMAGE, &size).unwrap_or_else(|err| libr9::fail(IMAGE, err));
-    fails(&[IMAGE], "", "not a file system");
-    capture(DISKFS, &["-f", IMAGE], b"").expect_ok("");
-    fails(&["-f", IMAGE], "", "has a file system already: -F replaces it");
-    capture(DISKFS, &["-F", IMAGE], b"").expect_ok("");
-    for args in [&[][..], &["-f"], &["-r", "-f", IMAGE], &["-s"], &[IMAGE, IMAGE]] {
-        let errors = "usage: diskfs [-r] [-s name] file | diskfs -f|-F file\n";
-        capture(DISKFS, args, b"").expect_error("", errors, "usage");
+    if libr9::path_stat("#S/sd0").is_err() {
+        return libr9::println!("disk: none");
     }
-    libr9::println!("diskfs: format ok");
+    check_files();
+    check_markers();
+    check_pattern();
+    check_end();
+    check_writers();
+    check_kill();
 }
 
-/// Start a server with `args` and mount what it posts as `name` on `/mnt`, with the post
-/// removed, so that it ends when it is unmounted.
-#[track_caller]
-fn mount(args: &[&str], name: &str) {
-    capture(DISKFS, args, b"").expect_ok("");
-    let post = format!("/srv/{name}");
-    capture("/boot/bin/mount", &["-c", &post, "/mnt"], b"").expect_ok("");
-    remove_all(&[&post]);
+/// The open `data`.
+fn open() -> File {
+    File::open(DATA, libr9::ORDWR).unwrap_or_else(|err| libr9::fail(DATA, err))
 }
 
-/// Unmount the disk and wait until its server has ended.
-#[track_caller]
-fn unmount() {
-    capture("/boot/bin/unmount", &["/mnt"], b"").expect_ok("");
-    let is_served = || {
-        let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-        processes.iter().any(|process| process.name == "diskfs")
+/// The `len` bytes at `at`, all of which must be there.
+fn read(disk: &File, at: usize, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    let mut got = 0;
+    while got < len {
+        match libr9::pread(disk.fd(), &mut bytes[got..], (at + got) as i64) {
+            Some(n) if n > 0 => got += n,
+            _ => libr9::fail(DATA, libr9::last_error()),
+        }
+    }
+    bytes
+}
+
+fn write(disk: &File, at: usize, bytes: &[u8]) {
+    disk.write_at(bytes, at as i64).unwrap_or_else(|err| libr9::fail(DATA, err));
+}
+
+/// `ctl` gives the geometry, and takes `flush` and nothing it doesn't know.
+fn check_files() {
+    let line = alloc::format!("geometry {SECTORS} {SECTOR}\n");
+    expect(harness::read_file(CTL) == line.as_bytes(), "the geometry is not the image's");
+    let ctl = File::open(CTL, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(CTL, err));
+    expect(ctl.write(b"flush").is_ok(), "the disk was not flushed");
+    expect(ctl.write(b"nonsense").is_err(), "ctl took a message it doesn't know");
+    let stat = libr9::path_stat(DATA).unwrap_or_else(|err| libr9::fail(DATA, err));
+    expect(stat.length == (SECTORS * SECTOR) as u64, "the length is not the image's");
+    libr9::println!("disk: ctl ok");
+}
+
+fn check_markers() {
+    let disk = open();
+    expect(read(&disk, 0, FIRST.len()) == FIRST, "the first sector is not the image's");
+    let last = read(&disk, (SECTORS - 1) * SECTOR, SECTOR);
+    expect(last.starts_with(LAST), "the last sector is not the image's");
+    libr9::println!("disk: markers ok");
+}
+
+/// Bytes that start and end inside a sector and cross pages come back, and those beside
+/// them stay as they were.
+fn check_pattern() {
+    const BESIDE: usize = 600;
+    let disk = open();
+    for (at, len) in [(PATTERN_AT, 9001), (PATTERN_AT + 20_000, 3), (32768, 4096)] {
+        let before = read(&disk, at - BESIDE, len + 2 * BESIDE);
+        let bytes: Vec<u8> = (0..len).map(|n| !before[BESIDE + n] ^ (n / 251) as u8).collect();
+        write(&disk, at, &bytes);
+        let after = read(&disk, at - BESIDE, len + 2 * BESIDE);
+        expect(after[BESIDE..BESIDE + len] == bytes, "what was written did not come back");
+        expect(
+            after[..BESIDE] == before[..BESIDE] && after[BESIDE + len..] == before[BESIDE + len..],
+            "a write changed what is beside it",
+        );
+    }
+    libr9::println!("disk: pattern ok");
+}
+
+/// A read that crosses the end is short, one after it gives nothing, and a write there
+/// fails.
+fn check_end() {
+    let disk = open();
+    let end = (SECTORS * SECTOR) as i64;
+    let mut buf = [0; 64];
+    expect(libr9::pread(disk.fd(), &mut buf, end - 10) == Some(10), "a read passed the end");
+    expect(libr9::pread(disk.fd(), &mut buf, end) == Some(0), "there was something at the end");
+    expect(
+        libr9::pwrite(disk.fd(), &buf, end).is_none() && last_error_is("past the end of the disk"),
+        "a write passed the end",
+    );
+    libr9::println!("disk: end ok");
+}
+
+/// Processes that write at once, to sectors they share, each find what they wrote, and so
+/// does their maker when all are done.
+fn check_writers() {
+    let piece_at = |writer, n| WRITERS_AT + (n * WRITERS + writer) * PIECE;
+    let piece = |writer: usize, n: usize| -> [u8; PIECE] {
+        core::array::from_fn(|i| (writer * 61 + n * 7 + i) as u8 | 1)
     };
-    while is_served() {
-        libr9::sleep(1);
+    let find_all = |disk: &File, writer| {
+        for n in 0..PIECES {
+            let is_whole = read(disk, piece_at(writer, n), PIECE) == piece(writer, n);
+            expect(is_whole, "what a writer wrote is not there");
+        }
+    };
+    for writer in 0..WRITERS {
+        child(libr9::RFFDG, || {
+            let disk = open();
+            for n in 0..PIECES {
+                write(&disk, piece_at(writer, n), &piece(writer, n));
+            }
+            find_all(&disk, writer);
+            libr9::exits("found");
+        });
     }
+    (0..WRITERS).for_each(|_| collect("found"));
+    let disk = open();
+    (0..WRITERS).for_each(|writer| find_all(&disk, writer));
+    libr9::println!("disk: writers ok");
 }
 
-/// What is written is there after the server has ended and another has checked the disk,
-/// with its time.
-fn check_serve() {
-    let data = vec![7; 60_000];
-    let old = Stat { mtime: 240_598_232, ..Stat::unchanged() };
-    mount(&[IMAGE], "tmpimage");
-    write_file("/mnt/large", &data);
-    write_file("/mnt/old", b"old");
-    write_file("/mnt/gone", b"gone");
-    libr9::path_wstat("/mnt/old", &old).unwrap_or_else(|err| libr9::fail("/mnt/old", err));
-    remove_all(&["/mnt/gone"]);
-    unmount();
-    mount(&["-s", "disk", IMAGE], "disk");
-    expect(read_file("/mnt/large") == data, "a file on a disk read back wrong");
-    let is_right =
-        path_stat("/mnt/old").is_ok_and(|stat| (stat.mtime, stat.length) == (old.mtime, 3));
-    expect(is_right, "a file on a disk lost its time or length");
-    expect(path_stat("/mnt/gone").is_err(), "a removed file was on the disk");
-    remove_all(&["/mnt/large", "/mnt/old"]);
-    unmount();
-    libr9::println!("diskfs: serve ok");
+/// Collect a child, which must exit with `want`.
+fn collect(want: &str) {
+    let mut buf = [0; AWAIT_BUF_LEN];
+    let msg = libr9::await_child(&mut buf);
+    expect(msg.is_some_and(|msg| exited_with(msg, want)), "a child did not end as it should");
 }
 
-/// Commands do on a disk what they do in memory.  All of them take a minute or more on a
-/// disk that is a file, so these are a few.
-fn check_commands() {
-    mount(&[IMAGE], "tmpimage");
-    commands::check_some_in("/mnt");
-    unmount();
-    libr9::println!("diskfs: commands ok");
-}
-
-/// A disk with something wrong is not served until it is repaired.  Here that is a block in
-/// use by nothing.
-fn check_repair() {
-    let bitmap = 2 * BLOCK;
-    let image = read_file(IMAGE);
-    let at = image[bitmap..].iter().position(|&byte| byte == 0).unwrap_or(0);
-    drop(image);
-    let marked = File::open(IMAGE, libr9::OWRITE);
-    let marked = marked.and_then(|file| file.write_at(&[1], (bitmap + at) as i64));
-    marked.unwrap_or_else(|err| libr9::fail(IMAGE, err));
-    let found = format!("diskfs: {IMAGE}: block {}: in use by nothing", 8 * at);
-    fails(&[IMAGE], &format!("{found}\n"), "needs a repair: -r does it");
-    let ran = capture(DISKFS, &["-r", IMAGE], b"");
-    ran.expect_error("", &format!("{found}: repaired\n"), "");
-    capture("/boot/bin/mount", &["/srv/tmpimage", "/mnt"], b"").expect_ok("");
-    remove_all(&["/srv/tmpimage"]);
-    unmount();
-    mount(&[IMAGE], "tmpimage");
-    unmount();
-    libr9::println!("diskfs: repair ok");
+/// Processes killed while they read or write the disk end, and it goes on.  Each says when
+/// it is at work and is killed at a later tick, wherever it is then.  A disk may be too fast
+/// for its process to be seen asleep.
+///
+/// Then many read at once, which ends if the kills left any place for a request.  It does
+/// not show that they left every one: a reader waits for a place, so fewer only make it
+/// slower.
+fn check_kill() {
+    let disk = open();
+    for round in 0..KILLED {
+        let pipe = File::pipe();
+        let (reader, writer) = pipe.unwrap_or_else(|err| libr9::fail("pipe", err));
+        let pid = child(libr9::RFFDG, || {
+            let disk = open();
+            read(&disk, KILLED_AT, 5000);
+            expect(writer.write(b"x").is_ok(), "a pipe was not written");
+            loop {
+                if round % 2 == 0 {
+                    write(&disk, KILLED_AT, &[round as u8; 5000]);
+                } else {
+                    read(&disk, KILLED_AT, 5000);
+                }
+            }
+        });
+        drop(writer);
+        expect(reader.read(&mut [0]) == Ok(1), "a child did not get to work");
+        libr9::sleep(1);
+        expect(write_ctl(pid, b"kill"), "a kill failed");
+        collect("killed");
+        write(&disk, KILLED_AT, &[0xaa; 1000]);
+        expect(read(&disk, KILLED_AT, 1000) == [0xaa; 1000], "the disk did not go on");
+    }
+    for _ in 0..READERS {
+        child(libr9::RFFDG, || {
+            let disk = open();
+            for _ in 0..READS {
+                let is_whole = read(&disk, KILLED_AT, 1000) == [0xaa; 1000];
+                expect(is_whole, "a reader after the kills found something else");
+            }
+            libr9::exits("found");
+        });
+    }
+    (0..READERS).for_each(|_| collect("found"));
+    libr9::println!("disk: kill ok");
 }

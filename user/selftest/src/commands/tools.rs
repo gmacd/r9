@@ -120,7 +120,8 @@ fn check_sleep() {
     libr9::println!("sleep: ok");
 }
 
-/// Where `tee` writes, and what ends it.
+/// Where `tee` writes, and what ends it.  An interrupt may come while `tee` still opens its
+/// file, so the file is empty before that.
 fn check_tee() {
     enter("/tmp/tee");
     let text = "one\ntwo\n".repeat(500);

@@ -85,6 +85,10 @@ touch: ok
 basename: ok
 pwd: ok
 lc: ok
+diskfs: format ok
+diskfs: serve ok
+diskfs: commands ok
+diskfs: repair ok
 rc: ok
 scripts: run ok
 scripts: refused ok
@@ -110,6 +114,7 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+disk: none
 fbtext: ok
 fbflip: 30 frames
 flip: ok

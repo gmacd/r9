@@ -1,7 +1,7 @@
 use core::arch::asm;
 
 use port::Result;
-use port::mem::{PhysRange, VirtRange};
+use port::mem::{PhysAddr, PhysRange, VirtRange};
 
 use crate::io::Mmio;
 use crate::vm::{PhysPageAllocator, VmTraitImpl};
@@ -135,6 +135,32 @@ pub fn map_uncached(range: PhysRange) -> Result<VirtRange> {
         println!("error:deviceutil:map_uncached:{pages} {err:?}");
         "failed to map uncached memory"
     })
+}
+
+/// Allocate `len` bytes of contiguous memory and map them for good, for a device that
+/// reads and writes memory through the caches.  They are not zeroed.
+pub fn alloc_coherent(len: usize) -> Result<(VirtRange, PhysRange)> {
+    const ANYWHERE: PhysAddr = PhysAddr::new(u64::MAX);
+    let pages = pagealloc::allocate_physrange(len, ANYWHERE).map_err(|err| {
+        println!("error:deviceutil:alloc_coherent:{err:?}");
+        "failed to allocate coherent memory"
+    })?;
+    let mapped = vm::with_kernel_pagetable(|page_table| {
+        vm::map_device_range(
+            page_table,
+            &mut PhysPageAllocator {},
+            &VmTraitImpl {},
+            pages,
+            vm::Entry::rw_kernel_data(),
+            vm::PageSize::Page4K,
+            vm::RootPageTableType::Kernel,
+        )
+    });
+    let range = mapped.map_err(|err| {
+        println!("error:deviceutil:alloc_coherent:{pages} {err:?}");
+        "failed to map coherent memory"
+    })?;
+    Ok((range, pages))
 }
 
 /// Map a buffer to device memory

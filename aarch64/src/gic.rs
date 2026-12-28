@@ -65,12 +65,26 @@ const FIRST_PPI: usize = 16;
 /// controller's map cell, the interrupt number, and the flags.
 const CELLS_PER_ENTRY: usize = 3;
 
+/// The flags of a shared interrupt that the GIC can take: a rising edge or a high level
+/// (IHI 0048B.b, 1.4.2).
+const RISING_EDGE: u32 = 1;
+const HIGH_LEVEL: u32 = 4;
+
 /// The priority given to every interrupt.  A lower value is a higher
 /// priority, and so it must be numerically lower than the GICC_PMR mask.
 const PRIORITY: u32 = 0xa0;
 
 /// GICC_PMR value that lets every priority through (IHI 0048B.b, 4.4.2).
 const PRIORITY_MASK_NONE: u32 = 0xff;
+
+/// What the GIC takes for an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trigger {
+    /// Each time the line rises.
+    Edge,
+    /// As long as the line is high.
+    Level,
+}
 
 /// What an interrupt runs.  It is given the interrupt's ID.
 pub type Handler = fn(usize);
@@ -144,6 +158,17 @@ pub fn intid_from_dt(dt: &DeviceTree, node: Node, index: usize) -> Result<usize>
     }
 }
 
+/// The trigger in the entry that [`intid_from_dt`] reads.
+pub fn trigger_from_dt(dt: &DeviceTree, node: Node, index: usize) -> Result<Trigger> {
+    let prop = dt.property(&node, "interrupts").ok_or("node has no interrupts")?;
+    match dt.property_value_as_u32_iter(&prop).nth(CELLS_PER_ENTRY * index + 2) {
+        Some(RISING_EDGE) => Ok(Trigger::Edge),
+        Some(HIGH_LEVEL) => Ok(Trigger::Level),
+        Some(_) => Err("interrupt is neither a rising edge nor a high level"),
+        None => Err("node has too few interrupts"),
+    }
+}
+
 /// Find the GIC in the device tree, map it, and enable it with every
 /// interrupt disabled.  Only the CPU interface's first page is mapped, which
 /// holds every CPU register used here.
@@ -204,25 +229,30 @@ pub fn try_enable(id: usize, handler: Handler) -> Result<()> {
     })
 }
 
-/// Enable interrupt `id` as an edge-triggered one, and call `handler` each time
-/// it is taken.  What is pending from before is dropped.  An error leaves it
-/// disabled, for a device that the kernel can do without.
+/// Enable interrupt `id` as an edge-triggered one, as [`enable_as`] does.
 pub fn enable_edge(id: usize, handler: Handler) -> Result<()> {
+    enable_as(id, Trigger::Edge, handler)
+}
+
+/// Enable interrupt `id` with `trigger`, and call `handler` each time it is taken.
+/// An edge that is pending from before is dropped.  An error leaves it disabled, for a
+/// device that the kernel can do without.
+pub fn enable_as(id: usize, trigger: Trigger, handler: Handler) -> Result<()> {
     GIC.with(|gic| {
         let regs = gic.regs_for_new(id)?;
-        set_edge(&regs.dist, id)?;
+        set_trigger(&regs.dist, id, trigger)?;
         gic.handlers[id] = Some(handler);
         regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
         Ok(())
     })
 }
 
-/// Disable interrupt `id`, make it edge-triggered and drop what is pending.
+/// Disable interrupt `id`, set its trigger and drop an edge that is pending.
 ///
 /// The trigger may change only while the interrupt is disabled (IHI 0048B.b,
 /// 4.3.13).  An interrupt that secure firmware keeps in Group 0 reads as
 /// priority 0, where [`init`] wrote [`PRIORITY`], and takes no writes.
-fn set_edge<R: Registers>(dist: &R, id: usize) -> Result<()> {
+fn set_trigger<R: Registers>(dist: &R, id: usize, trigger: Trigger) -> Result<()> {
     if dist.read32(GICD_IPRIORITYR + 4 * (id / 4)) >> (8 * (id % 4)) & 0xff == 0 {
         return Err("the firmware keeps the gic interrupt for itself");
     }
@@ -230,10 +260,13 @@ fn set_edge<R: Registers>(dist: &R, id: usize) -> Result<()> {
     dist.write32_and_wait(GICD_ICENABLER + 4 * (id / 32), bit);
 
     let (config, edge) = (GICD_ICFGR + 4 * (id / 16), 0b10 << (2 * (id % 16)));
-    if dist.write32_and_wait(config, dist.read32(config) | edge) & edge == 0 {
-        return Err("the gic interrupt can't be edge-triggered");
+    let want = if trigger == Trigger::Edge { edge } else { 0 };
+    if dist.write32_and_wait(config, dist.read32(config) & !edge | want) & edge != want {
+        return Err("the gic interrupt can't have that trigger");
     }
-    dist.write32(GICD_ICPENDR + 4 * (id / 32), bit);
+    if trigger == Trigger::Edge {
+        dist.write32(GICD_ICPENDR + 4 * (id / 32), bit);
+    }
     Ok(())
 }
 
@@ -377,22 +410,32 @@ mod tests {
         let mut before = Distributor::new();
         before.config = 0x0000_0002;
         let dist = FakeDistributor(RefCell::new(before));
-        assert_eq!(set_edge(&dist, 185), Ok(()));
+        assert_eq!(set_trigger(&dist, 185, Trigger::Edge), Ok(()));
         let dist = dist.0.into_inner();
         assert_eq!(dist.config, 0x0008_0002);
         assert!(!dist.enabled && !dist.pending);
     }
 
     #[test]
+    fn a_level_is_set_while_disabled_and_the_others_stay() {
+        let before = Distributor { config: 0x0008_0002, ..Distributor::new() };
+        let dist = FakeDistributor(RefCell::new(before));
+        assert_eq!(set_trigger(&dist, 185, Trigger::Level), Ok(()));
+        let dist = dist.0.into_inner();
+        assert_eq!(dist.config, 0x0000_0002);
+        assert!(!dist.enabled);
+    }
+
+    #[test]
     fn an_interrupt_that_cannot_be_an_edge_or_is_not_ours_is_refused() {
         let firmware = Distributor { priority: 0, ..Distributor::new() };
         let dist = FakeDistributor(RefCell::new(firmware));
-        assert!(set_edge(&dist, 185).is_err());
+        assert!(set_trigger(&dist, 185, Trigger::Edge).is_err());
         assert!(dist.0.into_inner().enabled);
 
         let fixed = Distributor { can_be_edge: false, ..Distributor::new() };
         let dist = FakeDistributor(RefCell::new(fixed));
-        assert!(set_edge(&dist, 185).is_err());
+        assert!(set_trigger(&dist, 185, Trigger::Edge).is_err());
         assert!(!dist.0.into_inner().enabled);
     }
 
@@ -411,6 +454,8 @@ mod tests {
 
         let pl011 = dt.find_by_path("/soc/serial@7e201000").unwrap();
         assert_eq!(intid_from_dt(&dt, pl011, 0).unwrap(), 153);
+        assert_eq!(trigger_from_dt(&dt, pl011, 0), Ok(Trigger::Level));
+        assert!(trigger_from_dt(&dt, pl011, 9).is_err());
 
         let timer = dt.find_compatible("arm,armv8-timer").next().unwrap();
         assert_eq!(intid_from_dt(&dt, timer, 2).unwrap(), 27);

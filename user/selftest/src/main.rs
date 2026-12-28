@@ -34,6 +34,7 @@ extern crate alloc;
 mod commands;
 mod cons;
 mod disk;
+mod diskfs;
 mod harness;
 mod interrupt;
 mod notes;
@@ -122,11 +123,17 @@ const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256
 /// The most bytes a path takes: the kernel's limit.
 const PATH_BUF_LEN: usize = 256;
 
-/// The files `/dev` holds, the console's, the watchdog's, PCI's and the
-/// screen's, in the order
-/// its read lists them.
-const DEV_FILES: [&str; 11] =
-    ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
+/// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's and the
+/// disk's, in the order its read lists them.  [`dev_files`] gives those of this machine.
+const DEV_FILES: [&str; 12] = [
+    "cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl", "sd0",
+];
+
+/// The files `/dev` holds here: the disk's directory is there only with a disk.
+fn dev_files() -> &'static [&'static str] {
+    let has_disk = libr9::path_stat("#S/sd0").is_ok();
+    &DEV_FILES[..DEV_FILES.len() - usize::from(!has_disk)]
+}
 
 /// The programs of `/boot/bin`, in the archive's order.
 const BOOT_PROGRAMS: [&str; 35] = [
@@ -167,7 +174,7 @@ const BOOT_PROGRAMS: [&str; 35] = [
     "wsys",
 ];
 
-/// The records of the union of `/boot/bin` and `/dev`.
+/// The most records of the union of `/boot/bin` and `/dev`.
 const UNION_RECORDS: usize = BOOT_PROGRAMS.len() + DEV_FILES.len();
 
 /// A buffer that holds any one record of that union but never two.
@@ -278,7 +285,7 @@ fn check_all() {
     interrupt::check();
     notes::check(own);
     commands::check();
-    disk::check();
+    diskfs::check();
     shell::check();
     scripts::check();
     segments::check();
@@ -286,6 +293,7 @@ fn check_all() {
     check_namespace();
     check_watchdog();
     check_pci();
+    disk::check();
     check_screen();
     check_null_pointer();
     check_statuses();
@@ -901,18 +909,19 @@ fn check_stat_dev_is_dir() {
     }
 }
 
-/// Reading `/dev` lists exactly [`DEV_FILES`], in order: the directory read yields the records of the
-/// directory's children until the end.
+/// Reading `/dev` lists exactly [`dev_files`], in order: the directory read yields the
+/// records of the directory's children until the end.
 fn check_dev_lists_its_files() {
     let dev = match libr9::open("/dev", libr9::OREAD) {
         Some(fd) => fd,
         None => libr9::exits("selftest: open of /dev for reading failed"),
     };
+    let files = dev_files();
     let mut buf = [0u8; STAT_BUF_LEN];
     let mut got = 0;
     let mut wrong = false;
     if libr9::read_dir(dev, &mut buf, |st| {
-        if got >= DEV_FILES.len() || st.name != DEV_FILES[got] {
+        if files.get(got) != Some(&st.name) {
             wrong = true;
         }
         got += 1;
@@ -921,7 +930,7 @@ fn check_dev_lists_its_files() {
     {
         libr9::exits("selftest: reading /dev failed");
     }
-    if got != DEV_FILES.len() || wrong {
+    if got != files.len() || wrong {
         libr9::exits("selftest: /dev did not list exactly its files");
     }
     if !libr9::close(dev) {
@@ -2638,26 +2647,28 @@ fn check_no_walk_through_a_file() {
 /// then the files of `/dev` after them, and a read lists the one and then the
 /// other.  An `unmount` with an empty name is refused and takes nothing,
 /// `unmount /dev /bin` takes the first member of `/dev`, the console, away
-/// again, one of `#w` and one of `#$` the others, `bind -bc` puts all first, `unmount /bin` empties it, and one more is refused.
+/// again, those of `#w`, `#$`, `#f` and `#S` the others, `bind -bc` puts all first,
+/// `unmount /bin` empties it, and one more is refused.
 fn check_bind_and_unmount_commands() {
     run("/boot/bin/bind", &["/boot/bin", "/bin"], "");
     run("/boot/bin/bind", &["-a", "/dev", "/bin"], "");
-    check_bin_lists(&[&BOOT_PROGRAMS, &DEV_FILES]);
+    check_bin_lists(&[&BOOT_PROGRAMS, dev_files()]);
     check_two_readers_share_a_union();
     run("/bin/unmount", &["", "/bin"], "bad path");
     check_command_usage();
-    check_bin_lists(&[&BOOT_PROGRAMS, &DEV_FILES]);
+    check_bin_lists(&[&BOOT_PROGRAMS, dev_files()]);
     run("/bin/unmount", &["/dev", "/bin"], "");
     run("/bin/unmount", &["#w", "/bin"], "");
     run("/bin/unmount", &["#$", "/bin"], "");
     run("/bin/unmount", &["#f", "/bin"], "");
+    run("/bin/unmount", &["#S", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {
         libr9::exits("selftest: /bin/cons survived the unmount");
     }
     check_union_finds("/bin/echo");
     run("/bin/bind", &["-bc", "/dev", "/bin"], "");
-    check_bin_lists(&[&DEV_FILES, &BOOT_PROGRAMS]);
+    check_bin_lists(&[dev_files(), &BOOT_PROGRAMS]);
     run("/bin/unmount", &["/bin"], "");
     check_bin_lists(&[]);
     run("/boot/bin/unmount", &["--", "/bin"], "not mounted");
@@ -2719,7 +2730,9 @@ fn check_two_readers_share_a_union() {
             }
         }
     }
-    if seen != [1; UNION_RECORDS] {
+    let records = BOOT_PROGRAMS.len() + dev_files().len();
+    let is_wrong = |(place, &count): (usize, &usize)| count != usize::from(place < records);
+    if seen.iter().enumerate().any(is_wrong) {
         libr9::exits("selftest: two readers did not share the union");
     }
     if !libr9::close(bin) {
@@ -2841,7 +2854,7 @@ fn check_opens_of_dev_are_apart() {
         };
     for fd in [first, second] {
         let mut buf = [0u8; STAT_BUF_LEN];
-        if libr9::read_dir(fd, &mut buf, |_| {}) != Some(DEV_FILES.len()) {
+        if libr9::read_dir(fd, &mut buf, |_| {}) != Some(dev_files().len()) {
             libr9::exits("selftest: an open of /dev did not read from the start");
         }
         if !libr9::close(fd) {

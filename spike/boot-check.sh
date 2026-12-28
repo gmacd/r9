@@ -1,6 +1,8 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
 # usage: boot-check.sh <machine>   (raspi4b | virt | virt-8g)
+# virt-8g has a disk, a new 16 MiB image of zeros for each boot, whose first and last
+# sectors begin with a line that says which they are.  The others have none.
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.  The lines have the escapes of
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
@@ -24,15 +26,15 @@ raspi4b | virt | virt-8g) ;;
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
 
-# Print QEMU's arguments for a machine. On a loaded macOS host the tool has
-# stuck in the dynamic loader before running, so it gets 60 seconds and
-# three tries.
+# Print QEMU's arguments for a machine and the options after it. On a loaded
+# macOS host the tool has stuck in the dynamic loader before running, so it gets
+# 60 seconds and three tries.
 qemu_args() {
     try=0
     while [ $try -lt 3 ]; do
         try=$((try + 1))
         out=$(mktemp)
-        cargo xtask qemu-args --arch aarch64 --machine "$1" >"$out" &
+        cargo xtask qemu-args --arch aarch64 --machine "$@" >"$out" &
         job=$!
         ticks=0
         while kill -0 $job 2>/dev/null && [ $ticks -lt 120 ]; do
@@ -50,11 +52,31 @@ qemu_args() {
     return 1
 }
 
+# Make the disk image $1, a sparse file.
+make_disk() {
+    dd if=/dev/zero of="$1" bs=512 seek=32768 count=0 2>/dev/null &&
+        printf 'r9 disk: first sector\n' | dd of="$1" bs=512 conv=notrunc 2>/dev/null &&
+        printf 'r9 disk: last sector\n' | dd of="$1" bs=512 seek=32767 conv=notrunc 2>/dev/null
+}
+
 cd "$root"
-# virt-8g is the machine without a screen.
+# virt-8g is the machine without a screen, and with a disk.
+disk=
 if [ "$machine" = virt-8g ]; then
-    args=$(qemu_args virt) || exit 1
+    disk=$(mktemp)
+    trap 'rm -f "$disk"' EXIT
+    trap 'exit 1' HUP INT TERM
+    make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
+    args=$(qemu_args virt --disk @disk@) || exit 1
     set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//')
+    file=$(printf '%s' "$disk" | sed 's/,/,,/g')
+    for arg; do
+        shift
+        case "$arg" in
+        *@disk@*) arg="${arg%%@disk@*}$file${arg#*@disk@}" ;;
+        esac
+        set -- "$@" "$arg"
+    done
 else
     args=$(qemu_args "$machine") || exit 1
     set -- $args
