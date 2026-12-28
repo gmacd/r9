@@ -43,16 +43,13 @@
 
 use super::queue::{self, Buffer, QUEUE_LEN, Queue, SIZE_MAX, Shared};
 use super::{CONFIG, CONFIG_CHANGE, DEVICE_NEEDS_RESET, DRIVER_OK, Registers, STATUS};
-use crate::devsd::{Disk, Geometry, PIECE};
+use crate::devsd::{Disk, ERR_IO, Geometry, PIECE};
 use crate::mcslock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
 use crate::println;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
 use core::sync::atomic::{AtomicBool, Ordering};
-
-/// The error string for a request that the device could not do.
-pub const ERR_IO: &str = "disk i/o error";
 
 /// The error string for a request that the device does not know.
 pub const ERR_UNKNOWN: &str = "the disk does not support that";
