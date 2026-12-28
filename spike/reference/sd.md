@@ -106,4 +106,5 @@ are written together: transfer mode with command, block size with block count.
   old host at 7e202000, and nothing takes it to EMMC2.
   Its clock manager says that `emmc2` has 0 Hz, so the capabilities or a default must give the
   base clock.
-- The Pi 500+ has another controller (`hardware/pi500plus-bringup.md`); it is M12's.
+- The Pi 500+ has another standard controller (`hardware/pi500plus-bringup.md`,
+  `milestones/M12.md`).

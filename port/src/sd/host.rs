@@ -181,7 +181,7 @@ impl<R: Registers> Controller<R> {
             return Err("the controller is older than version 3");
         }
         let base = match regs.read32(CAPABILITIES) >> 8 & 0xff {
-            0 => clock.ok_or("the controller does not say its clock")?,
+            0 => clock.filter(|&hertz| hertz > 0).ok_or("the controller does not say its clock")?,
             mhz => mhz * 1_000_000,
         };
         let controller = Controller {

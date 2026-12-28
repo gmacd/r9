@@ -2,7 +2,7 @@ main9: started
 sd0: card, 
 console: ready
 init: starting rc
-geometry 
+ 512 part data 0 
 rc: /dev/sd0/data: permission denied
 counted twice
 !counts differ

@@ -21,6 +21,7 @@
 
 mod host;
 
+use crate::dev::ERR_PERM;
 use crate::devsd::{Disk, ERR_IO, Geometry};
 use crate::qlock::QLock;
 use host::{Answer, Command, Controller, Data};
@@ -248,6 +249,9 @@ impl<R: Registers + Sync> Disk for Card<R> {
     }
 
     fn write(&self, sector: u64, data: &[u8]) -> crate::Result<()> {
+        if self.geometry.is_read_only {
+            return Err(ERR_PERM);
+        }
         self.geometry.check(sector, data.len())?;
         self.turn.with_interruptible(|_| self.transfer(sector, Data::Write(data)))
     }

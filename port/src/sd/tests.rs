@@ -512,14 +512,21 @@ fn a_clock_can_come_from_elsewhere() {
         assert!(Card::start(Arc::clone(&device), Some(clock)).unwrap().is_some());
         assert_eq!(device.inner().hertz(), want);
     }
+    let device = Device::new(|inner| inner.base_mhz = 0);
+    assert!(Card::start(device, Some(0)).is_err());
 }
 
 #[test]
 fn a_card_can_be_made_read_only() {
     let _guard = setup();
-    let card = Card::start(Device::new(|_| {}), None).unwrap().unwrap();
+    let device = Device::new(|_| {});
+    let card = Card::start(Arc::clone(&device), None).unwrap().unwrap();
     assert!(!card.geometry().is_read_only);
-    assert!(card.read_only().geometry().is_read_only);
+    let card = card.read_only();
+    assert!(card.geometry().is_read_only);
+    device.inner().commands.clear();
+    assert_eq!(card.write(0, &[0; 512]), Err(crate::dev::ERR_PERM));
+    assert!(device.inner().commands.is_empty());
 }
 
 #[test]
