@@ -31,6 +31,9 @@ pub const CONFIG: usize = 0x38;
 pub const USBCMD_RUN: u32 = 1 << 0;
 pub const USBCMD_RESET: u32 = 1 << 1;
 
+/// USBCMD: lets the controller interrupt, and signal an error of the system.
+pub const USBCMD_INTERRUPTS: u32 = 0b11 << 2;
+
 /// USBSTS: the controller is halted, and it isn't ready to be written to (5.4.2).
 pub const USBSTS_HALTED: u32 = 1 << 0;
 pub const USBSTS_NOT_READY: u32 = 1 << 11;
@@ -38,9 +41,10 @@ pub const USBSTS_NOT_READY: u32 = 1 << 11;
 /// CONFIG: how many device slots are enabled (5.4.7).
 pub const CONFIG_SLOTS: u32 = 0xff;
 
-/// PORTSC (5.4.8): a device is connected, too much current is drawn, and the port has
-/// power.
+/// PORTSC (5.4.8): a device is connected, the port is enabled, too much current is
+/// drawn, and the port has power.
 pub const PORTSC_CONNECTED: u32 = 1 << 0;
+pub const PORTSC_ENABLED: u32 = 1 << 1;
 pub const PORTSC_OVERCURRENT: u32 = 1 << 3;
 pub const PORTSC_POWER: u32 = 1 << 9;
 
