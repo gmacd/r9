@@ -24,6 +24,7 @@ const MIN_CAPLENGTH: usize = 0x20;
 pub const USBCMD: usize = 0x00;
 pub const USBSTS: usize = 0x04;
 pub const PAGESIZE: usize = 0x08;
+pub const CONFIG: usize = 0x38;
 
 /// USBCMD: runs the controller, and resets it, which clears the bit when it is
 /// done (5.4.1).
@@ -34,8 +35,13 @@ pub const USBCMD_RESET: u32 = 1 << 1;
 pub const USBSTS_HALTED: u32 = 1 << 0;
 pub const USBSTS_NOT_READY: u32 = 1 << 11;
 
-/// PORTSC (5.4.8): a device is connected, and the port has power.
+/// CONFIG: how many device slots are enabled (5.4.7).
+pub const CONFIG_SLOTS: u32 = 0xff;
+
+/// PORTSC (5.4.8): a device is connected, too much current is drawn, and the port has
+/// power.
 pub const PORTSC_CONNECTED: u32 = 1 << 0;
+pub const PORTSC_OVERCURRENT: u32 = 1 << 3;
 pub const PORTSC_POWER: u32 = 1 << 9;
 
 /// The bits of PORTSC that a write has to repeat to keep: the power, the
@@ -110,6 +116,9 @@ pub struct Capabilities {
     /// The bytes that a context takes.
     pub context_size: usize,
 
+    /// The ports' power can be switched.
+    pub power_switches: bool,
+
     /// Where the first extended capability is, or 0 if there is none.
     extended: usize,
 }
@@ -135,6 +144,7 @@ impl Capabilities {
             ports,
             scratchpads: ((params2 >> 21 & 0x1f) << 5 | params2 >> 27) as u16,
             context_size: if cparams1 & 1 << 2 == 0 { 32 } else { 64 },
+            power_switches: cparams1 & 1 << 3 != 0,
             extended: (cparams1 >> 16) as usize * 4,
         })
     }
@@ -241,6 +251,7 @@ mod tests {
             ports: 3,
             scratchpads: 2 << 5 | 3,
             context_size: 64,
+            power_switches: true,
             extended: 0x880,
         };
         assert_eq!(Capabilities::read(registers(&PARAMETERS)), Ok(expected));

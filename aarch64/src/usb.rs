@@ -8,21 +8,21 @@
 //! they are set, are described in `spike/hardware/rp1-usb.md`.  xHCI's are in
 //! [`port::usb::xhci`], and the sections named here are those of its specification.
 
-use core::fmt;
+use core::{array, fmt};
 
 use port::Result;
 use port::fdt::{DeviceTree, Node};
 #[cfg(not(test))]
 use port::println;
 use port::usb::xhci::{
-    Capabilities, PAGESIZE, PORTSC_CONNECTED, PORTSC_POWER, Protocol, USBCMD, USBCMD_RESET,
-    USBCMD_RUN, USBSTS, USBSTS_HALTED, USBSTS_NOT_READY, default_speed_name, page_size,
-    port_speed_id, portsc, portsc_with_power,
+    CONFIG, CONFIG_SLOTS, Capabilities, PAGESIZE, PORTSC_CONNECTED, PORTSC_OVERCURRENT,
+    PORTSC_POWER, Protocol, USBCMD, USBCMD_RESET, USBCMD_RUN, USBSTS, USBSTS_HALTED,
+    USBSTS_NOT_READY, default_speed_name, page_size, port_speed_id, portsc, portsc_with_power,
 };
 
-use crate::deviceutil::Registers;
+use crate::deviceutil::{self, Registers};
 use crate::pcie;
-use crate::rp1::{self, set_bits};
+use crate::rp1::{self, PinState, set_bits};
 use crate::timer::{self, Wait};
 
 const COMPATIBLE: &str = "snps,dwc3";
@@ -75,7 +75,24 @@ const POWER_LIMIT_NS: u64 = 100_000_000;
 /// for the connection to bounce.  The last two are those of 7.1.7.3 of the USB 2.0
 /// specification, where the notice "USB 2.0 Connect Timing Update" has raised the
 /// first of them from 100 ms.
-const SETTLE_NS: u64 = 20_000_000 + 1_000_000_000 + 100_000_000;
+const SETTLE_NS: u64 = 20_000_000 + 1_000_000_000 + DEBOUNCE_NS;
+const DEBOUNCE_NS: u64 = 100_000_000;
+
+/// How long to go on looking if nothing has connected by then: so many steps of so
+/// many milliseconds.
+const LATE_STEPS: u64 = 30;
+const LATE_STEP_MS: u64 = 100;
+
+/// More protocols than a controller has.
+const MAX_PROTOCOLS: usize = 8;
+
+/// What registers give that nothing answers for.
+const NO_ANSWER: u32 = !0;
+
+/// Whether a PORTSC shows a device.
+fn is_connected(portsc: u32) -> bool {
+    portsc != NO_ANSWER && portsc & PORTSC_CONNECTED != 0
+}
 
 /// Takes each line that is to be printed.
 type Print<'a> = dyn FnMut(fmt::Arguments<'_>) + 'a;
@@ -120,6 +137,9 @@ struct Controller<R> {
     /// The size of the registers in bytes.
     len: usize,
     capabilities: Capabilities,
+
+    /// The protocols that it named when they were last read.
+    protocols: [Option<Protocol>; MAX_PROTOCOLS],
 }
 
 impl<R: Registers> Controller<R> {
@@ -135,11 +155,18 @@ impl<R: Registers> Controller<R> {
             return Err("the core is not a known one");
         }
         let capabilities = Capabilities::read(|reg| regs.read32(reg))?;
-        Ok(Self { regs, len, capabilities })
+        Ok(Self { regs, len, capabilities, protocols: [None; MAX_PROTOCOLS] })
+    }
+
+    /// Read the protocols again, and keep them for when the controller no longer
+    /// answers.
+    fn read_protocols(&mut self) {
+        let mut found = self.capabilities.protocols(self.len, |reg| self.regs.read32(reg));
+        self.protocols = array::from_fn(|_| found.next());
     }
 
     fn protocols(&self) -> impl Iterator<Item = Protocol> {
-        self.capabilities.protocols(self.len, |reg| self.regs.read32(reg))
+        self.protocols.into_iter().flatten()
     }
 
     /// The root ports that the controller names, or those of USB 2 alone.
@@ -216,21 +243,30 @@ impl<R: Registers> Controller<R> {
     /// The ports are off during the reset, so that it doesn't make their power
     /// glitch.  A controller need not take a write to a port while it is halted
     /// (5.4.8), so that is no error.  The reset turns the ports on (4.19.4), and
-    /// only a port that is still off is written to.
-    fn ready(&self, settings: &Settings, wait: &Wait<'_>, print: &mut Print<'_>) -> Result<()> {
+    /// only a port that is still off is written to.  The controller may wait for its
+    /// slots to be enabled before it gives any port power (4.19.4).
+    fn ready(&mut self, settings: &Settings, wait: &Wait<'_>, print: &mut Print<'_>) -> Result<()> {
         self.print_phys("before", print);
         self.set_up_core(settings);
         self.wait_until_ready(wait)?;
+        self.read_protocols();
         if !self.switch_power(|| self.ports(false), false, wait) {
             print(format_args!("the ports keep their power before the reset"));
         }
+        print(format_args!("resetting"));
         self.reset(wait)?;
+        self.read_protocols();
         self.print_capabilities(print);
         if self.ports(true).next().is_none() {
             return Err("the controller names no usb 2 ports");
         }
         if !self.switch_power(|| self.ports(true), true, wait) {
-            print(format_args!("the usb 2 ports don't all get power"));
+            let slots = self.capabilities.slots;
+            print(format_args!("a usb 2 port has no power: enabling {slots} slots"));
+            set_bits(&self.regs, self.at(CONFIG), CONFIG_SLOTS, slots.into());
+            if !self.switch_power(|| self.ports(true), true, wait) {
+                print(format_args!("the usb 2 ports don't all get power"));
+            }
         }
         Ok(())
     }
@@ -244,8 +280,16 @@ impl<R: Registers> Controller<R> {
     }
 
     fn print_capabilities(&self, print: &mut Print<'_>) {
-        let Capabilities { version, slots, interrupters, ports, scratchpads, context_size, .. } =
-            self.capabilities;
+        let Capabilities {
+            version,
+            slots,
+            interrupters,
+            ports,
+            scratchpads,
+            context_size,
+            power_switches,
+            ..
+        } = self.capabilities;
         print(format_args!(
             "xhci {version:#06x}, {slots} slots, {interrupters} interrupters, {ports} ports"
         ));
@@ -253,12 +297,19 @@ impl<R: Registers> Controller<R> {
         print(format_args!(
             "contexts of {context_size} bytes, pages of {page}, {scratchpads} scratchpad buffers"
         ));
+        let power = if power_switches { "can" } else { "can't" };
+        print(format_args!("port power {power} be switched"));
         for protocol in self.protocols() {
             let (first, last) = protocol.ports().into_inner();
             let Protocol { major, minor, .. } = protocol;
             let kind = if major == 2 { "usb 2" } else { "superspeed" };
             print(format_args!("ports {first} to {last}: {kind}, version {major:x}.{minor:02x}"));
         }
+    }
+
+    /// Whether a USB 2 port shows a device.
+    fn has_device(&self) -> bool {
+        self.ports(true).any(|port| is_connected(self.portsc(port)))
     }
 
     /// Print what the USB 2 ports show once their connections have settled.  The
@@ -270,13 +321,18 @@ impl<R: Registers> Controller<R> {
                 let portsc = self.portsc(port);
                 let id = port_speed_id(portsc);
                 let name = if protocol.own_speeds { "own" } else { default_speed_name(id) };
-                if portsc & PORTSC_CONNECTED != 0 {
+                let power = if portsc & PORTSC_POWER != 0 { "" } else { ", no power" };
+                let current = if portsc & PORTSC_OVERCURRENT != 0 { ", overcurrent" } else { "" };
+                if portsc == NO_ANSWER {
+                    print(format_args!("port {port}: portsc {portsc:#010x}, doesn't answer"));
+                } else if is_connected(portsc) {
                     print(format_args!(
-                        "port {port}: portsc {portsc:#010x}, connected, speed {id} ({name}) before a port reset"
+                        "port {port}: portsc {portsc:#010x}, connected{power}{current}, speed {id} ({name}) before a port reset"
                     ));
                 } else {
-                    let power = if portsc & PORTSC_POWER != 0 { "" } else { ", no power" };
-                    print(format_args!("port {port}: portsc {portsc:#010x}, not connected{power}"));
+                    print(format_args!(
+                        "port {port}: portsc {portsc:#010x}, not connected{power}{current}"
+                    ));
                 }
             }
         }
@@ -302,8 +358,10 @@ fn start<R: Registers>(
     let range = dt.node_reg(node, 0).ok_or("the controller has no registers in the tree")?;
     print(format_args!("controller at {:#x}", range.start.addr()));
     let settings = Settings::new(dt, node)?;
-    let controller = Controller::new(rp1.map_device(range)?, range.size(), print)?;
-    rp1::set_up_usb_power(rp1)?;
+    let mut controller = Controller::new(rp1.map_device(range)?, range.size(), print)?;
+    for PinState { pin, pad, control } in rp1::set_up_usb_power(rp1)? {
+        print(format_args!("gpio {pin} was: pad {pad:#010x}, control {control:#010x}"));
+    }
     controller.ready(&settings, wait, print)?;
     Ok(controller)
 }
@@ -311,32 +369,91 @@ fn start<R: Registers>(
 /// The USB controllers that RP1 has.
 const MAX_CONTROLLERS: usize = 2;
 
-/// Ready all controllers, wait once for what is connected to them, and print each
-/// one's ports.  One that fails doesn't stop the other.
-fn look<R: Registers>(dt: &DeviceTree, rp1: &pcie::Rp1<R>, wait: &Wait<'_>, print: &mut Print<'_>) {
+/// Prints a line when a bus error is first seen.  It stays pending until something
+/// takes it, so a later one can't be told from it.
+struct BusErrors<'a> {
+    is_pending: &'a dyn Fn() -> bool,
+    seen: bool,
+}
+
+impl BusErrors<'_> {
+    fn check(&mut self, when: fmt::Arguments<'_>, print: &mut Print<'_>) {
+        if !self.seen && (self.is_pending)() {
+            self.seen = true;
+            print(format_args!("a bus error (serror) is pending {when}"));
+        }
+    }
+}
+
+/// Wait until the connections have settled, and go on for a while if there are none.
+fn settle<R: Registers>(
+    controllers: &[Option<Controller<R>>],
+    wait: &Wait<'_>,
+    print: &mut Print<'_>,
+) {
+    let has_device = || controllers.iter().flatten().any(Controller::has_device);
+    wait(SETTLE_NS, &mut || false);
+    if has_device() {
+        return;
+    }
+    print(format_args!("nothing is connected yet"));
+    match (1..=LATE_STEPS).find(|_| wait(LATE_STEP_MS * 1_000_000, &mut || has_device())) {
+        Some(step) => {
+            print(format_args!(
+                "a device has connected after up to {} ms more",
+                step * LATE_STEP_MS
+            ));
+            wait(DEBOUNCE_NS, &mut || false);
+        }
+        None => {
+            print(format_args!("nothing has connected after {} ms more", LATE_STEPS * LATE_STEP_MS))
+        }
+    }
+}
+
+/// Ready all controllers, wait for what is connected to them, and print each one's
+/// ports.  One that fails doesn't stop the other.  `bus_error` says whether a bus
+/// error is pending.
+///
+/// The waits take 10.82 s at most: 3.3 s for each controller, and 4.22 s for what is
+/// connected.
+fn look<R: Registers>(
+    dt: &DeviceTree,
+    rp1: &pcie::Rp1<R>,
+    wait: &Wait<'_>,
+    bus_error: &dyn Fn() -> bool,
+    print: &mut Print<'_>,
+) {
     let mut controllers = [const { None }; MAX_CONTROLLERS];
+    let mut errors = BusErrors { is_pending: bus_error, seen: false };
     for (n, (slot, node)) in controllers.iter_mut().zip(find(dt)).enumerate() {
-        let print = &mut |line: fmt::Arguments<'_>| print(format_args!("{n}: {line}"));
-        *slot = start(dt, node, rp1, wait, print)
-            .inspect_err(|msg| print(format_args!("can't be used: {msg}")))
+        if n == 0 {
+            errors.check(format_args!("before usb is touched"), print);
+        }
+        let line = &mut |line: fmt::Arguments<'_>| print(format_args!("{n}: {line}"));
+        *slot = start(dt, node, rp1, wait, line)
+            .inspect_err(|msg| line(format_args!("can't be used: {msg}")))
             .ok();
+        errors.check(format_args!("after controller {n}"), print);
     }
     if controllers.iter().all(Option::is_none) {
         return;
     }
-    wait(SETTLE_NS, &mut || false);
+    settle(&controllers, wait, print);
     for (n, controller) in controllers.iter().enumerate() {
         if let Some(controller) = controller {
             controller.print_ports(&mut |line| print(format_args!("{n}: {line}")));
         }
     }
+    errors.check(format_args!("after the ports"), print);
 }
 
 /// Ready RP1's USB controllers and print what they find.  Does nothing on a machine
 /// without them.
 pub fn init(dt: &DeviceTree, rp1: Option<&pcie::Rp1>) {
     if let Some(rp1) = rp1 {
-        look(dt, rp1, &timer::wait_for, &mut |line| println!("usb: {line}"));
+        let bus_error = &deviceutil::serror_is_pending;
+        look(dt, rp1, &timer::wait_for, bus_error, &mut |line| println!("usb: {line}"));
     }
 }
 
@@ -344,7 +461,7 @@ pub fn init(dt: &DeviceTree, rp1: Option<&pcie::Rp1>) {
 mod tests {
     use super::*;
     use crate::pcie::tests::{Board, FakeRegisters, Peripheral, WAIT, placed_rp1, wait_on};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::rc::Rc;
 
@@ -356,6 +473,7 @@ mod tests {
     /// The operational registers of the model.
     const COMMAND: u64 = 0x20;
     const STATUS: u64 = 0x24;
+    const SLOTS: u64 = 0x58;
     const PORTS: core::ops::Range<u64> = 0x420..0x450;
 
     /// The bits of PORTSC that a 1 clears or that start something, and the reserved.
@@ -393,6 +511,10 @@ mod tests {
         halted: bool,
         on_after_reset: bool,
         takes_power_writes: bool,
+
+        /// The ports get no power before slots are enabled.
+        needs_slots: bool,
+        has_slots: bool,
     }
 
     impl Model {
@@ -433,6 +555,8 @@ mod tests {
                 halted: true,
                 on_after_reset: true,
                 takes_power_writes: true,
+                needs_slots: false,
+                has_slots: false,
             }
         }
 
@@ -468,6 +592,7 @@ mod tests {
             self.check_core(reg);
             match reg {
                 COMMAND => u32::from(self.is_resetting(now)) << 1,
+                SLOTS => u32::from(self.has_slots) * 64,
                 STATUS => u32::from(self.halted) | u32::from(!self.is_ready(now)) << 11,
                 _ if PORTS.contains(&reg) => self.port((reg - PORTS.start) as usize / 0x10, now),
                 _ => *self.regs.get(&reg).unwrap_or_else(|| panic!("a read of usb at {reg:#x}")),
@@ -500,10 +625,14 @@ mod tests {
                     assert_eq!(value & PORTSC_HARMFUL, 0, "a write of {value:#x} to a port");
                     assert_eq!(value & 0x0e00_c000, 0x0e00_0000, "a port loses its settings");
                     let port = &mut self.ports[(reg - PORTS.start) as usize / 0x10];
-                    if self.takes_power_writes {
+                    if self.takes_power_writes && (self.has_slots || !self.needs_slots) {
                         port.wanted = value & 1 << 9 != 0;
                         port.follows_at = now.saturating_add(self.power_ns);
                     }
+                }
+                SLOTS => {
+                    assert_eq!(value, 64);
+                    self.has_slots = true;
                 }
                 0xc100..0xc700 => {
                     self.regs.insert(reg, value).expect("no such register of the core's");
@@ -534,7 +663,7 @@ mod tests {
 
     fn board_with(models: [Model; 2]) -> (pcie::Rp1<FakeRegisters>, Rc<RefCell<Board>>) {
         let (rp1, board) = placed_rp1(Board::new());
-        let pins = [(0xd_8044, 0x9f), (0xd_804c, 0x9f), (0xf_8024, 0x96), (0xf_8028, 0x96)];
+        let pins = [(0xd_8044, 0x9f), (0xd_804c, 0x9f), (0xf_8024, 0x9a), (0xf_8028, 0x96)];
         board.borrow_mut().rp1_regs.extend(pins);
         board.borrow_mut().usb = Some(Box::new(Usb(models)));
         (rp1, board)
@@ -545,7 +674,7 @@ mod tests {
         let mut lines = vec![];
         let dt = DeviceTree::new(dtb).unwrap();
         let command = board.borrow().config[&0x04];
-        look(&dt, &rp1, &wait_on(&board), &mut |line| lines.push(line.to_string()));
+        look(&dt, &rp1, &wait_on(&board), &|| false, &mut |line| lines.push(line.to_string()));
         let board = board.borrow();
         board.check_all_arrived();
         assert_eq!(board.config[&0x04], command, "rp1's bus mastering changed");
@@ -554,16 +683,25 @@ mod tests {
 
     /// Ready one controller, without the tree, which Miri reads too slowly.
     fn ready(model: Model) -> (Result<()>, Vec<String>, Vec<(usize, u32)>) {
-        let (rp1, board) = board_with([model.clone(), model]);
+        ready_on(&board_with([model.clone(), model.clone()]), Usb([model.clone(), model]))
+    }
+
+    fn ready_on(
+        (rp1, board): &(pcie::Rp1<FakeRegisters>, Rc<RefCell<Board>>),
+        usb: impl Peripheral + 'static,
+    ) -> (Result<()>, Vec<String>, Vec<(usize, u32)>) {
+        board.borrow_mut().usb = Some(Box::new(usb));
+        board.borrow_mut().writes.clear();
         let mut lines = vec![];
         let mut print = |line: fmt::Arguments<'_>| lines.push(line.to_string());
         let range = port::mem::PhysRange::with_len(0x1f_0020_0000, 0x10_0000);
-        let wait = wait_on(&board);
+        let wait = wait_on(board);
         let result = Controller::new(rp1.map_device(range).ok().unwrap(), range.size(), &mut print)
-            .and_then(|controller| {
+            .and_then(|mut controller| {
                 controller.ready(&stock_settings(), &wait, &mut print)?;
-                wait(SETTLE_NS, &mut || false);
-                controller.print_ports(&mut print);
+                let controllers = [Some(controller)];
+                settle(&controllers, &wait, &mut print);
+                controllers.iter().flatten().for_each(|one| one.print_ports(&mut print));
                 Ok(())
             });
         let writes = board.borrow().writes.clone();
@@ -575,10 +713,11 @@ mod tests {
         Settings { bus_requests: Some(0x700), guctl1: 0x000a_8000, pipectl: 0x1000_0000 }
     }
 
+    /// The pads' pulls stay as they are in [`board_with`].
     const PIN_WRITES: [(usize, u32); 4] = [
-        (0x1f_000f_8024, 0x52),
+        (0x1f_000f_8024, 0x5a),
         (0x1f_000d_8044, 0x82),
-        (0x1f_000f_8028, 0x52),
+        (0x1f_000f_8028, 0x56),
         (0x1f_000d_804c, 0x82),
     ];
 
@@ -635,6 +774,36 @@ mod tests {
         assert_eq!(changed(b"snps,axi-pipe-limit\0", b"x"), Ok(without_limit));
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn the_pipe_limit_has_a_range() {
+        let limit = |dtb: &[u8]| {
+            let dt = DeviceTree::new(dtb).unwrap();
+            let node = find(&dt).next().unwrap();
+            let prop = dt.property(&node, "snps,axi-pipe-limit").unwrap();
+            let at = dt.property_value_bytes(&prop).unwrap().as_ptr().addr() - dtb.as_ptr().addr();
+            (at, Settings::new(&dt, node).ok().and_then(|settings| settings.bus_requests))
+        };
+        let mut dtb = PI500_DTB.to_vec();
+        let (at, _) = limit(&dtb);
+        for (byte, field) in [(0, None), (1, Some(0)), (16, Some(0xf00)), (17, None), (255, None)] {
+            dtb[at] = byte;
+            assert_eq!(limit(&dtb), (at, field), "{byte}");
+        }
+    }
+
+    /// The GIC's node is outside RP1, and has no status that would disable it.
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn a_controller_outside_rp1_is_not_ours() {
+        let mut dtb = PI500_DTB.to_vec();
+        let at = dtb.windows(12).position(|bytes| bytes == b"arm,gic-400\0").unwrap();
+        dtb[at..at + 12].copy_from_slice(b"snps,dwc3\0\0\0");
+        let dt = DeviceTree::new(&dtb).unwrap();
+        let enabled = dt.find_compatible(COMPATIBLE).filter(|node| dt.node_is_enabled(node));
+        assert_eq!((enabled.count(), find(&dt).count()), (3, 2));
+    }
+
     /// The model checks each access, so this also shows that nothing is touched
     /// before the core is checked, that the controller never runs, and that no write
     /// to a port has a 1 in a bit that a 1 clears.
@@ -650,18 +819,26 @@ mod tests {
         expected.push(SETTLE);
         assert_eq!(writes, expected);
 
-        let start = |n, address| {
+        let start = |n, address, [pad42, pad43, control]: [&str; 3]| {
             [
                 format!("{n}: controller at {address}"),
                 format!("{n}: core 0x5533330b"),
+                format!("{n}: gpio 42 was: pad {pad42}, control {control}"),
+                format!("{n}: gpio 43 was: pad {pad43}, control {control}"),
                 format!("{n}: phys before: usb2 0x00002540 0x00002540, superspeed 0x010e0002"),
+                format!("{n}: resetting"),
                 format!("{n}: xhci 0x0120, 64 slots, 4 interrupters, 3 ports"),
                 format!("{n}: contexts of 64 bytes, pages of 4096, 1 scratchpad buffers"),
+                format!("{n}: port power can be switched"),
                 format!("{n}: ports 1 to 2: usb 2, version 2.00"),
                 format!("{n}: ports 3 to 3: superspeed, version 3.00"),
             ]
         };
-        let mut expected = [start(0, "0x1f00200000"), start(1, "0x1f00300000")].concat();
+        let mut expected = [
+            start(0, "0x1f00200000", ["0x0000009a", "0x00000096", "0x0000009f"]),
+            start(1, "0x1f00300000", ["0x0000005a", "0x00000056", "0x00000082"]),
+        ]
+        .concat();
         expected.extend(
             [
                 "0: port 1: portsc 0x0e0002a0, not connected",
@@ -751,9 +928,12 @@ mod tests {
 
         let (result, lines, writes) = ready(Model { on_after_reset: false, ..ignores });
         assert_eq!(result, Ok(()));
+        assert!(lines.contains(&"a usb 2 port has no power: enabling 64 slots".into()));
         assert!(lines.contains(&"the usb 2 ports don't all get power".into()));
+        assert!(lines.contains(&"nothing has connected after 3000 ms more".into()));
         assert!(lines.contains(&"port 1: portsc 0x0e000000, not connected, no power".into()));
-        assert_eq!(writes.last(), Some(&SETTLE));
+        assert_eq!(writes[writes.len() - 31], SETTLE);
+        assert_eq!(writes[writes.len() - 30..], [(WAIT, 100_000); 30]);
     }
 
     /// Only those of USB 2 are.
@@ -769,9 +949,145 @@ mod tests {
 
     #[test]
     fn a_device_may_take_a_second_to_connect() {
-        for (connect_ns, expected) in [(0, true), (1_000_000_000, true), (NEVER, false)] {
-            let (_, lines, _) = ready(Model { connect_ns, ..Model::new(KEYBOARD) });
-            assert_eq!(lines.iter().any(|line| line.contains(", connected")), expected);
+        for (connect_ns, late) in [(0, false), (1_000_000_000, false), (1_250_000_000, true)] {
+            let (_, lines, writes) = ready(Model { connect_ns, ..Model::new(KEYBOARD) });
+            assert!(lines.iter().any(|line| line.contains(", connected")));
+            assert_eq!(lines.contains(&"nothing is connected yet".into()), late);
+            assert_eq!(writes.last() == Some(&SETTLE), !late);
+        }
+    }
+
+    #[test]
+    fn a_late_device_is_waited_for_and_then_given_up() {
+        let late = |ms: u64| Model { connect_ns: ms * 1_000_000, ..Model::new(KEYBOARD) };
+        let (_, lines, writes) = ready(late(2_000));
+        assert!(lines.contains(&"a device has connected after up to 900 ms more".into()));
+        assert!(lines.iter().any(|line| line.contains(", connected")));
+        let settled = writes.iter().position(|write| *write == SETTLE).unwrap();
+        assert_eq!(writes[settled + 1..], [(WAIT, 100_000); 10]);
+
+        let (_, lines, writes) = ready(late(4_500));
+        assert!(lines.contains(&"nothing has connected after 3000 ms more".into()));
+        assert!(!lines.iter().any(|line| line.contains(", connected")));
+        assert_eq!(writes[settled + 1..], [(WAIT, 100_000); 30]);
+    }
+
+    /// The write that enables slots comes after an attempt without it, and the
+    /// ports' power after both.
+    #[test]
+    fn ports_that_wait_for_slots_get_them() {
+        let model = Model { needs_slots: true, on_after_reset: false, ..Model::new(KEYBOARD) };
+        let (result, lines, writes) = ready(model);
+        assert_eq!(result, Ok(()));
+        let on = [(0x1f_0020_0420, 0x0e00_0200), (0x1f_0020_0430, 0x0e00_0200)];
+        let wait = (WAIT, 100_000);
+        let slots = (0x1f_0020_0058, 64);
+        assert_eq!(writes[15..], [on[0], on[1], wait, slots, on[0], on[1], wait, SETTLE]);
+        assert!(lines.contains(&"a usb 2 port has no power: enabling 64 slots".into()));
+        assert!(!lines.contains(&"the usb 2 ports don't all get power".into()));
+        assert!(lines.iter().any(|line| line.contains(", connected")));
+    }
+
+    #[test]
+    fn overcurrent_and_a_protocols_own_speeds_are_printed() {
+        let mut model = Model::new(KEYBOARD);
+        model.regs.insert(0x898, 0x1018_0201);
+        model.regs.insert(0x10, 0x0220_fe65);
+        for port in &mut model.ports {
+            port.other |= 1 << 3;
+        }
+        let (_, lines, _) = ready(model);
+        for line in [
+            "port power can't be switched",
+            "port 1: portsc 0x0e0206e9, connected, overcurrent, speed 1 (own) before a port reset",
+            "port 2: portsc 0x0e0002a8, not connected, overcurrent",
+        ] {
+            assert!(lines.contains(&line.into()), "{line}: {lines:?}");
+        }
+    }
+
+    /// Otherwise one that died would end the look for a device on the other.
+    #[test]
+    fn a_port_that_does_not_answer_has_no_device() {
+        assert!(is_connected(0x0002_06e1));
+        assert!(!is_connected(0x0000_02a0));
+        assert!(!is_connected(NO_ANSWER));
+    }
+
+    /// Answers all ones, and takes no write, after `left` accesses.
+    struct Dying {
+        usb: Usb,
+        left: usize,
+        died: Rc<Cell<bool>>,
+    }
+
+    impl Dying {
+        fn lives(&mut self) -> bool {
+            self.died.set(self.left == 0);
+            self.left = self.left.saturating_sub(1);
+            !self.died.get()
+        }
+    }
+
+    impl Peripheral for Dying {
+        fn read(&mut self, now: u64, offset: u64) -> u32 {
+            if self.lives() { self.usb.read(now, offset) } else { NO_ANSWER }
+        }
+
+        fn write(&mut self, now: u64, offset: u64, value: u32) {
+            if self.lives() {
+                self.usb.write(now, offset, value);
+            }
+        }
+    }
+
+    /// Wherever it dies, the look ends in time, and says so by an error or by a line
+    /// for each port.
+    #[test]
+    #[cfg_attr(miri, ignore = "so many runs take too long")]
+    fn a_controller_that_dies_part_way_is_noticed() {
+        let board = board_with([Model::new(NOTHING), Model::new(NOTHING)]);
+        let mut ports_silent = 0;
+        for left in 0.. {
+            assert!(left < 2000, "the look never ends before the controller dies");
+            let died = Rc::new(Cell::new(false));
+            let usb = Usb([Model::new(KEYBOARD), Model::new(KEYBOARD)]);
+            let (result, lines, writes) = ready_on(&board, Dying { usb, left, died: died.clone() });
+            let waits = writes.iter().filter(|(at, _)| *at == WAIT).map(|(_, us)| *us);
+            assert!(waits.sum::<u32>() <= 3_300_000 + 4_220_000, "{left}");
+            if !died.get() {
+                break;
+            }
+            let has = |start: &str| lines.iter().any(|line| line.starts_with(start));
+            assert!(result.is_err() || has("port 1: ") && has("port 2: "), "{left}: {lines:?}");
+            assert!(result.is_ok() || !has("port 1: "));
+            ports_silent += usize::from(lines.iter().any(|line| line.contains("doesn't answer")));
+        }
+        assert!(ports_silent >= 5, "{ports_silent}");
+    }
+
+    /// An error that was there before is not blamed on a controller, and none is
+    /// reported twice.
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn a_bus_error_is_placed() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        for (first, when) in [
+            (0, Some("before usb is touched")),
+            (1, Some("after controller 0")),
+            (2, Some("after controller 1")),
+            (3, Some("after the ports")),
+            (4, None),
+        ] {
+            let (rp1, board) = board_with([Model::new(KEYBOARD), Model::new(NOTHING)]);
+            let checks = Cell::new(0);
+            let bus_error = || checks.replace(checks.get() + 1) >= first;
+            let mut lines = vec![];
+            let print = &mut |line: fmt::Arguments<'_>| lines.push(line.to_string());
+            look(&dt, &rp1, &wait_on(&board), &bus_error, print);
+            let errors: Vec<_> = lines.iter().filter(|line| line.contains("serror")).collect();
+            let expected = when.map(|when| format!("a bus error (serror) is pending {when}"));
+            assert_eq!(errors, expected.iter().collect::<Vec<_>>());
         }
     }
 

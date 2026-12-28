@@ -111,24 +111,40 @@ const PAD_OUTPUT_OFF: u32 = 1 << 7;
 const PAD_INPUT_ON: u32 = 1 << 6;
 const PAD_PULL_UP: u32 = 1 << 3;
 const PAD_PULL_DOWN: u32 = 1 << 2;
-const PAD_CONNECTION: u32 = PAD_OUTPUT_OFF | PAD_INPUT_ON | PAD_PULL_UP | PAD_PULL_DOWN;
+const PAD_DIRECTION: u32 = PAD_OUTPUT_OFF | PAD_INPUT_ON;
+const PAD_PULLS: u32 = PAD_PULL_UP | PAD_PULL_DOWN;
 
 /// The two pins of a device, in one bank, each with its pad's settings, and the
-/// function that connects them to it.
+/// function that connects them to it.  Only the bits `pad_mask` of the pads are set.
 struct PinPair {
     function: u32,
+    pad_mask: u32,
     pins: [(usize, u32); 2],
 }
 
 /// UART0's.  The transmit pin is only an output, without a pull, and the receive
 /// pin only an input, pulled up.
-const UART0_PINS: PinPair =
-    PinPair { function: 4, pins: [(14, 0), (15, PAD_OUTPUT_OFF | PAD_INPUT_ON | PAD_PULL_UP)] };
+const UART0_PINS: PinPair = PinPair {
+    function: 4,
+    pad_mask: PAD_DIRECTION | PAD_PULLS,
+    pins: [(14, 0), (15, PAD_OUTPUT_OFF | PAD_INPUT_ON | PAD_PULL_UP)],
+};
 
 /// The switch of the USB sockets' power, and what reports that they draw too much.
-/// Both can drive and be read, without a pull.
-const USB_POWER_PINS: PinPair =
-    PinPair { function: 2, pins: [(42, PAD_INPUT_ON), (43, PAD_INPUT_ON)] };
+/// Both can drive and be read.  The tree says nothing of their pulls, so those stay.
+const USB_POWER_PINS: PinPair = PinPair {
+    function: 2,
+    pad_mask: PAD_DIRECTION,
+    pins: [(42, PAD_INPUT_ON), (43, PAD_INPUT_ON)],
+};
+
+/// What a pin's registers hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinState {
+    pub pin: usize,
+    pub pad: u32,
+    pub control: u32,
+}
 
 const CLOCKS_COMPATIBLE: &str = "raspberrypi,rp1-clocks";
 const CRYSTAL_COMPATIBLE: &str = "fixed-clock";
@@ -174,19 +190,37 @@ impl<R: Registers> Pins<R> {
         Ok(Self { pair, first: *first, controls, pads })
     }
 
+    /// The registers of a pin: its pad's among the pads, and its control's.
+    fn registers(&self, pin: usize) -> (usize, usize) {
+        let n = pin - self.first;
+        (4 + 4 * n, 4 + 8 * n)
+    }
+
+    fn state(&self) -> [PinState; 2] {
+        self.pair.pins.map(|(pin, _)| {
+            let (pad, control) = self.registers(pin);
+            PinState { pin, pad: self.pads.read32(pad), control: self.controls.read32(control) }
+        })
+    }
+
     /// Set each pin's pad, and then its function.
     fn connect(&self) {
-        for (pin, pad) in self.pair.pins {
-            let n = pin - self.first;
-            set_bits(&self.pads, 4 + 4 * n, PAD_CONNECTION, pad);
-            set_bits(&self.controls, 4 + 8 * n, PIN_FUNCTION | PIN_OVERRIDES, self.pair.function);
+        let PinPair { function, pad_mask, pins } = self.pair;
+        for (pin, value) in pins {
+            let (pad, control) = self.registers(pin);
+            set_bits(&self.pads, pad, pad_mask, value);
+            set_bits(&self.controls, control, PIN_FUNCTION | PIN_OVERRIDES, function);
         }
     }
 }
 
-/// Have the USB controllers' port power switch the sockets'.
-pub fn set_up_usb_power<R: Registers>(rp1: &pcie::Rp1<R>) -> Result<()> {
-    Pins::map(rp1, USB_POWER_PINS).map(|pins| pins.connect())
+/// Have the USB controllers' port power switch the sockets'.  Returns what the pins'
+/// registers held before.
+pub fn set_up_usb_power<R: Registers>(rp1: &pcie::Rp1<R>) -> Result<[PinState; 2]> {
+    let pins = Pins::map(rp1, USB_POWER_PINS)?;
+    let before = pins.state();
+    pins.connect();
+    Ok(before)
 }
 
 /// Start UART0's clock, from the crystal, and connect the UART to GPIO 14 and 15.
@@ -693,17 +727,19 @@ mod tests {
         board.borrow().check_all_arrived();
     }
 
+    /// Their pulls, of which the model's pads have one each, stay as they are.
     #[test]
     fn the_usb_power_pins_are_set_in_their_own_bank() {
         let (rp1, board) = placed_rp1(Board::new());
         let kept = [(0xd_8044, 0xf09f), (0xd_804c, 0xf09f), (0xf_8024, 0x9a), (0xf_8028, 0x96)];
         board.borrow_mut().rp1_regs.extend(kept);
 
-        assert_eq!(set_up_usb_power(&rp1), Ok(()));
+        let state = |pin, pad| PinState { pin, pad, control: 0xf09f };
+        assert_eq!(set_up_usb_power(&rp1), Ok([state(42, 0x9a), state(43, 0x96)]));
         let expected = [
-            (0x1f_000f_8024, 0x52),
+            (0x1f_000f_8024, 0x5a),
             (0x1f_000d_8044, 0x82),
-            (0x1f_000f_8028, 0x52),
+            (0x1f_000f_8028, 0x56),
             (0x1f_000d_804c, 0x82),
         ];
         assert_eq!(board.borrow().writes, expected);
@@ -714,7 +750,7 @@ mod tests {
     fn pins_outside_one_known_bank_are_refused() {
         let (rp1, board) = placed_rp1(Board::new());
         for pins in [(27, 28), (28, 29), (33, 34), (53, 54), (0, 34)] {
-            let pair = PinPair { function: 2, pins: [(pins.0, 0), (pins.1, 0)] };
+            let pair = PinPair { function: 2, pad_mask: 0, pins: [(pins.0, 0), (pins.1, 0)] };
             assert!(Pins::map(&rp1, pair).is_err(), "{pins:?}");
         }
         assert_eq!(board.borrow().writes, []);
