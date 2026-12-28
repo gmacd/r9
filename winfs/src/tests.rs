@@ -635,3 +635,145 @@ fn any_message_has_one_answer() {
         client.server.compose(&mut client.buffers[0], &mut out);
     }
 }
+
+fn flip(client: &mut Client, fbctl: u32, tag: u16) -> Vec<u8> {
+    client.send(tag, &T::Write { fid: fbctl, offset: 0, data: b"flip" })
+}
+
+#[test]
+fn a_flip_of_a_window_that_goes_is_answered_and_leaves_room() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    let windows: Vec<_> = (0..WINDOWS_MAX).map(|_| doubled(&mut client)).collect();
+    for (tag, [_, _, fbctl]) in (100..).zip(&windows) {
+        assert!(flip(&mut client, *fbctl, tag).is_empty());
+    }
+    let ctl = client.open(all, "1/wctl", OWRITE).unwrap();
+    let out = client.send(9, &T::Write { fid: ctl, offset: 0, data: b"delete" });
+    assert_eq!(replies(&out), [(100, R::Write { count: 4 }), (9, R::Write { count: 6 })]);
+    let [_, _, fbctl] = doubled(&mut client);
+    assert!(flip(&mut client, fbctl, 7).is_empty());
+
+    let [root, fb, fbctl] = windows[1];
+    client.clunk(root);
+    client.clunk(fb);
+    let out = client.send(9, &T::Clunk { fid: fbctl });
+    assert_eq!(replies(&out), [(101, R::Write { count: 4 }), (9, R::Clunk)]);
+    assert!(client.frame());
+    assert_eq!(client.say_shown().len(), WINDOWS_MAX - 1);
+}
+
+#[test]
+fn a_second_read_of_a_frame_leaves_the_first() {
+    let mut client = Client::new();
+    let read = T::Read { fid: FRAME, offset: 0, count: 100 };
+    assert!(client.send(5, &read).is_empty());
+    let out = client.send(6, &read);
+    assert_eq!(replies(&out), [(6, R::Error { name: "file in use" })]);
+    let mut out = Vec::new();
+    client.server.compose(&mut client.buffers[0], &mut out);
+    assert!(matches!(replies(&out)[..], [(5, R::Read { .. })]));
+}
+
+#[test]
+fn a_flushed_read_of_a_frame_gets_none() {
+    let mut client = Client::new();
+    client.send(5, &T::Read { fid: FRAME, offset: 0, count: 100 });
+    assert!(client.server.is_due());
+    assert_eq!(replies(&client.send(6, &T::Flush { oldtag: 5 })), [(6, R::Flush)]);
+    assert!(!client.server.is_due());
+}
+
+#[test]
+fn the_next_program_has_the_picture_that_was_shown() {
+    let mut client = Client::new();
+    let root = client.attach("new -r 0 30 8 4").unwrap();
+    let fb = client.open(root, "fb", OWRITE).unwrap();
+    client.put(root, "fbctl", "double").unwrap();
+    client.write(fb, "new!").unwrap();
+    let fbctl = client.open(root, "fbctl", OWRITE).unwrap();
+    assert!(flip(&mut client, fbctl, 7).is_empty());
+    client.write(fb, "old!").unwrap();
+    client.clunk(fb);
+    client.open(root, "fb", OWRITE).unwrap();
+    assert_eq!(client.get(root, "fbmem").unwrap(), "1\n", "memory it can attach");
+    assert!(client.get(root, "fbctl").unwrap().ends_with(" 0\n"));
+    let shown = client.open(root, "fb", OREAD).unwrap();
+    assert_eq!(&client.read(shown).unwrap()[..5], "new!\0");
+}
+
+#[test]
+fn a_walk_cut_short_makes_no_fid() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    let root = client.attach("new").unwrap();
+    assert_eq!(client.walk_as(all, 50, &["1", "nothing"]).unwrap_err(), "cut short");
+    assert_eq!(client.call(&T::Clunk { fid: 50 }).unwrap_err(), "unknown fid");
+    client.walk_as(all, 50, &["1", "..", "1", "label"]).unwrap();
+    assert_eq!(client.walk_as(root, 51, &["..", "1"]).unwrap_err(), "cut short");
+    client.call(&T::Open { fid: 50, mode: OREAD }).unwrap();
+    assert_eq!(client.walk_as(50, 52, &[]).unwrap_err(), "fid already open");
+    assert_eq!(client.walk_as(all, 50, &[]).unwrap_err(), "fid in use");
+}
+
+#[test]
+fn a_remove_lets_go_of_the_fid() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    assert_eq!(client.call(&T::Remove { fid: root }).unwrap_err(), "permission denied");
+    assert_eq!(client.segments.live.get(), 0);
+    assert_eq!(client.call(&T::Clunk { fid: root }).unwrap_err(), "unknown fid");
+}
+
+#[test]
+fn a_new_version_starts_again() {
+    let mut client = Client::new();
+    let [root, _, fbctl] = doubled(&mut client);
+    assert!(flip(&mut client, fbctl, 7).is_empty());
+    let out = client.send(NOTAG, &T::Version { msize: 100, version: VERSION });
+    assert!(matches!(replies(&out)[..], [(NOTAG, R::Error { .. })]));
+    assert_eq!(client.segments.live.get(), 0);
+    assert_eq!(client.attach("").unwrap_err(), "no version agreed");
+    let out = client.send(NOTAG, &T::Version { msize: 1000, version: VERSION });
+    assert_eq!(replies(&out), [(NOTAG, R::Version { msize: 1000, version: VERSION })]);
+    assert_eq!(client.call(&T::Clunk { fid: root }).unwrap_err(), "unknown fid");
+    let auth = T::Attach { fid: 1, afid: 2, uname: "test", aname: "" };
+    assert_eq!(client.call(&auth).unwrap_err(), "authentication not required");
+    client.attach("").unwrap();
+}
+
+#[test]
+fn only_some_modes_open_a_file() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    for mode in [3, 0x20, 0x40, 0x80] {
+        assert_eq!(client.open(root, "label", mode).unwrap_err(), "bad open mode");
+    }
+    assert_eq!(client.open(root, "", OWRITE).unwrap_err(), "permission denied");
+    client.open(root, "label", OWRITE | 0x10).unwrap();
+}
+
+#[test]
+fn there_is_an_end_to_fids() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    let refused = (100..10_000).find(|&fid| client.walk_as(all, fid, &[]).is_err());
+    assert_eq!(refused, Some(100 + 4096 - 2));
+    client.clunk(100);
+    client.walk_as(all, 100, &[]).unwrap();
+}
+
+#[test]
+fn a_flip_of_a_part_draws_only_that() {
+    let mut client = Client::new();
+    let [_, _, fbctl] = doubled(&mut client);
+    let part = T::Write { fid: fbctl, offset: 0, data: b"flip 0 0 1 1" };
+    for tag in 5..8 {
+        client.buffers.iter_mut().for_each(|buffer| buffer.0.fill(1));
+        assert!(client.send(tag, &part).is_empty());
+        assert!(client.frame());
+        client.say_shown();
+    }
+    let drawn = client.buffers[client.shown].0.iter().filter(|&&pixel| pixel != 1).count();
+    assert_eq!(drawn, 1);
+}

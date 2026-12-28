@@ -27,9 +27,17 @@ const POSTED: &str = "/srv/wsys";
 const NFD: u64 = 64;
 
 /// How each process is forked: with its own copy of the descriptors, to close, a name
-/// space with no mounts, an empty environment, and no parent to wait for it.
-const DETACHED: u64 =
-    libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
+/// space with no mounts, an empty environment, a note group of its own, so that a ^C is
+/// not for it, and no parent to wait for it.
+const DETACHED: u64 = libr9::RFPROC
+    | libr9::RFFDG
+    | libr9::RFCNAMEG
+    | libr9::RFCENVG
+    | libr9::RFNOTEG
+    | libr9::RFNOWAIT;
+
+/// The error of a mount whose server has ended.
+const HUNG_UP: &str = "mount connection closed";
 
 /// The least time between two frames, for a display that does not wait, and the time that
 /// programs get to draw after one, before the next is composed.
@@ -44,12 +52,16 @@ extern "C" fn main() {
         libr9::usage("wsys")
     }
     let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    if !pixels.is_shared() {
+        libr9::fail("/dev/fb", "its memory cannot be attached".into())
+    }
     if let Err(err) = start(pixels) {
         libr9::fail(POSTED, err)
     }
 }
 
-/// Start both processes, and post the connection.
+/// Start both processes, and post the connection.  When this fails neither stays: the
+/// server ends with the last use of `frame`.
 fn start(pixels: Pixels) -> Result<(), Error> {
     let (ours, theirs) = File::pipe()?;
     if let Forked::Child = libr9::fork(DETACHED)? {
@@ -60,24 +72,44 @@ fn start(pixels: Pixels) -> Result<(), Error> {
     libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
     libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("frame"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
-    if let Forked::Child = libr9::fork(DETACHED)? {
-        keep_only(&[&[frames.fd()], &pixels.fds()[..]].concat());
-        let ended = show(&frames, &pixels);
-        libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
+    post(&ours)?;
+    match libr9::fork(DETACHED) {
+        Ok(Forked::Child) => {
+            let kept = keep_only(&[&[frames.fd()], &pixels.fds()[..]].concat());
+            let ended = kept.and_then(|()| show(&frames, &pixels));
+            libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
+        }
+        Ok(Forked::Parent(_)) => Ok(()),
+        Err(err) => {
+            let _ = libr9::path_remove(POSTED);
+            Err(err)
+        }
     }
-    post(&ours)
 }
 
-/// Close every descriptor but those in `fds`.
-fn keep_only(fds: &[u64]) {
-    for other in (0..NFD).filter(|other| !fds.contains(other)) {
+/// Close every descriptor but those in `fds`, and have 0 to 2 be `/dev/null`: a [`File`]
+/// that got one of these would not be closed when it is dropped.
+fn keep_only(fds: &[u64]) -> Result<(), Error> {
+    let null = File::open("#c/null", libr9::ORDWR)?;
+    for fd in (0..=2).filter(|fd| !fds.contains(fd)) {
+        null.dup_to(fd)?;
+    }
+    drop(null);
+    for other in (3..NFD).filter(|other| !fds.contains(other)) {
         let _ = File::from_fd(other).close();
     }
+    Ok(())
 }
 
-/// Post `connection`.  A file that could not be given the descriptor does not stay.
+/// Post `connection`, in place of one whose server was killed.  A file that could not be
+/// given the descriptor does not stay.
 fn post(connection: &File) -> Result<(), Error> {
     let number = format!("{}", connection.fd());
+    let last = File::open(POSTED, libr9::ORDWR)
+        .and_then(|last| libr9::path_mount(&last, "/mnt", libr9::MREPL, None));
+    if last.is_err_and(|err| err.as_str() == HUNG_UP) {
+        libr9::path_remove(POSTED)?;
+    }
     let posted = File::create(POSTED, libr9::OWRITE, 0o600)?.write(number.as_bytes());
     if posted.is_err() {
         let _ = libr9::path_remove(POSTED);
@@ -106,7 +138,7 @@ fn show(frames: &File, pixels: &Pixels) -> Result<(), Error> {
 /// mount of its own files.
 fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
     let _ = libr9::on_note(|note| note == libr9::NOTE_CLOSED_PIPE);
-    keep_only(&[&[connection.fd()], &pixels.fds()[..]].concat());
+    keep_only(&[&[connection.fd()], &pixels.fds()[..]].concat()).map_err(|_| "no /dev/null")?;
     libr9::path_chdir("/").map_err(|_| "no root")?;
     let pid = libr9::file_number("#c/pid").map_err(|_| "no pid")?;
     let screen = pixels.screen();

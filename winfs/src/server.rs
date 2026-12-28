@@ -222,8 +222,8 @@ impl<M: Memory> Server<M> {
         });
     }
 
-    /// The reply to `request`, or none when it waits.  What a read gives is put in `data`, and replies to
-    /// others that waited go to `out`.
+    /// The reply to `request`, or none when it waits.  What a read gives is put in `data`,
+    /// and replies to others that waited go to `out`.
     fn answer<'a>(
         &mut self,
         tag: u16,
@@ -235,7 +235,7 @@ impl<M: Memory> Server<M> {
             return Err(ERR_TAG);
         }
         let reply = match *request {
-            T::Version { msize, version } => self.version(msize, version)?,
+            T::Version { msize, version } => self.version(msize, version, out)?,
             T::Auth { .. } => return Err(ERR_NOAUTH),
             T::Attach { fid, afid, aname, .. } => self.attach(fid, afid, aname)?,
             T::Flush { oldtag } => self.flush(oldtag, out),
@@ -245,9 +245,10 @@ impl<M: Memory> Server<M> {
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;
                 if self.open_fid(fid, OWRITE)?.node == Node::Frame {
-                    if self.pace.replace(tag).is_some() {
+                    if self.pace.is_some() {
                         return Err(ERR_INUSE);
                     }
+                    self.pace = Some(tag);
                     return Ok(None);
                 }
                 self.read(fid, offset, count, data)?;
@@ -255,11 +256,11 @@ impl<M: Memory> Server<M> {
             }
             T::Write { fid, offset, data } => return self.write(tag, fid, offset, data, out),
             T::Clunk { fid } => {
-                self.close(fid)?;
+                self.close(fid, out)?;
                 R::Clunk
             }
             T::Remove { fid } => {
-                self.close(fid)?;
+                self.close(fid, out)?;
                 return Err(ERR_PERM);
             }
             T::Stat { fid } => {
@@ -296,12 +297,18 @@ impl<M: Memory> Server<M> {
         if self.fids.len() >= NFID { Err(ERR_TOOMANY) } else { Ok(()) }
     }
 
-    fn version(&mut self, msize: u32, version: &str) -> Result<R<'static>, &'static str> {
+    /// Start again with no fids and no requests, none of which is answered.
+    fn version(
+        &mut self,
+        msize: u32,
+        version: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<R<'static>, &'static str> {
+        self.flips.clear();
         while let Some((&fid, _)) = self.fids.first_key_value() {
-            self.close(fid)?;
+            self.close(fid, out)?;
         }
         (self.has_version, self.msize, self.pace) = (false, MSIZE, None);
-        self.flips.clear();
         let msize = MSIZE.min(msize as usize);
         if version != VERSION {
             return Ok(R::Version { msize: msize as u32, version: "unknown" });
@@ -415,7 +422,7 @@ impl<M: Memory> Server<M> {
             if self.writers.contains_key(&id) {
                 return Err(ERR_INUSE);
             }
-            if self.given.contains(&id) {
+            if self.given.contains(&id) || self.desk.window(id)?.pictures.path().is_empty() {
                 self.desk.renew(id)?;
                 self.given.retain(|&given| given != id);
             }
@@ -426,7 +433,7 @@ impl<M: Memory> Server<M> {
     }
 
     /// Let go of `fid`, and of its window when it was the last that owned it.
-    fn close(&mut self, fid: u32) -> Result<(), &'static str> {
+    fn close(&mut self, fid: u32, out: &mut Vec<u8>) -> Result<(), &'static str> {
         let closed = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
         if let Some(id) = closed.node.window()
             && self.writers.get(&id) == Some(&fid)
@@ -437,7 +444,7 @@ impl<M: Memory> Server<M> {
         if let Some(id) = closed.owned
             && !self.fids.values().any(|other| other.owned == Some(id))
         {
-            self.remove(id);
+            self.remove(id, out);
         }
         let is_pace = |node| matches!(node, Node::Pace | Node::Frame);
         if is_pace(closed.node) && !self.fids.values().any(|other| is_pace(other.node)) {
@@ -446,8 +453,12 @@ impl<M: Memory> Server<M> {
         Ok(())
     }
 
-    /// Remove the window `id`, if it is still there.
-    fn remove(&mut self, id: u32) {
+    /// Remove the window `id`, if it is still there, and answer its flip, if one waits.
+    fn remove(&mut self, id: u32, out: &mut Vec<u8>) {
+        if let Some(at) = self.flips.iter().position(|flip| flip.window == id) {
+            let flip = self.flips.remove(at);
+            put(flip.tag, &R::Write { count: flip.count }, out);
+        }
         let _ = self.desk.remove(id);
         self.writers.remove(&id);
         self.given.retain(|&given| given != id);
@@ -610,7 +621,7 @@ impl<M: Memory> Server<M> {
                 }
             }
             Kind::Label => self.desk.set_label(id, check_label(text)?)?,
-            Kind::Wctl => self.window_control(id, text)?,
+            Kind::Wctl => self.window_control(id, text, out)?,
             Kind::Fb | Kind::Fbmem => return Err(ERR_PERM),
         }
         done
@@ -647,7 +658,12 @@ impl<M: Memory> Server<M> {
     }
 
     /// Do what `message` to `wctl` asks.
-    fn window_control(&mut self, id: u32, message: &str) -> Result<(), &'static str> {
+    fn window_control(
+        &mut self,
+        id: u32,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
         let mut words = message.split_ascii_whitespace();
         let command = words.next().unwrap_or("");
         let numbers: Result<Vec<i32>, _> = words.map(str::parse).collect();
@@ -659,7 +675,7 @@ impl<M: Memory> Server<M> {
             ("unhide", []) => self.desk.set_hidden(id, false),
             ("delete", []) => {
                 self.desk.window(id)?;
-                self.remove(id);
+                self.remove(id, out);
                 Ok(())
             }
             _ => Err(ERR_BADARG),

@@ -26,7 +26,7 @@ extern "C" fn main() {
         match flag {
             'r' => {
                 let numbers = [(); 4].map(|()| flags.value().unwrap_or_else(|| usage()));
-                place = format!(" -r {}", numbers.join(" "));
+                place = format!("-r {}", numbers.join(" "));
             }
             'l' => label = Some(flags.value().unwrap_or_else(|| usage())),
             _ => usage(),
@@ -36,7 +36,7 @@ extern "C" fn main() {
     let Some(command) = operands.next() else { usage() };
     let args: Vec<_> = operands.collect();
     let label = label.unwrap_or(command);
-    if let Err(err) = open_window(&format!("new{place} -l {label}")) {
+    if let Err(err) = open_window(&format!("{place} -l {label}")) {
         libr9::fail(SERVER, err)
     }
     if command.contains('/') {
@@ -47,12 +47,12 @@ extern "C" fn main() {
     libr9::fail(command, libr9::last_error())
 }
 
-/// Put the files of the new window that `spec` describes in front of those in `/dev`, in
-/// a name space of this process's own.
+/// Have the new window that `spec` describes be the screen, in a name space of this
+/// process's own.
 fn open_window(spec: &str) -> Result<(), Error> {
     libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
     let server = File::open(SERVER, libr9::ORDWR)?;
-    libr9::path_mount(&server, "/dev", libr9::MBEFORE, Some(spec))
+    libr9::screen::open_window(&server, spec)
 }
 
 /// Say how the command is used and exit.

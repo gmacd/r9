@@ -42,7 +42,8 @@ A window's directory:
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.
 - The window goes when the mount that made it does, so also when its programs end or
-  are killed. After `delete` its files fail.
+  are killed. After `delete` its files fail, and a program in it that opens `/dev/fb`
+  again finds no screen: `window` puts `/dev/null` over the files of the screen behind.
 - `window [-r ...] [-l label] cmd args` makes a window and runs a command in it: a
   copy of the name space, the mount, an `exec`.
 
@@ -68,8 +69,9 @@ half a drawing.
 - The **server** answers 9P and composes. It is one loop, with no locks.
 - The **shower** flips. It is a client of the server like any other, with a file
   `frame` that only it can open. A read of `frame` is answered when the hidden buffer
-  holds something new. That file is the tree of a spec of its own, `frame`. It then writes `flip` to the real `fbctl`, writes `shown` to
-  `frame`, sleeps about 4 ms, and reads again.
+  holds something new. That file is the tree of a spec of its own, `frame`. It then
+  writes `flip` to the real `fbctl`, writes `shown` to `frame`, sleeps about 4 ms, and
+  reads again.
 
 A program's `flip` is answered when its picture is on the screen, which paces it. The
 sleep lets every program that woke at the last frame draw before the next is composed.
@@ -102,7 +104,10 @@ smooth text can follow.
 |---|---|
 | A program is killed or faults | Its window goes. The others don't notice |
 | A program never flips, or writes nonsense in its segment | Only its own window shows it |
-| `wsys` dies | Every window's files fail and `/dev/fb` is free. A new `wsys` starts empty |
+| `wsys` dies | Every window's files fail and `/dev/fb` is free. A new `wsys` starts empty, and replaces the dead one's `/srv/wsys` |
+| ^C at the shell that started `wsys` | Nothing: it has a note group of its own |
+| `wsys` runs in a window of another machine | It does not start: both its processes need the screen's memory |
+| The display does not flip in 100 ms | `wsys` ends, and all windows with it. Not seen so far |
 | There is no memory for a window | The mount fails |
 | 32 requests wait at once | The kernel sends no more, not even the shower's `shown`, which is what answers flips. So a window has one flip waiting at most, and there are 24 windows at most |
 
@@ -115,7 +120,10 @@ Limits: 24 windows. A full-screen window at 1920x1080 takes 16.6 MB.
 - **One CPU, no priorities.** This plan took one busy program for bearable. It was not:
   each process a frame goes through waited behind it. See "Measured".
 - **The 4 ms** hold: every case below has all its frames.
-- **`#g` is open to all.** Good enough for one user.
+- **`#g` is open to all.** Good enough for one user. `#f` is too, so any program can
+  still flip the real screen.
+- **A window from another machine** gives a path in `fbmem` that could be that of a
+  segment here. To be settled when there is a network.
 
 ## Choices
 
@@ -150,7 +158,8 @@ Ten busy programs change nothing either.
 The busy ones are why the run queue is in two parts: a process that has slept since it
 last used up a slice goes ahead of those that have not, and cuts their slices short. When
 those got less than 10 ms between them for 100 ms, one of them goes ahead for a whole
-slice. A slice is two ticks.
+slice. A slice is two ticks. A busy one that is cut short stays the first until it has run
+for 10 ms, so that they share evenly.
 
 ## Steps
 

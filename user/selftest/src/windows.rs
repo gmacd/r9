@@ -2,10 +2,11 @@
 //! of each other, and what the real screen has then.
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use libr9::screen::{PIXEL_LEN, Screen};
-use libr9::{File, Forked, ORDWR, OREAD};
+use libr9::screen::{PIXEL_LEN, Pixels, Screen, open_window};
+use libr9::{Dir, File, Forked, ORDWR, OREAD};
 
 use super::harness::{capture, expect, read_file, write_file};
 
@@ -35,7 +36,8 @@ struct Holder {
 pub fn check(screen: &Screen) {
     let posts = libr9::path_bind("#s", "/srv", libr9::MREPL | libr9::MCREATE);
     expect(posts.is_ok(), "no /srv");
-    capture("/boot/bin/wsys", &[], b"").expect_ok("");
+    let segments = names("#g");
+    start();
     let stripes = hold("-r 20 60 200 120 -l stripes", "/boot/bin/screentest", &[], false);
     let bar = hold("-r 340 60 200 100 -l bar", "/boot/bin/fbflip", &["40"], false);
     let copied = hold("-r 340 220 100 60 -l copied", "/boot/bin/fbflip", &["10"], true);
@@ -96,22 +98,84 @@ pub fn check(screen: &Screen) {
     }
     screen.expect_all(&[(122, 132, BACKGROUND), (345, 70, BACKGROUND)]);
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
+    check_deleted();
+    expect(names("#g") == segments, "a window's segment stays");
     stop();
+    capture("/boot/bin/wsys", &[], b"").expect_ok("");
+    let again = capture("/boot/bin/wsys", &[], b"");
+    expect(!again.status.is_empty() && processes().len() == 2, "a second wsys");
+    stop();
+    expect(libr9::path_remove("/srv/wsys").is_ok(), "/srv/wsys stays");
     libr9::println!("windows: ok");
+}
+
+/// Start the window system from a note group that then gets a note, as from a ^C, which
+/// must not end it.  The sender does not get it.
+fn start() {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG) {
+        Ok(Forked::Child) => {
+            capture("/boot/bin/wsys", &[], b"").expect_ok("");
+            let pid = libr9::own_pid().unwrap_or_else(|err| libr9::fail("#c/pid", err));
+            write_file(&format!("/proc/{pid}/notepg"), b"interrupt");
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(_)) => {
+            let ended = libr9::wait();
+            expect(ended.is_ok_and(|ended| ended.status.is_empty()), "the start of wsys");
+        }
+        Err(err) => libr9::fail("wsys", err),
+    }
+}
+
+/// The processes of the window system.
+fn processes() -> Vec<u64> {
+    let all = libr9::processes().unwrap_or_default();
+    all.iter().filter(|process| process.name == "wsys").map(|process| process.pid).collect()
+}
+
+/// The names in the directory `path`, sorted.
+fn names(path: &str) -> Vec<String> {
+    let mut dir = Dir::open(path).unwrap_or_else(|err| libr9::fail(path, err));
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = dir.next_entry() {
+        names.push(entry.name.into());
+    }
+    names.sort_unstable();
+    names
+}
+
+/// A program whose window is gone has no screen, not the one behind the window.
+fn check_deleted() {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
+        Ok(Forked::Child) => {
+            let opened = File::open("/srv/wsys", ORDWR)
+                .and_then(|server| open_window(&server, "-r 0 30 50 20"));
+            expect(opened.is_ok(), "no window");
+            let has_size = libr9::screen::screen().is_ok_and(|screen| screen.width == 50);
+            expect(has_size, "the screen is not the window");
+            write_file("/dev/wctl", b"delete");
+            expect(libr9::screen::screen().is_err(), "a screen after delete");
+            expect(Pixels::open().is_err(), "pixels after delete");
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(_)) => {
+            let ended = libr9::wait();
+            expect(ended.is_ok_and(|ended| ended.status.is_empty()), "a deleted window");
+        }
+        Err(err) => libr9::fail("a deleted window", err),
+    }
 }
 
 /// Kill the server, after which the screen is free and nothing can be mounted.
 fn stop() {
-    let all = libr9::processes().unwrap_or_default();
-    let ours: Vec<_> = all.iter().filter(|process| process.name == "wsys").collect();
+    let ours = processes();
     expect(ours.len() == 2, "wsys is not two processes");
-    write_file(&format!("/proc/{}/ctl", ours[0].pid), b"kill");
+    write_file(&format!("/proc/{}/ctl", ours[0]), b"kill");
     let is_free = || File::open("/dev/fb", libr9::OWRITE).is_ok();
     expect(wait_until(is_free), "wsys has the screen after its end");
     let server = File::open("/srv/wsys", ORDWR);
     let mounted = server.and_then(|s| libr9::path_mount(&s, "/mnt", libr9::MREPL, None));
     expect(mounted.is_err(), "a mount of a server that is gone");
-    expect(libr9::path_remove("/srv/wsys").is_ok(), "/srv/wsys stays");
 }
 
 /// Start a child with the window that `spec` describes, in which it runs `program`.  With
@@ -124,10 +188,8 @@ fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
         Ok(Forked::Parent(_)) => Holder { go, done },
         Ok(Forked::Child) => {
             drop((go, done));
-            let server = File::open("/srv/wsys", ORDWR);
-            let spec = format!("new {spec}");
-            let mounted = server
-                .and_then(|s| libr9::path_mount(&s, "/dev", libr9::MBEFORE, Some(&spec)))
+            let mounted = File::open("/srv/wsys", ORDWR)
+                .and_then(|server| open_window(&server, spec))
                 .and_then(|()| match is_far {
                     true => libr9::path_bind("/dev/null", "/dev/fbmem", libr9::MREPL),
                     false => Ok(()),
@@ -135,7 +197,8 @@ fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
             if let Err(err) = mounted {
                 libr9::fail("a window", err)
             }
-            let ran = capture(program, args, b"in a window\n");
+            let input: &[u8] = if program.ends_with("fbtext") { b"in a window\n" } else { b"" };
+            let ran = capture(program, args, input);
             if !ran.status.is_empty() {
                 libr9::exits(&ran.status)
             }

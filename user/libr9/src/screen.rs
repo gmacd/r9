@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{Error, File, ORDWR, OREAD, last_error};
+use crate::{Error, File, MBEFORE, MREPL, ORDWR, OREAD, last_error};
 
 /// The bytes of a pixel in `/dev/fb`: blue, green, red, and one that is all ones.
 pub const PIXEL_LEN: usize = 4;
@@ -30,6 +30,18 @@ impl Screen {
 /// does not know how to draw on.
 pub fn screen() -> Result<Screen, Error> {
     Ok(describe(&File::open("/dev/fbctl", OREAD)?)?.0)
+}
+
+/// Have the new window that `spec` describes, which `server`, `/srv/wsys`, makes, be the
+/// screen in this name space.  The screen there was is hidden, so that nothing draws on it
+/// once the window is gone: `/dev/fb` and `/dev/fbctl` are then `/dev/null`.
+pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
+    for path in ["/dev/fb", "/dev/fbctl", "/dev/fbmem"] {
+        if crate::path_stat(path).is_ok() {
+            crate::path_bind("/dev/null", path, MREPL)?;
+        }
+    }
+    crate::path_mount(server, "/dev", MBEFORE, Some(&alloc::format!("new {spec}")))
 }
 
 /// What `ctl`, which is `/dev/fbctl`, says: the screen, and where in its memory
@@ -101,6 +113,11 @@ impl Pixels {
 
     pub fn screen(&self) -> Screen {
         self.screen
+    }
+
+    /// Whether the screen's memory is attached, so that a child has it too.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.memory, Memory::Attached { .. })
     }
 
     /// The descriptors this needs.
