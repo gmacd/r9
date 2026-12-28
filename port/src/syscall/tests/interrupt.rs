@@ -88,7 +88,7 @@ fn the_waits_of_a_pipe_are_interrupted() {
 #[test]
 fn a_console_read_is_interrupted() {
     is_interrupted_at_every_stop(|page, _| {
-        crate::cons::tests::reset();
+        crate::devcons::tests::reset();
         let at = page.as_mut_ptr() as u64;
         let fd = path_call(page, OPEN, b"/dev/cons", [OREAD, 0]);
         if fd == ERR { ERR } else { dispatch(PREAD, [fd, at, 8, u64::MAX, 0, 0], 0) }

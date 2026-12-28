@@ -85,7 +85,8 @@ pub use dir::Dir;
 pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
-    File, path_bind, path_chdir, path_mount, path_remove, path_stat, path_unmount, path_wstat,
+    File, file_number, path_bind, path_chdir, path_mount, path_remove, path_stat, path_unmount,
+    path_wstat,
 };
 pub use input::{Input, each_input};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};

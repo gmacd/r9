@@ -31,6 +31,7 @@ pub mod devwd;
 pub mod elf;
 pub mod fd;
 pub mod fdt;
+pub mod line;
 pub mod mach;
 pub mod maths;
 pub mod mcslock;

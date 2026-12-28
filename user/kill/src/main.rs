@@ -14,7 +14,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::vec::Vec;
 
-use libr9::{Error, File, Forked, Output};
+use libr9::{Error, File, Output};
 
 /// The program's main: the runtime's `_start` calls it.  An operand of `-x` or `-n`
 /// that is no pid is a usage error, found before any process is killed.  The exit
@@ -55,7 +55,7 @@ fn send(pid: u64, file: &str, text: &str) -> Result<(), Error> {
 /// Print the `echo` line of every live process whose name is one of `names`,
 /// but not this process's own.
 fn print_lines(names: &[&str]) -> Result<(), Error> {
-    let own = own_pid()?;
+    let own = libr9::file_number("#c/pid")?;
     let mut out = Output::stdout();
     for process in libr9::processes()? {
         if process.pid != own && names.contains(&&*process.name) {
@@ -63,27 +63,6 @@ fn print_lines(names: &[&str]) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// This process's pid.  The kernel has no call that gives a process its own
-/// pid, so the pid comes from the status of a helper: a child forked to
-/// block reading an empty pipe, whose status names its parent, this
-/// process.  The helper shares this process's descriptors, so the close of the
-/// pipe's write end here ends it, and it is awaited before the caller takes a
-/// listing it could be in.
-fn own_pid() -> Result<u64, Error> {
-    let (r, w) = File::pipe()?;
-    let helper = match libr9::fork(libr9::RFPROC)? {
-        Forked::Child => {
-            let _ = r.read(&mut [0u8; 1]);
-            libr9::exits("")
-        }
-        Forked::Parent(pid) => pid,
-    };
-    let status = libr9::process(helper);
-    w.close()?;
-    while libr9::wait()?.pid != helper {}
-    Ok(status?.ok_or("the helper is gone")?.parent)
 }
 
 /// Say how the command is used and exit.
