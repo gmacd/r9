@@ -50,6 +50,7 @@ ramfs: private mount ok
 ramfs: unmount ok
 ramfs: posted ok
 wc: ok
+mkdir: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old
