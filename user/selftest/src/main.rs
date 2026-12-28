@@ -124,15 +124,16 @@ const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256
 const PATH_BUF_LEN: usize = 256;
 
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's and the
-/// disk's, in the order its read lists them.  [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 12] = [
+/// disks', in the order its read lists them.  [`dev_files`] gives those of this machine.
+const DEV_FILES: [&str; 13] = [
     "cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl", "sd0",
+    "sd1",
 ];
 
-/// The files `/dev` holds here: the disk's directory is there only with a disk.
+/// The files `/dev` holds here: a disk's directory is there only with the disk.
 fn dev_files() -> &'static [&'static str] {
-    let has_disk = libr9::path_stat("#S/sd0").is_ok();
-    &DEV_FILES[..DEV_FILES.len() - usize::from(!has_disk)]
+    let absent = ["#S/sd0", "#S/sd1"].iter().filter(|disk| libr9::path_stat(disk).is_err()).count();
+    &DEV_FILES[..DEV_FILES.len() - absent]
 }
 
 /// The programs of `/boot/bin`, in the archive's order.

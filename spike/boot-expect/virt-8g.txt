@@ -162,6 +162,10 @@ init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 rc: cd: /loop: file does not exist
 a third shell
 bin lib
+made by the host
+   5000    5000   23893 /mnt/copy
+by r9
+the disk is well
 !init: rc ended
 init: exited: init: halt
 init: all memory was given back
