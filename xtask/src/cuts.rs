@@ -12,9 +12,9 @@
 //! | 0, 8 | the first sector written, and how many |
 //! | 16 | flags, 1 for a flush |
 //!
-//! A write that was not flushed may be lost, and the disk may do later ones first.  So at
-//! each write the disk is looked at as it is with all before it, and with that write alone
-//! of those after the last flush.
+//! A write that was not flushed may be lost, and the disk may do later ones first.  A file
+//! system can't go by its order then, so a second write before a flush is an error.  With
+//! none, what a cut may leave is the disk as of each write.
 
 use std::{collections::HashMap, fs, path::Path, result::Result as StdResult};
 
@@ -40,8 +40,9 @@ enum Entry<'a> {
     Flush,
 }
 
-/// The entries of `log`.
-fn entries(log: &[u8]) -> Result<Vec<Entry<'_>>> {
+/// The entries of `log`, and the bytes after them: what was written since the last flush, when
+/// QEMU counts the entries.
+fn entries(log: &[u8]) -> Result<(Vec<Entry<'_>>, &[u8])> {
     let number = |at: usize| -> Result<u64> {
         let bytes = log.get(at..at + 8).ok_or("the log is cut short")?;
         Ok(u64::from_le_bytes(bytes.try_into()?))
@@ -71,7 +72,15 @@ fn entries(log: &[u8]) -> Result<Vec<Entry<'_>>> {
             _ => return Err(format!("the log has an entry with flags {flags}").into()),
         }
     }
-    Ok(entries)
+    Ok((entries, log.get(at..).unwrap_or(&[])))
+}
+
+/// Fail unless all in `log` is flushed.
+fn check_idle(log: &[u8]) -> Result<()> {
+    match entries(log)? {
+        (entries, []) if entries.last() == Some(&Entry::Flush) => Ok(()),
+        _ => Err("a write that a program had the reply of was not flushed".into()),
+    }
 }
 
 /// A disk in memory that keeps what is written to it apart from what it had.
@@ -234,49 +243,54 @@ fn look(mut disk: Disk, copies: &Copies) -> Result<(usize, usize)> {
 
 /// Look at everything that the disk with the image `before` may have held as `log` was written,
 /// and say how much that was.  One that needs a repair, late in the log, is written to `keep`.
-pub fn cuts(before: &Path, log: &Path, copies: &Copies, keep: &Path) -> Result<String> {
+/// `idle` is the log as it was once when nothing was being written.
+pub fn cuts(
+    before: &Path,
+    idle: &Path,
+    log: &Path,
+    copies: &Copies,
+    keep: &Path,
+) -> Result<String> {
+    check_idle(&fs::read(idle)?)?;
     let (before, log) = (fs::read(before)?, fs::read(log)?);
-    let (said, kept) = replay(&before, &entries(&log)?, copies)?;
+    let (said, kept) = replay(&before, &entries(&log)?.0, copies)?;
     fs::write(keep, kept)?;
     Ok(said)
 }
 
 /// Do as [`cuts`] says, and give the image to keep.
 fn replay(before: &[u8], entries: &[Entry], copies: &Copies) -> Result<(String, Vec<u8>)> {
-    let mut flushed = Disk { before, written: HashMap::new() };
-    let mut all = flushed.clone();
-    let (mut looks, mut repairs, mut most, mut unflushed) = (0, 0, 0, 0);
+    let mut disk = Disk { before, written: HashMap::new() };
+    let (mut looks, mut repairs, mut made) = (0, 0, 0);
+    let mut is_flushed = true;
     let mut keep = None;
     for (n, entry) in entries.iter().enumerate() {
         let Entry::Write { offset, data } = entry else {
-            flushed = all.clone();
-            unflushed = 0;
+            is_flushed = true;
             continue;
         };
-        all.put(*offset, data)?;
-        unflushed += 1;
-        let mut disks = vec![all.clone()];
-        if unflushed > 1 {
-            let mut alone = flushed.clone();
-            alone.put(*offset, data)?;
-            disks.push(alone);
+        if !is_flushed {
+            return Err(format!("entry {n}: a write before the last was flushed").into());
         }
-        for disk in disks {
-            looks += 1;
-            let (repaired, made) =
-                look(disk.clone(), copies).map_err(|err| format!("after entry {n}: {err}"))?;
-            most = most.max(made);
-            if repaired > 0 {
-                repairs += 1;
-                keep = Some(disk);
-            }
+        is_flushed = false;
+        disk.put(*offset, data)?;
+        looks += 1;
+        let (repaired, found) =
+            look(disk.clone(), copies).map_err(|err| format!("after entry {n}: {err}"))?;
+        if found < made {
+            return Err(format!("after entry {n}: {found} copies of {made}").into());
+        }
+        made = found;
+        if repaired > 0 {
+            repairs += 1;
+            keep = Some(disk.clone());
         }
     }
     let keep = keep.ok_or("nothing ever needed a repair")?;
-    if most < 2 {
+    if made < 2 {
         return Err("there are too few copies".into());
     }
-    let said = format!("{looks} cuts, {repairs} repaired, {most} copies");
+    let said = format!("{looks} cuts, {repairs} repaired, {made} copies");
     Ok((said, keep.bytes()))
 }
 
@@ -340,8 +354,13 @@ mod tests {
         log
     }
 
-    /// Copy a file three times on a disk that has it, and look at every cut of that.
-    fn run(name: &str, is_lazy: bool) -> StdResult<String, String> {
+    /// Copy a file three times on a disk that has it, do `then` with the directory of the
+    /// copies, and look at every cut of that.
+    fn run(
+        name: &str,
+        is_lazy: bool,
+        then: impl FnOnce(&mut Fs<Logged>, Id),
+    ) -> StdResult<String, String> {
         let dir = TestDir::new(name);
         let source: Vec<u8> = (0..20_000u32).map(|n| (n / 7) as u8).collect();
         fs::write(dir.path().join("source"), &source).unwrap();
@@ -363,29 +382,54 @@ mod tests {
                 fs.write(copy, n as u64 * 8192, part, BY).unwrap();
             }
         }
+        then(&mut fs, copies);
         let log = encode(&log.borrow());
         let copies = Copies { from: dir.path(), source: "source", dir: "copies" };
-        let done = replay(&before, &entries(&log).unwrap(), &copies);
+        let done = replay(&before, &entries(&log).unwrap().0, &copies);
         done.map(|(said, _)| said).map_err(|err| err.to_string())
     }
 
     #[test]
     fn a_disk_that_is_flushed_can_be_cut_anywhere() {
-        let said = run("cuts", false).unwrap();
+        let said = run("cuts", false, |_, _| ()).unwrap();
         assert!(said.ends_with(" 3 copies"), "{said}");
     }
 
     #[test]
-    fn a_disk_that_is_not_flushed_loses_files() {
-        let err = run("lazy", true).unwrap_err();
-        assert!(err.starts_with("after entry "), "{err}");
+    fn a_disk_that_is_not_flushed_is_an_error() {
+        let err = run("lazy", true, |_, _| ()).unwrap_err();
+        assert_eq!(err, "entry 1: a write before the last was flushed");
+    }
+
+    #[test]
+    fn copies_that_are_gone_are_missed() {
+        let remove = |fs: &mut Fs<Logged>, copies| {
+            for name in ["1", "2", "3"] {
+                let copy = fs.walk(copies, name).unwrap();
+                fs.remove(copy, BY).unwrap();
+            }
+            fs.remove(copies, BY).unwrap();
+        };
+        let err = run("gone", false, remove).unwrap_err();
+        assert!(err.ends_with(": 2 copies of 3"), "{err}");
+    }
+
+    #[test]
+    fn an_idle_disk_has_all_flushed() {
+        let (write, flush) = ((3, Some([7; BLOCK])), (0, None));
+        assert!(check_idle(&encode(&[write, flush])).is_ok());
+        assert!(check_idle(&encode(&[write, flush, write])).is_err());
+        let mut uncounted = encode(&[write, flush]);
+        uncounted.extend(&encode(&[write])[512..]);
+        assert!(check_idle(&uncounted).is_err());
+        assert!(check_idle(&encode(&[])).is_err());
     }
 
     #[test]
     fn a_bad_log_is_refused() {
         let good = encode(&[(3, Some([7; BLOCK])), (0, None)]);
         let want = [Entry::Write { offset: 3 * BLOCK, data: &[7; BLOCK] }, Entry::Flush];
-        assert_eq!(entries(&good).unwrap(), want);
+        assert_eq!(entries(&good).unwrap().0, want);
         assert!(entries(&good[..good.len() - 512]).is_err());
         assert!(entries(&good[1..]).is_err());
         assert!(entries(&[]).is_err());

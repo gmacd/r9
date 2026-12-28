@@ -65,8 +65,9 @@ const NO_DISK_HOME: &str = "/tmp";
 const DISKFS: &str = "diskfs";
 const POST: &str = "initdisk";
 
-/// How many times, a millisecond apart, `init` looks whether the servers of disks have ended.
-const SERVER_TRIES: usize = 2000;
+/// How long the servers of disks have to end at a halt, in nanoseconds.  That is far more than
+/// one needs, as a server that is killed at work leaves a disk to repair.
+const SERVER_LIMIT: i64 = 15_000_000_000;
 
 /// How often a shell that can't be started is tried again, as memory may be short, and how
 /// many that end at once are enough to do without a profile.
@@ -110,12 +111,16 @@ extern "C" fn main() {
             short_lives = 0;
         }
     }
-    let mut tries = 0;
-    while !end_all(tries >= SERVER_TRIES).unwrap_or_else(|err| {
+    let halted = libr9::nsec();
+    let mut is_late = false;
+    while !end_all(is_late).unwrap_or_else(|err| {
         libr9::eprintln!("init: {HALT}: {err}");
         false
     }) {
-        tries += 1;
+        if !is_late && libr9::nsec() - halted > SERVER_LIMIT {
+            is_late = true;
+            libr9::eprintln!("init: a disk's server did not end");
+        }
         libr9::sleep(1);
     }
     libr9::exits("init: halt")
@@ -149,29 +154,39 @@ fn set_up() {
 }
 
 /// Mount the first disk that has a file system, and return whether there is one.  What is wrong
-/// with the others their server says.
+/// with the others is reported.
 fn mount_disk() -> Result<bool, Error> {
     let post = format!("/srv/{POST}");
+    let mount = || {
+        let server = File::open(&post, libr9::ORDWR);
+        let _ = libr9::path_remove(&post);
+        libr9::path_mount(&server?, DISK, libr9::MREPL | libr9::MCREATE, None)
+    };
     for disk in Dir::open("#S")?.read_all()? {
         let data = format!("/dev/{}/data", disk.name);
         let status = run(&format!("/bin/{DISKFS}"), &["-r", "-s", POST, &data], 0)?;
         if !status.is_empty() {
             continue;
         }
-        let server = File::open(&post, libr9::ORDWR);
-        let _ = libr9::path_remove(&post);
-        libr9::path_mount(&server?, DISK, libr9::MREPL | libr9::MCREATE, None)?;
-        libr9::println!("init: {data} is on {DISK}");
-        return Ok(true);
+        match mount() {
+            Ok(()) => {
+                libr9::println!("init: {data} is on {DISK}");
+                return Ok(true);
+            }
+            Err(err) => libr9::report(&data, err),
+        }
     }
     Ok(false)
 }
 
-/// Make the user's home on the disk, if it isn't there.
+/// Make the user's home on the disk, if it isn't there.  Something else of its name is an
+/// error.
 fn make_home() -> Result<&'static str, Error> {
     for dir in HOMES {
-        if libr9::path_stat(dir).is_err() {
-            File::create(dir, libr9::OREAD, libr9::DMDIR | 0o775)?;
+        match libr9::path_stat(dir) {
+            Ok(stat) if stat.mode & libr9::DMDIR != 0 => {}
+            Ok(_) => return Err("not a directory".into()),
+            Err(_) => drop(File::create(dir, libr9::OREAD, libr9::DMDIR | 0o775)?),
         }
     }
     Ok(HOMES[HOMES.len() - 1])

@@ -194,11 +194,11 @@ fn collect(want: &str) {
 /// not show that they left every one: a reader waits for a place, so fewer only make it
 /// slower.
 fn check_kill() {
-    let disk = open();
     for round in 0..KILLED {
         let pipe = File::pipe();
         let (reader, writer) = pipe.unwrap_or_else(|err| libr9::fail("pipe", err));
         let pid = child(libr9::RFFDG, || {
+            let disk = open();
             read(&disk, KILLED_AT, 5000);
             expect(writer.write(b"x").is_ok(), "a pipe was not written");
             loop {
@@ -214,6 +214,7 @@ fn check_kill() {
         libr9::sleep(1);
         expect(write_ctl(pid, b"kill"), "a kill failed");
         collect("killed");
+        let disk = open();
         write(&disk, KILLED_AT, &[0xaa; 1000]);
         expect(read(&disk, KILLED_AT, 1000) == [0xaa; 1000], "the disk did not go on");
     }

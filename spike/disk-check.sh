@@ -4,8 +4,9 @@
 # One boot writes a file, the machine is reset, and the next boot reads it.  That one makes
 # copies of a file until QEMU is killed.  From QEMU's log of what was written and flushed,
 # `cargo xtask cuts` looks at every disk that a loss of power could have left.  The last of
-# those that needs a repair is booted: init repairs it, and the files are there.  A halt in
-# the middle of a write leaves nothing to repair.
+# those that needs a repair is booted: init repairs it, and the files are there.
+# Three halts in the middle of writes leave nothing to repair.  That one is a matter of
+# chance: a halt that does cut a write is seen in most runs, not in all.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -15,7 +16,7 @@ limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 pid=
 trap '[ -n "$pid" ] && kill -9 $pid 2>/dev/null; rm -rf "$dir"' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'exit 1' HUP INT PIPE TERM
 
 fail() {
     echo "disk-check: $1"
@@ -58,6 +59,7 @@ boot -blockdev "driver=blklogwrites,node-name=d0,file.driver=file,file.filename=
 await "init: starting rc" 1
 echo "echo by the first boot >\$home/note; mkdir /n/disk/copies; echo no^'ted'" >&3
 await "noted" 1
+cp "$dir/writes" "$dir/idle"
 printf '\024\024r' >&3
 await "init: starting rc" 2
 echo "cat \$home/note; for(i in 1 2 3 4 5 6 7 8 9) for(j in 0 1 2 3 4 5 6 7 8 9) { cp /n/disk/sub/numbers /n/disk/copies/\$i\$j; echo co^'py' \$i\$j }" >&3
@@ -67,24 +69,31 @@ kill -9 $pid
 wait $pid 2>/dev/null
 exec 3>&-
 
-said=$(cargo -q xtask cuts "$dir/before" "$dir/writes" "$dir/files" sub/numbers copies "$dir/cut" 2>&1) ||
+said=$(cargo -q xtask cuts "$dir/before" "$dir/idle" "$dir/writes" "$dir/files" sub/numbers copies "$dir/cut" 2>&1) ||
     fail "$said"
 
-boot -drive "if=none,file=$dir/cut,format=raw,id=d0"
-await "init: starting rc" 3
-grep -q '^diskfs: /dev/sd0/data: [0-9]* repaired' "$log" || fail "nothing was repaired"
-echo "cat \$home/note /n/disk/hello; wc /n/disk/copies/10" >&3
-await "by the first boot" 2
-await "made by the host" 1
-await "   5000    5000   23893 /n/disk/copies/10" 1
-echo "while() cat /dev/zero >/n/disk/zeros &" >&3
-echo "sleep 1; echo bu^'sy'" >&3
-await "busy" 1
-echo "halt" >&3
-await "init: all memory was given back" 1
-kill $pid
-wait $pid 2>/dev/null
-exec 3>&-
-pid=
-found=$(cargo -q xtask fsck "$dir/cut" 2>&1) || fail "a halt left something to repair: $found"
+start=2
+for halt in 1 2 3; do
+    start=$((start + 1))
+    boot -drive "if=none,file=$dir/cut,format=raw,id=d0"
+    await "init: starting rc" $start
+    if [ $halt = 1 ]; then
+        grep -q '^diskfs: /dev/sd0/data: [0-9]* repaired' "$log" || fail "nothing was repaired"
+        echo "cat \$home/note /n/disk/hello; wc /n/disk/copies/10; rm -f /n/disk/copies/*" >&3
+        await "by the first boot" 2
+        await "made by the host" 1
+        await "   5000    5000   23893 /n/disk/copies/10" 1
+    fi
+    echo "rm -f /n/disk/zeros; while() cat /dev/zero >/n/disk/zeros &" >&3
+    echo "while(! test -s /n/disk/zeros) sleep .1; echo bu^'sy'" >&3
+    await "busy" $halt
+    echo "halt" >&3
+    await "init: all memory was given back" $halt
+    kill $pid
+    wait $pid 2>/dev/null
+    exec 3>&-
+    pid=
+    grep -q "server did not end" "$log" && fail "init did not let go of the disk"
+    found=$(cargo -q xtask fsck "$dir/cut" 2>&1) || fail "a halt left something to repair: $found"
+done
 echo "disk-check: ok, $(echo "$said" | tail -n 1)"

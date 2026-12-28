@@ -235,7 +235,8 @@ fn cuts_command() -> clap::Command {
         )
         .args(&[
             path(clap::arg!(<before> "The image before the first write")),
-            path(clap::arg!(<log> "The log of blklogwrites")),
+            path(clap::arg!(<idle> "The log of blklogwrites when nothing was being written")),
+            path(clap::arg!(<log> "The log at the end")),
             path(clap::arg!(<from> "The directory that the image was filled from")),
             clap::arg!(<source> "The file in it that r9 made copies of"),
             clap::arg!(<dir> "The directory of the copies on the disk"),
@@ -375,7 +376,7 @@ fn main() {
             let text = |name| m.get_one::<String>(name).unwrap().as_str();
             let copies =
                 cuts::Copies { from: path("from"), source: text("source"), dir: text("dir") };
-            cuts::cuts(path("before"), path("log"), &copies, path("keep"))
+            cuts::cuts(path("before"), path("idle"), path("log"), &copies, path("keep"))
                 .map(|said| println!("{said}"))
         }
         Some(("clean", _)) => CleanStep::new().run(),
