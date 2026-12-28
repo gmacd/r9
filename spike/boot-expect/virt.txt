@@ -22,7 +22,8 @@ usage: kill name ... | kill -x pid ...
 : process does not exist
 usage: ps
 usage: kill name ... | kill -x pid ...
-usage: ramfs [old] | ramfs -s name
+usage: ramfs [-m megabytes] [-s name | old]
+usage: ramfs [-m megabytes] [-s name | old]
 ramfs: file ok
 ramfs: directory ok
 ramfs: remove ok
@@ -30,6 +31,12 @@ ramfs: large file ok
 ramfs: cat ok
 ramfs: exec ok
 ramfs: two writers ok
+ramfs: rename ok
+ramfs: rename to a file refused
+ramfs: rename to a path refused
+ramfs: cut ok
+ramfs: mode ok
+ramfs: full ok
 ramfs: private mount ok
 ramfs: unmount ok
 ramfs: posted ok

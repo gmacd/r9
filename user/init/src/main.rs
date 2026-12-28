@@ -3,11 +3,12 @@
 //! the brk, heap, sleep, nsec, preemption, tick, stat, boot archive, pipe,
 //! environment, descriptor device, posted file, process device, `ramfs` and
 //! name-space checks — each but that of `ramfs`, which allocates, leaving the
-//! data segment where it found it — then forks four children — one exits `one`, one `two`, one first writes a value to a
-//! static, forks a grandchild that reads the static, checks it sees the
-//! value the fork copied, changes its own copy of it, and exits `ok`, so
-//! the third exits `three` only if its grandchild exited `ok`, and a fourth
-//! that itself forks a child that exits `x` and collects it, twice in each
+//! data segment where it found it — then forks four children — one exits
+//! `one`, one `two`, one first writes a value to a static, forks a grandchild
+//! that reads the static, checks it sees the value the fork copied, changes
+//! its own copy of it, and exits `ok`, so the third exits `three` only if its
+//! grandchild exited `ok`, and a fourth that itself forks a child that exits
+//! `x` and collects it, twice in each
 //! of a tight loop of twenty iterations while the other children run,
 //! exiting `four` only if every await returned `x` — then awaits all four,
 //! in whatever order they finish, and, having collected exactly those four

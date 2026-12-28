@@ -1,10 +1,11 @@
 //! The files and directories, each known by the path number of its qid.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use ninep::{DMDIR, Qid, Stat};
+
+use crate::table::{Budget, ERR_NOMEM, Table, reserve_one, shrink, trim};
 
 /// The path number of a file's qid, never given to another file.
 pub(crate) type Id = u64;
@@ -21,6 +22,12 @@ pub const NAME_MAX: usize = 255;
 /// The user and group of every file.
 pub const OWNER: &str = "none";
 
+/// What a file costs of the budget besides its name and its bytes: its place in
+/// the tree and in its directory, each a quarter used at the least.
+pub(crate) const NODE_COST: usize = 512;
+
+const _: () = assert!(4 * (size_of::<(Id, Node)>() + size_of::<Id>()) <= NODE_COST);
+
 /// The mode bits a file can have besides [`DMDIR`].
 const PERMS: u32 = 0o777;
 
@@ -35,7 +42,6 @@ pub(crate) const ERR_BADNAME: &str = "bad file name";
 pub(crate) const ERR_BADMODE: &str = "mode bits not supported";
 pub(crate) const ERR_FIXED: &str = "only name, mode and length can change";
 pub(crate) const ERR_FILEMAX: &str = "file too large";
-pub(crate) const ERR_NOMEM: &str = "out of memory";
 
 /// What a file holds: its bytes, or the files of a directory from the oldest to
 /// the newest, which is the order of their numbers.
@@ -74,55 +80,69 @@ impl Node {
         }
     }
 
-    /// The bytes of the file, to change, which gives it a new version.
-    fn change_bytes(&mut self) -> Result<&mut Vec<u8>, &'static str> {
+    /// The bytes of the file, to change.
+    fn bytes_mut(&mut self) -> Result<&mut Vec<u8>, &'static str> {
         match &mut self.body {
-            Body::File(bytes) => {
-                self.version = self.version.wrapping_add(1);
-                Ok(bytes)
-            }
+            Body::File(bytes) => Ok(bytes),
             Body::Dir(_) => Err(ERR_ISDIR),
         }
     }
 
-    /// The files of the directory, to change, which gives it a new version.
-    fn change_files(&mut self) -> Result<&mut Vec<Id>, &'static str> {
+    /// The files of the directory, to change.
+    fn files_mut(&mut self) -> Result<&mut Vec<Id>, &'static str> {
         match &mut self.body {
-            Body::Dir(files) => {
-                self.version = self.version.wrapping_add(1);
-                Ok(files)
-            }
+            Body::Dir(files) => Ok(files),
             Body::File(_) => Err(ERR_NOTDIR),
         }
+    }
+
+    /// Note that what the file holds has changed.
+    fn touch(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// What the file costs of the budget.
+    fn cost(&self) -> usize {
+        NODE_COST + self.name.len() + self.bytes().map_or(0, Vec::capacity)
     }
 }
 
 /// The tree.  A file that has been removed stays until nobody has it open.
+/// All that it holds is taken from the budget, which the fids share.
 pub(crate) struct Tree {
-    nodes: BTreeMap<Id, Node>,
+    pub(crate) budget: Budget,
+    nodes: Table<Id, Node>,
     last: Id,
 }
 
 impl Tree {
-    /// A tree with an empty root.
-    pub(crate) fn new() -> Tree {
-        let root = Node {
-            name: String::from("/"),
-            parent: Some(ROOT),
-            mode: DMDIR | PERMS,
-            version: 0,
-            opens: 0,
-            body: Body::Dir(Vec::new()),
-        };
-        Tree { nodes: BTreeMap::from([(ROOT, root)]), last: ROOT }
+    /// A tree with an empty root, or an error when `budget` or the memory does not
+    /// hold that.
+    pub(crate) fn new(budget: Budget) -> Result<Tree, &'static str> {
+        let mut tree = Tree { budget, nodes: Table::new(), last: 0 };
+        tree.add(ROOT, "/", DMDIR | PERMS)?;
+        Ok(tree)
+    }
+
+    /// Add the next file, empty, whose directory `dir` does not have it yet.
+    fn add(&mut self, dir: Id, name: &str, mode: u32) -> Result<Id, &'static str> {
+        let name = new_name(name)?;
+        let is_dir = mode & DMDIR != 0;
+        let body = if is_dir { Body::Dir(Vec::new()) } else { Body::File(Vec::new()) };
+        let node = Node { name, parent: Some(dir), mode, version: 0, opens: 0, body };
+        self.nodes.reserve()?;
+        self.budget.take(node.cost())?;
+        self.last += 1;
+        self.nodes.insert(self.last, node);
+        Ok(self.last)
     }
 
     fn node(&self, id: Id) -> Result<&Node, &'static str> {
-        self.nodes.get(&id).ok_or(ERR_GONE)
+        self.nodes.get(id).ok_or(ERR_GONE)
     }
 
     fn node_mut(&mut self, id: Id) -> Result<&mut Node, &'static str> {
-        self.nodes.get_mut(&id).ok_or(ERR_GONE)
+        self.nodes.get_mut(id).ok_or(ERR_GONE)
     }
 
     /// The directory that holds `id`, or an error when it has been removed.
@@ -164,7 +184,7 @@ impl Tree {
         if name == ".." {
             return Ok(above);
         }
-        let is_named = |id: &Id| self.nodes.get(id).is_some_and(|node| node.name == name);
+        let is_named = |id: &Id| self.nodes.get(*id).is_some_and(|node| node.name == name);
         files.iter().copied().find(is_named).ok_or(ERR_NOENT)
     }
 
@@ -188,13 +208,11 @@ impl Tree {
         if mode & !(DMDIR | PERMS) != 0 {
             return Err(ERR_BADMODE);
         }
-        let id = self.last + 1;
-        self.node_mut(dir)?.change_files()?.push(id);
-        self.last = id;
-        let is_dir = mode & DMDIR != 0;
-        let body = if is_dir { Body::Dir(Vec::new()) } else { Body::File(Vec::new()) };
-        let name = String::from(name);
-        self.nodes.insert(id, Node { name, parent: Some(dir), mode, version: 0, opens: 0, body });
+        reserve_one(self.node_mut(dir)?.files_mut()?)?;
+        let id = self.add(dir, name, mode)?;
+        let dir = self.node_mut(dir)?;
+        dir.files_mut()?.push(id);
+        dir.touch();
         Ok(id)
     }
 
@@ -207,7 +225,11 @@ impl Tree {
         if self.node(id)?.files().is_ok_and(|files| !files.is_empty()) {
             return Err(ERR_NOTEMPTY);
         }
-        self.node_mut(dir)?.change_files()?.retain(|&file| file != id);
+        let dir = self.node_mut(dir)?;
+        let files = dir.files_mut()?;
+        files.retain(|&file| file != id);
+        trim(files);
+        dir.touch();
         self.node_mut(id)?.parent = None;
         self.free_unused(id);
         Ok(())
@@ -222,7 +244,7 @@ impl Tree {
 
     /// Note that one fid fewer has the file `id` open.
     pub(crate) fn close(&mut self, id: Id) {
-        if let Some(node) = self.nodes.get_mut(&id) {
+        if let Some(node) = self.nodes.get_mut(id) {
             node.opens -= 1;
         }
         self.free_unused(id);
@@ -230,8 +252,9 @@ impl Tree {
 
     /// Free the file `id` when it has been removed and nobody has it open.
     fn free_unused(&mut self, id: Id) {
-        if self.nodes.get(&id).is_some_and(|node| node.parent.is_none() && node.opens == 0) {
-            self.nodes.remove(&id);
+        if self.nodes.get(id).is_some_and(|node| node.parent.is_none() && node.opens == 0) {
+            let freed = self.nodes.remove(id).map_or(0, |node| node.cost());
+            self.budget.give(freed);
         }
     }
 
@@ -245,66 +268,97 @@ impl Tree {
     }
 
     /// Write all of `data` to the file `id` at `offset`, with zeros before it
-    /// when that is past the end.
+    /// when that is past the end.  Writing nothing changes nothing.
     pub(crate) fn write(&mut self, id: Id, offset: u64, data: &[u8]) -> Result<(), &'static str> {
         let start = usize::try_from(offset).map_err(|_| ERR_FILEMAX)?;
         let end = start.checked_add(data.len()).filter(|&end| end <= FILE_MAX);
         let end = end.ok_or(ERR_FILEMAX)?;
-        let bytes = self.node_mut(id)?.change_bytes()?;
         if data.is_empty() {
             return Ok(());
         }
-        if end > bytes.len() {
-            bytes.try_reserve(end - bytes.len()).map_err(|_| ERR_NOMEM)?;
-        }
-        if start > bytes.len() {
-            grow(bytes, start)?;
-        }
+        self.reserve(id, end)?;
+        let node = self.node_mut(id)?;
+        let bytes = node.bytes_mut()?;
+        fill(bytes, start);
         let (over, new) = data.split_at(data.len().min(bytes.len() - start));
         bytes[start..start + over.len()].copy_from_slice(over);
         bytes.extend_from_slice(new);
+        node.touch();
         Ok(())
+    }
+
+    /// Make room in the file `id` for `len` bytes, at most [`FILE_MAX`].  A file
+    /// that grows gets a quarter more than it had, when there is that much, so
+    /// that it is not copied for each write.
+    fn reserve(&mut self, id: Id, len: usize) -> Result<(), &'static str> {
+        let bytes = self.nodes.get_mut(id).ok_or(ERR_GONE)?.bytes_mut()?;
+        let had = bytes.capacity();
+        if len <= had {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        for room in [len.max(had + had / 4).min(FILE_MAX), len] {
+            result = self.budget.take(room - had);
+            if result.is_err() {
+                continue;
+            }
+            if bytes.try_reserve_exact(room - bytes.len()).is_ok() {
+                return Ok(());
+            }
+            self.budget.give(room - had);
+            result = Err(ERR_NOMEM);
+        }
+        result
     }
 
     /// Cut the file `id` to `len` bytes, or fill it up to that with zeros.
     pub(crate) fn set_len(&mut self, id: Id, len: u64) -> Result<(), &'static str> {
         let len = usize::try_from(len).ok().filter(|&len| len <= FILE_MAX).ok_or(ERR_FILEMAX)?;
-        let bytes = self.node_mut(id)?.change_bytes()?;
-        if len > bytes.len() {
-            return grow(bytes, len);
+        self.reserve(id, len)?;
+        let node = self.nodes.get_mut(id).ok_or(ERR_GONE)?;
+        let bytes = node.bytes_mut()?;
+        let had = bytes.capacity();
+        if len < bytes.len() {
+            bytes.truncate(len);
+            shrink(bytes, len);
         }
-        bytes.truncate(len);
-        bytes.shrink_to_fit();
+        fill(bytes, len);
+        self.budget.give(had - bytes.capacity());
+        node.touch();
         Ok(())
     }
 
     /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the
     /// permissions, and the length of a file.  Any other is refused, and then
-    /// nothing changes.
+    /// nothing changes.  A file that has been removed has no name to change.
     pub(crate) fn wstat(&mut self, id: Id, wanted: &Stat<'_>) -> Result<(), &'static str> {
         const KEEP: Stat<'static> = Stat::unchanged();
-        let dir = self.parent(id)?;
         let node = self.node(id)?;
         let allowed = Stat { name: wanted.name, mode: wanted.mode, length: wanted.length, ..KEEP };
         if *wanted != allowed {
             return Err(ERR_FIXED);
         }
-        let has_name = wanted.name != KEEP.name && wanted.name != node.name;
-        if has_name && id == ROOT {
-            return Err(ERR_ROOT);
-        }
-        if has_name {
-            self.check_new_name(dir, wanted.name)?;
-        }
         if wanted.mode != KEEP.mode && (wanted.mode ^ node.mode) & !PERMS != 0 {
             return Err(ERR_BADMODE);
         }
+        let had = node.name.len();
+        let name = if wanted.name == KEEP.name || wanted.name == node.name {
+            None
+        } else if id == ROOT {
+            return Err(ERR_ROOT);
+        } else {
+            self.check_new_name(self.parent(id)?, wanted.name)?;
+            Some(new_name(wanted.name)?)
+        };
+        let taken = name.as_ref().map_or(0, String::len);
+        self.budget.take(taken)?;
         if wanted.length != KEEP.length {
-            self.set_len(id, wanted.length)?;
+            self.set_len(id, wanted.length).inspect_err(|_| self.budget.give(taken))?;
         }
-        let node = self.node_mut(id)?;
-        if has_name {
-            node.name = String::from(wanted.name);
+        let node = self.nodes.get_mut(id).ok_or(ERR_GONE)?;
+        if let Some(name) = name {
+            node.name = name;
+            self.budget.give(had);
         }
         if wanted.mode != KEEP.mode {
             node.mode = wanted.mode;
@@ -323,21 +377,26 @@ impl Tree {
         Ok(files[files.partition_point(|&id| id <= last)..].iter().copied())
     }
 
-    /// The number of files, and of bytes of memory their contents take.
+    /// The number of files, and what they cost of the budget.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> (usize, usize) {
-        let bytes = |node: &Node| node.bytes().map_or(0, Vec::capacity);
-        (self.nodes.len(), self.nodes.values().map(bytes).sum())
+        (self.nodes.len(), self.nodes.values().map(Node::cost).sum())
     }
 }
 
-/// Add zeros to `bytes` up to `len`, unless there is no memory for them.  They go
-/// in many at a time: one at a time is slow without optimization.
-fn grow(bytes: &mut Vec<u8>, len: usize) -> Result<(), &'static str> {
+/// Add zeros to `bytes` up to `len`, which it has room for.  They go in many at a
+/// time: one at a time is slow without optimization.
+fn fill(bytes: &mut Vec<u8>, len: usize) {
     const ZEROS: &[u8] = &[0; 4096];
-    bytes.try_reserve(len - bytes.len()).map_err(|_| ERR_NOMEM)?;
     while bytes.len() < len {
         bytes.extend_from_slice(&ZEROS[..ZEROS.len().min(len - bytes.len())]);
     }
-    Ok(())
+}
+
+/// A copy of `name` with nothing to spare.
+fn new_name(name: &str) -> Result<String, &'static str> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len()).map_err(|_| ERR_NOMEM)?;
+    copy.push_str(name);
+    Ok(copy)
 }

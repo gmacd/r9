@@ -3,6 +3,7 @@
 //! print one.
 
 use super::*;
+use libr9::Stat;
 
 /// The bytes of the file that takes many messages.
 const LARGE: usize = 100 * 1024;
@@ -17,6 +18,7 @@ const PIECE: usize = 5000;
 /// Run every check.  A `ramfs` is mounted on `/tmp` after them, for [`end`].
 pub fn check() {
     run("/boot/bin/ramfs", &["-s"], "usage");
+    run("/boot/bin/ramfs", &["-m", "0"], "usage");
     run("/boot/bin/ramfs", &[], "");
     check_file();
     check_directory();
@@ -25,6 +27,9 @@ pub fn check() {
     check_cat();
     check_exec();
     check_two_writers();
+    check_rename();
+    check_change();
+    check_full();
     check_ends_with_name_space();
     check_posted();
     run("/boot/bin/ramfs", &["/tmp"], "");
@@ -82,7 +87,7 @@ fn check_file() {
     expect(read_file("/tmp/note") == b"a note\n", "a file read back wrong");
     let mut buf = [0; STAT_BUF_LEN];
     let len = libr9::stat("/tmp/note", &mut buf).unwrap_or(0);
-    let is_right = libr9::Stat::decode(&buf[..len])
+    let is_right = Stat::decode(&buf[..len])
         .is_ok_and(|stat| (stat.name, stat.length, stat.mode) == ("note", 7, 0o644));
     expect(is_right, "the stat of a file was wrong");
     let missing = libr9::open("/tmp/none", libr9::OREAD);
@@ -90,7 +95,10 @@ fn check_file() {
     libr9::println!("ramfs: file ok");
 }
 
-/// A directory with three files lists them all, one record to a read.
+/// A directory with three files lists them all to a process that reads one record
+/// at a time.  The kernel asks the server for as many as a message holds and gives
+/// them out one by one, so this tests the kernel: small reads of the server are in
+/// its own tests.
 fn check_directory() {
     let made = libr9::create("/tmp/dir", libr9::OREAD, libr9::DMDIR | 0o755);
     expect(made.is_some_and(libr9::close), "a directory was not made");
@@ -142,20 +150,32 @@ fn check_exec() {
     expect(libr9::remove("/tmp/echo"), "the remove of a program failed");
 }
 
-/// Two processes write a file each at the same time, and read it back.
+/// Two processes write a file each at the same time, and read it back.  Each
+/// makes its file and then waits for the other to have made its own, at the other
+/// end of a pipe, so neither has written before both are there.
 fn check_two_writers() {
     let paths = ["/tmp/first", "/tmp/second"];
+    let Some(ends) = libr9::pipe() else { libr9::exits("init: the pipe of the writers failed") };
+    let ends = [ends.0, ends.1];
     for (seed, path) in paths.into_iter().enumerate() {
         match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
             Some(libr9::Forked::Child) => {
+                libr9::close(ends[1 - seed]);
                 let data: Vec<u8> = (0..SHARED).map(|at| pattern(at, seed)).collect();
-                write_file(path, &data);
+                let file = libr9::create(path, libr9::OWRITE, 0o644).unwrap_or(BAD_FD);
+                let is_met = libr9::write_all(ends[seed], b"x")
+                    && libr9::read(ends[seed], &mut [0]) == Some(1);
+                expect(is_met, "a writer ended early");
+                for piece in data.chunks(PIECE) {
+                    expect(libr9::write_all(file, piece), "a writer did not write");
+                }
                 libr9::exits(if read_file(path) == data { "ok" } else { "wrong bytes" })
             }
             Some(libr9::Forked::Parent(_)) => {}
             None => libr9::exits("init: the fork of a writer failed"),
         }
     }
+    expect(ends.into_iter().all(libr9::close), "the writers' pipe did not close");
     for _ in paths {
         let mut buf = [0; AWAIT_BUF_LEN];
         let msg = libr9::await_child(&mut buf);
@@ -168,6 +188,65 @@ fn check_two_writers() {
         expect(libr9::remove(path), "the remove of a writer's file failed");
     }
     libr9::println!("ramfs: two writers ok");
+}
+
+/// Whether a file at `path` opens.
+fn is_there(path: &str) -> bool {
+    libr9::open(path, libr9::OREAD).is_some_and(libr9::close)
+}
+
+/// A file has the new name after a rename and not the old, and takes no name that
+/// is in use, which the server refuses, or that no path can hold, which the kernel
+/// does.
+fn check_rename() {
+    let rename = |name| libr9::wstat("/tmp/old", &Stat { name, ..Stat::unchanged() });
+    write_file("/tmp/old", b"old");
+    expect(rename("new"), "a rename failed");
+    expect(!is_there("/tmp/old"), "a renamed file kept its old name");
+    expect(read_file("/tmp/new") == b"old", "a renamed file read back wrong");
+    libr9::println!("ramfs: rename ok");
+
+    write_file("/tmp/old", b"other");
+    let is_refused = !rename("new") && last_error_is("file already exists");
+    expect(is_refused && read_file("/tmp/new") == b"old", "a rename replaced a file");
+    libr9::println!("ramfs: rename to a file refused");
+
+    let is_refused = !rename("a/b") && last_error_is("bad path");
+    expect(is_refused && is_there("/tmp/old"), "a rename took a path");
+    libr9::println!("ramfs: rename to a path refused");
+    expect(libr9::remove("/tmp/old") && libr9::remove("/tmp/new"), "a remove failed");
+}
+
+/// The length of an open file and the permissions of a closed one change.
+fn check_change() {
+    let fd = libr9::create("/tmp/note", libr9::OWRITE, 0o644).unwrap_or(BAD_FD);
+    let shorter = Stat { length: 4, ..Stat::unchanged() };
+    let is_cut = libr9::write_all(fd, b"cut here") && libr9::fwstat(fd, &shorter);
+    expect(is_cut && libr9::close(fd), "a file was not cut");
+    expect(read_file("/tmp/note") == b"cut ", "a cut file read back wrong");
+    libr9::println!("ramfs: cut ok");
+
+    let mode = Stat { mode: 0o400, ..Stat::unchanged() };
+    expect(libr9::wstat("/tmp/note", &mode), "the permissions did not change");
+    let mut buf = [0; STAT_BUF_LEN];
+    let len = libr9::stat("/tmp/note", &mut buf).unwrap_or(0);
+    let is_right = Stat::decode(&buf[..len]).is_ok_and(|s| (s.mode, s.length) == (0o400, 4));
+    expect(is_right, "the stat did not show the new permissions");
+    libr9::println!("ramfs: mode ok");
+}
+
+/// A server of one megabyte is full after that, and goes on.
+fn check_full() {
+    let others = servers();
+    run("/boot/bin/ramfs", &["-m", "1", "/mnt"], "");
+    let fd = libr9::create("/mnt/large", libr9::OWRITE, 0o644).unwrap_or(BAD_FD);
+    let is_refused = libr9::pwrite(fd, b"x", 2 * 1024 * 1024).is_none();
+    expect(is_refused && last_error_is("file system full"), "a server took too much");
+    expect(libr9::close(fd) && libr9::remove("/mnt/large"), "a full server did not go on");
+    write_file("/mnt/note", b"ramfs: full ok\n");
+    run("/boot/bin/cat", &["/mnt/note"], "");
+    run("/boot/bin/unmount", &["/mnt"], "");
+    wait_for_servers(&others);
 }
 
 /// The server of a mount in a name space of its own ends with the last process

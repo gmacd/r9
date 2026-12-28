@@ -1,14 +1,12 @@
 //! The fids of a connection, and the reply to each request.
 
-use alloc::collections::BTreeMap;
-use core::mem;
-
 use ninep::msg::{
-    MAXWELEM, NOFID, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Qids, R, T, VERSION, max_data,
+    MAXWELEM, NOFID, NOTAG, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Qids, R, T, VERSION, max_data,
     message_len,
 };
 use ninep::{DMDIR, Qid};
 
+use crate::table::{Budget, Table};
 use crate::tree::{ERR_ISDIR, Id, ROOT, Tree};
 
 /// The largest message the server takes or sends.
@@ -21,6 +19,13 @@ pub const MSIZE_MIN: usize = 512;
 /// The most fids at once.
 pub const NFID: usize = 4096;
 
+/// What a fid costs of the budget: its place in the table, a quarter used at the
+/// least.
+pub(crate) const FID_COST: usize = 256;
+
+const _: () = assert!(4 * size_of::<(u32, Fid)>() <= FID_COST);
+
+pub(crate) const ERR_TAG: &str = "bad tag";
 pub(crate) const ERR_MSIZE: &str = "message size too small";
 pub(crate) const ERR_NOVERSION: &str = "no version agreed";
 pub(crate) const ERR_NOAUTH: &str = "authentication not required";
@@ -65,21 +70,17 @@ impl Open {
 /// client that starts again with a Tversion finds the files as they were.
 pub struct Server {
     tree: Tree,
-    fids: BTreeMap<u32, Fid>,
+    fids: Table<u32, Fid>,
     msize: usize,
     has_version: bool,
 }
 
-impl Default for Server {
-    fn default() -> Server {
-        Server::new()
-    }
-}
-
 impl Server {
-    /// A server of an empty tree.
-    pub fn new() -> Server {
-        Server { tree: Tree::new(), fids: BTreeMap::new(), msize: MSIZE, has_version: false }
+    /// A server of an empty tree, with at most `budget` bytes for the files and
+    /// the fids, or an error when that or the memory is too little to start.
+    pub fn new(budget: usize) -> Result<Server, &'static str> {
+        let tree = Tree::new(Budget::new(budget))?;
+        Ok(Server { tree, fids: Table::new(), msize: MSIZE, has_version: false })
     }
 
     /// The most bytes of the next message, either way.
@@ -99,18 +100,22 @@ impl Server {
         let mut records = [0; MSIZE];
         let out = &mut out[..self.msize];
         T::decode(message)
-            .and_then(|(_, request)| self.answer(&request, &mut records))
+            .and_then(|(tag, request)| self.answer(tag, &request, &mut records))
             .and_then(|reply| reply.encode(tag, out))
             .or_else(|name| R::Error { name }.encode(tag, out))
     }
 
     /// The reply to `request`.  A read of a directory puts its records in
-    /// `records`.
+    /// `records`.  Only a version may have [`NOTAG`].
     fn answer<'a>(
         &'a mut self,
+        tag: u16,
         request: &T<'_>,
         records: &'a mut [u8; MSIZE],
     ) -> Result<R<'a>, &'static str> {
+        if tag == NOTAG && !matches!(request, T::Version { .. }) {
+            return Err(ERR_TAG);
+        }
         match *request {
             T::Version { msize, version } => self.version(msize, version),
             T::Auth { .. } => Err(ERR_NOAUTH),
@@ -122,12 +127,12 @@ impl Server {
             T::Read { fid, offset, count } => self.read(fid, offset, count, records),
             T::Write { fid, offset, data } => self.write(fid, offset, data),
             T::Clunk { fid } => {
-                let fid = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
+                let fid = self.take_fid(fid)?;
                 self.close(fid);
                 Ok(R::Clunk)
             }
             T::Remove { fid } => {
-                let fid = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
+                let fid = self.take_fid(fid)?;
                 let removed = self.tree.remove(fid.file);
                 self.close(fid);
                 removed.map(|()| R::Remove)
@@ -141,7 +146,7 @@ impl Server {
     }
 
     fn fid(&self, fid: u32) -> Result<&Fid, &'static str> {
-        self.fids.get(&fid).ok_or(ERR_NOFID)
+        self.fids.get(fid).ok_or(ERR_NOFID)
     }
 
     /// The file of `fid`, which must not be open.
@@ -158,10 +163,34 @@ impl Server {
 
     /// Fail unless `fid` can be a new one.
     fn check_new_fid(&self, fid: u32) -> Result<(), &'static str> {
-        if fid == NOFID || self.fids.contains_key(&fid) {
+        if fid == NOFID || self.fids.get(fid).is_some() {
             return Err(ERR_FIDUSED);
         }
         if self.fids.len() >= NFID { Err(ERR_TOOMANY) } else { Ok(()) }
+    }
+
+    /// Make `fid` stand for `file`, not open, in place of what it did if it is not
+    /// new.
+    fn put_fid(&mut self, fid: u32, file: Id) -> Result<(), &'static str> {
+        if self.fids.get(fid).is_none() {
+            self.fids.reserve()?;
+            self.tree.budget.take_for_fid(FID_COST)?;
+        }
+        self.fids.insert(fid, Fid { file, open: None });
+        Ok(())
+    }
+
+    /// Note that `fid` is open as `open` says.
+    fn set_open(&mut self, fid: u32, open: Open) -> Result<(), &'static str> {
+        self.fids.get_mut(fid).ok_or(ERR_NOFID)?.open = Some(open);
+        Ok(())
+    }
+
+    /// Take `fid` out of the table.
+    fn take_fid(&mut self, fid: u32) -> Result<Fid, &'static str> {
+        let taken = self.fids.remove(fid).ok_or(ERR_NOFID)?;
+        self.tree.budget.give(FID_COST);
+        Ok(taken)
     }
 
     /// Let go of the file of a fid that is no more, and remove it when it was
@@ -177,7 +206,8 @@ impl Server {
 
     /// Start the connection again, with no fids.
     fn version(&mut self, msize: u32, version: &str) -> Result<R<'static>, &'static str> {
-        for fid in mem::take(&mut self.fids).into_values() {
+        while let Some(fid) = self.fids.pop() {
+            self.tree.budget.give(FID_COST);
             self.close(fid);
         }
         self.has_version = false;
@@ -205,7 +235,7 @@ impl Server {
             return Err(ERR_NOTREE);
         }
         self.check_new_fid(fid)?;
-        self.fids.insert(fid, Fid { file: ROOT, open: None });
+        self.put_fid(fid, ROOT)?;
         Ok(R::Attach { qid: self.tree.qid(ROOT)? })
     }
 
@@ -227,7 +257,7 @@ impl Server {
             walked += 1;
         }
         if walked == names.len() {
-            self.fids.insert(newfid, Fid { file, open: None });
+            self.put_fid(newfid, file)?;
         }
         Ok(R::Walk { qids: Qids::new(&qids[..walked])? })
     }
@@ -236,7 +266,7 @@ impl Server {
         let file = self.closed_fid(fid)?;
         check_open_mode(mode, self.tree.is_dir(file)?)?;
         self.tree.open(file)?;
-        self.fids.insert(fid, Fid { file, open: Some(Open::new(mode)) });
+        self.set_open(fid, Open::new(mode))?;
         if mode & OTRUNC != 0 {
             self.tree.set_len(file, 0)?;
         }
@@ -254,7 +284,8 @@ impl Server {
         check_open_mode(mode, perm & DMDIR != 0)?;
         let file = self.tree.create(dir, name, perm)?;
         self.tree.open(file)?;
-        self.fids.insert(fid, Fid { file, open: Some(Open::new(mode)) });
+        self.put_fid(fid, file)?;
+        self.set_open(fid, Open::new(mode))?;
         Ok(R::Create { qid: self.tree.qid(file)?, iounit: self.max_data() })
     }
 
@@ -302,7 +333,7 @@ impl Server {
             open.last = file;
         }
         open.offset += len as u64;
-        self.fids.insert(fid, Fid { file: dir, open: Some(open) });
+        self.set_open(fid, open)?;
         Ok(len)
     }
 
@@ -315,11 +346,13 @@ impl Server {
         Ok(R::Write { count: data.len() as u32 })
     }
 
-    /// The number of fids, of files, and of bytes the contents of the files take.
+    /// The number of fids and of files, and what is used of the budget, which must
+    /// be what they cost.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> (usize, usize, usize) {
-        let (files, bytes) = self.tree.usage();
-        (self.fids.len(), files, bytes)
+        let (files, cost) = self.tree.usage();
+        assert_eq!(self.tree.budget.used(), cost + self.fids.len() * FID_COST);
+        (self.fids.len(), files, self.tree.budget.used())
     }
 }
 

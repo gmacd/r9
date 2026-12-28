@@ -35,6 +35,15 @@ impl<I: Iterator<Item = &'static str>> Flags<I> {
         flag
     }
 
+    /// The value of the flag [`next_flag`](Flags::next_flag) has just given: the
+    /// rest of its group, as in `-m64`, or the next argument.
+    pub fn value(&mut self) -> Option<&'static str> {
+        match core::mem::take(&mut self.group) {
+            "" => self.args.next(),
+            rest => Some(rest),
+        }
+    }
+
     /// The operands, once [`next_flag`](Flags::next_flag) has given `None`.
     pub fn operands(self) -> impl Iterator<Item = &'static str> {
         self.args

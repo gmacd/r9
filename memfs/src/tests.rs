@@ -13,6 +13,8 @@ use ninep::{DMAPPEND, DMDIR, QTDIR, Qid, Stat, record_len};
 
 use super::*;
 use crate::server::*;
+use crate::table::*;
+use crate::testalloc::{in_use, with_allocations};
 use crate::tree::*;
 
 /// The tag of every request but a version.
@@ -21,15 +23,36 @@ const TAG: u16 = 7;
 /// The fid of the root in every test.
 const ROOT_FID: u32 = 0;
 
-/// A server and the client's side of its connection.
-struct Client(Server);
+/// The budget of a server whose test is not about it.
+const BUDGET: usize = 64 * 1024 * 1024;
+
+/// How many times a test does what must leave nothing behind.
+const CYCLES: usize = if cfg!(miri) { 20 } else { 10_000 };
+
+/// A server and the client's side of its connection, and the most allocations the
+/// server may make for one request.
+struct Client {
+    server: Server,
+    allocations: usize,
+}
 
 impl Client {
     /// A client that has agreed on a version and attached to the root.
     fn new() -> Client {
-        let mut client = Client(Server::new());
+        Client::with_budget(BUDGET)
+    }
+
+    /// The same, of a server with a budget of `budget` bytes.
+    fn with_budget(budget: usize) -> Client {
+        let mut client = Client::not_started(budget);
         client.start(MSIZE as u32);
         client
+    }
+
+    /// A client that has sent nothing.
+    fn not_started(budget: usize) -> Client {
+        let server = Server::new(budget).expect("room for the root");
+        Client { server, allocations: usize::MAX }
     }
 
     /// Agree on a version with messages of up to `msize` bytes, and attach.
@@ -38,20 +61,29 @@ impl Client {
         self.ok(T::Attach { fid: ROOT_FID, afid: NOFID, uname: "none", aname: "" });
     }
 
-    /// Send `request` and give the bytes of the reply, whose tag must be the
-    /// request's.
+    /// Send `request` and give the bytes of the reply.
     fn ask(&mut self, request: T) -> Vec<u8> {
+        let tag = if matches!(request, T::Version { .. }) { NOTAG } else { TAG };
+        self.ask_as(tag, request)
+    }
+
+    /// Send `request` with the tag `tag` and give the bytes of the reply.
+    fn ask_as(&mut self, tag: u16, request: T) -> Vec<u8> {
         let mut message = [0; MSIZE];
-        let len = request.encode(TAG, &mut message).expect("the request fits");
+        let len = request.encode(tag, &mut message).expect("the request fits");
         self.send(&message[..len])
     }
 
-    /// Send the bytes `message` and give those of the reply.
+    /// Send the bytes `message` and give those of the reply, which must fit the
+    /// connection and have the same tag.
     fn send(&mut self, message: &[u8]) -> Vec<u8> {
         let mut out = vec![0; MSIZE];
-        let len = self.0.reply(message, &mut out).expect("the server goes on");
+        let len = with_allocations(self.allocations, || self.server.reply(message, &mut out))
+            .expect("the server goes on");
+        assert!(len <= self.server.msize());
         out.truncate(len);
-        assert_eq!(R::decode(&out).expect("the reply decodes").0, TAG);
+        R::decode(&out).expect("the reply decodes");
+        assert_eq!(out[5..7], message[5..7]);
         out
     }
 
@@ -141,8 +173,11 @@ fn walk<'a>(fid: u32, newfid: u32, names: &[&'a str]) -> T<'a> {
     T::Walk { fid, newfid, names: Names::new(names).unwrap() }
 }
 
+/// What an empty root costs.
+const ROOT_COST: usize = NODE_COST + 1;
+
 /// A server with nothing but its root and that attached.
-const EMPTY: (usize, usize, usize) = (1, 1, 0);
+const EMPTY: (usize, usize, usize) = (1, 1, ROOT_COST + FID_COST);
 
 #[test]
 fn a_version_takes_the_smaller_msize_and_drops_every_fid() {
@@ -152,8 +187,8 @@ fn a_version_takes_the_smaller_msize_and_drops_every_fid() {
     for (asked, given) in [(100_000, MSIZE as u32), (4096, 4096), (512, 512)] {
         let reply = client.ask(T::Version { msize: asked, version: VERSION });
         assert_eq!(R::decode(&reply).unwrap().1, R::Version { msize: given, version: VERSION });
-        assert_eq!(client.0.msize(), given as usize);
-        assert_eq!(client.0.usage().0, 0);
+        assert_eq!(client.server.msize(), given as usize);
+        assert_eq!(client.server.usage().0, 0);
     }
     client.start(8192);
     client.ok(walk(0, 1, &["kept"]));
@@ -185,7 +220,7 @@ fn an_attach_needs_a_new_fid_and_no_authentication() {
 
 #[test]
 fn a_flush_is_always_granted() {
-    let mut client = Client(Server::new());
+    let mut client = Client::not_started(BUDGET);
     client.ok(T::Flush { oldtag: 3 });
     client.start(8192);
     client.ok(T::Flush { oldtag: TAG });
@@ -256,7 +291,9 @@ fn fids_that_are_open_in_use_or_unknown_are_refused() {
     }
 }
 
+/// Not under Miri, where so many messages take minutes.
 #[test]
+#[cfg_attr(miri, ignore)]
 fn there_are_so_many_fids_and_no_more() {
     let mut client = Client::new();
     for fid in 1..NFID as u32 {
@@ -265,6 +302,7 @@ fn there_are_so_many_fids_and_no_more() {
     client.refused(walk(0, NFID as u32, &[]), ERR_TOOMANY);
     client.ok(T::Clunk { fid: 5 });
     client.walk(0, NFID as u32, &[]);
+    client.refused(walk(0, 5, &[]), ERR_TOOMANY);
 }
 
 #[test]
@@ -357,7 +395,7 @@ fn a_create_refuses_bad_names_and_modes_and_makes_nothing() {
     client.refused(create("g", DMAPPEND | 0o644, OREAD), ERR_BADMODE);
     client.refused(create("g", 0o644, 0x80), ERR_OPENMODE);
     client.refused(create("g", DMDIR | 0o755, OWRITE), ERR_ISDIR);
-    assert_eq!(client.0.usage(), (2, 2, 0));
+    assert_eq!(client.server.usage(), (2, 2, ROOT_COST + NODE_COST + 1 + 2 * FID_COST));
     client.walk(0, 2, &["f"]);
     client.refused(T::Create { fid: 2, name: "g", perm: 0, mode: OREAD }, ERR_NOTDIR);
     client.ok(create(&long[1..], 0o644, OREAD));
@@ -367,7 +405,8 @@ fn a_create_refuses_bad_names_and_modes_and_makes_nothing() {
 #[test]
 fn a_directory_reads_as_whole_records_however_small_the_reads() {
     let mut client = Client::new();
-    let names: Vec<String> = (0..200).map(|i| format!("file{i}")).collect();
+    let count = if cfg!(miri) { 20 } else { 200 };
+    let names: Vec<String> = (0..count).map(|i| format!("file{i}")).collect();
     for name in &names {
         client.file(name, b"");
     }
@@ -428,7 +467,7 @@ fn a_remove_clunks_the_fid_even_when_it_is_refused() {
     client.refused(walk(0, 3, &["d"]), ERR_NOENT);
     client.refused(T::Remove { fid: 0 }, ERR_ROOT);
     client.refused(T::Stat { fid: 0 }, ERR_NOFID);
-    assert_eq!(client.0.usage(), (0, 1, 0));
+    assert_eq!(client.server.usage(), (0, 1, ROOT_COST));
 }
 
 #[test]
@@ -446,10 +485,14 @@ fn a_removed_file_lives_until_nobody_has_it_open() {
     client.refused(T::Remove { fid: 3 }, ERR_GONE);
     client.file("f", b"new");
     assert_eq!(client.read(1, 0, 10), b"data");
+    const KEEP: Stat<'static> = Stat::unchanged();
+    client.ok(T::Wstat { fid: 1, stat: Stat { length: 2, ..KEEP } });
+    assert_eq!(client.read(1, 0, 10), b"da");
+    client.refused(T::Wstat { fid: 1, stat: Stat { name: "g", ..KEEP } }, ERR_GONE);
     client.ok(T::Clunk { fid: 1 });
     client.walk(0, 1, &["f"]);
     client.ok(T::Remove { fid: 1 });
-    assert_eq!(client.0.usage(), EMPTY);
+    assert_eq!(client.server.usage(), EMPTY);
 }
 
 #[test]
@@ -467,7 +510,7 @@ fn a_removed_directory_takes_no_files_and_leads_nowhere() {
     client.refused(create, ERR_GONE);
     client.refused(walk(3, 4, &[".."]), ERR_GONE);
     client.ok(T::Clunk { fid: 3 });
-    assert_eq!(client.0.usage(), EMPTY);
+    assert_eq!(client.server.usage(), EMPTY);
 }
 
 #[test]
@@ -477,7 +520,7 @@ fn a_file_opened_to_go_on_close_goes_with_its_fid() {
     client.write(1, 0, b"data");
     client.ok(T::Clunk { fid: 1 });
     client.refused(walk(0, 1, &["f"]), ERR_NOENT);
-    assert_eq!(client.0.usage(), EMPTY);
+    assert_eq!(client.server.usage(), EMPTY);
 }
 
 #[test]
@@ -543,9 +586,10 @@ fn a_qid_path_is_never_used_again_and_a_write_makes_a_new_version() {
 }
 
 #[test]
-fn ten_thousand_files_leave_nothing_behind() {
+fn many_files_leave_nothing_behind() {
     let mut client = Client::new();
-    for i in 0..10_000 {
+    let mut before = None;
+    for i in 0..CYCLES {
         client.create(1, "f", 0o644, OWRITE);
         client.write(1, 0, &[1; 4000]);
         client.walk(0, 2, &["f"]);
@@ -558,8 +602,273 @@ fn ten_thousand_files_leave_nothing_behind() {
         }
         client.create(1, "d", DMDIR | 0o755, OREAD);
         client.ok(T::Remove { fid: 1 });
-        assert_eq!(client.0.usage(), EMPTY);
+        assert_eq!(client.server.usage(), EMPTY);
+        assert_eq!(in_use(), *before.get_or_insert(in_use()), "{i}");
     }
+}
+
+#[test]
+fn a_directory_gives_its_memory_back_as_it_empties() {
+    let mut client = Client::new();
+    let before = in_use();
+    let count = if cfg!(miri) { 30 } else { 300 };
+    let names: Vec<String> = (0..count).map(|i| format!("{i}")).collect();
+    let named = in_use();
+    for name in &names {
+        client.file(name, b"");
+    }
+    let full = in_use() - named;
+    for (i, name) in names.iter().enumerate() {
+        client.walk(0, 1, &[name]);
+        client.ok(T::Remove { fid: 1 });
+        if i == count * 9 / 10 {
+            assert!(in_use() - named < full / 4);
+        }
+    }
+    assert_eq!(client.server.usage(), EMPTY);
+    drop(names);
+    assert!(in_use() <= before);
+}
+
+#[test]
+fn a_full_tree_refuses_more_and_goes_on() {
+    let mut client = Client::with_budget(64 * 1024);
+    client.create(1, "data", 0o644, ORDWR);
+    let mut len = 0;
+    while !is_refused(&client.ask(T::Write { fid: 1, offset: len, data: &[7; 100] })) {
+        len += 100;
+        assert!(len < 64 * 1024);
+    }
+    assert!(len > 40_000);
+    client.refused(T::Write { fid: 1, offset: len, data: &[7; 100] }, ERR_FULL);
+    let longer = Stat { length: 60_000, ..Stat::unchanged() };
+    client.refused(T::Wstat { fid: 1, stat: longer }, ERR_FULL);
+    client.walk(0, 2, &[]);
+    client.refused(T::Create { fid: 2, name: "more", perm: 0o644, mode: OWRITE }, ERR_FULL);
+    assert_eq!(client.stat(1).2, len);
+    assert_eq!(client.read(1, len - 1, 10), [7]);
+    client.walk(0, 3, &["data"]);
+    client.ok(T::Remove { fid: 3 });
+    client.ok(T::Clunk { fid: 1 });
+    client.ok(T::Clunk { fid: 2 });
+    assert_eq!(client.server.usage(), EMPTY);
+    client.file("more", &[1; 8000]);
+}
+
+#[test]
+fn a_tree_of_many_small_files_fills_too() {
+    let mut client = Client::with_budget(64 * 1024);
+    let mut made = 0;
+    let refused = loop {
+        client.walk(0, 1, &[]);
+        let name = format!("{made}");
+        let reply = client.ask(T::Create { fid: 1, name: &name, perm: 0, mode: OREAD });
+        client.ok(T::Clunk { fid: 1 });
+        if is_refused(&reply) {
+            break reply;
+        }
+        made += 1;
+        assert!(made < 100);
+    };
+    assert_eq!(R::decode(&refused).unwrap().1, R::Error { name: ERR_FULL });
+    assert_eq!(made, (64 * 1024 - Budget::FOR_FIDS - ROOT_COST - 2 * FID_COST) / (NODE_COST + 2));
+    client.walk(0, 1, &["0"]);
+    let rename = |name| T::Wstat { fid: 1, stat: Stat { name, ..Stat::unchanged() } };
+    let taken = "x".repeat(NAME_MAX);
+    client.ok(rename(&taken));
+    client.ok(T::Clunk { fid: 1 });
+    client.walk(0, 1, &["1"]);
+    client.refused(rename(&"y".repeat(NAME_MAX)), ERR_FULL);
+    client.ok(T::Remove { fid: 1 });
+    client.file("one", b"");
+}
+
+#[test]
+fn a_fid_over_the_budget_is_refused() {
+    let mut client = Client::with_budget(ROOT_COST + Budget::FOR_FIDS);
+    let most = (Budget::FOR_FIDS / FID_COST) as u32;
+    for fid in 1..most {
+        client.walk(0, fid, &[]);
+    }
+    client.refused(walk(0, most, &[]), ERR_FULL);
+    client.ok(T::Clunk { fid: 1 });
+    client.walk(0, most, &[]);
+}
+
+#[test]
+fn a_budget_with_no_room_for_the_root_starts_nothing() {
+    assert_eq!(Server::new(ROOT_COST + Budget::FOR_FIDS - 1).err(), Some(ERR_FULL));
+    assert_eq!(serve(0, |_| Some(0), |_| true), Err(ERR_FULL));
+}
+
+#[test]
+fn one_byte_far_into_a_file_costs_no_more_than_the_file() {
+    let mut client = Client::new();
+    client.create(1, "f", 0o644, OWRITE);
+    let before = client.server.usage().2;
+    for offset in [FILE_MAX - 2, FILE_MAX - 1] {
+        client.write(1, offset as u64, b"x");
+        assert_eq!(client.server.usage().2, before + offset + 1);
+    }
+}
+
+#[test]
+fn a_cut_file_gives_its_memory_back() {
+    let mut client = Client::new();
+    client.create(1, "f", 0o644, ORDWR);
+    client.write(1, 0, &[1; 8000]);
+    let (before, used) = (in_use(), client.server.usage().2);
+    client.ok(T::Wstat { fid: 1, stat: Stat { length: 10, ..Stat::unchanged() } });
+    assert_eq!(in_use(), before - 7990);
+    assert_eq!(client.server.usage().2, used - 7990);
+    client.walk(0, 2, &["f"]);
+    client.ok(T::Open { fid: 2, mode: OWRITE | OTRUNC });
+    assert_eq!(client.server.usage().2, used - 8000 + FID_COST);
+}
+
+/// With no memory left at any point every request is granted or refused, and what
+/// is refused can be done later.  An allocation that cannot fail would end this
+/// test, and all the others.
+#[test]
+fn no_request_ends_a_server_without_memory() {
+    for allocations in 0..4 {
+        let mut client = Client::new();
+        client.file("old", &[1; 100]);
+        client.walk(0, 1, &["old"]);
+        client.ok(T::Open { fid: 1, mode: ORDWR });
+        client.allocations = allocations;
+        let far = T::Write { fid: 1, offset: 5000, data: b"far" };
+        if allocations == 0 {
+            client.refused(far, ERR_NOMEM);
+            assert_eq!(client.stat(1).2, 100);
+        }
+        for fid in 2..12 {
+            client.ask(walk(0, fid, &[]));
+        }
+        for fid in 2..12 {
+            let name = format!("new{fid}");
+            client.ask(T::Create { fid, name: &name, perm: 0o644, mode: ORDWR });
+            client.ask(T::Write { fid, offset: 0, data: b"new" });
+            client.ask(T::Wstat { fid, stat: Stat { name: "a", length: 1, ..Stat::unchanged() } });
+            client.ask(T::Remove { fid });
+        }
+        client.ask(T::Wstat { fid: 1, stat: Stat { length: 10, ..Stat::unchanged() } });
+        client.ask(T::Version { msize: 8192, version: VERSION });
+        client.ask(T::Attach { fid: 0, afid: NOFID, uname: "none", aname: "" });
+        client.allocations = usize::MAX;
+        client.start(8192);
+        client.file("later", b"data");
+        client.server.usage();
+    }
+}
+
+#[test]
+fn every_reply_fits_the_smallest_messages() {
+    let mut client = Client::new();
+    let long = "n".repeat(NAME_MAX);
+    client.file(&long, &[1; 1000]);
+    client.file("other", b"");
+    client.start(MSIZE_MIN as u32);
+    client.walk(0, 1, &[&long]);
+    let reply = client.ask(T::Open { fid: 1, mode: OREAD });
+    assert!(matches!(R::decode(&reply).unwrap().1, R::Open { iounit: 488, .. }));
+    assert_eq!(client.read(1, 0, u32::MAX), [1; 488]);
+    assert_eq!(client.stat(1).3, long);
+    client.walk(0, 2, &[]);
+    client.ok(T::Open { fid: 2, mode: OREAD });
+    assert_eq!(client.list(2, u32::MAX), [&long, "other"]);
+    assert_eq!(client.walk(0, 3, &[".."; MAXWELEM]).len(), MAXWELEM);
+}
+
+#[test]
+fn the_record_of_a_directory_says_so_everywhere() {
+    let mut client = Client::new();
+    client.create(1, "d", DMDIR | 0o750, OREAD);
+    let record = Stat {
+        ty: 0,
+        dev: 0,
+        qid: Qid { path: 2, version: 0, ty: QTDIR },
+        mode: DMDIR | 0o750,
+        atime: 0,
+        mtime: 0,
+        length: 0,
+        name: "d",
+        uid: OWNER,
+        gid: OWNER,
+        muid: OWNER,
+    };
+    let reply = client.ask(T::Stat { fid: 1 });
+    assert_eq!(R::decode(&reply).unwrap().1, R::Stat { stat: record });
+}
+
+#[test]
+fn a_directory_has_a_new_version_when_a_file_comes_or_goes() {
+    let mut client = Client::new();
+    let version = |client: &mut Client| client.stat(0).0.version;
+    assert_eq!(version(&mut client), 0);
+    client.create(1, "f", 0o644, OWRITE);
+    assert_eq!(version(&mut client), 1);
+    client.write(1, 0, b"data");
+    assert_eq!(version(&mut client), 1);
+    client.ok(T::Remove { fid: 1 });
+    assert_eq!(version(&mut client), 2);
+}
+
+#[test]
+fn a_write_of_nothing_or_one_that_fails_makes_no_new_version() {
+    let mut client = Client::with_budget(64 * 1024);
+    client.create(1, "f", 0o644, OWRITE);
+    client.write(1, 0, b"data");
+    let before = client.stat(1);
+    client.write(1, 0, b"");
+    client.refused(T::Write { fid: 1, offset: u64::MAX, data: b"x" }, ERR_FILEMAX);
+    client.refused(T::Write { fid: 1, offset: 60_000, data: b"x" }, ERR_FULL);
+    client
+        .refused(T::Wstat { fid: 1, stat: Stat { length: 60_000, ..Stat::unchanged() } }, ERR_FULL);
+    assert_eq!(client.stat(1), before);
+}
+
+#[test]
+fn only_a_version_has_no_tag() {
+    let mut client = Client::new();
+    for request in [T::Stat { fid: 0 }, T::Clunk { fid: 0 }, T::Flush { oldtag: 1 }] {
+        let reply = client.ask_as(NOTAG, request);
+        assert_eq!(R::decode(&reply).unwrap().1, R::Error { name: ERR_TAG });
+    }
+    client.ok(T::Stat { fid: 0 });
+}
+
+/// Whether `reply` is an Rerror.
+fn is_refused(reply: &[u8]) -> bool {
+    matches!(R::decode(reply).unwrap().1, R::Error { .. })
+}
+
+/// The replies as the bytes the protocol says, written out by hand.
+#[test]
+fn replies_are_the_bytes_of_the_protocol() {
+    let mut client = Client::new();
+    client.file("ab", b"xyz");
+    let mut ask = |request| client.ask(request);
+    let qid = b"\0\x01\0\0\0\x02\0\0\0\0\0\0\0";
+    let walked = [&b"\x16\0\0\0\x6f\x07\0\x01\0"[..], qid].concat();
+    assert_eq!(ask(walk(0, 1, &["ab"])), walked);
+    let opened = [&b"\x18\0\0\0\x71\x07\0"[..], qid, b"\xe8\x1f\0\0"].concat();
+    assert_eq!(ask(T::Open { fid: 1, mode: OREAD }), opened);
+    let record = [
+        &b"\x3d\0\0\0\0\0\0\0"[..],
+        qid,
+        b"\xa4\x01\0\0\0\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0",
+        b"\x02\0ab\x04\0none\x04\0none\x04\0none",
+    ]
+    .concat();
+    let stat = [&b"\x48\0\0\0\x7d\x07\0\x3f\0"[..], &record].concat();
+    assert_eq!(ask(T::Stat { fid: 1 }), stat);
+    ask(walk(0, 2, &[]));
+    ask(T::Open { fid: 2, mode: OREAD });
+    let listed = [&b"\x4a\0\0\0\x75\x07\0\x3f\0\0\0"[..], &record].concat();
+    assert_eq!(ask(T::Read { fid: 2, offset: 0, count: 8192 }), listed);
+    let refused = b"\x1c\0\0\0\x6b\x07\0\x13\0file does not exist";
+    assert_eq!(ask(walk(0, 3, &["c"])), refused);
 }
 
 #[test]
@@ -577,7 +886,7 @@ fn a_message_that_makes_no_sense_is_refused_and_the_next_is_answered() {
         assert!(matches!(R::decode(&reply).unwrap().1, R::Error { .. }), "{message:?}");
     }
     client.ok(T::Stat { fid: 0 });
-    assert!(client.0.reply(&[9, 0, 0, 0, 120, 0, 0], &mut [0; MSIZE]).is_err());
+    assert!(client.server.reply(&[9, 0, 0, 0, 120, 0, 0], &mut [0; MSIZE]).is_err());
 }
 
 /// Serve the bytes `input`, given `step` at a time, and give the result and all
@@ -590,7 +899,7 @@ fn serve_bytes(mut input: &[u8], step: usize) -> (Result<(), &'static str>, Vec<
         input = &input[n..];
         Some(n)
     };
-    let served = serve(read, |reply| {
+    let served = serve(BUDGET, read, |reply| {
         output.extend_from_slice(reply);
         true
     });
@@ -641,7 +950,7 @@ fn a_message_of_a_size_the_connection_does_not_allow_ends_it() {
 
 #[test]
 fn a_connection_that_does_not_read_or_write_fails() {
-    assert_eq!(serve(|_| None, |_| true), Err(ERR_READ));
+    assert_eq!(serve(BUDGET, |_| None, |_| true), Err(ERR_READ));
     let mut input = HELLO;
     let read = |buf: &mut [u8]| {
         let (now, rest) = input.split_at(buf.len());
@@ -649,5 +958,5 @@ fn a_connection_that_does_not_read_or_write_fails() {
         input = rest;
         Some(now.len())
     };
-    assert_eq!(serve(read, |_| false), Err(ERR_WRITE));
+    assert_eq!(serve(BUDGET, read, |_| false), Err(ERR_WRITE));
 }

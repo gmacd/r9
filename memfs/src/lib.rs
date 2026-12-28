@@ -6,15 +6,31 @@
 //! nothing for a Tflush to cancel.  There are no users: nobody has to
 //! authenticate, every file belongs to [`OWNER`], and the permissions are kept
 //! but not enforced.  There is no clock, so all times are zero.
+//!
+//! The server is given a budget, the most bytes its files and fids may take.
+//! Each file costs a fixed sum, the length of its name and the memory its bytes
+//! are in, until it is removed and no fid has it open, and each fid costs a fixed
+//! sum.  A request that would go over is refused with `file system full`.  The
+//! budget is not the whole memory of the program: a file that grows may be in two
+//! places while it is copied, and what is freed may be too scattered to use again.
+//!
+//! A request that needs memory when the program has none is refused too, with `out
+//! of memory`: no request allocates in a way that cannot fail.  So the server ends
+//! only with its connection: when that closes or breaks, or brings a message
+//! whose size is under 7 bytes or over the size agreed.  Its one other end is at
+//! the start, when there is no memory or budget for the root.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 
 extern crate alloc;
 
 mod server;
+mod table;
 mod tree;
 
+#[cfg(test)]
+mod testalloc;
 #[cfg(test)]
 mod tests;
 
@@ -35,16 +51,19 @@ pub const ERR_TOOBIG: &str = "message too long";
 /// The bytes of the size at the front of a message.
 const SIZE_LEN: usize = 4;
 
-/// Serve a new, empty tree until the connection ends between two messages.
+/// Serve a new, empty tree, which may take `budget` bytes, until the connection
+/// ends between two messages.
 /// `read` reads up to the length of its buffer and gives how much, zero at the
 /// end, or `None` when it fails.  `write` writes all of its buffer or gives
 /// false.  Fails when either does, and on a message whose size is not one the
-/// connection allows, since the next one cannot be found then.
+/// connection allows, since the next one cannot be found then, and at once when
+/// the budget has no room for the root.
 pub fn serve(
+    budget: usize,
     mut read: impl FnMut(&mut [u8]) -> Option<usize>,
     mut write: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), &'static str> {
-    let mut server = Server::new();
+    let mut server = Server::new(budget)?;
     let mut message = [0; MSIZE];
     let mut reply = [0; MSIZE];
     while let Some(len) = read_message(&mut read, &mut message[..server.msize()])? {
