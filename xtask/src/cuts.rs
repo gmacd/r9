@@ -104,8 +104,7 @@ impl<'a> Disk<'a> {
         if let Some(written) = self.written.get(&(number as u32)) {
             return Ok(**written);
         }
-        let block = self.before.chunks_exact(BLOCK).nth(number).ok_or("past the end")?;
-        block.try_into().map_err(|_| "past the end")
+        self.before.as_chunks().0.get(number).copied().ok_or("past the end")
     }
 
     /// Write `data` at the byte `offset`, which must be on the disk.
