@@ -60,7 +60,7 @@ make_disk() {
 }
 
 cd "$root"
-# virt-8g is the machine without a screen, and with a disk.
+# virt-8g is the machine without a screen and USB, and with a disk.
 disk=
 if [ "$machine" = virt-8g ]; then
     disk=$(mktemp)
@@ -68,7 +68,7 @@ if [ "$machine" = virt-8g ]; then
     trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
     args=$(qemu_args virt --disk @disk@) || exit 1
-    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//')
+    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//; s/-device qemu-xhci -device usb-kbd -device usb-mouse//')
     file=$(printf '%s' "$disk" | sed 's/,/,,/g')
     for arg; do
         shift

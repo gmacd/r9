@@ -13,3 +13,5 @@ This folder contains test files for the devicetree code in the fdt module.  Each
   status, for the code that skips disabled nodes.  Written for these tests
 - test6.dtb: A small tree with a PCI root complex, a bridge behind it, a
   /chosen bootargs, and two interrupt controllers.  Written for these tests
+- test7.dtb: The interrupt controller and the PCI host of QEMU 10.2.1's `virt`
+  machine with gic-version=2, cut from the tree that QEMU gives

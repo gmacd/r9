@@ -114,6 +114,12 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
             "virtio-mmio.force-legacy=false",
             "-device",
             "ramfb",
+            "-device",
+            "qemu-xhci",
+            "-device",
+            "usb-kbd",
+            "-device",
+            "usb-mouse",
         ],
         Machine::Raspi4b => &[
             "-M",
