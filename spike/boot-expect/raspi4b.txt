@@ -51,6 +51,7 @@ mkdir: ok
 rm: ok
 cp: ok
 mv: ok
+ls: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

@@ -14,6 +14,7 @@ pub fn check() {
     check_rm();
     check_cp();
     check_mv();
+    check_ls();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -351,4 +352,59 @@ fn check_mv() {
     expect(is_gone("c"), "mv made a file when it was used wrongly");
     leave("/tmp/mv");
     libr9::println!("mv: ok");
+}
+
+/// What `ls` lists and how it names what it lists, the order it puts them in, the
+/// columns before the name, and what it says of a file that is not there.
+fn check_ls() {
+    const LS: &str = "/boot/bin/ls";
+    enter("/tmp/ls");
+    make_dir("d");
+    make_file("d/one", b"one", 0o644);
+    make_file("d/two", b"two", 0o644);
+    make_file("d/three", b"three", 0o644);
+    make_dir("g");
+    make_dir("g/s");
+    make_file("g/x", b"x", 0o755);
+    make_file("f", b"hello", 0o640);
+    make_file("empty", b"", 0o644);
+
+    capture(LS, &["d"], b"").expect_ok("d/one\nd/three\nd/two\n");
+    capture(LS, &["-p", "d"], b"").expect_ok("one\nthree\ntwo\n");
+    capture(LS, &["-r", "d"], b"").expect_ok("d/two\nd/three\nd/one\n");
+
+    let named = capture(LS, &["-n", "d"], b"");
+    let mut names: Vec<&str> = named.output.lines().collect();
+    names.sort();
+    let is_right = named.status.is_empty()
+        && named.errors.is_empty()
+        && names == ["d/one", "d/three", "d/two"];
+    expect(is_right, "ls -n listed the wrong names");
+
+    capture(LS, &["f"], b"").expect_ok("f\n");
+    capture(LS, &["-d", "d"], b"").expect_ok("d\n");
+    capture(LS, &["f", "none", "d"], b"").expect_error(
+        "f\nd/one\nd/three\nd/two\n",
+        "ls: none: file does not exist\n",
+        "file does not exist",
+    );
+    capture(LS, &["-F", "g"], b"").expect_ok("g/s/\ng/x*\n");
+    capture(LS, &["-l", "f"], b"").expect_ok("--rw-r----- M 6 none none       5 Jan  1 00:00 f\n");
+    capture(LS, &["-s", "f"], b"").expect_ok("   1 f\n");
+    capture(LS, &["-s", "empty"], b"").expect_ok("   0 empty\n");
+
+    let ran = capture(LS, &["-q", "f"], b"");
+    let bytes = ran.output.as_bytes();
+    let is_shaped = bytes.len() == 26
+        && bytes[0] == b'('
+        && bytes[17..] == *b" 1 00) f\n"
+        && bytes[1..17].iter().all(|&byte| byte.is_ascii_hexdigit());
+    expect(
+        is_shaped && ran.status.is_empty() && ran.errors.is_empty(),
+        "ls -q gave the wrong shape",
+    );
+
+    capture(LS, &["-z"], b"").expect_error("", "usage: ls [-dlmnpqrstuFQT] [name ...]\n", "usage");
+    leave("/tmp/ls");
+    libr9::println!("ls: ok");
 }
