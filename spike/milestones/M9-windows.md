@@ -1,0 +1,148 @@
+# M9, second part: windows
+
+Status: proposed, not built. Follows T1 to T7 of `M9.md`.
+
+Result: several programs draw at once, each in its own window, without tearing.
+Windows overlap, and are moved and raised by writing to files, from the serial console
+for now. Programs that draw on `/dev/fb` today run in a window unchanged.
+
+Not in this part: mouse, keyboard, menus, resizing, and a shell in a window. They need
+input, which on the Pi needs USB.
+
+## The idea
+
+**A window is a small screen.** It has the same two files as the kernel's screen,
+`fb` and `fbctl`, with the same messages, `double` and `flip`. A window's directory is
+bound before `/dev`, so a program in it opens `/dev/fb` and draws in the window.
+Plan 9's rio does this with `cons` and `mouse`.
+
+`wsys`, a user program, owns the real `/dev/fb`. It serves the windows over 9P, and
+copies their pictures into the screen's hidden buffer. The kernel gets nothing that
+knows about windows.
+
+## Files
+
+`wsys` posts `/srv/wsys`. What a mount of it shows depends on its spec:
+
+| Spec | Tree |
+|---|---|
+| none | a directory for each window, by number, for a control program or a script |
+| `new [-r x y width height] [-l label]` | makes a window, and shows its directory |
+
+A window's directory:
+
+| File | Read | Write |
+|---|---|---|
+| `fb` | the pixels | the pixels; they show in the next frame |
+| `fbctl` | `width height pitch x8r8g8b8 start` | `double`, `flip`, `flip x y width height` |
+| `fbmem` | the path of a segment with both pictures | |
+| `label` | the title | sets it |
+| `wctl` | `x y width height visible` or `hidden` | `move x y`, `top`, `bottom`, `hide`, `unhide`, `delete` |
+
+- `flip` with a rectangle says which part changed since the picture that is shown. The
+  kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.
+- The window goes when the mount that made it does, so also when its programs end or
+  are killed. After `delete` its files fail.
+- `window [-r ...] [-l label] cmd args` makes a window and runs a command in it: a
+  copy of the name space, the mount, an `exec`.
+
+## Pixels
+
+Each window has a segment of `#g` with two pictures, as the screen has. A program draws
+in the hidden one, and `wsys` only ever reads the one shown, so a window never shows
+half a drawing.
+
+- `libr9::screen::Pixels` attaches `/dev/fb`. In a window that fails, since a file
+  served over 9P has no memory, so it attaches the path in `/dev/fbmem`. If that fails
+  too, as on another machine, it draws in its own memory and writes the changed rows
+  to `fb`. Programs see no difference.
+- A segment serves one opening of `fb`. The next opening for writing gets a new one,
+  with the picture copied, so a program that was there before can't draw in it.
+- `wsys` removes the segment's name at `double`, when the program has attached it. Until
+  then another program could open it.
+
+## Frames
+
+`wsys` is two processes, because a flip waits for the display and 9P must not:
+
+- The **server** answers 9P and composes. It is one loop, with no locks.
+- The **shower** flips. It is a client of the server like any other, with a file
+  `frame` that only it can open. A read of `frame` is answered when the hidden buffer
+  holds something new. It then writes `flip` to the real `fbctl`, writes `shown` to
+  `frame`, sleeps about 4 ms, and reads again.
+
+A program's `flip` is answered when its picture is on the screen, which paces it. The
+sleep lets every program that woke at the last frame draw before the next is composed.
+Otherwise the first to flip would leave the others a frame behind, at 30 a second.
+
+When nothing changes nothing runs. A display without a frame signal returns from a
+flip at once, so the shower keeps frames at least 16 ms apart.
+
+Composing works on what changed:
+- Damage is a short list of rectangles, joined when it is full. The hidden buffer is two
+  frames old, so a frame draws its own damage and the one's before.
+- For each rectangle, windows are copied from the lowest to the highest, starting at the
+  highest one that covers it all. The rest is background.
+- The hidden buffer is only written, never read, because it is uncached.
+- A window has a border and a title in the 10x20 font. The top one's is brighter.
+
+## Kernel changes
+
+1. **More attachments.** A process has 4 at most, and `wsys` needs one for each window
+   and one for the screen. Raise it to 40. First, `umem` checks an address under the
+   process table's lock, and doesn't copy `Segments` to the kernel's stack.
+2. **`fbctl` takes `flip x y width height`.**
+
+FP is not needed: windows are opaque, and copies are of whole words. S-4 can wait for
+scaled or smooth text.
+
+## What goes wrong, and then what
+
+| Event | Result |
+|---|---|
+| A program is killed or faults | Its window goes. The others don't notice |
+| A program never flips, or writes nonsense in its segment | Only its own window shows it |
+| `wsys` dies | Every window's files fail and `/dev/fb` is free. A new `wsys` starts empty |
+| There is no memory for a window | The mount fails |
+| 32 requests wait at once | The next waits. Each window has one flip at most waiting |
+
+Limits: 32 windows. A full-screen window at 1920x1080 takes 16.6 MB.
+
+## What could spoil it
+
+- **Copying is not measured.** Filling the screen takes 1.7 ms on the Pi. Copying it
+  from cached memory should take a few, of the 16.7 in a frame. T11 measures it.
+- **One CPU, no priorities.** A program that computes without a pause gets 8.3 ms at a
+  time, so one is bearable and two cost frames. T11 measures it. The answer would be to
+  run a process that wakes before one that used up its slice, or M8.
+- **The 4 ms** are a guess, and a sleep ends on a tick, so they are 4 to 12. T11 tunes
+  it. If that isn't enough, the kernel could time it from the frame signal.
+- **`#g` is open to all.** Good enough for one user.
+
+## Choices
+
+- **Windows as files that look like the screen**, not a protocol of their own. Every
+  program that draws works in and out of a window. *Against:* they can't be resized
+  without the program's help. Resizing comes with input, as a message to read.
+- **Pixels, not drawing commands**, as `PLAN.md` says. Plan 9's `/dev/draw` needs far
+  less data over a network, but puts drawing in the server. It can be added as a file.
+- **`wsys` composes everything.** The Pi's display hardware could show windows as layers
+  and copy nothing. *Against:* it has a limit on layers, QEMU has none, and the copy
+  should be fast enough. Worth another look if T11 says otherwise.
+- **Two processes and 9P between them**, not threads: r9 has no shared-memory threads,
+  and a 9P file needs nothing new.
+- **A frame late rather than torn.** A change shows one to two frames after the flip.
+
+## Steps
+
+| Step | What | Needs | Pi | Done when |
+|---|---|---|---|---|
+| T8 | The two kernel changes | | no | 40 segments attach; stress passes, as it touches `umem` |
+| T9 | `wsys`'s logic as a crate without system calls, like `memfs`: windows, damage, composing, the 9P tree | | no | Host tests compare composed pictures with ones drawn the slow way, for random windows and damage |
+| T10 | `wsys`, `window`, and `Pixels` in a window | T8, T9 | no | `screentest`, `fbtext` and `fbflip` run at once in windows on QEMU, and a screenshot matches |
+| T11 | On the Pi: measure and tune | T10 | yes, by eye | Two `fbflip`s hold 60 a second, and nothing tears while a window moves |
+
+T8 and T9 can go in either order. T8 changes `umem.rs` and `segment.rs`.
+
+Later: USB input, then a cursor, moving with the mouse, resizing, `cons` in each window
+for a shell, and booting to windows.
