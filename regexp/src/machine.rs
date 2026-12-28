@@ -74,7 +74,7 @@ impl Machine {
             if best.is_none() {
                 let mut slots = [UNSET; SLOTS];
                 slots[0] = offset;
-                reached.follow(program, program.start, offset, text.len(), &mut slots, now);
+                reached.follow(program, program.start, text, offset, &mut slots, now);
             }
             let rune = decode(rest);
             let cased = rune.map(|(rune, _)| Cased::new(rune, program.fold));
@@ -92,7 +92,7 @@ impl Machine {
                     slots[1] = offset;
                     best = Some(slots);
                 } else if cased.as_ref().is_some_and(|rune| takes(program, instruction.op, rune)) {
-                    reached.follow(program, instruction.next, after, text.len(), &mut slots, next);
+                    reached.follow(program, instruction.next, text, after, &mut slots, next);
                 }
             }
             let Some((_, len)) = rune else { break };
@@ -119,15 +119,15 @@ impl Threads {
 }
 
 impl Reached {
-    /// Go on from the instruction `at`, at `offset` in a text `len` long, to each that
+    /// Go on from the instruction `at`, at `offset` in `text`, to each that
     /// takes a character, and add a thread there to `threads`, the preferred first.
     /// `slots` is left as it was.
     fn follow(
         &mut self,
         program: &Program,
         at: u32,
+        text: &[u8],
         offset: usize,
-        len: usize,
         slots: &mut Slots,
         threads: &mut Threads,
     ) {
@@ -144,8 +144,8 @@ impl Reached {
                 self.steps[at as usize] = self.step;
                 let instruction = program.code[at as usize];
                 match instruction.op {
-                    Op::Start if offset != 0 => break,
-                    Op::End if offset != len => break,
+                    Op::Start if !starts_line(text, offset) => break,
+                    Op::End if !ends_line(text, offset) => break,
                     Op::Start | Op::End | Op::Join => at = instruction.next,
                     Op::Save(slot) => {
                         let value = core::mem::replace(&mut slots[usize::from(slot)], offset);
@@ -164,6 +164,16 @@ impl Reached {
             }
         }
     }
+}
+
+/// Whether `offset` is where a line of `text` starts.
+fn starts_line(text: &[u8], offset: usize) -> bool {
+    offset == 0 || text.get(offset - 1) == Some(&b'\n')
+}
+
+/// Whether `offset` is where a line of `text` ends, before its newline if it has one.
+fn ends_line(text: &[u8], offset: usize) -> bool {
+    text.get(offset).is_none_or(|&byte| byte == b'\n')
 }
 
 /// Whether the instruction `op` takes `rune`.

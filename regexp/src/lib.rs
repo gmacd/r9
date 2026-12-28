@@ -12,16 +12,20 @@
 //! ```
 //!
 //! - A literal is any character but `. * + ? [ ] ( ) | \ ^ $`, or any character after
-//!   a `\`, except that `\n` is a newline.  So a caller whose pattern ends at a
-//!   delimiter looks for the first one with no `\` before it, in a class too, and
-//!   passes on what is before it as it is.
+//!   a `\`, except that `\n` is a newline.
 //! - A class is `[s]` or `[^s]`, where `s` is not empty and holds characters and
 //!   ascending ranges `a-b`.  In `s` a `\` works as outside, `-` and `]` need one,
 //!   and so does a `^` that comes first.
 //! - `.` is any character but newline, and with [`Options::dot_newline`] newline too.
 //!   A negated class never matches newline.
-//! - `^` matches at the start of the text and `$` at its end, and nowhere else: not
-//!   beside a newline in the text, nor where [`Regexp::find_at`] begins.
+//! - `^` matches at the start of a line: at the start of the text and just after each
+//!   newline, but not where [`Regexp::find_at`] begins unless that is one.  `$` matches
+//!   at the end of a line: at the end of the text and just before each newline.
+//!   Neither takes the newline, so `a$\nb` matches all of `a`, newline, `b`.
+//!
+//! A caller whose pattern ends at a delimiter scans from the left, skips the character
+//! after each `\`, and stops at the first delimiter it comes to, in a class too.  In
+//! `s/a\\/b/` that is the second `/`.  The pattern is what is before it, as it is.
 //!
 //! Patterns and texts are bytes that hold UTF-8, and a character is one rune.  A byte
 //! that is no part of a rune is a character of its own, above every rune, which only
@@ -35,7 +39,8 @@
 //! difference takes the earlier alternative, or another round of a repetition rather
 //! than none.  A way never comes back to the same place in the pattern without taking
 //! text, so an empty round of a repetition counts only when it is the one a `+` must
-//! have.  Each subexpression has the text it matched last on that way, or none:
+//! have, or that of a `?`.  Each subexpression has the text it matched last on that
+//! way, or none:
 //!
 //! | pattern | text | match | subexpressions |
 //! |---|---|---|---|
@@ -44,6 +49,8 @@
 //! | `(a\|ab)(bc\|c)` | `abc` | `abc` | `a`, `bc` |
 //! | `(a*)(a*)` | `aa` | `aa` | `aa`, empty |
 //! | `((a)\|b)*` | `ab` | `ab` | `b`, `a` |
+//! | `(a*\|b)+.*` | `bb` | `bb` | empty |
+//! | `(a*\|b)*.*` | `bb` | `bb` | the first `b` |
 //!
 //! # Folding case
 //!
@@ -59,7 +66,12 @@
 //! the pattern, and no memory: what it needs is allocated with the program.  That is
 //! at most 400 bytes for each instruction and 16 for each byte of the pattern, and
 //! there are at most two instructions for each byte and two more.  [`MAX_PATTERN`],
-//! [`MAX_DEPTH`] and [`MAX_INSTRUCTIONS`] are the limits.
+//! [`MAX_DEPTH`] and [`MAX_INSTRUCTIONS`] are the limits.  A pattern near them is slow,
+//! though bounded: a search of 32 KiB can take seconds.
+//!
+//! [`Regexp::find_all`] is a search for each match, and each may look at all of the
+//! text that is left, so its time can grow as the square of the text's length: with
+//! `a*b|a` it does on a run of `a`.
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -152,11 +152,11 @@ fn anchors() {
         &[
             ("^a", b"ab", "0,1"),
             ("^a", b"ba", "none"),
-            ("^a", b"b\na", "none"),
+            ("^a", b"b\na", "2,3"),
             ("a$", b"ba", "1,2"),
             ("a$", b"ab", "none"),
-            ("a$", b"a\nb", "none"),
-            ("a$", b"a\n", "none"),
+            ("a$", b"a\nb", "0,1"),
+            ("a$", b"a\n", "0,1"),
             ("^a$", b"a", "0,1"),
             ("^a$", b"aa", "none"),
             ("^", b"", "0,0"),
@@ -165,7 +165,7 @@ fn anchors() {
             ("$", b"abc", "3,3"),
             ("^$", b"", "0,0"),
             ("^$", b"a", "none"),
-            ("^$", b"\n", "none"),
+            ("^$", b"\n", "0,0"),
             ("^^a$$", b"a", "0,1"),
             ("a^b", b"ab", "none"),
             ("a$b", b"ab", "none"),
@@ -175,7 +175,18 @@ fn anchors() {
             ("(a|b$)", b"cb", "1,2 1,2"),
             ("(^|x)a", b"bxa", "1,3 1,2"),
             ("a($|x)", b"aba", "2,3 3,3"),
-            (".*$", b"ab\ncd", "3,5"),
+            (".*$", b"ab\ncd", "0,2"),
+            ("^b", b"a\nb", "2,3"),
+            ("^$", b"a\n\nb", "2,2"),
+            ("^$", b"a\n", "2,2"),
+            ("^$", b"a\nb", "none"),
+            (r"a$\nb", b"a\nb", "0,3"),
+            (r"a\n^b", b"a\nb", "0,3"),
+            (r"a$\n^$\n^b", b"a\n\nb", "0,4"),
+            ("a$b", b"a\nb", "none"),
+            ("^b$", b"a\nb\nc", "2,3"),
+            ("(^b|c$)", b"cb\nac\nb", "4,5 4,5"),
+            ("a$", b"a\r\n", "none"),
         ],
     );
 }
@@ -277,7 +288,7 @@ fn subexpressions() {
     );
 }
 
-/// The rows of the crate's documentation are the first five.
+/// The rows of the crate's documentation are the first seven.
 #[test]
 fn the_machine_prefers_length_then_order() {
     check(
@@ -288,6 +299,8 @@ fn the_machine_prefers_length_then_order() {
             ("(a|ab)(bc|c)", b"abc", "0,3 0,1 1,3"),
             ("(a*)(a*)", b"aa", "0,2 0,2 2,2"),
             ("((a)|b)*", b"ab", "0,2 1,2 0,1"),
+            ("(a*|b)+.*", b"bb", "0,2 0,0"),
+            ("(a*|b)*.*", b"bb", "0,2 1,2"),
             ("(ab|a)(bc|c)", b"abc", "0,3 0,2 2,3"),
             ("(a|ab)(c|bcd)(d*)", b"abcd", "0,4 0,1 1,4 4,4"),
             ("(a?)(ab)?", b"ab", "0,2 0,0 0,2"),
@@ -356,7 +369,8 @@ fn dot_newline() {
             (".*", b"a\nb", "0,3"),
             ("a.b", b"a\nb", "0,3"),
             ("[^a]", b"\n", "none"),
-            ("^b", b"a\nb", "none"),
+            ("^b", b"a\nb", "2,3"),
+            ("^.*$", b"a\nb", "0,3"),
         ],
     );
 }
@@ -503,6 +517,10 @@ fn a_search_may_start_within_the_text() {
     assert_eq!(find_at("^a", b"aa", 1), "none");
     assert_eq!(find_at("^a|b", b"aab", 1), "2,3");
     assert_eq!(find_at("a$", b"aa", 1), "1,2");
+    assert_eq!(find_at("^a", b"b\na", 2), "2,3");
+    assert_eq!(find_at("^", b"ab\nc", 1), "3,3");
+    assert_eq!(find_at("$", b"a\nb", 1), "1,1");
+    assert_eq!(find_at("$", b"a\nb", 2), "3,3");
     assert_eq!(find_at("(a)*", b"aa", 1), "1,2 1,2");
     assert_eq!(find_at("$", b"aa", 2), "2,2");
     assert_eq!(find_at("a*", b"aa", 3), "none");
@@ -543,6 +561,10 @@ fn every_match_can_be_replaced() {
         ("b*", "-", "éa", "-é-a-"),
         ("^a", "b", "aaa", "baa"),
         ("$", "!", "ab", "ab!"),
+        ("^", "> ", "a\n\nb", "> a\n> \n> b"),
+        ("$", "!", "a\n\nb", "a!\n!\nb!"),
+        ("^", "> ", "a\n", "> a\n> "),
+        ("^.*$", "<&>", "a\n\nb", "<a>\n<>\n<b>"),
         ("(.)(.)", r"\2\1", "abcde", "badce"),
         ("x", "y", "abc", "abc"),
         ("a|b*", "x", "abb", "xx"),
@@ -755,14 +777,16 @@ impl Tree {
         let next = text.get(at).copied();
         match self {
             Tree::Rune(rune) if next == Some(*rune as u8) => then(at + 1, slots),
-            Tree::Any if next.is_some() => then(at + 1, slots),
+            Tree::Any if next.is_some_and(|byte| byte != b'\n') => then(at + 1, slots),
             Tree::Class(negated, runes)
-                if next.is_some_and(|byte| runes.as_bytes().contains(&byte) != *negated) =>
+                if next.is_some_and(|byte| {
+                    byte != b'\n' && runes.as_bytes().contains(&byte) != *negated
+                }) =>
             {
                 then(at + 1, slots)
             }
-            Tree::Start if at == 0 => then(at, slots),
-            Tree::End if at == text.len() => then(at, slots),
+            Tree::Start if at == 0 || text[at - 1] == b'\n' => then(at, slots),
+            Tree::End if at == text.len() || text[at] == b'\n' => then(at, slots),
             Tree::Group(number, inner) if *number <= MAX_GROUPS => {
                 inner.each_way(text, at, slots, &mut |end, slots| {
                     let before = *slots;
@@ -837,7 +861,7 @@ fn random_patterns_match_as_trying_every_way_does() {
         let mut pattern = String::new();
         tree.write(&mut 0, &mut pattern);
         let regexp = Regexp::new(&pattern).expect("a right pattern");
-        let text = random.bytes(b"abc", 6);
+        let text = random.bytes(b"aabbcc\n", 6);
         let (found, expected) = (regexp.find(&text), tree.find(&text));
         let shown = String::from_utf8_lossy(&text);
         let range = |found: Option<Match>| found.map(|found| found.range());

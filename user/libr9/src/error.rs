@@ -8,6 +8,9 @@ use crate::{Error, args, eprintln, output, path, syscall};
 /// The last error reported, which the program exits with.
 static REPORTED: OneThread<Option<Error>> = OneThread::new(None);
 
+/// Whether [`report`] prints nothing.
+static QUIET: OneThread<bool> = OneThread::new(false);
+
 /// Why the last system call that failed did so.
 pub fn last_error() -> Error {
     Error::from(syscall::errstr(&mut [0; 64]).unwrap_or(""))
@@ -22,8 +25,17 @@ pub(crate) fn check(done: bool) -> Result<(), Error> {
 /// `err` when `main` returns, unless there is a later one.  `what` is the operand,
 /// file or step at fault.
 pub fn report(what: &str, err: Error) {
-    eprintln!("{}", Line(what, err));
+    if !QUIET.with(|quiet| *quiet) {
+        eprintln!("{}", Line(what, err));
+    }
     REPORTED.with(|reported| *reported = Some(err));
+}
+
+/// Have [`report`] and [`fail`] print nothing from now on, for a command that only
+/// gives a status.  The program still exits with the error, and [`usage`] still
+/// prints.
+pub fn quiet() {
+    QUIET.with(|quiet| *quiet = true);
 }
 
 /// The last error reported, for a command that has a status of its own to give

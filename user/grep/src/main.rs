@@ -6,7 +6,7 @@
 //! these give.  Each line of a pattern, and of the file of a `-f`, is an expression in
 //! the notation of the `regexp` crate, and a line is selected when any of them matches
 //! it.  An expression that starts with `*` is the text after that.  An expression may
-//! not be empty.
+//! not be empty, and all of them together may have 16 KiB.
 //!
 //! - `-v` selects the lines that do not match.
 //! - `-i` folds case, as `regexp` does.
@@ -24,7 +24,8 @@
 //!
 //! The exit status is the last error of a file that could not be read, or else empty
 //! when a line was selected, and `no matches` when none was.  A wrong expression ends
-//! the program with what is wrong as its status.
+//! the program with what is wrong as its status; one from a `-f` is reported with the
+//! file and the line, as in `grep: file:3: unmatched (`.
 
 #![no_std]
 #![no_main]
@@ -32,9 +33,9 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
-use libr9::{Error, File, Input, Output};
+use libr9::{Error, Input, Output};
 use regexp::{Builder, Options, Regexp};
 
 /// The program's main: the runtime's `_start` calls it.
@@ -64,7 +65,7 @@ extern "C" fn main() {
         sources.push(Source::Pattern(operands.next().unwrap_or_else(|| usage())));
     }
     if opt.s {
-        silence().unwrap_or_else(|err| libr9::fail("/dev/null", err));
+        libr9::quiet();
     }
     let regexp = compile(&sources, &opt);
     let first_two = [operands.next(), operands.next()];
@@ -119,11 +120,6 @@ fn usage() -> ! {
     libr9::usage("grep [-bchiLlnsv] [-e pattern] [-f file] [pattern] [file ...]")
 }
 
-/// Have what goes to descriptor 2 go nowhere.
-fn silence() -> Result<(), Error> {
-    File::open("/dev/null", libr9::OWRITE)?.dup_to(2)
-}
-
 /// Compile the expressions of all the `sources` to one, or end the program.
 fn compile(sources: &[Source], opt: &Opt) -> Regexp {
     let mut builder = Builder::new(Options { fold_case: opt.i, ..Options::default() });
@@ -131,7 +127,7 @@ fn compile(sources: &[Source], opt: &Opt) -> Regexp {
         match source {
             Source::Pattern(pattern) => {
                 for expression in pattern.split('\n') {
-                    add(&mut builder, expression.as_bytes()).unwrap_or_else(|err| refuse(err));
+                    add(&mut builder, expression.as_bytes()).unwrap_or_else(|err| refuse(err, opt));
                 }
             }
             Source::File(path) => {
@@ -139,14 +135,18 @@ fn compile(sources: &[Source], opt: &Opt) -> Regexp {
             }
         }
     }
-    builder.build().unwrap_or_else(|err| refuse(err))
+    builder.build().unwrap_or_else(|err| refuse(err, opt))
 }
 
-/// Add the expression on each line of the file `path`.
+/// Add the expression on each line of the file `path`, or end the program at a wrong
+/// one, saying which line that is.
 fn add_file(builder: &mut Builder, path: &str) -> Result<(), Error> {
     let mut input = Input::open(path)?;
+    let mut number = 0;
     while let Some(expression) = input.line()? {
-        add(builder, expression).map_err(|err| Error::from(err.as_str()))?;
+        number += 1;
+        add(builder, expression)
+            .unwrap_or_else(|err| libr9::fail(&format!("{path}:{number}"), err.as_str().into()));
     }
     Ok(())
 }
@@ -160,8 +160,10 @@ fn add(builder: &mut Builder, expression: &[u8]) -> Result<(), regexp::Error> {
 }
 
 /// End the program because of a wrong expression.
-fn refuse(err: regexp::Error) -> ! {
-    libr9::eprintln!("grep: {err}");
+fn refuse(err: regexp::Error, opt: &Opt) -> ! {
+    if !opt.s {
+        libr9::eprintln!("grep: {err}");
+    }
     libr9::exits(err.as_str())
 }
 

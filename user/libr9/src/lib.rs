@@ -76,7 +76,7 @@ pub use command::{Date, Error, Flags, Mode, OwnedStat, Process, path};
 pub use copy::{Copying, Fault, each_target};
 pub use dir::Dir;
 pub use env::{getenv, putenv};
-pub use error::{exits, fail, last_error, report, reported, usage};
+pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
     File, path_bind, path_chdir, path_mount, path_remove, path_stat, path_unmount, path_wstat,
 };

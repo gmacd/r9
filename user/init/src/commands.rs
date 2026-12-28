@@ -579,10 +579,11 @@ fn check_grep_errors() {
     let found = "a:two\nb:two two\n";
     capture(GREP, &["two", "a", "none", "b"], b"").expect_error(found, missing, NOT_FOUND);
     capture(GREP, &["zero", "none"], b"").expect_error("", missing, NOT_FOUND);
-    capture(GREP, &["-s", "two", "a", "none"], b"").expect_error("", "", NOT_FOUND);
+    capture(GREP, &["-s", "two", "a", "none", "b"], b"").expect_error("", "", NOT_FOUND);
     fails("grep", &["-f", "none", "a"], &[("none", NOT_FOUND)]);
-    fails("grep", &["-f", "bad", "a"], &[("bad", "unmatched (")]);
-    fails("grep", &["-f", "blank", "a"], &[("blank", "empty pattern")]);
+    fails("grep", &["-f", "bad", "a"], &[("bad:2", "unmatched (")]);
+    fails("grep", &["-f", "blank", "a"], &[("blank:2", "empty pattern")]);
+    capture(GREP, &["-s", "-f", "bad", "a"], b"").expect_error("", "", "unmatched (");
 
     for (pattern, error) in [
         ("(", "unmatched ("),
@@ -601,5 +602,5 @@ fn check_grep_errors() {
         "empty pattern",
     );
     let synopsis = "[-bchiLlnsv] [-e pattern] [-f file] [pattern] [file ...]";
-    misused("grep", synopsis, &[&[], &["-n"], &["-z", "a"], &["-e"], &["-f"]]);
+    misused("grep", synopsis, &[&[], &["-n"], &["-s"], &["-z", "a"], &["-e"], &["-f"]]);
 }

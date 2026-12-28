@@ -24,9 +24,9 @@ pub enum Op {
     /// Take a character that is in the ranges `from..to` of the program, or one that
     /// is not and is no newline.
     Class { from: u32, to: u32, negated: bool },
-    /// Go on only at the start of the text.
+    /// Go on only at the start of a line.
     Start,
-    /// Go on only at the end of the text.
+    /// Go on only at the end of a line.
     End,
     /// Put the offset in a slot of the match.
     Save(u8),
