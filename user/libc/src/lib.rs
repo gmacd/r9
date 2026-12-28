@@ -84,7 +84,7 @@ impl cformat::Args for Passed<'_, '_> {
     }
 }
 
-/// Write `format` with `args` by `write`, and return the length as C has it.
+/// Write `format` with `args` by `write`, and return the length, or -1 if an int can't hold it.
 ///
 /// # Safety
 ///
@@ -96,7 +96,8 @@ unsafe fn format_to(
 ) -> c_int {
     // SAFETY: the caller's.
     let format = unsafe { CStr::from_ptr(format) }.to_bytes();
-    cformat::format(write, format, &mut Passed(args)) as c_int
+    let len = cformat::format(write, format, &mut Passed(args));
+    c_int::try_from(len).unwrap_or(-1)
 }
 
 /// # Safety

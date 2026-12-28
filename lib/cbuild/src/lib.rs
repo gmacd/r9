@@ -7,6 +7,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What every file is compiled with: code for a program that is linked at a fixed address and
 /// has no host's headers, no unwinding and no checks that call a library.
@@ -26,8 +27,12 @@ const FLAGS: &[&str] = &[
 /// The flags for our own C, which has no warnings.
 pub const STRICT: &[&str] = &["-Wall", "-Wextra", "-Werror"];
 
+/// The objects made by this build script, so that each has a name of its own.
+static MADE: AtomicUsize = AtomicUsize::new(0);
+
 /// Compile `sources`, with `flags` and the headers of the directories `includes`, and have cargo
-/// link them.  A failure ends the build script with a message.
+/// link them.  A change in the directories of the sources or in `includes` compiles them again.
+/// A failure ends the build script with a message.
 pub fn compile(sources: &[PathBuf], includes: &[PathBuf], flags: &[&str]) {
     println!("cargo:rerun-if-env-changed=CLANG");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("none") {
@@ -35,11 +40,15 @@ pub fn compile(sources: &[PathBuf], includes: &[PathBuf], flags: &[&str]) {
     }
     let clang = env::var_os("CLANG").unwrap_or_else(|| "clang".into());
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("a build script has OUT_DIR"));
-    for path in includes.iter().chain(sources) {
+    let homes = sources.iter().filter_map(|source| source.parent());
+    for path in includes.iter().map(PathBuf::as_path).chain(homes) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let objects: Vec<_> = (0..sources.len()).map(|i| out.join(format!("{i}.o"))).collect();
+    let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1).max(1);
+    let objects: Vec<_> = sources
+        .iter()
+        .map(|_| out.join(format!("{}.o", MADE.fetch_add(1, Ordering::Relaxed))))
+        .collect();
     let mut work: Vec<_> = sources.iter().zip(&objects).collect();
     while !work.is_empty() {
         let batch = work.split_off(work.len().saturating_sub(jobs));

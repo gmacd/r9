@@ -37,7 +37,7 @@ then install `llvm` separate from the rust toolchain and set:
 OBJCOPY=$(which llvm-objcopy) cargo xtask qemukvm
 ```
 
-The aarch64 build also needs `clang`, for the user programs in C. Any recent one will do; set
+The aarch64 build, its clippy and `cargo xtask check` also need `clang`, for the user programs in C. Any recent one will do; set
 `CLANG` to use one that isn't in your path:
 
 ```
