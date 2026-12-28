@@ -423,7 +423,7 @@ fn errors_say_what_and_where() {
         ("switch(a) b\n", "line 1: unexpected word"),
         ("switch(a) {case b & c}\n", "line 1: unexpected &"),
         ("switch(a) {case b >c\n}\n", "line 1: unexpected >"),
-        ("echo (a\nb", "line 3: unexpected end of input"),
+        ("echo (a\nb", "line 2: unexpected end of input"),
         ("echo (a\n^b)\n", "line 2: unexpected ^"),
         ("echo $x(\n1)\n", "line 1: unexpected newline"),
         ("echo $x(1\n2)\n", "line 1: unexpected newline"),
@@ -451,10 +451,10 @@ fn errors_say_what_and_where() {
         ("a 'b\n\nc' )\n", "line 3: unexpected )"),
         ("a \\\n)\n", "line 2: unexpected )"),
         ("a <<E |\n1\n2\nE\n)\n", "line 5: unexpected )"),
-        ("a 'b", "line 2: unexpected end of input"),
-        ("{a\n", "line 3: unexpected end of input"),
-        ("a |", "line 2: unexpected end of input"),
-        ("a <<E\nb", "line 3: unexpected end of input"),
+        ("a 'b", "line 1: unexpected end of input"),
+        ("{a\n", "line 1: unexpected end of input"),
+        ("a |", "line 1: unexpected end of input"),
+        ("a <<E\nb", "line 2: unexpected end of input"),
         (&deep("{"), "line 1: nested too deeply"),
         (&deep("! "), "line 1: nested too deeply"),
         (&deep("$"), "line 1: nested too deeply"),
@@ -472,6 +472,247 @@ fn errors_say_what_and_where() {
         let found = outcome(&parse(text.as_bytes(), true));
         let text = text.get(..40).unwrap_or(text);
         (found != *expected).then(|| format!("{text:?}: {found}, not {expected}"))
+    });
+}
+
+/// What each line of commands of a script reads as, up to the first error.
+#[test]
+fn scripts_are_read() {
+    let rows = [
+        ("a; b & c", "a; b&; c"),
+        ("a;b\nc", "a; b / c"),
+        ("a &\nb", "a& / b"),
+        ("a & b &", "a&; b&"),
+        (";;a;;b;", "a; b"),
+        ("a &; b", "a&; b"),
+        ("a & & b", "line 1: unexpected &"),
+        ("# hi", ""),
+        ("echo a # b 'c\nd", "echo a / d"),
+        ("echo 'a # b'", "echo 'a # b'"),
+        ("a\\\nb", "a b"),
+        ("a \\\n b", "a b"),
+        ("\\\na", "a"),
+        ("a\\\n", "a"),
+        ("a\\", "a"),
+        ("echo a\\b \\ c", "echo a\\\\b \\\\ c"),
+        ("echo 'a\\\nb'", "echo 'a\\\\\\nb'"),
+        ("a |\\\n b", "(a |1>0 b)"),
+        ("a >\\\nf", "a Write:1:f"),
+        ("if\\\n(a)\\\nb", "if(a: b)"),
+        ("for(i\\\nin\\\na) b", "for(i in a: b)"),
+        ("fn\\\na\\\n{b}", "fn(a: b)"),
+        ("x=1\\\ny=2 a", "x=1 y=2 a"),
+        ("echo $x\\\n(1)", "echo $x (1)"),
+        ("echo a\\\n^b", "echo a^b"),
+        ("# a \\\nb", " / b"),
+        ("a | b && c || d", "((a |1>0 b) And c Or d)"),
+        ("a || b && c", "(a Or b And c)"),
+        ("a && b | c", "(a And (b |1>0 c))"),
+        ("! a | b", "not((a |1>0 b))"),
+        ("@ a | b", "sub((a |1>0 b))"),
+        ("! a && b", "(not(a) And b)"),
+        ("a && ! b || c", "(a And not(b) Or c)"),
+        ("a && b &", "(a And b)&"),
+        ("a | b &", "(a |1>0 b)&"),
+        ("! ! a", "not(not(a))"),
+        ("! @ a", "not(sub(a))"),
+        ("@ {a; b} | c", "sub(({a; b} |1>0 c))"),
+        ("a | b | c", "(a |1>0 b |1>0 c)"),
+        ("{a && b} | c", "({(a And b)} |1>0 c)"),
+        ("a |\nb", "(a |1>0 b)"),
+        ("a &&\n\n# x\nb", "(a And b)"),
+        ("a ||\nb", "(a Or b)"),
+        ("a\n| b", "a / line 1: unexpected |"),
+        ("a | ", "line 1: unexpected end of input"),
+        ("a | ; b", "line 1: unexpected ;"),
+        ("!a", "!a"),
+        ("@{a}", "sub({a})"),
+        ("!$x", "not($x)"),
+        ("x=1 y=2 cmd", "x=1 y=2 cmd"),
+        ("x=(a b)", "x=(a b)"),
+        ("x=()", "x=()"),
+        ("x=''", "x=''"),
+        ("x =a", "line 1: unexpected ="),
+        ("x=$y.c a", "x=$y^.c a"),
+        ("x=1;y=2", "x=1; y=2"),
+        ("x=1 | a", "(x=1 |1>0 a)"),
+        ("x=1 {a} | b", "(with(x=1: {a}) |1>0 b)"),
+        ("x=1 a | b", "(x=1 a |1>0 b)"),
+        ("x=1 for(i) a", "with(x=1: for(i: a))"),
+        ("echo a=b", "line 1: unexpected ="),
+        ("echo 'a=b' 'a='b", "echo 'a=b' 'a='^b"),
+        ("a=b=c", "line 1: unexpected ="),
+        ("'x'=1", "x=1"),
+        ("'for'=1", "for=1"),
+        ("*=(a b)", "*=(a b)"),
+        ("x=1 >f y=2 a", "x=1 y=2 a Write:1:f"),
+        (">f a b", "a b Write:1:f"),
+        ("a >f b <g c", "a b c Write:1:f Read:0:g"),
+        ("a>f<g", "a Write:1:f Read:0:g"),
+        ("a >>f", "a Append:1:f"),
+        ("a <>f", "a ReadWrite:0:f"),
+        ("a >[2]f", "a Write:2:f"),
+        ("a >[2] f", "a Write:2:f"),
+        ("a >>[2]f", "a Append:2:f"),
+        ("a <[3]f", "a Read:3:f"),
+        ("a <>[3]f", "a ReadWrite:3:f"),
+        ("a >[2=1]", "a Copy:2:1"),
+        ("a <[4=5] <>[6=7]", "a Copy:4:5 Copy:6:7"),
+        ("a >[2=] <[0=]", "a Close:2 Close:0"),
+        ("a >[2=1] >/dev/null", "a Copy:2:1 Write:1:/dev/null"),
+        ("a >[x]f", "line 1: bad descriptor"),
+        ("a >[]f", "line 1: bad descriptor"),
+        ("a >[2f", "line 1: bad descriptor"),
+        ("a >[99999999999]f", "line 1: bad descriptor"),
+        ("a > ;", "line 1: missing file name"),
+        ("a >$x.c", "a Write:1:$x^.c"),
+        ("{a} >f <g", "with(Write:1:f Read:0:g: {a})"),
+        ("{a} >f | b", "(with(Write:1:f: {a}) |1>0 b)"),
+        (">f {a} <g", "with(Write:1:f Read:0:g: {a})"),
+        ("if(a){b} >f", "if(a: with(Write:1:f: {b}))"),
+        ("a >{b; c}", "a >{b; c}"),
+        ("a > >{b}", "a Write:1:>{b}"),
+        ("a |[2] b", "(a |2>0 b)"),
+        ("a |[3=1] b", "(a |1>3 b)"),
+        ("a |[2=]b", "line 1: bad descriptor"),
+        ("a|b", "(a |1>0 b)"),
+        ("a <<E\nx $y\nE\nb", "a Here:0:E:x $y\\n / b"),
+        ("a <<'E F' b\nx\nE F\n", "a b Here:0:E F':x\\n"),
+        ("a <<E <<F\n1\nE\n2\nF\n", "a Here:0:E:1\\n Here:0:F:2\\n"),
+        ("a <<E | b <<F; c\n1\nE\n2\nF\nd", "(a Here:0:E:1\\n |1>0 b Here:0:F:2\\n); c / d"),
+        ("{a <<E; b\nx\nE\nc}", "{a Here:0:E:x\\n; b; c}"),
+        ("fn f{a <<E}\nfor(\nE\nf", "fn(f: a Here:0:E:for(\\n) / f"),
+        ("a <<E\nE", "a Here:0:E:"),
+        ("a <<E\n E\nE \nE", "a Here:0:E: E\\nE \\n"),
+        ("a <<E\nx", "line 2: unexpected end of input"),
+        ("a <<[3]E\nE\n", "a Here:3:E:"),
+        ("a <<$x\nE", "line 1: bad here document marker"),
+        ("a <<\nE", "line 1: bad here document marker"),
+        ("a <<E 'p\nq'\nx\nE", "a 'p\\nq' Here:0:E:x\\n"),
+        ("a `{b <<E}\nx\nE", "a `{b Here:0:E:x\\n}"),
+        ("if(a <<E) b\nx\nE", "if(a Here:0:E:x\\n: b)"),
+        ("if(a <<E)\nx\nE\nb", "if(a Here:0:E:x\\n: b)"),
+        ("switch(a <<E){}", "line 1: unexpected <"),
+        ("switch(a){case b; c <<E\nx\nE\ncase d; e}", "switch(a: [b: c Here:0:E:x\\n] [d: e])"),
+        ("a <<E # c\nx\nE", "a Here:0:E:x\\n"),
+        ("a <<E \\\nb\nx\nE", "a b Here:0:E:x\\n"),
+        ("a (<<E)", "line 1: unexpected <"),
+        ("'it''s'", "'it\\'s'"),
+        ("''''", "'\\''"),
+        ("a 'b\nc' d", "a 'b\\nc' d"),
+        ("a 'b\nc", "line 2: unexpected end of input"),
+        ("a 'b\nc' )", "line 2: unexpected )"),
+        ("cc -^$flags $stem^.c", "cc -^$flags $stem^.c"),
+        ("a $#x $\"x $#x.c", "a $#x $\"x $#x^.c"),
+        ("a'b'c", "a^'b'^c"),
+        ("'a'$x", "'a'^$x"),
+        ("$x$y", "$x^$y"),
+        ("a`{b}c", "a^`{b}^c"),
+        ("a $x(1) $x (1)", "a $<x>[1] $x (1)"),
+        ("a $x(1).c", "a $<x>[1]^.c"),
+        ("a (b c)d", "a (b c)^d"),
+        ("a (b c)'d'(e)", "a (b c)^'d' (e)"),
+        ("a b(c)", "a b (c)"),
+        ("a $x^(1)", "a $x^(1)"),
+        ("a b ^ c", "a b^c"),
+        ("a ^b", "a^b"),
+        ("a^", "line 1: unexpected newline"),
+        ("a^^b", "line 1: unexpected ^"),
+        ("$x_1*a.b", "$x_1*a^.b"),
+        ("a $x-1", "a $x^-1"),
+        ("a $", "line 1: missing variable name"),
+        ("a $-x", "line 1: missing variable name"),
+        ("a $'b c'd", "a $'b c'^d"),
+        ("a $* $1 $10 $#* $\"* $*(2)", "a $* $1 $10 $#* $\"* $<*>[2]"),
+        ("a $$x $$$x", "a $$x $$$x"),
+        ("a $x(2 3-4 5- $y)", "a $<x>[2 3-4 5- $y]"),
+        ("a $x(2\n3)", "line 1: unexpected newline"),
+        ("a $x()", "a $<x>[]"),
+        ("a $(b c)", "a $(b c)"),
+        ("a $`{b}", "a $`{b}"),
+        ("a (b (c d) ())", "a (b (c d) ())"),
+        ("a (b\n# x\n c\n)", "a (b c)"),
+        ("x=(\n a\n b\n) c", "x=(a b) c"),
+        ("((echo) (hi there) everybody)", "((echo) (hi there) everybody)"),
+        ("a (b", "line 1: unexpected end of input"),
+        ("a `b", "line 1: unexpected word"),
+        ("a `{b\nc}", "a `{b; c}"),
+        ("if(a) b", "if(a: b)"),
+        ("if(a; b &\nc) d", "if(a; b&; c: d)"),
+        ("if(a)\n\nb", "if(a: b)"),
+        ("if() a", "if(: a)"),
+        ("if(a) b\nif not c", "if(a: b) / ifnot(c)"),
+        ("if(a) b; if not c", "if(a: b); ifnot(c)"),
+        ("{if(a) b\nif not {c}}", "{if(a: b); ifnot({c})}"),
+        ("if(a)", "line 1: unexpected end of input"),
+        ("if(a);", "line 1: unexpected ;"),
+        ("in", "line 1: unexpected in"),
+        ("'if' a", "'if' a"),
+        ("echo if not for in ~ ! @", "echo if not for in ~ ! @"),
+        ("for(i in a b) c", "for(i in a b: c)"),
+        ("for(i in a\nb\n) c", "for(i in a b: c)"),
+        ("for(i) {c}", "for(i: {c})"),
+        ("for(i in) c", "for(i in : c)"),
+        ("for(i in $*)c $i", "for(i in $*: c $i)"),
+        ("for($i) c", "line 1: bad name"),
+        ("for() c", "line 1: missing name"),
+        ("for(i a) c", "line 1: unexpected word"),
+        ("while() b", "while(: b)"),
+        ("while(! a) {b; c}", "while(not(a): {b; c})"),
+        ("switch($x){case a b; c; d\ncase *; e}", "switch($x: [a b: c; d] [*: e])"),
+        ("switch($x)\n{\ncase a\n\tb\n}", "switch($x: [a: b])"),
+        ("switch(a){case b;}", "switch(a: [b: ])"),
+        (
+            "switch(a){case b; switch(c){case d; e}; f\ncase g}",
+            "switch(a: [b: switch(c: [d: e]); f] [g: ])",
+        ),
+        ("switch(a){case b; {case c; d}}", "switch(a: [b: {case c; d}])"),
+        ("switch(a){case b; c &\ncase d}", "switch(a: [b: c&] [d: ])"),
+        ("switch(a b){}", "line 1: unexpected word"),
+        ("switch((a b)){}", "switch((a b):)"),
+        ("switch(){}", "line 1: unexpected )"),
+        ("{a; b}", "{a; b}"),
+        ("{\na\nb\n}", "{a; b}"),
+        ("{}", "{}"),
+        ("fn a{b; c}", "fn(a: b; c)"),
+        ("fn a {\nb\n}", "fn(a: b)"),
+        ("fn a; b", "fn(a); b"),
+        ("fn a{}", "fn(a: )"),
+        ("fn a{fn b{c}}", "fn(a: fn(b: c))"),
+        ("fn a{b} >f", "line 1: unexpected >"),
+        ("~ $x a b*", "match($x: a b*)"),
+        ("~ (a b) c", "match((a b): c)"),
+        ("~ $#* 0 || a", "(match($#*: 0) Or a)"),
+        ("~ a", "match(a: )"),
+        ("! ~ $x a", "not(match($x: a))"),
+        ("if(~ $x 'a*' [~b]) c", "if(match($x: 'a*' [~b]): c)"),
+        ("~ $x a >f", "with(Write:1:f: match($x: a))"),
+        ("switch(a){case b; >f case c}", "switch(a: [b: case c Write:1:f])"),
+        ("switch(a){case b; 'case' c}", "switch(a: [b: 'case' c])"),
+        ("a\n\n b )", "a /  / line 1: unexpected )"),
+        ("{\na\n) }", "line 3: unexpected )"),
+    ];
+    check_rows(&rows, |(text, expected)| {
+        let mut at = 0;
+        let mut seen = Vec::new();
+        while at < text.len() {
+            let parsed = parse(&text.as_bytes()[at..], true);
+            seen.push(outcome(&parsed));
+            let Parsed::Complete(list, len) = &parsed else { break };
+            if let Err(wrong) = check_print(list) {
+                return Some(wrong);
+            }
+            at += len;
+        }
+        let whole = parse(text.as_bytes(), true);
+        for len in (0..text.len()).step_by(if cfg!(miri) { 7 } else { 1 }) {
+            let part = parse(&text.as_bytes()[..len], false);
+            if matches!(part, Parsed::Error(_)) && part != whole {
+                return Some(format!("{:?}: {}", &text[..len], outcome(&part)));
+            }
+        }
+        let seen = seen.join(" / ");
+        (seen != *expected).then(|| format!("{text:?}: {seen}, not {expected}"))
     });
 }
 
@@ -705,6 +946,138 @@ fn words_come_to_lists() {
     );
 }
 
+/// Words with variables of their own, among other files.
+#[test]
+fn words_come_to_lists_of_names() {
+    type Row = (&'static str, &'static [(&'static str, &'static [&'static str])], &'static str);
+    let rows: &[Row] = &[
+        ("a b 'c d'", &[], "<a><b><c d>"),
+        ("$x", &[("x", &["a", "b"])], "<a><b>"),
+        ("$x", &[], ""),
+        ("''", &[], "<>"),
+        ("$#x $#y $#z", &[("x", &["a", "b"]), ("z", &[""])], "<2><0><1>"),
+        ("$\"x $\"y", &[("x", &["a", "b c"])], "<a b c><>"),
+        ("$1 $2 $3 $0", &[("*", &["a", "b"])], "<a><b>"),
+        ("$10", &[("*", &["1", "2", "3", "4", "5", "6", "7", "8", "9", "ten"])], "<ten>"),
+        ("$#* $\"* $*", &[("*", &["a", "b"])], "<2><a b><a><b>"),
+        ("$#1 $#5", &[("*", &["a", "b"])], "<1><0>"),
+        ("$$x", &[("x", &["y"]), ("y", &["1", "2"])], "<1><2>"),
+        ("$$x", &[("x", &["y", "z"])], "variable name not singleton"),
+        ("$$x", &[], "variable name not singleton"),
+        ("$(x)", &[("x", &["v"])], "<v>"),
+        ("$'x y'", &[("x y", &["v"])], "<v>"),
+        ("$x(2 3-4 5-)", &[("x", &["a", "b", "c", "d", "e", "f"])], "<b><c><d><e><f>"),
+        ("$x(3 1 1)", &[("x", &["a", "b", "c"])], "<c><a><a>"),
+        ("$x(0) $x(9) $x(2-1) $x(q) $x(-2)", &[("x", &["a", "b", "c"])], ""),
+        ("$x(2-9)", &[("x", &["a", "b", "c"])], "<b><c>"),
+        ("$x($y)", &[("x", &["a", "b", "c"]), ("y", &["3", "1"])], "<c><a>"),
+        ("$x($#x)", &[("x", &["a", "b", "c"])], "<c>"),
+        ("$*(2-)", &[("*", &["a", "b", "c"])], "<b><c>"),
+        ("$x()", &[("x", &["a"])], ""),
+        ("$x(99999999999999999999999)", &[("x", &["a"])], ""),
+        ("$$x(2)", &[("x", &["p", "q"]), ("q", &["v"])], "<v>"),
+        ("(a b)^(c d)", &[], "<ac><bd>"),
+        ("a^(b c)", &[], "<ab><ac>"),
+        ("(a b)^c", &[], "<ac><bc>"),
+        ("(a b)^(c d e)", &[], "mismatched list lengths in concatenation"),
+        ("a^()", &[], "mismatched list lengths in concatenation"),
+        ("()^(a b)", &[], "mismatched list lengths in concatenation"),
+        ("()^()", &[], ""),
+        ("$x.c", &[("x", &["p", "q"])], "<p.c><q.c>"),
+        ("-$x", &[("x", &["p", "q"])], "<-p><-q>"),
+        ("$x.c", &[], "mismatched list lengths in concatenation"),
+        ("$x''", &[("x", &[""])], "<>"),
+        ("(a b)^(1 2)^.c", &[], "<a1.c><b2.c>"),
+        ("(a (b c) ())", &[], "<a><b><c>"),
+        ("$x$y", &[("x", &["1", "2"]), ("y", &["a", "b"])], "<1a><2b>"),
+        ("`{print ' a  b\n\tc\n'}", &[], "<a><b><c>"),
+        ("`{print 'a:b::c'}", &[("ifs", &[":"])], "<a><b><c>"),
+        ("`{print 'a:b c'}", &[("ifs", &[":", " "])], "<a><b><c>"),
+        ("`{print 'a b\n'}", &[("ifs", &[])], "<a b\n>"),
+        ("`{print 'a b\n'}", &[("ifs", &[""])], "<a b\n>"),
+        ("`{print ''}", &[], ""),
+        ("`{print 'xéy'}", &[("ifs", &["é"])], "<x><y>"),
+        ("a`{print 'b c'}", &[], "<ab><ac>"),
+        ("`{print '*.c'}", &[], "<*.c>"),
+        ("*", &[], "<.hid><a.c><b.c><c.h><lib><src><x*y><é>"),
+        ("*.c", &[], "<a.c><b.c>"),
+        ("'*'.c", &[], "<*.c>"),
+        ("'*.c'", &[], "<*.c>"),
+        ("?.c", &[], "<a.c><b.c>"),
+        ("?", &[], "<é>"),
+        ("[ab].c", &[], "<a.c><b.c>"),
+        ("[~a].*", &[], "<b.c><c.h>"),
+        ("[a-b].?", &[], "<a.c><b.c>"),
+        ("[b-a].c", &[], "<[b-a].c>"),
+        ("['a-b'].c", &[], "<a.c><b.c>"),
+        ("[a.c", &[], "<[a.c>"),
+        ("*.zz", &[], "<*.zz>"),
+        ("$x", &[("x", &["*.c"])], "<*.c>"),
+        ("$x^/*.c", &[("x", &["/tmp"])], "</tmp/1.c></tmp/2.c>"),
+        ("$x/*.c", &[("x", &["/tmp", "src"])], "</tmp/1.c></tmp/2.c><src/m.c><src/n.c>"),
+        ("$x^.c", &[("x", &["*"])], "<*.c>"),
+        ("$x*", &[("x", &["*"]), ("x*", &["v"])], "<v>"),
+        ("$x^*", &[("x", &["*"])], "<**>"),
+        ("*'*'*", &[], "<x*y>"),
+        ("*/*.c", &[], "<lib/m.c><src/m.c><src/n.c>"),
+        ("*/m.c", &[], "<lib/m.c><src/m.c>"),
+        ("*/deep/*", &[], "<src/deep/z.c>"),
+        ("src/*", &[], "<src/deep><src/m.c><src/n.c>"),
+        ("src*.c", &[], "<src*.c>"),
+        ("*/", &[], "<lib/><src/>"),
+        (".*", &[], "<.><..><.hid>"),
+        ("..*", &[], "<..>"),
+        (".?", &[], "<..>"),
+        ("[.]*", &[], "<.hid>"),
+        ("?hid", &[], "<.hid>"),
+        ("../*", &[], "<../up>"),
+        ("./*.c", &[], "<./a.c><./b.c>"),
+        ("/*", &[], "</bin></tmp>"),
+        ("//*", &[], "<//bin><//tmp>"),
+        ("/*/rc", &[], "</bin/rc>"),
+        ("/error/*", &[], "interrupted"),
+        ("(*.c c.h *.c)", &[], "<a.c><b.c><c.h><a.c><b.c>"),
+        ("(a b)*", &[], "<a.c><b.c>"),
+        ("zz^(*.c)", &[], "<zz*.c>"),
+    ];
+    let files = [
+        "/",
+        "/tmp/",
+        "/tmp/1.c",
+        "/tmp/2.c",
+        "/tmp/3.h",
+        "/bin/",
+        "/bin/rc",
+        "/bin/ls",
+        "./",
+        "../",
+        "../up",
+        ".hid",
+        "a.c",
+        "b.c",
+        "c.h",
+        "x*y",
+        "\u{e9}",
+        "src/",
+        "src/m.c",
+        "src/n.c",
+        "src/deep/",
+        "src/deep/z.c",
+        "lib/",
+        "lib/m.c",
+        "lib/q.a",
+    ];
+    check_rows(rows, |(text, variables, expected)| {
+        let mut fake = Fake { variables: BTreeMap::new(), files: files.to_vec() };
+        fake.variables.insert(b"ifs".to_vec(), bytes(&[" \t\n"]));
+        for (name, value) in *variables {
+            fake.variables.insert(name.as_bytes().to_owned(), bytes(value));
+        }
+        let found = fake.eval(text);
+        (found != *expected).then(|| format!("{text}: {found}, not {expected}"))
+    });
+}
+
 #[test]
 fn backquotes_split_by_ifs() {
     let mut fake = Fake::new();
@@ -819,6 +1192,10 @@ fn patterns_match_strings() {
         ("[/]", b"/", true, false),
         ("a[b", b"a[b", true, true),
         ("a*[b", b"a*[b", true, true),
+        ("[~~]", b"a", true, true),
+        ("[~~]", b"~", false, false),
+        ("a[~x]c", b"abc", true, true),
+        ("a*X?", b"aXbXc", true, true),
         ("a*[b", b"ac[b", false, false),
         ("'*'", b"a", false, false),
         ("a'*'b*", b"a*bc", true, true),
@@ -1124,6 +1501,11 @@ impl Random {
                     words.insert(0, Word::Literal(Literal::quoted(self.pick(BYTES))));
                 }
                 let redirections = self.some(3, |random| random.redirection(less));
+                if redirections.is_empty()
+                    && matches!(&words[..], [Word::Literal(word), ..] if word.bytes() == b"case")
+                {
+                    words[0] = Word::Literal(Literal::quoted("case"));
+                }
                 Command::Simple(Simple { assignments, words, redirections })
             }
         }
@@ -1261,7 +1643,7 @@ impl Random {
 
 /// Whether an unquoted word means something of its own at the start of a command.
 fn is_special(word: &Literal) -> bool {
-    !word.is_quoted() && (scan::is_keyword(word.bytes()) || word.bytes() == b"case")
+    !word.is_quoted() && scan::is_keyword(word.bytes())
 }
 
 const BYTES: &[&[u8]] = &[
@@ -1333,6 +1715,35 @@ fn a_part_of_a_line_is_no_error() {
     }
 }
 
+/// Lines of commands come to the same however the input is cut up.
+#[test]
+fn input_may_come_in_pieces() {
+    let mut random = Random::new(false);
+    for round in 0..if cfg!(miri) { 5 } else { 2_000 } {
+        let lists: Vec<List> = (0..3).map(|_| random.list(1 + round % 4)).collect();
+        let text: Vec<u8> = lists.iter().flat_map(print).collect();
+        for size in [1, 7, text.len()] {
+            let mut input = Vec::new();
+            let mut seen = Vec::new();
+            for piece in text.chunks(size) {
+                input.extend_from_slice(piece);
+                loop {
+                    match parse(&input, false) {
+                        Parsed::Complete(list, len) => {
+                            input.drain(..len);
+                            seen.push(list);
+                        }
+                        Parsed::NeedMore => break,
+                        Parsed::Error(error) => panic!("{}: {error}", text.escape_ascii()),
+                    }
+                }
+            }
+            assert!(input.is_empty(), "{}", text.escape_ascii());
+            assert_eq!(seen, lists, "{}", text.escape_ascii());
+        }
+    }
+}
+
 #[test]
 fn any_bytes_are_safe() {
     const LIKELY: &[&[u8]] = &[
@@ -1357,6 +1768,10 @@ fn any_bytes_are_safe() {
         assert_ne!(whole, Parsed::NeedMore, "{}", shown());
         if part != Parsed::NeedMore {
             assert_eq!(part, whole, "{}", shown());
+        }
+        if let Parsed::Error(error) = &whole {
+            let lines = text.split(|&byte| byte == b'\n').count();
+            assert!(error.line().is_some_and(|line| line <= lines), "{}: {error}", shown());
         }
         if let Parsed::Complete(list, len) = whole {
             assert!(len <= text.len(), "{}", shown());

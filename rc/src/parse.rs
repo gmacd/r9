@@ -24,8 +24,9 @@ pub enum Parsed {
 /// than this: its last line may lack a newline, and the answer is never
 /// [`Parsed::NeedMore`].
 ///
-/// Each call starts from the start of `input`, so a caller that has much input at hand
-/// gives all of it and not a line at a time.
+/// Each call starts from the start of `input`, so asking again for each line of a long
+/// function or here document takes time by the square of its length.  A caller reads all
+/// the input there is before it asks, and only a terminal's comes a line at a time.
 pub fn parse(input: &[u8], is_last: bool) -> Parsed {
     let mut parser = Parser::new(input, is_last, Vec::new());
     let mut result = parser.list(Close::Line);

@@ -1,7 +1,8 @@
 //! Writing a tree as text that is read back as an equal one.
 //!
 //! A tree that the parser never makes, such as a pipeline in a pipeline, is written
-//! with braces or parentheses that keep its meaning.
+//! with braces or parentheses that keep its meaning.  A command called by an unquoted
+//! `case` has its redirections first, as in a `switch` nothing else lets it be one.
 
 use alloc::vec::Vec;
 
@@ -122,11 +123,23 @@ impl<'a> Printer<'a> {
         match command {
             Command::Simple(simple) => {
                 let mut separator: &[u8] = b"";
+                let is_case = matches!(simple.words.first(), Some(Word::Literal(word))
+                    if !word.is_quoted() && word.bytes() == b"case");
+                let (before, after) = simple.redirections.split_at(if is_case {
+                    simple.redirections.len()
+                } else {
+                    0
+                });
                 for assignment in &simple.assignments {
                     self.put(separator);
                     self.name(&assignment.name);
                     self.put(b"=");
                     self.word(&assignment.value);
+                    separator = b" ";
+                }
+                for redirection in before {
+                    self.put(separator);
+                    self.redirection(redirection);
                     separator = b" ";
                 }
                 if let Some((first, rest)) = simple.words.split_first() {
@@ -140,7 +153,7 @@ impl<'a> Printer<'a> {
                     self.arguments(rest);
                     separator = b" ";
                 }
-                for redirection in &simple.redirections {
+                for redirection in after {
                     self.put(separator);
                     self.redirection(redirection);
                     separator = b" ";

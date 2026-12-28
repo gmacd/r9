@@ -96,8 +96,14 @@ impl<'a> Scanner<'a> {
             Some(&byte) => Ok(byte),
             None if !self.is_last => Err(Stop::NeedMore),
             None if at == self.input.len() => Ok(b'\n'),
-            None => Err(self.error("unexpected end of input")),
+            None => Err(self.end()),
         }
+    }
+
+    /// The error of the input ending too soon, which is of its last line.
+    fn end(&self) -> Stop {
+        let lines = self.input.split_inclusive(|&byte| byte == b'\n').count();
+        Stop::Error(Error::on_line(lines.max(1), "unexpected end of input"))
     }
 
     pub fn skip(&mut self, byte: u8) -> Result<bool> {
@@ -106,14 +112,16 @@ impl<'a> Scanner<'a> {
         Ok(is_next)
     }
 
-    /// Skip blanks, newlines after a backslash, and a comment.
+    /// Skip blanks, newlines after a backslash, and a comment.  A backslash that ends
+    /// all input is as one before a newline.
     pub fn skip_blanks(&mut self) -> Result<()> {
         loop {
             match self.peek()? {
                 b' ' | b'\t' => self.at += 1,
                 b'\\' if self.peek_at(1)? == b'\n' => {
-                    self.at += 2;
-                    self.line += 1;
+                    let is_end = self.at + 1 == self.input.len();
+                    self.at += if is_end { 1 } else { 2 };
+                    self.line += usize::from(!is_end);
                 }
                 b'#' => {
                     while self.peek()? != b'\n' {

@@ -44,7 +44,8 @@ pub enum Command {
         condition: List,
         body: Box<Command>,
     },
-    /// `if not body`.  Whoever runs it pairs it with the `if` that ran before it.
+    /// `if not body`.  Whoever runs it pairs it with the `if` that ran before it, which
+    /// may have been on another line of commands; that there was one isn't checked.
     IfNot(Box<Command>),
     /// `for(name in words) body`, or `for(name) body` over `$*` when there are no words.
     For {
@@ -57,7 +58,8 @@ pub enum Command {
         condition: List,
         body: Box<Command>,
     },
-    /// `switch(subject){...}`
+    /// `switch(subject){...}`: the first case that matches runs.  Its subject and patterns
+    /// are evaluated and matched as those of [`Command::Match`].
     Switch {
         subject: Word,
         cases: Vec<Case>,
@@ -73,8 +75,9 @@ pub enum Command {
     },
 }
 
-/// A command with its arguments.  The assignments are made in order, and then the
-/// redirections.  With no words they stay after the command.
+/// A command with its arguments.  The assignments are made in order, then the
+/// redirections, and then the words are evaluated, so `x=1 echo $x` writes 1.  With no
+/// words the first two stay after the command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Simple {
     pub assignments: Vec<Assignment>,
@@ -89,7 +92,8 @@ pub struct Scoped {
     pub command: Box<Command>,
 }
 
-/// `name=value`
+/// `name=value`.  The value is for [`arguments`](crate::arguments), so its patterns are
+/// replaced by names when it is assigned and not when it is used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assignment {
     pub name: Vec<u8>,
