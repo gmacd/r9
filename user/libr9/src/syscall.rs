@@ -465,6 +465,72 @@ pub fn fstat(fd: u64, buf: &mut [u8]) -> Option<usize> {
     if result == u64::MAX { None } else { Some(result as usize) }
 }
 
+/// Change the stat of the file the path names to `stat`, returning whether the
+/// kernel and the file's server accepted: the string [`errstr`] carries says why
+/// they did not.  Only the fields that differ from [`ninep::Stat::unchanged`] are
+/// changed, so a rename is
+///
+/// ```ignore
+/// let change = Stat { name: "new", ..Stat::unchanged() };
+/// wstat("/tmp/old", &change);
+/// ```
+///
+/// A record longer than [`WSTAT_MAX`] or with a NUL in it is refused with
+/// `bad length`.
+pub fn wstat(path: &str, stat: &ninep::Stat) -> bool {
+    let mut buf = [0u8; WSTAT_MAX];
+    let len = encode_change(stat, &mut buf);
+    // SAFETY: the call is the kernel's convention: the `wstat` number in x8,
+    // the path's address in x0 and its length in x1, the record's address in
+    // x2 and its length in x3, and an `svc #0`; the result comes back in x0,
+    // the same register the path's address went in, so it is read as the
+    // call's output.  The kernel reads no record longer than the buffer.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") WSTAT => _,
+            inlateout("x0") path.as_ptr() as u64 => result,
+            in("x1") path.len(),
+            in("x2") buf.as_ptr(),
+            in("x3") len,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
+/// Change the stat of the file the descriptor `fd` names to `stat`, as [`wstat`]
+/// does, returning whether the kernel and the file's server accepted.  The
+/// descriptor may be open in any mode.
+pub fn fwstat(fd: u64, stat: &ninep::Stat) -> bool {
+    let mut buf = [0u8; WSTAT_MAX];
+    let len = encode_change(stat, &mut buf);
+    // SAFETY: the call is the kernel's convention: the `fwstat` number in x8,
+    // the descriptor in x0, the record's address in x1 and its length in x2,
+    // and an `svc #0`; the result comes back in x0, the same register the
+    // descriptor went in, so it is read as the call's output.  The kernel
+    // reads no record longer than the buffer.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") FWSTAT => _,
+            inlateout("x0") fd => result,
+            in("x1") buf.as_ptr(),
+            in("x2") len,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
+/// Encode `stat` into `buf` and give its length, or, when it does not encode, a
+/// length the kernel refuses, so that the error string is the kernel's.
+fn encode_change(stat: &ninep::Stat, buf: &mut [u8; WSTAT_MAX]) -> usize {
+    stat.encode(buf).unwrap_or(WSTAT_MAX + 1)
+}
+
 /// Make the directory the path names the process's current directory,
 /// returning whether the kernel accepted: a path that names no
 /// directory is refused, and the string [`errstr`] carries says why.

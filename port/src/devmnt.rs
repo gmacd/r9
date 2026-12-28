@@ -748,8 +748,7 @@ fn open_mode(mode: u64, is_dir: bool) -> crate::Result<u8> {
 
 /// Whether a path can reach a file called `name`.
 fn is_name(name: &str) -> bool {
-    let is_bad = |b: u8| b == b'/' || b.is_ascii_control();
-    !matches!(name, "" | "." | "..") && !name.bytes().any(is_bad)
+    crate::path::check_elem(name.as_bytes()).is_ok()
 }
 
 /// Whether `bytes` are whole records the kernel takes, as the module says.

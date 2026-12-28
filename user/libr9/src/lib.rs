@@ -26,8 +26,8 @@ pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC,
     SEEK_CUR, SEEK_END, SEEK_SET, await_child, bind, brk, chdir, close, create, dup, errstr, exec,
-    exits, fd2path, fstat, mount, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork,
-    sbrk, seek, sleep, stat, unmount, write, write_all,
+    exits, fd2path, fstat, fwstat, mount, nsec, open, pipe, pread, pwrite, read, read_dir, remove,
+    rfork, sbrk, seek, sleep, stat, unmount, write, write_all, wstat,
 };
 
 unsafe extern "C" {

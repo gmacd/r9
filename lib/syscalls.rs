@@ -188,6 +188,28 @@ pub const REMOVE: u64 = 22;
 /// and it can be mounted from again unless the server broke the protocol.
 pub const MOUNT: u64 = 23;
 
+/// The number of the `wstat` call: it changes what the stat of the file the path
+/// at its first argument, a pointer, and its second its byte length names says,
+/// to the 9P2000 stat record at its third argument, a pointer, and its fourth its
+/// byte length, and returns 0 or -1.  The path is resolved as [`STATH`] resolves
+/// it, so a mount point is the first of what is mounted there.  The length must
+/// be that of the one record, and at most [`WSTAT_MAX`].  An empty string or a
+/// number of all ones leaves its field alone.  The kernel refuses a record that is
+/// not well formed, and a new name that is `.` or `..` or has a `/` or a control
+/// character in it, before it looks for the file.  The rest is for the server of
+/// the file to say: who may change what, whether the name is taken, and what the
+/// owner, the group and the numbers may be.
+pub const WSTAT: u64 = 24;
+
+/// The number of the `fwstat` call: [`WSTAT`] for the file the descriptor in its
+/// first argument names, however that was opened, with the record's address in the
+/// second and its byte length in the third.
+pub const FWSTAT: u64 = 25;
+
+/// The most bytes of the record [`WSTAT`] and [`FWSTAT`] take, which is the most
+/// that [`STATH`] and [`FSTAT`] give.
+pub const WSTAT_MAX: usize = 1073;
+
 /// The most bytes the value of an environment variable holds.
 pub const ENV_VALUE_MAX: usize = 8 * 1024;
 

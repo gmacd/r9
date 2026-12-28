@@ -85,6 +85,8 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         CREATE => create(args[0], args[1], args[2], args[3]),
         REMOVE => remove(args[0], args[1]),
         MOUNT => mount(args),
+        WSTAT => wstat(args[0], args[1], args[2], args[3]),
+        FWSTAT => fwstat(args[0], args[1], args[2]),
         _ => unknown(),
     }
 }

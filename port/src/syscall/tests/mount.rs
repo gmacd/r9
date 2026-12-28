@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::chan::{Chan, ERR_CLAIMED, ERR_INUSE};
-use crate::dev::{ERR_BADARG, ERR_BADFD, ERR_LONGNAME, ERR_NOENT, ERR_NOMEM};
+use crate::dev::{
+    ERR_BADARG, ERR_BADCHAR, ERR_BADFD, ERR_BADPATH, ERR_LONGNAME, ERR_NOENT, ERR_NOMEM,
+};
 use crate::devmnt::ERR_HUNGUP;
 use crate::devmnt::tests::{REFUSED, assert_over, connection, listed, server, sessions};
 use crate::namespace::{create, lookup};
@@ -352,5 +354,266 @@ fn a_union_read_without_memory_loses_nothing() {
         }
         assert_eq!(names, [listed(1), listed(2)].concat());
         assert!(failures > 2);
+    });
+}
+
+/// Where in the page a stat record to send is.
+const RECORD: usize = 512;
+
+/// Call `wstat` on `path` with `record`, giving `len` as its length.
+fn wstat_call(page: &mut [u8], path: &[u8], record: &[u8], len: usize) -> u64 {
+    page[RECORD..RECORD + record.len()].copy_from_slice(record);
+    let at = page.as_ptr() as u64 + RECORD as u64;
+    path_call(page, WSTAT, path, [at, len as u64])
+}
+
+/// Call `fwstat` on `fd` with `record`, giving `len` as its length.
+fn fwstat_call(page: &mut [u8], fd: u64, record: &[u8], len: usize) -> u64 {
+    page[RECORD..RECORD + record.len()].copy_from_slice(record);
+    let at = page.as_ptr() as u64 + RECORD as u64;
+    dispatch(FWSTAT, [fd, at, len as u64, 0, 0, 0], 0)
+}
+
+/// The record that renames a file to `new` and leaves all else alone, byte by byte
+/// as the protocol has it.
+fn rename_record() -> [u8; 52] {
+    let mut record = [0xff; 52];
+    record[..2].copy_from_slice(&[50, 0]);
+    record[41..].copy_from_slice(&[3, 0, b'n', b'e', b'w', 0, 0, 0, 0, 0, 0]);
+    record
+}
+
+/// The record that names a file `name`, and changes nothing else.
+fn named_record(name: &str) -> alloc::vec::Vec<u8> {
+    record_of(ninep::Stat { name, ..ninep::Stat::unchanged() })
+}
+
+/// The bytes of the record `stat`.
+fn record_of(stat: ninep::Stat) -> alloc::vec::Vec<u8> {
+    let mut record = std::vec![0; 2048];
+    let n = stat.encode(&mut record).expect("a record");
+    record.truncate(n);
+    record
+}
+
+/// The requests the server at the other end of `conn` got after the first `from`,
+/// without their tags.
+fn sent_after(conn: &Chan, from: usize) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    let untagged = |sent: &alloc::vec::Vec<u8>| [&sent[..5], &sent[7..]].concat();
+    server(conn, |server| server.sent[from..].iter().map(untagged).collect())
+}
+
+/// The number of requests the server at the other end of `conn` got.
+fn count_sent(conn: &Chan) -> usize {
+    server(conn, |server| server.sent.len())
+}
+
+/// The bytes of the Twstat of `record` on `fid`, without the tag.
+fn twstat(fid: u8, record: &[u8]) -> alloc::vec::Vec<u8> {
+    let count = (record.len() as u16).to_le_bytes();
+    let size = (13 + record.len() as u32).to_le_bytes();
+    [&size[..], &[126, fid, 0, 0, 0], &count, record].concat()
+}
+
+/// Both calls send the record as it is with a fid of the file: a new one for a
+/// path, which is given back, and the open one of a descriptor, though that only
+/// reads.  A path that is a mount point, here of `d2` before `d1`, is the first of
+/// what is mounted there.
+#[test]
+fn a_wstat_is_the_bytes_of_the_protocol() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b"d1"), 0);
+        assert_eq!(mount_call(page, 0, b"/bin", MBEFORE, b"d2"), 0);
+        let record = rename_record();
+        let walk = |fid: u8, newfid: u8| [17, 0, 0, 0, 110, fid, 0, 0, 0, newfid, 0, 0, 0, 0, 0];
+        let clunk = |fid: u8| [11, 0, 0, 0, 120, fid, 0, 0, 0];
+
+        let from = count_sent(conn);
+        assert_eq!(wstat_call(page, b"/bin", &record, 52), 0);
+        let want = [walk(1, 2).to_vec(), twstat(2, &record), clunk(2).to_vec()];
+        assert_eq!(sent_after(conn, from), want);
+
+        assert_eq!(wstat_call(page, b"/bin/f3", &record, 52), 0);
+        assert_eq!(sent_after(conn, from)[4..], [twstat(3, &record), clunk(3).to_vec()]);
+        assert_eq!(live(conn), 2);
+
+        let fd = path_call(page, OPEN, b"/bin/f4", [OREAD, 0]);
+        let from = count_sent(conn);
+        assert_eq!(fwstat_call(page, fd, &record, 52), 0);
+        assert_eq!(sent_after(conn, from), [twstat(4, &record)]);
+        assert_eq!(live(conn), 3);
+    });
+}
+
+/// What the server says against a wstat is the process's error string, and the
+/// descriptor is as good as before.
+#[test]
+fn a_refused_wstat_gives_the_servers_error() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let fd = path_call(page, OPEN, b"/bin/f9", [OREAD, 0]);
+        let script = |tag, request: &T| {
+            let T::Wstat { .. } = request else { return None };
+            Some(crate::devmnt::tests::encoded(tag, &R::Error { name: "wstat prohibited" }))
+        };
+        server(conn, |server| server.script = Some(std::boxed::Box::new(script)));
+        let record = rename_record();
+        failed_with(wstat_call(page, b"/bin/f3", &record, 52), "wstat prohibited");
+        failed_with(fwstat_call(page, fd, &record, 52), "wstat prohibited");
+        assert_eq!(live(conn), 2);
+        let at = page.as_mut_ptr() as u64;
+        assert_eq!(dispatch(PREAD, [fd, at, 100, 0, 0, 0], 0), 9);
+    });
+}
+
+/// A record whose size word is not its length, one cut short, one with a NUL in a
+/// string, one that is too long, and one that is not the caller's memory are
+/// refused with nothing sent, not even a walk, and so are a name no path can hold
+/// and a descriptor that is not open.  An empty name and an owner of any text are
+/// the server's to judge.
+#[test]
+fn a_bad_record_is_not_sent() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let fd = path_call(page, OPEN, b"/bin/f9", [ORDWR, 0]);
+        let from = count_sent(conn);
+        let good = rename_record();
+        let sized = |size: u8| {
+            let mut record = good;
+            record[0] = size;
+            record
+        };
+        let mut nul = good;
+        nul[44] = 0;
+        let mut long_name = good;
+        long_name[41] = 200;
+        let mut padded = good.to_vec();
+        padded.push(0);
+        let too_long = named_record(&"n".repeat(1025));
+        assert_eq!(too_long.len(), WSTAT_MAX + 1);
+        let cases: [(&[u8], usize, &str); 10] = [
+            (&sized(49), 52, ninep::ERR_BADLEN),
+            (&sized(51), 52, ninep::ERR_BADLEN),
+            (&sized(0), 52, ninep::ERR_BADLEN),
+            (&padded, 53, ninep::ERR_BADLEN),
+            (&good, 51, ninep::ERR_BADLEN),
+            (&good, 1, ninep::ERR_TRUNCATED),
+            (&good, 0, ninep::ERR_TRUNCATED),
+            (&nul, 52, ninep::ERR_BADSTR),
+            (&long_name, 52, ninep::ERR_BADLEN),
+            (&too_long, too_long.len(), ninep::ERR_BADLEN),
+        ];
+        for (record, len, err) in cases {
+            failed_with(wstat_call(page, b"/bin/f3", record, len), err);
+            failed_with(fwstat_call(page, fd, record, len), err);
+        }
+        failed_with(fwstat_call(page, fd, &good, usize::MAX), ninep::ERR_BADLEN);
+
+        for (name, err) in [
+            (".", ERR_BADPATH),
+            ("..", ERR_BADPATH),
+            ("/", ERR_BADPATH),
+            ("/a", ERR_BADPATH),
+            ("a/", ERR_BADPATH),
+            ("a/b", ERR_BADPATH),
+            ("a\nb", ERR_BADCHAR),
+            ("a\x7f", ERR_BADCHAR),
+            ("\x1b[2J", ERR_BADCHAR),
+        ] {
+            let record = named_record(name);
+            failed_with(wstat_call(page, b"/bin/f3", &record, record.len()), err);
+            failed_with(fwstat_call(page, fd, &record, record.len()), err);
+        }
+
+        let end = page.as_ptr() as u64 + page.len() as u64;
+        for at in [0, end - 51, end, u64::MAX - 10] {
+            let result = path_call(page, WSTAT, b"/bin/f3", [at, 52]);
+            failed_with(result, crate::dev::ERR_BADADDR);
+            failed_with(dispatch(FWSTAT, [fd, at, 52, 0, 0, 0], 0), crate::dev::ERR_BADADDR);
+        }
+        failed_with(fwstat_call(page, 9, &good, 52), ERR_BADFD);
+        assert_eq!((count_sent(conn), live(conn)), (from, 2));
+
+        let odd = ninep::Stat { uid: "a/b", gid: "..", muid: "\n", ..ninep::Stat::unchanged() };
+        for record in [record_of(odd), named_record("..."), named_record("a b")] {
+            let from = count_sent(conn);
+            assert_eq!(fwstat_call(page, fd, &record, record.len()), 0);
+            assert_eq!(sent_after(conn, from), [twstat(1, &record)]);
+        }
+    });
+}
+
+/// The longest record the calls take gets to the server whole, unless the server
+/// takes only shorter messages, and then nothing but the walk is sent.
+#[test]
+fn a_wstat_is_as_long_as_the_server_takes() {
+    let longest = named_record(&"n".repeat(1024));
+    assert_eq!(longest.len(), WSTAT_MAX);
+    for msize in [crate::devmnt::MSIZE, crate::devmnt::MSIZE_MIN] {
+        in_a_process(|page, conn| {
+            server(conn, |server| server.msize = msize);
+            assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+            let fd = path_call(page, OPEN, b"/bin/f9", [OREAD, 0]);
+            let from = count_sent(conn);
+            let results = [
+                fwstat_call(page, fd, &longest, WSTAT_MAX),
+                wstat_call(page, b"/bin/f3", &longest, WSTAT_MAX),
+            ];
+            let sent = sent_after(conn, from);
+            let wstats = sent.iter().filter(|sent| sent[4] == 126).count();
+            if msize == crate::devmnt::MSIZE {
+                assert_eq!((results, wstats), ([0, 0], 2));
+                assert_eq!(sent[0], twstat(1, &longest));
+            } else {
+                assert_eq!((results, wstats), ([ERR, ERR], 0));
+                assert_eq!(last_error(), crate::devmnt::ERR_TOOLONG.as_bytes());
+            }
+            assert_eq!(live(conn), 2);
+        });
+    }
+}
+
+/// Whichever allocation of either call fails, it fails for want of memory and
+/// leaves no fid behind, and the next one works.
+#[test]
+fn a_wstat_without_memory_leaves_nothing() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let fd = path_call(page, OPEN, b"/bin/f9", [OREAD, 0]);
+        let record = rename_record();
+        type Call<'a> = &'a dyn Fn(&mut [u8]) -> u64;
+        let calls: [(Call, usize); 2] = [
+            (&|page| wstat_call(page, b"/bin/f3", &record, 52), 5),
+            (&|page| fwstat_call(page, fd, &record, 52), 3),
+        ];
+        for (call, least) in calls {
+            for failing in 0.. {
+                let result = without_allocation(failing, || call(page));
+                assert_eq!(live(conn), 2);
+                if result == 0 {
+                    assert!(failing >= least, "only {failing} allocations");
+                    break;
+                }
+                failed_with(result, ERR_NOMEM);
+            }
+        }
+    });
+}
+
+/// A device that has no wstat refuses both calls, and a path that names nothing
+/// fails as it does for a stat.
+#[test]
+fn a_device_without_wstat_refuses() {
+    in_a_process(|page, _| {
+        let record = rename_record();
+        for path in [&b"/dev/null"[..], b"/", b"/env", b"#c"] {
+            let result = wstat_call(page, path, &record, 52);
+            failed_with(result, crate::dev::ERR_UNSUPPORTED);
+            let fd = path_call(page, OPEN, path, [OREAD, 0]);
+            assert_ne!(fd, ERR);
+            failed_with(fwstat_call(page, fd, &record, 52), crate::dev::ERR_UNSUPPORTED);
+        }
+        failed_with(wstat_call(page, b"/none", &record, 52), ERR_NOENT);
+        failed_with(wstat_call(page, b"", &record, 52), ERR_BADPATH);
     });
 }

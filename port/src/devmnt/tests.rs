@@ -218,7 +218,10 @@ impl Server {
             qid = known.qid;
             let moves = matches!(request, T::Read { .. } | T::Write { .. });
             let ready = known.open == moves
-                || matches!(request, T::Clunk { .. } | T::Remove { .. } | T::Stat { .. });
+                || matches!(
+                    request,
+                    T::Clunk { .. } | T::Remove { .. } | T::Stat { .. } | T::Wstat { .. }
+                );
             self.check(ready, "fid open or not", request);
         }
         let reply = match *request {

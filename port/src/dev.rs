@@ -297,8 +297,12 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// Set the stat of `chan` from the 9P2000 record in `buf`: not
-    /// served yet.
+    /// Change the stat of the file `chan` names, which may be open in any mode or
+    /// not, to the 9P2000 record that is the whole of `buf`.  The fields that are
+    /// as in [`Stat::unchanged`](ninep::Stat::unchanged) stay as they are.  The
+    /// device decides what may change, and changes all of it or nothing.  The
+    /// `wstat` calls have checked that the record is well formed and that a name in
+    /// it passes [`check_elem`](crate::path::check_elem), and nothing else.
     fn wstat(&self, _chan: &Chan, _buf: &[u8]) -> crate::Result<()> {
         Err(ERR_UNSUPPORTED)
     }
@@ -448,6 +452,12 @@ pub fn stat_as(chan: &Chan, name: &[u8], buf: &mut [u8]) -> crate::Result<usize>
     let mut record = [0u8; RECORD_MAX];
     let n = stat(chan, &mut record)?;
     ninep::Stat { name, ..ninep::Stat::decode(&record[..n])? }.encode(buf)
+}
+
+/// Change the stat of the file `chan` names to the record that is the whole of
+/// `buf`, asking its device, as [`Dev::wstat`] says.
+pub fn wstat(chan: &Chan, buf: &[u8]) -> crate::Result<()> {
+    DEVICES[chan.dev()].dev.wstat(chan, buf)
 }
 
 /// Open the file `chan` names with `mode`, asking its device, and return the

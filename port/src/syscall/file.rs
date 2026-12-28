@@ -147,6 +147,52 @@ fn stat_into(buf: u64, buflen: u64, stat: impl FnOnce(&mut [u8]) -> crate::Resul
     }
 }
 
+const _: () = assert!(WSTAT_MAX == crate::dev::RECORD_MAX);
+
+/// Change the stat of the file the path at `path`, a pointer, and `len` its byte
+/// length names, resolved as [`stath`] does, to the record of `buflen` bytes at
+/// `buf`, and return 0 or [`ERR`].
+pub(super) fn wstat(path: u64, len: u64, buf: u64, buflen: u64) -> u64 {
+    change_stat(buf, buflen, || walk_path(path, len))
+}
+
+/// Change the stat of the file the descriptor `fd` names to the record of
+/// `buflen` bytes at `buf`, and return 0 or [`ERR`].  The mode the descriptor was
+/// opened with does not matter: whether the caller may is the server's to say.
+pub(super) fn fwstat(fd: u64, buf: u64, buflen: u64) -> u64 {
+    change_stat(buf, buflen, || crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd))
+}
+
+/// Change the stat of the file `find` gives to the record of `len` bytes at `buf`,
+/// and return 0 or [`ERR`].  The file is looked for once the record is known to be
+/// good, so a bad one asks nothing of any device.
+fn change_stat(buf: u64, len: u64, find: impl FnOnce() -> crate::Result<Arc<Chan>>) -> u64 {
+    let changed = copy_record(buf, len).and_then(|record| crate::dev::wstat(&*find()?, &record));
+    match changed {
+        Ok(()) => 0,
+        Err(err) => failed(err),
+    }
+}
+
+/// Copy in the stat record of `len` bytes at `buf`, at most [`WSTAT_MAX`], and
+/// check that it is one whole record and nothing more, whose name is empty, to
+/// leave the file's alone, or one a path can hold.  It is kept in the heap, since the device is asked with it still held.
+fn copy_record(buf: u64, len: u64) -> crate::Result<Vec<u8>> {
+    if len > WSTAT_MAX as u64 {
+        return Err(ninep::ERR_BADLEN);
+    }
+    let mut record = bounce_buffer(len as usize)?;
+    crate::umem::copy_in(buf as usize, &mut record).map_err(|_| crate::dev::ERR_BADADDR)?;
+    if ninep::record_len(&record)? != record.len() {
+        return Err(ninep::ERR_BADLEN);
+    }
+    let name = ninep::Stat::decode(&record)?.name;
+    if !name.is_empty() {
+        crate::path::check_elem(name.as_bytes())?;
+    }
+    Ok(record)
+}
+
 /// Make the directory the path at `path`, a pointer, and `len` its byte
 /// length names — cleaned against the caller's current directory and
 /// walked from the root — the caller's current directory, and return 0

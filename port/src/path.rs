@@ -34,9 +34,7 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
     if out.is_empty() {
         return Err(ERR_BADPATH);
     }
-    if path.iter().any(u8::is_ascii_control) {
-        return Err(ERR_BADCHAR);
-    }
+    check_chars(path)?;
     let rooted = matches!(path.first(), Some(b'/' | b'#'));
     let (from, rest): (&[u8], &[u8]) = if rooted { (path, b"") } else { (cwd, path) };
     let device = match from.first() {
@@ -95,6 +93,22 @@ pub fn clean<'a>(path: &[u8], cwd: &[u8], out: &'a mut [u8]) -> crate::Result<&'
         len = 1;
     }
     Ok(&out[..len])
+}
+
+/// Check that `name` can be one element of a path, as the name of a file a server
+/// gives or is given must be: not empty, `.` or `..`, and with no `/` and no
+/// control character in it.
+pub fn check_elem(name: &[u8]) -> crate::Result<()> {
+    check_chars(name)?;
+    if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') {
+        return Err(ERR_BADPATH);
+    }
+    Ok(())
+}
+
+/// Check that `text` has no control character in it.
+fn check_chars(text: &[u8]) -> crate::Result<()> {
+    if text.iter().any(u8::is_ascii_control) { Err(ERR_BADCHAR) } else { Ok(()) }
 }
 
 /// Remove the last element of the cleaned path in `out`, returning the
