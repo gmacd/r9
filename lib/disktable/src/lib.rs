@@ -25,6 +25,10 @@ pub const NAME_MAX: usize = 25;
 /// The most partitions of a table.
 pub const COUNT_MAX: usize = 7;
 
+/// What the first sector of a partition is a multiple of where [`Table::append`] chooses it, so
+/// that a file system's blocks of 4096 bytes are blocks of the disk.
+pub const ALIGN: u64 = 8;
+
 /// The name of the partition that is all of a disk, and is there without a table.
 pub const WHOLE: &str = "data";
 
@@ -101,6 +105,18 @@ fn number(text: &str) -> Result<u64, &'static str> {
     text.parse().map_err(|_| ERR_LINE)
 }
 
+/// The bytes that `text` says: a number, and a K, M or G for that many times 1024, its square or
+/// its cube.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let (digits, unit) = match text.as_bytes().last()? {
+        b'K' | b'k' => (&text[..text.len() - 1], 1 << 10),
+        b'M' | b'm' => (&text[..text.len() - 1], 1 << 20),
+        b'G' | b'g' => (&text[..text.len() - 1], 1 << 30),
+        _ => (text, 1),
+    };
+    number(digits).ok()?.checked_mul(unit)
+}
+
 /// The partitions of a disk's table, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Table<'a> {
@@ -131,6 +147,18 @@ impl<'a> Table<'a> {
         *self.partitions.get_mut(self.count).ok_or(ERR_COUNT)? = partition;
         self.count += 1;
         Ok(())
+    }
+
+    /// Put a partition of `count` sectors, or of all that are left, after the others.  It starts at
+    /// the next multiple of [`ALIGN`].
+    pub fn append(&mut self, name: &'a str, count: Option<u64>) -> Result<(), &'static str> {
+        let after = self.partitions().last().map_or(1, |last| last.end);
+        let start = after.checked_next_multiple_of(ALIGN).ok_or(ERR_RANGE)?;
+        let end = match count {
+            Some(count) => start.checked_add(count).ok_or(ERR_RANGE)?,
+            None => self.sectors,
+        };
+        self.add(Partition { name, start, end })
     }
 
     /// The table in `sector`, the second of a disk of `sectors`, which has nothing in it when

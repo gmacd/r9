@@ -288,7 +288,7 @@ fn partitions_come_and_go() {
     let _guard = setup();
     let (device, _) = one_disk(false);
     let text = || {
-        let mut buf = [0; CTL_MAX];
+        let mut buf = [0; 200];
         let n = device.read(&chan(File::Ctl(0)), 0, &mut buf).unwrap();
         String::from_utf8(buf[..n].to_vec()).unwrap()
     };
@@ -332,16 +332,34 @@ fn there_is_room_for_a_table() {
     assert_eq!(tell(&device, "part more 0 1"), Ok(()));
 }
 
-/// The longest text of `ctl` is whole.
 #[test]
-fn ctl_has_room_for_its_lines() {
-    let mut parts = Parts::NONE;
-    for n in 0..NPARTS {
-        let name = format!("{n}{}", "x".repeat(disktable::NAME_MAX - 1));
-        parts.add(Partition { name: &name, start: u64::MAX - 1, end: u64::MAX }).unwrap();
+fn a_line_of_ctl_has_room() {
+    let name = "x".repeat(disktable::NAME_MAX);
+    let line = part_line(&Partition { name: &name, start: u64::MAX, end: u64::MAX });
+    assert_eq!(line.as_bytes().len(), LINE_MAX);
+    assert_eq!(line.as_bytes().last(), Some(&b'\n'));
+}
+
+/// `ctl` reads the same in pieces of any length.
+#[test]
+fn ctl_is_read_in_pieces() {
+    let _guard = setup();
+    let (device, _) = one_disk(false);
+    tell(&device, "part fs 8 16").unwrap();
+    let want = b"geometry 16 512\npart data 0 16\npart fs 8 16\n";
+    for len in 1..=want.len() + 1 {
+        let (mut got, mut buf) = (Vec::<u8>::new(), vec![0; len]);
+        loop {
+            let n = device.read(&chan(File::Ctl(0)), got.len() as u64, &mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(n, len.min(want.len() - got.len()));
+            got.extend(&buf[..n]);
+        }
+        assert_eq!(got, want);
     }
-    let geometry = Geometry { sectors: u64::MAX, sector_size: 4096, is_read_only: false };
-    assert_eq!(control_text(&geometry, &parts).as_bytes().len(), CTL_MAX);
+    assert_eq!(device.read(&chan(File::Ctl(0)), u64::MAX, &mut [0; 9]), Ok(0));
 }
 
 /// A partition reads and writes its own sectors and none beside them.

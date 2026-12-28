@@ -92,6 +92,29 @@ fn a_table_is_good_as_a_whole() {
     assert_eq!(decode(&lines(COUNT_MAX + 1)), Err(ERR_COUNT));
 }
 
+#[test]
+fn partitions_are_laid_out_in_order() {
+    let mut table = Table::new(SECTORS);
+    table.append("a", Some(3)).unwrap();
+    table.append("b", Some(8)).unwrap();
+    assert_eq!(table.append("huge", Some(u64::MAX)), Err(ERR_RANGE));
+    table.append("c", None).unwrap();
+    assert_eq!(table.append("d", None), Err(ERR_RANGE));
+    let want = [part("a", 8, 11), part("b", 16, 24), part("c", 24, SECTORS)];
+    assert_eq!(table.partitions(), want);
+    assert_eq!(Table::new(8).append("a", None), Err(ERR_RANGE));
+}
+
+#[test]
+fn a_size_has_a_unit() {
+    for (text, size) in [("512", 512), ("32K", 32768), ("3m", 3 << 20), ("2G", 2 << 30)] {
+        assert_eq!(parse_size(text), Some(size), "{text}");
+    }
+    for bad in ["", "K", "1T", "-1", "+1", "1.5M", "1é", "17179869184G"] {
+        assert_eq!(parse_size(bad), None, "{bad}");
+    }
+}
+
 /// The longest table there can be fits its sector.
 #[test]
 fn every_table_can_be_written() {

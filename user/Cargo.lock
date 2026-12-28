@@ -62,6 +62,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "disktable"
+version = "0.1.0"
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [
@@ -195,6 +199,14 @@ version = "0.1.0"
 name = "pbd"
 version = "0.1.0"
 dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "prep"
+version = "0.1.0"
+dependencies = [
+ "disktable",
  "libr9",
 ]
 

@@ -177,3 +177,12 @@ system on `/n/disk`, and makes `usr/none` there, after Plan 9's `/usr/$user`.
 It always repairs: a repair that finds nothing changes nothing, and a disk that
 can't be repaired is left alone and not mounted. Without a disk the home is
 `/tmp`. A blank disk is not formatted: that takes `diskfs -f`.
+
+## 28. Partitions are Plan 9's, told to `#S/sdN/ctl`
+
+2026-12-28, M7-T6. The table is Plan 9's text in the second sector of the disk, and
+`init` gives it to the kernel with `prep -p`. The kernel reads no table. Partitions
+may overlap, as all do with `data`; the one writer (26) is of a sector. Unlike in
+Plan 9, `data` can't be deleted, `part` for a partition that is there already is no
+error, and `prep -p` without a table prints nothing, where Plan 9's deletes every
+partition. `prep` has no editor. A disk with partitions is not tried as a whole.

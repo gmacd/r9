@@ -1,0 +1,8 @@
+[package]
+name = "prep"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+disktable = { path = "../../lib/disktable" }
+libr9 = { path = "../libr9" }

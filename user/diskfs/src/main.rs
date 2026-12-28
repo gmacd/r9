@@ -1,13 +1,13 @@
 //! `diskfs [-r] [-s name] file` serves the file system that is on the disk `file`, such as
-//! `/dev/sd0/data`, or in any other file that can be read and written at an offset.  It
+//! `/dev/sd0/data` or the partition `/dev/sd0/fs`, or in any other file that can be read and written at an offset.  It
 //! posts the connection as `/srv/name`, for `mount`, and ends.  With no `-s` the name is
 //! the last two elements of the file's path put together, such as `sd0data`.
 //!
 //! The file system is checked first, and when anything is wrong with it that is printed
 //! and nothing is served.  `-r` repairs it, prints what that was, and serves it, unless
 //! something cannot be repaired: then nothing is changed.  Neither is done when `/srv` has
-//! the name already.  A disk that is served can't be opened for writing, so it is not served
-//! again, repaired or formatted.  Any other file can be: that destroys files.  The check
+//! the name already.  A partition that is served can't be opened for writing, nor can one that
+//! shares a sector with it, so it is not served again, repaired or formatted.  Any other file can be: that destroys files.  The check
 //! needs memory: a bit for each block of 4096 bytes and a byte for every four, which is 104
 //! kilobytes for a gigabyte.
 //!
@@ -143,7 +143,7 @@ fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<(), Error> {
     }
 }
 
-/// The blocks of a file.  When it is the `data` of a disk, the disk may hold back what is
+/// The blocks of a file.  When it is a partition of a disk, the disk may hold back what is
 /// written, and write it in another order, until it is told to flush by its `ctl`.
 ///
 /// A file system needs its writes in order, so there is a flush after each.  Formatting

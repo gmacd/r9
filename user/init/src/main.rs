@@ -30,7 +30,7 @@
 
 extern crate alloc;
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 
 use libr9::{Dir, Error, File, Forked};
 
@@ -64,6 +64,9 @@ const NO_DISK_HOME: &str = "/tmp";
 /// until that is mounted.
 const DISKFS: &str = "diskfs";
 const POST: &str = "initdisk";
+
+/// The partition that is all of a disk.
+const WHOLE: &str = "data";
 
 /// How long the servers of disks have to end at a halt, in nanoseconds.  That is far more than
 /// one needs, as a server that is killed at work leaves a disk to repair.
@@ -162,8 +165,7 @@ fn mount_disk() -> Result<bool, Error> {
         let _ = libr9::path_remove(&post);
         libr9::path_mount(&server?, DISK, libr9::MREPL | libr9::MCREATE, None)
     };
-    for disk in Dir::open("#S")?.read_all()? {
-        let data = format!("/dev/{}/data", disk.name);
+    for data in partitions()? {
         let status = run(&format!("/bin/{DISKFS}"), &["-r", "-s", POST, &data], 0)?;
         if !status.is_empty() {
             continue;
@@ -177,6 +179,30 @@ fn mount_disk() -> Result<bool, Error> {
         }
     }
     Ok(false)
+}
+
+/// Give the kernel the partition table of each disk, and return the files that may have a file
+/// system: the partitions of a disk that has some, and else all of it.  What is wrong with
+/// a table is reported, and its disk has none.
+fn partitions() -> Result<Vec<String>, Error> {
+    let mut files = Vec::new();
+    for disk in Dir::open("#S")?.read_all()? {
+        let dir = format!("/dev/{}", disk.name);
+        let data = format!("{dir}/{WHOLE}");
+        let control = File::open(&format!("{dir}/ctl"), libr9::OWRITE)?;
+        run_to("/bin/prep", &["-p", &data], 0, Some(&control))?;
+        let names = Dir::open(&dir)?.read_all()?.into_iter().map(|file| file.name);
+        let before = files.len();
+        files.extend(
+            names
+                .filter(|name| ![WHOLE, "ctl"].contains(&&name[..]))
+                .map(|name| format!("{dir}/{name}")),
+        );
+        if files.len() == before {
+            files.push(data);
+        }
+    }
+    Ok(files)
 }
 
 /// Make the user's home on the disk, if it isn't there.  Something else of its name is an
@@ -195,8 +221,16 @@ fn make_home() -> Result<&'static str, Error> {
 /// Run the program at `path` in a child made with `flags`, and return its status, which
 /// is [`NO_SHELL`] if the program could not be started.
 fn run(path: &str, args: &[&str], flags: u64) -> Result<String, Error> {
+    run_to(path, args, flags, None)
+}
+
+/// Do as [`run`] does, with what the program prints going to `output`, or to the console.
+fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Result<String, Error> {
     let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG | flags)? {
         Forked::Child => {
+            if let Some(Err(err)) = output.map(|output| output.dup_to(1)) {
+                libr9::fail(path, err);
+            }
             libr9::exec(path, args);
             libr9::report(path, libr9::last_error());
             libr9::exits(NO_SHELL)

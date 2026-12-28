@@ -134,7 +134,6 @@ impl Part {
 }
 
 /// The partitions of a disk.
-#[derive(Clone, Copy)]
 struct Parts {
     parts: [Option<Part>; NPARTS],
     next_id: u64,
@@ -226,9 +225,23 @@ impl Unit {
         self.disk.get().copied().ok_or(ERR_NOENT)
     }
 
-    /// The partitions as they are now.
-    fn parts(&self) -> Parts {
-        self.parts.with(|parts| *parts)
+    /// The partitions, each as it is when it comes.
+    fn parts(&self) -> impl Iterator<Item = Part> {
+        (0..NPARTS).filter_map(|n| self.parts.with(|parts| parts.parts[n]))
+    }
+
+    /// Copy what follows `offset` of the text of `ctl` into `buf`, and return how much that is.
+    fn read_control(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        let Geometry { sectors, sector_size, .. } = self.disk()?.geometry();
+        let geometry = Text::format(format_args!("geometry {sectors} {sector_size}\n"));
+        let parts = self.parts().map(|part| part_line(&part.partition()));
+        let (mut before, mut done) = (0, 0);
+        for line in core::iter::once(geometry).chain(parts) {
+            let skip = offset.saturating_add(done as u64).saturating_sub(before);
+            done += line.read_at(skip, &mut buf[done..]);
+            before += line.as_bytes().len() as u64;
+        }
+        Ok(done)
     }
 
     fn part(&self, id: u64) -> crate::Result<Part> {
@@ -363,9 +376,9 @@ fn write_piece(
     disk.write(sector, &room[..whole])
 }
 
-/// The most bytes `ctl` reads as.
-const CTL_MAX: usize = "geometry 18446744073709551615 4096\n".len()
-    + NPARTS * ("part  18446744073709551615 18446744073709551615\n".len() + disktable::NAME_MAX);
+/// The most bytes a line of `ctl` takes, which is one of a partition.
+const LINE_MAX: usize =
+    "part  18446744073709551615 18446744073709551615\n".len() + disktable::NAME_MAX;
 
 /// The most bytes the name of a disk's directory takes.
 const NAME_MAX: usize = "sd0".len();
@@ -416,14 +429,9 @@ fn name(n: usize) -> Text<NAME_MAX> {
     Text::format(format_args!("sd{n}"))
 }
 
-/// What the `ctl` of a disk with `parts` reads as.
-fn control_text(geometry: &Geometry, parts: &Parts) -> Text<CTL_MAX> {
-    let Geometry { sectors, sector_size, .. } = geometry;
-    let mut text = Text::format(format_args!("geometry {sectors} {sector_size}\n"));
-    for part in parts.iter() {
-        let _ = core::fmt::write(&mut text, format_args!("{}\n", part.partition()));
-    }
-    text
+/// The line of `ctl` for `partition`.
+fn part_line(partition: &Partition) -> Text<LINE_MAX> {
+    Text::format(format_args!("{partition}\n"))
 }
 
 /// The qid of the device's root.
@@ -569,11 +577,11 @@ impl Dev for Disks {
             }
             File::Disk(n) => {
                 let unit = self.unit(n)?;
-                let (parts, geometry) = (unit.parts(), unit.disk()?.geometry());
-                let ctl = (File::Ctl(n).qid(), "ctl", 0);
-                let children = parts.iter().map(|part| {
-                    (File::Part(n, part.id).qid(), part.name.as_str(), part.len(&geometry))
-                });
+                let geometry = unit.disk()?.geometry();
+                let ctl = (File::Ctl(n).qid(), Name::new(b"ctl")?, 0);
+                let children = unit
+                    .parts()
+                    .map(|part| (File::Part(n, part.id).qid(), part.name, part.len(&geometry)));
                 let children = core::iter::once(ctl).chain(children);
                 dev::read_records_with_len(dev::SD, offset, buf, children)
             }
@@ -584,10 +592,7 @@ impl Dev for Disks {
                     None => Ok(0),
                 }
             }
-            File::Ctl(n) => {
-                let unit = self.unit(n)?;
-                Ok(control_text(&unit.disk()?.geometry(), &unit.parts()).read_at(offset, buf))
-            }
+            File::Ctl(n) => self.unit(n)?.read_control(offset, buf),
         }
     }
 
