@@ -15,6 +15,9 @@ use crate::gic::FIRST_SPI;
 
 pub const COMPATIBLE: &str = "arm,gic-v2m-frame";
 
+/// The properties by which a tree overrides the interrupts in MSI_TYPER.
+pub const OVERRIDES: [&str; 2] = ["arm,msi-base-spi", "arm,msi-num-spis"];
+
 /// The bytes of registers a frame has.
 pub const REGISTERS_LEN: usize = 0x1000;
 

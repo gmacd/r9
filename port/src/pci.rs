@@ -252,8 +252,8 @@ pub trait ConfigSpace {
     /// other registers there, or if a BAR makes no sense.
     ///
     /// A BAR gives its size after all ones are written to it, and is put back
-    /// after that.  [`COMMAND_IO`] and [`COMMAND_MEMORY`] must be off, or the
-    /// function would answer at the wrong addresses meanwhile.
+    /// after that.  [`COMMAND_MEMORY`] must be off, and [`COMMAND_IO`] if the
+    /// function has I/O BARs, or it would answer at the wrong addresses meanwhile.
     fn bars(&mut self) -> Result<[Option<BarKind>; NUM_BARS]> {
         if self.read32(HEADER)? & HEADER_TYPE != 0 {
             return Err("pci function is not a plain device");
