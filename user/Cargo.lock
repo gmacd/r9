@@ -31,6 +31,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "date"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [

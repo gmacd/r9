@@ -15,6 +15,7 @@ pub fn check() {
     check_cp();
     check_mv();
     check_ls();
+    check_date();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -407,4 +408,37 @@ fn check_ls() {
     capture(LS, &["-z"], b"").expect_error("", "usage: ls [-dlmnpqrstuFQT] [name ...]\n", "usage");
     leave("/tmp/ls");
     libr9::println!("ls: ok");
+}
+
+/// What `date` prints for the seconds it is given, the seconds since boot it takes
+/// for itself when none are given, and how it refuses a wrong command line.
+fn check_date() {
+    const DATE: &str = "/boot/bin/date";
+
+    capture(DATE, &["0"], b"").expect_ok("Thu Jan  1 00:00:00 GMT 1970\n");
+    capture(DATE, &["240598232"], b"").expect_ok("Tue Aug 16 16:50:32 GMT 1977\n");
+    capture(DATE, &["-u", "951782400"], b"").expect_ok("Tue Feb 29 00:00:00 GMT 2000\n");
+    capture(DATE, &["-n", "12345"], b"").expect_ok("12345\n");
+
+    let seconds = capture(DATE, &["-n"], b"");
+    let is_number = seconds.output.trim().parse::<i64>().is_ok_and(|n| n < 100_000);
+    expect(
+        is_number && seconds.status.is_empty() && seconds.errors.is_empty(),
+        "date -n did not print the seconds since boot",
+    );
+
+    let now = capture(DATE, &[], b"");
+    let line = now.output.as_bytes();
+    let is_boot = line.len() == 29 && line.ends_with(b"GMT 1970\n");
+    expect(
+        is_boot && now.status.is_empty() && now.errors.is_empty(),
+        "date did not print the boot date",
+    );
+
+    let wrong: [&[&str]; 4] = [&["x"], &["-5"], &["1", "2"], &["-z"]];
+    for args in wrong {
+        capture(DATE, args, b"").expect_error("", "usage: date [-un] [seconds]\n", "usage");
+    }
+
+    libr9::println!("date: ok");
 }
