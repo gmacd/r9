@@ -129,4 +129,13 @@ ERSTSZ is set before.
 
 ## 6. What the board reports
 
-To be filled in by T1.
+A Pi 500+ (board revision 0xe04190, RP1 chip 0x20001927), netbooted, with nothing in its USB sockets.
+
+First boot, which stopped before the ports were read:
+- Both cores answer with 0x5533_330b, with the clocks as they are when r9 starts.
+- **The firmware uses USB before it starts us, and leaves both controllers running.** They
+  have to be stopped before their reset.
+- Pads before r9 touches them: GPIO 42 0x56 (pull down), GPIO 43 0x5a (pull up). Function: GPIO 43
+  is at 2 already, GPIO 42 at 5, which r9 changes to 2.
+- The PHYs, the same for both controllers: USB 2 0x4010_2540 twice, SuperSpeed 0x110e_0002.
+- No bus error is pending after the accesses.
