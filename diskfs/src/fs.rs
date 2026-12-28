@@ -48,6 +48,10 @@ struct Found {
 
 /// The file system on the device `D`.  A change that has returned is on the disk.
 ///
+/// Blocks are read to the stack, and an operation has no more than two there at once: a
+/// function with one of its own is not inlined, so that those called in turn share the
+/// room.  This is two blocks itself, and `mount` returns it by value.
+///
 /// The permissions of files are kept but not enforced, and the same goes for the mode
 /// bit that lets one fid at a time open a file.
 pub struct Fs<D> {
@@ -58,7 +62,7 @@ pub struct Fs<D> {
     pub(crate) next_block: u32,
     next_ino: u32,
     opens: [Open; NOPEN],
-    is_stopped: bool,
+    pub(crate) is_stopped: bool,
 }
 
 /// Make an empty file system that takes all of `dev`, in place of what is there.  The
@@ -66,47 +70,48 @@ pub struct Fs<D> {
 pub fn format<D: Device>(dev: &mut D, by: By<'_>) -> Result<Layout, &'static str> {
     let layout = Layout::new(dev.count())?;
     let user = owner(by.uid)?;
-    let zeros = [0; BLOCK];
-    dev.write(SUPER, &zeros)?;
-    dev.write(layout.copy(), &zeros)?;
+    let mut block = [0; BLOCK];
+    dev.write(SUPER, &block)?;
+    dev.write(layout.copy(), &block)?;
     dev.flush()?;
     for at in BITMAP..layout.table {
         let first = (at - BITMAP) * BITS;
-        let mut bits = [0xff; BLOCK];
-        for block in first.max(layout.data)..first.saturating_add(BITS).min(layout.copy()) {
-            let bit = block - first;
-            bits[bit as usize / 8] ^= 1 << (bit % 8);
-        }
-        dev.write(at, &bits)?;
-    }
-    for at in layout.table..layout.data {
-        let mut block = zeros;
-        let (root_at, start) = layout.inode_place(ROOT_INO);
-        if at == root_at {
-            let root = Inode {
-                mode: DMDIR | PERMS,
-                is_used: true,
-                atime: by.time,
-                mtime: by.time,
-                parent: ROOT_INO,
-                uid: user,
-                gid: user,
-                muid: user,
-                ..Inode::free(0)
-            };
-            root.encode(&mut block[start..start + INODE_LEN]);
+        block.fill(0xff);
+        for free in first.max(layout.data)..first.saturating_add(BITS).min(layout.copy()) {
+            let bit = free - first;
+            block[bit as usize / 8] ^= 1 << (bit % 8);
         }
         dev.write(at, &block)?;
     }
+    block.fill(0);
+    let root = Inode {
+        mode: DMDIR | PERMS,
+        is_used: true,
+        atime: by.time,
+        mtime: by.time,
+        parent: ROOT_INO,
+        uid: user,
+        gid: user,
+        muid: user,
+        ..Inode::free(0)
+    };
+    let (_, start) = layout.inode_place(ROOT_INO);
+    root.encode(&mut block[start..start + INODE_LEN]);
+    for at in layout.table..layout.data {
+        dev.write(at, &block)?;
+        block.fill(0);
+    }
     dev.flush()?;
-    dev.write(layout.copy(), &layout.encode())?;
+    layout.encode_to(&mut block);
+    dev.write(layout.copy(), &block)?;
     dev.flush()?;
-    dev.write(SUPER, &layout.encode())?;
+    dev.write(SUPER, &block)?;
     dev.flush()?;
     Ok(layout)
 }
 
 /// The layout that the superblocks of `dev` give, and which of the two are good.
+#[inline(never)]
 pub(crate) fn read_layout<D: Device>(dev: &mut D) -> Result<(Layout, [bool; 2]), &'static str> {
     let count = dev.count();
     if count < BLOCKS_MIN {
@@ -117,7 +122,7 @@ pub(crate) fn read_layout<D: Device>(dev: &mut D) -> Result<(Layout, [bool; 2]),
     match Layout::decode(&block, count) {
         Ok(layout) => {
             dev.read(layout.copy(), &mut block)?;
-            Ok((layout, [true, block == layout.encode()]))
+            Ok((layout, [true, layout.is_encoded(&block)]))
         }
         Err(_) => {
             dev.read(count - 1, &mut block)?;
@@ -173,6 +178,7 @@ impl<D: Device> Fs<D> {
         self.dev.flush().inspect_err(|_| self.is_stopped = true)
     }
 
+    #[inline(never)]
     fn read_inode(&mut self, ino: u32) -> Result<Inode, &'static str> {
         let (at, start) = self.layout.inode_place(ino);
         let mut block = [0; BLOCK];
@@ -186,6 +192,7 @@ impl<D: Device> Fs<D> {
         if inode.is_used { Ok(inode) } else { Err(ERR_DAMAGED) }
     }
 
+    #[inline(never)]
     pub(crate) fn write_inode(&mut self, ino: u32, inode: &Inode) -> Result<(), &'static str> {
         let (at, start) = self.layout.inode_place(ino);
         let mut block = [0; BLOCK];
@@ -195,6 +202,7 @@ impl<D: Device> Fs<D> {
     }
 
     /// The number of a free inode, and its next generation.
+    #[inline(never)]
     fn find_inode(&mut self) -> Result<(u32, u32), &'static str> {
         let mut block = [0; BLOCK];
         let mut loaded = 0;
@@ -256,6 +264,7 @@ impl<D: Device> Fs<D> {
     }
 
     /// Look through the slots of the directory `dir`.
+    #[inline(never)]
     fn find(&mut self, dir: &Inode, want: Want<'_>) -> Result<Found, &'static str> {
         let mut block = [0; BLOCK];
         let mut room = None;
@@ -452,14 +461,13 @@ impl<D: Device> Fs<D> {
             let end = offset.checked_add(data.len() as u64);
             end.filter(|&end| end <= FILE_MAX).ok_or(ERR_FILEMAX)
         };
+        let (ino, mut inode) = self.file(id)?;
+        let offset = if inode.mode & DMAPPEND != 0 { inode.length } else { offset };
         check_end(offset)?;
         if data.is_empty() {
             return Ok(());
         }
-        let (ino, mut inode) = self.file(id)?;
         let user = owner(by.uid)?;
-        let offset = if inode.mode & DMAPPEND != 0 { inode.length } else { offset };
-        check_end(offset)?;
         self.store(&mut inode, offset, data)?;
         touch(&mut inode, user, by.time);
         self.write_inode(ino, &inode)?;

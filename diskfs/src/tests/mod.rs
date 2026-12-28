@@ -3,8 +3,10 @@
 extern crate std;
 
 mod crash;
+mod cuts;
 mod disk;
 mod fuzz;
+mod hostile;
 mod model;
 mod ops;
 

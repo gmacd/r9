@@ -147,23 +147,36 @@ impl Layout {
         (self.table + ino / INODES, (ino % INODES) as usize * INODE_LEN)
     }
 
-    pub(crate) fn encode(&self) -> Block {
-        let mut block = [0; BLOCK];
-        block[..8].copy_from_slice(MAGIC);
+    /// The bytes of a superblock that are not zero: the rest are.
+    fn encode_front(&self) -> [u8; SUM_AT + 4] {
+        let mut front = [0; SUM_AT + 4];
+        front[..8].copy_from_slice(MAGIC);
         let fields =
             [FORMAT, BLOCK as u32, self.blocks, self.inodes, BITMAP, self.table, self.data];
         for (index, field) in fields.into_iter().enumerate() {
-            put(&mut block, 8 + 4 * index, field);
+            put(&mut front, 8 + 4 * index, field);
         }
-        let sum = sum(&block[..SUM_AT]);
-        put(&mut block, SUM_AT, sum);
-        block
+        let sum = sum(&front[..SUM_AT]);
+        put(&mut front, SUM_AT, sum);
+        front
+    }
+
+    /// Make `block` a superblock.
+    pub(crate) fn encode_to(&self, block: &mut Block) {
+        block.fill(0);
+        block[..SUM_AT + 4].copy_from_slice(&self.encode_front());
+    }
+
+    /// Whether `block` is what [`encode_to`](Layout::encode_to) makes.
+    pub(crate) fn is_encoded(&self, block: &Block) -> bool {
+        let (front, rest) = block.split_at(SUM_AT + 4);
+        front == self.encode_front() && rest.iter().all(|&byte| byte == 0)
     }
 
     /// The layout the superblock `block` gives, for a disk of `count` blocks.
     pub(crate) fn decode(block: &Block, count: u32) -> Result<Layout, &'static str> {
         let layout = Layout::new(get(block, 16)).map_err(|_| ERR_FORMAT)?;
-        if layout.blocks <= count && layout.encode() == *block {
+        if layout.blocks <= count && layout.is_encoded(block) {
             Ok(layout)
         } else {
             Err(ERR_FORMAT)
@@ -315,10 +328,13 @@ impl Inode {
         inode.mtime = get(bytes, 20);
         inode.length = get(bytes, 24) as u64 | (get(bytes, 28) as u64) << 32;
         inode.parent = get(bytes, 32);
-        let owner = |index| Owner::decode(&bytes[UID_AT + index * (OWNER_MAX + 1)..]);
-        inode.uid = owner(0).ok_or(ERR_DAMAGED)?;
-        inode.gid = owner(1).ok_or(ERR_DAMAGED)?;
-        inode.muid = owner(2).ok_or(ERR_DAMAGED)?;
+        let name = |index| {
+            let name = Owner::decode(&bytes[UID_AT + index * (OWNER_MAX + 1)..]);
+            name.filter(|name| owner(name.as_str()).is_ok()).ok_or(ERR_DAMAGED)
+        };
+        inode.uid = name(0)?;
+        inode.gid = name(1)?;
+        inode.muid = name(2)?;
         for (index, block) in inode.pointers.iter_mut().enumerate() {
             *block = get(bytes, POINTERS_AT + 4 * index);
         }

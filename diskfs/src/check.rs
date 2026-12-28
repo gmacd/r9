@@ -92,11 +92,11 @@ pub struct Summary {
     pub damage: u32,
 }
 
-/// The bytes of memory that a check of `dev` needs: a bit for each block and a byte
-/// for each inode.
+/// The bytes of memory that a check of `dev` needs: a bit for each block, a byte for
+/// each inode, and two blocks of pointers.
 pub fn scratch_len<D: Device>(dev: &mut D) -> Result<usize, &'static str> {
     let (layout, _) = read_layout(dev)?;
-    Ok(layout.blocks.div_ceil(8) as usize + layout.inodes as usize)
+    Ok(2 * BLOCK + layout.blocks.div_ceil(8) as usize + layout.inodes as usize)
 }
 
 /// Look over the file system on `dev`, tell `report` all that is wrong, and change
@@ -157,6 +157,9 @@ struct Checker<'a, D> {
     owned: &'a mut [u8],
     /// The bits above for each inode.
     marks: &'a mut [u8],
+    /// The blocks of pointers that are being followed, by how many blocks of them are on
+    /// the way after each.
+    tables: [&'a mut Block; 2],
     is_repair: bool,
     /// Whether the walk is one for the names in directories, which reports nothing
     /// about the blocks.
@@ -172,6 +175,8 @@ fn run<D: Device>(
     report: &mut dyn FnMut(Finding),
 ) -> Result<Summary, &'static str> {
     let (layout, supers) = read_layout(dev)?;
+    let (outer, scratch) = scratch.split_first_chunk_mut().ok_or(ERR_SCRATCH)?;
+    let (inner, scratch) = scratch.split_first_chunk_mut().ok_or(ERR_SCRATCH)?;
     let (owned, marks) =
         scratch.split_at_mut_checked(layout.blocks.div_ceil(8) as usize).ok_or(ERR_SCRATCH)?;
     let marks = marks.get_mut(..layout.inodes as usize).ok_or(ERR_SCRATCH)?;
@@ -182,6 +187,7 @@ fn run<D: Device>(
         layout,
         owned,
         marks,
+        tables: [inner, outer],
         is_repair,
         is_for_names: true,
         report,
@@ -189,8 +195,7 @@ fn run<D: Device>(
     };
     for (at, is_good) in [SUPER, layout.copy()].into_iter().zip(supers) {
         if !is_good {
-            checker.found(Finding::Superblock { block: at });
-            checker.mend(at, &layout.encode())?;
+            checker.look_at_superblock(at)?;
         }
     }
     checker.look_at_inodes()?;
@@ -218,6 +223,7 @@ impl<D: Device> Checker<'_, D> {
         if self.is_repair { self.dev.write(at, data) } else { Ok(()) }
     }
 
+    #[inline(never)]
     fn read_inode(&mut self, ino: u32) -> Result<Inode, &'static str> {
         let (at, start) = self.layout.inode_place(ino);
         let mut block = [0; BLOCK];
@@ -225,6 +231,15 @@ impl<D: Device> Checker<'_, D> {
         Inode::decode(&block[start..start + INODE_LEN], &self.layout)
     }
 
+    #[inline(never)]
+    fn look_at_superblock(&mut self, at: u32) -> Result<(), &'static str> {
+        self.found(Finding::Superblock { block: at });
+        let mut block = [0; BLOCK];
+        self.layout.encode_to(&mut block);
+        self.mend(at, &block)
+    }
+
+    #[inline(never)]
     fn mend_inode(&mut self, ino: u32, inode: &Inode) -> Result<(), &'static str> {
         let (at, start) = self.layout.inode_place(ino);
         let mut block = [0; BLOCK];
@@ -234,6 +249,7 @@ impl<D: Device> Checker<'_, D> {
     }
 
     /// Note which inodes are used, and which are of directories.
+    #[inline(never)]
     fn look_at_inodes(&mut self) -> Result<(), &'static str> {
         let layout = self.layout;
         let mut block = [0; BLOCK];
@@ -327,21 +343,23 @@ impl<D: Device> Checker<'_, D> {
             return if self.is_for_names { self.look_at_entries(ino, block) } else { Ok(()) };
         }
         let step = FANOUT.pow(depth - 1);
-        let mut table = [0; BLOCK];
-        self.dev.read(block, &mut table)?;
+        let level = depth as usize - 1;
+        self.dev.read(block, self.tables[level])?;
         let mut is_past = false;
         for index in 0..FANOUT {
-            let next = pointer(&table, index);
+            let next = pointer(self.tables[level], index);
             if base + index * step < end {
                 self.walk_blocks(ino, next, depth - 1, base + index * step, end)?;
             } else if next != 0 {
                 is_past = true;
-                set_pointer(&mut table, index, 0);
+                set_pointer(self.tables[level], index, 0);
             }
         }
         if is_past && !self.is_for_names {
             self.found(Finding::PastEnd { ino });
-            self.mend(block, &table)?;
+            if self.is_repair {
+                self.dev.write(block, self.tables[level])?;
+            }
         }
         Ok(())
     }
@@ -354,6 +372,7 @@ impl<D: Device> Checker<'_, D> {
     }
 
     /// Note which files the block `block` of the directory `dir` names.
+    #[inline(never)]
     fn look_at_entries(&mut self, dir: u32, block: u32) -> Result<(), &'static str> {
         let mut data = [0; BLOCK];
         self.dev.read(block, &mut data)?;
@@ -424,6 +443,7 @@ impl<D: Device> Checker<'_, D> {
     }
 
     /// Compare the bitmap with the blocks the files have.
+    #[inline(never)]
     fn compare_bitmap(&mut self) -> Result<(), &'static str> {
         for at in BITMAP..self.layout.table {
             let mut bits = [0; BLOCK];

@@ -709,8 +709,8 @@ fn a_check_ends_on_a_ring_of_directories() {
 fn a_check_needs_its_memory() {
     let mut fs = new_fs(100);
     let len = scratch_len(&mut fs.dev).unwrap();
-    assert_eq!(len, 13 + 32);
-    for len in 0..len {
+    assert_eq!(len, 2 * BLOCK + 13 + 32);
+    for len in (2 * BLOCK - 1..len).chain([0, BLOCK - 1, BLOCK]) {
         assert_eq!(check(&mut fs.dev, &mut vec![0; len], |_| ()), Err(ERR_SCRATCH));
     }
 }

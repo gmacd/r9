@@ -3,7 +3,7 @@
 
 use crate::fs::Fs;
 use crate::layout::*;
-use crate::{BLOCK, Block, Device, ERR_DAMAGED, ERR_FULL};
+use crate::{BLOCK, Block, Device, ERR_DAMAGED, ERR_FULL, ERR_STOPPED};
 
 /// The one block of the bitmap that is in memory, and whether the disk has another
 /// version of it.
@@ -17,25 +17,22 @@ impl Bitmap {
     pub(crate) const EMPTY: Bitmap = Bitmap { at: 0, bits: [0; BLOCK], is_changed: false };
 }
 
-/// The pointers that lead to one block of a file and to those next to it.  They are
-/// those of an inode to data, or those of a block, which an inode or a block of
-/// pointers to such blocks leads to.
+/// Where the pointers are that lead to one block of a file and to those next to it.
+/// They are those of an inode to data, or those of a block, which an inode or a block
+/// of pointers to such blocks leads to.
 struct Path {
-    /// The first block of the file that `table` is for.
+    /// The first block of the file that the pointers are for.
     base: u32,
-    /// How many blocks it is for.
+    /// How many blocks they are for.
     len: u32,
-    table: Block,
-    /// The block `table` is in: 0 when it has none yet, `None` when it is the inode.
+    /// The block they are in: 0 when it has none yet, `None` when it is the inode.
     table_at: Option<u32>,
-    outer: Block,
-    /// The block `outer` is in, likewise, and `None` too when the inode leads to
-    /// `table`.
+    /// The block that leads to that one, likewise, and `None` too when the inode does.
     outer_at: Option<u32>,
 }
 
 impl Path {
-    /// Which pointer of `outer` leads to `table`.
+    /// Which pointer of the block `outer_at` leads to the block `table_at`.
     fn outer_index(&self) -> u32 {
         (self.base - DIRECT as u32) / FANOUT - 1
     }
@@ -73,8 +70,7 @@ impl<D: Device> Fs<D> {
     /// Write what has changed of the bitmap.
     fn save_bitmap(&mut self) -> Result<(), &'static str> {
         if self.bitmap.is_changed {
-            let bits = self.bitmap.bits;
-            self.write_block(self.bitmap.at, &bits)?;
+            self.write_bitmap_block(self.bitmap.at)?;
             self.bitmap.is_changed = false;
         }
         Ok(())
@@ -126,19 +122,14 @@ impl<D: Device> Fs<D> {
         Ok(())
     }
 
-    /// The pointers of the file `inode` that lead to its block `index`.
-    fn path(&mut self, inode: &Inode, index: u32) -> Result<Path, &'static str> {
-        let mut path = Path {
-            base: 0,
-            len: DIRECT as u32,
-            table: [0; BLOCK],
-            table_at: None,
-            outer: [0; BLOCK],
-            outer_at: None,
-        };
+    /// Put the pointers of the file `inode` that lead to its block `index` in `table`,
+    /// and give where they are.
+    fn path(&mut self, inode: &Inode, index: u32, table: &mut Block) -> Result<Path, &'static str> {
+        let mut path = Path { base: 0, len: DIRECT as u32, table_at: None, outer_at: None };
         let Some(beyond) = index.checked_sub(DIRECT as u32) else {
+            table.fill(0);
             for (index, &block) in (0..).zip(&inode.pointers[..DIRECT]) {
-                set_pointer(&mut path.table, index, block);
+                set_pointer(table, index, block);
             }
             return Ok(path);
         };
@@ -147,50 +138,64 @@ impl<D: Device> Fs<D> {
         let mut table_at = inode.pointers[DIRECT];
         if beyond >= FANOUT {
             let outer_at = inode.pointers[DIRECT + 1];
-            if outer_at != 0 {
-                self.read_data(outer_at, &mut path.outer)?;
-            }
+            self.read_or_zero(outer_at, table)?;
             path.outer_at = Some(outer_at);
-            table_at = pointer(&path.outer, path.outer_index());
+            table_at = pointer(table, path.outer_index());
         }
-        if table_at != 0 {
-            self.read_data(table_at, &mut path.table)?;
-        }
+        self.read_or_zero(table_at, table)?;
         path.table_at = Some(table_at);
         Ok(path)
     }
 
-    /// Write the pointers `path` to where they are, all but those of the inode, which
-    /// `inode` is given.
-    fn save_path(&mut self, inode: &mut Inode, path: &mut Path) -> Result<(), &'static str> {
+    /// Read the block `block` as [`read_data`](Fs::read_data) does, or zeros when it is 0.
+    fn read_or_zero(&mut self, block: u32, table: &mut Block) -> Result<(), &'static str> {
+        if block == 0 {
+            table.fill(0);
+            return Ok(());
+        }
+        self.read_data(block, table)
+    }
+
+    /// Write the pointers `table`, which [`path`](Fs::path) gave for `path`, to where
+    /// they are, all but those of the inode, which `inode` is given.  A block of pointers
+    /// that was not there is one of `taken`.  What `table` has is lost.
+    fn save_path(
+        &mut self,
+        inode: &mut Inode,
+        path: &Path,
+        taken: [u32; 2],
+        table: &mut Block,
+    ) -> Result<(), &'static str> {
         let Some(table_at) = path.table_at else {
             for (index, block) in (0..).zip(&mut inode.pointers[..DIRECT]) {
-                *block = pointer(&path.table, index);
+                *block = pointer(table, index);
             }
             return Ok(());
         };
-        self.write_data(table_at, &path.table)?;
+        let new_at = if table_at == 0 { taken[0] } else { table_at };
+        self.write_data(new_at, table)?;
         let Some(outer_at) = path.outer_at else {
-            inode.pointers[DIRECT] = table_at;
+            inode.pointers[DIRECT] = new_at;
             return Ok(());
         };
-        let index = path.outer_index();
-        if pointer(&path.outer, index) != table_at {
-            set_pointer(&mut path.outer, index, table_at);
-            self.write_data(outer_at, &path.outer)?;
+        if table_at == 0 {
+            self.read_or_zero(outer_at, table)?;
+            set_pointer(table, path.outer_index(), new_at);
+            let outer_at = if outer_at == 0 { taken[1] } else { outer_at };
+            self.write_data(outer_at, table)?;
+            inode.pointers[DIRECT + 1] = outer_at;
         }
-        inode.pointers[DIRECT + 1] = outer_at;
         Ok(())
     }
 
     /// The disk's block for the block `index` of the file `inode`, or 0 when it has
-    /// none.
-    fn lookup(&mut self, inode: &Inode, index: u32) -> Result<u32, &'static str> {
+    /// none.  What `data` has is lost: the pointers are read to it.
+    fn lookup(&mut self, inode: &Inode, index: u32, data: &mut Block) -> Result<u32, &'static str> {
         if let Some(&block) = inode.pointers[..DIRECT].get(index as usize) {
             return Ok(block);
         }
-        let path = self.path(inode, index)?;
-        Ok(pointer(&path.table, index - path.base))
+        let path = self.path(inode, index, data)?;
+        Ok(pointer(data, index - path.base))
     }
 
     /// Copy the block `index` of the file `inode` to `data`.
@@ -200,15 +205,13 @@ impl<D: Device> Fs<D> {
         index: u32,
         data: &mut Block,
     ) -> Result<(), &'static str> {
-        match self.lookup(inode, index)? {
-            0 => data.fill(0),
-            block => self.read_data(block, data)?,
-        }
-        Ok(())
+        let block = self.lookup(inode, index, data)?;
+        self.read_or_zero(block, data)
     }
 
     /// Fail unless there is room for what the file `inode` lacks of its blocks `first`
     /// through `last`.
+    #[inline(never)]
     pub(crate) fn check_room(
         &mut self,
         inode: &Inode,
@@ -218,10 +221,11 @@ impl<D: Device> Fs<D> {
         let mut need = 0;
         let mut has_outer = false;
         let mut next = first;
+        let mut table = [0; BLOCK];
         while next <= last {
-            let path = self.path(inode, next)?;
+            let path = self.path(inode, next, &mut table)?;
             let stop = (last + 1).min(path.base + path.len);
-            let lacks = |index: &u32| pointer(&path.table, index - path.base) == 0;
+            let lacks = |index: &u32| pointer(&table, index - path.base) == 0;
             need += (next..stop).filter(lacks).count();
             need += (path.table_at == Some(0)) as usize;
             need += (path.outer_at == Some(0) && !has_outer) as usize;
@@ -232,20 +236,20 @@ impl<D: Device> Fs<D> {
     }
 
     /// Zero what the last block of the file `inode` has after its end.
+    #[inline(never)]
     fn clear_tail(&mut self, inode: &Inode) -> Result<(), &'static str> {
         let used = (inode.length % BLOCK as u64) as usize;
         if used == 0 {
             return Ok(());
         }
-        let block = self.lookup(inode, blocks_in(inode.length) - 1)?;
+        let mut data = [0; BLOCK];
+        let block = self.lookup(inode, blocks_in(inode.length) - 1, &mut data)?;
         if block == 0 {
             return Ok(());
         }
-        let mut data = [0; BLOCK];
         self.read_data(block, &mut data)?;
-        let zeros = &[0; BLOCK][used..];
-        if data[used..] != *zeros {
-            data[used..].copy_from_slice(zeros);
+        if data[used..].iter().any(|&byte| byte != 0) {
+            data[used..].fill(0);
             self.write_data(block, &data)?;
         }
         Ok(())
@@ -263,41 +267,63 @@ impl<D: Device> Fs<D> {
         let first = (offset / BLOCK as u64) as u32;
         let stop = blocks_in(end);
         self.check_room(inode, first, stop - 1)?;
-        let had = blocks_in(inode.length);
-        if first >= had {
+        if first >= blocks_in(inode.length) {
             self.clear_tail(inode)?;
         }
+        self.store_blocks(inode, offset, data)?;
+        inode.length = inode.length.max(end);
+        Ok(())
+    }
+
+    /// The part of [`store`](Fs::store) that writes `data` and the pointers to it.  It is
+    /// apart so that its two blocks are not on the stack with those of the rest.
+    #[inline(never)]
+    fn store_blocks(
+        &mut self,
+        inode: &mut Inode,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), &'static str> {
+        let first = (offset / BLOCK as u64) as u32;
+        let stop = blocks_in(offset + data.len() as u64);
+        let had = blocks_in(inode.length);
         let mut rest = data;
         let mut start = (offset % BLOCK as u64) as usize;
         let mut next = first;
+        let mut table = [0; BLOCK];
+        let mut whole = [0; BLOCK];
         while next < stop {
-            let mut path = self.path(inode, next)?;
+            let path = self.path(inode, next, &mut table)?;
             let part = next..stop.min(path.base + path.len);
-            let mut is_new = [false; FANOUT as usize];
+            let is_new = |table: &Block, index| pointer(table, index - path.base) == 0;
+            let new_ends = [is_new(&table, next), is_new(&table, part.end - 1)];
             let mut has_new = false;
             for index in part.clone() {
-                let index = index - path.base;
-                if pointer(&path.table, index) == 0 {
-                    set_pointer(&mut path.table, index, self.take_block()?);
-                    is_new[index as usize] = true;
+                if is_new(&table, index) {
+                    set_pointer(&mut table, index - path.base, self.take_block()?);
                     has_new = true;
                 }
             }
-            for at in [&mut path.table_at, &mut path.outer_at] {
-                if *at == Some(0) {
-                    *at = Some(self.take_block()?);
+            let mut taken = [0; 2];
+            for (at, taken) in [path.table_at, path.outer_at].into_iter().zip(&mut taken) {
+                if at == Some(0) {
+                    *taken = self.take_block()?;
                 }
             }
             self.save_bitmap()?;
             for index in part.clone() {
-                let block = pointer(&path.table, index - path.base);
+                let block = pointer(&table, index - path.base);
                 let len = rest.len().min(BLOCK - start);
                 let (now, later) = rest.split_at(len);
-                let mut whole = [0; BLOCK];
-                if len < BLOCK && index < had && !is_new[(index - path.base) as usize] {
-                    self.read_data(block, &mut whole)?;
-                    let used = inode.length - index as u64 * BLOCK as u64;
-                    whole[used.min(BLOCK as u64) as usize..].fill(0);
+                if len < BLOCK {
+                    let is_new = new_ends[(index != next) as usize];
+                    let used = inode.length.saturating_sub(index as u64 * BLOCK as u64);
+                    if index < had && !is_new {
+                        self.read_data(block, &mut whole)?;
+                        whole[used.min(BLOCK as u64) as usize..].fill(0);
+                    } else {
+                        whole.fill(0);
+                    }
                 }
                 whole[start..start + len].copy_from_slice(now);
                 self.write_data(block, &whole)?;
@@ -305,11 +331,10 @@ impl<D: Device> Fs<D> {
                 start = 0;
             }
             if has_new {
-                self.save_path(inode, &mut path)?;
+                self.save_path(inode, &path, taken, &mut table)?;
             }
             next = part.end;
         }
-        inode.length = inode.length.max(end);
         Ok(())
     }
 
@@ -352,22 +377,51 @@ impl<D: Device> Fs<D> {
             return Ok(());
         }
         if depth > 0 {
-            let step = FANOUT.pow(depth - 1);
-            let mut old = [0; BLOCK];
-            self.read_data(block, &mut old)?;
-            if base < keep {
-                let mut new = old;
-                for index in (keep - base).div_ceil(step)..FANOUT {
-                    set_pointer(&mut new, index, 0);
-                }
-                if new != old {
-                    self.write_data(block, &new)?;
-                }
-            }
-            for index in 0..FANOUT {
-                self.cut(pointer(&old, index), depth - 1, base + index * step, keep)?;
-            }
+            self.cut_below(block, depth, base, keep)?;
         }
         if base >= keep { self.give_block(block) } else { Ok(()) }
+    }
+
+    /// The part of [`cut`](Fs::cut) for what the block of pointers `block` leads to.
+    #[inline(never)]
+    fn cut_below(
+        &mut self,
+        block: u32,
+        depth: u32,
+        base: u32,
+        keep: u32,
+    ) -> Result<(), &'static str> {
+        let step = FANOUT.pow(depth - 1);
+        let mut table = [0; BLOCK];
+        self.read_data(block, &mut table)?;
+        if base < keep {
+            self.cut_pointers(block, &table, (keep - base).div_ceil(step))?;
+        }
+        for index in 0..FANOUT {
+            self.cut(pointer(&table, index), depth - 1, base + index * step, keep)?;
+        }
+        Ok(())
+    }
+
+    /// Write the block of pointers `block`, which has `table`, without those from `from`
+    /// on.  The memory of the bitmap is used for that, which saves a block of stack.
+    fn cut_pointers(&mut self, block: u32, table: &Block, from: u32) -> Result<(), &'static str> {
+        let (kept, gone) = table.split_at(4 * from as usize);
+        if gone.iter().all(|&byte| byte == 0) {
+            return Ok(());
+        }
+        self.save_bitmap()?;
+        self.bitmap.at = 0;
+        self.bitmap.bits[..kept.len()].copy_from_slice(kept);
+        self.bitmap.bits[kept.len()..].fill(0);
+        self.write_bitmap_block(block)
+    }
+
+    /// Write the memory of the bitmap to the block `at`.
+    fn write_bitmap_block(&mut self, at: u32) -> Result<(), &'static str> {
+        if self.is_stopped {
+            return Err(ERR_STOPPED);
+        }
+        self.dev.write(at, &self.bitmap.bits).inspect_err(|_| self.is_stopped = true)
     }
 }

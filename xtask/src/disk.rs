@@ -81,20 +81,31 @@ pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>) -> Result<String> {
     {
         return Err(format!("{}: not a directory", dir.display()).into());
     }
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(image)?;
-    let made = fill_image(file, image, size, dir);
-    if made.is_err() {
-        let _ = fs::remove_file(image);
-    }
-    made
-}
-
-fn fill_image(file: File, image: &Path, size: u64, dir: Option<&Path>) -> Result<String> {
     if let Some(dir) = dir
-        && fs::canonicalize(image)?.starts_with(fs::canonicalize(dir)?)
+        && is_in(image, dir)?
     {
         return Err(format!("{}: is in {}", image.display(), dir.display()).into());
     }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(image)?;
+    let made = fill_image(file, size, dir);
+    if made.is_err() {
+        let _ = fs::remove_file(image);
+    }
+    Ok(format!("{}: {}", image.display(), made?))
+}
+
+/// Whether the file `image`, which need not be there, is in the directory `dir`.
+fn is_in(image: &Path, dir: &Path) -> Result<bool> {
+    let place = if image.exists() {
+        fs::canonicalize(image)?
+    } else {
+        let above = image.parent().filter(|above| !above.as_os_str().is_empty());
+        fs::canonicalize(above.unwrap_or(Path::new(".")))?
+    };
+    Ok(place.starts_with(fs::canonicalize(dir)?))
+}
+
+fn fill_image(file: File, size: u64, dir: Option<&Path>) -> Result<String> {
     file.set_len(size)?;
     let mut disk = Image::new(file)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -105,12 +116,7 @@ fn fill_image(file: File, image: &Path, size: u64, dir: Option<&Path>) -> Result
     }
     let free = fs.free_blocks();
     fs.into_device().file.sync_all()?;
-    Ok(format!(
-        "{}: {} blocks, {} inodes, {free} blocks free",
-        image.display(),
-        layout.blocks,
-        layout.inodes
-    ))
+    Ok(format!("{} blocks, {} inodes, {free} blocks free", layout.blocks, layout.inodes))
 }
 
 /// A time of the host's as a stat has it.
@@ -284,6 +290,10 @@ mod tests {
         fails("1M", from, "from/sub/link: neither a file nor a directory");
         fails("1M", &from.join("none"), "from/none: not a directory");
         fails("1M", dir.path(), "image: is in");
+        let inside = &from.join("sub/kept");
+        fs::write(inside, "kept").unwrap();
+        assert!(mkfs(inside, "1M", Some(from)).unwrap_err().to_string().contains("is in"));
+        assert_eq!(fs::read(inside).unwrap(), b"kept");
         assert!(mkfs(from, "1M", None).unwrap_err().to_string().ends_with("from: not a file"));
         mkfs(image, "1M", None).unwrap();
     }

@@ -150,7 +150,7 @@ fn cut_everywhere(disk: Disk, ops: &[Op]) -> usize {
     let mut fs = Fs::mount(disk.clone()).unwrap();
     let mut files = all_files(&mut fs);
     let mut disk = disk;
-    let mut cuts = 0;
+    let mut cuts = 0_usize;
     for op in ops {
         fs.dev.log = Some(Vec::new());
         let old = files.clone();
@@ -160,7 +160,7 @@ fn cut_everywhere(disk: Disk, ops: &[Op]) -> usize {
             Err(err) => panic!("{op:?}: {err}"),
         }
         for write in fs.dev.log.take().unwrap() {
-            if cuts % CUTS == 0 {
+            if cuts.is_multiple_of(CUTS) {
                 check_cut(&disk, op, &old, &files);
             }
             disk.set(&write);

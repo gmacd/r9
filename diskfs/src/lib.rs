@@ -75,8 +75,7 @@
 //! | shorten | inode, pointer blocks from the highest down, bitmap |
 //! | lengthen | zeros after the old end in its block, inode |
 //! | remove | the directory's slot; the file as if shortened to nothing, with its inode freed; the directory's inode |
-//! | rename | the directory's slot; the directory's inode |
-//! | other wstat | the inode, as when shortened or lengthened; then a rename |
+//! | wstat | the inode, as when shortened or lengthened; for a new name the directory's slot, and the directory's inode |
 //!
 //! - A block is marked before a pointer to it is written, and unmarked after the last
 //!   pointer to it is gone.  So a block that anything points to is marked, nobody else
@@ -92,8 +91,8 @@
 //!
 //! What a write or a change of length was doing when it was cut may be half done: each
 //! block it wrote over has the old bytes or the new.  A file that was to grow has its old
-//! length or all of the new bytes.  A wstat that renames and changes something else may
-//! have done only the latter.
+//! length or all of the new bytes.  A wstat that renames may have changed all
+//! but the name.
 //!
 //! After a crash the disk must be repaired before it is written to again.  What is past
 //! the end of a file could else come back when it grows, though never another file's.
