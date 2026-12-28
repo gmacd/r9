@@ -100,3 +100,8 @@ out of git: it holds a serial number and addresses.
 Linux, x86-64, QEMU 10.2 against the laptop's 11.2: the gate passes
 there. `xtask` finds the toolchain's LLVM tools without help since
 36a3bdd.
+
+`cargo xtask test` runs the aarch64 crate's tests there too, under QEMU's user
+mode emulation. That needs the packages `gcc-aarch64-linux-gnu`,
+`libc6-dev-arm64-cross` and `qemu-user`; it fails and says so without them.
+Under `--miri` those tests still run on an aarch64 host only.
