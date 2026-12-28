@@ -7,8 +7,8 @@
 //! of the child, which is what went wrong, and ends with that status.
 //!
 //! Some counts are of the whole machine.  The checks fail when something is posted in
-//! `/srv`, when other processes hold more than two pipes, one of which is the shell's
-//! `/tmp`, when a `cat` or a `kill` is running, and when a process that is not one of
+//! `/srv`, when other processes hold more than four pipes, two of which are the shell's
+//! `/tmp` and `/n/disk`, when a `cat` or a `kill` is running, and when a process that is not one of
 //! theirs starts meanwhile and stays.
 //!
 //! The child runs one check after another, and then four children at once: one exits
@@ -21,6 +21,9 @@
 //! `echo: `, until the end of the file.
 //!
 //! An interrupt ends it all; other notes are ignored.
+//!
+//! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
+//! the root of a disk that is mounted.
 
 #![no_std]
 #![no_main]
@@ -31,6 +34,7 @@ extern crate alloc;
 mod commands;
 mod cons;
 mod disk;
+mod diskfs;
 mod forks;
 mod harness;
 mod interrupt;
@@ -121,24 +125,26 @@ const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256
 const PATH_BUF_LEN: usize = 256;
 
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's and the
-/// disk's, in the order its read lists them.  [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 12] = [
+/// disks', in the order its read lists them.  [`dev_files`] gives those of this machine.
+const DEV_FILES: [&str; 13] = [
     "cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl", "sd0",
+    "sd1",
 ];
 
-/// The files `/dev` holds here: the disk's directory is there only with a disk.
+/// The files `/dev` holds here: a disk's directory is there only with the disk.
 fn dev_files() -> &'static [&'static str] {
-    let has_disk = libr9::path_stat("#S/sd0").is_ok();
-    &DEV_FILES[..DEV_FILES.len() - usize::from(!has_disk)]
+    let absent = ["#S/sd0", "#S/sd1"].iter().filter(|disk| libr9::path_stat(disk).is_err()).count();
+    &DEV_FILES[..DEV_FILES.len() - absent]
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 34] = [
+const BOOT_PROGRAMS: [&str; 35] = [
     "basename",
     "bind",
     "cat",
     "cp",
     "date",
+    "diskfs",
     "echo",
     "ed",
     "fbflip",
@@ -178,8 +184,8 @@ const ONE_RECORD_LEN: usize = 100;
 
 /// The directories the root holds, in the order the root's read lists
 /// them.
-const ROOT_DIRS: [&str; 10] =
-    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc"];
+const ROOT_DIRS: [&str; 11] =
+    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc", "n"];
 
 /// The prefix the echo writes before each line it reads from descriptor
 /// 0.
@@ -198,6 +204,11 @@ const LEFT_PAUSE_MS: u64 = 10;
 extern "C" fn main() {
     if libr9::args().any(|arg| arg == vectors::NEW) {
         vectors::check_new();
+    }
+    if let Some(dir) = libr9::flags().operands().next() {
+        commands::check_in(dir);
+        libr9::println!("selftest: commands ok in {dir}");
+        return;
     }
     let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
@@ -276,6 +287,7 @@ fn check_all() {
     interrupt::check();
     notes::check(own);
     commands::check();
+    diskfs::check();
     shell::check();
     scripts::check();
     segments::check();
@@ -1186,9 +1198,10 @@ const RECORD_LEN: usize = 100;
 const RECORD_CHILDREN: usize = 7;
 const RECORDS_PER_CHILD: usize = 120;
 
-/// The number of pipes whose descriptors fit in a group beside selftest's own three, one
-/// descriptor staying free.
-const PIPES_PER_GROUP: usize = 30;
+/// The number of pipes, and of copies of a descriptor, that fit in a group beside selftest's
+/// own three, one descriptor staying free.  Pipes alone would, but other processes have some.
+const PIPES_PER_GROUP: usize = 28;
+const COPIES_PER_GROUP: usize = 4;
 
 /// The number of pipes the parent holds in the check that uses them all;
 /// its child makes the rest.
@@ -1579,10 +1592,17 @@ fn check_pipe_descriptors_run_out() {
     for _ in 0..2 {
         let mut pipes = [(0, 0); PIPES_PER_GROUP];
         make_pipes(&mut pipes);
+        let copies = [(); COPIES_PER_GROUP].map(|()| match libr9::dup(0, -1) {
+            Some(fd) => fd,
+            None => libr9::exits("selftest: a copy that should fit failed"),
+        });
         check_pipe_refused("bad file descriptor");
         match libr9::dup(0, -1) {
             Some(fd) if libr9::close(fd) => {}
             _ => libr9::exits("selftest: a refused pipe kept a descriptor"),
+        }
+        if !copies.into_iter().all(libr9::close) {
+            libr9::exits("selftest: the close of a copy failed");
         }
         close_pipes(&pipes);
     }

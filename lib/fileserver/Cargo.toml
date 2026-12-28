@@ -1,5 +1,5 @@
 [package]
-name = "diskfs"
+name = "fileserver"
 version = "0.1.0"
 edition = "2024"
 
@@ -7,4 +7,5 @@ edition = "2024"
 ninep = { path = "../ninep" }
 
 [dev-dependencies]
+diskfs = { path = "../diskfs" }
 memfs = { path = "../memfs" }

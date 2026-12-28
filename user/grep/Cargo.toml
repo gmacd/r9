@@ -5,4 +5,4 @@ edition = "2024"
 
 [dependencies]
 libr9 = { path = "../libr9" }
-regexp = { path = "../../regexp" }
+regexp = { path = "../../lib/regexp" }
