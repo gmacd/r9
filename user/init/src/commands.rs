@@ -7,6 +7,7 @@ use crate::harness::{capture, expect, read_file, remove_all, write_file};
 pub fn check() {
     check_wc();
     check_mkdir();
+    check_rm();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -80,4 +81,68 @@ fn check_mkdir() {
 
     remove_all(&["/tmp/mkdir-a/c/d", "/tmp/mkdir-a/c", A, B, FILE]);
     libr9::println!("mkdir: ok");
+}
+
+/// What `rm` removes, what it refuses, and what `-f` and `-r` do.
+fn check_rm() {
+    const RM: &str = "/boot/bin/rm";
+    const A: &str = "/tmp/rm-a";
+    const B: &str = "/tmp/rm-b";
+    const NONE: &str = "/tmp/rm-none";
+    const DIR: &str = "/tmp/rm-dir";
+    const FILE: &str = "/tmp/rm-dir/one";
+    const TREE: &str = "/tmp/rm-tree";
+    const DEEP: &str = "/tmp/rm-tree/one/two/three";
+    let made = |path| {
+        let dir = libr9::create(path, libr9::OREAD, libr9::DMDIR | 0o755);
+        expect(dir.is_some_and(libr9::close), "rm's check could not make a directory");
+    };
+    let gone = |path| libr9::path_stat(path).is_err_and(|err| err.is_not_found());
+
+    write_file(A, b"a");
+    capture(RM, &[A], b"").expect_ok("");
+    expect(gone(A), "rm left the file");
+    write_file(A, b"a");
+    write_file(B, b"b");
+    capture(RM, &[A, B], b"").expect_ok("");
+    expect(gone(A) && gone(B), "rm left the two files");
+
+    write_file(A, b"a");
+    let missing = "rm: /tmp/rm-none: file does not exist\n";
+    capture(RM, &[NONE, A], b"").expect_error("", missing, "file does not exist");
+    expect(gone(A), "rm stopped at the missing file");
+    capture(RM, &["-f", NONE], b"").expect_ok("");
+
+    made(DIR);
+    capture(RM, &[DIR], b"").expect_ok("");
+    expect(gone(DIR), "rm left the empty directory");
+    made(DIR);
+    write_file(FILE, b"x");
+    let errors = "rm: /tmp/rm-dir: directory not empty\n";
+    capture(RM, &[DIR], b"").expect_error("", errors, "directory not empty");
+    capture(RM, &["-f", DIR], b"").expect_error("", errors, "directory not empty");
+
+    made(TREE);
+    made("/tmp/rm-tree/one");
+    made("/tmp/rm-tree/one/two");
+    made(DEEP);
+    write_file("/tmp/rm-tree/f1", b"1");
+    write_file("/tmp/rm-tree/one/f2", b"2");
+    write_file("/tmp/rm-tree/one/two/f3", b"3");
+    write_file("/tmp/rm-tree/one/two/three/f4", b"4");
+    capture(RM, &["-r", TREE], b"").expect_ok("");
+    expect(gone(TREE), "rm -r left the tree");
+
+    write_file(B, b"b");
+    capture(RM, &["-r", B], b"").expect_ok("");
+    expect(gone(B), "rm -r left the plain file");
+
+    let usage = "usage: rm [-fr] file ...\n";
+    let wrong: [&[&str]; 2] = [&[], &["-z", A]];
+    for args in wrong {
+        capture(RM, args, b"").expect_error("", usage, "usage");
+    }
+
+    remove_all(&[FILE, DIR]);
+    libr9::println!("rm: ok");
 }

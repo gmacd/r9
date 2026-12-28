@@ -48,6 +48,7 @@ ramfs: unmount ok
 ramfs: posted ok
 wc: ok
 mkdir: ok
+rm: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old
