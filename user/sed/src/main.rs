@@ -16,7 +16,8 @@
 //!
 //! The files that the script writes are emptied before the first line is read, so one
 //! that is also read has nothing in it.  One that cannot be created, or a write that
-//! fails, ends the program with the error.
+//! fails, ends the program with the error.  They stay open, so a script can write no more
+//! than a process has descriptors for.  A directory that `r` names has nothing in it.
 
 #![no_std]
 #![no_main]
@@ -178,7 +179,11 @@ impl Files for Named {
     }
 
     fn read(&mut self, name: &str, output: &mut dyn Sink) {
-        let Ok(mut input) = Input::open(name) else { return };
+        let Ok(file) = File::open(name, libr9::OREAD) else { return };
+        if file.stat().is_ok_and(|stat| stat.is_dir()) {
+            return;
+        }
+        let mut input = Input::new(file);
         while let Ok(Some(block)) = input.block() {
             output.write(block);
         }

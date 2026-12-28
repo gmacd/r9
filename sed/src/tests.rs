@@ -86,7 +86,7 @@ impl Files for Memory {
 }
 
 fn run(flags: &str, script: &[u8], input: &[u8]) -> Result<Vec<u8>, Error> {
-    run_with(flags, script, input, &mut Memory::new(), usize::MAX)
+    run_with(flags, script, input, &mut Memory::new(), None)
 }
 
 fn run_with(
@@ -94,7 +94,7 @@ fn run_with(
     script: &[u8],
     input: &[u8],
     files: &mut Memory,
-    work: usize,
+    work: Option<usize>,
 ) -> Result<Vec<u8>, Error> {
     let options = Options { quiet: flags.contains('n'), global: flags.contains('g') };
     let mut written = Written { bytes: Vec::new(), limit: 1 << 20 };
@@ -556,7 +556,20 @@ fn errors() {
         ("tb\n:a", "line 1: undefined label: b"),
         ("b a b;p\n:a", "line 1: undefined label: a b"),
         ("b #x", "line 1: undefined label: #x"),
-        ("{:a}", "line 1: unmatched {"),
+        (":a;:a", "line 1: duplicate label: a"),
+        (":a}", "line 1: unmatched }"),
+        (":;p", "line 1: missing label"),
+        ("{:}", "line 1: missing label"),
+        ("{:a", "line 1: unmatched {"),
+        (":x # note\nbx", "line 2: undefined label: x"),
+        (":x y;bx", "line 1: undefined label: x"),
+        ("t # note", "line 1: undefined label: # note"),
+        ("N N", "line 1: extra text after N"),
+        ("Dp", "line 1: extra text after D"),
+        ("P,", "line 1: extra text after P"),
+        ("g x", "line 1: extra text after g"),
+        ("s/a/b/w ", "line 1: missing blank and file name after w"),
+        ("s/a/b/ww", "line 1: missing blank and file name after w"),
         ("b}", "line 1: unmatched }"),
         ("ba;z", "line 1: unknown function: z"),
         ("r", "line 1: missing blank and file name after r"),
@@ -681,8 +694,8 @@ fn branches() {
         ("n", " b  x \np\n:\t x ", "a\n", ""),
         ("n", "b a b;p\n:a b\n=", "a\n", "1\n"),
         ("n", "bé\np\n:é", "a\n", ""),
-        ("n", ":a;p", "a\n", ""),
-        ("n", ":a#}\np", "a\n", "a\n"),
+        ("n", ":a;p", "a\n", "a\n"),
+        ("n", "{:a#};p;b\nba#", "a\n", "a\n"),
         ("n", &long, "a\n", ""),
         ("", "bx\ns/a/b/\n:x\ns/a/c/", "a\n", "c\n"),
         ("n", "bx\n2{p\n:x\n=\n}", "a\n", "1\n"),
@@ -705,6 +718,9 @@ fn branches() {
         ("", ":a\n/\\\\$/{N;s/\\\\\\n//;ba\n}", "a\\\nb\\\nc\nd\n", "abc\nd\n"),
         ("", ":a\n/\\\\$/{N;s/\\\\\\n//;ba\n}", "a\\\n", "a\\\n"),
         ("", ":a\n$!{N;ba};s/\\n/,/g", "a\nb\nc\n", "a,b,c\n"),
+        ("", ":a;N;$!ba;s/\\n/ /g", "a\nb\nc\n", "a b c\n"),
+        ("", "$!{:a;N;$!ba};s/\\n/ /g", "a\nb\nc\n", "a b c\n"),
+        ("n", "bx;p;:\t x \t;=", "a\n", "1\n"),
         ("", ":a\ns/([0-9])([0-9][0-9][0-9])($|,)/\\1,\\2\\3/;ta", "1234567\n", "1,234,567\n"),
         ("", "/\\n/!G;s/(.)(.*\\n)/&\\2\\1/;//D;s/\\n//", "abc\nde\n", "cba\ned\n"),
     ]);
@@ -740,6 +756,156 @@ fn reading_files() {
     ]);
 }
 
+/// What the manual says of these functions, and of them with the others.
+#[test]
+fn manual() {
+    let rows: &[(&str, &[u8], &[u8], &[u8])] = &[
+        ("", b"G", b"a\nb\n", b"a\n\nb\n\n"),
+        ("", b"H;x", b"a\nb\n", b"\na\na\nb\n"),
+        ("", b"x", b"a\nb\nc\n", b"\na\nb\n"),
+        ("", b"g", b"a\nb\n", b"\n\n"),
+        ("", b"h;G", b"a\n", b"a\na\n"),
+        ("", b"1h;2g;3G", b"1\n2\n3\n", b"1\n1\n3\n1\n"),
+        ("", b"x;p;x", b"a\nb\n", b"\na\n\nb\n"),
+        ("", b"H;$!d;x", b"1\n2\n3\n", b"\n1\n2\n3\n"),
+        ("", b"H;$!d;g;s/\\n/,/g", b"1\n2\n3\n", b",1,2,3\n"),
+        ("", b"1!G;h;$!d", b"1\n2\n3\n", b"3\n2\n1\n"),
+        ("n", b"1!G;h;$p", b"1\n2\n3", b"3\n2\n1\n"),
+        ("", b"G;h", b"a\nb\n", b"a\n\nb\na\n\n"),
+        ("", b"$!{h;d};G", b"1\n2\n", b"2\n1\n"),
+        ("", b"x;$G", b"1\n2\n3\n", b"\n1\n2\n3\n"),
+        ("", b"1{h;d};g", b"1\n2\n3\n", b"1\n1\n"),
+        ("n", b"$!{h;d};x;p", b"1\n2\n3\n", b"2\n"),
+        ("n", b"$!{h;d};x;p", b"1\n", b"\n"),
+        ("n", b"x;$p", b"1\n2\n3\n", b"2\n"),
+        ("", b"h;s/a/b/;x;G", b"a\n", b"a\nb\n"),
+        ("", b"1h;1H;1H;$!d;x", b"a\nb\n", b"a\na\na\n"),
+        ("", b"/a/,/c/{H;d};x", b"a\nb\nc\nd\ne\n", b"\na\nb\nc\nd\n"),
+        ("", b"H;$!d;x", b"\xff\n\xfe\xc3\n", b"\n\xff\n\xfe\xc3\n"),
+        ("", b"1!G;h;$!d", b"\xff\n\x80b\n", b"\x80b\n\xff\n"),
+        ("", b"h;s/a/b/;G", b"\xffa\xfe\n", b"\xffb\xfe\n\xffa\xfe\n"),
+        ("", b"$!N;P;D", b"\xff\n\xfe\n\x00\n", b"\xff\n\xfe\n\x00\n"),
+        ("", b"G;s/\\n/|/g;x;G", b"\xe2\x82\n", b"\n\xe2\x82|\n"),
+        ("", b"N;s/\\n/,/", b"1\n2\n3\n4\n", b"1,2\n3,4\n"),
+        ("", b"N;s/\\n/,/", b"1\n2\n3\n", b"1,2\n3\n"),
+        ("n", b"N;p", b"1\n2\n3\n", b"1\n2\n"),
+        ("n", b"$!N;p", b"1\n2\n3\n", b"1\n2\n3\n"),
+        ("", b"N;N;s/\\n/,/g", b"1\n2\n3\n4\n5\n", b"1,2,3\n4\n5\n"),
+        ("", b"N;=", b"1\n2\n3\n4\n", b"2\n1\n2\n4\n3\n4\n"),
+        ("", b"N;$!d", b"1\n2\n3\n4\n", b"3\n4\n"),
+        ("", b"N;$!d", b"1\n2\n3\n", b"3\n"),
+        ("", b"N;s/^/x/", b"1\n", b"1\n"),
+        ("", b"1{\na\\\nT\nN\n}", b"1\n2\n3\n", b"T\n1\n2\n3\n"),
+        ("", b"a\\\nT\nN", b"1\n", b"1\nT\n"),
+        ("", b"i\\\nT\nN", b"1\n2\n", b"T\n1\n2\n"),
+        ("", b"N;a\\\nT", b"1\n2\n", b"1\n2\nT\n"),
+        ("", b"N;i\\\nT", b"1\n2\n", b"T\n1\n2\n"),
+        ("", b"N;N;D", b"1\n2\n3\n4\n", b"2\n3\n4\n"),
+        ("", b"2q;N", b"1\n2\n3\n4\n", b"1\n2\n3\n4\n"),
+        ("", b"N;2q", b"1\n2\n3\n4\n", b"1\n2\n"),
+        ("", b"N;q", b"1\n2\n3\n", b"1\n2\n"),
+        ("", b"G;q", b"1\n2\n", b"1\n\n"),
+        ("n", b"G;q", b"1\n2\n", b""),
+        ("", b"N;/1\\n2/d", b"1\n2\n3\n4\n", b"3\n4\n"),
+        ("", b"N;n;d", b"1\n2\n3\n4\n", b"1\n2\n4\n"),
+        ("", b"N;P;d", b"1\n2\n3\n4\n", b"1\n3\n"),
+        ("", b"N", b"\n\n", b"\n\n"),
+        ("", b"N;c\\\nT", b"1\n2\n3\n", b"T\n3\n"),
+        ("", b"1,2{n;s/^/x/}", b"1\n2\n3\n", b"1\nx2\n3\n"),
+        ("", b"2,3{N;s/\\n/,/}", b"1\n2\n3\n4\n5\n", b"1\n2,3\n4\n5\n"),
+        ("", b"/b/,/d/{N;s/\\n/,/}", b"a\nb\nc\nd\ne\nf\n", b"a\nb,c\nd,e\nf\n"),
+        ("", b"/b/,/c/{N;s/\\n/,/}", b"a\nb\nc\nd\n", b"a\nb,c\nd\n"),
+        ("", b"/b/,/c/{$!N;s/\\n/,/;s/$/!/}", b"a\nb\nc\nd\n", b"a\nb,c!\nd!\n"),
+        ("", b"2,3{N;c\\\nT\n}", b"1\n2\n3\n4\n", b"1\nT\n4\n"),
+        ("", b"N;2,4c\\\nT", b"1\n2\n3\n4\n5\n6\n", b"T\n5\n6\n"),
+        ("", b"N;2,3c\\\nT", b"1\n2\n3\n4\n5\n6\n", b"T\n3\n4\n5\n6\n"),
+        ("", b"1,3{N;N;N;c\\\nT\n}", b"1\n2\n3\n4\n5\n", b"T\n5\n"),
+        ("", b"2,4!{N;s/\\n/,/}", b"1\n2\n3\n4\n5\n6\n", b"1,2\n3,4\n5,6\n"),
+        ("", b"$!N;$!d", b"1\n2\n3\n4\n5\n", b"5\n"),
+        ("", b"D", b"1\n2\n", b""),
+        ("", b"N;D", b"1\n2\n3\n", b"3\n"),
+        ("", b"$!N;D", b"1\n2\n3\n", b""),
+        ("", b"$!N;$!D", b"1\n2\n3\n4\n", b"3\n4\n"),
+        ("", b"$!N;P;D", b"1\n2\n3\n", b"1\n2\n3\n"),
+        ("", b"N;P;D", b"1\n2\n3\n", b"1\n2\n3\n"),
+        ("", b"/^$/{N;/^\\n$/D}", b"a\n\n\n\nb\n", b"a\n\nb\n"),
+        ("", b"/^$/{N;/^\\n$/D}", b"a\n\n\n", b"a\n\n"),
+        ("", b"s/^/x/;N;D", b"1\n2\n3\n", b"x3\n"),
+        ("", b"=;N;D", b"1\n2\n3\n", b"1\n2\n3\n3\n"),
+        ("", b"1{N;D}", b"1\n2\n", b"2\n"),
+        ("", b"s/,/\\\n/;P;D", b"a,b,c\n", b"a\nb\nc\n"),
+        ("", b"a\\\nT\nN\nD", b"1\n2\n", b"T\n2\nT\n"),
+        ("", b"s/,/\\\n/\na\\\nT\nP\nD", b"a,b\n", b"a\nT\nb\nT\n"),
+        ("", b"/a/,/c/{s/,/\\\n/;P;D}", b"a,c\nx\n", b"a\nc\nx\n"),
+        ("", b"1,1{s/,/\\\n/;P;D}", b"a,b\nx\n", b"a\nb\nx\n"),
+        ("", b"1,2{s/,/\\\n/;P;D};s/^/x/", b"a,b\nc,d\ne,f\n", b"a\nb\nc\nxd\nxe,f\n"),
+        ("", b"$s/,/\\\n/;$P;D", b"a,b\nc,d\n", b"c\nd\n"),
+        ("", b"P", b"1\n", b"1\n1\n"),
+        ("n", b"N;P", b"1\n2\n3\n4\n", b"1\n3\n"),
+        ("n", b"G;P", b"a\n", b"a\n"),
+        ("n", b"g;P", b"a\n", b"\n"),
+        ("n", b"$!N;P", b"1\n2\n3\n", b"1\n3\n"),
+        ("", b"b\ns/a/b/", b"a\n", b"a\n"),
+        ("", b":a\ns/x/y/\nta", b"xxx\n", b"yyy\n"),
+        ("", b"s/a/b/;t;s/^/x/", b"a\nc\n", b"b\nxc\n"),
+        ("", b"s/a/b/\nt x\ns/^/1/\n: x\ns/$/2/", b"a\nc\n", b"b2\n1c2\n"),
+        ("", b"/a/bx;s/^/1/;:x", b"a\nc\n", b"a\n1c\n"),
+        ("", b"s/a/b/\nt x\n:x\nt y\ns/$/!/\n:y", b"a\n", b"b!\n"),
+        ("", b"1s/a/b/\n2t\ns/$/!/", b"a\nc\n", b"b!\nc!\n"),
+        ("", b"s/a/b/\nn\nt\ns/$/!/", b"a\nc\n", b"b\nc\n"),
+        ("", b"s/a/b/;N;t;s/$/!/", b"a\nc\n", b"b\nc\n"),
+        ("", b"/^b/t\ns/x/\\\n/\nD", b"axb\n", b"b\n"),
+        ("", b"s/a/b/;s/z/y/;t;s/$/!/", b"a\nc\n", b"b\nc!\n"),
+        ("", b"bx\n/z/{\n:x\ns/^/X/\n}", b"a\n", b"Xa\n"),
+        ("", b"/a/{\nby\n}\ns/^/X/\n:y", b"a\nc\n", b"a\nXc\n"),
+        ("", b"2b\n1,2s/^/x/", b"1\n2\n3\n", b"x1\n2\n3\n"),
+        ("", b"/b/b\n/a/,/b/s/^/x/", b"a\nb\nc\n", b"xa\nb\nxc\n"),
+        ("", b":a\n1,3s/^/x/\n/^xx/!ba", b"1\n2\n", b"xx1\nxx2\n"),
+        ("", b":a\n/\\\\$/{\nN\ns/\\\\\\n//\nba\n}", b"a\\\nb\\\nc\nd\n", b"abc\nd\n"),
+        ("", b":a\n/\\\\$/{\nN\ns/\\\\\\n//\nba\n}", b"a\\\n", b"a\\\n"),
+        ("", b":a;N;$!ba;s/\\n/ /g", b"1\n2\n3\n", b"1 2 3\n"),
+        ("", b":a\n$!{N\nba\n}\ns/\\n/+/g", b"1\n2\n3\n", b"1+2+3\n"),
+        ("", b":a;$!{N;ba};s/\\n/+/g", b"1\n2\n3\n", b"1+2+3\n"),
+        ("", b"/a/{s/a/b/;bx};s/$/!/\n:x", b"a\nc\n", b"b\nc!\n"),
+        ("", b"$!b;s/^/L/", b"1\n2\n", b"1\nL2\n"),
+        ("", b":a;s/^.$/0&/;ta", b"5\n", b"05\n"),
+        ("", b"/a/!b;s/$/!/", b"a\nc\n", b"a!\nc\n"),
+        ("", b"{:a;s/x/y/;ta}", b"xx\n", b"yy\n"),
+        ("", b" : a b ; s/x/y/ ; t a b ; p", b"xx\n", b"yy\nyy\n"),
+        ("", b"{:a};ba;:b", b"", b""),
+        ("", b"/^$/!{H;$!d};x;s/\\n/ /g", b"a\nb\n\nc\n", b" a b\n c\n"),
+        ("", b"r two", b"a\n", b"a\n1\n2\n"),
+        ("", b"r none", b"a\n", b"a\n"),
+        ("", b"a\\\nT\nr two", b"a\n", b"a\nT\n1\n2\n"),
+        ("", b"r two\na\\\nT", b"a\n", b"a\n1\n2\nT\n"),
+        ("", b"r two\nN", b"a\nb\n", b"1\n2\na\nb\n"),
+        ("", b"r two\nn", b"a\nb\n", b"a\n1\n2\nb\n"),
+        ("", b"r two\nd", b"a\nb\n", b"1\n2\n1\n2\n"),
+        ("", b"r two\nq", b"a\nb\n", b"a\n1\n2\n"),
+        ("n", b"$r two", b"a\nb\n", b"1\n2\n"),
+        ("", b"r bare\na\\\nT", b"a\n", b"a\nxT\n"),
+        ("", b"r two\nr bare\nr two", b"a\n", b"a\n1\n2\nx1\n2\n"),
+        ("", b"r two;p", b"a\n", b"a\n"),
+        ("", b"{r two\n}", b"a\n", b"a\n1\n2\n"),
+        ("", b"r  two", b"a\n", b"a\nspace\n"),
+        ("", b"r two\nc\\\nT", b"a\n", b"T\n1\n2\n"),
+        ("", b"r two\nN\nN", b"a\nb\n", b"1\n2\na\nb\n"),
+        ("", b"/a/r two\n$!N\nP\nD", b"a\nb\n", b"1\n2\na\nb\n"),
+        ("", b"N;2,3c\\\nT", b"1\n2\n", b"T\n"),
+        ("", b"N;2,3c\\\nT", b"1\n2\n3\n", b"T\n3\n"),
+        ("n", b"N;2,3c\\\nT", b"1\n2\n3\n", b"T\n"),
+        ("", b"n;2,3c\\\nT", b"1\n2\n3\n4\n5\n", b"1\n3\nT\n4\n5\n"),
+        ("", b"N;/2/,3c\\\nT", b"1\n2\n3\n2\n5\n", b"T\nT\n5\n"),
+        ("", b"$b;2,9c\\\nT", b"1\n2\n3\n", b"1\nT\n3\n"),
+        ("", b"3q;2,9c\\\nT", b"1\n2\n3\n4\n", b"1\n3\n"),
+        ("", b"N;2,3!c\\\nT", b"1\n2\n3\n4\n5\n6\n", b"1\n2\nT\nT\n"),
+        ("", b"s/,/\\\n/;/\\n/{P;D};1,9c\\\nT", b"1\na,b\n", b"a\nT\n"),
+        ("", b"2,9{c\\\nT\n}", b"1\n2\n3\n", b"1\nT\nT\n"),
+        ("", b"a\\\nA\n1,2c\\\nT", b"1\n2\n", b"A\nT\nA\n"),
+    ];
+    check(rows);
+}
+
 /// Rows of flags, script, input, output, and the files that are then different from
 /// those of [`Memory::new`].
 #[test]
@@ -767,6 +933,21 @@ fn writing_files() {
         ("", "w two\nd\nr two", "a\n", "", &[("two", "a\n")]),
         ("", "r two\nw two", "a\n", "a\na\n", &[("two", "a\n")]),
         ("n", "h;G;w o\nx;w o", "a\n", "", &[("o", "a\na\na\n")]),
+        ("", "w o", "a\nb", "a\nb\n", &[("o", "a\nb\n")]),
+        ("", "/z/w o", "a\n", "a\n", &[("o", "")]),
+        ("", "w o", "", "", &[("o", "")]),
+        ("", "w o\ns/a/b/w o", "a\nc\n", "b\nc\n", &[("o", "a\nb\nc\n")]),
+        ("", "s/a/b/pw o", "a\n", "b\nb\n", &[("o", "b\n")]),
+        ("", "s/a/b/gpw o\nw o", "aa\n", "bb\nbb\n", &[("o", "bb\nbb\n")]),
+        ("", "N;w o", "1\n2\n", "1\n2\n", &[("o", "1\n2\n")]),
+        ("", "N;w o", "1\n", "1\n", &[("o", "")]),
+        ("", "w o\nd", "1\n", "", &[("o", "1\n")]),
+        ("", "1,2w o", "1\n2\n3\n", "1\n2\n3\n", &[("o", "1\n2\n")]),
+        ("", "{w o\n}", "1\n", "1\n", &[("o", "1\n")]),
+        ("", "s/a/b/w o;p", "a\n", "b\n", &[("o;p", "b\n")]),
+        ("", "w o\nr o", "a\nb\n", "a\na\nb\na\nb\n", &[("o", "a\nb\n")]),
+        ("", "/b/w o\n$!N;P;D", "a\nb\nc\n", "a\nb\nc\n", &[("o", "b\n")]),
+        ("", "w o\nq", "a\nb\n", "a\n", &[("o", "a\n")]),
         ("n", "1w o\n1w p\n2w o", "a\nb\n", "", &[("o", "a\nb\n"), ("p", "a\n")]),
     ];
     for (flags, script, input, output, files) in rows {
@@ -775,7 +956,7 @@ fn writing_files() {
             expected.set(name, data.as_bytes());
         }
         let mut memory = Memory::new();
-        let written = run_with(flags, script.as_bytes(), input.as_bytes(), &mut memory, usize::MAX);
+        let written = run_with(flags, script.as_bytes(), input.as_bytes(), &mut memory, None);
         let written = written.unwrap_or_else(|err| panic!("{script:?}: {err}"));
         assert_eq!(String::from_utf8_lossy(&written), *output, "{script:?}");
         memory.files.sort();
@@ -962,7 +1143,8 @@ fn any_bytes_are_safe() {
                 _ => LIKELY[random.below(LIKELY.len())],
             })
             .collect();
-        right += usize::from(run_with("", &script, FUZZ_INPUT, &mut Memory::new(), WORK).is_ok());
+        right +=
+            usize::from(run_with("", &script, FUZZ_INPUT, &mut Memory::new(), Some(WORK)).is_ok());
     }
     assert!(right > 0);
 }
@@ -975,7 +1157,7 @@ fn right_scripts_run() {
     for _ in 0..rounds {
         let script = random.script();
         let flags = random.pick(&["", "n", "g", "gn"]);
-        match run_with(flags, script.as_bytes(), FUZZ_INPUT, &mut Memory::new(), WORK) {
+        match run_with(flags, script.as_bytes(), FUZZ_INPUT, &mut Memory::new(), Some(WORK)) {
             Ok(_) => {}
             Err(err) if err.message() == TOO_MUCH_WORK => looping += 1,
             Err(err) => panic!("{script:?}: {err}"),

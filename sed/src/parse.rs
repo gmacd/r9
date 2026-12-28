@@ -156,8 +156,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// The text up to the end of a label, without the blanks around it.
+    fn label_name(&mut self) -> &'a [u8] {
+        self.rest_until(b"\n;}").trim_ascii()
+    }
+
     fn label(&mut self) -> Result<(), Error> {
-        let label = self.rest_until(b"\n").trim_ascii();
+        let label = self.label_name();
         if label.is_empty() {
             return Err(self.error("missing label"));
         }
@@ -174,7 +179,7 @@ impl<'a> Parser<'a> {
     /// Read the label of the next command, and return where that goes to until the
     /// label is found.
     fn branch(&mut self) -> usize {
-        let label = self.rest_until(b"\n;}").trim_ascii();
+        let label = self.label_name();
         self.branches.push(Branch { label, index: self.commands.len(), start: self.start });
         0
     }

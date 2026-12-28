@@ -19,6 +19,8 @@
 //!   look for the first again.  The second is not tried on the line the range starts
 //!   at, but when it is a number not beyond that line, the range is that one line.
 //! - `!` selects the other lines.
+//! - A range that `n` or `N` reads past the end of is over.  The text of its `c` is then
+//!   written when the `c` is next come to, or at the end of the input.
 //!
 //! | function | what it does |
 //! |---|---|
@@ -57,9 +59,9 @@
 //! before it.  In the lists of `y`, `\n` is a newline, and `\` before any other
 //! character is that character.
 //!
-//! A label is the rest of the line after `:`, a `;` too, so the next command is on the
-//! next line; after `b` and `t` it ends before a `;` or a `}`.  Blanks around it do not
-//! count.  It has at most 64 bytes.
+//! A label, after `:` as after `b` and `t`, ends before a `;` or a `}` or at the end of
+//! the line, and may hold anything else, a `#` too.  Blanks around it do not count.  It
+//! has at most 64 bytes.
 //!
 //! The name of a file is the rest of the line after exactly one blank.  The files that
 //! a script writes, at most 120, are all emptied, or created, before a line is read.
@@ -235,14 +237,14 @@ impl Script {
         output: &mut dyn Sink,
         files: &mut dyn Files,
     ) -> Result<(), Error> {
-        self.run_within(usize::MAX, input, output, files)
+        self.run_within(None, input, output, files)
     }
 
-    /// Run the script, or give up once its commands have gone over `work` bytes, where
-    /// each command counts as one more.
+    /// Run the script, or give up once its commands have gone over `work` bytes, if that
+    /// is some, where each command counts as one more.
     fn run_within(
         &self,
-        work: usize,
+        work: Option<usize>,
         input: &mut dyn Lines,
         output: &mut dyn Sink,
         files: &mut dyn Files,
@@ -273,8 +275,8 @@ struct Runner<'a> {
     input: &'a mut dyn Lines,
     output: &'a mut dyn Sink,
     files: &'a mut dyn Files,
-    /// What is left of the work the run may do.
-    work: usize,
+    /// What is left of the work the run may do, if there is a limit.
+    work: Option<usize>,
     /// For each command, whether the next line is in the range its addresses began.
     in_range: Vec<bool>,
     /// The number of the last line read.
@@ -310,7 +312,7 @@ enum End {
     Quit,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
     fn run(mut self) -> Result<(), Error> {
         for name in &self.script.files {
             self.files.create(name)?;
@@ -318,6 +320,9 @@ impl Runner<'_> {
         let mut has_line = self.start_cycle()?;
         while has_line {
             let end = self.run_commands()?;
+            if !matches!(end, End::Restarted) {
+                self.end_changes()?;
+            }
             if let End::Reached | End::Quit = end {
                 self.write_unless_quiet();
             }
@@ -354,7 +359,7 @@ impl Runner<'_> {
             }
             match &command.function {
                 Function::Block(_) => {}
-                Function::Append(text) => self.appended.push(Appended::Text(text)),
+                Function::Append(text) => self.append(Appended::Text(text))?,
                 Function::Branch(to) => at = *to,
                 Function::BranchIfSubstituted(to) => {
                     if core::mem::take(&mut self.is_substituted) {
@@ -362,7 +367,7 @@ impl Runner<'_> {
                     }
                 }
                 Function::Change(text) => {
-                    if !is_in_range || self.input.is_last()? {
+                    if !is_in_range {
                         self.output.write(text);
                     }
                     return Ok(End::Deleted);
@@ -406,7 +411,7 @@ impl Runner<'_> {
                     self.output.write(b"\n");
                 }
                 Function::Quit => return Ok(End::Quit),
-                Function::ReadFile(name) => self.appended.push(Appended::File(name)),
+                Function::ReadFile(name) => self.append(Appended::File(name))?,
                 Function::Substitute(substitution) => self.substitute(substitution)?,
                 Function::Transliterate(pairs) => self.transliterate(pairs)?,
                 Function::WriteFile(file) => self.write_file(*file)?,
@@ -416,8 +421,10 @@ impl Runner<'_> {
     }
 
     fn count_work(&mut self) -> Result<(), Error> {
-        let work = 1 + self.pattern.len() + self.hold.len();
-        self.work = self.work.checked_sub(work).ok_or_else(|| Error::new(TOO_MUCH_WORK))?;
+        if let Some(left) = &mut self.work {
+            let work = 1 + self.pattern.len() + self.hold.len();
+            *left = left.checked_sub(work).ok_or_else(|| Error::new(TOO_MUCH_WORK))?;
+        }
         Ok(())
     }
 
@@ -432,17 +439,44 @@ impl Runner<'_> {
     }
 
     /// Whether the line is in a range of the command at the index `at`.  A range that
-    /// ends at a number is also over when `n` has read past that line.
+    /// ends at a number is also over when `n` or `N` has read past that line.
     fn is_in_range(&mut self, at: usize, first: &Address, second: &Address) -> Result<bool, Error> {
         let is_past = matches!(second, Address::Number(number) if *number < self.number);
         if self.in_range[at] && !is_past {
             self.in_range[at] = !self.matches(second)?;
             return Ok(true);
         }
+        if self.in_range[at]
+            && let Some(text) = self.change(at)
+        {
+            self.output.write(text);
+        }
         let is_first = self.matches(first)?;
         let is_only = matches!(second, Address::Number(number) if *number <= self.number);
         self.in_range[at] = is_first && !is_only;
         Ok(is_first)
+    }
+
+    /// The text to write at the end of a range of the command at the index `at`.
+    fn change(&self, at: usize) -> Option<&'a [u8]> {
+        match &self.script.commands[at] {
+            Command { is_negated: false, function: Function::Change(text), .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Write the text of each `c` whose range has not ended when the input has.
+    fn end_changes(&mut self) -> Result<(), Error> {
+        for at in 0..self.in_range.len() {
+            if self.in_range[at]
+                && let Some(text) = self.change(at)
+                && self.input.is_last()?
+            {
+                self.in_range[at] = false;
+                self.output.write(text);
+            }
+        }
+        Ok(())
     }
 
     fn matches(&mut self, address: &Address) -> Result<bool, Error> {
@@ -507,6 +541,13 @@ impl Runner<'_> {
     fn write_pattern(&mut self) {
         self.output.write(&self.pattern);
         self.output.write(b"\n");
+    }
+
+    /// Add to what is written before the next line is read.
+    fn append(&mut self, appended: Appended<'a>) -> Result<(), Error> {
+        self.appended.try_reserve(1).map_err(|_| regexp::Error::NoMemory)?;
+        self.appended.push(appended);
+        Ok(())
     }
 
     fn write_appended(&mut self) {
