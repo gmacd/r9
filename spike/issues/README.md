@@ -56,3 +56,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-22 | No exclusive create | unassigned |
 | S-23 | A kernel device's stat has no device letter and no permissions | unassigned |
 | S-24 | A write tried again after a handled note: shared offsets, and a server saying `interrupted` | unassigned |
+| S-25 | A seek cannot be from the end of a file | unassigned |
