@@ -60,7 +60,7 @@ fn kill_asleep(pid: u64) {
 fn check_pipe() {
     let Some((r, w)) = libr9::pipe() else { libr9::exits("init: a pipe was not made") };
     kill_asleep(child(0, || {
-        libr9::read(r, &mut [0; 8]);
+        let _ = libr9::read(r, &mut [0; 8]);
     }));
     let mut byte = [0];
     let is_whole = libr9::write_all(w, b"x") && libr9::read(r, &mut byte) == Some(1);
@@ -131,7 +131,7 @@ fn check_held() {
             if does_exec {
                 libr9::exec("/mnt/note", &[]);
             } else {
-                libr9::pread(file, &mut [0; 8], 0);
+                let _ = libr9::pread(file, &mut [0; 8], 0);
             }
         });
         expect(libr9::read(held, &mut [0]) == Some(1), "a server held nothing");

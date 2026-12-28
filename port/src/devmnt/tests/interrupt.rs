@@ -109,7 +109,7 @@ fn an_interrupted_request_is_flushed() {
 fn an_interruption_anywhere_leaves_the_session_whole() {
     let _guard = setup();
     for (is_stalled, piece) in [true, false].into_iter().flat_map(|s| [1, 3, 99].map(|p| (s, p))) {
-        for after in 0.. {
+        for after in (0..).step_by(if cfg!(miri) { 7 } else { 1 }) {
             fresh();
             let conn = connection();
             let root = mount(&conn);
@@ -544,7 +544,7 @@ fn an_interrupted_member_is_not_passed_over() {
 #[test]
 fn a_message_that_has_begun_is_read_to_its_end() {
     let _guard = setup();
-    for begun in 1.. {
+    for begun in (1..).step_by(if cfg!(miri) { 4 } else { 1 }) {
         fresh();
         let conn = connection();
         let root = mount(&conn);

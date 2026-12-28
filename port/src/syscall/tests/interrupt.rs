@@ -15,10 +15,10 @@ use crate::testspace;
 
 /// Do `call` in a new process, which is killed at each stop on its way and then
 /// asleep.  The call must fail as interrupted each time.
-fn is_interrupted_at_every_stop(call: impl Fn(&mut [u8], Pid) -> u64) {
+fn is_interrupted_at_every_stop(call: impl Fn(&mut UserPage, Pid) -> u64) {
     let _lock = crate::proc::lock_for_test();
     for after in 0.. {
-        let mut page = [0u8; 2048];
+        let mut page = UserPage::new(2048);
         current_process_with(0, &mut page);
         let me = up().expect("a process");
         set_running(me);
