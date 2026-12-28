@@ -37,7 +37,9 @@
 //! masks from is what the exception return restores; and an [`IrqLock`]
 //! masks interrupts for as long as it is held, so no interrupt can arrive
 //! inside one.  A hold count is not needed: the masking makes the third
-//! condition follow from the first two.
+//! condition follow from the first two.  A process that is woken also marks a
+//! reschedule due when the one that runs has used up a slice before, as
+//! [`RunQueue`](sched::RunQueue) says.
 //!
 //! A user process differs from a kernel process in two ways: it owns an
 //! address space, and the segments that are its fixed view of the user
@@ -113,8 +115,9 @@ pub const NPROC: usize = 64;
 /// process then running has used in the CPU's
 /// [`Mach`](crate::mach::Mach) and marks a reschedule due once the count
 /// reaches this many, and the IRQ return path then preempts the process
-/// then running.  One tick for now, so every tick marks.
-pub const SLICE_TICKS: u64 = 1;
+/// then running.  The first tick may come right after the process starts to run, so with
+/// two it has a whole tick at least.
+pub const SLICE_TICKS: u64 = 2;
 
 /// The process name, in bytes, held in a fixed array.
 const NAME_LEN: usize = 28;
@@ -269,6 +272,8 @@ pub(crate) struct Proc {
     /// one argument this way.  A process made otherwise holds none and
     /// enters with both registers zero, as [`crate::arch::enter_user`] does.
     user_args: Option<(usize, usize)>,
+    /// Whether it has used up a slice, or yielded, and not slept since.
+    is_spent: bool,
     /// The machine's saved user state a child of [`rfork`] enters user
     /// mode from: the parent's register state with the call's return
     /// value zeroed, kept until the process first runs, which frees it.
@@ -361,6 +366,7 @@ impl Proc {
             entry: None,
             user_entry: None,
             user_args: None,
+            is_spent: false,
             user_state: None,
             dying: false,
             notes: None,

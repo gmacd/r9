@@ -365,8 +365,7 @@ pub(crate) fn wake_process(table: &mut proc::Table, pid: Pid) {
             // comment says.
             unsafe { &*point.get() }.clear_sleeper(pid);
         }
-        proc.state = State::Ready;
-        table.runq.push(pid);
+        table.make_ready(idx);
     }
 }
 

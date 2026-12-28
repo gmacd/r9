@@ -5,53 +5,117 @@ use crate::arch::{
     fork_state_free, kstack_release,
 };
 
-/// The FIFO run queue of ready processes: a ring of pids, the oldest at
-/// `head`.  It never holds more than `NPROC` pids, since a process is on
-/// the queue only while its slot exists.
+/// How long a process that has used up its slice waits, in nanoseconds, before it goes
+/// ahead of those that have not.
+pub(super) const PATIENCE_NS: u64 = 100_000_000;
+
+/// The ready processes, in two queues, each the oldest first.  Those that have used up a
+/// slice and not slept since are in `spent`, and run when `fresh` is empty.  So a program
+/// that waits for something runs soon after it comes, whatever else computes.  The
+/// first of `spent` goes ahead once it has waited for [`PATIENCE_NS`], so it always gets on.
+///
+/// A process that holds a lock may be in `spent`, and then keeps who waits for the lock
+/// waiting that long at most for each slice it needs.
 pub(crate) struct RunQueue {
-    procs: [Pid; NPROC],
-    head: usize,
-    pub(super) len: usize,
+    fresh: Ring,
+    spent: Ring,
 }
 
 impl RunQueue {
     pub(super) const fn new() -> RunQueue {
-        RunQueue { procs: [0; NPROC], head: 0, len: 0 }
+        RunQueue { fresh: Ring::new(), spent: Ring::new() }
     }
 
-    pub(crate) fn push(&mut self, pid: Pid) {
+    fn push(&mut self, pid: Pid, is_spent: bool, now: u64) {
+        let ring = if is_spent { &mut self.spent } else { &mut self.fresh };
+        ring.push(pid, now);
+    }
+
+    /// Take the process to run next, and say whether it goes ahead for its long wait.
+    pub(super) fn pop(&mut self, now: u64) -> Option<(Pid, bool)> {
+        let is_due = |since: u64| now.saturating_sub(since) >= PATIENCE_NS;
+        if self.fresh.len > 0 && !self.spent.first_since().is_some_and(is_due) {
+            return self.fresh.pop().map(|pid| (pid, false));
+        }
+        let goes_ahead = self.fresh.len > 0;
+        self.spent.pop().map(|pid| (pid, goes_ahead))
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.fresh.len + self.spent.len
+    }
+}
+
+/// A queue of pids, each with the time it came, the oldest at `head`.  It never holds
+/// more than `NPROC`, since a process is on a queue only while its slot exists.
+struct Ring {
+    procs: [(Pid, u64); NPROC],
+    head: usize,
+    len: usize,
+}
+
+impl Ring {
+    const fn new() -> Ring {
+        Ring { procs: [(0, 0); NPROC], head: 0, len: 0 }
+    }
+
+    fn push(&mut self, pid: Pid, now: u64) {
         debug_assert!(self.len < NPROC);
-        self.procs[(self.head + self.len) % NPROC] = pid;
+        self.procs[(self.head + self.len) % NPROC] = (pid, now);
         self.len += 1;
     }
 
-    pub(super) fn pop(&mut self) -> Option<Pid> {
+    fn first_since(&self) -> Option<u64> {
+        (self.len > 0).then(|| self.procs[self.head].1)
+    }
+
+    fn pop(&mut self) -> Option<Pid> {
         if self.len == 0 {
             return None;
         }
-        let pid = self.procs[self.head];
+        let (pid, _) = self.procs[self.head];
         self.head = (self.head + 1) % NPROC;
         self.len -= 1;
         Some(pid)
     }
 }
 
-/// Put the caller back on the run queue and let the scheduler pick the next
-/// process, which may be the caller again.
+impl Table {
+    /// Make the process in the slot `idx`, which is new or was asleep, ready to run, with
+    /// a whole slice.  When the one that runs now has used up its own, a reschedule is
+    /// due, so that an interrupt that wakes a process returns to that one.
+    pub(crate) fn make_ready(&mut self, idx: usize) {
+        self.queue(idx, false);
+        let running = up().and_then(|pid| self.slot_of(pid)).map(|idx| &self.procs[idx]);
+        if running.is_some_and(|proc| proc.state == State::Running && proc.is_spent) {
+            mach().preempt_due.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Put the process in the slot `idx` on the run queue.
+    fn queue(&mut self, idx: usize, is_spent: bool) {
+        let proc = &mut self.procs[idx];
+        proc.state = State::Ready;
+        proc.is_spent = is_spent;
+        self.runq.push(proc.pid, is_spent, crate::arch::monotonic_ns());
+    }
+}
+
+/// Put the caller back on the run queue, behind every other process there, and let the
+/// scheduler pick the next one, which may be the caller again.
 pub fn yield_now() {
     let pid = up().expect("yield_now: no process to yield");
     TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("yield_now: unknown process");
-        let proc = &mut table.procs[idx];
-        debug_assert!(proc.state == State::Running);
-        proc.state = State::Ready;
-        table.runq.push(pid);
+        debug_assert!(table.procs[idx].state == State::Running);
+        table.queue(idx, true);
     });
     sched();
 }
 
-/// Preempt the running process when the timer tick has marked a reschedule
-/// due: requeue the process and switch to this CPU's scheduler.  The
+/// Preempt the running process when the timer tick or [`Table::make_ready`] has marked a
+/// reschedule due: requeue the process and switch to this CPU's scheduler.  The
 /// machine calls this from the IRQ return path, after the interrupt
 /// handlers have run and the interrupt is ended at the controller; the
 /// module comment says why preemption happens only with a process
@@ -82,10 +146,10 @@ pub fn preempt_check() {
     }
     let requeued = with_table(|table| {
         let idx = table.slot_of(pid).expect("preempt: unknown process");
-        let proc = &mut table.procs[idx];
+        let proc = &table.procs[idx];
         if proc.state == State::Running {
-            proc.state = State::Ready;
-            table.runq.push(pid);
+            let has_used_slice = mach().slice_ticks.load(Ordering::Relaxed) >= SLICE_TICKS;
+            table.queue(idx, proc.is_spent || has_used_slice);
             true
         } else {
             false
@@ -209,21 +273,23 @@ fn exit(pid: Pid) -> ! {
     unreachable!("exit: a dead process was scheduled again");
 }
 
-/// Pop the oldest ready process, mark it running and the current process
+/// Take the next process off the [`RunQueue`], mark it running and the current process
 /// of this CPU, and return its pid, or `None` when the run queue is empty.
 /// A reschedule marked due is cleared here, with the tick count the mark
 /// was built from: a mark left standing names no running process's slice,
 /// and the process just picked runs its own slice of [`SLICE_TICKS`] ticks
-/// before the next tick marks one due.  A process [`kill`] has marked to die
+/// before the next tick marks one due.  One that goes ahead for its long wait is as good
+/// as one that slept, so nothing cuts that slice short.  A process [`kill`] has marked to die
 /// is picked like any other: it may hold locks in the middle of a system
 /// call, so it runs on to its next return to user mode and ends there.
 pub(super) fn pick_next() -> Option<Pid> {
     TABLE.with(|table| {
-        let pid = table.runq.pop()?;
+        let (pid, goes_ahead) = table.runq.pop(crate::arch::monotonic_ns())?;
         let idx = table.slot_of(pid).expect("scheduler: queued process missing");
         let proc = &mut table.procs[idx];
         debug_assert!(proc.state == State::Ready);
         proc.state = State::Running;
+        proc.is_spent &= !goes_ahead;
         mach().current.store(pid, Ordering::Relaxed);
         mach().preempt_due.store(false, Ordering::Relaxed);
         mach().slice_ticks.store(0, Ordering::Relaxed);

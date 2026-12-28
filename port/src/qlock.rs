@@ -265,8 +265,7 @@ impl<T> QLock<T> {
                         return;
                     };
                     if table.procs[idx].state == State::Sleeping {
-                        table.procs[idx].state = State::Ready;
-                        table.runq.push(head);
+                        table.make_ready(idx);
                     }
                 });
             }

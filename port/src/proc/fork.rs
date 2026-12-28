@@ -23,7 +23,6 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
-        proc.state = State::Ready;
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
@@ -48,7 +47,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
-        table.runq.push(pid);
+        table.make_ready(idx);
         pid
     })
 }
@@ -110,7 +109,6 @@ pub fn uproc_args(
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
-        proc.state = State::Ready;
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
         proc.user_entry = Some((entry, sp));
@@ -135,7 +133,7 @@ pub fn uproc_args(
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
-        table.runq.push(pid);
+        table.make_ready(idx);
         pid
     })
 }
@@ -298,7 +296,6 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.pid = pid;
         proc.name = name;
         proc.args = args;
-        proc.state = State::Ready;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;
@@ -323,7 +320,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
-        table.runq.push(pid);
+        table.make_ready(idx);
         Ok(pid)
     });
     match child {

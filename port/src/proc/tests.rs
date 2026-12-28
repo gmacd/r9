@@ -17,7 +17,7 @@ pub(crate) fn set_running(pid: Pid) {
 
 /// Take the oldest process off the run queue.
 pub(crate) fn pop_ready() -> Option<Pid> {
-    with_table(|table| table.runq.pop())
+    with_table(|table| table.runq.pop(0)).map(|(pid, _)| pid)
 }
 
 /// `kproc` gives each process a new pid, a free slot in the ready state
@@ -33,7 +33,7 @@ fn kproc_allocates_slots_and_names() {
     assert_eq!(b, 2);
 
     TABLE.with(|table| {
-        assert_eq!(table.runq.len, 2);
+        assert_eq!(table.runq.len(), 2);
         for (idx, proc) in table.procs.iter().enumerate() {
             match proc.pid {
                 0 => assert_eq!(proc.state, State::Free),
@@ -98,7 +98,7 @@ fn run_queue_is_fifo() {
     assert_eq!(up(), Some(c));
 
     TABLE.with(|table| {
-        assert_eq!(table.runq.len, 0);
+        assert_eq!(table.runq.len(), 0);
         assert_eq!(table.procs[0].state, State::Running);
     });
 
@@ -147,7 +147,7 @@ fn preempt_requeues_a_running_process() {
     with_table(|table| {
         let idx = table.slot_of(a).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
-        assert_eq!(table.runq.len, 2);
+        assert_eq!(table.runq.len(), 2);
     });
     assert_eq!(pick_next(), Some(b));
     assert_eq!(pick_next(), Some(a));
@@ -179,7 +179,7 @@ fn preempt_does_not_requeue_a_sleeping_process() {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Sleeping);
-        assert_eq!(table.runq.len, 0);
+        assert_eq!(table.runq.len(), 0);
     });
 
     reset_for_test();
@@ -208,13 +208,12 @@ fn a_sleeping_process_switches_out_once_after_being_woken() {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Sleeping);
-        assert_eq!(table.runq.len, 0);
+        assert_eq!(table.runq.len(), 0);
     });
 
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
-        table.procs[idx].state = State::Ready;
-        table.runq.push(pid);
+        table.make_ready(idx);
     });
     assert_eq!(pick_next(), Some(pid));
     assert_eq!(up(), Some(pid));
@@ -226,7 +225,7 @@ fn a_sleeping_process_switches_out_once_after_being_woken() {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
-        assert_eq!(table.runq.len, 1);
+        assert_eq!(table.runq.len(), 1);
     });
     assert_eq!(pick_next(), Some(pid));
     assert_eq!(pick_next(), None);
@@ -247,8 +246,7 @@ fn preempt_does_not_queue_a_ready_process_twice() {
     assert_eq!(pick_next(), Some(pid));
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
-        table.procs[idx].state = State::Ready;
-        table.runq.push(pid);
+        table.make_ready(idx);
     });
     mach().preempt_due.store(true, Ordering::Relaxed);
 
@@ -258,7 +256,7 @@ fn preempt_does_not_queue_a_ready_process_twice() {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
-        assert_eq!(table.runq.len, 1);
+        assert_eq!(table.runq.len(), 1);
     });
     assert_eq!(pick_next(), Some(pid));
     assert_eq!(pick_next(), None);
@@ -280,7 +278,7 @@ fn preempt_does_nothing_without_a_process_or_a_mark() {
     TABLE.with(|table| {
         let idx = table.slot_of(a).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
-        assert_eq!(table.runq.len, 1);
+        assert_eq!(table.runq.len(), 1);
     });
 
     assert_eq!(pick_next(), Some(a));
@@ -288,7 +286,7 @@ fn preempt_does_nothing_without_a_process_or_a_mark() {
     TABLE.with(|table| {
         let idx = table.slot_of(a).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Running);
-        assert_eq!(table.runq.len, 0);
+        assert_eq!(table.runq.len(), 0);
     });
 
     reset_for_test();
@@ -849,4 +847,80 @@ fn an_interrupted_wait_collects_nobody() {
             return;
         }
     }
+}
+
+/// Use up the slice of the running process, as ticks do.
+fn use_up_slice() {
+    mach().slice_ticks.store(SLICE_TICKS, Ordering::Relaxed);
+    mach().preempt_due.store(true, Ordering::Relaxed);
+    preempt_check();
+}
+
+/// Put the running process to sleep, as it does itself, and give what runs next.
+fn sleep_and_pick(pid: Pid) -> Option<Pid> {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("it has a slot");
+        table.procs[idx].state = State::Sleeping;
+    });
+    mach().current.store(NO_PROCESS, Ordering::Relaxed);
+    pick_next()
+}
+
+fn wake(pid: Pid) {
+    with_table(|table| crate::sleep::wake_process(table, pid));
+}
+
+/// A process that is woken runs at the next interrupt's end and before those that have
+/// used up their slices, but not in the middle of a slice of one that has not.
+#[test]
+fn a_woken_process_goes_ahead_of_busy_ones() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let [waiter, busy, other] = ["waiter", "busy", "other"].map(|name| kproc(name, noop, 0));
+    assert_eq!(pick_next(), Some(waiter));
+    assert_eq!(sleep_and_pick(waiter), Some(busy));
+
+    wake(waiter);
+    preempt_check();
+    assert_eq!(up(), Some(busy), "its first slice is whole");
+    use_up_slice();
+    assert_eq!(pick_next(), Some(other));
+    use_up_slice();
+    assert_eq!(pick_next(), Some(waiter), "it waits for no second slice");
+
+    assert_eq!(sleep_and_pick(waiter), Some(busy));
+    for next in [other, busy, other] {
+        wake(waiter);
+        preempt_check();
+        assert_eq!(pick_next(), Some(waiter));
+        assert_eq!(sleep_and_pick(waiter), Some(next), "the busy ones take turns");
+    }
+    reset_for_test();
+}
+
+/// A busy process gets a whole slice in every [`PATIENCE_NS`], however many others are
+/// woken.
+#[test]
+fn a_busy_process_waits_no_longer_than_its_patience() {
+    let _guard = lock_for_test();
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let [busy, a, b] = ["busy", "a", "b"].map(|name| kproc(name, noop, 0));
+    assert_eq!(pick_next(), Some(busy));
+    use_up_slice();
+    let mut running = pick_next().expect("a runs");
+    for (now, want) in [(1, b), (sched::PATIENCE_NS - 1, a), (sched::PATIENCE_NS, busy)] {
+        crate::arch::set_test_monotonic_ns(now);
+        let next = sleep_and_pick(running).expect("one is ready");
+        assert_eq!(next, want);
+        wake(running);
+        running = next;
+    }
+    preempt_check();
+    assert_eq!(up(), Some(busy), "its slice is whole");
+    use_up_slice();
+    assert_eq!(pick_next(), Some(b));
+    crate::arch::set_test_monotonic_ns(0);
+    reset_for_test();
 }

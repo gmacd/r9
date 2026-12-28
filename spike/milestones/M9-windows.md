@@ -112,11 +112,9 @@ Limits: 24 windows. A full-screen window at 1920x1080 takes 16.6 MB.
 
 - **Copying is not measured.** Filling the screen takes 1.7 ms on the Pi. Copying it
   from cached memory should take a few, of the 16.7 in a frame. T11 measures it.
-- **One CPU, no priorities.** A program that computes without a pause gets 8.3 ms at a
-  time, so one is bearable and two cost frames. T11 measures it. The answer would be to
-  run a process that wakes before one that used up its slice, or M8.
-- **The 4 ms** are a guess, and a sleep ends on a tick, so they are 4 to 12. T11 tunes
-  it. If that isn't enough, the kernel could time it from the frame signal.
+- **One CPU, no priorities.** This plan took one busy program for bearable. It was not:
+  each process a frame goes through waited behind it. See "Measured".
+- **The 4 ms** hold: every case below has all its frames.
 - **`#g` is open to all.** Good enough for one user.
 
 ## Choices
@@ -132,6 +130,24 @@ Limits: 24 windows. A full-screen window at 1920x1080 takes 16.6 MB.
 - **Two processes and 9P between them**, not threads: r9 has no shared-memory threads,
   and a 9P file needs nothing new.
 - **A frame late rather than torn.** A change shows one to two frames after the flip.
+
+## Measured
+
+On the Pi 500+ at 1920x1080, 2026-12-28, 300 frames of `fbflip` in each window:
+
+| Windows | Composing a frame, mean | Frames a second |
+|---|---|---|
+| One, 960x540 | 0.5 ms | 60 |
+| Two, 960x540 | 2.6 ms | 60 |
+| One, 1920x1080 | 1.9 ms | 60 |
+| Two, 1920x1080 | 6.9 ms | 60 |
+| Two, 960x540, and a third that moves | 4.3 to 5.0 ms | 60 |
+| Two, 960x540, and one busy program | 2.6 ms | 60; 10 and 15 before |
+| Two, 960x540, and two busy programs | 2.6 ms | 60; 7.5 before |
+
+The last two are why the run queue is in two parts: a process that has slept since it
+last used up a slice goes ahead of those that have not, and cuts their slices short. One
+that has waited 100 ms goes ahead of all, for a whole slice. A slice is two ticks.
 
 ## Steps
 
