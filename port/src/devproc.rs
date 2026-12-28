@@ -102,15 +102,20 @@ fn qid_of(pid: Pid, file: File) -> Qid {
     Qid { path: (pid as u64) << FILE_BITS | file as u64, version: 0, ty }
 }
 
-/// The process and the file `chan`, which is not the root, names.  Panics for
-/// a file number [`qid_of`] never gives.
+/// The process and the file `chan`, which is not the root, names.
 fn file_of(chan: &Chan) -> (Pid, File) {
-    let path = chan.qid().path;
+    file_at(chan.qid())
+}
+
+/// The process and the file `qid` is, where the root is the directory of process 0.
+/// Panics for a file number [`qid_of`] never gives.
+fn file_at(qid: Qid) -> (Pid, File) {
+    let path = qid.path;
     let file = match path & ((1 << FILE_BITS) - 1) {
         0 => File::Dir,
         number => {
             let found = FILES.iter().find(|(file, _)| *file as u64 == number);
-            found.expect("file_of: no file has the number").0
+            found.expect("file_at: no file has the number").0
         }
     };
     ((path >> FILE_BITS) as Pid, file)
@@ -232,6 +237,15 @@ impl Dev for Processes {
         let dir = dir_name(pid)?;
         let name = FILES.iter().find(|(other, _)| *other == file).map_or(dir.as_str(), |f| f.1);
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
+    }
+
+    /// Each file goes one way.
+    fn perm(&self, qid: Qid) -> u32 {
+        match file_at(qid).1 {
+            File::Dir => 0o555,
+            file if file.is_written() => 0o222,
+            _ => 0o444,
+        }
     }
 
     /// Open each file the one way it goes.  A create of one that is written

@@ -56,8 +56,8 @@ pub enum Forked {
 /// Buffered output is written first, so that the child has none of it, and an
 /// error the parent has reported is not the child's.
 ///
-/// Without [`RFPROC`] there is no child, and `Forked` has no word for that: such flags
-/// have functions of their own, as [`new_note_group`](crate::new_note_group).
+/// Without [`RFPROC`] there is no child, and the flags change the caller's own groups.
+/// `Forked` has no word for that: [`change_groups`](crate::change_groups) is for it.
 #[must_use]
 pub fn rfork(flags: u64) -> Option<Forked> {
     crate::output::flush();
@@ -402,8 +402,8 @@ pub fn write_all(fd: u64, buf: &[u8]) -> bool {
 
 /// Move the offset of the file the descriptor `fd` names by `offset`,
 /// measured from where `whence` says — [`SEEK_SET`], [`SEEK_CUR`] or
-/// [`SEEK_END`] — returning the new offset, or `None` when the kernel
-/// refuses: the string [`errstr`] carries says why.
+/// [`SEEK_END`], for a file whose device knows its length — returning the new
+/// offset, or `None` when the kernel refuses: the string [`errstr`] carries says why.
 #[must_use]
 pub fn seek(fd: u64, offset: i64, whence: u64) -> Option<u64> {
     // SAFETY: the call is the kernel's convention: the `seek` number in
@@ -651,7 +651,8 @@ const MAX_ARGS: usize = 64;
 /// then `args` — and the kernel opens the file, reads it into its buffer,
 /// builds the new address space, and enters the program.  On success this
 /// never returns: the call comes back only when the kernel refuses — the
-/// path names no file, the file is not an executable image, or the
+/// path names no file, the file is neither an executable image nor a script
+/// whose first line, `#!` and a path, names one, or the
 /// arguments are too many or too long — and the string [`errstr`] carries
 /// says why, leaving the process as it was.  Buffered output is written
 /// first.

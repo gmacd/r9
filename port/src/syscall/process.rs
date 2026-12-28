@@ -23,15 +23,18 @@ pub(super) fn exits(msg: u64, len: u64) -> u64 {
 /// Make a child of the running process with `flags`, from the machine's
 /// handle `frame` to the trap frame of this call, returning the child's
 /// pid, or [`ERR`] when the flags are not the ones [`rfork`] knows or the
-/// child cannot be made: on the second, everything made so far is freed.  With
-/// [`RFNOTEG`] alone it makes no child, and returns 0.
+/// child cannot be made: on the second, everything made so far is freed.  Without
+/// [`RFPROC`] it makes no child, changes the process's own groups, as
+/// [`regroup`](crate::proc::regroup) says, and returns 0.
 pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
     if !rfork_flags_ok(flags) {
         return failed("bad flags");
     }
     if flags & RFPROC == 0 {
-        crate::proc::note::start_group();
-        return 0;
+        return match crate::proc::regroup(flags) {
+            Ok(()) => 0,
+            Err(err) => failed(err),
+        };
     }
     match crate::proc::rfork(flags, frame) {
         Ok(pid) => pid as u64,
@@ -39,15 +42,16 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
     }
 }
 
-/// Whether `flags` names the calls [`rfork`] makes: [`RFNOTEG`] alone, or [`RFPROC`]
-/// set, and nothing but [`RFNOWAIT`], [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`],
-/// [`RFCNAMEG`], [`RFENVG`] and [`RFCENVG`] beside it, and for no group both
-/// its copy and its fresh start.
+/// Whether `flags` names the calls [`rfork`] makes: one or more of [`RFPROC`],
+/// [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
+/// [`RFCENVG`], with [`RFNOWAIT`] only beside [`RFPROC`], and for no group both its
+/// copy and its fresh start.
 pub(super) fn rfork_flags_ok(flags: u64) -> bool {
     const GROUPS: u64 = RFFDG | RFCFDG | RFNAMEG | RFCNAMEG | RFENVG | RFCENVG;
     let both = |copy, clean| flags & copy != 0 && flags & clean != 0;
-    let has_child = flags & RFPROC != 0 && flags & !(RFPROC | RFNOWAIT | RFNOTEG | GROUPS) == 0;
-    (has_child || flags == RFNOTEG)
+    let of_child = if flags & RFPROC != 0 { RFPROC | RFNOWAIT } else { 0 };
+    flags != 0
+        && flags & !(of_child | RFNOTEG | GROUPS) == 0
         && !both(RFFDG, RFCFDG)
         && !both(RFNAMEG, RFCNAMEG)
         && !both(RFENVG, RFCENVG)

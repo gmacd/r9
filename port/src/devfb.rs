@@ -261,6 +261,13 @@ impl Dev for Framebuffer {
         dev::record_with_len(dev::FB, qid, name, file_len(screen::get(), qid)).encode(buf)
     }
 
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        match chan.qid().path {
+            FB_PATH => Ok(file_len(screen::get(), chan.qid())),
+            _ => Err(ERR_UNSUPPORTED),
+        }
+    }
+
     /// `OTRUNC` does nothing, because the screen has the length it has.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         self.open_on(screen::get(), &chan, mode)?;

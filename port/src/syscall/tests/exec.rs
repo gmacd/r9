@@ -100,7 +100,7 @@ fn a_program_comes_from_a_file_server() {
         assert_eq!(live(conn), 1);
         let requests = server(conn, |server| server.requests());
         let reads = requests.iter().filter(|request| request.contains("Read {")).count();
-        assert_eq!(reads, 2 + 3 + 2, "{requests:?}");
+        assert_eq!(reads, 1 + 3 + 2, "{requests:?}");
     });
 }
 
@@ -164,7 +164,7 @@ fn an_exec_holds_nothing_at_the_entry() {
 /// answer comes, whichever read that is, and nothing of the load is left.
 #[test]
 fn a_killed_exec_stops_loading() {
-    for killed_in in (0..7).step_by(if cfg!(miri) { 3 } else { 1 }) {
+    for killed_in in (0..6).step_by(if cfg!(miri) { 3 } else { 1 }) {
         in_a_process(|page, conn| {
             assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
             let own = crate::proc::current_aspace().expect("a space");

@@ -5,7 +5,10 @@ pub const EXITS: u64 = 0;
 
 /// The number of the `rfork` call: with [`RFPROC`], it makes a child
 /// that is a copy of the caller, returning 0 in the child and the
-/// child's pid in the parent.
+/// child's pid in the parent.  Without it, the flags of the groups change
+/// the caller's own, which its later children share, and it returns 0.  The
+/// processes that share a group the caller leaves keep it, and a call that
+/// fails changes none.
 pub const RFORK: u64 = 1;
 
 /// The number of the `await` call: it waits for any child of the caller
@@ -59,9 +62,8 @@ pub const PWRITE: u64 = 9;
 /// The number of the `seek` call: it moves the offset of the file the
 /// descriptor in its first argument names by the signed offset in its
 /// second argument, measured from where the third argument says — the
-/// start of the file or the current offset — and returns the new offset,
-/// or -1.  [`SEEK_END`] is unsupported: the end of a file has no length
-/// to measure from here, so the call fails.
+/// start of the file, the current offset or the end — and returns the new
+/// offset, or -1.
 pub const SEEK: u64 = 10;
 
 /// The number of the `errstr` call: it copies the process's last error
@@ -108,6 +110,14 @@ pub const DUP: u64 = 16;
 /// the caller's address space with the program's, and enters it; on
 /// success it never returns.  A failure returns -1 and leaves the caller
 /// running.
+///
+/// A file that starts with `#!` is a script, run by the program whose path
+/// follows, up to a blank or the newline that ends the line, within the
+/// file's first 256 bytes.  Blanks may come before the path, and after it one
+/// argument.  The program's arguments are that path, that argument, the
+/// script's path as the call gave it, and the caller's after the first.
+/// They count towards the limits.  A line that has not this form, and a program
+/// that is a script too, fail with `exec header invalid`.
 pub const EXEC: u64 = 17;
 
 /// The number of the `pipe` call: it makes a pipe — two connected files,
@@ -247,52 +257,55 @@ pub const WSTAT_MAX: usize = 1073;
 /// The most bytes the value of an environment variable holds.
 pub const ENV_VALUE_MAX: usize = 8 * 1024;
 
-/// The `rfork` flag that makes a child process.  A call without it that is not for
-/// [`RFNOTEG`] alone, or with any flag that is not one of the flags below, returns -1.
+/// The `rfork` flag that makes a child process.  A call with no flag at all, with any
+/// that is not one of the flags below, such as Plan 9's `RFMEM` and `RFNOMNT`, or with
+/// two that ask for a copy and a clean start of one group fails with `bad flags`.
 /// The number is Plan 9's.
 pub const RFPROC: u64 = 1 << 4;
 
 /// The `rfork` flag that copies the caller's file-descriptor group into
 /// the child, so the child's descriptors are its own from the copy.
-/// Without it the child shares the caller's group.  The number is
-/// Plan 9's.
+/// Without it the child shares the caller's group.  Without [`RFPROC`]
+/// the caller itself gets the copy, which matters when it shares its group.
+/// The number is Plan 9's.
 pub const RFFDG: u64 = 1 << 2;
 
 /// The `rfork` flag that makes the child's file-descriptor group empty,
-/// rather than shared or a copy.  It wins over [`RFFDG`] when both are
-/// set.  The number is Plan 9's.
+/// rather than shared or a copy.  Without [`RFPROC`] the caller itself is left
+/// with no descriptor.  The number is Plan 9's.
 pub const RFCFDG: u64 = 1 << 12;
 
 /// The `rfork` flag that copies the caller's name-space group into the
 /// child, so the child's binds are its own from the copy: the copy shares
 /// the Chans the groups hold, not the table they sit in.  Without it the
 /// child shares the caller's group, and a bind in either is seen by both.
-/// The number is Plan 9's.
+/// Without [`RFPROC`] the caller itself gets the copy.  The number is Plan 9's.
 pub const RFNAMEG: u64 = 1 << 0;
 
 /// The `rfork` flag that gives the child a fresh boot name space, rather
 /// than shared or a copy, so the child does not see the parent's binds.
-/// [`RFNAMEG`] with it is an error, the call refused with `bad flags`.
-/// The number is Plan 9's.
+/// Without [`RFPROC`] the caller itself gets the fresh one, and stays in its
+/// current directory.  The number is Plan 9's.
 pub const RFCNAMEG: u64 = 1 << 10;
 
 /// The `rfork` flag that copies the caller's environment variables into a
 /// group of the child's own.  Without it the child shares the caller's group,
-/// and a change in either is seen by both.  The number is Plan 9's.
+/// and a change in either is seen by both.  Without [`RFPROC`] the caller itself gets
+/// the copy.  The number is Plan 9's.
 pub const RFENVG: u64 = 1 << 1;
 
 /// The `rfork` flag that gives the child an empty environment, rather than
-/// shared or a copy.  [`RFENVG`] with it is an error, the call refused with
-/// `bad flags`.  The number is Plan 9's.
+/// shared or a copy.  Without [`RFPROC`] the caller itself gets the empty one.  The
+/// number is Plan 9's.
 pub const RFCENVG: u64 = 1 << 11;
 
 /// The `rfork` flag that makes the child the first process of a new note group, or the
-/// caller when it is the only flag.  Without it a child is in the caller's group.  The
+/// caller without [`RFPROC`].  Without it a child is in the caller's group.  The
 /// number is Plan 9's.
 pub const RFNOTEG: u64 = 1 << 3;
 
 /// The `rfork` flag that makes the child parentless, so nobody collects
-/// it.  The number is Plan 9's.
+/// it.  Without [`RFPROC`] it is refused.  The number is Plan 9's.
 pub const RFNOWAIT: u64 = 1 << 6;
 
 /// The `open` mode that opens a file for reading.
@@ -323,7 +336,8 @@ pub const SEEK_SET: u64 = 0;
 /// The `seek` position that measures from the file's current offset.
 pub const SEEK_CUR: u64 = 1;
 
-/// The `seek` position that measures from the end of the file.  It is
-/// unsupported: the seek call fails with it, the end of a file having no
-/// length to measure from.
+/// The `seek` position that measures from the end of the file, which is where the
+/// file's device says when the call asks it: what another process appends after that
+/// is not counted, and a write at the new offset replaces it.  It fails on a directory
+/// and on a file whose device knows no length, such as the console and a pipe.
 pub const SEEK_END: u64 = 2;

@@ -96,7 +96,7 @@ mod sched;
 
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{check_interrupted, kill, user_died, wait};
-pub use fork::{kproc, rfork, uproc, uproc_args};
+pub use fork::{kproc, regroup, rfork, uproc, uproc_args};
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 

@@ -15,7 +15,8 @@
 //! so no freed table stays loaded.  [`arch_aspace_map`], [`arch_aspace_unmap`],
 //! [`arch_aspace_copy_in`] and [`arch_aspace_free`] mask interrupts themselves
 //! for as long as they hold a user root loaded for walking, and restore the
-//! state they found, so no caller is preempted partway through and resumed
+//! state they found, a bounded number of pages at a time in the free and in
+//! [`arch_aspace_copy_pages`], so no caller is preempted partway through and resumed
 //! under another space's table.  [`arch_aspace_switch`] masks them too, so
 //! the table loaded and the record of it change together.
 //! [`arch_aspace_fill_text`] still takes its masking from the caller.
@@ -34,6 +35,7 @@ use crate::{
     vm::{self, VmTrait},
 };
 use port::{
+    arch::Copied,
     mcslock::IrqLock,
     mem::{PAGE_SIZE_4K, PhysAddr},
 };
@@ -439,191 +441,128 @@ pub unsafe extern "Rust" fn arch_aspace_fill_text(
     true
 }
 
-/// The most leaf pages an address-space copy records.  The 2 MiB user stack
-/// takes 512 of them, so a process whose text, data and `brk` memory come to
-/// more than another 2 MiB runs but cannot fork.  The records
-/// live in a static, not on the stack: the kernel stack is 16 KiB and a record array of that size would not fit.  One CPU runs the
-/// kernel, the copy runs with interrupts masked, and [`arch_aspace_copy`]
-/// never nests, so the static is sound.
-const COPY_RECORDS_MAX: usize = 1024;
+/// The most pages one call of [`arch_aspace_copy_pages`] copies, which is what bounds
+/// its time with interrupts masked: 128 KiB of bytes, with a page and at most the
+/// tables above it to make for each, and three loads of a root table.
+const COPY_PAGES: usize = 32;
 
-/// One leaf page of an address-space copy being made: the user address,
-/// the source's leaf entry, and the new page the source's bytes were
-/// copied into.
+/// The most pages [`arch_aspace_free`] frees in one stretch with interrupts masked.
+const FREE_PAGES: usize = 64;
+
+/// A page copied from one space and not in the other yet: its address, the leaf entry
+/// it has in the first, and the new page.
 #[derive(Clone, Copy)]
-struct CopyRecord {
+struct NewPage {
     va: usize,
     entry: vm::Entry,
-    new_pa: PhysAddr,
+    pa: PhysAddr,
 }
 
-impl CopyRecord {
-    const EMPTY: CopyRecord =
-        CopyRecord { va: 0, entry: vm::Entry::empty(), new_pa: PhysAddr::new(0) };
+impl NewPage {
+    const EMPTY: NewPage = NewPage { va: 0, entry: vm::Entry::empty(), pa: PhysAddr::new(0) };
 }
 
-/// The pages an address-space copy has recorded, by slot.  The copy walks
-/// the source with its root loaded, allocating and copying one page at a
-/// time, and records each so the new space can map it once its root is
-/// loaded; a copy that fails frees the records it has made.
-static COPY_RECORDS: IrqLock<[CopyRecord; COPY_RECORDS_MAX]> =
-    IrqLock::new("copy_records", [const { CopyRecord::EMPTY }; COPY_RECORDS_MAX]);
-
-/// Copy the space `aspace` into a new space: the new space holds the same
-/// pages mapped with the same permissions and the bytes copied, so a child
-/// of [`port::proc::rfork`] runs on the copy.  The copy runs in two passes
-/// with the two roots loaded in turn: the first walks the source, giving
-/// every leaf page a fresh page with its bytes copied in and recording the
-/// three, and the second maps the records into the new space, creating the
-/// intermediate tables on the way.  Any failure — no page, no slot, no
-/// record left, or an entry that is not what a user space holds — frees
-/// every page and table made so far and returns [`port::arch::NO_AS`]; the
-/// caller's own space is the one loaded when this returns, as the copy
-/// loads the source's root and leaves it.  Interrupts are masked across
-/// the copy, so no caller is preempted partway through and resumed under
-/// another space's table.
+/// Copy the next pages of the space `from`, from the address `at` up, into the space
+/// `to`, at most [`COPY_PAGES`] of them.  Interrupts are masked for as long as it
+/// takes, and `from`, the caller's own space, is the one loaded at the end.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_aspace_copy(aspace: usize) -> usize {
-    let Some(idx) = slot_of(aspace) else {
-        return port::arch::NO_AS;
+pub unsafe extern "Rust" fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied {
+    let root_of = |aspace| slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx]));
+    let (Some(from), Some(to)) = (root_of(from), root_of(to)) else {
+        return Copied::Failed;
     };
-    let Some(src_root) = AS_ROOTS.with(|roots| roots[idx]) else {
-        return port::arch::NO_AS;
-    };
-    // SAFETY: the machine makes the new space itself, and the handle names a
-    // slot it has filled.
-    let new_handle = unsafe { arch_aspace_make() };
-    if new_handle == port::arch::NO_AS {
-        return port::arch::NO_AS;
-    }
-    COPY_RECORDS.with(|records| copy_space(src_root, new_handle, records))
+    let status = port::arch::splhi();
+    let copied = copy_pages(from, to, at);
+    vm::load_user_root(from);
+    record_loaded_root(from);
+    port::arch::splx(status);
+    copied
 }
 
-/// Copy the space rooted at `src_root` into the new space `new_handle`,
-/// recording each copied page in `records`: with the source's root loaded,
-/// walk its user table and give every leaf page a fresh page with its
-/// bytes copied in; then with the new space's root loaded, map each
-/// recorded page at its address with the source's entry and the new page's
-/// physical address.  On success the source's root is loaded again, as the
-/// caller resumes under its own space, and `new_handle` comes back; on any
-/// failure every page the copy made is freed — the unmapped ones directly,
-/// the space's mapped ones and tables with its root — the source's root is
-/// loaded again, and [`port::arch::NO_AS`] comes back.  The record that
-/// failed to map is among the unmapped ones freed directly, as
-/// `mapped_count` counts only the records the space holds.  Interrupts are
-/// masked across the copy, as [`arch_aspace_copy`]'s lock holds them.
-fn copy_space(
-    src_root: PhysAddr,
-    new_handle: usize,
-    records: &mut [CopyRecord; COPY_RECORDS_MAX],
-) -> usize {
-    let Some(new_idx) = slot_of(new_handle) else {
-        return port::arch::NO_AS;
-    };
-    let Some(new_root) = AS_ROOTS.with(|roots| roots[new_idx]) else {
-        return port::arch::NO_AS;
-    };
-
-    vm::load_user_root(src_root);
-    record_loaded_root(src_root);
+/// Do what [`arch_aspace_copy_pages`] says for the spaces with the root tables `from`
+/// and `to`.  A space's tables are reached only while it is loaded, so the pages are
+/// copied with the first loaded and then mapped with the second.  A page that does not
+/// get there is freed here, and those that do belong to `to`.
+fn copy_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Copied {
+    vm::load_user_root(from);
+    record_loaded_root(from);
+    let mut pages = [NewPage::EMPTY; COPY_PAGES];
     let mut count = 0;
-    let walked = copy_user_subtree(0, vm::Level::Level0, records, &mut count);
-
-    let mut mapped_count = 0;
-    let ok = match walked {
-        Ok(()) => {
-            vm::load_user_root(new_root);
-            record_loaded_root(new_root);
-            let vmtrait = vm::VmTraitImpl {};
-            while mapped_count < count {
-                let record = records[mapped_count];
-                let leaf = record.entry.with_phys_addr(record.new_pa);
-                if !map_user_leaf(record.va, leaf, &vmtrait) {
-                    break;
+    let mut copied = Copied::To(at);
+    while let Copied::To(next) = copied
+        && count < COPY_PAGES
+    {
+        copied = match next_user_leaf(next) {
+            Ok(Some((va, entry))) => match copy_page(va, entry) {
+                Some(pa) => {
+                    pages[count] = NewPage { va, entry, pa };
+                    count += 1;
+                    Copied::To(va + PAGE_SIZE_4K)
                 }
-                mapped_count += 1;
-            }
-            mapped_count == count
-        }
-        Err(()) => false,
-    };
-
-    if ok {
-        vm::load_user_root(src_root);
-        record_loaded_root(src_root);
-        return new_handle;
+                None => Copied::Failed,
+            },
+            Ok(None) => Copied::All,
+            Err(()) => Copied::Failed,
+        };
     }
 
-    for record in &records[mapped_count..count] {
-        pagealloc::free_physpage(record.new_pa).ok();
+    let mut mapped = 0;
+    if copied != Copied::Failed {
+        vm::load_user_root(to);
+        record_loaded_root(to);
+        let vmtrait = vm::VmTraitImpl {};
+        let map =
+            |page: &NewPage| map_user_leaf(page.va, page.entry.with_phys_addr(page.pa), &vmtrait);
+        mapped = pages[..count].iter().take_while(|page| map(page)).count();
     }
-    // SAFETY: the handle names the space this function just made, and the
-    // machine owns it.
-    unsafe { arch_aspace_free(new_handle) };
-    vm::load_user_root(src_root);
-    record_loaded_root(src_root);
-    port::arch::NO_AS
+    for page in &pages[mapped..count] {
+        pagealloc::free_physpage(page.pa).ok();
+    }
+    if mapped < count { Copied::Failed } else { copied }
 }
 
-/// Record every leaf page of the user table loaded in TTBR0 at `level` on
-/// the walk to `va`: each leaf page gets a fresh page from the page
-/// allocator with the leaf's bytes copied in through the temporary mapping,
-/// and the address, the source's entry, and the new page are recorded.  The
-/// root's own recursive entry is skipped, as [`free_user_subtree`] skips
-/// it: it belongs to the root and points at the root, not at a page of the
-/// space.  Returns `Err(())` when the page allocator or the records are
-/// exhausted, or when an entry on the way is neither a table nor, at the
-/// last level, a page, which a user space this machine built never holds.
-fn copy_user_subtree(
-    va: usize,
-    level: vm::Level,
-    records: &mut [CopyRecord],
-    count: &mut usize,
-) -> Result<(), ()> {
-    // SAFETY: the caller has loaded the source's root table into TTBR0, so
-    // this recursive address translates to the table at `level` on the walk
-    // to `va`, through the root's own recursive entry.
-    let table = unsafe { &mut *(user_table_va(va, level) as *mut vm::Table) };
-    for (index, entry_slot) in table.entries.iter().enumerate() {
-        if level == vm::Level::Level0 && index == 511 {
-            continue;
-        }
-        let entry = *entry_slot;
-        if !entry.valid() {
-            continue;
-        }
-        let child_va = va | (index << level_shift(level));
-        match (level.next(), entry) {
-            (Some(next), entry) if entry.is_table(level) => {
-                copy_user_subtree(child_va, next, records, count)?;
+/// The first page at or above `va`, the address of a page, that the user table loaded
+/// in TTBR0 maps, as its address and leaf entry, or `None` when there is none.  A
+/// space is a few runs of pages, so passing over what is not mapped takes a few
+/// tables' worth of entries.  Fails for an entry that no user space this machine
+/// built holds.
+fn next_user_leaf(mut va: usize) -> Result<Option<(usize, vm::Entry)>, ()> {
+    let mut level = vm::Level::Level0;
+    while va < port::segment::USTKTOP {
+        // SAFETY: the caller has loaded the space's root table into TTBR0, and
+        // every entry above `level` on the walk to `va` is a table, so this
+        // recursive address translates to the table at `level`.
+        let table = unsafe { &*(user_table_va(va, level) as *const vm::Table) };
+        let entry = table.entries[vm::va_index(va, level)];
+        match level.next() {
+            _ if !entry.valid() => {
+                va = (va | ((1 << level_shift(level)) - 1)) + 1;
+                level = vm::Level::Level0;
             }
-            (None, entry) if entry.page_or_table() => {
-                if *count >= records.len() {
-                    return Err(());
-                }
-                let new_pa = match pagealloc::allocate_physpage() {
-                    Ok(pa) => pa,
-                    Err(_) => return Err(()),
-                };
-                vm::with_tmp_page(new_pa, |page| {
-                    // SAFETY: the source's root is loaded, so `child_va` is the
-                    // leaf page being copied, readable and not null, since no
-                    // page is mapped below UZERO, and the temporary mapping
-                    // maps the fresh page for the length of the call.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(child_va as *const u8, page, PAGE_SIZE_4K);
-                        if !entry.uxn() {
-                            clean_text(page, PAGE_SIZE_4K);
-                        }
-                    }
-                });
-                records[*count] = CopyRecord { va: child_va, entry, new_pa };
-                *count += 1;
-            }
-            (_, _) => return Err(()),
+            Some(next) if entry.is_table(level) => level = next,
+            None if entry.page_or_table() => return Ok(Some((va, entry))),
+            _ => return Err(()),
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// A new page with the bytes of the one the user table loaded in TTBR0 maps at `va`
+/// with `entry`, or `None` when there is none to be had.
+fn copy_page(va: usize, entry: vm::Entry) -> Option<PhysAddr> {
+    let pa = pagealloc::allocate_physpage().ok()?;
+    vm::with_tmp_page(pa, |page| {
+        // SAFETY: the page at `va` is mapped readable in the loaded space, and is
+        // not null, since no page is mapped below UZERO, and the temporary mapping
+        // maps the new page for the length of the call.
+        unsafe {
+            core::ptr::copy_nonoverlapping(va as *const u8, page, PAGE_SIZE_4K);
+            if !entry.uxn() {
+                clean_text(page, PAGE_SIZE_4K);
+            }
+        }
+    });
+    Some(pa)
 }
 
 /// The level-3 entry for the user address `va` in the table loaded in TTBR0,
@@ -650,37 +589,38 @@ fn user_leaf_entry(va: usize) -> Option<vm::Entry> {
 
 /// Free the space with every page and table it owns: walk the user half,
 /// returning each leaf page and each intermediate table page — clearing and
-/// invalidating each entry as it goes — then the root table itself, then
-/// disable the TTBR0 walks so the freed table is not left loaded, flush the
-/// TLB so no translation of the freed pages survives — the walk left the
-/// recursive addresses it used and the pages it freed cached in the TLB, and
-/// those translations point at tables now freed — and record that no user
-/// root is loaded.  Panics when `aspace` names no space, as
-/// [`arch_aspace_switch`] does, rather than free nothing in silence.
-/// Interrupts are masked across the walk and the flush, so no caller is
-/// preempted partway through.
+/// invalidating each entry as it goes — then the root table itself.  Panics when
+/// `aspace` names no space, as [`arch_aspace_switch`] does, rather than free nothing in
+/// silence.
+///
+/// This goes in stretches of [`FREE_PAGES`] pages with interrupts masked, and what the
+/// caller found is restored in between.  The entries of the freed pages are cleared, so
+/// the next stretch passes over them.  At the end of each the TTBR0 walks are
+/// disabled, so that no freed table is left loaded, the TLB is flushed, because it may
+/// still have the recursive addresses of tables now freed, and it is recorded that no
+/// user root is loaded.  Another process may run then and load its own.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_free(aspace: usize) {
-    let Some(root_pa) = slot_of(aspace).and_then(|idx| {
-        AS_ROOTS.with(|roots| {
-            let root = roots[idx];
-            roots[idx] = None;
-            root
-        })
-    }) else {
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx].take()))
+    else {
         panic!("aspace: free of unknown address space {aspace}");
     };
 
-    let status = port::arch::splhi();
-    vm::load_user_root(root_pa);
-    record_loaded_root(root_pa);
-    let vmtrait = vm::VmTraitImpl {};
-    free_user_subtree(0, vm::Level::Level0, &vmtrait);
-    pagealloc::free_physpage(root_pa).ok();
-    vm::disable_ttbr0_walks();
-    vm::invalidate_all_tlb_entries();
-    LOADED_USER_ROOT.store(NO_USER_ROOT, Ordering::Relaxed);
-    port::arch::splx(status);
+    let mut is_empty = false;
+    while !is_empty {
+        let status = port::arch::splhi();
+        vm::load_user_root(root_pa);
+        record_loaded_root(root_pa);
+        let mut left = FREE_PAGES;
+        is_empty = free_user_subtree(0, vm::Level::Level0, &vm::VmTraitImpl {}, &mut left);
+        if is_empty {
+            pagealloc::free_physpage(root_pa).ok();
+        }
+        vm::disable_ttbr0_walks();
+        vm::invalidate_all_tlb_entries();
+        LOADED_USER_ROOT.store(NO_USER_ROOT, Ordering::Relaxed);
+        port::arch::splx(status);
+    }
 }
 
 /// Switch to `aspace`: load its root table into TTBR0, let TTBR0 be walked
@@ -724,13 +664,19 @@ pub unsafe extern "Rust" fn arch_aspace_kernel() {
     LOADED_USER_ROOT.store(NO_USER_ROOT, Ordering::Relaxed);
 }
 
-/// Free everything the table at `level` on the walk to `va` holds below it:
-/// each leaf page is cleared and returned to the allocator, and each table
-/// page is cleared from its parent and freed once its own subtree is, so the
-/// allocator sees every page and table the space owned.  The recursive entry
-/// at the top index of the root table is skipped: it belongs to the root and
-/// points at the root, not at a page this walk owns.
-fn free_user_subtree(va: usize, level: vm::Level, vmtrait: &vm::VmTraitImpl) {
+/// Free what the table at `level` on the walk to `va` holds below it, at most `left`
+/// pages, which this counts down, and return whether that was all: each leaf page is
+/// cleared and returned to the allocator, and each table page is cleared from its
+/// parent and freed once its own subtree is, so the allocator sees every page and
+/// table the space owned.  The recursive entry at the top index of the root table is
+/// skipped: it belongs to the root and points at the root, not at a page this walk
+/// owns.
+fn free_user_subtree(
+    va: usize,
+    level: vm::Level,
+    vmtrait: &vm::VmTraitImpl,
+    left: &mut usize,
+) -> bool {
     // SAFETY: the caller has loaded the space's root table into TTBR0, so
     // this recursive address translates to the table at `level` on the walk
     // to `va`, through the root's own recursive entry.
@@ -744,19 +690,20 @@ fn free_user_subtree(va: usize, level: vm::Level, vmtrait: &vm::VmTraitImpl) {
             continue;
         }
         let child_va = va | (index << level_shift(level));
-        match level.next() {
-            Some(next) if entry.is_table(level) => {
-                free_user_subtree(child_va, next, vmtrait);
-                vmtrait.clear_entry(entry_slot, child_va);
-                pagealloc::free_physpage(entry.phys_addr()).ok();
-            }
-            _ => {
-                let page_pa = entry.phys_addr();
-                vmtrait.clear_entry(entry_slot, child_va);
-                pagealloc::free_physpage(page_pa).ok();
-            }
+        if let Some(next) = level.next()
+            && entry.is_table(level)
+            && !free_user_subtree(child_va, next, vmtrait, left)
+        {
+            return false;
         }
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        vmtrait.clear_entry(entry_slot, child_va);
+        pagealloc::free_physpage(entry.phys_addr()).ok();
     }
+    true
 }
 
 /// The shift that places a level-`level` index in a virtual address.

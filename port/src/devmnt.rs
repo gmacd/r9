@@ -895,7 +895,7 @@ fn is_name(name: &str) -> bool {
 /// The record `stat` of a file in the tree of `chan`, with the letter of this
 /// device and the number of the mount, as in Plan 9, in place of the server's type
 /// and device: it cannot know of the other mounts, whose files may have the same
-/// qids.  No other device has that type, which is the qid's for them.
+/// qids.
 fn on_mount<'a>(stat: ninep::Stat<'a>, chan: &Chan) -> ninep::Stat<'a> {
     ninep::Stat { ty: b'M'.into(), dev: chan.place().instance as u32, ..stat }
 }
@@ -1080,6 +1080,11 @@ impl Dev for Mount {
             }
             _ => Err(ERR_BADREPLY),
         }
+    }
+
+    /// The server is asked.
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        dev::length_in_stat(self, chan)
     }
 
     /// The Chan is the same one: the qid of the reply is not looked at.

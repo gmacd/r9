@@ -114,6 +114,11 @@ impl Dev for Srv {
         dev::record_of(dev::SRV, chan.qid(), name.as_str()).encode(buf)
     }
 
+    /// Files are made in the directory.
+    fn perm(&self, qid: Qid) -> u32 {
+        if qid.is_dir() { 0o777 } else { 0o666 }
+    }
+
     /// Give the Chan the file holds, as [`Chan::check_access`] allows.  A
     /// create of a name that is taken comes here with [`OTRUNC`], and there is
     /// nothing to truncate, so it fails.

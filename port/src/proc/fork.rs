@@ -1,6 +1,8 @@
 use super::sched::proc_start;
 use super::*;
-use crate::arch::{aspace_copy, fork_state, fork_state_free, kstack_alloc};
+use crate::arch::{
+    Copied, aspace_copy_pages, aspace_make, fork_state, fork_state_free, kstack_alloc,
+};
 use crate::devroot;
 
 /// Make a kernel process running `entry(arg)`: a free slot, a kernel stack
@@ -138,6 +140,94 @@ pub fn uproc_args(
     })
 }
 
+/// The groups a process has or is given: its descriptors, its name space and its
+/// environment.  They drop in this order, as [`close_files`](super::exit::close_files)
+/// says of a process that ends.
+struct Groups {
+    fdg: Option<Arc<FdGroup>>,
+    ns: Option<Arc<crate::namespace::Nspace>>,
+    env: Option<Arc<EnvGroup>>,
+}
+
+impl Groups {
+    /// The groups `flags` asks for, made from the running process's: a copy of each
+    /// one named by [`RFFDG`], [`RFNAMEG`] and [`RFENVG`], a clean one for
+    /// [`RFCFDG`], [`RFCNAMEG`] and [`RFCENVG`], which is empty but for the boot name
+    /// space, and the running process's own for the rest.  The copies share the Chans.
+    fn new(flags: u64) -> crate::Result<Groups> {
+        let fdg = if flags & RFCFDG != 0 {
+            Some(FdGroup::shared()?)
+        } else {
+            match current_fds() {
+                Some(group) if flags & RFFDG != 0 => Some(FdGroup::copy(&group)?),
+                None if flags & RFFDG != 0 => Some(FdGroup::shared()?),
+                group => group,
+            }
+        };
+        let ns = if flags & RFCNAMEG != 0 {
+            crate::namespace::boot()?
+        } else if flags & RFNAMEG != 0 {
+            current_ns().copy()?
+        } else {
+            current_ns()
+        };
+        let env = if flags & RFCENVG != 0 {
+            EnvGroup::new()?
+        } else if flags & RFENVG != 0 {
+            current_env().copy()?
+        } else {
+            current_env()
+        };
+        Ok(Groups { fdg, ns: Some(ns), env: Some(env) })
+    }
+
+    /// Exchange these groups for those of `proc`.
+    fn swap(&mut self, proc: &mut Proc) {
+        core::mem::swap(&mut self.fdg, &mut proc.fdg);
+        core::mem::swap(&mut self.ns, &mut proc.ns);
+        core::mem::swap(&mut self.env, &mut proc.env);
+    }
+}
+
+/// Give the running process the groups `flags`, which has not [`RFPROC`], asks for in
+/// place of its own, as [`Groups::new`] says, and with [`RFNOTEG`] a new note group.  The
+/// other processes in the old groups stay there.  The new ones are made first, so a
+/// failure changes nothing; they go in together in one hold of the table lock, and
+/// what the process had drops after it, since that may close files and sleep.
+/// The current directory stays.  Panics when no process runs.
+pub fn regroup(flags: u64) -> crate::Result<()> {
+    let me = up().expect("regroup: no process runs");
+    let mut groups = Groups::new(flags)?;
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("regroup: process has no slot");
+        if flags & RFNOTEG != 0 {
+            table.procs[idx].note_group = table.new_note_group();
+        }
+        groups.swap(&mut table.procs[idx]);
+    });
+    Ok(())
+}
+
+/// Copy `from`, the running process's address space, into a new one, or give `None`
+/// with nothing left of it when the machine has no space or page for it.  The machine
+/// copies a few pages at a time and interrupts come in between, so a large program holds
+/// off nobody.  Neither space changes meanwhile: the process is in this call, and nobody
+/// else knows the new one.  A process killed meanwhile finishes the copy first.
+fn copy_aspace(from: AddrSpace) -> Option<AddrSpace> {
+    let to = aspace_make()?;
+    let mut at = 0;
+    loop {
+        match aspace_copy_pages(from, to, at) {
+            Copied::To(next) => at = next,
+            Copied::All => return Some(to),
+            Copied::Failed => {
+                discard_aspace(to);
+                return None;
+            }
+        }
+    }
+}
+
 /// Make a child of the running process that is a copy of it: a copy of
 /// its address space with every mapped page copied, the same segments,
 /// and the caller's register state with the call's return value zeroed,
@@ -146,15 +236,9 @@ pub fn uproc_args(
 /// of the call that made the fork, which the machine builds the child's
 /// saved state from.  `flags` has passed the checks the system call
 /// dispatch makes: [`RFPROC`] is set, [`RFNOWAIT`] makes the child
-/// parentless so nobody collects it, [`RFFDG`] gives the child a copy of
-/// the caller's file-descriptor table, and [`RFCFDG`] gives it none.
-/// Without either flag the child shares the caller's table itself.
-/// [`RFNAMEG`] gives the child a copy of the caller's name-space group —
-/// the table's mounts in a group of their own, the Chans shared — and
-/// [`RFCNAMEG`] gives it a fresh boot group; without either the child
-/// shares the caller's group itself.  [`RFENVG`] and [`RFCENVG`] do the same
-/// with the environment group, whose copy is of the variables and whose fresh
-/// group is empty.  The groups are made before the hold of the table lock
+/// parentless so nobody collects it, and the child's groups are the ones
+/// [`Groups::new`] gives, the caller's own where no flag says otherwise.
+/// The groups are made before the hold of the table lock
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
@@ -165,44 +249,16 @@ pub fn uproc_args(
 /// returned.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, parent_fdg, mut child_cwd) = with_table(|table| {
+    let (parent_aspace, parent_segments, mut child_cwd) = with_table(|table| {
         let idx = table.slot_of(me).expect("rfork: process has no slot");
-        (
-            table.procs[idx].aspace,
-            table.procs[idx].segments,
-            table.procs[idx].fdg.clone(),
-            table.procs[idx].cwd.clone(),
-        )
+        (table.procs[idx].aspace, table.procs[idx].segments, table.procs[idx].cwd.clone())
     });
     let Some(parent_aspace) = parent_aspace else {
         return Err("rfork: the caller has no address space");
     };
-    let mut child_fdg = if flags & RFCFDG != 0 {
-        Some(FdGroup::shared()?)
-    } else if flags & RFFDG != 0 {
-        Some(match parent_fdg {
-            Some(group) => FdGroup::copy(&group)?,
-            None => FdGroup::shared()?,
-        })
-    } else {
-        parent_fdg
-    };
-    let mut child_ns = Some(if flags & RFCNAMEG != 0 {
-        crate::namespace::boot()?
-    } else if flags & RFNAMEG != 0 {
-        current_ns().copy()?
-    } else {
-        current_ns()
-    });
-    let mut child_env = Some(if flags & RFCENVG != 0 {
-        EnvGroup::new()?
-    } else if flags & RFENVG != 0 {
-        current_env().copy()?
-    } else {
-        current_env()
-    });
+    let mut groups = Groups::new(flags)?;
     let mut child_notes = Some(note::Notes::new()?);
-    let child_aspace = aspace_copy(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let child_aspace = copy_aspace(parent_aspace).ok_or("rfork: cannot copy the address space")?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
@@ -251,10 +307,8 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.stack = Some(stack);
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
-        proc.fdg = child_fdg.take();
         proc.cwd = child_cwd.take();
-        proc.ns = child_ns.take();
-        proc.env = child_env.take();
+        groups.swap(proc);
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
@@ -264,7 +318,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     match child {
         Ok(pid) => Ok(pid),
         Err(err) => {
-            drop((child_fdg, child_cwd, child_ns, child_env, child_notes));
+            drop((groups, child_cwd, child_notes));
             fork_state_free(child_state);
             discard_aspace(child_aspace);
             Err(err)

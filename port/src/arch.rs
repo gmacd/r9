@@ -76,6 +76,17 @@ impl UserContext {
     }
 }
 
+/// How far a call of [`aspace_copy_pages`] came.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Copied {
+    /// The pages below this address are copied, and there may be more.
+    To(usize),
+    /// Every page is copied.
+    All,
+    /// There is no page left for the copy, or for a table of the new space.
+    Failed,
+}
+
 /// The state of interrupts when they were read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntrStatus {
@@ -104,7 +115,7 @@ unsafe extern "Rust" {
     ) -> bool;
     fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
-    fn arch_aspace_copy(aspace: usize) -> usize;
+    fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied;
     fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
@@ -266,7 +277,7 @@ static TEST_AS_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 #[cfg(test)]
 unsafe fn arch_aspace_make() -> usize {
     let aspace = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if crate::testspace::make(aspace, Default::default) { aspace } else { NO_AS }
+    if crate::testspace::make(aspace) { aspace } else { NO_AS }
 }
 
 #[cfg(test)]
@@ -295,10 +306,12 @@ unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: u
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_copy(aspace: usize) -> usize {
-    let copied = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let made = crate::testspace::make(copied, || crate::testspace::pages(aspace));
-    if made { copied } else { NO_AS }
+unsafe fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied {
+    let status = splhi();
+    let copied = crate::testspace::copy_pages(from, to, at);
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(from))));
+    splx(status);
+    copied
 }
 
 /// The machine takes the masking of this one from its caller.
@@ -326,6 +339,7 @@ pub fn test_loaded_aspace() -> Option<AddrSpace> {
 
 #[cfg(test)]
 unsafe fn arch_aspace_free(aspace: usize) {
+    assert!(islo(), "a whole address space freed with interrupts masked");
     crate::testspace::free(aspace);
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
 }
@@ -545,13 +559,14 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
-/// Copy `aspace` into a new address space: the new space has the same pages
-/// mapped with the same permissions and the bytes copied, or `None` when
-/// the machine has no page or no space left.
-pub fn aspace_copy(aspace: AddrSpace) -> Option<AddrSpace> {
-    // SAFETY: the handle came from aspace_make and has not been freed.
-    let copied = unsafe { arch_aspace_copy(aspace.0) };
-    if copied == NO_AS { None } else { Some(AddrSpace(copied)) }
+/// Copy the next pages of `from`, from the address `at` up, into `to`, which has none
+/// there: each is mapped there with the same permissions and holds the same bytes.
+/// One call copies a fixed number of pages at most, with interrupts masked, and leaves
+/// `from` loaded.  Nothing may change either space until the last call.  What a call
+/// that fails has copied is in `to`, to be freed with it.
+pub fn aspace_copy_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Copied {
+    // SAFETY: the handles came from aspace_make and have not been freed.
+    unsafe { arch_aspace_copy_pages(from.0, to.0, at) }
 }
 
 /// Fill the text of `aspace` at the user address `addr` with `src`: the
@@ -565,8 +580,9 @@ pub fn aspace_fill_text(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_fill_text(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
-/// Free `aspace` with every page and table it owns.  Nothing may use the
-/// handle afterwards.  No user address space is loaded when this returns, so
+/// Free `aspace` with every page and table it owns, a fixed number at most in
+/// each stretch with interrupts masked, for a caller that has them enabled.
+/// Nothing may use the handle afterwards.  No user address space is loaded when this returns, so
 /// a caller that goes back to user mode switches to its own first.
 pub fn aspace_free(aspace: AddrSpace) {
     // SAFETY: the handle came from aspace_make and has not been freed.

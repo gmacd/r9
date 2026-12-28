@@ -298,16 +298,6 @@ pub fn group(pid: Pid) -> crate::Result<usize> {
     info::with_live(pid, |proc| Ok(proc.note_group))
 }
 
-/// Make the running process the first of a new note group.
-pub fn start_group() {
-    let me = up().expect("note: no process runs");
-    with_table(|table| {
-        let group = table.new_note_group();
-        let idx = table.slot_of(me).expect("note: process has no slot");
-        table.procs[idx].note_group = group;
-    })
-}
-
 /// Have the notes of the running process go to the user address `handler`, or do
 /// what they do without one when that is 0.
 pub fn set_handler(handler: usize) {

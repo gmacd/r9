@@ -91,7 +91,7 @@ pub use input::{Input, each_input};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
-pub use process::{Ended, fork, new_note_group, process, processes, wait};
+pub use process::{Ended, change_groups, fork, new_note_group, process, processes, wait};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
     NOTE_LEN, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG,
