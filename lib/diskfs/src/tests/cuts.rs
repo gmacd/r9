@@ -1128,3 +1128,29 @@ fn a_write_that_ends_early_raises_the_version() {
     }
     assert!(changed > 0, "no write ended early");
 }
+
+/// A write that the disk fails ends all changes, so what the version of a file says can't be kept,
+/// and each has 0, which stands for no contents.
+#[test]
+fn a_stopped_disk_gives_no_versions() {
+    let tape = {
+        let mut tape = Tape::blank(96);
+        crate::format(&mut tape, BY).unwrap();
+        tape
+    };
+    let mut fs = Fs::mount(tape.clone()).unwrap();
+    let id = fs.create(ROOT, "a", 0o644, BY).unwrap();
+    fs.write(id, 0, &[1; 3 * BLOCK], BY).unwrap();
+    let versions = |fs: &mut Fs<Tape>| {
+        let (mut stat, mut entry) = ([0; 200], [0; 200]);
+        let stat_len = fs.stat(id, &mut stat).unwrap();
+        let (entry_len, _) = fs.read_dir(ROOT, 0, &mut entry).unwrap();
+        let version = |bytes: &[u8]| Stat::decode(bytes).unwrap().qid.version;
+        [fs.qid(id).unwrap().version, version(&stat[..stat_len]), version(&entry[..entry_len])]
+    };
+    assert_eq!(versions(&mut fs), [1; 3]);
+    tape.reel().left = 1;
+    assert!(fs.write(id, 0, &[2; 3 * BLOCK], BY).is_err());
+    tape.reel().left = usize::MAX;
+    assert_eq!(versions(&mut fs), [0; 3]);
+}

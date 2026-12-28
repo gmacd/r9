@@ -260,8 +260,16 @@ impl<D: Device> Fs<D> {
         Ok(self.inode(id)?.1.mode)
     }
 
+    /// The qid, whose version is 0 once the disk has failed a write.  Contents may have changed
+    /// then without a version that says so.
     pub fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
-        Ok(qid_of(id, &self.inode(id)?.1))
+        let inode = self.inode(id)?.1;
+        Ok(self.qid_of(id, &inode))
+    }
+
+    fn qid_of(&self, id: Id, inode: &Inode) -> Qid {
+        let version = if self.is_stopped { 0 } else { inode.version };
+        Qid { path: id, version, ty: (inode.mode >> 24) as u8 }
     }
 
     /// Look through the slots of the directory `dir`.
@@ -512,14 +520,14 @@ impl<D: Device> Fs<D> {
     pub fn stat(&mut self, id: Id, buf: &mut [u8]) -> Result<usize, &'static str> {
         let (ino, inode) = self.inode(id)?;
         if id == ROOT {
-            return encode_stat(id, &inode, "/", buf);
+            return encode_stat(self.qid_of(id, &inode), &inode, "/", buf);
         }
         if self.is_removed(id) {
-            return encode_stat(id, &inode, "", buf);
+            return encode_stat(self.qid_of(id, &inode), &inode, "", buf);
         }
         let above = self.read_used(inode.parent)?;
         let (_, entry) = self.find_ino(&above, ino)?;
-        encode_stat(id, &inode, entry.name(), buf)
+        encode_stat(self.qid_of(id, &inode), &inode, entry.name(), buf)
     }
 
     /// Fill `buf` with the whole stat records of the files in the directory `dir` from
@@ -545,7 +553,12 @@ impl<D: Device> Fs<D> {
                 let entry = Entry::decode(&block, slot, &self.layout)?;
                 let Some(entry) = entry.filter(|_| at >= from) else { continue };
                 let file = self.read_used(entry.ino)?;
-                match encode_stat(file.id(entry.ino), &file, entry.name(), &mut buf[len..]) {
+                match encode_stat(
+                    self.qid_of(file.id(entry.ino), &file),
+                    &file,
+                    entry.name(),
+                    &mut buf[len..],
+                ) {
                     Ok(n) => len += n,
                     Err(_) if len > 0 => return Ok((len, at)),
                     Err(_) => return Err(ERR_COUNT),
@@ -644,16 +657,12 @@ fn touch(inode: &mut Inode, user: Owner, time: u32) {
     inode.muid = user;
 }
 
-fn qid_of(id: Id, inode: &Inode) -> Qid {
-    Qid { path: id, version: inode.version, ty: (inode.mode >> 24) as u8 }
-}
-
-/// Put the stat record of the file `id` in `buf`, and give its length.
-fn encode_stat(id: Id, inode: &Inode, name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
+/// Put the stat record of the file with `qid` in `buf`, and give its length.
+fn encode_stat(qid: Qid, inode: &Inode, name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
     Stat {
         ty: 0,
         dev: 0,
-        qid: qid_of(id, inode),
+        qid,
         mode: inode.mode,
         atime: inode.atime,
         mtime: inode.mtime,
