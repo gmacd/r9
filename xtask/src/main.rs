@@ -12,6 +12,7 @@ use target_lexicon::Triple;
 
 mod bootfs;
 mod config;
+mod cross;
 mod cuts;
 mod disk;
 mod expect;
@@ -98,7 +99,7 @@ impl Machine {
 }
 
 /// QEMU's arguments for `machine`, with the raw image `disk`, if there is one, as the block
-/// device of a `virt`.  Its virtio transports are of the current version, not the legacy
+/// device of a `virt` or the SD card of a `raspi4b`.  The virtio transports are of the current version, not the legacy
 /// one that is QEMU's default.
 fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>> {
     let args: &[&str] = match machine {
@@ -135,12 +136,15 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
     };
     let mut args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
     if let Some(disk) = disk {
-        if machine != Machine::Virt {
-            return Err("only the virt machine takes a disk".into());
-        }
         let file = disk.replace(',', ",,");
-        args.extend(["-drive".into(), format!("if=none,file={file},format=raw,id=d0")]);
-        args.extend(["-device".into(), "virtio-blk-device,drive=d0".into()]);
+        let drive = |interface| ["-drive".into(), format!("{interface},file={file},format=raw")];
+        match machine {
+            Machine::Virt => {
+                args.extend(drive("if=none,id=d0"));
+                args.extend(["-device".into(), "virtio-blk-device,drive=d0".into()]);
+            }
+            Machine::Raspi4b => args.extend(drive("if=sd")),
+        }
     }
     Ok(args)
 }
@@ -213,7 +217,7 @@ fn qemu_commands() -> [clap::Command; 2] {
             clap::arg!(--machine <machine> "QEMU machine")
                 .value_parser(clap::builder::EnumValueParser::<Machine>::new())
                 .default_value("virt"),
-            clap::arg!(--disk <file> "Raw disk image for the virt machine"),
+            clap::arg!(--disk <file> "Raw disk image, on raspi4b the SD card, of a size that is a power of two"),
             clap::arg!(--gdb "Wait for gdb connection on start"),
             clap::arg!(--kvm "Run with KVM"),
             clap::arg!(--verbose "Print commands"),
@@ -227,7 +231,7 @@ fn qemu_commands() -> [clap::Command; 2] {
             clap::arg!(--machine <machine> "QEMU machine")
                 .value_parser(clap::builder::EnumValueParser::<Machine>::new())
                 .default_value("virt"),
-            clap::arg!(--disk <file> "Raw disk image for the virt machine"),
+            clap::arg!(--disk <file> "Raw disk image, on raspi4b the SD card, of a size that is a power of two"),
         ]),
     ]
 }
@@ -247,6 +251,7 @@ fn cuts_command() -> clap::Command {
             clap::arg!(<source> "The file in it that r9 made copies of"),
             clap::arg!(<dir> "The directory of the copies on the disk"),
             path(clap::arg!(<keep> "Where to write an image that needs a repair")),
+            clap::arg!(--card "The disk is an SD card, which needs no flushes"),
         ])
 }
 
@@ -386,8 +391,15 @@ fn main() {
             let text = |name| m.get_one::<String>(name).unwrap().as_str();
             let copies =
                 cuts::Copies { from: path("from"), source: text("source"), dir: text("dir") };
-            cuts::cuts(path("before"), path("idle"), path("log"), &copies, path("keep"))
-                .map(|said| println!("{said}"))
+            cuts::cuts(
+                path("before"),
+                path("idle"),
+                path("log"),
+                &copies,
+                path("keep"),
+                m.get_flag("card"),
+            )
+            .map(|said| println!("{said}"))
         }
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
@@ -1148,8 +1160,10 @@ impl KasmStep {
 /// The slowest of port's unit tests under Miri, by what their names contain.
 const MIRI_PORT_PARTS: [&str; 3] = ["devmnt::", "proc::", "syscall::"];
 
-/// Run tests for the current host toolchain.  The xtask tests need sockets and
-/// processes, which Miri lacks, so they are left out when running under it.
+/// Run tests for the current host toolchain, and those of the aarch64 crate also on Linux
+/// hosts of another architecture, under emulation.  The xtask tests need sockets and
+/// processes, which Miri lacks, so they are left out when running under it, and so are the
+/// aarch64 crate's on another host.
 struct TestStep {
     json_output: bool,
     verbose: bool,
@@ -1196,9 +1210,26 @@ impl TestStep {
         let target = target.to_string();
         all_cmd_args.push(vec!["test", "--package", arch, "--bins", "--target", &target]);
 
+        let mut vars = Vec::new();
+        match cross::needed(arch, env::consts::OS) {
+            cross::Need::Native => {}
+            cross::Need::Emulated => {
+                let path = env::var_os("PATH").unwrap_or_default();
+                vars = cross::environment(
+                    |var| env::var_os(var).is_some_and(|value| !value.is_empty()),
+                    |program| cross::is_in_path(&path, program),
+                )?;
+                all_cmd_args.push(cross::TEST_ARGS.to_vec());
+            }
+            cross::Need::Impossible => {
+                eprintln!("test: the aarch64 crate's tests don't run on this host");
+            }
+        }
+
         for cmd_args in all_cmd_args {
             let mut cmd = Command::new(cargo());
             cmd.current_dir(workspace());
+            cmd.envs(vars.iter().copied());
 
             cmd.args(cmd_args);
 
@@ -1255,6 +1286,9 @@ impl TestStep {
     /// processors, and print what each says when it is done.
     fn run_miri(&self) -> Result<()> {
         let arch = std::env::consts::ARCH;
+        if arch != "aarch64" {
+            eprintln!("miri: the aarch64 crate's tests run only on an aarch64 host");
+        }
         let rustup_state = RustupState::new();
         let target = rustup_state.std_supported_target(arch)?.to_string();
         let runs = Mutex::new(Self::miri_runs(arch, &target).into_iter());

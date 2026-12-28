@@ -44,8 +44,9 @@ use super::{
     CONFIG, CONFIG_SLOTS, CRCR, CRCR_ABORT, CRCR_RUNNING, Capabilities, DBOFF, DBOFF_RESERVED,
     DCBAAP, ERDP, ERDP_BUSY, ERSTBA, ERSTSZ, ERSTSZ_SIZE, IMAN, IMAN_ENABLE, IMAN_PENDING, IMOD,
     NO_ANSWER, PAGESIZE, PORTSC_POWER, RTSOFF, RTSOFF_RESERVED, RUNTIME_LEN, USBCMD,
-    USBCMD_INTERRUPTS, USBCMD_RESET, USBCMD_RUN, USBSTS, USBSTS_CONTROLLER_ERROR, USBSTS_HALTED,
-    USBSTS_INTERRUPT, USBSTS_MEMORY_ERROR, USBSTS_NOT_READY, page_size, portsc, portsc_with_power,
+    USBCMD_INTERRUPTER, USBCMD_INTERRUPTS, USBCMD_RESET, USBCMD_RUN, USBSTS,
+    USBSTS_CONTROLLER_ERROR, USBSTS_HALTED, USBSTS_INTERRUPT, USBSTS_MEMORY_ERROR,
+    USBSTS_NOT_READY, page_size, portsc, portsc_with_power,
 };
 use crate::Result;
 use crate::dma::{Registers, Shared};
@@ -695,7 +696,7 @@ impl<R: Registers> Starting<'_, R> {
     /// Set the controller running, and check that it does.
     fn run(&self) -> Result<()> {
         self.regs.barrier();
-        self.set(USBCMD, 0, USBCMD_RUN | USBCMD_INTERRUPTS);
+        self.set(USBCMD, 0, USBCMD_RUN | USBCMD_INTERRUPTER);
         self.wait_for(USBSTS, USBSTS_HALTED, 0, "the usb controller doesn't start")?;
         check_status(self.read(USBSTS))
     }
