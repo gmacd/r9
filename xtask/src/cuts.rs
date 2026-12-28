@@ -15,6 +15,10 @@
 //! A write that was not flushed may be lost, and the disk may do later ones first.  A file
 //! system can't go by its order then, so a second write before a flush is an error.  With
 //! none, what a cut may leave is the disk as of each write.
+//!
+//! An SD card without a cache has nothing to flush: what was written lasts once the card is no
+//! longer busy, which its driver waits for.  So its writes are in order without flushes.  QEMU
+//! has one in the log only as it ends.  Each is of a sector, and a cut may leave a block of the file system written in part.
 
 use std::{collections::HashMap, fs, ops::Range, path::Path, result::Result as StdResult};
 
@@ -254,23 +258,32 @@ fn look(mut disk: Disk, copies: &Copies) -> Result<(usize, usize)> {
 
 /// Look at everything that the disk with the image `before` may have held as `log` was written,
 /// and say how much that was.  One that needs a repair, late in the log, is written to `keep`.
-/// `idle` is the log as it was once when nothing was being written.
+/// `idle` is the log as it was once when nothing was being written.  The disk is an SD card if
+/// `is_card`, and else one with a cache.
 pub fn cuts(
     before: &Path,
     idle: &Path,
     log: &Path,
     copies: &Copies,
     keep: &Path,
+    is_card: bool,
 ) -> Result<String> {
-    check_idle(&fs::read(idle)?)?;
+    if !is_card {
+        check_idle(&fs::read(idle)?)?;
+    }
     let (before, log) = (fs::read(before)?, fs::read(log)?);
-    let (said, kept) = replay(&before, &entries(&log)?.0, copies)?;
+    let (said, kept) = replay(&before, &entries(&log)?.0, copies, is_card)?;
     fs::write(keep, kept)?;
     Ok(said)
 }
 
 /// Do as [`cuts`] says, and give the image to keep.
-fn replay(before: &[u8], entries: &[Entry], copies: &Copies) -> Result<(String, Vec<u8>)> {
+fn replay(
+    before: &[u8],
+    entries: &[Entry],
+    copies: &Copies,
+    is_card: bool,
+) -> Result<(String, Vec<u8>)> {
     let mut disk = Disk::new(before)?;
     let (mut looks, mut repairs, mut made) = (0, 0, 0);
     let mut is_flushed = true;
@@ -280,7 +293,7 @@ fn replay(before: &[u8], entries: &[Entry], copies: &Copies) -> Result<(String, 
             is_flushed = true;
             continue;
         };
-        if !is_flushed {
+        if !is_flushed && !is_card {
             return Err(format!("entry {n}: a write before the last was flushed").into());
         }
         is_flushed = false;
@@ -396,7 +409,7 @@ mod tests {
         then(&mut fs, copies);
         let log = encode(&log.borrow());
         let copies = Copies { from: dir.path(), source: "source", dir: "copies" };
-        let done = replay(&before, &entries(&log).unwrap().0, &copies);
+        let done = replay(&before, &entries(&log).unwrap().0, &copies, false);
         done.map(|(said, _)| said).map_err(|err| err.to_string())
     }
 

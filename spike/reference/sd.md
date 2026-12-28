@@ -95,7 +95,11 @@ are written together: transfer mode with command, block size with block count.
 - The device tree has `brcm,bcm2711-emmc2` at `emmc2bus/emmc2@7e340000`, 0x100 bytes, SPI 126, high
   level. `broken-cd`: the card detect can't be used. Its bus has `dma-ranges` that start at
   bus address 0xc0000000.
-- QEMU's `raspi4b` has two standard controllers, version 3, and puts the card in the second.
+- `soc/mmcnr@7e300000`, `brcm,bcm2835-sdhci`, is a standard controller too, on the same interrupt.
+  The board has its radio there.
+- QEMU 10.2.1's `raspi4b` has both, version 3, but has its card on the one at 7e300000. Seen by
+  setting the functions of GPIO 48 to 53 and the word at 7e2000d0: function 4 takes the card to the
+  old host at 7e202000, and nothing takes it to EMMC2.
   Its clock manager says that `emmc2` has 0 Hz, so the capabilities or a default must give the
   base clock.
 - The Pi 500+ has another controller (`hardware/pi500plus-bringup.md`); it is M12's.

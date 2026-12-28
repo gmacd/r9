@@ -6,12 +6,12 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::blk::{Block, ERR_IO, ERR_UNKNOWN, SHARED_LEN, SLOTS};
+use super::blk::{Block, ERR_UNKNOWN, SHARED_LEN, SLOTS};
 use super::queue::Shared;
 use super::{BLOCK_DEVICE, Registers, device_id};
 use crate::arch::{at_next_switch, preempt_after};
 use crate::dev::ERR_INTERRUPTED;
-use crate::devsd::{Disk, ERR_PAST_END, Geometry};
+use crate::devsd::{Disk, ERR_IO, ERR_PAST_END, Geometry};
 use crate::mach::mach;
 use crate::mem::{PhysAddr, VirtRange};
 use crate::proc::{Pid, State, kill_for_test, kproc, lock_for_test, reset_for_test, with_table};
