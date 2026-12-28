@@ -100,7 +100,7 @@ impl Qid {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stat<'a> {
     /// The type of the device the file is on, for the kernel's own use: a
-    /// file of r9's own carries its qid's type.
+    /// file of r9's own carries its qid's type, and one of a mounted server `M`.
     pub ty: u16,
     /// The device the file is on, its number in the device table.
     pub dev: u32,
@@ -165,6 +165,11 @@ impl Stat<'_> {
             gid: "",
             muid: "",
         }
+    }
+
+    /// Whether the file is a directory.
+    pub fn is_dir(&self) -> bool {
+        self.qid.is_dir()
     }
 
     /// The whole length of the record on the wire, its size field included,
@@ -341,6 +346,7 @@ mod tests {
             gid: "r9",
             muid: "r9",
         };
+        assert!(stat.is_dir() && !sample().is_dir());
         let mut buf = [0u8; 64];
         let n = stat.encode(&mut buf).expect("the buffer holds the record");
         let decoded = Stat::decode(&buf[..n]).expect("the record decodes");

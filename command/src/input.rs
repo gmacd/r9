@@ -23,8 +23,9 @@ impl InputBuffer {
 
     /// The next line without its newline, or `None` at the end of the file.  The
     /// last line needs no newline, and is returned like any other without one.
-    /// Every other byte is kept, a carriage return or a NUL too.  The buffer grows to hold a line of any
-    /// length.
+    /// Every other byte is kept, a carriage return or a NUL too.  Counting and exact
+    /// copying use [`block`](InputBuffer::block).  The buffer grows to hold a line of
+    /// any length.
     pub fn line(
         &mut self,
         mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,
@@ -46,7 +47,7 @@ impl InputBuffer {
     }
 
     /// The bytes read and not yet taken, or the next ones there are, or `None` at
-    /// the end of the file.
+    /// the end of the file.  Every byte comes once, for counting and exact copying.
     pub fn block(
         &mut self,
         mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,

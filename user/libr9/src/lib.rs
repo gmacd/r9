@@ -29,6 +29,13 @@
 //! });
 //! ```
 //!
+//! [`Input::line`] takes the newline off and does not say when the last one is
+//! missing, so a command that counts bytes, as `wc` does, or copies exactly reads
+//! by [`Input::block`].
+//!
+//! A command that decides by an error asks it, as in `err.is_not_found()`, and does
+//! not compare its text.
+//!
 //! The functions that return a `bool` or an `Option` are the system calls
 //! themselves, for programs that test them.
 //!

@@ -55,13 +55,15 @@ impl File {
         syscall::read(self.0, buf).ok_or_else(last_error)
     }
 
-    /// Write all of `bytes`, unbuffered.
+    /// Write all of `bytes` at once, after buffered output.
     pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+        output::flush();
         write_whole(self.0, bytes, -1)
     }
 
-    /// Write all of `bytes` at `offset`, unbuffered.
+    /// Write all of `bytes` at `offset` at once, after buffered output.
     pub fn write_at(&self, bytes: &[u8], offset: i64) -> Result<(), Error> {
+        output::flush();
         write_whole(self.0, bytes, offset)
     }
 

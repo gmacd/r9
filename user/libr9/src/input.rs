@@ -32,12 +32,14 @@ impl Input {
 
     /// The next line without its newline, or `None` at the end.  A line may have
     /// any length.  A last line that has no newline is returned like any other, so
-    /// a command that must copy its input exactly uses [`block`](Input::block).
+    /// lines do not say how many bytes the file has: counting and exact copying use
+    /// [`block`](Input::block).
     pub fn line(&mut self) -> Result<Option<&[u8]>, Error> {
         self.buffer.line(|buf| self.file.read(buf))
     }
 
-    /// The next bytes, as many as there are at once, or `None` at the end.
+    /// The next bytes, as many as there are at once, or `None` at the end.  Every
+    /// byte of the file comes once, so this is for counting and exact copying.
     pub fn block(&mut self) -> Result<Option<&[u8]>, Error> {
         self.buffer.block(|buf| self.file.read(buf))
     }

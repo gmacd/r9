@@ -16,9 +16,10 @@ static BUFFERS: OneThread<OutputBuffers> = OneThread::new(OutputBuffers::new());
 ///
 /// The buffer is written when it is full, before the program waits or changes its
 /// descriptors, when the `Output` is dropped, and when the program ends in any way
-/// but being killed.  When a write fails the program prints `program: write error: ` and the error, and exits with it.  A
-/// command that is to go on after a failed write uses
-/// [`File::write`](crate::File::write).
+/// but being killed.  When a write fails the program prints
+/// `program: write error: ` and the error, and exits with it.  A command that is to
+/// go on after a failed write uses [`File::write`](crate::File::write), which writes
+/// what is buffered first, so the two keep their order on one descriptor.
 pub struct Output(File);
 
 impl Output {

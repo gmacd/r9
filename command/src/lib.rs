@@ -21,7 +21,7 @@ mod stat;
 mod testalloc;
 
 pub use date::Date;
-pub use error::{ERR_NOMEM, Error};
+pub use error::{ERR_NOMEM, ERR_NOTDIR, Error};
 pub use flags::Flags;
 pub use input::InputBuffer;
 pub use output::OutputBuffers;

@@ -244,7 +244,9 @@ fn check_close_on_exec() {
 }
 
 /// Opening a missing file fails, and the error string the process carries
-/// is a non-empty string saying why.
+/// is a non-empty string saying why, by which a command knows a missing file.
+/// A file used as a directory is known too, by the kernel's error for a walk through
+/// it and by [`Dir`](libr9::Dir)'s for an open.
 fn check_missing_file_fails() {
     if libr9::open("/no/such/file", libr9::OREAD).is_some() {
         libr9::exits("init: open of a missing file did not fail");
@@ -253,6 +255,14 @@ fn check_missing_file_fails() {
     match libr9::errstr(&mut err) {
         Some(s) if !s.is_empty() => {}
         _ => libr9::exits("init: errstr after the failed open was empty"),
+    }
+    let error = |path| libr9::File::open(path, libr9::OREAD).err();
+    if !error("/no/such/file").is_some_and(|err| err.is_not_found())
+        || !error("/dev/null/file").is_some_and(|err| err.is_not_directory())
+        || !libr9::Dir::open("/dev/null").is_err_and(|err| err.is_not_directory())
+        || !libr9::Dir::open("/no/such/dir").is_err_and(|err| err.is_not_found())
+    {
+        libr9::exits("init: the errors commands decide by have other texts");
     }
 }
 

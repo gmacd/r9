@@ -5,6 +5,14 @@ use core::fmt;
 /// The error for memory that could not be had.
 pub const ERR_NOMEM: &str = "out of memory";
 
+/// The error for a file that is not there: the text the kernel and `ramfs` have for
+/// it.  `init` checks on the machine that both still do.
+const ERR_NOTFOUND: &str = "file does not exist";
+
+/// The error for a file that is used as a directory: the text the kernel has for it,
+/// which `init` checks too.
+pub const ERR_NOTDIR: &str = "not a directory";
+
 /// The error of something that failed without saying why.
 const UNKNOWN: &str = "unknown error";
 
@@ -24,6 +32,16 @@ impl Error {
     /// The text of the error.
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or(UNKNOWN)
+    }
+
+    /// Whether the file was not there.
+    pub fn is_not_found(&self) -> bool {
+        *self == ERR_NOTFOUND
+    }
+
+    /// Whether something that is no directory was used as one.
+    pub fn is_not_directory(&self) -> bool {
+        *self == ERR_NOTDIR
     }
 }
 
@@ -74,6 +92,17 @@ mod tests {
         assert_eq!(err.as_str(), "file does not exist");
         assert_eq!(format!("{err} {err:?}"), "file does not exist \"file does not exist\"");
         assert!(err == "file does not exist" && err == *"file does not exist" && err != "");
+    }
+
+    #[test]
+    fn the_errors_commands_decide_by_are_told_apart() {
+        let kinds = |text| {
+            let err = Error::from(text);
+            (err.is_not_found(), err.is_not_directory())
+        };
+        assert_eq!(kinds("file does not exist"), (true, false));
+        assert_eq!(kinds("not a directory"), (false, true));
+        assert_eq!(kinds("permission denied"), (false, false));
     }
 
     #[test]

@@ -90,8 +90,8 @@ fn check_file() {
     let is_right = Stat::decode(&buf[..len])
         .is_ok_and(|stat| (stat.name, stat.length, stat.mode) == ("note", 7, 0o644));
     expect(is_right, "the stat of a file was wrong");
-    let missing = libr9::open("/tmp/none", libr9::OREAD);
-    expect(missing.is_none() && last_error_is("file does not exist"), "a missing file opened");
+    let missing = libr9::File::open("/tmp/none", libr9::OREAD);
+    expect(missing.is_err_and(|err| err.is_not_found()), "a missing file opened");
     libr9::println!("ramfs: file ok");
 }
 
