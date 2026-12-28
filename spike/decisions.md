@@ -152,3 +152,13 @@ machine has SVE.
 
 The kernel stays soft-float, so the registers are only saved when another
 program runs, when a note handler starts, and for a fork.
+
+## 25. USB: the controller in the kernel, HID and enumeration in user space
+
+Graham's choice, 2026-12-28, for M13. It narrows decision 5, by which input
+drivers are kernel devices. The kernel has the host controller, the endpoints
+as files (`#u`) and the device that serves input to programs (`#i`). A program,
+`usbd`, finds the devices, reads what they say of themselves, and turns their
+reports into keys and moves. Plan 9 has the same split. What a stranger's
+device sends is thus parsed outside the kernel. The cost is that a USB keyboard
+does nothing until user space runs; the header UART's console works before.
