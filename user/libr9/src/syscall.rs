@@ -128,6 +128,8 @@ fn current_end() -> usize {
 /// segment's initial end, one that would meet the stack or leave the user
 /// address space, and one that runs out of memory partway are refused, and
 /// change nothing.  A move it accepts updates the end [`sbrk`] builds on.
+/// A program that allocates must not move the end below memory the heap has
+/// taken.
 pub fn brk(addr: usize) -> bool {
     // SAFETY: the call is the kernel's convention: the `brk` number in x8,
     // the new end in x0, and an `svc #0`; the result comes back in x0, the
@@ -153,7 +155,9 @@ pub fn brk(addr: usize) -> bool {
 /// moved from — the start of the memory a grow adds — or `None` when the
 /// kernel refuses the move, which changes nothing.  The move is [`brk`] to
 /// the current end plus `incr`; the library keeps the current end, its
-/// initial value the linker script's `end` symbol.
+/// initial value the linker script's `end` symbol.  A program that allocates may
+/// grow the segment itself, for the heap steps over what it adds, but must not
+/// move the end below memory the heap has taken.
 pub fn sbrk(incr: isize) -> Option<usize> {
     let old = current_end();
     let new = old.checked_add_signed(incr)?;
@@ -619,6 +623,42 @@ pub fn bind(new: &str, old: &str, flag: u64) -> bool {
             in("x2") old.as_ptr(),
             in("x3") old.len(),
             in("x4") flag,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
+/// Mount the tree a 9P2000 file server serves through the pipe end `fd` onto
+/// `old` under `flag`, returning whether the kernel accepted: [`MREPL`] makes
+/// the tree the whole of what `old` names, [`MBEFORE`] and [`MAFTER`] put it
+/// before or after what is there, and [`MCREATE`] allows creation.  `afd` is
+/// the descriptor to authenticate on, which must be -1, and `aname` names the
+/// tree to ask the server for, `None` being the empty name.  The call waits
+/// for the server, so the server must be another process, and the string
+/// [`errstr`] carries says why a mount is refused.
+pub fn mount(fd: u64, afd: u64, old: &str, flag: u64, aname: Option<&str>) -> bool {
+    let pair = aname.map(|name| [name.as_ptr() as u64, name.len() as u64]);
+    let aname = pair.as_ref().map_or(core::ptr::null(), |pair| pair.as_ptr());
+    // SAFETY: the call is the kernel's convention: the `mount` number in
+    // x8, the descriptor in x0, `afd` in x1, the old path's address in x2
+    // and its length in x3, the flag in x4, the aname pair's address in x5 —
+    // null for the empty name — and an `svc #0`; the result comes back in
+    // x0, the same register the descriptor went in, so it is read as the
+    // call's output.  The pair is the caller's own, on its stack, and stays
+    // there for the duration of the call, which is what the kernel reads it
+    // through.
+    let result: u64;
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") MOUNT => _,
+            inlateout("x0") fd => result,
+            in("x1") afd,
+            in("x2") old.as_ptr(),
+            in("x3") old.len(),
+            in("x4") flag,
+            in("x5") aname,
             options(nostack)
         );
     }

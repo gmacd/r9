@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "ninep"]
+members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "ninep", "heap"]
 
 [profile.dev]
 panic = "abort"

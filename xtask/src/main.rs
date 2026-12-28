@@ -453,7 +453,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     cmd.arg("build");
     cmd.arg("--manifest-path").arg("user/Cargo.toml");
     cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
-    cmd.arg("-Z").arg("build-std=core");
+    cmd.arg("-Z").arg("build-std=core,alloc");
     cmd.arg("-Z").arg("json-target-spec");
     cmd.arg("--config").arg(format!(
         "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
@@ -526,7 +526,7 @@ fn lint_user(arch: Arch, verbose: bool) -> Result<()> {
     cmd.arg("clippy");
     cmd.arg("--manifest-path").arg("user/Cargo.toml");
     cmd.arg("--target").arg(format!("lib/{}.json", arch.target()));
-    cmd.arg("-Z").arg("build-std=core");
+    cmd.arg("-Z").arg("build-std=core,alloc");
     cmd.arg("-Z").arg("json-target-spec");
     cmd.arg("--").arg("-Dwarnings");
     cmd.current_dir(workspace());
@@ -1014,6 +1014,7 @@ impl TestStep {
 
         all_cmd_args.push(vec!["test".to_string(), "--package".to_string(), "port".to_string()]);
         all_cmd_args.push(vec!["test".to_string(), "--package".to_string(), "ninep".to_string()]);
+        all_cmd_args.push(vec!["test".to_string(), "--package".to_string(), "heap".to_string()]);
         if !self.miri {
             all_cmd_args.push(vec![
                 "test".to_string(),

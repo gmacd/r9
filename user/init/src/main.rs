@@ -1,6 +1,6 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
-//! the brk, sleep, nsec, preemption, tick, stat, boot archive, pipe,
+//! the brk, heap, sleep, nsec, preemption, tick, stat, boot archive, pipe,
 //! environment, descriptor device, posted file, process device and name-space
 //! checks — each leaving the data segment where it found it — then forks four
 //! children — one exits `one`, one `two`, one first writes a value to a
@@ -19,6 +19,10 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::hint::black_box;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The value the third child writes to [`MARK`] for its grandchild: the
@@ -101,8 +105,19 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 10] =
-    ["bind", "cat", "echo", "fbflip", "fbtext", "init", "kill", "ps", "screentest", "unmount"];
+const BOOT_PROGRAMS: [&str; 11] = [
+    "bind",
+    "cat",
+    "echo",
+    "fbflip",
+    "fbtext",
+    "init",
+    "kill",
+    "mount",
+    "ps",
+    "screentest",
+    "unmount",
+];
 
 /// The records of the union of `/boot/bin` and `/dev`.
 const UNION_RECORDS: usize = BOOT_PROGRAMS.len() + DEV_FILES.len();
@@ -119,8 +134,8 @@ const ROOT_DIRS: [&str; 9] = ["dev", "boot", "bin", "tmp", "env", "proc", "fd", 
 const ECHO_PREFIX: &[u8] = b"echo: ";
 
 /// The program's main: the runtime's `_start` calls it.  It prints
-/// `init: hello`, runs the file-descriptor, brk, sleep, nsec, stat and
-/// boot archive checks, then the fork test.  Each child of the fork test goes on from
+/// `init: hello`, runs the file-descriptor, brk, heap, sleep, nsec, stat
+/// and boot archive checks, then the fork test.  Each child of the fork test goes on from
 /// the call that made it, so the call site is the child's role: the first
 /// fork's child exits `one`, the second's `two`, the third's runs the
 /// third child, the fourth's the fourth; the maker goes on to the next
@@ -130,6 +145,7 @@ extern "C" fn main() {
     libr9::println!("init: hello");
     check_files();
     check_brk();
+    check_heap();
     check_sleep_and_nsec();
     check_preemption();
     check_tick_under_load();
@@ -518,6 +534,70 @@ fn check_brk_into_stack_fails() {
     let into_stack = core::ptr::addr_of!(probe) as usize;
     if libr9::brk(into_stack) {
         libr9::exits("init: brk into the stack did not fail");
+    }
+}
+
+/// The bytes the heap check's `Vec` grows to: past a megabyte.
+const HEAP_BYTES: usize = 1024 * 1024 + 1;
+
+/// The length of the heap check's pattern: a prime, so that bytes copied to the
+/// wrong place do not match.
+const HEAP_PATTERN_LEN: usize = 251;
+
+/// The heap checks run in a child, whose memory goes with it, and print
+/// `heap: ok` when it exits `ok`.
+fn check_heap() {
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => use_heap(),
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            match libr9::await_child(&mut buf) {
+                Some(msg) if exited_with(msg, "ok") => libr9::println!("heap: ok"),
+                _ => libr9::exits("init: the heap child did not exit ok"),
+            }
+        }
+        None => libr9::exits("init: the heap fork failed"),
+    }
+}
+
+/// The child of [`check_heap`]: a `Vec` that grows past a megabyte with a `Box`
+/// and a `String` made on the way holds what was put in it, as they do, and when
+/// it is freed the same again fits without moving the break.
+fn use_heap() -> ! {
+    let pattern: [u8; HEAP_PATTERN_LEN] = core::array::from_fn(|i| i as u8);
+    let mut bytes = Vec::new();
+    fill_heap_bytes(&mut bytes, &pattern, HEAP_BYTES / 2);
+    let number = black_box(Box::new(0x5a5a_a5a5_u64));
+    let mut word = String::from("he");
+    fill_heap_bytes(&mut bytes, &pattern, HEAP_BYTES);
+    word.push_str("ap");
+    check_heap_bytes(&bytes, &pattern);
+    let capacity = bytes.capacity();
+    drop(bytes);
+    let end = libr9::sbrk(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    fill_heap_bytes(&mut bytes, &pattern, HEAP_BYTES);
+    check_heap_bytes(&bytes, &pattern);
+    if *black_box(number) != 0x5a5a_a5a5 || black_box(word) != "heap" {
+        libr9::exits("the heap lost a Box or a String")
+    }
+    if end.is_none() || libr9::sbrk(0) != end {
+        libr9::exits("the heap did not use freed memory")
+    }
+    libr9::exits("ok")
+}
+
+/// Push whole patterns onto `bytes` until it holds at least `len` bytes.
+fn fill_heap_bytes(bytes: &mut Vec<u8>, pattern: &[u8], len: usize) {
+    while bytes.len() < len {
+        black_box(&mut *bytes).extend_from_slice(pattern);
+    }
+}
+
+/// End the child unless `bytes` is whole patterns.
+fn check_heap_bytes(bytes: &Vec<u8>, pattern: &[u8]) {
+    if !black_box(bytes).chunks(pattern.len()).all(|chunk| chunk == pattern) {
+        libr9::exits("the heap lost bytes of a Vec")
     }
 }
 
@@ -2354,9 +2434,9 @@ fn pid_digits(pid: u64, buf: &mut [u8; 20]) -> &str {
 }
 
 /// The name-space checks: `#` names, binds, unions and their order, and the
-/// groups `rfork` shares, copies and replaces, and the `bind` and `unmount`
-/// commands.  They print nothing of their own but the one exec's line and what
-/// the commands say when they are refused or used wrongly.
+/// groups `rfork` shares, copies and replaces, and the `bind`, `unmount` and
+/// `mount` commands.  They print nothing of their own but the one exec's line
+/// and what the commands say when they are refused or used wrongly.
 fn check_namespace() {
     check_hash_cons();
     check_opens_of_dev_are_apart();
@@ -2373,6 +2453,7 @@ fn check_namespace() {
     check_stat_names_the_path();
     check_no_walk_through_a_file();
     check_bind_and_unmount_commands();
+    check_mount_command();
 }
 
 /// The stat of a path carries the path's last element as the name:
@@ -2419,6 +2500,19 @@ fn check_bind_and_unmount_commands() {
     run("/bin/unmount", &["/bin"], "");
     check_bin_lists(&[]);
     run("/boot/bin/unmount", &["--", "/bin"], "not mounted");
+}
+
+/// The `mount` command's checks: with no operands, too many, or both `-a` and
+/// `-b` it says how it is used and exits `usage`, and a file that cannot carry
+/// 9P — `/dev/null` — is refused with the kernel's error for it, `cannot mount
+/// that file`.
+fn check_mount_command() {
+    let wrong: [&[&str]; 3] =
+        [&[], &["/dev/null", "/tmp", "spec", "more"], &["-a", "-b", "/dev/null", "/tmp"]];
+    for args in wrong {
+        run("/boot/bin/mount", args, "usage");
+    }
+    run("/boot/bin/mount", &["/dev/null", "/tmp"], "cannot mount that file");
 }
 
 /// `bind` and `unmount` with too few names or too many, with a flag they do

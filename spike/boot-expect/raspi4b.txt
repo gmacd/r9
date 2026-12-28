@@ -10,6 +10,7 @@ preempt: self-test ok
 addrspace: self-test ok
 user: self-test ok
 init: hello
+heap: ok
 dup: ok
 hello from exec
 pipeline check
@@ -31,6 +32,10 @@ usage: unmount [new] old
 usage: unmount [new] old
 usage: unmount [new] old
 unmount: not mounted
+usage: mount [-a|-b] [-c] servefile old [spec]
+usage: mount [-a|-b] [-c] servefile old [spec]
+usage: mount [-a|-b] [-c] servefile old [spec]
+mount: cannot mount that file
 fbtext: ok
 fbflip: 30 frames
 flip: ok

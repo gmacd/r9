@@ -38,6 +38,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "heap"
+version = "0.1.0"
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
@@ -55,7 +59,15 @@ dependencies = [
 name = "libr9"
 version = "0.1.0"
 dependencies = [
+ "heap",
  "ninep",
+]
+
+[[package]]
+name = "mount"
+version = "0.1.0"
+dependencies = [
+ "libr9",
 ]
 
 [[package]]
