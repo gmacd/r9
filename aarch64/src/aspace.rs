@@ -26,7 +26,8 @@
 //! walks leaves the translations they cached in the TLB, and a kernel
 //! process must not inherit the previous process's user pages.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{
     pagealloc,
@@ -59,6 +60,55 @@ const NO_USER_ROOT: u64 = u64::MAX;
 /// interrupts masked, so nothing races on it; the atomic keeps the access
 /// sound without `unsafe`.
 static LOADED_USER_ROOT: AtomicU64 = AtomicU64::new(NO_USER_ROOT);
+
+/// Whether instructions have been written since the instruction caches were last
+/// invalidated.  Set and cleared with interrupts masked, as
+/// [`LOADED_USER_ROOT`] is.
+static TEXT_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// Make the `len` bytes at `text`, instructions just written there or zeroed,
+/// reach the point of unification, where instruction fetches see them, and note
+/// that the instruction caches are out of date.  `text` is the mapping they were
+/// written through, not the one they run at.  With [`invalidate_stale_text`]
+/// this is the sequence of the Arm ARM (DDI 0487, B2.2.5 and B2.7.4.2): `dc
+/// cvau` for each line, `dsb ish`, `ic ialluis`, `dsb ish`, `isb`.  The
+/// invalidation is of everything, since one by address through another mapping
+/// does not reach a cache indexed by virtual address (D8.18.2).
+///
+/// # Safety
+/// The bytes must be mapped readable, with interrupts masked for as long as
+/// they are.
+unsafe fn clean_text(text: *const u8, len: usize) {
+    let cache_type: usize;
+    // SAFETY: CTR_EL0 is readable and reading it has no side effects.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) cache_type, options(nomem, nostack, preserves_flags))
+    };
+    let line = 4 << (cache_type >> 16 & 0xf);
+    let start = text as usize;
+    for addr in (start & !(line - 1)..start + len).step_by(line) {
+        // SAFETY: the line holds bytes the caller says are mapped, and the
+        // operation changes no data that a load can see.
+        unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+    }
+    // SAFETY: a barrier has no other effect.
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+    TEXT_WRITTEN.store(true, Ordering::Relaxed);
+}
+
+/// Invalidate the instruction caches if [`clean_text`] has run since the last
+/// time.  Every way to user mode in a new space or a new image passes
+/// [`arch_aspace_switch`], which calls this, so an exec or a fork pays for one
+/// invalidation however many pages it wrote.  Interrupts are masked.
+fn invalidate_stale_text() {
+    if TEXT_WRITTEN.swap(false, Ordering::Relaxed) {
+        // SAFETY: dropping what the instruction caches hold only makes later
+        // fetches read memory again.
+        unsafe {
+            asm!("ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags));
+        }
+    }
+}
 
 /// Record that the user root table at `pa` is loaded in TTBR0.
 fn record_loaded_root(pa: PhysAddr) {
@@ -115,8 +165,9 @@ fn user_entry(perms: port::segment::Perms) -> vm::Entry {
 /// Map zeroed pages for `[base, base + len)` in the space, with `perms`,
 /// refusing permissions that are both writable and executable, and a `base`
 /// or `len` that is not a multiple of [`port::mem::PAGE_SIZE_4K`], so the
-/// mapped pages lie in the range itself.  The whole range must lie below
-/// [`port::segment::USTKTOP`], which the top root table index owns.  Returns
+/// mapped pages lie in the range itself.  The whole range must lie from
+/// [`port::segment::UZERO`] up to [`port::segment::USTKTOP`], above which the
+/// top root table index owns the addresses.  Returns
 /// whether every page was mapped; a page already mapped makes the call fail,
 /// leaving the pages mapped before it in place.
 #[unsafe(no_mangle)]
@@ -141,7 +192,7 @@ pub unsafe extern "Rust" fn arch_aspace_map(
     let Some(end) = base.checked_add(len) else {
         return false;
     };
-    if end > port::segment::USTKTOP {
+    if base < port::segment::UZERO || end > port::segment::USTKTOP {
         return false;
     }
 
@@ -161,6 +212,11 @@ pub unsafe extern "Rust" fn arch_aspace_map(
             }
         };
         vmtrait.clear_unmapped_page(page_pa);
+        if perms.exec {
+            // SAFETY: the page is mapped for the length of the call, which
+            // masks interrupts.
+            vm::with_tmp_page(page_pa, |page| unsafe { clean_text(page, PAGE_SIZE_4K) });
+        }
         if !map_user_leaf(va, entry.with_phys_addr(page_pa).with_page_or_table(true), &vmtrait) {
             pagealloc::free_physpage(page_pa).ok();
             mapped = false;
@@ -195,7 +251,7 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: u
     let Some(end) = base.checked_add(len) else {
         return false;
     };
-    if end > port::segment::USTKTOP {
+    if base < port::segment::UZERO || end > port::segment::USTKTOP {
         return false;
     }
 
@@ -301,7 +357,7 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    if end > port::segment::USTKTOP {
+    if addr < port::segment::UZERO || end > port::segment::USTKTOP {
         return false;
     }
 
@@ -339,9 +395,10 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
 /// process will run: a text page is read-only at every privilege level, so
 /// the bytes go in through a temporary writable mapping at TMP_PAGE_VA
 /// rather than the space's own, and the page's translation is left
-/// untouched.  Returns `false` when the handle names no space, when `addr`
-/// is not mapped in the space as a page, or when the bytes do not fit in
-/// the page from `addr` on.  The space's table is loaded into TTBR0 for the
+/// untouched.  The instruction caches learn of them as [`clean_text`] says.
+/// Returns `false` when the handle names no space, when `addr` is not
+/// mapped in the space as a page, or when the bytes do not fit in the page
+/// from `addr` on.  The space's table is loaded into TTBR0 for the
 /// walk and stays loaded, as [`arch_aspace_copy_in`] leaves it.  Interrupts
 /// must be masked across the call, as the scheduler and the boot self-test
 /// mask them.
@@ -365,7 +422,7 @@ pub unsafe extern "Rust" fn arch_aspace_fill_text(
         return false;
     };
     let offset = addr & (PAGE_SIZE_4K - 1);
-    if len > PAGE_SIZE_4K - offset {
+    if addr < port::segment::UZERO || len > PAGE_SIZE_4K - offset {
         return false;
     }
 
@@ -373,17 +430,19 @@ pub unsafe extern "Rust" fn arch_aspace_fill_text(
         // SAFETY: the temporary mapping maps the page read-write for the
         // length of the call, and the bytes fit in the page from `addr`'s
         // offset on, so they name memory this function may write.
-        unsafe { core::ptr::copy_nonoverlapping(src, page.add(offset), len) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, page.add(offset), len);
+            clean_text(page.add(offset), len);
+        }
     });
 
     true
 }
 
-/// The most leaf pages an address-space copy records: a user space holds a
-/// text and a data segment and the 2 MiB user stack, some 520 pages, and
-/// the stack is the most of it, so the bound is what a copy can hold.  The
-/// records live in a static, not on the stack: the kernel stack is 16 KiB
-/// and a record array of that size would not fit.  One CPU runs the
+/// The most leaf pages an address-space copy records.  The 2 MiB user stack
+/// takes 512 of them, so a process whose text, data and `brk` memory come to
+/// more than another 2 MiB runs but cannot fork.  The records
+/// live in a static, not on the stack: the kernel stack is 16 KiB and a record array of that size would not fit.  One CPU runs the
 /// kernel, the copy runs with interrupts masked, and [`arch_aspace_copy`]
 /// never nests, so the static is sound.
 const COPY_RECORDS_MAX: usize = 1024;
@@ -547,23 +606,14 @@ fn copy_user_subtree(
                     Err(_) => return Err(()),
                 };
                 vm::with_tmp_page(new_pa, |page| {
-                    // SAFETY: the source's root is loaded, so the word at
-                    // `child_va + word * 8` is in the leaf page being copied
-                    // and readable; `child_va` is page-aligned, so the words
-                    // are aligned; and the temporary mapping maps the fresh
-                    // page for the length of the call, so the words land in
-                    // it.  The copy is volatile word by word: the leaf may
-                    // sit at user address 0 — a user text segment lies at
-                    // `UTZERO` — and a plain copy's non-null requirement
-                    // would reject the source there.
+                    // SAFETY: the source's root is loaded, so `child_va` is the
+                    // leaf page being copied, readable and not null, since no
+                    // page is mapped below UZERO, and the temporary mapping
+                    // maps the fresh page for the length of the call.
                     unsafe {
-                        let src = child_va as *const u64;
-                        let dst = page as *mut u64;
-                        for word in 0..PAGE_SIZE_4K / core::mem::size_of::<u64>() {
-                            core::ptr::write_volatile(
-                                dst.add(word),
-                                core::ptr::read_volatile(src.add(word)),
-                            );
+                        core::ptr::copy_nonoverlapping(child_va as *const u8, page, PAGE_SIZE_4K);
+                        if !entry.uxn() {
+                            clean_text(page, PAGE_SIZE_4K);
                         }
                     }
                 });
@@ -649,6 +699,7 @@ pub unsafe extern "Rust" fn arch_aspace_switch(aspace: usize) {
     let status = port::arch::splhi();
     vm::load_user_root(root_pa);
     record_loaded_root(root_pa);
+    invalidate_stale_text();
     port::arch::splx(status);
 }
 

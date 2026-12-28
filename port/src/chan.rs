@@ -357,8 +357,9 @@ impl Chan {
     /// already and keeps the mode it has, as an error when it may not.  That
     /// mode must allow the reads and writes asked for, and a write for
     /// [`OTRUNC`].  Any other flag is refused, and so is
-    /// [`OEXEC`](crate::syscall::OEXEC): an exec needs a file it can read
-    /// without waiting, which a shared Chan need not be.
+    /// [`OEXEC`](crate::syscall::OEXEC): an exec asks the device for its reads
+    /// itself, so it must not get a Chan that the kernel may have claimed as the
+    /// connection to a file server.
     pub fn check_access(&self, mode: u64) -> crate::Result<()> {
         let access = mode & !OTRUNC;
         if access > ORDWR {

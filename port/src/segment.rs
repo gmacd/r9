@@ -3,7 +3,7 @@
 //! maps the pages of every segment when the segment is made.
 //!
 //! The user address limits are constants: user addresses start at
-//! [`UTZERO`], and a stack of [`USTACK_SIZE`] bytes sits at the top of the
+//! [`UZERO`], and a stack of [`USTACK_SIZE`] bytes sits at the top of the
 //! user address space, growing down from [`USTKTOP`].  The top root table
 //! index is the machine's recursive entry, so user mappings stop below it.
 //!
@@ -90,8 +90,10 @@ impl Segment {
 /// The most segments one address space holds.
 pub const MAX_SEGMENTS: usize = 8;
 
-/// The first user address: user mappings start here.
-pub const UTZERO: usize = 0;
+/// The first user address: programs are linked here and nothing is mapped
+/// below it.  A user access through a null pointer therefore faults, and no
+/// user address the kernel copies to or from is null.
+pub const UZERO: usize = 0x1_0000;
 
 /// The top of a user stack, and of the user address space: the stack grows
 /// down from here.  The top root table index is the machine's recursive
@@ -212,7 +214,7 @@ impl BrkMove {
 pub fn brk_move(segs: &Segments, new_top: usize) -> crate::Result<BrkMove> {
     let bss = segs.find_kind(Kind::Bss).ok_or("brk_move: no data segment")?;
     let stack = segs.find_kind(Kind::Stack).ok_or("brk_move: no stack segment")?;
-    if new_top < bss.base || new_top >= stack.base || new_top > USTKTOP {
+    if new_top < bss.base.max(UZERO) || new_top >= stack.base || new_top > USTKTOP {
         return Err("brk_move: the end is out of the user range");
     }
     let mapped_top = bss.top.next_multiple_of(PAGE_SIZE_4K);
@@ -286,7 +288,8 @@ mod tests {
     /// user address space, below the machine's recursive root entry.
     #[test]
     fn limits_fit_a_stack() {
-        assert!(USTKTOP > USTACK_SIZE);
+        assert!(USTKTOP - USTACK_SIZE > UZERO);
+        assert!(UZERO.is_multiple_of(PAGE));
         assert!(USTACK_SIZE.is_multiple_of(PAGE));
         assert!(USTKTOP.is_multiple_of(PAGE));
         assert_eq!(
@@ -297,7 +300,7 @@ mod tests {
     }
 
     /// The base a spawned process's data segment starts at: the page after
-    /// a page of text at [`UTZERO`].
+    /// a page of text at [`UZERO`].
     const BSS_BASE: usize = 0x1_0000;
 
     /// A segment set shaped like a spawned process: the data segment

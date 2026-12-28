@@ -2,14 +2,13 @@ use super::file::walk_path;
 use super::*;
 use crate::chan::Chan;
 use crate::proc::{Image, MAX_ARGS};
-use alloc::sync::Arc;
 
 /// The bytes of one (pointer, length) argument pair in user memory.
 const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
 
 /// The file an exec loads, read through its device.  The Chan is the exec's own:
 /// no open with [`OEXEC`] gives one that is shared.
-impl Image for Arc<Chan> {
+impl Image for Chan {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         crate::dev::read(self, offset, buf)
     }
@@ -75,7 +74,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
 /// heap buffers of this call's own, and build the new address space from them
 /// and the file.  The caller's address space is still loaded for the copies,
 /// which the checked copies read through.
-fn load_exec(chan: &Arc<Chan>, argv: u64, argc: usize) -> crate::Result<crate::proc::Loaded> {
+fn load_exec(chan: &Chan, argv: u64, argc: usize) -> crate::Result<crate::proc::Loaded> {
     let mut pair_bytes = bounce_buffer(argc * PAIR_LEN)?;
     crate::umem::copy_in(argv as usize, &mut pair_bytes).map_err(|_| crate::dev::ERR_BADADDR)?;
     let mut total = 0usize;

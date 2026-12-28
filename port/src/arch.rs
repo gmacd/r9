@@ -112,6 +112,7 @@ std::thread_local! {
     static TEST_CPU_ID: Cell<usize> = const { Cell::new(0) };
     static TEST_LOADED_ASPACE: Cell<Option<AddrSpace>> = const { Cell::new(None) };
     static TEST_PREEMPT: Cell<Option<TestPreempt>> = const { Cell::new(None) };
+    static TEST_ENTRY: Cell<Option<std::boxed::Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static TEST_PREEMPTED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -234,8 +235,7 @@ static TEST_AS_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 #[cfg(test)]
 unsafe fn arch_aspace_make() -> usize {
     let aspace = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    crate::testspace::make(aspace, Default::default());
-    aspace
+    if crate::testspace::make(aspace, Default::default) { aspace } else { NO_AS }
 }
 
 #[cfg(test)]
@@ -245,7 +245,10 @@ unsafe fn arch_aspace_map(
     len: usize,
     perms: crate::segment::Perms,
 ) -> bool {
-    crate::testspace::map(aspace, base, len, perms)
+    let status = splhi();
+    let mapped = crate::testspace::map(aspace, base, len, perms);
+    splx(status);
+    mapped
 }
 
 #[cfg(test)]
@@ -263,8 +266,8 @@ unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: u
 #[cfg(test)]
 unsafe fn arch_aspace_copy(aspace: usize) -> usize {
     let copied = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    crate::testspace::make(copied, crate::testspace::pages(aspace));
-    copied
+    let made = crate::testspace::make(copied, || crate::testspace::pages(aspace));
+    if made { copied } else { NO_AS }
 }
 
 /// The machine takes the masking of this one from its caller.
@@ -324,8 +327,16 @@ unsafe fn arch_enter_user_state(_handle: usize) {}
 #[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
 
+/// Run `f` when this thread next enters a program with [`enter_user_args`],
+/// before the unwinding that ends the call there frees anything.
+#[cfg(test)]
+pub fn at_test_entry(f: impl FnOnce() + 'static) {
+    TEST_ENTRY.set(Some(std::boxed::Box::new(f)));
+}
+
 /// What a call that enters a program unwinds with in a test, since it does not
-/// return: the arguments of [`enter_user_args`].
+/// return: the arguments of [`enter_user_args`], and whether interrupts were
+/// masked.  They are enabled for the unwinding, as they are in user mode.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TestEntered {
@@ -333,11 +344,15 @@ pub struct TestEntered {
     pub sp: usize,
     pub argc: usize,
     pub argv: usize,
+    pub masked: bool,
 }
 
 #[cfg(test)]
 unsafe fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
-    let entered = TestEntered { entry, sp, argc, argv };
+    if let Some(f) = TEST_ENTRY.take() {
+        f();
+    }
+    let entered = TestEntered { entry, sp, argc, argv, masked: TEST_MASKED.replace(false) };
     std::panic::resume_unwind(crate::testalloc::unlimited(|| std::boxed::Box::new(entered)));
 }
 

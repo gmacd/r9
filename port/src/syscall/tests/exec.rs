@@ -3,26 +3,32 @@
 
 use super::mount::{failed_with, in_a_process, live, mount_call};
 use super::*;
-use crate::arch::{TestEntered, test_aspace_number, test_loaded_aspace};
+use crate::arch::{TestEntered, at_test_entry, test_aspace_number, test_loaded_aspace};
 use crate::chan::Chan;
 use crate::dev::ERR_NOMEM;
 use crate::devmnt::tests::{encoded, server};
 use crate::elf::{PF_R, PF_W, PF_X};
-use crate::proc::ERR_CUT_SHORT;
 use crate::proc::tests::load::{Part, part_bytes, program};
-use crate::testalloc::without_allocation;
+use crate::proc::{ERR_CUT_SHORT, ERR_KILLED, up};
+use crate::segment::UZERO;
+use crate::testalloc::{in_use, without_allocation};
 use crate::testspace::{self, with_free_pages};
 use alloc::vec::Vec;
 use ninep::msg::{R, T};
 use std::boxed::Box;
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::rc::Rc;
 
 /// The most bytes of a file one message carries.
 const MESSAGE: usize = 8168;
 
-/// The text and the data of the program the server gives.
+/// Where the data of the program the server gives is.
+const DATA: usize = UZERO + 0x10000;
+
+/// The text and the data of that program.
 const PARTS: [Part; 2] =
-    [(PF_R | PF_X, 0, 3 * MESSAGE, 3 * MESSAGE), (PF_R | PF_W, 0x10000, 9000, 0x4000)];
+    [(PF_R | PF_X, UZERO, 3 * MESSAGE, 3 * MESSAGE), (PF_R | PF_W, DATA, 9000, 0x4000)];
 
 /// Where in the page the argument pairs and the arguments are.
 const PAIRS: usize = 256;
@@ -42,12 +48,11 @@ fn exec_call(page: &mut [u8], path: &[u8], args: &[&[u8]]) -> Result<TestEntered
     }
     let rest = [at + PAIRS as u64, args.len() as u64];
     let call = AssertUnwindSafe(|| path_call(page, EXEC, path, rest));
-    let entered = match catch_unwind(call) {
+    let entered: Box<TestEntered> = match catch_unwind(call) {
         Ok(value) => return Err(value),
         Err(payload) => payload.downcast().unwrap_or_else(|payload| resume_unwind(payload)),
     };
-    assert!(!crate::arch::islo(), "interrupts are on at the entry");
-    crate::arch::splx(crate::arch::IntrStatus::Enabled);
+    assert!(entered.masked, "interrupts are on at the entry");
     Ok(*entered)
 }
 
@@ -72,17 +77,17 @@ fn serve(conn: &Chan, file: Vec<u8>, fails_at: usize) {
 fn a_program_comes_from_a_file_server() {
     in_a_process(|page, conn| {
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
-        serve(conn, program(0x40, 0, &PARTS), usize::MAX);
+        serve(conn, program(UZERO + 0x40, 0, &PARTS), usize::MAX);
         let spaces = testspace::usage().0;
         let entered = exec_call(page, b"/bin/f1", &[b"f1", b"two"]).expect("it is entered");
-        assert_eq!((entered.entry, entered.argc, entered.argv), (0x40, 2, entered.sp));
+        assert_eq!((entered.entry, entered.argc, entered.argv), (UZERO + 0x40, 2, entered.sp));
 
         let aspace = test_aspace_number(test_loaded_aspace().expect("a space is loaded"));
         assert_eq!(testspace::usage(), (spaces, testspace::pages(aspace).len()));
         for (i, (_, vaddr, len, _)) in PARTS.into_iter().enumerate() {
             assert!(testspace::bytes(aspace, vaddr, len) == part_bytes(i, len), "segment {i}");
         }
-        assert_eq!(testspace::bytes(aspace, 0x10000 + 9000, 0x4000 - 9000), [0; 0x4000 - 9000]);
+        assert_eq!(testspace::bytes(aspace, DATA + 9000, 0x4000 - 9000), [0; 0x4000 - 9000]);
         let pairs = testspace::bytes(aspace, entered.argv, 32);
         let word = |i: usize| u64::from_le_bytes(pairs[i * 8..][..8].try_into().expect("eight"));
         assert_eq!((word(1), word(3)), (2, 3));
@@ -111,7 +116,7 @@ fn a_failed_exec_returns_to_the_caller() {
             assert_eq!((testspace::usage(), live(conn)), (usage, 1));
             assert_eq!(test_loaded_aspace(), Some(own));
         };
-        let file = program(0, 0, &PARTS);
+        let file = program(UZERO, 0, &PARTS);
         for at in [0, 64, 200, 200 + MESSAGE, file.len() - 9000, file.len() - 1] {
             serve(conn, file.clone(), at);
             refused("the disk is broken");
@@ -119,7 +124,7 @@ fn a_failed_exec_returns_to_the_caller() {
             refused(ERR_CUT_SHORT);
         }
         serve(conn, file, usize::MAX);
-        with_free_pages(9, || refused("load: cannot map the segment"));
+        with_free_pages(9, || refused("load: out of memory for pages"));
         for failing in 0.. {
             let called = without_allocation(failing, || exec_call(page, b"/bin/f1", &[b"f1"]));
             let Err(called) = called else {
@@ -131,4 +136,53 @@ fn a_failed_exec_returns_to_the_caller() {
             assert_eq!(test_loaded_aspace(), Some(own));
         }
     });
+}
+
+/// Nothing the call held is held any more when the program is entered, from
+/// where the kernel's stack is never unwound: the file is clunked by then, and
+/// the heap is as it was before the call.
+#[test]
+fn an_exec_holds_nothing_at_the_entry() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
+        let at_entry = Rc::new(Cell::new((0, 0)));
+        let (seen, far) = (Rc::clone(&at_entry), alloc::sync::Arc::clone(conn));
+        at_test_entry(move || seen.set((in_use(), live(&far))));
+        let before = (in_use(), live(conn));
+        exec_call(page, b"/bin/f1", &[b"f1", b"two"]).expect("it is entered");
+        assert_eq!(at_entry.get(), before, "heap bytes, files open at the server");
+    });
+}
+
+/// A process killed while it waits for a read of an exec stops loading when the
+/// answer comes, whichever read that is, and nothing of the load is left.
+#[test]
+fn a_killed_exec_stops_loading() {
+    for killed_in in 0..7 {
+        in_a_process(|page, conn| {
+            assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+            let own = crate::proc::current_aspace().expect("a space");
+            crate::arch::aspace_switch(own);
+            let (me, file) = (up().expect("a process"), program(UZERO, 0, &PARTS));
+            let mut reads = 0;
+            let script = move |tag, request: &T| {
+                let T::Read { offset, count, .. } = *request else { return None };
+                if reads == killed_in {
+                    crate::proc::kill(me).expect("it lives");
+                }
+                assert!(reads <= killed_in, "it reads on");
+                reads += 1;
+                let from = offset as usize;
+                let to = file.len().min(from + count as usize);
+                Some(encoded(tag, &R::Read { data: &file[from..to] }))
+            };
+            server(conn, |server| server.script = Some(Box::new(script)));
+            let usage = testspace::usage();
+            let called = exec_call(page, b"/bin/f1", &[]).expect_err("it is killed");
+            failed_with(called, ERR_KILLED);
+            assert_eq!((testspace::usage(), live(conn)), (usage, 1));
+            assert_eq!(test_loaded_aspace(), Some(own));
+        });
+    }
 }

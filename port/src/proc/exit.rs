@@ -110,6 +110,17 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
     })
 }
 
+/// Whether [`kill`] has marked the process running on this CPU to die, for a long
+/// call that need not go on.  False when none runs.
+pub(super) fn is_dying() -> bool {
+    up().is_some_and(|pid| {
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("is_dying: unknown process");
+            table.procs[idx].dying
+        })
+    })
+}
+
 /// End the process running on this CPU with the reason `killed` when
 /// [`kill`] has marked it to die, and do nothing otherwise.  Every return to
 /// user mode calls this with interrupts masked, and keeps them masked until
@@ -117,14 +128,7 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
 /// entry.  The caller holds no lock, and nothing on its stack that must be
 /// released, as [`user_died`] says.
 pub fn end_if_killed() {
-    let Some(pid) = up() else {
-        return;
-    };
-    let dying = with_table(|table| {
-        let idx = table.slot_of(pid).expect("end_if_killed: unknown process");
-        table.procs[idx].dying
-    });
-    if dying {
+    if is_dying() {
         user_died(DeathReason::from_bytes(b"killed"));
     }
 }

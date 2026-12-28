@@ -6,9 +6,10 @@
 //! What is parsed is not trusted: the header must be a 64-bit little-endian
 //! executable of the machine the caller gives, with at most [`MAX_PHDRS`]
 //! program headers, and every `PT_LOAD` must name a file range that does not
-//! wrap and a memory range inside the user address range, below
-//! [`USTKTOP`](crate::segment::USTKTOP).  A file that fails any check is an
-//! error, never a panic.  Whether the file holds the bytes a load names is
+//! wrap and a memory range inside the user address range, from
+//! [`UZERO`](crate::segment::UZERO) to [`USTKTOP`](crate::segment::USTKTOP),
+//! and one that executes must hold the entry address.  A file that fails any
+//! check is an error, never a panic.  Whether the file holds the bytes a load names is
 //! known only when they are read.
 //!
 //! A `PT_LOAD` that asks for write and execute together is refused: the
@@ -21,7 +22,7 @@
 //! with more loads than the segment set holds cannot be loaded, and parsing
 //! it would only build a view nothing can use.
 
-use crate::segment::{MAX_SEGMENTS, USTKTOP};
+use crate::segment::{MAX_SEGMENTS, USTKTOP, UZERO};
 
 /// The ELF machine number of the machine the kernel runs on, which the
 /// process builder gives the parser to check an image against.
@@ -47,6 +48,9 @@ const PHENT_LEN: usize = 56;
 /// The most program headers an image has: what one read's worth of the file
 /// holds, so that the loader's buffer takes the whole table.
 pub const MAX_PHDRS: usize = crate::syscall::IOUNIT / PHENT_LEN;
+
+/// The bytes every ELF file starts with.
+const MAGIC: &[u8] = b"\x7fELF";
 
 /// The offset of the class byte in the ELF identification.
 const EI_CLASS: usize = 4;
@@ -128,6 +132,9 @@ impl Header {
         if bytes.len() < HEADER_LEN {
             return Err("elf: file shorter than the header");
         }
+        if !bytes.starts_with(MAGIC) {
+            return Err("elf: not an ELF file");
+        }
         if bytes[EI_CLASS] != ELFCLASS64 {
             return Err("elf: not a 64-bit file");
         }
@@ -184,7 +191,7 @@ impl Executable {
     /// Parse `table`, the program header table that `header` names: every
     /// `PT_LOAD` is checked for its file range, its memory range, which must be
     /// inside the user address range and apart from the others, and its
-    /// permissions.
+    /// permissions.  The entry address must be in a segment that executes.
     pub fn parse(header: &Header, table: &[u8]) -> crate::Result<Executable> {
         if table.len() < header.table_len() {
             return Err("elf: program headers past the end");
@@ -214,7 +221,7 @@ impl Executable {
                 return Err("elf: segment file size exceeds memory size");
             }
             let mem_end = vaddr.checked_add(memsz).ok_or("elf: segment range wraps")?;
-            if mem_end > USTKTOP {
+            if vaddr < UZERO || mem_end > USTKTOP {
                 return Err("elf: segment outside the user range");
             }
             offset.checked_add(filesz as u64).ok_or("elf: segment file range wraps")?;
@@ -229,6 +236,13 @@ impl Executable {
             }
             image.loads[image.nloads] = load;
             image.nloads += 1;
+        }
+        let is_entered = |load: &Load| {
+            load.flags & PF_X != 0
+                && (load.vaddr..load.vaddr + load.mem_size).contains(&image.entry)
+        };
+        if !image.loads().iter().any(is_entered) {
+            return Err("elf: entry outside the text");
         }
         Ok(image)
     }
@@ -343,24 +357,24 @@ mod tests {
 
     /// The fixture is the built `init` image: it parses as an aarch64
     /// executable, enters at its `_start`, and holds the two `PT_LOAD`
-    /// segments its linker script makes: the read-execute text at zero and
+    /// segments its linker script makes: the read-execute text at [`UZERO`] and
     /// the read-only data above it, each a page of file bytes filling a page
     /// of memory.
     #[test]
     fn fixture_parses() {
         let image = parse(INIT_ELF, INIT_MACHINE).expect("the fixture parses");
 
-        assert_eq!(image.entry(), 0xb0);
+        assert_eq!(image.entry(), UZERO + 0xb0);
         assert_eq!(image.loads().len(), 2);
 
         let text = image.loads()[0];
-        assert_eq!(text.vaddr, 0);
+        assert_eq!(text.vaddr, UZERO);
         assert_eq!(text.mem_size, 0x1000);
         assert_eq!(text.file_size, 0x1000);
         assert_eq!(text.flags, PF_R | PF_X);
 
         let rodata = image.loads()[1];
-        assert_eq!(rodata.vaddr, 0x1000);
+        assert_eq!(rodata.vaddr, UZERO + 0x1000);
         assert_eq!(rodata.mem_size, 0x1000);
         assert_eq!(rodata.file_size, 0x1000);
         assert_eq!(rodata.flags, PF_R);
@@ -372,6 +386,9 @@ mod tests {
     #[test]
     fn header_checks() {
         assert!(parse(INIT_ELF, 62).is_err());
+
+        let wrong_magic = corrupt(1, b'e' as u64, 1);
+        assert_eq!(parse(&wrong_magic, INIT_MACHINE).err(), Some("elf: not an ELF file"));
 
         let wrong_class = corrupt(EI_CLASS, 1, 1);
         assert!(parse(&wrong_class, INIT_MACHINE).is_err());
@@ -416,10 +433,12 @@ mod tests {
         let mut table = [0u8; (MAX_SEGMENTS + 1) * PHENT_LEN];
         for (i, entry) in table.chunks_exact_mut(PHENT_LEN).enumerate() {
             entry[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
-            entry[P_VADDR..P_VADDR + 8].copy_from_slice(&(i as u64 * 0x1000).to_le_bytes());
+            entry[P_FLAGS..P_FLAGS + 4].copy_from_slice(&PF_X.to_le_bytes());
+            let vaddr = UZERO as u64 + i as u64 * 0x1000;
+            entry[P_VADDR..P_VADDR + 8].copy_from_slice(&vaddr.to_le_bytes());
             entry[P_MEMSZ..P_MEMSZ + 8].copy_from_slice(&0x1000u64.to_le_bytes());
         }
-        let header = |phnum| Header { entry: 0, table_offset: 0, phnum };
+        let header = |phnum| Header { entry: UZERO, table_offset: 0, phnum };
         assert!(Executable::parse(&header(MAX_SEGMENTS), &table).is_ok());
         let refused = Executable::parse(&header(MAX_SEGMENTS + 1), &table).err();
         assert_eq!(refused, Some("elf: too many segments"));
@@ -436,7 +455,7 @@ mod tests {
     /// whether one runs into the other or one holds the other whole.
     #[test]
     fn overlapping_segments() {
-        let into = corrupt_phdr(1, P_VADDR, 0x800);
+        let into = corrupt_phdr(1, P_VADDR, UZERO as u64 + 0x800);
         assert!(parse(&into, INIT_MACHINE).is_err());
 
         let holds = corrupt_phdr(0, P_MEMSZ, 0x2000);
@@ -450,7 +469,7 @@ mod tests {
     #[test]
     fn memory_size_past_the_file_bytes() {
         let mut bytes = INIT_ELF.to_vec();
-        write_phdr(&mut bytes, 1, P_VADDR, 0x1800);
+        write_phdr(&mut bytes, 1, P_VADDR, UZERO as u64 + 0x1800);
         write_phdr(&mut bytes, 0, P_MEMSZ, 0x1800);
 
         let image = parse(&bytes, INIT_MACHINE).expect("the image parses");
@@ -468,6 +487,27 @@ mod tests {
 
         let wrapped = corrupt_phdr(1, P_VADDR, u64::MAX);
         assert!(parse(&wrapped, INIT_MACHINE).is_err());
+
+        for below in [0, UZERO as u64 - 0x1000, UZERO as u64 - 1] {
+            let below = corrupt_phdr(1, P_VADDR, below);
+            let refused = parse(&below, INIT_MACHINE).err();
+            assert_eq!(refused, Some("elf: segment outside the user range"));
+        }
+    }
+
+    /// An entry that no executable segment holds is refused, at the ends of the
+    /// text as well as in the data.
+    #[test]
+    fn entry_outside_the_text() {
+        let enter = |entry: usize| {
+            parse(&corrupt(E_ENTRY, entry as u64, 8), INIT_MACHINE).map(|image| image.entry())
+        };
+        for good in [UZERO, UZERO + 0xfff] {
+            assert_eq!(enter(good), Ok(good));
+        }
+        for bad in [0, UZERO - 1, UZERO + 0x1000, UZERO + 0x1800, usize::MAX] {
+            assert_eq!(enter(bad), Err("elf: entry outside the text"));
+        }
     }
 
     /// A segment that asks to write and execute together is refused, as is

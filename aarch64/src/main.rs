@@ -496,7 +496,7 @@ fn selftest_flag(_arg: usize) {
 
 /// The user address the addrspace self-test maps one page at in each of its
 /// two address spaces.
-const ADDRSPACE_VA: usize = 0x1000;
+const ADDRSPACE_VA: usize = port::segment::UZERO;
 
 /// The addrspace self-test: a kernel process makes two address spaces, maps a
 /// page at the same user address in each, writes a different value through
@@ -561,11 +561,11 @@ fn addrspace_selftest() {
 }
 
 /// The user address the user self-test places each process's text at.
-const USER_TEXT_VA: usize = 0x1000;
+const USER_TEXT_VA: usize = port::segment::UZERO;
 
 /// The user address the user self-test places the exits message's data
 /// segment at, right above the text page.
-const USER_DATA_VA: usize = 0x2000;
+const USER_DATA_VA: usize = USER_TEXT_VA + port::mem::PAGE_SIZE_4K;
 
 /// The message the user self-test's `exits` process carries in its data
 /// segment: the parent collects exactly these bytes.
@@ -574,28 +574,29 @@ const EXIT_MSG: &[u8] = b"exits: hello from user";
 /// The user self-test's spinner: a branch to itself, spinning forever in EL0.
 const USER_CODE_SPIN: &[u8] = &[0x00, 0x00, 0x00, 0x14];
 
-/// The user self-test's `exits` with a message: `mov x0, #0x2fea` then
-/// `mov x1, #22` then `svc #0`.  The registers enter cleared, so x8
+/// The user self-test's `exits` with a message: `mov x0, #0x1fea`,
+/// `movk x0, #1, lsl #16`, `mov x1, #22` then `svc #0`.  The registers enter cleared, so x8
 /// holds the `exits` number, x0 the message's address in the data
 /// segment, where it ends at the segment's last byte, and x1 its length.
-const USER_CODE_EXIT_OK: &[u8] =
-    &[0x40, 0xfd, 0x85, 0xd2, 0xc1, 0x02, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+const USER_CODE_EXIT_OK: &[u8] = &[
+    0x40, 0xfd, 0x83, 0xd2, 0x20, 0x00, 0xa0, 0xf2, 0xc1, 0x02, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4,
+];
 
-/// The user self-test's `exits` with a bad pointer: `mov x0, #0x9000`
+/// The user self-test's `exits` with a bad pointer: `mov x0, #0x90000`
 /// then `mov x1, #1` then `svc #0`.  The address sits above the
 /// process's segments, so the dispatch ends the process with
 /// `sys: bad address`.
 const USER_CODE_EXIT_BAD: &[u8] =
-    &[0x00, 0x00, 0x92, 0xd2, 0x21, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+    &[0x20, 0x01, 0xa0, 0xd2, 0x21, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 
 /// The user self-test's unknown syscall number: `mov x8, #999` then
 /// `svc #0`, which names no call and ends the process with `sys: bad
 /// syscall`.
 const USER_CODE_BADSYS: &[u8] = &[0xe8, 0x7c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 
-/// The user self-test's text write: `mov x0, #0x1000` then `str x0, [x0]`,
+/// The user self-test's text write: `mov x0, #0x10000` then `str x0, [x0]`,
 /// a store to the process's own text page, which is read-only to it.
-const USER_CODE_WRITE: &[u8] = &[0x00, 0x00, 0x82, 0xd2, 0x00, 0x00, 0x00, 0xf9];
+const USER_CODE_WRITE: &[u8] = &[0x20, 0x00, 0xa0, 0xd2, 0x00, 0x00, 0x00, 0xf9];
 
 /// The user self-test's FP instruction: `fadd s0, s0, s0`, which EL0's
 /// trapped FP ends the process with: EL0 may not use FP, the kernel is
@@ -618,12 +619,12 @@ const USER_CODE_READ_AT: &[u8] = &[
 ];
 
 /// The user self-test's failing exec: `sub x2, sp, #0x400`, then in a loop
-/// `mov x0, #0x2ff2`, `mov x1, #14`, `mov x3, #64`, `mov x8, #17` and
+/// `mov x0, #0x1ff2`, `movk x0, #1, lsl #16`, `mov x1, #14`, `mov x3, #64`, `mov x8, #17` and
 /// `svc #0`, an `exec` of [`EXEC_PATH`], which the data segment ends with,
 /// and 64 empty arguments from the zeroed stack.
 const USER_CODE_EXEC: &[u8] = &[
-    0xe2, 0x03, 0x10, 0xd1, 0x40, 0xfe, 0x85, 0xd2, 0xc1, 0x01, 0x80, 0xd2, 0x03, 0x08, 0x80, 0xd2,
-    0x28, 0x02, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0xfb, 0xff, 0xff, 0x17,
+    0xe2, 0x03, 0x10, 0xd1, 0x40, 0xfe, 0x83, 0xd2, 0x20, 0x00, 0xa0, 0xf2, 0xc1, 0x01, 0x80, 0xd2,
+    0x03, 0x08, 0x80, 0xd2, 0x28, 0x02, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0xfa, 0xff, 0xff, 0x17,
 ];
 
 /// The file the user self-test's failing exec names: text, not a program.

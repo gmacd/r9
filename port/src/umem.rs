@@ -1,8 +1,8 @@
 //! The checked user memory access: the only way the kernel reads and
 //! writes a user process's memory.  The copies validate the whole range
 //! against the calling process's segments and their permissions before
-//! touching it.  A range that wraps or falls outside the segments is
-//! refused.
+//! touching it.  A range that wraps, falls outside the segments or starts
+//! below [`UZERO`] is refused, so no copy has a null user address.
 //!
 //! The access itself is a plain copy while the process's address space is
 //! loaded, as the machine's trap path keeps it for a system call: a fault
@@ -11,7 +11,7 @@
 //! address space loaded.
 
 use crate::proc;
-use crate::segment::Segments;
+use crate::segment::{Segments, UZERO};
 
 /// Copy `dst.len()` bytes of user memory at `user_addr` into `dst`: the
 /// whole range is checked against the calling process's segments before
@@ -60,7 +60,8 @@ pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
     check_range(&proc::current_segments(), user_addr, len, true)
 }
 
-/// Whether `[addr, addr + len)` passes the check: the range does not wrap,
+/// Whether `[addr, addr + len)` passes the check: the range does not wrap or
+/// start below [`UZERO`], whatever the segments say,
 /// every address of it lies in one of `segments`, and `write` asks that
 /// every segment the range touches allows writes, which text does not.  A
 /// zero length touches no address and passes wherever it sits.
@@ -69,6 +70,9 @@ fn check_range(segments: &Segments, addr: usize, len: usize, write: bool) -> cra
         return Ok(());
     }
     let end = addr.checked_add(len).ok_or("umem: range wraps")?;
+    if addr < UZERO {
+        return Err("umem: address below user memory");
+    }
     let mut pos = addr;
     while pos < end {
         let seg = segments.find(pos).ok_or("umem: address outside segments")?;
@@ -85,21 +89,21 @@ mod tests {
     use super::*;
     use crate::segment::{Kind, Perms, Segment};
 
-    /// The segments the range checks run against: a text page at 0x1000
+    /// The segments the range checks run against: a text page at 0x1_1000
     /// and a data page right above it, the two adjacent segments a range
     /// can span.
     fn segments() -> Segments {
         let mut segs = Segments::new();
-        segs.push(Segment::new(Kind::Text, 0x1000, 0x2000, Perms::of(Kind::Text))).unwrap();
-        segs.push(Segment::new(Kind::Data, 0x2000, 0x3000, Perms::of(Kind::Data))).unwrap();
+        segs.push(Segment::new(Kind::Text, 0x1_1000, 0x1_2000, Perms::of(Kind::Text))).unwrap();
+        segs.push(Segment::new(Kind::Data, 0x1_2000, 0x1_3000, Perms::of(Kind::Data))).unwrap();
         segs
     }
 
     /// A range inside one segment passes the check.
     #[test]
     fn range_inside_one_segment_passes() {
-        assert!(check_range(&segments(), 0x1800, 0x100, false).is_ok());
-        assert!(check_range(&segments(), 0x2000, 0x800, false).is_ok());
+        assert!(check_range(&segments(), 0x1_1800, 0x100, false).is_ok());
+        assert!(check_range(&segments(), 0x1_2000, 0x800, false).is_ok());
     }
 
     /// A range that spans two adjacent segments passes when both are held:
@@ -107,8 +111,8 @@ mod tests {
     /// time.
     #[test]
     fn range_spanning_two_adjacent_segments_passes() {
-        assert!(check_range(&segments(), 0x1800, 0x1000, false).is_ok());
-        assert!(check_range(&segments(), 0x1000, 0x2000, false).is_ok());
+        assert!(check_range(&segments(), 0x1_1800, 0x1000, false).is_ok());
+        assert!(check_range(&segments(), 0x1_1000, 0x2000, false).is_ok());
     }
 
     /// A range that runs off the end of the segments is refused, whether
@@ -116,8 +120,8 @@ mod tests {
     /// cover.
     #[test]
     fn range_off_the_end_is_refused() {
-        assert!(check_range(&segments(), 0x2800, 0x1000, false).is_err());
-        assert!(check_range(&segments(), 0x2000, 0x2000, false).is_err());
+        assert!(check_range(&segments(), 0x1_2800, 0x1000, false).is_err());
+        assert!(check_range(&segments(), 0x1_2000, 0x2000, false).is_err());
     }
 
     /// A range that wraps the address space is refused, whatever its
@@ -125,15 +129,15 @@ mod tests {
     #[test]
     fn range_that_wraps_is_refused() {
         assert!(check_range(&segments(), usize::MAX - 0x100, 0x200, false).is_err());
-        assert!(check_range(&segments(), 0x1000, usize::MAX, false).is_err());
+        assert!(check_range(&segments(), 0x1_1000, usize::MAX, false).is_err());
     }
 
     /// A zero length touches no address and passes the check wherever it
     /// sits, even outside the segments.
     #[test]
     fn zero_length_passes() {
-        assert!(check_range(&segments(), 0x1000, 0, false).is_ok());
-        assert!(check_range(&segments(), 0x9000, 0, false).is_ok());
+        assert!(check_range(&segments(), 0x1_1000, 0, false).is_ok());
+        assert!(check_range(&segments(), 0x1_9000, 0, false).is_ok());
         assert!(check_range(&segments(), usize::MAX, 0, true).is_ok());
     }
 
@@ -142,18 +146,31 @@ mod tests {
     /// inside the data segment passes.
     #[test]
     fn write_to_text_is_refused() {
-        assert!(check_range(&segments(), 0x1000, 0x100, true).is_err());
-        assert!(check_range(&segments(), 0x1800, 0x1000, true).is_err());
-        assert!(check_range(&segments(), 0x2000, 0x800, true).is_ok());
+        assert!(check_range(&segments(), 0x1_1000, 0x100, true).is_err());
+        assert!(check_range(&segments(), 0x1_1800, 0x1000, true).is_err());
+        assert!(check_range(&segments(), 0x1_2000, 0x800, true).is_ok());
     }
 
     /// A range outside every segment is refused, below the first segment
     /// as well as above the last.
     #[test]
     fn range_outside_every_segment_is_refused() {
-        assert!(check_range(&segments(), 0x0, 0x1000, false).is_err());
-        assert!(check_range(&segments(), 0x0800, 0x1000, false).is_err());
-        assert!(check_range(&segments(), 0x3000, 0x100, false).is_err());
-        assert!(check_range(&segments(), 0x0800, 0x2800, false).is_err());
+        assert!(check_range(&segments(), UZERO, 0x1000, false).is_err());
+        assert!(check_range(&segments(), 0x1_0800, 0x1000, false).is_err());
+        assert!(check_range(&segments(), 0x1_3000, 0x100, false).is_err());
+        assert!(check_range(&segments(), 0x1_0800, 0x2800, false).is_err());
+    }
+
+    /// A range that starts below [`UZERO`] is refused though a segment holds it,
+    /// at null above all.
+    #[test]
+    fn range_below_user_memory_is_refused() {
+        let mut segs = Segments::new();
+        segs.push(Segment::new(Kind::Data, 0, 2 * UZERO, Perms::of(Kind::Data))).unwrap();
+        for write in [false, true] {
+            assert!(check_range(&segs, 0, 1, write).is_err());
+            assert!(check_range(&segs, UZERO - 1, 2, write).is_err());
+            assert!(check_range(&segs, UZERO, 1, write).is_ok());
+        }
     }
 }

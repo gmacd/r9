@@ -69,6 +69,15 @@ pub(crate) fn without_allocation<R>(n: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f` as [`unlimited`] does, and leave what it allocates and frees out of
+/// [`in_use`]: for what a fake remembers between calls.
+pub(crate) fn aside<R>(f: impl FnOnce() -> R) -> R {
+    let before = IN_USE.get();
+    let result = unlimited(f);
+    IN_USE.set(before);
+    result
+}
+
 /// Run `f`, a part of the test itself, with all the memory it wants, and leave
 /// the limit as it was.
 pub(crate) fn unlimited<R>(f: impl FnOnce() -> R) -> R {

@@ -1,3 +1,4 @@
+use super::exit::is_dying;
 use super::*;
 use crate::arch::{
     aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, aspace_switch, splhi,
@@ -5,7 +6,7 @@ use crate::arch::{
 };
 use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE, PF_X};
 use crate::mem::PAGE_SIZE_4K;
-use crate::segment::{Kind, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
+use crate::segment::{Kind, MAX_SEGMENTS, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
 use crate::syscall::{IOUNIT, bounce_buffer};
 
 /// The most arguments a process's entry takes: the `exec` call's limit,
@@ -14,6 +15,17 @@ pub const MAX_ARGS: usize = 64;
 
 /// The error string for a file that ends before what its headers name.
 pub const ERR_CUT_SHORT: &str = "load: the file ends early";
+
+/// The error string for a load that a process marked to die gives up.
+pub const ERR_KILLED: &str = "load: killed";
+
+/// The most bytes a load maps in one call, which zeroes them with interrupts
+/// masked: 64 pages.
+const MAP_MOST: usize = 64 * PAGE_SIZE_4K;
+
+/// The user stack of every image.
+const STACK: Segment =
+    Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
 
 /// A user image loaded into a fresh address space: the space itself and
 /// the segments it holds, the address the program enters at, the stack
@@ -49,11 +61,17 @@ impl Image for &[u8] {
 }
 
 /// Read some of `image` at `offset` into `buf`, which is not empty, and return
-/// how much.  The end of the file is an error: only bytes the headers name are
-/// asked for.
+/// how much.  The end of the file is an error, since only bytes the headers name
+/// are asked for, and so is a count that is more than `buf` holds.  The read may
+/// have slept, so a process marked to die meanwhile stops here.
 fn read_some(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-    match image.read_at(offset, buf)? {
+    let n = image.read_at(offset, buf)?;
+    if is_dying() {
+        return Err(ERR_KILLED);
+    }
+    match n {
         0 => Err(ERR_CUT_SHORT),
+        n if n > buf.len() => Err("load: a read gave more than was asked for"),
         n => Ok(n),
     }
 }
@@ -83,32 +101,22 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// held, so loads run side by side and one whose file does not answer holds up
 /// no other.  The size of a program is bounded only by the user address space
 /// and the free pages.  No address space is made until the headers have been
-/// read and found good.  On any failure the one built so far is discarded with
-/// [`discard_aspace`] and the error returned.
+/// read and the segments found to fit, and a page is mapped only when the bytes
+/// for it have come.  A process marked to die stops after the read it is in.  On
+/// any failure the space built so far is discarded with [`discard_aspace`] and
+/// the error returned.
 pub fn load_image(image: &dyn Image, args: &[&[u8]]) -> crate::Result<Loaded> {
     let mut buf = bounce_buffer(IOUNIT)?;
     let exec = read_headers(image, &mut buf)?;
+    let segments = lay_out(&exec)?;
     let aspace = aspace_make().ok_or("load: cannot make the address space")?;
 
-    let stack = Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
-    let result = build_address_space(aspace, &exec, image, &mut buf).and_then(|mut segments| {
-        push_bss(&mut segments)?;
-        segments.push(stack).map_err(|_| "load: no segment slot left for the stack")?;
-        if !aspace_map(aspace, stack.base, stack.size(), stack.perms) {
-            return Err("load: cannot map the stack");
-        }
-        Ok(segments)
-    });
-
-    let segments = match result {
-        Ok(segments) => segments,
-        Err(err) => {
-            discard_aspace(aspace);
-            return Err(err);
-        }
-    };
-
-    let (sp, argc, argv) = match place_args(aspace, stack, args) {
+    let filled = exec
+        .loads()
+        .iter()
+        .try_for_each(|load| fill_segment(aspace, load, image, &mut buf))
+        .and_then(|()| map_pages(aspace, STACK.base, STACK.top, STACK.perms));
+    let (sp, argc, argv) = match filled.and_then(|()| place_args(aspace, STACK, args)) {
         Ok(placed) => placed,
         Err(err) => {
             discard_aspace(aspace);
@@ -221,46 +229,83 @@ fn read_headers(image: &dyn Image, buf: &mut [u8]) -> crate::Result<Executable> 
     Executable::parse(&header, table)
 }
 
-/// Build the address space of a parsed image: map one segment per `PT_LOAD`
-/// and fill it from `image` through `buf`, and return the segments built.  The
-/// caller frees the address space on any error.
-fn build_address_space(
-    aspace: AddrSpace,
-    exec: &Executable,
-    image: &dyn Image,
-    buf: &mut [u8],
-) -> crate::Result<Segments> {
+/// The kind of segment `load` becomes: text when it executes, and data
+/// otherwise.
+fn kind_of(load: &Load) -> Kind {
+    if load.flags & PF_X != 0 { Kind::Text } else { Kind::Data }
+}
+
+/// The segments of a parsed image, in whole pages: one for each `PT_LOAD`; the
+/// empty segment that a `brk` moves, at the top of the highest data segment,
+/// which is the `end` symbol of the image's linker script; and the stack.  An
+/// image with no data segment gets no room for `brk`.  Fails when a load does not
+/// start at a page, reaches the stack, or leaves no slot for the others.
+fn lay_out(exec: &Executable) -> crate::Result<Segments> {
     let mut segments = Segments::new();
+    let mut data_top = None;
     for load in exec.loads() {
-        let kind = if load.flags & PF_X != 0 { Kind::Text } else { Kind::Data };
-        let perms = Perms::of(kind);
-        let len = load.mem_size.next_multiple_of(PAGE_SIZE_4K);
-        if !aspace_map(aspace, load.vaddr, len, perms) {
-            return Err("load: cannot map the segment");
+        let top = load.vaddr + load.mem_size;
+        if !load.vaddr.is_multiple_of(PAGE_SIZE_4K) {
+            return Err("load: a segment does not start at a page");
         }
-        fill_segment(aspace, load, kind, image, buf)?;
-        segments
-            .push(Segment::new(kind, load.vaddr, load.vaddr + len, perms))
-            .map_err(|_| "load: the segments do not fit")?;
+        if top > STACK.base {
+            return Err("load: a segment overlaps the stack");
+        }
+        let (kind, top) = (kind_of(load), top.next_multiple_of(PAGE_SIZE_4K));
+        if kind == Kind::Data {
+            data_top = data_top.max(Some(top));
+        }
+        push(&mut segments, kind, load.vaddr, top)?;
     }
+    if let Some(top) = data_top {
+        push(&mut segments, Kind::Bss, top, top)?;
+    }
+    push(&mut segments, STACK.kind, STACK.base, STACK.top)?;
     Ok(segments)
 }
 
-/// Read the file bytes of `load` from `image` into its mapped pages, as many at
-/// a time as `buf` holds and a read gives.  A read may sleep and other processes
-/// run meanwhile, so each piece is in `buf` before `aspace` is touched.
+/// Add the segment `[base, top)` of `kind` to `segments`.
+fn push(segments: &mut Segments, kind: Kind, base: usize, top: usize) -> crate::Result<()> {
+    if segments.len() == MAX_SEGMENTS {
+        return Err("load: too many segments beside the stack");
+    }
+    segments
+        .push(Segment::new(kind, base, top, Perms::of(kind)))
+        .map_err(|_| "load: the segments overlap")
+}
+
+/// Map zeroed pages for `[base, top)`, at most [`MAP_MOST`] bytes at a time, so
+/// that interrupts come in between.
+fn map_pages(aspace: AddrSpace, base: usize, top: usize, perms: Perms) -> crate::Result<()> {
+    for at in (base..top).step_by(MAP_MOST) {
+        if !aspace_map(aspace, at, MAP_MOST.min(top - at), perms) {
+            return Err("load: out of memory for pages");
+        }
+    }
+    Ok(())
+}
+
+/// Map the pages of `load` and read its file bytes from `image` into them, as
+/// many at a time as `buf` holds and a read gives.  A read may sleep and other
+/// processes run meanwhile, so each piece is in `buf` before `aspace` is touched,
+/// and its pages are mapped then and not before.
 fn fill_segment(
     aspace: AddrSpace,
     load: &Load,
-    kind: Kind,
     image: &dyn Image,
     buf: &mut [u8],
 ) -> crate::Result<()> {
+    let kind = kind_of(load);
+    let perms = Perms::of(kind);
+    let mut mapped = load.vaddr;
     let mut done = 0;
     while done < load.file_size {
         let most = buf.len().min(load.file_size - done);
         let n = read_some(image, load.offset + done as u64, &mut buf[..most])?;
         let addr = load.vaddr + done;
+        let needed = (addr + n).next_multiple_of(PAGE_SIZE_4K);
+        map_pages(aspace, mapped, needed, perms)?;
+        mapped = needed;
         let filled = if kind == Kind::Text {
             fill_text(aspace, addr, &buf[..n])
         } else {
@@ -271,23 +316,8 @@ fn fill_segment(
         }
         done += n;
     }
-    Ok(())
-}
-
-/// Push the empty data segment — the room a `brk` moves — at the top of
-/// the highest data segment: every data segment's top is rounded to a
-/// whole number of pages, so the segment starts empty there, at the `end`
-/// symbol of the image's linker script, and grows up from it.  An image
-/// with no data segment gets none: `brk` has no room to move.
-fn push_bss(segments: &mut Segments) -> crate::Result<()> {
-    let Some(data_top) =
-        segments.iter().filter(|seg| seg.kind == Kind::Data).map(|seg| seg.top).max()
-    else {
-        return Ok(());
-    };
-    segments
-        .push(Segment::new(Kind::Bss, data_top, data_top, Perms::of(Kind::Bss)))
-        .map_err(|_| "load: no segment slot left for the data segment")
+    let top = (load.vaddr + load.mem_size).next_multiple_of(PAGE_SIZE_4K);
+    map_pages(aspace, mapped, top, perms)
 }
 
 /// Write `bytes` into the text pages of the address space from `start` on, one

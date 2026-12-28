@@ -1,6 +1,6 @@
 /*
- * Linker script for r9 user programs: text at UTZERO, then the read-only
- * data, the data and the bss, each page-aligned, and the entry _start.
+ * Linker script for r9 user programs: text at UZERO, the first
+ * address the kernel lets a program use, then the read-only data, the data and the bss, each page-aligned, and the entry _start.
  * The `end` symbol names the page-aligned top of the bss, where the
  * program's data ends and the room `brk` grows begins.
  * The stack is the kernel's: it maps one at the top of the user address
@@ -10,7 +10,7 @@
 ENTRY(_start)
 
 SECTIONS {
-	. = 0;
+	. = 0x10000;
 
 	.text : {
 		*(.text.boot .boottext)

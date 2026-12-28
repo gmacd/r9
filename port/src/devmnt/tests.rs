@@ -18,7 +18,7 @@ use crate::chan::QTDIR;
 use crate::mach::mach;
 use crate::proc::{Pid, State as ProcState, kproc, lock_for_test, reset_for_test, with_table};
 use crate::syscall::{ORDWR, OREAD, OWRITE};
-use crate::testalloc::{unlimited, with_allocations, without_allocation};
+use crate::testalloc::{aside, unlimited, with_allocations, without_allocation};
 use ninep::msg::Qids;
 
 /// What a script does with a request: `None` leaves it to the server.
@@ -331,15 +331,15 @@ impl Dev for Script {
     fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         assert!(crate::arch::islo());
         loop {
-            let got = server(chan, |server| {
+            let take = |server: &mut Server| {
                 if server.replies.is_empty() {
                     return server.hung_up.then_some(0);
                 }
                 let n = buf.len().min(server.piece).min(server.replies.len());
                 buf.iter_mut().zip(server.replies.drain(..n)).for_each(|(to, from)| *to = from);
                 Some(n)
-            });
-            if let Some(n) = got {
+            };
+            if let Some(n) = aside(|| server(chan, take)) {
                 return Ok(n);
             }
             let idle = server(chan, |server| server.idle.pop_front());
@@ -352,13 +352,14 @@ impl Dev for Script {
         if !is_known(chan) {
             return Err("the test is over");
         }
-        server(chan, |server| {
+        let take = |server: &mut Server| {
             if server.hung_up {
                 return Err("write on closed pipe");
             }
             server.take(buf);
             Ok(buf.len())
-        })
+        };
+        aside(|| server(chan, take))
     }
 
     fn connection(&self) -> Option<&dyn Connection> {

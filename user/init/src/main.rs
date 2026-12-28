@@ -145,6 +145,7 @@ extern "C" fn main() {
     check_watchdog();
     check_pci();
     check_screen();
+    check_null_pointer();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -2867,5 +2868,55 @@ fn check_bind_union_fills() {
     }
     if libr9::open("/tmp/echo", libr9::OREAD).is_some() {
         libr9::exits("init: the parent saw the filling child's bind");
+    }
+}
+
+/// The numbers of the calls, for those the runtime's functions cannot make.
+#[allow(dead_code)]
+mod number {
+    include!("../../../lib/syscalls.rs");
+}
+
+/// The kernel refuses a null buffer, and a child that reads through a null
+/// pointer dies of the fault: nothing is mapped at address 0.
+fn check_null_pointer() {
+    for number in [number::PWRITE, number::PREAD] {
+        let Some(fd) = libr9::open("/dev/zero", libr9::ORDWR) else {
+            libr9::exits("init: the open of /dev/zero failed")
+        };
+        let result: u64;
+        // SAFETY: the call is the kernel's convention, with a buffer of one byte
+        // at address 0, which the kernel must not touch.
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                inlateout("x8") number => _,
+                inlateout("x0") fd => result,
+                in("x1") 0,
+                in("x2") 1,
+                in("x3") 0,
+                options(nostack)
+            );
+        }
+        if result != u64::MAX || !last_error_is("bad address") || !libr9::close(fd) {
+            libr9::exits("init: a call with a null buffer was not refused");
+        }
+    }
+    match libr9::rfork(libr9::RFPROC) {
+        Some(libr9::Forked::Child) => {
+            // SAFETY: the load faults, which ends the process here.
+            unsafe { core::arch::asm!("ldrb {0:w}, [{0}]", inout(reg) 0u64 => _) };
+            libr9::exits("init: a null pointer was read")
+        }
+        Some(libr9::Forked::Parent(_)) => {
+            let mut buf = [0u8; AWAIT_BUF_LEN];
+            let died = libr9::await_child(&mut buf)
+                .and_then(|msg| msg.split_once(' '))
+                .is_some_and(|(_, reason)| reason.starts_with("fault: data abort at 0x0 "));
+            if !died {
+                libr9::exits("init: the null read did not end in a fault");
+            }
+        }
+        None => libr9::exits("init: the null read's fork failed"),
     }
 }
