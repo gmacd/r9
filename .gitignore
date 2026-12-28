@@ -1,2 +1,5 @@
 /target
 /user/target
+# Game data, which is not ours to give away.
+*.wad
+*.WAD

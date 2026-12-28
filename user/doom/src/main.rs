@@ -114,7 +114,7 @@ impl Display {
                 self.pixels.row(y).fill(scale::BLACK);
             }
         }
-        for (i, line) in picture.chunks_exact(WIDTH).enumerate() {
+        for (i, line) in picture.as_chunks::<WIDTH>().0.iter().enumerate() {
             place.widen(line, &mut self.row);
             for y in place.rows(i) {
                 self.pixels.row(y)[place.columns()].copy_from_slice(&self.row);
