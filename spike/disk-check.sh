@@ -1,8 +1,10 @@
 #!/bin/sh
-# Check that files on a disk outlast the machine, on QEMU's virt.
-# usage: disk-check.sh [partition]
-# With a name the file system is in that partition, and else it is the whole disk.
-# One boot writes a file, the machine is reset, and the next boot reads it.  That one makes
+# Check that files on a disk outlast the machine, under QEMU.
+# usage: disk-check.sh [virt | raspi4b [partition]]
+# The disk of virt is a virtio one, and that of raspi4b an SD card.  With a name the file
+# system is in that partition, and else it is the whole disk.
+# One boot writes a file, the machine is reset, and the next boot reads it.  QEMU's raspi4b
+# can't be reset, so there QEMU is stopped and started again.  The second boot makes
 # copies of a file until QEMU is killed.  From QEMU's log of what was written and flushed,
 # `cargo xtask cuts` looks at every disk that a loss of power could have left.  The last of
 # those that needs a repair is booted: init repairs it, and the files are there.
@@ -10,7 +12,8 @@
 # chance: a halt that does cut a write is seen in most runs, not in all.
 # A disk whose table is damaged is not repaired as a whole, which could destroy a partition.
 set -u
-part=${1:-}
+machine=${1:-virt}
+part=${2:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 dir=$(mktemp -d)
@@ -20,6 +23,14 @@ kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 pid=
 trap '[ -n "$pid" ] && kill -9 $pid 2>/dev/null; rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT PIPE TERM
+
+case "$machine" in
+virt) drive="if=none,id=d0" device="-device virtio-blk-device,drive=d0" kind= stop="kill -9" ;;
+# QEMU counts the entries of the log at a flush, which a card has none of, or as it ends.
+raspi4b) drive="if=sd" device= kind=--card stop=kill ;;
+*)
+    echo "disk-check: unknown machine $machine" >&2; exit 2 ;;
+esac
 
 fail() {
     echo "disk-check: $1"
@@ -32,8 +43,7 @@ fail() {
 boot() {
     rm -f "$dir/keys"
     mkfifo "$dir/keys"
-    qemu-system-aarch64 $args "$@" -device virtio-blk-device,drive=d0 \
-        -display none -monitor none -kernel "$kernel" <"$dir/keys" >>"$log" 2>&1 &
+    qemu-system-aarch64 $args "$@" -display none -monitor none -kernel "$kernel" <"$dir/keys" >>"$log" 2>&1 &
     pid=$!
     exec 3>"$dir/keys"
 }
@@ -43,6 +53,7 @@ await() {
     i=0
     while [ "$(tr -d '\r' <"$log" | grep -c -e "$1\$")" -lt "$2" ]; do
         grep -qi panic "$log" && fail "panic"
+        kill -0 $pid 2>/dev/null || fail "QEMU ended"
         [ $i -lt $((limit * 10)) ] || fail "missing: $1"
         sleep 0.1
         i=$((i + 1))
@@ -56,29 +67,38 @@ seq 5000 >"$dir/files/sub/numbers"
 cargo xtask mkfs ${part:+--part "$part"} "$dir/disk" 16M "$dir/files" >/dev/null 2>&1 || fail "no image"
 cp "$dir/disk" "$dir/before"
 : >"$dir/writes"
-args=$(cargo xtask qemu-args --arch aarch64 --machine virt 2>/dev/null) || fail "no arguments"
+args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine" 2>/dev/null) || fail "no arguments"
 
-boot -blockdev "driver=blklogwrites,node-name=d0,file.driver=file,file.filename=$dir/disk,log.driver=file,log.filename=$dir/writes"
+logged="$drive,driver=blklogwrites,file.driver=file,file.filename=$dir/disk,log.driver=file,log.filename=$dir/writes"
+boot -drive "$logged" $device
 await "init: starting rc" 1
 echo "echo by the first boot >\$home/note; mkdir /n/disk/copies; echo no^'ted'" >&3
 await "noted" 1
-cp "$dir/writes" "$dir/idle"
-printf '\024\024r' >&3
+if [ "$machine" = virt ]; then
+    cp "$dir/writes" "$dir/idle"
+    printf '\024\024r' >&3
+else
+    $stop $pid
+    wait $pid 2>/dev/null
+    exec 3>&-
+    cp "$dir/writes" "$dir/idle"
+    boot -drive "$logged,log-append=on" $device
+fi
 await "init: starting rc" 2
 echo "cat \$home/note; for(i in 1 2 3 4 5 6 7 8 9) for(j in 0 1 2 3 4 5 6 7 8 9) { cp /n/disk/sub/numbers /n/disk/copies/\$i\$j; echo co^'py' \$i\$j }" >&3
 await "by the first boot" 1
 await "copy 15" 1
-kill -9 $pid
+$stop $pid
 wait $pid 2>/dev/null
 exec 3>&-
 
-said=$(cargo -q xtask cuts "$dir/before" "$dir/idle" "$dir/writes" "$dir/files" sub/numbers copies "$dir/cut" 2>&1) ||
+said=$(cargo -q xtask cuts $kind "$dir/before" "$dir/idle" "$dir/writes" "$dir/files" sub/numbers copies "$dir/cut" 2>&1) ||
     fail "$said"
 
 start=2
 for halt in 1 2 3; do
     start=$((start + 1))
-    boot -drive "if=none,file=$dir/cut,format=raw,id=d0"
+    boot -drive "$drive,file=$dir/cut,format=raw" $device
     await "init: starting rc" $start
     if [ $halt = 1 ]; then
         grep -q '^diskfs: /dev/sd0/'"${part:-data}"': [0-9]* repaired' "$log" || fail "nothing was repaired"
@@ -103,7 +123,7 @@ done
 untouched() {
     cp "$1" "$dir/left"
     start=$((start + 1))
-    boot -drive "if=none,file=$1,format=raw,id=d0"
+    boot -drive "$drive,file=$1,format=raw" $device
     await "init: starting rc" $start
     await "/dev/sd0: not used, as its partitions are not known" 1
     kill $pid
@@ -117,4 +137,24 @@ printf 'part old 8 16384\npart fs 16384 32769\n' |
     dd of="$dir/cut" bs=512 seek=1 conv=notrunc 2>/dev/null
 printf spoil | dd of="$dir/cut" bs=4096 seek=4095 conv=notrunc 2>/dev/null
 untouched "$dir/cut"
-echo "disk-check${part:+ $part}: ok, $(echo "$said" | tail -n 1)"
+# A card of more than 2 GiB counts blocks, not bytes, and is the kind that is sold.
+if [ "$machine" = raspi4b ]; then
+    end="bs=512 seek=8388600 conv=notrunc"
+    echo "read at the end" | dd of="$dir/large" $end 2>/dev/null
+    dd if=/dev/zero of="$dir/large" bs=512 seek=8388608 count=0 2>/dev/null
+    start=$((start + 1))
+    boot -drive "$drive,file=$dir/large,format=raw" $device
+    await "sd0: card, 8388608 sectors of 512" 1
+    await "init: starting rc" $start
+    echo "echo part end 8388600 8388608 >/dev/sd0/ctl; sed 1q /dev/sd0/end" >&3
+    await "read at the end" 1
+    echo "echo written at the end >/dev/sd0/end; echo do^'ne'" >&3
+    await "done" 1
+    kill $pid
+    wait $pid 2>/dev/null
+    exec 3>&-
+    pid=
+    dd if="$dir/large" bs=512 skip=8388600 count=1 2>/dev/null | grep -aq "^written at the end" ||
+        fail "the end of a large card was not written"
+fi
+echo "disk-check $machine${part:+ $part}: ok, $(echo "$said" | tail -n 1)"
