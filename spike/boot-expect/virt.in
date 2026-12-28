@@ -21,4 +21,6 @@ echo script $*|\0003s/script/edited/p\n
 echo edited $*|w\nq\nhi c\n
 edited c|\0004
 init: rc ended|cat /env/x >[2]/dev/null || echo x is^' 'gone\n
-x is gone|ramfs -s ram; cat /dev/zero >/dev/null &\nexit halt\n
+x is gone|exit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0303\0251'\n
+init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|echo a third^' 'shell\n
+a third shell|ramfs -s ram; cat /dev/zero >/dev/null &\nexit halt\n

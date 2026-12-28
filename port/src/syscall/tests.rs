@@ -64,6 +64,27 @@ fn await_message_is_pid_space_reason() {
     assert!(msg.starts_with(b"1234567890 "));
 }
 
+/// A message for `exits` that is too long is cut at a whole character, and one that is not
+/// is kept as it is, text or none.
+#[test]
+fn exits_messages_are_cut_at_a_character() {
+    let long = |len: usize, end: &str| ["x".repeat(len).as_str(), end].concat().into_bytes();
+    for (message, len) in [
+        (long(63, "é"), 63),
+        (long(62, "é"), 64),
+        (long(61, "€€"), 64),
+        (long(62, "€"), 62),
+        (long(100, ""), 64),
+        (long(63, "\u{10348}"), 63),
+        (b"\xc3".to_vec(), 1),
+        (b"\xff".repeat(70), 64),
+        (Vec::new(), 0),
+    ] {
+        let reason = exits_reason(&message[..message.len().min(EXITS_MSG_LEN + 1)]);
+        assert_eq!(reason.as_bytes(), &message[..len]);
+    }
+}
+
 /// A wait message that does not fit in the buffer is refused, so the
 /// call returns -1 rather than write part of it.
 #[test]

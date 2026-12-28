@@ -55,8 +55,14 @@
 //!
 //! The shell looks for a note before each command, before it reads standard input, and
 //! when `wait` is interrupted.  A foreground command gets the console's notes too, and the
-//! shell waits until it ends, as it may handle them.  If there is a function `sigint`,
-//! `sighup`, `sigalrm` or `sigfpe` for a note, that runs when the command is over, with
+//! shell waits until it ends, as it may handle them.  But a command can be in another note
+//! group, as after `rfork`, or ignore an interrupt.  So when the same note comes again, and
+//! has no function, the shell gives up the wait, and the command goes on as one with `&`
+//! that `wait` finds.  A backquote is given up at the first interrupt, without a wait.  An
+//! interrupt that a foreground program handles still ends the rest of the shell's line, as
+//! in Plan 9.
+//!
+//! If there is a function `sigint`, `sighup`, `sigalrm` or `sigfpe` for a note, that runs when the command is over, with
 //! the descriptors that the next one has, and the shell goes on.  Otherwise an interactive
 //! shell gives up what it does for an `interrupt`, and any other ends with the note as its
 //! status.  `sigexit` runs when the shell ends, but not when a child does.
@@ -87,6 +93,9 @@
 //!
 //! `builtin ~` is `~`.  A `~` that isn't written as the first word, as in `$x`, takes its
 //! patterns as they are, with nothing special in them.
+//!
+//! Every child has a copy of the environment anyway, so `rfork e` shows only to a process
+//! that the shell shares its own with, such as the one that started it.
 //!
 //! # Flags
 //!
@@ -243,6 +252,8 @@ pub struct State {
     /// The notes that came and that nothing was done about yet.
     notes: Vec<Vec<u8>>,
     is_interactive: bool,
+    /// It reads its commands from the console, whose keys are for what it runs.
+    has_keys: bool,
     is_child: bool,
 }
 
@@ -335,6 +346,7 @@ impl Shell<'_> {
         self.state.started.clear();
         self.state.notes.clear();
         self.state.is_interactive = false;
+        self.state.has_keys = false;
         self.state.is_child = true;
         Ok(())
     }
@@ -580,14 +592,23 @@ impl Shell<'_> {
         let _ = self.machine.close(end);
     }
 
-    /// Take the notes that came, and say whether one ends what the shell does.  One with a
-    /// function doesn't, and waits for [`Shell::check_note`].
-    fn is_given_up(&mut self) -> bool {
+    /// Take the notes that came, and say whether one of them was already waiting.
+    fn take_notes(&mut self) -> bool {
+        let mut is_repeated = false;
         while let Some(note) = self.machine.take_note() {
-            if !self.state.notes.contains(&note) {
+            if self.state.notes.contains(&note) {
+                is_repeated = true;
+            } else {
                 self.state.notes.push(note);
             }
         }
+        is_repeated
+    }
+
+    /// Take the notes that came, and say whether one ends what the shell does.  One with a
+    /// function doesn't, and waits for [`Shell::check_note`].
+    fn is_given_up(&mut self) -> bool {
+        self.take_notes();
         let functions = &self.state.functions;
         self.state.notes.iter().any(|note| !functions.contains_key(note_function(note)))
     }
@@ -616,12 +637,15 @@ impl Shell<'_> {
         self.state.children.push(Child { pid, status: None, is_background });
     }
 
-    /// Wait for an expected child to end, and return its status.  An interrupt gives up the
-    /// wait only if the child `is_background`: any other gets the note too, and the
-    /// terminal is its own until it ends, which it need not do.
+    /// Wait for an expected child to end, and return its status.  One note gives up the
+    /// wait if the child `is_background`.  Any other child gets the note too, and may
+    /// handle it, so only the same note again gives up the wait for it.
     fn wait_for(&mut self, pid: u64, is_background: bool) -> Run<Vec<u8>> {
         loop {
             if let Some(status) = self.take_status(pid) {
+                if !is_background {
+                    self.claim_keys();
+                }
                 return Ok(status);
             }
             if !self.wait_for_any(is_background)? {
@@ -638,13 +662,26 @@ impl Shell<'_> {
         self.state.children.remove(place).status
     }
 
+    /// Have the console's keys be for this shell, if it reads the console: a program that
+    /// it ran may have taken them.
+    fn claim_keys(&mut self) {
+        if self.state.has_keys {
+            self.machine.claim_console();
+        }
+    }
+
     /// Wait until a child ends or a note comes, and do what the note asks for if this
-    /// `can_give_up`.  Return false if there was no child.
+    /// `can_give_up` or the same note was already waiting.  The foreground commands that
+    /// are then given up go on in the background.  Return false if there was no child.
     fn wait_for_any(&mut self, can_give_up: bool) -> Run<bool> {
         match self.machine.wait() {
             Ok(Waited::Ended(pid, status)) => self.keep_status(pid, status),
             Ok(Waited::Interrupted) => {
-                if self.is_given_up() && can_give_up {
+                let is_repeated = self.take_notes();
+                if self.is_given_up() && (can_give_up || is_repeated) {
+                    for child in self.state.children.iter_mut().filter(|_| is_repeated) {
+                        child.is_background |= child.status.is_none();
+                    }
                     self.check_note()?;
                 }
             }

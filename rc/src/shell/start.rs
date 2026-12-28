@@ -104,9 +104,10 @@ impl Shell<'_> {
         let is_file = options.command.is_none() && !options.operands.is_empty();
         let own = options.operands.get(usize::from(is_file)..).unwrap_or_default();
         self.set_private(b"*", own.to_vec());
-        self.state.is_interactive = options.is_interactive.unwrap_or_else(|| {
-            options.command.is_none() && options.operands.is_empty() && self.machine.is_console(0)
-        });
+        let is_input = options.command.is_none() && options.operands.is_empty();
+        let is_on_console = self.machine.is_console(0);
+        self.state.is_interactive = options.is_interactive.unwrap_or(is_input && is_on_console);
+        self.state.has_keys = self.state.is_interactive && is_on_console;
         for descriptor in OWN {
             if self.machine.copy(descriptor, descriptor).is_ok() {
                 self.state.inherited |= 1 << descriptor;
@@ -246,19 +247,17 @@ impl Shell<'_> {
         }
     }
 
-    /// Prompt, once the console's keys are for this shell: a program that it ran may have
-    /// taken them.
     fn prompt(&mut self, index: usize) {
         if self.state.is_interactive {
-            self.machine.claim_console();
+            self.claim_keys();
             let prompt = self.variable(b"prompt").get(index).cloned().unwrap_or_default();
             let _ = self.machine.write(2, &prompt);
         }
     }
 
     /// Read once from standard input, and say whether there was anything.  An interrupt
-    /// drops what is there of a command, but not a line that this read got: it was typed
-    /// after the key, which drops what was typed before.
+    /// drops what is there of a command, but not a line that this read got.  The key itself
+    /// drops the line that is being typed and no whole one, so lines typed ahead still run.
     fn read_more(&mut self, input: &mut Vec<u8>) -> Run<bool> {
         let start = input.len();
         match self.note_at_prompt() {

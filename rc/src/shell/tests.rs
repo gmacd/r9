@@ -64,6 +64,8 @@ struct Fake {
     is_on_console: bool,
     /// How many times a shell took the console's keys.
     claims: usize,
+    /// How many of the next waits the interrupt key ends.
+    interrupts: usize,
 }
 
 const PROGRAMS: [&str; 16] = [
@@ -118,6 +120,7 @@ impl Fake {
             children_left: 1000,
             is_on_console: false,
             claims: 0,
+            interrupts: 0,
         }
     }
 
@@ -455,6 +458,10 @@ impl Machine for Fake {
     }
 
     fn wait(&mut self) -> Result<Waited, Error> {
+        if self.interrupts > 0 {
+            self.interrupts -= 1;
+            self.notes.push_back(b"interrupt".to_vec());
+        }
         if !self.notes.is_empty() {
             return Ok(Waited::Interrupted);
         }
@@ -1228,10 +1235,11 @@ fn arguments_choose_the_input() {
 }
 
 /// A shell that reads its commands from the console prompts, and takes the keys for each
-/// prompt.  `-i` has any other do so, and `-I` none.
+/// prompt and after each program.  `-i` has any other prompt, but not take the keys, and
+/// `-I` has none do so.
 #[test]
 fn a_shell_on_the_console_is_interactive() {
-    for (arguments, is_on_console, claims) in [
+    for (arguments, is_on_console, prompts) in [
         (&[][..], true, 3),
         (&[], false, 0),
         (&["-i"], false, 3),
@@ -1242,7 +1250,8 @@ fn a_shell_on_the_console_is_interactive() {
         let mut fake = Fake::new(&["true\n", "true\n"]);
         fake.is_on_console = is_on_console;
         let (_, errors, _) = outcome(&mut fake, arguments);
-        assert_eq!((fake.claims, errors), (claims, "% ".repeat(claims)), "{arguments:?}");
+        let claims = if is_on_console { prompts + prompts.max(1) - 1 } else { 0 };
+        assert_eq!((fake.claims, errors), (claims, "% ".repeat(prompts)), "{arguments:?}");
     }
 }
 
@@ -1253,6 +1262,24 @@ fn an_interrupted_command_is_waited_for() {
         let mut fake = Fake::new(&[script]);
         outcome(&mut fake, &["-i"]);
         assert!(fake.process.ended.is_empty(), "{script}");
+    }
+}
+
+/// A second interrupt gives up the wait for a foreground command, which goes on as one in
+/// the background.  One does not.
+#[test]
+fn a_second_interrupt_leaves_a_command_behind() {
+    for (line, interrupts, output, error) in [
+        ("/bin/exit a; echo no\n", 1, "no such child\n", "rc: wait: no such child\n"),
+        ("/bin/exit a; echo no\n", 2, "a\n", ""),
+        ("@ exit a; echo no\n", 2, "a\n", ""),
+        ("exit a | exit b; echo no\n", 2, "a\n", ""),
+    ] {
+        let mut fake = Fake::new(&[line, "wait 2; echo $status\n"]);
+        fake.interrupts = interrupts;
+        let found = outcome(&mut fake, &["-i"]);
+        let errors = format!("% \n% {error}% ");
+        assert_eq!(found, (output.into(), errors, "".into()), "{line}");
     }
 }
 

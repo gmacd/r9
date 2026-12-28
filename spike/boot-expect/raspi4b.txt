@@ -105,6 +105,7 @@ fbtext: ok
 fbflip: 30 frames
 flip: ok
 screentest: drew
+statuses: ok
 cons: pid ok
 cons: time ok
 selftest: echoes each line until ^D
@@ -141,6 +142,8 @@ echo edited $*
 edited c
 init: rc ended
 x is gone
+init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+a third shell
 !init: rc ended
 init: exited: init: halt
 init: all memory was given back

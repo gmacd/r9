@@ -136,8 +136,7 @@ impl Note {
     /// The status of a process that dies of the note, cut at a whole character when
     /// the note is longer than a status.
     fn reason(&self) -> DeathReason {
-        let text = core::str::from_utf8(self.as_bytes()).unwrap_or("");
-        DeathReason::from_bytes(&text.as_bytes()[..text.floor_char_boundary(DEATH_REASON_LEN)])
+        DeathReason::from_bytes(self.as_bytes())
     }
 }
 

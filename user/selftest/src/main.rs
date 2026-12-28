@@ -8,7 +8,8 @@
 //!
 //! Some counts are of the whole machine.  The checks fail when something is posted in
 //! `/srv`, when other processes hold more than two pipes, one of which is the shell's
-//! `/tmp`, and when a `cat` or a `kill` is running.
+//! `/tmp`, when a `cat` or a `kill` is running, and when a process that is not one of
+//! theirs starts meanwhile and stays.
 //!
 //! The child runs one check after another, and then four children at once: one exits
 //! `one`, one `two`, one first writes a value to a static, forks a grandchild that reads
@@ -165,9 +166,15 @@ const ECHO_PREFIX: &[u8] = b"echo: ";
 /// What the child that runs the checks exits with when all is well.
 const ALL_WELL: &str = "well";
 
+/// How often, and how long after one another in milliseconds, a look is taken for what the
+/// checks left behind.
+const LEFT_TRIES: usize = 500;
+const LEFT_PAUSE_MS: u64 = 10;
+
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
     match libr9::fork(libr9::RFPROC | groups) {
         Ok(libr9::Forked::Child) => {
@@ -185,7 +192,37 @@ extern "C" fn main() {
         libr9::println!("selftest: failed: {status}");
         libr9::exits(if status.is_empty() { "ended early" } else { &status })
     }
+    if let Some(left) = left_behind(&posts) {
+        libr9::println!("selftest: failed: left behind: {left}");
+        libr9::exits(&alloc::format!("left behind: {left}"))
+    }
     libr9::println!("selftest: ok");
+}
+
+/// The names of what is posted in `/srv`.
+fn posts() -> Vec<String> {
+    let entries = libr9::Dir::open("/srv").and_then(|mut dir| dir.read_all());
+    let entries = entries.unwrap_or_else(|err| libr9::fail("/srv", err));
+    entries.into_iter().map(|entry| entry.name).collect()
+}
+
+/// What the checks leave behind, if it doesn't go in the time it is given: a process that
+/// is younger than this one, or a post that is not one of `posts`.  The shell's `halt`
+/// would clear it away before the kernel looks for leaks.
+fn left_behind(posts: &[String]) -> Option<String> {
+    let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
+    let find = || {
+        let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
+        let process = processes.into_iter().find(|process| process.pid > own);
+        let process = process.map(|process| alloc::format!("{} {}", process.pid, process.name));
+        let post = || self::posts().into_iter().find(|post| !posts.contains(post));
+        process.or_else(|| post().map(|post| alloc::format!("/srv/{post}")))
+    };
+    for _ in 0..LEFT_TRIES {
+        find()?;
+        libr9::sleep(LEFT_PAUSE_MS);
+    }
+    find()
 }
 
 /// Run every check, the last of them the fork test.  Each child of the fork test goes on
@@ -221,6 +258,7 @@ fn check_all() {
     check_pci();
     check_screen();
     check_null_pointer();
+    check_statuses();
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => libr9::exits("one"),
         Some(libr9::Forked::Parent(first)) => fork_two(first),
@@ -1548,7 +1586,8 @@ fn free_pipes() -> usize {
     PIPES_HELD + count
 }
 
-/// All `free` pipes that there were before the other checks can be used up, twice.
+/// All `free` pipes that there were before the other checks can be used up, twice.  The
+/// count is relative, so a pipe that was lost before the checks is not missed.
 fn check_pipe_table_runs_out(free: usize) {
     if [(); 2].map(|()| free_pipes()) != [free; 2] {
         libr9::exits("selftest: a pipe was not given back");
@@ -3060,6 +3099,34 @@ fn check_bind_union_fills() {
 #[allow(dead_code)]
 mod number {
     include!("../../../lib/syscalls.rs");
+}
+
+/// A child is collected whatever it exits with: a status that is too long is cut at a whole
+/// character, and what is no text in one is shown as `?`.
+fn check_statuses() {
+    let long = ["x".repeat(EXITS_MSG_LEN - 1).as_str(), "é"].concat();
+    for (message, want) in
+        [(long.as_bytes(), &long[..EXITS_MSG_LEN - 1]), (b"a\xffb\xc3", "a?b?"), (b"\xc3", "?")]
+    {
+        interrupt::child(0, || {
+            // SAFETY: the call is the kernel's convention, with the message's address and
+            // length, and ends the process.
+            unsafe {
+                core::arch::asm!(
+                    "svc #0",
+                    in("x8") number::EXITS,
+                    in("x0") message.as_ptr(),
+                    in("x1") message.len(),
+                    options(nostack)
+                );
+            }
+        });
+        let ended = libr9::wait();
+        if !ended.is_ok_and(|ended| ended.status == want) {
+            libr9::exits("selftest: a status was lost");
+        }
+    }
+    libr9::println!("statuses: ok");
 }
 
 /// The kernel refuses a null buffer, and a child that reads through a null
