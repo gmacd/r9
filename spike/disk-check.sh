@@ -6,7 +6,7 @@
 # `cargo xtask cuts` looks at every disk that a loss of power could have left.  The last of
 # those that needs a repair is booted: init repairs it, and the files are there.
 # Three halts in the middle of writes leave nothing to repair.  That one is a matter of
-# chance: a halt that does cut a write is seen in about half the runs.
+# chance: a halt that does cut a write is seen in most runs, not in all.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
