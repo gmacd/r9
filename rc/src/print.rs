@@ -45,6 +45,20 @@ pub fn print_assignment(name: &[u8], values: &[Vec<u8>]) -> Vec<u8> {
     printer.finish()
 }
 
+/// The text of a simple command with the words `words`, which stand for themselves.
+pub fn print_words(words: &[Vec<u8>]) -> Vec<u8> {
+    let mut printer = Printer::default();
+    for (index, word) in words.iter().enumerate() {
+        if index == 0 {
+            printer.name(word);
+        } else {
+            printer.put(b" ");
+            printer.string(word);
+        }
+    }
+    printer.finish()
+}
+
 #[derive(Default)]
 struct Printer<'a> {
     out: Vec<u8>,

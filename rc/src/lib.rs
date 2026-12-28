@@ -1,4 +1,7 @@
-//! The language of `rc`, Plan 9's shell: everything about it that needs no process.
+//! `rc`, Plan 9's shell: its language, and the interpreter that runs it on a [`Machine`].
+//!
+//! [`run`] is the whole program, and `shell` says what it does.  The rest of this is
+//! about the language, which needs no process.
 //!
 //! [`parse`] reads a line of commands as a [`List`], and [`print`] writes one as text
 //! that reads back as an equal tree.  [`arguments`], [`patterns`] and
@@ -95,6 +98,7 @@ mod pattern;
 mod print;
 mod rune;
 mod scan;
+mod shell;
 mod tree;
 mod value;
 
@@ -107,7 +111,8 @@ use core::fmt;
 pub use eval::{World, arguments, here_document, patterns};
 pub use parse::{Parsed, parse};
 pub use pattern::{Directories, Pattern, expand, matches_any, matches_path};
-pub use print::{print, print_assignment, print_function};
+pub use print::{print, print_assignment, print_function, print_words};
+pub use shell::{Entry, Job, Machine, State, Task, Waited, run, run_job};
 pub use tree::*;
 pub use value::{Text, concatenate, decode, encode, join, select, split};
 

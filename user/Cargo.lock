@@ -149,6 +149,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc"
+version = "0.1.0"
+
+[[package]]
+name = "rc-cmd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "rc",
+]
+
+[[package]]
 name = "regexp"
 version = "0.1.0"
 

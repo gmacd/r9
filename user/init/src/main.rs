@@ -28,6 +28,7 @@ mod harness;
 mod interrupt;
 mod notes;
 mod ramfs;
+mod shell;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -113,7 +114,7 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 21] = [
+const BOOT_PROGRAMS: [&str; 22] = [
     "bind",
     "cat",
     "cp",
@@ -130,6 +131,7 @@ const BOOT_PROGRAMS: [&str; 21] = [
     "mv",
     "ps",
     "ramfs",
+    "rc",
     "rm",
     "screentest",
     "sed",
@@ -180,6 +182,7 @@ extern "C" fn main() {
     interrupt::check();
     notes::check(own);
     commands::check();
+    shell::check();
     check_namespace();
     check_watchdog();
     check_pci();

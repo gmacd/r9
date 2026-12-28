@@ -97,6 +97,11 @@ impl File {
         check(syscall::fwstat(self.0, change))
     }
 
+    /// The descriptor, which is the caller's to close from now on.
+    pub fn into_fd(self) -> u64 {
+        core::mem::ManuallyDrop::new(self).0
+    }
+
     /// Close the file, whatever its descriptor, where it matters that this worked.
     pub fn close(self) -> Result<(), Error> {
         let fd = self.0;
