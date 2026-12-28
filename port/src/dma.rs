@@ -62,7 +62,7 @@ impl Shared {
     fn at(&self, offset: usize, len: usize) -> usize {
         assert!(
             offset.checked_add(len).is_some_and(|end| end <= self.range.size()),
-            "virtio: outside the shared memory"
+            "outside the memory shared with a device"
         );
         self.range.start + offset
     }
@@ -103,5 +103,47 @@ impl Shared {
         let at = ptr::with_exposed_provenance_mut::<u8>(self.at(0, self.range.size()));
         // SAFETY: as for `copy_out`.
         unsafe { ptr::write_bytes(at, 0, self.range.size()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `op` with a block of 64 bytes in the middle of more memory.
+    fn with_block(op: impl FnOnce(&Shared)) {
+        let mut memory = [0u64; 24];
+        let start = memory.as_mut_ptr().expose_provenance() + 64;
+        // SAFETY: the bytes are in `memory`, which only the block uses until `op` ends.
+        op(&unsafe { Shared::new(VirtRange::with_len(start, 64), PhysAddr::new(0x1000)) });
+    }
+
+    #[test]
+    fn the_whole_block_can_be_used() {
+        with_block(|block| {
+            block.write(60, 0x0102_0304u32);
+            assert_eq!((block.read::<u32>(60), block.read::<u8>(63)), (0x0102_0304, 1));
+            block.copy_in(0, &[7; 64]);
+            assert_eq!(block.read::<u8>(63), 7);
+            assert_eq!((block.size(), block.address(60)), (64, 0x103c));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the memory")]
+    fn a_byte_past_the_block_is_refused() {
+        with_block(|block| block.write(64, 1u8));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the memory")]
+    fn a_number_half_past_the_block_is_refused() {
+        with_block(|block| _ = block.read::<u64>(60));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the memory")]
+    fn an_offset_that_overflows_is_refused() {
+        with_block(|block| _ = block.read::<u64>(usize::MAX - 3));
     }
 }

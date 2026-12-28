@@ -2,13 +2,14 @@
 //! specification and fails the test when the driver breaks a rule of it.
 
 use std::alloc::{Layout, alloc, dealloc};
+use std::boxed::Box;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::driver::*;
-use super::ring::{RING_LEN, TRBS};
+use super::ring::{RING_LEN, STARTS, TRBS};
 use crate::arch::{at_next_switch, preempt_after, set_test_monotonic_ns};
 use crate::dma::{Registers, Shared};
 use crate::mem::{PhysAddr, VirtRange};
@@ -45,10 +46,9 @@ const DEATHS: [(Death, &str); 4] = [
     (Death::Halted, ERR_HALTED),
 ];
 
-/// The registers that the driver sets, as the model has them.
-#[derive(Default, Debug)]
+/// The model: what the controller is, how it behaves, and then its state.
+#[derive(Default)]
 struct Inner {
-    // What the controller is.
     version: u32,
     params1: u32,
     params2: u32,
@@ -59,7 +59,6 @@ struct Inner {
     apart: u64,
     is_short_of_memory: bool,
 
-    // How it behaves.
     reads_table_early: bool,
     never_ready: bool,
     never_resets: bool,
@@ -68,17 +67,30 @@ struct Inner {
     never_stops: bool,
     is_deaf: bool,
     is_mute: bool,
+
+    /// Can't be kept from memory.
+    stays_on: bool,
     hangs_on: Option<usize>,
     answers_at_abort: bool,
     code: u8,
     slot: u8,
     dies_at: Option<(usize, Death)>,
 
-    // Its state.
+    /// Takes every new address of the ring of commands with a cycle state of 1.
+    ignores_cycle: bool,
+
+    /// Pending stays set until the driver clears it, as without MSI.
+    keeps_pending: bool,
+
+    /// Tells nothing of a command that it aborts.
+    aborts_silently: bool,
+    dies_at_start: Option<Death>,
+
     accesses: usize,
     death: Option<Death>,
     running: bool,
     resetting: u32,
+    not_ready: u32,
     resets: usize,
     usbcmd: u32,
     config: u32,
@@ -89,6 +101,7 @@ struct Inner {
     command_cycle: u32,
     commands_run: bool,
     hanging: Option<u64>,
+    aborts: usize,
     commands: usize,
     erstsz: u32,
     erstba: u64,
@@ -149,6 +162,7 @@ impl Device {
             apart: 0x70_0000_0000,
             code: 1,
             running: true,
+            not_ready: 2,
             portsc: [0x2e1, 0x2a0, 0x2a0, 0x2a0],
             ..Inner::default()
         };
@@ -307,14 +321,15 @@ impl Inner {
         (self.event_at + TRBS - read) % TRBS
     }
 
-    /// Interrupt, if the driver has allowed it.
+    /// Interrupt, if the driver has allowed it.  The message goes when pending gets set.
     fn signal(&mut self) {
         if self.busy || !self.enabled || self.usbcmd & 4 == 0 || self.unread() == 0 {
             return;
         }
         assert_eq!(self.imod, 0);
-        (self.busy, self.pending, self.eint) = (true, true, true);
-        self.messages += usize::from(!self.is_mute);
+        let is_edge = !self.pending;
+        (self.busy, self.pending, self.eint) = (true, self.keeps_pending, true);
+        self.messages += usize::from(is_edge && !self.is_mute);
     }
 
     /// Count an access, and die at the right one.
@@ -333,7 +348,7 @@ impl Inner {
             | u32::from(self.death == Some(Death::MemoryError)) << 2
             | u32::from(self.death == Some(Death::ControllerError)) << 12
             | u32::from(self.eint) << 3
-            | u32::from(self.never_ready || self.resetting > 0) << 11
+            | u32::from(self.never_ready || self.resetting + self.not_ready > 0) << 11
     }
 
     fn is_dead(&self) -> bool {
@@ -366,7 +381,11 @@ impl Registers for Arc<Device> {
             0x508 => 0x0201,
             0x518 => ((inner.params1 >> 24) - 2) << 8 | 3,
             0x40 => inner.usbcmd | u32::from(inner.resetting > 0) << 1,
-            0x44 => inner.status(),
+            0x44 => {
+                let status = inner.status();
+                inner.not_ready -= u32::from(inner.not_ready > 0 && inner.resetting == 0);
+                status
+            }
             0x48 => inner.pagesize,
             0x58 => u32::from(inner.commands_run) << 3,
             0x78 => inner.config,
@@ -386,6 +405,7 @@ impl Registers for Arc<Device> {
             return;
         }
         assert!(inner.resetting == 0 || inner.never_resets, "a write during the reset");
+        assert_eq!(inner.not_ready, 0, "a write before the controller is ready");
         let is_running = inner.running;
         let halves = |old: u64, low: usize| {
             if reg == low {
@@ -399,6 +419,9 @@ impl Registers for Arc<Device> {
                 assert!(!is_running && value & 1 == 0, "a reset while it runs");
                 *inner = Inner {
                     resetting: 3,
+                    not_ready: 2,
+                    erstba: 0,
+                    erstsz: 0,
                     resets: inner.resets + 1,
                     usbcmd: 0,
                     config: 0,
@@ -427,6 +450,7 @@ impl Registers for Arc<Device> {
                     assert_eq!(inner.erdp, inner.segment);
                     self.check_memory(&inner);
                     inner.running = true;
+                    inner.death = inner.dies_at_start;
                     inner.command_at = inner.crcr & !0x3f;
                     inner.command_cycle = inner.crcr as u32 & 1;
                     for port in 1..=PORTS {
@@ -448,7 +472,10 @@ impl Registers for Arc<Device> {
                 if inner.never_stops {
                     return;
                 }
-                if let Some(at) = inner.hanging.take() {
+                inner.aborts += 1;
+                if let Some(at) = inner.hanging.take()
+                    && !inner.aborts_silently
+                {
                     let code = if inner.answers_at_abort { 1 } else { 25 };
                     self.command_event(&mut inner, at, code, 0);
                 }
@@ -462,7 +489,7 @@ impl Registers for Arc<Device> {
                     assert_eq!(value & 0x3a, 0, "crcr holds no such address");
                 } else {
                     inner.command_at = inner.crcr & !0x3f;
-                    inner.command_cycle = inner.crcr as u32 & 1;
+                    inner.command_cycle = inner.crcr as u32 & 1 | u32::from(inner.ignores_cycle);
                 }
             }
             0x70 | 0x74 => {
@@ -489,10 +516,14 @@ impl Registers for Arc<Device> {
                 inner.erstsz = value & 0xffff;
             }
             0x1030 | 0x1034 => {
-                assert!(!is_running && inner.erstsz == 1);
+                assert!(!is_running);
                 inner.erstba = halves(inner.erstba, 0x1030);
-                if (reg == 0x1030) == inner.reads_table_early {
+                if inner.erstsz > 0 && (reg == 0x1030) == inner.reads_table_early {
                     inner.table = inner.erstba;
+                    let start = inner.address(self.memory.0.addr(), 0);
+                    if !(start..start + self.memory.1 as u64).contains(&inner.table) {
+                        inner.death = Some(Death::ControllerError);
+                    }
                 }
             }
             0x1038 | 0x103c => {
@@ -557,9 +588,18 @@ impl Device {
 }
 
 impl Host for Arc<Device> {
-    fn cut_off(&self) {
+    fn cut_off(&self) -> bool {
         self.inner().cut_off += 1;
+        if let Some(look) = AT_CUT_OFF.take() {
+            look();
+        }
+        !self.inner().stays_on
     }
+}
+
+std::thread_local! {
+    /// What to do while the controller is being cut off.
+    static AT_CUT_OFF: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 type Driver = Arc<Controller<Arc<Device>>>;
@@ -693,7 +733,7 @@ fn a_controller_like_rp1s_starts_and_works() {
         (inner.params2, inner.cparams1) = (2 << 27, inner.cparams1 | 1 << 3 | 1 << 2);
         (inner.usbcmd, inner.config) = (0xd, 0x1f);
         inner.portsc = [0x2a0, 0x0002_06e1, 0x2a0, 0];
-        inner.reads_table_early = true;
+        (inner.reads_table_early, inner.keeps_pending) = (true, true);
     });
     let capabilities = driver.capabilities();
     assert_eq!((capabilities.version, capabilities.context_size), (0x0110, 64));
@@ -1135,4 +1175,183 @@ fn handlers_can_run_at_the_same_time() {
 #[test]
 fn the_rings_are_a_page_each() {
     assert_eq!((RING_LEN, TRBS), (4096, 256));
+}
+
+/// Every place of the ring, in a lap of either cycle state, and what the laps after it find.
+/// Each command is run once, and none that is old.
+#[test]
+fn after_an_abort_at_any_place_the_next_laps_work() {
+    const LAP: usize = TRBS - 1;
+    let step = if cfg!(miri) { 101 } else { 1 };
+    for before in (0..2 * LAP).step_by(step) {
+        let (_guard, device, driver) = started(|inner| inner.ignores_cycle = before % 2 == 0);
+        let test = |count| during(&device, &driver, |_| {}, || driver.test(count));
+        assert_eq!(test(before), Ok(()));
+        device.inner().hangs_on = Some(before + 1);
+        assert_eq!(no_op(&device, &driver), Err(ERR_TIMEOUT), "{before}");
+        for lap in 1..=3 {
+            assert_eq!(test(LAP), Ok(()), "{before}, lap {lap}");
+            assert_eq!(device.inner().commands, before + 1 + lap * LAP, "{before}, lap {lap}");
+        }
+        assert_eq!((driver.counts().dropped, NOW_MS.get()), (0, LIMITS.command_ms));
+    }
+}
+
+/// Without a completion the driver can't know what is still to come for each of these.  So
+/// no two may be at one place, and no late completion ends the wait of another command.
+#[test]
+fn commands_given_up_in_a_row_never_share_a_place() {
+    for before in [0, 3, 250, TRBS - 2] {
+        let (_guard, device, driver) = started(|inner| inner.aborts_silently = true);
+        for _ in 0..before {
+            assert_eq!(no_op(&device, &driver), DONE);
+        }
+        let mut places = std::vec::Vec::new();
+        for n in 1..=STARTS {
+            let next = device.inner().commands + 1;
+            device.inner().hangs_on = Some(next);
+            let (its_device, late) = (Arc::clone(&device), places.clone());
+            let place = Rc::new(Cell::new(0));
+            let its_place = Rc::clone(&place);
+            let tell_late = move |_| {
+                let mut inner = its_device.inner();
+                if let Some(at) = inner.hanging
+                    && its_place.replace(at) == 0
+                {
+                    late.iter().for_each(|old| its_device.command_event(&mut inner, *old, 1, 0));
+                }
+            };
+            let result = during(&device, &driver, tell_late, || driver.command(Command::NO_OP));
+            assert_eq!(result, Err(if n < STARTS { ERR_TIMEOUT } else { ERR_SILENT }), "{n}");
+            assert!(!places.contains(&place.get()), "{n}");
+            places.push(place.get());
+        }
+        assert_eq!((driver.failure(), device.inner().cut_off), (Some(ERR_SILENT), 1));
+    }
+}
+
+/// One completion that is matched makes room for as many again.
+#[test]
+fn a_controller_that_finishes_some_commands_has_not_failed() {
+    let (_guard, device, driver) = started(|inner| inner.aborts_silently = true);
+    for _ in 0..3 {
+        for _ in 1..STARTS {
+            let next = device.inner().commands + 1;
+            device.inner().hangs_on = Some(next);
+            assert_eq!(no_op(&device, &driver), Err(ERR_TIMEOUT));
+        }
+        assert_eq!(no_op(&device, &driver), DONE);
+    }
+}
+
+/// Where the message goes only when pending gets set, one miss would end them all.
+#[test]
+fn pending_is_cleared_for_the_next_interrupt() {
+    let (_guard, device, driver) = started(|inner| inner.keeps_pending = true);
+    assert_eq!(during(&device, &driver, |_| {}, || driver.test(3)), Ok(()));
+    assert_eq!((driver.counts().found_late, NOW_MS.get()), (0, 0));
+}
+
+/// While the controller is being cut off, others can see that it has failed, but not that
+/// it is off, and the process still sleeps.
+#[test]
+fn a_controller_is_cut_off_only_when_the_machine_says_so() {
+    for stays_on in [false, true] {
+        let change = |inner: &mut Inner| (inner.hangs_on, inner.stays_on) = (Some(1), stays_on);
+        let (_guard, device, driver) = started(change);
+        let its_driver = Arc::clone(&driver);
+        let was_called = Rc::new(Cell::new(false));
+        let call = Rc::clone(&was_called);
+        AT_CUT_OFF.set(Some(Box::new(move || {
+            assert_eq!(its_driver.failure(), Some(ERR_MEMORY));
+            assert!(!its_driver.is_cut_off() && is_asleep());
+            call.set(true);
+        })));
+        let (its_device, its_driver) = (Arc::clone(&device), Arc::clone(&driver));
+        let kill = move |now| {
+            if now == TICK_MS {
+                its_device.kill(Death::MemoryError);
+                its_driver.interrupt();
+            }
+        };
+        assert!(!driver.is_cut_off());
+        let result = during(&device, &driver, kill, || driver.command(Command::NO_OP));
+        assert_eq!((result, was_called.get()), (Err(ERR_MEMORY), true));
+        assert_eq!(driver.is_cut_off(), !stays_on);
+    }
+}
+
+/// It runs, and says at once that it has failed.
+#[test]
+fn a_controller_that_fails_as_it_starts_is_cut_off() {
+    for (death, why) in DEATHS.into_iter().filter(|(death, _)| *death != Death::Halted) {
+        let device = Device::new(|inner| inner.dies_at_start = Some(death));
+        let err = start(&device).err();
+        assert!(err == Some(why) || death == Death::Gone && err.is_some(), "{err:?}");
+        assert_eq!(device.inner().cut_off, 1);
+    }
+}
+
+/// The last look of the process finds the completion, and nothing is aborted.
+#[test]
+fn a_completion_found_at_the_limit_is_in_time() {
+    let (_guard, device, driver) = started(|inner| inner.hangs_on = Some(1));
+    device.inner().is_mute = true;
+    let its_device = Arc::clone(&device);
+    let finish = move |now| {
+        if now == LIMITS.command_ms - TICK_MS {
+            its_device.finish(1);
+        }
+    };
+    assert_eq!(during(&device, &driver, finish, || driver.command(Command::NO_OP)), DONE);
+    assert_eq!((device.inner().aborts, NOW_MS.get()), (0, LIMITS.command_ms));
+}
+
+/// One call takes a ring of events, for which it has to make room half way, and no more
+/// while they keep coming.
+#[test]
+fn one_interrupt_takes_one_ring_of_events() {
+    let (_guard, device, driver) = started(|_| {});
+    for _ in 0..4 * TRBS {
+        device.inject([0, 0, 0, 32 << 10]);
+    }
+    driver.interrupt();
+    let counts = driver.counts();
+    assert_eq!(counts.dropped + counts.full, TRBS);
+}
+
+/// The room was given half way, and isn't given again.
+#[test]
+fn half_a_ring_of_events_is_released_once() {
+    let (_guard, device, driver) = started(|_| {});
+    for _ in 0..TRBS / 2 {
+        device.inject([0, 0, 0, 32 << 10]);
+    }
+    device.inner().busy = false;
+    driver.interrupt();
+    assert_eq!((driver.counts().dropped, device.inner().unread()), (TRBS / 2, 0));
+    assert_eq!(device.inner().wrote_same_erdp, 0);
+}
+
+/// It dies while the abort is waited for.
+#[test]
+fn a_controller_that_failed_is_not_touched_by_the_abort() {
+    for (death, why) in DEATHS {
+        let change = |inner: &mut Inner| (inner.hangs_on, inner.never_stops) = (Some(1), true);
+        let (_guard, device, driver) = started(change);
+        let (its_device, its_driver) = (Arc::clone(&device), Arc::clone(&driver));
+        let accesses = Rc::new(Cell::new(0));
+        let at_death = Rc::clone(&accesses);
+        let kill = move |now| {
+            if now == LIMITS.command_ms + TICK_MS {
+                its_device.kill(death);
+                its_driver.interrupt();
+                at_death.set(its_device.inner().accesses);
+            }
+        };
+        let result = during(&device, &driver, kill, || driver.command(Command::NO_OP));
+        assert_eq!(result, Err(why));
+        assert_eq!(device.inner().accesses, accesses.get(), "{death:?}");
+        assert_eq!(device.inner().cut_off, 1);
+    }
 }

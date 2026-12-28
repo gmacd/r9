@@ -606,15 +606,20 @@ impl dma::Registers for Interface {
 impl Host for Interface {
     /// Stop the function's DMA and messages, and mask its interrupt.  Its registers go on
     /// answering.
-    fn cut_off(&self) {
+    fn cut_off(&self) -> bool {
         let Some((mut vectors, attached)) = self.vectors.with_leaf(Option::take) else {
-            return;
+            return false;
         };
         println!("usb: a controller failed, and is cut off from memory");
-        if let Err(err) = vectors.stop().and(vectors.detach(attached)) {
+        let stopped = vectors.stop();
+        if let Err(err) = stopped {
             println!("usb: it may still use memory: {err}");
         }
+        if let Err(err) = vectors.detach(attached) {
+            println!("usb: its interrupt is not masked: {err}");
+        }
         self.stopped.with_leaf(|place| *place = Some(vectors));
+        stopped.is_ok()
     }
 }
 
@@ -625,6 +630,9 @@ static STARTED: [Once<Box<Started>>; MAX_CONTROLLERS] = [const { Once::new() }; 
 
 /// Start the controllers on the PCI bus.  Does nothing on a machine that has none.
 /// [`ecam::init`] comes first.
+///
+/// The first that can't be started ends this, and any after it are left alone too: it is
+/// turned off again, so the next search would find it, not them.
 pub fn init_pci() {
     for place in &STARTED {
         match start_pci(place) {

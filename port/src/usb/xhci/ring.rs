@@ -17,8 +17,10 @@ const CONTROL: usize = 12;
 pub(super) const TRBS: usize = 256;
 pub(super) const RING_LEN: usize = TRBS * TRB_LEN;
 
-/// What an address in CRCR is a multiple of (5.4.5): every fourth TRB is.
-const RING_ALIGN: usize = 64;
+/// The TRBs from one address that CRCR can hold to the next, which is 64 bytes on (5.4.5),
+/// and how many such places a ring has.
+const START_STEP: usize = 64 / TRB_LEN;
+pub(super) const STARTS: usize = TRBS / START_STEP;
 
 /// The control word: the cycle bit, a link's sign that the cycle state turns over, and
 /// where the type is.
@@ -81,7 +83,7 @@ impl Place {
 pub(super) struct CommandRing(Place);
 
 impl CommandRing {
-    /// An empty ring at `start` in `memory`, which is all zeros.
+    /// An empty ring at `start` in `memory`, where no control word has a cycle bit.
     pub fn new(memory: &Shared, start: usize) -> Self {
         let link = start + (TRBS - 1) * TRB_LEN;
         memory.write(link, memory.address(start));
@@ -105,16 +107,28 @@ impl CommandRing {
         memory.address(at)
     }
 
-    /// Pass over the places up to the next one whose address CRCR can hold, while the ring
-    /// is stopped.  The controller goes on from there, so nothing reads what they hold.
-    pub fn align(&mut self) {
-        while !self.0.offset().is_multiple_of(RING_ALIGN) {
-            self.0.advance(TRBS - 1);
+    /// Empty the ring, which is stopped, and have it start again at the next place whose
+    /// address CRCR can hold.
+    ///
+    /// The cycle state is 1 again, and every place gets the cycle bit that isn't valid when
+    /// the controller first comes to it: 0 from the start on, and 1 before it, where the
+    /// controller comes after the link has turned its state over.  So no old command is
+    /// ever run again, and that includes the places passed over.
+    ///
+    /// Of any [`STARTS`] places that this gives in a row, no two are the same.
+    pub fn restart(&mut self, memory: &Shared) {
+        let next = self.0.next.next_multiple_of(START_STEP) % TRBS;
+        let start = self.0.start;
+        for place in 0..TRBS - 1 {
+            let bit = if place < next { CYCLE } else { 0 };
+            memory.write(start + place * TRB_LEN + CONTROL, bit);
         }
+        *self = Self::new(memory, start);
+        self.0.next = next;
     }
 
     /// Where the next command will be, with its cycle state in bit 0, as CRCR takes it.
-    /// The ring must be [aligned](Self::align), or new.
+    /// The ring must be new, or [started again](Self::restart) just now.
     pub fn position(&self, memory: &Shared) -> u64 {
         memory.address(self.0.offset()) | u64::from(self.0.cycle)
     }

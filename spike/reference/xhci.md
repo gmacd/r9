@@ -33,8 +33,10 @@ high one (5.1). **r9** does so, with one addition. RP1's core reads the segment 
 ERSTBA's *low* word is written (`spike/hardware/rp1-usb.md`, section 2), so the high word has
 to be there by then. QEMU 10.2.1 takes ERSTBA and CRCR when their *high* word is written: with
 the high word first it fetched its first command from address 0 (seen in its `usb_xhci_*`
-trace). So ERSTBA is written high, low, high, while the controller is halted, and every other
-register low, high.
+trace). It also reads the segment table at each such write once ERSTSZ isn't 0, and gives HCE
+if only half of the address is there, which shows above 4 GiB. So ERSTBA's high word is
+written before ERSTSZ, while that is 0 from the reset, and its low and high word after ERDP.
+Every other register is written low, high.
 
 ### Capability registers (5.3), read only
 
@@ -122,7 +124,8 @@ that isn't enabled (4.8.3). Reads give 0.
    time; **r9** allows 1 s each. PCI's config space keeps its state. The ports come back
    with power (4.19.4) if they had it.
 4. CONFIG, then DCBAAP, then CRCR.
-5. The segment table's contents, then ERSTSZ, ERDP, ERSTBA; IMOD; IMAN.IE.
+5. The segment table's contents, then ERSTSZ, ERDP, ERSTBA; IMOD; IMAN.IE. **r9** writes
+   ERSTBA's high word before ERSTSZ too (section 1).
 6. USBCMD: INTE, then R/S. **r9** writes both at once. HCH becomes 0.
 7. Each port with a device then gives an event (4.2, 4.19.2).
 
@@ -248,11 +251,22 @@ the first TRB whose cycle bit isn't its own.
 - The ring goes on from where it stopped when the doorbell is rung. Ringing it before
   CRR is 0 has no defined effect. An address and cycle state may be written to CRCR
   first.
-- **r9** has one command on the ring at a time. After an abort it writes CRCR so that
-  the ring starts again at the next free TRB whose address is a multiple of 64: CRCR has
-  no bits 5:4, so only every fourth TRB can be named. So it doesn't matter whether the
-  event with code 24 comes. A later event for the old command matches nothing and is
-  dropped.
+- **r9** has one command on the ring at a time. After an abort it writes CRCR so that the
+  ring starts again, with cycle state 1, at the next TRB whose address is a multiple of
+  64: CRCR has no bits 5:4, so only every fourth TRB can be named. So it doesn't matter
+  whether the event with code 24 comes.
+- Before that it writes the control word of *every* TRB, while the ring is stopped: cycle
+  bit 0 from the new start to the link, 1 before the new start, 0 in the link. To pass over
+  places without writing them is wrong: a lap later their old cycle bit is valid, and the
+  controller runs what they hold, goes past the place where software writes next, and
+  that command is never seen.
+- The cycle state is always 1 there because QEMU 10.2.1 seems to take 1 whatever RCS
+  says.
+- An event names its command by address alone. One for a command that was given up can
+  come late, if the event ring was full. Events come in the order of the commands, so once
+  any completion has been matched, none of an older command follows. Until then no two
+  commands may be at one place. There are 64 places to start at, taken in turn, so **r9**
+  gives the controller up after 64 commands in a row without a completion.
 - The write of CA has 0 elsewhere. The address and RCS are ignored while CRR is 1. If
   the ring stopped by itself just before, the write would set the address to 0, which
   the write after it corrects.
@@ -264,7 +278,8 @@ the first TRB whose cycle bit isn't its own.
   IMOD is 0. With INTE it then sends its message. It sets EHB with it, and sends no
   other until EHB is cleared.
 - With MSI and MSI-X, IP clears itself once the message is sent. With a level interrupt
-  software clears it.
+  software clears it. RP1 makes its edge from that level, so there one IP that is left
+  set would be the last interrupt. **r9** always clears it.
 - So the handler reads events until there are none, then writes ERDP with EHB = 1 (which
   clears it). An event that came in between raises the interrupt again, as it isn't yet
   read by ERDP (4.17.2). None is lost.

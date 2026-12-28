@@ -35,11 +35,26 @@
 //! # Failure
 //!
 //! A controller has failed when its registers read as all ones, when it says so (HSE or
-//! HCE), when it is halted, and when it doesn't stop its commands.  That is noted in
-//! `state` and never taken back.  The process that waits is woken with an error, every
-//! later command gets the same error at once, and [`Host::cut_off`] is called once.
+//! HCE), when it is halted, when it doesn't stop its commands, and when it finishes none
+//! of many.  That is noted in `state` and never taken back.  The process that waits is
+//! woken with an error, every later command gets the same error at once, and
+//! [`Host::cut_off`] is called once.
+//!
+//! Who notes the failure calls that, with no lock held.  So on another CPU a command may
+//! return its error before the controller is kept from memory.  Memory that a failed
+//! controller was given may be used for something else only once
+//! [`Controller::is_cut_off`] is true.
+//!
+//! # A command that was given up
+//!
+//! A completion names its command by address alone, and one for a command that was given
+//! up may still come, if the ring of events was full.  It must not pass for that of a
+//! later command at the same place.  The controller tells of its commands in their
+//! order, so once any completion is matched, none of an earlier command can follow.  Until
+//! then every command is given up in turn, each starts the ring at another place, and
+//! after [`STARTS`] of them the controller has failed, before a place comes round again.
 
-use super::ring::{CommandRing, EventRing, RING_LEN, TRBS, Trb};
+use super::ring::{CommandRing, EventRing, RING_LEN, STARTS, TRBS, Trb};
 use super::{
     CONFIG, CONFIG_SLOTS, CRCR, CRCR_ABORT, CRCR_RUNNING, Capabilities, DBOFF, DBOFF_RESERVED,
     DCBAAP, ERDP, ERDP_BUSY, ERSTBA, ERSTSZ, ERSTSZ_SIZE, IMAN, IMAN_ENABLE, IMAN_PENDING, IMOD,
@@ -64,6 +79,7 @@ pub const ERR_MEMORY: &str = "the usb controller failed to access memory";
 pub const ERR_INTERNAL: &str = "the usb controller failed inside";
 pub const ERR_HALTED: &str = "the usb controller has halted";
 pub const ERR_STUCK: &str = "the usb controller doesn't stop its commands";
+pub const ERR_SILENT: &str = "the usb controller finishes no commands";
 
 /// The completion code of a command that succeeded (6.4.5).
 pub const SUCCESS: u8 = 1;
@@ -107,8 +123,9 @@ pub type Wait<'a> = dyn Fn(u64, &mut dyn FnMut() -> bool) -> bool + 'a;
 /// The machine's side of a controller.
 pub trait Host: Registers {
     /// Keep the controller from memory, now that it has failed.  This is called once, by
-    /// an interrupt handler or a process, with no lock held.
-    fn cut_off(&self);
+    /// an interrupt handler or a process, with no lock held.  Returns whether the
+    /// controller is certain not to use memory any more.
+    fn cut_off(&self) -> bool;
 }
 
 /// How long the machine lets a controller take.
@@ -178,6 +195,10 @@ struct State {
     changed: PortSet,
     counts: Counts,
     failure: Option<&'static str>,
+    is_cut_off: bool,
+
+    /// The commands given up since the last completion that was matched.
+    given_up: usize,
 }
 
 /// Where the registers are that are not the capability registers.
@@ -268,13 +289,19 @@ fn write64(regs: &impl Registers, reg: usize, value: u64) {
     regs.write32(reg + 4, (value >> 32) as u32);
 }
 
-/// Give a controller that hasn't started the address of the segment table.
+/// Give a controller that was just reset the ring of events: the address of the segment
+/// table, which has one entry, and the `position` of the first event.
 ///
-/// RP1's reads the table when the low half is written, so the high half must be there by
-/// then.  Others read it when the high half is written, after the low one.  Writing the
-/// high half before and after serves both.
-fn write_segment_table(regs: &impl Registers, runtime: usize, address: u64) {
+/// RP1's reads the table when the low half of its address is written, so the high half
+/// must be there by then.  QEMU's reads it when the high half is written, and fails if the
+/// address is only half there.  Neither reads it while its size is 0, as after the reset.
+/// So the high half is written before the size, and again after the low half.
+fn write_segment_table(regs: &impl Registers, runtime: usize, address: u64, position: u64) {
     regs.write32(runtime + ERSTBA + 4, (address >> 32) as u32);
+    let sizes = regs.read32(runtime + ERSTSZ) & !ERSTSZ_SIZE;
+    regs.write32(runtime + ERSTSZ, sizes | 1);
+    write64(regs, runtime + ERDP, position);
+    regs.barrier();
     write64(regs, runtime + ERSTBA, address);
 }
 
@@ -348,11 +375,8 @@ impl<H: Host> Controller<H> {
         starting.set(CONFIG, CONFIG_SLOTS, capabilities.slots.into());
         write64(&host, spaces.operational + DCBAAP, memory.address(CONTEXTS));
         write64(&host, spaces.operational + CRCR, commands.position(&memory));
-        let sizes = host.read32(spaces.runtime + ERSTSZ) & !ERSTSZ_SIZE;
-        host.write32(spaces.runtime + ERSTSZ, sizes | 1);
-        write64(&host, spaces.runtime + ERDP, events.position(&memory));
-        host.barrier();
-        write_segment_table(&host, spaces.runtime, memory.address(SEGMENTS));
+        let table = memory.address(SEGMENTS);
+        write_segment_table(&host, spaces.runtime, table, events.position(&memory));
         host.write32(spaces.runtime + IMOD, 0);
         host.write32(iman, iman_kept | IMAN_ENABLE);
         if let Err(err) = starting.run() {
@@ -367,6 +391,8 @@ impl<H: Host> Controller<H> {
             changed: usb2_ports,
             counts: Counts::default(),
             failure: None,
+            is_cut_off: false,
+            given_up: 0,
         };
         let controller = Self {
             host,
@@ -412,6 +438,12 @@ impl<H: Host> Controller<H> {
         self.state.with_leaf(|state| state.failure)
     }
 
+    /// Whether the controller has failed and is certain not to use memory any more.  What
+    /// it was given may be freed only then, not as soon as a command returns an error.
+    pub fn is_cut_off(&self) -> bool {
+        self.state.with_leaf(|state| state.is_cut_off)
+    }
+
     fn is_usb2(&self, port: u8) -> bool {
         self.usb2_ports[usize::from(port / 32)] & 1 << (port % 32) != 0
     }
@@ -441,7 +473,8 @@ impl<H: Host> Controller<H> {
     /// Wake the process that waits, and cut off a controller that `has_failed` just now.
     fn tell(&self, has_failed: bool) {
         if has_failed {
-            self.host.cut_off();
+            let is_cut_off = self.host.cut_off();
+            self.state.with_leaf(|state| state.is_cut_off = is_cut_off);
         }
         self.done.wakeup();
     }
@@ -476,7 +509,7 @@ impl<H: Host> Controller<H> {
         let iman = self.spaces.runtime + IMAN;
         self.host.write32(iman, self.iman_kept | IMAN_ENABLE | IMAN_PENDING);
         self.host.barrier();
-        let mut taken = 0;
+        let (mut taken, mut released) = (0, 0);
         while taken < TRBS
             && let Some(event) = state.events.take(&self.host, &self.memory)
         {
@@ -484,10 +517,11 @@ impl<H: Host> Controller<H> {
             taken += 1;
             if taken == TRBS / 2 {
                 self.release_events(state, 0);
+                released = taken;
             }
         }
         let erdp = self.spaces.runtime + ERDP;
-        if taken > 0 || self.host.read32(erdp) & ERDP_BUSY != 0 {
+        if taken > released || self.host.read32(erdp) & ERDP_BUSY != 0 {
             self.release_events(state, ERDP_BUSY);
         }
         false
@@ -509,6 +543,7 @@ impl<H: Host> Controller<H> {
             COMMAND_COMPLETION if state.pending == Pending::Posted(event.parameter & !0xf) => {
                 let slot = (event.control >> 24) as u8;
                 state.pending = Pending::Done(Completion { code, slot });
+                state.given_up = 0;
             }
             PORT_STATUS_CHANGE => {
                 let port = (event.parameter >> 24) as u8;
@@ -537,6 +572,11 @@ impl<H: Host> Controller<H> {
     ///
     /// The process may find a completion before the interrupt does, if that is only
     /// late.  That is no error here: the check waits until the interrupt has come too.
+    ///
+    /// A lost interrupt can't be told from a late one but by time.  So an interrupt that
+    /// comes more than [`Limits::command_ms`] after its completion was found is an error
+    /// here, though nothing is wrong.  On an emulator with several CPUs that takes a host
+    /// which holds up one of them, and not the others, for that long.
     pub fn test(&self, count: usize) -> Result<()> {
         self.turn.with(|_| {
             for _ in 0..count {
@@ -609,7 +649,7 @@ impl<H: Host> Controller<H> {
     }
 
     /// Stop the ring of commands, which has one that doesn't finish, and have it start
-    /// after that one when the next is announced (4.6.1.2).
+    /// [again](CommandRing::restart) when the next is announced (4.6.1.2).
     ///
     /// The abort has no other bit or address with it: the controller ignores those while
     /// the ring runs.  If the ring has just stopped, the address that is written once it is
@@ -630,7 +670,15 @@ impl<H: Host> Controller<H> {
                 self.fail(state, ERR_STUCK);
                 return true;
             }
-            state.commands.align();
+            if matches!(state.pending, Pending::Posted(_)) {
+                state.given_up += 1;
+                if state.given_up == STARTS {
+                    self.fail(state, ERR_SILENT);
+                    return true;
+                }
+            }
+            state.commands.restart(&self.memory);
+            self.host.barrier();
             write64(&self.host, crcr, state.commands.position(&self.memory));
             false
         });
