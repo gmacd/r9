@@ -27,6 +27,8 @@ std::thread_local! {
     static FREE_SPACES: Cell<usize> = const { Cell::new(usize::MAX) };
     static FREE_PAGES: Cell<usize> = const { Cell::new(usize::MAX) };
     static SHARED: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    /// The tables each space has for shared memory: a page for each stretch.
+    static TABLES: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT_SHARED: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -55,7 +57,8 @@ pub(crate) fn free(aspace: usize) {
     let pages = aside(|| {
         let space = SPACES.with(|spaces| spaces.borrow_mut().remove(&aspace));
         let space = space.unwrap_or_else(|| panic!("free of unknown address space {aspace}"));
-        space.values().filter(|page| page.shared.is_none()).count()
+        let tables = TABLES.with(|tables| tables.borrow_mut().remove(&aspace)).unwrap_or(0);
+        tables + space.values().filter(|page| page.shared.is_none()).count()
     });
     FREE_PAGES.set(FREE_PAGES.get().saturating_add(pages));
     FREE_SPACES.set(FREE_SPACES.get().saturating_add(1));
@@ -101,11 +104,11 @@ pub(crate) fn shared_pages() -> usize {
     SHARED.with(|shared| shared.borrow().len())
 }
 
-/// Map `pages` of shared memory from `base` up, or none when one is mapped there.
+/// Map `pages` of shared memory from `base` up, or none when one is mapped there.  It
+/// takes a page, as a table does on the machine.
 pub(crate) fn share(aspace: usize, base: usize, pages: &[u64], perms: Perms) -> bool {
     let share = |space: &mut Space| {
         let at = |i: usize| base + i * PAGE_SIZE_4K;
-        // Each stretch takes a page, as a table does on the machine.
         if FREE_PAGES.get() == 0 || (0..pages.len()).any(|i| space.contains_key(&at(i))) {
             return false;
         }
@@ -113,6 +116,8 @@ pub(crate) fn share(aspace: usize, base: usize, pages: &[u64], perms: Perms) -> 
             assert!(SHARED.with(|shared| shared.borrow().contains(&page)), "a freed page");
             space.insert(at(i), Page { perms, bytes: Vec::new(), shared: Some(page) });
         }
+        FREE_PAGES.set(FREE_PAGES.get() - 1);
+        TABLES.with(|tables| *tables.borrow_mut().entry(aspace).or_default() += 1);
         true
     };
     aside(|| with_space(aspace, share)).unwrap_or(false)

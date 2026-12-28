@@ -37,6 +37,12 @@ pub const ERR_FULL: &str = "too many segments";
 /// The error for the use of a segment that has no size yet.
 pub const ERR_NOSIZE: &str = "segment not yet allocated";
 
+/// The largest segment.  The list of its pages is in the kernel's heap, which is small.
+const MAX_SIZE: usize = 64 * 1024 * 1024;
+
+/// The error for a size over [`MAX_SIZE`].
+pub const ERR_BIG: &str = "segment too large";
+
 /// The error for a second size.
 pub const ERR_SIZED: &str = "segment already allocated";
 
@@ -237,6 +243,9 @@ impl Dev for Segments {
         }
         let size = size_in(buf)?;
         with_segment(number, |seg| if seg.memory.is_some() { Err(ERR_SIZED) } else { Ok(()) })?;
+        if size > MAX_SIZE {
+            return Err(ERR_BIG);
+        }
         let memory = Shared::new(size)?;
         with_segment(number, |seg| {
             if seg.memory.is_some() {
@@ -272,7 +281,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::arch::test_aspace_number;
+    use crate::arch::{test_aspace_number, test_loaded_aspace};
     use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_NOMEM};
     use crate::proc::{
         ERR_ATTACHED, attach, current_aspace, current_segments, detach, lock_for_test,
@@ -281,7 +290,7 @@ mod tests {
     use crate::segment::{Kind, Perms, Segment, USTACK_SIZE, USTKTOP};
     use crate::syscall::{OEXEC, RFPROC};
     use crate::testalloc::with_allocations;
-    use crate::testspace::{pages, shared_pages, with_free_pages};
+    use crate::testspace::{pages, shared_pages, usage, with_free_pages};
 
     /// A process, running, with a data segment and a stack, and no named segment.
     fn setup() -> MutexGuard<'static, ()> {
@@ -349,7 +358,9 @@ mod tests {
         {
             assert_eq!(control("one", message), Err(ERR_BADCTL));
         }
-        assert_eq!(control("one", "size 18446744073709551615"), Err(ERR_NOMEM));
+        for message in ["size 18446744073709551615", "size 67108865"] {
+            assert_eq!(control("one", message), Err(ERR_BIG));
+        }
         assert_eq!(control("one", "size 4097\n"), Ok(10));
         assert_eq!(control("one", "size 1"), Err(ERR_SIZED));
         assert_eq!(shared_pages(), 2);
@@ -412,9 +423,11 @@ mod tests {
         make("big", OREAD).expect("it is made");
         control("big", "size 1048576").expect("it has a size");
         let before = current_segments().len();
-        let segment = memory("big");
-        assert_eq!(with_free_pages(0, || attach(segment, true)), Err(ERR_NOMEM));
-        assert_eq!((current_segments().len(), mapped(0).0), (before, 0));
+        for free in 0..4 {
+            let segment = memory("big");
+            assert_eq!(with_free_pages(free, || attach(segment, true)), Err(ERR_NOMEM));
+            assert_eq!((current_segments().len(), mapped(0).0), (before, 0));
+        }
         let bases: Vec<_> = (0..4).map(|_| attach(memory("big"), true).expect("room")).collect();
         assert_eq!(attach(memory("big"), true), Err(ERR_ATTACHED));
         bases.into_iter().for_each(|base| detach(base).expect("it is detached"));
@@ -432,16 +445,37 @@ mod tests {
         make("one", OREAD).expect("it is made");
         control("one", "size 8192").expect("it has a size");
         let base = attach(memory("one"), true).expect("it is attached");
+        let read_only = attach(memory("one"), false).expect("it is attached");
         clear();
-        assert_eq!(with_free_pages(0, || rfork(RFPROC, 1)), Err(ERR_NOMEM));
-        assert_eq!((mapped(base), shared_pages()), ((2, true), 2));
+        let own = current_aspace();
+        let before = usage();
+        for free in 0..2 {
+            assert_eq!(with_free_pages(free, || rfork(RFPROC, 1)), Err(ERR_NOMEM));
+            assert_eq!((usage(), shared_pages()), (before, 2));
+            assert_eq!(test_loaded_aspace(), own);
+        }
+
+        let fork = |free| with_allocations(free, || rfork(RFPROC, 1));
+        let failures = (0..).take_while(|&free| {
+            let forked = fork(free);
+            let failed = forked.is_err();
+            if let Ok(child) = forked {
+                crate::proc::end_for_test(child);
+                let _ = crate::proc::wait(child);
+            }
+            assert_eq!((usage(), shared_pages(), test_loaded_aspace()), (before, 2, own));
+            failed
+        });
+        assert!(failures.count() > 0);
 
         let child = rfork(RFPROC, 1).expect("a child");
+        assert_eq!(test_loaded_aspace(), own);
         detach(base).expect("it is detached");
-        assert_eq!((mapped(base).0, shared_pages()), (0, 2));
+        detach(read_only).expect("it is detached");
+        assert_eq!((mapped(read_only).0, shared_pages()), (0, 2));
         let current = &crate::mach::mach().current;
         let parent = current.swap(child, Ordering::Relaxed);
-        assert_eq!(mapped(base), (2, true));
+        assert_eq!((mapped(base), mapped(read_only)), ((2, true), (4, false)));
         assert_eq!(current_segments().find(base).expect("a segment").kind, Kind::Shared);
         current.store(parent, Ordering::Relaxed);
         crate::proc::end_for_test(child);

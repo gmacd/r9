@@ -780,8 +780,8 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     reset_for_test();
 }
 
-/// An exec lets go of shared memory after the old space has gone, which the free of a
-/// shared page checks.
+/// An exec unmaps shared memory before it lets go of it, which the free of a shared
+/// page checks.
 #[test]
 fn an_exec_lets_go_of_shared_memory() {
     use crate::segment::{Perms, Segment, USTACK_SIZE, USTKTOP};
@@ -800,9 +800,7 @@ fn an_exec_lets_go_of_shared_memory() {
     let segments = Segments::new();
     let loaded =
         Loaded { aspace, segments, entry: 0, sp: 0, argc: 0, argv: 0, args: Args::join(&[]) };
-    crate::arch::aspace_free(replace_image(loaded, b"new"));
-    assert_eq!(shared_pages(), 2);
-    forget_attached();
+    free_replaced(replace_image(loaded, b"new"));
     assert_eq!(shared_pages(), 0);
     reset_for_test();
 }

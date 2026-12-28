@@ -5,7 +5,7 @@
 //! A space is a slot in a fixed array of root tables; the handle the
 //! portable code carries is the slot number plus one, so it is never the
 //! machine's "no space" value.  The machine owns the root table and every
-//! page mapped in the space.
+//! page mapped in the space, but for those that [`arch_aspace_share`] mapped.
 //!
 //! A user root table is reachable only while it is loaded into TTBR0: the
 //! tables below it are walked recursively through its own recursive entry,
@@ -230,7 +230,8 @@ pub unsafe extern "Rust" fn arch_aspace_map(
 
 /// Unmap the pages of `[base, base + len)` from the space: each leaf entry
 /// is made invalid and its TLB entry invalidated in the order the
-/// architecture requires, and the page is returned to the allocator.
+/// architecture requires, and the page is returned to the allocator unless it
+/// is shared.
 /// Returns `false` when the handle names no space, when `base` or `len` is
 /// not a multiple of [`port::mem::PAGE_SIZE_4K`], or when an entry on the
 /// walk to a page is missing or is not a table: the pages unmapped before
@@ -292,10 +293,12 @@ pub unsafe extern "Rust" fn arch_page_alloc() -> u64 {
     page.addr()
 }
 
-/// Return a page [`arch_page_alloc`] gave to the allocator.
+/// Return a page [`arch_page_alloc`] gave to the allocator.  One that is free already
+/// was freed by a space that only shared it, which must not go on.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_page_free(page: u64) {
-    pagealloc::free_physpage(PhysAddr::new(page)).ok();
+    let freed = pagealloc::free_physpage(PhysAddr::new(page));
+    freed.expect("aspace: a shared page was already free");
 }
 
 /// Map the `count` pages whose physical addresses are at `pages`, from `base` up in

@@ -209,7 +209,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
-            discard_aspace(child_aspace);
+            attach::discard_child(child_attached, child_aspace);
             return Err("rfork: cannot make the child's saved state");
         }
     };
@@ -270,7 +270,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         Err(err) => {
             drop((child_fdg, child_cwd, child_ns, child_env, child_notes));
             fork_state_free(child_state);
-            discard_aspace(child_aspace);
+            attach::discard_child(child_attached, child_aspace);
             Err(err)
         }
     }

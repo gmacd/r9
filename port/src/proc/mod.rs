@@ -95,7 +95,7 @@ mod info;
 pub mod note;
 mod sched;
 
-pub use attach::{ERR_ATTACHED, attach, detach, forget_attached};
+pub use attach::{ERR_ATTACHED, attach, detach, free_replaced};
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{check_interrupted, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
@@ -680,7 +680,12 @@ pub(crate) fn set_segments_for_test(segments: Segments) {
 pub(crate) fn end_for_test(pid: Pid) {
     exit::close_files(pid);
     with_table(|table| exit::die(table, pid, DeathReason::new()));
-    sched::reap(pid);
+    if let Some((_, Some(aspace), _)) = sched::reap(pid) {
+        crate::arch::aspace_free(aspace);
+        if let Some(own) = up().filter(|&me| me != pid).and_then(|_| current_aspace()) {
+            crate::arch::aspace_switch(own);
+        }
+    }
 }
 
 /// Mark the live process `pid` to die as [`kill`] does, a kernel process too, for

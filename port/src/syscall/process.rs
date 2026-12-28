@@ -126,7 +126,7 @@ pub(super) fn format_await(
 /// out partway frees the pages mapped so far and changes nothing.  A shrink
 /// cannot fail: the range it unmaps is always fully mapped, every accepted
 /// move leaving the data segment mapped up to its end and no other path
-/// unmapping user pages, so the unmap check is a guard rather than a failure
+/// unmapping its pages, so the unmap check is a guard rather than a failure
 /// path.
 pub(super) fn brk(new_top: u64) -> u64 {
     let new_top = new_top as usize;

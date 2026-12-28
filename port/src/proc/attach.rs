@@ -1,8 +1,8 @@
 //! Shared memory in a process: what `segattach` and `segdetach` do.
 //!
 //! A process holds a reference to each [`Shared`] it maps, and lets go of it only
-//! after the mapping is gone: after the unmap in [`detach`] and when it ends, and
-//! after its old address space is freed in an exec.
+//! after the unmap: in [`detach`], when it ends, and in an exec.  The unmap goes a
+//! stretch at a time, so an address space is freed only when nothing is attached.
 
 use super::*;
 use crate::arch::{aspace_free, aspace_switch};
@@ -77,10 +77,29 @@ pub(super) fn detach_all(pid: Pid) {
         let proc = &mut table.procs[idx];
         (core::mem::replace(&mut proc.attached, NONE_ATTACHED), proc.aspace)
     });
-    let Some(aspace) = aspace else { return };
+    if let Some(aspace) = aspace {
+        unmap_all(attached, aspace);
+    }
+}
+
+/// Unmap all of `attached` from `aspace`, and let go of it.
+fn unmap_all(attached: AttachedSet, aspace: AddrSpace) {
     for held in attached.into_iter().flatten() {
         held.memory.unmap(aspace, held.base);
     }
+}
+
+/// Free `old`, the address space the running process had before an exec, once what was
+/// attached there is unmapped.
+pub fn free_replaced(old: AddrSpace) {
+    unmap_all(with_current(|proc| core::mem::replace(&mut proc.attached, NONE_ATTACHED)), old);
+    aspace_free(old);
+}
+
+/// Free `child`, the space of a fork that has failed, where [`share`] mapped `attached`.
+pub(super) fn discard_child(attached: AttachedSet, child: AddrSpace) {
+    unmap_all(attached, child);
+    discard_aspace(child);
 }
 
 /// What the running process has attached, for a child to share.
@@ -94,18 +113,15 @@ pub(super) fn share(attached: &AttachedSet, own: AddrSpace, child: AddrSpace) ->
     if attached.iter().all(|held| held.is_none()) {
         return Ok(());
     }
-    let map = |held: &Attached| held.memory.map(child, held.base, held.perms);
-    let is_mapped = attached.iter().flatten().all(map);
+    let map = |held: &&Attached| held.memory.map(child, held.base, held.perms);
+    let mapped = attached.iter().flatten().take_while(map).count();
+    let is_mapped = mapped == attached.iter().flatten().count();
     if !is_mapped {
+        for held in attached.iter().flatten().take(mapped) {
+            held.memory.unmap(child, held.base);
+        }
         aspace_free(child);
     }
     aspace_switch(own);
     if is_mapped { Ok(()) } else { Err(ERR_NOMEM) }
-}
-
-/// Let go of what the running process had attached, once an exec has freed the
-/// address space that mapped it.
-pub fn forget_attached() {
-    let attached = with_current(|proc| core::mem::replace(&mut proc.attached, NONE_ATTACHED));
-    drop(attached);
 }

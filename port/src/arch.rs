@@ -293,6 +293,7 @@ unsafe fn arch_aspace_map(
 
 #[cfg(test)]
 unsafe fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
     crate::testspace::unmap(aspace, base, len)
 }
 
@@ -316,6 +317,7 @@ unsafe fn arch_aspace_share(
 ) -> bool {
     // SAFETY: the caller's slice names these pages for the length of the call.
     let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
     crate::testspace::share(aspace, base, pages, perms)
 }
 
@@ -609,9 +611,9 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
-/// Copy `aspace` into a new address space: the new space has the same pages
-/// mapped with the same permissions and the bytes copied, or `None` when
-/// the machine has no page or no space left.
+/// Copy `aspace` into a new address space: the new space has the same pages, but
+/// for those of [`aspace_share`], mapped with the same permissions and the bytes
+/// copied, or `None` when the machine has no page or no space left.
 pub fn aspace_copy(aspace: AddrSpace) -> Option<AddrSpace> {
     // SAFETY: the handle came from aspace_make and has not been freed.
     let copied = unsafe { arch_aspace_copy(aspace.0) };
