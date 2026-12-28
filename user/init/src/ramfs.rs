@@ -3,6 +3,7 @@
 //! print one.
 
 use super::*;
+use crate::harness::{PIECE, capture, expect, read_file, write_file};
 use libr9::Stat;
 
 /// The bytes of the file that takes many messages.
@@ -10,10 +11,6 @@ const LARGE: usize = 100 * 1024;
 
 /// The bytes of the file each of two processes writes at once with the other.
 const SHARED: usize = 48 * 1024;
-
-/// The bytes one read or write of those files asks for, which is no divisor of
-/// what a message holds.
-const PIECE: usize = 5000;
 
 /// Run every check.  A `ramfs` is mounted on `/tmp` after them, for [`end`].
 pub fn check() {
@@ -41,43 +38,9 @@ pub fn end() {
     wait_for_servers(&[]);
 }
 
-/// End init, saying that `what` went wrong, unless `is_right`.
-fn expect(is_right: bool, what: &str) {
-    if !is_right {
-        libr9::eprintln!("init: ramfs: {what}");
-        libr9::exits("init: a check of ramfs failed");
-    }
-}
-
 /// The byte at `at` of a file made from `seed`.
 fn pattern(at: usize, seed: usize) -> u8 {
     ((at + seed) % 251) as u8
-}
-
-/// Make the file `path` with `data` in it.
-fn write_file(path: &str, data: &[u8]) {
-    let made = libr9::create(path, libr9::OWRITE, 0o644);
-    let is_written = made.is_some_and(|fd| {
-        data.chunks(PIECE).all(|piece| libr9::write_all(fd, piece)) && libr9::close(fd)
-    });
-    expect(is_written, "a file was not written");
-}
-
-/// All that the file `path` holds.
-fn read_file(path: &str) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut piece = [0; PIECE];
-    let Some(fd) = libr9::open(path, libr9::OREAD) else {
-        libr9::exits("init: a file of ramfs did not open")
-    };
-    while let Some(n) = libr9::read(fd, &mut piece) {
-        if n == 0 {
-            expect(libr9::close(fd), "a close failed");
-            return data;
-        }
-        data.extend_from_slice(&piece[..n]);
-    }
-    libr9::exits("init: a read of a file of ramfs failed")
 }
 
 /// A file is there with its bytes, its length, its permissions and its name, and
@@ -147,10 +110,11 @@ fn check_cat() {
 fn check_cat_stops() {
     write_file("/tmp/good", b"cat: a good file\n");
     let paths = ["/tmp/good", "/tmp/missing", "/tmp/good"];
-    run("/boot/bin/cat", &paths, "file does not exist");
-    let mut buf = [0; PS_BUF_LEN];
-    let (text, _) = output_with_status("/boot/bin/cat", &paths, "file does not exist", &mut buf);
-    expect(text == "cat: a good file\n", "cat did not stop at a missing file");
+    capture("/boot/bin/cat", &paths, b"").expect_error(
+        "cat: a good file\n",
+        "cat: /tmp/missing: file does not exist\n",
+        "file does not exist",
+    );
 }
 
 /// [`libr9::each_input`] goes on after a file that is not there, and a program that
