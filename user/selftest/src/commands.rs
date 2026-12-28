@@ -27,11 +27,13 @@ pub fn check_some_in(dir: &str) {
     });
 }
 
-/// Run `f` where the directory `dir` is `/tmp`.
+/// Run `f` where the directory `dir` is `/tmp` and `/bin` is empty, as it is for the rest of
+/// the checks.
 fn as_tmp(dir: &str, f: impl FnOnce()) {
     in_child(libr9::RFNAMEG, || {
         let bound = libr9::path_bind(dir, "/tmp", libr9::MREPL | libr9::MCREATE);
         bound.unwrap_or_else(|err| libr9::fail(dir, err));
+        while libr9::path_unmount(None, "/bin").is_ok() {}
         f();
     });
 }
