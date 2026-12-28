@@ -52,7 +52,7 @@ pub(super) fn rfork_flags_ok(flags: u64) -> bool {
 /// message `<pid> <message>` — the pid in decimal, a space, and the
 /// child's message — into the caller's buffer at `buf`, a pointer, and
 /// `len` its byte length, returning the message's length; [`ERR`] when
-/// the caller has no children, the message does not fit in the buffer, or
+/// the caller has no children, the wait is interrupted, the message does not fit in the buffer, or
 /// the buffer fails the checked copy-out.  The whole buffer is checked
 /// writable before any child is collected, so a bad pointer loses nothing;
 /// a buffer that is valid but too short for the message still loses the
@@ -154,12 +154,13 @@ pub(super) fn brk(new_top: u64) -> u64 {
 
 /// Put the running process to sleep for `ms` milliseconds, or yield the
 /// processor when `ms` is 0, and return 0: the timed sleep ends at the first
-/// timer tick at or after the deadline the machine's clock sets.
+/// timer tick at or after the deadline the machine's clock sets, or fails when it
+/// is interrupted.
 pub(super) fn sleep(ms: u64) -> u64 {
     if ms == 0 {
         crate::proc::yield_now();
-    } else {
-        crate::sleep::sleep_ms(ms);
+    } else if let Err(err) = crate::sleep::sleep_ms(ms) {
+        return failed(err);
     }
     0
 }

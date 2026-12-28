@@ -53,6 +53,7 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "libr9",
+ "memfs",
 ]
 
 [[package]]

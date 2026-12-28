@@ -31,6 +31,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
+        proc.wait = Wait::Uninterrupted;
+        proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
         proc.segments = Segments::new();
@@ -112,6 +114,8 @@ pub fn uproc_args(
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
+        proc.wait = Wait::Uninterrupted;
+        proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
         proc.segments = segments;
@@ -225,6 +229,8 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
+        proc.wait = Wait::Uninterrupted;
+        proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
         proc.segments = parent_segments;

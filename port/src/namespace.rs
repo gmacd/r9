@@ -20,7 +20,8 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Members, Place};
 use crate::dev::{
-    self, ERR_BADARG, ERR_BADPATH, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, KeptError, PATH_MAX,
+    self, ERR_BADARG, ERR_BADPATH, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, KeptError,
+    PATH_MAX,
 };
 use crate::mcslock::IrqLock;
 use crate::syscall::{MAFTER, MBEFORE, MCREATE, MREPL, OTRUNC};
@@ -326,11 +327,12 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// file is there after all, because another process made it since, that one is
 /// opened.  The other way round there is no second try: a file that another
 /// process removes after the walk found it fails the call.  A walk that ran out
-/// of memory says nothing about the file, so it fails the call too.
+/// of memory or was interrupted says nothing about the file, so it fails the call
+/// too, and so does an interrupted create.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
     let missing = match lookup(ns, path, true) {
         Ok(chan) => return dev::open(chan, mode | OTRUNC),
-        Err(ERR_NOMEM) => return Err(ERR_NOMEM),
+        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
         Err(err) => err,
     };
     let slash = path.iter().rposition(|&b| b == b'/').ok_or(missing)?;
@@ -344,6 +346,9 @@ pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<A
         None => dir,
     };
     dev::create(&dir, &path[slash + 1..], mode, perm).or_else(|err| {
+        if err == ERR_INTERRUPTED {
+            return Err(err);
+        }
         let kept = KeptError::new(err);
         let made_since = lookup(ns, path, true).map_err(|_| kept.give())?;
         dev::open(made_since, mode | OTRUNC)
@@ -370,8 +375,8 @@ fn elem_end(path: &[u8], start: usize) -> usize {
 
 /// A new Chan, reached by `name`, for `elem` in the directory `dir`, crossing
 /// what `mounts` holds on it, as [`lookup`] says.  A member that finds the file
-/// and has no memory for its Chan fails the step, so that no later member's
-/// file is taken for it.
+/// and has no memory for its Chan fails the step, and so does one whose answer was
+/// not waited for, so that no later member's file is taken for it.
 fn step(mounts: Option<&Nspace>, dir: &Chan, elem: &[u8], name: &[u8]) -> crate::Result<Arc<Chan>> {
     let Some(union) = mounts.and_then(|ns| ns.union_on(dir)) else {
         return dev::walk(dir, elem, name);
@@ -380,7 +385,7 @@ fn step(mounts: Option<&Nspace>, dir: &Chan, elem: &[u8], name: &[u8]) -> crate:
     for member in union.iter().flatten() {
         match dev::walk(member, elem, name) {
             Ok(chan) => return Ok(chan),
-            Err(ERR_NOMEM) => return Err(ERR_NOMEM),
+            Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
             Err(err) => {
                 first_err.get_or_insert_with(|| KeptError::new(err));
             }

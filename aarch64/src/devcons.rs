@@ -268,7 +268,7 @@ fn poll_input(_arg: usize) {
     };
     loop {
         uart.drain_input();
-        port::sleep::sleep_ms(POLL_MS);
+        port::sleep::sleep_ms_uninterrupted(POLL_MS);
     }
 }
 

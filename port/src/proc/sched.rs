@@ -25,7 +25,7 @@ impl RunQueue {
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<Pid> {
+    pub(super) fn pop(&mut self) -> Option<Pid> {
         if self.len == 0 {
             return None;
         }

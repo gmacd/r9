@@ -174,7 +174,7 @@ pub fn start() {
 fn feed_forever(_arg: usize) {
     loop {
         port::devwd::WATCHDOG.keep_alive();
-        port::sleep::sleep_ms(FEED_MS);
+        port::sleep::sleep_ms_uninterrupted(FEED_MS);
     }
 }
 

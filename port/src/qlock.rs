@@ -18,11 +18,19 @@
 //! so a release cannot wake a waiter that has not gone to sleep yet, and
 //! nothing that holds the table lock ever takes a qlock's lock, so the
 //! two locks cannot deadlock.
+//!
+//! A wait for the lock is not interruptible: a waiter that is killed keeps its
+//! place and takes its turn, since most callers could not go on without the lock.
+//! What bounds the wait is what the holder does with the lock held.  Where it
+//! sleeps for something that may never come, as a read of an empty pipe does, its
+//! own sleep must be interruptible, and the waiter waits until the holder's sleep
+//! ends.
 
 use core::cell::UnsafeCell;
 
 use crate::mcslock::IrqLock;
 use crate::proc::{self, Pid, State, with_table};
+use crate::sleep::{Wait, sleep_process};
 
 /// The qlock's held flag and the head and tail of its FIFO queue of
 /// waiter pids, behind an interrupt-masking lock.  A waiter joins at the
@@ -125,9 +133,8 @@ impl<T> QLock<T> {
                     return true;
                 }
                 with_table(|table| {
+                    sleep_process(table, pid, Wait::Uninterrupted, None);
                     let idx = table.slot_of(pid).expect("qlock: waiter has no slot");
-                    debug_assert!(table.procs[idx].state == State::Running);
-                    table.procs[idx].state = State::Sleeping;
                     if inner.tail != 0 {
                         let tail_idx =
                             table.slot_of(inner.tail).expect("qlock: tail waiter has no slot");
@@ -395,5 +402,24 @@ mod tests {
         released();
         assert_eq!(lock.with(|n| *n), 1);
         assert_eq!(lock.try_with(|n| *n), Some(1));
+    }
+
+    /// A waiter that is killed keeps its place and takes its turn.
+    #[test]
+    fn a_kill_does_not_end_the_wait_for_the_lock() {
+        let _guard = setup();
+        let waiter = running_process();
+        let lock = std::rc::Rc::new(QLock::new(0usize));
+        lock.inner.with(|inner| inner.held = true);
+        let shared = std::rc::Rc::clone(&lock);
+        crate::arch::at_next_switch(move || {
+            crate::proc::kill_for_test(waiter);
+            assert!(crate::proc::is_asleep(waiter));
+            shared.release();
+            assert!(!crate::proc::is_asleep(waiter));
+            mach().current.store(waiter, Ordering::Relaxed);
+        });
+        assert_eq!(lock.with(|n| *n), 0);
+        assert!(!lock.is_held());
     }
 }

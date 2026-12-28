@@ -38,7 +38,7 @@
 
 use alloc::{boxed::Box, sync::Arc};
 
-use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_NOMEM};
+use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM};
 use crate::devenv::EnvGroup;
 use crate::devmnt::Mounted;
 use crate::mcslock::IrqLock;
@@ -174,8 +174,8 @@ impl Reading {
     /// where the read after this one starts.  A read gives records of one
     /// member, the first from `from` on that has any left.  A member that
     /// did not open or does not read is passed over, as in Plan 9, but a
-    /// buffer too short for the next record, and running out of memory, fail the
-    /// read, so that no record is lost.
+    /// buffer too short for the next record, running out of memory, and an
+    /// interruption fail the read, so that no record is lost.
     fn read(&self, from: Cursor, buf: &mut [u8]) -> crate::Result<(usize, Cursor)> {
         let mut at = from;
         while let Some(member) = self.opened.get(at.member) {
@@ -183,7 +183,9 @@ impl Reading {
                 Some(Ok(n)) if n > 0 => {
                     return Ok((n, Cursor { offset: at.offset + n as u64, ..at }));
                 }
-                Some(Err(err @ (ninep::ERR_SHORT | ERR_NOMEM))) => return Err(err),
+                Some(Err(err @ (ninep::ERR_SHORT | ERR_NOMEM | ERR_INTERRUPTED))) => {
+                    return Err(err);
+                }
                 _ => at = Cursor { member: at.member + 1, offset: 0 },
             }
         }
@@ -527,8 +529,8 @@ impl Chan {
     /// Open the members of the union directory the Chan was looked up as, each
     /// through a Chan of its own, for the reads that follow.  A member that
     /// has no second Chan or does not open is passed over, but running out of
-    /// memory for either fails.  This does nothing for a Chan that is not a
-    /// union's.
+    /// memory for either fails, and so does an interruption.  This does nothing for
+    /// a Chan that is not a union's.
     pub(crate) fn open_members(&self) -> crate::Result<()> {
         let Some(union) = &self.union else {
             return Ok(());
@@ -537,7 +539,7 @@ impl Chan {
         for (slot, member) in opened.iter_mut().zip(union.members.iter().flatten()) {
             let again = member.again(member.name());
             *slot = match again.and_then(|chan| crate::dev::open(chan, OREAD)) {
-                Err(ERR_NOMEM) => return Err(ERR_NOMEM),
+                Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
                 opened => opened.ok(),
             };
         }

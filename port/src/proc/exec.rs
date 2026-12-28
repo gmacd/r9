@@ -4,6 +4,7 @@ use crate::arch::{
     aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, aspace_switch, splhi,
     splx,
 };
+use crate::dev::ERR_INTERRUPTED;
 use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE, PF_X};
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{Kind, MAX_SEGMENTS, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
@@ -15,9 +16,6 @@ pub const MAX_ARGS: usize = 64;
 
 /// The error string for a file that ends before what its headers name.
 pub const ERR_CUT_SHORT: &str = "load: the file ends early";
-
-/// The error string for a load that a process marked to die gives up.
-pub const ERR_KILLED: &str = "load: killed";
 
 /// The most bytes a load maps in one call, which zeroes them with interrupts
 /// masked: 64 pages.
@@ -63,11 +61,12 @@ impl Image for &[u8] {
 /// Read some of `image` at `offset` into `buf`, which is not empty, and return
 /// how much.  The end of the file is an error, since only bytes the headers name
 /// are asked for, and so is a count that is more than `buf` holds.  The read may
-/// have slept, so a process marked to die meanwhile stops here.
+/// have slept, so a process marked to die meanwhile stops here, as one whose sleep
+/// was interrupted does.
 fn read_some(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     let n = image.read_at(offset, buf)?;
     if is_dying() {
-        return Err(ERR_KILLED);
+        return Err(ERR_INTERRUPTED);
     }
     match n {
         0 => Err(ERR_CUT_SHORT),

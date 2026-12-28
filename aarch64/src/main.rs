@@ -364,20 +364,19 @@ static SLEEP_RENDEZ: port::sleep::Rendez = port::sleep::Rendez::new();
 static SLEEP_WAKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The sleep self-test: the caller sleeps on a [`port::sleep::Rendez`]
-/// until the waker process wakes it, then checks that [`port::sleep::sleep_ms`]
-/// waits at least the time it was asked for, and prints `sleep:
-/// self-test ok`.
+/// until the waker process wakes it, then checks that a timed sleep waits at least
+/// the time it was asked for, and prints `sleep: self-test ok`.
 fn sleep_selftest() {
     let waker = port::proc::kproc("waker", selftest_waker, 0);
 
-    SLEEP_RENDEZ.sleep(|| SLEEP_WAKED.load(core::sync::atomic::Ordering::Relaxed));
+    SLEEP_RENDEZ.sleep_uninterrupted(|| SLEEP_WAKED.load(core::sync::atomic::Ordering::Relaxed));
 
     while !port::proc::is_dead(waker) {
         port::proc::yield_now();
     }
 
     let start = timer::monotonic_ns();
-    port::sleep::sleep_ms(50);
+    port::sleep::sleep_ms_uninterrupted(50);
     let slept = timer::monotonic_ns().wrapping_sub(start);
     assert!(
         slept + timer::tick_period_ns() >= 50_000_000,
@@ -405,7 +404,7 @@ static QLOCK_TEST: port::qlock::QLock<usize> = port::qlock::QLock::new(0);
 const QLOCK_INCREMENTS: usize = 3;
 
 /// The qlock self-test: two processes each increment the counter a qlock
-/// guards, one of them holding the lock across a [`port::sleep::sleep_ms`],
+/// guards, one of them holding the lock across a timed sleep,
 /// and the caller checks the counter reached twice the number of increments,
 /// then prints `qlock: self-test ok`.
 fn qlock_selftest() {
@@ -429,7 +428,7 @@ fn qlock_selftest() {
 /// holding it, and increment the counter under it.
 fn selftest_qlock_holder(_arg: usize) {
     QLOCK_TEST.with(|count| {
-        port::sleep::sleep_ms(20);
+        port::sleep::sleep_ms_uninterrupted(20);
         *count += QLOCK_INCREMENTS;
     });
 }
@@ -794,7 +793,7 @@ fn kill_in_call_selftest() {
     kill_and_collect(user_selftest_proc("unrun", USER_CODE_SPIN, None, None));
 
     let sleeper = user_selftest_proc("usleeper", USER_CODE_SLEEP, None, None);
-    port::sleep::sleep_ms(10);
+    port::sleep::sleep_ms_uninterrupted(10);
     kill_and_collect(sleeper);
 
     let ns = port::namespace::boot().expect("there is memory");
@@ -805,25 +804,25 @@ fn kill_in_call_selftest() {
     let fdg = alloc::sync::Arc::new(port::fd::FdGroup::with_std(zero(), zero(), zero()));
     for _ in 0..KILL_ROUNDS {
         let reader = user_selftest_proc("ureader", USER_CODE_READ, None, Some(fdg.clone()));
-        port::sleep::sleep_ms(10);
+        port::sleep::sleep_ms_uninterrupted(10);
         kill_and_collect(reader);
     }
     for _ in 0..KILL_ROUNDS {
         let execer = user_selftest_proc("uexecer", USER_CODE_EXEC, Some(EXEC_PATH), None);
-        port::sleep::sleep_ms(10);
+        port::sleep::sleep_ms_uninterrupted(10);
         kill_and_collect(execer);
     }
     kill_in_pipe_selftest();
 }
 
 /// Kill two processes blocked in `pread`s at an explicit offset, which take
-/// no turns on the Chan, of one empty pipe: one sleeps for data and the other
-/// for its turn.  The kills wake neither; the close of the other end does,
-/// and both end with `killed`.
+/// no turns on the Chan, of one empty pipe that stays open: one sleeps for data and
+/// the other for its turn.  A kill does not wake the second, which goes on once the
+/// first, killed after it, has given up its turn.  Both end with `killed`.
 fn kill_in_pipe_selftest() {
     let (read_end, write_end) =
         port::devpipe::make().expect("user: self-test failed: the kill pipe was not made");
-    let readers = [(); 2].map(|_| {
+    let [first, second] = [(); 2].map(|_| {
         let end = || read_end.clone();
         let fdg = alloc::sync::Arc::new(port::fd::FdGroup::with_std(end(), end(), end()));
         let reader = user_selftest_proc("upipereader", USER_CODE_READ_AT, None, Some(fdg));
@@ -832,17 +831,14 @@ fn kill_in_pipe_selftest() {
         }
         reader
     });
-    for reader in readers {
-        port::proc::kill(reader).expect("the reader lives");
-        assert!(
-            port::proc::is_asleep(reader),
-            "user: self-test failed: a kill woke a reader of a pipe"
-        );
-    }
+    port::proc::kill(second).expect("the reader lives");
+    assert!(
+        port::proc::is_asleep(second),
+        "user: self-test failed: a kill woke a reader that waits for its turn"
+    );
+    kill_and_collect(first);
+    collect_killed(second);
     drop(write_end);
-    for reader in readers {
-        collect_killed(reader);
-    }
 }
 
 /// Kill the user process `pid`, a child of the caller, wait for it, and

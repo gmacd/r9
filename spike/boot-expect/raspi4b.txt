@@ -49,6 +49,10 @@ ramfs: full ok
 ramfs: private mount ok
 ramfs: unmount ok
 ramfs: posted ok
+interrupt: pipe ok
+interrupt: sleep ok
+interrupt: held read ok
+interrupt: held exec ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

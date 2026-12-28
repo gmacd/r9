@@ -9,7 +9,7 @@ use crate::dev::ERR_NOMEM;
 use crate::devmnt::tests::{encoded, server};
 use crate::elf::{PF_R, PF_W, PF_X};
 use crate::proc::tests::load::{Part, part_bytes, program};
-use crate::proc::{ERR_CUT_SHORT, ERR_KILLED, up};
+use crate::proc::{ERR_CUT_SHORT, up};
 use crate::segment::UZERO;
 use crate::testalloc::{in_use, without_allocation};
 use crate::testspace::{self, with_free_pages};
@@ -27,7 +27,7 @@ const MESSAGE: usize = 8168;
 const DATA: usize = UZERO + 0x10000;
 
 /// The text and the data of that program.
-const PARTS: [Part; 2] =
+pub(super) const PARTS: [Part; 2] =
     [(PF_R | PF_X, UZERO, 3 * MESSAGE, 3 * MESSAGE), (PF_R | PF_W, DATA, 9000, 0x4000)];
 
 /// Where in the page the argument pairs and the arguments are.
@@ -36,7 +36,11 @@ const ARGS: usize = 512;
 
 /// Exec `path` with the arguments `args`, and give what the program is entered
 /// with, or the value of a call that returned.
-fn exec_call(page: &mut UserPage, path: &[u8], args: &[&[u8]]) -> Result<TestEntered, u64> {
+pub(super) fn exec_call(
+    page: &mut UserPage,
+    path: &[u8],
+    args: &[&[u8]],
+) -> Result<TestEntered, u64> {
     let at = page.as_ptr() as u64;
     let mut end = ARGS;
     for (i, arg) in args.iter().enumerate() {
@@ -58,7 +62,7 @@ fn exec_call(page: &mut UserPage, path: &[u8], args: &[&[u8]]) -> Result<TestEnt
 
 /// Make the server give `file` for every file, and an error for a read at
 /// `fails_at` or after it.
-fn serve(conn: &Chan, file: Vec<u8>, fails_at: usize) {
+pub(super) fn serve(conn: &Chan, file: Vec<u8>, fails_at: usize) {
     let script = move |tag, request: &T| {
         let T::Read { offset, count, .. } = *request else { return None };
         if offset >= fails_at as u64 {
@@ -181,7 +185,7 @@ fn a_killed_exec_stops_loading() {
             server(conn, |server| server.script = Some(Box::new(script)));
             let usage = testspace::usage();
             let called = exec_call(page, b"/bin/f1", &[]).expect_err("it is killed");
-            failed_with(called, ERR_KILLED);
+            failed_with(called, crate::dev::ERR_INTERRUPTED);
             assert_eq!((testspace::usage(), live(conn)), (usage, 1));
             assert_eq!(test_loaded_aspace(), Some(own));
         });
