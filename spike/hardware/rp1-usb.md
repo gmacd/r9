@@ -71,12 +71,15 @@ ERSTSZ is set before.
 ## 3. Clocks, pins and power
 
 - Linux sets no clock for the controllers: `clk-rp1` knows registers for a
-  microframe and a suspend clock for each and leaves them alone [linux]. Linux
-  runs after RP1 has been reset by the firmware, as r9 does (M11-T6), so the
-  reset values should do. *To be confirmed by T1.*
+  microframe and a suspend clock for each and leaves them alone [linux]. They run
+  when r9 starts, as the firmware has used the controllers (section 6).
 - The sockets' 5 V: GPIO 42 is VBUS_EN and GPIO 43 the overcurrent input, both at
   function `vbus1`, which is number 2 [tree] [linux]. Then the port power bit of
-  xHCI's PORTSC drives the pin. r9 resets RP1, so r9 must set the pins.
+  xHCI's PORTSC drives the pin. The firmware leaves GPIO 42 at another function, so r9
+  must set the pins.
+- **r9's reset of the PCIe link doesn't reset what is in RP1**: after it the controllers
+  still ran and the pins had their functions (section 6). So bus mastering must stay off until
+  every controller has been stopped, or it can write to the firmware's old buffers.
 - GPIO 34 to 53 are bank 2, whose registers are not where M11's sheet has bank
   0's. From BAR1 [linux]:
 
@@ -129,4 +132,15 @@ ERSTSZ is set before.
 
 ## 6. What the board reports
 
-To be filled in by T1.
+A Pi 500+ (board revision 0xe04190, RP1 chip 0x20001927), netbooted, with nothing in its USB sockets.
+
+First boot, which stopped before the ports were read:
+- Both cores answer with 0x5533_330b, with the clocks as they are when r9 starts.
+- **The firmware uses USB before it starts us, and leaves both controllers running.** They
+  have to be stopped before their reset.
+- Pads before r9 touches them: GPIO 42 0x56 (pull down), GPIO 43 0x5a (pull up). Function: GPIO 43
+  is at 2 already, GPIO 42 at 5, which r9 changes to 2.
+- The PHYs, the same for both controllers: USB 2 0x4010_2540 twice, SuperSpeed 0x110e_0002.
+- No bus error is pending after the accesses.
+- That boot let RP1 at memory later on, for the UART's messages, with both controllers still
+  running. Its self-test passed; whether they wrote anywhere isn't known.
