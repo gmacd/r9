@@ -143,6 +143,7 @@ fn check_tee() {
     remove_all(&["/env/tee"]);
 
     for (args, text, status) in [(&["-i", "a"][..], &b"on"[..], ""), (&["a"], b"", "interrupt")] {
+        make_file("a", b"", 0o640);
         let (reader, writer) = pipe();
         let null = File::open("/dev/null", libr9::OWRITE);
         let null = null.unwrap_or_else(|err| libr9::fail("/dev/null", err));
