@@ -105,6 +105,31 @@ and this file is updated.
 - R9O-49 is established and left open (decision 16).
 - No change to the order of M7 to M12.
 
+### After M5 (2026-12-28)
+
+- M5 closed with twenty subtasks where eight were planned. The kernel
+  has Chans and devices, pipes, per-process name spaces with bind, mount
+  and unions, a 9P2000 client, and `exec` from any file. `ramfs`, a file
+  server in user space, serves `/tmp`; `init` runs commands from it. Its
+  first real 9P peer found no bug in the mount device, the codec or
+  `exec`.
+- What the reviews taught, now in `PROCESS.md` or the gate: a published
+  format is checked against its document, not memory; a suite with new
+  tests is run a hundred times before it merges; the dist step refuses
+  a kernel stack frame over 2 KiB; user space starts at 64 KiB
+  (decision 21).
+- M6 planned in `milestones/M6.md` with eleven subtasks: interruptible
+  sleeps and notes first, then the console as a terminal, then `rc` and
+  the commands, ending with a boot to the shell.
+- M7 (storage) gains nothing new; its file server can start from
+  `memfs`'s shape. S-7, S-20 and S-21 (copying at fork, large address
+  spaces, shared text) want one piece of work, copy on write and text
+  segments: placed before M8, where the locking is audited anyway.
+- M9's screen and M11 (PCIe and RP1) ran beside M5 in other sessions and
+  are merged. M12 needs the instruction-cache work of M5-T7d checked on
+  the board.
+- No change to the order.
+
 ### M9's screen (2026-12-27)
 
 - Started early, beside M5, on `spike/m9-screen`: `milestones/M9.md`. Drawing
