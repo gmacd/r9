@@ -66,7 +66,8 @@
 //! The reader is interrupted only between two messages.  Once the first byte of one
 //! has come it reads the rest, which the server is sending, or the next reader
 //! would start in the middle.  The exchange of versions has no tag to flush, so an
-//! interruption there ends the session, as its failure does.
+//! interruption there ends the session, as its failure does.  Other mounts may wait
+//! for it, so only a kill interrupts it, and not a note.
 //!
 //! The server is not trusted.  A reply that does not fit its request fails the
 //! request, and one that cannot be framed ends the session.  What does not
@@ -404,9 +405,9 @@ impl Session {
     /// to requests of an earlier session, no more than it had tags, are dropped.
     fn exchange_versions(&self, buf: &mut [u8]) -> crate::Result<u32> {
         let n = T::Version { msize: MSIZE, version: VERSION }.encode(NOTAG, buf)?;
-        self.write(&buf[..n])?;
+        self.write(&buf[..n], Wait::Killable)?;
         for _ in 0..=NTAG {
-            let (tag, len) = self.read_header(buf, MSIZE, Wait::Interruptible)?;
+            let (tag, len) = self.read_header(buf, MSIZE, Wait::Killable)?;
             if tag != NOTAG {
                 self.discard(len - HEADER)?;
                 continue;
@@ -513,7 +514,7 @@ impl Session {
         let sent = self.writing.with_interruptible(|_| {
             let tag = self.take_tag(reply)?;
             message[HEADER - 2..HEADER].copy_from_slice(&(tag as u16).to_le_bytes());
-            match self.write(&message) {
+            match self.write(&message, Wait::Interruptible) {
                 Err(ERR_INTERRUPTED) => {
                     let unused = self.put_slot(tag, Slot::Free);
                     drop(unused);
@@ -772,9 +773,10 @@ impl Session {
         Ok(())
     }
 
-    /// Write the whole of `message` to the connection, or nothing when it fails.
-    fn write(&self, message: &[u8]) -> crate::Result<()> {
-        let sent = self.wire.send(&self.conn, message);
+    /// Write the whole of `message` to the connection, or nothing when it fails,
+    /// waiting for room as `how` says.
+    fn write(&self, message: &[u8], how: Wait) -> crate::Result<()> {
+        let sent = self.wire.send(&self.conn, message, how);
         sent.map_err(|err| if err == ERR_INTERRUPTED { err } else { ERR_HUNGUP })
     }
 

@@ -12,8 +12,9 @@ const ERR_GONE: &str = "process does not exist";
 /// The most bytes a status line takes, with room to spare.
 const STATUS_LEN: usize = 256;
 
-/// The most bytes a wait message takes: a pid, a space and a status.
-const WAIT_LEN: usize = 20 + 1 + 64;
+/// The most bytes a wait message takes: a pid, a space, and a status, which is
+/// longest when it is a note.
+const WAIT_LEN: usize = 20 + 1 + 96;
 
 /// Make a child process, with [`RFPROC`](crate::RFPROC) in `flags`, or change what
 /// this one shares.  A child has no error reported and no output buffered.

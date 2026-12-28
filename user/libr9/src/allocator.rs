@@ -7,6 +7,11 @@ use core::ptr;
 
 use heap::Heap;
 
+use crate::note::refuse_in_handler;
+
+/// What a note handler that comes here is told.
+const CANNOT: &str = "cannot allocate or free";
+
 /// The type of [`grow`].
 type Grow = fn(usize) -> Option<usize>;
 
@@ -17,23 +22,27 @@ struct Allocator(UnsafeCell<Heap<Grow>>);
 unsafe impl Sync for Allocator {}
 
 // SAFETY: a process has one thread, and neither the heap nor `grow` allocates,
-// so each call has the heap to itself: a fork gives the child a copy, and there
-// are no signals.  The heap gives memory that fits the layout and is in no other
+// so each call has the heap to itself: a fork gives the child a copy, and a note
+// handler, which may come in the middle of a call, ends the program here before it
+// touches the heap.  The heap gives memory that fits the layout and is in no other
 // live allocation, or null, and never panics on a request.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        refuse_in_handler(CANNOT);
         // SAFETY: the call has the heap to itself.
         let heap = unsafe { &mut *self.0.get() };
         heap.alloc(layout).unwrap_or(ptr::null_mut())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        refuse_in_handler(CANNOT);
         // SAFETY: the call has the heap to itself, and the caller's contract is
         // the heap's.
         unsafe { (*self.0.get()).dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        refuse_in_handler(CANNOT);
         // SAFETY: the call has the heap to itself, and the caller's contract is
         // the heap's.
         unsafe { (*self.0.get()).realloc(ptr, layout, new_size) }.unwrap_or(ptr::null_mut())

@@ -54,6 +54,19 @@ interrupt: queued reader ok
 interrupt: sleep ok
 interrupt: held read ok
 interrupt: held exec ok
+notes: running ok
+notes: read ok
+notes: uncaught ok
+notes: alarm ok
+notes: group ok
+notes: default ok
+notes: held ok
+notes: written by the exit of a handler
+notes: exits ok
+init: note handler: cannot allocate or free
+notes: wrong handlers ok
+notes: closed pipe ok
+notes: kill ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

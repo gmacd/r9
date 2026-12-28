@@ -803,6 +803,60 @@ pub fn unmount(new: Option<&str>, old: &str) -> bool {
     result != u64::MAX
 }
 
+/// Have the kernel enter `handler` for each note, with the address and length of the
+/// text, or end the program when it is `None`, as at the start.  The handler runs as
+/// [`note`](crate::note) says, and ends with [`noted`].  Programs use
+/// [`on_note`](crate::on_note), whose handlers this takes the place of.
+pub fn notify(handler: Option<extern "C" fn(*const u8, usize) -> !>) {
+    let handler = handler.map_or(0, |handler| handler as usize);
+    // SAFETY: the call is the kernel's convention: the `notify` number in x8, the
+    // handler's address or 0 in x0, and an `svc #0`; the result comes back in x0, and
+    // the call does not fail.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") NOTIFY => _,
+            inlateout("x0") handler => _,
+            options(nostack)
+        );
+    }
+}
+
+/// End the handler that the kernel entered: with [`NCONT`] the program goes on where
+/// the note found it, and with [`NDFLT`] it ends with the note.  This returns only
+/// when no handler runs, or `how` is neither.
+pub fn noted(how: u64) {
+    // SAFETY: the call is the kernel's convention: the `noted` number in x8, what to do
+    // in x0, and an `svc #0`.  When it does not return, the kernel puts back every
+    // register of what the note interrupted.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") NOTED => _,
+            inlateout("x0") how => _,
+            options(nostack)
+        );
+    }
+}
+
+/// Have the note `alarm` sent to this process in `ms` milliseconds, or never when that
+/// is 0, and return the milliseconds that the alarm set before had to go, or 0.  There
+/// is one alarm, which an exec keeps and a child does not have.
+pub fn alarm(ms: u64) -> u64 {
+    let left;
+    // SAFETY: the call is the kernel's convention: the `alarm` number in x8, the
+    // milliseconds in x0, and an `svc #0`; the result comes back in x0.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") ALARM => _,
+            inlateout("x0") ms => left,
+            options(nostack)
+        );
+    }
+    left
+}
+
 /// Visit the stat records of the directory the descriptor `fd` names,
 /// one [`ninep::Stat`] at a time, decoded from the records the kernel
 /// reads through `buf`, and return the number visited, or `None` when

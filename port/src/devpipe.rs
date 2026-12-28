@@ -32,6 +32,7 @@ use alloc::sync::Arc;
 use crate::chan::{Chan, Qid};
 use crate::dev::{self, Connection, Dev};
 use crate::mcslock::IrqLock;
+use crate::proc::note;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
 use crate::syscall::IOUNIT;
@@ -255,9 +256,9 @@ impl End {
     }
 
     /// Write as much of `buf` as [`put`](End::put) does, and at least `least` bytes,
-    /// sleeping while there is no room and the other end is open.  The caller has
-    /// its turn on `writers`.
-    fn put_when_room(self, buf: &[u8], least: usize) -> crate::Result<usize> {
+    /// sleeping as `wait` says while there is no room and the other end is open.  The
+    /// caller has its turn on `writers`.
+    fn put_when_room(self, buf: &[u8], least: usize, wait: Wait) -> crate::Result<usize> {
         let queue = &self.pipe().queues[self.end];
         loop {
             let n = self.put(buf, least, IOUNIT)?;
@@ -265,7 +266,7 @@ impl End {
                 queue.data.wakeup();
                 return Ok(n);
             }
-            queue.space.sleep(|| {
+            queue.space.sleep_as(wait, || {
                 self.with(|state| {
                     state.fills[self.end].len + least <= IOUNIT || state.open != [true; 2]
                 })
@@ -298,10 +299,10 @@ impl Connection for Pipes {
         End::of(chan).receive(buf, wait, || Ok(()))
     }
 
-    fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()> {
+    fn send(&self, chan: &Chan, message: &[u8], wait: Wait) -> crate::Result<()> {
         let end = End::of(chan);
         let writers = &end.pipe().queues[end.end].writers;
-        writers.with_interruptible(|_| end.put_when_room(message, message.len())).map(|_| ())
+        writers.with_as(wait, |_| end.put_when_room(message, message.len(), wait)).map(|_| ())
     }
 
     fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
@@ -332,20 +333,25 @@ impl Dev for Pipes {
     /// Write all of `buf`, sleeping while the ring is full and the other
     /// end is open.  When the other end is closed the write fails with
     /// [`ERR_CLOSED`], or returns the count that went in before the close, and
-    /// likewise when the sleep is interrupted.
+    /// likewise when the sleep is interrupted.  A process whose write fails for the
+    /// other end's close is also sent a note.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let end = End::of(chan);
-        end.pipe().queues[end.end].writers.with_interruptible(|_| {
+        let written = end.pipe().queues[end.end].writers.with_interruptible(|_| {
             let mut written = 0;
             while written < buf.len() {
-                match end.put_when_room(&buf[written..], 1) {
+                match end.put_when_room(&buf[written..], 1, Wait::Interruptible) {
                     Ok(n) => written += n,
                     Err(_) if written > 0 => break,
                     Err(err) => return Err(err),
                 }
             }
             Ok(written)
-        })
+        });
+        if let (Err(ERR_CLOSED), Some(me)) = (written, crate::proc::up()) {
+            let _ = note::post(me, &note::CLOSED_PIPE);
+        }
+        written
     }
 
     fn connection(&self) -> Option<&dyn Connection> {
@@ -902,7 +908,9 @@ mod tests {
     #[test]
     fn an_interrupted_message_is_not_sent() {
         let _guard = setup();
-        let send = |chan: &Chan| dev::connection(chan).expect("a pipe").send(chan, b"message");
+        let send = |chan: &Chan| {
+            dev::connection(chan).expect("a pipe").send(chan, b"message", Wait::Interruptible)
+        };
         at_every_cut(|after| {
             let (a, b) = super::make().expect("a free slot");
             write(&a, &[b'f'; IOUNIT - 6]).expect("the fill");

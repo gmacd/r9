@@ -189,13 +189,13 @@ fn place_args(
     Ok((arr, args.len(), arr))
 }
 
-/// Give the running process a new image, as an exec does: the process keeps
-/// its identity, its descriptors and its parent, but takes `loaded`'s
-/// address space, segments and arguments and the name `name`.  The address space the
-/// process ran before comes back for the caller to free, and the caller must
-/// switch the machine to `loaded.aspace` before it enters the new image,
-/// since until then the machine still translates user addresses through the
-/// space the process ran before.  Panics when no process runs.
+/// Give the running process a new image, as an exec does: the process keeps its
+/// identity, its descriptors and its parent, but takes `loaded`'s address space,
+/// segments and arguments and the name `name`, and has no note handler.  The address
+/// space the process ran before comes back for the caller to free, and the caller must
+/// switch the machine to `loaded.aspace` before it enters the new image, since until
+/// then the machine still translates user addresses through the space the process ran
+/// before.  Panics when no process runs.
 pub fn replace_image(loaded: Loaded, name: &[u8]) -> AddrSpace {
     let me = up().expect("replace_image: no process to replace");
     with_table(|table| {
@@ -210,6 +210,9 @@ pub fn replace_image(loaded: Loaded, name: &[u8]) -> AddrSpace {
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&name[..len]);
         proc.args = loaded.args;
+        if let Some(notes) = &mut proc.notes {
+            notes.forget_handler();
+        }
         old
     })
 }

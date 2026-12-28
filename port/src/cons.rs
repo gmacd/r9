@@ -279,12 +279,12 @@ static READERS: QLock<()> = QLock::new(());
 static WRITERS: QLock<()> = QLock::new(());
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::chan::QTDIR;
 
     /// A reset of the held line, for the tests that cook into it.
-    fn reset() {
+    pub(crate) fn reset() {
         LINE.with(|line| {
             line.buf = [0; LINE_LEN];
             line.len = 0;

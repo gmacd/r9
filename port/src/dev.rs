@@ -331,9 +331,10 @@ pub trait Connection: Sync {
     fn receive(&self, chan: &Chan, buf: &mut [u8], wait: Wait) -> crate::Result<usize>;
 
     /// Write the whole of `message`, of [`IOUNIT`](crate::syscall::IOUNIT) bytes at
-    /// most, to `chan`, sleeping while there is no room for all of it.  Fails with
-    /// nothing written, with [`ERR_INTERRUPTED`] when the sleep is interrupted.
-    fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()>;
+    /// most, to `chan`, sleeping as `wait` says while there is no room for all of it.
+    /// Fails with nothing written, with [`ERR_INTERRUPTED`] when the sleep is
+    /// interrupted.
+    fn send(&self, chan: &Chan, message: &[u8], wait: Wait) -> crate::Result<()>;
 
     /// Write the whole of `message` to `chan` and return true, or write nothing
     /// and return false when there is no room for all of it now or somebody waits

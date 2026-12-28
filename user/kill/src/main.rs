@@ -2,7 +2,8 @@
 //! is one of the names, the line `echo kill >/proc/<pid>/ctl`, in ascending
 //! pid order, as Plan 9's does, and never its own process.  `kill -x pid ...`,
 //! r9's own flag until there is a shell to run the printed lines, writes
-//! `kill` to each `/proc/<pid>/ctl` itself.
+//! `kill` to each `/proc/<pid>/ctl` itself, and `kill -n note pid ...`, r9's own too,
+//! writes `note` to each `/proc/<pid>/note`.
 
 #![no_std]
 #![no_main]
@@ -15,16 +16,17 @@ use alloc::vec::Vec;
 
 use libr9::{Error, File, Forked, Output};
 
-/// The program's main: the runtime's `_start` calls it.  An operand of `-x` that
-/// is no pid is a usage error, found before any process is killed.  The exit
+/// The program's main: the runtime's `_start` calls it.  An operand of `-x` or `-n`
+/// that is no pid is a usage error, found before any process is killed.  The exit
 /// status is the last error reported, such as of a pid that is not there.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
-    let mut by_pid = false;
+    let mut message = None;
     while let Some(flag) = flags.next_flag() {
         match flag {
-            'x' => by_pid = true,
+            'x' => message = Some(("ctl", "kill")),
+            'n' => message = Some(("note", flags.value().unwrap_or_else(|| usage()))),
             _ => usage(),
         }
     }
@@ -32,22 +34,22 @@ extern "C" fn main() {
     if names.is_empty() {
         usage()
     }
-    if !by_pid {
+    let Some((file, text)) = message else {
         return print_lines(&names).unwrap_or_else(|err| libr9::fail("/proc", err));
-    }
+    };
     let Ok(pids) = names.iter().map(|name| name.parse()).collect::<Result<Vec<u64>, _>>() else {
         usage()
     };
     for pid in pids {
-        if let Err(err) = kill(pid) {
+        if let Err(err) = send(pid, file, text) {
             libr9::report(&format!("{pid}"), err);
         }
     }
 }
 
-/// Kill the process `pid`.
-fn kill(pid: u64) -> Result<(), Error> {
-    File::open(&format!("/proc/{pid}/ctl"), libr9::OWRITE)?.write(b"kill")
+/// Write `text` to the `file` of the process `pid`.
+fn send(pid: u64, file: &str, text: &str) -> Result<(), Error> {
+    File::open(&format!("/proc/{pid}/{file}"), libr9::OWRITE)?.write(text.as_bytes())
 }
 
 /// Print the `echo` line of every live process whose name is one of `names`,
@@ -86,5 +88,5 @@ fn own_pid() -> Result<u64, Error> {
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::usage("kill name ... | kill -x pid ...")
+    libr9::usage("kill name ... | kill -x pid ... | kill -n note pid ...")
 }

@@ -1,4 +1,4 @@
-use super::exit::{close_files, die, end_if_killed};
+use super::exit::{close_files, die};
 use super::*;
 use crate::arch::{
     AddrSpace, IntrStatus, KStackHandle, aspace_free, aspace_kernel, aspace_switch,
@@ -118,23 +118,21 @@ pub fn sched() {
     crate::arch::splx(status);
 }
 
-/// The entry every process starts on: a kernel process runs its function
-/// and then exits, and a user process enters the machine's user mode at
-/// its entry address, or from the saved user state a child of [`rfork`]
-/// holds.  The scheduler has set this CPU's current process before
-/// switching here, so the process's entry is found through [`up`].  The
-/// scheduler loads the process's address space before the switch, so the
-/// user entry and stack pointer — and the saved state, the parent's, from
-/// the same address space this process's copy was made from — name
-/// addresses mapped in it.  The run that enters a saved user state frees
-/// it, so the slot holds none from here on: a later reap of this process
-/// finds no state to free a second time.  A user process [`kill`] marked
-/// before it first ran ends here instead, before its saved state is taken
-/// out of the slot, so the reap frees the state.  The scheduler switches
-/// here with interrupts masked: a kernel process runs with them enabled, a
-/// user process keeps them masked until it enters user mode, which enables
-/// them, and [`sched`] restores the enabled state on each switch back to
-/// the scheduler.
+/// The entry every process starts on: a kernel process runs its function and then
+/// exits, and a user process enters the machine's user mode at its entry address, or
+/// from the saved user state a child of [`rfork`] holds.  The scheduler has set this
+/// CPU's current process before switching here, so the process's entry is found through
+/// [`up`].  The scheduler loads the process's address space before the switch, so the
+/// user entry and stack pointer — and the saved state, the parent's, from the same
+/// address space this process's copy was made from — name addresses mapped in it.  The
+/// run that enters a saved user state frees it, so the slot holds none from here on: a
+/// later reap of this process finds no state to free a second time.  A user process
+/// [`kill`] marked before it first ran, or a note it has no handler for, ends here
+/// instead, before its saved state is taken out of the slot, so the reap frees the
+/// state.  The scheduler switches here with interrupts masked: a kernel process runs
+/// with them enabled, a user process keeps them masked until it enters user mode, which
+/// enables them, and [`sched`] restores the enabled state on each switch back to the
+/// scheduler.
 pub(super) extern "C" fn proc_start() -> ! {
     let pid = up().expect("proc_start: no current process");
     let is_user = TABLE.with(|table| {
@@ -142,7 +140,7 @@ pub(super) extern "C" fn proc_start() -> ! {
         table.procs[idx].entry.is_none()
     });
     if is_user {
-        end_if_killed();
+        note::before_user(None);
     }
     let start = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("proc_start: unknown process");

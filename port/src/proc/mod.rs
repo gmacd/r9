@@ -57,7 +57,7 @@
 //! die, and the parent sleeps on a rendez in its own slot until a child
 //! dies.  [`kill`] marks a process to die at its next return to user mode, and
 //! ends the sleep it is in, when that can be interrupted.
-//! Every path to user mode calls [`end_if_killed`] with interrupts masked:
+//! Every path to user mode calls [`note::before_user`] with interrupts masked:
 //! the return from an interrupt taken from user mode, once the preemption
 //! check is done, the return from a system call, the entry to a new program
 //! in `exec`, and a process's first run.  A marked process therefore
@@ -65,12 +65,14 @@
 //! call holds, and never runs user code again.  From the mark on, each sleep of
 //! the call that can be interrupted fails, as [`crate::sleep`] says, so the call
 //! unwinds.  A kernel process never returns to
-//! user mode, so [`kill`] refuses to mark one.
+//! user mode, so [`kill`] refuses to mark one.  Notes, which a process can handle, are
+//! delivered at the same places, as [`note`] says.
 //!
 //! The saved-context type, context creation and switching, kernel stacks
 //! and idle come from [`crate::arch`]; that module's comment says why the
 //! machine interface is `extern "Rust"` functions rather than a trait.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use core::fmt;
@@ -89,10 +91,11 @@ mod exec;
 mod exit;
 mod fork;
 mod info;
+pub mod note;
 mod sched;
 
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
-pub use exit::{check_interrupted, end_if_killed, kill, user_died, wait};
+pub use exit::{check_interrupted, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
@@ -268,8 +271,13 @@ pub(crate) struct Proc {
     /// A process made otherwise holds none.
     user_state: Option<usize>,
     /// Set by [`kill`] on a process marked to die at its next return to
-    /// user mode, where [`end_if_killed`] checks the mark.
+    /// user mode, where [`note::before_user`] checks the mark.
     dying: bool,
+    /// What a user process has for notes, until it ends.  A kernel process has none.
+    pub(crate) notes: Option<Box<note::Notes>>,
+    /// The number of the group of processes that get a note together, or 0 for a
+    /// kernel process.
+    note_group: usize,
     /// The reason this process died, held in its slot while it is a
     /// [`Zombie`](State::Zombie) until its parent collects it with
     /// [`wait`].
@@ -346,6 +354,8 @@ impl Proc {
             user_args: None,
             user_state: None,
             dying: false,
+            notes: None,
+            note_group: 0,
             reason: DeathReason::new(),
             wait_rendez: crate::sleep::Rendez::new(),
             timeout: None,
@@ -368,6 +378,11 @@ impl Proc {
     /// true calls [`interrupt`](crate::sleep::interrupt) in the same hold of the
     /// table lock.
     pub(crate) fn must_wake(&self) -> bool {
+        self.dying || self.notes.as_ref().is_some_and(|notes| notes.is_due())
+    }
+
+    /// Whether the process is marked to die.
+    pub(crate) fn is_dying(&self) -> bool {
         self.dying
     }
 
@@ -405,13 +420,26 @@ impl SleepPoint {
 /// The process table and run queue, behind one interrupt-masking lock.
 pub(crate) struct Table {
     next_pid: Pid,
+    next_note_group: usize,
     pub(crate) procs: [Proc; NPROC],
     pub(crate) runq: sched::RunQueue,
 }
 
 impl Table {
     const fn new() -> Table {
-        Table { next_pid: 1, procs: [const { Proc::new() }; NPROC], runq: sched::RunQueue::new() }
+        Table {
+            next_pid: 1,
+            next_note_group: 1,
+            procs: [const { Proc::new() }; NPROC],
+            runq: sched::RunQueue::new(),
+        }
+    }
+
+    /// The number of a note group no process has been in.
+    fn new_note_group(&mut self) -> usize {
+        let group = self.next_note_group;
+        self.next_note_group += 1;
+        group
     }
 
     /// The slot of the first free process, or `None` when the table is
@@ -649,10 +677,40 @@ pub(crate) fn kill_for_test(pid: Pid) {
     })
 }
 
-/// Whether the running process has a reason not to stay asleep.
+/// Whether a sleep of the running process that is as `wait` says must end.
 #[cfg(test)]
-pub(crate) fn must_wake_for_test() -> bool {
-    info::with_live(up().expect("a process"), |proc| Ok(proc.must_wake())).expect("it lives")
+pub(crate) fn is_over_for_test(wait: Wait) -> bool {
+    with_table(|table| wait.is_over(table, up().expect("a process")))
+}
+
+/// What the process `pid` ended with, or `None` while it lives.
+#[cfg(test)]
+pub(crate) fn status_for_test(pid: Pid) -> Option<std::string::String> {
+    with_table(|table| {
+        let proc = &table.procs[table.slot_of(pid).expect("it has a slot")];
+        (!proc.is_live()).then(|| proc.reason.as_str().into())
+    })
+}
+
+/// Have the process `pid` give up its files and notes, as one that ends does first.
+#[cfg(test)]
+pub(crate) fn close_files_for_test(pid: Pid) {
+    exit::close_files(pid);
+}
+
+/// Whether a note waits for the live process `pid`.
+#[cfg(test)]
+pub(crate) fn has_note_for_test(pid: Pid) -> bool {
+    let is_due = |proc: &mut Proc| Ok(proc.notes.as_ref().is_some_and(|notes| notes.is_due()));
+    info::with_live(pid, is_due).expect("the process lives")
+}
+
+/// Forget the notes that wait for the live process `pid`.
+#[cfg(test)]
+pub(crate) fn take_notes_for_test(pid: Pid) {
+    let new = note::Notes::new().expect("there is memory");
+    let old = info::with_live(pid, |proc| Ok(proc.notes.replace(new))).expect("it lives");
+    drop(old);
 }
 
 /// Whether the live process `pid` is marked to die.

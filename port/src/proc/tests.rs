@@ -701,14 +701,14 @@ fn an_rfork_without_memory_changes_nothing() {
     };
 
     for (flags, needs) in [
-        (0, 0),
-        (RFFDG, 1),
-        (RFCFDG, 1),
-        (RFNAMEG, 1),
-        (RFCNAMEG, 18),
-        (RFENVG, 3),
-        (RFCENVG, 1),
-        (RFFDG | RFNAMEG | RFENVG, 5),
+        (0, 1),
+        (RFFDG, 2),
+        (RFCFDG, 2),
+        (RFNAMEG, 2),
+        (RFCNAMEG, 19),
+        (RFENVG, 4),
+        (RFCENVG, 2),
+        (RFFDG | RFNAMEG | RFENVG, 6),
     ] {
         let before = held();
         for allocations in 0..needs {

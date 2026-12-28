@@ -24,6 +24,7 @@
 extern crate alloc;
 
 mod interrupt;
+mod notes;
 mod ramfs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -149,6 +150,7 @@ const ECHO_PREFIX: &[u8] = b"echo: ";
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     libr9::println!("init: hello");
+    notes::ignore_closed_pipes();
     check_files();
     check_brk();
     check_heap();
@@ -165,6 +167,7 @@ extern "C" fn main() {
     check_ps_and_kill(own);
     ramfs::check();
     interrupt::check();
+    notes::check();
     check_namespace();
     check_watchdog();
     check_pci();

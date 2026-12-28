@@ -52,10 +52,10 @@ pub fn usage(synopsis: &str) -> ! {
 
 /// End the program with `msg` as its status, once buffered output is written.
 /// When `msg` is empty that is the last error reported, or success when there is
-/// none.  Only the first 64 bytes of `msg` count.
+/// none.  Only the first 64 bytes of `msg` count.  A note handler may call this.
 pub fn exits(msg: &str) -> ! {
     output::flush();
-    match reported() {
+    match REPORTED.try_with(|reported| *reported).flatten() {
         Some(err) if msg.is_empty() => syscall::exits(err.as_str()),
         _ => syscall::exits(msg),
     }

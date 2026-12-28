@@ -429,7 +429,8 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 /// interrupts enabled, masked again before the frame is restored, so a long
 /// call does not block the tick and an interrupt taken in the call nests on
 /// the stack below the frame; a process killed during the call ends at this
-/// return, once the call has released what it holds.  An `svc` whose
+/// return, once the call has released what it holds.  Notes are delivered at both
+/// returns, which may change the frame to enter a handler.  An `svc` whose
 /// dispatch comes back returns through the frame's link, already the
 /// instruction after the `svc`, as the exception saved it when it was taken:
 /// the `exits` call and an unknown number end the process before the
@@ -448,7 +449,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
         gic::irq();
         port::proc::preempt_check();
         if from_el0 {
-            port::proc::end_if_killed();
+            port::proc::note::before_user(Some(&raw mut *frame as usize));
         }
         return;
     }
@@ -457,11 +458,10 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
         if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
             let args = [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5];
             spllo();
-            let result =
-                port::syscall::dispatch(frame.x8, args, core::ptr::addr_of!(*frame) as usize);
+            let result = port::syscall::dispatch(frame.x8, args, &raw mut *frame as usize);
             port::arch::splhi();
             frame.x0 = result;
-            port::proc::end_if_killed();
+            port::proc::note::before_user(Some(&raw mut *frame as usize));
             return;
         }
         port::proc::user_died(user_death_reason(frame));
@@ -862,6 +862,68 @@ unsafe extern "C" fn enter_user_frame(_frame: *const TrapFrame) {
     );
 }
 
+const _: () = assert!(size_of::<TrapFrame>() == size_of::<port::arch::UserContext>());
+const _: () = assert!(align_of::<TrapFrame>() <= align_of::<port::arch::UserContext>());
+
+/// The user stack pointer in `frame`.
+///
+/// # Safety
+/// `frame` must name the trap frame of the running process's entry from user mode, which
+/// nothing else uses during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_sp(frame: usize) -> usize {
+    // SAFETY: as the function's safety comment says.
+    unsafe { (*(frame as *const TrapFrame)).sp_el0 as usize }
+}
+
+/// Copy `frame` whole to `kept`, and change it so that the exception return enters
+/// `handler` with the stack pointer and first argument `sp` and the second `len`.
+/// SPSR_EL1 is that of [`arch_enter_user`]: EL0 with every interrupt unmasked.  The other
+/// general registers are zeroed, and TPIDR_EL0 stays.
+///
+/// # Safety
+/// As for [`arch_user_sp`], and `kept` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_note_enter(
+    frame: usize,
+    kept: *mut port::arch::UserContext,
+    handler: usize,
+    sp: usize,
+    len: usize,
+) {
+    // SAFETY: as the function's safety comment says, and a context has the room and
+    // the alignment of a frame.
+    unsafe {
+        let frame = frame as *mut TrapFrame;
+        kept.cast::<TrapFrame>().write(*frame);
+        let regs = frame.cast::<u64>();
+        regs.write_bytes(0, core::mem::offset_of!(TrapFrame, sp) / size_of::<u64>());
+        (*frame).x0 = sp as u64;
+        (*frame).x1 = len as u64;
+        (*frame).sp_el0 = sp as u64;
+        (*frame).elr_el1 = handler as u64;
+        (*frame).spsr_el1 = 0;
+    }
+}
+
+/// Copy `kept` back to `frame`, and return its x0, which the return of a system call
+/// writes again.
+///
+/// # Safety
+/// As for [`arch_note_enter`], which must have filled `kept`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_note_leave(
+    frame: usize,
+    kept: *const port::arch::UserContext,
+) -> u64 {
+    // SAFETY: as the function's safety comment says.
+    unsafe {
+        let frame = frame as *mut TrapFrame;
+        *frame = kept.cast::<TrapFrame>().read();
+        (*frame).x0
+    }
+}
+
 #[cfg(test)]
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_fork_state(_frame: usize) -> usize {
@@ -917,4 +979,42 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     _argc: usize,
     _argv: usize,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use port::arch::{UserContext, note_enter, note_leave, user_sp};
+
+    /// A frame with a different value in each word.
+    fn numbered() -> [u64; size_of::<TrapFrame>() / 8] {
+        core::array::from_fn(|i| 100 + i as u64)
+    }
+
+    /// The entry of a note handler has nothing of what it interrupts in its registers but
+    /// the thread's, and the state of a new program at EL0.  Its end brings every word of
+    /// the frame back, whatever the handler had in it.
+    #[test]
+    fn a_note_handler_starts_clean_and_goes_back() {
+        // SAFETY: a frame is made of 64-bit words, any of which may have any value.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        let handle = &raw mut frame as usize;
+        let mut kept = UserContext::empty();
+        assert_eq!(user_sp(handle), frame.sp_el0 as usize);
+
+        let handle = &raw mut frame as usize;
+        note_enter(handle, &mut kept, 0x1_2340, 0x7_0000, 9);
+        // SAFETY: as above.
+        let words: [u64; size_of::<TrapFrame>() / 8] = unsafe { core::mem::transmute(frame) };
+        assert_eq!((words[0], words[1], &words[2..31]), (0x7_0000, 9, &[0; 29][..]));
+        assert_eq!((frame.sp_el0, frame.elr_el1, frame.spsr_el1), (0x7_0000, 0x1_2340, 0));
+        assert_eq!(frame.tpidr_el0, 133);
+
+        // SAFETY: as above.
+        frame = unsafe { core::mem::transmute([u64::MAX; size_of::<TrapFrame>() / 8]) };
+        assert_eq!(note_leave(&raw mut frame as usize, &kept), 100);
+        // SAFETY: as above.
+        let words: [u64; size_of::<TrapFrame>() / 8] = unsafe { core::mem::transmute(frame) };
+        assert_eq!(words, numbered());
+    }
 }

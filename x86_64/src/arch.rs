@@ -182,3 +182,30 @@ pub unsafe extern "Rust" fn arch_fork_state_free(_handle: usize) {
 pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {
     panic!("x86_64: fork is not implemented");
 }
+
+/// The user stack pointer in the trap frame `frame`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_sp(_frame: usize) -> usize {
+    panic!("x86_64: notes are not implemented");
+}
+
+/// Keep the user context in `frame` and have the return enter a note handler.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_note_enter(
+    _frame: usize,
+    _kept: *mut port::arch::UserContext,
+    _handler: usize,
+    _sp: usize,
+    _len: usize,
+) {
+    panic!("x86_64: notes are not implemented");
+}
+
+/// Put a kept user context back into `frame`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_note_leave(
+    _frame: usize,
+    _kept: *const port::arch::UserContext,
+) -> u64 {
+    panic!("x86_64: notes are not implemented");
+}

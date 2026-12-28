@@ -12,9 +12,9 @@
 //! [`timer_tick`] are safe to call from an interrupt handler.
 //!
 //! A process may have a reason not to stay asleep, which its table slot holds and
-//! [`Proc::must_wake`](crate::proc::Proc::must_wake) tells: today, that it has
-//! been killed.  An [`Interruptible`](Wait::Interruptible) sleep ends then, with
-//! [`ERR_INTERRUPTED`].  The rules are those of the condition:
+//! [`Proc::must_wake`](crate::proc::Proc::must_wake) tells: that it has been killed, or
+//! that a [note](crate::proc::note) is due.  An [`Interruptible`](Wait::Interruptible)
+//! sleep ends then, with [`ERR_INTERRUPTED`].  The rules are those of the condition:
 //!
 //! - The sleeper tests the reason in the hold that puts it to sleep, and whoever
 //!   sets the reason calls [`interrupt`] in the hold that sets it.  So either the
@@ -28,7 +28,13 @@
 //!   names, whoever woke it.  So no process is ready and still the sleeper of a
 //!   point, a second waker finds no sleeper, and none is queued to run twice.
 //!
-//! An [`Uninterrupted`](Wait::Uninterrupted) sleep ignores the reason, for a
+//! A reason lasts until the process is on its way to user mode, so every such sleep of
+//! the call fails.
+//!
+//! A [`Killable`](Wait::Killable) sleep has only the first of the reasons.  It is for
+//! a wait whose interruption costs others something, which is right for a process that
+//! dies and not for one that handles a note: the version exchange of a mount.  An
+//! [`Uninterrupted`](Wait::Uninterrupted) sleep ignores the reason, for a
 //! caller that cannot unwind.  Such a caller says what bounds its wait.
 //!
 //! A process keeps its pending timed sleep in its process table slot, and
@@ -55,6 +61,8 @@ use crate::proc::{self, Pid, SleepPoint, State, with_table};
 pub enum Wait {
     /// It ends, with [`ERR_INTERRUPTED`].
     Interruptible,
+    /// It ends so when the process has been killed, and goes on for a note.
+    Killable,
     /// It goes on until what it waits for is there.
     Uninterrupted,
 }
@@ -63,7 +71,16 @@ impl Wait {
     /// Whether the process `pid` must not begin or go on with this sleep.
     pub(crate) fn is_over(self, table: &proc::Table, pid: Pid) -> bool {
         let idx = table.slot_of(pid).expect("sleep: sleeper has no slot");
-        self == Wait::Interruptible && table.procs[idx].must_wake()
+        self.is_ended_by(&table.procs[idx])
+    }
+
+    /// Whether the state of `proc` ends this sleep.
+    fn is_ended_by(self, proc: &proc::Proc) -> bool {
+        match self {
+            Wait::Interruptible => proc.must_wake(),
+            Wait::Killable => proc.is_dying(),
+            Wait::Uninterrupted => false,
+        }
     }
 }
 
@@ -280,9 +297,10 @@ fn has_passed(deadline: u64, now: u64) -> bool {
     now.wrapping_sub(deadline) <= u64::MAX / 2
 }
 
-/// The hook the timer tick drives: read the machine's monotonic clock and
-/// wake every process whose deadline has passed.  Safe to call from an interrupt
-/// handler; it allocates nothing and scans the process table under its lock.
+/// The hook the timer tick drives: read the machine's monotonic clock and wake every
+/// process whose deadline has passed, and send the alarms that are due.  Safe to call
+/// from an interrupt handler; it allocates nothing and scans the process table under
+/// its lock.
 pub fn timer_tick() {
     with_table(|table| {
         let now = arch::monotonic_ns();
@@ -291,16 +309,17 @@ pub fn timer_tick() {
                 let pid = table.procs[idx].pid;
                 wake_process(table, pid);
             }
+            proc::note::ring(table, idx, now);
         }
     });
 }
 
-/// End the sleep of the process in the slot `idx`, when it is asleep and its sleep
-/// is [`Interruptible`](Wait::Interruptible).  Whoever gives a process a reason
+/// End the sleep of the process in the slot `idx`, when it is asleep and has a reason
+/// that ends that sleep.  Whoever gives a process a reason
 /// not to stay asleep calls this in the same hold of the table lock.
 pub(crate) fn interrupt(table: &mut proc::Table, idx: usize) {
     let proc = &mut table.procs[idx];
-    if proc.state == State::Sleeping && proc.wait == Wait::Interruptible {
+    if proc.state == State::Sleeping && proc.wait.is_ended_by(proc) {
         proc.timeout = None;
         let pid = proc.pid;
         wake_process(table, pid);
