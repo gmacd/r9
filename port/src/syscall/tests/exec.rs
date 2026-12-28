@@ -36,7 +36,7 @@ const ARGS: usize = 512;
 
 /// Exec `path` with the arguments `args`, and give what the program is entered
 /// with, or the value of a call that returned.
-fn exec_call(page: &mut [u8], path: &[u8], args: &[&[u8]]) -> Result<TestEntered, u64> {
+fn exec_call(page: &mut UserPage, path: &[u8], args: &[&[u8]]) -> Result<TestEntered, u64> {
     let at = page.as_ptr() as u64;
     let mut end = ARGS;
     for (i, arg) in args.iter().enumerate() {
@@ -117,7 +117,8 @@ fn a_failed_exec_returns_to_the_caller() {
             assert_eq!(test_loaded_aspace(), Some(own));
         };
         let file = program(UZERO, 0, &PARTS);
-        for at in [0, 64, 200, 200 + MESSAGE, file.len() - 9000, file.len() - 1] {
+        let places = [0, 64, 200, 200 + MESSAGE, file.len() - 9000, file.len() - 1];
+        for at in places.into_iter().step_by(if cfg!(miri) { 3 } else { 1 }) {
             serve(conn, file.clone(), at);
             refused("the disk is broken");
             serve(conn, file[..at].to_vec(), usize::MAX);
@@ -125,7 +126,7 @@ fn a_failed_exec_returns_to_the_caller() {
         }
         serve(conn, file, usize::MAX);
         with_free_pages(9, || refused("load: out of memory for pages"));
-        for failing in 0.. {
+        for failing in (0..).step_by(if cfg!(miri) { 8 } else { 1 }) {
             let called = without_allocation(failing, || exec_call(page, b"/bin/f1", &[b"f1"]));
             let Err(called) = called else {
                 assert!(failing > 5, "hardly an allocation");
@@ -159,7 +160,7 @@ fn an_exec_holds_nothing_at_the_entry() {
 /// answer comes, whichever read that is, and nothing of the load is left.
 #[test]
 fn a_killed_exec_stops_loading() {
-    for killed_in in 0..7 {
+    for killed_in in (0..7).step_by(if cfg!(miri) { 3 } else { 1 }) {
         in_a_process(|page, conn| {
             assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
             let own = crate::proc::current_aspace().expect("a space");

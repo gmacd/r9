@@ -292,6 +292,7 @@ fn get_memreserve_ranges() {
 /// is reserved.  The test3 tree has a firmware range, a multi-cell cma
 /// range, and a child without a reg.
 #[test]
+#[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
 fn get_reserved_memory_ranges() {
     let dt = DeviceTree::new(TEST1_DTB).unwrap();
     assert!(dt.reserved_memory_ranges().next().is_none());
@@ -312,6 +313,7 @@ fn get_reserved_memory_ranges() {
 /// ranges, and both the nodes and the ranges are skipped, leaving only the
 /// 512 KiB firmware range at 0.
 #[test]
+#[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
 fn get_reserved_memory_ranges_of_the_pi_500() {
     let dt = DeviceTree::new(PI500_DTB).unwrap();
     let reserved = dt.reserved_memory_ranges().collect::<Vec<PhysRange>>();
@@ -369,6 +371,7 @@ fn node_is_enabled() {
 /// RP1's UART is behind a PCI root complex, whose bus has three address
 /// cells.  The debug UART is not.
 #[test]
+#[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
 fn get_node_reg_behind_the_pi_500_root_complex() {
     let dt = DeviceTree::new(PI500_DTB).unwrap();
 

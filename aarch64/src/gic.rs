@@ -402,6 +402,7 @@ mod tests {
     static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn intid_from_dt_turns_entries_into_gic_ids() {
         let dt = DeviceTree::new(RPI4_DTB).unwrap();
 
@@ -430,6 +431,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn intid_from_dt_rejects_what_it_cannot_read() {
         let dt = DeviceTree::new(RPI4_DTB).unwrap();
 
@@ -443,6 +445,7 @@ mod tests {
     /// RP1's UART interrupts its own controller, so it has no GIC ID, though
     /// its two cells could be misread as one.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn intid_from_dt_rejects_another_controllers_interrupt() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         let serial0 = dt.alias_node("serial0").unwrap();
@@ -460,6 +463,7 @@ mod tests {
     /// The stock Pi 500 tree: the GIC and the console's interrupt are above
     /// 4 GiB, and the timer's are per-CPU PPIs.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_pi_500_tree_gives_the_gic_and_the_timer_interrupts() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         assert_eq!(

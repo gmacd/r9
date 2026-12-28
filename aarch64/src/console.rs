@@ -64,6 +64,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn only_the_header_uart_is_behind_pci() {
         let pi500 = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
         let behind = |alias| is_behind_pci(&pi500, &pi500.alias_node(alias).unwrap());
@@ -78,6 +79,7 @@ mod tests {
     static TEST5_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test5.dtb");
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_pi_falls_back_to_its_mini_uart() {
         let dt = DeviceTree::new(RPI4_DTB).unwrap();
         assert_eq!(dt.stdout_node(), None);
@@ -115,6 +117,7 @@ mod tests {
     /// The stock Pi 500 tree: the console is the PL011 above 4 GiB that
     /// `stdout-path` names.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_pi_500_tree_gives_its_pl011() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         let (kind, node) = choose(&dt).unwrap();
@@ -144,6 +147,7 @@ mod tests {
     /// The header UART's node is disabled, and is used because the argument
     /// names it.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn a_console_argument_chooses_the_header_uart() {
         for bootargs in [
             "console=serial0",
@@ -159,6 +163,7 @@ mod tests {
     /// A name that is no node, or a node that is not a UART we drive, leaves
     /// the choice to `stdout-path`.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn a_console_argument_that_names_no_uart_is_ignored() {
         for bootargs in ["", "console=", "console=tty1", "console=ethernet0 console=/", "serial0"] {
             let dtb = pi_500_with_bootargs(bootargs);

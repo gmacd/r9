@@ -51,10 +51,15 @@ impl Registers for Mmio {
 
 /// Wait until the memory accesses before this one are complete.  A read is
 /// complete when it has its value, but a write to a device may be complete
-/// before it arrives.
+/// before it arrives.  Miri runs no assembly, so there a fence stands in.
 pub fn complete_accesses() {
     // SAFETY: a barrier only orders memory accesses.
-    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+    #[cfg(not(miri))]
+    unsafe {
+        asm!("dsb sy", options(nostack, preserves_flags))
+    };
+    #[cfg(miri)]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Map a device register to device memory.  The returned `Mmio` is based on

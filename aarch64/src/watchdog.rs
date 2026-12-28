@@ -181,9 +181,11 @@ fn feed_forever(_arg: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicU32;
     use port::mem::VirtRange;
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn only_the_pi_5_family_has_it() {
         let pi500 = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
         assert_eq!(find(&pi500).unwrap().start.addr(), 0x10_7d20_0000);
@@ -193,8 +195,8 @@ mod tests {
 
     #[test]
     fn it_is_not_fed_until_that_is_allowed() {
-        let words = Box::leak(Box::new([0u32; 16]));
-        let range = VirtRange::with_len(words.as_mut_ptr() as usize, size_of_val(words));
+        static WORDS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+        let range = VirtRange::with_len(WORDS.as_ptr().expose_provenance(), size_of_val(&WORDS));
         // SAFETY: the memory is never freed, and is aligned for 32-bit access.
         let regs = unsafe { Mmio::new(range) };
         assert!(WATCHDOG.set(regs).is_ok());

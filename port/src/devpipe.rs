@@ -682,7 +682,7 @@ mod tests {
     #[test]
     fn two_closes_free_the_slot_once() {
         let _guard = setup();
-        for stop in 0.. {
+        for stop in (0..).step_by(if cfg!(miri) { 10 } else { 1 }) {
             let stopped = Rc::new(Cell::new(false));
             at_every_cut(|after| {
                 let (a, b) = super::make().expect("a free slot");

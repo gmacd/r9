@@ -21,9 +21,9 @@ const PAIR: usize = 1536;
 
 /// Run `f` in a process that has a connection to a new server as descriptor 0,
 /// end the process, and check that nothing is left of any mount.
-pub(super) fn in_a_process(f: impl FnOnce(&mut [u8], &Arc<Chan>)) {
+pub(super) fn in_a_process(f: impl FnOnce(&mut UserPage, &Arc<Chan>)) {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 2048];
+    let mut page = UserPage::new(2048);
     let fds = current_process_with(0, &mut page);
     let conn = connection();
     assert_eq!(fds.alloc(&conn, false), Ok(0));
@@ -34,7 +34,13 @@ pub(super) fn in_a_process(f: impl FnOnce(&mut [u8], &Arc<Chan>)) {
 }
 
 /// Mount the tree `aname` of the server at the other end of `fd` on `old`.
-pub(super) fn mount_call(page: &mut [u8], fd: u64, old: &[u8], flags: u64, aname: &[u8]) -> u64 {
+pub(super) fn mount_call(
+    page: &mut UserPage,
+    fd: u64,
+    old: &[u8],
+    flags: u64,
+    aname: &[u8],
+) -> u64 {
     page[..old.len()].copy_from_slice(old);
     page[ANAME..ANAME + aname.len()].copy_from_slice(aname);
     let at = page.as_ptr() as u64;
@@ -44,7 +50,7 @@ pub(super) fn mount_call(page: &mut [u8], fd: u64, old: &[u8], flags: u64, aname
     dispatch(MOUNT, args, 0)
 }
 
-fn unmount_call(page: &mut [u8], old: &[u8]) -> u64 {
+fn unmount_call(page: &mut UserPage, old: &[u8]) -> u64 {
     page[..old.len()].copy_from_slice(old);
     dispatch(UNMOUNT, [0, 0, page.as_ptr() as u64, old.len() as u64, 0, 0], 0)
 }
@@ -208,7 +214,7 @@ fn fids_go_with_the_last_of_their_chans() {
 #[test]
 fn a_process_ends_when_its_server_has_gone() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 2048];
+    let mut page = UserPage::new(2048);
     let fds = current_process_with(0, &mut page);
     let conn = connection();
     assert_eq!(fds.alloc(&conn, false), Ok(0));
@@ -361,14 +367,14 @@ fn a_union_read_without_memory_loses_nothing() {
 const RECORD: usize = 512;
 
 /// Call `wstat` on `path` with `record`, giving `len` as its length.
-fn wstat_call(page: &mut [u8], path: &[u8], record: &[u8], len: usize) -> u64 {
+fn wstat_call(page: &mut UserPage, path: &[u8], record: &[u8], len: usize) -> u64 {
     page[RECORD..RECORD + record.len()].copy_from_slice(record);
     let at = page.as_ptr() as u64 + RECORD as u64;
     path_call(page, WSTAT, path, [at, len as u64])
 }
 
 /// Call `fwstat` on `fd` with `record`, giving `len` as its length.
-fn fwstat_call(page: &mut [u8], fd: u64, record: &[u8], len: usize) -> u64 {
+fn fwstat_call(page: &mut UserPage, fd: u64, record: &[u8], len: usize) -> u64 {
     page[RECORD..RECORD + record.len()].copy_from_slice(record);
     let at = page.as_ptr() as u64 + RECORD as u64;
     dispatch(FWSTAT, [fd, at, len as u64, 0, 0, 0], 0)
@@ -581,7 +587,7 @@ fn a_wstat_without_memory_leaves_nothing() {
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
         let fd = path_call(page, OPEN, b"/bin/f9", [OREAD, 0]);
         let record = rename_record();
-        type Call<'a> = &'a dyn Fn(&mut [u8]) -> u64;
+        type Call<'a> = &'a dyn Fn(&mut UserPage) -> u64;
         let calls: [(Call, usize); 2] = [
             (&|page| wstat_call(page, b"/bin/f3", &record, 52), 5),
             (&|page| fwstat_call(page, fd, &record, 52), 3),

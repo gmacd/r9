@@ -180,7 +180,8 @@ fn short_reads_load_the_same_image() {
             assert_eq!((whole.1, whole.3), (UZERO + 0x40, 2));
             let kinds = [Kind::Text, Kind::Data, Kind::Data, Kind::Bss, Kind::Stack];
             assert!(whole.0.iter().map(|segment| segment.kind).eq(kinds));
-            for most in [1, 7, PAGE - 1, 8168, usize::MAX] {
+            let sizes = [1, 7, PAGE - 1, 8168, usize::MAX];
+            for &most in if cfg!(miri) { &sizes[2..4] } else { &sizes } {
                 assert!(load(&Slow::new(&file, most)) == whole, "reads of {most}");
             }
         }
@@ -321,6 +322,7 @@ fn a_read_that_gives_too_much_is_refused() {
 /// Pages are mapped only as their bytes come, however much a segment says it
 /// holds, and never many at once.
 #[test]
+#[cfg_attr(miri, ignore = "thousands of page mappings take too long")]
 fn pages_are_mapped_as_the_bytes_come() {
     struct Watched<'a>(&'a [u8]);
     impl Image for Watched<'_> {
@@ -361,10 +363,9 @@ fn pages_are_mapped_as_the_bytes_come() {
 #[test]
 fn a_large_program_loads() {
     in_a_process(|| {
-        let parts = [
-            (PF_R | PF_X, UZERO, 5 << 20, 5 << 20),
-            (PF_R | PF_W, 6 << 20, (1 << 20) + 5, 2 << 20),
-        ];
+        let unit = if cfg!(miri) { PAGE } else { 1 << 20 };
+        let parts =
+            [(PF_R | PF_X, UZERO, 5 * unit, 5 * unit), (PF_R | PF_W, 6 << 20, unit + 5, 2 * unit)];
         let file = program(UZERO, 0, &parts);
         let loaded = load_image(&Slow::new(&file, 8168), &[]).expect("it loads");
         check_parts(&loaded, &parts);
@@ -387,7 +388,7 @@ fn two_loads_do_not_meet() {
     in_a_process(|| {
         let file = program(UZERO + 0x10, 0, &PARTS);
         let me = mach().current.load(Ordering::Relaxed);
-        for after in 0.. {
+        for after in (0..).step_by(if cfg!(miri) { 40 } else { 1 }) {
             let other = Box::new(move || {
                 mach().current.store(1, Ordering::Relaxed);
                 let theirs = program(UZERO + 9 * PAGE, 0, &OTHERS);

@@ -70,6 +70,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn conduit_comes_from_the_device_tree() {
         let pi500 = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
         assert_eq!(find_conduit(&pi500), Some(Conduit::Smc));

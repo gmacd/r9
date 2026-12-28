@@ -300,7 +300,7 @@ mod tests {
     use crate::screen::{Flip, Second};
     use alloc::boxed::Box;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::MutexGuard;
+    use std::sync::{Mutex, MutexGuard};
 
     /// A process to run the test as, because only a process can wait for a lock.
     fn setup() -> MutexGuard<'static, ()> {
@@ -317,7 +317,9 @@ mod tests {
 
     /// The pixels of a buffer that lasts as long as the tests.
     fn buffer() -> VirtRange {
-        let memory = Box::leak(Box::new([0u8; 32]));
+        static BUFFERS: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+        let mut buffers = BUFFERS.lock().unwrap();
+        let memory = buffers.push_mut(Box::new([0; 32]));
         VirtRange::with_len(memory.as_mut_ptr().expose_provenance(), memory.len())
     }
 
@@ -512,18 +514,21 @@ mod tests {
         }
     }
 
-    fn fake_display() -> &'static FakeDisplay {
-        Box::leak(Box::new(FakeDisplay {
-            device: Framebuffer::new(),
-            shown: AtomicUsize::new(0),
-            stuck: AtomicBool::new(false),
-        }))
+    impl FakeDisplay {
+        const fn new() -> FakeDisplay {
+            FakeDisplay {
+                device: Framebuffer::new(),
+                shown: AtomicUsize::new(0),
+                stuck: AtomicBool::new(false),
+            }
+        }
     }
 
     #[test]
     fn the_display_flips_and_a_close_leaves_what_it_shows() {
         let _guard = setup();
-        let display = fake_display();
+        static DISPLAY: FakeDisplay = FakeDisplay::new();
+        let display = &DISPLAY;
         let second = Second { pixels: buffer(), display: Some(display) };
         let files = Files::open(&display.device, Some(second));
         check_pictures(&files);
@@ -538,7 +543,8 @@ mod tests {
     #[test]
     fn a_failed_flip_changes_nothing() {
         let _guard = setup();
-        let display = fake_display();
+        static DISPLAY: FakeDisplay = FakeDisplay::new();
+        let display = &DISPLAY;
         let second = Second { pixels: buffer(), display: Some(display) };
         let files = Files::open(&display.device, Some(second));
         files.draw(1);

@@ -161,6 +161,7 @@ mod tests {
     /// The stock Pi 500 tree: one 640 MiB memory range, and a single
     /// 512 KiB reservation at 0.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_pi_500_tree_describes_its_memory_and_reservations() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         let ranges = memory_ranges(&dt).collect::<Vec<PhysRange>>();
@@ -214,6 +215,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn firmware_memory_is_not_r9s() {
         let dt = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
         let is_memory = |start, len| is_memory(&dt, &PhysRange::with_len(start, len));

@@ -746,7 +746,7 @@ fn two_waiters_share_the_reading() {
     let _guard = setup();
     let (mut slept, mut read_both) = (false, false);
     for order in [[0, 1], [1, 0]] {
-        for after in 0.. {
+        for after in (0..).step_by(if cfg!(miri) { 3 } else { 1 }) {
             fresh();
             let conn = connection();
             let root = mount(&conn);
@@ -1193,7 +1193,7 @@ fn a_clunk_does_not_wait() {
 fn a_clunk_is_not_forgotten() {
     let _guard = setup();
     for clunk_first in [true, false] {
-        for after in 0.. {
+        for after in (0..).step_by(if cfg!(miri) { 8 } else { 1 }) {
             fresh();
             let conn = connection();
             let root = mount(&conn);
@@ -1347,7 +1347,7 @@ fn a_directory_reads_in_whole_records() {
             server(&conn, |server| server.msize = msize);
             let root = mount(&conn);
             let dir = open(&root, "d1", OREAD).expect("it opens");
-            for read_before in 0..=5 {
+            for read_before in (0..=5).step_by(if cfg!(miri) { 5 } else { 1 }) {
                 let mut buf = vec![0; room];
                 let mut given = Vec::new();
                 let mut read = |offset: Option<u64>, room: usize| {

@@ -545,12 +545,21 @@ mod tests {
         }
     }
 
+    /// RP1's MIP in the stock tree, which Miri takes as given, because it reads
+    /// the tree too slowly.
+    fn stock_mip() -> mip::Description {
+        if cfg!(miri) {
+            return mip::tests::expected();
+        }
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        mip::Description::new(&dt, pcie::find(&dt).unwrap()).unwrap()
+    }
+
     fn set_up<G: Gic>(
         board: Board,
         gic: fn(FakeGic) -> G,
     ) -> (Shared<FakeRegisters, G>, SharedBoard) {
-        let dt = DeviceTree::new(PI500_DTB).unwrap();
-        let mip = mip::Description::new(&dt, pcie::find(&dt).unwrap()).unwrap();
+        let mip = stock_mip();
         let (rp1, board) = placed_rp1(board);
         BOARD.set(Some(board.clone()));
         HANDLED.set(0);
@@ -592,6 +601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_tree_gives_uart0s_source() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         assert_eq!(source_from_dt(&dt, dt.alias_node("uart0").unwrap()), Ok(UART0));
@@ -601,6 +611,7 @@ mod tests {
 
     /// The clock is off while its source changes, and other bits are kept.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn uart0_gets_its_clock_and_then_its_pins() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         let (rp1, board) = placed_rp1(Board::new());

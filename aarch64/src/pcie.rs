@@ -1183,9 +1183,39 @@ pub mod tests {
     const MIP: u64 = 0x10_0013_0000;
     const MIP_END: u64 = MIP + 0xc0;
 
+    /// What the stock tree says, which Miri takes as given, because it reads the
+    /// tree too slowly.
     fn stock_plan() -> Plan {
+        if cfg!(miri) {
+            return expected_plan();
+        }
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         Plan::new(&dt, find(&dt).unwrap()).unwrap()
+    }
+
+    /// What the stock tree must say.
+    fn expected_plan() -> Plan {
+        let inbound = |pci, cpu, size| Some(Inbound { pci, cpu, size });
+        let mut windows = [None; INBOUND_WINDOWS];
+        windows[0] = inbound(0, 0x1f_0000_0000, 4 << 20);
+        windows[1] = inbound(0x10_0000_0000, 0, 64 << 30);
+        windows[2] = inbound(0xff_ffff_f000, 0x10_0013_0000, 4096);
+        Plan {
+            layout: Layout {
+                outbound: Outbound { pci: 0, cpu: 0x1f_0000_0000, size: 1 << 32 },
+                inbound: windows,
+                peripherals: 0,
+                sram: 0x40_0000,
+                rp1_end: 0x41_0000,
+            },
+            link: LinkGoal { speed: 2, lanes: 4 },
+            resets: ResetPlaces {
+                rescal: PhysRange::with_end(0x10_0011_9500, 0x10_0011_9510),
+                bridge: PhysRange::with_end(0x10_0150_4318, 0x10_0150_4348),
+                line: 44,
+            },
+            memory_size_code: 21,
+        }
     }
 
     fn stock_layout() -> Layout {
@@ -1751,6 +1781,7 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn rp1s_root_complex_is_found() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         let range = dt.node_reg(find(&dt).unwrap(), 0).unwrap();
@@ -1763,23 +1794,13 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_tree_gives_the_layout() {
-        let inbound = |pci, cpu, size| Some(Inbound { pci, cpu, size });
-        let mut windows = [None; INBOUND_WINDOWS];
-        windows[0] = inbound(0, 0x1f_0000_0000, 4 << 20);
-        windows[1] = inbound(0x10_0000_0000, 0, 64 << 30);
-        windows[2] = inbound(0xff_ffff_f000, 0x10_0013_0000, 4096);
-        let expected = Layout {
-            outbound: Outbound { pci: 0, cpu: 0x1f_0000_0000, size: 1 << 32 },
-            inbound: windows,
-            peripherals: 0,
-            sram: 0x40_0000,
-            rp1_end: 0x41_0000,
-        };
-        assert_eq!(stock_layout(), expected);
+        assert_eq!(stock_layout(), expected_plan().layout);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn a_tree_without_the_ranges_is_an_error() {
         for name in ["dma-ranges\0", "mmio-sram\0"] {
             let mut dtb = PI500_DTB.to_vec();
@@ -1973,19 +1994,17 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_tree_gives_the_link_and_its_resets() {
         let plan = stock_plan();
-        assert_eq!(plan.link, LinkGoal { speed: 2, lanes: 4 });
-        assert_eq!(plan.memory_size_code, 21);
-        let resets = ResetPlaces {
-            rescal: PhysRange::with_end(0x10_0011_9500, 0x10_0011_9510),
-            bridge: PhysRange::with_end(0x10_0150_4318, 0x10_0150_4348),
-            line: 44,
-        };
-        assert_eq!(plan.resets, resets);
+        let expected = expected_plan();
+        assert_eq!(plan.link, expected.link);
+        assert_eq!(plan.memory_size_code, expected.memory_size_code);
+        assert_eq!(plan.resets, expected.resets);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn a_tree_without_the_link_or_its_resets_is_an_error() {
         for name in [
             "max-link-speed\0",

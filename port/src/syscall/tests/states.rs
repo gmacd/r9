@@ -12,9 +12,9 @@ use crate::testalloc::with_allocations;
 
 /// Run `f` in a process that has one page of memory and no open file, end the
 /// process, and give what the counting device did, all of it accounted for.
-fn in_a_process(f: impl FnOnce(&mut [u8])) -> Calls {
+fn in_a_process(f: impl FnOnce(&mut UserPage)) -> Calls {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     drop(current_process_with(0, &mut page));
     accounted(|| {
         f(&mut page);
@@ -28,19 +28,19 @@ fn given_back(calls: Calls) -> usize {
 }
 
 /// Make the call `number` on `path`, which must fail with `err`.
-fn refused(page: &mut [u8], number: u64, path: &[u8], err: &str) {
+fn refused(page: &mut UserPage, number: u64, path: &[u8], err: &str) {
     assert_eq!(path_call(page, number, path, [OREAD, 0]), ERR);
     assert_eq!(last_error(), err.as_bytes());
 }
 
 /// The stat of `path`, which must work.
-fn stat_call(page: &mut [u8], path: &[u8]) {
+fn stat_call(page: &mut UserPage, path: &[u8]) {
     let buf = page.as_mut_ptr() as u64 + 512;
     assert_ne!(path_call(page, STATH, path, [buf, 512]), ERR);
 }
 
 /// Undo all that is mounted on `old`.
-fn unmount_call(page: &mut [u8], old: &[u8]) -> u64 {
+fn unmount_call(page: &mut UserPage, old: &[u8]) -> u64 {
     page[..old.len()].copy_from_slice(old);
     dispatch(UNMOUNT, [0, 0, page.as_ptr() as u64, old.len() as u64, 0, 0], 0)
 }
@@ -320,7 +320,7 @@ fn running_out_of_memory_leaves_no_state() {
 
 /// Read the directory `fd` at `offset` into a buffer that has room for one
 /// record, and give the names read.
-fn names_at(page: &mut [u8], fd: u64, offset: u64) -> alloc::vec::Vec<String> {
+fn names_at(page: &mut UserPage, fd: u64, offset: u64) -> alloc::vec::Vec<String> {
     let n = dispatch(PREAD, [fd, page.as_mut_ptr() as u64, 70, offset, 0, 0], 0);
     assert_ne!(n, ERR);
     names_in(&page[..n as usize])
