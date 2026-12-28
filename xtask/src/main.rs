@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command},
     str::FromStr,
+    sync::Mutex,
+    time::Instant,
 };
 use target_lexicon::Triple;
 
@@ -992,6 +994,9 @@ impl KasmStep {
     }
 }
 
+/// The slowest of port's unit tests under Miri, by what their names contain.
+const MIRI_PORT_PARTS: [&str; 3] = ["devmnt::", "proc::", "syscall::"];
+
 /// Run tests for the current host toolchain.  The xtask tests need sockets and
 /// processes, which Miri lacks, so they are left out when running under it.
 struct TestStep {
@@ -1010,39 +1015,23 @@ impl TestStep {
     }
 
     fn run(self) -> Result<()> {
-        let mut all_cmd_args = Vec::new();
+        if self.miri {
+            return self.run_miri();
+        }
 
-        for package in ["port", "ninep", "heap", "memfs", "command"] {
-            all_cmd_args.push(["test", "--package", package].map(str::to_string).to_vec());
-        }
-        if !self.miri {
-            all_cmd_args.push(vec![
-                "test".to_string(),
-                "--package".to_string(),
-                "xtask".to_string(),
-            ]);
-        }
+        let packages = ["port", "ninep", "heap", "memfs", "command", "xtask"];
+        let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
 
         let rustup_state = RustupState::new();
 
         let arch = std::env::consts::ARCH;
         let target = rustup_state.std_supported_target(arch)?;
-        all_cmd_args.push(vec![
-            "test".to_string(),
-            "--package".to_string(),
-            arch.to_string(),
-            "--bins".to_string(),
-            "--target".to_string(),
-            target.to_string(),
-        ]);
+        let target = target.to_string();
+        all_cmd_args.push(vec!["test", "--package", arch, "--bins", "--target", &target]);
 
         for cmd_args in all_cmd_args {
             let mut cmd = Command::new(cargo());
             cmd.current_dir(workspace());
-
-            if self.miri {
-                cmd.arg("miri");
-            }
 
             cmd.args(cmd_args);
 
@@ -1061,6 +1050,81 @@ impl TestStep {
             }
         }
         Ok(())
+    }
+
+    /// What to test under Miri: the arguments for cargo and for the tests.
+    /// Miri runs the tests of a process one after another, so port's are divided
+    /// among several: each part has the tests that no part before it has.
+    fn miri_runs(arch: &str, target: &str) -> Vec<(Vec<String>, Vec<String>)> {
+        let strings = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let mut runs = Vec::new();
+        let mut skips = Vec::new();
+        for part in MIRI_PORT_PARTS {
+            let args = [strings(&[part]), skips.clone()].concat();
+            runs.push((strings(&["--package", "port", "--lib"]), args));
+            skips.extend(strings(&["--skip", part]));
+        }
+        runs.push((strings(&["--package", "port", "--lib"]), skips));
+        runs.push((strings(&["--package", "port", "--test", "*"]), vec![]));
+        runs.push((strings(&["--package", "port", "--doc"]), vec![]));
+        runs.push((strings(&["--package", "ninep"]), vec![]));
+        runs.push((strings(&["--package", "heap"]), vec![]));
+        runs.push((strings(&["--package", "memfs"]), vec![]));
+        runs.push((strings(&["--package", "command"]), vec![]));
+        runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
+        runs
+    }
+
+    /// Run the tests under Miri, as many processes at a time as there are
+    /// processors, and print what each says when it is done.
+    fn run_miri(&self) -> Result<()> {
+        let arch = std::env::consts::ARCH;
+        let rustup_state = RustupState::new();
+        let target = rustup_state.std_supported_target(arch)?.to_string();
+        let runs = Mutex::new(Self::miri_runs(arch, &target).into_iter());
+        let failures = Mutex::new(Vec::new());
+        let work = || {
+            loop {
+                let Some((args, test_args)) = runs.lock().unwrap().next() else { return };
+                let mut cmd = Command::new(cargo());
+                cmd.current_dir(workspace()).args(["miri", "test"]).args(&args);
+                apply_to_test_step(&mut cmd);
+                if self.json_output {
+                    cmd.arg("--message-format=json").arg("--quiet");
+                }
+                cmd.arg("--").args(&test_args);
+                if self.verbose {
+                    println!("Executing {cmd:?}");
+                }
+
+                let name = [args, test_args].concat().join(" ");
+                let start = Instant::now();
+                let output = cmd.output();
+                let mut failures = failures.lock().unwrap();
+                match output {
+                    Ok(output) => {
+                        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                        print!("{}", String::from_utf8_lossy(&output.stdout));
+                        eprintln!("miri: {name}: {} s", start.elapsed().as_secs());
+                        if !output.status.success() {
+                            failures.push(name);
+                        }
+                    }
+                    Err(err) => failures.push(format!("{name}: {err}")),
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+                scope.spawn(work);
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("test failed under miri: {}", failures.join(", ")).into())
+        }
     }
 }
 
