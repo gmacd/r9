@@ -62,6 +62,18 @@ pub fn complete_accesses() {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether an SError waits to be taken, once the accesses before this are complete.
+/// A device's bus error is one, and the kernel runs with SErrors masked.
+pub fn serror_is_pending() -> bool {
+    const ISR_EL1_A: u64 = 1 << 8;
+    complete_accesses();
+    let status: u64;
+    // SAFETY: reading ISR_EL1 has no side effects, and the barrier only orders
+    // instructions.
+    unsafe { asm!("isb", "mrs {}, isr_el1", out(reg) status, options(nostack, preserves_flags)) };
+    status & ISR_EL1_A != 0
+}
+
 /// Map a device register to device memory.  The returned `Mmio` is based on
 /// the requested range, so register offsets are relative to `physrange`, not
 /// to the page-rounded mapped range.

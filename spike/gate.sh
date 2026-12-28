@@ -20,6 +20,8 @@ for m in $(ls spike/boot-expect | grep '\.txt$' | sed 's/\.txt$//'); do
     run spike/boot-check.sh "$m"
 done
 run spike/reset-check.sh
+run spike/disk-check.sh
+run spike/disk-check.sh fs
 run spike/screen-check.sh raspi4b
 run spike/screen-check.sh virt
 echo "gate: ok"
