@@ -220,9 +220,14 @@ mod tests {
     fn setup() -> (MutexGuard<'static, ()>, Arc<FdGroup>) {
         let guard = lock_for_test();
         crate::proc::reset_for_test();
+        clear();
+        (guard, run_for_test("poster"))
+    }
+
+    /// Remove every posted file.
+    fn clear() {
         let left = POSTS.with(|posts| posts.each_mut().map(Option::take));
         drop(left);
-        (guard, run_for_test("poster"))
     }
 
     /// Put an open file of the counting device in the lowest free descriptor of
@@ -456,6 +461,7 @@ mod tests {
         remove("p7").expect("it goes");
         make("y", OWRITE).expect("there is room again");
         assert_eq!(listing().len(), NSRV);
+        clear();
     }
 
     /// Of two writes that post at once one takes, wherever the second cuts in,

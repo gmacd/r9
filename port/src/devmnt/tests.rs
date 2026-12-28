@@ -70,6 +70,10 @@ fn is_known(conn: &Chan) -> bool {
     SERVERS.try_with(|servers| servers.borrow().contains_key(&path)).unwrap_or(false)
 }
 
+/// The qid path of a pipe with no server: the numbers of the connections do not
+/// go this far.
+const NO_SERVER: u64 = u64::MAX;
+
 /// A connection to a new server.
 pub(crate) fn connection() -> Arc<Chan> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -654,7 +658,7 @@ fn a_connection_is_an_open_pipe() {
     assert_eq!(attach(&file, "").err(), Some(ERR_BADCONN));
     let dir = open(&root, "d1", OREAD).expect("it opens");
     assert_eq!(attach(&dir, "").err(), Some(ERR_BADCONN));
-    let qid = Qid { path: 0, version: 0, ty: 0 };
+    let qid = Qid { path: NO_SERVER, version: 0, ty: 0 };
     for mode in [OREAD, OWRITE] {
         let half = Chan::new_open(dev::SCRIPT, qid, b"half", mode).expect("memory");
         assert_eq!(attach(&half, "").err(), Some(ERR_BADUSE));
