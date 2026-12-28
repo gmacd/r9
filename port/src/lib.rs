@@ -30,6 +30,7 @@ pub mod devsd;
 pub mod devseg;
 pub mod devsrv;
 pub mod devwd;
+pub mod dma;
 pub mod elf;
 pub mod fd;
 pub mod fdt;

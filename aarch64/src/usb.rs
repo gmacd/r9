@@ -1,26 +1,45 @@
-//! RP1's two USB host controllers: xHCI controllers in a Synopsys `dwc3` core.
+//! The USB host controllers, which are all xHCI ones: those on the PCI bus of QEMU's
+//! `virt`, and the two in RP1.
 //!
-//! [`init`] readies them and prints what they are and what is connected to their
-//! USB 2 ports.  They are never set running, so they use no memory and raise no
-//! interrupt.
+//! [`init_pci`] starts those on PCI.  The driver is [`port::usb::xhci::driver`], and this
+//! gives each controller its registers, its memory, which the caches keep coherent, and
+//! its interrupt.  How the interrupt comes is known to [`Interface`] alone.  The kernel
+//! gives them no command before the scheduler runs.  Until then a start may wait for five
+//! times [`Limits::start_ns`], 5 s for a controller that does nothing right.  [`test`]
+//! runs in a process, and may take [`Limits::command_ms`] and [`Limits::abort_ms`] more.
+//! `virt` has no watchdog that these would have to fit.
+//!
+//! # RP1
+//!
+//! RP1's are in a Synopsys `dwc3` core.  [`init`] readies them and prints what they are
+//! and what is connected to their USB 2 ports.  They are never set running, so they use
+//! no memory and raise no interrupt.
 //!
 //! Synopsys publishes no manual.  The core's own registers, and the order in which
 //! they are set, are described in `spike/hardware/rp1-usb.md`.  xHCI's are in
 //! [`port::usb::xhci`], and the sections named here are those of its specification.
 
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{array, fmt};
 
 use port::Result;
+use port::dma::{self, Shared};
 use port::fdt::{DeviceTree, Node};
+use port::mcslock::IrqLock;
+use port::once::Once;
 #[cfg(not(test))]
 use port::println;
+use port::usb::xhci::driver::{Host, Limits};
 use port::usb::xhci::{
     CONFIG, CONFIG_SLOTS, Capabilities, PAGESIZE, PORTSC_CONNECTED, PORTSC_OVERCURRENT,
     PORTSC_POWER, Protocol, USBCMD, USBCMD_RESET, USBCMD_RUN, USBSTS, USBSTS_HALTED,
     USBSTS_NOT_READY, default_speed_name, page_size, port_speed_id, portsc, portsc_with_power,
 };
 
-use crate::deviceutil::{self, Registers};
+use crate::deviceutil::{self, Registers, alloc_coherent};
+use crate::ecam::{self, Attached, Vectors};
+use crate::io::Mmio;
 use crate::pcie;
 use crate::rp1::{self, PinState, set_bits};
 use crate::timer::{self, Wait};
@@ -454,6 +473,141 @@ pub fn init(dt: &DeviceTree, rp1: Option<&pcie::Rp1>) {
     if let Some(rp1) = rp1 {
         let bus_error = &deviceutil::serror_is_pending;
         look(dt, rp1, &timer::wait_for, bus_error, &mut |line| println!("usb: {line}"));
+    }
+}
+
+/// How long a controller on PCI may take.  The start needs some microseconds.
+const PCI_LIMITS: Limits = Limits { start_ns: 1_000_000_000, command_ms: 5_000, abort_ms: 5_000 };
+
+/// The commands of [`test`], which go round both rings of 256 places many times, in less
+/// than 0.1 s on QEMU.
+const TEST_COMMANDS: usize = 10_000;
+
+/// The registers of a controller that is started, and the way that its interrupt comes.
+struct Interface {
+    regs: Mmio,
+
+    /// The GIC interrupt, or 0 before there is one.
+    intid: AtomicUsize,
+
+    /// The function's vectors with the one in use, once there are and until the controller
+    /// fails.  The function is on for as long as they are kept.
+    vectors: IrqLock<Option<(Vectors<'static>, Attached)>>,
+
+    /// The vectors of a function that was cut off.
+    stopped: IrqLock<Option<Vectors<'static>>>,
+}
+
+impl dma::Registers for Interface {
+    fn read32(&self, offset: usize) -> u32 {
+        self.regs.read32(offset)
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        self.regs.write32(offset, value)
+    }
+
+    fn barrier(&self) {
+        dma::Registers::barrier(&self.regs)
+    }
+}
+
+impl Host for Interface {
+    /// Stop the function's DMA and messages, and mask its interrupt.  Its registers go on
+    /// answering.
+    fn cut_off(&self) {
+        let Some((mut vectors, attached)) = self.vectors.with_leaf(Option::take) else {
+            return;
+        };
+        println!("usb: a controller failed, and is cut off from memory");
+        if let Err(err) = vectors.stop().and(vectors.detach(attached)) {
+            println!("usb: it may still use memory: {err}");
+        }
+        self.stopped.with_leaf(|place| *place = Some(vectors));
+    }
+}
+
+type Started = port::usb::xhci::driver::Controller<Interface>;
+
+/// The controllers that run.
+static STARTED: [Once<Box<Started>>; MAX_CONTROLLERS] = [const { Once::new() }; MAX_CONTROLLERS];
+
+/// Start the controllers on the PCI bus.  Does nothing on a machine that has none.
+/// [`ecam::init`] comes first.
+pub fn init_pci() {
+    for place in &STARTED {
+        match start_pci(place) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => return println!("usb: pci controller left alone: {err}"),
+        }
+    }
+}
+
+/// Start the next controller on the PCI bus, and keep it in `place`.  Returns false if
+/// there is none left.  One that can't be started is turned off again.
+fn start_pci(place: &'static Once<Box<Started>>) -> Result<bool> {
+    let Some(device) = ecam::open(ecam::XHCI)? else {
+        return Ok(false);
+    };
+    let started = place.set(start_function(device)?).map_err(|_| "its place is taken")?;
+    started.host().vectors.with_leaf(|vectors| {
+        let (vectors, attached) = vectors.as_ref().ok_or("its interrupt was not prepared")?;
+        vectors.unmask(attached)
+    })?;
+    started.interrupt();
+    let Capabilities { version, slots, ports, .. } = started.capabilities();
+    let (major, minor) = (version >> 8, version & 0xff);
+    println!("usb: xhci {major:x}.{minor:02x} on pci, {slots} slots, {ports} ports");
+    Ok(true)
+}
+
+/// Start the controller that `device` is, with its interrupt masked.
+///
+/// This is not inlined, because a controller is large for the caller's stack frame.  It is
+/// made in the heap for the same reason.
+#[inline(never)]
+fn start_function(mut device: ecam::Device<'static>) -> Result<Box<Started>> {
+    let regs = device.map_bar(0)?;
+    let len = device.bar_len(0)?;
+    let interface = Interface {
+        regs,
+        intid: AtomicUsize::new(0),
+        vectors: IrqLock::new("usb vectors", None),
+        stopped: IrqLock::new("usb stopped", None),
+    };
+    let prepare = |interface: &Interface, len: usize| {
+        let (range, physical) = alloc_coherent(len)?;
+        device.enable_bus_master()?;
+        let mut vectors = device.vectors()?;
+        let attached = vectors.attach(0, handle)?;
+        interface.intid.store(attached.intid(), Ordering::Relaxed);
+        interface.vectors.with_leaf(|place| *place = Some((vectors, attached)));
+        // SAFETY: the pages were just allocated and mapped, for this device alone, and are
+        // never given back.
+        Ok(unsafe { Shared::new(range, physical.start) })
+    };
+    Started::start(interface, len, PCI_LIMITS, &timer::wait_for, prepare).map(Box::new)
+}
+
+/// Take the interrupt `id` for the controller it belongs to.
+fn handle(id: usize) {
+    let mut started = STARTED.iter().filter_map(Once::get);
+    if let Some(controller) =
+        started.find(|controller| controller.host().intid.load(Ordering::Relaxed) == id)
+    {
+        controller.interrupt();
+    }
+}
+
+/// Give each controller that runs commands that do nothing, and check that each command
+/// completes by an interrupt.  A process must call this.
+pub fn test() {
+    for controller in STARTED.iter().filter_map(Once::get) {
+        match controller.test(TEST_COMMANDS) {
+            Ok(()) => println!("usb: {TEST_COMMANDS} commands ok, each by an interrupt"),
+            Err(err) => println!("usb: self-test failed: {err}: {:?}", controller.counts()),
+        }
     }
 }
 
