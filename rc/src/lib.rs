@@ -22,16 +22,17 @@
 //! | `fn a{b}`, `fn a` | [`Command::Function`], [`Command::RemoveFunction`] |
 //!
 //! - `|` binds tightest, then `!` and `@`, then `&&` and `||`, which are equal and group
-//!   from the left.  The body of `if`, `for` and `while` is all that follows, so
-//!   `if(a) b && c` runs `c` only if `a` is true.
-//! - A newline may follow `|`, `&&`, `||`, `(`, `{` and the `)` of `if`, `for`, `while`
-//!   and `switch`, and `if not`.
+//!   from the left.  The manual gives `if`, `for` and `while` no place among them.  Here
+//!   the body is all that follows, so `if(a) b && c` runs `c` only if `a` is true.
+//! - A newline may follow `|`, `&&`, `||`, `{`, the `(` and the `)` of `if`, `for`,
+//!   `while` and `switch`, and `if not`.  It may be anywhere between the words of a list
+//!   in parentheses and of `for(x in ...)`, but not in subscripts.
 //! - Redirections may come before any command, among the arguments of a simple one, and
 //!   after the `}` of a block.
 //! - Nothing comes between a name, its `=` and the value.  An argument can't have a `=`
 //!   outside quotes.
-//! - A keyword is one only where a command starts, and not when a `^`, written or free,
-//!   follows it: `!$x` is a word.
+//! - A keyword is one only where it has a meaning: at the start of a command, `not` after
+//!   `if`, and `in` after the name of a `for`.  A written `^` after it makes it a word.
 //! - `case` is one only at the top of a `switch`.  Commands before the first are read
 //!   and dropped, as nothing can run them.
 //!
@@ -40,14 +41,35 @@
 //! - Any byte that needs no quotes can be in an unquoted word, `"`, `!` and `~` too.  A
 //!   variable's name after `$` goes on through letters, digits, `_`, `*` and all that
 //!   isn't ASCII.
-//! - Free carets come only after a quoted or an unquoted word: `$x(1).c` and `(a)$x` are
-//!   two arguments each.  A written `^` may have blanks around it.
 //! - `$$x(1)` is `$` of `$x(1)`, and `$($x)(1)` is the first element of `$$x`.
 //! - Only what was written without quotes is a pattern: a `*` out of a variable or a
 //!   command stands for itself.
 //! - `$0` is empty, as elements count from 1.
 //! - Backquotes give the runs of characters that aren't in `$ifs`.  When that is empty
-//!   they give one element, the whole output.
+//!   they give one element, the whole output, so whoever runs commands sets it at start.
+//!
+//! # Free carets
+//!
+//! Two parts of a word with no white space between them have a `^` between them.  A part
+//! is an unquoted word, a quoted one, a `$` with its name and subscripts, a list in
+//! parentheses, a backquote or a pipe name.  The manual has free carets only after quoted
+//! and unquoted words; those after a `)` or `}`, and before a pipe name, are r9's.
+//!
+//! There is none before a `(`, which starts a subscript after `$name` and otherwise
+//! another argument, and none next to a keyword.  An unquoted word in a `$` ends before
+//! the first character that can't be in a name.  A written `^` may have blanks around it.
+//!
+//! | text | read as |
+//! |---|---|
+//! | `$stem.c`, `a'b'$c` | `$stem^.c`, `a^'b'^$c` |
+//! | `$x(1).c`, `(a b)$x` | `$x(1)^.c`, `(a b)^$x` |
+//! | `` `{a}.c ``, `` a`{b} ``, `a<{b}` | `` `{a}^.c ``, `` a^`{b} ``, `a^<{b}` |
+//! | `a(b c)`, `(a)(b)`, `$x(1)(2)` | `a (b c)`, `(a) (b)`, `$x(1) (2)` |
+//! | `!$x`, `~$x a`, `@{a}` | `! $x`, `~ $x a`, `@ {a}` |
+//! | `for(i in$x) a` | `for(i in $x) a` |
+//! | `if$x` | an error, as `if` needs its `(` |
+//! | `echo in$x if$x` | `echo in^$x if^$x`, as these are no keywords |
+//! | `case$x` | `case^$x`: `case` is no keyword |
 //!
 //! # Patterns
 //!
@@ -84,7 +106,7 @@ use core::fmt;
 
 pub use eval::{World, arguments, here_document, patterns};
 pub use parse::{Parsed, parse};
-pub use pattern::{Directories, Pattern, expand, matches_path};
+pub use pattern::{Directories, Pattern, expand, matches_any, matches_path};
 pub use print::{print, print_assignment, print_function};
 pub use tree::*;
 pub use value::{Text, concatenate, decode, encode, join, select, split};

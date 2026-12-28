@@ -217,11 +217,11 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The keyword that is next.  A word that a `^` follows, written or free, isn't one.
+    /// The keyword that is next.  A word that a written `^` follows isn't one.
     pub fn keyword(&mut self) -> Result<Option<&'a [u8]>> {
         let start = self.at;
         let word = self.unquoted()?;
-        let is_joined = matches!(self.peek()?, b'^' | b'$' | b'\'' | b'`');
+        let is_joined = self.peek()? == b'^';
         self.at = start;
         Ok(if is_keyword(word) && !is_joined { Some(word) } else { None })
     }

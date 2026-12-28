@@ -10,7 +10,8 @@ use crate::{
 /// What words need of the shell that runs them.
 pub trait World: Directories {
     /// The value of a variable, which is empty if it was never assigned.  The name is
-    /// never a number: `$1` is asked for as an element of `*`.
+    /// never a number: `$1` is asked for as an element of `*`.  The world has to set `ifs`
+    /// before it runs anything, as backquotes don't split while it is empty.
     fn variable(&self, name: &[u8]) -> &[Vec<u8>];
 
     /// Run `commands` and return all of their standard output.

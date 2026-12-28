@@ -21,7 +21,10 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Simple(Simple),
-    /// `~ subject patterns`.  The patterns are for [`patterns`](crate::patterns).
+    /// `~ subject patterns`: true if any element of the subject matches any pattern, so
+    /// never for an empty subject.  The subject is for [`arguments`](crate::arguments),
+    /// the patterns are for [`patterns`](crate::patterns), and what they come to is for
+    /// [`matches_any`](crate::matches_any).
     Match {
         subject: Word,
         patterns: Vec<Word>,

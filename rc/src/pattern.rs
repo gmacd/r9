@@ -85,6 +85,15 @@ impl Pattern {
     }
 }
 
+/// Whether an element of `subject` matches one of `patterns`, which is what `~` asks.  An
+/// empty subject matches nothing.
+pub fn matches_any(subject: &[Vec<u8>], patterns: &[Text]) -> bool {
+    patterns.iter().any(|pattern| {
+        let pattern = Pattern::new(pattern);
+        subject.iter().any(|string| pattern.matches(string))
+    })
+}
+
 const DOT: u32 = '.' as u32;
 
 impl Element {

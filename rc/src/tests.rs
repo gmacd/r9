@@ -192,17 +192,17 @@ fn words_are_read_with_free_carets() {
         ("echo a`{b}", "echo a^`{b}"),
         ("echo 'a'`{b}", "echo 'a'^`{b}"),
         ("echo $a`{b}", "echo $a^`{b}"),
-        ("echo `{b}c", "echo `{b} c"),
-        ("echo `{b}$c'd'", "echo `{b} $c^'d'"),
-        ("echo (a b)c", "echo (a b) c"),
+        ("echo `{b}c", "echo `{b}^c"),
+        ("echo `{b}$c'd'", "echo `{b}^$c^'d'"),
+        ("echo (a b)c", "echo (a b)^c"),
         ("echo (a b)^c", "echo (a b)^c"),
-        ("echo (a b)$c", "echo (a b) $c"),
+        ("echo (a b)$c", "echo (a b)^$c"),
         ("echo a(b c)", "echo a (b c)"),
         ("echo a^(b c)^d", "echo a^(b c)^d"),
         ("echo a ^ b", "echo a^b"),
         ("echo a^ b ^c d", "echo a^b^c d"),
         ("echo a^\\\n b", "echo a^b"),
-        ("echo $x(1).c", "echo $<x>[1] .c"),
+        ("echo $x(1).c", "echo $<x>[1]^.c"),
         ("echo $x(1 2-3 4-)", "echo $<x>[1 2-3 4-]"),
         ("echo $x (1)", "echo $x (1)"),
         ("echo $x^(1)", "echo $x^(1)"),
@@ -217,7 +217,7 @@ fn words_are_read_with_free_carets() {
         ("echo $$x(1)(2)", "echo $<$<x>[1]>[2]"),
         ("echo $#x.c $#* $#$x", "echo $#x^.c $#* $#$x"),
         ("echo $\"x'y' $\"$x", "echo $\"x^'y' $\"$x"),
-        ("echo $(a)b $`{c}", "echo $(a) b $`{c}"),
+        ("echo $(a)b $`{c}", "echo $(a)^b $`{c}"),
         ("echo $1$2", "echo $1^$2"),
         ("echo 'it''s'", r"echo 'it\'s'"),
         ("echo '' ''''", r"echo '' '\''"),
@@ -232,10 +232,27 @@ fn words_are_read_with_free_carets() {
         ("echo '\\\n'", r"echo '\\\n'"),
         ("echo \"a\" ~ ! @ [a-z]*.?", r#"echo \"a\" ~ ! @ [a-z]*.?"#),
         ("echo for in while if not switch fn", "echo for in while if not switch fn"),
-        ("for$x", "for^$x"),
-        ("!$x a", "!^$x a"),
-        ("~'a' b", "~^'a' b"),
-        ("if`{a} b", "if^`{a} b"),
+        ("echo (a b)'c'`{d}", "echo (a b)^'c'^`{d}"),
+        ("echo `{a}`{b}<{c}.d", "echo `{a}^`{b}^<{c}^.d"),
+        ("echo a<{b} 'a'>{b}$c", "echo a^<{b} 'a'^>{b}^$c"),
+        ("echo $x(1)$y(2)'z'", "echo $<x>[1]^$<y>[2]^'z'"),
+        ("echo $x(1)(2) (a)(b)", "echo $<x>[1] (2) (a) (b)"),
+        ("echo(a b) `{a}(b) 'a'(b) $#x(1)", "echo (a b) `{a} (b) 'a' (b) $#x (1)"),
+        ("echo ((a)b (c))d", "echo ((a)^b (c))^d"),
+        ("echo (a) b `{a} b (a)\\\nb", "echo (a) b `{a} b (a) b"),
+        ("x=(a b)c d", "x=(a b)^c d"),
+        ("for^$x if ^ y", "for^$x if^y"),
+        ("!$x a", "not($x a)"),
+        ("!'x';!`{a}b", "not('x'); not(`{a}^b)"),
+        ("@$x a;@'b'", "sub($x a); sub('b')"),
+        ("~$x a", "match($x: a)"),
+        ("~'a' b;~`{c}d e;~(a b)c", "match('a': b); match(`{c}^d: e); match((a b)^c: )"),
+        ("for(i in$x) a", "for(i in $x: a)"),
+        ("for(i in'a'$x) a", "for(i in 'a'^$x: a)"),
+        ("for(i in`{b}) a", "for(i in `{b}: a)"),
+        ("for(i in(a b)c) a", "for(i in (a b)^c: a)"),
+        ("fn'a'{b}", "fn(a: b)"),
+        ("if(a)$x;while(a)'b'", "if(a: $x); while(a: 'b')"),
         ("fn^x", "fn^x"),
         ("echo in$x if'a'", "echo in^$x if^'a'"),
         ("!x @y ~z", "!x @y ~z"),
@@ -287,6 +304,9 @@ fn commands_are_read() {
         ("x=1 ! a", "with(x=1: not(a))"),
         ("if(a;b) c", "if(a; b: c)"),
         ("if() c", "if(: c)"),
+        ("if(a) b && c", "if(a: (b And c))"),
+        ("while(a) b || c;d", "while(a: (b Or c)); d"),
+        ("for(i) a | b && c", "for(i: ((a |1>0 b) And c))"),
         ("if (a\nb) c && d | e", "if(a; b: (c And (d |1>0 e)))"),
         ("if(a)\n\n\tb", "if(a: b)"),
         ("if(! ~ $#* 0) a", "if(not(match($#*: 0)): a)"),
@@ -321,6 +341,11 @@ fn commands_are_read() {
         ("fn 'a b'; fn 'fn' {}", "fn(a b); fn(fn: )"),
         ("echo `{a | b; c}", "echo `{(a |1>0 b); c}"),
         ("echo (\na b)", "echo (a b)"),
+        ("echo (a\nb # c\n\n\tc\n) d", "echo (a b c) d"),
+        ("x=(a\n(b\nc)\n)e", "x=(a (b c))^e"),
+        ("echo (\n) $(\nx\n)", "echo () $(x)"),
+        ("for(i in a\n\tb\n) c", "for(i in a b: c)"),
+        ("for(i in\na) b", "for(i in a: b)"),
         ("echo `{\na\n}", "echo `{a}"),
     ]);
 }
@@ -342,6 +367,7 @@ fn here_documents_are_read() {
         ("if(a <<E) {\nx\nE\n\tb <<E\ny\nE\n}", r"if(a Here:0:E:x\n: {b Here:0:E:y\n})"),
         ("echo `{a <<E} <<F\nx\nE\ny\nF", r"echo `{a Here:0:E:x\n} Here:0:F:y\n"),
         ("switch(a){a <<E\nx\nE\ncase b;c <<E\ny\nE\n}", r"switch(a: [b: c Here:0:E:y\n])"),
+        ("a (`{b <<E}\nx\nE\nc)", r"a (`{b Here:0:E:x\n} c)"),
         ("{a <<E}\nx\nE", r"{a Here:0:E:x\n}"),
     ]);
 }
@@ -384,15 +410,23 @@ fn errors_say_what_and_where() {
         ("if(a) ;\n", "line 1: unexpected ;"),
         ("for i\n", "line 1: unexpected word"),
         ("for(i on a) b\n", "line 1: unexpected word"),
-        ("for(i in$x) b\n", "line 1: unexpected word"),
+        ("for$x\n", "line 1: unexpected $"),
+        ("if$x\n", "line 1: unexpected $"),
+        ("if`{a} b\n", "line 1: unexpected `"),
+        ("in'a'\n", "line 1: unexpected in"),
+        ("{a}$x\n", "line 1: unexpected $"),
         ("for() b\n", "line 1: missing name"),
-        ("for(i in a\nb) c\n", "line 1: unexpected newline"),
+        ("for(i\nin a) c\n", "line 1: unexpected newline"),
+        ("for(i in a\n;) c\n", "line 2: unexpected ;"),
         ("switch() {}\n", "line 1: unexpected )"),
         ("switch(a b) {}\n", "line 1: unexpected word"),
         ("switch(a) b\n", "line 1: unexpected word"),
         ("switch(a) {case b & c}\n", "line 1: unexpected &"),
         ("switch(a) {case b >c\n}\n", "line 1: unexpected >"),
-        ("echo (a\nb)\n", "line 1: unexpected newline"),
+        ("echo (a\nb", "line 3: unexpected end of input"),
+        ("echo (a\n^b)\n", "line 2: unexpected ^"),
+        ("echo $x(\n1)\n", "line 1: unexpected newline"),
+        ("echo $x(1\n2)\n", "line 1: unexpected newline"),
         ("echo (a;b)\n", "line 1: unexpected ;"),
         ("echo $\n", "line 1: missing variable name"),
         ("echo $.c\n", "line 1: missing variable name"),
@@ -653,6 +687,7 @@ fn words_come_to_lists() {
             ("$l.c -$l", "<1.c><2.c><3.c><-1><-2><-3>"),
             ("(a b c)^$l", "<a1><b2><c3>"),
             ("(a b)^(1 2)^z", "<a1z><b2z>"),
+            ("(a b)$x `{echo a b}.c $l(1 2).c", "<aa><ba><a.c><b.c><1.c><2.c>"),
             ("()^()", ""),
             ("()^a", CARET),
             ("a^$none", CARET),
@@ -807,6 +842,24 @@ fn patterns_match_strings() {
         let found = (Pattern::new(&text).matches(string), matches_path(&text, string));
         let shown = (text.bytes().escape_ascii(), string.escape_ascii());
         (found != (*is_match, *is_path)).then(|| format!("{} on {}: {found:?}", shown.0, shown.1))
+    });
+}
+
+#[test]
+fn any_element_of_a_subject_may_match() {
+    let rows: &[(&[&str], &[&str], bool)] = &[
+        (&["a"], &["a"], true),
+        (&["a", "b/c"], &["x", "b*"], true),
+        (&["a", "b"], &["c", "d"], false),
+        (&["a", "b"], &["'a b'"], false),
+        (&[], &["*", "''"], false),
+        (&[""], &["''"], true),
+        (&["a"], &[], false),
+    ];
+    check_rows(rows, |(subject, patterns, expected)| {
+        let texts: Vec<Text> = patterns.iter().map(|text| pattern(text)).collect();
+        let found = matches_any(&bytes(subject), &texts);
+        (found != *expected).then(|| format!("{subject:?} on {patterns:?}: {found}"))
     });
 }
 

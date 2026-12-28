@@ -313,7 +313,7 @@ impl<'a> Parser<'a> {
         let mut words = None;
         if self.scanner.keyword()? == Some(b"in") {
             self.scanner.at += b"in".len();
-            words = Some(self.words()?);
+            words = Some(self.lines_of_words()?);
         }
         self.expect(b')')?;
         Ok(Command::For { name, words, body: self.body()? })
@@ -476,18 +476,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Read words with `^` between them, or where one is free.
+    /// Read words with `^` between them, or where one is free: before anything but a `(`
+    /// that no white space comes before.
     fn argument(&mut self) -> Result<Word> {
-        let (first, mut takes_caret) = self.nested(Self::part)?;
-        let mut parts = vec![first];
-        while self.skip_caret()?
-            || takes_caret
-                && (matches!(self.scanner.peek()?, b'$' | b'\'' | b'`')
-                    || self.scanner.is_at_word()?)
-        {
-            let part;
-            (part, takes_caret) = self.nested(Self::part)?;
-            parts.push(part);
+        let mut parts = vec![self.nested(Self::part)?];
+        while self.skip_caret()? || self.scanner.peek()? != b'(' && self.is_at_argument()? {
+            parts.push(self.nested(Self::part)?);
         }
         match parts.pop() {
             Some(only) if parts.is_empty() => Ok(only),
@@ -510,65 +504,71 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
-    /// Read a word between carets.  Also say whether it ends in a quoted or unquoted
-    /// word, which is what a free caret comes after.
-    fn part(&mut self) -> Result<(Word, bool)> {
+    /// Read a word between carets.
+    fn part(&mut self) -> Result<Word> {
         let byte = self.scanner.peek()?;
         match byte {
-            b'\'' => Ok((Word::Literal(Literal::quoted(self.scanner.quoted()?)), true)),
+            b'\'' => Ok(Word::Literal(Literal::quoted(self.scanner.quoted()?))),
             b'$' => self.variable(),
             b'`' => {
                 self.scanner.at += 1;
                 self.expect(b'{')?;
-                Ok((Word::Backquote(self.list(Close::Brace)?), false))
+                Ok(Word::Backquote(self.list(Close::Brace)?))
             }
             b'(' => {
                 self.scanner.at += 1;
-                Ok((Word::List(self.list_of_words()?), false))
+                let words = self.lines_of_words()?;
+                self.expect(b')')?;
+                Ok(Word::List(words))
             }
             b'<' | b'>' if self.is_at_pipe_name()? => {
                 self.scanner.at += 2;
                 let end = if byte == b'<' { End::Output } else { End::Input };
-                Ok((Word::PipeName(end, self.list(Close::Brace)?), false))
+                Ok(Word::PipeName(end, self.list(Close::Brace)?))
             }
             _ => {
                 let Some(word) = Literal::unquoted(self.scanner.unquoted()?) else {
                     return Err(self.unexpected()?);
                 };
-                Ok((Word::Literal(word), true))
+                Ok(Word::Literal(word))
             }
         }
     }
 
-    /// Read words and the `)` after them.
-    fn list_of_words(&mut self) -> Result<Vec<Word>> {
-        self.scanner.skip_lines()?;
-        let words = self.words()?;
-        self.expect(b')')?;
-        Ok(words)
+    /// Read the words in parentheses, which may be on several lines.
+    fn lines_of_words(&mut self) -> Result<Vec<Word>> {
+        let mut words = Vec::new();
+        loop {
+            self.scanner.skip_lines()?;
+            if !self.is_at_argument()? {
+                return Ok(words);
+            }
+            words.push(self.argument()?);
+        }
     }
 
     /// Read a `$` and what goes with it.
-    fn variable(&mut self) -> Result<(Word, bool)> {
+    fn variable(&mut self) -> Result<Word> {
         self.scanner.at += 1;
         let operator = self.scanner.peek()?;
         self.scanner.at += usize::from(matches!(operator, b'#' | b'"'));
-        let (name, takes_caret) = match self.scanner.peek()? {
+        let name = match self.scanner.peek()? {
             b'$' | b'\'' | b'(' | b'`' => self.nested(Self::part)?,
             _ => match Literal::unquoted(self.scanner.name()?) {
-                Some(name) => (Word::Literal(name), true),
+                Some(name) => Word::Literal(name),
                 None => return Err(self.scanner.error("missing variable name")),
             },
         };
         let name = Box::new(name);
         match operator {
-            b'#' => Ok((Word::Count(name), takes_caret)),
-            b'"' => Ok((Word::Joined(name), takes_caret)),
+            b'#' => Ok(Word::Count(name)),
+            b'"' => Ok(Word::Joined(name)),
             _ if self.scanner.skip(b'(')? => {
-                let subscripts = Some(self.list_of_words()?);
-                Ok((Word::Variable { name, subscripts }, false))
+                let subscripts = Some(self.words()?);
+                self.expect(b')')?;
+                Ok(Word::Variable { name, subscripts })
             }
-            _ => Ok((Word::Variable { name, subscripts: None }, takes_caret)),
+            _ => Ok(Word::Variable { name, subscripts: None }),
         }
     }
 }
