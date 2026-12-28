@@ -162,3 +162,18 @@ as files (`#u`) and the device that serves input to programs (`#i`). A program,
 reports into keys and moves. Plan 9 has the same split. What a stranger's
 device sends is thus parsed outside the kernel. The cost is that a USB keyboard
 does nothing until user space runs; the header UART's console works before.
+
+## 26. A disk is open for writing once
+
+2026-12-28, M7-T5. A second open of `#S/sdN/data` for writing fails with
+`file in use`, whoever asks; reads are free. Plan 9 allows it. Two file
+servers of one disk destroy its files, and a program can't tell that another
+has the disk. The copies of one descriptor still write together.
+
+## 27. The home is on the disk, at `/n/disk/usr/none`
+
+2026-12-28, M7-T5. `init` repairs and mounts the first disk that has a file
+system on `/n/disk`, and makes `usr/none` there, after Plan 9's `/usr/$user`.
+It always repairs: a repair that finds nothing changes nothing, and a disk that
+can't be repaired is left alone and not mounted. Without a disk the home is
+`/tmp`. A blank disk is not formatted: that takes `diskfs -f`.
