@@ -11,6 +11,31 @@ Updated: 2026-12-28
 - On the board: `r9-spike1` at 92e6998, windows and the shell's typed boot check included, passed `netboot --reboot --expect spike/boot-expect/raspi4b.txt` on the Pi 500+ on 2026-12-28.
 - Waiting on Graham: nothing.
 
+## M7-T4 on 2026-12-28, before the build machine was rebooted
+
+This is newer than `checkpoints/M7-T4.md` on the branch.
+
+- Worktree `../m7-t4-diskserver`, branch `spike/m7-t4-diskserver`: 1e87594 is
+  the file server on the merged driver. On top are the independent
+  reviewer's fixes, NOT committed and perhaps unfinished. Look for
+  `spike/reviews/M7-T4.md` there; without a verdict in it, the review is
+  to be finished or done again.
+- Worktree `../m7-t4-sd0`, branch `spike/m7-t4-sd0`: 65433ad, on 1e87594,
+  serves a file system from a second virtio disk in the `virt-8g` boot check.
+  To merge into the file server branch.
+- On 1e87594: boot checks ok on the three machines; `memfs` and
+  `fileserver` suites 100 of 100; Miri ok on `memfs`, `fileserver` and
+  `diskfs`. The `diskfs` suite's 100 runs were not finished: one run takes 12 s with
+  all processors, and ten at once overload the machine.
+- It adds 2.5 s to a boot on `raspi4b`.
+- All command checks: 6.3 s in memory; on a virtio disk 31.3 s, 28.5 s
+  without a flush a block, 26.1 s with flushes free on the host (one run
+  each). Flushing is not the main cost, so it stays. Proposed: no
+  block cache in T4; S-29 keeps it.
+- Next: finish the review, merge the two branches, gate, stress (60
+  `virt-8g`, 40 `virt`, 20 `raspi4b`), merge; then a board check, for which
+  Graham reconnects the Pi, and T8.
+
 ## How to resume
 
 Read `PLAN.md`, `PROCESS.md`, then the current milestone file. `git log
