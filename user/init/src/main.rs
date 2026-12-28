@@ -1,9 +1,9 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
 //! the brk, heap, sleep, nsec, preemption, tick, stat, boot archive, pipe,
-//! environment, descriptor device, posted file, process device and name-space
-//! checks — each leaving the data segment where it found it — then forks four
-//! children — one exits `one`, one `two`, one first writes a value to a
+//! environment, descriptor device, posted file, process device, `ramfs` and
+//! name-space checks — each but that of `ramfs`, which allocates, leaving the
+//! data segment where it found it — then forks four children — one exits `one`, one `two`, one first writes a value to a
 //! static, forks a grandchild that reads the static, checks it sees the
 //! value the fork copied, changes its own copy of it, and exits `ok`, so
 //! the third exits `three` only if its grandchild exited `ok`, and a fourth
@@ -20,6 +20,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
+
+mod ramfs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -105,7 +107,7 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 11] = [
+const BOOT_PROGRAMS: [&str; 12] = [
     "bind",
     "cat",
     "echo",
@@ -115,6 +117,7 @@ const BOOT_PROGRAMS: [&str; 11] = [
     "kill",
     "mount",
     "ps",
+    "ramfs",
     "screentest",
     "unmount",
 ];
@@ -157,6 +160,7 @@ extern "C" fn main() {
     check_srv();
     let own = check_proc();
     check_ps_and_kill(own);
+    ramfs::check();
     check_namespace();
     check_watchdog();
     check_pci();
@@ -1482,7 +1486,8 @@ fn check_pipe_table_runs_out() {
 /// init: it awaits all four children, in whatever order they finish, and,
 /// having the four wait messages the children exit with, each from its own
 /// pid, echoes the console lines back and exits `init: 4 children ok`;
-/// else it exits a message that says what it got.
+/// else it exits a message that says what it got.  The server on `/tmp` ends
+/// first.
 fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
     let mut bufs = [[0u8; AWAIT_BUF_LEN]; 4];
     let mut matched = 0u8;
@@ -1516,6 +1521,7 @@ fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
         libr9::exits(core::str::from_utf8(&got[..got_len]).unwrap_or("<invalid utf-8>"))
     }
     echo_lines();
+    ramfs::end();
     libr9::exits("init: 4 children ok")
 }
 

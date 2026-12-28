@@ -1,0 +1,238 @@
+//! The checks of `ramfs`, a file server in user space, on `/tmp`, and what is
+//! left there for the checks that follow.  Each prints a line, or has a command
+//! print one.
+
+use super::*;
+
+/// The bytes of the file that takes many messages.
+const LARGE: usize = 100 * 1024;
+
+/// The bytes of the file each of two processes writes at once with the other.
+const SHARED: usize = 48 * 1024;
+
+/// The bytes one read or write of those files asks for, which is no divisor of
+/// what a message holds.
+const PIECE: usize = 5000;
+
+/// Run every check.  A `ramfs` is mounted on `/tmp` after them, for [`end`].
+pub fn check() {
+    run("/boot/bin/ramfs", &["-s"], "usage");
+    run("/boot/bin/ramfs", &[], "");
+    check_file();
+    check_directory();
+    check_remove();
+    check_large_file();
+    check_cat();
+    check_exec();
+    check_two_writers();
+    check_ends_with_name_space();
+    check_posted();
+    run("/boot/bin/ramfs", &["/tmp"], "");
+}
+
+/// Unmount `/tmp` and wait until its server has ended.
+pub fn end() {
+    run("/boot/bin/unmount", &["/tmp"], "");
+    wait_for_servers(&[]);
+}
+
+/// End init, saying that `what` went wrong, unless `is_right`.
+fn expect(is_right: bool, what: &str) {
+    if !is_right {
+        libr9::eprintln!("init: ramfs: {what}");
+        libr9::exits("init: a check of ramfs failed");
+    }
+}
+
+/// The byte at `at` of a file made from `seed`.
+fn pattern(at: usize, seed: usize) -> u8 {
+    ((at + seed) % 251) as u8
+}
+
+/// Make the file `path` with `data` in it.
+fn write_file(path: &str, data: &[u8]) {
+    let made = libr9::create(path, libr9::OWRITE, 0o644);
+    let is_written = made.is_some_and(|fd| {
+        data.chunks(PIECE).all(|piece| libr9::write_all(fd, piece)) && libr9::close(fd)
+    });
+    expect(is_written, "a file was not written");
+}
+
+/// All that the file `path` holds.
+fn read_file(path: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut piece = [0; PIECE];
+    let Some(fd) = libr9::open(path, libr9::OREAD) else {
+        libr9::exits("init: a file of ramfs did not open")
+    };
+    while let Some(n) = libr9::read(fd, &mut piece) {
+        if n == 0 {
+            expect(libr9::close(fd), "a close failed");
+            return data;
+        }
+        data.extend_from_slice(&piece[..n]);
+    }
+    libr9::exits("init: a read of a file of ramfs failed")
+}
+
+/// A file is there with its bytes, its length, its permissions and its name, and
+/// not when it was never made.
+fn check_file() {
+    write_file("/tmp/note", b"a note\n");
+    expect(read_file("/tmp/note") == b"a note\n", "a file read back wrong");
+    let mut buf = [0; STAT_BUF_LEN];
+    let len = libr9::stat("/tmp/note", &mut buf).unwrap_or(0);
+    let is_right = libr9::Stat::decode(&buf[..len])
+        .is_ok_and(|stat| (stat.name, stat.length, stat.mode) == ("note", 7, 0o644));
+    expect(is_right, "the stat of a file was wrong");
+    let missing = libr9::open("/tmp/none", libr9::OREAD);
+    expect(missing.is_none() && last_error_is("file does not exist"), "a missing file opened");
+    libr9::println!("ramfs: file ok");
+}
+
+/// A directory with three files lists them all, one record to a read.
+fn check_directory() {
+    let made = libr9::create("/tmp/dir", libr9::OREAD, libr9::DMDIR | 0o755);
+    expect(made.is_some_and(libr9::close), "a directory was not made");
+    for path in ["/tmp/dir/one", "/tmp/dir/two", "/tmp/dir/three"] {
+        write_file(path, path.as_bytes());
+    }
+    let mut names = Vec::new();
+    let mut buf = [0; ONE_RECORD_LEN];
+    let dir = libr9::open("/tmp/dir", libr9::OREAD).unwrap_or(BAD_FD);
+    let count = libr9::read_dir(dir, &mut buf, |stat| names.push(String::from(stat.name)));
+    expect(count == Some(3) && libr9::close(dir), "a directory was not read");
+    expect(names == ["one", "two", "three"], "a directory listed the wrong files");
+    libr9::println!("ramfs: directory ok");
+}
+
+/// A file is removed, and a directory only once it is empty.
+fn check_remove() {
+    let is_refused = !libr9::remove("/tmp/dir") && last_error_is("directory not empty");
+    expect(is_refused, "a directory with files was removed");
+    for path in ["/tmp/dir/two", "/tmp/dir/one", "/tmp/dir/three", "/tmp/dir"] {
+        expect(libr9::remove(path), "a remove failed");
+        expect(libr9::open(path, libr9::OREAD).is_none(), "a removed file opened");
+    }
+    check_lists("/tmp", &["note"]);
+    libr9::println!("ramfs: remove ok");
+}
+
+/// A file of many messages reads back whole.
+fn check_large_file() {
+    let data: Vec<u8> = (0..LARGE).map(|at| pattern(at, 0)).collect();
+    write_file("/tmp/large", &data);
+    expect(read_file("/tmp/large") == data, "a large file read back wrong");
+    expect(libr9::remove("/tmp/large"), "the remove of a large file failed");
+    libr9::println!("ramfs: large file ok");
+}
+
+/// `cat` prints a file.
+fn check_cat() {
+    write_file("/tmp/note", b"ramfs: cat ok\n");
+    run("/boot/bin/cat", &["/tmp/note"], "");
+}
+
+/// A program copied there runs from there.
+fn check_exec() {
+    let program = read_file("/boot/bin/echo");
+    write_file("/tmp/echo", &program);
+    expect(read_file("/tmp/echo") == program, "the copy of a program was wrong");
+    run("/tmp/echo", &["ramfs: exec ok"], "");
+    expect(libr9::remove("/tmp/echo"), "the remove of a program failed");
+}
+
+/// Two processes write a file each at the same time, and read it back.
+fn check_two_writers() {
+    let paths = ["/tmp/first", "/tmp/second"];
+    for (seed, path) in paths.into_iter().enumerate() {
+        match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+            Some(libr9::Forked::Child) => {
+                let data: Vec<u8> = (0..SHARED).map(|at| pattern(at, seed)).collect();
+                write_file(path, &data);
+                libr9::exits(if read_file(path) == data { "ok" } else { "wrong bytes" })
+            }
+            Some(libr9::Forked::Parent(_)) => {}
+            None => libr9::exits("init: the fork of a writer failed"),
+        }
+    }
+    for _ in paths {
+        let mut buf = [0; AWAIT_BUF_LEN];
+        let msg = libr9::await_child(&mut buf);
+        expect(msg.is_some_and(|msg| exited_with(msg, "ok")), "a writer failed");
+    }
+    for (seed, path) in paths.into_iter().enumerate() {
+        let data = read_file(path);
+        let is_right = data.iter().enumerate().all(|(at, &byte)| byte == pattern(at, seed));
+        expect(data.len() == SHARED && is_right, "two writers mixed their files");
+        expect(libr9::remove(path), "the remove of a writer's file failed");
+    }
+    libr9::println!("ramfs: two writers ok");
+}
+
+/// The server of a mount in a name space of its own ends with the last process
+/// there, though nothing was unmounted.
+fn check_ends_with_name_space() {
+    let before = servers();
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
+        Some(libr9::Forked::Child) => {
+            run("/boot/bin/ramfs", &["/mnt"], "");
+            write_file("/mnt/note", b"private");
+            libr9::exits(if servers().len() == before.len() + 1 { "ok" } else { "no server" })
+        }
+        Some(libr9::Forked::Parent(_)) => {}
+        None => libr9::exits("init: the fork for a private ramfs failed"),
+    }
+    let mut buf = [0; AWAIT_BUF_LEN];
+    let msg = libr9::await_child(&mut buf);
+    expect(msg.is_some_and(|msg| exited_with(msg, "ok")), "a private ramfs failed");
+    wait_for_servers(&before);
+    libr9::println!("ramfs: private mount ok");
+}
+
+/// A server that is posted does not keep the one on `/tmp`, which ends when it is
+/// unmounted.  The posted one is mounted with the `mount` command, keeps its
+/// files until it is mounted again, and ends when it is neither mounted nor
+/// posted.
+fn check_posted() {
+    let first = servers();
+    run("/boot/bin/ramfs", &["-s", "ram"], "");
+    let posted: Vec<u64> = servers().into_iter().filter(|pid| !first.contains(pid)).collect();
+    expect(first.len() == 1 && posted.len() == 1, "there were not two servers");
+    run("/boot/bin/unmount", &["/tmp"], "");
+    wait_for_servers(&posted);
+    expect(libr9::open("/tmp/note", libr9::OREAD).is_none(), "a file outlived its server");
+    libr9::println!("ramfs: unmount ok");
+
+    run("/boot/bin/mount", &["-c", "/srv/ram", "/mnt"], "");
+    write_file("/mnt/note", b"ramfs: posted ok\n");
+    run("/boot/bin/unmount", &["/mnt"], "");
+    run("/boot/bin/mount", &["/srv/ram", "/mnt"], "");
+    expect(libr9::remove("/srv/ram"), "the remove of the post failed");
+    expect(servers() == posted, "a mounted server ended");
+    run("/boot/bin/cat", &["/mnt/note"], "");
+    run("/boot/bin/unmount", &["/mnt"], "");
+    wait_for_servers(&[]);
+}
+
+/// The pids of the processes called `ramfs`, which are servers when no command is
+/// running.
+fn servers() -> Vec<u64> {
+    let mut pids = Vec::new();
+    let mut buf = [0; STAT_BUF_LEN];
+    let dir = libr9::open("/proc", libr9::OREAD).unwrap_or(BAD_FD);
+    let read = libr9::read_dir(dir, &mut buf, |stat| pids.extend(stat.name.parse::<u64>()));
+    expect(read.is_some() && libr9::close(dir), "/proc was not read");
+    let is_server =
+        |pid: &u64| process(*pid, &mut [0; PROC_BUF_LEN]).is_some_and(|(name, ..)| name == "ramfs");
+    pids.retain(is_server);
+    pids
+}
+
+/// Wait until the only servers are those in `want`.  One that never ends holds up
+/// the boot, which then fails its check.
+fn wait_for_servers(want: &[u64]) {
+    while servers() != want {
+        libr9::sleep(1);
+    }
+}

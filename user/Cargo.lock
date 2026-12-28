@@ -64,6 +64,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "memfs"
+version = "0.1.0"
+dependencies = [
+ "ninep",
+]
+
+[[package]]
 name = "mount"
 version = "0.1.0"
 dependencies = [
@@ -79,6 +86,14 @@ name = "ps"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "ramfs"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "memfs",
 ]
 
 [[package]]

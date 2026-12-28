@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["libr9", "init", "echo", "cat", "bind", "unmount", "mount", "ps", "kill", "screentest", "fbtext", "fbflip"]
+members = ["libr9", "init", "echo", "cat", "bind", "unmount", "mount", "ps", "kill", "ramfs", "screentest", "fbtext", "fbflip"]
 
 # The embedded ELF is loaded and run as it is: no debug info and no
 # symbol table, so the kernel image does not carry them per program.
