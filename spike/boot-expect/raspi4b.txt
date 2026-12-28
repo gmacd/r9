@@ -1,6 +1,7 @@
 main9: started
 gic: self-test ok
 timer: self-test ok
+!pci:
 r9 from the Internet
 console: ready
 sched: self-test ok
