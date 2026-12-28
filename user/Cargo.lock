@@ -45,6 +45,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed"
+version = "0.1.0"
+dependencies = [
+ "regexp",
+]
+
+[[package]]
+name = "ed-cmd"
+version = "0.1.0"
+dependencies = [
+ "ed",
+ "libr9",
+]
+
+[[package]]
 name = "fbflip"
 version = "0.1.0"
 dependencies = [

@@ -714,9 +714,9 @@ pub(crate) fn take_notes_for_test(pid: Pid) {
     drop(old);
 }
 
-/// Whether the live process `pid` is marked to die.
+/// Whether [`kill`] has marked the live process `pid` to die.
 #[cfg(test)]
-pub(crate) fn is_dying_for_test(pid: Pid) -> bool {
+pub(crate) fn is_killed_for_test(pid: Pid) -> bool {
     info::with_live(pid, |proc| Ok(proc.dying)).expect("the process lives")
 }
 

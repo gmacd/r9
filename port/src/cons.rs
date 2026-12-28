@@ -1,43 +1,47 @@
-//! The console device `#c`: the files `cons`, `null` and `zero`.  `cons`
-//! is the cooked line discipline over the console input queue: input is
-//! echoed as it is typed, backspace erases, `^U` kills the line, `^D` at
-//! the start of a line is the end of the file, and a read returns one
-//! line at a time, sleeping until one arrives, while a write prints.
-//! `null` reads the end of the file and discards writes; `zero` reads
-//! zeros and discards writes.
+//! The console device `#c`, after Plan 9's `cons(3)`.  It also serves its own root
+//! directory, the one `#c` attaches to and the boot name space binds onto `/dev`.
 //!
-//! The console also serves its own root directory, the one `#c` attaches
-//! to and the boot name-space binds onto `/dev`: the directory's stat is
-//! named with the last component of the Chan's name and carries the
-//! directory bits, and a read of it lists the three files.
+//! - `cons`: a read gives a line typed at the terminal, sleeping until there is one, as
+//!   [`crate::devcons`] says, and a write prints.
+//! - `consctl`, which is only written: `rawon` puts the console in raw mode, in which a
+//!   read of `cons` gives bytes as they are typed, until `rawoff` is written to the same
+//!   open file or that is closed.  The mode lasts while any open file asks for it.
+//!   `notegroup`, r9's own, has the interrupt key send its note to the note group the
+//!   writer is in then.
+//! - `pid` and `ppid`: the pid of the process that reads, and of its parent, or 0 when
+//!   that has gone.  It is a decimal number and nothing after it.
+//! - `time`: the seconds and the nanoseconds since the epoch, the ticks of the monotonic
+//!   clock and how many of them a second has.  They are decimal, the first right-aligned
+//!   in 11 columns and the others in 21, each with a blank after it.  A decimal number
+//!   written to it sets the seconds, which anybody may.  Until then the machine's clock,
+//!   if [`set_time`] was given one, says what the time is, and else it is since boot.
+//! - `null` reads as the end of the file, and `zero` as zeros, and both take any write.
 //!
-//! A write prints the valid UTF-8 prefix of its bytes and returns the
+//! A write to `cons` prints the valid UTF-8 prefix of its bytes and returns the
 //! prefix's length: bytes that are not valid UTF-8 are not printed, and
 //! the writer is told how many of its bytes went out.  The bytes go out
 //! [`WRITE_CHUNK`] at a time, so interrupts are not masked for the length of a
 //! long write, and a qlock held across the whole write keeps another
-//! process's write out of the middle of it.  The kernel's own prints do not
-//! take the qlock, since they come from interrupt handlers too, so one can
+//! process's write out of the middle of it.  The kernel's own prints and the echo do
+//! not take the qlock, since they come from interrupt handlers too, so one can
 //! land between two chunks.
-//!
-//! The discipline holds one line in one global buffer, and a qlock
-//! serialises readers: the read path holds the qlock for the length of
-//! one read, so one reader at a time cooks and takes lines, and a second
-//! reader waits for it instead of mixing its lines into the first's or
-//! panicking on the input queue's single sleeper.  A line longer than
-//! [`LINE_LEN`] bytes keeps its first [`LINE_LEN`] bytes.
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED};
-use crate::devcons;
-use crate::mcslock::IrqLock;
+use crate::chan::{Chan, Node, Private, QTDIR, Qid};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Text};
+use crate::devcons::{self, RawHold};
+use crate::proc;
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The console device: the files of `#c`.
 pub struct Console;
+
+/// The error string for a message `consctl` does not know.
+pub const ERR_BADCTL: &str = "bad console control message";
 
 /// The qid of the console's root directory: the directory `#c` attaches
 /// to and the boot name-space binds onto `/dev`.  Its path number is the
@@ -56,19 +60,27 @@ pub const NULL_PATH: u64 = 2;
 /// The path number of the console's `zero` file.
 pub const ZERO_PATH: u64 = 3;
 
-/// The most children the console's root directory holds.
-pub const CHILDREN_MAX: usize = 3;
+/// The path numbers of the other files.
+const CONSCTL_PATH: u64 = 4;
+const PID_PATH: u64 = 5;
+const PPID_PATH: u64 = 6;
+const TIME_PATH: u64 = 7;
 
 /// The console's files, by the qid the device gives them and their
 /// names: the one list the walk, the stat and the directory read share.
-const CONSOLE_CHILDREN: [(Qid, &str); CHILDREN_MAX] = [
-    (Qid { path: CONS_PATH, version: 0, ty: 0 }, "cons"),
-    (Qid { path: NULL_PATH, version: 0, ty: 0 }, "null"),
-    (Qid { path: ZERO_PATH, version: 0, ty: 0 }, "zero"),
+const CONSOLE_CHILDREN: [(Qid, &str); 7] = [
+    file(CONS_PATH, "cons"),
+    file(NULL_PATH, "null"),
+    file(ZERO_PATH, "zero"),
+    file(CONSCTL_PATH, "consctl"),
+    file(PID_PATH, "pid"),
+    file(PPID_PATH, "ppid"),
+    file(TIME_PATH, "time"),
 ];
 
-/// The most bytes a cooked line holds, not counting its terminator.
-pub const LINE_LEN: usize = 256;
+const fn file(path: u64, name: &str) -> (Qid, &str) {
+    (Qid { path, version: 0, ty: 0 }, name)
+}
 
 /// The most bytes of a write that go out in one hold of the console lock,
 /// which masks interrupts.  At 115200 baud this many take 1.4 ms, or twice that
@@ -76,12 +88,57 @@ pub const LINE_LEN: usize = 256;
 /// when it is an eighth full, has room for another 2.4 ms of input.
 const WRITE_CHUNK: usize = 16;
 
-/// The bytes the discipline acts on: backspace erases, `^U` kills the
-/// line, `^D` ends the file at the start of a line, and a newline ends
-/// the line.
-const ERASE: u8 = 0x7f;
-const KILL: u8 = 0x15;
-const EOF: u8 = 0x04;
+/// The nanoseconds in a second.
+const SECOND: u64 = 1_000_000_000;
+
+/// The time since the epoch when the monotonic clock was 0, in nanoseconds.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Set the time to `seconds` since the epoch.  Its nanoseconds must fit in an `i64`.
+pub fn set_time(seconds: u64) -> crate::Result<()> {
+    let now = seconds.checked_mul(SECOND).filter(|&now| now <= i64::MAX as u64);
+    let epoch = now.ok_or(ERR_BADARG)?.wrapping_sub(crate::arch::monotonic_ns());
+    EPOCH.store(epoch, Ordering::Relaxed);
+    Ok(())
+}
+
+/// What `time` reads as.
+fn time() -> Text<78> {
+    let ticks = crate::arch::monotonic_ns();
+    let now = EPOCH.load(Ordering::Relaxed).wrapping_add(ticks);
+    Text::format(format_args!("{:>11} {now:>21} {ticks:>21} {SECOND:>21} ", now / SECOND))
+}
+
+/// The number `text` is, in decimal digits and nothing else.
+fn decimal(text: &[u8]) -> crate::Result<u64> {
+    let digits = text.iter().all(u8::is_ascii_digit).then_some(text);
+    let number = digits.and_then(|text| core::str::from_utf8(text).ok()?.parse().ok());
+    number.ok_or(ERR_BADARG)
+}
+
+/// The process that uses the device.
+fn caller() -> crate::Result<proc::Info> {
+    proc::info(proc::up().ok_or(ERR_UNSUPPORTED)?)
+}
+
+/// Do what the message in `buf`, written to the `consctl` that `chan` is, says.
+fn control(chan: &Chan, buf: &[u8]) -> crate::Result<()> {
+    let Private::Console(hold) = chan.private() else {
+        return Err(ERR_UNSUPPORTED);
+    };
+    match buf.trim_ascii() {
+        b"rawon" => hold.set(true),
+        b"rawoff" => hold.set(false),
+        b"notegroup" => devcons::set_note_group(proc::note::group(caller()?.pid)?),
+        _ => return Err(ERR_BADCTL),
+    }
+    Ok(())
+}
+
+/// `n` as text.
+fn number(n: usize) -> Text<20> {
+    Text::format(format_args!("{n}"))
+}
 
 impl Dev for Console {
     /// The console has one root and takes no attach spec.
@@ -113,17 +170,34 @@ impl Dev for Console {
     }
 
     /// The files have no length to cut, so `OTRUNC`, which a create of a file
-    /// that exists asks for, does nothing to them.
+    /// that exists asks for, does nothing to them.  A file that only gives is opened to
+    /// read, and `consctl` to write.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if chan.qid().is_dir() {
             dev::open_directory(mode)?;
-        } else if !matches!(mode & !OTRUNC, OREAD | OWRITE | ORDWR) {
+            return Ok(chan);
+        }
+        let is_right = match chan.qid().path {
+            CONSCTL_PATH => mode & !OTRUNC == OWRITE,
+            PID_PATH | PPID_PATH => mode == OREAD,
+            _ => matches!(mode & !OTRUNC, OREAD | OWRITE | ORDWR),
+        };
+        if !is_right {
             return Err(ERR_BADARG);
+        }
+        if chan.qid().path == CONSCTL_PATH {
+            let hold = Arc::try_new(RawHold::default()).map_err(|_| ERR_NOMEM)?;
+            chan.set_private(Private::Console(hold));
         }
         Ok(chan)
     }
 
-    fn close(&self, _chan: &Chan) -> crate::Result<()> {
+    /// An open `consctl` that goes, as with the last process that has it, no longer
+    /// holds the console raw.
+    fn close(&self, chan: &Chan) -> crate::Result<()> {
+        if let Private::Console(hold) = chan.private() {
+            hold.set(false);
+        }
         Ok(())
     }
 
@@ -132,13 +206,16 @@ impl Dev for Console {
             return dev::read_records(dev::CONSOLE, offset, buf, &CONSOLE_CHILDREN);
         }
         match chan.qid().path {
-            CONS_PATH => cons_read(buf),
+            CONS_PATH => devcons::read(buf),
             NULL_PATH => Ok(0),
             ZERO_PATH => {
                 buf.fill(0);
                 Ok(buf.len())
             }
-            _ => Err(ERR_NOENT),
+            PID_PATH => Ok(number(caller()?.pid).read_at(offset, buf)),
+            PPID_PATH => Ok(number(caller()?.parent).read_at(offset, buf)),
+            TIME_PATH => Ok(time().read_at(offset, buf)),
+            _ => Err(ERR_UNSUPPORTED),
         }
     }
 
@@ -157,122 +234,12 @@ impl Dev for Console {
                 Ok(text.len())
             }
             NULL_PATH | ZERO_PATH => Ok(buf.len()),
-            _ => Err(ERR_NOENT),
+            CONSCTL_PATH => control(chan, buf).map(|()| buf.len()),
+            TIME_PATH => set_time(decimal(buf.trim_ascii())?).map(|()| buf.len()),
+            _ => Err(ERR_UNSUPPORTED),
         }
     }
 }
-
-/// One byte from the console input, cooked into the line the discipline
-/// holds.
-fn cook(b: u8) {
-    match b {
-        b'\n' | b'\r' => {
-            let full = LINE.with(|line| {
-                if line.len == 0 {
-                    return false;
-                }
-                if line.len < LINE_LEN {
-                    line.buf[line.len] = b'\n';
-                    line.len += 1;
-                }
-                true
-            });
-            if full {
-                echo(b'\n');
-            }
-        }
-        ERASE => {
-            let erased = LINE.with(|line| {
-                if line.len > 0 {
-                    line.len -= 1;
-                    true
-                } else {
-                    false
-                }
-            });
-            if erased {
-                echo(b'\x08');
-                echo(b' ');
-                echo(b'\x08');
-            }
-        }
-        KILL => {
-            LINE.with(|line| line.len = 0);
-        }
-        EOF => {
-            LINE.with(|line| {
-                if line.len == 0 {
-                    line.eof = true;
-                }
-            });
-        }
-        b => {
-            LINE.with(|line| {
-                if line.len < LINE_LEN {
-                    line.buf[line.len] = b;
-                    line.len += 1;
-                }
-            });
-            echo(b);
-        }
-    }
-}
-
-/// Echo one byte of input back to the console.
-fn echo(b: u8) {
-    devcons::print(format_args!("{}", b as char));
-}
-
-/// Read into `buf` from the console: the line the discipline holds, once
-/// a newline ends it — or the discipline holds as much as a line takes,
-/// since a longer line keeps only its first [`LINE_LEN`] bytes — cooking
-/// bytes from the input queue and sleeping until one arrives; zero when
-/// `^D` ended the file at the start of a line.  The read holds the
-/// qlock [`READERS`] for its whole length, so one reader at a time cooks
-/// and takes lines and a second reader waits for it instead of panicking
-/// on the input queue's single sleeper.  A read that is interrupted, while it waits
-/// for its turn, for input, or before it takes a line that is there, takes nothing:
-/// the line, or what was typed of it, stays for the next.
-fn cons_read(buf: &mut [u8]) -> crate::Result<usize> {
-    READERS.with_interruptible(|_| {
-        loop {
-            crate::proc::check_interrupted()?;
-            let complete = LINE.with(|line| {
-                line.len > 0 && (line.buf[line.len - 1] == b'\n' || line.len == LINE_LEN)
-            });
-            if complete {
-                let n = LINE.with(|line| {
-                    let n = line.len.min(buf.len());
-                    buf[..n].copy_from_slice(&line.buf[..n]);
-                    line.buf.copy_within(n..line.len, 0);
-                    line.len -= n;
-                    n
-                });
-                return Ok(n);
-            }
-            if LINE.with(|line| core::mem::replace(&mut line.eof, false)) {
-                return Ok(0);
-            }
-            cook(devcons::getb()?);
-        }
-    })
-}
-
-/// The line the discipline holds: its bytes, how many it holds, and the
-/// end of the file `^D` set at the start of a line.
-struct Line {
-    buf: [u8; LINE_LEN],
-    len: usize,
-    eof: bool,
-}
-
-static LINE: IrqLock<Line> = IrqLock::new("line", Line { buf: [0; LINE_LEN], len: 0, eof: false });
-
-/// The qlock that serialises console readers, held for the length of one
-/// read: a reader cooks and takes lines under it, and a second reader
-/// waits on it instead of mixing its lines into the first's or panicking
-/// on the input queue's single sleeper.
-static READERS: QLock<()> = QLock::new(());
 
 /// The qlock that serialises console writers, held for the length of one
 /// write.
@@ -281,16 +248,7 @@ static WRITERS: QLock<()> = QLock::new(());
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::chan::QTDIR;
-
-    /// A reset of the held line, for the tests that cook into it.
-    pub(crate) fn reset() {
-        LINE.with(|line| {
-            line.buf = [0; LINE_LEN];
-            line.len = 0;
-            line.eof = false;
-        });
-    }
+    use crate::devcons::tests::type_keys;
 
     /// A UART that records the bytes written to it.
     struct Recorder(std::sync::Mutex<Vec<u8>>);
@@ -316,142 +274,245 @@ pub(crate) mod tests {
         crate::mach::mach().current.store(pid, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The bytes of the line the discipline holds.
-    fn held() -> Vec<u8> {
-        LINE.with(|line| line.buf[..line.len].to_vec())
+    /// A Chan for the file `path`, opened with `mode`.
+    fn open(path: u64, mode: u64) -> crate::Result<Arc<Chan>> {
+        let chan = Chan::new(dev::CONSOLE, Qid { path, version: 0, ty: 0 }, b"file");
+        dev::open(chan.expect("there is memory"), mode)
     }
 
-    /// Typed bytes collect into the line, and a newline ends it with the
-    /// newline in it.
+    /// The root is a directory with the name it was reached by, which lists every file
+    /// there is a walk to.
     #[test]
-    fn typed_bytes_form_a_line() {
-        let _lock = crate::proc::lock_for_test();
-        reset();
-        for b in b"ping" {
-            cook(*b);
-        }
-        assert_eq!(held(), b"ping");
-        cook(b'\n');
-        assert_eq!(held(), b"ping\n");
-    }
-
-    /// Backspace erases the last byte, and at the start of a line it
-    /// erases nothing.
-    #[test]
-    fn backspace_erases() {
-        let _lock = crate::proc::lock_for_test();
-        reset();
-        for b in b"pg" {
-            cook(*b);
-        }
-        cook(ERASE);
-        cook(b'i');
-        assert_eq!(held(), b"pi");
-        cook(ERASE);
-        assert_eq!(held(), b"p");
-        cook(ERASE);
-        assert_eq!(held(), b"");
-        cook(ERASE);
-        assert_eq!(held(), b"");
-    }
-
-    /// `^U` kills the whole line.
-    #[test]
-    fn kill_clears_the_line() {
-        let _lock = crate::proc::lock_for_test();
-        reset();
-        for b in b"ping" {
-            cook(*b);
-        }
-        cook(KILL);
-        assert_eq!(held(), b"");
-        cook(b'\n');
-        assert_eq!(held(), b"");
-    }
-
-    /// `^D` at the start of a line is the end of the file, and on a line
-    /// with bytes it leaves the line standing, without its newline.
-    #[test]
-    fn eof_and_flush() {
-        let _lock = crate::proc::lock_for_test();
-        reset();
-        cook(EOF);
-        assert!(LINE.with(|line| line.eof));
-
-        reset();
-        for b in b"ping" {
-            cook(*b);
-        }
-        cook(EOF);
-        assert!(!LINE.with(|line| line.eof));
-        assert_eq!(held(), b"ping");
-    }
-
-    /// An empty line delivers nothing, and a line over the limit keeps
-    /// its first bytes.
-    #[test]
-    fn empty_and_overlong_lines() {
-        let _lock = crate::proc::lock_for_test();
-        reset();
-        cook(b'\n');
-        assert_eq!(held(), b"");
-
-        reset();
-        for _ in 0..(LINE_LEN + 10) {
-            cook(b'a');
-        }
-        assert_eq!(held().len(), LINE_LEN);
-        cook(b'\n');
-        assert_eq!(held().len(), LINE_LEN);
-    }
-
-    /// The console's files answer to their names and to nothing else.
-    #[test]
-    fn the_console_holds_three_files() {
-        let cons = Console;
-        let dev = Chan::new(crate::dev::CONSOLE, Qid { path: 1, version: 0, ty: QTDIR }, b"/dev")
-            .expect("there is memory");
-        assert_eq!(cons.walk(&dev, b"cons").expect("cons").qid.path, CONS_PATH);
-        assert_eq!(cons.walk(&dev, b"null").expect("null").qid.path, NULL_PATH);
-        assert_eq!(cons.walk(&dev, b"zero").expect("zero").qid.path, ZERO_PATH);
-        assert!(cons.walk(&dev, b"nope").is_err());
-    }
-
-    /// The console serves the root's `/dev` as a directory: its stat
-    /// names it `dev` and carries the directory bits, and a read of it
-    /// returns the stat records of `cons`, `null` and `zero` in order,
-    /// a read at an offset starting past the first record returning the
-    /// records after it.
-    #[test]
-    fn the_dev_directory_lists_the_console_files() {
-        let dev = Chan::new(crate::dev::CONSOLE, Qid { path: 1, version: 0, ty: QTDIR }, b"/dev")
-            .expect("there is memory");
-
-        let mut buf = [0u8; 64];
-        let n = Console.stat(&dev, &mut buf).expect("the directory stats");
-        let stat = ninep::Stat::decode(&buf[..n]).expect("the record decodes");
-        assert_eq!(stat.name, "dev");
-        assert_eq!(stat.qid, Qid { path: 1, version: 0, ty: QTDIR });
+    fn the_root_lists_the_files() {
+        let dev = Chan::new(dev::CONSOLE, root_qid(), b"/dev").expect("there is memory");
+        let mut buf = [0; 64];
+        let len = Console.stat(&dev, &mut buf).expect("the directory stats");
+        let stat = ninep::Stat::decode(&buf[..len]).expect("the record decodes");
+        assert_eq!((stat.name, stat.qid), ("dev", root_qid()));
         assert_eq!(stat.mode & ninep::DMDIR, ninep::DMDIR);
 
-        let mut buf = [0u8; 512];
-        let n = Console.read(&dev, 0, &mut buf).expect("the directory reads");
-        let first = ninep::record_len(&buf).expect("a size");
-        assert_eq!(ninep::Stat::decode(&buf[..first]).expect("the first record").name, "cons");
-        let second = first + ninep::record_len(&buf[first..]).expect("a size");
-        assert_eq!(
-            ninep::Stat::decode(&buf[first..second]).expect("the second record").name,
-            "null"
-        );
-        let third = second + ninep::record_len(&buf[second..]).expect("a size");
-        assert_eq!(
-            ninep::Stat::decode(&buf[second..third]).expect("the third record").name,
-            "zero"
-        );
-        assert_eq!(third, n);
+        let mut buf = [0; 1024];
+        let len = Console.read(&dev, 0, &mut buf).expect("the directory reads");
+        let mut at = 0;
+        for name in ["cons", "null", "zero", "consctl", "pid", "ppid", "time"] {
+            let end = at + ninep::record_len(&buf[at..len]).expect("a size");
+            let stat = ninep::Stat::decode(&buf[at..end]).expect("the record decodes");
+            assert_eq!(stat.name, name);
+            assert_eq!(Console.walk(&dev, name.as_bytes()).expect("it is there").qid, stat.qid);
+            at = end;
+        }
+        assert_eq!(at, len);
+        assert!(Console.walk(&dev, b"nope").is_err());
+    }
 
-        let n = Console.read(&dev, first as u64, &mut buf).expect("the directory reads");
-        assert_eq!(ninep::Stat::decode(&buf[..n]).expect("the record decodes").name, "null");
+    /// Each file opens only for what it does.
+    #[test]
+    fn a_file_opens_for_what_it_does() {
+        for (path, right) in [
+            (CONS_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC][..]),
+            (TIME_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC]),
+            (CONSCTL_PATH, &[OWRITE, OWRITE | OTRUNC]),
+            (PID_PATH, &[OREAD]),
+            (PPID_PATH, &[OREAD]),
+        ] {
+            for mode in [OREAD, OWRITE, ORDWR, OWRITE | OTRUNC, OREAD | OTRUNC, 3] {
+                let is_right = right.contains(&mode) || (right.len() == 4 && mode == OTRUNC);
+                assert_eq!(open(path, mode).is_ok(), is_right, "{path} {mode}");
+            }
+        }
+    }
+
+    /// The time has the fields and widths of Plan 9's, a write sets the seconds, and it
+    /// goes on from there.
+    #[test]
+    fn the_time_is_set_and_goes_on() {
+        let _lock = crate::proc::lock_for_test();
+        let file = open(TIME_PATH, ORDWR).expect("it opens");
+        let read = |offset| {
+            let mut buf = [0; 100];
+            let len = dev::read(&file, offset, &mut buf).expect("it reads");
+            String::from_utf8(buf[..len].to_vec()).expect("text")
+        };
+        crate::arch::set_test_monotonic_ns(5 * SECOND);
+        assert_eq!(dev::write(&file, 0, b" 1700000000\n"), Ok(12));
+        crate::arch::set_test_monotonic_ns(6 * SECOND + 7);
+        let want = " 1700000001   1700000001000000007            6000000007            1000000000 ";
+        assert_eq!(read(0), want);
+        assert_eq!(read(70), want[70..]);
+        assert_eq!(read(78), "");
+        assert_eq!(dev::write(&file, 0, b"0"), Ok(1));
+        assert_eq!(read(0)[..34], *"          0                     0 ");
+        assert_eq!(dev::write(&file, 0, b"9223372036"), Ok(10));
+        assert_eq!(read(0)[..34], *" 9223372036   9223372036000000000 ");
+        for bad in [&b""[..], b" ", b"-1", b"+1", b"1x", b"1 2", b"9223372037", &[b'9'; 30]] {
+            assert_eq!(dev::write(&file, 0, bad), Err(ERR_BADARG));
+        }
+        EPOCH.store(0, Ordering::Relaxed);
+        crate::arch::set_test_monotonic_ns(0);
+    }
+
+    /// What a read gets that must not sleep.
+    fn line() -> Vec<u8> {
+        let mut buf = [0; 100];
+        let len = devcons::read(&mut buf).expect("a line");
+        buf[..len].to_vec()
+    }
+
+    /// The console is raw while an open `consctl` asks for it: each counts once, however
+    /// often it asks, and no more once it is closed.
+    #[test]
+    fn the_console_is_raw_while_a_file_asks() {
+        let _lock = crate::proc::lock_for_test();
+        devcons::tests::reset();
+        running_process();
+        let is_raw = || {
+            type_keys(b"x\x08\n");
+            match &line()[..] {
+                b"\n" => false,
+                b"x\x08\n" => true,
+                other => panic!("{other:?}"),
+            }
+        };
+        let [a, b] = [(); 2].map(|_| open(CONSCTL_PATH, OWRITE).expect("it opens"));
+        let write = |file: &Arc<Chan>, text: &[u8]| dev::write(file, 0, text);
+        assert!(!is_raw());
+        assert_eq!(write(&a, b"rawoff"), Ok(6));
+        assert_eq!(write(&a, b"rawon\n"), Ok(6));
+        assert_eq!(write(&a, b"rawon"), Ok(5));
+        assert!(is_raw());
+        assert_eq!(write(&b, b"rawon"), Ok(5));
+        assert_eq!(write(&a, b"rawoff"), Ok(6));
+        assert_eq!(write(&a, b"rawoff"), Ok(6));
+        assert!(is_raw());
+        let shared = Arc::clone(&b);
+        drop(b);
+        assert!(is_raw());
+        drop(shared);
+        assert!(!is_raw());
+        assert_eq!(write(&a, b"rawon"), Ok(5));
+        drop(a);
+        assert!(!is_raw());
+
+        let c = open(CONSCTL_PATH, OWRITE).expect("it opens");
+        for bad in [&b""[..], b"raw", b"holdon", b"rawon rawoff"] {
+            assert_eq!(write(&c, bad), Err(ERR_BADCTL));
+        }
+        crate::proc::reset_for_test();
+    }
+
+    /// The echo is written as it is typed, with nobody reading, a rubbed out column at a
+    /// time.
+    #[test]
+    fn keys_are_echoed_as_they_are_typed() {
+        let _lock = crate::proc::lock_for_test();
+        devcons::tests::reset();
+        crate::proc::reset_for_test();
+        devcons::Console::set_uart(&RECORDER);
+        let before = RECORDER.0.lock().expect("the recorder").len();
+        type_keys("pé\x08i\x01\x15\rab\x03".as_bytes());
+        let written = RECORDER.0.lock().expect("the recorder")[before..].to_vec();
+        let rubbed = "\x08 \x08".repeat(4);
+        let want = std::format!("pé\x08 \x08i^A{rubbed}\r\nab^C\r\n");
+        assert_eq!(String::from_utf8(written).as_deref(), Ok(&*want));
+    }
+
+    /// A read of the console that is interrupted at any point fails, and what was
+    /// typed goes to the next read.
+    #[test]
+    fn an_interrupted_read_keeps_the_line() {
+        let _lock = crate::proc::lock_for_test();
+        devcons::tests::reset();
+        for after in 0.. {
+            running_process();
+            type_keys(b"pi");
+            let kill = || {
+                crate::proc::kill_for_test(1);
+                assert!(!crate::proc::is_asleep(1));
+            };
+            let read = || devcons::read(&mut [0; 8]);
+            let (read, cut) = crate::arch::preempt_after(after, kill, read);
+            assert_eq!(read, Err(dev::ERR_INTERRUPTED));
+            assert!(!devcons::tests::is_read());
+            running_process();
+            type_keys(b"ng\n");
+            assert_eq!(line(), b"ping\n");
+            if !cut {
+                assert!(after > 3, "the read was hardly cut");
+                return;
+            }
+        }
+    }
+
+    /// A line that is completed at any point of a read, before the test for one, between
+    /// that and the sleep, or in the sleep, is what the read gets.  So is a pending line
+    /// that raw mode makes ready.
+    #[test]
+    fn a_line_is_not_missed() {
+        let _lock = crate::proc::lock_for_test();
+        devcons::tests::reset();
+        for keys in [&b"ping\n"[..], b"\x04"] {
+            for after in 0.. {
+                running_process();
+                let finish = move || {
+                    type_keys(keys);
+                    assert!(!crate::proc::is_asleep(1), "it sleeps on");
+                };
+                let (got, cut) = crate::arch::preempt_after(after, finish, line);
+                assert_eq!(got, keys.strip_suffix(b"\x04").unwrap_or(keys));
+                if !cut {
+                    assert!(after > 3, "the read was hardly cut");
+                    break;
+                }
+            }
+        }
+        for after in 0.. {
+            running_process();
+            type_keys(b"pi");
+            let go_raw = || {
+                RawHold::default().set(true);
+                assert!(!crate::proc::is_asleep(1), "it sleeps on");
+            };
+            let (got, cut) = crate::arch::preempt_after(after, go_raw, line);
+            assert_eq!(got, b"pi");
+            devcons::tests::reset();
+            if !cut {
+                break;
+            }
+        }
+        crate::proc::reset_for_test();
+    }
+
+    /// A reader killed at any point while another has its turn leaves at once, and one
+    /// that is killed before it takes a line that is there, or the end of the file,
+    /// leaves that for the next.
+    #[test]
+    fn a_killed_reader_takes_no_turn_and_no_line() {
+        let _lock = crate::proc::lock_for_test();
+        for after in 0.. {
+            devcons::tests::reset();
+            running_process();
+            let kill = || {
+                crate::proc::kill_for_test(1);
+                assert!(!crate::proc::is_asleep(1), "it sleeps on");
+            };
+            let read = || devcons::read(&mut [0; 8]);
+            let (read, cut) =
+                devcons::tests::with_turn(|| crate::arch::preempt_after(after, kill, read));
+            assert_eq!(read, Err(dev::ERR_INTERRUPTED));
+            assert!(!devcons::tests::is_read());
+            for (typed, want) in [(&b"ping\n"[..], &b"ping\n"[..]), (&[0x04], b"")] {
+                running_process();
+                type_keys(typed);
+                crate::proc::kill_for_test(1);
+                assert_eq!(devcons::read(&mut [0; 8]), Err(dev::ERR_INTERRUPTED));
+                running_process();
+                assert_eq!(line(), want);
+            }
+            if !cut {
+                assert!(after > 0);
+                return;
+            }
+        }
     }
 
     /// `null` reads the end of the file and takes writes, and `zero`
@@ -514,69 +575,5 @@ pub(crate) mod tests {
         want.insert(WRITE_CHUNK, b'\r');
         assert_eq!(written, want);
         crate::proc::reset_for_test();
-    }
-
-    /// A read of the console that is interrupted at any point fails, and what was
-    /// typed of the line goes to the next read.
-    #[test]
-    fn an_interrupted_read_keeps_the_line() {
-        let _lock = crate::proc::lock_for_test();
-        reset();
-        for after in 0.. {
-            running_process();
-            b"pi".iter().for_each(|&b| devcons::input(b));
-            let kill = || {
-                crate::proc::kill_for_test(1);
-                assert!(!crate::proc::is_asleep(1));
-            };
-            let (read, cut) = crate::arch::preempt_after(after, kill, || cons_read(&mut [0; 8]));
-            assert_eq!(read, Err(dev::ERR_INTERRUPTED));
-            assert!(!READERS.is_held());
-            running_process();
-            b"ng\n".iter().for_each(|&b| devcons::input(b));
-            let mut line = [0; 8];
-            assert_eq!(cons_read(&mut line), Ok(5));
-            assert_eq!(&line[..5], b"ping\n");
-            if !cut {
-                assert!(after > 5, "the read was hardly cut");
-                return;
-            }
-        }
-    }
-
-    /// A reader killed at any point while another has its turn leaves at once, and one
-    /// that is killed before it takes a line that is there, or the end of the file,
-    /// leaves that for the next.
-    #[test]
-    fn a_killed_reader_takes_no_turn_and_no_line() {
-        let _lock = crate::proc::lock_for_test();
-        for after in 0.. {
-            reset();
-            running_process();
-            let kill = || {
-                crate::proc::kill_for_test(1);
-                assert!(!crate::proc::is_asleep(1), "it sleeps on");
-            };
-            let read = || {
-                READERS.with(|_| crate::arch::preempt_after(after, kill, || cons_read(&mut [0; 8])))
-            };
-            let (read, cut) = read();
-            assert_eq!(read, Err(dev::ERR_INTERRUPTED));
-            assert!(!READERS.is_held());
-            for (typed, line) in [(&b"ping\n"[..], &b"ping\n"[..]), (&[EOF], b"")] {
-                running_process();
-                typed.iter().for_each(|&b| cook(b));
-                crate::proc::kill_for_test(1);
-                assert_eq!(cons_read(&mut [0; 8]), Err(dev::ERR_INTERRUPTED));
-                running_process();
-                let mut buf = [0; 8];
-                let n = cons_read(&mut buf).expect("the line");
-                assert_eq!(&buf[..n], line);
-            }
-            if !cut {
-                assert!(after > 0);
-                return;
-            }
-        }
     }
 }

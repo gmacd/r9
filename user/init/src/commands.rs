@@ -3,9 +3,10 @@
 
 use alloc::{format, string::String, vec::Vec};
 
-use libr9::{Date, File, OwnedStat, Stat, path_stat};
+use libr9::{Date, File, Forked, OwnedStat, Stat, path_stat};
 
 use crate::harness::{capture, expect, read_file, remove_all, write_file};
+use crate::interrupt::wait_asleep;
 
 /// Run every check.
 pub fn check() {
@@ -18,6 +19,7 @@ pub fn check() {
     check_date();
     check_grep();
     check_sed();
+    check_ed();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -454,8 +456,8 @@ fn check_ls_columns() {
     capture("/boot/bin/rm", &["-r", "--", "c", "-x"], b"").expect_ok("");
 }
 
-/// The date `date` prints for a number of seconds, and since boot when it is given
-/// none, and what it refuses.
+/// The date `date` prints for a number of seconds, and for the time of the console's
+/// device when it is given none, and what it refuses.
 fn check_date() {
     for (args, output) in [
         (&["0"][..], "Thu Jan  1 00:00:00 GMT 1970\n"),
@@ -471,7 +473,10 @@ fn check_date() {
         prints("date", args, output);
     }
 
-    let seconds = || libr9::nsec() / 1_000_000_000;
+    let seconds = || {
+        let seconds = libr9::file_number("/dev/time").map(u64::cast_signed);
+        seconds.unwrap_or_else(|err| libr9::fail("/dev/time", err))
+    };
     let before = seconds();
     let number = capture("/boot/bin/date", &["-n"], b"").output;
     let date = capture("/boot/bin/date", &[], b"").output;
@@ -709,4 +714,87 @@ fn check_sed_errors() {
     }
     let synopsis = "[-gn] [-e script] [-f sfile] [file ...]";
     misused("sed", synopsis, &[&[], &["-n"], &["-z", "p"], &["-e"], &["-f"]]);
+}
+
+const ED: &str = "/boot/bin/ed";
+
+/// Sessions of `ed`: its files, its flags, the shell, and how it ends.  Its commands are
+/// tested with the `ed` crate.
+fn check_ed() {
+    enter("/tmp/ed");
+    let long = "xy".repeat(10_000);
+    make_file("long", format!("{long}\n").as_bytes(), 0o644);
+    make_file("part", b"one\ntw\0o\nlost", 0o644);
+
+    for (args, typed, output) in [
+        (&[][..], "a\none\ntwo\nthree\n.\nw a\nq\n", "14\n"),
+        (&["a"], "p\n,n\n/w/s/o/0/p\nw\nq\n", "14\nthree\n1\tone\n2\ttwo\n3\tthree\ntw0\n14\n"),
+        (&["-", "a"], "g/e/s//E/\\\n.W b\nr b\n,p\nw a\nq\n", "onE\ntw0\nthrEe\nonE\nthrEe\n"),
+        (&["none"], "f\na\nx\n.\nw\n", "?none\nnone\n2\n"),
+        (&["/tmp"], "=\n", "?/tmp\n0\n"),
+        (&["none/x"], "w\nW\n", "?none/x\n?none/x\n?none/x\n"),
+        (&["part"], ",p\nw\n", "12\none\ntwo\nlost\n13\n"),
+        (&["long"], "s/x/z/g\nw new\n", "20001\n20001\n"),
+        (&["b"], "!echo x\n$p\n", "10\n?\nthrEe\n"),
+        (&["b"], "d\nq\nz\nq\nq\np\n", "10\n?\n?\n?\n"),
+        (&["-", "b"], "2d\nQ\n", ""),
+        (&["b"], "$l", "10\nthrEe\n"),
+    ] {
+        capture(ED, args, typed.as_bytes()).expect_ok(output);
+    }
+    expect_file("a", b"onE\ntw0\nthrEe\nonE\nthrEe\n", 0o666);
+    expect(read_file("b") == b"onE\nthrEe\n", "ed wrote a file wrong");
+    expect(read_file("none") == b"x\n", "ed wrote a file wrong");
+    expect(read_file("part") == b"one\ntwo\nlost\n", "ed wrote a file wrong");
+    let new = format!("{}\n", long.replace('x', "z"));
+    expect(read_file("new") == new.as_bytes(), "ed wrote a file wrong");
+
+    capture(ED, &["-o"], b"a\none\n.\np\nw\n").expect_error("one\n", "one\n4\n", "");
+    capture(ED, &["-", "-o", "b"], b"1p\n1w /fd/1\n").expect_error("onE\n", "onE\n", "");
+    let lost = "buffer not written";
+    capture(ED, &["b"], b"1d\nq\n").expect_error("10\n?\n", &format!("ed: {lost}\n"), lost);
+    capture(ED, &["-"], b"a\nx").expect_error("", &format!("ed: {lost}\n"), lost);
+    check_ed_interrupt();
+    misused("ed", "[-] [-o] [file]", &[&["-x"], &["a", "b"]]);
+    leave("/tmp/ed");
+    libr9::println!("ed: ok");
+}
+
+/// An interrupt that comes while `ed` waits for a line ends input mode and not `ed`.
+fn check_ed_interrupt() {
+    fn wrong<T>(err: libr9::Error) -> T {
+        libr9::fail("ed", err)
+    }
+    let pipe = || File::pipe().unwrap_or_else(wrong);
+    let ((input, child_input), (output, child_output)) = (pipe(), pipe());
+    let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG).unwrap_or_else(wrong) {
+        Forked::Child => {
+            let moved = child_input.dup_to(0).and_then(|()| child_output.dup_to(1));
+            moved.unwrap_or_else(wrong);
+            drop((input, output, child_input, child_output));
+            libr9::exec(ED, &["-", "b"]);
+            libr9::fail("exec", libr9::last_error())
+        }
+        Forked::Parent(pid) => pid,
+    };
+    drop((child_input, child_output));
+    let answers = |typed: &[u8], expected: &[u8]| {
+        input.write(typed).unwrap_or_else(wrong);
+        let mut answer = Vec::new();
+        while answer.len() < expected.len() {
+            let mut piece = [0; 64];
+            match output.read(&mut piece).unwrap_or_else(wrong) {
+                0 => break,
+                len => answer.extend_from_slice(&piece[..len]),
+            }
+        }
+        expect(answer == expected, "ed gave a wrong answer around an interrupt");
+    };
+    answers(b"=\na\nx\n", b"2\n");
+    wait_asleep(pid);
+    let note = File::open(&format!("/proc/{pid}/note"), libr9::OWRITE);
+    note.and_then(|note| note.write(b"interrupt")).unwrap_or_else(wrong);
+    answers(b"", b"?\n");
+    answers(b"n\nQ\n", b"3\tx\n");
+    expect(libr9::wait().is_ok_and(|ended| ended.status.is_empty()), "ed did not end well");
 }

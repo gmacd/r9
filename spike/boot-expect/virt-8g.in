@@ -1,2 +1,9 @@
-ping
-
+init: echoes each line until ^D|ping\n
+echo: ping|cons\n
+cons: type wrong, ^U, pg, backspace, ing and return|wrong\0025pg\0010ing\r
+cons: type ab, ^D, ^D, end and return|ab\0004\0004end\r
+cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode|\0003\0025\0004sh\0010\r
+cons: type xy, backspace and return|xy\0177\r
+cons: type vw, backspace and return|vw\0010\r
+cons: type gone and ^C|gone\0003
+cons: interrupt ok|\0004

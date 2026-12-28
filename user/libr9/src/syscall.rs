@@ -843,8 +843,10 @@ pub fn noted(how: u64) {
 }
 
 /// Have the note `alarm` sent to this process in `ms` milliseconds, or never when that
-/// is 0, and return the milliseconds that the alarm set before had to go, or 0.  There
-/// is one alarm, which an exec keeps and a child does not have.
+/// is 0, and return the milliseconds that the alarm set before had to go, or 0 when
+/// there was none.  There is one alarm, which an exec keeps and a child does not have.
+/// One that has gone off but whose note is not sent yet is replaced as any, and had 1 to
+/// go.
 pub fn alarm(ms: u64) -> u64 {
     let left;
     // SAFETY: the call is the kernel's convention: the `alarm` number in x8, the

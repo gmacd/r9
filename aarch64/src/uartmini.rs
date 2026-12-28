@@ -118,10 +118,7 @@ impl MiniUart {
     /// receive interrupt is level-triggered, and drops once the FIFO is
     /// empty, so draining it ends the interrupt.
     pub fn drain_input(&self) {
-        while self.miniuart.read32(AUX_MU_LSR) & LSR_DATA_READY != 0 {
-            let b = self.miniuart.read32(AUX_MU_IO) as u8;
-            port::devcons::input(b);
-        }
+        port::devcons::receive(|| self.getb());
     }
 
     pub fn init(&self) {

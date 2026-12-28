@@ -76,6 +76,7 @@ ls: ok
 date: ok
 grep: ok
 sed: ok
+ed: ok
 rc: ok
 hello from bind
 unmount:  /bin: bad path
@@ -95,5 +96,22 @@ fbtext: ok
 fbflip: 30 frames
 flip: ok
 screentest: drew
+cons: pid ok
+cons: time ok
+init: echoes each line until ^D
+ping
 echo: ping
+wrong\0010 \0010\0010 \0010\0010 \0010\0010 \0010\0010 \0010pg\0010 \0010ing
+cons: line ok
+cons: end of file ok
+cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode
+!sh
+cons: type xy, backspace and return
+xy\0010 \0010
+cons: type vw, backspace and return
+vw\0010 \0010
+cons: raw mode ok
+cons: type gone and ^C
+gone^C
+cons: interrupt ok
 init: exited: init: 4 children ok
