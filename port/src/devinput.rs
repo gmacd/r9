@@ -15,9 +15,12 @@
 //! Moves add up while nobody reads.  A change of the buttons keeps its own message, with
 //! the position where it happened, until it is read.  [`CHANGES_LEN`] of them can wait.
 //! Of any more only the last position and buttons are kept, which a read gives after
-//! those that wait.  Programs that have the file open at once share what there is: each
-//! message goes to one of them.  What happens while nobody has it open only changes the
-//! position and the buttons, and the first to open it waits for the next change.
+//! those that wait.
+//!
+//! One program at a time has `mouse` open.  What happens while nobody has it open only
+//! changes the position and the buttons.  A program that opens it while buttons are down
+//! first gets a message with them, and else waits for the next change.  The messages that
+//! a program has not read when it closes `mouse` are dropped.
 //!
 //! A write to `mousein` is one message, whose numbers have blanks between them and
 //! which may end in a newline:
@@ -33,8 +36,8 @@
 //!
 //! # The keyboard
 //!
-//! `kbd` and its messages are as in 9front's `kbdfs(8)`.  A message is a letter, UTF-8
-//! text and a zero byte:
+//! `kbd` and its messages are as in 9front's `kbdfs(8)`, whose `r` and `R` are not taken.
+//! A message is a letter, UTF-8 text and a zero byte:
 //!
 //! - `k` says that a key went down, and has the keys that are down now, each as the
 //!   character that it makes without Shift or the like.
@@ -170,8 +173,8 @@ struct Mouse {
     len: usize,
     /// It is not now as the last message says, waiting or read.
     is_changed: bool,
-    /// How many have `mouse` open.
-    readers: usize,
+    /// Somebody has `mouse` open.
+    is_open: bool,
 }
 
 impl Mouse {
@@ -183,7 +186,7 @@ impl Mouse {
             first: 0,
             len: 0,
             is_changed: false,
-            readers: 0,
+            is_open: false,
         }
     }
 
@@ -198,7 +201,7 @@ impl Mouse {
         let x = place(before.x, motion.x, screen.0);
         let y = place(before.y, motion.y, screen.1);
         self.now = Pointer { x, y, buttons, ms };
-        if self.readers == 0 {
+        if !self.is_open {
             return;
         }
         let is_turned = motion.buttons & WHEEL != 0;
@@ -238,11 +241,12 @@ impl Mouse {
         core::mem::take(&mut self.is_changed).then_some(self.now)
     }
 
-    fn open(&mut self) {
-        if self.readers == 0 {
-            (self.len, self.is_changed) = (0, false);
+    fn open(&mut self) -> crate::Result<()> {
+        if self.is_open {
+            return Err(ERR_INUSE);
         }
-        self.readers += 1;
+        (self.is_open, self.len, self.is_changed) = (true, 0, self.now.buttons != 0);
+        Ok(())
     }
 }
 
@@ -556,7 +560,7 @@ impl Dev for Inputs {
             return Ok(chan);
         }
         match (chan.qid().path, mode) {
-            (MOUSE_PATH, OREAD) => self.mouse.with_leaf(Mouse::open),
+            (MOUSE_PATH, OREAD) => self.mouse.with_leaf(Mouse::open)?,
             (KBD_PATH, OREAD) => self.keyboard.with_leaf(Keyboard::open)?,
             (MOUSEIN_PATH | KBDIN_PATH, mode) if mode & !OTRUNC == OWRITE => {}
             _ => return Err(ERR_BADARG),
@@ -566,7 +570,7 @@ impl Dev for Inputs {
 
     fn close(&self, chan: &Chan) -> crate::Result<()> {
         match chan.qid().path {
-            MOUSE_PATH => self.mouse.with_leaf(|mouse| mouse.readers -= 1),
+            MOUSE_PATH => self.mouse.with_leaf(|mouse| mouse.is_open = false),
             KBD_PATH => self.keyboard.with_leaf(|keyboard| keyboard.is_open = false),
             MOUSEIN_PATH => {
                 let ms = now_ms();
@@ -642,7 +646,7 @@ mod tests {
     /// A mouse that somebody reads.
     fn opened_mouse() -> Mouse {
         let mut mouse = Mouse::new();
-        mouse.open();
+        mouse.open().expect("nobody has it");
         mouse
     }
 
@@ -778,17 +782,19 @@ mod tests {
         }
     }
 
-    /// The first to open the mouse gets nothing that happened before.
+    /// Buttons that are down when `mouse` changes hands are told of first, and what the
+    /// last opener did not read is gone.
     #[test]
-    fn a_new_reader_waits_for_a_change() {
+    fn no_button_is_stuck_when_the_opener_changes() {
         let mut mouse = Mouse::new();
-        mouse.say("m 3 4 1");
-        mouse.open();
-        assert_eq!(mouse.next(), None);
-        mouse.say("m 1 0 1");
-        mouse.readers -= 1;
-        mouse.open();
-        assert_eq!(mouse.next(), None);
+        mouse.say("m 3 4 0");
+        mouse.open().expect("nobody has it");
+        assert_eq!(mouse.open(), Err(ERR_INUSE));
+        assert_eq!(mouse.next(), None, "nothing is down");
+        ["m 0 0 2", "m 0 0 0", "m 1 0 1"].iter().for_each(|message| mouse.say(message));
+        mouse.is_open = false;
+        mouse.open().expect("it is closed");
+        assert_eq!([mouse.next(), mouse.next()], [Some((4, 4, 1)), None]);
         mouse.say("m 0 0 0");
         assert_eq!(mouse.next(), Some((4, 4, 0)));
         mouse.say("m 0 0 2");
@@ -893,7 +899,7 @@ mod tests {
         assert_eq!(taken(&mut keyboard, 9), Ok(Some("kc|K|".into())));
     }
 
-    /// Each file opens only for what it does, and `kbd` once at a time.
+    /// Each file opens only for what it does, and those that are read once at a time.
     #[test]
     fn a_file_opens_for_what_it_does() {
         let _lock = crate::proc::lock_for_test();
@@ -907,11 +913,13 @@ mod tests {
                 assert_eq!(open(path, mode).is_ok(), is_right, "{path} {mode}");
             }
         }
-        let kbd = open(KBD_PATH, OREAD).expect("nobody has it");
-        assert_eq!(open(KBD_PATH, OREAD).err(), Some(ERR_INUSE));
-        drop(kbd);
-        assert!(open(KBD_PATH, OREAD).is_ok());
-        let _mice = [(); 2].map(|_| open(MOUSE_PATH, OREAD).expect("any number may"));
+        for path in [MOUSE_PATH, KBD_PATH] {
+            let file = open(path, OREAD).expect("nobody has it");
+            assert_eq!(open(path, OREAD).err(), Some(ERR_INUSE));
+            drop(file);
+            assert!(open(path, OREAD).is_ok());
+        }
+        let _drivers = [(); 2].map(|_| open(KBDIN_PATH, OWRITE).expect("any number may"));
         crate::proc::reset_for_test();
     }
 
@@ -1003,6 +1011,88 @@ mod tests {
         assert_eq!(devcons::read(&mut buf), Ok(5));
         assert_eq!(buf[..5], *b"ping\n");
         drop(kbdin);
+        crate::proc::reset_for_test();
+    }
+
+    /// A driver's write and its close, at any point of a read, wake the reader.
+    #[test]
+    fn a_driver_wakes_the_reader() {
+        let _lock = crate::proc::lock_for_test();
+        for (path, driver, held, said) in [
+            (KBD_PATH, KBDIN_PATH, &b""[..], Some(&b"ka\0"[..])),
+            (KBD_PATH, KBDIN_PATH, b"kb\0", None),
+            (MOUSE_PATH, MOUSEIN_PATH, b"", Some(b"m 1 1 0")),
+            (MOUSE_PATH, MOUSEIN_PATH, b"m 0 0 1", None),
+        ] {
+            for after in 0.. {
+                running_process();
+                let file = open(path, OREAD).expect("nobody has it");
+                let source = open(driver, OWRITE).expect("it opens");
+                if !held.is_empty() {
+                    dev::write(&source, 0, held).expect("it takes that");
+                    dev::read(&file, 0, &mut [0; 64]).expect("what is held");
+                }
+                let kept = said.map(|_| Arc::clone(&source));
+                let writer = crate::proc::kproc("writer", |_| {}, 0);
+                let other = move || {
+                    let current = &crate::mach::mach().current;
+                    let reader = current.swap(writer, Ordering::Relaxed);
+                    if let Some(message) = said {
+                        assert_eq!(dev::write(&source, 0, message), Ok(message.len()));
+                    }
+                    drop(source);
+                    current.store(reader, Ordering::Relaxed);
+                    assert!(!crate::proc::is_asleep(1), "it sleeps on");
+                };
+                let mut buf = [0; 64];
+                let (got, cut) =
+                    crate::arch::preempt_after(after, other, || dev::read(&file, 0, &mut buf));
+                assert!(got.is_ok(), "{path} {after}: {got:?}");
+                drop((file, kept));
+                if !cut {
+                    assert!(after > 3, "the read was hardly cut");
+                    break;
+                }
+            }
+        }
+        crate::proc::reset_for_test();
+    }
+
+    /// What one writer of `kbdin` types in a write is not mixed with another's.
+    #[test]
+    fn writers_of_kbdin_take_turns() {
+        let _lock = crate::proc::lock_for_test();
+        let mut waits = 0;
+        for after in 0.. {
+            running_process();
+            let second = crate::proc::kproc("second", |_| {}, 0);
+            crate::proc::with_table(|table| {
+                let idx = table.slot_of(second).expect("it lives");
+                table.procs[idx].state = crate::proc::State::Running;
+            });
+            let other = move || {
+                let current = &crate::mach::mach().current;
+                let first = current.swap(second, Ordering::Relaxed);
+                let written = INPUTS.write_keyboard(b"cX\0cY\0");
+                assert!(matches!(written, Ok(()) | Err(ERR_INTERRUPTED)));
+                current.store(first, Ordering::Relaxed);
+            };
+            let write = || INPUTS.write_keyboard(b"ca\0cb\0cc\0");
+            let (written, cut) = crate::arch::preempt_after(after, other, write);
+            assert_eq!(written, Ok(()));
+            crate::devcons::tests::type_keys(b"\n");
+            let mut buf = [0; 16];
+            let len = devcons::read(&mut buf).expect("a line");
+            match &buf[..len] {
+                b"XYabc\n" | b"abcXY\n" => {}
+                b"abc\n" => waits += 1,
+                other => panic!("{after}: {other:?}"),
+            }
+            if !cut {
+                break;
+            }
+        }
+        assert!(waits > 3, "the second writer hardly met the first");
         crate::proc::reset_for_test();
     }
 

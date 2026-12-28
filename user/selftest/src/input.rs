@@ -53,7 +53,8 @@ fn points(mouse: &File, x: i64, y: i64, buttons: u32) {
 }
 
 /// Moves add up, each change of the buttons is told, the position stays inside the
-/// screen, and a reader that waits is woken by a change and by a kill.
+/// screen, there is one opener at a time, and a reader that waits is woken by a change
+/// and by a kill.
 fn check_mouse() {
     let mouse = open("/dev/mouse", libr9::OREAD);
     let mousein = open("/dev/mousein", libr9::OWRITE);
@@ -74,25 +75,27 @@ fn check_mouse() {
         say("A 1000000 1000000 0");
         points(&mouse, screen.width as i64 - 1, screen.height as i64 - 1, 0);
     }
-    let reader = |status: &str| {
-        let pid = child(0, || {
-            points(&mouse, 1, 1, 0);
-            libr9::exits("moved")
-        });
-        wait_asleep(pid);
-        if status == "moved" {
-            say("A 1 1 0");
-        } else {
-            expect(write_ctl(pid, b"kill"), "a kill failed");
-        }
-        collect(status);
-    };
-    reader("killed");
-    reader("moved");
+    let second = File::open("/dev/mouse", libr9::OREAD);
+    expect(second.is_err_and(|err| err == "file is in use"), "mouse was opened twice");
+    let read = || points(&mouse, 1, 1, 0);
+    while_asleep(read, "killed", |pid| expect(write_ctl(pid, b"kill"), "a kill failed"));
+    while_asleep(read, "woken", |_| say("A 1 1 0"));
+}
+
+/// Do `act`, which gets the pid, while a child sleeps in `read`, and expect the child to
+/// end with `status`, which is `woken` once it has read.
+fn while_asleep(read: impl FnOnce(), status: &str, act: impl FnOnce(u64)) {
+    let pid = child(0, || {
+        read();
+        libr9::exits("woken")
+    });
+    wait_asleep(pid);
+    act(pid);
+    collect(status);
 }
 
 /// Messages come out as they went in, to one opener at a time, and the next is told which
-/// keys are down.
+/// keys are down.  A reader that waits is woken by a driver's write and by its close.
 fn check_keyboard() {
     let kbdin = open("/dev/kbdin", libr9::OWRITE);
     let gives = |kbd: &File, want: &str| {
@@ -111,8 +114,8 @@ fn check_keyboard() {
     expect(kbdin.write(b"K\0cxy\0").is_err(), "kbdin took a message that is wrong");
     let kbd = open("/dev/kbd", libr9::OREAD);
     gives(&kbd, "Kb\0");
-    drop(kbdin);
-    gives(&kbd, "K\0");
+    while_asleep(|| gives(&kbd, "kab\0"), "woken", |_| write(&kbdin, "kab\0"));
+    while_asleep(|| gives(&kbd, "K\0"), "woken", |_| drop(kbdin));
 }
 
 /// A line typed half at a keyboard and half at the UART is one.

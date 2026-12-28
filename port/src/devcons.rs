@@ -14,50 +14,41 @@
 //!
 //! A source works in steps, and gives up each lock before it takes the next: the
 //! input lock for an edit, the process table lock to wake a reader and again to send the
-//! note, and, once no input waits, the input lock for the next piece of echo and the
+//! note, and, once it has no input, the input lock for the next piece of echo and the
 //! output lock to write it.  So the input and output locks have no order between them.
 //! No lock is taken under the input lock.  It is itself taken under the process table
 //! lock, by the test of a sleeper.
 //!
 //! # Two sources
 //!
-//! One source at a time owns the console, and that alone keeps the echo in the order of
-//! the edits: only the owner edits, starts a new run of echo, and writes it.  A source
-//! that finds the console owned leaves what was typed, and the owner does it.
+//! Each source edits the line itself, in the order in which they take the input lock, and
+//! wakes the reader and sends the note for what it typed.  Only the echo has an owner,
+//! the one source that writes it.  An edit puts its echo behind what waits, in the same
+//! hold, so the echo is in the order of the edits.
 //!
-//! - Nothing is left behind.  To find the console owned and leave a character is one hold
-//!   of the input lock.  So is to find that nothing waits and no echo is left and to give
-//!   the console up.  Whichever comes first, the owner finds the character or the source
-//!   finds the console free.
-//! - Characters are done in the order in which they came to the console.  An owner that
-//!   has one of its own puts it behind those that wait, and the console is free only when
-//!   none does.
-//! - The UART's handler takes all that its FIFO holds in either case, so its interrupt
-//!   ends.  [`WAITING_LEN`] characters can be left for one owner, whether or not it has
-//!   done some of them.  So one that is an interrupt handler ends, though a program
-//!   writes to `kbdin` without a pause.  What is typed past that is dropped, the
-//!   interrupt key too, until the owner is done.  An owner's own characters never are.
+//! - No echo is left behind.  To edit, and to find that the echo has an owner or to become
+//!   that, is one hold of the input lock.  So is to find that no echo is left and to give
+//!   it up.  Whichever comes first, the owner finds the echo or the source finds that there
+//!   is no owner.
+//! - Only a new owner starts a new run of echo, and nothing of the last is left then.
+//! - A run has [`ECHO_LEN`] bytes, whoever's edits they are for.  What does not fit is
+//!   dropped and its edit is done all the same.  So a run ends however much the other
+//!   source types, and an owner that is an interrupt handler does too.
+//! - The UART's handler takes all that its FIFO holds whether or not it is the owner, so
+//!   its interrupt ends, and nothing typed waits for the other source.
 //! - The reset keys are watched for as they come and before any lock, for each source by
-//!   itself, so an owner that is stuck does not stop them, unless it is stuck in a
-//!   hold of the output lock, which the machine's reset may print under.
+//!   itself.  Nothing that an owner does stops them, unless it is stuck in a hold of the
+//!   output lock, which the machine's reset may print under.
 //! - Each source has one call at a time: the UART has one driver, and `kbdin` lets one
 //!   writer in at once.  A character of the keyboard is one unit, and the UART's bytes
 //!   are units, so one of the keyboard's can come between the bytes of one typed at the
 //!   UART.
 //!
-//! The keyboard's source is a process.  When it is preempted while it owns the console,
-//! what is typed at the UART waits, its interrupt key too, but not the reset keys.  That
-//! is rare and bounded.  A process is preempted once it has used up its slice, of two
-//! ticks.  A driver sleeps between keys, so it has a new one for each, and owns the
-//! console for one character and what comes while that is echoed: less than a slice, but
-//! for the rubbing out of a long line or a paste at the UART.  An owner never sleeps, so
-//! one that is preempted is ready, and runs again when the scheduler's rule for those that
-//! used up a slice says, about 100 ms for each of them at the worst.  Typing is not lost
-//! meanwhile, since [`WAITING_LEN`] characters wait.  They are 89 ms of a paste at
-//! 115200 baud, so a paste can lose some, if somebody types at the keyboard too and other
-//! processes keep all CPUs busy.  To mask interrupts instead would lose more, and
-//! without other processes: the rubbing out of a line takes longer than a FIFO does to
-//! fill.
+//! The keyboard's source is a process.  When it is preempted while it owns the echo, or is
+//! held up otherwise, only the echo waits, and what does not fit in its run is dropped.
+//! What is typed at the UART is edited, read, and interrupts meanwhile.  An owner never
+//! sleeps, so it goes on when the scheduler has its turn come, and one that is killed
+//! writes the echo and gives it up before it ends.
 //!
 //! An interrupt cannot come in the middle of a print on its own CPU, because the output
 //! lock masks it.  On another CPU the echo spins until the print's hold of the lock is
@@ -78,12 +69,12 @@
 //!
 //! An owner writes [`ECHO_LEN`] bytes of echo, which take 11 ms at 115200 baud, and one
 //! rubbing out more, which takes at most 133 ms, and 21 ms for a line of 80 columns.
-//! What more there is to echo is dropped, so it is done once that is written, the
-//! FIFO is empty and nothing waits.  A paste thus costs almost all of the CPU's time while
+//! What more there is to echo is dropped, so it is done once that is written and the
+//! FIFO is empty.  A paste thus costs almost all of the CPU's time while
 //! it lasts.  Processes run in between the calls, until the next interrupt, for as long
 //! as the FIFO takes to have in it what raises that.
 
-use crate::line::{Echo, Line, is_continuation};
+use crate::line::{Echo, Line, SOURCES, Source, is_continuation};
 use crate::mcslock::IrqLock;
 use crate::once::Once;
 use crate::proc::note;
@@ -273,17 +264,10 @@ pub(crate) fn watch_key_for_reset(key: char) {
     Typed::key(key).watch_for_reset();
 }
 
-/// Who types at the console.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Source {
-    Uart,
-    Keyboard,
-}
-
 impl Source {
     /// Note the byte `b`, typed at this source, as [`watch_for_reset`] says.
     fn watch_for_reset(self, b: u8) {
-        static KEYS: [ResetKeys; 2] = [ResetKeys::new(), ResetKeys::new()];
+        static KEYS: [ResetKeys; SOURCES] = [const { ResetKeys::new() }; SOURCES];
         if KEYS[self as usize].completed_by(b)
             && let Some(reset) = RESET.get()
         {
@@ -321,51 +305,10 @@ impl Typed {
     }
 }
 
-/// How many characters of the keyboard, or bytes of the UART, can be left for one owner
-/// of the console.
-const WAITING_LEN: usize = 1024;
-
-/// What waits for the owner of the console, the oldest first.
-struct Waiting {
-    ring: [Typed; WAITING_LEN],
-    first: usize,
-    len: usize,
-    /// How many were left for this owner.
-    left: usize,
-}
-
-impl Waiting {
-    const fn new() -> Waiting {
-        Waiting { ring: [Typed::byte(0); WAITING_LEN], first: 0, len: 0, left: 0 }
-    }
-
-    /// Leave `typed` for the owner, or drop it when that has been left enough.
-    fn leave(&mut self, typed: Typed) {
-        if self.left < WAITING_LEN {
-            self.left += 1;
-            self.push(typed);
-        }
-    }
-
-    /// Put `typed` last.  There is room: no more wait than were left, as the owner takes
-    /// one before it puts one of its own here.
-    fn push(&mut self, typed: Typed) {
-        self.ring[(self.first + self.len) % WAITING_LEN] = typed;
-        self.len += 1;
-    }
-
-    fn pop(&mut self) -> Option<Typed> {
-        self.len = self.len.checked_sub(1)?;
-        let typed = self.ring[self.first];
-        self.first = (self.first + 1) % WAITING_LEN;
-        Some(typed)
-    }
-}
-
-/// The bytes of echo that one owner of the console writes, but for a last rubbing out.
+/// The bytes of echo that one owner of it writes, but for a last rubbing out.
 const ECHO_LEN: usize = 128;
 
-/// The echo of one owner of the console.
+/// The echo that one owner writes.
 struct Echoes {
     /// Each takes a byte or more to write, so there is room for all there may be.
     queue: [Echo; ECHO_LEN],
@@ -374,13 +317,20 @@ struct Echoes {
     done: usize,
     /// The bytes all of them take to write.
     bytes: usize,
-    /// The echo before was dropped, and what more there is of its character is too.
-    is_cut: bool,
+    /// The echo before of each source was dropped, and what more there is of its
+    /// character is too.
+    is_cut: [bool; SOURCES],
 }
 
 impl Echoes {
     const fn new() -> Echoes {
-        Echoes { queue: [Echo::Nothing; ECHO_LEN], len: 0, done: 0, bytes: 0, is_cut: false }
+        Echoes {
+            queue: [Echo::Nothing; ECHO_LEN],
+            len: 0,
+            done: 0,
+            bytes: 0,
+            is_cut: [false; SOURCES],
+        }
     }
 
     /// Have room for the echo of another owner.
@@ -388,18 +338,19 @@ impl Echoes {
         (self.len, self.done, self.bytes) = (0, 0, 0);
     }
 
-    /// Have `echo` written after what there is, or drop it.  A character of several
-    /// bytes is dropped whole.
-    fn push(&mut self, echo: Echo) {
+    /// Have `echo`, of what `source` typed, written after what there is, or drop it.  A
+    /// character of several bytes is dropped whole.
+    fn push(&mut self, source: Source, echo: Echo) {
+        let is_cut = &mut self.is_cut[source as usize];
         let (bytes, room) = match echo {
             Echo::Nothing => return,
             Echo::Byte(b'\n') | Echo::Control(_) => (2, 1),
-            Echo::Byte(b) if is_continuation(b) => (1, if self.is_cut { usize::MAX } else { 1 }),
+            Echo::Byte(b) if is_continuation(b) => (1, if *is_cut { usize::MAX } else { 1 }),
             Echo::Byte(b) => (1, if b.is_ascii() { 1 } else { char::MAX_LEN_UTF8 }),
             Echo::RubOut(columns) => (columns * RUB_OUT.len(), 1),
         };
-        self.is_cut = room > ECHO_LEN.saturating_sub(self.bytes);
-        if !self.is_cut {
+        *is_cut = room > ECHO_LEN.saturating_sub(self.bytes);
+        if !*is_cut {
             self.queue[self.len] = echo;
             self.len += 1;
             self.bytes += bytes;
@@ -428,61 +379,37 @@ struct Input {
     /// The note group that gets the note, or 0 for none.  No group has the number of
     /// one that is gone, so a note to that gets to nobody.
     group: usize,
-    /// A source owns the console.  When none does, nothing waits.
+    /// A source writes the echo.  When none does, there is none left.
     is_owned: bool,
-    waiting: Waiting,
-    /// Whose the last character was.
-    last: Source,
 }
 
 /// What a source does next, once it has given up the input lock.
 enum Step {
-    /// Look for more input: this was left for the owner.
-    Left,
     /// Tell of an edit: a reader, if it is ready, and the note group, for an interrupt.
     Edited { is_ready: bool, interrupts: Option<usize> },
     /// Write a piece of echo.
     Write(Echo),
-    /// Nothing: there is no more input, and the console is not this source's.
+    /// Nothing: there is no more input, and the echo is not this source's to write.
     Over,
 }
 
 impl Input {
     const fn new() -> Input {
-        Input {
-            line: Line::new(),
-            echoes: Echoes::new(),
-            group: 0,
-            is_owned: false,
-            waiting: Waiting::new(),
-            last: Source::Uart,
-        }
+        Input { line: Line::new(), echoes: Echoes::new(), group: 0, is_owned: false }
     }
 
     /// Do the next step of a source that has just looked for input and got `own`.
-    /// `is_owner` says whether the console is that source's, and is kept up to date.
+    /// `is_owner` says whether that source writes the echo, and is kept up to date.
     fn step(&mut self, is_owner: &mut bool, own: Option<Typed>) -> Step {
-        if !*is_owner {
-            if self.is_owned {
-                let Some(own) = own else {
-                    return Step::Over;
-                };
-                self.waiting.leave(own);
-                return Step::Left;
+        if let Some(typed) = own {
+            if !self.is_owned {
+                (*is_owner, self.is_owned) = (true, true);
+                self.echoes.start();
             }
-            (*is_owner, self.is_owned) = (true, true);
-            self.echoes.start();
-            self.waiting.left = 0;
-        }
-        let next = match self.waiting.pop() {
-            Some(first) => {
-                own.into_iter().for_each(|own| self.waiting.push(own));
-                Some(first)
-            }
-            None => own,
-        };
-        if let Some(typed) = next {
             return self.edit(typed);
+        }
+        if !*is_owner {
+            return Step::Over;
         }
         if let Some(echo) = self.echoes.pop() {
             return Step::Write(echo);
@@ -493,17 +420,14 @@ impl Input {
 
     /// Do to the line what `typed` does, and leave its echo to be written.
     fn edit(&mut self, typed: Typed) -> Step {
-        if core::mem::replace(&mut self.last, typed.source) != typed.source {
-            self.line.change_source();
-        }
         let mut is_ready = false;
         let mut interrupts = None;
         for &b in typed.bytes() {
-            let effect = self.line.input(b);
-            self.echoes.push(effect.echo);
+            let effect = self.line.input(typed.source, b);
+            self.echoes.push(typed.source, effect.echo);
             is_ready |= effect.is_ready;
             if effect.is_interrupt {
-                self.echoes.push(Echo::Byte(b'\n'));
+                self.echoes.push(typed.source, Echo::Byte(b'\n'));
                 interrupts = Some(self.group);
             }
         }
@@ -522,8 +446,8 @@ static READERS: QLock<()> = QLock::new(());
 
 /// Do what the bytes typed at the UART do, as its driver asks, which has one call at a
 /// time.  `next` takes a byte from the UART, or gives `None` when that has none, which it
-/// has done when this returns, after everything else, unless the keyboard's source has
-/// the rest to do.  The module's documentation says in what order things are done, and how
+/// has done when this returns, after everything else, unless the keyboard's source writes
+/// the echo.  The module's documentation says in what order things are done, and how
 /// long it takes.
 pub fn receive(next: impl Fn() -> Option<u8>) {
     receive_from(|| next().map(Typed::byte));
@@ -548,7 +472,6 @@ fn receive_from(mut next: impl FnMut() -> Option<Typed>) {
             typed.watch_for_reset();
         }
         match INPUT.with_leaf(|input| input.step(&mut is_owner, own)) {
-            Step::Left => {}
             Step::Edited { is_ready, interrupts } => {
                 if is_ready {
                     READABLE.wakeup();
@@ -766,13 +689,13 @@ pub(crate) mod tests {
         };
         for used in ECHO_LEN - 5..=ECHO_LEN {
             let mut echoes = Echoes::new();
-            (0..used).for_each(|_| echoes.push(Echo::Byte(b'a')));
-            "𐍈".bytes().for_each(|b| echoes.push(Echo::Byte(b)));
+            (0..used).for_each(|_| echoes.push(Source::Uart, Echo::Byte(b'a')));
+            "𐍈".bytes().for_each(|b| echoes.push(Source::Uart, Echo::Byte(b)));
             let shown = if used + 4 <= ECHO_LEN { "𐍈" } else { "" };
             assert_eq!(written(&mut echoes), "a".repeat(used) + shown);
             echoes.start();
-            echoes.push(Echo::RubOut(300));
-            echoes.push(Echo::Byte(b'b'));
+            echoes.push(Source::Uart, Echo::RubOut(300));
+            echoes.push(Source::Uart, Echo::Byte(b'b'));
             assert_eq!(written(&mut echoes), "<".repeat(300));
         }
     }
@@ -797,11 +720,21 @@ pub(crate) mod tests {
         taken
     }
 
-    /// Whether nobody owns the console and nothing waits for an owner.
+    /// Whether nobody writes the echo and none is left.
     fn is_free() -> bool {
-        INPUT.with_leaf(|input| {
-            !input.is_owned && input.waiting.len == 0 && input.echoes.pop().is_none()
-        })
+        INPUT.with_leaf(|input| !input.is_owned && input.echoes.pop().is_none())
+    }
+
+    /// Forget all input, have the echo recorded, and forget what was.
+    fn record() {
+        reset();
+        Console::set_uart(&ECHOED);
+        ECHOED.0.lock().unwrap().clear();
+    }
+
+    /// What was echoed since [`record`].
+    fn echoed() -> std::string::String {
+        std::string::String::from_utf8(ECHOED.0.lock().unwrap().clone()).expect("text")
     }
 
     static ECHOED: Recorder = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
@@ -846,103 +779,147 @@ pub(crate) mod tests {
         }
     }
 
-    /// A line that one source completes at any step of the other's wakes its reader, and
-    /// the interrupt key drops it, whoever does the work.
+    /// An owner that gets no further holds up the echo and nothing else: what the other
+    /// source types is a line at once, and its interrupt key drops one.
     #[test]
-    fn what_is_left_has_its_effects() {
+    fn only_the_echo_waits_for_its_owner() {
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
-        Console::set_uart(&ECHOED);
         for after in 0.. {
-            reset();
-            type_keys(b"gone");
-            ECHOED.0.lock().unwrap().clear();
-            let uart = || type_keys(b"\x03ab\n");
+            record();
+            let uart = || {
+                type_keys(b"\x03ab\n");
+                assert!(taken().ends_with(b"ab\n"), "the line waits");
+            };
             let ((), cut) = crate::arch::preempt_after(after, uart, || receive_key('x'));
             assert!(is_free());
             type_keys(b"\n");
-            let echoed = String::from_utf8(ECHOED.0.lock().unwrap().clone()).unwrap();
             match &taken()[..] {
-                b"ab\n\n" => assert_eq!(echoed, "x^C\r\nab\r\n\r\n"),
-                b"ab\nx\n" => assert_eq!(echoed, "^C\r\nab\r\nx\r\n"),
+                b"\n" => assert_eq!(echoed(), "x^C\r\nab\r\n\r\n"),
+                b"x\n" => assert_eq!(echoed(), "^C\r\nab\r\nx\r\n"),
                 other => panic!("{after}: {other:?}"),
             }
             if !cut {
+                assert!(after > 2, "the source was hardly cut");
                 break;
             }
         }
     }
 
-    /// A UART whose bytes find no room still has all of them taken, and what is there
-    /// already is kept.  The owner's own are never dropped.
+    /// The other source's edits that fill the owner's run are all done.  As much of their
+    /// echo as fits is written, in order, and the next owner has a run of its own.
     #[test]
-    fn a_full_queue_drops_the_newest_and_never_the_owners() {
+    fn echo_with_no_room_in_the_run_is_dropped_and_the_edit_is_not() {
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
-        reset();
-        let hold = RawHold::default();
-        hold.set(true);
-        let uart = || {
-            let left = std::cell::Cell::new(WAITING_LEN + 10);
-            let next = || {
-                let is_first = left.get() > 10;
-                left.set(left.get().checked_sub(1)?);
-                Some(if is_first { b'u' } else { b'-' })
-            };
-            receive(next);
-            assert_eq!(left.get(), 0, "the FIFO is not empty");
+        record();
+        let typed: std::vec::Vec<u8> = (0..200).map(|i| b'a' + i % 26).collect();
+        let uart = {
+            let typed = typed.clone();
+            move || type_keys(&typed)
         };
-        crate::arch::preempt_after(0, uart, || receive_key('k'));
-        assert_eq!(taken(), [&b"k"[..], &[b'u'; WAITING_LEN]].concat());
+        crate::arch::preempt_after(0, uart, || receive_key('é'));
         assert!(is_free());
-
-        let keyboard = || (0..WAITING_LEN + 10).for_each(|_| receive_key('é'));
-        crate::arch::preempt_after(0, keyboard, || type_keys(b"abcd"));
-        let typed = String::from_utf8(taken()).expect("whole characters");
-        assert_eq!(typed.replace('é', ""), "abcd");
-        assert_eq!(typed.matches('é').count(), WAITING_LEN);
-        assert!(is_free());
-        hold.set(false);
+        let line = [&"é".as_bytes(), &typed[..]].concat();
+        assert_eq!(echoed().as_bytes(), &line[..ECHO_LEN]);
+        type_keys(b"!\n");
+        assert_eq!(taken(), [&line[..], b"!\n"].concat());
+        assert!(echoed().ends_with("!\r\n"));
     }
 
-    /// An owner that does what is left as fast as it comes still ends.
+    /// One run of echo ends though the other source types as fast as it is written, or
+    /// has all that was typed rubbed out over and over.
     #[test]
-    fn an_owner_is_left_only_so_much() {
-        let mut input = Input::new();
-        let (mut owns, mut other) = (false, false);
-        let key = |input: &mut Input, is_owner: &mut bool| {
-            matches!(input.step(is_owner, Some(Typed::key('\n'))), Step::Left)
-        };
-        assert!(matches!(input.step(&mut owns, Some(Typed::byte(b'u'))), Step::Edited { .. }));
-        let mut steps = 0;
-        while owns {
-            assert!(key(&mut input, &mut other));
-            input.step(&mut owns, None);
-            steps += 1;
-            assert!(steps <= WAITING_LEN + ECHO_LEN + 1, "it goes on");
+    fn a_run_of_echo_ends() {
+        for keys in [&b"x"[..], b"\n", b"\x01\x01\x15", b"abcdefgh\x15"] {
+            let mut input = Input::new();
+            let (mut is_owner, mut is_other) = (false, false);
+            input.step(&mut is_owner, Some(Typed::byte(b'u')));
+            let mut written = 0;
+            for &b in keys.iter().cycle() {
+                input.step(&mut is_other, Some(Typed::key(b.into())));
+                assert!(!is_other, "there are two owners");
+                written += match input.step(&mut is_owner, None) {
+                    Step::Write(Echo::RubOut(_)) => RUB_OUT.len(),
+                    Step::Write(Echo::Control(_) | Echo::Byte(b'\n')) => 2,
+                    Step::Write(_) => 1,
+                    _ => break,
+                };
+                assert!(written <= ECHO_LEN + 8 * RUB_OUT.len(), "it goes on");
+            }
+            assert!(!is_owner && !input.is_owned);
         }
-        assert!(!key(&mut input, &mut other), "nobody owns the console");
     }
 
-    /// A console that its owner on another CPU gives up just after a source found it owned
-    /// has nothing left behind.
+    /// Every call has room for its echo, whatever those before it echoed.
     #[test]
-    fn nothing_is_left_as_the_console_is_given_up() {
+    fn each_owner_has_a_run_of_its_own() {
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
+        record();
+        for _ in 0..2 * ECHO_LEN / 8 {
+            type_keys(b"abcd\n");
+            "efg\n".chars().for_each(receive_key);
+        }
+        assert_eq!(echoed(), "abcd\r\nefg\r\n".repeat(2 * ECHO_LEN / 8));
+    }
+
+    /// A paste as fast as the line carries it, while a process rubs out the longest line
+    /// there is for the keyboard, is all input.
+    #[test]
+    fn a_paste_does_not_wait_for_the_keyboards_echo() {
+        static IS_TYPING: AtomicBool = AtomicBool::new(false);
+        fn interrupt() {
+            receive(|| PastedUart.getb());
+            if IS_TYPING.load(Ordering::Relaxed) {
+                crate::arch::preempt_next(0, interrupt);
+            }
+        }
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        record();
+        type_keys(&[1; crate::line::LINE_LEN]);
+        Console::set_uart(&PastedUart);
+        let paste = b"abcdefg\n".repeat(400);
+        *PASTED.lock().unwrap() = Pasted {
+            paste: paste.iter().copied().collect(),
+            fifo: std::collections::VecDeque::new(),
+            written: 0,
+            lost: 0,
+        };
+        IS_TYPING.store(true, Ordering::Relaxed);
+        crate::arch::preempt_after(0, interrupt, || {
+            receive_key('\x15');
+            IS_TYPING.store(false, Ordering::Relaxed);
+        });
+        Console::set_uart(&ECHOED);
+        assert!(is_free());
+        let (came, lost) = {
+            let pasted = PASTED.lock().unwrap();
+            (paste.len() - pasted.paste.len(), pasted.lost)
+        };
+        assert!(came >= 2 * crate::line::LINE_LEN * RUB_OUT.len());
+        assert_eq!(lost, 0);
+        INPUT.with_leaf(|input| input.line.hold_raw());
+        assert_eq!(taken(), paste[..came]);
         reset();
-        let hold = RawHold::default();
-        hold.set(true);
+    }
+
+    /// The echo of what is typed just as the owner on another CPU gives it up is written.
+    #[test]
+    fn no_echo_is_left_as_its_owner_gives_it_up() {
         static MAY_END: AtomicBool = AtomicBool::new(false);
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        record();
         MAY_END.store(false, Ordering::Relaxed);
         let is_owned = || INPUT.with_leaf(|input| input.is_owned);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 crate::arch::set_test_cpu_id(1);
-                let mut bytes = b"u".iter().copied();
-                let bytes = std::cell::RefCell::new(&mut bytes);
+                let byte = std::cell::Cell::new(Some(b'u'));
                 receive(|| {
-                    let b = bytes.borrow_mut().next();
+                    let b = byte.take();
                     while b.is_none() && !MAY_END.load(Ordering::Acquire) {
                         std::thread::yield_now();
                     }
@@ -961,14 +938,41 @@ pub(crate) mod tests {
             crate::arch::preempt_after(0, give_up, || receive_key('k'));
         });
         assert!(is_free());
-        assert_eq!(taken(), b"uk");
-        hold.set(false);
+        assert_eq!(echoed(), "uk");
+        type_keys(b"\n");
+        assert_eq!(taken(), b"uk\n");
+    }
+
+    /// A line completed at the keyboard at any point of a read wakes the reader.
+    #[test]
+    fn the_keyboard_wakes_a_reader() {
+        let _lock = crate::proc::lock_for_test();
+        for after in 0.. {
+            crate::proc::reset_for_test();
+            reset();
+            let pid = crate::proc::kproc("reader", |_| {}, 0);
+            crate::proc::with_table(|table| table.procs[0].state = crate::proc::State::Running);
+            crate::mach::mach().current.store(pid, Ordering::Relaxed);
+            let press = || {
+                receive_key('é');
+                receive_key('\n');
+                assert!(!crate::proc::is_asleep(1), "it sleeps on");
+            };
+            let mut buf = [0; 8];
+            let (got, cut) = crate::arch::preempt_after(after, press, || read(&mut buf));
+            assert_eq!(got.map(|len| &buf[..len]), Ok("é\n".as_bytes()));
+            if !cut {
+                assert!(after > 3, "the read was hardly cut");
+                break;
+            }
+        }
+        crate::proc::reset_for_test();
     }
 
     /// Two CPUs that type at once leave nothing behind, and each one's keep their order.
     #[test]
     fn two_cpus_type_at_once() {
-        const COUNT: usize = if cfg!(miri) { 60 } else { WAITING_LEN };
+        const COUNT: usize = if cfg!(miri) { 60 } else { 1024 };
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
         reset();
@@ -996,8 +1000,8 @@ pub(crate) mod tests {
         hold.set(false);
     }
 
-    /// The reset keys count for the source they are typed at, and work while another
-    /// owner of the console gets no further.
+    /// The reset keys count for the source they are typed at, and work while the owner of
+    /// the echo gets no further.
     #[test]
     fn the_reset_keys_are_each_sources_own() {
         let _lock = crate::proc::lock_for_test();
@@ -1018,24 +1022,50 @@ pub(crate) mod tests {
 
         let uart = move || {
             type_keys(b"\x14\x14r");
-            assert!(INPUT.with_leaf(|input| input.is_owned), "nobody owns the console");
+            assert!(INPUT.with_leaf(|input| input.is_owned), "nobody owns the echo");
             assert_eq!(resets(), before + 3);
         };
         crate::arch::preempt_after(0, uart, || receive_key('x'));
         reset();
     }
 
-    /// A newline that a terminal sends with its return is part of that, and one typed
-    /// at the keyboard is not.
+    /// A character of the UART's that there is no room for is dropped whole, line and
+    /// echo, though the keyboard types in the middle of it.
+    #[test]
+    fn a_refused_character_is_dropped_whole() {
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        record();
+        type_keys(&[b'a'; 253]);
+        ECHOED.0.lock().unwrap().clear();
+        type_keys(b"\xf0");
+        receive_key('x');
+        type_keys(b"\x90\x8d\x88\n");
+        assert_eq!(taken(), [&[b'a'; 253][..], b"x\n"].concat());
+        assert_eq!(echoed(), "x\r\n");
+
+        let mut echoes = Echoes::new();
+        (0..ECHO_LEN - 3).for_each(|_| echoes.push(Source::Uart, Echo::Byte(b'a')));
+        echoes.push(Source::Uart, Echo::Byte(0xf0));
+        echoes.push(Source::Keyboard, Echo::Byte(b'x'));
+        [0x90, 0x8d, 0x88].iter().for_each(|&b| echoes.push(Source::Uart, Echo::Byte(b)));
+        assert_eq!(echoes.len, ECHO_LEN - 2, "a part of the character is echoed");
+    }
+
+    /// A newline that a terminal sends with its return is part of that, though the
+    /// keyboard types in between, and the keyboard's own is not.
     #[test]
     fn a_return_and_the_other_sources_newline_are_two() {
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
         reset();
-        type_keys(b"\r\n\r");
+        type_keys(b"\r\n");
+        assert_eq!(taken(), b"\n");
+        type_keys(b"\r");
         receive_key('\n');
+        assert_eq!(taken(), b"\n\n", "the keyboard's is not the UART's");
         type_keys(b"\n");
-        assert_eq!(taken(), b"\n\n\n\n");
+        assert_eq!(taken(), b"", "the UART's own is part of its return");
     }
 
     /// The reset keys reset in both modes.  They are input too.
