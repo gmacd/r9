@@ -107,8 +107,10 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// the error returned.
 pub fn load_image(image: &dyn Image, args: &[&[u8]]) -> crate::Result<Loaded> {
     let mut buf = bounce_buffer(IOUNIT)?;
-    let exec = read_headers(image, &mut buf)?;
-    let segments = lay_out(&exec)?;
+    let parsed = read_headers(image, &mut buf);
+    let exec = parsed.as_ref().map_err(|err| *err)?;
+    let mut segments = Segments::new();
+    lay_out(exec, &mut segments)?;
     let aspace = aspace_make().ok_or("load: cannot make the address space")?;
 
     let filled = exec
@@ -139,14 +141,18 @@ pub fn discard_aspace(aspace: AddrSpace) {
     }
 }
 
+/// The bytes of one (pointer, length) pair of the argument array.
+const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
+
 /// Place `args` at the top of the new stack: each argument's bytes copied
-/// down from the stack top, then the array of (pointer, length) pairs
+/// down from the stack top, and the array of (pointer, length) pairs
 /// below them, 16-byte aligned, and return the stack pointer — the array's
 /// address, 16-byte aligned — with the argument count and the array
 /// address.  An image with no arguments enters at the stack top, masked to
 /// a whole number of 16, which the stack top already is, with a count of
 /// zero.  The placement stays inside the stack segment, and one that would
-/// run off its bottom fails.
+/// run off its bottom fails.  Each pair is copied as it is made, since an
+/// array of them all is too much for the kernel's stack.
 fn place_args(
     aspace: AddrSpace,
     stack: Segment,
@@ -160,34 +166,25 @@ fn place_args(
         return Err("load: too many arguments");
     }
 
-    let mut pos = stack.top;
-    let mut ptrs = [0usize; MAX_ARGS];
-    for (i, arg) in args.iter().enumerate() {
-        pos = pos
-            .checked_sub(arg.len())
-            .filter(|&pos| pos >= stack.base)
-            .ok_or("load: the arguments do not fit the stack")?;
-        if !arg.is_empty() && !aspace_copy_in(aspace, pos, arg) {
-            return Err("load: cannot copy the arguments");
-        }
-        ptrs[i] = pos;
-    }
-
-    let arr = pos
-        .checked_sub(args.len() * 2 * core::mem::size_of::<u64>())
+    let arr = args
+        .iter()
+        .try_fold(stack.top - args.len() * PAIR_LEN, |left, arg| left.checked_sub(arg.len()))
         .map(|arr| arr & !0xf)
         .filter(|&arr| arr >= stack.base)
         .ok_or("load: the arguments do not fit the stack")?;
 
-    let mut pairs = [0u8; MAX_ARGS * 2 * core::mem::size_of::<u64>()];
+    let mut pos = stack.top;
     for (i, arg) in args.iter().enumerate() {
-        let pair = &mut pairs[i * 2 * core::mem::size_of::<u64>()..];
-        pair[..core::mem::size_of::<u64>()].copy_from_slice(&ptrs[i].to_le_bytes());
-        pair[core::mem::size_of::<u64>()..2 * core::mem::size_of::<u64>()]
-            .copy_from_slice(&(arg.len() as u64).to_le_bytes());
-    }
-    if !aspace_copy_in(aspace, arr, &pairs[..args.len() * 2 * core::mem::size_of::<u64>()]) {
-        return Err("load: cannot copy the argument array");
+        pos -= arg.len();
+        if !arg.is_empty() && !aspace_copy_in(aspace, pos, arg) {
+            return Err("load: cannot copy the arguments");
+        }
+        let mut pair = [0u8; PAIR_LEN];
+        pair[..PAIR_LEN / 2].copy_from_slice(&pos.to_le_bytes());
+        pair[PAIR_LEN / 2..].copy_from_slice(&arg.len().to_le_bytes());
+        if !aspace_copy_in(aspace, arr + i * PAIR_LEN, &pair) {
+            return Err("load: cannot copy the argument array");
+        }
     }
 
     Ok((arr, args.len(), arr))
@@ -235,13 +232,12 @@ fn kind_of(load: &Load) -> Kind {
     if load.flags & PF_X != 0 { Kind::Text } else { Kind::Data }
 }
 
-/// The segments of a parsed image, in whole pages: one for each `PT_LOAD`; the
+/// Put the segments of a parsed image into `segments`, in whole pages: one for each `PT_LOAD`; the
 /// empty segment that a `brk` moves, at the top of the highest data segment,
 /// which is the `end` symbol of the image's linker script; and the stack.  An
 /// image with no data segment gets no room for `brk`.  Fails when a load does not
 /// start at a page, reaches the stack, or leaves no slot for the others.
-fn lay_out(exec: &Executable) -> crate::Result<Segments> {
-    let mut segments = Segments::new();
+fn lay_out(exec: &Executable, segments: &mut Segments) -> crate::Result<()> {
     let mut data_top = None;
     for load in exec.loads() {
         let top = load.vaddr + load.mem_size;
@@ -255,13 +251,12 @@ fn lay_out(exec: &Executable) -> crate::Result<Segments> {
         if kind == Kind::Data {
             data_top = data_top.max(Some(top));
         }
-        push(&mut segments, kind, load.vaddr, top)?;
+        push(segments, kind, load.vaddr, top)?;
     }
     if let Some(top) = data_top {
-        push(&mut segments, Kind::Bss, top, top)?;
+        push(segments, Kind::Bss, top, top)?;
     }
-    push(&mut segments, STACK.kind, STACK.base, STACK.top)?;
-    Ok(segments)
+    push(segments, STACK.kind, STACK.base, STACK.top)
 }
 
 /// Add the segment `[base, top)` of `kind` to `segments`.
