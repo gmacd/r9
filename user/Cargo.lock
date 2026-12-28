@@ -24,6 +24,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cp"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "date"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +56,14 @@ name = "fbtext"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "grep"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "regexp",
 ]
 
 [[package]]
@@ -73,6 +95,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ls"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "memfs"
 version = "0.1.0"
 dependencies = [
@@ -80,7 +109,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mkdir"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "mount"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "mv"
 version = "0.1.0"
 dependencies = [
  "libr9",
@@ -106,6 +149,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "regexp"
+version = "0.1.0"
+
+[[package]]
+name = "rm"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "screentest"
 version = "0.1.0"
 dependencies = [
@@ -114,6 +168,13 @@ dependencies = [
 
 [[package]]
 name = "unmount"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "wc"
 version = "0.1.0"
 dependencies = [
  "libr9",

@@ -1,5 +1,5 @@
-//! What the commands share that needs no system call: flags, paths, dates, and
-//! the buffers behind input, output and directories.  What does need one is
+//! What the commands share that needs no system call: flags, paths, dates, modes,
+//! and the buffers behind input, output and directories.  What does need one is
 //! given it as a function, so all of this is tested on the host.  A command
 //! uses it through `libr9`.
 
@@ -12,6 +12,7 @@ mod date;
 mod error;
 mod flags;
 mod input;
+mod mode;
 mod output;
 pub mod path;
 mod process;
@@ -24,6 +25,7 @@ pub use date::Date;
 pub use error::{ERR_NOMEM, ERR_NOTDIR, Error};
 pub use flags::Flags;
 pub use input::InputBuffer;
+pub use mode::Mode;
 pub use output::OutputBuffers;
 pub use process::Process;
 pub use stat::{OwnedStat, Records};

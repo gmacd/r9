@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use ninep::{Qid, Stat};
 
@@ -40,6 +41,17 @@ impl OwnedStat {
     pub fn is_same_file(&self, other: &OwnedStat) -> bool {
         let id = |stat: &OwnedStat| (stat.ty, stat.dev, stat.qid.path, stat.qid.ty);
         id(self) == id(other)
+    }
+
+    /// The order by name, in bytes.
+    pub fn by_name(&self, other: &OwnedStat) -> Ordering {
+        self.name.cmp(&other.name)
+    }
+
+    /// The order by when the file was last written, latest first, and by name for
+    /// files of one time.
+    pub fn by_time(&self, other: &OwnedStat) -> Ordering {
+        other.mtime.cmp(&self.mtime).then_with(|| self.by_name(other))
     }
 }
 
@@ -155,6 +167,21 @@ mod tests {
         assert!(!same(Stat { dev: 3, ..stat }));
         assert!(!same(Stat { ty: 0, ..stat }));
         assert!(!same(Stat { qid: Qid { path: 8, ..qid }, ..stat }));
+    }
+
+    #[test]
+    fn files_are_ordered_by_name_or_latest_first() {
+        let files = [("b", 5), ("é", 5), ("a", 1), ("Z", 5), ("ab", 9), ("c", u32::MAX)];
+        let mut files =
+            files.map(|(name, mtime)| OwnedStat::from(&Stat { name, mtime, ..Stat::unchanged() }));
+        let names = |files: &[OwnedStat]| -> Vec<String> {
+            files.iter().map(|file| file.name.clone()).collect()
+        };
+        files.sort_by(OwnedStat::by_name);
+        assert_eq!(names(&files), ["Z", "a", "ab", "b", "c", "é"]);
+        files.reverse();
+        files.sort_by(OwnedStat::by_time);
+        assert_eq!(names(&files), ["c", "ab", "Z", "b", "é", "a"]);
     }
 
     #[test]

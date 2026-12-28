@@ -1,0 +1,35 @@
+//! Plan 9's `cp`: `cp [-x] file ... target` copies each plain file into the
+//! directory `target` under its own name, or one file to `target` when that is no
+//! directory.  A new file takes the mode of the one it is copied from and an
+//! existing one keeps its own, unless `-x` sets it.  `-x` does not set the
+//! modification time until there is a clock.  A file that cannot be copied is
+//! reported and the next gets its turn; what was written of it by then stays.
+
+#![no_std]
+#![no_main]
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+use libr9::Copying;
+
+/// The program's main: the runtime's `_start` calls it.  The exit status is the last
+/// error reported.
+#[unsafe(no_mangle)]
+extern "C" fn main() {
+    let mut flags = libr9::flags();
+    let mut preserve = false;
+    while let Some(flag) = flags.next_flag() {
+        match flag {
+            'x' => preserve = true,
+            _ => usage(),
+        }
+    }
+    if !libr9::each_target(flags.operands(), |file, dest| {
+        Copying::start(file, dest)?.finish(preserve)
+    }) {
+        usage()
+    }
+}
+
+fn usage() -> ! {
+    libr9::usage("cp [-x] file ... target")
+}

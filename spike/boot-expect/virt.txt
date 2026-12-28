@@ -33,9 +33,6 @@ ramfs: directory ok
 ramfs: remove ok
 ramfs: large file ok
 ramfs: cat ok
-cat: a good file
-cat: /tmp/missing: file does not exist
-cat: /tmp/missing: file does not exist
 init: /tmp/missing: file does not exist
 ramfs: exec ok
 ramfs: two writers ok
@@ -70,6 +67,14 @@ notes: kill ok
 notes: own note in a handler ok
 notes: write goes on ok
 notes: init goes on ok
+wc: ok
+mkdir: ok
+rm: ok
+cp: ok
+mv: ok
+ls: ok
+date: ok
+grep: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

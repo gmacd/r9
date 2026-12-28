@@ -23,6 +23,8 @@
 
 extern crate alloc;
 
+mod commands;
+mod harness;
 mod interrupt;
 mod notes;
 mod ramfs;
@@ -111,19 +113,27 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 12] = [
+const BOOT_PROGRAMS: [&str; 20] = [
     "bind",
     "cat",
+    "cp",
+    "date",
     "echo",
     "fbflip",
     "fbtext",
+    "grep",
     "init",
     "kill",
+    "ls",
+    "mkdir",
     "mount",
+    "mv",
     "ps",
     "ramfs",
+    "rm",
     "screentest",
     "unmount",
+    "wc",
 ];
 
 /// The records of the union of `/boot/bin` and `/dev`.
@@ -168,6 +178,7 @@ extern "C" fn main() {
     ramfs::check();
     interrupt::check();
     notes::check(own);
+    commands::check();
     check_namespace();
     check_watchdog();
     check_pci();
@@ -2338,11 +2349,6 @@ fn proc_lists(pid: u64) -> bool {
     found
 }
 
-/// The most bytes the `ps` and `kill` checks read off a pipe: at most 64
-/// processes, each one line of 8 columns for the pid, a space, 10 for the
-/// state, a space and the name of at most 27 bytes, the line ending.
-const PS_BUF_LEN: usize = 64 * 48;
-
 /// The checks of `ps` and `kill`, for init whose pid is `own`.  None is timed.
 fn check_ps_and_kill(own: u64) {
     check_ps_lists(own);
@@ -2352,63 +2358,14 @@ fn check_ps_and_kill(own: u64) {
     run("/boot/bin/kill", &[], "usage");
 }
 
-/// Run the program at `path` with `args` in a child, check that it exits well,
-/// and return what it wrote to its descriptor 1, in `buf`, and its pid.
-fn output_of<'a>(path: &str, args: &[&str], buf: &'a mut [u8; PS_BUF_LEN]) -> (&'a str, u64) {
-    output_with_status(path, args, "", buf)
-}
-
-/// [`output_of`] a program that is to exit with `want`.
-fn output_with_status<'a>(
-    path: &str,
-    args: &[&str],
-    want: &str,
-    buf: &'a mut [u8; PS_BUF_LEN],
-) -> (&'a str, u64) {
-    let Some((r, w)) = libr9::pipe() else { libr9::exits("init: the pipe of a command failed") };
-    let child = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
-        Some(libr9::Forked::Child) => {
-            if libr9::dup(w, 1).is_none() || !libr9::close(w) || !libr9::close(r) {
-                libr9::exits("the child did not get ready to exec");
-            }
-            libr9::exec(path, args);
-            libr9::exits("the exec failed")
-        }
-        Some(libr9::Forked::Parent(child)) => child,
-        None => libr9::exits("init: the fork for a command failed"),
-    };
-    if !libr9::close(w) {
-        libr9::exits("init: the close of the pipe of a command failed");
-    }
-    let mut len = 0;
-    loop {
-        if len == buf.len() {
-            libr9::exits("init: a command printed too much");
-        }
-        match libr9::read(r, &mut buf[len..]) {
-            Some(0) => break,
-            Some(n) => len += n,
-            None => libr9::exits("init: the read of the pipe of a command failed"),
-        }
-    }
-    if !libr9::close(r) {
-        libr9::exits("init: the close of the pipe of a command failed");
-    }
-    let mut msg = [0u8; AWAIT_BUF_LEN];
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, want)) {
-        libr9::exits("init: a command did not exit as it should");
-    }
-    (core::str::from_utf8(&buf[..len]).unwrap_or("not text"), child)
-}
-
 /// `ps` lists init, whose pid is `own`, and itself, running, each under its own
 /// pid and with its fields in their columns, and every pid is higher than the
 /// one before.
 fn check_ps_lists(own: u64) {
-    let mut buf = [0u8; PS_BUF_LEN];
-    let (text, ps) = output_of("/boot/bin/ps", &[], &mut buf);
+    let ps = harness::capture("/boot/bin/ps", &[], b"");
+    harness::expect(ps.errors.is_empty() && ps.status.is_empty(), "ps failed");
     let (mut last, mut saw_init, mut saw_ps) = (0, false, false);
-    for line in text.lines() {
+    for line in ps.output.lines() {
         let pid = line.get(..8).and_then(|pid| pid.trim_start().parse().ok());
         let (Some(pid), Some(state), Some(name)) = (pid, line.get(8..20), line.get(20..)) else {
             libr9::exits("init: ps printed a wrong line")
@@ -2418,7 +2375,7 @@ fn check_ps_lists(own: u64) {
         }
         last = pid;
         saw_init |= pid == own && name == "init";
-        saw_ps |= pid == ps && name == "ps" && state == " Running    ";
+        saw_ps |= pid == ps.pid && name == "ps" && state == " Running    ";
     }
     if !saw_init || !saw_ps {
         libr9::exits("init: ps did not list the processes");
@@ -2467,17 +2424,11 @@ fn check_kill_x_carries_on() {
 /// `kill cat` prints the one line for the only `cat`, which is blocked and
 /// which that leaves alone, and `kill kill` prints none for itself.
 fn check_kill_name_prints() {
-    let mut buf = [0u8; PS_BUF_LEN];
     let cat = BlockedCat::start();
-    let (text, _) = output_of("/boot/bin/kill", &["cat"], &mut buf);
-    let pid = text.strip_prefix("echo kill >/proc/").and_then(|rest| rest.strip_suffix("/ctl\n"));
-    if pid != Some(pid_digits(cat.pid, &mut [0u8; 20])) {
-        libr9::exits("init: kill by name printed the wrong lines");
-    }
+    let line = alloc::format!("echo kill >/proc/{}/ctl\n", cat.pid);
+    harness::capture("/boot/bin/kill", &["cat"], b"").expect_ok(&line);
     cat.end("");
-    if !output_of("/boot/bin/kill", &["kill"], &mut buf).0.is_empty() {
-        libr9::exits("init: kill by name printed its own line");
-    }
+    harness::capture("/boot/bin/kill", &["kill"], b"").expect_ok("");
 }
 
 /// The decimal digits of `pid` in `buf`, as text: the most bytes a pid

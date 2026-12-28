@@ -1,0 +1,271 @@
+//! Plan 9's regular expressions: a pattern is compiled to a program, which is run
+//! over a text to find where it matches.
+//!
+//! # The notation
+//!
+//! ```text
+//! e3:  literal | charclass | '.' | '^' | '$' | '(' e0 ')'
+//! e2:  e3 | e2 REP
+//! REP: '*' | '+' | '?'
+//! e1:  e2 | e1 e2
+//! e0:  e1 | e0 '|' e1
+//! ```
+//!
+//! - A literal is any character but `. * + ? [ ] ( ) | \ ^ $`, or any character after
+//!   a `\`, except that `\n` is a newline.
+//! - A class is `[s]` or `[^s]`, where `s` is not empty and holds characters and
+//!   ascending ranges `a-b`.  In `s` a `\` works as outside, `-` and `]` need one,
+//!   and so does a `^` that comes first.
+//! - `.` is any character but newline, and with [`Options::dot_newline`] newline too.
+//!   A negated class never matches newline.
+//! - `^` matches at the start of a line: at the start of the text and just after each
+//!   newline, but not where [`Regexp::find_at`] begins unless that is one.  `$` matches
+//!   at the end of a line: at the end of the text and just before each newline.
+//!   Neither takes the newline, so `a$\nb` matches all of `a`, newline, `b`.
+//!
+//! A caller whose pattern ends at a delimiter scans from the left, skips the character
+//! after each `\`, and stops at the first delimiter it comes to, in a class too.  In
+//! `s/a\\/b/` that is the second `/`.  The pattern is what is before it, as it is.
+//!
+//! Patterns and texts are bytes that hold UTF-8, and a character is one rune.  A byte
+//! that is no part of a rune is a character of its own, above every rune, which only
+//! the same byte in a pattern, a range, `.` or a negated class matches.  NUL is a
+//! character like any other.
+//!
+//! # Which match
+//!
+//! The whole match is the leftmost, and the longest of those that start there.  Of
+//! the ways to match that text, the machine keeps the one that at the first
+//! difference takes the earlier alternative, or another round of a repetition rather
+//! than none.  A way never comes back to the same place in the pattern without taking
+//! text, so an empty round of a repetition counts only when it is the one a `+` must
+//! have, or that of a `?`.  Each subexpression has the text it matched last on that
+//! way, or none:
+//!
+//! | pattern | text | match | subexpressions |
+//! |---|---|---|---|
+//! | `b+\|abc?` | `xabcbbb` | `abc` | |
+//! | `(a\|ab)(c\|bcd)?` | `abcd` | `abcd` | `a`, `bcd` |
+//! | `(a\|ab)(bc\|c)` | `abc` | `abc` | `a`, `bc` |
+//! | `(a*)(a*)` | `aa` | `aa` | `aa`, empty |
+//! | `((a)\|b)*` | `ab` | `ab` | `b`, `a` |
+//! | `(a*\|b)+.*` | `bb` | `bb` | empty |
+//! | `(a*\|b)*.*` | `bb` | `bb` | the first `b` |
+//!
+//! # Folding case
+//!
+//! With [`Options::fold_case`] a character of the text matches one of the pattern when
+//! [`char::to_lowercase`] gives the same for both.  A character whose lower case is
+//! more than one is left as it is.  A range matches a character when that, its
+//! lower case or its upper case is in it.
+//!
+//! # Bounds
+//!
+//! The machine keeps every way to match at once and goes over the text once, never
+//! back.  A search takes time in proportion to the length of the text times that of
+//! the pattern, and no memory: what it needs is allocated with the program.  That is
+//! at most 400 bytes for each instruction and 16 for each byte of the pattern, and
+//! there are at most two instructions for each byte and two more.  [`MAX_PATTERN`],
+//! [`MAX_DEPTH`] and [`MAX_INSTRUCTIONS`] are the limits.  A pattern near them is slow,
+//! though bounded: a search of 32 KiB can take seconds.
+//!
+//! [`Regexp::find_all`] is a search for each match, and each may look at all of the
+//! text that is left, so its time can grow as the square of the text's length: with
+//! `a*b|a` it does on a run of `a`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod compile;
+mod machine;
+mod rune;
+mod substitute;
+
+#[cfg(test)]
+mod tests;
+
+pub use compile::Builder;
+pub use substitute::substitute;
+
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt;
+use core::ops::Range;
+
+use compile::Program;
+use machine::Machine;
+
+/// The most bytes in a pattern, or in all those of a [`Builder`].
+pub const MAX_PATTERN: usize = 16 * 1024;
+
+/// The most parentheses open at once.
+pub const MAX_DEPTH: usize = 250;
+
+/// The most instructions in a program.
+pub const MAX_INSTRUCTIONS: usize = 16 * 1024;
+
+/// The most subexpressions a [`Match`] has: those after are matched, not reported.
+pub const MAX_GROUPS: usize = 9;
+
+/// How a pattern is to be understood.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// `.` matches newline too.
+    pub dot_newline: bool,
+    /// Upper and lower case are the same.
+    pub fold_case: bool,
+}
+
+/// A compiled pattern.
+pub struct Regexp {
+    program: Program,
+    machine: RefCell<Machine>,
+}
+
+impl Regexp {
+    /// Compile `pattern`.
+    pub fn new(pattern: impl AsRef<[u8]>) -> Result<Regexp, Error> {
+        Regexp::with_options(pattern, Options::default())
+    }
+
+    /// Compile `pattern`, understood as `options` say.
+    pub fn with_options(pattern: impl AsRef<[u8]>, options: Options) -> Result<Regexp, Error> {
+        let mut builder = Builder::new(options);
+        builder.add(pattern)?;
+        builder.build()
+    }
+
+    /// Compile `pattern` with every character in it literal.
+    pub fn literal(pattern: impl AsRef<[u8]>) -> Result<Regexp, Error> {
+        let mut builder = Builder::new(Options::default());
+        builder.add_literal(pattern)?;
+        builder.build()
+    }
+
+    /// The match in `text`.
+    pub fn find(&self, text: &[u8]) -> Option<Match> {
+        self.find_at(text, 0)
+    }
+
+    /// The match in `text` that starts at the offset `start`, where a character does,
+    /// or after it.
+    pub fn find_at(&self, text: &[u8], start: usize) -> Option<Match> {
+        self.machine.borrow_mut().search(&self.program, text, start)
+    }
+
+    /// Every match in `text`, each looked for from the end of the last.  An empty one
+    /// right there is passed over.
+    pub fn find_all(&self, text: &[u8]) -> impl Iterator<Item = Match> {
+        let mut last_end = None;
+        core::iter::from_fn(move || {
+            let mut found = self.find_at(text, last_end.unwrap_or(0))?;
+            if found.range().is_empty() && last_end == Some(found.end()) {
+                let (_, len) = rune::decode(&text[found.end()..])?;
+                found = self.find_at(text, found.end() + len)?;
+            }
+            last_end = Some(found.end());
+            Some(found)
+        })
+    }
+}
+
+/// Where a pattern matched, in offsets into the text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Match {
+    slots: [usize; SLOTS],
+}
+
+/// The start and the end of the match and of each subexpression.
+const SLOTS: usize = 2 * (MAX_GROUPS + 1);
+
+/// A slot of a subexpression that has matched nothing.
+const UNSET: usize = usize::MAX;
+
+impl Match {
+    /// Where the match starts.
+    pub fn start(&self) -> usize {
+        self.slots[0]
+    }
+
+    /// Just past where it ends.
+    pub fn end(&self) -> usize {
+        self.slots[1]
+    }
+
+    /// The whole match.
+    pub fn range(&self) -> Range<usize> {
+        self.start()..self.end()
+    }
+
+    /// What the subexpression matched that has the `n`th left parenthesis, counted
+    /// from 1, or with 0 the whole match.  It is `None` when it took no part in the
+    /// match, or there is none.
+    pub fn group(&self, n: usize) -> Option<Range<usize>> {
+        let slots = self.slots.as_chunks::<2>().0.get(n)?;
+        (slots[1] != UNSET).then(|| slots[0]..slots[1])
+    }
+}
+
+impl fmt::Debug for Match {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_list().entries((0..=MAX_GROUPS).map(|n| self.group(n))).finish()
+    }
+}
+
+/// What is wrong with a pattern or a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    EmptyPattern,
+    EmptyAlternative,
+    MissingOperand,
+    UnmatchedOpen,
+    UnmatchedClose,
+    UnmatchedOpenBracket,
+    UnmatchedCloseBracket,
+    EmptyClass,
+    MisplacedDash,
+    DescendingRange,
+    TrailingBackslash,
+    PatternTooLong,
+    TooDeep,
+    ProgramTooLarge,
+    NoMemory,
+}
+
+impl Error {
+    /// The error in a few words.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Error::EmptyPattern => "empty pattern",
+            Error::EmptyAlternative => "empty alternative",
+            Error::MissingOperand => "missing operand",
+            Error::UnmatchedOpen => "unmatched (",
+            Error::UnmatchedClose => "unmatched )",
+            Error::UnmatchedOpenBracket => "unmatched [",
+            Error::UnmatchedCloseBracket => "unmatched ]",
+            Error::EmptyClass => "empty class",
+            Error::MisplacedDash => "misplaced - in class",
+            Error::DescendingRange => "descending range",
+            Error::TrailingBackslash => "trailing \\",
+            Error::PatternTooLong => "pattern too long",
+            Error::TooDeep => "parentheses too deep",
+            Error::ProgramTooLarge => "pattern too large",
+            Error::NoMemory => "out of memory",
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+/// Add `item` to `items`.
+fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), Error> {
+    items.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    items.push(item);
+    Ok(())
+}
