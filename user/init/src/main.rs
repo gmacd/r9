@@ -110,7 +110,7 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 16] = [
+const BOOT_PROGRAMS: [&str; 17] = [
     "bind",
     "cat",
     "cp",
@@ -121,6 +121,7 @@ const BOOT_PROGRAMS: [&str; 16] = [
     "kill",
     "mkdir",
     "mount",
+    "mv",
     "ps",
     "ramfs",
     "rm",

@@ -50,6 +50,7 @@ wc: ok
 mkdir: ok
 rm: ok
 cp: ok
+mv: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

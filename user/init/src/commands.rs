@@ -9,6 +9,7 @@ pub fn check() {
     check_mkdir();
     check_rm();
     check_cp();
+    check_mv();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -254,4 +255,130 @@ fn check_cp() {
         DIR2,
     ]);
     libr9::println!("cp: ok");
+}
+
+/// What `mv` renames, moves across directories, and refuses.
+fn check_mv() {
+    const MV: &str = "/boot/bin/mv";
+    const A: &str = "/tmp/mv-a";
+    const B: &str = "/tmp/mv-b";
+    const F: &str = "/tmp/mv-a/f";
+    const G: &str = "/tmp/mv-a/g";
+    const H: &str = "/tmp/mv-a/h";
+    const D: &str = "/tmp/mv-a/d";
+    const INNER: &str = "/tmp/mv-a/d/inner";
+    const E: &str = "/tmp/mv-a/e";
+    const DIR: &str = "/tmp/mv-dir";
+    const S1: &str = "/tmp/mv-s1";
+    const S2: &str = "/tmp/mv-s2";
+    const NONE: &str = "/tmp/mv-none";
+    const GOOD: &str = "/tmp/mv-good";
+    const SELF: &str = "/tmp/mv-self";
+    let file = |path: &str, data: &[u8], perm: u32| {
+        let made = libr9::File::create(path, libr9::OWRITE, perm).and_then(|file| {
+            file.write(data)?;
+            file.close()
+        });
+        made.unwrap_or_else(|err| libr9::fail(path, err));
+    };
+    let dir = |path: &str| {
+        let made = libr9::create(path, libr9::OREAD, libr9::DMDIR | 0o755);
+        expect(made.is_some_and(libr9::close), "mv's check could not make a directory");
+    };
+    let gone = |path: &str| libr9::path_stat(path).is_err_and(|err| err.is_not_found());
+    let mode = |path: &str| libr9::path_stat(path).map(|stat| stat.mode & 0o777).unwrap_or(0);
+
+    dir(A);
+    dir(B);
+    file(F, b"one", 0o644);
+    capture(MV, &[F, G], b"").expect_ok("");
+    expect(gone(F) && read_file(G) == b"one", "mv did not rename in one directory");
+    file(H, b"old", 0o644);
+    capture(MV, &[G, H], b"").expect_ok("");
+    expect(gone(G) && read_file(H) == b"one", "mv did not rename onto an existing file");
+
+    dir(D);
+    write_file(INNER, b"in");
+    capture(MV, &[D, E], b"").expect_ok("");
+    let is_dir = libr9::path_stat(E).is_ok_and(|stat| stat.is_dir());
+    expect(
+        gone(D) && is_dir && read_file("/tmp/mv-a/e/inner") == b"in",
+        "mv did not rename a directory in place with its contents",
+    );
+
+    file(F, b"two", 0o600);
+    capture(MV, &[F, "/tmp/mv-b/g"], b"").expect_ok("");
+    expect(
+        gone(F) && read_file("/tmp/mv-b/g") == b"two" && mode("/tmp/mv-b/g") == 0o600,
+        "mv did not move a file across directories",
+    );
+
+    file(S1, b"s1", 0o644);
+    dir(DIR);
+    capture(MV, &[S1, DIR], b"").expect_ok("");
+    expect(
+        gone(S1) && read_file("/tmp/mv-dir/mv-s1") == b"s1",
+        "mv did not move a file into a directory",
+    );
+    file(S1, b"a", 0o644);
+    file(S2, b"b", 0o644);
+    capture(MV, &[S1, S2, DIR], b"").expect_ok("");
+    expect(
+        gone(S1)
+            && gone(S2)
+            && read_file("/tmp/mv-dir/mv-s1") == b"a"
+            && read_file("/tmp/mv-dir/mv-s2") == b"b",
+        "mv did not move two files into a directory",
+    );
+
+    file(GOOD, b"good", 0o644);
+    let missing = "mv: /tmp/mv-none: file does not exist\n";
+    capture(MV, &[NONE, GOOD, DIR], b"").expect_error("", missing, "file does not exist");
+    expect(read_file("/tmp/mv-dir/mv-good") == b"good", "mv stopped at the missing file");
+
+    dir("/tmp/mv-x");
+    dir(D);
+    let across = "mv: /tmp/mv-a/d: cannot move a directory to another directory\n";
+    capture(MV, &[D, "/tmp/mv-x"], b"").expect_error(
+        "",
+        across,
+        "cannot move a directory to another directory",
+    );
+    expect(
+        libr9::path_stat(D).is_ok_and(|stat| stat.is_dir()),
+        "mv moved a directory across directories",
+    );
+
+    file(SELF, b"keep", 0o644);
+    let same = "mv: /tmp/mv-self: cannot move a file onto itself\n";
+    capture(MV, &[SELF, SELF], b"").expect_error("", same, "cannot move a file onto itself");
+    capture(MV, &[SELF, "/tmp/./mv-self"], b"").expect_error(
+        "",
+        same,
+        "cannot move a file onto itself",
+    );
+    expect(read_file(SELF) == b"keep", "mv changed a file it was moving onto itself");
+
+    let usage = "usage: mv file ... target\n";
+    let wrong: [&[&str]; 4] = [&[S1], &["-z", S1, S2], &[S1, S2, S1], &[]];
+    for args in wrong {
+        capture(MV, args, b"").expect_error("", usage, "usage");
+    }
+
+    remove_all(&[
+        "/tmp/mv-a/e/inner",
+        H,
+        SELF,
+        "/tmp/mv-dir/mv-s1",
+        "/tmp/mv-dir/mv-s2",
+        "/tmp/mv-dir/mv-good",
+        "/tmp/mv-b/g",
+        E,
+        D,
+        "/tmp/mv-x",
+        DIR,
+        B,
+        A,
+    ]);
+    libr9::println!("mv: ok");
 }
