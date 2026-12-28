@@ -606,71 +606,67 @@ fn check_grep_errors() {
     misused("grep", synopsis, &[&[], &["-n"], &["-s"], &["-z", "a"], &["-e"], &["-f"]]);
 }
 
-const SEDF: &str = "/boot/bin/sed";
+const SED: &str = "/boot/bin/sed";
 
-/// How `sed` runs its script over the lines of the files.
+/// What `sed` does with its flags, its files and standard input.  The commands of its
+/// scripts are tested with the `sed` crate.
 fn check_sed() {
     enter("/tmp/sed");
     make_file("a", b"one\ntwo\nthree\n", 0o644);
-    make_file("b", b"four\ntwo\nfive\n", 0o644);
-    make_file("script", b"s/two/TWO/", 0o644);
+    make_file("b", b"four\n\nfive", 0o644);
+    make_file("empty", b"", 0o644);
+    make_file("script", b"/two/i\\\n\\ new\n$a\\\nend\n", 0o644);
+    make_file("blank", b"\n\nz\n", 0o644);
+    let long = "xy".repeat(10_000);
+    make_file("long", format!("{long}\n{long}").as_bytes(), 0o644);
 
     for (args, output) in [
-        (&["p", "a"][..], "one\none\ntwo\ntwo\nthree\nthree\n"),
-        (&["-n", "p", "a"], "one\ntwo\nthree\n"),
-        (&["1d", "a"], "two\nthree\n"),
-        (&["/two/s/.*/TWO/", "a"], "one\nTWO\nthree\n"),
-        (&["s/o/0/g", "a"], "0ne\ntw0\nthree\n"),
+        (&["2p", "a"][..], "one\ntwo\ntwo\nthree\n"),
         (&["-n", "2,3p", "a"], "two\nthree\n"),
-        (&["-n", "$p", "a"], "three\n"),
-        (&["y/ow/OW/", "a"], "One\ntWO\nthree\n"),
-        (&["-f", "script", "a"], "one\nTWO\nthree\n"),
-        (&["-e", "s/o/0/", "-e", "s/e/3/", "a"], "0n3\ntw0\nthr3e\n"),
-        (&["q", "a"], "one\n"),
-        (&["=", "a"], "1\none\n2\ntwo\n3\nthree\n"),
+        (&["-n", "/o$/=", "a"], "2\n"),
+        (&["s/e/<&>/", "a"], "on<e>\ntwo\nthr<e>e\n"),
+        (&["-g", "s/e/3/", "a"], "on3\ntwo\nthr33\n"),
+        (&["-gn", "s/e/3/p", "a"], "on3\nthr33\n"),
+        (&["y/ow/OW/;2q", "a"], "One\ntWO\n"),
+        (&["2,3c\\\ngone", "a"], "one\ngone\n"),
+        (&["-n", "$!{n;p;}", "a"], "two\n"),
+        (&["-f", "script", "a"], "one\n new\ntwo\nthree\nend\n"),
+        (&["-e", "s/o/a/", "-fscript", "-es/a/b/", "a"], "bne\ntwb\nthree\nend\n"),
+        (&["-e", "1a\\", "-e", "p", "a"], "one\np\ntwo\nthree\n"),
+        (&["-f", "empty", "a"], "one\ntwo\nthree\n"),
+        (&["-n", "-e", "4,$p", "a", "b"], "four\n\nfive\n"),
+        (&["-n", "$=;$p", "b", "a", "empty"], "6\nthree\n"),
+        (&["-n", "$p", "b"], "five\n"),
+        (&["-n", "$s/x.*y$/ok/p", "long"], "ok\n"),
     ] {
         prints("sed", args, output);
     }
-    check_sed_input();
-    check_sed_files();
+    capture(SED, &["$s/$/!/"], b"one\n\ntwo").expect_ok("one\n\ntwo!\n");
+    capture(SED, &["-n", "p"], b"").expect_ok("");
     check_sed_errors();
     leave("/tmp/sed");
     libr9::println!("sed: ok");
 }
 
-/// What `sed` does with standard input when no file is named.
-fn check_sed_input() {
-    capture(SEDF, &["s/o/0/"], b"one\n").expect_ok("0ne\n");
-    capture(SEDF, &["-n", "p"], b"x\ny\n").expect_ok("x\ny\n");
-    capture(SEDF, &["1d"], b"one\ntwo\n").expect_ok("two\n");
-    capture(SEDF, &["-g", "s/o/0/"], b"foo\n").expect_ok("f00\n");
-}
-
-/// The files as one stream, the line numbers running on across them, and a file that
-/// cannot be opened.
-fn check_sed_files() {
-    prints("sed", &["-n", "4p", "a", "b"], "four\n");
-    prints("sed", &["-n", "$p", "a", "b"], "five\n");
-    prints("sed", &["s/o/0/", "a", "b"], "0ne\ntw0\nthree\nf0ur\ntw0\nfive\n");
-    capture(SEDF, &["s/o/0/", "none", "a"], b"").expect_error(
-        "0ne\ntw0\nthree\n",
-        "sed: none: file does not exist\n",
-        NOT_FOUND,
-    );
-}
-
-/// What `sed` reports for a wrong script, and what it makes of how it is used.
+/// What `sed` reports, and what it goes on after.
 fn check_sed_errors() {
-    capture(SEDF, &["z", "a"], b"").expect_error(
-        "",
-        "sed: unknown function: z\n",
-        "unknown function: z",
-    );
-    capture(SEDF, &["-e", "p", "-e", "z", "a"], b"").expect_error(
-        "",
-        "sed: line 2: unknown function: z\n",
-        "unknown function: z",
-    );
+    let missing = "sed: none: file does not exist\n";
+    let last = "one\ntwo\nfour\n\nfive!\n";
+    let args = ["3d;$s/$/!/", "a", "none", "b", "none"];
+    capture(SED, &args, b"").expect_error(last, &missing.repeat(2), NOT_FOUND);
+    capture(SED, &["p", "none"], b"").expect_error("", missing, NOT_FOUND);
+    fails("sed", &["-f", "none", "a"], &[("none", NOT_FOUND)]);
+
+    for (args, line, error) in [
+        (&["z", "a"][..], "", "unknown function: z"),
+        (&["s/(/x/", "a"], "", "unmatched ("),
+        (&["g", "a"], "", "not yet: g"),
+        (&["-e", "p", "-e", "{", "a"], "line 2: ", "unmatched {"),
+        (&["-f", "blank", "a"], "line 3: ", "unknown function: z"),
+        (&["-f", "script", "-e", "1,2q", "a"], "line 5: ", "extra address for q"),
+    ] {
+        capture(SED, args, b"").expect_error("", &format!("sed: {line}{error}\n"), error);
+    }
     let synopsis = "[-gn] [-e script] [-f sfile] [file ...]";
-    misused("sed", synopsis, &[&[], &["-z"], &["-e"], &["-f"]]);
+    misused("sed", synopsis, &[&[], &["-n"], &["-z", "p"], &["-e"], &["-f"]]);
 }

@@ -1,16 +1,18 @@
-//! Plan 9's `sed`: `sed [-gn] [-e script] [-f sfile] [file ...]` runs a script of
-//! addressed commands over the lines of each file, or of standard input when none is
-//! named, writing what the script tells it to.
+//! Plan 9's `sed`: `sed [-gn] [-e script] [-f sfile] [file ...]` runs a script over the
+//! lines of the files, or of standard input when none is named, and prints the result.
 //!
-//! The script is the operand when there is no `-e` and no `-f`, else all that the `-e`
-//! arguments and the `-f` files give, joined with newlines in the order they come.  The
-//! files are read in order as one stream: the line numbers run on across them and `$`
-//! is the last line of the last.  A file that cannot be opened is reported and the rest
-//! are read.  `-n` writes no lines but those a command writes itself; `-g` makes every
-//! `s` replace every match.
+//! The script is all that the `-e` and the `-f` give, in their order, each starting on
+//! a new line, or the first operand when there are neither.  The `sed` crate says what
+//! it can hold.
 //!
-//! A wrong script ends the program with `sed: <message>` and the message as its status,
-//! the message told `line N: ` when the script has more than one line.
+//! - `-n` prints only what the script's commands print.
+//! - `-g` replaces every match in each `s`.
+//!
+//! The files are one input: line numbers run on from one to the next, and `$` is the
+//! last line of all.  A file that cannot be read is reported, the others are read, and
+//! the exit status is the error.  A wrong script ends the program with what is wrong as
+//! its status, printed as `sed: line 2: unmatched {`, or without the line when the
+//! script has only one.
 
 #![no_std]
 #![no_main]
@@ -18,186 +20,147 @@
 
 extern crate alloc;
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 use libr9::{Error, Input, Output};
-use sed::{Lines, Options, Script};
+use sed::{Lines, Options, Script, Sink};
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
     let mut options = Options::default();
-    let mut sources: Vec<Vec<u8>> = Vec::new();
+    let mut text = Vec::new();
+    let mut has_script = false;
     while let Some(flag) = flags.next_flag() {
         match flag {
             'g' => options.global = true,
             'n' => options.quiet = true,
-            'e' => sources.push(flags.value().unwrap_or_else(|| usage()).as_bytes().to_vec()),
+            'e' => {
+                add_line(&mut text, flags.value().unwrap_or_else(|| usage()).as_bytes());
+                has_script = true;
+            }
             'f' => {
                 let path = flags.value().unwrap_or_else(|| usage());
-                sources.push(read_whole(path).unwrap_or_else(|err| libr9::fail(path, err)));
+                add_file(&mut text, path).unwrap_or_else(|err| libr9::fail(path, err));
+                has_script = true;
             }
             _ => usage(),
         }
     }
     let mut operands = flags.operands();
-    if sources.is_empty() {
-        sources.push(operands.next().unwrap_or_else(|| usage()).as_bytes().to_vec());
+    if !has_script {
+        add_line(&mut text, operands.next().unwrap_or_else(|| usage()).as_bytes());
     }
-    let script =
-        Script::parse(&join(&sources), options).unwrap_or_else(|err| refuse(err, &sources));
-    let mut lines = Files::new(open(&mut operands));
-    let mut out = Out(Output::stdout());
-    script.run(&mut lines, &mut out).unwrap_or_else(|err| refuse(err, &sources));
-    libr9::exits("");
+    text.pop();
+    let is_one_line = !text.contains(&b'\n');
+    let script = Script::parse(&text, options).unwrap_or_else(|err| end(&err, is_one_line));
+    script
+        .run(&mut Files::new(operands), &mut Stdout(Output::stdout()))
+        .unwrap_or_else(|err| end(&err, is_one_line));
 }
 
 fn usage() -> ! {
     libr9::usage("sed [-gn] [-e script] [-f sfile] [file ...]")
 }
 
-/// The script text the `sources` give joined with newlines.
-fn join(sources: &[Vec<u8>]) -> Vec<u8> {
-    let mut text = Vec::new();
-    for (at, source) in sources.iter().enumerate() {
-        if at > 0 {
-            text.push(b'\n');
-        }
-        text.extend_from_slice(source);
-    }
-    text
-}
-
-/// End the program because of a wrong script.
-fn refuse(err: sed::Error, sources: &[Vec<u8>]) -> ! {
-    let message = err.message();
-    let many = sources.len() > 1 || sources.first().is_some_and(|source| source.contains(&b'\n'));
-    if many {
-        libr9::eprintln!("sed: line {}: {message}", err.line());
+/// End the program because of `err`, saying which line of the script it is on unless
+/// there is only one.
+fn end(err: &sed::Error, is_one_line: bool) -> ! {
+    if is_one_line {
+        libr9::eprintln!("sed: {}", err.message());
     } else {
-        libr9::eprintln!("sed: {message}");
+        libr9::eprintln!("sed: {err}");
     }
-    libr9::exits(message)
+    libr9::exits(err.message())
 }
 
-/// The whole of the file `path`, its lines joined with newlines.
-fn read_whole(path: &str) -> Result<Vec<u8>, Error> {
+fn add_line(text: &mut Vec<u8>, line: &[u8]) {
+    text.extend_from_slice(line);
+    text.push(b'\n');
+}
+
+fn add_file(text: &mut Vec<u8>, path: &str) -> Result<(), Error> {
     let mut input = Input::open(path)?;
-    let mut text = Vec::new();
     while let Some(line) = input.line()? {
-        if !text.is_empty() {
-            text.push(b'\n');
-        }
-        text.extend_from_slice(line);
+        add_line(text, line);
     }
-    Ok(text)
+    Ok(())
 }
 
-/// Open each of the `operands`, reporting the ones that cannot be opened, and collect
-/// the inputs with their names.
-fn open<'a>(operands: &mut impl Iterator<Item = &'a str>) -> Vec<(&'a str, Input)> {
-    let mut files = Vec::new();
-    for name in operands.by_ref() {
-        match Input::open(name) {
-            Ok(input) => files.push((name, input)),
-            Err(err) => libr9::report(name, err),
-        }
-    }
-    files
+/// The lines of the files that `paths` names, each opened when it is come to.
+struct Files<P> {
+    paths: P,
+    /// The file being read and its name.
+    file: Option<(&'static str, Input)>,
+    /// The last line read.
+    line: Vec<u8>,
+    /// Whether `line` is yet to be given.
+    is_ahead: bool,
 }
 
-/// The lines of the opened files as one stream, and of standard input when there are
-/// none.
-struct Files<'a> {
-    names: Vec<&'a str>,
-    inputs: Vec<Input>,
-    pos: usize,
-    peeked: Option<Vec<u8>>,
-    given: Option<Vec<u8>>,
-    last: bool,
-    failed: bool,
-}
-
-impl<'a> Files<'a> {
-    fn new(files: Vec<(&'a str, Input)>) -> Files<'a> {
-        let (names, inputs) = if files.is_empty() {
-            (vec!["stdin"], vec![Input::stdin()])
-        } else {
-            let mut names = Vec::with_capacity(files.len());
-            let mut inputs = Vec::with_capacity(files.len());
-            for (name, input) in files {
-                names.push(name);
-                inputs.push(input);
-            }
-            (names, inputs)
+impl<P: Iterator<Item = &'static str>> Files<P> {
+    /// The files of `paths`, or standard input when there are none.
+    fn new(mut paths: P) -> Files<P> {
+        let file = match paths.next() {
+            Some(path) => open(path),
+            None => Some(("stdin", Input::stdin())),
         };
-        Files { names, inputs, pos: 0, peeked: None, given: None, last: false, failed: false }
+        Files { paths, file, line: Vec::new(), is_ahead: false }
     }
 
-    /// The next line of the stream, crossing to the next file when one ends, as an owned
-    /// copy.  A file that cannot be read stops the stream.
-    fn read(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        while self.pos < self.inputs.len() {
-            match self.inputs[self.pos].line() {
-                Ok(Some(line)) => return Ok(Some(line.to_vec())),
-                Ok(None) => self.pos += 1,
-                Err(err) => {
-                    self.failed = true;
-                    return Err(err);
+    /// Have the next line in `line`, or say that there is none.
+    fn read(&mut self) -> Result<bool, sed::Error> {
+        loop {
+            let Some((name, input)) = &mut self.file else {
+                let Some(path) = self.paths.next() else { return Ok(false) };
+                self.file = open(path);
+                continue;
+            };
+            match input.line() {
+                Ok(Some(line)) => {
+                    self.line.clear();
+                    let room = self.line.try_reserve(line.len());
+                    room.map_err(|_| sed::Error::new("out of memory"))?;
+                    self.line.extend_from_slice(line);
+                    return Ok(true);
                 }
+                Ok(None) => {}
+                Err(err) => libr9::report(name, err),
             }
+            self.file = None;
         }
-        Ok(None)
-    }
-
-    /// Report a line that could not be read, naming the file at fault.
-    fn report(&self, err: Error) {
-        let name = self.names.get(self.pos).copied().unwrap_or("?");
-        libr9::report(name, err);
     }
 }
 
-impl Lines for Files<'_> {
+fn open(path: &'static str) -> Option<(&'static str, Input)> {
+    match Input::open(path) {
+        Ok(input) => Some((path, input)),
+        Err(err) => {
+            libr9::report(path, err);
+            None
+        }
+    }
+}
+
+impl<P: Iterator<Item = &'static str>> Lines for Files<P> {
     fn next_line(&mut self) -> Result<Option<&[u8]>, sed::Error> {
-        if self.failed {
-            return Ok(None);
-        }
-        let candidate = match self.peeked.take() {
-            Some(line) => Some(line),
-            None => match self.read() {
-                Ok(line) => line,
-                Err(err) => {
-                    self.report(err);
-                    return Ok(None);
-                }
-            },
-        };
-        let Some(candidate) = candidate else { return Ok(None) };
-        match self.read() {
-            Ok(Some(next)) => {
-                self.peeked = Some(next);
-                self.last = false;
-            }
-            Ok(None) => self.last = true,
-            Err(err) => {
-                self.report(err);
-                self.last = true;
-            }
-        }
-        self.given = Some(candidate);
-        Ok(self.given.as_deref())
+        let has_line = self.is_ahead || self.read()?;
+        self.is_ahead = false;
+        Ok(has_line.then_some(&self.line))
     }
 
-    fn is_last(&self) -> bool {
-        self.last
+    fn is_last(&mut self) -> Result<bool, sed::Error> {
+        if !self.is_ahead {
+            self.is_ahead = self.read()?;
+        }
+        Ok(!self.is_ahead)
     }
 }
 
-/// The lines a script writes to, which go to the standard output.
-struct Out(Output);
+struct Stdout(Output);
 
-impl sed::Sink for Out {
+impl Sink for Stdout {
     fn write(&mut self, bytes: &[u8]) {
         self.0.write(bytes);
     }

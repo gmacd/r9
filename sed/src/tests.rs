@@ -1,0 +1,649 @@
+use super::*;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// The lines of a text, whether or not the last has its newline.
+struct Input<'a> {
+    rest: &'a [u8],
+}
+
+impl Lines for Input<'_> {
+    fn next_line(&mut self) -> Result<Option<&[u8]>, Error> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let end = self.rest.iter().position(|&byte| byte == b'\n');
+        let line = &self.rest[..end.unwrap_or(self.rest.len())];
+        self.rest = &self.rest[end.map_or(self.rest.len(), |end| end + 1)..];
+        Ok(Some(line))
+    }
+
+    fn is_last(&mut self) -> Result<bool, Error> {
+        Ok(self.rest.is_empty())
+    }
+}
+
+/// What is written, of which no more than a limit is kept.
+struct Written {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Sink for Written {
+    fn write(&mut self, bytes: &[u8]) {
+        let room = self.limit - self.bytes.len();
+        self.bytes.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+}
+
+fn run(flags: &str, script: &[u8], input: &[u8]) -> Result<Vec<u8>, Error> {
+    let options = Options { quiet: flags.contains('n'), global: flags.contains('g') };
+    let mut written = Written { bytes: Vec::new(), limit: 1 << 20 };
+    Script::parse(script, options)?.run(&mut Input { rest: input }, &mut written)?;
+    Ok(written.bytes)
+}
+
+/// Check rows of flags, script, input and output.
+#[track_caller]
+fn check<T: AsRef<[u8]> + ?Sized>(rows: &[(&str, &T, &T, &T)]) {
+    let mut wrong = String::new();
+    for (flags, script, input, expected) in rows {
+        let (script, input, expected) = (script.as_ref(), input.as_ref(), expected.as_ref());
+        let output = match run(flags, script, input) {
+            Ok(output) if output == expected => continue,
+            Ok(output) => output.escape_ascii().to_string(),
+            Err(err) => err.to_string(),
+        };
+        let (script, input) = (script.escape_ascii(), input.escape_ascii());
+        let expected = expected.escape_ascii();
+        wrong += &format!("-{flags} '{script}' on '{input}': '{output}', not '{expected}'\n");
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// Check rows of a wrong script and the error it gives.
+#[track_caller]
+fn check_errors(rows: &[(&str, &str)]) {
+    let mut wrong = String::new();
+    for (script, expected) in rows {
+        let error = match Script::parse(script.as_bytes(), Options::default()) {
+            Ok(_) => "none".into(),
+            Err(err) => err.to_string(),
+        };
+        if error != *expected {
+            wrong += &format!("{script:?}: {error}, not {expected}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn cycle() {
+    check(&[
+        ("", "", "", ""),
+        ("", "", "a\nb\n", "a\nb\n"),
+        ("n", "", "a\nb\n", ""),
+        ("", "", "a\nb", "a\nb\n"),
+        ("", "", "\n", "\n"),
+        ("", "", "a\n\n", "a\n\n"),
+        ("", "# only\n#comments", "a\n", "a\n"),
+        ("n", "#n p", "a\n", ""),
+        ("", "  \n\t\n;; ;\n", "a\n", "a\n"),
+        ("", "p", "", ""),
+        ("", "$p", "", ""),
+        ("", "i\\\nx", "", ""),
+        ("", "p", "a", "a\na\n"),
+        ("n", "p", "a\n\nb", "a\n\nb\n"),
+        ("n", "p;p", "a\n", "a\na\n"),
+        ("n", "p ; p", "a\n", "a\na\n"),
+        ("n", "p;", "a\n", "a\n"),
+        ("n", ";p", "a\n", "a\n"),
+        ("n", "p # comment ; p\np", "a\n", "a\na\n"),
+        ("n", "p#p\n", "a\n", "a\n"),
+        ("n", " \t p \t \n\tp", "a\n", "a\na\n"),
+        ("", "d", "a\nb\n", ""),
+        ("", "d;p", "a\n", ""),
+        ("", "p;d;p", "a\n", "a\n"),
+    ]);
+}
+
+#[test]
+fn single_addresses() {
+    check(&[
+        ("n", "2p", "a\nb\nc\n", "b\n"),
+        ("n", "0p", "a\nb\n", ""),
+        ("n", "9p", "a\nb\n", ""),
+        ("n", "002p", "a\nb\n", "b\n"),
+        ("n", "99999999999999999999999p", "a\n", ""),
+        ("n", "$p", "a\nb\nc\n", "c\n"),
+        ("n", "$p", "a\nb\nc", "c\n"),
+        ("n", "$p", "a\n\n", "\n"),
+        ("n", "$p", "a", "a\n"),
+        ("n", "1p;$p", "a", "a\na\n"),
+        ("n", "/b/p", "a\nb\nabc\n", "b\nabc\n"),
+        ("n", "/^$/p", "a\n\nb\n", "\n"),
+        ("n", "/a|c/p", "a\nb\nc\n", "a\nc\n"),
+        ("n", "/a;p/p", "a;p\na\n", "a;p\n"),
+        ("n", r"/a\/b/p", "a/b\nab\n", "a/b\n"),
+        ("n", r"/[\/]/p", "a/b\nab\n", "a/b\n"),
+        ("n", r"\,b,p", "a\nb\n", "b\n"),
+        ("n", r"\,a\,b,p", "a,b\nab\n", "a,b\n"),
+        ("n", r"\xa\xbxp", "axb\nab\n", "axb\n"),
+        ("n", r"\nanp", "a\nb\n", "a\n"),
+        ("n", r"\nb\nnp", "bn\nb\n", "bn\n"),
+        ("n", r"\|a\|b|p", "a|b\na\n", "a|b\n"),
+        ("n", r"\|a|,\,c,p", "a\nb\nc\nd\n", "a\nb\nc\n"),
+        ("n", " 2 p", "a\nb\n", "b\n"),
+        ("n", "/b/ \tp", "a\nb\n", "b\n"),
+    ]);
+}
+
+#[test]
+fn ranges() {
+    check(&[
+        ("n", "2,3p", "a\nb\nc\nd\n", "b\nc\n"),
+        ("n", "2,2p", "a\nb\nc\n", "b\n"),
+        ("n", "3,1p", "a\nb\nc\nd\n", "c\n"),
+        ("n", "2,0p", "a\nb\nc\n", "b\n"),
+        ("n", "0,2p", "a\nb\n", ""),
+        ("n", "2,9p", "a\nb\nc\n", "b\nc\n"),
+        ("n", "2,$p", "a\nb\nc\n", "b\nc\n"),
+        ("n", "$,1p", "a\nb\nc\n", "c\n"),
+        ("n", "$,$p", "a\nb\nc\n", "c\n"),
+        ("n", "$,/a/p", "a\na\n", "a\n"),
+        ("n", "/b/,/d/p", "a\nb\nc\nd\ne\n", "b\nc\nd\n"),
+        ("n", "/b/,/z/p", "a\nb\nc\n", "b\nc\n"),
+        ("n", "/x/,/x/p", "x\na\nx\nb\nx\nc\n", "x\na\nx\nx\nc\n"),
+        ("n", "/a/,/b/p", "ab\nc\nb\nd\n", "ab\nc\nb\n"),
+        ("n", "/a/,/b/p", "a\nb\nc\na\nd\nb\ne\n", "a\nb\na\nd\nb\n"),
+        ("n", "/a/,/b/p", "a\nab\na\nb\nc\n", "a\nab\na\nb\n"),
+        ("n", "/a/,2p", "a\nb\nc\na\nb\n", "a\nb\na\n"),
+        ("n", "/a/,3p", "b\na\nc\na\na\n", "a\nc\na\na\n"),
+        ("n", "2,/a/p", "a\na\nb\na\nc\n", "a\nb\na\n"),
+        ("n", "1,/a/p", "a\nb\na\nb\n", "a\nb\na\n"),
+        ("n", "2 , 3 p", "a\nb\nc\nd\n", "b\nc\n"),
+        ("n", "2,\t3p", "a\nb\nc\nd\n", "b\nc\n"),
+        ("n", "1,2p;2,3p", "a\nb\nc\n", "a\nb\nb\nc\n"),
+        ("n", "1,3{n;n;n;p}", "a\nb\nc\nd\ne\nf\ng\nh\n", "d\n"),
+        ("n", "1{n;n};2,3p", "a\nb\nc\nd\n", ""),
+        ("n", "2,4{p;n;n;n}", "a\nb\nc\nd\ne\nf\ng\n", "b\n"),
+        ("n", "/a/,3{p;n;n}", "a\nb\nc\na\nd\n", "a\na\n"),
+    ]);
+}
+
+#[test]
+fn negation() {
+    check(&[
+        ("n", "2!p", "a\nb\nc\n", "a\nc\n"),
+        ("n", "$!p", "a\nb\nc\n", "a\nb\n"),
+        ("n", "/b/!p", "a\nb\nc\n", "a\nc\n"),
+        ("n", "2,3!p", "a\nb\nc\nd\n", "a\nd\n"),
+        ("n", "2,$!p", "a\nb\nc\n", "a\n"),
+        ("n", "!p", "a\n", ""),
+        ("n", "2 ! p", "a\nb\nc\n", "a\nc\n"),
+        ("n", "2!{p;=}", "a\nb\nc\n", "a\n1\nc\n3\n"),
+        ("n", "/a/,/b/!{p}", "x\na\nb\ny\n", "x\ny\n"),
+        ("", "1!s/a/b/", "a\na\n", "a\nb\n"),
+    ]);
+}
+
+#[test]
+fn blocks() {
+    check(&[
+        ("n", "{p}", "a\n", "a\n"),
+        ("n", "{}", "a\n", ""),
+        ("n", "1{};p", "a\n", "a\n"),
+        ("n", "{p;p;}", "a\n", "a\na\n"),
+        ("n", "2{p;=};1p", "a\nb\n", "a\nb\n2\n"),
+        ("n", "2{\n\tp\n\t=\n}\n1p", "a\nb\n", "a\nb\n2\n"),
+        ("n", "{ # note\np # }\n}", "a\n", "a\n"),
+        ("n", "2,3{/c/!{p}}", "a\nb\nc\nd\n", "b\n"),
+        ("n", "1,3{2,4{3{p}}};$p", "a\nb\nc\nd\n", "c\nd\n"),
+        ("n", "{{{p}}}", "a\n", "a\n"),
+        ("n", "2{{p}};{{=}}", "a\nb\n", "1\nb\n2\n"),
+        ("", "2{d};p", "a\nb\nc\n", "a\na\nc\nc\n"),
+        ("", "/a/{s/a/b/}", "a\nc\n", "b\nc\n"),
+        ("", "/a/{s/a/b/g;s/b/c/}", "aa\n", "cb\n"),
+        ("", "1{y/a/b/}", "a\n", "b\n"),
+        ("", "{q}", "a\nb\n", "a\n"),
+        ("n", "/a/{n;p}", "a\nb\na\nc\n", "b\nc\n"),
+        ("", "1{a\\\nx\n}\np", "a\n", "a\na\nx\n"),
+        ("n", "2,3{2,2p;3,3p}", "a\nb\nc\nd\n", "b\nc\n"),
+    ]);
+}
+
+#[test]
+fn numbers_next_and_quit() {
+    check(&[
+        ("", "=", "a\nb\n", "1\na\n2\nb\n"),
+        ("n", "$=", "a\nb\nc", "3\n"),
+        ("n", "/b/=", "a\nb\nb\n", "2\n3\n"),
+        ("n", "n;=", "a\nb\nc\n", "2\n"),
+        ("", "n;d", "a\nb\nc\nd\n", "a\nc\n"),
+        ("", "n;d", "a\nb\nc\n", "a\nc\n"),
+        ("n", "n;p", "a\nb\nc\n", "b\n"),
+        ("n", "$!n;p", "a\nb\nc\n", "b\nc\n"),
+        ("", "n;n;s/./x/", "a\nb\nc\nd\n", "a\nb\nx\nd\n"),
+        ("", "p;n;p", "a\n", "a\na\n"),
+        ("n", "n;$p", "a\nb\n", "b\n"),
+        ("", "q", "a\nb\n", "a\n"),
+        ("n", "q", "a\nb\n", ""),
+        ("", "q;p", "a\nb\n", "a\n"),
+        ("", "2q", "a\nb\nc\n", "a\nb\n"),
+        ("", "$q", "a\nb\n", "a\nb\n"),
+        ("n", "/b/{p;q}", "a\nb\nb\n", "b\n"),
+        ("", "a\\\nx\nq", "a\nb\n", "a\nx\n"),
+        ("n", "a\\\nx\nq", "a\nb\n", "x\n"),
+    ]);
+}
+
+#[test]
+fn text() {
+    check(&[
+        ("", "a\\\nx", "a\nb\n", "a\nx\nb\nx\n"),
+        ("n", "a\\\nx", "a\n", "x\n"),
+        ("", "i\\\nx", "a\nb\n", "x\na\nx\nb\n"),
+        ("n", "i\\\nx", "a\n", "x\n"),
+        ("", "a\\\nx\np", "a\n", "a\na\nx\n"),
+        ("", "p\ni\\\nx", "a\n", "a\nx\na\n"),
+        ("", "a\\\nx\nd", "a\nb\n", "x\nx\n"),
+        ("", "a\\\n1\na\\\n2", "a\n", "a\n1\n2\n"),
+        ("", "a\\\nx\nn", "a\nb\n", "a\nx\nb\n"),
+        ("", "a\\\nx\nn", "a\n", "a\nx\n"),
+        ("n", "a\\\nx\nn\np", "a\nb\n", "x\nb\n"),
+        ("", "a\\\n1\nn\na\\\n2", "a\nb\nc\n", "a\n1\nb\n2\nc\n1\n"),
+        ("", "a\\\nx\\\ny", "a\n", "a\nx\ny\n"),
+        ("", "a\\\nx\\\ny\np", "a\n", "a\na\nx\ny\n"),
+        ("", "a\\\n  x\\\n\ty", "a\n", "a\nx\ny\n"),
+        ("", "a\\\n\\  x\\\n\\\ty z ", "a\n", "a\n  x\n\ty z \n"),
+        ("", "a\\\nx\\\\", "a\n", "a\nx\\\n"),
+        ("", "a\\\nx\\\\\np", "a\n", "a\na\nx\\\n"),
+        ("", "a\\\nx\\\\\\\ny", "a\n", "a\nx\\\ny\n"),
+        ("", "a\\\nx\\ny&\\1", "a\n", "a\nxny&1\n"),
+        ("", "a\\\nx;p}#", "a\n", "a\nx;p}#\n"),
+        ("", "a\\\n", "a\n", "a\n\n"),
+        ("", "a\\\n\np", "a\n", "a\na\n\n"),
+        ("", "a\\\nx\\\n\\\ny", "a\n", "a\nx\n\ny\n"),
+        ("", "$a\\\nend", "a\nb", "a\nb\nend\n"),
+        ("", "2i\\\nx", "a\nb\n", "a\nx\nb\n"),
+    ]);
+}
+
+#[test]
+fn change() {
+    check(&[
+        ("", "c\\\nx", "a\nb\n", "x\nx\n"),
+        ("n", "c\\\nx", "a\n", "x\n"),
+        ("", "2c\\\nx\\\ny", "a\nb\nc\n", "a\nx\ny\nc\n"),
+        ("", "c\\\nx\np", "a\n", "x\n"),
+        ("", "2,3c\\\nx", "a\nb\nc\nd\n", "a\nx\nd\n"),
+        ("", "3,2c\\\nx", "a\nb\nc\nd\n", "a\nb\nx\nd\n"),
+        ("", "/a/,/b/c\\\nx", "a\nc\nb\nd\na\nb\n", "x\nd\nx\n"),
+        ("", "/a/,/b/c\\\nx", "ab\nc\nb\nd\n", "x\nd\n"),
+        ("", "2,$c\\\nx", "a\nb\nc\n", "a\nx\n"),
+        ("", "$,$c\\\nx", "a\nb\n", "a\nx\n"),
+        ("", "2,9c\\\nx", "a\nb\nc\n", "a\nx\n"),
+        ("", "2!c\\\nx", "a\nb\nc\n", "x\nb\nx\n"),
+        ("", "2,3!c\\\nx", "a\nb\nc\nd\ne\n", "x\nb\nc\nx\nx\n"),
+        ("", "$!c\\\nx", "a\nb\n", "x\nb\n"),
+        ("", "1,2{c\\\nx\n}", "a\nb\nc\n", "x\nx\nc\n"),
+        ("", "a\\\ny\nc\\\nx", "a\n", "x\ny\n"),
+    ]);
+}
+
+#[test]
+fn substitution() {
+    check(&[
+        ("", "s/a/b/", "aa\nc\n", "ba\nc\n"),
+        ("", "s/a/b/g", "aca\n", "bcb\n"),
+        ("g", "s/a/b/", "aca\n", "bcb\n"),
+        ("g", "s/a/b/g", "aa\n", "bb\n"),
+        ("g", "s/a/b/;s/b/c/", "aa\n", "cc\n"),
+        ("", "s/a/b/p", "aa\nc\n", "ba\nba\nc\n"),
+        ("n", "s/a/b/p", "aa\nc\n", "ba\n"),
+        ("n", "s/a/b/gp", "aa\n", "bb\n"),
+        ("n", "s/a/b/pg", "aa\n", "bb\n"),
+        ("gn", "s/a/b/p", "aa\n", "bb\n"),
+        ("n", "s/a/a/p", "a\n", "a\n"),
+        ("n", "s/a/b/", "a\n", ""),
+        ("", "s/a/b/ ; s/b/c/ # d", "a\n", "c\n"),
+        ("", "s/a//", "bab\n", "bb\n"),
+        ("", "s/b+/[&&]/", "abbc\n", "a[bbbb]c\n"),
+        ("", r"s/b/\&/", "abc\n", "a&c\n"),
+        ("", r"s/b/\\/", "abc\n", "a\\c\n"),
+        ("", r"s/(a)(b)/\2\1\0/", "ab\n", "baab\n"),
+        ("", r"s/(.)(.)(.)(.)(.)(.)(.)(.)(.)/\9\8\7\6\5\4\3\2\1/", "123456789\n", "987654321\n"),
+        ("", r"s/(a)|(b)/<\1\2>/g", "ab\n", "<a><b>\n"),
+        ("", r"s/a/<\5>/", "a\n", "<>\n"),
+        ("", r"s/a/\n/", "a\n", "n\n"),
+        ("", "s/b/x\\\ny/", "abc\n", "ax\nyc\n"),
+        ("n", "s/b/\\\n/p;s/^c/d/p", "abc\n", "a\nc\na\nd\n"),
+        ("n", "s/b/\\\n/;/a\\nc/p", "abc\n", "a\nc\n"),
+        ("", "s/b/\\\n/;s/\\n/-/", "abc\n", "a-c\n"),
+        ("", "s/,/\\\n/g;s/^/> /g", "a,b,c\n", "> a\n> b\n> c\n"),
+        ("", "s/,/\\\n/g;s/$/;/g", "a,b\n", "a;\nb;\n"),
+        ("", "s/x*/-/g", "abc\n", "-a-b-c-\n"),
+        ("", "s/x*/-/", "abc\n", "-abc\n"),
+        ("", "s/x*/-/g", "axxb\n", "-a-b-\n"),
+        ("", "s/b*/-/g", "abc\n", "-a-c-\n"),
+        ("", "s/x*/-/g", "\n", "-\n"),
+        ("", "s/x*/-/g", "éa\n", "-é-a-\n"),
+        ("", "s/^/>/g", "aa\n", ">aa\n"),
+        ("", "s/$/</", "a\n", "a<\n"),
+        ("", "s/^$/empty/", "\na\n", "empty\na\n"),
+        ("", "s/a+|b/x/g", "aabab\n", "xxxx\n"),
+        ("", "s/./é/g", "aéb\n", "ééé\n"),
+        ("", "s/a/;}#/", "a\n", ";}#\n"),
+    ]);
+}
+
+#[test]
+fn delimiters() {
+    check(&[
+        ("", r"s/a\/b/c\/d/", "a/b\n", "c/d\n"),
+        ("", "s|/a|/b|", "/a\n", "/b\n"),
+        ("", r"s|a\|b|x|", "a|b\n", "x\n"),
+        ("", r"s|a\|b|x|", "a\n", "a\n"),
+        ("", r"s.a\.b.x.", "acb a.b\n", "acb x\n"),
+        ("", r"s,a,\,,", "a\n", ",\n"),
+        ("", "s a b g", "aa\n", "bb\n"),
+        ("", "s;a;b;;s;b;c;", "a\n", "c\n"),
+        ("", "s#a#b#", "a\n", "b\n"),
+        ("", "sxaxbx", "a\n", "b\n"),
+        ("", "sgagbgg", "aa\n", "bb\n"),
+        ("", r"s1(a)1<\1>1", "a\n", "<1>\n"),
+        ("", r"s&a&<\&>&", "a\n", "<&>\n"),
+        ("", r"sna\nnbn", "an\n", "b\n"),
+        ("", "séaébé", "a\n", "b\n"),
+        ("", "séaéèé", "a\n", "è\n"),
+        ("", r"séa\ééb\éé", "aé\n", "bé\n"),
+        ("", r"s/\\/x/", "a\\b\n", "axb\n"),
+        ("", r"s/a\\/b/", "a\\\n", "b\n"),
+        ("", r"s/[\/]/x/", "a/\n", "ax\n"),
+        ("", r"s/[\]\-]/x/g", "]-\n", "xx\n"),
+        ("", "y|/|x|", "/\n", "x\n"),
+        ("", r"y,\,a,x\,,", ",a\n", "x,\n"),
+        ("", r"yna\nnbxn", "an\n", "bx\n"),
+        ("", "yéaébé", "a\n", "b\n"),
+    ]);
+}
+
+#[test]
+fn empty_expression() {
+    check(&[
+        ("", "/a/s//b/", "ca\nc\n", "cb\nc\n"),
+        ("", "s/a/b/;s//c/", "aa\n", "bc\n"),
+        ("n", "/a/,//p", "a\nb\na\nc\n", "a\nb\na\n"),
+        ("", "/a/s/b/c/;s//d/", "ab\nb\n", "ac\nd\n"),
+        ("n", r"/a/{\,,p}", "a\nb\n", "a\n"),
+        ("g", "s/a/b/;s//c/", "aa\n", "bb\n"),
+    ]);
+}
+
+#[test]
+fn transliteration() {
+    check(&[
+        ("", "y/abc/xyz/", "aabbccd\n", "xxyyzzd\n"),
+        ("", "y/ab/ba/", "abba\n", "baab\n"),
+        ("", "y/aé/éa/", "aé\n", "éa\n"),
+        ("", "y/a/€/", "aba\n", "€b€\n"),
+        ("", r"y/\/a/a\//", "/a\n", "a/\n"),
+        ("", r"y/\\/x/", "a\\n\n", "axn\n"),
+        ("", r"y/a/\\/", "a\n", "\\\n"),
+        ("", r"y/,/\n/", "a,b\n", "a\nb\n"),
+        ("", "s/,/\\\n/;y/\\n/;/", "a,b\n", "a;b\n"),
+        ("", "y///", "a\n", "a\n"),
+        ("", "y/aa/bc/", "a\n", "b\n"),
+        ("", "y/a/b/;y/b/c/", "a\n", "c\n"),
+        ("", "1y/a/b/ # c", "a\na\n", "b\na\n"),
+    ]);
+}
+
+#[test]
+fn bytes() {
+    check::<[u8]>(&[
+        ("", b"", b"\xff\xfe\xc3\n", b"\xff\xfe\xc3\n"),
+        ("", b"s/a/b/", b"\xffa\x80\n", b"\xffb\x80\n"),
+        ("", b"s/./x/g", b"\xff\xc3\xa9\n", b"xx\n"),
+        ("", b"y/a/b/", b"\xffa\xe2\x82\n", b"\xffb\xe2\x82\n"),
+        ("", b"y/\xff/a/", b"\xff\xfe\n", b"a\xfe\n"),
+        ("", b"s/x*/-/g", b"\xff\xfe\n", b"-\xff-\xfe-\n"),
+        ("", b"", b"a\r\nb\r\n", b"a\r\nb\r\n"),
+        ("", b"s/\r$//", b"a\r\n", b"a\n"),
+        ("n", b"/a$/p", b"a\r\na\n", b"a\n"),
+        ("", b"s/\0/x/", b"a\0b\n", b"axb\n"),
+        ("", b"a\\\n\xff", b"a\n", b"a\n\xff\n"),
+        ("", b"s\xc3a\xc3\xc3\xa9\xc3", b"a\n", b"\xc3\xa9\n"),
+    ]);
+}
+
+#[test]
+fn errors() {
+    check_errors(&[
+        ("z", "line 1: unknown function: z"),
+        ("p\n\nz", "line 3: unknown function: z"),
+        ("é", "line 1: unknown function: é"),
+        ("p\r", "line 1: extra text after p"),
+        ("1,2z", "line 1: unknown function: z"),
+        ("1 2p", "line 1: unknown function: 2"),
+        ("!!p", "line 1: unknown function: !"),
+        ("1", "line 1: missing function"),
+        ("1\np", "line 1: missing function"),
+        ("1;p", "line 1: missing function"),
+        ("1#p", "line 1: missing function"),
+        ("1,2", "line 1: missing function"),
+        ("!", "line 1: missing function"),
+        ("{!}", "line 1: missing function"),
+        ("1,p", "line 1: missing address"),
+        ("1,", "line 1: missing address"),
+        (",2p", "line 1: missing address"),
+        ("1,2,3p", "line 1: unknown function: ,"),
+        ("1,2q", "line 1: extra address for q"),
+        ("1,2=", "line 1: extra address for ="),
+        ("p\n1,2a\\\nx", "line 2: extra address for a"),
+        ("1,2i\\\nx", "line 1: extra address for i"),
+        ("1,2r x", "line 1: extra address for r"),
+        ("{p\n1}", "line 2: extra address for }"),
+        ("1:x", "line 1: extra address for :"),
+        ("p\n{\np", "line 2: unmatched {"),
+        ("{\n{p}", "line 1: unmatched {"),
+        ("}", "line 1: unmatched }"),
+        ("{p}\n}", "line 2: unmatched }"),
+        ("pp", "line 1: extra text after p"),
+        ("p p", "line 1: extra text after p"),
+        ("d;q2", "line 1: extra text after q"),
+        ("{p}p", "line 1: extra text after }"),
+        ("y/a/b/g", "line 1: extra text after y"),
+        ("s/a/b/ g", "line 1: extra text after s"),
+        ("s", "line 1: missing delimiter"),
+        ("s\n", "line 1: missing delimiter"),
+        (r"s\a\b\", "line 1: missing delimiter"),
+        ("s/a", "line 1: missing delimiter"),
+        ("s/a/b", "line 1: missing delimiter"),
+        ("s/a/b\nc/", "line 1: missing delimiter"),
+        ("s/a\nb/c/", "line 1: missing delimiter"),
+        (r"s/a/b\", "line 1: missing delimiter"),
+        (r"s/a/b\/", "line 1: missing delimiter"),
+        ("y/a/b", "line 1: missing delimiter"),
+        ("/a", "line 1: missing delimiter"),
+        (r"\", "line 1: missing delimiter"),
+        (r"\,a", "line 1: missing delimiter"),
+        ("s/a/b/1", "line 1: unknown flag: 1"),
+        ("s/a/b/gx", "line 1: unknown flag: x"),
+        ("s/a/b\\\nc/\nz", "line 3: unknown function: z"),
+        ("s/a/b\\\nc/x", "line 1: unknown flag: x"),
+        ("y/ab/x/", "line 1: lists of unequal length"),
+        ("y/é/xy/", "line 1: lists of unequal length"),
+        ("s/(/x/", "line 1: unmatched ("),
+        ("p\n/a**[/p", "line 2: unmatched ["),
+        ("/[b-a]/p", "line 1: descending range"),
+        ("//p", "line 1: missing expression"),
+        ("s//x/", "line 1: missing expression"),
+        ("a", "line 1: missing \\ and newline after a"),
+        ("a x", "line 1: missing \\ and newline after a"),
+        ("i\nx", "line 1: missing \\ and newline after i"),
+        ("c\\x", "line 1: missing \\ and newline after c"),
+        ("a\\", "line 1: unterminated text"),
+        ("a\\\nx\\", "line 1: unterminated text"),
+        ("a\\\nx\\\ny\nz", "line 4: unknown function: z"),
+    ]);
+}
+
+#[test]
+fn functions_not_yet_there() {
+    for letter in "gGhHxNDPbt:rw".chars() {
+        check_errors(&[(&format!("p\n{letter}"), &format!("line 2: not yet: {letter}"))]);
+    }
+    check_errors(&[("s/a/b/w f", "line 1: not yet: w"), ("1,2N", "line 1: not yet: N")]);
+}
+
+#[test]
+fn run_again() {
+    let script = Script::parse(b"2,/x/d", Options::default()).unwrap();
+    for _ in 0..2 {
+        let mut written = Written { bytes: Vec::new(), limit: 100 };
+        script.run(&mut Input { rest: b"a\nb\nc\n" }, &mut written).unwrap();
+        assert_eq!(written.bytes, b"a\n");
+    }
+}
+
+/// Lines `a` without end, where asking for the last is an error, as is reading more
+/// than `left`.
+struct Endless {
+    left: usize,
+}
+
+impl Lines for Endless {
+    fn next_line(&mut self) -> Result<Option<&[u8]>, Error> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| Error::new("read on"))?;
+        Ok(Some(b"a"))
+    }
+
+    fn is_last(&mut self) -> Result<bool, Error> {
+        Err(Error::new("looked ahead"))
+    }
+}
+
+#[test]
+fn reads_no_further_than_needed() {
+    for (script, result) in [
+        ("2q", "a\na\n"),
+        ("1,2c\\\nx", "looked ahead: "),
+        ("p", "read on: a\na\na\na\n"),
+        ("$p", "looked ahead: "),
+        ("2,$p", "read on: a\na\na\n"),
+        ("n", "looked ahead: "),
+    ] {
+        let script = Script::parse(script.as_bytes(), Options::default()).unwrap();
+        let mut written = Written { bytes: Vec::new(), limit: 100 };
+        let ended = script.run(&mut Endless { left: 2 }, &mut written);
+        let error = ended.map_or_else(|err| format!("{err}: "), |()| String::new());
+        assert_eq!(error + &String::from_utf8_lossy(&written.bytes), result);
+    }
+}
+
+#[test]
+fn long_lines() {
+    let len = if cfg!(miri) { 300 } else { 100_000 };
+    let line = "ab".repeat(len / 2);
+    let input = format!("{line}\n{line}");
+    let twice = |line: &str| format!("{line}\n{line}\n");
+    check(&[
+        ("", "", &input, &twice(&line)),
+        ("", "s/b/c/g", &input, &twice(&"ac".repeat(len / 2))),
+        ("", "s/x*/-/g", &input, &twice(&("-a-b".repeat(len / 2) + "-"))),
+        ("", "y/ab/ba/", &input, &twice(&"ba".repeat(len / 2))),
+        ("", "s/.*/<&>/", &input, &twice(&format!("<{line}>"))),
+        ("n", "$s/b$/&/p", &input, &format!("{line}\n")),
+    ]);
+    let text = format!("a\\\n{line}");
+    check(&[("n", &*text, "a", &format!("{line}\n"))]);
+    let deep = "{".repeat(len) + "p" + &"}".repeat(len);
+    check(&[("n", &*deep, "a", "a\n")]);
+}
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % limit
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+
+    /// Some commands that are right, in up to `depth` blocks.
+    fn commands(&mut self, depth: usize, script: &mut String) {
+        const ADDRESSES: [&str; 8] = ["1", "2", "3", "$", "0", "/a/", "/^$/", r"\,b|c,"];
+        const EXPRESSIONS: [&str; 8] = ["a", "x*", "^", "$", "(a)|b", ".", r"\n", "[^a]+"];
+        const REPLACEMENTS: [&str; 6] = ["", "&-&", r"\1x", "\\\n", r"\/", "é"];
+        for _ in 0..self.below(5) {
+            script.push_str(self.pick(&["", " ", "\t"]));
+            let addresses = self.below(3);
+            if addresses > 0 {
+                script.push_str(self.pick(&ADDRESSES));
+            }
+            if addresses > 1 {
+                script.push_str(self.pick(&[",", " , "]));
+                script.push_str(self.pick(&ADDRESSES));
+            }
+            script.push_str(self.pick(&["", "", "!", " ! "]));
+            let one = ["=", "q", "a\\\nx\\\n y", "i\\\n\\ z"];
+            match self.below(if depth > 0 { 5 } else { 4 }) {
+                0 if addresses < 2 => script.push_str(self.pick(&one)),
+                0 | 1 => script.push_str(self.pick(&["p", "d", "n", "c\\\nw"])),
+                2 => script.push_str(self.pick(&["y/ab/ba/", r"y,\n\,,;b,", "y/é/a/"])),
+                3 => {
+                    let expression = self.pick(&EXPRESSIONS);
+                    let replacement = self.pick(&REPLACEMENTS);
+                    *script += &format!("s/{expression}/{replacement}/");
+                    script.push_str(self.pick(&["", "g", "p", "gp"]));
+                }
+                _ => {
+                    script.push('{');
+                    self.commands(depth - 1, script);
+                    script.push('}');
+                }
+            }
+            script.push_str(self.pick(&["\n", "\n", "\n#}\n", "\n;"]));
+        }
+    }
+}
+
+const FUZZ_INPUT: &[u8] = b"a\nabc\n\nb,c\xff\na";
+
+#[test]
+fn any_bytes_are_safe() {
+    const LIKELY: &[u8] = b"123$/\\,!{};#\n pdqnsyaic=/abg/&(*[^.\xff";
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let mut right = 0;
+    for round in 0..if cfg!(miri) { 200 } else { 100_000 } {
+        let script: Vec<u8> = (0..random.below(24))
+            .map(|_| match round % 2 {
+                0 => random.below(256) as u8,
+                _ => LIKELY[random.below(LIKELY.len())],
+            })
+            .collect();
+        right += usize::from(run("", &script, FUZZ_INPUT).is_ok());
+    }
+    assert!(right > 0);
+}
+
+#[test]
+fn right_scripts_run() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    for _ in 0..if cfg!(miri) { 100 } else { 100_000 } {
+        let mut script = String::new();
+        random.commands(2, &mut script);
+        let flags = random.pick(&["", "n", "g", "gn"]);
+        if let Err(err) = run(flags, script.as_bytes(), FUZZ_INPUT) {
+            panic!("{script:?}: {err}");
+        }
+    }
+}
