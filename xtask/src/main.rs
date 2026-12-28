@@ -12,6 +12,7 @@ use target_lexicon::Triple;
 
 mod bootfs;
 mod config;
+mod disk;
 mod expect;
 mod frames;
 mod serve;
@@ -269,6 +270,18 @@ fn main() {
                 ],
             ),
         )
+        .subcommand(
+            clap::Command::new("mkfs").about("Makes an image of a file system").args(&[
+                clap::arg!(<image> "The file to make").value_parser(clap::value_parser!(PathBuf)),
+                clap::arg!(<size> "Its size in bytes, or with a K, M or G"),
+                clap::arg!([dir] "Directory to fill it from")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            ]),
+        )
+        .subcommand(clap::Command::new("fsck").about("Checks an image of a file system").args(&[
+            clap::arg!(-r --repair "Repair what can be repaired"),
+            clap::arg!(<image> "The image").value_parser(clap::value_parser!(PathBuf)),
+        ]))
         .subcommand(netboot_command())
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .get_matches();
@@ -303,6 +316,16 @@ fn main() {
             DistStep::new(m).run()?;
             s3.run()
         }),
+        Some(("mkfs", m)) => {
+            let path = |name| m.get_one::<PathBuf>(name).map(PathBuf::as_path);
+            let size = m.get_one::<String>("size").unwrap();
+            disk::mkfs(path("image").unwrap(), size, path("dir")).map(|made| println!("{made}"))
+        }
+        Some(("fsck", m)) => {
+            let image = m.get_one::<PathBuf>("image").unwrap();
+            disk::fsck(image, m.get_flag("repair"), &mut io::stdout())
+                .map(|summary| println!("{summary}"))
+        }
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
     } {
@@ -1019,8 +1042,10 @@ impl TestStep {
             return self.run_miri();
         }
 
-        let packages =
-            ["port", "ninep", "heap", "memfs", "command", "regexp", "sed", "ed", "rc", "xtask"];
+        let packages = [
+            "port", "ninep", "heap", "memfs", "command", "regexp", "sed", "ed", "rc", "diskfs",
+            "xtask",
+        ];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
 
         let rustup_state = RustupState::new();
@@ -1076,6 +1101,7 @@ impl TestStep {
         runs.push((strings(&["--package", "sed"]), vec![]));
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
+        runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }

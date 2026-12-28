@@ -1,0 +1,646 @@
+//! The files and directories, each known by the path number of its qid.
+
+use ninep::{DMAPPEND, DMDIR, Qid, Stat};
+
+use crate::file::Bitmap;
+use crate::layout::*;
+use crate::*;
+
+/// The path number of a file's qid.  Another file never has it, short of 2^32 files
+/// in one inode.
+pub type Id = u64;
+
+/// The root directory.
+pub const ROOT: Id = ROOT_INO as Id;
+
+/// The most files open at once.
+pub const NOPEN: usize = 256;
+
+/// Who makes a change, and when.
+#[derive(Clone, Copy, Debug)]
+pub struct By<'a> {
+    /// The user.
+    pub uid: &'a str,
+    /// The time, in seconds since 1970.
+    pub time: u32,
+}
+
+/// A file that `count` fids have open, and whether it has been removed since.
+#[derive(Clone, Copy)]
+struct Open {
+    id: Id,
+    count: u32,
+    is_removed: bool,
+}
+
+/// What [`Fs::find`] looks for in a directory.
+enum Want<'a> {
+    Name(&'a str),
+    Ino(u32),
+    Any,
+}
+
+/// What [`Fs::find`] found: the entry and its slot, and else a slot for a new one.
+struct Found {
+    entry: Option<(u32, Entry)>,
+    room: u32,
+}
+
+/// The file system on the device `D`.  A change that has returned is on the disk.
+///
+/// The permissions of files are kept but not enforced, and the same goes for the mode
+/// bit that lets one fid at a time open a file.
+pub struct Fs<D> {
+    pub(crate) dev: D,
+    pub(crate) layout: Layout,
+    pub(crate) bitmap: Bitmap,
+    pub(crate) free: u32,
+    pub(crate) next_block: u32,
+    next_ino: u32,
+    opens: [Open; NOPEN],
+    is_stopped: bool,
+}
+
+/// Make an empty file system that takes all of `dev`, in place of what is there.  The
+/// root belongs to the user of `by` and that user's group.
+pub fn format<D: Device>(dev: &mut D, by: By<'_>) -> Result<Layout, &'static str> {
+    let layout = Layout::new(dev.count())?;
+    let user = owner(by.uid)?;
+    let zeros = [0; BLOCK];
+    dev.write(SUPER, &zeros)?;
+    dev.write(layout.copy(), &zeros)?;
+    dev.flush()?;
+    for at in BITMAP..layout.table {
+        let first = (at - BITMAP) * BITS;
+        let mut bits = [0xff; BLOCK];
+        for block in first.max(layout.data)..first.saturating_add(BITS).min(layout.copy()) {
+            let bit = block - first;
+            bits[bit as usize / 8] ^= 1 << (bit % 8);
+        }
+        dev.write(at, &bits)?;
+    }
+    for at in layout.table..layout.data {
+        let mut block = zeros;
+        let (root_at, start) = layout.inode_place(ROOT_INO);
+        if at == root_at {
+            let root = Inode {
+                mode: DMDIR | PERMS,
+                is_used: true,
+                atime: by.time,
+                mtime: by.time,
+                parent: ROOT_INO,
+                uid: user,
+                gid: user,
+                muid: user,
+                ..Inode::free(0)
+            };
+            root.encode(&mut block[start..start + INODE_LEN]);
+        }
+        dev.write(at, &block)?;
+    }
+    dev.flush()?;
+    dev.write(layout.copy(), &layout.encode())?;
+    dev.flush()?;
+    dev.write(SUPER, &layout.encode())?;
+    dev.flush()?;
+    Ok(layout)
+}
+
+/// The layout that the superblocks of `dev` give, and which of the two are good.
+pub(crate) fn read_layout<D: Device>(dev: &mut D) -> Result<(Layout, [bool; 2]), &'static str> {
+    let count = dev.count();
+    if count < BLOCKS_MIN {
+        return Err(ERR_FORMAT);
+    }
+    let mut block = [0; BLOCK];
+    dev.read(SUPER, &mut block)?;
+    match Layout::decode(&block, count) {
+        Ok(layout) => {
+            dev.read(layout.copy(), &mut block)?;
+            Ok((layout, [true, block == layout.encode()]))
+        }
+        Err(_) => {
+            dev.read(count - 1, &mut block)?;
+            let layout = Layout::decode(&block, count)?;
+            if layout.blocks == count { Ok((layout, [false, true])) } else { Err(ERR_FORMAT) }
+        }
+    }
+}
+
+impl<D: Device> Fs<D> {
+    /// The file system that is on `dev`.
+    pub fn mount(mut dev: D) -> Result<Fs<D>, &'static str> {
+        let (layout, _) = read_layout(&mut dev)?;
+        let mut fs = Fs {
+            dev,
+            layout,
+            bitmap: Bitmap::EMPTY,
+            free: 0,
+            next_block: layout.data,
+            next_ino: ROOT_INO,
+            opens: [Open { id: 0, count: 0, is_removed: false }; NOPEN],
+            is_stopped: false,
+        };
+        fs.free = fs.count_free()?;
+        Ok(fs)
+    }
+
+    /// Give the device back.
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
+    /// Where the parts of the disk are.
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// How many blocks no file has.
+    pub fn free_blocks(&self) -> u32 {
+        self.free
+    }
+
+    /// Write a block, or fail when a write has failed before.
+    pub(crate) fn write_block(&mut self, at: u32, data: &Block) -> Result<(), &'static str> {
+        if self.is_stopped {
+            return Err(ERR_STOPPED);
+        }
+        self.dev.write(at, data).inspect_err(|_| self.is_stopped = true)
+    }
+
+    /// Wait until all that was written is safe.
+    fn flush(&mut self) -> Result<(), &'static str> {
+        self.dev.flush().inspect_err(|_| self.is_stopped = true)
+    }
+
+    fn read_inode(&mut self, ino: u32) -> Result<Inode, &'static str> {
+        let (at, start) = self.layout.inode_place(ino);
+        let mut block = [0; BLOCK];
+        self.dev.read(at, &mut block)?;
+        Inode::decode(&block[start..start + INODE_LEN], &self.layout)
+    }
+
+    /// The inode `ino`, which another block says is of a file.
+    fn read_used(&mut self, ino: u32) -> Result<Inode, &'static str> {
+        let inode = self.read_inode(ino)?;
+        if inode.is_used { Ok(inode) } else { Err(ERR_DAMAGED) }
+    }
+
+    pub(crate) fn write_inode(&mut self, ino: u32, inode: &Inode) -> Result<(), &'static str> {
+        let (at, start) = self.layout.inode_place(ino);
+        let mut block = [0; BLOCK];
+        self.dev.read(at, &mut block)?;
+        inode.encode(&mut block[start..start + INODE_LEN]);
+        self.write_block(at, &block)
+    }
+
+    /// The number of a free inode, and its next generation.
+    fn find_inode(&mut self) -> Result<(u32, u32), &'static str> {
+        let mut block = [0; BLOCK];
+        let mut loaded = 0;
+        for _ in 0..self.layout.inodes {
+            let ino = self.next_ino;
+            self.next_ino = if ino + 1 < self.layout.inodes { ino + 1 } else { ROOT_INO };
+            let (at, start) = self.layout.inode_place(ino);
+            if at != loaded {
+                self.dev.read(at, &mut block)?;
+                loaded = at;
+            }
+            let inode = Inode::decode(&block[start..start + INODE_LEN], &self.layout);
+            if let Ok(Inode { is_used: false, generation, .. }) = inode {
+                return Ok((ino, generation.wrapping_add(1)));
+            }
+        }
+        Err(ERR_FULL)
+    }
+
+    /// The inode of the file `id`, and its number.
+    fn inode(&mut self, id: Id) -> Result<(u32, Inode), &'static str> {
+        let ino = id as u32;
+        if !(ROOT_INO..self.layout.inodes).contains(&ino) {
+            return Err(ERR_GONE);
+        }
+        let inode = self.read_inode(ino)?;
+        if inode.is_used && inode.id(ino) == id { Ok((ino, inode)) } else { Err(ERR_GONE) }
+    }
+
+    /// The inode of the file `id`, which must not be a directory, and its number.
+    fn file(&mut self, id: Id) -> Result<(u32, Inode), &'static str> {
+        let (ino, inode) = self.inode(id)?;
+        if inode.is_dir() { Err(ERR_ISDIR) } else { Ok((ino, inode)) }
+    }
+
+    fn opened(&mut self, id: Id) -> Option<&mut Open> {
+        self.opens.iter_mut().find(|open| open.count > 0 && open.id == id)
+    }
+
+    fn is_removed(&mut self, id: Id) -> bool {
+        self.opened(id).is_some_and(|open| open.is_removed)
+    }
+
+    /// The directory that holds `id`, or an error when it has been removed.
+    pub fn parent(&mut self, id: Id) -> Result<Id, &'static str> {
+        let (_, inode) = self.inode(id)?;
+        if self.is_removed(id) {
+            return Err(ERR_GONE);
+        }
+        Ok(self.read_used(inode.parent)?.id(inode.parent))
+    }
+
+    pub fn is_dir(&mut self, id: Id) -> Result<bool, &'static str> {
+        Ok(self.inode(id)?.1.is_dir())
+    }
+
+    pub fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
+        Ok(qid_of(id, &self.inode(id)?.1))
+    }
+
+    /// Look through the slots of the directory `dir`.
+    fn find(&mut self, dir: &Inode, want: Want<'_>) -> Result<Found, &'static str> {
+        let mut block = [0; BLOCK];
+        let mut room = None;
+        for index in 0..blocks_in(dir.length) {
+            self.read_file_block(dir, index, &mut block)?;
+            for slot in 0..SLOTS {
+                let at = index * SLOTS + slot;
+                let Some(entry) = Entry::decode(&block, slot, &self.layout)? else {
+                    room = room.or(Some(at));
+                    continue;
+                };
+                let is_wanted = match want {
+                    Want::Name(name) => entry.name() == name,
+                    Want::Ino(ino) => entry.ino == ino,
+                    Want::Any => true,
+                };
+                if is_wanted {
+                    return Ok(Found { entry: Some((at, entry)), room: at });
+                }
+            }
+        }
+        Ok(Found { entry: None, room: room.unwrap_or(blocks_in(dir.length) * SLOTS) })
+    }
+
+    /// The slot and the entry of the inode `ino` in its directory `dir`.
+    fn find_ino(&mut self, dir: &Inode, ino: u32) -> Result<(u32, Entry), &'static str> {
+        self.find(dir, Want::Ino(ino))?.entry.ok_or(ERR_DAMAGED)
+    }
+
+    /// Write the slot `slot` of the directory `dir`, whose inode is then to be written.
+    fn store_slot(
+        &mut self,
+        dir: &mut Inode,
+        slot: u32,
+        bytes: &[u8; SLOT_LEN],
+    ) -> Result<(), &'static str> {
+        let within = (slot % SLOTS) as usize * SLOT_LEN;
+        self.store(dir, (slot / SLOTS) as u64 * BLOCK as u64 + within as u64, bytes)?;
+        dir.length = dir.length.next_multiple_of(BLOCK as u64);
+        Ok(())
+    }
+
+    /// The file `name` leads to from the directory `dir`, where `..` is the directory
+    /// above, and the root's is itself.
+    pub fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {
+        let above = self.parent(dir)?;
+        let (_, inode) = self.inode(dir)?;
+        if !inode.is_dir() {
+            return Err(ERR_NOTDIR);
+        }
+        if name == ".." {
+            return Ok(above);
+        }
+        let (_, entry) = self.find(&inode, Want::Name(name))?.entry.ok_or(ERR_NOENT)?;
+        Ok(self.read_used(entry.ino)?.id(entry.ino))
+    }
+
+    /// Fail unless the directory `dir` can have a new file called `name`.
+    fn check_new_name(&mut self, dir: Id, name: &str) -> Result<(), &'static str> {
+        check_name(name)?;
+        match self.walk(dir, name) {
+            Ok(_) => Err(ERR_EXISTS),
+            Err(ERR_NOENT) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Make an empty file in the directory `dir`, or a directory when `mode` has
+    /// [`DMDIR`].  It belongs to the user of `by` and the group of `dir`.
+    pub fn create(
+        &mut self,
+        dir: Id,
+        name: &str,
+        mode: u32,
+        by: By<'_>,
+    ) -> Result<Id, &'static str> {
+        self.check_new_name(dir, name)?;
+        if mode & !(DMDIR | MODES) != 0 {
+            return Err(ERR_BADMODE);
+        }
+        let user = owner(by.uid)?;
+        let (parent, mut above) = self.inode(dir)?;
+        let slot = self.find(&above, Want::Name(name))?.room;
+        if slot / SLOTS >= FILE_BLOCKS {
+            return Err(ERR_FULL);
+        }
+        self.check_room(&above, slot / SLOTS, slot / SLOTS)?;
+        let (ino, generation) = self.find_inode()?;
+        let inode = Inode {
+            mode,
+            is_used: true,
+            atime: by.time,
+            mtime: by.time,
+            parent,
+            uid: user,
+            gid: above.gid,
+            muid: user,
+            ..Inode::free(generation)
+        };
+        self.write_inode(ino, &inode)?;
+        self.store_slot(&mut above, slot, &Entry::new(ino, name)?.encode())?;
+        touch(&mut above, user, by.time);
+        self.write_inode(parent, &above)?;
+        self.flush()?;
+        Ok(inode.id(ino))
+    }
+
+    /// Take the file `id` out of its directory, and free it unless it is open.
+    pub fn remove(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str> {
+        self.parent(id)?;
+        if id == ROOT {
+            return Err(ERR_ROOT);
+        }
+        let (ino, mut inode) = self.inode(id)?;
+        if inode.is_dir() && self.find(&inode, Want::Any)?.entry.is_some() {
+            return Err(ERR_NOTEMPTY);
+        }
+        let user = owner(by.uid)?;
+        let parent = inode.parent;
+        let mut above = self.read_used(parent)?;
+        let (slot, _) = self.find_ino(&above, ino)?;
+        self.store_slot(&mut above, slot, &[0; SLOT_LEN])?;
+        match self.opened(id) {
+            Some(open) => open.is_removed = true,
+            None => self.free_file(ino, &mut inode)?,
+        }
+        touch(&mut above, user, by.time);
+        self.write_inode(parent, &above)?;
+        self.flush()
+    }
+
+    /// Free the inode `ino`, which no directory has, and its blocks.
+    fn free_file(&mut self, ino: u32, inode: &mut Inode) -> Result<(), &'static str> {
+        inode.is_used = false;
+        self.resize(ino, inode, 0)
+    }
+
+    /// Note that one more fid has the file `id` open.  A file that is open can be used
+    /// after it is removed, until as many calls of [`close`](Fs::close).
+    pub fn open(&mut self, id: Id) -> Result<(), &'static str> {
+        self.parent(id)?;
+        if let Some(open) = self.opened(id) {
+            open.count += 1;
+            return Ok(());
+        }
+        let open = self.opens.iter_mut().find(|open| open.count == 0).ok_or(ERR_TOOMANY)?;
+        *open = Open { id, count: 1, is_removed: false };
+        Ok(())
+    }
+
+    /// Note that one fid fewer has the file `id` open, and free the file when it has
+    /// been removed and that was the last.
+    pub fn close(&mut self, id: Id) -> Result<(), &'static str> {
+        let Some(open) = self.opened(id) else { return Ok(()) };
+        open.count -= 1;
+        if open.count > 0 || !open.is_removed {
+            return Ok(());
+        }
+        let (ino, mut inode) = self.inode(id)?;
+        self.free_file(ino, &mut inode)?;
+        self.flush()
+    }
+
+    /// Fill `buf` with the bytes of the file `id` at `offset`, and give how many there
+    /// are: none at its end or past it.
+    pub fn read(&mut self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize, &'static str> {
+        let (_, inode) = self.file(id)?;
+        let left = inode.length.saturating_sub(offset);
+        let count = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let mut block = [0; BLOCK];
+        let mut done = 0;
+        while done < count {
+            let at = offset + done as u64;
+            let start = (at % BLOCK as u64) as usize;
+            let len = (count - done).min(BLOCK - start);
+            self.read_file_block(&inode, (at / BLOCK as u64) as u32, &mut block)?;
+            buf[done..done + len].copy_from_slice(&block[start..start + len]);
+            done += len;
+        }
+        Ok(count)
+    }
+
+    /// Write all of `data` to the file `id` at `offset`, with zeros before it when that
+    /// is past the end, or at the end when the file is one to append to.  Writing
+    /// nothing changes nothing.
+    pub fn write(
+        &mut self,
+        id: Id,
+        offset: u64,
+        data: &[u8],
+        by: By<'_>,
+    ) -> Result<(), &'static str> {
+        let check_end = |offset: u64| {
+            let end = offset.checked_add(data.len() as u64);
+            end.filter(|&end| end <= FILE_MAX).ok_or(ERR_FILEMAX)
+        };
+        check_end(offset)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (ino, mut inode) = self.file(id)?;
+        let user = owner(by.uid)?;
+        let offset = if inode.mode & DMAPPEND != 0 { inode.length } else { offset };
+        check_end(offset)?;
+        self.store(&mut inode, offset, data)?;
+        touch(&mut inode, user, by.time);
+        self.write_inode(ino, &inode)?;
+        self.flush()
+    }
+
+    /// Cut the file `id` to `len` bytes, or lengthen it to that with zeros, for which
+    /// it takes no blocks.
+    pub fn set_len(&mut self, id: Id, len: u64, by: By<'_>) -> Result<(), &'static str> {
+        if len > FILE_MAX {
+            return Err(ERR_FILEMAX);
+        }
+        let (ino, mut inode) = self.file(id)?;
+        touch(&mut inode, owner(by.uid)?, by.time);
+        self.resize(ino, &mut inode, len)?;
+        self.flush()
+    }
+
+    /// Set the time the file `id` was last read, which [`read`](Fs::read) does not.
+    pub fn set_atime(&mut self, id: Id, time: u32) -> Result<(), &'static str> {
+        let (ino, mut inode) = self.inode(id)?;
+        inode.atime = time;
+        self.write_inode(ino, &inode)?;
+        self.flush()
+    }
+
+    /// Put the stat record of the file `id` in `buf`, and give its length.  A file that
+    /// has been removed has an empty name.
+    pub fn stat(&mut self, id: Id, buf: &mut [u8]) -> Result<usize, &'static str> {
+        let (ino, inode) = self.inode(id)?;
+        if id == ROOT {
+            return encode_stat(id, &inode, "/", buf);
+        }
+        if self.is_removed(id) {
+            return encode_stat(id, &inode, "", buf);
+        }
+        let above = self.read_used(inode.parent)?;
+        let (_, entry) = self.find_ino(&above, ino)?;
+        encode_stat(id, &inode, entry.name(), buf)
+    }
+
+    /// Fill `buf` with the whole stat records of the files in the directory `dir` from
+    /// the place `from` on, and give their length and the place after them.  The first
+    /// place is 0, and the length is 0 at the end.  A place stays good while files come
+    /// and go: a file that stays is given once.
+    pub fn read_dir(
+        &mut self,
+        dir: Id,
+        from: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, u32), &'static str> {
+        let (_, inode) = self.inode(dir)?;
+        if !inode.is_dir() {
+            return Err(ERR_NOTDIR);
+        }
+        let mut block = [0; BLOCK];
+        let mut len = 0;
+        for index in from / SLOTS..blocks_in(inode.length) {
+            self.read_file_block(&inode, index, &mut block)?;
+            for slot in 0..SLOTS {
+                let at = index * SLOTS + slot;
+                let entry = Entry::decode(&block, slot, &self.layout)?;
+                let Some(entry) = entry.filter(|_| at >= from) else { continue };
+                let file = self.read_used(entry.ino)?;
+                match encode_stat(file.id(entry.ino), &file, entry.name(), &mut buf[len..]) {
+                    Ok(n) => len += n,
+                    Err(_) if len > 0 => return Ok((len, at)),
+                    Err(_) => return Err(ERR_COUNT),
+                }
+            }
+        }
+        Ok((len, from.max(blocks_in(inode.length) * SLOTS)))
+    }
+
+    /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the mode but for
+    /// [`DMDIR`], the mtime, the length of a file, and the uid, gid and muid.  Any
+    /// other is refused, and then nothing changes.  A file that has been removed has no
+    /// name to change.  The muid is the user of `by` when `wanted` has none.
+    pub fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
+        const KEEP: Stat<'static> = Stat::unchanged();
+        let (ino, mut inode) = self.inode(id)?;
+        let fixed = (wanted.ty, wanted.dev, wanted.qid, wanted.atime);
+        if fixed != (KEEP.ty, KEEP.dev, KEEP.qid, KEEP.atime) {
+            return Err(ERR_FIXED);
+        }
+        if *wanted == KEEP {
+            return self.flush();
+        }
+        if wanted.mode != KEEP.mode {
+            if (wanted.mode ^ inode.mode) & !MODES != 0 {
+                return Err(ERR_BADMODE);
+            }
+            inode.mode = wanted.mode;
+        }
+        let user = owner(by.uid)?;
+        let slot = self.check_rename(id, ino, &inode, wanted.name)?;
+        if wanted.length != KEEP.length {
+            if wanted.length > FILE_MAX {
+                return Err(ERR_FILEMAX);
+            }
+            if inode.is_dir() {
+                return Err(ERR_ISDIR);
+            }
+            inode.mtime = by.time;
+        }
+        if wanted.mtime != KEEP.mtime {
+            inode.mtime = wanted.mtime;
+        }
+        inode.muid = user;
+        for (name, field) in [
+            (wanted.uid, &mut inode.uid),
+            (wanted.gid, &mut inode.gid),
+            (wanted.muid, &mut inode.muid),
+        ] {
+            if !name.is_empty() {
+                *field = owner(name)?;
+            }
+        }
+        inode.version = inode.version.wrapping_add(1);
+        let len = if wanted.length == KEEP.length { inode.length } else { wanted.length };
+        self.resize(ino, &mut inode, len)?;
+        if let Some(slot) = slot {
+            let mut above = self.read_used(inode.parent)?;
+            self.store_slot(&mut above, slot, &Entry::new(ino, wanted.name)?.encode())?;
+            touch(&mut above, user, by.time);
+            self.write_inode(inode.parent, &above)?;
+        }
+        self.flush()
+    }
+
+    /// The slot to write when the file `id` is to be called `name`: `None` when it is
+    /// already, or `name` is empty.
+    fn check_rename(
+        &mut self,
+        id: Id,
+        ino: u32,
+        inode: &Inode,
+        name: &str,
+    ) -> Result<Option<u32>, &'static str> {
+        if name.is_empty() || id == ROOT && name == "/" {
+            return Ok(None);
+        }
+        if id == ROOT {
+            return Err(ERR_ROOT);
+        }
+        let dir = self.parent(id)?;
+        let above = self.read_used(inode.parent)?;
+        let (slot, entry) = self.find_ino(&above, ino)?;
+        if entry.name() == name {
+            return Ok(None);
+        }
+        self.check_new_name(dir, name)?;
+        Ok(Some(slot))
+    }
+}
+
+/// Note that what the file holds has changed.
+fn touch(inode: &mut Inode, user: Owner, time: u32) {
+    inode.version = inode.version.wrapping_add(1);
+    inode.mtime = time;
+    inode.muid = user;
+}
+
+fn qid_of(id: Id, inode: &Inode) -> Qid {
+    Qid { path: id, version: inode.version, ty: (inode.mode >> 24) as u8 }
+}
+
+/// Put the stat record of the file `id` in `buf`, and give its length.
+fn encode_stat(id: Id, inode: &Inode, name: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
+    Stat {
+        ty: 0,
+        dev: 0,
+        qid: qid_of(id, inode),
+        mode: inode.mode,
+        atime: inode.atime,
+        mtime: inode.mtime,
+        length: if inode.is_dir() { 0 } else { inode.length },
+        name,
+        uid: inode.uid.as_str(),
+        gid: inode.gid.as_str(),
+        muid: inode.muid.as_str(),
+    }
+    .encode(buf)
+}
