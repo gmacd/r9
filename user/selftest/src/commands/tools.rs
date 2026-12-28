@@ -2,7 +2,6 @@
 //! `sleep` of a time and `basename` of a path is tested where the `command` crate is.
 
 use super::*;
-use crate::scripts::in_child;
 
 /// Run every check.
 pub fn check() {
@@ -94,6 +93,9 @@ fn check_test() {
         let args: Vec<&str> = args.split_ascii_whitespace().collect();
         capture("/boot/bin/test", &args, b"").expect_error("", "", status);
     }
+    works("touch", &["-t", "0", "old"]);
+    make_file("new", b"new", 0o644);
+    works("test", &["new", "-nt", "old", "-a", "old", "-ot", "new"]);
     let console = File::open("/dev/cons", libr9::OWRITE);
     let console = console.unwrap_or_else(|err| libr9::fail("/dev/cons", err));
     ends_with(start("test", &["-t"], [None, Some(&console)], &[]), "");
@@ -172,10 +174,10 @@ fn check_tee() {
 /// The times `touch` sets, and what it makes and refuses.
 fn check_touch() {
     enter("/tmp/touch");
+    let before = now();
     make_file("a", b"a", 0o640);
     make_dir("d");
     let mtime = |path| path_stat(path).map_or(0, |stat| u64::from(stat.mtime));
-    let before = now();
     works("touch", &["a", "new"]);
     let since = before..=now();
     expect(since.contains(&mtime("a")) && since.contains(&mtime("new")), "touch set no time");
@@ -188,7 +190,7 @@ fn check_touch() {
     expect(is_gone("none") && mtime("a") == 5, "touch -c did not do its work");
     let faults = [("d", IS_DIR), ("no/a", NOT_FOUND), ("/boot/lib/motd", "unsupported")];
     fails("touch", &["-t", "7", "d", "no/a", "/boot/lib/motd", "a"], &faults);
-    expect(mtime("d") == 0 && mtime("a") == 7, "touch did not go on");
+    expect(mtime("d") >= before && mtime("a") == 7, "touch did not go on");
     let wrong: [&[&str]; 4] = [&[], &["-z", "none"], &["-t"], &["-t", "x", "none"]];
     misused("touch", "[-c] [-t time] file ...", &wrong);
     expect(is_gone("none"), "touch made a file when it was used wrongly");

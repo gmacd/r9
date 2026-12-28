@@ -1,29 +1,17 @@
 //! The files and directories, each known by the path number of its qid.
 
+use fileserver::{By, Id};
 use ninep::{DMAPPEND, DMDIR, Qid, Stat};
 
 use crate::file::Bitmap;
 use crate::layout::*;
 use crate::*;
 
-/// The path number of a file's qid.  Another file never has it, short of 2^32 files
-/// in one inode.
-pub type Id = u64;
-
 /// The root directory.
 pub const ROOT: Id = ROOT_INO as Id;
 
 /// The most files open at once.
 pub const NOPEN: usize = 256;
-
-/// Who makes a change, and when.
-#[derive(Clone, Copy, Debug)]
-pub struct By<'a> {
-    /// The user.
-    pub uid: &'a str,
-    /// The time, in seconds since 1970.
-    pub time: u32,
-}
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
@@ -155,6 +143,11 @@ impl<D: Device> Fs<D> {
         self.dev
     }
 
+    /// The device, which nothing but this file system may change.
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
     /// Where the parts of the disk are.
     pub fn layout(&self) -> Layout {
         self.layout
@@ -257,6 +250,11 @@ impl<D: Device> Fs<D> {
 
     pub fn is_dir(&mut self, id: Id) -> Result<bool, &'static str> {
         Ok(self.inode(id)?.1.is_dir())
+    }
+
+    /// The mode, as in a stat record.
+    pub fn mode(&mut self, id: Id) -> Result<u32, &'static str> {
+        Ok(self.inode(id)?.1.mode)
     }
 
     pub fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {

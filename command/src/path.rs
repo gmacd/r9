@@ -44,6 +44,24 @@ pub fn head(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |(head, _)| head)
 }
 
+/// The directory of the disk whose bytes are the file `path`, in which `ctl` controls it:
+/// for `/dev/sd0/data` that is `/dev/sd0`.  `None` when `path` is no `data` in a directory
+/// called `sd` and a number.
+pub fn disk_dir(path: &str) -> Option<&str> {
+    let dir = path.strip_suffix("/data")?;
+    let number = base_name(dir).strip_prefix("sd")?;
+    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    (is_number && !dir.ends_with('/')).then_some(dir)
+}
+
+/// The last two elements of `path`, the first of them empty when there is one: `sd0` and
+/// `data` for `/dev/sd0/data`.
+pub fn last_two(path: &str) -> (&str, &str) {
+    let last = base_name(path);
+    let above = path.trim_end_matches('/').strip_suffix(last).unwrap_or("");
+    (base_name(above).trim_start_matches('/'), last)
+}
+
 /// The shortest path that means the same as `path` when no element is a bind or
 /// a mount: without empty elements or `.`, and with each `..` taking the element
 /// before it.  A `..` at the root or at a device such as `#p` goes, one at the
@@ -230,5 +248,41 @@ mod tests {
         assert_eq!(clean("/ab", &mut [0; 2]), Err(ERR_LONGNAME.into()));
         assert_eq!(clean("./#p", &mut [0; 3]), Err(ERR_LONGNAME.into()));
         assert_eq!(clean("", &mut []), Err(ERR_LONGNAME.into()));
+    }
+
+    #[test]
+    fn only_the_data_of_a_disk_is_in_the_directory_of_one() {
+        for (path, dir) in [
+            ("/dev/sd0/data", Some("/dev/sd0")),
+            ("#S/sd12/data", Some("#S/sd12")),
+            ("sd3/data", Some("sd3")),
+            ("/tmp/image", None),
+            ("/tmp/data", None),
+            ("/dev/sd/data", None),
+            ("/dev/sdx/data", None),
+            ("/dev/sd0/ctl", None),
+            ("/dev/sd0/mydata", None),
+            ("/dev/sd0//data", None),
+            ("/dev/sd0", None),
+            ("data", None),
+            ("", None),
+        ] {
+            assert_eq!(disk_dir(path), dir, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_has_two_last_elements() {
+        for (path, two) in [
+            ("/dev/sd0/data", ("sd0", "data")),
+            ("/tmp/image", ("tmp", "image")),
+            ("/tmp//image/", ("tmp", "image")),
+            ("/image", ("", "image")),
+            ("image", ("", "image")),
+            ("/", ("", "/")),
+            ("", ("", "")),
+        ] {
+            assert_eq!(last_two(path), two, "{path}");
+        }
     }
 }

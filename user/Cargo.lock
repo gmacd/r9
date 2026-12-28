@@ -45,6 +45,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskfs"
+version = "0.1.0"
+dependencies = [
+ "fileserver",
+ "ninep",
+]
+
+[[package]]
+name = "diskfs-cmd"
+version = "0.1.0"
+dependencies = [
+ "diskfs",
+ "fileserver",
+ "libr9",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [
@@ -78,6 +95,13 @@ name = "fbtext"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "fileserver"
+version = "0.1.0"
+dependencies = [
+ "ninep",
 ]
 
 [[package]]
@@ -133,6 +157,7 @@ dependencies = [
 name = "memfs"
 version = "0.1.0"
 dependencies = [
+ "fileserver",
  "ninep",
 ]
 
@@ -239,6 +264,7 @@ dependencies = [
 name = "selftest"
 version = "0.1.0"
 dependencies = [
+ "fileserver",
  "libr9",
  "memfs",
 ]

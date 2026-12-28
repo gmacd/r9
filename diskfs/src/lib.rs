@@ -4,7 +4,8 @@
 //! [`check`] is given the memory it works in.
 //!
 //! [`format`](format()) makes an empty file system, [`Fs`] uses one, and [`check`] and
-//! [`repair`] look one over that was not left in order.
+//! [`repair`] look one over that was not left in order.  An [`Fs`] is a
+//! [`Tree`](fileserver::Tree), which the `fileserver` crate serves.
 //!
 //! # The disk
 //!
@@ -106,12 +107,14 @@ mod check;
 mod file;
 mod fs;
 mod layout;
+mod tree;
 
 #[cfg(test)]
 mod tests;
 
 pub use check::{Finding, Summary, check, repair, scratch_len};
-pub use fs::{By, Fs, Id, NOPEN, ROOT, format};
+pub use fileserver::{By, ERR_GONE, Id};
+pub use fs::{Fs, NOPEN, ROOT, format};
 pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER_MAX};
 
 /// The bytes of a block.
@@ -138,7 +141,6 @@ pub trait Device {
 
 pub const ERR_NOENT: &str = "file does not exist";
 pub const ERR_EXISTS: &str = "file already exists";
-pub const ERR_GONE: &str = "file has been removed";
 pub const ERR_NOTDIR: &str = "not a directory";
 pub const ERR_ISDIR: &str = "is a directory";
 pub const ERR_NOTEMPTY: &str = "directory not empty";

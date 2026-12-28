@@ -21,6 +21,9 @@
 //! `echo: `, until the end of the file.
 //!
 //! An interrupt ends it all; other notes are ignored.
+//!
+//! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
+//! the root of a disk that is mounted.
 
 #![no_std]
 #![no_main]
@@ -30,6 +33,7 @@ extern crate alloc;
 
 mod commands;
 mod cons;
+mod disk;
 mod harness;
 mod interrupt;
 mod notes;
@@ -122,12 +126,13 @@ const DEV_FILES: [&str; 11] =
     ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 32] = [
+const BOOT_PROGRAMS: [&str; 33] = [
     "basename",
     "bind",
     "cat",
     "cp",
     "date",
+    "diskfs",
     "echo",
     "ed",
     "fbflip",
@@ -183,6 +188,11 @@ const LEFT_PAUSE_MS: u64 = 10;
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    if let Some(dir) = libr9::flags().operands().next() {
+        commands::check_in(dir);
+        libr9::println!("selftest: commands ok in {dir}");
+        return;
+    }
     let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
     match libr9::fork(libr9::RFPROC | groups) {
@@ -260,6 +270,7 @@ fn check_all() {
     interrupt::check();
     notes::check(own);
     commands::check();
+    disk::check();
     shell::check();
     scripts::check();
     check_namespace();

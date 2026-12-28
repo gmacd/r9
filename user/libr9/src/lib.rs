@@ -77,6 +77,7 @@ mod one_thread;
 mod output;
 mod process;
 pub mod screen;
+mod server;
 mod syscall;
 
 pub use command::{Date, Error, Flags, Mode, OwnedStat, Process, columns, expression, path, time};
@@ -93,6 +94,7 @@ pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
 pub use process::{Ended, change_groups, fork, new_note_group, own_pid, process, processes, wait};
+pub use server::{Clock, post_server, start_server};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
     NOTE_LEN, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG,
