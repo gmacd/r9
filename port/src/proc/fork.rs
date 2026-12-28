@@ -1,4 +1,4 @@
-use super::sched::proc_start;
+use super::sched::start_context;
 use super::text::Hold;
 use super::*;
 use crate::arch::{
@@ -8,7 +8,7 @@ use crate::arch::{
 use crate::devroot;
 
 /// Make a kernel process running `entry(arg)`: a free slot, a kernel stack
-/// and a context that starts [`proc_start`] on the stack.  The process is
+/// and a context that starts [`proc_start`](super::sched::proc_start) on the stack.  The process is
 /// ready to run as soon as this returns.  Panics when the table or the
 /// kernel stacks are exhausted.
 pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
@@ -46,7 +46,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.ns = None;
         proc.env = None;
         proc.errstr = ErrStr::new();
-        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+        start_context(idx, stack);
 
         table.make_ready(idx);
         pid
@@ -108,7 +108,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.ns = Some(ns);
         proc.env = Some(env);
         proc.errstr = ErrStr::new();
-        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+        start_context(idx, stack);
 
         table.make_ready(idx);
         pid
@@ -296,7 +296,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.cwd = child_cwd.take();
         groups.swap(proc);
         proc.errstr = ErrStr::new();
-        crate::arch::context_new(&mut proc.ctx, stack, proc_start);
+        start_context(idx, stack);
 
         table.make_ready(idx);
         Ok(pid)

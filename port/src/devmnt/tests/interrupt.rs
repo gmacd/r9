@@ -239,7 +239,7 @@ fn a_sleeping_waiter_is_interrupted() {
                 assert_over(conn);
             }
             if !cut {
-                assert_eq!(after, 2, "the stops ahead of the sleep");
+                assert_eq!(after, 3, "the stops ahead of the sleep");
                 break;
             }
         }

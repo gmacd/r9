@@ -760,8 +760,8 @@ pub unsafe extern "Rust" fn arch_fork_state_free(handle: usize) {
 /// call's frame, and the user program runs until an exception takes it
 /// back to the kernel.  The state is taken out of its slot before the
 /// registers are loaded, so the slot holds no state once the child runs
-/// it: the run that enters it frees the state, and a later reap finds
-/// none to free a second time.  Interrupts are masked first and stay
+/// it: the run that enters it frees the state, and the scheduler finds
+/// none to free a second time when the child ends.  Interrupts are masked first and stay
 /// masked until the `eret`, as [`arch_enter_user_args`] masks them: taking one
 /// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
 /// kernel address the interrupt returned to.

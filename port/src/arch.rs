@@ -195,6 +195,7 @@ std::thread_local! {
     static TEST_ENTRY: Cell<Option<std::boxed::Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static TEST_PREEMPTED: Cell<bool> = const { Cell::new(false) };
     static TEST_FP: Cell<FpState> = const { Cell::new(FpState::new()) };
+    static TEST_AT_RELEASE: Cell<Option<std::boxed::Box<dyn FnMut()>>> = const { Cell::new(None) };
 }
 
 /// What another process does when it cuts into the code under test, and how
@@ -207,7 +208,8 @@ struct TestPreempt {
 
 /// Run `op`, and in the middle of it run `other`, as another process that
 /// the tick let in would: the tick can come wherever interrupts come back
-/// on, and `other` runs when they have done so `after` times before.  It
+/// on or the number of the CPU has been read with them on, and `other` runs when that has
+/// been so `after` times before.  It
 /// runs at the latest when `op` switches to the scheduler or returns.
 /// Returns what `op` returned and whether `other` ran where interrupts came
 /// back on.
@@ -249,9 +251,14 @@ unsafe fn arch_splhi() -> bool {
 #[cfg(test)]
 unsafe fn arch_splx(enabled: bool) {
     TEST_MASKED.with(|masked| masked.set(!enabled));
-    if !enabled {
-        return;
+    if enabled {
+        test_tick();
     }
+}
+
+/// Count a place where the tick can come, and run what [`preempt_after`] has for it.
+#[cfg(test)]
+fn test_tick() {
     match TEST_PREEMPT.take() {
         Some(preempt) if preempt.after > 0 => {
             TEST_PREEMPT.set(Some(TestPreempt { after: preempt.after - 1, ..preempt }));
@@ -269,6 +276,40 @@ unsafe fn arch_islo() -> bool {
     TEST_MASKED.with(|masked| !masked.get())
 }
 
+/// Run `f` as another CPU, `id`, does while this one is where it is: with its own number,
+/// interrupts enabled and no address space loaded.
+#[cfg(test)]
+pub fn on_test_cpu<R>(id: usize, f: impl FnOnce() -> R) -> R {
+    let here = (cpu_id(), TEST_MASKED.replace(false), TEST_LOADED_ASPACE.take(), TEST_FP.get());
+    let tick = TEST_PREEMPT.take();
+    set_test_cpu_id(id);
+    let result = f();
+    TEST_PREEMPT.set(tick);
+    TEST_CPU_ID.set(here.0);
+    TEST_MASKED.set(here.1);
+    TEST_LOADED_ASPACE.set(here.2);
+    TEST_FP.set(here.3);
+    result
+}
+
+/// Run `op`, and `f` each time this thread is about to unload an address space, or to free one
+/// or a kernel stack or a saved user state.
+#[cfg(test)]
+pub fn at_each_release<R>(f: impl FnMut() + 'static, op: impl FnOnce() -> R) -> R {
+    TEST_AT_RELEASE.set(Some(std::boxed::Box::new(f)));
+    let result = op();
+    TEST_AT_RELEASE.set(None);
+    result
+}
+
+#[cfg(test)]
+fn test_release() {
+    if let Some(mut f) = TEST_AT_RELEASE.take() {
+        f();
+        TEST_AT_RELEASE.set(Some(f));
+    }
+}
+
 /// Set the CPU number this thread's test build reports, for tests of code
 /// that reads [`cpu_id`].
 #[cfg(test)]
@@ -278,7 +319,11 @@ pub fn set_test_cpu_id(id: usize) {
 
 #[cfg(test)]
 unsafe fn arch_cpu_id() -> usize {
-    TEST_CPU_ID.with(|cpu| cpu.get())
+    let id = TEST_CPU_ID.with(|cpu| cpu.get());
+    if islo() {
+        test_tick();
+    }
+    id
 }
 
 #[cfg(test)]
@@ -320,7 +365,9 @@ unsafe fn arch_kstack_alloc() -> usize {
 }
 
 #[cfg(test)]
-unsafe fn arch_kstack_release(_stack: usize) {}
+unsafe fn arch_kstack_release(_stack: usize) {
+    test_release();
+}
 
 #[cfg(test)]
 unsafe fn arch_idle() {}
@@ -436,6 +483,7 @@ pub fn test_loaded_aspace() -> Option<AddrSpace> {
 #[cfg(test)]
 unsafe fn arch_aspace_free(aspace: usize) {
     assert!(islo(), "a whole address space freed with interrupts masked");
+    test_release();
     crate::testspace::free(aspace);
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
 }
@@ -447,6 +495,7 @@ unsafe fn arch_aspace_switch(aspace: usize) {
 
 #[cfg(test)]
 unsafe fn arch_aspace_kernel() {
+    test_release();
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
 }
 
@@ -460,7 +509,9 @@ unsafe fn arch_fork_state(_frame: usize) -> usize {
 }
 
 #[cfg(test)]
-unsafe fn arch_fork_state_free(_handle: usize) {}
+unsafe fn arch_fork_state_free(_handle: usize) {
+    test_release();
+}
 
 #[cfg(test)]
 unsafe fn arch_enter_user_state(_handle: usize) {}
@@ -768,8 +819,8 @@ pub fn aspace_switch(aspace: AddrSpace) {
 }
 
 /// Switch the machine to the kernel's address-space state: no user address
-/// space is loaded and user addresses fault.  The scheduler calls this when
-/// it switches to a process that has none.
+/// space is loaded and user addresses fault.  The scheduler calls this after
+/// each switch back from a process.
 pub fn aspace_kernel() {
     // SAFETY: the machine state is the kernel's own, and the caller masks
     // interrupts across the switch.

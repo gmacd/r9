@@ -53,6 +53,10 @@ pub struct Mach {
     /// due.  Only this CPU's tick raises it and only this CPU's scheduler
     /// clears it, so it is per-CPU state and an atomic is enough.
     pub slice_ticks: AtomicU64,
+
+    /// When this CPU's scheduler picked the running process, on the machine's monotonic
+    /// clock: how long that one has run is counted from here.
+    pub picked_at: AtomicU64,
 }
 
 impl Mach {
@@ -63,6 +67,7 @@ impl Mach {
             current: AtomicUsize::new(NO_PROCESS),
             preempt_due: AtomicBool::new(false),
             slice_ticks: AtomicU64::new(0),
+            picked_at: AtomicU64::new(0),
         }
     }
 }
@@ -70,7 +75,9 @@ impl Mach {
 /// One [`Mach`] per CPU, each holding its own number.
 static MACHES: [Mach; MAX_CPUS] = [Mach::new(0), Mach::new(1), Mach::new(2), Mach::new(3)];
 
-/// This CPU's [`Mach`], found through the machine interface's CPU number.
+/// This CPU's [`Mach`], found through the machine interface's CPU number.  A process calls
+/// this, and uses what it gets, only with interrupts masked, since it may go on at another
+/// CPU after an interrupt.
 pub fn mach() -> &'static Mach {
     &MACHES[cpu_id()]
 }
@@ -80,6 +87,18 @@ pub fn mach() -> &'static Mach {
 /// pointer into the array.
 pub fn base() -> usize {
     core::ptr::addr_of!(MACHES) as usize
+}
+
+/// Put every [`Mach`] back to its boot state.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    use core::sync::atomic::Ordering::Relaxed;
+    for mach in &MACHES {
+        mach.current.store(NO_PROCESS, Relaxed);
+        mach.preempt_due.store(false, Relaxed);
+        mach.slice_ticks.store(0, Relaxed);
+        mach.picked_at.store(0, Relaxed);
+    }
 }
 
 #[cfg(test)]

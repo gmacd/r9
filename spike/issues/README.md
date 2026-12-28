@@ -45,7 +45,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-7 | rfork copies the address space with interrupts masked | done (M8-T1) |
 | S-9 | Timing windows in self-tests can fail on a stalled host | done |
 | S-10 | The flat kernel image seems to carry .bss as file bytes | unassigned |
-| S-14 | QLock releases its lock before sched: unsafe on several CPUs | M9 |
+| S-14 | QLock releases its lock before sched: unsafe on several CPUs | done (M8-T3) |
 | S-15 | A removed mount point strands its mount | unassigned |
 | S-16 | The srv table is global with no owners | unassigned |
 | S-17 | proc and srv files have no owner or mode | unassigned |
