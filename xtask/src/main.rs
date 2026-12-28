@@ -1172,6 +1172,7 @@ impl TestStep {
             "ed",
             "rc",
             "diskfs",
+            "disktable",
             "fileserver",
             "xtask",
         ];
@@ -1232,6 +1233,7 @@ impl TestStep {
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
+        runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs

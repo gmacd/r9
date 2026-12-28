@@ -160,6 +160,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "disktable"
+version = "0.1.0"
+
+[[package]]
 name = "ed"
 version = "0.1.0"
 dependencies = [
