@@ -522,7 +522,7 @@ fn a_kernel_file_says_its_device_and_what_can_be_done() {
         (&own("note"), b'p', 0o222),
         ("#w/wdctl", b'w', 0o666),
         ("#$/pci", b'$', dir(0o555)),
-        ("#f/fb", b'f', 0o666),
+        ("#f/fb", b'f', 0),
     ] {
         let n = path_call(&mut page, STATH, path.as_bytes(), [at, 512]);
         let stat = ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record");
@@ -542,6 +542,15 @@ fn a_kernel_file_says_its_device_and_what_can_be_done() {
             assert_eq!((entry.ty, entry.dev, entry.mode), (letter.into(), 0, mode), "{path}");
         }
     }
+    let posted = |page: &mut UserPage| {
+        let n = path_call(page, STATH, b"/srv/kernel-file", [at, 512]);
+        ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record").mode
+    };
+    let post = path_call(&mut page, CREATE, b"/srv/kernel-file", [OWRITE | ORCLOSE, 0]);
+    assert_eq!(posted(&mut page), 0);
+    assert_eq!(write_call(&mut page, post, b"0"), 1);
+    assert_eq!(posted(&mut page), 0o444);
+    assert_eq!(dispatch(CLOSE, [post, 0, 0, 0, 0, 0], 0), 0);
     assert_eq!(dispatch(PIPE, [at, 0, 0, 0, 0, 0], 0), 0);
     let n = dispatch(FSTAT, [4, at, 512, 0, 0, 0], 0);
     let stat = ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record");

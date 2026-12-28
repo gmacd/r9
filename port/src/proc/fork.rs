@@ -194,7 +194,8 @@ impl Groups {
 /// other processes in the old groups stay there.  The new ones are made first, so a
 /// failure changes nothing; they go in together in one hold of the table lock, and
 /// what the process had drops after it, since that may close files and sleep.
-/// The current directory stays.  Panics when no process runs.
+/// The current directory keeps its name, so after [`RFCNAMEG`] a relative path is looked
+/// up from that name in the clean name space.  Panics when no process runs.
 pub fn regroup(flags: u64) -> crate::Result<()> {
     let me = up().expect("regroup: no process runs");
     let mut groups = Groups::new(flags)?;
@@ -212,7 +213,7 @@ pub fn regroup(flags: u64) -> crate::Result<()> {
 /// with nothing left of it when the machine has no space or page for it.  The machine
 /// copies a few pages at a time and interrupts come in between, so a large program holds
 /// off nobody.  Neither space changes meanwhile: the process is in this call, and nobody
-/// else knows the new one.  A process killed meanwhile finishes the copy first.
+/// else knows the new one.
 fn copy_aspace(from: AddrSpace) -> Option<AddrSpace> {
     let to = aspace_make()?;
     let mut at = 0;
@@ -244,6 +245,9 @@ fn copy_aspace(from: AddrSpace) -> Option<AddrSpace> {
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
 /// own.  It has the caller's name and arguments until it execs.  It has the
 /// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
+/// A caller that was killed or got a note meanwhile fails with
+/// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have
+/// missed the child.
 /// On failure everything made so far is
 /// freed, the caller's own address space is loaded again, and the error
 /// returned.  Panics when called with no process running.
@@ -267,6 +271,9 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         }
     };
     let child = TABLE.with(|table| {
+        if table.procs[table.slot_of(me).expect("rfork: process has no slot")].must_wake() {
+            return Err(crate::dev::ERR_INTERRUPTED);
+        }
         let Some(idx) = table.free_slot() else {
             return Err("rfork: out of processes");
         };

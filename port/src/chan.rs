@@ -355,6 +355,14 @@ impl Chan {
         }
     }
 
+    /// The permission bits, for one of owner, group and others, that say what the mode
+    /// the Chan was opened with allows.
+    pub fn access_bits(&self) -> u32 {
+        let read = u32::from(self.check_readable().is_ok());
+        let write = u32::from(self.check_writable().is_ok());
+        read * 0o4 + write * 0o2
+    }
+
     /// Whether an open with `mode` may be given this Chan, which is open
     /// already and keeps the mode it has, as an error when it may not.  That
     /// mode must allow the reads and writes asked for, and a write for

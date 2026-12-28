@@ -5,7 +5,8 @@ pub const EXITS: u64 = 0;
 
 /// The number of the `rfork` call: with [`RFPROC`], it makes a child
 /// that is a copy of the caller, returning 0 in the child and the
-/// child's pid in the parent.  Without it, the flags of the groups change
+/// child's pid in the parent.  It fails with `interrupted`, and makes no child, when
+/// the caller gets a note meanwhile.  Without it, the flags of the groups change
 /// the caller's own, which its later children share, and it returns 0.  The
 /// processes that share a group the caller leaves keep it, and a call that
 /// fails changes none.
@@ -284,8 +285,9 @@ pub const RFNAMEG: u64 = 1 << 0;
 
 /// The `rfork` flag that gives the child a fresh boot name space, rather
 /// than shared or a copy, so the child does not see the parent's binds.
-/// Without [`RFPROC`] the caller itself gets the fresh one, and stays in its
-/// current directory.  The number is Plan 9's.
+/// Without [`RFPROC`] the caller itself gets the fresh one.  With and without it the
+/// name of the current directory stays, and a relative path is looked up from that
+/// name in the fresh name space.  The number is Plan 9's.
 pub const RFCNAMEG: u64 = 1 << 10;
 
 /// The `rfork` flag that copies the caller's environment variables into a

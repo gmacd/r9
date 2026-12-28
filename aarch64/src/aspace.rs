@@ -441,10 +441,15 @@ pub unsafe extern "Rust" fn arch_aspace_fill_text(
     true
 }
 
-/// The most pages one call of [`arch_aspace_copy_pages`] copies, which is what bounds
-/// its time with interrupts masked: 128 KiB of bytes, with a page and at most the
-/// tables above it to make for each, and three loads of a root table.
+/// The most pages one call of [`arch_aspace_copy_pages`] copies.  With
+/// [`COPY_ENTRIES`] it bounds the call's time with interrupts masked: 128 KiB of bytes,
+/// with a page and at most the tables above it to make for each, the entries looked at,
+/// and three loads of a root table.
 const COPY_PAGES: usize = 32;
+
+/// The most table entries one call of [`arch_aspace_copy_pages`] looks at, eight tables'
+/// worth.  A space that was large keeps its empty tables, 512 of them for 1 GiB.
+const COPY_ENTRIES: usize = 8 * 512;
 
 /// The most pages [`arch_aspace_free`] frees in one stretch with interrupts masked.
 const FREE_PAGES: usize = 64;
@@ -463,7 +468,7 @@ impl NewPage {
 }
 
 /// Copy the next pages of the space `from`, from the address `at` up, into the space
-/// `to`, at most [`COPY_PAGES`] of them.  Interrupts are masked for as long as it
+/// `to`, at most [`COPY_PAGES`] of them and as far as [`COPY_ENTRIES`] go.  Interrupts are masked for as long as it
 /// takes, and `from`, the caller's own space, is the one loaded at the end.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied {
@@ -488,12 +493,15 @@ fn copy_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Copied {
     record_loaded_root(from);
     let mut pages = [NewPage::EMPTY; COPY_PAGES];
     let mut count = 0;
+    let mut left = COPY_ENTRIES;
     let mut copied = Copied::To(at);
     while let Copied::To(next) = copied
         && count < COPY_PAGES
+        && left > 0
     {
-        copied = match next_user_leaf(next) {
-            Ok(Some((va, entry))) => match copy_page(va, entry) {
+        copied = match next_user_leaf(next, &mut left) {
+            Ok(Leaf::NotYet(va)) => Copied::To(va),
+            Ok(Leaf::Page(va, entry)) => match copy_page(va, entry) {
                 Some(pa) => {
                     pages[count] = NewPage { va, entry, pa };
                     count += 1;
@@ -501,7 +509,7 @@ fn copy_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Copied {
                 }
                 None => Copied::Failed,
             },
-            Ok(None) => Copied::All,
+            Ok(Leaf::None) => Copied::All,
             Err(()) => Copied::Failed,
         };
     }
@@ -521,14 +529,26 @@ fn copy_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Copied {
     if mapped < count { Copied::Failed } else { copied }
 }
 
-/// The first page at or above `va`, the address of a page, that the user table loaded
-/// in TTBR0 maps, as its address and leaf entry, or `None` when there is none.  A
-/// space is a few runs of pages, so passing over what is not mapped takes a few
-/// tables' worth of entries.  Fails for an entry that no user space this machine
-/// built holds.
-fn next_user_leaf(mut va: usize) -> Result<Option<(usize, vm::Entry)>, ()> {
+/// What [`next_user_leaf`] finds.
+enum Leaf {
+    /// A page, by its address and leaf entry.
+    Page(usize, vm::Entry),
+    /// No page below this address, where the search goes on.
+    NotYet(usize),
+    /// No page.
+    None,
+}
+
+/// Find the first page at or above `va`, the address of a page, that the user table
+/// loaded in TTBR0 maps, looking at no more than `left` entries, which this counts
+/// down.  Fails for an entry that no user space this machine built holds.
+fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
     let mut level = vm::Level::Level0;
     while va < port::segment::USTKTOP {
+        if *left == 0 {
+            return Ok(Leaf::NotYet(va));
+        }
+        *left -= 1;
         // SAFETY: the caller has loaded the space's root table into TTBR0, and
         // every entry above `level` on the walk to `va` is a table, so this
         // recursive address translates to the table at `level`.
@@ -537,14 +557,16 @@ fn next_user_leaf(mut va: usize) -> Result<Option<(usize, vm::Entry)>, ()> {
         match level.next() {
             _ if !entry.valid() => {
                 va = (va | ((1 << level_shift(level)) - 1)) + 1;
-                level = vm::Level::Level0;
+                if vm::va_index(va, level) == 0 {
+                    level = vm::Level::Level0;
+                }
             }
             Some(next) if entry.is_table(level) => level = next,
-            None if entry.page_or_table() => return Ok(Some((va, entry))),
+            None if entry.page_or_table() => return Ok(Leaf::Page(va, entry)),
             _ => return Err(()),
         }
     }
-    Ok(None)
+    Ok(Leaf::None)
 }
 
 /// A new page with the bytes of the one the user table loaded in TTBR0 maps at `va`

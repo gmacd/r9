@@ -156,10 +156,7 @@ impl Dev for Dup {
             return 0o555;
         }
         let file = File::at(qid);
-        let held = if file.is_ctl { None } else { file.held().ok() };
-        let write = held.as_ref().is_some_and(|held| held.check_writable().is_ok());
-        let read = file.is_ctl || held.is_some_and(|held| held.check_readable().is_ok());
-        (u32::from(read) * 0o400) | (u32::from(write) * 0o200)
+        if file.is_ctl { 0o400 } else { file.held().map_or(0, |held| held.access_bits() * 0o100) }
     }
 
     /// Open `n` as [`Chan::check_access`] allows, which leaves the file as it

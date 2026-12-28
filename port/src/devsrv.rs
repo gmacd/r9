@@ -114,9 +114,16 @@ impl Dev for Srv {
         dev::record_of(dev::SRV, chan.qid(), name.as_str()).encode(buf)
     }
 
-    /// Files are made in the directory.
+    /// Files are made in the directory.  What anyone can do with a file is what its
+    /// Chan was opened for, and nothing before one is posted.
     fn perm(&self, qid: Qid) -> u32 {
-        if qid.is_dir() { 0o777 } else { 0o666 }
+        if qid.is_dir() {
+            return 0o777;
+        }
+        POSTS.with(|posts| {
+            let post = posts.iter().flatten().find(|post| post.path == qid.path);
+            post.and_then(|post| post.chan.as_ref()).map_or(0, |chan| chan.access_bits() * 0o111)
+        })
     }
 
     /// Give the Chan the file holds, as [`Chan::check_access`] allows.  A

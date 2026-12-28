@@ -82,6 +82,7 @@ scripts: refused ok
 scripts: groups ok
 scripts: union ok
 scripts: large fork ok
+scripts: shrunk fork ok
 scripts: stat ok
 scripts: seek ok
 hello from bind

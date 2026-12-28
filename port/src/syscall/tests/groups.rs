@@ -10,7 +10,9 @@ use crate::fd::FdGroup;
 use crate::mach::mach;
 use crate::mem::PAGE_SIZE_4K;
 use crate::namespace::Nspace;
-use crate::proc::{State, current_aspace, current_env, current_fds, current_ns, up, with_table};
+use crate::proc::{
+    State, current_aspace, current_env, current_fds, current_ns, note, up, with_table,
+};
 use crate::segment::{Kind, Perms, UZERO};
 use crate::testalloc::without_allocation;
 use crate::testspace::{self, COPY_PAGES, with_free_pages, with_free_spaces};
@@ -183,20 +185,18 @@ fn space_of(pid: usize) -> usize {
 }
 
 /// A program of many pieces is copied whole, each page once with its permissions, and
-/// interrupts come in between the pieces: a kill there lets the copy end.
+/// interrupts come in between the pieces.
 #[test]
 fn a_fork_copies_every_page() {
     let _lock = crate::proc::lock_for_test();
     let mut page = UserPage::new(256);
     let _fdg = current_process_with(0, &mut page);
     let own = grow();
-    let me = up().expect("it runs");
     let copied = Arc::new(AtomicUsize::new(0));
     for after in 0.. {
         let seen = Arc::clone(&copied);
         let other = move || {
             seen.store(testspace::usage().1 - PAGES, Ordering::Relaxed);
-            crate::proc::kill_for_test(me);
         };
         let (pid, cut) = preempt_after(after, other, || rfork_call(RFPROC));
         assert_ne!(pid, ERR);
@@ -209,6 +209,55 @@ fn a_fork_copies_every_page() {
         if copied.load(Ordering::Relaxed) == 2 * COPY_PAGES {
             break;
         }
+    }
+}
+
+/// A process that is killed, or whose group gets a note, while its space is copied makes
+/// no child, which the note would have missed, and keeps nothing of the copy.  Once the
+/// child is made it is in the group, and gets the note too.
+#[test]
+fn a_note_during_a_copy_misses_no_child() {
+    let _lock = crate::proc::lock_for_test();
+    let kill = |me: usize, _: usize| crate::proc::kill_for_test(me);
+    let note = |_: usize, other: usize| {
+        let me = mach().current.swap(other, Ordering::Relaxed);
+        note::post_group(other, &note::CLOSED_PIPE).expect("it takes a note");
+        mach().current.store(me, Ordering::Relaxed);
+    };
+    for interrupt in [kill as fn(usize, usize), note] {
+        let mut in_copy = 0;
+        for after in (0..).step_by(7) {
+            let mut page = UserPage::new(256);
+            let _fdg = current_process_with(0, &mut page);
+            let me = up().expect("it runs");
+            let other = rfork_call(RFPROC) as usize;
+            let own = grow();
+            let before = (testspace::usage(), processes());
+            let copied = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&copied);
+            let hook = move || {
+                seen.store(testspace::usage().1 - before.0.1, Ordering::Relaxed);
+                interrupt(me, other);
+            };
+            let (pid, cut) = preempt_after(after, hook, || rfork_call(RFPROC));
+            if pid == ERR {
+                assert_eq!(last_error(), crate::dev::ERR_INTERRUPTED.as_bytes());
+                assert_eq!((testspace::usage(), processes()), before);
+                assert_eq!(test_aspace_number(test_loaded_aspace().expect("a space")), own);
+                in_copy += usize::from(copied.load(Ordering::Relaxed) > 0);
+            } else {
+                assert_eq!(copied.load(Ordering::Relaxed), PAGES, "the child missed it");
+                testspace::free(space_of(pid as usize));
+                crate::proc::end_for_test(pid as usize);
+            }
+            testspace::free(own);
+            crate::proc::end_for_test(other);
+            crate::proc::end_for_test(me);
+            if !cut || pid != ERR {
+                break;
+            }
+        }
+        assert!(in_copy > PAGES / COPY_PAGES / 8, "hardly cut");
     }
 }
 

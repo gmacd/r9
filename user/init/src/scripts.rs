@@ -17,6 +17,7 @@ pub fn check() {
     check_groups();
     check_union();
     check_large_fork();
+    check_shrunk_fork();
     check_console_stat();
     check_seek_end();
 }
@@ -202,6 +203,28 @@ fn check_large_fork() {
         expect(holds(&data, 1), "a child wrote to its parent");
     });
     libr9::println!("scripts: large fork ok");
+}
+
+/// The bytes a program gives back before it forks: their empty tables have more entries
+/// than one piece of the kernel's copy looks at.
+const SHRUNK: isize = 40 * 1024 * 1024;
+
+/// A program that was large, and has a page above and below what it gave back, forks and
+/// its child has both.
+fn check_shrunk_fork() {
+    in_child(0, || {
+        let below: Vec<u32> = vec![0x5a5a; PAGE / 4];
+        let grown = libr9::sbrk(SHRUNK).is_some() && libr9::sbrk(-SHRUNK).is_some();
+        expect(grown, "the program did not grow and shrink");
+        let above = core::array::from_fn::<u32, 16, _>(|i| i as u32);
+        in_child(0, || {
+            let above = core::hint::black_box(&above);
+            let is_whole = below.iter().all(|&word| word == 0x5a5a)
+                && above.iter().zip(0..).all(|(&word, i)| word == i);
+            expect(is_whole, "a fork of a shrunk program lost a page");
+        });
+    });
+    libr9::println!("scripts: shrunk fork ok");
 }
 
 /// The console says what it is, by its path and as a descriptor.
