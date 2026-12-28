@@ -72,7 +72,7 @@ mod process;
 pub mod screen;
 mod syscall;
 
-pub use command::{Date, Error, Flags, OwnedStat, Process, path};
+pub use command::{Date, Error, Flags, Mode, OwnedStat, Process, path};
 pub use copy::{Copying, Fault, each_target};
 pub use dir::Dir;
 pub use env::{getenv, putenv};

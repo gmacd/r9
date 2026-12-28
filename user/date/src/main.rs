@@ -27,7 +27,7 @@ extern "C" fn main() {
     }
     let mut operands = flags.operands().peekable();
     let seconds = match operands.next() {
-        None => libr9::nsec() / NS_PER_SEC,
+        None => libr9::nsec().div_euclid(NS_PER_SEC),
         Some(text) if operands.peek().is_none() => match decimal(text) {
             Some(seconds) => seconds,
             None => usage(),

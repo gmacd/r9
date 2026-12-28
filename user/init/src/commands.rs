@@ -3,7 +3,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
-use libr9::{File, OwnedStat, Stat, path_stat};
+use libr9::{Date, File, OwnedStat, Stat, path_stat};
 
 use crate::harness::{capture, expect, read_file, remove_all, write_file};
 
@@ -355,90 +355,140 @@ fn check_mv() {
     libr9::println!("mv: ok");
 }
 
-/// What `ls` lists and how it names what it lists, the order it puts them in, the
-/// columns before the name, and what it says of a file that is not there.
+/// Expect the program `name`, run on `args`, to print `output` and nothing else.
+#[track_caller]
+fn prints(name: &str, args: &[&str], output: &str) {
+    capture(&format!("/boot/bin/{name}"), args, b"").expect_ok(output);
+}
+
+/// More files than one read of a directory returns.
+const MANY: usize = 300;
+
+/// What `ls` lists, in which order, and how it shows it.
 fn check_ls() {
-    const LS: &str = "/boot/bin/ls";
     enter("/tmp/ls");
     make_dir("d");
-    make_file("d/one", b"one", 0o644);
-    make_file("d/two", b"two", 0o644);
-    make_file("d/three", b"three", 0o644);
-    make_dir("g");
-    make_dir("g/s");
-    make_file("g/x", b"x", 0o755);
-    make_file("f", b"hello", 0o640);
-    make_file("empty", b"", 0o644);
+    for name in ["b", "é", "a b", "Z"] {
+        make_file(&format!("d/{name}"), b"x", 0o644);
+    }
+    make_dir("empty");
 
-    capture(LS, &["d"], b"").expect_ok("d/one\nd/three\nd/two\n");
-    capture(LS, &["-p", "d"], b"").expect_ok("one\nthree\ntwo\n");
-    capture(LS, &["-r", "d"], b"").expect_ok("d/two\nd/three\nd/one\n");
+    let sorted = "d/Z\nd/a b\nd/b\nd/é\n";
+    let reversed = "d/é\nd/b\nd/a b\nd/Z\n";
+    let as_served = "d/b\nd/é\nd/a b\nd/Z\n";
+    for (args, output) in [
+        (&["d"][..], sorted),
+        (&["d//"], sorted),
+        (&["-t", "d"], sorted),
+        (&["-muTQ", "d"], sorted),
+        (&["-r", "d"], reversed),
+        (&["-rt", "d"], reversed),
+        (&["-n", "d"], as_served),
+        (&["-nr", "d"], "d/Z\nd/a b\nd/é\nd/b\n"),
+        (&["-p", "d", "d/b"], "Z\na b\nb\né\nb\n"),
+        (&["empty", "d/b", "d", "/tmp/ls/"], &format!("d/b\n{sorted}/tmp/ls/d\n/tmp/ls/empty\n")),
+        (&["-d", "empty", "d/", "d/b"], "empty\nd/\nd/b\n"),
+        (&["-dp", "/", "/tmp/ls/d/"], "/\nd\n"),
+        (&["-dF", "/", "d", "d/"], "/\nd/\nd/\n"),
+        (&[], "d\nempty\n"),
+        (&["."], "d\nempty\n"),
+        (&["./"], "d\nempty\n"),
+    ] {
+        prints("ls", args, output);
+    }
+    let root = capture("/boot/bin/ls", &["-p", "/"], b"").output;
+    expect(root.contains("tmp\n"), "ls did not list the root");
+    prints("ls", &["/"], &root.lines().map(|name| format!("/{name}\n")).collect::<String>());
+    check_ls_columns();
 
-    let named = capture(LS, &["-n", "d"], b"");
-    let mut names: Vec<&str> = named.output.lines().collect();
-    names.sort();
-    let is_right = named.status.is_empty()
-        && named.errors.is_empty()
-        && names == ["d/one", "d/three", "d/two"];
-    expect(is_right, "ls -n listed the wrong names");
-
-    capture(LS, &["f"], b"").expect_ok("f\n");
-    capture(LS, &["-d", "d"], b"").expect_ok("d\n");
-    capture(LS, &["f", "none", "d"], b"").expect_error(
-        "f\nd/one\nd/three\nd/two\n",
+    capture("/boot/bin/ls", &["d/b", "none", "d"], b"").expect_error(
+        &format!("d/b\n{sorted}"),
         "ls: none: file does not exist\n",
-        "file does not exist",
+        NOT_FOUND,
     );
-    capture(LS, &["-F", "g"], b"").expect_ok("g/s/\ng/x*\n");
-    capture(LS, &["-l", "f"], b"").expect_ok("--rw-r----- M 6 none none       5 Jan  1 00:00 f\n");
-    capture(LS, &["-s", "f"], b"").expect_ok("   1 f\n");
-    capture(LS, &["-s", "empty"], b"").expect_ok("   0 empty\n");
+    fails("ls", &["-d", "none", ""], &[("none", NOT_FOUND), ("", "bad path")]);
+    fails("ls", &["d/b/x"], &[("d/b/x", "not a directory")]);
+    misused("ls", "[-dlmnpqrstuFQT] [name ...]", &[&["-z"], &["-lz", "d"]]);
 
-    let ran = capture(LS, &["-q", "f"], b"");
-    let bytes = ran.output.as_bytes();
-    let is_shaped = bytes.len() == 26
-        && bytes[0] == b'('
-        && bytes[17..] == *b" 1 00) f\n"
-        && bytes[1..17].iter().all(|&byte| byte.is_ascii_hexdigit());
-    expect(
-        is_shaped && ran.status.is_empty() && ran.errors.is_empty(),
-        "ls -q gave the wrong shape",
-    );
-
-    capture(LS, &["-z"], b"").expect_error("", "usage: ls [-dlmnpqrstuFQT] [name ...]\n", "usage");
+    make_dir("many");
+    let names: Vec<String> = (0..MANY).map(|at| format!("many/{at:03}\n")).collect();
+    for name in names.iter().rev() {
+        make_file(name.trim_end(), b"", 0o644);
+    }
+    prints("ls", &["many"], &names.concat());
     leave("/tmp/ls");
     libr9::println!("ls: ok");
 }
 
-/// What `date` prints for the seconds it is given, the seconds since boot it takes
-/// for itself when none are given, and how it refuses a wrong command line.
+/// The columns of `ls` and its `-F` marks, on files made for it in the directory `c`.
+fn check_ls_columns() {
+    make_dir("c");
+    for (name, len, perm) in [("0", 0, 0o604), ("1", 1, 0o640), ("k", 1024, 0o711), ("l", 1025, 0)]
+    {
+        make_file(&format!("c/{name}"), &[0; 1025][..len], perm);
+    }
+    make_dir("c/m");
+    make_file("-x", b"x", 0o001);
+
+    prints("ls", &["-s", "c"], "   0 c/0\n   1 c/1\n   1 c/k\n   2 c/l\n   0 c/m\n");
+    prints("ls", &["-F", "--", "-x"], "-x*\n");
+    let dev = path_stat("c").map_or(0, |stat| stat.dev);
+    let long = |mode, len, name| format!("{mode} M {dev} none none {len:>7} Jan  1 00:00 {name}\n");
+    let lines = [
+        long("--rw----r--", 0, "c/0"),
+        long("--rw-r-----", 1, "c/1"),
+        long("--rwx--x--x", 1024, "c/k*"),
+        long("-----------", 1025, "c/l"),
+        long("d-rwxr-xr-x", 0, "c/m/"),
+    ];
+    prints("ls", &["-lF", "c"], &lines.concat());
+    prints("ls", &["-ld", "c"], &long("d-rwxr-xr-x", 0, "c"));
+
+    let Ok(stat) = path_stat("c/m") else { libr9::exits("init: c/m is not there") };
+    let qid = format!("({:016x} {} 80)", stat.qid.path, stat.qid.version);
+    prints("ls", &["-dq", "c/m"], &format!("{qid} c/m\n"));
+    let line = long("d-rwxr-xr-x", 0, "m");
+    prints("ls", &["-dlpqs", "c/m"], &format!("   0 {qid} {line}"));
+    capture("/boot/bin/rm", &["-r", "--", "c", "-x"], b"").expect_ok("");
+}
+
+/// The date `date` prints for a number of seconds, and since boot when it is given
+/// none, and what it refuses.
 fn check_date() {
-    const DATE: &str = "/boot/bin/date";
-
-    capture(DATE, &["0"], b"").expect_ok("Thu Jan  1 00:00:00 GMT 1970\n");
-    capture(DATE, &["240598232"], b"").expect_ok("Tue Aug 16 16:50:32 GMT 1977\n");
-    capture(DATE, &["-u", "951782400"], b"").expect_ok("Tue Feb 29 00:00:00 GMT 2000\n");
-    capture(DATE, &["-n", "12345"], b"").expect_ok("12345\n");
-
-    let seconds = capture(DATE, &["-n"], b"");
-    let is_number = seconds.output.trim().parse::<i64>().is_ok_and(|n| n < 100_000);
-    expect(
-        is_number && seconds.status.is_empty() && seconds.errors.is_empty(),
-        "date -n did not print the seconds since boot",
-    );
-
-    let now = capture(DATE, &[], b"");
-    let line = now.output.as_bytes();
-    let is_boot = line.len() == 29 && line.ends_with(b"GMT 1970\n");
-    expect(
-        is_boot && now.status.is_empty() && now.errors.is_empty(),
-        "date did not print the boot date",
-    );
-
-    let wrong: [&[&str]; 4] = [&["x"], &["-5"], &["1", "2"], &["-z"]];
-    for args in wrong {
-        capture(DATE, args, b"").expect_error("", "usage: date [-un] [seconds]\n", "usage");
+    for (args, output) in [
+        (&["0"][..], "Thu Jan  1 00:00:00 GMT 1970\n"),
+        (&["240598232"], "Tue Aug 16 16:50:32 GMT 1977\n"),
+        (&["-u", "951782400"], "Tue Feb 29 00:00:00 GMT 2000\n"),
+        (&["2147483648"], "Tue Jan 19 03:14:08 GMT 2038\n"),
+        (&["4102444800"], "Fri Jan  1 00:00:00 GMT 2100\n"),
+        (&["9223372036854775807"], "Sun Dec  4 15:30:07 GMT 292277026596\n"),
+        (&["--", "5"], "Thu Jan  1 00:00:05 GMT 1970\n"),
+        (&["-n", "-u", "5"], "5\n"),
+        (&["-un", "5"], "5\n"),
+    ] {
+        prints("date", args, output);
     }
 
+    let seconds = || libr9::nsec() / 1_000_000_000;
+    let before = seconds();
+    let number = capture("/boot/bin/date", &["-n"], b"").output;
+    let date = capture("/boot/bin/date", &[], b"").output;
+    let mut since = before..=seconds();
+    expect(since.any(|at| number == format!("{at}\n")), "date -n did not print the time");
+    let mut since = before..=seconds();
+    expect(since.any(|at| date == format!("{}\n", Date::from_seconds(at))), "date was wrong");
+
+    let wrong: [&[&str]; 9] = [
+        &["x"],
+        &["5x"],
+        &["+5"],
+        &["-5"],
+        &["--", "-5"],
+        &[""],
+        &["9223372036854775808"],
+        &["1", "2"],
+        &["-z"],
+    ];
+    misused("date", "[-un] [seconds]", &wrong);
     libr9::println!("date: ok");
 }

@@ -1,33 +1,26 @@
-//! Plan 9's `ls`: `ls [-dlmnpqrstuFQT] [name ...]` lists each named directory, or
-//! the names themselves when an operand is no directory or `-d` is given.  With no
-//! operand it lists the current directory.  A directory is opened first and, when
-//! that says it is no directory, the operand is shown as it stands; an operand that
-//! fails is reported and the next gets its turn.
+//! Plan 9's `ls`: `ls [-dlmnpqrstuFQT] [name ...]` lists what is in each directory
+//! named, and shows any other file, or with `-d` a directory too, by its name alone.
+//! With no operand it lists the current directory.  An operand that fails is reported
+//! and the next gets its turn.
 //!
-//! Entries of a listed directory come in the order the server gives them, sorted by
-//! name in bytes unless `-n`, by modification time latest first with `-t`, and
-//! reversed with `-r`.  The columns `-s`, `-q` and `-l` stand before the name, and
-//! `-F` marks a directory with `/` and a file that any may execute with `*`.  `-m`,
-//! `-u`, `-T` and `-Q` are taken and do nothing yet.
+//! The operands stay in the order given, and only the entries of each directory are
+//! sorted: by name in bytes, or with `-t` latest first and then by name, or with `-n`
+//! as the server gives them.  `-r` reverses each of these.  An entry is shown as
+//! `dir/name`, or as `name` when the directory is `.`; `-p` shows only the last
+//! element of any name.
+//!
+//! Before the name come the columns `-s`, the size in Kbytes rounded up, `-q`, the
+//! qid, and `-l`: mode, device type and number, owner, group, size, and time of last
+//! change in UTC.  The time never has a year, which waits for a clock.  A type that
+//! is no printable ASCII character is shown as `?`.  `-F` marks a directory with `/`
+//! and a file that anybody may execute with `*`.  `-m`, `-u`, `-T` and `-Q` are taken
+//! and do nothing yet.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-extern crate alloc;
-
-use alloc::{format, string::String, vec::Vec};
-
-use core::cmp::Ordering;
-
-use libr9::{DMDIR, Date, Dir, Error, Output, OwnedStat, path_stat};
-
-/// The mode bit of an append-only file, which the server here never gives.
-const DMAPPEND: u32 = 0x4000_0000;
-
-/// The mode bit of a file one fid at a time may open, which the server here never
-/// gives.
-const DMEXCL: u32 = 0x2000_0000;
+use libr9::{Date, Dir, Error, Mode, Output, OwnedStat, path, path_stat};
 
 /// The program's main: the runtime's `_start` calls it.  The exit status is the last
 /// error reported.
@@ -51,19 +44,15 @@ extern "C" fn main() {
         }
     }
     let mut out = Output::stdout();
-    let mut names: Vec<&str> = flags.operands().collect();
-    if names.is_empty() {
-        names.push(".");
-    }
-    for name in names {
-        if let Err(err) = list(name, &mut out, &opt) {
-            libr9::report(name, err);
-        }
+    let mut names = flags.operands().peekable();
+    let current = names.peek().is_none().then_some(".");
+    for name in current.into_iter().chain(names) {
+        list(name, &mut out, &opt).unwrap_or_else(|err| libr9::report(name, err));
     }
 }
 
 /// What the flags ask for.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Opt {
     d: bool,
     l: bool,
@@ -76,16 +65,7 @@ struct Opt {
     f: bool,
 }
 
-impl Opt {
-    /// Whether a column or `-F` needs the stat of a file shown as it stands.
-    fn wants_stat(&self) -> bool {
-        self.l || self.s || self.q || self.f
-    }
-}
-
-/// List `name`: the entries of the directory it is, unless `-d`, or the name itself.
-/// An operand that is no directory is shown as it stands, and one that fails in
-/// another way is an error the caller reports.
+/// List `name`: what is in it when it is a directory, unless `-d`, or else itself.
 fn list(name: &str, out: &mut Output, opt: &Opt) -> Result<(), Error> {
     if opt.d {
         return show(name, out, opt);
@@ -94,9 +74,7 @@ fn list(name: &str, out: &mut Output, opt: &Opt) -> Result<(), Error> {
         Ok(mut dir) => {
             let mut entries = dir.read_all()?;
             sort(&mut entries, opt);
-            for entry in &entries {
-                print(out, Some(entry), name, &entry.name, opt);
-            }
+            show_entries(name, &entries, out, opt);
             Ok(())
         }
         Err(err) if err.is_not_directory() => show(name, out, opt),
@@ -104,55 +82,49 @@ fn list(name: &str, out: &mut Output, opt: &Opt) -> Result<(), Error> {
     }
 }
 
-/// Show the operand `name` itself, with its stat when a column or `-F` asks for it.
+/// Show the file `name` itself.  Its stat is needed also when nothing of it is shown,
+/// to know that the file is there.
 fn show(name: &str, out: &mut Output, opt: &Opt) -> Result<(), Error> {
-    let stat = opt.wants_stat().then(|| path_stat(name)).transpose()?;
-    print(out, stat.as_ref(), "", name, opt);
+    let stat = path_stat(name)?;
+    columns(out, &stat, opt);
+    finish(out, if opt.p { path::base_name(name) } else { name }, &stat, opt);
     Ok(())
 }
 
-/// Put the entries in the order the flags ask: by name, or by time latest first with
-/// `-t`, and reversed with `-r`.  `-n` leaves them as the server gave them.
+/// Show the `entries` of the directory `dir`, with one `/` after it however many it
+/// was given with.
+fn show_entries(dir: &str, entries: &[OwnedStat], out: &mut Output, opt: &Opt) {
+    let dir = dir.trim_end_matches('/');
+    for entry in entries {
+        columns(out, entry, opt);
+        if !opt.p && dir != "." {
+            write!(out, "{dir}/");
+        }
+        finish(out, &entry.name, entry, opt);
+    }
+}
+
+/// Put the entries in the order the flags ask for.
 fn sort(entries: &mut [OwnedStat], opt: &Opt) {
     if !opt.n {
-        entries.sort_by(|a, b| order(a, b, opt));
+        entries.sort_by(if opt.t { OwnedStat::by_time } else { OwnedStat::by_name });
     }
     if opt.r {
         entries.reverse();
     }
 }
 
-/// The order of two entries: latest first with `-t`, each then by name in bytes.
-fn order(a: &OwnedStat, b: &OwnedStat, opt: &Opt) -> Ordering {
-    if opt.t {
-        b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name))
-    } else {
-        a.name.cmp(&b.name)
-    }
-}
-
-/// Print one entry: the columns asked for, its name, and the `-F` mark.  `dir` is the
-/// directory being listed, empty when `name` is shown as it stands; the name prints
-/// as `dir/name`, bare with `-p` or when the directory is `.`.
-fn print(out: &mut Output, stat: Option<&OwnedStat>, dir: &str, name: &str, opt: &Opt) {
-    if let Some(stat) = stat {
-        columns(out, stat, opt);
-    }
-    if opt.p || dir.is_empty() || dir == "." {
-        write!(out, "{name}");
-    } else {
-        write!(out, "{dir}/{name}");
-    }
-    if opt.f
-        && let Some(stat) = stat
-    {
-        if stat.is_dir() {
-            write!(out, "/");
-        } else if stat.mode & 0o111 != 0 {
-            write!(out, "*");
-        }
-    }
-    writeln!(out);
+/// End a line with `name` and its `-F` mark, which takes the place of any slashes
+/// `name` ends with.
+fn finish(out: &mut Output, name: &str, stat: &OwnedStat, opt: &Opt) {
+    let mark = match stat {
+        _ if !opt.f => "",
+        _ if stat.is_dir() => "/",
+        _ if stat.mode & 0o111 != 0 => "*",
+        _ => "",
+    };
+    let name = if mark.is_empty() { name } else { name.trim_end_matches('/') };
+    writeln!(out, "{name}{mark}");
 }
 
 /// The columns `-s`, `-q` and `-l` ask for, in that order, each followed by a space.
@@ -168,7 +140,7 @@ fn columns(out: &mut Output, stat: &OwnedStat, opt: &Opt) {
         write!(
             out,
             "{} {} {} {} {} {:>7} {} {:2} {:02}:{:02} ",
-            mode(stat.mode),
+            Mode(stat.mode),
             type_char(stat.ty),
             stat.dev,
             stat.uid,
@@ -179,35 +151,6 @@ fn columns(out: &mut Output, stat: &OwnedStat, opt: &Opt) {
             date.hour,
             date.minute
         );
-    }
-}
-
-/// The mode as 11 characters: `d` or `a` for the kind of the file, `l` for one fid at
-/// a time may open, and the three `rwx` triplets of the low nine bits.
-fn mode(mode: u32) -> String {
-    let kind = if mode & DMDIR != 0 {
-        'd'
-    } else if mode & DMAPPEND != 0 {
-        'a'
-    } else {
-        '-'
-    };
-    let exclusive = if mode & DMEXCL != 0 { 'l' } else { '-' };
-    format!("{kind}{exclusive}{}{}{}", triplet(mode >> 6), triplet(mode >> 3), triplet(mode))
-}
-
-/// One `rwx` triplet: the three permission bits of the file, of its group, or of
-/// the others.
-fn triplet(perm: u32) -> &'static str {
-    match perm & 7 {
-        0 => "---",
-        1 => "--x",
-        2 => "-w-",
-        3 => "-wx",
-        4 => "r--",
-        5 => "r-x",
-        6 => "rw-",
-        _ => "rwx",
     }
 }
 
