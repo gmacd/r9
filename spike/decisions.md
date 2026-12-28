@@ -93,3 +93,10 @@ text is already there"; the system-call layer leaves the string alone
 for that marker. No device signature changes, and a server's "out of
 memory" is never taken for the kernel's.
 
+## Confirmed by Graham, 2026-12-27
+
+- Opus implements the locking and lifetime work; qwen-4 keeps narrow,
+  self-contained jobs and second reviews.
+- The environment table may stay growable, capped at 64 entries.
+- The stat record is 9P2000's (decision 19).
+
