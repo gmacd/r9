@@ -108,6 +108,8 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
             "virt,gic-version=2",
             "-cpu",
             "cortex-a72",
+            "-smp",
+            "4",
             "-m",
             "1G",
             "-serial",

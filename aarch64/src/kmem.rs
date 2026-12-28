@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::param::KZERO;
-use port::mem::{PhysAddr, PhysRange};
+use port::mem::{PhysAddr, PhysRange, VirtRange};
 
 /// The offset between the kernel's link-time physical addresses and where it
 /// was actually loaded: the real load address minus the link-time one.  Set
@@ -24,6 +24,7 @@ pub fn load_offset() -> usize {
 
 // These map to definitions in kernel.ld
 unsafe extern "C" {
+    static boottext_pa: [u64; 0];
     static eboottext_pa: [u64; 0];
     static text_pa: [u64; 0];
     static etext_pa: [u64; 0];
@@ -53,6 +54,12 @@ fn base_physaddr() -> PhysAddr {
 
 fn eboottext_physaddr() -> PhysAddr {
     unsafe { PhysAddr::new(eboottext_pa.as_ptr().addr() as u64) }
+}
+
+/// The addresses of the boot code, with the constants it loads.
+pub fn boot_code() -> VirtRange {
+    let code = unsafe { boottext_pa.as_ptr().addr()..eboottext_pa.as_ptr().addr() };
+    VirtRange::new(KZERO + code.start, KZERO + code.end)
 }
 
 fn text_physaddr() -> PhysAddr {

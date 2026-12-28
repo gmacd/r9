@@ -17,7 +17,9 @@ use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use port::Result;
+use port::arch::cpu_id;
 use port::fdt::DeviceTree;
+use port::mach::MAX_CPUS;
 use port::println;
 
 use crate::gic;
@@ -37,14 +39,14 @@ const CTL_ENABLE: u64 = 1;
 /// The number of ticks the self-test waits for.
 const SELFTEST_TICKS: u64 = 12;
 
-/// How many times in a row the self-test may find the same tick overdue before
-/// failing.  It counts looks rather than time, so it is not used up while the
-/// machine is stalled.
+/// The `max_overdue` of [`selftest`], which does nothing between two looks.
 const SELFTEST_OVERDUE_LOOKS: u64 = 10_000_000;
 
 static FREQ: AtomicU64 = AtomicU64::new(0);
 static PERIOD: AtomicU64 = AtomicU64::new(0);
-static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// The ticks that each CPU has taken.
+static TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// The virtual count, CNTVCT_EL0.
 fn counter() -> u64 {
@@ -118,7 +120,7 @@ fn next_compare(compare: u64, period: u64) -> u64 {
     compare + period
 }
 
-/// Add one period to the compare value, count the tick, drive the sleep
+/// Add one period to the compare value, count the tick, on CPU 0 drive the sleep
 /// hook so timed sleeps end at their deadline, and count the tick against
 /// this CPU's slice in its [`Mach`](port::mach::Mach), marking a reschedule
 /// due once the running process has used a
@@ -129,8 +131,11 @@ fn next_compare(compare: u64, period: u64) -> u64 {
 fn tick_handler(_id: usize) {
     let compare = next_compare(read_compare(), PERIOD.load(Ordering::Relaxed));
     write_compare(compare);
-    TICKS.fetch_add(1, Ordering::Relaxed);
-    port::sleep::timer_tick();
+    let cpu = cpu_id();
+    TICKS[cpu].fetch_add(1, Ordering::Relaxed);
+    if cpu == 0 {
+        port::sleep::timer_tick();
+    }
     let mach = port::mach::mach();
     let used = mach.slice_ticks.fetch_add(1, Ordering::Relaxed) + 1;
     if used >= port::proc::SLICE_TICKS {
@@ -138,9 +143,9 @@ fn tick_handler(_id: usize) {
     }
 }
 
-/// The number of ticks since [`init`].
-pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+/// The number of ticks that this CPU has taken.  Interrupts must be masked.
+fn ticks() -> u64 {
+    TICKS[cpu_id()].load(Ordering::Relaxed)
 }
 
 /// Nanoseconds since boot, read from the counter, or 0 before [`init`].
@@ -204,7 +209,7 @@ pub fn tick_period_ns() -> u64 {
 }
 
 /// Read the counter frequency, register the tick handler with the GIC, and
-/// arm the first tick.  The ticks need IRQ unmasked to arrive.
+/// have this CPU tick.  The ticks need IRQ unmasked to arrive.
 ///
 /// The `arm,armv8-timer` node's `interrupts` property holds four entries of
 /// three cells each: the secure physical, non-secure physical, virtual and
@@ -221,10 +226,16 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
 
     write_control(0);
     gic::enable(intid, tick_handler);
-    write_compare(counter() + period);
-    write_control(CTL_ENABLE);
+    init_cpu();
 
     Ok(())
+}
+
+/// Arm the first tick of this CPU, whose timer is its own.  [`init`] must have run, on any CPU.
+pub fn init_cpu() {
+    write_control(0);
+    write_compare(counter() + PERIOD.load(Ordering::Relaxed));
+    write_control(CTL_ENABLE);
 }
 
 /// The timer's state at one moment, with no tick between the readings.
@@ -273,11 +284,19 @@ impl Snapshot {
     }
 }
 
-/// Wait for [`SELFTEST_TICKS`] ticks, checking every [`Snapshot`] against the
-/// one before and that the monotonic clock does not go backwards.  A tick that
-/// is due but never comes fails the test.  No check depends on how long the
-/// ticks take.  The ticks need IRQ unmasked to arrive.
+/// Check the ticks of the only CPU that runs yet.
 pub fn selftest() {
+    check_ticks(SELFTEST_OVERDUE_LOOKS, spin_loop);
+    println!("timer: self-test ok");
+}
+
+/// Wait for [`SELFTEST_TICKS`] ticks of this CPU, checking every [`Snapshot`] against the
+/// one before and that the monotonic clock does not go backwards, and calling
+/// `meanwhile` in between.  A tick that is found overdue `max_overdue` times in a row
+/// fails the test.  That counts looks rather than time, so it is not used up while the
+/// machine is stalled.  The ticks need IRQ unmasked to arrive.
+pub fn check_ticks(max_overdue: u64, mut meanwhile: impl FnMut()) {
+    let cpu = cpu_id();
     let period = tick_period(frequency());
     let start = Snapshot::take();
     let mut last = start;
@@ -285,13 +304,16 @@ pub fn selftest() {
     let mut overdue_looks = 0;
 
     while last.ticks.wrapping_sub(start.ticks) < SELFTEST_TICKS {
-        spin_loop();
+        meanwhile();
         let now = Snapshot::take();
         if let Err(err) = now.check_since(&last, period) {
-            panic!("timer self-test: {err}");
+            panic!("timer self-test: cpu {cpu}: {err}");
         }
         let now_ns = monotonic_ns();
-        assert!(now_ns >= last_ns, "timer self-test: the clock went from {last_ns} to {now_ns} ns");
+        assert!(
+            now_ns >= last_ns,
+            "timer self-test: cpu {cpu}: the clock went from {last_ns} to {now_ns} ns"
+        );
 
         if now.ticks != last.ticks {
             overdue_looks = 0;
@@ -299,15 +321,13 @@ pub fn selftest() {
             overdue_looks += 1;
         }
         assert!(
-            overdue_looks < SELFTEST_OVERDUE_LOOKS,
-            "timer self-test: tick {} of {SELFTEST_TICKS} never came",
+            overdue_looks < max_overdue,
+            "timer self-test: cpu {cpu}: tick {} of {SELFTEST_TICKS} never came",
             now.ticks.wrapping_sub(start.ticks) + 1
         );
         last = now;
         last_ns = now_ns;
     }
-
-    println!("timer: self-test ok");
 }
 
 #[cfg(test)]

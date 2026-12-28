@@ -12,6 +12,7 @@ mod allocator;
 mod aspace;
 mod bootfiles;
 mod console;
+mod cpus;
 mod devcons;
 mod deviceutil;
 mod display;
@@ -192,6 +193,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     rtc::init(&dt);
     virtio::init(&dt);
     emmc::init(&dt);
+    cpus::start(&dt);
 
     println!();
     println!("r9 from the Internet");

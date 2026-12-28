@@ -2,6 +2,10 @@ main9: started
 gic: self-test ok
 timer: self-test ok
 sd0: virtio, 32768 sectors of 512
+cpu 1: up
+cpu 2: up
+cpu 3: up
+cpus: self-test ok, 4 run
 r9 from the Internet
 console: ready
 sched: self-test ok

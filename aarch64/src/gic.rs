@@ -1,7 +1,7 @@
 //! Driver for the GICv2 interrupt controller (Arm IHI 0048B.b).
 //!
-//! Only the boot CPU's interface is initialised, and every interrupt has the
-//! same priority, so interrupts don't nest.
+//! Each CPU sets up its own interface.  Shared interrupts all go to the CPU that boots,
+//! and every interrupt has the same priority, so interrupts don't nest.
 
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -195,11 +195,11 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     let it_lines_number = (dist.read32(GICD_TYPER) & TYPER_IT_LINES_NUMBER) as usize;
     let num_ids = (32 * (it_lines_number + 1)).min(MAX_IDS);
 
-    for n in 0..num_ids.div_ceil(32) {
+    for n in 1..num_ids.div_ceil(32) {
         dist.write32(GICD_ICENABLER + 4 * n, !0);
     }
 
-    for n in 0..num_ids.div_ceil(4) {
+    for n in FIRST_SPI / 4..num_ids.div_ceil(4) {
         dist.write32(GICD_IPRIORITYR + 4 * n, PRIORITY * 0x0101_0101);
     }
 
@@ -208,8 +208,7 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
         dist.write32(GICD_ITARGETSR + 4 * n, this_cpu * 0x0101_0101);
     }
 
-    cpu.write32(GICC_PMR, PRIORITY_MASK_NONE);
-    cpu.write32(GICC_CTLR, CTLR_ENABLE);
+    init_interface(&dist, &cpu, 0);
     dist.write32(GICD_CTLR, CTLR_ENABLE);
 
     let _ = REGS.set(Regs { dist, cpu, num_ids });
@@ -217,7 +216,31 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     Ok(())
 }
 
-/// Enable interrupt `id`, and call `handler` each time it is taken.
+/// Set up this CPU's interface, for a CPU other than the one that ran [`init`], and enable the
+/// interrupts below [`FIRST_SPI`] that have a handler.
+pub fn init_cpu() {
+    GIC.with(|gic| {
+        let Regs { dist, cpu, .. } = regs();
+        let handled = (0..FIRST_SPI).filter(|&id| gic.handlers[id].is_some());
+        init_interface(&dist, &cpu, handled.fold(0, |enabled, id| enabled | 1 << id));
+    })
+}
+
+/// Set up this CPU's interface, with those of its own interrupts enabled that have their bit
+/// in `enabled`.  The registers for IDs below [`FIRST_SPI`] are banked, so each CPU has to set its
+/// own.
+fn init_interface<R: Registers>(dist: &R, cpu: &R, enabled: u32) {
+    dist.write32(GICD_ICENABLER, !0);
+    for n in 0..FIRST_SPI / 4 {
+        dist.write32(GICD_IPRIORITYR + 4 * n, PRIORITY * 0x0101_0101);
+    }
+    cpu.write32(GICC_PMR, PRIORITY_MASK_NONE);
+    cpu.write32(GICC_CTLR, CTLR_ENABLE);
+    dist.write32(GICD_ISENABLER, enabled);
+}
+
+/// Enable interrupt `id`, and call `handler` each time it is taken.  One below
+/// [`FIRST_SPI`] is enabled on this CPU only, and on each that calls [`init_cpu`] later.
 pub fn enable(id: usize, handler: Handler) {
     GIC.with(|gic| {
         let regs = regs();
@@ -551,5 +574,35 @@ mod tests {
         assert_eq!(intid_from_dt(&dt, timer, 0).unwrap(), 29);
         assert_eq!(intid_from_dt(&dt, timer, 1).unwrap(), 30);
         assert_eq!(intid_from_dt(&dt, timer, 2).unwrap(), 27);
+    }
+
+    /// A block of registers that keeps what is written to each.
+    struct Written(RefCell<std::collections::BTreeMap<usize, u32>>);
+
+    impl Registers for Written {
+        fn read32(&self, offset: usize) -> u32 {
+            self.0.borrow().get(&offset).copied().unwrap_or(0)
+        }
+
+        fn write32(&self, offset: usize, value: u32) {
+            self.0.borrow_mut().insert(offset, value);
+        }
+
+        fn map(&self, _range: PhysRange) -> Result<Self> {
+            Err("nothing to map")
+        }
+    }
+
+    /// The interface of a CPU is set up through the banked registers alone, so that it
+    /// changes nothing of a shared interrupt.
+    #[test]
+    fn a_cpu_sets_up_its_own_interrupts_only() {
+        let [dist, cpu] = [(); 2].map(|_| Written(RefCell::default()));
+        init_interface(&dist, &cpu, 1 << 27 | 1 << STOP_SGI);
+        let mut expected: std::collections::BTreeMap<_, _> =
+            (0x400..0x420).step_by(4).map(|offset| (offset, 0xa0a0_a0a0)).collect();
+        expected.extend([(0x180, 0xffff_ffff), (0x100, 0x0800_0002)]);
+        assert_eq!(dist.0.into_inner(), expected);
+        assert_eq!(cpu.0.into_inner(), [(0, 1), (4, 0xff)].into());
     }
 }
