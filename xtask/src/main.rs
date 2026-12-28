@@ -1134,7 +1134,7 @@ impl TestStep {
 
         let packages = [
             "port", "ninep", "heap", "memfs", "winfs", "command", "regexp", "sed", "ed", "rc",
-            "diskfs", "xtask",
+            "diskfs", "xtask", "usb",
         ];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
 
@@ -1193,6 +1193,7 @@ impl TestStep {
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
+        runs.push((strings(&["--package", "usb"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }

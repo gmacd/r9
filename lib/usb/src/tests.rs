@@ -1,0 +1,15 @@
+//! Tests from the documents' own examples and from what QEMU's devices send.
+
+mod descriptors;
+mod fuzz;
+mod keys;
+mod model;
+mod reports;
+mod samples;
+
+use std::vec::Vec;
+
+/// The bytes that `hex` spells, in pairs of digits with spaces between them.
+fn bytes(hex: &str) -> Vec<u8> {
+    hex.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect()
+}
