@@ -14,11 +14,12 @@ Sources, named in brackets:
   own registers are known from working code only.
 - [bring-up] `pi500plus-bringup.md`
 
-Nothing here has been seen on the board yet. T1 of M13 fills in section 6.
+Section 6 is what the board reported in T1 of M13; the rest comes from the sources.
 
 ## 1. The controllers
 
-- Two, alike: Synopsys `dwc_usb3` 3.30b, xHCI 1.2, host only. Each has two USB 2
+- Two, alike: Synopsys `dwc_usb3` 3.30b, host only, and xHCI 1.1 by what the
+  cores say of themselves (section 6). Each has two USB 2
   ports, one SuperSpeed port, 64 device slots and four interrupt vectors
   [rp1 5]. A USB 3 socket is one of each kind of port.
 - They are not PCI functions of their own, but blocks in RP1's BAR1 [rp1 5.1]:
@@ -118,7 +119,8 @@ ERSTSZ is set before.
 ## 5. The built-in keyboard
 
 - An RP2040 with QMK, at full speed, on one of RP1's four USB 2 ports, 2e8a:0011
-  [bring-up]. Which port, and whether a hub is in between, isn't known.
+  [bring-up]. It is on port 2 of the second controller, most likely with no hub
+  in between (section 6).
 - Raspberry Pi's published source for the Pi 500's (`raspberrypi/vial-qmk`,
   `keyboards/rpi/pi500`) turns on N-key rollover, mouse keys, media keys and a
   debug console. So expect **several HID interfaces**, of which one is a boot
@@ -144,3 +146,16 @@ First boot, which stopped before the ports were read:
 - No bus error is pending after the accesses.
 - That boot let RP1 at memory later on, for the UART's messages, with both controllers still
   running. Its self-test passed; whether they wrote anywhere isn't known.
+
+Second boot, which read both controllers, stopped them, reset them and read their ports:
+- **The built-in keyboard is on port 2 of the second controller, 0x1f_0030_0000.** The firmware
+  leaves that port connected and enabled at full speed (PORTSC 0x0020_0603). After r9's reset it
+  is connected again (0x0002_06e1). That it is the keyboard, and no hub, follows from its speed
+  and from the empty sockets; T7 reads its descriptors and settles it.
+- The other three USB 2 ports have nothing connected (0x0000_02a0).
+- Both controllers: HCIVERSION 0x0110, 64 slots, 4 interrupters, 3 ports, contexts of 64
+  bytes, pages of 4096 bytes, 2 scratchpad buffers, port power switches. Ports 1 and 2 are
+  USB 2, port 3 is SuperSpeed.
+- The firmware leaves USBCMD 0x0000_000d and CONFIG 0x1f in both, so interrupts are on too. Both
+  stopped when asked, and the whole self-test passed after it.
+- After the reset the PHYs are at 0x4010_2500 and 0x110c_0002.
