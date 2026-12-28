@@ -103,6 +103,15 @@ unsafe extern "Rust" {
         perms: crate::segment::Perms,
     ) -> bool;
     fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool;
+    fn arch_page_alloc() -> u64;
+    fn arch_page_free(page: u64);
+    fn arch_aspace_share(
+        aspace: usize,
+        base: usize,
+        pages: *const u64,
+        count: usize,
+        perms: crate::segment::Perms,
+    ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_copy(aspace: usize) -> usize;
     fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
@@ -288,6 +297,29 @@ unsafe fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
 }
 
 #[cfg(test)]
+unsafe fn arch_page_alloc() -> u64 {
+    crate::testspace::page_alloc().unwrap_or(NO_PAGE)
+}
+
+#[cfg(test)]
+unsafe fn arch_page_free(page: u64) {
+    crate::testspace::page_free(page);
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_share(
+    aspace: usize,
+    base: usize,
+    pages: *const u64,
+    count: usize,
+    perms: crate::segment::Perms,
+) -> bool {
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    crate::testspace::share(aspace, base, pages, perms)
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
     // SAFETY: the caller's slice names these bytes for the length of the call.
     let src = unsafe { core::slice::from_raw_parts(src, len) };
@@ -297,7 +329,7 @@ unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: u
 #[cfg(test)]
 unsafe fn arch_aspace_copy(aspace: usize) -> usize {
     let copied = TEST_AS_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let made = crate::testspace::make(copied, || crate::testspace::pages(aspace));
+    let made = crate::testspace::make(copied, || crate::testspace::own_pages(aspace));
     if made { copied } else { NO_AS }
 }
 
@@ -527,6 +559,38 @@ pub fn aspace_map(
 ) -> bool {
     // SAFETY: the handle came from aspace_make and has not been freed.
     unsafe { arch_aspace_map(aspace.0, base, len, perms) }
+}
+
+/// What the machine returns when it has no page.
+pub const NO_PAGE: u64 = u64::MAX;
+
+/// Allocate a zeroed page that belongs to no address space, and return its physical
+/// address, or `None` when there is none left.
+pub fn page_alloc() -> Option<u64> {
+    // SAFETY: the page is the caller's until page_free.
+    let page = unsafe { arch_page_alloc() };
+    (page != NO_PAGE).then_some(page)
+}
+
+/// Free `page`, which [`page_alloc`] gave and no address space maps any more.
+pub fn page_free(page: u64) {
+    // SAFETY: the caller says that nothing uses the page.
+    unsafe { arch_page_free(page) };
+}
+
+/// Map `pages`, which [`page_alloc`] gave, one after the other from `base` up in
+/// `aspace`, or map none and return `false` when the machine cannot.  `aspace` doesn't
+/// own them: a copy of it does not have them, and [`aspace_unmap`] and
+/// [`aspace_free`] don't free them.
+pub fn aspace_share(
+    aspace: AddrSpace,
+    base: usize,
+    pages: &[u64],
+    perms: crate::segment::Perms,
+) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed, and the slice
+    // names the pages for the length of the call.
+    unsafe { arch_aspace_share(aspace.0, base, pages.as_ptr(), pages.len(), perms) }
 }
 
 /// Unmap the pages for `[base, base + len)` in `aspace`, or `false` when

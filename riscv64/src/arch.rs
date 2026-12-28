@@ -92,6 +92,30 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(_aspace: usize, _base: usize, _len
     panic!("riscv64: address spaces are not implemented");
 }
 
+/// Allocate a zeroed page that no address space maps, or [`port::arch::NO_PAGE`].
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_alloc() -> u64 {
+    panic!("riscv64: address spaces are not implemented");
+}
+
+/// Free a page [`arch_page_alloc`] gave.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_free(_page: u64) {
+    panic!("riscv64: address spaces are not implemented");
+}
+
+/// Map the `count` pages at `pages` into the address space at `base`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_share(
+    _aspace: usize,
+    _base: usize,
+    _pages: *const u64,
+    _count: usize,
+    _perms: port::segment::Perms,
+) -> bool {
+    panic!("riscv64: address spaces are not implemented");
+}
+
 /// Copy `len` bytes from the kernel's `src` into the address space's user
 /// address `addr`.
 #[unsafe(no_mangle)]

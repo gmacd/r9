@@ -87,6 +87,7 @@ use crate::mcslock::IrqLock;
 use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 
+mod attach;
 mod exec;
 mod exit;
 mod fork;
@@ -94,6 +95,7 @@ mod info;
 pub mod note;
 mod sched;
 
+pub use attach::{ERR_ATTACHED, attach, detach, forget_attached};
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{check_interrupted, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
@@ -310,6 +312,8 @@ pub(crate) struct Proc {
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     aspace: Option<AddrSpace>,
+    /// The shared memory the process maps, each also in `segments`.
+    attached: attach::AttachedSet,
     /// The group of open files the process's descriptors name, shared by
     /// reference count with the children a fork gives it to: a fork
     /// without `RFFDG` shares the group itself, and one with it copies
@@ -366,6 +370,7 @@ impl Proc {
             stack: None,
             segments: Segments::new(),
             aspace: None,
+            attached: attach::NONE_ATTACHED,
             fdg: None,
             cwd: None,
             ns: None,
@@ -657,6 +662,16 @@ pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
     let pid = uproc(name, aspace, Segments::new(), 0, 0, Some(Arc::clone(&group)));
     mach().current.store(pid, Ordering::Relaxed);
     group
+}
+
+/// Give the running process `segments`.
+#[cfg(test)]
+pub(crate) fn set_segments_for_test(segments: Segments) {
+    let me = up().expect("a process");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("it has a slot");
+        table.procs[idx].segments = segments;
+    });
 }
 
 /// End the process `pid`, which need not run, and let the scheduler reap it: a

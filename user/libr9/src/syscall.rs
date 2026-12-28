@@ -860,6 +860,43 @@ pub fn alarm(ms: u64) -> u64 {
     left
 }
 
+/// Map the memory of the file `fd` names, such as the `data` of a segment of `#g`, and
+/// return its address.  The descriptor is open to read, and the memory can be written
+/// when it is open to write too, and stays when the descriptor is closed.  Other
+/// processes may change it at any time.
+#[must_use]
+pub fn segattach(fd: u64) -> Option<*mut u8> {
+    let base: usize;
+    // SAFETY: the call is the kernel's convention: the `segattach` number in x8, the
+    // descriptor in x0, and an `svc #0`; the result comes back in x0.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") SEGATTACH => _,
+            inlateout("x0") fd => base,
+            options(nostack)
+        );
+    }
+    if base == usize::MAX { None } else { Some(core::ptr::with_exposed_provenance_mut(base)) }
+}
+
+/// Unmap the attached memory that holds `addr`.  Nothing may use it afterwards.
+#[must_use]
+pub fn segdetach(addr: *mut u8) -> bool {
+    let result: u64;
+    // SAFETY: the call is the kernel's convention: the `segdetach` number in x8, the
+    // address in x0, and an `svc #0`; the result comes back in x0.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") SEGDETACH => _,
+            inlateout("x0") addr.expose_provenance() => result,
+            options(nostack)
+        );
+    }
+    result != u64::MAX
+}
+
 /// Visit the stat records of the directory the descriptor `fd` names,
 /// one [`ninep::Stat`] at a time, decoded from the records the kernel
 /// reads through `buf`, and return the number visited, or `None` when

@@ -247,6 +247,9 @@ const INIT_OK: &str = "init: 4 children ok";
 /// that ended in any other way, killed or by a failed check, may leave
 /// children and files behind, so then the one line `init died: <reason>` is
 /// all there is.
+///
+/// This is not inlined, because what it loads is large for the caller's stack frame.
+#[inline(never)]
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();

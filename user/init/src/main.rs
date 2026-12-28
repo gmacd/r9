@@ -28,6 +28,7 @@ mod harness;
 mod interrupt;
 mod notes;
 mod ramfs;
+mod segments;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -181,6 +182,7 @@ extern "C" fn main() {
     interrupt::check();
     notes::check(own);
     commands::check();
+    segments::check();
     check_namespace();
     check_watchdog();
     check_pci();

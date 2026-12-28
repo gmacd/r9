@@ -157,6 +157,22 @@ pub(super) fn brk(new_top: u64) -> u64 {
     0
 }
 
+/// Map the memory of the open file `fd` in the running process, to write too when the
+/// descriptor is open for that, and return its address or [`ERR`].
+pub(super) fn segattach(fd: u64) -> u64 {
+    let attach = || {
+        let chan = crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd)?;
+        let memory = crate::dev::memory(&chan)?;
+        crate::proc::attach(memory, chan.check_writable().is_ok())
+    };
+    attach().map_or_else(failed, |base| base as u64)
+}
+
+/// Unmap the attached memory that holds `addr`, and return 0 or [`ERR`].
+pub(super) fn segdetach(addr: u64) -> u64 {
+    crate::proc::detach(addr as usize).map_or_else(failed, |()| 0)
+}
+
 /// Put the running process to sleep for `ms` milliseconds, or yield the
 /// processor when `ms` is 0, and return 0: the timed sleep ends at the first
 /// timer tick at or after the deadline the machine's clock sets, or fails when it

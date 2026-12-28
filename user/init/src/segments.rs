@@ -1,0 +1,170 @@
+//! The checks of shared memory: segments of `#g`, attached by init and its children.
+
+use super::interrupt::{child, wait_asleep};
+use super::*;
+use alloc::format;
+
+/// The size of the segment most checks use, and of the one that is made over and over.
+const SIZE: usize = 5 * 4096;
+const BIG: usize = 16 * 1024 * 1024;
+
+/// How often the big one is made.
+const TIMES: usize = 4;
+
+/// Run every check.
+pub fn check() {
+    check_shared();
+    check_apart();
+    check_ends();
+    check_freed();
+    libr9::println!("segments: ok");
+}
+
+/// End init, saying that `what` went wrong, unless `is_right`.
+fn expect(is_right: bool, what: &str) {
+    if !is_right {
+        libr9::eprintln!("init: segments: {what}: {}", libr9::last_error());
+        libr9::exits("init: a check of segments failed");
+    }
+}
+
+/// Make the segment `name` with `size` bytes, and return the descriptor whose close
+/// removes it.
+fn make(name: &str, size: usize) -> u64 {
+    let dir = format!("#g/{name}");
+    let made = libr9::create(&dir, libr9::OREAD | libr9::ORCLOSE, libr9::DMDIR);
+    let ctl = libr9::open(&format!("{dir}/ctl"), libr9::OWRITE);
+    let (Some(made), Some(ctl)) = (made, ctl) else { libr9::exits("init: no segment was made") };
+    expect(libr9::write_all(ctl, format!("size {size}").as_bytes()), "no size");
+    expect(libr9::write(ctl, b"size 1").is_none(), "a second size");
+    shut(ctl);
+    made
+}
+
+/// Attach the segment `name`, opened with `mode`.
+fn attach(name: &str, mode: u64) -> Option<*mut u8> {
+    let fd = libr9::open(&format!("#g/{name}/data"), mode)?;
+    let at = libr9::segattach(fd);
+    shut(fd);
+    at
+}
+
+/// Close `fd`, which is open.
+fn shut(fd: u64) {
+    expect(libr9::close(fd), "a close failed");
+}
+
+fn load(at: *mut u8, offset: usize) -> u8 {
+    // SAFETY: the callers give attached memory, and the load is one byte.
+    unsafe { at.add(offset).read_volatile() }
+}
+
+fn store(at: *mut u8, offset: usize, value: u8) {
+    // SAFETY: as in `load`.
+    unsafe { at.add(offset).write_volatile(value) }
+}
+
+/// Wait for a child, whose status must start with `status`.
+fn collect(status: &str) {
+    let mut buf = [0; AWAIT_BUF_LEN];
+    let msg = libr9::await_child(&mut buf).and_then(|msg| msg.split_once(' '));
+    let is_right = msg.is_some_and(|(_, reason)| reason.starts_with(status));
+    expect(is_right && (!status.is_empty() || msg.is_some_and(|m| m.1.is_empty())), "a status");
+}
+
+/// A child writes where init reads, and the kernel copies to and from there.
+fn check_shared() {
+    let named = make("test", SIZE);
+    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("init: no attach") };
+    expect((0..SIZE).all(|offset| load(at, offset) == 0), "the memory is not zero");
+    store(at, 0, 1);
+    child(0, || {
+        if load(at, 0) != 1 {
+            libr9::exits("the child sees other memory");
+        }
+        (0..SIZE).for_each(|offset| store(at, offset, offset as u8 ^ 0x5a));
+        libr9::exits("")
+    });
+    collect("");
+    let is_written = |offset| load(at, offset) == offset as u8 ^ 0x5a;
+    expect((0..SIZE).all(is_written), "init sees other memory");
+
+    let Some((r, w)) = libr9::pipe() else { libr9::exits("init: a pipe was not made") };
+    // SAFETY: nothing else has the memory now, and the two slices are apart.
+    let (from, to) = unsafe {
+        (core::slice::from_raw_parts(at, 64), core::slice::from_raw_parts_mut(at.add(4096), 64))
+    };
+    let is_copied = libr9::write_all(w, from) && libr9::read(r, to) == Some(64) && from == to;
+    expect(is_copied, "the kernel did not copy");
+    shut(r);
+    shut(w);
+    expect(libr9::segdetach(at) && !libr9::segdetach(at), "a detach");
+    shut(named);
+    expect(attach("test", libr9::ORDWR).is_none(), "the name stayed");
+}
+
+/// A process that finds the segment by its name sees the same memory, and only reads it
+/// when it asked for no more.
+fn check_apart() {
+    let named = make("test", SIZE);
+    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("init: no attach") };
+    store(at, 5, 55);
+    child(0, || {
+        let (true, Some(own)) = (libr9::segdetach(at), attach("test", libr9::OREAD)) else {
+            libr9::exits("no attach")
+        };
+        if load(own, 5) != 55 {
+            libr9::exits("the child sees other memory");
+        }
+        let Some(zero) = libr9::open("/dev/zero", libr9::OREAD) else { libr9::exits("no zero") };
+        // SAFETY: the kernel refuses the call, so it writes nothing.
+        let buf = unsafe { core::slice::from_raw_parts_mut(own, 1) };
+        if libr9::pread(zero, buf, 0).is_some() || !last_error_is("bad address") {
+            libr9::exits("the kernel wrote");
+        }
+        store(own, 5, 0);
+        libr9::exits("the child wrote")
+    });
+    collect("fault: data abort");
+    expect(load(at, 5) == 55, "a child changed what it may read");
+    child(0, || {
+        let _ = libr9::segdetach(at);
+        load(at, 5);
+    });
+    collect("fault: data abort");
+    shut(named);
+    expect(load(at, 5) == 55 && libr9::segdetach(at), "the memory went with its name");
+}
+
+/// An exec and a kill let go of the memory, and those who still have it don't notice.
+fn check_ends() {
+    let named = make("test", SIZE);
+    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("init: no attach") };
+    store(at, 9, 99);
+    run("/boot/bin/echo", &["-n"], "");
+    let pid = child(0, || {
+        libr9::sleep(60 * 60 * 1000);
+    });
+    wait_asleep(pid);
+    expect(write_ctl(pid, b"kill"), "a kill failed");
+    collect("killed");
+    expect(load(at, 9) == 99 && libr9::segdetach(at), "the memory went with a child");
+    shut(named);
+}
+
+/// A big segment is made again and again.  The kernel checks when init has ended that
+/// every page came back.
+fn check_freed() {
+    for time in 0..TIMES {
+        let named = make("big", BIG);
+        let Some(at) = attach("big", libr9::ORDWR) else { libr9::exits("init: no attach") };
+        shut(named);
+        expect(load(at, BIG - 1) == 0, "the memory is not zero");
+        store(at, BIG - 1, 1);
+        if time % 2 == 0 {
+            child(0, || libr9::exits(if load(at, BIG - 1) == 1 { "" } else { "other memory" }));
+            collect("");
+        }
+        expect(libr9::segdetach(at), "a detach");
+    }
+}

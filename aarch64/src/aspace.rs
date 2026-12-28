@@ -272,11 +272,71 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: u
             break;
         }
         vmtrait.clear_entry(slot, va);
-        pagealloc::free_physpage(entry.phys_addr()).ok();
+        if !entry.shared() {
+            pagealloc::free_physpage(entry.phys_addr()).ok();
+        }
         va += PAGE_SIZE_4K;
     }
     port::arch::splx(status);
     unmapped
+}
+
+/// Allocate a zeroed page that no space maps, and return its physical address, or
+/// [`port::arch::NO_PAGE`] when there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_alloc() -> u64 {
+    let Ok(page) = pagealloc::allocate_physpage() else {
+        return port::arch::NO_PAGE;
+    };
+    vm::VmTraitImpl {}.clear_unmapped_page(page);
+    page.addr()
+}
+
+/// Return a page [`arch_page_alloc`] gave to the allocator.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_free(page: u64) {
+    pagealloc::free_physpage(PhysAddr::new(page)).ok();
+}
+
+/// Map the `count` pages whose physical addresses are at `pages`, from `base` up in
+/// the space, with `perms`, and mark them as shared, so that the space never frees or
+/// copies them.  Fails, with none of them mapped, as [`arch_aspace_map`] does.
+/// Interrupts are masked for as long as it takes.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_share(
+    aspace: usize,
+    base: usize,
+    pages: *const u64,
+    count: usize,
+    perms: port::segment::Perms,
+) -> bool {
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
+        return false;
+    };
+    let end = count.checked_mul(PAGE_SIZE_4K).and_then(|len| base.checked_add(len));
+    let is_user =
+        base >= port::segment::UZERO && end.is_some_and(|end| end <= port::segment::USTKTOP);
+    if !is_user || !base.is_multiple_of(PAGE_SIZE_4K) || perms.exec {
+        return false;
+    }
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    let entry = user_entry(perms).with_shared(true).with_page_or_table(true);
+
+    let status = port::arch::splhi();
+    vm::load_user_root(root_pa);
+    record_loaded_root(root_pa);
+    let vmtrait = vm::VmTraitImpl {};
+    let map = |(va, page): (usize, &u64)| {
+        map_user_leaf(va, entry.with_phys_addr(PhysAddr::new(*page)), &vmtrait)
+    };
+    let mapped = (base..).step_by(PAGE_SIZE_4K).zip(pages).take_while(|page| map(*page)).count();
+    if mapped < count {
+        // SAFETY: the handle names a space, and these pages were just mapped in it.
+        unsafe { arch_aspace_unmap(aspace, base, mapped * PAGE_SIZE_4K) };
+    }
+    port::arch::splx(status);
+    mapped == count
 }
 
 /// Walk the user table loaded in TTBR0 to the level-3 entry for `va`, and
@@ -597,6 +657,7 @@ fn copy_user_subtree(
             (Some(next), entry) if entry.is_table(level) => {
                 copy_user_subtree(child_va, next, records, count)?;
             }
+            (None, entry) if entry.shared() => {}
             (None, entry) if entry.page_or_table() => {
                 if *count >= records.len() {
                     return Err(());
@@ -753,7 +814,9 @@ fn free_user_subtree(va: usize, level: vm::Level, vmtrait: &vm::VmTraitImpl) {
             _ => {
                 let page_pa = entry.phys_addr();
                 vmtrait.clear_entry(entry_slot, child_va);
-                pagealloc::free_physpage(page_pa).ok();
+                if !entry.shared() {
+                    pagealloc::free_physpage(page_pa).ok();
+                }
             }
         }
     }

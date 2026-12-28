@@ -158,7 +158,8 @@ pub fn uproc_args(
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  It has the caller's name and arguments until it execs.  It has the
+/// own.  It shares the memory the caller has attached, at the same addresses.
+/// It has the caller's name and arguments until it execs.  It has the
 /// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// On failure everything made so far is
 /// freed, the caller's own address space is loaded again, and the error
@@ -203,6 +204,8 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     });
     let mut child_notes = Some(note::Notes::new()?);
     let child_aspace = aspace_copy(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let mut child_attached = attach::current_attached();
+    attach::share(&child_attached, parent_aspace, child_aspace)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
@@ -251,6 +254,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.stack = Some(stack);
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
+        proc.attached = core::mem::replace(&mut child_attached, attach::NONE_ATTACHED);
         proc.fdg = child_fdg.take();
         proc.cwd = child_cwd.take();
         proc.ns = child_ns.take();

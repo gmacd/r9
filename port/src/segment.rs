@@ -26,6 +26,8 @@ pub enum Kind {
     Bss,
     /// The stack: read and write.
     Stack,
+    /// Memory shared with other processes: read, and write when the attach asked.
+    Shared,
 }
 
 /// What a segment allows: write and execute.  A mapped user page is always
@@ -46,7 +48,9 @@ impl Perms {
     pub const fn of(kind: Kind) -> Perms {
         match kind {
             Kind::Text => Perms { write: false, exec: true },
-            Kind::Data | Kind::Bss | Kind::Stack => Perms { write: true, exec: false },
+            Kind::Data | Kind::Bss | Kind::Stack | Kind::Shared => {
+                Perms { write: true, exec: false }
+            }
         }
     }
 }
@@ -87,8 +91,14 @@ impl Segment {
     }
 }
 
-/// The most segments one address space holds.
+/// The most segments a program has of its own.
 pub const MAX_SEGMENTS: usize = 8;
+
+/// The most shared segments a process has attached at once.
+pub const MAX_ATTACHED: usize = 4;
+
+/// The most segments one address space holds.
+const SLOTS: usize = MAX_SEGMENTS + MAX_ATTACHED;
 
 /// The first user address: programs are linked here and nothing is mapped
 /// below it.  A user access through a null pointer therefore faults, and no
@@ -104,10 +114,10 @@ pub const USTKTOP: usize = 0x0000_ff80_0000_0000;
 pub const USTACK_SIZE: usize = 2 * 1024 * 1024;
 
 /// The segments of one address space: a fixed array of at most
-/// [`MAX_SEGMENTS`] segments, kept non-overlapping.
+/// [`SLOTS`] segments, kept non-overlapping.
 #[derive(Clone, Copy)]
 pub struct Segments {
-    segs: [Segment; MAX_SEGMENTS],
+    segs: [Segment; SLOTS],
     len: usize,
 }
 
@@ -115,7 +125,7 @@ impl Segments {
     /// An empty set of segments.
     pub const fn new() -> Segments {
         Segments {
-            segs: [const { Segment::new(Kind::Data, 0, 0, Perms::of(Kind::Data)) }; MAX_SEGMENTS],
+            segs: [const { Segment::new(Kind::Data, 0, 0, Perms::of(Kind::Data)) }; SLOTS],
             len: 0,
         }
     }
@@ -123,7 +133,7 @@ impl Segments {
     /// Add a segment, or `Err` when it overlaps one already held or the set
     /// is full.
     pub fn push(&mut self, seg: Segment) -> Result<(), &'static str> {
-        if self.len == MAX_SEGMENTS {
+        if self.len == SLOTS {
             return Err("segments: too many segments");
         }
         if self.segs[..self.len].iter().any(|held| held.overlaps(&seg)) {
@@ -132,6 +142,28 @@ impl Segments {
         self.segs[self.len] = seg;
         self.len += 1;
         Ok(())
+    }
+
+    /// Remove the segment that starts at `base`, if there is one.
+    pub fn remove(&mut self, base: usize) {
+        if let Some(at) = self.iter().position(|seg| seg.base == base) {
+            self.segs[at..self.len].rotate_left(1);
+            self.len -= 1;
+        }
+    }
+
+    /// The highest address where `len` bytes, a whole number of pages, fit below the
+    /// stack and between the other segments.  A page below the stack stays free, so
+    /// that a stack that overflows faults.
+    pub fn room_for(&self, len: usize) -> Option<usize> {
+        let mut top = self.find_kind(Kind::Stack)?.base - PAGE_SIZE_4K;
+        loop {
+            let base = top.checked_sub(len).filter(|&base| base >= UZERO)?;
+            match self.iter().find(|seg| seg.base < top && base < seg.top) {
+                Some(seg) => top = seg.base,
+                None => return Some(base),
+            }
+        }
     }
 
     /// The segment covering `addr`, or `None` when no segment holds it.
@@ -208,7 +240,7 @@ impl BrkMove {
 /// The move `brk` makes to the data segment of `segs`, setting its end to
 /// `new_top`, or `Err` when the move is refused: the set holds no data
 /// segment or no stack segment, the new end is below the segment's initial
-/// end, would meet the stack segment, or leaves the user address space.
+/// end, would meet a segment above it, or leaves the user address space.
 /// The move itself changes nothing: the caller maps and unmaps the page
 /// ranges [`BrkMove`] names and sets the segment's end to `top`.
 pub fn brk_move(segs: &Segments, new_top: usize) -> crate::Result<BrkMove> {
@@ -216,6 +248,9 @@ pub fn brk_move(segs: &Segments, new_top: usize) -> crate::Result<BrkMove> {
     let stack = segs.find_kind(Kind::Stack).ok_or("brk_move: no stack segment")?;
     if new_top < bss.base.max(UZERO) || new_top >= stack.base || new_top > USTKTOP {
         return Err("brk_move: the end is out of the user range");
+    }
+    if segs.iter().any(|seg| seg.kind != Kind::Bss && seg.base >= bss.base && seg.base < new_top) {
+        return Err("brk_move: the end is in another segment");
     }
     let mapped_top = bss.top.next_multiple_of(PAGE_SIZE_4K);
     let grow_to = new_top.next_multiple_of(PAGE_SIZE_4K);
@@ -272,16 +307,16 @@ mod tests {
         assert_eq!(segs.len(), 2);
     }
 
-    /// The set holds [`MAX_SEGMENTS`] segments; the next push fails and
+    /// The set holds [`SLOTS`] segments; the next push fails and
     /// changes nothing.
     #[test]
-    fn push_rejects_the_ninth_segment() {
+    fn push_rejects_one_segment_too_many() {
         let mut segs = Segments::new();
-        for i in 0..MAX_SEGMENTS {
+        for i in 0..SLOTS {
             segs.push(seg(Kind::Bss, (i + 1) * 0x1000, (i + 2) * 0x1000)).unwrap();
         }
         assert!(segs.push(seg(Kind::Bss, 0x1_0000, 0x1_1000)).is_err());
-        assert_eq!(segs.len(), MAX_SEGMENTS);
+        assert_eq!(segs.len(), SLOTS);
     }
 
     /// The limits leave a stack of [`USTACK_SIZE`] bytes at the top of the
@@ -410,5 +445,26 @@ mod tests {
         assert!(brk_move(&no_stack, BSS_BASE).is_err());
 
         assert!(brk_move(&Segments::new(), BSS_BASE).is_err());
+    }
+
+    /// Room is found from below the stack down, between what is there, and a removed
+    /// segment leaves its room.  The end of the data does not go through a segment.
+    #[test]
+    fn shared_segments_go_below_the_stack() {
+        let mut segs = spawned_set(BSS_BASE);
+        let top = USTKTOP - USTACK_SIZE - PAGE_SIZE_4K;
+        for i in 1..=3 {
+            let base = segs.room_for(0x2000).expect("room");
+            assert_eq!(base, top - i * 0x2000);
+            segs.push(seg(Kind::Shared, base, base + 0x2000)).unwrap();
+        }
+        let middle = top - 0x4000;
+        segs.remove(middle);
+        assert!(segs.find(middle).is_none() && segs.find(middle + 0x2000).is_some());
+        assert_eq!(segs.room_for(0x3000), Some(top - 0x6000 - 0x3000));
+        assert_eq!(segs.room_for(0x2000), Some(middle));
+        assert!(brk_move(&segs, top - 0x6000 + 1).is_err());
+        assert!(brk_move(&segs, top - 0x6000).is_ok());
+        assert_eq!((segs.room_for(USTKTOP), Segments::new().room_for(1)), (None, None));
     }
 }

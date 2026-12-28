@@ -780,6 +780,33 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     reset_for_test();
 }
 
+/// An exec lets go of shared memory after the old space has gone, which the free of a
+/// shared page checks.
+#[test]
+fn an_exec_lets_go_of_shared_memory() {
+    use crate::segment::{Perms, Segment, USTACK_SIZE, USTKTOP};
+    use crate::testspace::shared_pages;
+
+    let _guard = lock_for_test();
+    reset_for_test();
+    run_for_test("old");
+    let mut segments = Segments::new();
+    let perms = Perms::of(Kind::Stack);
+    segments.push(Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, perms)).expect("room");
+    set_segments_for_test(segments);
+    attach(crate::shared::Shared::new(8192).expect("memory"), true).expect("it is attached");
+
+    let aspace = crate::arch::aspace_make().expect("a space");
+    let segments = Segments::new();
+    let loaded =
+        Loaded { aspace, segments, entry: 0, sp: 0, argc: 0, argv: 0, args: Args::join(&[]) };
+    crate::arch::aspace_free(replace_image(loaded, b"new"));
+    assert_eq!(shared_pages(), 2);
+    forget_attached();
+    assert_eq!(shared_pages(), 0);
+    reset_for_test();
+}
+
 /// The arguments a process keeps are cut at [`ARGS_LEN`] bytes, before a
 /// character that does not fit whole, and are otherwise the bytes given.
 #[test]

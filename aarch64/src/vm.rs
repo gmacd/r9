@@ -125,6 +125,9 @@ bitstruct! {
         pub addr: u64 = 12..48;
         pub pxn: bool = 53; // Privileged eXecute Never
         pub uxn: bool = 54; // Unprivileged eXecute Never
+        /// The page is shared memory, which the address space doesn't own.  The
+        /// hardware ignores bits [58:55].
+        pub shared: bool = 55;
     }
 }
 
