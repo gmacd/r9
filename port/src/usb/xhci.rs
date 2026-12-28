@@ -41,8 +41,8 @@ pub const USBSTS_NOT_READY: u32 = 1 << 11;
 /// CONFIG: how many device slots are enabled (5.4.7).
 pub const CONFIG_SLOTS: u32 = 0xff;
 
-/// PORTSC (5.4.8): a device is connected, the port is enabled, too much current is drawn, and the port has
-/// power.
+/// PORTSC (5.4.8): a device is connected, the port is enabled, too much current is
+/// drawn, and the port has power.
 pub const PORTSC_CONNECTED: u32 = 1 << 0;
 pub const PORTSC_ENABLED: u32 = 1 << 1;
 pub const PORTSC_OVERCURRENT: u32 = 1 << 3;
