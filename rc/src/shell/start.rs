@@ -140,11 +140,13 @@ impl Shell<'_> {
         }
     }
 
-    /// Run the profile, and then what the options say.
+    /// Run the profile, and then what the options say.  The interrupt key gives up a
+    /// profile that doesn't end.
     fn input(&mut self, options: &Options) -> Run {
         if options.is_login
             && let Some(profile) = self.profile()
         {
+            self.claim_keys();
             let text = self.read_file(&profile);
             if let Some(text) = self.check(&profile, text) {
                 self.unless_interrupted(|shell| shell.text(&text))?;

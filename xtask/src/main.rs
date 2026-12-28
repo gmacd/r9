@@ -493,6 +493,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
         files.push((format!("bin/{name}"), data));
     }
     add_tree(&workspace().join("user/archive"), "", &mut files)?;
+    check_paths(&files)?;
 
     let entries: Vec<(&str, &[u8])> =
         files.iter().map(|(path, data)| (path.as_str(), data.as_slice())).collect();
@@ -530,7 +531,28 @@ fn add_tree(dir: &Path, prefix: &str, files: &mut Vec<ArchiveFile>) -> Result<()
         if entry.file_type()?.is_dir() {
             add_tree(&entry.path(), &format!("{prefix}{name}/"), files)?;
         } else {
-            files.push((format!("{prefix}{name}"), fs::read(entry.path())?));
+            let data =
+                fs::read(entry.path()).map_err(|err| format!("{:?}: {err}", entry.path()))?;
+            files.push((format!("{prefix}{name}"), data));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses two files of one path, one whose path is a directory of another's, and a path
+/// that the archive has no room for.
+fn check_paths(files: &[ArchiveFile]) -> Result<()> {
+    for (index, (path, _)) in files.iter().enumerate() {
+        if path.len() > crate::bootfs::BOOTFS_PATH_MAX {
+            return Err(format!("boot archive: {path}: path too long").into());
+        }
+        let is_in_the_way = |other: &str| {
+            let rest = other.strip_prefix(path.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let mut others = files.iter().enumerate().filter(|(other, _)| *other != index);
+        if others.any(|(_, (other, _))| is_in_the_way(other)) {
+            return Err(format!("boot archive: {path}: there twice").into());
         }
     }
     Ok(())
@@ -1364,6 +1386,22 @@ mod tests {
         assert_eq!(paths, ["bin/rc", "motd", "rc/bin/lc", "rc/lib/profile"]);
         assert_eq!(files[2].1, b"rc/bin/lc");
         assert!(add_tree(&dir.path().join("none"), "", &mut files).is_err());
+    }
+
+    #[test]
+    fn a_path_of_the_archive_is_there_once() {
+        let long = "a".repeat(crate::bootfs::BOOTFS_PATH_MAX);
+        let longer = format!("{long}a");
+        for (paths, is_right) in [
+            (&["bin/rc", "rc/bin/rc", "bin/rcs", &long][..], true),
+            (&["bin/rc", "lib/motd", "bin/rc"], false),
+            (&["bin/rc", "bin/rc/x"], false),
+            (&["bin/rc/x", "bin/rc"], false),
+            (&[&longer], false),
+        ] {
+            let files: Vec<_> = paths.iter().map(|path| (path.to_string(), Vec::new())).collect();
+            assert_eq!(check_paths(&files).is_ok(), is_right, "{paths:?}");
+        }
     }
 
     #[test]

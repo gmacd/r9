@@ -1253,6 +1253,13 @@ fn a_shell_on_the_console_is_interactive() {
         let claims = if is_on_console { prompts + prompts.max(1) - 1 } else { 0 };
         assert_eq!((fake.claims, errors), (claims, "% ".repeat(prompts)), "{arguments:?}");
     }
+    for (arguments, claims) in [(&["-l"][..], 2), (&["-lc", "true"], 0)] {
+        let mut fake = Fake::new(&[]);
+        fake.is_on_console = true;
+        fake.files.insert("/rc/lib/profile".to_string(), ("x=1".into(), false));
+        outcome(&mut fake, arguments);
+        assert_eq!(fake.claims, claims, "{arguments:?}");
+    }
 }
 
 /// An interrupt that comes during a foreground command does not end the wait for it.

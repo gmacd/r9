@@ -146,6 +146,7 @@ edited c
 init: rc ended
 x is gone
 init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+rc: cd: /loop: file does not exist
 a third shell
 bin lib
 !init: rc ended

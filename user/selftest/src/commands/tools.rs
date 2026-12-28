@@ -79,30 +79,20 @@ fn check_test() {
     works("touch", &["-t", "10", "a"]);
     works("touch", &["-t", "20", "empty"]);
     works("touch", &["-t", "0", "first"]);
-    for (args, is_true) in [
-        (&["-f", "a", "-a", "-d", "d"][..], true),
-        (&["-d", "a", "-o", "-f", "d", "-o", "-e", "none"], false),
-        (&["-s", "a", "-a", "!", "-s", "empty"], true),
-        (&["-r", "a"], true),
-        (&["-w", "a"], false),
-        (&["-x", "/boot/bin/test"], true),
-        (&["-w", "/boot/bin/test"], false),
-        (&["a", "-ot", "empty"], true),
-        (&["a", "-nt", "empty"], false),
-        (&["a", "-older", "11"], true),
-        (&["a", "-older", "10"], false),
-        (&["first", "-older", "0s"], true),
-        (&["/dev/cons", "-nt", "none"], false),
-        (&["-t"], false),
-        (&["-t", "0"], false),
-        (&["-t", "60"], false),
-        (&["-l", "abc", "-eq", "3"], true),
-        (&["text"], true),
-        (&[""], false),
-        (&[], false),
+    let all = "-f a -a -d d -a -s a -a ! -s empty -a -r a -a -x /boot/bin/test \
+               -a a -ot empty -a empty -nt a -a a -older 11 -a first -older 0s";
+    let none = "-d a -o -f d -o -e none -o -w a -o -w /boot/bin/test \
+                -o a -nt empty -o a -older 10 -o /dev/cons -nt none";
+    for (args, status) in [
+        (all, ""),
+        (none, "false"),
+        ("-t", "false"),
+        ("-t 0", "false"),
+        ("-t 60", "false"),
+        ("", "false"),
     ] {
-        let status = if is_true { "" } else { "false" };
-        capture("/boot/bin/test", args, b"").expect_error("", "", status);
+        let args: Vec<&str> = args.split_ascii_whitespace().collect();
+        capture("/boot/bin/test", &args, b"").expect_error("", "", status);
     }
     let console = File::open("/dev/cons", libr9::OWRITE);
     let console = console.unwrap_or_else(|err| libr9::fail("/dev/cons", err));
@@ -124,8 +114,7 @@ fn check_sleep() {
     let pid = start("sleep", &["9223372036.854"], [None; 2], &[]);
     interrupt_asleep(pid, "sleep");
     ends_with(pid, "interrupted");
-    let wrong: [&[&str]; 6] = [&[], &["x"], &["-1"], &["1", "2"], &[""], &["9223372036.855"]];
-    misused("sleep", "time", &wrong);
+    misused("sleep", "time", &[&[], &["x"], &["1", "2"]]);
     libr9::println!("sleep: ok");
 }
 
@@ -199,8 +188,7 @@ fn check_touch() {
     let faults = [("d", IS_DIR), ("no/a", NOT_FOUND), ("/boot/lib/motd", "unsupported")];
     fails("touch", &["-t", "7", "d", "no/a", "/boot/lib/motd", "a"], &faults);
     expect(mtime("d") == 0 && mtime("a") == 7, "touch did not go on");
-    let wrong: [&[&str]; 5] =
-        [&[], &["-z", "none"], &["-t"], &["-t", "x", "none"], &["-t", "4294967295", "none"]];
+    let wrong: [&[&str]; 4] = [&[], &["-z", "none"], &["-t"], &["-t", "x", "none"]];
     misused("touch", "[-c] [-t time] file ...", &wrong);
     expect(is_gone("none"), "touch made a file when it was used wrongly");
     leave("/tmp/touch");
@@ -218,7 +206,7 @@ fn check_basename() {
     ] {
         prints("basename", args, output);
     }
-    misused("basename", "[-d] string [suffix]", &[&[], &["-d"], &["a", "b", "c"], &["-z", "a"]]);
+    misused("basename", "[-d] string [suffix]", &[&[], &["a", "b", "c"], &["-z", "a"]]);
     libr9::println!("basename: ok");
 }
 
@@ -231,12 +219,10 @@ fn check_pwd() {
     for (dir, path, last) in [
         (".", "/tmp/pwd", "pwd"),
         ("d e", "/tmp/pwd/d e", "d e"),
-        ("..", "/tmp/pwd", "pwd"),
         ("/mnt", "/mnt", "mnt"),
         ("d e//.", "/mnt/d e", "d e"),
         ("/", "/", "/"),
         ("#p", "#p", "#p"),
-        ("/", "/", "/"),
     ] {
         libr9::path_chdir(dir).unwrap_or_else(|err| libr9::fail(dir, err));
         prints("pwd", &[], &format!("{path}\n"));

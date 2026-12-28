@@ -6,7 +6,8 @@
 //! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
 //! programs, a `ramfs` on `/tmp`, and the variables of a user.
 //!
-//! The shell is a login, so the profile sets its prompt and its functions.
+//! The shell is a login, so the profile sets its prompt and its functions.  After several in
+//! a row that ended at once the next reads no profile, as that may be what ends them.
 //!
 //! Each shell has a note group of its own, for which it takes the console's interrupt key,
 //! and copies of the name space, the environment and the descriptors.  So what one does to
@@ -47,7 +48,8 @@ const BINDS: [(&str, &str, u64); 3] = [
 const VARIABLES: [(&str, &str); 4] =
     [("path", ".\x01/bin"), ("home", "/tmp"), ("user", "none"), ("service", "terminal")];
 
-/// How often a shell that can't be started is tried again, as memory may be short.
+/// How often a shell that can't be started is tried again, as memory may be short, and how
+/// many that end at once are enough to do without a profile.
 const TRIES: usize = 5;
 
 /// How long a shell lives, in nanoseconds, if it is no trouble to start the next at once.
@@ -62,10 +64,15 @@ extern "C" fn main() {
     let _ = libr9::on_note(|_| true);
     set_up();
     libr9::println!("init: starting rc");
-    let mut failures = 0;
+    let (mut failures, mut short_lives) = (0, 0);
     loop {
         let start = libr9::nsec();
-        let ended = run(SHELL, &["-il"], libr9::RFNOTEG | libr9::RFENVG | libr9::RFNAMEG);
+        let has_profile = short_lives < TRIES;
+        if !has_profile {
+            libr9::println!("init: starting rc without a profile");
+        }
+        let flags = if has_profile { "-il" } else { "-i" };
+        let ended = run(SHELL, &[flags], libr9::RFNOTEG | libr9::RFENVG | libr9::RFNAMEG);
         let is_missing = ended.as_ref().is_ok_and(|status| status == NO_SHELL);
         failures = if is_missing { failures + 1 } else { 0 };
         match ended.as_deref() {
@@ -77,7 +84,10 @@ extern "C" fn main() {
             Err(err) => libr9::eprintln!("init: {SHELL}: {err}"),
         }
         if libr9::nsec() - start < LONG_ENOUGH {
+            short_lives += 1;
             libr9::sleep(PAUSE_MS);
+        } else {
+            short_lives = 0;
         }
     }
     while !end_all().unwrap_or_else(|err| {
