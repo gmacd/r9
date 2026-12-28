@@ -386,8 +386,8 @@ pub struct Device {
 /// The device table, by the letter the device goes by: `r` is the root,
 /// `c` is the console, `|` is the pipes, `e` is the environment, `d` is the
 /// open descriptors, `s` is the posted files, `w` is the watchdog, `$` is PCI,
-/// `p` is the processes, `f` is the framebuffer and `M` is what is mounted from
-/// file servers.  A Chan
+/// `p` is the processes, `f` is the framebuffer, `M` is what is mounted from
+/// file servers and `S` is the disks.  A Chan
 /// names its device by its index here.
 /// The test build holds two more devices: `t`, which counts what it is asked
 /// to do, and `T`, a connection to a file server the tests script.
@@ -403,6 +403,7 @@ pub static DEVICES: &[Device] = &[
     Device { letter: b'p', dev: &crate::devproc::Processes },
     Device { letter: b'f', dev: &crate::devfb::FRAMEBUFFER },
     Device { letter: b'M', dev: &crate::devmnt::Mount },
+    Device { letter: b'S', dev: &crate::devsd::DISKS },
     #[cfg(test)]
     Device { letter: b't', dev: &crate::chan::tests::Counting },
     #[cfg(test)]
@@ -442,13 +443,16 @@ pub const FB: usize = 9;
 /// The index of the mount device in [`DEVICES`].
 pub const MOUNT: usize = 10;
 
+/// The index of the disk device in [`DEVICES`].
+pub const SD: usize = 11;
+
 /// The index of the counting test device in [`DEVICES`].
 #[cfg(test)]
-pub const COUNTING: usize = 11;
+pub const COUNTING: usize = 12;
 
 /// The index of the scripted connection in [`DEVICES`].
 #[cfg(test)]
-pub const SCRIPT: usize = 12;
+pub const SCRIPT: usize = 13;
 
 /// The number the next instance of a device takes.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);

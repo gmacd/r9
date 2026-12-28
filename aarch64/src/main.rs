@@ -37,6 +37,7 @@ mod timer;
 mod trap;
 mod uartmini;
 mod uartpl011;
+mod virtio;
 mod vm;
 mod vmdebug;
 mod watchdog;
@@ -184,6 +185,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     devcons::start_behind_rp1(&dt, rp1);
     watchdog::start();
     rtc::init(&dt);
+    virtio::init(&dt);
 
     println!();
     println!("r9 from the Internet");

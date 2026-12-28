@@ -1,6 +1,7 @@
 main9: started
 gic: self-test ok
 timer: self-test ok
+sd0: virtio, 32768 sectors of 512
 r9 from the Internet
 console: ready
 sched: self-test ok
@@ -108,6 +109,12 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+disk: ctl ok
+disk: markers ok
+disk: pattern ok
+disk: end ok
+disk: writers ok
+disk: kill ok
 statuses: ok
 cons: pid ok
 cons: time ok

@@ -25,6 +25,7 @@ pub mod devpci;
 pub mod devpipe;
 pub mod devproc;
 pub mod devroot;
+pub mod devsd;
 pub mod devsrv;
 pub mod devwd;
 pub mod elf;
@@ -51,5 +52,6 @@ mod testalloc;
 #[cfg(test)]
 mod testspace;
 pub mod umem;
+pub mod virtio;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
