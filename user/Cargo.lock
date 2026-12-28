@@ -167,6 +167,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sed"
+version = "0.1.0"
+dependencies = [
+ "regexp",
+]
+
+[[package]]
+name = "sed-cmd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "sed",
+]
+
+[[package]]
 name = "unmount"
 version = "0.1.0"
 dependencies = [

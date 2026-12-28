@@ -59,6 +59,7 @@ mv: ok
 ls: ok
 date: ok
 grep: ok
+sed: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old
