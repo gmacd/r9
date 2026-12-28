@@ -1,6 +1,7 @@
-//! The Raspberry Pi's screen, which the firmware sets up and r9 asks it for.
+//! The machine's screen: the Raspberry Pi's, which the firmware sets up and r9 asks it
+//! for, or QEMU's `ramfb`.
 
-use crate::{deviceutil, display, mailbox, pagealloc};
+use crate::{deviceutil, display, mailbox, pagealloc, ramfb};
 use port::Result;
 use port::fdt::DeviceTree;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
@@ -14,14 +15,13 @@ const SECOND_BELOW: PhysAddr = PhysAddr::new(1 << 32);
 
 const OPAQUE_BLACK: u32 = 0xff00_0000;
 
-/// Find the screen, if the board has a mailbox to ask for one.  Without a screen
-/// r9 carries on.  The interrupt controller must be set up.
+/// Find the screen, if the machine has something to ask for one.  Without a screen r9
+/// carries on.  The interrupt controller must be set up.
 pub fn init(dt: &DeviceTree) {
-    if !mailbox::present() {
-        return;
-    }
-    match find(dt) {
-        Ok(mut screen) => {
+    let found = if mailbox::present() { from_firmware(dt).map(Some) } else { from_ramfb(dt) };
+    match found {
+        Ok(None) => {}
+        Ok(Some(mut screen)) => {
             let memory = screen.memory;
             let Geometry { width, height, pitch } = screen.geometry;
             println!("screen: {width}x{height}, {pitch} bytes a row, at {memory}");
@@ -32,7 +32,7 @@ pub fn init(dt: &DeviceTree) {
     }
 }
 
-fn find(dt: &DeviceTree) -> Result<Screen> {
+fn from_firmware(dt: &DeviceTree) -> Result<Screen> {
     let mailbox::Framebuffer { geometry, memory } =
         mailbox::get_framebuffer().map_err(|_| "the firmware gave no framebuffer")?;
     geometry.check(&memory)?;
@@ -43,6 +43,16 @@ fn find(dt: &DeviceTree) -> Result<Screen> {
     let len = geometry.pitch * geometry.height;
     let pixels = VirtRange::with_len(pages.start, len);
     Ok(Screen { geometry, pixels, memory, second: None })
+}
+
+fn from_ramfb(dt: &DeviceTree) -> Result<Option<Screen>> {
+    let Some(ramfb) = ramfb::find(dt)? else {
+        return Ok(None);
+    };
+    let geometry = ramfb::GEOMETRY;
+    let (pixels, memory) = allocate(geometry.pitch * geometry.height)?;
+    ramfb.show(memory.start)?;
+    Ok(Some(Screen { geometry, pixels, memory, second: None }))
 }
 
 /// Make the second buffer for `screen`, and find out whether the display can flip.

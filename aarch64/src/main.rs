@@ -26,6 +26,7 @@ mod param;
 mod pcie;
 mod pre_mmu;
 mod psci;
+mod ramfb;
 mod reg;
 mod registers;
 mod rp1;

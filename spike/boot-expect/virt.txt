@@ -92,6 +92,11 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+fbtext: ok
+fbflip: 30 frames
+flip: ok
+attached screen: ok
+screentest: drew 1024x768
 cons: pid ok
 cons: time ok
 init: echoes each line until ^D

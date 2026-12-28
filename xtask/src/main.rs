@@ -97,9 +97,18 @@ impl Machine {
 
 fn machine_qemu_args(machine: Machine) -> &'static [&'static str] {
     match machine {
-        Machine::Virt => {
-            &["-M", "virt,gic-version=2", "-cpu", "cortex-a72", "-m", "1G", "-serial", "stdio"]
-        }
+        Machine::Virt => &[
+            "-M",
+            "virt,gic-version=2",
+            "-cpu",
+            "cortex-a72",
+            "-m",
+            "1G",
+            "-serial",
+            "stdio",
+            "-device",
+            "ramfb",
+        ],
         Machine::Raspi4b => &[
             "-M",
             "raspi4b",
