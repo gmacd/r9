@@ -15,6 +15,7 @@ mod console;
 mod devcons;
 mod deviceutil;
 mod display;
+mod ecam;
 mod fp;
 mod gic;
 mod io;
@@ -40,6 +41,7 @@ mod trap;
 mod uartmini;
 mod uartpl011;
 mod usb;
+mod v2m;
 mod virtio;
 mod vm;
 mod vmdebug;
@@ -190,6 +192,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     watchdog::start();
     rtc::init(&dt);
     virtio::init(&dt);
+    ecam::init(&dt);
 
     println!();
     println!("r9 from the Internet");

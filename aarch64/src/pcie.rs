@@ -490,7 +490,7 @@ impl Layout {
 
 /// The ranges of PCI memory in the property `name` of the root complex's node,
 /// each with its space.
-fn memory_ranges<'a>(
+pub fn memory_ranges<'a>(
     dt: &'a DeviceTree,
     rc: Node,
     name: &'a str,

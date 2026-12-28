@@ -6,6 +6,8 @@ cons: type ab, ^D, ^D, end and return|ab\0004\0004end\r
 cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode|\0003\0025\0004sh\0010\r
 cons: type xy, backspace and return|xy\0177\r
 cons: type vw, backspace and return|vw\0010\r
+cons: type half and return|half\r
+cons: type the digits and return in raw mode|0123456789\r
 cons: type gone and ^C|gone\0003
 cons: interrupt ok|\0004
 selftest: ok|echo pipe^line `{ls /bin | grep -c '/rc$'}\n
