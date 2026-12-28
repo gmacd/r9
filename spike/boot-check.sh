@@ -19,12 +19,38 @@ raspi4b | virt | virt-8g) ;;
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
 
+# Print QEMU's arguments for a machine. On a loaded macOS host the tool has
+# stuck in the dynamic loader before running, so it gets 60 seconds and
+# three tries.
+qemu_args() {
+    try=0
+    while [ $try -lt 3 ]; do
+        try=$((try + 1))
+        out=$(mktemp)
+        cargo xtask qemu-args --arch aarch64 --machine "$1" >"$out" &
+        job=$!
+        ticks=0
+        while kill -0 $job 2>/dev/null && [ $ticks -lt 120 ]; do
+            sleep 0.5; ticks=$((ticks + 1))
+        done
+        if kill -0 $job 2>/dev/null; then
+            pkill -P $job 2>/dev/null; kill $job 2>/dev/null; wait $job 2>/dev/null
+            echo "boot-check: qemu-args stuck, try $try" >&2
+            rm -f "$out"
+            continue
+        fi
+        if wait $job; then cat "$out"; rm -f "$out"; return 0; fi
+        rm -f "$out"; return 1
+    done
+    return 1
+}
+
 cd "$root"
 if [ "$machine" = virt-8g ]; then
-    args=$(cargo xtask qemu-args --arch aarch64 --machine virt) || exit 1
+    args=$(qemu_args virt) || exit 1
     set -- $(echo "$args" | sed 's/-m 1G/-m 8G/')
 else
-    args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine") || exit 1
+    args=$(qemu_args "$machine") || exit 1
     set -- $args
 fi
 
