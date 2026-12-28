@@ -44,11 +44,15 @@ pub fn head(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |(head, _)| head)
 }
 
-/// The directory of the disk whose bytes are the file `path`, in which `ctl` controls it:
-/// for `/dev/sd0/data` that is `/dev/sd0`.  `None` when `path` is no `data` in a directory
-/// called `sd` and a number.
+/// The directory of the disk of which the file `path` is a partition, in which `ctl` controls
+/// it: for `/dev/sd0/data` that is `/dev/sd0`.  Whether the file is on such a device its stat
+/// says.  `None` when `path` is `ctl` or is not in a
+/// directory called `sd` and a number.
 pub fn disk_dir(path: &str) -> Option<&str> {
-    let dir = path.strip_suffix("/data")?;
+    let (dir, name) = path.rsplit_once('/')?;
+    if ["", "ctl"].contains(&name) {
+        return None;
+    }
     let number = base_name(dir).strip_prefix("sd")?;
     let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
     (is_number && !dir.ends_with('/')).then_some(dir)
@@ -261,7 +265,8 @@ mod tests {
             ("/dev/sd/data", None),
             ("/dev/sdx/data", None),
             ("/dev/sd0/ctl", None),
-            ("/dev/sd0/mydata", None),
+            ("/dev/sd0/fs", Some("/dev/sd0")),
+            ("/dev/sd0/", None),
             ("/dev/sd0//data", None),
             ("/dev/sd0", None),
             ("data", None),
