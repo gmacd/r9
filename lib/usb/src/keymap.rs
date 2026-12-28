@@ -215,7 +215,7 @@ impl Layout {
             signs[usize::from(shift)]
         };
         if state.has_ctrl() {
-            return control(c);
+            return control(if self == Layout::Uk && c == '#' { '\\' } else { c });
         }
         if c.is_alphabetic() && shift != state.caps_lock {
             c.to_uppercase().next()

@@ -72,8 +72,11 @@ joins, so it falls after the endpoints of the interface before.
 3 (bits 1..0: 0 control, 1 isochronous, 2 bulk, 3 interrupt), `wMaxPacketSize[2]` 4
 (bits 10..0 bytes; bits 12..11 further transactions in a microframe), `bInterval` 6.
 There is never one for endpoint 0. The interval of an interrupt endpoint is 1 to
-255 ms at full and low speed, and 2^(n-1) units of 125 µs, n from 1 to 16, at high
-speed. Reserved bits are ignored.
+255 ms at full speed, 10 to 255 ms at low speed (5.7.4), and 2^(n-1) units of 125 µs,
+n from 1 to 16, at high speed. Reserved bits are ignored. Isochronous ones have 2^(n-1) frames at full speed
+and microframes at high speed, n from 1 to 16, and don't exist at low speed (5.6.4).
+Only 0 to 2 further transactions are allowed, and only at high speed; 3 is reserved.
+Silent on an interval that isn't allowed, such as 0: `lib/usb` takes the nearest that is.
 
 **String** (9.6.7): UTF-16 to the end of the descriptor, with no final zero. Index 0
 gives the languages, two bytes each. Silent on an odd length: an error here.
@@ -182,15 +185,19 @@ begins a long item: a byte of size, a byte of tag, then the data. None is define
   complement (5.8). *Silent* on a maximum such as `25 FF` with a minimum of 0, which as a
   signed byte is -1. QEMU's keyboard has it, for 255. So: if the minimum isn't
   negative and the maximum is, the maximum is read as unsigned.
-- A value out of the logical range is null: the control hasn't changed (5.10).
+- A value out of the logical range is null: the control hasn't changed (5.10). `lib/usb` does so
+  for movement. A key or button whose value is null counts as *up*, so that none stays
+  down for a report that says nothing of it. One of a single bit, 0 to 1, has no null.
 - If any Report ID is given, each report begins with a byte of ID, and one must be
   given before the first Input. ID 0 is reserved. One ID may come back later, and its
   fields go on where they stopped (6.2.2.7).
 - Collections: 0 physical, 1 application, 2 logical; 0x80 and up are a vendor's, and
   main items in them are ignored (6.2.2.6), though their bits still count. The outermost
   must be an application collection (8.4), and its usage says what the device is.
+- A main item without a usage is padding (6.2.2.9).
 - Between a Delimiter (1) and a Delimiter (0) are other names for one control; the first is
-  the preferred (6.2.2.8).
+  the preferred (6.2.2.8). They aren't allowed for application collections and arrays;
+  `lib/usb` takes the first name there too.
 - 6.2.2.6 also says to ignore a known collection with an unknown usage. `lib/usb` does so for
   the outermost only.
 
@@ -248,7 +255,8 @@ US characters are those that HUT names. UK, where it differs, from Microsoft's r
 - Both 31 and 32 are scan code 2B on a PC, so a map gives both the same characters. On
   the US map 31, 32 and 64 are all `\` and `|`.
 - Caps Lock swaps the cases of letters, those of AltGr among them, and touches nothing else.
-- Ctrl: letters give 1 to 1A; `[` 1B, `\` 1C, `]` 1D, `^` 1E, `_` 1F, `@` 0. Digits and other signs
+- Ctrl: letters give 1 to 1A; `[` 1B, `\` 1C, `]` 1D, `^` 1E, `_` 1F, `@` 0. On the UK map the key
+  with `#` gives 1C too, as in Microsoft's table. Digits and other signs
   give nothing.
 - The keypad gives digits with Num Lock, and without it what HUT names beside them; 5 then has
   nothing. Silent on how Num Lock starts: `lib/usb` starts with it on.

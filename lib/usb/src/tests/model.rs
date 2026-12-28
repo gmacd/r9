@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
+use crate::USAGES_MAX;
+
 /// What a report says, by the model or by the crate.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Said {
@@ -61,6 +63,7 @@ impl Model {
         let mut usages: Vec<(bool, u32)> = Vec::new();
         let (mut min, mut max) = (None, None);
         let mut is_named = None;
+        let (mut runs, mut is_cut) = (0, false);
         let mut collections: Vec<(u32, u32)> = Vec::new();
         let mut ends = BTreeMap::new();
         let mut at = 0;
@@ -94,13 +97,23 @@ impl Model {
                 0xa8 => is_named = (value == 1).then_some(false),
                 _ => {}
             }
-            if let (Some((is_long, first)), Some((_, last))) = (min, max) {
-                found = Some((is_long, first, last));
+            if let (Some((is_long, first)), Some((last_is_long, last))) = (min, max) {
+                let is_page = !is_long || first >> 16 == last >> 16;
+                if is_long == last_is_long && is_page && first <= last {
+                    found = Some((is_long, first, last));
+                }
                 (min, max) = (None, None);
             }
             if let Some((is_long, first, last)) = found {
-                if is_named != Some(true) {
-                    usages.extend((first..=last).map(|usage| (is_long, usage)));
+                let is_next = usages.last().is_some_and(|&(before_is_long, before)| {
+                    before_is_long == is_long && before & 0xffff != 0xffff && before + 1 == first
+                });
+                if is_named != Some(true) && !is_cut {
+                    is_cut = !is_next && runs == USAGES_MAX;
+                    runs += usize::from(!is_next);
+                    if !is_cut {
+                        usages.extend((first..=last).map(|usage| (is_long, usage)));
+                    }
                 }
                 is_named = is_named.map(|_| true);
             }
@@ -120,6 +133,7 @@ impl Model {
                     let first = *end + if model.has_ids { 8 } else { 0 };
                     if globals.size == 0 || globals.count == 0 {
                         (min, max, is_named) = (None, None, None);
+                        (runs, is_cut) = (0, false);
                         usages.clear();
                         continue;
                     }
@@ -134,6 +148,9 @@ impl Model {
                     let is_array = value & 2 == 0;
                     let is_kept = value & 1 == 0 && globals.size <= 32 && !full.is_empty();
                     for index in 0..if is_kept { globals.count } else { 0 } {
+                        if is_cut && !is_array && index >= full.len() {
+                            break;
+                        }
                         let own = full[index.min(full.len() - 1)];
                         model.controls.push(Control {
                             report: globals.report,
@@ -152,6 +169,7 @@ impl Model {
             }
             usages.clear();
             (min, max, is_named) = (None, None, None);
+            (runs, is_cut) = (0, false);
         }
         model
     }

@@ -163,7 +163,7 @@ fn control_characters() {
     let letters = "\x11\x17\x05\x12\x14\x19\x15\x09\x0f\x10\x1b\x1d";
     let home = "\x01\x13\x04\x06\x07\x08\x0a\x0b\x0c";
     let last = "\x1a\x18\x03\x16\x02\x0e\x0d";
-    let uk = format!("{}\n{letters}\n{home}{}\n\x1c{last}   \n", none(13), none(3));
+    let uk = format!("{}\n{letters}\n{home}  \x1c\n\x1c{last}   \n", none(13));
     let us = format!("{}\n{letters}\n{home}  \x1c\n\x1c{last}   \n", none(13));
     for ctrl in [CTRL, RIGHT_CTRL] {
         assert_eq!(typed(Layout::Uk, &[ctrl]), uk);
@@ -182,6 +182,8 @@ fn control_characters() {
             }
         }
     }
+    assert_eq!(shifted(Layout::Us, 0x20), None, "Ctrl and the US map's # on the 3");
+    assert_eq!(shifted(Layout::Uk, 0x32), None);
     assert_eq!(shifted(Layout::Uk, 0x34), Some(Key::Char('\0')));
     assert_eq!(shifted(Layout::Us, 0x1f), Some(Key::Char('\0')));
 }

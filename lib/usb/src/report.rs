@@ -270,7 +270,9 @@ impl ReportMap {
         self.fields().iter().any(|field| matches!(field.kind, FieldKind::X | FieldKind::Y))
     }
 
-    /// The bytes of the longest report that the device sends, with its ID.
+    /// The bytes of the longest report that is described, with its ID.  A device may send
+    /// more, as a mouse in the boot protocol may after its first 3 bytes, so a read should
+    /// have room for a packet of the endpoint at least.
     pub fn report_len(&self) -> usize {
         usize::from(self.longest).div_ceil(8)
     }
@@ -403,8 +405,10 @@ struct Usages {
 struct Locals {
     usages: [Usages; USAGES_MAX],
     len: usize,
-    /// Whether there were more usages than fit.
+    /// Whether there were more usages than fit.  All after the first of those are left out.
     is_cut: bool,
+    /// Whether a range had ends that don't go together.
+    is_bad: bool,
     min: Option<(Option<u16>, u16)>,
     max: Option<(Option<u16>, u16)>,
     /// Whether a set of names for one control is open, and has its first.
@@ -417,6 +421,7 @@ impl Locals {
         usages: [Usages { page: None, first: 0, last: 0 }; USAGES_MAX],
         len: 0,
         is_cut: false,
+        is_bad: false,
         min: None,
         max: None,
         in_set: false,
@@ -425,7 +430,7 @@ impl Locals {
 
     fn clear(&mut self) {
         self.len = 0;
-        self.is_cut = false;
+        (self.is_cut, self.is_bad) = (false, false);
         (self.min, self.max) = (None, None);
         (self.in_set, self.set_is_named) = (false, false);
     }
@@ -435,7 +440,8 @@ impl Locals {
     }
 
     fn add(&mut self, usages: Usages) {
-        if self.in_set && core::mem::replace(&mut self.set_is_named, true) {
+        let is_other_name = self.in_set && core::mem::replace(&mut self.set_is_named, true);
+        if is_other_name || self.is_cut {
             return;
         }
         if let Some(before) = self.usages[..self.len].last_mut()
@@ -452,16 +458,16 @@ impl Locals {
     }
 
     /// Take a range once both of its ends are known.
-    fn add_range(&mut self) -> Result<()> {
+    fn add_range(&mut self) {
         let (Some((page, first)), Some((last_page, last))) = (self.min, self.max) else {
-            return Ok(());
+            return;
         };
         (self.min, self.max) = (None, None);
         if page != last_page || first > last {
-            return Err(Error::BadValue);
+            self.is_bad = true;
+        } else {
+            self.add(Usages { page, first, last });
         }
-        self.add(Usages { page, first, last });
-        Ok(())
     }
 }
 
@@ -518,7 +524,10 @@ impl Parser {
                 Ok(())
             }
             1 => self.global(tag, data),
-            2 => self.local(tag, data),
+            2 => {
+                self.local(tag, data);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -551,7 +560,7 @@ impl Parser {
         Ok(())
     }
 
-    fn local(&mut self, tag: u8, data: Data) -> Result<()> {
+    fn local(&mut self, tag: u8, data: Data) {
         match tag {
             0x0 => {
                 let (page, first) = data.usage();
@@ -559,11 +568,11 @@ impl Parser {
             }
             0x1 => {
                 self.locals.min = Some(data.usage());
-                self.locals.add_range()?;
+                self.locals.add_range();
             }
             0x2 => {
                 self.locals.max = Some(data.usage());
-                self.locals.add_range()?;
+                self.locals.add_range();
             }
             0xa => {
                 self.locals.in_set = data.value == 1;
@@ -571,7 +580,6 @@ impl Parser {
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn open(&mut self, kind: u32) {
@@ -623,6 +631,9 @@ impl Parser {
         let is_known = self.application != Application::Other && self.vendor_depth == 0;
         if flags & INPUT_CONSTANT != 0 || !is_known || size > 32 {
             return Ok(());
+        }
+        if self.locals.is_bad {
+            return Err(Error::BadValue);
         }
         let field = Field {
             report,

@@ -1,5 +1,6 @@
 //! The standard descriptors and HID's.
 
+use crate::hub::Speed;
 use crate::{Error, Result, word};
 
 /// The values of a descriptor's type.
@@ -173,9 +174,13 @@ pub struct Configuration<'a> {
 impl<'a> Configuration<'a> {
     /// The length of the whole, from the first nine bytes.
     pub fn total_len(start: &[u8]) -> Result<u16> {
-        let bytes = Descriptor::expect(start, kind::CONFIGURATION, CONFIGURATION_LEN)?.bytes;
-        let total = word(bytes, 2)?;
-        if usize::from(total) < bytes.len() { Err(Error::BadLength) } else { Ok(total) }
+        let start: &[u8; CONFIGURATION_LEN] = start.first_chunk().ok_or(Error::Truncated)?;
+        if start[1] != kind::CONFIGURATION {
+            return Err(Error::WrongKind);
+        }
+        let total = word(start, 2)?;
+        let is_sound = usize::from(start[0]) >= CONFIGURATION_LEN && total >= start[0].into();
+        if is_sound { Ok(total) } else { Err(Error::BadLength) }
     }
 
     /// Read all of a configuration.  What follows its length is ignored.  Every descriptor
@@ -324,11 +329,13 @@ pub struct Endpoint {
     pub number: u8,
     pub direction: Direction,
     pub transfer: Transfer,
-    /// The bytes of a packet, 0 to 2047.
+    /// The bytes of a packet, 0 to 2047, though no speed allows more than 1024.
     pub max_packet_size: u16,
-    /// Further transactions in a microframe, 0 to 3.  Only high speed has them.
+    /// Further transactions in a microframe, 0 to 3, though 3 is reserved.  Only high speed
+    /// has them.
     pub additional_transactions: u8,
-    /// As it is in the descriptor: what it means depends on the speed.
+    /// As it is in the descriptor: what it means depends on the speed, and it can be 0,
+    /// which no period is.  [`Endpoint::period`] makes sense of it.
     pub interval: u8,
 }
 
@@ -353,6 +360,31 @@ impl Endpoint {
             additional_transactions: (size >> 11 & 3) as u8,
             interval: bytes[6],
         })
+    }
+
+    /// The time from one transfer to the next, in microframes of 125 µs: 1 to 32768, or to
+    /// 262144 for isochronous transfers at full speed.  An interval that the specification
+    /// doesn't allow counts as the nearest that it does.  Endpoints that have no period
+    /// give nothing: control, bulk, and isochronous at low speed.
+    pub fn period(&self, speed: Speed) -> Option<u32> {
+        const FRAME: u32 = 8;
+        let exponent = self.interval.clamp(1, 16) - 1;
+        match (self.transfer, speed) {
+            (Transfer::Control | Transfer::Bulk, _) => None,
+            (Transfer::Isochronous, Speed::Low) => None,
+            (_, Speed::High) => Some(1 << exponent),
+            (Transfer::Isochronous, Speed::Full) => Some(FRAME << exponent),
+            (Transfer::Interrupt, Speed::Full) => Some(FRAME * u32::from(self.interval.max(1))),
+            (Transfer::Interrupt, Speed::Low) => Some(FRAME * u32::from(self.interval.max(10))),
+        }
+    }
+
+    /// The most bytes that it moves in a period: a packet, or up to three at high speed.  It
+    /// is 0 if the device says that its packets are, and nothing without a period.
+    pub fn bytes_per_period(&self, speed: Speed) -> Option<u16> {
+        self.period(speed)?;
+        let more = if speed == Speed::High { self.additional_transactions.min(2) } else { 0 };
+        Some(self.max_packet_size * (1 + u16::from(more)))
     }
 
     /// Its number and direction as descriptors and requests have them.

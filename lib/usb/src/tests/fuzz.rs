@@ -157,6 +157,17 @@ fn random_items(random: &mut Random) -> Vec<u8> {
     if has_ids {
         all.extend([0x85, 1]);
     }
+    if random.below(16) == 0 {
+        all.extend([0x05, 1, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 60 + random.below(12) as u8]);
+        for at in 0..56 + random.below(12) as u8 {
+            all.extend([0x0a, 2 * at, 3]);
+        }
+        for _ in 0..random.below(6) {
+            all.extend([0x0b, [0x30, 0x38, 4, 5, 6][random.below(5)], 0]);
+            all.extend([[1, 7, 9][random.below(3)], 0]);
+        }
+        all.extend([0x81, [0, 2, 6][random.below(3)]]);
+    }
     let (mut pushed, mut depth) = (0, 1);
     for _ in 0..random.below(40) {
         let usage = [0x30, 0x31, 0x38, 1, 2, 4, 0xe0, random.byte().into()][random.below(8)];

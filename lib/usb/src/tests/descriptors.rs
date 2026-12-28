@@ -59,6 +59,7 @@ fn device_with_wrong_bytes() {
     }
     let longer = [&[20], &good[1..], &[1, 2]].concat();
     assert_eq!(Device::parse(&longer), Device::parse(&good));
+    assert_eq!(max_packet_size0(&longer[..8]), Ok(8));
 }
 
 #[test]
@@ -156,6 +157,7 @@ fn configuration_with_wrong_bytes() {
     assert_eq!(with(&[(1, 4)]), Some(Error::WrongKind));
     assert_eq!(with(&[(0, 8)]), Some(Error::BadLength));
     assert_eq!(with(&[(2, 8)]), Some(Error::BadLength), "less than its own length");
+    assert_eq!(with(&[(0, 60)]), Some(Error::BadLength));
     assert_eq!(with(&[(2, 0x3a)]), Some(Error::Truncated));
     assert_eq!(with(&[(9, 0)]), Some(Error::BadLength), "would never end");
     assert_eq!(with(&[(9, 1)]), Some(Error::BadLength));
@@ -171,6 +173,86 @@ fn configuration_with_wrong_bytes() {
     let configuration = Configuration::parse(&all).unwrap();
     assert_eq!(configuration.interfaces().count(), 2, "a longer interface is read as usual");
     assert!(configuration.interfaces().all(|it| it.endpoints().count() == 1));
+}
+
+#[test]
+fn configuration_with_a_longer_head() {
+    let mut all = bytes(E2_CONFIGURATION);
+    all.insert(9, 0xaa);
+    (all[0], all[2]) = (10, 0x3c);
+    assert_eq!(Configuration::total_len(&all[..9]), Ok(0x3c));
+    assert_eq!(Configuration::total_len(&all[..8]), Err(Error::Truncated));
+    assert_eq!(Configuration::parse(&all).unwrap().interfaces().count(), 2);
+}
+
+#[test]
+fn alternate_settings_and_a_late_hid_descriptor() {
+    let all = bytes(
+        "09 02 32 00 01 01 00 a0 32
+        09 04 00 00 00 03 00 00 00
+        09 04 00 03 01 03 01 01 00  07 05 81 03 08 00 0a  09 21 11 01 00 01 22 3f 00
+        07 24 01 02 03 04 05",
+    );
+    let first = interface(&all, 0);
+    assert_eq!((first.number, first.alternate, first.interrupt_in()), (0, 0, None));
+    assert_eq!(first.hid(), Ok(None));
+    let second = interface(&all, 1);
+    assert_eq!((second.number, second.alternate), (0, 3));
+    assert_eq!(second.hid().unwrap().unwrap().report_descriptor_len, 0x3f);
+    assert_eq!(second.interrupt_in().unwrap().number, 1);
+    assert_eq!(second.descriptors().count(), 3);
+}
+
+#[test]
+fn additional_transactions() {
+    let mut all = bytes(QEMU_KEYBOARD_CONFIGURATION);
+    for (high, more) in [(0x04, 0), (0x0c, 1), (0x14, 2), (0x1c, 3), (0xe4, 0)] {
+        (all[31], all[32]) = (0, high);
+        let endpoint = interface(&all, 0).interrupt_in().unwrap();
+        assert_eq!((endpoint.max_packet_size, endpoint.additional_transactions), (0x400, more));
+    }
+}
+
+#[test]
+fn periods() {
+    let endpoint = |transfer, interval| Endpoint {
+        number: 1,
+        direction: Direction::In,
+        transfer,
+        max_packet_size: 0x400,
+        additional_transactions: 0,
+        interval,
+    };
+    let interrupt = |speed, interval| endpoint(Transfer::Interrupt, interval).period(speed);
+    let cases = [
+        (Speed::Low, [80, 80, 80, 128, 136, 2040]),
+        (Speed::Full, [8, 8, 80, 128, 136, 2040]),
+        (Speed::High, [1, 1, 512, 32768, 32768, 32768]),
+    ];
+    for (speed, expected) in cases {
+        let found = [0, 1, 10, 16, 17, 255].map(|interval| interrupt(speed, interval).unwrap());
+        assert_eq!(found, expected, "{speed:?}");
+    }
+    let isochronous = |speed, interval| endpoint(Transfer::Isochronous, interval).period(speed);
+    assert_eq!([0, 1, 4, 255].map(|it| isochronous(Speed::High, it)), [1, 1, 8, 32768].map(Some));
+    assert_eq!([0, 1, 4, 255].map(|it| isochronous(Speed::Full, it)), [8, 8, 64, 262144].map(Some));
+    assert_eq!(isochronous(Speed::Low, 1), None);
+    for transfer in [Transfer::Control, Transfer::Bulk] {
+        assert_eq!(endpoint(transfer, 1).period(Speed::High), None);
+        assert_eq!(endpoint(transfer, 1).bytes_per_period(Speed::High), None);
+    }
+
+    let bytes = |speed, max_packet_size, additional_transactions| {
+        let endpoint = endpoint(Transfer::Interrupt, 1);
+        Endpoint { max_packet_size, additional_transactions, ..endpoint }.bytes_per_period(speed)
+    };
+    assert_eq!(
+        [0, 1, 2, 3].map(|it| bytes(Speed::High, 1024, it).unwrap()),
+        [1024, 2048, 3072, 3072]
+    );
+    assert_eq!(bytes(Speed::High, 2047, 3), Some(6141));
+    assert_eq!(bytes(Speed::Full, 64, 2), Some(64));
+    assert_eq!(bytes(Speed::Low, 0, 0), Some(0));
 }
 
 #[test]
@@ -323,10 +405,8 @@ fn requests() {
         (Setup::set_interface(2, 1), "01 0b 01 00 02 00 00 00"),
         (Setup::clear_halt(0x81), "02 01 00 00 81 00 00 00"),
         (Setup::report_descriptor(1, 0x3f), "81 06 00 22 01 00 3f 00"),
-        (Setup::get_report(1, ReportKind::Input, 6, 32), "a1 01 06 01 01 00 20 00"),
         (Setup::set_report(0, ReportKind::Output, 0, 1), "21 09 00 02 00 00 01 00"),
         (Setup::set_idle(1, 125, 2), "21 0a 02 7d 01 00 00 00"),
-        (Setup::get_protocol(1), "a1 03 00 00 01 00 01 00"),
         (Setup::set_protocol(1, Protocol::Report), "21 0b 01 00 01 00 00 00"),
         (Setup::set_protocol(0, Protocol::Boot), "21 0b 00 00 00 00 00 00"),
         (Setup::hub_descriptor(71), "a0 06 00 29 00 00 47 00"),

@@ -38,17 +38,17 @@ impl KeySet {
     }
 
     /// The keys in either set.
-    pub fn union(self, other: Self) -> Self {
+    fn union(self, other: Self) -> Self {
         self.combine(other, |a, b| a | b)
     }
 
     /// The keys in both sets.
-    pub fn intersection(self, other: Self) -> Self {
+    fn intersection(self, other: Self) -> Self {
         self.combine(other, |a, b| a & b)
     }
 
     /// The keys that are not in `other`.
-    pub fn difference(self, other: Self) -> Self {
+    fn difference(self, other: Self) -> Self {
         self.combine(other, |a, b| a & !b)
     }
 
@@ -131,8 +131,12 @@ impl Keyboard {
     }
 
     /// Take a report that `map` describes, always the same one.  When more keys are down
-    /// than the keyboard can tell, only the modifiers change.  A report without keys, or
-    /// in error, changes nothing.
+    /// than the keyboard can tell, only the modifiers change.  A report without keys
+    /// changes nothing.
+    ///
+    /// Nor does one that gives an error, but what it would have said is lost, and that may be
+    /// that a key came up.  The caller should then call [`Keyboard::release`], or the key can
+    /// stay down.
     pub fn update(&mut self, map: &ReportMap, report: &[u8]) -> Result<Changes> {
         let before = self.down();
         if let Some(found) = map.keys(report)? {

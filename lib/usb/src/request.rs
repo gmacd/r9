@@ -16,8 +16,6 @@ const GET_DESCRIPTOR: u8 = 6;
 const SET_CONFIGURATION: u8 = 9;
 const SET_INTERFACE: u8 = 11;
 
-const HID_GET_REPORT: u8 = 0x01;
-const HID_GET_PROTOCOL: u8 = 0x03;
 const HID_SET_REPORT: u8 = 0x09;
 const HID_SET_IDLE: u8 = 0x0a;
 const HID_SET_PROTOCOL: u8 = 0x0b;
@@ -114,12 +112,6 @@ impl Setup {
         Self::new(TO_HOST | INTERFACE, GET_DESCRIPTOR, value, interface.into(), len)
     }
 
-    /// Ask for a report; `id` is 0 if the device has no IDs.
-    pub fn get_report(interface: u8, kind: ReportKind, id: u8, len: u16) -> Self {
-        let value = pair(kind as u8, id);
-        Self::new(TO_HOST | CLASS | INTERFACE, HID_GET_REPORT, value, interface.into(), len)
-    }
-
     /// Send a report, such as a keyboard's lights; `id` is 0 if the device has no IDs.
     pub fn set_report(interface: u8, kind: ReportKind, id: u8, len: u16) -> Self {
         let value = pair(kind as u8, id);
@@ -130,11 +122,6 @@ impl Setup {
     /// 0.  An `id` of 0 is all reports.
     pub fn set_idle(interface: u8, duration: u8, id: u8) -> Self {
         Self::new(CLASS | INTERFACE, HID_SET_IDLE, pair(duration, id), interface.into(), 0)
-    }
-
-    /// Ask for the protocol, one byte with [`Protocol`]'s value.
-    pub fn get_protocol(interface: u8) -> Self {
-        Self::new(TO_HOST | CLASS | INTERFACE, HID_GET_PROTOCOL, 0, interface.into(), 1)
     }
 
     pub fn set_protocol(interface: u8, protocol: Protocol) -> Self {

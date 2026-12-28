@@ -219,6 +219,38 @@ fn sums_stop_at_their_ends() {
 }
 
 #[test]
+fn constants_are_not_read() {
+    let axes = "09 30 09 31 15 81 25 7f 75 08 95 02";
+    assert!(map(&format!("05 01 09 02 a1 01 {axes} 81 06 c0")).has_pointer());
+    assert!(!map(&format!("05 01 09 02 a1 01 {axes} 81 07 c0")).has_pointer());
+}
+
+#[test]
+fn pop_brings_the_page_back() {
+    let map = map("05 01 09 02 a1 01 15 81 25 7f 75 08 95 01 a4 05 09 b4 09 30 81 06 c0");
+    assert_eq!(pointer(&map, "07").unwrap().x, Axis::Relative(7));
+}
+
+#[test]
+fn states_in_a_bitmap_are_no_keys() {
+    let map = map("05 01 09 06 a1 01 05 07 19 00 29 07 15 00 25 01 75 01 95 08 81 02 c0");
+    let found = map.keys(&[0b0001_1110]).unwrap().unwrap();
+    assert_eq!(found.keys.iter().collect::<Vec<_>>(), [4]);
+    assert!(!found.is_error);
+}
+
+#[test]
+fn report_that_comes_back() {
+    let map = map("05 01 09 02 a1 01 15 81 25 7f 75 08 95 01
+        85 01 09 30 81 06 85 02 09 38 81 06 85 01 09 31 81 06 c0");
+    assert_eq!(map.report_len(), 3);
+    let found = pointer(&map, "01 05 06").unwrap();
+    assert_eq!((found.x, found.y, found.wheel), (Axis::Relative(5), Axis::Relative(6), 0));
+    let found = pointer(&map, "02 05 06").unwrap();
+    assert_eq!((found.x, found.y, found.wheel), (Axis::Unchanged, Axis::Unchanged, 5));
+}
+
+#[test]
 fn collections() {
     let keys = "05 07 19 04 29 0b 15 00 25 01 75 01 95 08 81 02";
     let has = |hex: String| map(&hex).has_keys();
@@ -260,8 +292,19 @@ fn descriptors_with_bad_values() {
     assert_eq!(error("07 00 00 01 00"), Some(Error::BadValue));
     assert_eq!(error("75 08 95 01 81 01 85 01"), Some(Error::BadValue), "an ID after a report");
     assert_eq!(error("a4 85 01 b4 75 08 95 01 81 01"), Some(Error::BadValue));
-    assert_eq!(error("19 05 29 04"), Some(Error::BadValue));
-    assert_eq!(error("19 04 2b 05 00 07 00"), Some(Error::BadValue));
+    for bad in
+        ["19 05 29 04", "29 04 19 05", "19 04 2b 05 00 07 00", "1b 04 00 07 00 2b 05 00 08 00"]
+    {
+        let inside = |start, flags: &str| {
+            let sizes = "15 00 25 01 75 01 95 08";
+            error(&format!("05 01 {start} a1 01 05 07 {sizes} {bad} {flags} c0"))
+        };
+        assert_eq!(inside("09 06", "81 02"), Some(Error::BadValue), "{bad}");
+        assert_eq!(inside("09 06", "81 01"), None, "a constant");
+        assert_eq!(inside("09 06", "91 02"), None, "an Output");
+        assert_eq!(inside("09 80", "81 02"), None, "a collection that isn't read");
+        assert_eq!(inside("09 06", "91 02 19 04 29 0b 81 02"), None, "it ends with its item");
+    }
     let range = |min, max| {
         error(&format!(
             "05 01 09 06 a1 01 05 07 19 04 29 0b 15 {min} 25 {max} 75 08 95 01 81 02 c0"
@@ -307,5 +350,24 @@ fn limits_of_a_map() {
         map(&format!("05 01 09 02 a1 01 {usages} 09 30 15 81 25 7f 75 08 95 7f 81 06 c0"))
     };
     assert!(cut(USAGES_MAX - 2).has_pointer());
-    assert!(!cut(USAGES_MAX).has_pointer(), "the last that fits doesn't take the rest");
+    assert!(!cut(USAGES_MAX).has_pointer());
+}
+
+/// 63 usages that mean nothing here, then others, for one-byte or one-bit controls.
+#[test]
+fn usages_that_do_not_fit() {
+    let others =
+        |count: u8| (0..count).map(|at| format!("0b {:02x} 00 0c 00 ", 2 * at)).collect::<String>();
+    let others = others(USAGES_MAX as u8 - 1);
+    let x =
+        map(&format!("05 01 09 02 a1 01 {others} 09 30 09 38 15 81 25 7f 75 08 95 43 81 06 c0"));
+    let mut report = [1; 0x43];
+    report[63] = 9;
+    let expected = Pointer { x: Axis::Relative(9), ..Pointer::default() };
+    assert_eq!(x.pointer(&report), Ok(Some(expected)), "the last that fits doesn't take the rest");
+
+    let few = "15 00 25 01 75 01 95 42";
+    let keys = map(&format!("05 01 09 06 a1 01 05 07 {others} 09 04 09 10 09 05 {few} 81 02 c0"));
+    let found = keys.keys(&[0xff; 9]).unwrap().unwrap().keys.iter().collect::<Vec<_>>();
+    assert_eq!(found, [4], "none after one that is left out");
 }
