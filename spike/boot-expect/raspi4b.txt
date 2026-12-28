@@ -49,6 +49,7 @@ ramfs: full ok
 ramfs: private mount ok
 ramfs: unmount ok
 ramfs: posted ok
+wc: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

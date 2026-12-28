@@ -22,6 +22,7 @@
 
 extern crate alloc;
 
+mod commands;
 mod ramfs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -108,7 +109,7 @@ const PATH_BUF_LEN: usize = 256;
 const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 12] = [
+const BOOT_PROGRAMS: [&str; 13] = [
     "bind",
     "cat",
     "echo",
@@ -121,6 +122,7 @@ const BOOT_PROGRAMS: [&str; 12] = [
     "ramfs",
     "screentest",
     "unmount",
+    "wc",
 ];
 
 /// The records of the union of `/boot/bin` and `/dev`.
@@ -162,6 +164,7 @@ extern "C" fn main() {
     let own = check_proc();
     check_ps_and_kill(own);
     ramfs::check();
+    commands::check();
     check_namespace();
     check_watchdog();
     check_pci();
