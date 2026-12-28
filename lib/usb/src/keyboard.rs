@@ -136,7 +136,7 @@ impl Keyboard {
     ///
     /// Nor does one that gives an error, but what it would have said is lost, and that may be
     /// that a key came up.  The caller should then call [`Keyboard::release`], or the key can
-    /// stay down.
+    /// stay down.  A key that is still held is then pressed anew by the next good report.
     pub fn update(&mut self, map: &ReportMap, report: &[u8]) -> Result<Changes> {
         let before = self.down();
         if let Some(found) = map.keys(report)? {

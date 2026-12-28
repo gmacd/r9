@@ -72,8 +72,10 @@ joins, so it falls after the endpoints of the interface before.
 3 (bits 1..0: 0 control, 1 isochronous, 2 bulk, 3 interrupt), `wMaxPacketSize[2]` 4
 (bits 10..0 bytes; bits 12..11 further transactions in a microframe), `bInterval` 6.
 There is never one for endpoint 0. The interval of an interrupt endpoint is 1 to
-255 ms at full speed, 10 to 255 ms at low speed (5.7.4), and 2^(n-1) units of 125 µs,
-n from 1 to 16, at high speed. Reserved bits are ignored. Isochronous ones have 2^(n-1) frames at full speed
+255 ms at full speed, 10 to 255 ms at low speed (5.7.4; table 9-13 says 1 to 255, and
+`lib/usb` takes that, as a device is promised to be polled no later than it asked), and
+2^(n-1) units of 125 µs, n from 1 to 16, at high speed. Reserved bits are ignored.
+Isochronous ones have 2^(n-1) frames at full speed
 and microframes at high speed, n from 1 to 16, and don't exist at low speed (5.6.4).
 Only 0 to 2 further transactions are allowed, and only at high speed; 3 is reserved.
 Silent on an interval that isn't allowed, such as 0: `lib/usb` takes the nearest that is.

@@ -374,13 +374,16 @@ impl Endpoint {
             (Transfer::Isochronous, Speed::Low) => None,
             (_, Speed::High) => Some(1 << exponent),
             (Transfer::Isochronous, Speed::Full) => Some(FRAME << exponent),
-            (Transfer::Interrupt, Speed::Full) => Some(FRAME * u32::from(self.interval.max(1))),
-            (Transfer::Interrupt, Speed::Low) => Some(FRAME * u32::from(self.interval.max(10))),
+            (Transfer::Interrupt, _) => Some(FRAME * u32::from(self.interval.max(1))),
         }
     }
 
     /// The most bytes that it moves in a period: a packet, or up to three at high speed.  It
     /// is 0 if the device says that its packets are, and nothing without a period.
+    ///
+    /// The size of a packet is the device's word, and isn't checked.  An interrupt endpoint
+    /// may have 8 bytes at low speed, 64 at full speed and 1024 at high speed, and an
+    /// isochronous one 1023 at full speed and 1024 at high speed.
     pub fn bytes_per_period(&self, speed: Speed) -> Option<u16> {
         self.period(speed)?;
         let more = if speed == Speed::High { self.additional_transactions.min(2) } else { 0 };

@@ -225,7 +225,7 @@ fn periods() {
     };
     let interrupt = |speed, interval| endpoint(Transfer::Interrupt, interval).period(speed);
     let cases = [
-        (Speed::Low, [80, 80, 80, 128, 136, 2040]),
+        (Speed::Low, [8, 8, 80, 128, 136, 2040]),
         (Speed::Full, [8, 8, 80, 128, 136, 2040]),
         (Speed::High, [1, 1, 512, 32768, 32768, 32768]),
     ];
