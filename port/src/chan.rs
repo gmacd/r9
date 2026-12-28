@@ -39,6 +39,7 @@
 use alloc::{boxed::Box, sync::Arc};
 
 use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM};
+use crate::devcons::RawHold;
 use crate::devenv::EnvGroup;
 use crate::devmnt::Mounted;
 use crate::mcslock::IrqLock;
@@ -133,6 +134,8 @@ pub enum Private {
     None,
     /// The environment group an open file of the environment device is in.
     Env(Arc<EnvGroup>),
+    /// Whether an open file of the console's holds it raw.
+    Console(Arc<RawHold>),
     /// The session and the fid of a file in a mounted tree.
     Mount(Mounted),
     /// The number the test device gave the Chan.

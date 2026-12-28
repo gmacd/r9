@@ -99,5 +99,22 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+cons: pid ok
+cons: time ok
+init: echoes each line until ^D
+ping
 echo: ping
+wrong\0010 \0010\0010 \0010\0010 \0010\0010 \0010\0010 \0010pg\0010 \0010ing
+cons: line ok
+cons: end of file ok
+cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode
+!sh
+cons: type xy, backspace and return
+xy\0010 \0010
+cons: type vw, backspace and return
+vw\0010 \0010
+cons: raw mode ok
+cons: type gone and ^C
+gone^C
+cons: interrupt ok
 init: exited: init: 4 children ok

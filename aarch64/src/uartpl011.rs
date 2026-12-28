@@ -121,7 +121,7 @@ impl Pl011 {
 
     /// Pass every byte the receive FIFO holds to the console's input.
     pub fn drain_input(&self) {
-        self.drain(port::devcons::input);
+        self.drain(|next| port::devcons::receive(next));
     }
 }
 
@@ -177,13 +177,18 @@ impl<R: Registers> Pl011<R> {
     }
 
     /// Clear the receive and receive-timeout interrupts, then pass every byte the
-    /// receive FIFO holds to `input`.  A byte that arrives once the FIFO is empty
-    /// raises a new interrupt, which clearing them last could lose.
-    fn drain(&self, input: impl Fn(u8)) {
+    /// receive FIFO holds to `receive`, which takes them until there is none.  A byte
+    /// that arrives once the FIFO is empty raises a new interrupt, which clearing them
+    /// last could lose.
+    fn drain(&self, receive: impl FnOnce(&dyn Fn() -> Option<u8>)) {
         self.uart.write32(UARTICR, UARTICR_RXIC | UARTICR_RTIC);
-        while self.uart.read32(UARTFR) & UARTFR_RXFE == 0 {
-            input(self.uart.read32(UARTDR) as u8);
-        }
+        receive(&|| self.take_byte());
+    }
+
+    /// The next byte in the receive FIFO, if it holds one.
+    fn take_byte(&self) -> Option<u8> {
+        let is_empty = self.uart.read32(UARTFR) & UARTFR_RXFE != 0;
+        (!is_empty).then(|| self.uart.read32(UARTDR) as u8)
     }
 }
 
@@ -196,11 +201,7 @@ impl Uart for Pl011 {
     }
 
     fn getb(&self) -> Option<u8> {
-        if self.uart.read32(UARTFR) & UARTFR_RXFE == 0 {
-            Some(self.uart.read32(UARTDR) as u8)
-        } else {
-            None
-        }
+        self.take_byte()
     }
 }
 
@@ -274,12 +275,12 @@ mod tests {
     #[test]
     fn a_byte_that_arrives_as_the_fifo_empties_still_interrupts() {
         let uart = Pl011 { uart: FakeUart::new(b"ping", Some(b'!')) };
-        let input = RefCell::new(vec![]);
-        uart.drain(|b| input.borrow_mut().push(b));
-        assert_eq!(*input.borrow(), b"ping");
+        let mut input = vec![];
+        uart.drain(|next| input.extend(core::iter::from_fn(next)));
+        assert_eq!(input, b"ping");
         assert_eq!(uart.uart.raised.get(), UARTICR_RTIC);
-        uart.drain(|b| input.borrow_mut().push(b));
-        assert_eq!(*input.borrow(), b"ping!");
+        uart.drain(|next| input.extend(core::iter::from_fn(next)));
+        assert_eq!(input, b"ping!");
         assert_eq!(uart.uart.raised.get(), 0);
     }
 

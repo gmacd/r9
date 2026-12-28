@@ -313,7 +313,7 @@ mod tests {
     use crate::arch::preempt_after;
     use crate::dev::ERR_PERM;
     use crate::proc::{
-        ERR_GONE, NPROC, end_for_test, is_dying_for_test, kproc, lock_for_test, reset_for_test,
+        ERR_GONE, NPROC, end_for_test, is_killed_for_test, kproc, lock_for_test, reset_for_test,
         run_for_test, up, with_table,
     };
     use crate::syscall::{OEXEC, ORCLOSE, ORDWR};
@@ -524,7 +524,7 @@ mod tests {
             for message in [&b"kill"[..], b"nonsense"] {
                 assert_eq!(dev::write(&opened[3], 0, message), Err(ERR_GONE));
             }
-            assert!(!next.is_some_and(is_dying_for_test));
+            assert!(!next.is_some_and(is_killed_for_test));
         }
     }
 
@@ -541,15 +541,15 @@ mod tests {
             {
                 assert_eq!(dev::write(&ctl, 0, wrong), Err(ERR_BADCTL));
             }
-            assert!(!is_dying_for_test(pid));
+            assert!(!is_killed_for_test(pid));
             assert_eq!(dev::write(&ctl, 9, message), Ok(message.len()));
-            assert!(is_dying_for_test(pid));
+            assert!(is_killed_for_test(pid));
         }
         let kernel = kproc("kernel", |_| {}, 0);
         let ctl = open(&format!("{kernel}/ctl"), OWRITE).expect("it opens");
         assert_eq!(dev::write(&ctl, 0, b"kill"), Err(ERR_PERM));
         assert_eq!(dev::write(&ctl, 0, b"stop"), Err(ERR_BADCTL));
-        assert!(!is_dying_for_test(kernel));
+        assert!(!is_killed_for_test(kernel));
     }
 
     /// `ctl` and the files of notes open to write, as a create of one does too, and the
@@ -579,7 +579,7 @@ mod tests {
         for path in ["/proc/1", "/proc/1/status", "/proc/1/ctl", "/proc/1/args"] {
             assert_eq!(crate::namespace::remove(&ns, path.as_bytes()), Err(ERR_UNSUPPORTED));
         }
-        assert!(!is_dying_for_test(maker));
+        assert!(!is_killed_for_test(maker));
         assert_eq!(listing("1"), FILES.map(|(_, name)| name));
     }
 
@@ -606,7 +606,7 @@ mod tests {
             took |= wrote == Ok(4);
             gone |= wrote == Err(ERR_GONE);
             assert!(wrote == Ok(4) || wrote == Err(ERR_GONE));
-            assert!(!is_dying_for_test(next.get()));
+            assert!(!is_killed_for_test(next.get()));
             end_for_test(next.get());
             crate::proc::wait(next.get()).expect("it ended");
             if !cut {

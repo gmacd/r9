@@ -456,8 +456,8 @@ fn check_ls_columns() {
     capture("/boot/bin/rm", &["-r", "--", "c", "-x"], b"").expect_ok("");
 }
 
-/// The date `date` prints for a number of seconds, and since boot when it is given
-/// none, and what it refuses.
+/// The date `date` prints for a number of seconds, and for the time of the console's
+/// device when it is given none, and what it refuses.
 fn check_date() {
     for (args, output) in [
         (&["0"][..], "Thu Jan  1 00:00:00 GMT 1970\n"),
@@ -473,7 +473,10 @@ fn check_date() {
         prints("date", args, output);
     }
 
-    let seconds = || libr9::nsec() / 1_000_000_000;
+    let seconds = || {
+        let seconds = libr9::file_number("/dev/time").map(u64::cast_signed);
+        seconds.unwrap_or_else(|err| libr9::fail("/dev/time", err))
+    };
     let before = seconds();
     let number = capture("/boot/bin/date", &["-n"], b"").output;
     let date = capture("/boot/bin/date", &[], b"").output;

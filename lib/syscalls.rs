@@ -235,7 +235,8 @@ pub const NOTED: u64 = 27;
 /// The number of the `alarm` call: it has the note `alarm` sent to the caller after
 /// the number of milliseconds in its first argument, in place of the alarm that was
 /// set before, or none when that is 0.  It returns the milliseconds, rounded up, that
-/// the one before had to go, or 0 for none.
+/// the one before had to go, or 0 for none.  One that has gone off but whose note is not
+/// sent yet is replaced too, and had 1 to go.
 pub const ALARM: u64 = 28;
 
 /// The [`NOTED`] argument that goes on.  The number is Plan 9's.

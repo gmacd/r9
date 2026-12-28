@@ -29,6 +29,7 @@ mod psci;
 mod reg;
 mod registers;
 mod rp1;
+mod rtc;
 mod sched;
 mod screen;
 mod swtch;
@@ -182,6 +183,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     screen::init(&dt);
     devcons::start_behind_rp1(&dt, rp1);
     watchdog::start();
+    rtc::init(&dt);
 
     println!();
     println!("r9 from the Internet");

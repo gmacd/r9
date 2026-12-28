@@ -24,6 +24,7 @@
 extern crate alloc;
 
 mod commands;
+mod cons;
 mod harness;
 mod interrupt;
 mod notes;
@@ -111,7 +112,8 @@ const PATH_BUF_LEN: usize = 256;
 /// The files `/dev` holds, the console's, the watchdog's, PCI's and the
 /// screen's, in the order
 /// its read lists them.
-const DEV_FILES: [&str; 7] = ["cons", "null", "zero", "wdctl", "pci", "fb", "fbctl"];
+const DEV_FILES: [&str; 11] =
+    ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
 const BOOT_PROGRAMS: [&str; 22] = [
@@ -1528,9 +1530,14 @@ fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
     got[..prefix.len()].copy_from_slice(prefix);
     let mut got_len = prefix.len();
     for buf in bufs.iter_mut() {
-        let Some(msg) = libr9::await_child(buf) else {
-            libr9::exits("init: await failed");
+        let len = loop {
+            match libr9::await_child(buf) {
+                Some(msg) => break msg.len(),
+                None if last_error_is("interrupted") => {}
+                None => libr9::exits("init: await failed"),
+            }
         };
+        let msg = core::str::from_utf8(&buf[..len]).unwrap_or("");
         let (pid, text) = match msg.split_once(' ') {
             Some((p, t)) => (p.parse::<u64>().ok(), t),
             None => (None, ""),
@@ -1552,6 +1559,7 @@ fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
     if matched != 0b1111 {
         libr9::exits(core::str::from_utf8(&got[..got_len]).unwrap_or("<invalid utf-8>"))
     }
+    cons::check();
     echo_lines();
     ramfs::end();
     libr9::exits("init: 4 children ok")
@@ -1559,20 +1567,37 @@ fn init(first: u64, second: u64, third: u64, fourth: u64) -> ! {
 
 /// Read lines from descriptor 0 and write each back prefixed with
 /// `echo: `, until the end of the file: `^D` at the start of a line ends
-/// the file, and the read returns nothing.
+/// the file, and the read returns nothing.  The line `cons` runs the checks of the
+/// console that ask for keys to be typed, so nobody has to who only looks at a machine.
 fn echo_lines() {
+    libr9::println!("init: echoes each line until ^D");
     let mut line = [0u8; LINE_BUF_LEN];
     loop {
-        let n = match libr9::read(0, &mut line) {
-            Some(0) => return,
-            Some(n) => n,
-            None => libr9::exits("init: echo read failed"),
+        let n = match read_console(&mut line) {
+            0 => return,
+            n => n,
         };
+        if line[..n] == *b"cons\n" {
+            cons::check_typing();
+            continue;
+        }
         let mut out = [0u8; ECHO_PREFIX.len() + LINE_BUF_LEN];
         out[..ECHO_PREFIX.len()].copy_from_slice(ECHO_PREFIX);
         out[ECHO_PREFIX.len()..ECHO_PREFIX.len() + n].copy_from_slice(&line[..n]);
         if !libr9::write_all(1, &out[..ECHO_PREFIX.len() + n]) {
             libr9::exits("init: echo write failed");
+        }
+    }
+}
+
+/// Read descriptor 0 once into `buf`, whatever notes come meanwhile, and return how much
+/// there was.
+fn read_console(buf: &mut [u8]) -> usize {
+    loop {
+        match libr9::read(0, buf) {
+            Some(len) => return len,
+            None if last_error_is("interrupted") => {}
+            None => libr9::exits("init: the read of the console failed"),
         }
     }
 }

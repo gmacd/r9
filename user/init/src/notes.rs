@@ -28,7 +28,7 @@ pub fn go_on() {
 }
 
 /// A child, made with `flags`, that does `blocks`, which must not return.
-fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
+pub(super) fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
     interrupt::child(flags, || {
         IS_INIT.store(false, Ordering::Relaxed);
         blocks()
@@ -69,7 +69,7 @@ fn send(pid: u64, file: &str, note: &str) {
 }
 
 /// Wait for a child, which must end with `status`.
-fn collect(status: &str) {
+pub(super) fn collect(status: &str) {
     let ended = loop {
         match libr9::wait() {
             Err(err) if err == "interrupted" => {}
