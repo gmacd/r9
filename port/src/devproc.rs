@@ -1,5 +1,5 @@
 //! The device of processes `#p`: Plan 9's `proc(3)`, a directory for each
-//! process, named by its pid in decimal, with three files.
+//! process, named by its pid in decimal, with six files.
 //!
 //! `status` reads as one line of fixed-width fields with a space between: the
 //! name, 27 bytes, and the state, 11, both filled up with spaces, and then, 11
@@ -19,11 +19,19 @@
 //! the process to die as [`kill`](crate::proc::kill) says: one that is asleep
 //! dies when something else wakes it.
 //!
+//! What is written to `note` is sent to the process, and to `notepg` to every process
+//! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
+//! a NUL and cut to 128 bytes, and otherwise as it is, a newline too.  A write of more
+//! than 512 bytes is refused.  Both open to write only, by anybody.  `noteid` reads as
+//! the number of the group, in decimal, which is 0 for a kernel process, and nothing
+//! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
+//! out.
+//!
 //! The device keeps no state.  A qid holds the pid, and every call looks the
 //! process up again, so a file outlives its process but then only fails.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
 //! bits and are never reused; if they came to wrap, a file left open would
-//! show the later process with its pid, and a qid has room for 62 bits of it.
+//! show the later process with its pid, and a qid has room for 61 bits of it.
 //!
 //! What a read needs is copied out of the process table, and formatted after
 //! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
@@ -38,6 +46,7 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Name};
+use crate::proc::note::{self, Note};
 use crate::proc::{self, Pid, State};
 use crate::syscall::{OREAD, OTRUNC, OWRITE};
 
@@ -54,7 +63,7 @@ const NAME_WIDTH: usize = 27;
 const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 3 * 12;
 
 /// The bits of a qid path below the pid, which hold the [`File`].
-const FILE_BITS: u32 = 2;
+const FILE_BITS: u32 = 3;
 
 /// What there is for each process, by the low bits of its qid path.
 #[derive(Clone, Copy, PartialEq)]
@@ -63,11 +72,27 @@ enum File {
     Status = 1,
     Ctl = 2,
     Args = 3,
+    Note = 4,
+    NoteGroup = 5,
+    NoteId = 6,
+}
+
+impl File {
+    /// Whether the file opens to write, and not to read.
+    fn is_written(self) -> bool {
+        matches!(self, File::Ctl | File::Note | File::NoteGroup)
+    }
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 3] =
-    [(File::Status, "status"), (File::Ctl, "ctl"), (File::Args, "args")];
+const FILES: [(File, &str); 6] = [
+    (File::Status, "status"),
+    (File::Ctl, "ctl"),
+    (File::Args, "args"),
+    (File::Note, "note"),
+    (File::NoteGroup, "notepg"),
+    (File::NoteId, "noteid"),
+];
 
 const _: () = assert!(FILES.len() < 1 << FILE_BITS, "a qid path has no room for another file");
 
@@ -209,13 +234,13 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    /// Open `ctl` to write only, and the rest to read only.  A create of `ctl`
+    /// Open each file the one way it goes.  A create of one that is written
     /// comes here with [`OTRUNC`], and there is nothing to truncate.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if !is_root(&chan) {
             let (pid, file) = file_of(&chan);
             proc::info(pid)?;
-            if file == File::Ctl {
+            if file.is_written() {
                 return if mode & !OTRUNC == OWRITE { Ok(chan) } else { Err(ERR_BADARG) };
             }
         }
@@ -238,19 +263,25 @@ impl Dev for Processes {
             }
             File::Status => Ok(read_at(status_line(&proc::info(pid)?).as_bytes(), offset, buf)),
             File::Args => Ok(read_at(proc::args(pid)?.as_bytes(), offset, buf)),
-            File::Ctl => Err(ERR_UNSUPPORTED),
+            File::NoteId => {
+                let group = Text::<20>::new(format_args!("{}", note::group(pid)?));
+                Ok(read_at(group.as_bytes(), offset, buf))
+            }
+            File::Ctl | File::Note | File::NoteGroup => Err(ERR_UNSUPPORTED),
         }
     }
 
-    /// Do what the message in `buf` says to the process, which [`proc::kill`]
-    /// looks up again in the hold that marks it.
+    /// Send the note in `buf`, or do what the message in it says to the process, which
+    /// is looked up again in the hold that does it.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
-        let (pid, _) = file_of(chan);
+        let (pid, file) = file_of(chan);
         proc::info(pid)?;
-        if buf.trim_ascii() != b"kill" {
-            return Err(ERR_BADCTL);
+        match file {
+            File::Note => note::post(pid, &Note::new(buf)?)?,
+            File::NoteGroup => note::post_group(pid, &Note::new(buf)?)?,
+            _ if buf.trim_ascii() == b"kill" => proc::kill(pid)?,
+            _ => return Err(ERR_BADCTL),
         }
-        proc::kill(pid)?;
         Ok(buf.len())
     }
 }
@@ -400,7 +431,7 @@ mod tests {
 
     /// The root lists the live processes, kernel ones too, and none that has
     /// ended, whether its parent has collected it or not.  Each has the same
-    /// three files.
+    /// files.
     #[test]
     fn the_root_lists_the_live_processes() {
         let (_guard, _maker) = setup();
@@ -410,7 +441,7 @@ mod tests {
         assert!(with_table(|table| table.slot_of(pids[1]).is_some()));
         assert_eq!(listing(""), ["1", "2", "4"]);
         for pid in listing("") {
-            assert_eq!(listing(&pid), ["status", "ctl", "args"]);
+            assert_eq!(listing(&pid), FILES.map(|(_, name)| name));
         }
         for _ in 3..NPROC - 1 {
             child("filler");
@@ -507,14 +538,15 @@ mod tests {
         assert!(!is_dying_for_test(kernel));
     }
 
-    /// `ctl` opens to write, as a create of it does too, and the rest to read.
+    /// `ctl` and the files of notes open to write, as a create of one does too, and the
+    /// rest to read.
     #[test]
     fn each_file_opens_one_way() {
         let (_guard, _maker) = setup();
-        for path in ["", "1", "1/status", "1/args", "1/ctl"] {
+        for path in ["", "1", "1/status", "1/args", "1/noteid", "1/ctl", "1/note", "1/notepg"] {
             for mode in [OREAD, OWRITE, OWRITE | OTRUNC, ORDWR, OEXEC, OREAD | OTRUNC, ORCLOSE] {
-                let is_right =
-                    if path == "1/ctl" { mode & !OTRUNC == OWRITE } else { mode == OREAD };
+                let is_written = ["1/ctl", "1/note", "1/notepg"].contains(&path);
+                let is_right = if is_written { mode & !OTRUNC == OWRITE } else { mode == OREAD };
                 assert_eq!(open(path, mode).err(), (!is_right).then_some(ERR_BADARG));
             }
         }
@@ -534,7 +566,7 @@ mod tests {
             assert_eq!(crate::namespace::remove(&ns, path.as_bytes()), Err(ERR_UNSUPPORTED));
         }
         assert!(!is_dying_for_test(maker));
-        assert_eq!(listing("1"), ["status", "ctl", "args"]);
+        assert_eq!(listing("1"), FILES.map(|(_, name)| name));
     }
 
     /// A process that ends wherever a write of `kill` to it can be cut into is

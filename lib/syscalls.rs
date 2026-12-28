@@ -206,6 +206,40 @@ pub const WSTAT: u64 = 24;
 /// second and its byte length in the third.
 pub const FWSTAT: u64 = 25;
 
+/// The number of the `notify` call: it has the notes sent to the process go to the
+/// handler at the address in its first argument, or end the process, as at the start,
+/// when that is 0, and returns 0.  The kernel enters the handler on the process's own
+/// stack, whatever it was doing, with the address of the note's text in the first
+/// argument and its length in the second.  The handler does not return: it calls
+/// [`NOTED`] or ends the process.  Notes that come meanwhile wait.
+pub const NOTIFY: u64 = 26;
+
+/// The number of the `noted` call, which ends the note handler that runs.  With
+/// [`NCONT`] in its first argument the process goes on where the note found it, and a
+/// system call it was in has failed with `interrupted`.  With [`NDFLT`] the process
+/// ends with the note as its status.  It returns only to fail, with -1, when no
+/// handler runs or the argument is neither.
+pub const NOTED: u64 = 27;
+
+/// The number of the `alarm` call: it has the note `alarm` sent to the caller after
+/// the number of milliseconds in its first argument, in place of the alarm that was
+/// set before, or none when that is 0.  It returns the milliseconds, rounded up, that
+/// the one before had to go, or 0 for none.
+pub const ALARM: u64 = 28;
+
+/// The [`NOTED`] argument that goes on.  The number is Plan 9's.
+pub const NCONT: u64 = 0;
+
+/// The [`NOTED`] argument that does what is done without a handler.  The number is
+/// Plan 9's.
+pub const NDFLT: u64 = 1;
+
+/// The most bytes a note has.
+pub const NOTE_LEN: usize = 128;
+
+/// The note a process gets when it writes to a pipe whose other end is closed.
+pub const NOTE_CLOSED_PIPE: &str = "sys: write on closed pipe";
+
 /// The most bytes of the record [`WSTAT`] and [`FWSTAT`] take, which is the most
 /// that [`STATH`] and [`FSTAT`] give.
 pub const WSTAT_MAX: usize = 1073;
@@ -213,8 +247,8 @@ pub const WSTAT_MAX: usize = 1073;
 /// The most bytes the value of an environment variable holds.
 pub const ENV_VALUE_MAX: usize = 8 * 1024;
 
-/// The `rfork` flag that makes a child process.  A call without it, or
-/// with any flag that is not one of the flags below, returns -1.
+/// The `rfork` flag that makes a child process.  A call without it that is not for
+/// [`RFNOTEG`] alone, or with any flag that is not one of the flags below, returns -1.
 /// The number is Plan 9's.
 pub const RFPROC: u64 = 1 << 4;
 
@@ -251,6 +285,11 @@ pub const RFENVG: u64 = 1 << 1;
 /// shared or a copy.  [`RFENVG`] with it is an error, the call refused with
 /// `bad flags`.  The number is Plan 9's.
 pub const RFCENVG: u64 = 1 << 11;
+
+/// The `rfork` flag that makes the child the first process of a new note group, or the
+/// caller when it is the only flag.  Without it a child is in the caller's group.  The
+/// number is Plan 9's.
+pub const RFNOTEG: u64 = 1 << 3;
 
 /// The `rfork` flag that makes the child parentless, so nobody collects
 /// it.  The number is Plan 9's.

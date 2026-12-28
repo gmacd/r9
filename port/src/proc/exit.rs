@@ -5,11 +5,11 @@ use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 /// End the running process with `reason`: close its files, mark it dead or
 /// a zombie, and switch to the scheduler.  This never returns.  The machine
 /// calls this from the trap path when an exception from user mode that is
-/// not an interrupt ends the process, and [`end_if_killed`] calls it when
-/// [`kill`] has marked the process to die.  The caller holds no lock and
-/// nothing the process must release, since its stack is never unwound.
-/// Interrupts are enabled here, whatever state the caller ran in, because
-/// closing the files may sleep.
+/// not an interrupt ends the process, and [`note::before_user`] calls it when
+/// [`kill`] has marked the process to die or a note ends it.  The caller holds no
+/// lock and nothing the process must release, since its stack is never unwound.
+/// Interrupts are enabled here, whatever state the caller ran in, because closing
+/// the files may sleep.  Its notes go first, so none ends such a sleep.
 pub fn user_died(reason: DeathReason) -> ! {
     let pid = up().expect("user_died: no process to end");
     splx(IntrStatus::Enabled);
@@ -19,13 +19,12 @@ pub fn user_died(reason: DeathReason) -> ! {
     unreachable!("user_died: a dead process was scheduled again");
 }
 
-/// Take the file-descriptor group, the current directory, the name-space
-/// group and the environment group out of the running process `pid`, in one
-/// hold of the table lock, and drop them after releasing it.  A group's drop closes
-/// its files, a Chan's drop closes its device, and a name-space group's
-/// drop closes the Chans its mounts hold, and any of them may sleep, so
-/// the process does this while it is still running, with interrupts
-/// enabled, before [`die`] marks it.
+/// Take the notes, the file-descriptor group, the current directory, the
+/// name-space group and the environment group out of the running process `pid`, in
+/// one hold of the table lock, and drop them after releasing it.  A group's drop
+/// closes its files, a Chan's drop closes its device, and a name-space group's drop
+/// closes the Chans its mounts hold, and any of them may sleep, so the process does
+/// this while it is still running, with interrupts enabled, before [`die`] marks it.
 ///
 /// They drop in that order, the descriptors first.  A process that serves files
 /// holds its end of the connection as a descriptor: once that has closed, a
@@ -33,11 +32,13 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// the connection gone, where it would otherwise wait for an answer from the
 /// process that is making it.
 pub(super) fn close_files(pid: Pid) {
-    let files = with_table(|table| {
+    let (notes, files) = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");
         let proc = &mut table.procs[idx];
-        (proc.fdg.take(), proc.cwd.take(), proc.ns.take(), proc.env.take())
+        let files = (proc.fdg.take(), proc.cwd.take(), proc.ns.take(), proc.env.take());
+        (proc.notes.take(), files)
     });
+    drop(notes);
     drop(files);
 }
 
@@ -60,6 +61,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].cwd.is_none()
             && table.procs[idx].ns.is_none()
             && table.procs[idx].env.is_none()
+            && table.procs[idx].notes.is_none()
     );
     table.procs[idx].reason = reason;
     free_children(table, pid);
@@ -93,7 +95,7 @@ fn free_children(table: &mut Table, pid: Pid) {
 }
 
 /// Mark the process `pid` to die at its next return to user mode, where
-/// [`end_if_killed`] ends it.  A process in a system call runs the call to
+/// [`note::before_user`] ends it.  A process in a system call runs the call to
 /// its end first, and one asleep in a call is woken when its sleep can be
 /// interrupted: the sleep fails, and the call with it.  A sleep that cannot be ends
 /// with its own wakeup.  Success means the process is marked, not that it will end as
@@ -118,17 +120,6 @@ pub(super) fn mark_to_die(table: &mut Table, idx: usize) {
     crate::sleep::interrupt(table, idx);
 }
 
-/// Whether [`kill`] has marked the process running on this CPU to die.  False when
-/// none runs.
-fn is_dying() -> bool {
-    up().is_some_and(|pid| {
-        with_table(|table| {
-            let idx = table.slot_of(pid).expect("is_dying: unknown process");
-            table.procs[idx].dying
-        })
-    })
-}
-
 /// Fail with [`ERR_INTERRUPTED`] when the running process has a reason not to stay
 /// asleep, for a call that need not go on though nothing makes it sleep.  Does nothing
 /// when no process runs.
@@ -140,18 +131,6 @@ pub fn check_interrupted() -> crate::Result<()> {
         })
     });
     if must_wake { Err(ERR_INTERRUPTED) } else { Ok(()) }
-}
-
-/// End the process running on this CPU with the reason `killed` when
-/// [`kill`] has marked it to die, and do nothing otherwise.  Every return to
-/// user mode calls this with interrupts masked, and keeps them masked until
-/// user mode is entered, so no mark can be set between the check and the
-/// entry.  The caller holds no lock, and nothing on its stack that must be
-/// released, as [`user_died`] says.
-pub fn end_if_killed() {
-    if is_dying() {
-        user_died(DeathReason::from_bytes(b"killed"));
-    }
 }
 
 /// Wait for the process `pid` to die and return its [`DeathReason`], or

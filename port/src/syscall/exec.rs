@@ -32,7 +32,8 @@ impl Image for Chan {
 /// pair array's address in x1, and the stack pointer 16-byte aligned below
 /// them; that entry never returns, so every reference the call holds is
 /// dropped before it.  A process killed during the call ends there instead
-/// of entering the program.  Any failure before it returns [`ERR`] with the
+/// of entering the program, and so does one with a note, since the handler goes
+/// with the old program.  Any failure before it returns [`ERR`] with the
 /// process's error string set and leaves the caller intact, its own address
 /// space loaded, and a new address space built before a failure is freed.
 pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
@@ -63,7 +64,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     crate::arch::aspace_free(old);
     crate::arch::aspace_switch(aspace);
     crate::arch::splhi();
-    crate::proc::end_if_killed();
+    crate::proc::note::before_user(None);
     // SAFETY: `aspace_switch` loaded the new address space, and `entry`,
     // `sp` and the pair array at `argv` are the addresses `load_image`
     // placed in it.

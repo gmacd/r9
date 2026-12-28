@@ -51,14 +51,13 @@ use process::*;
 
 pub(crate) use file::bounce_buffer;
 
-/// Dispatch the system call `number` with `args`, the arguments in the
-/// user's x0-x5, and `frame`, the machine's opaque handle to the trap
-/// frame of this call — the frame a call that makes a child builds the
-/// child's saved state from — and return the value for the user's x0.  An
-/// unknown number ends the process with `sys: bad syscall`, and [`exits`]
-/// ends the process with its message, so those two calls do not return;
-/// every other call returns its value, or [`ERR`] with the process's
-/// error string set.
+/// Dispatch the system call `number` with `args`, the arguments in the user's x0-x5,
+/// and `frame`, the machine's opaque handle to the trap frame of this call — the frame
+/// a call that makes a child builds the child's saved state from, and that the end of a
+/// note handler restores — and return the value for the user's x0.  An unknown number
+/// ends the process with `sys: bad syscall`, and [`exits`] ends the process with its
+/// message, so those two calls do not return; every other call returns its value, or
+/// [`ERR`] with the process's error string set.
 pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
     match number {
         EXITS => exits(args[0], args[1]),
@@ -87,6 +86,9 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         MOUNT => mount(args),
         WSTAT => wstat(args[0], args[1], args[2], args[3]),
         FWSTAT => fwstat(args[0], args[1], args[2]),
+        NOTIFY => notify(args[0]),
+        NOTED => noted(args[0], frame),
+        ALARM => crate::proc::note::set_alarm(args[0]),
         _ => unknown(),
     }
 }

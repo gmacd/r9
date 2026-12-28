@@ -63,6 +63,19 @@ pub const NO_FORK_STATE: usize = 0;
 #[repr(transparent)]
 pub struct AddrSpace(usize);
 
+/// The registers of a program that runs in user mode, as the machine's trap frame has
+/// them.  The layout belongs to the machine; the size covers every architecture's.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct UserContext([u64; 38]);
+
+impl UserContext {
+    /// A context that holds nothing.
+    pub const fn empty() -> UserContext {
+        UserContext([0; 38])
+    }
+}
+
 /// The state of interrupts when they were read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntrStatus {
@@ -101,6 +114,9 @@ unsafe extern "Rust" {
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
     fn arch_enter_user_state(handle: usize);
+    fn arch_user_sp(frame: usize) -> usize;
+    fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
+    fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
 }
 
 #[cfg(test)]
@@ -338,6 +354,59 @@ unsafe fn arch_fork_state_free(_handle: usize) {}
 
 #[cfg(test)]
 unsafe fn arch_enter_user_state(_handle: usize) {}
+
+/// The trap frame of the host tests, which stands for any machine's: the general
+/// registers from the first argument's on, then what else a program has.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C, align(16))]
+pub struct TestFrame {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub status: u64,
+    pub thread: u64,
+}
+
+/// The number of words of a [`TestFrame`], which has padding after them.
+#[cfg(test)]
+const TEST_WORDS: usize = 35;
+
+#[cfg(test)]
+unsafe fn arch_user_sp(frame: usize) -> usize {
+    // SAFETY: the test gave a frame that lives and that nothing else uses.
+    unsafe { (*(frame as *const TestFrame)).sp as usize }
+}
+
+#[cfg(test)]
+unsafe fn arch_note_enter(
+    frame: usize,
+    kept: *mut UserContext,
+    handler: usize,
+    sp: usize,
+    len: usize,
+) {
+    // SAFETY: as for `arch_user_sp`, and the context is the caller's and has room.
+    unsafe {
+        kept.cast::<[u64; TEST_WORDS]>().write(*(frame as *const [u64; TEST_WORDS]));
+        let frame = frame as *mut TestFrame;
+        (*frame).regs = [0; 31];
+        (*frame).regs[0] = sp as u64;
+        (*frame).regs[1] = len as u64;
+        (*frame).sp = sp as u64;
+        (*frame).pc = handler as u64;
+        (*frame).status = 0;
+    }
+}
+
+#[cfg(test)]
+unsafe fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64 {
+    // SAFETY: as for `arch_note_enter`, which wrote the context.
+    unsafe {
+        *(frame as *mut [u64; TEST_WORDS]) = kept.cast::<[u64; TEST_WORDS]>().read();
+        (*(frame as *const TestFrame)).regs[0]
+    }
+}
 
 #[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
@@ -583,4 +652,28 @@ pub fn fork_state_free(handle: usize) {
 pub unsafe fn enter_user_state(handle: usize) {
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user_state(handle) };
+}
+
+/// The user stack pointer in `frame`, the machine's handle to the trap frame of the
+/// running process's current entry to the kernel from user mode.
+pub fn user_sp(frame: usize) -> usize {
+    // SAFETY: the machine's trap path gave the handle, whose frame it keeps until it
+    // returns to user mode.
+    unsafe { arch_user_sp(frame) }
+}
+
+/// Keep the user context `frame` holds in `kept`, and change it so that the return to
+/// user mode enters `handler` in the state a program starts in, but with its thread
+/// register as it was, with the stack pointer `sp` and the arguments `sp` and `len`.
+/// The handler may be any address: a bad one faults in user mode.
+pub fn note_enter(frame: usize, kept: &mut UserContext, handler: usize, sp: usize, len: usize) {
+    // SAFETY: as for `user_sp`, and `kept` is the caller's alone.
+    unsafe { arch_note_enter(frame, kept, handler, sp, len) };
+}
+
+/// Put the user context `kept`, which [`note_enter`] filled, back into `frame`, and
+/// return what its result register holds, for a call that writes its result there after.
+pub fn note_leave(frame: usize, kept: &UserContext) -> u64 {
+    // SAFETY: as for `note_enter`.
+    unsafe { arch_note_leave(frame, kept) }
 }

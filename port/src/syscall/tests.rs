@@ -4,10 +4,11 @@ use alloc::string::String;
 mod exec;
 mod interrupt;
 mod mount;
+mod notes;
 mod states;
 
-/// Only [`RFPROC`] names the calls [`rfork`] makes, and [`RFNOWAIT`],
-/// [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
+/// Only [`RFPROC`], and [`RFNOTEG`] alone, name the calls [`rfork`] makes, and
+/// [`RFNOWAIT`], [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
 /// [`RFCENVG`] may come beside it: no flags at all, [`RFNOWAIT`] alone, [`RFPROC`] with any other
 /// flag beside it, and [`RFNAMEG`] with [`RFCNAMEG`] or [`RFENVG`] with
 /// [`RFCENVG`] are refused.
@@ -25,7 +26,9 @@ fn rfork_flags_take_rfork_and_the_group_flags() {
 
     assert!(!rfork_flags_ok(0));
     assert!(!rfork_flags_ok(RFNOWAIT));
-    assert!(!rfork_flags_ok(RFPROC | (1 << 3)));
+    assert!(rfork_flags_ok(RFPROC | RFNOTEG | RFFDG));
+    assert!(rfork_flags_ok(RFNOTEG));
+    assert!(!rfork_flags_ok(RFNOTEG | RFFDG));
     assert!(!rfork_flags_ok(RFPROC | (1 << 5)));
     assert!(!rfork_flags_ok(RFPROC | RFFDG | RFCFDG));
     assert!(!rfork_flags_ok(RFPROC | RFENVG | RFCENVG));
@@ -36,8 +39,8 @@ fn rfork_flags_take_rfork_and_the_group_flags() {
 /// The `rfork` flags have the values of Plan 9's `libc.h`.
 #[test]
 fn the_rfork_flags_are_plan_9s() {
-    let flags = [RFNAMEG, RFENVG, RFFDG, RFPROC, RFNOWAIT, RFCNAMEG, RFCENVG, RFCFDG];
-    assert_eq!(flags, [0x1, 0x2, 0x4, 0x10, 0x40, 0x400, 0x800, 0x1000]);
+    let flags = [RFNAMEG, RFENVG, RFFDG, RFNOTEG, RFPROC, RFNOWAIT, RFCNAMEG, RFCENVG, RFCFDG];
+    assert_eq!(flags, [0x1, 0x2, 0x4, 0x8, 0x10, 0x40, 0x400, 0x800, 0x1000]);
 }
 
 /// The wait message is the pid in decimal, a space, and the reason's

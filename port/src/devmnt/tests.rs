@@ -17,7 +17,7 @@ use crate::arch::preempt_after;
 use crate::chan::QTDIR;
 use crate::mach::mach;
 use crate::proc::{
-    Pid, State as ProcState, kproc, lock_for_test, must_wake_for_test, reset_for_test, with_table,
+    Pid, State as ProcState, is_over_for_test, kproc, lock_for_test, reset_for_test, with_table,
 };
 use crate::syscall::{ORDWR, OREAD, OWRITE};
 use crate::testalloc::{aside, unlimited, with_allocations, without_allocation};
@@ -410,7 +410,7 @@ impl Script {
             if let Some(n) = aside(|| server(chan, take)) {
                 return Ok(n);
             }
-            if wait == Wait::Interruptible && must_wake_for_test() {
+            if is_over_for_test(wait) {
                 server(chan, |server| server.interruptions += 1);
                 assert!(server(chan, |server| server.interruptions) < 100, "it reads on");
                 return Err(ERR_INTERRUPTED);
@@ -463,9 +463,9 @@ impl Connection for Script {
         self.next_bytes(chan, buf, wait)
     }
 
-    fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()> {
+    fn send(&self, chan: &Chan, message: &[u8], wait: Wait) -> crate::Result<()> {
         while is_known(chan) && server(chan, |server| server.is_jammed) {
-            if must_wake_for_test() {
+            if is_over_for_test(wait) {
                 return Err(ERR_INTERRUPTED);
             }
             self.idle(chan);
@@ -508,9 +508,33 @@ pub(crate) fn assert_over(conn: Arc<Chan>) {
 /// Have the server do `n` more requests and answer nothing but flushes and clunks
 /// from then on, and `pid` be killed when it waits for an answer.
 pub(crate) fn kill_in_request(conn: &Chan, n: usize, pid: Pid) {
+    stall_in_request(conn, n, move || crate::proc::kill_for_test(pid));
+}
+
+/// Have the server answer `n` more requests and then none, and have `f` run when the
+/// process that reads the connection next finds nothing there.
+pub(crate) fn stall_in_request(conn: &Chan, n: usize, f: impl FnOnce() + 'static) {
     server(conn, |server| {
         server.stalls_after = Some(n);
-        server.idle.push_back(Box::new(move || crate::proc::kill_for_test(pid)));
+        server.idle.push_back(Box::new(f));
+    });
+}
+
+/// Have the server take no request until [`resume`], and have `f` run when a process
+/// next waits to send it one.
+pub(crate) fn jam(conn: &Chan, f: impl FnOnce() + 'static) {
+    server(conn, |server| {
+        server.is_jammed = true;
+        server.idle.push_back(Box::new(f));
+    });
+}
+
+/// Have the server take and answer what it has not, and all that follows.
+pub(crate) fn resume(conn: &Chan) {
+    server(conn, |server| {
+        server.stalls_after = None;
+        server.is_jammed = false;
+        server.resume();
     });
 }
 

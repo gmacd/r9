@@ -29,7 +29,7 @@ fn expect(is_right: bool, what: &str) {
 }
 
 /// A child, made with `flags`, that does `blocks`, which must not return.
-fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
+pub(super) fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
     match libr9::rfork(libr9::RFPROC | flags) {
         Some(libr9::Forked::Child) => {
             blocks();
@@ -41,7 +41,7 @@ fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
 }
 
 /// Wait until the child `pid` is asleep.
-fn wait_asleep(pid: u64) {
+pub(super) fn wait_asleep(pid: u64) {
     while !process(pid, &mut [0; PROC_BUF_LEN]).is_some_and(|(_, state, _)| state == "Sleeping") {
         libr9::sleep(1);
     }

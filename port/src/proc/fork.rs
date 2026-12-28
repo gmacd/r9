@@ -28,6 +28,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.user_args = None;
         proc.user_state = None;
         proc.dying = false;
+        proc.notes = None;
+        proc.note_group = 0;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -56,8 +58,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 /// pointer in x1.  The group is set before the process is queued, so it
 /// holds its descriptors when it first runs; a process made without one
 /// holds none.  The process starts at `/` as its current directory and
-/// with a fresh boot name space and an empty environment.  The process is
-/// ready to run as soon as this returns.
+/// with a fresh boot name space, an empty environment and a note group of its
+/// own.  The process is ready to run as soon as this returns.
 /// Panics when the table, the kernel stacks or the heap are exhausted.
 pub fn uproc(
     name: &str,
@@ -91,11 +93,13 @@ pub fn uproc_args(
     let cwd = devroot::root().expect("uproc: out of memory");
     let ns = crate::namespace::boot().expect("uproc: out of memory");
     let env = EnvGroup::new().expect("uproc: out of memory");
+    let notes = note::Notes::new().expect("uproc: out of memory");
     TABLE.with(|table| {
         let idx = table.free_slot().expect("uproc: out of processes");
         let stack = kstack_alloc().expect("uproc: out of kernel stacks");
         let pid = table.next_pid;
         table.next_pid += 1;
+        let note_group = table.new_note_group();
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
@@ -111,6 +115,8 @@ pub fn uproc_args(
         proc.user_args = args;
         proc.user_state = None;
         proc.dying = false;
+        proc.notes = Some(notes);
+        proc.note_group = note_group;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -152,7 +158,8 @@ pub fn uproc_args(
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  It has the caller's name and arguments until it execs.
+/// own.  It has the caller's name and arguments until it execs.  It has the
+/// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// On failure everything made so far is
 /// freed, the caller's own address space is loaded again, and the error
 /// returned.  Panics when called with no process running.
@@ -194,6 +201,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     } else {
         current_env()
     });
+    let mut child_notes = Some(note::Notes::new()?);
     let child_aspace = aspace_copy(parent_aspace).ok_or("rfork: cannot copy the address space")?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
@@ -211,7 +219,13 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             None => return Err("rfork: out of kernel stacks"),
         };
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        let (name, args) = (parent.name, parent.args);
+        let (name, args, mut note_group) = (parent.name, parent.args, parent.note_group);
+        if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
+            child.inherit(parent);
+        }
+        if flags & RFNOTEG != 0 {
+            note_group = table.new_note_group();
+        }
         let pid = table.next_pid;
         table.next_pid += 1;
 
@@ -226,6 +240,8 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.user_args = None;
         proc.user_state = Some(child_state);
         proc.dying = false;
+        proc.notes = child_notes.take();
+        proc.note_group = note_group;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -248,7 +264,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     match child {
         Ok(pid) => Ok(pid),
         Err(err) => {
-            drop((child_fdg, child_cwd, child_ns, child_env));
+            drop((child_fdg, child_cwd, child_ns, child_env, child_notes));
             fork_state_free(child_state);
             discard_aspace(child_aspace);
             Err(err)

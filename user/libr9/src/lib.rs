@@ -49,6 +49,12 @@
 //! write at once, after anything buffered.  With both, a write that fails ends the
 //! program with `cat: write error: file system full`, so there is no result to
 //! look at.  Only what goes to descriptor 2 is dropped when it cannot be written.
+//!
+//! # Notes
+//!
+//! A note, such as `interrupt`, ends a program that has not said what to do with it
+//! with [`on_note`].  A handler can do little more than set an atomic: see there.  So
+//! does a write to a pipe that nobody reads, whose note is [`NOTE_CLOSED_PIPE`].
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -66,6 +72,7 @@ mod env;
 mod error;
 mod file;
 mod input;
+pub mod note;
 mod one_thread;
 mod output;
 mod process;
@@ -82,14 +89,16 @@ pub use file::{
 };
 pub use input::{Input, each_input};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use note::on_note;
 pub use output::Output;
-pub use process::{Ended, fork, process, processes, wait};
+pub use process::{Ended, fork, new_note_group, process, processes, wait};
 pub use syscall::{
-    ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
-    OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC,
-    SEEK_CUR, SEEK_END, SEEK_SET, await_child, bind, brk, chdir, close, create, dup, errstr, exec,
-    fd2path, fstat, fwstat, mount, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork,
-    sbrk, seek, sleep, stat, unmount, write, write_all, wstat,
+    ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
+    NOTE_LEN, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG,
+    RFENVG, RFFDG, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, alarm,
+    await_child, bind, brk, chdir, close, create, dup, errstr, exec, fd2path, fstat, fwstat, mount,
+    noted, notify, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork, sbrk, seek,
+    sleep, stat, unmount, write, write_all, wstat,
 };
 
 unsafe extern "C" {
@@ -210,6 +219,7 @@ impl core::fmt::Write for PrintBuf {
 /// ends the program, as one of `Output` does, but on descriptor 2 it is dropped:
 /// there is nowhere else for the error to go.
 pub fn print(fd: u64, args: core::fmt::Arguments) {
+    note::refuse_in_handler("cannot print or report");
     output::flush();
     let result = print_now(fd, args);
     if fd != 2 {

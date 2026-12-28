@@ -23,10 +23,15 @@ pub(super) fn exits(msg: u64, len: u64) -> u64 {
 /// Make a child of the running process with `flags`, from the machine's
 /// handle `frame` to the trap frame of this call, returning the child's
 /// pid, or [`ERR`] when the flags are not the ones [`rfork`] knows or the
-/// child cannot be made: on the second, everything made so far is freed.
+/// child cannot be made: on the second, everything made so far is freed.  With
+/// [`RFNOTEG`] alone it makes no child, and returns 0.
 pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
     if !rfork_flags_ok(flags) {
         return failed("bad flags");
+    }
+    if flags & RFPROC == 0 {
+        crate::proc::note::start_group();
+        return 0;
     }
     match crate::proc::rfork(flags, frame) {
         Ok(pid) => pid as u64,
@@ -34,15 +39,15 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
     }
 }
 
-/// Whether `flags` names the calls [`rfork`] makes: [`RFPROC`] set, and
-/// nothing but [`RFNOWAIT`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`],
+/// Whether `flags` names the calls [`rfork`] makes: [`RFNOTEG`] alone, or [`RFPROC`]
+/// set, and nothing but [`RFNOWAIT`], [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`],
 /// [`RFCNAMEG`], [`RFENVG`] and [`RFCENVG`] beside it, and for no group both
 /// its copy and its fresh start.
 pub(super) fn rfork_flags_ok(flags: u64) -> bool {
     const GROUPS: u64 = RFFDG | RFCFDG | RFNAMEG | RFCNAMEG | RFENVG | RFCENVG;
     let both = |copy, clean| flags & copy != 0 && flags & clean != 0;
-    flags & RFPROC != 0
-        && flags & !(RFPROC | RFNOWAIT | GROUPS) == 0
+    let has_child = flags & RFPROC != 0 && flags & !(RFPROC | RFNOWAIT | RFNOTEG | GROUPS) == 0;
+    (has_child || flags == RFNOTEG)
         && !both(RFFDG, RFCFDG)
         && !both(RFNAMEG, RFCNAMEG)
         && !both(RFENVG, RFCENVG)
@@ -163,6 +168,19 @@ pub(super) fn sleep(ms: u64) -> u64 {
         return failed(err);
     }
     0
+}
+
+/// Have the process's notes go to the user address `handler`, or have none when that is
+/// 0, and return 0.
+pub(super) fn notify(handler: u64) -> u64 {
+    crate::proc::note::set_handler(handler as usize);
+    0
+}
+
+/// End the note handler that runs as `how` says, and return the result of what it
+/// interrupted, whose registers are in `frame` again, or [`ERR`].
+pub(super) fn noted(how: u64, frame: usize) -> u64 {
+    crate::proc::note::noted(how, frame).unwrap_or_else(failed)
 }
 
 /// The machine's monotonic clock in nanoseconds, the value the `nsec` call

@@ -51,6 +51,22 @@ interrupt: queued reader ok
 interrupt: sleep ok
 interrupt: held read ok
 interrupt: held exec ok
+notes: running ok
+notes: read ok
+notes: uncaught ok
+notes: alarm ok
+notes: group ok
+notes: default ok
+notes: held ok
+notes: written by the exit of a handler
+notes: exits ok
+init: note handler: cannot allocate or free
+notes: wrong handlers ok
+notes: closed pipe ok
+notes: kill ok
+notes: own note in a handler ok
+notes: write goes on ok
+notes: init goes on ok
 wc: ok
 mkdir: ok
 rm: ok

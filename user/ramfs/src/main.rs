@@ -85,8 +85,10 @@ fn start(budget: usize) -> Result<File, Error> {
     }
 }
 
-/// Serve `connection` until it ends, with `budget` bytes for the files, and exit.
+/// Serve `connection` until it ends, with `budget` bytes for the files, and exit.  The
+/// end may come before the last reply is written, which must not be fatal.
 fn serve(connection: File, budget: usize) -> ! {
+    let _ = libr9::on_note(|note| note == libr9::NOTE_CLOSED_PIPE);
     for other in (0..NFD).filter(|&other| other != connection.fd()) {
         let _ = File::from_fd(other).close();
     }
