@@ -1,0 +1,81 @@
+//! The file system as the tree of a file server.
+
+use fileserver::{By, Id, Tree, USER_MAX};
+use ninep::{Qid, Stat};
+
+use crate::{Device, Fs, OWNER_MAX, ROOT};
+
+const _: () = assert!(USER_MAX <= OWNER_MAX);
+
+impl<D: Device> Tree for Fs<D> {
+    fn root(&self) -> Id {
+        ROOT
+    }
+
+    fn check_there(&mut self, id: Id) -> Result<(), &'static str> {
+        self.parent(id).map(drop)
+    }
+
+    fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
+        Fs::qid(self, id)
+    }
+
+    fn mode(&mut self, id: Id) -> Result<u32, &'static str> {
+        Fs::mode(self, id)
+    }
+
+    fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {
+        Fs::walk(self, dir, name)
+    }
+
+    fn create(&mut self, dir: Id, name: &str, mode: u32, by: By<'_>) -> Result<Id, &'static str> {
+        Fs::create(self, dir, name, mode, by)
+    }
+
+    fn remove(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str> {
+        Fs::remove(self, id, by)
+    }
+
+    fn open(&mut self, id: Id) -> Result<(), &'static str> {
+        Fs::open(self, id)
+    }
+
+    fn close(&mut self, id: Id) -> Result<(), &'static str> {
+        Fs::close(self, id)
+    }
+
+    fn read(&mut self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize, &'static str> {
+        Fs::read(self, id, offset, buf)
+    }
+
+    /// The place is a slot, of which no directory has more than a `u32` counts.
+    fn read_dir(
+        &mut self,
+        dir: Id,
+        from: u64,
+        buf: &mut [u8],
+    ) -> Result<(usize, u64), &'static str> {
+        let (len, next) = Fs::read_dir(self, dir, from as u32, buf)?;
+        Ok((len, next.into()))
+    }
+
+    fn write(&mut self, id: Id, offset: u64, data: &[u8], by: By<'_>) -> Result<(), &'static str> {
+        Fs::write(self, id, offset, data, by)
+    }
+
+    fn empty(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str> {
+        self.set_len(id, 0, by)
+    }
+
+    fn set_atime(&mut self, id: Id, time: u32) -> Result<(), &'static str> {
+        Fs::set_atime(self, id, time)
+    }
+
+    fn stat(&mut self, id: Id, buf: &mut [u8]) -> Result<usize, &'static str> {
+        Fs::stat(self, id, buf)
+    }
+
+    fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
+        Fs::wstat(self, id, wanted, by)
+    }
+}

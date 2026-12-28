@@ -117,7 +117,10 @@ fn check_held() {
         let is_held = |message: &[u8]| message[4] == TREAD && libr9::write_all(holds, b"h");
         let read = |buf: &mut [u8]| libr9::read(theirs, buf);
         let write = |buf: &[u8]| libr9::write_all(theirs, buf);
-        let _ = memfs::serve_holding(BUDGET, is_held, read, write);
+        if let Ok(tree) = memfs::Tree::new(BUDGET) {
+            let mut server = fileserver::Server::new(tree, || 0);
+            let _ = fileserver::serve_holding(&mut server, is_held, read, write);
+        }
         libr9::exits("served")
     });
     expect(libr9::close(theirs) && libr9::close(holds), "the ends of a server did not close");

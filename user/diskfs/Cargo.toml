@@ -1,0 +1,14 @@
+[package]
+name = "diskfs-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+diskfs = { path = "../../diskfs" }
+fileserver = { path = "../../fileserver" }
+libr9 = { path = "../libr9" }
+
+[[bin]]
+name = "diskfs"
+path = "src/main.rs"

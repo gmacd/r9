@@ -16,7 +16,8 @@
 //!   then not asked.
 
 use super::*;
-use memfs::{MSIZE, Server};
+use fileserver::{MSIZE, new_mode};
+use memfs::Tree;
 use ninep::msg::{NOFID, NOTAG, Names, ORDWR, OREAD, R, T, VERSION, max_data};
 use std::println;
 
@@ -26,6 +27,9 @@ const NAMES: u64 = 50;
 
 /// The most files at once.
 const FILES: usize = 90;
+
+/// The server of `memfs`, whose clock is not looked at.
+type Server = fileserver::Server<Tree, fn() -> u32>;
 
 /// The fid of `memfs`'s root.
 const ROOT_FID: u32 = 0;
@@ -84,7 +88,7 @@ fn answer(server: &mut Server, request: T) -> Answer {
 
 impl Pair {
     fn new(blocks: u32) -> Pair {
-        let mut server = Server::new(512 << 20).unwrap();
+        let mut server = Server::new(Tree::new(512 << 20).unwrap(), || 0);
         answer(&mut server, T::Version { msize: MSIZE as u32, version: VERSION }).unwrap();
         let attach = T::Attach { fid: ROOT_FID, afid: NOFID, uname: "glenda", aname: "" };
         answer(&mut server, attach).unwrap();
@@ -139,7 +143,8 @@ impl Pair {
     fn create(&mut self, dir: usize, name: &str, mode: u32) {
         let node = self.nodes[dir].clone();
         let name = if node.is_removed { "a" } else { name };
-        let made = self.fs.create(node.id, name, mode, self.by());
+        let dir_mode = self.fs.mode(node.id).unwrap_or(0);
+        let made = self.fs.create(node.id, name, new_mode(mode, dir_mode), self.by());
         if !self.is_asked(&made) {
             return;
         }

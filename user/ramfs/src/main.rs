@@ -5,11 +5,8 @@
 //! once that is done.  The files may take 64 megabytes, or what `-m` says, with
 //! what it takes to keep track of them; past that the tree is full.
 //!
-//! The server is a child, which answers one request at a time.  The kernel
-//! closes its end of the pipe when nothing is mounted from it and it is not
-//! posted, and the server ends then, and the files with it.  It must hold nothing
-//! that could keep a mount, its own among them, so it has a fresh name space and
-//! environment, `/` as its directory, and no descriptor but its end of the pipe.
+//! The server is a child, which answers one request at a time.  It ends when nothing is
+//! mounted from it and it is not posted, and the files with it.
 //!
 //! A server that has ended leaves the file it was posted as in `/srv`, where a
 //! mount of it fails until somebody removes it.
@@ -22,21 +19,13 @@ extern crate alloc;
 
 use alloc::format;
 
-use libr9::{Error, File, Forked};
-
-/// The number of descriptors a process can have.
-const NFD: u64 = 64;
+use libr9::{Clock, Error, File};
 
 /// The bytes of a megabyte.
 const MEGABYTE: usize = 1024 * 1024;
 
 /// The megabytes the files may take when nothing is said.
 const MEGABYTES: usize = 64;
-
-/// How the server is forked: with its own copy of the descriptors, to close, a
-/// name space with no mounts, an empty environment, and no parent to wait for it.
-const SERVER: u64 =
-    libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -58,7 +47,7 @@ extern "C" fn main() {
     let (what, started) = match name {
         Some(name) => {
             let path = format!("/srv/{name}");
-            let started = start(budget).and_then(|server| post(&server, &path));
+            let started = start(budget).and_then(|server| libr9::post_server(&server, name));
             (path, started)
         }
         None => {
@@ -78,37 +67,11 @@ extern "C" fn main() {
 /// Start the server, with `budget` bytes for the files, and return the connection
 /// to it.
 fn start(budget: usize) -> Result<File, Error> {
-    let (ours, theirs) = File::pipe()?;
-    match libr9::fork(SERVER)? {
-        Forked::Child => serve(theirs, budget),
-        Forked::Parent(_) => Ok(ours),
-    }
-}
-
-/// Serve `connection` until it ends, with `budget` bytes for the files, and exit.  The
-/// end may come before the last reply is written, which must not be fatal.
-fn serve(connection: File, budget: usize) -> ! {
-    let _ = libr9::on_note(|note| note == libr9::NOTE_CLOSED_PIPE);
-    for other in (0..NFD).filter(|&other| other != connection.fd()) {
-        let _ = File::from_fd(other).close();
-    }
-    if let Err(err) = libr9::path_chdir("/") {
-        libr9::exits(err.as_str())
-    }
-    let read = |buf: &mut [u8]| connection.read(buf).ok();
-    let served = memfs::serve(budget, read, |buf| connection.write(buf).is_ok());
-    libr9::exits(served.err().unwrap_or(""))
-}
-
-/// Post `connection` as the file `path` in `/srv`.  A file that could not be given
-/// the descriptor does not stay.
-fn post(connection: &File, path: &str) -> Result<(), Error> {
-    let number = format!("{}", connection.fd());
-    let posted = File::create(path, libr9::OWRITE, 0o600)?.write(number.as_bytes());
-    if posted.is_err() {
-        let _ = libr9::path_remove(path);
-    }
-    posted
+    libr9::start_server(&[], |connection| {
+        let mut clock = Clock::open();
+        let read = |buf: &mut [u8]| connection.read(buf).ok();
+        memfs::serve(budget, || clock.now(), read, |buf| connection.write(buf).is_ok())
+    })
 }
 
 /// Say how the command is used and exit.

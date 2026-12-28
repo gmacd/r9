@@ -154,6 +154,7 @@ dependencies = [
 name = "diskfs"
 version = "0.1.0"
 dependencies = [
+ "fileserver",
  "memfs",
  "ninep",
 ]
@@ -170,6 +171,15 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+
+[[package]]
+name = "fileserver"
+version = "0.1.0"
+dependencies = [
+ "diskfs",
+ "memfs",
+ "ninep",
+]
 
 [[package]]
 name = "font"
@@ -211,6 +221,7 @@ checksum = "7943c866cc5cd64cbc25b2e01621d07fa8eb2a1a23160ee81ce38704e97b8ecf"
 name = "memfs"
 version = "0.1.0"
 dependencies = [
+ "fileserver",
  "ninep",
 ]
 
@@ -568,6 +579,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "diskfs",
+ "fileserver",
  "ninep",
  "serde",
  "target-lexicon",
