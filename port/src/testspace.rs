@@ -3,7 +3,7 @@
 //! those it made, and tell the machine to run out of either.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
 use crate::arch::Copied;
@@ -16,6 +16,8 @@ use crate::testalloc::{aside, unlimited};
 pub(crate) struct Page {
     pub(crate) perms: Perms,
     bytes: Vec<u8>,
+    /// The number of the page when it is shared memory, which the space doesn't own.
+    pub(crate) shared: Option<u64>,
 }
 
 /// The pages of one space by address.
@@ -25,6 +27,10 @@ std::thread_local! {
     static SPACES: RefCell<BTreeMap<usize, Space>> = const { RefCell::new(BTreeMap::new()) };
     static FREE_SPACES: Cell<usize> = const { Cell::new(usize::MAX) };
     static FREE_PAGES: Cell<usize> = const { Cell::new(usize::MAX) };
+    static SHARED: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    /// The tables each space has for shared memory: a page for each stretch.
+    static TABLES: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
+    static NEXT_SHARED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Run `f` on the space `aspace`, or give `None` when this thread has none.
@@ -49,7 +55,9 @@ pub(crate) fn make(aspace: usize) -> bool {
 pub(crate) fn free(aspace: usize) {
     let pages = aside(|| {
         let space = SPACES.with(|spaces| spaces.borrow_mut().remove(&aspace));
-        space.unwrap_or_else(|| panic!("free of unknown address space {aspace}")).len()
+        let space = space.unwrap_or_else(|| panic!("free of unknown address space {aspace}"));
+        let tables = TABLES.with(|tables| tables.borrow_mut().remove(&aspace)).unwrap_or(0);
+        tables + space.values().filter(|page| page.shared.is_none()).count()
     });
     FREE_PAGES.set(FREE_PAGES.get().saturating_add(pages));
     FREE_SPACES.set(FREE_SPACES.get().saturating_add(1));
@@ -58,6 +66,61 @@ pub(crate) fn free(aspace: usize) {
 /// The pages of `aspace`.
 pub(crate) fn pages(aspace: usize) -> Space {
     unlimited(|| with_space(aspace, |space| space.clone()).unwrap_or_default())
+}
+
+/// A page of shared memory.
+pub(crate) fn page_alloc() -> Option<u64> {
+    let left = FREE_PAGES.get().checked_sub(1)?;
+    FREE_PAGES.set(left);
+    let page = NEXT_SHARED.replace(NEXT_SHARED.get() + 1);
+    aside(|| SHARED.with(|shared| shared.borrow_mut().insert(page)));
+    Some(page)
+}
+
+/// Free a page of shared memory, which must be there and in no space.
+pub(crate) fn page_free(page: u64) {
+    assert_eq!(mappings(page), 0, "a shared page was freed while it was mapped");
+    let was_there = aside(|| SHARED.with(|shared| shared.borrow_mut().remove(&page)));
+    assert!(was_there, "a shared page was freed twice");
+    FREE_PAGES.set(FREE_PAGES.get().saturating_add(1));
+}
+
+/// How many times this thread's spaces map the shared page `page`.
+fn mappings(page: u64) -> usize {
+    let is_it = |mapped: &&Page| mapped.shared == Some(page);
+    SPACES.with(|spaces| spaces.borrow().values().flat_map(|s| s.values()).filter(is_it).count())
+}
+
+/// The number of pages of shared memory there are.
+pub(crate) fn shared_pages() -> usize {
+    SHARED.with(|shared| shared.borrow().len())
+}
+
+/// Map `pages` of shared memory from `base` up, or none when one is mapped there.  It
+/// takes a page, as a table does on the machine.  Only the memory of a device is
+/// uncached.
+pub(crate) fn share(
+    aspace: usize,
+    base: usize,
+    pages: &[u64],
+    perms: Perms,
+    is_uncached: bool,
+) -> bool {
+    let share = |space: &mut Space| {
+        let at = |i: usize| base + i * PAGE_SIZE_4K;
+        if FREE_PAGES.get() == 0 || (0..pages.len()).any(|i| space.contains_key(&at(i))) {
+            return false;
+        }
+        for (i, &page) in pages.iter().enumerate() {
+            let is_there = SHARED.with(|shared| shared.borrow().contains(&page));
+            assert!(is_uncached || is_there, "a freed page");
+            space.insert(at(i), Page { perms, bytes: Vec::new(), shared: Some(page) });
+        }
+        FREE_PAGES.set(FREE_PAGES.get() - 1);
+        TABLES.with(|tables| *tables.borrow_mut().entry(aspace).or_default() += 1);
+        true
+    };
+    aside(|| with_space(aspace, share)).unwrap_or(false)
 }
 
 /// Map the pages of `[base, base + len)` as the machine does: whole pages of
@@ -76,7 +139,7 @@ pub(crate) fn map(aspace: usize, base: usize, len: usize, perms: Perms) -> bool 
                 return false;
             }
             FREE_PAGES.set(left - 1);
-            space.insert(va, Page { perms, bytes: Vec::new() });
+            space.insert(va, Page { perms, bytes: Vec::new(), shared: None });
             true
         })
     };
@@ -87,13 +150,14 @@ pub(crate) fn map(aspace: usize, base: usize, len: usize, perms: Perms) -> bool 
 pub(crate) const COPY_PAGES: usize = 32;
 
 /// Copy up to [`COPY_PAGES`] pages of `from`, from `at` up, into `to`, as far as there
-/// are free ones.
+/// are free ones.  Shared memory is left out, as the space doesn't own it.
 pub(crate) fn copy_pages(from: usize, to: usize, at: usize) -> Copied {
     aside(|| {
         SPACES.with(|spaces| {
             let mut spaces = spaces.borrow_mut();
             let next: Space = spaces[&from]
                 .range(at..)
+                .filter(|(_, page)| page.shared.is_none())
                 .take(COPY_PAGES)
                 .map(|(&va, page)| (va, page.clone()))
                 .collect();
@@ -118,9 +182,10 @@ pub(crate) fn copy_pages(from: usize, to: usize, at: usize) -> Copied {
 pub(crate) fn unmap(aspace: usize, base: usize, len: usize) -> bool {
     let unmap = |space: &mut Space| {
         (base..base + len).step_by(PAGE_SIZE_4K).all(|va| {
-            let is_mapped = space.remove(&va).is_some();
-            FREE_PAGES.set(FREE_PAGES.get().saturating_add(is_mapped.into()));
-            is_mapped
+            let page = space.remove(&va);
+            let is_own = page.as_ref().is_some_and(|page| page.shared.is_none());
+            FREE_PAGES.set(FREE_PAGES.get().saturating_add(is_own.into()));
+            page.is_some()
         })
     };
     aside(|| with_space(aspace, unmap)).unwrap_or(false)

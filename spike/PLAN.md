@@ -101,7 +101,7 @@ and this file is updated.
 - M6 gains notes (Plan 9's signals): the interrupt key and `kill` need
   them. M6 is then `rc`, the commands, and boot to a shell.
 - M9 needs the segment device for shared window buffers and FP for user
-  programs (S-4). Unchanged otherwise.
+  programs (S-4, done). Unchanged otherwise.
 - R9O-49 is established and left open (decision 16).
 - No change to the order of M7 to M12.
 

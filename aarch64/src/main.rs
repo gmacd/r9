@@ -15,6 +15,7 @@ mod console;
 mod devcons;
 mod deviceutil;
 mod display;
+mod fp;
 mod gic;
 mod io;
 mod kmem;
@@ -26,6 +27,7 @@ mod param;
 mod pcie;
 mod pre_mmu;
 mod psci;
+mod ramfb;
 mod reg;
 mod registers;
 mod rp1;
@@ -250,6 +252,9 @@ const INIT_OK: &str = "init: halt";
 /// that ended in any other way, killed or by a failed check, may leave
 /// children and files behind, so then the one line `init died: <reason>` is
 /// all there is.
+///
+/// This is not inlined, because what it loads is large for the caller's stack frame.
+#[inline(never)]
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
@@ -601,11 +606,6 @@ const USER_CODE_BADSYS: &[u8] = &[0xe8, 0x7c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4
 /// a store to the process's own text page, which is read-only to it.
 const USER_CODE_WRITE: &[u8] = &[0x20, 0x00, 0xa0, 0xd2, 0x00, 0x00, 0x00, 0xf9];
 
-/// The user self-test's FP instruction: `fadd s0, s0, s0`, which EL0's
-/// trapped FP ends the process with: EL0 may not use FP, the kernel is
-/// soft-float, and nothing saves FP state across a switch yet.
-const USER_CODE_FP: &[u8] = &[0x00, 0x28, 0x20, 0x1e];
-
 /// The user self-test's reader: `sub x1, sp, #0x2000`, then in a loop
 /// `mov x0, #0`, `mov x2, #0x2000`, `mov x3, #-1`, `mov x8, #8` and `svc #0`,
 /// an 8 KiB `pread` of descriptor 0 at its own offset into the stack.
@@ -726,7 +726,6 @@ fn user_selftest() {
     let badexiter = user_selftest_proc("ubadexit", USER_CODE_EXIT_BAD, None, None);
     let badsyser = user_selftest_proc("ubadsys", USER_CODE_BADSYS, None, None);
     let faultor = user_selftest_proc("ufault", USER_CODE_WRITE, None, None);
-    let floater = user_selftest_proc("ufloat", USER_CODE_FP, None, None);
 
     let (pid, exit_reason) = port::proc::wait(exiter).expect("the exits child died");
     assert_eq!(pid, exiter);
@@ -755,13 +754,6 @@ fn user_selftest() {
     assert!(
         fault_reason.as_str().starts_with("fault: data abort"),
         "user: self-test failed: the text-write process died with {fault_reason}, not a data abort"
-    );
-
-    let (pid, fp_reason) = port::proc::wait(floater).expect("the FP child died");
-    assert_eq!(pid, floater);
-    assert!(
-        fp_reason.as_str() == "fault: FloatSimd",
-        "user: self-test failed: the FP process died with {fp_reason}, not a trapped FP"
     );
 
     kill_and_collect(spinner);

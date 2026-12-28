@@ -44,6 +44,7 @@
 //! - The kept context is the frame the return would have restored.  A call has put
 //!   its result there by then, so the program finds the `interrupted` error of its
 //!   call after the handler, and its error string, which is kept too.
+//! - The floating-point and vector registers are kept and put back with it.
 //! - [`noted`] restores that copy.  The handler is given no address of it, and
 //!   nothing in it is read from user memory, so a program cannot give itself a
 //!   processor state.  The handler starts with the state every program starts with.
@@ -63,7 +64,7 @@
 use alloc::boxed::Box;
 
 use super::*;
-use crate::arch::{self, UserContext};
+use crate::arch::{self, FpState, UserContext};
 use crate::dev::{ERR_BADARG, ERR_NOMEM, ERR_PERM};
 
 /// The number of notes that wait for a process at most.
@@ -152,6 +153,7 @@ pub(crate) struct Notes {
     is_handling: bool,
     current: Note,
     context: UserContext,
+    fp: FpState,
     errstr: ErrStr,
     fatal: Option<Note>,
 }
@@ -169,6 +171,7 @@ impl Notes {
             is_handling: false,
             current: Note::EMPTY,
             context: UserContext::empty(),
+            fp: FpState::new(),
             errstr: ErrStr::new(),
             fatal: None,
         });
@@ -182,6 +185,7 @@ impl Notes {
         self.is_handling = parent.is_handling;
         self.current = parent.current;
         self.context = parent.context;
+        self.fp = parent.fp;
         self.errstr = parent.errstr;
     }
 
@@ -414,6 +418,8 @@ fn enter_handler(frame: usize, handler: usize, note: &Note) {
         notes.current = *note;
         notes.errstr = proc.errstr;
         arch::note_enter(frame, &mut notes.context, handler, at, text.len());
+        arch::fp_save(&mut notes.fp);
+        arch::fp_clear();
     });
 }
 
@@ -429,6 +435,7 @@ pub fn noted(how: u64, frame: usize) -> crate::Result<u64> {
             NCONT => {
                 notes.is_handling = false;
                 proc.errstr = notes.errstr;
+                arch::fp_load(&notes.fp);
                 Ok(Ok(arch::note_leave(frame, &notes.context)))
             }
             NDFLT => Ok(Err(notes.current.reason())),

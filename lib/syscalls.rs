@@ -239,6 +239,17 @@ pub const NOTED: u64 = 27;
 /// sent yet is replaced too, and had 1 to go.
 pub const ALARM: u64 = 28;
 
+/// The number of the `segattach` call: it maps the memory of the file the descriptor
+/// in its first argument names, such as the `data` of a segment of `#g`, and returns
+/// its address, or -1.  The descriptor is open to read, and the memory can be written
+/// when it is open to write too.  The memory stays attached when the descriptor is
+/// closed.  A child has it at the same address, and an exec detaches it.
+pub const SEGATTACH: u64 = 29;
+
+/// The number of the `segdetach` call: it unmaps the attached memory that holds the
+/// address in its first argument, and returns 0 or -1.
+pub const SEGDETACH: u64 = 30;
+
 /// The [`NOTED`] argument that goes on.  The number is Plan 9's.
 pub const NCONT: u64 = 0;
 

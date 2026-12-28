@@ -23,7 +23,6 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
-        proc.state = State::Ready;
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
@@ -48,7 +47,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
-        table.runq.push(pid);
+        table.make_ready(idx);
         pid
     })
 }
@@ -110,7 +109,6 @@ pub fn uproc_args(
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
-        proc.state = State::Ready;
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
         proc.user_entry = Some((entry, sp));
@@ -135,7 +133,7 @@ pub fn uproc_args(
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
-        table.runq.push(pid);
+        table.make_ready(idx);
         pid
     })
 }
@@ -243,7 +241,8 @@ fn copy_aspace(from: AddrSpace) -> Option<AddrSpace> {
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  It has the caller's name and arguments until it execs.  It has the
+/// own.  It shares the memory the caller has attached, at the same addresses.
+/// It has the caller's name and arguments until it execs.  It has the
 /// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
 /// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have
@@ -263,10 +262,11 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let mut groups = Groups::new(flags)?;
     let mut child_notes = Some(note::Notes::new()?);
     let child_aspace = copy_aspace(parent_aspace).ok_or("rfork: cannot copy the address space")?;
+    let mut child_attached = attach::share(parent_aspace, child_aspace)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
-            discard_aspace(child_aspace);
+            attach::discard_child(child_attached, child_aspace);
             return Err("rfork: cannot make the child's saved state");
         }
     };
@@ -296,12 +296,12 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.pid = pid;
         proc.name = name;
         proc.args = args;
-        proc.state = State::Ready;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;
         proc.user_args = None;
         proc.user_state = Some(child_state);
+        crate::arch::fp_save(&mut proc.fp);
         proc.dying = false;
         proc.notes = child_notes.take();
         proc.note_group = note_group;
@@ -314,12 +314,13 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.stack = Some(stack);
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
+        proc.attached = core::mem::take(&mut child_attached);
         proc.cwd = child_cwd.take();
         groups.swap(proc);
         proc.errstr = ErrStr::new();
         crate::arch::context_new(&mut proc.ctx, stack, proc_start);
 
-        table.runq.push(pid);
+        table.make_ready(idx);
         Ok(pid)
     });
     match child {
@@ -327,7 +328,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         Err(err) => {
             drop((groups, child_cwd, child_notes));
             fork_state_free(child_state);
-            discard_aspace(child_aspace);
+            attach::discard_child(child_attached, child_aspace);
             Err(err)
         }
     }

@@ -39,7 +39,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-1 | Messages printed before the console is set up are lost | M3 |
 | S-2 | The page allocator uses memory nodes marked disabled | M3 |
 | S-3 | One raspi4b boot check in forty failed after preemption went in | M4 |
-| S-4 | User programs cannot use FP or SIMD | M9 |
+| S-4 | User programs cannot use FP or SIMD | done |
 | S-5 | exec reads the whole program into one static buffer | done |
 | S-6 | A killed process that is asleep stays asleep | done (M6-T1) |
 | S-7 | rfork copies the address space with interrupts masked | unassigned |

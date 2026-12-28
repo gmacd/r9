@@ -94,6 +94,8 @@ scripts: large fork ok
 scripts: shrunk fork ok
 scripts: stat ok
 scripts: seek ok
+segments: ok
+vectors: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old
@@ -108,6 +110,12 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+fbtext: ok
+fbflip: 30 frames
+flip: ok
+attached screen: ok
+windows: ok
+screentest: drew 1024x768
 statuses: ok
 cons: pid ok
 cons: time ok

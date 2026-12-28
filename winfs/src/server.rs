@@ -1,0 +1,768 @@
+//! The files of the windows, and the reply to each request.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use ninep::msg::{
+    MAXWELEM, NOFID, NOTAG, OEXEC, OREAD, OTRUNC, OWRITE, Qids, R, T, VERSION, max_data,
+    message_len,
+};
+use ninep::{DMDIR, QTDIR, Qid, Stat};
+
+use crate::area::Rect;
+use crate::desk::{Desk, Surface, WINDOWS_MAX};
+use crate::{Memory, Pictures};
+
+/// The largest message the server takes or sends.
+pub const MSIZE: usize = 8192;
+
+/// The smallest limit on messages a client may ask for.
+const MSIZE_MIN: usize = 512;
+
+/// The most fids at once.
+const NFID: usize = 4096;
+
+/// The most flips that wait.  They must leave some of the 32 requests that the kernel
+/// has unanswered at once, for the one that says that their pictures are shown.
+const NWAITING: usize = WINDOWS_MAX;
+
+/// The most bytes of a label.
+const LABEL_MAX: usize = 64;
+
+const HEADER: usize = 7;
+
+const ERR_TAG: &str = "bad tag";
+const ERR_MSIZE: &str = "message size too small";
+const ERR_NOVERSION: &str = "no version agreed";
+const ERR_NOAUTH: &str = "authentication not required";
+const ERR_SPEC: &str = "bad attach specifier";
+const ERR_NOFID: &str = "unknown fid";
+const ERR_FIDUSED: &str = "fid in use";
+const ERR_TOOMANY: &str = "too many fids";
+const ERR_OPEN: &str = "fid already open";
+const ERR_ACCESS: &str = "fid not open for that";
+const ERR_OPENMODE: &str = "bad open mode";
+const ERR_NOENT: &str = "file does not exist";
+const ERR_NOTDIR: &str = "not a directory";
+const ERR_PERM: &str = "permission denied";
+const ERR_INUSE: &str = "file in use";
+const ERR_BADARG: &str = "bad argument";
+const ERR_NOWRITER: &str = "fb is not open for writing";
+const ERR_BUSY: &str = "too many flips wait";
+const ERR_DIROFFSET: &str = "bad offset in directory";
+const ERR_COUNT: &str = "count too small for a directory entry";
+
+/// The files of a window, in the order its directory lists them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Fb,
+    Fbctl,
+    Fbmem,
+    Label,
+    Wctl,
+}
+
+const KINDS: [(Kind, &str, u32); 5] = [
+    (Kind::Fb, "fb", 0o666),
+    (Kind::Fbctl, "fbctl", 0o666),
+    (Kind::Fbmem, "fbmem", 0o444),
+    (Kind::Label, "label", 0o666),
+    (Kind::Wctl, "wctl", 0o666),
+];
+
+/// A file or directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Node {
+    /// The directory of all windows.
+    Root,
+    /// The directory with `frame`, for the process that flips the screen.
+    Pace,
+    Frame,
+    /// The directory of a window.
+    Window(u32),
+    File(u32, Kind),
+}
+
+impl Node {
+    fn qid(self) -> Qid {
+        let (path, ty) = match self {
+            Node::Root => (0, QTDIR),
+            Node::Pace => (1, QTDIR),
+            Node::Frame => (2, 0),
+            Node::Window(id) => (u64::from(id) << 4, QTDIR),
+            Node::File(id, kind) => (u64::from(id) << 4 | (kind as u64 + 1), 0),
+        };
+        Qid { path, version: 0, ty }
+    }
+
+    fn is_dir(self) -> bool {
+        self.qid().is_dir()
+    }
+
+    fn window(self) -> Option<u32> {
+        match self {
+            Node::Window(id) | Node::File(id, _) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Fid {
+    node: Node,
+    /// The window that this came from the attach of, and that lives as long as such a
+    /// fid does.
+    owned: Option<u32>,
+    mode: Option<u8>,
+    /// Where the last read of a directory ended, in bytes and in files.
+    offset: u64,
+    index: usize,
+}
+
+/// A flip whose reply waits.
+struct Flip {
+    tag: u16,
+    window: u32,
+    /// The bytes of the message.
+    count: u32,
+    /// Whether its picture is in the frame that is on its way to the screen.
+    is_drawn: bool,
+}
+
+/// The server of one connection and the windows.
+pub struct Server<M: Memory> {
+    desk: Desk<M>,
+    fids: BTreeMap<u32, Fid>,
+    msize: usize,
+    has_version: bool,
+    /// The fid that has each window's `fb` open for writing.
+    writers: BTreeMap<u32, u32>,
+    /// The windows whose memory a program may have.
+    given: Vec<u32>,
+    flips: Vec<Flip>,
+    /// The tag of the read of `frame`, when it waits.
+    pace: Option<u16>,
+    has_pace: bool,
+    is_over: bool,
+}
+
+impl<M: Memory> Server<M> {
+    /// A server without windows, for a screen of `width` by `height` pixels.
+    pub fn new(memory: M, width: usize, height: usize) -> Server<M> {
+        Server {
+            desk: Desk::new(memory, width, height),
+            fids: BTreeMap::new(),
+            msize: MSIZE,
+            has_version: false,
+            writers: BTreeMap::new(),
+            given: Vec::new(),
+            flips: Vec::new(),
+            pace: None,
+            has_pace: false,
+            is_over: false,
+        }
+    }
+
+    /// The most bytes of the next message, either way.
+    pub fn msize(&self) -> usize {
+        self.msize
+    }
+
+    /// Whether the process that flips the screen has gone, and with it all use of this.
+    pub fn is_over(&self) -> bool {
+        self.is_over
+    }
+
+    /// Take the request `message`, and add the replies there are now to `out`, one after
+    /// the other.  Fails only when `message` is not the length it says.
+    pub fn request(&mut self, message: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if message_len(message)? != message.len() {
+            return Err(ninep::ERR_BADLEN);
+        }
+        let tag = u16::from_le_bytes([message[HEADER - 2], message[HEADER - 1]]);
+        let mut data = Vec::new();
+        let answer = match T::decode(message) {
+            Ok((tag, request)) => self.answer(tag, &request, &mut data, out),
+            Err(name) => Err(name),
+        };
+        match answer {
+            Ok(Some(reply)) => put(tag, &reply, out),
+            Ok(None) => {}
+            Err(name) => put(tag, &R::Error { name }, out),
+        }
+        Ok(())
+    }
+
+    /// Whether [`compose`](Server::compose) has something to do.  While it does not, and
+    /// no request comes, nothing changes.
+    pub fn is_due(&self) -> bool {
+        self.pace.is_some() && (self.desk.is_damaged() || self.flips.iter().any(|f| !f.is_drawn))
+    }
+
+    /// Draw the next frame on `surface`, the screen's hidden buffer, and add the reply
+    /// that has it shown to `out`.  The buffer must not be drawn in again before the
+    /// next time.
+    pub fn compose(&mut self, surface: &mut impl Surface, out: &mut Vec<u8>) {
+        if let Some(tag) = self.pace.take() {
+            self.desk.compose(surface);
+            self.flips.iter_mut().for_each(|flip| flip.is_drawn = true);
+            put(tag, &R::Read { data: b"frame\n" }, out);
+        }
+    }
+
+    /// The frame on its way is on the screen: answer the flips in it.
+    fn shown(&mut self, out: &mut Vec<u8>) {
+        self.flips.retain(|flip| {
+            if flip.is_drawn {
+                put(flip.tag, &R::Write { count: flip.count }, out);
+            }
+            !flip.is_drawn
+        });
+    }
+
+    /// The reply to `request`, or none when it waits.  What a read gives is put in `data`,
+    /// and replies to others that waited go to `out`.
+    fn answer<'a>(
+        &mut self,
+        tag: u16,
+        request: &T<'_>,
+        data: &'a mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<R<'a>>, &'static str> {
+        if tag == NOTAG && !matches!(request, T::Version { .. }) {
+            return Err(ERR_TAG);
+        }
+        let reply = match *request {
+            T::Version { msize, version } => self.version(msize, version, out)?,
+            T::Auth { .. } => return Err(ERR_NOAUTH),
+            T::Attach { fid, afid, aname, .. } => self.attach(fid, afid, aname)?,
+            T::Flush { oldtag } => self.flush(oldtag, out),
+            T::Walk { fid, newfid, ref names } => self.walk(fid, newfid, names.as_slice())?,
+            T::Open { fid, mode } => self.open(fid, mode)?,
+            T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM),
+            T::Read { fid, offset, count } => {
+                let count = count.min(max_data(self.msize as u32)) as usize;
+                if self.open_fid(fid, OWRITE)?.node == Node::Frame {
+                    if self.pace.is_some() {
+                        return Err(ERR_INUSE);
+                    }
+                    self.pace = Some(tag);
+                    return Ok(None);
+                }
+                self.read(fid, offset, count, data)?;
+                R::Read { data }
+            }
+            T::Write { fid, offset, data } => return self.write(tag, fid, offset, data, out),
+            T::Clunk { fid } => {
+                self.close(fid, out)?;
+                R::Clunk
+            }
+            T::Remove { fid } => {
+                self.close(fid, out)?;
+                return Err(ERR_PERM);
+            }
+            T::Stat { fid } => {
+                let node = self.fid(fid)?.node;
+                self.stat(node, |stat| stat.encode_to(data))??;
+                R::Stat { stat: Stat::decode(data)? }
+            }
+        };
+        Ok(Some(reply))
+    }
+
+    fn fid(&self, fid: u32) -> Result<Fid, &'static str> {
+        self.fids.get(&fid).copied().ok_or(ERR_NOFID)
+    }
+
+    fn closed_fid(&self, fid: u32) -> Result<Fid, &'static str> {
+        let fid = self.fid(fid)?;
+        if fid.mode.is_some() { Err(ERR_OPEN) } else { Ok(fid) }
+    }
+
+    /// The open `fid`, which must not be open in the mode `not`.
+    fn open_fid(&self, fid: u32, not: u8) -> Result<Fid, &'static str> {
+        let fid = self.fid(fid)?;
+        match fid.mode {
+            Some(mode) if mode & 3 != not => Ok(fid),
+            _ => Err(ERR_ACCESS),
+        }
+    }
+
+    fn check_new_fid(&self, fid: u32) -> Result<(), &'static str> {
+        if fid == NOFID || self.fids.contains_key(&fid) {
+            return Err(ERR_FIDUSED);
+        }
+        if self.fids.len() >= NFID { Err(ERR_TOOMANY) } else { Ok(()) }
+    }
+
+    /// Start again with no fids and no requests, none of which is answered.
+    fn version(
+        &mut self,
+        msize: u32,
+        version: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<R<'static>, &'static str> {
+        self.flips.clear();
+        while let Some((&fid, _)) = self.fids.first_key_value() {
+            self.close(fid, out)?;
+        }
+        (self.has_version, self.msize, self.pace) = (false, MSIZE, None);
+        let msize = MSIZE.min(msize as usize);
+        if version != VERSION {
+            return Ok(R::Version { msize: msize as u32, version: "unknown" });
+        }
+        if msize < MSIZE_MIN {
+            return Err(ERR_MSIZE);
+        }
+        (self.has_version, self.msize) = (true, msize);
+        Ok(R::Version { msize: msize as u32, version: VERSION })
+    }
+
+    /// Attach the tree that `spec` asks for, which may be a new window.
+    fn attach(&mut self, fid: u32, afid: u32, spec: &str) -> Result<R<'static>, &'static str> {
+        if !self.has_version {
+            return Err(ERR_NOVERSION);
+        }
+        if afid != NOFID {
+            return Err(ERR_NOAUTH);
+        }
+        self.check_new_fid(fid)?;
+        let (node, owned) = match spec.trim().split_once(' ').unwrap_or((spec.trim(), "")) {
+            ("", _) => (Node::Root, None),
+            ("frame", "") if self.has_pace => return Err(ERR_INUSE),
+            ("frame", "") => {
+                self.has_pace = true;
+                (Node::Pace, None)
+            }
+            ("new", options) => {
+                let (area, label) = parse_options(options)?;
+                let id = self.desk.make(area, label)?;
+                (Node::Window(id), Some(id))
+            }
+            _ => return Err(ERR_SPEC),
+        };
+        self.fids.insert(fid, Fid { node, owned, mode: None, offset: 0, index: 0 });
+        Ok(R::Attach { qid: node.qid() })
+    }
+
+    /// Forget the request `tag`.  A flip has been done already, so it is answered as if
+    /// its picture were on the screen: the program must not do it again.
+    fn flush(&mut self, tag: u16, out: &mut Vec<u8>) -> R<'static> {
+        if self.pace == Some(tag) {
+            self.pace = None;
+        }
+        if let Some(at) = self.flips.iter().position(|flip| flip.tag == tag) {
+            let flip = self.flips.remove(at);
+            put(tag, &R::Write { count: flip.count }, out);
+        }
+        R::Flush
+    }
+
+    fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<R<'static>, &'static str> {
+        let from = self.closed_fid(fid)?;
+        if newfid != fid {
+            self.check_new_fid(newfid)?;
+        }
+        let mut node = from.node;
+        let mut qids = [Qid::default(); MAXWELEM];
+        let mut walked = 0;
+        for name in names {
+            match self.step(&from, node, name) {
+                Ok(next) => node = next,
+                Err(err) if walked == 0 => return Err(err),
+                Err(_) => break,
+            }
+            qids[walked] = node.qid();
+            walked += 1;
+        }
+        if walked == names.len() {
+            self.fids.insert(newfid, Fid { node, ..from });
+        }
+        Ok(R::Walk { qids: Qids::new(&qids[..walked])? })
+    }
+
+    /// The file `name` of the directory `node`, in the tree that `from` is in.
+    fn step(&self, from: &Fid, node: Node, name: &str) -> Result<Node, &'static str> {
+        match (node, name) {
+            (Node::Window(_), "..") if from.owned.is_none() => Ok(Node::Root),
+            (dir, "..") if dir.is_dir() => Ok(dir),
+            (Node::Root, _) => {
+                let id = name.parse().map_err(|_| ERR_NOENT)?;
+                self.desk.window(id).map_err(|_| ERR_NOENT)?;
+                Ok(Node::Window(id))
+            }
+            (Node::Pace, "frame") => Ok(Node::Frame),
+            (Node::Window(id), _) => {
+                self.desk.window(id)?;
+                let kind = KINDS.iter().find(|(_, known, _)| *known == name).ok_or(ERR_NOENT)?;
+                Ok(Node::File(id, kind.0))
+            }
+            (dir, _) => Err(if dir.is_dir() { ERR_NOENT } else { ERR_NOTDIR }),
+        }
+    }
+
+    fn open(&mut self, fid: u32, mode: u8) -> Result<R<'static>, &'static str> {
+        let Fid { node, .. } = self.closed_fid(fid)?;
+        if let Some(id) = node.window() {
+            self.desk.window(id)?;
+        }
+        let access = mode & 3;
+        if mode & !(3 | OTRUNC) != 0 || access == OEXEC {
+            return Err(ERR_OPENMODE);
+        }
+        let is_read_only = node.is_dir() || matches!(node, Node::File(_, Kind::Fbmem));
+        if is_read_only && mode != OREAD {
+            return Err(ERR_PERM);
+        }
+        if let Node::File(id, Kind::Fb) = node
+            && access != OREAD
+        {
+            if self.writers.contains_key(&id) {
+                return Err(ERR_INUSE);
+            }
+            if self.given.contains(&id) || self.desk.window(id)?.pictures.path().is_empty() {
+                self.desk.renew(id)?;
+                self.given.retain(|&given| given != id);
+            }
+            self.writers.insert(id, fid);
+        }
+        self.fids.get_mut(&fid).ok_or(ERR_NOFID)?.mode = Some(mode);
+        Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
+    }
+
+    /// Let go of `fid`, and of its window when it was the last that owned it.
+    fn close(&mut self, fid: u32, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let closed = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
+        if let Some(id) = closed.node.window()
+            && self.writers.get(&id) == Some(&fid)
+        {
+            self.writers.remove(&id);
+            let _ = self.desk.set_double(id, false);
+        }
+        if let Some(id) = closed.owned
+            && !self.fids.values().any(|other| other.owned == Some(id))
+        {
+            self.remove(id, out);
+        }
+        let is_pace = |node| matches!(node, Node::Pace | Node::Frame);
+        if is_pace(closed.node) && !self.fids.values().any(|other| is_pace(other.node)) {
+            self.is_over = true;
+        }
+        Ok(())
+    }
+
+    /// Remove the window `id`, if it is still there, and answer its flip, if one waits.
+    fn remove(&mut self, id: u32, out: &mut Vec<u8>) {
+        if let Some(at) = self.flips.iter().position(|flip| flip.window == id) {
+            let flip = self.flips.remove(at);
+            put(flip.tag, &R::Write { count: flip.count }, out);
+        }
+        let _ = self.desk.remove(id);
+        self.writers.remove(&id);
+        self.given.retain(|&given| given != id);
+    }
+
+    /// Put up to `count` bytes of `fid` from `offset` on in `data`.
+    fn read(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        count: usize,
+        data: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let Fid { node, .. } = self.open_fid(fid, OWRITE)?;
+        let Node::File(id, kind) = node else {
+            return self.read_dir(fid, offset, count, data);
+        };
+        let window = self.desk.window(id)?;
+        if kind == Kind::Fb {
+            let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(window.picture_len());
+            data.resize(count.min(window.picture_len() - offset), 0);
+            window.pictures.read(window.start() + offset, data);
+            return Ok(());
+        }
+        let text = self.text(id, kind)?;
+        if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
+            self.given.push(id);
+        }
+        let text = text.as_bytes();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(text.len());
+        data.extend_from_slice(&text[start..text.len().min(start.saturating_add(count))]);
+        Ok(())
+    }
+
+    /// What the file `kind` of the window `id` says, for all but `fb`.
+    fn text(&self, id: u32, kind: Kind) -> Result<String, &'static str> {
+        let window = self.desk.window(id)?;
+        let (width, height) = (window.area.width(), window.area.height());
+        Ok(match kind {
+            Kind::Fb => String::new(),
+            Kind::Fbctl => {
+                format!("{width} {height} {} x8r8g8b8 {}\n", window.pitch(), window.start())
+            }
+            Kind::Fbmem => match window.pictures.path() {
+                "" => String::new(),
+                path => format!("{path}\n"),
+            },
+            Kind::Label => format!("{}\n", window.label),
+            Kind::Wctl => {
+                let state = if window.is_hidden { "hidden" } else { "visible" };
+                format!("{} {} {width} {height} {state}\n", window.area.left, window.area.top)
+            }
+        })
+    }
+
+    /// Give `with` the record of `node`.
+    fn stat<X>(&self, node: Node, with: impl FnOnce(&Record) -> X) -> Result<X, &'static str> {
+        let (name, mode, length) = match node {
+            Node::Root | Node::Pace => ("/".into(), 0o555, 0),
+            Node::Frame => ("frame".into(), 0o600, 0),
+            Node::Window(id) => {
+                self.desk.window(id)?;
+                (format!("{id}"), 0o555, 0)
+            }
+            Node::File(id, kind) => {
+                let (_, name, mode) = KINDS[kind as usize];
+                let length = match kind {
+                    Kind::Fb => self.desk.window(id)?.picture_len(),
+                    _ => self.text(id, kind)?.len(),
+                };
+                (name.into(), mode, length as u64)
+            }
+        };
+        Ok(with(&Record { qid: node.qid(), name, mode, length }))
+    }
+
+    /// Put whole records of the directory `fid` in `data`.
+    fn read_dir(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        count: usize,
+        data: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let mut dir = self.fid(fid)?;
+        if offset == 0 {
+            (dir.offset, dir.index) = (0, 0);
+        }
+        if offset != dir.offset {
+            return Err(ERR_DIROFFSET);
+        }
+        let mut record = Vec::new();
+        while let Some(node) = self.child(dir.node, dir.index)? {
+            record.clear();
+            self.stat(node, |stat| stat.encode_to(&mut record))??;
+            if data.len() + record.len() > count {
+                if data.is_empty() {
+                    return Err(ERR_COUNT);
+                }
+                break;
+            }
+            data.extend_from_slice(&record);
+            dir.index += 1;
+        }
+        dir.offset += data.len() as u64;
+        self.fids.insert(fid, dir);
+        Ok(())
+    }
+
+    /// The file number `index` of the directory `dir`.
+    fn child(&self, dir: Node, index: usize) -> Result<Option<Node>, &'static str> {
+        Ok(match dir {
+            Node::Root => {
+                let mut ids: Vec<_> = self.desk.windows().iter().map(|window| window.id).collect();
+                ids.sort_unstable();
+                ids.get(index).map(|&id| Node::Window(id))
+            }
+            Node::Pace => (index == 0).then_some(Node::Frame),
+            Node::Window(id) => {
+                self.desk.window(id)?;
+                KINDS.get(index).map(|&(kind, ..)| Node::File(id, kind))
+            }
+            _ => None,
+        })
+    }
+
+    fn write(
+        &mut self,
+        tag: u16,
+        fid: u32,
+        offset: u64,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<R<'static>>, &'static str> {
+        let Fid { node, .. } = self.open_fid(fid, OREAD)?;
+        let count = data.len() as u32;
+        let done = Ok(Some(R::Write { count }));
+        let Node::File(id, kind) = node else {
+            if data.trim_ascii_end() != b"shown" {
+                return Err(ERR_BADARG);
+            }
+            self.shown(out);
+            return done;
+        };
+        if kind == Kind::Fb {
+            let offset = usize::try_from(offset).map_err(|_| ERR_BADARG)?;
+            let count = self.desk.write(id, offset, data)?;
+            if count == 0 && !data.is_empty() {
+                return Err(ERR_BADARG);
+            }
+            return Ok(Some(R::Write { count: count as u32 }));
+        }
+        let text = core::str::from_utf8(data).map_err(|_| ERR_BADARG)?;
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        match kind {
+            Kind::Fbctl => {
+                if self.draw_control(id, text)? {
+                    self.flips.push(Flip { tag, window: id, count, is_drawn: false });
+                    return Ok(None);
+                }
+            }
+            Kind::Label => self.desk.set_label(id, check_label(text)?)?,
+            Kind::Wctl => self.window_control(id, text, out)?,
+            Kind::Fb | Kind::Fbmem => return Err(ERR_PERM),
+        }
+        done
+    }
+
+    /// Do what `message` to `fbctl` asks, and return whether it was a flip.
+    fn draw_control(&mut self, id: u32, message: &str) -> Result<bool, &'static str> {
+        let area = self.desk.window(id)?.area;
+        if !self.writers.contains_key(&id) {
+            return Err(ERR_NOWRITER);
+        }
+        if message == "double" {
+            self.desk.set_double(id, true)?;
+            return Ok(false);
+        }
+        let part = match message.strip_prefix("flip") {
+            Some("") => None,
+            Some(numbers) => {
+                let part = parse_area(numbers.strip_prefix(' ').ok_or(ERR_BADARG)?)?;
+                let whole = Rect::new(0, 0, area.width(), area.height());
+                if part.is_empty() || !whole.holds(&part) {
+                    return Err(ERR_BADARG);
+                }
+                Some(part)
+            }
+            None => return Err(ERR_BADARG),
+        };
+        let is_waiting = self.flips.iter().any(|flip| flip.window == id);
+        if is_waiting || self.flips.len() >= NWAITING {
+            return Err(ERR_BUSY);
+        }
+        self.desk.flip(id, part)?;
+        Ok(true)
+    }
+
+    /// Do what `message` to `wctl` asks.
+    fn window_control(
+        &mut self,
+        id: u32,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let mut words = message.split_ascii_whitespace();
+        let command = words.next().unwrap_or("");
+        let numbers: Result<Vec<i32>, _> = words.map(str::parse).collect();
+        match (command, &numbers.map_err(|_| ERR_BADARG)?[..]) {
+            ("move", &[x, y]) => self.desk.move_to(id, x, y),
+            ("top", []) => self.desk.restack(id, true),
+            ("bottom", []) => self.desk.restack(id, false),
+            ("hide", []) => self.desk.set_hidden(id, true),
+            ("unhide", []) => self.desk.set_hidden(id, false),
+            ("delete", []) => {
+                self.desk.window(id)?;
+                self.remove(id, out);
+                Ok(())
+            }
+            _ => Err(ERR_BADARG),
+        }
+    }
+}
+
+/// What a stat says, with its own name.
+struct Record {
+    qid: Qid,
+    name: String,
+    mode: u32,
+    length: u64,
+}
+
+impl Record {
+    /// Add the record as it is on the wire to `data`.
+    fn encode_to(&self, data: &mut Vec<u8>) -> Result<(), &'static str> {
+        let stat = Stat {
+            ty: 0,
+            dev: 0,
+            qid: self.qid,
+            mode: self.mode | if self.qid.is_dir() { DMDIR } else { 0 },
+            atime: 0,
+            mtime: 0,
+            length: self.length,
+            name: &self.name,
+            uid: "wsys",
+            gid: "wsys",
+            muid: "wsys",
+        };
+        let start = data.len();
+        data.resize(start + stat.encoded_len()?, 0);
+        stat.encode(&mut data[start..]).map(drop)
+    }
+}
+
+/// Add the message `reply` to `out`.
+fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + MSIZE, 0);
+    let len = reply
+        .encode(tag, &mut out[start..])
+        .or_else(|name| R::Error { name }.encode(tag, &mut out[start..]));
+    out.truncate(start + len.unwrap_or(0));
+}
+
+/// The place and the label in the options of a new window.
+fn parse_options(mut options: &str) -> Result<(Option<Rect>, &str), &'static str> {
+    let (mut area, mut label) = (None, "window");
+    loop {
+        options = options.trim();
+        match options.split_once(' ') {
+            Some(("-r", rest)) => {
+                let end = rest.match_indices(' ').nth(3).map_or(rest.len(), |(at, _)| at);
+                area = Some(parse_area(&rest[..end])?);
+                options = &rest[end..];
+            }
+            Some(("-l", rest)) => {
+                label = check_label(rest.trim())?;
+                options = "";
+            }
+            None if options == "-l" => return Ok((area, "")),
+            _ if options.is_empty() => return Ok((area, label)),
+            _ => return Err(ERR_SPEC),
+        }
+    }
+}
+
+/// The rectangle `x y width height`, whose sides are not negative.
+fn parse_area(text: &str) -> Result<Rect, &'static str> {
+    let mut words = text.split(' ').map(|word| word.parse::<i32>().map_err(|_| ERR_BADARG));
+    let mut next = || words.next().unwrap_or(Err(ERR_BADARG));
+    let (x, y, width, height) = (next()?, next()?, next()?, next()?);
+    let is_right = width >= 0
+        && height >= 0
+        && x.checked_add(width).is_some()
+        && y.checked_add(height).is_some();
+    if is_right && words.next().is_none() {
+        Ok(Rect::new(x, y, width, height))
+    } else {
+        Err(ERR_BADARG)
+    }
+}
+
+/// `label`, if it can be one.
+fn check_label(label: &str) -> Result<&str, &'static str> {
+    let is_right = label.len() <= LABEL_MAX && !label.chars().any(char::is_control);
+    if is_right { Ok(label) } else { Err(ERR_BADARG) }
+}

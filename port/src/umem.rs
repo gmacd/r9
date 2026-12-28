@@ -11,7 +11,7 @@
 //! address space loaded.
 
 use crate::proc;
-use crate::segment::{Segments, UZERO};
+use crate::segment::{Segment, UZERO};
 
 /// Copy `dst.len()` bytes of user memory at `user_addr` into `dst`: the
 /// whole range is checked against the calling process's segments before
@@ -19,7 +19,7 @@ use crate::segment::{Segments, UZERO};
 /// segments is refused.  Reads need no permission: every mapped user page
 /// is readable.
 pub fn copy_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
-    check_range(&proc::current_segments(), user_addr, dst.len(), false)?;
+    check_current(user_addr, dst.len(), false)?;
     if dst.is_empty() {
         return Ok(());
     }
@@ -36,7 +36,7 @@ pub fn copy_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
 /// before the first byte is written, so a write to a text segment is
 /// refused.  A range that wraps or falls outside the segments is refused.
 pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
-    check_range(&proc::current_segments(), user_addr, src.len(), true)?;
+    check_current(user_addr, src.len(), true)?;
     if src.is_empty() {
         return Ok(());
     }
@@ -57,15 +57,25 @@ pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
 /// writes: a buffer that fails this check fails the copy-out that follows
 /// it too.
 pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
-    check_range(&proc::current_segments(), user_addr, len, true)
+    check_current(user_addr, len, true)
+}
+
+/// [`check_range`] with the segments of the calling process.
+fn check_current(addr: usize, len: usize, write: bool) -> crate::Result<()> {
+    proc::with_layout(|layout| check_range(|at| layout.find(at), addr, len, write))
 }
 
 /// Whether `[addr, addr + len)` passes the check: the range does not wrap or
 /// start below [`UZERO`], whatever the segments say,
-/// every address of it lies in one of `segments`, and `write` asks that
+/// `find` gives a segment for every address of it, and `write` asks that
 /// every segment the range touches allows writes, which text does not.  A
 /// zero length touches no address and passes wherever it sits.
-fn check_range(segments: &Segments, addr: usize, len: usize, write: bool) -> crate::Result<()> {
+fn check_range<'a>(
+    find: impl Fn(usize) -> Option<&'a Segment>,
+    addr: usize,
+    len: usize,
+    write: bool,
+) -> crate::Result<()> {
     if len == 0 {
         return Ok(());
     }
@@ -75,7 +85,7 @@ fn check_range(segments: &Segments, addr: usize, len: usize, write: bool) -> cra
     }
     let mut pos = addr;
     while pos < end {
-        let seg = segments.find(pos).ok_or("umem: address outside segments")?;
+        let seg = find(pos).ok_or("umem: address outside segments")?;
         if write && !seg.perms.write {
             return Err("umem: segment is not writable");
         }
@@ -87,7 +97,11 @@ fn check_range(segments: &Segments, addr: usize, len: usize, write: bool) -> cra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::{Kind, Perms, Segment};
+    use crate::segment::{Kind, Perms, Segments};
+
+    fn check_range(segs: &Segments, addr: usize, len: usize, write: bool) -> crate::Result<()> {
+        super::check_range(|at| segs.find(at), addr, len, write)
+    }
 
     /// The segments the range checks run against: a text page at 0x1_1000
     /// and a data page right above it, the two adjacent segments a range

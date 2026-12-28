@@ -51,9 +51,10 @@ qemu_args() {
 }
 
 cd "$root"
+# virt-8g is the machine without a screen.
 if [ "$machine" = virt-8g ]; then
     args=$(qemu_args virt) || exit 1
-    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/')
+    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//')
 else
     args=$(qemu_args "$machine") || exit 1
     set -- $args

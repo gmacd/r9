@@ -39,7 +39,10 @@ mod interrupt;
 mod notes;
 mod ramfs;
 mod scripts;
+mod segments;
 mod shell;
+mod vectors;
+mod windows;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -126,7 +129,7 @@ const DEV_FILES: [&str; 11] =
     ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 33] = [
+const BOOT_PROGRAMS: [&str; 35] = [
     "basename",
     "bind",
     "cat",
@@ -160,6 +163,8 @@ const BOOT_PROGRAMS: [&str; 33] = [
     "touch",
     "unmount",
     "wc",
+    "window",
+    "wsys",
 ];
 
 /// The records of the union of `/boot/bin` and `/dev`.
@@ -188,6 +193,9 @@ const LEFT_PAUSE_MS: u64 = 10;
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    if libr9::args().any(|arg| arg == vectors::NEW) {
+        vectors::check_new();
+    }
     if let Some(dir) = libr9::flags().operands().next() {
         commands::check_in(dir);
         libr9::println!("selftest: commands ok in {dir}");
@@ -273,6 +281,8 @@ fn check_all() {
     disk::check();
     shell::check();
     scripts::check();
+    segments::check();
+    vectors::check();
     check_namespace();
     check_watchdog();
     check_pci();
@@ -1751,6 +1761,7 @@ fn check_screen() {
         }
         run("/boot/bin/fbtext", &[], "no screen");
         run("/boot/bin/fbflip", &["30"], "no screen");
+        run("/boot/bin/wsys", &[], "no screen");
         return run("/boot/bin/screentest", &[], "no screen");
     };
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
@@ -1762,6 +1773,8 @@ fn check_screen() {
     check_text(&screen);
     run("/boot/bin/fbflip", &["30"], "");
     check_flip();
+    segments::check_screen(&screen);
+    windows::check(&screen);
     run("/boot/bin/screentest", &[], "");
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("selftest: /dev/fb stayed open after screentest")

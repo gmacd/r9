@@ -31,7 +31,10 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// release of its current directory or of a mount in the tree it serves finds
 /// the connection gone, where it would otherwise wait for an answer from the
 /// process that is making it.
+///
+/// What shared memory it has goes before all that, since a close may wait.
 pub(super) fn close_files(pid: Pid) {
+    attach::detach_all(pid);
     let (notes, files) = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");
         let proc = &mut table.procs[idx];
@@ -62,6 +65,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].ns.is_none()
             && table.procs[idx].env.is_none()
             && table.procs[idx].notes.is_none()
+            && table.procs[idx].attached.is_empty()
     );
     table.procs[idx].reason = reason;
     free_children(table, pid);

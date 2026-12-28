@@ -32,7 +32,7 @@ SPSR_EL2_I			= (1<<7)		// IRQ
 SPSR_EL2_A			= (1<<8)		// SError
 SPSR_EL2_D			= (1<<9)		// Debug exception
 
-CPACR_EL1_FPEN			= (1<<20)		// Trap FPU instr at EL0, allow at EL1
+CPACR_EL1_FPEN			= (3<<20)		// Allow FPU instr at EL0 and EL1
 
 SCTLR_EL1_I			= (1 << 12)		// Instruction access cacheability
 SCTLR_EL1_C			= (1 << 2)		// Data cacheability
@@ -145,9 +145,8 @@ el2:	// Now in EL2, so prepare jump to EL1
 
 el1:	// In EL1
 
-	// FP is enabled in EL1 and trapped in EL0: user programs are soft
-	// float like the kernel, and nothing saves FP state across a switch
-	// yet, so an FP instruction from EL0 traps and ends the process.
+	// FP is enabled in EL0 for user programs, and in EL1 for fp.rs, which
+	// saves their registers.  Nothing else in the kernel uses FP.
 	ldr	x0, =CPACR_EL1_FPEN
 	msr	cpacr_el1, x0
 

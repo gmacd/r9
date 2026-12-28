@@ -94,6 +94,8 @@ scripts: large fork ok
 scripts: shrunk fork ok
 scripts: stat ok
 scripts: seek ok
+segments: ok
+vectors: ok
 hello from bind
 unmount:  /bin: bad path
 usage: bind [-abc] new old

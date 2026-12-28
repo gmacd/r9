@@ -5,7 +5,7 @@
 //! A space is a slot in a fixed array of root tables; the handle the
 //! portable code carries is the slot number plus one, so it is never the
 //! machine's "no space" value.  The machine owns the root table and every
-//! page mapped in the space.
+//! page mapped in the space, but for those that [`arch_aspace_share`] mapped.
 //!
 //! A user root table is reachable only while it is loaded into TTBR0: the
 //! tables below it are walked recursively through its own recursive entry,
@@ -232,7 +232,8 @@ pub unsafe extern "Rust" fn arch_aspace_map(
 
 /// Unmap the pages of `[base, base + len)` from the space: each leaf entry
 /// is made invalid and its TLB entry invalidated in the order the
-/// architecture requires, and the page is returned to the allocator.
+/// architecture requires, and the page is returned to the allocator unless it
+/// is shared.
 /// Returns `false` when the handle names no space, when `base` or `len` is
 /// not a multiple of [`port::mem::PAGE_SIZE_4K`], or when an entry on the
 /// walk to a page is missing or is not a table: the pages unmapped before
@@ -274,11 +275,77 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: u
             break;
         }
         vmtrait.clear_entry(slot, va);
-        pagealloc::free_physpage(entry.phys_addr()).ok();
+        if !entry.shared() {
+            pagealloc::free_physpage(entry.phys_addr()).ok();
+        }
         va += PAGE_SIZE_4K;
     }
     port::arch::splx(status);
     unmapped
+}
+
+/// Allocate a zeroed page that no space maps, and return its physical address, or
+/// [`port::arch::NO_PAGE`] when there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_alloc() -> u64 {
+    let Ok(page) = pagealloc::allocate_physpage() else {
+        return port::arch::NO_PAGE;
+    };
+    vm::VmTraitImpl {}.clear_unmapped_page(page);
+    page.addr()
+}
+
+/// Return a page [`arch_page_alloc`] gave to the allocator.  One that is free already
+/// was freed by a space that only shared it, which must not go on.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_page_free(page: u64) {
+    let freed = pagealloc::free_physpage(PhysAddr::new(page));
+    freed.expect("aspace: a shared page was already free");
+}
+
+/// Map the `count` pages whose physical addresses are at `pages`, from `base` up in
+/// the space, with `perms`, and mark them as shared, so that the space never frees or
+/// copies them.  A device's memory is uncached, as the kernel maps it.  Fails, with none of them mapped, as [`arch_aspace_map`] does.
+/// Interrupts are masked for as long as it takes.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_share(
+    aspace: usize,
+    base: usize,
+    pages: *const u64,
+    count: usize,
+    perms: port::segment::Perms,
+    is_uncached: bool,
+) -> bool {
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
+        return false;
+    };
+    let end = count.checked_mul(PAGE_SIZE_4K).and_then(|len| base.checked_add(len));
+    let is_user =
+        base >= port::segment::UZERO && end.is_some_and(|end| end <= port::segment::USTKTOP);
+    if !is_user || !base.is_multiple_of(PAGE_SIZE_4K) || perms.exec {
+        return false;
+    }
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    let mut entry = user_entry(perms).with_shared(true).with_page_or_table(true);
+    if is_uncached {
+        entry = entry.with_mair_index(vm::Mair::Uncached);
+    }
+
+    let status = port::arch::splhi();
+    vm::load_user_root(root_pa);
+    record_loaded_root(root_pa);
+    let vmtrait = vm::VmTraitImpl {};
+    let map = |(va, page): (usize, &u64)| {
+        map_user_leaf(va, entry.with_phys_addr(PhysAddr::new(*page)), &vmtrait)
+    };
+    let mapped = (base..).step_by(PAGE_SIZE_4K).zip(pages).take_while(|page| map(*page)).count();
+    if mapped < count {
+        // SAFETY: the handle names a space, and these pages were just mapped in it.
+        unsafe { arch_aspace_unmap(aspace, base, mapped * PAGE_SIZE_4K) };
+    }
+    port::arch::splx(status);
+    mapped == count
 }
 
 /// Walk the user table loaded in TTBR0 to the level-3 entry for `va`, and
@@ -540,7 +607,7 @@ enum Leaf {
 }
 
 /// Find the first page at or above `va`, the address of a page, that the user table
-/// loaded in TTBR0 maps, looking at no more than `left` entries, which this counts
+/// loaded in TTBR0 maps and the space owns, which shared memory is not, looking at no more than `left` entries, which this counts
 /// down.  Fails for an entry that no user space this machine built holds.
 fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
     let mut level = vm::Level::Level0;
@@ -555,7 +622,7 @@ fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
         let table = unsafe { &*(user_table_va(va, level) as *const vm::Table) };
         let entry = table.entries[vm::va_index(va, level)];
         match level.next() {
-            _ if !entry.valid() => {
+            _ if !entry.valid() || (level.next().is_none() && entry.shared()) => {
                 va = (va | ((1 << level_shift(level)) - 1)) + 1;
                 if vm::va_index(va, level) == 0 {
                     level = vm::Level::Level0;
@@ -712,8 +779,8 @@ fn free_user_subtree(
             continue;
         }
         let child_va = va | (index << level_shift(level));
-        if let Some(next) = level.next()
-            && entry.is_table(level)
+        let below = level.next().filter(|_| entry.is_table(level));
+        if let Some(next) = below
             && !free_user_subtree(child_va, next, vmtrait, left)
         {
             return false;
@@ -723,7 +790,9 @@ fn free_user_subtree(
         }
         *left -= 1;
         vmtrait.clear_entry(entry_slot, child_va);
-        pagealloc::free_physpage(entry.phys_addr()).ok();
+        if below.is_some() || !entry.shared() {
+            pagealloc::free_physpage(entry.phys_addr()).ok();
+        }
     }
     true
 }

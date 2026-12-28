@@ -25,6 +25,7 @@ pub mod devpci;
 pub mod devpipe;
 pub mod devproc;
 pub mod devroot;
+pub mod devseg;
 pub mod devsrv;
 pub mod devwd;
 pub mod elf;
@@ -44,6 +45,7 @@ pub mod proc;
 pub mod qlock;
 pub mod screen;
 pub mod segment;
+pub mod shared;
 pub mod sleep;
 pub mod syscall;
 #[cfg(test)]

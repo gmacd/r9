@@ -35,14 +35,13 @@ pub struct Mach {
     pub current: AtomicUsize,
 
     /// Set by the timer tick when the running process has used up its time
-    /// slice, and read by [`crate::proc::preempt_check`] on the IRQ return
-    /// path, which switches to the scheduler when the mark stands.  The
-    /// scheduler clears it when it picks the next process: a mark left
-    /// from when no process ran on this CPU names no process's slice, and
-    /// a newly picked process should run its own slice before the next
-    /// tick marks one due.  Only this CPU's tick sets it and only this
-    /// CPU's scheduler and preempt check touch it, so it is per-CPU state
-    /// and an atomic is enough.
+    /// slice, and by a wake when that one had used up a slice before, and
+    /// read by [`crate::proc::preempt_check`] on the IRQ return path, which
+    /// switches to the scheduler when the mark stands.  The scheduler clears it
+    /// when it picks the next process: a mark left from when no process ran on this
+    /// CPU names no process's slice, and a newly picked process should run its own
+    /// slice before the next tick marks one due.  Only this CPU sets, reads and
+    /// clears it, so it is per-CPU state and an atomic is enough.
     pub preempt_due: AtomicBool,
 
     /// The timer ticks this CPU's running process has run since the last

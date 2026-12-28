@@ -76,6 +76,34 @@ impl UserContext {
     }
 }
 
+/// The floating-point and vector registers of a program.  The kernel is built not to
+/// use them, so while a program runs in the kernel they still hold what is its own.
+/// The layout belongs to the machine.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C, align(16))]
+pub struct FpState([u64; FP_WORDS]);
+
+/// The words of an [`FpState`]: 32 vector registers of 16 bytes, the control register
+/// and the status register.
+const FP_WORDS: usize = 66;
+
+impl FpState {
+    /// What a program starts with: every register zero, which rounds to the nearest
+    /// and traps nothing.
+    pub const fn new() -> FpState {
+        FpState([0; FP_WORDS])
+    }
+}
+
+impl Default for FpState {
+    fn default() -> FpState {
+        FpState::new()
+    }
+}
+
+/// What a program starts with, to load from.
+static NEW_FP_STATE: FpState = FpState::new();
+
 /// How far a call of [`aspace_copy_pages`] came.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Copied {
@@ -114,6 +142,16 @@ unsafe extern "Rust" {
         perms: crate::segment::Perms,
     ) -> bool;
     fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool;
+    fn arch_page_alloc() -> u64;
+    fn arch_page_free(page: u64);
+    fn arch_aspace_share(
+        aspace: usize,
+        base: usize,
+        pages: *const u64,
+        count: usize,
+        perms: crate::segment::Perms,
+        is_uncached: bool,
+    ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied;
     fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
@@ -128,6 +166,8 @@ unsafe extern "Rust" {
     fn arch_user_sp(frame: usize) -> usize;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
+    fn arch_fp_save(state: *mut FpState);
+    fn arch_fp_load(state: *const FpState);
 }
 
 #[cfg(test)]
@@ -141,6 +181,7 @@ std::thread_local! {
     static TEST_PREEMPT: Cell<Option<TestPreempt>> = const { Cell::new(None) };
     static TEST_ENTRY: Cell<Option<std::boxed::Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static TEST_PREEMPTED: Cell<bool> = const { Cell::new(false) };
+    static TEST_FP: Cell<FpState> = const { Cell::new(FpState::new()) };
 }
 
 /// What another process does when it cuts into the code under test, and how
@@ -295,7 +336,33 @@ unsafe fn arch_aspace_map(
 
 #[cfg(test)]
 unsafe fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
     crate::testspace::unmap(aspace, base, len)
+}
+
+#[cfg(test)]
+unsafe fn arch_page_alloc() -> u64 {
+    crate::testspace::page_alloc().unwrap_or(NO_PAGE)
+}
+
+#[cfg(test)]
+unsafe fn arch_page_free(page: u64) {
+    crate::testspace::page_free(page);
+}
+
+#[cfg(test)]
+unsafe fn arch_aspace_share(
+    aspace: usize,
+    base: usize,
+    pages: *const u64,
+    count: usize,
+    perms: crate::segment::Perms,
+    is_uncached: bool,
+) -> bool {
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
+    crate::testspace::share(aspace, base, pages, perms, is_uncached)
 }
 
 #[cfg(test)]
@@ -423,6 +490,31 @@ unsafe fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64 {
 }
 
 #[cfg(test)]
+unsafe fn arch_fp_save(state: *mut FpState) {
+    // SAFETY: the caller's state is writable.
+    unsafe { state.write(TEST_FP.get()) };
+}
+
+#[cfg(test)]
+unsafe fn arch_fp_load(state: *const FpState) {
+    // SAFETY: the caller's state is readable.
+    TEST_FP.set(unsafe { state.read() });
+}
+
+/// Fill the registers this thread's programs compute with, as a program would.
+#[cfg(test)]
+pub(crate) fn set_fp_for_test(word: u64) {
+    TEST_FP.set(FpState([word; FP_WORDS]));
+}
+
+/// What [`set_fp_for_test`] filled the registers with, or `None` when they differ.
+#[cfg(test)]
+pub(crate) fn fp_for_test() -> Option<u64> {
+    let words = TEST_FP.get().0;
+    words.iter().all(|&word| word == words[0]).then_some(words[0])
+}
+
+#[cfg(test)]
 unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
 
 /// Run `f` when this thread next enters a program with [`enter_user_args`],
@@ -543,6 +635,40 @@ pub fn aspace_map(
     unsafe { arch_aspace_map(aspace.0, base, len, perms) }
 }
 
+/// What the machine returns when it has no page.
+pub const NO_PAGE: u64 = u64::MAX;
+
+/// Allocate a zeroed page that belongs to no address space, and return its physical
+/// address, or `None` when there is none left.
+pub fn page_alloc() -> Option<u64> {
+    // SAFETY: the page is the caller's until page_free.
+    let page = unsafe { arch_page_alloc() };
+    (page != NO_PAGE).then_some(page)
+}
+
+/// Free `page`, which [`page_alloc`] gave and no address space maps any more.
+pub fn page_free(page: u64) {
+    // SAFETY: the caller says that nothing uses the page.
+    unsafe { arch_page_free(page) };
+}
+
+/// Map `pages`, which [`page_alloc`] gave or, when `is_uncached`, which are the memory
+/// of a device, one after the other from `base` up in
+/// `aspace`, or map none and return `false` when the machine cannot.  `aspace` doesn't
+/// own them: a copy of it does not have them, and [`aspace_unmap`] and
+/// [`aspace_free`] don't free them.
+pub fn aspace_share(
+    aspace: AddrSpace,
+    base: usize,
+    pages: &[u64],
+    perms: crate::segment::Perms,
+    is_uncached: bool,
+) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed, and the slice
+    // names the pages for the length of the call.
+    unsafe { arch_aspace_share(aspace.0, base, pages.as_ptr(), pages.len(), perms, is_uncached) }
+}
+
 /// Unmap the pages for `[base, base + len)` in `aspace`, or `false` when
 /// the machine cannot unmap the range.
 pub fn aspace_unmap(aspace: AddrSpace, base: usize, len: usize) -> bool {
@@ -560,7 +686,7 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
 }
 
 /// Copy the next pages of `from`, from the address `at` up, into `to`, which has none
-/// there: each is mapped there with the same permissions and holds the same bytes.
+/// there, but for those of [`aspace_share`]: each is mapped there with the same permissions and holds the same bytes.
 /// One call copies a fixed number of pages at most, with interrupts masked, and leaves
 /// `from` loaded.  Nothing may change either space until the last call.  What a call
 /// that fails has copied is in `to`, to be freed with it.
@@ -606,7 +732,7 @@ pub fn aspace_kernel() {
 }
 
 /// Enter the user mode at the user address `entry`, with the user stack
-/// pointer `sp`: interrupts are enabled there and every general register is
+/// pointer `sp`: interrupts are enabled there and every register is
 /// cleared.  This never returns to the caller: the machine runs user code
 /// until an exception takes it back to the kernel, which returns through the
 /// trap frame.
@@ -615,6 +741,7 @@ pub fn aspace_kernel() {
 /// The process's user address space must be the one loaded, and `entry` and
 /// `sp` must name addresses mapped in it.
 pub unsafe fn enter_user(entry: usize, sp: usize) {
+    fp_clear();
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user(entry, sp) };
 }
@@ -622,7 +749,7 @@ pub unsafe fn enter_user(entry: usize, sp: usize) {
 /// Enter the user mode at the user address `entry`, with the user stack
 /// pointer `sp`, starting the program with `argc` arguments: the machine
 /// holds the argument count in x0 and the user address of the (pointer,
-/// length) pair array in x1, and every other general register is cleared.
+/// length) pair array in x1, and every other register is cleared.
 /// This never returns to the caller: the machine runs user code until an
 /// exception takes it back to the kernel, which returns through the trap
 /// frame.
@@ -631,6 +758,7 @@ pub unsafe fn enter_user(entry: usize, sp: usize) {
 /// The process's user address space must be the one loaded, and `entry`,
 /// `sp` and the pair array at `argv` must name addresses mapped in it.
 pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
+    fp_clear();
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user_args(entry, sp, argc, argv) };
 }
@@ -668,6 +796,24 @@ pub fn fork_state_free(handle: usize) {
 pub unsafe fn enter_user_state(handle: usize) {
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user_state(handle) };
+}
+
+/// Copy the running program's floating-point and vector registers to `state`.
+pub fn fp_save(state: &mut FpState) {
+    // SAFETY: the state is the caller's alone.
+    unsafe { arch_fp_save(state) };
+}
+
+/// Have the running program's floating-point and vector registers be `state`.
+pub fn fp_load(state: &FpState) {
+    // SAFETY: the kernel holds nothing in these registers.
+    unsafe { arch_fp_load(state) };
+}
+
+/// Have the running program's floating-point and vector registers be those a program
+/// starts with.
+pub fn fp_clear() {
+    fp_load(&NEW_FP_STATE);
 }
 
 /// The user stack pointer in `frame`, the machine's handle to the trap frame of the

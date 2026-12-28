@@ -94,6 +94,7 @@ dependencies = [
 name = "fbtext"
 version = "0.1.0"
 dependencies = [
+ "font",
  "libr9",
 ]
 
@@ -103,6 +104,10 @@ version = "0.1.0"
 dependencies = [
  "ninep",
 ]
+
+[[package]]
+name = "font"
+version = "0.1.0"
 
 [[package]]
 name = "grep"
@@ -309,4 +314,27 @@ name = "wc"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "window"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "winfs"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "ninep",
+]
+
+[[package]]
+name = "wsys"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "winfs",
 ]

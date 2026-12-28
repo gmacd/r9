@@ -128,6 +128,50 @@ fn a_handled_note_goes_back_to_what_it_interrupted() {
     assert_eq!(status_for_test(me), None);
 }
 
+/// A handler starts with its floating-point registers clean and the program goes on with
+/// its own, and a child made in the handler goes back to what its parent's had.
+#[test]
+fn a_note_keeps_the_fp_registers() {
+    use crate::arch::{fp_for_test, set_fp_for_test};
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(1024);
+    let me = start(&mut page);
+    call(NOTIFY, HANDLER);
+    note(me, "interrupt");
+    set_fp_for_test(7);
+    let mut frame = program_in(&mut page);
+    go_back(&mut frame);
+    assert_eq!(fp_for_test(), Some(0));
+
+    set_fp_for_test(8);
+    let child = fork(0);
+    assert_eq!(fp_for_test(), Some(8));
+    for pid in [me, child] {
+        set_running(pid);
+        set_fp_for_test(9);
+        let mut frame = frame;
+        assert_ne!(noted_call(&mut frame, NCONT), ERR);
+        assert_eq!(fp_for_test(), Some(7));
+    }
+}
+
+/// A program starts with its floating-point registers clean, whatever had them before.
+#[test]
+fn a_new_program_has_clean_fp_registers() {
+    use crate::arch::{enter_user, enter_user_args, fp_for_test, set_fp_for_test};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let _lock = crate::proc::lock_for_test();
+    // SAFETY: in a test these enter nothing.
+    let enter = || unsafe { enter_user(0, 0) };
+    // SAFETY: as above.
+    let enter_args = || unsafe { enter_user_args(0, 0, 0, 0) };
+    for start in [&enter as &dyn Fn(), &enter_args] {
+        set_fp_for_test(7);
+        let _ = catch_unwind(AssertUnwindSafe(start));
+        assert_eq!(fp_for_test(), Some(0));
+    }
+}
+
 /// Notes that come while a handler runs wait, wake nobody, and are handled after it, in
 /// order.  A kill ends a sleep of the handler.
 #[test]
