@@ -111,3 +111,65 @@ from memory.
 - With `seconds`, converts that time and not the present.
 - Local time comes from `$timezone`.
 - Silent on exit status.
+
+## test
+
+From test(1), read at 9p.io on 2026-12-28. `test expr`. True is an
+empty status; false, or no arguments, a status that is not empty (the
+page names no text). Operators and operands are separate arguments.
+
+- Files: `-e f` exists; `-f f` a plain file; `-d f` a directory;
+  `-r f`, `-w f`, `-x f` readable, writable, executable; `-s f` exists
+  with a size above zero (the page also lists `-s` among those that
+  are always false: r9 takes the size meaning); `-A f` append-only;
+  `-L f` exclusive-use; `-T f` temporary; `-t fd` the descriptor
+  (default 1) is `/dev/cons`.
+- `a -nt b`, `a -ot b`: a was modified later, earlier, than b.
+- `f -older t`: f is older than t, where t is a count of seconds since
+  the epoch, or spans back from now such as `3d12h` (letters `y`, `M`,
+  `d`, `h`, `m`, `s`).
+- Strings: `s1 = s2`, `s1 != s2`, `-n s`, `-z s`, and `s` alone (not
+  empty; deprecated).
+- Numbers: `n1 -eq n2`, and `-ne`, `-gt`, `-ge`, `-lt`, `-le`.
+  `-l string` is the string's length where a number is wanted.
+- `! e`, `e -a e`, `e -o e`, `( e )`; `-a` binds tighter than `-o`.
+- `-b`, `-u`, `-g` are always false.
+- It does not complain of arguments left over.
+
+## sleep
+
+`sleep time`: seconds, which may have a fraction.
+
+## tee
+
+`tee [-i] [-a] files`: copies standard input to standard output and to
+each file. `-a` appends; `-i` ignores interrupts.
+
+## touch
+
+`touch [-c] [-t time] file ...`: sets each file's modification time to
+now, or to `time` (the page does not give its form: r9 takes seconds
+since the epoch). A missing file is made, unless `-c`. It does not
+touch directories.
+
+## basename
+
+`basename [-d] string [suffix]`: removes everything up to the last
+slash, then `suffix` if the rest ends with it, and prints that. `-d`
+prints what is before the last slash instead, or `.` if there is none.
+
+## pwd, pbd
+
+`pwd` prints the current directory's path, as it was entered. `pbd`
+prints only its last element, with no newline.
+
+## lc
+
+`ls -p` through a program that sets columns (`mc`). An rc script,
+`/rc/bin/lc`.
+
+## The profile
+
+From rc(1): `rc -l`, or an rc whose argument zero starts with `-`,
+reads `$home/lib/profile` if it is there before its input. An
+interactive rc does not otherwise.
