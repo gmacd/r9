@@ -13,7 +13,9 @@
 //!
 //! While anybody holds the console raw, a byte is ready as it comes and none is
 //! special.  The rubbing out of a tab, or of a character that is not one column wide,
-//! leaves the terminal's cursor in the wrong column; the line itself is right.
+//! leaves the terminal's cursor in the wrong column, and that of a line which has gone on
+//! to the terminal's next row leaves what is on the rows above.  The line itself is
+//! right.
 
 /// The bytes and marks of input that wait, the pending line included.
 pub const RING_LEN: usize = 4096;
@@ -89,6 +91,8 @@ pub struct Line {
     raw: usize,
     /// The byte before was a carriage return that completed a line.
     is_after_return: bool,
+    /// The character before was refused, and any more bytes of it are too.
+    is_refused: bool,
 }
 
 impl Line {
@@ -101,6 +105,7 @@ impl Line {
             end: 0,
             raw: 0,
             is_after_return: false,
+            is_refused: false,
         }
     }
 
@@ -119,6 +124,12 @@ impl Line {
         self.end.wrapping_sub(self.taken) + count <= RING_LEN
     }
 
+    /// Whether the pending line has room for a character of `len` bytes, and the ring
+    /// for that and what completes the line.
+    fn takes(&self, len: usize) -> bool {
+        self.pending() + len <= LINE_LEN && self.has_room(len + 1)
+    }
+
     fn push(&mut self, slot: Slot) {
         self.ring[self.end % RING_LEN] = slot;
         self.end = self.end.wrapping_add(1);
@@ -127,10 +138,15 @@ impl Line {
     /// Do what the byte `b`, just typed, does.
     ///
     /// A carriage return is a newline, and a newline that comes right after one is part
-    /// of it, for a terminal that sends both.  A byte there is no room for is dropped.
-    /// An ordinary one leaves room for what completes its line, so that always can be.
+    /// of it, for a terminal that sends both.  The price is that a `^J` typed as the very
+    /// next key after a return does nothing.
+    ///
+    /// A character there is no room for is dropped, whole when it has more bytes than
+    /// one.  One that is taken leaves room for what completes its line, so that always
+    /// can be.
     pub fn input(&mut self, b: u8) -> Effect {
         let is_after_return = core::mem::take(&mut self.is_after_return);
+        let is_refused = core::mem::take(&mut self.is_refused) && is_continuation(b);
         if self.raw > 0 {
             return self.complete(Slot::Byte(b), Echo::Nothing);
         }
@@ -157,7 +173,10 @@ impl Line {
                 self.end = self.ready;
                 Effect { echo: Echo::Control(b), is_interrupt: true, is_ready: false }
             }
-            _ if self.pending() == LINE_LEN || !self.has_room(2) => Effect::NOTHING,
+            _ if is_refused || !self.takes(char_len(b)) => {
+                self.is_refused = true;
+                Effect::NOTHING
+            }
             _ => {
                 self.push(Slot::Byte(b));
                 Effect::echo(if is_control(b) { Echo::Control(b) } else { Echo::Byte(b) })
@@ -221,8 +240,11 @@ impl Line {
     }
 
     /// Hold the console raw once more.  The pending line becomes ready as it is, and
-    /// this returns whether there was one.
+    /// this returns whether there was one.  What was typed before it says nothing about
+    /// what is typed after.
     pub fn hold_raw(&mut self) -> bool {
+        self.is_after_return = false;
+        self.is_refused = false;
         self.raw += 1;
         let had_pending = self.pending() > 0;
         self.ready = self.end;
@@ -244,6 +266,21 @@ impl Default for Line {
 /// Whether `b` is echoed as `^` and a letter.  A tab is echoed as it is.
 fn is_control(b: u8) -> bool {
     b < b' ' && b != b'\t'
+}
+
+/// Whether `b` is a byte of a UTF-8 character after its first.
+pub fn is_continuation(b: u8) -> bool {
+    b & 0xc0 == 0x80
+}
+
+/// How many bytes the UTF-8 character that starts with `b` has, or 1 when none does.
+fn char_len(b: u8) -> usize {
+    match b {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +454,77 @@ mod tests {
         }
     }
 
+    /// A character the line or the ring has no room for all of is dropped whole, and one
+    /// that just fits is taken.
+    #[test]
+    fn a_character_is_not_cut() {
+        for text in ["é", "€", "𐍈"] {
+            for spare in 0..6 {
+                let mut line = Line::new();
+                typed(&mut line, &std::vec![b'a'; LINE_LEN - spare]);
+                let shown = if spare >= text.len() { text } else { "" };
+                assert_eq!(typed(&mut line, text.as_bytes()), shown, "{spare}");
+                let is_room = spare > shown.len();
+                assert_eq!(typed(&mut line, b"b"), if is_room { "b" } else { "" });
+                typed(&mut line, b"\n");
+                let end = if is_room { "b\n" } else { "\n" };
+                assert_eq!(reads(&mut line), ["a".repeat(LINE_LEN - spare) + shown + end]);
+
+                let mut line = Line::new();
+                for _ in 0..(RING_LEN - spare) / 128 {
+                    typed(&mut line, &[&[b'a'; 127][..], b"\n"].concat());
+                }
+                let rest = (RING_LEN - spare) % 128;
+                typed(&mut line, &std::vec![b'a'; rest]);
+                typed(&mut line, b"\x04");
+                let left = if rest == 0 { spare } else { spare.saturating_sub(1) };
+                let shown = if left > text.len() { text } else { "" };
+                assert_eq!(typed(&mut line, text.as_bytes()), shown, "{spare} of the ring");
+            }
+        }
+    }
+
+    /// Whatever characters and edits are typed, as many columns are rubbed out as were
+    /// shown, and the line that is read is what is left on the terminal.
+    #[test]
+    fn what_is_rubbed_out_is_what_was_shown() {
+        let keys = ["a", "é", "€", "𐍈", "\x01", "\t", "\x08", "\x7f", "\x15"];
+        let mut random = 1u32;
+        let mut next = |below: usize| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random as usize % below
+        };
+        for round in 0..if cfg!(miri) { 10 } else { 200 } {
+            let mut line = Line::new();
+            let mut screen: Vec<u8> = Vec::new();
+            let mut most = 0;
+            for _ in 0..next(600) {
+                let key = keys[if next(8) == 0 && round % 2 == 0 { next(9) } else { next(6) }];
+                for &b in key.as_bytes() {
+                    match line.input(b).echo {
+                        Echo::Nothing => {}
+                        Echo::Byte(b) => screen.push(b),
+                        Echo::Control(b) => screen.extend([b'^', b + b'@']),
+                        Echo::RubOut(columns) => {
+                            let mut text = String::from_utf8(screen).expect("whole characters");
+                            for _ in 0..columns {
+                                text.pop().expect("a column that was shown");
+                            }
+                            screen = text.into_bytes();
+                        }
+                    }
+                }
+                most = most.max(line.pending());
+            }
+            assert!(round % 2 == 0 || most <= LINE_LEN);
+            typed(&mut line, b"\n");
+            let got = reads(&mut line).concat().replace('\x01', "^A");
+            assert_eq!(got.into_bytes(), [&screen[..], b"\n"].concat());
+        }
+    }
+
     /// The ring goes on past its end, for edits too.
     #[test]
     fn the_ring_wraps_around() {
@@ -460,6 +568,15 @@ mod tests {
         line.end_raw();
         typed(&mut line, b"\n\x04");
         assert_eq!(reads(&mut line), ["ab\r\n", ""]);
+
+        for raw in ["", "x"] {
+            typed(&mut line, b"a\r");
+            line.hold_raw();
+            typed(&mut line, raw.as_bytes());
+            line.end_raw();
+            typed(&mut line, b"\n");
+            assert_eq!(reads(&mut line), ["a\n".into(), std::format!("{raw}\n")]);
+        }
 
         line.hold_raw();
         typed(&mut line, b"ab");

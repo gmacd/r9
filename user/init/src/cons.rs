@@ -10,8 +10,8 @@ use super::notes::{child, collect};
 use super::*;
 use libr9::File;
 
-/// A second that is easy to tell from one since boot.
-const A_SECOND: i64 = 1_700_000_000;
+/// How far the check of the time sets it on: enough to tell from the time it takes.
+const ON_SECONDS: i64 = 1000;
 
 /// Run the checks that need nobody to type.
 pub fn check() {
@@ -63,16 +63,17 @@ fn check_end_of_file() {
     libr9::println!("cons: end of file ok");
 }
 
-/// The keys of the discipline are bytes as any in raw mode, which ends with the last
-/// process that has the file that asked for it.
+/// The keys of the discipline are bytes as any in raw mode, and none is echoed, which the
+/// boot check sees.  The mode ends with the last process that has the file that asked for
+/// it, or when that says so.
 fn check_raw() {
     child(libr9::RFFDG, || {
         write(&open("/dev/consctl", libr9::OWRITE), "rawon");
         let consctl = open("/dev/consctl", libr9::OWRITE);
         write(&consctl, "rawon");
-        libr9::println!("cons: type ^C, ^U, ^D, x, backspace and return in raw mode");
-        let want = b"\x03\x15\x04x\x08\r";
-        let mut buf = [0; 6];
+        libr9::println!("cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode");
+        let want = b"\x03\x15\x04sh\x08\r";
+        let mut buf = [0; 7];
         let mut len = 0;
         while len < want.len() {
             len += read_console(&mut buf[len..]);
@@ -83,9 +84,12 @@ fn check_raw() {
     collect("raw");
     libr9::println!("cons: type xy, backspace and return");
     reads(b"x\n");
-    let consctl = File::open("/dev/consctl", libr9::OWRITE);
-    let refused = consctl.and_then(|file| file.write(b"holdon"));
-    let is_right = refused.is_err_and(|err| err == "bad console control message");
+    let consctl = open("/dev/consctl", libr9::OWRITE);
+    write(&consctl, "rawon");
+    write(&consctl, "rawoff");
+    libr9::println!("cons: type vw, backspace and return");
+    reads(b"v\n");
+    let is_right = consctl.write(b"holdon").is_err_and(|err| err == "bad console control message");
     expect(is_right, "consctl took a message it does not know");
     libr9::println!("cons: raw mode ok");
 }
@@ -140,22 +144,24 @@ fn time() -> [i64; 4] {
     })
 }
 
-/// `time` goes on from what is written to it, and refuses what is no time.
+/// `time` goes on from what is written to it, and refuses what is no time.  It is set on
+/// for a moment and then back, to the nearest second.
 fn check_time() {
-    let [before, ..] = time();
-    let start = libr9::nsec();
+    let [before, before_ns, start, _] = time();
+    let set = before + ON_SECONDS;
     let file = open("/dev/time", libr9::OWRITE);
-    write(&file, &alloc::format!("{A_SECOND}"));
+    write(&file, &alloc::format!("{set}"));
     let [seconds, nanoseconds, ticks, frequency] = time();
-    let elapsed = libr9::nsec() - start;
+    let now = libr9::nsec();
     expect(frequency == 1_000_000_000, "the clock has another frequency");
-    expect((start..=start + elapsed).contains(&ticks), "the ticks are not the clock's");
-    let since = nanoseconds - A_SECOND * frequency;
-    expect((0..=elapsed).contains(&since), "the time does not go on from what was set");
+    expect((start..=now).contains(&ticks), "the ticks are not the clock's");
+    let since = nanoseconds - set * frequency;
+    expect((0..=now - start).contains(&since), "the time does not go on from what was set");
     expect(seconds == nanoseconds / frequency, "the seconds are not the nanoseconds");
     for bad in ["-1", "soon", "9223372037"] {
         expect(file.write(bad.as_bytes()).is_err(), "a bad time was set");
     }
-    write(&file, &alloc::format!("{}", before + elapsed / frequency));
+    let true_ns = before_ns + libr9::nsec() - start;
+    write(&file, &alloc::format!("{}", (true_ns + frequency / 2) / frequency));
     libr9::println!("cons: time ok");
 }

@@ -248,6 +248,7 @@ static WRITERS: QLock<()> = QLock::new(());
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::devcons::tests::type_keys;
 
     /// A UART that records the bytes written to it.
     struct Recorder(std::sync::Mutex<Vec<u8>>);
@@ -355,10 +356,6 @@ pub(crate) mod tests {
         let mut buf = [0; 100];
         let len = devcons::read(&mut buf).expect("a line");
         buf[..len].to_vec()
-    }
-
-    fn type_keys(keys: &[u8]) {
-        keys.iter().for_each(|&b| devcons::input(b));
     }
 
     /// The console is raw while an open `consctl` asks for it: each counts once, however

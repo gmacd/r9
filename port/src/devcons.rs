@@ -1,36 +1,49 @@
 //! The console: output goes to the UART [`Console::set_uart`] registers, under the
 //! output lock, and is kept in an [`EarlyLog`] until there is one.  Input comes from a
-//! driver's interrupt handler, or from a process that polls, a byte at a time, with
-//! [`input`], which edits and echoes it as [`crate::line`] says, whether or not anybody
-//! reads.  Readers take it with [`read`].
+//! driver's interrupt handler, or from a process that polls, with [`receive`], which
+//! edits and echoes it as [`crate::line`] says, whether or not anybody reads.  Readers
+//! take it with [`read`].
 //!
 //! # Locks
 //!
-//! The input lock guards the lines, the mode and the note group of the interrupt key.
-//! Processes change the mode and take lines while an interrupt handler adds to them, so
-//! it masks interrupts.  The output lock guards the UART, and masks them too.
+//! The input lock guards the lines, the mode, the echo that waits and the note group of
+//! the interrupt key.  Processes change the mode and take lines while an interrupt
+//! handler adds to them, so it masks interrupts.  The output lock guards the UART, and
+//! masks them too.
 //!
-//! [`input`] does its work in steps, and gives up each lock before it takes the next:
-//! the input lock for the edit, the output lock for the echo, and the process table lock
-//! to wake a reader and again to send the note.  So the input and output locks have no
-//! order between them.  The only nesting is that a sleeper tests for input with the
-//! input lock under the process table lock, which is why nothing is woken or noted under
-//! the input lock.
+//! [`receive`] works in steps, and gives up each lock before it takes the next: the
+//! input lock for an edit, the process table lock to wake a reader and again to send the
+//! note, and, once no input waits, the input lock for the next piece of echo and the
+//! output lock to write it.  So the input and output locks have no order between them.
+//! No lock is taken under the input lock.  It is itself taken under the process table
+//! lock, by the test of a sleeper.
 //!
-//! There is one caller of [`input`] at a time, a driver's, and that alone keeps the echo
-//! in the order of the edits.  An interrupt cannot come in the middle of a print on its
-//! own CPU, because the output lock masks it.  On another CPU the echo spins until the
-//! print's hold of the lock is over.
+//! There is one caller of [`receive`] at a time, a driver's, and that alone keeps the
+//! echo in the order of the edits.  An interrupt cannot come in the middle of a print on
+//! its own CPU, because the output lock masks it.  On another CPU the echo spins until
+//! the print's hold of the lock is over.  A reader there, or one that preempts the
+//! process that polls, can print before the echo of the line it read.
 //!
 //! No wakeup is lost: a line is ready before its reader is woken, both the wakeup and
 //! the reader's test take the process table lock, and the reader tests in the hold that
 //! puts it to sleep.  So the test sees the line, or the wakeup finds the sleeper.
 //!
-//! The echo of a line that is rubbed out can take tens of milliseconds at 115200 baud,
-//! in the interrupt handler.  What is typed meanwhile is lost once the UART's FIFO is
-//! full.
+//! # Input as fast as the line carries it
+//!
+//! Output takes as long as input, and a newline goes out as two bytes, so the echo of a
+//! paste cannot keep up.  Input does not wait for it: [`receive`] looks for input after
+//! each byte, or each column rubbed out, that it writes, so no more than three bytes
+//! come meanwhile, which every UART's FIFO has room for.  The echo that is lost is no
+//! input: the lines are right.
+//!
+//! One call writes [`ECHO_LEN`] bytes of echo, which take 11 ms at 115200 baud, and one
+//! rubbing out more, which takes at most 133 ms, and 21 ms for a line of 80 columns.
+//! What more there is to echo is dropped, so the call ends once that is written and the
+//! FIFO is empty.  A paste thus costs almost all of the CPU's time while it lasts.
+//! Processes run in between the calls, until the next interrupt, for as long as the FIFO
+//! takes to have in it what raises that.
 
-use crate::line::{Echo, Line};
+use crate::line::{Echo, Line, is_continuation};
 use crate::mcslock::IrqLock;
 use crate::once::Once;
 use crate::proc::note;
@@ -210,7 +223,7 @@ pub fn set_reset(reset: fn()) {
 }
 
 /// Note a byte of console input, and reset the machine if it completes the
-/// reset keys.  [`input`] does this for every byte.  After a panic, when
+/// reset keys.  [`receive`] does this for every byte.  After a panic, when
 /// nobody reads the input, the panic handler does it alone.
 pub fn watch_for_reset(b: u8) {
     if RESET_KEYS.completed_by(b)
@@ -220,15 +233,82 @@ pub fn watch_for_reset(b: u8) {
     }
 }
 
+/// The bytes of echo that one call of [`receive`] writes, but for a last rubbing out.
+const ECHO_LEN: usize = 128;
+
+/// The echo of one call of [`receive`].
+struct Echoes {
+    /// Each takes a byte or more to write, so there is room for all there may be.
+    queue: [Echo; ECHO_LEN],
+    len: usize,
+    /// How many of them are written.
+    done: usize,
+    /// The bytes all of them take to write.
+    bytes: usize,
+    /// The echo before was dropped, and what more there is of its character is too.
+    is_cut: bool,
+}
+
+impl Echoes {
+    const fn new() -> Echoes {
+        Echoes { queue: [Echo::Nothing; ECHO_LEN], len: 0, done: 0, bytes: 0, is_cut: false }
+    }
+
+    /// Have room for the echo of another call.
+    fn start(&mut self) {
+        (self.len, self.done, self.bytes) = (0, 0, 0);
+    }
+
+    /// Have `echo` written after what there is, or drop it.  A character of several
+    /// bytes is dropped whole.
+    fn push(&mut self, echo: Echo) {
+        let (bytes, room) = match echo {
+            Echo::Nothing => return,
+            Echo::Byte(b'\n') | Echo::Control(_) => (2, 1),
+            Echo::Byte(b) if is_continuation(b) => (1, if self.is_cut { usize::MAX } else { 1 }),
+            Echo::Byte(b) => (1, if b.is_ascii() { 1 } else { char::MAX_LEN_UTF8 }),
+            Echo::RubOut(columns) => (columns * RUB_OUT.len(), 1),
+        };
+        self.is_cut = room > ECHO_LEN.saturating_sub(self.bytes);
+        if !self.is_cut {
+            self.queue[self.len] = echo;
+            self.len += 1;
+            self.bytes += bytes;
+        }
+    }
+
+    /// The next piece to write, which of a rubbing out is one column.
+    fn pop(&mut self) -> Option<Echo> {
+        let echo = self.queue[..self.len].get_mut(self.done)?;
+        if let Echo::RubOut(columns @ 2..) = echo {
+            *columns -= 1;
+            return Some(Echo::RubOut(1));
+        }
+        self.done += 1;
+        Some(*echo)
+    }
+}
+
+/// What blanks the column before the cursor and puts the cursor there.
+const RUB_OUT: &[u8] = b"\x08 \x08";
+
 /// What was typed, and who the interrupt key is for.
 struct Input {
     line: Line,
+    echoes: Echoes,
     /// The note group that gets the note, or 0 for none.  No group has the number of
     /// one that is gone, so a note to that gets to nobody.
     group: usize,
 }
 
-static INPUT: IrqLock<Input> = IrqLock::new("input", Input { line: Line::new(), group: 0 });
+impl Input {
+    const fn new() -> Input {
+        Input { line: Line::new(), echoes: Echoes::new(), group: 0 }
+    }
+}
+
+/// It is a leaf: every use is [`IrqLock::with_leaf`].
+static INPUT: IrqLock<Input> = IrqLock::new("input", Input::new());
 
 /// Where the reader whose turn it is waits for a line.
 static READABLE: Rendez = Rendez::new();
@@ -236,25 +316,44 @@ static READABLE: Rendez = Rendez::new();
 /// The turn of a reader, held for the length of one read.
 static READERS: QLock<()> = QLock::new(());
 
-/// Do what the byte `b`, typed at the console, does, as a driver's interrupt handler
-/// asks.  The module's documentation says in what order.
+/// Do what the bytes typed at the console do, as a driver's interrupt handler asks.
+/// `next` takes a byte from the UART, or gives `None` when that has none, which it has
+/// done after everything else when this returns.  The module's documentation says in
+/// what order things are done, and how long it takes.
+pub fn receive(next: impl Fn() -> Option<u8>) {
+    INPUT.with_leaf(|input| input.echoes.start());
+    loop {
+        while let Some(b) = next() {
+            input(b);
+        }
+        match INPUT.with_leaf(|input| input.echoes.pop()) {
+            None => return,
+            Some(Echo::Nothing) => {}
+            Some(Echo::Byte(b)) => write_bytes(&[b]),
+            Some(Echo::Control(b)) => write_bytes(&[b'^', b + b'@']),
+            Some(Echo::RubOut(_)) => write_bytes(RUB_OUT),
+        }
+    }
+}
+
+/// Do what the byte `b` does, and leave its echo to be written.
 ///
 /// The reset keys work whether or not anybody reads the input and in every mode, and
 /// they are input too.
-pub fn input(b: u8) {
+fn input(b: u8) {
     watch_for_reset(b);
-    let (effect, group) = INPUT.with(|input| (input.line.input(b), input.group));
-    match effect.echo {
-        Echo::Nothing => {}
-        Echo::Byte(b) => write_bytes(&[b]),
-        Echo::Control(b) => write_bytes(&[b'^', b + b'@']),
-        Echo::RubOut(columns) => (0..columns).for_each(|_| write_bytes(b"\x08 \x08")),
-    }
+    let (effect, group) = INPUT.with_leaf(|input| {
+        let effect = input.line.input(b);
+        input.echoes.push(effect.echo);
+        if effect.is_interrupt {
+            input.echoes.push(Echo::Byte(b'\n'));
+        }
+        (effect, input.group)
+    });
     if effect.is_ready {
         READABLE.wakeup();
     }
     if effect.is_interrupt {
-        write_bytes(b"\n");
         note::post_to_group(group, &note::INTERRUPT);
     }
 }
@@ -272,17 +371,17 @@ pub fn read(buf: &mut [u8]) -> crate::Result<usize> {
     READERS.with_interruptible(|_| {
         loop {
             crate::proc::check_interrupted()?;
-            if let Some(len) = INPUT.with(|input| input.line.take(buf)) {
+            if let Some(len) = INPUT.with_leaf(|input| input.line.take(buf)) {
                 return Ok(len);
             }
-            READABLE.sleep(|| INPUT.with(|input| input.line.is_ready()))?;
+            READABLE.sleep(|| INPUT.with_leaf(|input| input.line.is_ready()))?;
         }
     })
 }
 
 /// Have the interrupt key send its note to the group `group`.
 pub fn set_note_group(group: usize) {
-    INPUT.with(|input| input.group = group);
+    INPUT.with_leaf(|input| input.group = group);
 }
 
 /// Whether an open file holds the console raw.  It is read and changed under the input
@@ -293,7 +392,7 @@ pub struct RawHold(AtomicBool);
 impl RawHold {
     /// Hold the console raw, or no more, as `is_raw` says.
     pub fn set(&self, is_raw: bool) {
-        let is_ready = INPUT.with(|input| {
+        let is_ready = INPUT.with_leaf(|input| {
             if self.0.swap(is_raw, Ordering::Relaxed) == is_raw {
                 false
             } else if is_raw {
@@ -315,7 +414,13 @@ pub(crate) mod tests {
 
     /// Forget all input, the mode and the note group.
     pub(crate) fn reset() {
-        INPUT.with(|input| *input = Input { line: Line::new(), group: 0 });
+        INPUT.with_leaf(|input| *input = Input::new());
+    }
+
+    /// Type `keys`, which are all there before the console looks.
+    pub(crate) fn type_keys(keys: &[u8]) {
+        let left = std::cell::RefCell::new(keys.iter().copied());
+        receive(|| left.borrow_mut().next());
     }
 
     /// Whether a reader has the turn.
@@ -344,6 +449,151 @@ pub(crate) mod tests {
         let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
         log.replay(&uart);
         std::string::String::from_utf8(uart.0.into_inner().unwrap()).unwrap()
+    }
+
+    /// A UART whose line has as much to receive as it sends: a byte of `paste` comes for
+    /// each that is written, and is lost when `fifo` has 8, as the mini UART's.
+    struct Pasted {
+        paste: std::collections::VecDeque<u8>,
+        fifo: std::collections::VecDeque<u8>,
+        written: usize,
+        lost: usize,
+    }
+
+    impl Pasted {
+        fn arrive(&mut self) {
+            let Some(b) = self.paste.pop_front() else {
+                return;
+            };
+            if self.fifo.len() == 8 {
+                self.lost += 1;
+            } else {
+                self.fifo.push_back(b);
+            }
+        }
+    }
+
+    static PASTED: std::sync::Mutex<Pasted> = std::sync::Mutex::new(Pasted {
+        paste: std::collections::VecDeque::new(),
+        fifo: std::collections::VecDeque::new(),
+        written: 0,
+        lost: 0,
+    });
+
+    struct PastedUart;
+
+    impl Uart for PastedUart {
+        fn putb(&self, _b: u8) {
+            let mut pasted = PASTED.lock().unwrap();
+            pasted.written += 1;
+            pasted.arrive();
+        }
+
+        fn getb(&self) -> Option<u8> {
+            PASTED.lock().unwrap().fifo.pop_front()
+        }
+    }
+
+    /// A paste as fast as the line carries it is all input, though its newlines take
+    /// longer to echo than to come, and each call writes no more than it may.
+    #[test]
+    fn a_paste_does_not_wait_for_its_echo() {
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        reset();
+        Console::set_uart(&PastedUart);
+        for lines in [&b"\n"[..], b"abc\n", "é€𐍈\n".as_bytes(), b"abcdefgh\x15i\n"] {
+            let paste = lines.repeat(2000 / lines.len());
+            *PASTED.lock().unwrap() = Pasted {
+                paste: paste.iter().copied().collect(),
+                fifo: std::collections::VecDeque::new(),
+                written: 0,
+                lost: 0,
+            };
+            while !PASTED.lock().unwrap().paste.is_empty() {
+                let before = {
+                    let mut pasted = PASTED.lock().unwrap();
+                    pasted.arrive();
+                    pasted.written
+                };
+                receive(|| PastedUart.getb());
+                let pasted = PASTED.lock().unwrap();
+                assert!(pasted.fifo.is_empty());
+                assert!(pasted.written - before <= ECHO_LEN + 8 * RUB_OUT.len());
+                assert_eq!(pasted.lost, 0);
+            }
+            let mut want = paste;
+            if lines.contains(&0x15) {
+                want = b"i\n".repeat(2000 / lines.len());
+            }
+            let mut got = std::vec![0; want.len()];
+            let mut len = 0;
+            while let Some(n) = INPUT.with_leaf(|input| input.line.take(&mut got[len..])) {
+                len += n;
+                if len == want.len() {
+                    break;
+                }
+            }
+            assert_eq!(got, want);
+            assert!(!INPUT.with_leaf(|input| input.line.is_ready()));
+        }
+        static NONE: Recorder = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
+        Console::set_uart(&NONE);
+    }
+
+    /// What there is no room to echo is dropped, a character whole, and there is room
+    /// again for the next call.  A rubbing out is written column by column.
+    #[test]
+    fn echo_that_does_not_fit_is_dropped() {
+        let written = |echoes: &mut Echoes| {
+            let mut written = std::vec::Vec::new();
+            while let Some(echo) = echoes.pop() {
+                match echo {
+                    Echo::Byte(b) => written.push(b),
+                    Echo::RubOut(1) => written.push(b'<'),
+                    other => panic!("{other:?}"),
+                }
+            }
+            std::string::String::from_utf8(written).expect("whole characters")
+        };
+        for used in ECHO_LEN - 5..=ECHO_LEN {
+            let mut echoes = Echoes::new();
+            (0..used).for_each(|_| echoes.push(Echo::Byte(b'a')));
+            "𐍈".bytes().for_each(|b| echoes.push(Echo::Byte(b)));
+            let shown = if used + 4 <= ECHO_LEN { "𐍈" } else { "" };
+            assert_eq!(written(&mut echoes), "a".repeat(used) + shown);
+            echoes.start();
+            echoes.push(Echo::RubOut(300));
+            echoes.push(Echo::Byte(b'b'));
+            assert_eq!(written(&mut echoes), "<".repeat(300));
+        }
+    }
+
+    /// The reset keys reset in both modes.  They are input too.
+    #[test]
+    fn the_reset_keys_reset_in_every_mode() {
+        static RESETS: AtomicUsize = AtomicUsize::new(0);
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        reset();
+        set_reset(|| {
+            RESETS.fetch_add(1, Ordering::Relaxed);
+        });
+        let before = RESETS.load(Ordering::Relaxed);
+        type_keys(b"\x14\x14");
+        assert_eq!(RESETS.load(Ordering::Relaxed), before);
+        type_keys(b"r\n");
+        assert_eq!(RESETS.load(Ordering::Relaxed), before + 1);
+        let hold = RawHold::default();
+        hold.set(true);
+        type_keys(b"\x14\x14r");
+        assert_eq!(RESETS.load(Ordering::Relaxed), before + 2);
+        hold.set(false);
+        let mut buf = [0; 8];
+        for want in [&b"\x14\x14r\n"[..], b"\x14\x14r"] {
+            let len = INPUT.with_leaf(|input| input.line.take(&mut buf)).expect("input");
+            assert_eq!(buf[..len], *want);
+        }
     }
 
     #[test]

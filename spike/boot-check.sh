@@ -2,11 +2,14 @@
 # Boot the aarch64 kernel under QEMU and check the console output.
 # usage: boot-check.sh <machine>   (raspi4b | virt | virt-8g)
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
-# and no panic is printed, within the time limit.
+# and no panic is printed, within the time limit.  The lines have the escapes of
+# printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
+# that must not appear between the line before it and the one after it.
 # If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
 # a text to wait for on the console, a "|", and the keys to type once it has
-# been printed, with the escapes of printf's %b, such as \0003 for ^C.  Wait for
-# a whole line, or the echo of the keys can land inside it.
+# been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
+# is the end of a line, whose newline is waited for too, so that the echo of the
+# keys does not land inside it.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -63,12 +66,13 @@ qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" <"$fifo" 
 pid=$!
 exec 3>"$fifo"
 step=1
+cr=$(printf '\r')
 next=$(sed -n 1p "$input" 2>/dev/null)
 last=$(tail -n 1 "$expect")
 i=0
 while [ $i -lt $((limit * 5)) ]; do
     if grep -q -e "panic" "$log" || grep -qF -e "$last" "$log"; then break; fi
-    if [ -n "$next" ] && grep -qF -e "${next%%|*}" "$log"; then
+    if [ -n "$next" ] && grep -qF -e "${next%%|*}$cr" "$log"; then
         printf '%b' "${next#*|}" >&3
         step=$((step + 1))
         next=$(sed -n "${step}p" "$input")
@@ -87,13 +91,24 @@ if grep -q -i "panic" "$log"; then
 fi
 pos=0
 checked=0
+absent=
 while IFS= read -r want || [ -n "$want" ]; do
     [ -z "$want" ] && continue
+    want=$(printf '%b' "$want")
+    case "$want" in
+    !*)
+        absent=${want#!}; continue ;;
+    esac
     checked=$((checked + 1))
     n=$(tail -n +$((pos + 1)) "$log" | grep -nF -e "$want" | head -n 1 | cut -d: -f1)
     if [ -z "$n" ]; then
         echo "boot-check $machine: missing: $want"; status=1; break
     fi
+    if [ -n "$absent" ] &&
+        tail -n +$((pos + 1)) "$log" | head -n "$n" | grep -qF -e "$absent"; then
+        echo "boot-check $machine: must not appear before $want: $absent"; status=1; break
+    fi
+    absent=
     pos=$((pos + n))
 done < "$expect"
 if [ $checked -eq 0 ]; then

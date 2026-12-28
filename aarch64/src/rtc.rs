@@ -15,8 +15,12 @@ pub fn init(dt: &DeviceTree) {
     let Some(range) = dt.find_compatible_reg("arm,pl031", 0) else {
         return;
     };
-    let Ok(clock) = map_device_register(range, PageSize::Page4K) else {
-        return;
+    let clock = match map_device_register(range, PageSize::Page4K) {
+        Ok(clock) => clock,
+        Err(err) => {
+            println!("rtc: {err}");
+            return;
+        }
     };
     let seconds = clock.read32(RTCDR);
     match port::cons::set_time(seconds.into()) {

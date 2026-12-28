@@ -140,9 +140,24 @@ impl<T> IrqLock<T> {
         IrqLock { lock: Lock::new(name, data) }
     }
 
+    /// Do as [`with`](IrqLock::with), where `f` takes no other `IrqLock`.  In the tests
+    /// of this crate one that does panics.
+    pub fn with_leaf<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with(|data| {
+            #[cfg(test)]
+            tests::IS_IN_LEAF.set(true);
+            let result = f(data);
+            #[cfg(test)]
+            tests::IS_IN_LEAF.set(false);
+            result
+        })
+    }
+
     /// Call `f` with the data locked and interrupts masked, then release the
     /// lock and restore the interrupt state.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(test)]
+        assert!(!tests::IS_IN_LEAF.get(), "a lock is taken under one that is a leaf");
         let status = crate::arch::splhi();
         let result = self.lock.with(f);
         crate::arch::splx(status);
@@ -183,6 +198,11 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    std::thread_local! {
+        /// Whether this thread is in [`IrqLock::with_leaf`].
+        pub(super) static IS_IN_LEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     const THREADS: usize = 4;
     const INCREMENTS: usize = 1000;
 
@@ -208,6 +228,15 @@ mod tests {
         assert!(!islo());
         splx(status);
         assert!(islo());
+    }
+
+    #[test]
+    #[should_panic(expected = "under one that is a leaf")]
+    fn a_lock_under_a_leaf_is_found() {
+        let [leaf, other] = [IrqLock::new("leaf", 0), IrqLock::new("other", 0)];
+        leaf.with_leaf(|_| ());
+        other.with(|_| leaf.with_leaf(|_| ()));
+        leaf.with_leaf(|_| other.with(|_| ()));
     }
 
     #[test]

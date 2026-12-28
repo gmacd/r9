@@ -448,7 +448,7 @@ fn the_interrupt_key_notes_a_group() {
     let mut page = UserPage::new(1024);
     let me = start(&mut page);
     let (child, apart) = (fork(0), fork(RFNOTEG));
-    let press = || b"line\x03".iter().for_each(|&b| crate::devcons::input(b));
+    let press = || crate::devcons::tests::type_keys(b"line\x03");
     let has = || [me, child, apart].map(crate::proc::has_note_for_test);
     let take = || [me, child, apart].map(crate::proc::take_notes_for_test);
     press();
@@ -479,7 +479,7 @@ fn the_interrupt_key_notes_a_group() {
     press();
     assert!(!crate::proc::has_note_for_test(me) && !crate::proc::has_note_for_test(child));
     let cons = path_call(&mut page, OPEN, b"/dev/cons", [OREAD, 0]);
-    b"\n".iter().for_each(|&b| crate::devcons::input(b));
+    crate::devcons::tests::type_keys(b"\n");
     let at = page.as_mut_ptr() as u64;
     assert_eq!(dispatch(PREAD, [cons, at, 8, u64::MAX, 0, 0], 0), 1);
     crate::devcons::tests::reset();
