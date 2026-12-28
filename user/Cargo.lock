@@ -24,6 +24,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbuild"
+version = "0.1.0"
+
+[[package]]
+name = "cformat"
+version = "0.1.0"
+
+[[package]]
+name = "chello"
+version = "0.1.0"
+dependencies = [
+ "cbuild",
+ "libc",
+]
+
+[[package]]
 name = "command"
 version = "0.1.0"
 dependencies = [
@@ -136,6 +152,14 @@ dependencies = [
 name = "kill"
 version = "0.1.0"
 dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "libc"
+version = "0.1.0"
+dependencies = [
+ "cformat",
  "libr9",
 ]
 

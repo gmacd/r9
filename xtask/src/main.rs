@@ -516,6 +516,7 @@ impl BuildStep {
         cmd.current_dir(workspace());
         cmd.arg("--workspace");
         cmd.arg("--exclude").arg("xtask");
+        cmd.arg("--exclude").arg("cbuild");
         exclude_other_arches(self.arch, &mut cmd);
         if self.profile == Profile::Release {
             cmd.arg("--release");
@@ -1194,6 +1195,7 @@ impl TestStep {
             "diskfs",
             "disktable",
             "fileserver",
+            "cformat",
             "xtask",
         ];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
@@ -1272,6 +1274,7 @@ impl TestStep {
         runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
+        runs.push((strings(&["--package", "cformat"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }
