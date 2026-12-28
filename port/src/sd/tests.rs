@@ -28,7 +28,7 @@ enum Kind {
 }
 
 /// What goes wrong with a data command, once.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Fault {
     /// The controller reports a bad CRC at the block.
     Crc(usize),
@@ -36,6 +36,8 @@ enum Fault {
     Stuck(usize),
     /// The card's status says that programming failed.
     Program,
+    /// The card says so as it stops, and not in its status.
+    Stop,
     /// The card's answer has an error.
     Refused,
 }
@@ -52,7 +54,13 @@ struct Inner {
     regs: [u32; 64],
     now: u64,
     status: u32,
+    /// How often the clock was looked at since it was set, which is stable at the second time.
+    looks: u32,
     is_app: bool,
+    /// The card sends or takes blocks, and does so until it is told to stop.
+    is_in_data: bool,
+    /// It was told what it can't do now, which its next status says.
+    is_illegal: bool,
     is_selected: bool,
     has_width: bool,
     write_error: bool,
@@ -76,7 +84,10 @@ impl Device {
             regs: [0; 64],
             now: 0,
             status: 0,
+            looks: 0,
             is_app: false,
+            is_in_data: false,
+            is_illegal: false,
             is_selected: false,
             has_width: false,
             write_error: false,
@@ -125,18 +136,31 @@ impl Inner {
     fn command(&mut self, value: u32) {
         let (index, argument) = (value >> 24 & 0x3f, self.regs[2]);
         let clock = self.regs[0x2c / 4];
-        assert_eq!(clock & 7, 7, "a command without a clock");
+        assert_eq!(clock & 5, 5, "a command without a clock");
         assert_eq!(self.regs[0x28 / 4] >> 8 & 0xf, 0xf, "a command without power");
         assert!(self.hertz() <= if self.has_width { 25_000_000 } else { 400_000 });
         assert_eq!(self.status, 0, "a command with events left");
         assert!(self.transfer.is_none() || index == 12, "a command in a transfer");
-        assert_eq!(value >> 21 & 1 == 1, matches!(index, 17 | 18 | 24 | 25));
+        let flags = match index {
+            0 => 0,
+            2 | 9 => 0x09,
+            41 => 0x02,
+            7 | 12 => 0x1b,
+            17 | 18 | 24 | 25 => 0x3a,
+            _ => 0x1a,
+        };
+        assert_eq!(value >> 16 & 0x3f, flags, "command {index}");
         let is_app = std::mem::take(&mut self.is_app);
         self.commands.push(index);
 
+        let error = if index == 13 { std::mem::take(&mut self.is_illegal) } else { false };
         let answer = match (index, is_app) {
             (0, _) => Some(0),
             _ if self.kind == Kind::Absent => None,
+            _ if self.is_in_data && !matches!(index, 12 | 13) => {
+                self.is_illegal = true;
+                None
+            }
             (8, _) => (self.kind != Kind::Old).then_some(argument & 0xfff),
             (55, _) => {
                 self.is_app = true;
@@ -175,14 +199,20 @@ impl Inner {
             }
             (13, _) => {
                 assert_eq!(argument, RCA);
-                let error = u32::from(std::mem::take(&mut self.write_error)) << 19;
+                let error =
+                    u32::from(std::mem::take(&mut self.write_error)) << 19 | u32::from(error) << 22;
                 let is_busy = self.programming > 0;
                 self.programming = self.programming.saturating_sub(1);
-                Some(error | if is_busy { 7 << 9 } else { 0x900 })
+                Some(match () {
+                    _ if self.is_in_data => error | 5 << 9,
+                    _ if is_busy => error | 7 << 9,
+                    _ => error | 0x900,
+                })
             }
             (12, _) => {
                 assert_eq!(value >> 22 & 3, 3, "a stop that is no abort");
-                self.transfer.take().map(|_| 0xb00)
+                self.is_illegal |= !self.is_in_data;
+                std::mem::take(&mut self.is_in_data).then_some(0xb00)
             }
             (17 | 18 | 24 | 25, _) => Some(self.begin(index, argument, value)),
             _ => panic!("command {index} is not known"),
@@ -190,13 +220,21 @@ impl Inner {
         match answer {
             Some(answer) => {
                 self.regs[4] = answer;
-                self.status |= 1;
-                if value >> 16 & 3 == 3 {
-                    self.status |= 2;
-                }
+                self.raise(if value >> 16 & 3 == 3 { 3 } else { 1 });
             }
-            None => self.status |= 1 << 16 | 1 << 15,
+            None => self.raise(1 << 16),
         }
+    }
+
+    /// Have the events or errors `bits`, those of them that are enabled.
+    fn raise(&mut self, bits: u32) {
+        let bits = bits & self.regs[0x34 / 4];
+        self.status |= bits | u32::from(bits >> 16 != 0) << 15;
+    }
+
+    /// Whether the line of the interrupt is high.
+    fn interrupts(&self) -> bool {
+        self.status & self.regs[0x38 / 4] != 0
     }
 
     /// Begin a transfer, and give the card's answer.
@@ -212,6 +250,7 @@ impl Inner {
             self.fault = None;
             return 0x900 | 1 << 31;
         }
+        self.is_in_data = true;
         let at = argument as usize * if self.kind == Kind::High { 512 } else { 1 };
         assert!(at % 512 == 0 && at + blocks as usize * 512 <= self.disk.len());
         self.transfer = Some((is_read, at, blocks as usize, 128));
@@ -223,10 +262,10 @@ impl Inner {
     fn offer(&mut self, n: usize) {
         let (is_read, ..) = self.transfer.unwrap();
         match self.fault {
-            Some(Fault::Crc(at)) if at == n => self.status |= 1 << 21 | 1 << 15,
+            Some(Fault::Crc(at)) if at == n => self.raise(1 << 21),
             Some(Fault::Stuck(at)) if at == n => {}
             _ => {
-                self.status |= if is_read { 1 << 5 } else { 1 << 4 };
+                self.raise(if is_read { 1 << 5 } else { 1 << 4 });
                 return;
             }
         }
@@ -246,7 +285,13 @@ impl Inner {
         self.transfer = Some((reads, at + 4, blocks, words - 1));
         if words == 1 && blocks == 1 {
             self.transfer = None;
-            self.status |= 2;
+            self.is_in_data = false;
+            self.raise(2);
+            if self.regs[1] >> 16 > 1 {
+                let is_at_end = is_read && at + 4 == self.disk.len();
+                let failed = self.fault == Some(Fault::Stop);
+                self.regs[7] = 0xb00 | u32::from(is_at_end) << 31 | u32::from(failed) << 19;
+            }
             if self.fault == Some(Fault::Program) {
                 self.fault = None;
                 self.write_error = true;
@@ -259,20 +304,20 @@ impl Inner {
         word
     }
 
+    /// The register of a card of blocks of 512 bytes, or one of 1024 in groups of 4.
     fn csd(&self) -> u128 {
         let protected = u128::from(self.is_protected) << 12;
         match self.kind {
             Kind::High => 1 << 126 | (SECTORS as u128 / 1024 - 1) << 48 | protected,
-            // Blocks of 1024 bytes, in groups of 4.
             _ => 10 << 80 | (SECTORS as u128 / 8 - 1) << 62 | protected,
         }
     }
 }
 
+/// Time passes with each read, so that a wait without interrupts ends.
 impl Registers for Arc<Device> {
     fn read32(&self, offset: usize) -> u32 {
         let mut inner = self.inner();
-        // Time passes with each look, so that a wait without interrupts ends.
         inner.pass(100_000);
         match offset {
             0x20 => inner.port(true, 0),
@@ -280,6 +325,10 @@ impl Registers for Arc<Device> {
             0x30 => inner.status,
             0x40 => inner.base_mhz << 8,
             0xfc => 0x2402_0000,
+            0x2c => {
+                inner.looks += 1;
+                inner.regs[0x2c / 4] | u32::from(inner.looks > 1) << 1
+            }
             0x04..0x40 => inner.regs[offset / 4],
             _ => panic!("a read at {offset:#x}"),
         }
@@ -287,7 +336,7 @@ impl Registers for Arc<Device> {
 
     fn write32(&self, offset: usize, value: u32) {
         let mut inner = self.inner();
-        inner.regs[offset / 4] = value;
+        let old = std::mem::replace(&mut inner.regs[offset / 4], value);
         match offset {
             0x04 | 0x08 | 0x28 | 0x34 | 0x38 => {}
             0x0c => inner.command(value),
@@ -299,7 +348,11 @@ impl Registers for Arc<Device> {
                     inner.transfer = None;
                     inner.status = 0;
                 }
-                inner.regs[0x2c / 4] = value & 0xff_ffff | (value & 1) << 1;
+                if (old ^ value) & 0xffc1 != 0 {
+                    inner.looks = 0;
+                }
+                assert!(value & 4 == 0 || inner.looks > 1, "the clock is not stable");
+                inner.regs[0x2c / 4] = value & 0xff_fffd;
             }
             0x30 => {
                 inner.status &= !value;
@@ -359,7 +412,8 @@ fn serve(device: Arc<Device>, driver: Driver, is_over: Rc<Cell<bool>>) {
         return;
     }
     while is_asleep(A) {
-        if device.inner().status != 0 {
+        let interrupts = device.inner().interrupts();
+        if interrupts {
             driver.interrupt();
         } else {
             device.inner().pass(50_000_000);
@@ -435,14 +489,20 @@ fn a_read_gives_the_bytes_asked_for() {
     let _guard = setup();
     for kind in [Kind::Old, Kind::Standard, Kind::High] {
         let (device, driver) = started(|inner| inner.kind = kind);
-        for (sector, skip, len) in
-            [(0, 0, 512), (5, 0, 4096), (1023, 0, 512), (7, 3, 100), (7, 511, 2), (9, 700, 1000)]
-        {
+        for (sector, skip, len) in [
+            (0, 0, 512),
+            (5, 0, 4096),
+            (1023, 0, 512),
+            (1016, 0, 4096),
+            (7, 3, 100),
+            (7, 511, 2),
+            (9, 700, 1000),
+        ] {
             let mut buf = vec![0; len];
             served(&device, &driver, || driver.read(sector, skip, &mut buf)).unwrap();
             assert_eq!(buf, disk_bytes(sector as usize * 512 + skip, len), "{sector} {skip} {len}");
         }
-        assert_eq!(device.inner().commands, [17, 18, 17, 17, 18, 18]);
+        assert_eq!(device.inner().commands, [17, 18, 17, 18, 17, 18, 18]);
     }
 }
 
@@ -484,13 +544,17 @@ fn after_a_failure_the_next_request_works() {
         for is_read in [true, false] {
             let (device, driver) = started(|_| {});
             device.inner().fault = Some(fault);
+            let began = device.inner().now;
             let mut buf = [0; 4096];
             let result = served(&device, &driver, || match is_read {
                 true => driver.read(8, 0, &mut buf),
                 false => driver.write(8, disk_bytes(8 * 512, 4096)),
             });
             assert_eq!(result, Err(ERR_IO));
-            assert!(device.inner().transfer.is_none(), "a transfer was left");
+            let is_quick = device.inner().now - began < 1_000_000_000;
+            assert_eq!(is_quick, !matches!(fault, Fault::Stuck(_)), "{fault:?}");
+            assert!(!device.inner().is_in_data, "the card was left in its transfer");
+            assert!(!device.inner().is_illegal, "an error was left for the next status");
             served(&device, &driver, || driver.read(8, 0, &mut buf)).unwrap();
             assert_eq!(&buf[..], disk_bytes(8 * 512, 4096));
         }
@@ -504,6 +568,30 @@ fn a_write_that_the_card_could_not_program_fails() {
     device.inner().fault = Some(Fault::Program);
     assert_eq!(served(&device, &driver, || driver.write(8, &[1; 512])), Err(ERR_IO));
     assert_eq!(served(&device, &driver, || driver.write(8, &[1; 512])), Ok(()));
+}
+
+/// What a card says of a write of many blocks comes only as it stops.
+#[test]
+fn a_write_that_fails_as_the_card_stops_fails() {
+    let _guard = setup();
+    let (device, driver) = started(|_| {});
+    device.inner().fault = Some(Fault::Stop);
+    let write = || served(&device, &driver, || driver.write(8, &[1; 4096]));
+    assert_eq!(write(), Err(ERR_IO));
+    device.inner().fault = None;
+    assert_eq!(write(), Ok(()));
+}
+
+/// Registers of cards of 2, 64 and 512 GB, and one that is protected until it has no power.
+#[test]
+fn the_size_of_a_card_is_in_its_register() {
+    let of = |csd: u128| super::geometry(csd >> 8).unwrap();
+    assert_eq!(of(10 << 80 | 0xeff << 62 | 7 << 47).sectors, 0xf00 * 512 * 2);
+    for size in [0x1d_ca7f, 0x00_ffff, 0x3f_ffff, 0x20_0001] {
+        assert_eq!(of(1 << 126 | size << 48).sectors, (size as u64 + 1) * 1024);
+    }
+    assert!(of(1 << 126 | 1 << 9).is_read_only);
+    assert!(super::geometry(2 << 118).is_err());
 }
 
 #[test]

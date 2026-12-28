@@ -137,4 +137,24 @@ printf 'part old 8 16384\npart fs 16384 32769\n' |
     dd of="$dir/cut" bs=512 seek=1 conv=notrunc 2>/dev/null
 printf spoil | dd of="$dir/cut" bs=4096 seek=4095 conv=notrunc 2>/dev/null
 untouched "$dir/cut"
+# A card of more than 2 GiB counts blocks, not bytes, and is the kind that is sold.
+if [ "$machine" = raspi4b ]; then
+    end="bs=512 seek=8388600 conv=notrunc"
+    echo "read at the end" | dd of="$dir/large" $end 2>/dev/null
+    dd if=/dev/zero of="$dir/large" bs=512 seek=8388608 count=0 2>/dev/null
+    start=$((start + 1))
+    boot -drive "$drive,file=$dir/large,format=raw" $device
+    await "sd0: card, 8388608 sectors of 512" 1
+    await "init: starting rc" $start
+    echo "echo part end 8388600 8388608 >/dev/sd0/ctl; sed 1q /dev/sd0/end" >&3
+    await "read at the end" 1
+    echo "echo written at the end >/dev/sd0/end; echo do^'ne'" >&3
+    await "done" 1
+    kill $pid
+    wait $pid 2>/dev/null
+    exec 3>&-
+    pid=
+    dd if="$dir/large" bs=512 skip=8388600 count=1 2>/dev/null | grep -aq "^written at the end" ||
+        fail "the end of a large card was not written"
+fi
 echo "disk-check $machine${part:+ $part}: ok, $(echo "$said" | tail -n 1)"

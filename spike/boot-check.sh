@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
 # usage: boot-check.sh <machine>   (raspi4b | raspi4b-sd | virt | virt-8g)
-# raspi4b-sd has an SD card, which is as the first disk of virt-8g.  virt-8g has two disks, new for each boot; the others have none.  sd0 is 16 MiB of zeros,
+# raspi4b-sd has an SD card, which is as the first disk of virt-8g.
+# virt-8g has two disks, new for each boot; the others have none.  sd0 is 16 MiB of zeros,
 # whose first and last sectors begin with a line that says which they are.  sd1 is a file
 # system that `cargo xtask mkfs` makes, in which `cargo xtask fsck` must find nothing wrong
 # when the machine has stopped.

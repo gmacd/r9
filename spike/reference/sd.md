@@ -34,7 +34,8 @@ are written together: transfer mode with command, block size with block count.
   block), 4 read, 5 multiple blocks. **Command:** 1:0 response (0 none, 1 of 136 bits, 2 of 48,
   3 of 48 with busy), 3 check CRC, 4 check index, 5 data, 13:8 index.
 - **Response:** 48-bit ones give bits 39:8 in the first word. Of 136 bits, bits 127:8 are at
-  119:0 of the register, so a field of the CSD is 8 bits lower there.
+  119:0 of the register, so a field of the CSD is 8 bits lower there. The answer to an automatic
+  CMD12 is in the last word, at 1C (H 2.2.7).
 - **Present state:** 0 command inhibit, 1 inhibit of the data lines, 10 buffer write enable, 11
   buffer read enable, 16 card inserted, 19 write enabled by the switch.
 - **Host control 1:** 1 four data lines. **Power:** 0 on, 3:1 voltage, 111 is 3.3 V.
@@ -55,7 +56,8 @@ are written together: transfer mode with command, block size with block count.
   for command complete and clear it; for each block wait for buffer ready, clear that, and move
   the block through the data port; wait for transfer complete and clear it.
 - **Error (3.10.1):** for bits 3:0 reset the command line, for 6:4 the data lines, wait for each
-  reset to clear, clear the status, then send CMD12 as an abort.
+  reset to clear, clear the status, then send CMD12 as an abort. CMD13 must say `tran` then,
+  and else both are sent once more (3.8.1).
 
 ## The card (P 4)
 
@@ -76,16 +78,18 @@ are written together: transfer mode with command, block size with block count.
 | CMD24, 25 | address | R1 | write one, many |
 | CMD12 | 0 | R1 with busy | ends many |
 
-- **Start:** CMD0, CMD8, ACMD41 until ready, for one second at most and with the same argument each
+- **Start:** CMD0, CMD8, ACMD41 until ready, for more than one second if need be and with the same argument each
   time, CMD2, CMD3, CMD9, CMD7, ACMD6 (4.2.3). HCS is 0 when CMD8 was not answered. The clock is
   400 kHz at most until the card is identified, then 25 MHz (H 2.2.15).
 - **Address:** a block of 512 bytes with CCS, a byte without (4.7.4).
 - **Size:** CSD version, bits 127:126. Version 1 (value 1): `(C_SIZE + 1) * 1024` blocks of 512
   bytes, C_SIZE in 69:48. Version 0: `(C_SIZE + 1) << (C_SIZE_MULT + 2)` blocks of `1 <<
   READ_BL_LEN` bytes, in 73:62, 49:47 and 83:80 (5.3).
-- **Write protected:** CSD bits 13 (for good) and 12.
+- **Write protected:** CSD bits 13 (for good), 12, and 9 (until it loses power).
 - **Status, R1:** errors are 31:26, 24:19, 16, 15 and 3; 12:9 the state, in which 4 is `tran` and 7
-  `prg`; 8 ready for data (4.10.1).
+  `prg`; 8 ready for data (4.10.1). Most errors are told once: those of a transfer of many blocks in the
+  answer to the CMD12 that ends it, and not in the next status. A read of the last block may
+  say 31, out of range, for nothing (4.3.3).
 - **Times:** 100 ms for a read, 250 ms for a write, 500 ms on larger cards (4.6.2).
 - **Lasting:** a card's cache is off until the host enables it (4.17, table 5-30). Without it,
   what was written stays once the card is no longer busy.

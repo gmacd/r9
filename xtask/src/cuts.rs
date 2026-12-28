@@ -18,7 +18,8 @@
 //!
 //! An SD card without a cache has nothing to flush: what was written lasts once the card is no
 //! longer busy, which its driver waits for.  So its writes are in order without flushes.  QEMU
-//! has one in the log only as it ends.  Each is of a sector, and a cut may leave a block of the file system written in part.
+//! has one in the log only as it ends.  Each write is of a sector, and a cut may leave a block of
+//! the file system written in part.
 
 use std::{collections::HashMap, fs, ops::Range, path::Path, result::Result as StdResult};
 

@@ -9,7 +9,7 @@ use port::devsd::{DISKS, Disk};
 use port::fdt::{DeviceTree, Node};
 use port::once::Once;
 use port::println;
-use port::sd::{Card, Registers};
+use port::sd::{Card, Registers, silence};
 
 use crate::deviceutil::map_device_register;
 use crate::gic;
@@ -34,30 +34,41 @@ impl Registers for Mmio {
 
 static CARD: Once<Card<Mmio>> = Once::new();
 
-/// Serve the first card that a controller has, if there is one, as a disk.
+/// Serve the first card that a controller has, if there is one, as a disk.  The controllers share
+/// an interrupt, so all are silent before one is live.
 pub fn init(dt: &DeviceTree) {
+    let mut found = None;
     for name in CONTROLLERS {
         for node in dt.find_compatible(name).filter(|node| dt.node_is_enabled(node)) {
-            match start(dt, node) {
-                Ok(true) => return,
-                Ok(false) => {}
+            match start(dt, node, found.is_none()) {
+                Ok(Some(card)) => found = Some((node, card)),
+                Ok(None) => {}
                 Err(err) => println!("sd card: a controller is left alone: {err}"),
             }
         }
     }
+    if let Some((node, card)) = found
+        && let Err(err) = serve(dt, node, card)
+    {
+        println!("sd card: left alone: {err}");
+    }
 }
 
-/// Start the controller of `node` and the card in it, and give whether there is one.
-fn start(dt: &DeviceTree, node: Node) -> Result<bool> {
+/// Silence the controller of `node`, and if its card `is_wanted`, start both.
+fn start(dt: &DeviceTree, node: Node, is_wanted: bool) -> Result<Option<Card<Mmio>>> {
     let range = dt.node_reg(node, 0).ok_or("its node has no registers")?;
     if range.size() < REGISTERS_LEN {
         return Err("its node has too few registers");
     }
+    let regs = map_device_register(range, PageSize::Page4K)?;
+    silence(&regs);
+    if is_wanted { Card::start(regs) } else { Ok(None) }
+}
+
+/// Keep `card`, take the interrupt of its controller, that of `node`, and serve it.
+fn serve(dt: &DeviceTree, node: Node, card: Card<Mmio>) -> Result<()> {
     let interrupt = gic::intid_from_dt(dt, node, 0)?;
     let trigger = gic::trigger_from_dt(dt, node, 0)?;
-    let Some(card) = Card::start(map_device_register(range, PageSize::Page4K)?)? else {
-        return Ok(false);
-    };
     let card = CARD.set(card).map_err(|_| "there is one already")?;
     gic::enable_as(interrupt, trigger, |_| {
         if let Some(card) = CARD.get() {
@@ -68,5 +79,5 @@ fn start(dt: &DeviceTree, node: Node) -> Result<bool> {
     let n = DISKS.register(card)?;
     let geometry = card.geometry();
     println!("sd{n}: card, {} sectors of {}", geometry.sectors, geometry.sector_size);
-    Ok(true)
+    Ok(())
 }

@@ -19,6 +19,7 @@ const BLOCKS: usize = 0x04;
 const ARGUMENT: usize = 0x08;
 const COMMAND: usize = 0x0c;
 const RESPONSE: usize = 0x10;
+const STOP_RESPONSE: usize = 0x1c;
 const PORT: usize = 0x20;
 const PRESENT: usize = 0x24;
 const CONTROL: usize = 0x28;
@@ -164,6 +165,11 @@ pub fn poll(ms: u64, mut is_done: impl FnMut() -> crate::Result<bool>) -> crate:
     }
 }
 
+/// Have the controller behind `regs` not interrupt.
+pub fn silence(regs: &impl Registers) {
+    regs.write32(SIGNAL_ENABLE, 0);
+}
+
 impl<R: Registers> Controller<R> {
     /// Reset the controller, and give the card power and a clock of at most `hertz`.
     pub fn start(regs: R, hertz: u32) -> crate::Result<Controller<R>> {
@@ -178,7 +184,7 @@ impl<R: Registers> Controller<R> {
         };
         controller.reset(RESET_ALL)?;
         let regs = &controller.regs;
-        regs.write32(SIGNAL_ENABLE, 0);
+        silence(regs);
         regs.write32(STATUS_ENABLE, EVENTS);
         regs.write32(CONTROL, POWER);
         controller.pause(POWER_MS);
@@ -318,7 +324,7 @@ impl<R: Registers> Controller<R> {
     /// lines are free again.
     pub fn command(&self, command: Command, argument: u32) -> crate::Result<u32> {
         self.issue(command, argument, 0).inspect_err(|_| {
-            let _ = self.reset(RESET_LINES);
+            self.free_lines();
         })
     }
 
@@ -329,15 +335,20 @@ impl<R: Registers> Controller<R> {
         })
     }
 
-    /// Do a command with `data`, and give the first word of its answer (H 3.7.2.1).
-    /// [`abort`](Controller::abort) must follow an error.
-    pub fn transfer(&self, command: Command, argument: u32, data: Data) -> crate::Result<u32> {
+    /// Do a command with `data`, if the card takes it (H 3.7.2.1).
+    /// The card stops by itself after more than one block, and [`stop_answer`] is what it said
+    /// to that.  [`free_lines`] and [`stop`] must follow an error.
+    ///
+    /// [`stop_answer`]: Controller::stop_answer
+    /// [`free_lines`]: Controller::free_lines
+    /// [`stop`]: Controller::stop
+    pub fn transfer(&self, command: Command, argument: u32, data: Data) -> crate::Result<()> {
         let blocks = data.blocks();
         let is_read = matches!(data, Data::Read { .. });
         let many = if blocks > 1 { MANY | COUNTED | AUTO_STOP } else { 0 };
         let direction = if is_read { TO_HOST } else { 0 };
         self.regs.write32(BLOCKS, (blocks as u32) << 16 | BLOCK as u32);
-        let answer = self.issue(command, argument, HAS_DATA | many | direction)?;
+        super::checked(self.issue(command, argument, HAS_DATA | many | direction)?)?;
         match data {
             Data::Read { skip, buf } => {
                 for block in 0..blocks {
@@ -354,8 +365,7 @@ impl<R: Registers> Controller<R> {
                 }
             }
         }
-        self.wait(TRANSFER_DONE)?;
-        Ok(answer)
+        self.wait(TRANSFER_DONE)
     }
 
     /// Read a block from the port, of which the first byte belongs at `at` in `buf`.  What is
@@ -373,11 +383,19 @@ impl<R: Registers> Controller<R> {
         }
     }
 
-    /// End a transfer that failed, and have the lines free again (H 3.10.1).  The card may not
-    /// need the command that ends it, and then doesn't answer.
-    pub fn abort(&self) {
+    /// The card's answer to the stop that ended the last transfer of more than one block.
+    pub fn stop_answer(&self) -> u32 {
+        self.regs.read32(STOP_RESPONSE)
+    }
+
+    /// Give up what the controller does on the lines.
+    pub fn free_lines(&self) {
         let _ = self.reset(RESET_LINES);
+    }
+
+    /// Have the card end its transfer.  One that has none doesn't answer.
+    pub fn stop(&self) {
         let _ = self.issue(STOP, 0, IS_ABORT);
-        let _ = self.reset(RESET_LINES);
+        self.free_lines();
     }
 }

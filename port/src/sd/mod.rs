@@ -16,15 +16,15 @@
 //!
 //! A card may have a cache, which is off until the host enables it (P 4.17), and this driver
 //! doesn't.  So what is written lasts once the card has programmed it.  A write waits for that, and
-//! asks the card for its status, where it says what went wrong.  There is nothing left for a
+//! fails if the card says that something went wrong.  There is nothing left for a
 //! flush.
 
 mod host;
 
 use crate::devsd::{Disk, ERR_IO, Geometry};
 use crate::qlock::QLock;
-pub use host::Registers;
 use host::{Answer, Command, Controller, Data};
+pub use host::{Registers, silence};
 
 /// The bytes of a block of every transfer.
 const BLOCK: usize = 512;
@@ -61,12 +61,13 @@ const READY: u32 = 1 << 31;
 
 /// How long a card may take to get ready, and to program what was written, in milliseconds
 /// (P 4.2.3, 4.6.2).
-const READY_MS: u64 = 1000;
+const READY_MS: u64 = 1500;
 const PROGRAM_MS: u64 = 1000;
 
 /// The card's status (P 4.10.1): the errors, that it takes data, and the state, which is
 /// [`TRANSFER`] when it waits for a command.
 const ERRORS: u32 = 0xfdf9_8008;
+const OUT_OF_RANGE: u32 = 1 << 31;
 const READY_FOR_DATA: u32 = 1 << 8;
 const TRANSFER: u32 = 4;
 
@@ -139,6 +140,10 @@ impl<R: Registers> Card<R> {
 
     /// Transfer the blocks from `sector` on that `data` is.  After an error the card is made to
     /// wait for the next command.
+    ///
+    /// The card says how a transfer of many blocks went as it stops, and only then: the errors
+    /// are gone from its status after that.  It may say that it is out of range after a read of
+    /// its last block, which means nothing (P 4.3.3).
     fn transfer(&self, sector: u64, data: Data) -> crate::Result<()> {
         let is_read = matches!(data, Data::Read { .. });
         let command = match (is_read, data.blocks() > 1) {
@@ -147,18 +152,35 @@ impl<R: Registers> Card<R> {
             (false, false) => WRITE,
             (false, true) => WRITE_MANY,
         };
+        let is_last = sector + data.blocks() as u64 == self.geometry.sectors;
+        let ignored = if is_read && is_last { OUT_OF_RANGE } else { 0 };
+        let is_many = data.blocks() > 1;
         let unit = if self.counts_blocks { 1 } else { BLOCK as u64 };
         let argument = u32::try_from(sector * unit).map_err(|_| ERR_IO)?;
         let done = self
             .controller
             .transfer(command, argument, data)
-            .and_then(checked)
+            .and_then(|()| match is_many {
+                true => checked(self.controller.stop_answer() & !ignored),
+                false => Ok(()),
+            })
             .and_then(|()| if is_read { Ok(()) } else { self.settle() });
         done.map_err(|_| {
-            self.controller.abort();
-            let _ = self.controller.command(SEND_STATUS, self.address);
+            self.recover();
             ERR_IO
         })
+    }
+
+    /// Have the card wait for a command after an error (H 3.8.1).
+    fn recover(&self) {
+        self.controller.free_lines();
+        for _ in 0..2 {
+            self.controller.stop();
+            let status = self.controller.command(SEND_STATUS, self.address);
+            if status.is_ok_and(|status| state(status) == TRANSFER) {
+                return;
+            }
+        }
     }
 
     /// Wait until the card has programmed what it was given, and fail if it says that something
@@ -167,10 +189,15 @@ impl<R: Registers> Card<R> {
         let is_done = self.controller.wait_for(PROGRAM_MS, || {
             let status = self.controller.command(SEND_STATUS, self.address)?;
             checked(status)?;
-            Ok(status & READY_FOR_DATA != 0 && status >> 9 & 0xf == TRANSFER)
+            Ok(status & READY_FOR_DATA != 0 && state(status) == TRANSFER)
         })?;
         if is_done { Ok(()) } else { Err(ERR_IO) }
     }
+}
+
+/// The state in the card's `status`.
+fn state(status: u32) -> u32 {
+    status >> 9 & 0xf
 }
 
 /// Fail if the card's `status` has an error.
@@ -191,7 +218,7 @@ fn geometry(csd: u128) -> crate::Result<Geometry> {
         1 => (field(69, 48) + 1) * 1024,
         _ => return Err("the card is of a kind that is not known"),
     };
-    let is_read_only = field(13, 12) != 0;
+    let is_read_only = field(13, 12) != 0 || field(9, 9) != 0;
     Ok(Geometry { sectors, sector_size: BLOCK, is_read_only })
 }
 
