@@ -205,10 +205,18 @@ pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<Strin
     Ok(named(&format!("{holds}, {repairable} repaired")))
 }
 
+/// The client that the server's own tests use.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../fileserver/tests/common/client.rs"]
+mod client;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testdir::TestDir;
+    use client::{Client, walk};
+    use ninep::msg::{OREAD, OWRITE, T};
     use std::os::unix::fs::symlink;
 
     fn check(image: &Path, is_repair: bool) -> (std::result::Result<String, String>, String) {
@@ -266,6 +274,79 @@ mod tests {
         assert_eq!((stat.uid, stat.gid), (OWNER, OWNER));
         let len = fs.stat(sub, &mut buf).unwrap();
         assert_eq!(Stat::decode(&buf[..len]).unwrap().mtime, 1_000_000);
+    }
+
+    /// Fail unless the directory `fid` of the server has what is in the host's directory
+    /// `from`, and give how many files that is.
+    fn compare(client: &mut Client<Fs<Image>>, fid: u32, from: &Path) -> usize {
+        let mut paths: Vec<_> =
+            fs::read_dir(from).unwrap().map(|entry| entry.unwrap().path()).collect();
+        paths.sort();
+        let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_string();
+        let names: Vec<_> = paths.iter().map(|path| name(path)).collect();
+        client.walk(fid, 1000, &[]);
+        client.ok(T::Open { fid: 1000, mode: OREAD });
+        assert_eq!(client.list(1000, 8192), names);
+        client.ok(T::Clunk { fid: 1000 });
+        let mut count = 0;
+        for path in &paths {
+            let new = fid + 1;
+            client.walk(fid, new, &[&name(path)]);
+            let metadata = path.metadata().unwrap();
+            assert_eq!(client.mtime(new), metadata.mtime() as u32);
+            assert_eq!(client.stat(new).1 & 0o777, metadata.mode() & 0o777);
+            if path.is_dir() {
+                count += compare(client, new, path);
+            } else {
+                client.ok(T::Open { fid: new, mode: OREAD });
+                let mut data = Vec::new();
+                loop {
+                    let part = client.read(new, data.len() as u64, 8000);
+                    if part.is_empty() {
+                        break;
+                    }
+                    data.extend(part);
+                }
+                assert!(data == fs::read(path).unwrap(), "{}", path.display());
+                count += 1;
+            }
+            client.ok(T::Clunk { fid: new });
+        }
+        count
+    }
+
+    #[test]
+    fn an_image_is_served() {
+        let dir = TestDir::new("serve");
+        let image = &dir.path().join("image");
+        let from = &dir.path().join("from");
+        fs::create_dir_all(from.join("lib/deep/empty")).unwrap();
+        for (name, len) in [("motd", 20), ("none", 0), ("lib/large", 300_000), ("lib/deep/f", 4096)]
+        {
+            let data: Vec<u8> = (0..len).map(|at| (at / 7) as u8).collect();
+            fs::write(from.join(name), data).unwrap();
+        }
+        fs::set_permissions(from.join("motd"), fs::Permissions::from_mode(0o440)).unwrap();
+        mkfs(image, "1M", Some(from)).unwrap();
+        let open = || {
+            let file = OpenOptions::new().read(true).write(true).open(image).unwrap();
+            Client::new(Fs::mount(Image::new(file).unwrap()).unwrap())
+        };
+
+        let mut client = open();
+        assert_eq!(compare(&mut client, 0, from), 4);
+        client.create(1, "new", 0o644, OWRITE);
+        client.write(1, 0, b"new data");
+        client.ok(walk(0, 2, &["none"]));
+        client.ok(T::Remove { fid: 2 });
+        client.server.clunk_all().unwrap();
+        let (result, out) = check(image, false);
+        assert!(result.unwrap().ends_with("nothing wrong"));
+        assert_eq!(out, "");
+        let mut client = open();
+        client.walk(0, 1, &["new"]);
+        client.ok(T::Open { fid: 1, mode: OREAD });
+        assert_eq!(client.read(1, 0, 100), b"new data");
     }
 
     #[test]

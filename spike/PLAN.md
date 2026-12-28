@@ -55,6 +55,7 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M10 | Editor | acme-like editor |
 | M11 | PCIe and RP1 | A PCIe root complex driver for BCM2712; RP1's clocks, pins, resets and interrupts; the header UART driven wholly by r9 |
 | M12 | Pi 500+ | Everything above on real hardware |
+| M13 | USB | xHCI, a keyboard and a mouse, on `virt` and the Pi 500+; before the rest of M9 (`milestones/M13.md`) |
 
 Core commands: rc, ls, cat, echo, cp, mv, rm, mkdir, grep, sed, wc, ps, kill,
 bind, mount, date, ed.

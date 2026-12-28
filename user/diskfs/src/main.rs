@@ -1,0 +1,209 @@
+//! `diskfs [-r] [-s name] file` serves the file system that is on the disk `file`, such as
+//! `/dev/sd0/data`, or in any other file that can be read and written at an offset.  It
+//! posts the connection as `/srv/name`, for `mount`, and ends.  With no `-s` the name is
+//! the last two elements of the file's path put together, such as `sd0data`.
+//!
+//! The file system is checked first, and when anything is wrong with it that is printed
+//! and nothing is served.  `-r` repairs it, prints what that was, and serves it, unless
+//! something cannot be repaired: then nothing is changed.  Neither is done when `/srv` has
+//! the name already, since the server of that may be changing the disk.  A second server of
+//! one disk by another name is not noticed, nor is formatting a disk that is served: either
+//! destroys files.  The check needs memory: a bit for each block of 4096 bytes and a byte
+//! for every four, which is 104 kilobytes for a gigabyte.
+//!
+//! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
+//! It refuses a file that has one already, which `-F` replaces.
+//!
+//! The server is a child, which answers one request at a time.  It ends when nothing is
+//! mounted from it and it is not posted.  Every change is on the disk before its reply is
+//! sent, so a server that is killed leaves at worst what `-r` repairs.  When the disk
+//! fails to write, all changes are refused from then on, and files can still be read.
+
+#![no_std]
+#![no_main]
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use alloc::{boxed::Box, format, string::String, vec::Vec};
+
+use diskfs::{BLOCK, Block, By, Device, Finding, Fs};
+use fileserver::Server;
+use libr9::{Clock, Error, File, path};
+
+/// The error for a file that `-f` would wipe.
+const ERR_FORMATTED: &str = "has a file system already: -F replaces it";
+
+/// The error for a name that `/srv` has.
+const ERR_POSTED: &str = "/srv has a server of that name already";
+
+/// The error for a file system that a repair can put in order.
+const ERR_REPAIR: &str = "needs a repair: -r does it";
+
+/// The user a new file system belongs to when `$user` is not set.
+const USER: &str = "none";
+
+/// The program's main: the runtime's `_start` calls it.
+#[unsafe(no_mangle)]
+extern "C" fn main() {
+    let mut flags = libr9::flags();
+    let (mut name, mut is_repair, mut format) = (None, false, None);
+    while let Some(flag) = flags.next_flag() {
+        match flag {
+            's' => name = Some(flags.value().unwrap_or_else(|| usage())),
+            'r' => is_repair = true,
+            'f' => format = format.or(Some(false)),
+            'F' => format = Some(true),
+            _ => usage(),
+        }
+    }
+    let mut names = flags.operands();
+    let (Some(file), None) = (names.next(), names.next()) else { usage() };
+    let done = match format {
+        Some(_) if is_repair || name.is_some() => usage(),
+        Some(is_forced) => make(file, is_forced),
+        None => start(file, is_repair, name),
+    };
+    done.unwrap_or_else(|err| libr9::fail(file, err))
+}
+
+/// Say how the command is used and exit.
+fn usage() -> ! {
+    libr9::usage("diskfs [-r] [-s name] file | diskfs -f|-F file")
+}
+
+/// Make an empty file system in `file`, in place of one that is there if `is_forced`.
+fn make(file: &str, is_forced: bool) -> Result<(), Error> {
+    let mut disk = Disk::open(file)?;
+    match diskfs::scratch_len(&mut disk) {
+        Ok(_) | Err(diskfs::ERR_CUT) if !is_forced => return Err(ERR_FORMATTED.into()),
+        Ok(_) | Err(diskfs::ERR_CUT | diskfs::ERR_FORMAT) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut user = [0; diskfs::OWNER_MAX];
+    let user = libr9::getenv("user", &mut user).ok();
+    let uid = user.and_then(|user| core::str::from_utf8(user).ok()).unwrap_or(USER);
+    disk.is_ordered = false;
+    diskfs::format(&mut disk, By { uid, time: Clock::open().now() })?;
+    Ok(())
+}
+
+/// Check the file system in `file`, start its server and post that as `name`.
+fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
+    let mut disk = Disk::open(file)?;
+    let name = match name {
+        Some(name) => name.into(),
+        None => {
+            let path = disk.file.path()?;
+            let (dir, last) = path::last_two(&path);
+            format!("{dir}{last}")
+        }
+    };
+    if libr9::path_stat(&format!("/srv/{name}")).is_ok() {
+        return Err(ERR_POSTED.into());
+    }
+    check(file, &mut disk, is_repair)?;
+    let data = disk.file.fd();
+    let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
+    let fs = Box::new(Fs::mount(disk)?);
+    let server = libr9::start_server(&keep, move |connection| {
+        let mut clock = Clock::open();
+        let mut server = Box::new(Server::new(*fs, move || clock.now()));
+        let read = |buf: &mut [u8]| connection.read(buf).ok();
+        let served = fileserver::serve(&mut server, read, |buf| connection.write(buf).is_ok());
+        let flushed = server.tree_mut().device_mut().flush();
+        served.and(flushed)
+    })?;
+    libr9::post_server(&server, &name)
+}
+
+/// Look over the file system on `disk`, which is in `file`, and print what is wrong with
+/// it, which must be nothing unless it `is_repair` and that has put it right.
+fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<(), Error> {
+    let len = diskfs::scratch_len(disk)?;
+    let mut scratch: Vec<u8> = Vec::new();
+    scratch.try_reserve_exact(len).map_err(|_| diskfs::ERR_SCRATCH)?;
+    scratch.resize(len, 0);
+    let report = |finding: Finding| {
+        let note = if finding.is_repairable() { "" } else { ": cannot be repaired" };
+        libr9::eprintln!("diskfs: {file}: {finding}{note}");
+    };
+    if is_repair {
+        let repaired = diskfs::repair(disk, &mut scratch, report)?.repairable;
+        if repaired > 0 {
+            libr9::eprintln!("diskfs: {file}: {repaired} repaired");
+        }
+        return Ok(());
+    }
+    let summary = diskfs::check(disk, &mut scratch, report)?;
+    match (summary.damage, summary.repairable) {
+        (0, 0) => Ok(()),
+        (0, _) => Err(ERR_REPAIR.into()),
+        _ => Err(diskfs::ERR_DAMAGED.into()),
+    }
+}
+
+/// The blocks of a file.  When it is the `data` of a disk, the disk may hold back what is
+/// written, and write it in another order, until it is told to flush by its `ctl`.
+///
+/// A file system needs its writes in order, so there is a flush after each.  Formatting
+/// does not, but where it asks for a flush itself.
+struct Disk {
+    file: File,
+    control: Option<File>,
+    count: u32,
+    /// Whether each write is to be on the disk before the next.
+    is_ordered: bool,
+    /// Whether anything was written since the last flush.
+    is_changed: bool,
+}
+
+impl Disk {
+    fn open(name: &str) -> Result<Disk, Error> {
+        let file = File::open(name, libr9::ORDWR)?;
+        let path: String = file.path()?;
+        let control = match path::disk_dir(&path) {
+            Some(dir) => Some(File::open(&format!("{dir}/ctl"), libr9::OWRITE)?),
+            None => None,
+        };
+        let count = u32::try_from(file.stat()?.length / BLOCK as u64).unwrap_or(u32::MAX);
+        Ok(Disk { file, control, count, is_ordered: true, is_changed: false })
+    }
+}
+
+/// Where the block `block` starts.
+fn offset(block: u32) -> i64 {
+    i64::from(block) * BLOCK as i64
+}
+
+impl Device for Disk {
+    fn count(&self) -> u32 {
+        self.count
+    }
+
+    fn read(&mut self, block: u32, data: &mut Block) -> Result<(), &'static str> {
+        let mut done = 0;
+        while done < BLOCK {
+            let at = offset(block) + done as i64;
+            match libr9::pread(self.file.fd(), &mut data[done..], at) {
+                Some(len) if len > 0 => done += len,
+                _ => return Err("cannot read disk"),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u32, data: &Block) -> Result<(), &'static str> {
+        self.is_changed = true;
+        self.file.write_at(data, offset(block)).map_err(|_| "cannot write disk")?;
+        if self.is_ordered { self.flush() } else { Ok(()) }
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        if let Some(control) = self.control.as_ref().filter(|_| self.is_changed) {
+            control.write(b"flush").map_err(|_| "cannot flush disk")?;
+        }
+        self.is_changed = false;
+        Ok(())
+    }
+}

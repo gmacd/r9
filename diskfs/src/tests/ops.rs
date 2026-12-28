@@ -595,6 +595,10 @@ fn a_disk_moved_to_a_larger_one_needs_its_first_superblock() {
     disk.count = 150;
     assert_eq!(check_disk(&mut disk).0, []);
     assert_eq!(all_files(&mut Fs::mount(disk.clone()).unwrap()).len(), 1);
+    disk.count = 99;
+    assert_eq!(Fs::mount(disk.clone()).err(), Some(ERR_CUT));
+    assert_eq!(scratch_len(&mut disk), Err(ERR_CUT));
+    disk.count = 150;
     disk.change(SUPER, |block| block.fill(0));
     assert_eq!(Fs::mount(disk.clone()).err(), Some(ERR_FORMAT));
     disk.count = 99;

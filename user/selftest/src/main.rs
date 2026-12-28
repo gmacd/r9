@@ -21,6 +21,9 @@
 //! `echo: `, until the end of the file.
 //!
 //! An interrupt ends it all; other notes are ignored.
+//!
+//! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
+//! the root of a disk that is mounted.
 
 #![no_std]
 #![no_main]
@@ -31,6 +34,7 @@ extern crate alloc;
 mod commands;
 mod cons;
 mod disk;
+mod diskfs;
 mod harness;
 mod interrupt;
 mod notes;
@@ -120,24 +124,26 @@ const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256
 const PATH_BUF_LEN: usize = 256;
 
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's and the
-/// disk's, in the order its read lists them.  [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 12] = [
+/// disks', in the order its read lists them.  [`dev_files`] gives those of this machine.
+const DEV_FILES: [&str; 13] = [
     "cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl", "sd0",
+    "sd1",
 ];
 
-/// The files `/dev` holds here: the disk's directory is there only with a disk.
+/// The files `/dev` holds here: a disk's directory is there only with the disk.
 fn dev_files() -> &'static [&'static str] {
-    let has_disk = libr9::path_stat("#S/sd0").is_ok();
-    &DEV_FILES[..DEV_FILES.len() - usize::from(!has_disk)]
+    let absent = ["#S/sd0", "#S/sd1"].iter().filter(|disk| libr9::path_stat(disk).is_err()).count();
+    &DEV_FILES[..DEV_FILES.len() - absent]
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 34] = [
+const BOOT_PROGRAMS: [&str; 35] = [
     "basename",
     "bind",
     "cat",
     "cp",
     "date",
+    "diskfs",
     "echo",
     "ed",
     "fbflip",
@@ -197,6 +203,11 @@ const LEFT_PAUSE_MS: u64 = 10;
 extern "C" fn main() {
     if libr9::args().any(|arg| arg == vectors::NEW) {
         vectors::check_new();
+    }
+    if let Some(dir) = libr9::flags().operands().next() {
+        commands::check_in(dir);
+        libr9::println!("selftest: commands ok in {dir}");
+        return;
     }
     let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
@@ -275,6 +286,7 @@ fn check_all() {
     interrupt::check();
     notes::check(own);
     commands::check();
+    diskfs::check();
     shell::check();
     scripts::check();
     segments::check();
