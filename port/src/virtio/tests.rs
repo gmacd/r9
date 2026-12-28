@@ -625,6 +625,7 @@ fn the_line_falls_after_each_interrupt() {
 /// of range, which gives no answers.
 #[test]
 fn a_broken_device_is_told_of() {
+    let _lock = lock_for_test();
     let (device, driver) = started();
     device.inner().raise(2);
     device.signal(&driver);
