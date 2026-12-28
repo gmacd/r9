@@ -1,0 +1,126 @@
+# RP1's USB host controllers: reference sheet
+
+What M13's work on the Pi 500+ is written from. Facts only, in our own words. As
+for M11, whoever writes the driver reads this sheet and the public
+specifications, and does not open the Linux sources.
+
+Sources, named in brackets:
+
+- [tree] `aarch64/lib/bcm2712-rpi-500.dtb`
+- [rp1] RP1 Peripherals datasheet, RP-008370-DS
+- [xhci] Intel's eXtensible Host Controller Interface specification, 1.2
+- [linux] Raspberry Pi's Linux 6.18.70 (ba32401): `usb/dwc3`, `usb/host/xhci-*`,
+  `pinctrl-rp1`, `clk-rp1`. Synopsys publishes no manual for the core, so its
+  own registers are known from working code only.
+- [bring-up] `pi500plus-bringup.md`
+
+Nothing here has been seen on the board yet. T1 of M13 fills in section 6.
+
+## 1. The controllers
+
+- Two, alike: Synopsys `dwc_usb3` 3.30b, xHCI 1.2, host only. Each has two USB 2
+  ports, one SuperSpeed port, 64 device slots and four interrupt vectors
+  [rp1 5]. A USB 3 socket is one of each kind of port.
+- They are not PCI functions of their own, but blocks in RP1's BAR1 [rp1 5.1]:
+
+| | Registers | From BAR1 | Interrupt sources | First one's INTID |
+|---|---|---|---|---|
+| usbhost0 | RP1 0x4020_0000, 1 MiB | 0x20_0000 | 31 to 34 | 191 |
+| usbhost1 | RP1 0x4030_0000, 1 MiB | 0x30_0000 | 36 to 39 | 196 |
+
+- The tree names one source for each, 31 and 36, and calls them **rising edges**
+  (flags cell 1) [tree]. The datasheet agrees: these are the only true edges in
+  RP1 [rp1 6.2]. So they need no IACK_EN and no IACK.
+- xHCI's registers start at offset 0. The core's own are at 0xc100 to 0xc6ff [linux].
+
+## 2. The core's own registers [linux]
+
+| Offset | Name | Bits |
+|---|---|---|
+| 0xc104 | GSBUSCFG1 | 11:8 outstanding bus requests, less one |
+| 0xc110 | GCTL | 13:12 role, 1 is host; 5:4 shortened timers for simulation, must be 0; 3 no scrambling, must be 0; 0 no clock gating |
+| 0xc11c | GUCTL1 | 19 enhanced NAK handling at full speed; 17 no park mode at SuperSpeed; 15 no park mode at full and low speed |
+| 0xc120 | GSNPSID | the core and its version; 0x5533_330a or 0x5533_330b is expected |
+| 0xc200 + 4n | GUSB2PHYCFG, USB 2 port n | 6 let the PHY suspend |
+| 0xc2c0 + 4n | GUSB3PIPECTL, SuperSpeed port n | 28 no receiver detection in P3; 17 let the PHY suspend |
+
+What the tree asks for, and what it becomes [tree] [linux]:
+
+| Property | Setting |
+|---|---|
+| `dr_mode = "host"` | GCTL 13:12 = 1 |
+| `snps,axi-pipe-limit = 8` | GSBUSCFG1 11:8 = 7 |
+| `snps,enhanced-nak-fs-quirk` | GUCTL1 bit 19. The built-in keyboard is a full speed device |
+| `snps,parkmode-disable-ss-quirk`, `-fsls-quirk` | GUCTL1 bits 17 and 15 |
+| `snps,dis_rxdet_inp3_quirk` | GUSB3PIPECTL bit 28 |
+| `snps,tx-thr-num-pkt`, `snps,tx-max-burst` | SuperSpeed transmit only; not needed |
+
+**Order.** PHY registers with both suspend bits 0; GCTL; GSBUSCFG1; GUCTL1; the
+role; power off on every root port, so that the reset doesn't make it glitch;
+then xHCI's own reset and start [xhci 4.2]. Linux allows the PHYs to suspend
+again once the controller runs. That only saves power.
+
+No soft reset of the core and no PHY set-up is needed for a host-only core.
+
+**64-bit registers are written as two 32-bit words, and for ERSTBA the high word
+goes first.** This core reads the event ring's segment table when the low word
+is written [linux]. Writing the high word first is right on every controller, as
+ERSTSZ is set before.
+
+## 3. Clocks, pins and power
+
+- Linux sets no clock for the controllers: `clk-rp1` knows registers for a
+  microframe and a suspend clock for each and leaves them alone [linux]. Linux
+  runs after RP1 has been reset by the firmware, as r9 does (M11-T6), so the
+  reset values should do. *To be confirmed by T1.*
+- The sockets' 5 V: GPIO 42 is VBUS_EN and GPIO 43 the overcurrent input, both at
+  function `vbus1`, which is number 2 [tree] [linux]. Then the port power bit of
+  xHCI's PORTSC drives the pin. r9 resets RP1, so r9 must set the pins.
+- GPIO 34 to 53 are bank 2, whose registers are not where M11's sheet has bank
+  0's. From BAR1 [linux]:
+
+| | Control | Pad |
+|---|---|---|
+| GPIO n, 34 to 53 | 0xd_8004 + 8(n - 34) | 0xf_8004 + 4(n - 34) |
+| 42 | 0xd_8044 | 0xf_8024 |
+| 43 | 0xd_804c | 0xf_8028 |
+
+  The bits are those in M11's sheet. Linux turns both pads' input and output on
+  and clears the output overrides. The tree asks for no pull.
+- Whether the built-in keyboard's power hangs on VBUS_EN too isn't known.
+
+## 4. DMA
+
+- **The address RP1 uses for memory is the physical address**, for memory below
+  64 GiB. By the tree, RP1's 0 is PCI 0x10_0000_0000, which is CPU 0 [tree]. M11
+  opened that window. The driver should work it out from the two `dma-ranges`,
+  and refuse memory outside them.
+- **It is not coherent.** Neither RP1's nodes nor the root complex above has
+  `dma-coherent` [tree]. That answers the question M11 left open. So rings,
+  contexts and buffers are uncached normal memory, as the framebuffer is.
+- RP1's command bit 2 must be on. `rp1.rs` sets it with the first interrupt
+  source and **clears it with the last**, which would stop USB's DMA too.
+- There is no IOMMU: a wrong address in a ring writes anywhere in memory.
+- A message is sent after the event it is for. Both are writes on one PCIe
+  traffic class, so they stay in order on the link, if RP1's fabric keeps them so.
+  A read of a register of the controller at the start of the handler pushes
+  ahead of it what was written before.
+
+## 5. The built-in keyboard
+
+- An RP2040 with QMK, at full speed, on one of RP1's four USB 2 ports, 2e8a:0011
+  [bring-up]. Which port, and whether a hub is in between, isn't known.
+- Raspberry Pi's published source for the Pi 500's (`raspberrypi/vial-qmk`,
+  `keyboards/rpi/pi500`) turns on N-key rollover, mouse keys, media keys and a
+  debug console. So expect **several HID interfaces**, of which one is a boot
+  keyboard, and a mouse among them. The 500+'s own source was not found.
+- Its reset is GPIO 21 of the SoC's `gio` block (not RP1's), KEYB_RUN: low holds it
+  in reset. Raspberry Pi's updater drives it low and then leaves it high
+  [bring-up]. The tree gives it only a name. The keyboard scans keys while the
+  machine is off, so it is expected to be running.
+- It exists with ANSI, ISO and JIS layouts. The keys send the same usages, so the
+  layout is ours to choose. HID's country code is seldom set.
+
+## 6. What the board reports
+
+To be filled in by T1.
