@@ -46,6 +46,7 @@ pub mod pci;
 pub mod proc;
 pub mod qlock;
 pub mod screen;
+pub mod sd;
 pub mod segment;
 pub mod shared;
 pub mod sleep;

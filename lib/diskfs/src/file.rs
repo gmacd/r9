@@ -255,23 +255,32 @@ impl<D: Device> Fs<D> {
         Ok(())
     }
 
-    /// Write `data`, which is not empty and ends in a block a file can have, at
-    /// `offset` of the file `inode`.  All is on the disk then but the inode.
+    /// Fail unless there is room for `len` bytes, not 0, at `offset` of the file `inode`, and
+    /// have zeros after its end if it is to grow.  This changes nothing that the file has.
+    pub(crate) fn make_room(
+        &mut self,
+        inode: &Inode,
+        offset: u64,
+        len: usize,
+    ) -> Result<(), &'static str> {
+        let first = (offset / BLOCK as u64) as u32;
+        self.check_room(inode, first, blocks_in(offset + len as u64) - 1)?;
+        if first >= blocks_in(inode.length) {
+            self.clear_tail(inode)?;
+        }
+        Ok(())
+    }
+
+    /// Write `data` at `offset` of the file `inode`, which [`make_room`](Fs::make_room) was
+    /// called for.  All is on the disk then but the inode.
     pub(crate) fn store(
         &mut self,
         inode: &mut Inode,
         offset: u64,
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let end = offset + data.len() as u64;
-        let first = (offset / BLOCK as u64) as u32;
-        let stop = blocks_in(end);
-        self.check_room(inode, first, stop - 1)?;
-        if first >= blocks_in(inode.length) {
-            self.clear_tail(inode)?;
-        }
         self.store_blocks(inode, offset, data)?;
-        inode.length = inode.length.max(end);
+        inode.length = inode.length.max(offset + data.len() as u64);
         Ok(())
     }
 

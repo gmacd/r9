@@ -1,6 +1,7 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
-# usage: boot-check.sh <machine>   (raspi4b | virt | virt-8g)
+# usage: boot-check.sh <machine>   (raspi4b | raspi4b-sd | virt | virt-8g)
+# raspi4b-sd has an SD card, which is as the first disk of virt-8g.
 # virt-8g has two disks, new for each boot; the others have none.  sd0 is 16 MiB of zeros,
 # whose first and last sectors begin with a line that says which they are.  sd1 is a file
 # system that `cargo xtask mkfs` makes, in which `cargo xtask fsck` must find nothing wrong
@@ -19,11 +20,15 @@ machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
 expect="$root/spike/boot-expect/$machine.txt"
 log=$(mktemp)
-limit=${BOOT_TIMEOUT:-90}
+# raspi4b takes twice as long as virt, and longer on a busy host.
+case "$machine" in
+raspi4b*) limit=${BOOT_TIMEOUT:-240} ;;
+*) limit=${BOOT_TIMEOUT:-90} ;;
+esac
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
-raspi4b | virt | virt-8g) ;;
+raspi4b | raspi4b-sd | virt | virt-8g) ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
@@ -88,6 +93,13 @@ if [ "$machine" = virt-8g ]; then
     file=$(printf '%s' "$files" | sed 's/,/,,/g')
     # The device that QEMU is given last is the first in its device tree.
     set -- -drive "if=none,file=$file,format=raw,id=d1" -device virtio-blk-device,drive=d1 "$@"
+elif [ "$machine" = raspi4b-sd ]; then
+    disk=$(mktemp)
+    trap 'rm -f "$disk"' EXIT
+    trap 'exit 1' HUP INT TERM
+    make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
+    args=$(qemu_args raspi4b) || exit 1
+    set -- $args -drive "if=sd,file=$(printf '%s' "$disk" | sed 's/,/,,/g'),format=raw"
 else
     args=$(qemu_args "$machine") || exit 1
     set -- $args

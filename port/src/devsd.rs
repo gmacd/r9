@@ -49,6 +49,9 @@ use crate::once::Once;
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
+/// The error string for a request that the device could not do.
+pub const ERR_IO: &str = "disk i/o error";
+
 /// The error string for a write, or a driver's request, past the end of a disk.
 pub const ERR_PAST_END: &str = "past the end of the disk";
 
