@@ -21,41 +21,43 @@ pub fn init(dt: &DeviceTree) {
         return;
     }
     match find(dt) {
-        Ok((mut screen, memory)) => {
+        Ok(mut screen) => {
+            let memory = screen.memory;
             let Geometry { width, height, pitch } = screen.geometry;
             println!("screen: {width}x{height}, {pitch} bytes a row, at {memory}");
-            screen.second = second(dt, &screen, memory.start);
+            screen.second = second(dt, &screen);
             port::screen::register(screen);
         }
         Err(err) => println!("screen: none: {err}"),
     }
 }
 
-fn find(dt: &DeviceTree) -> Result<(Screen, PhysRange)> {
+fn find(dt: &DeviceTree) -> Result<Screen> {
     let mailbox::Framebuffer { geometry, memory } =
         mailbox::get_framebuffer().map_err(|_| "the firmware gave no framebuffer")?;
     geometry.check(&memory)?;
-    if pagealloc::is_memory(dt, &memory) {
+    if pagealloc::is_memory(dt, &memory.round(port::mem::PAGE_SIZE_4K)) {
         return Err("the framebuffer is in memory that r9 uses");
     }
     let pages = deviceutil::map_uncached(memory)?;
-    let pixels = VirtRange::with_len(pages.start, geometry.pitch * geometry.height);
-    Ok((Screen { geometry, pixels, second: None }, memory))
+    let len = geometry.pitch * geometry.height;
+    let pixels = VirtRange::with_len(pages.start, len);
+    Ok(Screen { geometry, pixels, memory, second: None })
 }
 
-/// Make the second buffer for `screen`, whose first is at `first`, and find out
-/// whether the display can flip.
-fn second(dt: &DeviceTree, screen: &Screen, first: PhysAddr) -> Option<Second> {
-    let (pixels, second) = match allocate(screen.pixels.size()) {
+/// Make the second buffer for `screen`, and find out whether the display can flip.
+fn second(dt: &DeviceTree, screen: &Screen) -> Option<Second> {
+    let (pixels, memory) = match allocate(screen.pixels.size()) {
         Ok(buffer) => buffer,
         Err(err) => {
             println!("screen: no second buffer: {err}");
             return None;
         }
     };
-    let display = match display::init(dt, &screen.geometry, [first, second]) {
+    let buffers = [screen.memory.start, memory.start];
+    let display = match display::init(dt, &screen.geometry, buffers) {
         Ok(display) => {
-            println!("screen: flips to a second buffer at {:#x}", second.addr());
+            println!("screen: flips to a second buffer at {:#x}", memory.start.addr());
             Some(display)
         }
         Err(err) => {
@@ -63,12 +65,11 @@ fn second(dt: &DeviceTree, screen: &Screen, first: PhysAddr) -> Option<Second> {
             None
         }
     };
-    Some(Second { pixels, display })
+    Some(Second { pixels, memory, display })
 }
 
-/// Allocate a black buffer of `len` bytes, and return where it is mapped and its
-/// physical address.
-fn allocate(len: usize) -> Result<(VirtRange, PhysAddr)> {
+/// Allocate a black buffer of `len` bytes, and return where it is mapped and its pages.
+fn allocate(len: usize) -> Result<(VirtRange, PhysRange)> {
     let memory = pagealloc::allocate_physrange(len, SECOND_BELOW)
         .map_err(|_| "there is not enough memory in one piece")?;
     let pages = match deviceutil::map_uncached(memory) {
@@ -85,5 +86,5 @@ fn allocate(len: usize) -> Result<(VirtRange, PhysAddr)> {
     // SAFETY: the pages were just mapped here for writing, nothing else uses them,
     // and they hold whole words.
     unsafe { core::slice::from_raw_parts_mut(pixels, pages.size() / 4) }.fill(OPAQUE_BLACK);
-    Ok((VirtRange::with_len(pages.start, len), memory.start))
+    Ok((VirtRange::with_len(pages.start, len), memory))
 }

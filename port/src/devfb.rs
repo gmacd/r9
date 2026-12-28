@@ -1,9 +1,13 @@
 //! The framebuffer device `#f`: the machine's screen, as two files.
 //!
 //! - `fb` is the pixels, row after row from the top, each row left to right.
-//! - `fbctl` reads as one line, `1920 1080 7680 x8r8g8b8`: the width, the
-//!   height, the bytes from one row to the next, and what a pixel holds from its
-//!   top bits down, as Plan 9 writes it.  See [`screen::PIXEL_LEN`].
+//! - `fbctl` reads as one line, `1920 1080 7680 x8r8g8b8 0`: the width, the
+//!   height, the bytes from one row to the next, what a pixel holds from its
+//!   top bits down, as Plan 9 writes it, and where `fb` starts in the attached
+//!   memory.  See [`screen::PIXEL_LEN`].
+//!
+//! `segattach` of `fb`, open for reading too, maps all of the screen's memory: each
+//! buffer from a page of its own.  It keeps `fb` open until it is detached.
 //!
 //! One program at a time can have `fb` open for writing.  On a machine without a
 //! screen `fbctl` reads as nothing and `fb` can't be opened.
@@ -23,9 +27,10 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
-use crate::mem::VirtRange;
+use crate::mem::{PAGE_SIZE_4K, PhysRange, VirtRange};
 use crate::qlock::QLock;
-use crate::screen::{self, Geometry, Screen};
+use crate::screen::{self, Geometry, Screen, Second};
+use crate::shared::Shared;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The error for `fb` on a machine without a screen.
@@ -56,12 +61,19 @@ struct State {
 }
 
 impl State {
+    /// The second buffer, if that is what `fb` is.
+    fn second<'a>(&self, screen: &'a Screen) -> Option<&'a Second> {
+        screen.second.as_ref().filter(|_| (self.shown == 1) != self.double)
+    }
+
     /// The pixels that `fb` is.
     fn pixels(&self, screen: &Screen) -> VirtRange {
-        match &screen.second {
-            Some(second) if (self.shown == 1) != self.double => second.pixels,
-            _ => screen.pixels,
-        }
+        self.second(screen).map_or(screen.pixels, |second| second.pixels)
+    }
+
+    /// Where `fb` starts in what [`memory_of`] gives.
+    fn start(&self, screen: &Screen) -> usize {
+        self.second(screen).map_or(0, |_| screen.pixels.size().next_multiple_of(PAGE_SIZE_4K))
     }
 
     /// Do what `message` asks.
@@ -107,18 +119,18 @@ const CHILDREN: [(Qid, &str); 2] = [
 ];
 
 /// The most bytes `fbctl` holds.
-const LINE_MAX: usize = 3 * 21 + "x8r8g8b8\n".len();
+const LINE_MAX: usize = 4 * 21 + "x8r8g8b8 ".len();
 
 /// The qid of the device's root.
 pub fn root_qid() -> Qid {
     Qid { path: ROOT_PATH, version: 0, ty: QTDIR }
 }
 
-/// What `fbctl` reads as.
-fn line(screen: Option<&Screen>) -> Text<LINE_MAX> {
+/// What `fbctl` reads as, when `fb` starts at `start`.
+fn line(screen: Option<&Screen>, start: usize) -> Text<LINE_MAX> {
     match screen {
         Some(Screen { geometry: Geometry { width, height, pitch }, .. }) => {
-            Text::format(format_args!("{width} {height} {pitch} x8r8g8b8\n"))
+            Text::format(format_args!("{width} {height} {pitch} x8r8g8b8 {start}\n"))
         }
         None => Text::format(format_args!("")),
     }
@@ -153,6 +165,14 @@ fn write_pixels(pixels: VirtRange, offset: u64, buf: &[u8]) -> usize {
     // SAFETY: as in `read_pixels`.  Any bytes are valid pixels.
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), to, n) };
     n
+}
+
+/// The buffers of `screen` as memory to attach, which keeps `file` open.
+fn memory_of(screen: &Screen, file: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
+    let len = screen.pixels.size();
+    let buffers = [Some(screen.memory), screen.second.as_ref().map(|second| second.memory)];
+    let buffers = buffers.map(|buffer| buffer.map(|b| PhysRange::with_pa_len(b.start, len)));
+    Shared::device(buffers, Arc::clone(file))
 }
 
 /// Exchange the pictures of a screen's two buffers.
@@ -204,7 +224,10 @@ impl Framebuffer {
                 let screen = screen.ok_or(ERR_NOSCREEN)?;
                 Ok(self.0.with(|state| read_pixels(state.pixels(screen), offset, buf)))
             }
-            FBCTL_PATH => Ok(line(screen).read_at(offset, buf)),
+            FBCTL_PATH => {
+                let start = screen.map_or(0, |screen| self.0.with(|state| state.start(screen)));
+                Ok(line(screen, start).read_at(offset, buf))
+            }
             _ => {
                 let children = CHILDREN.map(|(qid, name)| (qid, name, file_len(screen, qid)));
                 dev::read_records_with_len(dev::FB, offset, buf, children.into_iter())
@@ -290,6 +313,13 @@ impl Dev for Framebuffer {
     fn write(&self, chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
         self.write_on(screen::get(), chan, offset, buf)
     }
+
+    fn memory(&self, chan: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
+        if chan.qid().path != FB_PATH {
+            return Err(ERR_UNSUPPORTED);
+        }
+        memory_of(screen::get().ok_or(ERR_NOSCREEN)?, chan)
+    }
 }
 
 #[cfg(test)]
@@ -297,7 +327,7 @@ mod tests {
     use super::*;
     use crate::mach::mach;
     use crate::proc::{State as ProcState, kproc, lock_for_test, reset_for_test, with_table};
-    use crate::screen::{Flip, Second};
+    use crate::screen::Flip;
     use alloc::boxed::Box;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -326,7 +356,7 @@ mod tests {
     /// A screen of 3 by 2 pixels with a word between its rows.
     fn screen(second: Option<Second>) -> Screen {
         let geometry = Geometry { width: 3, height: 2, pitch: 16 };
-        Screen { geometry, pixels: buffer(), second }
+        Screen { geometry, pixels: buffer(), memory: PhysRange::with_len(0x1000, 32), second }
     }
 
     fn chan(path: u64) -> Arc<Chan> {
@@ -335,14 +365,15 @@ mod tests {
 
     #[test]
     fn fbctl_describes_the_screen() {
-        assert_eq!(line(Some(&screen(None))).as_ref(), "3 2 16 x8r8g8b8\n");
-        assert_eq!(line(None).as_ref(), "");
+        assert_eq!(line(Some(&screen(None)), 0).as_ref(), "3 2 16 x8r8g8b8 0\n");
+        assert_eq!(line(None, 0).as_ref(), "");
         let most = Screen {
             geometry: Geometry { width: usize::MAX, height: usize::MAX, pitch: usize::MAX },
             pixels: VirtRange::with_len(0, 0),
+            memory: PhysRange::with_len(0, 0),
             second: None,
         };
-        assert_eq!(line(Some(&most)).as_bytes().len(), LINE_MAX);
+        assert_eq!(line(Some(&most), usize::MAX).as_bytes().len(), LINE_MAX);
     }
 
     #[test]
@@ -455,7 +486,14 @@ mod tests {
         assert_eq!(files.read(), 1);
         device.close(&files.fb).unwrap();
 
-        let files = Files::open(&device, Some(Second { pixels: buffer(), display: None }));
+        let files = Files::open(
+            &device,
+            Some(Second {
+                pixels: buffer(),
+                memory: PhysRange::with_len(0x8000, 32),
+                display: None,
+            }),
+        );
         assert_eq!(files.send(b"flip"), Err(ERR_NOHIDDEN));
         assert_eq!(files.send(b"double\n"), Ok(7));
         device.close(&files.fbctl).unwrap();
@@ -464,6 +502,27 @@ mod tests {
         assert_eq!(files.send(b"flip"), Err(ERR_NOWRITER));
         files.reopen();
         assert_eq!(files.send(b"flip"), Err(ERR_NOHIDDEN));
+    }
+
+    /// The attached memory is one buffer after the other, and `fbctl` says which `fb` is.
+    #[test]
+    fn fbctl_finds_fb_in_the_attached_memory() {
+        let _guard = setup();
+        let device = Framebuffer::new();
+        let memory = PhysRange::with_len(0x8000, 32);
+        let files = Files::open(&device, Some(Second { pixels: buffer(), memory, display: None }));
+        let start = || {
+            let mut line = [0; LINE_MAX];
+            let n = device.read_on(Some(&files.screen), &files.fbctl, 0, &mut line).unwrap();
+            let line = core::str::from_utf8(&line[..n]).unwrap();
+            line.split_whitespace().last().unwrap().parse::<usize>().unwrap()
+        };
+        assert_eq!(start(), 0);
+        files.send(b"double").unwrap();
+        assert_eq!(start(), PAGE_SIZE_4K);
+        let attached = memory_of(&files.screen, &files.fb).unwrap();
+        assert_eq!((attached.size(), Arc::strong_count(&files.fb)), (2 * PAGE_SIZE_4K, 2));
+        assert_eq!(memory_of(&screen(None), &files.fb).unwrap().size(), PAGE_SIZE_4K);
     }
 
     /// Draw, flip and close: `fb` is the hidden buffer until the close.
@@ -489,7 +548,14 @@ mod tests {
     fn pictures_are_exchanged_where_the_display_cannot_flip() {
         let _guard = setup();
         let device = Framebuffer::new();
-        let files = Files::open(&device, Some(Second { pixels: buffer(), display: None }));
+        let files = Files::open(
+            &device,
+            Some(Second {
+                pixels: buffer(),
+                memory: PhysRange::with_len(0x8000, 32),
+                display: None,
+            }),
+        );
         check_pictures(&files);
         let mut buf = [0; 1];
         read_pixels(files.screen.pixels, 0, &mut buf);
@@ -529,7 +595,11 @@ mod tests {
         let _guard = setup();
         static DISPLAY: FakeDisplay = FakeDisplay::new();
         let display = &DISPLAY;
-        let second = Second { pixels: buffer(), display: Some(display) };
+        let second = Second {
+            pixels: buffer(),
+            memory: PhysRange::with_len(0x8000, 32),
+            display: Some(display),
+        };
         let files = Files::open(&display.device, Some(second));
         check_pictures(&files);
         assert_eq!(display.shown.load(Ordering::Relaxed), 1);
@@ -545,7 +615,11 @@ mod tests {
         let _guard = setup();
         static DISPLAY: FakeDisplay = FakeDisplay::new();
         let display = &DISPLAY;
-        let second = Second { pixels: buffer(), display: Some(display) };
+        let second = Second {
+            pixels: buffer(),
+            memory: PhysRange::with_len(0x8000, 32),
+            display: Some(display),
+        };
         let files = Files::open(&display.device, Some(second));
         files.draw(1);
         files.send(b"double").unwrap();

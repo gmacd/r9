@@ -95,6 +95,7 @@ mount: /dev/null /tmp: cannot mount that file
 fbtext: ok
 fbflip: 30 frames
 flip: ok
+attached screen: ok
 screentest: drew
 cons: pid ok
 cons: time ok

@@ -112,6 +112,7 @@ pub unsafe extern "Rust" fn arch_aspace_share(
     _pages: *const u64,
     _count: usize,
     _perms: port::segment::Perms,
+    _is_uncached: bool,
 ) -> bool {
     panic!("x86_64: address spaces are not implemented");
 }

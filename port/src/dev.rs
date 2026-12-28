@@ -314,7 +314,7 @@ pub trait Dev: Sync {
     }
 
     /// The memory that the file `chan` names stands for, for a process to attach.
-    fn memory(&self, _chan: &Chan) -> crate::Result<Arc<Shared>> {
+    fn memory(&self, _chan: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
         Err(ERR_UNSUPPORTED)
     }
 
@@ -536,7 +536,7 @@ pub(crate) fn give_back(chan: &Chan) {
 
 /// The memory that the file `chan` names stands for, asking its device.  Fails unless
 /// the Chan is open to read.
-pub fn memory(chan: &Chan) -> crate::Result<Arc<Shared>> {
+pub fn memory(chan: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
     chan.check_readable()?;
     DEVICES[chan.dev()].dev.memory(chan)
 }

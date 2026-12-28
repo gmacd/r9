@@ -111,6 +111,7 @@ unsafe extern "Rust" {
         pages: *const u64,
         count: usize,
         perms: crate::segment::Perms,
+        is_uncached: bool,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_copy(aspace: usize) -> usize;
@@ -314,11 +315,12 @@ unsafe fn arch_aspace_share(
     pages: *const u64,
     count: usize,
     perms: crate::segment::Perms,
+    is_uncached: bool,
 ) -> bool {
     // SAFETY: the caller's slice names these pages for the length of the call.
     let pages = unsafe { core::slice::from_raw_parts(pages, count) };
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
-    crate::testspace::share(aspace, base, pages, perms)
+    crate::testspace::share(aspace, base, pages, perms, is_uncached)
 }
 
 #[cfg(test)]
@@ -580,7 +582,8 @@ pub fn page_free(page: u64) {
     unsafe { arch_page_free(page) };
 }
 
-/// Map `pages`, which [`page_alloc`] gave, one after the other from `base` up in
+/// Map `pages`, which [`page_alloc`] gave or, when `is_uncached`, which are the memory
+/// of a device, one after the other from `base` up in
 /// `aspace`, or map none and return `false` when the machine cannot.  `aspace` doesn't
 /// own them: a copy of it does not have them, and [`aspace_unmap`] and
 /// [`aspace_free`] don't free them.
@@ -589,10 +592,11 @@ pub fn aspace_share(
     base: usize,
     pages: &[u64],
     perms: crate::segment::Perms,
+    is_uncached: bool,
 ) -> bool {
     // SAFETY: the handle came from aspace_make and has not been freed, and the slice
     // names the pages for the length of the call.
-    unsafe { arch_aspace_share(aspace.0, base, pages.as_ptr(), pages.len(), perms) }
+    unsafe { arch_aspace_share(aspace.0, base, pages.as_ptr(), pages.len(), perms, is_uncached) }
 }
 
 /// Unmap the pages for `[base, base + len)` in `aspace`, or `false` when

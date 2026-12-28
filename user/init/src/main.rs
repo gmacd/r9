@@ -1665,6 +1665,7 @@ fn check_screen() {
     check_text(&screen);
     run("/boot/bin/fbflip", &["30"], "");
     check_flip();
+    segments::check_screen(&screen);
     run("/boot/bin/screentest", &[], "");
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("init: /dev/fb stayed open after screentest")

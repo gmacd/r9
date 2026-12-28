@@ -267,7 +267,7 @@ impl Dev for Segments {
         removed.map(drop).ok_or(ERR_NOENT)
     }
 
-    fn memory(&self, chan: &Chan) -> crate::Result<Arc<Shared>> {
+    fn memory(&self, chan: &Arc<Chan>) -> crate::Result<Arc<Shared>> {
         match file_of(chan) {
             (number, File::Data) => memory_of(number),
             _ => Err(ERR_UNSUPPORTED),
@@ -336,7 +336,7 @@ mod tests {
     }
 
     fn memory(name: &str) -> Arc<Shared> {
-        dev::memory(&*open(&std::format!("{name}/data"), ORDWR).expect("it opens")).expect("memory")
+        dev::memory(&open(&std::format!("{name}/data"), ORDWR).expect("it opens")).expect("memory")
     }
 
     /// The pages the running process has at `base`, and whether it can write them.
@@ -431,8 +431,8 @@ mod tests {
         let bases: Vec<_> = (0..4).map(|_| attach(memory("big"), true).expect("room")).collect();
         assert_eq!(attach(memory("big"), true), Err(ERR_ATTACHED));
         bases.into_iter().for_each(|base| detach(base).expect("it is detached"));
-        assert_eq!(dev::memory(&*open("big/ctl", OREAD).unwrap()).err(), Some(ERR_UNSUPPORTED));
-        assert_eq!(dev::memory(&*walk("big/data").unwrap()).err(), Some(ERR_BADUSE));
+        assert_eq!(dev::memory(&open("big/ctl", OREAD).unwrap()).err(), Some(ERR_UNSUPPORTED));
+        assert_eq!(dev::memory(&walk("big/data").unwrap()).err(), Some(ERR_BADUSE));
         clear();
         assert_eq!(shared_pages(), 0);
     }

@@ -303,7 +303,7 @@ pub unsafe extern "Rust" fn arch_page_free(page: u64) {
 
 /// Map the `count` pages whose physical addresses are at `pages`, from `base` up in
 /// the space, with `perms`, and mark them as shared, so that the space never frees or
-/// copies them.  Fails, with none of them mapped, as [`arch_aspace_map`] does.
+/// copies them.  A device's memory is uncached, as the kernel maps it.  Fails, with none of them mapped, as [`arch_aspace_map`] does.
 /// Interrupts are masked for as long as it takes.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_share(
@@ -312,6 +312,7 @@ pub unsafe extern "Rust" fn arch_aspace_share(
     pages: *const u64,
     count: usize,
     perms: port::segment::Perms,
+    is_uncached: bool,
 ) -> bool {
     let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
         return false;
@@ -324,7 +325,10 @@ pub unsafe extern "Rust" fn arch_aspace_share(
     }
     // SAFETY: the caller's slice names these pages for the length of the call.
     let pages = unsafe { core::slice::from_raw_parts(pages, count) };
-    let entry = user_entry(perms).with_shared(true).with_page_or_table(true);
+    let mut entry = user_entry(perms).with_shared(true).with_page_or_table(true);
+    if is_uncached {
+        entry = entry.with_mair_index(vm::Mair::Uncached);
+    }
 
     let status = port::arch::splhi();
     vm::load_user_root(root_pa);

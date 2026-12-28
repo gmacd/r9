@@ -152,6 +152,51 @@ fn check_ends() {
     shut(named);
 }
 
+/// The attached memory of the screen is what `/dev/fb` reads as, in the hidden buffer
+/// too.  Whoever attached it is the one that writes until it is detached, in a child too.
+pub fn check_screen(screen: &libr9::screen::Screen) {
+    let Some(fb) = libr9::open("/dev/fb", libr9::ORDWR) else { libr9::exits("init: no /dev/fb") };
+    let Some(at) = libr9::segattach(fb) else { libr9::exits("init: no attach of /dev/fb") };
+    let Some(ctl) = libr9::open("/dev/fbctl", libr9::ORDWR) else { libr9::exits("init: no fbctl") };
+    let hidden = || -> usize {
+        let mut buf = [0; 120];
+        let line =
+            libr9::pread(ctl, &mut buf, 0).and_then(|n| core::str::from_utf8(&buf[..n]).ok());
+        let start = line.and_then(|line| line.split_ascii_whitespace().last()?.parse().ok());
+        start.unwrap_or_else(|| libr9::exits("init: /dev/fbctl did not read as it should"))
+    };
+    let last = screen.pitch * screen.height - 1;
+    let reads = |value| {
+        let mut byte = [0];
+        libr9::pread(fb, &mut byte, last as i64) == Some(1) && byte[0] == value
+    };
+    let send = |message: &[u8]| libr9::write(ctl, message) == Some(message.len());
+    expect(hidden() == 0 || hidden() > last, "fbctl gives a wrong place");
+    expect(send(b"double"), "no hidden buffer");
+    for value in [0x11, 0x22, 0x33] {
+        store(at, hidden() + last, value);
+        expect(reads(value), "/dev/fb is other memory");
+        expect(send(b"flip"), "no flip");
+    }
+    expect(reads(0x22), "the hidden buffer lost its picture");
+
+    let is_in_use =
+        || libr9::open("/dev/fb", libr9::OWRITE).is_none() && last_error_is("file in use");
+    shut(fb);
+    expect(is_in_use(), "a second program could write");
+    let pid = child(0, || {
+        libr9::sleep(60 * 60 * 1000);
+    });
+    wait_asleep(pid);
+    expect(libr9::segdetach(at), "a detach");
+    expect(is_in_use(), "the child does not count");
+    expect(write_ctl(pid, b"kill"), "a kill failed");
+    collect("killed");
+    expect(!send(b"flip"), "a flip without a writer");
+    shut(ctl);
+    libr9::println!("attached screen: ok");
+}
+
 /// A big segment is made again and again.  The kernel checks when init has ended that
 /// every page came back.
 fn check_freed() {

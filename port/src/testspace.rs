@@ -16,7 +16,7 @@ pub(crate) struct Page {
     pub(crate) perms: Perms,
     bytes: Vec<u8>,
     /// The number of the page when it is shared memory, which the space doesn't own.
-    shared: Option<u64>,
+    pub(crate) shared: Option<u64>,
 }
 
 /// The pages of one space by address.
@@ -105,15 +105,23 @@ pub(crate) fn shared_pages() -> usize {
 }
 
 /// Map `pages` of shared memory from `base` up, or none when one is mapped there.  It
-/// takes a page, as a table does on the machine.
-pub(crate) fn share(aspace: usize, base: usize, pages: &[u64], perms: Perms) -> bool {
+/// takes a page, as a table does on the machine.  Only the memory of a device is
+/// uncached.
+pub(crate) fn share(
+    aspace: usize,
+    base: usize,
+    pages: &[u64],
+    perms: Perms,
+    is_uncached: bool,
+) -> bool {
     let share = |space: &mut Space| {
         let at = |i: usize| base + i * PAGE_SIZE_4K;
         if FREE_PAGES.get() == 0 || (0..pages.len()).any(|i| space.contains_key(&at(i))) {
             return false;
         }
         for (i, &page) in pages.iter().enumerate() {
-            assert!(SHARED.with(|shared| shared.borrow().contains(&page)), "a freed page");
+            let is_there = SHARED.with(|shared| shared.borrow().contains(&page));
+            assert!(is_uncached || is_there, "a freed page");
             space.insert(at(i), Page { perms, bytes: Vec::new(), shared: Some(page) });
         }
         FREE_PAGES.set(FREE_PAGES.get() - 1);

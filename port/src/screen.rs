@@ -44,6 +44,8 @@ impl Geometry {
 pub struct Screen {
     pub geometry: Geometry,
     pub pixels: VirtRange,
+    /// Where the pixels are, from a page on.  All of the last page is the screen's.
+    pub memory: PhysRange,
     /// A buffer to draw in while the other is shown, if there is memory for one.
     pub second: Option<Second>,
 }
@@ -51,6 +53,8 @@ pub struct Screen {
 /// A screen's second buffer, as long as its first.
 pub struct Second {
     pub pixels: VirtRange,
+    /// As for the first.
+    pub memory: PhysRange,
     /// What changes the buffer that is shown.  Without it the first always is.
     pub display: Option<&'static dyn Flip>,
 }

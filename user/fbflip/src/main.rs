@@ -1,24 +1,20 @@
 //! Move a white bar over a plain background for the number of frames given, and
-//! print how long that took.  Each frame is drawn in the hidden buffer and then
-//! shown, so on a display that can flip, the bar never has a break in it.
+//! print how long that took.  Each frame is drawn in the screen's hidden memory and
+//! then shown, so on a display that can flip, the bar never has a break in it.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use core::ops::Range;
-use libr9::File;
-use libr9::screen::{PIXEL_LEN, Screen};
+use libr9::screen::{Pixels, Screen};
 
 /// The width of the bar, and how far it moves in a frame, in pixels.
 const BAR: usize = 64;
 const STEP: usize = 8;
 
-/// The most pixels drawn with one write.
-const RUN: usize = 512;
-
-const WHITE: [u8; PIXEL_LEN] = [0xff; PIXEL_LEN];
-const GREY: [u8; PIXEL_LEN] = [0x40, 0x40, 0x40, 0xff];
+const WHITE: u32 = 0xffff_ffff;
+const GREY: u32 = 0xff40_4040;
 
 /// The program's main: the runtime's `_start` calls it.  Its argument is the number
 /// of frames.
@@ -32,31 +28,28 @@ extern "C" fn main() {
         libr9::eprintln!("usage: fbflip frames");
         libr9::exits("usage")
     };
-    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
+    let mut pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    let screen = pixels.screen();
     if screen.width < BAR + STEP {
         libr9::exits("fbflip: the screen is too small");
     }
-    let [fb, ctl] = ["/dev/fb", "/dev/fbctl"]
-        .map(|path| File::open(path, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(path, err)));
-
-    send(&ctl, b"double");
     for _ in 0..2 {
-        draw(&fb, &screen, 0..screen.width, 0..0);
-        send(&ctl, b"flip");
+        draw(&mut pixels, 0..screen.width, 0..0);
+        flip(&mut pixels);
     }
     let start = libr9::nsec();
     for frame in 0..frames {
         let bar = bar_at(frame, &screen);
         let old = bar_at(frame.saturating_sub(2), &screen);
-        draw(&fb, &screen, bar.start.min(old.start)..bar.end.max(old.end), bar);
-        send(&ctl, b"flip");
+        draw(&mut pixels, old, bar);
+        flip(&mut pixels);
     }
     let ms = (libr9::nsec() - start) / 1_000_000;
     libr9::println!("fbflip: {frames} frames in {ms} ms");
 }
 
-fn send(ctl: &File, message: &[u8]) {
-    ctl.write(message).unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
+fn flip(pixels: &mut Pixels) {
+    pixels.flip().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
 }
 
 /// The columns of the bar in a frame.  It goes from side to side.
@@ -67,18 +60,11 @@ fn bar_at(frame: usize, screen: &Screen) -> Range<usize> {
     start..start + BAR
 }
 
-/// Draw the given columns of every row: white in `bar`, and grey elsewhere.
-fn draw(fb: &File, screen: &Screen, columns: Range<usize>, bar: Range<usize>) {
-    let mut pixels = [GREY; RUN];
-    for from in columns.clone().step_by(RUN) {
-        let run = RUN.min(columns.end - from);
-        for (x, pixel) in (from..).zip(&mut pixels[..run]) {
-            *pixel = if bar.contains(&x) { WHITE } else { GREY };
-        }
-        let bytes = pixels[..run].as_flattened();
-        for y in 0..screen.height {
-            fb.write_at(bytes, screen.offset(from, y))
-                .unwrap_or_else(|err| libr9::fail("/dev/fb", err));
-        }
+/// Draw every row: grey in the columns `background`, and then white in `bar`.
+fn draw(pixels: &mut Pixels, background: Range<usize>, bar: Range<usize>) {
+    for y in 0..pixels.screen().height {
+        let row = pixels.row(y);
+        row[background.clone()].fill(GREY);
+        row[bar.clone()].fill(WHITE);
     }
 }
