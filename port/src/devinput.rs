@@ -44,6 +44,27 @@
 //! - `K` says that a key went up, and has the keys that are still down, or none.
 //! - `c` has the one character that was typed, which comes again while its key repeats.
 //!
+//! A key without a character of its own has one from Unicode's private use area in `k` and
+//! `K`, the same as in Plan 9's and 9front's `keyboard(6)`:
+//!
+//! | Key | Character |
+//! |---|---|
+//! | F1 to F12 | U+F001 to U+F00C |
+//! | Home, Up, Page Up | U+F00D, U+F00E, U+F00F |
+//! | Print Screen, Left, Right | U+F010, U+F011, U+F012 |
+//! | Page Down, Insert | U+F013, U+F014 |
+//! | Alt, Shift, Ctrl | U+F015, U+F016, U+F017 |
+//! | End, Scroll Lock | U+F018, U+F019 |
+//! | Down | U+F800 |
+//! | Pause | U+F861 |
+//! | Caps Lock, Num Lock | U+F864, U+F865 |
+//! | AltGr, the logo key | U+F867, U+F868 |
+//!
+//! Two keys with the same character, as the left and the right Shift, are in a message
+//! once, for as long as one of them is down.  These characters are not typed: a driver
+//! writes no `c` with one, so none comes to the console.  The device itself knows none of
+//! them, and hands on what the driver writes.
+//!
 //! One program at a time has `kbd` open.  A read waits until there is a message, and gives
 //! as many whole ones as fit.  One with no room for the first fails and takes nothing.
 //!
