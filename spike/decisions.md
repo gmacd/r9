@@ -109,3 +109,30 @@ bottom of the address space unmapped for the same reason.
 - The environment table may stay growable, capped at 64 entries.
 - The stat record is 9P2000's (decision 19).
 
+
+## 22. The disk file system is r9's own
+
+Graham accepted "one simple file system" at the start. FAT cannot hold
+what 9P's stat carries (owner and group names, modes, long names
+without tricks), and Plan 9's own (kfs, cwfs, hjfs) are each larger
+than the rest of this user land. r9's has a superblock, a block
+bitmap, fixed-size inodes with direct and indirect blocks, and
+directories as files of entries; the stat record is stored as 9P has
+it. It is a `no_std` crate tested on the host over a block trait, with
+a tool in `xtask` to make and check images, and a server in user space
+that speaks 9P over a block file. Writes are ordered so that a crash
+leaves a file system the checker can repair without losing a file that
+was complete; there is no journal.
+
+## 23. From M6
+
+- The interrupt key is ^C, not Plan 9's DEL: a serial terminal's
+  backspace sends DEL.
+- ^C notes the group that wrote `notegroup` to `#c/consctl`; `rc`
+  claims the key before each prompt and after each foreground wait.
+- An error of `rc`'s own ends a shell that is not interactive, as
+  Plan 9's; a second ^C gives up the wait for a foreground command.
+- `rfork` whose caller is noted during the copy fails as interrupted.
+- `init` ends the machine when its shell exits `halt`.
+- The local model no longer implements at `sed`'s size (Graham may
+  overrule); it keeps narrow second reviews.
