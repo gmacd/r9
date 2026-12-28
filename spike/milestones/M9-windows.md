@@ -1,6 +1,6 @@
 # M9, second part: windows
 
-Status: approved 2026-12-28; T8 to T10 done. Follows T1 to T7 of `M9.md`.
+Status: approved and done, T8 to T11, 2026-12-28. Follows T1 to T7 of `M9.md`.
 
 Result: several programs draw at once, each in its own window, without tearing.
 Windows overlap, and are moved and raised by writing to files, from the serial console
@@ -154,6 +154,7 @@ On the Pi 500+ at 1920x1080, 2026-12-28, 300 frames of `fbflip` in each window:
 | Two, 960x540, and two busy programs | 2.6 ms | 60; 7.5 before |
 
 Ten busy programs change nothing either.
+By eye, nothing tears, and a window that moves leaves nothing behind.
 
 The busy ones are why the run queue is in two parts: a process that has slept since it
 last used up a slice goes ahead of those that have not, and cuts their slices short. When

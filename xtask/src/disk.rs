@@ -1,0 +1,329 @@
+//! Images of `diskfs` file systems: `mkfs` makes one, and `fsck` looks one over.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use diskfs::{BLOCK, Block, By, Device, Finding, Fs, Id, ROOT, Summary};
+use ninep::{DMDIR, Stat};
+
+use crate::Result;
+
+/// The user and group of the files `mkfs` makes.
+const OWNER: &str = "none";
+
+/// An image file.  A write to it is on the host's disk only after a sync.
+struct Image {
+    file: File,
+    count: u32,
+}
+
+impl Image {
+    fn new(file: File) -> Result<Image> {
+        let count = u32::try_from(file.metadata()?.len() / BLOCK as u64)?;
+        Ok(Image { file, count })
+    }
+}
+
+impl Device for Image {
+    fn count(&self) -> u32 {
+        self.count
+    }
+
+    fn read(&mut self, block: u32, data: &mut Block) -> std::result::Result<(), &'static str> {
+        let offset = block as u64 * BLOCK as u64;
+        self.file.read_exact_at(data, offset).map_err(|_| "cannot read image")
+    }
+
+    fn write(&mut self, block: u32, data: &Block) -> std::result::Result<(), &'static str> {
+        let offset = block as u64 * BLOCK as u64;
+        self.file.write_all_at(data, offset).map_err(|_| "cannot write image")
+    }
+
+    fn flush(&mut self) -> std::result::Result<(), &'static str> {
+        Ok(())
+    }
+}
+
+/// The bytes that `text` says: a number, and a K, M or G for that many times 1024, its
+/// square or its cube.
+fn parse_size(text: &str) -> Result<u64> {
+    let (number, unit) = match text.char_indices().last() {
+        Some((at, 'K' | 'k')) => (&text[..at], 1 << 10),
+        Some((at, 'M' | 'm')) => (&text[..at], 1 << 20),
+        Some((at, 'G' | 'g')) => (&text[..at], 1 << 30),
+        _ => (text, 1),
+    };
+    let size = number.parse::<u64>().ok().and_then(|number| number.checked_mul(unit));
+    let size = size.ok_or_else(|| format!("bad size: {text}"))?;
+    if !size.is_multiple_of(BLOCK as u64) {
+        return Err(format!("size is not a multiple of {BLOCK}: {text}").into());
+    }
+    if size / BLOCK as u64 > u32::MAX as u64 {
+        return Err(format!("size is over {} blocks: {text}", u32::MAX).into());
+    }
+    Ok(size)
+}
+
+/// Make the file `image` a file system of `size` bytes, with a copy of what is in `dir` if
+/// that is given, and say what was made.  When it fails there is no `image`.
+pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>) -> Result<String> {
+    let size = parse_size(size)?;
+    if image.exists() && !image.is_file() {
+        return Err(format!("{}: not a file", image.display()).into());
+    }
+    if let Some(dir) = dir
+        && !dir.is_dir()
+    {
+        return Err(format!("{}: not a directory", dir.display()).into());
+    }
+    if let Some(dir) = dir
+        && is_in(image, dir)?
+    {
+        return Err(format!("{}: is in {}", image.display(), dir.display()).into());
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(image)?;
+    let made = fill_image(file, size, dir);
+    if made.is_err() {
+        let _ = fs::remove_file(image);
+    }
+    Ok(format!("{}: {}", image.display(), made?))
+}
+
+/// Whether the file `image`, which need not be there, is in the directory `dir`.
+fn is_in(image: &Path, dir: &Path) -> Result<bool> {
+    let place = if image.exists() {
+        fs::canonicalize(image)?
+    } else {
+        let above = image.parent().filter(|above| !above.as_os_str().is_empty());
+        fs::canonicalize(above.unwrap_or(Path::new(".")))?
+    };
+    Ok(place.starts_with(fs::canonicalize(dir)?))
+}
+
+fn fill_image(file: File, size: u64, dir: Option<&Path>) -> Result<String> {
+    file.set_len(size)?;
+    let mut disk = Image::new(file)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let layout = diskfs::format(&mut disk, By { uid: OWNER, time: seconds(now as i64) })?;
+    let mut fs = Fs::mount(disk)?;
+    if let Some(dir) = dir {
+        copy_dir(&mut fs, ROOT, dir)?;
+    }
+    let free = fs.free_blocks();
+    fs.into_device().file.sync_all()?;
+    Ok(format!("{} blocks, {} inodes, {free} blocks free", layout.blocks, layout.inodes))
+}
+
+/// A time of the host's as a stat has it.
+fn seconds(time: i64) -> u32 {
+    time.clamp(0, u32::MAX as i64 - 1) as u32
+}
+
+/// Copy the files in the host's directory `from` to `dir`, in the order of their names.
+fn copy_dir(fs: &mut Fs<Image>, dir: Id, from: &Path) -> Result<()> {
+    let mut paths =
+        fs::read_dir(from)?.map(|entry| Ok(entry?.path())).collect::<Result<Vec<_>>>()?;
+    paths.sort();
+    for path in paths {
+        copy_file(fs, dir, &path).map_err(|err| {
+            let text = err.to_string();
+            let is_named = text.starts_with(&*from.to_string_lossy());
+            if is_named { err } else { format!("{}: {text}", path.display()).into() }
+        })?;
+    }
+    Ok(())
+}
+
+/// Copy the host's file or directory `path` to `dir`, with its permissions and mtime.
+fn copy_file(fs: &mut Fs<Image>, dir: Id, path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let name = path.file_name().and_then(|name| name.to_str()).ok_or("bad file name")?;
+    let by = By { uid: OWNER, time: seconds(metadata.mtime()) };
+    let mode = metadata.permissions().mode() & 0o777;
+    let id = if metadata.is_dir() {
+        let id = fs.create(dir, name, DMDIR | mode, by)?;
+        copy_dir(fs, id, path)?;
+        id
+    } else if metadata.is_file() {
+        let id = fs.create(dir, name, mode, by)?;
+        let mut file = File::open(path)?;
+        let mut data = vec![0; 16 * BLOCK];
+        let mut offset = 0;
+        loop {
+            let len = file.read(&mut data)?;
+            if len == 0 {
+                break;
+            }
+            fs.write(id, offset, &data[..len], by)?;
+            offset += len as u64;
+        }
+        id
+    } else {
+        return Err("neither a file nor a directory".into());
+    };
+    fs.wstat(id, &Stat { mtime: by.time, ..Stat::unchanged() }, by)?;
+    Ok(())
+}
+
+/// Look over the file system in the file `image`, and repair it when `is_repair`.  Each
+/// thing that is wrong is a line to `out`.  Gives the summary, which is the error when
+/// something is still wrong.
+pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<String> {
+    let named = |err: &str| format!("{}: {err}", image.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .write(is_repair)
+        .open(image)
+        .map_err(|err| named(&err.to_string()))?;
+    let mut disk = Image::new(file)?;
+    let mut scratch = vec![0; diskfs::scratch_len(&mut disk).map_err(named)?];
+    let mut written = Ok(());
+    let report = |finding: Finding| {
+        let note = if finding.is_repairable() { "" } else { ": cannot be repaired" };
+        if written.is_ok() {
+            written = writeln!(out, "{finding}{note}");
+        }
+    };
+    let summary = diskfs::check(&mut disk, &mut scratch, report).map_err(named)?;
+    written?;
+    let Summary { files, dirs, free_blocks, repairable, damage } = summary;
+    let holds = format!("{files} files, {dirs} directories, {free_blocks} blocks free");
+    if repairable + damage == 0 {
+        return Ok(named(&format!("{holds}, nothing wrong")));
+    }
+    if !is_repair || damage > 0 {
+        let left = named(&format!("{holds}, {repairable} to repair, {damage} beyond repair"));
+        return Err(left.into());
+    }
+    diskfs::repair(&mut disk, &mut scratch, |_| ()).map_err(named)?;
+    disk.file.sync_all()?;
+    Ok(named(&format!("{holds}, {repairable} repaired")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+    use std::os::unix::fs::symlink;
+
+    fn check(image: &Path, is_repair: bool) -> (std::result::Result<String, String>, String) {
+        let mut out = Vec::new();
+        let result = fsck(image, is_repair, &mut out).map_err(|err| err.to_string());
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_size_has_a_unit() {
+        assert_eq!(parse_size("32768").unwrap(), 32768);
+        assert_eq!(parse_size("32K").unwrap(), 32768);
+        assert_eq!(parse_size("3m").unwrap(), 3 << 20);
+        assert_eq!(parse_size("2G").unwrap(), 2 << 30);
+        for bad in ["", "K", "1T", "-1", "1.5M", "1é", "100", "5000", "17179869183G", "16384G"] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_image_has_the_files_of_a_directory() {
+        let dir = TestDir::new("mkfs");
+        let image = &dir.path().join("image");
+        let from = &dir.path().join("from");
+        fs::create_dir_all(from.join("sub/empty")).unwrap();
+        fs::write(from.join("small"), "small").unwrap();
+        let large: Vec<u8> = (0..300_000).map(|at| (at / 9) as u8).collect();
+        fs::write(from.join("sub/large"), &large).unwrap();
+        fs::set_permissions(from.join("small"), fs::Permissions::from_mode(0o640)).unwrap();
+        let time = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        File::open(from.join("small")).unwrap().set_modified(time).unwrap();
+        File::open(from.join("sub")).unwrap().set_modified(time).unwrap();
+
+        let said = mkfs(image, "1M", Some(from)).unwrap();
+        assert!(said.ends_with("image: 256 blocks, 64 inodes, 170 blocks free"), "{said}");
+        assert_eq!(image.metadata().unwrap().len(), 1 << 20);
+        let (result, out) = check(image, false);
+        let want = "2 files, 3 directories, 170 blocks free, nothing wrong";
+        assert!(result.unwrap().ends_with(want));
+        assert_eq!(out, "");
+
+        let mut fs = Fs::mount(Image::new(File::open(image).unwrap()).unwrap()).unwrap();
+        let sub = fs.walk(ROOT, "sub").unwrap();
+        let id = fs.walk(sub, "large").unwrap();
+        let mut data = vec![0; large.len() + 1];
+        assert_eq!(fs.read(id, 0, &mut data), Ok(large.len()));
+        assert!(data[..large.len()] == large);
+        let empty = fs.walk(sub, "empty").unwrap();
+        assert!(fs.is_dir(empty).unwrap());
+        let small = fs.walk(ROOT, "small").unwrap();
+        let mut buf = [0; 512];
+        let len = fs.stat(small, &mut buf).unwrap();
+        let stat = Stat::decode(&buf[..len]).unwrap();
+        assert_eq!((stat.mode, stat.mtime, stat.length), (0o640, 1_000_000, 5));
+        assert_eq!((stat.uid, stat.gid), (OWNER, OWNER));
+        let len = fs.stat(sub, &mut buf).unwrap();
+        assert_eq!(Stat::decode(&buf[..len]).unwrap().mtime, 1_000_000);
+    }
+
+    #[test]
+    fn a_directory_that_does_not_fit_makes_no_image() {
+        let dir = TestDir::new("mkfs-bad");
+        let image = &dir.path().join("image");
+        let from = &dir.path().join("from");
+        fs::create_dir_all(from.join("sub")).unwrap();
+        let fails = |size: &str, from: &Path, want: &str| {
+            let err = mkfs(image, size, Some(from)).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+            assert!(!image.exists());
+        };
+        fs::write(from.join("sub/large"), vec![1; 100_000]).unwrap();
+        fails("64K", from, "from/sub/large: file system full");
+        fails("16K", from, "disk too small");
+        fs::remove_file(from.join("sub/large")).unwrap();
+        fs::write(from.join("sub/a\nb"), "").unwrap();
+        fails("1M", from, "a\nb: bad file name");
+        fs::remove_file(from.join("sub/a\nb")).unwrap();
+        symlink("large", from.join("sub/link")).unwrap();
+        fails("1M", from, "from/sub/link: neither a file nor a directory");
+        fails("1M", &from.join("none"), "from/none: not a directory");
+        fails("1M", dir.path(), "image: is in");
+        let inside = &from.join("sub/kept");
+        fs::write(inside, "kept").unwrap();
+        assert!(mkfs(inside, "1M", Some(from)).unwrap_err().to_string().contains("is in"));
+        assert_eq!(fs::read(inside).unwrap(), b"kept");
+        assert!(mkfs(from, "1M", None).unwrap_err().to_string().ends_with("from: not a file"));
+        mkfs(image, "1M", None).unwrap();
+    }
+
+    #[test]
+    fn a_repair_mends_an_image_and_a_check_does_not() {
+        let dir = TestDir::new("fsck");
+        let image = &dir.path().join("image");
+        mkfs(image, "1M", None).unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(image).unwrap();
+        file.write_all_at(&[3], 2 * BLOCK as u64 + 20).unwrap();
+        for _ in 0..2 {
+            let (result, out) = check(image, false);
+            assert!(result.unwrap_err().ends_with("2 to repair, 0 beyond repair"));
+            assert_eq!(out, "block 160: in use by nothing\nblock 161: in use by nothing\n");
+        }
+        let (result, out) = check(image, true);
+        assert!(result.unwrap().ends_with("2 repaired"));
+        assert_eq!(out.lines().count(), 2);
+        assert!(check(image, false).0.unwrap().ends_with("nothing wrong"));
+
+        file.write_all_at(&[9], 3 * BLOCK as u64 + 256 + 12).unwrap();
+        for is_repair in [false, true] {
+            let (result, out) = check(image, is_repair);
+            assert!(result.unwrap_err().ends_with("0 to repair, 1 beyond repair"));
+            assert_eq!(out, "file 1: bad inode: cannot be repaired\n");
+        }
+        file.set_len(0).unwrap();
+        let (result, _) = check(image, false);
+        assert!(result.unwrap_err().ends_with("image: not a file system"));
+        assert!(check(&dir.path().join("none"), true).0.is_err());
+    }
+}

@@ -60,3 +60,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-26 | Console echo can show the wrong thing (dropped echo and ^U, split characters, polling) | unassigned |
 | S-27 | What an interactive session lacks: history, a profile, users, a key to stop a program that ignores interrupts | unassigned |
 | S-28 | Left in rc and init: a note just before a read is seen a line late; two ^C within 10 ms count as one; init's failed fork and wait paths are untested | unassigned |
+| S-29 | diskfs at size: mkfs, mount, check and create cost at hundreds of GB; stack figures unguarded; one flush an operation | open |

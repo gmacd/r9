@@ -118,8 +118,7 @@ fn check_sleep() {
     libr9::println!("sleep: ok");
 }
 
-/// Where `tee` writes, and what ends it.  It sleeps while it opens a file too, so it is
-/// interrupted only once the file it writes is empty.
+/// Where `tee` writes, and what ends it.
 fn check_tee() {
     enter("/tmp/tee");
     let text = "one\ntwo\n".repeat(500);
@@ -144,13 +143,11 @@ fn check_tee() {
     remove_all(&["/env/tee"]);
 
     for (args, text, status) in [(&["-i", "a"][..], &b"on"[..], ""), (&["a"], b"", "interrupt")] {
+        make_file("a", b"", 0o640);
         let (reader, writer) = pipe();
         let null = File::open("/dev/null", libr9::OWRITE);
         let null = null.unwrap_or_else(|err| libr9::fail("/dev/null", err));
         let pid = start("tee", args, [Some(&reader), Some(&null)], &[&writer]);
-        while !read_file("a").is_empty() {
-            libr9::sleep(1);
-        }
         interrupt_asleep(pid, "tee");
         if status.is_empty() {
             writer.write(text).unwrap_or_else(|err| libr9::fail("pipe", err));

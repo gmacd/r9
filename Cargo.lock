@@ -151,6 +151,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskfs"
+version = "0.1.0"
+dependencies = [
+ "memfs",
+ "ninep",
+]
+
+[[package]]
 name = "ed"
 version = "0.1.0"
 dependencies = [
@@ -559,6 +567,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "diskfs",
+ "ninep",
  "serde",
  "target-lexicon",
  "toml",
