@@ -1,6 +1,8 @@
 //! The checks of the file commands, one function for each.  Each works in `/tmp`,
 //! leaves nothing there, and prints a line when its command is well.
 
+mod tools;
+
 use alloc::{format, string::String, vec::Vec};
 
 use libr9::{Date, File, Forked, OwnedStat, Stat, path_stat};
@@ -20,6 +22,7 @@ pub fn check() {
     check_grep();
     check_sed();
     check_ed();
+    tools::check();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on

@@ -1,5 +1,5 @@
-//! What the commands share that needs no system call: flags, paths, dates, modes,
-//! and the buffers behind input, output and directories.  What does need one is
+//! What the commands share that needs no system call: flags, paths, dates, times,
+//! modes, columns, the expressions of `test`, and the buffers behind input, output and directories.  What does need one is
 //! given it as a function, so all of this is tested on the host.  A command
 //! uses it through `libr9`.
 
@@ -8,8 +8,10 @@
 
 extern crate alloc;
 
+mod columns;
 mod date;
 mod error;
+pub mod expression;
 mod flags;
 mod input;
 mod mode;
@@ -17,10 +19,12 @@ mod output;
 pub mod path;
 mod process;
 mod stat;
+pub mod time;
 
 #[cfg(test)]
 mod testalloc;
 
+pub use columns::columns;
 pub use date::Date;
 pub use error::{ERR_NOMEM, ERR_NOTDIR, Error};
 pub use flags::Flags;

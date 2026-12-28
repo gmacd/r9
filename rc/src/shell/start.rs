@@ -8,6 +8,9 @@ use crate::{Command, Error, Mode, Parsed, World, decode, parse};
 /// The bytes that one read of standard input asks for.
 const PIECE: usize = 8 * 1024;
 
+/// The profile of a user who has none.
+const PROFILE: &[u8] = b"/rc/lib/profile";
+
 /// What the arguments ask for.
 #[derive(Default)]
 struct Options {
@@ -137,17 +140,16 @@ impl Shell<'_> {
         }
     }
 
-    /// Run the profile, and then what the options say.
+    /// Run the profile, and then what the options say.  The interrupt key gives up a
+    /// profile that doesn't end.
     fn input(&mut self, options: &Options) -> Run {
         if options.is_login
-            && let [home, ..] = self.variable(b"home")
+            && let Some(profile) = self.profile()
         {
-            let profile = [&home[..], b"/lib/profile"].concat();
-            if self.machine.exists(&profile).unwrap_or(false) {
-                let text = self.read_file(&profile);
-                if let Some(text) = self.check(&profile, text) {
-                    self.unless_interrupted(|shell| shell.text(&text))?;
-                }
+            self.claim_keys();
+            let text = self.read_file(&profile);
+            if let Some(text) = self.check(&profile, text) {
+                self.unless_interrupted(|shell| shell.text(&text))?;
             }
         }
         if let Some(command) = &options.command {
@@ -157,6 +159,14 @@ impl Shell<'_> {
         let text = self.read_file(file);
         let Some(text) = self.check(file, text) else { return Ok(()) };
         self.whole(&text)
+    }
+
+    /// The path of the user's profile, or of everybody's when there is none.
+    fn profile(&mut self) -> Option<Vec<u8>> {
+        let home = self.variable(b"home").first();
+        let own = home.map(|home| [&home[..], b"/lib/profile"].concat());
+        let paths = own.into_iter().chain([PROFILE.to_vec()]);
+        paths.into_iter().find(|path| self.machine.exists(path).unwrap_or(false))
     }
 
     /// Run a whole script.  An interrupt that an interactive shell gets ends it as if it

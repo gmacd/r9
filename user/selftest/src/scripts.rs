@@ -25,7 +25,7 @@ pub fn check() {
 /// Run `f` in a child, which shares every group with this process but the ones `flags`
 /// says, and wait for it to return.
 #[track_caller]
-fn in_child(flags: u64, f: impl FnOnce()) {
+pub fn in_child(flags: u64, f: impl FnOnce()) {
     match libr9::fork(libr9::RFPROC | flags) {
         Ok(Forked::Child) => {
             f();

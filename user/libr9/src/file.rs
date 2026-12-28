@@ -1,10 +1,15 @@
 //! Open files, and what is done to a file by its path.
 
+use alloc::string::String;
+
 use crate::error::check;
 use crate::{Error, OwnedStat, Stat, last_error, output, syscall};
 
 /// The last of the descriptors a program is started with.
 const STDERR: u64 = 2;
+
+/// The file whose first number is the seconds since the start of 1970.
+pub const TIME: &str = "#c/time";
 
 /// An open file, which is closed when it is dropped.  Descriptors 0, 1 and 2 stay
 /// open then.
@@ -21,6 +26,19 @@ impl File {
     /// which is opened with [`OREAD`](crate::OREAD).
     pub fn create(path: &str, mode: u64, perm: u32) -> Result<File, Error> {
         syscall::create(path, mode, perm).map(File).ok_or_else(last_error)
+    }
+
+    /// Open the file at `path` to write after what it holds, or make it with the
+    /// permissions `perm` when it is not there.
+    pub fn append(path: &str, perm: u32) -> Result<File, Error> {
+        match File::open(path, crate::OWRITE) {
+            Err(err) if err.is_not_found() => File::create(path, crate::OWRITE, perm),
+            opened => opened.and_then(|file| {
+                let end = file.stat()?.length;
+                file.seek(end as i64, crate::SEEK_SET)?;
+                Ok(file)
+            }),
+        }
     }
 
     /// The two ends of a new pipe: what is written to one is read from the other.
@@ -91,6 +109,20 @@ impl File {
         whole_stat(|buf| syscall::fstat(self.0, buf))
     }
 
+    /// The path the file was opened by, from `/` or a device such as `#c`.
+    pub fn path(&self) -> Result<String, Error> {
+        let mut path = [0; crate::path::PATH_MAX];
+        let len = syscall::fd2path(self.0, &mut path).ok_or_else(last_error)?;
+        let path = core::str::from_utf8(&path[..len]).map_err(|_| "not text")?;
+        Ok(path.into())
+    }
+
+    /// Whether the file is the console.
+    pub fn is_console(&self) -> bool {
+        let stat = self.stat();
+        stat.is_ok_and(|stat| stat.ty == u16::from(b'c') && stat.name == "cons")
+    }
+
     /// Change the fields of the file's stat that `change` has set over
     /// [`Stat::unchanged`].
     pub fn wstat(&self, change: &Stat) -> Result<(), Error> {
@@ -151,6 +183,11 @@ pub fn path_remove(path: &str) -> Result<(), Error> {
 /// Make the directory at `path` the current one.
 pub fn path_chdir(path: &str) -> Result<(), Error> {
     check(syscall::chdir(path))
+}
+
+/// The path of the current directory.
+pub fn path_current() -> Result<String, Error> {
+    File::open(".", crate::OREAD)?.path()
 }
 
 /// Have the path `old` name the file at `new`: `how` is [`MREPL`](crate::MREPL) or

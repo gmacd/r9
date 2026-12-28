@@ -102,14 +102,7 @@ impl Machine for System {
             Mode::Read => File::open(path, libr9::OREAD),
             Mode::ReadWrite => File::open(path, libr9::ORDWR),
             Mode::Write => File::create(path, libr9::OWRITE, PERMISSIONS),
-            Mode::Append => match File::open(path, libr9::OWRITE) {
-                Err(err) if err.is_not_found() => File::create(path, libr9::OWRITE, PERMISSIONS),
-                opened => opened.and_then(|file| {
-                    let end = file.stat()?.length;
-                    file.seek(end as i64, libr9::SEEK_SET)?;
-                    Ok(file)
-                }),
-            },
+            Mode::Append => File::append(path, PERMISSIONS),
         };
         file.map(|file| file.into_fd() as u32).map_err(error)
     }
@@ -238,8 +231,7 @@ impl Machine for System {
     }
 
     fn is_console(&mut self, descriptor: u32) -> bool {
-        let stat = borrowed(descriptor).stat();
-        stat.is_ok_and(|stat| stat.ty == u16::from(b'c') && stat.name == "cons")
+        borrowed(descriptor).is_console()
     }
 
     fn take_note(&mut self) -> Option<Vec<u8>> {
