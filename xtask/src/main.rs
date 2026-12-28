@@ -12,6 +12,7 @@ use target_lexicon::Triple;
 
 mod bootfs;
 mod config;
+mod cuts;
 mod disk;
 mod expect;
 mod frames;
@@ -231,6 +232,24 @@ fn qemu_commands() -> [clap::Command; 2] {
     ]
 }
 
+/// The command `cuts`.
+fn cuts_command() -> clap::Command {
+    let path = |arg: clap::Arg| arg.value_parser(clap::value_parser!(PathBuf));
+    clap::Command::new("cuts")
+        .about(
+            "Checks what a disk may hold wherever the machine stopped, from QEMU's log of writes",
+        )
+        .args(&[
+            path(clap::arg!(<before> "The image before the first write")),
+            path(clap::arg!(<idle> "The log of blklogwrites when nothing was being written")),
+            path(clap::arg!(<log> "The log at the end")),
+            path(clap::arg!(<from> "The directory that the image was filled from")),
+            clap::arg!(<source> "The file in it that r9 made copies of"),
+            clap::arg!(<dir> "The directory of the copies on the disk"),
+            path(clap::arg!(<keep> "Where to write an image that needs a repair")),
+        ])
+}
+
 fn main() {
     let matches = clap::Command::new("xtask")
         .version("0.1.0")
@@ -309,12 +328,15 @@ fn main() {
                 clap::arg!(<size> "Its size in bytes, or with a K, M or G"),
                 clap::arg!([dir] "Directory to fill it from")
                     .value_parser(clap::value_parser!(PathBuf)),
+                clap::arg!(--part <name> "Put the file system in a partition of this name")
+                    .required(false),
             ]),
         )
         .subcommand(clap::Command::new("fsck").about("Checks an image of a file system").args(&[
             clap::arg!(-r --repair "Repair what can be repaired"),
             clap::arg!(<image> "The image").value_parser(clap::value_parser!(PathBuf)),
         ]))
+        .subcommand(cuts_command())
         .subcommand(netboot_command())
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .get_matches();
@@ -350,12 +372,22 @@ fn main() {
         Some(("mkfs", m)) => {
             let path = |name| m.get_one::<PathBuf>(name).map(PathBuf::as_path);
             let size = m.get_one::<String>("size").unwrap();
-            disk::mkfs(path("image").unwrap(), size, path("dir")).map(|made| println!("{made}"))
+            let part = m.get_one::<String>("part").map(String::as_str);
+            disk::mkfs(path("image").unwrap(), size, path("dir"), part)
+                .map(|made| println!("{made}"))
         }
         Some(("fsck", m)) => {
             let image = m.get_one::<PathBuf>("image").unwrap();
             disk::fsck(image, m.get_flag("repair"), &mut io::stdout())
                 .map(|summary| println!("{summary}"))
+        }
+        Some(("cuts", m)) => {
+            let path = |name| m.get_one::<PathBuf>(name).unwrap().as_path();
+            let text = |name| m.get_one::<String>(name).unwrap().as_str();
+            let copies =
+                cuts::Copies { from: path("from"), source: text("source"), dir: text("dir") };
+            cuts::cuts(path("before"), path("idle"), path("log"), &copies, path("keep"))
+                .map(|said| println!("{said}"))
         }
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
@@ -1139,8 +1171,20 @@ impl TestStep {
         }
 
         let packages = [
-            "port", "ninep", "heap", "memfs", "winfs", "command", "regexp", "sed", "ed", "rc",
-            "diskfs", "xtask",
+            "port",
+            "ninep",
+            "heap",
+            "memfs",
+            "winfs",
+            "command",
+            "regexp",
+            "sed",
+            "ed",
+            "rc",
+            "diskfs",
+            "disktable",
+            "fileserver",
+            "xtask",
         ];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
 
@@ -1199,6 +1243,8 @@ impl TestStep {
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
+        runs.push((strings(&["--package", "disktable"]), vec![]));
+        runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }

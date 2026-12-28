@@ -1,8 +1,10 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
 # usage: boot-check.sh <machine>   (raspi4b | virt | virt-8g)
-# virt-8g has a disk, a new 16 MiB image of zeros for each boot, whose first and last
-# sectors begin with a line that says which they are.  The others have none.
+# virt-8g has two disks, new for each boot; the others have none.  sd0 is 16 MiB of zeros,
+# whose first and last sectors begin with a line that says which they are.  sd1 is a file
+# system that `cargo xtask mkfs` makes, in which `cargo xtask fsck` must find nothing wrong
+# when the machine has stopped.
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.  The lines have the escapes of
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
@@ -60,13 +62,19 @@ make_disk() {
 }
 
 cd "$root"
-# virt-8g is the machine without a screen and USB, and with a disk.
+# virt-8g is the machine without a screen and USB, and with disks.
 disk=
+files=
 if [ "$machine" = virt-8g ]; then
     disk=$(mktemp)
-    trap 'rm -f "$disk"' EXIT
+    files=$(mktemp)
+    tree=$(mktemp -d)
+    trap 'rm -rf "$disk" "$files" "$tree"' EXIT
     trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
+    mkdir "$tree/sub" && echo "made by the host" >"$tree/hello" && seq 5000 >"$tree/sub/numbers" &&
+        cargo xtask mkfs "$files" 16M "$tree" >/dev/null 2>&1 ||
+        { echo "boot-check: no file system image" >&2; exit 1; }
     args=$(qemu_args virt --disk @disk@) || exit 1
     set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//; s/-device qemu-xhci -device usb-kbd -device usb-mouse//')
     file=$(printf '%s' "$disk" | sed 's/,/,,/g')
@@ -77,6 +85,9 @@ if [ "$machine" = virt-8g ]; then
         esac
         set -- "$@" "$arg"
     done
+    file=$(printf '%s' "$files" | sed 's/,/,,/g')
+    # The device that QEMU is given last is the first in its device tree.
+    set -- -drive "if=none,file=$file,format=raw,id=d1" -device virtio-blk-device,drive=d1 "$@"
 else
     args=$(qemu_args "$machine") || exit 1
     set -- $args
@@ -94,7 +105,7 @@ next=$(sed -n 1p "$input" 2>/dev/null)
 last=$(tail -n 1 "$expect")
 i=0
 while [ $i -lt $((limit * 5)) ]; do
-    if grep -q -e "panic" "$log" || grep -qF -e "$last" "$log"; then break; fi
+    if grep -q -e "panic" -e "selftest: failed" "$log" || grep -qF -e "$last" "$log"; then break; fi
     if [ -n "$next" ] && grep -qF -e "${next%%|*}$cr" "$log"; then
         printf '%b' "${next#*|}" >&3
         step=$((step + 1))
@@ -136,6 +147,9 @@ while IFS= read -r want || [ -n "$want" ]; do
 done < "$expect"
 if [ $checked -eq 0 ]; then
     echo "boot-check $machine: nothing expected"; status=1
+fi
+if [ -n "$files" ] && ! found=$(cargo xtask fsck "$files" 2>&1); then
+    echo "boot-check $machine: the file system is not whole: $found"; status=1
 fi
 if [ $status -ne 0 ]; then
     echo "---- console ----"; cat "$log"

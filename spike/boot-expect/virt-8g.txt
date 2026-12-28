@@ -87,6 +87,10 @@ touch: ok
 basename: ok
 pwd: ok
 lc: ok
+diskfs: format ok
+diskfs: serve ok
+diskfs: commands ok
+diskfs: repair ok
 rc: ok
 scripts: run ok
 scripts: refused ok
@@ -116,6 +120,8 @@ disk: ctl ok
 disk: markers ok
 disk: pattern ok
 disk: end ok
+disk: one writer ok
+disk: partitions ok
 disk: writers ok
 disk: kill ok
 statuses: ok
@@ -159,6 +165,11 @@ init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 rc: cd: /loop: file does not exist
 a third shell
 bin lib
+made by the host
+   5000    5000   23893 /n/disk/usr/none/copy
+diskfs: /dev/sd1/data: file in use
+diskfs: /dev/sd1/data: file in use
+the disk is well
 !init: rc ended
 init: exited: init: halt
 init: all memory was given back
