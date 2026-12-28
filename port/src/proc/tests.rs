@@ -764,7 +764,7 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
         let args = Args::join(args);
         let segments = Segments::new();
         let loaded = Loaded { aspace: aspace(), segments, entry: 0, sp: 0, argc: 0, argv: 0, args };
-        replace_image(loaded, name);
+        free_replaced(replace_image(loaded, name));
     };
     is(parent, "parent", b"");
     exec(b"cat", &[b"/bin/cat", b"", b"a b"]);

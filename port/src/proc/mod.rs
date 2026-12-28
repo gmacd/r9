@@ -74,6 +74,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -95,7 +96,7 @@ mod info;
 pub mod note;
 mod sched;
 
-pub use attach::{ERR_ATTACHED, attach, detach, free_replaced};
+pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{check_interrupted, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
@@ -307,15 +308,16 @@ pub(crate) struct Proc {
     /// The floating-point and vector registers of a user process while another runs.
     fp: FpState,
     stack: Option<KStackHandle>,
-    /// The process's user segments: the fixed view of its user memory.
+    /// The process's own user segments: the view of its user memory without what it
+    /// has attached.
     /// A kernel process holds none.
     segments: Segments,
     /// The process's user address space, or `None` for a kernel process:
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     aspace: Option<AddrSpace>,
-    /// The shared memory the process maps, each also in `segments`.
-    attached: attach::AttachedSet,
+    /// The shared memory the process maps.
+    attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
     /// reference count with the children a fork gives it to: a fork
     /// without `RFFDG` shares the group itself, and one with it copies
@@ -373,7 +375,7 @@ impl Proc {
             stack: None,
             segments: Segments::new(),
             aspace: None,
-            attached: attach::NONE_ATTACHED,
+            attached: Vec::new(),
             fdg: None,
             cwd: None,
             ns: None,
@@ -499,16 +501,14 @@ pub fn is_asleep(pid: Pid) -> bool {
     })
 }
 
-/// The segments of the process running on this CPU, a copy taken under
-/// the table lock: the fixed view of its user memory, which the checked
-/// user memory access in [`crate::umem`] validates ranges against.  A
-/// kernel process holds none, so an empty set comes back.  Panics when no
-/// process runs.
-pub fn current_segments() -> Segments {
-    let me = up().expect("current_segments: no process to read");
+/// Run `f` with the layout of the user memory of the process running on this CPU, under
+/// the table lock: what the checked user memory access in [`crate::umem`] validates
+/// ranges against.  That of a kernel process is empty.  Panics when no process runs.
+pub fn with_layout<R>(f: impl FnOnce(Layout) -> R) -> R {
+    let me = up().expect("with_layout: no process to read");
     with_table(|table| {
-        let idx = table.slot_of(me).expect("current_segments: process has no slot");
-        table.procs[idx].segments
+        let idx = table.slot_of(me).expect("with_layout: process has no slot");
+        f(Layout::of(&table.procs[idx]))
     })
 }
 

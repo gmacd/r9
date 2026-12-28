@@ -284,8 +284,8 @@ mod tests {
     use crate::arch::{test_aspace_number, test_loaded_aspace};
     use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_NOMEM};
     use crate::proc::{
-        ERR_ATTACHED, attach, current_aspace, current_segments, detach, lock_for_test,
-        reset_for_test, rfork, run_for_test, set_segments_for_test,
+        ERR_ATTACHED, MAX_ATTACHED, attach, current_aspace, detach, lock_for_test, reset_for_test,
+        rfork, run_for_test, set_segments_for_test, with_layout,
     };
     use crate::segment::{Kind, Perms, Segment, USTACK_SIZE, USTKTOP};
     use crate::syscall::{OEXEC, RFPROC};
@@ -337,6 +337,11 @@ mod tests {
 
     fn memory(name: &str) -> Arc<Shared> {
         dev::memory(&open(&std::format!("{name}/data"), ORDWR).expect("it opens")).expect("memory")
+    }
+
+    /// The segment of the running process that holds `addr`.
+    fn segment_at(addr: usize) -> Option<Segment> {
+        with_layout(|layout| layout.find(addr).copied())
     }
 
     /// The pages the running process has at `base`, and whether it can write them.
@@ -405,7 +410,7 @@ mod tests {
         let second = attach(memory("one"), false).expect("and again");
         assert_eq!(second + 8192, first);
         assert_eq!((mapped(first), mapped(second).0), ((2, true), 4));
-        assert!(!current_segments().find(second).expect("a segment").perms.write);
+        assert!(!segment_at(second).expect("a segment").perms.write);
         drop(dir);
         assert_eq!((walk("one").err(), shared_pages()), (Some(ERR_NOENT), 2));
         detach(first + 5000).expect("it is detached");
@@ -422,13 +427,17 @@ mod tests {
         let _guard = setup();
         make("big", OREAD).expect("it is made");
         control("big", "size 1048576").expect("it has a size");
-        let before = current_segments().len();
         for free in 0..4 {
             let segment = memory("big");
             assert_eq!(with_free_pages(free, || attach(segment, true)), Err(ERR_NOMEM));
-            assert_eq!((current_segments().len(), mapped(0).0), (before, 0));
+            assert_eq!((segment_at(USTKTOP - USTACK_SIZE - 8192), mapped(0).0), (None, 0));
         }
-        let bases: Vec<_> = (0..4).map(|_| attach(memory("big"), true).expect("room")).collect();
+        let bases: Vec<_> =
+            (0..MAX_ATTACHED).map(|_| attach(memory("big"), true).expect("room")).collect();
+        let (low, high) = (bases[MAX_ATTACHED - 1], bases[0]);
+        assert_eq!(high - low, (MAX_ATTACHED - 1) << 20);
+        let brk = |top| with_layout(|layout| layout.brk_move(top));
+        assert!(brk(low).is_ok() && brk(low + 1).is_err() && brk(high).is_err());
         assert_eq!(attach(memory("big"), true), Err(ERR_ATTACHED));
         bases.into_iter().for_each(|base| detach(base).expect("it is detached"));
         assert_eq!(dev::memory(&open("big/ctl", OREAD).unwrap()).err(), Some(ERR_UNSUPPORTED));
@@ -476,7 +485,7 @@ mod tests {
         let current = &crate::mach::mach().current;
         let parent = current.swap(child, Ordering::Relaxed);
         assert_eq!((mapped(base), mapped(read_only)), ((2, true), (4, false)));
-        assert_eq!(current_segments().find(base).expect("a segment").kind, Kind::Shared);
+        assert_eq!(segment_at(base).expect("a segment").kind, Kind::Shared);
         current.store(parent, Ordering::Relaxed);
         crate::proc::end_for_test(child);
         assert_eq!(shared_pages(), 0);

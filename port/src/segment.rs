@@ -94,12 +94,6 @@ impl Segment {
 /// The most segments a program has of its own.
 pub const MAX_SEGMENTS: usize = 8;
 
-/// The most shared segments a process has attached at once.
-pub const MAX_ATTACHED: usize = 4;
-
-/// The most segments one address space holds.
-const SLOTS: usize = MAX_SEGMENTS + MAX_ATTACHED;
-
 /// The first user address: programs are linked here and nothing is mapped
 /// below it.  A user access through a null pointer therefore faults, and no
 /// user address the kernel copies to or from is null.
@@ -114,10 +108,10 @@ pub const USTKTOP: usize = 0x0000_ff80_0000_0000;
 pub const USTACK_SIZE: usize = 2 * 1024 * 1024;
 
 /// The segments of one address space: a fixed array of at most
-/// [`SLOTS`] segments, kept non-overlapping.
+/// [`MAX_SEGMENTS`] segments, kept non-overlapping.
 #[derive(Clone, Copy)]
 pub struct Segments {
-    segs: [Segment; SLOTS],
+    segs: [Segment; MAX_SEGMENTS],
     len: usize,
 }
 
@@ -125,7 +119,7 @@ impl Segments {
     /// An empty set of segments.
     pub const fn new() -> Segments {
         Segments {
-            segs: [const { Segment::new(Kind::Data, 0, 0, Perms::of(Kind::Data)) }; SLOTS],
+            segs: [const { Segment::new(Kind::Data, 0, 0, Perms::of(Kind::Data)) }; MAX_SEGMENTS],
             len: 0,
         }
     }
@@ -133,7 +127,7 @@ impl Segments {
     /// Add a segment, or `Err` when it overlaps one already held or the set
     /// is full.
     pub fn push(&mut self, seg: Segment) -> Result<(), &'static str> {
-        if self.len == SLOTS {
+        if self.len == MAX_SEGMENTS {
             return Err("segments: too many segments");
         }
         if self.segs[..self.len].iter().any(|held| held.overlaps(&seg)) {
@@ -142,28 +136,6 @@ impl Segments {
         self.segs[self.len] = seg;
         self.len += 1;
         Ok(())
-    }
-
-    /// Remove the segment that starts at `base`, if there is one.
-    pub fn remove(&mut self, base: usize) {
-        if let Some(at) = self.iter().position(|seg| seg.base == base) {
-            self.segs[at..self.len].rotate_left(1);
-            self.len -= 1;
-        }
-    }
-
-    /// The highest address where `len` bytes, a whole number of pages, fit below the
-    /// stack and between the other segments.  A page below the stack stays free, so
-    /// that a stack that overflows faults.
-    pub fn room_for(&self, len: usize) -> Option<usize> {
-        let mut top = self.find_kind(Kind::Stack)?.base - PAGE_SIZE_4K;
-        loop {
-            let base = top.checked_sub(len).filter(|&base| base >= UZERO)?;
-            match self.iter().find(|seg| seg.base < top && base < seg.top) {
-                Some(seg) => top = seg.base,
-                None => return Some(base),
-            }
-        }
     }
 
     /// The segment covering `addr`, or `None` when no segment holds it.
@@ -200,6 +172,21 @@ impl Segments {
 impl Default for Segments {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The highest address where `len` bytes, a whole number of pages, fit below the stack in
+/// `segs` and between the others there, or `None` when there is no room or no stack.  A
+/// page below the stack stays free, so that a stack that overflows faults.
+pub fn room_for<'a>(segs: impl Iterator<Item = &'a Segment> + Clone, len: usize) -> Option<usize> {
+    let stack = segs.clone().find(|seg| seg.kind == Kind::Stack)?;
+    let mut top = stack.base - PAGE_SIZE_4K;
+    loop {
+        let base = top.checked_sub(len).filter(|&base| base >= UZERO)?;
+        match segs.clone().find(|seg| seg.base < top && base < seg.top) {
+            Some(seg) => top = seg.base,
+            None => return Some(base),
+        }
     }
 }
 
@@ -307,16 +294,16 @@ mod tests {
         assert_eq!(segs.len(), 2);
     }
 
-    /// The set holds [`SLOTS`] segments; the next push fails and
+    /// The set holds [`MAX_SEGMENTS`] segments; the next push fails and
     /// changes nothing.
     #[test]
     fn push_rejects_one_segment_too_many() {
         let mut segs = Segments::new();
-        for i in 0..SLOTS {
+        for i in 0..MAX_SEGMENTS {
             segs.push(seg(Kind::Bss, (i + 1) * 0x1000, (i + 2) * 0x1000)).unwrap();
         }
         assert!(segs.push(seg(Kind::Bss, 0x1_0000, 0x1_1000)).is_err());
-        assert_eq!(segs.len(), SLOTS);
+        assert_eq!(segs.len(), MAX_SEGMENTS);
     }
 
     /// The limits leave a stack of [`USTACK_SIZE`] bytes at the top of the
@@ -447,24 +434,23 @@ mod tests {
         assert!(brk_move(&Segments::new(), BSS_BASE).is_err());
     }
 
-    /// Room is found from below the stack down, between what is there, and a removed
-    /// segment leaves its room.  The end of the data does not go through a segment.
+    /// Room is found from below the stack down, between what is there.
     #[test]
-    fn shared_segments_go_below_the_stack() {
-        let mut segs = spawned_set(BSS_BASE);
+    fn room_is_below_the_stack() {
+        let set = |bases: &[usize]| {
+            let mut segs = spawned_set(BSS_BASE);
+            for &base in bases {
+                segs.push(seg(Kind::Shared, base, base + 0x2000)).unwrap();
+            }
+            segs
+        };
         let top = USTKTOP - USTACK_SIZE - PAGE_SIZE_4K;
-        for i in 1..=3 {
-            let base = segs.room_for(0x2000).expect("room");
-            assert_eq!(base, top - i * 0x2000);
-            segs.push(seg(Kind::Shared, base, base + 0x2000)).unwrap();
-        }
-        let middle = top - 0x4000;
-        segs.remove(middle);
-        assert!(segs.find(middle).is_none() && segs.find(middle + 0x2000).is_some());
-        assert_eq!(segs.room_for(0x3000), Some(top - 0x6000 - 0x3000));
-        assert_eq!(segs.room_for(0x2000), Some(middle));
-        assert!(brk_move(&segs, top - 0x6000 + 1).is_err());
-        assert!(brk_move(&segs, top - 0x6000).is_ok());
-        assert_eq!((segs.room_for(USTKTOP), Segments::new().room_for(1)), (None, None));
+        let (high, middle, low) = (top - 0x2000, top - 0x4000, top - 0x6000);
+        assert_eq!(room_for(set(&[]).iter(), 0x2000), Some(high));
+        assert_eq!(room_for(set(&[high]).iter(), 0x2000), Some(middle));
+        assert_eq!(room_for(set(&[low, high]).iter(), 0x2000), Some(middle));
+        assert_eq!(room_for(set(&[low, high]).iter(), 0x3000), Some(low - 0x3000));
+        assert_eq!(room_for(set(&[]).iter(), USTKTOP), None);
+        assert_eq!(room_for(Segments::new().iter(), 1), None);
     }
 }

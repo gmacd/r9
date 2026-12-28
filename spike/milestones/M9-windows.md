@@ -1,6 +1,6 @@
 # M9, second part: windows
 
-Status: approved 2026-12-28, not built. Follows T1 to T7 of `M9.md`.
+Status: approved 2026-12-28; T8 done. Follows T1 to T7 of `M9.md`.
 
 Result: several programs draw at once, each in its own window, without tearing.
 Windows overlap, and are moved and raised by writing to files, from the serial console
@@ -88,10 +88,10 @@ Composing works on what changed:
 
 ## Kernel changes
 
-1. **More attachments.** A process has 4 at most, and `wsys` needs one for each window
-   and one for the screen. Raise it to 40. First, `umem` checks an address under the
-   process table's lock, and doesn't copy `Segments` to the kernel's stack.
-2. **`fbctl` takes `flip x y width height`.**
+1. **More attachments.** Done: a process has up to 40, for `wsys` one for each window and
+   one for the screen. They are a list in the heap, apart from the program's own
+   segments, and `umem` checks an address in place, under the process table's lock.
+2. **`fbctl` takes `flip x y width height`.** Done.
 
 Windows are opaque in this part. Programs have vectors (decision 22), so blending and
 smooth text can follow.

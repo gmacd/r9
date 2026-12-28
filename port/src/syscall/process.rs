@@ -120,7 +120,7 @@ pub(super) fn format_await(
 
 /// Move the running process's data segment end to `new_top`, returning 0 or
 /// [`ERR`]: the checked bounds and the page ranges to map or unmap come from
-/// [`crate::segment::brk_move`], the machine maps the growing pages eagerly
+/// [`Layout::brk_move`](crate::proc::Layout::brk_move), the machine maps the growing pages eagerly
 /// one page at a time and unmaps and frees the shrinking ones, and the
 /// segment's end is set only once the pages are in place.  A grow that runs
 /// out partway frees the pages mapped so far and changes nothing.  A shrink
@@ -130,8 +130,7 @@ pub(super) fn format_await(
 /// path.
 pub(super) fn brk(new_top: u64) -> u64 {
     let new_top = new_top as usize;
-    let segments = crate::proc::current_segments();
-    let Ok(mv) = crate::segment::brk_move(&segments, new_top) else {
+    let Ok(mv) = crate::proc::with_layout(|layout| layout.brk_move(new_top)) else {
         return failed("bad brk");
     };
     let Some(aspace) = crate::proc::current_aspace() else {

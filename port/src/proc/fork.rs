@@ -204,8 +204,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     });
     let mut child_notes = Some(note::Notes::new()?);
     let child_aspace = aspace_copy(parent_aspace).ok_or("rfork: cannot copy the address space")?;
-    let mut child_attached = attach::current_attached();
-    attach::share(&child_attached, parent_aspace, child_aspace)?;
+    let mut child_attached = attach::share(parent_aspace, child_aspace)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
@@ -255,7 +254,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.stack = Some(stack);
         proc.segments = parent_segments;
         proc.aspace = Some(child_aspace);
-        proc.attached = core::mem::replace(&mut child_attached, attach::NONE_ATTACHED);
+        proc.attached = core::mem::take(&mut child_attached);
         proc.fdg = child_fdg.take();
         proc.cwd = child_cwd.take();
         proc.ns = child_ns.take();

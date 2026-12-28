@@ -8,6 +8,9 @@ use alloc::format;
 const SIZE: usize = 5 * 4096;
 const BIG: usize = 16 * 1024 * 1024;
 
+/// The most a process can attach.
+const MOST: usize = 40;
+
 /// How often the big one is made.
 const TIMES: usize = 4;
 
@@ -16,6 +19,7 @@ pub fn check() {
     check_shared();
     check_apart();
     check_ends();
+    check_many();
     check_freed();
     libr9::println!("segments: ok");
 }
@@ -195,6 +199,21 @@ pub fn check_screen(screen: &libr9::screen::Screen) {
     expect(!send(b"flip"), "a flip without a writer");
     shut(ctl);
     libr9::println!("attached screen: ok");
+}
+
+/// A process attaches as many as there may be, and all are the same memory here.  One
+/// more is refused, until one is gone.
+fn check_many() {
+    let made = make("many", SIZE);
+    let all: Vec<_> = (0..MOST).map_while(|_| attach("many", libr9::ORDWR)).collect();
+    expect(all.len() == MOST, "not all were attached");
+    expect(attach("many", libr9::ORDWR).is_none(), "one too many was attached");
+    store(all[0], SIZE - 1, 77);
+    expect(all.iter().all(|&at| load(at, SIZE - 1) == 77), "they are not the same memory");
+    expect(libr9::segdetach(all[7]), "a detach failed");
+    expect(attach("many", libr9::OREAD) == Some(all[7]), "a detach left no room");
+    expect(all.iter().all(|&at| libr9::segdetach(at)), "a detach failed");
+    shut(made);
 }
 
 /// A big segment is made again and again.  The kernel checks when init has ended that

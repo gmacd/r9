@@ -12,7 +12,7 @@
 //! One program at a time can have `fb` open for writing.  On a machine without a
 //! screen `fbctl` reads as nothing and `fb` can't be opened.
 //!
-//! While a program has, a write to `fbctl` is one of two messages, for drawing
+//! While a program has, a write to `fbctl` is one of these messages, for drawing
 //! without tearing:
 //!
 //! - `double` makes `fb` a hidden buffer, for reads too.  It holds an unknown
@@ -20,6 +20,9 @@
 //! - `flip` shows the hidden buffer, and hides the one that was shown.  It returns
 //!   once the display has stopped reading that, so that it can be drawn in.  It
 //!   still holds its picture, the one from before the picture now shown.
+//! - `flip x y width height` does the same, and says that the hidden buffer differs
+//!   from the shown one in that rectangle at most.  The screen has no use for that,
+//!   but a window has, and has the same files.
 //!
 //! Once `fb` is closed, it is the shown buffer again.
 
@@ -85,7 +88,13 @@ impl State {
             b"double" if screen.second.is_some() => self.double = true,
             b"flip" if self.double => self.flip(screen)?,
             b"double" | b"flip" => return Err(ERR_NOHIDDEN),
-            _ => return Err(ERR_BADARG),
+            _ => {
+                let area = message.strip_prefix(b"flip ").ok_or(ERR_BADARG)?;
+                if !is_within(area, &screen.geometry) {
+                    return Err(ERR_BADARG);
+                }
+                return self.control(screen, b"flip");
+            }
         }
         Ok(())
     }
@@ -256,6 +265,23 @@ impl Framebuffer {
             n => Ok(n),
         }
     }
+}
+
+/// Whether `area` is `x y width height` in decimal, a rectangle with something in it that
+/// is on a screen of this geometry.
+fn is_within(area: &[u8], geometry: &Geometry) -> bool {
+    let mut numbers = [0usize; 4];
+    let mut words = area.split(|&byte| byte == b' ');
+    for number in &mut numbers {
+        let word = words.next().and_then(|word| core::str::from_utf8(word).ok());
+        match word.and_then(|word| word.parse().ok()) {
+            Some(value) => *number = value,
+            None => return false,
+        }
+    }
+    let [x, y, width, height] = numbers;
+    let fits = |at: usize, len: usize, end: usize| len > 0 && at <= end && len <= end - at;
+    words.next().is_none() && fits(x, width, geometry.width) && fits(y, height, geometry.height)
 }
 
 /// The address that tells an open Chan from the others.
@@ -502,6 +528,42 @@ mod tests {
         assert_eq!(files.send(b"flip"), Err(ERR_NOWRITER));
         files.reopen();
         assert_eq!(files.send(b"flip"), Err(ERR_NOHIDDEN));
+    }
+
+    /// A flip may name a rectangle, which must be on the screen, and flips all of it.
+    #[test]
+    fn a_flip_may_name_what_changed() {
+        let _guard = setup();
+        let device = Framebuffer::new();
+        let memory = PhysRange::with_len(0x8000, 32);
+        let files = Files::open(&device, Some(Second { pixels: buffer(), memory, display: None }));
+        let (width, height) = (files.screen.geometry.width, files.screen.geometry.height);
+        let whole = std::format!("flip 0 0 {width} {height}\n");
+        assert_eq!(files.send(whole.as_bytes()), Err(ERR_NOHIDDEN));
+        files.draw(1);
+        files.send(b"double").unwrap();
+        files.draw(2);
+        assert_eq!(files.send(whole.as_bytes()), Ok(whole.len()));
+        assert_eq!(files.read(), 1);
+        for area in [
+            "",
+            "0 0 1",
+            "0 0 1 1 1",
+            "0 0 0 1",
+            "0 0 1 0",
+            "0 0 1 -1",
+            "0  0 1 1",
+            "a 0 1 1",
+            "4294967295 0 1 1",
+            "1 0 4294967295 1",
+        ] {
+            assert_eq!(files.send(std::format!("flip {area}").as_bytes()), Err(ERR_BADARG));
+        }
+        let wide = std::format!("flip 1 0 {width} 1");
+        let high = std::format!("flip 0 {height} 1 1");
+        assert_eq!(files.send(wide.as_bytes()), Err(ERR_BADARG));
+        assert_eq!(files.send(high.as_bytes()), Err(ERR_BADARG));
+        assert_eq!(files.read(), 1);
     }
 
     /// The attached memory is one buffer after the other, and `fbctl` says which `fb` is.

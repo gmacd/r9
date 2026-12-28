@@ -65,7 +65,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].ns.is_none()
             && table.procs[idx].env.is_none()
             && table.procs[idx].notes.is_none()
-            && table.procs[idx].attached.iter().all(|held| held.is_none())
+            && table.procs[idx].attached.is_empty()
     );
     table.procs[idx].reason = reason;
     free_children(table, pid);
