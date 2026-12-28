@@ -8,6 +8,7 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+use libr9::File;
 use libr9::screen::PIXEL_LEN;
 
 /// The pixels drawn with one write, fewer bytes than one write can take.
@@ -33,9 +34,9 @@ extern "C" fn main() {
         libr9::eprintln!("usage: screentest");
         libr9::exits("usage")
     }
-    let Some(screen) = libr9::screen::screen() else { libr9::exits("no screen") };
+    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
     let (width, height) = (screen.width, screen.height);
-    let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else { libr9::fail("screentest") };
+    let fb = File::open("/dev/fb", libr9::OWRITE).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     let mut bytes = [0u8; RUN * PIXEL_LEN];
     for y in 0..height {
         for start in (0..width).step_by(RUN) {
@@ -44,10 +45,8 @@ extern "C" fn main() {
             {
                 *pixel = colour(start + i, y, width, height).to_le_bytes();
             }
-            let len = run * PIXEL_LEN;
-            if libr9::pwrite(fb, &bytes[..len], screen.offset(start, y)) != Some(len) {
-                libr9::fail("screentest");
-            }
+            fb.write_at(&bytes[..run * PIXEL_LEN], screen.offset(start, y))
+                .unwrap_or_else(|err| libr9::fail("/dev/fb", err));
         }
     }
     libr9::println!("screentest: drew {width}x{height}");

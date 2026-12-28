@@ -1,8 +1,45 @@
-//! The user program runtime: the entry point, the system call stubs, the
-//! printing on descriptors 1 and 2, the command-line flags, the environment
-//! variables, the allocator, and the panic handler.  A program links this library and defines `main`; the kernel
+//! The user program runtime: the entry point, the system call stubs, and what
+//! commands share.  A program links this library and defines `main`; the kernel
 //! enters the program at [`_start`] with its stack ready and the arguments
 //! it was entered with in x0 and x1, which [`_start`] keeps for [`args`].
+//!
+//! # The shape of a command
+//!
+//! A command reads its [`flags`], calling [`usage`] when they are wrong, and then
+//! does its work on each operand in turn.  The work is a function that returns
+//! `Result<_, Error>` and uses `?`: [`File`], [`Input`], [`Dir`], the `path_`
+//! functions, [`fork`] and [`wait`] all do.  When it fails, the command does one of
+//! two things:
+//!
+//! - It stops: [`fail`] prints `cat: file: file does not exist` and ends the
+//!   program with that error.  `user/cat` does this.
+//! - It carries on: [`report`] prints the same line, and the program ends with the
+//!   last error reported once `main` returns or calls [`exits`] with nothing to
+//!   say.  `user/kill` does this.
+//!
+//! For a command that carries on and reads files, [`each_input`] opens them, or
+//! takes standard input when there are none, and reports the errors.  This copies
+//! its input:
+//!
+//! ```ignore
+//! let mut out = Output::stdout();
+//! libr9::each_input(flags.operands(), |_name, mut input| {
+//!     while let Some(block) = input.block()? { out.write(block) }
+//!     Ok(())
+//! });
+//! ```
+//!
+//! The functions that return a `bool` or an `Option` are the system calls
+//! themselves, for programs that test them.
+//!
+//! # Output
+//!
+//! What a command produces goes through [`Output`], or through [`print!`] and
+//! [`println!`] when it is a line or two.  `Output` is buffered, and written before
+//! the program waits or changes its descriptors, and however it ends.  The macros
+//! write at once, after anything buffered.  With both, a write that fails ends the
+//! program with `cat: write error: file system full`, so there is no result to
+//! look at.  Only what goes to descriptor 2 is dropped when it cannot be written.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -14,20 +51,34 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod allocator;
+mod dir;
 mod env;
-mod flags;
+mod error;
+mod file;
+mod input;
+mod one_thread;
+mod output;
+mod process;
 pub mod screen;
 mod syscall;
 
+pub use command::{Date, Error, Flags, OwnedStat, Process, path};
+pub use dir::Dir;
 pub use env::{getenv, putenv};
-pub use flags::{Flags, flags};
+pub use error::{exits, fail, last_error, report, reported, usage};
+pub use file::{
+    File, path_bind, path_chdir, path_mount, path_remove, path_stat, path_unmount, path_wstat,
+};
+pub use input::{Input, each_input};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use output::Output;
+pub use process::{Ended, fork, process, processes, wait};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOWAIT, RFPROC,
     SEEK_CUR, SEEK_END, SEEK_SET, await_child, bind, brk, chdir, close, create, dup, errstr, exec,
-    exits, fd2path, fstat, fwstat, mount, nsec, open, pipe, pread, pwrite, read, read_dir, remove,
-    rfork, sbrk, seek, sleep, stat, unmount, write, write_all, wstat,
+    fd2path, fstat, fwstat, mount, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork,
+    sbrk, seek, sleep, stat, unmount, write, write_all, wstat,
 };
 
 unsafe extern "C" {
@@ -44,8 +95,8 @@ static ARGV: AtomicUsize = AtomicUsize::new(0);
 /// The entry point the kernel enters at: it keeps the argument count and
 /// pair array address the kernel entered it with — the process's
 /// arguments, as [`args`] reads them — then calls the program's `main`
-/// and exits with an empty message, which is success.  A program entered
-/// without arguments keeps a count of zero.
+/// and exits with the last error it reported, or with an empty message, which
+/// is success.  A program entered without arguments keeps a count of zero.
 #[unsafe(no_mangle)]
 extern "C" fn _start(argc: usize, argv: usize) -> ! {
     ARGC.store(argc, Ordering::Relaxed);
@@ -84,23 +135,16 @@ pub fn args() -> impl Iterator<Item = &'static str> {
     })
 }
 
+/// The program's own [`Flags`]: its arguments after its name.
+pub fn flags() -> Flags<'static, impl Iterator<Item = &'static str>> {
+    Flags::new(args().skip(1))
+}
+
 /// The panic handler: a panic ends the process with `panic` as the reason
 /// its parent collects.
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     exits("panic")
-}
-
-/// The most bytes of an error string [`fail`] reports: what `exits` carries.
-const FAIL_LEN: usize = 64;
-
-/// End the program `name` because a system call failed: print its error
-/// string to descriptor 2 as `<name>: <error>` and exit with it.
-pub fn fail(name: &str) -> ! {
-    let mut buf = [0u8; FAIL_LEN];
-    let err = errstr(&mut buf).unwrap_or("unknown error");
-    eprintln!("{name}: {err}");
-    exits(err)
 }
 
 /// The most bytes the print buffer holds at once.
@@ -112,6 +156,7 @@ const PRINT_BUF_LEN: usize = 256;
 /// a newline ends a line, and when [`print`] returns.
 struct PrintBuf {
     fd: u64,
+    result: Result<(), Error>,
     bytes: [u8; PRINT_BUF_LEN],
     len: usize,
 }
@@ -119,15 +164,16 @@ struct PrintBuf {
 impl PrintBuf {
     /// A fresh empty buffer for the descriptor `fd`.
     fn new(fd: u64) -> PrintBuf {
-        PrintBuf { fd, bytes: [0; PRINT_BUF_LEN], len: 0 }
+        PrintBuf { fd, result: Ok(()), bytes: [0; PRINT_BUF_LEN], len: 0 }
     }
 
-    /// Write the collected bytes to the descriptor and empty the buffer.
+    /// Write the collected bytes to the descriptor, unless a write failed before,
+    /// and empty the buffer.
     fn flush(&mut self) {
-        if self.len > 0 {
-            let _ = write_all(self.fd, &self.bytes[..self.len]);
-            self.len = 0;
+        if self.result.is_ok() {
+            self.result = file::write_whole(self.fd, &self.bytes[..self.len], -1);
         }
+        self.len = 0;
     }
 }
 
@@ -149,12 +195,23 @@ impl core::fmt::Write for PrintBuf {
 
 /// Print `args` to the descriptor `fd`: the bytes go out as they
 /// are formatted, a line ending at each newline, and the buffer's end
-/// flushing what is left.  A write that fails is dropped: there is
-/// nowhere else for the error to go.
+/// flushing what is left.  Buffered [`Output`] goes first.  A write that fails
+/// ends the program, as one of `Output` does, but on descriptor 2 it is dropped:
+/// there is nowhere else for the error to go.
 pub fn print(fd: u64, args: core::fmt::Arguments) {
+    output::flush();
+    let result = print_now(fd, args);
+    if fd != 2 {
+        output::end_on_error(result)
+    }
+}
+
+/// Print `args` to `fd`, before anything buffered.
+fn print_now(fd: u64, args: core::fmt::Arguments) -> Result<(), Error> {
     let mut buf = PrintBuf::new(fd);
     let _ = buf.write_fmt(args);
     buf.flush();
+    buf.result
 }
 
 /// Print `args` to descriptor 1, the console, without a newline.

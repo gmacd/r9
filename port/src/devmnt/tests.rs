@@ -1085,6 +1085,28 @@ fn an_error_of_any_length_is_an_error() {
 /// The names no path can hold, for a record.
 const BAD_NAMES: [&str; 8] = ["", ".", "..", "a/b", "/a", "a\nb", "a\x7f", "\x1b[2J"];
 
+/// A stat and a directory's records name the mount as the file's device, so files
+/// of two mounts with one qid are told apart.
+#[test]
+fn a_record_names_its_mount() {
+    let _guard = setup();
+    let conns = [connection(), connection()];
+    let mounts = conns.each_ref().map(|conn| {
+        let root = mount(conn);
+        let dir = open(&root, "d1", OREAD).expect("it opens");
+        let mut buf = [0u8; 2 * dev::RECORD_MAX];
+        let n = dev::stat(&root, &mut buf).expect("a stat");
+        let of_stat = ninep::Stat::decode(&buf[..n]).map(|s| (s.ty, s.dev)).expect("a record");
+        dir.read_at(0, &mut buf).expect("it reads");
+        let of_read = ninep::Stat::decode(&buf).map(|s| (s.ty, s.dev)).expect("a record");
+        assert_eq!(of_stat, of_read);
+        assert_eq!(of_stat, (u16::from(b'M'), root.place().instance as u32));
+        of_stat
+    });
+    assert_ne!(mounts[0], mounts[1]);
+    conns.into_iter().for_each(assert_over);
+}
+
 /// A record with a name no path can hold, or too long for the kernel's buffers, is
 /// a bad reply, whether of a stat or in a directory.  A root is called `/` in its
 /// stat, and a name longer than the kernel's own is a name.

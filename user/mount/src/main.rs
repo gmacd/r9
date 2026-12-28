@@ -9,6 +9,12 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+use alloc::format;
+
+use libr9::File;
+
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
@@ -31,14 +37,13 @@ extern "C" fn main() {
     if how & libr9::MAFTER != 0 && how & libr9::MBEFORE != 0 {
         usage()
     }
-    let Some(fd) = libr9::open(servefile, libr9::ORDWR) else { libr9::fail("mount") };
-    if !libr9::mount(fd, u64::MAX, old, how, spec) {
-        libr9::fail("mount")
+    let server = File::open(servefile, libr9::ORDWR);
+    if let Err(err) = server.and_then(|server| libr9::path_mount(&server, old, how, spec)) {
+        libr9::fail(&format!("{servefile} {old}"), err)
     }
 }
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::eprintln!("usage: mount [-a|-b] [-c] servefile old [spec]");
-    libr9::exits("usage")
+    libr9::usage("mount [-a|-b] [-c] servefile old [spec]")
 }

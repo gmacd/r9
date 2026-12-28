@@ -139,6 +139,60 @@ fn check_large_file() {
 fn check_cat() {
     write_file("/tmp/note", b"ramfs: cat ok\n");
     run("/boot/bin/cat", &["/tmp/note"], "");
+    check_cat_stops();
+    check_each_input_carries_on();
+}
+
+/// `cat` stops at a file that is not there, after what it has read before it.
+fn check_cat_stops() {
+    write_file("/tmp/good", b"cat: a good file\n");
+    let paths = ["/tmp/good", "/tmp/missing", "/tmp/good"];
+    run("/boot/bin/cat", &paths, "file does not exist");
+    let mut buf = [0; PS_BUF_LEN];
+    let (text, _) = output_with_status("/boot/bin/cat", &paths, "file does not exist", &mut buf);
+    expect(text == "cat: a good file\n", "cat did not stop at a missing file");
+}
+
+/// [`libr9::each_input`] goes on after a file that is not there, and a program that
+/// exits with nothing to say then exits with that error.
+fn check_each_input_carries_on() {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(libr9::Forked::Child) => {
+            let mut lines = 0;
+            let paths = ["/tmp/good", "/tmp/missing", "/tmp/good"];
+            libr9::each_input(paths.into_iter(), |_, mut input| {
+                while input.line()?.is_some() {
+                    lines += 1;
+                }
+                Ok(())
+            });
+            libr9::exits(if lines == 2 { "" } else { "wrong lines" })
+        }
+        Ok(libr9::Forked::Parent(_)) => {}
+        Err(err) => libr9::fail("fork", err),
+    }
+    let is_right = libr9::wait().is_ok_and(|ended| ended.status == "file does not exist");
+    expect(is_right, "each_input did not carry on with the error as the status");
+    expect(libr9::remove("/tmp/good"), "the remove of a file failed");
+}
+
+/// A command whose output does not fit in the file it goes to says so once, and
+/// exits with the error.  `/dev/zero` has no end.
+fn check_write_error(path: &str) {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(libr9::Forked::Child) => {
+            let file = libr9::File::create(path, libr9::OWRITE, 0o644);
+            if let Err(err) = file.and_then(|file| file.dup_to(1)) {
+                libr9::fail(path, err)
+            }
+            libr9::exec("/boot/bin/cat", &["/dev/zero"]);
+            libr9::fail("exec", libr9::last_error())
+        }
+        Ok(libr9::Forked::Parent(_)) => {}
+        Err(err) => libr9::fail("fork", err),
+    }
+    let is_right = libr9::wait().is_ok_and(|ended| ended.status == "file system full");
+    expect(is_right, "a write error was not the status");
 }
 
 /// A program copied there runs from there.
@@ -160,7 +214,7 @@ fn check_two_writers() {
     for (seed, path) in paths.into_iter().enumerate() {
         match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
             Some(libr9::Forked::Child) => {
-                libr9::close(ends[1 - seed]);
+                let _ = libr9::close(ends[1 - seed]);
                 let data: Vec<u8> = (0..SHARED).map(|at| pattern(at, seed)).collect();
                 let file = libr9::create(path, libr9::OWRITE, 0o644).unwrap_or(BAD_FD);
                 let is_met = libr9::write_all(ends[seed], b"x")
@@ -243,6 +297,8 @@ fn check_full() {
     let is_refused = libr9::pwrite(fd, b"x", 2 * 1024 * 1024).is_none();
     expect(is_refused && last_error_is("file system full"), "a server took too much");
     expect(libr9::close(fd) && libr9::remove("/mnt/large"), "a full server did not go on");
+    check_write_error("/mnt/large");
+    expect(libr9::remove("/mnt/large"), "a full server did not go on");
     write_file("/mnt/note", b"ramfs: full ok\n");
     run("/boot/bin/cat", &["/mnt/note"], "");
     run("/boot/bin/unmount", &["/mnt"], "");

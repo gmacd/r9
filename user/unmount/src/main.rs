@@ -7,6 +7,10 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+use alloc::format;
+
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
@@ -15,18 +19,19 @@ extern "C" fn main() {
         usage()
     }
     let mut names = flags.operands();
-    let (new, old) = match (names.next(), names.next(), names.next()) {
-        (Some(old), None, None) => (None, old),
-        (Some(new), Some(old), None) => (Some(new), old),
+    let result = match (names.next(), names.next(), names.next()) {
+        (Some(old), None, None) => (old.into(), libr9::path_unmount(None, old)),
+        (Some(new), Some(old), None) => {
+            (format!("{new} {old}"), libr9::path_unmount(Some(new), old))
+        }
         _ => usage(),
     };
-    if !libr9::unmount(new, old) {
-        libr9::fail("unmount")
+    if let (what, Err(err)) = result {
+        libr9::fail(&what, err)
     }
 }
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::eprintln!("usage: unmount [new] old");
-    libr9::exits("usage")
+    libr9::usage("unmount [new] old")
 }

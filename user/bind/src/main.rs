@@ -7,6 +7,10 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+use alloc::format;
+
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
@@ -25,13 +29,12 @@ extern "C" fn main() {
     if how & libr9::MAFTER != 0 && how & libr9::MBEFORE != 0 {
         usage()
     }
-    if !libr9::bind(new, old, how) {
-        libr9::fail("bind")
+    if let Err(err) = libr9::path_bind(new, old, how) {
+        libr9::fail(&format!("{new} {old}"), err)
     }
 }
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::eprintln!("usage: bind [-abc] new old");
-    libr9::exits("usage")
+    libr9::usage("bind [-abc] new old")
 }

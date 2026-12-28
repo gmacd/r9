@@ -10,16 +10,20 @@ preempt: self-test ok
 addrspace: self-test ok
 user: self-test ok
 init: hello
+cat: stdin: bad file descriptor
 heap: ok
 dup: ok
 hello from exec
 pipeline check
+cat: /env/brief: file does not exist
 env: ok
 fd: ok
 srv: ok
 proc: ok
 usage: kill name ... | kill -x pid ...
 : process does not exist
+kill: 1: permission denied
+kill: 99999999: process does not exist
 usage: ps
 usage: kill name ... | kill -x pid ...
 usage: ramfs [-m megabytes] [-s name | old]
@@ -29,6 +33,10 @@ ramfs: directory ok
 ramfs: remove ok
 ramfs: large file ok
 ramfs: cat ok
+cat: a good file
+cat: /tmp/missing: file does not exist
+cat: /tmp/missing: file does not exist
+init: /tmp/missing: file does not exist
 ramfs: exec ok
 ramfs: two writers ok
 ramfs: rename ok
@@ -36,12 +44,13 @@ ramfs: rename to a file refused
 ramfs: rename to a path refused
 ramfs: cut ok
 ramfs: mode ok
+cat: write error: file system full
 ramfs: full ok
 ramfs: private mount ok
 ramfs: unmount ok
 ramfs: posted ok
 hello from bind
-unmount: bad path
+unmount:  /bin: bad path
 usage: bind [-abc] new old
 usage: bind [-abc] new old
 usage: bind [-abc] new old
@@ -49,10 +58,10 @@ usage: bind [-abc] new old
 usage: unmount [new] old
 usage: unmount [new] old
 usage: unmount [new] old
-unmount: not mounted
+unmount: /bin: not mounted
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
-mount: cannot mount that file
+mount: /dev/null /tmp: cannot mount that file
 echo: ping
 init: exited: init: 4 children ok

@@ -222,7 +222,7 @@ fn check_open_mode_is_kept_to() {
 /// other: `cat` with no arguments reads descriptor 0, which is the end of the
 /// file at once on a plain `/dev/null` and fails when the exec closed it.
 fn check_close_on_exec() {
-    for (flag, want) in [(0, ""), (libr9::OCEXEC, "cat: read failed")] {
+    for (flag, want) in [(0, ""), (libr9::OCEXEC, "bad file descriptor")] {
         match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
             Some(libr9::Forked::Child) => {
                 if !libr9::close(0) || libr9::open("/dev/null", libr9::OREAD | flag) != Some(0) {
@@ -1592,7 +1592,7 @@ fn check_watchdog() {
 /// none.  While one Chan has `/dev/fb` open for writing, no other can.
 /// `screentest` comes last, because `spike/screen-check.sh` looks at its picture.
 fn check_screen() {
-    let Some(screen) = libr9::screen::screen() else {
+    let Ok(screen) = libr9::screen::screen() else {
         if libr9::open("/dev/fb", libr9::OREAD).is_some() {
             libr9::exits("init: /dev/fb opened without a screen");
         }
@@ -1613,7 +1613,7 @@ fn check_screen() {
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("init: /dev/fb stayed open after screentest")
     };
-    libr9::close(fb);
+    let _ = libr9::close(fb);
 }
 
 /// After a flip `/dev/fb` is the buffer that was shown before, and after a close the
@@ -1639,15 +1639,15 @@ fn check_flip() {
     if !fb_starts_with(fb, 1) {
         libr9::exits("init: the hidden buffer lost its picture");
     }
-    libr9::close(fb);
+    let _ = libr9::close(fb);
     let Some(fb) = libr9::open("/dev/fb", libr9::OREAD) else {
         libr9::exits("init: the open of /dev/fb failed")
     };
     if !fb_starts_with(fb, 2) {
         libr9::exits("init: /dev/fb is not what was shown last");
     }
-    libr9::close(fb);
-    libr9::close(ctl);
+    let _ = libr9::close(fb);
+    let _ = libr9::close(ctl);
     libr9::println!("flip: ok");
 }
 
@@ -1692,7 +1692,7 @@ fn check_text(screen: &libr9::screen::Screen) {
     let Some((read, write)) = libr9::pipe() else { libr9::exits("init: the pipe failed") };
     match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
         Some(libr9::Forked::Child) => {
-            libr9::close(write);
+            let _ = libr9::close(write);
             if libr9::dup(read, 0).is_none() || !libr9::close(read) {
                 libr9::exits("the dup failed");
             }
@@ -1702,10 +1702,10 @@ fn check_text(screen: &libr9::screen::Screen) {
         Some(libr9::Forked::Parent(_)) => {}
         None => libr9::exits("init: the fork for fbtext failed"),
     }
-    libr9::close(read);
+    let _ = libr9::close(read);
     let sent = (0..TEXT_LINES).all(|_| libr9::write_all(write, b"scrolls away\n"))
         && libr9::write_all(write, b"r9");
-    libr9::close(write);
+    let _ = libr9::close(write);
     let mut buf = [0u8; AWAIT_BUF_LEN];
     let ended = libr9::await_child(&mut buf).is_some_and(|msg| exited_with(msg, ""));
     if !sent || !ended {
@@ -1726,7 +1726,7 @@ fn check_text(screen: &libr9::screen::Screen) {
             libr9::exits("init: fbtext drew the wrong pixels");
         }
     }
-    libr9::close(fb);
+    let _ = libr9::close(fb);
     libr9::println!("fbtext: ok");
 }
 
@@ -1760,7 +1760,7 @@ fn check_pci_function(function: &str) {
         name[function.len()..len].copy_from_slice(kind.as_bytes());
         let fd = libr9::open(core::str::from_utf8(&name[..len]).ok()?, libr9::OREAD)?;
         let n = libr9::read(fd, buf);
-        libr9::close(fd);
+        let _ = libr9::close(fd);
         n
     };
     let line = read("ctl", &mut ctl).and_then(|n| core::str::from_utf8(&ctl[..n]).ok());
@@ -1780,22 +1780,24 @@ fn check_pci_function(function: &str) {
 /// Whether the variable `name` holds `want`, or is not there for `None`.
 fn env_is(name: &str, want: Option<&str>) -> bool {
     let mut buf = [0u8; ENV_BUF_LEN];
-    libr9::getenv(name, &mut buf) == want.map(str::as_bytes)
+    libr9::getenv(name, &mut buf).ok() == want.map(str::as_bytes)
 }
 
 /// A variable holds what was last put there, whole, and one never put is not
 /// there.
 fn check_putenv_and_getenv() {
-    if !libr9::putenv("first", b"a long value") || !env_is("first", Some("a long value")) {
+    if libr9::putenv("first", b"a long value").is_err() || !env_is("first", Some("a long value")) {
         libr9::exits("init: a variable did not hold its value");
     }
-    if !libr9::putenv("first", b"one") || !env_is("first", Some("one")) {
+    if libr9::putenv("first", b"one").is_err() || !env_is("first", Some("one")) {
         libr9::exits("init: a variable did not take a shorter value");
     }
-    if libr9::putenv("first", &[b'x'; libr9::ENV_VALUE_MAX + 1]) || !env_is("first", Some("one")) {
+    if libr9::putenv("first", &[b'x'; libr9::ENV_VALUE_MAX + 1]).is_ok()
+        || !env_is("first", Some("one"))
+    {
         libr9::exits("init: a value too long took the old one's place");
     }
-    if !libr9::putenv("second", b"") || !env_is("second", Some("")) {
+    if libr9::putenv("second", b"").is_err() || !env_is("second", Some("")) {
         libr9::exits("init: a variable did not hold an empty value");
     }
     if !env_is("third", None) || !last_error_is("file does not exist") {
@@ -1818,7 +1820,9 @@ fn check_env_groups() {
                     libr9::exits("the child saw the wrong variable");
                 }
                 let value = if flag == 0 { "child" } else { "private" };
-                if !libr9::putenv("first", value.as_bytes()) || !env_is("first", Some(value)) {
+                if libr9::putenv("first", value.as_bytes()).is_err()
+                    || !env_is("first", Some(value))
+                {
                     libr9::exits("the child did not change the variable");
                 }
                 libr9::exits("ok")
@@ -1849,7 +1853,7 @@ fn check_env_survives_exec() {
     };
     match libr9::rfork(libr9::RFPROC | libr9::RFFDG | libr9::RFENVG) {
         Some(libr9::Forked::Child) => {
-            if !libr9::putenv("kept", b"by exec") || libr9::dup(w, 1).is_none() {
+            if libr9::putenv("kept", b"by exec").is_err() || libr9::dup(w, 1).is_none() {
                 libr9::exits("the child did not get ready to exec");
             }
             libr9::exec("/boot/bin/cat", &["/env/kept"]);
@@ -1898,7 +1902,7 @@ fn check_lists(path: &str, names: &[&str]) {
 /// ends, and when it execs if the descriptor is to be closed then: the `cat`
 /// it execs does not find the file.
 fn check_remove_on_close() {
-    for (flag, want) in [(0, "ok"), (libr9::OCEXEC, "cat: open failed")] {
+    for (flag, want) in [(0, "ok"), (libr9::OCEXEC, "file does not exist")] {
         match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
             Some(libr9::Forked::Child) => {
                 let mode = libr9::OWRITE | libr9::ORCLOSE | flag;
@@ -2334,6 +2338,16 @@ fn check_ps_and_kill(own: u64) {
 /// Run the program at `path` with `args` in a child, check that it exits well,
 /// and return what it wrote to its descriptor 1, in `buf`, and its pid.
 fn output_of<'a>(path: &str, args: &[&str], buf: &'a mut [u8; PS_BUF_LEN]) -> (&'a str, u64) {
+    output_with_status(path, args, "", buf)
+}
+
+/// [`output_of`] a program that is to exit with `want`.
+fn output_with_status<'a>(
+    path: &str,
+    args: &[&str],
+    want: &str,
+    buf: &'a mut [u8; PS_BUF_LEN],
+) -> (&'a str, u64) {
     let Some((r, w)) = libr9::pipe() else { libr9::exits("init: the pipe of a command failed") };
     let child = match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
         Some(libr9::Forked::Child) => {
@@ -2364,8 +2378,8 @@ fn output_of<'a>(path: &str, args: &[&str], buf: &'a mut [u8; PS_BUF_LEN]) -> (&
         libr9::exits("init: the close of the pipe of a command failed");
     }
     let mut msg = [0u8; AWAIT_BUF_LEN];
-    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, "")) {
-        libr9::exits("init: a command did not exit well");
+    if !libr9::await_child(&mut msg).is_some_and(|msg| exited_with(msg, want)) {
+        libr9::exits("init: a command did not exit as it should");
     }
     (core::str::from_utf8(&buf[..len]).unwrap_or("not text"), child)
 }
@@ -2406,6 +2420,13 @@ fn check_kill_x_kills() {
     run("/boot/bin/kill", &["-x", pid], "");
     cat.end("killed");
     run("/boot/bin/kill", &["-x", pid], "process does not exist");
+    check_kill_x_carries_on();
+}
+
+/// `kill -x` goes on after a process it cannot kill, the kernel's first, and exits
+/// with the last error, of a pid no process has.  A pid is a number however it is written.
+fn check_kill_x_carries_on() {
+    run("/boot/bin/kill", &["-x", "1", "+0099999999"], "process does not exist");
 }
 
 /// `kill cat` prints the one line for the only `cat`, which is blocked and

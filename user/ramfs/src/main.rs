@@ -22,6 +22,8 @@ extern crate alloc;
 
 use alloc::format;
 
+use libr9::{Error, File, Forked};
+
 /// The number of descriptors a process can have.
 const NFD: u64 = 64;
 
@@ -53,56 +55,61 @@ extern "C" fn main() {
     let (old, None) = (names.next(), names.next()) else { usage() };
     let budget = megabytes.checked_mul(MEGABYTE).filter(|&bytes| bytes > 0);
     let Some(budget) = budget.filter(|_| name.is_none() || old.is_none()) else { usage() };
-    let Some((ours, theirs)) = libr9::pipe() else { libr9::fail("ramfs") };
-    match libr9::rfork(SERVER) {
-        Some(libr9::Forked::Child) => serve(theirs, budget),
-        Some(libr9::Forked::Parent(_)) => {}
-        None => libr9::fail("ramfs"),
-    }
-    if !libr9::close(theirs) {
-        libr9::fail("ramfs")
-    }
-    let done = match name {
-        Some(name) => post(ours, name),
+    let (what, started) = match name {
+        Some(name) => {
+            let path = format!("/srv/{name}");
+            let started = start(budget).and_then(|server| post(&server, &path));
+            (path, started)
+        }
         None => {
+            let old = old.unwrap_or("/tmp");
             let how = libr9::MREPL | libr9::MCREATE;
-            libr9::mount(ours, u64::MAX, old.unwrap_or("/tmp"), how, None)
+            (
+                old.into(),
+                start(budget).and_then(|server| libr9::path_mount(&server, old, how, None)),
+            )
         }
     };
-    if !done {
-        libr9::fail("ramfs")
+    if let Err(err) = started {
+        libr9::fail(&what, err)
     }
-    libr9::close(ours);
 }
 
-/// Serve the connection `fd` until it ends, with `budget` bytes for the files, and
-/// exit.
-fn serve(fd: u64, budget: usize) -> ! {
-    for other in (0..NFD).filter(|&other| other != fd) {
-        libr9::close(other);
+/// Start the server, with `budget` bytes for the files, and return the connection
+/// to it.
+fn start(budget: usize) -> Result<File, Error> {
+    let (ours, theirs) = File::pipe()?;
+    match libr9::fork(SERVER)? {
+        Forked::Child => serve(theirs, budget),
+        Forked::Parent(_) => Ok(ours),
     }
-    if !libr9::chdir("/") {
-        libr9::exits("chdir failed")
+}
+
+/// Serve `connection` until it ends, with `budget` bytes for the files, and exit.
+fn serve(connection: File, budget: usize) -> ! {
+    for other in (0..NFD).filter(|&other| other != connection.fd()) {
+        let _ = File::from_fd(other).close();
     }
-    let served = memfs::serve(budget, |buf| libr9::read(fd, buf), |buf| libr9::write_all(fd, buf));
+    if let Err(err) = libr9::path_chdir("/") {
+        libr9::exits(err.as_str())
+    }
+    let read = |buf: &mut [u8]| connection.read(buf).ok();
+    let served = memfs::serve(budget, read, |buf| connection.write(buf).is_ok());
     libr9::exits(served.err().unwrap_or(""))
 }
 
-/// Post the descriptor `fd` as `/srv/name`, and return whether that was done.  A
-/// file that could not be given the descriptor does not stay.
-fn post(fd: u64, name: &str) -> bool {
-    let path = format!("/srv/{name}");
-    let Some(file) = libr9::create(&path, libr9::OWRITE, 0o600) else { return false };
-    let number = format!("{fd}");
-    let is_posted = libr9::write(file, number.as_bytes()) == Some(number.len());
-    if !is_posted {
-        let _ = libr9::remove(&path);
+/// Post `connection` as the file `path` in `/srv`.  A file that could not be given
+/// the descriptor does not stay.
+fn post(connection: &File, path: &str) -> Result<(), Error> {
+    let number = format!("{}", connection.fd());
+    let posted = File::create(path, libr9::OWRITE, 0o600)?.write(number.as_bytes());
+    if posted.is_err() {
+        let _ = libr9::path_remove(path);
     }
-    libr9::close(file) && is_posted
+    posted
 }
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::eprintln!("usage: ramfs [-m megabytes] [-s name | old]");
-    libr9::exits("usage")
+    libr9::usage("ramfs [-m megabytes] [-s name | old]")
 }

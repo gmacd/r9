@@ -751,6 +751,14 @@ fn is_name(name: &str) -> bool {
     crate::path::check_elem(name.as_bytes()).is_ok()
 }
 
+/// The record `stat` of a file in the tree of `chan`, with the letter of this
+/// device and the number of the mount, as in Plan 9, in place of the server's type
+/// and device: it cannot know of the other mounts, whose files may have the same
+/// qids.  No other device has that type, which is the qid's for them.
+fn on_mount<'a>(stat: ninep::Stat<'a>, chan: &Chan) -> ninep::Stat<'a> {
+    ninep::Stat { ty: b'M'.into(), dev: chan.place().instance as u32, ..stat }
+}
+
 /// Whether `bytes` are whole records the kernel takes, as the module says.
 fn are_records(mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
@@ -866,12 +874,12 @@ impl Mounted {
         ninep::record_len(listing.left())
     }
 
-    /// Read whole records of the directory at `offset` into `buf`.  A read at 0
+    /// Read whole records of the directory `chan` at `offset` into `buf`.  A read at 0
     /// starts over.  A server reads a directory only at 0 or where its last reply
     /// ended, so a read anywhere but where the last one ended starts over too,
     /// and passes over the records before `offset`, which must be the start of
     /// one.
-    fn read_records(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    fn read_records(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         self.file.listing.with(|listing| {
             if offset == 0 || offset != listing.at {
                 *listing = Listing::new();
@@ -897,7 +905,7 @@ impl Mounted {
                     }
                     break;
                 };
-                room.copy_from_slice(&listing.left()[..len]);
+                on_mount(ninep::Stat::decode(listing.left())?, chan).encode(room)?;
                 listing.pass(len);
                 given += len;
             }
@@ -926,7 +934,9 @@ impl Dev for Mount {
         let request = T::Stat { fid: mounted.file.fid };
         let reply = mounted.session.call(&request, STAT_HEADER + dev::RECORD_MAX)?;
         match decode(&reply)? {
-            R::Stat { stat } if stat.name == "/" || is_name(stat.name) => stat.encode(buf),
+            R::Stat { stat } if stat.name == "/" || is_name(stat.name) => {
+                on_mount(stat, chan).encode(buf)
+            }
             _ => Err(ERR_BADREPLY),
         }
     }
@@ -975,7 +985,7 @@ impl Dev for Mount {
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         let mounted = Mounted::of(chan)?;
         if chan.qid().is_dir() {
-            return mounted.read_records(offset, buf);
+            return mounted.read_records(chan, offset, buf);
         }
         let reply = mounted.read(offset, buf.len().min(mounted.limit()))?;
         let data = &reply[READ_HEADER..];

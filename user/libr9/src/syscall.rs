@@ -11,12 +11,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 include!("../../../lib/syscalls.rs");
 
-/// End the process with `msg` as the reason its parent collects: the
+/// End the process with `msg` as the reason its parent collects, and lose any
+/// output that is still buffered: programs call [`exits`](crate::exits).  The
 /// kernel reads the message from this process's memory, its address in x0
 /// and its byte length in x1, at most 64 bytes of it, so a longer message
 /// is truncated.  A length of zero is an empty message, which is success.
 /// This never returns: the kernel ends the process that made the call.
-pub fn exits(msg: &str) -> ! {
+pub(crate) fn exits(msg: &str) -> ! {
     // SAFETY: the call is the kernel's convention: the `exits` number in
     // x8, the message's address in x0 and its length in x1, and an
     // `svc #0`.  The kernel ends the process, so the call does not
@@ -52,7 +53,11 @@ pub enum Forked {
 /// the child's pid.  A call the kernel refuses — flags it does not know,
 /// or no room for the child — comes back as `None`: errors carry no
 /// string until the error string mechanism, so there is nothing to say.
+/// Buffered output is written first, so that the child has none of it, and an
+/// error the parent has reported is not the child's.
+#[must_use]
 pub fn rfork(flags: u64) -> Option<Forked> {
+    crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `rfork` number in
     // x8, the flags in x0, and an `svc #0`; the result comes back in x0,
     // the same register the flags went in, so it is read as the call's
@@ -68,7 +73,12 @@ pub fn rfork(flags: u64) -> Option<Forked> {
     }
     match result {
         u64::MAX => None,
-        0 => Some(Forked::Child),
+        0 => {
+            if flags & RFPROC != 0 {
+                crate::error::forget_reported();
+            }
+            Some(Forked::Child)
+        }
         pid => Some(Forked::Parent(pid)),
     }
 }
@@ -78,7 +88,9 @@ pub fn rfork(flags: u64) -> Option<Forked> {
 /// message — into `buf` as text, returning it; `None` when the caller has
 /// no children, the message does not fit in `buf`, or the buffer fails
 /// the kernel's checked copy-out.
+#[must_use]
 pub fn await_child(buf: &mut [u8]) -> Option<&str> {
+    crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `await` number in
     // x8, the buffer's address in x0 and its length in x1, and an `svc
     // #0`; the message's length comes back in x0, the same register the
@@ -130,6 +142,7 @@ fn current_end() -> usize {
 /// change nothing.  A move it accepts updates the end [`sbrk`] builds on.
 /// A program that allocates must not move the end below memory the heap has
 /// taken.
+#[must_use]
 pub fn brk(addr: usize) -> bool {
     // SAFETY: the call is the kernel's convention: the `brk` number in x8,
     // the new end in x0, and an `svc #0`; the result comes back in x0, the
@@ -158,6 +171,7 @@ pub fn brk(addr: usize) -> bool {
 /// initial value the linker script's `end` symbol.  A program that allocates may
 /// grow the segment itself, for the heap steps over what it adds, but must not
 /// move the end below memory the heap has taken.
+#[must_use]
 pub fn sbrk(incr: isize) -> Option<usize> {
     let old = current_end();
     let new = old.checked_add_signed(incr)?;
@@ -170,6 +184,7 @@ pub fn sbrk(incr: isize) -> Option<usize> {
 /// Put the process to sleep for at least `ms` milliseconds; 0 yields the
 /// processor.  The kernel's `sleep` call always returns 0.
 pub fn sleep(ms: u64) {
+    crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `sleep` number in
     // x8, the milliseconds in x0, and an `svc #0`.  The call always returns
     // 0, so the result register is discarded.
@@ -205,6 +220,7 @@ pub fn nsec() -> i64 {
 /// Open the file the path names with `mode`, returning its new
 /// descriptor, or `None` when the kernel refuses: the string [`errstr`]
 /// carries says why.
+#[must_use]
 pub fn open(path: &str, mode: u64) -> Option<u64> {
     // SAFETY: the call is the kernel's convention: the `open` number in
     // x8, the path's address in x0 and its length in x1, the mode in x2,
@@ -228,6 +244,7 @@ pub fn open(path: &str, mode: u64) -> Option<u64> {
 /// otherwise made with the permissions `perm`, where [`DMDIR`](crate::DMDIR)
 /// asks for a directory, returning its new descriptor, or `None` when the
 /// kernel refuses: the string [`errstr`] carries says why.
+#[must_use]
 pub fn create(path: &str, mode: u64, perm: u32) -> Option<u64> {
     // SAFETY: the call is the kernel's convention: the `create` number in x8,
     // the path's address in x0 and its length in x1, the mode in x2, the
@@ -251,6 +268,7 @@ pub fn create(path: &str, mode: u64, perm: u32) -> Option<u64> {
 
 /// Remove the file the path names, returning whether the kernel accepted: the
 /// string [`errstr`] carries says why it did not.
+#[must_use]
 pub fn remove(path: &str) -> bool {
     // SAFETY: the call is the kernel's convention: the `remove` number in x8,
     // the path's address in x0 and its length in x1, and an `svc #0`; the
@@ -272,7 +290,9 @@ pub fn remove(path: &str) -> bool {
 /// Close the descriptor `fd`, returning whether the kernel accepted: a
 /// descriptor that names no open file is refused, and the string
 /// [`errstr`] carries says why.
+#[must_use]
 pub fn close(fd: u64) -> bool {
+    crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `close` number in
     // x8, the descriptor in x0, and an `svc #0`; the result comes back in
     // x0, the same register the descriptor went in, so it is read as the
@@ -293,6 +313,7 @@ pub fn close(fd: u64) -> bool {
 /// names into `buf`, at `offset` — -1 for the file's own offset, which
 /// the read advances — returning the number read, or `None` when the
 /// kernel refuses: the string [`errstr`] carries says why.
+#[must_use]
 pub fn pread(fd: u64, buf: &mut [u8], offset: i64) -> Option<usize> {
     // SAFETY: the call is the kernel's convention: the `pread` number in
     // x8, the descriptor in x0, the buffer's address in x1 and its length
@@ -318,6 +339,7 @@ pub fn pread(fd: u64, buf: &mut [u8], offset: i64) -> Option<usize> {
 /// for the file's own offset, which the write advances — returning the
 /// number written, or `None` when the kernel refuses: the string
 /// [`errstr`] carries says why.
+#[must_use]
 pub fn pwrite(fd: u64, buf: &[u8], offset: i64) -> Option<usize> {
     // SAFETY: the call is the kernel's convention: the `pwrite` number in
     // x8, the descriptor in x0, the buffer's address in x1 and its length
@@ -342,6 +364,7 @@ pub fn pwrite(fd: u64, buf: &[u8], offset: i64) -> Option<usize> {
 /// Read at most `buf.len()` bytes from the file the descriptor `fd`
 /// names into `buf`, at the file's own offset, which the read advances:
 /// [`pread`] at -1.
+#[must_use]
 pub fn read(fd: u64, buf: &mut [u8]) -> Option<usize> {
     pread(fd, buf, -1)
 }
@@ -350,6 +373,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Option<usize> {
 /// offset, which the write advances: [`pwrite`] at -1.  This is one call,
 /// and the kernel may take less than the whole buffer; [`write_all`] writes
 /// the rest.
+#[must_use]
 pub fn write(fd: u64, buf: &[u8]) -> Option<usize> {
     pwrite(fd, buf, -1)
 }
@@ -357,6 +381,7 @@ pub fn write(fd: u64, buf: &[u8]) -> Option<usize> {
 /// Write the whole of `buf` to the file the descriptor `fd` names, in as
 /// many [`write`]s as it takes, returning whether all of it was written: a
 /// write that fails, or takes nothing, ends it.
+#[must_use]
 pub fn write_all(fd: u64, buf: &[u8]) -> bool {
     let mut written = 0;
     while written < buf.len() {
@@ -372,6 +397,7 @@ pub fn write_all(fd: u64, buf: &[u8]) -> bool {
 /// measured from where `whence` says — [`SEEK_SET`], [`SEEK_CUR`] or
 /// [`SEEK_END`] — returning the new offset, or `None` when the kernel
 /// refuses: the string [`errstr`] carries says why.
+#[must_use]
 pub fn seek(fd: u64, offset: i64, whence: u64) -> Option<u64> {
     // SAFETY: the call is the kernel's convention: the `seek` number in
     // x8, the descriptor in x0, the offset in x1 and the whence in x2,
@@ -394,6 +420,7 @@ pub fn seek(fd: u64, offset: i64, whence: u64) -> Option<u64> {
 /// Copy the process's last error string into `buf` and return it as
 /// text, or `None` when the kernel refuses or the bytes are not text:
 /// the string a failed call set, the reason the call gave.
+#[must_use]
 pub fn errstr(buf: &mut [u8]) -> Option<&str> {
     // SAFETY: the call is the kernel's convention: the `errstr` number in
     // x8, the buffer's address in x0 and its length in x1, and an `svc
@@ -420,6 +447,7 @@ pub fn errstr(buf: &mut [u8]) -> Option<&str> {
 /// cleaned against the process's current directory, and a buffer too
 /// small for the record fails, the string [`errstr`] carries saying why.
 /// The record is the 9P2000 one [`ninep::Stat`] encodes and decodes.
+#[must_use]
 pub fn stat(path: &str, buf: &mut [u8]) -> Option<usize> {
     // SAFETY: the call is the kernel's convention: the `stath` number in
     // x8, the path's address in x0 and its length in x1, the buffer's
@@ -445,6 +473,7 @@ pub fn stat(path: &str, buf: &mut [u8]) -> Option<usize> {
 /// `buf`, returning its length, or `None` when the kernel refuses: the
 /// record is the 9P2000 one [`ninep::Stat`] encodes and decodes, as the
 /// [`stat`] call's is.
+#[must_use]
 pub fn fstat(fd: u64, buf: &mut [u8]) -> Option<usize> {
     // SAFETY: the call is the kernel's convention: the `fstat` number in
     // x8, the descriptor in x0, the buffer's address in x1 and its length
@@ -477,6 +506,7 @@ pub fn fstat(fd: u64, buf: &mut [u8]) -> Option<usize> {
 ///
 /// A record longer than [`WSTAT_MAX`] or with a NUL in it is refused with
 /// `bad length`.
+#[must_use]
 pub fn wstat(path: &str, stat: &ninep::Stat) -> bool {
     let mut buf = [0u8; WSTAT_MAX];
     let len = encode_change(stat, &mut buf);
@@ -503,6 +533,7 @@ pub fn wstat(path: &str, stat: &ninep::Stat) -> bool {
 /// Change the stat of the file the descriptor `fd` names to `stat`, as [`wstat`]
 /// does, returning whether the kernel and the file's server accepted.  The
 /// descriptor may be open in any mode.
+#[must_use]
 pub fn fwstat(fd: u64, stat: &ninep::Stat) -> bool {
     let mut buf = [0u8; WSTAT_MAX];
     let len = encode_change(stat, &mut buf);
@@ -534,6 +565,7 @@ fn encode_change(stat: &ninep::Stat, buf: &mut [u8; WSTAT_MAX]) -> usize {
 /// Make the directory the path names the process's current directory,
 /// returning whether the kernel accepted: a path that names no
 /// directory is refused, and the string [`errstr`] carries says why.
+#[must_use]
 pub fn chdir(path: &str) -> bool {
     // SAFETY: the call is the kernel's convention: the `chdir` number in
     // x8, the path's address in x0 and its length in x1, and an `svc
@@ -556,6 +588,7 @@ pub fn chdir(path: &str) -> bool {
 /// returning the number of bytes written, or `None` when the kernel
 /// refuses: the path is the absolute name the walk gave the file, and a
 /// buffer too short truncates it, as [`errstr`] truncates its string.
+#[must_use]
 pub fn fd2path(fd: u64, buf: &mut [u8]) -> Option<usize> {
     // SAFETY: the call is the kernel's convention: the `fd2path` number
     // in x8, the descriptor in x0, the buffer's address in x1 and its
@@ -580,7 +613,9 @@ pub fn fd2path(fd: u64, buf: &mut [u8]) -> Option<usize> {
 /// — -1 for the lowest free one — returning the descriptor it took, or
 /// `None` when the kernel refuses: a descriptor that was open in the
 /// slot closes, and the string [`errstr`] carries says why.
+#[must_use]
 pub fn dup(oldfd: u64, newfd: i64) -> Option<u64> {
+    crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `dup` number in
     // x8, the old descriptor in x0 and the new one in x1, and an `svc
     // #0`; the descriptor taken comes back in x0, the same register the
@@ -611,8 +646,10 @@ const MAX_ARGS: usize = 64;
 /// never returns: the call comes back only when the kernel refuses — the
 /// path names no file, the file is not an executable image, or the
 /// arguments are too many or too long — and the string [`errstr`] carries
-/// says why, leaving the process as it was.
+/// says why, leaving the process as it was.  Buffered output is written
+/// first.
 pub fn exec(path: &str, args: &[&str]) {
+    crate::output::flush();
     let count = args.len() + 1;
     let mut pairs: [(u64, u64); MAX_ARGS] = [(0, 0); MAX_ARGS];
     pairs[0] = (path.as_ptr() as u64, path.len() as u64);
@@ -645,6 +682,7 @@ pub fn exec(path: &str, args: &[&str]) {
 /// both ways — or `None` when the kernel refuses: the string [`errstr`]
 /// carries says why, such as a full table of pipes or a group without two
 /// free descriptors.
+#[must_use]
 pub fn pipe() -> Option<(u64, u64)> {
     let mut fds = [0u32; 2];
     // SAFETY: the call is the kernel's convention: the `pipe` number in
@@ -673,6 +711,7 @@ pub fn pipe() -> Option<(u64, u64)> {
 /// effect yet.  A file binds only onto a file and a directory only onto
 /// a directory, and the string [`errstr`] carries says why a bind is
 /// refused.
+#[must_use]
 pub fn bind(new: &str, old: &str, flag: u64) -> bool {
     // SAFETY: the call is the kernel's convention: the `bind` number in
     // x8, the new path's address in x0 and its length in x1, the old
@@ -703,6 +742,7 @@ pub fn bind(new: &str, old: &str, flag: u64) -> bool {
 /// tree to ask the server for, `None` being the empty name.  The call waits
 /// for the server, so the server must be another process, and the string
 /// [`errstr`] carries says why a mount is refused.
+#[must_use]
 pub fn mount(fd: u64, afd: u64, old: &str, flag: u64, aname: Option<&str>) -> bool {
     let pair = aname.map(|name| [name.as_ptr() as u64, name.len() as u64]);
     let aname = pair.as_ref().map_or(core::ptr::null(), |pair| pair.as_ptr());
@@ -735,6 +775,7 @@ pub fn mount(fd: u64, afd: u64, old: &str, flag: u64, aname: Option<&str>) -> bo
 /// it when `new` is `None`, returning whether the kernel accepted: the string
 /// [`errstr`] carries says why an unmount is refused.  An empty `new` is a bad
 /// path, and one that is a union names its first member.
+#[must_use]
 pub fn unmount(new: Option<&str>, old: &str) -> bool {
     let (new, newlen) = new.map_or((core::ptr::null(), 0), |new| (new.as_ptr(), new.len()));
     // SAFETY: the call is the kernel's convention: the `unmount` number in
@@ -764,7 +805,8 @@ pub fn unmount(new: Option<&str>, old: &str) -> bool {
 /// the kernel refuses or a record does not decode: the directory is
 /// read at its own offset, which the reads advance, until the end, and
 /// a record too big for `buf` fails the kernel's read, so `buf` holds
-/// at least one record.
+/// at least one record.  A command uses [`Dir`](crate::Dir).
+#[must_use]
 pub fn read_dir(
     fd: u64,
     buf: &mut [u8],

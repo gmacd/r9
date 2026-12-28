@@ -10,6 +10,7 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+use libr9::File;
 use libr9::screen::{PIXEL_LEN, Screen};
 
 const GLYPH_WIDTH: usize = 10;
@@ -42,23 +43,23 @@ extern "C" fn main() {
         libr9::eprintln!("usage: fbtext");
         libr9::exits("usage")
     }
-    let Some(screen) = libr9::screen::screen() else { libr9::exits("no screen") };
-    let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else { libr9::fail("fbtext") };
-    clear(fb, &screen);
+    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
+    let fb = File::open("/dev/fb", libr9::OWRITE).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    clear(&fb, &screen);
     let mut text = Text::new(&screen);
     let mut buf = [0u8; MAX_PARTIAL + READ_LEN];
     let mut partial = 0;
     loop {
-        let n = match libr9::read(0, &mut buf[partial..]) {
-            Some(0) => return,
-            Some(n) => n,
-            None => libr9::fail("fbtext"),
-        };
+        let n =
+            File::stdin().read(&mut buf[partial..]).unwrap_or_else(|err| libr9::fail("stdin", err));
+        if n == 0 {
+            return;
+        }
         let len = partial + n;
         let left = text.put_bytes(&buf[..len]);
         buf.copy_within(len - left..len, 0);
         partial = left;
-        text.draw(fb, &screen);
+        text.draw(&fb, &screen);
     }
 }
 
@@ -163,7 +164,7 @@ impl Text {
     }
 
     /// Draw the rows that changed.
-    fn draw(&mut self, fb: u64, screen: &Screen) {
+    fn draw(&mut self, fb: &File, screen: &Screen) {
         let mut line = [BLACK; MAX_COLUMNS * GLYPH_WIDTH];
         for row in 0..self.rows {
             if !core::mem::take(&mut self.changed[row]) {
@@ -197,7 +198,7 @@ fn glyph_row(c: u8, y: usize) -> u16 {
 }
 
 /// Make the whole screen black.
-fn clear(fb: u64, screen: &Screen) {
+fn clear(fb: &File, screen: &Screen) {
     let black = [BLACK; 1024];
     for y in 0..screen.height {
         for x in (0..screen.width).step_by(black.len()) {
@@ -208,19 +209,11 @@ fn clear(fb: u64, screen: &Screen) {
 }
 
 /// Write `pixels` from the left end of row `y`.
-fn write_pixels(fb: u64, screen: &Screen, y: usize, pixels: &[[u8; PIXEL_LEN]]) {
+fn write_pixels(fb: &File, screen: &Screen, y: usize, pixels: &[[u8; PIXEL_LEN]]) {
     write_at(fb, screen.offset(0, y), pixels.as_flattened());
 }
 
 /// Write all of `bytes` at `offset`, or end the program.
-fn write_at(fb: u64, mut offset: i64, mut bytes: &[u8]) {
-    while !bytes.is_empty() {
-        match libr9::pwrite(fb, bytes, offset) {
-            Some(n) if n > 0 => {
-                bytes = &bytes[n..];
-                offset += n as i64;
-            }
-            _ => libr9::fail("fbtext"),
-        }
-    }
+fn write_at(fb: &File, offset: i64, bytes: &[u8]) {
+    fb.write_at(bytes, offset).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
 }

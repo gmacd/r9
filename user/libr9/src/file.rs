@@ -1,0 +1,175 @@
+//! Open files, and what is done to a file by its path.
+
+use crate::error::check;
+use crate::{Error, OwnedStat, Stat, last_error, output, syscall};
+
+/// The last of the descriptors a program is started with.
+const STDERR: u64 = 2;
+
+/// An open file, which is closed when it is dropped.  Descriptors 0, 1 and 2 stay
+/// open then.
+pub struct File(u64);
+
+impl File {
+    /// Open the file at `path`: `mode` is [`OREAD`](crate::OREAD) or the like.
+    pub fn open(path: &str, mode: u64) -> Result<File, Error> {
+        syscall::open(path, mode).map(File).ok_or_else(last_error)
+    }
+
+    /// Make the file at `path` with the permissions `perm`, or empty it when it is
+    /// there, and open it.  [`DMDIR`](crate::DMDIR) in `perm` makes a directory,
+    /// which is opened with [`OREAD`](crate::OREAD).
+    pub fn create(path: &str, mode: u64, perm: u32) -> Result<File, Error> {
+        syscall::create(path, mode, perm).map(File).ok_or_else(last_error)
+    }
+
+    /// The two ends of a new pipe: what is written to one is read from the other.
+    pub fn pipe() -> Result<(File, File), Error> {
+        syscall::pipe().map(|(a, b)| (File(a), File(b))).ok_or_else(last_error)
+    }
+
+    /// The open descriptor `fd`, which is the `File`'s to close from now on.
+    pub fn from_fd(fd: u64) -> File {
+        File(fd)
+    }
+
+    /// Descriptor 0.
+    pub fn stdin() -> File {
+        File(0)
+    }
+
+    /// Descriptor 1.
+    pub fn stdout() -> File {
+        File(1)
+    }
+
+    /// The descriptor.
+    pub fn fd(&self) -> u64 {
+        self.0
+    }
+
+    /// Read once into `buf`, and return the number of bytes, 0 at the end of the
+    /// file.  Buffered output is written first.
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        output::flush();
+        syscall::read(self.0, buf).ok_or_else(last_error)
+    }
+
+    /// Write all of `bytes`, unbuffered.
+    pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+        write_whole(self.0, bytes, -1)
+    }
+
+    /// Write all of `bytes` at `offset`, unbuffered.
+    pub fn write_at(&self, bytes: &[u8], offset: i64) -> Result<(), Error> {
+        write_whole(self.0, bytes, offset)
+    }
+
+    /// Move to `offset`, counted from where [`SEEK_SET`](crate::SEEK_SET) or the
+    /// like says, and return how far that is from the start.
+    pub fn seek(&self, offset: i64, whence: u64) -> Result<u64, Error> {
+        syscall::seek(self.0, offset, whence).ok_or_else(last_error)
+    }
+
+    /// Another descriptor for the same open file.
+    pub fn dup(&self) -> Result<File, Error> {
+        syscall::dup(self.0, -1).map(File).ok_or_else(last_error)
+    }
+
+    /// Make the descriptor `fd`, such as 1, one for the same open file.  What it
+    /// was before is closed.
+    pub fn dup_to(&self, fd: u64) -> Result<(), Error> {
+        check(syscall::dup(self.0, fd as i64).is_some())
+    }
+
+    /// The stat of the file.
+    pub fn stat(&self) -> Result<OwnedStat, Error> {
+        whole_stat(|buf| syscall::fstat(self.0, buf))
+    }
+
+    /// Change the fields of the file's stat that `change` has set over
+    /// [`Stat::unchanged`].
+    pub fn wstat(&self, change: &Stat) -> Result<(), Error> {
+        check(syscall::fwstat(self.0, change))
+    }
+
+    /// Close the file, whatever its descriptor, where it matters that this worked.
+    pub fn close(self) -> Result<(), Error> {
+        let fd = self.0;
+        core::mem::forget(self);
+        check(syscall::close(fd))
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.0 > STDERR {
+            let _ = syscall::close(self.0);
+        }
+    }
+}
+
+/// The stat of the file at `path`.
+pub fn path_stat(path: &str) -> Result<OwnedStat, Error> {
+    whole_stat(|buf| syscall::stat(path, buf))
+}
+
+/// Change the fields of the stat of the file at `path` that `change` has set over
+/// [`Stat::unchanged`].  This is a rename:
+///
+/// ```ignore
+/// libr9::path_wstat("/tmp/old", &Stat { name: "new", ..Stat::unchanged() })?;
+/// ```
+pub fn path_wstat(path: &str, change: &Stat) -> Result<(), Error> {
+    check(syscall::wstat(path, change))
+}
+
+/// Remove the file or empty directory at `path`.
+pub fn path_remove(path: &str) -> Result<(), Error> {
+    check(syscall::remove(path))
+}
+
+/// Make the directory at `path` the current one.
+pub fn path_chdir(path: &str) -> Result<(), Error> {
+    check(syscall::chdir(path))
+}
+
+/// Have the path `old` name the file at `new`: `how` is [`MREPL`](crate::MREPL) or
+/// the like.
+pub fn path_bind(new: &str, old: &str, how: u64) -> Result<(), Error> {
+    check(syscall::bind(new, old, how))
+}
+
+/// Mount the tree called `spec` that the 9P server at the other end of `server`
+/// has on `old`: `how` is [`MREPL`](crate::MREPL) or the like.
+pub fn path_mount(server: &File, old: &str, how: u64, spec: Option<&str>) -> Result<(), Error> {
+    check(syscall::mount(server.0, u64::MAX, old, how, spec))
+}
+
+/// Undo the bind or mount of `new` on `old`, or all of them when it is `None`.
+pub fn path_unmount(new: Option<&str>, old: &str) -> Result<(), Error> {
+    check(syscall::unmount(new, old))
+}
+
+/// The stat that `read` puts the record of into a buffer for the longest.
+fn whole_stat(read: impl FnOnce(&mut [u8]) -> Option<usize>) -> Result<OwnedStat, Error> {
+    let mut record = [0; syscall::WSTAT_MAX];
+    let len = read(&mut record).ok_or_else(last_error)?;
+    Ok(OwnedStat::from(&Stat::decode(&record[..len])?))
+}
+
+/// Write all of `bytes` to `fd`, at `offset`, or where the file is when that is
+/// -1.
+pub(crate) fn write_whole(fd: u64, mut bytes: &[u8], mut offset: i64) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let count = syscall::pwrite(fd, bytes, offset).ok_or_else(last_error)?;
+        if count == 0 {
+            return Err("nothing was written".into());
+        }
+        bytes = &bytes[count..];
+        if offset >= 0 {
+            offset += count as i64;
+        }
+    }
+    Ok(())
+}

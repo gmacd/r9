@@ -1012,7 +1012,7 @@ impl TestStep {
     fn run(self) -> Result<()> {
         let mut all_cmd_args = Vec::new();
 
-        for package in ["port", "ninep", "heap", "memfs"] {
+        for package in ["port", "ninep", "heap", "memfs", "command"] {
             all_cmd_args.push(["test", "--package", package].map(str::to_string).to_vec());
         }
         if !self.miri {

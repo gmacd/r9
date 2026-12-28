@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "command"
+version = "0.1.0"
+dependencies = [
+ "ninep",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [
@@ -59,6 +66,7 @@ dependencies = [
 name = "libr9"
 version = "0.1.0"
 dependencies = [
+ "command",
  "heap",
  "ninep",
 ]

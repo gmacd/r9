@@ -1,0 +1,91 @@
+//! Why something failed.
+
+use core::fmt;
+
+/// The error for memory that could not be had.
+pub const ERR_NOMEM: &str = "out of memory";
+
+/// The error of something that failed without saying why.
+const UNKNOWN: &str = "unknown error";
+
+/// The most bytes of an error string, which is what the kernel keeps.
+const ERROR_LEN: usize = 64;
+
+/// The reason something failed, as text of 1 to 64 bytes.  It is never empty,
+/// which as an exit status would be success.  It is a copy, so a later system
+/// call does not change it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Error {
+    bytes: [u8; ERROR_LEN],
+    len: usize,
+}
+
+impl Error {
+    /// The text of the error.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or(UNKNOWN)
+    }
+}
+
+impl From<&str> for Error {
+    /// The error `text` says, cut to whole characters that fit, or `unknown error`
+    /// when it is empty.
+    fn from(text: &str) -> Error {
+        let text = if text.is_empty() { UNKNOWN } else { text };
+        let len = text.floor_char_boundary(ERROR_LEN);
+        let mut bytes = [0; ERROR_LEN];
+        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        Error { bytes, len }
+    }
+}
+
+impl PartialEq<str> for Error {
+    fn eq(&self, text: &str) -> bool {
+        self.as_str() == text
+    }
+}
+
+impl PartialEq<&str> for Error {
+    fn eq(&self, text: &&str) -> bool {
+        self.as_str() == *text
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    #[test]
+    fn an_error_is_its_text() {
+        let err = Error::from("file does not exist");
+        assert_eq!(err.as_str(), "file does not exist");
+        assert_eq!(format!("{err} {err:?}"), "file does not exist \"file does not exist\"");
+        assert!(err == "file does not exist" && err == *"file does not exist" && err != "");
+    }
+
+    #[test]
+    fn an_error_is_never_empty() {
+        assert_eq!(Error::from("").as_str(), "unknown error");
+    }
+
+    #[test]
+    fn a_long_text_is_cut_between_characters() {
+        let long = format!("{}é", "x".repeat(ERROR_LEN - 1));
+        assert_eq!(Error::from(&*long).as_str(), "x".repeat(ERROR_LEN - 1));
+        let fits = format!("{}é", "x".repeat(ERROR_LEN - 2));
+        assert_eq!(Error::from(&*fits).as_str(), fits);
+    }
+}
