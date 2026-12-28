@@ -13,6 +13,9 @@ const ERR_NOTFOUND: &str = "file does not exist";
 /// which `init` checks too.
 pub const ERR_NOTDIR: &str = "not a directory";
 
+/// The error for a call that a note ended: the text the kernel has for it.
+const ERR_INTERRUPTED: &str = "interrupted";
+
 /// The error of something that failed without saying why.
 const UNKNOWN: &str = "unknown error";
 
@@ -42,6 +45,11 @@ impl Error {
     /// Whether something that is no directory was used as one.
     pub fn is_not_directory(&self) -> bool {
         *self == ERR_NOTDIR
+    }
+
+    /// Whether a note that the program handled ended the call.
+    pub fn is_interrupted(&self) -> bool {
+        *self == ERR_INTERRUPTED
     }
 }
 
@@ -98,11 +106,12 @@ mod tests {
     fn the_errors_commands_decide_by_are_told_apart() {
         let kinds = |text| {
             let err = Error::from(text);
-            (err.is_not_found(), err.is_not_directory())
+            (err.is_not_found(), err.is_not_directory(), err.is_interrupted())
         };
-        assert_eq!(kinds("file does not exist"), (true, false));
-        assert_eq!(kinds("not a directory"), (false, true));
-        assert_eq!(kinds("permission denied"), (false, false));
+        assert_eq!(kinds("file does not exist"), (true, false, false));
+        assert_eq!(kinds("not a directory"), (false, true, false));
+        assert_eq!(kinds("interrupted"), (false, false, true));
+        assert_eq!(kinds("permission denied"), (false, false, false));
     }
 
     #[test]

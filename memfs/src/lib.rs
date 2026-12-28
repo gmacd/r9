@@ -5,7 +5,8 @@
 //! One request is answered at a time, in the order they come, so there is
 //! nothing for a Tflush to cancel.  There are no users: nobody has to
 //! authenticate, every file belongs to [`OWNER`], and the permissions are kept
-//! but not enforced.  There is no clock, so all times are zero.
+//! but not enforced.  There is no clock, so a write leaves the times alone: that of
+//! the last write is zero until a wstat sets it, and that of the last read always.
 //!
 //! The server is given a budget, the most bytes its files and fids may take.
 //! Each file costs a fixed sum, the length of its name and the memory its bytes

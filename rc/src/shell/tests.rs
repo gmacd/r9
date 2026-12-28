@@ -1300,6 +1300,45 @@ fn a_shell_named_with_a_dash_is_a_login() {
     assert_eq!(fake.output.borrow_mut().make_contiguous(), b"profile\na\n");
 }
 
+/// Rows of whether there is a profile in the home directory and one for everybody, what is
+/// the first there, and what a login prints, reports and ends with.
+#[test]
+fn a_login_reads_one_profile_and_goes_on() {
+    let rows = [
+        (Some("echo own"), Some("echo all"), ("own\na\n", "% % ", "")),
+        (None, Some("echo all"), ("all\na\n", "% % ", "")),
+        (Some("echo own"), None, ("own\na\n", "% % ", "")),
+        (None, None, ("a\n", "% % ", "")),
+        (None, Some("prompt=('> ' .)\nfn f {echo f}"), ("a\n", "> > ", "")),
+        (None, Some("echo b\necho )\necho c"), ("b\na\n", "rc: line 2: unexpected )\n% % ", "")),
+        (
+            None,
+            Some("cd /none; echo c"),
+            ("c\na\n", "rc: cd: /none: file does not exist\n% % ", ""),
+        ),
+        (None, Some("false"), ("a\n", "% % ", "")),
+        (None, Some("exit all"), ("", "", "all")),
+    ];
+    for (own, all, expected) in rows {
+        let mut fake = Fake::new(&["echo a\n"]);
+        fake.process.environment.insert(b"home".to_vec(), b"/".to_vec());
+        fake.files.remove("/lib/profile");
+        for (path, text) in [("/lib/profile", own), ("/rc/lib/profile", all)] {
+            if let Some(text) = text {
+                fake.files.insert(path.to_string(), (text.into(), false));
+            }
+        }
+        let found = outcome(&mut fake, &["-il"]);
+        assert_eq!((&*found.0, &*found.1, &*found.2), expected, "{own:?} {all:?}");
+    }
+    let mut fake = Fake::new(&[]);
+    fake.files.insert("/rc/lib/profile".to_string(), ("echo all".into(), false));
+    assert_eq!(outcome(&mut fake, &["-l"]).0, "all\n", "without a home");
+    let mut fake = Fake::new(&["echo a\n"]);
+    fake.files.insert("/rc/lib/profile".to_string(), ("echo all".into(), false));
+    assert_eq!(outcome(&mut fake, &["-i"]).0, "a\n", "without -l");
+}
+
 /// Rows of a script and the environment after it, as `env` prints it.
 #[test]
 fn the_environment_is_kept() {

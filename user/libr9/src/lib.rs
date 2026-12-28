@@ -79,14 +79,14 @@ mod process;
 pub mod screen;
 mod syscall;
 
-pub use command::{Date, Error, Flags, Mode, OwnedStat, Process, path};
+pub use command::{Date, Error, Flags, Mode, OwnedStat, Process, columns, expression, path, time};
 pub use copy::{Copying, Fault, each_target};
 pub use dir::Dir;
 pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
-    File, file_number, path_bind, path_chdir, path_mount, path_remove, path_stat, path_unmount,
-    path_wstat,
+    File, TIME, file_number, path_bind, path_chdir, path_current, path_mount, path_remove,
+    path_stat, path_unmount, path_wstat,
 };
 pub use input::{Input, each_input};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};

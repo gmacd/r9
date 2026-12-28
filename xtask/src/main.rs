@@ -438,8 +438,8 @@ impl BuildStep {
 }
 
 /// Builds the user workspace for aarch64 and packs every program in
-/// `user/` as `bin/<name>`, plus the one-line `lib/motd`, into the boot
-/// image at `target/user/boot.img`, which the kernel embeds.  The other
+/// `user/` as `bin/<name>`, and the files under `user/archive` by their
+/// paths there, into the boot image at `target/user/boot.img`, which the kernel embeds.  The other
 /// arches embed nothing, so their builds skip this.  The copy happens
 /// only when the bytes change, so a rebuild that produces the same image
 /// does not make the kernel rebuild for want of a newer file.  The link
@@ -482,11 +482,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     }
     names.sort();
 
-    struct Program {
-        path: String,
-        data: Vec<u8>,
-    }
-    let mut programs: Vec<Program> = Vec::new();
+    let mut files: Vec<ArchiveFile> = Vec::new();
     for name in &names {
         let data = fs::read(workspace().join(format!(
             "user/target/{}/{}/{}",
@@ -494,12 +490,12 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
             profile.dir(),
             name
         )))?;
-        programs.push(Program { path: format!("bin/{name}"), data });
+        files.push((format!("bin/{name}"), data));
     }
-    programs.push(Program { path: "lib/motd".into(), data: b"message of the day\n".to_vec() });
+    add_tree(&workspace().join("user/archive"), "", &mut files)?;
 
     let entries: Vec<(&str, &[u8])> =
-        programs.iter().map(|p| (p.path.as_str(), p.data.as_slice())).collect();
+        files.iter().map(|(path, data)| (path.as_str(), data.as_slice())).collect();
     let bound = crate::bootfs::BOOTFS_HEADER
         + entries.iter().map(|(path, data)| 4 + path.len() + 16 + data.len() + 8).sum::<usize>();
     let mut image = vec![0u8; bound];
@@ -513,6 +509,29 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     let path = dir.join("boot.img");
     if fs::read(&path).map(|old| old != image).unwrap_or(true) {
         fs::write(&path, image)?;
+    }
+    Ok(())
+}
+
+/// A file of the boot archive: its path there, and its bytes.
+type ArchiveFile = (String, Vec<u8>);
+
+/// Adds the files under `dir` to `files`, in the order of their names, each with its path
+/// below `dir` after `prefix`.  Hidden files are left out.
+fn add_tree(dir: &Path, prefix: &str, files: &mut Vec<ArchiveFile>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| format!("{:?}: not text", entry.path()))?;
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            add_tree(&entry.path(), &format!("{prefix}{name}/"), files)?;
+        } else {
+            files.push((format!("{prefix}{name}"), fs::read(entry.path())?));
+        }
     }
     Ok(())
 }
@@ -1329,6 +1348,23 @@ mod tests {
                           os_check=0\n\
                           uart_2ndstage=1\n\
                           framebuffer_depth=32\n";
+
+    #[test]
+    fn a_tree_is_archived_by_its_paths() {
+        let dir = TestDir::new("archive");
+        for path in ["rc/lib", "rc/bin", ".git"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        for path in ["rc/lib/profile", "rc/bin/lc", ".git/x", "rc/.DS_Store", "motd"] {
+            fs::write(dir.path().join(path), path).unwrap();
+        }
+        let mut files = Vec::from([("bin/rc".to_string(), Vec::new())]);
+        add_tree(dir.path(), "", &mut files).unwrap();
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["bin/rc", "motd", "rc/bin/lc", "rc/lib/profile"]);
+        assert_eq!(files[2].1, b"rc/bin/lc");
+        assert!(add_tree(&dir.path().join("none"), "", &mut files).is_err());
+    }
 
     #[test]
     fn header_uart_is_a_netboot_flag() {

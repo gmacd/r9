@@ -122,7 +122,8 @@ const DEV_FILES: [&str; 11] =
     ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 24] = [
+const BOOT_PROGRAMS: [&str; 32] = [
+    "basename",
     "bind",
     "cat",
     "cp",
@@ -135,16 +136,23 @@ const BOOT_PROGRAMS: [&str; 24] = [
     "init",
     "kill",
     "ls",
+    "mc",
     "mkdir",
     "mount",
     "mv",
+    "pbd",
     "ps",
+    "pwd",
     "ramfs",
     "rc",
     "rm",
     "screentest",
     "sed",
     "selftest",
+    "sleep",
+    "tee",
+    "test",
+    "touch",
     "unmount",
     "wc",
 ];
@@ -157,7 +165,8 @@ const ONE_RECORD_LEN: usize = 100;
 
 /// The directories the root holds, in the order the root's read lists
 /// them.
-const ROOT_DIRS: [&str; 9] = ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt"];
+const ROOT_DIRS: [&str; 10] =
+    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc"];
 
 /// The prefix the echo writes before each line it reads from descriptor
 /// 0.
@@ -899,7 +908,7 @@ fn check_dev_lists_its_files() {
     }
 }
 
-/// Reading `/` lists the root's nine directories, in the root's order.
+/// Reading `/` lists the root's ten directories, in the root's order.
 fn check_root_lists_its_directories() {
     let root = match libr9::open("/", libr9::OREAD) {
         Some(fd) => fd,

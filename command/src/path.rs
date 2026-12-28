@@ -31,6 +31,19 @@ pub fn base_name(path: &str) -> &str {
     }
 }
 
+/// What `basename` prints for `path`: what follows its last slash, which is nothing when it
+/// ends with one, without `suffix` when it ends with that.
+pub fn tail<'a>(path: &'a str, suffix: &str) -> &'a str {
+    let tail = path.rsplit_once('/').map_or(path, |(_, tail)| tail);
+    tail.strip_suffix(suffix).unwrap_or(tail)
+}
+
+/// What `basename -d` prints for `path`: what is before its last slash, or `.` when it has
+/// none.
+pub fn head(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(head, _)| head)
+}
+
 /// The shortest path that means the same as `path` when no element is a bind or
 /// a mount: without empty elements or `.`, and with each `..` taking the element
 /// before it.  A `..` at the root or at a device such as `#p` goes, one at the
@@ -142,6 +155,28 @@ mod tests {
             ("..", ".."),
         ] {
             assert_eq!(base_name(path), name, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_split_at_its_last_slash() {
+        for (path, suffix, before, after) in [
+            ("/usr/rob/file.c", "", "/usr/rob", "file.c"),
+            ("/usr/rob/file.c", ".c", "/usr/rob", "file"),
+            ("/usr/rob/file.c", ".h", "/usr/rob", "file.c"),
+            ("file.c", ".c", ".", "file"),
+            ("file.c.c", ".c", ".", "file.c"),
+            ("a.c/b", ".c", "a.c", "b"),
+            (".c", ".c", ".", ""),
+            ("c", ".c", ".", "c"),
+            ("a/b/", "", "a/b", ""),
+            ("a//b", "", "a/", "b"),
+            ("/a", "", "", "a"),
+            ("/", "", "", ""),
+            ("", "x", ".", ""),
+            ("é/ü", "ü", "é", ""),
+        ] {
+            assert_eq!((head(path), tail(path, suffix)), (before, after), "{path:?} {suffix:?}");
         }
     }
 

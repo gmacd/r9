@@ -3,7 +3,10 @@
 //!
 //! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the
 //! devices already in their places in the name space.  To that it adds the programs of
-//! the boot archive on `/bin`, a `ramfs` on `/tmp`, and the variables of a user.
+//! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
+//! programs, a `ramfs` on `/tmp`, and the variables of a user.
+//!
+//! The shell is a login, so the profile sets its prompt and its functions.
 //!
 //! Each shell has a note group of its own, for which it takes the console's interrupt key,
 //! and copies of the name space, the environment and the descriptors.  So what one does to
@@ -33,14 +36,16 @@ const NO_SHELL: &str = "init: no shell";
 /// The status that a shell ends with to stop the machine.
 const HALT: &str = "halt";
 
-/// The variables of a shell, whose elements a `\x01` separates.
-const VARIABLES: [(&str, &str); 5] = [
-    ("path", ".\x01/bin"),
-    ("home", "/tmp"),
-    ("user", "none"),
-    ("service", "terminal"),
-    ("prompt", "% \x01 "),
+/// What the name space gets of the boot archive: a directory, where it goes, and how.
+const BINDS: [(&str, &str, u64); 3] = [
+    ("/boot/bin", "/bin", libr9::MREPL),
+    ("/boot/rc", "/rc", libr9::MREPL),
+    ("/rc/bin", "/bin", libr9::MAFTER),
 ];
+
+/// The variables of a shell, whose elements a `\x01` separates.
+const VARIABLES: [(&str, &str); 4] =
+    [("path", ".\x01/bin"), ("home", "/tmp"), ("user", "none"), ("service", "terminal")];
 
 /// How often a shell that can't be started is tried again, as memory may be short.
 const TRIES: usize = 5;
@@ -60,7 +65,7 @@ extern "C" fn main() {
     let mut failures = 0;
     loop {
         let start = libr9::nsec();
-        let ended = run(SHELL, &["-i"], libr9::RFNOTEG | libr9::RFENVG | libr9::RFNAMEG);
+        let ended = run(SHELL, &["-il"], libr9::RFNOTEG | libr9::RFENVG | libr9::RFNAMEG);
         let is_missing = ended.as_ref().is_ok_and(|status| status == NO_SHELL);
         failures = if is_missing { failures + 1 } else { 0 };
         match ended.as_deref() {
@@ -87,8 +92,10 @@ extern "C" fn main() {
 /// Make the name space and the environment.  What fails is reported, and a shell without
 /// it is better than none.
 fn set_up() {
-    if let Err(err) = libr9::path_bind("/boot/bin", "/bin", libr9::MREPL) {
-        libr9::report("/bin", err);
+    for (new, old, how) in BINDS {
+        if let Err(err) = libr9::path_bind(new, old, how) {
+            libr9::report(new, err);
+        }
     }
     match run("/bin/ramfs", &["/tmp"], 0) {
         Ok(status) if status.is_empty() => {}

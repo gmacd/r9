@@ -78,6 +78,13 @@ date: ok
 grep: ok
 sed: ok
 ed: ok
+test: ok
+sleep: ok
+tee: ok
+touch: ok
+basename: ok
+pwd: ok
+lc: ok
 rc: ok
 scripts: run ok
 scripts: refused ok
@@ -140,6 +147,7 @@ init: rc ended
 x is gone
 init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 a third shell
+bin lib
 !init: rc ended
 init: exited: init: halt
 init: all memory was given back
