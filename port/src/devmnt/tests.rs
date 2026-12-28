@@ -16,10 +16,14 @@ use super::*;
 use crate::arch::preempt_after;
 use crate::chan::QTDIR;
 use crate::mach::mach;
-use crate::proc::{Pid, State as ProcState, kproc, lock_for_test, reset_for_test, with_table};
+use crate::proc::{
+    Pid, State as ProcState, kproc, lock_for_test, must_wake_for_test, reset_for_test, with_table,
+};
 use crate::syscall::{ORDWR, OREAD, OWRITE};
 use crate::testalloc::{aside, unlimited, with_allocations, without_allocation};
 use ninep::msg::Qids;
+
+mod interrupt;
 
 /// What a script does with a request: `None` leaves it to the server.
 type Script9p = Box<dyn FnMut(u16, &T) -> Option<Vec<u8>>>;
@@ -43,6 +47,11 @@ pub(crate) struct Server {
     unanswered: BTreeSet<u16>,
     replies: VecDeque<u8>,
     held: Option<Vec<Vec<u8>>>,
+    stalled: Option<Vec<Vec<u8>>>,
+    stalls_after: Option<usize>,
+    interruptions: usize,
+    flushes: Option<Vec<(u16, u16)>>,
+    flushed: BTreeSet<u16>,
     pub(crate) script: Option<Script9p>,
     idle: VecDeque<Box<dyn FnOnce()>>,
     pub(crate) msize: u32,
@@ -50,6 +59,7 @@ pub(crate) struct Server {
     piece: usize,
     pub(crate) hung_up: bool,
     full: bool,
+    is_jammed: bool,
     pub(crate) closes: usize,
 }
 
@@ -86,6 +96,11 @@ pub(crate) fn connection() -> Arc<Chan> {
             unanswered: BTreeSet::new(),
             replies: VecDeque::new(),
             held: None,
+            stalled: None,
+            stalls_after: None,
+            interruptions: 0,
+            flushes: None,
+            flushed: BTreeSet::new(),
             script: None,
             idle: VecDeque::new(),
             msize: MSIZE,
@@ -93,6 +108,7 @@ pub(crate) fn connection() -> Arc<Chan> {
             piece: usize::MAX,
             hung_up: false,
             full: false,
+            is_jammed: false,
             closes: 0,
         };
         servers.borrow_mut().insert(path, server);
@@ -164,12 +180,56 @@ impl Server {
             self.fids.clear();
             self.unanswered.clear();
         }
-        let is_new = self.unanswered.insert(tag);
+        let is_new = self.unanswered.insert(tag) && !self.flushed.contains(&tag);
         self.check(is_new, "tag in use", &request);
         self.sent.push(message.to_vec());
-        let normal = self.answer(tag, &request);
+        if let T::Flush { oldtag } = request {
+            let is_first = self.flushed.insert(oldtag);
+            self.check(is_first, "flushed twice", &request);
+            match &mut self.flushes {
+                Some(flushes) => flushes.push((tag, oldtag)),
+                None => self.answer_flush(tag, oldtag),
+            }
+            return;
+        }
+        if let Some(left) = &mut self.stalls_after {
+            if *left == 0 {
+                self.stalled.get_or_insert_default();
+            }
+            *left = left.saturating_sub(1);
+        }
+        if let Some(stalled) = &mut self.stalled
+            && !matches!(request, T::Clunk { .. })
+        {
+            stalled.push(message.to_vec());
+            return;
+        }
+        self.carry_out(tag, &request);
+    }
+
+    /// Forget the request `oldtag`, if it is stalled, and answer its flush.
+    fn answer_flush(&mut self, tag: u16, oldtag: u16) {
+        if let Some(stalled) = &mut self.stalled {
+            stalled.retain(|message| message[5..7] != oldtag.to_le_bytes());
+        }
+        self.flushed.remove(&oldtag);
+        self.unanswered.remove(&oldtag);
+        self.reply(&encoded(tag, &R::Flush));
+    }
+
+    /// Do what was asked meanwhile, and stall no more.
+    fn resume(&mut self) {
+        for message in self.stalled.take().into_iter().flatten() {
+            let (tag, request) = T::decode(&message).expect("a request");
+            self.carry_out(tag, &request);
+        }
+    }
+
+    /// Do what `request` asks and answer it.
+    fn carry_out(&mut self, tag: u16, request: &T) {
+        let normal = self.answer(tag, request);
         let mut script = self.script.take();
-        let scripted = script.as_mut().and_then(|script| script(tag, &request));
+        let scripted = script.as_mut().and_then(|script| script(tag, request));
         self.script = script;
         let reply = scripted.unwrap_or(normal);
         match &mut self.held {
@@ -331,11 +391,12 @@ impl Server {
 /// The connections to the servers.
 pub struct Script;
 
-impl Dev for Script {
-    /// What the server has answered.  When that is nothing the next of `idle`
+impl Script {
+    /// What the server has answered.  When that is nothing, an interruptible wait of
+    /// a process that must wake fails, and otherwise the next of `idle`
     /// runs, as another process or the server would, and with none the test
     /// fails, since the reader would wait for good.
-    fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    fn next_bytes(&self, chan: &Chan, buf: &mut [u8], wait: Wait) -> crate::Result<usize> {
         assert!(crate::arch::islo());
         loop {
             let take = |server: &mut Server| {
@@ -349,9 +410,25 @@ impl Dev for Script {
             if let Some(n) = aside(|| server(chan, take)) {
                 return Ok(n);
             }
-            let idle = server(chan, |server| server.idle.pop_front());
-            unlimited(idle.expect("a read that nothing will end"));
+            if wait == Wait::Interruptible && must_wake_for_test() {
+                server(chan, |server| server.interruptions += 1);
+                assert!(server(chan, |server| server.interruptions) < 100, "it reads on");
+                return Err(ERR_INTERRUPTED);
+            }
+            self.idle(chan);
         }
+    }
+
+    /// Let the next of `idle` run.
+    fn idle(&self, chan: &Chan) {
+        let idle = server(chan, |server| server.idle.pop_front());
+        unlimited(idle.expect("a wait that nothing will end"));
+    }
+}
+
+impl Dev for Script {
+    fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        self.next_bytes(chan, buf, Wait::Interruptible)
     }
 
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
@@ -382,6 +459,24 @@ impl Dev for Script {
 }
 
 impl Connection for Script {
+    fn receive(&self, chan: &Chan, buf: &mut [u8], wait: Wait) -> crate::Result<usize> {
+        self.next_bytes(chan, buf, wait)
+    }
+
+    fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()> {
+        while is_known(chan) && server(chan, |server| server.is_jammed) {
+            if must_wake_for_test() {
+                return Err(ERR_INTERRUPTED);
+            }
+            self.idle(chan);
+        }
+        self.write(chan, 0, message).map(|_| ())
+    }
+
+    fn offer_spare(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
+        self.write(chan, 0, message).map(|_| true)
+    }
+
     fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
         if is_known(chan) && server(chan, |server| server.full) {
             return Ok(false);
@@ -408,6 +503,20 @@ pub(crate) fn assert_over(conn: Arc<Chan>) {
     drop(conn);
     assert_eq!(sessions(), 0);
     SERVERS.with(|servers| servers.borrow()[&path].assert_done());
+}
+
+/// Have the server do `n` more requests and answer nothing but flushes and clunks
+/// from then on, and `pid` be killed when it waits for an answer.
+pub(crate) fn kill_in_request(conn: &Chan, n: usize, pid: Pid) {
+    server(conn, |server| {
+        server.stalls_after = Some(n);
+        server.idle.push_back(Box::new(move || crate::proc::kill_for_test(pid)));
+    });
+}
+
+/// Whether the process that [`kill_in_request`] was to kill has been.
+pub(crate) fn has_killed(conn: &Chan) -> bool {
+    server(conn, |server| server.idle.is_empty())
 }
 
 const A: Pid = 1;
@@ -746,7 +855,7 @@ fn two_waiters_share_the_reading() {
     let _guard = setup();
     let (mut slept, mut read_both) = (false, false);
     for order in [[0, 1], [1, 0]] {
-        for after in 0.. {
+        for after in (0..).step_by(if cfg!(miri) { 3 } else { 1 }) {
             fresh();
             let conn = connection();
             let root = mount(&conn);
@@ -1193,7 +1302,7 @@ fn a_clunk_does_not_wait() {
 fn a_clunk_is_not_forgotten() {
     let _guard = setup();
     for clunk_first in [true, false] {
-        for after in 0.. {
+        for after in (0..).step_by(if cfg!(miri) { 8 } else { 1 }) {
             fresh();
             let conn = connection();
             let root = mount(&conn);
@@ -1347,7 +1456,7 @@ fn a_directory_reads_in_whole_records() {
             server(&conn, |server| server.msize = msize);
             let root = mount(&conn);
             let dir = open(&root, "d1", OREAD).expect("it opens");
-            for read_before in 0..=5 {
+            for read_before in (0..=5).step_by(if cfg!(miri) { 5 } else { 1 }) {
                 let mut buf = vec![0; room];
                 let mut given = Vec::new();
                 let mut read = |offset: Option<u64>, room: usize| {
@@ -1589,6 +1698,7 @@ fn racing_first_mounts_share_the_start() {
         let two = got.take().unwrap_or_else(|| {
             waited = true;
             assert_eq!(state_of(B), ProcState::Ready, "the wakeup was lost");
+            one.as_ref().expect("a session").starting.unwind_waiter(B);
             as_process(B, A, || Session::on(&conn)).expect("the session has started")
         });
         run(A);

@@ -46,6 +46,11 @@ ramfs: full ok
 ramfs: private mount ok
 ramfs: unmount ok
 ramfs: posted ok
+interrupt: pipe ok
+interrupt: queued reader ok
+interrupt: sleep ok
+interrupt: held read ok
+interrupt: held exec ok
 wc: ok
 mkdir: ok
 rm: ok

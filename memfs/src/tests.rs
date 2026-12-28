@@ -960,3 +960,36 @@ fn a_connection_that_does_not_read_or_write_fails() {
     };
     assert_eq!(serve(BUDGET, read, |_| false), Err(ERR_WRITE));
 }
+
+/// A request that is held gets no reply, and its flush does, after which the tag is
+/// used again.  The bytes of the flush are those of the manual's flush(5).
+#[test]
+fn a_flush_overtakes_a_reply_that_is_held() {
+    let stat = b"\x0b\0\0\0\x7c\x05\0\0\0\0\0";
+    let flush = b"\x09\0\0\0\x6c\x06\0\x05\0";
+    let mut input = &[HELLO, stat, flush, stat].concat()[..];
+    let mut output = Vec::new();
+    let mut held = Vec::new();
+    let is_held = |message: &[u8]| {
+        let is_held = message[4] == 124 && held.is_empty();
+        if is_held {
+            held.extend_from_slice(message);
+        }
+        is_held
+    };
+    let read = |buf: &mut [u8]| {
+        let n = buf.len().min(input.len());
+        buf[..n].copy_from_slice(&input[..n]);
+        input = &input[n..];
+        Some(n)
+    };
+    let write = |reply: &[u8]| {
+        output.extend_from_slice(reply);
+        true
+    };
+    assert_eq!(serve_holding(BUDGET, is_held, read, write), Ok(()));
+    assert_eq!(held, stat);
+    let replies = output.strip_prefix(HELLO_REPLY).expect("the replies to the start");
+    let rest = replies.strip_prefix(b"\x07\0\0\0\x6d\x06\0").expect("the reply to the flush");
+    assert_eq!(rest[4..7], [125, 5, 0]);
+}

@@ -1,8 +1,9 @@
 //! The first user program: the checks, the fork test, and the echo.  It
 //! first prints `init: hello`, then runs the file-descriptor checks, then
 //! the brk, heap, sleep, nsec, preemption, tick, stat, boot archive, pipe,
-//! environment, descriptor device, posted file, process device, `ramfs` and
-//! name-space checks — each but that of `ramfs`, which allocates, leaving the
+//! environment, descriptor device, posted file, process device, `ramfs`,
+//! interruption and name-space checks — each but those of `ramfs` and of
+//! interruption, which allocate, leaving the
 //! data segment where it found it — then forks four children — one exits
 //! `one`, one `two`, one first writes a value to a static, forks a grandchild
 //! that reads the static, checks it sees the value the fork copied, changes
@@ -24,6 +25,7 @@ extern crate alloc;
 
 mod commands;
 mod harness;
+mod interrupt;
 mod ramfs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -171,6 +173,7 @@ extern "C" fn main() {
     let own = check_proc();
     check_ps_and_kill(own);
     ramfs::check();
+    interrupt::check();
     commands::check();
     check_namespace();
     check_watchdog();
@@ -2179,7 +2182,9 @@ impl BlockedCat {
         loop {
             match process(pid, &mut [0u8; PROC_BUF_LEN]) {
                 Some(("cat", "Sleeping", parent)) => return BlockedCat { r, w, pid, parent },
-                Some(("init" | "cat", ..)) => libr9::sleep(1),
+                Some(("init" | "cat", ..)) => {
+                    libr9::sleep(1);
+                }
                 _ => libr9::exits("init: the status of a child was wrong"),
             }
         }
@@ -2202,8 +2207,7 @@ impl BlockedCat {
 /// pipe, where it blocks, and is found under its new name with its arguments.
 /// Its parent is `init`, whose own status says so, and whose parent is a kernel
 /// process and cannot be killed.  Then the child is killed through its `ctl`.
-/// A kill wakes nobody, so the end of the pipe wakes it, which alone would make
-/// `cat` exit with nothing to say.  Last, a child kills itself.
+/// The end of the pipe alone would make `cat` exit with nothing to say.  Last, a child kills itself.
 fn check_proc() -> u64 {
     let cat = BlockedCat::start();
     let (child, own) = (cat.pid, cat.parent);
@@ -2374,8 +2378,9 @@ fn check_ps_lists(own: u64) {
     }
 }
 
-/// `kill -x` ends a blocked `cat` as `killed`, and says of its pid then that
-/// the process does not exist.  With an operand that is no pid it kills none.
+/// `kill -x` ends a blocked `cat` as `killed`, with its pipe still open, and says of
+/// its pid then that the process does not exist.  The `cat` may end before the
+/// command does.  With an operand that is no pid it kills none.
 fn check_kill_x_kills() {
     let mut digits = [0u8; 20];
     let cat = BlockedCat::start();
@@ -2383,8 +2388,25 @@ fn check_kill_x_kills() {
     cat.end("");
     let cat = BlockedCat::start();
     let pid = pid_digits(cat.pid, &mut digits);
-    run("/boot/bin/kill", &["-x", pid], "");
-    cat.end("killed");
+    match libr9::rfork(libr9::RFPROC | libr9::RFFDG) {
+        Some(libr9::Forked::Child) => {
+            libr9::exec("/boot/bin/kill", &["-x", pid]);
+            libr9::exits("the exec of kill failed")
+        }
+        Some(libr9::Forked::Parent(_)) => {}
+        None => libr9::exits("init: the fork for kill failed"),
+    }
+    for _ in 0..2 {
+        let mut buf = [0u8; AWAIT_BUF_LEN];
+        let msg = libr9::await_child(&mut buf).unwrap_or("");
+        let is_cat = msg.split_once(' ').is_some_and(|(ended, _)| ended == pid);
+        if !exited_with(msg, if is_cat { "killed" } else { "" }) {
+            libr9::exits("init: kill or the cat it killed did not end as it should");
+        }
+    }
+    if !libr9::close(cat.w) || !libr9::close(cat.r) {
+        libr9::exits("init: the close of the pipe of a cat failed");
+    }
     run("/boot/bin/kill", &["-x", pid], "process does not exist");
     check_kill_x_carries_on();
 }

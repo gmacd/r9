@@ -145,23 +145,28 @@ impl<R: Registers> Mip<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::pcie;
 
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
 
-    #[test]
-    fn the_stock_tree_gives_rp1s_mip() {
-        let dt = DeviceTree::new(PI500_DTB).unwrap();
-        let mip = Description::new(&dt, pcie::find(&dt).unwrap()).unwrap();
-        let expected = Description {
+    /// What the stock tree must say of RP1's MIP.
+    pub fn expected() -> Description {
+        Description {
             registers: PhysRange::with_end(0x10_0013_0000, 0x10_0013_00c0),
             address: 0xff_ffff_f000,
             first_intid: 160,
             count: 64,
-        };
-        assert_eq!(mip, expected);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn the_stock_tree_gives_rp1s_mip() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        let mip = Description::new(&dt, pcie::find(&dt).unwrap()).unwrap();
+        assert_eq!(mip, expected());
         assert_eq!(mip.intid(25), Ok(185));
         assert!(mip.intid(64).is_err());
         assert_eq!(mip.interrupt(185), Some(25));
@@ -172,6 +177,7 @@ mod tests {
     /// The other root complexes in the tree have a MIP whose offset isn't 0, or
     /// take messages themselves.
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn a_mip_that_works_otherwise_is_refused() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         for path in ["/axi/pcie@1000110000", "/axi/pcie@1000100000", "/axi"] {
@@ -180,6 +186,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn a_tree_without_the_properties_is_an_error() {
         for name in ["msi-ranges\0", "msi-parent\0", "brcm,bcm2712-mip\0"] {
             let mut dtb = PI500_DTB.to_vec();

@@ -60,6 +60,19 @@ const SIZE_LEN: usize = 4;
 /// the budget has no room for the root.
 pub fn serve(
     budget: usize,
+    read: impl FnMut(&mut [u8]) -> Option<usize>,
+    write: impl FnMut(&[u8]) -> bool,
+) -> Result<(), &'static str> {
+    serve_holding(budget, |_| false, read, write)
+}
+
+/// Serve as [`serve`] does, but do and answer nothing of the requests whose messages
+/// `is_held` picks.  This is for tests of what a client does meanwhile: a flush of
+/// such a request is answered, and the request is over then, as if it had never
+/// been sent.
+pub fn serve_holding(
+    budget: usize,
+    mut is_held: impl FnMut(&[u8]) -> bool,
     mut read: impl FnMut(&mut [u8]) -> Option<usize>,
     mut write: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), &'static str> {
@@ -67,6 +80,9 @@ pub fn serve(
     let mut message = [0; MSIZE];
     let mut reply = [0; MSIZE];
     while let Some(len) = read_message(&mut read, &mut message[..server.msize()])? {
+        if is_held(&message[..len]) {
+            continue;
+        }
         let len = server.reply(&message[..len], &mut reply)?;
         if !write(&reply[..len]) {
             return Err(ERR_WRITE);

@@ -42,28 +42,57 @@
 //! with the next request.  When the last Chan goes before that they are not sent:
 //! a server whose connection stays open keeps their fids until the next version.
 //!
+//! A process that waits can be interrupted, as [`crate::sleep`] says.  Until its
+//! request is sent that is all there is to it: a message goes into the pipe whole or
+//! not at all.  After that:
+//!
+//! - It sends a flush of its request and waits on, for the reply to either.  This
+//!   wait is not interrupted, and no second flush is sent.  It ends at the latest
+//!   when the session dies.
+//! - When the reply to the request comes first, that is the answer: the server has
+//!   done what was asked.  The process goes on with it as if nothing had happened,
+//!   and does not wait for the reply to the flush, but the tag stays taken until
+//!   that has come, in the slot [`Answered`](Slot::Answered).
+//! - When the reply to the flush comes first, the server never did what was asked
+//!   and never will, and the request fails with [`ERR_INTERRUPTED`].
+//! - A request whose reply is being read already is not flushed.
+//!
+//! The flush of the request with the tag `n` has the tag [`NTAG`]` + n`, so it needs
+//! no free tag, and there is one for a tag at most.  The connection keeps
+//! [`SPARE`](dev::SPARE) bytes of room that hold them all, so sending one does not
+//! wait either, not even for a process that waits for room.  This matters because
+//! that process may be waiting for this one to read.
+//!
+//! The reader is interrupted only between two messages.  Once the first byte of one
+//! has come it reads the rest, which the server is sending, or the next reader
+//! would start in the middle.  The exchange of versions has no tag to flush, so an
+//! interruption there ends the session, as its failure does.
+//!
 //! The server is not trusted.  A reply that does not fit its request fails the
 //! request, and one that cannot be framed ends the session.  What does not
 //! fit includes a record longer than [`RECORD_MAX`](dev::RECORD_MAX), and one with
 //! a name no path could hold: empty, `.`, `..`, or with a `/` or a control character in it, but
 //! that a root may be called `/` in its own stat.  A name longer than the kernel's
-//! own files have, [`NAME_MAX`](dev::NAME_MAX), is allowed.  There is no flush: a
-//! process waits until the server answers or the connection closes.
+//! own files have, [`NAME_MAX`](dev::NAME_MAX), is allowed.  A server that answers
+//! neither a request nor its flush holds the process until the connection closes.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use ninep::msg::{IOHDRSZ, NOFID, NOTAG, Names, R, RERROR, T, VERSION, max_data, message_len};
+use ninep::msg::{
+    IOHDRSZ, NOFID, NOTAG, Names, R, RERROR, RFLUSH, T, VERSION, max_data, message_len,
+};
 
 use crate::chan::{Chan, Node, Private, Qid};
 use crate::dev::{
-    self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_NOMEM, ERR_SERVER,
+    self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM,
+    ERR_SERVER,
 };
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
-use crate::sleep::Rendez;
+use crate::sleep::{Rendez, Wait};
 use crate::syscall::{IOUNIT, ORCLOSE, OTRUNC, bounce_buffer};
 
 /// The error string for a request on a connection that has closed or failed.
@@ -121,6 +150,9 @@ const ERROR_HEADER: usize = HEADER + 2;
 
 /// The bytes of a Tclunk.
 const CLUNK_LEN: usize = HEADER + 4;
+
+/// The bytes of a Tflush.
+const FLUSH_LEN: usize = HEADER + 2;
 
 /// The least room for a reply, enough for any without data or a record and for
 /// the text of an error.
@@ -190,14 +222,20 @@ enum Slot {
     Arriving,
     /// The reply is here, or as much of its front as the buffer had room for.
     Arrived(Vec<u8>),
+    /// The process has taken the reply, and the one to the flush has not come.
+    Answered,
+    /// The reply to the flush came first, and the process has not seen it yet.
+    Cancelled,
 }
 
-/// The parts of a session that change: the requests by tag, whether a process
+/// The parts of a session that change: the requests by tag, whether the flush of
+/// each is unanswered, whether a process
 /// reads the connection, whether the session has died, the files whose clunks wait
 /// to be sent, and whether somebody has asked for those to be tried since the last
 /// try began.
 struct State {
     slots: [Slot; NTAG],
+    flushing: [bool; NTAG],
     reading: bool,
     dead: bool,
     unsent: Option<Arc<File>>,
@@ -218,9 +256,15 @@ impl State {
         matches!(self.slots[tag], Slot::Arrived(_))
     }
 
-    /// Whether some reply is here, whose tag is about to be free.
-    fn any_arrived(&self) -> bool {
-        (0..NTAG).any(|tag| self.has_arrived(tag))
+    /// Whether the request `tag` has its answer, be it that it was flushed.
+    fn is_settled(&self, tag: usize) -> bool {
+        self.has_arrived(tag) || matches!(self.slots[tag], Slot::Cancelled)
+    }
+
+    /// Whether some request has its answer, so that its process is about to do
+    /// something about the tag.
+    fn any_settled(&self) -> bool {
+        (0..NTAG).any(|tag| self.is_settled(tag))
     }
 
     /// Put `file` first of those whose clunks wait.
@@ -241,11 +285,14 @@ impl State {
 
 /// The kernel's side of one connection.  `starting` is held over the exchange
 /// of versions, and `msize` is 0 until it has succeeded.  `writing` is held
-/// while a message is written, so that messages do not mix.  `tag_turn` is held
-/// by the one process that waits for a tag, on `tag_wait`, and the process whose
-/// request has the tag `n` waits on `waits[n]`.  `state` is taken with none but
-/// the process table lock held, and nothing is woken, and only a file's own link
-/// locked, in a hold of it.
+/// while a request takes its tag and is written, and while a clunk is, so that a
+/// clunk knows whether somebody will try again after it.  So the one process that
+/// waits for a tag, on `tag_wait`, holds it, and a tag whose message was not sent
+/// after all is given back by a process that holds it, when nobody can be waiting for
+/// one.  A flush must never take `writing`: the process that holds it may wait for
+/// the very tag that the flush is to free.  The process whose request has the tag
+/// `n` waits on `waits[n]`.  `state` is taken with none but the process table lock
+/// held, and nothing is woken, and only a file's own link locked, in a hold of it.
 pub(crate) struct Session {
     conn: Arc<Chan>,
     wire: &'static dyn Connection,
@@ -253,7 +300,6 @@ pub(crate) struct Session {
     next_fid: AtomicU32,
     starting: QLock<()>,
     writing: QLock<()>,
-    tag_turn: QLock<()>,
     tag_wait: Rendez,
     waits: [Rendez; NTAG],
     state: IrqLock<State>,
@@ -294,13 +340,13 @@ impl Session {
             next_fid: AtomicU32::new(0),
             starting: QLock::new(()),
             writing: QLock::new(()),
-            tag_turn: QLock::new(()),
             tag_wait: Rendez::new(),
             waits: [const { Rendez::new() }; NTAG],
             state: IrqLock::new(
                 "session",
                 State {
                     slots: [const { Slot::Free }; NTAG],
+                    flushing: [false; NTAG],
                     reading: false,
                     dead: false,
                     unsent: None,
@@ -337,7 +383,7 @@ impl Session {
     /// session, with any other mount that waits for it.  A server that only
     /// refuses is not hung up on, and can be asked again.
     fn start(&self) -> crate::Result<()> {
-        self.starting.with(|_| {
+        self.starting.with_interruptible(|_| {
             if self.is_dead() {
                 return Err(ERR_HUNGUP);
             }
@@ -360,7 +406,7 @@ impl Session {
         let n = T::Version { msize: MSIZE, version: VERSION }.encode(NOTAG, buf)?;
         self.write(&buf[..n])?;
         for _ in 0..=NTAG {
-            let (tag, len) = self.read_header(buf, MSIZE)?;
+            let (tag, len) = self.read_header(buf, MSIZE, Wait::Interruptible)?;
             if tag != NOTAG {
                 self.discard(len - HEADER)?;
                 continue;
@@ -445,68 +491,122 @@ impl Session {
     }
 
     /// Send `request` and wait for the reply, as [`request`](Session::request)
-    /// does, and give its bytes.  [`ERR_NOMEM`] means that nothing was sent.
+    /// does, and give its bytes.  [`ERR_NOMEM`] means that nothing was sent, and
+    /// [`ERR_INTERRUPTED`] that the server does not do what was asked.
     fn call(&self, request: &T, room: usize) -> crate::Result<Vec<u8>> {
         let tag = self.send(request, room)?;
         self.receive(tag)
     }
 
     /// Send `request` and give its tag, for a [`receive`](Session::receive) that
-    /// must follow.
+    /// must follow.  An error means that nothing was sent.  A process that must not
+    /// stay asleep sends nothing, since it could not wait for the reply.
     fn send(&self, request: &T, room: usize) -> crate::Result<usize> {
+        crate::proc::check_interrupted()?;
         let len = request.encoded_len()?;
         if len > self.msize.load(Ordering::Relaxed) as usize {
             return Err(ERR_TOOLONG);
         }
         let mut message = bounce_buffer(len)?;
         request.encode(0, &mut message)?;
-        let tag = self.take_tag(bounce_buffer(room.max(REPLY_MIN))?)?;
-        message[HEADER - 2..HEADER].copy_from_slice(&(tag as u16).to_le_bytes());
-        if self.writing.with(|_| self.write(&message)).is_err() {
-            self.die();
-        }
+        let reply = bounce_buffer(room.max(REPLY_MIN))?;
+        let sent = self.writing.with_interruptible(|_| {
+            let tag = self.take_tag(reply)?;
+            message[HEADER - 2..HEADER].copy_from_slice(&(tag as u16).to_le_bytes());
+            match self.write(&message) {
+                Err(ERR_INTERRUPTED) => {
+                    let unused = self.put_slot(tag, Slot::Free);
+                    drop(unused);
+                    return Err(ERR_INTERRUPTED);
+                }
+                Err(_) => self.die(),
+                Ok(()) => {}
+            }
+            Ok(tag)
+        });
         self.send_clunks();
-        Ok(tag)
+        sent
     }
 
-    /// Take a tag for a request whose reply goes into `reply`,
-    /// waiting for one when there is none.  This reads the connection only while
-    /// every tag has a request that is unanswered: one that is answered gives
-    /// its tag back without another message.
+    /// Set what has become of `tag`, and give what it was, for the caller to drop
+    /// with no lock held.
+    fn put_slot(&self, tag: usize, slot: Slot) -> Slot {
+        self.state.with(|state| core::mem::replace(&mut state.slots[tag], slot))
+    }
+
+    /// Take a tag for a request whose reply goes into `reply`, for a caller that
+    /// holds `writing`, waiting for one when there is none.  This reads the
+    /// connection only while every tag has a message that is sent and not answered:
+    /// a request that is answered gives its tag back without another message, and
+    /// one that is not sent has no tag, since this process holds `writing`.
     fn take_tag(&self, reply: Vec<u8>) -> crate::Result<usize> {
         let mut slot = Slot::Wanted(reply);
-        self.tag_turn.with(|_| {
-            loop {
-                let taken = self.state.with(|state| {
-                    let tag = state.usable_tag()?;
-                    core::mem::swap(&mut state.slots[tag], &mut slot);
-                    Some(tag)
-                });
-                if let Some(tag) = taken {
-                    return Ok(tag);
-                }
-                let ready = |state: &State| state.usable_tag().is_some();
-                self.wait(&self.tag_wait, ready, |state| !state.any_arrived())?;
+        loop {
+            let taken = self.state.with(|state| {
+                let tag = state.usable_tag()?;
+                core::mem::swap(&mut state.slots[tag], &mut slot);
+                Some(tag)
+            });
+            if let Some(tag) = taken {
+                return Ok(tag);
             }
-        })
+            let ready = |state: &State| state.usable_tag().is_some();
+            let may_read = |state: &State| !state.any_settled();
+            self.wait(Wait::Interruptible, &self.tag_wait, ready, may_read)?;
+        }
     }
 
-    /// Wait for the reply to the request `tag`, give its bytes, and free the tag.
+    /// Wait for the reply to the request `tag`, give its bytes, and free the tag,
+    /// or fail with [`ERR_INTERRUPTED`] when the wait was interrupted and the server
+    /// flushed the request.
     fn receive(&self, tag: usize) -> crate::Result<Vec<u8>> {
-        let waited = self.wait(&self.waits[tag], |state| state.has_arrived(tag), |_| true);
-        let slot = self.state.with(|state| core::mem::replace(&mut state.slots[tag], Slot::Free));
+        let point = &self.waits[tag];
+        let has_arrived = |state: &State| state.has_arrived(tag);
+        let mut waited = self.wait(Wait::Interruptible, point, has_arrived, |_| true);
+        if waited == Err(ERR_INTERRUPTED) {
+            self.flush(tag);
+            let is_settled = |state: &State| state.is_settled(tag);
+            waited = self.wait(Wait::Uninterrupted, point, is_settled, |_| true);
+        }
+        let slot = self.state.with(|state| {
+            let left = if state.flushing[tag] { Slot::Answered } else { Slot::Free };
+            core::mem::replace(&mut state.slots[tag], left)
+        });
         self.tag_wait.wakeup();
         self.send_clunks();
         match (waited, slot) {
             (Ok(()), Slot::Arrived(reply)) => Ok(reply),
+            (Ok(()), Slot::Cancelled) => Err(ERR_INTERRUPTED),
             _ => Err(ERR_HUNGUP),
         }
     }
 
-    /// Wait on `point` until `done`, or fail when the session dies first.  While
+    /// Ask the server to forget the request `tag`, unless its reply has begun to
+    /// come.  This does not wait.
+    fn flush(&self, tag: usize) {
+        let is_due = self.state.with(|state| {
+            let is_due = !state.dead && matches!(state.slots[tag], Slot::Wanted(_));
+            state.flushing[tag] |= is_due;
+            is_due
+        });
+        if !is_due {
+            return;
+        }
+        let mut message = [0u8; FLUSH_LEN];
+        let sent = T::Flush { oldtag: tag as u16 }
+            .encode((NTAG + tag) as u16, &mut message)
+            .and_then(|_| self.wire.offer_spare(&self.conn, &message));
+        if sent != Ok(true) {
+            self.die();
+        }
+    }
+
+    /// Wait on `point` until `done`, or fail when the session dies first, or when
+    /// `how` allows an interruption and there is one.  While
     /// nobody reads the connection and `may_read`, this process does.
     fn wait(
         &self,
+        how: Wait,
         point: &Rendez,
         done: impl Fn(&State) -> bool,
         may_read: impl Fn(&State) -> bool,
@@ -524,40 +624,51 @@ impl Session {
             });
             match next {
                 Next::Finish(result) => return result,
-                Next::Read => self.read_until(|state| done(state) || !may_read(state)),
-                Next::Sleep => point.sleep(|| {
+                Next::Read => self.read_until(how, |state| done(state) || !may_read(state))?,
+                Next::Sleep => point.sleep_as(how, || {
                     self.state.with(|state| {
                         state.dead || done(state) || !state.reading && may_read(state)
                     })
-                }),
+                })?,
             }
         }
     }
 
     /// Read replies, as the reader, until `leave` or the session has died, and
-    /// give the role up.
-    fn read_until(&self, leave: impl Fn(&State) -> bool) {
+    /// give the role up.  Fails only when it was interrupted, which `how` allows or
+    /// not, between two replies.
+    fn read_until(&self, how: Wait, leave: impl Fn(&State) -> bool) -> crate::Result<()> {
         loop {
-            if self.read_reply().is_err() {
+            let read = self.read_reply(how);
+            let is_interrupted = read == Err(ERR_INTERRUPTED);
+            if read.is_err() && !is_interrupted {
                 self.die();
             }
             let left = self.state.with(|state| {
-                state.reading = !(state.dead || leave(state));
+                state.reading = !(is_interrupted || state.dead || leave(state));
                 !state.reading
             });
             if left {
                 self.wake_waiters();
-                return;
+                return if is_interrupted { read } else { Ok(()) };
             }
         }
     }
 
-    /// Read one reply and hand it to the request it answers.  An error means
+    /// Read one reply and hand it to the request it answers.
+    /// [`ERR_INTERRUPTED`] means that none was read, and any other error
     /// that the connection cannot be read any further.
-    fn read_reply(&self) -> crate::Result<()> {
+    fn read_reply(&self, how: Wait) -> crate::Result<()> {
         let mut header = [0u8; HEADER];
-        let (tag, len) = self.read_header(&mut header, self.msize.load(Ordering::Relaxed))?;
+        let msize = self.msize.load(Ordering::Relaxed);
+        let (tag, len) = self.read_header(&mut header, msize, how)?;
         let tag = tag as usize;
+        if let Some(flushed) = tag.checked_sub(NTAG).filter(|&tag| tag < NTAG) {
+            if header[4] != RFLUSH || len != HEADER {
+                return Err(ERR_BADREPLY);
+            }
+            return self.end_flush(flushed);
+        }
         let buffer = self.state.with(|state| {
             let slot = state.slots.get_mut(tag).ok_or(ERR_BADREPLY)?;
             match slot {
@@ -588,10 +699,31 @@ impl Session {
         Ok(())
     }
 
+    /// Take note that the flush of the request `tag` is answered.
+    fn end_flush(&self, tag: usize) -> crate::Result<()> {
+        let unused = self.state.with(|state| {
+            if !core::mem::take(&mut state.flushing[tag]) {
+                return Err(ERR_BADREPLY);
+            }
+            let next = match &state.slots[tag] {
+                Slot::Wanted(_) => Slot::Cancelled,
+                Slot::Answered => Slot::Free,
+                _ => return Ok(None),
+            };
+            Ok(Some(core::mem::replace(&mut state.slots[tag], next)))
+        })?;
+        drop(unused);
+        self.waits[tag].wakeup();
+        self.tag_wait.wakeup();
+        Ok(())
+    }
+
     /// Read the first [`HEADER`] bytes of a message into the front of `buf` and
-    /// give its tag and its whole length, which is at most `msize`.
-    fn read_header(&self, buf: &mut [u8], msize: u32) -> crate::Result<(u16, usize)> {
-        self.read_full(&mut buf[..HEADER])?;
+    /// give its tag and its whole length, which is at most `msize`.  The wait for
+    /// the first of them is as `how` says.
+    fn read_header(&self, buf: &mut [u8], msize: u32, how: Wait) -> crate::Result<(u16, usize)> {
+        let begun = self.read_some(&mut buf[..HEADER], how)?;
+        self.read_full(&mut buf[begun..HEADER])?;
         let len = message_len(buf).map_err(|_| ERR_BADREPLY)?;
         if len > msize as usize {
             return Err(ERR_BADREPLY);
@@ -609,13 +741,22 @@ impl Session {
         Ok(kept)
     }
 
-    /// Fill `buf` from the connection, however many reads that takes.
-    fn read_full(&self, mut buf: &mut [u8]) -> crate::Result<()> {
-        while !buf.is_empty() {
-            match dev::read(&self.conn, 0, buf) {
-                Ok(n) if n > 0 => buf = &mut buf[n..],
-                _ => return Err(ERR_HUNGUP),
-            }
+    /// Read some bytes of the connection into `buf` and give how many, waiting for
+    /// the first as `how` says.
+    fn read_some(&self, buf: &mut [u8], how: Wait) -> crate::Result<usize> {
+        match self.wire.receive(&self.conn, buf, how) {
+            Ok(n) if n > 0 => Ok(n),
+            Err(ERR_INTERRUPTED) => Err(ERR_INTERRUPTED),
+            _ => Err(ERR_HUNGUP),
+        }
+    }
+
+    /// Fill `buf` with the rest of what the server is sending, however many reads
+    /// that takes.
+    fn read_full(&self, buf: &mut [u8]) -> crate::Result<()> {
+        let mut got = 0;
+        while got < buf.len() {
+            got += self.read_some(&mut buf[got..], Wait::Uninterrupted)?;
         }
         Ok(())
     }
@@ -631,12 +772,10 @@ impl Session {
         Ok(())
     }
 
-    /// Write the whole of `message` to the connection.
+    /// Write the whole of `message` to the connection, or nothing when it fails.
     fn write(&self, message: &[u8]) -> crate::Result<()> {
-        match dev::write(&self.conn, 0, message) {
-            Ok(n) if n == message.len() => Ok(()),
-            _ => Err(ERR_HUNGUP),
-        }
+        let sent = self.wire.send(&self.conn, message);
+        sent.map_err(|err| if err == ERR_INTERRUPTED { err } else { ERR_HUNGUP })
     }
 
     /// Let the server forget `file`, without waiting for it: send the clunk now,
@@ -667,7 +806,8 @@ impl Session {
     }
 
     /// Send the clunks that wait until there is no tag or no room for the next,
-    /// for a caller that holds `writing`.
+    /// for a caller that holds `writing`.  Nobody waits for the tag of a clunk
+    /// there is no room for, as [`Session`] says.
     fn offer_clunks(&self) {
         self.state.with(|state| state.clunks_due = false);
         while let Some((tag, file)) = self.state.with(State::take_clunk) {
@@ -682,7 +822,6 @@ impl Session {
                         state.slots[tag] = Slot::Free;
                         state.put_clunk(file);
                     });
-                    self.tag_wait.wakeup();
                     return;
                 }
                 Err(_) => self.die(),
@@ -822,9 +961,9 @@ impl Mounted {
     }
 
     /// Let go of the file, as [`Session::clunk`] does, and of what it has read
-    /// ahead.
+    /// ahead, unless somebody reads that: it goes with the file then.
     fn clunk(&self) {
-        self.file.listing.with(|listing| *listing = Listing::new());
+        self.file.listing.try_with(|listing| *listing = Listing::new());
         self.session.clunk(Arc::clone(&self.file));
     }
 
@@ -880,7 +1019,7 @@ impl Mounted {
     /// and passes over the records before `offset`, which must be the start of
     /// one.
     fn read_records(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        self.file.listing.with(|listing| {
+        self.file.listing.with_interruptible(|listing| {
             if offset == 0 || offset != listing.at {
                 *listing = Listing::new();
             }
@@ -1005,14 +1144,15 @@ impl Dev for Mount {
     }
 
     /// The server lets go of the fid whatever it answers, so there is a clunk
-    /// only when there was no memory to ask.
+    /// only when there was no memory to ask, or when it was told to forget that it
+    /// was asked.
     fn remove(&self, chan: &Chan) -> crate::Result<()> {
         let mounted = Mounted::of(chan)?;
         let request = T::Remove { fid: mounted.file.fid };
         let removed =
             mounted.session.request(&request, 0, |reply| matches!(reply, R::Remove).then_some(()));
         removed.inspect_err(|&err| {
-            if err == ERR_NOMEM {
+            if matches!(err, ERR_NOMEM | ERR_INTERRUPTED) {
                 mounted.clunk();
             }
         })
@@ -1031,6 +1171,7 @@ impl Dev for Mount {
 }
 
 const _: () = assert!(MSIZE_MIN > IOHDRSZ && MSIZE as usize <= IOUNIT);
+const _: () = assert!(NTAG * FLUSH_LEN <= dev::SPARE);
 
 #[cfg(test)]
 pub(crate) mod tests;

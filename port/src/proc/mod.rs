@@ -55,14 +55,16 @@
 //! no parent is freed at once, a process that dies frees its zombie
 //! children and gives its live children to the table to free when they
 //! die, and the parent sleeps on a rendez in its own slot until a child
-//! dies.  [`kill`] marks a process to die at its next return to user mode.
+//! dies.  [`kill`] marks a process to die at its next return to user mode, and
+//! ends the sleep it is in, when that can be interrupted.
 //! Every path to user mode calls [`end_if_killed`] with interrupts masked:
 //! the return from an interrupt taken from user mode, once the preemption
 //! check is done, the return from a system call, the entry to a new program
 //! in `exec`, and a process's first run.  A marked process therefore
 //! finishes the system call it is in, releasing the locks and memory the
-//! call holds, and never runs user code again.  A process asleep in a call
-//! stays asleep until its own wakeup.  A kernel process never returns to
+//! call holds, and never runs user code again.  From the mark on, each sleep of
+//! the call that can be interrupted fails, as [`crate::sleep`] says, so the call
+//! unwinds.  A kernel process never returns to
 //! user mode, so [`kill`] refuses to mark one.
 //!
 //! The saved-context type, context creation and switching, kernel stacks
@@ -81,6 +83,7 @@ use crate::fd::FdGroup;
 use crate::mach::{NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
 use crate::segment::{Kind, Segments};
+use crate::sleep::Wait;
 
 mod exec;
 mod exit;
@@ -88,10 +91,8 @@ mod fork;
 mod info;
 mod sched;
 
-pub use exec::{
-    ERR_CUT_SHORT, ERR_KILLED, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
-};
-pub use exit::{end_if_killed, kill, user_died, wait};
+pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
+pub use exit::{check_interrupted, end_if_killed, kill, user_died, wait};
 pub use fork::{kproc, rfork, uproc, uproc_args};
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
@@ -277,10 +278,17 @@ pub(crate) struct Proc {
     /// it dies: the scheduler's reap of the child wakes this rendez, in one
     /// hold of the table lock, once the child's slot is a zombie the wait
     /// can collect.
-    wait_rendez: crate::sleep::Rendez,
-    /// The process's pending timed sleep, set while it sleeps with a
-    /// deadline and cleared when the sleep ends or the hook wakes it.
-    pub(crate) timeout: Option<Timeout>,
+    pub(crate) wait_rendez: crate::sleep::Rendez,
+    /// The deadline of the process's pending timed sleep on the machine's
+    /// monotonic clock, set while it sleeps with one and cleared when the sleep
+    /// ends or the hook wakes it.
+    pub(crate) timeout: Option<u64>,
+    /// Whether the sleep the process is in can be interrupted.  This and
+    /// `sleep_point` mean nothing while it is not asleep.
+    pub(crate) wait: Wait,
+    /// The sleep point the process is asleep on, when it sleeps on one that is
+    /// not its own `wait_rendez`.
+    pub(crate) sleep_point: Option<SleepPoint>,
     /// The next waiter behind this process in a
     /// [`QLock`](crate::qlock::QLock) queue, or 0 when this process is the
     /// last waiter or waits on no qlock.
@@ -341,6 +349,8 @@ impl Proc {
             reason: DeathReason::new(),
             wait_rendez: crate::sleep::Rendez::new(),
             timeout: None,
+            wait: Wait::Uninterrupted,
+            sleep_point: None,
             qnext: 0,
             ctx: ArchContext::empty(),
             stack: None,
@@ -354,28 +364,24 @@ impl Proc {
         }
     }
 
+    /// Whether the process has a reason not to stay asleep.  Whoever makes this
+    /// true calls [`interrupt`](crate::sleep::interrupt) in the same hold of the
+    /// table lock.
+    pub(crate) fn must_wake(&self) -> bool {
+        self.dying
+    }
+
     /// Whether the slot holds a process that has not ended.
     fn is_live(&self) -> bool {
         !matches!(self.state, State::Free | State::Dead | State::Zombie)
     }
 }
 
-/// One pending timed sleep: the deadline on the machine's monotonic clock,
-/// and the sleep point the process sleeps on when it sleeps on one.  A
-/// process has at most one timed sleep, held in its slot under the table
-/// lock, so the fields are plain.
-#[derive(Clone, Copy)]
-pub(crate) struct Timeout {
-    pub(crate) deadline: u64,
-    pub(crate) rendez: Option<SleepPoint>,
-}
-
-/// A sleep point a timed process sleeps on, held as a raw pointer for as
+/// A sleep point a process sleeps on, held as a raw pointer for as
 /// long as the process is blocked in the sleep.  The sleep point outlives
-/// the sleep: a sleep point on the sleeper's own kernel stack is freed only
-/// when the process exits and its slot is freed, and a static sleep point
-/// lives as long as the kernel.  The pointer is dereferenced only under the
-/// table lock, by [`crate::sleep::timer_tick`] as it wakes the sleeper.
+/// the sleep: the sleeper reached it through a reference that it holds until the
+/// sleep returns.  The pointer is dereferenced only under the
+/// table lock, by [`crate::sleep::wake_process`] as it wakes the sleeper.
 #[derive(Clone, Copy)]
 pub(crate) struct SleepPoint(*const crate::sleep::Rendez);
 
@@ -631,6 +637,22 @@ pub(crate) fn end_for_test(pid: Pid) {
     exit::close_files(pid);
     with_table(|table| exit::die(table, pid, DeathReason::new()));
     sched::reap(pid);
+}
+
+/// Mark the live process `pid` to die as [`kill`] does, a kernel process too, for
+/// a test whose processes have no user memory.
+#[cfg(test)]
+pub(crate) fn kill_for_test(pid: Pid) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("the process lives");
+        exit::mark_to_die(table, idx);
+    })
+}
+
+/// Whether the running process has a reason not to stay asleep.
+#[cfg(test)]
+pub(crate) fn must_wake_for_test() -> bool {
+    info::with_live(up().expect("a process"), |proc| Ok(proc.must_wake())).expect("it lives")
 }
 
 /// Whether the live process `pid` is marked to die.

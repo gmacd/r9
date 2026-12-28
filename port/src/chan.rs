@@ -38,7 +38,7 @@
 
 use alloc::{boxed::Box, sync::Arc};
 
-use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_NOMEM};
+use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM};
 use crate::devenv::EnvGroup;
 use crate::devmnt::Mounted;
 use crate::mcslock::IrqLock;
@@ -174,8 +174,8 @@ impl Reading {
     /// where the read after this one starts.  A read gives records of one
     /// member, the first from `from` on that has any left.  A member that
     /// did not open or does not read is passed over, as in Plan 9, but a
-    /// buffer too short for the next record, and running out of memory, fail the
-    /// read, so that no record is lost.
+    /// buffer too short for the next record, running out of memory, and an
+    /// interruption fail the read, so that no record is lost.
     fn read(&self, from: Cursor, buf: &mut [u8]) -> crate::Result<(usize, Cursor)> {
         let mut at = from;
         while let Some(member) = self.opened.get(at.member) {
@@ -183,7 +183,9 @@ impl Reading {
                 Some(Ok(n)) if n > 0 => {
                     return Ok((n, Cursor { offset: at.offset + n as u64, ..at }));
                 }
-                Some(Err(err @ (ninep::ERR_SHORT | ERR_NOMEM))) => return Err(err),
+                Some(Err(err @ (ninep::ERR_SHORT | ERR_NOMEM | ERR_INTERRUPTED))) => {
+                    return Err(err);
+                }
                 _ => at = Cursor { member: at.member + 1, offset: 0 },
             }
         }
@@ -381,18 +383,24 @@ impl Chan {
         let advance =
             |n| self.state.with(|state| state.offset = state.offset.saturating_add(n as u64));
         let Some(union) = &self.union else {
-            return self.reading.with(|_| {
+            return self.reading.with_interruptible(|_| {
                 let n = crate::dev::read(self, self.offset(), buf)?;
                 advance(n);
                 Ok(n)
             });
         };
-        union.reading.with(|reading| {
+        union.reading.with_interruptible(|reading| {
             let (n, next) = reading.read(reading.next, buf)?;
             reading.next = next;
             advance(n);
             Ok(n)
         })
+    }
+
+    /// The lock the reads at the Chan's own offset take turns on.
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> &QLock<()> {
+        &self.reading
     }
 
     /// Claim the Chan for the kernel, as the connection to a file server: from
@@ -440,7 +448,7 @@ impl Chan {
             self.state.with(|state| state.offset = offset.saturating_add(n as u64));
         };
         match &self.union {
-            Some(union) => union.reading.with(|reading| {
+            Some(union) => union.reading.with_interruptible(|reading| {
                 check()?;
                 let from = if offset == 0 { Cursor::START } else { reading.next };
                 let (n, next) = reading.read(from, buf)?;
@@ -448,7 +456,7 @@ impl Chan {
                 read_on(n);
                 Ok(n)
             }),
-            None if self.qid.is_dir() => self.reading.with(|_| {
+            None if self.qid.is_dir() => self.reading.with_interruptible(|_| {
                 check()?;
                 let n = crate::dev::read(self, offset, buf)?;
                 read_on(n);
@@ -491,14 +499,14 @@ impl Chan {
             })
         };
         match &self.union {
-            Some(union) => union.reading.with(|reading| {
+            Some(union) => union.reading.with_interruptible(|reading| {
                 let offset = step()?;
                 if offset == 0 {
                     reading.next = Cursor::START;
                 }
                 Ok(offset)
             }),
-            None if self.qid.is_dir() => self.reading.with(|_| step()),
+            None if self.qid.is_dir() => self.reading.with_interruptible(|_| step()),
             None => step(),
         }
     }
@@ -527,8 +535,8 @@ impl Chan {
     /// Open the members of the union directory the Chan was looked up as, each
     /// through a Chan of its own, for the reads that follow.  A member that
     /// has no second Chan or does not open is passed over, but running out of
-    /// memory for either fails.  This does nothing for a Chan that is not a
-    /// union's.
+    /// memory for either fails, and so does an interruption.  This does nothing for
+    /// a Chan that is not a union's.
     pub(crate) fn open_members(&self) -> crate::Result<()> {
         let Some(union) = &self.union else {
             return Ok(());
@@ -537,12 +545,14 @@ impl Chan {
         for (slot, member) in opened.iter_mut().zip(union.members.iter().flatten()) {
             let again = member.again(member.name());
             *slot = match again.and_then(|chan| crate::dev::open(chan, OREAD)) {
-                Err(ERR_NOMEM) => return Err(ERR_NOMEM),
+                Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
                 opened => opened.ok(),
             };
         }
-        union.reading.with(|reading| core::mem::swap(&mut reading.opened, &mut opened));
-        Ok(())
+        union.reading.with_interruptible(|reading| {
+            core::mem::swap(&mut reading.opened, &mut opened);
+            Ok(())
+        })
     }
 
     /// What the device keeps for the Chan.

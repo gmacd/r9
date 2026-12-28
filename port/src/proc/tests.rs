@@ -6,6 +6,20 @@ pub(crate) mod load;
 
 fn noop(_arg: usize) {}
 
+/// Have the live process `pid` run, whatever it did before.
+pub(crate) fn set_running(pid: Pid) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("it lives");
+        table.procs[idx].state = State::Running;
+    });
+    mach().current.store(pid, Ordering::Relaxed);
+}
+
+/// Take the oldest process off the run queue.
+pub(crate) fn pop_ready() -> Option<Pid> {
+    with_table(|table| table.runq.pop())
+}
+
 /// `kproc` gives each process a new pid, a free slot in the ready state
 /// and the name it was given.
 #[test]
@@ -374,7 +388,7 @@ fn wait_sleeps_until_a_child_is_reaped() {
 
     let slept = with_table(|table| {
         assert!(collect_zombie(table, parent, 0).is_none());
-        crate::sleep::sleep_process(table, parent);
+        crate::sleep::sleep_process(table, parent, crate::sleep::Wait::Interruptible, None);
         let idx = table.slot_of(parent).expect("parent has a slot");
         table.procs[idx].wait_rendez.swap_sleeper(parent) == 0
     });
@@ -781,4 +795,33 @@ fn the_arguments_kept_are_cut_at_a_character() {
     assert_eq!(kept(&[b"\xff", b"\x80"]), b"\xff \x80");
     assert_eq!(kept(&[b"\xc3"]), b"\xc3");
     assert_eq!(kept(&["\u{e9}".repeat(ARGS_LEN).as_bytes(), b"y"]).len(), ARGS_LEN - 1);
+}
+
+/// A wait for a child that is interrupted at any point fails and leaves the child for
+/// the next, and a child that can be collected is, killed or not.
+#[test]
+fn an_interrupted_wait_collects_nobody() {
+    let _guard = lock_for_test();
+    for after in 0.. {
+        reset_for_test();
+        let parent = kproc("parent", |_| {}, 0);
+        with_table(|table| table.procs[0].state = State::Running);
+        mach().current.store(parent, Ordering::Relaxed);
+        let child = kproc("child", |_| {}, 0);
+        let go_on = move || {
+            kill_for_test(parent);
+            assert!(!is_asleep(parent));
+            mach().current.store(parent, Ordering::Relaxed);
+        };
+        let (waited, cut) = crate::arch::preempt_after(after, go_on, || wait(0));
+        assert_eq!(waited, Err(crate::dev::ERR_INTERRUPTED));
+        assert!(with_table(|table| !table.procs[0].wait_rendez.is_sleeping()));
+        with_table(|table| table.procs[0].state = State::Running);
+        mach().current.store(parent, Ordering::Relaxed);
+        end_for_test(child);
+        assert_eq!(wait(0), Ok((child, DeathReason::new())));
+        if !cut {
+            return;
+        }
+    }
 }

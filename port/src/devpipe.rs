@@ -13,7 +13,11 @@
 //! A [`Rendez`] holds one sleeper, so the readers of a direction take turns
 //! on a sleeping lock held for a whole read, its sleep included, and the
 //! writers on another held for a whole write, which also keeps a write's
-//! bytes together.
+//! bytes together.  The sleeps and the waits for a turn can be interrupted.  A read
+//! that is interrupted, while it waits for its turn, for data, or before it takes data
+//! that is there, takes nothing: the data stays for the next.  What a read has taken
+//! goes with the process when a kill comes after.  A write that has room does not sleep
+//! and is not interrupted.
 //!
 //! The pipes are a fixed table of [`NPIPES`], so making one allocates no
 //! ring and running out is an error, [`dev::ERR_NOMEM`].  The rings are a
@@ -29,7 +33,7 @@ use crate::chan::{Chan, Qid};
 use crate::dev::{self, Connection, Dev};
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
-use crate::sleep::Rendez;
+use crate::sleep::{Rendez, Wait};
 use crate::syscall::IOUNIT;
 
 /// The error string a write to an end whose other end is closed fails
@@ -48,14 +52,18 @@ const PATHS: [&str; 2] = ["#|/data", "#|/data1"];
 /// The pipe device.
 pub struct Pipes;
 
+/// The bytes a ring has room for.  Only
+/// [`offer_spare`](Connection::offer_spare) fills more than [`IOUNIT`] of them.
+const RING_LEN: usize = IOUNIT + dev::SPARE;
+
 static PIPES: [Pipe; NPIPES] = [const { Pipe::new() }; NPIPES];
 
 static RINGS: [[Ring; 2]; NPIPES] =
-    [const { [const { Ring(UnsafeCell::new([0; IOUNIT])) }; 2] }; NPIPES];
+    [const { [const { Ring(UnsafeCell::new([0; RING_LEN])) }; 2] }; NPIPES];
 
 /// The bytes of one direction of one pipe, reached only through
 /// [`End::with_ring`].
-struct Ring(UnsafeCell<[u8; IOUNIT]>);
+struct Ring(UnsafeCell<[u8; RING_LEN]>);
 
 // SAFETY: `End::with_ring` is the only access, and it holds the lock of the
 // pipe the ring belongs to for as long as the reference lives.
@@ -175,7 +183,7 @@ impl End {
     }
 
     /// Run `f` with the pipe's state and the ring end `from` writes.
-    fn with_ring<R>(self, from: usize, f: impl FnOnce(&mut State, &mut [u8; IOUNIT]) -> R) -> R {
+    fn with_ring<R>(self, from: usize, f: impl FnOnce(&mut State, &mut [u8; RING_LEN]) -> R) -> R {
         // SAFETY: the pipe's lock is held while `f` runs, and nothing else
         // makes a reference to the ring.
         self.with(|state| f(state, unsafe { &mut *RINGS[self.slot][from].0.get() }))
@@ -191,35 +199,88 @@ impl End {
                 return None;
             }
             let n = fill.len.min(buf.len());
-            let first = n.min(IOUNIT - fill.head);
+            let first = n.min(RING_LEN - fill.head);
             buf[..first].copy_from_slice(&ring[fill.head..fill.head + first]);
             buf[first..n].copy_from_slice(&ring[..n - first]);
-            fill.head = (fill.head + n) % IOUNIT;
+            fill.head = (fill.head + n) % RING_LEN;
             fill.len -= n;
             Some(n)
         })
     }
 
     /// Put as much of `buf` as there is room for in the ring for the other
-    /// end, or nothing when that is less than `least`, and return how much.
-    /// Fail when an end is closed.
-    fn put(self, buf: &[u8], least: usize) -> crate::Result<usize> {
+    /// end, filling no more than `most` of it, or nothing when that is less than
+    /// `least`, and return how much.  Fail when an end is closed.
+    fn put(self, buf: &[u8], least: usize, most: usize) -> crate::Result<usize> {
         self.with_ring(self.end, |state, ring| {
             if state.open != [true; 2] {
                 return Err(ERR_CLOSED);
             }
             let fill = &mut state.fills[self.end];
-            let n = (IOUNIT - fill.len).min(buf.len());
+            let n = most.saturating_sub(fill.len).min(buf.len());
             if n < least {
                 return Ok(0);
             }
-            let at = (fill.head + fill.len) % IOUNIT;
-            let first = n.min(IOUNIT - at);
+            let at = (fill.head + fill.len) % RING_LEN;
+            let first = n.min(RING_LEN - at);
             ring[at..at + first].copy_from_slice(&buf[..first]);
             ring[..n - first].copy_from_slice(&buf[first..n]);
             fill.len += n;
             Ok(n)
         })
+    }
+
+    /// Read what is waiting for this end, up to the length of `buf`, sleeping as
+    /// `wait` says while there is nothing and the other end is open.  Fails when
+    /// `may_take` does, which is asked each time before anything is taken.
+    fn receive(
+        self,
+        buf: &mut [u8],
+        wait: Wait,
+        may_take: fn() -> crate::Result<()>,
+    ) -> crate::Result<usize> {
+        let queue = &self.pipe().queues[self.peer()];
+        queue.readers.with_as(wait, |_| {
+            loop {
+                may_take()?;
+                if let Some(n) = self.take(buf) {
+                    queue.space.wakeup();
+                    return Ok(n);
+                }
+                queue.data.sleep_as(wait, || {
+                    self.with(|state| state.fills[self.peer()].len > 0 || state.open != [true; 2])
+                })?;
+            }
+        })
+    }
+
+    /// Write as much of `buf` as [`put`](End::put) does, and at least `least` bytes,
+    /// sleeping while there is no room and the other end is open.  The caller has
+    /// its turn on `writers`.
+    fn put_when_room(self, buf: &[u8], least: usize) -> crate::Result<usize> {
+        let queue = &self.pipe().queues[self.end];
+        loop {
+            let n = self.put(buf, least, IOUNIT)?;
+            if n > 0 {
+                queue.data.wakeup();
+                return Ok(n);
+            }
+            queue.space.sleep(|| {
+                self.with(|state| {
+                    state.fills[self.end].len + least <= IOUNIT || state.open != [true; 2]
+                })
+            })?;
+        }
+    }
+
+    /// Put the whole of `message` in the ring, filling no more than `most` of it,
+    /// or nothing, and return which.
+    fn put_whole(self, message: &[u8], most: usize) -> crate::Result<bool> {
+        let is_whole = self.put(message, message.len(), most)? == message.len();
+        if is_whole {
+            self.pipe().queues[self.end].data.wakeup();
+        }
+        Ok(is_whole)
     }
 
     /// Mark this end closed and wake all who sleep on the pipe.
@@ -233,15 +294,25 @@ impl End {
 }
 
 impl Connection for Pipes {
+    fn receive(&self, chan: &Chan, buf: &mut [u8], wait: Wait) -> crate::Result<usize> {
+        End::of(chan).receive(buf, wait, || Ok(()))
+    }
+
+    fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()> {
+        let end = End::of(chan);
+        let writers = &end.pipe().queues[end.end].writers;
+        writers.with_interruptible(|_| end.put_when_room(message, message.len())).map(|_| ())
+    }
+
     fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
         let end = End::of(chan);
-        let queue = &end.pipe().queues[end.end];
-        let put = queue.writers.try_with(|_| end.put(message, message.len()));
-        let is_whole = put.transpose()? == Some(message.len());
-        if is_whole {
-            queue.data.wakeup();
-        }
-        Ok(is_whole)
+        let writers = &end.pipe().queues[end.end].writers;
+        let put = writers.try_with(|_| end.put_whole(message, IOUNIT));
+        Ok(put.transpose()? == Some(true))
+    }
+
+    fn offer_spare(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
+        End::of(chan).put_whole(message, RING_LEN)
     }
 
     fn hang_up(&self, chan: &Chan) {
@@ -252,42 +323,23 @@ impl Connection for Pipes {
 impl Dev for Pipes {
     /// Read what is waiting, up to the request, sleeping while there is
     /// nothing and the other end is open.  Zero once the other end has
-    /// closed and its last byte has been read.
+    /// closed and its last byte has been read.  An interrupted read has taken
+    /// nothing.
     fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        let end = End::of(chan);
-        let queue = &end.pipe().queues[end.peer()];
-        queue.readers.with(|_| {
-            loop {
-                if let Some(n) = end.take(buf) {
-                    queue.space.wakeup();
-                    return Ok(n);
-                }
-                queue.data.sleep(|| {
-                    end.with(|state| state.fills[end.peer()].len > 0 || state.open != [true; 2])
-                });
-            }
-        })
+        End::of(chan).receive(buf, Wait::Interruptible, crate::proc::check_interrupted)
     }
 
     /// Write all of `buf`, sleeping while the ring is full and the other
     /// end is open.  When the other end is closed the write fails with
-    /// [`ERR_CLOSED`], or returns the count that went in before the close.
+    /// [`ERR_CLOSED`], or returns the count that went in before the close, and
+    /// likewise when the sleep is interrupted.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let end = End::of(chan);
-        let queue = &end.pipe().queues[end.end];
-        queue.writers.with(|_| {
+        end.pipe().queues[end.end].writers.with_interruptible(|_| {
             let mut written = 0;
             while written < buf.len() {
-                match end.put(&buf[written..], 0) {
-                    Ok(0) => queue.space.sleep(|| {
-                        end.with(|state| {
-                            state.fills[end.end].len < IOUNIT || state.open != [true; 2]
-                        })
-                    }),
-                    Ok(n) => {
-                        written += n;
-                        queue.data.wakeup();
-                    }
+                match end.put_when_room(&buf[written..], 1) {
+                    Ok(n) => written += n,
                     Err(_) if written > 0 => break,
                     Err(err) => return Err(err),
                 }
@@ -353,7 +405,10 @@ mod tests {
     use crate::chan::Chan;
     use crate::dev;
     use crate::mach::mach;
-    use crate::proc::{Pid, State, kproc, lock_for_test, reset_for_test, with_table};
+    use crate::proc::{
+        Pid, State, kill_for_test, kproc, lock_for_test, reset_for_test, with_table,
+    };
+    use crate::sleep::Wait;
 
     /// The processes of a test.
     const A: Pid = 1;
@@ -682,7 +737,7 @@ mod tests {
     #[test]
     fn two_closes_free_the_slot_once() {
         let _guard = setup();
-        for stop in 0.. {
+        for stop in (0..).step_by(if cfg!(miri) { 10 } else { 1 }) {
             let stopped = Rc::new(Cell::new(false));
             at_every_cut(|after| {
                 let (a, b) = super::make().expect("a free slot");
@@ -785,6 +840,161 @@ mod tests {
             let made = crate::testalloc::with_allocations(allocations, super::make);
             assert_eq!(made.err(), Some(dev::ERR_NOMEM));
             assert_eq!(free_slots(), NPIPES);
+        }
+    }
+
+    /// Kill [`A`] where it was cut into, and let it go on.
+    fn kill_a() {
+        kill_for_test(A);
+        assert_ne!(state_of(A), State::Sleeping, "it sleeps on");
+        run(A);
+    }
+
+    /// Whether anybody waits on `chan`'s pipe or holds a turn on it.
+    fn is_idle(chan: &Chan) -> bool {
+        super::End::of(chan).pipe().queues.iter().all(|queue| {
+            !queue.data.is_sleeping()
+                && !queue.space.is_sleeping()
+                && !queue.readers.is_held()
+                && !queue.writers.is_held()
+        })
+    }
+
+    /// A read of an empty pipe that is interrupted at any point fails, has taken
+    /// nothing, and leaves its turn to the next reader.
+    #[test]
+    fn an_interrupted_read_takes_nothing() {
+        let _guard = setup();
+        at_every_cut(|after| {
+            let (a, b) = super::make().expect("a free slot");
+            let (got, cut) = preempt_after(after, kill_a, || dev::read(&b, 0, &mut [0; 8]));
+            run(A);
+            assert_eq!(got, Err(dev::ERR_INTERRUPTED));
+            assert!(is_idle(&a));
+            assert_eq!(write(&a, b"kept"), Ok(4));
+            assert_eq!(dev::read(&b, 0, &mut [0; 8]), Err(dev::ERR_INTERRUPTED));
+            as_b(|| assert_eq!(read(&b, 8), b"kept"));
+            cut
+        });
+    }
+
+    /// A write to a full pipe that is interrupted at any point fails when nothing went
+    /// in, and otherwise gives the count that did.
+    #[test]
+    fn an_interrupted_write_says_what_went_in() {
+        let _guard = setup();
+        for room in [0, 3] {
+            at_every_cut(|after| {
+                let (a, b) = super::make().expect("a free slot");
+                write(&a, &std::vec![b'f'; IOUNIT - room]).expect("the fill");
+                let (wrote, cut) = preempt_after(after, kill_a, || write(&a, b"more"));
+                run(A);
+                assert_eq!(wrote, if room == 0 { Err(dev::ERR_INTERRUPTED) } else { Ok(room) });
+                assert!(is_idle(&a));
+                assert_eq!(length(&b), IOUNIT as u64);
+                cut
+            });
+        }
+    }
+
+    /// A message is sent whole once there is room for all of it, and one that is
+    /// interrupted at any point before is not in the pipe at all.
+    #[test]
+    fn an_interrupted_message_is_not_sent() {
+        let _guard = setup();
+        let send = |chan: &Chan| dev::connection(chan).expect("a pipe").send(chan, b"message");
+        at_every_cut(|after| {
+            let (a, b) = super::make().expect("a free slot");
+            write(&a, &[b'f'; IOUNIT - 6]).expect("the fill");
+            let (sent, cut) = preempt_after(after, kill_a, || send(&a));
+            run(A);
+            assert_eq!(sent, Err(dev::ERR_INTERRUPTED));
+            assert!(is_idle(&a));
+            assert_eq!(length(&b), IOUNIT as u64 - 6);
+            cut
+        });
+        at_every_cut(|after| {
+            let (a, b) = super::make().expect("a free slot");
+            write(&a, &[b'f'; IOUNIT - 6]).expect("the fill");
+            let reader = Arc::clone(&b);
+            let other = move || as_b(|| assert_eq!(read(&reader, 1), b"f"));
+            let (sent, cut) = preempt_after(after, other, || send(&a));
+            run(A);
+            assert_eq!(sent, Ok(()));
+            assert!(read(&b, IOUNIT).ends_with(b"ffmessage"));
+            cut
+        });
+    }
+
+    /// The spare room takes a message when there is no other, and while a writer
+    /// waits, and what is in it is read in its place.
+    #[test]
+    fn the_spare_room_is_for_who_must_not_wait() {
+        let _guard = setup();
+        let spare = |chan: &Chan, message: &[u8]| {
+            dev::connection(chan).expect("a pipe").offer_spare(chan, message)
+        };
+        let (a, b) = super::make().expect("a free slot");
+        write(&a, &[b'f'; IOUNIT]).expect("the fill");
+        let (ours, theirs) = (Arc::clone(&a), Arc::clone(&b));
+        let other = move || {
+            as_b(|| {
+                assert_eq!(spare(&ours, &[b's'; dev::SPARE]), Ok(true));
+                assert_eq!(spare(&ours, b"x"), Ok(false));
+                assert_eq!(read(&theirs, IOUNIT), [b'f'; IOUNIT]);
+            })
+        };
+        assert_eq!(preempt_after(usize::MAX, other, || write(&a, b"more")).0, Ok(4));
+        run(A);
+        assert_eq!(read(&b, dev::SPARE), [b's'; dev::SPARE]);
+        assert_eq!(read(&b, 8), b"more");
+        drop(b);
+        assert_eq!(spare(&a, b"x"), Err(ERR_CLOSED));
+    }
+
+    /// A read that is not to be interrupted goes on after a kill until there is
+    /// something.
+    #[test]
+    fn a_read_can_ignore_a_kill() {
+        let _guard = setup();
+        let (a, b) = super::make().expect("a free slot");
+        kill_for_test(A);
+        let writer = Arc::clone(&a);
+        let other = move || {
+            kill_for_test(A);
+            assert_eq!(state_of(A), State::Sleeping);
+            as_b(|| assert_eq!(write(&writer, b"x"), Ok(1)));
+        };
+        let mut buf = [0; 4];
+        let receive = || super::End::of(&b).receive(&mut buf, Wait::Uninterrupted, || Ok(()));
+        assert_eq!(preempt_after(usize::MAX, other, receive).0, Ok(1));
+    }
+
+    /// A reader or a writer killed at any point while another has its turn fails, has
+    /// moved nothing, and leaves the turn alone.
+    #[test]
+    fn a_queued_process_is_interrupted() {
+        let _guard = setup();
+        for is_read in [true, false] {
+            for after in 0.. {
+                fresh_processes();
+                let (a, b) = super::make().expect("a free slot");
+                write(&a, b"there").expect("there is room");
+                let queue = &super::End::of(&a).pipe().queues[0];
+                let turns = if is_read { &queue.readers } else { &queue.writers };
+                let act = || {
+                    if is_read { dev::read(&b, 0, &mut [0; 8]) } else { write(&a, b"more") }
+                };
+                let (result, cut) = turns.with(|_| preempt_after(after, kill_a, act));
+                assert_eq!(result, Err(dev::ERR_INTERRUPTED));
+                assert!(is_idle(&a));
+                run(B);
+                assert_eq!(read(&b, 8), b"there");
+                if !cut {
+                    assert!(after > 0);
+                    break;
+                }
+            }
         }
     }
 }

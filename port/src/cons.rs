@@ -230,10 +230,13 @@ fn echo(b: u8) {
 /// `^D` ended the file at the start of a line.  The read holds the
 /// qlock [`READERS`] for its whole length, so one reader at a time cooks
 /// and takes lines and a second reader waits for it instead of panicking
-/// on the input queue's single sleeper.
+/// on the input queue's single sleeper.  A read that is interrupted, while it waits
+/// for its turn, for input, or before it takes a line that is there, takes nothing:
+/// the line, or what was typed of it, stays for the next.
 fn cons_read(buf: &mut [u8]) -> crate::Result<usize> {
-    READERS.with(|_| {
+    READERS.with_interruptible(|_| {
         loop {
+            crate::proc::check_interrupted()?;
             let complete = LINE.with(|line| {
                 line.len > 0 && (line.buf[line.len - 1] == b'\n' || line.len == LINE_LEN)
             });
@@ -250,7 +253,7 @@ fn cons_read(buf: &mut [u8]) -> crate::Result<usize> {
             if LINE.with(|line| core::mem::replace(&mut line.eof, false)) {
                 return Ok(0);
             }
-            cook(devcons::getb());
+            cook(devcons::getb()?);
         }
     })
 }
@@ -309,6 +312,7 @@ mod tests {
     fn running_process() {
         crate::proc::reset_for_test();
         let pid = crate::proc::kproc("writer", |_| {}, 0);
+        crate::proc::with_table(|table| table.procs[0].state = crate::proc::State::Running);
         crate::mach::mach().current.store(pid, core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -510,5 +514,69 @@ mod tests {
         want.insert(WRITE_CHUNK, b'\r');
         assert_eq!(written, want);
         crate::proc::reset_for_test();
+    }
+
+    /// A read of the console that is interrupted at any point fails, and what was
+    /// typed of the line goes to the next read.
+    #[test]
+    fn an_interrupted_read_keeps_the_line() {
+        let _lock = crate::proc::lock_for_test();
+        reset();
+        for after in 0.. {
+            running_process();
+            b"pi".iter().for_each(|&b| devcons::input(b));
+            let kill = || {
+                crate::proc::kill_for_test(1);
+                assert!(!crate::proc::is_asleep(1));
+            };
+            let (read, cut) = crate::arch::preempt_after(after, kill, || cons_read(&mut [0; 8]));
+            assert_eq!(read, Err(dev::ERR_INTERRUPTED));
+            assert!(!READERS.is_held());
+            running_process();
+            b"ng\n".iter().for_each(|&b| devcons::input(b));
+            let mut line = [0; 8];
+            assert_eq!(cons_read(&mut line), Ok(5));
+            assert_eq!(&line[..5], b"ping\n");
+            if !cut {
+                assert!(after > 5, "the read was hardly cut");
+                return;
+            }
+        }
+    }
+
+    /// A reader killed at any point while another has its turn leaves at once, and one
+    /// that is killed before it takes a line that is there, or the end of the file,
+    /// leaves that for the next.
+    #[test]
+    fn a_killed_reader_takes_no_turn_and_no_line() {
+        let _lock = crate::proc::lock_for_test();
+        for after in 0.. {
+            reset();
+            running_process();
+            let kill = || {
+                crate::proc::kill_for_test(1);
+                assert!(!crate::proc::is_asleep(1), "it sleeps on");
+            };
+            let read = || {
+                READERS.with(|_| crate::arch::preempt_after(after, kill, || cons_read(&mut [0; 8])))
+            };
+            let (read, cut) = read();
+            assert_eq!(read, Err(dev::ERR_INTERRUPTED));
+            assert!(!READERS.is_held());
+            for (typed, line) in [(&b"ping\n"[..], &b"ping\n"[..]), (&[EOF], b"")] {
+                running_process();
+                typed.iter().for_each(|&b| cook(b));
+                crate::proc::kill_for_test(1);
+                assert_eq!(cons_read(&mut [0; 8]), Err(dev::ERR_INTERRUPTED));
+                running_process();
+                let mut buf = [0; 8];
+                let n = cons_read(&mut buf).expect("the line");
+                assert_eq!(&buf[..n], line);
+            }
+            if !cut {
+                assert!(after > 0);
+                return;
+            }
+        }
     }
 }

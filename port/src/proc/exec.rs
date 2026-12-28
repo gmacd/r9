@@ -1,4 +1,4 @@
-use super::exit::is_dying;
+use super::exit::check_interrupted;
 use super::*;
 use crate::arch::{
     aspace_copy_in, aspace_fill_text, aspace_free, aspace_make, aspace_map, aspace_switch, splhi,
@@ -15,9 +15,6 @@ pub const MAX_ARGS: usize = 64;
 
 /// The error string for a file that ends before what its headers name.
 pub const ERR_CUT_SHORT: &str = "load: the file ends early";
-
-/// The error string for a load that a process marked to die gives up.
-pub const ERR_KILLED: &str = "load: killed";
 
 /// The most bytes a load maps in one call, which zeroes them with interrupts
 /// masked: 64 pages.
@@ -62,13 +59,11 @@ impl Image for &[u8] {
 
 /// Read some of `image` at `offset` into `buf`, which is not empty, and return
 /// how much.  The end of the file is an error, since only bytes the headers name
-/// are asked for, and so is a count that is more than `buf` holds.  The read may
-/// have slept, so a process marked to die meanwhile stops here.
+/// are asked for, and so is a count that is more than `buf` holds.  A process that must
+/// not stay asleep stops here though its read did not have to sleep.
 fn read_some(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     let n = image.read_at(offset, buf)?;
-    if is_dying() {
-        return Err(ERR_KILLED);
-    }
+    check_interrupted()?;
     match n {
         0 => Err(ERR_CUT_SHORT),
         n if n > buf.len() => Err("load: a read gave more than was asked for"),
@@ -102,9 +97,13 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// no other.  The size of a program is bounded only by the user address space
 /// and the free pages.  No address space is made until the headers have been
 /// read and the segments found to fit, and a page is mapped only when the bytes
-/// for it have come.  A process marked to die stops after the read it is in.  On
-/// any failure the space built so far is discarded with [`discard_aspace`] and
-/// the error returned.
+/// for it have come.  On any failure the space built so far is discarded with
+/// [`discard_aspace`] and the error returned.
+///
+/// A load stops between two reads for whatever would interrupt a sleep, and fails
+/// with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED).  The exec returns to the
+/// old program, which is as it was, and there a process that was killed ends and
+/// one with a note takes it.
 pub fn load_image(image: &dyn Image, args: &[&[u8]]) -> crate::Result<Loaded> {
     let mut buf = bounce_buffer(IOUNIT)?;
     let parsed = read_headers(image, &mut buf);

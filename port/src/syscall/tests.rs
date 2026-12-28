@@ -2,6 +2,7 @@ use super::*;
 use alloc::string::String;
 
 mod exec;
+mod interrupt;
 mod mount;
 mod states;
 
@@ -100,9 +101,46 @@ fn longer_requests_short_transfer_at_iounit() {
     assert_eq!(transfer_len(u64::MAX), IOUNIT);
 }
 
+/// The bytes a test's process has as its memory.  Every access of the test goes
+/// through one raw pointer, whose provenance is exposed, so none of them takes
+/// the memory from the kernel, which gets there by the address alone.
+struct UserPage(*mut [u8]);
+
+impl UserPage {
+    fn new(len: usize) -> UserPage {
+        let page = alloc::boxed::Box::into_raw(alloc::vec![0; len].into_boxed_slice());
+        page.cast::<u8>().expose_provenance();
+        UserPage(page)
+    }
+}
+
+impl core::ops::Deref for UserPage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the memory is this page's until it drops, and the kernel
+        // writes it only during a system call, which outlives no borrow.
+        unsafe { &*self.0 }
+    }
+}
+
+impl core::ops::DerefMut for UserPage {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`.
+        unsafe { &mut *self.0 }
+    }
+}
+
+impl Drop for UserPage {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from a box, and nothing uses it any more.
+        drop(unsafe { alloc::boxed::Box::from_raw(self.0) });
+    }
+}
+
 /// Make a user process current, with a descriptor group holding `used` open
 /// files and one writable page of its memory at the address of `page`.
-fn current_process_with(used: usize, page: &mut [u8]) -> alloc::sync::Arc<crate::fd::FdGroup> {
+fn current_process_with(used: usize, page: &mut UserPage) -> alloc::sync::Arc<crate::fd::FdGroup> {
     use crate::segment::{Kind, Perms, Segment, Segments};
 
     crate::proc::reset_for_test();
@@ -138,7 +176,7 @@ fn free_pipes() -> usize {
 #[test]
 fn pipe_places_two_descriptors() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 64];
+    let mut page = UserPage::new(64);
     let fdg = current_process_with(3, &mut page);
     let buf = page.as_mut_ptr() as u64;
 
@@ -158,7 +196,7 @@ fn pipe_places_two_descriptors() {
 fn a_failed_pipe_leaves_nothing_behind() {
     let _lock = crate::proc::lock_for_test();
     let nfd = crate::fd::NFD;
-    let mut page = [0u8; 64];
+    let mut page = UserPage::new(64);
     let end = page.as_mut_ptr() as u64 + page.len() as u64;
     let refused = |buf: u64, err: &str| {
         assert_eq!(dispatch(PIPE, [buf, 0, 0, 0, 0, 0], 0), ERR);
@@ -186,14 +224,14 @@ fn a_failed_pipe_leaves_nothing_behind() {
 
 /// Make a system call that takes the path `path`, written to the start of
 /// `page`, and then `rest`.
-fn path_call(page: &mut [u8], number: u64, path: &[u8], rest: [u64; 2]) -> u64 {
+fn path_call(page: &mut UserPage, number: u64, path: &[u8], rest: [u64; 2]) -> u64 {
     page[..path.len()].copy_from_slice(path);
     let at = page.as_ptr() as u64;
     dispatch(number, [at, path.len() as u64, rest[0], rest[1], 0, 0], 0)
 }
 
 /// Bind `new` onto `old` with `flags`, both written to `page`.
-fn bind_call(page: &mut [u8], new: &[u8], old: &[u8], flags: u64) -> u64 {
+fn bind_call(page: &mut UserPage, new: &[u8], old: &[u8], flags: u64) -> u64 {
     page[..new.len()].copy_from_slice(new);
     page[new.len()..new.len() + old.len()].copy_from_slice(old);
     let at = page.as_ptr() as u64;
@@ -202,7 +240,7 @@ fn bind_call(page: &mut [u8], new: &[u8], old: &[u8], flags: u64) -> u64 {
 }
 
 /// The path `fd2path` gives for `fd`, through `page`.
-fn path_of(page: &mut [u8], fd: u64) -> alloc::vec::Vec<u8> {
+fn path_of(page: &mut UserPage, fd: u64) -> alloc::vec::Vec<u8> {
     let n = dispatch(FD2PATH, [fd, page.as_mut_ptr() as u64, page.len() as u64, 0, 0, 0], 0);
     page[..n as usize].to_vec()
 }
@@ -212,7 +250,7 @@ fn path_of(page: &mut [u8], fd: u64) -> alloc::vec::Vec<u8> {
 #[test]
 fn opens_of_a_mount_point_have_their_own_offsets() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let _fdg = current_process_with(0, &mut page);
     let first = path_call(&mut page, OPEN, b"/dev", [OREAD, 0]);
     let second = path_call(&mut page, OPEN, b"/dev", [OREAD, 0]);
@@ -232,7 +270,7 @@ fn opens_of_a_mount_point_have_their_own_offsets() {
 #[test]
 fn a_relative_path_follows_the_name_that_reached_the_directory() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let _fdg = current_process_with(0, &mut page);
     assert_eq!(bind_call(&mut page, b"/dev", b"/bin", MREPL), 0);
 
@@ -248,7 +286,7 @@ fn a_relative_path_follows_the_name_that_reached_the_directory() {
 
 /// Read the directory `fd` with calls of at most `len` bytes until one gives
 /// nothing, and return the names each call gave.
-fn listing(page: &mut [u8], fd: u64, len: usize) -> alloc::vec::Vec<alloc::vec::Vec<String>> {
+fn listing(page: &mut UserPage, fd: u64, len: usize) -> alloc::vec::Vec<alloc::vec::Vec<String>> {
     let mut reads = alloc::vec::Vec::new();
     for _ in 0..LISTING_MAX {
         let at = page.as_mut_ptr() as u64;
@@ -297,7 +335,7 @@ fn a_union_reads_its_members_in_order() {
     use crate::chan::tests::{SEALED, child_names};
 
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let _fdg = current_process_with(0, &mut page);
     union_on_bin(&[101, SEALED, 102]);
     let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
@@ -320,7 +358,7 @@ fn a_union_reads_its_members_in_order() {
 #[test]
 fn a_union_read_that_does_not_move_on_loses_nothing() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let fdg = current_process_with(0, &mut page);
     union_on_bin(&[101, 102]);
     let fd = path_call(&mut page, OPEN, b"/bin", [OREAD, 0]);
@@ -365,7 +403,7 @@ fn the_members_close_with_the_union() {
     use crate::chan::tests::{closes, masked_closes, opens};
 
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let _fdg = current_process_with(0, &mut page);
     union_on_bin(&[101, 102]);
     let (opened, masked) = (opens(), masked_closes());
@@ -391,7 +429,7 @@ fn the_members_close_with_the_union() {
 #[test]
 fn the_open_mode_is_kept_to() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 64];
+    let mut page = UserPage::new(64);
     let _fdg = current_process_with(0, &mut page);
     let at = page.as_mut_ptr() as u64;
     for (mode, reads, writes) in [
@@ -431,7 +469,7 @@ fn the_open_mode_is_kept_to() {
 #[test]
 fn stat_names_the_last_element_of_the_path() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let _fdg = current_process_with(0, &mut page);
     assert_eq!(bind_call(&mut page, b"/fd", b"/proc", MREPL), 0);
     let buf = page.as_mut_ptr() as u64 + 512;
@@ -450,9 +488,9 @@ fn stat_names_the_last_element_of_the_path() {
 #[test]
 fn unmount_takes_away_what_bind_put_there() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 1024];
+    let mut page = UserPage::new(1024);
     let _fdg = current_process_with(0, &mut page);
-    let unmount = |page: &mut [u8], new: Option<&[u8]>, old: &[u8]| {
+    let unmount = |page: &mut UserPage, new: Option<&[u8]>, old: &[u8]| {
         let name = new.unwrap_or(b"");
         page[..name.len()].copy_from_slice(name);
         page[name.len()..name.len() + old.len()].copy_from_slice(old);
@@ -488,13 +526,13 @@ fn last_error() -> alloc::vec::Vec<u8> {
 }
 
 /// Write `bytes` through `page` to `fd` at its own offset.
-fn write_call(page: &mut [u8], fd: u64, bytes: &[u8]) -> u64 {
+fn write_call(page: &mut UserPage, fd: u64, bytes: &[u8]) -> u64 {
     page[..bytes.len()].copy_from_slice(bytes);
     dispatch(PWRITE, [fd, page.as_ptr() as u64, bytes.len() as u64, u64::MAX, 0, 0], 0)
 }
 
 /// The bytes of the file at `path`, or `None` when it does not open.
-fn contents(page: &mut [u8], path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+fn contents(page: &mut UserPage, path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     let fd = path_call(page, OPEN, path, [OREAD, 0]);
     if fd == ERR {
         return None;
@@ -510,7 +548,7 @@ fn contents(page: &mut [u8], path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 #[test]
 fn create_makes_or_empties_a_file() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 256];
+    let mut page = UserPage::new(256);
     let _fdg = current_process_with(0, &mut page);
     let refill = [(CREATE, OWRITE), (CREATE, OWRITE), (OPEN, OWRITE | OTRUNC)];
     for (fd, (call, mode)) in refill.into_iter().enumerate() {
@@ -540,7 +578,7 @@ fn create_makes_or_empties_a_file() {
 #[test]
 fn remove_refuses_a_mount_point() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 256];
+    let mut page = UserPage::new(256);
     let _fdg = current_process_with(0, &mut page);
     for path in [b"/env/new", b"/env/old"] {
         let fd = path_call(&mut page, CREATE, path, [OWRITE, 0]);
@@ -566,9 +604,9 @@ fn remove_refuses_a_mount_point() {
 #[test]
 fn remove_on_close_waits_for_the_last_descriptor() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 256];
+    let mut page = UserPage::new(256);
     let fdg = current_process_with(0, &mut page);
-    let there = |page: &mut [u8]| contents(page, b"/env/v").is_some();
+    let there = |page: &mut UserPage| contents(page, b"/env/v").is_some();
     let close = |fd| assert_eq!(dispatch(CLOSE, [fd, 0, 0, 0, 0, 0], 0), 0);
 
     assert_eq!(path_call(&mut page, CREATE, b"/env/v", [OWRITE | ORCLOSE, 0]), 0);
@@ -597,7 +635,7 @@ fn remove_on_close_waits_for_the_last_descriptor() {
 #[test]
 fn an_exec_closes_by_the_descriptor() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 256];
+    let mut page = UserPage::new(256);
     let fdg = current_process_with(0, &mut page);
     assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD | OCEXEC, 0]), 0);
     assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD, 0]), 1);
@@ -617,7 +655,7 @@ fn an_exec_closes_by_the_descriptor() {
 #[test]
 fn an_open_of_a_descriptor_marks_only_the_new_one() {
     let _lock = crate::proc::lock_for_test();
-    let mut page = [0u8; 64];
+    let mut page = UserPage::new(64);
     let fdg = current_process_with(0, &mut page);
     assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD, 0]), 0);
     assert_eq!(path_call(&mut page, OPEN, b"/fd/0", [OREAD | OCEXEC, 0]), 1);

@@ -217,6 +217,8 @@ pub(crate) fn last_component(path: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::namespace::{Nspace, lookup};
+    use std::sync::OnceLock;
+    use std::vec::Vec;
 
     /// The root holds the nine directories and nothing else, and a walk
     /// into any of them gives its directory qid: the console serves the
@@ -261,15 +263,12 @@ mod tests {
         lookup(&Nspace::new(), path, true)
     }
 
-    /// Pack `entries` into a boot image and hand it to [`set_boot`],
-    /// returning the image: the tests leak it, as the image outlives the
-    /// test that sets it.
-    fn set_test_boot(entries: &[(&str, &[u8])]) -> &'static [u8] {
+    /// Pack `entries` into a boot image, kept in `image` because it outlives the
+    /// test that sets it, and hand it to [`set_boot`].
+    fn set_test_boot(image: &'static OnceLock<Vec<u8>>, entries: &[(&str, &[u8])]) {
         let mut out = [0u8; 4096];
         let size = crate::bootfs::Writer::new(&mut out, entries).build().expect("the image packs");
-        let image: &'static [u8] = alloc::boxed::Box::leak(out[..size].to_vec().into_boxed_slice());
-        set_boot(image);
-        image
+        set_boot(image.get_or_init(|| out[..size].to_vec()));
     }
 
     /// The size a stat record of `name` encodes to: the header, the name
@@ -330,12 +329,14 @@ mod tests {
     #[test]
     fn a_bind_moves_the_boot_files() {
         let _lock = crate::proc::lock_for_test();
-        set_test_boot(&[
+        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+        let entries: [(&str, &[u8]); 4] = [
             ("bin/echo", b"echo"),
             ("bin/aux/deep/halt", b"halt"),
             ("bin/aux/init", b"init"),
             ("lib/motd", b"motd"),
-        ]);
+        ];
+        set_test_boot(&IMAGE, &entries);
         let ns = Nspace::new();
         let bind = |new: &[u8], old: &[u8]| {
             let new = lookup(&ns, new, true).expect("new walks");
@@ -374,11 +375,14 @@ mod tests {
         assert!(boot_lookup(b"/boot/bin/echo").is_err());
         assert!(boot_lookup(b"/boot/lib").is_err());
 
-        let image = set_test_boot(&[
+        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+        static BROKEN: OnceLock<Vec<u8>> = OnceLock::new();
+        let entries: [(&str, &[u8]); 3] = [
             ("bin/echo", b"echo bytes"),
             ("bin/init", b"init bytes"),
             ("lib/motd", b"message of the day\n"),
-        ]);
+        ];
+        set_test_boot(&IMAGE, &entries);
 
         let boot = boot_lookup(b"/boot").expect("boot walks");
         assert_eq!(boot.qid(), dir(2));
@@ -468,9 +472,9 @@ mod tests {
         let n = Devroot.read(&bound, 0, &mut buf).expect("the bound file reads");
         assert_eq!(&buf[..n], &b"echo bytes"[..]);
 
-        let mut broken = image.to_vec();
+        let mut broken = IMAGE.get().expect("it is set").clone();
         broken[crate::bootfs::BOOTFS_HEADER] = 0;
-        set_boot(alloc::boxed::Box::leak(broken.into_boxed_slice()));
+        set_boot(BROKEN.get_or_init(|| broken));
         assert!(boot_lookup(b"/boot/bin/echo").is_err());
         assert!(boot_lookup(b"/boot/lib/motd").is_err());
         let boot = boot_lookup(b"/boot").expect("boot walks");

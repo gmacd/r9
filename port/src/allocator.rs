@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn the_global_allocator_works_from_several_threads() {
         const THREADS: usize = 4;
-        const ROUNDS: usize = 64;
+        const ROUNDS: usize = if cfg!(miri) { 4 } else { 64 };
         const HELD: usize = 16;
 
         let galloc = global::GlobalQuickAlloc::global();

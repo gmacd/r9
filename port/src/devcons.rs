@@ -284,14 +284,15 @@ pub fn input(b: u8) {
 }
 
 /// Take the oldest byte from the console input, sleeping until one
-/// arrives.  A user process reading the console reaches this through the
-/// console's read path, and the sleep puts the calling process to sleep
-/// until the byte arrives, so any process can call it.
-pub fn getb() -> u8 {
+/// arrives, or fail when the sleep is interrupted.  A user process reading the
+/// console reaches this through the console's read path, and the sleep puts
+/// the calling process to sleep until the byte arrives, so any process can
+/// call it.
+pub fn getb() -> crate::Result<u8> {
     loop {
-        INPUT_RENDEZ.sleep(|| !INPUT.is_empty());
+        INPUT_RENDEZ.sleep(|| !INPUT.is_empty())?;
         if let Some(b) = INPUT.getb() {
-            return b;
+            return Ok(b);
         }
     }
 }

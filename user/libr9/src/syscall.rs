@@ -182,20 +182,24 @@ pub fn sbrk(incr: isize) -> Option<usize> {
 }
 
 /// Put the process to sleep for at least `ms` milliseconds; 0 yields the
-/// processor.  The kernel's `sleep` call always returns 0.
-pub fn sleep(ms: u64) {
+/// processor.  Returns `false` when the sleep was interrupted, which
+/// [`errstr`] then says.
+pub fn sleep(ms: u64) -> bool {
     crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `sleep` number in
-    // x8, the milliseconds in x0, and an `svc #0`.  The call always returns
-    // 0, so the result register is discarded.
+    // x8, the milliseconds in x0, and an `svc #0`; the result comes back in
+    // x0, the same register the milliseconds went in, so it is read as the
+    // call's output.
+    let result: u64;
     unsafe {
         asm!(
             "svc #0",
             inlateout("x8") SLEEP => _,
-            inlateout("x0") ms => _,
+            inlateout("x0") ms => result,
             options(nostack)
         );
     }
+    result != u64::MAX
 }
 
 /// The machine's monotonic clock in nanoseconds, the kernel's `nsec` call:

@@ -211,8 +211,8 @@ mod tests {
     struct Recorder(Mutex<Vec<&'static str>>);
 
     impl Recorder {
-        fn new() -> &'static Recorder {
-            Box::leak(Box::new(Recorder(Mutex::new(vec![]))))
+        const fn new() -> Recorder {
+            Recorder(Mutex::new(Vec::new()))
         }
 
         fn take(&self) -> Vec<&'static str> {
@@ -234,10 +234,10 @@ mod tests {
         }
     }
 
-    fn registered() -> (Watchdogs, &'static Recorder) {
-        let (watchdog, countdown) = (Watchdogs::new(), Recorder::new());
+    fn registered(countdown: &'static Recorder) -> Watchdogs {
+        let watchdog = Watchdogs::new();
         watchdog.register(countdown);
-        (watchdog, countdown)
+        watchdog
     }
 
     /// A Chan of `wdctl` that isn't open, so its drop runs no close.
@@ -253,11 +253,12 @@ mod tests {
 
     #[test]
     fn the_kernel_keeps_it_alive_until_a_program_takes_over() {
-        let (watchdog, countdown) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         watchdog.keep_alive();
         watchdog.keep_alive();
         assert_eq!(text(&watchdog), "enabled 2 restarts\n");
-        assert_eq!(countdown.take(), ["restart", "restart"]);
+        assert_eq!(COUNTDOWN.take(), ["restart", "restart"]);
 
         let program = wdctl();
         assert_eq!(watchdog.write(&program, 0, b"enable"), Ok(6));
@@ -265,37 +266,40 @@ mod tests {
         assert_eq!(text(&watchdog), "enabled 0 restarts\n");
         assert_eq!(watchdog.write(&program, 6, b"restart\n"), Ok(8));
         assert_eq!(text(&watchdog), "enabled 1 restarts\n");
-        assert_eq!(countdown.take(), ["start", "restart"]);
+        assert_eq!(COUNTDOWN.take(), ["start", "restart"]);
     }
 
     #[test]
     fn only_the_file_that_took_over_gives_it_back() {
-        let (watchdog, countdown) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         let (program, reader) = (wdctl(), wdctl());
         watchdog.write(&program, 0, b"enable").unwrap();
         watchdog.close(&reader).unwrap();
         watchdog.keep_alive();
-        assert_eq!(countdown.take(), ["start"]);
+        assert_eq!(COUNTDOWN.take(), ["start"]);
 
         watchdog.close(&program).unwrap();
         watchdog.keep_alive();
-        assert_eq!(countdown.take(), ["restart", "restart"]);
+        assert_eq!(COUNTDOWN.take(), ["restart", "restart"]);
     }
 
     #[test]
     fn a_later_program_takes_it_from_the_first() {
-        let (watchdog, countdown) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         let (first, second) = (wdctl(), wdctl());
         watchdog.write(&first, 0, b"enable").unwrap();
         watchdog.write(&second, 0, b"enable").unwrap();
         watchdog.close(&first).unwrap();
         watchdog.keep_alive();
-        assert_eq!(countdown.take(), ["start", "start"]);
+        assert_eq!(COUNTDOWN.take(), ["start", "start"]);
     }
 
     #[test]
     fn it_stays_disabled_until_it_is_enabled() {
-        let (watchdog, countdown) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         let program = wdctl();
         watchdog.write(&program, 0, b"enable").unwrap();
         watchdog.write(&program, 0, b"disable\n").unwrap();
@@ -303,20 +307,21 @@ mod tests {
         watchdog.keep_alive();
         assert_eq!(text(&watchdog), "disabled\n");
         assert_eq!(watchdog.write(&wdctl(), 0, b"restart"), Err(ERR_DISABLED));
-        assert_eq!(countdown.take(), ["start", "stop"]);
+        assert_eq!(COUNTDOWN.take(), ["start", "stop"]);
 
         watchdog.write(&program, 0, b"enable").unwrap();
         assert_eq!(text(&watchdog), "enabled 0 restarts\n");
-        assert_eq!(countdown.take(), ["start"]);
+        assert_eq!(COUNTDOWN.take(), ["start"]);
     }
 
     #[test]
     fn other_messages_are_refused() {
-        let (watchdog, countdown) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         for message in [&b""[..], b"\n", b"enabl", b"enable now", b"Enable", b"enable\n\n"] {
             assert_eq!(watchdog.write(&wdctl(), 0, message), Err(ERR_BADARG));
         }
-        assert_eq!(countdown.take(), Vec::<&str>::new());
+        assert_eq!(COUNTDOWN.take(), Vec::<&str>::new());
     }
 
     #[test]
@@ -330,7 +335,8 @@ mod tests {
 
     #[test]
     fn a_read_goes_on_from_its_offset() {
-        let (watchdog, _) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         let mut buf = [0; 8];
         assert_eq!(watchdog.read(&wdctl(), 8, &mut buf), Ok(8));
         assert_eq!(&buf, b"0 restar");
@@ -340,7 +346,8 @@ mod tests {
 
     #[test]
     fn the_longest_line_fits() {
-        let (watchdog, _) = registered();
+        static COUNTDOWN: Recorder = Recorder::new();
+        let watchdog = registered(&COUNTDOWN);
         watchdog.0.with(|state| state.as_mut().unwrap().restarts = u64::MAX);
         assert_eq!(text(&watchdog).len(), LINE_MAX);
     }

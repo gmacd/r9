@@ -427,12 +427,20 @@ mod tests {
         }
     }
 
+    /// The registers of a channel's pixel valve in the stock tree, which Miri takes
+    /// as given, because it reads the tree too slowly.
+    fn stock_valve(channel: usize) -> Result<PhysRange> {
+        if cfg!(miri) {
+            return Ok(PhysRange::with_len(VALVES[channel], 0x1000));
+        }
+        Ok(valve(&DeviceTree::new(PI500_DTB).unwrap(), channel)?.0)
+    }
+
     fn try_new(hardware: Hardware) -> (Result<Display<FakeRegisters>>, SharedHardware) {
-        let dt = DeviceTree::new(PI500_DTB).unwrap();
         let hardware = Rc::new(RefCell::new(hardware));
         let scaler = FakeRegisters { hardware: hardware.clone(), valve: false };
         let channel = hardware.borrow().channel;
-        let display = Display::new(scaler, |n| Ok(valve(&dt, n)?.0), &HD, BUFFERS);
+        let display = Display::new(scaler, stock_valve, &HD, BUFFERS);
         let display = display.map(|(display, found)| {
             assert_eq!(found, channel);
             display
@@ -467,6 +475,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_tree_gives_the_registers_and_interrupts() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
         let scaler = dt.find_compatible_reg(SCALER, 0).unwrap();

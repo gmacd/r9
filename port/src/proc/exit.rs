@@ -1,7 +1,6 @@
-use super::info::with_live;
 use super::*;
 use crate::arch::{IntrStatus, splx};
-use crate::dev::ERR_PERM;
+use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 
 /// End the running process with `reason`: close its files, mark it dead or
 /// a zombie, and switch to the scheduler.  This never returns.  The machine
@@ -95,30 +94,52 @@ fn free_children(table: &mut Table, pid: Pid) {
 
 /// Mark the process `pid` to die at its next return to user mode, where
 /// [`end_if_killed`] ends it.  A process in a system call runs the call to
-/// its end first, and one asleep in a call stays asleep until its own
-/// wakeup.  Success means the process is marked, not that it will end as
+/// its end first, and one asleep in a call is woken when its sleep can be
+/// interrupted: the sleep fails, and the call with it.  A sleep that cannot be ends
+/// with its own wakeup.  Success means the process is marked, not that it will end as
 /// `killed`: one that exits or faults first ends with that reason.  Fails with
 /// [`ERR_GONE`] when no live process is `pid`, and with
 /// [`ERR_PERM`] for a kernel process, which never returns to user mode.
 pub fn kill(pid: Pid) -> crate::Result<()> {
-    with_live(pid, |proc| {
-        if proc.aspace.is_none() {
+    with_table(|table| {
+        let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
+        let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
+        if table.procs[idx].aspace.is_none() {
             return Err(ERR_PERM);
         }
-        proc.dying = true;
+        mark_to_die(table, idx);
         Ok(())
     })
 }
 
-/// Whether [`kill`] has marked the process running on this CPU to die, for a long
-/// call that need not go on.  False when none runs.
-pub(super) fn is_dying() -> bool {
+/// Mark the process in the slot `idx` to die, and end its sleep.
+pub(super) fn mark_to_die(table: &mut Table, idx: usize) {
+    table.procs[idx].dying = true;
+    crate::sleep::interrupt(table, idx);
+}
+
+/// Whether [`kill`] has marked the process running on this CPU to die.  False when
+/// none runs.
+fn is_dying() -> bool {
     up().is_some_and(|pid| {
         with_table(|table| {
             let idx = table.slot_of(pid).expect("is_dying: unknown process");
             table.procs[idx].dying
         })
     })
+}
+
+/// Fail with [`ERR_INTERRUPTED`] when the running process has a reason not to stay
+/// asleep, for a call that need not go on though nothing makes it sleep.  Does nothing
+/// when no process runs.
+pub fn check_interrupted() -> crate::Result<()> {
+    let must_wake = up().is_some_and(|pid| {
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("check_interrupted: unknown process");
+            table.procs[idx].must_wake()
+        })
+    });
+    if must_wake { Err(ERR_INTERRUPTED) } else { Ok(()) }
 }
 
 /// End the process running on this CPU with the reason `killed` when
@@ -141,7 +162,9 @@ pub fn end_if_killed() {
 /// caller has a child at all: a caller with none returns an error instead
 /// of sleeping, and a caller with one puts itself to sleep on the rendez
 /// in its own slot, so a child reaped after the hold finds the sleeper and
-/// wakes it.  A child that died before the call is collected at once.  A
+/// wakes it.  A caller that must not stay asleep fails with
+/// [`ERR_INTERRUPTED`] instead of sleeping, having collected nobody.  A child
+/// that died before the call is collected at once.  A
 /// pid that is not a child of the caller is never collected, so waiting
 /// for it waits while the caller has any other child.  Panics when called
 /// with no process running.
@@ -150,32 +173,38 @@ pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
     loop {
         let outcome = with_table(|table| {
             if let Some(collected) = collect_zombie(table, me, pid) {
-                return Wait::Collected(collected);
+                return Outcome::Collected(collected);
             }
             if !has_child(table, me) {
-                return Wait::NoChildren;
+                return Outcome::NoChildren;
             }
-            crate::sleep::sleep_process(table, me);
             let idx = table.slot_of(me).expect("wait: process has no slot");
+            if table.procs[idx].must_wake() {
+                return Outcome::Interrupted;
+            }
+            crate::sleep::sleep_process(table, me, crate::sleep::Wait::Interruptible, None);
             if table.procs[idx].wait_rendez.swap_sleeper(me) != 0 {
                 panic!("wait: second sleeper");
             }
-            Wait::Asleep
+            Outcome::Asleep
         });
         match outcome {
-            Wait::Collected((child, reason)) => return Ok((child, reason)),
-            Wait::NoChildren => return Err("wait: no children"),
-            Wait::Asleep => sched(),
+            Outcome::Collected((child, reason)) => return Ok((child, reason)),
+            Outcome::NoChildren => return Err("wait: no children"),
+            Outcome::Interrupted => return Err(ERR_INTERRUPTED),
+            Outcome::Asleep => sched(),
         }
     }
 }
 
 /// What one hold of the table lock in [`wait`] decided.
-enum Wait {
+enum Outcome {
     /// A zombie child was collected: its pid and reason.
     Collected((Pid, DeathReason)),
     /// The caller has no child to wait for.
     NoChildren,
+    /// The caller must not stay asleep.
+    Interrupted,
     /// The caller went to sleep on its own [`wait_rendez`](Proc::wait_rendez).
     Asleep,
 }

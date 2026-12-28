@@ -268,7 +268,7 @@ fn poll_input(_arg: usize) {
     };
     loop {
         uart.drain_input();
-        port::sleep::sleep_ms(POLL_MS);
+        port::sleep::sleep_ms_uninterrupted(POLL_MS);
     }
 }
 
@@ -285,6 +285,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn only_a_uart_behind_pci_needs_rp1() {
         let dt = DeviceTree::new(include_bytes!("../lib/bcm2712-rpi-500.dtb")).unwrap();
         let header = dt.alias_node("uart0").unwrap();

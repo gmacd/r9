@@ -1528,7 +1528,7 @@ mod tests {
     fn a_single_byte_altered_never_panics_the_decode() {
         each_encoded(|buf, n, decode| {
             for at in 0..n {
-                for value in 0..=0xff {
+                for value in (0..=0xff).step_by(if cfg!(miri) { 255 } else { 1 }) {
                     let mut altered = *buf;
                     altered[at] = value;
                     let _ = decode(&altered[..n]);

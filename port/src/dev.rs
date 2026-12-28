@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, Qid};
+use crate::sleep::Wait;
 
 /// The most bytes a path holds: the limit the open path enforces.
 pub const PATH_MAX: usize = 256;
@@ -50,6 +51,10 @@ pub const ERR_BADARG: &str = "bad argument";
 
 /// The error string for a user address the checked copy refuses.
 pub const ERR_BADADDR: &str = "bad address";
+
+/// The error string for a call whose sleep ended before what it waited for came,
+/// because its process must not stay asleep.
+pub const ERR_INTERRUPTED: &str = "interrupted";
 
 /// The error string for a call the kernel has no memory to serve.
 pub const ERR_NOMEM: &str = "out of memory";
@@ -313,12 +318,31 @@ pub trait Dev: Sync {
     }
 }
 
-/// What a device whose files can carry 9P does for the mount device, besides
-/// reading and writing.  Neither call sleeps.
+/// The bytes a stream that carries 9P has room for beyond what any other write may
+/// fill, for [`offer_spare`](Connection::offer_spare).
+pub const SPARE: usize = 512;
+
+/// What a device whose files can carry 9P does for the mount device.  A message
+/// goes in whole and in one step, so messages do not mix, whoever sends them.
 pub trait Connection: Sync {
+    /// Read what is waiting for `chan`, up to the length of `buf`, sleeping as
+    /// `wait` says while there is nothing.  Zero is the end of the stream.  Fails
+    /// with [`ERR_INTERRUPTED`] only when it has taken nothing.
+    fn receive(&self, chan: &Chan, buf: &mut [u8], wait: Wait) -> crate::Result<usize>;
+
+    /// Write the whole of `message`, of [`IOUNIT`](crate::syscall::IOUNIT) bytes at
+    /// most, to `chan`, sleeping while there is no room for all of it.  Fails with
+    /// nothing written, with [`ERR_INTERRUPTED`] when the sleep is interrupted.
+    fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()>;
+
     /// Write the whole of `message` to `chan` and return true, or write nothing
-    /// and return false when there is no room for all of it now.
+    /// and return false when there is no room for all of it now or somebody waits
+    /// for room.  This does not sleep.
     fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool>;
+
+    /// Write as [`offer`](Connection::offer) does, ahead of those who wait for
+    /// room, and into the [`SPARE`] bytes too.
+    fn offer_spare(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool>;
 
     /// End the stream, both ways, as the close of `chan` will: whoever sleeps in
     /// a read or write of either end is woken, and the other end reads what it
