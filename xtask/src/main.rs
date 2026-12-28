@@ -451,8 +451,8 @@ impl BuildStep {
 const USER_TARGET: &str = "aarch64-unknown-none";
 
 /// Builds the user workspace for aarch64 and packs every program in
-/// `user/` as `bin/<name>`, plus the one-line `lib/motd`, into the boot
-/// image at `target/user/boot.img`, which the kernel embeds.  The other
+/// `user/` as `bin/<name>`, and the files under `user/archive` by their
+/// paths there, into the boot image at `target/user/boot.img`, which the kernel embeds.  The other
 /// arches embed nothing, so their builds skip this.  The copy happens
 /// only when the bytes change, so a rebuild that produces the same image
 /// does not make the kernel rebuild for want of a newer file.  The link
@@ -494,11 +494,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     }
     names.sort();
 
-    struct Program {
-        path: String,
-        data: Vec<u8>,
-    }
-    let mut programs: Vec<Program> = Vec::new();
+    let mut files: Vec<ArchiveFile> = Vec::new();
     for name in &names {
         let data = fs::read(workspace().join(format!(
             "user/target/{}/{}/{}",
@@ -506,12 +502,13 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
             profile.dir(),
             name
         )))?;
-        programs.push(Program { path: format!("bin/{name}"), data });
+        files.push((format!("bin/{name}"), data));
     }
-    programs.push(Program { path: "lib/motd".into(), data: b"message of the day\n".to_vec() });
+    add_tree(&workspace().join("user/archive"), "", &mut files)?;
+    check_paths(&files)?;
 
     let entries: Vec<(&str, &[u8])> =
-        programs.iter().map(|p| (p.path.as_str(), p.data.as_slice())).collect();
+        files.iter().map(|(path, data)| (path.as_str(), data.as_slice())).collect();
     let bound = crate::bootfs::BOOTFS_HEADER
         + entries.iter().map(|(path, data)| 4 + path.len() + 16 + data.len() + 8).sum::<usize>();
     let mut image = vec![0u8; bound];
@@ -525,6 +522,50 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     let path = dir.join("boot.img");
     if fs::read(&path).map(|old| old != image).unwrap_or(true) {
         fs::write(&path, image)?;
+    }
+    Ok(())
+}
+
+/// A file of the boot archive: its path there, and its bytes.
+type ArchiveFile = (String, Vec<u8>);
+
+/// Adds the files under `dir` to `files`, in the order of their names, each with its path
+/// below `dir` after `prefix`.  Hidden files are left out.
+fn add_tree(dir: &Path, prefix: &str, files: &mut Vec<ArchiveFile>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| format!("{:?}: not text", entry.path()))?;
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            add_tree(&entry.path(), &format!("{prefix}{name}/"), files)?;
+        } else {
+            let data =
+                fs::read(entry.path()).map_err(|err| format!("{:?}: {err}", entry.path()))?;
+            files.push((format!("{prefix}{name}"), data));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses two files of one path, one whose path is a directory of another's, and a path
+/// that the archive has no room for.
+fn check_paths(files: &[ArchiveFile]) -> Result<()> {
+    for (index, (path, _)) in files.iter().enumerate() {
+        if path.len() > crate::bootfs::BOOTFS_PATH_MAX {
+            return Err(format!("boot archive: {path}: path too long").into());
+        }
+        let is_in_the_way = |other: &str| {
+            let rest = other.strip_prefix(path.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let mut others = files.iter().enumerate().filter(|(other, _)| *other != index);
+        if others.any(|(_, (other, _))| is_in_the_way(other)) {
+            return Err(format!("boot archive: {path}: there twice").into());
+        }
     }
     Ok(())
 }
@@ -1343,6 +1384,39 @@ mod tests {
                           os_check=0\n\
                           uart_2ndstage=1\n\
                           framebuffer_depth=32\n";
+
+    #[test]
+    fn a_tree_is_archived_by_its_paths() {
+        let dir = TestDir::new("archive");
+        for path in ["rc/lib", "rc/bin", ".git"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        for path in ["rc/lib/profile", "rc/bin/lc", ".git/x", "rc/.DS_Store", "motd"] {
+            fs::write(dir.path().join(path), path).unwrap();
+        }
+        let mut files = Vec::from([("bin/rc".to_string(), Vec::new())]);
+        add_tree(dir.path(), "", &mut files).unwrap();
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["bin/rc", "motd", "rc/bin/lc", "rc/lib/profile"]);
+        assert_eq!(files[2].1, b"rc/bin/lc");
+        assert!(add_tree(&dir.path().join("none"), "", &mut files).is_err());
+    }
+
+    #[test]
+    fn a_path_of_the_archive_is_there_once() {
+        let long = "a".repeat(crate::bootfs::BOOTFS_PATH_MAX);
+        let longer = format!("{long}a");
+        for (paths, is_right) in [
+            (&["bin/rc", "rc/bin/rc", "bin/rcs", &long][..], true),
+            (&["bin/rc", "lib/motd", "bin/rc"], false),
+            (&["bin/rc", "bin/rc/x"], false),
+            (&["bin/rc/x", "bin/rc"], false),
+            (&[&longer], false),
+        ] {
+            let files: Vec<_> = paths.iter().map(|path| (path.to_string(), Vec::new())).collect();
+            assert_eq!(check_paths(&files).is_ok(), is_right, "{paths:?}");
+        }
+    }
 
     #[test]
     fn header_uart_is_a_netboot_flag() {

@@ -57,7 +57,7 @@ fn start(pixels: Pixels) -> Result<(), Error> {
         libr9::exits(ended.err().unwrap_or(""))
     }
     drop(theirs);
-    libr9::own_name_space()?;
+    libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
     libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("frame"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
     if let Forked::Child = libr9::fork(DETACHED)? {

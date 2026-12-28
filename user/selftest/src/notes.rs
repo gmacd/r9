@@ -17,25 +17,27 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static HANDLER_READS: AtomicU64 = AtomicU64::new(BAD_FD);
 static HANDLER_WRITES: AtomicU64 = AtomicU64::new(BAD_FD);
 
-/// Whether this process is init, or a child that has not said otherwise.
-static IS_INIT: AtomicBool = AtomicBool::new(true);
+/// Whether this process is the one that runs the checks, or a child that has not said otherwise.
+static IS_FIRST: AtomicBool = AtomicBool::new(true);
 
-/// Have init go on whatever note it gets, since the machine ends with it.  The children
-/// it forks here end for any note but that of a closed pipe.
+/// Have selftest go on whatever note it gets but an interrupt, by which the user stops it.
+/// The children it forks here end for any note but that of a closed pipe.
 pub fn go_on() {
-    let ignore = |note: &str| IS_INIT.load(Ordering::Relaxed) || note == libr9::NOTE_CLOSED_PIPE;
+    let ignore = |note: &str| {
+        IS_FIRST.load(Ordering::Relaxed) && note != "interrupt" || note == libr9::NOTE_CLOSED_PIPE
+    };
     expect(libr9::on_note(ignore), "no room for a handler");
 }
 
 /// A child, made with `flags`, that does `blocks`, which must not return.
 pub(super) fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
     interrupt::child(flags, || {
-        IS_INIT.store(false, Ordering::Relaxed);
+        IS_FIRST.store(false, Ordering::Relaxed);
         blocks()
     })
 }
 
-/// Run every check.  The pid of init is `own`.
+/// Run every check.  The pid of selftest is `own`.
 pub fn check(own: u64) {
     check_running();
     check_read();
@@ -53,11 +55,11 @@ pub fn check(own: u64) {
     check_init(own);
 }
 
-/// End init, saying that `what` went wrong, unless `is_right`.
+/// End the program, saying that `what` went wrong, unless `is_right`.
 fn expect(is_right: bool, what: &str) {
     if !is_right {
-        libr9::eprintln!("init: notes: {what}: {}", libr9::last_error());
-        libr9::exits("init: a check of notes failed");
+        libr9::eprintln!("selftest: notes: {what}: {}", libr9::last_error());
+        libr9::exits("selftest: a check of notes failed");
     }
 }
 
@@ -79,8 +81,8 @@ pub(super) fn collect(status: &str) {
     match ended {
         Ok(ended) if ended.status == status => {}
         Ok(ended) => {
-            libr9::eprintln!("init: notes: {:?} and not {status:?}", ended.status);
-            libr9::exits("init: a check of notes failed")
+            libr9::eprintln!("selftest: notes: {:?} and not {status:?}", ended.status);
+            libr9::exits("selftest: a check of notes failed")
         }
         Err(_) => expect(false, "no child ended"),
     }
@@ -88,7 +90,7 @@ pub(super) fn collect(status: &str) {
 
 /// Two connected descriptors.
 fn pipe() -> (u64, u64) {
-    libr9::pipe().unwrap_or_else(|| libr9::exits("init: a pipe was not made"))
+    libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: a pipe was not made"))
 }
 
 fn close(ends: (u64, u64)) {
@@ -381,12 +383,12 @@ fn check_write_goes_on() {
     libr9::println!("notes: write goes on ok");
 }
 
-/// A stray note does not end init, whose pid is `own`.
+/// A stray note does not end selftest, whose pid is `own`.
 fn check_init(own: u64) {
     child(libr9::RFFDG, || {
-        send(own, "note", "interrupt");
+        send(own, "note", "stray");
         libr9::exits("sent")
     });
     collect("sent");
-    libr9::println!("notes: init goes on ok");
+    libr9::println!("notes: selftest goes on ok");
 }

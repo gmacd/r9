@@ -1,6 +1,6 @@
 #!/bin/sh
-# Boot the aarch64 kernel on a QEMU machine, wait until `screentest` has drawn,
-# and compare a screenshot with the pattern it should draw.
+# Boot the aarch64 kernel on a QEMU machine, run `screentest` from the shell, wait
+# until it has drawn, and compare a screenshot with the pattern it should draw.
 # usage: screen-check.sh [machine]   (raspi4b | virt)
 set -u
 machine=${1:-raspi4b}
@@ -13,26 +13,37 @@ esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 dir=$(mktemp -d)
-limit=${BOOT_TIMEOUT:-30}
+pid=
+# End QEMU and take the directory away, however the script ends.
+clean_up() {
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null
+    rm -rf "$dir"
+}
+trap clean_up EXIT
+trap 'exit 1' HUP INT TERM
+limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine") || exit 1
-set -- $(echo "$args" | sed "s|-serial stdio|-serial file:$dir/log|")
+set -- $args
 
-mkfifo "$dir/monitor"
-qemu-system-aarch64 "$@" -display none -monitor stdio -kernel "$kernel" \
-    <"$dir/monitor" >"$dir/qemu" 2>&1 &
+mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"
+# Opened to read as well, so that neither waits for QEMU to open its end.
+exec 3<>"$dir/monitor.in" 4<>"$dir/keys"
+qemu-system-aarch64 "$@" -display none -monitor "pipe:$dir/monitor" -kernel "$kernel" \
+    <"$dir/keys" >"$dir/log" 2>&1 &
 pid=$!
-exec 3>"$dir/monitor"
+end=$(($(date +%s) + limit))
 
-# Wait until the command given succeeds.
+# Wait until the command given succeeds, or QEMU ends, or the time for the whole check is up.
 wait_for() {
-    i=0
-    while [ $i -lt $((limit * 5)) ]; do
-        "$@" 2>/dev/null && return 0
+    while ! "$@" 2>/dev/null; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "screen-check $machine: QEMU ended early"
+            return 1
+        fi
+        [ "$(date +%s)" -ge "$end" ] && return 1
         sleep 0.2
-        i=$((i + 1))
     done
-    return 1
 }
 
 # The pattern as the pixels of a PPM file, one line of "r g b" per pixel.
@@ -49,7 +60,9 @@ pattern() {
 }
 
 status=1
-if ! wait_for grep -qF 'screentest: drew '${width}x$height "$dir/log"; then
+if ! wait_for grep -qF 'init: starting rc' "$dir/log"; then
+    echo "screen-check $machine: no shell was started"
+elif ! { echo screentest >&4; wait_for grep -qF "screentest: drew ${width}x$height" "$dir/log"; }; then
     echo "screen-check $machine: nothing was drawn"
 else
     echo "screendump $dir/shot.ppm" >&3
@@ -71,14 +84,10 @@ else
         fi
     fi
 fi
-kill $pid 2>/dev/null
-wait $pid 2>/dev/null
-exec 3>&-
 if [ $status -ne 0 ]; then
     echo "---- console ----"; cat "$dir/log"
     [ -n "${KEEP_SHOT:-}" ] && cp "$dir/shot.ppm" "$KEEP_SHOT"
 else
     echo "screen-check $machine: ok"
 fi
-rm -rf "$dir"
 exit $status

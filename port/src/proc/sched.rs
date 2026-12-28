@@ -306,8 +306,9 @@ pub(super) fn reap(pid: Pid) -> Option<(Option<KStackHandle>, Option<AddrSpace>,
 /// loaded with it, and [`sched`] saves them; the kernel does not use them.
 /// After a switch back from a process, free it first when it exited: the
 /// process is no longer running on its stack, so it can be freed then, with
-/// its stack and address space released outside the table lock.  Never
-/// returns.
+/// its stack and address space released outside the table lock and with interrupts
+/// enabled, since a large space takes long.  No process runs before that is done.
+/// Never returns.
 pub fn scheduler() -> ! {
     let mach = mach();
     loop {
@@ -335,6 +336,7 @@ pub fn scheduler() -> ! {
         // the picked process's context, valid until the switch completes.
         // Interrupts are masked across the switch.
         unsafe { crate::arch::switch(mach.sched_ctx.get(), ctx) };
+        crate::arch::splx(status);
 
         if let Some((stack, aspace, state)) = reap(pid) {
             if let Some(aspace) = aspace {
@@ -347,6 +349,5 @@ pub fn scheduler() -> ! {
                 fork_state_free(state);
             }
         }
-        crate::arch::splx(status);
     }
 }

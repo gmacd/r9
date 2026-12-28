@@ -1,17 +1,98 @@
-use super::file::walk_path;
+use super::file::{copy_path, on_raw_path};
 use super::*;
 use crate::chan::Chan;
+use crate::dev::PATH_MAX;
 use crate::proc::{Image, MAX_ARGS};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The bytes of one (pointer, length) argument pair in user memory.
 const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
 
-/// The file an exec loads, read through its device.  The Chan is the exec's own:
-/// no open with [`OEXEC`] gives one that is shared.
-impl Image for Chan {
+/// The most bytes of the first line of a script, with its newline.
+const LINE_MAX: usize = 256;
+
+/// What a script starts with.
+const SCRIPT_MARK: &[u8] = b"#!";
+
+/// The error string for a script whose first line names no interpreter, or one that
+/// is a script too.
+const ERR_BADHEADER: &str = "exec header invalid";
+
+/// The error string for more than [`MAX_ARGS`] arguments.
+const ERR_MANYARGS: &str = "too many arguments";
+
+/// The name of a script's interpreter, and the argument for it when there is one.
+type Interpreter<'a> = (&'a [u8], Option<&'a [u8]>);
+
+/// The file an exec loads, read through its device, and its first bytes, which
+/// tell a script from a program.  The Chan is the exec's own: no open with
+/// [`OEXEC`] gives one that is shared.
+struct Program {
+    chan: Arc<Chan>,
+    start: [u8; LINE_MAX],
+    len: usize,
+}
+
+impl Image for Program {
+    /// What is wholly in the first bytes comes from there, so a small program's
+    /// headers are not read twice.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        crate::dev::read(self, offset, buf)
+        let rest = usize::try_from(offset).ok().and_then(|at| self.start().get(at..));
+        match rest.and_then(|rest| rest.get(..buf.len())) {
+            Some(bytes) => {
+                buf.copy_from_slice(bytes);
+                Ok(buf.len())
+            }
+            None => crate::dev::read(&self.chan, offset, buf),
+        }
+    }
+}
+
+impl Program {
+    /// Open the file `path`, as it was given to the exec or in a script, and read its
+    /// first bytes: one read's worth, or for a script its first line.  This stops
+    /// between two reads for whatever would interrupt a sleep, as the load does.  It is
+    /// in the heap, since an exec may need two and a kernel stack is small.
+    #[inline(never)]
+    fn open(path: &[u8]) -> crate::Result<Box<Program>> {
+        let chan = on_raw_path(path, |ns, path| crate::namespace::lookup(ns, path, true))?;
+        let chan = crate::dev::open(chan, OEXEC)?;
+        let program = Program { chan, start: [0; LINE_MAX], len: 0 };
+        let mut program = Box::try_new(program).map_err(|_| crate::dev::ERR_NOMEM)?;
+        while program.len < LINE_MAX {
+            let room = &mut program.start[program.len..];
+            let n = crate::dev::read(&program.chan, program.len as u64, room)?.min(room.len());
+            crate::proc::check_interrupted()?;
+            program.len += n;
+            let start = program.start();
+            let may_be_script = start.iter().zip(SCRIPT_MARK).all(|(byte, mark)| byte == mark);
+            if n == 0 || !may_be_script || start.contains(&b'\n') {
+                break;
+            }
+        }
+        Ok(program)
+    }
+
+    /// The first bytes of the file.
+    fn start(&self) -> &[u8] {
+        &self.start[..self.len]
+    }
+
+    /// What the first line of a script names, or `None` for a file that is no script.
+    /// Blanks may come before, between and after the two words.  A third is refused.
+    fn interpreter(&self) -> crate::Result<Option<Interpreter<'_>>> {
+        let Some(rest) = self.start().strip_prefix(SCRIPT_MARK) else {
+            return Ok(None);
+        };
+        let end = rest.iter().position(|&byte| byte == b'\n').ok_or(ERR_BADHEADER)?;
+        let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+        let mut words = rest[..end].split(is_blank).filter(|word| !word.is_empty());
+        match (words.next(), words.next(), words.next()) {
+            (Some(name), arg, None) => Ok(Some((name, arg))),
+            _ => Err(ERR_BADHEADER),
+        }
     }
 }
 
@@ -36,16 +117,17 @@ impl Image for Chan {
 /// with the old program.  Any failure before it returns [`ERR`] with the
 /// process's error string set and leaves the caller intact, its own address
 /// space loaded, and a new address space built before a failure is freed.
+///
+/// A file that starts with `#!` is a script, which the program its first line names
+/// runs, found by its path in the caller's name space and checked as any other.  That
+/// program's arguments are its name and the argument in the line, both as they are
+/// there, `path` as it was given, and then the caller's without the first, and the
+/// limits are for these.  The process takes the script's name.
 pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     if argc > MAX_ARGS as u64 {
-        return failed("too many arguments");
+        return failed(ERR_MANYARGS);
     }
-    let argc = argc as usize;
-    let chan = match walk_path(path, len).and_then(|chan| crate::dev::open(chan, OEXEC)) {
-        Ok(chan) => chan,
-        Err(err) => return failed(err),
-    };
-    let loaded = match load_exec(&chan, argv, argc) {
+    let (loaded, chan) = match load_path(path, len, argv, argc as usize) {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
     };
@@ -72,26 +154,64 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     unreachable!("exec entered the program")
 }
 
-/// Copy the caller's argument pairs and their bytes out of user memory, into
-/// heap buffers of this call's own, and build the new address space from them
-/// and the file.  The slices of the arguments are in the heap too, since
-/// [`MAX_ARGS`] of them are large for a stack.  The caller's address space is
-/// still loaded for the copies, which the checked copies read through.
-fn load_exec(chan: &Chan, argv: u64, argc: usize) -> crate::Result<crate::proc::Loaded> {
+/// Load the file the path at `path`, a pointer, and `len` its byte length names, or
+/// its interpreter, and give the Chan of the file with what was loaded.
+#[inline(never)]
+fn load_path(
+    path: u64,
+    len: u64,
+    argv: u64,
+    argc: usize,
+) -> crate::Result<(crate::proc::Loaded, Arc<Chan>)> {
+    let mut raw = [0u8; PATH_MAX];
+    let path = copy_path(path, len, &mut raw)?;
+    let file = Program::open(path)?;
+    let loaded = match file.interpreter()? {
+        None => load_exec(&file, core::iter::empty(), argv, argc)?,
+        Some((name, arg)) => {
+            let interpreter = Program::open(name)?;
+            if interpreter.start().starts_with(SCRIPT_MARK) {
+                return Err(ERR_BADHEADER);
+            }
+            let first = [Some(name), arg, Some(path)].into_iter().flatten();
+            load_exec(&interpreter, first, argv, argc)?
+        }
+    };
+    Ok((loaded, Arc::clone(&file.chan)))
+}
+
+/// Build a new address space from `file` and the arguments: `first`, in place of the
+/// caller's first when there are any, and then the caller's, whose pairs and bytes are
+/// copied out of user memory into heap buffers of this call's own.  The slices of the
+/// arguments are in the heap too, since [`MAX_ARGS`] of them are large for a stack.
+/// The caller's address space is still loaded for the copies, which the checked
+/// copies read through.
+fn load_exec<'a>(
+    file: &Program,
+    first: impl Iterator<Item = &'a [u8]> + Clone,
+    argv: u64,
+    argc: usize,
+) -> crate::Result<crate::proc::Loaded> {
+    let before = first.clone().count();
+    let given = before.min(1).min(argc)..argc;
+    if before + given.len() > MAX_ARGS {
+        return Err(ERR_MANYARGS);
+    }
     let mut pair_bytes = bounce_buffer(argc * PAIR_LEN)?;
     crate::umem::copy_in(argv as usize, &mut pair_bytes).map_err(|_| crate::dev::ERR_BADADDR)?;
     let mut total = 0usize;
-    for i in 0..argc {
+    for i in given.clone() {
         total = total.saturating_add(arg_len(&pair_bytes, i));
     }
-    if total > EXEC_ARGS_MAX {
+    if total.saturating_add(first.clone().map(<[u8]>::len).sum()) > EXEC_ARGS_MAX {
         return Err("too many argument bytes");
     }
     let mut args_buf = bounce_buffer(total)?;
     let mut args: Vec<&[u8]> = Vec::new();
-    args.try_reserve_exact(argc).map_err(|_| crate::dev::ERR_NOMEM)?;
+    args.try_reserve_exact(before + given.len()).map_err(|_| crate::dev::ERR_NOMEM)?;
+    args.extend(first);
     let mut rest = &mut args_buf[..];
-    for i in 0..argc {
+    for i in given {
         let pair = &pair_bytes[i * PAIR_LEN..];
         let ptr = usize::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
         let (arg, after) = rest.split_at_mut(arg_len(&pair_bytes, i));
@@ -99,7 +219,7 @@ fn load_exec(chan: &Chan, argv: u64, argc: usize) -> crate::Result<crate::proc::
         args.push(arg);
         rest = after;
     }
-    crate::proc::load_image(chan, &args)
+    crate::proc::load_image(file, &args)
 }
 
 /// The length of argument `i` in the copied pair bytes: the second u64 of

@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
+use crate::arch::Copied;
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{Perms, USTKTOP, UZERO};
 use crate::testalloc::{aside, unlimited};
@@ -37,17 +38,15 @@ fn with_space<R>(aspace: usize, f: impl FnOnce(&mut Space) -> R) -> Option<R> {
     SPACES.with(|spaces| spaces.borrow_mut().get_mut(&aspace).map(f))
 }
 
-/// Remember the new space `aspace`, with the pages `space` gives, unless there
-/// are no more to be had.
-pub(crate) fn make(aspace: usize, space: impl FnOnce() -> Space) -> bool {
+/// Remember the new, empty space `aspace`, unless there are no more to be had.
+pub(crate) fn make(aspace: usize) -> bool {
     let left = FREE_SPACES.get();
     if left == 0 {
         return false;
     }
     FREE_SPACES.set(left - 1);
     aside(|| {
-        let space = space();
-        SPACES.with(|spaces| spaces.borrow_mut().insert(aspace, space));
+        SPACES.with(|spaces| spaces.borrow_mut().insert(aspace, Space::new()));
     });
     true
 }
@@ -67,13 +66,6 @@ pub(crate) fn free(aspace: usize) {
 /// The pages of `aspace`.
 pub(crate) fn pages(aspace: usize) -> Space {
     unlimited(|| with_space(aspace, |space| space.clone()).unwrap_or_default())
-}
-
-/// The pages of `aspace` that it owns, which are what a copy of it has.
-pub(crate) fn own_pages(aspace: usize) -> Space {
-    let mut space = pages(aspace);
-    aside(|| space.retain(|_, page| page.shared.is_none()));
-    space
 }
 
 /// A page of shared memory.
@@ -152,6 +144,38 @@ pub(crate) fn map(aspace: usize, base: usize, len: usize, perms: Perms) -> bool 
         })
     };
     aside(|| with_space(aspace, map)).unwrap_or(false)
+}
+
+/// The pages one call of [`copy_pages`] copies.
+pub(crate) const COPY_PAGES: usize = 32;
+
+/// Copy up to [`COPY_PAGES`] pages of `from`, from `at` up, into `to`, as far as there
+/// are free ones.  Shared memory is left out, as the space doesn't own it.
+pub(crate) fn copy_pages(from: usize, to: usize, at: usize) -> Copied {
+    aside(|| {
+        SPACES.with(|spaces| {
+            let mut spaces = spaces.borrow_mut();
+            let next: Space = spaces[&from]
+                .range(at..)
+                .filter(|(_, page)| page.shared.is_none())
+                .take(COPY_PAGES)
+                .map(|(&va, page)| (va, page.clone()))
+                .collect();
+            let is_last = next.len() < COPY_PAGES;
+            let to = spaces.get_mut(&to).expect("the copy is this thread's");
+            let mut top = at;
+            for (va, page) in next {
+                let left = FREE_PAGES.get();
+                if left == 0 {
+                    return Copied::Failed;
+                }
+                FREE_PAGES.set(left - 1);
+                assert!(to.insert(va, page).is_none(), "a page copied twice");
+                top = va + PAGE_SIZE_4K;
+            }
+            if is_last { Copied::All } else { Copied::To(top) }
+        })
+    })
 }
 
 /// Unmap the pages of `[base, base + len)`, up to the first that is not mapped.

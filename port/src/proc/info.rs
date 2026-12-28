@@ -43,7 +43,7 @@ impl Args {
     fn push(&mut self, more: &[u8]) -> bool {
         let room = &mut self.bytes[self.len..];
         let fits = more.len() <= room.len();
-        let more = if fits { more } else { whole_chars(&more[..room.len()]) };
+        let more = cut(more, room.len());
         room[..more.len()].copy_from_slice(more);
         self.len += more.len();
         fits
@@ -54,6 +54,12 @@ impl Args {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
+}
+
+/// The first `max` of `bytes`, or up to three fewer when a character would be there only
+/// in part.  Fewer bytes than that are as they were.
+pub(crate) fn cut(bytes: &[u8], max: usize) -> &[u8] {
+    if bytes.len() > max { whole_chars(&bytes[..max]) } else { bytes }
 }
 
 /// `bytes` without the character at its end that is only there in part.

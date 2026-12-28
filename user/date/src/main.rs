@@ -8,10 +8,7 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-use libr9::Date;
-
-/// The file whose first number is the seconds since the epoch.
-const TIME: &str = "#c/time";
+use libr9::{Date, TIME};
 
 /// The program's main: the runtime's `_start` calls it.  The exit status is the last
 /// error reported.

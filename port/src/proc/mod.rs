@@ -99,7 +99,8 @@ mod sched;
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
 pub use exit::{check_interrupted, kill, user_died, wait};
-pub use fork::{kproc, rfork, uproc, uproc_args};
+pub use fork::{kproc, regroup, rfork, uproc, uproc_args};
+pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 
@@ -142,12 +143,12 @@ impl DeathReason {
         DeathReason { bytes: [0; DEATH_REASON_LEN], len: 0 }
     }
 
-    /// A reason from `bytes`, truncated to [`DEATH_REASON_LEN`].
+    /// A reason from `bytes`, cut at a whole character to [`DEATH_REASON_LEN`].
     pub fn from_bytes(bytes: &[u8]) -> DeathReason {
         let mut reason = DeathReason::new();
-        let len = bytes.len().min(DEATH_REASON_LEN);
-        reason.bytes[..len].copy_from_slice(&bytes[..len]);
-        reason.len = len;
+        let bytes = cut(bytes, DEATH_REASON_LEN);
+        reason.bytes[..bytes.len()].copy_from_slice(bytes);
+        reason.len = bytes.len();
         reason
     }
 

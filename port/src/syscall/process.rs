@@ -2,36 +2,42 @@ use super::*;
 
 /// End the running process with the message at `msg` as the reason its
 /// parent collects: `msg` is a pointer and `len` its byte length, and the
-/// kernel reads at most [`EXITS_MSG_LEN`] bytes of the message from user
-/// memory, so a longer message is truncated.  A length of zero is an
+/// kernel keeps at most [`EXITS_MSG_LEN`] bytes of the message, so a longer
+/// one is cut, at a whole character.  A length of zero is an
 /// empty message, which is success, whatever the pointer; a range that
 /// fails the checked user memory access ends the process with
 /// `sys: bad address`.  This never returns.
 pub(super) fn exits(msg: u64, len: u64) -> u64 {
-    if len == 0 {
-        crate::proc::user_died(crate::proc::DeathReason::default());
+    let mut buf = [0u8; EXITS_MSG_LEN + 1];
+    let len = len.min(buf.len() as u64) as usize;
+    let message = &mut buf[..len];
+    if len > 0 && crate::umem::copy_in(msg as usize, message).is_err() {
+        crate::proc::user_died(crate::proc::DeathReason::from_bytes(b"sys: bad address"));
     }
-    let len = len.min(EXITS_MSG_LEN as u64) as usize;
-    let mut buf = [0u8; EXITS_MSG_LEN];
-    let len = match crate::umem::copy_in(msg as usize, &mut buf[..len]) {
-        Ok(()) => len,
-        Err(_) => crate::proc::user_died(crate::proc::DeathReason::from_bytes(b"sys: bad address")),
-    };
-    crate::proc::user_died(crate::proc::DeathReason::from_bytes(&buf[..len]))
+    crate::proc::user_died(exits_reason(message))
+}
+
+/// The reason that a process ends with whose message for [`exits`] starts with `message`,
+/// which has a byte more than is kept if there is one.
+pub(super) fn exits_reason(message: &[u8]) -> crate::proc::DeathReason {
+    crate::proc::DeathReason::from_bytes(crate::proc::cut(message, EXITS_MSG_LEN))
 }
 
 /// Make a child of the running process with `flags`, from the machine's
 /// handle `frame` to the trap frame of this call, returning the child's
 /// pid, or [`ERR`] when the flags are not the ones [`rfork`] knows or the
-/// child cannot be made: on the second, everything made so far is freed.  With
-/// [`RFNOTEG`] alone it makes no child, and returns 0.
+/// child cannot be made: on the second, everything made so far is freed.  Without
+/// [`RFPROC`] it makes no child, changes the process's own groups, as
+/// [`regroup`](crate::proc::regroup) says, and returns 0.
 pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
     if !rfork_flags_ok(flags) {
         return failed("bad flags");
     }
     if flags & RFPROC == 0 {
-        crate::proc::note::start_group();
-        return 0;
+        return match crate::proc::regroup(flags) {
+            Ok(()) => 0,
+            Err(err) => failed(err),
+        };
     }
     match crate::proc::rfork(flags, frame) {
         Ok(pid) => pid as u64,
@@ -39,15 +45,16 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
     }
 }
 
-/// Whether `flags` names the calls [`rfork`] makes: [`RFNOTEG`] alone, or [`RFPROC`]
-/// set, and nothing but [`RFNOWAIT`], [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`],
-/// [`RFCNAMEG`], [`RFENVG`] and [`RFCENVG`] beside it, and for no group both
-/// its copy and its fresh start.
+/// Whether `flags` names the calls [`rfork`] makes: one or more of [`RFPROC`],
+/// [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
+/// [`RFCENVG`], with [`RFNOWAIT`] only beside [`RFPROC`], and for no group both its
+/// copy and its fresh start.
 pub(super) fn rfork_flags_ok(flags: u64) -> bool {
     const GROUPS: u64 = RFFDG | RFCFDG | RFNAMEG | RFCNAMEG | RFENVG | RFCENVG;
     let both = |copy, clean| flags & copy != 0 && flags & clean != 0;
-    let has_child = flags & RFPROC != 0 && flags & !(RFPROC | RFNOWAIT | RFNOTEG | GROUPS) == 0;
-    (has_child || flags == RFNOTEG)
+    let of_child = if flags & RFPROC != 0 { RFPROC | RFNOWAIT } else { 0 };
+    flags != 0
+        && flags & !(of_child | RFNOTEG | GROUPS) == 0
         && !both(RFFDG, RFCFDG)
         && !both(RFNAMEG, RFCNAMEG)
         && !both(RFENVG, RFCENVG)

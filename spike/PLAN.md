@@ -130,6 +130,34 @@ and this file is updated.
   the board.
 - No change to the order.
 
+### After M6 (2026-12-28)
+
+- M6 closed with eleven subtasks, some in several parts. r9 boots to an
+  `rc` prompt on the console: notes and the interrupt key, a terminal
+  line discipline in the kernel, `rc`, and every core command (`ls`,
+  `cat`, `echo`, `cp`, `mv`, `rm`, `mkdir`, `grep`, `sed`, `wc`, `ps`,
+  `kill`, `bind`, `mount`, `date`, `ed`). The checks `init` made are the
+  `selftest` program, which the boot check types at the prompt. The
+  build before the shell passed on the Pi 500+ over the header UART.
+- What the reviews taught: an independent reviewer who writes cases
+  from the reference sheet before reading the author's tests finds what
+  the author's tests cannot (`sed`, `ed`, `rc`); the local model's
+  `sed` passed its own gate and was mostly rewritten, so it no longer
+  implements at that size; two branches can each be right and their
+  merge wrong (the `rfork n` check), so the gate runs on the merged
+  tree; moving a check can weaken it without deleting it (T10).
+- M7 planned in `milestones/M7.md`: first the programs a user misses in
+  the first minute, then virtio-blk, a disk file system of r9's own
+  (decision 22) with a host tool, its server, and SD on the Pi 4.
+- Copy on write and shared text (S-7, S-20, S-21) stay before M8. The
+  other session's work in `r9-spike1-segments` is in that area and is
+  not merged; M8's plan waits for it.
+- M8 gains notes from M6: what holds only on one CPU in the fork copy,
+  the console's single caller, and the one-CPU halt path of `init`.
+- M12 gains: a paste on a real UART, an interactive session on the
+  board, and the shell's typed boot check through `netboot --expect`.
+- No change to the order.
+
 ### M9's screen (2026-12-27)
 
 - Started early, beside M5, on `spike/m9-screen`: `milestones/M9.md`. Drawing

@@ -6,7 +6,7 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 log=$(mktemp)
-limit=${BOOT_TIMEOUT:-30}
+limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt) || exit 1
 set -- $args

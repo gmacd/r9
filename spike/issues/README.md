@@ -54,7 +54,9 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-20 | Large address spaces mask interrupts, and cannot fork | unassigned |
 | S-21 | Program text is not shared | unassigned |
 | S-22 | No exclusive create | unassigned |
-| S-23 | A kernel device's stat has no device letter and no permissions | unassigned |
+| S-23 | A kernel device's stat has no device letter and no permissions | done |
 | S-24 | A write tried again after a handled note: shared offsets, and a server saying `interrupted` | unassigned |
-| S-25 | A seek cannot be from the end of a file | unassigned |
+| S-25 | A seek cannot be from the end of a file | done |
 | S-26 | Console echo can show the wrong thing (dropped echo and ^U, split characters, polling) | unassigned |
+| S-27 | What an interactive session lacks: history, a profile, users, a key to stop a program that ignores interrupts | unassigned |
+| S-28 | Left in rc and init: a note just before a read is seen a line late; two ^C within 10 ms count as one; init's failed fork and wait paths are untested | unassigned |

@@ -73,7 +73,9 @@ pub fn check(screen: &Screen) {
         let is_it = |number: &u32| read_file(&format!("/mnt/{number}/label")) == label.as_bytes();
         (1..=3).find(is_it).map(|number| format!("/mnt/{number}/wctl"))
     };
-    let Some(wctl) = numbered("stripes\n") else { libr9::exits("init: no window has the label") };
+    let Some(wctl) = numbered("stripes\n") else {
+        libr9::exits("selftest: no window has the label")
+    };
     write_file(&wctl, b"move 60 60");
     write_file(&wctl, b"top");
     expect(read_file(&wctl) == b"60 60 200 120 visible\n", "wctl");
@@ -116,7 +118,7 @@ fn stop() {
 /// `is_far` the program cannot attach the window's memory, as on another machine.
 fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
     let (Ok((go, wait)), Ok((done, say))) = (File::pipe(), File::pipe()) else {
-        libr9::exits("init: no pipe")
+        libr9::exits("selftest: no pipe")
     };
     match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
         Ok(Forked::Parent(_)) => Holder { go, done },

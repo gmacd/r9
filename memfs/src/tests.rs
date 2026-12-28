@@ -144,6 +144,13 @@ impl Client {
         }
     }
 
+    fn mtime(&mut self, fid: u32) -> u32 {
+        match R::decode(&self.ask(T::Stat { fid })).unwrap().1 {
+            R::Stat { stat } => stat.mtime,
+            reply => panic!("{reply:?}"),
+        }
+    }
+
     /// The names in the directory `fid`, open, read `count` bytes at a time from
     /// the start.
     fn list(&mut self, fid: u32, count: u32) -> Vec<String> {
@@ -546,7 +553,7 @@ fn a_wstat_renames_cuts_and_sets_permissions() {
     client.refused(wstat(Stat { name: "a/b", length: 0, ..KEEP }), ERR_BADNAME);
     client.refused(wstat(Stat { mode: DMDIR | 0o755, name: "i", ..KEEP }), ERR_BADMODE);
     let others = [
-        Stat { mtime: 1, length: 0, ..KEEP },
+        Stat { atime: 1, mtime: 1, length: 0, ..KEEP },
         Stat { gid: "sys", ..KEEP },
         Stat { qid: Qid::default(), ..KEEP },
     ];
@@ -554,6 +561,28 @@ fn a_wstat_renames_cuts_and_sets_permissions() {
         client.refused(wstat(stat), ERR_FIXED);
     }
     assert_eq!(client.stat(2), before);
+}
+
+#[test]
+fn a_wstat_sets_the_time_of_a_file_and_nothing_else() {
+    let mut client = Client::new();
+    client.file("f", b"some data");
+    client.walk(0, 1, &["f"]);
+    client.create(2, "d", DMDIR | 0o755, OREAD);
+    const KEEP: Stat<'static> = Stat::unchanged();
+    for fid in [0, 1, 2] {
+        let before = client.stat(fid);
+        assert_eq!(client.mtime(fid), 0);
+        for mtime in [240_598_232, 0, u32::MAX - 1] {
+            client.ok(T::Wstat { fid, stat: Stat { mtime, ..KEEP } });
+            assert_eq!((client.mtime(fid), client.stat(fid)), (mtime, before.clone()));
+        }
+        client.ok(T::Wstat { fid, stat: KEEP });
+        assert_eq!(client.mtime(fid), u32::MAX - 1);
+    }
+    let stat = Stat { mtime: 5, name: "a/b", ..KEEP };
+    client.refused(T::Wstat { fid: 1, stat }, ERR_BADNAME);
+    assert_eq!(client.mtime(1), u32::MAX - 1);
 }
 
 #[test]

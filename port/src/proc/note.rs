@@ -137,8 +137,7 @@ impl Note {
     /// The status of a process that dies of the note, cut at a whole character when
     /// the note is longer than a status.
     fn reason(&self) -> DeathReason {
-        let text = core::str::from_utf8(self.as_bytes()).unwrap_or("");
-        DeathReason::from_bytes(&text.as_bytes()[..text.floor_char_boundary(DEATH_REASON_LEN)])
+        DeathReason::from_bytes(self.as_bytes())
     }
 }
 
@@ -324,16 +323,6 @@ fn post_to_all(
 /// which is in none.
 pub fn group(pid: Pid) -> crate::Result<usize> {
     info::with_live(pid, |proc| Ok(proc.note_group))
-}
-
-/// Make the running process the first of a new note group.
-pub fn start_group() {
-    let me = up().expect("note: no process runs");
-    with_table(|table| {
-        let group = table.new_note_group();
-        let idx = table.slot_of(me).expect("note: process has no slot");
-        table.procs[idx].note_group = group;
-    })
 }
 
 /// Have the notes of the running process go to the user address `handler`, or do

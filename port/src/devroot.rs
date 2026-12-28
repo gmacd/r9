@@ -1,6 +1,6 @@
-//! The root of the tree: the fixed read-only `/`.  The root holds nine
+//! The root of the tree: the fixed read-only `/`.  The root holds ten
 //! directories — `/dev`, `/boot`, `/bin`, `/tmp`, `/env`, `/proc`, `/fd`,
-//! `/srv` and `/mnt` — all empty but `/boot`, which serves the boot archive
+//! `/srv`, `/mnt` and `/rc` — all empty but `/boot`, which serves the boot archive
 //! [`set_boot`] sets; the name space binds the other devices onto them.
 //! The archive's files are read-only, and its directories are the ones the
 //! entry paths imply.
@@ -20,10 +20,10 @@ use crate::syscall::{OEXEC, OREAD};
 /// The root device.
 pub struct Devroot;
 
-/// The nine directories of the root, by the qid the root gives them and
+/// The ten directories of the root, by the qid the root gives them and
 /// their names: the one list the walk, the stat and the directory read
 /// share.
-const ROOT_CHILDREN: [(Qid, &str); 9] = [
+const ROOT_CHILDREN: [(Qid, &str); 10] = [
     (dir(1), "dev"),
     (dir(2), "boot"),
     (dir(3), "bin"),
@@ -33,6 +33,7 @@ const ROOT_CHILDREN: [(Qid, &str); 9] = [
     (dir(7), "fd"),
     (dir(8), "srv"),
     (dir(9), "mnt"),
+    (dir(10), "rc"),
 ];
 
 /// The qid path number of `/boot` in [`ROOT_CHILDREN`].
@@ -119,6 +120,15 @@ impl Dev for Devroot {
             Place::BootFile(path, data) => (text(last_component(path))?, data.len() as u64),
         };
         dev::record_with_len(dev::ROOT, chan.qid(), name, length).encode(buf)
+    }
+
+    /// The archive's files are read or run.
+    fn perm(&self, _qid: Qid) -> u32 {
+        0o555
+    }
+
+    fn length(&self, chan: &Chan) -> crate::Result<u64> {
+        dev::length_in_stat(self, chan)
     }
 
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
@@ -220,12 +230,12 @@ mod tests {
     use std::sync::OnceLock;
     use std::vec::Vec;
 
-    /// The root holds the nine directories and nothing else, and a walk
+    /// The root holds the ten directories and nothing else, and a walk
     /// into any of them gives its directory qid: the console serves the
     /// `dev` directory's files through the name space, and the root
     /// serves the rest, all of them empty.
     #[test]
-    fn the_root_holds_nine_directories() {
+    fn the_root_holds_ten_directories() {
         let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
         for (name, path) in [
             ("dev", 1u64),
@@ -237,6 +247,7 @@ mod tests {
             ("fd", 7),
             ("srv", 8),
             ("mnt", 9),
+            ("rc", 10),
         ] {
             let Node { qid, .. } = Devroot.walk(&root, name.as_bytes()).expect("the root holds it");
             assert_eq!(qid, dir(path));
@@ -359,6 +370,32 @@ mod tests {
         bind(b"/tmp", b"/boot/bin");
         assert!(names(&ns, b"/boot/bin").is_empty());
         assert!(lookup(&ns, b"/boot/bin/echo", true).is_err());
+        set_boot(&[]);
+    }
+
+    /// A directory of the archive may have the name of one above it or beside it, and each
+    /// has its own files.
+    #[test]
+    fn boot_directories_of_one_name_are_apart() {
+        let _lock = crate::proc::lock_for_test();
+        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+        let entries: [(&str, &[u8]); 5] = [
+            ("bin/rc", b"program"),
+            ("rc/bin/lc", b"script"),
+            ("rc/lib/profile", b"profile"),
+            ("lib/motd", b"motd"),
+            ("rc/bin/rc/bin", b"deep"),
+        ];
+        set_test_boot(&IMAGE, &entries);
+        let ns = Nspace::new();
+        assert_eq!(names(&ns, b"/boot"), ["bin", "rc", "lib"]);
+        assert_eq!(names(&ns, b"/boot/bin"), ["rc"]);
+        assert_eq!(names(&ns, b"/boot/rc"), ["bin", "lib"]);
+        assert_eq!(names(&ns, b"/boot/rc/bin"), ["lc", "rc"]);
+        assert_eq!(names(&ns, b"/boot/rc/lib"), ["profile"]);
+        assert_eq!(names(&ns, b"/boot/lib"), ["motd"]);
+        assert_eq!(contents(&ns, b"/boot/bin/rc"), b"program");
+        assert_eq!(contents(&ns, b"/boot/rc/bin/rc/bin"), b"deep");
         set_boot(&[]);
     }
 

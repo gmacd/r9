@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "basename"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "bind"
 version = "0.1.0"
 dependencies = [
@@ -95,7 +102,6 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "libr9",
- "memfs",
 ]
 
 [[package]]
@@ -116,6 +122,13 @@ dependencies = [
 
 [[package]]
 name = "ls"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "mc"
 version = "0.1.0"
 dependencies = [
  "libr9",
@@ -154,7 +167,21 @@ name = "ninep"
 version = "0.1.0"
 
 [[package]]
+name = "pbd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "ps"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "pwd"
 version = "0.1.0"
 dependencies = [
  "libr9",
@@ -166,6 +193,18 @@ version = "0.1.0"
 dependencies = [
  "libr9",
  "memfs",
+]
+
+[[package]]
+name = "rc"
+version = "0.1.0"
+
+[[package]]
+name = "rc-cmd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "rc",
 ]
 
 [[package]]
@@ -199,6 +238,42 @@ version = "0.1.0"
 dependencies = [
  "libr9",
  "sed",
+]
+
+[[package]]
+name = "selftest"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "memfs",
+]
+
+[[package]]
+name = "sleep"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "tee"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "test"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
+name = "touch"
+version = "0.1.0"
+dependencies = [
+ "libr9",
 ]
 
 [[package]]

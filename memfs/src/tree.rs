@@ -40,7 +40,7 @@ pub(crate) const ERR_NOTEMPTY: &str = "directory not empty";
 pub(crate) const ERR_ROOT: &str = "cannot change the root";
 pub(crate) const ERR_BADNAME: &str = "bad file name";
 pub(crate) const ERR_BADMODE: &str = "mode bits not supported";
-pub(crate) const ERR_FIXED: &str = "only name, mode and length can change";
+pub(crate) const ERR_FIXED: &str = "only name, mode, mtime and length can change";
 pub(crate) const ERR_FILEMAX: &str = "file too large";
 
 /// What a file holds: its bytes, or the files of a directory from the oldest to
@@ -57,6 +57,7 @@ struct Node {
     parent: Option<Id>,
     mode: u32,
     version: u32,
+    mtime: u32,
     opens: usize,
     body: Body,
 }
@@ -129,7 +130,7 @@ impl Tree {
         let name = new_name(name)?;
         let is_dir = mode & DMDIR != 0;
         let body = if is_dir { Body::Dir(Vec::new()) } else { Body::File(Vec::new()) };
-        let node = Node { name, parent: Some(dir), mode, version: 0, opens: 0, body };
+        let node = Node { name, parent: Some(dir), mode, version: 0, mtime: 0, opens: 0, body };
         self.nodes.reserve()?;
         self.budget.take(node.cost())?;
         self.last += 1;
@@ -167,7 +168,7 @@ impl Tree {
             qid: self.qid(id)?,
             mode: node.mode,
             atime: 0,
-            mtime: 0,
+            mtime: node.mtime,
             length: node.bytes().map_or(0, |bytes| bytes.len() as u64),
             name: &node.name,
             uid: OWNER,
@@ -329,12 +330,13 @@ impl Tree {
     }
 
     /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the
-    /// permissions, and the length of a file.  Any other is refused, and then
+    /// permissions, the time of the last write, and the length of a file.  Any other is refused, and then
     /// nothing changes.  A file that has been removed has no name to change.
     pub(crate) fn wstat(&mut self, id: Id, wanted: &Stat<'_>) -> Result<(), &'static str> {
         const KEEP: Stat<'static> = Stat::unchanged();
         let node = self.node(id)?;
-        let allowed = Stat { name: wanted.name, mode: wanted.mode, length: wanted.length, ..KEEP };
+        let Stat { name, mode, mtime, length, .. } = *wanted;
+        let allowed = Stat { name, mode, mtime, length, ..KEEP };
         if *wanted != allowed {
             return Err(ERR_FIXED);
         }
@@ -362,6 +364,9 @@ impl Tree {
         }
         if wanted.mode != KEEP.mode {
             node.mode = wanted.mode;
+        }
+        if wanted.mtime != KEEP.mtime {
+            node.mtime = wanted.mtime;
         }
         Ok(())
     }

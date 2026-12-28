@@ -2,16 +2,16 @@ use super::*;
 use alloc::string::String;
 
 mod exec;
+mod groups;
 mod interrupt;
 mod mount;
 mod notes;
+mod scripts;
 mod states;
 
-/// Only [`RFPROC`], and [`RFNOTEG`] alone, name the calls [`rfork`] makes, and
-/// [`RFNOWAIT`], [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
-/// [`RFCENVG`] may come beside it: no flags at all, [`RFNOWAIT`] alone, [`RFPROC`] with any other
-/// flag beside it, and [`RFNAMEG`] with [`RFCNAMEG`] or [`RFENVG`] with
-/// [`RFCENVG`] are refused.
+/// The flags of the groups name a call with [`RFPROC`] and without, but not both
+/// flags of one group, and [`RFNOWAIT`] only with it.  No flags at all and any other
+/// flag, such as Plan 9's `RFMEM` and `RFNOMNT`, are refused.
 #[test]
 fn rfork_flags_take_rfork_and_the_group_flags() {
     assert!(rfork_flags_ok(RFPROC));
@@ -28,11 +28,16 @@ fn rfork_flags_take_rfork_and_the_group_flags() {
     assert!(!rfork_flags_ok(RFNOWAIT));
     assert!(rfork_flags_ok(RFPROC | RFNOTEG | RFFDG));
     assert!(rfork_flags_ok(RFNOTEG));
-    assert!(!rfork_flags_ok(RFNOTEG | RFFDG));
-    assert!(!rfork_flags_ok(RFPROC | (1 << 5)));
-    assert!(!rfork_flags_ok(RFPROC | RFFDG | RFCFDG));
-    assert!(!rfork_flags_ok(RFPROC | RFENVG | RFCENVG));
-    assert!(!rfork_flags_ok(RFPROC | RFNAMEG | RFCNAMEG));
+    assert!(rfork_flags_ok(RFNOTEG | RFFDG | RFCNAMEG | RFENVG));
+    for proc in [0, RFPROC] {
+        for flag in [RFFDG, RFCFDG, RFNAMEG, RFCNAMEG, RFENVG, RFCENVG] {
+            assert!(rfork_flags_ok(proc | flag));
+            assert_eq!(rfork_flags_ok(proc | flag | RFNOWAIT), proc != 0);
+        }
+        for other in [RFFDG | RFCFDG, RFENVG | RFCENVG, RFNAMEG | RFCNAMEG, 1 << 5, 1 << 14] {
+            assert!(!rfork_flags_ok(proc | other));
+        }
+    }
     assert!(!rfork_flags_ok(u64::MAX));
 }
 
@@ -59,6 +64,27 @@ fn await_message_is_pid_space_reason() {
     assert!(msg.starts_with(b"1234567890 "));
 }
 
+/// A message for `exits` that is too long is cut at a whole character, and one that is not
+/// is kept as it is, text or none.
+#[test]
+fn exits_messages_are_cut_at_a_character() {
+    let long = |len: usize, end: &str| ["x".repeat(len).as_str(), end].concat().into_bytes();
+    for (message, len) in [
+        (long(63, "é"), 63),
+        (long(62, "é"), 64),
+        (long(61, "€€"), 64),
+        (long(62, "€"), 62),
+        (long(100, ""), 64),
+        (long(63, "\u{10348}"), 63),
+        (b"\xc3".to_vec(), 1),
+        (b"\xff".repeat(70), 64),
+        (Vec::new(), 0),
+    ] {
+        let reason = exits_reason(&message[..message.len().min(EXITS_MSG_LEN + 1)]);
+        assert_eq!(reason.as_bytes(), &message[..len]);
+    }
+}
+
 /// A wait message that does not fit in the buffer is refused, so the
 /// call returns -1 rather than write part of it.
 #[test]
@@ -68,25 +94,25 @@ fn await_message_that_does_not_fit_is_refused() {
     assert_eq!(format_await(5, &reason, &mut msg), None);
 }
 
-/// A seek sets the offset from where [`SEEK_SET`] says, moves it by
-/// the signed [`SEEK_CUR`] offset and refuses to go before the start
-/// or to overflow the offset, and fails for a negative [`SEEK_SET`]
-/// offset and for any other whence, the end of a file having no
-/// length to measure from.
+/// A seek counts the signed offset from the start, the current offset or the end,
+/// refuses to go before the start or to overflow, and fails for any other whence.
 #[test]
 fn seek_moves_from_where_whence_says() {
-    assert_eq!(seek_from(10, 3, SEEK_SET), Ok(3));
-    assert_eq!(seek_from(10, 0, SEEK_SET), Ok(0));
-    assert_eq!(seek_from(10, 2, SEEK_CUR), Ok(12));
-    assert_eq!(seek_from(10, -2, SEEK_CUR), Ok(8));
-    assert_eq!(seek_from(10, 0, SEEK_CUR), Ok(10));
+    assert_eq!(seek_from(10, 100, 3, SEEK_SET), Ok(3));
+    assert_eq!(seek_from(10, 100, 0, SEEK_SET), Ok(0));
+    assert_eq!(seek_from(10, 100, 2, SEEK_CUR), Ok(12));
+    assert_eq!(seek_from(10, 100, -2, SEEK_CUR), Ok(8));
+    assert_eq!(seek_from(10, 100, 0, SEEK_CUR), Ok(10));
 
-    assert_eq!(seek_from(10, -1, SEEK_SET), Err(crate::dev::ERR_BADARG));
-    assert_eq!(seek_from(0, -1, SEEK_CUR), Err(crate::dev::ERR_BADARG));
-    assert_eq!(seek_from(0, i64::MIN, SEEK_CUR), Err(crate::dev::ERR_BADARG));
-    assert_eq!(seek_from(u64::MAX, 1, SEEK_CUR), Err(crate::dev::ERR_BADARG));
-    assert_eq!(seek_from(10, 0, SEEK_END), Err(crate::dev::ERR_UNSUPPORTED));
-    assert_eq!(seek_from(10, 0, 9), Err(crate::dev::ERR_BADARG));
+    assert_eq!(seek_from(10, 100, -1, SEEK_SET), Err(crate::dev::ERR_BADARG));
+    assert_eq!(seek_from(0, 100, -1, SEEK_CUR), Err(crate::dev::ERR_BADARG));
+    assert_eq!(seek_from(0, 100, i64::MIN, SEEK_CUR), Err(crate::dev::ERR_BADARG));
+    assert_eq!(seek_from(u64::MAX, 100, 1, SEEK_CUR), Err(crate::dev::ERR_BADARG));
+    assert_eq!(seek_from(10, 100, 0, SEEK_END), Ok(100));
+    assert_eq!(seek_from(10, 100, 5, SEEK_END), Ok(105));
+    assert_eq!(seek_from(10, 100, -100, SEEK_END), Ok(0));
+    assert_eq!(seek_from(10, 100, -101, SEEK_END), Err(crate::dev::ERR_BADARG));
+    assert_eq!(seek_from(10, 100, 0, 9), Err(crate::dev::ERR_BADARG));
 }
 
 /// A read or write request longer than the kernel buffer is a short
@@ -482,6 +508,74 @@ fn stat_names_the_last_element_of_the_path() {
         assert_eq!(names_in(&page[512..512 + n as usize]), [name]);
         assert_eq!(path_call(&mut page, STATH, path, [buf, n - 1]), ERR);
     }
+}
+
+/// A file of the kernel's has its device's letter as its type and no number, and a
+/// mode that says what can be done with it, in its stat and in its directory.
+#[test]
+fn a_kernel_file_says_its_device_and_what_can_be_done() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(2048);
+    let _fdg = current_process_with(0, &mut page);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OREAD, 0]), 0);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [OWRITE, 0]), 1);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/null", [ORDWR, 0]), 2);
+    assert_eq!(path_call(&mut page, CREATE, b"/env/v", [OWRITE, 0]), 3);
+    let own = |name| std::format!("/proc/{}/{name}", crate::proc::up().expect("it runs"));
+    let dir = |mode| ninep::DMDIR | mode;
+    let at = page.as_mut_ptr() as u64 + 512;
+    for (path, letter, mode) in [
+        ("/", b'r', dir(0o555)),
+        ("/tmp", b'r', dir(0o555)),
+        ("/dev", b'c', dir(0o555)),
+        ("/dev/cons", b'c', 0o666),
+        ("/env", b'e', dir(0o777)),
+        ("/env/v", b'e', 0o666),
+        ("/fd", b'd', dir(0o555)),
+        ("/fd/0", b'd', 0o400),
+        ("/fd/1", b'd', 0o200),
+        ("/fd/2", b'd', 0o600),
+        ("/fd/1ctl", b'd', 0o400),
+        ("/srv", b's', dir(0o777)),
+        ("/proc", b'p', dir(0o555)),
+        (&own(""), b'p', dir(0o555)),
+        (&own("status"), b'p', 0o444),
+        (&own("note"), b'p', 0o222),
+        ("#w/wdctl", b'w', 0o666),
+        ("#$/pci", b'$', dir(0o555)),
+        ("#f/fb", b'f', 0),
+    ] {
+        let n = path_call(&mut page, STATH, path.as_bytes(), [at, 512]);
+        let stat = ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record");
+        assert_eq!((stat.ty, stat.dev, stat.mode), (letter.into(), 0, mode), "{path}");
+        let is_listed = path.rsplit_once('/').is_some_and(|(dir, _)| dir == "/dev" || dir == "/fd");
+        if is_listed {
+            let (dir, name) = path.rsplit_once('/').expect("a directory");
+            let fd = path_call(&mut page, OPEN, dir.as_bytes(), [OREAD, 0]);
+            let n = dispatch(PREAD, [fd, at, 1536, 0, 0, 0], 0);
+            assert_eq!(dispatch(CLOSE, [fd, 0, 0, 0, 0, 0], 0), 0);
+            let mut left = &page[512..512 + n as usize];
+            let mut entry = ninep::Stat::decode(left).expect("a record");
+            while entry.name != name {
+                left = &left[ninep::record_len(left).expect("a size")..];
+                entry = ninep::Stat::decode(left).expect("a record");
+            }
+            assert_eq!((entry.ty, entry.dev, entry.mode), (letter.into(), 0, mode), "{path}");
+        }
+    }
+    let posted = |page: &mut UserPage| {
+        let n = path_call(page, STATH, b"/srv/kernel-file", [at, 512]);
+        ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record").mode
+    };
+    let post = path_call(&mut page, CREATE, b"/srv/kernel-file", [OWRITE | ORCLOSE, 0]);
+    assert_eq!(posted(&mut page), 0);
+    assert_eq!(write_call(&mut page, post, b"0"), 1);
+    assert_eq!(posted(&mut page), 0o444);
+    assert_eq!(dispatch(CLOSE, [post, 0, 0, 0, 0, 0], 0), 0);
+    assert_eq!(dispatch(PIPE, [at, 0, 0, 0, 0, 0], 0), 0);
+    let n = dispatch(FSTAT, [4, at, 512, 0, 0, 0], 0);
+    let stat = ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record");
+    assert_eq!((stat.ty, stat.mode), (b'|'.into(), 0o600));
 }
 
 /// The `unmount` call takes away the member its first path names, crossed as

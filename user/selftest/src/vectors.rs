@@ -26,7 +26,7 @@ const SOON_MS: u64 = 2;
 const NOTED: u64 = 101;
 const REPLACED: u64 = 102;
 
-/// The argument with which init only does [`check_new`].
+/// The argument with which the program only does [`check_new`].
 pub const NEW: &str = "vectors";
 
 /// Where the rounding mode is in the control register.
@@ -177,7 +177,7 @@ fn child(work: impl FnOnce() -> &'static str) {
 fn collect() {
     let status = libr9::wait().unwrap_or_else(|err| libr9::fail("wait", err)).status;
     if !status.is_empty() {
-        libr9::eprintln!("init: vectors: {status}");
+        libr9::eprintln!("selftest: vectors: {status}");
     }
     expect(status.is_empty(), "a check of vectors failed");
 }
@@ -243,7 +243,7 @@ fn check_note() {
 fn check_exec() {
     child(|| {
         Registers::filled(REPLACED).hold(1, SLEEP, 0);
-        libr9::exec("/boot/bin/init", &[NEW]);
+        libr9::exec("/boot/bin/selftest", &[NEW]);
         "no exec"
     });
     collect();

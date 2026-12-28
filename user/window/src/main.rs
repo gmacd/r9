@@ -50,7 +50,7 @@ extern "C" fn main() {
 /// Put the files of the new window that `spec` describes in front of those in `/dev`, in
 /// a name space of this process's own.
 fn open_window(spec: &str) -> Result<(), Error> {
-    libr9::own_name_space()?;
+    libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
     let server = File::open(SERVER, libr9::ORDWR)?;
     libr9::path_mount(&server, "/dev", libr9::MBEFORE, Some(spec))
 }

@@ -1,6 +1,8 @@
 //! The checks of the file commands, one function for each.  Each works in `/tmp`,
 //! leaves nothing there, and prints a line when its command is well.
 
+mod tools;
+
 use alloc::{format, string::String, vec::Vec};
 
 use libr9::{Date, File, Forked, OwnedStat, Stat, path_stat};
@@ -20,6 +22,7 @@ pub fn check() {
     check_grep();
     check_sed();
     check_ed();
+    tools::check();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on
@@ -448,7 +451,7 @@ fn check_ls_columns() {
     prints("ls", &["-lF", "c"], &lines.concat());
     prints("ls", &["-ld", "c"], &long("d-rwxr-xr-x", 0, "c"));
 
-    let Ok(stat) = path_stat("c/m") else { libr9::exits("init: c/m is not there") };
+    let Ok(stat) = path_stat("c/m") else { libr9::exits("selftest: c/m is not there") };
     let qid = format!("({:016x} {} 80)", stat.qid.path, stat.qid.version);
     prints("ls", &["-dq", "c/m"], &format!("{qid} c/m\n"));
     let line = long("d-rwxr-xr-x", 0, "m");

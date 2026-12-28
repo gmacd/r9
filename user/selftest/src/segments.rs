@@ -1,4 +1,4 @@
-//! The checks of shared memory: segments of `#g`, attached by init and its children.
+//! The checks of shared memory: segments of `#g`, attached by the program and its children.
 
 use super::interrupt::{child, wait_asleep};
 use super::*;
@@ -24,11 +24,11 @@ pub fn check() {
     libr9::println!("segments: ok");
 }
 
-/// End init, saying that `what` went wrong, unless `is_right`.
+/// End the program, saying that `what` went wrong, unless `is_right`.
 fn expect(is_right: bool, what: &str) {
     if !is_right {
-        libr9::eprintln!("init: segments: {what}: {}", libr9::last_error());
-        libr9::exits("init: a check of segments failed");
+        libr9::eprintln!("selftest: segments: {what}: {}", libr9::last_error());
+        libr9::exits("selftest: a check of segments failed");
     }
 }
 
@@ -38,7 +38,9 @@ fn make(name: &str, size: usize) -> u64 {
     let dir = format!("#g/{name}");
     let made = libr9::create(&dir, libr9::OREAD | libr9::ORCLOSE, libr9::DMDIR);
     let ctl = libr9::open(&format!("{dir}/ctl"), libr9::OWRITE);
-    let (Some(made), Some(ctl)) = (made, ctl) else { libr9::exits("init: no segment was made") };
+    let (Some(made), Some(ctl)) = (made, ctl) else {
+        libr9::exits("selftest: no segment was made")
+    };
     expect(libr9::write_all(ctl, format!("size {size}").as_bytes()), "no size");
     expect(libr9::write(ctl, b"size 1").is_none(), "a second size");
     shut(ctl);
@@ -76,10 +78,10 @@ fn collect(status: &str) {
     expect(is_right && (!status.is_empty() || msg.is_some_and(|m| m.1.is_empty())), "a status");
 }
 
-/// A child writes where init reads, and the kernel copies to and from there.
+/// A child writes where its parent reads, and the kernel copies to and from there.
 fn check_shared() {
     let named = make("test", SIZE);
-    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("init: no attach") };
+    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("selftest: no attach") };
     expect((0..SIZE).all(|offset| load(at, offset) == 0), "the memory is not zero");
     store(at, 0, 1);
     child(0, || {
@@ -91,9 +93,9 @@ fn check_shared() {
     });
     collect("");
     let is_written = |offset| load(at, offset) == offset as u8 ^ 0x5a;
-    expect((0..SIZE).all(is_written), "init sees other memory");
+    expect((0..SIZE).all(is_written), "the parent sees other memory");
 
-    let Some((r, w)) = libr9::pipe() else { libr9::exits("init: a pipe was not made") };
+    let Some((r, w)) = libr9::pipe() else { libr9::exits("selftest: a pipe was not made") };
     // SAFETY: nothing else has the memory now, and the two slices are apart.
     let (from, to) = unsafe {
         (core::slice::from_raw_parts(at, 64), core::slice::from_raw_parts_mut(at.add(4096), 64))
@@ -111,7 +113,7 @@ fn check_shared() {
 /// when it asked for no more.
 fn check_apart() {
     let named = make("test", SIZE);
-    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("init: no attach") };
+    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("selftest: no attach") };
     store(at, 5, 55);
     child(0, || {
         let (true, Some(own)) = (libr9::segdetach(at), attach("test", libr9::OREAD)) else {
@@ -143,7 +145,7 @@ fn check_apart() {
 /// An exec and a kill let go of the memory, and those who still have it don't notice.
 fn check_ends() {
     let named = make("test", SIZE);
-    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("init: no attach") };
+    let Some(at) = attach("test", libr9::ORDWR) else { libr9::exits("selftest: no attach") };
     store(at, 9, 99);
     run("/boot/bin/echo", &["-n"], "");
     let pid = child(0, || {
@@ -159,15 +161,19 @@ fn check_ends() {
 /// The attached memory of the screen is what `/dev/fb` reads as, in the hidden buffer
 /// too.  Whoever attached it is the one that writes until it is detached, in a child too.
 pub fn check_screen(screen: &libr9::screen::Screen) {
-    let Some(fb) = libr9::open("/dev/fb", libr9::ORDWR) else { libr9::exits("init: no /dev/fb") };
-    let Some(at) = libr9::segattach(fb) else { libr9::exits("init: no attach of /dev/fb") };
-    let Some(ctl) = libr9::open("/dev/fbctl", libr9::ORDWR) else { libr9::exits("init: no fbctl") };
+    let Some(fb) = libr9::open("/dev/fb", libr9::ORDWR) else {
+        libr9::exits("selftest: no /dev/fb")
+    };
+    let Some(at) = libr9::segattach(fb) else { libr9::exits("selftest: no attach of /dev/fb") };
+    let Some(ctl) = libr9::open("/dev/fbctl", libr9::ORDWR) else {
+        libr9::exits("selftest: no fbctl")
+    };
     let hidden = || -> usize {
         let mut buf = [0; 120];
         let line =
             libr9::pread(ctl, &mut buf, 0).and_then(|n| core::str::from_utf8(&buf[..n]).ok());
         let start = line.and_then(|line| line.split_ascii_whitespace().last()?.parse().ok());
-        start.unwrap_or_else(|| libr9::exits("init: /dev/fbctl did not read as it should"))
+        start.unwrap_or_else(|| libr9::exits("selftest: /dev/fbctl did not read as it should"))
     };
     let last = screen.pitch * screen.height - 1;
     let reads = |value| {
@@ -216,12 +222,12 @@ fn check_many() {
     shut(made);
 }
 
-/// A big segment is made again and again.  The kernel checks when init has ended that
+/// A big segment is made again and again.  The kernel checks when all has ended that
 /// every page came back.
 fn check_freed() {
     for time in 0..TIMES {
         let named = make("big", BIG);
-        let Some(at) = attach("big", libr9::ORDWR) else { libr9::exits("init: no attach") };
+        let Some(at) = attach("big", libr9::ORDWR) else { libr9::exits("selftest: no attach") };
         shut(named);
         expect(load(at, BIG - 1) == 0, "the memory is not zero");
         store(at, BIG - 1, 1);

@@ -22,7 +22,7 @@ pub fn print(list: &List) -> Vec<u8> {
 /// environment.  It is one line of commands to the parser.
 pub fn print_function(name: &[u8], body: &List) -> Vec<u8> {
     let mut printer = Printer::default();
-    printer.function(name, body);
+    printer.function([name], body);
     printer.finish()
 }
 
@@ -40,6 +40,20 @@ pub fn print_assignment(name: &[u8], values: &[Vec<u8>]) -> Vec<u8> {
                 printer.string(value);
             }
             printer.put(b")");
+        }
+    }
+    printer.finish()
+}
+
+/// The text of a simple command with the words `words`, which stand for themselves.
+pub fn print_words(words: &[Vec<u8>]) -> Vec<u8> {
+    let mut printer = Printer::default();
+    for (index, word) in words.iter().enumerate() {
+        if index == 0 {
+            printer.name(word);
+        } else {
+            printer.put(b" ");
+            printer.string(word);
         }
     }
     printer.finish()
@@ -112,11 +126,18 @@ impl<'a> Printer<'a> {
         self.put(b"}");
     }
 
-    fn function(&mut self, name: &[u8], body: &'a List) {
-        self.put(b"fn ");
-        self.name(name);
+    fn function<'n>(&mut self, names: impl IntoIterator<Item = &'n [u8]>, body: &'a List) {
+        self.functions(names);
         self.put(b" ");
         self.block(body);
+    }
+
+    fn functions<'n>(&mut self, names: impl IntoIterator<Item = &'n [u8]>) {
+        self.put(b"fn");
+        for name in names {
+            self.put(b" ");
+            self.name(name);
+        }
     }
 
     fn command(&mut self, command: &'a Command) {
@@ -266,10 +287,11 @@ impl<'a> Printer<'a> {
                 self.start_line();
                 self.put(b"}");
             }
-            Command::Function { name, body } => self.function(name, body),
-            Command::RemoveFunction { name } => {
-                self.put(b"fn ");
-                self.name(name);
+            Command::Function { names, body } => {
+                self.function(names.iter().map(Vec::as_slice), body);
+            }
+            Command::RemoveFunction { names } => {
+                self.functions(names.iter().map(Vec::as_slice));
             }
         }
     }

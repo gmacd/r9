@@ -8,7 +8,9 @@ use crate::dev::{
     ERR_BADARG, ERR_BADCHAR, ERR_BADFD, ERR_BADPATH, ERR_LONGNAME, ERR_NOENT, ERR_NOMEM,
 };
 use crate::devmnt::ERR_HUNGUP;
-use crate::devmnt::tests::{REFUSED, assert_over, connection, listed, server, sessions};
+use crate::devmnt::tests::{
+    REFUSED, assert_over, connection, encoded, listed, server, sessions, stall_in_request,
+};
 use crate::namespace::{create, lookup};
 use crate::proc::{current_fds, current_ns, end_for_test, up};
 use crate::testalloc::without_allocation;
@@ -622,4 +624,85 @@ fn a_device_without_wstat_refuses() {
         failed_with(wstat_call(page, b"/none", &record, 52), ERR_NOENT);
         failed_with(wstat_call(page, b"", &record, 52), ERR_BADPATH);
     });
+}
+
+/// Seek descriptor `fd` to `offset` from the end.
+fn seek_end(fd: u64, offset: i64) -> u64 {
+    dispatch(SEEK, [fd, offset as u64, SEEK_END, 0, 0, 0], 0)
+}
+
+/// A seek from the end asks the server how long the file is, each time, and one that
+/// fails, for the server or for where it goes, leaves the offset.  A directory's
+/// server is not asked.
+#[test]
+fn a_seek_from_the_end_asks_the_server() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let fd = path_call(page, OPEN, b"/bin/f300", [ORDWR, 0]);
+        let dir = path_call(page, OPEN, b"/bin", [OREAD, 0]);
+        let answer = |length: Option<u64>| {
+            server(conn, |server| {
+                server.script = Some(std::boxed::Box::new(move |tag, request| {
+                    if !matches!(request, T::Stat { .. }) {
+                        return None;
+                    }
+                    let Some(length) = length else {
+                        return Some(encoded(tag, &R::Error { name: "the disk is broken" }));
+                    };
+                    let qid = crate::chan::Qid { path: 300, version: 0, ty: 0 };
+                    let stat = crate::dev::record_with_len(3, qid, "f300", length);
+                    Some(encoded(tag, &R::Stat { stat }))
+                }));
+            });
+        };
+        answer(Some(300));
+        assert_eq!(seek_end(fd, -10), 290);
+        let buf = page.as_mut_ptr() as u64;
+        assert_eq!(dispatch(PREAD, [fd, buf, 1000, u64::MAX, 0, 0], 0), 10);
+        failed_with(seek_end(fd, -301), ERR_BADARG);
+        answer(None);
+        failed_with(seek_end(fd, 0), "the disk is broken");
+        assert_eq!(dispatch(SEEK, [fd, 0, SEEK_CUR, 0, 0, 0], 0), 300);
+        answer(Some(u64::MAX));
+        failed_with(seek_end(fd, 1), ERR_BADARG);
+        answer(Some(1000));
+        assert_eq!(seek_end(fd, 5), 1005);
+
+        let asked = server(conn, |server| server.sent.len());
+        failed_with(seek_end(dir, 0), ERR_BADARG);
+        assert_eq!(server(conn, |server| server.sent.len()), asked);
+    });
+}
+
+/// A seek from the end that waits for the server is ended by a kill, and holds up no
+/// other seek of the same Chan meanwhile.
+#[test]
+fn a_seek_from_the_end_waits_with_no_lock() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let fd = path_call(page, OPEN, b"/bin/f300", [OREAD, 0]);
+        let chan = current_fds().expect("a group").get(fd).expect("it is open");
+        let me = up().expect("a process");
+        stall_in_request(conn, 0, move || {
+            assert_eq!(chan.seek(|at| Ok(at + 7)), Ok(7));
+            crate::proc::kill_for_test(me);
+        });
+        failed_with(seek_end(fd, 0), crate::dev::ERR_INTERRUPTED);
+        let chan = current_fds().expect("a group").get(fd).expect("it is open");
+        assert_eq!(chan.offset(), 7);
+    });
+}
+
+/// The kernel's own files that have a length are sought from the end too, and the
+/// others refuse.
+#[test]
+fn a_seek_from_the_end_of_a_kernel_file() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(256);
+    let _fdg = current_process_with(0, &mut page);
+    assert_eq!(path_call(&mut page, CREATE, b"/env/v", [ORDWR, 0]), 0);
+    assert_eq!(write_call(&mut page, 0, b"value"), 5);
+    assert_eq!(seek_end(0, -2), 3);
+    assert_eq!(path_call(&mut page, OPEN, b"/dev/cons", [ORDWR, 0]), 1);
+    failed_with(seek_end(1, 0), crate::dev::ERR_UNSUPPORTED);
 }
