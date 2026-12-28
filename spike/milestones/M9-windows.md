@@ -1,6 +1,6 @@
 # M9, second part: windows
 
-Status: approved 2026-12-28; T8 and T9 done. Follows T1 to T7 of `M9.md`.
+Status: approved 2026-12-28; T8 to T10 done. Follows T1 to T7 of `M9.md`.
 
 Result: several programs draw at once, each in its own window, without tearing.
 Windows overlap, and are moved and raised by writing to files, from the serial console
@@ -26,7 +26,7 @@ knows about windows.
 
 | Spec | Tree |
 |---|---|
-| none | a directory for each window, by number, for a control program or a script |
+| none | a directory for each window, by number, for a control program or a script. Mounted on `/mnt`, the third window is moved by `echo move 100 100 >/mnt/3/wctl` |
 | `new [-r x y width height] [-l label]` | makes a window, and shows its directory |
 
 A window's directory:
@@ -68,7 +68,7 @@ half a drawing.
 - The **server** answers 9P and composes. It is one loop, with no locks.
 - The **shower** flips. It is a client of the server like any other, with a file
   `frame` that only it can open. A read of `frame` is answered when the hidden buffer
-  holds something new. It then writes `flip` to the real `fbctl`, writes `shown` to
+  holds something new. That file is the tree of a spec of its own, `frame`. It then writes `flip` to the real `fbctl`, writes `shown` to
   `frame`, sleeps about 4 ms, and reads again.
 
 A program's `flip` is answered when its picture is on the screen, which paces it. The
@@ -104,9 +104,9 @@ smooth text can follow.
 | A program never flips, or writes nonsense in its segment | Only its own window shows it |
 | `wsys` dies | Every window's files fail and `/dev/fb` is free. A new `wsys` starts empty |
 | There is no memory for a window | The mount fails |
-| 32 requests wait at once | The next waits. Each window has one flip at most waiting |
+| 32 requests wait at once | The kernel sends no more, not even the shower's `shown`, which is what answers flips. So a window has one flip waiting at most, and there are 24 windows at most |
 
-Limits: 32 windows. A full-screen window at 1920x1080 takes 16.6 MB.
+Limits: 24 windows. A full-screen window at 1920x1080 takes 16.6 MB.
 
 ## What could spoil it
 

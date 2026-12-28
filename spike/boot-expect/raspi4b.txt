@@ -97,6 +97,7 @@ fbtext: ok
 fbflip: 30 frames
 flip: ok
 attached screen: ok
+windows: ok
 screentest: drew
 cons: pid ok
 cons: time ok

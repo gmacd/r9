@@ -7,7 +7,7 @@ use crate::area::{Damage, Rect};
 use crate::{Memory, PIXEL_LEN, Pictures};
 
 /// The most windows there are at once.
-pub const WINDOWS_MAX: usize = 32;
+pub const WINDOWS_MAX: usize = 24;
 
 /// The most pixels of a window, each way, and how far from the screen's corner one goes.
 const SIDE_MAX: i32 = 4096;
@@ -41,6 +41,9 @@ pub(crate) const ERR_NOHIDDEN: &str = "no hidden buffer";
 
 /// Where the picture goes: rows of pixels that are written and never read.
 pub trait Surface {
+    /// Get ready for the next frame, whose rows may be in other memory.
+    fn start(&mut self) {}
+
     /// The row `y`, which is on the screen.
     fn row(&mut self, y: usize) -> &mut [u32];
 }
@@ -354,6 +357,7 @@ impl<M: Memory> Desk<M> {
 
     /// Draw what changed in this frame and in the last one.
     pub fn compose(&mut self, surface: &mut impl Surface) {
+        surface.start();
         let mut both = self.damage.clone();
         both.add_all(&self.last_damage);
         for part in both.iter() {

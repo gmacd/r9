@@ -1,0 +1,207 @@
+//! The window system: `wsys` takes the screen, posts its files as `/srv/wsys`, and ends
+//! once that is done.  `window` runs a command in a window.  `mount /srv/wsys /mnt` gives
+//! a directory for each window, by its number, where `label` can be changed, and `wctl`
+//! takes `move x y`, `top`, `bottom`, `hide`, `unhide` and `delete`.
+//!
+//! Two processes stay.  The server answers all requests and draws the frames.  The other
+//! shows them: it reads one from the server's private file `frame` whenever something has
+//! changed, flips the screen, which may take until the display is done with the last
+//! frame, and says so.  When one of them ends the other does, and the screen is free.
+
+#![no_std]
+#![no_main]
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+
+use libr9::screen::Pixels;
+use libr9::{Error, File, Forked};
+use winfs::{Memory, Pictures, Server, Surface};
+
+const POSTED: &str = "/srv/wsys";
+
+/// The number of descriptors a process can have.
+const NFD: u64 = 64;
+
+/// How each process is forked: with its own copy of the descriptors, to close, a name
+/// space with no mounts, an empty environment, and no parent to wait for it.
+const DETACHED: u64 =
+    libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
+
+/// The least time between two frames, for a display that does not wait, and the time that
+/// programs get to draw after one, before the next is composed.
+const FRAME_NS: i64 = 16_000_000;
+const DRAW_MS: u64 = 4;
+
+/// The program's main: the runtime's `_start` calls it.  It takes no arguments.
+#[unsafe(no_mangle)]
+extern "C" fn main() {
+    let mut flags = libr9::flags();
+    if flags.next_flag().is_some() || flags.operands().next().is_some() {
+        libr9::usage("wsys")
+    }
+    let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    if let Err(err) = start(pixels) {
+        libr9::fail(POSTED, err)
+    }
+}
+
+/// Start both processes, and post the connection.
+fn start(pixels: Pixels) -> Result<(), Error> {
+    let (ours, theirs) = File::pipe()?;
+    if let Forked::Child = libr9::fork(DETACHED)? {
+        let ended = serve(theirs, pixels);
+        libr9::exits(ended.err().unwrap_or(""))
+    }
+    drop(theirs);
+    libr9::own_name_space()?;
+    libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("frame"))?;
+    let frames = File::open("/mnt/frame", libr9::ORDWR)?;
+    if let Forked::Child = libr9::fork(DETACHED)? {
+        keep_only(&[&[frames.fd()], &pixels.fds()[..]].concat());
+        let ended = show(&frames, &pixels);
+        libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
+    }
+    post(&ours)
+}
+
+/// Close every descriptor but those in `fds`.
+fn keep_only(fds: &[u64]) {
+    for other in (0..NFD).filter(|other| !fds.contains(other)) {
+        let _ = File::from_fd(other).close();
+    }
+}
+
+/// Post `connection`.  A file that could not be given the descriptor does not stay.
+fn post(connection: &File) -> Result<(), Error> {
+    let number = format!("{}", connection.fd());
+    let posted = File::create(POSTED, libr9::OWRITE, 0o600)?.write(number.as_bytes());
+    if posted.is_err() {
+        let _ = libr9::path_remove(POSTED);
+    }
+    posted
+}
+
+/// Show each frame, until the server ends.
+fn show(frames: &File, pixels: &Pixels) -> Result<(), Error> {
+    let mut last = 0;
+    let mut buf = [0; 32];
+    while frames.read(&mut buf)? != 0 {
+        pixels.show()?;
+        let left = FRAME_NS - (libr9::nsec() - last);
+        if left > 0 {
+            libr9::sleep(left as u64 / 1_000_000);
+        }
+        last = libr9::nsec();
+        frames.write(b"shown")?;
+        libr9::sleep(DRAW_MS);
+    }
+    Ok(())
+}
+
+/// Answer requests until the connection ends.  This must hold nothing that could keep a
+/// mount of its own files.
+fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
+    let _ = libr9::on_note(|note| note == libr9::NOTE_CLOSED_PIPE);
+    keep_only(&[&[connection.fd()], &pixels.fds()[..]].concat());
+    libr9::path_chdir("/").map_err(|_| "no root")?;
+    let pid = libr9::file_number("#c/pid").map_err(|_| "no pid")?;
+    let screen = pixels.screen();
+    let server = Server::new(Segments { pid, last: 0 }, screen.width, screen.height);
+    let read = |buf: &mut [u8]| connection.read(buf).ok();
+    winfs::serve(server, &mut Display(pixels), read, |buf| connection.write(buf).is_ok())
+}
+
+struct Display(Pixels);
+
+impl Surface for Display {
+    fn start(&mut self) {
+        let _ = self.0.find_hidden();
+    }
+
+    fn row(&mut self, y: usize) -> &mut [u32] {
+        self.0.row(y)
+    }
+}
+
+/// Makes segments with names no other process uses.
+struct Segments {
+    pid: u64,
+    last: u64,
+}
+
+/// A segment of the kernel, attached.
+struct Segment {
+    path: String,
+    /// The open directory, whose close removes the name.
+    name: Option<File>,
+    at: *mut u8,
+    len: usize,
+}
+
+impl Memory for Segments {
+    type Pictures = Segment;
+
+    fn make(&mut self, len: usize) -> Result<Segment, &'static str> {
+        self.last += 1;
+        let dir = format!("#g/wsys.{}.{}", self.pid, self.last);
+        make_segment(&dir, len).map_err(|_| "no memory for the window")
+    }
+}
+
+fn make_segment(dir: &str, len: usize) -> Result<Segment, Error> {
+    let name = File::create(dir, libr9::OREAD | libr9::ORCLOSE, libr9::DMDIR | 0o700)?;
+    File::open(&format!("{dir}/ctl"), libr9::OWRITE)?.write(format!("size {len}").as_bytes())?;
+    let path = format!("{dir}/data");
+    let data = File::open(&path, libr9::ORDWR)?;
+    let at = libr9::segattach(data.fd()).ok_or_else(libr9::last_error)?;
+    Ok(Segment { path, name: Some(name), at, len })
+}
+
+impl Segment {
+    /// The address of `len` bytes from `at` on, which must be in the segment.
+    fn bytes(&self, at: usize, len: usize) -> *mut u8 {
+        assert!(at <= self.len && len <= self.len - at, "outside the segment");
+        self.at.wrapping_add(at)
+    }
+}
+
+impl Pictures for Segment {
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn unname(&mut self) {
+        self.path.clear();
+        self.name = None;
+    }
+
+    fn pixels(&self, at: usize, to: &mut [u32]) {
+        let from = self.bytes(at, size_of_val(to)).cast_const();
+        // SAFETY: `bytes` checked that all are in the segment, which stays attached.  No
+        // reference to them exists, and any bytes are pixels, also those that another
+        // process is writing.  `to` is other memory.
+        unsafe { core::ptr::copy_nonoverlapping(from, to.as_mut_ptr().cast(), size_of_val(to)) };
+    }
+
+    fn read(&self, at: usize, to: &mut [u8]) {
+        let from = self.bytes(at, to.len()).cast_const();
+        // SAFETY: as in `pixels`.
+        unsafe { core::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), to.len()) };
+    }
+
+    fn write(&mut self, at: usize, from: &[u8]) {
+        let to = self.bytes(at, from.len());
+        // SAFETY: as in `pixels`.
+        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), to, from.len()) };
+    }
+}
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        let _ = libr9::segdetach(self.at);
+    }
+}

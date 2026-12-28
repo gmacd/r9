@@ -12,7 +12,7 @@ use ninep::msg::{
 use ninep::{DMDIR, QTDIR, Qid, Stat};
 
 use crate::area::Rect;
-use crate::desk::{Desk, Surface};
+use crate::desk::{Desk, Surface, WINDOWS_MAX};
 use crate::{Memory, Pictures};
 
 /// The largest message the server takes or sends.
@@ -21,9 +21,12 @@ pub const MSIZE: usize = 8192;
 /// The smallest limit on messages a client may ask for.
 const MSIZE_MIN: usize = 512;
 
-/// The most fids at once, and the most flips that wait.
+/// The most fids at once.
 const NFID: usize = 4096;
-const NWAITING: usize = 64;
+
+/// The most flips that wait.  They must leave some of the 32 requests that the kernel
+/// has unanswered at once, for the one that says that their pictures are shown.
+const NWAITING: usize = WINDOWS_MAX;
 
 /// The most bytes of a label.
 const LABEL_MAX: usize = 64;
@@ -121,6 +124,7 @@ struct Fid {
 /// A flip whose reply waits.
 struct Flip {
     tag: u16,
+    window: u32,
     /// The bytes of the message.
     count: u32,
     /// Whether its picture is in the frame that is on its way to the screen.
@@ -601,7 +605,7 @@ impl<M: Memory> Server<M> {
         match kind {
             Kind::Fbctl => {
                 if self.draw_control(id, text)? {
-                    self.flips.push(Flip { tag, count, is_drawn: false });
+                    self.flips.push(Flip { tag, window: id, count, is_drawn: false });
                     return Ok(None);
                 }
             }
@@ -634,7 +638,8 @@ impl<M: Memory> Server<M> {
             }
             None => return Err(ERR_BADARG),
         };
-        if self.flips.len() >= NWAITING {
+        let is_waiting = self.flips.iter().any(|flip| flip.window == id);
+        if is_waiting || self.flips.len() >= NWAITING {
             return Err(ERR_BUSY);
         }
         self.desk.flip(id, part)?;

@@ -31,6 +31,7 @@ mod notes;
 mod ramfs;
 mod segments;
 mod vectors;
+mod windows;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -117,7 +118,7 @@ const DEV_FILES: [&str; 11] =
     ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl"];
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 22] = [
+const BOOT_PROGRAMS: [&str; 24] = [
     "bind",
     "cat",
     "cp",
@@ -140,6 +141,8 @@ const BOOT_PROGRAMS: [&str; 22] = [
     "sed",
     "unmount",
     "wc",
+    "window",
+    "wsys",
 ];
 
 /// The records of the union of `/boot/bin` and `/dev`.
@@ -1656,6 +1659,7 @@ fn check_screen() {
         }
         run("/boot/bin/fbtext", &[], "no screen");
         run("/boot/bin/fbflip", &["30"], "no screen");
+        run("/boot/bin/wsys", &[], "no screen");
         return run("/boot/bin/screentest", &[], "no screen");
     };
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
@@ -1668,6 +1672,7 @@ fn check_screen() {
     run("/boot/bin/fbflip", &["30"], "");
     check_flip();
     segments::check_screen(&screen);
+    windows::check(&screen);
     run("/boot/bin/screentest", &[], "");
     let Some(fb) = libr9::open("/dev/fb", libr9::OWRITE) else {
         libr9::exits("init: /dev/fb stayed open after screentest")

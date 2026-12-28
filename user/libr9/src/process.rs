@@ -4,7 +4,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{Dir, Error, File, Forked, OREAD, Process, RFNOTEG, last_error, syscall};
+use crate::{
+    Dir, Error, File, Forked, OREAD, Process, RFFDG, RFNAMEG, RFNOTEG, RFPROC, last_error, syscall,
+};
 
 /// The error for a process that is not there any more.
 const ERR_GONE: &str = "process does not exist";
@@ -20,6 +22,15 @@ const WAIT_LEN: usize = 20 + 1 + 96;
 /// reported and no output buffered.
 pub fn fork(flags: u64) -> Result<Forked, Error> {
     syscall::rfork(flags).ok_or_else(last_error)
+}
+
+/// Go on with a copy of the name space, whose changes no other process sees.  The rest of
+/// the program runs in a child, with this process waiting to end as it does.
+pub fn own_name_space() -> Result<(), Error> {
+    match fork(RFPROC | RFFDG | RFNAMEG)? {
+        Forked::Child => Ok(()),
+        Forked::Parent(_) => crate::exits(&wait()?.status),
+    }
 }
 
 /// Leave the note group this process is in for a new one, which its later children are

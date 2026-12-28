@@ -525,6 +525,20 @@ fn a_flip_waits_for_the_frame_that_has_it() {
 }
 
 #[test]
+fn a_window_has_one_flip_at_a_time() {
+    let mut client = Client::new();
+    let [_, _, fbctl] = doubled(&mut client);
+    let flip = T::Write { fid: fbctl, offset: 0, data: b"flip" };
+    assert!(client.send(7, &flip).is_empty());
+    assert_eq!(client.call(&flip).unwrap_err(), "too many flips wait");
+    let [_, _, other] = doubled(&mut client);
+    assert!(client.send(8, &T::Write { fid: other, offset: 0, data: b"flip" }).is_empty());
+    assert!(client.frame());
+    assert_eq!(client.say_shown(), [7, 8]);
+    assert!(client.send(7, &flip).is_empty());
+}
+
+#[test]
 fn a_flushed_flip_is_answered_first() {
     let mut client = Client::new();
     let [_, _, fbctl] = doubled(&mut client);
