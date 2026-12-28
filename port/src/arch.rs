@@ -149,7 +149,15 @@ pub fn preempt_after<R>(
 /// the scheduler, for the `other` of a [`preempt_after`] that is not the last.
 #[cfg(test)]
 pub fn at_next_switch(other: impl FnOnce() + 'static) {
-    TEST_PREEMPT.set(Some(TestPreempt { after: usize::MAX, other: std::boxed::Box::new(other) }));
+    preempt_next(usize::MAX, other);
+}
+
+/// Run `other` when interrupts have come back on `after` times more, or at the next
+/// switch when that is first, for the `other` of a [`preempt_after`] that is not the
+/// last.
+#[cfg(test)]
+pub fn preempt_next(after: usize, other: impl FnOnce() + 'static) {
+    TEST_PREEMPT.set(Some(TestPreempt { after, other: std::boxed::Box::new(other) }));
 }
 
 #[cfg(test)]

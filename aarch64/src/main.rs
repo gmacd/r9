@@ -817,8 +817,8 @@ fn kill_in_call_selftest() {
 
 /// Kill two processes blocked in `pread`s at an explicit offset, which take
 /// no turns on the Chan, of one empty pipe that stays open: one sleeps for data and
-/// the other for its turn.  A kill does not wake the second, which goes on once the
-/// first, killed after it, has given up its turn.  Both end with `killed`.
+/// the other for its turn.  The second is killed first, and ends while the first
+/// sleeps on with the turn.  Both end with `killed`.
 fn kill_in_pipe_selftest() {
     let (read_end, write_end) =
         port::devpipe::make().expect("user: self-test failed: the kill pipe was not made");
@@ -831,13 +831,12 @@ fn kill_in_pipe_selftest() {
         }
         reader
     });
-    port::proc::kill(second).expect("the reader lives");
+    kill_and_collect(second);
     assert!(
-        port::proc::is_asleep(second),
-        "user: self-test failed: a kill woke a reader that waits for its turn"
+        port::proc::is_asleep(first),
+        "user: self-test failed: the reader with the turn did not sleep on"
     );
     kill_and_collect(first);
-    collect_killed(second);
     drop(write_end);
 }
 

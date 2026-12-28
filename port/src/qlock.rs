@@ -19,23 +19,45 @@
 //! nothing that holds the table lock ever takes a qlock's lock, so the
 //! two locks cannot deadlock.
 //!
-//! A wait for the lock is not interruptible: a waiter that is killed keeps its
-//! place and takes its turn, since most callers could not go on without the lock.
-//! What bounds the wait is what the holder does with the lock held.  Where it
-//! sleeps for something that may never come, as a read of an empty pipe does, its
-//! own sleep must be interruptible, and the waiter waits until the holder's sleep
-//! ends.
+//! # Interruption
+//!
+//! [`QLock::with_interruptible`] is for a lock that is held across a sleep with no
+//! bound, such as a read of an empty pipe: a waiter that must not stay asleep, as
+//! [`crate::sleep`] says, leaves the queue and fails.  [`QLock::with`] waits for its
+//! turn whatever happens, so it is for a lock whose holders are all done soon.
+//!
+//! A queued waiter runs again for one of two reasons: a release found it at the head,
+//! or it was interrupted.  It does not ask which.  In one hold of the qlock's lock it
+//! takes the lock when it is at the head and the lock is free, and otherwise
+//! unlinks itself:
+//!
+//! - No turn is lost.  A free lock with a queue has a head that was made ready and
+//!   has not run yet: the release that freed the lock woke it, or found it
+//!   woken by an interruption.  It is the only one that can take the lock, and it
+//!   does, interrupted or not, so it hands on the turn with its own release.  One
+//!   that leaves is behind that head, or leaves a lock that is held, whose release
+//!   looks at the head there is by then.
+//! - No turn goes to a process that has left, and none that has left holds the lock:
+//!   both the queue and the held flag change only in holds of the qlock's lock, and
+//!   a waiter is in the queue until the hold in which it takes the lock or
+//!   leaves.
+//! - No interruption is lost.  A waiter tests for one in the hold of the table lock
+//!   that puts it to sleep, as every sleeper does.
+//!
+//! A process that has its turn when it is interrupted goes on with the lock, and its
+//! next sleep fails.  None of this relies on there being one CPU.
 
 use core::cell::UnsafeCell;
 
+use crate::dev::ERR_INTERRUPTED;
 use crate::mcslock::IrqLock;
 use crate::proc::{self, Pid, State, with_table};
 use crate::sleep::{Wait, sleep_process};
 
 /// The qlock's held flag and the head and tail of its FIFO queue of
 /// waiter pids, behind an interrupt-masking lock.  A waiter joins at the
-/// tail and leaves by taking the lock at its head; the links between
-/// waiters live in the process table.
+/// tail and leaves by taking the lock at the head, or from anywhere when it is
+/// interrupted; the links between waiters live in the process table.
 struct Inner {
     held: bool,
     head: Pid,
@@ -46,6 +68,37 @@ impl Inner {
     const fn new() -> Inner {
         Inner { held: false, head: 0, tail: 0 }
     }
+
+    /// Take the waiter `pid` out of the queue.
+    fn unlink(&mut self, table: &mut proc::Table, pid: Pid) {
+        let next = next_of(table, pid);
+        let mut before = 0;
+        let mut at = self.head;
+        while at != pid {
+            assert!(at != 0, "qlock: waiter not in the queue");
+            before = at;
+            at = next_of(table, at);
+        }
+        if before == 0 {
+            self.head = next;
+        } else {
+            set_next(table, before, next);
+        }
+        if next == 0 {
+            self.tail = before;
+        }
+        set_next(table, pid, 0);
+    }
+}
+
+/// The waiter behind the waiter `pid`, or 0.
+fn next_of(table: &proc::Table, pid: Pid) -> Pid {
+    table.procs[table.slot_of(pid).expect("qlock: waiter has no slot")].qnext
+}
+
+fn set_next(table: &mut proc::Table, pid: Pid, next: Pid) {
+    let idx = table.slot_of(pid).expect("qlock: waiter has no slot");
+    table.procs[idx].qnext = next;
 }
 
 /// A sleeping lock over a value: [`QLock::with`] runs `f` with exclusive
@@ -74,10 +127,33 @@ impl<T> QLock<T> {
     /// is free and this process is at the head of the queue, and release
     /// the lock once `f` returns.  `f` may sleep.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        self.acquire();
+        self.acquire(Wait::Uninterrupted).expect("nothing interrupts this wait");
         // SAFETY: the lock is held, so no other caller is inside `f` and no
         // other reference to the value exists while `f` runs, and `f` does
         // not move the value out of the cell.
+        let result = unsafe { f(&mut *self.data.get()) };
+        self.release();
+        result
+    }
+
+    /// Run `f` as [`QLock::with`] does, or fail with [`ERR_INTERRUPTED`], without
+    /// running it, when the process must not stay asleep and the lock is not free.
+    pub fn with_interruptible<R>(
+        &self,
+        f: impl FnOnce(&mut T) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        self.with_as(Wait::Interruptible, f)
+    }
+
+    /// Run `f` as [`QLock::with_interruptible`] does, or wait as [`QLock::with`]
+    /// does, as `wait` says.
+    pub fn with_as<R>(
+        &self,
+        wait: Wait,
+        f: impl FnOnce(&mut T) -> crate::Result<R>,
+    ) -> crate::Result<R> {
+        self.acquire(wait)?;
+        // SAFETY: as in `with`: the lock is held.
         let result = unsafe { f(&mut *self.data.get()) };
         self.release();
         result
@@ -106,52 +182,62 @@ impl<T> QLock<T> {
         self.inner.with(|inner| inner.held)
     }
 
-    /// Take the lock, joining the queue and sleeping until it is this
-    /// process's turn.  Never returns with the lock untaken.  A waiter at
-    /// the head of the queue finds the lock free, for a release frees it
-    /// before it wakes the head, and nothing else takes the lock while
-    /// waiters are queued.
-    fn acquire(&self) {
-        let pid = proc::up().expect("qlock: no process to acquire");
-        loop {
-            let taken = self.inner.with(|inner| {
-                if !inner.held && inner.head == 0 {
-                    inner.held = true;
-                    return true;
-                }
-                if inner.head == pid {
-                    debug_assert!(!inner.held);
-                    inner.held = true;
-                    with_table(|table| {
-                        let idx = table.slot_of(pid).expect("qlock: waiter has no slot");
-                        inner.head = table.procs[idx].qnext;
-                        table.procs[idx].qnext = 0;
-                    });
-                    if inner.head == 0 {
-                        inner.tail = 0;
-                    }
-                    return true;
-                }
-                with_table(|table| {
-                    sleep_process(table, pid, Wait::Uninterrupted, None);
-                    let idx = table.slot_of(pid).expect("qlock: waiter has no slot");
-                    if inner.tail != 0 {
-                        let tail_idx =
-                            table.slot_of(inner.tail).expect("qlock: tail waiter has no slot");
-                        table.procs[tail_idx].qnext = pid;
-                    } else {
-                        inner.head = pid;
-                    }
-                    inner.tail = pid;
-                    table.procs[idx].qnext = 0;
-                });
-                false
-            });
-            if taken {
-                return;
-            }
-            proc::sched();
+    /// Have the waiter `pid`, which a test unwound where it slept, take its turn if it
+    /// has one, and give it up.
+    #[cfg(test)]
+    pub(crate) fn unwind_waiter(&self, pid: Pid) {
+        if self.take_turn(pid).is_ok() {
+            self.release();
         }
+    }
+
+    /// Take the lock, or join the queue and sleep until it is this process's turn,
+    /// or until it is interrupted, when `wait` allows that.  An error means that the
+    /// process does not have the lock and is not in the queue.
+    fn acquire(&self, wait: Wait) -> crate::Result<()> {
+        let pid = proc::up().expect("qlock: no process to acquire");
+        if self.join(pid, wait)? {
+            return Ok(());
+        }
+        proc::sched();
+        self.take_turn(pid)
+    }
+
+    /// Take the lock for `pid`, the running process, when it is free and nobody waits
+    /// for it, and otherwise put `pid` at the tail of the queue, asleep.  Gives whether
+    /// it has the lock.
+    fn join(&self, pid: Pid, wait: Wait) -> crate::Result<bool> {
+        self.inner.with(|inner| {
+            if !inner.held && inner.head == 0 {
+                inner.held = true;
+                return Ok(true);
+            }
+            with_table(|table| {
+                if wait.is_over(table, pid) {
+                    return Err(ERR_INTERRUPTED);
+                }
+                sleep_process(table, pid, wait, None);
+                if inner.tail != 0 {
+                    set_next(table, inner.tail, pid);
+                } else {
+                    inner.head = pid;
+                }
+                inner.tail = pid;
+                set_next(table, pid, 0);
+                Ok(false)
+            })
+        })
+    }
+
+    /// Take `pid`, which was woken, out of the queue: with the lock when it is its
+    /// turn, and otherwise with an error.
+    fn take_turn(&self, pid: Pid) -> crate::Result<()> {
+        self.inner.with(|inner| {
+            let is_turn = !inner.held && inner.head == pid;
+            with_table(|table| inner.unlink(table, pid));
+            inner.held |= is_turn;
+            if is_turn { Ok(()) } else { Err(ERR_INTERRUPTED) }
+        })
     }
 
     /// Free the lock and wake the head waiter, if any, under the qlock's
@@ -265,7 +351,7 @@ mod tests {
         let second = kproc("second", noop, 0);
         let lock = QLock::new(0usize);
 
-        lock.acquire();
+        lock.acquire(Wait::Uninterrupted).expect("its turn");
         queue_waiter(&lock, first);
         queue_waiter(&lock, second);
 
@@ -291,13 +377,12 @@ mod tests {
         let second = kproc("second", noop, 0);
         let lock = QLock::new(0usize);
 
-        lock.acquire();
+        lock.acquire(Wait::Uninterrupted).expect("its turn");
         queue_waiter(&lock, first);
         queue_waiter(&lock, second);
         lock.release();
 
-        mach().current.store(first, Ordering::Relaxed);
-        lock.acquire();
+        lock.take_turn(first).expect("its turn");
         assert!(lock.inner.with(|inner| inner.held));
         assert_eq!(lock.inner.with(|inner| inner.head), second);
         assert_eq!(qnext(second), 0);
@@ -320,11 +405,10 @@ mod tests {
         let second = kproc("second", noop, 0);
         let lock = QLock::new(0usize);
 
-        lock.acquire();
+        lock.acquire(Wait::Uninterrupted).expect("its turn");
         queue_waiter(&lock, first);
         lock.release();
-        mach().current.store(first, Ordering::Relaxed);
-        lock.acquire();
+        lock.take_turn(first).expect("its turn");
         assert_eq!(lock.inner.with(|inner| (inner.head, inner.tail)), (0, 0));
 
         queue_waiter(&lock, second);
@@ -335,8 +419,7 @@ mod tests {
             assert_eq!(table.procs[idx].state, State::Ready);
         });
 
-        mach().current.store(second, Ordering::Relaxed);
-        lock.acquire();
+        lock.take_turn(second).expect("its turn");
         lock.release();
         mach().current.store(holder, Ordering::Relaxed);
         lock.with(|value| *value += 1);
@@ -356,7 +439,7 @@ mod tests {
         }
         let lock = QLock::new(0usize);
 
-        lock.acquire();
+        lock.acquire(Wait::Uninterrupted).expect("its turn");
         for pid in waiters {
             queue_waiter(&lock, pid);
         }
@@ -367,8 +450,7 @@ mod tests {
         }
 
         lock.release();
-        mach().current.store(waiters[0], Ordering::Relaxed);
-        lock.acquire();
+        lock.take_turn(waiters[0]).expect("its turn");
         assert!(lock.inner.with(|inner| inner.held));
         assert_eq!(lock.inner.with(|inner| inner.head), waiters[1]);
     }
@@ -400,11 +482,13 @@ mod tests {
         lock.inner.with(|inner| (inner.head, inner.tail) = (waiter, waiter));
         run(holder);
         released();
-        assert_eq!(lock.with(|n| *n), 1);
+        assert_eq!(lock.take_turn(waiter), Ok(()));
+        lock.release();
         assert_eq!(lock.try_with(|n| *n), Some(1));
     }
 
-    /// A waiter that is killed keeps its place and takes its turn.
+    /// A waiter that is not to be interrupted keeps its place when it is killed, and
+    /// takes its turn.
     #[test]
     fn a_kill_does_not_end_the_wait_for_the_lock() {
         let _guard = setup();
@@ -421,5 +505,201 @@ mod tests {
         });
         assert_eq!(lock.with(|n| *n), 0);
         assert!(!lock.is_held());
+    }
+
+    /// Processes that wait for a lock somebody holds: the test runs as `me`, and the
+    /// others only join and leave.
+    struct Queue {
+        lock: std::rc::Rc<QLock<usize>>,
+        me: Pid,
+        others: [Pid; 3],
+    }
+
+    impl Queue {
+        fn new() -> Queue {
+            crate::proc::reset_for_test();
+            let lock = std::rc::Rc::new(QLock::new(0));
+            lock.inner.with(|inner| inner.held = true);
+            let me = running_process();
+            Queue { lock, me, others: [(); 3].map(|_| kproc("other", noop, 0)) }
+        }
+
+        /// Have the process `pid` go to sleep in the queue.
+        fn join(lock: &QLock<usize>, pid: Pid) {
+            with_table(|table| {
+                let idx = table.slot_of(pid).expect("a slot");
+                table.procs[idx].state = State::Running;
+            });
+            assert_eq!(lock.join(pid, Wait::Interruptible), Ok(false));
+            assert!(crate::proc::is_asleep(pid));
+        }
+
+        /// The waiters, from the head, whose links and tail must agree.
+        fn waiters(lock: &QLock<usize>) -> std::vec::Vec<Pid> {
+            let (head, tail) = lock.inner.with(|inner| (inner.head, inner.tail));
+            let next = |&pid: &Pid| Some(qnext(pid)).filter(|&pid| pid != 0);
+            let all: std::vec::Vec<_> =
+                core::iter::successors(Some(head).filter(|&pid| pid != 0), next).collect();
+            assert_eq!(all.last().copied().unwrap_or(0), tail);
+            all
+        }
+
+        /// Fail unless the free lock goes to each of `pids` in turn, each of which is
+        /// woken for it, and then is free with nobody waiting.
+        fn hands_on(lock: &QLock<usize>, pids: &[Pid]) {
+            assert_eq!(Queue::waiters(lock), pids);
+            for &pid in pids {
+                assert!(!crate::proc::is_asleep(pid), "the turn of {pid} was lost");
+                assert_eq!(lock.take_turn(pid), Ok(()));
+                lock.release();
+            }
+            assert_eq!(
+                lock.inner.with(|inner| (inner.held, inner.head, inner.tail)),
+                (false, 0, 0)
+            );
+        }
+    }
+
+    fn kill_waiter(pid: Pid) {
+        crate::proc::kill_for_test(pid);
+        assert!(!crate::proc::is_asleep(pid), "it sleeps on");
+    }
+
+    /// A waiter killed at any stop, at the head of the queue, inside it or at its tail,
+    /// leaves without the lock, and the others get their turns in order.
+    #[test]
+    fn a_killed_waiter_leaves_the_queue() {
+        let _guard = setup();
+        for (ahead, behind) in [(0, 0), (0, 2), (1, 1), (2, 0)] {
+            for after in 0.. {
+                let Queue { lock, me, others } = Queue::new();
+                others[..ahead].iter().for_each(|&pid| Queue::join(&lock, pid));
+                let shared = std::rc::Rc::clone(&lock);
+                let kill = move || {
+                    others[ahead..ahead + behind].iter().for_each(|&pid| Queue::join(&shared, pid));
+                    kill_waiter(me);
+                };
+                let run = || lock.with_interruptible(|_| -> crate::Result<()> { panic!("it ran") });
+                let (left, cut) = crate::arch::preempt_after(after, kill, run);
+                assert_eq!(left, Err(ERR_INTERRUPTED));
+                assert!(lock.is_held());
+                lock.release();
+                Queue::hands_on(&lock, &others[..ahead + behind]);
+                if !cut {
+                    assert!(after > 0);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The head waiter is killed at any stop before the lock is released, and at any
+    /// after.  It has its turn or leaves, and either way the next has the lock after.
+    #[test]
+    fn a_waiter_killed_at_its_turn_hands_it_on() {
+        let _guard = setup();
+        let mut ran = [0; 2];
+        for kill_first in [true, false] {
+            for (first, second) in (0..6).flat_map(|i| (0..6).map(move |j| (i, j))) {
+                let Queue { lock, me, others } = Queue::new();
+                let shared = std::rc::Rc::clone(&lock);
+                let release = move || {
+                    shared.release();
+                    assert!(!crate::proc::is_asleep(me), "it was not told of its turn");
+                };
+                let shared = std::rc::Rc::clone(&lock);
+                let steps = move || {
+                    Queue::join(&shared, others[0]);
+                    if kill_first {
+                        kill_waiter(me);
+                        crate::arch::preempt_next(second, release);
+                    } else {
+                        release();
+                        crate::arch::preempt_next(second, move || kill_waiter(me));
+                    }
+                };
+                let runs = std::cell::Cell::new(0);
+                let run = || lock.with_interruptible(|_| Ok(runs.set(runs.get() + 1)));
+                let (result, _) = crate::arch::preempt_after(first, steps, run);
+                let has_run = runs.get();
+                assert_eq!(result.is_ok(), has_run == 1);
+                assert!(kill_first || result.is_ok(), "a turn that was given was not taken");
+                ran[has_run] += 1;
+                Queue::hands_on(&lock, &others[..1]);
+            }
+        }
+        assert!(ran.iter().all(|&n| n > 0), "{ran:?}");
+    }
+
+    /// Two waiters are killed, at any stop of one of them, whichever is ahead and
+    /// whichever runs first, with the lock held or released meanwhile: nobody
+    /// is left in the queue but the third, who gets the lock.
+    #[test]
+    fn two_killed_waiters_leave_the_queue() {
+        let _guard = setup();
+        let cases = (0..16).map(|bits| [1, 2, 4, 8].map(|bit| bits & bit != 0));
+        for [is_ahead, runs_first, is_released, killed_last] in cases {
+            for after in 0.. {
+                let Queue { lock, me, others: [other, third, _] } = Queue::new();
+                if is_ahead {
+                    Queue::join(&lock, other);
+                }
+                let shared = std::rc::Rc::clone(&lock);
+                let leave = |lock: &QLock<usize>, pid| {
+                    if lock.take_turn(pid).is_ok() {
+                        lock.release();
+                    }
+                };
+                let steps = move || {
+                    if !is_ahead {
+                        Queue::join(&shared, other);
+                    }
+                    Queue::join(&shared, third);
+                    if is_released && killed_last {
+                        shared.release();
+                    }
+                    kill_waiter(me);
+                    kill_waiter(other);
+                    if is_released && !killed_last {
+                        shared.release();
+                    }
+                    if runs_first {
+                        leave(&shared, other);
+                    }
+                };
+                let run = || lock.with_interruptible(|_| Ok(()));
+                let (result, cut) = crate::arch::preempt_after(after, steps, run);
+                assert!(result.is_err() || runs_first || !is_ahead, "it jumped the queue");
+                if !runs_first {
+                    leave(&lock, other);
+                }
+                if !is_released {
+                    assert!(lock.is_held());
+                    lock.release();
+                }
+                Queue::hands_on(&lock, &[third]);
+                if !cut {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A process that must not sleep takes a lock that is free, and does not join the
+    /// queue of one that is not.
+    #[test]
+    fn a_killed_process_takes_a_free_lock_only() {
+        let _guard = setup();
+        let me = running_process();
+        crate::proc::kill_for_test(me);
+        let lock = QLock::new(0usize);
+        lock.with(|_| {
+            let contend = || lock.with_interruptible(|_| Ok(()));
+            let sleeps = move || assert!(!crate::proc::is_asleep(me), "it went to sleep");
+            let (result, _) = crate::arch::preempt_after(usize::MAX, sleeps, contend);
+            assert_eq!(result, Err(ERR_INTERRUPTED));
+        });
+        assert_eq!(lock.with_interruptible(|_| Ok(())), Ok(()));
+        Queue::hands_on(&lock, &[]);
     }
 }

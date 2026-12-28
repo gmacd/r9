@@ -328,7 +328,7 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// opened.  The other way round there is no second try: a file that another
 /// process removes after the walk found it fails the call.  A walk that ran out
 /// of memory or was interrupted says nothing about the file, so it fails the call
-/// too, and so does an interrupted create.
+/// too, and so does an interrupted create or an interrupted second walk.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
     let missing = match lookup(ns, path, true) {
         Ok(chan) => return dev::open(chan, mode | OTRUNC),
@@ -350,7 +350,8 @@ pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<A
             return Err(err);
         }
         let kept = KeptError::new(err);
-        let made_since = lookup(ns, path, true).map_err(|_| kept.give())?;
+        let made_since = lookup(ns, path, true)
+            .map_err(|err| if err == ERR_INTERRUPTED { err } else { kept.give() })?;
         dev::open(made_since, mode | OTRUNC)
     })
 }

@@ -13,9 +13,10 @@
 //! A [`Rendez`] holds one sleeper, so the readers of a direction take turns
 //! on a sleeping lock held for a whole read, its sleep included, and the
 //! writers on another held for a whole write, which also keeps a write's
-//! bytes together.  The sleeps can be interrupted, and the turns cannot: who waits
-//! for one waits until the process ahead has read or written, or was interrupted
-//! itself.
+//! bytes together.  The sleeps and the waits for a turn can be interrupted.  A process
+//! that must not stay asleep does not read either, though there is something: what is in
+//! the pipe is left for a reader that lives to use it.  A write that has room does not
+//! sleep and is not interrupted.
 //!
 //! The pipes are a fixed table of [`NPIPES`], so making one allocates no
 //! ring and running out is an error, [`dev::ERR_NOMEM`].  The rings are a
@@ -229,11 +230,18 @@ impl End {
     }
 
     /// Read what is waiting for this end, up to the length of `buf`, sleeping as
-    /// `wait` says while there is nothing and the other end is open.
-    fn receive(self, buf: &mut [u8], wait: Wait) -> crate::Result<usize> {
+    /// `wait` says while there is nothing and the other end is open.  Fails when
+    /// `may_take` does, which is asked each time before anything is taken.
+    fn receive(
+        self,
+        buf: &mut [u8],
+        wait: Wait,
+        may_take: fn() -> crate::Result<()>,
+    ) -> crate::Result<usize> {
         let queue = &self.pipe().queues[self.peer()];
-        queue.readers.with(|_| {
+        queue.readers.with_as(wait, |_| {
             loop {
+                may_take()?;
                 if let Some(n) = self.take(buf) {
                     queue.space.wakeup();
                     return Ok(n);
@@ -286,13 +294,13 @@ impl End {
 
 impl Connection for Pipes {
     fn receive(&self, chan: &Chan, buf: &mut [u8], wait: Wait) -> crate::Result<usize> {
-        End::of(chan).receive(buf, wait)
+        End::of(chan).receive(buf, wait, || Ok(()))
     }
 
     fn send(&self, chan: &Chan, message: &[u8]) -> crate::Result<()> {
         let end = End::of(chan);
         let writers = &end.pipe().queues[end.end].writers;
-        writers.with(|_| end.put_when_room(message, message.len())).map(|_| ())
+        writers.with_interruptible(|_| end.put_when_room(message, message.len())).map(|_| ())
     }
 
     fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
@@ -317,7 +325,7 @@ impl Dev for Pipes {
     /// closed and its last byte has been read.  An interrupted read has taken
     /// nothing.
     fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        End::of(chan).receive(buf, Wait::Interruptible)
+        End::of(chan).receive(buf, Wait::Interruptible, crate::proc::check_interrupted)
     }
 
     /// Write all of `buf`, sleeping while the ring is full and the other
@@ -326,7 +334,7 @@ impl Dev for Pipes {
     /// likewise when the sleep is interrupted.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let end = End::of(chan);
-        end.pipe().queues[end.end].writers.with(|_| {
+        end.pipe().queues[end.end].writers.with_interruptible(|_| {
             let mut written = 0;
             while written < buf.len() {
                 match end.put_when_room(&buf[written..], 1) {
@@ -863,7 +871,8 @@ mod tests {
             assert_eq!(got, Err(dev::ERR_INTERRUPTED));
             assert!(is_idle(&a));
             assert_eq!(write(&a, b"kept"), Ok(4));
-            assert_eq!(read(&b, 8), b"kept");
+            assert_eq!(dev::read(&b, 0, &mut [0; 8]), Err(dev::ERR_INTERRUPTED));
+            as_b(|| assert_eq!(read(&b, 8), b"kept"));
             cut
         });
     }
@@ -956,7 +965,35 @@ mod tests {
             as_b(|| assert_eq!(write(&writer, b"x"), Ok(1)));
         };
         let mut buf = [0; 4];
-        let receive = || super::End::of(&b).receive(&mut buf, Wait::Uninterrupted);
+        let receive = || super::End::of(&b).receive(&mut buf, Wait::Uninterrupted, || Ok(()));
         assert_eq!(preempt_after(usize::MAX, other, receive).0, Ok(1));
+    }
+
+    /// A reader or a writer killed at any point while another has its turn fails, has
+    /// moved nothing, and leaves the turn alone.
+    #[test]
+    fn a_queued_process_is_interrupted() {
+        let _guard = setup();
+        for is_read in [true, false] {
+            for after in 0.. {
+                fresh_processes();
+                let (a, b) = super::make().expect("a free slot");
+                write(&a, b"there").expect("there is room");
+                let queue = &super::End::of(&a).pipe().queues[0];
+                let turns = if is_read { &queue.readers } else { &queue.writers };
+                let act = || {
+                    if is_read { dev::read(&b, 0, &mut [0; 8]) } else { write(&a, b"more") }
+                };
+                let (result, cut) = turns.with(|_| preempt_after(after, kill_a, act));
+                assert_eq!(result, Err(dev::ERR_INTERRUPTED));
+                assert!(is_idle(&a));
+                run(B);
+                assert_eq!(read(&b, 8), b"there");
+                if !cut {
+                    assert!(after > 0);
+                    break;
+                }
+            }
+        }
     }
 }

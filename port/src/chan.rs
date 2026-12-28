@@ -383,13 +383,13 @@ impl Chan {
         let advance =
             |n| self.state.with(|state| state.offset = state.offset.saturating_add(n as u64));
         let Some(union) = &self.union else {
-            return self.reading.with(|_| {
+            return self.reading.with_interruptible(|_| {
                 let n = crate::dev::read(self, self.offset(), buf)?;
                 advance(n);
                 Ok(n)
             });
         };
-        union.reading.with(|reading| {
+        union.reading.with_interruptible(|reading| {
             let (n, next) = reading.read(reading.next, buf)?;
             reading.next = next;
             advance(n);
@@ -442,7 +442,7 @@ impl Chan {
             self.state.with(|state| state.offset = offset.saturating_add(n as u64));
         };
         match &self.union {
-            Some(union) => union.reading.with(|reading| {
+            Some(union) => union.reading.with_interruptible(|reading| {
                 check()?;
                 let from = if offset == 0 { Cursor::START } else { reading.next };
                 let (n, next) = reading.read(from, buf)?;
@@ -450,7 +450,7 @@ impl Chan {
                 read_on(n);
                 Ok(n)
             }),
-            None if self.qid.is_dir() => self.reading.with(|_| {
+            None if self.qid.is_dir() => self.reading.with_interruptible(|_| {
                 check()?;
                 let n = crate::dev::read(self, offset, buf)?;
                 read_on(n);
@@ -493,14 +493,14 @@ impl Chan {
             })
         };
         match &self.union {
-            Some(union) => union.reading.with(|reading| {
+            Some(union) => union.reading.with_interruptible(|reading| {
                 let offset = step()?;
                 if offset == 0 {
                     reading.next = Cursor::START;
                 }
                 Ok(offset)
             }),
-            None if self.qid.is_dir() => self.reading.with(|_| step()),
+            None if self.qid.is_dir() => self.reading.with_interruptible(|_| step()),
             None => step(),
         }
     }
@@ -543,8 +543,10 @@ impl Chan {
                 opened => opened.ok(),
             };
         }
-        union.reading.with(|reading| core::mem::swap(&mut reading.opened, &mut opened));
-        Ok(())
+        union.reading.with_interruptible(|reading| {
+            core::mem::swap(&mut reading.opened, &mut opened);
+            Ok(())
+        })
     }
 
     /// What the device keeps for the Chan.

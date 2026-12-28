@@ -61,7 +61,7 @@ pub enum Wait {
 
 impl Wait {
     /// Whether the process `pid` must not begin or go on with this sleep.
-    fn is_over(self, table: &proc::Table, pid: Pid) -> bool {
+    pub(crate) fn is_over(self, table: &proc::Table, pid: Pid) -> bool {
         let idx = table.slot_of(pid).expect("sleep: sleeper has no slot");
         self == Wait::Interruptible && table.procs[idx].must_wake()
     }

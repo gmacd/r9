@@ -49,7 +49,7 @@ fn flushes(conn: &Chan) -> usize {
 /// clunks is free.
 fn assert_idle(session: &Session) {
     assert!(session.waits.iter().chain([&session.tag_wait]).all(|point| !point.is_sleeping()));
-    assert!(!session.writing.is_held() && !session.tag_turn.is_held());
+    assert!(!session.writing.is_held());
     session.state.with(|state| {
         assert!(!state.reading, "the role was kept");
         assert_eq!(state.flushing, [false; NTAG]);
@@ -407,7 +407,7 @@ fn a_request_that_was_not_sent_is_not_flushed() {
         run(A);
         session.state.with(|state| state.reading = !is_reader);
         assert_eq!(session.call(&stat, 0), Err(ERR_INTERRUPTED));
-        assert!(!session.tag_turn.is_held() && !session.tag_wait.is_sleeping());
+        assert!(!session.writing.is_held() && !session.tag_wait.is_sleeping());
         assert_eq!(session.state.with(|state| state.reading), !is_reader);
     }
     session.state.with(|state| state.reading = false);
@@ -571,4 +571,135 @@ fn a_message_that_has_begun_is_read_to_its_end() {
             return;
         }
     }
+}
+
+/// A reader that is interrupted gives the role up and wakes those who wait, also when
+/// it read for want of a tag and leaves nothing behind to be answered.
+#[test]
+fn an_interrupted_reader_hands_the_role_on() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let (session, fid) = session_of(&root);
+    stall(&conn);
+    let stat = T::Stat { fid };
+    let tags = [(); NTAG].map(|_| session.send(&stat, 0).expect("it is sent"));
+    let shared = Arc::clone(&session);
+    when_idle(&conn, move || {
+        assert!(as_process(B, A, || shared.receive(tags[0])).is_none());
+        assert_eq!(state_of(B), ProcState::Sleeping);
+        kill_and_go_on(A);
+    });
+    assert_eq!(session.call(&stat, 0), Err(ERR_INTERRUPTED));
+    assert_eq!(state_of(B), ProcState::Ready, "nobody was told of the role");
+    assert!(!session.state.with(|state| state.reading));
+    server(&conn, Server::resume);
+    run(B);
+    assert!(tags.into_iter().all(|tag| session.receive(tag).is_ok()));
+    assert_idle(&session);
+    drop((session, root));
+    assert_over(conn);
+}
+
+/// With one tag free, a process takes it and waits for room in the pipe, and another
+/// asks for a tag.  When the first is killed the other has its turn, and the tag,
+/// though no message comes.
+#[test]
+fn a_tag_that_was_not_used_is_not_missed() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let (session, fid) = session_of(&root);
+    stall(&conn);
+    let stat = T::Stat { fid };
+    let tags = [(); NTAG - 1].map(|_| session.send(&stat, 0).expect("it is sent"));
+    server(&conn, |server| server.is_jammed = true);
+    let shared = Arc::clone(&session);
+    when_idle(&conn, move || {
+        let sent = as_process(B, A, || shared.send(&T::Stat { fid }, 0));
+        assert!(sent.is_none() && state_of(B) == ProcState::Sleeping);
+        kill_and_go_on(A);
+    });
+    assert_eq!(session.send(&stat, 0), Err(ERR_INTERRUPTED));
+    assert_eq!(state_of(B), ProcState::Ready, "the other was not told");
+    assert!(!session.state.with(|state| state.reading), "the other reads for a tag that is free");
+    session.writing.unwind_waiter(B);
+    server(&conn, |server| server.is_jammed = false);
+    run(B);
+    let last = session.send(&stat, 0).expect("it is sent");
+    server(&conn, Server::resume);
+    assert!(tags.into_iter().chain([last]).all(|tag| session.receive(tag).is_ok()));
+    assert_idle(&session);
+    drop((session, root));
+    assert_over(conn);
+}
+
+/// A tag whose request was answered before its flush is free when the flush is
+/// answered, which the process that waits for one is told, though another reads on.
+#[test]
+fn the_reply_to_a_flush_tells_of_the_tag() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let (session, fid) = session_of(&root);
+    let stat = T::Stat { fid };
+    stall(&conn);
+    server(&conn, |server| server.flushes = Some(Vec::new()));
+    let first = session.send(&stat, 0).expect("it is sent");
+    when_idle(&conn, || kill_and_go_on(A));
+    let wire = Arc::clone(&conn);
+    when_idle(&conn, move || server(&wire, Server::resume));
+    assert!(session.receive(first).is_ok());
+    run(C);
+    stall(&conn);
+    let tags = [(); NTAG - 1].map(|_| session.send(&stat, 0).expect("it is sent"));
+    let (shared, wire) = (Arc::clone(&session), Arc::clone(&conn));
+    when_idle(&conn, move || {
+        assert!(as_process(B, C, || shared.send(&T::Stat { fid }, 0)).is_none());
+        assert!(shared.tag_wait.is_sleeping());
+        let (tag, oldtag) = server(&wire, |server| server.flushes.take()).expect("a flush")[0];
+        server(&wire, |server| server.answer_flush(tag, oldtag));
+    });
+    let wire = Arc::clone(&conn);
+    when_idle(&conn, move || {
+        assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
+        server(&wire, Server::resume);
+    });
+    assert!(tags.into_iter().all(|tag| session.receive(tag).is_ok()));
+    assert_eq!(session.state.with(|state| state.usable_tag()), Some(first));
+    drop((session, root));
+    assert_eq!(server(&conn, |server| server.faults.clone()), Vec::<String>::new());
+}
+
+/// A create that fails looks for the file again, and an interruption of that is what
+/// the call fails with, as one of any request before is.
+#[test]
+fn an_interrupted_second_walk_fails_the_create() {
+    use crate::namespace::{boot, create, lookup};
+    use crate::syscall::{MCREATE, MREPL};
+    let _guard = setup();
+    let mut was_second = false;
+    for n in 0.. {
+        fresh();
+        let conn = connection();
+        let ns = boot().expect("a name space");
+        let old = lookup(&ns, b"/bin", false).expect("it walks");
+        ns.bind(&mount(&conn), &old, MREPL | MCREATE).expect("it binds");
+        let is_create = |t: &T| matches!(t, T::Create { .. });
+        answer_with(&conn, is_create, |tag| encoded(tag, &R::Error { name: "it is there" }));
+        let before = server(&conn, |server| server.sent.len());
+        kill_in_request(&conn, n, A);
+        let err = create(&ns, b"/bin/new", OWRITE, 0o600).err();
+        let was_killed = has_killed(&conn);
+        assert_eq!(err == Some(ERR_INTERRUPTED), was_killed, "{err:?} in request {n}");
+        let sent = server(&conn, |server| server.sent[before..].to_vec());
+        let create = sent.iter().position(|sent| sent[4] == 114);
+        let walks_again = create.is_some_and(|at| sent[at..].iter().any(|sent| sent[4] == 110));
+        was_second |= was_killed && walks_again;
+        drop((old, ns));
+        if !was_killed {
+            break;
+        }
+    }
+    assert!(was_second, "the second walk was not interrupted");
 }

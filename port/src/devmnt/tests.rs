@@ -49,6 +49,7 @@ pub(crate) struct Server {
     held: Option<Vec<Vec<u8>>>,
     stalled: Option<Vec<Vec<u8>>>,
     stalls_after: Option<usize>,
+    interruptions: usize,
     flushes: Option<Vec<(u16, u16)>>,
     flushed: BTreeSet<u16>,
     pub(crate) script: Option<Script9p>,
@@ -97,6 +98,7 @@ pub(crate) fn connection() -> Arc<Chan> {
             held: None,
             stalled: None,
             stalls_after: None,
+            interruptions: 0,
             flushes: None,
             flushed: BTreeSet::new(),
             script: None,
@@ -409,6 +411,8 @@ impl Script {
                 return Ok(n);
             }
             if wait == Wait::Interruptible && must_wake_for_test() {
+                server(chan, |server| server.interruptions += 1);
+                assert!(server(chan, |server| server.interruptions) < 100, "it reads on");
                 return Err(ERR_INTERRUPTED);
             }
             self.idle(chan);
@@ -506,7 +510,7 @@ pub(crate) fn assert_over(conn: Arc<Chan>) {
 pub(crate) fn kill_in_request(conn: &Chan, n: usize, pid: Pid) {
     server(conn, |server| {
         server.stalls_after = Some(n);
-        server.idle.push_back(Box::new(move || crate::proc::kill(pid).expect("it lives")));
+        server.idle.push_back(Box::new(move || crate::proc::kill_for_test(pid)));
     });
 }
 
@@ -1694,6 +1698,7 @@ fn racing_first_mounts_share_the_start() {
         let two = got.take().unwrap_or_else(|| {
             waited = true;
             assert_eq!(state_of(B), ProcState::Ready, "the wakeup was lost");
+            one.as_ref().expect("a session").starting.unwind_waiter(B);
             as_process(B, A, || Session::on(&conn)).expect("the session has started")
         });
         run(A);

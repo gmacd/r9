@@ -118,15 +118,28 @@ pub(super) fn mark_to_die(table: &mut Table, idx: usize) {
     crate::sleep::interrupt(table, idx);
 }
 
-/// Whether [`kill`] has marked the process running on this CPU to die, for a long
-/// call that need not go on.  False when none runs.
-pub(super) fn is_dying() -> bool {
+/// Whether [`kill`] has marked the process running on this CPU to die.  False when
+/// none runs.
+fn is_dying() -> bool {
     up().is_some_and(|pid| {
         with_table(|table| {
             let idx = table.slot_of(pid).expect("is_dying: unknown process");
             table.procs[idx].dying
         })
     })
+}
+
+/// Fail with [`ERR_INTERRUPTED`] when the running process has a reason not to stay
+/// asleep, for a call that need not go on though nothing makes it sleep.  Does nothing
+/// when no process runs.
+pub fn check_interrupted() -> crate::Result<()> {
+    let must_wake = up().is_some_and(|pid| {
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("check_interrupted: unknown process");
+            table.procs[idx].must_wake()
+        })
+    });
+    if must_wake { Err(ERR_INTERRUPTED) } else { Ok(()) }
 }
 
 /// End the process running on this CPU with the reason `killed` when

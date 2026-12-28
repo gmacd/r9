@@ -285,10 +285,11 @@ impl State {
 
 /// The kernel's side of one connection.  `starting` is held over the exchange
 /// of versions, and `msize` is 0 until it has succeeded.  `writing` is held
-/// while a request or a clunk is written, so that a clunk knows whether somebody
-/// will try again after it.  `tag_turn` is held
-/// by the one process that waits for a tag, on `tag_wait`, and the process whose
-/// request has the tag `n` waits on `waits[n]`.  `state` is taken with none but
+/// while a request takes its tag and is written, and while a clunk is, so that a
+/// clunk knows whether somebody will try again after it.  So the one process that
+/// waits for a tag, on `tag_wait`, holds it, and a tag whose message was not sent
+/// after all is given back by a process that holds it, when nobody can be waiting for
+/// one.  The process whose request has the tag `n` waits on `waits[n]`.  `state` is taken with none but
 /// the process table lock held, and nothing is woken, and only a file's own link
 /// locked, in a hold of it.
 pub(crate) struct Session {
@@ -298,7 +299,6 @@ pub(crate) struct Session {
     next_fid: AtomicU32,
     starting: QLock<()>,
     writing: QLock<()>,
-    tag_turn: QLock<()>,
     tag_wait: Rendez,
     waits: [Rendez; NTAG],
     state: IrqLock<State>,
@@ -339,7 +339,6 @@ impl Session {
             next_fid: AtomicU32::new(0),
             starting: QLock::new(()),
             writing: QLock::new(()),
-            tag_turn: QLock::new(()),
             tag_wait: Rendez::new(),
             waits: [const { Rendez::new() }; NTAG],
             state: IrqLock::new(
@@ -383,7 +382,7 @@ impl Session {
     /// session, with any other mount that waits for it.  A server that only
     /// refuses is not hung up on, and can be asked again.
     fn start(&self) -> crate::Result<()> {
-        self.starting.with(|_| {
+        self.starting.with_interruptible(|_| {
             if self.is_dead() {
                 return Err(ERR_HUNGUP);
             }
@@ -507,42 +506,51 @@ impl Session {
         }
         let mut message = bounce_buffer(len)?;
         request.encode(0, &mut message)?;
-        let tag = self.take_tag(bounce_buffer(room.max(REPLY_MIN))?)?;
-        message[HEADER - 2..HEADER].copy_from_slice(&(tag as u16).to_le_bytes());
-        let sent = self.writing.with(|_| self.write(&message));
-        match sent {
-            Err(ERR_INTERRUPTED) => {
-                self.state.with(|state| state.slots[tag] = Slot::Free);
-                self.tag_wait.wakeup();
+        let reply = bounce_buffer(room.max(REPLY_MIN))?;
+        let sent = self.writing.with_interruptible(|_| {
+            let tag = self.take_tag(reply)?;
+            message[HEADER - 2..HEADER].copy_from_slice(&(tag as u16).to_le_bytes());
+            match self.write(&message) {
+                Err(ERR_INTERRUPTED) => {
+                    let unused = self.put_slot(tag, Slot::Free);
+                    drop(unused);
+                    return Err(ERR_INTERRUPTED);
+                }
+                Err(_) => self.die(),
+                Ok(()) => {}
             }
-            Err(_) => self.die(),
-            Ok(()) => {}
-        }
+            Ok(tag)
+        });
         self.send_clunks();
-        if sent == Err(ERR_INTERRUPTED) { Err(ERR_INTERRUPTED) } else { Ok(tag) }
+        sent
     }
 
-    /// Take a tag for a request whose reply goes into `reply`,
-    /// waiting for one when there is none.  This reads the connection only while
-    /// every tag has a request that is unanswered: one that is answered gives
-    /// its tag back without another message.
+    /// Set what has become of `tag`, and give what it was, for the caller to drop
+    /// with no lock held.
+    fn put_slot(&self, tag: usize, slot: Slot) -> Slot {
+        self.state.with(|state| core::mem::replace(&mut state.slots[tag], slot))
+    }
+
+    /// Take a tag for a request whose reply goes into `reply`, for a caller that
+    /// holds `writing`, waiting for one when there is none.  This reads the
+    /// connection only while every tag has a message that is sent and not answered:
+    /// a request that is answered gives its tag back without another message, and
+    /// one that is not sent has no tag, since this process holds `writing`.
     fn take_tag(&self, reply: Vec<u8>) -> crate::Result<usize> {
         let mut slot = Slot::Wanted(reply);
-        self.tag_turn.with(|_| {
-            loop {
-                let taken = self.state.with(|state| {
-                    let tag = state.usable_tag()?;
-                    core::mem::swap(&mut state.slots[tag], &mut slot);
-                    Some(tag)
-                });
-                if let Some(tag) = taken {
-                    return Ok(tag);
-                }
-                let ready = |state: &State| state.usable_tag().is_some();
-                let may_read = |state: &State| !state.any_settled();
-                self.wait(Wait::Interruptible, &self.tag_wait, ready, may_read)?;
+        loop {
+            let taken = self.state.with(|state| {
+                let tag = state.usable_tag()?;
+                core::mem::swap(&mut state.slots[tag], &mut slot);
+                Some(tag)
+            });
+            if let Some(tag) = taken {
+                return Ok(tag);
             }
-        })
+            let ready = |state: &State| state.usable_tag().is_some();
+            let may_read = |state: &State| !state.any_settled();
+            self.wait(Wait::Interruptible, &self.tag_wait, ready, may_read)?;
+        }
     }
 
     /// Wait for the reply to the request `tag`, give its bytes, and free the tag,
@@ -690,17 +698,18 @@ impl Session {
 
     /// Take note that the flush of the request `tag` is answered.
     fn end_flush(&self, tag: usize) -> crate::Result<()> {
-        self.state.with(|state| {
+        let unused = self.state.with(|state| {
             if !core::mem::take(&mut state.flushing[tag]) {
                 return Err(ERR_BADREPLY);
             }
-            match &mut state.slots[tag] {
-                slot @ Slot::Wanted(_) => *slot = Slot::Cancelled,
-                slot @ Slot::Answered => *slot = Slot::Free,
-                _ => {}
-            }
-            Ok(())
+            let next = match &state.slots[tag] {
+                Slot::Wanted(_) => Slot::Cancelled,
+                Slot::Answered => Slot::Free,
+                _ => return Ok(None),
+            };
+            Ok(Some(core::mem::replace(&mut state.slots[tag], next)))
         })?;
+        drop(unused);
         self.waits[tag].wakeup();
         self.tag_wait.wakeup();
         Ok(())
@@ -794,7 +803,8 @@ impl Session {
     }
 
     /// Send the clunks that wait until there is no tag or no room for the next,
-    /// for a caller that holds `writing`.
+    /// for a caller that holds `writing`.  Nobody waits for the tag of a clunk
+    /// there is no room for, as [`Session`] says.
     fn offer_clunks(&self) {
         self.state.with(|state| state.clunks_due = false);
         while let Some((tag, file)) = self.state.with(State::take_clunk) {
@@ -809,7 +819,6 @@ impl Session {
                         state.slots[tag] = Slot::Free;
                         state.put_clunk(file);
                     });
-                    self.tag_wait.wakeup();
                     return;
                 }
                 Err(_) => self.die(),
@@ -949,9 +958,9 @@ impl Mounted {
     }
 
     /// Let go of the file, as [`Session::clunk`] does, and of what it has read
-    /// ahead.
+    /// ahead, unless somebody reads that: it goes with the file then.
     fn clunk(&self) {
-        self.file.listing.with(|listing| *listing = Listing::new());
+        self.file.listing.try_with(|listing| *listing = Listing::new());
         self.session.clunk(Arc::clone(&self.file));
     }
 
@@ -1007,7 +1016,7 @@ impl Mounted {
     /// and passes over the records before `offset`, which must be the start of
     /// one.
     fn read_records(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-        self.file.listing.with(|listing| {
+        self.file.listing.with_interruptible(|listing| {
             if offset == 0 || offset != listing.at {
                 *listing = Listing::new();
             }

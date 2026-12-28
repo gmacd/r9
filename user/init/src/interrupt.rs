@@ -15,6 +15,7 @@ const BUDGET: usize = 1024 * 1024;
 /// Run every check.
 pub fn check() {
     check_pipe();
+    check_queued_reader();
     check_sleep();
     check_held();
 }
@@ -39,11 +40,16 @@ fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
     }
 }
 
-/// Wait until the child `pid` is asleep, kill it, and collect it.
-fn kill_asleep(pid: u64) {
+/// Wait until the child `pid` is asleep.
+fn wait_asleep(pid: u64) {
     while !process(pid, &mut [0; PROC_BUF_LEN]).is_some_and(|(_, state, _)| state == "Sleeping") {
         libr9::sleep(1);
     }
+}
+
+/// Wait until the child `pid` is asleep, kill it, and collect it.
+fn kill_asleep(pid: u64) {
+    wait_asleep(pid);
     expect(write_ctl(pid, b"kill"), "a kill failed");
     let mut buf = [0; AWAIT_BUF_LEN];
     let msg = libr9::await_child(&mut buf);
@@ -62,9 +68,38 @@ fn check_pipe() {
     libr9::println!("interrupt: pipe ok");
 }
 
+/// Two children that read one empty pipe, at the descriptor's own offset, where the
+/// second waits for its turn on the descriptor, and at one they give, where it waits
+/// for its turn on the pipe.  The second is killed, and the first still gets what
+/// is written then.
+fn check_queued_reader() {
+    for offset in [-1, 0] {
+        let Some((r, w)) = libr9::pipe() else { libr9::exits("init: a pipe was not made") };
+        let [_, second] = [(); 2].map(|_| {
+            let pid = child(0, || {
+                let mut buf = [0; 8];
+                if libr9::pread(r, &mut buf, offset) == Some(1) && buf[0] == b'x' {
+                    libr9::exits("fed");
+                }
+            });
+            wait_asleep(pid);
+            pid
+        });
+        kill_asleep(second);
+        expect(libr9::write_all(w, b"x"), "a pipe with a reader was not written");
+        let mut buf = [0; AWAIT_BUF_LEN];
+        let msg = libr9::await_child(&mut buf);
+        expect(msg.is_some_and(|msg| exited_with(msg, "fed")), "the first reader got nothing");
+        expect(libr9::close(r) && libr9::close(w), "a close failed");
+    }
+    libr9::println!("interrupt: queued reader ok");
+}
+
 /// A child in a long `sleep`.
 fn check_sleep() {
-    kill_asleep(child(0, || libr9::sleep(LONG_MS)));
+    kill_asleep(child(0, || {
+        libr9::sleep(LONG_MS);
+    }));
     libr9::println!("interrupt: sleep ok");
 }
 

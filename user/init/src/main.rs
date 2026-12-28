@@ -2172,7 +2172,9 @@ impl BlockedCat {
         loop {
             match process(pid, &mut [0u8; PROC_BUF_LEN]) {
                 Some(("cat", "Sleeping", parent)) => return BlockedCat { r, w, pid, parent },
-                Some(("init" | "cat", ..)) => libr9::sleep(1),
+                Some(("init" | "cat", ..)) => {
+                    libr9::sleep(1);
+                }
                 _ => libr9::exits("init: the status of a child was wrong"),
             }
         }
