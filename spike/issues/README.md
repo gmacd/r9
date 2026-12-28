@@ -40,10 +40,10 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-2 | The page allocator uses memory nodes marked disabled | M3 |
 | S-3 | One raspi4b boot check in forty failed after preemption went in | M4 |
 | S-4 | User programs cannot use FP or SIMD | M9 |
-| S-5 | exec reads the whole program into one static buffer | unassigned |
+| S-5 | exec reads the whole program into one static buffer | done |
 | S-6 | A killed process that is asleep stays asleep | M6 |
 | S-7 | rfork copies the address space with interrupts masked | unassigned |
-| S-9 | Timing windows in self-tests can fail on a stalled host | unassigned |
+| S-9 | Timing windows in self-tests can fail on a stalled host | done |
 | S-10 | The flat kernel image seems to carry .bss as file bytes | unassigned |
 | S-14 | QLock releases its lock before sched: unsafe on several CPUs | M9 |
 | S-15 | A removed mount point strands its mount | unassigned |
@@ -51,3 +51,5 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-17 | proc and srv files have no owner or mode | unassigned |
 | S-18 | rfork and the boot name space use most of a kernel stack | M5 |
 | S-19 | What the mount device does not do | M6 |
+| S-20 | Large address spaces mask interrupts, and cannot fork | unassigned |
+| S-21 | Program text is not shared | unassigned |

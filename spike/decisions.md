@@ -93,6 +93,15 @@ text is already there"; the system-call layer leaves the string alone
 for that marker. No device signature changes, and a server's "out of
 memory" is never taken for the kernel's.
 
+## 21. User space starts at 64 KiB
+
+Programs were linked at 0 and the kernel took 0 for a user address, so a
+null buffer in a system call made the kernel copy through a null
+pointer, and a null pointer in a program read its own text. User space
+now starts at `UZERO`, 0x10000: programs link there, the kernel refuses
+any user address below it and maps nothing there. Plan 9 leaves the
+bottom of the address space unmapped for the same reason.
+
 ## Confirmed by Graham, 2026-12-27
 
 - Opus implements the locking and lifetime work; qwen-4 keeps narrow,
