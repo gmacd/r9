@@ -1,15 +1,24 @@
-//! RP1, the Pi 5 family's I/O chip: its interrupts, the clock and pins of its UART0,
-//! and the pins of its USB sockets' power.
+//! RP1, the Pi 5 family's I/O chip: its interrupts, the memory that devices in it use,
+//! the clock and pins of its UART0, and the pins of its USB sockets' power.
+//!
+//! # Interrupts
 //!
 //! RP1 has no wires to the GIC.  When a source is raised, RP1 writes a message,
 //! MSI-X vector n for source n, to the MIP, which raises the GIC interrupt that
 //! [`interrupt`] takes.
 //!
-//! The sources used here are levels.  RP1 sends one message for a level, and no
-//! other until it is told to look at the source again.  That acknowledgement
-//! follows the handler: before it, the source would still be raised and RP1
-//! would send another message at once, and without it the source goes quiet for
-//! good.
+//! Most sources are levels.  RP1 sends one message for a level, and no other until it
+//! is told to look at the source again.  That acknowledgement follows the handler:
+//! before it, the source would still be raised and RP1 would send another message at
+//! once, and without it the source goes quiet for good.
+//!
+//! The USB controllers' sources are edges by the tree, and each gives a message without being
+//! acknowledged.  One that comes while the handler runs is not lost: the interrupt is an
+//! edge for the GIC too, which keeps it until the handler has returned.  So a handler has
+//! to clear what the device shows as pending *before* it looks for what has happened.
+//! What happens after the look is then a new edge.  An edge that comes before its source
+//! is attached is gone, and one that comes while it is masked may be.  For that
+//! [`unmask`](Shared::unmask) calls the handler of an edge itself.
 //!
 //! A message is a write that nothing waits for, and so is the write that sets
 //! it off.  What a message passes through is therefore set up from the far end:
@@ -17,17 +26,63 @@
 //! before the next, because they are different devices, and only a read shows
 //! that a write has arrived.
 //!
+//! # Bus mastering
+//!
+//! Messages and DMA are both accesses that RP1 starts, and one bit allows them all.  Its
+//! users are the attached sources and the blocks of [`Memory`].  It is on from the first
+//! of them to the last, whichever kind that is.  [`pcie::Rp1::keep_from_memory`] comes
+//! before all this, and nothing here can turn the bit on after it.
+//!
+//! # A device that fails
+//!
+//! Bus mastering can't be turned off to keep one failed USB controller from memory,
+//! because the UART's messages need it.  The controller has to be reset instead, in two
+//! steps (the sections are those of the xHCI specification):
+//!
+//! 1. At once, in an interrupt handler or a process: write 0 to USBCMD, which clears Run
+//!    and the interrupts' enable, and [`mask`](Shared::mask) the source.  Neither waits.
+//! 2. In a process: wait up to 100 ms for HCHalted (5.4.1.1 has 16 ms), then set HCRST,
+//!    and wait up to 1 s until it clears and Controller Not Ready is 0 (4.2).  This can't
+//!    be done in an interrupt handler, as nothing else would run on that CPU meanwhile,
+//!    and the UART's FIFO is full after 3 ms.
+//!
+//! After that the controller has forgotten every address that it was given, and its memory
+//! may be [freed](Memory::free).  If either wait runs out, or the registers read as all
+//! ones, its memory is dropped and so never used for anything else: a controller that
+//! still runs can go on using what it was given.  One that uses other addresses can't be
+//! stopped in this way, as there is no IOMMU.
+//!
+//! A controller that doesn't halt may not be given HCRST (5.4.1).  What would stop it is a
+//! reset from outside xHCI.  Three are likely to exist, and `spike/hardware` describes
+//! none: a soft reset of the `dwc3` core among its own registers, the controllers' lines in
+//! RP1's reset block at 0x4001_4000, and their blocks at 0x4016_0000 and 0x4016_4000.
+//! RP1's datasheet gives the addresses of these blocks and nothing of what is in them.
+//!
+//! # Locks
+//!
+//! One lock, `rp1`, protects the interrupts' registers from here to the MIP, RP1's
+//! config space, what is attached, and the number of blocks of memory.  Under it the lock
+//! of the GIC is taken, and the console's when a line is printed, never the other way
+//! round.  It is not held while a handler runs, nor while memory is allocated and mapped,
+//! which take the locks of the kernel's page table and the page allocator.
+//!
+//! The GIC runs an interrupt on one CPU at a time.  But [`unmask`](Shared::unmask) and
+//! [`detach`](Shared::detach) say how a handler can still run where it isn't expected.
+//!
 //! The registers are in chapter 6 of the RP1 datasheet, and in
 //! `spike/hardware/bcm2712-pcie.md`.
 
 use port::Result;
+use port::arch::{splhi, splx};
 use port::fdt::{DeviceTree, Node};
 use port::mcslock::IrqLock;
+use port::mem::{PhysAddr, PhysRange, VirtRange};
 use port::pci::{Msix, MsixEntry};
 #[cfg(not(test))]
 use port::println;
 
-use crate::deviceutil::Registers;
+use crate::deviceutil::{self, Registers, complete_accesses};
+use crate::gic::Trigger;
 use crate::io::Mmio;
 use crate::mip::{self, Mip};
 use crate::timer::{self, Wait};
@@ -48,8 +103,13 @@ const IACK: u32 = 1 << 2;
 /// Has RP1 wait for IACK between two messages.
 const IACK_EN: u32 = 1 << 3;
 
-/// The configuration of an enabled source.
-const ENABLED: u32 = ENABLE | IACK_EN;
+/// The configuration of a source that is on: only a level waits for IACK.
+fn enabled(trigger: Trigger) -> u32 {
+    match trigger {
+        Trigger::Level => ENABLE | IACK_EN,
+        Trigger::Edge => ENABLE,
+    }
+}
 
 /// The state of the sources, 32 to a word.
 const RAW_STATUS: usize = 0x108;
@@ -57,7 +117,9 @@ const RAW_STATUS: usize = 0x108;
 /// The sources that have a configuration register.
 const MAX_SOURCES: usize = 64;
 
-/// The flags cell of a level source, active high, in the device tree.
+/// The flags cell of a source in the device tree: a rising edge, or a level that is
+/// active high.
+const RISING_EDGE: u32 = 1;
 const LEVEL_HIGH: u32 = 4;
 
 /// The self-test raises the source this often.  The second time shows that the
@@ -146,6 +208,7 @@ pub struct PinState {
     pub control: u32,
 }
 
+const USB_COMPATIBLE: &str = "snps,dwc3";
 const CLOCKS_COMPATIBLE: &str = "raspberrypi,rp1-clocks";
 const CRYSTAL_COMPATIBLE: &str = "fixed-clock";
 
@@ -248,30 +311,44 @@ fn configuration_register(source: usize) -> usize {
     0x008 + 4 * source
 }
 
-/// The source of the interrupt of a device in RP1.
-pub fn source_from_dt(dt: &DeviceTree, node: Node) -> Result<usize> {
+/// An interrupt source of RP1's, as the device tree describes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Source {
+    pub number: usize,
+    pub trigger: Trigger,
+}
+
+/// The first source of the interrupts of a device in RP1.
+pub fn source_from_dt(dt: &DeviceTree, node: Node) -> Result<Source> {
     let rp1 = pcie::find_rp1(dt).ok_or("no rp1 in the tree")?;
     if dt.interrupt_controller(&node) != Some(rp1) {
         return Err("the interrupt is not an rp1 source");
     }
     let prop = dt.property(&node, "interrupts").ok_or("node has no interrupts")?;
     let mut cells = dt.property_value_as_u32_iter(&prop);
-    match (cells.next(), cells.next()) {
-        (Some(source), Some(LEVEL_HIGH)) => Ok(source as usize),
-        (Some(_), Some(_)) => Err("the rp1 source is not a level"),
-        _ => Err("node has too few interrupts"),
-    }
+    let (Some(number), Some(flags)) = (cells.next(), cells.next()) else {
+        return Err("node has too few interrupts");
+    };
+    let trigger = match flags {
+        RISING_EDGE => Trigger::Edge,
+        LEVEL_HIGH => Trigger::Level,
+        _ => return Err("the rp1 source is neither a rising edge nor a high level"),
+    };
+    Ok(Source { number: number as usize, trigger })
 }
 
 /// The GIC, as far as RP1's interrupts need it.
-trait Gic {
+pub trait Gic {
     /// Have the interrupt `intid` call [`Shared::interrupt`].
     fn enable(&self, intid: usize) -> Result<()>;
     fn mask(&self, intid: usize);
+
+    /// Undo [`Gic::mask`], and drop what is pending from before.
+    fn unmask(&self, intid: usize);
     fn is_pending(&self, intid: usize) -> bool;
 }
 
-struct SystemGic;
+pub struct SystemGic;
 
 impl Gic for SystemGic {
     fn enable(&self, intid: usize) -> Result<()> {
@@ -280,6 +357,10 @@ impl Gic for SystemGic {
 
     fn mask(&self, intid: usize) {
         gic::mask(intid);
+    }
+
+    fn unmask(&self, intid: usize) {
+        gic::unmask_edge(intid);
     }
 
     fn is_pending(&self, intid: usize) -> bool {
@@ -293,6 +374,10 @@ struct Selftest {
 
     /// The interrupts taken since it began.
     taken: usize,
+
+    /// Raise the source once more when the handler has returned, before the interrupt
+    /// ends.
+    raise_again: bool,
 }
 
 /// How far a message got, to print when it didn't arrive.
@@ -303,9 +388,31 @@ struct Trace {
     gic_pending: bool,
 }
 
+/// A source that has a handler.
+struct Attached {
+    handler: gic::Handler,
+    trigger: Trigger,
+    masked: bool,
+}
+
+/// A set of sources, a bit for each.
+#[derive(Clone, Copy, Default)]
+struct Sources(u64);
+
+impl Sources {
+    fn set(&mut self, source: usize, is_in: bool) {
+        self.0 = self.0 & !(1 << source) | u64::from(is_in) << source;
+    }
+
+    fn has(self, source: usize) -> bool {
+        self.0 >> source & 1 != 0
+    }
+}
+
 /// RP1's interrupts and all they pass through.
 struct Interrupts<R, G> {
     rp1: pcie::Rp1<R>,
+    dma_ranges: pcie::DmaRanges,
     msix: Msix,
     table: R,
     configuration: R,
@@ -313,15 +420,30 @@ struct Interrupts<R, G> {
     mip: Mip<R>,
     gic: G,
 
-    /// What each source calls, or `None` while it is off.
+    /// What each source calls, or `None` while it is off, and which of them are edges and
+    /// which are masked.
     handlers: [Option<gic::Handler>; MAX_SOURCES],
+    edges: Sources,
+    masked: Sources,
+
+    /// The sources whose GIC interrupt calls [`Shared::interrupt`].  The GIC keeps that
+    /// when a source goes away.
+    known_to_gic: Sources,
+
+    /// The blocks of [`Memory`] that devices have.
+    blocks: usize,
     selftest: Option<Selftest>,
 }
 
 impl<R: Registers, G: Gic> Interrupts<R, G> {
     /// Set up what all sources share, and mask every vector.  RP1 can't send
     /// anything yet.  Everything is found and mapped before the first write.
-    fn new(mut rp1: pcie::Rp1<R>, mip_description: mip::Description, gic: G) -> Result<Self> {
+    fn new(
+        mut rp1: pcie::Rp1<R>,
+        dma_ranges: pcie::DmaRanges,
+        mip_description: mip::Description,
+        gic: G,
+    ) -> Result<Self> {
         let msix = rp1.msix()?;
         let table = rp1.map_msix_table(&msix)?;
         let configuration = rp1.map_peripherals(CONFIGURATION)?;
@@ -336,120 +458,203 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
             let [.., control] = MsixEntry::registers(vector);
             table.write32_and_wait(control, MsixEntry::MASKED);
         }
-        let handlers = [None; MAX_SOURCES];
         Ok(Self {
             rp1,
+            dma_ranges,
             msix,
             table,
             configuration,
             mip_description,
             mip,
             gic,
-            handlers,
+            handlers: [None; MAX_SOURCES],
+            edges: Sources::default(),
+            masked: Sources::default(),
+            known_to_gic: Sources::default(),
+            blocks: 0,
             selftest: None,
         })
     }
 
-    /// Call `handler` with `source` each time it is raised.  After an error the
-    /// source is off.
-    fn enable(&mut self, source: usize, handler: gic::Handler) -> Result<()> {
-        if source >= self.msix.vectors.min(MAX_SOURCES) {
+    fn attach(&mut self, source: Source, handler: gic::Handler) -> Result<()> {
+        let Source { number, trigger } = source;
+        if number >= self.msix.vectors.min(MAX_SOURCES) {
             return Err("the rp1 source has no msi-x vector");
         }
-        if self.handlers[source].is_some() {
+        if self.handlers[number].is_some() {
             return Err("the rp1 source already has a handler");
         }
-        let intid = self.mip_description.intid(source)?;
-        self.handlers[source] = Some(handler);
-        self.connect(source, intid).inspect_err(|_| self.disable(source))
+        let intid = self.mip_description.intid(number)?;
+        self.handlers[number] = Some(handler);
+        self.edges.set(number, trigger == Trigger::Edge);
+        self.masked.set(number, true);
+        self.connect(number, intid).inspect_err(|_| self.detach(number))
     }
 
-    /// Set up the way of a source's messages from the GIC back to RP1, and then
-    /// the source.
+    /// Set up the way of a source's messages from the GIC back to RP1's vector, which
+    /// stays masked.  The source stays off.
     fn connect(&mut self, source: usize, intid: usize) -> Result<()> {
-        let configuration = configuration_register(source);
-        self.configuration.write32_and_wait(configuration, 0);
-        self.gic.enable(intid)?;
+        self.configuration.write32_and_wait(configuration_register(source), 0);
+        if !self.known_to_gic.has(source) {
+            self.gic.enable(intid)?;
+            self.known_to_gic.set(source, true);
+        } else {
+            self.gic.unmask(intid);
+        }
         self.mip.unmask(source);
-        self.rp1.set_bus_master(true)?;
+        self.update_bus_master()?;
 
         let [address_low, address_high, data, control] = MsixEntry::registers(source);
         let entry = MsixEntry { address: self.mip_description.address, data: source as u32 };
         for (reg, value) in [address_low, address_high, data].into_iter().zip(entry.message()) {
             self.table.write32(reg, value);
         }
-        self.table.write32_and_wait(control, 0);
-        self.rp1.enable_msix(&self.msix)?;
-
-        self.configuration.write32(configuration, IACK_EN);
-        self.configuration.write32(configuration, ENABLED);
-        self.configuration.write32_and_wait(configuration, ENABLED | IACK);
-        Ok(())
+        self.table.write32_and_wait(control, MsixEntry::MASKED);
+        self.rp1.enable_msix(&self.msix)
     }
 
-    /// Switch a source off, from RP1 on.  With no source left, RP1 can start no
-    /// accesses at all.
-    ///
-    /// A message may still be on its way, so the GIC keeps its handler, and
-    /// [`Shared::interrupt`] ignores a source that is off.  That also means that
-    /// the source can't be enabled again.
-    fn disable(&mut self, source: usize) {
+    /// Let RP1 start accesses of its own exactly while something needs it to.
+    fn update_bus_master(&mut self) -> Result<()> {
+        let is_needed = self.blocks > 0 || self.handlers.iter().any(Option::is_some);
+        self.rp1.set_bus_master(is_needed)
+    }
+
+    fn detach(&mut self, source: usize) {
         let Ok(intid) = self.mip_description.intid(source) else {
             return;
         };
+        if self.handlers.get_mut(source).and_then(Option::take).is_none() {
+            return;
+        }
         self.configuration.write32_and_wait(configuration_register(source), 0);
-        let [.., control] = MsixEntry::registers(source);
-        self.table.write32_and_wait(control, MsixEntry::MASKED);
+        self.set_masked(source, true);
         self.mip.mask(source);
         self.gic.mask(intid);
-        self.handlers[source] = None;
-        if self.handlers.iter().all(Option::is_none)
-            && let Err(msg) = self.rp1.set_bus_master(false)
-        {
+        self.report_bus_master();
+    }
+
+    /// As [`Interrupts::update_bus_master`], when a user has gone.
+    fn report_bus_master(&mut self) {
+        if let Err(msg) = self.update_bus_master() {
             println!("rp1: can't stop its accesses: {msg}");
         }
     }
 
-    /// The source that raised `intid`, and its handler, unless it is off.
+    /// Mask or unmask the vector of a source.
+    fn set_masked(&self, source: usize, masked: bool) {
+        let [.., control] = MsixEntry::registers(source);
+        self.table.write32_and_wait(control, if masked { MsixEntry::MASKED } else { 0 });
+    }
+
+    fn attached(&self, source: usize) -> Result<Attached> {
+        let handler =
+            self.handlers.get(source).copied().flatten().ok_or("the rp1 source is off")?;
+        let trigger = if self.edges.has(source) { Trigger::Edge } else { Trigger::Level };
+        Ok(Attached { handler, trigger, masked: self.masked.has(source) })
+    }
+
+    /// Mask a source that is attached.  An edge that comes now is left to its vector.
+    fn mask(&mut self, source: usize) -> Result<()> {
+        self.attached(source)?;
+        self.masked.set(source, true);
+        self.set_masked(source, true);
+        Ok(())
+    }
+
+    /// Unmask a source that is attached, and switch it on.  RP1 looks at a level again,
+    /// because a message that was on its way when it was masked has been ignored.
+    fn unmask(&mut self, source: usize) -> Result<Attached> {
+        let attached = self.attached(source)?;
+        self.masked.set(source, false);
+        self.set_masked(source, false);
+        let (register, on) = (configuration_register(source), enabled(attached.trigger));
+        match attached.trigger {
+            Trigger::Level => {
+                self.configuration.write32(register, IACK_EN);
+                self.configuration.write32(register, on);
+                self.configuration.write32_and_wait(register, on | IACK);
+            }
+            Trigger::Edge => {
+                self.configuration.write32_and_wait(register, on);
+            }
+        }
+        Ok(attached)
+    }
+
+    /// The source that raised `intid`, and its handler, unless it is off or masked.
     ///
     /// In the self-test, this drops TEST, as a handler makes a device drop its
     /// interrupt, and switches off a source that doesn't stop.
     fn take(&mut self, intid: usize) -> Option<(usize, gic::Handler)> {
         let source = self.mip_description.interrupt(intid)?;
-        let handler = (*self.handlers.get(source)?)?;
+        let Attached { handler, trigger, masked } = self.attached(source).ok()?;
         if let Some(selftest) = self.selftest.as_mut().filter(|test| test.source == source) {
             selftest.taken += 1;
             if selftest.taken > SELFTEST_MAX_TAKEN {
-                self.disable(source);
+                self.detach(source);
                 return None;
             }
-            self.configuration.write32(configuration_register(source), ENABLED);
+            self.configuration.write32(configuration_register(source), enabled(trigger));
         }
-        Some((source, handler))
+        (!masked).then_some((source, handler))
     }
 
-    /// Have RP1 look at the source again, once its handler has returned.  Writes
+    /// End an interrupt whose handler has returned.  RP1 looks at a level again.  Writes
     /// to one device stay in order, so the handler's to RP1 come first.
-    fn acknowledge(&mut self, source: usize) {
-        if self.handlers[source].is_some() {
-            self.configuration.write32(configuration_register(source), ENABLED | IACK);
+    fn finish(&mut self, source: usize) {
+        if let Some(selftest) = self.selftest.as_mut().filter(|test| test.source == source)
+            && core::mem::take(&mut selftest.raise_again)
+        {
+            self.raise();
         }
+        if let Ok(Attached { trigger: Trigger::Level, .. }) = self.attached(source) {
+            let on = enabled(Trigger::Level);
+            self.configuration.write32(configuration_register(source), on | IACK);
+        }
+    }
+
+    /// Count a block of memory, if RP1 reaches it, and return its address for a device.
+    fn share(&mut self, pages: PhysRange, align: usize) -> Result<u64> {
+        let address = self.rp1.device_address(&self.dma_ranges, pages)?;
+        if !address.is_multiple_of(align as u64) {
+            return Err("the memory is not aligned for the device");
+        }
+        self.blocks += 1;
+        self.update_bus_master().inspect_err(|_| self.unshare())?;
+        Ok(address)
+    }
+
+    fn unshare(&mut self) {
+        self.blocks -= 1;
+        self.report_bus_master();
     }
 
     fn begin_selftest(&mut self, source: usize) -> Result<()> {
-        if self.handlers.get(source).is_none_or(Option::is_none) {
-            return Err("the rp1 source is off");
+        self.attached(source)?;
+        if self.selftest.is_some() {
+            return Err("another rp1 source is under test");
         }
-        self.selftest = Some(Selftest { source, taken: 0 });
+        self.selftest = Some(Selftest { source, taken: 0, raise_again: false });
         Ok(())
     }
 
-    /// Raise the source under test by hand.
+    /// Raise the source under test by hand.  It is low before, so this is an edge.
     fn raise(&mut self) {
-        if let Some(Selftest { source, .. }) = self.selftest {
-            let register = configuration_register(source);
-            self.configuration.write32_and_wait(register, ENABLED | TEST);
+        if let Some(Selftest { source, .. }) = self.selftest
+            && let Ok(Attached { trigger, .. }) = self.attached(source)
+        {
+            let (register, on) = (configuration_register(source), enabled(trigger));
+            self.configuration.write32_and_wait(register, on);
+            self.configuration.write32_and_wait(register, on | TEST);
         }
+    }
+
+    /// Raise the source under test, and once more while its handler runs.
+    fn raise_twice(&mut self) {
+        if let Some(selftest) = &mut self.selftest {
+            selftest.raise_again = true;
+        }
+        self.raise();
     }
 
     /// The interrupts taken in the self-test, or `None` once its source is off.
@@ -472,9 +677,9 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
     }
 }
 
-/// RP1's interrupts, once [`init`] has set them up.  Handlers run with the lock
-/// released.
-struct Shared<R, G>(IrqLock<Option<Interrupts<R, G>>>);
+/// RP1's interrupts and bus mastering, once [`init`] has set them up.  A source is named
+/// by its number, which is also what its handler is given.
+pub struct Shared<R, G>(IrqLock<Option<Interrupts<R, G>>>);
 
 impl<R: Registers, G: Gic> Shared<R, G> {
     const fn new() -> Self {
@@ -491,23 +696,101 @@ impl<R: Registers, G: Gic> Shared<R, G> {
     fn interrupt(&self, intid: usize) {
         if let Ok(Some((source, handler))) = self.with(|interrupts| interrupts.take(intid)) {
             handler(source);
-            let _ = self.with(|interrupts| interrupts.acknowledge(source));
+            let _ = self.with(|interrupts| interrupts.finish(source));
         }
     }
 
-    /// Check that an enabled source's interrupts arrive, and go on arriving, by
-    /// raising it by hand.  The device's own interrupt must be masked.  `wait` is
-    /// [`timer::wait_for`].  After an error the source is off.
-    fn selftest(&self, source: usize, wait: &Wait<'_>) -> Result<()> {
+    /// Give `source` a handler.  It stays masked until [`Shared::unmask`], so that a
+    /// driver can first put what the handler looks for in its place.  After an error the
+    /// source is off.
+    pub fn attach(&self, source: Source, handler: gic::Handler) -> Result<()> {
+        self.with(|interrupts| interrupts.attach(source, handler))?
+    }
+
+    /// Let an attached source interrupt.
+    ///
+    /// For an edge this calls the handler once itself, because an edge may have come and
+    /// gone before.  That call is not in an interrupt: it is in the process that calls
+    /// this, or in the boot, with interrupts masked on this CPU alone.  So the caller may
+    /// hold no lock that the handler takes.  With several CPUs the real interrupt can run
+    /// the handler on another at the same time, so what the handler uses needs an
+    /// [`IrqLock`], and masked interrupts don't stand in for one.
+    pub fn unmask(&self, source: usize) -> Result<()> {
+        let Attached { handler, trigger, .. } =
+            self.with(|interrupts| interrupts.unmask(source))??;
+        if trigger == Trigger::Edge {
+            let status = splhi();
+            handler(source);
+            splx(status);
+        }
+        Ok(())
+    }
+
+    /// Keep an attached source from interrupting until [`Shared::unmask`].  No call of the
+    /// handler starts after this, but one that has started may still run on another CPU.
+    /// This doesn't wait, and a handler may call it.
+    pub fn mask(&self, source: usize) -> Result<()> {
+        self.with(|interrupts| interrupts.mask(source))?
+    }
+
+    /// Switch a source off, from RP1 on, and forget its handler.  It can be attached again.
+    /// Does nothing if the source is off.
+    ///
+    /// A message may still be on its way, which is ignored.  As with [`Shared::mask`], a
+    /// call of the handler that has started may still run on another CPU.
+    pub fn detach(&self, source: usize) {
+        let _ = self.with(|interrupts| interrupts.detach(source));
+    }
+
+    /// Check that an unmasked source's interrupts arrive, and go on arriving, by
+    /// raising it by hand.  For an edge that includes one that comes while the handler
+    /// runs.  The device's own interrupt must be masked, IRQ unmasked, and the timer
+    /// running.  `wait` is [`timer::wait_for`].  After an error the source is off.
+    pub fn selftest(&self, source: Source, wait: &Wait<'_>) -> Result<()> {
+        self.with_selftest(source.number, || {
+            (0..SELFTEST_ROUNDS).try_for_each(|round| self.selftest_round(round, wait))?;
+            if source.trigger == Trigger::Edge {
+                self.selftest_in_handler(wait)?;
+            }
+            self.quiet(wait).map(|_| ())
+        })
+    }
+
+    /// Check that an unmasked edge that comes under the mask doesn't interrupt, and
+    /// return whether it does afterwards.  Either is good, as [`Shared::unmask`] allows for
+    /// both.  Under the same conditions as [`Shared::selftest`].
+    ///
+    /// The source is unmasked twice, so that nothing of the edge can be left for whoever
+    /// attaches the source next.
+    pub fn selftest_mask(&self, source: usize, wait: &Wait<'_>) -> Result<bool> {
+        self.with_selftest(source, || {
+            let before = self.quiet(wait)?;
+            self.mask(source)?;
+            self.with(Interrupts::raise)?;
+            if self.quiet(wait)? != before {
+                return Err("rp1's interrupt arrives though it is masked");
+            }
+            self.with(|interrupts| interrupts.unmask(source))??;
+            let after = self.quiet(wait)?;
+            self.mask(source)?;
+            self.with(|interrupts| interrupts.unmask(source))??;
+            if after > before + 1 || self.quiet(wait)? != after {
+                return Err("rp1's interrupt arrives again after its mask");
+            }
+            Ok(after != before)
+        })
+    }
+
+    /// Run `test` as the self-test of `source`.  After an error the source is off, and how
+    /// far its message got is printed.
+    fn with_selftest<T>(&self, source: usize, test: impl FnOnce() -> Result<T>) -> Result<T> {
         self.with(|interrupts| interrupts.begin_selftest(source))??;
-        let result = (0..SELFTEST_ROUNDS)
-            .try_for_each(|round| self.selftest_round(round, wait))
-            .and_then(|()| self.quiet(wait).map(|_| ()));
+        let result = test();
         let trace = self.with(|interrupts| {
             interrupts.selftest = None;
             result.is_err().then(|| {
                 let trace = interrupts.trace(source);
-                interrupts.disable(source);
+                interrupts.detach(source);
                 trace
             })
         })?;
@@ -537,30 +820,35 @@ impl<R: Registers, G: Gic> Shared<R, G> {
             (false, _) => Err("rp1's interrupt arrives only once"),
         }
     }
+
+    fn selftest_in_handler(&self, wait: &Wait<'_>) -> Result<()> {
+        let both = self.quiet(wait)? + 2;
+        self.with(Interrupts::raise_twice)?;
+        let arrived = wait(SELFTEST_LIMIT_NS, &mut || {
+            self.with(|interrupts| interrupts.taken()).is_ok_and(|taken| taken >= Some(both))
+        });
+        if arrived { Ok(()) } else { Err("an rp1 edge is lost while its handler runs") }
+    }
+
+    /// As [`Interrupts::share`].
+    fn share(&self, pages: PhysRange, align: usize) -> Result<u64> {
+        self.with(|interrupts| interrupts.share(pages, align))?
+    }
+
+    /// Undo [`Shared::share`].
+    fn unshare(&self) {
+        let _ = self.with(Interrupts::unshare);
+    }
 }
 
-static INTERRUPTS: Shared<Mmio, SystemGic> = Shared::new();
+pub static INTERRUPTS: Shared<Mmio, SystemGic> = Shared::new();
 
 /// Set up RP1's interrupts, with every source off.
 pub fn init(dt: &DeviceTree, rp1: pcie::Rp1) -> Result<()> {
     let rc = pcie::find(dt).ok_or("no root complex in the tree")?;
     let mip = mip::Description::new(dt, rc)?;
-    let interrupts = Interrupts::new(rp1, mip, SystemGic)?;
-    INTERRUPTS.0.with(|slot| *slot = Some(interrupts));
-    Ok(())
-}
-
-/// Call `handler` with `source` each time that source is raised.  After an
-/// error the source is off.
-pub fn enable(source: usize, handler: gic::Handler) -> Result<()> {
-    INTERRUPTS.with(|interrupts| interrupts.enable(source, handler))?
-}
-
-/// Check that the interrupts of an enabled source arrive.  IRQ must be unmasked,
-/// the timer running, and the device's own interrupt masked.  After an error the
-/// source is off.
-pub fn selftest(source: usize) -> Result<()> {
-    INTERRUPTS.selftest(source, &timer::wait_for)
+    Interrupts::new(rp1, pcie::DmaRanges::new(dt), mip, SystemGic)
+        .map(|interrupts| INTERRUPTS.0.with(|slot| *slot = Some(interrupts)))
 }
 
 /// The handler of every GIC interrupt that RP1's messages raise.
@@ -568,16 +856,148 @@ fn interrupt(intid: usize) {
     INTERRUPTS.interrupt(intid);
 }
 
+/// Memory that one device in RP1 shares with the kernel.  RP1 doesn't look in the caches,
+/// so the kernel's mapping goes past them.
+///
+/// Dropping this gives nothing back: the memory stays mapped and allocated, and RP1 a bus
+/// master.  That is right for a device that may still use it.
+#[must_use]
+pub struct Memory {
+    /// Where the kernel has it.
+    pub range: VirtRange,
+
+    /// Where the device finds it.
+    pub address: u64,
+    pages: PhysRange,
+}
+
+impl Memory {
+    /// Give the memory back, and stop RP1's accesses if nothing else needs them.
+    ///
+    /// # Safety
+    /// The kernel uses the memory no more, and the device has let go of it: the device has
+    /// been reset, or has said that it is done with every address in here.
+    pub unsafe fn free(self) {
+        INTERRUPTS.unshare();
+        // SAFETY: as the caller says.
+        unsafe { deviceutil::free_uncached(self.range, self.pages) };
+    }
+}
+
+/// Allocate `len` bytes, or somewhat more, for a device in RP1, and let RP1 start accesses
+/// of its own.  The memory is contiguous and zeroed, and starts at a multiple of `align`, a
+/// power of two, for the CPU and for the device.  A device that was running before has to be
+/// reset first.  It is an error if RP1 can't reach the memory or is kept from it, and then
+/// nothing is allocated.  Interrupt handlers may not call this.
+pub fn allocate(len: usize, align: usize) -> Result<Memory> {
+    const ANYWHERE: PhysAddr = PhysAddr::new(u64::MAX);
+    let (range, pages) = deviceutil::alloc_uncached(len, align, ANYWHERE)?;
+    let address = INTERRUPTS.share(pages, align).inspect_err(|_| {
+        // SAFETY: no device has been told of the memory, and nothing here uses it.
+        unsafe { deviceutil::free_uncached(range, pages) }
+    })?;
+    Ok(Memory { range, address, pages })
+}
+
+/// The sources of the enabled USB controllers in RP1.
+fn usb_sources<'a>(dt: &'a DeviceTree<'a>) -> impl Iterator<Item = Result<Source>> + 'a {
+    let rp1 = pcie::find_rp1(dt);
+    dt.find_compatible(USB_COMPATIBLE)
+        .filter(move |node| rp1.is_some() && dt.parent(node) == rp1 && dt.node_is_enabled(node))
+        .map(|node| source_from_dt(dt, node))
+}
+
+/// Check the interrupts of the USB controllers in RP1, and the memory that they will use.
+/// The controllers aren't touched, and their own interrupts must be off.  Their sources are
+/// off again after this, and nothing of the test is left for their driver.  IRQ must be
+/// unmasked, and the timer running.
+pub fn selftest(dt: &DeviceTree) {
+    if INTERRUPTS.with(|_| ()).is_err() {
+        return;
+    }
+    for source in usb_sources(dt) {
+        let source = match source {
+            Ok(source) => source,
+            Err(msg) => {
+                println!("rp1: a usb controller has no interrupt: {msg}");
+                continue;
+            }
+        };
+        let number = source.number;
+        match selftest_usb(source) {
+            Ok(kept) => {
+                let fate = if kept { "kept" } else { "lost" };
+                println!("rp1: source {number}: edge self-test ok, one under the mask is {fate}");
+            }
+            Err(msg) => println!("rp1: source {number}: edge self-test failed: {msg}"),
+        }
+    }
+    if let Err(msg) = selftest_memory() {
+        println!("rp1: memory self-test failed: {msg}");
+    }
+}
+
+fn selftest_usb(source: Source) -> Result<bool> {
+    fn ignore(_source: usize) {}
+    if source.trigger != Trigger::Edge {
+        return Err("the source is not an edge");
+    }
+    INTERRUPTS.attach(source, ignore)?;
+    let kept = INTERRUPTS
+        .unmask(source.number)
+        .and_then(|()| INTERRUPTS.selftest(source, &timer::wait_for))
+        .and_then(|()| INTERRUPTS.selftest_mask(source.number, &timer::wait_for));
+    INTERRUPTS.detach(source.number);
+    kept
+}
+
+/// The length and alignment of the block that the self-test allocates.  The alignment is
+/// more than a page, which the allocator gives by itself.
+const SELFTEST_LEN: usize = 0x6000;
+const SELFTEST_ALIGN: usize = 0x1_0000;
+
+/// Allocate a block, check that it is zeroed and takes writes, and free it.  Whether a
+/// device finds it at its address is not shown.
+fn selftest_memory() -> Result<()> {
+    let memory = allocate(SELFTEST_LEN, SELFTEST_ALIGN)?;
+    let words = core::ptr::with_exposed_provenance_mut::<u32>(memory.range.start);
+    let mut good = true;
+    for n in 0..SELFTEST_LEN / size_of::<u32>() {
+        // SAFETY: the word is in the block, which is mapped, and nothing else uses it.
+        good &= unsafe {
+            let was_zero = words.add(n).read_volatile() == 0;
+            words.add(n).write_volatile(!(n as u32));
+            complete_accesses();
+            was_zero && words.add(n).read_volatile() == !(n as u32)
+        };
+    }
+    println!(
+        "rp1: {SELFTEST_LEN:#x} bytes at {}, {:#x} for a device",
+        memory.pages, memory.address
+    );
+    // SAFETY: no device was told of the block, and this is done with it.
+    unsafe { memory.free() };
+    if good { Ok(()) } else { Err("it isn't zeroed, or doesn't take writes") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pcie::tests::{Board, FakeRegisters, placed_rp1};
+    use crate::pcie::tests::{Board, FakeRegisters, placed_rp1, stock_dma_ranges};
     use std::cell::RefCell;
     use std::rc::Rc;
 
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
 
     const UART0: usize = 25;
+    const LEVEL: Source = Source { number: UART0, trigger: Trigger::Level };
+
+    /// The USB controllers' sources and the GIC's interrupts for them.
+    const USB: [Source; 2] = [
+        Source { number: 31, trigger: Trigger::Edge },
+        Source { number: 36, trigger: Trigger::Edge },
+    ];
+    const USB_INTIDS: [usize; 2] = [191, 196];
     const INTID: usize = 185;
 
     type SharedBoard = Rc<RefCell<Board>>;
@@ -586,6 +1006,30 @@ mod tests {
         /// The board, for [`handler`], and how often that has run.
         static BOARD: RefCell<Option<SharedBoard>> = const { RefCell::new(None) };
         static HANDLED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+
+        /// The calls of [`first`] and of [`second`], and what [`first`] does besides.
+        static CALLS: RefCell<[Vec<usize>; 2]> = const { RefCell::new([vec![], vec![]]) };
+        static FIRST: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    fn first(source: usize) {
+        CALLS.with_borrow_mut(|calls| calls[0].push(source));
+        if let Some(action) = FIRST.take() {
+            action();
+        }
+    }
+
+    fn second(source: usize) {
+        CALLS.with_borrow_mut(|calls| calls[1].push(source));
+    }
+
+    /// How often [`first`] and [`second`] were called, each with its own source.
+    fn calls() -> [usize; 2] {
+        CALLS.with_borrow(|calls| {
+            assert!(calls[0].iter().all(|source| *source == USB[0].number));
+            assert!(calls[1].iter().all(|source| *source == USB[1].number));
+            [calls[0].len(), calls[1].len()]
+        })
     }
 
     /// Serves the source's device, which then drops its interrupt.
@@ -614,6 +1058,13 @@ mod tests {
             board.gic_enabled.retain(|enabled| *enabled != intid);
         }
 
+        fn unmask(&self, intid: usize) {
+            let mut board = self.0.borrow_mut();
+            board.writes.push((GIC_ENABLE, intid as u32));
+            board.gic_pending.retain(|pending| *pending != intid);
+            board.gic_enabled.push(intid);
+        }
+
         fn is_pending(&self, intid: usize) -> bool {
             self.0.borrow().gic_pending.contains(&intid)
         }
@@ -629,6 +1080,10 @@ mod tests {
 
         fn mask(&self, intid: usize) {
             self.0.mask(intid);
+        }
+
+        fn unmask(&self, intid: usize) {
+            self.0.unmask(intid);
         }
 
         fn is_pending(&self, intid: usize) -> bool {
@@ -654,7 +1109,11 @@ mod tests {
         let (rp1, board) = placed_rp1(board);
         BOARD.set(Some(board.clone()));
         HANDLED.set(0);
-        let interrupts = Interrupts::new(rp1, mip, gic(FakeGic(board.clone()))).ok().unwrap();
+        CALLS.set([vec![], vec![]]);
+        FIRST.set(None);
+        let interrupts = Interrupts::new(rp1, stock_dma_ranges(), mip, gic(FakeGic(board.clone())))
+            .ok()
+            .unwrap();
         let shared = Shared::new();
         shared.0.with(|slot| *slot = Some(interrupts));
         (shared, board)
@@ -662,8 +1121,39 @@ mod tests {
 
     fn enabled(board: Board) -> (Shared<FakeRegisters, FakeGic>, SharedBoard) {
         let (shared, board) = set_up(board, |gic| gic);
-        assert_eq!(shared.with(|interrupts| interrupts.enable(UART0, handler)), Ok(Ok(())));
+        assert_eq!(shared.attach(LEVEL, handler), Ok(()));
+        assert_eq!(shared.unmask(UART0), Ok(()));
         (shared, board)
+    }
+
+    /// Both of the USB controllers' sources, unmasked, with the calls that this makes
+    /// forgotten.
+    fn edges(board: Board) -> (&'static Shared<FakeRegisters, FakeGic>, SharedBoard) {
+        let (shared, board) = set_up(board, |gic| gic);
+        for (source, handler) in USB.into_iter().zip([first as fn(usize), second]) {
+            assert_eq!(shared.attach(source, handler), Ok(()));
+            assert_eq!(shared.unmask(source.number), Ok(()));
+        }
+        assert_eq!(calls(), [1, 1]);
+        CALLS.set([vec![], vec![]]);
+        (Box::leak(Box::new(shared)), board)
+    }
+
+    /// A board that keeps an edge under the mask, or loses it.
+    fn board_that(keeps_masked: bool) -> Board {
+        let mut board = Board::new();
+        board.keeps_masked = keeps_masked;
+        board
+    }
+
+    /// The device of `source` raises an edge, and drops it.
+    fn pulse(board: &SharedBoard, source: Source) {
+        board.borrow_mut().set_raised(source.number, true);
+        board.borrow_mut().set_raised(source.number, false);
+    }
+
+    fn is_bus_master(board: &SharedBoard) -> bool {
+        board.borrow().config[&0x04] & 0b100 != 0
     }
 
     /// Take one interrupt if there is one, as [`gic::irq`] does.
@@ -674,7 +1164,7 @@ mod tests {
 
     /// Run the self-test, taking interrupts while it waits.
     fn selftest(shared: &Shared<FakeRegisters, FakeGic>, board: &SharedBoard) -> Result<()> {
-        shared.selftest(UART0, &|_, done| {
+        shared.selftest(LEVEL, &|_, done| {
             (0..100).any(|_| {
                 take_one(shared, board);
                 done()
@@ -695,9 +1185,30 @@ mod tests {
     #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_tree_gives_uart0s_source() {
         let dt = DeviceTree::new(PI500_DTB).unwrap();
-        assert_eq!(source_from_dt(&dt, dt.alias_node("uart0").unwrap()), Ok(UART0));
+        assert_eq!(source_from_dt(&dt, dt.alias_node("uart0").unwrap()), Ok(LEVEL));
         assert!(source_from_dt(&dt, dt.alias_node("serial10").unwrap()).is_err());
         assert!(source_from_dt(&dt, pcie::find_rp1(&dt).unwrap()).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn the_stock_trees_usb_controllers_have_edges() {
+        let dt = DeviceTree::new(PI500_DTB).unwrap();
+        assert_eq!(usb_sources(&dt).collect::<Vec<_>>(), USB.map(Ok));
+        let other = DeviceTree::new(include_bytes!("../lib/bcm2711-rpi-4-b.dtb")).unwrap();
+        assert_eq!(usb_sources(&other).count(), 0);
+    }
+
+    /// The two controllers' sources are in the two words of the raw status.
+    #[test]
+    fn a_failure_shows_the_raw_status_of_its_source() {
+        let (shared, board) = edges(Board::new());
+        for source in USB {
+            board.borrow_mut().set_raised(source.number, true);
+            let trace = shared.with(|interrupts| interrupts.trace(source.number)).unwrap();
+            assert_eq!(trace.raw_status, 1 << (source.number % 32));
+            board.borrow_mut().set_raised(source.number, false);
+        }
     }
 
     /// The clock is off while its source changes, and other bits are kept.
@@ -777,8 +1288,9 @@ mod tests {
             (table + 0x190, 0xffff_f000),
             (table + 0x194, 0xff),
             (table + 0x198, 25),
-            (table + 0x19c, 0),
+            (table + 0x19c, 1),
             (0x80b0, 0x803c_0011),
+            (table + 0x19c, 0),
             (configuration, 0b1000),
             (configuration, 0b1001),
             (configuration, 0b1101),
@@ -836,7 +1348,7 @@ mod tests {
     #[test]
     fn a_failed_selftest_switches_the_source_off_and_late_interrupts_are_ignored() {
         let (shared, board) = enabled(Board::new());
-        assert_eq!(shared.selftest(UART0, &|_, _| false), Err("rp1's interrupt doesn't arrive"));
+        assert_eq!(shared.selftest(LEVEL, &|_, _| false), Err("rp1's interrupt doesn't arrive"));
         assert_off(&board);
 
         assert!(take_one(&shared, &board), "the message was on its way");
@@ -846,14 +1358,14 @@ mod tests {
         let messages = board.borrow().messages;
         board.borrow_mut().set_raised(UART0, true);
         assert_eq!(board.borrow().messages, messages);
-        assert!(shared.selftest(UART0, &|_, _| true).is_err());
+        assert!(shared.selftest(LEVEL, &|_, _| true).is_err());
     }
 
     /// A source without its acknowledgement gives one interrupt only.
     #[test]
     fn the_selftest_notices_a_source_that_goes_quiet() {
         let (shared, board) = enabled(Board::new());
-        let result = shared.selftest(UART0, &|_, done| {
+        let result = shared.selftest(LEVEL, &|_, done| {
             let intid = board.borrow_mut().gic_pending.pop();
             if let Some(intid) = intid {
                 assert!(shared.with(|interrupts| interrupts.take(intid)).unwrap().is_some());
@@ -870,7 +1382,8 @@ mod tests {
         let mut board = Board::new();
         board.sources[UART0].raised = true;
         let (shared, board) = set_up(board, |gic| gic);
-        assert_eq!(shared.with(|interrupts| interrupts.enable(UART0, does_nothing)), Ok(Ok(())));
+        assert_eq!(shared.attach(LEVEL, does_nothing), Ok(()));
+        assert_eq!(shared.unmask(UART0), Ok(()));
         assert_eq!(selftest(&shared, &board), Err("rp1's interrupt doesn't stop"));
         assert_off(&board);
         assert!(!take_one(&shared, &board));
@@ -879,7 +1392,7 @@ mod tests {
     #[test]
     fn an_error_while_enabling_switches_the_source_off() {
         let (shared, board) = set_up(Board::new(), RefusingGic);
-        let enable = |source| shared.with(|interrupts| interrupts.enable(source, handler)).unwrap();
+        let enable = |number| shared.attach(Source { number, ..LEVEL }, handler);
         assert_eq!(enable(UART0), Err("refused"));
         assert_off(&board);
         assert!(enable(61).is_err());
@@ -894,5 +1407,312 @@ mod tests {
         }
         assert_eq!(HANDLED.get(), 0);
         Shared::<FakeRegisters, FakeGic>::new().interrupt(INTID);
+    }
+
+    /// The model loses a message that is sent before its way is ready.
+    #[test]
+    fn each_edge_gives_its_own_handler_one_interrupt_without_iack() {
+        let (shared, board) = edges(Board::new());
+        board.borrow_mut().writes.clear();
+        for n in 1..=3 {
+            pulse(&board, USB[0]);
+            assert!(take_one(shared, &board));
+            assert_eq!(calls(), [n, n - 1]);
+            pulse(&board, USB[1]);
+            assert!(take_one(shared, &board));
+            assert!(!take_one(shared, &board));
+            assert_eq!(calls(), [n, n]);
+        }
+        let board = board.borrow();
+        assert_eq!(board.writes, []);
+        assert_eq!(USB.map(|usb| board.sources[usb.number].configuration), [1, 1]);
+        assert_eq!((board.messages, &board.lost[..]), (6, &[][..]));
+    }
+
+    #[test]
+    fn an_edge_is_attached_masked_and_unmasked_last() {
+        let (shared, board) = set_up(Board::new(), |gic| gic);
+        board.borrow_mut().writes.clear();
+        assert_eq!(shared.attach(USB[1], second), Ok(()));
+        let (table, configuration) = (0x1f_0041_0000 + 36 * 16, 0x1f_0010_8098);
+        let attached = [
+            (configuration, 0),
+            (GIC_ENABLE, 196),
+            (0x10_0013_0050, !0b1_0000),
+            (0x8004, 0b110),
+            (table, 0xffff_f000),
+            (table + 4, 0xff),
+            (table + 8, 36),
+            (table + 12, 1),
+            (0x80b0, 0x803c_0011),
+        ];
+        assert_eq!(std::mem::take(&mut board.borrow_mut().writes), attached);
+        assert_eq!(calls(), [0, 0]);
+        assert_eq!(shared.unmask(36), Ok(()));
+        assert_eq!(board.borrow().writes, [(table + 12, 0), (configuration, 1)]);
+        assert_eq!(calls(), [0, 1]);
+        board.borrow().check_all_arrived();
+        assert!(shared.attach(USB[1], first).is_err());
+    }
+
+    /// It comes after the handler has looked at the device, and before it returns.
+    #[test]
+    fn an_edge_while_the_handler_runs_interrupts_again() {
+        let (shared, board) = edges(Board::new());
+        let device = board.clone();
+        FIRST.set(Some(Box::new(move || pulse(&device, USB[0]))));
+        pulse(&board, USB[0]);
+        assert!(take_one(shared, &board));
+        assert_eq!(calls(), [1, 0]);
+        assert!(take_one(shared, &board));
+        assert!(!take_one(shared, &board));
+        assert_eq!(calls(), [2, 0]);
+    }
+
+    /// RP1 forgets an edge of a source that is off, and may forget one under the mask.
+    /// The handler is called by [`Shared::unmask`] in its place.
+    #[test]
+    fn an_edge_before_the_source_can_interrupt_is_made_up_for() {
+        for keeps_masked in [true, false] {
+            let (shared, board) = set_up(board_that(keeps_masked), |gic| gic);
+            pulse(&board, USB[0]);
+            assert_eq!(shared.attach(USB[0], first), Ok(()));
+            pulse(&board, USB[0]);
+            assert!(!take_one(&shared, &board));
+            assert_eq!(calls(), [0, 0]);
+            assert_eq!(shared.unmask(31), Ok(()));
+            assert_eq!(calls(), [1, 0]);
+            assert!(!take_one(&shared, &board));
+
+            assert_eq!(shared.mask(31), Ok(()));
+            pulse(&board, USB[0]);
+            assert!(!take_one(&shared, &board));
+            assert_eq!(shared.unmask(31), Ok(()));
+            assert_eq!(calls(), [2, 0]);
+            assert_eq!(take_one(&shared, &board), keeps_masked);
+            assert_eq!(calls(), [2 + usize::from(keeps_masked), 0]);
+        }
+    }
+
+    /// A message was on its way when each was masked.  An acknowledgement brings the
+    /// level's back.
+    #[test]
+    fn nothing_is_called_for_a_masked_source() {
+        let (shared, board) = edges(Board::new());
+        pulse(&board, USB[0]);
+        assert_eq!(shared.mask(31), Ok(()));
+        assert!(take_one(shared, &board));
+        assert_eq!(calls(), [0, 0]);
+        pulse(&board, USB[1]);
+        assert!(take_one(shared, &board));
+        assert_eq!(calls(), [0, 1]);
+
+        let (shared, board) = enabled(Board::new());
+        board.borrow_mut().set_raised(UART0, true);
+        assert_eq!(shared.mask(UART0), Ok(()));
+        assert!(take_one(&shared, &board));
+        assert_eq!(HANDLED.get(), 0);
+        assert!(!take_one(&shared, &board));
+        assert_eq!(shared.unmask(UART0), Ok(()));
+        assert_eq!(HANDLED.get(), 0);
+        assert!(take_one(&shared, &board));
+        assert_eq!(HANDLED.get(), 1);
+    }
+
+    /// The lock would panic, or hang, if it were held around a handler.
+    #[test]
+    fn a_handler_may_mask_or_detach_its_source() {
+        let (shared, board) = edges(Board::new());
+        FIRST.set(Some(Box::new(|| assert_eq!(shared.mask(31), Ok(())))));
+        pulse(&board, USB[0]);
+        assert!(take_one(shared, &board));
+        assert_eq!(board.borrow().table[4 * 31 + 3], 1);
+
+        FIRST.set(Some(Box::new(|| shared.detach(31))));
+        assert_eq!(shared.unmask(31), Ok(()));
+        assert_eq!(calls(), [2, 0]);
+        assert_eq!(shared.mask(31), Err("the rp1 source is off"));
+        assert!(shared.unmask(31).is_err());
+        assert!(shared.mask(usize::MAX).is_err());
+        shared.detach(usize::MAX);
+    }
+
+    /// What it raised before must not reach its next handler as an interrupt.
+    #[test]
+    fn a_source_goes_away_and_comes_back() {
+        let (shared, board) = edges(Board::new());
+        pulse(&board, USB[0]);
+        shared.detach(31);
+        {
+            let board = board.borrow();
+            assert_eq!((board.sources[31].configuration, board.table[4 * 31 + 3]), (0, 1));
+            assert_eq!((board.mip[&0x40], &board.gic_enabled[..]), (!0, &USB_INTIDS[1..]));
+        }
+        pulse(&board, USB[0]);
+        assert_eq!(shared.attach(USB[0], first), Ok(()));
+        assert_eq!(shared.unmask(31), Ok(()));
+        assert_eq!(calls(), [1, 0]);
+        assert!(!take_one(shared, &board));
+        pulse(&board, USB[0]);
+        assert!(take_one(shared, &board));
+        assert_eq!(calls(), [2, 0]);
+        assert_eq!(board.borrow().lost, [""; 0]);
+    }
+
+    #[test]
+    fn a_late_interrupt_of_a_source_that_went_away_is_ignored() {
+        let (shared, board) = edges(Board::new());
+        pulse(&board, USB[0]);
+        shared.detach(31);
+        assert!(take_one(shared, &board));
+        assert_eq!(calls(), [0, 0]);
+    }
+
+    /// Wait as [`timer::wait_for`] does, with interrupts taken meanwhile.
+    fn waiting<'a>(
+        shared: &'a Shared<FakeRegisters, FakeGic>,
+        board: &'a SharedBoard,
+    ) -> impl Fn(u64, &mut dyn FnMut() -> bool) -> bool + 'a {
+        |_, done| {
+            (0..100).any(|_| {
+                take_one(shared, board);
+                done()
+            })
+        }
+    }
+
+    #[test]
+    fn the_selftest_of_an_edge_leaves_nothing_behind() {
+        for keeps_masked in [true, false] {
+            let (shared, board) = edges(board_that(keeps_masked));
+            let wait = waiting(shared, &board);
+            assert_eq!(shared.selftest(USB[0], &wait), Ok(()));
+            assert_eq!(calls(), [4, 0]);
+            assert_eq!(shared.selftest_mask(31, &wait), Ok(keeps_masked));
+            shared.detach(31);
+            {
+                let board = board.borrow();
+                assert_eq!((board.sources[31].configuration, board.table[4 * 31 + 3]), (0, 1));
+                assert!(!board.sources[31].pending && board.gic_pending.is_empty());
+            }
+            CALLS.set([vec![], vec![]]);
+            assert_eq!(shared.attach(USB[0], first), Ok(()));
+            assert_eq!(shared.unmask(31), Ok(()));
+            assert!(!take_one(shared, &board));
+            assert_eq!(calls(), [1, 0]);
+        }
+    }
+
+    /// The GIC, which has a level here, forgets what comes while the interrupt is active.
+    #[test]
+    fn the_selftest_notices_an_edge_lost_in_the_handler() {
+        let (shared, board) = edges(Board::new());
+        let result = shared.selftest(USB[0], &|_, done| {
+            (0..100).any(|_| {
+                if take_one(shared, &board) {
+                    board.borrow_mut().gic_pending.clear();
+                }
+                done()
+            })
+        });
+        assert_eq!(result, Err("an rp1 edge is lost while its handler runs"));
+        assert_eq!(board.borrow().sources[31].configuration, 0);
+        assert_eq!(calls(), [3, 0]);
+        assert!(shared.selftest(USB[0], &|_, _| true).is_err());
+    }
+
+    #[test]
+    fn the_selftest_notices_a_mask_that_does_not_work() {
+        let (shared, board) = edges(Board::new());
+        let wait = waiting(shared, &board);
+        let result = shared.selftest_mask(31, &|limit, done| {
+            board.borrow_mut().table[4 * 31 + 3] = 0;
+            if board.borrow().sources[31].configuration & 0b10 != 0 {
+                board.borrow_mut().gic_pending.push(USB_INTIDS[0]);
+            }
+            wait(limit, done)
+        });
+        assert_eq!(result, Err("rp1's interrupt arrives though it is masked"));
+    }
+
+    #[test]
+    fn one_source_is_tested_at_a_time() {
+        let (shared, _) = edges(Board::new());
+        let result = shared.selftest(USB[0], &|_, _| {
+            assert_eq!(
+                shared.selftest(USB[1], &|_, _| true),
+                Err("another rp1 source is under test")
+            );
+            false
+        });
+        assert_eq!(result, Err("rp1's interrupt doesn't arrive"));
+        assert_eq!(shared.with(|interrupts| interrupts.begin_selftest(36)), Ok(Ok(())));
+    }
+
+    const PAGES: PhysRange = PhysRange::with_len(0x1234_0000, 0x6000);
+
+    /// The sources and the memory go in any order, and the last one ends it.
+    #[test]
+    fn rp1_is_a_bus_master_while_anything_needs_it() {
+        let (shared, board) = set_up(Board::new(), |gic| gic);
+        assert!(!is_bus_master(&board));
+        assert_eq!(shared.share(PAGES, 0x1000), Ok(0x10_1234_0000));
+        assert!(is_bus_master(&board));
+        assert_eq!(shared.attach(LEVEL, handler), Ok(()));
+        shared.detach(UART0);
+        assert!(is_bus_master(&board));
+        assert_eq!(shared.share(PAGES, 0x1000), Ok(0x10_1234_0000));
+        shared.unshare();
+        assert!(is_bus_master(&board));
+
+        assert_eq!(shared.attach(USB[0], first), Ok(()));
+        assert_eq!(shared.attach(USB[1], second), Ok(()));
+        shared.unshare();
+        assert!(is_bus_master(&board));
+        shared.detach(31);
+        shared.detach(31);
+        assert!(is_bus_master(&board));
+        shared.detach(36);
+        assert!(!is_bus_master(&board));
+    }
+
+    #[test]
+    fn a_source_that_fails_leaves_the_memory_in_use() {
+        let (shared, board) = edges(Board::new());
+        assert!(shared.share(PAGES, 0x1000).is_ok());
+        for source in USB {
+            assert!(shared.selftest(source, &|_, _| false).is_err());
+        }
+        assert!(is_bus_master(&board));
+        shared.unshare();
+        assert!(!is_bus_master(&board));
+    }
+
+    #[test]
+    fn memory_that_a_device_cannot_use_is_no_user() {
+        let (shared, board) = set_up(Board::new(), |gic| gic);
+        let outside = PhysRange::with_end(0xf_ffff_f000, 0x10_0000_1000);
+        assert_eq!(shared.share(outside, 0x1000), Err("rp1 can't reach the memory"));
+        assert!(shared.share(PhysRange::with_len(0x1234_1000, 0x1000), 0x2000).is_err());
+        assert!(!is_bus_master(&board));
+        assert_eq!(shared.with(|interrupts| interrupts.blocks), Ok(0));
+    }
+
+    /// The firmware's controllers may still run, so neither kind of user turns it on.
+    #[test]
+    fn nothing_makes_rp1_a_bus_master_that_is_kept_from_memory() {
+        let mip = stock_mip();
+        let (mut rp1, board) = placed_rp1(Board::new());
+        rp1.keep_from_memory();
+        let gic = FakeGic(board.clone());
+        let interrupts = Interrupts::new(rp1, stock_dma_ranges(), mip, gic).ok().unwrap();
+        let shared = Shared(IrqLock::new("rp1", Some(interrupts)));
+        assert!(shared.share(PAGES, 0x1000).is_err());
+        assert!(shared.attach(LEVEL, handler).is_err());
+        assert!(shared.attach(USB[0], first).is_err());
+        assert!(shared.unmask(31).is_err());
+        assert_eq!(shared.with(|interrupts| interrupts.blocks), Ok(0));
+        assert!(!is_bus_master(&board));
+        assert!(!board.borrow().writes.contains(&(0x8004, 0b110)));
     }
 }

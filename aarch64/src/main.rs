@@ -189,7 +189,13 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     timer::selftest();
     screen::init(&dt);
     usb::init(&dt, rp1.as_mut());
-    devcons::start_behind_rp1(&dt, rp1);
+    if let Some(rp1) = rp1
+        && let Err(msg) = rp1::init(&dt, rp1)
+    {
+        println!("rp1: no interrupts, and no memory for its devices: {msg}");
+    }
+    devcons::start_behind_rp1(&dt);
+    rp1::selftest(&dt);
     watchdog::start();
     rtc::init(&dt);
     virtio::init(&dt);
