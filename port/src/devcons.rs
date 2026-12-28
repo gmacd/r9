@@ -532,14 +532,21 @@ pub(crate) mod tests {
         std::string::String::from_utf8(uart.0.into_inner().unwrap()).unwrap()
     }
 
-    /// A console of its own that writes to a [`Recorder`], for the life of the tests, and a
-    /// place in the queue of its lock.
-    fn recorded() -> (&'static Cons, &'static Recorder, &'static LockNode) {
+    /// A console, where it writes to, and a place in the queue of its lock.
+    type Recorded = (&'static Cons, &'static Recorder, &'static LockNode);
+
+    /// A console of its own that writes to a [`Recorder`], for the life of the tests.
+    fn recorded() -> Recorded {
+        static ALL: std::sync::Mutex<std::vec::Vec<Recorded>> =
+            std::sync::Mutex::new(std::vec::Vec::new());
         let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
         let uart: &'static Recorder = std::boxed::Box::leak(std::boxed::Box::new(uart));
         let cons: &'static Cons = std::boxed::Box::leak(std::boxed::Box::new(Cons::new()));
         cons.set_uart(uart);
-        (cons, uart, std::boxed::Box::leak(std::boxed::Box::new(LockNode::new())))
+        let recorded: Recorded =
+            (cons, uart, std::boxed::Box::leak(std::boxed::Box::new(LockNode::new())));
+        ALL.lock().unwrap().push(recorded);
+        recorded
     }
 
     /// A CPU that panics in the middle of a print has its message out, and those that ask for
