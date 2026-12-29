@@ -66,6 +66,18 @@ fn the_files_from_before_are_of_no_use_and_new_ones_are() {
     assert_eq!(client.pixel(40, 80), PAPER, "the text is not seen");
 }
 
+/// Memory that no program has seen is good for the next one.
+#[test]
+fn opening_the_files_again_makes_no_memory() {
+    let mut client = Client::new();
+    let root = client.attach("new -r 10 30 40 20").unwrap();
+    client.open(root, "fb", ORDWR).unwrap();
+    client.get(root, "fbmem").unwrap();
+    client.put(root, "wctl", "resize 10 30 50 20").unwrap();
+    client.open(root, "fb", ORDWR).unwrap();
+    assert_eq!(client.get(root, "fbmem").unwrap(), "1\n");
+}
+
 #[test]
 fn a_size_that_changes_while_the_files_are_opened_is_told() {
     let mut client = Client::new();

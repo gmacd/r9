@@ -505,6 +505,7 @@ mod tests {
     fn the_first_message_after_a_new_size_says_so() {
         let mut mouse = Mouse::new();
         mouse.resize();
+        assert!(!mouse.is_ready(), "nobody is there to be told");
         mouse.open().expect("nobody has it");
         assert_eq!(mouse.take_message(), None, "the size is known to who opens the file later");
         let at = |x, buttons| Pointer { x, y: 2, buttons, ms: 7 };
