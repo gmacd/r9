@@ -396,7 +396,11 @@ impl<M: Memory> Desk<M> {
     }
 
     pub fn set_label(&mut self, id: u32, label: &str) -> Result<(), &'static str> {
-        self.change(id, |window| window.label = label.into())
+        let window = self.window_mut(id)?;
+        window.label = label.into();
+        let title = Rect { bottom: window.area.top, ..window.outside() };
+        self.damage(title);
+        Ok(())
     }
 
     /// Make the window `id`, which is no popup, the highest beside one, or the lowest.

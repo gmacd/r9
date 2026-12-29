@@ -23,7 +23,7 @@ keys|echo pipe^line `{ls /bin | grep -c '/rc$'}\n
 pipeline 1|cd; echo '#!/bin/rc' >hi; echo 'echo script $*' >>hi; hi a b\n
 script a b|rfork e; x=mine; echo x is `{cat /env/x}\n
 x is mine|cat /dev/zero >/dev/null &\n cat /dev/zero | {echo in the^' 'foreground; cat >/dev/null}; echo not^' 'ended\n
-in the foreground|\0003echo after an^' 'interrupt\n
+in the foreground|echo not^' 'ended\n\0003echo after an^' 'interrupt\n
 after an interrupt|xyz\0003echo after a^' 'dropped line\n
 after a dropped line|ls -d /proc/$apid >/dev/null && echo the back^ground goes on\n
 the background goes on|echo kill >/proc/$apid/ctl; wait $apid; echo $status in the^' 'background\n
