@@ -67,3 +67,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | open |
 | S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |
 | S-37 | Each interrupt from user mode takes the lock of the process table | open |
+| S-60 | Stop the shell on the serial console, once the desktop can do without | after M9 |

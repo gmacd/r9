@@ -1,6 +1,12 @@
 # M9, third part: the desktop
 
-Status: planned 2026-12-29, waits for Graham's approval. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 and T13 are under way. Follows `M9-windows.md`.
+
+Graham decided:
+
+- The serial console keeps its shell for now. To stop it is S-60.
+- This starts from `spike/m14-smp`, and is rebased once that is in `r9-spike1`.
+- **Menus are programs of their own, in windows**, made of what is there, and not a part of `wsys`.
 
 Result: the Pi 500+ starts into windows, as Plan 9 does with rio. With the mouse Graham
 sweeps out a new window that has `rc` in it, moves, resizes, hides and deletes windows from
@@ -74,11 +80,35 @@ New files in a window's directory, which is bound before `/dev`:
   writes `interrupt` to `/proc/<pid>/notepg`; on Delete, `hangup`. While Doom has `kbd` open ^C is a key of
   the game: it is ended by its menu or by Delete.
 
+**Menus are programs.** `wsys` knows no menu. It knows that a button went down where a menu belongs, and runs an `rc` script
+for it, `winmenu` for button 3 and `textmenu` for button 2, with the number of the window. The script is all there is to a menu:
+
+    #!/bin/rc
+    switch(`{menu New Resize Move Delete Hide `{hidden}}){
+    case New
+        window -r `{cat /mnt/wsys/sweep} rc -i
+    case Delete
+        echo delete >/mnt/wsys/`{cat /mnt/wsys/pick}/wctl
+    ...
+    }
+
+- **`menu item ...`** is a user program like any other. It opens a window, draws the items with `Pixels` and the font, reads its
+  `mouse`, and prints the item that the button was let go on, or nothing. Any program can use it. It remembers nothing.
+- **A window for a menu**: `window -m` and the spec `new -m`. It has no border and no title, is on top, does not become the current one,
+  is centred on the cursor but inside the screen, and has the mouse until it goes, wherever that is. The mouse's messages from the press on are kept
+  for it, so a quick click is not lost while the program starts. If none came in 2 s they are dropped.
+- **`sweep`** and **`pick`**, two files beside the windows' directories: a read of `sweep` waits until the user has swept out a rectangle, and gives `x y width height`; one of
+  `pick` until a window was clicked, and gives its number. `wsys` shows the other cursor and the outline meanwhile. Another button gives up,
+  and the read is then empty.
+- So New, Delete and the rest are a line of `rc` each, and Graham can change a menu without building anything but the script. Cut, paste and the like are messages to
+  a window's `wctl`, which the script for button 2 writes.
+- *The cost:* a press starts `rc` and `menu`, perhaps 10 ms on the board, not measured. If it can be felt, `menu` stays and waits.
+
 **Processes.** `wsys` has two today, a server that never waits and one that waits for the display. It
 gets three more of the second kind, which wait and tell the server, each by a file that only it can open:
 
 - one reads the kernel's `mouse`, and one its `kbd`;
-- the **starter** runs `window` for the menu's New, and the script of `-i`. It keeps the user's name
+- the **starter** runs the scripts: the menus', and the one of `-i`. It keeps the user's name
   space and environment, which the server has not.
 
 **The cursor** is drawn by `wsys`, last, as a small damage rectangle. It is one to two
@@ -120,6 +150,20 @@ and `winstart` is an `rc` script, by default in `/rc/bin`:
   the one that ends the wait. T12.
 - `NPROC` is 64. A machine with windows has about 15, each shell is one more, Doom three. Enough for now.
 
+## Briefs
+
+**T12. The kernel.** `port/src/devmnt.rs`: raise what a mount can have unanswered (`NTAG`, 32) to well over 100, with the reason in the doc comment. Look at what else has
+the limit in it: memory for each mount, a linear search in a hot path, the flush of a request that was interrupted, `winfs`'s `NWAITING` and its comment.
+A flush, a clunk and a kill must work when every ordinary place is taken. `port/src/cons.rs`: `notegroup N` sets the group of process N, which must exist; without a number as today.
+`rc` writes it with its pid to `/dev/consctl`. Not to `#c/consctl`, as a window has its own. Host tests, `selftest`, stress.
+
+**T13. Mouse and keys.** `lib/winfs`: a private tree like `frame`'s, with the files that `wsys`'s two new processes write what they read of `/dev/mouse` and `/dev/kbd` to.
+The cursor, an arrow of our own drawing with an outline; the current window, whose frame is the bright one, apart from which is on top; a press of button 1 in another makes it current and raises
+it, and is not passed on. A window's `mouse` and `kbd`, with the messages, the queues and the one opener of `port/src/devinput.rs`; the position is in the window. From a press to the last release the mouse belongs to the window
+it began in. `K` without keys for the window that is left, and a `K` with those that are down for the one that comes. A window that goes, is hidden or made while buttons or keys are down. `user/wsys`: the
+two processes; without a mouse or a keyboard, or when another program has them, windows work as before; when `wsys` ends or is killed both files are free. Not menus, not text, not `cons`.
+Host tests against the slow way of drawing, with random events; a check on QEMU that a click raises a window and that a program in a window gets its keys. Stress.
+
 ## Not in this part
 
 - Changing text that a program wrote, or that is not at the end: M10's editor needs that, and brings it here.
@@ -134,14 +178,15 @@ and `winstart` is an `rc` script, by default in `/rc/bin`:
 | T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
 | T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
 | T14 | Text: `lib/wintext`, `cons`, `consctl`, raw, ^C, scrolling | T12, T13 | no | `window rc -i` runs commands typed on QEMU's keyboard; ^C ends `cat` and not the shell |
-| T15 | The right button: New, Move, Delete, Hide, the hidden ones, and borders that move the window | T13 | no | Each is done by the mouse on QEMU, and the screenshot is right |
-| T16 | Startup: the starter, `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15 | yes, by eye | The Pi starts into a window with `rc`, and New makes another |
+| T15a | In `wsys`: `new -m`, `sweep`, `pick`, the starter, and borders that move the window | T13 | no | Host tests, a quick click and a program that never comes among them |
+| T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
+| T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
-| T18 | Resize: from the menu and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15 | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
-| T19 | The middle button and the scroll bar: select, cut, paste, snarf, send, scroll | T14, T15 | yes, by hand | A command is copied from one window and run in another |
+| T18 | Resize: a line in `winmenu`, and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
+| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll | T14, T15b | yes, by hand | A command is copied from one window and run in another |
 | T20 | On the Pi: measure, and Graham uses it | all | yes, by hand | Below |
 
-T12 and T13 go side by side, then T14 and T15, then T18 and T19. **Graham can use it from T16**, and play
+T12 and T13 go side by side, then T14 and T15a, then T15b, and T18 and T19 later. **Graham can use it from T16**, and play
 Doom in a window from T17.
 
 **T20 is done, and M9 with it, when** on the Pi 500+, from power on and without the serial cable: a window with `rc` is there;
@@ -150,7 +195,7 @@ a shell in the first window meanwhile; quits Doom and has the shell again. Doom 
 
 ## Testing
 
-- `lib/winfs` and `lib/wintext` have no system calls, so the menu, sweeping, focus and text are tested on the host with
+- `lib/winfs` and `lib/wintext` have no system calls, so sweeping, picking, focus and text are tested on the host with
   recorded events. Whatever a program writes to `cons` is untrusted: both are fuzzed.
 - `spike/desktop-check.sh` joins the gate, for `virt`: QEMU's monitor moves the mouse, presses its buttons and types; a
   screenshot and the files of the windows say what came of it. It waits for states, never for a time.
@@ -161,6 +206,7 @@ a shell in the first window meanwhile; quits Doom and has the shell again. Doom 
 
 | Risk | What shows it | Then |
 |---|---|---|
+| A menu comes late | T15b, T16 | `menu` stays and waits for the next press |
 | The cursor lags | Graham, at T16 | The display chip's own layer |
 | `wsys` is one process for all text, input and pictures; a program that prints without end could hold up the mouse | T14: `cat /dev/zero` in one window while another is moved | Answer input first, and limit the text taken for a frame |
 | The board's mouse has no button in the middle, or it is a wheel that is hard to press | T16 | Shift and the right button, as in `mouse(3)` |
