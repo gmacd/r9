@@ -197,3 +197,22 @@ slice; an idle CPU has no other way to learn of it before its next tick. A CPU t
 queues the process it has just run calls nobody, since it looks at the queue next: a
 process that yields, or is cut short, thus stays where it is while others idle. A
 process has no CPU of its own, so one that slept may go on anywhere.
+
+## 41. The console of a window
+
+2026-12-29, M9-T14. Where the design left it open:
+
+- The line discipline of the kernel's console moved to `lib/input`, and a window uses the same
+  code. So ^W is a character like others in both. Only Delete differs: in a window it sends
+  `hangup`, and is no backspace. In raw mode neither key sends a note.
+- `window` gives its command the window's console on the descriptors 0 to 2 that are a console or
+  `/dev/null`. Files and pipes stay, so `window cat /dev/kbd >keys` works, and so does
+  `window rc -i &`, though `rc` has a command with `&` read `/dev/null`.
+- The command of `window` has a note group of its own, and ^C goes there before any shell asks.
+- A write to `cons` is done at once, and its reply waits for the next frame once the window got
+  more than 16 KiB since the last. At most 4 reads and 2 writes of one window wait: a fifth
+  read fails, and a third write is answered at once.
+- `notegroup` without a pid is refused in a window, since the server can't know who asks.
+- White on black, as `fbtext`, with a block as the cursor. A turn of the wheel is 3 rows, and
+  typing shows the end again.
+- A file `cons` that a server has counts as a console, so `rc` asks for ^C in a window.
