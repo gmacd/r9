@@ -4,10 +4,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::area::{Damage, Rect};
-use crate::cursor;
+use crate::cursor::Shape;
+use crate::overlay::Overlay;
 use crate::{Memory, PIXEL_LEN, Pictures};
 
-/// The most windows there are at once.
+/// The most windows there are at once, beside a popup.
 pub const WINDOWS_MAX: usize = 24;
 
 /// The most pixels of a window, each way, and how far from the screen's corner one goes.
@@ -19,6 +20,10 @@ const MEMORY_MAX: usize = 64 * 1024 * 1024;
 
 /// What a segment is a whole number of.
 const PAGE: usize = 4096;
+
+/// The columns or the rows of the screen that a popup leaves free at least, for a click that is
+/// not in it.
+const BESIDE_POPUP: i32 = 40;
 
 /// The pixels around a window's own, and the rows of its title above them.
 const BORDER: i32 = 2;
@@ -35,6 +40,7 @@ const FRAME: u32 = 0xff70_7880;
 const CURRENT_TEXT: u32 = 0xffff_ffff;
 const TEXT: u32 = 0xffc8_ccd0;
 
+pub(crate) const ERR_POPUP: &str = "there is a popup already";
 pub(crate) const ERR_AREA: &str = "bad size or place for a window";
 pub(crate) const ERR_TOOMANY: &str = "too many windows";
 pub(crate) const ERR_GONE: &str = "window is gone";
@@ -56,6 +62,8 @@ pub(crate) struct Window<P> {
     pub area: Rect,
     pub label: String,
     pub is_hidden: bool,
+    /// It has no border and no title, and is above all that are not one.
+    pub is_popup: bool,
     pub pictures: P,
     /// The picture that is shown, 0 or 1, and whether `fb` is the other one.
     shown: usize,
@@ -82,6 +90,9 @@ impl<P: Pictures> Window<P> {
 
     /// All that the window covers.
     fn outside(&self) -> Rect {
+        if self.is_popup {
+            return self.area;
+        }
         let Rect { left, top, right, bottom } = self.area;
         Rect {
             left: left - BORDER,
@@ -137,9 +148,9 @@ pub(crate) struct Desk<M: Memory> {
     last_id: u32,
     /// The window that has the keyboard, which is one that can be seen, if any can.
     current: Option<u32>,
-    /// Where the mouse is, and where the last frame has it.
-    cursor: Option<(i32, i32)>,
-    drawn_cursor: Option<(i32, i32)>,
+    /// What is above the windows, and what the last frame has there.
+    overlay: Overlay,
+    drawn_overlay: Overlay,
     /// What changed since the last frame, and in it: the buffer that is drawn in is two
     /// frames old.
     damage: Damage,
@@ -158,8 +169,8 @@ impl<M: Memory> Desk<M> {
             windows: Vec::new(),
             last_id: 0,
             current: None,
-            cursor: None,
-            drawn_cursor: None,
+            overlay: Overlay::default(),
+            drawn_overlay: Overlay::default(),
             damage,
             last_damage,
         }
@@ -184,7 +195,28 @@ impl<M: Memory> Desk<M> {
 
     /// Show the mouse at `at`, or not at all.
     pub fn set_cursor(&mut self, at: Option<(i32, i32)>) {
-        self.cursor = at;
+        self.overlay.cursor = at;
+    }
+
+    pub fn cursor(&self) -> Option<(i32, i32)> {
+        self.overlay.cursor
+    }
+
+    /// Show the mouse as `shape`, and `outline` around a part of the screen.
+    pub fn set_marks(&mut self, shape: Shape, outline: Option<Rect>) {
+        (self.overlay.shape, self.overlay.outline) = (shape, outline);
+    }
+
+    /// The labels of the hidden windows, those made first first, each on a line.
+    pub fn hidden_labels(&self) -> String {
+        let mut hidden: Vec<_> = self.windows.iter().filter(|window| window.is_hidden).collect();
+        hidden.sort_unstable_by_key(|window| window.id);
+        hidden.iter().flat_map(|window| [window.label.as_str(), "\n"]).collect()
+    }
+
+    /// The number of windows that are no popup, which are the lowest.
+    fn count(&self) -> usize {
+        self.windows.len() - usize::from(self.windows.last().is_some_and(|last| last.is_popup))
     }
 
     fn position(&self, id: u32) -> Result<usize, &'static str> {
@@ -203,7 +235,7 @@ impl<M: Memory> Desk<M> {
     /// Make the window `label`, all black, the highest and the current one, at `area` or a
     /// place of its own, and return its number.
     pub fn make(&mut self, area: Option<Rect>, label: &str) -> Result<u32, &'static str> {
-        if self.windows.len() == WINDOWS_MAX {
+        if self.count() == WINDOWS_MAX {
             return Err(ERR_TOOMANY);
         }
         let area = area.unwrap_or_else(|| {
@@ -211,6 +243,36 @@ impl<M: Memory> Desk<M> {
             let (width, height) = (self.screen.width() / 2, self.screen.height() / 2);
             Rect::new(place, place, width.max(1), height.max(1))
         });
+        let id = self.add(area, label, false)?;
+        self.change_current(Some(id));
+        Ok(id)
+    }
+
+    /// Make a popup with the label `label`, all black, of `size` or one of its own, and return
+    /// its number.  Its middle is at `middle`, or as near as it can be with all of it on the
+    /// screen.  There is one at a time.
+    pub fn make_popup(
+        &mut self,
+        size: Option<(i32, i32)>,
+        middle: (i32, i32),
+        label: &str,
+    ) -> Result<u32, &'static str> {
+        if self.count() < self.windows.len() {
+            return Err(ERR_POPUP);
+        }
+        let (width, height) = (self.screen.width(), self.screen.height());
+        let size = size.unwrap_or(((width / 2).max(1), (height / 2).max(1)));
+        let (beside, below) = (width - size.0, height - size.1);
+        if beside.min(below) < 0 || beside.max(below) < BESIDE_POPUP {
+            return Err(ERR_AREA);
+        }
+        let left = (middle.0 - size.0 / 2).clamp(0, beside);
+        let top = (middle.1 - size.1 / 2).clamp(0, below);
+        self.add(Rect::new(left, top, size.0, size.1), label, true)
+    }
+
+    /// Add a window above all others but a popup.
+    fn add(&mut self, area: Rect, label: &str, is_popup: bool) -> Result<u32, &'static str> {
         let sides = 1..=SIDE_MAX;
         let is_right = sides.contains(&area.width()) && sides.contains(&area.height());
         if !is_right || !is_near(area.left, area.top) {
@@ -223,13 +285,13 @@ impl<M: Memory> Desk<M> {
             area,
             label: label.into(),
             is_hidden: false,
+            is_popup,
             pictures,
             shown: 0,
             double: false,
         };
         self.damage(window.outside());
-        self.windows.push(window);
-        self.change_current(Some(self.last_id));
+        self.windows.insert(self.count(), window);
         Ok(self.last_id)
     }
 
@@ -264,7 +326,7 @@ impl<M: Memory> Desk<M> {
     fn settle_current(&mut self) {
         let is_seen = |id| self.window(id).is_ok_and(|window| !window.is_hidden);
         if !self.current.is_some_and(is_seen) {
-            let top = self.windows.iter().rfind(|window| !window.is_hidden);
+            let top = self.windows[..self.count()].iter().rfind(|window| !window.is_hidden);
             self.change_current(top.map(|window| window.id));
         }
     }
@@ -316,10 +378,10 @@ impl<M: Memory> Desk<M> {
         self.change(id, |window| window.label = label.into())
     }
 
-    /// Make the window `id` the highest, or the lowest.
+    /// Make the window `id`, which is no popup, the highest beside one, or the lowest.
     pub fn restack(&mut self, id: u32, is_top: bool) -> Result<(), &'static str> {
         let at = self.position(id)?;
-        let to = if is_top { self.windows.len() - 1 } else { 0 };
+        let to = if is_top { self.count() - 1 } else { 0 };
         if at != to {
             let window = self.windows.remove(at);
             self.damage(window.outside());
@@ -399,17 +461,15 @@ impl<M: Memory> Desk<M> {
 
     /// Whether a frame would change the screen.
     pub fn is_damaged(&self) -> bool {
-        self.damage.iter().next().is_some() || self.cursor != self.drawn_cursor
+        self.damage.iter().next().is_some() || self.overlay != self.drawn_overlay
     }
 
     /// Draw what changed in this frame and in the last one.
     pub fn compose(&mut self, surface: &mut impl Surface) {
         surface.start();
-        if self.cursor != self.drawn_cursor {
-            for (x, y) in [self.drawn_cursor, self.cursor].into_iter().flatten() {
-                self.damage(cursor::area(x, y));
-            }
-            self.drawn_cursor = self.cursor;
+        let last = core::mem::replace(&mut self.drawn_overlay, self.overlay);
+        if last != self.overlay {
+            last.areas().chain(self.overlay.areas()).for_each(|area| self.damage(area));
         }
         let mut both = self.damage.clone();
         both.add_all(&self.last_damage);
@@ -420,7 +480,7 @@ impl<M: Memory> Desk<M> {
     }
 
     /// Draw `part` of the screen, from the highest window that covers it all upwards, and
-    /// the cursor on top of them.
+    /// the overlay on top of them.
     fn draw(&self, part: &Rect, surface: &mut impl Surface) {
         let visible = || self.windows.iter().filter(|window| !window.is_hidden);
         let covered = visible().rposition_of(|window| window.outside().holds(part));
@@ -435,17 +495,7 @@ impl<M: Memory> Desk<M> {
                 window.draw(&part, self.current == Some(window.id), surface);
             }
         }
-        if let Some((left, top)) = self.cursor {
-            let part = cursor::area(left, top).and(part);
-            for y in part.top..part.bottom {
-                let row = surface.row(y as usize);
-                for x in part.left..part.right {
-                    if let Some(pixel) = cursor::pixel(x - left, y - top) {
-                        row[x as usize] = pixel;
-                    }
-                }
-            }
-        }
+        self.overlay.draw(part, surface);
     }
 }
 

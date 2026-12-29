@@ -1,7 +1,12 @@
-//! Run a command in a window: `window [-r x y width height] [-l label] command [arg ...]`.
-//! `wsys` must be running.  The window is the command's screen, in place of the machine's,
-//! and has a mouse and a keyboard of its own.  It closes when the command and all that it
-//! started have ended.  A command without a `/` in its name is one of `/bin`.
+//! Run a command in a window:
+//! `window [-m] [-r x y width height] [-l label] command [arg ...]`.  `wsys` must be running.
+//! The window is the command's screen, in place of the machine's, and has a mouse and a
+//! keyboard of its own.  It closes when the command and all that it started have ended.  A
+//! command without a `/` in its name is one of `/bin`.
+//!
+//! With `-m` it is a window for a menu.  That has no border, is above all others, is around the
+//! mouse and not at `x y`, and has the mouse for as long as it is there, but never the
+//! keyboard.  A click beside it closes it.
 
 #![no_std]
 #![no_main]
@@ -21,9 +26,10 @@ const SERVER: &str = "/srv/wsys";
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
-    let (mut place, mut label) = (String::new(), None);
+    let (mut kind, mut place, mut label) = ("", String::new(), None);
     while let Some(flag) = flags.next_flag() {
         match flag {
+            'm' => kind = "-m ",
             'r' => {
                 let numbers = [(); 4].map(|()| flags.value().unwrap_or_else(|| usage()));
                 place = format!("-r {}", numbers.join(" "));
@@ -36,7 +42,7 @@ extern "C" fn main() {
     let Some(command) = operands.next() else { usage() };
     let args: Vec<_> = operands.collect();
     let label = label.unwrap_or(command);
-    if let Err(err) = open_window(&format!("{place} -l {label}")) {
+    if let Err(err) = open_window(&format!("{kind}{place} -l {label}")) {
         libr9::fail(SERVER, err)
     }
     if command.contains('/') {
@@ -57,5 +63,5 @@ fn open_window(spec: &str) -> Result<(), Error> {
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::usage("window [-r x y width height] [-l label] command [arg ...]")
+    libr9::usage("window [-m] [-r x y width height] [-l label] command [arg ...]")
 }

@@ -15,6 +15,7 @@ use input::Pointer;
 
 use crate::area::Rect;
 use crate::desk::{Desk, Surface, WINDOWS_MAX, Window};
+use crate::hand::{Hand, Question, Rest, part};
 use crate::inputs::{Inputs, Reply, Source};
 use crate::{Memory, Pictures};
 
@@ -27,10 +28,10 @@ const MSIZE_MIN: usize = 512;
 /// The most fids at once.
 const NFID: usize = 4096;
 
-/// The most flips that wait: one for each window.  The kernel can have 256 requests
+/// The most flips that wait: one for each window, a popup among them.  The kernel can have 256 requests
 /// unanswered at once, so they leave room for the reads that wait and for the one that says
 /// that their pictures are shown.
-const NWAITING: usize = WINDOWS_MAX;
+const NWAITING: usize = WINDOWS_MAX + 1;
 
 /// The most bytes of a label.
 const LABEL_MAX: usize = 64;
@@ -104,16 +105,38 @@ enum Link {
     Mouse,
     /// The same for the keyboard.
     Kbd,
+    /// A read waits for a press that a script is for, and `none` is written when there is none.
+    Start,
 }
 
-const LINKS: [(Link, &str, u32); 3] =
-    [(Link::Frame, "frame", 0o600), (Link::Mouse, "mouse", 0o200), (Link::Kbd, "kbd", 0o200)];
+const LINKS: [(Link, &str, u32); 4] = [
+    (Link::Frame, "frame", 0o600),
+    (Link::Mouse, "mouse", 0o200),
+    (Link::Kbd, "kbd", 0o200),
+    (Link::Start, "start", 0o600),
+];
+
+/// The files beside the directories of the windows, in the order that they are listed, which
+/// is before those.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shared {
+    Ask(Question),
+    /// The labels of the hidden windows, each on a line.
+    Hidden,
+}
+
+const SHARED: [(Shared, &str); 3] = [
+    (Shared::Ask(Question::Sweep), "sweep"),
+    (Shared::Ask(Question::Pick), "pick"),
+    (Shared::Hidden, "hidden"),
+];
 
 /// A file or directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Node {
     /// The directory of all windows.
     Root,
+    Shared(Shared),
     /// The directory for the other processes of the window system.
     Links,
     Link(Link),
@@ -126,6 +149,8 @@ impl Node {
     fn qid(self) -> Qid {
         let (path, ty) = match self {
             Node::Root => (0, QTDIR),
+            Node::Shared(Shared::Ask(question)) => (8 + question as u64, 0),
+            Node::Shared(Shared::Hidden) => (10, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
             Node::Window(id) => (u64::from(id) << 4, QTDIR),
@@ -180,6 +205,7 @@ pub struct Server<M: Memory> {
     given: Vec<u32>,
     flips: Vec<Flip>,
     inputs: Inputs,
+    hand: Hand,
     /// The tag of the read of `frame`, when it waits.
     pace: Option<u16>,
     /// The directory for the other processes was attached, which it can be once.
@@ -199,6 +225,7 @@ impl<M: Memory> Server<M> {
             given: Vec::new(),
             flips: Vec::new(),
             inputs: Inputs::default(),
+            hand: Hand::new(),
             pace: None,
             has_links: false,
             is_over: false,
@@ -213,6 +240,11 @@ impl<M: Memory> Server<M> {
     /// Whether the process that flips the screen has gone, and with it all use of this.
     pub fn is_over(&self) -> bool {
         self.is_over
+    }
+
+    /// Have it be `time`, in milliseconds from any start, for the requests that follow.
+    pub fn set_time(&mut self, time: u32) {
+        self.hand.set_time(time);
     }
 
     /// Take the request `message`, and add the replies there are now to `out`, one after
@@ -234,6 +266,7 @@ impl<M: Memory> Server<M> {
         }
         self.inputs.follow(self.desk.current());
         self.inputs.answer(put_read(out));
+        self.hand.settle(&mut self.desk, put_read(out));
         Ok(())
     }
 
@@ -350,6 +383,7 @@ impl<M: Memory> Server<M> {
     ) -> Result<R<'static>, &'static str> {
         self.flips.clear();
         self.inputs.forget_reads();
+        self.hand.forget_reads();
         while let Some((&fid, _)) = self.fids.first_key_value() {
             self.close(fid, out)?;
         }
@@ -382,8 +416,12 @@ impl<M: Memory> Server<M> {
                 (Node::Links, None)
             }
             ("new", options) => {
-                let (area, label) = parse_options(options)?;
-                let id = self.desk.make(area, label)?;
+                let Options { area, label, is_popup } = parse_options(options)?;
+                let id = if is_popup {
+                    self.make_popup(area, label)?
+                } else {
+                    self.desk.make(area, label)?
+                };
                 self.inputs.add(id);
                 (Node::Window(id), Some(id))
             }
@@ -401,6 +439,7 @@ impl<M: Memory> Server<M> {
             self.pace = None;
         }
         self.inputs.flush(tag);
+        self.hand.flush(tag);
         if let Some(at) = self.flips.iter().position(|flip| flip.tag == tag) {
             let flip = self.flips.remove(at);
             put(tag, &R::Write { count: flip.count }, out);
@@ -437,6 +476,9 @@ impl<M: Memory> Server<M> {
             (Node::Window(_), "..") if from.owned.is_none() => Ok(Node::Root),
             (dir, "..") if dir.is_dir() => Ok(dir),
             (Node::Root, _) => {
+                if let Some(&(shared, _)) = SHARED.iter().find(|(_, known)| *known == name) {
+                    return Ok(Node::Shared(shared));
+                }
                 let id = name.parse().map_err(|_| ERR_NOENT)?;
                 self.desk.window(id).map_err(|_| ERR_NOENT)?;
                 Ok(Node::Window(id))
@@ -465,6 +507,7 @@ impl<M: Memory> Server<M> {
         }
         let is_right = match node {
             Node::File(_, Kind::Fbmem | Kind::Mouse | Kind::Kbd) => mode == OREAD,
+            Node::Shared(_) => mode == OREAD,
             Node::Link(Link::Mouse | Link::Kbd) => access == OWRITE,
             _ => mode == OREAD || !node.is_dir(),
         };
@@ -487,6 +530,15 @@ impl<M: Memory> Server<M> {
             && let Some(source) = kind.source()
         {
             self.inputs.open(id, source)?;
+            if source == Source::Mouse {
+                self.hand.open_mouse(id, self.desk.window(id)?.area, &mut self.inputs);
+            }
+        }
+        match node {
+            Node::Shared(Shared::Ask(question)) => self.hand.open(question)?,
+            Node::Link(Link::Start) => self.hand.open_start()?,
+            Node::Link(Link::Mouse) => self.hand.start_mouse(),
+            _ => {}
         }
         self.fids.get_mut(&fid).ok_or(ERR_NOFID)?.mode = Some(mode);
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
@@ -508,8 +560,11 @@ impl<M: Memory> Server<M> {
                     self.inputs.close(id, source, put_read(out));
                 }
             }
+            Node::Shared(Shared::Ask(question)) => self.hand.close(question, put_read(out)),
+            Node::Link(Link::Start) => self.hand.close_start(put_read(out)),
             Node::Link(Link::Mouse) => {
-                self.point(Pointer { buttons: 0, ..self.inputs.pointer() });
+                self.hand.end_mouse(put_read(out));
+                self.point(Pointer { buttons: 0, ..self.inputs.pointer() }, out);
                 self.desk.set_cursor(None);
             }
             Node::Link(Link::Kbd) => self.inputs.release_keys(),
@@ -534,6 +589,7 @@ impl<M: Memory> Server<M> {
             put(flip.tag, &R::Write { count: flip.count }, out);
         }
         self.inputs.remove(id, put_read(out));
+        self.hand.forget(id);
         let _ = self.desk.remove(id);
         self.writers.remove(&id);
         self.given.retain(|&given| given != id);
@@ -550,8 +606,17 @@ impl<M: Memory> Server<M> {
         data: &mut Vec<u8>,
     ) -> Result<bool, &'static str> {
         let Fid { node, .. } = self.open_fid(fid, OWRITE)?;
-        let Node::File(id, kind) = node else {
-            return self.read_dir(fid, offset, count, data).map(|()| true);
+        let (id, kind) = match node {
+            Node::File(id, kind) => (id, kind),
+            Node::Shared(Shared::Ask(question)) => {
+                return self.hand.read(question, tag, offset, count, data);
+            }
+            Node::Shared(Shared::Hidden) => {
+                data.extend_from_slice(part(&self.desk.hidden_labels(), offset, count));
+                return Ok(true);
+            }
+            Node::Link(Link::Start) => return self.hand.read_start(tag).map(|()| false),
+            _ => return self.read_dir(fid, offset, count, data).map(|()| true),
         };
         if let Some(source) = kind.source() {
             if self.inputs.read(id, source, count, data)? {
@@ -571,9 +636,7 @@ impl<M: Memory> Server<M> {
         if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
             self.given.push(id);
         }
-        let text = text.as_bytes();
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(text.len());
-        data.extend_from_slice(&text[start..text.len().min(start.saturating_add(count))]);
+        data.extend_from_slice(part(&text, offset, count));
         Ok(true)
     }
 
@@ -607,6 +670,14 @@ impl<M: Memory> Server<M> {
             Node::Link(link) => {
                 let (_, name, mode) = LINKS[link as usize];
                 (name.into(), mode, 0)
+            }
+            Node::Shared(Shared::Hidden) => {
+                ("hidden".into(), 0o444, self.desk.hidden_labels().len() as u64)
+            }
+            Node::Shared(shared) => {
+                let (_, name) =
+                    SHARED.iter().find(|(known, _)| *known == shared).ok_or(ERR_NOENT)?;
+                ((*name).into(), 0o444, 0)
             }
             Node::Window(id) => {
                 self.desk.window(id)?;
@@ -660,10 +731,11 @@ impl<M: Memory> Server<M> {
     /// The file number `index` of the directory `dir`.
     fn child(&self, dir: Node, index: usize) -> Result<Option<Node>, &'static str> {
         Ok(match dir {
+            Node::Root if index < SHARED.len() => Some(Node::Shared(SHARED[index].0)),
             Node::Root => {
                 let mut ids: Vec<_> = self.desk.windows().iter().map(|window| window.id).collect();
                 ids.sort_unstable();
-                ids.get(index).map(|&id| Node::Window(id))
+                ids.get(index - SHARED.len()).map(|&id| Node::Window(id))
             }
             Node::Links => LINKS.get(index).map(|&(link, ..)| Node::Link(link)),
             Node::Window(id) => {
@@ -692,11 +764,15 @@ impl<M: Memory> Server<M> {
                 return done;
             }
             Node::Link(Link::Mouse) => {
-                self.point(Pointer::parse(data)?);
+                self.point(Pointer::parse(data)?, out);
                 return done;
             }
             Node::Link(Link::Kbd) => {
                 self.inputs.press(data)?;
+                return done;
+            }
+            Node::Link(Link::Start) => {
+                self.hand.write_start(data)?;
                 return done;
             }
             _ => return Err(ERR_BADARG),
@@ -755,13 +831,30 @@ impl<M: Memory> Server<M> {
         Ok(true)
     }
 
+    /// Make a popup of the size of `area`, which has the mouse from now on.
+    fn make_popup(&mut self, area: Option<Rect>, label: &str) -> Result<u32, &'static str> {
+        let screen = self.desk.screen();
+        let place = self.hand.press_place().or(self.desk.cursor());
+        let place = place.unwrap_or((screen.right / 2, screen.bottom / 2));
+        let size = area.map(|area| (area.width(), area.height()));
+        let id = self.desk.make_popup(size, place, label)?;
+        self.hand.start_popup(id, &mut self.inputs);
+        Ok(id)
+    }
+
     /// The machine's mouse is as `now` says.  A press of the left button makes the window
     /// under it the current one and the highest.  If it was another before, no window is
     /// told of the press.
-    fn point(&mut self, now: Pointer) {
+    fn point(&mut self, now: Pointer, out: &mut Vec<u8>) {
         let screen = self.desk.screen();
         let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
+        let now = Pointer { x, y, ..now };
         self.desk.set_cursor(Some((x, y)));
+        match self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out)) {
+            Rest::Windows => {}
+            Rest::Nothing => return,
+            Rest::Remove(id) => return self.remove(id, out),
+        }
         let hit = self.desk.window_at(x, y);
         let is_its =
             |window: &&Window<_>| self.desk.current() == Some(window.id) && window.area.has(x, y);
@@ -769,7 +862,7 @@ impl<M: Memory> Server<M> {
         let is_press = self.inputs.pointer().held() == 0 && now.held() & LEFT != 0;
         let raised = hit.filter(|_| is_press).map(|window| window.id);
         let area = |id| self.desk.window(id).ok().map(|window| window.area);
-        self.inputs.point(Pointer { x, y, ..now }, holder, area);
+        self.inputs.point(now, holder, area);
         if let Some(id) = raised {
             let _ = self.desk.restack(id, true).and_then(|()| self.desk.set_current(id));
         }
@@ -782,6 +875,9 @@ impl<M: Memory> Server<M> {
         message: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), &'static str> {
+        if self.desk.window(id)?.is_popup && message.trim() != "delete" {
+            return Err(ERR_PERM);
+        }
         let mut words = message.split_ascii_whitespace();
         let command = words.next().unwrap_or("");
         let numbers: Result<Vec<i32>, _> = words.map(str::parse).collect();
@@ -792,6 +888,7 @@ impl<M: Memory> Server<M> {
             ("current", []) => self.desk.set_current(id),
             ("hide", []) => {
                 self.inputs.take_mouse(id);
+                self.hand.forget(id);
                 self.desk.set_hidden(id, true)
             }
             ("unhide", []) => self.desk.set_hidden(id, false),
@@ -853,9 +950,15 @@ fn put_read(out: &mut Vec<u8>) -> impl FnMut(Reply) {
     }
 }
 
-/// The place and the label in the options of a new window.
-fn parse_options(mut options: &str) -> Result<(Option<Rect>, &str), &'static str> {
-    let (mut area, mut label) = (None, "window");
+/// What is asked of a new window.  A popup has only its size from `area`.
+struct Options<'a> {
+    area: Option<Rect>,
+    label: &'a str,
+    is_popup: bool,
+}
+
+fn parse_options(mut options: &str) -> Result<Options<'_>, &'static str> {
+    let (mut area, mut label, mut is_popup) = (None, "window", false);
     loop {
         options = options.trim();
         match options.split_once(' ') {
@@ -868,8 +971,10 @@ fn parse_options(mut options: &str) -> Result<(Option<Rect>, &str), &'static str
                 label = check_label(rest.trim())?;
                 options = "";
             }
-            None if options == "-l" => return Ok((area, "")),
-            _ if options.is_empty() => return Ok((area, label)),
+            Some(("-m", rest)) => (is_popup, options) = (true, rest),
+            None if options == "-m" => (is_popup, options) = (true, ""),
+            None if options == "-l" => return Ok(Options { area, label: "", is_popup }),
+            _ if options.is_empty() => return Ok(Options { area, label, is_popup }),
             _ => return Err(ERR_SPEC),
         }
     }

@@ -193,6 +193,11 @@ impl Mouse {
         }
     }
 
+    /// Whether a program reads.
+    pub fn is_open(&self) -> bool {
+        self.is_open
+    }
+
     pub fn is_ready(&self) -> bool {
         self.len > 0 || self.is_changed
     }

@@ -1,13 +1,16 @@
 //! The window system: `wsys` takes the screen, posts its files as `/srv/wsys`, and ends
 //! once that is done.  `window` runs a command in a window.  `mount /srv/wsys /mnt` gives
 //! a directory for each window, by its number, where `label` can be changed, and `wctl`
-//! takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and `delete`.
+//! takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and `delete`.  Beside them
+//! are `sweep`, whose read gives the `x y width height` of what is drawn with the right button
+//! down, `pick`, whose read gives the number of the window that is clicked with it, and
+//! `hidden`, the labels of the hidden windows.  With another button those reads are empty.
 //!
 //! The current window, whose frame is the bright one, has the keyboard, and the mouse
 //! while that is over it.  A click with the left button in another makes that the current
-//! one and the highest.
+//! one and the highest.  The right button moves a window by its border.
 //!
-//! Four processes stay.  The server answers all requests and draws the frames, and waits
+//! Five processes stay.  The server answers all requests and draws the frames, and waits
 //! for nothing but a request.  The others wait, and tell the server, each by a private file:
 //!
 //! - One shows the frames: it reads one from `frame` whenever something has changed, flips
@@ -16,6 +19,9 @@
 //!   `kbd`.  When another program has such a file `wsys` says so, and goes on without it.
 //!   As two processes carry them, a key typed just before a click can reach the window that
 //!   was clicked.
+//! - One runs a script when the middle or the right button goes down and no program reads the
+//!   mouse there, as `starter` describes.  `start` tells it.  It has the name space and the
+//!   environment of the user, which the others have not.
 //!
 //! They are one note group.  When the server or the one that shows the frames ends, in
 //! whatever way, the other gets to know, and ends the group.  Then the screen, the mouse and
@@ -28,6 +34,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
+
+mod starter;
 
 use alloc::format;
 use alloc::string::String;
@@ -45,6 +53,10 @@ const NFD: u64 = 64;
 /// space with no mounts, an empty environment, and no parent to wait for it.
 const DETACHED: u64 =
     libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
+
+/// How the process that runs scripts is forked: with copies of what the user has.
+const OF_USER: u64 =
+    libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG | libr9::RFENVG | libr9::RFNOWAIT;
 
 /// The error of a mount whose server has ended.
 const HUNG_UP: &str = "mount connection closed";
@@ -72,8 +84,9 @@ extern "C" fn main() {
 
 /// Start the processes, in a note group of their own, so that a ^C is not for them, and post
 /// the connection.  When this fails none stays: the server ends with the last use of
-/// `frame`.  The readers of input give up the screen, which they would keep for as long as
-/// they wait.
+/// `frame`.  The readers of input and the starter give up the screen, which they would keep for
+/// as long as they wait.  The private files are taken out of the name space again, whose copy
+/// the starter gets.
 fn start(pixels: Pixels) -> Result<(), Error> {
     let (ours, theirs) = File::pipe()?;
     libr9::new_note_group()?;
@@ -84,9 +97,11 @@ fn start(pixels: Pixels) -> Result<(), Error> {
     }
     drop(theirs);
     libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
-    libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("private"))?;
+    libr9::path_mount(&ours, "/mnt", libr9::MBEFORE, Some("private"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
     let inputs = [("/dev/mouse", "/mnt/mouse"), ("/dev/kbd", "/mnt/kbd")].map(open_input);
+    let start = File::open("/mnt/start", libr9::ORDWR)?;
+    libr9::path_unmount(Some("/mnt"), "/mnt")?;
     if inputs[0].is_some()
         && let Err(err) = centre_mouse(&pixels)
     {
@@ -117,6 +132,15 @@ fn start(pixels: Pixels) -> Result<(), Error> {
             Ok(Forked::Parent(_)) => {}
             Err(err) => libr9::eprintln!("wsys: no input: {err}"),
         }
+    }
+    match libr9::fork(OF_USER) {
+        Ok(Forked::Child) => {
+            drop(pixels);
+            let ended = keep_only(&[start.fd()]).and_then(|()| starter::run_scripts(&start));
+            libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
+        }
+        Ok(Forked::Parent(_)) => {}
+        Err(err) => libr9::eprintln!("wsys: no scripts: {err}"),
     }
     Ok(())
 }
@@ -212,7 +236,9 @@ fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
     let screen = pixels.screen();
     let server = Server::new(Segments { pid, last: 0 }, screen.width, screen.height);
     let read = |buf: &mut [u8]| connection.read(buf).ok();
-    winfs::serve(server, &mut Display(pixels), read, |buf| connection.write(buf).is_ok())
+    let write = |buf: &[u8]| connection.write(buf).is_ok();
+    let clock = || (libr9::nsec() / 1_000_000) as u32;
+    winfs::serve(server, &mut Display(pixels), read, write, clock)
 }
 
 struct Display(Pixels);
