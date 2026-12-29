@@ -17,6 +17,7 @@
 		window=`{cat /mnt/pick}
 		if(~ $#window 1) echo delete >/mnt/$window/wctl
 	case Resize
+		place=()
 		window=`{cat /mnt/pick}
 		if(~ $#window 1) place=`{cat /mnt/sweep}
 		if(~ $#place 4){

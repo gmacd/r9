@@ -94,6 +94,9 @@ fn a_resize_asks_for_the_window_and_then_for_the_place() {
         let done = answer_each("", "", "Resize\n", answers);
         assert_eq!((&*done.said, done.to.len(), &*done.window), ("", 0, ""), "{answers:?}");
     }
+    let inherited = "place=(1 2 3 4)\n";
+    let done = answer_each(inherited, "", "Resize\n", ["10 20 300 400\n", "", ""]);
+    assert_eq!((&*done.said, done.to.len()), ("", 0), "a place of the environment is used");
     let refuse = "fn echo {args $* >>/tmp/said; false}\n";
     let done = answer_each(refuse, "", "Resize\n", ["1 2 3 4\n", "17\n", ""]);
     assert_eq!(done.shown, "<Resize: false>\n");
