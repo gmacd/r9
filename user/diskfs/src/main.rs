@@ -18,7 +18,8 @@
 //! The server is a child, which answers one request at a time.  It ends when nothing is
 //! mounted from it and it is not posted.  Every change is on the disk before its reply is
 //! sent, so a server that is killed leaves at worst what `-r` repairs.  When the disk
-//! fails to write, all changes are refused from then on, and files can still be read.
+//! fails to write, or to read in the middle of a change, all changes are refused from then on,
+//! and files can still be read.
 
 #![no_std]
 #![no_main]

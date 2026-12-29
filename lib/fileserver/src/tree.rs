@@ -47,6 +47,12 @@ pub trait Tree {
     /// Take the file `id`, or empty directory, out of its directory.
     fn remove(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str>;
 
+    /// Fail when the tree has no room for one more open file, before a [`create`](Tree::create) of
+    /// one that is to be opened.
+    fn check_open_room(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
+
     /// Note that one more fid has the file `id` open, which must be in a directory.
     fn open(&mut self, id: Id) -> Result<(), &'static str>;
 

@@ -15,7 +15,7 @@ pub const NOPEN: usize = 256;
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
-struct Open {
+pub(crate) struct Open {
     id: Id,
     count: u32,
     is_removed: bool,
@@ -51,6 +51,9 @@ pub struct Fs<D> {
     next_ino: u32,
     opens: [Open; NOPEN],
     pub(crate) is_stopped: bool,
+    /// Whether the write that goes on has changed what the file had before: its bytes, or a block
+    /// of its pointers.
+    pub(crate) must_undo: bool,
 }
 
 /// Make an empty file system that takes all of `dev`, in place of what is there.  The
@@ -136,6 +139,7 @@ impl<D: Device> Fs<D> {
             next_ino: ROOT_INO,
             opens: [Open { id: 0, count: 0, is_removed: false }; NOPEN],
             is_stopped: false,
+            must_undo: false,
         };
         fs.free = fs.count_free()?;
         Ok(fs)
@@ -260,7 +264,7 @@ impl<D: Device> Fs<D> {
         Ok(self.inode(id)?.1.mode)
     }
 
-    /// The qid, whose version is 0 once the disk has failed a write.  Contents may have changed
+    /// The qid, whose version is 0 once all changes have ended.  Contents may have changed
     /// then without a version that says so.
     pub fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
         let inode = self.inode(id)?.1;
@@ -421,9 +425,13 @@ impl<D: Device> Fs<D> {
             open.count += 1;
             return Ok(());
         }
-        let open = self.opens.iter_mut().find(|open| open.count == 0).ok_or(ERR_TOOMANY)?;
-        *open = Open { id, count: 1, is_removed: false };
+        *self.find_open_room()? = Open { id, count: 1, is_removed: false };
         Ok(())
+    }
+
+    /// The place for one more open file.
+    pub(crate) fn find_open_room(&mut self) -> Result<&mut Open, &'static str> {
+        self.opens.iter_mut().find(|open| open.count == 0).ok_or(ERR_TOOMANY)
     }
 
     /// Note that one fid fewer has the file `id` open, and free the file when it has
@@ -461,7 +469,8 @@ impl<D: Device> Fs<D> {
     /// Write all of `data` to the file `id` at `offset`, with zeros before it when that
     /// is past the end, or at the end when the file is one to append to.  Writing
     /// nothing changes nothing.  After an error some of what the file had may be written
-    /// over, for which its version is raised, unless the disk takes no more writes.
+    /// over, for which its version is raised.  What was written after its end is taken out again,
+    /// and when that fails too, all changes end.
     pub fn write(
         &mut self,
         id: Id,
@@ -482,13 +491,15 @@ impl<D: Device> Fs<D> {
         let user = owner(by.uid)?;
         self.make_room(&inode, offset, data.len())?;
         let mut old = inode;
+        self.must_undo = false;
         let stored = self.store(&mut inode, offset, data).and_then(|()| {
             touch(&mut inode, user, by.time);
             self.write_inode(ino, &inode)
         });
         if stored.is_err() {
             touch(&mut old, user, by.time);
-            let _ = self.write_inode(ino, &old);
+            let is_undone = self.end_at_length(ino, &mut old).is_ok();
+            self.is_stopped |= self.must_undo && !is_undone;
             let _ = self.flush();
             return stored;
         }
