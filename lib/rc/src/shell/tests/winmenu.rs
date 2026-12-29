@@ -20,10 +20,16 @@ struct Done {
     window: String,
 }
 
-/// Run the script with the list `hidden`, a user who chooses `chosen`, and questions that are
-/// answered with `answer`.  It must print no error and leave its name space as it was.
+/// Do as [`choose_with`] does, with a `window` that works.
 #[track_caller]
 fn choose(hidden: &str, chosen: &str, answer: &str) -> Done {
+    choose_with("", hidden, chosen, answer)
+}
+
+/// Run the script, with the functions `more`, with the list `hidden`, a user who chooses `chosen`, and questions that are
+/// answered with `answer`.  It must print no error and leave its name space as it was.
+#[track_caller]
+fn choose_with(more: &str, hidden: &str, chosen: &str, answer: &str) -> Done {
     let mut fake = Fake::new(&[]);
     let directories = ["/mnt/", "/mnt/3/", "/mnt/17/"].map(|path| (path, "", false));
     let texts = [("/tmp/chosen", chosen), ("/mnt/hidden", hidden)];
@@ -34,7 +40,7 @@ fn choose(hidden: &str, chosen: &str, answer: &str) -> Done {
     {
         fake.files.insert(path.to_string(), (text.into(), is_program));
     }
-    let (window, errors, _) = outcome(&mut fake, &["-c", &[COMMANDS, SCRIPT].concat()]);
+    let (window, errors, _) = outcome(&mut fake, &["-c", &[COMMANDS, more, SCRIPT].concat()]);
     assert_eq!(errors, "");
     let text = |path: &str| {
         let bytes = fake.files.get(path).map_or(&[][..], |file| &file.0);
@@ -69,6 +75,13 @@ fn each_entry_asks_and_does_its_part() {
     for chosen in ["New\n", "Move\n", "Delete\n", "Hide\n"] {
         assert_eq!(choose("", chosen, ""), nothing, "{chosen} without an answer");
     }
+}
+
+#[test]
+fn an_error_of_a_new_window_is_shown() {
+    let refuse = "fn window {args $* >/tmp/window; false}\n";
+    let done = choose_with(refuse, "", "New\n", "10 20 300 400\n");
+    assert_eq!(done.shown, "<New: false>\n");
 }
 
 #[test]

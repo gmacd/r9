@@ -26,4 +26,5 @@
 		echo unhide >$wctl && echo top >$wctl && echo current >$wctl
 	}
 }
-if(~ $#* 4) exec window -r $*
+# Who has no other console sees an error in a menu of one item, until a click.
+if(~ $#* 4) { window -r $* || menu 'New: '^$"status >/dev/null }
