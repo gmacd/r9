@@ -383,7 +383,7 @@ await "grep '$swept.*current' /mnt/*/wctl" new
 wait_over new
 enter_for_file "echo swept >/tmp/swept" /tmp/swept swept
 
-choose 2 5 800 600 move
+choose 3 5 800 600 move
 wait_asked Move
 press 300 500 301,501,$white 296,501,$white
 go 341 521
@@ -409,7 +409,7 @@ choose 6 6 800 600 second
 await "grep '$moved.*current' /mnt/*/wctl" second
 wait_over second
 
-choose 3 5 800 600 delete
+choose 2 5 800 600 delete
 wait_asked Delete
 go 341 521; click $right
 await "! grep '$moved' /mnt/*/wctl" delete

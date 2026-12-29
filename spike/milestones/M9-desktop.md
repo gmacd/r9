@@ -85,7 +85,7 @@ New files in a window's directory, which is bound before `/dev`:
 for it, `winmenu` for button 3 and `textmenu` for button 2, with the number of the window. The script is all there is to a menu:
 
     #!/bin/rc
-    switch(`{menu New Resize Move Delete Hide `{hidden}}){
+    switch(`{menu New Delete Resize Move Hide `{hidden}}){
     case New
         window -r `{cat /mnt/wsys/sweep} rc -i
     case Delete

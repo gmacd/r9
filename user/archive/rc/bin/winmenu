@@ -8,16 +8,16 @@
 	choice=`{
 		ifs='
 '
-		menu New Move Delete Hide `{cat /mnt/hidden}
+		menu New Delete Move Hide `{cat /mnt/hidden}
 	}
 	switch($"choice){
 	case New
 		cat /mnt/sweep
-	case Move
-		cat /mnt/drag >/dev/null
 	case Delete
 		window=`{cat /mnt/pick}
 		if(~ $#window 1) echo delete >/mnt/$window/wctl
+	case Move
+		cat /mnt/drag >/dev/null
 	case Hide
 		window=`{cat /mnt/pick}
 		if(~ $#window 1) echo hide >/mnt/$window/wctl
