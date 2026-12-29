@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::area::{Damage, Rect};
+use crate::cursor;
 use crate::{Memory, PIXEL_LEN, Pictures};
 
 /// The most windows there are at once.
@@ -29,15 +30,16 @@ const STEP: i32 = 40;
 const STEPS: u32 = 8;
 
 const BACKGROUND: u32 = 0xff30_4050;
-const TOP_FRAME: u32 = 0xff40_80d0;
+const CURRENT_FRAME: u32 = 0xff40_80d0;
 const FRAME: u32 = 0xff70_7880;
-const TOP_TEXT: u32 = 0xffff_ffff;
+const CURRENT_TEXT: u32 = 0xffff_ffff;
 const TEXT: u32 = 0xffc8_ccd0;
 
 pub(crate) const ERR_AREA: &str = "bad size or place for a window";
 pub(crate) const ERR_TOOMANY: &str = "too many windows";
 pub(crate) const ERR_GONE: &str = "window is gone";
 pub(crate) const ERR_NOHIDDEN: &str = "no hidden buffer";
+const ERR_HIDDEN: &str = "window is hidden";
 
 /// Where the picture goes: rows of pixels that are written and never read.
 pub trait Surface {
@@ -90,8 +92,8 @@ impl<P: Pictures> Window<P> {
     }
 
     /// Draw what is in `part`, which is in the window and on the screen.
-    fn draw(&self, part: &Rect, is_top: bool, surface: &mut impl Surface) {
-        let (frame, text) = if is_top { (TOP_FRAME, TOP_TEXT) } else { (FRAME, TEXT) };
+    fn draw(&self, part: &Rect, is_current: bool, surface: &mut impl Surface) {
+        let (frame, text) = if is_current { (CURRENT_FRAME, CURRENT_TEXT) } else { (FRAME, TEXT) };
         for y in part.top..part.bottom {
             let row = surface.row(y as usize);
             let inside = Rect { top: y, bottom: y + 1, ..*part }.and(&self.area);
@@ -133,6 +135,11 @@ pub(crate) struct Desk<M: Memory> {
     /// The lowest first.
     windows: Vec<Window<M::Pictures>>,
     last_id: u32,
+    /// The window that has the keyboard, which is one that can be seen, if any can.
+    current: Option<u32>,
+    /// Where the mouse is, and where the last frame has it.
+    cursor: Option<(i32, i32)>,
+    drawn_cursor: Option<(i32, i32)>,
     /// What changed since the last frame, and in it: the buffer that is drawn in is two
     /// frames old.
     damage: Damage,
@@ -145,11 +152,39 @@ impl<M: Memory> Desk<M> {
         let mut damage = Damage::default();
         damage.add(screen);
         let last_damage = damage.clone();
-        Desk { screen, memory, windows: Vec::new(), last_id: 0, damage, last_damage }
+        Desk {
+            screen,
+            memory,
+            windows: Vec::new(),
+            last_id: 0,
+            current: None,
+            cursor: None,
+            drawn_cursor: None,
+            damage,
+            last_damage,
+        }
     }
 
     pub fn windows(&self) -> &[Window<M::Pictures>] {
         &self.windows
+    }
+
+    pub fn screen(&self) -> Rect {
+        self.screen
+    }
+
+    pub fn current(&self) -> Option<u32> {
+        self.current
+    }
+
+    /// The highest window at `x`, `y` of the screen that can be seen.
+    pub fn window_at(&self, x: i32, y: i32) -> Option<&Window<M::Pictures>> {
+        self.windows.iter().rfind(|window| !window.is_hidden && window.outside().has(x, y))
+    }
+
+    /// Show the mouse at `at`, or not at all.
+    pub fn set_cursor(&mut self, at: Option<(i32, i32)>) {
+        self.cursor = at;
     }
 
     fn position(&self, id: u32) -> Result<usize, &'static str> {
@@ -165,7 +200,7 @@ impl<M: Memory> Desk<M> {
         Ok(&mut self.windows[at])
     }
 
-    /// Make the window `label`, all black and the highest, at `area` or a place of its
+    /// Make the window `label`, all black, the highest and the current one, at `area` or a place of its
     /// own, and return its number.
     pub fn make(&mut self, area: Option<Rect>, label: &str) -> Result<u32, &'static str> {
         if self.windows.len() == WINDOWS_MAX {
@@ -192,7 +227,9 @@ impl<M: Memory> Desk<M> {
             shown: 0,
             double: false,
         };
-        self.change_top(|desk| desk.windows.push(window));
+        self.damage(window.outside());
+        self.windows.push(window);
+        self.change_current(Some(self.last_id));
         Ok(self.last_id)
     }
 
@@ -203,21 +240,32 @@ impl<M: Memory> Desk<M> {
         if len > MEMORY_MAX { Err(ERR_AREA) } else { self.memory.make(len) }
     }
 
-    /// Do `change`, which may change which window is the highest or where it is, and
-    /// draw the highest again, before and after.
-    fn change_top(&mut self, change: impl FnOnce(&mut Desk<M>)) {
-        self.damage_top();
-        change(self);
-        self.damage_top();
+    /// Make the window `id`, which can be seen, the current one.
+    pub fn set_current(&mut self, id: u32) -> Result<(), &'static str> {
+        if self.window(id)?.is_hidden {
+            return Err(ERR_HIDDEN);
+        }
+        self.change_current(Some(id));
+        Ok(())
     }
 
-    fn top(&self) -> Option<&Window<M::Pictures>> {
-        self.windows.iter().rfind(|window| !window.is_hidden)
+    fn change_current(&mut self, current: Option<u32>) {
+        if self.current == current {
+            return;
+        }
+        for id in [core::mem::replace(&mut self.current, current), current].into_iter().flatten() {
+            if let Ok(outside) = self.window(id).map(Window::outside) {
+                self.damage(outside);
+            }
+        }
     }
 
-    fn damage_top(&mut self) {
-        if let Some(outside) = self.top().map(Window::outside) {
-            self.damage(outside);
+    /// When the current window cannot be seen any more, have the highest be the current one.
+    fn settle_current(&mut self) {
+        let is_seen = |id| self.window(id).is_ok_and(|window| !window.is_hidden);
+        if !self.current.is_some_and(is_seen) {
+            let top = self.windows.iter().rfind(|window| !window.is_hidden);
+            self.change_current(top.map(|window| window.id));
         }
     }
 
@@ -232,23 +280,20 @@ impl<M: Memory> Desk<M> {
         change: impl FnOnce(&mut Window<M::Pictures>),
     ) -> Result<(), &'static str> {
         let at = self.position(id)?;
-        self.change_top(|desk| {
-            let window = &mut desk.windows[at];
-            let before = window.outside();
-            change(window);
-            let after = window.outside();
-            desk.damage(before);
-            desk.damage(after);
-        });
+        let window = &mut self.windows[at];
+        let before = window.outside();
+        change(window);
+        let after = window.outside();
+        self.damage(before);
+        self.damage(after);
         Ok(())
     }
 
     pub fn remove(&mut self, id: u32) -> Result<(), &'static str> {
         let at = self.position(id)?;
-        self.change_top(|desk| {
-            let outside = desk.windows.remove(at).outside();
-            desk.damage(outside);
-        });
+        let outside = self.windows.remove(at).outside();
+        self.damage(outside);
+        self.settle_current();
         Ok(())
     }
 
@@ -262,7 +307,9 @@ impl<M: Memory> Desk<M> {
     }
 
     pub fn set_hidden(&mut self, id: u32, is_hidden: bool) -> Result<(), &'static str> {
-        self.change(id, |window| window.is_hidden = is_hidden)
+        self.change(id, |window| window.is_hidden = is_hidden)?;
+        self.settle_current();
+        Ok(())
     }
 
     pub fn set_label(&mut self, id: u32, label: &str) -> Result<(), &'static str> {
@@ -272,12 +319,12 @@ impl<M: Memory> Desk<M> {
     /// Make the window `id` the highest, or the lowest.
     pub fn restack(&mut self, id: u32, is_top: bool) -> Result<(), &'static str> {
         let at = self.position(id)?;
-        self.change_top(|desk| {
-            let window = desk.windows.remove(at);
-            desk.damage(window.outside());
-            let to = if is_top { desk.windows.len() } else { 0 };
-            desk.windows.insert(to, window);
-        });
+        let to = if is_top { self.windows.len() - 1 } else { 0 };
+        if at != to {
+            let window = self.windows.remove(at);
+            self.damage(window.outside());
+            self.windows.insert(to, window);
+        }
         Ok(())
     }
 
@@ -352,12 +399,18 @@ impl<M: Memory> Desk<M> {
 
     /// Whether a frame would change the screen.
     pub fn is_damaged(&self) -> bool {
-        self.damage.iter().next().is_some()
+        self.damage.iter().next().is_some() || self.cursor != self.drawn_cursor
     }
 
     /// Draw what changed in this frame and in the last one.
     pub fn compose(&mut self, surface: &mut impl Surface) {
         surface.start();
+        if self.cursor != self.drawn_cursor {
+            for (x, y) in [self.drawn_cursor, self.cursor].into_iter().flatten() {
+                self.damage(cursor::area(x, y));
+            }
+            self.drawn_cursor = self.cursor;
+        }
         let mut both = self.damage.clone();
         both.add_all(&self.last_damage);
         for part in both.iter() {
@@ -366,9 +419,9 @@ impl<M: Memory> Desk<M> {
         self.last_damage = core::mem::take(&mut self.damage);
     }
 
-    /// Draw `part` of the screen, from the highest window that covers it all upwards.
+    /// Draw `part` of the screen, from the highest window that covers it all upwards, and
+    /// the cursor on top of them.
     fn draw(&self, part: &Rect, surface: &mut impl Surface) {
-        let top = self.top().map(|window| window.id);
         let visible = || self.windows.iter().filter(|window| !window.is_hidden);
         let covered = visible().rposition_of(|window| window.outside().holds(part));
         if covered.is_none() {
@@ -379,7 +432,18 @@ impl<M: Memory> Desk<M> {
         for window in visible().skip(covered.unwrap_or(0)) {
             let part = window.outside().and(part);
             if !part.is_empty() {
-                window.draw(&part, top == Some(window.id), surface);
+                window.draw(&part, self.current == Some(window.id), surface);
+            }
+        }
+        if let Some((left, top)) = self.cursor {
+            let part = cursor::area(left, top).and(part);
+            for y in part.top..part.bottom {
+                let row = surface.row(y as usize);
+                for x in part.left..part.right {
+                    if let Some(pixel) = cursor::pixel(x - left, y - top) {
+                        row[x as usize] = pixel;
+                    }
+                }
             }
         }
     }

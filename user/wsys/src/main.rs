@@ -1,12 +1,23 @@
 //! The window system: `wsys` takes the screen, posts its files as `/srv/wsys`, and ends
 //! once that is done.  `window` runs a command in a window.  `mount /srv/wsys /mnt` gives
 //! a directory for each window, by its number, where `label` can be changed, and `wctl`
-//! takes `move x y`, `top`, `bottom`, `hide`, `unhide` and `delete`.
+//! takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and `delete`.
 //!
-//! Two processes stay.  The server answers all requests and draws the frames.  The other
-//! shows them: it reads one from the server's private file `frame` whenever something has
-//! changed, flips the screen, which may take until the display is done with the last
-//! frame, and says so.  When one of them ends the other does, and the screen is free.
+//! The current window, whose frame is the bright one, has the keyboard, and the mouse
+//! while that is over it.  A click with the left button in another makes that the current
+//! one and the highest.
+//!
+//! Four processes stay.  The server answers all requests and draws the frames, and waits
+//! for nothing but a request.  The others wait, and tell the server, each by a private file:
+//!
+//! - One shows the frames: it reads one from `frame` whenever something has changed, flips
+//!   the screen, which may take until the display is done with the last frame, and says so.
+//! - One each reads `/dev/mouse` and `/dev/kbd`, and writes what it gets to `mouse` and
+//!   `kbd`.  When another program has such a file `wsys` says so, and goes on without it.
+//!
+//! They are one note group.  When the server or the one that shows the frames ends, in
+//! whatever way, the other gets to know, and ends the group.  Then the screen, the mouse and
+//! the keyboard are free.
 
 #![no_std]
 #![no_main]
@@ -27,14 +38,9 @@ const POSTED: &str = "/srv/wsys";
 const NFD: u64 = 64;
 
 /// How each process is forked: with its own copy of the descriptors, to close, a name
-/// space with no mounts, an empty environment, a note group of its own, so that a ^C is
-/// not for it, and no parent to wait for it.
-const DETACHED: u64 = libr9::RFPROC
-    | libr9::RFFDG
-    | libr9::RFCNAMEG
-    | libr9::RFCENVG
-    | libr9::RFNOTEG
-    | libr9::RFNOWAIT;
+/// space with no mounts, an empty environment, and no parent to wait for it.
+const DETACHED: u64 =
+    libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
 
 /// The error of a mount whose server has ended.
 const HUNG_UP: &str = "mount connection closed";
@@ -60,31 +66,73 @@ extern "C" fn main() {
     }
 }
 
-/// Start both processes, and post the connection.  When this fails neither stays: the
-/// server ends with the last use of `frame`.
+/// Start the processes, in a note group of their own, so that a ^C is not for them, and post
+/// the connection.  When this fails none stays: the server ends with the last use of
+/// `frame`.
 fn start(pixels: Pixels) -> Result<(), Error> {
     let (ours, theirs) = File::pipe()?;
+    libr9::new_note_group()?;
     if let Forked::Child = libr9::fork(DETACHED)? {
         let ended = serve(theirs, pixels);
+        end_group();
         libr9::exits(ended.err().unwrap_or(""))
     }
     drop(theirs);
     libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
-    libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("frame"))?;
+    libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("private"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
+    let inputs = [("/dev/mouse", "/mnt/mouse"), ("/dev/kbd", "/mnt/kbd")].map(open_input);
     post(&ours)?;
     match libr9::fork(DETACHED) {
         Ok(Forked::Child) => {
             let kept = keep_only(&[&[frames.fd()], &pixels.fds()[..]].concat());
             let ended = kept.and_then(|()| show(&frames, &pixels));
+            end_group();
             libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
         }
-        Ok(Forked::Parent(_)) => Ok(()),
+        Ok(Forked::Parent(_)) => {}
         Err(err) => {
             let _ = libr9::path_remove(POSTED);
-            Err(err)
+            return Err(err);
         }
     }
+    for (from, to) in inputs.into_iter().flatten() {
+        match libr9::fork(DETACHED) {
+            Ok(Forked::Child) => {
+                let kept = keep_only(&[from.fd(), to.fd()]);
+                let ended = kept.and_then(|()| pass_on(&from, &to));
+                libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
+            }
+            Ok(Forked::Parent(_)) => {}
+            Err(err) => libr9::eprintln!("wsys: no input: {err}"),
+        }
+    }
+    Ok(())
+}
+
+/// Open the file `from` of the machine's mouse or keyboard, and the server's file `to` for
+/// what it gives.  Without them the windows work, so an error is only reported.
+fn open_input((from, to): (&str, &str)) -> Option<(File, File)> {
+    let opened = File::open(from, libr9::OREAD)
+        .and_then(|input| Ok((input, File::open(to, libr9::OWRITE)?)));
+    opened.map_err(|err| libr9::eprintln!("wsys: {from}: {err}")).ok()
+}
+
+/// Write what each read of `from` gives to `to`, for as long as both go on.
+fn pass_on(from: &File, to: &File) -> Result<(), Error> {
+    let mut messages = [0; 1024];
+    loop {
+        match from.read(&mut messages)? {
+            0 => return Ok(()),
+            len => to.write(&messages[..len])?,
+        }
+    }
+}
+
+/// End the other processes, two of which may be waiting for input that does not come.
+fn end_group() {
+    let _ = libr9::own_pid()
+        .and_then(|pid| File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE)?.write(b"hangup"));
 }
 
 /// Close every descriptor but those in `fds`, and have 0 to 2 be `/dev/null`: a [`File`]

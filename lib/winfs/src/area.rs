@@ -54,6 +54,11 @@ impl Rect {
         self.and(other) == *other
     }
 
+    /// Whether the pixel at `x`, `y` is in this.
+    pub fn has(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+
     pub const fn moved(&self, x: i32, y: i32) -> Rect {
         Rect {
             left: self.left + x,

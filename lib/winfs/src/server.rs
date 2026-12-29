@@ -11,8 +11,11 @@ use ninep::msg::{
 };
 use ninep::{DMDIR, QTDIR, Qid, Stat};
 
+use input::Pointer;
+
 use crate::area::Rect;
-use crate::desk::{Desk, Surface, WINDOWS_MAX};
+use crate::desk::{Desk, Surface, WINDOWS_MAX, Window};
+use crate::inputs::{Inputs, Reply, Source};
 use crate::{Memory, Pictures};
 
 /// The largest message the server takes or sends.
@@ -24,12 +27,16 @@ const MSIZE_MIN: usize = 512;
 /// The most fids at once.
 const NFID: usize = 4096;
 
-/// The most flips that wait.  They must leave some of the 32 requests that the kernel
-/// has unanswered at once, for the one that says that their pictures are shown.
+/// The most flips that wait: one for each window.  The kernel can have 256 requests
+/// unanswered at once, so they leave room for the reads that wait and for the one that says
+/// that their pictures are shown.
 const NWAITING: usize = WINDOWS_MAX;
 
 /// The most bytes of a label.
 const LABEL_MAX: usize = 64;
+
+/// The button that makes a window the current one.
+const LEFT: u32 = 1;
 
 const HEADER: usize = 7;
 
@@ -62,24 +69,54 @@ enum Kind {
     Fbmem,
     Label,
     Wctl,
+    Mouse,
+    Kbd,
 }
 
-const KINDS: [(Kind, &str, u32); 5] = [
+impl Kind {
+    /// What a read of the file waits for, if it does.
+    fn source(self) -> Option<Source> {
+        match self {
+            Kind::Mouse => Some(Source::Mouse),
+            Kind::Kbd => Some(Source::Keyboard),
+            _ => None,
+        }
+    }
+}
+
+const KINDS: [(Kind, &str, u32); 7] = [
     (Kind::Fb, "fb", 0o666),
     (Kind::Fbctl, "fbctl", 0o666),
     (Kind::Fbmem, "fbmem", 0o444),
     (Kind::Label, "label", 0o666),
     (Kind::Wctl, "wctl", 0o666),
+    (Kind::Mouse, "mouse", 0o444),
+    (Kind::Kbd, "kbd", 0o444),
 ];
+
+/// The files for the other processes of the window system, in the order their directory
+/// lists them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Link {
+    /// A read waits for a frame, and `shown` is written when the screen has it.
+    Frame,
+    /// What was read of the machine's mouse is written here.
+    Mouse,
+    /// The same for the keyboard.
+    Kbd,
+}
+
+const LINKS: [(Link, &str, u32); 3] =
+    [(Link::Frame, "frame", 0o600), (Link::Mouse, "mouse", 0o200), (Link::Kbd, "kbd", 0o200)];
 
 /// A file or directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Node {
     /// The directory of all windows.
     Root,
-    /// The directory with `frame`, for the process that flips the screen.
-    Pace,
-    Frame,
+    /// The directory for the other processes of the window system.
+    Links,
+    Link(Link),
     /// The directory of a window.
     Window(u32),
     File(u32, Kind),
@@ -89,8 +126,8 @@ impl Node {
     fn qid(self) -> Qid {
         let (path, ty) = match self {
             Node::Root => (0, QTDIR),
-            Node::Pace => (1, QTDIR),
-            Node::Frame => (2, 0),
+            Node::Links => (1, QTDIR),
+            Node::Link(link) => (2 + link as u64, 0),
             Node::Window(id) => (u64::from(id) << 4, QTDIR),
             Node::File(id, kind) => (u64::from(id) << 4 | (kind as u64 + 1), 0),
         };
@@ -142,9 +179,11 @@ pub struct Server<M: Memory> {
     /// The windows whose memory a program may have.
     given: Vec<u32>,
     flips: Vec<Flip>,
+    inputs: Inputs,
     /// The tag of the read of `frame`, when it waits.
     pace: Option<u16>,
-    has_pace: bool,
+    /// The directory for the other processes was attached, which it can be once.
+    has_links: bool,
     is_over: bool,
 }
 
@@ -159,8 +198,9 @@ impl<M: Memory> Server<M> {
             writers: BTreeMap::new(),
             given: Vec::new(),
             flips: Vec::new(),
+            inputs: Inputs::default(),
             pace: None,
-            has_pace: false,
+            has_links: false,
             is_over: false,
         }
     }
@@ -192,6 +232,8 @@ impl<M: Memory> Server<M> {
             Ok(None) => {}
             Err(name) => put(tag, &R::Error { name }, out),
         }
+        self.inputs.follow(self.desk.current());
+        self.inputs.answer(put_read(out));
         Ok(())
     }
 
@@ -244,14 +286,16 @@ impl<M: Memory> Server<M> {
             T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM),
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;
-                if self.open_fid(fid, OWRITE)?.node == Node::Frame {
+                if self.open_fid(fid, OWRITE)?.node == Node::Link(Link::Frame) {
                     if self.pace.is_some() {
                         return Err(ERR_INUSE);
                     }
                     self.pace = Some(tag);
                     return Ok(None);
                 }
-                self.read(fid, offset, count, data)?;
+                if !self.read(tag, fid, offset, count, data)? {
+                    return Ok(None);
+                }
                 R::Read { data }
             }
             T::Write { fid, offset, data } => return self.write(tag, fid, offset, data, out),
@@ -305,6 +349,7 @@ impl<M: Memory> Server<M> {
         out: &mut Vec<u8>,
     ) -> Result<R<'static>, &'static str> {
         self.flips.clear();
+        self.inputs.forget_reads();
         while let Some((&fid, _)) = self.fids.first_key_value() {
             self.close(fid, out)?;
         }
@@ -331,14 +376,15 @@ impl<M: Memory> Server<M> {
         self.check_new_fid(fid)?;
         let (node, owned) = match spec.trim().split_once(' ').unwrap_or((spec.trim(), "")) {
             ("", _) => (Node::Root, None),
-            ("frame", "") if self.has_pace => return Err(ERR_INUSE),
-            ("frame", "") => {
-                self.has_pace = true;
-                (Node::Pace, None)
+            ("private", "") if self.has_links => return Err(ERR_INUSE),
+            ("private", "") => {
+                self.has_links = true;
+                (Node::Links, None)
             }
             ("new", options) => {
                 let (area, label) = parse_options(options)?;
                 let id = self.desk.make(area, label)?;
+                self.inputs.add(id);
                 (Node::Window(id), Some(id))
             }
             _ => return Err(ERR_SPEC),
@@ -347,12 +393,14 @@ impl<M: Memory> Server<M> {
         Ok(R::Attach { qid: node.qid() })
     }
 
-    /// Forget the request `tag`.  A flip has been done already, so it is answered as if
+    /// Forget the request `tag`.  A read has taken nothing, so what it would have got is for
+    /// the next.  A flip has been done already, so it is answered as if
     /// its picture were on the screen: the program must not do it again.
     fn flush(&mut self, tag: u16, out: &mut Vec<u8>) -> R<'static> {
         if self.pace == Some(tag) {
             self.pace = None;
         }
+        self.inputs.flush(tag);
         if let Some(at) = self.flips.iter().position(|flip| flip.tag == tag) {
             let flip = self.flips.remove(at);
             put(tag, &R::Write { count: flip.count }, out);
@@ -393,7 +441,10 @@ impl<M: Memory> Server<M> {
                 self.desk.window(id).map_err(|_| ERR_NOENT)?;
                 Ok(Node::Window(id))
             }
-            (Node::Pace, "frame") => Ok(Node::Frame),
+            (Node::Links, _) => {
+                let link = LINKS.iter().find(|(_, known, _)| *known == name).ok_or(ERR_NOENT)?;
+                Ok(Node::Link(link.0))
+            }
             (Node::Window(id), _) => {
                 self.desk.window(id)?;
                 let kind = KINDS.iter().find(|(_, known, _)| *known == name).ok_or(ERR_NOENT)?;
@@ -412,8 +463,12 @@ impl<M: Memory> Server<M> {
         if mode & !(3 | OTRUNC) != 0 || access == OEXEC {
             return Err(ERR_OPENMODE);
         }
-        let is_read_only = node.is_dir() || matches!(node, Node::File(_, Kind::Fbmem));
-        if is_read_only && mode != OREAD {
+        let is_right = match node {
+            Node::File(_, Kind::Fbmem | Kind::Mouse | Kind::Kbd) => mode == OREAD,
+            Node::Link(Link::Mouse | Link::Kbd) => access == OWRITE,
+            _ => mode == OREAD || !node.is_dir(),
+        };
+        if !is_right {
             return Err(ERR_PERM);
         }
         if let Node::File(id, Kind::Fb) = node
@@ -428,6 +483,11 @@ impl<M: Memory> Server<M> {
             }
             self.writers.insert(id, fid);
         }
+        if let Node::File(id, kind) = node
+            && let Some(source) = kind.source()
+        {
+            self.inputs.open(id, source)?;
+        }
         self.fids.get_mut(&fid).ok_or(ERR_NOFID)?.mode = Some(mode);
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
     }
@@ -441,13 +501,27 @@ impl<M: Memory> Server<M> {
             self.writers.remove(&id);
             let _ = self.desk.set_double(id, false);
         }
+        match closed.node {
+            _ if closed.mode.is_none() => {}
+            Node::File(id, kind) => {
+                if let Some(source) = kind.source() {
+                    self.inputs.close(id, source, put_read(out));
+                }
+            }
+            Node::Link(Link::Mouse) => {
+                self.point(Pointer { buttons: 0, ..self.inputs.pointer() });
+                self.desk.set_cursor(None);
+            }
+            Node::Link(Link::Kbd) => self.inputs.release_keys(),
+            _ => {}
+        }
         if let Some(id) = closed.owned
             && !self.fids.values().any(|other| other.owned == Some(id))
         {
             self.remove(id, out);
         }
-        let is_pace = |node| matches!(node, Node::Pace | Node::Frame);
-        if is_pace(closed.node) && !self.fids.values().any(|other| is_pace(other.node)) {
+        let has_frames = |node| matches!(node, Node::Links | Node::Link(Link::Frame));
+        if has_frames(closed.node) && !self.fids.values().any(|other| has_frames(other.node)) {
             self.is_over = true;
         }
         Ok(())
@@ -459,29 +533,39 @@ impl<M: Memory> Server<M> {
             let flip = self.flips.remove(at);
             put(flip.tag, &R::Write { count: flip.count }, out);
         }
+        self.inputs.remove(id, put_read(out));
         let _ = self.desk.remove(id);
         self.writers.remove(&id);
         self.given.retain(|&given| given != id);
     }
 
-    /// Put up to `count` bytes of `fid` from `offset` on in `data`.
+    /// Put up to `count` bytes of `fid` from `offset` on in `data`, and return true, or have
+    /// the read, whose tag is `tag`, wait.
     fn read(
         &mut self,
+        tag: u16,
         fid: u32,
         offset: u64,
         count: usize,
         data: &mut Vec<u8>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let Fid { node, .. } = self.open_fid(fid, OWRITE)?;
         let Node::File(id, kind) = node else {
-            return self.read_dir(fid, offset, count, data);
+            return self.read_dir(fid, offset, count, data).map(|()| true);
         };
+        if let Some(source) = kind.source() {
+            if self.inputs.read(id, source, count, data)? {
+                return Ok(true);
+            }
+            self.inputs.wait(tag, id, source, count);
+            return Ok(false);
+        }
         let window = self.desk.window(id)?;
         if kind == Kind::Fb {
             let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(window.picture_len());
             data.resize(count.min(window.picture_len() - offset), 0);
             window.pictures.read(window.start() + offset, data);
-            return Ok(());
+            return Ok(true);
         }
         let text = self.text(id, kind)?;
         if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
@@ -490,15 +574,15 @@ impl<M: Memory> Server<M> {
         let text = text.as_bytes();
         let start = usize::try_from(offset).unwrap_or(usize::MAX).min(text.len());
         data.extend_from_slice(&text[start..text.len().min(start.saturating_add(count))]);
-        Ok(())
+        Ok(true)
     }
 
-    /// What the file `kind` of the window `id` says, for all but `fb`.
+    /// What the file `kind` of the window `id` says, for those that hold a text.
     fn text(&self, id: u32, kind: Kind) -> Result<String, &'static str> {
         let window = self.desk.window(id)?;
         let (width, height) = (window.area.width(), window.area.height());
         Ok(match kind {
-            Kind::Fb => String::new(),
+            Kind::Fb | Kind::Mouse | Kind::Kbd => String::new(),
             Kind::Fbctl => {
                 format!("{width} {height} {} x8r8g8b8 {}\n", window.pitch(), window.start())
             }
@@ -509,7 +593,9 @@ impl<M: Memory> Server<M> {
             Kind::Label => format!("{}\n", window.label),
             Kind::Wctl => {
                 let state = if window.is_hidden { "hidden" } else { "visible" };
-                format!("{} {} {width} {height} {state}\n", window.area.left, window.area.top)
+                let current = if self.desk.current() == Some(id) { " current" } else { "" };
+                let Rect { left, top, .. } = window.area;
+                format!("{left} {top} {width} {height} {state}{current}\n")
             }
         })
     }
@@ -517,8 +603,11 @@ impl<M: Memory> Server<M> {
     /// Give `with` the record of `node`.
     fn stat<X>(&self, node: Node, with: impl FnOnce(&Record) -> X) -> Result<X, &'static str> {
         let (name, mode, length) = match node {
-            Node::Root | Node::Pace => ("/".into(), 0o555, 0),
-            Node::Frame => ("frame".into(), 0o600, 0),
+            Node::Root | Node::Links => ("/".into(), 0o555, 0),
+            Node::Link(link) => {
+                let (_, name, mode) = LINKS[link as usize];
+                (name.into(), mode, 0)
+            }
             Node::Window(id) => {
                 self.desk.window(id)?;
                 (format!("{id}"), 0o555, 0)
@@ -576,7 +665,7 @@ impl<M: Memory> Server<M> {
                 ids.sort_unstable();
                 ids.get(index).map(|&id| Node::Window(id))
             }
-            Node::Pace => (index == 0).then_some(Node::Frame),
+            Node::Links => LINKS.get(index).map(|&(link, ..)| Node::Link(link)),
             Node::Window(id) => {
                 self.desk.window(id)?;
                 KINDS.get(index).map(|&(kind, ..)| Node::File(id, kind))
@@ -596,12 +685,21 @@ impl<M: Memory> Server<M> {
         let Fid { node, .. } = self.open_fid(fid, OREAD)?;
         let count = data.len() as u32;
         let done = Ok(Some(R::Write { count }));
-        let Node::File(id, kind) = node else {
-            if data.trim_ascii_end() != b"shown" {
-                return Err(ERR_BADARG);
+        let (id, kind) = match node {
+            Node::File(id, kind) => (id, kind),
+            Node::Link(Link::Frame) if data.trim_ascii_end() == b"shown" => {
+                self.shown(out);
+                return done;
             }
-            self.shown(out);
-            return done;
+            Node::Link(Link::Mouse) => {
+                self.point(Pointer::parse(data)?);
+                return done;
+            }
+            Node::Link(Link::Kbd) => {
+                self.inputs.press(data)?;
+                return done;
+            }
+            _ => return Err(ERR_BADARG),
         };
         if kind == Kind::Fb {
             let offset = usize::try_from(offset).map_err(|_| ERR_BADARG)?;
@@ -622,7 +720,7 @@ impl<M: Memory> Server<M> {
             }
             Kind::Label => self.desk.set_label(id, check_label(text)?)?,
             Kind::Wctl => self.window_control(id, text, out)?,
-            Kind::Fb | Kind::Fbmem => return Err(ERR_PERM),
+            Kind::Fb | Kind::Fbmem | Kind::Mouse | Kind::Kbd => return Err(ERR_PERM),
         }
         done
     }
@@ -657,6 +755,26 @@ impl<M: Memory> Server<M> {
         Ok(true)
     }
 
+    /// The machine's mouse is as `now` says.  A press of the left button makes the window
+    /// under it the current one and the highest.  If it was another before, no window is
+    /// told of the press.
+    fn point(&mut self, now: Pointer) {
+        let screen = self.desk.screen();
+        let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
+        self.desk.set_cursor(Some((x, y)));
+        let hit = self.desk.window_at(x, y);
+        let is_its =
+            |window: &&Window<_>| self.desk.current() == Some(window.id) && window.area.has(x, y);
+        let holder = hit.filter(is_its).map(|window| window.id);
+        let is_press = self.inputs.pointer().held() == 0 && now.held() & LEFT != 0;
+        let raised = hit.filter(|_| is_press).map(|window| window.id);
+        let area = |id| self.desk.window(id).ok().map(|window| window.area);
+        self.inputs.point(Pointer { x, y, ..now }, holder, area);
+        if let Some(id) = raised {
+            let _ = self.desk.restack(id, true).and_then(|()| self.desk.set_current(id));
+        }
+    }
+
     /// Do what `message` to `wctl` asks.
     fn window_control(
         &mut self,
@@ -671,7 +789,11 @@ impl<M: Memory> Server<M> {
             ("move", &[x, y]) => self.desk.move_to(id, x, y),
             ("top", []) => self.desk.restack(id, true),
             ("bottom", []) => self.desk.restack(id, false),
-            ("hide", []) => self.desk.set_hidden(id, true),
+            ("current", []) => self.desk.set_current(id),
+            ("hide", []) => {
+                self.inputs.take_mouse(id);
+                self.desk.set_hidden(id, true)
+            }
             ("unhide", []) => self.desk.set_hidden(id, false),
             ("delete", []) => {
                 self.desk.window(id)?;
@@ -721,6 +843,14 @@ fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
         .encode(tag, &mut out[start..])
         .or_else(|name| R::Error { name }.encode(tag, &mut out[start..]));
     out.truncate(start + len.unwrap_or(0));
+}
+
+/// What adds the reply to a read that waited to `out`.
+fn put_read(out: &mut Vec<u8>) -> impl FnMut(Reply) {
+    |(tag, result)| match result {
+        Ok(data) => put(tag, &R::Read { data }, out),
+        Err(name) => put(tag, &R::Error { name }, out),
+    }
 }
 
 /// The place and the label in the options of a new window.

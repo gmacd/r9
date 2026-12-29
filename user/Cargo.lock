@@ -149,6 +149,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "input"
+version = "0.1.0"
+
+[[package]]
 name = "kill"
 version = "0.1.0"
 dependencies = [
@@ -385,6 +389,7 @@ name = "winfs"
 version = "0.1.0"
 dependencies = [
  "font",
+ "input",
  "ninep",
 ]
 

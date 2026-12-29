@@ -7,9 +7,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
+use input::{CHANGES_LEN, MOUSE_LEN, Pointer};
 use ninep::msg::{NOFID, NOTAG, Names, ORDWR, OREAD, OWRITE, R, T, VERSION, message_len};
 use ninep::{Stat, record_len};
 
+use crate::cursor;
 use crate::{MSIZE, Memory, PIXEL_LEN, Pictures, Rect, Server, Surface, WINDOWS_MAX};
 
 /// Numbers that look random, the same ones each time.
@@ -106,6 +108,10 @@ struct Client {
 const FRAME: u32 = 1_000_000;
 const FRAME_TAG: u16 = 1000;
 
+/// The fids of the files that the machine's mouse and keyboard are written to.
+const MOUSE: u32 = FRAME + 1;
+const KBD: u32 = FRAME + 2;
+
 /// The replies in `out`, as their tags and themselves.
 fn replies(out: &[u8]) -> Vec<(u16, R<'_>)> {
     let mut rest = out;
@@ -118,6 +124,23 @@ fn replies(out: &[u8]) -> Vec<(u16, R<'_>)> {
     all
 }
 
+/// The replies in `out`, with their data as text, in which zero is `|`, and a message of the
+/// mouse is its place and its buttons.
+fn read_replies(out: &[u8]) -> Vec<(u16, String)> {
+    let text = |reply: &R<'_>| match reply {
+        R::Read { data } if data.first() == Some(&b'm') => {
+            assert_eq!(data.len(), MOUSE_LEN);
+            let Pointer { x, y, buttons, .. } = Pointer::parse(data).unwrap();
+            format!("{x} {y} {buttons}")
+        }
+        R::Read { data } => core::str::from_utf8(data).unwrap().replace('\0', "|"),
+        R::Write { count } => count.to_string(),
+        R::Error { name } => name.to_string(),
+        reply => panic!("{reply:?}"),
+    };
+    replies(out).iter().map(|(tag, reply)| (*tag, text(reply))).collect()
+}
+
 impl Client {
     fn new() -> Client {
         let segments = Segments::default();
@@ -126,10 +149,51 @@ impl Client {
         let mut client = Client { server, segments, buffers, shown: 0, last_fid: 0 };
         let version = T::Version { msize: MSIZE as u32, version: VERSION };
         assert_eq!(replies(&client.send(NOTAG, &version)).len(), 1);
-        client.attach_as(FRAME, "frame").unwrap();
+        client.attach_as(FRAME, "private").unwrap();
+        client.walk_as(FRAME, MOUSE, &["mouse"]).unwrap();
+        client.walk_as(FRAME, KBD, &["kbd"]).unwrap();
         client.walk_as(FRAME, FRAME, &["frame"]).unwrap();
-        client.call(&T::Open { fid: FRAME, mode: ORDWR }).unwrap();
+        for (fid, mode) in [(FRAME, ORDWR), (MOUSE, OWRITE), (KBD, OWRITE)] {
+            client.call(&T::Open { fid, mode }).unwrap();
+        }
         client
+    }
+
+    /// Have the machine's mouse be at `x`, `y` with `buttons`, and return all replies but
+    /// that to this.
+    fn point(&mut self, x: i32, y: i32, buttons: u32) -> Vec<(u16, String)> {
+        let message = Pointer { x, y, buttons, ms: 7 }.message();
+        self.tell(MOUSE, &message)
+    }
+
+    /// Have the machine's keyboard say `messages`, in which `|` is zero.
+    fn press(&mut self, messages: &str) -> Vec<(u16, String)> {
+        self.tell(KBD, messages.replace('|', "\0").as_bytes())
+    }
+
+    fn tell(&mut self, fid: u32, data: &[u8]) -> Vec<(u16, String)> {
+        let out = self.send(3, &T::Write { fid, offset: 0, data });
+        let mut told = read_replies(&out);
+        assert_eq!(told.remove(0), (3, data.len().to_string()));
+        told
+    }
+
+    /// Start a read of `fid`, and return the replies.
+    fn start_read(&mut self, tag: u16, fid: u32) -> Vec<(u16, String)> {
+        read_replies(&self.send(tag, &T::Read { fid, offset: 0, count: 8000 }))
+    }
+
+    /// All that can be read of `fid` now, one message after another.
+    fn drain(&mut self, fid: u32) -> Vec<String> {
+        let mut all = Vec::new();
+        loop {
+            let replies = self.start_read(4, fid);
+            let Some((_, text)) = replies.into_iter().next() else { break };
+            all.push(text);
+            assert!(all.len() <= CHANGES_LEN + 1, "there is no end to {fid}");
+        }
+        assert_eq!(replies(&self.send(5, &T::Flush { oldtag: 4 })), [(5, R::Flush)]);
+        all
     }
 
     fn send(&mut self, tag: u16, request: &T<'_>) -> Vec<u8> {
@@ -254,11 +318,90 @@ struct Model {
     memory: Shared,
     shown: Vec<u32>,
     hidden: Vec<u32>,
+    mouse: u32,
+    kbd: u32,
+    /// What `mouse` and `kbd` are to give, one message after another.
+    clicks: Vec<String>,
+    keys: String,
+    /// The mouse was last told to be here, as the window counts.
+    place: (i32, i32),
+}
+
+/// The windows, the lowest first, and the machine's mouse and keyboard, as they should be.
+#[derive(Default)]
+struct World {
+    models: Vec<Model>,
+    /// The windows that have the keys and the mouse, by the fid of their directory.
+    current: Option<u32>,
+    holder: Option<u32>,
+    cursor: Option<(i32, i32)>,
+    buttons: u32,
+    down: String,
+}
+
+impl World {
+    fn find(&mut self, root: Option<u32>) -> Option<&mut Model> {
+        self.models.iter_mut().find(|model| Some(model.root) == root)
+    }
+
+    /// Give the keys to the window `current`.
+    fn focus(&mut self, current: Option<u32>) {
+        if current == self.current {
+            return;
+        }
+        let down = self.down.clone();
+        if let Some(last) = self.find(self.current)
+            && !down.is_empty()
+        {
+            last.keys.push_str("K|");
+        }
+        self.current = current;
+        if let Some(next) = self.find(current)
+            && !down.is_empty()
+        {
+            next.keys.push_str(&format!("K{down}|"));
+        }
+    }
+
+    /// Have the highest be the current window when that is not to be seen.
+    fn settle(&mut self) {
+        if !self.models.iter().any(|m| Some(m.root) == self.current && !m.is_hidden) {
+            let top = self.models.iter().rfind(|model| !model.is_hidden);
+            self.focus(top.map(|model| model.root));
+        }
+    }
+
+    fn point(&mut self, x: i32, y: i32, buttons: u32) {
+        let hit = self.models.iter().rposition(|model| model.pixel(x, y, false).is_some());
+        let hit_root = hit.map(|at| self.models[at].root);
+        let is_held = self.buttons != 0;
+        if !is_held {
+            let is_in = |at: usize| self.models[at].rect.has(x, y);
+            self.holder = hit_root.filter(|_| hit_root == self.current && hit.is_some_and(is_in));
+        }
+        let is_changed = buttons != self.buttons;
+        if let Some(model) = self.find(self.holder) {
+            let place = (x - model.rect.left, y - model.rect.top);
+            if place != model.place || is_changed {
+                model.clicks.push(format!("{} {} {buttons}", place.0, place.1));
+                model.place = place;
+            }
+        }
+        (self.cursor, self.buttons) = (Some((x, y)), buttons);
+        if let Some(at) = hit
+            && !is_held
+            && buttons & 1 != 0
+        {
+            let model = self.models.remove(at);
+            self.models.push(model);
+            self.focus(hit_root);
+        }
+    }
 }
 
 impl Model {
     /// The pixel at `x`, `y` of the screen, if the window has one there.
-    fn pixel(&self, x: i32, y: i32, is_top: bool) -> Option<u32> {
+    fn pixel(&self, x: i32, y: i32, is_current: bool) -> Option<u32> {
         let Rect { left, top, right, bottom } = self.rect;
         if self.is_hidden || x < left - 2 || x >= right + 2 || y < top - 26 || y >= bottom + 2 {
             return None;
@@ -267,7 +410,7 @@ impl Model {
             return Some(self.shown[((y - top) * (right - left) + x - left) as usize]);
         }
         let (frame, ink) =
-            if is_top { (0xff40_80d0, 0xffff_ffff) } else { (0xff70_7880, 0xffc8_ccd0) };
+            if is_current { (0xff40_80d0, 0xffff_ffff) } else { (0xff70_7880, 0xffc8_ccd0) };
         let is_text = x >= left && x < right && y >= top - 22 && y < top - 2 && {
             let (column, row) = ((x - left) as usize, (y - top + 22) as usize);
             let c = self.label.as_bytes().get(column / 10);
@@ -277,16 +420,27 @@ impl Model {
     }
 }
 
-fn check_picture(client: &Client, models: &[Model]) {
-    let top = models.iter().rposition(|model| !model.is_hidden);
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let mut of_windows = models.iter().enumerate().rev();
-            let wanted = of_windows
-                .find_map(|(at, model)| model.pixel(x as i32, y as i32, top == Some(at)))
-                .unwrap_or(BACKGROUND);
-            assert_eq!(client.pixel(x, y), wanted, "at {x}, {y}");
+fn check_picture(client: &Client, world: &World) {
+    for y in 0..HEIGHT as i32 {
+        for x in 0..WIDTH as i32 {
+            let arrow = world.cursor.and_then(|(left, top)| cursor::pixel(x - left, y - top));
+            let of_windows = || {
+                let mut highest_first = world.models.iter().rev();
+                highest_first.find_map(|model| model.pixel(x, y, world.current == Some(model.root)))
+            };
+            let wanted = arrow.or_else(of_windows).unwrap_or(BACKGROUND);
+            assert_eq!(client.pixel(x as usize, y as usize), wanted, "at {x}, {y}");
         }
+    }
+}
+
+/// Expect every window to have been told what it should, and no more.
+fn check_inputs(client: &mut Client, world: &mut World) {
+    for model in &mut world.models {
+        assert_eq!(client.drain(model.mouse), model.clicks);
+        assert_eq!(client.drain(model.kbd).concat(), model.keys);
+        model.clicks.clear();
+        model.keys.clear();
     }
 }
 
@@ -298,6 +452,7 @@ fn new_model(client: &mut Client, random: &mut Random) -> Model {
     let root = client.attach(&spec).unwrap();
     let [ctl, fb, fbctl] =
         ["wctl", "fb", "fbctl"].map(|name| client.open(root, name, ORDWR).unwrap());
+    let [mouse, kbd] = ["mouse", "kbd"].map(|name| client.open(root, name, OREAD).unwrap());
     let len = (width * height) as usize;
     Model {
         root,
@@ -311,6 +466,11 @@ fn new_model(client: &mut Client, random: &mut Random) -> Model {
         memory: client.segments.made.borrow().last().unwrap().clone(),
         shown: vec![0; len],
         hidden: vec![0; len],
+        mouse,
+        kbd,
+        clicks: Vec::new(),
+        keys: String::new(),
+        place: (0, 0),
     }
 }
 
@@ -357,15 +517,47 @@ fn draw(client: &mut Client, model: &mut Model, random: &mut Random, tag: u16) -
     Some(tag)
 }
 
-/// Do something at random to one of the windows, or to how many there are.
-fn act(client: &mut Client, models: &mut Vec<Model>, random: &mut Random) {
-    if models.is_empty() || (models.len() < 6 && random.below(6) == 0) {
-        models.push(new_model(client, random));
+/// Do something at random with the mouse or the keyboard.
+fn play(client: &mut Client, world: &mut World, random: &mut Random) {
+    if random.below(3) == 0 {
+        let down: String = ["", "a", "b", "ab"][random.below(4)].into();
+        let kind = if down.len() > world.down.len() { 'k' } else { 'K' };
+        let messages = format!("{kind}{down}|cé|");
+        client.press(&messages);
+        if let Some(model) = world.find(world.current) {
+            model.keys.push_str(&messages);
+        }
+        world.down = down;
         return;
     }
-    let at = random.below(models.len());
-    let model = &mut models[at];
-    match random.below(7) {
+    let [mut x, mut y] = [WIDTH, HEIGHT].map(|side| random.below(side) as i32);
+    if let Some((last_x, last_y)) = world.cursor
+        && random.below(3) == 0
+    {
+        (x, y) = (last_x, last_y);
+    }
+    let buttons = [world.buttons, 0, 1, 1, random.below(8) as u32][random.below(5)];
+    client.point(x, y, buttons);
+    world.point(x, y, buttons);
+}
+
+/// Do something at random to one of the windows, or to how many there are.
+fn act(client: &mut Client, world: &mut World, random: &mut Random) {
+    if random.below(2) == 0 {
+        return play(client, world, random);
+    }
+    let count = world.models.len();
+    if count == 0 || (count < 6 && random.below(6) == 0) {
+        let model = new_model(client, random);
+        let root = model.root;
+        world.models.push(model);
+        world.focus(Some(root));
+        return;
+    }
+    let at = random.below(count);
+    let model = &mut world.models[at];
+    let root = model.root;
+    match random.below(8) {
         0 | 1 => {
             let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 80) as i32 - 60);
             client.write(model.ctl, &format!("move {x} {y}")).unwrap();
@@ -373,28 +565,47 @@ fn act(client: &mut Client, models: &mut Vec<Model>, random: &mut Random) {
         }
         2 => {
             client.write(model.ctl, "top\n").unwrap();
-            let model = models.remove(at);
-            models.push(model);
+            let model = world.models.remove(at);
+            world.models.push(model);
         }
         3 => {
             client.write(model.ctl, "bottom").unwrap();
-            let model = models.remove(at);
-            models.insert(0, model);
+            let model = world.models.remove(at);
+            world.models.insert(0, model);
         }
         4 => {
             model.is_hidden = !model.is_hidden;
             let command = if model.is_hidden { "hide" } else { "unhide" };
             client.write(model.ctl, command).unwrap();
+            if model.is_hidden && world.holder == Some(root) {
+                if world.buttons != 0 {
+                    let (x, y) = model.place;
+                    model.clicks.push(format!("{x} {y} 0"));
+                }
+                world.holder = None;
+            }
+            world.settle();
         }
         5 => {
             model.label = format!("name {}", random.below(100));
             client.put(model.root, "label", &model.label).unwrap();
         }
+        6 => {
+            let done = client.write(model.ctl, "current");
+            assert_eq!(done.is_err(), model.is_hidden);
+            if !model.is_hidden {
+                world.focus(Some(root));
+            }
+        }
         _ => {
-            let model = models.remove(at);
-            for fid in [model.root, model.ctl, model.fb, model.fbctl] {
+            let model = world.models.remove(at);
+            for fid in [model.root, model.ctl, model.fb, model.fbctl, model.mouse, model.kbd] {
                 client.clunk(fid);
             }
+            if world.holder == Some(root) {
+                world.holder = None;
+            }
+            world.settle();
         }
     }
 }
@@ -404,20 +615,21 @@ fn every_frame_is_the_windows_on_top_of_each_other() {
     for seed in 0..30 {
         let mut random = Random(seed);
         let mut client = Client::new();
-        let mut models: Vec<Model> = Vec::new();
+        let mut world = World::default();
         for _ in 0..60 {
             let mut waiting = Vec::new();
-            for _ in 0..random.below(4) {
-                act(&mut client, &mut models, &mut random);
+            for _ in 0..random.below(6) {
+                act(&mut client, &mut world, &mut random);
+                check_inputs(&mut client, &mut world);
             }
-            for (at, model) in models.iter_mut().enumerate() {
+            for (at, model) in world.models.iter_mut().enumerate() {
                 if random.below(2) == 0 {
                     waiting.extend(draw(&mut client, model, &mut random, 10 + at as u16));
                 }
             }
             let is_due = client.frame();
             assert!(is_due || waiting.is_empty());
-            check_picture(&client, &models);
+            check_picture(&client, &world);
             if is_due {
                 let mut answered = client.say_shown();
                 answered.sort_unstable();
@@ -425,7 +637,7 @@ fn every_frame_is_the_windows_on_top_of_each_other() {
             }
             assert!(!client.frame(), "nothing changed");
         }
-        assert_eq!(client.segments.live.get(), models.len());
+        assert_eq!(client.segments.live.get(), world.models.len());
     }
 }
 
@@ -456,7 +668,7 @@ fn the_files_say_what_the_window_is() {
     let root = client.attach("new -r 10 -30 40 20 -l two words").unwrap();
     assert_eq!(client.get(root, "fbctl").unwrap(), "40 20 160 x8r8g8b8 0\n");
     assert_eq!(client.get(root, "label").unwrap(), "two words\n");
-    assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 visible\n");
+    assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 visible current\n");
     assert_eq!(client.get(root, "fbmem").unwrap(), "0\n");
     client.put(root, "wctl", "hide").unwrap();
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 hidden\n");
@@ -465,7 +677,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "1/label").unwrap(), "two words\n");
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
-    for (path, wanted) in [("", "1 2"), ("1", "fb fbctl fbmem label wctl")] {
+    for (path, wanted) in [("", "1 2"), ("1", "fb fbctl fbmem label wctl mouse kbd")] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
         let mut rest = &data[..];
@@ -584,7 +796,7 @@ fn what_makes_no_sense_is_refused() {
         "new -r 0 0 4096 4096",
         "new -r 2147483647 0 5 5",
         "new -x",
-        "frame",
+        "private",
     ] {
         client.attach(spec).unwrap_err();
     }
@@ -629,9 +841,10 @@ fn any_message_has_one_answer() {
         let len = message.len() as u32;
         message[..4].copy_from_slice(&len.to_le_bytes());
         message[4] = 100 + random.below(28) as u8;
+        let own = u16::from_le_bytes([message[5], message[6]]);
         let mut out = Vec::new();
         client.server.request(&message, &mut out).unwrap();
-        assert!(replies(&out).len() <= 2);
+        assert!((0..=1).contains(&replies(&out).iter().filter(|(tag, _)| *tag == own).count()));
         client.server.compose(&mut client.buffers[0], &mut out);
     }
 }
@@ -758,7 +971,7 @@ fn there_is_an_end_to_fids() {
     let mut client = Client::new();
     let all = client.attach("").unwrap();
     let refused = (100..10_000).find(|&fid| client.walk_as(all, fid, &[]).is_err());
-    assert_eq!(refused, Some(100 + 4096 - 2));
+    assert_eq!(refused, Some(100 + 4096 - 4));
     client.clunk(100);
     client.walk_as(all, 100, &[]).unwrap();
 }
@@ -768,6 +981,7 @@ fn a_flip_of_a_part_draws_only_that() {
     let mut client = Client::new();
     let [_, _, fbctl] = doubled(&mut client);
     let part = T::Write { fid: fbctl, offset: 0, data: b"flip 0 0 1 1" };
+    client.point(100, 100, 0);
     for tag in 5..8 {
         client.buffers.iter_mut().for_each(|buffer| buffer.0.fill(1));
         assert!(client.send(tag, &part).is_empty());
@@ -776,4 +990,282 @@ fn a_flip_of_a_part_draws_only_that() {
     }
     let drawn = client.buffers[client.shown].0.iter().filter(|&&pixel| pixel != 1).count();
     assert_eq!(drawn, 1);
+}
+
+/// A window of 40 by 20 at `x`, 30, with its fids of `mouse` and `kbd`, both open.
+fn with_inputs(client: &mut Client, x: i32) -> [u32; 3] {
+    let root = client.attach(&format!("new -r {x} 30 40 20")).unwrap();
+    let [mouse, kbd] = ["mouse", "kbd"].map(|name| client.open(root, name, OREAD).unwrap());
+    [root, mouse, kbd]
+}
+
+fn say(tag: u16, text: &str) -> (u16, String) {
+    (tag, text.into())
+}
+
+#[test]
+fn a_read_waits_for_its_window_to_be_told() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    assert!(client.start_read(7, mouse).is_empty());
+    assert!(client.start_read(8, kbd).is_empty());
+    assert_eq!(client.point(12, 33, 0), [say(7, "2 3 0")]);
+    assert_eq!(client.press("ka|ca|"), [say(8, "ka|ca|")]);
+    assert!(client.point(13, 33, 0).is_empty());
+    assert!(client.point(14, 34, 0).is_empty());
+    assert_eq!(client.start_read(7, mouse), [say(7, "4 4 0")]);
+}
+
+#[test]
+fn a_flushed_read_leaves_what_comes_for_the_next() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    for (tag, fid) in [(7, mouse), (8, kbd)] {
+        assert!(client.start_read(tag, fid).is_empty());
+        assert_eq!(replies(&client.send(9, &T::Flush { oldtag: tag })), [(9, R::Flush)]);
+    }
+    assert!(client.point(12, 33, 0).is_empty());
+    assert!(client.press("ca|").is_empty());
+    assert_eq!(client.start_read(7, mouse), [say(7, "2 3 0")]);
+    assert_eq!(client.start_read(8, kbd), [say(8, "ca|")]);
+}
+
+#[test]
+fn a_file_has_one_reader_and_only_reads() {
+    let mut client = Client::new();
+    let [root, mouse, kbd] = with_inputs(&mut client, 10);
+    for (name, fid) in [("mouse", mouse), ("kbd", kbd)] {
+        assert_eq!(client.open(root, name, OREAD).unwrap_err(), "file is in use");
+        for mode in [OWRITE, ORDWR] {
+            assert_eq!(client.open(root, name, mode).unwrap_err(), "permission denied");
+        }
+        assert!(client.start_read(7, fid).is_empty());
+        assert_eq!(client.start_read(8, fid), [say(8, "a read of the file waits already")]);
+        let out = client.send(9, &T::Clunk { fid });
+        let closed = R::Error { name: "file was closed" };
+        assert_eq!(replies(&out), [(7, closed), (9, R::Clunk)]);
+        client.open(root, name, OREAD).unwrap();
+    }
+}
+
+#[test]
+fn a_read_with_no_room_for_a_message_takes_nothing() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    let small = |fid, count| T::Read { fid, offset: 0, count };
+    assert_eq!(client.call(&small(mouse, 48)).unwrap_err(), "read too small for a message");
+    assert!(client.call(&small(mouse, 0)).unwrap().is_empty());
+    assert!(client.send(7, &small(kbd, 2)).is_empty());
+    assert_eq!(client.press("ka|"), [say(7, "read too small for a message")]);
+    assert_eq!(client.start_read(8, kbd), [say(8, "ka|")]);
+}
+
+#[test]
+fn a_press_in_another_window_only_raises_it() {
+    let mut client = Client::new();
+    let [first, first_mouse, _] = with_inputs(&mut client, 10);
+    let [second, second_mouse, _] = with_inputs(&mut client, 30);
+    client.point(12, 33, 0);
+    client.point(12, 33, 4);
+    client.point(12, 33, 0);
+    assert_eq!(client.get(first, "wctl").unwrap(), "10 30 40 20 visible\n");
+    client.point(12, 33, 1);
+    client.point(14, 33, 5);
+    client.point(14, 33, 0);
+    assert_eq!(client.get(first, "wctl").unwrap(), "10 30 40 20 visible current\n");
+    assert_eq!(client.get(second, "wctl").unwrap(), "30 30 40 20 visible\n");
+    client.point(35, 33, 0);
+    assert_eq!(client.drain(first_mouse), ["25 3 0"], "it is above the second");
+    assert!(client.drain(second_mouse).is_empty());
+}
+
+#[test]
+fn the_mouse_stays_with_the_window_that_it_was_pressed_in() {
+    let mut client = Client::new();
+    let [_, _, _] = with_inputs(&mut client, 10);
+    let [second, second_mouse, _] = with_inputs(&mut client, 60);
+    client.point(62, 33, 2);
+    client.point(0, 0, 3);
+    client.point(12, 33, 1);
+    client.point(12, 34, 0);
+    client.point(12, 35, 0);
+    assert_eq!(client.drain(second_mouse), ["2 3 2", "-60 -30 3", "-48 3 1", "-48 4 0"]);
+    client.point(62, 33, 1);
+    assert_eq!(client.drain(second_mouse), ["2 3 1"]);
+    client.put(second, "wctl", "hide").unwrap();
+    client.put(second, "wctl", "unhide").unwrap();
+    client.point(64, 33, 1);
+    client.point(64, 33, 0);
+    assert_eq!(client.drain(second_mouse), ["2 3 0"], "it let go when it was hidden");
+}
+
+#[test]
+fn the_wheel_turns_in_the_current_window() {
+    let mut client = Client::new();
+    let [_, first_mouse, _] = with_inputs(&mut client, 10);
+    let [_, second_mouse, _] = with_inputs(&mut client, 60);
+    for x in [12, 62] {
+        for buttons in [8, 0, 16, 0] {
+            client.point(x, 33, buttons);
+        }
+    }
+    assert!(client.drain(first_mouse).is_empty());
+    assert_eq!(client.drain(second_mouse), ["2 3 8", "2 3 16", "2 3 0"]);
+}
+
+#[test]
+fn keys_go_with_the_current_window() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    let [first, _, first_kbd] = with_inputs(&mut client, 10);
+    client.press("kab|");
+    let [second, second_mouse, second_kbd] = with_inputs(&mut client, 60);
+    assert_eq!(client.drain(first_kbd), ["kab|K|"]);
+    assert_eq!(client.drain(second_kbd), ["Kab|"], "as for one that opens the machine's");
+    client.press("Kb|cx|");
+    assert!(client.drain(first_kbd).is_empty());
+    assert_eq!(client.drain(second_kbd), ["Kb|cx|"]);
+
+    assert!(client.start_read(6, first_kbd).is_empty());
+    assert!(client.start_read(7, second_kbd).is_empty());
+    assert!(client.start_read(8, second_mouse).is_empty());
+    let ctl = client.open(all, "2/wctl", OWRITE).unwrap();
+    let out = client.send(9, &T::Write { fid: ctl, offset: 0, data: b"delete" });
+    let gone = R::Error { name: "window is gone" };
+    let wanted = [(7, gone), (8, gone), (9, R::Write { count: 6 })];
+    assert_eq!(replies(&out)[..3], wanted);
+    assert_eq!(read_replies(&out)[3..], [say(6, "Kb|")]);
+    assert_eq!(client.get(second, "wctl").unwrap_err(), "window is gone");
+
+    client.put(first, "wctl", "hide").unwrap();
+    assert_eq!(client.drain(first_kbd), ["K|"]);
+    assert_eq!(client.put(first, "wctl", "current").unwrap_err(), "window is hidden");
+    client.press("K|cy|");
+    client.put(first, "wctl", "unhide").unwrap();
+    assert!(client.drain(first_kbd).is_empty());
+    client.press("cz|");
+    assert_eq!(client.drain(first_kbd), ["cz|"]);
+}
+
+#[test]
+fn a_mouse_and_a_keyboard_that_go_let_go() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    client.point(12, 33, 4);
+    client.press("ka|");
+    assert!(client.frame());
+    assert_ne!(client.pixel(12, 33), 0);
+    client.clunk(MOUSE);
+    client.clunk(KBD);
+    assert_eq!(client.drain(mouse), ["2 3 4", "2 3 0"]);
+    assert_eq!(client.drain(kbd), ["ka|K|"]);
+    assert!(client.frame());
+    assert_eq!(client.pixel(12, 33), 0, "the cursor stays");
+    assert!(!client.server.is_over());
+}
+
+#[test]
+fn moves_between_two_frames_are_drawn_once() {
+    let mut client = Client::new();
+    client.frame();
+    client.point(5, 5, 0);
+    client.frame();
+    for x in 5..100 {
+        client.point(x, 50, 0);
+    }
+    client.buffers.iter_mut().for_each(|buffer| buffer.0.fill(1));
+    assert!(client.frame());
+    let is_far = |at: &usize| (30..90).contains(&(at % WIDTH));
+    let pixels = &client.buffers[client.shown].0;
+    assert!((0..WIDTH * HEIGHT).filter(is_far).all(|at| pixels[at] == 1));
+    assert_eq!(client.pixel(99, 50), 0xff00_0000);
+    client.point(99, 50, 1);
+    assert!(!client.frame(), "the cursor is where it was");
+}
+
+#[test]
+fn a_program_that_does_not_read_loses_no_button() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    for count in 0..2 * CHANGES_LEN as u32 + 1 {
+        client.point(12, 33, 1 - count % 2);
+        client.press("ka|K|");
+    }
+    client.press("kb|");
+    let clicks = client.drain(mouse);
+    assert_eq!(clicks.len(), CHANGES_LEN + 1);
+    assert_eq!(clicks.last().unwrap(), "2 3 1");
+    assert!(client.drain(kbd).concat().ends_with("kb|"));
+}
+
+#[test]
+fn input_that_makes_no_sense_is_refused() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    for (fid, data) in [(MOUSE, &b"m 1 2"[..]), (MOUSE, b""), (KBD, b"ka\0c"), (KBD, b"x\0")] {
+        let refused = client.call(&T::Write { fid, offset: 0, data });
+        assert_eq!(refused.unwrap_err(), "bad input message");
+    }
+    assert!(client.drain(kbd).is_empty());
+    for (x, y) in [(i32::MIN, i32::MIN), (i32::MAX, i32::MAX)] {
+        client.point(x, y, 0);
+        client.frame();
+    }
+    assert_eq!(client.pixel(159, 119), 0xff00_0000);
+    assert!(client.drain(mouse).is_empty());
+    assert_eq!(client.attach("private").unwrap_err(), "file in use");
+}
+
+#[test]
+fn every_window_can_have_both_reads_and_a_flip_wait() {
+    let mut client = Client::new();
+    for tag in (100..).step_by(3).take(WINDOWS_MAX) {
+        let [root, _, fbctl] = doubled(&mut client);
+        for (tag, name) in [(tag, "mouse"), (tag + 1, "kbd")] {
+            let fid = client.open(root, name, OREAD).unwrap();
+            assert!(client.start_read(tag, fid).is_empty());
+        }
+        assert!(flip(&mut client, fbctl, tag + 2).is_empty());
+    }
+    let last = 100 + 3 * (WINDOWS_MAX as u16 - 1);
+    assert_eq!(client.point(12, 33, 0), [say(last, "2 3 0")]);
+    assert_eq!(client.press("ca|"), [say(last + 1, "ca|")]);
+    assert!(client.frame());
+    assert_eq!(client.say_shown().len(), WINDOWS_MAX);
+}
+
+#[test]
+fn whatever_is_written_has_one_answer() {
+    const PIECES: [&[u8]; 14] = [
+        b"m",
+        b" ",
+        b"-",
+        b"1",
+        b"99999999999",
+        b"2147483647",
+        b"k",
+        b"K",
+        b"c",
+        b"\0",
+        b"\xff",
+        "\u{f016}".as_bytes(),
+        b"flip ",
+        b"move ",
+    ];
+    let mut random = Random(3);
+    let mut client = Client::new();
+    let [_, _, fbctl] = doubled(&mut client);
+    let [root, _, _] = with_inputs(&mut client, 10);
+    let files = ["wctl", "label", "fbctl"].map(|name| client.open(root, name, OWRITE).unwrap());
+    let fids = [&[MOUSE, KBD, fbctl][..], &files].concat();
+    for _ in 0..20_000 {
+        let pieces = (0..random.below(12)).map(|_| PIECES[random.below(PIECES.len())]);
+        let data = pieces.collect::<Vec<_>>().concat();
+        let fid = fids[random.below(fids.len())];
+        let out = client.send(4, &T::Write { fid, offset: 0, data: &data });
+        assert!(replies(&out).len() <= 1);
+        if client.frame() {
+            client.say_shown();
+        }
+    }
 }

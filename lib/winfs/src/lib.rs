@@ -4,11 +4,19 @@
 //!
 //! A window is a small screen.  Its directory has the files `fb` and `fbctl`, which take
 //! what the kernel's do, so a program that has the directory before `/dev` draws in the
-//! window.  `spike/milestones/M9-windows.md` says what each file does.
+//! window.  `spike/milestones/M9-windows.md` says what each file does.  Its `mouse` and
+//! `kbd` are as the kernel's, which `port/src/devinput.rs` describes, but that the position
+//! is counted from the corner of the window's picture, and that one read of each can wait.
 //!
-//! [`Server`] answers one request at a time.  Two kinds of request may wait, and hold up
-//! no other: a read of `frame`, until there is something to show, and a flip, until its
-//! picture is on the screen.
+//! [`Server`] answers one request at a time, and waits for nothing else.  Other processes
+//! wait for the display and for input, and tell it in requests, by the files of the tree
+//! `private`, which can be attached once.  Three kinds of request may wait for those, and
+//! hold up no other: a read of `frame`, until there is something to show, a flip, until its
+//! picture is on the screen, and a read of `mouse` or `kbd`.
+//!
+//! A frame is composed when one is asked for and something has changed.  What changes
+//! before that is in the same frame, so a mouse that moves faster than the display is drawn
+//! once, where it is then.
 //!
 //! The other sizes here are bounded, and small beside the pictures.  A program without
 //! the memory for them ends, as it does for any allocation.
@@ -19,7 +27,9 @@
 extern crate alloc;
 
 mod area;
+mod cursor;
 mod desk;
+mod inputs;
 mod server;
 #[cfg(test)]
 mod tests;
