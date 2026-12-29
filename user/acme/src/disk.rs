@@ -9,7 +9,7 @@ use libr9::{Dir, ERR_NOMEM, Error, File, OwnedStat, Stat};
 /// The most bytes that a text is read of, as some files have no end.
 const LARGEST: usize = 256 << 20;
 
-/// The milliseconds to wait for the next bytes of a file: `a server may never send any.
+/// The milliseconds to wait for the next bytes of a file: a server may never send any.
 const PATIENCE: u64 = 5000;
 
 const BLOCK: usize = 8192;

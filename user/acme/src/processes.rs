@@ -23,8 +23,9 @@
 //!   800 keys typed ahead.
 //! - Moves of the mouse could fill the pipe, so [`acme::Relay`] holds most of them back while
 //!   they aren't taken.  Changes of the buttons go in at once, before the keys that are typed
-//!   after them.  Some 160 fill the pipe; after that the order of the mouse and the keys isn't
-//!   kept any more, but none is lost.
+//!   after them.  Some 160 messages of the mouse fill the pipe, changes or moves with a rest after
+//!   each.  From then on the order of the mouse and the keys isn't kept, but no key or change of
+//!   the buttons is lost that the window has room for.
 //! - A full pipe can't hang: the readers wait only for the first process to read, and that never
 //!   waits for them, as it writes one byte for each move, and the pipe can't hold so many moves
 //!   as it has room for bytes in the other direction.

@@ -229,20 +229,23 @@ run "/tmp/t/y/f Del Snarf Undo Put" 74 Put
 until_shell "has x/f 'b one'" "a bound file is not written"
 wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
 until_shell "{~ \`{ls y | wc -l} 1}" "Put left a file beside a bound one"
-shell "unmount y/f; has y/f no && bind -bc y x && echo x^' is bound'" "x is bound"
+shell "unmount y/f; has y/f no && echo y^' has its own'" "y has its own"
 shell "kill acme | rc; echo it^' was killed'" "it was killed"
 until_shell gone "a kill leaves a process"
-shell "rm y/f; echo y^' is empty'" "y is empty"
-start x/f
-go 200 600
-type_keys u ret
-wait_for "typing changes nothing" has_pixels "16,84,$filled"
-run "/tmp/t/x/f Del Snarf Undo Put" 74 Put
-wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
-shell "unmount y x; has x/f 'u b one' && ~ \`{ls y | wc -l} 0 && echo f^' stayed'" "f stayed"
-shell "kill acme | rc; echo that^' was killed'" "that was killed"
-until_shell gone "a kill leaves a process"
-wait_for "the window is there after a kill" has_pixels 500,400,304050
+# First y has a file f too, which that of x hides, and then none.
+for how in -ac -bc; do
+    shell "bind $how y x; echo bound^' with' $how" "bound with $how"
+    start x/f
+    go 200 600
+    type_keys u ret
+    wait_for "typing changes nothing" has_pixels "16,84,$filled"
+    run "/tmp/t/x/f Del Snarf Undo Put" 74 Put
+    wait_for "Put leaves the text unsaved with $how" has_pixels "16,84,ffffff"
+    shell "unmount y x; ~ \`{sed 1q x/f} u && ~ \`{ls x | wc -l} 1 && echo stayed^' with' $how" "stayed with $how"
+    shell "kill acme | rc; echo killed^' with' $how" "killed with $how"
+    until_shell gone "a kill leaves a process"
+    shell "rm -f y/f; ~ \`{ls y | wc -l} 0 && echo cleared^' with' $how" "cleared with $how"
+done
 start a
 shell "x=\`{ps | grep acme}; kill -x \$x(1); echo one^' was killed'" "one was killed"
 until_shell gone "the end of the first process leaves another"

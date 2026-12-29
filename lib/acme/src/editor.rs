@@ -462,11 +462,14 @@ impl Editor {
         self.change(TextId::Tag(id), 0..end, name)
     }
 
-    /// Whether a window has a text that is to be saved, which no change of its name alters.
+    /// Whether a window has a text that is to be saved, which it goes on having whatever its name
+    /// becomes.
     pub fn is_kept(&self, id: WindowId) -> Result<bool, Error> {
         Ok(self.desk.window(id)?.is_kept)
     }
 
+    /// Say whether a window has a text that is to be saved.  One that has not has again when its name
+    /// is not that of a directory or `+Errors`.
     pub fn set_kept(&mut self, id: WindowId, is_kept: bool) -> Result<(), Error> {
         self.desk.window_mut(id)?.is_kept = is_kept;
         self.arrange();

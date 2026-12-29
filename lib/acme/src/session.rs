@@ -28,8 +28,9 @@
 //! What can go wrong, and what is there then:
 //!
 //! - Most errors leave the old file as it is.
-//! - A write in place that breaks off leaves a damaged file, and the whole text is only in the
-//!   window.
+//! - A write in place that breaks off leaves a damaged file.  The whole text is in the new file,
+//!   which goes only when that write has succeeded, or, where none could be made, only in the
+//!   window: a loss of power would then lose both.
 //! - The new file takes the place of the old one in two steps.  If the second fails, and what
 //!   takes back the first does too, no file has the name: the old one has [`ASIDE`] at the end of
 //!   its name and the new one [`BESIDE`].  The next `Put` or `Get` tries to give the old one its
@@ -51,7 +52,8 @@
 //! the whole editor, and is not told of.
 //!
 //! Only files are opened: to read a device, such as the console, would take what is meant for
-//! others.
+//! others.  A mounted file can't be told from one that nothing comes from, such as the console of
+//! a window: to open that takes what is typed there, until the program's patience ends.
 
 use alloc::format;
 use alloc::string::String;
@@ -84,8 +86,9 @@ const LONG: usize = 128 << 10;
 const READABLE: [u8; 4] = *b"Mrep";
 
 /// The errors for a file that can't take the place of another, or of a directory that takes no
-/// new ones.  A full or broken disk has others, and there a write in place could lose both texts.
-const REFUSALS: [&str; 7] = [
+/// new ones.  `file already exists` is said where the directory for new files, of several bound
+/// together, has one that the old hides.  A full or broken disk has others, and there a write in place could lose both texts.
+const REFUSALS: [&str; 8] = [
     ERR_BOUND,
     ERR_ELSEWHERE,
     "permission denied",
@@ -93,6 +96,7 @@ const REFUSALS: [&str; 7] = [
     "mounted directory forbids creation",
     "is a mount point",
     "name too long",
+    "file already exists",
 ];
 
 /// The files, as the system calls reach them by their paths.
@@ -166,8 +170,8 @@ enum Saved {
 enum Unsaved {
     /// All that was there.
     Whole(Reason),
-    /// A part of the text, in place of the old.
-    Damaged(Reason),
+    /// A part of the text, in place of the old, and whether all of it is in the new file.
+    Damaged(Reason, bool),
     /// Maybe nothing of its name.
     Aside(Reason),
 }
@@ -445,7 +449,10 @@ impl Session {
         let said = match result {
             Ok(Saved::Replaced) | Err(Unsaved::Whole(_)) => return Ok(()),
             Ok(Saved::InPlace(why)) => format!("written in place: {why}"),
-            Err(Unsaved::Damaged(why)) => {
+            Err(Unsaved::Damaged(why, true)) => {
+                format!("{why}; the file is damaged, and the whole text is in {path}{BESIDE}")
+            }
+            Err(Unsaved::Damaged(why, false)) => {
                 format!("{why}; the file is damaged, and the whole text is only in the window")
             }
             Err(Unsaved::Aside(why)) => format!(
@@ -466,27 +473,43 @@ impl Session {
         files: &mut impl Files,
     ) -> Result<Saved, Unsaved> {
         let new = format!("{path}{BESIDE}");
-        let result = self.replace(id, path, &new, old, files);
-        if !matches!(result, Ok(()) | Err(Unsaved::Aside(_))) {
+        let written = self.write(id, &new, old, files);
+        let is_beside = written.is_ok();
+        let result = match written {
+            Ok(()) => self.replace(id, path, &new, old, files),
+            Err(why) => Err(Unsaved::Whole(why)),
+        };
+        let result = match result {
+            Ok(()) => return Ok(Saved::Replaced),
+            Err(Unsaved::Whole(why)) if REFUSALS.contains(&why.as_str()) => {
+                self.write_in_place(id, path, old, is_beside, files).map(|()| Saved::InPlace(why))
+            }
+            Err(unsaved) => Err(unsaved),
+        };
+        if !matches!(result, Err(Unsaved::Aside(_) | Unsaved::Damaged(_, true))) {
             let _ = files.remove(&new);
         }
-        let why = match result {
-            Ok(()) => return Ok(Saved::Replaced),
-            Err(Unsaved::Whole(why)) if REFUSALS.contains(&why.as_str()) => why,
-            Err(unsaved) => return Err(unsaved),
-        };
-        let before = stat(path, files)?;
-        let version = |stat: &Option<OwnedStat>| stat.as_ref().map(Version::of);
-        match self.write(id, path, old, files) {
-            Ok(()) => Ok(Saved::InPlace(why)),
-            Err(why) if stat(path, files).is_ok_and(|now| version(&now) == version(&before)) => {
-                Err(Unsaved::Whole(why))
-            }
-            Err(why) => Err(Unsaved::Damaged(why)),
-        }
+        result
     }
 
-    /// Write the text of a window to the file `new`, and have that take the place of `path`.
+    /// Write the text of a window over the file `path`.  `is_beside` says whether the new file has
+    /// all of it.
+    fn write_in_place(
+        &self,
+        id: WindowId,
+        path: &str,
+        old: Option<&OwnedStat>,
+        is_beside: bool,
+        files: &mut impl Files,
+    ) -> Result<(), Unsaved> {
+        let version = |stat: Option<OwnedStat>| stat.as_ref().map(Version::of);
+        let before = version(stat(path, files)?);
+        let Err(why) = self.write(id, path, old, files) else { return Ok(()) };
+        let is_same = stat(path, files).is_ok_and(|now| version(now) == before);
+        Err(if is_same { Unsaved::Whole(why) } else { Unsaved::Damaged(why, is_beside) })
+    }
+
+    /// Have the file `new`, which was just written, take the place of `path`.
     fn replace(
         &mut self,
         id: WindowId,
@@ -495,7 +518,6 @@ impl Session {
         old: Option<&OwnedStat>,
         files: &mut impl Files,
     ) -> Result<(), Unsaved> {
-        self.write(id, new, old, files)?;
         let made = files.stat(new)?;
         if let Some(old) = old
             && made.mode != old.mode

@@ -229,7 +229,8 @@ impl Files for Disk {
         if self.bound.iter().any(|(at, _)| *at == path) {
             return Err(command::ERR_BOUND.into());
         }
-        if split(&place).0 != split(&beside).0 {
+        let home = split(&beside).0;
+        if split(&place).0 != home && !self.files.contains_key(&format!("{home}/{name}")) {
             return Err(command::ERR_ELSEWHERE.into());
         }
         let aside = format!("{path}.~old");
@@ -535,6 +536,19 @@ fn a_file_stays_in_its_directory() {
     }
 }
 
+/// A file that hides one of its name, where new files go, is written too.
+#[test]
+fn a_file_that_hides_another_is_written_in_place() {
+    let mut user = User::new(&[("/d/f", "old\n"), ("/e/f", "hidden\n")]);
+    user.disk.union = Some((["/d", "/e"], "/e"));
+    let id = user.open("f");
+    user.edit(id, "new\n");
+    user.run(id, "Put");
+    assert_eq!(user.errors("/d"), "/d/f: written in place: file already exists\n");
+    assert_eq!(user.disk.said("/d/f") + &user.disk.said("/e/f"), "new\nhidden\n");
+    assert!(!user.is_unsaved(id) && user.disk.files.len() == 2);
+}
+
 #[test]
 fn a_write_in_place_that_breaks_off_leaves_the_text_unsaved() {
     let (mut user, id) = User::with_file("old\n");
@@ -551,45 +565,104 @@ fn a_write_in_place_that_breaks_off_leaves_the_text_unsaved() {
     assert_eq!((user.disk.said("/d/f").as_str(), user.errors("/d").as_str()), ("old\n", ""));
 }
 
+const NEW: &str = "a new text that is longer\n";
+
+/// Have each step of a `Put` of [`NEW`] fail in turn, on the disk that `make` gives, where the
+/// file has `old\n`, and look at what is there then.
+fn at_each_step(
+    make: impl Fn() -> (User, WindowId),
+    why: &'static str,
+    is_lasting: bool,
+    look: impl Fn(User, WindowId, &str),
+) {
+    for at in 1.. {
+        let (mut user, id) = make();
+        user.edit(id, NEW);
+        user.disk.steps = 0;
+        user.disk.trouble = Some(Trouble { at, why, is_lasting });
+        user.run(id, "Put");
+        if user.disk.steps < at {
+            assert!(at > 8);
+            return;
+        }
+        user.disk.trouble = None;
+        let case = format!("{why} {is_lasting} {at} {:?}", user.disk.done);
+        look(user, id, &case);
+    }
+}
+
+/// The file `/d/f`, where `faults` keep it from being replaced.
+fn with_faults(faults: &[(&'static str, &'static str)]) -> (User, WindowId) {
+    let (mut user, id) = User::with_file("old\n");
+    user.disk.file("/d/f").unwrap().mode = 0o600;
+    user.disk.faults = faults.to_vec();
+    (user, id)
+}
+
+const NO_NEW: &[(&str, &str)] = &[("create /d/f.~new", "permission denied")];
+const NO_RENAME: &[(&str, &str)] = &[("rename /d/f", "permission denied")];
+
 /// Whatever step of a `Put` fails, alone or with all changes after it, the old or the new text is
 /// whole in a file that the message names, or the message says that only the window has it.
 #[test]
 fn no_step_that_fails_loses_a_text() {
-    const NEW: &str = "a new text that is longer\n";
     let cases = ["disk error", "permission denied"].map(|why| [(why, false), (why, true)]);
-    for (why, is_lasting) in cases.into_iter().flatten() {
-        for at in 1.. {
-            let (mut user, id) = User::with_file("old\n");
-            user.disk.file("/d/f").unwrap().mode = 0o600;
-            user.edit(id, NEW);
-            user.disk.steps = 0;
-            user.disk.trouble = Some(Trouble { at, why, is_lasting });
-            user.run(id, "Put");
-            if user.disk.steps < at {
-                assert!(at > 10);
-                break;
-            }
-            user.disk.trouble = None;
-            let case = format!("{why} {is_lasting} {at} {:?}", user.disk.done);
-            let said = user.errors("/d");
-            let has = |path: &str, text: &str| {
-                user.disk.files.contains_key(path) && user.disk.said(path) == text
-            };
-            if !user.is_unsaved(id) {
-                assert!(has("/d/f", NEW), "{case}");
-            } else {
-                assert!(said.contains(why) && said.starts_with("/d/f: "), "{case} {said}");
-                let is_named = |path, text| has(path, text) && said.contains(path);
-                let is_aside = is_named("/d/f.~old", "old\n") && is_named("/d/f.~new", NEW);
-                let is_damaged = said.contains("damaged") && said.contains("only in the window");
-                assert!(has("/d/f", "old\n") || is_aside || is_damaged, "{case} {said}");
-                assert!(!is_damaged || !has("/d/f", "old\n"), "{case} {said}");
-            }
-            user.run(id, "Put");
-            user.run(id, "Put");
-            assert_eq!(user.disk.said("/d/f"), NEW, "{case}");
-            assert!(!user.is_unsaved(id) && user.disk.files.len() == 1, "{case}");
+    let looks = |mut user: User, id, case: &str, why| {
+        let said = user.errors("/d");
+        let has = |path: &str, text: &str| {
+            user.disk.files.contains_key(path) && user.disk.said(path) == text
+        };
+        if !user.is_unsaved(id) {
+            assert!(has("/d/f", NEW), "{case}");
+        } else {
+            assert!(said.contains(why) && said.starts_with("/d/f: "), "{case} {said}");
+            let is_named = |path, text| has(path, text) && said.contains(path);
+            let is_new_named = is_named("/d/f.~new", NEW);
+            let is_aside = is_named("/d/f.~old", "old\n") && is_new_named;
+            let is_damaged = said.contains("damaged");
+            let is_told = is_new_named || said.contains("only in the window");
+            assert!(has("/d/f", "old\n") || is_aside || is_damaged && is_told, "{case} {said}");
+            assert!(!is_damaged || !has("/d/f", "old\n"), "{case} {said}");
         }
+        user.run(id, "Put");
+        user.run(id, "Put");
+        assert_eq!(user.disk.said("/d/f"), NEW, "{case}");
+        assert!(!user.is_unsaved(id) && user.disk.files.len() == 1, "{case}");
+    };
+    for faults in [&[], NO_NEW, NO_RENAME] {
+        for (why, is_lasting) in cases.into_iter().flatten() {
+            let look = |user: User, id, case: &str| looks(user, id, case, why);
+            at_each_step(|| with_faults(faults), why, is_lasting, look);
+        }
+    }
+}
+
+/// When acme is killed after any step, or in the middle of a write, the old or the new text is
+/// whole in some file.  Only where no new file can be made is there none for a moment.
+#[test]
+fn no_kill_loses_both_texts() {
+    let is_there = |user: User, _, case: &str| {
+        let mut texts = user.disk.files.values().map(|file| &file.bytes[..]);
+        assert!(texts.any(|text| text == b"old\n" || text == NEW.as_bytes()), "{case}");
+    };
+    for faults in [&[], NO_RENAME] {
+        at_each_step(|| with_faults(faults), "killed", true, is_there);
+    }
+    let bound = || {
+        let mut user = User::new(&[("/d/f", ""), ("/e/g", "old\n")]);
+        user.disk.bound = vec![("/d/f", user.disk.files["/e/g"].id)];
+        let id = user.open("f");
+        (user, id)
+    };
+    at_each_step(bound, "killed", true, is_there);
+    for hidden in [&[][..], &[("/e/f", "hidden\n")]] {
+        let union = || {
+            let mut user = User::new(&[&[("/d/f", "old\n")][..], hidden].concat());
+            user.disk.union = Some((["/d", "/e"], "/e"));
+            let id = user.open("f");
+            (user, id)
+        };
+        at_each_step(union, "killed", true, is_there);
     }
 }
 
@@ -656,8 +729,21 @@ fn a_changed_text_is_unsaved_under_any_name() {
     let mut user = User::new(&[("/d/", "")]);
     let id = user.open(".");
     user.edit(id, "new\n");
-    user.session.editor.set_name(id, b"/d/g").unwrap();
     assert!(!user.is_unsaved(id));
+}
+
+/// What was a directory or messages is a text once it has the name of one.
+#[test]
+fn a_new_name_makes_a_text_of_what_was_none() {
+    for from in ["/d/", "/d/+Errors", "+Errors"] {
+        let mut user = User::new(&[("/d/", "")]);
+        let editor = &mut user.session.editor;
+        let id = editor.open(from.as_bytes(), vec![], crate::Side::Active).unwrap();
+        editor.set_name(id, b"/d/notes").unwrap();
+        user.edit(id, "text\n");
+        assert!(user.is_unsaved(id) && user.text(TextId::Tag(id)).contains("Put"), "{from}");
+        assert!(!user.run(id, "Exit"), "{from}");
+    }
 }
 
 #[test]

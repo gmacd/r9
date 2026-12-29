@@ -46,7 +46,7 @@ pub struct Window {
     pub body: Pane,
     pub area: Rect,
     is_marked: bool,
-    /// Whether the text is to be saved, whatever name the window gets.
+    /// Whether the text is to be saved.  When it is, no name that the window gets changes that.
     pub is_kept: bool,
     /// The name that it was opened or saved with last.
     file: Vec<u8>,
@@ -106,6 +106,12 @@ impl Window {
         let (area, is_kept) = (Rect::default(), tag::is_kept(name));
         let file = copied([name, b""])?;
         Ok(Window { id, tag, body, area, is_marked: false, is_kept, file })
+    }
+
+    /// Have the text be one to be saved when the name is that of one.
+    fn keep_named(&mut self) {
+        let end = tag::name_end(&self.tag);
+        self.is_kept = self.is_kept || tag::is_kept(self.tag.text_mut().bytes(0..end));
     }
 
     /// Take the name that the window has for that of its text.  Without memory for it the text
@@ -435,6 +441,7 @@ impl Desk {
     /// Write what the editor writes in the tags of windows.
     pub fn repair_tags(&mut self) -> Result<(), NoMemory> {
         let repaired = self.windows_mut().map(|window| {
+            window.keep_named();
             let file = window.is_kept.then_some(&window.file[..]);
             tag::repair(&mut window.tag, window.body.text(), file)
         });
