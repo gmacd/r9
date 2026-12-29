@@ -9,7 +9,8 @@
 # makes it the current one, which a screenshot shows, the keys go there then, scripts that a press
 # of another button starts make a window that is swept out and hide one that is picked, a
 # border moves its window, each entry of the menu on the right button does its part and leaves no
-# process, a shell in a window does what is typed there, which it shows, ^C ends the
+# process, an edge, a corner and two clicks on the title give a window another size, in which its
+# text is wrapped anew and the programs that draw go on, a shell in a window does what is typed there, which it shows, ^C ends the
 # shell's command and not the shell, what is typed before a ^C and not read is dropped, the
 # label of the window is the name of the program that the shell waits for and then its own again
 # or the one that the program set, a window moves while a program prints without end in
@@ -379,20 +380,20 @@ await() { shell "while(! $1 >/dev/null >[2]/dev/null) sleep 1; echo $2^' is so'"
 is_quick() {
     go 600 660; click 1; sleep 0.5
     go 800 600; click $right
-    place_menu 5 800 600
-    is_soon has_menu 3 && sleep 1 && has_menu 3
+    place_menu 6 800 600
+    is_soon has_menu 4 && sleep 1 && has_menu 4
 }
 wait_for "the menu does not stay after a quick click" is_quick
 keep_shot quick
 go 600 660; click 1
-wait_for "a press beside the menu does not remove it" has_no_menu 3
+wait_for "a press beside the menu does not remove it" has_no_menu 4
 wait_over beside
 # So it does when the button is held without a move, also at the top of the screen, where the menu is
 # not around the mouse but has Delete there.
 hold_still() {
     go 600 660; click 1; sleep 0.5
     go 700 45
-    items=5 left=640 top=0
+    items=6 left=640 top=0
     echo "mouse_button $right" >&3
     is_soon has_menu 2; held=$?
     sleep 0.5
@@ -406,7 +407,7 @@ wait_for "the menu at the top of the screen stays" has_no_menu 2
 wait_over still
 wait_for "the menu that is killed does not come" is_quick
 shell "kill menu | rc; echo menu^' was killed'" "menu was killed"
-wait_for "a menu that was killed is there" has_no_menu 3
+wait_for "a menu that was killed is there" has_no_menu 4
 wait_over killed
 go 200 200
 wait_for "the mouse is lost with a menu that was killed" is_current 1 killed
@@ -414,7 +415,8 @@ shell "before=\`{ps | wc -l}; echo all^' are counted'" "all are counted"
 
 # Where the window is that New makes, and then Move, but for a pixel, as in `press`.
 swept='^20[01] 44[01] 30[01] 20[01] ' moved='^24[01] 46[01] 30[01] 20[01] '
-choose 1 5 800 600 new
+resized='^30[01] 40[01] 32[01] 24[01] '
+choose 1 6 800 600 new
 wait_asked New
 press 200 440 201,441,$white 196,441,$white
 go 500 640
@@ -423,7 +425,7 @@ await "grep '$swept.*current' /mnt/*/wctl" new
 wait_over new
 enter_for_file "echo swept >/tmp/swept" /tmp/swept swept
 
-choose 3 5 800 600 move
+choose 4 6 800 600 move
 wait_asked Move
 press 300 500 301,501,$white 296,501,$white
 go 341 521
@@ -432,7 +434,7 @@ await "grep '$moved.*current' /mnt/*/wctl" move
 wait_for "the window is not where it was moved" has_pixels 239,600,$current 210,630,$background
 wait_over move
 
-choose 4 5 800 600 hide
+choose 5 6 800 600 hide
 wait_asked Hide
 go 341 521; click $right
 await "grep ' rc\$' /mnt/hidden" hide
@@ -441,22 +443,40 @@ wait_over hide
 
 # Two hidden windows with one name, which come back each by its number.
 shell "echo rc >/mnt/1/label; echo hide >/mnt/1/wctl; echo both^' are hidden'" "both are hidden"
-choose 5 7 800 600 first
+choose 6 8 800 600 first
 await "grep 'visible current' /mnt/1/wctl" first
 await "~ \`{grep -c ' rc\$' /mnt/hidden} 1" other
 wait_over first
-choose 6 6 800 600 second
+choose 7 7 800 600 second
 await "grep '$moved.*current' /mnt/*/wctl" second
 wait_over second
 
-choose 2 5 800 600 delete
+# The window is clicked, and then its new place is swept out.
+choose 3 6 800 600 resize
+wait_asked Resize
+go 341 521; click $right
+await "grep '/mnt/[s]weep' /proc/*/args" sweep
+wait_asked "Resize for the place"
+press 300 400 301,401,$white 296,401,$white
+go 620 640
+echo "mouse_button 0" >&3
+await "grep '$resized.*current' /mnt/*/wctl" resize
+wait_for "the window has not its new size" has_pixels 299,600,$current 621,600,$current 250,500,$background
+wait_over resize
+enter_for_file "echo sized >/tmp/sized" /tmp/sized sized
+
+# What Resize shows when it is refused.
+shell "echo resize 1 1 1 1 >/mnt/1/wctl >[2]/dev/null; echo refused^' with' \$status" \
+    "refused with bad size or place for a window"
+
+choose 2 6 800 600 delete
 wait_asked Delete
 go 341 521; click $right
-await "! grep '$moved' /mnt/*/wctl" delete
-wait_for "the window is there after Delete" has_pixels 239,600,$background
+await "! grep '$resized' /mnt/*/wctl" delete
+wait_for "the window is there after Delete" has_pixels 299,600,$background
 wait_over delete
 
-choose 1 5 800 600 again
+choose 1 6 800 600 again
 wait_asked "New again"
 click 1
 wait_for "the cross stays after a question was given up" has_pixels $((at_x - 5)),$at_y,$background
@@ -469,7 +489,7 @@ wait_for "the mouse is lost after the menus" is_current 1 used
 another="window -r 0 700 40 40 sleep 100000 >[2]/dev/null"
 shell "while($another) {}; $another; echo no^' more:' \$status" \
     "no more: too many windows"
-choose 1 5 800 600 full
+choose 1 6 800 600 full
 wait_asked "New with too many windows"
 press 200 440 201,441,$white 196,441,$white
 go 500 640
@@ -515,6 +535,73 @@ tr -d '\r' <"$dir/log" | awk '
             shown - first, script - first, small, start - script - small, window - start, shown - window
     }'
 shell "rm $own/winmenu; echo clocks^' are out'" "clocks are out"
+
+# Hold the left button at $1, $2 and move to $3, $4, until the pixels after those are there, and
+# let go then.  A press can come to the machine together with the move, and is then at its end.
+pull() {
+    from="$1 $2" to="$3 $4"
+    shift 4
+    is_pulled() {
+        go $from; sleep 0.3
+        echo "mouse_button 1" >&3; sleep 0.3
+        go $to
+        is_soon has_pixels "$@" && return
+        echo "mouse_button 0" >&3; sleep 1
+        return 1
+    }
+    wait_for "no outline from $from to $to" is_pulled "$@"
+    echo "mouse_button 0" >&3
+}
+# Click twice at $1, $2, and again until the pixels after those are there.
+click_twice() {
+    go "$1" "$2"
+    shift 2
+    is_clicked() { click 1; click 1; is_soon has_pixels "$@"; }
+    wait_for "two clicks on a title do nothing" is_clicked "$@"
+}
+grey=404040
+# A line of 30 letters, of which each has a stem in its eighth column.
+shell "for(i in 1 2 3) echo -n dddddddddd >>/tmp/long; echo >>/tmp/long; echo long^' line'" "long line"
+wide="560 60 440 300"
+shell "window -r $wide rc -c 'cat /tmp/long; sleep 100000'; echo text^' runs'" "text runs"
+one_row="857,64,$white 577,84,$black 561,81,$white"
+wait_for "the line is not in one row" has_pixels $one_row 1001,200,$current
+pull 1001 200 761 200 758,300,$outline 759,100,$outline
+wait_for "the text is not wrapped anew" has_pixels 757,64,$white 567,84,$white 657,84,$white \
+    667,84,$black 561,101,$white 761,300,$current 880,250,$background
+keep_shot narrow
+click_twice 660 45 299,30,$white 1,400,$current 1023,400,$current 1000,10,$current 500,760,$black
+keep_shot whole
+await "grep '^2 26 1020 740 visible current' /mnt/*/wctl" whole
+click_twice 660 0 657,84,$white 761,300,$current 880,250,$background 1,400,$background
+await "grep '^560 60 200 300 visible current' /mnt/*/wctl" back
+shell "kill sleep | rc; echo text^' is over'" "text is over"
+wait_for "the window with the text stays" has_pixels 561,300,$background
+
+shell "window -r $wide fbflip 100000000; echo drawing^' runs'" "drawing runs"
+wait_for "nothing is drawn" has_pixels 980,300,$grey 562,350,$grey
+pull 1001 361 901 461 898,300,$outline 700,459,$outline
+wait_for "the program does not draw in the new size" has_pixels 890,450,$grey 570,450,$grey \
+    901,300,$current 980,300,$background
+keep_shot drawn
+click_twice 660 45 1000,700,$grey 10,700,$grey 1,400,$current
+click_twice 660 10 890,450,$grey 901,300,$current 1000,700,$background
+await "ps | grep fbflip" drawing
+shell "kill fbflip | rc; echo drawing^' is over'" "drawing is over"
+wait_for "the window with the drawing stays" has_pixels 570,450,$background
+
+draw_text="{cat /tmp/long; while(! test -f /tmp/more) sleep 1; cat /tmp/long; sleep 100000} | fbtext"
+shell "window -r $wide rc -c '$draw_text'; echo fbtext^' runs'" "fbtext runs"
+wait_for "fbtext shows nothing" has_pixels 857,64,$white 577,84,$black
+shell "for(w in /mnt/[0-9]*) if(grep '^560 60 ' \$w/wctl >/dev/null) echo resize 560 60 200 300 >\$w/wctl; >/tmp/more; echo fbtext^' goes on'" \
+    "fbtext goes on"
+wait_for "fbtext does not go on in the new size" has_pixels 757,64,$white 757,84,$white \
+    657,104,$white 667,104,$black 880,250,$background
+keep_shot fbtext
+shell "kill sleep | rc; echo fbtext^' is over'" "fbtext is over"
+wait_for "the window of fbtext stays" has_pixels 561,300,$background
+go 200 200
+wait_for "the mouse is lost after the new sizes" is_current 1 sized
 
 # The shell's prompt is two columns, and then comes what is typed.  Its cursor is a block.
 place="560 60 440 300"
