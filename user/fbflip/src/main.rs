@@ -1,13 +1,14 @@
 //! Move a white bar over a plain background for the number of frames given, and
 //! print how long that took.  Each frame is drawn in the screen's hidden memory and
-//! then shown, so on a display that can flip, the bar never has a break in it.
+//! then shown, so on a display that can flip, the bar never has a break in it.  In a window that
+//! gets another size it goes on in that.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use core::ops::Range;
-use libr9::screen::{Pixels, Screen};
+use libr9::screen::{Flipped, Pixels, Screen};
 
 /// The width of the bar, and how far it moves in a frame, in pixels.
 const BAR: usize = 64;
@@ -29,35 +30,51 @@ extern "C" fn main() {
         libr9::exits("usage")
     };
     let mut pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
-    let screen = pixels.screen();
-    if screen.width < BAR + STEP {
+    if pixels.screen().width < BAR + STEP {
         libr9::exits("fbflip: the screen is too small");
     }
-    for _ in 0..2 {
-        draw(&mut pixels, 0..screen.width, 0..0);
-        flip(&mut pixels);
+    let mut bare = 2;
+    while bare > 0 {
+        clear(&mut pixels, &mut bare);
     }
     let start = libr9::nsec();
     for frame in 0..frames {
+        while bare > 0 {
+            clear(&mut pixels, &mut bare);
+        }
+        let screen = pixels.screen();
         let bar = bar_at(frame, &screen);
         let old = bar_at(frame.saturating_sub(2), &screen);
         draw(&mut pixels, old, bar);
-        flip(&mut pixels);
+        flip(&mut pixels, &mut bare);
     }
     let ms = (libr9::nsec() - start) / 1_000_000;
     libr9::println!("fbflip: {frames} frames in {ms} ms");
 }
 
-fn flip(pixels: &mut Pixels) {
-    pixels.flip().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
+/// Show a picture without a bar, one of the `bare` that are left to do.
+fn clear(pixels: &mut Pixels, bare: &mut usize) {
+    *bare -= 1;
+    let width = pixels.screen().width;
+    draw(pixels, 0..width, 0..0);
+    flip(pixels, bare);
 }
 
-/// The columns of the bar in a frame.  It goes from side to side.
+/// Show the picture.  In a window that got another size both have to be drawn first.
+fn flip(pixels: &mut Pixels, bare: &mut usize) {
+    match pixels.flip().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err)) {
+        Flipped::Shown => {}
+        Flipped::Resized => *bare = 2,
+    }
+}
+
+/// The columns of the bar in a frame.  It goes from side to side, if there is room for that.
 fn bar_at(frame: usize, screen: &Screen) -> Range<usize> {
-    let steps = (screen.width - BAR) / STEP;
+    let steps = (screen.width.saturating_sub(BAR) / STEP).max(1);
     let step = frame % (2 * steps);
     let start = step.min(2 * steps - step) * STEP;
-    start..start + BAR
+    let end = (start + BAR).min(screen.width);
+    start.min(end)..end
 }
 
 /// Draw every row: grey in the columns `background`, and then white in `bar`.

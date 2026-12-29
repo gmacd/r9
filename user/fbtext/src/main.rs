@@ -1,12 +1,15 @@
 //! Show standard input as text on the whole screen, white on black, until it
-//! ends.  Long lines wrap, and the text scrolls when the screen is full.
+//! ends.  Long lines wrap, and the text scrolls when the screen is full.  In a window that got
+//! another size, what there is of the text is shown in that with the next that comes: its last
+//! rows, as they were wrapped.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+use libr9::Error;
 use libr9::File;
-use libr9::screen::{PIXEL_LEN, Screen};
+use libr9::screen::{PIXEL_LEN, RESIZED, Screen};
 
 const GLYPH_WIDTH: usize = font::WIDTH;
 const GLYPH_HEIGHT: usize = font::HEIGHT;
@@ -35,10 +38,9 @@ extern "C" fn main() {
         libr9::eprintln!("usage: fbtext");
         libr9::exits("usage")
     }
-    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
-    let fb = File::open("/dev/fb", libr9::OWRITE).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
-    clear(&fb, &screen);
+    let (mut fb, mut screen) = open();
     let mut text = Text::new(&screen);
+    show(&mut text, &mut fb, &mut screen, clear);
     let mut buf = [0u8; MAX_PARTIAL + READ_LEN];
     let mut partial = 0;
     loop {
@@ -51,7 +53,33 @@ extern "C" fn main() {
         let left = text.put_bytes(&buf[..len]);
         buf.copy_within(len - left..len, 0);
         partial = left;
-        text.draw(&fb, &screen);
+        show(&mut text, &mut fb, &mut screen, |_, _| Ok(()));
+    }
+}
+
+/// Take the screen, and find its size.
+fn open() -> (File, Screen) {
+    let fb = File::open("/dev/fb", libr9::OWRITE).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
+    (fb, screen)
+}
+
+/// Do `first` and draw what changed of `text`, or all of it if the screen is a window that got
+/// another size.
+fn show(
+    text: &mut Text,
+    fb: &mut File,
+    screen: &mut Screen,
+    first: impl FnOnce(&File, &Screen) -> Result<(), Error>,
+) {
+    let mut drawn = first(fb, screen).and_then(|()| text.draw(fb, screen));
+    while let Err(err) = drawn {
+        if err != RESIZED {
+            libr9::fail("/dev/fb", err)
+        }
+        (*fb, *screen) = open();
+        text.resize(screen);
+        drawn = clear(fb, screen).and_then(|()| text.draw(fb, screen));
     }
 }
 
@@ -71,8 +99,7 @@ struct Text {
 
 impl Text {
     fn new(screen: &Screen) -> Self {
-        let columns = (screen.width / GLYPH_WIDTH).min(MAX_COLUMNS);
-        let rows = (screen.height / GLYPH_HEIGHT).min(MAX_ROWS);
+        let (columns, rows) = size(screen);
         if columns == 0 || rows == 0 {
             libr9::exits("fbtext: the screen is too small");
         }
@@ -84,6 +111,19 @@ impl Text {
             column: 0,
             row: 0,
         }
+    }
+
+    /// Have the text be on a `screen` of another size, with the last rows of those there are.  One
+    /// without room for a character has a part of one.
+    fn resize(&mut self, screen: &Screen) {
+        let (columns, rows) = size(screen);
+        (self.columns, self.rows) = (columns.max(1), rows.max(1));
+        let above = self.row.saturating_sub(self.rows);
+        self.cells.copy_within(above.., 0);
+        self.cells[MAX_ROWS - above..].fill([b' '; MAX_COLUMNS]);
+        self.row -= above;
+        self.column = self.column.min(self.columns);
+        self.changed[..self.rows].fill(true);
     }
 
     /// Add UTF-8 text, with a `?` for what isn't valid.  Return how many bytes
@@ -156,7 +196,7 @@ impl Text {
     }
 
     /// Draw the rows that changed.
-    fn draw(&mut self, fb: &File, screen: &Screen) {
+    fn draw(&mut self, fb: &File, screen: &Screen) -> Result<(), Error> {
         let mut line = [BLACK; MAX_COLUMNS * GLYPH_WIDTH];
         for row in 0..self.rows {
             if !core::mem::take(&mut self.changed[row]) {
@@ -171,30 +211,31 @@ impl Text {
                         *pixel = if bits & 0x8000 >> x != 0 { WHITE } else { BLACK };
                     }
                 }
-                let pixels = &line[..self.columns * GLYPH_WIDTH];
-                write_pixels(fb, screen, row * GLYPH_HEIGHT + y, pixels);
+                let y = row * GLYPH_HEIGHT + y;
+                if y < screen.height {
+                    let pixels = &line[..(self.columns * GLYPH_WIDTH).min(screen.width)];
+                    fb.write_at(pixels.as_flattened(), screen.offset(0, y))?;
+                }
             }
         }
+        Ok(())
     }
 }
 
+/// The columns and the rows of characters that `screen` has room for.
+fn size(screen: &Screen) -> (usize, usize) {
+    let columns = (screen.width / GLYPH_WIDTH).min(MAX_COLUMNS);
+    (columns, (screen.height / GLYPH_HEIGHT).min(MAX_ROWS))
+}
+
 /// Make the whole screen black.
-fn clear(fb: &File, screen: &Screen) {
+fn clear(fb: &File, screen: &Screen) -> Result<(), Error> {
     let black = [BLACK; 1024];
     for y in 0..screen.height {
         for x in (0..screen.width).step_by(black.len()) {
             let run = black.len().min(screen.width - x);
-            write_at(fb, screen.offset(x, y), black[..run].as_flattened());
+            fb.write_at(black[..run].as_flattened(), screen.offset(x, y))?;
         }
     }
-}
-
-/// Write `pixels` from the left end of row `y`.
-fn write_pixels(fb: &File, screen: &Screen, y: usize, pixels: &[[u8; PIXEL_LEN]]) {
-    write_at(fb, screen.offset(0, y), pixels.as_flattened());
-}
-
-/// Write all of `bytes` at `offset`, or end the program.
-fn write_at(fb: &File, offset: i64, bytes: &[u8]) {
-    fb.write_at(bytes, offset).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    Ok(())
 }

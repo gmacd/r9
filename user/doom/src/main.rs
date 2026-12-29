@@ -2,7 +2,8 @@
 //!
 //! `doom [option ...]` plays the first game in `/lib`, or the one after `-iwad`.  The options
 //! are the game's.  Its saved games, and the demos that it records, are in
-//! `$home/lib/doom`.  It has the screen to itself, or a window.
+//! `$home/lib/doom`.  It has the screen to itself, or a window.  When that gets another size the
+//! game goes on there, and shows nothing while it has no room.
 
 #![no_std]
 #![no_main]
@@ -14,7 +15,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::cell::RefCell;
 use core::ffi::{c_char, c_int};
 
-use libr9::screen::Pixels;
+use libr9::screen::{Flipped, Pixels};
 use libr9::{Dir, Error};
 
 use doomport::scale::{self, Place};
@@ -171,7 +172,12 @@ impl Display {
                 self.pixels.row(y)[place.columns()].copy_from_slice(&self.row);
             }
         }
-        self.pixels.flip()
+        if self.pixels.flip()? == Flipped::Resized {
+            let screen = self.pixels.screen();
+            self.place = Place::new(screen.width, screen.height).unwrap_or(Place::NOWHERE);
+            self.bare = 2;
+        }
+        Ok(())
     }
 }
 
