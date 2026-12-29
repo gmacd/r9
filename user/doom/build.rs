@@ -11,12 +11,16 @@ const SOURCES: &str = "am_map d_event d_items d_iwad d_loop d_main d_mode d_net 
     p_floor p_inter p_lights p_map p_maputl p_mobj p_plats p_pspr p_saveg p_setup p_sight p_spec \
     p_switch p_telept p_tick p_user r_bsp r_data r_draw r_main r_plane r_segs r_sky r_things \
     s_sound sha1 sounds st_lib st_stuff statdump tables v_video w_checksum w_file w_file_stdc \
-    w_main w_wad wi_stuff z_zone";
+    w_main wi_stuff z_zone";
 
 /// The file that saves games, and what it calls in place of C's functions: see `files.rs`.
 const SAVES: &str = "g_game";
 const SAVES_FLAGS: &[&str] =
     &["-Dfopen=doom_fopen", "-Dfclose=doom_fclose", "-Dremove=doom_remove", "-Drename=doom_rename"];
+
+/// The file that reads the game's data, and what it calls after each piece: see `sound.rs`.
+const DATA: &str = "w_wad";
+const DATA_FLAGS: &[&str] = &["-DI_EndRead=doom_end_read"];
 
 /// The player of the music, and the emulator of the chip that plays it.  doomgeneric has the rest
 /// of what they need.
@@ -56,6 +60,7 @@ fn main() {
     let game = dir.join("doomgeneric/doomgeneric");
     cbuild::compile(&sources(&game, SOURCES), &ours, FLAGS);
     cbuild::compile(&sources(&game, SAVES), &ours, &[FLAGS, SAVES_FLAGS].concat());
+    cbuild::compile(&sources(&game, DATA), &ours, &[FLAGS, DATA_FLAGS].concat());
 
     let dir = dir.join("chocolate-doom");
     let mut music = sources(&dir, MUSIC);

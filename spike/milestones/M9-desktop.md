@@ -5,7 +5,8 @@ Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 and T15a und
 Graham decided:
 
 - The serial console keeps its shell for now. To stop it is S-60.
-- This starts from `spike/m14-smp`, and is rebased once that is in `r9-spike1`.
+- This started from `spike/m14-smp`. That is in `r9-spike1` since 2026-12-29, which was merged in here and not rebased onto, as other
+  branches are built on this one.
 - **Menus are programs of their own, in windows**, made of what is there, and not a part of `wsys`.
 
 Result: the Pi 500+ starts into windows, as Plan 9 does with rio. With the mouse Graham
