@@ -86,7 +86,7 @@ run 'echo a | wc; lc /boot; echo shell^ed' "shelled" ""
 hasnt "mc: "
 has "^bin .*rc"
 has "init: no disk with the other programs"
-hasnt " 1 *1 *2"
+hasnt " 1 *1 *2 *$"
 
 echo other >"$dir/build"
 cp "$dir/build" "$dir/card/lib/build"
@@ -138,4 +138,34 @@ has "home /tmp"
 hasnt "did not end"
 hasnt "another build"
 cmp "$dir/card.img" "$dir/locked" || fail "a locked card was changed"
+
+# A disk that can be written is taken before one that can't.
+cargo xtask mkfs "$dir/other" 16M >/dev/null 2>&1 || fail "no image"
+run 'echo home $home; halt' "$halted" \
+    "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0 \
+    -drive if=none,id=d1,format=raw,file=$dir/other -device virtio-blk-device,drive=d1"
+has "home /n/disk/usr/none"
+run 'echo home $home; halt' "$halted" \
+    "-drive if=none,id=d1,format=raw,file=$dir/other -device virtio-blk-device,drive=d1 \
+    -drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "home /n/disk/usr/none"
+
+# A free block is marked as used: a locked disk isn't repaired, and there is a shell all the same.
+python3 - "$dir/locked" <<'EOF' || fail "no damage"
+import sys
+FS, BITMAP, BLOCK = 133120 * 512, 2 * 4096, 129024 // 8 - 10
+with open(sys.argv[1], 'r+b') as disk:
+    at = FS + BITMAP + BLOCK // 8
+    disk.seek(at)
+    byte = disk.read(1)[0]
+    assert byte >> BLOCK % 8 & 1 == 0
+    disk.seek(at)
+    disk.write(bytes([byte | 1 << BLOCK % 8]))
+EOF
+cp "$dir/locked" "$dir/before"
+run 'echo shell^ed' "shelled" \
+    "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "needs a repair, but the disk can only be read"
+has "^init: no disk with the other programs"
+cmp "$dir/before" "$dir/locked" || fail "a locked disk was repaired"
 echo "card-check: ok"

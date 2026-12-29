@@ -8,12 +8,13 @@
 //! nothing is served.  `-r` repairs it, prints what that was, and serves it, unless something
 //! cannot be repaired: then nothing is changed.  Neither is done when `/srv` has the name
 //! already.  A partition that is served can't be opened for writing, nor can one that shares
-//! a sector with it, so it is not served again, repaired or formatted.  Any other file can
-//! be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a
+//! a sector with it, so it is not served again, repaired or formatted.  Any other file that
+//! can be written can be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a
 //! byte for every four, which is 104 kilobytes for a gigabyte.
 //!
-//! A disk that can only be read, such as a card that is locked, is served so when nothing is wrong
-//! with its file system.  Every change to it is refused.
+//! A file whose mode lets nobody write it, such as a card that is locked, is served to be read, when
+//! nothing is wrong with its file system.  Every change to it is refused, and `-r` repairs nothing.
+//! `cargo xtask fsck -r` does that on another machine.
 //!
 //! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
 //! It refuses a file that has one already, which `-F` replaces.

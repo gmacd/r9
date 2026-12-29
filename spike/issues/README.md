@@ -69,3 +69,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |
 | S-37 | Each interrupt from user mode takes the lock of the process table | open |
 | S-63 | Two checks fail at times on a busy host: idle CPUs, and `usb: plug` within its time | open |
+| S-64 | Left in disks that can only be read: images on them, harmless leftovers, a card taken out | open |

@@ -9,7 +9,8 @@
 //!
 //! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
 //! stopped in the middle of a change.  The user's home is then on it, `/n/disk/usr/none`, and
-//! outlasts the machine's work.  Without such a disk it is `/tmp`.
+//! outlasts the machine's work.  A disk that can only be read is taken when there is no other.
+//! With such a one, or none, the home is `/tmp`.
 //!
 //! The boot archive may have only what starts the machine, with the rest on the disk.  So the
 //! disk's `bin` and `lib`, where it has them, come after what `/bin` and `/lib` have already.
@@ -223,7 +224,7 @@ fn mount_disk() -> Result<Option<bool>, Error> {
         }
         match mount() {
             Ok(()) => {
-                let is_writable = libr9::path_stat(&data)?.mode & WRITE != 0;
+                let is_writable = is_writable(&data);
                 let note = if is_writable { "" } else { ", only read, so $home is in memory" };
                 libr9::println!("init: {data} is on {DISK}{note}");
                 return Ok(Some(is_writable));
@@ -234,8 +235,13 @@ fn mount_disk() -> Result<Option<bool>, Error> {
     Ok(None)
 }
 
-/// The files that may have a file system, of all disks.  A disk that something is wrong with is
-/// reported and has none.
+/// Whether the file at `path` can be written, by its mode.
+fn is_writable(path: &str) -> bool {
+    libr9::path_stat(path).is_ok_and(|stat| stat.mode & WRITE != 0)
+}
+
+/// The files that may have a file system, of all disks, those that can be written first.  A disk
+/// that something is wrong with is reported and has none.
 fn partitions() -> Result<Vec<String>, Error> {
     let mut files = Vec::new();
     for disk in Dir::open("#S")?.read_all()? {
@@ -245,6 +251,7 @@ fn partitions() -> Result<Vec<String>, Error> {
             Err(err) => libr9::report(&dir, err),
         }
     }
+    files.sort_by_key(|file| !is_writable(file));
     Ok(files)
 }
 
