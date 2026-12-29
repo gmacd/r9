@@ -30,8 +30,9 @@
 //!
 //! Messages and DMA are both accesses that RP1 starts, and one bit allows them all.  Its
 //! users are the attached sources and the blocks of [`Memory`].  It is on from the first
-//! of them to the last, whichever kind that is.  [`pcie::Rp1::keep_from_memory`] comes
-//! before all this, and nothing here can turn the bit on after it.
+//! of them to the last, whichever kind that is.  Nothing here can turn the bit on after
+//! [`pcie::Rp1::keep_from_memory`], which is called before all this for a controller that
+//! may still run, or later by [`Memory::give_up`].
 //!
 //! # A device that fails
 //!

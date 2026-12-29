@@ -5,6 +5,7 @@ rp1: interrupt self-test ok
 rp1: source 31: edge self-test ok, one under the mask is
 rp1: source 36: edge self-test ok, one under the mask is
 rp1: 0x6000 bytes at 0x
+!memory self-test failed
 !pci:
 r9 from the Internet
 console: ready

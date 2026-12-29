@@ -475,7 +475,7 @@ fn settle<R: Registers>(
 /// All of them are printed as the firmware left them before anything is written,
 /// because readying one changes the pins that the others' ports have their power by.
 ///
-/// Returns whether RP1 may be let at memory.  A controller that failed may still run,
+/// Keeps RP1 from memory if one fails.  A controller that failed may still run,
 /// with rings of the firmware's in memory that is used for something else now.
 ///
 /// The waits take 7 s at most to ready the controllers, 3.5 s for each, and then
