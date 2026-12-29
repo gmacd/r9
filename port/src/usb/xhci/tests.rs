@@ -3,6 +3,7 @@
 
 mod devices;
 mod files;
+mod hubs;
 mod model;
 
 use std::alloc::{Layout, alloc, dealloc};
@@ -427,11 +428,11 @@ impl Registers for Arc<Device> {
         assert!(inner.resetting == 0 || inner.never_resets, "a write during the reset");
         assert_eq!(inner.not_ready, 0, "a write before the controller is ready");
         self.verify(&inner);
-        if let Some((at, port, tells)) = inner.bus.unplugs_at
+        if let Some((at, port, route, tells)) = inner.bus.unplugs_at
             && inner.accesses >= at
         {
             (inner.bus.unplugs_at, inner.bus.has_unplugged) = (None, true);
-            self.unplug_from(&mut inner, port, tells);
+            self.unplug_from(&mut inner, port, route, tells);
         }
         let is_running = inner.running;
         let halves = |old: u64, low: usize| {
@@ -723,6 +724,7 @@ fn pass_time(device: &Arc<Device>, driver: &Driver, more: &Rc<RefCell<dyn FnMut(
         }
         NOW_MS.set(NOW_MS.get() + TICK_MS);
         set_test_monotonic_ns(NOW_MS.get() * 1_000_000);
+        device.end_resets();
         more.borrow_mut()(NOW_MS.get());
         timer_tick();
     }

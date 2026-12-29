@@ -107,6 +107,7 @@ Requests (tables 11-15 to 11-17):
 |---|---|---|---|---|---|
 | ClearHubFeature | 20 | 1 | feature | 0 | 0 |
 | ClearPortFeature | 23 | 1 | feature | port | 0 |
+| ClearTTBuffer | 23 | 8 | what is buffered, see below | port, or 1 | 0 |
 | GetHubDescriptor | A0 | 6 | 0x2900 | 0 | length |
 | GetHubStatus | A0 | 0 | 0 | 0 | 4 |
 | GetPortStatus | A3 | 0 | 0 | port | 4 |
@@ -125,7 +126,34 @@ reset, 8 powered, 9 low speed, 10 high speed (neither: full); changes 0 connecti
 1 enable, 2 suspend, 3 over-current, 4 reset. Clearing C_x acknowledges change x. The
 speed means something only while the port is enabled.
 
+**Too much current** (11.12.5): the hub switches the affected ports off. One that notices it for
+all ports together switches all off, and says so only in its own status: neither the state nor the
+change is set at a port. The host waits until the state is 0, powers the ports, and sets up anew
+what is there.
+
 **Status change endpoint** (11.12.4): a bitmap in whole bytes; bit 0 the hub, bit n port n.
+
+**Beginning** (11.13, 11.23.1): at most 5 hubs are between the host and a device (4.1.1). The
+status change endpoint works, and ports take power, once the hub is configured. Each port gets
+SetPortFeature(POWER), and is good after `bPwrOn2PwrGood`. A reset by the hub lasts 10 to 20
+ms, and then it sets C_RESET and the port is enabled (11.24.2.13, table 7-14).
+
+**Translators** (11.14, 11.23.1): a hub at high speed translates for the low and full speed devices
+behind it. `bDeviceProtocol` is 0 for a hub that runs at full speed, 1 with one translator, and 2
+if it can also have one for each port. That one has an interface with protocol 1 in setting 0
+and protocol 2 in setting 1, which SET_INTERFACE chooses while nothing is under way.
+
+**ClearTTBuffer** (11.17.5, 11.24.2.3): after a control or bulk transfer through a translator has
+failed, the host must have it forget the transaction, or it stays busy. `wValue`: bits 3..0 the
+endpoint's number, 10..4 the device's address, 12..11 the endpoint's type (0 control), 15 the
+direction. `wIndex` is the port if each has a translator, and else 1. It is no error if
+nothing was buffered.
+
+**C_ENABLE** (11.24.2.7.2.2) is set when an error at the port turned it off, and not when the host
+did that. So a hub doesn't tell `usbd` of a port that the kernel turned off.
+
+**Too much current** (11.12.5): the ports lose their power, and the host switches it on again once
+the hub no longer reports that.
 
 Times for `usbd`: 100 ms with a steady connection before the reset, 10 ms after it
 (7.1.7.3, 7.1.7.5, table 7-14).
@@ -276,5 +304,6 @@ Read from QEMU 10.2.1 through its UHCI controller at full speed. These are tests
 - **usb-mouse**, a boot mouse, `bcdHID` 0x0001: 5 buttons, X, Y and wheel, 4 bytes.
 - **usb-tablet**, no boot protocol: 5 buttons, X and Y absolute, 16 bits, 0 to 0x7FFF, and a
   relative wheel, in a *mouse* collection.
-- **usb-hub**: 8 ports, a descriptor of 10 bytes. By table 11-13 it would be 11: the second
-  byte of `PortPwrCtrlMask` is missing. So that field isn't asked for.
+- **usb-hub** runs at full speed only, and sets C_ENABLE too when a reset ends. It has 8
+  ports, a descriptor of 10 bytes. By table 11-13 it would be 11: the second byte of
+  `PortPwrCtrlMask` is missing. So that field isn't asked for.
