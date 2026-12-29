@@ -15,8 +15,9 @@
 //!
 //! The history of a text has a limit.  What would take text away or put some in, and is too
 //! large to be undone, is refused with [`Error::TooLarge`] before anything is changed, and
-//! done when it is asked for again with nothing between.  That is so for what the user does and
-//! for [`Editor::change`], but there only when it takes text away.
+//! done when it is asked for again before that text changes.  That is so for what the user does
+//! and for [`Editor::change`], but there only when it takes text away.  A key is always
+//! refused, with [`Error::CutFirst`], since another may follow before anybody reads that.
 //!
 //! The program has all other functions to do its tasks with.  A change that it makes keeps the
 //! user's selections at the text they are at, and also what is being swept.
@@ -110,6 +111,8 @@ pub enum Error {
     UnsavedIn(ColumnId),
     /// The change could not be undone.  Asked once more, it is done.
     TooLarge,
+    /// What was typed would take away more than could be undone.
+    CutFirst,
 }
 
 impl Error {
@@ -119,6 +122,7 @@ impl Error {
             Error::Gone => "window is gone",
             Error::Unsaved(_) | Error::UnsavedIn(_) => "changes are not saved",
             Error::TooLarge => "too large to undo, do it again to have it done",
+            Error::CutFirst => "too large to undo, cut it first",
         }
     }
 }
@@ -307,12 +311,13 @@ impl Editor {
 
     /// Put `new` in place of the text in `range`.  What the program changes one after another in
     /// a text is undone together, until [`end_group`](Editor::end_group) or the user does
-    /// something there.  When the end of a text was in sight and more is put in there, the
+    /// something there, or until it is too large.  When the end of a text was in sight and more is put in there, the
     /// new end is, unless the text was empty: [`show`](Editor::show) does that then.
     pub fn change(&mut self, id: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
         let pane = self.desk.pane_mut(id)?;
         let len = pane.text().len();
-        let is_followed = len > 0 && range.start >= len && pane.is_end_seen();
+        let range = range.start.min(len)..range.end.min(len);
+        let is_followed = len > 0 && range.start == len && pane.is_end_seen();
         pane.begin(Run::Program);
         if range.is_empty() {
             pane.change(range, new)?
@@ -336,10 +341,11 @@ impl Editor {
     }
 
     /// Where the text is now that was in a range when it was tracked.  What was put in at its
-    /// ends is not part of it, and what was put in between is.  What was deleted from it is not,
+    /// ends, or in place of the first or the last of it, is not part of it, and what was put in
+    /// between is.  What was deleted from it is not,
     /// even when that is undone, unless a chord took it back; when all was, the range is empty
     /// and where the text had been.  After [`change`](Editor::change) has put a new text in place
-    /// of all of it, it is empty and after that.
+    /// of all of it and no more, it is empty and after that.
     pub fn tracked(&self, track: Track) -> Result<Range<usize>, Error> {
         self.desk.pane(track.text)?.tracked(track.id).ok_or(Error::Gone)
     }

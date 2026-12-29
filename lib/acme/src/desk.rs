@@ -29,7 +29,7 @@ use crate::view::{BAR, Button, Surface};
 /// length at first besides, so that all of it can be replaced and that undone.
 const BODY_HISTORY: usize = 8 << 20;
 const TAG_HISTORY: usize = 64 << 10;
-const TEXTS: usize = 3;
+const TEXTS: usize = 2;
 
 /// The least width of a column.
 const COLUMN_LEAST: i32 = MARGIN + 10 * WIDTH as i32;
