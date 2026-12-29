@@ -246,6 +246,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "menu"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
+]
+
+[[package]]
 name = "ninep"
 version = "0.1.0"
 

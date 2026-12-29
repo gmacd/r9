@@ -1,6 +1,7 @@
 //! The windows, from the lowest to the highest, and the picture of them.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -225,11 +226,11 @@ impl<M: Memory> Desk<M> {
         (self.overlay.shape, self.overlay.outline) = (shape, outline);
     }
 
-    /// The labels of the hidden windows, those made first first, each on a line.
-    pub fn hidden_labels(&self) -> String {
+    /// The number and the label of each hidden window on a line, those made first first.
+    pub fn hidden_list(&self) -> String {
         let mut hidden: Vec<_> = self.windows.iter().filter(|window| window.is_hidden).collect();
         hidden.sort_unstable_by_key(|window| window.id);
-        hidden.iter().flat_map(|window| [window.label.as_str(), "\n"]).collect()
+        hidden.iter().map(|window| format!("{} {}\n", window.id, window.label)).collect()
     }
 
     /// The number of windows that are no popup, which are the lowest.

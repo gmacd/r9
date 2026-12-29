@@ -1,0 +1,29 @@
+#!/bin/rc
+# The menu for windows, which wsys runs when the right button is pressed.
+# A child does all of it but a new window, for which it prints the place, as its name space has
+# the windows on /mnt. A hidden window is shown as its number and its label.
+*=`{
+	rfork n
+	mount /srv/wsys /mnt || exit
+	choice=`{
+		ifs='
+'
+		menu New Move Delete Hide `{cat /mnt/hidden}
+	}
+	switch($"choice){
+	case New
+		cat /mnt/sweep
+	case Move
+		cat /mnt/drag >/dev/null
+	case Delete
+		window=`{cat /mnt/pick}
+		if(~ $#window 1) echo delete >/mnt/$window/wctl
+	case Hide
+		window=`{cat /mnt/pick}
+		if(~ $#window 1) echo hide >/mnt/$window/wctl
+	case [0-9]*
+		wctl=/mnt/$choice(1)^/wctl
+		echo unhide >$wctl && echo top >$wctl && echo current >$wctl
+	}
+}
+if(~ $#* 4) exec window -r $*

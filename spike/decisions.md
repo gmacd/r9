@@ -261,6 +261,38 @@ swept is the window's picture, as `-r` takes it, so the border and the title are
 `wsys`, not those of the shell now. The windows are not mounted there: a script that needs them
 mounts `/srv/wsys` itself. What it prints goes to `/dev/cons`, and it reads `/dev/null`.
 
+## 46. `wsys` has a file `drag`, and `hidden` has numbers
+
+2026-12-29, M9-T15b. As in Plan 9 a window is moved from the menu by holding the right button on it and
+dragging. `pick` answers when the button comes up, and only in the same window, so with it Move would be two
+steps, and a user who drags would get nothing. A read of `drag` waits as one of `pick` does, lets any part of
+a window be dragged as its border is, and gives its number at the end. Another button gives up; the window
+stays where it is then. A line of `hidden` begins with the number of the window, as two may have the same label or
+none. The menu shows the line as it is. With `drag` 209 of the 256 requests of a mount can wait.
+
+## 47. A menu ignores a button let go less than 0.2 s after its items came
+
+2026-12-29, M9-T15b. The design has a button that is let go before the items are on the screen choose nothing, so
+that a quick click never picks what nobody has seen. A menu comes in about the time that a quick click takes, and its middle
+is at the mouse, where Delete is. So with that rule alone a click let go just after would pick it, and on the
+Pi, which is faster, each quick click would. The button that made the menu come must therefore be held until 200 ms after the items came.
+A click that began after they came counts at once. To have it as literally designed, `SEEN_MS` in `lib/menu` is 0.
+
+## 48. `menu` makes its window itself, and its errors go where the script's do
+
+2026-12-29, M9-T15b. `window -m menu ...` would have the menu's descriptors be the console of a popup, whose text
+nobody sees. `menu` opens its popup itself, and keeps its own descriptors: the choice goes to 1, for the
+script, and errors to 2, which for a script that `wsys` starts is the machine's console. `window`
+says there too what it can't do for New. It has a note group of its own and names that to its console, so a press beside it ends
+it though it hangs. The size of the machine's screen comes from `#f/fbctl`, as `/dev/fbctl` may be of a window.
+A menu that `wsys` refuses, because its press is over, prints nothing and is no error.
+
+## 49. A child of `winmenu` does all but a new window
+
+2026-12-29, M9-T15b. The windows are mounted in the name space of that child only. The shell of a new window
+so has the name space and the variables that `wsys` was started with, but for `wsyspress`. For New the script
+becomes `window` by `exec`, so no shell waits for the window to close.
+
 ## 50. ^C drops all that was typed and not read
 
 2026-12-29, M9-T14b. What is typed while a program runs is for that program, so what it left goes with it: whole lines,

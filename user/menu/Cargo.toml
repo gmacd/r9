@@ -1,0 +1,14 @@
+[package]
+name = "menu-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+input = { path = "../../lib/input" }
+libr9 = { path = "../libr9" }
+menu = { path = "../../lib/menu" }
+
+[[bin]]
+name = "menu"
+path = "src/main.rs"
