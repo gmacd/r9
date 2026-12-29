@@ -1169,9 +1169,29 @@ impl<R: Registers + Sync> devpci::Bus for Served<R> {
     }
 }
 
+/// What the PCI device serves, once [`serve`] was called.
+static SERVED: Once<Served<Mmio>> = Once::new();
+
+/// Whether the link to RP1 is up, so that RP1's registers can be read, and RP1 can reach
+/// memory.  Takes no lock.
+pub fn rp1_answers() -> bool {
+    SERVED.get().is_some_and(|served| served.rc.check_link().is_ok())
+}
+
+/// Stop RP1's accesses to memory, and with them its messages, because the kernel ends.
+///
+/// This takes no lock, so that it works in a kernel that hangs, and goes past the account
+/// that [`crate::rp1`] keeps.  So only a kernel that needs no interrupt of RP1's any more may
+/// call it.  With several CPUs one that attaches a source or allocates memory at the same
+/// time may turn them on again.
+pub fn stop_rp1() -> Result<()> {
+    let served = SERVED.get().ok_or("there is no rp1")?;
+    served.rc.check_link()?;
+    Rc { regs: served.rc.regs }.change_command(COMMAND_MASTER, 0)
+}
+
 /// Have the PCI device serve the root port and RP1.
 pub fn serve(rp1: &Rp1) {
-    static SERVED: Once<Served<Mmio>> = Once::new();
     if let Ok(served) = SERVED.set(Served::new(Rc { regs: rp1.rc.regs }, rp1.bars)) {
         devpci::register(served);
     }

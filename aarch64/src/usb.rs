@@ -36,7 +36,11 @@
 //!
 //! [`check_addresses`] doesn't take the driver's word for that.  When the driver sets the
 //! controller running, it reads all of them back, from the registers and from the block, and
-//! the controller isn't started if one is outside.
+//! the controller isn't started if one is outside.  Until it runs, a controller uses none of
+//! them but one: it reads the table of segments when the low half of ERSTBA is written.  So
+//! that read comes before the check, with an address that nothing has looked at.  It is a
+//! read, so a wrong address there spoils no memory, and what it brings isn't used if the
+//! check finds the address wrong.
 //!
 //! ## A controller that fails
 //!
@@ -48,6 +52,29 @@
 //! gives none to any device any more.  That is why it never happens before both controllers
 //! have had their turn to start, with their memory and their interrupts.  Nothing here
 //! panics, and one that fails doesn't stop the other.
+//!
+//! ## The end of the kernel
+//!
+//! A controller that runs goes on when the kernel doesn't, and writes to its event ring and its
+//! scratchpads, where the next kernel or the firmware may have something else.  Whether a reset
+//! of the board resets RP1 isn't known.  So [`stop`] tells all in RP1 to stop, waits until
+//! they have halted, and prints whether they have.  A halted controller uses no memory.  It
+//! is called before a reset by the keys, after a panic, and when `init` has ended.
+//!
+//! Before the reset and after a panic, one that doesn't halt has RP1's bus mastering taken away
+//! from it.  When `init` has ended that isn't done: the console's interrupt needs it too,
+//! and the reset keys would no longer work.
+//!
+//! Nothing stops them when the watchdog resets the board, or when the kernel faults once more
+//! after a panic, which ends in the same reset.  Then they run until something else resets
+//! them.  The reset may do so, if it reaches RP1.  If it doesn't, the firmware does once it
+//! uses USB itself, and at the latest [`init`] does, before RP1 can reach memory by this kernel's
+//! doing.  But nothing protects the memory until then.  A line of [`start_in_rp1`] tells of
+//! it afterwards if it can: that the firmware left a controller with an address in memory
+//! which this kernel has given to one, which is where an earlier r9 had it too.  It is no proof
+//! of the opposite if the line isn't there, as another build uses other memory.
+//!
+//! Those on PCI are not stopped, as a reset of QEMU's machine resets them.
 //!
 //! ## Time
 //!
@@ -64,7 +91,8 @@
 //! ## Locks
 //!
 //! `memory` in [`Behind`] is a leaf, and only processes and the boot take it.  Everything
-//! else there is atomic, so `cut_off` takes no lock but that of [`rp1::INTERRUPTS`].
+//! else there is atomic, so `cut_off` takes no lock but that of [`rp1::INTERRUPTS`], and
+//! [`stop`] takes none at all: the reset keys have to work in a kernel that hangs.
 //!
 //! Synopsys publishes no manual.  The core's own registers, and the order in which
 //! they are set, are described in `spike/hardware/rp1-usb.md`.  xHCI's are in
@@ -219,6 +247,9 @@ pub struct Controller<R = Mmio> {
 
     /// The protocols that it named when they were last read.
     protocols: [Option<Protocol>; MAX_PROTOCOLS],
+
+    /// DCBAAP as the firmware left it.
+    left_contexts: u64,
 }
 
 impl<R: Registers> Controller<R> {
@@ -234,7 +265,14 @@ impl<R: Registers> Controller<R> {
             return Err("the core is not a known one");
         }
         let capabilities = Capabilities::read(|reg| regs.read32(reg))?;
-        Ok(Self { regs, len, capabilities, settings, protocols: [None; MAX_PROTOCOLS] })
+        Ok(Self {
+            regs,
+            len,
+            capabilities,
+            settings,
+            protocols: [None; MAX_PROTOCOLS],
+            left_contexts: 0,
+        })
     }
 
     /// Read the protocols again, and keep them for when the controller no longer
@@ -458,7 +496,8 @@ impl<R: Registers> Controller<R> {
         print(format_args!(
             "firmware left: usbcmd {command:#010x}, usbsts {status:#010x}, config {config:#010x}"
         ));
-        print(format_args!("firmware left: dcbaap {:#x}", self.read64(self.at(DCBAAP))));
+        self.left_contexts = self.read64(self.at(DCBAAP));
+        print(format_args!("firmware left: dcbaap {:#x}", self.left_contexts));
         self.print_ports("firmware left: ", print);
         self.print_phys("before", print);
     }
@@ -820,8 +859,8 @@ pub fn test() {
             Err(err) => println!("usb: self-test failed: controller {n}: {err}: {counts:?}"),
         }
     }
-    finish_resets();
-    if BEHIND_RP1.iter().any(|behind| behind.get().is_some()) {
+    finish_resets(behind_rp1(), &wait_asleep, confirm);
+    if behind_rp1().next().is_some() {
         port::proc::kproc("usb-reset", reset_failed, 0);
     }
 }
@@ -857,9 +896,11 @@ impl Block {
 
 /// Check that every address which the controller `core` finds when it starts to run is in
 /// `block`: those in its registers, and those in the memory that they lead to.  `crcr` is
-/// what was written to CRCR, which can't be read.
+/// what was written to CRCR, which can't be read.  The low bits of the registers are no part
+/// of the addresses, and those that are reserved may read as anything.
 fn check_addresses<R: Registers>(core: &Controller<R>, crcr: u64, block: &Block) -> Result<()> {
     const ENTRY: u64 = size_of::<u64>() as u64;
+    const RESERVED: u64 = 0x3f;
     const TRB: u64 = 16;
     const LINE: u64 = 64;
     const LINK: u64 = 6;
@@ -867,7 +908,7 @@ fn check_addresses<R: Registers>(core: &Controller<R>, crcr: u64, block: &Block)
     let page = page_size(core.regs.read32(core.at(PAGESIZE))).ok_or("it has no page size")? as u64;
 
     let contexts = block
-        .find(core.read64(core.at(DCBAAP)), ENTRY * (u64::from(slots) + 1), LINE)
+        .find(core.read64(core.at(DCBAAP)) & !RESERVED, ENTRY * (u64::from(slots) + 1), LINE)
         .ok_or("the table of contexts is outside its memory")?;
     for slot in 1..=usize::from(slots) {
         let context = block.read64(contexts + slot * size_of::<u64>());
@@ -889,7 +930,7 @@ fn check_addresses<R: Registers>(core: &Controller<R>, crcr: u64, block: &Block)
     let runtime = (core.regs.read32(RTSOFF) & !RTSOFF_RESERVED) as usize;
     let segments = u64::from(core.regs.read32(runtime + ERSTSZ) & ERSTSZ_SIZE);
     let table = block
-        .find(core.read64(runtime + ERSTBA), TRB * segments, LINE)
+        .find(core.read64(runtime + ERSTBA) & !RESERVED, TRB * segments, LINE)
         .filter(|_| segments > 0)
         .ok_or("the event ring's table is outside its memory")?;
     for segment in (table..).step_by(TRB as usize).take(segments as usize) {
@@ -904,7 +945,7 @@ fn check_addresses<R: Registers>(core: &Controller<R>, crcr: u64, block: &Block)
         .ok_or("the event ring's position is outside its memory")?;
 
     let commands =
-        block.find(crcr & !0x3f, TRB, LINE).ok_or("the command ring is outside its memory")?;
+        block.find(crcr & !RESERVED, TRB, LINE).ok_or("the command ring is outside its memory")?;
     let link = (commands..block.range.size())
         .step_by(TRB as usize)
         .find(|trb| block.read64(trb + size_of::<u64>()) >> (32 + 10) & 0x3f == LINK)
@@ -921,8 +962,67 @@ const WORKS: u8 = 0;
 const FAILED: u8 = 1;
 const SETTLED: u8 = 2;
 
+/// What RP1 and the kernel do for a controller there.  The tests have one that notes it.
+trait Machine {
+    type Memory;
+
+    /// Allocate memory as [`rp1::allocate`] does.
+    fn allocate(&self, len: usize, align: usize) -> Result<(Block, Self::Memory)>;
+    fn attach(&self, source: rp1::Source) -> Result<()>;
+    fn mask(&self, source: usize) -> Result<()>;
+    fn detach(&self, source: usize);
+
+    /// Wake the process that finishes the resets.
+    fn wake(&self);
+
+    /// # Safety
+    /// As [`rp1::Memory::free`] says.
+    unsafe fn free(&self, memory: Self::Memory);
+
+    /// Give memory up, as [`rp1::Memory::give_up`] does.
+    fn give_up(&self, memory: Self::Memory);
+}
+
+/// The real one.
+struct Rp1;
+
+impl Machine for Rp1 {
+    type Memory = rp1::Memory;
+
+    fn allocate(&self, len: usize, align: usize) -> Result<(Block, rp1::Memory)> {
+        let memory = rp1::allocate(len, align)?;
+        Ok((Block { range: memory.range, address: memory.address }, memory))
+    }
+
+    fn attach(&self, source: rp1::Source) -> Result<()> {
+        rp1::INTERRUPTS.attach(source, handle_rp1)
+    }
+
+    fn mask(&self, source: usize) -> Result<()> {
+        rp1::INTERRUPTS.mask(source)
+    }
+
+    fn detach(&self, source: usize) {
+        rp1::INTERRUPTS.detach(source);
+    }
+
+    fn wake(&self) {
+        RESET.wakeup();
+    }
+
+    unsafe fn free(&self, memory: rp1::Memory) {
+        // SAFETY: as the caller says.
+        unsafe { memory.free() };
+    }
+
+    fn give_up(&self, memory: rp1::Memory) {
+        memory.give_up();
+    }
+}
+
 /// A controller in RP1 that is started, or was to be.
-struct Behind<R = Mmio> {
+struct Behind<R = Mmio, M: Machine = Rp1> {
+    machine: M,
     number: usize,
     core: Controller<R>,
     source: rp1::Source,
@@ -933,12 +1033,13 @@ struct Behind<R = Mmio> {
     block: Once<Block>,
 
     /// The memory that `block` describes, until it is given back or given up.
-    memory: IrqLock<Option<rp1::Memory>>,
+    memory: IrqLock<Option<M::Memory>>,
 }
 
-impl<R: Registers> Behind<R> {
-    fn new(number: usize, core: Controller<R>, source: rp1::Source) -> Self {
+impl<R: Registers, M: Machine> Behind<R, M> {
+    fn new(machine: M, number: usize, core: Controller<R>, source: rp1::Source) -> Self {
         Self {
+            machine,
             number,
             core,
             source,
@@ -971,6 +1072,20 @@ impl<R: Registers> Behind<R> {
         self.core.regs.write32(offset, value);
     }
 
+    /// Allocate the `len` bytes that the controller, which was just reset, shares with the
+    /// driver, and connect its interrupt, which stays masked.
+    fn prepare(&self, len: usize) -> Result<Shared> {
+        let pagesize = self.core.regs.read32(self.core.at(PAGESIZE));
+        let page = page_size(pagesize).ok_or("it has no page size")?;
+        let (block, memory) = self.machine.allocate(len, page)?;
+        self.memory.with_leaf(|place| *place = Some(memory));
+        self.block.set(block).map_err(|_| "it has memory already")?;
+        self.machine.attach(self.source)?;
+        // SAFETY: the pages were just allocated and mapped, for this controller alone.  They
+        // go back only if the driver doesn't start it, and then nothing has this any more.
+        Ok(unsafe { Shared::new(block.range, PhysAddr::new(block.address)) })
+    }
+
     fn check(&self) -> Result<()> {
         let block = self.block.get().ok_or("it has no memory")?;
         let [low, high] = [0, 1].map(|half| u64::from(self.crcr[half].load(Ordering::Relaxed)));
@@ -986,24 +1101,25 @@ impl<R: Registers> Behind<R> {
             self.stage.compare_exchange(WORKS, FAILED, Ordering::AcqRel, Ordering::Relaxed);
         if has_failed.is_ok() {
             println!("usb: {}: failed, and is told to stop", self.number);
-            if let Err(err) = rp1::INTERRUPTS.mask(self.source.number) {
+            if let Err(err) = self.machine.mask(self.source.number) {
                 println!("usb: {}: its interrupt is not masked: {err}", self.number);
             }
-            RESET.wakeup();
+            self.machine.wake();
         }
         false
     }
 
+    /// Whether the controller has halted.  One whose registers read as all ones hasn't, though
+    /// it seems so.
+    fn is_halted(&self) -> bool {
+        let status = self.core.regs.read32(self.core.at(USBSTS));
+        status != NO_ANSWER && status & USBSTS_HALTED != 0
+    }
+
     /// Wait until the controller has halted, and reset it, after which it has forgotten every
-    /// address.  One that doesn't halt may not be reset (5.4.1).  One whose registers read as
-    /// all ones is not halted, though it seems so.
+    /// address.  One that doesn't halt may not be reset (5.4.1).
     fn reset(&self, wait: &Wait<'_>) -> Result<()> {
-        let status = self.core.at(USBSTS);
-        let mut is_halted = || {
-            let status = self.core.regs.read32(status);
-            status != NO_ANSWER && status & USBSTS_HALTED != 0
-        };
-        if !wait(HALT_LIMIT_NS, &mut is_halted) {
+        if !wait(HALT_LIMIT_NS, &mut || self.is_halted()) {
             return Err("it doesn't halt");
         }
         self.core.reset(wait)
@@ -1016,45 +1132,59 @@ static BEHIND_RP1: [Once<Behind>; MAX_CONTROLLERS] = [const { Once::new() }; MAX
 /// Where [`reset_failed`] sleeps until a controller in RP1 fails.
 static RESET: Rendez = Rendez::new();
 
-/// The controllers in RP1 that have failed and have to be reset.
-fn failed() -> impl Iterator<Item = &'static Behind> {
-    let has_failed = |behind: &&Behind| behind.stage.load(Ordering::Acquire) == FAILED;
-    BEHIND_RP1.iter().filter_map(Once::get).filter(has_failed)
+/// Those controllers in RP1.
+fn behind_rp1() -> impl Iterator<Item = &'static Behind> + Clone {
+    BEHIND_RP1.iter().filter_map(Once::get)
 }
 
-/// Finish the reset of the controllers in RP1 that have failed, and see to their memory.
-/// Only one process at a time may call this.
+/// Whether a controller in RP1 has failed and has to be reset.
+fn has_failed<R, M: Machine>(behind: &Behind<R, M>) -> bool {
+    behind.stage.load(Ordering::Acquire) == FAILED
+}
+
+/// Tell the driver of `behind` that its controller is cut off, if it ran.  Returns whether
+/// it did.
+fn confirm(behind: &Behind) -> bool {
+    let is_it =
+        |host: &Interface| matches!(host, Interface::Rp1(one) if core::ptr::eq(*one, behind));
+    find_started(is_it).inspect(|started| started.confirm_cut_off()).is_some()
+}
+
+/// Finish the reset of those `behinds` that have failed, and see to their memory.  Only one
+/// process at a time may call this.  `wait` waits as [`wait_asleep`] does, and `confirm` is
+/// [`confirm`].
 ///
 /// The driver of one that ran keeps the block, and learns that the controller has let go of
 /// it.  The block of one that never ran goes back, as nothing else knows of it.
-fn finish_resets() {
-    for behind in failed() {
-        let Behind { number, core, .. } = behind;
+fn finish_resets<'a, R: Registers + 'a, M: Machine + 'a>(
+    behinds: impl Iterator<Item = &'a Behind<R, M>>,
+    wait: &Wait<'_>,
+    confirm: impl Fn(&'a Behind<R, M>) -> bool,
+) {
+    for behind in behinds.filter(|behind| has_failed(behind)) {
+        let Behind { number, core, machine, .. } = behind;
         let [command, status] = [USBCMD, USBSTS].map(|reg| core.regs.read32(core.at(reg)));
         println!("usb: {number}: before its reset: usbcmd {command:#010x}, usbsts {status:#010x}");
-        let result = behind.reset(&wait_asleep);
+        let result = behind.reset(wait);
         behind.stage.store(SETTLED, Ordering::Release);
-        rp1::INTERRUPTS.detach(behind.source.number);
+        machine.detach(behind.source.number);
         let take_memory = || behind.memory.with_leaf(Option::take);
-        let is_it =
-            |host: &Interface| matches!(host, Interface::Rp1(one) if core::ptr::eq(*one, behind));
-        match (result, find_started(is_it)) {
-            (Ok(()), Some(started)) => {
+        match result {
+            Ok(()) if confirm(behind) => {
                 println!("usb: {number}: was reset, and uses no memory any more");
-                started.confirm_cut_off();
             }
-            (Ok(()), None) => {
+            Ok(()) => {
                 println!("usb: {number}: was reset, and is left alone");
                 if let Some(memory) = take_memory() {
                     // SAFETY: the reset has made the controller forget the memory, and the
                     // driver had it only while it tried to start.
-                    unsafe { memory.free() };
+                    unsafe { machine.free(memory) };
                 }
             }
-            (Err(err), _) => match take_memory() {
+            Err(err) => match take_memory() {
                 Some(memory) => {
                     println!("usb: {number}: may still use its memory, which is given up: {err}");
-                    memory.give_up();
+                    machine.give_up(memory);
                 }
                 None => println!("usb: {number}: can't be reset, and has no memory: {err}"),
             },
@@ -1065,9 +1195,67 @@ fn finish_resets() {
 /// The process that resets the controllers in RP1 that fail once the machine is up.
 fn reset_failed(_arg: usize) {
     loop {
-        RESET.sleep_uninterrupted(|| failed().next().is_some());
-        finish_resets();
+        RESET.sleep_uninterrupted(|| behind_rp1().any(has_failed));
+        finish_resets(behind_rp1(), &wait_asleep, confirm);
     }
+}
+
+/// How long the controllers may take to halt at the end of the kernel, all together.  The
+/// specification has 16 ms (5.4.1.1).
+const STOP_LIMIT_NS: u64 = 20_000_000;
+
+/// What becomes of the kernel after [`stop`].
+#[derive(Clone, Copy, PartialEq)]
+pub enum End {
+    /// It resets the machine, or has panicked and only waits for the reset keys.
+    Now,
+
+    /// `init` has ended, and the console goes on, for the reset keys.
+    Idle,
+}
+
+/// Stop the controllers in RP1 for good, because the kernel ends.  Prints whether each has
+/// halted, and nothing if there is none.
+///
+/// This takes no lock and allocates nothing, and handlers and a panic may call it, any number
+/// of times.  It takes [`STOP_LIMIT_NS`] at most.  The driver isn't told: with interrupts
+/// off in USBCMD, it finds out when it looks at the controller next.
+pub fn stop(end: End) {
+    if behind_rp1().next().is_none() {
+        return;
+    }
+    if !pcie::rp1_answers() {
+        println!("usb: rp1 can't be reached, and its controllers can't reach memory");
+        return;
+    }
+    if !stop_all(behind_rp1(), &timer::wait_for) && end == End::Now {
+        match pcie::stop_rp1() {
+            Ok(()) => println!("usb: rp1 is kept from memory"),
+            Err(err) => println!("usb: rp1 may still use memory: {err}"),
+        }
+    }
+}
+
+/// Tell `behinds` to stop, and wait until they have halted.  Returns whether all have.  All
+/// are told before one is waited for, so that they halt at the same time.
+fn stop_all<'a, R: Registers + 'a, M: Machine + 'a>(
+    behinds: impl Iterator<Item = &'a Behind<R, M>> + Clone,
+    wait: &Wait<'_>,
+) -> bool {
+    for Behind { core, .. } in behinds.clone() {
+        core.regs.write32(core.at(USBCMD), 0);
+    }
+    let have_halted = wait(STOP_LIMIT_NS, &mut || behinds.clone().all(Behind::is_halted));
+    for behind in behinds {
+        let number = behind.number;
+        if behind.is_halted() {
+            println!("usb: {number}: has halted for the end");
+        } else {
+            let status = behind.core.regs.read32(behind.core.at(USBSTS));
+            println!("usb: {number}: doesn't halt for the end: usbsts {status:#010x}");
+        }
+    }
+    have_halted
 }
 
 /// Wait as [`timer::wait_for`] does, but let other processes run meanwhile.
@@ -1103,13 +1291,31 @@ pub fn start_in_rp1(dt: &DeviceTree, controllers: [Option<Controller>; MAX_CONTR
         errors.check(format_args!("after the start of controller {n}"), print);
         watchdog::feed();
     }
+    print_never_reset(behind_rp1(), print);
+}
+
+/// Print which of `behinds` the firmware left with a table of contexts in memory that this
+/// kernel has given to one of them.
+fn print_never_reset<'a, R: 'a, M: Machine + 'a>(
+    behinds: impl Iterator<Item = &'a Behind<R, M>> + Clone,
+    print: &mut Print<'_>,
+) {
+    for Behind { number, core, .. } in behinds.clone() {
+        let left = core.left_contexts;
+        let mut blocks = behinds.clone().filter_map(|behind| behind.block.get());
+        if blocks.any(|block| block.find(left, 1, 1).is_some()) {
+            print(format_args!(
+                "{number}: the firmware left it with {left:#x}, which is an address of r9's: no reset reached it"
+            ));
+        }
+    }
 }
 
 /// Start the controller `core` in RP1, and keep it at the place `number`.  After an error
 /// [`finish_resets`] has to see to it.
 fn start_behind_rp1(number: usize, core: Controller, source: rp1::Source) -> Result<()> {
     let behind = BEHIND_RP1[number]
-        .set(Behind::new(number, core, source))
+        .set(Behind::new(Rp1, number, core, source))
         .map_err(|_| "its place is taken")?;
     run_behind_rp1(behind).inspect_err(|_| _ = behind.cut_off())
 }
@@ -1124,17 +1330,7 @@ fn start_behind_rp1(number: usize, core: Controller, source: rp1::Source) -> Res
 fn run_behind_rp1(behind: &'static Behind) -> Result<()> {
     let core = &behind.core;
     core.switch_power(|| core.ports(false), false, &timer::wait_for);
-    let prepare = |_: &Interface, len: usize| {
-        let page = page_size(core.regs.read32(core.at(PAGESIZE))).ok_or("it has no page size")?;
-        let memory = rp1::allocate(len, page)?;
-        let block = Block { range: memory.range, address: memory.address };
-        behind.memory.with_leaf(|place| *place = Some(memory));
-        behind.block.set(block).map_err(|_| "it has memory already")?;
-        rp1::INTERRUPTS.attach(behind.source, handle_rp1)?;
-        // SAFETY: the pages were just allocated and mapped, for this controller alone.  They
-        // go back only if the driver doesn't start it, and then nothing has this any more.
-        Ok(unsafe { Shared::new(block.range, PhysAddr::new(block.address)) })
-    };
+    let prepare = |_: &Interface, len: usize| behind.prepare(len);
     let interface = Interface::Rp1(behind);
     let started = Started::start(interface, core.len, RP1_LIMITS, &timer::wait_for, prepare)?;
     let started =
@@ -1574,13 +1770,86 @@ mod tests {
         Block { range: VirtRange::with_len(start, BLOCK_LEN), address: BLOCK_AT }
     }
 
-    impl Host for &'static Behind<Core> {
+    /// What was asked of RP1 and the kernel for a controller, in order.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Asked {
+        Allocate(usize, usize),
+        Attach(usize),
+        Mask(usize),
+        Detach(usize),
+        Wake,
+        Free,
+        GiveUp,
+
+        /// The driver was told that the controller is cut off.
+        Confirm,
+    }
+
+    /// Does nothing but note what it is asked, and what `at_wake` does.
+    #[derive(Default)]
+    struct Notes {
+        asked: RefCell<Vec<Asked>>,
+        at_wake: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    impl Notes {
+        fn note(&self, asked: Asked) {
+            self.asked.borrow_mut().push(asked);
+        }
+
+        fn take(&self) -> Vec<Asked> {
+            self.asked.borrow_mut().split_off(0)
+        }
+    }
+
+    impl Machine for Notes {
+        type Memory = ();
+
+        fn allocate(&self, len: usize, align: usize) -> Result<(Block, ())> {
+            assert!(len <= BLOCK_LEN);
+            self.note(Asked::Allocate(len, align));
+            Ok((block(), ()))
+        }
+
+        fn attach(&self, source: rp1::Source) -> Result<()> {
+            self.note(Asked::Attach(source.number));
+            Ok(())
+        }
+
+        fn mask(&self, source: usize) -> Result<()> {
+            self.note(Asked::Mask(source));
+            Ok(())
+        }
+
+        fn detach(&self, source: usize) {
+            self.note(Asked::Detach(source));
+        }
+
+        fn wake(&self) {
+            self.note(Asked::Wake);
+            if let Some(op) = self.at_wake.take() {
+                op();
+            }
+        }
+
+        unsafe fn free(&self, (): ()) {
+            self.note(Asked::Free);
+        }
+
+        fn give_up(&self, (): ()) {
+            self.note(Asked::GiveUp);
+        }
+    }
+
+    type BehindCore = Behind<Core, Notes>;
+
+    impl Host for &'static BehindCore {
         fn cut_off(&self) -> bool {
             Behind::cut_off(self)
         }
     }
 
-    impl dma::Registers for &'static Behind<Core> {
+    impl dma::Registers for &'static BehindCore {
         fn read32(&self, offset: usize) -> u32 {
             Behind::read32(self, offset)
         }
@@ -1592,30 +1861,221 @@ mod tests {
         fn barrier(&self) {}
     }
 
-    type StartedCore = port::usb::xhci::driver::Controller<&'static Behind<Core>>;
+    type StartedCore = port::usb::xhci::driver::Controller<&'static BehindCore>;
 
-    fn behind(core: &Core) -> &'static Behind<Core> {
+    fn behind(core: &Core) -> &'static BehindCore {
+        behind_left(core, 0)
+    }
+
+    /// As [`behind`], for one that the firmware left with `left_contexts` in DCBAAP.
+    fn behind_left(core: &Core, left_contexts: u64) -> &'static BehindCore {
         let regs = core.clone();
         let capabilities = Capabilities::read(|reg| regs.read32(reg)).unwrap();
         let protocols = [None; MAX_PROTOCOLS];
         let settings = stock_settings();
-        let controller = Controller { regs, len: 0x1000, capabilities, settings, protocols };
+        let controller =
+            Controller { regs, len: 0x1000, capabilities, settings, protocols, left_contexts };
         let source = rp1::Source { number: 31, trigger: crate::gic::Trigger::Edge };
-        Box::leak(Box::new(Behind::new(0, controller, source)))
+        Box::leak(Box::new(Behind::new(Notes::default(), 0, controller, source)))
     }
 
     /// Start `core` with the driver.
-    fn start_core(core: &Core) -> (Result<StartedCore>, &'static Behind<Core>) {
+    fn start_core(core: &Core) -> (Result<StartedCore>, &'static BehindCore) {
         let behind = behind(core);
-        let prepare = |behind: &&'static Behind<Core>, len: usize| {
-            assert!(len <= BLOCK_LEN);
-            let block = block();
-            behind.block.set(block).ok().unwrap();
-            // SAFETY: the block is never freed, and nothing else has it.
-            Ok(unsafe { Shared::new(block.range, PhysAddr::new(block.address)) })
+        let prepare = |behind: &&'static BehindCore, len: usize| behind.prepare(len);
+        (StartedCore::start(behind, 0x1000, RP1_LIMITS, &at_once, prepare), behind)
+    }
+
+    fn at_once(_ns: u64, done: &mut dyn FnMut() -> bool) -> bool {
+        done()
+    }
+
+    /// Finish the resets of `behinds`, of which those with a driver in `drivers` ran.
+    fn finish(behinds: &[&'static BehindCore], drivers: &[&StartedCore]) {
+        let confirm = |behind: &BehindCore| {
+            let driver = drivers.iter().find(|driver| core::ptr::eq(*driver.host(), behind));
+            driver.inspect(|driver| {
+                behind.machine.note(Asked::Confirm);
+                driver.confirm_cut_off();
+            });
+            driver.is_some()
         };
-        let wait = |_: u64, done: &mut dyn FnMut() -> bool| done();
-        (StartedCore::start(behind, 0x1000, RP1_LIMITS, &wait, prepare), behind)
+        finish_resets(behinds.iter().copied(), &at_once, confirm);
+    }
+
+    /// The controller has pages of 4 KiB or more, and its memory starts at one of them.
+    #[test]
+    fn memory_is_aligned_to_the_controllers_page() {
+        for (pagesize, page) in [(1, 0x1000), (0b100, 0x4000)] {
+            let core = Core::new();
+            core.0.borrow_mut().regs.insert(0x28, pagesize);
+            let behind = behind(&core);
+            assert!(behind.prepare(0x6000).is_ok());
+            let asked = [Asked::Allocate(0x6000, page), Asked::Attach(31)];
+            assert_eq!(behind.machine.take(), asked);
+        }
+    }
+
+    /// Bits that are no part of an address may read as anything.
+    #[test]
+    fn reserved_bits_of_the_registers_are_ignored() {
+        for (reg, value) in
+            [(0x50, 0x0160_003f), (RUNTIME + 0x30, 0x0160_083f), (RUNTIME + 0x38, 0x0160_200f)]
+        {
+            let core = Core::new();
+            core.0.borrow_mut().spoils = Some((reg, value));
+            assert!(start_core(&core).0.is_ok(), "{reg:#x}");
+        }
+        let core = Core::new();
+        let (_started, behind) = start_core(&core);
+        behind.write32(0x38, 0x0160_103f);
+        assert_eq!(behind.check(), Ok(()));
+    }
+
+    /// The driver has never had it, so its memory goes back, once it is reset.  The start
+    /// has cut it off already, and does so once more.
+    #[test]
+    fn a_controller_that_never_ran_is_reset_and_gives_its_memory_back() {
+        let core = Core::new();
+        core.0.borrow_mut().spoils = Some((0x54, 0x11));
+        let (started, behind) = start_core(&core);
+        assert!(started.is_err());
+        behind.cut_off();
+        let asked = behind.machine.take();
+        assert_eq!(asked[1..], [Asked::Attach(31), Asked::Mask(31), Asked::Wake]);
+        core.0.borrow_mut().writes.clear();
+        finish(&[behind], &[]);
+        assert_eq!(core.0.borrow().writes, [(0x20, 0b10)]);
+        assert_eq!(behind.machine.take(), [Asked::Detach(31), Asked::Free]);
+        finish(&[behind], &[]);
+        assert_eq!((behind.machine.take(), core.0.borrow().writes.len()), (vec![], 1));
+    }
+
+    /// The driver finds that the controller doesn't answer, and has it cut off.
+    fn fail(core: &Core, driver: &StartedCore) {
+        core.0.borrow_mut().is_gone = true;
+        driver.interrupt();
+        core.0.borrow_mut().is_gone = false;
+    }
+
+    /// Two run, and one of them fails, and then the other.  The driver keeps the memory.
+    #[test]
+    fn controllers_that_ran_are_reset_and_their_drivers_told() {
+        let cores = [Core::new(), Core::new()];
+        let [(first, a), (second, b)] = cores.each_ref().map(start_core);
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let finish = || finish(&[a, b], &[&first, &second]);
+        [a, b].iter().for_each(|behind| _ = behind.machine.take());
+        finish();
+        assert_eq!([a, b].map(|behind| behind.machine.take()), [vec![], vec![]]);
+
+        fail(&cores[1], &second);
+        assert_eq!(b.machine.take(), [Asked::Mask(31), Asked::Wake]);
+        assert!(!second.is_cut_off());
+        for asked in [vec![Asked::Detach(31), Asked::Confirm], vec![]] {
+            finish();
+            assert_eq!((a.machine.take(), b.machine.take()), (vec![], asked));
+        }
+        assert!(second.is_cut_off() && !first.is_cut_off() && cores[0].is_running());
+
+        fail(&cores[0], &first);
+        finish();
+        let asked = [Asked::Mask(31), Asked::Wake, Asked::Detach(31), Asked::Confirm];
+        assert_eq!((a.machine.take(), b.machine.take()), (asked.to_vec(), vec![]));
+        assert!(first.is_cut_off());
+        assert_eq!([a, b].map(|behind| behind.memory.with_leaf(|memory| *memory)), [Some(()); 2]);
+    }
+
+    /// The process that resets runs on another CPU, and is done before `cut_off` returns.
+    #[test]
+    fn a_reset_may_be_over_before_the_driver_has_its_answer() {
+        let core = Core::new();
+        let (driver, behind) = start_core(&core);
+        let driver: &'static StartedCore = Box::leak(Box::new(driver.unwrap()));
+        let its_core = core.clone();
+        let reset = move || {
+            its_core.0.borrow_mut().is_gone = false;
+            finish(&[behind], &[driver]);
+        };
+        behind.machine.at_wake.replace(Some(Box::new(reset)));
+        fail(&core, driver);
+        assert_eq!(behind.stage.load(Ordering::Relaxed), SETTLED);
+        assert!(driver.is_cut_off());
+    }
+
+    /// One that isn't certain to be off keeps its memory for good, whether it ran or not, and
+    /// its driver is told nothing.
+    #[test]
+    fn memory_of_a_controller_that_is_not_reset_is_given_up() {
+        for ran in [true, false] {
+            let core = Core::new();
+            if !ran {
+                core.0.borrow_mut().spoils = Some((0x54, 0x11));
+            }
+            let (driver, behind) = start_core(&core);
+            behind.cut_off();
+            behind.machine.take();
+            core.0.borrow_mut().never_resets = true;
+            let drivers: Vec<&StartedCore> = driver.iter().collect();
+            assert_eq!(drivers.len(), usize::from(ran));
+            for asked in [vec![Asked::Detach(31), Asked::GiveUp], vec![]] {
+                finish(&[behind], &drivers);
+                assert_eq!(behind.machine.take(), asked);
+            }
+            assert!(drivers.iter().all(|driver| !driver.is_cut_off()));
+        }
+        let core = Core::new();
+        let behind = behind(&core);
+        behind.cut_off();
+        core.0.borrow_mut().is_gone = true;
+        finish(&[behind], &[]);
+        assert_eq!(behind.machine.take(), [Asked::Mask(31), Asked::Wake, Asked::Detach(31)]);
+    }
+
+    /// All are told before one is waited for, and the wait has one limit.  Nothing else is
+    /// asked of the machine, which may hang.
+    #[test]
+    fn all_controllers_are_stopped_at_the_end() {
+        for (never_halts, is_gone) in [(false, false), (true, false), (false, true)] {
+            let cores = [Core::new(), Core::new()];
+            let [(_first, a), (_second, b)] = cores.each_ref().map(start_core);
+            [a, b].iter().for_each(|behind| _ = behind.machine.take());
+            cores[0].0.borrow_mut().never_halts = never_halts;
+            cores[0].0.borrow_mut().is_gone = is_gone;
+            let waits = Cell::new(0);
+            let wait = |ns: u64, done: &mut dyn FnMut() -> bool| {
+                waits.set(waits.get() + ns);
+                let commands = cores.each_ref().map(|core| core.0.borrow().regs[&0x20]);
+                assert_eq!(commands, [0; 2]);
+                done()
+            };
+            assert_eq!(stop_all([a, b].into_iter(), &wait), !never_halts && !is_gone);
+            assert!(!cores[1].is_running());
+            assert_eq!(waits.get(), 20_000_000);
+            assert_eq!([a, b].map(|behind| behind.machine.take()), [vec![], vec![]]);
+        }
+    }
+
+    /// The first was left with the memory that the second has now.
+    #[test]
+    fn a_controller_that_an_earlier_kernel_left_is_named() {
+        for (left, is_named) in [
+            (BLOCK_AT, true),
+            (BLOCK_AT + BLOCK_LEN as u64 - 1, true),
+            (BLOCK_AT + BLOCK_LEN as u64, false),
+            (BLOCK_AT - 1, false),
+            (0, false),
+        ] {
+            let cores = [Core::new(), Core::new()];
+            let first = behind_left(&cores[0], left);
+            let (_started, second) = start_core(&cores[1]);
+            let mut lines = vec![];
+            print_never_reset([first, second].into_iter(), &mut |line| {
+                lines.push(line.to_string())
+            });
+            assert_eq!(lines.len(), usize::from(is_named), "{left:#x}");
+            assert!(lines.iter().all(|line| line.starts_with("0: the firmware left it with 0x1")));
+        }
     }
 
     /// The addresses are checked by literal ones too: the block's start, the third page for

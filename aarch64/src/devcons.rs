@@ -103,13 +103,15 @@ impl ConsoleUart {
 }
 
 /// Reset the machine, because the reset keys were typed.  `cargo xtask netboot
-/// --reboot` looks for the first message.
+/// --reboot` looks for the first message.  The kernel may hang, so nothing here takes a
+/// lock but the console's own.
 fn reset() {
     if !crate::psci::present() {
         println!("console: can't reset: no psci");
         return;
     }
     println!("console: resetting");
+    crate::usb::stop(crate::usb::End::Now);
     if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
         uart.flush();
     }

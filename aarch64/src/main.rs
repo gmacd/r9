@@ -304,9 +304,11 @@ fn boot_init() {
     };
     if reason.as_str() != INIT_OK {
         println!("init died: {}", reason.as_str());
+        usb::stop(usb::End::Idle);
         return;
     }
     println!("init: exited: {}", reason.as_str());
+    usb::stop(usb::End::Idle);
     assert_eq!(
         pagealloc::usage_bytes().0,
         start_used,
