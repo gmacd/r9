@@ -57,7 +57,7 @@ fn saved(slot: u32) -> String {
 pub fn recover() {
     for slot in 0..SLOTS {
         let path = saved(slot);
-        if let Err(err) = libc::finish_rename(&path) {
+        if let Err(err) = libr9::finish_replace(&path) {
             libr9::report(&path, err);
         }
     }
