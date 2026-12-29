@@ -32,6 +32,9 @@ pub const ERR_PACKET: &str = "not the size of a usb packet";
 /// The error string for a port that has nothing to reset or to attach.
 pub const ERR_PORT: &str = "no usb device is ready at that port";
 
+/// The error string for a hub behind five others, which USB doesn't allow.
+pub const ERR_TIERS: &str = "too many usb hubs behind one another";
+
 /// The most bytes of data that one control transfer moves.
 pub const CONTROL_MAX: usize = 4096;
 
@@ -116,16 +119,44 @@ pub struct EndpointInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub number: u32,
-
-    /// The port of the root hub that it is at.
-    pub port: u8,
+    pub socket: Socket,
     pub speed: Speed,
+}
+
+/// A port of a hub, which is the device with the number `hub`, or the root hub if that is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Socket {
+    pub hub: u32,
+    pub port: u8,
+}
+
+/// What the controller has to know of a hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubInfo {
+    pub ports: u8,
+
+    /// The gap that its translator needs between transactions, in bit times of full speed: 8,
+    /// 16, 24 or 32.
+    pub think_time: u8,
+
+    /// Whether each port has a translator of its own, and they are in use.
+    pub has_many_translators: bool,
 }
 
 /// The data of a control transfer.
 pub enum Data<'a> {
     ToHost(&'a mut [u8]),
     ToDevice(&'a [u8]),
+}
+
+impl Data<'_> {
+    /// The same data, for a call after which it is still needed.
+    pub(crate) fn reborrow(&mut self) -> Data<'_> {
+        match self {
+            Data::ToHost(bytes) => Data::ToHost(bytes),
+            Data::ToDevice(bytes) => Data::ToDevice(bytes),
+        }
+    }
 }
 
 /// The memory for devices that a controller has, in use and in all.
@@ -176,10 +207,13 @@ pub trait Bus: Sync {
     /// Sleep until a port has changed, and give the hub's map of those that have.
     fn read_changes(&self, buf: &mut [u8]) -> Result<usize>;
 
-    /// Give the device at `port`, which was just reset, an address, and return its number.
-    fn attach(&self, port: u8, speed: Speed) -> Result<u32>;
+    /// Give the device at `socket`, which was just reset, an address, and return its number.
+    fn attach(&self, socket: Socket, speed: Speed) -> Result<u32>;
 
-    /// Let a device go, whoever uses it.
+    /// Take the device for a hub, which has been given its configuration.
+    fn set_hub(&self, number: u32, hub: HubInfo) -> Result<()>;
+
+    /// Let a device go, whoever uses it, and what is behind it if it is a hub.
     fn detach(&self, number: u32) -> Result<()>;
 
     /// The device at the place `n`, or `None` if there is none now.  There are as many

@@ -14,7 +14,7 @@ use crate::syscall::{ORDWR, OREAD, OWRITE};
 use crate::usb::{
     Bus, Data, ERR_BADREQUEST, ERR_DETACHED, ERR_NO_ANSWER, ERR_PORT, ERR_STALLED, ERR_TIMED_OUT,
 };
-use usb::{HubDescriptor, PortFeature, PortStatus, Setup};
+use usb::{HubDescriptor, PortFeature, PortStatus, Setup, Speed};
 
 /// Machines that live for ever, as `#u` has them.
 static ALL: Mutex<Vec<(&'static Driver, &'static Usb)>> = Mutex::new(Vec::new());
@@ -431,6 +431,57 @@ fn a_program_finds_a_keyboard_and_reads_it() {
         files.say(&std::format!("ep{number}.1"), "timeout 30").unwrap();
         assert_eq!(keys.read(8), Err(ERR_TIMED_OUT));
     }
+    files.finish();
+}
+
+/// What a program does with a hub: it says what kind it is, and adds what is at its ports, at
+/// the hub itself.  Each hub lists its own devices.
+#[test]
+fn a_program_adds_what_is_at_a_hub() {
+    let files = Files::new();
+    let hub = files.attach(Gadget::new_hub(HIGH, 4));
+    let control = std::format!("ep{hub}.0");
+    files.machine.device.plug_at(1, 3, Gadget::new(FULL, 8));
+    let data = files.open(&std::format!("usb/{control}/data"), ORDWR).unwrap();
+    let reset = Setup::set_port_feature(3, PortFeature::Reset);
+    data.request(Setup::set_configuration(1), &[]).unwrap();
+    assert_eq!(data.request(reset, &[]), Err(ERR_BADREQUEST));
+    for message in [
+        "hub",
+        "hub 4",
+        "hub 4 24",
+        "hub 4 24 two",
+        "hub 4 7 one",
+        "hub 0 8 one",
+        "hub 256 8 one",
+        "hub 4 24 one more",
+        "newdev full 3",
+    ] {
+        assert!(files.say(&control, message).is_err(), "{message}");
+    }
+    let root = std::format!("ep{}.0", files.hub);
+    assert!(files.say(&root, "hub 4 24 one").is_err());
+    files.say(&control, "hub 4 24 one\n").unwrap();
+    data.request(Setup::set_port_feature(3, PortFeature::Power), &[]).unwrap();
+    let status = || PortStatus::parse(&data.ask(Setup::port_status(3), 4).unwrap()).unwrap();
+    status().changes().for_each(|change| {
+        data.request(Setup::clear_port_feature(3, change), &[]).unwrap();
+    });
+    data.request(reset, &[]).unwrap();
+    assert!(status().is_in_reset() && status().speed() == Some(Speed::Full));
+    for message in ["newdev full", "newdev full 0", "newdev full 5", "newdev full 3 3"] {
+        assert!(files.say(&control, message).is_err(), "{message}");
+    }
+    files.say(&control, "newdev full 3").unwrap();
+    let lines = files.text(&std::format!("usb/{control}/ctl")).unwrap();
+    let number = lines.lines().last().unwrap().strip_prefix("port 3 device ").unwrap();
+    let first = files.text(&std::format!("usb/ep{number}.0/ctl")).unwrap();
+    assert!(first.contains(&std::format!(" hub {hub} port 3 ")), "{first}");
+    let of_root = files.text(&files.hub_file("0/ctl")).unwrap();
+    assert_eq!(of_root.lines().filter(|line| line.starts_with("port ")).count(), 1);
+    files.say(&control, "detach").unwrap();
+    assert_eq!(files.machine.driver.usage().devices, 0);
+    drop(data);
     files.finish();
 }
 

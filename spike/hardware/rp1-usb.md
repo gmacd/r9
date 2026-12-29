@@ -229,3 +229,11 @@ By hand, on `spike/m14-smp` (223623e) with four CPUs, 2026-12-29:
   3 times in about 10 plugs with it, and came back by itself each time.
 - The sockets, looking at the back: the left one is port 2 of the first controller, the one in the
   middle port 1 of the second, and the right one port 1 of the first. The mouse works in all three.
+
+By hand, on `spike/m13-t10-hubs` (c471c0f, external hubs) with `r9-spike1` (55218a1), 2026-12-29, without a hub:
+
+- Letters, digits and ! " £ $ { } [ ] typed at the built-in keyboard arrived as typed, also while the mouse was plugged.
+- The low speed mouse was unplugged five times. It moved again each time; twice it had gone silent and was reset. Three buttons and
+  the wheel both ways, 533 messages.
+- 10000 commands on each controller, each by an interrupt, 0 late, 55 ms.
+- No hub was tried: the one at hand has a USB-C plug, which the board has no socket for.

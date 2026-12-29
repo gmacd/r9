@@ -8,6 +8,7 @@
 //! whoever is told of that first.  Nothing but a reset enables a port, and one is only reset
 //! here.
 
+use super::context::Place;
 use super::device::{ERR_KEPT, Gone};
 use super::driver::{Controller, Host, State};
 use super::{
@@ -21,7 +22,7 @@ use crate::chan::ERR_INUSE;
 use crate::proc::check_interrupted;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
-use crate::usb::{ERR_BADREQUEST, ERR_PACKET, ERR_PORT, Pipe};
+use crate::usb::{ERR_BADREQUEST, ERR_PACKET, ERR_PORT, Pipe, Socket};
 use alloc::boxed::Box;
 use usb::{PortFeature, Speed};
 
@@ -233,30 +234,44 @@ impl<H: Host> Controller<H> {
     ///
     /// A device answers without an address from then until it has one, and only one may do
     /// so at a time.  So any other port that was reset and whose device got none is
-    /// disabled first.  The turn keeps a device from being addressed meanwhile.
+    /// disabled first, one of another hub too.  The turn keeps a device from being addressed
+    /// meanwhile.
     fn reset_port(&self, port: u8) -> Result<()> {
-        self.turn.with(|_| {
-            self.with_port(port, |state, portsc| {
-                if portsc & PORTSC_CONNECTED == 0 || portsc & PORTSC_POWER == 0 {
-                    return Err(ERR_PORT);
-                }
-                for other in (1..=self.capabilities.ports).filter(|other| *other != port) {
-                    if self.is_usb2(other) && !state.has_address_at(other) {
-                        let portsc = self.host.read32(self.portsc(other));
-                        self.disable_port(state, other, portsc);
-                    }
-                }
-                state.lose_devices_at(port);
-                self.host.write32(self.portsc(port), portsc_with(portsc, PORTSC_RESET));
-                Ok(())
-            })?;
-            let is_over = |state: &State| {
-                state.failure.is_some() || self.host.read32(self.portsc(port)) & PORTSC_RESET == 0
-            };
-            if !self.sleep_until(&self.done, RESET_MS, is_over) {
-                return Err(ERR_RESET);
+        self.reset_in_turn(0, || {
+            self.turn_off_unaddressed(None);
+            self.turn.with(|_| self.reset_root_port(port))
+        })
+    }
+
+    /// Disable every root port but `but` whose device has no address.
+    pub(super) fn disable_unaddressed(&self, state: &mut State, but: Option<u8>) {
+        for port in (1..=self.capabilities.ports).filter(|port| Some(*port) != but) {
+            if self.is_usb2(port) && !state.has_address_at(port) {
+                let portsc = self.host.read32(self.portsc(port));
+                self.disable_port(state, port, portsc);
             }
-            self.with_port(port, |_, _| Ok(()))
+        }
+    }
+
+    fn reset_root_port(&self, port: u8) -> Result<()> {
+        self.with_port(port, |state, portsc| {
+            if portsc & PORTSC_CONNECTED == 0 || portsc & PORTSC_POWER == 0 {
+                return Err(ERR_PORT);
+            }
+            self.disable_unaddressed(state, Some(port));
+            state.lose_devices_at(port);
+            self.host.write32(self.portsc(port), portsc_with(portsc, PORTSC_RESET));
+            Ok(())
+        })?;
+        let is_over = |state: &State| {
+            state.failure.is_some() || self.host.read32(self.portsc(port)) & PORTSC_RESET == 0
+        };
+        if !self.sleep_until(&self.done, RESET_MS, is_over) {
+            return Err(ERR_RESET);
+        }
+        self.with_port(port, |state, _| {
+            state.claim = Some(Socket { hub: 0, port });
+            Ok(())
         })
     }
 
@@ -327,13 +342,13 @@ impl<H: Host> Controller<H> {
         })
     }
 
-    /// Let go what was at `port` before, so that a device there can have a slot.  A
+    /// Let go what was at `place` before, so that a device there can have a slot.  A
     /// controller may refuse a second one for the same port.
-    pub(super) fn clear_port(&self, port: u8) -> Result<()> {
+    pub(super) fn clear_port(&self, place: Place) -> Result<()> {
         self.let_go(Gone::New);
-        let is_kept = self.state.with_leaf(|state| state.has_gone_at(port));
+        let is_kept = self.state.with_leaf(|state| state.has_gone_at(place));
         if is_kept && self.let_go(Gone::All) > 0 {
-            let is_kept = self.state.with_leaf(|state| state.has_gone_at(port));
+            let is_kept = self.state.with_leaf(|state| state.has_gone_at(place));
             return if is_kept { Err(ERR_KEPT) } else { Ok(()) };
         }
         Ok(())

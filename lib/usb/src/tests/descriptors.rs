@@ -366,6 +366,8 @@ fn hub_and_port_status() {
     assert!(plugged.is_connected() && plugged.is_powered() && !plugged.is_enabled());
     assert_eq!(plugged.speed(), None);
     assert_eq!(plugged.changes().collect::<Vec<_>>(), [PortFeature::ConnectionChange]);
+    assert!(port("01 00 00 00").is_powered(), "a connected port has power");
+    assert!(port("00 01 00 00").is_powered() && !port("00 00 00 00").is_powered());
     let ready = port("03 03 10 00");
     assert_eq!(ready.speed(), Some(Speed::Low));
     assert_eq!(ready.changes().collect::<Vec<_>>(), [PortFeature::ResetChange]);
@@ -417,6 +419,8 @@ fn requests() {
         (Setup::set_port_feature(1, PortFeature::Reset), "23 03 04 00 01 00 00 00"),
         (Setup::clear_port_feature(2, PortFeature::ConnectionChange), "23 01 10 00 02 00 00 00"),
         (Setup::clear_port_feature(2, PortFeature::Enable), "23 01 01 00 02 00 00 00"),
+        (Setup::clear_translator(5, 3), "23 08 50 00 03 00 00 00"),
+        (Setup::clear_translator(127, 1), "23 08 f0 07 01 00 00 00"),
     ];
     for (setup, expected) in cases {
         assert_eq!(setup.to_bytes()[..], bytes(expected), "{setup:?}");

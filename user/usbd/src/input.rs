@@ -15,7 +15,7 @@ use usb::{
 };
 
 use crate::device::Device;
-use crate::{NO_ANSWER, USB};
+use crate::{NO_ANSWER, hub};
 
 /// How long a key is held before it repeats, and how long between two repeats, in milliseconds.
 const REPEAT_DELAY_MS: u64 = 400;
@@ -45,6 +45,9 @@ const CLICKS_MAX: u32 = 16;
 /// takes whole.
 const WRITE_MAX: usize = 4096;
 
+/// The error of a descriptor that makes no sense.  After some resets the device is left alone.
+pub const BAD_DESCRIPTOR: &str = "bad descriptor";
+
 /// Why a device was not driven any more.
 struct Failure {
     err: Error,
@@ -66,16 +69,19 @@ impl From<&'static str> for Failure {
     }
 }
 
-/// Drive the device called `name` until it is gone, or doesn't work any more.  An interface that
-/// fails again and again is left out, and the others go on.  The error is
-/// [`NO_ANSWER`] if only a reset may help: at once for a device that doesn't even say what it is,
-/// and after the restarts for one that always leaves another request for the whole device
-/// unanswered.
-pub fn drive(name: &str) -> Result<(), Error> {
+/// Drive the device called `name` until it is gone, or nothing of it works any more.  An interface
+/// that fails again and again is left out, and the others go on.  An error may go away with a
+/// reset.  It comes at once for a device that doesn't even say what it
+/// is, and else after the restarts.
+///
+/// What the last driver at the port failed with, if that was reported, is `told`, and isn't
+/// reported again before the device has worked for a while.
+pub fn drive(name: &str, mut told: &str) -> Result<(), Error> {
     let mut left_out = Vec::new();
+    let mut result = Ok(());
     let mut restarts = 0;
     loop {
-        let Err(failure) = drive_once(name, &left_out) else { return Ok(()) };
+        let Err(failure) = drive_once(name, &left_out) else { return result };
         let Failure { err, interface, since } = failure;
         if Device::is_gone(name) {
             return Err(err);
@@ -85,10 +91,17 @@ pub fn drive(name: &str) -> Result<(), Error> {
         }
         if since.is_some_and(|since| libr9::nsec() - since > LONG_ENOUGH_MS * NS_PER_MS) {
             restarts = 0;
+            told = "";
         }
         if restarts == RESTARTS {
             let Some(interface) = interface else { return Err(err) };
-            libr9::report(&format!("{name} interface {interface}, left out"), err);
+            let failed = format!("no interface works: {err}");
+            if told.is_empty() || !failed.starts_with(told) {
+                libr9::report(&format!("{name} interface {interface}, left out"), err);
+            }
+            if err != BAD_DESCRIPTOR {
+                result = Err(Error::from(&failed[..]));
+            }
             left_out.push(interface);
             restarts = 0;
         }
@@ -109,21 +122,24 @@ fn is_silent(name: &str) -> bool {
     })
 }
 
-/// Set the device up, without the interfaces that are `left_out`, and drive it.  Returns when it
-/// fails, or at once if it is of no use.
+/// Set the device up, without the interfaces that are `left_out`, and drive it, which may be a hub
+/// with devices of its own.  Returns when it fails, or at once if it is of no use.
 fn drive_once(name: &str, left_out: &[u8]) -> Result<(), Failure> {
     let device = Device::open(name)?;
     let descriptor = device.ask(Setup::device_descriptor(18))?;
     crate::print_descriptor(name, "device", &descriptor);
-    let descriptor = usb::Device::parse(&descriptor).map_err(|_| "bad device descriptor")?;
-    let mut sources = Vec::new();
-    if descriptor.class != CLASS_HUB {
-        sources = open_sources(&device, left_out)?;
+    let descriptor = usb::Device::parse(&descriptor).map_err(|_| BAD_DESCRIPTOR)?;
+    if descriptor.class == CLASS_HUB {
+        let since = Some(libr9::nsec());
+        return hub::drive(&device).map_err(|err| Failure { err, interface: None, since });
     }
+    let sources = open_sources(&device, left_out)?;
     if sources.is_empty() {
         if left_out.is_empty() {
             let (vendor, product) = (descriptor.vendor, descriptor.product);
-            libr9::eprintln!("usbd: {name}: {vendor:04x}:{product:04x} is no keyboard or mouse");
+            libr9::eprintln!(
+                "usbd: {name}: {vendor:04x}:{product:04x} is no keyboard, mouse or hub"
+            );
         }
         return Ok(());
     }
@@ -136,12 +152,11 @@ fn drive_once(name: &str, left_out: &[u8]) -> Result<(), Failure> {
 /// Configure `device` and open those of its interfaces that have keys or a pointer and aren't
 /// `left_out`.  It is an error if there are none because they failed.
 fn open_sources(device: &Device, left_out: &[u8]) -> Result<Vec<Source>, Failure> {
-    let bad = "bad configuration";
     let start = device.ask(Setup::configuration_descriptor(0, 9))?;
-    let len = Configuration::total_len(&start).map_err(|_| bad)?;
+    let len = Configuration::total_len(&start).map_err(|_| BAD_DESCRIPTOR)?;
     let all = device.ask(Setup::configuration_descriptor(0, len))?;
     crate::print_descriptor(&device.name, "configuration", &all);
-    let configuration = Configuration::parse(&all).map_err(|_| bad)?;
+    let configuration = Configuration::parse(&all).map_err(|_| BAD_DESCRIPTOR)?;
     let mut inputs = configuration
         .interfaces()
         .filter(|interface| interface.class == CLASS_HID && interface.alternate == 0)
@@ -152,7 +167,7 @@ fn open_sources(device: &Device, left_out: &[u8]) -> Result<Vec<Source>, Failure
     }
     device.ask(Setup::set_configuration(configuration.value))?;
     let mut sources = Vec::new();
-    let mut failure = None;
+    let mut failures = Vec::new();
     for interface in inputs {
         if sources.len() == SOURCES_MAX {
             break;
@@ -161,16 +176,19 @@ fn open_sources(device: &Device, left_out: &[u8]) -> Result<Vec<Source>, Failure
             Ok(source) => sources.extend(source),
             Err(err) if Device::is_gone(&device.name) => return Err(err.into()),
             Err(err) => {
-                let number = interface.number;
-                libr9::report(&format!("{} interface {number}", device.name), err);
-                failure = Some(Failure { err, interface: Some(number), since: None });
+                failures.push((interface.number, err));
             }
         }
     }
-    match failure {
-        Some(failure) if sources.is_empty() => Err(failure),
-        _ => Ok(sources),
+    if sources.is_empty()
+        && let Some((number, err)) = failures.pop()
+    {
+        return Err(Failure { err, interface: Some(number), since: None });
     }
+    for (number, err) in failures {
+        libr9::report(&format!("{} interface {number}", device.name), err);
+    }
+    Ok(sources)
 }
 
 /// What the reports of `interface` mean, or nothing if it is no use to us.  One of the boot
@@ -202,13 +220,12 @@ fn report_map(device: &Device, interface: &Interface) -> Result<Option<ReportMap
 
 /// What `interface` says of its own reports.
 fn describe(device: &Device, interface: &Interface) -> Result<ReportMap, Error> {
-    let bad = "bad report descriptor";
-    let hid = interface.hid().map_err(|_| bad)?.ok_or(bad)?;
+    let hid = interface.hid().map_err(|_| BAD_DESCRIPTOR)?.ok_or(BAD_DESCRIPTOR)?;
     let len = hid.report_descriptor_len;
     let descriptor = device.ask(Setup::report_descriptor(interface.number, len))?;
     let what = format!("interface {} report", interface.number);
     crate::print_descriptor(&device.name, &what, &descriptor);
-    ReportMap::parse(&descriptor).map_err(|_| bad.into())
+    ReportMap::parse(&descriptor).map_err(|_| BAD_DESCRIPTOR.into())
 }
 
 /// An endpoint that reports keys or a pointer.
@@ -244,12 +261,7 @@ impl Source {
         let Some(map) = report_map(device, interface)? else { return Ok(None) };
         // Only changes are reported, unless the device refuses that.
         let _ = device.ask(Setup::set_idle(interface.number, 0, 0));
-        device.control(&format!("new {} intr r", endpoint.number))?;
-        let name = format!("{}.{}", device.name, endpoint.number);
-        let ctl = File::open(&format!("{USB}/{name}/ctl"), libr9::OWRITE)?;
-        ctl.write(format!("maxpkt {}", endpoint.max_packet_size).as_bytes())?;
-        ctl.write(format!("pollival {}", endpoint.interval).as_bytes())?;
-        let data = File::open(&format!("{USB}/{name}/data"), libr9::OREAD)?;
+        let (data, ctl) = device.open_endpoint(&endpoint)?;
         let max_packet_size = endpoint.max_packet_size;
         Ok(Some(Source { interface: interface.number, map, data, ctl, max_packet_size }))
     }

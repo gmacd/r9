@@ -363,6 +363,21 @@ SET_CONFIGURATION, and the driver adds an endpoint when it is first opened. Afte
 later SET_CONFIGURATION it drops all of them (the command with bit 9, DC), as the
 device's toggles start again. An endpoint that was refused is only not used.
 
+**Hubs** (4.3.3, 4.5.2, 4.6.7, 6.2.2). The fields are those of the slot context above. How they are
+used was written without the specification at hand, on 2026-12-29. **It isn't checked against its
+text**, nor by QEMU, whose hub has no translator:
+
+- The route has 4 bits for each hub on the way, the first in the lowest, with the hub's port.
+  Ports above 15 are said as 15.
+- A slow device behind a fast hub has the slot and port of the last fast hub on its way,
+  whatever slow hubs come after that, and the multiple translators bit if that hub uses one for each
+  port. A fast device has none of that.
+- A hub's own slot gets the hub bit and the number of ports, and at high speed the
+  multiple translators bit and the think time, 0 to 3 for 8 to 32 bit times, all 0 at other speeds.
+  **r9** says so with a Configure Endpoint that adds only the slot, before anything behind the
+  hub is addressed, and repeats it in each later Configure Endpoint.
+- **r9** disables the slots behind a hub before the hub's own.
+
 **High speed**: bits 12:11 of `wMaxPacketSize`, the further transactions, are the burst of
 the context. **r9** serves none, so it is 0.
 
