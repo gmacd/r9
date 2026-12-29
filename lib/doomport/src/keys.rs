@@ -27,12 +27,14 @@ const ENTER: u8 = 13;
 #[derive(Debug, Default)]
 pub struct Keys {
     down: Vec<u8>,
+    /// Those of them that the game doesn't know of, as they went down before.
+    untold: Vec<u8>,
     has_begun: bool,
 }
 
 impl Keys {
     pub const fn new() -> Keys {
-        Keys { down: Vec::new(), has_begun: false }
+        Keys { down: Vec::new(), untold: Vec::new(), has_begun: false }
     }
 
     /// Give `tell` what `messages` change, each of which ends in a zero byte.
@@ -50,13 +52,17 @@ impl Keys {
             let is_told = self.has_begun || *kind == b'k';
             self.has_begun = true;
             let before = core::mem::replace(&mut self.down, down);
-            if is_told {
-                for key in before.iter().filter(|key| !self.down.contains(key)) {
+            if !is_told {
+                self.untold.clone_from(&self.down);
+            } else {
+                let is_known = |key: &&u8| !self.untold.contains(key);
+                for key in before.iter().filter(|key| !self.down.contains(key)).filter(is_known) {
                     tell(Change { is_down: false, key: *key });
                 }
                 for key in self.down.iter().filter(|key| !before.contains(key)) {
                     tell(Change { is_down: true, key: *key });
                 }
+                self.untold.retain(|key| self.down.contains(key));
             }
         }
     }
@@ -130,7 +136,8 @@ mod tests {
         let mut keys = Keys::new();
         assert_eq!(changes(&mut keys, "K\n\0"), []);
         assert_eq!(changes(&mut keys, "k\n \0"), [('+', USE)]);
-        assert_eq!(changes(&mut keys, "K\0"), [('-', ENTER), ('-', USE)]);
+        assert_eq!(changes(&mut keys, "K\0"), [('-', USE)]);
+        assert_eq!(changes(&mut keys, "k\n\0K\0"), [('+', ENTER), ('-', ENTER)]);
     }
 
     #[test]

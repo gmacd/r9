@@ -1,5 +1,6 @@
 main9: started
 sound: over HDMI, port 0
 init: starting rc
+listed interfaces
 timed 5026 gametics in 
 I_InitGraphics: Auto-scaling factor

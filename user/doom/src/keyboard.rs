@@ -3,15 +3,19 @@
 //! A read of `/dev/kbd` waits for a key, and a program has one thread.  So there are three
 //! processes: one reads the keys and leaves them in memory that the game shares, the second is the
 //! game, and the first of all waits until the game has ended, however it does, and ends the reader.
-//! The console has the keyboard again then.
+//! The console has the keyboard again then.  If the first is killed, which is the one that a shell
+//! knows, the reader ends the game and itself.
 
 use alloc::format;
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use doomport::keys::{Change, Keys};
 use libr9::{Error, File, Forked};
 
 const KEYBOARD: &str = "/dev/kbd";
+
+/// How often the reader looks for the first process.
+const LOOK_MS: u64 = 1000;
 
 /// The changes that can wait for the game.  A power of 2.
 const LEN: usize = 256;
@@ -21,6 +25,8 @@ const LEN: usize = 256;
 pub struct Queue {
     added: AtomicU32,
     taken: AtomicU32,
+    /// The process that is the game, or 0.
+    game: AtomicU64,
     changes: [AtomicU16; LEN],
 }
 
@@ -68,12 +74,16 @@ impl Queue {
 pub fn start() -> Result<&'static Queue, Error> {
     const CHILD: u64 = libr9::RFPROC | libr9::RFFDG;
     let queue = Queue::new()?;
+    let first = libr9::own_pid()?;
     let reader = match libr9::fork(CHILD)? {
-        Forked::Child => read(queue),
+        Forked::Child => read(queue, first),
         Forked::Parent(pid) => pid,
     };
     let game = match libr9::fork(CHILD) {
-        Ok(Forked::Child) => return Ok(queue),
+        Ok(Forked::Child) => {
+            queue.game.store(libr9::own_pid()?, Ordering::Release);
+            return Ok(queue);
+        }
         Ok(Forked::Parent(pid)) => pid,
         Err(err) => {
             end(reader);
@@ -88,6 +98,8 @@ pub fn start() -> Result<&'static Queue, Error> {
         }
     };
     end(reader);
+    // Whoever comes next finds the keyboard closed.
+    while libr9::wait().is_ok_and(|child| child.pid != reader) {}
     libr9::exits(&status)
 }
 
@@ -97,13 +109,35 @@ fn end(pid: u64) {
         File::open(&format!("/proc/{pid}/ctl"), libr9::OWRITE).and_then(|ctl| ctl.write(b"kill"));
 }
 
-/// Read the keyboard for as long as it can be read.
-fn read(queue: &Queue) -> ! {
+/// Have the next look come, which ends a read that waits.
+fn on_note(note: &str) -> bool {
+    if note != "alarm" {
+        return false;
+    }
+    libr9::alarm(LOOK_MS);
+    true
+}
+
+/// Read the keyboard for as long as it can be read and the process `first` is there.
+fn read(queue: &Queue, first: u64) -> ! {
+    let first = format!("/proc/{first}");
+    if libr9::on_note(on_note) {
+        libr9::alarm(LOOK_MS);
+    }
     let mut messages = [0; 1024];
     let mut keys = Keys::new();
     let read = File::open(KEYBOARD, libr9::OREAD).and_then(|keyboard| {
         loop {
-            let len = keyboard.read(&mut messages)?;
+            let len = match keyboard.read(&mut messages) {
+                Err(err) if err == "interrupted" => {
+                    if libr9::path_stat(&first).is_err() {
+                        end(queue.game.load(Ordering::Acquire));
+                        libr9::exits("");
+                    }
+                    continue;
+                }
+                read => read?,
+            };
             keys.read(&messages[..len], &mut |change| queue.add(change));
         }
     });

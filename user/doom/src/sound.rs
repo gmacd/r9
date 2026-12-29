@@ -145,21 +145,25 @@ impl Sound {
         }
         self.audio.write(&self.bytes)
     }
+}
 
-    fn effect(&mut self, lump: c_int) -> Option<Rc<Effect>> {
-        let read = || {
-            // SAFETY: the game has a lump of this number and gives its bytes, which stay until
-            // they are released.
-            unsafe {
-                let len = W_LumpLength(lump as c_uint) as usize;
-                let bytes = core::slice::from_raw_parts(W_CacheLumpNum(lump, STATIC), len);
-                let effect = Effect::parse(bytes).map(Rc::new);
-                W_ReleaseLumpNum(lump);
-                effect
-            }
-        };
-        self.effects.entry(lump).or_insert_with(read).clone()
+/// The effect of the lump, which is read once.  Nothing is borrowed while the game reads it, as it
+/// ends the sound and itself if it can't.
+fn effect(lump: c_int) -> Option<Rc<Effect>> {
+    if let Some(known) = with(|sound| sound.effects.get(&lump).cloned())? {
+        return known;
     }
+    // SAFETY: the game has a lump of this number and gives its bytes, which stay until they are
+    // released.
+    let effect = unsafe {
+        let len = W_LumpLength(lump as c_uint) as usize;
+        let bytes = core::slice::from_raw_parts(W_CacheLumpNum(lump, STATIC), len);
+        let effect = Effect::parse(bytes).map(Rc::new);
+        W_ReleaseLumpNum(lump);
+        effect
+    };
+    with(|sound| sound.effects.insert(lump, effect.clone()));
+    effect
 }
 
 /// Take the machine's sound.  Without it the game goes on in silence.
@@ -218,9 +222,8 @@ unsafe extern "C" fn start(
 ) -> c_int {
     // SAFETY: the caller's.
     let lump = unsafe { (*info).lump };
-    let is_started = with(|sound| {
-        let effect = sound.effect(lump);
-        effect.is_some_and(|effect| sound.mixer.start(channel as usize, effect, volume, place))
+    let is_started = effect(lump).and_then(|effect| {
+        with(|sound| sound.mixer.start(channel as usize, effect, volume, place))
     });
     if is_started == Some(true) { channel } else { -1 }
 }
