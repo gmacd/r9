@@ -12,9 +12,9 @@
 //! - **A script**: when the middle or the right button goes down where no program reads the
 //!   mouse, a read of the private file `start` says which button, the number of the press, and
 //!   which window.  What the mouse does from the press on is kept for [`KEEP_MS`], and is
-//!   given to the popup that comes by then with that number.  No other can come meanwhile.  It
+//!   given to the popup that comes by then, unless that has the number of another press.  It
 //!   is dropped when the time is over, when a question is asked, and when `none` is written to
-//!   `start`.
+//!   `start`.  While that question waits, a popup with the number of the press cannot come.
 //!
 //! No timer is needed for that: only a request can tell whether the time is over, so it is
 //! enough to look at the clock at each.
@@ -115,6 +115,8 @@ pub(crate) struct Hand {
     starter: Option<u16>,
     /// The number of the last press that a script is for.
     last_press: u32,
+    /// The number of the last press that was dropped for a question.
+    dropped: Option<u32>,
 }
 
 impl Hand {
@@ -129,6 +131,7 @@ impl Hand {
             has_starter: false,
             starter: None,
             last_press: 0,
+            dropped: None,
         }
     }
 
@@ -277,12 +280,15 @@ impl Hand {
 
     /// Where the press was that a popup is for, if it is for one.  Its middle goes there, so that
     /// a quick click is in it wherever the mouse is by then.  While a press is kept, a popup
-    /// that is not for its `number` is an error: a script whose time is over must not get what
-    /// is for the next.
+    /// with the `number` of another is an error: a script whose time is over must not get what
+    /// is for the next.  So is one for a press that was dropped for the question that waits.
     pub fn press_place(&self, number: Option<u32>) -> Result<Option<(i32, i32)>, &'static str> {
         match self.grip {
-            Grip::Kept { number: kept, .. } if number != Some(kept) => Err(ERR_PRESS),
+            Grip::Kept { number: kept, .. } if number.is_some_and(|n| n != kept) => Err(ERR_PRESS),
             Grip::Kept { at, .. } => Ok(Some(at)),
+            _ if self.asking.is_some() && number.is_some() && number == self.dropped => {
+                Err(ERR_PRESS)
+            }
             _ => Ok(None),
         }
     }
@@ -364,7 +370,8 @@ impl Hand {
         }
         asked.read = Some(Read { tag, offset, count });
         self.asking.get_or_insert(question);
-        if matches!(self.grip, Grip::Kept { .. }) {
+        if let Grip::Kept { number, .. } = self.grip {
+            self.dropped = Some(number);
             self.let_go();
         }
         Ok(false)

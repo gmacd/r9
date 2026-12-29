@@ -621,6 +621,35 @@ fn a_question_ends_the_keeping_of_a_press() {
 }
 
 #[test]
+fn a_popup_without_a_number_takes_the_press() {
+    let mut client = with_starter();
+    drag(&mut client, &[(100, 90, 4), (100, 90, 0), (12, 33, 0)]);
+    let root = client.attach("new -m -r 0 0 20 20").unwrap();
+    assert_eq!(client.get(root, "wctl").unwrap(), "90 80 20 20 visible\n");
+    let mouse = client.open(root, "mouse", OREAD).unwrap();
+    assert_eq!(client.drain(mouse), ["10 10 4", "10 10 0", "-78 -47 0"]);
+}
+
+/// The script of the press runs already, and its popup would be above what is asked.
+#[test]
+fn a_popup_does_not_come_over_the_question_that_dropped_its_press() {
+    for name in ["sweep", "pick"] {
+        let mut client = with_starter();
+        with_inputs(&mut client, 10);
+        drag(&mut client, &[(100, 90, 4), (100, 90, 0)]);
+        ask(&mut client, name, 7);
+        let refused = client.attach("new -m -p 1 -r 0 0 20 20").unwrap_err();
+        assert_eq!(refused, "popup is not for the last press");
+        let wanted = if name == "sweep" { "12 33 20 20\n" } else { "1\n" };
+        let to = if name == "sweep" { (31, 52, 0) } else { (13, 33, 0) };
+        assert_eq!(drag(&mut client, &[(12, 33, 4), to]), [say(7, wanted)]);
+        client
+            .attach("new -m -p 1 -r 0 0 20 20")
+            .expect("a script that has its answer has no menu");
+    }
+}
+
+#[test]
 fn a_late_popup_does_not_take_the_next_press() {
     let mut client = with_starter();
     client.point(20, 90, 4);
@@ -628,7 +657,7 @@ fn a_late_popup_does_not_take_the_next_press() {
     client.server.set_time(1000 + KEEP_MS);
     assert!(client.start_read(START_TAG, START).is_empty());
     assert_eq!(client.point(100, 90, 2), told("2 2\n"));
-    for late in ["new -p 1 -m", "new -m", "new -m -p 3"] {
+    for late in ["new -p 1 -m", "new -m -p 3"] {
         let refused = client.attach(late).unwrap_err();
         assert_eq!(refused, "popup is not for the last press", "{late}");
     }
@@ -701,8 +730,8 @@ struct Opened {
 fn do_anything(client: &mut Client, opened: &mut Opened, all: u32, tag: u16, random: &mut Random) {
     match random.below(16) {
         0 | 1 => {
-            let press = random.below(4);
-            if let Ok(root) = client.attach(&format!("new -m -p {press} -r 0 0 20 20")) {
+            let press = ["", "-p 0 ", "-p 1 ", "-p 2 ", "-p 3 "][random.below(5)];
+            if let Ok(root) = client.attach(&format!("new -m {press}-r 0 0 20 20")) {
                 opened.popup = Some(root);
                 opened.mouse = None;
             }

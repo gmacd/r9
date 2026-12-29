@@ -10,7 +10,7 @@ use crate::{Error, File, MBEFORE, MREPL, ORDWR, OREAD, last_error};
 pub const PIXEL_LEN: usize = 4;
 
 /// The variable that a script has which `wsys` starts for a press of a button: its number.
-pub const PRESS: &str = "press";
+pub const PRESS: &str = "wsyspress";
 
 /// The sizes of the screen.
 #[derive(Clone, Copy)]
@@ -57,14 +57,12 @@ pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
 }
 
 /// The option that says which press of a button a window for a menu is for, if this program is
-/// of a script that was started for one.
+/// of a script that was started for one.  Anything but a number in the variable is ignored.
 fn press() -> String {
     let mut number = [0; 12];
     let number = crate::getenv(PRESS, &mut number).unwrap_or(b"");
-    match core::str::from_utf8(number) {
-        Ok(number) if !number.is_empty() => alloc::format!("-p {number} "),
-        _ => String::new(),
-    }
+    let number = core::str::from_utf8(number).ok().and_then(|number| number.parse::<u32>().ok());
+    number.map_or(String::new(), |number| alloc::format!("-p {number} "))
 }
 
 /// What `ctl`, which is `/dev/fbctl`, says: the screen, and where in its memory
