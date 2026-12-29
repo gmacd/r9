@@ -198,7 +198,7 @@ fn await_halting() {
     let end = libr9::nsec() + HALTING_LIMIT;
     let is_there = |slot: &AtomicU64| {
         let pid = slot.load(Ordering::Relaxed);
-        pid != 0 && libr9::process(pid).is_ok_and(|process| process.is_some())
+        pid != 0 && !matches!(libr9::process(pid), Ok(None))
     };
     while HALTING.iter().any(is_there) && libr9::nsec() < end {
         libr9::sleep(10);
