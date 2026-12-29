@@ -15,6 +15,9 @@
 //! one where something was selected or typed last.  What a command writes to its standard error
 //! always goes to `+Errors`.
 //!
+//! `Edit` runs programs too, on the range that it is given instead of the selection, as
+//! [`edit`](crate::edit) says.  All below holds for these.
+//!
 //! # What acme(1) says, and what was chosen
 //!
 //! - `$%` is the name of the window, and `$winid` its number, for commands in a
@@ -135,6 +138,20 @@ struct Command {
     tails: [Tail; 2],
 }
 
+/// A command that is to be run.
+pub(crate) struct Job<'a> {
+    /// `|`, `<` or `>`, if it is for a range.
+    pub first: Option<u8>,
+    /// What is for the shell, and what is added to it.
+    pub text: &'a [u8],
+    pub argument: Option<&'a Piece>,
+    /// The window that it was written in.
+    pub own: Option<WindowId>,
+    /// The body that it is for, and the range there.
+    pub on: Option<(TextId, Range<usize>)>,
+    pub dir: &'a str,
+}
+
 /// The commands that run, and what is to be done for them.
 #[derive(Default)]
 pub(crate) struct Commands {
@@ -166,12 +183,19 @@ impl Session {
         window: Option<WindowId>,
         dir: &str,
     ) {
-        let argument = argument.filter(|argument| !argument.bytes.trim_ascii().is_empty());
         let text = piece.bytes.trim_ascii();
         let (first, text) = match text {
             [first @ (b'|' | b'<' | b'>'), rest @ ..] => (Some(*first), rest.trim_ascii_start()),
             _ => (None, text),
         };
+        let body = window.map(TextId::Body);
+        let on = body.and_then(|body| Some((body, self.editor.selection(body).ok()?)));
+        self.launch(Job { first, text, argument, own: piece.text.window(), on, dir });
+    }
+
+    /// Run a command, and say so if that can't be done.  One without a name is nothing.
+    pub(crate) fn launch(&mut self, job: Job) {
+        let Job { first, text, dir, .. } = job;
         let name = text.split(u8::is_ascii_whitespace).next().unwrap_or_default();
         if name.is_empty() {
             return;
@@ -192,23 +216,15 @@ impl Session {
             tails: Default::default(),
         };
         let name = command.name.clone();
-        let own = piece.text.window();
-        let started = line(text, argument)
-            .and_then(|line| self.try_start(command, first, &line, own, argument, window));
-        if let Err(why) = started {
+        if let Err(why) = self.try_start(command, job) {
             self.say(dir, &format!("{name}: {why}\n"));
         }
     }
 
-    fn try_start(
-        &mut self,
-        mut command: Command,
-        first: Option<u8>,
-        line: &str,
-        own: Option<WindowId>,
-        argument: Option<&Piece>,
-        window: Option<WindowId>,
-    ) -> Result<(), Reason> {
+    fn try_start(&mut self, mut command: Command, job: Job) -> Result<(), Reason> {
+        let Job { first, text, argument, own, on, .. } = job;
+        let argument = argument.filter(|argument| !argument.bytes.trim_ascii().is_empty());
+        let line = line(text, argument)?;
         let pipes = self.commands.list.iter().map(|command| command.pipes).sum::<usize>();
         if self.commands.list.len() >= MOST || pipes + command.pipes > PIPES_MAX {
             return Err("too many commands run already".into());
@@ -217,10 +233,7 @@ impl Session {
         let number = own.map_or(String::new(), |id| format!("{}", id.0));
         let place = argument.and_then(|piece| self.place(piece)).unwrap_or_default();
         let selection = match first {
-            Some(_) => {
-                let body = TextId::Body(window.ok_or("no window")?);
-                Some((body, self.editor.selection(body)?))
-            }
+            Some(_) => Some(on.ok_or("no window")?),
             None => None,
         };
         let is_collected = matches!(first, Some(b'|' | b'<'));
@@ -233,7 +246,7 @@ impl Session {
         let request = Request {
             id: command.id,
             dir: &command.dir,
-            command: line,
+            command: &line,
             file: file.as_deref().unwrap_or_default(),
             window: number.as_bytes(),
             place: place.as_bytes(),

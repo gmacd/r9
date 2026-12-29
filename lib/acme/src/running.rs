@@ -699,3 +699,111 @@ fn what_is_no_command_is_nothing() {
     }
     assert_eq!(user.errors(), "");
 }
+
+/// The range of an `Edit` is not the selection, which stays, also when the output comes.
+#[test]
+fn edit_runs_a_program_on_its_range() {
+    for (first, is_read, is_written) in [("|", true, true), ("<", false, true), (">", true, false)]
+    {
+        let mut user = User::new("x\nb\na\ny\n");
+        user.select("y");
+        let started = user.run(&format!("Edit 2,3 {first} sort -r"));
+        assert_eq!((started.dir.as_str(), started.command.as_str()), ("/w", "sort -r"));
+        assert_eq!(started.variables, ["/w/f", &format!("{}", user.window.0), ""]);
+        assert_eq!(started.input, is_read.then(|| "b\na\n".into()));
+        assert_eq!(started.is_collected, is_written);
+        assert_eq!(user.session.editor.selection(Body(user.window)), Ok(6..7));
+        user.tell(started.id, &[Report::Long, Report::Errors(b"hm\n")]);
+        assert!(user.said(Screen).ends_with("sort "));
+        user.finish(started.id, "sorted\n");
+        if is_written {
+            assert_eq!((user.body().as_str(), user.errors().as_str()), ("x\nsorted\ny\n", "hm\n"));
+            assert_eq!(user.session.editor.selection(Body(user.window)), Ok(9..10));
+            user.undo();
+        } else {
+            assert_eq!(user.errors(), "hm\nsorted\n");
+        }
+        assert_eq!(user.body(), "x\nb\na\ny\n");
+        assert!(!user.session.editor.is_unsaved(user.window).unwrap());
+    }
+}
+
+/// An empty range takes output, and the range that is the selection has it selected.
+#[test]
+fn edit_puts_output_into_the_text() {
+    let mut user = User::new("one\ntwo\n");
+    let id = user.run("Edit $<date").id;
+    user.finish(id, "today\n");
+    assert_eq!(user.body(), "one\ntwo\ntoday\n");
+    user.select("two\n");
+    let id = user.run("Edit |tr").id;
+    user.finish(id, "TWO!\n");
+    assert_eq!(user.body(), "one\nTWO!\ntoday\n");
+    assert_eq!(user.session.editor.selection(Body(user.window)), Ok(4..9));
+}
+
+#[test]
+fn edit_never_replaces_what_the_program_did_not_read() {
+    let stays = "sort: the selected text has changed; the text stays as it is; \
+                 the output is in /w/+Output\n";
+    for first in ["|", "<"] {
+        let mut user = User::new("b\na\ny\n");
+        let id = user.run(&format!("Edit 1,2{first}sort")).id;
+        user.session.editor.change(Body(user.window), 5..5, b"!").unwrap();
+        user.finish(id, "a\nb\n");
+        assert_eq!((user.body().as_str(), user.errors().as_str()), ("a\nb\ny!\n", ""));
+        let id = user.run(&format!("Edit 1,2{first}sort")).id;
+        user.session.editor.change(Body(user.window), 2..2, b"c").unwrap();
+        user.finish(id, "a\nb\n");
+        assert_eq!((user.body().as_str(), user.errors().as_str()), ("a\ncb\ny!\n", stays));
+        assert_eq!(user.window_said("/w/+Output"), "a\nb\n");
+    }
+}
+
+#[test]
+fn a_program_of_edit_that_fails_leaves_the_text() {
+    for first in ["|", "<", ">"] {
+        let mut user = User::new("text\n");
+        let id = user.run(&format!("Edit ,{first}no")).id;
+        user.tell(id, &[Report::Output(b"part"), Report::Ended("bad"), Report::Gone]);
+        let id = user.run(&format!("Edit ,{first}slow")).id;
+        user.tell(id, &[Report::Started(9)]);
+        user.sweep(Screen, "Kill slow", false);
+        assert_eq!(user.session.next_action(), Some(Action::Kill { pid: 9, is_forced: false }));
+        user.tell(id, &[Report::Ended("kill"), Report::Gone]);
+        assert_eq!(user.body(), "text\n");
+        let is_written = first != ">";
+        assert_eq!(user.window_said("/w/+Output"), if is_written { "part" } else { "" });
+        let errors = user.errors();
+        assert!(errors.contains("no: exit status: bad"), "{errors}");
+        assert!(errors.contains("slow: killed"), "{errors}");
+    }
+}
+
+/// The commands of `Edit` and others have one limit.
+#[test]
+fn edit_has_the_limits_of_other_commands() {
+    let mut user = User::new("text\n");
+    let mut count = 0;
+    while user.errors().is_empty() {
+        user.sweep(Tag(user.window), "Edit ,|sort", false);
+        count += usize::from(user.started().is_some());
+    }
+    assert_eq!((count, user.errors().as_str()), (4, "sort: too many commands run already\n"));
+    user.sweep(Tag(user.window), "Edit |sort\nd", false);
+    assert!(user.started().is_none());
+}
+
+/// Commands from another text are for the window that `Edit` is in.
+#[test]
+fn a_program_of_edit_can_be_an_argument() {
+    let mut user = User::new("b\na\n");
+    let scratch = user.session.editor.open(b"/s/x", b",|sort".to_vec(), Side::Active).unwrap();
+    user.session.editor.select(Body(scratch), 0..6).unwrap();
+    user.sweep(Tag(user.window), "Edit", true);
+    let started = user.started().unwrap();
+    assert_eq!((started.command.as_str(), started.dir.as_str()), ("sort", "/w"));
+    assert_eq!(started.input.as_deref(), Some("b\na\n"));
+    user.finish(started.id, "a\nb\n");
+    assert_eq!(user.body(), "a\nb\n");
+}

@@ -20,6 +20,22 @@
 //! - `u` undoes changes of the window at hand only, whatever the same command did in others.
 //! - The mark that `k` sets stays at its text while that is changed, and goes with the window.
 //!
+//! # Programs
+//!
+//! `|`, `<` and `>` with a program run that on the range, and else as [`commands`] has them for the
+//! selection: in the same directory, with the same variables and limits, and `Kill` ends them.
+//! `Edit` doesn't wait for the program, which has these consequences:
+//!
+//! - It is the only command of an `Edit`, as those after it could not see what it does.
+//! - The output comes later, by one change that one `Undo` takes back.  If the range has changed by
+//!   then, or the program fails, the text stays, and the output goes to `+Output`.
+//! - The selection stays what the user has selected.  Only if that is the range is the output
+//!   selected.
+//!
+//! [`commands`]: crate::commands
+//!
+//! # Errors
+//!
 //! After an error the texts are as before and so is what is seen of them, but `Redo` may be gone,
 //! and what files and windows had done to them stands, as [`sam`] says.
 //!
@@ -35,6 +51,7 @@ use command::path::PATH_MAX;
 use edittext::{Batch, Text};
 use sam::{FileCommand, Shell, Windows};
 
+use crate::commands::Job;
 use crate::editor::{Error, Piece, TextId, WindowId};
 use crate::names;
 use crate::pane::{Pane, Run};
@@ -69,6 +86,7 @@ impl Session {
         dir: &str,
         files: &mut impl Files,
     ) -> Result<(), Fault> {
+        let own = command.text.window();
         let command = command.bytes.trim_ascii_start();
         let name = command.iter().position(u8::is_ascii_whitespace).unwrap_or(command.len());
         let written = &command[name..];
@@ -103,18 +121,24 @@ impl Session {
             let what = if what.is_empty() { place } else { format!("{place}: {what}") };
             Fault { what, why, end }
         })?;
-        shell.map_or(Ok(()), |shell| self.edit_with(&shell, source, dir))
+        shell.map_or(Ok(()), |shell| self.edit_with(shell, source, own, dir))
     }
 
-    /// Run a program on a part of a body.
+    /// Run a program on a part of a body.  `own` is the window that `Edit` is in.
     fn edit_with(
         &mut self,
-        shell: &Shell<WindowId>,
+        shell: Shell<WindowId>,
         source: &[u8],
-        _dir: &str,
+        own: Option<WindowId>,
+        dir: &str,
     ) -> Result<(), Fault> {
-        let line = String::from_utf8_lossy(&source[shell.line.clone()]).into_owned();
-        Err(with(&format!("Edit: {}{line}", char::from(shell.first)))("not yet"))
+        let Shell { window, range, first, line } = shell;
+        if line.is_empty() {
+            return Err(with("Edit")(sam::Error::NoCommand.as_str()));
+        }
+        let on = Some((TextId::Body(window), range));
+        self.launch(Job { first: Some(first), text: &source[line], argument: None, own, on, dir });
+        Ok(())
     }
 
     /// Print whole lines in the window for messages.

@@ -8,9 +8,9 @@
 # and one in directories that are bound together stay where they are; keys that are typed after a
 # click while a file is saved go to the text that was clicked; button 3 at a line of grep opens the
 # file there, and three clicks at one word go to three places; Edit replaces and deletes all
-# matches, one Undo takes that back, and a loop that writes files ends; and no process of acme is left
-# after Exit, a kill of all or only the first, and when its window is deleted.  Commands run from
-# tags too: `ls` and `grep -n` print to a window, a selection is piped through a sort and that is
+# matches, one Undo takes that back, a loop that writes files ends, and programs that it runs sort
+# lines or read some; and no process of acme is left after Exit, a kill of all or only the first,
+# and when its window is deleted.  Commands run from tags too: `ls` and `grep -n` print to a window, a selection is piped through a sort and that is
 # undone, two on one selection don't both replace it, 200 KB go through `cat`, `$%` has the name of
 # the file, keys and Kill work while a command prints without end, also with `&`, no command is
 # left after Exit and a kill, and what one left behind doesn't keep the window.
@@ -136,7 +136,7 @@ type_text() {
     while [ -n "$rest" ]; do
         c=${rest%"${rest#?}"} rest=${rest#?} place=$((place + 1))
         case $c in
-        ' ') c=spc ;; -) c=minus ;; .) c=dot ;; /) c=slash ;;
+        ' ') c=spc ;; ,) c=comma ;; E) c=shift-e ;; -) c=minus ;; .) c=dot ;; /) c=slash ;;
         '|') c=shift-less ;; '<') c=shift-comma ;; '>') c=shift-dot ;;
         '$') c=shift-4 ;; %) c=shift-5 ;; '&') c=shift-7 ;;
         esac
@@ -380,6 +380,26 @@ shell "many=/n/disk/big; for(i in 1 2) many=(\$many \$many \$many \$many); echo 
 shell "fn many { cat \$many \$many \$many }; echo and^' more'" "and more"
 shell "fn runs { {for(i in /proc/*/args) {cat \$i; echo}} >[2]/dev/null | grep '^[^ ]*'^\$1 >/dev/null }; echo it^' looks'" "it looks"
 shell "rm -rf x y c g; {echo b; echo c; echo a} >a; echo there^' is text'" "there is text"
+# Edit has the lines sorted, and one Undo takes that back.  It sends two of them to wc, which prints to
+# a new window in the other column, or to a file.
+start a
+command "/tmp/t/a Del Snarf | Look " "Edit ,|sort" first
+wait_for "Edit ,|sort changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Undo Put" 74 Put
+until_shell "has a 'a b c'" "Edit ,|sort does not sort"
+run "/tmp/t/a Del Snarf Undo" 74 Undo
+wait_for "Undo changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Redo Put" 74 Put
+until_shell "has a 'b c a'" "one Undo leaves something of Edit ,|sort"
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff" 800,400,$blank
+command "/tmp/t/a Del Snarf Redo | Look " "Edit 2,3>wc"
+wait_for "Edit 2,3>wc prints nothing" has_pixels 1000,84,$tag 800,400,$body
+command "/tmp/t/a Del Snarf Redo | Look " "Edit 2,3>wc>../n"
+until_shell "has /tmp/n '2 2 4'" "Edit 2,3>wc has not read two lines"
+shell "has a 'b c a' && echo they^' are as before'" "they are as before"
+shell "kill acme | rc; echo pipers^' were killed'" "pipers were killed"
+until_shell gone "a kill leaves a process"
+
 start a
 # Whether the rows of the second column from the first on have text, or not, as each argument says.
 rows() {

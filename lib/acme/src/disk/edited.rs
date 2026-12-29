@@ -61,7 +61,9 @@ fn an_error_changes_nothing() {
         ("d\n/one/ c/x/\n/none/", "Edit: line 3: no match\n"),
         (",x/o/ m0", "Edit: the changes are not in order\n"),
         ("c/x/\n\nr none", "Edit: line 3: /d/none: file does not exist\n"),
-        ("|wc -l", "Edit: |wc -l: not yet\n"),
+        ("|", "Edit: command missing\n"),
+        ("d\n|wc", "Edit: line 2: a program can only be run by itself\n"),
+        ("/none/|wc", "Edit: no match\n"),
         ("q", "Edit: use Exit\n"),
         ("b none", "Edit: none: no such window\n"),
     ] {
