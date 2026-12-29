@@ -70,6 +70,14 @@ const OF_USER: u64 =
 /// The error of a mount whose server has ended.
 const HUNG_UP: &str = "mount connection closed";
 
+/// The errors of a file that one program has: that of the screen, and that of the mouse and keyboard.
+const IN_USE: [&str; 2] = ["file in use", "file is in use"];
+
+/// How often `wsys -i` tries to get such a file, and the pause between, in milliseconds.  The window
+/// system that has it may be about to end, or about to answer.
+const TRIES: usize = 20;
+const TRY_MS: u64 = 100;
+
 /// The least time between two frames, for a display that does not wait, and the time that
 /// programs get to draw after one, before the next is composed.
 const FRAME_NS: i64 = 16_000_000;
@@ -89,16 +97,18 @@ extern "C" fn main() {
     if flags.operands().next().is_some() {
         usage()
     }
-    let pixels = Pixels::open().unwrap_or_else(|err| {
+    let tries = if first.is_some() { TRIES } else { 1 };
+    let pixels = when_free(tries, || {
         if first.is_some() && runs_already() {
             libr9::exits("")
         }
-        libr9::fail("/dev/fb", err)
+        Pixels::open()
     });
+    let pixels = pixels.unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     if !pixels.is_shared() {
         libr9::fail("/dev/fb", "its memory cannot be attached".into())
     }
-    if let Err(err) = start(pixels, first) {
+    if let Err(err) = start(pixels, first, tries) {
         libr9::fail(POSTED, err)
     }
 }
@@ -106,6 +116,17 @@ extern "C" fn main() {
 /// Say how the command is used and exit.
 fn usage() -> ! {
     libr9::usage("wsys [-i program]")
+}
+
+/// Do `open`, and again if the file is in use, up to `tries` times.
+fn when_free<T>(tries: usize, mut open: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    for _ in 1..tries {
+        match open() {
+            Err(err) if IN_USE.contains(&err.as_str()) => libr9::sleep(TRY_MS),
+            result => return result,
+        };
+    }
+    open()
 }
 
 /// Whether a window system answers.
@@ -124,7 +145,7 @@ fn mount_posted() -> Result<(), Error> {
 /// `frame`.  The readers of input and the starter give up the screen, which they would keep for
 /// as long as they wait.  The private files are taken out of the name space again, whose copy
 /// the starter gets, which runs `first`.
-fn start(pixels: Pixels, first: Option<&str>) -> Result<(), Error> {
+fn start(pixels: Pixels, first: Option<&str>, tries: usize) -> Result<(), Error> {
     let (ours, theirs) = File::pipe()?;
     libr9::new_note_group()?;
     if let Forked::Child = libr9::fork(DETACHED)? {
@@ -137,7 +158,8 @@ fn start(pixels: Pixels, first: Option<&str>) -> Result<(), Error> {
     libr9::path_mount(&ours, "/mnt", libr9::MBEFORE, Some("private"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
     let notes = File::open("/mnt/notes", libr9::OREAD)?;
-    let inputs = [("/dev/mouse", "/mnt/mouse"), ("/dev/kbd", "/mnt/kbd")].map(open_input);
+    let inputs = [("/dev/mouse", "/mnt/mouse"), ("/dev/kbd", "/mnt/kbd")]
+        .map(|names| open_input(names, tries));
     let start = File::open("/mnt/start", libr9::ORDWR)?;
     libr9::path_unmount(Some("/mnt"), "/mnt")?;
     if inputs[0].is_some()
@@ -211,8 +233,8 @@ impl Reader {
 
 /// Open the file `from` of the machine's mouse or keyboard, and the server's file `to` for
 /// what it gives.  Without them the windows work, so an error is only reported.
-fn open_input((from, to): (&str, &str)) -> Option<(File, File)> {
-    let opened = File::open(from, libr9::OREAD)
+fn open_input((from, to): (&str, &str), tries: usize) -> Option<(File, File)> {
+    let opened = when_free(tries, || File::open(from, libr9::OREAD))
         .and_then(|input| Ok((input, File::open(to, libr9::OWRITE)?)));
     opened.map_err(|err| libr9::eprintln!("wsys: {from}: {err}")).ok()
 }
