@@ -578,9 +578,22 @@ shell "has a one && echo a^' is as it was'" "a is as it was"
 wait_for "the window is still there" has_pixels 500,400,304050
 echo "window -r 10 30 1000 700 acme -l &" >&4
 wait_for "acme -l doesn't show the text" has_pixels "16,84,$filled"
-shell "kill acme | sed 's/ctl/note/' | rc; echo that^' was killed'" "that was killed"
+go 200 300
+go 200 200
+type_keys v w
+shell "sleep 1; kill acme | sed 's/ctl/note/' | rc; echo that^' was killed'" "that was killed"
 until_shell gone "a kill leaves a process"
 shell "count=\`{ls \$home | grep 'acme.dump\.' | wc -l}; ~ \$count 2 && echo both^' are kept'" "both are kept"
+# The last is the newest by its number, whatever the times are, as some machines have no clock.
+shell "sleep 1; touch \$home/acme.dump.1.*; grep -l vw \$home/acme.dump.2.* && echo the^' second has more'" \
+    "the second has more"
+wait_for "the window is still there" has_pixels 500,400,304050
+echo "window -r 10 30 1000 700 acme -l &" >&4
+wait_for "acme -l doesn't show the text" has_pixels "16,84,$filled"
+shell "kill acme | sed 's/ctl/note/' | rc; echo it^' was killed'" "it was killed"
+until_shell gone "a kill leaves a process"
+shell "grep vw \$home/acme.dump.3.* >/dev/null && grep 'acme.dump.2.*: loaded' \$home/acme.dump.3.* >/dev/null && echo newest^' was loaded'" \
+    "newest was loaded"
 
 # Two that end at once lose neither's text, and acme -l says which of the two dumps it took.
 shell "rm -f \$home/acme.dump*; echo two >b; echo home^' is empty'" "home is empty"

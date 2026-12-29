@@ -6,6 +6,7 @@
 //! | Line | What follows | What |
 //! |---|---|---|
 //! | `acme dump 1` | | the first line, with the version |
+//! | `number N` | | one more than that of any dump before, in the home; without the line it is 0 |
 //! | `in LEN` | a path | the directory that names without one are in |
 //! | `tag FIXED START END LEN` | a text | a tag, and what is selected.  The editor writes the |
 //! | | | first `FIXED` bytes.  The first is that at the top, and one is after each column and window |
@@ -181,14 +182,23 @@ impl Write for Out<'_> {
     }
 }
 
+/// The bytes at the start of a dump that have its number.
+pub const START: usize = 64;
+
+/// The number of the dump that starts with these bytes, or 0.
+pub fn number(start: &[u8]) -> usize {
+    let mut reader = Reader(start.strip_prefix(HEAD).unwrap_or_default());
+    reader.line_if("number").ok().flatten().map_or(0, |[number]| number)
+}
+
 /// What the tag at the top is to say, and what is selected there.
 pub type TopTag = (Vec<u8>, Range<usize>);
 
 /// The state of `editor`, whose names are relative to the directory `dir`, with this tag at the
 /// top.  It is an error if that couldn't be read again.
-pub fn write(editor: &Editor, dir: &str, tag: &TopTag) -> Result<Vec<u8>, Reason> {
+pub fn write(editor: &Editor, dir: &str, tag: &TopTag, number: usize) -> Result<Vec<u8>, Reason> {
     let mut bytes = Vec::new();
-    write_to(editor, dir, tag, &mut |piece| {
+    write_to(editor, dir, tag, number, &mut |piece| {
         bytes.try_reserve(piece.len()).map_err(|_| ERR_NOMEM)?;
         bytes.extend_from_slice(piece);
         Ok(())
@@ -211,6 +221,7 @@ pub fn write_to(
     editor: &Editor,
     dir: &str,
     (tag, selection): &TopTag,
+    number: usize,
     put: &mut Put,
 ) -> Result<(), Reason> {
     let desk = &editor.desk;
@@ -219,6 +230,7 @@ pub fn write_to(
     let mut numbers: Vec<BodyId> = Vec::new();
     numbers.try_reserve_exact(desk.windows().count()).map_err(|_| ERR_NOMEM)?;
     out.add(HEAD)?;
+    out.line(format_args!("number {number}"))?;
     out.line(format_args!("in {}", dir.len()))?;
     out.text([dir.as_bytes(), b""])?;
     out.tag([tag, b""], 0, selection.clone())?;
@@ -331,6 +343,7 @@ fn is_first(first: usize, count: usize) -> bool {
 impl<'a> Dump<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Dump<'a>, Reason> {
         let mut reader = Reader(bytes.strip_prefix(HEAD).ok_or(DAMAGED)?);
+        reader.line_if::<1>("number")?;
         let [len] = reader.line("in")?;
         let dir = core::str::from_utf8(reader.bytes(len)?).map_err(|_| DAMAGED)?;
         if !dir.starts_with(['/', '#']) || dir.contains(char::is_control) || len > PATH_MAX {

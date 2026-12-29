@@ -50,6 +50,9 @@ impl Files for NoFiles {
     fn pid(&mut self) -> u64 {
         1
     }
+    fn start(&mut self, _: &str, _: &mut [u8]) -> Result<usize, Reason> {
+        Err(NONE.into())
+    }
     fn write_by(&mut self, _: &str, _: u32, _: &mut Give) -> Result<(), Reason> {
         Err(NONE.into())
     }
@@ -894,7 +897,7 @@ fn commands_go_on_after_a_load() {
     let (tag, selection) = user.session.lasting_tag().unwrap();
     assert_eq!(tag, (plain.clone() + "mine").as_bytes());
     assert_eq!(selection, plain.len()..plain.len() + 2);
-    let bytes = crate::dump::write(&user.session.editor, "/d", &(tag, selection)).unwrap();
+    let bytes = crate::dump::write(&user.session.editor, "/d", &(tag, selection), 0).unwrap();
     let mut last_id = 100;
     let dump = crate::dump::Dump::parse(&bytes).unwrap();
     let desk = dump.build(&mut last_id, |_, _, _| Ok(b"other\n".to_vec())).unwrap();

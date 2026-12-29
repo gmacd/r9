@@ -26,6 +26,8 @@ struct File {
     id: u64,
     version: u32,
     mode: u32,
+    /// When it was changed last, in seconds.
+    mtime: u32,
     bytes: Vec<u8>,
 }
 
@@ -62,8 +64,8 @@ struct Disk {
     asked: Vec<String>,
     /// The number of the program.
     pid: u64,
-    /// When files were changed last, if that matters.
-    mtimes: BTreeMap<String, u32>,
+    /// The time in seconds that new files get.
+    clock: u32,
     /// The time, and how long each step takes.
     now: u64,
     pace: u64,
@@ -89,9 +91,10 @@ impl Disk {
         self.last_id += 1;
         let mode = if path.ends_with('/') { mode | DMDIR } else { mode };
         let path = path.strip_suffix('/').filter(|path| !path.is_empty()).unwrap_or(path);
-        let new = File { id: self.last_id, version: 0, mode, bytes: vec![] };
+        let new = File { id: self.last_id, version: 0, mode, mtime: 0, bytes: vec![] };
         let file = self.files.entry(path.into()).or_insert(new);
         file.version += 1;
+        file.mtime = self.clock;
         file.bytes = bytes.to_vec();
     }
 
@@ -138,8 +141,7 @@ impl Disk {
         let ty = self.device.unwrap_or(b'M').into();
         let file = self.file(path)?;
         let qid = Qid { path: file.id, version: file.version, ty: (file.mode >> 24) as u8 };
-        let (mode, length) = (file.mode, file.bytes.len() as u64);
-        let mtime = self.mtimes.get(path).copied().unwrap_or(u32::MAX);
+        let (mode, mtime, length) = (file.mode, file.mtime, file.bytes.len() as u64);
         let stat = Stat { ty, qid, mode, mtime, length, name: split(path).1, ..Stat::unchanged() };
         Ok(OwnedStat::from(&stat))
     }
@@ -246,6 +248,14 @@ impl Files for Disk {
 
     fn pid(&mut self) -> u64 {
         self.pid
+    }
+
+    fn start(&mut self, path: &str, to: &mut [u8]) -> Result<usize, Reason> {
+        self.act("read", path)?;
+        let bytes = &self.file(path)?.bytes;
+        let len = bytes.len().min(to.len());
+        to[..len].copy_from_slice(&bytes[..len]);
+        Ok(len)
     }
 
     fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason> {

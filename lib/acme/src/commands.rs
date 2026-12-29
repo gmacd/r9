@@ -593,7 +593,7 @@ impl Session {
 
     /// The window for messages of the directory `dir`, which is brought in sight if this
     /// `is_news`.
-    fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
+    pub(crate) fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
         let name = names::of_directory(dir) + names::ERRORS;
         let mut ids: Vec<_> = self.editor.windows().collect();
         ids.retain(|&id| {

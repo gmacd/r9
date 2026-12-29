@@ -7,7 +7,7 @@ use acme::{Editor, Files, Give, Rect, Surface};
 use libr9::screen::Pixels;
 use libr9::{Dir, ERR_NOMEM, Error, File, OwnedStat, Stat};
 
-use crate::processes::end_alarm;
+use crate::processes::{begin_alarm, end_alarm};
 
 /// The most bytes that a text is read of, as some files have no end.
 const LARGEST: usize = 256 << 20;
@@ -82,7 +82,7 @@ impl Files for Disk {
         let mut bytes = Vec::new();
         let mut block = [0; BLOCK];
         loop {
-            libr9::alarm(PATIENCE);
+            begin_alarm(PATIENCE);
             let read = file.read(&mut block);
             end_alarm();
             let len = match read {
@@ -98,6 +98,15 @@ impl Files for Disk {
             bytes.try_reserve(len).map_err(|_| ERR_NOMEM)?;
             bytes.extend_from_slice(&block[..len]);
         }
+    }
+
+    /// It waits like [`read`](Files::read).
+    fn start(&mut self, path: &str, to: &mut [u8]) -> Result<usize, Error> {
+        let file = File::open(path, libr9::OREAD)?;
+        begin_alarm(PATIENCE);
+        let read = file.read(to);
+        end_alarm();
+        read
     }
 
     fn list(

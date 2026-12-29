@@ -61,9 +61,9 @@
 //!   name back.
 //!
 //! The new file is called `file.~PID.N`, with the number of the program and the first `N` that no
-//! file has, so nothing is written over.  One is left behind when it can't be removed, or the
-//! program is ended in the middle by what it can't catch, or the power goes, and nobody takes it
-//! away.
+//! file has, so nothing is written over.  One is left behind when it can't be removed, which is
+//! said, or the program is ended in the middle by what it can't catch, or the power goes, and
+//! nobody takes it away.
 //!
 //! The message says which of them it is, and the text counts as unsaved.
 //!
@@ -103,14 +103,18 @@
 //!
 //! When the window goes, or the program is told to end by a note, and a text isn't saved, it writes
 //! a dump too: [`Session::rescue`].  The manual has that in `$home/acme.dump`, but here that is
-//! only written by `Dump`.  Each such end makes a new file `$home/acme.dump.PID.N`, so that many
+//! only written by `Dump`.  Each such end makes a new file `$home/acme.dump.N.PID`, so that many
 //! programs that end at once don't write over another's, nor over an older one.  It is in `/tmp`,
 //! which is gone when the power is, only if `$home` can't be written, and what is said names the
 //! reason.  A part that was written before an error stays.
 //!
-//! `acme -l` without a file takes the newest of all these in `$home` that is whole, by the times of
-//! the files, and says which others there are: [`Session::restore_newest`].  The times are only as
-//! good as the machine's clock.  Nobody removes the files but the user.
+//! `N` is one more than the highest number that a dump in `$home` has.  The file of `Dump` has one
+//! too, on its second line, which is counted in the same way.  So the newest is known without a
+//! clock, as some machines have none.  Programs that end at once may take the same number.
+//!
+//! `acme -l` without a file takes the dump in `$home` with the highest number that is whole.  The
+//! last line in `+Errors` names it, after some of the others: [`Session::restore_newest`].  Nobody
+//! removes the files but the user.
 //!
 //! `Load` reads up to 1000 windows and 256 MB.  `Dump` writes no more, and what is written at the
 //! end may be more, and then it is said that it is too large for `Load`.
@@ -156,8 +160,14 @@ const NEW_MODE: u32 = 0o666;
 /// Those of a new dump, which may have any text in it.
 const DUMP_MODE: u32 = 0o600;
 
-/// The most files with a number at their end that differ only in that.
+/// The most names for a new file that are tried.
 const NUMBER_MAX: usize = 9999;
+
+/// What no number of a dump reaches.
+const LAST: usize = usize::MAX / 2;
+
+/// The most other dumps that are looked at and named when the newest is loaded.
+const SHOWN: usize = 10;
 
 /// How often something is tried that a note ends.
 const TRIES: usize = 20;
@@ -208,6 +218,8 @@ pub trait Files {
     fn now(&mut self) -> u64;
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason>;
+    /// Read as much of the start of a file as `to` has room for, and return how much that is.
+    fn start(&mut self, path: &str, to: &mut [u8]) -> Result<usize, Reason>;
     /// Give `each` the name of everything in a directory, and whether it is one.
     fn list(
         &mut self,
@@ -321,12 +333,14 @@ fn told(path: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String
     Some(format!("{path}: {said}\n"))
 }
 
-/// The first path that nothing has of `stem` with a number at its end.
-fn free(stem: &str, files: &mut impl Files) -> Result<String, Reason> {
-    for number in 1..=NUMBER_MAX {
-        let path = format!("{stem}.{number}");
+/// The first of these numbers with a path that nothing has.
+fn free(
+    paths: impl Iterator<Item = (usize, String)>,
+    files: &mut impl Files,
+) -> Result<(usize, String), Reason> {
+    for (number, path) in paths {
         if patiently(|| stat(&path, files))?.is_none() {
-            return Ok(path);
+            return Ok((number, path));
         }
     }
     Err("there are too many files like it".into())
@@ -334,7 +348,9 @@ fn free(stem: &str, files: &mut impl Files) -> Result<String, Reason> {
 
 /// The path for a new file beside `path`, which no other living program makes.
 fn beside(path: &str, files: &mut impl Files) -> Result<String, Reason> {
-    free(&format!("{path}.~{}", files.pid()), files)
+    let pid = files.pid();
+    let paths = (1..=NUMBER_MAX).map(|number| (number, format!("{path}.~{pid}.{number}")));
+    free(paths, files).map(|(_, path)| path)
 }
 
 /// Do `work` again while a note ends it.
@@ -348,15 +364,43 @@ fn patiently<T>(mut work: impl FnMut() -> Result<T, Reason>) -> Result<T, Reason
     work()
 }
 
-/// The numbers in the name of a dump that a program wrote as it ended, or none in that of `Dump`.
-/// Any other name has no order.
-fn order(name: &str) -> Option<Option<(u64, u64)>> {
-    let rest = name.strip_prefix(DUMP)?;
-    if rest.is_empty() {
-        return Some(None);
-    }
-    let (pid, number) = rest.strip_prefix('.')?.split_once('.')?;
-    Some(Some((pid.parse().ok()?, number.parse().ok()?)))
+/// The number in the name of a dump that a program wrote as it ended.
+fn numbered(name: &str) -> Option<usize> {
+    let (number, pid) = name.strip_prefix(DUMP)?.strip_prefix('.')?.split_once('.')?;
+    pid.parse::<u64>().ok()?;
+    number.parse().ok().filter(|&number| number < LAST)
+}
+
+/// The number of the dump `path` that `Dump` wrote, or 0 if it has none.
+fn number_inside(path: &str, files: &mut impl Files) -> usize {
+    let mut start = [0; dump::START];
+    let read = patiently(|| match stat(path, files)? {
+        Some(stat) if is_readable(&stat) => files.start(path, &mut start),
+        _ => Ok(0),
+    });
+    Some(dump::number(&start[..read.unwrap_or(0)])).filter(|&number| number < LAST).unwrap_or(0)
+}
+
+/// The number for a new dump, one more than the highest in the directory `dir`.  What can't be
+/// read there doesn't count.
+fn next_number(dir: &str, files: &mut impl Files) -> usize {
+    let mut highest = number_inside(&in_directory(dir, DUMP), files);
+    let _ = patiently(|| {
+        files.list(dir, &mut |name, _| {
+            highest = highest.max(numbered(name).unwrap_or(0));
+            Ok(())
+        })
+    });
+    highest + 1
+}
+
+fn in_directory(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+/// Whether it is a file with a text, and no directory or device.
+fn is_readable(stat: &OwnedStat) -> bool {
+    !stat.is_dir() && READABLE.iter().any(|&letter| stat.ty == letter.into())
 }
 
 impl From<Reason> for Unsaved {
@@ -630,7 +674,7 @@ impl Session {
             files.list(path, &mut |name, is_dir| listing.add(name, is_dir))?;
             return listing.text();
         }
-        if !READABLE.iter().any(|&letter| stat.ty == letter.into()) {
+        if !is_readable(stat) {
             return Err("is a device, and only files can be opened".into());
         }
         self.with_notice("Get", stat.length as usize, files, |_, files| files.read(path))
@@ -680,7 +724,7 @@ impl Session {
         let mark = self.editor.mark(id).map_err(with(&path))?;
         let len = self.editor.text(TextId::Body(id)).map_err(with(&path))?.len();
         let result = self.with_notice("Put", len, files, |session, files| {
-            session.save(Source::Body(id), &path, old.as_ref(), files)
+            session.save(Source::Body(id), &path, old.as_ref(), dir, files)
         });
         if let Err(Unsaved::Whole(why)) = result {
             return Err(with(&path)(why));
@@ -745,6 +789,7 @@ impl Session {
         source: Source,
         path: &str,
         old: Option<&OwnedStat>,
+        dir: &str,
         files: &mut impl Files,
     ) -> Result<Saved, Unsaved> {
         let new = beside(path, files);
@@ -770,7 +815,12 @@ impl Session {
         if let Ok(new) = &new
             && !matches!(result, Err(Unsaved::Aside(..) | Unsaved::Damaged(_, Some(_))))
         {
-            let _ = files.remove(new);
+            let removed = patiently(|| files.remove(new));
+            if let Err(why) = removed
+                && !matches!(patiently(|| stat(new, files)), Ok(None))
+            {
+                self.say(dir, &format!("{path}: the new file {new} is left: {why}\n"));
+            }
         }
         result
     }
@@ -870,7 +920,8 @@ impl Session {
             return Ok(None);
         }
         let tag = self.lasting_tag().unwrap_or_default();
-        let whole = dump::write(&self.editor, &self.dir, &tag).ok();
+        let number = next_number(&self.home, files);
+        let whole = dump::write(&self.editor, &self.dir, &tag, number).ok();
         let (mut faults, mut parts) = (String::new(), String::new());
         for dir in [&self.home[..], "/tmp"] {
             match self.rescue_in(dir, whole.as_deref(), &tag, &mut parts, files) {
@@ -898,16 +949,19 @@ impl Session {
         parts: &mut String,
         files: &mut impl Files,
     ) -> Result<(String, bool), Reason> {
-        let stem = format!("{}/{DUMP}.{}", dir.trim_end_matches('/'), files.pid());
+        let first = next_number(dir, files);
+        let pid = files.pid();
+        let paths = (first..first + NUMBER_MAX)
+            .map(|number| (number, in_directory(dir, &format!("{DUMP}.{number}.{pid}"))));
         let mut broken: Vec<String> = Vec::new();
         let result = patiently(|| {
-            let path = free(&stem, files)?;
+            let (number, path) = free(paths.clone(), files)?;
             let mut len = 0;
             let written = match whole {
                 Some(bytes) => files.write(&path, DUMP_MODE, [bytes, b""]),
                 None => files.write_by(&path, DUMP_MODE, &mut |put| {
                     len = 0;
-                    dump::write_to(&self.editor, &self.dir, tag, &mut |piece| {
+                    dump::write_to(&self.editor, &self.dir, tag, number, &mut |piece| {
                         len += piece.len();
                         put(piece)
                     })
@@ -931,44 +985,82 @@ impl Session {
         result
     }
 
-    /// Have the newest dump in the home in place of all, or the newest that is whole, and say which
-    /// it is and which others are there.
+    /// Have the dump in the home with the highest number that is whole in place of all.  The last
+    /// line that is said names it, and those before some of the others.
     pub fn restore_newest(&mut self, files: &mut impl Files) {
         let home = self.home.clone();
-        let mut names: Vec<String> = Vec::new();
+        let mut found: Vec<(usize, String)> = Vec::new();
+        let mut has_own = false;
         let listed = files.list(&home, &mut |name, is_dir| {
-            if !is_dir && order(name).is_some() {
-                names.push(name.into());
+            has_own |= name == DUMP && !is_dir;
+            if let Some(number) = numbered(name).filter(|_| !is_dir) {
+                found.push((number, in_directory(&home, name)));
             }
             Ok(())
         });
-        let mut faults: Vec<Fault> = listed.map_err(with(&home)).err().into_iter().collect();
-        let mut found = Vec::new();
-        for name in names {
-            let path = format!("{}/{name}", home.trim_end_matches('/'));
-            match files.stat(&path) {
-                Ok(stat) => found.push((stat.mtime, order(&name), path)),
-                Err(why) => faults.push(with(&path)(why)),
-            }
+        if has_own {
+            let path = in_directory(&home, DUMP);
+            found.push((number_inside(&path, files), path));
         }
         found.sort_unstable();
-        let mut paths: Vec<String> = found.into_iter().rev().map(|(.., path)| path).collect();
-        let dir = self.dir.clone();
-        let taken = paths.iter().position(|path| {
-            let result = self.load_dump(&dir, Some(path.as_bytes()), files);
-            result.map_err(|fault| faults.push(fault)).is_ok()
-        });
-        let dir = self.dir.clone();
-        let mut said = match taken.map(|at| paths.remove(at)) {
-            Some(path) => format!("{path}: loaded\n"),
+        let (mut others, mut more) = (String::new(), 0_usize);
+        let mut taken = None;
+        for (at, (number, path)) in found.iter().rev().enumerate() {
+            let result = if taken.is_none() {
+                self.load_dump("/", Some(path.as_bytes()), files)
+            } else if at <= SHOWN {
+                self.check_whole(path, files).map_err(with(path))
+            } else {
+                Ok(())
+            };
+            if result.is_ok() && taken.is_none() {
+                taken = Some((number, path));
+            } else if at >= SHOWN + usize::from(taken.is_some()) {
+                more += 1;
+            } else {
+                let why = result.err().map(|fault| format!(": {}{}", fault.why, fault.end));
+                others += &format!("{path}{}\n", why.unwrap_or_default());
+            }
+        }
+        let mut said = String::new();
+        if !others.is_empty() {
+            said = format!("other dumps, the newest first:\n{others}");
+        }
+        if more > 0 {
+            said += &format!("and {more} more\n");
+        }
+        if let Err(why) = listed {
+            said += &format!("{home}: {why}\n");
+        }
+        said += &match taken {
+            Some((number, path))
+                if found.iter().filter(|(other, _)| other == number).count() > 1 =>
+            {
+                format!("{path}: loaded, and there is another with its number\n")
+            }
+            Some((_, path)) => format!("{path}: loaded\n"),
             None => format!("{home}: no dump to load\n"),
         };
-        if !paths.is_empty() {
-            said += "other dumps, the newest first:\n";
-            paths.iter().for_each(|path| said += &format!("{path}\n"));
+        self.say_in_sight(&said);
+    }
+
+    /// Find out whether a file is a whole dump.
+    fn check_whole(&mut self, path: &str, files: &mut impl Files) -> Result<(), Reason> {
+        let stat = files.stat(path)?;
+        let bytes = self.load(path, &stat, files)?;
+        Dump::parse(&bytes).map(drop)
+    }
+
+    /// Say something about the editor's own directory, and have its end in sight, wherever a window
+    /// for that was.
+    fn say_in_sight(&mut self, text: &str) {
+        let dir = self.dir.clone();
+        self.say(&dir, text);
+        if let Ok(id) = self.errors_window(&dir, true) {
+            let body = TextId::Body(id);
+            let len = self.editor.text(body).map_or(0, |text| text.len());
+            let _ = self.editor.show(body, len);
         }
-        faults.into_iter().for_each(|fault| self.report(&dir, Err(fault)));
-        self.say(&dir, &said);
     }
 
     /// The path of the file for `Dump` and `Load`, which is called `name` in the directory `dir`.
@@ -990,9 +1082,10 @@ impl Session {
         let path = self.dump_path(dir, to)?;
         let old = self.check_dump(&path, files).map_err(with(&path))?;
         let tag = self.lasting_tag().map_err(with("Dump"))?;
-        let bytes = dump::write(&self.editor, &self.dir, &tag).map_err(with("Dump"))?;
+        let number = next_number(&self.home, files);
+        let bytes = dump::write(&self.editor, &self.dir, &tag, number).map_err(with("Dump"))?;
         let result = self.with_notice("Dump", bytes.len(), files, |session, files| {
-            session.save(Source::Dump(&bytes), &path, old.as_ref(), files)
+            session.save(Source::Dump(&bytes), &path, old.as_ref(), dir, files)
         });
         if let Some(said) = told(&path, result, "; the file is damaged") {
             self.say(dir, &said);

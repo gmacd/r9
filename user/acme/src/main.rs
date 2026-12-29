@@ -1,10 +1,11 @@
 //! An editor like Plan 9's `acme`: `acme [file ...]` in a window, or `window acme file ...`.
 //! It opens the files and directories, or the current directory, and ends with `Exit`.
 //! `acme -l file` begins with the state that `Dump` wrote to the file, and opens no others.  When
-//! that fails, a window says why, and there is no other.  `acme -l` takes the newest in `$home`.
+//! that fails, a window says why, and there is no other.  `acme -l` takes the newest in `$home`,
+//! which is that with the highest number.
 //!
 //! When the window is deleted or a note ends the program, and a text isn't saved, the state is
-//! written to a new file `$home/acme.dump.PID.N`, or to `/tmp` if that can't be done, and the
+//! written to a new file `$home/acme.dump.N.PID`, or to `/tmp` if that can't be done, and the
 //! console says so.  Nobody removes these files.
 //!
 //! `kill acme | rc` rescues nothing: it writes to the `ctl` of each process, which can't be caught.

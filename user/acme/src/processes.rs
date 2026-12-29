@@ -183,8 +183,18 @@ fn handle(note: &str) -> bool {
     note == libr9::NOTE_CLOSED_PIPE || programs::is_kept(note)
 }
 
-/// Have no alarm, or if one is to come again and again, the next.
+/// Have an alarm in `ms` milliseconds, unless that of a rescue is to come.
+pub fn begin_alarm(ms: u64) {
+    if !IS_RESCUING.load(Ordering::Relaxed) {
+        libr9::alarm(ms);
+    }
+}
+
+/// Have no alarm, or if one is to come again and again, the next.  That of a rescue stays.
 pub fn end_alarm() {
+    if IS_RESCUING.load(Ordering::Relaxed) {
+        return;
+    }
     let is_repeated = IS_TIMED.load(Ordering::Relaxed) || IS_TOLD.load(Ordering::Relaxed);
     libr9::alarm(if is_repeated { TICK.into() } else { 0 });
 }

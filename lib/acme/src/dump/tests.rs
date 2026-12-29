@@ -16,7 +16,7 @@ use crate::tests::{Random, rounds};
 fn dumped(editor: &Editor) -> Vec<u8> {
     let tag = editor.text(TextId::Screen).unwrap();
     let selection = editor.selection(TextId::Screen).unwrap();
-    write(editor, "/d", &(tag.slices(0..tag.len()).concat(), selection)).unwrap()
+    write(editor, "/d", &(tag.slices(0..tag.len()).concat(), selection), 0).unwrap()
 }
 
 /// The bytes of each text, in the order of a dump.
@@ -258,7 +258,7 @@ fn want_of_memory_is_an_error() {
     let whole = dumped(&p.editor);
     let is_done = |fails: usize| {
         let tag = (vec![], 0..0);
-        let written = with_allocations(fails, || write(&p.editor, "/d", &tag).map(drop));
+        let written = with_allocations(fails, || write(&p.editor, "/d", &tag, 0).map(drop));
         let built = with_allocations(fails, || {
             let mut last_id = 0;
             Dump::parse(&whole)?

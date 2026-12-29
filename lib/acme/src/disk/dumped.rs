@@ -335,39 +335,142 @@ fn a_device_is_never_dumped_to() {
 }
 
 /// The state is written when the program ends unasked, but only if a text isn't saved, and to a new
-/// file each time.  The newest of all dumps comes back, and the others are named.
+/// file each time.  Times say nothing, as a machine without a clock starts at 0 each time.
 #[test]
 fn what_is_not_saved_is_rescued() {
     let (mut user, id) = User::with_file("old\n");
     assert_eq!(user.session.rescue(&mut user.disk), Ok(None));
     assert!(user.disk.done.is_empty());
-    user.run_at_top("Dump");
-    let own = user.disk.said("/d/acme.dump");
-    user.disk.mtimes.insert("/d/acme.dump".into(), 5);
-    for (pid, path) in [(9, "/d/acme.dump.9.1"), (10, "/d/acme.dump.10.1"), (9, "/d/acme.dump.9.2")]
-    {
+    user.disk.clock = 10_000;
+    let dumps = [(9, ".1.9"), (10, ".2.10"), (0, ""), (3, ".4.3"), (9, ".5.9")];
+    for (pid, end) in dumps {
         user.disk.pid = pid;
-        user.edit(id, path);
+        user.disk.clock -= 1000;
+        let path = format!("/d/acme.dump{end}");
+        user.edit(id, &path);
+        if end.is_empty() {
+            user.run_at_top("Dump");
+            assert!(user.disk.said(&path).starts_with("acme dump 1\nnumber 3\nin 2\n"));
+            continue;
+        }
         user.disk.done.clear();
         let said = user.session.rescue(&mut user.disk).unwrap().unwrap();
         assert_eq!(said, format!("what isn't saved is in {path}"));
-        assert_eq!(user.disk.done, [format!("create {path}"), format!("write {path}")]);
-        assert!(user.disk.said(path).contains(path));
-        user.disk.mtimes.insert(path.into(), 7);
+        let is_change =
+            |done: &&String| !["read", "list"].iter().any(|word| done.starts_with(word));
+        let done: Vec<_> = user.disk.done.iter().filter(is_change).collect();
+        assert_eq!(done, [&format!("create {path}"), &format!("write {path}")]);
     }
-    assert_eq!(user.disk.said("/d/acme.dump"), own);
-    user.disk.put("/d/acme.dump.x", 0o600, b"");
-    user.disk.put("/d/acme.dump.11.1", 0o600, &own.as_bytes()[..own.len() / 2]);
-    user.disk.mtimes.insert("/d/acme.dump.11.1".into(), 8);
-    let mut other = User::new(&[]);
-    std::mem::swap(&mut other.disk, &mut user.disk);
-    other.session.restore_newest(&mut other.disk);
+    for (pid, end) in dumps {
+        let path = format!("/d/acme.dump{end}");
+        assert!(user.disk.said(&path).contains(&format!("{path}\n")), "{pid}");
+    }
+    let mut last = ["/d/acme.dump.5.9", "/d/acme.dump.4.3", "/d/acme.dump", "/d/acme.dump.2.10"]
+        .into_iter()
+        .peekable();
+    while let Some(path) = last.next() {
+        let (text, said) = restored(&mut user.disk);
+        assert_eq!(text, path);
+        assert!(said.ends_with(&format!("\n{path}: loaded\n")), "{said}");
+        let first = format!("first:\n{}\n", last.peek().unwrap_or(&"/d/acme.dump.1.9"));
+        assert!(said.contains(&first), "{said}");
+        user.disk.files.remove(path);
+    }
+    assert_eq!(restored(&mut user.disk).1, "/d/acme.dump.1.9: loaded\n");
+}
+
+/// The text of the first window, and what is said, after a start with the newest dump.
+fn restored(disk: &mut Disk) -> (String, String) {
+    let mut user = User::new(&[]);
+    std::mem::swap(&mut user.disk, disk);
+    user.session.restore_newest(&mut user.disk);
+    let said = user.errors("/d");
+    std::mem::swap(&mut user.disk, disk);
+    (user.state().first().map_or_else(String::new, |(_, text, _)| text.clone()), said)
+}
+
+/// A dump of a text, which is in the window `+Errors` too, whose start is seen.
+fn numbered(number: &str, text: &str) -> Vec<u8> {
+    let mut user = changed();
+    let id = user.session.editor.windows().next().unwrap();
+    user.edit(id, text);
+    user.session.say("/d", &"a line\n".repeat(500));
+    let errors = user.session.editor.windows().last().unwrap();
+    user.session.editor.show(TextId::Body(errors), 0).unwrap();
+    user.run_at_top("Dump");
+    user.disk.said("/d/acme.dump").replace("number 1\n", number).into_bytes()
+}
+
+/// What was loaded is said last and seen, though the dump has a window for messages.  Damaged ones
+/// are passed over and named, others with the same number too, and only some of many.
+#[test]
+fn what_was_loaded_is_said_last() {
+    let mut disk = Disk::default();
+    let whole = numbered("", "text");
+    for number in 1..=15 {
+        disk.put(&format!("/d/acme.dump.{number}.7"), 0o600, &whole);
+    }
+    disk.put("/d/acme.dump.15.8", 0o600, &whole);
+    disk.put("/d/acme.dump.16.8", 0o600, &whole[..whole.len() / 2]);
+    for name in
+        ["acme.dump.x", "acme.dump.99", "acme.dump.99.x", "acme.dump.18446744073709551615.1"]
+    {
+        disk.put(&format!("/d/{name}"), 0o600, b"");
+    }
+    disk.put("/d/acme.dump", 0o600, &whole);
+    let mut user = User::new(&[]);
+    std::mem::swap(&mut user.disk, &mut disk);
+    user.session.restore_newest(&mut user.disk);
+    let ids: Vec<_> = user.session.editor.windows().collect();
+    let id = ids.into_iter().find(|&id| user.name(id) == "/d/+Errors").unwrap();
+    let text = user.body(id);
+    let start = text.find("other dumps").unwrap();
+    let others: String = (6..=14).rev().map(|n| format!("/d/acme.dump.{n}.7\n")).collect();
+    let (before, after) = text[start..].split_once("/d/acme.dump.15.7\n").unwrap();
     assert_eq!(
-        other.errors("/d"),
-        "/d/acme.dump.11.1: is damaged, or no dump\n/d/acme.dump.10.1: loaded\nother dumps, the \
-         newest first:\n/d/acme.dump.11.1\n/d/acme.dump.9.2\n/d/acme.dump.9.1\n/d/acme.dump\n"
+        before,
+        "other dumps, the newest first:\n/d/acme.dump.16.8: is damaged, or no dump\n"
     );
-    assert_eq!(other.state()[0], ("/d/f".into(), "/d/acme.dump.10.1".into(), true));
+    let others = others.trim_end_matches("/d/acme.dump.6.7\n");
+    assert_eq!(
+        after,
+        format!(
+            "{others}and 7 more\n/d/acme.dump.15.8: loaded, and there is another with its number\n"
+        )
+    );
+    let pane = user.session.editor.desk.pane(TextId::Body(id)).unwrap();
+    assert!(pane.asked() > start - 7 * 500 / 2, "{} {start}", pane.asked());
+}
+
+/// A dump from before there were numbers is loaded, and comes after all others.
+#[test]
+fn a_dump_without_a_number_is_the_oldest() {
+    let mut disk = Disk::default();
+    disk.put("/d/acme.dump", 0o600, &numbered("", "own"));
+    assert_eq!(restored(&mut disk).0, "own");
+    disk.put("/d/acme.dump.1.7", 0o600, &numbered("", "other"));
+    assert_eq!(restored(&mut disk).0, "other");
+}
+
+/// A new file that can't be removed is named.
+#[test]
+fn a_new_file_that_is_left_is_told_of() {
+    for path in ["/d/f", "/d/acme.dump"] {
+        let mut user = changed();
+        let new = format!("{path}.~0.1");
+        let faults = [("write", "file system full"), ("remove", "disk error")];
+        user.disk.faults =
+            faults.map(|(what, why)| (&*format!("{what} {new}").leak(), why)).to_vec();
+        let id = user.session.editor.windows().next().unwrap();
+        if path == "/d/f" {
+            user.run(id, "Put")
+        } else {
+            user.run_at_top("Dump")
+        };
+        let said = user.errors("/d");
+        assert!(said.contains(&format!("{path}: the new file {new} is left: disk error\n")));
+        assert!(said.contains(&format!("{path}: file system full\n")), "{said}");
+    }
 }
 
 #[test]
@@ -423,16 +526,16 @@ fn a_rescue_does_what_it_can() {
 fn a_part_of_a_rescue_is_called_so() {
     let mut user = changed();
     user.disk.faults = vec![
-        ("write /d/acme.dump.0.1", "file system full"),
-        ("create /tmp/acme.dump.0.1", "permission denied"),
+        ("write /d/acme.dump.1.0", "file system full"),
+        ("create /tmp/acme.dump.1.0", "permission denied"),
     ];
     assert_eq!(
         user.session.rescue(&mut user.disk),
         Err("/d: file system full; /tmp: permission denied; what isn't saved is lost; a part of it \
-             is in /d/acme.dump.0.1"
+             is in /d/acme.dump.1.0"
             .into())
     );
-    assert!(user.disk.said("/d/acme.dump.0.1").starts_with("acme dump 1\n"));
+    assert!(user.disk.said("/d/acme.dump.1.0").starts_with("acme dump 1\n"));
 }
 
 /// More windows than `Load` takes are written all the same, and that is said.
@@ -444,7 +547,7 @@ fn a_rescue_that_is_too_large_says_so() {
         user.session.editor.open_twin(id).unwrap();
     }
     let said = user.session.rescue(&mut user.disk).unwrap().unwrap();
-    assert_eq!(said, "what isn't saved is in /d/acme.dump.0.1, which is too large for Load");
+    assert_eq!(said, "what isn't saved is in /d/acme.dump.1.0, which is too large for Load");
 }
 
 /// The files for a program, while another ends too, in the middle of a step.
@@ -483,6 +586,9 @@ impl Files for Racing<'_> {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason> {
         self.step().read(path)
     }
+    fn start(&mut self, path: &str, to: &mut [u8]) -> Result<usize, Reason> {
+        self.step().start(path, to)
+    }
     fn list(
         &mut self,
         path: &str,
@@ -513,7 +619,7 @@ impl Files for Racing<'_> {
 /// Two programs that end at once lose neither's text, nor an older dump.
 #[test]
 fn two_rescues_at_once_are_both_there() {
-    for at in 1..=2 {
+    for at in 1.. {
         let [mut a, b] = ["text of A", "text of B"].map(|text| {
             let (mut user, id) = User::with_file("old\n");
             user.edit(id, text);
@@ -522,9 +628,16 @@ fn two_rescues_at_once_are_both_there() {
         a.disk.put("/d/acme.dump", 0o600, b"acme dump 1\nOLD\n");
         let User { session, disk } = &mut a;
         let mut files = Racing { disk, pid: 1, at, other: Some(b.session) };
-        assert!(session.rescue(&mut files).is_ok() && files.other.is_none());
-        for (path, text) in [("", "OLD"), (".1.1", "text of A"), (".2.1", "text of B")] {
-            assert!(a.disk.said(&format!("/d/acme.dump{path}")).contains(text), "{at} {path}");
+        assert!(session.rescue(&mut files).is_ok());
+        if files.other.is_some() {
+            return assert!(at > 5);
+        }
+        assert!(a.disk.said("/d/acme.dump").contains("OLD"));
+        for (pid, text) in [(1, "text of A"), (2, "text of B")] {
+            let mut files =
+                a.disk.files.iter().filter(|(path, _)| path.ends_with(&format!(".{pid}")));
+            let (path, file) = files.next().unwrap();
+            assert!(String::from_utf8_lossy(&file.bytes).contains(text), "{at} {path}");
         }
     }
 }
