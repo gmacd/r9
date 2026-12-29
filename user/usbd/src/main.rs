@@ -2,8 +2,9 @@
 //!
 //! What they do goes to the input device, `#i`, as if typed and moved there.  They can come
 //! and go at any time.  The program returns at once and leaves a process for each controller,
-//! which gives the devices at its ports their addresses, and some for each keyboard or
-//! mouse, so that one that breaks stops no other.  Without a controller it does nothing.
+//! which gives the devices at its ports their addresses, one for each hub that is plugged in,
+//! which does the same, and some for each keyboard or mouse, so that one that breaks stops no
+//! other.  Without a controller it does nothing.
 //!
 //! A device that doesn't come up, doesn't answer any more, or of which nothing works after some
 //! tries, is reset and added anew for as long as it is plugged in.  After 5 failures in a row that
@@ -13,8 +14,9 @@
 //! make no sense after 5 resets is left alone.
 //!
 //! The keys are those of a UK keyboard.  One that is held types its character again and again.
-//! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so
-//! is a hub.  Tablets, which say where they are and not how far they moved, do nothing.
+//! A device that is no keyboard, mouse or hub gets a line on descriptor 2 and is left alone.
+//! Up to 5 hubs can be behind one another.  Tablets, which say where they are and not how far they
+//! moved, do nothing.
 //!
 //! With `-v` it prints the descriptors of each device that comes, in hexadecimal.
 //!
@@ -110,7 +112,7 @@ extern "C" fn main() {
                 if !libr9::on_note(input::on_alarm) || !libr9::on_note(hub::on_reminder) {
                     libr9::exits("no handler");
                 }
-                hub::watch(&name).unwrap_or_else(|err| libr9::fail(&name, err));
+                hub::drive_root(&name).unwrap_or_else(|err| libr9::fail(&name, err));
                 libr9::exits("");
             }
             Ok(libr9::Forked::Parent(_)) => {}

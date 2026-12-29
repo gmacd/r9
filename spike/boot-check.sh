@@ -20,7 +20,8 @@
 # On virt the console also plugs and unplugs the keyboard: a line "usb: unplug ..." takes it
 # out, and "usb: plug ... full" or "... high" puts one of that speed in.  "usb: keys a ret"
 # presses keys, "usb: hold a" one for longer, and "usb: mouse_move 1 1" or "usb: mouse_button 1"
-# is for the mouse.
+# is for the mouse.  "usb: hub in" plugs in two hubs, one behind the other, with a keyboard, and
+# "usb: hub out" takes all of that out.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -138,6 +139,11 @@ plug_as_told() {
         "usb: unplug "*) echo "device_del kbd" >&4 ;;
         "usb: plug "*full*) echo "device_add usb-kbd,id=kbd,usb_version=1" >&4 ;;
         "usb: plug "*high*) echo "device_add usb-kbd,id=kbd" >&4 ;;
+        "usb: hub in")
+            echo "device_add usb-hub,id=hub,port=3" >&4
+            echo "device_add usb-hub,id=hub2,port=3.2" >&4
+            echo "device_add usb-kbd,id=kbd2,port=3.2.1" >&4 ;;
+        "usb: hub out") echo "device_del hub" >&4 ;;
         "usb: hold "*) echo "sendkey ${line#usb: hold } 1500" >&4 ;;
         "usb: keys "*) for key in ${line#usb: keys }; do echo "sendkey $key 40"; sleep 0.1; done >&4 ;;
         "usb: mouse_"*) echo "${line#usb: }" >&4 ;;
