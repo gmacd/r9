@@ -6,6 +6,9 @@
 //! and is selected and shown afterwards.  In the other windows that `X` and `Y` go to it is only
 //! selected.
 //!
+//! If something is after `Edit` and there is an argument too, that comes after a blank, as it is:
+//! `Edit ,|grep` with the argument `a b` runs `grep a b`, where other commands get it as one word.
+//!
 //! What the commands mean here:
 //!
 //! - The files of the menu, and of `X` and `Y`, are the windows with a text that is to be saved: no
@@ -18,6 +21,8 @@
 //!   lose changes, and so does `D`.
 //! - `w` is `Put`.  A part of the text is only written to other files than the window's own, and in
 //!   place.
+//! - Files are read and written for some 5 seconds at most.  What is begun then is finished, and the
+//!   next is an error.  `X/'/ w` goes on where an `X w` has ended.
 //! - `u` undoes changes of the window at hand only, whatever the same command did in others.
 //! - `D` closes all windows of a text.
 //! - The mark that `k` sets is of the text, for all its windows, stays there while that is changed,
@@ -71,10 +76,15 @@ pub(crate) struct Host<'a, F> {
     pub session: &'a mut Session,
     pub files: &'a mut F,
     /// The window that each text is known by to the commands: the first that they got to.
-    pub chosen: Vec<WindowId>,
+    chosen: Vec<WindowId>,
     /// The windows whose text was changed, what was selected there, and where it was seen from.
-    pub selected: Vec<(WindowId, Range<usize>, usize)>,
+    selected: Vec<(WindowId, Range<usize>, usize)>,
+    /// When the first file was read or written.
+    begun: Option<u64>,
 }
+
+/// The milliseconds after the first use of a file in which others are begun.
+const PATIENCE: u64 = 5000;
 
 /// As much of a name as is said of one that can't be used.
 fn shown(name: &[u8]) -> String {
@@ -113,7 +123,7 @@ impl Session {
         let mut patterns = core::mem::take(&mut self.patterns);
         let mut out = Vec::new();
         let done = self.with_notice("Edit", len, files, |session, files| {
-            let mut host = Host { session, files, chosen: Vec::new(), selected: Vec::new() };
+            let mut host = Host::new(session, files);
             let window = match window.map(|id| host.choose(id)).transpose() {
                 Ok(window) => window,
                 Err(why) => return Err(Failure { at: 0, why: why.into() }),
@@ -160,7 +170,21 @@ impl Session {
     }
 }
 
-impl<F: Files> Host<'_, F> {
+impl<'a, F: Files> Host<'a, F> {
+    pub fn new(session: &'a mut Session, files: &'a mut F) -> Host<'a, F> {
+        Host { session, files, chosen: Vec::new(), selected: Vec::new(), begun: None }
+    }
+
+    /// Find out whether there is time to read or write another file.
+    fn check_time(&mut self) -> Result<(), Fault> {
+        let now = self.files.now();
+        let begun = *self.begun.get_or_insert(now);
+        if now.saturating_sub(begun) > PATIENCE {
+            return Err(sam::Error::TooManyFiles.into());
+        }
+        Ok(())
+    }
+
     fn pane(&mut self, id: WindowId) -> Result<Pane<&mut Sheet>, Fault> {
         self.session.editor.desk.pane_mut(TextId::Body(id)).map_err(with(""))
     }
@@ -316,12 +340,14 @@ impl<F: Files> Windows for Host<'_, F> {
     }
 
     fn read(&mut self, id: WindowId, name: &[u8]) -> Result<Vec<u8>, Fault> {
+        self.check_time()?;
         let path = self.path(Some(id), name)?;
         let stat = self.files.stat(&path).map_err(with(&path))?;
         self.session.load(&path, &stat, self.files).map_err(with(&path))
     }
 
     fn write(&mut self, id: WindowId, name: &[u8], range: Range<usize>) -> Result<(), Fault> {
+        self.check_time()?;
         let path = self.path(Some(id), name)?;
         let len = self.text(id)?.len();
         let own = match self.session.path(id) {
@@ -357,6 +383,7 @@ impl<F: Files> Windows for Host<'_, F> {
         let here = id.ok_or(sam::Error::NoWindow);
         match command {
             FileCommand::Load => {
+                self.check_time()?;
                 let path = self.path(id, names)?;
                 let filled = self.session.fill(here?, &path, true, true, self.files);
                 filled.map_err(with(&path))?;
@@ -378,6 +405,7 @@ impl<F: Files> Windows for Host<'_, F> {
         for name in names.split(u8::is_ascii_whitespace).filter(|name| !name.is_empty()) {
             let path = self.path(id, name)?;
             if command == FileCommand::Open {
+                self.check_time()?;
                 self.session.show(&path, self.files)?;
             }
             let held = self.session.holder(&path);

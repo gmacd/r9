@@ -25,6 +25,9 @@ const NONE: &str = "file does not exist";
 impl Files for NoFiles {
     fn show(&mut self, _: &mut Editor) {}
     fn point(&mut self, _: i32, _: i32) {}
+    fn now(&mut self) -> u64 {
+        0
+    }
     fn stat(&mut self, _: &str) -> Result<OwnedStat, Reason> {
         Err(NONE.into())
     }
@@ -441,22 +444,48 @@ fn output_without_a_place_goes_to_a_window() {
     assert!(user.sweep(Screen, "Exit", false));
 }
 
-/// The same command again does it, as the message says.
+/// However often it is asked for, and what could be undone before still can.
 #[test]
-fn output_that_could_not_be_undone_is_asked_for_twice() {
+fn output_that_could_not_be_undone_goes_to_a_window() {
     let large = "line\n".repeat(2 << 20);
+    let said = "large: too large to undo; the output is in /w/+Output\n";
+    for command in ["<large", "|large", "Edit ,<large", "Edit $<large", "Edit 0|large"] {
+        let mut user = User::new("text\n");
+        user.session.editor.change(Body(user.window), 0..0, b"a ").unwrap();
+        user.select("a text\n");
+        for _ in 0..2 {
+            let id = user.run(command).id;
+            user.finish(id, &large);
+            assert_eq!(user.body(), "a text\n", "{command}");
+            assert_eq!(user.window_said("/w/+Output").len(), large.len());
+            assert_eq!(user.errors(), said, "{command}");
+            for name in ["/w/+Output", "/w/+Errors"] {
+                let id = user.find(name).unwrap();
+                user.session.editor.close(id).unwrap();
+            }
+        }
+        user.undo();
+        assert_eq!(user.body(), "text\n", "{command}");
+    }
+}
+
+#[test]
+fn a_command_that_is_gone_without_an_end_is_told_of() {
+    let gone = "it is gone without a status";
     let mut user = User::new("text\n");
-    user.select("text\n");
-    let id = user.run("<large").id;
-    user.finish(id, &large);
-    assert_eq!(user.body(), "text\n");
-    assert_eq!(user.window_said("/w/+Output").len(), large.len());
-    let said =
-        "large: too large to undo, do it again to have it done; the output is in /w/+Output\n";
-    assert_eq!(user.errors(), said);
-    let id = user.run("<large").id;
-    user.finish(id, &large);
-    assert_eq!((user.body().len(), user.errors().as_str()), (large.len(), said));
+    user.select("text");
+    for (command, said) in [
+        ("<sort", format!("sort: {gone}; the text stays as it is; the output is in /w/+Output\n")),
+        ("sort", format!("partsort: {gone}\n").replace("part", "part\n")),
+    ] {
+        let id = user.run(command).id;
+        user.tell(id, &[Report::Started(5), Report::Output(b"part"), Report::Gone]);
+        assert_eq!((user.body().as_str(), user.errors()), ("text\n", said));
+        let id = user.find("/w/+Errors").unwrap();
+        user.session.editor.close(id).unwrap();
+    }
+    assert_eq!(user.window_said("/w/+Output"), "part");
+    assert_eq!(user.session.commands().count(), 0);
 }
 
 /// What is left is the end, in whole lines, and the count of what is gone is right.

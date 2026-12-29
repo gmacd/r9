@@ -80,7 +80,8 @@
 //! each other, and at most [`MAX_OUTPUT`] bytes are printed.  All searches and loops of one [`run`]
 //! together have a limit for their [work](regexp::Regexp::find_within), so that it ends after
 //! seconds.  Files count too: there are at most [`MAX_FILES`] reads and writes, and fewer if they
-//! are large, but a large one by itself is allowed.  What could not be undone isn't done.
+//! are large, but a large one by itself is allowed.  How long these take is not known here, so an
+//! editor whose files can be slow has to end that too, by an error from [`Windows`].  What could not be undone isn't done.
 //!
 //! # Memory
 //!

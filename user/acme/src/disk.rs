@@ -55,6 +55,10 @@ impl Files for Disk {
         let _ = mouse.and_then(|mouse| mouse.write(format!("m {x} {y}").as_bytes()));
     }
 
+    fn now(&mut self) -> u64 {
+        libr9::nsec().unsigned_abs() / 1_000_000
+    }
+
     /// A file whose replacement was cut short is there again first.
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Error> {
         libr9::path_stat(path).or_else(|err| {

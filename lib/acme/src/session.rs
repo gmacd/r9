@@ -172,6 +172,8 @@ pub trait Files {
     fn show(&mut self, editor: &mut Editor);
     /// Move the mouse to a point of the screen, if that can be done.
     fn point(&mut self, x: i32, y: i32);
+    /// The time in milliseconds, from any start.
+    fn now(&mut self) -> u64;
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason>;
     /// Give `each` the name of everything in a directory, and whether it is one.
@@ -510,25 +512,37 @@ impl Session {
         self.editor.check_saved(id)?;
         let stat = files.stat(path)?;
         let bytes = self.load(path, &stat, files)?;
-        let before = self.editor.mark(id)?;
-        self.put_in(id, &bytes)?;
-        let mark = self.editor.mark(id)?;
         let name = name(path, Some(&stat));
-        if is_named
-            && self.editor.name(id) != Ok(name.as_bytes())
-            && let Err(why) = self.editor.set_name(id, name.as_bytes())
-        {
-            if mark != before {
-                self.editor.desk.pane_mut(TextId::Body(id))?.undo(false);
-            }
-            return Err(why.into());
+        if is_named && self.editor.name(id) != Ok(name.as_bytes()) {
+            self.fill_named(id, name.as_bytes(), &bytes)?;
+        } else {
+            self.put_in(id, &bytes)?;
         }
+        let mark = self.editor.mark(id)?;
         if is_own {
             self.editor.set_kept(id, !stat.is_dir())?;
         }
         self.editor.mark_saved(id, is_own.then_some(mark))?;
         self.know(id, path, &stat);
         Ok(())
+    }
+
+    /// Have `bytes` be the body of a window that gets the name `name`.  That comes first, as it can be
+    /// taken back without memory, and a text that is too large for its history can't.
+    fn fill_named(&mut self, id: WindowId, name: &[u8], bytes: &[u8]) -> Result<(), Reason> {
+        let tag = TextId::Tag(id);
+        let is_kept = self.editor.is_kept(id)?;
+        let mut pane = self.editor.desk.pane_mut(tag)?;
+        let (before, selection) = (pane.text_mut().mark(), pane.selection());
+        self.editor.set_name(id, name)?;
+        let result = self.put_in(id, bytes);
+        if result.is_err() {
+            let mut pane = self.editor.desk.pane_mut(tag)?;
+            while pane.text_mut().mark() != before && pane.undo(false) {}
+            pane.select(selection);
+            self.editor.set_kept(id, is_kept)?;
+        }
+        result
     }
 
     /// What a window for the file `path` has in its body.
