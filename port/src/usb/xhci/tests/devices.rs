@@ -1214,6 +1214,10 @@ fn a_reset_waits_until_the_other_device_has_its_address() {
 /// The machine is only later certain that a dead controller doesn't use memory any more, or
 /// even earlier than the driver has asked.  Either way everything is given back, though nobody
 /// uses the controller any more.
+///
+/// The early call comes from within `cut_off`, where a machine may not make it.  It stands for
+/// a process on another CPU at that moment, and nothing waits for itself here only because the
+/// failure is found by a look from outside, with no gate and no turn taken.
 #[test]
 fn memory_goes_back_when_the_cut_off_is_confirmed() {
     for is_early in [false, true] {
@@ -1380,9 +1384,11 @@ fn an_unplug_is_told_once() {
 
 /// A device that doesn't take its address leaves a slot in the default state.  It is disabled
 /// at once, before another may be addressed, and again with the device if that was refused.
+/// It is never disabled again after that worked, as another device may have its number then.
 #[test]
 fn a_slot_without_an_address_is_disabled_at_once() {
     for refusals in [std::vec![], std::vec![(10, 19, false)]] {
+        let tries = 1 + refusals.len();
         let machine = Machine::new(|_| {});
         machine.device.plug(1, Gadget::new(FULL, 8));
         machine.device.with_gadget(1, |gadget| gadget.is_silent = true);
@@ -1390,6 +1396,8 @@ fn a_slot_without_an_address_is_disabled_at_once() {
         assert!(machine.attach(1).is_err());
         assert!(machine.device.inner().bus.refusals.is_empty());
         assert_eq!(machine.driver.usage().devices, 0, "it was tried only once");
+        let disabled = machine.device.inner().bus.log.iter().filter(|kind| **kind == 10).count();
+        assert_eq!(disabled, tries, "a slot was disabled that may be another's");
         machine.device.with_gadget(1, |gadget| gadget.is_silent = false);
         machine.attach(1).unwrap();
         machine.finish();

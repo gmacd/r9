@@ -185,8 +185,9 @@ pub type Wait<'a> = dyn Fn(u64, &mut dyn FnMut() -> bool) -> bool + 'a;
 /// The machine's side of a controller.
 pub trait Host: Registers {
     /// Keep the controller from memory, now that it has failed.  This is called once, by
-    /// an interrupt handler or a process, with no lock held.  Returns whether the
-    /// controller is certain not to use memory any more.
+    /// an interrupt handler or a process, with no lock held that an interrupt handler takes.
+    /// A process may hold the turn for commands and the gate of a device, so this may not wait
+    /// for either.  Returns whether the controller is certain not to use memory any more.
     fn cut_off(&self) -> bool;
 }
 
@@ -614,7 +615,10 @@ impl<H: Host> Controller<H> {
     /// that has returned, on another CPU.  Does nothing for one that hasn't failed.
     ///
     /// The memory of all devices is given back here, as nobody else may use this controller
-    /// again.  That may sleep, until who used a device has found out.  A process has to run.
+    /// again.  That waits for the gate of each device, until who used it has found out.  So only
+    /// a process may call this, and never one that holds a gate or the turn, as it would wait
+    /// for itself.  [`Host::cut_off`] may not call it either: that runs in an interrupt handler
+    /// or in a process that may hold both.
     pub fn confirm_cut_off(&self) {
         let has_failed = self.state.with_leaf(|state| {
             let has_failed = state.failure.is_some();
