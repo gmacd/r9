@@ -22,6 +22,9 @@ const MBOX_WRITE: usize = 0x20;
 const MBOX_FULL: u32 = 0x8000_0000;
 const MBOX_EMPTY: u32 = 0x4000_0000;
 
+/// The mailbox, held for a whole exchange, which has no limit.  Only boot asks, on CPU 0 and not
+/// from an interrupt handler, so the lock leaves interrupts on, and nothing waits for it.  A
+/// process that asks can lose its CPU meanwhile, and then needs a lock that sleeps.
 static MAILBOX: Lock<Option<Mailbox>> = Lock::new("mailbox", None);
 
 /// Mailbox init.  Mainly initialises a lock to ensure only one mailbox request

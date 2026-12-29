@@ -1,11 +1,12 @@
 //! The Raspberry Pi 5 family's watchdog: a countdown in the SoC's power
 //! management block that resets the board when it runs out.
 //!
-//! [`arm_early`] starts it among the kernel's first steps, so a hang anywhere
-//! after that resets the board.  [`start`] gives the countdown to the watchdog
-//! device, [`port::devwd`], and makes a kernel process that has the device
-//! restart it once a second, so it runs out if interrupts, the timer or the
-//! scheduler stop.  A program can take that over, or stop the countdown.  After a panic, the panic handler keeps it from running out,
+//! [`arm_early`] starts it among the kernel's first steps, so a hang anywhere after that resets
+//! the board.  [`start`] gives the countdown to the watchdog device, [`port::devwd`], and makes a
+//! kernel process that has the device restart it once a second, so it runs out if CPU 0's timer
+//! interrupt stops, which ends every sleep, or if no CPU runs processes any more.  Any may run
+//! this one, so the watchdog does not tell when only some CPUs have stopped.  A program can take
+//! that over, or stop the countdown.  After a panic, the panic handler keeps it from running out,
 //! so that the message can be read.
 //!
 //! Neither does so until [`allow_feeding`] is called.  On a machine whose

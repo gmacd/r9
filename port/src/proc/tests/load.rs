@@ -12,6 +12,7 @@ use crate::arch::{preempt_after, test_aspace_number, test_loaded_aspace};
 use crate::dev::ERR_NOMEM;
 use crate::elf::{MACHINE, PF_R, PF_W, PF_X};
 use crate::mem::PAGE_SIZE_4K as PAGE;
+use crate::proc::text::offered_for_test;
 use crate::segment::{Kind, MAX_SEGMENTS, Segment, USTACK_SIZE, USTKTOP, UZERO};
 use crate::syscall::IOUNIT;
 use crate::testalloc::{in_use, without_allocation};
@@ -79,7 +80,7 @@ fn put(file: &mut [u8], at: usize, value: usize) {
 
 /// Three segments whose file bytes end within a piece, at the end of a page and
 /// within a page that has more memory after it.
-const PARTS: [Part; 3] = [
+pub(super) const PARTS: [Part; 3] = [
     (PF_R | PF_X, UZERO, 2 * IOUNIT + 100, 2 * IOUNIT + 100),
     (PF_R, UZERO + 8 * PAGE, PAGE, PAGE),
     (PF_R | PF_W, UZERO + 16 * PAGE, IOUNIT + 7, 5 * PAGE + 9),
@@ -119,16 +120,21 @@ impl Image for Slow<'_> {
     }
 }
 
-/// What a test compares of a loaded image, whose space it frees.
+/// What a test compares of a loaded image, whose space it frees.  Which pages it got does
+/// not matter.
 fn taken(loaded: Loaded) -> (Vec<Segment>, usize, usize, usize, Space) {
-    let pages = testspace::pages(test_aspace_number(loaded.aspace));
-    discard_aspace(loaded.aspace);
-    (loaded.segments.iter().copied().collect(), loaded.entry, loaded.sp, loaded.argc, pages)
+    let mut pages = testspace::pages(test_aspace_number(loaded.aspace));
+    for page in pages.values_mut() {
+        (page.number, page.shared) = (0, page.shared.map(|_| 0));
+    }
+    let what = (loaded.segments.iter().copied().collect(), loaded.entry, loaded.sp, loaded.argc);
+    loaded.discard();
+    (what.0, what.1, what.2, what.3, pages)
 }
 
 /// Check that `loaded` holds the bytes of `parts`, each with zeros after it to
 /// the end of its last page.
-fn check_parts(loaded: &Loaded, parts: &[Part]) {
+pub(super) fn check_parts(loaded: &Loaded, parts: &[Part]) {
     let aspace = test_aspace_number(loaded.aspace);
     for (i, &(_, vaddr, file_size, mem_size)) in parts.iter().enumerate() {
         let mut bytes = part_bytes(i, file_size);
@@ -139,7 +145,7 @@ fn check_parts(loaded: &Loaded, parts: &[Part]) {
 
 /// Run `f` as a user process, and check that its address space is loaded after
 /// it and that no other space, page or heap block is left.
-fn in_a_process(f: impl FnOnce()) {
+pub(super) fn in_a_process(f: impl FnOnce()) {
     let _guard = lock_for_test();
     reset_for_test();
     let own = crate::arch::aspace_make().expect("a space");
@@ -150,6 +156,7 @@ fn in_a_process(f: impl FnOnce()) {
     let before = (testspace::usage(), in_use());
     f();
     assert_eq!((testspace::usage(), in_use()), before, "spaces and pages, heap");
+    assert_eq!((testspace::shared_pages(), offered_for_test()), (0, 0), "pages of text, texts");
     assert_eq!(test_loaded_aspace(), Some(own));
     reset_for_test();
     crate::arch::aspace_free(own);
@@ -159,7 +166,7 @@ fn in_a_process(f: impl FnOnce()) {
 fn refused(image: &dyn Image, err: &str) {
     let own = test_loaded_aspace();
     let before = (testspace::usage(), in_use());
-    assert_eq!(load_image(image, &[b"x"]).err(), Some(err));
+    assert_eq!(load_image(image, None, &[b"x"]).err(), Some(err));
     assert_eq!((testspace::usage(), in_use()), before, "spaces and pages, heap");
     assert_eq!(test_loaded_aspace(), own);
 }
@@ -172,7 +179,7 @@ fn short_reads_load_the_same_image() {
         for gap in [0, 3 * IOUNIT + 1] {
             let file = program(UZERO + 0x40, gap, &PARTS);
             let load = |image: &dyn Image| {
-                let loaded = load_image(image, &[b"a", b"bc"]).expect("it loads");
+                let loaded = load_image(image, None, &[b"a", b"bc"]).expect("it loads");
                 check_parts(&loaded, &PARTS);
                 taken(loaded)
             };
@@ -217,15 +224,17 @@ fn a_load_without_memory_leaves_nothing() {
     in_a_process(|| {
         let file = program(UZERO, 0, &PARTS);
         let image = Slow::new(&file, usize::MAX);
-        without_allocation(0, || refused(&image, ERR_NOMEM));
         with_free_spaces(0, || refused(&image, "load: cannot make the address space"));
-        let loaded = without_allocation(1, || load_image(&image, &[])).expect("one buffer");
-        let needed = taken(loaded).4.len();
-        assert_eq!(needed, 5 + 1 + 6 + USTACK_SIZE / PAGE);
-        for n in (0..14).chain([needed - 1]) {
-            with_free_pages(n, || refused(&image, NO_PAGES));
+        for failing in 0..4 {
+            without_allocation(failing, || refused(&image, ERR_NOMEM));
         }
-        let loaded = with_free_pages(needed, || load_image(&image, &[]));
+        let loaded = without_allocation(4, || load_image(&image, None, &[]));
+        let needed = taken(loaded.expect("a buffer, a text, a list of pages that grows")).4.len();
+        assert_eq!(needed, 5 + 1 + 6 + USTACK_SIZE / PAGE);
+        for n in (0..14).chain([needed - 1, needed]) {
+            with_free_pages(n, || refused(&image, if n < 5 { ERR_NOMEM } else { NO_PAGES }));
+        }
+        let loaded = with_free_pages(needed + 1, || load_image(&image, None, &[]));
         taken(loaded.expect("enough pages"));
     });
 }
@@ -287,14 +296,14 @@ fn the_segments_must_fit_beside_the_stack() {
         };
         for (flags, most) in [(PF_X, MAX_SEGMENTS - 1), (PF_R, MAX_SEGMENTS - 2)] {
             let file = program(UZERO, 0, &parts(most, flags));
-            taken(load_image(&&file[..], &[]).expect("it fits"));
+            taken(load_image(&&file[..], None, &[]).expect("it fits"));
             let file = program(UZERO, 0, &parts(most + 1, flags));
             let err = "load: too many segments beside the stack";
             with_free_spaces(0, || refused(&&file[..], err));
         }
         let to_stack = USTKTOP - USTACK_SIZE - PAGE;
         let file = program(UZERO, 0, &[(PF_X, UZERO, 1, 1), (PF_W, to_stack, 1, PAGE)]);
-        taken(load_image(&&file[..], &[]).expect("it fits"));
+        taken(load_image(&&file[..], None, &[]).expect("it fits"));
         let file = program(UZERO, 0, &[(PF_X, UZERO, 1, 1), (PF_W, to_stack, 1, PAGE + 1)]);
         with_free_spaces(0, || refused(&&file[..], "load: a segment overlaps the stack"));
     });
@@ -327,8 +336,8 @@ fn pages_are_mapped_as_the_bytes_come() {
     struct Watched<'a>(&'a [u8]);
     impl Image for Watched<'_> {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-            let mapped = testspace::usage().1 * PAGE;
-            assert!(mapped as u64 <= offset, "{mapped} bytes mapped at {offset}");
+            let taken = (testspace::usage().1 + testspace::shared_pages()) * PAGE;
+            assert!(taken as u64 <= offset, "{taken} bytes taken at {offset}");
             self.0.read_at(offset, buf)
         }
     }
@@ -346,7 +355,7 @@ fn pages_are_mapped_as_the_bytes_come() {
             let count = Rc::new(Cell::new(0));
             let at = Rc::clone(&count);
             let look = move || at.set(testspace::usage().1);
-            let (loaded, cut_in) = preempt_after(after, look, || load_image(&&file[..], &[]));
+            let (loaded, cut_in) = preempt_after(after, look, || load_image(&&file[..], None, &[]));
             taken(loaded.expect("it loads"));
             if !cut_in {
                 break;
@@ -367,7 +376,7 @@ fn a_large_program_loads() {
         let parts =
             [(PF_R | PF_X, UZERO, 5 * unit, 5 * unit), (PF_R | PF_W, 6 << 20, unit + 5, 2 * unit)];
         let file = program(UZERO, 0, &parts);
-        let loaded = load_image(&Slow::new(&file, 8168), &[]).expect("it loads");
+        let loaded = load_image(&Slow::new(&file, 8168), None, &[]).expect("it loads");
         check_parts(&loaded, &parts);
         taken(loaded);
     });
@@ -392,11 +401,11 @@ fn two_loads_do_not_meet() {
             let other = Box::new(move || {
                 mach().current.store(1, Ordering::Relaxed);
                 let theirs = program(UZERO + 9 * PAGE, 0, &OTHERS);
-                let loaded = load_image(&Slow::new(&theirs, 1000), &[b"b"]);
+                let loaded = load_image(&Slow::new(&theirs, 1000), None, &[b"b"]);
                 OTHER.set(Some(loaded.expect("the other loads")));
                 mach().current.store(me, Ordering::Relaxed);
             });
-            let load = || load_image(&Slow::new(&file, usize::MAX), &[b"a"]);
+            let load = || load_image(&Slow::new(&file, usize::MAX), None, &[b"a"]);
             let (mine, cut_in) = preempt_after(after, other, load);
             let (mine, theirs) = (mine.expect("it loads"), OTHER.take().expect("it ran"));
             assert_eq!((mine.entry, theirs.entry), (UZERO + 0x10, UZERO + 9 * PAGE));

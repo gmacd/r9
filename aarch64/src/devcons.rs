@@ -1,4 +1,6 @@
-// Racy to start.
+//! The console's UART.  Boot chooses it and sets it up on the only CPU that runs then.  After
+//! that every CPU writes to it under the lock of [`port::devcons`], and one driver at a time
+//! takes its input: the receive interrupt, or the process that polls.
 
 use crate::console::{self, Kind};
 use crate::pcie;
@@ -111,7 +113,7 @@ fn reset() {
     }
     println!("console: resetting");
     if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
-        uart.flush();
+        uart.flush(&timer::wait_for);
     }
     if let Err(msg) = crate::psci::system_reset() {
         println!("console: can't reset: {msg}");
@@ -122,7 +124,6 @@ fn reset() {
 /// else runs, so this reads the UART itself, and keeps the watchdog from
 /// resetting the board before anybody has read the panic.  Without a console
 /// that could show it, the watchdog isn't fed, and resets the board.
-#[cfg(not(test))]
 pub fn wait_for_reset() -> ! {
     loop {
         crate::watchdog::feed();

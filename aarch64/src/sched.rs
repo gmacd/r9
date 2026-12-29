@@ -1,6 +1,6 @@
 //! The scheduler's machine interface: the `arch_*` functions that
-//! [`port::proc`] calls for context creation and switching, kernel stacks
-//! and idle, implemented over this machine's [`swtch`](crate::swtch) and
+//! [`port::proc`] calls for context creation and switching, kernel stacks,
+//! idle and calling another CPU, implemented over this machine's [`swtch`](crate::swtch) and
 //! [`kstack`](crate::kstack).
 //!
 //! A kernel stack is a slot in [`kstack`](crate::kstack)'s fixed region,
@@ -15,7 +15,7 @@
 
 use core::arch::asm;
 
-use crate::{kstack, swtch};
+use crate::{gic, kstack, swtch};
 
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_context_new(
@@ -57,4 +57,9 @@ pub unsafe extern "Rust" fn arch_idle() {
     // SAFETY: wfi waits for an interrupt with no side effects beyond
     // waiting.
     unsafe { asm!("wfi", options(nomem, preserves_flags)) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_interrupt_cpu(cpu: usize) {
+    gic::interrupt_cpu(cpu);
 }

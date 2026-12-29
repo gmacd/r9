@@ -22,6 +22,9 @@
 //!
 //! An interrupt ends it all; other notes are ignored.
 //!
+//! `selftest crowd` runs only the checks of many processes at once, which the kernel has done
+//! before there is a shell.  From a shell it leaves the shell's `/tmp` as it is.
+//!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
 //! the root of a disk that is mounted.
 
@@ -33,15 +36,19 @@ extern crate alloc;
 
 mod commands;
 mod cons;
+mod crowd;
 mod disk;
 mod diskfs;
+mod forks;
 mod harness;
 mod interrupt;
 mod notes;
 mod ramfs;
 mod scripts;
 mod segments;
+mod shares;
 mod shell;
+mod texts;
 mod vectors;
 mod windows;
 
@@ -95,7 +102,10 @@ const TICK_SLEEP_COUNT: u64 = 20;
 /// milliseconds.
 const TICK_SLEEP_MS: u64 = 10;
 
-/// The turns the spinning child of the preemption check takes in user mode
+/// The spinning children of the preemption check, which keep as many CPUs as the kernel uses.
+const SPINNERS: usize = 4;
+
+/// The turns a spinning child of the preemption check takes in user mode
 /// between two looks at the descriptor it waits on, so that the tick mostly
 /// finds it in user mode.
 const SPIN_TURNS: u32 = 1_000_000;
@@ -107,7 +117,7 @@ const EXEC_ROUNDS: usize = 2;
 /// The failing execs each child of the concurrent exec check makes before
 /// the one that succeeds, and the empty arguments each carries.  One exec is
 /// shorter than a tick; this many, with the most arguments the kernel takes,
-/// make the children preempt each other inside the call.
+/// make the children cut into each other's inside the call.
 const EXEC_FAILS: usize = 500;
 const EXEC_FAIL_ARGS: usize = 63;
 
@@ -206,6 +216,13 @@ extern "C" fn main() {
     if libr9::args().any(|arg| arg == vectors::NEW) {
         vectors::check_new();
     }
+    if libr9::args().nth(1).is_some_and(|arg| arg == crowd::CROWD) {
+        libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
+        ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
+        crowd::check();
+        shares::check();
+        return;
+    }
     if let Some(dir) = libr9::flags().operands().next() {
         commands::check_in(dir);
         libr9::println!("selftest: commands ok in {dir}");
@@ -292,6 +309,8 @@ fn check_all() {
     shell::check();
     scripts::check();
     segments::check();
+    forks::check();
+    texts::check();
     vectors::check();
     check_namespace();
     check_watchdog();
@@ -627,8 +646,8 @@ fn check_fork_sees_written(base: usize) {
     match libr9::rfork(libr9::RFPROC) {
         Some(libr9::Forked::Child) => {
             let bytes = base as *const u8;
-            // SAFETY: the range is the three pages the fork copied into the
-            // child, whole and readable.
+            // SAFETY: the range is the three pages the child has from the
+            // fork, whole and readable.
             unsafe {
                 for i in 0..3 * PAGE {
                     if bytes.add(i).read_volatile() != (i & 0xff) as u8 {
@@ -760,10 +779,10 @@ fn check_sleep_and_nsec() {
     }
 }
 
-/// The preemption check: a child spins in user mode until its maker closes a
-/// descriptor the two share, and the maker closes it only after a `sleep`.
-/// The child never gives the processor up, so the maker wakes, and the check
-/// ends, only if the tick preempts the child; without preemption selftest hangs
+/// The preemption check: a child for each CPU spins in user mode until their maker closes a
+/// descriptor they share, and the maker closes it only after a `sleep`.
+/// The children never give a processor up, so the maker wakes, and the check
+/// ends, only if the tick preempts a child; without preemption selftest hangs
 /// here.  The check rests on that order alone and measures no time.
 fn check_preemption() {
     let Some(shared) = libr9::open("/dev/null", libr9::OREAD) else {
@@ -772,28 +791,21 @@ fn check_preemption() {
     if libr9::seek(shared, 0, libr9::SEEK_CUR).is_none() {
         libr9::exits("selftest: the seek for the preemption check failed");
     }
-    match libr9::rfork(libr9::RFPROC) {
-        Some(libr9::Forked::Child) => {
+    for _ in 0..SPINNERS {
+        interrupt::child(0, || {
             while libr9::seek(shared, 0, libr9::SEEK_CUR).is_some() {
                 for _ in 0..SPIN_TURNS {
                     core::hint::spin_loop();
                 }
             }
             libr9::exits("spun")
-        }
-        Some(libr9::Forked::Parent(_)) => {
-            libr9::sleep(10);
-            if !libr9::close(shared) {
-                libr9::exits("selftest: the close for the preemption check failed");
-            }
-            let mut buf = [0u8; AWAIT_BUF_LEN];
-            match libr9::await_child(&mut buf) {
-                Some(msg) if exited_with(msg, "spun") => {}
-                _ => libr9::exits("selftest: preemption child did not exit spun"),
-            }
-        }
-        None => libr9::exits("selftest: preemption fork failed"),
+        });
     }
+    libr9::sleep(10);
+    if !libr9::close(shared) {
+        libr9::exits("selftest: the close for the preemption check failed");
+    }
+    (0..SPINNERS).for_each(|_| notes::collect("spun"));
 }
 
 /// Sleeps under system call load: two children each do 2,000 8 KiB `pread`s

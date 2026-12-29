@@ -11,10 +11,11 @@ cd "$(dirname "$0")/.." || exit 1
 cargo xtask dist --arch aarch64 --doom "$wad" || exit 1
 args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine") || exit 1
 log=$(mktemp)
-fifo=$(mktemp -u)
+# In a directory of its own, so that a grep over /tmp/* does not read the keys.
+fifo=$(mktemp -d)/keys
 mkfifo "$fifo" || exit 1
 pid=
-trap 'rm -f "$log" "$fifo"; [ -z "$pid" ] || kill "$pid" 2>/dev/null' EXIT
+trap 'rm -rf "$log" "${fifo%/*}"; [ -z "$pid" ] || kill "$pid" 2>/dev/null' EXIT
 trap 'exit 1' INT TERM
 # shellcheck disable=SC2086
 qemu-system-aarch64 $args -display none -monitor none \

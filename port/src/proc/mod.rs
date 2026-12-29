@@ -9,21 +9,26 @@
 //! interrupts are masked across one.  [`kproc`] and [`yield_now`] arrange
 //! the process under the lock, drop it, and only then switch; [`sched`]
 //! masks interrupts for the whole switch and restores the state it found on
-//! whichever side the switch lands.  A context pointer taken from a slot
-//! under the lock may still be switched to after the lock is dropped: the
-//! table is static memory whose slot states change only under the lock, a
-//! slot is freed only after the process that last ran on it has switched
-//! away from it, and interrupts are masked across the switch, so no other
-//! CPU or interrupt handler can free or reuse the slot while a switch to it
-//! is in flight.
+//! whichever side the switch lands.
+//!
+//! So a process is ready, asleep or dead for all to see while its CPU is still on its stack
+//! and its context is not saved.  Its slot says so, from the pick on, and as long as it does
+//! no other CPU runs the process or frees anything of it.  A process that is woken or yields
+//! meanwhile is ready but not on the run queue.  Once the switch away is complete and its
+//! address space is not loaded any more, the scheduler of its CPU ends that in one hold of the
+//! lock, and puts a ready process on the queue in the same hold.  Whoever picks it takes the
+//! lock after that release, and so finds all that was saved before it.  Nobody waits for the
+//! switch of another CPU.
+//!
+//! A process may go on at another CPU after every switch, and with interrupts enabled one can
+//! come at any instruction.  So what is found through [`mach`] is used only with interrupts
+//! masked, as in every hold of an [`IrqLock`], and by the scheduler, which stays on its CPU.
 //!
 //! A process runs with interrupts enabled: the scheduler switches to it with
 //! them masked, and [`proc_start`](sched::proc_start) unmasks them on a
 //! kernel process's first run, and the entry to user mode on a user
 //! process's, while [`sched`] restores the enabled state on each switch
-//! back.  The scheduler idles with interrupts masked: the wait ends when an
-//! interrupt becomes pending, and the scheduler unmasks after it returns so
-//! the pending handler runs before the next pick.
+//! back.  [`scheduler`] says how a CPU idles, and how it is called when a process comes.
 //!
 //! Preemption: the machine's timer tick marks a reschedule due in the
 //! CPU's [`Mach`](crate::mach::Mach), and the machine's IRQ return path
@@ -37,9 +42,9 @@
 //! masks from is what the exception return restores; and an [`IrqLock`]
 //! masks interrupts for as long as it is held, so no interrupt can arrive
 //! inside one.  A hold count is not needed: the masking makes the third
-//! condition follow from the first two.  A process that is woken also marks a
-//! reschedule due when the one that runs has used up a slice before, as
-//! [`RunQueue`](sched::RunQueue) says.
+//! condition follow from the first two.  When no CPU is idle, a process that is woken also
+//! marks a reschedule due on one whose process has used up a slice before, as
+//! [`RunQueue`](sched::RunQueue) says, and interrupts that CPU.
 //!
 //! A user process differs from a kernel process in two ways: it owns an
 //! address space, and the segments that are its fixed view of the user
@@ -53,7 +58,8 @@
 //!
 //! Every process records the pid of its maker, its parent, and a process
 //! that dies leaves its slot in the table as a zombie holding its reason
-//! until its parent collects it with [`wait`], as in Plan 9: a process with
+//! until its parent collects it with [`wait`], as in Plan 9.  It is a zombie, and the
+//! parent is told, only when all else it had has been given back: a process with
 //! no parent is freed at once, a process that dies frees its zombie
 //! children and gives its live children to the table to free when they
 //! die, and the parent sleeps on a rendez in its own slot until a child
@@ -81,11 +87,11 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::Ordering;
 
-use crate::arch::{AddrSpace, ArchContext, FpState, KStackHandle};
+use crate::arch::{AddrSpace, FpState, KStackHandle};
 use crate::chan::Chan;
 use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
-use crate::mach::{NO_PROCESS, mach};
+use crate::mach::{MAX_CPUS, NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
 use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
@@ -97,11 +103,14 @@ mod fork;
 mod info;
 pub mod note;
 mod sched;
+pub mod text;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
-pub use exec::{ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image};
+pub use exec::{
+    ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
+};
 pub use exit::{check_interrupted, kill, user_died, wait};
-pub use fork::{kproc, regroup, rfork, uproc, uproc_args};
+pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
@@ -225,26 +234,34 @@ impl Default for ErrStr {
 pub enum State {
     /// The slot is free for [`kproc`].
     Free,
-    /// Queued on the run queue, waiting to run.
+    /// Waiting to run: on the run queue, or about to go there while a CPU is still on its stack.
     Ready,
     /// Running on its CPU.
     Running,
     /// Asleep on a [`Rendez`](crate::sleep::Rendez) or in a timed sleep,
     /// until a wakeup or a timeout makes it ready again.
     Sleeping,
-    /// Returned from its function.  The scheduler frees its stack and slot
-    /// after switching away from it, never while running on it.
+    /// Ended, with a reason in its slot.  The scheduler frees its stack and address space
+    /// after switching away from it, never while running on it, and then frees the slot, or
+    /// makes it a [`Zombie`](State::Zombie) when the process has a parent.
     Dead,
-    /// Ended with a reason, and its parent has not collected it yet: the
-    /// slot holds the process's [`DeathReason`] until [`wait`] frees it.
-    /// The scheduler frees the process's stack and address space after
-    /// switching away from it, as it does for a [`Dead`](State::Dead)
-    /// process, and keeps the slot.
+    /// Ended, with nothing left but the slot, which holds the process's [`DeathReason`]
+    /// until its parent collects it with [`wait`].
     Zombie,
 }
 
-/// One process table slot: the process, its saved context, and its kernel
-/// stack.
+/// How a program starts: the address it enters at, its stack pointer, and the argument
+/// count and the address of the argument array, which its entry takes.
+#[derive(Clone, Copy)]
+struct UserEntry {
+    entry: usize,
+    sp: usize,
+    argc: usize,
+    argv: usize,
+}
+
+/// One process table slot: the process and its kernel stack.  Its saved context is apart, in
+/// [`sched::context`].
 pub(crate) struct Proc {
     pub(crate) pid: Pid,
     /// What the process runs: the last element of the path its last exec
@@ -253,25 +270,25 @@ pub(crate) struct Proc {
     /// The arguments of that exec.
     args: Args,
     pub(crate) state: State,
+    /// The CPU that is on its stack, or still has its context to save or its address space
+    /// loaded.  The scheduler sets this as it picks the process and clears it after the
+    /// switch back.
+    cpu: Option<usize>,
+    /// Where on the run queue it goes, when it is ready while a CPU has it.
+    place: sched::Place,
     /// The pid of the process that made this one, its parent, or 0 for a
     /// process made at boot or given to the table when its parent died.
     /// A process with a parent leaves its slot as a
     /// [`Zombie`](State::Zombie) when it dies, and the parent collects it
-    /// with [`wait`]; a process with no parent is freed at once.
+    /// with [`wait`]; the slot of one with no parent is free once all it had is given back.
     pub(crate) parent: Pid,
     /// The function the process runs and its argument, kept until the
     /// process first runs.  A kernel process holds one; a user process
     /// holds none.
     entry: Option<(fn(usize), usize)>,
-    /// The user address and stack pointer a user process enters user mode
-    /// at, kept until the process first runs.  A kernel process holds none.
-    user_entry: Option<(usize, usize)>,
-    /// The argument count and the address of the argument array a user
-    /// process's entry takes in x0 and x1, kept until the process first
-    /// runs: the process the boot starts through [`load_image`] carries its
-    /// one argument this way.  A process made otherwise holds none and
-    /// enters with both registers zero, as [`crate::arch::enter_user`] does.
-    user_args: Option<(usize, usize)>,
+    /// How a process that [`uproc_loaded`] made enters user mode, kept until it first
+    /// runs.  A kernel process and a child of [`rfork`] hold none.
+    user_entry: Option<UserEntry>,
     /// Whether it has used up a slice, or yielded, and not slept since.
     is_spent: bool,
     /// How long it has run in its turn among those, in nanoseconds.
@@ -289,14 +306,12 @@ pub(crate) struct Proc {
     /// The number of the group of processes that get a note together, or 0 for a
     /// kernel process.
     note_group: usize,
-    /// The reason this process died, held in its slot while it is a
-    /// [`Zombie`](State::Zombie) until its parent collects it with
-    /// [`wait`].
+    /// The reason this process died, held in its slot from then on until its parent collects
+    /// it with [`wait`].
     reason: DeathReason,
     /// The sleep point this process sleeps on in [`wait`] until a child of
-    /// it dies: the scheduler's reap of the child wakes this rendez, in one
-    /// hold of the table lock, once the child's slot is a zombie the wait
-    /// can collect.
+    /// it dies: the scheduler wakes this rendez in the hold of the table lock that
+    /// makes the child a zombie, which the wait can collect.
     pub(crate) wait_rendez: crate::sleep::Rendez,
     /// The deadline of the process's pending timed sleep on the machine's
     /// monotonic clock, set while it sleeps with one and cleared when the sleep
@@ -312,7 +327,6 @@ pub(crate) struct Proc {
     /// [`QLock`](crate::qlock::QLock) queue, or 0 when this process is the
     /// last waiter or waits on no qlock.
     pub(crate) qnext: Pid,
-    ctx: ArchContext,
     /// The floating-point and vector registers of a user process while another runs.
     fp: FpState,
     stack: Option<KStackHandle>,
@@ -324,6 +338,8 @@ pub(crate) struct Proc {
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     aspace: Option<AddrSpace>,
+    /// The hold on the text the process maps, for one that runs a program that was loaded.
+    text: Option<text::Hold>,
     /// The shared memory the process maps.
     attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
@@ -334,7 +350,7 @@ pub(crate) struct Proc {
     pub(crate) fdg: Option<Arc<FdGroup>>,
     /// The directory the process's relative paths walk from: the Chan of
     /// the directory, which `chdir` changes and a fork shares by
-    /// reference, like Plan 9's dot.  A process [`uproc`] makes starts at
+    /// reference, like Plan 9's dot.  A process [`uproc_loaded`] makes starts at
     /// `/`; a kernel process holds none.  The process that ends takes the
     /// Chan out of its slot and drops it with interrupts enabled and no
     /// lock held, as it does its [`fdg`](Proc::fdg).
@@ -343,14 +359,14 @@ pub(crate) struct Proc {
     /// changes, shared by reference count with the children a fork gives
     /// it to: a fork without `RFNAMEG` shares the group itself, one with
     /// it copies the table, and one with `RFCNAMEG` takes a fresh boot
-    /// group.  A user process [`uproc_args`] makes starts with the boot
+    /// group.  A user process [`uproc_loaded`] makes starts with the boot
     /// group; a kernel process holds none.
     ns: Option<Arc<crate::namespace::Nspace>>,
     /// The group of environment variables the process sees under `/env`,
     /// shared by reference count with the children a fork gives it to: a fork
     /// without `RFENVG` shares the group itself, one with it copies the
     /// variables, and one with `RFCENVG` starts an empty group.  A user
-    /// process [`uproc_args`] makes starts with an empty group; a kernel
+    /// process [`uproc_loaded`] makes starts with an empty group; a kernel
     /// process holds none.
     env: Option<Arc<EnvGroup>>,
     /// The last error the process's calls set, copied out by `errstr`.
@@ -364,10 +380,11 @@ impl Proc {
             name: [0; NAME_LEN],
             args: Args::new(),
             state: State::Free,
+            cpu: None,
+            place: sched::Place::Fresh,
             parent: 0,
             entry: None,
             user_entry: None,
-            user_args: None,
             is_spent: false,
             turn: 0,
             user_state: None,
@@ -380,11 +397,11 @@ impl Proc {
             wait: Wait::Uninterrupted,
             sleep_point: None,
             qnext: 0,
-            ctx: ArchContext::empty(),
             fp: FpState::new(),
             stack: None,
             segments: Segments::new(),
             aspace: None,
+            text: None,
             attached: Vec::new(),
             fdg: None,
             cwd: None,
@@ -410,6 +427,14 @@ impl Proc {
     /// Whether the slot holds a process that has not ended.
     fn is_live(&self) -> bool {
         !matches!(self.state, State::Free | State::Dead | State::Zombie)
+    }
+
+    /// Make the slot of a process that has ended, and given back what it had, free.
+    fn vacate(&mut self) {
+        self.pid = 0;
+        self.parent = 0;
+        self.reason = DeathReason::new();
+        self.state = State::Free;
     }
 }
 
@@ -444,6 +469,9 @@ pub(crate) struct Table {
     next_note_group: usize,
     pub(crate) procs: [Proc; NPROC],
     pub(crate) runq: sched::RunQueue,
+    /// Whether each CPU found the run queue empty when it last looked, and has not been called
+    /// since.  One that does not run the scheduler is never marked.
+    is_idle: [bool; MAX_CPUS],
 }
 
 impl Table {
@@ -453,6 +481,7 @@ impl Table {
             next_note_group: 1,
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
+            is_idle: [false; MAX_CPUS],
         }
     }
 
@@ -487,19 +516,35 @@ pub(crate) fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 }
 
 /// The process running on this CPU, or `None` when the scheduler itself is
-/// running.
+/// running.  For a process this is itself, wherever it goes on: interrupts are masked, so
+/// that it is not moved to another CPU after it has found the state of this one.
 pub fn up() -> Option<Pid> {
+    let status = crate::arch::splhi();
     let current = mach().current.load(Ordering::Relaxed);
+    crate::arch::splx(status);
     if current == NO_PROCESS { None } else { Some(current) }
 }
 
-/// Whether the process `pid` has exited: true once it is dead or a zombie
+/// Whether the process `pid` has exited and given back what it had: true once it is a zombie
 /// waiting to be collected, and once the slot has been freed.  A pid that
 /// was never live also reports dead.
 pub fn is_dead(pid: Pid) -> bool {
     TABLE.with(|table| match table.slot_of(pid) {
         None => true,
-        Some(idx) => matches!(table.procs[idx].state, State::Dead | State::Zombie),
+        Some(idx) => table.procs[idx].state == State::Zombie,
+    })
+}
+
+/// Whether a process that has ended still has memory to give back, for a check that
+/// none is lost.  [`pids`] leaves it out.
+pub fn is_any_ending() -> bool {
+    TABLE.with(|table| table.procs.iter().any(|proc| proc.state == State::Dead))
+}
+
+/// Whether a CPU runs a process or looks for one, for a check that none does before it may.
+pub fn is_any_scheduling() -> bool {
+    TABLE.with(|table| {
+        table.is_idle.contains(&true) || table.procs.iter().any(|proc| proc.cpu.is_some())
     })
 }
 
@@ -654,15 +699,15 @@ pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Put the table back to its boot state: every slot free, an empty run
-/// queue, pids starting again at one, this CPU with no current
+/// queue, pids starting again at one, and each CPU with no current
 /// process, no reschedule marked due, and no ticks counted.  What the processes
 /// left held drops after the hold.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     let left = TABLE.with(|table| core::mem::replace(table, Table::new()));
-    mach().current.store(NO_PROCESS, Ordering::Relaxed);
-    mach().preempt_due.store(false, Ordering::Relaxed);
-    mach().slice_ticks.store(0, Ordering::Relaxed);
+    crate::mach::reset_for_test();
+    crate::arch::forget_test_interrupts();
+    tests::forget_picks();
     drop(left);
 }
 
@@ -687,17 +732,54 @@ pub(crate) fn set_segments_for_test(segments: Segments) {
     });
 }
 
-/// End the process `pid`, which need not run, and let the scheduler reap it: a
-/// child of a live process then waits to be collected.
+/// Make a user process that enters at `entry` with the stack pointer `sp`, without text or
+/// arguments, as [`uproc_loaded`] does.
+#[cfg(test)]
+pub(crate) fn uproc(
+    name: &str,
+    aspace: AddrSpace,
+    segments: Segments,
+    entry: usize,
+    sp: usize,
+    fdg: Option<Arc<FdGroup>>,
+) -> Pid {
+    let args = Args::new();
+    let loaded = Loaded { aspace, text: None, segments, entry, sp, argc: 0, argv: 0, args };
+    uproc_loaded(name, loaded, fdg)
+}
+
+/// The segments of the running process.
+#[cfg(test)]
+pub(crate) fn segments_for_test() -> Segments {
+    info::with_live(up().expect("a process"), |proc| Ok(proc.segments)).expect("it lives")
+}
+
+/// Give the running process a hold on `text`, which its space maps.
+#[cfg(test)]
+pub(crate) fn set_text_for_test(text: text::Hold) {
+    let me = up().expect("a process");
+    let old = info::with_live(me, |proc| Ok(proc.text.replace(text))).expect("it lives");
+    drop(old);
+}
+
+/// Unmap the text of the running process and let go of it.
+#[cfg(test)]
+pub(crate) fn end_text_for_test() {
+    let me = up().expect("a process");
+    let text = info::with_live(me, |proc| Ok(proc.text.take())).expect("it lives");
+    let text = text.expect("it has a text");
+    text.unmap(current_aspace().expect("a space"));
+}
+
+/// End the process `pid`, which need not run, and do what the scheduler does then: a
+/// child of a live process waits to be collected after that.
 #[cfg(test)]
 pub(crate) fn end_for_test(pid: Pid) {
     exit::close_files(pid);
     with_table(|table| exit::die(table, pid, DeathReason::new()));
-    if let Some((_, Some(aspace), _)) = sched::reap(pid) {
-        crate::arch::aspace_free(aspace);
-        if let Some(own) = up().filter(|&me| me != pid).and_then(|_| current_aspace()) {
-            crate::arch::aspace_switch(own);
-        }
+    sched::after_switch(pid, crate::arch::splhi());
+    if let Some(own) = up().filter(|&me| me != pid).and_then(|_| current_aspace()) {
+        crate::arch::aspace_switch(own);
     }
 }
 

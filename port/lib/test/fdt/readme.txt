@@ -13,3 +13,7 @@ This folder contains test files for the devicetree code in the fdt module.  Each
   status, for the code that skips disabled nodes.  Written for these tests
 - test6.dtb: A small tree with a PCI root complex, a bridge behind it, a
   /chosen bootargs, and two interrupt controllers.  Written for these tests
+- test7.dtb: The /psci and /cpus nodes of QEMU's virt with -smp 4
+- test8.dtb: A small tree whose CPUs have two-cell affinities, a boot CPU that is
+  not the first, and every kind of enable-method, status and cpu-release-addr
+  that the code that starts CPUs tells apart.  Written for these tests

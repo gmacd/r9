@@ -91,7 +91,8 @@ const UARTICR_ALL: u32 = 0x7ff;
 /// The console's baud rate.
 const BAUD: u64 = 115_200;
 
-/// How long a running UART gets to send what it holds, which takes 3 ms.
+/// How long a running UART gets to send what it holds, which takes 3 ms.  It may be given more
+/// meanwhile.
 const SEND_LIMIT_NS: u64 = 10_000_000;
 
 /// The baud rate divisor, in whole and 64ths, of a UART whose clock runs at
@@ -152,7 +153,7 @@ impl<R: Registers> Pl011<R> {
     /// starts the UART.
     pub fn set_baud_rate(&self, clock_hz: u32, wait: &Wait<'_>) -> Result<()> {
         let (whole, fraction) = baud_divisors(clock_hz)?;
-        wait(SEND_LIMIT_NS, &mut || self.uart.read32(UARTFR) & UARTFR_BUSY == 0);
+        self.flush(wait);
         self.uart.write32(UARTCR, 0);
         self.uart.write32(UARTLCR_H, 0);
         self.uart.write32(UARTIBRD, whole);
@@ -160,11 +161,10 @@ impl<R: Registers> Pl011<R> {
         Ok(())
     }
 
-    /// Wait until every byte written has been sent.
-    pub fn flush(&self) {
-        while self.uart.read32(UARTFR) & UARTFR_BUSY != 0 {
-            core::hint::spin_loop();
-        }
+    /// Wait until every byte written before this has been sent.  The UART stays busy for as long
+    /// as other CPUs print, so the wait has a limit, in which it sends all that it holds.
+    pub fn flush(&self, wait: &Wait<'_>) {
+        wait(SEND_LIMIT_NS, &mut || self.uart.read32(UARTFR) & UARTFR_BUSY == 0);
     }
 
     /// Interrupt when the receive FIFO is an eighth full, which leaves the most
@@ -323,6 +323,20 @@ mod tests {
             assert_eq!(*uart.uart.writes.borrow(), expected);
             assert!(uart.uart.fifo.borrow().is_empty());
         }
+    }
+
+    /// A UART that other CPUs keep busy does not hold up the reset.
+    #[test]
+    fn a_flush_ends_while_others_print() {
+        let uart = Pl011 { uart: FakeUart::new(b"", None) };
+        uart.uart.busy.set(true);
+        let looks = Cell::new(0);
+        uart.flush(&|limit, done| {
+            assert_eq!(limit, 10_000_000);
+            looks.set((0..3).take_while(|_| !done()).count());
+            false
+        });
+        assert_eq!(looks.get(), 3);
     }
 
     #[test]

@@ -106,7 +106,8 @@ else
 fi
 
 input="$root/spike/boot-expect/$machine.in"
-fifo=$(mktemp -u)
+# In a directory of its own, so that a grep over /tmp/* does not read the keys.
+fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
 pid=$!
@@ -129,7 +130,7 @@ done
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
 exec 3>&-
-rm -f "$fifo"
+rm -r "${fifo%/*}"
 
 status=0
 if grep -q -i "panic" "$log"; then

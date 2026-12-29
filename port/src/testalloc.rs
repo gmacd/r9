@@ -69,6 +69,15 @@ pub(crate) fn without_allocation<R>(n: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Do as [`without_allocation`] does, and return too whether `f` came to the allocation that
+/// fails, for one that may do without it.
+pub(crate) fn without_allocation_if_any<R>(n: usize, f: impl FnOnce() -> R) -> (R, bool) {
+    without_allocation(n, || {
+        let result = f();
+        (result, !ONCE.get())
+    })
+}
+
 /// Run `f` as [`unlimited`] does, and leave what it allocates and frees out of
 /// [`in_use`]: for what a fake remembers between calls.
 pub(crate) fn aside<R>(f: impl FnOnce() -> R) -> R {

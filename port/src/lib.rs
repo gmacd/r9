@@ -40,6 +40,7 @@ pub mod mem;
 pub mod namespace;
 pub mod once;
 pub mod pagealloc;
+pub mod pagecount;
 pub mod path;
 pub mod pci;
 pub mod proc;

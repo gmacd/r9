@@ -9,7 +9,14 @@
 //! in the kernel on a user address that passed validation is a kernel bug
 //! and may panic.  The caller must therefore run with the process's
 //! address space loaded.
+//!
+//! A page that a fork left in several spaces is read-only until one of them writes it.
+//! The kernel does not wait for the fault: it has each page of the range be the process's
+//! own before it writes the first byte.
 
+use crate::arch::{Owned, own_page};
+use crate::dev::{ERR_BADADDR, ERR_NOMEM};
+use crate::mem::PAGE_SIZE_4K;
 use crate::proc;
 use crate::segment::{Segment, UZERO};
 
@@ -34,15 +41,17 @@ pub fn copy_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
 /// Copy `src` into user memory at `user_addr`: the whole range is checked
 /// against the calling process's segments and their write permission
 /// before the first byte is written, so a write to a text segment is
-/// refused.  A range that wraps or falls outside the segments is refused.
+/// refused.  A range that wraps or falls outside the segments is refused.  Fails as
+/// [`check_writable`] does, with nothing written.
 pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
-    check_current(user_addr, src.len(), true)?;
+    check_writable(user_addr, src.len())?;
     if src.is_empty() {
         return Ok(());
     }
     // SAFETY: the range was just checked to lie in the calling process's
-    // segments and to allow writes, and the caller runs with the process's
-    // address space loaded, so the write stays inside mapped user memory.
+    // segments and to allow writes, its pages are the process's own, and the
+    // caller runs with the process's address space loaded, so the write
+    // stays inside mapped user memory that is writable.
     // A fault on an address that passed the check is a kernel bug and may
     // panic.
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), user_addr as *mut u8, src.len()) };
@@ -53,11 +62,24 @@ pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
 /// process may write: the range does not wrap, every address of it lies in
 /// one of the caller's segments, and every segment it touches allows
 /// writes.  A zero length touches no address and passes wherever it sits.
-/// Checking changes nothing, so a call can hold a range's worth before it
-/// writes: a buffer that fails this check fails the copy-out that follows
-/// it too.
+/// A range that fails gives [`ERR_BADADDR`].
+///
+/// The pages of the range that other spaces have too are copied, which gives
+/// [`ERR_NOMEM`] when there is no memory for that.  Only a fork of the process
+/// itself shares them again, so once this has passed, a copy-out to the range in
+/// the same system call does not fail, however long the call sleeps in between.
+/// What the program sees in its memory does not change.
 pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
-    check_current(user_addr, len, true)
+    check_current(user_addr, len, true).map_err(|_| ERR_BADADDR)?;
+    let first = user_addr - user_addr % PAGE_SIZE_4K;
+    for page in (first..user_addr + len).step_by(PAGE_SIZE_4K).filter(|_| len > 0) {
+        match own_page(page) {
+            Owned::Yes => {}
+            Owned::NotWritable => return Err(ERR_BADADDR),
+            Owned::NoMemory => return Err(ERR_NOMEM),
+        }
+    }
+    Ok(())
 }
 
 /// [`check_range`] with the segments of the calling process.

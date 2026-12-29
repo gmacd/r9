@@ -1,5 +1,5 @@
 //! Memory that several processes map at once: the pages of a segment of
-//! [`devseg`](crate::devseg), or the screen's.
+//! [`devseg`](crate::devseg), the text of a program, or the screen's.
 //!
 //! The pages belong to a [`Shared`] or a device, and not to the address spaces that map them:
 //! a space that is copied leaves them out, and one that is freed leaves them be.
@@ -38,16 +38,55 @@ enum Pages {
 impl Shared {
     /// Zeroed pages for `len` bytes, which is more than 0, or [`ERR_NOMEM`].
     pub fn new(len: usize) -> crate::Result<Arc<Shared>> {
-        let count = len.div_ceil(PAGE_SIZE_4K);
         let mut pages = Vec::new();
-        pages.try_reserve_exact(count).map_err(|_| ERR_NOMEM)?;
+        pages.try_reserve_exact(len.div_ceil(PAGE_SIZE_4K)).map_err(|_| ERR_NOMEM)?;
         let mut shared = Shared(Pages::Own(pages));
-        if let Pages::Own(pages) = &mut shared.0 {
-            for _ in 0..count {
-                pages.push(arch::page_alloc().ok_or(ERR_NOMEM)?);
-            }
-        }
+        shared.grow(len)?;
         Arc::try_new(shared).map_err(|_| ERR_NOMEM)
+    }
+
+    /// Memory of no pages, for [`grow`](Shared::grow).
+    pub(crate) const fn empty() -> Shared {
+        Shared(Pages::Own(Vec::new()))
+    }
+
+    /// Add zeroed pages until there are enough for `len` bytes, or fail with
+    /// [`ERR_NOMEM`] and keep those it has added.
+    pub(crate) fn grow(&mut self, len: usize) -> crate::Result<()> {
+        let pages = self.own();
+        while pages.len() < len.div_ceil(PAGE_SIZE_4K) {
+            pages.try_reserve(1).map_err(|_| ERR_NOMEM)?;
+            pages.push(arch::page_alloc().ok_or(ERR_NOMEM)?);
+        }
+        Ok(())
+    }
+
+    /// Write `bytes` at `offset`, in pages that are there.  Nobody maps the memory yet, since
+    /// it has no other reference.
+    pub(crate) fn write(&mut self, offset: usize, bytes: &[u8]) {
+        let pages = self.own();
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = offset + done;
+            let within = at % PAGE_SIZE_4K;
+            let len = (PAGE_SIZE_4K - within).min(bytes.len() - done);
+            arch::page_write(pages[at / PAGE_SIZE_4K], within, &bytes[done..done + len]);
+            done += len;
+        }
+    }
+
+    /// Make what has been written instructions, which [`map`](Shared::map) can then map to
+    /// execute.
+    pub(crate) fn make_text(&mut self) {
+        arch::pages_to_text(self.own());
+    }
+
+    /// The list of its own pages.  Panics for the memory of a device.
+    fn own(&mut self) -> &mut Vec<u64> {
+        match &mut self.0 {
+            Pages::Own(pages) => pages,
+            Pages::Device { .. } => panic!("shared: the memory of a device"),
+        }
     }
 
     /// The memory of a device at `ranges`, which start at pages and stay for good.  It is

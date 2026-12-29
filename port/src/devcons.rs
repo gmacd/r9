@@ -12,19 +12,26 @@
 //! masks them too.
 //!
 //! [`receive`] works in steps, and gives up each lock before it takes the next: the
-//! input lock for an edit, the process table lock to wake a reader and again to send the
-//! note, and, once no input waits, the input lock for the next piece of echo and the
-//! output lock to write it.  So the input and output locks have no order between them.
+//! input lock for an edit, once no input waits, the input lock for the next piece of echo and
+//! the output lock to write it, and at the end the process table lock to wake a reader and
+//! again to send the note.  So the input and output locks have no order between them.
 //! No lock is taken under the input lock.  It is itself taken under the process table
 //! lock, by the test of a sleeper.
 //!
 //! There is one caller of [`receive`] at a time, a driver's, and that alone keeps the
 //! echo in the order of the edits.  An interrupt cannot come in the middle of a print on
 //! its own CPU, because the output lock masks it.  On another CPU the echo spins until
-//! the print's hold of the lock is over.  A reader there, or one that preempts the
-//! process that polls, can print before the echo of the line it read.
+//! the print's hold of the lock is over.
 //!
-//! No wakeup is lost: a line is ready before its reader is woken, both the wakeup and
+//! What was typed is ready to be read, and the note of the interrupt key is sent, when the
+//! call of [`receive`] ends.  So a program on another CPU, or one that preempts the process that
+//! polls, does not print what comes of a line before the echo of that line is out.  Several
+//! interrupt keys in one call are one note, unless the note group changes in between: then the
+//! one before has its note at once.
+//!
+//! After a panic one CPU has the output for good, with [`seize`], whoever held the lock.
+//!
+//! No wakeup is lost: input is ready before its reader is woken, both the wakeup and
 //! the reader's test take the process table lock, and the reader tests in the hold that
 //! puts it to sleep.  So the test sees the line, or the wakeup finds the sleeper.
 //!
@@ -43,12 +50,14 @@
 //! Processes run in between the calls, until the next interrupt, for as long as the FIFO
 //! takes to have in it what raises that.
 
+use crate::arch::cpu_id;
 use crate::line::{Echo, Line, is_continuation};
-use crate::mcslock::IrqLock;
+use crate::mcslock::{IrqLock, LockNode};
 use crate::once::Once;
 use crate::proc::note;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
+use core::cell::SyncUnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -101,13 +110,96 @@ impl fmt::Write for EarlyLog {
     }
 }
 
-/// Where console output goes: to the UART, or to the log until there is one.
-struct Output {
-    uart: Option<&'static dyn Uart>,
-    log: EarlyLog,
+/// The value of [`Cons::seized_by`] while every CPU can print.
+const NOBODY: usize = usize::MAX;
+
+/// Where console output goes, to the UART or to the log until there is one, and the CPU that
+/// took it for good, if one has.
+struct Cons {
+    /// Whoever writes to either holds this lock, but for the CPU that took the output.
+    log: IrqLock<EarlyLog>,
+    /// Outside the lock, so that CPU makes no reference to what the holder may still use.
+    uart: SyncUnsafeCell<Option<&'static dyn Uart>>,
+    /// The place of that CPU in the lock's queue, which it never leaves.
+    seizer: LockNode,
+    seized_by: AtomicUsize,
 }
 
-static CONS: IrqLock<Output> = IrqLock::new("cons", Output { uart: None, log: EarlyLog::new() });
+impl Cons {
+    const fn new() -> Cons {
+        Cons {
+            log: IrqLock::new("cons", EarlyLog::new()),
+            uart: SyncUnsafeCell::new(None),
+            seizer: LockNode::new(),
+            seized_by: AtomicUsize::new(NOBODY),
+        }
+    }
+
+    /// Whether this CPU has the output for good.  Only one that masks interrupts from then
+    /// on does, so nothing that asks this can move away from it.
+    fn is_seized_here(&self) -> bool {
+        let cpu = self.seized_by.load(Ordering::Relaxed);
+        cpu != NOBODY && cpu == cpu_id()
+    }
+
+    /// The UART, for a CPU that holds the lock or has the output for good.
+    fn uart(&self) -> Option<&'static dyn Uart> {
+        // SAFETY: this only copies it, and `set_uart` changes it with the lock held, while
+        // boot runs on the only CPU.
+        unsafe { *self.uart.get() }
+    }
+
+    /// Do what [`Console::set_uart`] says.
+    fn set_uart(&self, uart: &'static dyn Uart) {
+        self.log.with(|log| {
+            log.replay(uart);
+            // SAFETY: whoever reads it holds the lock too, or is the CPU that this runs on.
+            unsafe { *self.uart.get() = Some(uart) };
+        });
+    }
+
+    /// Print `args`, under the lock unless this CPU has the output for good.  That one prints
+    /// whatever another may still print from before, and nothing if there is no UART, since
+    /// nobody replays the log any more.
+    fn print(&self, args: fmt::Arguments) {
+        // XXX: Just for testing.
+        use fmt::Write;
+        if self.is_seized_here() {
+            if let Some(uart) = self.uart() {
+                let _ = UartWriter { uart }.write_fmt(args);
+            }
+            return;
+        }
+        self.log.with(|log| {
+            let _ = match self.uart() {
+                Some(uart) => UartWriter { uart }.write_fmt(args),
+                None => log.write_fmt(args),
+            };
+        });
+    }
+
+    /// Do what [`seize`] says.
+    fn seize(&'static self, wait: impl FnOnce(&mut dyn FnMut() -> bool)) {
+        if self.is_seized_here() {
+            return;
+        }
+        self.seized_by.store(cpu_id(), Ordering::Relaxed);
+        // SAFETY: only the first CPU to seize the output gets here, and only once.
+        unsafe { self.log.join_for_good(&self.seizer) };
+        wait(&mut || self.seizer.has_lock());
+    }
+}
+
+static CONS: Cons = Cons::new();
+
+/// Have only this CPU print from now on, after a panic, whoever holds the output lock, itself
+/// included.  `wait` calls what it is given until that gives true, once the holder is done, or
+/// until it has waited long enough.  Whoever else prints later waits for good.
+///
+/// Only one CPU may call this, which masks interrupts for good before.
+pub fn seize(wait: impl FnOnce(&mut dyn FnMut() -> bool)) {
+    CONS.seize(wait);
+}
 
 /// Console is what should be used in almost all cases, as it ensures threadsafe
 /// use of the console.
@@ -115,14 +207,11 @@ pub struct Console;
 
 impl Console {
     /// Set the UART the console writes to, and write to it what was printed
-    /// while there was none.  The caller builds the UART
+    /// while there was none.  Only boot does this, on the only CPU.  The caller builds the UART
     /// outside the console lock and passes a plain shared reference, so a
     /// UART that fails to build can still print.
     pub fn set_uart(uart: &'static dyn Uart) {
-        CONS.with(|cons| {
-            cons.log.replay(uart);
-            cons.uart = Some(uart);
-        });
+        CONS.set_uart(uart);
     }
 }
 
@@ -145,26 +234,22 @@ impl fmt::Write for UartWriter<'_> {
 /// masks interrupts until the UART has taken them all: a caller with much to
 /// write calls this with a little at a time.
 pub fn write_bytes(bytes: &[u8]) {
-    CONS.with(|cons| {
-        let Some(uart) = cons.uart else {
-            cons.log.push(bytes);
-            return;
-        };
-        for &b in bytes {
-            putb(uart, b);
-        }
-    });
+    CONS.log.with(|log| write_bytes_to(CONS.uart(), log, bytes));
+}
+
+/// Write `bytes` to `uart`, or to `log` if there is none.
+fn write_bytes_to(uart: Option<&dyn Uart>, log: &mut EarlyLog, bytes: &[u8]) {
+    let Some(uart) = uart else {
+        log.push(bytes);
+        return;
+    };
+    for &b in bytes {
+        putb(uart, b);
+    }
 }
 
 pub fn print(args: fmt::Arguments) {
-    // XXX: Just for testing.
-    use fmt::Write;
-    CONS.with(|cons| {
-        let _ = match cons.uart {
-            Some(uart) => UartWriter { uart }.write_fmt(args),
-            None => cons.log.write_fmt(args),
-        };
-    });
+    CONS.print(args);
 }
 
 #[macro_export]
@@ -296,6 +381,8 @@ const RUB_OUT: &[u8] = b"\x08 \x08";
 struct Input {
     line: Line,
     echoes: Echoes,
+    /// Whether a call of [`receive`] is at work, and nothing is to be read before it ends.
+    is_receiving: bool,
     /// The note group that gets the note, or 0 for none.  No group has the number of
     /// one that is gone, so a note to that gets to nobody.
     group: usize,
@@ -303,7 +390,12 @@ struct Input {
 
 impl Input {
     const fn new() -> Input {
-        Input { line: Line::new(), echoes: Echoes::new(), group: 0 }
+        Input { line: Line::new(), echoes: Echoes::new(), is_receiving: false, group: 0 }
+    }
+
+    /// Whether there is something to read.
+    fn is_ready(&self) -> bool {
+        !self.is_receiving && self.line.is_ready()
     }
 }
 
@@ -321,41 +413,56 @@ static READERS: QLock<()> = QLock::new(());
 /// done after everything else when this returns.  The module's documentation says in
 /// what order things are done, and how long it takes.
 pub fn receive(next: impl Fn() -> Option<u8>) {
-    INPUT.with_leaf(|input| input.echoes.start());
-    loop {
+    INPUT.with_leaf(|input| {
+        input.echoes.start();
+        input.is_receiving = true;
+    });
+    let mut interrupted = None;
+    let is_ready = loop {
         while let Some(b) = next() {
-            input(b);
+            if let Some(group) = input(b)
+                && let Some(before) = interrupted.replace(group)
+                && before != group
+            {
+                note::post_to_group(before, &note::INTERRUPT);
+            }
         }
-        match INPUT.with_leaf(|input| input.echoes.pop()) {
-            None => return,
+        let (echo, is_ready) = INPUT.with_leaf(|input| {
+            let echo = input.echoes.pop();
+            input.is_receiving = echo.is_some();
+            (echo, input.is_ready())
+        });
+        match echo {
+            None => break is_ready,
             Some(Echo::Nothing) => {}
             Some(Echo::Byte(b)) => write_bytes(&[b]),
             Some(Echo::Control(b)) => write_bytes(&[b'^', b + b'@']),
             Some(Echo::RubOut(_)) => write_bytes(RUB_OUT),
         }
+    };
+    if is_ready {
+        READABLE.wakeup();
+    }
+    if let Some(group) = interrupted {
+        note::post_to_group(group, &note::INTERRUPT);
     }
 }
 
-/// Do what the byte `b` does, and leave its echo to be written.
+/// Do what the byte `b` does, and leave its echo to be written.  When it is the interrupt key
+/// this gives the group that is to have the note.
 ///
 /// The reset keys work whether or not anybody reads the input and in every mode, and
 /// they are input too.
-fn input(b: u8) {
+fn input(b: u8) -> Option<usize> {
     watch_for_reset(b);
-    let (effect, group) = INPUT.with_leaf(|input| {
+    INPUT.with_leaf(|input| {
         let effect = input.line.input(b);
         input.echoes.push(effect.echo);
         if effect.is_interrupt {
             input.echoes.push(Echo::Byte(b'\n'));
         }
-        (effect, input.group)
-    });
-    if effect.is_ready {
-        READABLE.wakeup();
-    }
-    if effect.is_interrupt {
-        note::post_to_group(group, &note::INTERRUPT);
-    }
+        effect.is_interrupt.then_some(input.group)
+    })
 }
 
 /// Read into `buf` what [`Line::take`] gives, sleeping until there is something: a
@@ -371,10 +478,11 @@ pub fn read(buf: &mut [u8]) -> crate::Result<usize> {
     READERS.with_interruptible(|_| {
         loop {
             crate::proc::check_interrupted()?;
-            if let Some(len) = INPUT.with_leaf(|input| input.line.take(buf)) {
+            let take = |input: &mut Input| input.is_ready().then(|| input.line.take(buf))?;
+            if let Some(len) = INPUT.with_leaf(take) {
                 return Ok(len);
             }
-            READABLE.sleep(|| INPUT.with_leaf(|input| input.line.is_ready()))?;
+            READABLE.sleep(|| INPUT.with_leaf(|input| input.is_ready()))?;
         }
     })
 }
@@ -411,6 +519,7 @@ impl RawHold {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::arch::{on_test_cpu, splhi, splx};
 
     /// Forget all input, the mode and the note group.
     pub(crate) fn reset() {
@@ -421,6 +530,15 @@ pub(crate) mod tests {
     pub(crate) fn type_keys(keys: &[u8]) {
         let left = std::cell::RefCell::new(keys.iter().copied());
         receive(|| left.borrow_mut().next());
+    }
+
+    /// Type the interrupt key twice, and call `look` before each piece of its echo.
+    pub(crate) fn press_interrupt_key(look: impl Fn()) {
+        let keys = std::cell::RefCell::new(b"line\x03\x03".iter().copied());
+        receive(|| {
+            look();
+            keys.borrow_mut().next()
+        });
     }
 
     /// Whether a reader has the turn.
@@ -449,6 +567,104 @@ pub(crate) mod tests {
         let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
         log.replay(&uart);
         std::string::String::from_utf8(uart.0.into_inner().unwrap()).unwrap()
+    }
+
+    /// A console, where it writes to, and a place in the queue of its lock.
+    type Recorded = (&'static Cons, &'static Recorder, &'static LockNode);
+
+    /// A console of its own that writes to a [`Recorder`], for the life of the tests.
+    fn recorded() -> Recorded {
+        static ALL: std::sync::Mutex<std::vec::Vec<Recorded>> =
+            std::sync::Mutex::new(std::vec::Vec::new());
+        let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
+        let uart: &'static Recorder = std::boxed::Box::leak(std::boxed::Box::new(uart));
+        let cons: &'static Cons = std::boxed::Box::leak(std::boxed::Box::new(Cons::new()));
+        cons.set_uart(uart);
+        let recorded: Recorded =
+            (cons, uart, std::boxed::Box::leak(std::boxed::Box::new(LockNode::new())));
+        ALL.lock().unwrap().push(recorded);
+        recorded
+    }
+
+    /// A CPU that panics in the middle of a print has its message out, and those that ask for
+    /// the output later, or asked before, never get it.
+    #[test]
+    fn a_cpu_that_panics_in_a_print_prints() {
+        let status = splhi();
+        let (cons, uart, other) = recorded();
+        cons.log.with(|_| {
+            // SAFETY: the node is new.
+            on_test_cpu(1, || unsafe { cons.log.join_for_good(other) });
+            let mut looks = 0;
+            cons.seize(|done| looks = (0..3).take_while(|_| !done()).count());
+            assert_eq!(looks, 3, "it had the lock already");
+            assert!(cons.is_seized_here());
+            cons.print(format_args!("panic"));
+            cons.seize(|_| panic!("it waits again"));
+            cons.print(format_args!("ked"));
+        });
+        assert_eq!(*uart.0.lock().unwrap(), b"panicked");
+        let (cons, _, late) = recorded();
+        cons.seize(|done| assert!(done()));
+        // SAFETY: the node is new.
+        on_test_cpu(1, || unsafe { cons.log.join_for_good(late) });
+        assert!(!late.has_lock());
+        splx(status);
+    }
+
+    /// Have CPU 1 hold the lock of `cons` until it is told to finish, then print `other.` and
+    /// be done.  This gives what tells it to, and the thread that is CPU 1.
+    fn print_slowly(
+        cons: &'static Cons,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (is_held, held) = std::sync::mpsc::channel();
+        let (finish, is_to_finish) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            crate::arch::set_test_cpu_id(1);
+            cons.log.with(|log| {
+                is_held.send(()).unwrap();
+                is_to_finish.recv().unwrap();
+                assert!(!cons.is_seized_here());
+                write_bytes_to(cons.uart(), log, b"other.");
+            });
+        });
+        held.recv().unwrap();
+        (finish, other)
+    }
+
+    /// The print of another CPU is over before the message, when it ends in time, and the
+    /// other does not have the output for its own.
+    #[test]
+    fn the_message_waits_for_the_print_of_another_cpu() {
+        let status = splhi();
+        let (cons, uart, _) = recorded();
+        let (finish, other) = print_slowly(cons);
+        cons.seize(|done| {
+            assert!(!done());
+            finish.send(()).unwrap();
+            while !done() {
+                std::thread::yield_now();
+            }
+        });
+        cons.print(format_args!("panic"));
+        assert_eq!(*uart.0.lock().unwrap(), b"other.panic");
+        other.join().unwrap();
+        splx(status);
+    }
+
+    /// The message does not wait for good for a CPU that is too slow, which may go on after it.
+    #[test]
+    fn the_message_does_not_wait_for_a_slow_cpu() {
+        let status = splhi();
+        let (cons, uart, _) = recorded();
+        let (finish, other) = print_slowly(cons);
+        cons.seize(|done| assert!(!done()));
+        cons.print(format_args!("panic"));
+        finish.send(()).unwrap();
+        other.join().unwrap();
+        cons.print(format_args!("ked"));
+        assert_eq!(*uart.0.lock().unwrap(), b"panicother.ked");
+        splx(status);
     }
 
     /// A UART whose line has as much to receive as it sends: a byte of `paste` comes for
@@ -492,6 +708,25 @@ pub(crate) mod tests {
         fn getb(&self) -> Option<u8> {
             PASTED.lock().unwrap().fifo.pop_front()
         }
+    }
+
+    /// Another CPU finds nothing to read before the echo is out, though the line is whole.
+    #[test]
+    fn a_line_is_read_after_its_echo() {
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        reset();
+        let is_ready = || on_test_cpu(1, || INPUT.with_leaf(|input| input.is_ready()));
+        let keys = std::cell::RefCell::new(b"ab\n".iter().copied());
+        let looks = std::cell::Cell::new(0);
+        receive(|| {
+            assert!(!is_ready());
+            looks.set(looks.get() + 1);
+            keys.borrow_mut().next()
+        });
+        assert!(looks.get() > 4, "there was no echo");
+        assert!(is_ready());
+        reset();
     }
 
     /// A paste as fast as the line carries it is all input, though its newlines take
