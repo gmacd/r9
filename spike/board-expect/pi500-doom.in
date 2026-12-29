@@ -1,3 +1,3 @@
 init: starting rc|for(i in `{ps | grep usbd | sed 's/^ *//; s/ .*//'}) echo kill >/proc/$i/ctl; usbd -v &\nsleep 5; echo listed^' 'interfaces\n
 listed interfaces|doom -timedemo demo1; cat /dev/audiostat\n
-gametics in|doom &\n
+fps)|doom &\n
