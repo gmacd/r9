@@ -40,7 +40,9 @@ extern "C" fn main() {
     }
     let (mut fb, mut screen) = open();
     let mut text = Text::new(&screen);
-    show(&mut text, &mut fb, &mut screen, clear);
+    if let Err(err) = clear(&fb, &screen) {
+        follow(err, &mut text, &mut fb, &mut screen);
+    }
     let mut buf = [0u8; MAX_PARTIAL + READ_LEN];
     let mut partial = 0;
     loop {
@@ -49,38 +51,42 @@ extern "C" fn main() {
         if n == 0 {
             return;
         }
+        let now = size_now();
+        if (now.width, now.height) != (screen.width, screen.height) {
+            follow(RESIZED.into(), &mut text, &mut fb, &mut screen);
+        }
         let len = partial + n;
         let left = text.put_bytes(&buf[..len]);
         buf.copy_within(len - left..len, 0);
         partial = left;
-        show(&mut text, &mut fb, &mut screen, |_, _| Ok(()));
+        if let Err(err) = text.draw(&fb, &screen) {
+            follow(err, &mut text, &mut fb, &mut screen);
+        }
     }
 }
 
 /// Take the screen, and find its size.
 fn open() -> (File, Screen) {
     let fb = File::open("/dev/fb", libr9::OWRITE).unwrap_or_else(|err| libr9::fail("/dev/fb", err));
-    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
-    (fb, screen)
+    (fb, size_now())
 }
 
-/// Do `first` and draw what changed of `text`, or all of it if the screen is a window that got
-/// another size.
-fn show(
-    text: &mut Text,
-    fb: &mut File,
-    screen: &mut Screen,
-    first: impl FnOnce(&File, &Screen) -> Result<(), Error>,
-) {
-    let mut drawn = first(fb, screen).and_then(|()| text.draw(fb, screen));
-    while let Err(err) = drawn {
-        if err != RESIZED {
-            libr9::fail("/dev/fb", err)
-        }
+fn size_now() -> Screen {
+    libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err))
+}
+
+/// Take the screen again and draw all of `text`, if `err` says that it is a window that got another
+/// size.  Any other error ends the program.
+fn follow(mut err: Error, text: &mut Text, fb: &mut File, screen: &mut Screen) {
+    while err == RESIZED {
         (*fb, *screen) = open();
         text.resize(screen);
-        drawn = clear(fb, screen).and_then(|()| text.draw(fb, screen));
+        match clear(fb, screen).and_then(|()| text.draw(fb, screen)) {
+            Ok(()) => return,
+            Err(next) => err = next,
+        }
     }
+    libr9::fail("/dev/fb", err)
 }
 
 /// The characters on the screen, and where the next one goes.
