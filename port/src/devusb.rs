@@ -35,7 +35,7 @@
 //! | `detach` | any but a root hub's | lets the whole device go and disables its port |
 //! | `maxpkt 8` | an endpoint in `config` | its descriptor's size of a packet |
 //! | `pollival 10` | an endpoint in `config` | its descriptor's `bInterval` |
-//! | `clrhalt` | any but a root hub's | ends the halt, at the device too |
+//! | `clrhalt` | any but a root hub's | ends the halt, at the device too; if that fails it can be tried again |
 //! | `timeout 500` | any but a root hub's | bounds each read and write, in ms |
 //!
 //! `/dev/usb/ctl` is only read.  It has the first line of every endpoint, after its name, and
@@ -72,6 +72,12 @@
 //! hub's descriptor, its status and its ports, and no others.  A reset has ended when the
 //! request for it returns.  A read of endpoint 1 waits until a port has a change and gives the
 //! map of those that have one, for as long as they do: it is for the program to clear them.
+//! Once the controller has failed, the read fails.
+//!
+//! If the controller can't go on with a device, the kernel gives that device up.  It disables
+//! the port and has it tell of a change of that, `C_PORT_ENABLE`, as a hub does for an error.
+//! The port still has something connected then, and a reset and `newdev` add it anew.  A program
+//! that sends `detach`, or whose `newdev` fails, knows that itself, and no change is told.
 //!
 //! A program that opens endpoint 1 is told of every port with a device as if that had just
 //! been plugged in.  So one that starts after another has died does with each what it

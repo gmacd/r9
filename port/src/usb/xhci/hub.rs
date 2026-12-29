@@ -108,6 +108,14 @@ impl HubGate {
     }
 }
 
+impl State {
+    /// The driver has disabled `port` for an error, which a hub tells of (11.24.2.7.2.2).
+    pub(super) fn tell_of_disabled(&mut self, port: u8) {
+        self.hub.changes[usize::from(port)] |= CHANGED_ENABLE as u8;
+        self.wakes.hub = true;
+    }
+}
+
 /// The place in [`Hub::is_open`] of a pipe that a root hub has.
 fn place_of(pipe: Pipe) -> Result<usize> {
     match (pipe.number(), pipe.sends()) {
@@ -285,6 +293,9 @@ impl<H: Host> Controller<H> {
     /// Sleep until a port has a change that no program has cleared, and put the map of those
     /// that do in `buf`: a bit for the hub itself, which never has one, and one for each
     /// port (11.12.4).  The process also lets go the devices that are gone meanwhile.
+    ///
+    /// Once the controller has failed this does too, though there are changes left: nobody
+    /// could clear them.
     pub(super) fn read_changes(&self, buf: &mut [u8]) -> Result<usize> {
         let len = usize::from(self.capabilities.ports) / 8 + 1;
         let map = buf.get_mut(..len).ok_or(ERR_PACKET)?;
@@ -293,13 +304,14 @@ impl<H: Host> Controller<H> {
                 self.let_go(Gone::New);
                 check_interrupted()?;
                 let is_found = self.state.with_leaf(|state| {
+                    state.check()?;
                     map.fill(0);
                     for (port, _) in
                         state.hub.changes.iter().enumerate().filter(|(_, changes)| **changes != 0)
                     {
                         map[port / 8] |= 1 << (port % 8);
                     }
-                    if state.hub.has_changes() { Ok(true) } else { state.check().map(|()| false) }
+                    Ok(state.hub.has_changes())
                 })?;
                 if is_found {
                     return Ok(len);
