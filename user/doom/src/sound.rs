@@ -2,8 +2,8 @@
 //!
 //! The game has no thread for sound, so each of its frames writes a little ahead of what is
 //! being played: up to [`AHEAD_FRAMES`], and never so much that the write would wait.  So does each
-//! picture and each wait, as some come without a frame.  What takes longer than that is heard as a
-//! gap.
+//! picture, each wait and each piece of data that is read, as some come without a frame.  What takes
+//! longer than that is heard as a gap.
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
@@ -203,6 +203,12 @@ pub extern "C" fn update() {
         libr9::report("the sound ends", err);
         shutdown();
     }
+}
+
+/// The game has read a piece of its data.
+#[unsafe(no_mangle)]
+extern "C" fn doom_end_read() {
+    update();
 }
 
 extern "C" fn place(channel: c_int, volume: c_int, place: c_int) {

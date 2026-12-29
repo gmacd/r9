@@ -43,9 +43,14 @@ impl Device {
         self.ctl.write(message.as_bytes())
     }
 
-    /// What `ctl` says.
-    pub fn lines(&self) -> Result<String, Error> {
-        read_text(&format!("{USB}/{}.0/ctl", self.name))
+    /// Write a message to `ctl` of the device called `name`, whoever has it open.
+    pub fn tell(name: &str, message: &str) -> Result<(), Error> {
+        File::open(&format!("{USB}/{name}.0/ctl"), libr9::OWRITE)?.write(message.as_bytes())
+    }
+
+    /// What `ctl` of the device called `name` says.
+    pub fn lines(name: &str) -> Result<String, Error> {
+        read_text(&format!("{USB}/{name}.0/ctl"))
     }
 
     pub fn fds(&self) -> [u64; 2] {
