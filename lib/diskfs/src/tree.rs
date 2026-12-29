@@ -36,6 +36,10 @@ impl<D: Device> Tree for Fs<D> {
         Fs::remove(self, id, by)
     }
 
+    fn check_open_room(&mut self) -> Result<(), &'static str> {
+        self.find_open_room().map(drop)
+    }
+
     fn open(&mut self, id: Id) -> Result<(), &'static str> {
         Fs::open(self, id)
     }

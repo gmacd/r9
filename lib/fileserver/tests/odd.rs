@@ -233,12 +233,14 @@ fn a_file_for_exclusive_use_is_let_go_by_every_end_of_a_fid() {
     client.create(3, "lock", DMEXCL | 0o666, OWRITE);
 }
 
-/// Each read of the disk fails in turn, once.  What had been written before and was granted
-/// is there, and what is granted after is too.
+/// Each read of the disk fails in turn, with all after it until the request ends.  What had been
+/// written before and was granted is there, and what is granted after is too.  Where the disk
+/// couldn't undo a write either, that takes a repair first.
 #[test]
 fn a_read_that_fails_loses_nothing_that_was_granted() {
     let step = if cfg!(miri) { 17 } else { 1 };
     let (one, two) = ([1; 8000], [2; 8000]);
+    let (mut refused, mut stopped) = (0, 0);
     for reads in (0..).step_by(step) {
         let mut disk = Disk::formatted(BLOCKS);
         let mut client = Client::new(disk.mount());
@@ -259,6 +261,15 @@ fn a_read_that_fails_loses_nothing_that_was_granted() {
             if matches!(R::decode(&reply).unwrap().1, R::Error { .. }) {
                 assert!(!is_over);
                 disk.mend();
+                refused += 1;
+                if R::decode(&client.ask(write)).unwrap().1 == (R::Error { name: ERR_STOPPED }) {
+                    stopped += 1;
+                    client.server.clunk_all().unwrap();
+                    disk.repair();
+                    client = Client::new(disk.mount());
+                    client.walk(0, 1, &["f"]);
+                    client.ok(T::Open { fid: 1, mode: ORDWR });
+                }
                 client.write(1, at * 8000, &two);
             }
             want.extend_from_slice(&two);
@@ -286,6 +297,7 @@ fn a_read_that_fails_loses_nothing_that_was_granted() {
             break;
         }
     }
+    assert!(stopped * 2 < refused, "{stopped} of {refused}");
 }
 
 /// A second version, or one that is refused, in the middle: the tag may be any.
