@@ -60,6 +60,7 @@ pub fn check(screen: &Screen) {
     let ran = capture("/boot/bin/window", &place, b"");
     expect(ran.status.is_empty() && ran.output.starts_with("fbflip: 5 frames"), "window");
 
+    let middle = (screen.width / 2, screen.height / 2);
     let screen = Shown { screen: *screen };
     screen.expect_all(&[
         (5, 5, BACKGROUND),
@@ -76,6 +77,8 @@ pub fn check(screen: &Screen) {
         (341, 221, GREY),
         (338, 221, FRAME),
         (100, 350, BACKGROUND),
+        (middle.0, middle.1, BLACK),
+        (middle.0 + 1, middle.1 + 1, WHITE),
     ]);
 
     let server = File::open("/srv/wsys", ORDWR);
@@ -124,6 +127,7 @@ pub fn check(screen: &Screen) {
     expect(processes().len() == PROCESSES - 1, "wsys without a keyboard");
     drop(kbd);
     stop(1);
+    check_both_killed();
     expect(libr9::path_remove("/srv/wsys").is_ok(), "/srv/wsys stays");
     libr9::println!("windows: ok");
 }
@@ -188,11 +192,42 @@ fn check_deleted() {
     }
 }
 
+/// When the server and the one that shows the frames are killed before either can end the
+/// others, the screen is free at once, and the mouse and the keyboard with their next event.
+fn check_both_killed() {
+    let open_ctl = |pid: &u64| {
+        let path = format!("/proc/{pid}/ctl");
+        File::open(&path, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(&path, err))
+    };
+    let is_free = |path: &str, mode| wait_until(|| File::open(path, mode).is_ok());
+    let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
+    let mut is_done = false;
+    while !is_done {
+        expect(libr9::nsec() < end, "one of the two always ended the others");
+        capture("/boot/bin/wsys", &[], b"").expect_ok("");
+        let ours = processes();
+        expect(ours.len() == PROCESSES, "wsys has too few processes");
+        for ctl in [0, 1].map(|which: usize| open_ctl(&ours[which])) {
+            let _ = ctl.write(b"kill");
+        }
+        expect(wait_until(|| !processes().iter().any(|pid| ours[..2].contains(pid))), "a kill");
+        expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
+        is_done = !processes().is_empty();
+        write_file("/dev/mousein", b"A 5 5 0");
+        write_file("/dev/mousein", b"A 6 6 0");
+        expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
+        write_file("/dev/kbdin", b"K\0");
+        expect(is_free("/dev/kbd", OREAD), "wsys has the keyboard after a key");
+        expect(wait_until(|| processes().is_empty()), "wsys goes on");
+    }
+}
+
 /// The keys go to the current window, and a click in another makes that the current one.
+/// Different processes carry keys and clicks, so each step waits for what the last one did.
 fn check_input() {
+    let third = listen("-r 340 60 100 80", "/dev/mouse");
     let first = listen("-r 20 60 100 80", "/dev/kbd");
     let second = listen("-r 200 60 100 80", "/dev/kbd");
-    let third = listen("-r 340 60 100 80", "/dev/mouse");
     let (Ok(mousein), Ok(kbdin)) =
         (File::open("/dev/mousein", libr9::OWRITE), File::open("/dev/kbdin", libr9::OWRITE))
     else {
@@ -206,7 +241,9 @@ fn check_input() {
     };
     let press = |messages: &[u8]| expect(kbdin.write(messages).is_ok(), "a key");
     press(b"ka\0ca\0");
+    second.expect_all("ka\0ca\0");
     click(50);
+    second.expect_all("K\0");
     first.expect_all("Ka\0");
     press(b"K\0kb\0cb\0");
     first.expect_all("K\0kb\0cb\0");
@@ -215,7 +252,6 @@ fn check_input() {
     second.expect_all("Kb\0");
     click(350);
     second.expect_all("K\0");
-    press(b"K\0");
     expect(mousein.write(b"A 350 90 2").is_ok(), "a press");
     third.expect_all(&format!("m{:>11} {:>11} {:>11} ", 10, 30, 2));
     for listener in [first, second, third] {

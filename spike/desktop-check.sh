@@ -98,19 +98,24 @@ wait_for "the second window is not on top" has_pixels 400,85,$frame 400,185,$cur
 reads() { echo "sendkey b 40" >&3; sleep 0.5; echo "cat /tmp/two" >&4; grep -qaF cb "$dir/log"; }
 wait_for "the second window gets no key" reads
 
-echo "mouse_move 150 150" >&3
-wait_for "no cursor" has_pixels 150,150,$black 151,151,$white
+# The mouse starts in the middle of the screen.
+wait_for "no cursor before the mouse moves" has_pixels 512,384,$black 513,385,$white
+echo "mouse_move -362 -234" >&3
+wait_for "no cursor where the mouse is" has_pixels 150,150,$black 151,151,$white
 echo "mouse_button 1" >&3
 echo "mouse_button 0" >&3
 shell "while(! ~ \`{cat /mnt/1/wctl} current) sleep 1; echo one^' was clicked'" "one was clicked"
 wait_for "the first window is not on top" has_pixels 400,85,$current 400,185,$black 600,185,$frame
 
-echo "sendkey a 40" >&3
-shell "while(! grep ca /tmp/one >/dev/null) sleep 1; echo one^' has a key'" "one has a key"
-shell "if(! grep ca /tmp/two >/dev/null) echo two^' has none'" "two has none"
+has_key() { echo "sendkey q 40" >&3; sleep 0.5; echo "cat /tmp/one" >&4; grep -qaF cq "$dir/log"; }
+wait_for "the first window gets no key" has_key
+shell "if(! grep cq /tmp/two >/dev/null) echo two^' has none'" "two has none"
 
 shell "kill wsys | rc; while(ps | grep wsys >/dev/null) sleep 1; echo wsys^' is gone'" "wsys is gone"
-for key in e c h o spc f r minus e e; do echo "sendkey $key 40" >&3; sleep 0.1; done
-wait_for "the console has no keyboard" grep -qF "echo fr-ee" "$dir/log"
+types() {
+    for key in f r minus e e; do echo "sendkey $key 40" >&3; sleep 0.1; done
+    grep -qF "fr-ee" "$dir/log"
+}
+wait_for "the console has no keyboard" types
 grep -qi panic "$dir/log" && fail "panic"
 echo "desktop-check: ok"

@@ -14,10 +14,14 @@
 //!   the screen, which may take until the display is done with the last frame, and says so.
 //! - One each reads `/dev/mouse` and `/dev/kbd`, and writes what it gets to `mouse` and
 //!   `kbd`.  When another program has such a file `wsys` says so, and goes on without it.
+//!   As two processes carry them, a key typed just before a click can reach the window that
+//!   was clicked.
 //!
 //! They are one note group.  When the server or the one that shows the frames ends, in
 //! whatever way, the other gets to know, and ends the group.  Then the screen, the mouse and
-//! the keyboard are free.
+//! the keyboard are free.  When both are killed together nobody ends the group.  The screen is
+//! free then too, but the mouse is only once it has moved or clicked, and the keyboard only
+//! once a key has been typed, as each reader ends when it cannot pass on what it got.
 
 #![no_std]
 #![no_main]
@@ -68,7 +72,8 @@ extern "C" fn main() {
 
 /// Start the processes, in a note group of their own, so that a ^C is not for them, and post
 /// the connection.  When this fails none stays: the server ends with the last use of
-/// `frame`.
+/// `frame`.  The readers of input give up the screen, which they would keep for as long as
+/// they wait.
 fn start(pixels: Pixels) -> Result<(), Error> {
     let (ours, theirs) = File::pipe()?;
     libr9::new_note_group()?;
@@ -82,6 +87,11 @@ fn start(pixels: Pixels) -> Result<(), Error> {
     libr9::path_mount(&ours, "/mnt", libr9::MREPL, Some("private"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
     let inputs = [("/dev/mouse", "/mnt/mouse"), ("/dev/kbd", "/mnt/kbd")].map(open_input);
+    if inputs[0].is_some()
+        && let Err(err) = centre_mouse(&pixels)
+    {
+        libr9::eprintln!("wsys: /dev/mousein: {err}");
+    }
     post(&ours)?;
     match libr9::fork(DETACHED) {
         Ok(Forked::Child) => {
@@ -99,6 +109,7 @@ fn start(pixels: Pixels) -> Result<(), Error> {
     for (from, to) in inputs.into_iter().flatten() {
         match libr9::fork(DETACHED) {
             Ok(Forked::Child) => {
+                drop(pixels);
                 let kept = keep_only(&[from.fd(), to.fd()]);
                 let ended = kept.and_then(|()| pass_on(&from, &to));
                 libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
@@ -116,6 +127,15 @@ fn open_input((from, to): (&str, &str)) -> Option<(File, File)> {
     let opened = File::open(from, libr9::OREAD)
         .and_then(|input| Ok((input, File::open(to, libr9::OWRITE)?)));
     opened.map_err(|err| libr9::eprintln!("wsys: {from}: {err}")).ok()
+}
+
+/// Put the mouse in the middle of the screen, so that its place is known and shown before it
+/// moves.  It goes by way of the corner, as a mouse that stays where it was says nothing.
+fn centre_mouse(pixels: &Pixels) -> Result<(), Error> {
+    let screen = pixels.screen();
+    let mouse = File::open("/dev/mousein", libr9::OWRITE)?;
+    mouse.write(b"A 0 0 0")?;
+    mouse.write(format!("A {} {} 0", screen.width / 2, screen.height / 2).as_bytes())
 }
 
 /// Write what each read of `from` gives to `to`, for as long as both go on.

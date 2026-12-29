@@ -200,8 +200,8 @@ impl<M: Memory> Desk<M> {
         Ok(&mut self.windows[at])
     }
 
-    /// Make the window `label`, all black, the highest and the current one, at `area` or a place of its
-    /// own, and return its number.
+    /// Make the window `label`, all black, the highest and the current one, at `area` or a
+    /// place of its own, and return its number.
     pub fn make(&mut self, area: Option<Rect>, label: &str) -> Result<u32, &'static str> {
         if self.windows.len() == WINDOWS_MAX {
             return Err(ERR_TOOMANY);

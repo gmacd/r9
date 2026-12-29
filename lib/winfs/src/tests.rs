@@ -1235,6 +1235,17 @@ fn every_window_can_have_both_reads_and_a_flip_wait() {
 }
 
 #[test]
+fn a_new_version_answers_no_read() {
+    let mut client = Client::new();
+    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    assert!(client.start_read(7, mouse).is_empty());
+    assert!(client.start_read(8, kbd).is_empty());
+    let version = T::Version { msize: MSIZE as u32, version: VERSION };
+    let agreed = R::Version { msize: MSIZE as u32, version: VERSION };
+    assert_eq!(replies(&client.send(NOTAG, &version)), [(NOTAG, agreed)]);
+}
+
+#[test]
 fn whatever_is_written_has_one_answer() {
     const PIECES: [&[u8]; 14] = [
         b"m",
@@ -1263,7 +1274,9 @@ fn whatever_is_written_has_one_answer() {
         let data = pieces.collect::<Vec<_>>().concat();
         let fid = fids[random.below(fids.len())];
         let out = client.send(4, &T::Write { fid, offset: 0, data: &data });
-        assert!(replies(&out).len() <= 1);
+        let is_flip = fid == fbctl && data.starts_with(b"flip");
+        let count = replies(&out).len();
+        assert!(count == 1 || count == 0 && is_flip, "{count} for {data:?}");
         if client.frame() {
             client.say_shown();
         }
