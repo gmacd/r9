@@ -350,7 +350,9 @@ slot (entries 1, speed, root port) and endpoint 0 (control, 3 retries, its ring,
 maximum packet: 8 low, 64 high, 8 full until known); Address Device. It sends
 SET_ADDRESS, so software never does. Only one slot may be in the default state at a time
 (4.5.3). Then read 8 bytes of the device descriptor, and if `bMaxPacketSize0` differs,
-Evaluate Context with only endpoint 0 added.
+Evaluate Context with only endpoint 0 added. An Enable Slot that was aborted has allocated
+no slot (4.6.3). An Address Device that failed leaves its slot in the default state (4.6.5),
+so it is disabled before the next device is addressed.
 
 **Configuring** (4.6.6): an input context with slot added (and entries up to the last
 endpoint) and each new endpoint; never endpoint 0. Transfers only after both Configure
@@ -397,6 +399,7 @@ doesn't cross 64 KiB.
 - *Error* (4.8.3): code 5 puts the endpoint in the error state and not in the halted one.
   Reset Endpoint fails with 19 there, and Set TR Dequeue Pointer alone ends it. That command
   works in the stopped and the error state only, and Reset Endpoint in the halted state only.
+  For an endpoint that is disabled all three commands, Stop Endpoint too, give 19.
 - *Data toggle* (4.6.8): Reset Endpoint starts it again, and Set TR Dequeue Pointer doesn't.
   For an endpoint that isn't halted only dropping and adding it does.
 - *Giving a transfer up* (4.6.9): Stop Endpoint. It gives a transfer event with 26, 27

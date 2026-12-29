@@ -43,8 +43,7 @@
 //! The buffers are the driver's and never a process's.  So a process that is interrupted or
 //! dies leaves nothing that the controller writes to, but a transfer that goes on.
 //!
-//! A slot that the controller gave to a command which was given up is lost, as nobody knows
-//! which it is.  It has no memory.
+//! An Enable Slot that was given up has given no slot (4.6.3), so none is lost by it.
 
 use super::context::{self, CONTROL, Input, Kind, Place};
 use super::driver::{
@@ -293,6 +292,16 @@ impl Device {
         };
         self.info_len = 0;
         self.endpoints.fill(Endpoint::NONE);
+    }
+
+    /// Take the place without a device: for one that is being added, or for one that is gone and
+    /// was not let go.
+    #[cfg(test)]
+    pub fn occupy(&mut self, is_gone: bool) {
+        self.reserve(0, Place { port: 0, speed: Speed::Full });
+        if is_gone {
+            (self.presence, self.is_kept) = (Presence::Gone, true);
+        }
     }
 
     fn is_usable(&self) -> bool {
@@ -725,7 +734,7 @@ impl<H: Host> Controller<H> {
             if failure.is_some() {
                 return;
             }
-            if self.disable(n, slot).is_err() {
+            if self.turn.with(|_| self.disable(n, slot)).is_err() {
                 self.state.with_leaf(|state| state.devices[n].is_kept = true);
                 return;
             }
@@ -738,21 +747,20 @@ impl<H: Host> Controller<H> {
 
     /// Stop the endpoints of the device at the place `n`, as they have to be (4.6.4), and
     /// disable its slot.  An endpoint that can't be stopped does nothing already.
+    /// The caller has the turn.
     fn disable(&self, n: usize, slot: u8) -> Result<()> {
-        self.turn.with(|_| {
-            for index in CONTROL..context::CONTEXTS as u8 {
-                let is_used = index == CONTROL
-                    || self.state.with_leaf(|state| {
-                        let endpoint = state.devices[n].endpoints[usize::from(index - FIRST_INDEX)];
-                        endpoint.is_configured && endpoint.pipe.is_some()
-                    });
-                if is_used {
-                    self.run_for(Command::stop_endpoint(slot, index))?;
-                }
+        for index in CONTROL..context::CONTEXTS as u8 {
+            let is_used = index == CONTROL
+                || self.state.with_leaf(|state| {
+                    let endpoint = state.devices[n].endpoints[usize::from(index - FIRST_INDEX)];
+                    endpoint.is_configured && endpoint.pipe.is_some()
+                });
+            if is_used {
+                self.run_for(Command::stop_endpoint(slot, index))?;
             }
-            let completion = self.run_for(Command::disable_slot(slot))?;
-            if completion.code == SLOT_NOT_ENABLED { Ok(()) } else { check(completion) }
-        })
+        }
+        let completion = self.run_for(Command::disable_slot(slot))?;
+        if completion.code == SLOT_NOT_ENABLED { Ok(()) } else { check(completion) }
     }
 
     /// Take a place for the device at `port`, which speaks USB 2, and add it.
@@ -796,6 +804,9 @@ impl<H: Host> Controller<H> {
     ///
     /// The turn is held while the device recovers from its reset too, so that the reset of
     /// another port, which would disable this one, waits until this device has its address.
+    /// If it gets none, its slot is in the default state, where only one may be (4.6.5), and is
+    /// disabled before the turn goes on.  If even that fails, [`Controller::release`] tries it
+    /// again.
     fn add(&self, id: Id, place: Place) -> Result<()> {
         self.turn.with(|_| {
             sleep_ms_uninterrupted(RESET_RECOVERY_MS);
@@ -821,7 +832,12 @@ impl<H: Host> Controller<H> {
             self.set_context(slot, self.memory.address(memory));
             self.host.barrier();
             let address = Command::address(slot, input.address());
-            check(self.run(address, self.limits.address_ms)?)?;
+            let result = self.run(address, self.limits.address_ms).and_then(check);
+            if result.is_err() && self.disable(id.n, slot).is_ok() {
+                self.set_context(slot, 0);
+                self.state.with_leaf(|state| state.devices[id.n].slot = 0);
+            }
+            result?;
             self.state.with_leaf(|state| state.usable(id).map(|device| device.has_address = true))
         })?;
         sleep_ms_uninterrupted(ADDRESS_RECOVERY_MS);
