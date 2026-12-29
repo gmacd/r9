@@ -22,7 +22,7 @@ const TOLD: &str = "/tmp/menus/told";
 
 /// The script in place of a menu.  Its program reads the mouse and never ends.
 const WINMENU: &[u8] = b"#!/boot/bin/rc
-/boot/bin/window -m -r 0 0 40 40 /boot/bin/cat /dev/mouse >/tmp/menus/told >[2]/dev/null
+/boot/bin/window -mw -r 0 0 40 40 /boot/bin/cat /dev/mouse >/tmp/menus/told >[2]/dev/null
 /boot/bin/echo $menucheck window $1 >/tmp/menus/said
 ";
 
@@ -65,7 +65,7 @@ pub fn check(screen: &Shown) {
     if let Ok(Forked::Child) = window {
         let file = File::create(HEARD, libr9::OWRITE, 0o644);
         fail(HEARD, file.and_then(|file| file.dup_to(1)));
-        let args = ["-r", "20", "60", "100", "80", "/boot/bin/cat", "/dev/mouse"];
+        let args = ["-w", "-r", "20", "60", "100", "80", "/boot/bin/cat", "/dev/mouse"];
         libr9::exec("/boot/bin/window", &args);
         libr9::fail("/boot/bin/window", libr9::last_error())
     }
@@ -187,7 +187,7 @@ fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
     expect(libr9::putenv(libr9::screen::PRESS, b"New\0Old").is_ok(), "no variable");
     match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
         Ok(Forked::Child) => {
-            let args = ["-m", "-r", "0", "0", "40", "40", "/boot/bin/sleep", "100000"];
+            let args = ["-mw", "-r", "0", "0", "40", "40", "/boot/bin/sleep", "100000"];
             libr9::exec("/boot/bin/window", &args);
             libr9::fail("/boot/bin/window", libr9::last_error())
         }

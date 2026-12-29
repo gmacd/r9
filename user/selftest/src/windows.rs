@@ -57,7 +57,7 @@ pub fn check(screen: &Screen) {
     }
     let text = hold("-r 120 130 200 100 -l text", "/boot/bin/fbtext", &[], false);
     expect(text.done.read(&mut [0; 8]) == Ok(2), "text in a window failed");
-    let place = ["-r", "10", "300", "200", "100", "/boot/bin/fbflip", "5"];
+    let place = ["-w", "-r", "10", "300", "200", "100", "/boot/bin/fbflip", "5"];
     let ran = capture("/boot/bin/window", &place, b"");
     expect(ran.status.is_empty() && ran.output.starts_with("fbflip: 5 frames"), "window");
 
@@ -122,6 +122,7 @@ pub fn check(screen: &Screen) {
     check_interrupt();
     check_hangup();
     check_no_output();
+    check_start();
     stop(0);
     capture("/boot/bin/wsys", &[], b"").expect_ok("");
     let again = capture("/boot/bin/wsys", &[], b"");
@@ -413,7 +414,7 @@ fn run_in_window(null: u64, name: &str, command: &[&str]) -> u64 {
         Ok(Forked::Child) => {
             let opened = File::open("/dev/null", ORDWR).and_then(|file| file.dup_to(null));
             opened.unwrap_or_else(|err| libr9::fail("/dev/null", err));
-            let place = ["-r", "20", "60", "100", "80"];
+            let place = ["-w", "-r", "20", "60", "100", "80"];
             libr9::exec("/boot/bin/window", &[&place, command].concat());
             libr9::fail("window", libr9::last_error())
         }
@@ -462,9 +463,25 @@ fn check_hangup() {
 
 /// `/dev/null` stays where a program in a window writes to it.
 fn check_no_output() {
-    let line = "/boot/bin/window /boot/bin/cat /fd/2ctl >[2]/dev/null";
+    let line = "/boot/bin/window -w /boot/bin/cat /fd/2ctl >[2]/dev/null";
     let ran = capture("/boot/bin/rc", &["-c", line], b"");
     expect(ran.status.is_empty() && ran.output.ends_with("/dev/null\n"), "a window's output");
+}
+
+/// `window` ends while its command runs yet, and has the error of one that can't.
+fn check_start() {
+    let line = "/boot/bin/window -r 20 60 100 80 /boot/bin/sleep 100000 >/dev/null >[2]/dev/null";
+    capture("/boot/bin/rc", &["-c", line], b"").expect_ok("");
+    let sleepers = || {
+        let all = libr9::processes().unwrap_or_default();
+        all.into_iter().filter(|process| process.name == "sleep").map(|process| process.pid)
+    };
+    let count = sleepers().map(|pid| write_file(&format!("/proc/{pid}/ctl"), b"kill")).count();
+    expect(count == 1, "window ended before its command ran, or with it");
+    expect(wait_until(|| sleepers().count() == 0), "the command of a window goes on");
+    let none = capture("/boot/bin/window", &["/boot/bin/none"], b"");
+    let text = "window: /boot/bin/none: file does not exist\n";
+    none.expect_error("", text, "file does not exist");
 }
 
 /// Kill the process `which` of the window system, by age: the server or the one that shows
