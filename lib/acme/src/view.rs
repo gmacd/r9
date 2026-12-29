@@ -168,6 +168,8 @@ pub struct View {
     /// The place that is to be in the first row.  It is kept as it was asked for, so that the
     /// text stays where it is however often the rows change.
     asked: usize,
+    /// Where the row of that place starts, if it was laid out since it was asked for.
+    asked_row: Option<usize>,
     /// Where the first row starts.
     origin: usize,
     selected: Span,
@@ -193,6 +195,7 @@ impl View {
             lines: Vec::new(),
             cells: Vec::new(),
             asked: 0,
+            asked_row: None,
             origin: 0,
             selected: Span::new(colours.text),
             swept: Span::new(colours.text),
@@ -257,8 +260,15 @@ impl View {
     }
 
     /// Keep the origin, the selection and what is swept at the text they are at, which was
-    /// changed.
+    /// changed.  A change in the first row leaves the start of that row where it is, so what is
+    /// typed there stays in the view.
     pub fn adjust(&mut self, change: Change) {
+        if let Some(start) = &mut self.asked_row {
+            if (*start..self.asked).contains(&change.at) {
+                self.asked = *start;
+            }
+            *start = change.adjust(*start..*start).start;
+        }
         self.asked = change.adjust(self.asked..self.asked).start;
         for span in [&mut self.selected, &mut self.swept] {
             span.range = change.adjust(span.range.clone());
@@ -284,6 +294,7 @@ impl View {
     /// Show the text from the row on that `at` is in.
     pub fn set_origin(&mut self, at: usize) {
         self.asked = at;
+        self.asked_row = None;
     }
 
     /// Update the view, and if `at` isn't seen then, have its row a third from the top.
@@ -300,6 +311,7 @@ impl View {
         self.asked = text.floor(self.asked);
         let start = self.wrap.back(text, self.asked, 0);
         self.origin = start.at;
+        self.asked_row = Some(start.at);
         let (selected, swept) = (&mut self.selected, &mut self.swept);
         selected.floor(text);
         swept.floor(text);
