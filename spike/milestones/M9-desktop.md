@@ -247,7 +247,9 @@ What waits for Graham and the board, to be done in one go:
 Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:
 
 - The pointer has a good size and doesn't lag. Typing, ^C, and scrolling with the wheel work.
-- Doom works in a window with good sound. **Two at once are a little sluggish**: T17 measures where the time goes.
+- Doom works in a window with good sound. **Two at once are a little sluggish.** Measured on the board at ff8bc67, `-timedemo demo3`, one run
+  each: 58.2 pictures a second in a window of 640x400, 58.2 in one of 1000x700, and both at once 48.5 (the small one) and 58.1. The game needs
+  35, so the rate alone doesn't explain it. T17 measures the gaps between pictures, and between a key and its picture, in play.
 - Lines typed while `cat /dev/zero` ran went to `rc` after ^C. ^C is to drop them: T14b.
 - The title is to show the program that runs, such as `doom`, and not only `rc`: T14b.
 - Moving, resizing and the menu are missed: T15a, T18 and T15b.
