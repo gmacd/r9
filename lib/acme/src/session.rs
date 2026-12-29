@@ -12,6 +12,7 @@
 //! | `Putall` | every window with changes whose file is there |
 //! | `New file ...` | a window for each |
 //! | `Look [text]` | the text, or else the selection, is found in the body, as [`find`] says |
+//! | `Edit command` | the command, one of `sam`'s, is done on the body, as [`edit`] says |
 //! | `Kill [name ...]` | the running commands with these names end, or all |
 //! | `Exit` | the program is to end |
 //!
@@ -60,6 +61,7 @@
 //! others.  A mounted file can't be told from one that nothing comes from, such as the console of
 //! a window: to open that takes what is typed there, until the program's patience ends.
 //!
+//! [`edit`]: crate::edit
 //! [`find`]: crate::find
 
 use alloc::format;
@@ -72,7 +74,7 @@ use edittext::Patterns;
 use input::{Key, Pointer};
 
 use crate::commands::Commands;
-use crate::editor::{Editor, Error, Piece, Side, Task, TextId, WindowId};
+use crate::editor::{Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
 use crate::names;
 
 /// The permissions of a new file.
@@ -86,6 +88,9 @@ const BESIDE: &str = ".~new";
 
 /// What the name of an old file has at its end while the new one takes its place.
 const ASIDE: &str = ".~old";
+
+/// What is said after an error in the middle of the only copy.
+const DAMAGED: &str = "; the file is damaged, and the whole text is only in the window";
 
 /// The bytes of a file that may take long to read or write.
 const LONG: usize = 128 << 10;
@@ -114,6 +119,8 @@ pub trait Files {
     fn show(&mut self, editor: &mut Editor);
     /// Move the mouse to a point of the screen, if that can be done.
     fn point(&mut self, x: i32, y: i32);
+    /// The time in milliseconds, from any start.
+    fn now(&mut self) -> u64;
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason>;
     /// Give `each` the name of everything in a directory, and whether it is one.
@@ -161,13 +168,15 @@ struct Known {
 
 /// What could not be done, and why.
 pub(crate) struct Fault {
-    what: String,
-    why: Reason,
+    pub what: String,
+    pub why: Reason,
+    /// What is said after that.
+    pub end: &'static str,
 }
 
 /// The fault of something with `what`.
 pub(crate) fn with<E: Into<Reason>>(what: &str) -> impl FnOnce(E) -> Fault {
-    move |why| Fault { what: what.into(), why: why.into() }
+    move |why| Fault { what: what.into(), why: why.into(), end: "" }
 }
 
 /// How a file was saved.
@@ -204,6 +213,8 @@ pub struct Session {
     pub(crate) commands: Commands,
     /// The expression that was searched for last.
     pub(crate) patterns: Patterns,
+    /// The marks of windows that have one.
+    pub(crate) marks: Vec<Track>,
 }
 
 impl Session {
@@ -215,6 +226,7 @@ impl Session {
             is_short: false,
             commands: Commands::default(),
             patterns: Patterns::default(),
+            marks: Vec::new(),
         }
     }
 
@@ -292,6 +304,7 @@ impl Session {
             }
             (b"Get", Some(id)) => self.get(id, &dir, arguments.next(), files),
             (b"Put", Some(id)) => self.put(id, &dir, arguments.next(), files),
+            (b"Edit", _) => self.edit(window, command, argument, &dir, files),
             (b"Look", Some(id)) => self.look_for(id, command, argument),
             (b"Get" | b"Put" | b"Look", None) => {
                 Err(with(&String::from_utf8_lossy(name))("no window"))
@@ -367,26 +380,58 @@ impl Session {
         let own = self.path(id);
         let path = from.map_or_else(|| own.clone(), |from| names::resolve(dir, from));
         let path = path.map_err(with("Get"))?;
-        self.editor.check_saved(id).map_err(with(&path))?;
-        let stat = files.stat(&path).map_err(with(&path))?;
-        let bytes = self.load(&path, &stat, files).map_err(with(&path))?;
-        self.put_in(id, &bytes).map_err(with(&path))?;
         let is_own = own.is_ok_and(|own| own == path);
-        let name = name(&path, Some(&stat));
-        if from.is_none() && self.editor.name(id) != Ok(name.as_bytes()) {
-            self.editor.set_name(id, name.as_bytes()).map_err(with(&path))?;
+        self.fill(id, &path, from.is_none(), is_own, files).map_err(with(&path))
+    }
+
+    /// Have the file `path` be the body of a window, which gets its name if it `is_named` by it,
+    /// and is taken for saved if that `is_own`.  An error changes nothing.
+    pub(crate) fn fill(
+        &mut self,
+        id: WindowId,
+        path: &str,
+        is_named: bool,
+        is_own: bool,
+        files: &mut impl Files,
+    ) -> Result<(), Reason> {
+        self.editor.check_saved(id)?;
+        let stat = files.stat(path)?;
+        let bytes = self.load(path, &stat, files)?;
+        let name = name(path, Some(&stat));
+        if is_named && self.editor.name(id) != Ok(name.as_bytes()) {
+            self.fill_named(id, name.as_bytes(), &bytes)?;
+        } else {
+            self.put_in(id, &bytes)?;
         }
+        let mark = self.editor.mark(id)?;
         if is_own {
-            self.editor.set_kept(id, !stat.is_dir()).map_err(with(&path))?;
+            self.editor.set_kept(id, !stat.is_dir())?;
         }
-        let mark = self.editor.mark(id).map_err(with(&path))?;
-        self.editor.mark_saved(id, is_own.then_some(mark)).map_err(with(&path))?;
-        self.know(id, &path, &stat);
+        self.editor.mark_saved(id, is_own.then_some(mark))?;
+        self.know(id, path, &stat);
         Ok(())
     }
 
+    /// Have `bytes` be the body of a window that gets the name `name`.  That comes first, as it can be
+    /// taken back without memory, and a text that is too large for its history can't.
+    fn fill_named(&mut self, id: WindowId, name: &[u8], bytes: &[u8]) -> Result<(), Reason> {
+        let tag = TextId::Tag(id);
+        let is_kept = self.editor.is_kept(id)?;
+        let pane = self.editor.desk.pane_mut(tag)?;
+        let (before, selection) = (pane.text_mut().mark(), pane.selection());
+        self.editor.set_name(id, name)?;
+        let result = self.put_in(id, bytes);
+        if result.is_err() {
+            let pane = self.editor.desk.pane_mut(tag)?;
+            while pane.text_mut().mark() != before && pane.undo(false) {}
+            pane.select(selection);
+            self.editor.set_kept(id, is_kept)?;
+        }
+        result
+    }
+
     /// What a window for the file `path` has in its body.
-    fn load(
+    pub(crate) fn load(
         &mut self,
         path: &str,
         stat: &OwnedStat,
@@ -404,7 +449,7 @@ impl Session {
     }
 
     /// Do `work` on `len` bytes, and have `word` on the screen meanwhile if that may take long.
-    fn with_notice<F: Files, T>(
+    pub(crate) fn with_notice<F: Files, T>(
         &mut self,
         word: &str,
         len: usize,
@@ -432,7 +477,7 @@ impl Session {
         Ok(())
     }
 
-    fn put(
+    pub(crate) fn put(
         &mut self,
         id: WindowId,
         dir: &str,
@@ -442,14 +487,7 @@ impl Session {
         let own = self.path(id);
         let path = to.map_or_else(|| own.clone(), |to| names::resolve(dir, to));
         let path = path.map_err(with("Put"))?;
-        let old = stat(&path, files).map_err(with(&path))?;
-        if let Some(old) = &old {
-            if old.is_dir() {
-                return Err(with(&path)("is a directory"));
-            }
-            files.check_writable(&path).map_err(with(&path))?;
-            self.check_known(id, &path, old).map_err(with(&path))?;
-        }
+        let old = self.check_target(id, &path, files).map_err(with(&path))?;
         let is_own = own.is_ok_and(|own| own == path);
         let mark = self.editor.mark(id).map_err(with(&path))?;
         let len = self.editor.text(TextId::Body(id)).map_err(with(&path))?.len();
@@ -474,7 +512,7 @@ impl Session {
                 format!("{why}; the file is damaged, and the whole text is in {path}{BESIDE}")
             }
             Err(Unsaved::Damaged(why, false)) => {
-                format!("{why}; the file is damaged, and the whole text is only in the window")
+                format!("{why}{DAMAGED}")
             }
             Err(Unsaved::Aside(why)) => format!(
                 "{why}; if there is no such file now, the old one is {path}{ASIDE} and the new one \
@@ -483,6 +521,46 @@ impl Session {
         };
         self.say(dir, &format!("{path}: {said}\n"));
         Ok(())
+    }
+
+    /// Write `range` of a text over the file `path`, which isn't the window's.
+    pub(crate) fn put_part(
+        &mut self,
+        id: WindowId,
+        path: &str,
+        range: Range<usize>,
+        files: &mut impl Files,
+    ) -> Result<(), Fault> {
+        let old = self.check_target(id, path, files).map_err(with(path))?;
+        let result = self.with_notice("Put", range.len(), files, |session, files| {
+            session.write_in_place(id, path, range, old.as_ref(), false, files)
+        });
+        if let Err(Unsaved::Whole(why)) = result {
+            return Err(with(path)(why));
+        }
+        if let Ok(stat) = files.stat(path) {
+            self.know(id, path, &stat);
+        }
+        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why)) = result else { return Ok(()) };
+        Err(Fault { end: DAMAGED, ..with(path)(why) })
+    }
+
+    /// Find out whether a window may write the file `path`, and what is there.
+    fn check_target(
+        &mut self,
+        id: WindowId,
+        path: &str,
+        files: &mut impl Files,
+    ) -> Result<Option<OwnedStat>, Reason> {
+        let old = stat(path, files)?;
+        if let Some(old) = &old {
+            if old.is_dir() {
+                return Err("is a directory".into());
+            }
+            files.check_writable(path)?;
+            self.check_known(id, path, old)?;
+        }
+        Ok(old)
     }
 
     /// Save the text of a window as the file `path`, which was `old`.
@@ -494,7 +572,8 @@ impl Session {
         files: &mut impl Files,
     ) -> Result<Saved, Unsaved> {
         let new = format!("{path}{BESIDE}");
-        let written = self.write(id, &new, old, files);
+        let whole = 0..self.editor.text(TextId::Body(id)).map_err(Reason::from)?.len();
+        let written = self.write(id, &new, whole.clone(), old, files);
         let is_beside = written.is_ok();
         let result = match written {
             Ok(()) => self.replace(id, path, &new, old, files),
@@ -502,9 +581,9 @@ impl Session {
         };
         let result = match result {
             Ok(()) => return Ok(Saved::Replaced),
-            Err(Unsaved::Whole(why)) if REFUSALS.contains(&why.as_str()) => {
-                self.write_in_place(id, path, old, is_beside, files).map(|()| Saved::InPlace(why))
-            }
+            Err(Unsaved::Whole(why)) if REFUSALS.contains(&why.as_str()) => self
+                .write_in_place(id, path, whole, old, is_beside, files)
+                .map(|()| Saved::InPlace(why)),
             Err(unsaved) => Err(unsaved),
         };
         if !matches!(result, Err(Unsaved::Aside(_) | Unsaved::Damaged(_, true))) {
@@ -513,19 +592,20 @@ impl Session {
         result
     }
 
-    /// Write the text of a window over the file `path`.  `is_beside` says whether the new file has
-    /// all of it.
+    /// Write `range` of a text over the file `path`.  `is_beside` says whether the new file has all
+    /// of it.
     fn write_in_place(
         &self,
         id: WindowId,
         path: &str,
+        range: Range<usize>,
         old: Option<&OwnedStat>,
         is_beside: bool,
         files: &mut impl Files,
     ) -> Result<(), Unsaved> {
         let version = |stat: Option<OwnedStat>| stat.as_ref().map(Version::of);
         let before = version(stat(path, files)?);
-        let Err(why) = self.write(id, path, old, files) else { return Ok(()) };
+        let Err(why) = self.write(id, path, range, old, files) else { return Ok(()) };
         let is_same = stat(path, files).is_ok_and(|now| version(now) == before);
         Err(if is_same { Unsaved::Whole(why) } else { Unsaved::Damaged(why, is_beside) })
     }
@@ -562,17 +642,18 @@ impl Session {
         }
     }
 
-    /// Write the text of a window to a file, with the permissions of `old` if it is a new one.
+    /// Write `range` of a text to a file, with the permissions of `old` if it is a new one.
     fn write(
         &self,
         id: WindowId,
         path: &str,
+        range: Range<usize>,
         old: Option<&OwnedStat>,
         files: &mut impl Files,
     ) -> Result<(), Reason> {
         let mode = old.map_or(NEW_MODE, |old| old.mode & PERMISSIONS);
         let text = self.editor.text(TextId::Body(id))?;
-        files.write(path, mode, text.slices(0..text.len()))
+        files.write(path, mode, text.slices(range))
     }
 
     fn put_all(&mut self, files: &mut impl Files) {
@@ -611,8 +692,8 @@ impl Session {
     }
 
     pub(crate) fn report(&mut self, dir: &str, result: Result<(), Fault>) {
-        if let Err(Fault { what, why }) = result {
-            self.say(dir, &format!("{what}: {why}\n"));
+        if let Err(Fault { what, why, end }) = result {
+            self.say(dir, &format!("{what}: {why}{end}\n"));
         }
     }
 
@@ -626,12 +707,12 @@ impl Session {
     /// Put `text` at the end of the window for messages of the directory `dir`.  Without memory
     /// for that nothing can be said.
     pub fn say(&mut self, dir: &str, text: &str) {
-        let _ = self.add_line(dir, text);
+        let _ = self.add_line(dir, text.as_bytes());
     }
 }
 
 /// The stat of the file `path`, or `None` when there is none.
-fn stat(path: &str, files: &mut impl Files) -> Result<Option<OwnedStat>, Reason> {
+pub(crate) fn stat(path: &str, files: &mut impl Files) -> Result<Option<OwnedStat>, Reason> {
     match files.stat(path) {
         Err(err) if err.is_not_found() => Ok(None),
         stat => stat.map(Some),

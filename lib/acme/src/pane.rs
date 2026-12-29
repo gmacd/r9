@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use edittext::{Change, Changed, NoMemory, Text};
+use edittext::{Batch, Change, Changed, NoMemory, Text};
 use font::{HEIGHT, WIDTH};
 
 use crate::area::{Rect, distance};
@@ -285,6 +285,31 @@ impl Pane {
         self.refused = None;
         self.is_stale = true;
         Ok(change)
+    }
+
+    /// Make all changes of `batch`, as one with those before them if this isn't the first, and keep
+    /// all places at the text they are at.  They are to be ones that can be undone.
+    pub fn change_all(&mut self, batch: &Batch, is_first: bool) -> Result<(), NoMemory> {
+        if is_first {
+            self.begin(Run::Chord);
+        }
+        let Pane { text, view, marks, .. } = self;
+        text.change_all(batch, |change| {
+            view.adjust(change);
+            marks.adjust(change);
+        })?;
+        self.is_warned = false;
+        self.refused = None;
+        self.is_stale = true;
+        Ok(())
+    }
+
+    /// Take back what [`change_all`](Pane::change_all) did since the first, select `selection`
+    /// again, and show the text from `origin` on, as before.
+    pub fn withdraw(&mut self, selection: Range<usize>, origin: usize) {
+        self.take_back();
+        self.set_origin(origin);
+        self.select(selection);
     }
 
     /// Keep `range`, as `id`, at its text from now on.

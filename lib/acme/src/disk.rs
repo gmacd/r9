@@ -1,5 +1,6 @@
 //! Files in memory, and what the commands do with them.
 
+mod edited;
 mod looked;
 
 extern crate std;
@@ -15,8 +16,9 @@ use command::{Error as Reason, OwnedStat};
 use input::{Key, Pointer};
 use ninep::{DMDIR, Qid, Stat};
 
-use crate::editor::{Editor, TextId, WindowId};
+use crate::editor::{Editor, TextId, WindowId, copied};
 use crate::session::{Files, Session};
+use crate::testalloc::with_allocations;
 
 struct File {
     id: u64,
@@ -56,6 +58,9 @@ struct Disk {
     device: Option<u8>,
     /// The files that were asked for.
     asked: Vec<String>,
+    /// The time, and how long each step takes.
+    now: u64,
+    pace: u64,
     /// Where the mouse was moved to last.
     pointed: Option<(i32, i32)>,
 }
@@ -91,6 +96,7 @@ impl Disk {
     /// Do a step, which may fail.
     fn act(&mut self, what: &str, path: &str) -> Result<(), Reason> {
         self.steps += 1;
+        self.now += self.pace;
         let line = format!("{what} {path}");
         let fault = self.faults.iter().find(|(at, _)| *at == line).map(|(_, why)| *why);
         let is_change = !["stat", "read", "list", "check"].contains(&what);
@@ -145,6 +151,21 @@ impl Disk {
         Ok(())
     }
 
+    fn write_now(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason> {
+        self.act("create", path)?;
+        let (dir, name) = split(path);
+        let new = self.union.filter(|_| dir == "/d").map_or(dir, |(_, dir)| dir);
+        let place = self.place(path).unwrap_or_else(|| format!("{new}/{name}"));
+        let bytes = pieces.concat();
+        let result = self.act("write", path);
+        let len = if result.is_ok() { bytes.len() } else { bytes.len() / 2 };
+        self.put(&place, mode & !0o022, &bytes[..len]);
+        if let Some((path, bytes)) = self.meddler.take() {
+            self.put(path, 0o644, bytes);
+        }
+        result
+    }
+
     /// As `libr9` does it.
     fn finish(&mut self, path: &str) -> Result<(), Reason> {
         let aside = format!("{path}.~old");
@@ -172,6 +193,10 @@ impl Files for Disk {
         self.pointed = Some((x, y));
     }
 
+    fn now(&mut self) -> u64 {
+        self.now
+    }
+
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason> {
         self.asked.push(path.into());
         self.stat_now(path).or_else(|err| {
@@ -184,7 +209,7 @@ impl Files for Disk {
 
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason> {
         self.act("read", path)?;
-        Ok(self.file(path)?.bytes.clone())
+        Ok(copied([&self.file(path)?.bytes, b""]).map_err(|_| command::ERR_NOMEM)?)
     }
 
     fn list(
@@ -209,18 +234,7 @@ impl Files for Disk {
     }
 
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason> {
-        self.act("create", path)?;
-        let (dir, name) = split(path);
-        let new = self.union.filter(|_| dir == "/d").map_or(dir, |(_, dir)| dir);
-        let place = self.place(path).unwrap_or_else(|| format!("{new}/{name}"));
-        let bytes = pieces.concat();
-        let result = self.act("write", path);
-        let len = if result.is_ok() { bytes.len() } else { bytes.len() / 2 };
-        self.put(&place, mode & !0o022, &bytes[..len]);
-        if let Some((path, bytes)) = self.meddler.take() {
-            self.put(path, 0o644, bytes);
-        }
-        result
+        with_allocations(usize::MAX, || self.write_now(path, mode, pieces))
     }
 
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {
@@ -794,7 +808,7 @@ fn a_large_file_is_told_of_before_it_is_read_or_written() {
 #[test]
 fn a_directory_that_has_no_memory_is_an_error() {
     for limit in 0.. {
-        let result = crate::testalloc::with_allocations(limit, || {
+        let result = with_allocations(limit, || {
             let mut listing = crate::session::Listing::default();
             for (name, is_dir) in [("b", true), ("c", false), ("a", false), ("b", false)] {
                 listing.add(name, is_dir)?;

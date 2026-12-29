@@ -49,8 +49,9 @@ const WORK: u64 = 200_000_000;
 /// How often an address may go over all of the text.
 const PASSES: u64 = 4;
 
-/// The work of finding a line or a character.
+/// The work of finding a line or a character, which is 1 more for so many bytes of the text.
 const STEP: u64 = 1000;
+const PER_BYTES: u64 = 8192;
 
 /// An address that is well formed, though there may be no such place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +136,16 @@ impl Patterns {
         }
     }
 
+    /// The last expression, which is empty if there was none.
+    pub fn last(&self) -> &[u8] {
+        &self.last
+    }
+
+    /// Have `pattern` be the last expression.
+    pub fn set_last(&mut self, pattern: &[u8]) -> Result<(), regexp::Error> {
+        if pattern == self.last { Ok(()) } else { self.keep(pattern) }
+    }
+
     fn is_new(&self, pattern: &[u8]) -> Result<bool, AddressError> {
         if pattern.is_empty() && self.last.is_empty() {
             return Err(AddressError::NoExpression);
@@ -214,6 +225,21 @@ impl<'a> Address<'a> {
         self.source
     }
 
+    /// The expressions in it, without their delimiters.
+    pub fn expressions(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let source = self.source;
+        let (mut at, mut last) = (0, None);
+        core::iter::from_fn(move || {
+            loop {
+                let (token, end) = token(source, at, last)?;
+                (at, last) = (end, Some(token));
+                if let Token::Simple(Simple::Expression { pattern, .. }) = token {
+                    return Some(pattern);
+                }
+            }
+        })
+    }
+
     /// Where the expression starts whose last delimiter was left out, if one was.
     pub fn open(&self) -> Option<usize> {
         self.open
@@ -231,9 +257,9 @@ pub fn delimited(source: &[u8], delimiter: u8) -> (usize, bool) {
     while let Some(&byte) = source.get(at).filter(|&&byte| byte != b'\n') {
         match byte {
             b'\\' if source.get(at + 1).is_some_and(|&next| next != b'\n') => at += 1,
+            _ if byte == delimiter && !is_class => return (at, true),
             b'[' => is_class = true,
             b']' => is_class = false,
-            _ if byte == delimiter && !is_class => return (at, true),
             _ => (),
         }
         at += 1;
@@ -286,7 +312,7 @@ struct Seeker<'a> {
     mark: Option<Range<usize>>,
     patterns: &'a mut Patterns,
     /// The work that may still be done.
-    work: u64,
+    work: &'a mut u64,
 }
 
 impl Text {
@@ -301,9 +327,22 @@ impl Text {
         mark: Option<Range<usize>>,
         patterns: &mut Patterns,
     ) -> Result<Range<usize>, AddressError> {
+        let mut work = WORK.saturating_add(PASSES.saturating_mul(self.len() as u64));
+        self.find_address_within(address, dot, mark, patterns, &mut work)
+    }
+
+    /// Do as [`find_address`](Text::find_address), but with `work` for the limit, and take from that
+    /// what was done.
+    pub fn find_address_within(
+        &mut self,
+        address: &Address,
+        dot: Range<usize>,
+        mark: Option<Range<usize>>,
+        patterns: &mut Patterns,
+        work: &mut u64,
+    ) -> Result<Range<usize>, AddressError> {
         let dot = Place::found(self.whole(dot));
         let mark = mark.map(|mark| self.whole(mark));
-        let work = WORK.saturating_add(PASSES.saturating_mul(self.len() as u64));
         Seeker { text: self, dot, mark, patterns, work }.find(address)
     }
 }
@@ -316,9 +355,11 @@ impl Seeker<'_> {
         let mut sign = None;
         let (mut at, mut last) = (0, None);
         while let Some((token, end)) = token(address.source, at, last) {
-            self.work = self
+            let is_search = matches!(token, Token::Simple(Simple::Expression { .. }));
+            let more = if is_search { 0 } else { self.text.len() as u64 / PER_BYTES };
+            *self.work = self
                 .work
-                .checked_sub(STEP)
+                .checked_sub(STEP + more)
                 .ok_or(AddressError::Expression(regexp::Error::TooSlow))?;
             if !matches!(token, Token::Simple(_))
                 && let Some(is_back) = sign.take()
@@ -446,7 +487,7 @@ impl Seeker<'_> {
         let next = self.text.next(from);
         let text = self.text.bytes(0..self.text.len());
         let mut find = |from| {
-            let found = regexp.find_within(text, from, &mut self.work)?;
+            let found = regexp.find_within(text, from, self.work)?;
             Ok::<_, AddressError>(found.map(|found| found.range()))
         };
         let mut found = find(from)?;
@@ -468,7 +509,7 @@ impl Seeker<'_> {
         let previous = self.text.previous(to);
         let text = self.text.bytes(0..self.text.len());
         let mut find = |to| {
-            let found = regexp.find_within(text, to, &mut self.work)?;
+            let found = regexp.find_within(text, to, self.work)?;
             Ok::<_, AddressError>(found.map(|found| found.range()))
         };
         let mut found = find(to)?;

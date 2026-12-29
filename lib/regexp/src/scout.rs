@@ -101,12 +101,14 @@ impl Scout {
     }
 
     /// Where to look for the match of `program` in `text` from `start` on, or `None` when there
-    /// is none.  It fails when that is more than `work`, which it takes from there.
+    /// is none.  It fails when that is more than `work`, which it takes from there.  `is_cut` says
+    /// whether the last line goes on after the end of `text`.
     pub fn find(
         &mut self,
         program: &Program,
         text: &[u8],
         start: usize,
+        is_cut: bool,
         work: &mut u64,
     ) -> Result<Option<usize>, Error> {
         let width = self.bounds.len() + 2;
@@ -125,7 +127,9 @@ impl Scout {
                     .map_or((width - 1, 0), |(rune, len)| (kind(&self.bounds, rune), len)),
             };
             let known = self.steps[usize::from(state) * width + kind];
-            state = if known == UNKNOWN {
+            state = if is_cut && kind == width - 1 {
+                self.last(program, state)
+            } else if known == UNKNOWN {
                 let next = self.step(program, state, kind);
                 spend(work, offset.abs_diff(counted) as u64 + self.visits * VISIT)?;
                 (counted, self.visits) = (offset, 0);
@@ -143,6 +147,13 @@ impl Scout {
                 _ => offset += len,
             }
         }
+    }
+
+    /// What the state `from` comes to where the text ends within a line.
+    fn last(&self, program: &Program, from: u8) -> u8 {
+        let is_match = |at: usize| matches!(program.code[at].op, Op::Match);
+        let State { reached, .. } = self.states[usize::from(from)];
+        if numbers(reached).any(is_match) { FOUND } else { ENDED }
     }
 
     /// The state that a search begins in.

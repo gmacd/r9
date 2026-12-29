@@ -175,7 +175,7 @@ impl Session {
     }
 
     /// The window that has the file `path`.
-    fn holder(&mut self, path: &str) -> Option<WindowId> {
+    pub(crate) fn holder(&mut self, path: &str) -> Option<WindowId> {
         self.windows().into_iter().find(|&id| self.path(id).is_ok_and(|held| held == path))
     }
 

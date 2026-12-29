@@ -17,6 +17,7 @@ mod commands;
 mod desk;
 #[cfg(all(test, not(miri)))]
 mod disk;
+mod edit;
 mod editor;
 mod find;
 mod keys;

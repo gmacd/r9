@@ -15,6 +15,9 @@
 //! one where something was selected or typed last.  What a command writes to its standard error
 //! always goes to `+Errors`.
 //!
+//! `Edit` runs programs too, on the range that it is given instead of the selection, as
+//! [`edit`](crate::edit) says.  All below holds for these.
+//!
 //! # What acme(1) says, and what was chosen
 //!
 //! - `$%` is the name of the window, and `$winid` its number, for commands in a
@@ -127,6 +130,8 @@ struct Command {
     /// holds its outputs.
     pid: Option<u64>,
     is_killed: bool,
+    /// Whether its shell has.
+    is_ended: bool,
     /// Whether it has written something, for which its window was brought in sight.
     is_heard: bool,
     /// Its name in the tag at the top.
@@ -134,6 +139,20 @@ struct Command {
     target: Option<Target>,
     /// What is held back of its output and of its errors.
     tails: [Tail; 2],
+}
+
+/// A command that is to be run.
+pub(crate) struct Job<'a> {
+    /// `|`, `<` or `>`, if it is for a range.
+    pub first: Option<u8>,
+    /// What is for the shell, and what is added to it.
+    pub text: &'a [u8],
+    pub argument: Option<&'a Piece>,
+    /// The window that it was written in.
+    pub own: Option<WindowId>,
+    /// The body that it is for, and the range there.
+    pub on: Option<(TextId, Range<usize>)>,
+    pub dir: &'a str,
 }
 
 /// The commands that run, and what is to be done for them.
@@ -167,12 +186,19 @@ impl Session {
         window: Option<WindowId>,
         dir: &str,
     ) {
-        let argument = argument.filter(|argument| !argument.bytes.trim_ascii().is_empty());
         let text = piece.bytes.trim_ascii();
         let (first, text) = match text {
             [first @ (b'|' | b'<' | b'>'), rest @ ..] => (Some(*first), rest.trim_ascii_start()),
             _ => (None, text),
         };
+        let body = window.map(TextId::Body);
+        let on = body.and_then(|body| Some((body, self.editor.selection(body).ok()?)));
+        self.launch(Job { first, text, argument, own: piece.text.window(), on, dir });
+    }
+
+    /// Run a command, and say so if that can't be done.  One without a name is nothing.
+    pub(crate) fn launch(&mut self, job: Job) {
+        let Job { first, text, dir, .. } = job;
         let name = text.split(u8::is_ascii_whitespace).next().unwrap_or_default();
         if name.is_empty() {
             return;
@@ -187,29 +213,22 @@ impl Session {
             keeper: None,
             pid: None,
             is_killed: false,
+            is_ended: false,
             is_heard: false,
             shown: None,
             target: None,
             tails: Default::default(),
         };
         let name = command.name.clone();
-        let own = piece.text.window();
-        let started = line(text, argument)
-            .and_then(|line| self.try_start(command, first, &line, own, argument, window));
-        if let Err(why) = started {
+        if let Err(why) = self.try_start(command, job) {
             self.say(dir, &format!("{name}: {why}\n"));
         }
     }
 
-    fn try_start(
-        &mut self,
-        mut command: Command,
-        first: Option<u8>,
-        line: &str,
-        own: Option<WindowId>,
-        argument: Option<&Piece>,
-        window: Option<WindowId>,
-    ) -> Result<(), Reason> {
+    fn try_start(&mut self, mut command: Command, job: Job) -> Result<(), Reason> {
+        let Job { first, text, argument, own, on, .. } = job;
+        let argument = argument.filter(|argument| !argument.bytes.trim_ascii().is_empty());
+        let line = line(text, argument)?;
         let pipes = self.commands.list.iter().map(|command| command.pipes).sum::<usize>();
         if self.commands.list.len() >= MOST || pipes + command.pipes > PIPES_MAX {
             return Err("too many commands run already".into());
@@ -218,10 +237,7 @@ impl Session {
         let number = own.map_or(String::new(), |id| format!("{}", id.0));
         let place = argument.and_then(|piece| self.place(piece)).unwrap_or_default();
         let selection = match first {
-            Some(_) => {
-                let body = TextId::Body(window.ok_or("no window")?);
-                Some((body, self.editor.selection(body)?))
-            }
+            Some(_) => Some(on.ok_or("no window")?),
             None => None,
         };
         let is_collected = matches!(first, Some(b'|' | b'<'));
@@ -234,7 +250,7 @@ impl Session {
         let request = Request {
             id: command.id,
             dir: &command.dir,
-            command: line,
+            command: &line,
             file: file.as_deref().unwrap_or_default(),
             window: number.as_bytes(),
             place: place.as_bytes(),
@@ -307,16 +323,21 @@ impl Session {
             Report::Output(bytes) if command.target.is_some() => self.collect(at, bytes),
             Report::Output(bytes) => self.hear(at, 0, bytes),
             Report::Errors(bytes) => self.hear(at, 1, bytes),
-            Report::Ended(status) => self.end(at, status),
+            Report::Ended(status) => self.end(at, Some(status)),
             Report::Failed(why) => {
                 let (name, dir) = (command.name.clone(), command.dir.clone());
                 self.forget(at);
                 self.say(&dir, &format!("{name}: can't start: {why}\n"));
             }
             Report::Gone => {
-                self.flush(at);
+                let is_left = command.is_killed && command.pid.is_some();
+                if command.is_ended {
+                    self.flush(at);
+                } else {
+                    self.end(at, None);
+                }
                 let command = &self.commands.list[at];
-                if command.is_killed && command.pid.is_some() {
+                if is_left {
                     let (name, dir) = (command.name.clone(), command.dir.clone());
                     self.say(&dir, &format!("{name}: what it left behind may still run\n"));
                 }
@@ -447,18 +468,22 @@ impl Session {
         self.heed(result);
     }
 
-    /// Do what the end of a command's shell asks for.
-    fn end(&mut self, at: usize, status: &str) {
+    /// Do what the end of a command's shell asks for, or of one that is gone without a status.
+    fn end(&mut self, at: usize, status: Option<&str>) {
         self.flush(at);
         let command = &mut self.commands.list[at];
         command.pid = None;
+        command.is_ended = true;
         let target = command.target.take();
         let (name, dir) = (command.name.clone(), command.dir.clone());
         let why = match target.as_ref().and_then(|target| target.fault) {
             Some(fault) => fault.into(),
             None if command.is_killed => "killed".into(),
-            None if !is_good(status) => format!("exit status: {status}"),
-            None => String::new(),
+            None => match status {
+                Some(status) if is_good(status) => String::new(),
+                Some(status) => format!("exit status: {status}"),
+                None => "it is gone without a status".into(),
+            },
         };
         let said = match target {
             Some(target) => self.put_output(target, why, &dir),
@@ -500,11 +525,15 @@ impl Session {
 
     /// Put `new` in place of a text, as a group of its own for undo, and select it if the old text
     /// is selected still, wherever the user types by now.  It isn't selected when a button is held
-    /// there, as a chord would then replace it.
-    fn put_new(&mut self, body: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
+    /// there, as a chord would then replace it.  What could not be undone is always refused, as
+    /// nobody asked for it with its length in sight.
+    fn put_new(&mut self, body: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Reason> {
         let start = range.start;
         let is_selected = self.editor.selection(body)? == range;
         self.editor.end_group(body)?;
+        if !self.editor.text(body)?.could_undo(range.clone(), new.len()) {
+            return Err("too large to undo".into());
+        }
         self.editor.change(body, range, new)?;
         self.editor.end_group(body)?;
         if is_selected {
@@ -533,18 +562,23 @@ impl Session {
     }
 
     /// Put `line` at the end of the window for messages of `dir`, as a line of its own.
-    pub(crate) fn add_line(&mut self, dir: &str, line: &str) -> Result<(), Error> {
+    pub(crate) fn add_line(&mut self, dir: &str, line: &[u8]) -> Result<(), Error> {
         let id = self.errors_window(dir, true)?;
         let text = self.editor.text(TextId::Body(id))?;
         if text.char_before(text.len()).is_some_and(|(c, _)| c != '\n') {
             self.add_errors(dir, b"\n", false)?;
         }
-        self.add_errors(dir, line.as_bytes(), false)
+        self.add_errors(dir, line, false)
     }
 
     /// Put `bytes` at the end of the window for messages of `dir`.  The end stays in sight if it
     /// was, or if there was nothing.
-    fn add_errors(&mut self, dir: &str, bytes: &[u8], is_news: bool) -> Result<(), Error> {
+    pub(crate) fn add_errors(
+        &mut self,
+        dir: &str,
+        bytes: &[u8],
+        is_news: bool,
+    ) -> Result<(), Error> {
         let id = self.errors_window(dir, is_news)?;
         let body = TextId::Body(id);
         let len = self.editor.text(body)?.len();

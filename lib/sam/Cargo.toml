@@ -1,0 +1,8 @@
+[package]
+name = "sam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+edittext = { path = "../edittext" }
+regexp = { path = "../regexp" }

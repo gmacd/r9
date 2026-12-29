@@ -1001,6 +1001,44 @@ fn passing_over_text_changes_no_match() {
     assert!(found > 100, "{found}");
 }
 
+/// A match in a part of a text is as if each way were tried that ends in it, with the lines of
+/// the whole text.
+#[test]
+fn a_search_in_a_part_sees_what_is_around_it() {
+    let mut random = Random(6);
+    let (mut matched, mut cut) = (0, 0);
+    for _ in 0..if cfg!(miri) { 200 } else { 100_000 } {
+        let mut tree = Tree::random(&mut random, 3);
+        let mut pattern = String::new();
+        tree.write(&mut 0, &mut pattern);
+        let regexp = Regexp::new(&pattern).expect("a right pattern");
+        let text = random.bytes(b"aabbc\n", 8);
+        for _ in 0..3 {
+            let [a, b] = [(); 2].map(|()| random.below(text.len() + 1));
+            let part = a.min(b)..a.max(b);
+            let want = part.clone().chain([part.end]).find_map(|start| {
+                let mut best = None;
+                tree.each_way(&text, start, &mut [UNSET; SLOTS], &mut |end, _| {
+                    best = best.max(Some(end).filter(|&end| end <= part.end));
+                });
+                best.map(|end| start..end)
+            });
+            let found = regexp.find_in(&text, part.clone(), &mut { u64::MAX }).unwrap();
+            let shown = String::from_utf8_lossy(&text);
+            assert_eq!(
+                found.map(|found| found.range()),
+                want,
+                "{pattern} on {shown:?} in {part:?}"
+            );
+            matched += usize::from(want.is_some());
+            cut += usize::from(
+                pattern.contains('$') && text.get(part.end).is_some_and(|&b| b != b'\n'),
+            );
+        }
+    }
+    assert!(cfg!(miri) || matched > 50_000 && cut > 10_000, "{matched} {cut}");
+}
+
 /// A search does the same within enough work, takes what it did from that, and fails with less.
 /// The first one costs more, as it finds out what follows each state.
 #[test]

@@ -10,6 +10,7 @@
 //! character before the offset, and is made so that it comes to the end of each part first.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::compile::{Op, Program};
 use crate::rune::{Cased, decode, decode_last};
@@ -46,6 +47,8 @@ struct Reached {
     todo: Vec<Todo>,
     /// The instructions that were followed since the work was counted.
     visits: u64,
+    /// Whether the text goes on in its last line after the end that is given.
+    is_cut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +72,13 @@ impl Machine {
         Ok(Machine {
             now: Threads::new(threads, program.slots)?,
             next: Threads::new(threads, program.slots)?,
-            reached: Reached { steps, step: 0, todo: with_room(len + 1)?, visits: 0 },
+            reached: Reached {
+                steps,
+                step: 0,
+                todo: with_room(len + 1)?,
+                visits: 0,
+                is_cut: false,
+            },
             scout: Scout::new(program)?,
         })
     }
@@ -84,11 +93,27 @@ impl Machine {
         start: usize,
         work: &mut u64,
     ) -> Result<Option<Match>, Error> {
-        if start > text.len() {
+        self.search_in(program, text, start..text.len(), work)
+    }
+
+    /// Do as [`search`](Machine::search) for a program that isn't backward and a match that is all
+    /// in `range`.  Lines start and end where they do in all of the text.
+    pub fn search_in(
+        &mut self,
+        program: &Program,
+        text: &[u8],
+        range: Range<usize>,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
+        let Range { start, end } = range;
+        if start > end || end > text.len() {
             return Ok(None);
         }
+        let is_cut = !ends_line(text, end);
+        let text = &text[..end];
+        self.reached.is_cut = is_cut;
         let start = match &mut self.scout {
-            Some(scout) => scout.find(program, text, start, work)?,
+            Some(scout) => scout.find(program, text, start, is_cut, work)?,
             None => Some(start),
         };
         start.map_or(Ok(None), |start| self.run(program, text, start, work))
@@ -192,6 +217,7 @@ impl Reached {
                 match instruction.op {
                     Op::Start if !starts_line(text, offset) => break,
                     Op::End if !ends_line(text, offset) => break,
+                    Op::End if self.is_cut && offset == text.len() => break,
                     Op::Start | Op::End | Op::Join => at = instruction.next,
                     Op::Save(slot) => {
                         let value = core::mem::replace(&mut slots[usize::from(slot)], offset);

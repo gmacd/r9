@@ -24,7 +24,7 @@ impl User {
         self.session.editor.selection(TextId::Body(id)).unwrap()
     }
 
-    fn holder(&mut self, name: &str) -> WindowId {
+    pub fn holder(&mut self, name: &str) -> WindowId {
         let ids: Vec<_> = self.session.editor.windows().collect();
         ids.into_iter().find(|&id| self.name(id) == name).unwrap()
     }

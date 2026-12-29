@@ -1382,6 +1382,7 @@ impl TestStep {
             "sed",
             "ed",
             "edittext",
+            "sam",
             "acme",
             "rc",
             "diskfs",
@@ -1467,6 +1468,7 @@ impl TestStep {
         runs.push((strings(&["--package", "sed"]), vec![]));
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "edittext"]), vec![]));
+        runs.push((strings(&["--package", "sam"]), vec![]));
         runs.push((strings(&["--package", "acme"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));

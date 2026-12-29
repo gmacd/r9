@@ -10,6 +10,7 @@ dependencies = [
  "edittext",
  "font",
  "input",
+ "sam",
 ]
 
 [[package]]
@@ -325,6 +326,14 @@ name = "rm"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "sam"
+version = "0.1.0"
+dependencies = [
+ "edittext",
+ "regexp",
 ]
 
 [[package]]
