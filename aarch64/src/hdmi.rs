@@ -85,6 +85,9 @@ const FIFO_RESET: u32 = 0x8207;
 
 /// Run with two channels, and parity as the words have it.
 const FIFO_RUN: u32 = 0x3028;
+
+/// Stop taking words, and flush those that wait.
+const FIFO_STOP: u32 = 0x8006;
 const FIFO_ERRORS: u32 = 1 << 1 | 1 << 2 | 1 << 15;
 
 const RATE: u32 = 48_000;
@@ -127,6 +130,10 @@ const _: () = assert!(PERIOD_FRAMES.is_multiple_of(BLOCK_FRAMES));
 const BLOCK_LEN: usize = 32;
 const MEMORY_LEN: usize = RING_LEN + PERIODS * BLOCK_LEN;
 
+/// How long the ring plays, in nanoseconds.  An interrupt later than that finds its periods
+/// played again.
+const RING_NS: u64 = (PERIODS * PERIOD_FRAMES) as u64 * 1_000_000_000 / RATE as u64;
+
 const PACKET_LIMIT_NS: u64 = 100_000_000;
 
 static SOUND: Once<Sound> = Once::new();
@@ -146,9 +153,17 @@ struct Sound {
     data: PhysAddr,
     memory: VirtRange,
     memory_at: PhysAddr,
-    /// The next period to fill, and whether an error of DMA was reported.  Only the handler has
-    /// it.
-    next: IrqLock<(usize, bool)>,
+    /// What only the handler has, once DMA goes.
+    progress: IrqLock<Progress>,
+}
+
+struct Progress {
+    /// The next period to fill.
+    next: usize,
+    /// When the handler last ran, and at first when DMA started.
+    time: u64,
+    /// An error of DMA was reported.
+    is_reported: bool,
 }
 
 /// Offer the port that shows the screen to the sound device, if it can carry sound.
@@ -164,6 +179,15 @@ pub fn init(dt: &DeviceTree) {
             }
         }
         Err(err) => println!("sound: none: {err}"),
+    }
+}
+
+/// Stop the sound for good, when the kernel does.  DMA would go on without it and repeat the
+/// ring.  This takes no lock and waits for nothing.
+pub fn silence() {
+    if let Some(sound) = SOUND.get() {
+        sound.dma.write32_and_wait(DMA_CONTROL, DMA_RIGHTS);
+        sound.set_fifo(FIFO_CONTROL, FIFO_STOP);
     }
 }
 
@@ -184,6 +208,9 @@ impl Output for Sound {
             self.write_period(period, &[[0, 0]; PERIOD_FRAMES]);
             self.write_block(period);
         }
+        // The firmware may have left an interrupt pending.
+        self.dma.write32_and_wait(DMA_CONTROL, DMA_RIGHTS | DMA_INTERRUPT);
+        self.progress.with(|progress| progress.time = port::arch::monotonic_ns());
         gic::try_enable(self.intid, interrupt)?;
         deviceutil::complete_accesses();
         let first = self.physical(RING_LEN) >> 5;
@@ -225,6 +252,7 @@ impl Sound {
         }
         let intid = gic::intid_from_dt(dt, node, 0)?;
 
+        let fifo = map_device_register(fifo_range, vm::PageSize::Page4K)?;
         let pages = pagealloc::allocate_physrange(MEMORY_LEN, PhysAddr::new(1 << 32))
             .map_err(|_| "there is not enough memory")?;
         let memory = deviceutil::map_uncached(pages)?;
@@ -234,7 +262,7 @@ impl Sound {
             core,
             core_at: offset(core_range),
             packets_at: offset(packets),
-            fifo: map_device_register(fifo_range, vm::PageSize::Page4K)?,
+            fifo,
             dma,
             intid,
             request,
@@ -243,7 +271,7 @@ impl Sound {
             ),
             memory,
             memory_at: pages.start,
-            next: IrqLock::new("hdmi", (0, false)),
+            progress: IrqLock::new("hdmi", Progress { next: 0, time: 0, is_reported: false }),
         })
     }
 
@@ -341,19 +369,23 @@ impl Sound {
         self.dma.write32_and_wait(DMA_CONTROL, DMA_RIGHTS | DMA_INTERRUPT | DMA_ACTIVE);
         let source = self.dma.read32(DMA_SOURCE).wrapping_sub(self.memory_at.addr() as u32);
         let playing = source as usize / PERIOD_LEN % PERIODS;
-        self.next.with(|(next, is_reported)| {
+        self.progress.with(|progress| {
+            let now = port::arch::monotonic_ns();
+            if now - core::mem::replace(&mut progress.time, now) >= RING_NS {
+                AUDIO.count_late();
+            }
             if has_failed {
                 // The read clears the error.
                 let error = self.dma.read32(DMA_DEBUG);
-                if !core::mem::replace(is_reported, true) {
+                if !core::mem::replace(&mut progress.is_reported, true) {
                     println!("sound: DMA failed: {error:#x}");
                 }
             }
-            while *next != playing {
+            while progress.next != playing {
                 let mut frames = [[0, 0]; PERIOD_FRAMES];
                 AUDIO.play(&mut frames);
-                self.write_period(*next, &frames);
-                *next = (*next + 1) % PERIODS;
+                self.write_period(progress.next, &frames);
+                progress.next = (progress.next + 1) % PERIODS;
             }
         });
         deviceutil::complete_accesses();

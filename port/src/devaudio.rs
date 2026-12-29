@@ -80,7 +80,7 @@ struct State {
     first: usize,
     len: usize,
 
-    /// The frames that were played, and when the last were taken.
+    /// The frames that were played, and when the output last asked for some.
     played: u64,
     time: u64,
     gaps: u64,
@@ -215,8 +215,18 @@ impl Audio {
         self.room.wakeup();
     }
 
+    /// Count a gap if the output was so late that it repeated what it had.  It is called by the
+    /// output's interrupt handler.
+    pub fn count_late(&self) {
+        self.state.with(|state| state.gaps += u64::from(state.is_open && state.is_flowing));
+    }
+
     /// Take `audio` for one program, and start the output if that is still to do.
     fn claim(&self) -> crate::Result<()> {
+        // Who has it open may keep the turn for long.
+        if self.state.with(|state| state.is_open) {
+            return Err(ERR_INUSE);
+        }
         self.turn.with_interruptible(|()| {
             let (output, has_started) = self.state.with(|state| {
                 let output = state.output.ok_or(ERR_NOSOUND)?;
@@ -228,7 +238,11 @@ impl Audio {
             if !has_started {
                 output.start()?;
             }
-            self.state.with(|state| (state.has_started, state.is_open) = (true, true));
+            self.state.with(|state| {
+                (state.has_started, state.is_open) = (true, true);
+                // The end of what the last program left is no gap of this one's.
+                state.is_flowing = false;
+            });
             Ok(())
         })
     }
@@ -553,6 +567,34 @@ mod tests {
         audio.write(&sound, 0, &frames(0, 6)).unwrap();
         audio.close(&sound).unwrap();
         play::<8>(audio);
+        assert!(text(audio, "audiostat").ends_with("gaps 1\n"));
+    }
+
+    #[test]
+    fn a_program_is_refused_while_another_writes() {
+        let _guard = with_process();
+        let (audio, _) = audio(false);
+        assert!(audio.open(file("audio"), OWRITE).is_ok());
+        let second = || audio.open(file("audio"), OWRITE).err();
+        assert_eq!(audio.turn.with_interruptible(|()| Ok(second())), Ok(Some(ERR_INUSE)));
+    }
+
+    #[test]
+    fn the_end_of_one_sound_is_no_gap_of_the_next() {
+        let _guard = with_process();
+        let (audio, _) = audio(false);
+        let sound = file("audio");
+        assert!(audio.open(sound.clone(), OWRITE).is_ok());
+        audio.write(&sound, 0, &frames(0, 6)).unwrap();
+        audio.close(&sound).unwrap();
+        assert!(audio.open(sound.clone(), OWRITE).is_ok());
+        play::<8>(audio);
+        assert!(text(audio, "audiostat").ends_with("gaps 0\n"));
+        // An output that is late is one, but only while there is sound.
+        audio.count_late();
+        assert!(text(audio, "audiostat").ends_with("gaps 0\n"));
+        audio.write(&sound, 0, &frames(0, 6)).unwrap();
+        audio.count_late();
         assert!(text(audio, "audiostat").ends_with("gaps 1\n"));
     }
 }
