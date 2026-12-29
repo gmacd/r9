@@ -172,7 +172,7 @@ impl<D: Device> Fs<D> {
             }
             return Ok(());
         };
-        self.has_linked |= table_at != 0;
+        self.must_undo |= table_at != 0;
         let new_at = if table_at == 0 { taken[0] } else { table_at };
         self.write_data(new_at, table)?;
         let Some(outer_at) = path.outer_at else {
@@ -181,7 +181,7 @@ impl<D: Device> Fs<D> {
         };
         if table_at == 0 {
             self.read_or_zero(outer_at, table)?;
-            self.has_linked |= outer_at != 0;
+            self.must_undo |= outer_at != 0;
             set_pointer(table, path.outer_index(), new_at);
             let outer_at = if outer_at == 0 { taken[1] } else { outer_at };
             self.write_data(outer_at, table)?;
@@ -337,6 +337,7 @@ impl<D: Device> Fs<D> {
                     }
                 }
                 whole[start..start + len].copy_from_slice(now);
+                self.must_undo |= index as u64 * BLOCK as u64 + (start as u64) < inode.length;
                 self.write_data(block, &whole)?;
                 rest = later;
                 start = 0;

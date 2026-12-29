@@ -51,8 +51,9 @@ pub struct Fs<D> {
     next_ino: u32,
     opens: [Open; NOPEN],
     pub(crate) is_stopped: bool,
-    /// Whether the write that goes on has changed a block of pointers that the file had before.
-    pub(crate) has_linked: bool,
+    /// Whether the write that goes on has changed what the file had before: its bytes, or a block
+    /// of its pointers.
+    pub(crate) must_undo: bool,
 }
 
 /// Make an empty file system that takes all of `dev`, in place of what is there.  The
@@ -138,7 +139,7 @@ impl<D: Device> Fs<D> {
             next_ino: ROOT_INO,
             opens: [Open { id: 0, count: 0, is_removed: false }; NOPEN],
             is_stopped: false,
-            has_linked: false,
+            must_undo: false,
         };
         fs.free = fs.count_free()?;
         Ok(fs)
@@ -490,7 +491,7 @@ impl<D: Device> Fs<D> {
         let user = owner(by.uid)?;
         self.make_room(&inode, offset, data.len())?;
         let mut old = inode;
-        self.has_linked = false;
+        self.must_undo = false;
         let stored = self.store(&mut inode, offset, data).and_then(|()| {
             touch(&mut inode, user, by.time);
             self.write_inode(ino, &inode)
@@ -498,7 +499,7 @@ impl<D: Device> Fs<D> {
         if stored.is_err() {
             touch(&mut old, user, by.time);
             let is_undone = self.end_at_length(ino, &mut old).is_ok();
-            self.is_stopped |= self.has_linked && !is_undone;
+            self.is_stopped |= self.must_undo && !is_undone;
             let _ = self.flush();
             return stored;
         }

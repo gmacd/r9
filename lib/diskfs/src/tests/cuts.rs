@@ -42,6 +42,8 @@ pub(super) struct Reel {
     pub left: usize,
     /// The one read that fails, counted from 1.
     pub bad_read: usize,
+    /// Whether all reads after that one fail too.
+    pub is_bad_after: bool,
 }
 
 impl Tape {
@@ -53,6 +55,7 @@ impl Tape {
             flushes: 0,
             left: usize::MAX,
             bad_read: 0,
+            is_bad_after: false,
         })))
     }
 
@@ -78,7 +81,7 @@ impl Device for Tape {
         let mut reel = self.reel();
         reel.reads += 1;
         assert!(reel.reads < READS, "reads without end");
-        if reel.reads == reel.bad_read {
+        if reel.reads == reel.bad_read || reel.is_bad_after && reel.reads > reel.bad_read {
             return Err("no such luck");
         }
         data.copy_from_slice(&reel.blocks[block as usize][..]);
@@ -1155,6 +1158,54 @@ fn a_file_cut_in_part_grows_with_zeros() {
     // The first read is of the inode, and the next are of the pointers that change: one block for
     // the first length and two for the other.
     assert!(kept[0] >= 2 && kept[1] >= 3 && stopped > 0, "{kept:?} kept, {stopped} stopped");
+}
+
+/// When all reads fail from one on, a write that ends early has raised the version of what it has
+/// changed, and left nothing after the end that shows later, or all changes end.
+#[test]
+fn a_write_that_cannot_be_undone_ends_changes() {
+    let (mut refused, mut stopped) = (0, 0);
+    for blocks in [5, 13, 1035] {
+        let mut tape = Tape::blank(1200);
+        crate::format(&mut tape, BY).unwrap();
+        let mut fs = Fs::mount(tape).unwrap();
+        let id = fs.create(ROOT, "a", 0o644, BY).unwrap();
+        let old = vec![1; blocks * BLOCK - 5];
+        fs.write(id, 0, &old, BY).unwrap();
+        let version = fs.qid(id).unwrap().version;
+        let start = fs.into_device().image();
+        for (first, bad) in
+            [2, 1, 0].into_iter().flat_map(|back| (1..30).map(move |bad| (back, bad)))
+        {
+            let tape = Tape::new(start.clone());
+            let mut fs = Fs::mount(tape.clone()).unwrap();
+            tape.reel().reads = 0;
+            (tape.reel().bad_read, tape.reel().is_bad_after) = (bad, true);
+            let result = fs.write(id, ((blocks - first) * BLOCK) as u64, &[3; 2 * BLOCK], BY);
+            (tape.reel().bad_read, tape.reel().is_bad_after) = (0, false);
+            if result.is_ok() {
+                continue;
+            }
+            refused += 1;
+            let mut data = vec![0; old.len() + 4 * BLOCK];
+            let len = fs.read(id, 0, &mut data).unwrap();
+            let is_changed = data[..len] != old;
+            let is_raised = fs.qid(id).unwrap().version != version;
+            assert!(!is_changed || is_raised, "{blocks} blocks: reads fail from {bad}");
+            match fs.set_len(id, data.len() as u64, BY) {
+                Err(err) => {
+                    assert_eq!(err, ERR_STOPPED);
+                    stopped += 1;
+                }
+                Ok(()) => {
+                    assert_eq!(fs.read(id, 0, &mut data).unwrap(), data.len());
+                    let is_zero = data[old.len()..].iter().all(|&byte| byte == 0);
+                    assert!(is_zero, "{blocks} blocks: reads fail from {bad}");
+                }
+            }
+        }
+    }
+    assert!(stopped > 0 && stopped < refused, "{stopped} of {refused}");
 }
 
 /// What a write that a failed read ended has put after the end of a file doesn't show when the
