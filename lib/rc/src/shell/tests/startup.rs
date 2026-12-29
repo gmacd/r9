@@ -48,13 +48,27 @@ fn the_profile_starts_the_windows_unless_told_not_to() {
 #[test]
 fn halt_tells_init_and_ends_the_shell() {
     let (_, told, status) = log_in(&[], "halt; true");
-    assert_eq!((&*told, &*status), ("halt\n", "halt"));
+    assert_eq!((&*told, &*status), ("halt 1\n", "halt"));
     let (_, told, _) = log_in(&[], "rc -c halt");
-    assert_eq!(told, "halt\n", "a shell that another started");
+    assert!(
+        told.starts_with("halt ") && told != "halt 1\n",
+        "a shell that another started: {told}"
+    );
+    let (_, told, _) = log_in(&[], "@{halt}");
+    assert_eq!(told, "halt 1\n", "a subshell is named as its shell");
     let mut fake = Fake::new(&[]);
     let text = [COMMANDS, PROFILE, "halt"].concat();
     let ended = outcome(&mut fake, &["-c", &text]);
     assert_eq!(ended, ("".into(), "".into(), "halt".into()), "without any variable");
+}
+
+#[test]
+fn halt_ends_the_shell_though_init_is_not_there() {
+    let mut fake = Fake::new(&[]);
+    let text = [COMMANDS, PROFILE, "init=99999\nfn sigexit {echo bye}\nhalt\necho no"].concat();
+    let (output, errors, status) = outcome(&mut fake, &["-c", &text]);
+    assert_eq!((&*output, &*status), ("bye\n", "halt"));
+    assert!(errors.contains("/proc/99999/note"), "{errors}");
 }
 
 #[test]
