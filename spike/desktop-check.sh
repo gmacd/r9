@@ -8,7 +8,9 @@
 # of another button starts make a window that is swept out and hide one that is picked, a
 # border moves its window, each entry of the menu on the right button does its part and leaves no
 # process, a shell in a window does what is typed there, which it shows, ^C ends the
-# shell's command and not the shell, a window moves while a program prints without end in
+# shell's command and not the shell, what is typed before a ^C and not read is dropped, the
+# label of the window is the name of the program that the shell waits for and then its own again
+# or the one that the program set, a window moves while a program prints without end in
 # another, the text is there again after a program has drawn, `window` says at the machine's
 # shell that there is no such command, and the console has the keyboard again when the window
 # system has ended.  It prints the parts of the time from a press to the menu, which can't fail.
@@ -97,6 +99,24 @@ type_text() {
 }
 
 has_said() { grep -qaF "$1" "$dir/log"; }
+
+# See whether the line "echo stray >/tmp/stray" is above the cursor, a block at the start of its
+# row: the bar of the first e, and the tail of the last y, where it is if no key was lost.
+has_stray() {
+    for y in $(seq 81 20 341); do
+        has_pixels 561,$y,$white 569,$y,$white 571,$y,$black \
+            561,$((y - 10)),$white 777,$((y - 5)),$white && return
+    done
+    return 1
+}
+
+# Wait until the label of the window $1 is $2.
+expect_label() {
+    labels=$((labels + 1))
+    shell "while(! ~ \`{cat /mnt/$1/label} $2) sleep 1; echo label $labels^' is right'" \
+        "label $labels is right"
+}
+labels=0
 
 # See whether the command given succeeds soon.  On a busy machine it may yet do so later.
 is_soon() {
@@ -442,6 +462,9 @@ shell "rm /tmp/bin/winmenu; echo clocks^' are out'" "clocks are out"
 place="560 60 440 300"
 shell "window -r $place -l shell &; while(! grep '^560 60 .*current' /mnt/*/wctl >/dev/null >[2]/dev/null) sleep 1; echo shell^' is there'" \
     "shell is there"
+shell "for(w in /mnt/[0-9]*) if(grep '^560 60 ' \$w/wctl >/dev/null >[2]/dev/null) echo the^' shell has' \$w" \
+    "the shell has /mnt/"
+number=$(tr -d '\r' <"$dir/log" | sed -n 's|.*the shell has /mnt/\([0-9]*\)$|\1|p')
 wait_for "the shell shows no prompt" has_pixels 581,61,$white 591,61,$black
 # The stem of the d, and the cursor after it.
 shows_text() {
@@ -461,12 +484,24 @@ again=ctrl-c
 interrupt /dev/cons "cat of the console"
 enter_for_file "echo alive >/tmp/alive" /tmp/alive alive
 
+expect_label $number shell
 watch_for "cat without end" "grep zero /proc/*/args"
 enter "cat /dev/zero" has_said "cat without end came"
+expect_label $number cat
 shell "echo move 20 400 >/mnt/1/wctl; echo move^' is done'" "move is done"
 wait_for "no window moves beside a program without end" has_pixels 200,385,$frame 200,105,$background
 shell "if(grep zero /proc/*/args >/dev/null >[2]/dev/null) echo cat^' runs yet'" "cat runs yet"
+# Nobody reads the line.  A line that is typed again leaves the one before, so `cat` goes on.
+again=
+enter "echo stray >/tmp/stray" has_stray
+again=ctrl-c
 interrupt zero "cat without end"
+enter_for_file "echo clean >/tmp/clean" /tmp/clean clean
+shell "if(! cat /tmp/stray >/dev/null >[2]/dev/null) echo nothing^' strayed'" "nothing strayed"
+expect_label $number shell
+enter_for_file "echo mine >/dev/label" /mnt/$number/label mine
+enter_for_file "cat /dev/label >/tmp/label" /tmp/label cat
+expect_label $number mine
 
 enter "fbflip 100000" has_pixels 980,300,404040
 interrupt 100000 "the program that draws"

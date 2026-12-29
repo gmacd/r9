@@ -14,6 +14,11 @@ const BUILTINS: [&[u8]; 12] = [
 /// The letters of `rfork` with no arguments.
 const RFORK_LETTERS: &[u8] = b"ens";
 
+/// Whether `name` is that of a built-in.
+pub(super) fn is_builtin(name: &[u8]) -> bool {
+    BUILTINS.contains(&name)
+}
+
 impl Shell<'_> {
     /// Run the built-in or else the program called `name`.  `is_kept` is set when the
     /// command's redirections and assignments are to stay.
@@ -24,7 +29,7 @@ impl Shell<'_> {
         is_last: bool,
         is_kept: &mut bool,
     ) -> Run {
-        if !BUILTINS.contains(&name) {
+        if !is_builtin(name) {
             return self.program(name, arguments, is_last);
         }
         let result = match name {
@@ -82,6 +87,7 @@ impl Shell<'_> {
     fn program_in_place(&mut self, name: &[u8], arguments: &[Vec<u8>]) -> Run {
         let path = self.find(name).unwrap_or_else(|| name.to_vec());
         if self.machine.is_program(&path) {
+            self.label_for_good(name);
             return self.become_program(name, &path, arguments);
         }
         let is_there = name.contains(&b'/') && self.machine.exists(&path).unwrap_or(false);

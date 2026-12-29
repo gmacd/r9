@@ -9,7 +9,8 @@
 //!
 //! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
 //! stopped in the middle of a change.  The user's home is then on it, `/n/disk/usr/none`, and
-//! outlasts the machine's work.  Without such a disk it is `/tmp`.
+//! outlasts the machine's work.  A disk that can only be read is taken when there is no other.
+//! With such a one, or none, the home is `/tmp`.
 //!
 //! The boot archive may have only what starts the machine, with the rest on the disk.  So the
 //! disk's `bin` and `lib`, where it has them, come after what `/bin` and `/lib` have already.
@@ -76,6 +77,9 @@ const NO_DISK_HOME: &str = "/tmp";
 /// until that is mounted.
 const DISKFS: &str = "diskfs";
 const POST: &str = "initdisk";
+
+/// The bits of a file's mode that let anyone write it.
+const WRITE: u32 = 0o222;
 
 /// The partition that is all of a disk.
 const WHOLE: &str = "data";
@@ -162,13 +166,14 @@ fn set_up() {
         Ok(status) => libr9::eprintln!("init: usbd: {status}"),
         Err(err) => libr9::report("usbd", err),
     }
-    let is_mounted = mount_disk();
-    if let Ok(true) = is_mounted {
+    let mounted = mount_disk();
+    if let Ok(Some(_)) = mounted {
         add_disk();
     } else if File::open(BUILDS[0], libr9::OREAD).is_ok() {
         libr9::eprintln!("init: no disk with the other programs: only those in /boot/bin");
     }
-    let home = match is_mounted.and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
+    let is_writable = mounted.map(|mounted| mounted == Some(true));
+    let home = match is_writable.and_then(|is_writable| is_writable.then(make_home).transpose()) {
         Ok(home) => home.unwrap_or(NO_DISK_HOME),
         Err(err) => {
             libr9::report(DISK, err);
@@ -203,9 +208,9 @@ fn add_disk() {
     }
 }
 
-/// Mount the first disk that has a file system, and return whether there is one.  What is wrong
-/// with the others is reported.
-fn mount_disk() -> Result<bool, Error> {
+/// Mount the first disk that has a file system, and return whether it can be written, if there is
+/// one.  What is wrong with the others is reported.
+fn mount_disk() -> Result<Option<bool>, Error> {
     let post = format!("/srv/{POST}");
     let mount = || {
         let server = File::open(&post, libr9::ORDWR);
@@ -219,17 +224,24 @@ fn mount_disk() -> Result<bool, Error> {
         }
         match mount() {
             Ok(()) => {
-                libr9::println!("init: {data} is on {DISK}");
-                return Ok(true);
+                let is_writable = is_writable(&data);
+                let note = if is_writable { "" } else { ", only read, so $home is in memory" };
+                libr9::println!("init: {data} is on {DISK}{note}");
+                return Ok(Some(is_writable));
             }
             Err(err) => libr9::report(&data, err),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-/// The files that may have a file system, of all disks.  A disk that something is wrong with is
-/// reported and has none.
+/// Whether the file at `path` can be written, by its mode.
+fn is_writable(path: &str) -> bool {
+    libr9::path_stat(path).is_ok_and(|stat| stat.mode & WRITE != 0)
+}
+
+/// The files that may have a file system, of all disks, those that can be written first.  A disk
+/// that something is wrong with is reported and has none.
 fn partitions() -> Result<Vec<String>, Error> {
     let mut files = Vec::new();
     for disk in Dir::open("#S")?.read_all()? {
@@ -239,6 +251,7 @@ fn partitions() -> Result<Vec<String>, Error> {
             Err(err) => libr9::report(&dir, err),
         }
     }
+    files.sort_by_key(|file| !is_writable(file));
     Ok(files)
 }
 

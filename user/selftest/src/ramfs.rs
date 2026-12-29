@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::harness::{PIECE, capture, expect, read_file, write_file};
+use alloc::format;
 use libr9::Stat;
 
 /// The bytes of the file that takes many messages.
@@ -27,6 +28,7 @@ pub fn check(own: u64) {
     check_remove();
     check_large_file();
     check_replace();
+    check_replace_bound();
     check_cat();
     check_exec();
     check_two_writers();
@@ -135,6 +137,48 @@ fn check_replace() {
     }
     expect(libr9::path_remove("/tmp/dir").is_ok(), "a directory was replaced");
     expect(libr9::remove(path), "the remove of a replaced file failed");
+}
+
+/// Where a file is bound to another, or a directory to another, a file takes no other's place, and
+/// all stay as they were.
+fn check_replace_bound() {
+    let refused = |path: &str, why: &str| {
+        let new = &format!("{}new", &path[..=path.rfind('/').unwrap_or(0)]);
+        write_file(new, b"new");
+        let result = libr9::path_replace(path, new);
+        expect(result.is_err_and(|err| err == *why), "a bound file was replaced");
+        expect(read_file(path) == b"old" && read_file(new) == b"new", "a refusal lost a file");
+        expect(libr9::remove(new), "the remove of a refused file failed");
+        expect(libr9::finish_replace(path).is_ok(), "there was something to finish");
+        expect(read_file(path) == b"old", "a finish lost a file");
+    };
+    for dir in ["/tmp/a", "/tmp/b"] {
+        let _ = libr9::File::create(dir, libr9::OREAD, libr9::DMDIR | 0o755);
+    }
+    write_file("/tmp/a/f", b"old");
+    for path in ["/tmp/b/f", "/tmp/b/g", "/tmp/a/g"] {
+        write_file(path, b"");
+        let is_bound = libr9::path_bind("/tmp/a/f", path, libr9::MREPL).is_ok();
+        expect(is_bound, "a file was not bound");
+        refused(path, libr9::ERR_BOUND);
+        expect(libr9::path_unmount(None, path).is_ok(), "a file was not unbound");
+        expect(libr9::remove(path), "the remove of a file under a bind failed");
+    }
+    for order in [libr9::MAFTER, libr9::MBEFORE] {
+        let is_bound = libr9::path_bind("/tmp/b", "/tmp/a", order | libr9::MCREATE).is_ok();
+        expect(is_bound, "a directory was not bound");
+        refused("/tmp/a/f", libr9::ERR_ELSEWHERE);
+        expect(libr9::path_unmount(None, "/tmp/a").is_ok(), "a directory was not unbound");
+    }
+    write_file("/tmp/a/f.~old", b"");
+    let is_bound = libr9::path_bind("/tmp/a/f.~old", "/tmp/a/f", libr9::MREPL).is_ok();
+    write_file("/tmp/a/f", b"kept");
+    expect(is_bound && libr9::finish_replace("/tmp/a/f").is_ok(), "a bound file was not kept");
+    expect(read_file("/tmp/a/f.~old") == b"kept", "a finish removed the file itself");
+    expect(libr9::path_unmount(None, "/tmp/a/f").is_ok(), "a file was not unbound");
+    for path in ["/tmp/a/f", "/tmp/a/f.~old", "/tmp/a", "/tmp/b"] {
+        expect(libr9::remove(path), "a remove failed");
+    }
 }
 
 /// `cat` prints a file.

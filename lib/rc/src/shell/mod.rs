@@ -67,10 +67,27 @@
 //! shell gives up what it does for an `interrupt`, and any other ends with the note as its
 //! status.  `sigexit` runs when the shell ends, but not when a child does.
 //!
-//! Three things are left as they are.  A note that comes between the last look and the
-//! read of standard input is seen only after that read, whose line then runs.  When two
+//! Four things are left as they are.  A note that comes between the last look and the
+//! read of standard input is seen only after that read, whose line then runs, and one between
+//! the last look and `wait` only when a child ends or another note comes.  A note with a
+//! function that comes just before a program starts doesn't reach the program.  When two
 //! notes with no function come at once the second ends `sigexit`.  The shell remembers each
 //! command with `&` until a `wait` asks for it, so a loop that makes them without end grows.
+//!
+//! # The window
+//!
+//! While an interactive shell on a console waits for a program, `/dev/label`, if there is one,
+//! has the program's name, so that the title of its window says what runs there.
+//!
+//! - The name is the last part of the path that the program was called by, up to 64 bytes, with
+//!   `?` for what can't be printed.  A script is known by its own name.
+//! - A pipeline, or what comes after `@`, has the name of its last program, out of those whose
+//!   names are written out.
+//! - Built-ins, functions, backquotes and commands with `&` have none, but the programs that a
+//!   function runs in the shell do.
+//! - After the program the label is what it was before, also when a note ended the wait.  One that
+//!   the program or somebody else has set meanwhile stays.
+//! - `exec` leaves the name of the program that the shell becomes.
 //!
 //! # Built-ins
 //!
@@ -108,6 +125,7 @@
 
 mod builtin;
 mod command;
+mod label;
 mod start;
 
 #[cfg(test)]
@@ -148,6 +166,8 @@ pub trait Machine: Directories {
     /// Start a child that does [`run_job`] with copies of the descriptors, the
     /// environment and `state`, and ends with the status that returns.  Return its pid.
     /// Nothing waits for a [`Task::Write`], so it leaves no status.
+    /// Fail with `interrupted` when a note came that [`Machine::take_note`] hasn't given yet:
+    /// the child would not have it, and the shell would wait for the child.
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error>;
 
     /// Become the program at `path`.  This returns only an error, or, on a machine that
@@ -414,7 +434,12 @@ impl Shell<'_> {
         if self.state.started.len() >= MANY_CHILDREN {
             self.collect_ended();
         }
-        let pid = self.uninterrupted(|shell| shell.machine.start(shell.state, job))?;
+        let pid = self.uninterrupted(|shell| {
+            if shell.is_given_up() {
+                return Err(Error::new("interrupted"));
+            }
+            shell.machine.start(shell.state, job)
+        })?;
         if !matches!(job.task, Task::Write(_)) {
             self.state.started.push(pid);
         }
