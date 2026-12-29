@@ -1389,6 +1389,31 @@ struct TestStep {
     miri: bool,
 }
 
+/// The packages whose tests run on the host.
+const TESTED: [&str; 21] = [
+    "port",
+    "ninep",
+    "heap",
+    "memfs",
+    "menu",
+    "winfs",
+    "input",
+    "wintext",
+    "command",
+    "regexp",
+    "sed",
+    "sort",
+    "ed",
+    "rc",
+    "diskfs",
+    "disktable",
+    "fileserver",
+    "cformat",
+    "doomport",
+    "usb",
+    "xtask",
+];
+
 impl TestStep {
     fn new(matches: &clap::ArgMatches) -> Self {
         let json_output = matches.get_flag("json");
@@ -1403,29 +1428,7 @@ impl TestStep {
             return self.run_miri();
         }
 
-        let packages = [
-            "port",
-            "ninep",
-            "heap",
-            "memfs",
-            "menu",
-            "winfs",
-            "input",
-            "wintext",
-            "command",
-            "regexp",
-            "sed",
-            "ed",
-            "rc",
-            "diskfs",
-            "disktable",
-            "fileserver",
-            "cformat",
-            "doomport",
-            "usb",
-            "xtask",
-        ];
-        let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
+        let mut all_cmd_args = TESTED.map(|name| vec!["test", "--package", name]).to_vec();
 
         let rustup_state = RustupState::new();
 
@@ -1762,6 +1765,25 @@ mod tests {
                           os_check=0\n\
                           uart_2ndstage=1\n\
                           framebuffer_depth=32\n";
+
+    /// A library's tests would otherwise never run, with nobody told.
+    #[test]
+    fn every_library_with_tests_is_tested() {
+        fn has_tests(path: &Path) -> bool {
+            if path.is_dir() {
+                return fs::read_dir(path).unwrap().any(|entry| has_tests(&entry.unwrap().path()));
+            }
+            path.extension().is_some_and(|extension| extension == "rs")
+                && fs::read_to_string(path).unwrap().contains("#[test]")
+        }
+        let libraries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib");
+        for entry in fs::read_dir(libraries).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let is_tested = TESTED.contains(&name.as_str());
+            assert!(is_tested || !has_tests(&entry.path().join("src")), "{name} is not tested");
+        }
+    }
 
     #[test]
     fn a_toolchains_tool_is_found_whatever_its_host_is_called() {
