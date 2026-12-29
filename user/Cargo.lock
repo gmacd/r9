@@ -3,6 +3,25 @@
 version = 4
 
 [[package]]
+name = "acme"
+version = "0.1.0"
+dependencies = [
+ "command",
+ "edittext",
+ "font",
+ "input",
+]
+
+[[package]]
+name = "acme-cmd"
+version = "0.1.0"
+dependencies = [
+ "acme",
+ "input",
+ "libr9",
+]
+
+[[package]]
 name = "basename"
 version = "0.1.0"
 dependencies = [
@@ -101,6 +120,13 @@ version = "0.1.0"
 dependencies = [
  "ed",
  "libr9",
+]
+
+[[package]]
+name = "edittext"
+version = "0.1.0"
+dependencies = [
+ "regexp",
 ]
 
 [[package]]

@@ -1,0 +1,256 @@
+#!/bin/sh
+# Boot the aarch64 kernel on QEMU's virt machine with a disk, and edit files with acme in a
+# window, with the machine's USB mouse and keyboard, by QEMU's monitor.
+# usage: acme-check.sh
+# Passes when a file is opened from a directory by the mouse, changed, saved and undone; one
+# that somebody else changed, and text that isn't saved, need to be asked for twice; a file of
+# 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
+# and one in directories that are bound together stay where they are; keys that are typed after a
+# click while a file is saved go to the text that was clicked; and no process of acme is left
+# after Exit, a kill of all or only the first, and when its window is deleted.
+# With KEEP_SHOT the last screenshot is kept in that file.
+set -u
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+dir=$(mktemp -d)
+pid=
+reader=
+# End QEMU and take the directory away, however the script ends.
+clean_up() {
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null
+    [ -n "$reader" ] && kill "$reader" 2>/dev/null && wait "$reader" 2>/dev/null
+    rm -rf "$dir"
+}
+trap clean_up EXIT
+trap 'exit 1' HUP INT TERM
+limit=${BOOT_TIMEOUT:-240}
+kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
+mkdir "$dir/files"
+seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
+cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
+args=$(cargo xtask qemu-args --arch aarch64 --machine virt --disk "$dir/disk") || exit 1
+set -- $args
+
+mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"
+# Opened both ways, so that nobody waits for QEMU to open its end.
+exec 3<>"$dir/monitor.in" 4<>"$dir/keys" 5<>"$dir/monitor.out"
+# The monitor stops when nobody reads what it says.
+cat <&5 >/dev/null &
+reader=$!
+qemu-system-aarch64 "$@" -display none -monitor "pipe:$dir/monitor" -kernel "$kernel" \
+    <"$dir/keys" >"$dir/log" 2>&1 &
+pid=$!
+end=$(($(date +%s) + limit))
+
+fail() {
+    echo "acme-check: $1"
+    echo "---- console ----"; cat -v "$dir/log"
+    [ -n "${KEEP_SHOT:-}" ] && cp "$dir/shot.ppm" "$KEEP_SHOT"
+    exit 1
+}
+
+# Wait until the command given succeeds, and fail with the text $1 when QEMU ends or the time
+# for the whole check is up.
+wait_for() {
+    what=$1; shift
+    while ! "$@" 2>/dev/null; do
+        kill -0 "$pid" 2>/dev/null || fail "QEMU ended early: $what"
+        [ "$(date +%s)" -ge "$end" ] && fail "$what"
+        sleep 0.05
+    done
+}
+
+# Type the line $1 at the shell, and wait for the text $2, which the line must not hold.
+shell() {
+    echo "$1" >&4
+    wait_for "no \"$2\"" grep -qaF "$2" "$dir/log"
+}
+
+# Wait in the shell until the command $1 succeeds, and fail with the text $2.  Each has a number.
+count=0
+until_shell() {
+    count=$((count + 1))
+    echo "while(! $1) sleep .1; echo reach^'ed' $count" >&4
+    wait_for "$2" grep -qaF "reached $count" "$dir/log"
+}
+
+# Take a screenshot, and see whether each argument, as x,y,rrggbb, is a pixel of it.
+has_pixels() {
+    rm -f "$dir/shot.ppm"
+    echo "screendump $dir/shot.ppm" >&3
+    header=$(printf 'P6\n1024 768\n255\n' | wc -c)
+    size=$((header + 1024 * 768 * 3))
+    until [ "$(wc -c <"$dir/shot.ppm")" -eq $size ]; do
+        [ "$(date +%s)" -ge "$end" ] && return 1
+        sleep 0.02
+    done
+    for wanted; do
+        x=${wanted%%,*} y=${wanted#*,}
+        y=${y%,*}
+        at=$((header + (y * 1024 + x) * 3))
+        got=$(od -An -v -tx1 -j $at -N 3 "$dir/shot.ppm" | tr -d ' \n')
+        [ "$got" = "${wanted##*,}" ] || return 1
+    done
+}
+
+# Move the mouse to $1, $2 and see it there.
+mouse_x=512 mouse_y=384
+go() {
+    echo "mouse_move $(($1 - mouse_x)) $(($2 - mouse_y))" >&3
+    mouse_x=$1 mouse_y=$2
+    wait_for "no cursor at $1 $2" has_pixels "$1,$2,000000" "$(($1 + 1)),$(($2 + 1)),ffffff"
+}
+
+# Click a button at a place.  The monitor has 4 for the middle one and 2 for the right.
+left=1 middle=4 right=2
+click() {
+    go "$2" "$3"
+    echo "mouse_button $1" >&3
+    echo "mouse_button 0" >&3
+}
+
+# Click the middle button at the word $3 of the tag at the height $2 that says $1.
+run() {
+    before=${1%%"$3"*}
+    click $middle $((26 + 10 * ${#before} + 15)) $(($2 + 10))
+}
+
+type_keys() {
+    for key; do echo "sendkey $key 10" >&3; done
+}
+
+tag=e4f8fc body=fffee6 blank=f4f4f0 filled=101870
+wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
+shell "acme" "acme: no window: run it as"
+shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
+shell "fn has { x=\`{cat \$1}; ~ \$\"x \$2 }; echo can^' look'" "can look"
+shell "fn gone { ! ps | grep acme >/dev/null }; echo can^' count'" "can count"
+shell "mkdir /tmp/t /tmp/t/s; echo one >/tmp/t/a; cd /tmp/t; echo files^' are there'" "files are there"
+
+# A directory, and in it the file a, which gets the room under the names.
+echo "window -r 10 30 1000 700 acme &" >&4
+wait_for "no directory is shown" has_pixels 500,84,$tag 500,400,$body 800,400,$blank
+click $right 30 104
+top=196
+box="16,$((top + 10))"
+wait_for "the file is not opened" has_pixels "500,$((top + 10)),$tag" "$box,ffffff" "500,$((top - 1)),404048"
+
+go 200 600
+type_keys x y ret
+wait_for "typing changes nothing" has_pixels "$box,$filled"
+run "/tmp/t/a Del Snarf Undo Put" $top Put
+until_shell "has a 'xy one'" "Put wrote nothing"
+wait_for "Put leaves the text unsaved" has_pixels "$box,ffffff"
+run "/tmp/t/a Del Snarf Undo" $top Undo
+wait_for "Undo changes nothing" has_pixels "$box,$filled"
+run "/tmp/t/a Del Snarf Redo Put" $top Put
+until_shell "has a one" "Undo was not saved"
+
+# Somebody else changes the file: Put says so in the second column, and the next one writes.
+shell "echo other >a; echo they^' wrote'" "they wrote"
+go 200 600
+type_keys z ret
+wait_for "typing changes nothing" has_pixels "$box,$filled"
+run "/tmp/t/a Del Snarf Undo Put" $top Put
+wait_for "nothing is said of the change" has_pixels 1000,84,$tag 800,400,$body
+shell "has a other && echo still^' theirs'" "still theirs"
+run "/tmp/t/a Del Snarf Undo Put" $top Put
+until_shell "has a 'z one'" "the second Put wrote nothing"
+
+# The first Exit says what isn't saved, and the second ends all.
+go 200 600
+type_keys q
+wait_for "typing changes nothing" has_pixels "$box,$filled"
+said() { has_pixels 1000,84,$tag && od -An -v -tx1 -j "$header" -N $((1024 * 170 * 3)) "$dir/shot.ppm" | cksum; }
+before=$(said)
+changed() { [ "$(said)" != "$before" ]; }
+run "Newcol Exit" 30 Exit
+wait_for "Exit says nothing" changed
+shell "if(! gone) echo it^' is there'" "it is there"
+run "Newcol Exit" 30 Exit
+until_shell gone "Exit leaves a process"
+wait_for "the window is still there" has_pixels 500,400,304050
+
+# Open the files $1 in a new window, whose first tag is at the height 74.
+start() {
+    echo "window -r 10 30 1000 700 acme $1 &" >&4
+    wait_for "no window for $1" has_pixels 500,84,$tag "16,84,ffffff" 800,400,$blank
+}
+
+# 200 keys, 8 of them at once, as QEMU keeps no more that the machine hasn't asked for.  The
+# caret goes through rows of 48 columns.
+start /n/disk/big
+go 200 600
+typed=0
+while [ $typed -lt 200 ]; do
+    for key in a b 1 2 c d 3 4; do echo "sendkey $key 1" >&3; done
+    typed=$((typed + 8))
+    x=$((26 + typed % 48 * 10)) y=$((94 + typed / 48 * 20))
+    wait_for "not all keys come" has_pixels $x,$((y + 1)),000000 $x,$((y + 18)),000000
+done
+run "/n/disk/big Del Snarf Undo Put" 74 Put
+wait_for "the large file is not saved" has_pixels 16,84,ffffff
+size=$(($(wc -c <"$dir/files/big") + 200))
+shell "p=ab12cd34; p=\$p^\$p^\$p^\$p^\$p; p=\$p^\$p^\$p^\$p^\$p; echo keys^' are known'" "keys are known"
+until_shell "grep '^'^\$p^'line 1 of' /n/disk/big >/dev/null" "the keys are not in order"
+until_shell "{wc /n/disk/big | grep '^ *32000 .* $size ' >/dev/null}" "the large file is not whole"
+until_shell "{! ls /n/disk | grep '~' >/dev/null}" "Put left a file behind"
+
+shell "kill acme | rc; echo all^' were killed'" "all were killed"
+until_shell gone "a kill leaves a process"
+
+# While a file of 8 MB is saved, which the red word at the right says, the text under it is clicked
+# and gets the keys.  The window system has passed the click on when it shows the next move.
+shell "cd /n/disk; cat big big big big >b; cd /tmp/t; echo large^' is made'" "large is made"
+echo "window -r 10 30 1000 700 acme /n/disk/b a &" >&4
+wait_for "no two files are shown" has_pixels 500,84,$tag "16,84,ffffff" "16,413,ffffff"
+go 200 200
+type_keys x
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+run "/n/disk/b Del Snarf Undo Put" 74 Put
+is_saving() { has_pixels 985,31,a81818 || has_pixels "16,84,ffffff"; }
+wait_for "nothing says that a file is saved" is_saving
+click $left 200 600
+go 210 610
+type_keys y z
+wait_for "the 8 MB are not saved" has_pixels "16,84,ffffff" 985,31,$tag
+wait_for "the keys went elsewhere" has_pixels "16,413,$filled" "16,84,ffffff"
+shell "kill acme | rc; echo these^' were killed'" "these were killed"
+until_shell gone "a kill leaves a process"
+
+# A path that is bound to a file in another directory, and a file whose directory has another
+# before it that takes new files.
+shell "mkdir x y; echo one >x/f; echo no >y/f; bind x/f y/f; echo f^' is bound'" "f is bound"
+start y/f
+go 200 600
+type_keys b ret
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/y/f Del Snarf Undo Put" 74 Put
+until_shell "has x/f 'b one'" "a bound file is not written"
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+until_shell "{~ \`{ls y | wc -l} 1}" "Put left a file beside a bound one"
+shell "unmount y/f; has y/f no && echo y^' has its own'" "y has its own"
+shell "kill acme | rc; echo it^' was killed'" "it was killed"
+until_shell gone "a kill leaves a process"
+# First y has a file f too, which that of x hides, and then none.
+for how in -ac -bc; do
+    shell "bind $how y x; echo bound^' with' $how" "bound with $how"
+    start x/f
+    go 200 600
+    type_keys u ret
+    wait_for "typing changes nothing" has_pixels "16,84,$filled"
+    run "/tmp/t/x/f Del Snarf Undo Put" 74 Put
+    wait_for "Put leaves the text unsaved with $how" has_pixels "16,84,ffffff"
+    shell "unmount y x; ~ \`{sed 1q x/f} u && ~ \`{ls x | wc -l} 1 && echo stayed^' with' $how" "stayed with $how"
+    shell "kill acme | rc; echo killed^' with' $how" "killed with $how"
+    until_shell gone "a kill leaves a process"
+    shell "rm -f y/f; ~ \`{ls y | wc -l} 0 && echo cleared^' with' $how" "cleared with $how"
+done
+start a
+shell "x=\`{ps | grep acme}; kill -x \$x(1); echo one^' was killed'" "one was killed"
+until_shell gone "the end of the first process leaves another"
+start a
+shell "for(w in /mnt/*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
+until_shell gone "a window that is deleted leaves a process"
+grep -qi panic "$dir/log" && fail "panic"
+echo "acme-check: ok"

@@ -13,6 +13,14 @@ const ERR_NOTFOUND: &str = "file does not exist";
 /// which `init` checks too.
 pub const ERR_NOTDIR: &str = "not a directory";
 
+/// The error for a file whose place another can't take, since its path has something bound to it
+/// that has its own place.
+pub const ERR_BOUND: &str = "another file is bound there";
+
+/// The error for a new file that isn't in the directory of the old one, as where several are
+/// bound to one place.
+pub const ERR_ELSEWHERE: &str = "new files go to another directory";
+
 /// The error for a call that a note ended: the text the kernel has for it.
 const ERR_INTERRUPTED: &str = "interrupted";
 

@@ -28,6 +28,10 @@ const FRAME: i32 = 2;
 
 pub const TAG: Colours = Colours { text: Ink { text: BLACK, background: 0xffe4_f8fc }, bar: None };
 
+/// What the editor says while it is busy.
+pub const NOTICE: Colours =
+    Colours { text: Ink { text: WHITE, background: 0xffa8_1818 }, bar: None };
+
 pub const BODY: Colours = Colours {
     text: Ink { text: BLACK, background: 0xffff_fee6 },
     bar: Some(Bar { thumb: 0xffff_fee6, rest: 0xffa4_a060 }),

@@ -115,15 +115,27 @@ pub enum Error {
     CutFirst,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.pad(match self {
-            Error::NoMemory => "out of memory",
+impl Error {
+    fn text(self) -> &'static str {
+        match self {
+            Error::NoMemory => command::ERR_NOMEM,
             Error::Gone => "window is gone",
             Error::Unsaved(_) | Error::UnsavedIn(_) => "changes are not saved",
             Error::TooLarge => "too large to undo, do it again to have it done",
             Error::CutFirst => "too large to undo, cut it first",
-        })
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(self.text())
+    }
+}
+
+impl From<Error> for command::Error {
+    fn from(error: Error) -> command::Error {
+        error.text().into()
     }
 }
 
@@ -215,7 +227,8 @@ impl Editor {
     }
 
     /// Open a window with the name `name`, which should have no blanks, and the text `bytes`,
-    /// which counts as saved.
+    /// which counts as saved.  Whether it is a text to be saved at all is as the name says, until
+    /// [`set_kept`](Editor::set_kept): a directory's, which ends in `/`, isn't, nor is `+Errors`.
     pub fn open(&mut self, name: &[u8], bytes: Vec<u8>, side: Side) -> Result<WindowId, Error> {
         if self.desk.columns.is_empty() {
             self.add_column()?;
@@ -357,9 +370,13 @@ impl Editor {
     }
 
     /// Take the body as it was at `mark` for what is saved, or with `None` nothing, as when
-    /// saving broke off halfway.
+    /// saving broke off halfway.  The name that the window has is then the one it is saved under.
     pub fn mark_saved(&mut self, id: WindowId, mark: Option<Mark>) -> Result<(), Error> {
-        let body = &mut self.desk.window_mut(id)?.body;
+        let window = self.desk.window_mut(id)?;
+        if mark.is_some() {
+            window.keep_name();
+        }
+        let body = &mut window.body;
         body.is_warned = false;
         body.text_mut().mark_saved(mark);
         self.arrange();
@@ -445,7 +462,28 @@ impl Editor {
         self.change(TextId::Tag(id), 0..end, name)
     }
 
-    /// Whether a window has changes that aren't saved.  A directory never has, nor `+Errors`.
+    /// Whether a window has a text that is to be saved, which it goes on having whatever its name
+    /// becomes.
+    pub fn is_kept(&self, id: WindowId) -> Result<bool, Error> {
+        Ok(self.desk.window(id)?.is_kept)
+    }
+
+    /// Say whether a window has a text that is to be saved.  One that has not has again when its name
+    /// is not that of a directory or `+Errors`.
+    pub fn set_kept(&mut self, id: WindowId, is_kept: bool) -> Result<(), Error> {
+        self.desk.window_mut(id)?.is_kept = is_kept;
+        self.arrange();
+        Ok(())
+    }
+
+    /// Say `text` at the end of the first row, over what is there, or nothing more when it is
+    /// empty: what the program is busy with, while it takes no events.
+    pub fn set_notice(&mut self, text: &str) -> Result<(), Error> {
+        Ok(self.desk.set_notice(text)?)
+    }
+
+    /// Whether a window has changes that aren't saved.  Only one that is
+    /// [kept](Editor::is_kept) has.
     pub fn is_unsaved(&self, id: WindowId) -> Result<bool, Error> {
         Ok(self.desk.window(id)?.is_unsaved())
     }

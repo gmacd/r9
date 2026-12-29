@@ -1,6 +1,6 @@
 //! An editor like Plan 9's `acme` without its system calls: what the keys and the mouse do,
-//! what is on the screen, and what a program is to do for it.  The program has an
-//! [`Editor`], which says how to use it.
+//! what is on the screen, and what a program is to do for it.  The program has an [`Editor`] in
+//! a [`Session`], which says how to use it.
 //!
 //! What is here is as Plan 9's manual says, in `acme(1)` and where that refers to them `rio(1)`
 //! and `sam(1)`, and as in Rob Pike's paper "Acme: A User Interface for Programmers".  Where
@@ -14,15 +14,20 @@ extern crate alloc;
 mod area;
 mod command;
 mod desk;
+#[cfg(all(test, not(miri)))]
+mod disk;
 mod editor;
 mod keys;
 mod look;
+mod message;
 mod mouse;
+mod names;
 mod pane;
 #[cfg(test)]
 mod played;
 #[cfg(all(test, not(miri)))]
 mod scenes;
+mod session;
 mod strip;
 mod tag;
 #[cfg(test)]
@@ -35,5 +40,7 @@ mod wrap;
 
 pub use area::{Damage, Rect};
 pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
+pub use message::{Message, Relay, message_len};
 pub use mouse::TICK;
+pub use session::{Files, Session};
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

@@ -26,6 +26,7 @@ run spike/disk-check.sh raspi4b fs
 run spike/screen-check.sh raspi4b
 run spike/screen-check.sh virt
 run spike/desktop-check.sh
+run spike/acme-check.sh
 run cargo xtask stop-check
 # This one builds another kernel, so it comes last.
 run spike/card-check.sh

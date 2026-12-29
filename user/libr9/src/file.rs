@@ -2,8 +2,10 @@
 
 use alloc::{format, string::String};
 
+use command::{ERR_BOUND, ERR_ELSEWHERE};
+
 use crate::error::check;
-use crate::{Error, OwnedStat, Stat, last_error, output, syscall};
+use crate::{Dir, Error, OwnedStat, Stat, last_error, output, syscall};
 
 /// The last of the descriptors a program is started with.
 const STDERR: u64 = 2;
@@ -193,8 +195,13 @@ const ASIDE: &str = ".~old";
 /// one whole, write the new one beside it and close it, and then do this.
 ///
 /// The old one is called something else in between.  It gets its name back when this fails, and
-/// from [`finish_replace`] when this was cut short.  Only one program at a time may do either for
-/// one `path`: two can lose both files.
+/// from [`finish_replace`] when this was cut short.  When that fails too, nothing has the name
+/// `path`, and both files are there under their other names.  Only one program at a time may do
+/// either for one `path`: two can lose both files.
+///
+/// Before anything is changed this is refused with [`ERR_BOUND`] when `path` leads to a file that
+/// is only bound there, and with [`ERR_ELSEWHERE`] when `new` is in another directory of those
+/// that are bound to one place.
 pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     let (dir, name) = split(path);
     let aside = format!("{path}{ASIDE}");
@@ -208,9 +215,10 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     match path_stat(path) {
         Err(err) if err.is_not_found() => return set_name(new, name),
         Err(err) => return Err(err),
-        Ok(stat) if stat.mode & crate::DMDIR != 0 => return Err("is a directory".into()),
-        Ok(_) => {}
+        Ok(stat) if stat.is_dir() => return Err("is a directory".into()),
+        Ok(old) => check_place(dir, name, &old)?,
     }
+    check_beside(new, name)?;
     set_name(path, &format!("{name}{ASIDE}"))?;
     if let Err(err) = set_name(new, name) {
         let _ = set_name(&aside, name);
@@ -222,19 +230,43 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
 }
 
 /// Finish what a [`path_replace`] of `path` left when it was cut short: the old file gets its name
-/// back, or goes if the new one is in place.  A program does this before it opens such a file.
+/// back, or goes if the new one is in place.  It stays when `path` leads to that very file, by a
+/// bind.  A program does this before it opens such a file.
 pub fn finish_replace(path: &str) -> Result<(), Error> {
     let aside = format!("{path}{ASIDE}");
-    match path_stat(&aside) {
+    let old = match path_stat(&aside) {
         Err(err) if err.is_not_found() => return Ok(()),
-        Err(err) => return Err(err),
-        Ok(_) => {}
-    }
+        old => old?,
+    };
     match path_stat(path) {
         Err(err) if err.is_not_found() => set_name(&aside, split(path).1),
         Err(err) => Err(err),
+        Ok(held) if held.is_same_file(&old) => Ok(()),
         Ok(_) => path_remove(&aside),
     }
+}
+
+/// Find out whether what `name` in the directory `dir` leads to, `file`, has its place there: a
+/// directory lists what it holds, whatever is bound to that.
+fn check_place(dir: &str, name: &str, file: &OwnedStat) -> Result<(), Error> {
+    let mut entries = Dir::open(if dir.is_empty() { "/" } else { dir })?;
+    while let Some(entry) = entries.next_entry()? {
+        if entry.name == name && OwnedStat::from(&entry).is_same_file(file) {
+            return Ok(());
+        }
+    }
+    Err(ERR_BOUND.into())
+}
+
+/// Find out whether the file `new` is in the directory that holds `name`: only there it can't
+/// have that name too.
+fn check_beside(new: &str, name: &str) -> Result<(), Error> {
+    let file = File::open(new, crate::OREAD).or_else(|_| File::open(new, crate::OWRITE))?;
+    if file.wstat(&Stat { name, ..Stat::unchanged() }).is_err() {
+        return Ok(());
+    }
+    file.wstat(&Stat { name: split(new).1, ..Stat::unchanged() })?;
+    Err(ERR_ELSEWHERE.into())
 }
 
 fn set_name(path: &str, name: &str) -> Result<(), Error> {
