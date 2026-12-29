@@ -156,7 +156,6 @@ enum TagId {
     GetPhysicalSize = 0x0004_0003,
     GetClockState = 0x0003_0001,
     GetClockRate = 0x0003_0002,
-    GetMeasuredClockRate = 0x0003_0047,
 }
 
 /// A value from the firmware, or why there is none.
@@ -265,8 +264,6 @@ pub struct Clock {
     pub on: bool,
     /// In Hz.
     pub rate: u32,
-    /// In Hz, if the firmware can measure it.
-    pub measured: Option<u32>,
 }
 
 /// Bits of a clock's state.
@@ -276,8 +273,7 @@ const NO_SUCH_CLOCK: u32 = 1 << 1;
 pub fn get_clock(id: u32) -> Answer<Clock> {
     let [_, state] = get_of(TagId::GetClockState, id, 8)?;
     let [_, rate] = get_of(TagId::GetClockRate, id, 8)?;
-    let measured = get_of(TagId::GetMeasuredClockRate, id, 8).ok().map(|[_, rate]| rate);
-    Ok(Clock { on: state & (CLOCK_ON | NO_SUCH_CLOCK) == CLOCK_ON, rate, measured })
+    Ok(Clock { on: state & (CLOCK_ON | NO_SUCH_CLOCK) == CLOCK_ON, rate })
 }
 
 /// The firmware's framebuffer: the screen's sizes, and the memory it shows.
