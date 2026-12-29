@@ -275,7 +275,8 @@ fn an_error_leaves_what_is_seen() {
     let (mut user, id) = User::with_file(&text);
     let body = TextId::Body(id);
     user.session.editor.select(body, 3000..3004).unwrap();
-    let origin = |user: &User| user.session.editor.desk.window(id).unwrap().body.view().origin();
+    let origin =
+        |user: &User| user.session.editor.desk.pane(TextId::Body(id)).unwrap().view().origin();
     let before = origin(&user);
     assert_ne!(before, 0);
     for (source, line) in [(",d\n/none/", 2), (",x/line/ c/a\\nb/\n1d\n/none/", 3)] {

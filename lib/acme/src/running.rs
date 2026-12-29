@@ -523,7 +523,8 @@ fn a_window_that_is_put_away_stays_so() {
     user.tell(id, &[Report::Output(b"y\n")]);
     let errors = user.find("/w/+Errors").unwrap();
     let other = user.session.editor.open(b"/o", vec![], Side::Right).unwrap();
-    let is_seen = |user: &User| user.session.editor.desk.window(errors).unwrap().tag.is_seen();
+    let is_seen =
+        |user: &User| user.session.editor.desk.window(errors).unwrap().tag.pane().is_seen();
     user.session
         .editor
         .desk

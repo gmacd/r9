@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod area;
+mod body;
 mod command;
 mod commands;
 mod desk;

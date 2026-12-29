@@ -439,7 +439,7 @@ fn put_replaces_the_file_and_keeps_its_mode() {
     user.run(id, "Put");
     assert_eq!((user.disk.said("/d/f").as_str(), user.errors("/d").as_str()), ("newer\n", ""));
     assert_eq!(user.disk.files.len(), 1);
-    user.session.editor.desk.window_mut(id).unwrap().body.undo(false);
+    user.session.editor.desk.pane_mut(TextId::Body(id)).unwrap().undo(false);
     assert!(user.is_unsaved(id));
 }
 
@@ -826,9 +826,9 @@ fn get_is_one_undo_and_asks_before_it_loses_changes() {
     );
     user.run(id, "Get");
     assert_eq!((user.body(id).as_str(), user.is_unsaved(id)), ("1\ntwo\n3\n4\n", false));
-    user.session.editor.desk.window_mut(id).unwrap().body.undo(false);
+    user.session.editor.desk.pane_mut(TextId::Body(id)).unwrap().undo(false);
     assert_eq!((user.body(id).as_str(), user.is_unsaved(id)), ("mine\n", true));
-    user.session.editor.desk.window_mut(id).unwrap().body.undo(true);
+    user.session.editor.desk.pane_mut(TextId::Body(id)).unwrap().undo(true);
     assert!(!user.is_unsaved(id));
     user.run(id, "Put");
     assert_eq!(user.errors("/d"), "");

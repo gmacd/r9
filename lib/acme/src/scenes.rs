@@ -666,7 +666,7 @@ fn windows_without_room_are_reached() {
     p.check();
     p.resize(3000, 1000).unwrap();
     p.check();
-    assert!(p.editor.desk.columns.iter().all(|column| column.tag.is_seen()));
+    assert!(p.editor.desk.columns.iter().all(|column| column.tag.pane().is_seen()));
     p.reach_all();
 }
 

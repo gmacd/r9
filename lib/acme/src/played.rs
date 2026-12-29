@@ -208,7 +208,7 @@ impl Player {
     }
 
     pub fn origin(&self, id: WindowId) -> usize {
-        self.editor.desk.window(id).unwrap().body.view().origin()
+        self.editor.desk.pane(Body(id)).unwrap().view().origin()
     }
 
     pub fn color(&self, (x, y): (i32, i32)) -> u32 {
@@ -246,7 +246,7 @@ impl Player {
             let mut windows = column.windows.iter();
             assert!(column.windows.is_empty() || windows.any(|window| !window.area.is_empty()));
         }
-        let is_room = screen.bottom > desk.tag.area().bottom && screen.right > 0;
+        let is_room = screen.bottom > desk.tag.pane().area().bottom && screen.right > 0;
         let mut columns = desk.columns.iter();
         assert!(!is_room || desk.columns.is_empty() || columns.any(|c| !c.area.is_empty()));
     }
@@ -289,7 +289,7 @@ impl Player {
         }
         for window in desk.windows() {
             let mut tag = self.bytes(TextId::Tag(window.id));
-            tag.drain(crate::tag::name_end(&window.tag)..window.tag.fixed());
+            tag.drain(crate::tag::name_end(&window.tag)..window.tag.pane().fixed());
             texts.push((TextId::Tag(window.id), tag));
             texts.push((TextId::Body(window.id), self.bytes(TextId::Body(window.id))));
         }

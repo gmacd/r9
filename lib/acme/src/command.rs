@@ -46,7 +46,7 @@ impl Editor {
             }
             b"Undo" | b"Redo" => {
                 if let Some(id) = window
-                    && self.desk.window_mut(id)?.body.undo(name == b"Redo")
+                    && self.desk.pane_mut(TextId::Body(id))?.undo(name == b"Redo")
                 {
                     self.last = Some(TextId::Body(id));
                 }

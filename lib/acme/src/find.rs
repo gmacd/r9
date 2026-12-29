@@ -161,7 +161,7 @@ impl Session {
     ) -> Result<Range<usize>, &'static str> {
         let Session { editor, patterns, .. } = self;
         let gone = |error: Error| error.text();
-        let pane = editor.desk.pane_mut(TextId::Body(id)).map_err(gone)?;
+        let mut pane = editor.desk.pane_mut(TextId::Body(id)).map_err(gone)?;
         let dot = pane.selection();
         let text = pane.text_mut();
         let found = text.find_address(address, dot, None, patterns);

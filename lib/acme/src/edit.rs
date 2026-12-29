@@ -54,7 +54,7 @@ use sam::{FileCommand, Shell, Windows};
 use crate::commands::Job;
 use crate::editor::{Error, Piece, TextId, WindowId};
 use crate::names;
-use crate::pane::{Pane, Run};
+use crate::pane::{Pane, Run, Sheet};
 use crate::session::{Fault, Files, Session, lossy, with};
 
 impl From<sam::Error> for Fault {
@@ -152,7 +152,7 @@ impl Session {
 }
 
 impl<F: Files> Host<'_, F> {
-    fn pane(&mut self, id: WindowId) -> Result<&mut Pane, Fault> {
+    fn pane(&mut self, id: WindowId) -> Result<Pane<&mut Sheet>, Fault> {
         self.session.editor.desk.pane_mut(TextId::Body(id)).map_err(with(""))
     }
 
@@ -187,7 +187,7 @@ impl<F: Files> Windows for Host<'_, F> {
     }
 
     fn text(&mut self, id: WindowId) -> Result<&mut Text, Fault> {
-        Ok(self.pane(id)?.text_mut())
+        Ok(self.pane(id)?.into_text_mut())
     }
 
     fn dot(&mut self, id: WindowId) -> Result<Range<usize>, Fault> {
@@ -226,21 +226,21 @@ impl<F: Files> Windows for Host<'_, F> {
         let selected = self.selected.iter().find(|(held, ..)| *held == id);
         let (selection, origin) =
             selected.map_or((0..0, 0), |(_, range, origin)| (range.clone(), *origin));
-        if let Ok(pane) = self.pane(id) {
+        if let Ok(mut pane) = self.pane(id) {
             pane.withdraw(selection, origin);
         }
         let _ = self.session.editor.settle();
     }
 
     fn finish(&mut self, id: WindowId) {
-        if let Ok(pane) = self.pane(id) {
+        if let Ok(mut pane) = self.pane(id) {
             pane.begin(Run::Single);
         }
         let _ = self.session.editor.settle();
     }
 
     fn undo(&mut self, id: WindowId, n: isize) -> Result<(), Fault> {
-        let pane = self.pane(id)?;
+        let mut pane = self.pane(id)?;
         let _ = (0..n.unsigned_abs()).try_for_each(|_| pane.undo(n < 0).then_some(()));
         let _ = self.session.editor.settle();
         Ok(())
@@ -250,7 +250,7 @@ impl<F: Files> Windows for Host<'_, F> {
         if is_shown {
             return self.session.editor.select(TextId::Body(id), range).map_err(with(""));
         }
-        let pane = self.pane(id)?;
+        let mut pane = self.pane(id)?;
         pane.end_typing();
         pane.select(range);
         let _ = self.session.editor.settle();

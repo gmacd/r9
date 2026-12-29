@@ -27,11 +27,12 @@
 
 use alloc::vec::Vec;
 
+use edittext::Text;
 use input::Key;
 
 use crate::editor::{Editor, Error, TextId};
 use crate::mouse::Hold;
-use crate::pane::{Pane, Run};
+use crate::pane::Run;
 
 const HOME: char = '\u{f00d}';
 const UP: char = '\u{f00e}';
@@ -146,7 +147,7 @@ impl Editor {
         let selected = self.selected(id)?;
         self.enter(id);
         let era = self.era;
-        let pane = self.desk.pane_mut(id)?;
+        let mut pane = self.desk.pane_mut(id)?;
         pane.begin_typing(era);
         let change = pane.edit(pane.selection(), c.encode_utf8(&mut [0; 4]).as_bytes())?;
         pane.move_to(change.range().end);
@@ -166,15 +167,15 @@ impl Editor {
         let selected = self.selected(id)?;
         self.enter(id);
         let era = self.era;
-        let pane = self.desk.pane_mut(id)?;
+        let mut pane = self.desk.pane_mut(id)?;
         let text = pane.text();
         let selection = pane.selection();
         let (start, end) = (selection.start, selection.end);
         let range = match c {
             '\u{7f}' if selection.is_empty() => start..text.next(end),
             '\u{7f}' => selection,
-            '\u{15}' => line_start(pane, start)..end,
-            '\u{17}' => word_start(pane, start)..end,
+            '\u{15}' => line_start(text, start)..end,
+            '\u{17}' => word_start(text, start)..end,
             _ => text.previous(start)..end,
         };
         pane.begin_typing(era);
@@ -187,7 +188,7 @@ impl Editor {
     fn escape(&mut self, id: TextId) -> Result<(), Error> {
         self.enter(id);
         let era = self.era;
-        let pane = self.desk.pane_mut(id)?;
+        let mut pane = self.desk.pane_mut(id)?;
         let selection = pane.selection();
         if !selection.is_empty() {
             return self.cut(id, Run::Single).map(drop);
@@ -202,12 +203,12 @@ impl Editor {
     fn move_in_line(&mut self, id: TextId, is_to_end: bool) -> Result<(), Error> {
         self.era += 1;
         self.enter(id);
-        let pane = self.desk.pane_mut(id)?;
-        let selection = pane.selection();
+        let mut pane = self.desk.pane_mut(id)?;
+        let (text, selection) = (pane.text(), pane.selection());
         let at = if is_to_end {
-            line_end(pane, selection.end)
+            line_end(text, selection.end)
         } else {
-            line_start(pane, selection.start)
+            line_start(text, selection.start)
         };
         pane.move_to(at);
         Ok(())
@@ -215,7 +216,7 @@ impl Editor {
 
     /// Do what one of [`MOVES`] does.
     fn move_by(&mut self, id: TextId, key: char) -> Result<(), Error> {
-        let pane = self.desk.pane_mut(id)?;
+        let mut pane = self.desk.pane_mut(id)?;
         let half = (pane.view().rows() / 2).max(1) as isize;
         match key {
             LEFT | RIGHT => {
@@ -240,22 +241,19 @@ impl Editor {
 }
 
 /// Where the line that `at` is in starts.
-fn line_start(pane: &Pane, at: usize) -> usize {
-    let text = pane.text();
+fn line_start(text: &Text, at: usize) -> usize {
     text.line(text.line_at(at)).map_or(at, |line| line.start)
 }
 
 /// Where the line that `at` is in ends, before its newline.
-fn line_end(pane: &Pane, at: usize) -> usize {
-    let text = pane.text();
+fn line_end(text: &Text, at: usize) -> usize {
     let end = text.line(text.line_at(at)).map_or(at, |line| line.end);
     let is_newline = end > at && text.char_before(end).is_some_and(|(c, _)| c == '\n');
     if is_newline { end - 1 } else { end }
 }
 
 /// Where the word before `at` starts, whatever is between them.
-fn word_start(pane: &Pane, at: usize) -> usize {
-    let text = pane.text();
+fn word_start(text: &Text, at: usize) -> usize {
     let mut start = at;
     for is_word in [false, true] {
         while let Some((_, len)) = text

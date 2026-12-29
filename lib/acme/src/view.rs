@@ -255,6 +255,11 @@ impl View {
         self.origin
     }
 
+    /// The place that is to be in the first row.
+    pub fn asked(&self) -> usize {
+        self.asked
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.selected.range.clone()
     }
