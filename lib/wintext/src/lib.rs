@@ -64,11 +64,15 @@ impl Terminal {
     }
 
     /// Do what the character `key` does that was typed, and show the end of the text.  Unless
-    /// the terminal is raw this may be to send a note.  The delete key does nothing else, and
-    /// is no backspace as it is on the kernel's console.
+    /// the terminal is raw this may be to send a note, which drops all that was typed and
+    /// nobody has read.  The delete key does nothing else, and is no backspace as it is on the
+    /// kernel's console.
     pub fn type_key(&mut self, key: char) -> Option<Note> {
         self.text.follow();
         if key == DELETE && !self.line.is_raw() {
+            if let Echo::RubOut(columns) = self.line.hang_up() {
+                self.text.rub_out(columns);
+            }
             return Some(Note::Hangup);
         }
         let mut note = None;

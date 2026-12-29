@@ -4,9 +4,10 @@
 //! - **A popup** has the mouse for as long as it is there.  A press outside it, after it has
 //!   come, removes it, so one whose program hangs is in nobody's way.
 //! - **A question**: a read of `sweep` waits until a rectangle was drawn with the right button
-//!   down, and one of `pick` until a window was clicked with it.  Another button gives up,
-//!   and the read is then empty, as it is when there is no mouse.  A popup goes before a
-//!   question, and a question before a press that is kept for a popup.
+//!   down, one of `pick` until a window was clicked with it, and one of `drag` until a window
+//!   was moved with it.  Another button gives up, and the read is then empty, as it is when
+//!   there is no mouse.  A window that was being moved stays where it is then.  A popup goes
+//!   before a question, and a question before a press that is kept for a popup.
 //! - **A border** that the right button goes down on moves its window.
 //! - **A script**: when the middle or the right button goes down where no program reads the
 //!   mouse, a read of the private file `start` says which button, the number of the press, and
@@ -51,16 +52,10 @@ const ERR_BADARG: &str = "bad argument";
 pub(crate) enum Question {
     Sweep,
     Pick,
+    Drag,
 }
 
-impl Question {
-    fn other(self) -> Question {
-        match self {
-            Question::Sweep => Question::Pick,
-            Question::Pick => Question::Sweep,
-        }
-    }
-}
+const QUESTIONS: [Question; 3] = [Question::Sweep, Question::Pick, Question::Drag];
 
 struct Read {
     tag: u16,
@@ -87,8 +82,9 @@ enum Grip {
     /// The popup that a script may make, for the press `number` at `at`, of which `start` says
     /// `text`.
     Kept { number: u32, at: (i32, i32), since: u32, text: String, is_told: bool, kept: Box<Mouse> },
-    /// The window `window`, whose corner is `offset` from the mouse.
-    Border { window: u32, offset: (i32, i32) },
+    /// The window `window`, whose corner is `offset` from the mouse.  It is moved by its border,
+    /// or by any part of it to answer a question.
+    Window { window: u32, offset: (i32, i32), is_asked: bool },
     /// The rectangle from this place on.
     Sweep((i32, i32)),
     /// A click in this window.
@@ -111,7 +107,7 @@ pub(crate) struct Hand {
     has_mouse: bool,
     time: u32,
     grip: Grip,
-    asked: [Asked; 2],
+    asked: [Asked; QUESTIONS.len()],
     /// The question that is asked now.
     asking: Option<Question>,
     /// Whether scripts can be started, and the tag of the read that waits for one.
@@ -205,15 +201,20 @@ impl Hand {
                 }
             }
             Grip::Kept { kept, .. } => kept.put(now),
-            Grip::Border { window, offset } => {
-                let _ = desk.move_to(*window, at.0 + offset.0, at.1 + offset.1);
-                if held & RIGHT == 0 {
-                    self.let_go();
-                }
-            }
-            Grip::Sweep(_) | Grip::Pick(_) if held & !RIGHT != 0 => {
+            Grip::Sweep(_) | Grip::Pick(_) | Grip::Window { is_asked: true, .. }
+                if held & !RIGHT != 0 =>
+            {
                 self.grip = Grip::Spent;
                 self.give_up(&mut reply);
+            }
+            &mut Grip::Window { window, offset, is_asked } => {
+                let _ = desk.move_to(window, at.0 + offset.0, at.1 + offset.1);
+                if held & RIGHT == 0 {
+                    self.let_go();
+                    if is_asked {
+                        self.answer(Question::Drag, format!("{window}\n"), &mut reply);
+                    }
+                }
             }
             &mut Grip::Sweep(from) if held == 0 => {
                 self.grip = Grip::Free;
@@ -253,13 +254,15 @@ impl Hand {
             Some(_) if button != 3 => return None,
             Some(Question::Sweep) => return Some(Grip::Sweep((x, y))),
             Some(Question::Pick) => return Some(hit.map_or(Grip::Spent, |hit| Grip::Pick(hit.id))),
-            None => {}
+            Some(Question::Drag) if hit.is_none() => return Some(Grip::Spent),
+            Some(Question::Drag) | None => {}
         }
+        let is_asked = self.asking.is_some();
         if let Some(hit) = hit
-            && !hit.area.has(x, y)
+            && (is_asked || !hit.area.has(x, y))
         {
             let offset = (hit.area.left - x, hit.area.top - y);
-            return (button == 3).then_some(Grip::Border { window: hit.id, offset });
+            return (button == 3).then_some(Grip::Window { window: hit.id, offset, is_asked });
         }
         if !self.has_starter || hit.is_some_and(|hit| inputs.has_mouse_open(hit.id)) {
             return None;
@@ -315,7 +318,7 @@ impl Hand {
     /// The window `window` is gone or hidden.
     pub fn forget(&mut self, window: u32) {
         match self.grip {
-            Grip::Popup { window: id, .. } | Grip::Border { window: id, .. } | Grip::Pick(id)
+            Grip::Popup { window: id, .. } | Grip::Window { window: id, .. } | Grip::Pick(id)
                 if id == window =>
             {
                 self.let_go()
@@ -388,14 +391,15 @@ impl Hand {
         self.asked[question as usize].answer = Some(answer);
     }
 
-    /// Have no read of `question` wait, and return the one that did.  If the other question
+    /// Have no read of `question` wait, and return the one that did.  If another question
     /// waits it is asked next.
     fn stop_asking(&mut self, question: Question) -> Option<Read> {
         let read = self.asked[question as usize].read.take();
         if self.asking == Some(question) {
-            let other = question.other();
-            self.asking = self.asked[other as usize].read.is_some().then_some(other);
-            if matches!(self.grip, Grip::Sweep(_) | Grip::Pick(_)) {
+            let is_waiting = |other: &Question| self.asked[*other as usize].read.is_some();
+            self.asking = QUESTIONS.into_iter().find(is_waiting);
+            if let Grip::Sweep(_) | Grip::Pick(_) | Grip::Window { is_asked: true, .. } = self.grip
+            {
                 self.let_go();
             }
         }
@@ -405,7 +409,7 @@ impl Hand {
     /// Forget the read with `tag`, if it waits here.
     pub fn flush(&mut self, tag: u16) {
         self.starter.take_if(|starter| *starter == tag);
-        for question in [Question::Sweep, Question::Pick] {
+        for question in QUESTIONS {
             let read = &self.asked[question as usize].read;
             if read.as_ref().is_some_and(|read| read.tag == tag) {
                 self.stop_asking(question);
@@ -416,7 +420,7 @@ impl Hand {
     /// Forget all reads.
     pub fn forget_reads(&mut self) {
         self.starter = None;
-        for question in [Question::Sweep, Question::Pick] {
+        for question in QUESTIONS {
             self.stop_asking(question);
         }
     }

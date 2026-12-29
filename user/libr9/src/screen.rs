@@ -33,7 +33,12 @@ impl Screen {
 /// The machine's screen.  It is an error to have none, or one that this library
 /// does not know how to draw on.
 pub fn screen() -> Result<Screen, Error> {
-    Ok(describe(&File::open("/dev/fbctl", OREAD)?)?.0)
+    screen_of("/dev/fbctl")
+}
+
+/// The screen that the file `ctl` describes, as `/dev/fbctl` does.
+pub fn screen_of(ctl: &str) -> Result<Screen, Error> {
+    Ok(describe(&File::open(ctl, OREAD)?)?.0)
 }
 
 /// Have the new window that `spec` describes, which `server`, `/srv/wsys`, makes, be the
@@ -41,7 +46,7 @@ pub fn screen() -> Result<Screen, Error> {
 /// hidden, so that nothing draws or reads there once the window is gone: `/dev/fb`, `/dev/cons`
 /// and the like are then `/dev/null`.  What is open stays as it is.
 pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
-    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl"] {
+    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl", "wctl", "label"] {
         let path = alloc::format!("/dev/{name}");
         if crate::path_stat(&path).is_ok() {
             crate::path_bind("/dev/null", &path, MREPL)?;

@@ -33,8 +33,8 @@ From the manual, not from rio's source: [rio(1)](https://9p.io/magic/man2html/1/
 - **The window has a terminal in it.** rio itself keeps each window's text and serves its
   `cons`; there is no terminal program. A program that draws takes over the same window.
 - **Button 1** makes a window current, on top, and selects text. **Button 2** has the menu for
-  text: cut, paste, snarf, plumb, send, scroll. **Button 3** has the menu for windows: New, Resize,
-  Move, Delete, Hide, and the names of the hidden ones.
+  text: cut, paste, snarf, plumb, send, scroll. **Button 3** has the menu for windows: New, Delete,
+  Resize, Move, Hide, and the names of the hidden ones.
 - **New**: press button 3 at a corner, drag to the opposite one, let go. **Resize**: click the
   window with button 3, then sweep as for New. **Move**: hold button 3 on the window and drag.
   **Delete**, **Hide**: click the window. While it waits for the click the cursor is another.
@@ -85,7 +85,7 @@ New files in a window's directory, which is bound before `/dev`:
 for it, `winmenu` for button 3 and `textmenu` for button 2, with the number of the window. The script is all there is to a menu:
 
     #!/bin/rc
-    switch(`{menu New Resize Move Delete Hide `{hidden}}){
+    switch(`{menu New Delete Resize Move Hide `{hidden}}){
     case New
         window -r `{cat /mnt/wsys/sweep} rc -i
     case Delete
