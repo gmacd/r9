@@ -3,9 +3,10 @@
 //! # What is seen
 //!
 //! The view has whole rows of characters, wrapped at the right edge, and on its left the
-//! scroll bar if it has one.  The row at the top starts at the origin.  Pixels that are left over
-//! at the right and at the bottom, too few for a character, are background.  A view that has
-//! no room for one character shows no text.  In a line of more than 16 KiB, a row also starts
+//! scroll bar if it has one.  The row at the top starts at the origin.  A few pixels at the right
+//! are always free, for the caret after a full row, and those with others that are too few for
+//! a character, there and at the bottom, are background.  A view that has no room for one
+//! character shows no text.  In a line of more than 16 KiB, a row also starts
 //! after each 16 KiB, so that no more than that is looked through to find any row.
 //!
 //! Tab stops are 8 columns apart, and a tab ends at the right edge at the latest.  What the
@@ -13,8 +14,7 @@
 //! any rune beyond Latin-1.
 //!
 //! A selected newline shows as the rest of its row.  The caret, which an empty selection
-//! is shown as, is at the left edge of the character after it.  When that is a newline that has
-//! no room in a full row, or the end of the text there, it is inside the right edge.
+//! is shown as if the view is to have one, is at the left edge of the character after it.
 //!
 //! # Drawing
 //!
@@ -38,8 +38,8 @@ use core::ops::Range;
 use edittext::{Change, NoMemory, Text};
 use font::{HEIGHT, WIDTH};
 
-use crate::area::Rect;
-use crate::wrap::{Row, STRETCH, Wrap};
+use crate::area::{Rect, distance};
+use crate::wrap::{Row, STRETCH, Start, Wrap};
 
 /// The pixels of the scroll bar's width, and those between it and the text.
 pub const BAR: usize = 12;
@@ -50,6 +50,12 @@ const THUMB: usize = 4;
 
 /// The pixels of the caret's width.
 const CARET: usize = 2;
+
+/// The pixels that are free at the right, enough to point at the caret there.
+const EDGE: usize = 4;
+
+/// The largest side of an area.
+const SIDE_MAX: i32 = 1 << 15;
 
 /// The colours of a piece of text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,18 +101,52 @@ pub enum Spot {
 
 /// Where a view is drawn: rows of pixels that are written and never read.
 pub trait Surface {
-    /// The row `y`, which is on the screen.
+    /// The row `y`, or an empty one when the screen has no such row.
     fn row(&mut self, y: usize) -> &mut [u32];
+}
+
+/// Which colours a character has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Plain,
+    Selected,
+    Swept,
 }
 
 /// What a column of a row shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Cell {
     glyph: u8,
-    is_selected: bool,
+    look: Look,
 }
 
-const BLANK: Cell = Cell { glyph: b' ', is_selected: false };
+const BLANK: Cell = Cell { glyph: b' ', look: Look::Plain };
+
+/// A range of the text that has its own colours.
+struct Span {
+    range: Range<usize>,
+    ink: Ink,
+    /// Whether `ink` is another than the range was drawn with.
+    is_ink_new: bool,
+}
+
+impl Span {
+    fn new(ink: Ink) -> Span {
+        Span { range: 0..0, ink, is_ink_new: false }
+    }
+
+    fn set(&mut self, range: Range<usize>, ink: Ink) {
+        self.range = range;
+        self.is_ink_new |= self.ink != ink;
+        self.ink = ink;
+    }
+
+    /// Have both ends be places of `text`.
+    fn floor(&mut self, text: &Text) {
+        let start = text.floor(self.range.start);
+        self.range = start..text.floor(self.range.end).max(start);
+    }
+}
 
 /// A row of the screen.
 #[derive(Clone, Default)]
@@ -125,11 +165,14 @@ pub struct View {
     lines: Vec<Line>,
     /// The columns of all lines.
     cells: Vec<Cell>,
+    /// The place that is to be in the first row.  It is kept as it was asked for, so that the
+    /// text stays where it is however often the rows change.
+    asked: usize,
+    /// Where the first row starts.
     origin: usize,
-    selection: Range<usize>,
-    ink: Ink,
-    /// Whether `ink` is another than the selection was drawn with.
-    is_ink_new: bool,
+    selected: Span,
+    swept: Span,
+    has_caret: bool,
     /// The line that the caret is in, and its pixels there.
     caret: Option<(usize, usize)>,
     /// The pixels of the bar's thumb, from the top.
@@ -146,13 +189,14 @@ impl View {
         View {
             colours,
             area: Rect::default(),
-            wrap: Wrap { width: 0, stretch: STRETCH },
+            wrap: Wrap { columns: 0, stretch: STRETCH },
             lines: Vec::new(),
             cells: Vec::new(),
+            asked: 0,
             origin: 0,
-            selection: 0..0,
-            ink: colours.text,
-            is_ink_new: false,
+            selected: Span::new(colours.text),
+            swept: Span::new(colours.text),
+            has_caret: true,
             caret: None,
             thumb: 0..0,
             bar_changed: 0..0,
@@ -160,11 +204,17 @@ impl View {
         }
     }
 
-    /// Have the view fill `area`, which is all on the screen.  All of it is damaged then.
+    /// Have the view fill `area`, all of which is damaged then.  The area should be on the
+    /// screen: what is left of it, above it or past pixel 32768 is cut off here, and what the
+    /// [`Surface`] doesn't have is not drawn.
+    ///
     /// Without memory for its characters the view stays as it was.  An area with no more rows
     /// and no more columns than one it had before needs no memory.
     pub fn resize(&mut self, area: Rect) -> Result<(), NoMemory> {
-        let columns = area.width().saturating_sub(self.margin()) / WIDTH;
+        let [left, top, right, bottom] =
+            [area.left, area.top, area.right, area.bottom].map(|side| side.clamp(0, SIDE_MAX));
+        let area = Rect { left, top, right, bottom };
+        let columns = self.columns(area.width());
         let rows = if columns == 0 { 0 } else { area.height() / HEIGHT };
         self.lines.try_reserve_exact(rows.saturating_sub(self.lines.len()))?;
         self.cells.try_reserve_exact((rows * columns).saturating_sub(self.cells.len()))?;
@@ -173,8 +223,10 @@ impl View {
         self.cells.clear();
         self.cells.resize(rows * columns, BLANK);
         self.area = area;
-        self.wrap.width = columns * WIDTH;
+        self.wrap.columns = columns;
         self.caret = None;
+        self.thumb = 0..0;
+        self.bar_changed = 0..0;
         self.is_new = true;
         Ok(())
     }
@@ -188,57 +240,91 @@ impl View {
         self.lines.len()
     }
 
-    /// The place that is shown first.
+    /// How many rows `text` needs in an area that is `width` pixels wide, but no more than
+    /// `most`.  It is 0 when a character has no room.
+    pub fn rows_needed(&self, text: &Text, width: usize, most: usize) -> usize {
+        let wrap = Wrap { columns: self.columns(width), ..self.wrap };
+        if wrap.columns == 0 { 0 } else { wrap.rows(text, Start::FIRST).take(most).count() }
+    }
+
+    /// The place that is shown first, as of the last update.
     pub fn origin(&self) -> usize {
         self.origin
     }
 
     pub fn selection(&self) -> Range<usize> {
-        self.selection.clone()
+        self.selected.range.clone()
     }
 
-    /// Keep the origin and the selection at the text they are at, which was changed.
+    /// Keep the origin, the selection and what is swept at the text they are at, which was
+    /// changed.
     pub fn adjust(&mut self, change: Change) {
-        self.origin = change.adjust(self.origin..self.origin).start;
-        self.selection = change.adjust(self.selection.clone());
+        self.asked = change.adjust(self.asked..self.asked).start;
+        for span in [&mut self.selected, &mut self.swept] {
+            span.range = change.adjust(span.range.clone());
+        }
     }
 
     /// Select `range`, and show it in `ink`.
     pub fn select(&mut self, range: Range<usize>, ink: Ink) {
-        self.selection = range;
-        self.is_ink_new |= self.ink != ink;
-        self.ink = ink;
+        self.selected.set(range, ink);
+    }
+
+    /// Show `range` in `ink`, over the selection, as while a button is held.  An empty one
+    /// shows nothing.
+    pub fn sweep(&mut self, range: Range<usize>, ink: Ink) {
+        self.swept.set(range, ink);
+    }
+
+    /// Have an empty selection show as a caret, as it does at first, or not at all.
+    pub fn show_caret(&mut self, has_caret: bool) {
+        self.has_caret = has_caret;
     }
 
     /// Show the text from the row on that `at` is in.
     pub fn set_origin(&mut self, at: usize) {
-        self.origin = at;
+        self.asked = at;
     }
 
     /// Update the view, and if `at` isn't seen then, have its row a third from the top.
     pub fn show(&mut self, text: &Text, at: usize) {
         self.update(text);
         if !matches!(self.spot(text, at), Spot::At(..)) {
-            self.origin = self.wrap.back(text, at, self.lines.len() / 3).at;
+            self.asked = self.wrap.back(text, at, self.lines.len() / 3).at;
             self.update(text);
         }
     }
 
     /// Lay out the text as it is now, and find what must be drawn again.
     pub fn update(&mut self, text: &Text) {
-        let start = self.wrap.back(text, self.origin, 0);
+        self.asked = text.floor(self.asked);
+        let start = self.wrap.back(text, self.asked, 0);
         self.origin = start.at;
-        let from = text.floor(self.selection.start);
-        self.selection = from..text.floor(self.selection.end).max(from);
-        let columns = self.wrap.width / WIDTH;
-        let is_ink_new = take(&mut self.is_ink_new);
+        let (selected, swept) = (&mut self.selected, &mut self.swept);
+        selected.floor(text);
+        swept.floor(text);
+        let is_selected_new = take(&mut selected.is_ink_new);
+        let is_swept_new = take(&mut swept.is_ink_new);
+        let look = |at: usize| match () {
+            _ if swept.range.contains(&at) => Look::Swept,
+            _ if selected.range.contains(&at) => Look::Selected,
+            _ => Look::Plain,
+        };
+        let is_look_new = |look| match look {
+            Look::Swept => is_swept_new,
+            Look::Selected => is_selected_new,
+            Look::Plain => false,
+        };
+        let at_caret = selected.range.start;
+        let has_caret = self.has_caret && selected.range.is_empty();
+        let columns = self.wrap.columns;
         let mut caret = None;
         let mut next = Some(start);
         for (y, line) in self.lines.iter_mut().enumerate() {
             let cells = &mut self.cells[y * columns..][..columns];
             let mut set = |columns: Range<usize>, cell: Cell| {
                 for column in columns {
-                    if cells[column] != cell || (cell.is_selected && is_ink_new) {
+                    if cells[column] != cell || is_look_new(cell.look) {
                         cells[column] = cell;
                         let x = column * WIDTH;
                         join(&mut line.changed, x..x + WIDTH);
@@ -246,28 +332,26 @@ impl View {
                 }
             };
             line.row = next.map(|start| {
-                self.wrap.row(text, start, |at, c, x| {
-                    if at == from {
-                        caret = Some((y, x.start));
+                self.wrap.row(text, start, |at, c, columns| {
+                    if at == at_caret {
+                        caret = Some((y, columns.start * WIDTH));
                     }
-                    let is_selected = self.selection.contains(&at);
-                    set(x.start / WIDTH..x.end / WIDTH, Cell { glyph: glyph(c), is_selected });
+                    set(columns, Cell { glyph: glyph(c), look: look(at) });
                 })
             });
             next = line.row.and_then(|row| row.next);
             let width = line.row.map_or(0, |row| row.width);
-            if line.row.is_some_and(|row| row.end == from && row.has(from)) {
-                caret = Some((y, width.min(self.wrap.width - CARET)));
+            if line.row.is_some_and(|row| row.end == at_caret && row.has(at_caret)) {
+                caret = Some((y, width * WIDTH));
             }
-            let is_selected =
-                next.is_some_and(|next| from < next.at && next.at <= self.selection.end);
-            set(width / WIDTH..columns, Cell { is_selected, ..BLANK });
+            let look = next.map_or(Look::Plain, |next| look(text.previous(next.at)));
+            set(width..columns, Cell { look, ..BLANK });
         }
-        self.set_caret(caret.filter(|_| self.selection.is_empty()));
-        self.set_thumb(self.thumb(text));
+        self.move_caret(caret.filter(|_| has_caret));
+        self.move_thumb(self.thumb(text));
     }
 
-    fn set_caret(&mut self, caret: Option<(usize, usize)>) {
+    fn move_caret(&mut self, caret: Option<(usize, usize)>) {
         if self.caret != caret {
             for (y, x) in [self.caret, caret].into_iter().flatten() {
                 join(&mut self.lines[y].changed, x..x + CARET);
@@ -276,7 +360,7 @@ impl View {
         }
     }
 
-    fn set_thumb(&mut self, thumb: Range<usize>) {
+    fn move_thumb(&mut self, thumb: Range<usize>) {
         let old = core::mem::replace(&mut self.thumb, thumb.clone());
         for (old, new) in [(old.start, thumb.start), (old.end, thumb.end)] {
             join(&mut self.bar_changed, old.min(new)..old.max(new));
@@ -294,14 +378,14 @@ impl View {
         top..bottom.max(top + least)
     }
 
-    /// The start of the row that is `rows` rows after the one at the origin, or before it
-    /// if that is negative.  It stops at the first row and the last.
+    /// The start of the row that is `rows` rows after the one that the origin was set to, or
+    /// before it if that is negative.  It stops at the first row and the last.
     pub fn moved(&self, text: &Text, rows: isize) -> usize {
         let count = rows.unsigned_abs();
         if rows < 0 {
-            return self.wrap.back(text, self.origin, count).at;
+            return self.wrap.back(text, self.asked, count).at;
         }
-        self.wrap.forward(text, self.wrap.back(text, self.origin, 0), count).at
+        self.wrap.forward(text, self.wrap.back(text, self.asked, 0), count).at
     }
 
     /// The origin that a click in the scroll bar asks for, at the height `y` of the screen.
@@ -326,18 +410,24 @@ impl View {
     /// the end of the text, or else its last character.  Left of the rows and above them it
     /// is as at their edge, and so it is below them, but the end of the text if that is seen.
     pub fn place(&self, text: &Text, x: i32, y: i32) -> usize {
-        let (x, y) = (distance(self.left(), x), distance(self.area.top, y) / HEIGHT);
+        text.floor(self.place_in_rows(text, x, y))
+    }
+
+    /// The place, in the text as it was at the last update.
+    fn place_in_rows(&self, text: &Text, x: i32, y: i32) -> usize {
+        let column = distance(self.left(), x) / WIDTH;
+        let y = distance(self.area.top, y) / HEIGHT;
         let rows = self.lines.iter().filter_map(|line| line.row);
         let Some(row) = rows.take(y.saturating_add(1)).last() else { return self.origin };
         let is_below =
             self.lines.get(y).is_none_or(|line| line.row.is_none()) && row.next.is_none();
         let is_end = row.next.is_none_or(|next| next.at > row.end);
-        if is_below || (is_end && x >= row.width) {
+        if is_below || (is_end && column >= row.width) {
             return row.end;
         }
         let mut place = row.start.at;
-        self.wrap.row(text, row.start, |at, _, pixels| {
-            if pixels.start <= x {
+        self.wrap.row(text, row.start, |at, _, columns| {
+            if columns.start <= column {
                 place = at;
             }
         });
@@ -352,13 +442,13 @@ impl View {
         }
         let mut rows = self.lines.iter().map_while(|line| line.row).enumerate();
         let Some((y, row)) = rows.find(|(_, row)| row.has(at)) else { return Spot::Below };
-        let mut x = row.width;
-        self.wrap.row(text, row.start, |place, _, pixels| {
+        let mut column = row.width;
+        self.wrap.row(text, row.start, |place, _, columns| {
             if place == at {
-                x = pixels.start;
+                column = columns.start;
             }
         });
-        Spot::At(self.left() + x as i32, self.area.top + (y * HEIGHT) as i32)
+        Spot::At(self.left() + (column * WIDTH) as i32, self.area.top + (y * HEIGHT) as i32)
     }
 
     /// The parts that must be drawn again, each of which is given once.
@@ -395,16 +485,18 @@ impl View {
         }
         let Rect { left: start, top, right: end, .. } = self.area;
         let left = self.left();
-        let columns = self.wrap.width / WIDTH;
+        let columns = self.wrap.columns;
+        let text_end = left + (columns * WIDTH) as i32;
         let first = distance(left, part.left) / WIDTH;
-        let last = distance(left, part.right).div_ceil(WIDTH).min(columns);
+        let last = distance(left, part.right).div_ceil(WIDTH);
         let background = self.colours.text.background;
         for y in part.top..part.bottom {
             let row = surface.row(y as usize);
             let mut fill = |from: i32, to: i32, colour| {
-                let (from, to) = (from.max(part.left), to.min(part.right));
+                let from = from.max(part.left) as usize;
+                let to = (to.min(part.right) as usize).min(row.len());
                 if from < to {
-                    row[from as usize..to as usize].fill(colour);
+                    row[from..to].fill(colour);
                 }
             };
             let y = distance(top, y);
@@ -415,15 +507,18 @@ impl View {
             }
             let (line, y) = (y / HEIGHT, y % HEIGHT);
             let is_line = line < self.lines.len();
-            fill(if is_line { left + self.wrap.width as i32 } else { left }, end, background);
-            if !is_line || first >= last {
+            fill(if is_line { text_end } else { left }, end, background);
+            if !is_line || first > columns {
                 continue;
             }
-            let cells = &self.cells[line * columns..][first..last];
-            let row = &mut row[left as usize..];
-            let (columns, _) = row[first * WIDTH..].as_chunks_mut::<WIDTH>();
-            for (cell, pixels) in cells.iter().zip(columns) {
-                let ink = if cell.is_selected { self.ink } else { self.colours.text };
+            let cells = &self.cells[line * columns..][first..last.clamp(first, columns)];
+            let Some(row) = row.get_mut(left as usize + first * WIDTH..) else { continue };
+            for (cell, pixels) in cells.iter().zip(row.as_chunks_mut::<WIDTH>().0) {
+                let ink = match cell.look {
+                    Look::Plain => self.colours.text,
+                    Look::Selected => self.selected.ink,
+                    Look::Swept => self.swept.ink,
+                };
                 let bits = font::row(cell.glyph, y);
                 for (x, pixel) in pixels.iter_mut().enumerate() {
                     *pixel = if bits & (0x8000 >> x) != 0 { ink.text } else { ink.background };
@@ -431,8 +526,9 @@ impl View {
             }
             if let Some((_, x)) = self.caret.filter(|&(at, _)| at == line)
                 && (first..last).contains(&(x / WIDTH))
+                && let Some(pixels) = row.get_mut(x - first * WIDTH..x - first * WIDTH + CARET)
             {
-                row[x..x + CARET].fill(self.colours.text.text);
+                pixels.fill(self.colours.text.text);
             }
         }
     }
@@ -442,15 +538,15 @@ impl View {
         self.area.left + self.margin() as i32
     }
 
+    /// How many columns there are in an area of this width.
+    fn columns(&self, width: usize) -> usize {
+        width.saturating_sub(self.margin() + EDGE) / WIDTH
+    }
+
     /// The pixels on the left that have no text.
     fn margin(&self) -> usize {
         if self.colours.bar.is_some() { BAR + GAP } else { 0 }
     }
-}
-
-/// How far `to` is after `from`, or 0 when it is before.
-fn distance(from: i32, to: i32) -> usize {
-    usize::try_from(i64::from(to) - i64::from(from)).unwrap_or(0)
 }
 
 /// Have `range` be the least that holds itself and `other`.

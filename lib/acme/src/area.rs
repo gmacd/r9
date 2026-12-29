@@ -15,11 +15,11 @@ impl Rect {
     }
 
     pub fn width(&self) -> usize {
-        usize::try_from(self.right - self.left).unwrap_or(0)
+        distance(self.left, self.right)
     }
 
     pub fn height(&self) -> usize {
-        usize::try_from(self.bottom - self.top).unwrap_or(0)
+        distance(self.top, self.bottom)
     }
 
     /// What is in both, which may be empty.
@@ -31,4 +31,9 @@ impl Rect {
             bottom: self.bottom.min(other.bottom),
         }
     }
+}
+
+/// How far `to` is after `from`, or 0 when it is before.
+pub fn distance(from: i32, to: i32) -> usize {
+    usize::try_from(i64::from(to) - i64::from(from)).unwrap_or(0)
 }

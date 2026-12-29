@@ -2,13 +2,14 @@
 
 extern crate std;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::string::String;
 use std::time::Instant;
 use std::vec;
 use std::vec::Vec;
 
-use edittext::{NoMemory, Text};
+use edittext::{Change, NoMemory, Text};
 
 use crate::testalloc::with_allocations;
 use crate::view::View;
@@ -18,8 +19,25 @@ use crate::{BAR, Bar, Button, Colours, Ink, Rect, Spot, Surface};
 const PLAIN: Ink = Ink { text: 1, background: 2 };
 const SELECTED: Ink = Ink { text: 3, background: 4 };
 const SWEPT: Ink = Ink { text: 5, background: 6 };
+const OTHER: Ink = Ink { text: 10, background: 11 };
 const BODY: Colours = Colours { text: PLAIN, bar: Some(Bar { thumb: 7, rest: 8 }) };
 const TAG: Colours = Colours { text: PLAIN, bar: None };
+
+std::thread_local! {
+    static LAID_OUT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Called for every character that is laid out.
+pub fn count_laid_out() {
+    LAID_OUT.set(LAID_OUT.get() + 1);
+}
+
+/// How many characters `act` lays out.
+fn laid_out(act: impl FnOnce()) -> usize {
+    LAID_OUT.set(0);
+    act();
+    LAID_OUT.get()
+}
 
 /// What no view may draw on.
 const OUTSIDE: u32 = 9;
@@ -110,7 +128,8 @@ impl Screen {
 
 impl Surface for Screen {
     fn row(&mut self, y: usize) -> &mut [u32] {
-        &mut self.pixels[y * self.width..][..self.width]
+        let height = self.pixels.len() / self.width;
+        if y < height { &mut self.pixels[y * self.width..][..self.width] } else { &mut [] }
     }
 }
 
@@ -145,8 +164,8 @@ impl Layout {
         for (at, c) in chars {
             let row = rows.last().unwrap();
             let column = row.last().map_or(0, |mark| mark.columns.end);
-            let is_split =
-                row.first().is_some_and(|m| (m.at - line) / stretch < (at - line) / stretch);
+            let is_split = c != '\n'
+                && row.first().is_some_and(|m| (m.at - line) / stretch < (at - line) / stretch);
             let is_full = c != '\n' && column >= columns && !row.is_empty();
             if is_split || is_full {
                 rows.push(vec![]);
@@ -171,31 +190,71 @@ impl Layout {
         self.rows.iter().rposition(|row| row[0].at <= at).unwrap()
     }
 
+    /// The character that `at` is in.
+    fn floor(&self, at: usize) -> usize {
+        let marks = self.rows.iter().flatten();
+        marks.take_while(|mark| mark.at <= at).last().unwrap().at
+    }
+
     fn start(&self, row: usize) -> usize {
         self.rows[row.min(self.rows.len() - 1)][0].at
+    }
+}
+
+/// What a view was told, which it is not asked for.
+#[derive(Clone)]
+struct Told {
+    colours: Colours,
+    stretch: usize,
+    area: Rect,
+    asked: usize,
+    selected: (Range<usize>, Ink),
+    swept: (Range<usize>, Ink),
+    has_caret: bool,
+}
+
+impl Told {
+    fn adjust(&mut self, change: Change) {
+        self.asked = change.adjust(self.asked..self.asked).start;
+        self.selected.0 = change.adjust(self.selected.0.clone());
+        self.swept.0 = change.adjust(self.swept.0.clone());
+    }
+
+    /// Have all be places of the text, as an update does.
+    fn floor(&mut self, layout: &Layout) {
+        self.asked = layout.floor(self.asked);
+        for (range, _) in [&mut self.selected, &mut self.swept] {
+            let start = layout.floor(range.start);
+            *range = start..layout.floor(range.end).max(start);
+        }
     }
 }
 
 /// What a view should show.
 struct Model {
     layout: Layout,
-    area: Rect,
-    colours: Colours,
+    told: Told,
     first: usize,
-    selection: Range<usize>,
-    ink: Ink,
     columns: usize,
     count: usize,
 }
 
 impl Model {
-    fn new(view: &View, text: &Text, colours: Colours, ink: Ink, stretch: usize) -> Model {
-        let area = view.area();
-        let columns = area.width().saturating_sub(margin(colours)) / 10;
-        let count = if columns == 0 { 0 } else { area.height() / 20 };
-        let layout = Layout::new(&text.slices(0..text.len()).concat(), columns, stretch);
-        let first = layout.row_of(view.origin());
-        Model { layout, area, colours, first, selection: view.selection(), ink, columns, count }
+    fn new(text: &Text, told: &mut Told) -> Model {
+        let columns = told.area.width().saturating_sub(margin(told.colours) + 4) / 10;
+        let count = if columns == 0 { 0 } else { told.area.height() / 20 };
+        let layout = Layout::new(&all(text), columns, told.stretch);
+        told.floor(&layout);
+        let first = layout.row_of(told.asked);
+        Model { layout, told: told.clone(), first, columns, count }
+    }
+
+    /// The first row when the row of `at` is shown.
+    fn shown(&self, at: usize) -> usize {
+        match self.spot(at) {
+            Spot::At(..) => self.first,
+            _ => self.layout.row_of(at).saturating_sub(self.count / 3),
+        }
     }
 
     /// The rows that are seen.
@@ -204,40 +263,45 @@ impl Model {
     }
 
     fn pixel(&self, x: i32, y: i32) -> u32 {
-        let Rect { left, top, right, bottom } = self.area;
+        let Rect { left, top, right, bottom } = self.told.area;
         if x < left || x >= right || y < top || y >= bottom {
             return OUTSIDE;
         }
         let (x, y) = ((x - left) as usize, (y - top) as usize);
-        if let Some(bar) = self.colours.bar
+        if let Some(bar) = self.told.colours.bar
             && x < BAR
         {
             return if self.thumb().contains(&y) { bar.thumb } else { bar.rest };
         }
-        let margin = margin(self.colours);
+        let margin = margin(self.told.colours);
         let Some(row) = self.seen().get(y / 20).filter(|_| x >= margin) else {
             return PLAIN.background;
         };
         let x = x - margin;
         let column = x / 10;
+        let selection = &self.told.selected.0;
+        if self.told.has_caret
+            && selection.is_empty()
+            && let Some(mark) = row.iter().find(|mark| mark.at == selection.start)
+            && (x == mark.columns.start * 10 || x == mark.columns.start * 10 + 1)
+        {
+            return PLAIN.text;
+        }
         if column >= self.columns {
             return PLAIN.background;
         }
         let is_last = std::ptr::eq(row, self.layout.rows.last().unwrap());
-        if self.selection.is_empty()
-            && let Some(mark) = row.iter().find(|mark| mark.at == self.selection.start)
-        {
-            let caret = (mark.columns.start * 10).min(self.columns * 10 - 2);
-            if x == caret || x == caret + 1 {
-                return PLAIN.text;
-            }
-        }
         let mark = row.iter().find(|mark| mark.columns.contains(&column));
-        let is_selected = match mark {
-            Some(mark) => self.selection.contains(&mark.at),
-            None => !is_last && self.selection.contains(&row.last().unwrap().at),
+        let at = match mark {
+            Some(mark) => Some(mark.at),
+            None => row.last().map(|mark| mark.at).filter(|_| !is_last),
         };
-        let ink = if is_selected { self.ink } else { PLAIN };
+        let is_in = |range: &Range<usize>| at.is_some_and(|at| range.contains(&at));
+        let ink = match &self.told {
+            Told { swept: (range, ink), .. } if is_in(range) => *ink,
+            Told { selected: (range, ink), .. } if is_in(range) => *ink,
+            _ => PLAIN,
+        };
         let c = match mark.map_or(' ', |mark| mark.c) {
             '\t' => ' ',
             c @ ('\x20'..'\x7f' | '\u{a0}'..='\u{ff}') => c,
@@ -248,7 +312,7 @@ impl Model {
     }
 
     fn thumb(&self) -> Range<usize> {
-        let (height, len) = (self.area.height(), self.layout.len);
+        let (height, len) = (self.told.area.height(), self.layout.len);
         if len == 0 {
             return 0..height;
         }
@@ -266,7 +330,7 @@ impl Model {
         let step = if cfg!(miri) { 13 } else { 1 };
         for (at, pixel) in screen.pixels.iter().enumerate().step_by(step) {
             let (x, y) = ((at % screen.width) as i32, (at / screen.width) as i32);
-            assert_eq!(*pixel, self.pixel(x, y), "at {x}, {y} of {:?}", self.area);
+            assert_eq!(*pixel, self.pixel(x, y), "at {x}, {y} of {:?}", self.told.area);
         }
     }
 
@@ -279,14 +343,18 @@ impl Model {
             return Spot::Below;
         }
         let mark = self.layout.rows[row].iter().rfind(|mark| mark.at <= at).unwrap();
-        let x = margin(self.colours) + mark.columns.start * 10;
-        Spot::At(self.area.left + x as i32, self.area.top + (row - self.first) as i32 * 20)
+        let x = margin(self.told.colours) + mark.columns.start * 10;
+        Spot::At(
+            self.told.area.left + x as i32,
+            self.told.area.top + (row - self.first) as i32 * 20,
+        )
     }
 
     fn place(&self, x: i32, y: i32) -> usize {
         let seen = self.seen();
         let Some(last) = seen.last() else { return self.layout.start(self.first) };
-        let (x, y) = (x - self.area.left - margin(self.colours) as i32, y - self.area.top);
+        let (x, y) =
+            (x - self.told.area.left - margin(self.told.colours) as i32, y - self.told.area.top);
         let y = y.max(0) as usize / 20;
         if y >= seen.len() && last.last().unwrap().at == self.layout.len {
             return self.layout.len;
@@ -296,82 +364,126 @@ impl Model {
     }
 }
 
+fn all(text: &Text) -> Vec<u8> {
+    text.slices(0..text.len()).concat()
+}
+
 fn margin(colours: Colours) -> usize {
     if colours.bar.is_some() { 16 } else { 0 }
 }
 
-/// Do `steps` random things to a view, and expect it to be as the model after each.
+/// Do one random thing to a view, and tell `told`.
+fn act(random: &mut Random, text: &mut Text, view: &mut View, told: &mut Told) {
+    let len = text.len();
+    match random.below(17) {
+        0..=2 => {
+            let count = random.below(3);
+            let new = random.bytes(count);
+            let change = text.change(told.selected.0.clone(), &new).unwrap().change;
+            view.adjust(change);
+            told.adjust(change);
+            told.selected.0 = change.range().end..change.range().end;
+            view.select(told.selected.0.clone(), told.selected.1);
+        }
+        3..=4 => {
+            let at = random.below(len + 1);
+            let count = random.below(4);
+            let new = random.bytes(count);
+            let change = text.change(at..at + random.below(9), &new).unwrap().change;
+            view.adjust(change);
+            told.adjust(change);
+        }
+        5 => {
+            text.end_group();
+            text.undo(|change| {
+                view.adjust(change);
+                told.adjust(change);
+            });
+        }
+        6 => {
+            let at = random.below(len + 1);
+            text.change(at..at + random.below(9), b"").unwrap();
+        }
+        7..=9 => {
+            if random.below(3) > 0 {
+                told.selected.0 = random.range(len);
+            }
+            told.selected.1 = [SELECTED, OTHER][random.below(2)];
+            view.select(told.selected.0.clone(), told.selected.1);
+        }
+        10..=11 => {
+            told.swept = (random.range(len), [SWEPT, OTHER][random.below(2)]);
+            view.sweep(told.swept.0.clone(), told.swept.1);
+        }
+        12 => {
+            told.has_caret = random.below(3) > 0;
+            view.show_caret(told.has_caret);
+        }
+        13 => {
+            told.asked = random.below(len + 9);
+            view.set_origin(told.asked);
+        }
+        14 => {
+            let at = random.below(len + 9);
+            view.show(text, at);
+            let model = Model::new(text, told);
+            if !matches!(model.spot(at), Spot::At(..)) {
+                told.asked = model.layout.start(model.shown(at));
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Do random things to a view in `steps` steps, and expect it to be as the model after each.
 fn run(seed: u64, steps: usize) {
     let mut random = Random::new(seed);
-    let colours = if random.below(4) == 0 { TAG } else { BODY };
-    let stretch = [4, 7, 50, 200, STRETCH][random.below(5)];
+    let mut told = Told {
+        colours: if random.below(4) == 0 { TAG } else { BODY },
+        stretch: [4, 7, 50, 200, STRETCH][random.below(5)],
+        area: Rect::default(),
+        asked: 0,
+        selected: (0..0, PLAIN),
+        swept: (0..0, PLAIN),
+        has_caret: true,
+    };
     let size = [0, 5, 60, 400][random.below(4)];
     let mut text = Text::new(random.bytes(size), 1 << 20).unwrap();
-    let mut view = View::new(colours);
-    view.wrap.stretch = stretch;
-    let mut ink = SELECTED;
+    let mut view = View::new(told.colours);
+    view.wrap.stretch = told.stretch;
     let mut screen = Screen::new(WIDTH, HEIGHT);
     for step in 0..steps {
         if step == 0 || random.below(12) == 0 {
-            view.resize(random.area()).unwrap();
+            told.area = random.area();
+            view.resize(told.area).unwrap();
             screen = Screen::new(WIDTH, HEIGHT);
+            if random.below(4) == 0 {
+                screen.draw(&mut view);
+            }
         }
-        let len = text.len();
-        let mut shown = None;
-        match random.below(12) {
-            0..=2 => {
-                let caret = view.selection();
-                let count = random.below(3);
-                let change = text.change(caret, &random.bytes(count)).unwrap().change;
-                view.adjust(change);
-                view.select(change.range().end..change.range().end, ink);
-            }
-            3 => {
-                let at = random.below(len + 1);
-                let count = random.below(4);
-                let new = random.bytes(count);
-                view.adjust(text.change(at..at + random.below(9), &new).unwrap().change);
-            }
-            4 => {
-                text.end_group();
-                text.undo(|change| view.adjust(change));
-            }
-            5..=6 => {
-                ink = [SELECTED, SWEPT][random.below(2)];
-                view.select(random.range(len), ink);
-            }
-            7 => view.set_origin(random.below(len + 9)),
-            8 => shown = Some(random.below(len + 1)),
-            _ => (),
+        for _ in 0..1 + random.below(5) {
+            act(&mut random, &mut text, &mut view, &mut told);
+            let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 100) as i32 - 50);
+            let place = view.place(&text, x, y);
+            assert_eq!(place, text.floor(place));
+            view.spot(&text, random.below(text.len() + 9));
         }
-        let before = Model::new(&view, &text, colours, ink, stretch);
-        let mut wanted = before.layout.start(before.first);
-        if let Some(at) = shown {
-            if !matches!(before.spot(at), Spot::At(..)) {
-                let row = before.layout.row_of(at);
-                wanted = before.layout.start(row.saturating_sub(before.count / 3));
-            }
-            view.show(&text, at);
-        } else {
-            with_allocations(0, || view.update(&text));
-        }
-        assert_eq!(view.origin(), wanted);
+        with_allocations(0, || view.update(&text));
 
-        let model = Model::new(&view, &text, colours, ink, stretch);
+        let model = Model::new(&text, &mut told);
+        assert_eq!(view.origin(), model.layout.start(model.first));
+        assert_eq!(view.selection(), told.selected.0);
         assert_eq!(view.rows(), model.count);
         for _ in 0..6 {
             let at = random.below(text.len() + 1);
             assert_eq!(view.spot(&text, at), model.spot(at), "place {at}");
             if let Spot::At(x, y) = view.spot(&text, at) {
+                assert!(x < told.area.right);
                 assert_eq!(view.place(&text, x, y), text.floor(at));
                 assert_eq!(view.place(&text, x + 9, y + 19), model.place(x + 9, y + 19));
             }
             let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 100) as i32 - 50);
             assert_eq!(view.place(&text, x, y), model.place(x, y), "point {x}, {y}");
-        }
-        let far = [(i32::MIN, i32::MIN), (i32::MAX, i32::MAX)];
-        for (x, y) in far {
-            assert!(view.place(&text, x, y) <= text.len());
         }
 
         let count = random.below(12);
@@ -379,10 +491,12 @@ fn run(seed: u64, steps: usize) {
         let later = model.layout.start(model.first + count);
         assert_eq!(view.moved(&text, -(count as isize)), earlier);
         assert_eq!(view.moved(&text, count as isize), later);
+        let needed = if model.columns == 0 { 0 } else { model.layout.rows.len().min(count) };
+        assert_eq!(view.rows_needed(&text, told.area.width(), count), needed);
         let y = random.below(HEIGHT);
-        let from_top = y.saturating_sub(view.area().top as usize);
+        let from_top = y.saturating_sub(told.area.top as usize);
         let count = (from_top / 20).min(model.count).max(1);
-        let ruled = match view.area().height() {
+        let ruled = match told.area.height() {
             0 => 0,
             height => text.len() * from_top.min(height) / height,
         };
@@ -394,14 +508,10 @@ fn run(seed: u64, steps: usize) {
         for (button, wanted) in clicks {
             assert_eq!(view.scrolled(&text, button, y as i32), wanted, "{button:?} at {y}");
         }
-        if random.below(3) == 0 {
-            view.set_origin(clicks[random.below(3)].1);
-            view.update(&text);
-        }
 
         if random.below(4) > 0 {
             screen.draw(&mut view);
-            Model::new(&view, &text, colours, ink, stretch).check_picture(&screen);
+            model.check_picture(&screen);
             view.update(&text);
             assert_eq!(view.damage().count(), 0);
         }
@@ -420,7 +530,7 @@ fn rounds(usual: u64, few: u64) -> u64 {
 
 #[test]
 fn random_views_are_those_of_the_model() {
-    for seed in 0..rounds(200, 2) {
+    for seed in 0..rounds(120, 2) {
         run(seed, if cfg!(miri) { 6 } else { 30 });
     }
 }
@@ -440,7 +550,7 @@ fn text(bytes: impl AsRef<[u8]>) -> Text {
 /// A view with a bar and room for `columns` and `rows`, which was drawn.
 fn drawn(text: &Text, columns: usize, rows: usize) -> (View, Screen) {
     let mut view = View::new(BODY);
-    let (width, height) = (16 + columns * 10, rows * 20);
+    let (width, height) = (20 + columns * 10, rows * 20);
     let area = Rect { left: 0, top: 0, right: width as i32, bottom: height as i32 };
     view.resize(area).unwrap();
     view.update(text);
@@ -488,11 +598,53 @@ fn a_tab_takes_up_what_is_typed_before_it() {
 #[test]
 fn a_line_that_fills_its_row_has_no_empty_one() {
     let text = text("0123456789\nab");
-    let (view, _) = drawn(&text, 10, 4);
+    let (mut view, _) = drawn(&text, 10, 4);
     assert_eq!(view.spot(&text, 10), Spot::At(116, 0));
     assert_eq!(view.spot(&text, 11), Spot::At(16, 20));
-    assert_eq!(view.place(&text, 500, 5), 10);
+    for x in [116, 119, 500] {
+        assert_eq!(view.place(&text, x, 5), 10);
+    }
+    assert_eq!(view.place(&text, 115, 5), 9);
     assert_eq!(view.place(&text, 500, 500), 13);
+    view.select(11..11, PLAIN);
+    view.update(&text);
+    view.damage().for_each(drop);
+    view.select(10..10, PLAIN);
+    view.update(&text);
+    let caret = Rect { left: 116, top: 0, right: 118, bottom: 20 };
+    assert!(view.damage().any(|part| part == caret));
+}
+
+#[test]
+fn a_line_of_a_whole_stretch_has_no_empty_row() {
+    let stretch = 250;
+    for len in [stretch - 1, stretch, 2 * stretch] {
+        for end in ["", "\n", "\nnext"] {
+            let text = text("x".repeat(len) + end);
+            let mut view = View::new(BODY);
+            view.wrap.stretch = stretch;
+            let rows = len.div_ceil(stretch) * 3 + end.len().min(1);
+            assert_eq!(view.rows_needed(&text, 1020, usize::MAX), rows);
+        }
+    }
+}
+
+#[test]
+fn a_view_stays_at_its_text() {
+    let mut text = text("x".repeat(500));
+    let (mut view, _) = drawn(&text, 20, 5);
+    view.set_origin(307);
+    for deleted in 1..=45 {
+        view.adjust(text.change(5..6, b"").unwrap().change);
+        view.update(&text);
+        assert_eq!(view.origin(), (307 - deleted) / 20 * 20);
+    }
+    let area = view.area();
+    for columns in [19, 20, 13, 20, 7, 20] {
+        view.resize(Rect { right: 20 + columns * 10, ..area }).unwrap();
+        view.update(&text);
+        assert_eq!(view.origin(), 262 / columns as usize * columns as usize);
+    }
 }
 
 #[test]
@@ -509,6 +661,10 @@ fn a_huge_line_is_laid_out_from_its_stretch() {
     assert_eq!(view.origin(), second);
     assert_eq!(view.moved(&text, -1), second - 20);
     assert_eq!(view.moved(&text, 1), second + 30);
+    view.set_origin(text.len() - 5);
+    let most = stretch + 30 * 6;
+    assert!(laid_out(|| view.update(&text)) <= most + 10);
+    assert!(laid_out(|| assert!(view.moved(&text, -3) > 0)) <= 2 * most);
     view.show(&text, text.len());
     assert!(matches!(view.spot(&text, text.len()), Spot::At(..)));
     let change = text.change(0..6, b"").unwrap().change;
@@ -536,7 +692,91 @@ fn no_memory_leaves_the_view_as_it_was() {
     with_allocations(0, || view.resize(area)).unwrap();
     view.update(&text);
     screen.draw(&mut view);
-    Model::new(&view, &text, BODY, SELECTED, STRETCH).check_picture(&screen);
+    let mut told = Told {
+        colours: BODY,
+        stretch: STRETCH,
+        area,
+        asked: 0,
+        selected: (0..0, PLAIN),
+        swept: (0..0, PLAIN),
+        has_caret: true,
+    };
+    Model::new(&text, &mut told).check_picture(&screen);
+}
+
+#[test]
+fn a_selection_is_drawn_when_only_its_colours_change() {
+    let text = text("some\ntext\n");
+    let (mut view, _) = drawn(&text, 8, 2);
+    view.select(0..4, SELECTED);
+    view.update(&text);
+    view.damage().for_each(drop);
+    view.select(0..4, OTHER);
+    view.select(0..4, OTHER);
+    view.update(&text);
+    let four = Rect { left: 16, top: 0, right: 56, bottom: 20 };
+    assert!(view.damage().eq([four]));
+}
+
+#[test]
+fn places_are_those_on_the_screen_until_an_update() {
+    let mut text = text("some\ntext\n".repeat(50));
+    let (mut view, _) = drawn(&text, 8, 8);
+    view.set_origin(400);
+    assert_eq!(view.spot(&text, 5), Spot::At(16, 20));
+    text.change(7..500, b"").unwrap();
+    assert_eq!(view.place(&text, 0, 100), 7);
+}
+
+#[test]
+fn a_resized_view_forgets_its_old_bar() {
+    let text = text("some\ntext\n".repeat(50));
+    let (mut view, _) = drawn(&text, 8, 8);
+    view.set_origin(400);
+    view.update(&text);
+    let area = Rect { bottom: 40, ..view.area() };
+    view.resize(area).unwrap();
+    assert!(view.damage().eq([area]));
+    view.update(&text);
+    assert!(view.damage().all(|part| part.and(&area) == part));
+}
+
+#[test]
+fn an_area_off_the_screen_is_cut() {
+    let text = text("some\ntext\n".repeat(50));
+    let (low, high) = (i32::MIN, i32::MAX);
+    let areas = [
+        (low, 0, high, 10),
+        (low, low, high, high),
+        (10, 10, 0, 0),
+        (high, high, low, low),
+        (high - 40, high - 40, high, high),
+        (-30, -30, 100, 100),
+        (30, 5, 105, 85),
+        (95, 5, 400, 85),
+    ];
+    for (left, top, right, bottom) in areas {
+        let area = Rect { left, top, right, bottom };
+        let mut view = View::new(BODY);
+        if cfg!(miri) && area.height() > 1000 {
+            continue;
+        }
+        view.resize(area).unwrap();
+        view.select(3..9, SELECTED);
+        view.update(&text);
+        let mut screen = Screen::new(100, 50);
+        screen.draw(&mut view);
+        view.draw(area, &mut screen);
+        for (x, y) in [(low, low), (high, high), (low, high)] {
+            assert!(view.place(&text, x, y) <= text.len());
+            for button in [Button::Left, Button::Middle, Button::Right] {
+                view.scrolled(&text, button, y);
+            }
+        }
+        view.spot(&text, usize::MAX);
+        view.moved(&text, isize::MIN);
+        view.moved(&text, isize::MAX);
+    }
 }
 
 /// Print the middle and the longest of the times that `act` takes.

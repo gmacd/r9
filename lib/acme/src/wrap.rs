@@ -7,7 +7,8 @@
 //! nothing has to go through a line of many megabytes, each line is divided into
 //! stretches of [`STRETCH`] bytes, and the first character that starts in a stretch starts
 //! a row too.  Any row is then found from the start of its stretch.  Such a line has a row
-//! that is not full at the end of each stretch.
+//! that is not full at the end of each stretch.  A newline, and the end of the text, belong
+//! to the stretch of the character before them.
 
 use core::ops::Range;
 
@@ -19,15 +20,10 @@ pub const STRETCH: usize = 16 * 1024;
 /// The columns from one tab stop to the next.
 const TAB: usize = 8;
 
-/// The pixels that `c` takes in a row.
-fn width(_c: char) -> usize {
-    font::WIDTH
-}
-
 /// How lines are wrapped.
 pub struct Wrap {
-    /// The pixels of a row.
-    pub width: usize,
+    /// The columns of a row.  A row has one character at least, also when this is 0.
+    pub columns: usize,
     /// The bytes of a stretch, which are no fewer than those of any character.
     pub stretch: usize,
 }
@@ -39,6 +35,11 @@ pub struct Start {
     pub line: usize,
 }
 
+impl Start {
+    /// The start of a text.
+    pub const FIRST: Start = Start { at: 0, line: 0 };
+}
+
 /// A row that was laid out.
 #[derive(Clone, Copy)]
 pub struct Row {
@@ -46,7 +47,7 @@ pub struct Row {
     /// The place after the last character that takes room: that of the newline, the start of
     /// the next row or the end of the text.
     pub end: usize,
-    /// How far the characters go.
+    /// How many columns the characters take.
     pub width: usize,
     /// The next row, if this is not the last of the text.
     pub next: Option<Start>,
@@ -61,7 +62,7 @@ impl Row {
 
 impl Wrap {
     /// Lay out the row that starts at `start`.  `each` is given the place of every character
-    /// in it but the newline, the character, and the pixels of the row that it takes.
+    /// in it but the newline, the character, and the columns that it takes.
     pub fn row(
         &self,
         text: &Text,
@@ -69,33 +70,29 @@ impl Wrap {
         mut each: impl FnMut(usize, char, Range<usize>),
     ) -> Row {
         let limit = start.line + ((start.at - start.line) / self.stretch + 1) * self.stretch;
-        let (mut at, mut x) = (start.at, 0);
+        let (mut at, mut column) = (start.at, 0);
         let next = loop {
-            if at >= limit {
-                break Some(Start { at, ..start });
-            }
+            #[cfg(test)]
+            crate::tests::count_laid_out();
             let Some((c, len)) = text.char_at(at) else { break None };
             if c == '\n' {
                 break Some(Start { at: at + 1, line: at + 1 });
             }
-            let after = self.after(c, x);
-            if after > self.width && x > 0 {
+            if at >= limit || (column >= self.columns && at > start.at) {
                 break Some(Start { at, ..start });
             }
-            each(at, c, x..after);
-            (at, x) = (at + len, after);
+            let after = self.after(c, column);
+            each(at, c, column..after);
+            (at, column) = (at + len, after);
         };
-        Row { start, end: at, width: x, next }
+        Row { start, end: at, width: column, next }
     }
 
-    /// Where `c` ends when it starts at `x`.  A tab goes to the next stop, or to the end of
-    /// the row if that comes first.
-    fn after(&self, c: char, x: usize) -> usize {
-        if c != '\t' {
-            return x + width(c);
-        }
-        let stop = (x + 1).next_multiple_of(TAB * width('0'));
-        stop.min(self.width).max(x + width(' '))
+    /// Where `c` ends when it starts at `column`.  A tab goes to the next stop, or to the
+    /// end of the row if that comes first.
+    fn after(&self, c: char, column: usize) -> usize {
+        let after = column + 1;
+        if c == '\t' { after.next_multiple_of(TAB).min(self.columns).max(after) } else { after }
     }
 
     /// The row `count` rows before the one that `at` is in, or the first.
@@ -124,21 +121,23 @@ impl Wrap {
 
     /// The row `count` rows after the one at `start`, or the last.
     pub fn forward(&self, text: &Text, start: Start, count: usize) -> Start {
-        let mut row = start;
-        for _ in 0..count {
-            let Some(next) = self.next(text, row) else { break };
-            row = next;
-        }
-        row
+        self.rows(text, start).take(count.saturating_add(1)).last().unwrap_or(start)
+    }
+
+    /// The row at `start` and all after it.
+    pub fn rows(&self, text: &Text, start: Start) -> impl Iterator<Item = Start> {
+        core::iter::successors(Some(start), |&row| self.next(text, row))
     }
 
     fn next(&self, text: &Text, start: Start) -> Option<Start> {
         self.row(text, start, |_, _, _| ()).next
     }
 
-    /// The first row of the stretch that the character at `at` starts in.
+    /// The first row of the stretch that the character at `at` belongs to.
     fn stretch_start(&self, text: &Text, at: usize) -> Start {
         let line = text.line(text.line_at(at)).map_or(0, |line| line.start);
+        let is_last = text.char_at(at).is_none_or(|(c, _)| c == '\n');
+        let at = if is_last && at > line { text.previous(at) } else { at };
         let start = line + (at - line) / self.stretch * self.stretch;
         let is_inside = text.floor(start) < start;
         Start { at: if is_inside { text.next(start) } else { start }, line }
