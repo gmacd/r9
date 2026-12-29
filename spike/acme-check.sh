@@ -8,10 +8,11 @@
 # and one in directories that are bound together stay where they are; keys that are typed after a
 # click while a file is saved go to the text that was clicked; button 3 at a line of grep opens the
 # file there, and three clicks at one word go to three places; Edit replaces and deletes all
-# matches, and one Undo takes that back; and no process of acme is left
+# matches, one Undo takes that back, and a loop that writes files ends; and no process of acme is left
 # after Exit, a kill of all or only the first, and when its window is deleted.
 # With KEEP_SHOT the last screenshot is kept in that file when the check fails, and with KEEP_EDIT
-# the one after the first Edit.
+# the one after the first Edit.  EDIT_LINES says how many lines the loop has, as "3000 24000", and has
+# the times printed.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -273,6 +274,30 @@ run "/tmp/t/e Del Snarf Undo Redo Put" 74 Put
 until_shell "has e 'b cbt b bbt'" "one Undo is not enough"
 shell "kill acme | rc; echo editors^' were killed'" "editors were killed"
 until_shell gone "a kill leaves a process"
+
+# Edit is to write the file for each of 24000 lines, and gives up long before.  A key that is typed
+# meanwhile is there after that.
+for lines in ${EDIT_LINES:-24000}; do
+    shell "{ for(i in 1 2 3 4 5 6) echo a } >e; echo six^' are made'" "six are made"
+    n=6
+    while [ $n -lt "$lines" ]; do
+        shell "cat e e >z; cp z e; echo there^' are' $((n * 2))" "there are $((n * 2))"
+        n=$((n * 2))
+    done
+    shell "rm z; echo z^' is' gone $lines" "z is gone $lines"
+    start e
+    click $middle 760 62
+    wait_for "Delcol leaves the column" has_pixels 800,84,$tag 800,400,$body
+    edit_with "/tmp/t/e Del Snarf | Look " "Edit ,x w z" shift-e d i t spc comma x spc w spc z
+    begun=$(date +%s%N)
+    click $left 900 104
+    type_keys b
+    wait_for "Edit does not end" has_pixels "16,84,$filled"
+    [ -z "${EDIT_LINES:-}" ] || echo "acme-check: $n lines: $((($(date +%s%N) - begun) / 1000000)) ms"
+    until_shell "~ \`{sed 1q z} a" "Edit has written nothing"
+    shell "kill acme | rc; echo writers^' were killed' $lines" "writers were killed $lines"
+    until_shell gone "a kill leaves a process"
+done
 
 # A path that is bound to a file in another directory, and a file whose directory has another
 # before it that takes new files.

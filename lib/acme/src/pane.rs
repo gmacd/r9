@@ -304,11 +304,11 @@ impl Pane {
         Ok(())
     }
 
-    /// Take back what [`change_all`](Pane::change_all) did since the first, and select `selection`
-    /// again.
-    pub fn withdraw(&mut self, selection: Range<usize>) {
+    /// Take back what [`change_all`](Pane::change_all) did since the first, select `selection`
+    /// again, and show the text from `origin` on, as before.
+    pub fn withdraw(&mut self, selection: Range<usize>, origin: usize) {
         self.take_back();
-        self.marks.sought = None;
+        self.set_origin(origin);
         self.select(selection);
     }
 

@@ -5,6 +5,7 @@ use edittext::Patterns;
 
 use crate::edit::Host;
 use crate::editor::{Piece, Side};
+use crate::testalloc::with_large_allocations;
 
 impl User {
     /// Run `Edit` with an argument for a window, and return what is said in `/d`.
@@ -181,7 +182,7 @@ fn no_memory_changes_no_window() {
         let User { session, disk, .. } = &mut user;
         let mut host = Host { session, files: disk, selected: vec![] };
         let source = b"X ,s/a/long text/g\n,x/c/ d\n/bat|text/ k\n,p";
-        let done = crate::testalloc::with_allocations(fails, || {
+        let done = with_allocations(fails, || {
             sam::run(source, &mut host, Some(f), &mut patterns, &mut out)
         });
         let Err(failure) = done else {
@@ -195,5 +196,167 @@ fn no_memory_changes_no_window() {
         assert!(!user.is_unsaved(f) && !user.is_unsaved(g));
         assert_eq!(user.edit_by(f, ",s/a/o/g"), "");
         assert_eq!(user.body(f), "o cot\no bot\n");
+    }
+}
+
+/// Loops that read or write end, and what was read once isn't read again.
+#[test]
+fn files_in_a_loop_have_a_limit() {
+    let text = "a\n".repeat(3000);
+    let (mut user, id) = User::with_file(&text);
+    user.disk.put("/d/z", 0o644, b"zz");
+    assert_eq!(user.edit_by(id, ",x r z"), "");
+    assert_eq!(user.body(id), "zz".repeat(3000));
+    assert_eq!(user.disk.done, ["read /d/z"]);
+    user.run(id, "Undo");
+    for (source, want) in [(",x .w new", 400..=500), (",x w", 3..=500)] {
+        user.disk.done.clear();
+        assert_eq!(user.edit_by(id, source), "Edit: too much to read and write\n");
+        let written = user.disk.done.iter().filter(|done| done.starts_with("create")).count();
+        assert!(want.contains(&written), "{source} {written}");
+    }
+    assert_eq!(user.disk.said("/d/new"), "a\n");
+}
+
+#[test]
+fn a_part_that_is_not_written_whole_is_told_of() {
+    let mut user = User::new(&[("/d/f", "one\ntwo\nthree\n"), ("/d/g", "old\n")]);
+    let id = user.open("f");
+    user.edit_by(id, "2w g");
+    user.disk.faults = vec![("write /d/g", "file system full"), ("write /d/new", "disk error")];
+    let end = "the file is damaged, and the whole text is only in the window\n";
+    let want = format!("Edit: line 2: /d/g: file system full; {end}");
+    assert_eq!(user.edit_by(id, "1s/o/0/\n2w g\n1d"), want);
+    assert_eq!((user.disk.said("/d/g"), user.body(id)), ("tw".into(), "0ne\ntwo\nthree\n".into()));
+    assert_eq!(user.edit_by(id, "2w new"), format!("Edit: /d/new: disk error; {end}"));
+    user.disk.faults = vec![("create /d/g", "permission denied")];
+    assert_eq!(user.edit_by(id, "3w g"), "Edit: /d/g: permission denied\n");
+    user.disk.faults = vec![("check /d/g", "permission denied")];
+    user.disk.done.clear();
+    assert_eq!(user.edit_by(id, "3w g"), "Edit: /d/g: permission denied\n");
+    assert_eq!(user.disk.done, ["check /d/g"]);
+    user.disk.faults.clear();
+    assert_eq!(user.edit_by(id, "3w g"), "");
+    assert_eq!(user.disk.said("/d/g"), "three\n");
+}
+
+#[test]
+fn a_window_without_a_name_gets_that_of_its_file() {
+    let mut user = User::new(&[("/d/g", "old\n")]);
+    let id = user.session.editor.open(b"", b"one\ntwo\n".to_vec(), Side::Active).unwrap();
+    assert_eq!(user.edit_by(id, "w"), "Edit: no file name\n");
+    assert_eq!(user.edit_by(id, "1w part"), "");
+    assert_eq!((user.disk.said("/d/part"), user.name(id)), ("one\n".into(), "".into()));
+    let there = "Edit: /d/g: not written, as there is such a file; Put again to do so\n";
+    assert_eq!((user.edit_by(id, "w g").as_str(), user.name(id).as_str()), (there, ""));
+    assert_eq!((user.edit_by(id, "w g").as_str(), user.name(id).as_str()), ("", "/d/g"));
+    assert_eq!(user.disk.said("/d/g"), "one\ntwo\n");
+    assert!(!user.is_unsaved(id));
+}
+
+#[test]
+fn what_only_prints_leaves_one_undo() {
+    let (mut user, id) = User::with_file("one\n");
+    assert_eq!(user.edit_by(id, "1s/o/0/\nf\nX\nn\n1s/n/N/"), "'+. /d/f\n".repeat(3));
+    user.run(id, "Undo");
+    assert_eq!((user.body(id).as_str(), user.is_unsaved(id)), ("one\n", false));
+    user.edit_by(id, "1s/o/0/\nf\nX\n/none/");
+    assert_eq!((user.body(id).as_str(), user.is_unsaved(id)), ("one\n", false));
+    user.edit_by(id, "1s/o/0/\nf h\n1s/n/N/");
+    user.run(id, "Undo");
+    assert_eq!(user.body(id), "0ne\n");
+}
+
+#[test]
+fn an_error_leaves_what_is_seen() {
+    let text: String = (0..500).map(|n| format!("line {n}\n")).collect();
+    let (mut user, id) = User::with_file(&text);
+    let body = TextId::Body(id);
+    user.session.editor.select(body, 3000..3004).unwrap();
+    let origin = |user: &User| user.session.editor.desk.window(id).unwrap().body.view().origin();
+    let before = origin(&user);
+    assert_ne!(before, 0);
+    for (source, line) in [(",d\n/none/", 2), (",x/line/ c/a\\nb/\n1d\n/none/", 3)] {
+        assert_eq!(user.edit_by(id, source), format!("Edit: line {line}: no match\n"));
+        assert_eq!((origin(&user), user.dot(id)), (before, 3000..3004), "{source}");
+    }
+}
+
+/// Wherever the memory for a text of a file ends, both the window and the files are whole.
+#[test]
+fn no_memory_for_a_file_is_an_error() {
+    const LARGE: usize = 2000;
+    let old = "old line\n".repeat(1000);
+    let new = "a new line\n".repeat(1200);
+    for (source, name, text) in [
+        ("e g", "/d/g", new.clone()),
+        ("r g", "/d/f", new.clone()),
+        ("w h", "/d/f", old.clone()),
+        ("2,$w h", "/d/f", old.clone()),
+        ("s/old/new/\nw", "/d/f", old.replacen("old", "new", 1)),
+    ] {
+        for fails in 0.. {
+            let mut user = User::new(&[("/d/f", &old), ("/d/g", &new)]);
+            let id = user.open("f");
+            user.session.editor.select(TextId::Body(id), 0..old.len()).unwrap();
+            let mut patterns = Patterns::default();
+            let mut out = vec![];
+            let User { session, disk } = &mut user;
+            let mut host = Host { session, files: disk, selected: vec![] };
+            let done = with_large_allocations(fails, LARGE, || {
+                sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)
+            });
+            assert_eq!(user.disk.said("/d/g"), new);
+            let Err(failure) = done else {
+                assert!(user.name(id) == name && user.body(id) == text, "{source}");
+                assert!(fails > 0 || source.contains('w'), "{source}");
+                break;
+            };
+            assert_eq!(failure.why.why, "out of memory");
+            assert!(user.name(id) == "/d/f" && user.body(id) == old, "{source} {fails}");
+            assert!(user.dot(id) == (0..old.len()) && !user.is_unsaved(id), "{source} {fails}");
+            assert_eq!(user.disk.said("/d/f"), old);
+            assert_eq!(user.edit_by(id, source), "", "{source} {fails}");
+            assert!(user.name(id) == name && user.body(id) == text, "{source} {fails}");
+        }
+    }
+}
+
+/// A name that can't be used is not said whole.
+#[test]
+fn a_long_name_is_an_error() {
+    let (mut user, id) = User::with_file("one\n");
+    for bytes in [&b"a"[..], b"\xff", b"/a"] {
+        for command in ["b", "B", "D", "e", "f", "r", "w"] {
+            let source = [command.as_bytes(), b" ", &bytes.repeat(10_000)].concat();
+            let said = user.edit_by(id, &source);
+            assert!((10..1000).contains(&said.len()), "{command} {}", said.len());
+            assert_eq!((user.name(id).as_str(), user.body(id).as_str()), ("/d/f", "one\n"));
+        }
+    }
+}
+
+/// Without memory for the new name the window keeps the old text with the old name.
+#[test]
+fn no_memory_for_a_name_is_an_error() {
+    let long = format!("/d/{}", "g".repeat(180));
+    for fails in 0.. {
+        let mut user = User::new(&[("/d/f", "old\n"), (&long, "new\n")]);
+        let id = user.open("f");
+        let mut patterns = Patterns::default();
+        let mut out = vec![];
+        let User { session, disk } = &mut user;
+        let mut host = Host { session, files: disk, selected: vec![] };
+        let source = format!("e {long}");
+        let done = with_large_allocations(fails, 200, || {
+            sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)
+        });
+        if done.is_ok() {
+            assert!(fails > 1);
+            assert_eq!((user.name(id), user.body(id)), (long, "new\n".into()));
+            return;
+        }
+        assert_eq!((user.name(id).as_str(), user.body(id).as_str()), ("/d/f", "old\n"), "{fails}");
+        assert!(!user.is_unsaved(id));
     }
 }

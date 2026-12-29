@@ -13,7 +13,7 @@ use std::vec::Vec;
 use edittext::{Batch, Patterns, Text};
 
 use crate::testalloc::with_allocations;
-use crate::{Error, Failure, FileCommand, Shell, Windows, run};
+use crate::{Error, Failure, FileCommand, MAX_FILES, Shell, Windows, run};
 
 struct Window {
     name: String,
@@ -822,6 +822,40 @@ fn commands_do_as_a_slow_model() {
     assert!(cfg!(miri) || changed > refused / 2 && refused > 0, "{changed} {refused}");
 }
 
+/// What a command collects has the limit too, before there is all of it.
+#[test]
+fn too_large_is_found_while_it_is_collected() {
+    let large = "b".repeat(300);
+    for change in [&format!("c/{large}/"), &format!("s/a/{large}/"), ",t$", "r f"] {
+        let mut editor = Editor::default();
+        editor.add("f", &b"a".repeat(300), 250);
+        editor.files.insert("f".into(), b"file".repeat(100));
+        let source = format!("1{{\n{change}\n/none/d\n}}");
+        let (done, _) = editor.run(source.as_bytes(), 0);
+        assert_eq!(done, Err(Failure { at: 3, why: Error::TooLarge }), "{change}");
+    }
+}
+
+/// Files are read once for each command, but again after a write.
+#[test]
+fn files_have_a_limit() {
+    let lines = |n: usize| "a\n".repeat(n).into_bytes();
+    let run = |n: usize, source: &str| {
+        let mut editor = Editor::new(&[("f", &lines(n)), ("g", b"b\n")]);
+        editor.files.insert("z".into(), b"".to_vec());
+        let (done, _) = editor.run(source.as_bytes(), 0);
+        done.map(drop).map_err(|failure| failure.why)
+    };
+    assert_eq!(run(MAX_FILES - 10, ",x .w y"), Ok(()));
+    assert_eq!(run(MAX_FILES + 1, ",x .w y"), Err(Error::TooManyFiles));
+    assert_eq!(run(5000, ",x r z"), Ok(()));
+    assert_eq!(run(5000, "X ,x r z"), Ok(()));
+    let opened = "B z\nD z\n".repeat(MAX_FILES - 10);
+    assert_eq!(run(1, &opened), Ok(()));
+    assert_eq!(run(1, &format!("B{}", " z".repeat(MAX_FILES + 1))), Err(Error::TooManyFiles));
+    assert_eq!(run(2, ",x {\n0r z\nw z\n}"), Err(Error::AfterChange));
+}
+
 /// Whatever is read, nothing breaks, and an error leaves the text.
 #[test]
 fn random_sources_never_panic() {
@@ -844,7 +878,12 @@ fn random_sources_never_panic() {
         let mut editor = Editor::new(&[("f", old), ("g", b"b")]);
         editor.files.insert("f".into(), b"file".to_vec());
         let (result, _) = editor.run(&source, 0);
-        let is_kept = !source.iter().any(|byte| b"wefu".contains(byte));
+        let is_named = |line: &[u8]| {
+            let name = line.iter().position(|&byte| byte == b'f').map(|at| &line[at + 1..]);
+            name.is_some_and(|name| !name.trim_ascii().is_empty())
+        };
+        let is_kept = !source.iter().any(|byte| b"weu".contains(byte))
+            && !source.split(|&byte| byte == b'\n').any(is_named);
         if is_kept && let Err(Failure { at, .. }) = result {
             assert!(at <= source.len());
             assert_eq!(editor.all(0), old, "{:?}", String::from_utf8_lossy(&source));

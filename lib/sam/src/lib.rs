@@ -42,8 +42,13 @@
 //! after it, else it is an error.  The command after it finds the changed text.  All
 //! commands of one [`run`] are undone together.
 //!
-//! After an error all texts, dots and marks are as they were before the first command, but for one
-//! thing: what `b B D e f u w` did stands, and so do the changes of the commands before.
+//! After an error all texts, dots and marks are as they were before the first command, but for two
+//! things.  What `b B D e u w`, and `f` with a name, did stands, and so do the changes of the
+//! commands before them, which are undone apart from those after.  `n`, a plain `f`, and `X` and `Y`
+//! without a command only print, and do neither.  And once a command has changed a text, what could be
+//! done again there is forgotten.
+//!
+//! `r` reads a file once for each command, whatever loops it is in, unless that writes in between.
 //!
 //! # What the manual leaves open
 //!
@@ -74,7 +79,8 @@
 //! There are at most [`MAX_SOURCE`] bytes, [`MAX_COMMANDS`] commands and [`MAX_DEPTH`] of them in
 //! each other, and at most [`MAX_OUTPUT`] bytes are printed.  All searches and loops of one [`run`]
 //! together have a limit for their [work](regexp::Regexp::find_within), so that it ends after
-//! seconds.  What could not be undone isn't done.
+//! seconds.  Files count too: there are at most [`MAX_FILES`] reads and writes, and fewer if they
+//! are large, but a large one by itself is allowed.  What could not be undone isn't done.
 //!
 //! # Memory
 //!
@@ -115,6 +121,9 @@ pub const MAX_DEPTH: usize = 50;
 /// The most bytes that are printed.
 pub const MAX_OUTPUT: usize = 1 << 20;
 
+/// The most times that files are read or written.
+pub const MAX_FILES: usize = 500;
+
 /// What is wrong with a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -124,6 +133,7 @@ pub enum Error {
     NotInOrder,
     TooLarge,
     TooMuchOutput,
+    TooManyFiles,
     NoMemory,
     TooLong,
     TooManyCommands,
@@ -160,6 +170,7 @@ impl Error {
             Error::NotInOrder => "the changes are not in order",
             Error::TooLarge => "too large to undo",
             Error::TooMuchOutput => "too much to print",
+            Error::TooManyFiles => "too much to read and write",
             Error::NoMemory => "out of memory",
             Error::TooLong => "commands too long",
             Error::TooManyCommands => "too many commands",

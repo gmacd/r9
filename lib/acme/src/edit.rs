@@ -20,6 +20,9 @@
 //! - `u` undoes changes of the window at hand only, whatever the same command did in others.
 //! - The mark that `k` sets stays at its text while that is changed, and goes with the window.
 //!
+//! After an error the texts are as before and so is what is seen of them, but `Redo` may be gone,
+//! and what files and windows had done to them stands, as [`sam`] says.
+//!
 //! What `p`, `=`, `n` and `f` print, and what is wrong, is in `+Errors`.  An error in one of several
 //! lines says which.
 
@@ -28,13 +31,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use command::path::PATH_MAX;
 use edittext::{Batch, Text};
 use sam::{FileCommand, Shell, Windows};
 
 use crate::editor::{Error, Piece, TextId, WindowId};
 use crate::names;
 use crate::pane::{Pane, Run};
-use crate::session::{Fault, Files, NEW_MODE, PERMISSIONS, Session, stat, with};
+use crate::session::{Fault, Files, Session, lossy, with};
 
 impl From<sam::Error> for Fault {
     fn from(error: sam::Error) -> Fault {
@@ -46,8 +50,13 @@ impl From<sam::Error> for Fault {
 pub(crate) struct Host<'a, F> {
     pub session: &'a mut Session,
     pub files: &'a mut F,
-    /// What was selected in the windows whose text was changed.
-    pub selected: Vec<(WindowId, Range<usize>)>,
+    /// The windows whose text was changed, what was selected there, and where it was seen from.
+    pub selected: Vec<(WindowId, Range<usize>, usize)>,
+}
+
+/// As much of a name as is said of one that can't be used.
+fn shown(name: &[u8]) -> String {
+    lossy(&name[..name.len().min(PATH_MAX)])
 }
 
 impl Session {
@@ -89,9 +98,10 @@ impl Session {
         let shell = done.map_err(|failure| {
             let line = 1 + source[..failure.at].iter().filter(|&&byte| byte == b'\n').count();
             let is_long = source.trim_ascii().contains(&b'\n');
-            let Fault { what, why } = failure.why;
+            let Fault { what, why, end } = failure.why;
             let place = if is_long { format!("Edit: line {line}") } else { "Edit".into() };
-            Fault { what: if what.is_empty() { place } else { format!("{place}: {what}") }, why }
+            let what = if what.is_empty() { place } else { format!("{place}: {what}") };
+            Fault { what, why, end }
         })?;
         shell.map_or(Ok(()), |shell| self.edit_with(&shell, source, dir))
     }
@@ -131,45 +141,12 @@ impl<F: Files> Host<'_, F> {
                 names::resolve(&dir, name)
             }
         };
-        path.map_err(with(&String::from_utf8_lossy(name)))
+        path.map_err(|why| with(&shown(name))(why))
     }
 
     /// Have the name of the window be that of `path`.
     fn rename(&mut self, id: WindowId, path: &str) -> Result<(), Fault> {
         self.session.editor.set_name(id, path.as_bytes()).map_err(with(path))
-    }
-
-    /// Write a part of the text over the file `path`, which isn't the window's.
-    fn write_part(&mut self, id: WindowId, path: &str, range: Range<usize>) -> Result<(), Fault> {
-        let old = stat(path, self.files).map_err(with(path))?;
-        if let Some(old) = &old {
-            if old.is_dir() {
-                return Err(with(path)("is a directory"));
-            }
-            self.files.check_writable(path).map_err(with(path))?;
-            self.session.check_known(id, path, old).map_err(with(path))?;
-        }
-        let mode = old.map_or(NEW_MODE, |old| old.mode & PERMISSIONS);
-        let text = self.session.editor.text(TextId::Body(id)).map_err(with(path))?;
-        self.files.write(path, mode, text.slices(range)).map_err(with(path))?;
-        if let Ok(now) = self.files.stat(path) {
-            self.session.know(id, path, &now);
-        }
-        Ok(())
-    }
-
-    /// Have the text be that of a file, and the window have its name.
-    fn load(&mut self, id: WindowId, name: &[u8]) -> Result<(), Fault> {
-        let path = self.path(Some(id), name)?;
-        let old = self.session.editor.name(id).map(<[u8]>::to_vec).map_err(with(&path))?;
-        if !name.is_empty() {
-            self.rename(id, &path)?;
-        }
-        let result = self.session.get(id, "/", None, self.files);
-        if result.is_err() {
-            let _ = self.session.editor.set_name(id, &old);
-        }
-        result
     }
 }
 
@@ -212,19 +189,21 @@ impl<F: Files> Windows for Host<'_, F> {
     fn change(&mut self, id: WindowId, batch: &Batch, is_first: bool) -> Result<(), Fault> {
         if is_first {
             self.selected.try_reserve(1).map_err(|_| with("")(Error::NoMemory))?;
-            let selection = self.pane(id)?.selection();
-            self.selected.retain(|(held, _)| *held != id);
-            self.selected.push((id, selection));
+            let pane = self.pane(id)?;
+            let (selection, origin) = (pane.selection(), pane.view().origin());
+            self.selected.retain(|(held, ..)| *held != id);
+            self.selected.push((id, selection, origin));
         }
         let changed = self.pane(id)?.change_all(batch, is_first);
         changed.map_err(|_| with("")(Error::NoMemory))
     }
 
     fn take_back(&mut self, id: WindowId) {
-        let selected = self.selected.iter().find(|(held, _)| *held == id);
-        let selection = selected.map_or(0..0, |(_, range)| range.clone());
+        let selected = self.selected.iter().find(|(held, ..)| *held == id);
+        let (selection, origin) =
+            selected.map_or((0..0, 0), |(_, range, origin)| (range.clone(), *origin));
         if let Ok(pane) = self.pane(id) {
-            pane.withdraw(selection);
+            pane.withdraw(selection, origin);
         }
         let _ = self.session.editor.settle();
     }
@@ -282,7 +261,12 @@ impl<F: Files> Windows for Host<'_, F> {
             Ok(own) => own,
             Err(_) if range == (0..len) => {
                 self.rename(id, &path)?;
-                path.clone()
+                let dir = self.session.directory(TextId::Body(id));
+                let result = self.session.put(id, &dir, None, self.files);
+                if result.is_err() {
+                    let _ = self.session.editor.set_name(id, b"");
+                }
+                return result;
             }
             Err(_) => String::new(),
         };
@@ -294,7 +278,7 @@ impl<F: Files> Windows for Host<'_, F> {
         if own == path {
             return Err(with(&path)("only the whole text can be written to its own file"));
         }
-        self.write_part(id, &path, range)
+        self.session.put_part(id, &path, range, self.files)
     }
 
     fn file(
@@ -306,7 +290,9 @@ impl<F: Files> Windows for Host<'_, F> {
         let here = id.ok_or(sam::Error::NoWindow);
         match command {
             FileCommand::Load => {
-                self.load(here?, names)?;
+                let path = self.path(id, names)?;
+                let filled = self.session.fill(here?, &path, true, true, self.files);
+                filled.map_err(with(&path))?;
                 return Ok(id);
             }
             FileCommand::Name => {
@@ -315,8 +301,7 @@ impl<F: Files> Windows for Host<'_, F> {
                 return Ok(id);
             }
             FileCommand::Close if names.is_empty() => {
-                let name = String::from_utf8_lossy(self.session.editor.name(here?).unwrap_or(b""));
-                let name = name.into_owned();
+                let name = shown(self.session.editor.name(here?).unwrap_or(b""));
                 self.session.editor.delete(here?).map_err(with(&name))?;
                 let _ = self.session.editor.settle();
                 return Ok(None);
@@ -345,7 +330,7 @@ impl<F: Files> Windows for Host<'_, F> {
         if command == FileCommand::Close {
             return Ok(id.filter(|&id| self.session.editor.text(TextId::Body(id)).is_ok()));
         }
-        let first = first.ok_or(with(&String::from_utf8_lossy(names))("no such window"))?;
+        let first = first.ok_or_else(|| with(&shown(names))("no such window"))?;
         self.session.editor.reveal(first).map_err(with(""))?;
         Ok(Some(first))
     }

@@ -7,7 +7,7 @@ use edittext::{Address, Batch, Patterns};
 use regexp::{Match, Regexp, substitute};
 
 use crate::parse::{Kind, Node, Parser, Place, Program, Seek, Side, copied};
-use crate::{Error, Failure, FileCommand, MAX_OUTPUT, Shell, Windows};
+use crate::{Error, Failure, FileCommand, MAX_FILES, MAX_OUTPUT, Shell, Windows};
 
 /// The work for all commands, as [`Regexp::find_within`] counts it.
 const WORK: u64 = if cfg!(all(test, debug_assertions)) { 100_000_000 } else { 2_000_000_000 };
@@ -18,6 +18,17 @@ const STEP: u64 = 64;
 /// The work of counting lines or characters, which is 1 more for so many bytes of the text.
 const COUNT: u64 = 2000;
 const PER_BYTES: u64 = 4096;
+
+/// The work of reading or writing a file, and that for each byte, up to a half of all.
+const FILE: u64 = WORK / MAX_FILES as u64;
+const FILE_BYTE: u64 = 16;
+
+/// A file that a command read.
+struct Fetched<I> {
+    id: I,
+    node: usize,
+    bytes: Vec<u8>,
+}
 
 /// What the commands do in one window.
 struct State<I> {
@@ -45,6 +56,8 @@ struct Engine<'a, W: Windows> {
     seeks: Vec<Seek>,
     windows: &'a mut W,
     states: Vec<State<W::Id>>,
+    /// What was read for the window at hand, by the command of the first level that is run.
+    fetched: Vec<Fetched<W::Id>>,
     work: u64,
     out: &'a mut Vec<u8>,
     /// The command that is run.
@@ -78,6 +91,7 @@ pub fn run<W: Windows>(
         seeks,
         windows,
         states: Vec::new(),
+        fetched: Vec::new(),
         work: WORK,
         out,
         node: 0,
@@ -104,6 +118,7 @@ impl<'a, W: Windows> Engine<'a, W> {
         while node < self.nodes.len() {
             here = self.exec(node, here)?;
             self.apply()?;
+            self.fetched.clear();
             node = self.nodes[node].end;
         }
         self.finish(here)?;
@@ -196,6 +211,29 @@ impl<'a, W: Windows> Engine<'a, W> {
         let left = self.work.checked_sub(work).ok_or(regexp::Error::TooSlow)?;
         self.work = left;
         Ok(())
+    }
+
+    /// Take the work of reading or writing files, before that is done.
+    fn spend_files(&mut self, files: usize) -> Result<(), Error> {
+        self.spend(files as u64 * FILE).map_err(|_| Error::TooManyFiles)
+    }
+
+    fn spend_bytes(&mut self, len: usize) -> Result<(), Error> {
+        self.spend((len as u64 * FILE_BYTE).min(WORK / 2)).map_err(|_| Error::TooManyFiles)
+    }
+
+    /// The file `name`, which the command at hand reads.
+    fn fetch(&mut self, id: W::Id, name: Range<usize>) -> Result<Fetched<W::Id>, W::Error> {
+        let node = self.node;
+        self.fetched.retain(|fetched| fetched.id == id);
+        if let Some(at) = self.fetched.iter().position(|fetched| fetched.node == node) {
+            return Ok(self.fetched.swap_remove(at));
+        }
+        self.fetched.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        self.spend_files(1)?;
+        let bytes = self.windows.read(id, &self.source[name])?;
+        self.spend_bytes(bytes.len())?;
+        Ok(Fetched { id, node, bytes })
     }
 
     /// What an address stands for, or dot.
@@ -297,12 +335,16 @@ impl<'a, W: Windows> Engine<'a, W> {
                 (state.mark, state.is_mark_new) = (Some(range), true);
             }
             Kind::Read { name } => {
-                let bytes = self.windows.read(id, &self.source[name.clone()])?;
-                self.change(at, range.clone(), &bytes)?;
+                let fetched = self.fetch(id, name.clone())?;
+                self.change(at, range.clone(), &fetched.bytes)?;
+                self.fetched.push(fetched);
                 self.set_dot(at, range, first);
             }
             Kind::Write { name } => {
                 self.check_unchanged()?;
+                self.spend_files(1)?;
+                self.spend_bytes(range.len())?;
+                self.fetched.clear();
                 self.commit()?;
                 self.windows.write(id, &self.source[name.clone()], range)?;
             }
@@ -534,18 +576,31 @@ impl<'a, W: Windows> Engine<'a, W> {
         names: Range<usize>,
         here: Option<usize>,
     ) -> Result<Option<usize>, W::Error> {
-        self.check_unchanged()?;
-        self.commit()?;
         let id = here.map(|here| self.states[here].id);
+        let names = &self.source[names];
         let is_said = command == FileCommand::Name;
-        let id = if is_said && names.is_empty() {
-            id
-        } else {
-            self.windows.file(id, command, &self.source[names])?
-        };
+        if is_said && names.is_empty() {
+            id.map_or(Ok(()), |id| self.print_entry(id, here))?;
+            return Ok(here);
+        }
+        self.check_unchanged()?;
+        let is_read = matches!(command, FileCommand::Load | FileCommand::Open);
+        if is_read {
+            let count =
+                names.split(u8::is_ascii_whitespace).filter(|name| !name.is_empty()).count();
+            self.spend_files(count.max(1))?;
+        }
+        self.commit()?;
+        let id = self.windows.file(id, command, names)?;
         let here = id.map(|id| self.enter(id)).transpose()?;
-        if is_said && let Some(id) = id {
-            self.print_entry(id, here)?;
+        if let Some(id) = id {
+            if is_said {
+                self.print_entry(id, here)?;
+            }
+            if is_read {
+                let len = self.windows.text(id)?.len();
+                self.spend_bytes(len)?;
+            }
         }
         if command == FileCommand::Load
             && let Some(here) = here
