@@ -45,7 +45,7 @@ const CLICKS_MAX: u32 = 16;
 /// takes whole.
 const WRITE_MAX: usize = 4096;
 
-/// The error of a descriptor that makes no sense, which a reset doesn't change.
+/// The error of a descriptor that makes no sense.  After some resets the device is left alone.
 pub const BAD_DESCRIPTOR: &str = "bad descriptor";
 
 /// Why a device was not driven any more.
@@ -71,7 +71,7 @@ impl From<&'static str> for Failure {
 
 /// Drive the device called `name` until it is gone, or nothing of it works any more.  An interface
 /// that fails again and again is left out, and the others go on.  An error may go away with a
-/// reset, but for [`BAD_DESCRIPTOR`].  It comes at once for a device that doesn't even say what it
+/// reset.  It comes at once for a device that doesn't even say what it
 /// is, and else after the restarts.
 ///
 /// What the last driver at the port failed with, if that was reported, is `told`, and isn't

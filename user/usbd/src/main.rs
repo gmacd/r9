@@ -9,8 +9,8 @@
 //! tries, is reset and added anew for as long as it is plugged in.  After 5 failures in a row that
 //! is reported, and then done every 10 to 30 seconds.  A new plug starts afresh, and so does a
 //! failure after a minute's work.  If only some of its interfaces work, those go on, and the
-//! others are left out until the device is reset or plugged anew.  A device whose descriptors make
-//! no sense is left alone.
+//! others are left out until the device is reset or plugged anew.  A device whose descriptors still
+//! make no sense after 5 resets is left alone.
 //!
 //! The keys are those of a UK keyboard.  One that is held types its character again and again.
 //! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so

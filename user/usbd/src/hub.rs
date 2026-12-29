@@ -287,7 +287,7 @@ fn start(hub: &Device, events: &File, hub_pid: u64, device: &str, told: &str) ->
             let _ = libr9::close(fd);
         }
         let result = input::drive(device, told).or_else(|err| match err {
-            err if err == input::BAD_DESCRIPTOR => Err(err),
+            err if err == input::BAD_DESCRIPTOR && told == input::BAD_DESCRIPTOR => Err(err),
             err => have_reset(device, hub_pid, err),
         });
         match result {
