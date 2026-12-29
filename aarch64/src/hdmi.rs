@@ -12,7 +12,7 @@ use port::mem::{PhysAddr, PhysRange, VirtRange};
 
 use crate::deviceutil::{self, Registers, map_device_register};
 use crate::io::Mmio;
-use crate::{display, gic, mailbox, pagealloc, timer, vm};
+use crate::{display, gic, mailbox, pagealloc, timer, vm, watchdog};
 
 #[cfg(not(test))]
 use port::println;
@@ -137,7 +137,9 @@ fn wait(ms: u64, mut done: impl FnMut() -> bool) -> bool {
     timer::wait_for(ms * MS, &mut done)
 }
 
+/// Wait, for less time than the watchdog's.  Its own process doesn't run yet.
 fn pause(ms: u64) {
+    watchdog::feed();
     wait(ms, || false);
 }
 
@@ -295,6 +297,7 @@ impl Sound {
         let port = self.port;
         println!("hdmi{port}: 1 kHz for 2 s, by the CPU");
         let mut encoder = Encoder::new();
+        watchdog::feed();
         self.set_fifo(FIFO_CONTROL, FIFO_RUN | FIFO_ERRORS);
         let from = timer::monotonic_ns();
         for frame in 0..3 * RATE as usize {
