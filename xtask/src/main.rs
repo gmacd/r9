@@ -113,9 +113,9 @@ fn no_windows_arg() -> clap::Arg {
     clap::arg!(--"no-windows" "Start without the window system, for what needs the whole screen")
 }
 
-/// QEMU's arguments for `machine`, with the raw image `disk`, if there is one, as the block
-/// device of a `virt` or the SD card of a `raspi4b`, and without the windows if `no_windows`.  The virtio transports are of the current version, not the legacy
-/// one that is QEMU's default.
+/// QEMU's arguments for `machine`, with the raw image `disk`, if there is one, as the block device
+/// of a `virt` or the SD card of a `raspi4b`, and without the windows if `no_windows`.  The virtio
+/// transports are of the current version, not the legacy one that is QEMU's default.
 fn machine_qemu_args(
     machine: Machine,
     disk: Option<&str>,

@@ -3,11 +3,11 @@
 //! `/bin/winmenu` for the right one, with the number of the window as the argument, or none beside
 //! all windows.
 //!
-//! Each gets a copy of the name space, the environment and the working directory that
-//! `wsys` was started with.  A script for a press has its number in the variable `wsyspress`, by
-//! which the server knows that a window for a menu is for it.  Each has a note group of its own, so it
-//! outlives `wsys`, writes to the console, and reads nothing.  Nobody waits for it: it may go
-//! on for as long as a window that it made.
+//! Each gets a copy of the name space, the environment and the working directory that `wsys` was
+//! started with.  A script for a press has its number in the variable `wsyspress`, by which the
+//! server knows that a window for a menu is for it.  Each has a note group of its own, so it
+//! outlives `wsys`, writes to the console, and reads nothing.  Nobody waits for it: it may go on
+//! for as long as a window that it made.
 
 use alloc::format;
 

@@ -1,13 +1,13 @@
 //! The window system: `wsys [-i program]` takes the screen, posts its files as `/srv/wsys`, and
-//! ends once that is done.  `window` runs a command in a window.  With `-i` it has
-//! `/bin/program` make the first windows, and does nothing, without an error, if it runs already:
-//! each login does this.  `mount /srv/wsys /mnt` gives
-//! a directory for each window, by its number, where `label` can be changed, and `wctl`
-//! takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and `delete`.  Beside them
-//! are `sweep`, whose read gives the `x y width height` of what is drawn with the right button
-//! down, `pick`, whose read gives the number of the window that is clicked with it, `drag`,
-//! whose read gives that of the window that is moved with it, and `hidden`, with the number and
-//! the label of each hidden window on a line.  With another button the first three are empty.
+//! ends once that is done.  `window` runs a command in a window.  With `-i` it has `/bin/program`
+//! make the first windows, and does nothing, without an error, if it runs already: each login does
+//! this.  `mount /srv/wsys /mnt` gives a directory for each window, by its number, where `label`
+//! can be changed, and `wctl` takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and
+//! `delete`.  Beside them are `sweep`, whose read gives the `x y width height` of what is drawn
+//! with the right button down, `pick`, whose read gives the number of the window that is clicked
+//! with it, `drag`, whose read gives that of the window that is moved with it, and `hidden`, with
+//! the number and the label of each hidden window on a line.  With another button the first three
+//! are empty.
 //!
 //! The current window, whose frame is the bright one, has the keyboard, and the mouse
 //! while that is over it.  A click with the left button in another makes that the current
@@ -27,9 +27,9 @@
 //!   was clicked.
 //! - One reads `notes`, and sends each note, which a key like ^C causes, to the note group that
 //!   it is for.  It sends none to that of the window system.
-//! - One runs the program of `-i`, and a script when the middle or the right button goes down and no program reads the
-//!   mouse there, as `starter` describes.  `start` tells it.  It has the name space and the
-//!   environment of the user, which the others have not.
+//! - One runs the program of `-i`, and a script when the middle or the right button goes down
+//!   and no program reads the mouse there, as `starter` describes.  `start` tells it.  It has the
+//!   name space and the environment of the user, which the others have not.
 //!
 //! They are one note group.  When the server or the one that shows the frames ends, in
 //! whatever way, the other gets to know, and ends the group.  Then the screen, the mouse and

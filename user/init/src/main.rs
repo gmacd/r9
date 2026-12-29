@@ -18,8 +18,9 @@
 //! The arguments of `init` are those of the boot that programs are to know, as `windows=no`, and
 //! each becomes a variable.
 //!
-//! The shell is a login, so the profile sets its prompt and its functions, and starts the windows.  After several in
-//! a row that ended at once the next reads no profile, as that may be what ends them.
+//! The shell is a login, so the profile sets its prompt and its functions, and starts the windows.
+//! After several in a row that ended at once the next reads no profile, as that may be what ends
+//! them.
 //!
 //! Each shell has a note group of its own, for which it takes the console's interrupt key,
 //! and copies of the name space, the environment and the descriptors.  So what one does to
@@ -30,8 +31,9 @@
 //!
 //! A shell that ends with `halt` ends the machine's work, and so does the note `halt` to `init`,
 //! whose pid is in the variable `init`: that is for the shells that others have started, such as
-//! those in windows.  `init` ends every other process, and then itself, with nothing left behind.  The servers of disks come last, and
-//! have time to end by themselves, so that a disk is left in order.
+//! those in windows.  `init` ends every other process, and then itself, with nothing left behind.
+//! The servers of disks come last, and have time to end by themselves, so that a disk is left in
+//! order.
 
 #![no_std]
 #![no_main]
