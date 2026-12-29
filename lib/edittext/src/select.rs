@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use crate::Text;
+use crate::{Text, rune};
 
 /// What opens and closes a text that a double click selects.
 const PAIRS: [(char, char); 8] = [
@@ -109,6 +109,21 @@ impl Text {
         }
         at
     }
+}
+
+/// Where the name starts that ends at the end of `bytes`, of the characters that
+/// [`Text::name_at`] knows, or their length when there is none.
+pub fn name_start(bytes: &[u8]) -> usize {
+    let mut start = bytes.len();
+    while let Some(last) = start.checked_sub(1) {
+        let last = rune::floor(&bytes[..start], last);
+        let c = regexp::decode(&bytes[last..start]).and_then(|(rune, _)| char::from_u32(rune));
+        if !c.is_some_and(is_name) {
+            break;
+        }
+        start = last;
+    }
+    start
 }
 
 fn is_word(c: char) -> bool {

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use edittext::{Change, Changed, NoMemory, Text};
-use font::HEIGHT;
+use font::{HEIGHT, WIDTH};
 
 use crate::area::{Rect, distance};
 use crate::editor::Error;
@@ -421,6 +421,14 @@ impl Pane {
             Spot::At(x, y) if self.is_seen() => Some((x, y)),
             _ => None,
         }
+    }
+
+    /// The middle of the first character of the selection on the screen, or of the first one in
+    /// sight when that isn't.  There is none in a text that has no room.
+    pub fn point(&mut self) -> Option<(i32, i32)> {
+        self.update();
+        let (x, y) = self.spot(self.selection().start).or_else(|| self.spot(self.view.origin()))?;
+        Some(((x + WIDTH as i32 / 2).min(self.area.right - 1), y + HEIGHT as i32 / 2))
     }
 
     /// Whether the end of the text is in sight.

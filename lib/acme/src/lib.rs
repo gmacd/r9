@@ -18,6 +18,7 @@ mod desk;
 #[cfg(all(test, not(miri)))]
 mod disk;
 mod editor;
+mod find;
 mod keys;
 mod look;
 mod message;
@@ -26,6 +27,7 @@ mod names;
 mod pane;
 #[cfg(test)]
 mod played;
+mod pointed;
 mod report;
 #[cfg(all(test, not(miri)))]
 mod running;

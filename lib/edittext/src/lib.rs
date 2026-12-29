@@ -41,9 +41,8 @@
 //! [`regexp`] looks at bytes in one piece.  [`Text::bytes`] gives them without a copy, by
 //! moving the gap that the text has where it last changed out of the way.  That takes no
 //! memory, and time for at most half of the bytes asked for; the next change moves
-//! the gap back.  An expression can't be searched for backwards, since [`regexp`] goes only
-//! forwards: whoever needs it goes through the matches before a place, which costs a search
-//! of all the text before it.
+//! the gap back.  [`Text::find_address`] finds an [`Address`] such as `/re/`, also from right to
+//! left.
 //!
 //! # Memory
 //!
@@ -57,11 +56,14 @@
 
 extern crate alloc;
 
+mod address;
 mod buffer;
 mod history;
 mod literal;
 mod rune;
 mod select;
+#[cfg(test)]
+mod sought;
 
 #[cfg(test)]
 #[path = "../../command/src/testalloc.rs"]
@@ -69,7 +71,9 @@ mod testalloc;
 #[cfg(test)]
 mod tests;
 
+pub use address::{Address, AddressError, Patterns, delimited};
 pub use history::{Mark, RECORD};
+pub use select::name_start;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;

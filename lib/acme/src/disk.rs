@@ -1,9 +1,12 @@
 //! Files in memory, and what the commands do with them.
 
+mod looked;
+
 extern crate std;
 
 use std::collections::BTreeMap;
 use std::format;
+use std::ops::Range;
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
@@ -51,6 +54,10 @@ struct Disk {
     meddler: Option<(&'static str, &'static [u8])>,
     /// The device that all is on, if it isn't a mount.
     device: Option<u8>,
+    /// The files that were asked for.
+    asked: Vec<String>,
+    /// Where the mouse was moved to last.
+    pointed: Option<(i32, i32)>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -161,7 +168,12 @@ impl Files for Disk {
         self.done.push(said.trim().into());
     }
 
+    fn point(&mut self, x: i32, y: i32) {
+        self.pointed = Some((x, y));
+    }
+
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason> {
+        self.asked.push(path.into());
         self.stat_now(path).or_else(|err| {
             if err.is_not_found() {
                 self.finish(path)?;

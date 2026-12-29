@@ -116,7 +116,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Error::NoMemory => command::ERR_NOMEM,
             Error::Gone => "window is gone",

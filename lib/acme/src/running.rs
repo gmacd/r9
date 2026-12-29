@@ -24,6 +24,7 @@ const NONE: &str = "file does not exist";
 
 impl Files for NoFiles {
     fn show(&mut self, _: &mut Editor) {}
+    fn point(&mut self, _: i32, _: i32) {}
     fn stat(&mut self, _: &str) -> Result<OwnedStat, Reason> {
         Err(NONE.into())
     }
