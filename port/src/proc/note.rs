@@ -30,10 +30,8 @@
 //! A note is delivered by the process it is for, never by the sender, in
 //! [`before_user`].  Every way to user mode goes through that with interrupts masked
 //! until user mode is entered.  A process that is in user mode when the note comes
-//! gets it at its next system call or interrupt.  On one CPU it cannot be running
-//! then, unless the sender is an interrupt handler, on whose return the note is
-//! delivered.  On several, the next clock tick of the CPU it runs on bounds the
-//! delay.  A process that has not run yet is the same, but one with no handler ends
+//! gets it at its next system call or interrupt.  The next clock tick of the CPU it runs on
+//! bounds the delay.  A process that has not run yet is the same, but one with no handler ends
 //! there.
 //!
 //! With no handler the process ends, with the note as its status.  With one, the

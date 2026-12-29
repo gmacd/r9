@@ -4,10 +4,12 @@
 //! and every interrupt has the same priority, so interrupts don't nest.
 
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use port::Result;
+use port::arch::cpu_id;
 use port::fdt::{DeviceTree, Node};
+use port::mach::MAX_CPUS;
 use port::mcslock::IrqLock;
 use port::mem::PhysRange;
 use port::once::Once;
@@ -56,6 +58,10 @@ const SGIR_TO_SELF: u32 = 0b10 << 24;
 /// GICD_SGIR.TargetListFilter value that forwards the SGI to every CPU but the
 /// one that wrote it.
 const SGIR_TO_OTHERS: u32 = 0b01 << 24;
+
+/// Where GICD_SGIR has CPUTargetList, the CPU interfaces that get the SGI when TargetListFilter
+/// is 0.
+const SGIR_TARGETS_SHIFT: u32 = 16;
 
 /// Interrupt IDs run from 0 to 1019.  IDs 1020-1023 are reserved, and are
 /// what GICC_IAR returns for a spurious interrupt (IHI 0048B.b, 3.2.5).
@@ -125,6 +131,10 @@ static GIC: IrqLock<Gic> = IrqLock::new("gic", Gic { handlers: [None; MAX_IDS] }
 /// panics while it holds that can still stop the others.
 static REGS: Once<Regs> = Once::new();
 
+/// The bit of each CPU's interface in a list of targets, by the CPU's number, which need not be
+/// that of the interface.  It is 0 until the CPU has set up its interface.
+static INTERFACES: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
 fn regs() -> Regs {
     *REGS.get().expect("gic: not initialised")
 }
@@ -178,7 +188,7 @@ pub fn trigger_from_dt(dt: &DeviceTree, node: Node, index: usize) -> Result<Trig
 }
 
 /// Find the GIC in the device tree, map it, and enable it with every
-/// interrupt disabled but the one that [`interrupt_others`] raises.  Only the
+/// interrupt disabled but those that [`interrupt_others`] and [`interrupt_cpu`] raise.  Only the
 /// CPU interface's first page is mapped, which holds every CPU register used
 /// here.
 pub fn init(dt: &DeviceTree) -> Result<()> {
@@ -203,7 +213,7 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
         dist.write32(GICD_IPRIORITYR + 4 * n, PRIORITY * 0x0101_0101);
     }
 
-    let this_cpu = dist.read32(GICD_ITARGETSR) & 0xff;
+    let this_cpu = interface(&dist);
     for n in FIRST_SPI / 4..num_ids.div_ceil(4) {
         dist.write32(GICD_ITARGETSR + 4 * n, this_cpu * 0x0101_0101);
     }
@@ -212,7 +222,9 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
     dist.write32(GICD_CTLR, CTLR_ENABLE);
 
     let _ = REGS.set(Regs { dist, cpu, num_ids });
+    INTERFACES[cpu_id()].store(this_cpu, Ordering::Relaxed);
     enable(STOP_SGI, |_| ());
+    enable(CALL_SGI, |_| ());
     Ok(())
 }
 
@@ -223,7 +235,14 @@ pub fn init_cpu() {
         let Regs { dist, cpu, .. } = regs();
         let handled = (0..FIRST_SPI).filter(|&id| gic.handlers[id].is_some());
         init_interface(&dist, &cpu, handled.fold(0, |enabled, id| enabled | 1 << id));
+        INTERFACES[cpu_id()].store(interface(&dist), Ordering::Relaxed);
     })
+}
+
+/// The bit of this CPU's interface: the targets of its own interrupts, which are only itself
+/// (IHI 0048B.b, 4.3.12).  It is 0 on a machine with one CPU.
+fn interface<R: Registers>(dist: &R) -> u32 {
+    dist.read32(GICD_ITARGETSR) & 0xff
 }
 
 /// Set up this CPU's interface, with those of its own interrupts enabled that have their bit
@@ -363,6 +382,23 @@ pub fn interrupt_others() {
         complete_accesses();
         regs.dist.write32(GICD_SGIR, SGIR_TO_OTHERS | STOP_SGI as u32);
     }
+}
+
+/// The SGI of [`interrupt_cpu`], also one for Non-secure software.
+const CALL_SGI: usize = 2;
+
+/// Interrupt the CPU `cpu`, which has set up its interface, to have it look at what was written
+/// before this.  Its handler does nothing, since the way out of any interrupt looks.
+///
+/// The barrier completes those writes before the SGI is raised.  This takes no lock.
+pub fn interrupt_cpu(cpu: usize) {
+    complete_accesses();
+    regs().dist.write32(GICD_SGIR, call(INTERFACES[cpu].load(Ordering::Relaxed)));
+}
+
+/// The value for GICD_SGIR that raises [`CALL_SGI`] at the CPU interfaces `targets`.
+fn call(targets: u32) -> u32 {
+    targets << SGIR_TARGETS_SHIFT | CALL_SGI as u32
 }
 
 /// One of the SGIs reserved for Non-secure software.  Secure firmware may keep
@@ -591,6 +627,15 @@ mod tests {
         fn map(&self, _range: PhysRange) -> Result<Self> {
             Err("nothing to map")
         }
+    }
+
+    /// An SGI for one CPU names its interface, and no filter that would send it elsewhere.
+    #[test]
+    fn a_call_goes_to_one_interface() {
+        let dist = Written(RefCell::new([(0x800, 0x0404_0404)].into()));
+        assert_eq!(interface(&dist), 0b100);
+        assert_eq!(call(interface(&dist)), 0x0004_0002);
+        assert_ne!(CALL_SGI, STOP_SGI);
     }
 
     /// The interface of a CPU is set up through the banked registers alone, so that it

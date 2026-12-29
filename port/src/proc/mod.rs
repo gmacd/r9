@@ -28,9 +28,7 @@
 //! them masked, and [`proc_start`](sched::proc_start) unmasks them on a
 //! kernel process's first run, and the entry to user mode on a user
 //! process's, while [`sched`] restores the enabled state on each switch
-//! back.  The scheduler idles with interrupts masked: the wait ends when an
-//! interrupt becomes pending, and the scheduler unmasks after it returns so
-//! the pending handler runs before the next pick.
+//! back.  [`scheduler`] says how a CPU idles, and how it is called when a process comes.
 //!
 //! Preemption: the machine's timer tick marks a reschedule due in the
 //! CPU's [`Mach`](crate::mach::Mach), and the machine's IRQ return path
@@ -44,9 +42,9 @@
 //! masks from is what the exception return restores; and an [`IrqLock`]
 //! masks interrupts for as long as it is held, so no interrupt can arrive
 //! inside one.  A hold count is not needed: the masking makes the third
-//! condition follow from the first two.  A process that is woken also marks a
-//! reschedule due when the one that runs has used up a slice before, as
-//! [`RunQueue`](sched::RunQueue) says.
+//! condition follow from the first two.  When no CPU is idle, a process that is woken also
+//! marks a reschedule due on one whose process has used up a slice before, as
+//! [`RunQueue`](sched::RunQueue) says, and interrupts that CPU.
 //!
 //! A user process differs from a kernel process in two ways: it owns an
 //! address space, and the segments that are its fixed view of the user
@@ -93,7 +91,7 @@ use crate::arch::{AddrSpace, FpState, KStackHandle};
 use crate::chan::Chan;
 use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
-use crate::mach::{NO_PROCESS, mach};
+use crate::mach::{MAX_CPUS, NO_PROCESS, mach};
 use crate::mcslock::IrqLock;
 use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
@@ -272,11 +270,11 @@ pub(crate) struct Proc {
     /// The arguments of that exec.
     args: Args,
     pub(crate) state: State,
-    /// Whether a CPU is on its stack, or still has its context to save or its address space
+    /// The CPU that is on its stack, or still has its context to save or its address space
     /// loaded.  The scheduler sets this as it picks the process and clears it after the
     /// switch back.
-    is_on_cpu: bool,
-    /// Where on the run queue it goes, while it is ready and that is so.
+    cpu: Option<usize>,
+    /// Where on the run queue it goes, when it is ready while a CPU has it.
     place: sched::Place,
     /// The pid of the process that made this one, its parent, or 0 for a
     /// process made at boot or given to the table when its parent died.
@@ -382,7 +380,7 @@ impl Proc {
             name: [0; NAME_LEN],
             args: Args::new(),
             state: State::Free,
-            is_on_cpu: false,
+            cpu: None,
             place: sched::Place::Fresh,
             parent: 0,
             entry: None,
@@ -471,6 +469,9 @@ pub(crate) struct Table {
     next_note_group: usize,
     pub(crate) procs: [Proc; NPROC],
     pub(crate) runq: sched::RunQueue,
+    /// Whether each CPU found the run queue empty when it last looked, and has not been called
+    /// since.  One that does not run the scheduler is never marked.
+    is_idle: [bool; MAX_CPUS],
 }
 
 impl Table {
@@ -480,6 +481,7 @@ impl Table {
             next_note_group: 1,
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
+            is_idle: [false; MAX_CPUS],
         }
     }
 
@@ -531,6 +533,12 @@ pub fn is_dead(pid: Pid) -> bool {
         None => true,
         Some(idx) => table.procs[idx].state == State::Zombie,
     })
+}
+
+/// Whether a process that has ended still has memory to give back, for a check that
+/// none is lost.  [`pids`] leaves it out.
+pub fn is_any_ending() -> bool {
+    TABLE.with(|table| table.procs.iter().any(|proc| proc.state == State::Dead))
 }
 
 /// Whether the process `pid` is asleep, for a self-test that waits until
@@ -691,6 +699,7 @@ pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn reset_for_test() {
     let left = TABLE.with(|table| core::mem::replace(table, Table::new()));
     crate::mach::reset_for_test();
+    crate::arch::forget_test_interrupts();
     tests::forget_picks();
     drop(left);
 }

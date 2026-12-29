@@ -145,6 +145,7 @@ unsafe extern "Rust" {
     fn arch_kstack_alloc() -> usize;
     fn arch_kstack_release(stack: usize);
     fn arch_idle();
+    fn arch_interrupt_cpu(cpu: usize);
     fn arch_monotonic_ns() -> u64;
     fn arch_aspace_make() -> usize;
     fn arch_aspace_map(
@@ -371,6 +372,28 @@ unsafe fn arch_kstack_release(_stack: usize) {
 
 #[cfg(test)]
 unsafe fn arch_idle() {}
+
+/// How many interrupts of [`interrupt_cpu`] each CPU has not taken.
+#[cfg(test)]
+static TEST_INTERRUPTS: [core::sync::atomic::AtomicUsize; crate::mach::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::mach::MAX_CPUS];
+
+#[cfg(test)]
+unsafe fn arch_interrupt_cpu(cpu: usize) {
+    TEST_INTERRUPTS[cpu].fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
+/// Have the CPU `cpu` take the interrupts of [`interrupt_cpu`], and say how many there were.
+#[cfg(test)]
+pub fn take_test_interrupts(cpu: usize) -> usize {
+    TEST_INTERRUPTS[cpu].swap(0, core::sync::atomic::Ordering::Acquire)
+}
+
+/// Have no CPU interrupted.
+#[cfg(test)]
+pub(crate) fn forget_test_interrupts() {
+    (0..crate::mach::MAX_CPUS).for_each(|cpu| _ = take_test_interrupts(cpu));
+}
 
 #[cfg(test)]
 static TEST_AS_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
@@ -693,6 +716,15 @@ pub unsafe fn switch(save: *mut ArchContext, next: *const ArchContext) {
 /// before the next pick, so no wakeup is lost.
 pub fn idle() {
     unsafe { arch_idle() };
+}
+
+/// Interrupt the CPU `cpu`, which is not this one and runs the scheduler, so that it looks at the
+/// run queue or at its reschedule mark.  The interrupt ends an [`idle`] and does nothing else,
+/// but every interrupt returns through [`preempt_check`](crate::proc::preempt_check).  What this
+/// CPU wrote before is there for the other when it takes the interrupt.  Takes no lock, since the
+/// caller holds that of the process table.
+pub fn interrupt_cpu(cpu: usize) {
+    unsafe { arch_interrupt_cpu(cpu) };
 }
 
 /// Make an empty user address space, or `None` when the machine has none

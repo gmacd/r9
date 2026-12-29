@@ -22,6 +22,7 @@ use port::fdt::DeviceTree;
 use port::mach::MAX_CPUS;
 use port::println;
 
+use crate::deviceutil::complete_accesses;
 use crate::gic;
 
 /// Ticks per second.  A multiple of 60, so a 60 Hz display can take every
@@ -282,6 +283,19 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+/// Check that this CPU's count is not behind the latest that any has had in this check.  The
+/// barrier has the latest be known before the count is read, and the release store that made it
+/// known pairs with the acquire load.
+pub fn check_count_is_shared() {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let latest = LATEST.load(Ordering::Acquire);
+    complete_accesses();
+    let count = counter_in_order();
+    let cpu = cpu_id();
+    assert!(count >= latest, "timer self-test: cpu {cpu} counts {count} after another's {latest}");
+    LATEST.fetch_max(count, Ordering::Release);
 }
 
 /// Check the ticks of the only CPU that runs yet.

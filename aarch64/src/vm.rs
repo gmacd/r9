@@ -884,9 +884,13 @@ pub fn invalidate_user_pages(pages: impl Iterator<Item = usize>) {
     }
 }
 
+/// Have this CPU forget every translation, after the writes of entries before this one.  The
+/// others keep theirs, for a CPU that changes only which table it walks itself.  A DSB for
+/// this CPU alone completes that (Arm ARM DDI 0487 N.a, B2.6.9).
 pub fn invalidate_all_tlb_entries() {
+    // SAFETY: what is forgotten is read from the tables again.
     unsafe {
-        asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags))
+        asm!("dsb ishst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags))
     };
 }
 

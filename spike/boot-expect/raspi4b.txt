@@ -15,6 +15,9 @@ addrspace: self-test ok
 fork: self-test ok
 text: self-test ok
 user: self-test ok
+call: self-test ok
+crowd: self-test ok, 4 cpus ran processes
+speed: 4 processes compute for
 init: starting rc
 selftest: hello
 cat: stdin: bad file descriptor

@@ -496,7 +496,7 @@ fn the_interrupt_key_notes_a_group() {
 
     let consctl = path_call(&mut page, OPEN, b"/dev/consctl", [OWRITE, 0]);
     assert_eq!(write_call(&mut page, consctl, b"notegroup"), 9);
-    press();
+    crate::devcons::tests::press_interrupt_key(|| assert_eq!(has(), [false; 3], "no echo yet"));
     assert_eq!(has(), [true, true, false]);
     take();
     call(CLOSE, consctl);

@@ -12,21 +12,26 @@
 //! masks them too.
 //!
 //! [`receive`] works in steps, and gives up each lock before it takes the next: the
-//! input lock for an edit, the process table lock to wake a reader and again to send the
-//! note, and, once no input waits, the input lock for the next piece of echo and the
-//! output lock to write it.  So the input and output locks have no order between them.
+//! input lock for an edit, once no input waits, the input lock for the next piece of echo and
+//! the output lock to write it, and at the end the process table lock to wake a reader and
+//! again to send the note.  So the input and output locks have no order between them.
 //! No lock is taken under the input lock.  It is itself taken under the process table
 //! lock, by the test of a sleeper.
 //!
 //! There is one caller of [`receive`] at a time, a driver's, and that alone keeps the
 //! echo in the order of the edits.  An interrupt cannot come in the middle of a print on
 //! its own CPU, because the output lock masks it.  On another CPU the echo spins until
-//! the print's hold of the lock is over.  A reader there, or one that preempts the
-//! process that polls, can print before the echo of the line it read.
+//! the print's hold of the lock is over.
+//!
+//! What was typed is ready to be read, and the note of the interrupt key is sent, when the
+//! call of [`receive`] ends.  So a program on another CPU, or one that preempts the process that
+//! polls, does not print what comes of a line before the echo of that line is out.  Several
+//! interrupt keys in one call are one note, unless the note group changes in between: then the
+//! one before has its note at once.
 //!
 //! After a panic one CPU has the output for good, with [`seize`], whoever held the lock.
 //!
-//! No wakeup is lost: a line is ready before its reader is woken, both the wakeup and
+//! No wakeup is lost: input is ready before its reader is woken, both the wakeup and
 //! the reader's test take the process table lock, and the reader tests in the hold that
 //! puts it to sleep.  So the test sees the line, or the wakeup finds the sleeper.
 //!
@@ -376,6 +381,8 @@ const RUB_OUT: &[u8] = b"\x08 \x08";
 struct Input {
     line: Line,
     echoes: Echoes,
+    /// Whether a call of [`receive`] is at work, and nothing is to be read before it ends.
+    is_receiving: bool,
     /// The note group that gets the note, or 0 for none.  No group has the number of
     /// one that is gone, so a note to that gets to nobody.
     group: usize,
@@ -383,7 +390,12 @@ struct Input {
 
 impl Input {
     const fn new() -> Input {
-        Input { line: Line::new(), echoes: Echoes::new(), group: 0 }
+        Input { line: Line::new(), echoes: Echoes::new(), is_receiving: false, group: 0 }
+    }
+
+    /// Whether there is something to read.
+    fn is_ready(&self) -> bool {
+        !self.is_receiving && self.line.is_ready()
     }
 }
 
@@ -401,41 +413,56 @@ static READERS: QLock<()> = QLock::new(());
 /// done after everything else when this returns.  The module's documentation says in
 /// what order things are done, and how long it takes.
 pub fn receive(next: impl Fn() -> Option<u8>) {
-    INPUT.with_leaf(|input| input.echoes.start());
-    loop {
+    INPUT.with_leaf(|input| {
+        input.echoes.start();
+        input.is_receiving = true;
+    });
+    let mut interrupted = None;
+    let is_ready = loop {
         while let Some(b) = next() {
-            input(b);
+            if let Some(group) = input(b)
+                && let Some(before) = interrupted.replace(group)
+                && before != group
+            {
+                note::post_to_group(before, &note::INTERRUPT);
+            }
         }
-        match INPUT.with_leaf(|input| input.echoes.pop()) {
-            None => return,
+        let (echo, is_ready) = INPUT.with_leaf(|input| {
+            let echo = input.echoes.pop();
+            input.is_receiving = echo.is_some();
+            (echo, input.is_ready())
+        });
+        match echo {
+            None => break is_ready,
             Some(Echo::Nothing) => {}
             Some(Echo::Byte(b)) => write_bytes(&[b]),
             Some(Echo::Control(b)) => write_bytes(&[b'^', b + b'@']),
             Some(Echo::RubOut(_)) => write_bytes(RUB_OUT),
         }
+    };
+    if is_ready {
+        READABLE.wakeup();
+    }
+    if let Some(group) = interrupted {
+        note::post_to_group(group, &note::INTERRUPT);
     }
 }
 
-/// Do what the byte `b` does, and leave its echo to be written.
+/// Do what the byte `b` does, and leave its echo to be written.  When it is the interrupt key
+/// this gives the group that is to have the note.
 ///
 /// The reset keys work whether or not anybody reads the input and in every mode, and
 /// they are input too.
-fn input(b: u8) {
+fn input(b: u8) -> Option<usize> {
     watch_for_reset(b);
-    let (effect, group) = INPUT.with_leaf(|input| {
+    INPUT.with_leaf(|input| {
         let effect = input.line.input(b);
         input.echoes.push(effect.echo);
         if effect.is_interrupt {
             input.echoes.push(Echo::Byte(b'\n'));
         }
-        (effect, input.group)
-    });
-    if effect.is_ready {
-        READABLE.wakeup();
-    }
-    if effect.is_interrupt {
-        note::post_to_group(group, &note::INTERRUPT);
-    }
+        effect.is_interrupt.then_some(input.group)
+    })
 }
 
 /// Read into `buf` what [`Line::take`] gives, sleeping until there is something: a
@@ -451,10 +478,11 @@ pub fn read(buf: &mut [u8]) -> crate::Result<usize> {
     READERS.with_interruptible(|_| {
         loop {
             crate::proc::check_interrupted()?;
-            if let Some(len) = INPUT.with_leaf(|input| input.line.take(buf)) {
+            let take = |input: &mut Input| input.is_ready().then(|| input.line.take(buf))?;
+            if let Some(len) = INPUT.with_leaf(take) {
                 return Ok(len);
             }
-            READABLE.sleep(|| INPUT.with_leaf(|input| input.line.is_ready()))?;
+            READABLE.sleep(|| INPUT.with_leaf(|input| input.is_ready()))?;
         }
     })
 }
@@ -502,6 +530,15 @@ pub(crate) mod tests {
     pub(crate) fn type_keys(keys: &[u8]) {
         let left = std::cell::RefCell::new(keys.iter().copied());
         receive(|| left.borrow_mut().next());
+    }
+
+    /// Type the interrupt key twice, and call `look` before each piece of its echo.
+    pub(crate) fn press_interrupt_key(look: impl Fn()) {
+        let keys = std::cell::RefCell::new(b"line\x03\x03".iter().copied());
+        receive(|| {
+            look();
+            keys.borrow_mut().next()
+        });
     }
 
     /// Whether a reader has the turn.
@@ -671,6 +708,25 @@ pub(crate) mod tests {
         fn getb(&self) -> Option<u8> {
             PASTED.lock().unwrap().fifo.pop_front()
         }
+    }
+
+    /// Another CPU finds nothing to read before the echo is out, though the line is whole.
+    #[test]
+    fn a_line_is_read_after_its_echo() {
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        reset();
+        let is_ready = || on_test_cpu(1, || INPUT.with_leaf(|input| input.is_ready()));
+        let keys = std::cell::RefCell::new(b"ab\n".iter().copied());
+        let looks = std::cell::Cell::new(0);
+        receive(|| {
+            assert!(!is_ready());
+            looks.set(looks.get() + 1);
+            keys.borrow_mut().next()
+        });
+        assert!(looks.get() > 4, "there was no echo");
+        assert!(is_ready());
+        reset();
     }
 
     /// A paste as fast as the line carries it is all input, though its newlines take

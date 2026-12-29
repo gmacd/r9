@@ -34,7 +34,7 @@ fn expect(is_right: bool, what: &str) {
 
 /// Make the segment `name` with `size` bytes, and return the descriptor whose close
 /// removes it.
-fn make(name: &str, size: usize) -> u64 {
+pub(super) fn make(name: &str, size: usize) -> u64 {
     let dir = format!("#g/{name}");
     let made = libr9::create(&dir, libr9::OREAD | libr9::ORCLOSE, libr9::DMDIR);
     let ctl = libr9::open(&format!("{dir}/ctl"), libr9::OWRITE);
@@ -48,7 +48,7 @@ fn make(name: &str, size: usize) -> u64 {
 }
 
 /// Attach the segment `name`, opened with `mode`.
-fn attach(name: &str, mode: u64) -> Option<*mut u8> {
+pub(super) fn attach(name: &str, mode: u64) -> Option<*mut u8> {
     let fd = libr9::open(&format!("#g/{name}/data"), mode)?;
     let at = libr9::segattach(fd);
     shut(fd);
@@ -56,7 +56,7 @@ fn attach(name: &str, mode: u64) -> Option<*mut u8> {
 }
 
 /// Close `fd`, which is open.
-fn shut(fd: u64) {
+pub(super) fn shut(fd: u64) {
     expect(libr9::close(fd), "a close failed");
 }
 

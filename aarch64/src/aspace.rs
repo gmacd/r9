@@ -39,6 +39,7 @@
 //! or that it has none: disabling the TTBR0 walks leaves the translations they cached in the
 //! TLB, and a kernel process must not inherit the previous process's user pages.  So the TLB is
 //! flushed whenever a root that was loaded gives way, to another or to none, and only then.
+//! That is this CPU's TLB alone, since no other walks a table because this one did.
 //! A function changes only what its own CPU has loaded, so before a space is freed no other
 //! may have it loaded: each CPU unloads it after the switch away from its process, and
 //! [`port::proc::uproc_loaded`] before the process it makes can run elsewhere.
@@ -665,12 +666,34 @@ fn own_page(va: usize) -> Owned {
     Owned::Yes
 }
 
+/// Check that nothing is left of the translation of the page at `va` of `space` once that is
+/// unmapped and another mapped in its place: with the space loaded all along, a
+/// read finds the zeros of the new page, not what the old one held.
+fn selftest_unmap(space: AddrSpace, va: usize) {
+    let perms = port::segment::Perms::of(port::segment::Kind::Data);
+    let status = port::arch::splhi();
+    port::arch::aspace_switch(space);
+    // SAFETY: interrupts are masked, so the space stays loaded, and it has the page at `va`,
+    // which nothing else uses, at each access.
+    let (old, new) = unsafe {
+        let old = (va as *const u8).read_volatile();
+        let mapped = port::arch::aspace_unmap(space, va, PAGE_SIZE_4K)
+            && aspace_map(space, va, PAGE_SIZE_4K, perms);
+        assert!(mapped, "fork: self-test failed: cannot replace a page");
+        (old, (va as *const u8).read_volatile())
+    };
+    port::arch::aspace_kernel();
+    port::arch::splx(status);
+    assert!(old != 0 && new == 0, "fork: self-test failed: {new} in a new page, {old} in the old");
+}
+
 /// The self-test of the pages that forks leave in several spaces.  Two forks fail part way:
 /// one at a page that is in as many spaces as can be counted, and one at a page that the
 /// child has mapped already.  Each time the parent then takes every page over, which it can
 /// only when the fork gave back all it counted.  After a fork that does not fail, the first
-/// to write a page gets a copy and the last takes the page over.  At the end all memory is
-/// back.  Then it prints `fork: self-test ok`.
+/// to write a page gets a copy and the last takes the page over.  Then a page is
+/// [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
+/// `fork: self-test ok`.
 ///
 /// A handful of pages is all it needs, whatever memory the machine has.
 pub fn selftest() {
@@ -728,6 +751,7 @@ pub fn selftest() {
     aspace_free(child);
     selftest_write(parent, 0, 1);
     taken_over("a child ended");
+    selftest_unmap(parent, BASE);
     aspace_free(parent);
 
     let left = pagealloc::usage_bytes().0;

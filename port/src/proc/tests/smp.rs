@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::arch::IntrStatus;
-use crate::arch::{at_each_release, at_next_switch, on_test_cpu, preempt_after, splhi, splx};
+use crate::arch::{
+    at_each_release, at_next_switch, on_test_cpu, preempt_after, splhi, splx, take_test_interrupts,
+};
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, sleep_ms_uninterrupted, timer_tick};
 use std::cell::Cell;
@@ -414,23 +416,219 @@ fn a_slice_is_counted_from_its_own_pick() {
     }
 }
 
-/// A wake cuts short the process of the CPU that it happens on, and of no other.
+/// The interrupts that each CPU has been sent since the last look.
+fn calls() -> [usize; MAX_CPUS] {
+    core::array::from_fn(take_test_interrupts)
+}
+
+/// Have the CPUs `cpus` find nothing to run.
+fn idle_on(cpus: impl IntoIterator<Item = usize>) {
+    cpus.into_iter().for_each(|cpu| on_test_cpu(cpu, || assert_eq!(pick_next(), None)));
+}
+
+/// Each process that comes calls one idle CPU, and another one than the last.  When all are
+/// called no more are, and a CPU that has not looked at the queue yet never is.
 #[test]
-fn a_wake_cuts_short_its_own_cpu_only() {
+fn each_new_process_calls_another_idle_cpu() {
     let _guard = setup();
-    let [first, second, waiter] = ["first", "second", "waiter"].map(|name| kproc(name, noop, 0));
-    assert_eq!(pick_next(), Some(first));
-    use_up_slice();
-    assert_eq!(pick_next(), Some(second));
-    use_up_slice();
-    assert_eq!(pick_next(), Some(waiter));
-    assert_eq!(sleep_and_pick(waiter), Some(first));
-    on_test_cpu(1, || {
-        assert_eq!(pick_next(), Some(second));
-        wake(waiter);
-        assert!(mach().preempt_due.load(Ordering::Relaxed));
+    run_new("maker");
+    idle_on([1, 3]);
+    assert_eq!(calls(), [0; MAX_CPUS]);
+    let first = kproc("first", noop, 0);
+    assert_eq!(calls(), [0, 1, 0, 0]);
+    let second = kproc("second", noop, 0);
+    assert_eq!(calls(), [0, 0, 0, 1]);
+    kproc("third", noop, 0);
+    assert_eq!(calls(), [0; MAX_CPUS]);
+    assert_eq!(on_test_cpu(3, pick_next), Some(first));
+    assert_eq!(on_test_cpu(1, pick_next), Some(second));
+}
+
+/// An interrupt handler that ends the wait of its own CPU needs no interrupt for the first
+/// process that it wakes, and one for the next.
+#[test]
+fn an_idle_cpu_calls_itself_first() {
+    let _guard = setup();
+    idle_on([1, 2]);
+    on_test_cpu(2, || {
+        let first = kproc("first", noop, 0);
+        assert_eq!(calls(), [0; MAX_CPUS]);
+        kproc("second", noop, 0);
+        assert_eq!(calls(), [0, 1, 0, 0]);
+        assert_eq!(pick_next(), Some(first));
     });
-    assert!(!mach().preempt_due.load(Ordering::Relaxed));
+}
+
+/// A CPU that is called and finds nothing, or that finds a process before it is called, can be
+/// called again only once it idles again.
+#[test]
+fn a_called_cpu_idles_again() {
+    let _guard = setup();
+    let maker = run_new("maker");
+    idle_on([1]);
+    let first = kproc("first", noop, 0);
+    assert_eq!(calls(), [0, 1, 0, 0]);
+    on_test_cpu(2, || assert_eq!(pick_next(), Some(first), "it comes first"));
+    idle_on([1]);
+    let second = kproc("second", noop, 0);
+    assert_eq!(calls(), [0, 1, 0, 0]);
+    assert_eq!(on_test_cpu(1, pick_next), Some(second));
+    kproc("third", noop, 0);
+    assert_eq!((calls(), up()), ([0; MAX_CPUS], Some(maker)), "nobody idles");
+}
+
+/// A process that comes while a CPU looks, wherever that is, is found by the look or the CPU is
+/// called, whose wait then ends at once.
+#[test]
+fn a_look_misses_no_process_that_calls_nobody() {
+    let _guard = setup();
+    let mut stops = 0;
+    for after in 0.. {
+        reset_for_test();
+        let comes = || on_test_cpu(2, || _ = kproc("late", noop, 0));
+        let (is_found, cut) =
+            on_test_cpu(1, || preempt_after(after, comes, || sched::pick_next().is_some()));
+        assert_eq!(calls(), [0, usize::from(!is_found), 0, 0], "stop {after}");
+        if !cut {
+            break;
+        }
+        stops += 1;
+    }
+    assert!(stops > 0);
+}
+
+/// A CPU that finds a process at a look of its own, while another is called for it, idles no more.
+#[test]
+fn a_cpu_that_finds_a_process_is_not_called() {
+    let _guard = setup();
+    run_new("maker");
+    idle_on([1, 2]);
+    let first = kproc("first", noop, 0);
+    assert_eq!(on_test_cpu(2, pick_next), Some(first));
+    kproc("second", noop, 0);
+    assert_eq!(calls(), [0, 1, 0, 0]);
+}
+
+/// A process that its CPU queues once it has switched away calls nobody, since that CPU looks
+/// next: one that yields, and one that another CPU has woken meanwhile.
+#[test]
+fn a_process_queued_by_its_own_cpu_calls_nobody() {
+    let _guard = setup();
+    let pid = run_new("polite");
+    idle_on([1, 2]);
+    yield_now();
+    assert_eq!((pick_next(), calls()), (Some(pid), [0; MAX_CPUS]));
+    at_next_switch(move || on_test_cpu(1, || wake(pid)));
+    with_table(|table| crate::sleep::sleep_process(table, pid, Wait::Uninterrupted, None));
+    sched();
+    assert_eq!(state_of(pid), Some(State::Ready));
+    assert_eq!((pick_next(), calls()), (Some(pid), [0; MAX_CPUS]));
+}
+
+/// When nobody idles, a process that is woken cuts short one that has used up a slice: that of
+/// the CPU that wakes it, or else one on another, which is interrupted.  The next cuts short
+/// another, and none cuts one that has not used up a slice.
+#[test]
+fn a_wake_cuts_short_a_spent_process_on_any_cpu() {
+    let _guard = setup();
+    for here in [0, 1] {
+        reset_for_test();
+        let waiters = ["a", "b", "c"].map(|name| kproc(name, noop, 0));
+        assert_eq!(pick_next(), Some(waiters[0]));
+        assert_eq!(waiters.map(sleep_and_pick), [Some(waiters[1]), Some(waiters[2]), None]);
+        let running = ["busy", "busy", "fresh"].map(|name| kproc(name, noop, 0));
+        for (cpu, pid) in running.into_iter().enumerate() {
+            assert_eq!(on_test_cpu(cpu, pick_next), Some(pid));
+        }
+        for (cpu, pid) in running.into_iter().enumerate().take(2) {
+            on_test_cpu(cpu, use_up_slice);
+            assert_eq!(on_test_cpu(cpu, pick_next), Some(pid));
+        }
+        calls();
+        let is_cut = || [0, 1, 2].map(|cpu| on_test_cpu(cpu, is_cut_short));
+        let wake_on = |cpu, waiter: Pid| on_test_cpu(cpu, || wake(waiter));
+        wake_on(here, waiters[0]);
+        assert_eq!((calls(), is_cut()), ([0; MAX_CPUS], [here == 0, here == 1, false]));
+        wake_on(2, waiters[1]);
+        let called = [usize::from(here == 1), usize::from(here == 0), 0, 0];
+        assert_eq!((calls(), is_cut()), (called, [true, true, false]));
+        wake_on(2, waiters[2]);
+        assert_eq!((calls(), is_cut()), ([0; MAX_CPUS], [true, true, false]));
+        preempt_check();
+        assert_eq!(up(), None);
+        assert_eq!(pick_next(), Some(waiters[0]));
+        assert!(!is_cut_short(), "the next one is not cut short");
+    }
+}
+
+fn is_cut_short() -> bool {
+    mach().preempt_due.load(Ordering::Relaxed)
+}
+
+/// Let time go by on every CPU for `ticks` ticks beside `busy` processes that only compute and
+/// `hogs` that sleep for no time at all just before each tick, and so take all the time there
+/// is.  Give the ticks that each busy one had and each hog.
+fn run_on_all(ticks: u64, busy: usize, hogs: usize) -> [Vec<u64>; 2] {
+    reset_for_test();
+    crate::arch::set_test_monotonic_ns(0);
+    let pids = [(busy, "busy"), (hogs, "hog")]
+        .map(|(count, name)| (0..count).map(|_| kproc(name, noop, 0)).collect::<Vec<_>>());
+    let mut had = [0; NPROC + 1];
+    (0..MAX_CPUS).for_each(|cpu| _ = on_test_cpu(cpu, pick_next));
+    for now in (1..=ticks).map(|ticks| ticks * TICK_NS) {
+        for cpu in 0..MAX_CPUS {
+            on_test_cpu(cpu, || {
+                let pid = up().expect("no cpu idles");
+                had[pid] += 1;
+                if pids[1].contains(&pid) {
+                    sleep_and_pick(pid);
+                    wake(pid);
+                }
+                tick(now);
+            });
+        }
+        for cpu in (0..MAX_CPUS).filter(|&cpu| take_test_interrupts(cpu) > 0) {
+            on_test_cpu(cpu, || {
+                preempt_check();
+                if up().is_none() {
+                    pick_next();
+                }
+            });
+        }
+    }
+    crate::arch::set_test_monotonic_ns(0);
+    pids.map(|pids| pids.into_iter().map(|pid| had[pid]).collect())
+}
+
+/// Programs that only compute get as much as each other on all CPUs.
+#[test]
+fn busy_processes_share_all_cpus() {
+    let _guard = setup();
+    for busy in [4, 5, 9, 30] {
+        let [had, _] = run_on_all(1200, busy, 0);
+        let (least, most) = (had.iter().min().unwrap(), had.iter().max().unwrap());
+        assert!(most - least <= 3 * SLICE_TICKS, "{had:?}");
+        assert_eq!(had.iter().sum::<u64>(), 1200 * MAX_CPUS as u64);
+    }
+}
+
+/// When others would take all CPUs, those that compute get a slice of one CPU in every
+/// [`PATIENCE_NS`](sched::PATIENCE_NS), each in its turn, and the others get the rest.  A slice
+/// begins just before a tick here, so only one tick of it is whole.
+#[test]
+fn busy_processes_and_others_starve_nobody_on_all_cpus() {
+    let _guard = setup();
+    let ticks = 2400;
+    let slices = ticks * TICK_NS / (sched::PATIENCE_NS + 3 * TICK_NS);
+    for busy in [1, 3, 10] {
+        let [had, others] = run_on_all(ticks, busy, 6);
+        let expected = slices / busy as u64 - 1;
+        assert!(had.iter().all(|&had| had >= expected), "{expected}: {had:?}");
+        let most = had.iter().sum::<u64>();
+        assert!(most <= ticks * MAX_CPUS as u64 / 10, "the busy ones had {most}");
+        let (least, most) = (others.iter().min().unwrap(), others.iter().max().unwrap());
+        assert!(most - least <= most / 10, "{others:?}");
+    }
 }
 
 /// A process that is ready before it has switched away goes where it would have gone then:
@@ -522,6 +720,66 @@ fn threads_switch_many_processes() {
     assert!(switches > RUNS, "only {switches} switches");
 }
 
+/// Every CPU is a thread that waits, when it finds nothing to run, until it is called, as one that
+/// idles does with no tick coming.  The processes hand a few pieces of work around, fewer than
+/// there are CPUs, and one without any sleeps until another gives it some.  So some CPU idles
+/// most of the time, and a wake that is lost stops them all.
+#[test]
+fn threads_idle_until_they_are_called() {
+    const PROCS: usize = 6;
+    const PIECES: usize = 3;
+    static WORK: [AtomicUsize; PROCS] = [const { AtomicUsize::new(0) }; PROCS];
+    let _guard = setup();
+    for pid in 1..=PROCS {
+        WORK[pid - 1].store(usize::from(pid <= PIECES), Ordering::Relaxed);
+        assert_eq!(kproc("worker", noop, 0), pid);
+    }
+    let [done, waits] = [const { AtomicUsize::new(0) }; 2];
+    let is_over = || done.load(Ordering::Relaxed) >= RUNS;
+    // The state of the work changes only in holds of the table lock.
+    let has_work = |pid: Pid| WORK[pid - 1].load(Ordering::Relaxed) > 0;
+    let run = |cpu: usize, pid: Pid| {
+        let is_asleep = with_table(|table| {
+            if !has_work(pid) {
+                crate::sleep::sleep_process(table, pid, Wait::Uninterrupted, None);
+            }
+            !has_work(pid)
+        });
+        if is_asleep {
+            return sched();
+        }
+        let next = (pid + cpu + done.fetch_add(1, Ordering::Relaxed)) % PROCS + 1;
+        with_table(|table| {
+            WORK[pid - 1].fetch_sub(1, Ordering::Relaxed);
+            WORK[next - 1].fetch_add(1, Ordering::Relaxed);
+            crate::sleep::wake_process(table, next);
+        });
+        if next % 2 == 0 { yield_now() } else { use_up_slice() }
+    };
+    std::thread::scope(|scope| {
+        for cpu in 0..MAX_CPUS {
+            let (run, is_over, waits) = (&run, &is_over, &waits);
+            scope.spawn(move || {
+                crate::arch::set_test_cpu_id(cpu);
+                while !is_over() {
+                    if let Some(pid) = pick_next() {
+                        run(cpu, pid);
+                        continue;
+                    }
+                    waits.fetch_add(1, Ordering::Relaxed);
+                    let start = std::time::Instant::now();
+                    while take_test_interrupts(cpu) == 0 && !is_over() {
+                        assert!(start.elapsed().as_secs() < 60, "cpu {cpu} is never called");
+                        std::thread::yield_now();
+                    }
+                }
+                switch_back();
+            });
+        }
+    });
+    assert!(waits.into_inner() > MAX_CPUS, "hardly a cpu idled");
+}
+
 /// Every CPU is a thread whose processes make others, end, sleep and collect, so that the slots
 /// are used again all the time.  After that each process is ready, and on the run queue once, or
 /// asleep, or a zombie that has a parent.
@@ -584,7 +842,7 @@ fn threads_make_and_end_processes() {
         let is_in = |state| table.procs.iter().filter(move |proc| proc.state == state);
         assert_eq!(table.runq.len(), is_in(State::Ready).count());
         assert_eq!(is_in(State::Running).chain(is_in(State::Dead)).count(), 0);
-        assert!(table.procs.iter().all(|proc| !proc.is_on_cpu));
+        assert!(table.procs.iter().all(|proc| proc.cpu.is_none()));
         assert!(is_in(State::Zombie).all(|proc| proc.parent != 0));
     });
 }

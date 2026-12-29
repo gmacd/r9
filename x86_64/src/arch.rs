@@ -61,6 +61,12 @@ pub unsafe extern "Rust" fn arch_idle() {
     panic!("x86_64: idle is not implemented");
 }
 
+/// Interrupt another CPU.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_interrupt_cpu(_cpu: usize) {
+    panic!("x86_64: other cpus are not implemented");
+}
+
 /// The machine's monotonic clock: this machine has no timer yet, so it
 /// reports 0.
 #[unsafe(no_mangle)]

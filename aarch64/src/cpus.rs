@@ -1,4 +1,5 @@
-//! Starting the CPUs that the machine did not boot on.  They take their own ticks and idle.
+//! Starting the CPUs that the machine did not boot on.  They take their own ticks, and run
+//! processes once CPU 0 [lets them](run_processes).
 //!
 //! The CPU that boots has number 0.  The others that the device tree names have the numbers
 //! after it, in the tree's order.  A number is not an affinity, the value of MPIDR_EL1 by
@@ -193,6 +194,12 @@ static AFFINITIES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 /// Whether every CPU that will run is here.
 static ALL_HERE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the other CPUs may run processes.
+static MAY_RUN: AtomicBool = AtomicBool::new(false);
+
+/// SCTLR_EL1 and CPACR_EL1 of CPU 0, which the others must have too.
+static CONTROLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 unsafe extern "C" {
     fn start_others();
     safe fn dnr() -> !;
@@ -205,6 +212,9 @@ unsafe extern "C" {
 pub fn start(dt: &DeviceTree) {
     watchdog::feed();
     AFFINITIES[0].store(affinity(), Ordering::Relaxed);
+    for (control, value) in CONTROLS.iter().zip(controls()) {
+        control.store(value, Ordering::Relaxed);
+    }
     STARTUP.set_translation();
     STARTUP.stacks[0].store(stack_here(), Ordering::Relaxed);
     clean_and_invalidate(kmem::boot_code());
@@ -224,6 +234,17 @@ pub fn start(dt: &DeviceTree) {
     }
     ALL_HERE.store(true, Ordering::Release);
     selftest();
+}
+
+/// Have the other CPUs run processes from now on.  All that the first process needs must be
+/// set up: the store pairs with the load in [`other_main`], so they see it.
+pub fn run_processes() {
+    MAY_RUN.store(true, Ordering::Release);
+}
+
+/// How many CPUs are here, this one included.
+pub fn count() -> usize {
+    1 + ARRIVALS.iter().filter(|arrival| arrival.is_here()).count()
 }
 
 /// Start the CPU `core` with the number `cpu`, and wait until it is here.  The barrier that ends
@@ -288,9 +309,10 @@ extern "C" fn other_main(cpu: usize) -> ! {
     }
     check_cpu(cpu);
     ARRIVALS[cpu].0.store(TESTED, Ordering::Release);
-    loop {
+    while !MAY_RUN.load(Ordering::Acquire) {
         idle();
     }
+    port::proc::scheduler()
 }
 
 /// This CPU's TTBR0_EL1, TTBR1_EL1, TCR_EL1 and MAIR_EL1.
@@ -305,6 +327,19 @@ fn translation() -> [u64; 4] {
         )
     };
     [ttbr0, ttbr1, tcr, mair]
+}
+
+/// This CPU's SCTLR_EL1 and CPACR_EL1.
+fn controls() -> [u64; 2] {
+    let (sctlr, cpacr): (u64, u64);
+    // SAFETY: reading these registers has no side effects.
+    unsafe {
+        asm!(
+            "mrs {}, sctlr_el1", "mrs {}, cpacr_el1", out(reg) sctlr, out(reg) cpacr,
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+    [sctlr, cpacr]
 }
 
 /// The affinity of this CPU.
@@ -323,12 +358,14 @@ fn stack_here() -> u64 {
 
 /// Check that this CPU, which is to have the number `cpu`, is the one that the tree means by it,
 /// has its own [`Mach`](port::mach::Mach), stack and temporary page, translates as the others do,
-/// and takes its ticks, while the others do the same.
+/// has their count, and takes its ticks, while the others do the same.
 fn check_cpu(cpu: usize) {
     assert_eq!((cpu_id(), mach().cpu), (cpu, cpu), "cpus: self-test failed: a wrong number");
     let (here, called) = (affinity(), AFFINITIES[cpu].load(Ordering::Relaxed));
     assert_eq!(here, called, "cpus: self-test failed: another CPU came as cpu {cpu}");
     assert!(STARTUP.is_in_use(), "cpus: self-test failed: cpu {cpu} translates otherwise");
+    let expected = [0, 1].map(|control| CONTROLS[control].load(Ordering::Relaxed));
+    assert_eq!(controls(), expected, "cpus: self-test failed: cpu {cpu} is set up otherwise");
     let stack = stack_here();
     let owner = STARTUP.stacks.iter().position(|top| top.load(Ordering::Relaxed) == stack);
     assert_eq!(owner, Some(cpu), "cpus: self-test failed: cpu {cpu} has a wrong stack");
@@ -337,6 +374,7 @@ fn check_cpu(cpu: usize) {
     let mut round = cpu;
     timer::check_ticks(OVERDUE_LOOKS, || {
         round += MAX_CPUS;
+        timer::check_count_is_shared();
         // SAFETY: the page is this CPU's, and mapped for the length of each call.
         let found = unsafe {
             vm::with_tmp_page(page, |page| page.cast::<usize>().write_volatile(round));
@@ -355,7 +393,7 @@ fn selftest() {
     if let Some((cpu, _)) = here().find(|(_, arrival)| !arrival.is_tested()) {
         panic!("cpus: self-test failed: cpu {cpu} did not finish");
     }
-    println!("cpus: self-test ok, {} run", 1 + here().count());
+    println!("cpus: self-test ok, {} run", count());
 }
 
 #[cfg(test)]

@@ -212,6 +212,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     port::devroot::set_boot(bootfiles::BOOT);
 
     port::proc::kproc("boot", boot_process, 0);
+    cpus::run_processes();
 
     port::proc::scheduler()
 }
@@ -228,7 +229,39 @@ fn boot_process(_arg: usize) {
     aspace::selftest();
     aspace::text_selftest();
     user_selftest();
+    call_selftest();
+    crowd_selftest();
+    speed_selftest();
     boot_init();
+}
+
+/// Make a user process of the program `name` of the boot archive's `bin`, with the console as its
+/// descriptors 0, 1 and 2 and the arguments `args`.
+///
+/// This is not inlined, because what it loads is large for the caller's stack frame.
+#[inline(never)]
+fn boot_program(name: &str, args: &[&[u8]]) -> port::proc::Pid {
+    let image = bootfiles::BOOT;
+    let program = (0..port::bootfs::count(image).unwrap_or(0))
+        .filter_map(|i| port::bootfs::entry(image, i))
+        .find(|(path, _)| path.strip_prefix(b"bin/") == Some(name.as_bytes()))
+        .map(|(_, data)| data);
+    let Some(program) = program else {
+        panic!("{name}: the boot archive holds no bin/{name}");
+    };
+    let loaded = match port::proc::load_image(&program, None, args) {
+        Ok(loaded) => loaded,
+        Err(err) => panic!("{name}: cannot load: {err}"),
+    };
+    port::proc::uproc_loaded(name, loaded, Some(init_fds()))
+}
+
+/// Wait until no process that has ended still gives back memory, before a look at how much is
+/// used.
+fn wait_until_all_ended() {
+    while port::proc::is_any_ending() {
+        port::proc::yield_now();
+    }
 }
 
 /// The descriptor group init starts with: descriptors 0, 1 and 2, the
@@ -250,37 +283,20 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
 /// The message init exits with when a shell asked it to stop.
 const INIT_OK: &str = "init: halt";
 
-/// Load the `bin/init` entry of the boot archive as a user process with
-/// the console as its descriptors 0, 1 and 2 and the one argument `init`,
-/// wait for it to exit, and print the message it exited with: the reason
-/// the process table keeps for it.  When that is [`INIT_OK`], the used bytes
-/// of the page allocator and of the kernel heap must have returned to where
-/// they began: init ends every other process before it exits so, and one that
-/// leaks a page of its fork, or a reference that keeps a Chan, a descriptor
-/// group or a name-space group on the heap, fails the boot check.  The last line
-/// printed says that they have.  An init
-/// that ended in any other way, killed or by a failed check, may leave
-/// children and files behind, so then the one line `init died: <reason>` is
-/// all there is.
-///
-/// This is not inlined, because what it loads is large for the caller's stack frame.
-#[inline(never)]
+/// Load the `bin/init` entry of the boot archive as a user process with the console as its
+/// descriptors 0, 1 and 2 and the one argument `init`, wait for it to exit, and print the message
+/// it exited with: the reason the process table keeps for it.  When that is [`INIT_OK`], the used
+/// bytes of the page allocator and of the kernel heap must have returned to where they began:
+/// init ends every other process before it exits so, and one that leaks a page of its fork, or a
+/// reference that keeps a Chan, a descriptor group or a name-space group on the heap, fails the
+/// boot check.  Some may still give back theirs on other CPUs, which is waited for.  The last
+/// line printed says that all is back.  An init that ended in any other way, killed or by a
+/// failed check, may leave children and files behind, so then the one line `init died: <reason>`
+/// is all there is.
 fn boot_init() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
-    let image = bootfiles::BOOT;
-    let init = (0..port::bootfs::count(image).unwrap_or(0))
-        .filter_map(|i| port::bootfs::entry(image, i))
-        .find(|(path, _)| *path == b"bin/init")
-        .map(|(_, data)| data);
-    let Some(init) = init else {
-        panic!("init: the boot archive holds no bin/init");
-    };
-    let loaded = match port::proc::load_image(&init, None, &[b"init"]) {
-        Ok(loaded) => loaded,
-        Err(err) => panic!("init: cannot load: {err}"),
-    };
-    let pid = port::proc::uproc_loaded("init", loaded, Some(init_fds()));
+    let pid = boot_program("init", &[b"init"]);
     let reason = match port::proc::wait(pid) {
         Ok((_pid, reason)) => reason,
         Err(err) => panic!("init: cannot wait: {err}"),
@@ -290,6 +306,7 @@ fn boot_init() {
         return;
     }
     println!("init: exited: {}", reason.as_str());
+    wait_until_all_ended();
     assert_eq!(
         pagealloc::usage_bytes().0,
         start_used,
@@ -451,39 +468,41 @@ fn selftest_qlock_contender(_arg: usize) {
     });
 }
 
-/// The preempt self-test's flag: the process started after the spinner
-/// raises it, and the spinner, which never yields, watches for it.
+/// The preempt self-test's flag: the process started after the spinners
+/// raises it, and the spinners, which never yield, watch for it.
 static PREEMPT_FLAG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The preempt self-test's record that the spinner saw the flag.
-static PREEMPT_SPUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The preempt self-test's count of the spinners that saw the flag.
+static PREEMPT_SPUN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// How long the preempt self-test's spinner waits for the flag, in
+/// How long each of the preempt self-test's spinners waits for the flag, in
 /// nanoseconds.
 const PREEMPT_BUDGET: u64 = 500_000_000;
 
-/// The preempt self-test: a process spins in a loop that never yields
-/// while another, started after it, sets a flag; the spinner sees the flag
-/// within 500 ms by [`timer::monotonic_ns`], else panics.  The waker runs
-/// only because the tick's reschedule mark preempts the spinner, so the
+/// The preempt self-test: as many processes as there may be CPUs spin in a loop that never yields
+/// while another, started after them, sets a flag; the spinners see the flag
+/// within 500 ms by [`timer::monotonic_ns`], else panic.  The waker is behind them all on
+/// the run queue, so it runs only because the tick's reschedule mark preempts one, and the
 /// test passes only with preemption working, and prints `preempt:
 /// self-test ok`.
 fn preempt_selftest() {
-    let spinner = port::proc::kproc("spinner", selftest_spin, 0);
+    let spinners =
+        [(); port::mach::MAX_CPUS].map(|()| port::proc::kproc("spinner", selftest_spin, 0));
     let waker = port::proc::kproc("waker", selftest_flag, 0);
 
-    while !port::proc::is_dead(spinner) || !port::proc::is_dead(waker) {
+    while !spinners.into_iter().chain([waker]).all(port::proc::is_dead) {
         port::proc::yield_now();
     }
 
-    assert!(
+    assert_eq!(
         PREEMPT_SPUN.load(core::sync::atomic::Ordering::Relaxed),
-        "preempt: self-test failed: spinner never saw the flag"
+        spinners.len(),
+        "preempt: self-test failed: a spinner never saw the flag"
     );
     println!("preempt: self-test ok");
 }
 
-/// The preempt self-test's spinner: spin without yielding until the flag
+/// One of the preempt self-test's spinners: spin without yielding until the flag
 /// is raised, panicking if the budget runs out first, then record that it
 /// saw the flag and return so the process exits.
 fn selftest_spin(_arg: usize) {
@@ -494,10 +513,10 @@ fn selftest_spin(_arg: usize) {
         }
         core::hint::spin_loop();
     }
-    PREEMPT_SPUN.store(true, core::sync::atomic::Ordering::Relaxed);
+    PREEMPT_SPUN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// The preempt self-test's waker: raise the flag the spinner watches, then
+/// The preempt self-test's waker: raise the flag the spinners watch, then
 /// return so the process exits.
 fn selftest_flag(_arg: usize) {
     PREEMPT_FLAG.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -719,21 +738,17 @@ fn user_selftest_proc(
     port::proc::uproc_loaded(name, loaded, fdg)
 }
 
-/// The user self-test: a kernel process makes six user processes from
-/// hand-assembled instructions: one spins forever in EL0 and is seen to be
-/// preempted, as this test runs on while it spins, one calls `exits` with a
-/// message in its data segment that ends at the segment's last byte and the
-/// test checks the parent collects exactly that message, one calls `exits`
-/// with a pointer outside its segments and dies with `sys: bad address`, one
-/// uses an unknown syscall
-/// number and dies with `sys: bad syscall`, one writes to its own text
-/// segment, and one executes an FP instruction, which the trap of FP at EL0
-/// ends.  The test waits for each of the latter five with
-/// [`port::proc::wait`] and checks the reason it dies with, then kills the
-/// spinner through [`port::proc::kill`], which marks it to die at its next
-/// return to EL0, runs [`kill_in_call_selftest`], and checks the used bytes
-/// of the page allocator and the kernel heap returned to where they began.
-/// Then it prints `user: self-test ok`.
+/// The user self-test: a kernel process makes six user processes from hand-assembled
+/// instructions: one spins forever in EL0 while the others run, one calls `exits` with a message
+/// in its data segment that ends at the segment's last byte and the test checks the parent
+/// collects exactly that message, one calls `exits` with a pointer outside its segments and dies
+/// with `sys: bad address`, one uses an unknown syscall number and dies with `sys: bad syscall`,
+/// one writes to its own text segment, and one executes an FP instruction, which the trap of FP
+/// at EL0 ends.  The test waits for each of the latter five with [`port::proc::wait`] and checks
+/// the reason it dies with, then kills the spinner through [`port::proc::kill`], which marks it
+/// to die at its next return to EL0, runs [`kill_in_call_selftest`], and checks the used bytes of
+/// the page allocator and the kernel heap returned to where they began.  Then it prints `user:
+/// self-test ok`.
 fn user_selftest() {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
@@ -794,14 +809,13 @@ fn user_selftest() {
 /// is needed to land inside a lock.
 const KILL_ROUNDS: usize = 8;
 
-/// The kill self-test: user processes are killed while they are switched out
-/// in a system call, and each must end with `killed` and leave no lock held.
-/// One is killed before it first runs, and one asleep in `sleep`.  Then
-/// [`KILL_ROUNDS`] are killed in a loop of `pread`s of the one Chan they all
-/// share, and as many in a loop of failing `exec`s, each after 10 ms, when
-/// the tick has preempted it wherever it was.  Then
-/// [`kill_in_pipe_selftest`] runs.  A lock left held stops the next round, or
-/// init, whose own reads and execs follow.
+/// The kill self-test: user processes are killed while they are switched out in a system call,
+/// and each must end with `killed` and leave no lock held.  One is killed as soon as it is made,
+/// maybe before it first runs, and one asleep in `sleep`.  Then [`KILL_ROUNDS`] are killed in a
+/// loop of `pread`s of the one Chan they all share, and as many in a loop of failing `exec`s,
+/// each after 10 ms, wherever it is then, on another CPU or preempted.  Then
+/// [`kill_in_pipe_selftest`] runs.  A lock left held stops the next round, or init, whose own
+/// reads and execs follow.
 fn kill_in_call_selftest() {
     kill_and_collect(user_selftest_proc("unrun", USER_CODE_SPIN, None, None));
 
@@ -872,3 +886,143 @@ fn collect_killed(pid: port::proc::Pid) {
 }
 
 mod runtime;
+
+/// How many of the last 64 wakes [`call_selftest`] wants to be quick, how many it tries at most,
+/// and the part of a tick that is quick.
+const CALL_QUICK: u32 = 32;
+const CALL_TRIES: usize = 2000;
+const CALL_PART: u64 = 16;
+
+/// The process of the call self-test that is woken: where it sleeps, and the wakes it was given
+/// and has seen.
+static CALL_RENDEZ: port::sleep::Rendez = port::sleep::Rendez::new();
+static CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static ANSWERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The call self-test: a process that is woken while the one that wakes it computes on runs on
+/// another CPU at once, since that is interrupted.  Without the interrupt some CPU would still
+/// find it at its next tick, so half of the last wakes are to take a small part of a tick; any of
+/// them may be slow under an emulator.  Before each, the CPU that the process slept on is given
+/// the time to idle.  On one CPU there is nothing to check.
+fn call_selftest() {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    if cpus::count() == 1 {
+        return;
+    }
+    let called = port::proc::kproc("called", selftest_answer, 0);
+    let quick_ns = timer::tick_period_ns() / CALL_PART;
+    let (mut quick, mut tries) = (0u64, 0);
+    while quick.count_ones() < CALL_QUICK {
+        assert!(tries < CALL_TRIES, "call: self-test failed: too few of {tries} wakes were quick");
+        tries += 1;
+        timer::wait_for(quick_ns, &mut || false);
+        while !CALL_RENDEZ.is_sleeping() {
+            core::hint::spin_loop();
+        }
+        let start = timer::monotonic_ns();
+        CALLS.store(tries, Release);
+        CALL_RENDEZ.wakeup();
+        while ANSWERS.load(Acquire) != tries {
+            core::hint::spin_loop();
+        }
+        quick = quick << 1 | u64::from(timer::monotonic_ns() - start < quick_ns);
+    }
+    CALLS.store(usize::MAX, Release);
+    CALL_RENDEZ.wakeup();
+    while !port::proc::is_dead(called) {
+        port::proc::yield_now();
+    }
+    println!("call: self-test ok, after {tries} wakes");
+}
+
+/// The process of the call self-test that is woken: answer each call until the last.
+fn selftest_answer(_arg: usize) {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let mut seen = 0;
+    while seen != usize::MAX {
+        CALL_RENDEZ.sleep_uninterrupted(|| CALLS.load(Acquire) != seen);
+        seen = CALLS.load(Acquire);
+        ANSWERS.store(seen, Release);
+    }
+}
+
+/// How often [`crowd_selftest`] runs its program at most, on a machine that is so slow
+/// that a CPU gets to do nothing meanwhile.
+const CROWD_TRIES: usize = 5;
+
+/// The crowd self-test: a program has more processes than there are CPUs compute, sleep, fork,
+/// exec, write memory they share and end, all at once, and ends well only if each did it right.
+/// Every CPU must have run some of them, and all memory be given back.  Then it prints how many
+/// CPUs did.
+fn crowd_selftest() {
+    let start_used = pagealloc::usage_bytes().0;
+    let start_heap = allocator::used_bytes();
+    let before = port::mach::user_picks();
+    let ran = || {
+        let picks = port::mach::user_picks();
+        picks.iter().zip(before).filter(|&(&now, before)| now > before).count()
+    };
+    for _ in 0..CROWD_TRIES {
+        let pid = boot_program("selftest", &[b"selftest", b"crowd"]);
+        let (_, reason) = port::proc::wait(pid).expect("the crowd ends");
+        assert!(reason.as_str().is_empty(), "crowd: self-test failed: {}", reason.as_str());
+        if ran() == cpus::count() {
+            break;
+        }
+    }
+    assert_eq!(ran(), cpus::count(), "crowd: self-test failed: a cpu ran no process");
+    wait_until_all_ended();
+    let used = (pagealloc::usage_bytes().0, allocator::used_bytes());
+    assert_eq!(used, (start_used, start_heap), "crowd: self-test failed: memory was lost");
+    println!("crowd: self-test ok, {} cpus ran processes", ran());
+}
+
+/// The processes of [`speed_selftest`], and the turns of a loop that each takes in a round.
+const SPEED_PROCS: usize = 4;
+const SPEED_TURNS: u64 = 10_000_000;
+
+/// How many processes of the speed self-test still compute, and who waits for them.
+static SPEED_LEFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static SPEED_RENDEZ: port::sleep::Rendez = port::sleep::Rendez::new();
+
+/// The speed self-test: print how long four processes that only compute take at once, and how
+/// long one takes for the work of all four, as they would on one CPU.  It checks neither, since
+/// both depend on what else the host of an emulator does.
+fn speed_selftest() {
+    let at_once = compute(SPEED_PROCS, 1);
+    let alone = compute(1, SPEED_PROCS);
+    println!(
+        "speed: 4 processes compute for {} ms on {} cpus, {} ms on one",
+        at_once / 1_000_000,
+        cpus::count(),
+        alone / 1_000_000
+    );
+}
+
+/// How many nanoseconds `procs` processes take, [`SPEED_PROCS`] at most, that each compute for
+/// `rounds` rounds.  They have ended when this returns, so that the next look at how much memory
+/// is used does not find their stacks.
+fn compute(procs: usize, rounds: usize) -> u64 {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    SPEED_LEFT.store(procs, Relaxed);
+    let start = timer::monotonic_ns();
+    let pids: [_; SPEED_PROCS] = core::array::from_fn(|at| {
+        (at < procs).then(|| port::proc::kproc("computer", selftest_compute, rounds))
+    });
+    SPEED_RENDEZ.sleep_uninterrupted(|| SPEED_LEFT.load(Acquire) == 0);
+    let took = timer::monotonic_ns() - start;
+    while !pids.into_iter().flatten().all(port::proc::is_dead) {
+        port::proc::yield_now();
+    }
+    took
+}
+
+/// A process of the speed self-test, which wakes the one that waits if it is the last.
+fn selftest_compute(rounds: usize) {
+    for turn in 0..rounds as u64 * SPEED_TURNS {
+        core::hint::black_box(turn);
+    }
+    if SPEED_LEFT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1 {
+        SPEED_RENDEZ.wakeup();
+    }
+}

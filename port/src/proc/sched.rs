@@ -4,6 +4,7 @@ use crate::arch::{
     AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_free, aspace_kernel, aspace_switch,
     fork_state_free, kstack_release,
 };
+use crate::mach::{MAX_CPUS, mach_of};
 use core::cell::SyncUnsafeCell;
 
 /// How long the processes that have used up their slices may go without [`SHARE_NS`], in
@@ -25,6 +26,11 @@ pub(super) const SHARE_NS: u64 = 10_000_000;
 /// less than that for [`PATIENCE_NS`], the first goes ahead of `fresh` for a whole slice,
 /// and then `fresh` has its turn.  With `n` of them one may have to wait about `n` times
 /// that long.  It may hold a lock, and whoever waits for the lock then waits as long.
+///
+/// All CPUs take from the one queue, and the times are of all CPUs together: what the
+/// processes of `spent` ran is added up wherever they ran.  So [`SHARE_NS`] is what is left to
+/// them of the whole machine when the others would take it all, however many CPUs it has.  A
+/// turn is a process's own, so with several CPUs several have their turns at once.
 pub(crate) struct RunQueue {
     fresh: Ring,
     spent: Ring,
@@ -149,26 +155,53 @@ pub(super) fn start_context(idx: usize, stack: KStackHandle) {
 
 impl Table {
     /// Make the process in the slot `idx`, which is new or was asleep, ready to run, with
-    /// a whole slice.  When the one that runs now on this CPU has used up its own, a
-    /// reschedule is due, so that an interrupt that wakes a process returns to that one.
+    /// a whole slice, and have a CPU [look](Table::call_cpu) for it.  While a CPU is still on its
+    /// stack no other may pick it, so [`leave`] puts it on the run queue, and that CPU looks next.
     pub(crate) fn make_ready(&mut self, idx: usize) {
-        self.procs[idx].is_spent = false;
-        self.enqueue(idx, Place::Fresh);
-        let running = up().and_then(|pid| self.slot_of(pid)).map(|idx| &self.procs[idx]);
-        if running.is_some_and(|proc| proc.state == State::Running && proc.is_spent) {
-            mach().preempt_due.store(true, Ordering::Relaxed);
+        let proc = &mut self.procs[idx];
+        proc.is_spent = false;
+        proc.state = State::Ready;
+        proc.place = Place::Fresh;
+        if proc.cpu.is_none() {
+            self.runq.push(proc.pid, Place::Fresh);
+            self.call_cpu();
         }
     }
 
-    /// Make the process in the slot `idx` ready, and put it on the run queue at `place`.  While
-    /// a CPU is on its stack no other may pick it, so [`leave`] puts it there then.
-    fn enqueue(&mut self, idx: usize, place: Place) {
+    /// Have a CPU look at the run queue, where a process has just come: one that is idle, or
+    /// else one whose process has used up a slice, which is cut short.  Without either, the
+    /// process waits for the next CPU that switches.  Each call takes another CPU, as this ends
+    /// the mark by which it chose one.
+    ///
+    /// This CPU comes first, since it needs no interrupt.  It is idle when an interrupt handler
+    /// calls this, and looks when that returns.  A process here is cut short when an interrupt
+    /// returns to it, which may be the one that called this, or the next tick.
+    fn call_cpu(&mut self) {
+        let here = mach().cpu;
+        let idle = (0..MAX_CPUS).filter(|&cpu| self.is_idle[cpu]).min_by_key(|&cpu| cpu != here);
+        let cpu = if let Some(cpu) = idle {
+            self.is_idle[cpu] = false;
+            cpu
+        } else {
+            let is_cut = |cpu| mach_of(cpu).preempt_due.load(Ordering::Relaxed);
+            let spent = self.procs.iter().filter(|p| p.state == State::Running && p.is_spent);
+            let spent = spent.filter_map(|proc| proc.cpu).filter(|&cpu| !is_cut(cpu));
+            let Some(cpu) = spent.min_by_key(|&cpu| cpu != here) else { return };
+            mach_of(cpu).preempt_due.store(true, Ordering::Relaxed);
+            cpu
+        };
+        if cpu != here {
+            crate::arch::interrupt_cpu(cpu);
+        }
+    }
+
+    /// Make the running process in the slot `idx` ready, for [`leave`] to put on the run queue at
+    /// `place`.
+    fn step_down(&mut self, idx: usize, place: Place) {
         let proc = &mut self.procs[idx];
+        debug_assert!(proc.cpu.is_some());
         proc.state = State::Ready;
         proc.place = place;
-        if !proc.is_on_cpu {
-            self.runq.push(proc.pid, place);
-        }
     }
 
     /// Put the running process, in the slot `idx`, among those that have used up their
@@ -181,7 +214,7 @@ impl Table {
             proc.turn += ran;
             self.runq.count_share(ran, now);
             if proc.turn < SHARE_NS && !yields {
-                self.enqueue(idx, Place::SpentFirst);
+                self.step_down(idx, Place::SpentFirst);
                 return;
             }
         } else if self.runq.spent.len == 0 {
@@ -189,7 +222,7 @@ impl Table {
         }
         proc.is_spent = true;
         proc.turn = 0;
-        self.enqueue(idx, Place::Spent);
+        self.step_down(idx, Place::Spent);
     }
 }
 
@@ -205,7 +238,7 @@ pub fn yield_now() {
     sched();
 }
 
-/// Preempt the running process when the timer tick or [`Table::make_ready`] has marked a
+/// Preempt the running process when the timer tick or a wake, on any CPU, has marked a
 /// reschedule due: requeue the process and switch to this CPU's scheduler.  The
 /// machine calls this from the IRQ return path, after the interrupt
 /// handlers have run and the interrupt is ended at the controller; the
@@ -367,20 +400,26 @@ pub(super) struct Picked {
 /// as one that slept, so nothing cuts that slice short.  A process [`kill`] has marked to die
 /// is picked like any other: it may hold locks in the middle of a system
 /// call, so it runs on to its next return to user mode and ends there.
+///
+/// A CPU that finds the queue empty is marked as idle in the same hold, and loses the mark when
+/// it is [called](Table::call_cpu) or picks a process.
 pub(super) fn pick_next() -> Option<Picked> {
     TABLE.with(|table| {
         let now = crate::arch::monotonic_ns();
-        let (pid, goes_ahead) = table.runq.pop(now)?;
+        let mach = mach();
+        let next = table.runq.pop(now);
+        table.is_idle[mach.cpu] = next.is_none();
+        let (pid, goes_ahead) = next?;
         let idx = table.slot_of(pid).expect("scheduler: queued process missing");
         let proc = &mut table.procs[idx];
-        debug_assert!(proc.state == State::Ready && !proc.is_on_cpu);
+        debug_assert!(proc.state == State::Ready && proc.cpu.is_none());
         proc.state = State::Running;
-        proc.is_on_cpu = true;
+        proc.cpu = Some(mach.cpu);
         proc.is_spent &= !goes_ahead;
         if proc.aspace.is_some() {
             crate::arch::fp_load(&proc.fp);
+            mach.user_picks.fetch_add(1, Ordering::Relaxed);
         }
-        let mach = mach();
         mach.current.store(pid, Ordering::Relaxed);
         mach.preempt_due.store(false, Ordering::Relaxed);
         mach.slice_ticks.store(0, Ordering::Relaxed);
@@ -416,11 +455,13 @@ impl Remains {
 /// loaded here any more.  One that is ready by now goes on the run queue, where any CPU
 /// may pick it, and one that sleeps goes there when it is woken.  So the scheduler does
 /// not look at either again.  Of one that has ended this returns what is left.
+///
+/// This calls no CPU for the one it queues, since this one looks at the queue next.
 fn leave(pid: Pid) -> Option<Remains> {
     TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("scheduler: process missing");
         let proc = &mut table.procs[idx];
-        proc.is_on_cpu = false;
+        proc.cpu = None;
         match proc.state {
             State::Ready => table.runq.push(pid, proc.place),
             State::Dead => {
@@ -472,11 +513,26 @@ pub(super) fn after_switch(pid: Pid, status: IntrStatus) {
     }
 }
 
-/// Run the scheduler loop for this CPU: pick the next ready process, or
-/// idle when there is none.  The idle runs with interrupts masked, as its
-/// contract in [`crate::arch::idle`] says: the wait ends when an interrupt
-/// becomes pending, and the scheduler unmasks after it returns so the
-/// pending handler runs before the next pick, and no wakeup is lost.
+/// Run the scheduler loop for this CPU, which every CPU does: pick the next ready process, or
+/// idle when there is none.
+///
+/// # No process waits while a CPU idles
+///
+/// While a CPU is marked as idle, there are never more processes on the run queue than CPUs that
+/// are about to look at it.  Interrupt handlers may run on such a CPU before it looks.  If they
+/// take long, an idle one takes the process at its next tick.  Each step that changes either
+/// number is in one hold of the table lock:
+/// - A process that is made ready takes the mark of an idle CPU, which then looks.
+/// - One that [`leave`] queues comes with the CPU that it leaves, which looks next.
+/// - A CPU that takes a process has looked.
+/// - One is marked only when the queue is empty.
+///
+/// A CPU whose mark is taken does look.  Interrupts are masked from before it looks and is marked
+/// until its wait is over, so the interrupt that it is sent, which comes after the mark, is
+/// pending or yet to come when it waits.  Either ends the wait, as [`crate::arch::idle`] says.
+/// Then the scheduler unmasks, the handler runs, and the CPU looks again.  It waits for the
+/// lock until whoever took its mark has released it, with the process on the queue.  An interrupt
+/// that comes when it has found a process already does nothing.
 ///
 /// The address space follows the process: switching to one that has a user
 /// address space loads it, and after the switch back the machine's user-address
