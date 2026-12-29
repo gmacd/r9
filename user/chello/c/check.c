@@ -70,6 +70,27 @@ static void check_memory(void)
 			CHECK(grown[at] == i);
 		free(grown);
 	}
+	/* A list that grows by an entry at a time, with other blocks made meanwhile, hardly moves. */
+	grown = NULL;
+	for (int i = 0, moves = 0; i < 4000; i++) {
+		unsigned char *longer = realloc(grown, (size_t)i * 24 + 24);
+
+		CHECK(longer != NULL);
+		moves += longer != grown;
+		grown = longer;
+		memset(grown + i * 24, i % 251, 24);
+		if (i % 400 == 0)
+			blocks[i / 400] = malloc(40);
+		CHECK(i < 3999 || moves < 40);
+	}
+	CHECK(realloc(grown, SIZE_MAX) == NULL && realloc(grown, SIZE_MAX / 2) == NULL);
+	for (int at = 0; at < 4000 * 24; at++)
+		CHECK(grown[at] == at / 24 % 251);
+	grown = realloc(grown, 48);
+	CHECK(grown != NULL && grown[23] == 0 && grown[47] == 1);
+	free(grown);
+	for (int i = 0; i < 10; i++)
+		free(blocks[i]);
 	grown = calloc(300, 7);
 	CHECK(grown != NULL);
 	for (int at = 0; at < 2100; at++)
@@ -142,7 +163,19 @@ static void check_files(void)
 	CHECK(rename("/tmp/chello/b", "/tmp/chello/b") == 0);
 	CHECK(mkdir("/tmp/chello/d", 0755) == 0 && rename("/tmp/chello/b", "/tmp/chello/d") == -1);
 	CHECK(errno == EISDIR && remove("/tmp/chello/d") == 0);
-	CHECK(fopen("/tmp/chello/b~", "rb") == NULL);
+	CHECK(fopen("/tmp/chello/b.~old", "rb") == NULL);
+	/* What a rename that was cut short leaves is in nobody's way. */
+	for (int i = 0; i < 2; i++) {
+		file = fopen("/tmp/chello/b.~old", "w");
+		CHECK(file != NULL && fclose(file) == 0);
+		file = fopen("/tmp/chello/a", "w");
+		CHECK(file != NULL && fputs("new", file) >= 0 && fclose(file) == 0);
+		CHECK(rename("/tmp/chello/a", "/tmp/chello/b") == 0);
+		CHECK(fopen("/tmp/chello/b.~old", "rb") == NULL);
+		file = fopen("/tmp/chello/b", "rb");
+		CHECK(file != NULL && fread(got, 1, sizeof got, file) == 3 && got[0] == 'n');
+		CHECK(fclose(file) == 0 && (i == 1 || remove("/tmp/chello/b") == 0));
+	}
 
 	file = fopen("/tmp/chello/c", "w");
 	CHECK(file != NULL && fputs("kept", file) >= 0 && fflush(NULL) == 0);

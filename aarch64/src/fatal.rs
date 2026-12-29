@@ -1,5 +1,6 @@
 //! What a CPU does that can't go on, after a panic or a trap that nothing handles: stop the
-//! other CPUs, print why, and wait for the reset keys.
+//! other CPUs, print why, stop the devices that would go on by themselves, and wait for the
+//! reset keys.
 //!
 //! The first CPU to come here prints.  Any other stops without a word, though it may hold
 //! locks.  A CPU that comes here twice has failed while it did all this.  It prints why that
@@ -132,6 +133,7 @@ pub fn die(message: fmt::Arguments<'_>) -> ! {
             }
             port::devcons::seize(wait);
             println!("{message}");
+            stop_devices();
             devcons::wait_for_reset()
         }
         Claim::Again => {
@@ -141,6 +143,13 @@ pub fn die(message: fmt::Arguments<'_>) -> ! {
         }
         Claim::Stop => stop(),
     }
+}
+
+/// Stop the devices that would go on using memory or making sound.  This takes no lock, and
+/// allocates nothing.
+fn stop_devices() {
+    crate::usb::stop(crate::usb::End::Now);
+    crate::hdmi::silence();
 }
 
 /// Wait until `done` gives true, for [`WAIT_NS`] at most, or not at all without a clock.

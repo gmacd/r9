@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 disktable = { path = "../lib/disktable" }
 ninep = { path = "../lib/ninep" }
+usb = { path = "../lib/usb" }

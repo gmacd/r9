@@ -17,3 +17,5 @@ This folder contains test files for the devicetree code in the fdt module.  Each
 - test8.dtb: A small tree whose CPUs have two-cell affinities, a boot CPU that is
   not the first, and every kind of enable-method, status and cpu-release-addr
   that the code that starts CPUs tells apart.  Written for these tests
+- test9.dtb: The interrupt controller and the PCI host of QEMU 10.2.1's `virt`
+  machine with gic-version=2, cut from the tree that QEMU gives

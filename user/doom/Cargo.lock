@@ -22,9 +22,14 @@ name = "doom"
 version = "0.1.0"
 dependencies = [
  "cbuild",
+ "doomport",
  "libc",
  "libr9",
 ]
+
+[[package]]
+name = "doomport"
+version = "0.1.0"
 
 [[package]]
 name = "heap"

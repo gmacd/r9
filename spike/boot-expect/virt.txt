@@ -1,6 +1,10 @@
+!!the keyboard isn't quiet
+!!doesn't refuse a descriptor
+!!configuration is odd
 main9: started
 gic: self-test ok
 timer: self-test ok
+usb: xhci 1.00 on pci, 64 slots, 8 ports
 cpu 1: up
 cpu 2: up
 cpu 3: up
@@ -19,6 +23,7 @@ call: self-test ok
 memory: self-test ok
 crowd: self-test ok, 4 cpus ran processes
 speed: 4 processes compute for
+usb: 10000 commands ok, each by an interrupt
 init: starting rc
 selftest: hello
 cat: stdin: bad file descriptor
@@ -124,7 +129,11 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
+0c.03.30 1b36/000d
+input: ok
 disk: none
+, a keyboard
+usb: ok
 fbtext: ok
 fbflip: 30 frames
 flip: ok
@@ -147,10 +156,22 @@ xy\0010 \0010
 cons: type vw, backspace and return
 vw\0010 \0010
 cons: raw mode ok
+typed
+cons: type half and return
+half
+cons: type the digits and return in raw mode
+^C
+input: typing ok
 cons: type gone and ^C
 gone^C
 cons: interrupt ok
 selftest: ok
+usb: unplug 1
+usb: plug 200 high
+usb: 200 unplugs ok
+usb: input ok
+qwerty
+keys
 pipeline 1
 script a b
 x is mine

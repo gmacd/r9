@@ -24,6 +24,7 @@ pub fn check_typing() {
     check_line();
     check_end_of_file();
     check_raw();
+    input::check_typing();
     check_interrupt_key();
 }
 

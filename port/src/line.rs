@@ -59,6 +59,17 @@ pub enum Echo {
     RubOut(usize),
 }
 
+/// Who types.  The two edit one line, but what one typed just before says nothing about
+/// what the other types.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    Uart,
+    Keyboard,
+}
+
+/// How many of [`Source`] there are.
+pub const SOURCES: usize = 2;
+
 /// What is to be done for a byte typed, but for the reset keys, which are not the
 /// discipline's.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,10 +98,21 @@ pub struct Line {
     end: usize,
     /// How many hold the console raw.
     raw: usize,
-    /// The byte before was a carriage return that completed a line.
-    is_after_return: bool,
-    /// The character before was refused, and any more bytes of it are too.
+    /// What each source typed just before.
+    before: [Before; SOURCES],
+}
+
+/// What the byte before says about the next of the same source.
+#[derive(Clone, Copy)]
+struct Before {
+    /// It was a carriage return that completed a line.
+    is_return: bool,
+    /// Its character was refused, and any more bytes of it are too.
     is_refused: bool,
+}
+
+impl Before {
+    const NOTHING: Before = Before { is_return: false, is_refused: false };
 }
 
 impl Line {
@@ -102,8 +124,7 @@ impl Line {
             ready: 0,
             end: 0,
             raw: 0,
-            is_after_return: false,
-            is_refused: false,
+            before: [Before::NOTHING; SOURCES],
         }
     }
 
@@ -133,7 +154,7 @@ impl Line {
         self.end = self.end.wrapping_add(1);
     }
 
-    /// Do what the byte `b`, just typed, does.
+    /// Do what the byte `b`, just typed at `source`, does.
     ///
     /// A carriage return is a newline, and a newline that comes right after one is part
     /// of it, for a terminal that sends both.  The price is that a `^J` typed as the very
@@ -141,17 +162,18 @@ impl Line {
     ///
     /// A character there is no room for is dropped, whole when it has more bytes than
     /// one.  One that is taken leaves room for what completes its line, so that always
-    /// can be.
-    pub fn input(&mut self, b: u8) -> Effect {
-        let is_after_return = core::mem::take(&mut self.is_after_return);
-        let is_refused = core::mem::take(&mut self.is_refused) && is_continuation(b);
+    /// can be.  One of several bytes that is taken can still lose its end, when the other
+    /// source fills the line in between.
+    pub fn input(&mut self, source: Source, b: u8) -> Effect {
+        let before = core::mem::replace(&mut self.before[source as usize], Before::NOTHING);
+        let is_refused = before.is_refused && is_continuation(b);
         if self.raw > 0 {
             return self.complete(Slot::Byte(b), Echo::Nothing);
         }
         match b {
-            b'\n' if is_after_return => Effect::NOTHING,
+            b'\n' if before.is_return => Effect::NOTHING,
             b'\n' | b'\r' => {
-                self.is_after_return = b == b'\r';
+                self.before[source as usize].is_return = b == b'\r';
                 self.complete(Slot::Byte(b'\n'), Echo::Byte(b'\n'))
             }
             BACKSPACE | DELETE if self.pending() > 0 => {
@@ -172,7 +194,7 @@ impl Line {
                 Effect { echo: Echo::Control(b), is_interrupt: true }
             }
             _ if is_refused || !self.takes(char_len(b)) => {
-                self.is_refused = true;
+                self.before[source as usize].is_refused = true;
                 Effect::NOTHING
             }
             _ => {
@@ -241,8 +263,7 @@ impl Line {
     /// this returns whether there was one.  What was typed before it says nothing about
     /// what is typed after.
     pub fn hold_raw(&mut self) -> bool {
-        self.is_after_return = false;
-        self.is_refused = false;
+        self.before = [Before::NOTHING; SOURCES];
         self.raw += 1;
         let had_pending = self.pending() > 0;
         self.ready = self.end;
@@ -293,7 +314,7 @@ mod tests {
         let mut shown = Vec::new();
         for &b in bytes {
             let ready = line.ready;
-            let effect = line.input(b);
+            let effect = line.input(Source::Uart, b);
             match effect.echo {
                 Echo::Nothing => {}
                 Echo::Byte(b) => shown.push(b),
@@ -356,7 +377,7 @@ mod tests {
             typed(&mut line, b"a");
             typed(&mut line, stray);
             for _ in stray {
-                assert_eq!(line.input(DELETE).echo, Echo::RubOut(1));
+                assert_eq!(line.input(Source::Uart, DELETE).echo, Echo::RubOut(1));
             }
             assert_eq!(typed(&mut line, b"\x7f\x7f"), "<");
         }
@@ -502,7 +523,7 @@ mod tests {
             for _ in 0..next(600) {
                 let key = keys[if next(8) == 0 && round % 2 == 0 { next(9) } else { next(6) }];
                 for &b in key.as_bytes() {
-                    match line.input(b).echo {
+                    match line.input(Source::Uart, b).echo {
                         Echo::Nothing => {}
                         Echo::Byte(b) => screen.push(b),
                         Echo::Control(b) => screen.extend([b'^', b + b'@']),

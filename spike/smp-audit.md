@@ -27,7 +27,8 @@ The rules:
 | First | Then, inside it |
 |---|---|
 | `qlock` (the inside of each `QLock`) | `procs` |
-| `procs` | in a condition: `pipe`, `session`, `input`, `virtio-blk`, `sd events` |
+| `procs` | in a condition: `pipe`, `session`, `input`, `virtio-blk`, `sd events`, `xhci`, `keyboard`, `mouse`, `audio` |
+| `hdmi` | `audio`; `procs`, to wake the writer; `cons`, when it prints |
 | `procs` | in the making of a process: `kstack_slots`, `kstack_stacks`, `kernel_pagetable`, `page_alloc` |
 | `session` | `fid` |
 | `srv` | `chan` |
@@ -59,7 +60,7 @@ Sleeping locks inside each other:
 |---|---|---|---|
 | `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack |
 | `texts` | the table of shared texts | no | a walk; leaf |
-| `input` | the console's line and its echo | yes | one byte; leaf |
+| `input` | the console's line and its echo | yes | one byte or character; leaf |
 | `cons` | the UART's output | yes | one print, at the speed of the line |
 | `boot` | the slice of the archive | no | a copy of the slice; leaf |
 | `srv`, `segments`, `mnt` | tables of names | no | a walk |
@@ -78,6 +79,11 @@ Sleeping locks inside each other:
 | `fork_states` | registers for a child | no | a copy; leaf |
 | `gic` | the enabling of an interrupt, with its handler | no | a few registers |
 | `rp1` | interrupts of the RP1 | yes | a few registers |
+| `xhci` | a controller's rings, ports and devices | yes | the events that wait; leaf |
+| `keyboard`, `mouse` | what waits in `#i` | no | a message; leaf |
+| `audio` | the samples that wait, and the volume | yes | a copy of 256 frames; leaf |
+| `hdmi` | which period of the ring is next | yes | the periods that were played: 4 at most |
+| `usb vectors`, `usb stopped`, `usb memory` | a controller's start and its end | no | a few words |
 | `selftest` | a self-test's note | no | leaf |
 
 `MAILBOX` is the only plain `Lock`. Only boot asks the mailbox, on CPU 0 and not from a handler, so nobody waits
@@ -115,7 +121,7 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `INTERFACES` | each CPU writes its own before it is ever marked idle, and is called only after |
 | `RINGS` | the lock of the pipe |
 | `NEXT_PATH`, `NEXT_INSTANCE`, `NEXT_NUMBER`, `next_fid`, `next_free_device_va` | a number is only to be new, so one atomic step is enough |
-| `RESET_KEYS` | a load and a store: right for one caller of `receive`, see below |
+| the reset keys | a load and a store: each source has its own, and one call at a time |
 | `Rendez` | touched only under `procs`, but for `is_sleeping`, which is for self-tests |
 | `DISPLAY.taken`, `FLIPPED` | one flip at a time, by the lock of the framebuffer; release and acquire |
 | riscv64 and x86-64 `static mut` | one CPU runs there |
@@ -190,20 +196,17 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 | Each interrupt on each CPU took the `gic` lock. On an overloaded host QEMU's CPUs then did little but hand it over, for up to 3 s | `irq` looks the handler up without a lock | a stress run, once in 200 boots |
 | ^T ^T r could wait for good while other CPUs print | `flush` has a limit | a host test |
 
-## What the merge of M13 must keep
+## The merge of M13 and M14
 
-- **One caller of `devcons::receive` at a time.** The UART and the keyboard are two. With two at once:
-  - CPU 0 has taken a byte and begins its echo; CPU 1 begins one too, and the first echo is lost.
-  - The first to end says that nobody receives, so a line can be read before its echo is out.
-  - `^T` from one and `r` from the other make a reset.
-
-  So put one queue in front, or a lock around the call. If a handler is one of the callers, that must be an
-  `IrqLock`, and it is then held for a print; a queue that one of them empties is better.
-- What a handler shares with a process is under an `IrqLock`; the wake comes after the hold.
-- Memory that is used uncached is allocated before the other CPUs start.
-- A process that boot makes runs only after `cpus::run_processes`.
-- `set_uart` is only for boot, and so is the mailbox.
-- A live device's interrupt is masked, not disabled.
+- **The console has two sources**, the UART's handler and the process that writes `/dev/kbdin`, and they may run at once.
+  Each edits the line in a hold of `input`. One of them owns the echo, writes it, and then wakes the reader and sends the
+  note for both. Nothing is read while the echo has an owner. Each source has its own reset keys.
+  The price: while the keyboard's process is preempted as the owner, a line and a ^C from the UART wait for it.
+- **A panic** stops the other CPUs, prints, and then halts the USB controllers and the sound's DMA. That takes no lock.
+  The sound's handler starts its DMA channel again, but it has ended or its CPU has stopped by then.
+- **Memory for devices** of USB and of the sound is allocated before the other CPUs start.
+- **At the halt** all processes have ended before the check that nobody holds a USB device.
+- What a handler shares with a process is under an `IrqLock` in both; the wake comes after the hold.
 
 ## Self-tests on all cores
 

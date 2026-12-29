@@ -9,12 +9,18 @@
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.  The lines have the escapes of
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
-# that must not appear between the line before it and the one after it.
+# that must not appear between the line before it and the one after it, and one that starts
+# with "!!" is a text that must not appear at all.
+# The log of a boot that fails is kept in target/boot-check.
 # If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
 # a text to wait for on the console, a "|", and the keys to type once it has
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
 # is the end of a line, whose newline is waited for too, so that the echo of the
 # keys does not land inside it.
+# On virt the console also plugs and unplugs the keyboard: a line "usb: unplug ..." takes it
+# out, and "usb: plug ... full" or "... high" puts one of that speed in.  "usb: keys a ret"
+# presses keys, "usb: hold a" one for longer, and "usb: mouse_move 1 1" or "usb: mouse_button 1"
+# is for the mouse.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -67,7 +73,7 @@ make_disk() {
 }
 
 cd "$root"
-# virt-8g is the machine without a screen, and with disks.
+# virt-8g is the machine without a screen and USB, and with disks.
 disk=
 files=
 if [ "$machine" = virt-8g ]; then
@@ -81,7 +87,7 @@ if [ "$machine" = virt-8g ]; then
         cargo xtask mkfs "$files" 16M "$tree" >/dev/null 2>&1 ||
         { echo "boot-check: no file system image" >&2; exit 1; }
     args=$(qemu_args virt --disk @disk@) || exit 1
-    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//')
+    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//; s/-device qemu-xhci -device usb-kbd,id=kbd -device usb-mouse//')
     file=$(printf '%s' "$disk" | sed 's/,/,,/g')
     for arg; do
         shift
@@ -109,11 +115,46 @@ input="$root/spike/boot-expect/$machine.in"
 # In a directory of its own, so that a grep over /tmp/* does not read the keys.
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
-qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
+monitor=none
+if [ "$machine" = virt ]; then
+    mkfifo "$fifo.in" "$fifo.out"
+    # Opened to read as well, so that neither side waits for the other to open its end.
+    exec 4<>"$fifo.in" 5<>"$fifo.out"
+    monitor="pipe:$fifo"
+fi
+qemu-system-aarch64 "$@" -display none -monitor "$monitor" -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
 pid=$!
 exec 3>"$fifo"
-step=1
+
 cr=$(printf '\r')
+
+# Do on QEMU's monitor what the console asks for, line by line, as soon as it does.
+plug_as_told() {
+    while IFS= read -r line; do
+        line=${line%"$cr"}
+        # The shell's prompt comes first when the command was typed before it.
+        line=${line#"% "}
+        case "$line" in
+        "usb: unplug "*) echo "device_del kbd" >&4 ;;
+        "usb: plug "*full*) echo "device_add usb-kbd,id=kbd,usb_version=1" >&4 ;;
+        "usb: plug "*high*) echo "device_add usb-kbd,id=kbd" >&4 ;;
+        "usb: hold "*) echo "sendkey ${line#usb: hold } 1500" >&4 ;;
+        "usb: keys "*) for key in ${line#usb: keys }; do echo "sendkey $key 40"; sleep 0.1; done >&4 ;;
+        "usb: mouse_"*) echo "${line#usb: }" >&4 ;;
+        esac
+    done
+}
+followers=
+if [ "$machine" = virt ]; then
+    mkfifo "$fifo.log"
+    tail -n +1 --pid=$pid -f "$log" >"$fifo.log" 2>/dev/null &
+    followers=$!
+    plug_as_told <"$fifo.log" &
+    followers="$followers $!"
+    cat <&5 >/dev/null &
+    followers="$followers $!"
+fi
+step=1
 next=$(sed -n 1p "$input" 2>/dev/null)
 last=$(tail -n 1 "$expect")
 i=0
@@ -130,6 +171,11 @@ done
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
 exec 3>&-
+if [ -n "$followers" ]; then
+    kill $followers 2>/dev/null
+    wait $followers 2>/dev/null
+    exec 4>&- 5>&-
+fi
 rm -r "${fifo%/*}"
 
 status=0
@@ -143,6 +189,11 @@ while IFS= read -r want || [ -n "$want" ]; do
     [ -z "$want" ] && continue
     want=$(printf '%b' "$want")
     case "$want" in
+    !!*)
+        if grep -qF -e "${want#!!}" "$log"; then
+            echo "boot-check $machine: must not appear: ${want#!!}"; status=1; break
+        fi
+        continue ;;
     !*)
         absent=${want#!}; continue ;;
     esac
@@ -158,13 +209,19 @@ while IFS= read -r want || [ -n "$want" ]; do
     absent=
     pos=$((pos + n))
 done < "$expect"
-if [ $checked -eq 0 ]; then
+if [ $checked -eq 0 ] && [ $status -eq 0 ]; then
     echo "boot-check $machine: nothing expected"; status=1
 fi
 if [ -n "$files" ] && ! found=$(cargo xtask fsck "$files" 2>&1); then
     echo "boot-check $machine: the file system is not whole: $found"; status=1
 fi
 if [ $status -ne 0 ]; then
+    if ! { seq 20000 >"$log.more"; } 2>/dev/null; then
+        echo "boot-check $machine: no room beside $log, so the console's log may be cut short"
+    fi
+    rm -f "$log.more"
+    kept="$root/target/boot-check/$machine-$(date +%Y%m%d-%H%M%S)-$$.log"
+    mkdir -p "${kept%/*}" && cp "$log" "$kept" && echo "boot-check $machine: log kept in $kept"
     echo "---- console ----"; cat "$log"
 else
     echo "boot-check $machine: ok"

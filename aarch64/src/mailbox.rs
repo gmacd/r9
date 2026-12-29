@@ -157,6 +157,8 @@ enum TagId {
     GetBoardMacAddress = 0x0001_0003,
     GetBoardSerial = 0x0001_0004,
     GetPhysicalSize = 0x0004_0003,
+    GetClockState = 0x0003_0001,
+    GetClockRate = 0x0003_0002,
 }
 
 /// A value from the firmware, or why there is none.
@@ -187,11 +189,11 @@ impl fmt::Display for Error {
     }
 }
 
-/// The message that asks for the value of `tag`.
-fn request_message(tag: TagId) -> Message {
+/// The message that asks for the value of `tag`, of the thing that `id` names.
+fn request_message(tag: TagId, id: u32) -> Message {
     let size = size_of::<Message>() as u32;
     let value_size = (VALUE_WORDS * size_of::<u32>()) as u32;
-    [size, 0, tag as u32, value_size, 0, 0, 0, 0]
+    [size, 0, tag as u32, value_size, 0, id, 0, 0]
 }
 
 /// The value in a response, if the firmware gave at least `len` bytes of it.
@@ -208,8 +210,13 @@ fn response_value(response: &Message, len: u32) -> Answer<[u32; VALUE_WORDS]> {
 
 /// Ask the firmware for the value of `tag`, which is `len` bytes long.
 fn get(tag: TagId, len: u32) -> Answer<[u32; VALUE_WORDS]> {
+    get_of(tag, 0, len)
+}
+
+/// Ask the firmware for the value that `tag` has for `id`.
+fn get_of(tag: TagId, id: u32, len: u32) -> Answer<[u32; VALUE_WORDS]> {
     let response = MAILBOX
-        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&request_message(tag))))
+        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&request_message(tag, id))))
         .ok_or(Error::NoMailbox)?;
     response_value(&response, len)
 }
@@ -252,6 +259,24 @@ fn serial_from_value([low, high]: [u32; VALUE_WORDS]) -> u64 {
 
 pub fn get_board_serial() -> Answer<u64> {
     get(TagId::GetBoardSerial, 8).map(serial_from_value)
+}
+
+/// A clock that the firmware runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clock {
+    pub on: bool,
+    /// In Hz.
+    pub rate: u32,
+}
+
+/// Bits of a clock's state.
+const CLOCK_ON: u32 = 1 << 0;
+const NO_SUCH_CLOCK: u32 = 1 << 1;
+
+pub fn get_clock(id: u32) -> Answer<Clock> {
+    let [_, state] = get_of(TagId::GetClockState, id, 8)?;
+    let [_, rate] = get_of(TagId::GetClockRate, id, 8)?;
+    Ok(Clock { on: state & (CLOCK_ON | NO_SUCH_CLOCK) == CLOCK_ON, rate })
 }
 
 /// The firmware's framebuffer: the screen's sizes, and the memory it shows.
@@ -334,7 +359,7 @@ mod tests {
 
     #[test]
     fn request_describes_its_whole_length() {
-        let message = request_message(TagId::GetBoardSerial);
+        let message = request_message(TagId::GetBoardSerial, 0);
         assert_eq!(size_of_val(&message), 32);
         assert_eq!(message, [32, 0, 0x0001_0004, 8, 0, 0, 0, 0]);
     }

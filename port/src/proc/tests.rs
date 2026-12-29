@@ -744,7 +744,7 @@ fn an_rfork_without_memory_changes_nothing() {
         (RFFDG, 2),
         (RFCFDG, 2),
         (RFNAMEG, 2),
-        (RFCNAMEG, 21),
+        (RFCNAMEG, 27),
         (RFENVG, 4),
         (RFCENVG, 2),
         (RFFDG | RFNAMEG | RFENVG, 6),

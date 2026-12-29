@@ -484,11 +484,19 @@ fn a_note_group_gets_a_note() {
 #[test]
 fn the_interrupt_key_notes_a_group() {
     let _lock = crate::proc::lock_for_test();
+    interrupt_key_notes_a_group(crate::devcons::tests::type_keys);
+    interrupt_key_notes_a_group(|keys| {
+        keys.iter().for_each(|&key| crate::devcons::receive_key(key.into()));
+    });
+}
+
+/// Check that the interrupt key notes a group when `type_keys` types it.
+fn interrupt_key_notes_a_group(type_keys: fn(&[u8])) {
     crate::devcons::tests::reset();
     let mut page = UserPage::new(1024);
     let me = start(&mut page);
     let (child, apart) = (fork(0), fork(RFNOTEG));
-    let press = || crate::devcons::tests::type_keys(b"line\x03");
+    let press = || type_keys(b"line\x03");
     let has = || [me, child, apart].map(crate::proc::has_note_for_test);
     let take = || [me, child, apart].map(crate::proc::take_notes_for_test);
     press();

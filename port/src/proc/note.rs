@@ -286,8 +286,9 @@ pub fn post_group(pid: Pid, note: &Note) -> crate::Result<()> {
 }
 
 /// Send `note` to every process in the note group `group`, of which there may be none,
-/// as an interrupt handler does: the running process is no sender.  One whose queue is
-/// full does without it.
+/// for a key typed at the console.  The caller is an interrupt handler or a process that
+/// types for a keyboard.  Neither counts as the sender, so a caller that is in the group
+/// gets the note too.  One whose queue is full does without it.
 pub fn post_to_group(group: usize, note: &Note) {
     if group != 0 {
         with_table(|table| {

@@ -16,6 +16,7 @@ mod memory;
 mod stream;
 mod text;
 
+pub use stream::finish_rename;
 use stream::print;
 
 /// C's `main`.
@@ -53,6 +54,22 @@ pub extern "C" fn exit(status: c_int) -> ! {
     match status {
         0 => libr9::exits(""),
         _ => libr9::exits(&format!("{status}")),
+    }
+}
+
+/// The value of a variable, or null if there is none.
+///
+/// # Safety
+///
+/// `name` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
+    let mut value = [0; libr9::ENV_VALUE_MAX];
+    // SAFETY: the caller's.
+    let name = core::str::from_utf8(unsafe { text::bytes(name) });
+    match name.ok().and_then(|name| libr9::getenv(name, &mut value).ok()) {
+        Some(value) => [value, &[0]].concat().leak().as_mut_ptr().cast(),
+        None => core::ptr::null_mut(),
     }
 }
 

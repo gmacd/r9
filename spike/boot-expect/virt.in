@@ -6,9 +6,15 @@ cons: type ab, ^D, ^D, end and return|ab\0004\0004end\r
 cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode|\0003\0025\0004sh\0010\r
 cons: type xy, backspace and return|xy\0177\r
 cons: type vw, backspace and return|vw\0010\r
+cons: type half and return|half\r
+cons: type the digits and return in raw mode|0123456789\r
 cons: type gone and ^C|gone\0003
 cons: interrupt ok|\0004
-selftest: ok|echo pipe^line `{ls /bin | grep -c '/rc$'}\n
+selftest: ok|selftest unplug\n
+usb: 200 unplugs ok|selftest input\n
+usb: input ok|echo 'usb: 'keys e c h o spc q w e r t y ret\n
+qwerty|echo 'usb: 'keys ctrl-c e c h o spc k e y s ret; cat /dev/zero >/dev/null\n
+keys|echo pipe^line `{ls /bin | grep -c '/rc$'}\n
 pipeline 1|cd; echo '#!/bin/rc' >hi; echo 'echo script $*' >>hi; hi a b\n
 script a b|rfork e; x=mine; echo x is `{cat /env/x}\n
 x is mine|cat /dev/zero >/dev/null &\n cat /dev/zero | {echo in the^' 'foreground; cat >/dev/null}; echo not^' 'ended\n

@@ -443,6 +443,16 @@ pub unsafe extern "C" fn fprintf(file: *mut Stream, format: *const c_char, args:
 ///
 /// `file` is an open `FILE`.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn fgetc(file: *mut Stream) -> c_int {
+    let mut byte = [0];
+    // SAFETY: the caller's.
+    if unsafe { &mut *file }.read(&mut byte) == 1 { byte[0].into() } else { EOF }
+}
+
+/// # Safety
+///
+/// `file` is an open `FILE`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fputc(byte: c_int, file: *mut Stream) -> c_int {
     // SAFETY: the caller's.
     if unsafe { &mut *file }.write(&[byte as u8]) { c_int::from(byte as u8) } else { EOF }
@@ -476,8 +486,35 @@ pub unsafe extern "C" fn remove(name: *const c_char) -> c_int {
     result(libr9::path_remove(path))
 }
 
+/// Behind the name of a file while [`rename`] puts another in its place.
+const ASIDE: &str = ".~old";
+
+/// Finish what a [`rename`] to `path` left when it was cut short: the old file gets its name back,
+/// or goes if the new one is in place.
+pub fn finish_rename(path: &str) -> Result<(), Error> {
+    let aside = format!("{path}{ASIDE}");
+    match libr9::path_stat(&aside) {
+        Err(err) if err.is_not_found() => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    match libr9::path_stat(path) {
+        Err(err) if err.is_not_found() => set_name(&aside, file_name(path)),
+        Err(err) => Err(err),
+        Ok(_) => libr9::path_remove(&aside),
+    }
+}
+
+fn set_name(path: &str, name: &str) -> Result<(), Error> {
+    libr9::path_wstat(path, &Stat { name, ..Stat::unchanged() })
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 /// Give a file another name in its directory, and take away the file that has it.  That one has
-/// a `~` behind its name in between, and gets its name back if this fails.
+/// another name in between, and gets its own back if this fails.
 ///
 /// # Safety
 ///
@@ -499,9 +536,11 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
     if old_name == name {
         return 0;
     }
-    let call = |path: &str, name| libr9::path_wstat(path, &Stat { name, ..Stat::unchanged() });
+    if let Err(err) = finish_rename(new) {
+        return result(Err(err));
+    }
     match libr9::path_stat(new) {
-        Err(err) if err.is_not_found() => return result(call(old, name)),
+        Err(err) if err.is_not_found() => return result(set_name(old, name)),
         Err(err) => return result(Err(err)),
         Ok(stat) if is_dir || stat.mode & libr9::DMDIR != 0 => {
             fail(if is_dir { EEXIST } else { EISDIR });
@@ -509,12 +548,16 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
         }
         Ok(_) => {}
     }
-    let aside = format!("{name}~");
-    let aside_path = format!("{new}~");
-    result(call(new, &aside).and_then(|()| match call(old, name) {
-        Ok(()) => libr9::path_remove(&aside_path),
+    let aside = format!("{name}{ASIDE}");
+    let aside_path = format!("{new}{ASIDE}");
+    result(set_name(new, &aside).and_then(|()| match set_name(old, name) {
+        Ok(()) => {
+            // The new file is in place: what is left here goes at the next call.
+            let _ = libr9::path_remove(&aside_path);
+            Ok(())
+        }
         Err(err) => {
-            let _ = call(&aside_path, name);
+            let _ = set_name(&aside_path, name);
             Err(err)
         }
     }))

@@ -309,6 +309,7 @@ dependencies = [
  "fileserver",
  "libr9",
  "memfs",
+ "usb",
 ]
 
 [[package]]
@@ -333,6 +334,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tone"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "touch"
 version = "0.1.0"
 dependencies = [
@@ -344,6 +352,18 @@ name = "unmount"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "usb"
+version = "0.1.0"
+
+[[package]]
+name = "usbd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "usb",
 ]
 
 [[package]]

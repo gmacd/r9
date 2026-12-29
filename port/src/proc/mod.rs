@@ -793,6 +793,15 @@ pub(crate) fn kill_for_test(pid: Pid) {
     })
 }
 
+/// Take back a [`kill_for_test`], for a test that goes on as the same process.
+#[cfg(test)]
+pub(crate) fn revive_for_test(pid: Pid) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("the process lives");
+        table.procs[idx].dying = false;
+    })
+}
+
 /// Whether a sleep of the running process that is as `wait` says must end.
 #[cfg(test)]
 pub(crate) fn is_over_for_test(wait: Wait) -> bool {
