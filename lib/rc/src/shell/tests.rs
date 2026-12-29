@@ -66,7 +66,15 @@ struct Fake {
     claims: usize,
     /// How many of the next waits the interrupt key ends.
     interrupts: usize,
+    /// How many of the next calls with [`WINDOW`] an interrupt ends.
+    window_interrupts: usize,
+    /// How many of the next starts of a child an interrupt ends.
+    start_interrupts: usize,
 }
+
+/// The file with the label of the window, if the shell is in one.  As in a real one a write takes
+/// the place of what is there, and a label that a window can't have is refused.
+const WINDOW: &str = "/dev/label";
 
 const PROGRAMS: [&str; 16] = [
     "args", "bad", "cat", "copy", "echo", "env", "exit", "false", "fds", "line", "note", "pwd",
@@ -121,6 +129,8 @@ impl Fake {
             is_on_console: false,
             claims: 0,
             interrupts: 0,
+            window_interrupts: 0,
+            start_interrupts: 0,
         }
     }
 
@@ -142,6 +152,16 @@ impl Fake {
             }
         }
         Ok(format!("/{}", parts.join("/")))
+    }
+
+    /// Fail if an interrupt ends this call, which is with `path`.
+    fn interrupt_window(&mut self, path: &str) -> Result<(), Error> {
+        if path != WINDOW || self.window_interrupts == 0 {
+            return Ok(());
+        }
+        self.window_interrupts -= 1;
+        self.notes.push_back(b"interrupt".to_vec());
+        Err(Error::new("interrupted"))
     }
 
     fn is_directory(&self, path: &str) -> bool {
@@ -281,6 +301,7 @@ impl Directories for Fake {
 impl Machine for Fake {
     fn open(&mut self, path: &[u8], mode: Mode) -> Result<u32, Error> {
         let path = self.path(path)?;
+        self.interrupt_window(&path)?;
         let file = if path == "/dev/null" {
             Open::Null
         } else if let Some(number) = path.strip_prefix("/fd/") {
@@ -297,7 +318,7 @@ impl Machine for Fake {
                 return Err(Error::new("file does not exist"));
             }
             let file = self.files.entry(path.clone()).or_default();
-            if mode == Mode::Write {
+            if mode == Mode::Write && path != WINDOW {
                 file.0.clear();
             }
             let at = if mode == Mode::Append { file.0.len() } else { 0 };
@@ -362,6 +383,7 @@ impl Machine for Fake {
                 Ok(len)
             }
             Open::File { path, at, mode: Mode::Read | Mode::ReadWrite } => {
+                self.interrupt_window(&path)?;
                 let rest = &self.files[&path].0;
                 let mut at = at.borrow_mut();
                 let rest = &rest[(*at).min(rest.len())..];
@@ -379,6 +401,16 @@ impl Machine for Fake {
         match file.ok_or_else(|| Error::new("bad file descriptor"))? {
             Open::Null => {}
             Open::Writer(to) => to.borrow_mut().extend(bytes),
+            Open::File { path, mode, .. } if mode != Mode::Read && path == WINDOW => {
+                self.interrupt_window(&path)?;
+                let label = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+                let text = core::str::from_utf8(label).map_err(|_| Error::new("bad argument"))?;
+                if text.len() > 64 || text.contains(char::is_control) {
+                    return Err(Error::new("bad argument"));
+                }
+                let written = [label, b"\n"].concat();
+                self.files.insert(path, (written, false));
+            }
             Open::File { path, at, mode } if mode != Mode::Read => {
                 let file = &mut self.files.entry(path).or_default().0;
                 let mut at = at.borrow_mut();
@@ -407,6 +439,11 @@ impl Machine for Fake {
     }
 
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
+        if let Some(left) = self.start_interrupts.checked_sub(1) {
+            self.start_interrupts = left;
+            self.notes.push_back(b"interrupt".to_vec());
+            return Err(Error::new("interrupted"));
+        }
         if self.process.ended.len() == 60 {
             return Err(Error::new("no processes"));
         }
@@ -1297,6 +1334,160 @@ fn a_note_before_a_read_loses_no_line() {
     fake.notes.push_back(b"interrupt".to_vec());
     let found = outcome(&mut fake, &["-i"]);
     assert_eq!(found, ("a\n".into(), "% \n% % ".into(), "".into()));
+}
+
+/// A shell in a window with the label `shell`, that reads `input` from the console.
+fn in_window(input: &[&str]) -> Fake {
+    let mut fake = Fake::new(input);
+    fake.is_on_console = true;
+    fake.files.insert(WINDOW.to_string(), (b"shell\n".to_vec(), false));
+    let names = ["/bin/tool", "/bin/a\tb\u{7f}c", "/tmp/cat"].map(str::to_string);
+    let long = format!("/bin/{}", "\u{e9}".repeat(40));
+    for name in names.into_iter().chain([long]) {
+        fake.files.insert(name, (Vec::new(), true));
+    }
+    fake
+}
+
+fn window_label(fake: &Fake) -> String {
+    String::from_utf8_lossy(&fake.files[WINDOW].0).trim_end().to_string()
+}
+
+/// Rows of a line, what the programs in it saw as the label, and the label after it.
+#[test]
+fn the_window_names_the_program_that_the_shell_waits_for() {
+    for (line, seen, after) in [
+        ("cat /dev/label", "cat\n", "shell"),
+        ("/bin/cat /dev/label; ./cat; cat /dev/label", "cat\ncat\n", "shell"),
+        ("fn f {cat /dev/label}; f", "cat\n", "shell"),
+        ("for(i in 1 2) cat /dev/label", "cat\ncat\n", "shell"),
+        ("if(cat /dev/label) x=1", "cat\n", "shell"),
+        ("x=cat; $x /dev/label", "cat\n", "shell"),
+        ("builtin cat /dev/label", "cat\n", "shell"),
+        ("cat </dev/label", "cat\n", "shell"),
+        ("cat /dev/label | cat", "cat\n", "shell"),
+        ("cat /dev/label | tool | line", "\n", "shell"),
+        ("tool | cat /dev/label | tool", "", "shell"),
+        ("cat /dev/label >/tmp/x | tool; cat /tmp/x", "tool\n", "shell"),
+        ("cat /dev/label >/tmp/x | {tool}; cat /tmp/x", "tool\n", "shell"),
+        ("tool | cat /dev/label >/tmp/x | tool; cat /tmp/x", "tool\n", "shell"),
+        ("cat /dev/label >/tmp/x | cd; cat /tmp/x", "cat\n", "shell"),
+        ("fn f {tool}; cat /dev/label >/tmp/x | f; cat /tmp/x", "cat\n", "shell"),
+        ("cat /dev/label >/tmp/x | ~ a a; cat /tmp/x", "cat\n", "shell"),
+        ("cat /dev/label >/tmp/x | $path(1); cat /tmp/x", "cat\n", "shell"),
+        ("{cat /dev/label; tool} | {x=1; line}", "shell\n", "shell"),
+        ("@ cat /dev/label", "cat\n", "shell"),
+        ("@ {cat /dev/label}", "cat\n", "shell"),
+        ("@ {x=1; cat /dev/label}", "shell\n", "shell"),
+        ("x=`{cat /dev/label}; echo $x", "shell\n", "shell"),
+        ("cat /dev/label &; wait", "shell\n", "shell"),
+        ("eval cat /dev/label; . script", "cat\nscript\n", "shell"),
+        ("nosuch; cd /; whatis x; exit", "", "shell"),
+        ("false || exit no", "", "shell"),
+    ] {
+        let mut fake = in_window(&[&format!("{line}\n")]);
+        let (output, ..) = outcome(&mut fake, &[]);
+        assert_eq!((&*output, &*window_label(&fake)), (seen, after), "{line}");
+        assert!(!fake.process.descriptors.contains_key(&3), "{line} leaves a file open");
+    }
+}
+
+/// A label that the program or somebody else sets while it runs is the shell's from then on.
+#[test]
+fn a_label_that_somebody_sets_stays() {
+    let mut fake = in_window(&["echo mine >/dev/label\n", "cat /dev/label\n", "tool\n"]);
+    assert_eq!(outcome(&mut fake, &[]).0, "cat\n");
+    assert_eq!(window_label(&fake), "mine");
+}
+
+/// Names that a window would refuse are cut and mended, and one with nothing in it is none.
+#[test]
+fn a_label_is_one_that_a_window_takes() {
+    let long = "\u{e9}".repeat(40);
+    let cut = "\u{e9}".repeat(32);
+    for (name, label) in [("'a\tb\u{7f}c'", "a?b?c"), (&*long, &*cut), ("/bin/", "shell")] {
+        let mut fake = in_window(&[&format!("exec {name}\n")]);
+        fake.files.insert("/bin/".to_string(), (Vec::new(), true));
+        outcome(&mut fake, &[]);
+        assert_eq!(window_label(&fake), label, "{name}");
+        let mut fake = in_window(&[&format!("cat /dev/label >/tmp/x | {name}\ncat /tmp/x\n")]);
+        assert_eq!(outcome(&mut fake, &[]).0, format!("{label}\n"), "{name}");
+        assert_eq!(window_label(&fake), "shell", "{name}");
+    }
+}
+
+/// `exec` leaves the name of the program, and with nothing to become, or none found, the
+/// label stays.
+#[test]
+fn a_shell_that_becomes_a_program_names_it() {
+    for (line, label) in
+        [("exec tool", "tool"), ("exec >/tmp/x", "shell"), ("exec nosuch", "shell")]
+    {
+        let mut fake = in_window(&[&format!("{line}\n")]);
+        outcome(&mut fake, &[]);
+        assert_eq!(window_label(&fake), label, "{line}");
+    }
+}
+
+/// An interrupt ends neither the setting of the label nor its return, whatever call it comes
+/// in, also when a second one gives up the wait.
+#[test]
+fn an_interrupt_leaves_the_label_of_the_shell() {
+    for line in ["note interrupt\n", "@ note interrupt\n", "tool | note interrupt\n"] {
+        for interrupts in 0..3 {
+            for window_interrupts in 0..8 {
+                let mut fake = in_window(&[line, "cat /dev/label\n"]);
+                (fake.interrupts, fake.window_interrupts) = (interrupts, window_interrupts);
+                let (output, ..) = outcome(&mut fake, &[]);
+                assert_eq!(window_label(&fake), "shell", "{line} {interrupts}");
+                assert_eq!(output, "cat\n", "{line} {interrupts} {window_interrupts}");
+            }
+        }
+    }
+}
+
+/// The label is the shell's again when the program could not be started, be it for an interrupt
+/// or for want of a process.
+#[test]
+fn a_program_that_does_not_start_leaves_no_label() {
+    for line in ["tool\n", "@ tool\n", "cat | tool\n"] {
+        let mut fake = in_window(&[line, "cat /dev/label\n"]);
+        fake.start_interrupts = 1;
+        assert_eq!(outcome(&mut fake, &[]), ("cat\n".into(), "% \n% % ".into(), "".into()));
+        assert_eq!(window_label(&fake), "shell", "{line}");
+        let mut fake = in_window(&[line]);
+        fake.children_left = 0;
+        outcome(&mut fake, &[]);
+        assert_eq!(window_label(&fake), "shell", "{line}");
+    }
+}
+
+/// A shell inside another gives back the name that the other gave it, and only a shell that has
+/// the console's keys touches the label.
+#[test]
+fn a_shell_in_a_shell_has_its_own_name() {
+    let mut fake = in_window(&["rc\n", "cat /dev/label\n", "tool\n"]);
+    assert_eq!(outcome(&mut fake, &[]).0, "cat\n");
+    assert_eq!(window_label(&fake), "shell");
+    let mut fake = in_window(&["rc -c 'cat /dev/label; tool'\n"]);
+    assert_eq!(outcome(&mut fake, &[]).0, "rc\n");
+    for (arguments, is_on_console) in
+        [(&["-c", "cat /dev/label"][..], true), (&["-I"], true), (&["-i"], false)]
+    {
+        let mut fake = in_window(&["cat /dev/label\n"]);
+        fake.is_on_console = is_on_console;
+        assert_eq!(outcome(&mut fake, arguments).0, "shell\n", "{arguments:?}");
+    }
+}
+
+/// Where there is no window nothing is made or said.
+#[test]
+fn a_shell_in_no_window_makes_no_label() {
+    let mut fake = Fake::new(&["echo a | cat\n", "exec true\n"]);
+    fake.is_on_console = true;
+    let found = outcome(&mut fake, &[]);
+    assert_eq!(found, ("a\n".into(), "% % ".into(), "".into()));
+    assert!(!fake.files.contains_key(WINDOW));
 }
 
 #[test]

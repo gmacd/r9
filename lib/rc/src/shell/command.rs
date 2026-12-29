@@ -84,7 +84,7 @@ impl Shell<'_> {
                 result
             }
             Command::Pipeline(pipeline) => {
-                self.pipeline(pipeline)?;
+                self.labelled(self.front(command), |shell| shell.pipeline(pipeline))?;
                 self.check_failure()
             }
             Command::AndOr(and_or) => self.and_or(and_or),
@@ -95,10 +95,12 @@ impl Shell<'_> {
                 Ok(())
             }
             Command::Subshell(command) => {
-                let started = self.start(Task::Command(command), &[]);
-                let pid = self.require(b"", started)?;
-                self.expect(pid, false);
-                let status = self.wait_for(pid, false)?;
+                let status = self.labelled(self.front(command), |shell| {
+                    let started = shell.start(Task::Command(command), &[]);
+                    let pid = shell.require(b"", started)?;
+                    shell.expect(pid, false);
+                    shell.wait_for(pid, false)
+                })?;
                 self.set_status(&status);
                 self.check_failure()
             }
@@ -408,10 +410,12 @@ impl Shell<'_> {
         if is_last {
             return self.become_program(name, &path, arguments);
         }
-        let started = self.start(Task::Program { name, path: &path, arguments }, &[]);
-        let pid = self.require(name, started)?;
-        self.expect(pid, false);
-        let status = self.wait_for(pid, false)?;
+        let status = self.labelled(Some(name), |shell| {
+            let started = shell.start(Task::Program { name, path: &path, arguments }, &[]);
+            let pid = shell.require(name, started)?;
+            shell.expect(pid, false);
+            shell.wait_for(pid, false)
+        })?;
         self.set_status(&status);
         Ok(())
     }
