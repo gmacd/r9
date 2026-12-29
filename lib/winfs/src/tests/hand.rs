@@ -69,7 +69,7 @@ fn a_click_is_no_sweep() {
 
 #[test]
 fn another_button_gives_up() {
-    for name in ["sweep", "pick"] {
+    for name in ["sweep", "pick", "drag"] {
         for path in [&[(12, 33, 1)][..], &[(12, 33, 2)], &[(12, 33, 4), (30, 45, 5)]] {
             let mut client = Client::new();
             let [_, mouse, _] = with_inputs(&mut client, 10);
@@ -101,6 +101,54 @@ fn a_pick_gives_the_window_that_was_clicked() {
 }
 
 #[test]
+fn a_drag_moves_a_window_and_gives_its_number() {
+    let mut client = with_starter();
+    let [root, mouse, _] = with_inputs(&mut client, 10);
+    with_inputs(&mut client, 60);
+    for (from, to, place) in [((12, 33), (32, 73), "30 70"), ((31, 60), (11, 20), "10 30")] {
+        let fid = ask(&mut client, "drag", 7);
+        let beside = [(150, 110, 4), (from.0, from.1, 4), (from.0, from.1, 0)];
+        assert!(drag(&mut client, &beside).is_empty(), "a press beside all windows answers");
+        let path = [(from.0, from.1, 4), (90, 90, 4), (to.0, to.1, 4)];
+        assert!(drag(&mut client, &path).is_empty(), "it is answered before the end");
+        let wctl = format!("{place} 40 20 visible\n");
+        assert_eq!(client.get(root, "wctl").unwrap(), wctl, "it does not follow the mouse");
+        assert_eq!(client.point(to.0, to.1, 0), [say(7, "1\n")]);
+        assert_eq!(client.get(root, "wctl").unwrap(), wctl);
+        client.clunk(fid);
+    }
+    assert!(client.drain(mouse).is_empty(), "the window was told of it");
+    client.put(root, "wctl", "current").unwrap();
+    expect_mouse(&mut client, mouse);
+}
+
+#[test]
+fn a_drag_that_is_given_up_leaves_the_window_there() {
+    for how in ["button", "reader", "hidden"] {
+        let mut client = Client::new();
+        let [root, mouse, _] = with_inputs(&mut client, 10);
+        let fid = ask(&mut client, "drag", 7);
+        drag(&mut client, &[(12, 33, 4), (22, 43, 4)]);
+        match how {
+            "button" => assert_eq!(client.point(22, 43, 5), [say(7, "")]),
+            "reader" => client.send(9, &T::Clunk { fid }).clear(),
+            _ => client.put(root, "wctl", "hide").unwrap(),
+        }
+        drag(&mut client, &[(50, 90, 4), (50, 90, 0)]);
+        client.put(root, "wctl", "unhide").unwrap();
+        assert_eq!(client.get(root, "wctl").unwrap(), "20 40 40 20 visible current\n", "{how}");
+        if how == "hidden" {
+            let again = [(22, 43, 4), (12, 33, 0)];
+            assert_eq!(drag(&mut client, &again), [say(7, "1\n")], "it is not asked any more");
+        } else {
+            client.put(root, "wctl", "move 10 30").unwrap();
+        }
+        client.drain(mouse);
+        expect_mouse(&mut client, mouse);
+    }
+}
+
+#[test]
 fn a_window_that_goes_while_it_is_clicked_is_not_picked() {
     let mut client = Client::new();
     let [root, mouse, kbd] = with_inputs(&mut client, 10);
@@ -116,7 +164,7 @@ fn a_window_that_goes_while_it_is_clicked_is_not_picked() {
 
 #[test]
 fn a_question_ends_with_its_reader() {
-    for name in ["sweep", "pick"] {
+    for name in ["sweep", "pick", "drag"] {
         for is_flushed in [true, false] {
             for is_pressed in [true, false] {
                 let mut client = Client::new();
@@ -164,7 +212,7 @@ fn check_marks(client: &Client, x: usize, y: usize) {
 fn a_question_has_one_reader() {
     let mut client = Client::new();
     let root = client.attach("").unwrap();
-    for name in ["sweep", "pick"] {
+    for name in ["sweep", "pick", "drag"] {
         let fid = ask(&mut client, name, 7);
         assert_eq!(client.open(root, name, OREAD).unwrap_err(), "file in use");
         assert_eq!(client.open(root, name, OWRITE).unwrap_err(), "permission denied");
@@ -628,11 +676,17 @@ fn the_hidden_windows_are_named() {
     for root in [three, two] {
         client.put(root, "wctl", "hide").unwrap();
     }
-    assert_eq!(client.get(all, "hidden").unwrap(), "two words\nthree\n");
+    assert_eq!(client.get(all, "hidden").unwrap(), "2 two words\n3 three\n");
     client.put(two, "wctl", "unhide").unwrap();
     client.put(one, "wctl", "hide").unwrap();
     client.clunk(three);
-    assert_eq!(client.get(all, "hidden").unwrap(), "one\n");
+    assert_eq!(client.get(all, "hidden").unwrap(), "1 one\n");
+    make(&mut client, "one");
+    let nameless = client.attach("new -l").unwrap();
+    for root in [client.last_fid - 1, nameless] {
+        client.put(root, "wctl", "hide").unwrap();
+    }
+    assert_eq!(client.get(all, "hidden").unwrap(), "1 one\n4 one\n5 \n", "two look the same");
 }
 
 /// What one round of [`whatever_clients_do_the_mouse_comes_back`] has open.
@@ -665,7 +719,7 @@ fn do_anything(client: &mut Client, opened: &mut Opened, all: u32, tag: u16, ran
             }
         }
         5 | 6 => {
-            let name = ["sweep", "pick"][random.below(2)];
+            let name = ["sweep", "pick", "drag"][random.below(3)];
             if let Ok(fid) = client.open(all, name, OREAD) {
                 opened.questions.push(fid);
                 client.start_read(tag, fid);

@@ -818,7 +818,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
     const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl";
-    for (path, wanted) in [("", "sweep pick hidden 1 2"), ("1", FILES)] {
+    for (path, wanted) in [("", "sweep pick drag hidden 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
         let mut rest = &data[..];
