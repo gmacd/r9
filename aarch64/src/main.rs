@@ -253,18 +253,22 @@ fn boot_process(_arg: usize) {
     boot_init();
 }
 
+/// The file of the program `name` in the boot archive's `bin`.
+fn find_program(name: &str) -> Option<&'static [u8]> {
+    let image = bootfiles::BOOT;
+    (0..port::bootfs::count(image).unwrap_or(0))
+        .filter_map(|i| port::bootfs::entry(image, i))
+        .find(|(path, _)| path.strip_prefix(b"bin/") == Some(name.as_bytes()))
+        .map(|(_, data)| data)
+}
+
 /// Make a user process of the program `name` of the boot archive's `bin`, with the console as its
 /// descriptors 0, 1 and 2 and the arguments `args`.
 ///
 /// This is not inlined, because what it loads is large for the caller's stack frame.
 #[inline(never)]
 fn boot_program(name: &str, args: &[&[u8]]) -> port::proc::Pid {
-    let image = bootfiles::BOOT;
-    let program = (0..port::bootfs::count(image).unwrap_or(0))
-        .filter_map(|i| port::bootfs::entry(image, i))
-        .find(|(path, _)| path.strip_prefix(b"bin/") == Some(name.as_bytes()))
-        .map(|(_, data)| data);
-    let Some(program) = program else {
+    let Some(program) = find_program(name) else {
         panic!("{name}: the boot archive holds no bin/{name}");
     };
     let loaded = match port::proc::load_image(&program, None, args) {
@@ -1043,6 +1047,10 @@ const CROWD_TRIES: usize = 5;
 /// Every CPU must have run some of them, and all memory be given back.  Then it prints how many
 /// CPUs did.
 fn crowd_selftest() {
+    if find_program("selftest").is_none() {
+        println!("crowd: not tested: the boot archive has no selftest");
+        return;
+    }
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
     let before = port::mach::user_picks();

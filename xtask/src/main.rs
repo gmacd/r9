@@ -1,7 +1,10 @@
 use crate::config::Configuration;
 use config::{apply_to_build_step, apply_to_check_step, apply_to_clippy_step, apply_to_test_step};
 use std::{
-    env, fmt, fs, io,
+    env, fmt, fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{self, Command},
     str::FromStr,
@@ -330,6 +333,8 @@ fn main() {
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
                     .default_value("default"),
                 doom_arg(),
+                clap::arg!(--core "Put only what starts the machine into the boot archive, \
+                    and the rest into target/user/card"),
                 clap::arg!(--verbose "Print commands"),
             ]),
         )
@@ -530,6 +535,7 @@ struct BuildStep {
     config: Configuration,
     profile: Profile,
     doom: Option<PathBuf>,
+    is_core: bool,
     verbose: bool,
 }
 
@@ -541,14 +547,18 @@ impl BuildStep {
         let doom = matches.try_get_one("doom").ok().flatten().cloned();
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, doom, verbose }
+        let is_core = matches.try_get_one("core").ok().flatten() == Some(&true);
+        Self { arch, config, profile, doom, is_core, verbose }
     }
 
     fn run(self) -> Result<()> {
         if self.doom.is_some() && self.arch != Arch::Aarch64 {
             return Err("only aarch64 has programs: pass --arch aarch64".into());
         }
-        build_user(self.arch, self.profile, self.doom.as_deref(), self.verbose)?;
+        if self.is_core && self.arch != Arch::Aarch64 {
+            return Err("only aarch64 has user programs".into());
+        }
+        build_user(self.arch, self.profile, self.doom.as_deref(), self.is_core, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
         cmd.arg("build");
@@ -594,8 +604,15 @@ const USER_TARGET: &str = "aarch64-unknown-none";
 /// does not make the kernel rebuild for want of a newer file.  The link
 /// caps the segment alignment at the 4 KiB page: lld's aarch64 default
 /// of 64 KiB pads the files out to the segment alignment, leaving the
-/// embedded image many times the size of the segments it loads.
-fn build_user(arch: Arch, profile: Profile, doom: Option<&Path>, verbose: bool) -> Result<()> {
+/// embedded image many times the size of the segments it loads.  With `is_core` the image has only
+/// [`CORE`] of the programs, and no game: the rest goes into the directory [`CARD`].
+fn build_user(
+    arch: Arch,
+    profile: Profile,
+    doom: Option<&Path>,
+    is_core: bool,
+    verbose: bool,
+) -> Result<()> {
     if arch != Arch::Aarch64 {
         return Ok(());
     }
@@ -632,6 +649,10 @@ fn build_user(arch: Arch, profile: Profile, doom: Option<&Path>, verbose: bool) 
         files.push((format!("lib/{name}"), data));
     }
     check_paths(&files)?;
+    if is_core {
+        let rest = split(&mut files);
+        write_tree(&workspace().join(CARD), &rest)?;
+    }
 
     let entries: Vec<(&str, &[u8])> =
         files.iter().map(|(path, data)| (path.as_str(), data.as_slice())).collect();
@@ -648,6 +669,50 @@ fn build_user(arch: Arch, profile: Profile, doom: Option<&Path>, verbose: bool) 
     let path = dir.join("boot.img");
     if fs::read(&path).map(|old| old != image).unwrap_or(true) {
         fs::write(&path, image)?;
+    }
+    Ok(())
+}
+
+/// The programs that start the machine, mend a disk that can't be mounted, or run so often that
+/// they are kept in memory.
+const CORE: [&str; 19] = [
+    "bind", "cat", "cp", "diskfs", "echo", "init", "kill", "ls", "mkdir", "mount", "prep", "ps",
+    "ramfs", "rc", "rm", "test", "unmount", "usbd", "window",
+];
+
+/// The directory for the files that go on the disk.
+const CARD: &str = "target/user/card";
+
+/// The file that says which build the files of its place are of.
+const BUILD: &str = "lib/build";
+
+/// Take out of `files` what isn't needed to start the machine, and return it.  Both parts get the
+/// file [`BUILD`], which is the same for the same files.
+fn split(files: &mut Vec<ArchiveFile>) -> Vec<ArchiveFile> {
+    let mut hasher = DefaultHasher::new();
+    files.hash(&mut hasher);
+    let build = (BUILD.to_string(), format!("{:016x}\n", hasher.finish()).into_bytes());
+    let is_core = |path: &str| match path.strip_prefix("bin/") {
+        Some(name) => CORE.contains(&name),
+        None => !path.ends_with(".wad"),
+    };
+    let mut rest: Vec<_> = files.extract_if(.., |(path, _)| !is_core(path)).collect();
+    files.push(build.clone());
+    rest.push(build);
+    rest
+}
+
+/// Make the directory `dir` anew, with `files` in it.
+fn write_tree(dir: &Path, files: &[ArchiveFile]) -> Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    for (name, data) in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap_or(dir))?;
+        fs::write(&path, data)?;
+        let mode = if name.starts_with("bin/") { 0o755 } else { 0o644 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
     }
     Ok(())
 }
@@ -1161,7 +1226,7 @@ impl ExpandStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, None, self.verbose)?;
+        build_user(self.arch, self.profile, None, false, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
         cmd.current_dir(workspace());
@@ -1201,7 +1266,7 @@ impl KasmStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, None, self.verbose)?;
+        build_user(self.arch, self.profile, None, false, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
         cmd.current_dir(workspace());
@@ -1427,7 +1492,7 @@ impl ClippyStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, None, self.verbose)?;
+        build_user(self.arch, self.profile, None, false, self.verbose)?;
         lint_user(self.arch, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
@@ -1470,7 +1535,7 @@ impl CheckStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(Arch::Aarch64, Profile::Debug, None, false)?;
+        build_user(Arch::Aarch64, Profile::Debug, None, false, false)?;
 
         // To run check for bins and lib we use the default toolchain, which has
         // been set to the OS-independent arch toolchain in each Cargo.toml file.
@@ -1638,6 +1703,37 @@ mod tests {
         assert_eq!(paths, ["bin/rc", "motd", "rc/bin/lc", "rc/lib/profile"]);
         assert_eq!(files[2].1, b"rc/bin/lc");
         assert!(add_tree(&dir.path().join("none"), "", &mut files).is_err());
+    }
+
+    #[test]
+    fn the_core_is_apart_from_the_rest() {
+        let file = |path: &str| (path.to_string(), path.as_bytes().to_vec());
+        let all = ["bin/ed", "bin/rc", "lib/motd", "rc/bin/lc", "lib/doom1.wad"].map(file);
+        let mut core = all.to_vec();
+        let rest = split(&mut core);
+        let paths = |files: &[ArchiveFile]| files.iter().map(|(path, _)| path.clone()).collect();
+        let (core_paths, rest_paths): (Vec<_>, Vec<_>) = (paths(&core), paths(&rest));
+        assert_eq!(core_paths, ["bin/rc", "lib/motd", "rc/bin/lc", BUILD]);
+        assert_eq!(rest_paths, ["bin/ed", "lib/doom1.wad", BUILD]);
+        assert_eq!(core.last(), rest.last());
+        let mut other = all.to_vec();
+        other[0].1.push(0);
+        assert_ne!(split(&mut other).last(), rest.last());
+
+        let dir = TestDir::new("card");
+        let card = dir.path().join("card");
+        write_tree(&card, &core).unwrap();
+        write_tree(&card, &rest).unwrap();
+        assert!(!card.join("bin/rc").exists());
+        assert_eq!(fs::read(card.join("bin/ed")).unwrap(), b"bin/ed");
+        assert_eq!(fs::metadata(card.join("bin/ed")).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn every_program_of_the_core_is_there() {
+        for name in CORE {
+            assert!(workspace().join("user").join(name).join("src/main.rs").is_file(), "{name}");
+        }
     }
 
     #[test]

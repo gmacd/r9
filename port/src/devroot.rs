@@ -1,6 +1,6 @@
-//! The root of the tree: the fixed read-only `/`.  The root holds eleven
+//! The root of the tree: the fixed read-only `/`.  The root holds twelve
 //! directories — `/dev`, `/boot`, `/bin`, `/tmp`, `/env`, `/proc`, `/fd`,
-//! `/srv`, `/mnt`, `/rc` and `/n` — all empty but `/boot`, which serves the boot archive
+//! `/srv`, `/mnt`, `/rc`, `/n` and `/lib` — all empty but `/boot`, which serves the boot archive
 //! [`set_boot`] sets, and `/n`, which has the empty directory `disk` for `init` to mount
 //! a disk on; the name space binds the other devices onto them.
 //! The archive's files are read-only, and its directories are the ones the
@@ -21,10 +21,10 @@ use crate::syscall::{OEXEC, OREAD};
 /// The root device.
 pub struct Devroot;
 
-/// The eleven directories of the root, by the qid the root gives them and
+/// The twelve directories of the root, by the qid the root gives them and
 /// their names: the one list the walk, the stat and the directory read
 /// share.
-const ROOT_CHILDREN: [(Qid, &str); 11] = [
+const ROOT_CHILDREN: [(Qid, &str); 12] = [
     (dir(1), "dev"),
     (dir(2), "boot"),
     (dir(3), "bin"),
@@ -36,6 +36,7 @@ const ROOT_CHILDREN: [(Qid, &str); 11] = [
     (dir(9), "mnt"),
     (dir(10), "rc"),
     (dir(11), "n"),
+    (dir(13), "lib"),
 ];
 
 /// The qid path number of `/n` in [`ROOT_CHILDREN`].
@@ -252,12 +253,12 @@ mod tests {
     use std::sync::OnceLock;
     use std::vec::Vec;
 
-    /// The root holds the eleven directories and nothing else, and a walk
+    /// The root holds the twelve directories and nothing else, and a walk
     /// into any of them gives its directory qid: the console serves the
     /// `dev` directory's files through the name space, and the root
     /// serves the rest, all of them empty.
     #[test]
-    fn the_root_holds_eleven_directories() {
+    fn the_root_holds_twelve_directories() {
         let root = Chan::new(dev::ROOT, root_qid(), b"/").expect("there is memory");
         for (name, path) in [
             ("dev", 1u64),
@@ -271,6 +272,7 @@ mod tests {
             ("mnt", 9),
             ("rc", 10),
             ("n", 11),
+            ("lib", 13),
         ] {
             let Node { qid, .. } = Devroot.walk(&root, name.as_bytes()).expect("the root holds it");
             assert_eq!(qid, dir(path));

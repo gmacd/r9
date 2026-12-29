@@ -4,12 +4,15 @@
 //! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the
 //! devices already in their places in the name space.  To that it adds the programs of
 //! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
-//! programs, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
+//! programs, its other files on `/lib`, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
 //! USB keyboards and mice.
 //!
 //! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
 //! stopped in the middle of a change.  The user's home is then on it, `/n/disk/usr/none`, and
 //! outlasts the machine's work.  Without such a disk it is `/tmp`.
+//!
+//! The boot archive may have only what starts the machine, with the rest on the disk.  So the
+//! disk's `bin` and `lib`, where it has them, come after what `/bin` and `/lib` have already.
 //!
 //! The shell is a login, so the profile sets its prompt and its functions.  After several in
 //! a row that ended at once the next reads no profile, as that may be what ends them.
@@ -44,10 +47,11 @@ const NO_SHELL: &str = "init: no shell";
 const HALT: &str = "halt";
 
 /// What the name space gets of the boot archive: a directory, where it goes, and how.
-const BINDS: [(&str, &str, u64); 3] = [
+const BINDS: [(&str, &str, u64); 4] = [
     ("/boot/bin", "/bin", libr9::MREPL),
     ("/boot/rc", "/rc", libr9::MREPL),
     ("/rc/bin", "/bin", libr9::MAFTER),
+    ("/boot/lib", "/lib", libr9::MREPL),
 ];
 
 /// The variables of a shell but `home`, whose elements a `\x01` separates.
@@ -57,6 +61,13 @@ const VARIABLES: [(&str, &str); 3] =
 /// Where the disk is mounted, and the directories on it that lead to the user's home.
 const DISK: &str = "/n/disk";
 const HOMES: [&str; 2] = ["/n/disk/usr", "/n/disk/usr/none"];
+
+/// The directories of the disk that go behind others.
+const DISK_BINDS: [(&str, &str); 2] = [("/n/disk/bin", "/bin"), ("/n/disk/lib", "/lib")];
+
+/// The files that name the build of the boot archive and of the disk's programs, where the
+/// two were made to go together.
+const BUILDS: [&str; 2] = ["/boot/lib/build", "/n/disk/lib/build"];
 
 /// The home without a disk.
 const NO_DISK_HOME: &str = "/tmp";
@@ -148,7 +159,13 @@ fn set_up() {
         Ok(status) => libr9::eprintln!("init: usbd: {status}"),
         Err(err) => libr9::report("usbd", err),
     }
-    let home = match mount_disk().and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
+    let is_mounted = mount_disk();
+    if let Ok(true) = is_mounted {
+        add_disk();
+    } else if File::open(BUILDS[0], libr9::OREAD).is_ok() {
+        libr9::eprintln!("init: no disk with the other programs: only those in /boot/bin");
+    }
+    let home = match is_mounted.and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
         Ok(home) => home.unwrap_or(NO_DISK_HOME),
         Err(err) => {
             libr9::report(DISK, err);
@@ -159,6 +176,25 @@ fn set_up() {
         if let Err(err) = libr9::putenv(name, value.as_bytes()) {
             libr9::report(name, err);
         }
+    }
+}
+
+/// Put the directories of the mounted disk in their places, and say if its programs are of
+/// another build than the boot archive.
+fn add_disk() {
+    for (new, old) in DISK_BINDS {
+        let is_there = libr9::path_stat(new).is_ok_and(|stat| stat.mode & libr9::DMDIR != 0);
+        if is_there && let Err(err) = libr9::path_bind(new, old, libr9::MAFTER) {
+            libr9::report(new, err);
+        }
+    }
+    let [ours, disks] = BUILDS.map(|path| {
+        let mut text = [0; 64];
+        let len = File::open(path, libr9::OREAD).and_then(|file| file.read(&mut text));
+        len.ok().map(|len| (len, text))
+    });
+    if ours.is_some() && ours != disks {
+        libr9::eprintln!("init: the programs on the disk are of another build");
     }
 }
 
@@ -263,6 +299,9 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
 /// of disks are only waited for, unless `is_late`.
 fn end_all(is_late: bool) -> Result<bool, Error> {
     let _ = libr9::path_unmount(None, "/tmp");
+    for (new, old) in DISK_BINDS {
+        let _ = libr9::path_unmount(Some(new), old);
+    }
     let _ = libr9::path_unmount(None, DISK);
     for posted in Dir::open("/srv")?.read_all()? {
         let _ = libr9::path_remove(&format!("/srv/{}", posted.name));
