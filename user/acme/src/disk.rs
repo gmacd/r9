@@ -1,7 +1,6 @@
 //! The files that the editor reads and writes, and the screen.
 
 use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use acme::{Editor, Files, Give, Rect, Surface};
@@ -21,11 +20,13 @@ const BLOCK: usize = 8192;
 /// The files, and the screen for what is to be seen before they are read or written.
 pub struct Disk {
     pixels: Pixels,
+    /// The number of this process.
+    pid: u64,
 }
 
 impl Disk {
-    pub fn new(pixels: Pixels) -> Disk {
-        Disk { pixels }
+    pub fn new(pixels: Pixels, pid: u64) -> Disk {
+        Disk { pixels, pid }
     }
 
     /// Draw what has changed, if anything has, and show it.
@@ -58,9 +59,8 @@ impl Files for Disk {
         let _ = mouse.and_then(|mouse| mouse.write(format!("m {x} {y}").as_bytes()));
     }
 
-    /// It has the number of this process at its end.
-    fn beside(&mut self, path: &str) -> String {
-        format!("{path}.~{}", libr9::own_pid().unwrap_or_default())
+    fn pid(&mut self) -> u64 {
+        self.pid
     }
 
     fn now(&mut self) -> u64 {

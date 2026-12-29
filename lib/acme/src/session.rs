@@ -57,8 +57,13 @@
 //!   window: a loss of power would then lose both.
 //! - The new file takes the place of the old one in two steps.  If the second fails, and what
 //!   takes back the first does too, no file has the name: the old one has [`ASIDE`] at the end of
-//!   its name and the new one a number.  The next `Put` or `Get` tries to give the old one its
+//!   its name and the new one numbers.  The next `Put` or `Get` tries to give the old one its
 //!   name back.
+//!
+//! The new file is called `file.~PID.N`, with the number of the program and the first `N` that no
+//! file has, so nothing is written over.  One is left behind when it can't be removed, or the
+//! program is ended in the middle by what it can't catch, or the power goes, and nobody takes it
+//! away.
 //!
 //! The message says which of them it is, and the text counts as unsaved.
 //!
@@ -96,12 +101,23 @@
 //! - Commands go on running, and a text that waited for the output of one is gone.  Their names in
 //!   the tag at the top are not dumped.
 //!
-//! When the window goes, or the program is told to end, it writes the state to `$home/acme.dump`,
-//! as the manual says, but only if a text isn't saved: [`Session::rescue`].  A dump that is there
-//! already gets a number at its end, and is never lost.  Nobody takes these away but the user.
+//! When the window goes, or the program is told to end by a note, and a text isn't saved, it writes
+//! a dump too: [`Session::rescue`].  The manual has that in `$home/acme.dump`, but here that is
+//! only written by `Dump`.  Each such end makes a new file `$home/acme.dump.PID.N`, so that many
+//! programs that end at once don't write over another's, nor over an older one.  It is in `/tmp`,
+//! which is gone when the power is, only if `$home` can't be written, and what is said names the
+//! reason.  A part that was written before an error stays.
 //!
-//! Two programs that write one dump at once have each a new file of its own, and the one that ends
-//! last has its dump in place.  If they rename in the same moment, one may fail and says so.
+//! `acme -l` without a file takes the newest of all these in `$home` that is whole, by the times of
+//! the files, and says which others there are: [`Session::restore_newest`].  The times are only as
+//! good as the machine's clock.  Nobody removes the files but the user.
+//!
+//! `Load` reads up to 1000 windows and 256 MB.  `Dump` writes no more, and what is written at the
+//! end may be more, and then it is said that it is too large for `Load`.
+//!
+//! Two programs that write one dump at once with `Dump` have each a new file of its own, and the
+//! one that ends last has its dump in place.  If they rename in the same moment, one may fail and
+//! says so.
 //!
 //! What can be undone, the marks of `Edit`, what was cut last and where something was selected last
 //! are not in a dump.  Windows get new numbers.
@@ -130,7 +146,7 @@ use input::{Key, Pointer};
 
 use crate::body::BodyId;
 use crate::commands::Commands;
-use crate::dump::{self, Dump, Wanted};
+use crate::dump::{self, Dump, TopTag, Wanted};
 use crate::editor::{Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
 use crate::names;
 
@@ -140,11 +156,14 @@ const NEW_MODE: u32 = 0o666;
 /// Those of a new dump, which may have any text in it.
 const DUMP_MODE: u32 = 0o600;
 
-/// The most dumps that are kept when the program ends unasked.
-const OLD_MAX: usize = 99;
+/// The most files with a number at their end that differ only in that.
+const NUMBER_MAX: usize = 9999;
+
+/// How often something is tried that a note ends.
+const TRIES: usize = 20;
 
 /// The file for `Dump` and `Load` when none is named.
-const DUMP: &[u8] = b"acme.dump";
+const DUMP: &str = "acme.dump";
 
 /// The bits of a mode that are permissions.
 const PERMISSIONS: u32 = 0o777;
@@ -183,8 +202,8 @@ pub trait Files {
     fn show(&mut self, editor: &mut Editor);
     /// Move the mouse to a point of the screen, if that can be done.
     fn point(&mut self, x: i32, y: i32);
-    /// The path for a new file beside `path`, which no other program has for one.
-    fn beside(&mut self, path: &str) -> String;
+    /// The number of this program, which no other has while it lives.
+    fn pid(&mut self) -> u64;
     /// The time in milliseconds, from any start.
     fn now(&mut self) -> u64;
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
@@ -277,24 +296,24 @@ enum Saved {
 enum Unsaved {
     /// All that was there.
     Whole(Reason),
-    /// A part of the text, in place of the old, and whether all of it is in the new file.
-    Damaged(Reason, bool),
-    /// Maybe nothing of its name.
-    Aside(Reason),
+    /// A part of the text, in place of the old, and the new file, if all of it is there.
+    Damaged(Reason, Option<String>),
+    /// Maybe nothing of its name, but the new file.
+    Aside(Reason, String),
 }
 
 /// What is said of a save that didn't go as it should, and where the text is then.  `held` says it
 /// when it is in no file.
-fn told(path: &str, new: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String> {
+fn told(path: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String> {
     let said = match result {
         Ok(Saved::Replaced) => return None,
         Ok(Saved::InPlace(why)) => format!("written in place: {why}"),
         Err(Unsaved::Whole(why)) => format!("{why}"),
-        Err(Unsaved::Damaged(why, true)) => {
+        Err(Unsaved::Damaged(why, Some(new))) => {
             format!("{why}; the file is damaged, and the whole text is in {new}")
         }
-        Err(Unsaved::Damaged(why, false)) => format!("{why}{held}"),
-        Err(Unsaved::Aside(why)) => format!(
+        Err(Unsaved::Damaged(why, None)) => format!("{why}{held}"),
+        Err(Unsaved::Aside(why, new)) => format!(
             "{why}; if there is no such file now, the old one is {path}{ASIDE} and the new one \
              {new}"
         ),
@@ -302,27 +321,42 @@ fn told(path: &str, new: &str, result: Result<Saved, Unsaved>, held: &str) -> Op
     Some(format!("{path}: {said}\n"))
 }
 
-/// Give the dump `new` the name `path`, and the file that has it another, which is returned.
-fn put_in_place(path: &str, new: &str, files: &mut impl Files) -> Result<Option<String>, Reason> {
-    let mut old = None;
-    if let Some(held) = stat(path, files)? {
-        if held.is_dir() {
-            return Err("is a directory".into());
-        }
-        for number in 1..=OLD_MAX {
-            let name = format!("{path}.{number}");
-            if stat(&name, files)?.is_none() {
-                files.replace(&name, path)?;
-                old = Some(name);
-                break;
-            }
-        }
-        if old.is_none() {
-            return Err("there are too many of them".into());
+/// The first path that nothing has of `stem` with a number at its end.
+fn free(stem: &str, files: &mut impl Files) -> Result<String, Reason> {
+    for number in 1..=NUMBER_MAX {
+        let path = format!("{stem}.{number}");
+        if patiently(|| stat(&path, files))?.is_none() {
+            return Ok(path);
         }
     }
-    files.replace(path, new)?;
-    Ok(old)
+    Err("there are too many files like it".into())
+}
+
+/// The path for a new file beside `path`, which no other living program makes.
+fn beside(path: &str, files: &mut impl Files) -> Result<String, Reason> {
+    free(&format!("{path}.~{}", files.pid()), files)
+}
+
+/// Do `work` again while a note ends it.
+fn patiently<T>(mut work: impl FnMut() -> Result<T, Reason>) -> Result<T, Reason> {
+    for _ in 1..TRIES {
+        match work() {
+            Err(why) if why.is_interrupted() => (),
+            result => return result,
+        }
+    }
+    work()
+}
+
+/// The numbers in the name of a dump that a program wrote as it ended, or none in that of `Dump`.
+/// Any other name has no order.
+fn order(name: &str) -> Option<Option<(u64, u64)>> {
+    let rest = name.strip_prefix(DUMP)?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let (pid, number) = rest.strip_prefix('.')?.split_once('.')?;
+    Some(Some((pid.parse().ok()?, number.parse().ok()?)))
 }
 
 impl From<Reason> for Unsaved {
@@ -659,7 +693,7 @@ impl Session {
             self.editor.set_kept(id, true).map_err(with(&path))?;
             self.editor.mark_saved(id, mark).map_err(with(&path))?;
         }
-        if let Some(said) = told(&path, &files.beside(&path), result, DAMAGED) {
+        if let Some(said) = told(&path, result, DAMAGED) {
             self.say(dir, &said);
         }
         Ok(())
@@ -675,7 +709,7 @@ impl Session {
     ) -> Result<(), Fault> {
         let old = self.check_target(id, path, files).map_err(with(path))?;
         let result = self.with_notice("Put", range.len(), files, |session, files| {
-            session.write_in_place(Source::Body(id), path, range, old.as_ref(), false, files)
+            session.write_in_place(Source::Body(id), path, range, old.as_ref(), None, files)
         });
         if let Err(Unsaved::Whole(why)) = result {
             return Err(with(path)(why));
@@ -683,7 +717,7 @@ impl Session {
         if let Ok(stat) = files.stat(path) {
             self.know(id, path, &stat);
         }
-        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why)) = result else { return Ok(()) };
+        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why, _)) = result else { return Ok(()) };
         Err(Fault { end: DAMAGED, ..with(path)(why) })
     }
 
@@ -713,26 +747,30 @@ impl Session {
         old: Option<&OwnedStat>,
         files: &mut impl Files,
     ) -> Result<Saved, Unsaved> {
-        let new = files.beside(path);
+        let new = beside(path, files);
         let whole = 0..match source {
             Source::Body(id) => self.editor.text(TextId::Body(id)).map_err(Reason::from)?.len(),
             Source::Dump(bytes) => bytes.len(),
         };
-        let written = self.write(source, &new, whole.clone(), old, files);
-        let is_beside = written.is_ok();
-        let result = match written {
-            Ok(()) => self.replace(source, path, &new, old, files),
-            Err(why) => Err(Unsaved::Whole(why)),
+        let written = new.as_ref().map_err(|why| *why).and_then(|new| {
+            self.write(source, new, whole.clone(), old, files)?;
+            Ok(new.as_str())
+        });
+        let result = match &written {
+            Ok(new) => self.replace(source, path, new, old, files),
+            Err(why) => Err(Unsaved::Whole(*why)),
         };
         let result = match result {
             Ok(()) => return Ok(Saved::Replaced),
             Err(Unsaved::Whole(why)) if REFUSALS.contains(&why.as_str()) => self
-                .write_in_place(source, path, whole, old, is_beside, files)
+                .write_in_place(source, path, whole, old, written.ok(), files)
                 .map(|()| Saved::InPlace(why)),
             Err(unsaved) => Err(unsaved),
         };
-        if !matches!(result, Err(Unsaved::Aside(_) | Unsaved::Damaged(_, true))) {
-            let _ = files.remove(&new);
+        if let Ok(new) = &new
+            && !matches!(result, Err(Unsaved::Aside(..) | Unsaved::Damaged(_, Some(_))))
+        {
+            let _ = files.remove(new);
         }
         result
     }
@@ -745,14 +783,18 @@ impl Session {
         path: &str,
         range: Range<usize>,
         old: Option<&OwnedStat>,
-        is_beside: bool,
+        beside: Option<&str>,
         files: &mut impl Files,
     ) -> Result<(), Unsaved> {
         let version = |stat: Option<OwnedStat>| stat.as_ref().map(Version::of);
         let before = version(stat(path, files)?);
         let Err(why) = self.write(source, path, range, old, files) else { return Ok(()) };
         let is_same = stat(path, files).is_ok_and(|now| version(now) == before);
-        Err(if is_same { Unsaved::Whole(why) } else { Unsaved::Damaged(why, is_beside) })
+        Err(if is_same {
+            Unsaved::Whole(why)
+        } else {
+            Unsaved::Damaged(why, beside.map(String::from))
+        })
     }
 
     /// Have the file `new`, which was just written, take the place of `path`.
@@ -787,7 +829,7 @@ impl Session {
                 Err(Unsaved::Whole(why))
             }
             (Ok(None), None) => Err(Unsaved::Whole(why)),
-            _ => Err(Unsaved::Aside(why)),
+            _ => Err(Unsaved::Aside(why, new.into())),
         }
     }
 
@@ -828,38 +870,114 @@ impl Session {
             return Ok(None);
         }
         let tag = self.lasting_tag().unwrap_or_default();
-        let whole = dump::write(&self.editor, &self.dir, &tag);
-        let mut fault = String::new();
+        let whole = dump::write(&self.editor, &self.dir, &tag).ok();
+        let (mut faults, mut parts) = (String::new(), String::new());
         for dir in [&self.home[..], "/tmp"] {
-            let path = format!("{}/{}", dir.trim_end_matches('/'), lossy(DUMP));
-            let new = files.beside(&path);
-            let written = match &whole {
-                Ok(bytes) => files.write(&new, DUMP_MODE, [bytes, b""]),
-                Err(_) => files.write_by(&new, DUMP_MODE, &mut |put| {
-                    dump::write_to(&self.editor, &self.dir, &tag, put)
+            match self.rescue_in(dir, whole.as_deref(), &tag, &mut parts, files) {
+                Ok((path, is_loadable)) => {
+                    let limit = if is_loadable { "" } else { ", which is too large for Load" };
+                    let why = if faults.is_empty() { "" } else { "; not in " };
+                    let faults = faults.trim_end_matches("; ");
+                    return Ok(Some(format!(
+                        "what isn't saved is in {path}{limit}{why}{faults}{parts}"
+                    )));
+                }
+                Err(why) => faults += &format!("{dir}: {why}; "),
+            }
+        }
+        Err(format!("{faults}what isn't saved is lost{parts}"))
+    }
+
+    /// Write a dump to a new file in `dir`, and return its path and whether `Load` can read it.
+    /// What is left of one that failed is added to `parts`.
+    fn rescue_in(
+        &self,
+        dir: &str,
+        whole: Option<&[u8]>,
+        tag: &TopTag,
+        parts: &mut String,
+        files: &mut impl Files,
+    ) -> Result<(String, bool), Reason> {
+        let stem = format!("{}/{DUMP}.{}", dir.trim_end_matches('/'), files.pid());
+        let mut broken: Vec<String> = Vec::new();
+        let result = patiently(|| {
+            let path = free(&stem, files)?;
+            let mut len = 0;
+            let written = match whole {
+                Some(bytes) => files.write(&path, DUMP_MODE, [bytes, b""]),
+                None => files.write_by(&path, DUMP_MODE, &mut |put| {
+                    len = 0;
+                    dump::write_to(&self.editor, &self.dir, tag, &mut |piece| {
+                        len += piece.len();
+                        put(piece)
+                    })
                 }),
             };
             if let Err(why) = written {
-                let _ = files.remove(&new);
-                fault += &format!("{path}: {why}; ");
-                continue;
-            }
-            return Ok(Some(match put_in_place(&path, &new, files) {
-                Ok(None) => format!("what isn't saved is in {path}"),
-                Ok(Some(old)) => {
-                    format!("what isn't saved is in {path}, and the dump before in {old}")
+                match patiently(|| stat(&path, files)) {
+                    Ok(None) => (),
+                    Ok(Some(stat)) if stat.length == 0 => drop(files.remove(&path)),
+                    _ => broken.push(path),
                 }
-                Err(why) => format!("what isn't saved is in {new}: {path}: {why}"),
-            }));
+                return Err(why);
+            }
+            Ok((path, whole.is_some() || dump::is_loadable(&self.editor, len)))
+        });
+        for path in broken {
+            if result.is_err() || patiently(|| files.remove(&path)).is_err() {
+                *parts += &format!("; a part of it is in {path}");
+            }
         }
-        Err(fault + "what isn't saved is lost")
+        result
+    }
+
+    /// Have the newest dump in the home in place of all, or the newest that is whole, and say which
+    /// it is and which others are there.
+    pub fn restore_newest(&mut self, files: &mut impl Files) {
+        let home = self.home.clone();
+        let mut names: Vec<String> = Vec::new();
+        let listed = files.list(&home, &mut |name, is_dir| {
+            if !is_dir && order(name).is_some() {
+                names.push(name.into());
+            }
+            Ok(())
+        });
+        let mut faults: Vec<Fault> = listed.map_err(with(&home)).err().into_iter().collect();
+        let mut found = Vec::new();
+        for name in names {
+            let path = format!("{}/{name}", home.trim_end_matches('/'));
+            match files.stat(&path) {
+                Ok(stat) => found.push((stat.mtime, order(&name), path)),
+                Err(why) => faults.push(with(&path)(why)),
+            }
+        }
+        found.sort_unstable();
+        let mut paths: Vec<String> = found.into_iter().rev().map(|(.., path)| path).collect();
+        let dir = self.dir.clone();
+        let taken = paths.iter().position(|path| {
+            let result = self.load_dump(&dir, Some(path.as_bytes()), files);
+            result.map_err(|fault| faults.push(fault)).is_ok()
+        });
+        let dir = self.dir.clone();
+        let mut said = match taken.map(|at| paths.remove(at)) {
+            Some(path) => format!("{path}: loaded\n"),
+            None => format!("{home}: no dump to load\n"),
+        };
+        if !paths.is_empty() {
+            said += "other dumps, the newest first:\n";
+            paths.iter().for_each(|path| said += &format!("{path}\n"));
+        }
+        faults.into_iter().for_each(|fault| self.report(&dir, Err(fault)));
+        self.say(&dir, &said);
     }
 
     /// The path of the file for `Dump` and `Load`, which is called `name` in the directory `dir`.
     fn dump_path(&self, dir: &str, name: Option<&[u8]>) -> Result<String, Fault> {
-        let path =
-            name.map_or_else(|| names::resolve(&self.home, DUMP), |name| names::resolve(dir, name));
-        path.map_err(with(&lossy(name.unwrap_or(DUMP))))
+        let path = name.map_or_else(
+            || names::resolve(&self.home, DUMP.as_bytes()),
+            |name| names::resolve(dir, name),
+        );
+        path.map_err(with(&lossy(name.unwrap_or(DUMP.as_bytes()))))
     }
 
     /// Write the state of the editor to a file.
@@ -876,7 +994,7 @@ impl Session {
         let result = self.with_notice("Dump", bytes.len(), files, |session, files| {
             session.save(Source::Dump(&bytes), &path, old.as_ref(), files)
         });
-        if let Some(said) = told(&path, &files.beside(&path), result, "; the file is damaged") {
+        if let Some(said) = told(&path, result, "; the file is damaged") {
             self.say(dir, &said);
         }
         Ok(())

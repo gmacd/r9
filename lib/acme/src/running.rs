@@ -47,8 +47,8 @@ impl Files for NoFiles {
     fn write(&mut self, _: &str, _: u32, _: [&[u8]; 2]) -> Result<(), Reason> {
         Err(NONE.into())
     }
-    fn beside(&mut self, path: &str) -> String {
-        path.into()
+    fn pid(&mut self) -> u64 {
+        1
     }
     fn write_by(&mut self, _: &str, _: u32, _: &mut Give) -> Result<(), Reason> {
         Err(NONE.into())

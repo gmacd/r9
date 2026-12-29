@@ -39,10 +39,10 @@
 //! # The end
 //!
 //! The first process takes the notes `hangup`, `interrupt` and `kill` as the end of its input, and
-//! then [rescues](rescue) what isn't saved, as it does when the window is gone.  What it does with
-//! a file is broken off or goes on, and if that takes more than [`LATE_MAX`] alarms, or the rescue
-//! more than [`RESCUE`] milliseconds, as with a server that doesn't answer, the program ends all
-//! the same.  What ends a process by its `ctl` can't be noticed.
+//! then [rescues](begin_rescue) what isn't saved, as it does when the window is gone.  What it does
+//! with a file is broken off or goes on, and if that takes more than [`LATE_MAX`] alarms, or the
+//! rescue more than [`RESCUE`] milliseconds, as with a server that doesn't answer, the program ends
+//! all the same.  What ends a process by its `ctl`, as `kill acme | rc` does, can't be noticed.
 //!
 //! # What repeats
 //!
@@ -94,9 +94,8 @@ static IS_FIRST: AtomicBool = AtomicBool::new(false);
 static IS_TOLD: AtomicBool = AtomicBool::new(false);
 static LATE: AtomicU32 = AtomicU32::new(0);
 
-/// Whether it rescues what isn't saved, and whether a note came meanwhile.
+/// Whether it rescues what isn't saved.
 static IS_RESCUING: AtomicBool = AtomicBool::new(false);
-static IS_DISTURBED: AtomicBool = AtomicBool::new(false);
 
 /// The messages to the first process.
 pub struct Input {
@@ -175,9 +174,7 @@ fn handle(note: &str) -> bool {
         return true;
     }
     if ENDS.contains(&note.trim_end_matches('\n')) && IS_FIRST.load(Ordering::Relaxed) {
-        if IS_RESCUING.load(Ordering::Relaxed) {
-            IS_DISTURBED.store(true, Ordering::Relaxed);
-        } else {
+        if !IS_RESCUING.load(Ordering::Relaxed) {
             IS_TOLD.store(true, Ordering::Relaxed);
             end_alarm();
         }
@@ -192,19 +189,12 @@ pub fn end_alarm() {
     libr9::alarm(if is_repeated { TICK.into() } else { 0 });
 }
 
-/// Do `work`, the last of this process, which ends if that takes too long.  When it fails and a
-/// note came, that may be why, so it is done again.
-pub fn rescue<T, E>(mut work: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+/// Take no more notes for the end, and end this process if what it does now takes too long.
+pub fn begin_rescue() {
     IS_TOLD.store(false, Ordering::Relaxed);
     libr9::alarm(RESCUE);
     IS_RESCUING.store(true, Ordering::Relaxed);
     libr9::alarm(RESCUE);
-    loop {
-        let result = work();
-        if result.is_ok() || !IS_DISTURBED.swap(false, Ordering::Relaxed) {
-            return result;
-        }
-    }
 }
 
 /// Start a process, made with `flags`, that does `work` with the descriptors of `files` and has no

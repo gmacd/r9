@@ -1,12 +1,15 @@
 //! An editor like Plan 9's `acme`: `acme [file ...]` in a window, or `window acme file ...`.
 //! It opens the files and directories, or the current directory, and ends with `Exit`.
 //! `acme -l file` begins with the state that `Dump` wrote to the file, and opens no others.  When
-//! that fails, a window says why, and there is no other.
+//! that fails, a window says why, and there is no other.  `acme -l` takes the newest in `$home`.
 //!
-//! When the window is deleted or the program killed, and a text isn't saved, the state is written
-//! to `$home/acme.dump`, or to `/tmp` if that fails, and the console says so.  A dump that is there
-//! gets a number at its end.  Nothing can be done when memory runs out in the middle of something,
-//! or a process is ended by its `ctl`.
+//! When the window is deleted or a note ends the program, and a text isn't saved, the state is
+//! written to a new file `$home/acme.dump.PID.N`, or to `/tmp` if that can't be done, and the
+//! console says so.  Nobody removes these files.
+//!
+//! `kill acme | rc` rescues nothing: it writes to the `ctl` of each process, which can't be caught.
+//! `kill acme | sed 's/ctl/note/' | rc` sends notes, and what isn't saved is written.  Nothing can
+//! be done either when memory runs out in the middle of something.
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
@@ -59,12 +62,12 @@ const NS_PER_MS: i64 = 1_000_000;
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
-    let mut dump = None;
+    let (mut is_loading, mut dump) = (false, None);
     while let Some(flag) = flags.next_flag() {
-        dump = flags.value().filter(|_| flag == 'l');
-        if dump.is_none() {
-            libr9::usage("acme [-l file | file ...]")
+        if flag != 'l' {
+            libr9::usage("acme [-l [file] | file ...]")
         }
+        (is_loading, dump) = (true, flags.value());
     }
     if libr9::path_stat(WINDOW).is_err() {
         libr9::fail("no window", "run it as `window acme` when wsys is running".into())
@@ -72,6 +75,7 @@ extern "C" fn main() {
     let open = |path| File::open(path, libr9::OREAD).unwrap_or_else(|err| libr9::fail(path, err));
     let (mouse, keys) = (open("/dev/mouse"), open("/dev/kbd"));
     let dir = libr9::path_current().unwrap_or_else(|err| libr9::fail(".", err));
+    let pid = libr9::own_pid().unwrap_or_else(|err| libr9::fail("#c/pid", err));
     let started = Input::start(mouse, keys);
     let (input, mut programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
     let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
@@ -84,9 +88,11 @@ extern "C" fn main() {
     if let Some(home) = home() {
         session.set_home(home);
     }
-    let mut disk = Disk::new(pixels);
+    let mut disk = Disk::new(pixels, pid);
     if let Some(dump) = dump {
         session.restore(dump, &mut disk);
+    } else if is_loading {
+        session.restore_newest(&mut disk);
     } else {
         let mut names = flags.operands().peekable();
         let current = names.peek().is_none().then_some(".");
@@ -94,7 +100,8 @@ extern "C" fn main() {
     }
     let result = serve(&mut session, &mut disk, input, &mut programs);
     if result.is_err() {
-        match processes::rescue(|| session.rescue(&mut disk)) {
+        processes::begin_rescue();
+        match session.rescue(&mut disk) {
             Ok(None) => (),
             Ok(Some(said)) | Err(said) => tell_console(&said),
         }

@@ -200,6 +200,12 @@ pub fn write(editor: &Editor, dir: &str, tag: &TopTag) -> Result<Vec<u8>, Reason
     Ok(bytes)
 }
 
+/// Whether [`Dump::parse`] takes a state of `len` bytes of this editor.
+pub fn is_loadable(editor: &Editor, len: usize) -> bool {
+    let desk = &editor.desk;
+    len <= LARGEST && desk.windows().count() <= MOST && desk.columns.sizes().count() <= MOST
+}
+
 /// Give the state to `put`, which needs little memory.
 pub fn write_to(
     editor: &Editor,

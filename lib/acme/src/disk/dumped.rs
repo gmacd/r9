@@ -334,8 +334,8 @@ fn a_device_is_never_dumped_to() {
     assert!(!user.disk.done.iter().any(|done| done.starts_with("create")));
 }
 
-/// The state is written when the program ends unasked, but only if a text isn't saved, and a dump
-/// that is there stays, under another name.
+/// The state is written when the program ends unasked, but only if a text isn't saved, and to a new
+/// file each time.  The newest of all dumps comes back, and the others are named.
 #[test]
 fn what_is_not_saved_is_rescued() {
     let (mut user, id) = User::with_file("old\n");
@@ -343,50 +343,199 @@ fn what_is_not_saved_is_rescued() {
     assert!(user.disk.done.is_empty());
     user.run_at_top("Dump");
     let own = user.disk.said("/d/acme.dump");
-    for (text, want) in [("1\n", "/d/acme.dump.1"), ("2\n", "/d/acme.dump.2")] {
-        user.edit(id, text);
+    user.disk.mtimes.insert("/d/acme.dump".into(), 5);
+    for (pid, path) in [(9, "/d/acme.dump.9.1"), (10, "/d/acme.dump.10.1"), (9, "/d/acme.dump.9.2")]
+    {
+        user.disk.pid = pid;
+        user.edit(id, path);
+        user.disk.done.clear();
         let said = user.session.rescue(&mut user.disk).unwrap().unwrap();
-        assert!(said.contains("/d/acme.dump,") && said.ends_with(want), "{said}");
-        assert_eq!(user.disk.said("/d/acme.dump.1"), own);
+        assert_eq!(said, format!("what isn't saved is in {path}"));
+        assert_eq!(user.disk.done, [format!("create {path}"), format!("write {path}")]);
+        assert!(user.disk.said(path).contains(path));
+        user.disk.mtimes.insert(path.into(), 7);
     }
-    assert!(user.disk.said("/d/acme.dump.2").contains("1\n"));
+    assert_eq!(user.disk.said("/d/acme.dump"), own);
+    user.disk.put("/d/acme.dump.x", 0o600, b"");
+    user.disk.put("/d/acme.dump.11.1", 0o600, &own.as_bytes()[..own.len() / 2]);
+    user.disk.mtimes.insert("/d/acme.dump.11.1".into(), 8);
     let mut other = User::new(&[]);
     std::mem::swap(&mut other.disk, &mut user.disk);
-    other.session.restore("acme.dump", &mut other.disk);
-    assert_eq!(other.state(), [("/d/f".into(), "2\n".into(), true)]);
-    assert!(other.disk.files.keys().all(|path| !path.contains('~')));
+    other.session.restore_newest(&mut other.disk);
+    assert_eq!(
+        other.errors("/d"),
+        "/d/acme.dump.11.1: is damaged, or no dump\n/d/acme.dump.10.1: loaded\nother dumps, the \
+         newest first:\n/d/acme.dump.11.1\n/d/acme.dump.9.2\n/d/acme.dump.9.1\n/d/acme.dump\n"
+    );
+    assert_eq!(other.state()[0], ("/d/f".into(), "/d/acme.dump.10.1".into(), true));
 }
 
-/// The state is somewhere, and it is said where, when any one step fails, and all after it in the
-/// first directory.  With memory for no copy of a text it is the same.
+#[test]
+fn a_home_without_a_dump_is_told_of() {
+    let mut user = User::new(&[("/d/a", "x")]);
+    user.session.restore_newest(&mut user.disk);
+    assert_eq!(user.errors("/d"), "/d: no dump to load\n");
+}
+
+/// The state is somewhere, and it is said where, when any one step fails.  It is in the home if a
+/// note was all.  With memory for no copy of a text it is the same.
 #[test]
 fn a_rescue_does_what_it_can() {
     let text = "a line of a text\n".repeat(3000);
-    let rescued = |at: usize, fails: usize| {
+    let rescued = |at: usize, why: &'static str, fails: usize| {
         let (mut user, id) = User::with_file("old\n");
         user.session.set_home("/h".into());
-        user.disk.put("/h/acme.dump", 0o600, b"acme dump 1\nanother\n");
         user.edit(id, &text);
         user.disk.steps = 0;
-        user.disk.trouble = Some(Trouble { at, why: "disk error", is_lasting: false });
+        user.disk.trouble = Some(Trouble { at, why, is_lasting: false });
         let User { session, disk } = &mut user;
         let said = with_large_allocations(fails, LARGE, || session.rescue(disk));
         let said = said.unwrap().unwrap();
         let steps = user.disk.steps;
         user.disk.trouble = None;
-        let mut files = user.disk.files.iter();
-        assert!(files.any(|(_, file)| file.bytes == b"acme dump 1\nanother\n"), "{at} {said}");
-        let path = user.disk.files.iter().find(|(_, file)| {
-            file.bytes.len() > text.len() && crate::dump::Dump::parse(&file.bytes).is_ok()
-        });
-        let path = path.expect("no dump").0.clone();
-        assert!(said.contains(&path), "{at}: {path} is not in {said}");
+        let (mut whole, mut parts) = (vec![], vec![]);
+        for (path, file) in user.disk.files.iter().filter(|(path, _)| path.contains("dump")) {
+            let is_whole = crate::dump::Dump::parse(&file.bytes).is_ok();
+            if is_whole { whole.push(path) } else { parts.push(path) }
+        }
+        assert_eq!(whole.len(), 1, "{at} {why}: {said}");
+        assert!(said.contains(&format!("is in {}", whole[0])), "{at}: {said}");
+        parts.iter().for_each(|path| assert!(said.contains(&format!("a part of it is in {path}"))));
+        let is_home = whole[0].starts_with("/h/");
+        assert!(is_home || why == "disk error", "{at} {why}: {said}");
+        assert_eq!(said.contains("not in /h: disk error"), !is_home, "{said}");
+        assert!(!is_home || parts.is_empty(), "{said}");
         steps
     };
-    let steps = rescued(usize::MAX, usize::MAX);
-    assert_eq!(rescued(usize::MAX, 0), steps);
-    assert!(steps > 5);
-    for at in 1..=steps {
-        rescued(at, usize::MAX);
+    let steps = rescued(usize::MAX, "", usize::MAX);
+    assert_eq!(rescued(usize::MAX, "", 0), steps);
+    assert!(steps > 3);
+    for why in ["interrupted", "disk error"] {
+        for at in 1..=steps {
+            rescued(at, why, usize::MAX);
+            rescued(at, why, 0);
+        }
     }
+}
+
+/// When nothing can be written whole, what there is stays and is named.
+#[test]
+fn a_part_of_a_rescue_is_called_so() {
+    let mut user = changed();
+    user.disk.faults = vec![
+        ("write /d/acme.dump.0.1", "file system full"),
+        ("create /tmp/acme.dump.0.1", "permission denied"),
+    ];
+    assert_eq!(
+        user.session.rescue(&mut user.disk),
+        Err("/d: file system full; /tmp: permission denied; what isn't saved is lost; a part of it \
+             is in /d/acme.dump.0.1"
+            .into())
+    );
+    assert!(user.disk.said("/d/acme.dump.0.1").starts_with("acme dump 1\n"));
+}
+
+/// More windows than `Load` takes are written all the same, and that is said.
+#[test]
+fn a_rescue_that_is_too_large_says_so() {
+    let mut user = changed();
+    let id = user.session.editor.windows().next().unwrap();
+    for _ in 0..1000 {
+        user.session.editor.open_twin(id).unwrap();
+    }
+    let said = user.session.rescue(&mut user.disk).unwrap().unwrap();
+    assert_eq!(said, "what isn't saved is in /d/acme.dump.0.1, which is too large for Load");
+}
+
+/// The files for a program, while another ends too, in the middle of a step.
+struct Racing<'a> {
+    disk: &'a mut Disk,
+    pid: u64,
+    at: usize,
+    other: Option<Session>,
+}
+
+impl Racing<'_> {
+    fn step(&mut self) -> &mut Disk {
+        self.at = self.at.wrapping_sub(1);
+        if self.at == 0
+            && let Some(mut other) = self.other.take()
+        {
+            let mut files = Racing { disk: self.disk, pid: 2, at: 0, other: None };
+            assert!(other.rescue(&mut files).is_ok());
+        }
+        self.disk
+    }
+}
+
+impl Files for Racing<'_> {
+    fn show(&mut self, _: &mut Editor) {}
+    fn point(&mut self, _: i32, _: i32) {}
+    fn pid(&mut self) -> u64 {
+        self.pid
+    }
+    fn now(&mut self) -> u64 {
+        0
+    }
+    fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason> {
+        self.step().stat(path)
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason> {
+        self.step().read(path)
+    }
+    fn list(
+        &mut self,
+        path: &str,
+        each: &mut dyn FnMut(&str, bool) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        self.step().list(path, each)
+    }
+    fn check_writable(&mut self, path: &str) -> Result<(), Reason> {
+        self.step().check_writable(path)
+    }
+    fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason> {
+        self.step().write(path, mode, pieces)
+    }
+    fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason> {
+        self.step().write_by(path, mode, give)
+    }
+    fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {
+        self.step().set_mode(path, mode)
+    }
+    fn replace(&mut self, _: &str, _: &str) -> Result<(), Reason> {
+        panic!("a rescue replaces nothing")
+    }
+    fn remove(&mut self, path: &str) -> Result<(), Reason> {
+        self.step().remove(path)
+    }
+}
+
+/// Two programs that end at once lose neither's text, nor an older dump.
+#[test]
+fn two_rescues_at_once_are_both_there() {
+    for at in 1..=2 {
+        let [mut a, b] = ["text of A", "text of B"].map(|text| {
+            let (mut user, id) = User::with_file("old\n");
+            user.edit(id, text);
+            user
+        });
+        a.disk.put("/d/acme.dump", 0o600, b"acme dump 1\nOLD\n");
+        let User { session, disk } = &mut a;
+        let mut files = Racing { disk, pid: 1, at, other: Some(b.session) };
+        assert!(session.rescue(&mut files).is_ok() && files.other.is_none());
+        for (path, text) in [("", "OLD"), (".1.1", "text of A"), (".2.1", "text of B")] {
+            assert!(a.disk.said(&format!("/d/acme.dump{path}")).contains(text), "{at} {path}");
+        }
+    }
+}
+
+/// A new file that an earlier program left stays as it is.
+#[test]
+fn a_new_file_that_was_left_is_not_written_over() {
+    let (mut user, id) = User::with_file("old\n");
+    user.disk.put("/d/f.~0.1", 0o644, b"left\n");
+    user.edit(id, "new\n");
+    user.run(id, "Put");
+    assert_eq!(user.disk.said("/d/f.~0.1") + &user.disk.said("/d/f"), "left\nnew\n");
+    assert!(!user.disk.files.contains_key("/d/f.~0.2"));
 }

@@ -557,33 +557,59 @@ wait_for "Put leaves a box full" has_pixels "16,84,ffffff" "16,$twin,ffffff"
 shell "kill acme | rc; echo loaders^' were killed'" "loaders were killed"
 until_shell gone "a kill leaves a process"
 
-# What isn't saved when the window is deleted, or a note kills acme, is in the home, and a dump
-# that is there gets a number.  Without such a text there is none.
-shell "echo one >a; rm -f \$home/acme.dump*; echo home^' is empty'" "home is empty"
+# What isn't saved when the window is deleted, or a note ends acme, is in a new file in the home each
+# time, and not in /tmp.  Without such a text there is none.
+rescued="acme: what isn't saved is in /n/disk/usr/none/acme.dump."
+shell "echo one >a; rm -f \$home/acme.dump*; ~ \$home /n/disk/usr/none && echo home^' is on the disk'" \
+    "home is on the disk"
+delete='for(w in /mnt/[0-9]*) {echo delete >$w/wctl &}'
 start a
-shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo a^' was deleted'" "a was deleted"
+shell "$delete; echo a^' was deleted'" "a was deleted"
 until_shell gone "a window that is deleted leaves a process"
 shell "! ls \$home | grep acme.dump >/dev/null && echo nothing^' to save'" "nothing to save"
 start a
 go 200 600
 type_keys q r
 wait_for "typing changes nothing" has_pixels "16,84,$filled"
-shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo q^' was deleted'" "q was deleted"
+shell "$delete; echo q^' was deleted'" "q was deleted"
 until_shell gone "a window that is deleted leaves a process"
-wait_for "the console says nothing" grep -qa "acme: what isn't saved is in .*/acme.dump" "$dir/log"
+wait_for "the console says nothing" grep -qaF "$rescued" "$dir/log"
 shell "has a one && echo a^' is as it was'" "a is as it was"
 wait_for "the window is still there" has_pixels 500,400,304050
-echo "window -r 10 30 1000 700 acme -l \$home/acme.dump &" >&4
-wait_for "acme -l doesn't show the text" has_pixels "500,84,$tag" "16,84,$filled" 800,400,$blank
+echo "window -r 10 30 1000 700 acme -l &" >&4
+wait_for "acme -l doesn't show the text" has_pixels "16,84,$filled"
 shell "kill acme | sed 's/ctl/note/' | rc; echo that^' was killed'" "that was killed"
 until_shell gone "a kill leaves a process"
-until_shell "{ls \$home | grep 'acme.dump.1' >/dev/null}" "the first dump is not kept"
-wait_for "the window is still there" has_pixels 500,400,304050
-echo "window -r 10 30 1000 700 acme -l \$home/acme.dump &" >&4
-wait_for "acme -l doesn't show the text" has_pixels "500,84,$tag" "16,84,$filled" 800,400,$blank
-for time in 1 2; do run "/tmp/t/a Del Snarf Put" 74 Put; wait_for "Put says nothing" has_pixels 800,400,$body; done
-until_shell "has a qrone" "the text has not come back"
-shell "kill acme | rc; echo last^' was killed'" "last was killed"
-until_shell gone "a kill leaves a process"
+shell "count=\`{ls \$home | grep 'acme.dump\.' | wc -l}; ~ \$count 2 && echo both^' are kept'" "both are kept"
+
+# Two that end at once lose neither's text, and acme -l says which of the two dumps it took.
+shell "rm -f \$home/acme.dump*; echo two >b; echo home^' is empty'" "home is empty"
+for name in a b; do
+    wait_for "the window is still there" has_pixels 500,400,304050
+    start $name
+    go 200 500
+    go 200 600
+    type_keys $name $name z
+    wait_for "typing changes nothing" has_pixels "16,84,$filled"
+    [ $name = b ] || shell "for(w in /mnt/[0-9]*) echo hide >\$w/wctl; echo $name^' is hidden'" "$name is hidden"
+done
+shell "$delete; echo two^' were deleted'" "two were deleted"
+until_shell gone "windows that are deleted leave a process"
+shell "cat \$home/acme.dump.* >both; grep '^aazone' both >/dev/null && grep '^bbztwo' both >/dev/null && echo both^' texts are there'" \
+    "both texts are there"
+shell "! ls /tmp | grep acme.dump >/dev/null && echo none^' is in tmp'" "none is in tmp"
+for name in a b; do
+    shell "file=\`{grep -l '^$name$name' \$home/acme.dump.*}; echo found^' $name'" "found $name"
+    wait_for "the window is still there" has_pixels 500,400,304050
+    echo "window -r 10 30 1000 700 acme -l \$file &" >&4
+    wait_for "acme -l doesn't show the text" has_pixels "500,84,$tag" "16,84,$filled" 800,400,$blank
+    for time in 1 2; do
+        run "/tmp/t/$name Del Snarf Put" 74 Put
+        [ $time = 2 ] || wait_for "Put says nothing" has_pixels 800,400,$body
+    done
+    until_shell "grep '^$name$name' $name >/dev/null" "the text has not come back"
+    shell "kill acme | rc; echo $name^' was killed'" "$name was killed"
+    until_shell gone "a kill leaves a process"
+done
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"
