@@ -282,6 +282,18 @@ pub fn mask(id: usize) {
     regs().dist.write32_and_wait(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
 }
 
+/// Enable the edge-triggered interrupt `id` again, after [`mask`], with the handler that
+/// it has kept.  An edge that is pending from before is dropped.
+pub fn unmask_edge(id: usize) {
+    enable_afresh(&regs().dist, id);
+}
+
+fn enable_afresh(dist: &impl Registers, id: usize) {
+    let (word, bit) = (4 * (id / 32), 1 << (id % 32));
+    dist.write32(GICD_ICPENDR + word, bit);
+    dist.write32_and_wait(GICD_ISENABLER + word, bit);
+}
+
 /// Disable interrupt `id` and forget its handler.
 pub fn disable(id: usize) {
     GIC.with(|gic| {
@@ -392,6 +404,10 @@ mod tests {
                         dist.config = value;
                     }
                 }
+                (0x114, 0x0200_0000) => {
+                    assert!(!dist.pending, "enabled with an old edge pending");
+                    dist.enabled = true;
+                }
                 (0x294, 0x0200_0000) => {
                     assert_ne!(dist.config & 1 << 19, 0, "cleared before it is an edge");
                     dist.pending = false;
@@ -414,6 +430,15 @@ mod tests {
         let dist = dist.0.into_inner();
         assert_eq!(dist.config, 0x0008_0002);
         assert!(!dist.enabled && !dist.pending);
+    }
+
+    #[test]
+    fn an_edge_is_enabled_again_without_what_was_pending() {
+        let mut masked = Distributor::new();
+        (masked.enabled, masked.config) = (false, 0x0008_0000);
+        let dist = FakeDistributor(RefCell::new(masked));
+        enable_afresh(&dist, 185);
+        assert!(dist.0.into_inner().enabled);
     }
 
     #[test]

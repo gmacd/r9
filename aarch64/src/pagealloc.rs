@@ -125,10 +125,16 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
 }
 
 /// Allocate physical pages that follow each other, all below `limit`, with room
-/// for `len` bytes.  They are NOT mapped, and caches may hold data of theirs.
-pub fn allocate_physrange(len: usize, limit: PhysAddr) -> Result<PhysRange, PageAllocError> {
+/// for `len` bytes, from a multiple of `align` on.  They are NOT mapped, and caches
+/// may hold data of theirs.
+pub fn allocate_physrange(
+    len: usize,
+    align: usize,
+    limit: PhysAddr,
+) -> Result<PhysRange, PageAllocError> {
     let pages = len.div_ceil(PAGE_SIZE_4K);
-    let start = PAGE_ALLOC.with(|page_alloc| page_alloc.allocate_run(pages, limit))?;
+    let start =
+        PAGE_ALLOC.with(|page_alloc| page_alloc.allocate_run(pages, align as u64, limit))?;
     Ok(PhysRange::with_pa_len(start, pages * PAGE_SIZE_4K))
 }
 

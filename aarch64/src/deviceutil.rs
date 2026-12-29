@@ -1,7 +1,7 @@
 use core::arch::asm;
 
 use port::Result;
-use port::mem::{PhysAddr, PhysRange, VirtRange};
+use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
 
 use crate::io::Mmio;
 use crate::vm::{PhysPageAllocator, VmTraitImpl};
@@ -149,11 +149,54 @@ pub fn map_uncached(range: PhysRange) -> Result<VirtRange> {
     })
 }
 
+/// Allocate `len` bytes of contiguous memory, or somewhat more, for a device that reads
+/// and writes memory past the caches.  They start at a multiple of `align`, end below
+/// `limit`, and are zeroed.
+pub fn alloc_uncached(len: usize, align: usize, limit: PhysAddr) -> Result<(VirtRange, PhysRange)> {
+    let pages = pagealloc::allocate_physrange(len, align, limit)
+        .map_err(|_| "there is not enough memory in one piece")?;
+    let range = map_uncached(pages).inspect_err(|_| free_pages(pages))?;
+    clean_and_invalidate(range);
+    let start = core::ptr::with_exposed_provenance_mut::<u8>(range.start);
+    // SAFETY: the pages were just mapped here for writing, and nothing else uses them.
+    unsafe { core::ptr::write_bytes(start, 0, range.size()) };
+    complete_accesses();
+    Ok((range, pages))
+}
+
+/// Unmap and free what [`alloc_uncached`] returned.
+///
+/// # Safety
+/// Neither the kernel nor the device may use the memory any more.
+pub unsafe fn free_uncached(range: VirtRange, pages: PhysRange) {
+    let unmapped = vm::with_kernel_pagetable(|page_table| {
+        page_table.unmap_range(
+            &VmTraitImpl {},
+            range,
+            vm::PageSize::Page4K,
+            vm::RootPageTableType::Kernel,
+            |_| {},
+        )
+    });
+    match unmapped {
+        Ok(()) => free_pages(pages),
+        Err(err) => println!("error:deviceutil:free_uncached:{pages} stays allocated: {err:?}"),
+    }
+}
+
+fn free_pages(pages: PhysRange) {
+    for page in pages.step_by_rounded(PAGE_SIZE_4K) {
+        if let Err(err) = pagealloc::free_physpage(page) {
+            println!("error:deviceutil:free_pages:{pages} {err:?}");
+        }
+    }
+}
+
 /// Allocate `len` bytes of contiguous memory and map them for good, for a device that
 /// reads and writes memory through the caches.  They are not zeroed.
 pub fn alloc_coherent(len: usize) -> Result<(VirtRange, PhysRange)> {
     const ANYWHERE: PhysAddr = PhysAddr::new(u64::MAX);
-    let pages = pagealloc::allocate_physrange(len, ANYWHERE).map_err(|err| {
+    let pages = pagealloc::allocate_physrange(len, PAGE_SIZE_4K, ANYWHERE).map_err(|err| {
         println!("error:deviceutil:alloc_coherent:{err:?}");
         "failed to allocate coherent memory"
     })?;

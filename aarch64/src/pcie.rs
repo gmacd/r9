@@ -12,7 +12,7 @@ use core::iter::successors;
 
 use port::Result;
 use port::devpci;
-use port::fdt::{BusSpace, DeviceTree, Node, Range, RangeMapping};
+use port::fdt::{BusRange, BusSpace, DeviceTree, Node, Range, RangeMapping};
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
 use port::once::Once;
 use port::pci::{COMMAND_MASTER, COMMAND_MEMORY, ConfigSpace, Id, Msix, NUM_BARS, check_register};
@@ -132,6 +132,9 @@ const REGS_LEN: usize = CONFIG_INDEX + 4;
 /// The one device is device 0, function 0 of this bus.
 const DEVICE_BUS: u8 = 1;
 const DEVICE_INDEX: u32 = (DEVICE_BUS as u32) << 20;
+
+/// RP1's `dma-ranges` has three.  Any after these are left out.
+const DMA_RANGES: usize = 4;
 
 const OUTBOUND_WINDOWS: usize = 4;
 const INBOUND_WINDOWS: usize = 10;
@@ -337,6 +340,12 @@ impl Inbound {
         Ok(Self { pci, cpu, size })
     }
 
+    /// The PCI address of the `len` bytes at the CPU address `cpu`, if this window
+    /// covers them all.
+    fn pci_address(&self, cpu: u64, len: u64) -> Option<u64> {
+        moved(cpu, len, self.cpu, self.pci, self.size)
+    }
+
     /// The CPU address the device reaches at the PCI address `pci`.
     fn translate(&self, pci: u64) -> Option<u64> {
         let offset = pci.checked_sub(self.pci)?;
@@ -348,6 +357,57 @@ impl Inbound {
     fn overlaps(&self, other: &Self) -> bool {
         let size = self.size.max(other.size);
         self.pci / size == other.pci / size
+    }
+}
+
+/// Where the `len` bytes at `address` are on the other side of a window of `size` bytes
+/// that leads from `from` to `to`, if it covers them all.
+fn moved(address: u64, len: u64, from: u64, to: u64, size: u64) -> Option<u64> {
+    let offset = address.checked_sub(from)?;
+    let end = offset.checked_add(len)?;
+    (end <= size).then(|| to.checked_add(offset))?
+}
+
+/// The ranges of RP1's own addresses that lead to PCI, in the tree's order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DmaRanges([Option<RangeMapping>; DMA_RANGES]);
+
+impl DmaRanges {
+    /// Read the ranges from the tree.  A tree without them gives none, and then no device
+    /// in RP1 is given memory.
+    pub fn new(dt: &DeviceTree) -> Self {
+        let ranges = find_rp1(dt).into_iter().flat_map(|rp1| dt.bus_range_iter(rp1, "dma-ranges"));
+        let mut found = ranges.filter_map(|bus_range| match bus_range {
+            BusRange {
+                spaces: Some((_, BusSpace::PCI_MEMORY_32 | BusSpace::PCI_MEMORY_64)),
+                range: Range::Translated(range),
+            } => Some(range),
+            _ => None,
+        });
+        Self(array::from_fn(|_| found.next()))
+    }
+
+    /// The address by which a device in RP1 reaches `memory`, all of which one of the root
+    /// complex's `inbound` windows and one of these ranges have to cover.
+    ///
+    /// The tree has two of these for memory, and the first counts.  It leaves RP1 as the
+    /// same PCI address, which is how the datasheet has RP1 pass on addresses below
+    /// 512 GiB.  The other would have to be changed on the way, by something that nothing
+    /// here sets up.
+    fn device_address(&self, inbound: &[Option<Inbound>], memory: PhysRange) -> Result<u64> {
+        let len = memory.size() as u64;
+        self.0
+            .iter()
+            .flatten()
+            .find_map(|range| {
+                let RangeMapping { child_bus_addr, parent_bus_addr, len: size } = *range;
+                inbound
+                    .iter()
+                    .flatten()
+                    .filter_map(|window| window.pci_address(memory.start.addr(), len))
+                    .find_map(|pci| moved(pci, len, parent_bus_addr, child_bus_addr, size))
+            })
+            .ok_or("rp1 can't reach the memory")
     }
 }
 
@@ -1053,12 +1113,19 @@ impl<R: Registers> Rp1<R> {
         self.inbound.iter().flatten().find_map(|window| window.translate(pci))
     }
 
+    /// The address by which a device in RP1 reaches `memory`, an error if it can't reach
+    /// all of it.  `ranges` are RP1's in the tree.
+    pub fn device_address(&self, ranges: &DmaRanges, memory: PhysRange) -> Result<u64> {
+        ranges.device_address(&self.inbound, memory)
+    }
+
     /// Have [`Rp1::set_bus_master`] refuse to let RP1 start accesses from now on.
     pub fn keep_from_memory(&mut self) {
         self.kept_from_memory = true;
     }
 
-    /// Let RP1 start accesses of its own, which its messages are, or stop it.
+    /// Let RP1 start accesses of its own, or stop it.  They are its messages and the DMA
+    /// of every device in it, so [`crate::rp1`] keeps account of who needs them.
     pub fn set_bus_master(&mut self, on: bool) -> Result<()> {
         if on && self.kept_from_memory {
             return Err("rp1 is kept from memory, as a device in it may still run");
@@ -1204,6 +1271,7 @@ pub mod tests {
     const TABLE_LEN: usize = 61 * 16;
     const CONFIGURATION: u64 = 0x10_8008;
     const RAW_STATUS: u64 = 0x10_8108;
+    const RAW_STATUS_HIGH: u64 = 0x10_810c;
 
     const MIP: u64 = 0x10_0013_0000;
     const MIP_END: u64 = MIP + 0xc0;
@@ -1243,6 +1311,23 @@ pub mod tests {
         }
     }
 
+    /// As [`stock_plan`], for RP1's own ranges.
+    pub fn stock_dma_ranges() -> DmaRanges {
+        if cfg!(miri) {
+            return expected_dma_ranges();
+        }
+        DmaRanges::new(&DeviceTree::new(PI500_DTB).unwrap())
+    }
+
+    fn expected_dma_ranges() -> DmaRanges {
+        DmaRanges([
+            Some(mapping(0x10_0000_0000, 0x10_0000_0000, 64 << 30)),
+            Some(mapping(0xc0_4000_0000, 0, 0x41_0000)),
+            Some(mapping(0, 0x10_0000_0000, 64 << 30)),
+            None,
+        ])
+    }
+
     fn stock_layout() -> Layout {
         stock_plan().layout
     }
@@ -1259,6 +1344,9 @@ pub mod tests {
         pub raised: bool,
         waiting: bool,
         was_active: bool,
+
+        /// The vector's pending bit.
+        pub pending: bool,
     }
 
     /// A block of registers that a write can be on its way to while an access to
@@ -1357,6 +1445,9 @@ pub mod tests {
 
         /// Messages sent from now on vanish.
         pub drop_messages: bool,
+
+        /// A message under the vector's mask is sent when that goes, and not lost.
+        pub keeps_masked: bool,
     }
 
     impl Board {
@@ -1415,6 +1506,7 @@ pub mod tests {
                 lost: vec![],
                 messages: 0,
                 drop_messages: false,
+                keeps_masked: true,
             }
         }
 
@@ -1649,7 +1741,10 @@ pub mod tests {
                     self.chip_reads += 1;
                     self.chip
                 }
-                (1, RAW_STATUS) => (0..32).map(|n| u32::from(self.is_active(n)) << n).sum::<u32>(),
+                (1, offset @ (RAW_STATUS | RAW_STATUS_HIGH)) => {
+                    let first = if offset == RAW_STATUS { 0 } else { 32 };
+                    (0..32).map(|n| u32::from(self.is_active(first + n)) << n).sum::<u32>()
+                }
                 (1, offset @ CONFIGURATION..RAW_STATUS) => {
                     self.sources[(offset - CONFIGURATION) as usize / 4].configuration
                 }
@@ -1671,7 +1766,14 @@ pub mod tests {
                 _ => {}
             }
             match self.rp1_place(cpu) {
-                (0, offset) => self.table[offset as usize / 4] = value,
+                (0, offset) => {
+                    let word = offset as usize / 4;
+                    self.table[word] = value;
+                    let source = &mut self.sources[word / 4];
+                    if word % 4 == 3 && value & 1 == 0 && core::mem::take(&mut source.pending) {
+                        self.message(word / 4);
+                    }
+                }
                 (1, offset @ CONFIGURATION..RAW_STATUS) => {
                     let n = (offset - CONFIGURATION) as usize / 4;
                     let source = &mut self.sources[n];
@@ -1705,19 +1807,28 @@ pub mod tests {
 
         /// Send a message if source `n` calls for one: whenever it is active and
         /// not waiting for an acknowledgement, or without IACK_EN when it becomes
-        /// active.
+        /// active.  An edge while the source is off is gone.
         fn look_at(&mut self, n: usize) {
-            let active = self.is_active(n) && self.sources[n].configuration & 1 != 0;
+            let active = self.is_active(n);
             let source = &mut self.sources[n];
             let became_active = active && !source.was_active;
             source.was_active = active;
+            let enabled = source.configuration & 1 != 0;
             let acknowledges = source.configuration & 0b1000 != 0;
-            if active && if acknowledges { !source.waiting } else { became_active } {
+            if enabled && active && if acknowledges { !source.waiting } else { became_active } {
                 source.waiting = acknowledges;
-                self.messages += 1;
-                if let Err(why) = self.send(n) {
-                    self.lost.push(why);
+                if self.keeps_masked && self.table[4 * n + 3] & 1 != 0 {
+                    source.pending = true;
+                } else {
+                    self.message(n);
                 }
+            }
+        }
+
+        fn message(&mut self, n: usize) {
+            self.messages += 1;
+            if let Err(why) = self.send(n) {
+                self.lost.push(why);
             }
         }
 
@@ -1842,6 +1953,7 @@ pub mod tests {
     #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
     fn the_stock_tree_gives_the_layout() {
         assert_eq!(stock_layout(), expected_plan().layout);
+        assert_eq!(stock_dma_ranges(), expected_dma_ranges());
     }
 
     #[test]
@@ -2251,6 +2363,73 @@ pub mod tests {
         assert_eq!(rp1.inbound_address(0xff_ffff_efff), None);
         assert_eq!(rp1.inbound_address(0x10_0000_1000), Some(0x1000));
         assert_eq!(rp1.peripherals_address(), Some(0x1f_0000_0000));
+    }
+
+    #[test]
+    fn a_device_in_rp1_finds_memory_64_gib_further_on() {
+        let (rp1, _) = placed_rp1(Board::new());
+        let ranges = stock_dma_ranges();
+        let address = |start, end| rp1.device_address(&ranges, PhysRange::with_end(start, end));
+        assert_eq!(address(0, 0x1000), Ok(0x10_0000_0000));
+        assert_eq!(address(0x3_1234_5000, 0x3_1234_a000), Ok(0x13_1234_5000));
+        assert_eq!(address(0xf_ffff_f000, 0x10_0000_0000), Ok(0x1f_ffff_f000));
+        for (start, end) in [
+            (0xf_ffff_f000, 0x10_0000_1000),
+            (0x10_0000_0000, 0x10_0000_1000),
+            (0x1e_ffff_f000, 0x1f_0000_1000),
+            (u64::MAX - 0xfff, u64::MAX),
+        ] {
+            assert!(address(start, end).is_err(), "{start:#x}");
+        }
+    }
+
+    #[test]
+    fn a_window_ends_with_its_last_byte() {
+        assert_eq!(moved(0x1ff0, 0x10, 0x1000, 0x5000, 0x1000), Some(0x5ff0));
+        assert_eq!(moved(0x1ff0, 0x11, 0x1000, 0x5000, 0x1000), None);
+        assert_eq!(moved(0xfff, 1, 0x1000, 0x5000, 0x1000), None);
+    }
+
+    /// Both have to cover the memory whole, and either can lead somewhere else.
+    #[test]
+    fn a_device_address_goes_through_both_windows() {
+        let mut ranges = DmaRanges([None; DMA_RANGES]);
+        let inbound = [None, Some(Inbound { pci: 0x50_0000, cpu: 0x8000, size: 0x8000 })];
+        let address = |ranges: &DmaRanges, start, len| {
+            ranges.device_address(&inbound, PhysRange::with_len(start, len))
+        };
+        assert!(address(&ranges, 0x8000, 0x1000).is_err());
+        ranges.0[0] = Some(mapping(0x900_0000, 0x50_3000, 0x2000));
+        ranges.0[1] = Some(mapping(0x700_0000, 0x50_0000, 0x10_0000));
+
+        assert_eq!(address(&ranges, 0xb000, 0x2000), Ok(0x900_0000));
+        assert_eq!(address(&ranges, 0xc000, 0x1000), Ok(0x900_1000));
+        assert_eq!(address(&ranges, 0xc000, 0x2000), Ok(0x700_4000));
+        assert_eq!(address(&ranges, 0x8000, 0x8000), Ok(0x700_0000));
+        assert!(address(&ranges, 0x7000, 0x2000).is_err());
+        assert!(address(&ranges, 0xf000, 0x2000).is_err());
+        assert!(ranges.device_address(&[None], PhysRange::with_len(0x8000, 0x1000)).is_err());
+        ranges.0[1] = Some(mapping(u64::MAX, 0x50_0000, 0x10_0000));
+        assert!(address(&ranges, 0x9000, 0x1000).is_err());
+    }
+
+    /// The console on RP1's UART needs no such memory.
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn a_tree_without_rp1s_dma_ranges_still_has_a_layout() {
+        let mut dtb = PI500_DTB.to_vec();
+        let first = [0x10, 0, 0x4300_0000, 0x10, 0u32].map(u32::to_be_bytes).concat();
+        let found: Vec<_> =
+            (0..dtb.len() - 20).step_by(4).filter(|at| dtb[*at..].starts_with(&first)).collect();
+        let [at] = found[..] else { panic!("{found:?}") };
+        for space in [at + 8, at + 8 + 28, at + 8 + 56] {
+            dtb[space] = 0;
+        }
+        let dt = DeviceTree::new(&dtb).unwrap();
+        assert!(Layout::new(&dt, find(&dt).unwrap()).is_ok());
+        assert_eq!(DmaRanges::new(&dt), DmaRanges([None; DMA_RANGES]));
+        let other = DeviceTree::new(RPI4_DTB).unwrap();
+        assert_eq!(DmaRanges::new(&other), DmaRanges([None; DMA_RANGES]));
     }
 
     #[test]
