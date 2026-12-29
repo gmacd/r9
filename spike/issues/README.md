@@ -65,3 +65,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-32 | A failed write to diskfs can change a file and not its version, which shared text relies on | done (M7-T7) |
 | S-34 | A raspi4b boot stops at a typed key, once in 40 boots | done: the keys were read by a grep |
 | S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | open |
+| S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |

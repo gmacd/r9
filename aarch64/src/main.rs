@@ -478,12 +478,12 @@ static PREEMPT_FLAG: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 static PREEMPT_SPUN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// How long each of the preempt self-test's spinners waits for the flag, in
-/// nanoseconds.
-const PREEMPT_BUDGET: u64 = 500_000_000;
+/// nanoseconds.  It takes some 20 ms, and longer in an emulator whose host has too much to do.
+const PREEMPT_BUDGET: u64 = 10_000_000_000;
 
 /// The preempt self-test: as many processes as there may be CPUs spin in a loop that never yields
 /// while another, started after them, sets a flag; the spinners see the flag
-/// within 500 ms by [`timer::monotonic_ns`], else panic.  The waker is behind them all on
+/// within 10 s by [`timer::monotonic_ns`], else panic.  The waker is behind them all on
 /// the run queue, so it runs only because the tick's reschedule mark preempts one, and the
 /// test passes only with preemption working, and prints `preempt:
 /// self-test ok`.
@@ -511,7 +511,7 @@ fn selftest_spin(_arg: usize) {
     let start = timer::monotonic_ns();
     while !PREEMPT_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
         if timer::monotonic_ns().wrapping_sub(start) > PREEMPT_BUDGET {
-            panic!("preempt: self-test failed: spinner did not see the flag within 500 ms");
+            panic!("preempt: self-test failed: spinner did not see the flag within 10 s");
         }
         core::hint::spin_loop();
     }

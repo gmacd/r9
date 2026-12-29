@@ -4,7 +4,8 @@
 //! and every interrupt has the same priority, so interrupts don't nest.
 
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use port::Result;
 use port::arch::cpu_id;
@@ -107,25 +108,38 @@ struct Regs {
     num_ids: usize,
 }
 
-struct Gic {
-    handlers: [Option<Handler>; MAX_IDS],
+/// Held to change which interrupts are enabled, and their handlers.  No interrupt takes it.
+static GIC: IrqLock<()> = IrqLock::new("gic", ());
+
+/// The [`Handler`] of each interrupt, or null.  [`irq`] looks here without a lock, or else all
+/// CPUs would wait for one another at each tick.
+static HANDLERS: [AtomicPtr<()>; MAX_IDS] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_IDS];
+
+/// The handler of interrupt `id`.
+fn handler(id: usize) -> Option<Handler> {
+    let handler = HANDLERS[id].load(Ordering::Acquire);
+    // SAFETY: what is not null is a `Handler`, from `set_handler`.
+    (!handler.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), Handler>(handler) })
 }
 
-impl Gic {
-    /// The registers, if `id` is a shared interrupt that has no handler yet.
-    fn regs_for_new(&self, id: usize) -> Result<Regs> {
-        let regs = *REGS.get().ok_or("the gic is not initialised")?;
-        if id < FIRST_SPI || id >= regs.num_ids {
-            return Err("the gic has no such shared interrupt");
-        }
-        if self.handlers[id].is_some() {
-            return Err("the gic interrupt already has a handler");
-        }
-        Ok(regs)
+/// Set the handler of interrupt `id`, which is disabled.  Every CPU finds it from now on: the
+/// barrier completes the store before the caller enables the interrupt.
+fn set_handler(id: usize, handler: Handler) {
+    HANDLERS[id].store(handler as *mut (), Ordering::Release);
+    complete_accesses();
+}
+
+/// The registers, if `id` is a shared interrupt that has no handler yet.
+fn regs_for_new(id: usize) -> Result<Regs> {
+    let regs = *REGS.get().ok_or("the gic is not initialised")?;
+    if id < FIRST_SPI || id >= regs.num_ids {
+        return Err("the gic has no such shared interrupt");
     }
+    if handler(id).is_some() {
+        return Err("the gic interrupt already has a handler");
+    }
+    Ok(regs)
 }
-
-static GIC: IrqLock<Gic> = IrqLock::new("gic", Gic { handlers: [None; MAX_IDS] });
 
 /// The registers, once they are mapped.  They are outside the lock, so that a CPU that
 /// panics while it holds that can still stop the others.
@@ -231,9 +245,9 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
 /// Set up this CPU's interface, for a CPU other than the one that ran [`init`], and enable the
 /// interrupts below [`FIRST_SPI`] that have a handler.
 pub fn init_cpu() {
-    GIC.with(|gic| {
+    GIC.with(|()| {
         let Regs { dist, cpu, .. } = regs();
-        let handled = (0..FIRST_SPI).filter(|&id| gic.handlers[id].is_some());
+        let handled = (0..FIRST_SPI).filter(|&id| handler(id).is_some());
         init_interface(&dist, &cpu, handled.fold(0, |enabled, id| enabled | 1 << id));
         INTERFACES[cpu_id()].store(interface(&dist), Ordering::Relaxed);
     })
@@ -261,11 +275,11 @@ fn init_interface<R: Registers>(dist: &R, cpu: &R, enabled: u32) {
 /// Enable interrupt `id`, and call `handler` each time it is taken.  One below
 /// [`FIRST_SPI`] is enabled on this CPU only, and on each that calls [`init_cpu`] later.
 pub fn enable(id: usize, handler: Handler) {
-    GIC.with(|gic| {
+    GIC.with(|()| {
         let regs = regs();
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
-        assert!(gic.handlers[id].is_none(), "gic: interrupt {id} already has a handler");
-        gic.handlers[id] = Some(handler);
+        assert!(self::handler(id).is_none(), "gic: interrupt {id} already has a handler");
+        set_handler(id, handler);
         regs.dist.write32(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
     })
 }
@@ -273,9 +287,9 @@ pub fn enable(id: usize, handler: Handler) {
 /// Enable shared interrupt `id` as [`enable`] does, for a device that the kernel
 /// can do without: an error leaves it disabled.
 pub fn try_enable(id: usize, handler: Handler) -> Result<()> {
-    GIC.with(|gic| {
-        let regs = gic.regs_for_new(id)?;
-        gic.handlers[id] = Some(handler);
+    GIC.with(|()| {
+        let regs = regs_for_new(id)?;
+        set_handler(id, handler);
         regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
         Ok(())
     })
@@ -290,10 +304,10 @@ pub fn enable_edge(id: usize, handler: Handler) -> Result<()> {
 /// An edge that is pending from before is dropped.  An error leaves it disabled, for a
 /// device that the kernel can do without.
 pub fn enable_as(id: usize, trigger: Trigger, handler: Handler) -> Result<()> {
-    GIC.with(|gic| {
-        let regs = gic.regs_for_new(id)?;
+    GIC.with(|()| {
+        let regs = regs_for_new(id)?;
         set_trigger(&regs.dist, id, trigger)?;
-        gic.handlers[id] = Some(handler);
+        set_handler(id, handler);
         regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
         Ok(())
     })
@@ -337,36 +351,29 @@ pub fn mask(id: usize) {
 /// Disable interrupt `id` and forget its handler.  None may be on its way to a CPU, as [`irq`]
 /// would panic, so this is for boot, and a driver uses [`mask`].
 pub fn disable(id: usize) {
-    GIC.with(|gic| {
+    GIC.with(|()| {
         let regs = regs();
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
         regs.dist.write32(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
-        gic.handlers[id] = None;
+        HANDLERS[id].store(ptr::null_mut(), Ordering::Release);
     })
 }
 
-/// Handle an IRQ exception: acknowledge the interrupt, call its handler with
-/// the GIC lock released, and signal end of interrupt after it returns.
+/// Handle an IRQ exception: acknowledge the interrupt, call its handler, and signal end of
+/// interrupt after it returns.  This takes no lock: the registers are this CPU's own, and the ID
+/// that it reads is what leads to the handler, so that is looked up after.
 pub fn irq() {
-    let ack = GIC.with(|gic| {
-        let cpu = regs().cpu;
-
-        let iar = cpu.read32(GICC_IAR);
-        let id = (iar & IAR_INTERRUPT_ID) as usize;
-        if id >= MAX_IDS {
-            return None;
-        }
-
-        let Some(handler) = gic.handlers[id] else {
-            panic!("gic: interrupt {id} has no handler");
-        };
-        Some((cpu, iar, id, handler))
-    });
-
-    if let Some((cpu, iar, id, handler)) = ack {
-        handler(id);
-        cpu.write32(GICC_EOIR, iar);
+    let cpu = regs().cpu;
+    let iar = cpu.read32(GICC_IAR);
+    let id = (iar & IAR_INTERRUPT_ID) as usize;
+    if id >= MAX_IDS {
+        return;
     }
+    let Some(handler) = handler(id) else {
+        panic!("gic: interrupt {id} has no handler");
+    };
+    handler(id);
+    cpu.write32(GICC_EOIR, iar);
 }
 
 /// The SGI of [`interrupt_others`], which Non-secure software may use as it may

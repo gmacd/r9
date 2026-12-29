@@ -20,6 +20,8 @@ The rules:
 6. The condition of a sleep runs with the process table held. It may take only locks under which
    nobody takes the table or wakes anyone.
 7. What an interrupt handler takes must be an `IrqLock`. No handler takes a `QLock`.
+8. Nothing that every CPU does at each tick or interrupt takes a lock that all share. The locks hand over
+   in order, so when the host of an emulator has stopped the CPU whose turn it is, all others wait for it.
 
 | First | Then, inside it |
 |---|---|
@@ -73,7 +75,7 @@ Sleeping locks inside each other:
 | `kstack_slots`, `kstack_stacks` | kernel stacks | no | a few words |
 | `as_roots` | the root of each space | no | the clear of a page |
 | `fork_states` | registers for a child | no | a copy; leaf |
-| `gic` | handlers, and registers that are read and written back | yes | a few registers |
+| `gic` | which interrupts are enabled, and changes of their handlers | no | a few registers |
 | `rp1` | interrupts of the RP1 | yes | a few registers |
 | `selftest` | a self-test's note | no | leaf |
 
@@ -108,6 +110,7 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `Cons::uart`, `EARLY_UART`, `LOAD_OFFSET` | written before the others start |
 | `STARTUP`, `AFFINITIES`, `CONTROLS` | CPU 0 writes them before it calls the CPU that reads |
 | `ARRIVALS`, `ALL_HERE`, `MAY_RUN` | release and acquire |
+| `HANDLERS` | written under `gic`, with release, while the interrupt is disabled. The handler is looked up by the ID that the CPU has read, so after it |
 | `INTERFACES` | each CPU writes its own before it is ever marked idle, and is called only after |
 | `RINGS` | the lock of the pipe |
 | `NEXT_PATH`, `NEXT_INSTANCE`, `NEXT_NUMBER`, `next_fid`, `next_free_device_va` | a number is only to be new, so one atomic step is enough |
@@ -183,6 +186,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 |---|---|---|
 | The kernel heap gave a large block out twice, or lost all large free blocks. One CPU is enough | `QuickFit::unlink` keeps the head of the list | two host tests; the memory self-test |
 | The same in the heap's table of allocated blocks, where a free could walk a loop for good with the lock held | the same | a host test; the memory self-test, by a hang |
+| Each interrupt on each CPU took the `gic` lock. On an overloaded host QEMU's CPUs then did little but hand it over, for up to 3 s | `irq` looks the handler up without a lock | a stress run, once in 200 boots |
 | ^T ^T r could wait for good while other CPUs print | `flush` has a limit | a host test |
 
 ## What the merge of M13 must keep
