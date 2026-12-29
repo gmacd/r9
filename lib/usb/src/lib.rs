@@ -4,7 +4,7 @@
 //!
 //! A driver reads a configuration with [`Configuration`], picks an interface, reads its
 //! report descriptor and makes a [`ReportMap`] of it, or takes that of the boot protocol.
-//! Then each report goes to [`Keyboard::update`], which says what keys have changed, or
+//! [`Packets`] puts the reports together.  Then each report goes to [`Keyboard::update`], which says what keys have changed, or
 //! to [`ReportMap::pointer`].  [`KeyState`] keeps the modifiers and locks, and a
 //! [`Layout`] turns a key into a [`Key`].  [`Typist`] does all of that for a keyboard, and gives
 //! the messages that r9's input device takes.
@@ -39,6 +39,7 @@ mod error;
 mod hub;
 mod keyboard;
 mod keymap;
+mod packets;
 mod report;
 mod request;
 #[cfg(test)]
@@ -53,12 +54,13 @@ pub use error::Error;
 pub use hub::{HubDescriptor, HubStatus, PortFeature, PortStatus, PowerSwitching, Speed, changes};
 pub use keyboard::{Changes, KeyEvent, KeySet, Keyboard};
 pub use keymap::{Key, KeyState, Layout};
+pub use packets::{PACKET_MAX, Packets};
 pub use report::{
     Axis, BUTTONS_MAX, FIELDS_MAX, KEY_REPORTS_MAX, Pointer, REPORT_DESCRIPTOR_MAX, REPORT_MAX,
     ReportMap, STACK_MAX, USAGES_MAX,
 };
 pub use request::{HubFeature, Protocol, ReportKind, Setup};
-pub use typing::{KEYS_MAX, Typist};
+pub use typing::{KEYS_MAX, SOURCES_MAX, Typist};
 
 /// The result of reading what a device sent.
 pub type Result<T> = core::result::Result<T, Error>;

@@ -197,8 +197,8 @@ pub struct ReportMap {
     key_reports: [u8; KEY_REPORTS_MAX],
     key_reports_len: usize,
     has_ids: bool,
-    /// The bits of the longest input report.
-    longest: u16,
+    /// The bits of each input report, with its ID, by the ID.
+    lengths: [u16; 256],
 }
 
 impl ReportMap {
@@ -208,7 +208,7 @@ impl ReportMap {
         key_reports: [0; KEY_REPORTS_MAX],
         key_reports_len: 0,
         has_ids: false,
-        longest: 0,
+        lengths: [0; 256],
     };
 
     /// Read a report descriptor.  One that describes neither keyboard nor mouse gives a map
@@ -235,7 +235,8 @@ impl ReportMap {
 
     /// The reports of a keyboard in the boot protocol.
     pub fn boot_keyboard() -> Self {
-        let mut map = Self { longest: 64, key_reports_len: 1, fields_len: 2, ..Self::EMPTY };
+        let mut map = Self { key_reports_len: 1, fields_len: 2, ..Self::EMPTY };
+        map.lengths[0] = 64;
         map.fields[0] = Field { count: 8, first: 0xe0, last: 0xe7, max: 1, ..Field::NONE };
         map.fields[1] = Field {
             is_array: true,
@@ -254,7 +255,8 @@ impl ReportMap {
         let axis = Field { size: 8, count: 1, min: -127, max: 127, ..Field::NONE };
         let axis = Field { is_relative: true, is_signed: true, ..axis };
         let (x, y) = (DESKTOP_X, DESKTOP_Y);
-        let mut map = Self { longest: 24, fields_len: 3, ..Self::EMPTY };
+        let mut map = Self { fields_len: 3, ..Self::EMPTY };
+        map.lengths[0] = 24;
         map.fields[0] =
             Field { kind: FieldKind::Button, count: 3, first: 1, last: 3, max: 1, ..Field::NONE };
         map.fields[1] = Field { kind: FieldKind::X, offset: 8, first: x, last: x, ..axis };
@@ -274,7 +276,13 @@ impl ReportMap {
     /// more, as a mouse in the boot protocol may after its first 3 bytes, so a read should
     /// have room for a packet of the endpoint at least.
     pub fn report_len(&self) -> usize {
-        usize::from(self.longest).div_ceil(8)
+        usize::from(self.lengths.iter().copied().max().unwrap_or(0)).div_ceil(8)
+    }
+
+    /// The bytes of the report that begins with `start`, with its ID, or 0 if it isn't described.
+    pub(crate) fn len_of(&self, start: &[u8]) -> usize {
+        let id = start.first().filter(|_| self.has_ids).map_or(0, |&id| id);
+        usize::from(self.lengths[usize::from(id)]).div_ceil(8)
     }
 
     fn fields(&self) -> &[Field] {
@@ -490,8 +498,6 @@ struct Parser {
     depth: usize,
     /// The depth of the outermost one whose meaning only its vendor knows, or 0.
     vendor_depth: usize,
-    /// The bits of each input report so far, with its ID.
-    lengths: [u16; 256],
 }
 
 impl Parser {
@@ -507,7 +513,6 @@ impl Parser {
             application: Application::Other,
             depth: 0,
             vendor_depth: 0,
-            lengths: [0; 256],
         }
     }
 
@@ -540,7 +545,7 @@ impl Parser {
             0x7 => self.globals.size = data.value,
             0x8 => {
                 let id = u8::try_from(data.value).map_err(|_| Error::BadValue)?;
-                if id == 0 || self.lengths[0] != 0 {
+                if id == 0 || self.map.lengths[0] != 0 {
                     return Err(Error::BadValue);
                 }
                 self.globals.report = id;
@@ -619,14 +624,13 @@ impl Parser {
         if bits == 0 {
             return Ok(());
         }
-        let length = &mut self.lengths[usize::from(report)];
+        let length = &mut self.map.lengths[usize::from(report)];
         let offset = if self.map.has_ids { (*length).max(8) } else { *length };
         let end = u64::from(offset) + bits;
         if end > 8 * REPORT_MAX as u64 {
             return Err(Error::TooLarge);
         }
         *length = end as u16;
-        self.map.longest = self.map.longest.max(*length);
 
         let is_known = self.application != Application::Other && self.vendor_depth == 0;
         if flags & INPUT_CONSTANT != 0 || !is_known || size > 32 {

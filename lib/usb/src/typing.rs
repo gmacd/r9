@@ -3,12 +3,15 @@
 //! describes them.
 
 use crate::Result;
-use crate::keyboard::{KeyEvent, KeySet, Keyboard};
+use crate::keyboard::{Changes, KeyEvent, KeySet, Keyboard};
 use crate::keymap::{Key, KeyState, Layout};
 use crate::report::ReportMap;
 
 /// The most bytes of keys in a message.  More keys than that are left out.
 pub const KEYS_MAX: usize = 128;
+
+/// The most interfaces of a keyboard that can have keys.
+pub const SOURCES_MAX: usize = 4;
 
 /// A letter, the keys and a zero byte.
 struct Message {
@@ -72,10 +75,14 @@ fn name(key: Key) -> Option<char> {
 
 /// One keyboard, from its reports to messages.  Those that belong together are handed over one
 /// after the other.
+///
+/// A keyboard may have its keys in several interfaces, such as the first six in one and the others
+/// in the next.  Each is a source, a number below [`SOURCES_MAX`], and a key is down while any
+/// has it.
 #[derive(Clone, Debug)]
 pub struct Typist {
     layout: Layout,
-    keyboard: Keyboard,
+    keyboards: [Keyboard; SOURCES_MAX],
     state: KeyState,
     down: KeySet,
 
@@ -87,36 +94,43 @@ impl Typist {
     pub fn new(layout: Layout) -> Self {
         Self {
             layout,
-            keyboard: Keyboard::new(),
+            keyboards: core::array::from_fn(|_| Keyboard::new()),
             state: KeyState::new(),
             down: KeySet::EMPTY,
             held: None,
         }
     }
 
-    /// Take a report that `map` describes, and give `tell` the messages.  One that gives an error
-    /// lets all keys go, since it may have said that.
+    /// Take a report of `source`, which `map` describes, and give `tell` the messages.  One that
+    /// gives an error lets all keys of the source go, since it may have said that.
+    ///
+    /// # Panics
+    ///
+    /// If `source` is not below [`SOURCES_MAX`].
     pub fn report(
         &mut self,
+        source: usize,
         map: &ReportMap,
         report: &[u8],
         tell: &mut dyn FnMut(&[u8]),
     ) -> Result<()> {
-        match self.keyboard.update(map, report) {
-            Ok(changes) => {
-                changes.for_each(|event| self.change(event, tell));
-                Ok(())
-            }
-            Err(err) => {
-                self.release(tell);
-                Err(err)
-            }
+        let result = self.keyboards[source].update(map, report).map(drop);
+        if result.is_err() {
+            self.keyboards[source].release();
         }
+        self.change_to_reported(tell);
+        result
     }
 
     /// Let go of all keys.
     pub fn release(&mut self, tell: &mut dyn FnMut(&[u8])) {
-        self.keyboard.release().for_each(|event| self.change(event, tell));
+        self.keyboards.fill_with(Keyboard::new);
+        self.change_to_reported(tell);
+    }
+
+    fn change_to_reported(&mut self, tell: &mut dyn FnMut(&[u8])) {
+        let down = self.keyboards.iter().fold(KeySet::EMPTY, |all, one| all.union(one.down()));
+        Changes::between(self.down, down).for_each(|event| self.change(event, tell));
     }
 
     /// The usage of the key that is held and repeats.
