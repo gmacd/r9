@@ -169,6 +169,8 @@ fn the_interfaces_of_a_keyboard_are_one() {
     assert_eq!(report_of(&mut typist, 1, 0, &[]), "");
     assert_eq!(report_of(&mut typist, 0, 0, &[]), "Kc ");
     let mut told = Vec::new();
-    typist.release(&mut |message| told.extend(message));
+    typist.release(0, &mut |message| told.extend(message));
+    assert!(told.is_empty() && typist.held().is_none());
+    typist.release(3, &mut |message| told.extend(message));
     assert_eq!(text(told), "K ");
 }
