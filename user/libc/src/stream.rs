@@ -1,6 +1,7 @@
 //! `FILE`s: files that are read or written through a buffer, never both.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
+use core::cell::RefCell;
 use core::ffi::{VaList, c_char, c_int, c_long};
 use core::mem::ManuallyDrop;
 use core::ptr;
@@ -18,6 +19,7 @@ const EOF: c_int = -1;
 /// What `errno` is after a failure, as `errno.h` has them.
 const ENOENT: c_int = 2;
 const EIO: c_int = 5;
+const EEXIST: c_int = 17;
 const EISDIR: c_int = 21;
 const EINVAL: c_int = 22;
 
@@ -164,7 +166,7 @@ impl Stream {
     fn seek(&mut self, offset: i64, whence: c_int) -> Result<(), Error> {
         let to = match whence {
             0 => offset,
-            1 => self.place()? as i64 + offset,
+            1 => (self.place()? as i64).checked_add(offset).ok_or("too far")?,
             2 => offset,
             _ => return Err("bad whence".into()),
         };
@@ -222,6 +224,26 @@ static stdout: Standard = Standard(&raw mut OUT);
 #[unsafe(no_mangle)]
 static stderr: Standard = Standard(&raw mut ERR);
 
+/// The open files that are written to.
+struct Writers(RefCell<Vec<*mut Stream>>);
+
+// SAFETY: a process has one thread.
+unsafe impl Sync for Writers {}
+
+static WRITERS: Writers = Writers(RefCell::new(Vec::new()));
+
+/// Write what is still in the buffers of all files, and return whether that went well.
+pub fn flush_all() -> bool {
+    // SAFETY: the output is always there, and `fclose` takes a file off the list.  No call of
+    // this library has one of them now, as it calls no C that could come back here.
+    let flush = |file: *mut Stream| unsafe { &mut *file }.flush();
+    let mut is_done = flush(stdout.0);
+    for file in WRITERS.0.borrow().iter() {
+        is_done &= flush(*file);
+    }
+    is_done
+}
+
 /// The path that C gives, if it is text.
 ///
 /// # Safety
@@ -271,7 +293,14 @@ pub unsafe extern "C" fn fopen(name: *const c_char, mode: *const c_char) -> *mut
         }
     };
     match kind {
-        Ok((false, kind)) => Box::into_raw(Box::new(Stream::new(kind))),
+        Ok((false, kind)) => {
+            let is_writer = matches!(kind, Kind::Writer { .. });
+            let file = Box::into_raw(Box::new(Stream::new(kind)));
+            if is_writer {
+                WRITERS.0.borrow_mut().push(file);
+            }
+            file
+        }
         Ok((true, _)) => {
             fail(EISDIR);
             ptr::null_mut()
@@ -289,22 +318,29 @@ pub unsafe extern "C" fn fopen(name: *const c_char, mode: *const c_char) -> *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fclose(file: *mut Stream) -> c_int {
     // SAFETY: the caller's.
-    let is_done = unsafe { &mut *file }.flush();
+    let mut is_done = unsafe { &mut *file }.flush();
     if file != stdout.0 && file != stderr.0 {
+        WRITERS.0.borrow_mut().retain(|writer| *writer != file);
         // SAFETY: `fopen` made it so.
-        drop(unsafe { Box::from_raw(file) });
+        let stream = *unsafe { Box::from_raw(file) };
+        if let Kind::Reader { file, .. } | Kind::Writer { file, .. } = stream.kind {
+            is_done &= result(file.close()) == 0;
+        }
     }
     if is_done { 0 } else { EOF }
 }
 
 /// # Safety
 ///
-/// `file` is an open `FILE`, or null for the output.
+/// `file` is an open `FILE`, or null for all of them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fflush(file: *mut Stream) -> c_int {
-    let file = if file.is_null() { stdout.0 } else { file };
-    // SAFETY: the caller's.
-    if unsafe { &mut *file }.flush() { 0 } else { EOF }
+    let is_done = match file.is_null() {
+        true => flush_all(),
+        // SAFETY: the caller's.
+        false => unsafe { &mut *file }.flush(),
+    };
+    if is_done { 0 } else { EOF }
 }
 
 /// # Safety
@@ -312,10 +348,7 @@ pub unsafe extern "C" fn fflush(file: *mut Stream) -> c_int {
 /// `to` has `count` times `size` bytes, and `file` is an open `FILE`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fread(to: *mut u8, size: usize, count: usize, file: *mut Stream) -> usize {
-    let len = size.saturating_mul(count);
-    if len == 0 {
-        return 0;
-    }
+    let Some(len @ 1..) = size.checked_mul(count) else { return 0 };
     // SAFETY: the caller's.
     let (file, to) = unsafe { (&mut *file, core::slice::from_raw_parts_mut(to, len)) };
     file.read(to) / size
@@ -331,10 +364,7 @@ pub unsafe extern "C" fn fwrite(
     count: usize,
     file: *mut Stream,
 ) -> usize {
-    let len = size.saturating_mul(count);
-    if len == 0 {
-        return 0;
-    }
+    let Some(len @ 1..) = size.checked_mul(count) else { return 0 };
     // SAFETY: the caller's.
     let (file, from) = unsafe { (&mut *file, core::slice::from_raw_parts(from, len)) };
     if file.write(from) { count } else { 0 }
@@ -446,7 +476,8 @@ pub unsafe extern "C" fn remove(name: *const c_char) -> c_int {
     result(libr9::path_remove(path))
 }
 
-/// Give a file another name in its directory, and take away the file that has it.
+/// Give a file another name in its directory, and take away the file that has it.  That one has
+/// a `~` behind its name in between, and gets its name back if this fails.
 ///
 /// # Safety
 ///
@@ -456,20 +487,36 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
     // SAFETY: the caller's.
     let (Some(old), Some(new)) = (unsafe { path(old) }, unsafe { path(new) }) else { return -1 };
     let split = |path: &'static str| path.rsplit_once('/').unwrap_or((".", path));
-    let ((old_dir, _), (new_dir, name)) = (split(old), split(new));
+    let ((old_dir, old_name), (new_dir, name)) = (split(old), split(new));
     if old_dir != new_dir {
         fail(EINVAL);
         return -1;
     }
-    if old == new {
-        return result(libr9::path_stat(old).map(|_| ()));
+    let is_dir = match libr9::path_stat(old) {
+        Ok(stat) => stat.mode & libr9::DMDIR != 0,
+        Err(err) => return result(Err(err)),
+    };
+    if old_name == name {
+        return 0;
     }
-    result(libr9::path_stat(old).and_then(|_| {
-        match libr9::path_remove(new) {
-            Err(err) if !err.is_not_found() => return Err(err),
-            _ => {}
+    let call = |path: &str, name| libr9::path_wstat(path, &Stat { name, ..Stat::unchanged() });
+    match libr9::path_stat(new) {
+        Err(err) if err.is_not_found() => return result(call(old, name)),
+        Err(err) => return result(Err(err)),
+        Ok(stat) if is_dir || stat.mode & libr9::DMDIR != 0 => {
+            fail(if is_dir { EEXIST } else { EISDIR });
+            return -1;
         }
-        libr9::path_wstat(old, &Stat { name, ..Stat::unchanged() })
+        Ok(_) => {}
+    }
+    let aside = format!("{name}~");
+    let aside_path = format!("{new}~");
+    result(call(new, &aside).and_then(|()| match call(old, name) {
+        Ok(()) => libr9::path_remove(&aside_path),
+        Err(err) => {
+            let _ = call(&aside_path, name);
+            Err(err)
+        }
     }))
 }
 
@@ -481,7 +528,7 @@ pub unsafe extern "C" fn mkdir(name: *const c_char, mode: u32) -> c_int {
     // SAFETY: the caller's.
     let Some(path) = (unsafe { path(name) }) else { return -1 };
     if libr9::path_stat(path).is_ok() {
-        fail(EINVAL);
+        fail(EEXIST);
         return -1;
     }
     result(File::create(path, OREAD, libr9::DMDIR | (mode & 0o777)).map(drop))

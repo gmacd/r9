@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,7 +88,7 @@ static void check_files(void)
 	static unsigned char bytes[LEN];
 	static const long places[] = {0, 1, 8191, 8192, 8193, 100, 20000, 19990, LEN - 1, 5};
 	unsigned char got[300];
-	FILE *file;
+	FILE *file, *other;
 	long at = 0;
 
 	remove("/tmp/chello/b");
@@ -137,6 +138,18 @@ static void check_files(void)
 	CHECK(file != NULL && fread(got, 1, 1, file) == 1 && got[0] == bytes[0]);
 	fclose(file);
 	CHECK(fopen("/tmp/chello/a", "rb") == NULL);
+	CHECK(rename("/tmp/chello/b", "/tmp/chello/./b") == -1);
+	CHECK(rename("/tmp/chello/b", "/tmp/chello/b") == 0);
+	CHECK(mkdir("/tmp/chello/d", 0755) == 0 && rename("/tmp/chello/b", "/tmp/chello/d") == -1);
+	CHECK(errno == EISDIR && remove("/tmp/chello/d") == 0);
+	CHECK(fopen("/tmp/chello/b~", "rb") == NULL);
+
+	file = fopen("/tmp/chello/c", "w");
+	CHECK(file != NULL && fputs("kept", file) >= 0 && fflush(NULL) == 0);
+	other = fopen("/tmp/chello/c", "r");
+	CHECK(other != NULL && fread(got, 1, sizeof got, other) == 4 && memcmp(got, "kept", 4) == 0);
+	CHECK(fseek(other, LONG_MAX, SEEK_CUR) == -1 && fread(got, SIZE_MAX, 2, other) == 0);
+	CHECK(fclose(other) == 0 && fclose(file) == 0 && remove("/tmp/chello/c") == 0);
 	CHECK(remove("/tmp/chello/b") == 0 && remove("/tmp/chello") == 0 && remove("/tmp/chello") == -1);
 }
 

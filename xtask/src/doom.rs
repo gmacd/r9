@@ -13,26 +13,47 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// The C files at the pinned commit, fetched if they aren't there yet.
 pub fn source(workspace: &Path) -> Result<PathBuf> {
     let dir = workspace.join("target/doom/doomgeneric");
-    if !dir.join(".git").exists() {
-        fs::create_dir_all(&dir)?;
-        git(&dir, &["init", "--quiet"])?;
-    }
-    if git(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().as_deref() != Some(COMMIT) {
+    if !dir.exists() {
+        // It gets its name when it is whole.
+        let part = workspace.join("target/doom/part");
+        if part.exists() {
+            fs::remove_dir_all(&part)?;
+        }
+        fs::create_dir_all(&part)?;
         println!("Fetching {URL} at {COMMIT}");
-        git(&dir, &["fetch", "--quiet", "--depth", "1", URL, COMMIT])?;
-        git(&dir, &["checkout", "--quiet", "--detach", COMMIT])?;
+        git(&part, &["init", "--quiet"])?;
+        git(&part, &["fetch", "--quiet", "--depth", "1", URL, COMMIT])?;
+        git(&part, &["checkout", "--quiet", "--detach", COMMIT])?;
+        fs::rename(&part, &dir)?;
     }
-    if !git(&dir, &["status", "--porcelain"])?.is_empty() {
-        return Err(
-            format!("{}: it was changed: remove it to fetch it again", dir.display()).into()
-        );
+    let is_ours = git(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .is_ok_and(|head| head == COMMIT)
+        && git(&dir, &["status", "--porcelain"]).is_ok_and(|changes| changes.is_empty());
+    if !is_ours {
+        let why = "it isn't what was fetched, or of another version: remove it to fetch it again";
+        return Err(format!("{}: {why}", dir.display()).into());
     }
     Ok(dir.join("doomgeneric"))
 }
 
+/// What git takes from the environment before what it is told, as in a hook of another
+/// repository.
+const GIT_VARIABLES: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 /// Run git on the repository in `dir`, and return what it prints.
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
+    for name in GIT_VARIABLES {
+        cmd.env_remove(name);
+    }
+    cmd.args(["-c", "core.hooksPath=/dev/null"]);
     cmd.arg("--git-dir").arg(dir.join(".git")).arg("--work-tree").arg(dir).args(args);
     let out = cmd.current_dir(dir).output().map_err(|err| format!("git: {err}"))?;
     if !out.status.success() {

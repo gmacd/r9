@@ -13,6 +13,11 @@ typedef struct FILE FILE;
 extern FILE *const stdout;
 extern FILE *const stderr;
 
+/*
+ * What is printed goes out before the program reads, sleeps, writes to stderr or ends, and not at
+ * the end of a line: a program that is killed loses it.  A file is read, by "r", or written from
+ * its start, by "w": there is no "a" and no "+".
+ */
 FILE *fopen(const char *path, const char *mode);
 int fclose(FILE *file);
 int fflush(FILE *file);
