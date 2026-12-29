@@ -11,6 +11,7 @@
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
 # that must not appear between the line before it and the one after it, and one that starts
 # with "!!" is a text that must not appear at all.
+# The log of a boot that fails is kept in target/boot-check.
 # If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
 # a text to wait for on the console, a "|", and the keys to type once it has
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
@@ -208,13 +209,19 @@ while IFS= read -r want || [ -n "$want" ]; do
     absent=
     pos=$((pos + n))
 done < "$expect"
-if [ $checked -eq 0 ]; then
+if [ $checked -eq 0 ] && [ $status -eq 0 ]; then
     echo "boot-check $machine: nothing expected"; status=1
 fi
 if [ -n "$files" ] && ! found=$(cargo xtask fsck "$files" 2>&1); then
     echo "boot-check $machine: the file system is not whole: $found"; status=1
 fi
 if [ $status -ne 0 ]; then
+    if ! { seq 20000 >"$log.more"; } 2>/dev/null; then
+        echo "boot-check $machine: no room beside $log, so the console's log may be cut short"
+    fi
+    rm -f "$log.more"
+    kept="$root/target/boot-check/$machine-$(date +%Y%m%d-%H%M%S)-$$.log"
+    mkdir -p "${kept%/*}" && cp "$log" "$kept" && echo "boot-check $machine: log kept in $kept"
     echo "---- console ----"; cat "$log"
 else
     echo "boot-check $machine: ok"
