@@ -15,7 +15,10 @@
 //! The boot archive may have only what starts the machine, with the rest on the disk.  So the
 //! disk's `bin` and `lib`, where it has them, come after what `/bin` and `/lib` have already.
 //!
-//! The shell is a login, so the profile sets its prompt and its functions.  After several in
+//! The arguments of `init` are those of the boot that programs are to know, as `windows=no`, and
+//! each becomes a variable.
+//!
+//! The shell is a login, so the profile sets its prompt and its functions, and starts the windows.  After several in
 //! a row that ended at once the next reads no profile, as that may be what ends them.
 //!
 //! Each shell has a note group of its own, for which it takes the console's interrupt key,
@@ -25,8 +28,9 @@
 //! What a shell that ended left running goes on, and is nobody's child: the kernel frees
 //! such a process when it ends.
 //!
-//! A shell that ends with `halt` ends the machine's work: `init` ends every other
-//! process, and then itself, with nothing left behind.  The servers of disks come last, and
+//! A shell that ends with `halt` ends the machine's work, and so does the note `halt` to `init`,
+//! whose pid is in the variable `init`: that is for the shells that others have started, such as
+//! those in windows.  `init` ends every other process, and then itself, with nothing left behind.  The servers of disks come last, and
 //! have time to end by themselves, so that a disk is left in order.
 
 #![no_std]
@@ -36,6 +40,7 @@
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use libr9::{Dir, Error, File, Forked};
 
@@ -44,8 +49,15 @@ const SHELL: &str = "/bin/rc";
 /// The status of a shell that couldn't be started.
 const NO_SHELL: &str = "init: no shell";
 
-/// The status that a shell ends with to stop the machine.
+/// The status that a shell ends with to stop the machine, and the note that does so too.
 const HALT: &str = "halt";
+
+/// Whether the note [`HALT`] has come, and whether the machine's work ends already.
+static IS_HALTED: AtomicBool = AtomicBool::new(false);
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// How long, in milliseconds, such a note that came just before a wait began goes unseen.
+const HALT_MS: u64 = 100;
 
 /// What the name space gets of the boot archive: a directory, where it goes, and how.
 const BINDS: [(&str, &str, u64); 4] = [
@@ -104,7 +116,7 @@ const PAUSE_MS: u64 = 1000;
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
-    let _ = libr9::on_note(|_| true);
+    let _ = libr9::on_note(handle);
     set_up();
     libr9::println!("init: starting rc");
     let (mut failures, mut short_lives) = (0, 0);
@@ -133,6 +145,7 @@ extern "C" fn main() {
             short_lives = 0;
         }
     }
+    IS_ENDING.store(true, Ordering::Relaxed);
     let halted = libr9::nsec();
     let mut is_late = false;
     while !end_all(is_late).unwrap_or_else(|err| {
@@ -146,6 +159,20 @@ extern "C" fn main() {
         libr9::sleep(1);
     }
     libr9::exits("init: halt")
+}
+
+/// Handle a note.  None ends `init`.  A note doesn't end a wait that begins after it, so once
+/// [`HALT`] has come an alarm ends each, until `init` ends the machine's work.
+fn handle(note: &str) -> bool {
+    let note = note.trim();
+    if note == HALT {
+        IS_HALTED.store(true, Ordering::Relaxed);
+    }
+    let is_unseen = IS_HALTED.load(Ordering::Relaxed) && !IS_ENDING.load(Ordering::Relaxed);
+    if is_unseen && [HALT, "alarm"].contains(&note) {
+        libr9::alarm(HALT_MS);
+    }
+    true
 }
 
 /// Make the name space and the environment.  What fails is reported, and a shell without
@@ -180,7 +207,10 @@ fn set_up() {
             NO_DISK_HOME
         }
     };
-    for (name, value) in VARIABLES.into_iter().chain([("home", home)]) {
+    let pid = libr9::own_pid().map_or(String::new(), |pid| format!("{pid}"));
+    let of_boot = libr9::args().skip(1).filter_map(|argument| argument.split_once('='));
+    let own = [("home", home), ("init", &pid)];
+    for (name, value) in VARIABLES.into_iter().chain(own).chain(of_boot) {
         if let Err(err) = libr9::putenv(name, value.as_bytes()) {
             libr9::report(name, err);
         }
@@ -288,7 +318,8 @@ fn make_home() -> Result<&'static str, Error> {
 }
 
 /// Run the program at `path` in a child made with `flags`, and return its status, which
-/// is [`NO_SHELL`] if the program could not be started.
+/// is [`NO_SHELL`] if the program could not be started, or [`HALT`], without a wait for its end,
+/// once that note has come.
 fn run(path: &str, args: &[&str], flags: u64) -> Result<String, Error> {
     run_to(path, args, flags, None)
 }
@@ -307,6 +338,9 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
         Forked::Parent(pid) => pid,
     };
     loop {
+        if IS_HALTED.load(Ordering::Relaxed) {
+            return Ok(HALT.into());
+        }
         match libr9::wait() {
             Ok(ended) if ended.pid == pid => return Ok(ended.status),
             Err(err) if err != "interrupted" => return Err(err),

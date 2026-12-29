@@ -264,8 +264,8 @@ fn check_lc() {
         }
         capture("/bin/lc", &[], b"").expect_ok("one   three two\n");
         capture("/bin/lc", &["/rc", "one"], b"").expect_ok("bin lib one\n");
-        capture("/bin/rc", &["-lc", "echo $#prompt; halt; echo no"], b"")
-            .expect_error("2\n", "", "halt");
+        let line = "home=() init=() windows=no rc -lc 'echo $#prompt; halt; echo no'";
+        capture("/bin/rc", &["-c", line], b"").expect_error("2\n", "", "halt");
     });
     leave("/tmp/lc");
     libr9::println!("lc: ok");
