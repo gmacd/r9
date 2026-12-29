@@ -538,10 +538,19 @@ shell "rm $own/winmenu; echo clocks^' are out'" "clocks are out"
 
 # Hold the left button at $1, $2 and move to $3, $4, until the pixels after those are there, and
 # let go then.  A press can come to the machine together with the move, and is then at its end.
+# The shell's $win is the window.  A try that was only slow has resized it, so it gets its place
+# back before the next.
 pull() {
     from="$1 $2" to="$3 $4"
     shift 4
+    tries=0
     is_pulled() {
+        tries=$((tries + 1))
+        if [ $tries -gt 1 ]; then
+            pulls=$((pulls + 1))
+            shell "echo resize $wide >\$win/wctl; echo place^' $pulls is back'" "place $pulls is back"
+            what="no outline from $from to $to"
+        fi
         go $from; sleep 0.3
         echo "mouse_button 1" >&3; sleep 0.3
         go $to
@@ -551,6 +560,12 @@ pull() {
     }
     wait_for "no outline from $from to $to" is_pulled "$@"
     echo "mouse_button 0" >&3
+}
+pulls=0
+# Have the shell's $win be the directory of the window at $wide, and print the word $1 then.
+find_window() {
+    shell "for(w in /mnt/[0-9]*) if(grep '^$wide ' \$w/wctl >/dev/null) win=\$w; echo $1^' is' \$win" \
+        "$1 is /mnt/"
 }
 # Click twice at $1, $2, and again until the pixels after those are there.
 click_twice() {
@@ -566,6 +581,7 @@ wide="560 60 440 300"
 shell "window -r $wide rc -c 'cat /tmp/long; sleep 100000'; echo text^' runs'" "text runs"
 one_row="857,64,$white 577,84,$black 561,81,$white"
 wait_for "the line is not in one row" has_pixels $one_row 1001,200,$current
+find_window lines
 pull 1001 200 761 200 758,300,$outline 759,100,$outline
 wait_for "the text is not wrapped anew" has_pixels 757,64,$white 567,84,$white 657,84,$white \
     667,84,$black 561,101,$white 761,300,$current 880,250,$background
@@ -580,6 +596,7 @@ wait_for "the window with the text stays" has_pixels 561,300,$background
 
 shell "window -r $wide fbflip 100000000; echo drawing^' runs'" "drawing runs"
 wait_for "nothing is drawn" has_pixels 980,300,$grey 562,350,$grey
+find_window drawing
 pull 1001 361 901 461 898,300,$outline 700,459,$outline
 wait_for "the program does not draw in the new size" has_pixels 890,450,$grey 570,450,$grey \
     901,300,$current 980,300,$background
@@ -593,7 +610,8 @@ wait_for "the window with the drawing stays" has_pixels 570,450,$background
 draw_text="{cat /tmp/long; while(! test -f /tmp/more) sleep 1; cat /tmp/long; sleep 100000} | fbtext"
 shell "window -r $wide rc -c '$draw_text'; echo fbtext^' runs'" "fbtext runs"
 wait_for "fbtext shows nothing" has_pixels 857,64,$white 577,84,$black
-shell "for(w in /mnt/[0-9]*) if(grep '^560 60 ' \$w/wctl >/dev/null) echo resize 560 60 200 300 >\$w/wctl; >/tmp/more; echo fbtext^' goes on'" \
+find_window fbtext
+shell "echo resize 560 60 200 300 >\$win/wctl; >/tmp/more; echo fbtext^' goes on'" \
     "fbtext goes on"
 wait_for "fbtext does not go on in the new size" has_pixels 757,64,$white 757,84,$white \
     657,104,$white 667,104,$black 880,250,$background
