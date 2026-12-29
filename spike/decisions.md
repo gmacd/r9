@@ -260,3 +260,74 @@ swept is the window's picture, as `-r` takes it, so the border and the title are
 2026-12-29, M9-T15a. The name space, the environment and the working directory are those at the start of
 `wsys`, not those of the shell now. The windows are not mounted there: a script that needs them
 mounts `/srv/wsys` itself. What it prints goes to `/dev/cons`, and it reads `/dev/null`.
+
+## 46. `wsys` has a file `drag`, and `hidden` has numbers
+
+2026-12-29, M9-T15b. As in Plan 9 a window is moved from the menu by holding the right button on it and
+dragging. `pick` answers when the button comes up, and only in the same window, so with it Move would be two
+steps, and a user who drags would get nothing. A read of `drag` waits as one of `pick` does, lets any part of
+a window be dragged as its border is, and gives its number at the end. Another button gives up; the window
+stays where it is then. A line of `hidden` begins with the number of the window, as two may have the same label or
+none. The menu shows the line as it is. With `drag` 209 of the 256 requests of a mount can wait.
+
+## 47. A menu lets nothing be chosen that the user did not go to, or can't have read
+
+2026-12-29, M9-T15b, changed after both its reviews. The design has a button that is let go before the items are on the screen choose nothing, so
+that a quick click never picks what nobody has seen. A menu comes in about the time that a quick click takes, and has an item
+under the mouse. With that rule alone a click let go just after, or a button held still for half a second, would pick what is there. So:
+
+- The button that made the menu come chooses only if the mouse was moved since: to another item than the one where it was pressed, or beside all. It may come back to the first one. Else the menu
+  stays when it is let go, as after a quick click. A move is 8 pixels at least, along one side, and to another item: with an even number of items the mouse lies
+  on the line between two, where a hand that trembles by one pixel would be a move. An item is 30 high, so the middle of the next is always far enough.
+- It also has to be let go 200 ms after the items came or later. That still does something: a hand that is on its way
+  as it clicks gets to another item, or lets go on it, before anybody could read that.
+- A press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double click. The menu stays then.
+- A click that begins later counts at once, without a move.
+
+The numbers are `SEEN_MS` and `MOVED` in `lib/menu`. As literally designed both would be 0, and no other item be asked for.
+
+The order is New, Delete, Move, Hide and the hidden windows, so that Delete is not in the middle, where a late second click would be: that is Move with 4 or 5 items and Hide with 6 or 7.
+With T18 it is New, Delete, Resize, Move, Hide. Near the top and the bottom of the screen the menu is pushed away from there, and another item is under the mouse.
+
+## 48. `menu` makes its window itself, and its errors go where the script's do
+
+2026-12-29, M9-T15b. `window -m menu ...` would have the menu's descriptors be the console of a popup, whose text
+nobody sees. `menu` opens its popup itself, and keeps its own descriptors: the choice goes to 1, for the
+script, and errors to 2, which for a script that `wsys` starts is the machine's console. `window`
+says there too what it can't do for New. It has a note group of its own and names that to its console, so a press beside it ends
+it though it hangs. The size of the machine's screen comes from `#f/fbctl`, as `/dev/fbctl` may be of a window.
+A menu that `wsys` refuses, because its press is over, prints nothing and is no error.
+
+## 49. A child of `winmenu` does all but a new window
+
+2026-12-29, M9-T15b. The windows are mounted in the name space of that child only. The shell of a new window
+so has the name space and the variables that `wsys` was started with, but for `wsyspress`. For New the script
+becomes `window` by `exec`, so no shell waits for the window to close.
+
+## 50. ^C drops all that was typed and not read
+
+2026-12-29, M9-T14b. What is typed while a program runs is for that program, so what it left goes with it: whole lines,
+the rest of a line that was read in part, ends of file, and what came raw before raw mode ended, and not only the line that is being typed
+as M6 had it. Delete does the same in a window, and takes the unfinished line off the window too, as it has no echo of
+its own. The rule is in the line discipline, so the kernel's console and the windows can't differ. What is typed after the key
+stays. In raw mode ^C is a byte as others and drops nothing. A program that has `kbd` open gets ^C as a key, so `cons` is left alone. `wctl delete`
+drops nothing, as the window goes.
+
+## 51. The shell writes the name of the program it waits for to `/dev/label`
+
+2026-12-29, M9-T14b. `wsys` can't tell which program runs in a window, and no process knows whom a shell waits for but the shell. So an interactive `rc`
+that has the console's keys does it, and nothing is new in the kernel or in the windows' files.
+
+- The label is read before each program and put back after it, so that of `window -l` stays the shell's. If it isn't the one
+  that `rc` wrote, somebody else has set it, and it stays: `echo mine >/dev/label` names a window. So a program that sets the label itself
+  and doesn't put it back leaves it.
+- A pipeline has the name of its last program, which is the one that writes to the window. Names are taken from what is written, as the children
+  work out the words: `$x`, functions, built-ins and blocks of several commands are passed over for the program before them.
+- After ^C the shell puts its label back, also when a second ^C gave up the wait and the program goes on.
+- A script has the name it was called by. The shell that runs it isn't interactive and labels nothing.
+- A nested `rc` finds the label `rc`, which its shell gave it, and puts that back after each program. If it is killed while a program runs, that one's name stays.
+- `/dev/label` is looked up each time, so a shell in a window labels its own, whichever window it was started from. The shell that waits for `window` has the label `window`.
+- `exec doom` leaves the label `doom`.
+- The name is the last part of the path, at most 64 bytes, which is what a window takes, cut between characters, with `?` for control characters and what is no UTF-8.
+- An error is ignored without a word. Without a `/dev/label` that is one failed open for each program.
+- A new label now draws the title and not the whole window.

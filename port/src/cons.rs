@@ -501,6 +501,29 @@ pub(crate) mod tests {
         crate::proc::reset_for_test();
     }
 
+    /// A line that the interrupt key drops after it woke a reader, at any point of the read, is
+    /// not read, and the reader waits for the next.
+    #[test]
+    fn a_line_before_the_interrupt_key_is_not_read() {
+        let _lock = crate::proc::lock_for_test();
+        devcons::tests::reset();
+        for after in 0.. {
+            running_process();
+            let interrupt = || {
+                type_keys(b"old\nold\n\x04");
+                devcons::receive_key('\x03');
+                type_keys(b"new\n");
+            };
+            let (got, cut) = crate::arch::preempt_after(after, interrupt, line);
+            assert_eq!(got, b"new\n");
+            if !cut {
+                assert!(after > 3, "the read was hardly cut");
+                break;
+            }
+        }
+        crate::proc::reset_for_test();
+    }
+
     /// A reader killed at any point while another has its turn leaves at once, and one
     /// that is killed before it takes a line that is there, or the end of the file,
     /// leaves that for the next.

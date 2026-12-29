@@ -7,4 +7,5 @@ edition = "2024"
 fileserver = { path = "../../lib/fileserver" }
 libr9 = { path = "../libr9" }
 memfs = { path = "../../lib/memfs" }
+menu = { path = "../../lib/menu" }
 usb = { path = "../../lib/usb" }

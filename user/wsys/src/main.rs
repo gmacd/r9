@@ -3,8 +3,9 @@
 //! a directory for each window, by its number, where `label` can be changed, and `wctl`
 //! takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and `delete`.  Beside them
 //! are `sweep`, whose read gives the `x y width height` of what is drawn with the right button
-//! down, `pick`, whose read gives the number of the window that is clicked with it, and
-//! `hidden`, the labels of the hidden windows.  With another button those reads are empty.
+//! down, `pick`, whose read gives the number of the window that is clicked with it, `drag`,
+//! whose read gives that of the window that is moved with it, and `hidden`, with the number and
+//! the label of each hidden window on a line.  With another button the first three are empty.
 //!
 //! The current window, whose frame is the bright one, has the keyboard, and the mouse
 //! while that is over it.  A click with the left button in another makes that the current

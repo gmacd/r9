@@ -225,6 +225,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "menu"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
+]
+
+[[package]]
+name = "menu-cmd"
+version = "0.1.0"
+dependencies = [
+ "input",
+ "libr9",
+ "menu",
+]
+
+[[package]]
 name = "mkdir"
 version = "0.1.0"
 dependencies = [
@@ -339,6 +356,7 @@ dependencies = [
  "fileserver",
  "libr9",
  "memfs",
+ "menu",
  "usb",
 ]
 

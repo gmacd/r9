@@ -16,8 +16,8 @@
 //! wait for the display and for input, and tell it in requests, by the files of the tree
 //! `private`, which can be attached once.  Some kinds of request may wait for those, and
 //! hold up no other: a read of `frame`, until there is something to show, a flip, until its
-//! picture is on the screen, a read of `mouse`, `kbd`, `cons`, `sweep`, `pick`, `notes` or
-//! `start`, and a write to `cons` when the window got much text since the last frame.
+//! picture is on the screen, a read of `mouse`, `kbd`, `cons`, `sweep`, `pick`, `drag`,
+//! `notes` or `start`, and a write to `cons` when the window got much text since the last frame.
 //!
 //! A window can be a popup, which has the mouse for as long as it is there.  `hand` says
 //! what that is, and when a script is started that may make one.  What a script does with it
