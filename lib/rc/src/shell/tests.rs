@@ -8,6 +8,7 @@ use alloc::{
 use core::cell::RefCell;
 
 mod manual;
+mod winmenu;
 
 type Bytes = Rc<RefCell<VecDeque<u8>>>;
 
@@ -195,7 +196,7 @@ impl Fake {
         let status = |status: &[u8]| Err(Error::new(String::from_utf8_lossy(status)));
         match name {
             "echo" => self.write(1, &[join(arguments)?, b"\n".to_vec()].concat()),
-            "args" => {
+            "args" | "window" => {
                 for argument in arguments {
                     self.write(1, &[b"<", &argument[..], b">"].concat())?;
                 }
