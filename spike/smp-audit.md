@@ -20,8 +20,9 @@ The rules:
 6. The condition of a sleep runs with the process table held. It may take only locks under which
    nobody takes the table or wakes anyone.
 7. What an interrupt handler takes must be an `IrqLock`. No handler takes a `QLock`.
-8. Nothing that every CPU does at each tick or interrupt takes a lock that all share. The locks hand over
-   in order, so when the host of an emulator has stopped the CPU whose turn it is, all others wait for it.
+8. Add no lock that every CPU takes at each tick or interrupt. The locks hand over in order, so when the host of an
+   emulator has stopped the CPU whose turn it is, all others wait for it. `procs` is such a lock still: an interrupt
+   from user mode takes it, an idle CPU after each tick, and CPU 0 to wake sleepers (S-37).
 
 | First | Then, inside it |
 |---|---|
@@ -75,7 +76,7 @@ Sleeping locks inside each other:
 | `kstack_slots`, `kstack_stacks` | kernel stacks | no | a few words |
 | `as_roots` | the root of each space | no | the clear of a page |
 | `fork_states` | registers for a child | no | a copy; leaf |
-| `gic` | which interrupts are enabled, and changes of their handlers | no | a few registers |
+| `gic` | the enabling of an interrupt, with its handler | no | a few registers |
 | `rp1` | interrupts of the RP1 | yes | a few registers |
 | `selftest` | a self-test's note | no | leaf |
 
@@ -110,7 +111,7 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `Cons::uart`, `EARLY_UART`, `LOAD_OFFSET` | written before the others start |
 | `STARTUP`, `AFFINITIES`, `CONTROLS` | CPU 0 writes them before it calls the CPU that reads |
 | `ARRIVALS`, `ALL_HERE`, `MAY_RUN` | release and acquire |
-| `HANDLERS` | written under `gic`, with release, while the interrupt is disabled. The handler is looked up by the ID that the CPU has read, so after it |
+| `HANDLERS` | each set once, before its interrupt can be raised. The handler is looked up by the ID that the CPU has read, so after it |
 | `INTERFACES` | each CPU writes its own before it is ever marked idle, and is called only after |
 | `RINGS` | the lock of the pipe |
 | `NEXT_PATH`, `NEXT_INSTANCE`, `NEXT_NUMBER`, `next_fid`, `next_free_device_va` | a number is only to be new, so one atomic step is enough |
@@ -178,7 +179,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
   A source that was disabled can't be enabled again.
 - **Display**: one flip at a time. If a flip gives up after 100 ms while the handler is held up, the next one may
   hear of the flip before it, a frame early. No memory is at risk.
-- **`gic::disable`** forgets the handler, and an interrupt on its way would panic. It is for boot; drivers use `mask`.
+- **`gic::mask`** keeps the handler, as an interrupt may be on its way. No handler is ever taken back.
 
 ## What was wrong
 

@@ -479,6 +479,7 @@ static PREEMPT_SPUN: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 
 /// How long each of the preempt self-test's spinners waits for the flag, in
 /// nanoseconds.  It takes some 20 ms, and longer in an emulator whose host has too much to do.
+/// The watchdog must not end the wait first.
 const PREEMPT_BUDGET: u64 = 10_000_000_000;
 
 /// The preempt self-test: as many processes as there may be CPUs spin in a loop that never yields

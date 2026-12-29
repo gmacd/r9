@@ -4,8 +4,7 @@
 //! and every interrupt has the same priority, so interrupts don't nest.
 
 use core::hint::spin_loop;
-use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use port::Result;
 use port::arch::cpu_id;
@@ -108,25 +107,18 @@ struct Regs {
     num_ids: usize,
 }
 
-/// Held to change which interrupts are enabled, and their handlers.  No interrupt takes it.
+/// Held to enable an interrupt and set its handler.  No interrupt takes it.
 static GIC: IrqLock<()> = IrqLock::new("gic", ());
 
-/// The [`Handler`] of each interrupt, or null.  [`irq`] looks here without a lock, or else all
-/// CPUs would wait for one another at each tick.
-static HANDLERS: [AtomicPtr<()>; MAX_IDS] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_IDS];
+/// The [`Handler`] of each interrupt that has one.  [`irq`] looks here without a lock.
+static HANDLERS: [Once<Handler>; MAX_IDS] = [const { Once::new() }; MAX_IDS];
 
-/// The handler of interrupt `id`.
-fn handler(id: usize) -> Option<Handler> {
-    let handler = HANDLERS[id].load(Ordering::Acquire);
-    // SAFETY: what is not null is a `Handler`, from `set_handler`.
-    (!handler.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), Handler>(handler) })
-}
-
-/// Set the handler of interrupt `id`, which is disabled.  Every CPU finds it from now on: the
-/// barrier completes the store before the caller enables the interrupt.
-fn set_handler(id: usize, handler: Handler) {
-    HANDLERS[id].store(handler as *mut (), Ordering::Release);
+/// Set the handler of interrupt `id`, for good.  The barrier completes the store before the
+/// caller enables the interrupt, so every CPU that takes it finds the handler.
+fn set_handler(id: usize, handler: Handler) -> Result<()> {
+    HANDLERS[id].set(handler).map_err(|_| "the gic interrupt already has a handler")?;
     complete_accesses();
+    Ok(())
 }
 
 /// The registers, if `id` is a shared interrupt that has no handler yet.
@@ -135,7 +127,7 @@ fn regs_for_new(id: usize) -> Result<Regs> {
     if id < FIRST_SPI || id >= regs.num_ids {
         return Err("the gic has no such shared interrupt");
     }
-    if handler(id).is_some() {
+    if HANDLERS[id].get().is_some() {
         return Err("the gic interrupt already has a handler");
     }
     Ok(regs)
@@ -247,7 +239,7 @@ pub fn init(dt: &DeviceTree) -> Result<()> {
 pub fn init_cpu() {
     GIC.with(|()| {
         let Regs { dist, cpu, .. } = regs();
-        let handled = (0..FIRST_SPI).filter(|&id| handler(id).is_some());
+        let handled = (0..FIRST_SPI).filter(|&id| HANDLERS[id].get().is_some());
         init_interface(&dist, &cpu, handled.fold(0, |enabled, id| enabled | 1 << id));
         INTERFACES[cpu_id()].store(interface(&dist), Ordering::Relaxed);
     })
@@ -278,8 +270,7 @@ pub fn enable(id: usize, handler: Handler) {
     GIC.with(|()| {
         let regs = regs();
         assert!(id < regs.num_ids, "gic: no interrupt {id}");
-        assert!(self::handler(id).is_none(), "gic: interrupt {id} already has a handler");
-        set_handler(id, handler);
+        set_handler(id, handler).unwrap_or_else(|err| panic!("gic: interrupt {id}: {err}"));
         regs.dist.write32(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
     })
 }
@@ -289,7 +280,7 @@ pub fn enable(id: usize, handler: Handler) {
 pub fn try_enable(id: usize, handler: Handler) -> Result<()> {
     GIC.with(|()| {
         let regs = regs_for_new(id)?;
-        set_handler(id, handler);
+        set_handler(id, handler)?;
         regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
         Ok(())
     })
@@ -307,7 +298,7 @@ pub fn enable_as(id: usize, trigger: Trigger, handler: Handler) -> Result<()> {
     GIC.with(|()| {
         let regs = regs_for_new(id)?;
         set_trigger(&regs.dist, id, trigger)?;
-        set_handler(id, handler);
+        set_handler(id, handler)?;
         regs.dist.write32_and_wait(GICD_ISENABLER + 4 * (id / 32), 1 << (id % 32));
         Ok(())
     })
@@ -348,17 +339,6 @@ pub fn mask(id: usize) {
     regs().dist.write32_and_wait(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
 }
 
-/// Disable interrupt `id` and forget its handler.  None may be on its way to a CPU, as [`irq`]
-/// would panic, so this is for boot, and a driver uses [`mask`].
-pub fn disable(id: usize) {
-    GIC.with(|()| {
-        let regs = regs();
-        assert!(id < regs.num_ids, "gic: no interrupt {id}");
-        regs.dist.write32(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
-        HANDLERS[id].store(ptr::null_mut(), Ordering::Release);
-    })
-}
-
 /// Handle an IRQ exception: acknowledge the interrupt, call its handler, and signal end of
 /// interrupt after it returns.  This takes no lock: the registers are this CPU's own, and the ID
 /// that it reads is what leads to the handler, so that is looked up after.
@@ -369,7 +349,7 @@ pub fn irq() {
     if id >= MAX_IDS {
         return;
     }
-    let Some(handler) = handler(id) else {
+    let Some(handler) = HANDLERS[id].get() else {
         panic!("gic: interrupt {id} has no handler");
     };
     handler(id);
@@ -433,7 +413,7 @@ pub fn selftest() {
         }
         spin_loop();
     }
-    disable(SELFTEST_SGI);
+    mask(SELFTEST_SGI);
 
     let count = SELFTEST_COUNT.load(Ordering::Relaxed);
     assert!(count == 1, "gic self-test: handler ran {count} times, expected 1");
