@@ -64,10 +64,12 @@ struct Fake {
     is_on_console: bool,
     /// How many times a shell took the console's keys.
     claims: usize,
+    /// Whether the interrupt key is pressed when the shell looks for a program.
+    is_interrupted_early: bool,
     /// How many of the next waits the interrupt key ends.
     interrupts: usize,
     /// How many of the next starts of a child fail, as the interrupt key was typed before.
-    early_interrupts: usize,
+    start_interrupts: usize,
 }
 
 const PROGRAMS: [&str; 16] = [
@@ -122,8 +124,9 @@ impl Fake {
             children_left: 1000,
             is_on_console: false,
             claims: 0,
+            is_interrupted_early: false,
             interrupts: 0,
-            early_interrupts: 0,
+            start_interrupts: 0,
         }
     }
 
@@ -406,13 +409,18 @@ impl Machine for Fake {
     }
 
     fn is_program(&mut self, path: &[u8]) -> bool {
+        if core::mem::take(&mut self.is_interrupted_early) {
+            self.notes.push_back(b"interrupt".to_vec());
+        }
         self.path(path).is_ok_and(|path| self.files.get(&path).is_some_and(|file| file.1))
     }
 
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
-        if self.early_interrupts > 0 {
-            self.early_interrupts -= 1;
+        if let Some(left) = self.start_interrupts.checked_sub(1) {
+            self.start_interrupts = left;
             self.notes.push_back(b"interrupt".to_vec());
+        }
+        if !self.notes.is_empty() {
             return Err(Error::new("interrupted"));
         }
         if self.process.ended.len() == 60 {
@@ -1310,7 +1318,7 @@ fn an_early_interrupt_is_not_lost() {
         ("fn sigint {echo f}; echo b\n", "b\nf\na\n", "% % % "),
     ] {
         let mut fake = Fake::new(&[line, "echo a\n"]);
-        fake.early_interrupts = 1;
+        fake.start_interrupts = 1;
         let found = outcome(&mut fake, &["-i"]);
         assert_eq!(found, (output.into(), errors.into(), "".into()), "{line}");
     }
@@ -1323,6 +1331,24 @@ fn a_note_before_a_read_loses_no_line() {
     fake.notes.push_back(b"interrupt".to_vec());
     let found = outcome(&mut fake, &["-i"]);
     assert_eq!(found, ("a\n".into(), "% \n% % ".into(), "".into()));
+}
+
+#[test]
+fn an_interrupt_just_before_a_program_starts_isnt_lost() {
+    for (input, expected, started) in [
+        ("true; echo no\n", "next\n", 1),
+        ("fn sigint {echo int}; true; echo on\n", "int\non\nnext\n", 4),
+    ] {
+        for is_at_start in [false, true] {
+            let mut fake = Fake::new(&[input, "echo next\n"]);
+            fake.is_interrupted_early = !is_at_start;
+            fake.start_interrupts = is_at_start.into();
+            let first = fake.last_pid;
+            let (output, _, _) = outcome(&mut fake, &["-i"]);
+            let found = (output.as_str(), fake.last_pid - first);
+            assert_eq!(found, (expected, started), "{input} {is_at_start}");
+        }
+    }
 }
 
 #[test]

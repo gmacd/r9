@@ -444,7 +444,7 @@ impl<'a> Printer<'a> {
     /// Write the word that names a variable.
     fn variable_name(&mut self, name: &'a Word, is_wrapped: bool) {
         match name {
-            Word::Literal(name) if !name.bytes().iter().copied().all(scan::is_name_byte) => {
+            Word::Literal(name) if !scan::is_name(name.bytes()) => {
                 self.quote(name.bytes());
             }
             Word::Concatenation(_) | Word::PipeName(..) => self.wrapped(name, true),

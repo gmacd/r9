@@ -46,6 +46,12 @@ pub fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'*' | 0x80..)
 }
 
+/// Whether `bytes` can be written after `$` without quotes.  A `%` can by itself, for the commands
+/// of an editor.
+pub fn is_name(bytes: &[u8]) -> bool {
+    bytes == b"%" || bytes.iter().copied().all(is_name_byte)
+}
+
 /// Whether `bytes` can be written as a word without quotes.
 pub fn is_unquoted(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().copied().all(is_word_byte)
@@ -191,6 +197,9 @@ impl<'a> Scanner<'a> {
     /// Read the bytes from here that are of a variable's name.
     pub fn name(&mut self) -> Result<&'a [u8]> {
         let start = self.at;
+        if self.skip(b'%')? {
+            return self.word_from(start);
+        }
         while is_name_byte(self.peek()?) {
             self.at += 1;
         }

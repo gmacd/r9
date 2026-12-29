@@ -94,7 +94,7 @@ impl Session {
             sam::run(source, &mut host, window, &mut patterns, &mut out)
         });
         self.patterns = patterns;
-        self.print(dir, &out).map_err(with("Edit"))?;
+        self.print_lines(dir, &out).map_err(with("Edit"))?;
         let shell = done.map_err(|failure| {
             let line = 1 + source[..failure.at].iter().filter(|&&byte| byte == b'\n').count();
             let is_long = source.trim_ascii().contains(&b'\n');
@@ -118,11 +118,11 @@ impl Session {
     }
 
     /// Print whole lines in the window for messages.
-    fn print(&mut self, dir: &str, out: &[u8]) -> Result<(), Error> {
+    fn print_lines(&mut self, dir: &str, out: &[u8]) -> Result<(), Error> {
         if out.is_empty() {
             return Ok(());
         }
-        self.add_errors(dir, out, true)?;
+        self.add_line(dir, out)?;
         if out.ends_with(b"\n") { Ok(()) } else { self.add_errors(dir, b"\n", false) }
     }
 }

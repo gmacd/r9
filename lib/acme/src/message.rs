@@ -1,13 +1,15 @@
 //! What the processes that wait for input write to the pipe of the one that has the editor.
 //!
 //! A message begins with a letter that says what it is, and how long: one of the mouse has the
-//! length that `mouse` gives, and all others end with a zero byte.
+//! length that `mouse` gives, `o` is all of its message, and all others end with a zero byte.
 //!
 //! | Letter | What |
 //! |---|---|
 //! | `m` | what a read of `mouse` gave |
 //! | `k`, `K`, `c` | one message of those that a read of `kbd` gave |
 //! | `t` | the reader of the mouse waits for a byte, which says that all before this was taken |
+//! | `o` | a report of a command waits in the pipe for those |
+//! | `f` | the command with this number could not be started, and why |
 //! | `e` | there is no more input, and why |
 //!
 //! # The order of the mouse and the keys
@@ -25,6 +27,8 @@ pub enum Message<'a> {
     Mouse(Pointer),
     Key(Key<'a>),
     Turn,
+    Reported,
+    Failed(u32, &'a str),
     End(&'a str),
 }
 
@@ -79,9 +83,15 @@ impl Relay {
 pub fn message_len(bytes: &[u8]) -> Option<usize> {
     let len = match bytes.first()? {
         b'm' => MOUSE_LEN,
+        b'o' => 1,
         _ => bytes.iter().position(|&b| b == 0)? + 1,
     };
     (len <= bytes.len()).then_some(len)
+}
+
+/// What is between the letter of a message and the zero byte.
+fn text(message: &[u8]) -> &str {
+    core::str::from_utf8(&message[1..message.len() - 1]).unwrap_or("")
 }
 
 impl Message<'_> {
@@ -92,7 +102,12 @@ impl Message<'_> {
         let message = match message[0] {
             b'm' => Message::Mouse(Pointer::parse(message)?),
             b't' => Message::Turn,
-            b'e' => Message::End(core::str::from_utf8(&message[1..len - 1]).unwrap_or("")),
+            b'o' => Message::Reported,
+            b'f' => {
+                let (id, why) = text(message).split_once(' ').unwrap_or_default();
+                Message::Failed(id.parse().unwrap_or(0), why)
+            }
+            b'e' => Message::End(text(message)),
             _ => Message::Key(Key::parse(message)?.0),
         };
         Ok(Some((message, len)))
@@ -112,12 +127,15 @@ mod tests {
         let pointer = Pointer { x: 640, y: -2, buttons: 5, ms: 77 };
         let mut bytes = "kaé\0cé\0".as_bytes().to_vec();
         bytes.extend(pointer.message());
-        bytes.extend("t\0K\0egone\0".as_bytes());
+        bytes.extend("ot\0of12 no pipe\0K\0egone\0".as_bytes());
         let wanted = [
             Message::Key(Key::Down("aé")),
             Message::Key(Key::Typed('é')),
             Message::Mouse(pointer),
+            Message::Reported,
             Message::Turn,
+            Message::Reported,
+            Message::Failed(12, "no pipe"),
             Message::Key(Key::Up("")),
             Message::End("gone"),
         ];

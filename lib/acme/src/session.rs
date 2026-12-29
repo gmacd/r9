@@ -13,12 +13,16 @@
 //! | `New file ...` | a window for each |
 //! | `Look [text]` | the text, or else the selection, is found in the body, as [`find`] says |
 //! | `Edit command` | the command, one of `sam`'s, is done on the body, as [`edit`] says |
+//! | `Kill [name ...]` | the running commands with these names end, or all |
 //! | `Exit` | the program is to end |
 //!
 //! They are for the window whose tag or body they are in, or in another tag for the one where
 //! something was selected or typed last.  [`find`] says what button 3 does.
 //! A file that isn't there can be opened by its name: the window is empty, and `Put` makes it.
 //! One that is open already is brought into sight, and not opened again.
+//! Any other text that button 2 points at is a program to run, as [`commands`](crate::commands)
+//! says: the session asks for that by [`Session::next_action`], and is told what becomes of it by
+//! [`Session::take_report`].
 //!
 //! Messages go to the window `+Errors` in the directory of the window that they are about.
 //!
@@ -69,6 +73,7 @@ use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
 use edittext::Patterns;
 use input::{Key, Pointer};
 
+use crate::commands::Commands;
 use crate::editor::{Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
 use crate::names;
 
@@ -203,6 +208,7 @@ pub struct Session {
     known: Vec<Known>,
     /// Whether the last event had no memory, which is said only once.
     is_short: bool,
+    pub(crate) commands: Commands,
     /// The expression that was searched for last.
     pub(crate) patterns: Patterns,
     /// The marks of windows that have one.
@@ -216,6 +222,7 @@ impl Session {
             dir,
             known: Vec::new(),
             is_short: false,
+            commands: Commands::default(),
             patterns: Patterns::default(),
             marks: Vec::new(),
         }
@@ -279,7 +286,7 @@ impl Session {
     fn run(&mut self, command: &Piece, argument: Option<&Piece>, files: &mut impl Files) -> bool {
         let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let Some(name) = words.next() else { return false };
-        let last = argument.map(|piece| piece.bytes.trim_ascii());
+        let last = argument.map(|piece| piece.bytes.trim_ascii()).filter(|word| !word.is_empty());
         let mut arguments = words.chain(last);
         let dir = self.directory(command.text);
         let window = command.text.window().or(self.editor.last().and_then(TextId::window));
@@ -300,7 +307,14 @@ impl Session {
             (b"Get" | b"Put" | b"Look", None) => {
                 Err(with(&String::from_utf8_lossy(name))("no window"))
             }
-            _ => Err(with(&String::from_utf8_lossy(name))("unknown command")),
+            (b"Kill", _) => {
+                self.kill(&dir, arguments);
+                Ok(())
+            }
+            _ => {
+                self.start(command, argument, window, &dir);
+                Ok(())
+            }
         };
         self.report(&dir, result);
         false
@@ -679,30 +693,7 @@ impl Session {
     /// Put `text` at the end of the window for messages of the directory `dir`.  Without memory
     /// for that nothing can be said.
     pub fn say(&mut self, dir: &str, text: &str) {
-        let _ = self.add_errors(dir, text.as_bytes(), true);
-    }
-
-    /// Put `bytes` at the end of the window for messages of `dir`, and have that in sight if this
-    /// `is_news`.
-    pub(crate) fn add_errors(
-        &mut self,
-        dir: &str,
-        bytes: &[u8],
-        is_news: bool,
-    ) -> Result<(), Error> {
-        let name = names::of_directory(dir) + names::ERRORS;
-        let mut windows = self.windows().into_iter();
-        let held = windows.find(|&id| {
-            self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
-        });
-        let id = match held {
-            Some(id) if is_news => self.editor.reveal(id).map(|()| id)?,
-            Some(id) => id,
-            None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right)?,
-        };
-        let body = TextId::Body(id);
-        let end = self.editor.text(body)?.len();
-        self.editor.change(body, end..end, bytes)
+        let _ = self.add_line(dir, text.as_bytes());
     }
 }
 
