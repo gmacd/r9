@@ -1,6 +1,9 @@
 //! What the commands do when two windows have one text.
 
 use super::*;
+use crate::edit::Host;
+use crate::testalloc::{with_allocations, with_large_allocations};
+use sam::{FileCommand, Windows};
 
 impl User {
     /// Open a second window with `Zerox` in the tag.
@@ -169,4 +172,59 @@ fn a_file_is_shown_in_the_window_that_was_used_last() {
     }
     user.session.open("f", &mut user.disk);
     assert_eq!(user.count(), 2);
+}
+
+/// A file that `Edit e` has no memory for leaves the names of both windows, and so does a name.
+#[test]
+fn want_of_memory_leaves_both_names() {
+    let long = std::format!("/d/{}", "n".repeat(200));
+    let large = "new\n".repeat(20_000);
+    for text in [&large, "old\n"] {
+        let mut is_done = false;
+        for fails in 0..200 {
+            let mut user = User::new(&[("/d/f", "old\n"), (&long, &large)]);
+            let one = user.open("f");
+            let two = user.zerox(one);
+            user.session.editor.select(TextId::Tag(two), 1..3).unwrap();
+            let User { session, disk } = &mut user;
+            is_done = if text == large {
+                let mut host = Host::new(session, disk);
+                with_large_allocations(fails, 4096, || {
+                    host.file(Some(one), FileCommand::Load, long.as_bytes()).is_ok()
+                })
+            } else {
+                with_allocations(fails, || session.editor.set_name(one, long.as_bytes()).is_ok())
+            };
+            user.session.editor.settle().unwrap();
+            let want = if is_done { (long.as_str(), text) } else { ("/d/f", "old\n") };
+            for id in [one, two] {
+                assert_eq!(user.name(id), want.0, "{fails}");
+                assert!(user.body(id) == want.1, "{fails}");
+            }
+            let selected = user.session.editor.selection(TextId::Tag(two)).unwrap();
+            assert!(is_done || selected == (1..3), "{fails} {selected:?}");
+            if is_done {
+                assert!(fails > 0);
+                break;
+            }
+        }
+        assert!(is_done);
+    }
+}
+
+/// The mark is that of the text after an `Edit` that fails, whichever window it was run for.
+#[test]
+fn an_edit_that_fails_leaves_the_mark_and_both_selections() {
+    let (mut user, one) = User::with_file("a cat, a bat\n");
+    let two = user.zerox(one);
+    user.run(one, "Edit /bat/k");
+    user.session.editor.select(TextId::Body(one), 2..5).unwrap();
+    user.session.editor.select(TextId::Body(two), 9..12).unwrap();
+    user.run(two, "Edit {\n,s/a/ooo/g\n}\n/none/");
+    let said = user.errors("/d");
+    assert!(said.contains("no match"), "{said}");
+    let selected = [one, two].map(|id| user.session.editor.selection(TextId::Body(id)).unwrap());
+    assert_eq!((user.body(one).as_str(), selected), ("a cat, a bat\n", [2..5, 9..12]));
+    user.run(two, "Edit 'c/dog/");
+    assert_eq!((user.body(one).as_str(), user.errors("/d").as_str()), ("a cat, a dog\n", ""));
 }

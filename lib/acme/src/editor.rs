@@ -543,10 +543,38 @@ impl Editor {
     }
 
     /// Give a window the name `name`, which should have no blanks, and so all others of its text.
+    /// An error changes none.
     pub fn set_name(&mut self, id: WindowId, name: &[u8]) -> Result<(), Error> {
+        let before = self.tags(id)?;
         let end = tag::name_end(&self.desk.window(id)?.tag);
         self.change(TextId::Tag(id), 0..end, name)?;
-        Ok(self.desk.share_names(Some(id))?)
+        let shared = self.desk.share_names(Some(id));
+        if shared.is_err() {
+            self.restore_tags(before);
+        }
+        Ok(shared?)
+    }
+
+    /// The tags of all windows that show the text of the window `id`, as they are.
+    pub(crate) fn tags(&mut self, id: WindowId) -> Result<Vec<TagBefore>, Error> {
+        let mut tags = Vec::new();
+        tags.try_reserve_exact(self.twins(id)?.count()).map_err(NoMemory::from)?;
+        tags.extend(self.twins(id)?.map(|id| TagBefore { id, mark: None, selection: 0..0 }));
+        for before in &mut tags {
+            let mut pane = self.desk.pane_mut(TextId::Tag(before.id))?;
+            (before.mark, before.selection) = (Some(pane.text_mut().mark()), pane.selection());
+        }
+        Ok(tags)
+    }
+
+    /// Have tags be as they were, for which no memory is needed.
+    pub(crate) fn restore_tags(&mut self, tags: Vec<TagBefore>) {
+        for TagBefore { id, mark, selection } in tags {
+            if let Ok(mut pane) = self.desk.pane_mut(TextId::Tag(id)) {
+                while Some(pane.text_mut().mark()) != mark && pane.undo(false) {}
+                pane.select(selection);
+            }
+        }
     }
 
     /// Whether a window has a text that is to be saved, which it goes on having whatever its name
@@ -636,6 +664,13 @@ impl Editor {
         let repaired = if is_free { self.desk.repair_tags() } else { Ok(()) };
         Ok(repaired.and(self.desk.settle(self.last))?)
     }
+}
+
+/// The tag of a window as it was.
+pub(crate) struct TagBefore {
+    id: WindowId,
+    mark: Option<Mark>,
+    selection: Range<usize>,
 }
 
 /// Take it that the user is told of the changes in a body that aren't saved.  Return whether

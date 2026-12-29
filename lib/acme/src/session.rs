@@ -530,16 +530,12 @@ impl Session {
     /// Have `bytes` be the body of a window that gets the name `name`.  That comes first, as it can be
     /// taken back without memory, and a text that is too large for its history can't.
     fn fill_named(&mut self, id: WindowId, name: &[u8], bytes: &[u8]) -> Result<(), Reason> {
-        let tag = TextId::Tag(id);
         let is_kept = self.editor.is_kept(id)?;
-        let mut pane = self.editor.desk.pane_mut(tag)?;
-        let (before, selection) = (pane.text_mut().mark(), pane.selection());
+        let before = self.editor.tags(id)?;
         self.editor.set_name(id, name)?;
         let result = self.put_in(id, bytes);
         if result.is_err() {
-            let mut pane = self.editor.desk.pane_mut(tag)?;
-            while pane.text_mut().mark() != before && pane.undo(false) {}
-            pane.select(selection);
+            self.editor.restore_tags(before);
             self.editor.set_kept(id, is_kept)?;
         }
         result

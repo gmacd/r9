@@ -901,3 +901,25 @@ fn commands_go_on_after_a_load() {
     let said: Vec<_> = ids.into_iter().map(|id| user.said(Body(id))).collect();
     assert!(said.contains(&"other\n".into()) && said.iter().any(|said| said.contains("a\nb\n")));
 }
+
+/// Output that can't be undone is refused for a text whose first window is closed too, and what
+/// is put in is selected in the window that is left if the old text was.
+#[test]
+fn output_for_the_window_that_is_left_is_put_in_as_for_one() {
+    for (count, is_put) in [(1, true), (10 << 20, false)] {
+        let mut user = User::new("b\n");
+        user.select("b\n");
+        let first = user.window;
+        user.hold(Tag(first), &[(0, 0), (0, 1), (0, 0)]);
+        let started = user.run("|big");
+        user.window = user.session.editor.open_twin(first).unwrap();
+        user.session.editor.close(first).unwrap();
+        let output = "z".repeat(count);
+        user.finish(started.id, &output);
+        let selected = user.session.editor.selection(Body(user.window)).unwrap();
+        assert_eq!(selected, if is_put { 0..count } else { 0..2 });
+        assert_eq!(user.body() == output, is_put);
+        assert_eq!(user.errors().contains("undo"), !is_put);
+        assert!(is_put || user.body() == "b\n");
+    }
+}
