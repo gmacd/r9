@@ -134,13 +134,30 @@ fn a_button_held_until_the_items_were_read_ends_it() {
 }
 
 #[test]
-fn a_click_made_when_the_items_are_there_ends_it_at_once() {
+fn a_click_made_when_the_items_were_read_ends_it_at_once() {
     let mut buttons = Buttons::new(1000);
-    let messages = [(4, 900), (0, 950), (8, 1000), (0, 1000), (1, 1000), (5, 1001), (4, 1002)];
+    let messages = [(4, 900), (0, 950), (8, 1200), (0, 1200), (1, 1200), (5, 1201), (4, 1202)];
     for (held, ms) in messages {
         assert!(!buttons.is_end(&point(held, ms)), "{held} at {ms}");
     }
-    assert!(buttons.is_end(&point(0, 1003)));
+    assert!(buttons.is_end(&point(0, 1203)));
+}
+
+#[test]
+fn a_press_before_the_items_were_read_ends_nothing() {
+    for shown in [1000, 5, u32::MAX - 100] {
+        for (pressed, let_go) in [(110, 170), (0, 0), (0, 5000), (199, 200), (199, 5000)] {
+            let mut buttons = Buttons::new(shown);
+            let messages = [(4, -60), (0, 20), (4, pressed), (4, let_go), (0, let_go)];
+            for (held, since) in messages {
+                let ms = shown.wrapping_add_signed(since);
+                assert!(!buttons.is_end(&point(held, ms)), "{held} at {ms} after {shown}");
+            }
+            let click = shown.wrapping_add_signed(let_go.max(200));
+            assert!(!buttons.is_end(&point(4, click)));
+            assert!(buttons.is_end(&point(0, click)), "the next click does not end it");
+        }
+    }
 }
 
 #[test]

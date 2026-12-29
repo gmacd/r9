@@ -49,13 +49,13 @@ fn choose(hidden: &str, chosen: &str, answer: &str) -> Done {
 #[test]
 fn the_menu_has_the_hidden_windows_with_their_numbers() {
     let done = choose("3 rc\n17 two  words\n20 rc\n21 \n22 $x `{y} *\n", "", "3\n");
-    let shown = "<New><Move><Delete><Hide><3 rc><17 two  words><20 rc><21 ><22 $x `{y} *>\n";
+    let shown = "<New><Delete><Move><Hide><3 rc><17 two  words><20 rc><21 ><22 $x `{y} *>\n";
     assert_eq!(done, Done { shown: shown.into(), ..Done::default() });
 }
 
 #[test]
 fn each_entry_asks_and_does_its_part() {
-    let shown = String::from("<New><Move><Delete><Hide>\n");
+    let shown = String::from("<New><Delete><Move><Hide>\n");
     let nothing = Done { shown, ..Done::default() };
     let done = choose("", "New\n", "10 20 300 400\n");
     assert_eq!(done.window, "<-r><10><20><300><400>\n");

@@ -8,7 +8,7 @@ use libr9::{File, Forked, ORDWR};
 
 use super::harness::{capture, expect, read_file, remove_all, write_file};
 use super::windows::{
-    BACKGROUND, BLACK, PROCESSES, Shown, WHITE, processes, stop, wait_quietly, wait_until,
+    BACKGROUND, PROCESSES, Shown, WHITE, processes, stop, wait_quietly, wait_until,
 };
 
 /// How long a click may take to get to a menu before there is another.
@@ -115,9 +115,8 @@ pub fn check(screen: &Shown) {
         true
     };
     expect(wait_until(is_kept), "every click is lost");
-    screen.expect_all(&[(281, 241, BLACK), (319, 279, BLACK), (279, 240, BACKGROUND)]);
+    screen.expect_all(&[(281, 241, BACKGROUND), (319, 279, BACKGROUND)]);
     point(&[(200, 300, 1), (200, 300, 0)]);
-    screen.expect_all(&[(280, 240, BACKGROUND)]);
     expect(wait_until(|| said() == "started window\n"), "the script");
     expect_mouse(41);
 
@@ -179,7 +178,7 @@ pub fn check(screen: &Shown) {
     remove_all(&["/env/menucheck", SAID, TOLD, HEARD, SCRIPT, DIR]);
 }
 
-/// A menu that reads nothing and never ends is ended by a click beside it, which `point` makes.
+/// A menu that draws and reads nothing and never ends is ended by a click beside it, which `point` makes.
 /// It comes though the variable for the number of its press has something else.
 fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
     point(&[(500, 300, 0)]);
@@ -197,20 +196,18 @@ fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
                 process.is_some_and(|process| process.name == "sleep")
             };
             expect(wait_until(is_asleep), "no menu that hangs");
-            screen.expect_all(&[(481, 281, BLACK), (519, 281, BLACK)]);
             point(&[(200, 300, 1), (200, 300, 0)]);
             expect(wait_until(|| !is_asleep()), "a menu that hangs goes on");
             let ended = libr9::wait();
             let is_hung_up = ended.is_ok_and(|e| e.pid == pid && e.status == "hangup");
             expect(is_hung_up, "a menu that hangs did not end by a hangup");
-            screen.expect_all(&[(481, 281, BACKGROUND)]);
         }
         Err(err) => libr9::fail("window", err),
     }
 }
 
 /// The program `menu`, at 500, 300, prints what a click at `place` chooses, and ends without an
-/// error.
+/// error.  One that comes too soon after the items chooses nothing, so there are more.
 fn check_menu(
     screen: &Shown,
     point: &impl Fn(&[(usize, usize, u32)]),
@@ -224,11 +221,16 @@ fn check_menu(
             capture("/boot/bin/menu", &["one", "two words"], b"").expect_ok(printed);
             libr9::exits("")
         }
-        Ok(Forked::Parent(_)) => {
+        Ok(Forked::Parent(pid)) => {
             screen.expect_all(&[(443, 271, menu::PAPER), (443, 328, menu::PAPER)]);
             point(&[(480, 280, 0)]);
             screen.expect_all(&[(443, 271, menu::CHOSEN_PAPER), (443, 328, menu::PAPER)]);
-            point(&[(place.0, place.1, 1), (place.0, place.1, 0)]);
+            let is_over = || {
+                point(&[(place.0, place.1, 1), (place.0, place.1, 0)]);
+                libr9::sleep(20);
+                libr9::process(pid).ok().flatten().is_none()
+            };
+            expect(wait_quietly(is_over), "a click does not end the menu");
             let is_ended = libr9::wait().is_ok_and(|ended| ended.status.is_empty());
             expect(is_ended, "menu");
             screen.expect_all(&[(443, 271, BACKGROUND)]);

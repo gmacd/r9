@@ -270,13 +270,16 @@ a window be dragged as its border is, and gives its number at the end. Another b
 stays where it is then. A line of `hidden` begins with the number of the window, as two may have the same label or
 none. The menu shows the line as it is. With `drag` 209 of the 256 requests of a mount can wait.
 
-## 47. A menu ignores a button let go less than 0.2 s after its items came
+## 47. For the first 0.2 s after its items came a menu lets nothing be chosen
 
-2026-12-29, M9-T15b. The design has a button that is let go before the items are on the screen choose nothing, so
+2026-12-29, M9-T15b, changed after its review. The design has a button that is let go before the items are on the screen choose nothing, so
 that a quick click never picks what nobody has seen. A menu comes in about the time that a quick click takes, and its middle
-is at the mouse, where Delete is. So with that rule alone a click let go just after would pick it, and on the
-Pi, which is faster, each quick click would. The button that made the menu come must therefore be held until 200 ms after the items came.
-A click that began after they came counts at once. To have it as literally designed, `SEEN_MS` in `lib/menu` is 0.
+is at the mouse. So with that rule alone a click let go just after would pick what is there. The button that made the menu come must therefore be held
+until 200 ms after the items came, and a press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double
+click. The menu stays then, and a later click counts at once. To have it as literally designed, `SEEN_MS` in `lib/menu` is 0.
+
+A button that is held longer without a move still picks the middle, and so does a second click that comes later. So Delete is not there: the order is New,
+Delete, Move, Hide and the hidden windows, and the middle is Move with 4 or 5 items and Hide with 6 or 7. With T18 it is New, Delete, Resize, Move, Hide.
 
 ## 48. `menu` makes its window itself, and its errors go where the script's do
 

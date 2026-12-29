@@ -4,7 +4,8 @@
 //! The window is as one of `window -m`, and has the mouse until it goes.  When a press of a
 //! button had `wsys` start a script, which runs this, the same button can choose: it is held,
 //! moved to the item, and let go.  When it was let go before the items could be read, less than
-//! a fifth of a second after they came, nothing is chosen and the menu stays, for a click.
+//! a fifth of a second after they came, nothing is chosen and the menu stays, for a click.  A
+//! click that begins in that time chooses nothing either.
 //!
 //! It prints nothing when a button is let go beside the items, when a press beside the window or
 //! something else takes that away, and when `wsys` refuses it, as the press is over.  None of
@@ -63,15 +64,16 @@ extern "C" fn main() {
     if left > 0 {
         libr9::eprintln!("menu: no room on the screen for the last {left} items");
     }
-    let window = match open_window(&menu) {
-        Ok(window) => window,
+    match open_window(&menu) {
+        Ok(()) => {}
         Err(err) if err == TOO_LATE => return,
         Err(err) => libr9::fail(SERVER, err),
-    };
+    }
+    let Ok(window) = own_window() else { return };
     match ask(&menu, is_timed.then_some(start)) {
         Ok(Some(item)) => libr9::println!("{}", menu.items()[item]),
         Ok(None) => {}
-        Err(_) if window.read(&mut [0; 64]).is_err() => {}
+        Err(_) if !window.read(&mut [0; 64]).is_ok_and(|len| len > 0) => {}
         Err(err) => libr9::fail("window", err),
     }
 }
@@ -81,16 +83,20 @@ fn now_ms() -> u32 {
     (libr9::nsec() / 1_000_000) as u32
 }
 
-/// Have the screen and the mouse be those of a new window for `menu`, and return a file of it that
-/// can be read for as long as the window is there.  When a press beside it removes it this
-/// program gets a `hangup`, and ends, whatever it does then.
-fn open_window(menu: &Menu) -> Result<File, Error> {
+/// Have the screen and the mouse be those of a new window for `menu`.
+fn open_window(menu: &Menu) -> Result<(), Error> {
     let _ = libr9::on_note(|note| note == "hangup" && libr9::exits(""));
     libr9::change_groups(libr9::RFNAMEG | libr9::RFNOTEG)?;
     let (width, height) = menu.size();
     let server = File::open(SERVER, libr9::ORDWR)?;
     let spec = format!("-m -r 0 0 {width} {height} -l menu");
-    libr9::screen::open_window(&server, &spec)?;
+    libr9::screen::open_window(&server, &spec)
+}
+
+/// Have a press beside the window that was opened, which removes it, send a `hangup` to this
+/// program, which then ends, whatever it does.  Return a file that says something for as long as
+/// the window is there.  An error means that it is gone already.
+fn own_window() -> Result<File, Error> {
     let window = File::open("/dev/wctl", libr9::OREAD)?;
     let message = format!("notegroup {}", libr9::own_pid()?);
     File::open("/dev/consctl", libr9::OWRITE)?.write(message.as_bytes())?;

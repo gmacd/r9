@@ -26,8 +26,8 @@ const WIDTH_MIN: usize = 120;
 /// its window.
 const BESIDE: usize = 40;
 
-/// How long the items must have been on the screen, in milliseconds, before the button that
-/// made the menu come can choose one.  In less nobody reads them.
+/// How long the items must have been on the screen, in milliseconds, before a button can choose
+/// one.  In less nobody reads them.
 pub const SEEN_MS: u32 = 200;
 
 pub const FRAME: u32 = 0xff30_4050;
@@ -104,26 +104,32 @@ impl<'a> Menu<'a> {
 pub struct Buttons {
     /// When the items were on the screen, in the time of the mouse's messages.
     shown: u32,
-    is_held: bool,
-    /// The buttons that are down went down before that.
-    is_early: bool,
+    /// How long after that the buttons that are down went down, which may be less than none.
+    pressed: Option<i32>,
 }
 
 impl Buttons {
     /// None is down yet, and the items are there since `shown`.
     pub fn new(shown: u32) -> Buttons {
-        Buttons { shown, is_held: false, is_early: false }
+        Buttons { shown, pressed: None }
     }
 
     /// Take the next message, and return whether with it all buttons were let go, which ends the
-    /// menu.  When that was before anybody could read the items it does not.
+    /// menu.  It does not when that was before anybody could read the items.  Nor does it when
+    /// they went down in that time: that is the second click of two that were meant for something
+    /// else.  A button that was down before the items came may be held until they are read.
     pub fn is_end(&mut self, now: &Pointer) -> bool {
         let since_shown = now.ms.wrapping_sub(self.shown).cast_signed();
-        let was_held = core::mem::replace(&mut self.is_held, now.held() != 0);
-        if self.is_held && !was_held {
-            self.is_early = since_shown < 0;
+        let is_held = now.held() != 0;
+        let Some(pressed) = self.pressed else {
+            self.pressed = is_held.then_some(since_shown);
+            return false;
+        };
+        if is_held {
+            return false;
         }
-        let least = if self.is_early { SEEN_MS.cast_signed() } else { 0 };
-        was_held && !self.is_held && since_shown >= least
+        self.pressed = None;
+        let unread = 0..SEEN_MS.cast_signed();
+        since_shown >= unread.end && !unread.contains(&pressed)
     }
 }

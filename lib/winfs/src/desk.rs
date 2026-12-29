@@ -66,11 +66,12 @@ pub(crate) struct Window<P> {
     pub area: Rect,
     pub label: String,
     pub is_hidden: bool,
-    /// It has no border and no title, is above all that are not one, and shows no text: it is
-    /// black until a program draws.
+    /// It has no border and no title, is above all that are not one, and shows no text: until
+    /// its program has drawn a picture nothing of it is on the screen.
     pub is_popup: bool,
     terminal: Box<Terminal>,
-    /// A program draws, so its pictures are to be seen and not the text.
+    /// A program draws, so its pictures are to be seen and not the text.  In a popup it has
+    /// drawn one.
     is_drawn: bool,
     pub pictures: P,
     /// The picture that is shown, 0 or 1, and whether `fb` is the other one.
@@ -94,6 +95,11 @@ impl<P: Pictures> Window<P> {
 
     fn start_of(&self, picture: usize) -> usize {
         picture * self.picture_len().next_multiple_of(PAGE)
+    }
+
+    /// Whether anything of the window is on the screen, if no other window is above it.
+    fn is_seen(&self) -> bool {
+        !self.is_hidden && (self.is_drawn || !self.is_popup)
     }
 
     /// Whether the text is to be seen.
@@ -135,8 +141,6 @@ impl<P: Pictures> Window<P> {
             if self.is_drawn {
                 let at = down as usize * self.pitch() + x as usize * PIXEL_LEN;
                 self.pictures.pixels(self.start_of(self.shown) + at, to);
-            } else if self.is_popup {
-                to.fill(wintext::PAPER);
             } else {
                 self.terminal.pixels(x as usize, down as usize, to);
             }
@@ -207,7 +211,7 @@ impl<M: Memory> Desk<M> {
         self.current
     }
 
-    /// The highest window at `x`, `y` of the screen that can be seen.
+    /// The highest window at `x`, `y` of the screen that is not hidden.
     pub fn window_at(&self, x: i32, y: i32) -> Option<&Window<M::Pictures>> {
         self.windows.iter().rfind(|window| !window.is_hidden && window.outside().has(x, y))
     }
@@ -267,8 +271,8 @@ impl<M: Memory> Desk<M> {
         Ok(id)
     }
 
-    /// Make a popup with the label `label`, all black, of `size` or one of its own, and return
-    /// its number.  Its middle is at `middle`, or as near as it can be with all of it on the
+    /// Make a popup with the label `label`, without a picture, of `size` or one of its own, and
+    /// return its number.  Its middle is at `middle`, or as near as it can be with all of it on the
     /// screen.  There is one at a time.
     pub fn make_popup(
         &mut self,
@@ -312,7 +316,9 @@ impl<M: Memory> Desk<M> {
             shown: 0,
             double: false,
         };
-        self.damage(window.outside());
+        if window.is_seen() {
+            self.damage(window.outside());
+        }
         self.windows.insert(self.count(), window);
         Ok(self.last_id)
     }
@@ -375,8 +381,10 @@ impl<M: Memory> Desk<M> {
 
     pub fn remove(&mut self, id: u32) -> Result<(), &'static str> {
         let at = self.position(id)?;
-        let outside = self.windows.remove(at).outside();
-        self.damage(outside);
+        let window = self.windows.remove(at);
+        if window.is_seen() {
+            self.damage(window.outside());
+        }
         self.settle_current();
         Ok(())
     }
@@ -431,10 +439,22 @@ impl<M: Memory> Desk<M> {
         Ok(())
     }
 
-    /// Have the pictures of the window `id` be seen, or its text.
+    /// Have the pictures of the window `id` be seen, or its text.  Those of a popup are seen from
+    /// the first one that is drawn from now on, or not at all.
     pub fn set_drawn(&mut self, id: u32, is_drawn: bool) -> Result<(), &'static str> {
-        self.window_mut(id)?.is_drawn = is_drawn;
-        self.damage_inside(id, None)
+        let window = self.window_mut(id)?;
+        let is_drawn = is_drawn && !window.is_popup;
+        if core::mem::replace(&mut window.is_drawn, is_drawn) != is_drawn {
+            self.damage_inside(id, None)?;
+        }
+        Ok(())
+    }
+
+    /// Have `part` of the window `id`, whose picture has changed there, drawn again.  All of it is
+    /// when nothing of it was seen before.
+    fn show_change(&mut self, id: u32, part: Option<Rect>) -> Result<(), &'static str> {
+        let was_drawn = core::mem::replace(&mut self.window_mut(id)?.is_drawn, true);
+        self.damage_inside(id, part.filter(|_| was_drawn))
     }
 
     /// The terminal of the window `id`, for what changes nothing that is to be seen.
@@ -491,7 +511,7 @@ impl<M: Memory> Desk<M> {
             return Err(ERR_NOHIDDEN);
         }
         window.shown = 1 - window.shown;
-        self.damage_inside(id, part)
+        self.show_change(id, part)
     }
 
     /// Write to `fb` of the window `id`, which `offset` is in, and return the bytes that
@@ -513,7 +533,7 @@ impl<M: Memory> Desk<M> {
             part.left = (offset % pitch / PIXEL_LEN) as i32;
             part.right = ((offset + len - 1) % pitch / PIXEL_LEN + 1) as i32;
         }
-        self.damage_inside(id, Some(part))?;
+        self.show_change(id, Some(part))?;
         Ok(len)
     }
 
@@ -550,14 +570,14 @@ impl<M: Memory> Desk<M> {
     /// Draw `part` of the screen, from the highest window that covers it all upwards, and
     /// the overlay on top of them.
     fn draw(&self, part: &Rect, surface: &mut impl Surface) {
-        let visible = || self.windows.iter().filter(|window| !window.is_hidden);
-        let covered = visible().rposition_of(|window| window.outside().holds(part));
+        let seen = || self.windows.iter().filter(|window| window.is_seen());
+        let covered = seen().rposition_of(|window| window.outside().holds(part));
         if covered.is_none() {
             for y in part.top..part.bottom {
                 surface.row(y as usize)[part.left as usize..part.right as usize].fill(BACKGROUND);
             }
         }
-        for window in visible().skip(covered.unwrap_or(0)) {
+        for window in seen().skip(covered.unwrap_or(0)) {
             let part = window.outside().and(part);
             if !part.is_empty() {
                 window.draw(&part, self.current == Some(window.id), surface);
