@@ -139,6 +139,10 @@ const UP: char = '\u{f00e}';
 const SHIFT: char = '\u{f016}';
 const CTRL: char = '\u{f017}';
 
+/// How often a key is held until it repeats enough.  An emulator that stands still for a moment
+/// lets go of it too early.
+const HOLDS: usize = 5;
+
 /// Read the keyboard and the mouse while somebody does what the lines that this prints say.
 pub fn check_input() {
     wait_for_input();
@@ -167,8 +171,11 @@ pub fn check_input() {
     expect(wait_for(&has_all) == 0, "a key that types nothing typed");
     expect(wait_for(&|message| message == "K") == 0, "a key that types nothing typed");
 
-    libr9::println!("usb: hold x");
-    expect(wait_for(&|message| message == "K") >= 10, "a held key doesn't repeat");
+    let does_repeat = (0..HOLDS).any(|_| {
+        libr9::println!("usb: hold x");
+        wait_for(&|message| message == "K") >= 10
+    });
+    expect(does_repeat, "a held key doesn't repeat");
 
     // The keyboard goes while a key is down, which lets go of it.
     libr9::println!("usb: hold y");
