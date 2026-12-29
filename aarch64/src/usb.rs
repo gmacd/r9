@@ -9,6 +9,9 @@
 //! runs in a process, and may take [`Limits::command_ms`] and [`Limits::abort_ms`] more.
 //! `virt` has no watchdog that these would have to fit.
 //!
+//! Each that passes [`test`] is served to programs by [`devusb`].  That comes before the
+//! first program runs, so none can use a controller in the middle of the test.
+//!
 //! # RP1
 //!
 //! RP1's are in a Synopsys `dwc3` core.  [`init`] stops what the firmware left running,
@@ -23,24 +26,43 @@
 //! for it, contiguous and at the address that RP1 has for it:
 //!
 //! - DCBAAP, the table of contexts, is the block's start.  The table has at most 256 entries
-//!   and the driver keeps half a page for them.  All are 0, but the first.
+//!   and the driver keeps half a page for them.  When it starts, all are 0 but the first.
 //! - The first is the table of scratchpads, which is the first page of the controller's
-//!   after the rings, and the scratchpads are the pages after that one.  Their number and the
-//!   page's size are the controller's word, and the length of the block is worked out from
-//!   the same two numbers.
+//!   after all else that is named here, and the scratchpads are the pages after that one.
+//!   Their number and the page's size are the controller's word, and the length of the block
+//!   is worked out from the same two numbers.
 //! - ERSTBA, the table of the event ring's segments, is the second half of the first page.
 //!   Its one entry has the ring's address and its 256 places, which are a page.
 //! - ERDP, the position in the event ring, is an index below 256 from the ring's start.
 //! - CRCR, the command ring, is a page as well.  Its last place is a link to its first, so
 //!   the controller never leaves it.  After an abort CRCR is a place in the same page.
 //!
-//! [`check_addresses`] doesn't take the driver's word for that.  When the driver sets the
-//! controller running, it reads all of them back, from the registers and from the block, and
-//! the controller isn't started if one is outside.  Until it runs, a controller uses none of
-//! them but one: it reads the table of segments when the low half of ERSTBA is written.  So
-//! that read comes before the check, with an address that nothing has looked at.  It is a
-//! read, so a wrong address there spoils no memory, and what it brings isn't used if the
-//! check finds the address wrong.
+//! These follow while it runs, and all of them are places in the same block:
+//!
+//! - The other entries of the table of contexts.  Each is the start of the pages that the
+//!   driver keeps for one device, which begin with the device's 32 contexts, 64 bytes each.
+//! - What a command names: the input context, which is a page, and for an endpoint that goes
+//!   on elsewhere its ring, or a place that is never given to the controller.
+//! - The ring of each endpoint, in the input context, and the link at the ring's end.
+//! - The buffers of transfers, which are in the pages of the device, or of the open endpoint.
+//!   A buffer of a process is never given to a controller.
+//!
+//! The driver has one way to make an address, [`Shared`], which adds the offset in the block
+//! to the address that RP1 has for the block.  What the controller says is compared with such
+//! an address, and never used as one.
+//!
+//! [`check_addresses`] doesn't take the driver's word for the first of them.  When the driver
+//! sets the controller running, it reads all of the first list back, from the registers and
+//! from the block, and the controller isn't started if one is outside.  Those of the second
+//! list aren't read back.  A command would have to be looked for in its ring, and the
+//! controller need not keep up what an endpoint's context says of its ring until the endpoint
+//! stops (4.6.9).  They are checked in the driver's tests, where the model of a controller has other addresses than
+//! the CPU and fails at any that is outside.
+//!
+//! Until it runs, a controller uses none of these addresses but one: it reads the table of
+//! segments when the low half of ERSTBA is written.  So that read comes before the check, with
+//! an address that nothing has looked at.  It is a read, so a wrong address there spoils no
+//! memory, and what it brings isn't used if the check finds the address wrong.
 //!
 //! ## A controller that fails
 //!
@@ -48,7 +70,10 @@
 //! that [`rp1`] describes.  `cut_off` is the first: it doesn't wait, and answers that the
 //! controller may still use memory.  [`finish_resets`] is the second, in a process: the test
 //! at boot calls it, and from then on a process of its own that `cut_off` wakes.  Once the
-//! reset is certain it tells the driver.  If it isn't, the memory is given up, and then RP1
+//! reset is certain it tells the driver, which lets go the devices that it still had.  Their
+//! memory is part of the block, and the block of a controller that ran is never freed.  So a
+//! program that still has a device open, or was reading from one, gets an error, and nothing
+//! is taken away under it.  If the reset isn't certain, the memory is given up, and then RP1
 //! gives none to any device any more.  That is why it never happens before both controllers
 //! have had their turn to start, with their memory and their interrupts.  Nothing here
 //! panics, and one that fails doesn't stop the other.
@@ -61,13 +86,23 @@
 //! they have halted, and prints whether they have.  A halted controller uses no memory.  It
 //! is called before a reset by the keys, after a panic, and when `init` has ended.
 //!
+//! One halts within 16 ms if nothing is under way: no transfer at any endpoint, and no command
+//! (5.4.1.1).  An open endpoint of a keyboard always has transfers queued.  So when `init` has
+//! ended, every device is let go first, by [`check_all_let_go`] or [`let_all_go`], which stops
+//! its endpoints.  Those are commands, and take a process, locks and interrupts, which a kernel
+//! that hangs or has panicked may not have.  There the controllers are told to stop as they are.
+//! What is under way then is one transaction on the bus, most often, so they are likely to halt
+//! in time all the same, but nothing promises it.
+//!
 //! Before the reset and after a panic, one that doesn't halt has RP1's bus mastering taken away
 //! from it.  When `init` has ended that isn't done: the console's interrupt needs it too,
-//! and the reset keys would no longer work.
+//! and the reset keys would no longer work.  Nothing hurries there, so the wait is longer.  One
+//! that doesn't halt even so goes on with the memory that it has, which nobody else gets while
+//! this kernel is up, and the reset by the keys sees to it.
 //!
 //! Nothing stops them when the watchdog resets the board, or when the kernel faults once more
 //! after a panic, which ends in the same reset.  Then they run until something else resets
-//! them.  The reset may do so, if it reaches RP1.  If it doesn't, the firmware does once it
+//! them.  The reset may do so, if it reaches RP1.  If it doesn't, the firmware may, if it
 //! uses USB itself, and at the latest [`init`] does, before RP1 can reach memory by this kernel's
 //! doing.  But nothing protects the memory until then.  A line of [`start_in_rp1`] tells of
 //! it afterwards if it can: that the firmware left a controller with an address in memory
@@ -103,6 +138,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use core::{array, fmt};
 
 use port::Result;
+use port::devusb;
 use port::dma::{self, Shared};
 use port::fdt::{DeviceTree, Node};
 use port::mcslock::IrqLock;
@@ -111,7 +147,7 @@ use port::once::Once;
 #[cfg(not(test))]
 use port::println;
 use port::sleep::{Rendez, sleep_ms_uninterrupted};
-use port::usb::xhci::driver::{Host, Limits};
+use port::usb::xhci::driver::{self, Host, Limits};
 use port::usb::xhci::{
     CONFIG, CONFIG_SLOTS, CRCR, Capabilities, DCBAAP, ERDP, ERSTBA, ERSTSZ, ERSTSZ_SIZE, PAGESIZE,
     PORTSC_CONNECTED, PORTSC_ENABLED, PORTSC_OVERCURRENT, PORTSC_POWER, Protocol, RTSOFF,
@@ -666,7 +702,8 @@ pub fn init(dt: &DeviceTree, rp1: Option<&mut pcie::Rp1>) -> [Option<Controller>
 }
 
 /// How long a controller on PCI may take.  The start needs some microseconds.
-const PCI_LIMITS: Limits = Limits { start_ns: 1_000_000_000, command_ms: 5_000, abort_ms: 5_000 };
+const PCI_LIMITS: Limits =
+    Limits { start_ns: 1_000_000_000, command_ms: 5_000, address_ms: 5_000, abort_ms: 5_000 };
 
 /// How long one in RP1 may take, which the time at boot has room for.
 const RP1_LIMITS: Limits = PCI_LIMITS;
@@ -746,7 +783,7 @@ impl Function {
     }
 }
 
-type Started = port::usb::xhci::driver::Controller<Interface>;
+type Started = driver::Controller<Interface>;
 
 /// The controllers that run.
 static STARTED: [Once<Box<Started>>; MAX_CONTROLLERS] = [const { Once::new() }; MAX_CONTROLLERS];
@@ -832,13 +869,17 @@ fn find_started(is_it: impl Fn(&Interface) -> bool) -> Option<&'static Started> 
 }
 
 /// Give each controller that runs commands that do nothing, and check that each command
-/// completes by an interrupt.  A process must call this.
+/// completes by an interrupt.  A process must call this, before there are programs.
 ///
 /// It is an error if an interrupt hasn't come [`Limits::command_ms`] after its completion was
 /// found.  On RP1 nothing holds an interrupt up for that long, so such a one is lost.  But
 /// there another interrupt can stand in for it, that of a port which has seen its device
 /// again after the reset.  The number found late tells: a process looks for a completion
 /// itself after 0.1 s, so on a machine that isn't emulated it is 0 unless one was lost.
+///
+/// One that passes is served to programs from then on.  So no program can use a controller
+/// that is being tested, and none ever sees one that failed.  One that doesn't pass, or can't
+/// be served, is cut off, as nothing would ever use it.
 ///
 /// Then it finishes the reset of the controllers that have failed so far, and has a process
 /// wait for those that fail later.
@@ -852,11 +893,17 @@ pub fn test() {
         let ms = (timer::monotonic_ns() - start) / 1_000_000;
         let counts = controller.counts();
         let late = counts.found_late;
-        match result {
-            Ok(()) => println!(
-                "usb: {TEST_COMMANDS} commands ok, each by an interrupt, {late} found late, controller {n}, {ms} ms"
-            ),
-            Err(err) => println!("usb: self-test failed: controller {n}: {err}: {counts:?}"),
+        if let Err(err) = result {
+            println!("usb: self-test failed: controller {n}: {err}: {counts:?}");
+            controller.stop(err);
+            continue;
+        }
+        println!(
+            "usb: {TEST_COMMANDS} commands ok, each by an interrupt, {late} found late, controller {n}, {ms} ms"
+        );
+        if let Err(err) = devusb::USB.register(&**controller) {
+            println!("usb: controller {n} is not served to programs: {err}");
+            controller.stop(err);
         }
     }
     finish_resets(behind_rp1(), &wait_asleep, confirm);
@@ -1147,12 +1194,21 @@ fn has_failed<R, M: Machine>(behind: &Behind<R, M>) -> bool {
 fn confirm(behind: &Behind) -> bool {
     let is_it =
         |host: &Interface| matches!(host, Interface::Rp1(one) if core::ptr::eq(*one, behind));
-    find_started(is_it).inspect(|started| started.confirm_cut_off()).is_some()
+    confirm_to(STARTED.iter().filter_map(Once::get).map(|one| &**one), is_it)
+}
+
+/// Do as [`confirm`] does for the first of `drivers` whose host is the one that `is_it` says.
+fn confirm_to<'a, H: Host + 'a>(
+    mut drivers: impl Iterator<Item = &'a driver::Controller<H>>,
+    is_it: impl Fn(&H) -> bool,
+) -> bool {
+    drivers.find(|driver| is_it(driver.host())).inspect(|one| one.confirm_cut_off()).is_some()
 }
 
 /// Finish the reset of those `behinds` that have failed, and see to their memory.  Only one
 /// process at a time may call this.  `wait` waits as [`wait_asleep`] does, and `confirm` is
-/// [`confirm`].
+/// [`confirm`], which may sleep until the users of the devices have found out that these are
+/// gone.
 ///
 /// The driver of one that ran keeps the block, and learns that the controller has let go of
 /// it.  The block of one that never ran goes back, as nothing else knows of it.
@@ -1200,8 +1256,8 @@ fn reset_failed(_arg: usize) {
     }
 }
 
-/// How long the controllers may take to halt at the end of the kernel, all together.  The
-/// specification has 16 ms (5.4.1.1).
+/// How long the controllers may take to halt at the end of the kernel, all together, where a
+/// reset waits for it.  The specification has 16 ms (5.4.1.1).
 const STOP_LIMIT_NS: u64 = 20_000_000;
 
 /// What becomes of the kernel after [`stop`].
@@ -1210,7 +1266,8 @@ pub enum End {
     /// It resets the machine, or has panicked and only waits for the reset keys.
     Now,
 
-    /// `init` has ended, and the console goes on, for the reset keys.
+    /// `init` has ended, and the console goes on, for the reset keys.  Only a process may say
+    /// so.
     Idle,
 }
 
@@ -1218,7 +1275,8 @@ pub enum End {
 /// halted, and nothing if there is none.
 ///
 /// This takes no lock and allocates nothing, and handlers and a panic may call it, any number
-/// of times.  It takes [`STOP_LIMIT_NS`] at most.  The driver isn't told: with interrupts
+/// of times.  It takes [`STOP_LIMIT_NS`] at most, or for [`End::Idle`] [`HALT_LIMIT_NS`], in
+/// which other processes run.  The driver isn't told: with interrupts
 /// off in USBCMD, it finds out when it looks at the controller next.
 pub fn stop(end: End) {
     if behind_rp1().next().is_none() {
@@ -1228,7 +1286,12 @@ pub fn stop(end: End) {
         println!("usb: rp1 can't be reached, and its controllers can't reach memory");
         return;
     }
-    if !stop_all(behind_rp1(), &timer::wait_for) && end == End::Now {
+    let (limit_ns, wait): (_, &Wait<'_>) = match end {
+        End::Now => (STOP_LIMIT_NS, &timer::wait_for),
+        End::Idle => (HALT_LIMIT_NS, &wait_asleep),
+    };
+    let print = &mut |line: fmt::Arguments<'_>| println!("usb: {line}");
+    if !stop_all(behind_rp1(), limit_ns, wait, print) && end == End::Now {
         match pcie::stop_rp1() {
             Ok(()) => println!("usb: rp1 is kept from memory"),
             Err(err) => println!("usb: rp1 may still use memory: {err}"),
@@ -1236,23 +1299,26 @@ pub fn stop(end: End) {
     }
 }
 
-/// Tell `behinds` to stop, and wait until they have halted.  Returns whether all have.  All
-/// are told before one is waited for, so that they halt at the same time.
+/// Tell `behinds` to stop, and wait until they have halted, for `limit_ns` at most.  Prints and
+/// returns whether all have.  All are told before one is waited for, so that they halt at the
+/// same time.
 fn stop_all<'a, R: Registers + 'a, M: Machine + 'a>(
     behinds: impl Iterator<Item = &'a Behind<R, M>> + Clone,
+    limit_ns: u64,
     wait: &Wait<'_>,
+    print: &mut Print<'_>,
 ) -> bool {
     for Behind { core, .. } in behinds.clone() {
         core.regs.write32(core.at(USBCMD), 0);
     }
-    let have_halted = wait(STOP_LIMIT_NS, &mut || behinds.clone().all(Behind::is_halted));
+    let have_halted = wait(limit_ns, &mut || behinds.clone().all(Behind::is_halted));
     for behind in behinds {
         let number = behind.number;
         if behind.is_halted() {
-            println!("usb: {number}: has halted for the end");
+            print(format_args!("{number}: has halted for the end"));
         } else {
             let status = behind.core.regs.read32(behind.core.at(USBSTS));
-            println!("usb: {number}: doesn't halt for the end: usbsts {status:#010x}");
+            print(format_args!("{number}: doesn't halt for the end: usbsts {status:#010x}"));
         }
     }
     have_halted
@@ -1355,6 +1421,26 @@ fn handle_rp1(source: usize) {
     if let Some(controller) = find_started(has_source) {
         controller.interrupt();
     }
+}
+
+/// Let every device go, when `init` has ended as it shouldn't, and may have left programs that
+/// use them.  A process must call this.  A controller that answers no more is given up on the
+/// way, which takes the limits of a command and of its abort.
+pub fn let_all_go() {
+    devusb::USB.settle(|_| {});
+}
+
+/// Let every device go, now that the programs have ended, and check that nothing was
+/// forgotten.  Panics if a file of an endpoint is still open, as nobody is left who could
+/// close it.  Memory that a controller may still use is only told of: it has to be kept, and
+/// that is no error of the kernel's.
+pub fn check_all_let_go() {
+    devusb::USB.settle(|remains| {
+        assert_eq!(remains.open_files, 0, "usb: endpoints are still open");
+        if remains.kept_devices > 0 {
+            println!("usb: a controller keeps the memory of {} devices", remains.kept_devices);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1761,7 +1847,7 @@ mod tests {
 
     /// The memory of a controller, which finds it far from where the kernel has it.
     const BLOCK_AT: u64 = 0x10_0160_0000;
-    const BLOCK_LEN: usize = 0x8000;
+    const BLOCK_LEN: usize = 0x3_8000;
 
     fn block() -> Block {
         let layout = std::alloc::Layout::from_size_align(BLOCK_LEN, 0x1000).unwrap();
@@ -1893,12 +1979,11 @@ mod tests {
     /// Finish the resets of `behinds`, of which those with a driver in `drivers` ran.
     fn finish(behinds: &[&'static BehindCore], drivers: &[&StartedCore]) {
         let confirm = |behind: &BehindCore| {
-            let driver = drivers.iter().find(|driver| core::ptr::eq(*driver.host(), behind));
-            driver.inspect(|driver| {
+            let ran = confirm_to(drivers.iter().copied(), |host| core::ptr::eq(*host, behind));
+            if ran {
                 behind.machine.note(Asked::Confirm);
-                driver.confirm_cut_off();
-            });
-            driver.is_some()
+            }
+            ran
         };
         finish_resets(behinds.iter().copied(), &at_once, confirm);
     }
@@ -2049,7 +2134,16 @@ mod tests {
                 assert_eq!(commands, [0; 2]);
                 done()
             };
-            assert_eq!(stop_all([a, b].into_iter(), &wait), !never_halts && !is_gone);
+            let mut lines = vec![];
+            let print = &mut |line: fmt::Arguments<'_>| lines.push(line.to_string());
+            let is_good = !never_halts && !is_gone;
+            assert_eq!(stop_all([a, b].into_iter(), 20_000_000, &wait, print), is_good);
+            let first = match (never_halts, is_gone) {
+                (true, _) => "0: doesn't halt for the end: usbsts 0x00000000",
+                (_, true) => "0: doesn't halt for the end: usbsts 0xffffffff",
+                _ => "0: has halted for the end",
+            };
+            assert_eq!(lines, [first, "0: has halted for the end"]);
             assert!(!cores[1].is_running());
             assert_eq!(waits.get(), 20_000_000);
             assert_eq!([a, b].map(|behind| behind.machine.take()), [vec![], vec![]]);
@@ -2079,7 +2173,8 @@ mod tests {
     }
 
     /// The addresses are checked by literal ones too: the block's start, the third page for
-    /// the events, the second for the commands, and the fourth for the scratchpads' table.
+    /// the events, the second for the commands, and the page after the devices' and the open
+    /// endpoints' for the scratchpads' table.
     #[test]
     fn a_controller_starts_with_addresses_in_its_memory() {
         let core = Core::new();
@@ -2091,8 +2186,9 @@ mod tests {
         assert_eq!((regs[&(RUNTIME + 0x30)], regs[&(RUNTIME + 0x34)]), (0x0160_0800, 0x10));
         assert_eq!((regs[&(RUNTIME + 0x38)], regs[&(RUNTIME + 0x3c)]), (0x0160_2000, 0x10));
         let block = behind.block.get().unwrap();
-        assert_eq!(block.read64(0), 0x10_0160_3000);
-        assert_eq!([0x3000, 0x3008].map(|at| block.read64(at)), [0x10_0160_4000, 0x10_0160_5000]);
+        assert_eq!(block.read64(0), 0x10_0163_4000);
+        let pads = [0x3_4000, 0x3_4008].map(|at| block.read64(at));
+        assert_eq!(pads, [0x10_0163_5000, 0x10_0163_6000]);
     }
 
     /// Each register in turn reads as another address than the driver has written.
@@ -2100,14 +2196,14 @@ mod tests {
     fn a_controller_with_a_register_that_leads_outside_does_not_start() {
         for (reg, value) in [
             (0x50, 0x0150_0000),
-            (0x50, 0x0160_7fc0),
+            (0x50, 0x0163_7fc0),
             (0x54, 0),
             (0x54, 0x11),
             (RUNTIME + 0x28, 0),
             (RUNTIME + 0x28, 0x800),
-            (RUNTIME + 0x30, 0x0160_8000),
+            (RUNTIME + 0x30, 0x0163_8000),
             (RUNTIME + 0x34, 0),
-            (RUNTIME + 0x38, 0x0160_8000),
+            (RUNTIME + 0x38, 0x0163_8000),
             (RUNTIME + 0x3c, 0xf),
         ] {
             let core = Core::new();
@@ -2135,11 +2231,11 @@ mod tests {
             (0x0000, 0),
             (0x0008, end - 0x40),
             (0x0200, BLOCK_AT - 0x40),
-            (0x3000, end),
-            (0x3000, BLOCK_AT + 0x4800),
-            (0x3008, BLOCK_AT - 0x1000),
+            (0x3_4000, end),
+            (0x3_4000, BLOCK_AT + 0x3_5800),
+            (0x3_4008, BLOCK_AT - 0x1000),
             (0x0800, end - 0x800),
-            (0x0808, 0x1000),
+            (0x0808, 0xffff),
             (0x0808, 0),
             (0x1ff0, end),
             (0x1ff8, 0),
@@ -2152,7 +2248,7 @@ mod tests {
             unsafe { word.write(before) };
             assert_eq!(behind.check(), Ok(()));
         }
-        for crcr in [0x0160_8001, 0x015f_f001] {
+        for crcr in [0x0163_8001, 0x015f_f001] {
             behind.write32(0x38, crcr);
             assert!(behind.check().is_err());
         }

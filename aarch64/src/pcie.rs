@@ -976,6 +976,13 @@ impl<R: Registers> Rc<R> {
         if chip == RP1_CHIP_ID { Ok(bars) } else { Err("rp1 has the wrong chip id") }
     }
 
+    /// Turn the device's bus mastering off, if the link is up.  Without a link it reaches no
+    /// memory, and its config space may not be read.
+    fn keep_device_from_memory(&mut self) -> Result<()> {
+        self.check_link()?;
+        self.change_command(COMMAND_MASTER, 0)
+    }
+
     /// Turn the bits `off` of a register off and the bits `on` on, and wait until
     /// the write has arrived.  Returns what the register then reads.
     fn set_bits(&self, reg: usize, off: u32, on: u32) -> u32 {
@@ -1186,8 +1193,7 @@ pub fn rp1_answers() -> bool {
 /// time may turn them on again.
 pub fn stop_rp1() -> Result<()> {
     let served = SERVED.get().ok_or("there is no rp1")?;
-    served.rc.check_link()?;
-    Rc { regs: served.rc.regs }.change_command(COMMAND_MASTER, 0)
+    Rc { regs: served.rc.regs }.keep_device_from_memory()
 }
 
 /// Have the PCI device serve the root port and RP1.
@@ -2479,6 +2485,18 @@ pub mod tests {
         assert!(rp1.set_bus_master(true).is_err());
         assert_eq!(rp1.set_bus_master(false), Ok(()));
         assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
+    }
+
+    /// Whatever [`crate::rp1`] has let it do.
+    #[test]
+    fn rp1s_accesses_are_stopped_at_the_end() {
+        let (mut rp1, board) = placed_rp1(Board::new());
+        assert_eq!(rp1.set_bus_master(true), Ok(()));
+        assert_eq!(board.borrow().config(0x04) & 0b110, 0b110);
+        for _ in 0..2 {
+            assert_eq!(rp1.rc.keep_device_from_memory(), Ok(()));
+            assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
+        }
     }
 
     #[test]

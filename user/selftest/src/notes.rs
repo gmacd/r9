@@ -64,7 +64,7 @@ fn expect(is_right: bool, what: &str) {
 }
 
 /// Send `note` by writing it to the `file` of the process `pid`.
-fn send(pid: u64, file: &str, note: &str) {
+pub(super) fn send(pid: u64, file: &str, note: &str) {
     let path = alloc::format!("/proc/{pid}/{file}");
     let sent = libr9::File::open(&path, libr9::OWRITE).and_then(|f| f.write(note.as_bytes()));
     expect(sent.is_ok(), "a note was not sent");

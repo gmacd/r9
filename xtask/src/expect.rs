@@ -99,6 +99,9 @@ struct Expected {
 /// an unwanted text, and when the kernel starts for a second time.
 pub struct Matcher {
     expected: Vec<Expected>,
+
+    /// What must not appear anywhere before the verdict.
+    never: Vec<Pattern>,
     matched: usize,
     line: Vec<u8>,
     started: bool,
@@ -108,12 +111,16 @@ pub struct Matcher {
 impl Matcher {
     /// Takes the expected lines from `text`, with the escapes of printf's `%b`.
     /// One that starts with `!` is unwanted before the next that doesn't, which
-    /// there must be.  Empty lines don't count.
+    /// there must be.  One that starts with `!!` is unwanted from the start to the last
+    /// expected line, wherever it stands.  Empty lines don't count.
     pub fn new(text: &str) -> Result<Self, String> {
         let mut expected = Vec::new();
+        let mut never = Vec::new();
         let mut unwanted = Vec::new();
         for line in text.lines().filter(|line| !line.is_empty()) {
-            if let Some(line) = line.strip_prefix('!') {
+            if let Some(line) = line.strip_prefix("!!") {
+                never.push(Pattern::new(line)?);
+            } else if let Some(line) = line.strip_prefix('!') {
                 unwanted.push(Pattern::new(line)?);
             } else {
                 let wanted = Pattern::new(line)?;
@@ -126,7 +133,7 @@ impl Matcher {
         if let Some(pattern) = unwanted.first() {
             return Err(format!("no line after !{}", pattern.source));
         }
-        Ok(Self { expected, matched: 0, line: Vec::new(), started: false, verdict: None })
+        Ok(Self { expected, never, matched: 0, line: Vec::new(), started: false, verdict: None })
     }
 
     /// Adds output from the console.  Nothing after the verdict counts.
@@ -149,7 +156,9 @@ impl Matcher {
                 self.verdict = Some(Verdict::Panic);
             } else if self.started && contains(&self.line, STARTED) {
                 self.verdict = Some(Verdict::Restart);
-            } else if let Some(pattern) = expected.unwanted.iter().find(|p| p.is_in(&self.line)) {
+            } else if let Some(pattern) =
+                self.never.iter().chain(&expected.unwanted).find(|p| p.is_in(&self.line))
+            {
                 self.verdict = Some(Verdict::Unwanted(pattern.source.clone()));
             } else if expected.wanted.is_in(&self.line) {
                 self.matched += 1;
@@ -355,6 +364,16 @@ mod tests {
         assert_eq!(matcher.verdict(), Some(&Verdict::Restart));
         assert_eq!(matcher.missing(), Some("two"));
         assert_eq!(run(expected, b"main9: started\ntwo\n").verdict(), Some(&Verdict::Pass));
+    }
+
+    #[test]
+    fn a_text_can_be_unwanted_for_the_whole_boot() {
+        let expected = "one\n!!bad\ntwo\nthree";
+        for output in ["bad\none\n", "one\nbad\n", "one\ntwo\nbad\n", "one\ntwo\nthree bad\n"] {
+            let matcher = run(expected, output.as_bytes());
+            assert_eq!(matcher.verdict(), Some(&Verdict::Unwanted("bad".into())), "{output}");
+        }
+        assert_eq!(run(expected, b"one\ntwo\nthree\nbad\n").verdict(), Some(&Verdict::Pass));
     }
 
     #[test]

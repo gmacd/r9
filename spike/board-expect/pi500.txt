@@ -1,3 +1,7 @@
+!!is told to stop
+!!given up
+!!is not served to programs
+!!doesn't halt for the end
 main9: started
 gic: self-test ok
 timer: self-test ok
@@ -33,11 +37,7 @@ user: self-test ok
 !usb: self-test failed
 usb: 10000 commands ok, each by an interrupt, 0 found late, controller 0,
 !usb: self-test failed
-!is told to stop
-!given up
 usb: 10000 commands ok, each by an interrupt, 0 found late, controller 1,
-!is told to stop
-!given up
 init: starting rc
 selftest: hello
 cat: stdin: bad file descriptor
@@ -145,6 +145,8 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
 input: ok
 disk: none
+ port 2: Full speed, 2e8a:0011, a keyboard
+usb: ok
 fbtext: ok
 fbflip: 30 frames
 flip: ok
@@ -200,6 +202,7 @@ a third shell
 bin lib
 !init: rc ended
 init: exited: init: halt
+!keeps the memory of
 usb: 0: has halted for the end
 usb: 1: has halted for the end
 init: all memory was given back

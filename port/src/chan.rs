@@ -42,6 +42,7 @@ use crate::dev::{ERR_BADARG, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM};
 use crate::devcons::RawHold;
 use crate::devenv::EnvGroup;
 use crate::devmnt::Mounted;
+use crate::devusb::Asked;
 use crate::mcslock::IrqLock;
 use crate::namespace::NUNION;
 use crate::qlock::QLock;
@@ -138,6 +139,8 @@ pub enum Private {
     Console(Arc<RawHold>),
     /// The session and the fid of a file in a mounted tree.
     Mount(Mounted),
+    /// The request that an open endpoint 0 of the USB device has to answer.
+    Usb(Arc<Asked>),
     /// The number the test device gave the Chan.
     #[cfg(test)]
     Counted(u64),

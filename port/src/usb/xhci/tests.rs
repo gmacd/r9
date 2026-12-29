@@ -1,6 +1,10 @@
 //! The driver against a controller in memory, which does the other side of the
 //! specification and fails the test when the driver breaks a rule of it.
 
+mod devices;
+mod files;
+mod model;
+
 use std::alloc::{Layout, alloc, dealloc};
 use std::boxed::Box;
 use std::cell::{Cell, RefCell};
@@ -16,7 +20,7 @@ use crate::mem::{PhysAddr, VirtRange};
 use crate::proc::tests::{pop_ready, set_running};
 use crate::proc::{Pid, State, kproc, lock_for_test, reset_for_test, with_table};
 use crate::sleep::timer_tick;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where the registers of the model are.
 const LEN: usize = 0x3000;
@@ -28,7 +32,7 @@ const PROTOCOLS: usize = 0x500;
 const SLOTS: u32 = 8;
 const PORTS: usize = 4;
 const TICK_MS: u64 = 10;
-const LIMITS: Limits = Limits { start_ns: 1_000, command_ms: 500, abort_ms: 300 };
+const LIMITS: Limits = Limits { start_ns: 1_000, command_ms: 500, address_ms: 700, abort_ms: 300 };
 
 /// The way a controller is lost.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +124,7 @@ struct Inner {
     messages: usize,
     cut_off: usize,
     wrote_same_erdp: usize,
+    bus: model::Bus,
 }
 
 /// The memory that the driver and the model share, aligned to 64 KiB.
@@ -129,7 +134,7 @@ struct Memory(*mut u8, usize);
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
-const MEMORY_LEN: usize = 0x2_0000;
+const MEMORY_LEN: usize = 0x6_0000;
 
 impl Memory {
     fn layout() -> Layout {
@@ -147,6 +152,9 @@ impl Drop for Memory {
 struct Device {
     inner: Mutex<Inner>,
     memory: Memory,
+
+    /// How much of the memory the driver has been given.  The rest is out of bounds.
+    given: AtomicUsize,
 }
 
 impl Device {
@@ -167,12 +175,13 @@ impl Device {
             ..Inner::default()
         };
         change(&mut inner);
+        inner.bus.slots = std::vec![model::Slot::default(); inner.slots() as usize + 1];
         // SAFETY: the layout has a size.
         let memory = Memory(unsafe { alloc(Memory::layout()) }, MEMORY_LEN);
         assert!(!memory.0.is_null());
         // SAFETY: the memory was just allocated with this size.
         unsafe { memory.0.write_bytes(0xa5, MEMORY_LEN) };
-        Arc::new(Device { inner: Mutex::new(inner), memory })
+        Arc::new(Device { inner: Mutex::new(inner), memory, given: AtomicUsize::new(0) })
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -183,6 +192,7 @@ impl Device {
         assert!(len <= MEMORY_LEN, "the driver wants more memory than there is");
         let start = self.memory.0.expose_provenance();
         let physical = PhysAddr::new(self.inner().address(start, 0));
+        self.given.store(len, Ordering::Relaxed);
         // SAFETY: the device keeps the memory for as long as the driver has the device.
         unsafe { Shared::new(VirtRange::with_len(start, len), physical) }
     }
@@ -191,7 +201,7 @@ impl Device {
     fn at(&self, inner: &Inner, address: u64) -> *mut u32 {
         let start = inner.address(self.memory.0.addr(), 0);
         let offset = address.checked_sub(start).expect("an address below the memory") as usize;
-        assert!(offset + 4 <= self.memory.1, "an address above the memory");
+        assert!(offset + 4 <= self.given.load(Ordering::Relaxed), "an address above the memory");
         self.memory.0.wrapping_add(offset).cast()
     }
 
@@ -260,7 +270,8 @@ impl Device {
             if words[3] & 1 != inner.command_cycle {
                 return;
             }
-            match words[3] >> 10 & 0x3f {
+            let kind = words[3] >> 10 & 0x3f;
+            match kind {
                 6 => {
                     assert_eq!(words[3] & 2, 2, "the link doesn't turn the cycle over");
                     inner.command_at = u64::from(words[1]) << 32 | u64::from(words[0]);
@@ -270,22 +281,31 @@ impl Device {
                 23 => {
                     assert_eq!((words[0], words[1], words[2], words[3] & !1), (0, 0, 0, 23 << 10))
                 }
-                kind => panic!("a command of type {kind}"),
+                _ => {}
             }
             inner.command_at += 16;
             inner.commands += 1;
             if inner.hangs_on == Some(inner.commands) {
                 inner.hanging = Some(at);
+                if matches!(kind, 11..=13) {
+                    let input = u64::from(words[1]) << 32 | u64::from(words[0]);
+                    let words = (0..33 * 16).map(|n| self.load(inner, input + 4 * n)).collect();
+                    inner.bus.reading = Some((input, words));
+                }
                 return;
             }
-            let (code, slot) = (inner.code, inner.slot);
+            let (code, slot) = match kind {
+                23 => (inner.code, inner.slot),
+                _ => self.slot_command(inner, words),
+            };
             self.command_event(inner, at, code, slot);
         }
     }
 
     /// Finish the command that hangs.
-    fn finish(&self, code: u8) {
+    fn finish_command(&self, code: u8) {
         let mut inner = self.inner();
+        inner.bus.reading = None;
         let at = inner.hanging.take().expect("a command hangs");
         self.command_event(&mut inner, at, code, 0);
     }
@@ -406,6 +426,13 @@ impl Registers for Arc<Device> {
         }
         assert!(inner.resetting == 0 || inner.never_resets, "a write during the reset");
         assert_eq!(inner.not_ready, 0, "a write before the controller is ready");
+        self.verify(&inner);
+        if let Some((at, port, tells)) = inner.bus.unplugs_at
+            && inner.accesses >= at
+        {
+            (inner.bus.unplugs_at, inner.bus.has_unplugged) = (None, true);
+            self.unplug_from(&mut inner, port, tells);
+        }
         let is_running = inner.running;
         let halves = |old: u64, low: usize| {
             if reg == low {
@@ -473,6 +500,7 @@ impl Registers for Arc<Device> {
                     return;
                 }
                 inner.aborts += 1;
+                inner.bus.reading = None;
                 if let Some(at) = inner.hanging.take()
                     && !inner.aborts_silently
                 {
@@ -502,8 +530,7 @@ impl Registers for Arc<Device> {
             }
             0x440..0x480 => {
                 assert!(is_running, "a port is written while the controller is halted");
-                assert_eq!(value & 0x80ff_0012, 0, "a write to a port that does more");
-                inner.portsc[(reg - 0x440) / 16] = value;
+                self.write_port(&mut inner, (reg - 0x440) / 16 + 1, value);
             }
             0x1020 => {
                 assert_eq!(value & !3, 0x5550, "reserved bits of iman were changed");
@@ -555,6 +582,10 @@ impl Registers for Arc<Device> {
                     inner.commands_run = true;
                     self.run_commands(&mut inner);
                 }
+            }
+            0x2004..=0x2400 => {
+                assert!(is_running && value & !0x1f == 0);
+                self.ring(&mut inner, (reg - DOORBELLS) / 4, value);
             }
             _ => panic!("a write of {value:#x} to {reg:#x}"),
         }
@@ -639,17 +670,24 @@ fn fresh_process() {
     run_a();
 }
 
-/// Make [`A`] this CPU's running process.
+/// Make [`A`], or who runs for it, this CPU's running process.
 fn run_a() {
     while pop_ready().is_some() {}
-    set_running(A);
+    set_running(WHO.get());
 }
 
 fn is_asleep() -> bool {
-    with_table(|table| table.procs[table.slot_of(A).unwrap()].state == State::Sleeping)
+    with_table(|table| table.procs[table.slot_of(WHO.get()).unwrap()].state == State::Sleeping)
 }
 
+type Hook = Option<(usize, Box<dyn FnOnce()>)>;
+
 std::thread_local! {
+    /// What to do when [`A`] sleeps, after it has slept so many times.
+    static AT_SWITCH: RefCell<Hook> = const { RefCell::new(None) };
+
+    /// The process that runs, which is [`A`] but for a while.
+    static WHO: Cell<Pid> = const { Cell::new(A) };
     static NOW_MS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -662,7 +700,17 @@ fn take_messages(device: &Device, driver: &Driver) {
 /// What the machine does while [`A`] sleeps, until it is awake: the controller's interrupts
 /// arrive, and time passes.  `more` has a turn at each tick.
 fn pass_time(device: &Arc<Device>, driver: &Driver, more: &Rc<RefCell<dyn FnMut(u64)>>) {
-    for _ in 0..100 {
+    if let Some(look) = AT_SWITCH.with_borrow_mut(|hook| match hook {
+        Some((0, _)) => hook.take().map(|(_, look)| look),
+        Some((left, _)) => {
+            *left -= 1;
+            None
+        }
+        None => None,
+    }) {
+        look();
+    }
+    for _ in 0..2_000 {
         take_messages(device, driver);
         if !is_asleep() {
             break;
@@ -738,7 +786,6 @@ fn a_controller_like_rp1s_starts_and_works() {
     let capabilities = driver.capabilities();
     assert_eq!((capabilities.version, capabilities.context_size), (0x0110, 64));
     assert_eq!((capabilities.slots, capabilities.scratchpads), (64, 2));
-    assert_eq!([(); 3].map(|()| driver.take_port_change()), [Some(1), Some(2), None]);
     assert_eq!(during(&device, &driver, |_| {}, || driver.test(2 * TRBS)), Ok(()));
     assert_eq!((driver.counts().found_late, driver.counts().dropped), (0, 0));
 }
@@ -815,7 +862,7 @@ fn a_failed_allocation_leaves_the_controller_halted() {
 fn ports_without_power_get_it() {
     let device = Device::new(|inner| inner.portsc = [0xa0, 0x002a_02a1, 0xa0, 0xa0]);
     start(&device).unwrap();
-    assert_eq!(device.inner().portsc, [0x200, 0x002a_02a1, 0xa0, 0xa0]);
+    assert_eq!(device.inner().portsc, [0x2a0, 0x002a_02a1, 0xa0, 0xa0]);
 }
 
 #[test]
@@ -928,19 +975,19 @@ fn a_late_interrupt_is_no_error_of_the_test() {
 #[test]
 fn a_full_event_ring_loses_nothing() {
     let (_guard, device, driver) = started(|_| {});
-    while driver.take_port_change().is_some() {}
     for _ in 0..2 * TRBS {
         device.inject([0, 0, 0, 32 << 10]);
     }
     device.port_event(1);
     assert_eq!(device.inner().unread(), TRBS - 1);
+    device.inner().portsc[1] |= 1 << 17;
     let its_device = Arc::clone(&device);
     assert_eq!(no_op(&its_device, &driver), DONE);
     let counts = driver.counts();
     assert_eq!(counts.dropped, 2 * TRBS);
     assert!(counts.full >= 1);
     assert!(device.inner().held.is_empty());
-    assert_eq!([(); 3].map(|()| driver.take_port_change()), [Some(1), Some(2), None]);
+    assert_eq!(changed(&driver), [2], "a full ring may have lost the event of any port");
     assert_eq!(no_op(&device, &driver), DONE);
 }
 
@@ -948,7 +995,6 @@ fn a_full_event_ring_loses_nothing() {
 #[test]
 fn events_for_what_is_gone_are_dropped_and_counted() {
     let (_guard, device, driver) = started(|_| {});
-    while driver.take_port_change().is_some() {}
     let events = [
         [!0, !0, !0, 32 << 10 | 0xffff_0000],
         [!0, !0, 1 << 24, 33 << 10 | 0xffff_0000],
@@ -966,7 +1012,7 @@ fn events_for_what_is_gone_are_dropped_and_counted() {
     }
     take_messages(&device, &driver);
     assert_eq!(driver.counts().dropped, events.len());
-    assert_eq!(driver.take_port_change(), None);
+    assert_eq!(changed(&driver), []);
     let old = {
         assert_eq!(no_op(&device, &driver), DONE);
         device.inner().command_at - 16
@@ -991,27 +1037,17 @@ fn a_completion_for_another_command_ends_no_wait() {
         }
         drop(inner);
         if now == 3 * TICK_MS {
-            its_device.finish(1);
+            its_device.finish_command(1);
         }
     };
     assert_eq!(during(&device, &driver, answer, || driver.command(Command::NO_OP)), DONE);
     assert_eq!((NOW_MS.get(), driver.counts().dropped), (3 * TICK_MS, 1));
 }
 
-#[test]
-fn port_changes_are_kept_until_they_are_taken() {
-    let (_guard, device, driver) = started(|_| {});
-    let take_all = || [(); 3].map(|()| driver.take_port_change());
-    assert_eq!(take_all(), [Some(1), Some(2), None]);
-    device.port_event(2);
-    take_messages(&device, &driver);
-    assert_eq!(take_all(), [Some(2), None, None]);
-    for port in [2, 1, 2, 3, 4] {
-        device.port_event(port);
-    }
-    take_messages(&device, &driver);
-    assert_eq!(take_all(), [Some(1), Some(2), None]);
-    assert_eq!(driver.counts().dropped, 0);
+/// The ports that have changes, without waiting.
+fn changed(driver: &Driver) -> std::vec::Vec<u8> {
+    let has_changed = |port: &u8| driver.port_status(*port).is_ok_and(|status| status[2] != 0);
+    (1..=PORTS as u8).filter(has_changed).collect()
 }
 
 /// Wherever in the ring it happens, and also where the next command is round the end.
@@ -1067,7 +1103,7 @@ fn a_command_may_finish_just_in_time() {
     let its_device = Arc::clone(&device);
     let finish = move |now| {
         if now == LIMITS.command_ms - TICK_MS {
-            its_device.finish(1);
+            its_device.finish_command(1);
         }
     };
     assert_eq!(during(&device, &driver, finish, || driver.command(Command::NO_OP)), DONE);
@@ -1320,7 +1356,7 @@ fn a_completion_found_at_the_limit_is_in_time() {
     let its_device = Arc::clone(&device);
     let finish = move |now| {
         if now == LIMITS.command_ms - TICK_MS {
-            its_device.finish(1);
+            its_device.finish_command(1);
         }
     };
     assert_eq!(during(&device, &driver, finish, || driver.command(Command::NO_OP)), DONE);

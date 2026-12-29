@@ -119,6 +119,8 @@ mount: /dev/null /tmp: cannot mount that file
 0c.03.30 1b36/000d
 input: ok
 disk: none
+, a keyboard
+usb: ok
 fbtext: ok
 fbflip: 30 frames
 flip: ok
@@ -151,6 +153,9 @@ cons: type gone and ^C
 gone^C
 cons: interrupt ok
 selftest: ok
+usb: unplug 1
+usb: plug 200 high
+usb: 200 unplugs ok
 pipeline 1
 script a b
 x is mine

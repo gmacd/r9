@@ -285,6 +285,7 @@ dependencies = [
  "fileserver",
  "libr9",
  "memfs",
+ "usb",
 ]
 
 [[package]]
@@ -321,6 +322,10 @@ version = "0.1.0"
 dependencies = [
  "libr9",
 ]
+
+[[package]]
+name = "usb"
+version = "0.1.0"
 
 [[package]]
 name = "wc"

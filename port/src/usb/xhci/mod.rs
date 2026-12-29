@@ -1,6 +1,7 @@
 //! xHCI host controllers: here the registers and what they mean, in [`driver`] the
-//! driver, and in [`ring`] the queues of commands and events that it shares with the
-//! controller.
+//! driver of a controller, in [`device`] what it does with devices, in [`hub`] the ports
+//! as those of a hub, and in [`ring`] and [`context`] what is in the memory that it shares
+//! with the controller.
 //!
 //! The sections named here are those of Intel's eXtensible Host Controller
 //! Interface specification, revision 1.2.  `spike/reference/xhci.md` has what is needed
@@ -8,7 +9,10 @@
 //! them, at [`Capabilities::operational`].  What they hold comes from the device and
 //! isn't trusted.
 
+pub mod context;
+pub mod device;
 pub mod driver;
+pub mod hub;
 pub mod ring;
 #[cfg(test)]
 mod tests;
@@ -99,6 +103,23 @@ pub const PORTSC_ENABLED: u32 = 1 << 1;
 pub const PORTSC_OVERCURRENT: u32 = 1 << 3;
 pub const PORTSC_POWER: u32 = 1 << 9;
 
+/// PORTSC: the port is being reset, which a 1 starts.
+const PORTSC_RESET: u32 = 1 << 4;
+
+/// PORTSC: the state of the link, and that of a suspended one.
+const PORTSC_LINK: u32 = 0xf << 5;
+const PORTSC_LINK_SUSPENDED: u32 = 3 << 5;
+
+/// PORTSC: what has changed, each cleared by a 1: the connection, the port having been
+/// disabled by an error, the overcurrent, and a reset having ended.
+const PORTSC_CONNECTION_CHANGE: u32 = 1 << 17;
+const PORTSC_ENABLE_CHANGE: u32 = 1 << 18;
+const PORTSC_OVERCURRENT_CHANGE: u32 = 1 << 20;
+const PORTSC_RESET_CHANGE: u32 = 1 << 21;
+
+/// PORTSC: all changes, with those of a warm reset, the link and the port's configuration.
+const PORTSC_CHANGES: u32 = 0x7f << 17;
+
 /// The bits of PORTSC that a write has to repeat to keep: the power, the
 /// indicators, and what wakes the system.  Among the others are those that a 1
 /// clears, of which Port Enabled is one, and those by which a 1 starts a reset.
@@ -122,6 +143,12 @@ pub const fn portsc(port: u8) -> usize {
 /// change nothing else.
 pub const fn portsc_with_power(portsc: u32, on: bool) -> u32 {
     portsc & PORTSC_KEPT & !PORTSC_POWER | if on { PORTSC_POWER } else { 0 }
+}
+
+/// What to write to a PORTSC that reads `portsc` to write a 1 to the bits `bits` too, and
+/// change nothing else.
+const fn portsc_with(portsc: u32, bits: u32) -> u32 {
+    portsc & PORTSC_KEPT | bits
 }
 
 /// The speed that a PORTSC shows, by the ID that it has for its protocol.  On a
