@@ -104,15 +104,27 @@ impl Default for FpState {
 /// What a program starts with, to load from.
 static NEW_FP_STATE: FpState = FpState::new();
 
-/// How far a call of [`aspace_copy_pages`] came.
+/// How far a call of [`aspace_fork_pages`] came.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Copied {
-    /// The pages below this address are copied, and there may be more.
+pub enum Forked {
+    /// The pages below this address are in both spaces, and there may be more.
     To(usize),
-    /// Every page is copied.
+    /// Every page is in both.
     All,
-    /// There is no page left for the copy, or for a table of the new space.
+    /// There is no page left for a table of the new space, or a page is in as many spaces
+    /// as can be counted.
     Failed,
+}
+
+/// Whether a page can be written after a call of [`own_page`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Owned {
+    /// It can, and no other space sees what is written, but for shared memory.
+    Yes,
+    /// The space maps no page there, or one that is never written.
+    NotWritable,
+    /// It is to be copied first, and there is no page left for that.
+    NoMemory,
 }
 
 /// The state of interrupts when they were read.
@@ -133,6 +145,7 @@ unsafe extern "Rust" {
     fn arch_kstack_alloc() -> usize;
     fn arch_kstack_release(stack: usize);
     fn arch_idle();
+    fn arch_interrupt_cpu(cpu: usize);
     fn arch_monotonic_ns() -> u64;
     fn arch_aspace_make() -> usize;
     fn arch_aspace_map(
@@ -144,6 +157,8 @@ unsafe extern "Rust" {
     fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool;
     fn arch_page_alloc() -> u64;
     fn arch_page_free(page: u64);
+    fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize);
+    fn arch_pages_to_text(pages: *const u64, count: usize);
     fn arch_aspace_share(
         aspace: usize,
         base: usize,
@@ -153,12 +168,11 @@ unsafe extern "Rust" {
         is_uncached: bool,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
-    fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied;
-    fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
+    fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
+    fn arch_own_page(addr: usize) -> Owned;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
-    fn arch_enter_user(entry: usize, sp: usize);
     fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize);
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
@@ -182,6 +196,7 @@ std::thread_local! {
     static TEST_ENTRY: Cell<Option<std::boxed::Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static TEST_PREEMPTED: Cell<bool> = const { Cell::new(false) };
     static TEST_FP: Cell<FpState> = const { Cell::new(FpState::new()) };
+    static TEST_AT_RELEASE: Cell<Option<std::boxed::Box<dyn FnMut()>>> = const { Cell::new(None) };
 }
 
 /// What another process does when it cuts into the code under test, and how
@@ -194,7 +209,8 @@ struct TestPreempt {
 
 /// Run `op`, and in the middle of it run `other`, as another process that
 /// the tick let in would: the tick can come wherever interrupts come back
-/// on, and `other` runs when they have done so `after` times before.  It
+/// on or the number of the CPU has been read with them on, and `other` runs when that has
+/// been so `after` times before.  It
 /// runs at the latest when `op` switches to the scheduler or returns.
 /// Returns what `op` returned and whether `other` ran where interrupts came
 /// back on.
@@ -236,9 +252,14 @@ unsafe fn arch_splhi() -> bool {
 #[cfg(test)]
 unsafe fn arch_splx(enabled: bool) {
     TEST_MASKED.with(|masked| masked.set(!enabled));
-    if !enabled {
-        return;
+    if enabled {
+        test_tick();
     }
+}
+
+/// Count a place where the tick can come, and run what [`preempt_after`] has for it.
+#[cfg(test)]
+fn test_tick() {
     match TEST_PREEMPT.take() {
         Some(preempt) if preempt.after > 0 => {
             TEST_PREEMPT.set(Some(TestPreempt { after: preempt.after - 1, ..preempt }));
@@ -256,6 +277,40 @@ unsafe fn arch_islo() -> bool {
     TEST_MASKED.with(|masked| !masked.get())
 }
 
+/// Run `f` as another CPU, `id`, does while this one is where it is: with its own number,
+/// interrupts enabled and no address space loaded.
+#[cfg(test)]
+pub fn on_test_cpu<R>(id: usize, f: impl FnOnce() -> R) -> R {
+    let here = (cpu_id(), TEST_MASKED.replace(false), TEST_LOADED_ASPACE.take(), TEST_FP.get());
+    let tick = TEST_PREEMPT.take();
+    set_test_cpu_id(id);
+    let result = f();
+    TEST_PREEMPT.set(tick);
+    TEST_CPU_ID.set(here.0);
+    TEST_MASKED.set(here.1);
+    TEST_LOADED_ASPACE.set(here.2);
+    TEST_FP.set(here.3);
+    result
+}
+
+/// Run `op`, and `f` each time this thread is about to unload an address space, or to free one
+/// or a kernel stack or a saved user state.
+#[cfg(test)]
+pub fn at_each_release<R>(f: impl FnMut() + 'static, op: impl FnOnce() -> R) -> R {
+    TEST_AT_RELEASE.set(Some(std::boxed::Box::new(f)));
+    let result = op();
+    TEST_AT_RELEASE.set(None);
+    result
+}
+
+#[cfg(test)]
+fn test_release() {
+    if let Some(mut f) = TEST_AT_RELEASE.take() {
+        f();
+        TEST_AT_RELEASE.set(Some(f));
+    }
+}
+
 /// Set the CPU number this thread's test build reports, for tests of code
 /// that reads [`cpu_id`].
 #[cfg(test)]
@@ -265,7 +320,11 @@ pub fn set_test_cpu_id(id: usize) {
 
 #[cfg(test)]
 unsafe fn arch_cpu_id() -> usize {
-    TEST_CPU_ID.with(|cpu| cpu.get())
+    let id = TEST_CPU_ID.with(|cpu| cpu.get());
+    if islo() {
+        test_tick();
+    }
+    id
 }
 
 #[cfg(test)]
@@ -307,10 +366,34 @@ unsafe fn arch_kstack_alloc() -> usize {
 }
 
 #[cfg(test)]
-unsafe fn arch_kstack_release(_stack: usize) {}
+unsafe fn arch_kstack_release(_stack: usize) {
+    test_release();
+}
 
 #[cfg(test)]
 unsafe fn arch_idle() {}
+
+/// How many interrupts of [`interrupt_cpu`] each CPU has not taken.
+#[cfg(test)]
+static TEST_INTERRUPTS: [core::sync::atomic::AtomicUsize; crate::mach::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::mach::MAX_CPUS];
+
+#[cfg(test)]
+unsafe fn arch_interrupt_cpu(cpu: usize) {
+    TEST_INTERRUPTS[cpu].fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
+/// Have the CPU `cpu` take the interrupts of [`interrupt_cpu`], and say how many there were.
+#[cfg(test)]
+pub fn take_test_interrupts(cpu: usize) -> usize {
+    TEST_INTERRUPTS[cpu].swap(0, core::sync::atomic::Ordering::Acquire)
+}
+
+/// Have no CPU interrupted.
+#[cfg(test)]
+pub(crate) fn forget_test_interrupts() {
+    (0..crate::mach::MAX_CPUS).for_each(|cpu| _ = take_test_interrupts(cpu));
+}
 
 #[cfg(test)]
 static TEST_AS_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
@@ -329,6 +412,7 @@ unsafe fn arch_aspace_map(
     perms: crate::segment::Perms,
 ) -> bool {
     let status = splhi();
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
     let mapped = crate::testspace::map(aspace, base, len, perms);
     splx(status);
     mapped
@@ -351,6 +435,19 @@ unsafe fn arch_page_free(page: u64) {
 }
 
 #[cfg(test)]
+unsafe fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    let src = unsafe { core::slice::from_raw_parts(src, len) };
+    crate::testspace::page_write(page, offset, src);
+}
+
+#[cfg(test)]
+unsafe fn arch_pages_to_text(pages: *const u64, count: usize) {
+    // SAFETY: the caller's slice names these pages for the length of the call.
+    crate::testspace::pages_to_text(unsafe { core::slice::from_raw_parts(pages, count) });
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_share(
     aspace: usize,
     base: usize,
@@ -361,33 +458,37 @@ unsafe fn arch_aspace_share(
 ) -> bool {
     // SAFETY: the caller's slice names these pages for the length of the call.
     let pages = unsafe { core::slice::from_raw_parts(pages, count) };
+    let status = splhi();
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
-    crate::testspace::share(aspace, base, pages, perms, is_uncached)
+    let mapped = crate::testspace::share(aspace, base, pages, perms, is_uncached);
+    splx(status);
+    mapped
 }
 
 #[cfg(test)]
 unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
     // SAFETY: the caller's slice names these bytes for the length of the call.
     let src = unsafe { core::slice::from_raw_parts(src, len) };
-    crate::testspace::fill(aspace, addr, src, false)
+    TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(aspace))));
+    crate::testspace::fill(aspace, addr, src)
 }
 
 #[cfg(test)]
-unsafe fn arch_aspace_copy_pages(from: usize, to: usize, at: usize) -> Copied {
+unsafe fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked {
     let status = splhi();
-    let copied = crate::testspace::copy_pages(from, to, at);
+    let forked = crate::testspace::fork_pages(from, to, at);
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(Some(AddrSpace(from))));
     splx(status);
-    copied
+    forked
 }
 
-/// The machine takes the masking of this one from its caller.
 #[cfg(test)]
-unsafe fn arch_aspace_fill_text(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool {
-    assert!(!islo(), "text filled with interrupts enabled");
-    // SAFETY: the caller's slice names these bytes for the length of the call.
-    let src = unsafe { core::slice::from_raw_parts(src, len) };
-    crate::testspace::fill(aspace, addr, src, true)
+unsafe fn arch_own_page(addr: usize) -> Owned {
+    let status = splhi();
+    let loaded = test_loaded_aspace();
+    let owned = loaded.map_or(Owned::Yes, |aspace| crate::testspace::own_page(aspace.0, addr));
+    splx(status);
+    owned
 }
 
 /// The number the machine knows `aspace` by, for a test to look at its pages.
@@ -407,6 +508,7 @@ pub fn test_loaded_aspace() -> Option<AddrSpace> {
 #[cfg(test)]
 unsafe fn arch_aspace_free(aspace: usize) {
     assert!(islo(), "a whole address space freed with interrupts masked");
+    test_release();
     crate::testspace::free(aspace);
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
 }
@@ -418,6 +520,7 @@ unsafe fn arch_aspace_switch(aspace: usize) {
 
 #[cfg(test)]
 unsafe fn arch_aspace_kernel() {
+    test_release();
     TEST_LOADED_ASPACE.with(|loaded| loaded.set(None));
 }
 
@@ -431,7 +534,9 @@ unsafe fn arch_fork_state(_frame: usize) -> usize {
 }
 
 #[cfg(test)]
-unsafe fn arch_fork_state_free(_handle: usize) {}
+unsafe fn arch_fork_state_free(_handle: usize) {
+    test_release();
+}
 
 #[cfg(test)]
 unsafe fn arch_enter_user_state(_handle: usize) {}
@@ -513,9 +618,6 @@ pub(crate) fn fp_for_test() -> Option<u64> {
     let words = TEST_FP.get().0;
     words.iter().all(|&word| word == words[0]).then_some(words[0])
 }
-
-#[cfg(test)]
-unsafe fn arch_enter_user(_entry: usize, _sp: usize) {}
 
 /// Run `f` when this thread next enters a program with [`enter_user_args`],
 /// before the unwinding that ends the call there frees anything.
@@ -616,6 +718,15 @@ pub fn idle() {
     unsafe { arch_idle() };
 }
 
+/// Interrupt the CPU `cpu`, which is not this one and runs the scheduler, so that it looks at the
+/// run queue or at its reschedule mark.  The interrupt ends an [`idle`] and does nothing else,
+/// but every interrupt returns through [`preempt_check`](crate::proc::preempt_check).  What this
+/// CPU wrote before is there for the other when it takes the interrupt.  Takes no lock, since the
+/// caller holds that of the process table.
+pub fn interrupt_cpu(cpu: usize) {
+    unsafe { arch_interrupt_cpu(cpu) };
+}
+
 /// Make an empty user address space, or `None` when the machine has none
 /// left.
 pub fn aspace_make() -> Option<AddrSpace> {
@@ -623,8 +734,9 @@ pub fn aspace_make() -> Option<AddrSpace> {
     if aspace == NO_AS { None } else { Some(AddrSpace(aspace)) }
 }
 
-/// Map zeroed pages for `[base, base + len)` in `aspace` with `perms`, or
-/// `false` when the machine cannot map the range.
+/// Map zeroed pages for `[base, base + len)` in `aspace` with `perms`, which do not
+/// execute, or `false` when the machine cannot map the range.  Text comes by
+/// [`aspace_share`].
 pub fn aspace_map(
     aspace: AddrSpace,
     base: usize,
@@ -652,11 +764,30 @@ pub fn page_free(page: u64) {
     unsafe { arch_page_free(page) };
 }
 
+/// Write `src` at `offset` in `page`, which [`page_alloc`] gave and no address space maps
+/// yet.  The bytes must fit there.
+pub fn page_write(page: u64, offset: usize, src: &[u8]) {
+    assert!(offset + src.len() <= crate::mem::PAGE_SIZE_4K, "arch: a write past a page");
+    // SAFETY: the page is the caller's alone, and the slice names the bytes for the length
+    // of the call.
+    unsafe { arch_page_write(page, offset, src.as_ptr(), src.len()) };
+}
+
+/// Have every CPU see what was written in `pages`, which [`page_alloc`] gave, as the
+/// instructions there, once it has next entered user mode.  This is done after the last
+/// write and before an address space maps them to execute.
+pub fn pages_to_text(pages: &[u64]) {
+    // SAFETY: the pages are the caller's, and the slice names them for the length of the
+    // call.
+    unsafe { arch_pages_to_text(pages.as_ptr(), pages.len()) };
+}
+
 /// Map `pages`, which [`page_alloc`] gave or, when `is_uncached`, which are the memory
 /// of a device, one after the other from `base` up in
 /// `aspace`, or map none and return `false` when the machine cannot.  `aspace` doesn't
 /// own them: a copy of it does not have them, and [`aspace_unmap`] and
-/// [`aspace_free`] don't free them.
+/// [`aspace_free`] don't free them.  Those to execute can't be written, and
+/// [`pages_to_text`] comes first.
 pub fn aspace_share(
     aspace: AddrSpace,
     base: usize,
@@ -685,25 +816,24 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
-/// Copy the next pages of `from`, from the address `at` up, into `to`, which has none
-/// there, but for those of [`aspace_share`]: each is mapped there with the same permissions and holds the same bytes.
-/// One call copies a fixed number of pages at most, with interrupts masked, and leaves
-/// `from` loaded.  Nothing may change either space until the last call.  What a call
-/// that fails has copied is in `to`, to be freed with it.
-pub fn aspace_copy_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Copied {
+/// Map the next pages of `from`, from the address `at` up, in `to` too, which has none
+/// there, but for those of [`aspace_share`].  Those that `from` may write are copied when
+/// either space first writes them, as [`own_page`] says, so each space sees only what it
+/// writes itself.
+/// One call takes a fixed number of pages at most, with interrupts masked, and leaves
+/// `from` loaded.  Nothing may change either space until the last call.  What a call that
+/// fails has mapped is in `to`, to be freed with it, and `from` can write what it could.
+pub fn aspace_fork_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Forked {
     // SAFETY: the handles came from aspace_make and have not been freed.
-    unsafe { arch_aspace_copy_pages(from.0, to.0, at) }
+    unsafe { arch_aspace_fork_pages(from.0, to.0, at) }
 }
 
-/// Fill the text of `aspace` at the user address `addr` with `src`: the
-/// instructions a user process will run, written into a text page that is
-/// read-only at every privilege level, or `false` when `addr` is not mapped
-/// in `aspace` as a page or the bytes do not fit in the page from `addr` on.
-pub fn aspace_fill_text(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
-    // SAFETY: the handle came from aspace_make and has not been freed, and
-    // the slice names the bytes this function may read for the length of the
-    // call.
-    unsafe { arch_aspace_fill_text(aspace.0, addr, src.as_ptr(), src.len()) }
+/// Have the page that holds the user address `addr` be written by the running process,
+/// whose space is loaded: one that a fork left in other spaces too is copied, or taken
+/// over when no other has it any more.  It stays so until the process forks again.
+pub fn own_page(addr: usize) -> Owned {
+    // SAFETY: the caller runs with the process's address space loaded.
+    unsafe { arch_own_page(addr) }
 }
 
 /// Free `aspace` with every page and table it owns, a fixed number at most in
@@ -723,27 +853,12 @@ pub fn aspace_switch(aspace: AddrSpace) {
 }
 
 /// Switch the machine to the kernel's address-space state: no user address
-/// space is loaded and user addresses fault.  The scheduler calls this when
-/// it switches to a process that has none.
+/// space is loaded and user addresses fault.  Interrupts must be masked.  The scheduler calls
+/// this after each switch back from a process.
 pub fn aspace_kernel() {
     // SAFETY: the machine state is the kernel's own, and the caller masks
     // interrupts across the switch.
     unsafe { arch_aspace_kernel() };
-}
-
-/// Enter the user mode at the user address `entry`, with the user stack
-/// pointer `sp`: interrupts are enabled there and every register is
-/// cleared.  This never returns to the caller: the machine runs user code
-/// until an exception takes it back to the kernel, which returns through the
-/// trap frame.
-///
-/// # Safety
-/// The process's user address space must be the one loaded, and `entry` and
-/// `sp` must name addresses mapped in it.
-pub unsafe fn enter_user(entry: usize, sp: usize) {
-    fp_clear();
-    // SAFETY: as the function's safety comment says.
-    unsafe { arch_enter_user(entry, sp) };
 }
 
 /// Enter the user mode at the user address `entry`, with the user stack

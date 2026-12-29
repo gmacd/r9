@@ -18,7 +18,9 @@ mod disk;
 mod doom;
 mod expect;
 mod frames;
+mod gdb;
 mod serve;
+mod stopcheck;
 mod terminal;
 #[cfg(test)]
 mod testdir;
@@ -109,6 +111,8 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
             "virt,gic-version=2",
             "-cpu",
             "cortex-a72",
+            "-smp",
+            "4",
             "-m",
             "1G",
             "-serial",
@@ -238,6 +242,29 @@ fn qemu_commands() -> [clap::Command; 2] {
     ]
 }
 
+/// The command `stop-check`.
+fn stop_check_command() -> clap::Command {
+    clap::Command::new("stop-check")
+        .about("Checks that a panic stops every CPU, with the aarch64 kernel that dist built")
+        .arg(
+            clap::arg!(--machine <machine> "QEMU machine")
+                .value_parser(clap::builder::EnumValueParser::<Machine>::new())
+                .default_value("virt"),
+        )
+}
+
+/// Run `stop-check` for the machine that `matches` names.
+fn stop_check(matches: &clap::ArgMatches) -> Result<()> {
+    let machine = Machine::from(matches);
+    let args = machine_qemu_args(machine, None)?;
+    let dir = Path::new("target").join(Arch::Aarch64.target()).join(Profile::Debug.dir());
+    let (elf, image) = (dir.join("aarch64"), dir.join("aarch64-qemu.gz"));
+    let said = stopcheck::check(&Arch::Aarch64.qemu_system(), &args, &elf, &image)
+        .map_err(|err| format!("stop-check {machine:?}: {err}"))?;
+    println!("stop-check {machine:?}: {said}");
+    Ok(())
+}
+
 /// The command `cuts`.
 fn cuts_command() -> clap::Command {
     let path = |arg: clap::Arg| arg.value_parser(clap::value_parser!(PathBuf));
@@ -345,6 +372,7 @@ fn main() {
             clap::arg!(<image> "The image").value_parser(clap::value_parser!(PathBuf)),
         ]))
         .subcommand(cuts_command())
+        .subcommand(stop_check_command())
         .subcommand(netboot_command())
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .get_matches();
@@ -404,6 +432,7 @@ fn main() {
             )
             .map(|said| println!("{said}"))
         }
+        Some(("stop-check", m)) => stop_check(m),
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
     } {
@@ -1196,7 +1225,7 @@ impl KasmStep {
 }
 
 /// The slowest of port's unit tests under Miri, by what their names contain.
-const MIRI_PORT_PARTS: [&str; 3] = ["devmnt::", "proc::", "syscall::"];
+const MIRI_PORT_PARTS: [&str; 4] = ["devmnt::", "proc::tests::text::", "proc::", "syscall::"];
 
 /// Run tests for the current host toolchain, and those of the aarch64 crate also on Linux
 /// hosts of another architecture, under emulation.  The xtask tests need sockets and

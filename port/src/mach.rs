@@ -2,7 +2,7 @@
 //! [`mach`].
 
 use core::cell::SyncUnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{ArchContext, cpu_id};
 
@@ -35,13 +35,17 @@ pub struct Mach {
     pub current: AtomicUsize,
 
     /// Set by the timer tick when the running process has used up its time
-    /// slice, and by a wake when that one had used up a slice before, and
+    /// slice, and by a wake, on any CPU, when that one had used up a slice before, and
     /// read by [`crate::proc::preempt_check`] on the IRQ return path, which
     /// switches to the scheduler when the mark stands.  The scheduler clears it
     /// when it picks the next process: a mark left from when no process ran on this
     /// CPU names no process's slice, and a newly picked process should run its own
-    /// slice before the next tick marks one due.  Only this CPU sets, reads and
-    /// clears it, so it is per-CPU state and an atomic is enough.
+    /// slice before the next tick marks one due.
+    ///
+    /// Only this CPU clears it, and it does so under the process table lock.  Another sets it in
+    /// a hold in which it sees which process runs here, so the mark is for that one.  Then it
+    /// interrupts this CPU ([`crate::arch::interrupt_cpu`]), whose handler returns
+    /// through the check, which thus finds the mark.
     pub preempt_due: AtomicBool,
 
     /// The timer ticks this CPU's running process has run since the last
@@ -53,6 +57,14 @@ pub struct Mach {
     /// due.  Only this CPU's tick raises it and only this CPU's scheduler
     /// clears it, so it is per-CPU state and an atomic is enough.
     pub slice_ticks: AtomicU64,
+
+    /// When this CPU's scheduler picked the running process, on the machine's monotonic
+    /// clock: how long that one has run is counted from here.
+    pub picked_at: AtomicU64,
+
+    /// How often this CPU's scheduler has picked a process with an address space, for a
+    /// self-test.
+    pub user_picks: AtomicU64,
 }
 
 impl Mach {
@@ -63,6 +75,8 @@ impl Mach {
             current: AtomicUsize::new(NO_PROCESS),
             preempt_due: AtomicBool::new(false),
             slice_ticks: AtomicU64::new(0),
+            picked_at: AtomicU64::new(0),
+            user_picks: AtomicU64::new(0),
         }
     }
 }
@@ -70,9 +84,21 @@ impl Mach {
 /// One [`Mach`] per CPU, each holding its own number.
 static MACHES: [Mach; MAX_CPUS] = [Mach::new(0), Mach::new(1), Mach::new(2), Mach::new(3)];
 
-/// This CPU's [`Mach`], found through the machine interface's CPU number.
+/// This CPU's [`Mach`], found through the machine interface's CPU number.  A process calls
+/// this, and uses what it gets, only with interrupts masked, since it may go on at another
+/// CPU after an interrupt.
 pub fn mach() -> &'static Mach {
     &MACHES[cpu_id()]
+}
+
+/// How often each CPU has picked a process with an address space.
+pub fn user_picks() -> [u64; MAX_CPUS] {
+    MACHES.each_ref().map(|mach| mach.user_picks.load(Ordering::Relaxed))
+}
+
+/// The [`Mach`] of the CPU `cpu`, for what one CPU does to another.
+pub(crate) fn mach_of(cpu: usize) -> &'static Mach {
+    &MACHES[cpu]
 }
 
 /// The address of the first [`Mach`].  aarch64 keeps a pointer to this CPU's
@@ -80,6 +106,19 @@ pub fn mach() -> &'static Mach {
 /// pointer into the array.
 pub fn base() -> usize {
     core::ptr::addr_of!(MACHES) as usize
+}
+
+/// Put every [`Mach`] back to its boot state.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    use core::sync::atomic::Ordering::Relaxed;
+    for mach in &MACHES {
+        mach.current.store(NO_PROCESS, Relaxed);
+        mach.preempt_due.store(false, Relaxed);
+        mach.slice_ticks.store(0, Relaxed);
+        mach.picked_at.store(0, Relaxed);
+        mach.user_picks.store(0, Relaxed);
+    }
 }
 
 #[cfg(test)]

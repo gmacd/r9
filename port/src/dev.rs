@@ -238,6 +238,15 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
+    /// The version of what the file `chan` names holds now, which with the file's
+    /// [`Place`](crate::chan::Place) names its contents: whoever finds the same version again
+    /// finds the same bytes, and there were no others in between.  The default is none, for a
+    /// device that can't promise that, and so the text of a program there is never shared.
+    /// This leaves the error string of the process as it is.
+    fn version(&self, _chan: &Chan) -> Option<u32> {
+        None
+    }
+
     /// Open the file `chan` names with `mode` and return the Chan to use.
     /// That is `chan`, or, for a file that stands for another one, a Chan
     /// that is open already and keeps the mode it has: the device must check
@@ -512,6 +521,12 @@ pub fn stat(chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {
 /// How long the file `chan` names is now, asking its device.  This may sleep.
 pub fn length(chan: &Chan) -> crate::Result<u64> {
     DEVICES[chan.dev()].dev.length(chan)
+}
+
+/// The version of what the file `chan` names holds now, asking its device, as
+/// [`Dev::version`] says.  This may sleep.
+pub fn version(chan: &Chan) -> Option<u32> {
+    DEVICES[chan.dev()].dev.version(chan)
 }
 
 /// The length in the stat record that `dev` gives for `chan`, for the

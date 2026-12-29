@@ -46,9 +46,9 @@
 //! are set and cleared together under the table lock, so a [`Rendez`]'s
 //! sleeper field names the process asleep on it whenever that state holds.
 //!
-//! None of this relies on there being one CPU.  What does is the switch that
-//! follows: a process made ready before it has switched out must not be picked by
-//! another CPU until its context is saved, however it was woken.
+//! None of this relies on there being one CPU.  A process made ready before it has switched
+//! out is not picked by another CPU until its context is saved, however it was woken, as
+//! [`crate::proc`] says.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -346,8 +346,8 @@ pub(crate) fn sleep_process(
     proc.sleep_point = point;
 }
 
-/// Make the sleeping process `pid` ready, off the sleep point it sleeps on, and
-/// queue it, unless it is no longer asleep.  The sleep points of this module and
+/// Make the sleeping process `pid` ready, off the sleep point it sleeps on, unless it is no
+/// longer asleep.  The sleep points of this module and
 /// the wait rendez in a process slot use it in the one hold of the table lock
 /// that wakes a sleeper.
 pub(crate) fn wake_process(table: &mut proc::Table, pid: Pid) {

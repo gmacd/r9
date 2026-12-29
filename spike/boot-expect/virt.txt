@@ -5,6 +5,10 @@ main9: started
 gic: self-test ok
 timer: self-test ok
 usb: xhci 1.00 on pci, 64 slots, 8 ports
+cpu 1: up
+cpu 2: up
+cpu 3: up
+cpus: self-test ok, 4 run
 r9 from the Internet
 console: ready
 sched: self-test ok
@@ -12,7 +16,13 @@ sleep: self-test ok
 qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
+fork: self-test ok
+text: self-test ok
 user: self-test ok
+call: self-test ok
+memory: self-test ok
+crowd: self-test ok, 4 cpus ran processes
+speed: 4 processes compute for
 usb: 10000 commands ok, each by an interrupt
 init: starting rc
 selftest: hello

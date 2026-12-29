@@ -1,48 +1,51 @@
 use core::arch::asm;
+#[cfg(not(test))]
+use core::cell::SyncUnsafeCell;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::gic;
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
+use crate::{fatal, gic};
+use port::arch::Owned;
+use port::mach::MAX_CPUS;
 #[cfg(not(test))]
 use port::mcslock::IrqLock;
-use port::println;
 
-/// Set when the fatal path has been entered: the unhandled-trap branch of
-/// [`trap`].  Entered again, it prints one short line and halts instead of
-/// printing and faulting again.  A fault raised while the panic handler
-/// prints re-enters through the vectors into [`trap`], so the claim in
-/// `trap` bounds every re-entry into the fatal path.
-static FATAL_ENTERED: AtomicBool = AtomicBool::new(false);
-
-/// Claim the fatal path.  Returns `true` for the first entry into it, and
-/// `false` when it has already been entered, so the caller prints one short
-/// line and halts instead of printing and faulting again.
-pub fn claim_fatal_path() -> bool {
-    !FATAL_ENTERED.swap(true, Ordering::Relaxed)
+/// A stack for the panic of a CPU whose kernel stack has overflowed.
+///
+/// It is 32 KiB aligned to 32 KiB, so bit 14 of every address in its upper
+/// 16 KiB is 1, like a kernel stack, and the entry test passes for exceptions
+/// taken on it.  Its lower 16 KiB is never used, so a panic path that outgrows
+/// the stack corrupts only this slack, and one that faults in it starts again
+/// at the top.
+#[cfg(not(test))]
+#[repr(align(32768))]
+struct EmergencyStack {
+    _bytes: [u8; EMERGENCY_STACK_SIZE],
 }
 
-/// Halt forever, waiting for an interrupt that never comes.
-pub(crate) fn halt() -> ! {
-    loop {
-        // SAFETY: waits for an interrupt with no side effects beyond waiting.
-        unsafe { asm!("wfi", options(nomem, preserves_flags)) };
-    }
-}
+#[cfg(not(test))]
+const EMERGENCY_STACK_SIZE: usize = 32 * 1024;
+
+/// The emergency stack of each CPU, by number.
+#[cfg(not(test))]
+static EMERGENCY_STACKS: SyncUnsafeCell<[EmergencyStack; MAX_CPUS]> =
+    SyncUnsafeCell::new([const { EmergencyStack { _bytes: [0; EMERGENCY_STACK_SIZE] } }; MAX_CPUS]);
 
 #[cfg(not(test))]
 mod entry {
     use core::arch::naked_asm;
     use core::mem::offset_of;
 
-    use super::{EMERGENCY_STACK_TOP, TrapFrame, stack_overflow, trap_unsafe};
+    use port::mach::Mach;
+
+    use super::{EMERGENCY_STACK_SIZE, EMERGENCY_STACKS, TrapFrame, stack_overflow, trap_unsafe};
 
     /// The exception vector table for exceptions taken to EL1: 16 entries of
     /// 128 bytes (Arm ARM DDI 0487 M.d, D1.4.1.6).  Each entry makes room for
     /// a `TrapFrame`, tests that SP is still in a kernel stack rather than
     /// in the guard below one, saves x0 and x1, and passes its index to
     /// `trap_entry` in x1.  An entry whose stack has overflowed switches SP
-    /// to the emergency stack and calls `stack_overflow`.
+    /// to this CPU's emergency stack and calls `stack_overflow`.
     ///
     /// On entry from EL0 the exception is taken on SP_EL1, not on the user
     /// stack: the CPU switches the running stack pointer to SP_EL1 whatever
@@ -56,8 +59,8 @@ mod entry {
     /// SP and X the old x0, `add sp, sp, x0` leaves SP + X in SP, then
     /// `sub x0, sp, x0` leaves S in x0 for `tbz` to test, and `sub x0, sp,
     /// x0` with `sub sp, sp, x0` undo the pair, restoring x0 to X and SP to
-    /// S.  The overflow path may lose x0 and x1, which the panic path
-    /// allows.
+    /// S.  The overflow path never returns, so it may use x0 and x1.  It finds the number of
+    /// the CPU through TPIDR_EL1, which `init_cpu` sets before the CPU has these vectors.
     #[unsafe(naked)]
     #[rustc_align(2048)]
     pub(super) unsafe extern "C" fn exception_vectors() {
@@ -76,14 +79,20 @@ mod entry {
         b {trap_entry}
         .endr
 .Lstack_overflow:
-        adrp x0, {emergency_top}
-        add x0, x0, :lo12:{emergency_top}
+        mrs x0, tpidr_el1
+        ldr x0, [x0, #{cpu}]
+        add x0, x0, #1
+        adrp x1, {stacks}
+        add x1, x1, :lo12:{stacks}
+        add x0, x1, x0, lsl #{stack_shift}
         mov sp, x0
         b {stack_overflow}
         "#,
             frame_size = const size_of::<TrapFrame>(),
             x0 = const offset_of!(TrapFrame, x0),
-            emergency_top = sym EMERGENCY_STACK_TOP,
+            cpu = const offset_of!(Mach, cpu),
+            stacks = sym EMERGENCY_STACKS,
+            stack_shift = const EMERGENCY_STACK_SIZE.ilog2(),
             trap_entry = sym trap_entry,
             stack_overflow = sym stack_overflow,
         );
@@ -183,33 +192,10 @@ mod entry {
     }
 }
 
-#[cfg(not(test))]
-core::arch::global_asm!(
-    r#"
-    .pushsection .bss.emergency,"aw",@nobits
-    .balign 32768
-    .space 32768
-    .global EMERGENCY_STACK_TOP
-    EMERGENCY_STACK_TOP:
-    .popsection
-    "#
-);
-
-#[cfg(not(test))]
-unsafe extern "C" {
-    /// The top of the emergency stack, defined by the `global_asm!` above.
-    static EMERGENCY_STACK_TOP: u8;
-}
-
 /// Called from the exception vector entry when the entry test finds SP out
-/// of a kernel stack: SP has been switched to the emergency stack, and this
+/// of a kernel stack: SP has been switched to this CPU's [`EmergencyStack`], and this
 /// panics with a message that names the overflow.  The panic handler prints
 /// it and halts.
-///
-/// The emergency stack is 32 KiB of `.bss` aligned to 32 KiB, so bit 14 of
-/// every address in its upper 16 KiB is 1, like a kernel stack, and the
-/// entry test passes for exceptions taken on it.  Its lower 16 KiB is never
-/// used, so a panic path that outgrows the stack corrupts only this slack.
 #[cfg(not(test))]
 fn stack_overflow() -> ! {
     panic!("kernel stack overflow")
@@ -218,20 +204,6 @@ fn stack_overflow() -> ! {
 /// IRQ mask bit in DAIF.
 #[cfg(not(test))]
 const DAIF_I: u64 = 1 << 7;
-
-pub fn init() {
-    #[cfg(not(test))]
-    unsafe {
-        // Set up a vector table for any exception that is taken to EL1, but don't unmask interrupts
-        asm!(
-            "adr {tmp}, {vectors}",
-            "msr vbar_el1, {tmp}",
-            "isb",
-            tmp = out(reg) _,
-            vectors = sym entry::exception_vectors,
-        );
-    }
-}
 
 /// Register frame at time interrupt was taken
 #[derive(Clone, Copy)]
@@ -364,6 +336,20 @@ const EC_SVC: u8 = 21;
 /// of the ISS.
 const ABORT_STATUS: u32 = 0x3f;
 
+/// The fault status code of a permission fault at level 3, where the user pages are mapped.
+const PERMISSION_FAULT_LEVEL3: u32 = 0xf;
+
+/// The WnR bit of the ISS of a data abort: the access was a write.  An instruction that reads
+/// and writes has it unless the read alone would have faulted.
+const ABORT_WRITE: u32 = 1 << 6;
+
+/// Whether `esr` is of a write by a program to a page it may only read (Arm ARM DDI 0487, the
+/// ISS encoding for an exception from a Data Abort).
+fn is_write_to_read_only(esr: &EsrEl1) -> bool {
+    esr.exception_class_enum() == Ok(ExceptionClass::DataAbortLowerEl)
+        && esr.iss() & (ABORT_STATUS | ABORT_WRITE) == PERMISSION_FAULT_LEVEL3 | ABORT_WRITE
+}
+
 /// A fixed buffer that [`core::fmt`] writes into, truncating at the end of
 /// the buffer, so a short string can be formatted without allocating.
 struct ReasonWriter<'a> {
@@ -417,11 +403,36 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
     port::proc::DeathReason::from_bytes(&buf[..len])
 }
 
-/// Dispatch one exception taken to EL1 by its vector.  An IRQ goes to the
+/// The reason the running user process died when there was no memory for the copy of a page
+/// that the write in `frame` needs.
+fn no_memory_reason(frame: &TrapFrame) -> port::proc::DeathReason {
+    use core::fmt::Write as _;
+    let mut buf = [0u8; port::proc::DEATH_REASON_LEN];
+    let mut writer = ReasonWriter { bytes: &mut buf, len: 0 };
+    let (far, pc) = (frame.far_el1, frame.elr_el1);
+    let _ = write!(writer, "fault: out of memory for a write at {far:#x} pc {pc:#x}");
+    let len = writer.len;
+    port::proc::DeathReason::from_bytes(&buf[..len])
+}
+
+/// The reason the running user process ends with after the exception in `frame`, when `owned`
+/// says what became of the page it was to write, or `None` when it can make the write again.
+fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathReason> {
+    match owned {
+        Owned::Yes => None,
+        Owned::NotWritable => Some(user_death_reason(frame)),
+        Owned::NoMemory => Some(no_memory_reason(frame)),
+    }
+}
+
+/// Dispatch one exception taken to EL1 by its vector.  An IRQ stops this CPU if another
+/// has panicked, before anything that takes a lock, and else goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
 /// number and arguments from the frame and the frame itself as its handle —
 /// the handle a call that makes a child of the running process builds the
-/// child's saved state from — and the result written back to x0, and any
+/// child's saved state from — and the result written back to x0, a write
+/// from EL0 to a page that is to be copied first is made again once
+/// [`port::arch::own_page`] has done that, with interrupts masked all the while, and any
 /// other synchronous exception from EL0 ends the process with a short
 /// reason.  An IRQ from EL0 that finds the process killed ends it after the
 /// preemption check, so a process killed while it was switched out there
@@ -429,7 +440,7 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
 /// interrupts enabled, masked again before the frame is restored, so a long
 /// call does not block the tick and an interrupt taken in the call nests on
 /// the stack below the frame; a process killed during the call ends at this
-/// return, once the call has released what it holds.  Notes are delivered at both
+/// return, once the call has released what it holds.  Notes are delivered at all these
 /// returns, which may change the frame to enter a handler.  An `svc` whose
 /// dispatch comes back returns through the frame's link, already the
 /// instruction after the `svc`, as the exception saved it when it was taken:
@@ -446,6 +457,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     let from_el0 = vector / 4 == VECTOR_SOURCE_EL0;
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
+        fatal::stop_after_panic();
         gic::irq();
         port::proc::preempt_check();
         if from_el0 {
@@ -464,16 +476,20 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             port::proc::note::before_user(Some(&raw mut *frame as usize));
             return;
         }
-        port::proc::user_died(user_death_reason(frame));
+        let owned = if is_write_to_read_only(&frame.esr_el1) {
+            port::arch::own_page(frame.far_el1 as usize)
+        } else {
+            Owned::NotWritable
+        };
+        if let Some(reason) = end_after_fault(frame, owned) {
+            port::proc::user_died(reason);
+        }
+        port::proc::note::before_user(Some(&raw mut *frame as usize));
+        return;
     }
 
-    if !claim_fatal_path() {
-        println!("fatal path re-entered");
-        halt();
-    }
-
-    println!("{:#?}", frame);
-    panic!("Unhandled {} from {}", KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
+    let (kind, source) = (KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
+    fatal::die(format_args!("{frame:#?}\npanic: Unhandled {kind} from {source}\n"));
 }
 
 /// Unmask IRQs.
@@ -518,14 +534,30 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
     daif & DAIF_I == 0
 }
 
-/// Point TPIDR_EL1 at this CPU's [`Mach`](port::mach::Mach), once, during
-/// boot.  The vector code does not touch TPIDR_EL1, so nothing depends on it
-/// before this runs, and [`arch_cpu_id`] reads it from here on.
-pub fn init_cpu() {
+/// Make this CPU the one numbered `cpu`, the first thing it does in Rust with the MMU on: point
+/// TPIDR_EL1 at its [`Mach`](port::mach::Mach), where [`arch_cpu_id`] and the vectors find the
+/// number, and then take exceptions through the vectors.  Interrupts stay masked.
+///
+/// Both registers hold any value after a reset (Arm ARM DDI 0487 N.a, D24.2.211 and D24.2.220),
+/// so an exception before this is lost, and the CPU with it.
+pub fn init_cpu(cpu: usize) {
+    assert!(cpu < MAX_CPUS);
     #[cfg(not(test))]
+    // SAFETY: the pointer is to this CPU's own element of the array, and the vectors are
+    // complete.
     unsafe {
-        // SAFETY: writes TPIDR_EL1, touching nothing else.
-        asm!("msr tpidr_el1, {}", in(reg) port::mach::base(), options(nomem, nostack, preserves_flags));
+        asm!(
+            "msr tpidr_el1, {mach}",
+            "isb",
+            "adrp {tmp}, {vectors}",
+            "add {tmp}, {tmp}, :lo12:{vectors}",
+            "msr vbar_el1, {tmp}",
+            "isb",
+            mach = in(reg) port::mach::base() + cpu * size_of::<port::mach::Mach>(),
+            tmp = out(reg) _,
+            vectors = sym entry::exception_vectors,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -538,68 +570,6 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
         asm!("mrs {tpidr}, tpidr_el1", tpidr = out(reg) tpidr, options(nomem, nostack, preserves_flags))
     };
     tpidr.wrapping_sub(port::mach::base()) / core::mem::size_of::<port::mach::Mach>()
-}
-
-/// Drop into user mode at `entry` with stack pointer `sp`: SP_EL0,
-/// TPIDR_EL0, ELR_EL1 and SPSR_EL1 are set, the general registers are
-/// zeroed, and `eret` lands in user mode with interrupts unmasked.
-/// Interrupts are masked first and stay masked until the `eret`: taking one
-/// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
-/// kernel address the interrupt returned to.  This never returns: the
-/// process's next run enters here again, and the first return to user mode
-/// leaves the kernel for good.
-#[cfg(not(test))]
-#[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_enter_user(entry: usize, sp: usize) {
-    // SAFETY: the machine operations are register writes and `eret` to the
-    // caller's target.  `entry` and `sp` are consumed into ELR_EL1 and
-    // SP_EL0 before the general registers are zeroed, so clearing them is
-    // safe, no interrupt can overwrite ELR_EL1 or SPSR_EL1 before the `eret`
-    // uses them, and SPSR_EL1's EL0t mode leaves interrupts unmasked.
-    unsafe {
-        asm!(
-            "msr DAIFSet, #2",
-            "msr sp_el0, {sp}",
-            "msr elr_el1, {entry}",
-            "mov x0, xzr",
-            "mov x1, xzr",
-            "mov x2, xzr",
-            "mov x3, xzr",
-            "mov x4, xzr",
-            "mov x5, xzr",
-            "mov x6, xzr",
-            "mov x7, xzr",
-            "mov x8, xzr",
-            "mov x9, xzr",
-            "mov x10, xzr",
-            "mov x11, xzr",
-            "mov x12, xzr",
-            "mov x13, xzr",
-            "mov x14, xzr",
-            "mov x15, xzr",
-            "mov x16, xzr",
-            "mov x17, xzr",
-            "mov x18, xzr",
-            "mov x19, xzr",
-            "mov x20, xzr",
-            "mov x21, xzr",
-            "mov x22, xzr",
-            "mov x23, xzr",
-            "mov x24, xzr",
-            "mov x25, xzr",
-            "mov x26, xzr",
-            "mov x27, xzr",
-            "mov x28, xzr",
-            "mov x29, xzr",
-            "mov x30, xzr",
-            "msr tpidr_el0, xzr",
-            "msr spsr_el1, xzr",
-            "eret",
-            sp = in(reg) sp,
-            entry = in(reg) entry,
-            options(noreturn),
-        );
-    }
 }
 
 /// Enter the user mode at `entry` with the stack pointer `sp`, starting the
@@ -774,9 +744,9 @@ pub unsafe extern "Rust" fn arch_fork_state_free(handle: usize) {
 /// call's frame, and the user program runs until an exception takes it
 /// back to the kernel.  The state is taken out of its slot before the
 /// registers are loaded, so the slot holds no state once the child runs
-/// it: the run that enters it frees the state, and a later reap finds
-/// none to free a second time.  Interrupts are masked first and stay
-/// masked until the `eret`, as [`arch_enter_user`] masks them: taking one
+/// it: the run that enters it frees the state, and the scheduler finds
+/// none to free a second time when the child ends.  Interrupts are masked first and stay
+/// masked until the `eret`, as [`arch_enter_user_args`] masks them: taking one
 /// overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go to the
 /// kernel address the interrupt returned to.
 #[cfg(not(test))]
@@ -802,7 +772,7 @@ pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
 /// reads its address before it writes them; the four system registers go
 /// first through x1, whose own value the last pair restores.  Interrupts
 /// are masked first and stay masked until the `eret`, as
-/// [`arch_enter_user`] masks them: taking one overwrites ELR_EL1 and
+/// [`arch_enter_user_args`] masks them: taking one overwrites ELR_EL1 and
 /// SPSR_EL1, and the `eret` would then go to the kernel address the
 /// interrupt returned to.  The frame's SPSR_EL1 is the parent's at the
 /// call — an EL0 mode with interrupts unmasked, since user mode cannot
@@ -878,7 +848,7 @@ pub unsafe extern "Rust" fn arch_user_sp(frame: usize) -> usize {
 
 /// Copy `frame` whole to `kept`, and change it so that the exception return enters
 /// `handler` with the stack pointer and first argument `sp` and the second `len`.
-/// SPSR_EL1 is that of [`arch_enter_user`]: EL0 with every interrupt unmasked.  The other
+/// SPSR_EL1 is that of [`arch_enter_user_args`]: EL0 with every interrupt unmasked.  The other
 /// general registers are zeroed, and TPIDR_EL0 stays.
 ///
 /// # Safety
@@ -941,6 +911,13 @@ pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {}
 #[cfg(test)]
 std::thread_local! {
     static TEST_MASKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_CPU_ID: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Set the number of the CPU that this thread is.
+#[cfg(test)]
+pub fn set_test_cpu_id(id: usize) {
+    TEST_CPU_ID.set(id);
 }
 
 #[cfg(test)]
@@ -964,12 +941,8 @@ pub unsafe extern "Rust" fn arch_islo() -> bool {
 #[cfg(test)]
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
-    0
+    TEST_CPU_ID.get()
 }
-
-#[cfg(test)]
-#[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn arch_enter_user(_entry: usize, _sp: usize) {}
 
 #[cfg(test)]
 #[unsafe(no_mangle)]
@@ -985,6 +958,35 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
 mod tests {
     use super::*;
     use port::arch::{UserContext, note_enter, note_leave, user_sp};
+
+    /// Only a write from EL0 that a level 3 permission stops is one to a page that may be
+    /// copied: not a read, a fetch, another fault or an abort in the kernel.
+    #[test]
+    fn only_a_write_stopped_by_a_permission_is_retried() {
+        let is_it = |class: u64, iss: u64| is_write_to_read_only(&EsrEl1(class << 26 | iss));
+        assert!(is_it(0x24, 0x4f));
+        assert!(is_it(0x24, 1 << 24 | 0x4f));
+        for (class, iss) in [(0x24, 0x0f), (0x24, 0x47), (0x24, 0x4b), (0x24, 0x4e)] {
+            assert!(!is_it(class, iss), "{class:#x} {iss:#x}");
+        }
+        assert!(!is_it(0x25, 0x4f) && !is_it(0x20, 0x4f) && !is_it(0x15, 0x4f));
+    }
+
+    /// A process goes on after a fault only when it has the page, and otherwise ends with a
+    /// reason that says whether it was for want of memory.
+    #[test]
+    fn a_write_without_memory_ends_the_process() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        frame.esr_el1 = EsrEl1(0x24 << 26 | 0x4f);
+        (frame.far_el1, frame.elr_el1) = (0x5000, 0x1000);
+        let end = |owned| end_after_fault(&frame, owned).map(|reason| reason.to_string());
+        assert_eq!(end(Owned::Yes), None);
+        let refused = "fault: data abort at 0x5000 pc 0x1000 status 0xf";
+        assert_eq!(end(Owned::NotWritable).as_deref(), Some(refused));
+        let no_memory = "fault: out of memory for a write at 0x5000 pc 0x1000";
+        assert_eq!(end(Owned::NoMemory).as_deref(), Some(no_memory));
+    }
 
     /// A frame with a different value in each word.
     fn numbered() -> [u64; size_of::<TrapFrame>() / 8] {

@@ -1,40 +1,46 @@
 /dts-v1/;
 
 / {
-	interrupt-parent = <0x8002>;
-	#size-cells = <0x2>;
-	#address-cells = <0x2>;
 	compatible = "linux,dummy-virt";
+	#address-cells = <0x2>;
+	#size-cells = <0x2>;
 
-	pcie@10000000 {
-		#interrupt-cells = <0x1>;
-		ranges = <0x1000000 0x0 0x0 0x0 0x3eff0000 0x0 0x10000 0x2000000 0x0 0x10000000 0x0 0x10000000 0x0 0x2eff0000 0x3000000 0x80 0x0 0x80 0x0 0x80 0x0>;
-		reg = <0x40 0x10000000 0x0 0x10000000>;
-		msi-map = <0x0 0x8003 0x0 0x10000>;
-		dma-coherent;
-		bus-range = <0x0 0xff>;
-		linux,pci-domain = <0x0>;
-		#size-cells = <0x2>;
-		#address-cells = <0x3>;
-		device_type = "pci";
-		compatible = "pci-host-ecam-generic";
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2", "arm,psci";
+		method = "hvc";
+		cpu_on = <0xc4000003>;
 	};
 
-	intc@8000000 {
-		phandle = <0x8002>;
-		reg = <0x0 0x8000000 0x0 0x10000 0x0 0x8010000 0x0 0x10000>;
-		compatible = "arm,cortex-a15-gic";
-		ranges;
-		#size-cells = <0x2>;
-		#address-cells = <0x2>;
-		interrupt-controller;
-		#interrupt-cells = <0x3>;
+	cpus {
+		#address-cells = <0x1>;
+		#size-cells = <0x0>;
 
-		v2m@8020000 {
-			phandle = <0x8003>;
-			reg = <0x0 0x8020000 0x0 0x1000>;
-			msi-controller;
-			compatible = "arm,gic-v2m-frame";
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0>;
+			enable-method = "psci";
+		};
+
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x1>;
+			enable-method = "psci";
+		};
+
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x2>;
+			enable-method = "psci";
+		};
+
+		cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x3>;
+			enable-method = "psci";
 		};
 	};
 };

@@ -1,0 +1,106 @@
+/dts-v1/;
+
+/ {
+	compatible = "test,cpus";
+	#address-cells = <0x2>;
+	#size-cells = <0x2>;
+
+	cpus {
+		#address-cells = <0x2>;
+		#size-cells = <0x0>;
+
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <0x1>;
+				};
+			};
+		};
+
+		cpu@100000000 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x1 0x0>;
+			enable-method = "psci";
+		};
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x0>;
+			enable-method = "psci";
+		};
+
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x1>;
+			status = "disabled";
+			enable-method = "psci";
+		};
+
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x2>;
+			status = "fail";
+			enable-method = "psci";
+		};
+
+		cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x100>;
+			status = "okay";
+			enable-method = "psci";
+		};
+
+		cpu@10000 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x10000>;
+			enable-method = "brcm,bcm2836-smp";
+		};
+
+		cpu@10001 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x10001>;
+		};
+
+		cpu@10002 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x10002>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x1 0x1f8>;
+		};
+
+		cpu@10003 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x10003>;
+			enable-method = "spin-table";
+		};
+
+		cpu@10004 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x10004>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x1fc>;
+		};
+
+		cpu@10005 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0x0 0x10005>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x1f8>;
+		};
+
+		l3-cache {
+			compatible = "cache";
+		};
+	};
+};

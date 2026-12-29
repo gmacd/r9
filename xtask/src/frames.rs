@@ -47,7 +47,7 @@ const ALLOWED: [Allowance; 3] = [
 /// overflow with arithmetic on the stack pointer, the two stages of the boot, the
 /// entry to the first kernel stack, the context switch, and the entry to user mode.
 const HAND_WRITTEN: [&str; 6] = [
-    "el1",
+    "first_core",
     "higher_half",
     "aarch64::trap::entry::exception_vectors",
     "aarch64::kstack::enter",

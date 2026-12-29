@@ -2,8 +2,8 @@ use super::*;
 use crate::arch::{IntrStatus, splx};
 use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 
-/// End the running process with `reason`: close its files, mark it dead or
-/// a zombie, and switch to the scheduler.  This never returns.  The machine
+/// End the running process with `reason`: close its files, mark it dead,
+/// and switch to the scheduler.  This never returns.  The machine
 /// calls this from the trap path when an exception from user mode that is
 /// not an interrupt ends the process, and [`note::before_user`] calls it when
 /// [`kill`] has marked the process to die or a note ends it.  The caller holds no
@@ -32,7 +32,7 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// the connection gone, where it would otherwise wait for an answer from the
 /// process that is making it.
 ///
-/// What shared memory it has goes before all that, since a close may wait.
+/// What shared memory it has and its text go before all that, since a close may wait.
 pub(super) fn close_files(pid: Pid) {
     attach::detach_all(pid);
     let (notes, files) = with_table(|table| {
@@ -45,17 +45,11 @@ pub(super) fn close_files(pid: Pid) {
     drop(files);
 }
 
-/// Mark the process `pid` dead with `reason`, in one hold of the table
-/// lock: the slot keeps the reason, and the process's fate follows its
-/// parent.  A process with a parent becomes a [`Zombie`](State::Zombie):
-/// its slot stays in the table until the parent collects it with [`wait`],
-/// and the scheduler frees its stack and address space after switching
-/// away from it, as it does for a [`Dead`](State::Dead) process.  A
-/// process with no parent becomes [`Dead`](State::Dead) and the scheduler
-/// frees its slot at once.  Either way the process frees its reaped zombie
-/// children, whose parents will not collect them, and gives its live
-/// children to the table by making their parent 0, so they are freed when
-/// they die.  [`close_files`] has already emptied the slot of its Chans, so
+/// Mark the process `pid` [`Dead`](State::Dead) with `reason`, in one hold of the table
+/// lock.  The slot keeps the reason, and the scheduler does the rest after switching away
+/// from the process, as the state says.  The process frees its zombie children, which nobody
+/// will collect, and gives its other children to the table by making their parent 0, so they
+/// are freed when they die.  [`close_files`] has already emptied the slot of its Chans, so
 /// neither this nor the scheduler ever drops one.
 pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
     let idx = table.slot_of(pid).expect("die: process has no slot");
@@ -66,35 +60,25 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].env.is_none()
             && table.procs[idx].notes.is_none()
             && table.procs[idx].attached.is_empty()
+            && table.procs[idx].text.is_none()
     );
     table.procs[idx].reason = reason;
     free_children(table, pid);
-    let has_parent = table.procs[idx].parent != 0;
-    table.procs[idx].state = if has_parent { State::Zombie } else { State::Dead };
+    table.procs[idx].state = State::Dead;
 }
 
-/// Free the reaped zombie children of the process `pid` that is dying,
-/// whose parents will not collect them, and give its live children to the
-/// table by making their parent 0, so they are freed when they die.  A
-/// zombie child the scheduler has not reaped yet keeps its slot, because
-/// the process has not switched away from it and its slot is freed only
-/// after that; its own reap finds its parent dead or gone and frees the
-/// slot then.  Called in the one hold of the table lock in which `pid` is
-/// marked dead.
+/// Free the zombie children of the process `pid` that is dying, which nobody will collect, and
+/// give its others to the table by making their parent 0, so they are freed when they die.  A
+/// child that is [`Dead`](State::Dead) keeps its slot, because a scheduler still gives back
+/// what it had, and frees the slot then.  Called in the one hold of the table lock in which
+/// `pid` is marked dead.
 fn free_children(table: &mut Table, pid: Pid) {
-    let mut idx = 0;
-    while idx < table.procs.len() {
-        if table.procs[idx].parent == pid {
-            if table.procs[idx].state == State::Zombie && table.procs[idx].stack.is_none() {
-                table.procs[idx].pid = 0;
-                table.procs[idx].parent = 0;
-                table.procs[idx].reason = DeathReason::new();
-                table.procs[idx].state = State::Free;
-            } else {
-                table.procs[idx].parent = 0;
-            }
+    for child in table.procs.iter_mut().filter(|proc| proc.parent == pid) {
+        if child.state == State::Zombie {
+            child.vacate();
+        } else {
+            child.parent = 0;
         }
-        idx += 1;
     }
 }
 
@@ -140,17 +124,16 @@ pub fn check_interrupted() -> crate::Result<()> {
 /// Wait for the process `pid` to die and return its [`DeathReason`], or
 /// wait for any child of the caller when `pid` is 0 and return the pid
 /// and reason of the child that died.  Each pass takes one hold of the
-/// table lock: the hold collects a zombie child the scheduler has reaped
-/// and that matches `pid`, and when there is none it checks whether the
-/// caller has a child at all: a caller with none returns an error instead
-/// of sleeping, and a caller with one puts itself to sleep on the rendez
-/// in its own slot, so a child reaped after the hold finds the sleeper and
-/// wakes it.  A caller that must not stay asleep fails with
-/// [`ERR_INTERRUPTED`] instead of sleeping, having collected nobody.  A child
-/// that died before the call is collected at once.  A
-/// pid that is not a child of the caller is never collected, so waiting
-/// for it waits while the caller has any other child.  Panics when called
-/// with no process running.
+/// table lock: the hold collects a zombie child that matches `pid`, and when
+/// there is none it checks whether the caller has a child at all: a caller
+/// with none returns an error instead of sleeping, and a caller with one puts
+/// itself to sleep on the rendez in its own slot, so a child that becomes a
+/// zombie after the hold finds the sleeper and wakes it.  A caller that must
+/// not stay asleep fails with [`ERR_INTERRUPTED`] instead of sleeping, having
+/// collected nobody.  A child that is a zombie before the call is collected at
+/// once.  A pid that is not a child of the caller is never collected, so
+/// waiting for it waits while the caller has any other child.  Panics when
+/// called with no process running.
 pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
     let me = up().expect("wait: no process to wait");
     loop {
@@ -192,41 +175,21 @@ enum Outcome {
     Asleep,
 }
 
-/// Whether the process `pid` has a child in the table, live or a zombie
-/// the scheduler has not reaped yet: a process a child is waiting for.
-/// Called in one hold of the table lock.
+/// Whether the process `pid` has a child in the table, live, a zombie, or
+/// [`Dead`](State::Dead), which will be a zombie.  Called in one hold of the table lock.
 fn has_child(table: &Table, pid: Pid) -> bool {
     table.procs.iter().any(|proc| proc.parent == pid)
 }
 
-/// Free the slot of a zombie child of the process `me` that the scheduler
-/// has reaped and that matches `pid`, or `None` when no such child is in
-/// the table: `pid` 0 matches any child, and a zombie the scheduler has
-/// not reaped yet is not collectible, because its process has not switched
-/// away from its slot.  In one hold of the table lock, this clears the
-/// slot for reuse.
+/// Free the slot of a zombie child of the process `me` that matches `pid`, and return its
+/// pid and reason, or `None` when no such child is in the table: `pid` 0 matches any child.
+/// Called in one hold of the table lock.
 pub(super) fn collect_zombie(table: &mut Table, me: Pid, pid: Pid) -> Option<(Pid, DeathReason)> {
-    let mut idx = 0;
-    while idx < table.procs.len() {
-        let proc = &table.procs[idx];
-        if proc.parent == me
-            && proc.state == State::Zombie
-            && proc.stack.is_none()
-            && (pid == 0 || proc.pid == pid)
-        {
-            break;
-        }
-        idx += 1;
-    }
-    if idx == table.procs.len() {
-        return None;
-    }
-    let proc = &mut table.procs[idx];
-    let child = proc.pid;
-    let reason = proc.reason;
-    proc.pid = 0;
-    proc.parent = 0;
-    proc.reason = DeathReason::new();
-    proc.state = State::Free;
-    Some((child, reason))
+    let is_it = |proc: &&mut Proc| {
+        proc.parent == me && proc.state == State::Zombie && (pid == 0 || proc.pid == pid)
+    };
+    let child = table.procs.iter_mut().find(is_it)?;
+    let collected = (child.pid, child.reason);
+    child.vacate();
+    Some(collected)
 }

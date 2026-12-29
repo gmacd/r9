@@ -12,8 +12,9 @@ use super::*;
 const RFORK: u64 = 1;
 const SLEEP: u64 = 4;
 
-/// The children that compute at once, and the times each fills its registers.
-const CHILDREN: u64 = 4;
+/// The children that compute at once, more than there are CPUs, and the times each fills its
+/// registers.
+const CHILDREN: u64 = 8;
 const ROUNDS: u64 = 8;
 
 /// The turns a child waits with its registers full, which is a tick or more.

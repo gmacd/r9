@@ -75,14 +75,12 @@ pub const SOURCES: usize = 2;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Effect {
     pub echo: Echo,
-    /// There is something new for a reader.
-    pub is_ready: bool,
     /// The interrupt key was typed.  Its echo ends the line on the terminal too.
     pub is_interrupt: bool,
 }
 
 impl Effect {
-    const NOTHING: Effect = Effect { echo: Echo::Nothing, is_ready: false, is_interrupt: false };
+    const NOTHING: Effect = Effect { echo: Echo::Nothing, is_interrupt: false };
 
     const fn echo(echo: Echo) -> Effect {
         Effect { echo, ..Effect::NOTHING }
@@ -193,7 +191,7 @@ impl Line {
             EOF => self.complete(Slot::End, Echo::Nothing),
             INTERRUPT => {
                 self.end = self.ready;
-                Effect { echo: Echo::Control(b), is_interrupt: true, is_ready: false }
+                Effect { echo: Echo::Control(b), is_interrupt: true }
             }
             _ if is_refused || !self.takes(char_len(b)) => {
                 self.before[source as usize].is_refused = true;
@@ -213,7 +211,7 @@ impl Line {
         }
         self.push(slot);
         self.ready = self.end;
-        Effect { echo, is_ready: true, is_interrupt: false }
+        Effect::echo(echo)
     }
 
     /// Remove the last character of the pending line, which has one, and return how
@@ -315,6 +313,7 @@ mod tests {
     fn typed(line: &mut Line, bytes: &[u8]) -> String {
         let mut shown = Vec::new();
         for &b in bytes {
+            let ready = line.ready;
             let effect = line.input(Source::Uart, b);
             match effect.echo {
                 Echo::Nothing => {}
@@ -323,7 +322,7 @@ mod tests {
                 Echo::RubOut(columns) => shown.extend(core::iter::repeat_n(b'<', columns)),
             }
             shown.extend(effect.is_interrupt.then_some(b'!'));
-            shown.extend(effect.is_ready.then_some(b';'));
+            shown.extend((line.ready != ready).then_some(b';'));
         }
         String::from_utf8_lossy(&shown).into_owned()
     }

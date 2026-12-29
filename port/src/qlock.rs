@@ -605,13 +605,14 @@ mod tests {
     }
 
     /// The head waiter is killed at any stop before the lock is released, and at any
-    /// after.  It has its turn or leaves, and either way the next has the lock after.
+    /// after, but for the first stop, which is before it is in the queue.  It has its turn
+    /// or leaves, and either way the next has the lock after.
     #[test]
     fn a_waiter_killed_at_its_turn_hands_it_on() {
         let _guard = setup();
         let mut ran = [0; 2];
         for kill_first in [true, false] {
-            for (first, second) in (0..6).flat_map(|i| (0..6).map(move |j| (i, j))) {
+            for (first, second) in (1..7).flat_map(|i| (0..6).map(move |j| (i, j))) {
                 let Queue { lock, me, others } = Queue::new();
                 let shared = std::rc::Rc::clone(&lock);
                 let release = move || {

@@ -1,10 +1,47 @@
 use super::exit::{close_files, collect_zombie, die};
-use super::sched::{pick_next, reap};
+use super::sched::after_switch;
 use super::*;
+use crate::mach::MAX_CPUS;
+use core::sync::atomic::AtomicUsize;
 
 pub(crate) mod load;
+mod smp;
+mod text;
 
 fn noop(_arg: usize) {}
+
+/// The process that each CPU's scheduler picked last and has not seen switch back.
+static PICKED: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(NO_PROCESS) }; MAX_CPUS];
+
+/// Forget what each CPU picked, for a new table.
+pub(super) fn forget_picks() {
+    PICKED.iter().for_each(|picked| picked.store(NO_PROCESS, Ordering::Relaxed));
+}
+
+/// Do what this CPU's scheduler does when the process that it picked last has switched away,
+/// which the test's switch leaves out.
+fn switch_back() {
+    let picked = &PICKED[crate::arch::cpu_id()];
+    let pid = picked.load(Ordering::Relaxed);
+    if up().is_none() && pid != NO_PROCESS {
+        picked.store(NO_PROCESS, Ordering::Relaxed);
+        after_switch(pid, crate::arch::splhi());
+    }
+}
+
+/// Go on as this CPU's scheduler until it has picked a process, and give that.
+fn pick_next() -> Option<Pid> {
+    switch_back();
+    let pid = sched::pick_next()?.pid;
+    PICKED[crate::arch::cpu_id()].store(pid, Ordering::Relaxed);
+    Some(pid)
+}
+
+/// Do what a scheduler does with the process `pid`, which has died and switched away: give back
+/// what it had and announce its end.
+fn reap(pid: Pid) {
+    after_switch(pid, crate::arch::splhi());
+}
 
 /// Have the live process `pid` run, whatever it did before.
 pub(crate) fn set_running(pid: Pid) {
@@ -144,6 +181,7 @@ fn preempt_requeues_a_running_process() {
     preempt_check();
 
     assert_eq!(up(), None);
+    switch_back();
     with_table(|table| {
         let idx = table.slot_of(a).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
@@ -159,7 +197,7 @@ fn preempt_requeues_a_running_process() {
 /// A process that has marked itself asleep but has not yet switched
 /// is not requeued by preemption, and the check does not switch it
 /// out: the process keeps running to its own `sched`, and its wakeup
-/// requeues it.
+/// makes it ready.
 #[test]
 fn preempt_does_not_requeue_a_sleeping_process() {
     let _guard = lock_for_test();
@@ -215,6 +253,7 @@ fn a_sleeping_process_switches_out_once_after_being_woken() {
         let idx = table.slot_of(pid).expect("process has a slot");
         table.make_ready(idx);
     });
+    sched();
     assert_eq!(pick_next(), Some(pid));
     assert_eq!(up(), Some(pid));
 
@@ -222,6 +261,7 @@ fn a_sleeping_process_switches_out_once_after_being_woken() {
     preempt_check();
 
     assert_eq!(up(), None);
+    switch_back();
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
@@ -234,9 +274,9 @@ fn a_sleeping_process_switches_out_once_after_being_woken() {
 }
 
 /// A process already made ready by a wakeup in the window between
-/// marking itself asleep and switching is not queued twice: it is
-/// already on the run queue, and the check neither requeues nor
-/// switches it, leaving it to switch out on its own.
+/// marking itself asleep and switching is not queued twice: the check
+/// neither requeues nor switches it, leaving it to switch out on its own,
+/// and it is on the run queue once after that.
 #[test]
 fn preempt_does_not_queue_a_ready_process_twice() {
     let _guard = lock_for_test();
@@ -256,8 +296,9 @@ fn preempt_does_not_queue_a_ready_process_twice() {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("process has a slot");
         assert_eq!(table.procs[idx].state, State::Ready);
-        assert_eq!(table.runq.len(), 1);
+        assert_eq!(table.runq.len(), 0, "it is still on this CPU");
     });
+    sched();
     assert_eq!(pick_next(), Some(pid));
     assert_eq!(pick_next(), None);
 
@@ -310,21 +351,21 @@ fn sched_clears_the_current_process() {
     reset_for_test();
 }
 
-/// A process that exits becomes dead, the reap frees its slot and
-/// returns its stack, and the next `kproc` reuses the slot.
+/// A process that exits becomes dead, the scheduler takes its stack and frees its
+/// slot, and the next `kproc` reuses the slot.
 #[test]
 fn slot_is_reused_after_exit() {
     let _guard = lock_for_test();
     reset_for_test();
 
     let a = kproc("a", noop, 0);
-    let stack = TABLE.with(|table| table.procs[0].stack.expect("process has a stack"));
     assert_eq!(pick_next(), Some(a));
 
     with_table(|table| die(table, a, DeathReason::new()));
-    assert_eq!(reap(a), Some((Some(stack), None, None)));
+    reap(a);
 
     TABLE.with(|table| {
+        assert_eq!(table.procs[0].stack, None);
         assert_eq!(table.procs[0].state, State::Free);
         assert_eq!(table.procs[0].pid, 0);
     });
@@ -490,7 +531,7 @@ fn a_dying_parent_frees_its_zombie_children() {
     with_table(|table| {
         assert!(table.slot_of(reaped).is_none());
         let idx = table.slot_of(un_reaped).expect("un-reaped child has a slot");
-        assert_eq!(table.procs[idx].state, State::Zombie);
+        assert_eq!(table.procs[idx].state, State::Dead);
         assert_eq!(table.procs[idx].parent, 0);
     });
 
@@ -761,7 +802,16 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     let exec = |name: &[u8], args: &[&[u8]]| {
         let args = Args::join(args);
         let segments = Segments::new();
-        let loaded = Loaded { aspace: aspace(), segments, entry: 0, sp: 0, argc: 0, argv: 0, args };
+        let loaded = Loaded {
+            aspace: aspace(),
+            text: None,
+            segments,
+            entry: 0,
+            sp: 0,
+            argc: 0,
+            argv: 0,
+            args,
+        };
         free_replaced(replace_image(loaded, name));
     };
     is(parent, "parent", b"");
@@ -796,8 +846,16 @@ fn an_exec_lets_go_of_shared_memory() {
 
     let aspace = crate::arch::aspace_make().expect("a space");
     let segments = Segments::new();
-    let loaded =
-        Loaded { aspace, segments, entry: 0, sp: 0, argc: 0, argv: 0, args: Args::join(&[]) };
+    let loaded = Loaded {
+        aspace,
+        text: None,
+        segments,
+        entry: 0,
+        sp: 0,
+        argc: 0,
+        argv: 0,
+        args: Args::join(&[]),
+    };
     free_replaced(replace_image(loaded, b"new"));
     assert_eq!(shared_pages(), 0);
     reset_for_test();

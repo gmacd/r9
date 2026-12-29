@@ -188,3 +188,12 @@ error, and `prep -p` without a table prints nothing, where Plan 9's deletes ever
 partition. `prep` has no editor, and `-w` refuses a disk that is all one file system.
 A disk with partitions, or with a table that is damaged, is not tried as a whole: the
 repair of an old file system there would destroy what is in the partitions.
+
+## 40. Whoever queues a process calls one CPU
+
+2026-12-29, M8-T6. All CPUs take processes from the one run queue. The CPU that puts
+a process there interrupts one that idles, or else one whose process has used up its
+slice; an idle CPU has no other way to learn of it before its next tick. A CPU that
+queues the process it has just run calls nobody, since it looks at the queue next: a
+process that yields, or is cut short, thus stays where it is while others idle. A
+process has no CPU of its own, so one that slept may go on anywhere.

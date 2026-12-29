@@ -7,11 +7,17 @@
 ///    setting up the initial page tables.
 /// 2. `free_unused_ranges` to mark available ranges as the inverse of the
 ///    physical memory map within the bounds of the available memory.
+/// 3. `init_page_counts` to have a count for each page, once memory can be mapped.
+///
+/// A page that address spaces own may be mapped by several of them.  Each has its share of
+/// it, and `free_physpage` gives up one, so that the last frees the page.
+use crate::deviceutil;
 use port::bitmapalloc::BitmapPageAlloc;
 use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
+use port::pagecount::PageCounts;
 use port::{mcslock::IrqLock, mem::PAGE_SIZE_4K, println};
 
 /// The bitmap page allocator: 128 bitmaps of 4 KiB each.  The bitmap costs
@@ -27,10 +33,22 @@ const TRACKED_BYTES: usize = NUM_BITMAPS * BITMAP_SIZE * 8 * PAGE_SIZE_4K;
 /// handful of memory regions; any beyond this are left out.
 const MAX_MEMORY_RANGES: usize = 16;
 
-static PAGE_ALLOC: IrqLock<BitmapPageAlloc<NUM_BITMAPS, BITMAP_SIZE>> = IrqLock::new(
+static PAGE_ALLOC: IrqLock<Pages> = IrqLock::new(
     "page_alloc",
-    const { BitmapPageAlloc::<NUM_BITMAPS, BITMAP_SIZE>::new_all_allocated(PAGE_SIZE_4K) },
+    const {
+        Pages {
+            bitmaps: BitmapPageAlloc::<NUM_BITMAPS, BITMAP_SIZE>::new_all_allocated(PAGE_SIZE_4K),
+            counts: None,
+        }
+    },
 );
+
+/// Which pages are allocated, and how many address spaces have each.  One lock is for both,
+/// so that the space that gives up its share last is the one that frees the page.
+struct Pages {
+    bitmaps: BitmapPageAlloc<NUM_BITMAPS, BITMAP_SIZE>,
+    counts: Option<PageCounts<'static>>,
+}
 
 /// The bitmap allocator has all pages marked as allocated initially.  We'll
 /// add some pages (mark free) to allow us to set up the page tables and build
@@ -60,7 +78,7 @@ pub fn init_page_allocator(
     let reserved = dt.memreserve_ranges().chain(dt.reserved_memory_ranges()).map(whole_pages);
 
     PAGE_ALLOC.with(|page_alloc| {
-        page_alloc.free_unused_ranges(memory.into_iter().flatten(), reserved, used_ranges)
+        page_alloc.bitmaps.free_unused_ranges(memory.into_iter().flatten(), reserved, used_ranges)
     })
 }
 
@@ -121,7 +139,7 @@ fn clamp_to_tracked(memory: &mut [Option<PhysRange>; MAX_MEMORY_RANGES]) -> u64 
 
 /// Try to allocate a physical page.  Note that this is NOT mapped.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
-    PAGE_ALLOC.with(|page_alloc| page_alloc.allocate())
+    PAGE_ALLOC.with(|page_alloc| page_alloc.bitmaps.allocate())
 }
 
 /// Allocate physical pages that follow each other, all below `limit`, with room
@@ -133,19 +151,55 @@ pub fn allocate_physrange(
     limit: PhysAddr,
 ) -> Result<PhysRange, PageAllocError> {
     let pages = len.div_ceil(PAGE_SIZE_4K);
-    let start =
-        PAGE_ALLOC.with(|page_alloc| page_alloc.allocate_run(pages, align as u64, limit))?;
+    let start = PAGE_ALLOC
+        .with(|page_alloc| page_alloc.bitmaps.allocate_run(pages, align as u64, limit))?;
     Ok(PhysRange::with_pa_len(start, pages * PAGE_SIZE_4K))
 }
 
-/// Return a physical page to the allocator.
+/// Make the counts of the spaces that have each page: a byte for each page of the memory
+/// the allocator tracks, which is 256 KiB for each GiB.  Panics when there is no room for
+/// them.  Until this has run no page can be shared.
+pub fn init_page_counts() {
+    let memory = PAGE_ALLOC.with(|page_alloc| page_alloc.bitmaps.tracked());
+    let len = PageCounts::needed(memory);
+    let (counts, _) = deviceutil::alloc_coherent(len).expect("no memory to count pages");
+    let counts = core::ptr::with_exposed_provenance_mut::<u8>(counts.start);
+    // SAFETY: the memory was just mapped for good with room for `len` bytes, nothing else
+    // uses it, and it is written before it is a slice.
+    let counts = unsafe {
+        counts.write_bytes(0, len);
+        core::slice::from_raw_parts_mut(counts, len)
+    };
+    PAGE_ALLOC.with(|page_alloc| page_alloc.counts = Some(PageCounts::new(memory.start, counts)));
+}
+
+/// Have one more address space share the page at `pa`, which the caller's space has, or
+/// return false when it can't be counted.  Each of them gives it up with [`free_physpage`].
+#[must_use]
+pub fn share_physpage(pa: PhysAddr) -> bool {
+    PAGE_ALLOC.with(|page_alloc| page_alloc.counts.as_mut().is_some_and(|counts| counts.share(pa)))
+}
+
+/// Whether other address spaces share the page at `pa` with the caller's.  When none does,
+/// none will before the caller's shares it again.  When some do, they may give it up at any
+/// time.
+pub fn is_physpage_shared(pa: PhysAddr) -> bool {
+    PAGE_ALLOC
+        .with(|page_alloc| page_alloc.counts.as_mut().is_some_and(|counts| counts.is_shared(pa)))
+}
+
+/// Give up a physical page, which returns to the allocator unless other address spaces
+/// share it.  No CPU may still have a translation of the caller's to it.
 pub fn free_physpage(pa: PhysAddr) -> Result<(), PageAllocError> {
-    PAGE_ALLOC.with(|page_alloc| page_alloc.deallocate(pa))
+    PAGE_ALLOC.with(|page_alloc| {
+        let is_last = page_alloc.counts.as_mut().is_none_or(|counts| counts.release(pa));
+        if is_last { page_alloc.bitmaps.deallocate(pa) } else { Ok(()) }
+    })
 }
 
 /// Return a tuple of (bytes used, total bytes available) based on the page allocator.
 pub fn usage_bytes() -> (usize, usize) {
-    PAGE_ALLOC.with(|page_alloc| page_alloc.usage_bytes())
+    PAGE_ALLOC.with(|page_alloc| page_alloc.bitmaps.usage_bytes())
 }
 
 #[cfg(test)]

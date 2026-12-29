@@ -202,6 +202,11 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         Ok(())
     }
 
+    /// The memory that the allocator tracks, holes and all.
+    pub fn tracked(&self) -> PhysRange {
+        PhysRange::new(self.start, self.end)
+    }
+
     /// Try to allocate the next available page.
     pub fn allocate(&mut self) -> Result<PhysAddr, PageAllocError> {
         let (first_bitmap_idx, first_byte_idx, _) = self.physaddr_as_indices(self.next_pa_to_scan);

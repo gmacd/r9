@@ -28,7 +28,7 @@ impl Args {
 
     /// The text of `args`.  A character the cut goes through is left out, and
     /// text that is not cut is kept whole.
-    pub(super) fn join(args: &[&[u8]]) -> Args {
+    pub fn join(args: &[&[u8]]) -> Args {
         let mut text = Args::new();
         for (i, arg) in args.iter().enumerate() {
             if (i > 0 && !text.push(b" ")) || !text.push(arg) {

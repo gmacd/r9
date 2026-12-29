@@ -65,14 +65,14 @@ pub(super) fn rfork_flags_ok(flags: u64) -> bool {
 /// child's message — into the caller's buffer at `buf`, a pointer, and
 /// `len` its byte length, returning the message's length; [`ERR`] when
 /// the caller has no children, the wait is interrupted, the message does not fit in the buffer, or
-/// the buffer fails the checked copy-out.  The whole buffer is checked
-/// writable before any child is collected, so a bad pointer loses nothing;
+/// the buffer fails the checked copy-out.  As much of the buffer as a message can need is
+/// checked writable before any child is collected, so a bad pointer loses nothing;
 /// a buffer that is valid but too short for the message still loses the
 /// message, as Plan 9's `await` does: the child's death is collected and
 /// the call comes back [`ERR`].
 pub(super) fn r#await(buf: u64, len: u64) -> u64 {
-    if crate::umem::check_writable(buf as usize, len as usize).is_err() {
-        return failed(crate::dev::ERR_BADADDR);
+    if let Err(err) = crate::umem::check_writable(buf as usize, (len as usize).min(AWAIT_MSG_LEN)) {
+        return failed(err);
     }
     let (pid, reason) = match crate::proc::wait(0) {
         Ok(pair) => pair,
@@ -87,7 +87,7 @@ pub(super) fn r#await(buf: u64, len: u64) -> u64 {
     }
     match crate::umem::copy_out(buf as usize, &msg[..n]) {
         Ok(()) => n as u64,
-        Err(_) => failed(crate::dev::ERR_BADADDR),
+        Err(err) => failed(err),
     }
 }
 

@@ -71,12 +71,16 @@ start:
 	// principle.
 
 	// x19: physical load offset (computed in el1)
-	// x27: DTB address (physical address)
+	// x21: stack, x22: argument and x23: Rust function for the higher half
+	// x27: DTB address (physical address), or the number of another core
+	// x28: where to go on in EL1
 	// x29: Frame pointer
 	// x30: Link register
 	mov	x27, x0			// Cache dtb pointer so we can pass to main9 later
+	adr	x28, first_core
 
-	// Only the core whose affinity is 0.0.0.0 boots; the others just hang.
+	// Only the core whose affinity is 0.0.0.0 boots; others that come here just
+	// hang.
 	// The core number is in Aff0 on a Cortex-A72 and in Aff1 on a
 	// Cortex-A76, so test every affinity field (Arm ARM DDI 0487 M.d,
 	// D24.2.137).
@@ -84,7 +88,23 @@ start:
 	ldr	x1, =MPIDR_EL1_AFF
 	tst	x0, x1
 	b.ne	dnr
+	b	to_el1
 
+// Where the firmware starts cores 1, 2 and 3, one branch each, when cpus.rs
+// asks for them.  They have no stack, and with the MMU and the caches off they
+// read memory past the caches of the others.  So until they are in the higher
+// half they read only what cpus.rs has cleaned, this file and cpu_startup, and
+// write nothing.
+.globl start_others
+start_others:
+.irp	core, 1, 2, 3
+	mov	x27, #\core
+	b	1f
+.endr
+1:	msr	DAIFSet, #0xf
+	adr	x28, other_core
+
+to_el1:
 	// Aarch64 has 4 exception levels:
 	//  EL0 - Application level
 	//  EL1 - OS
@@ -121,6 +141,13 @@ el2:	// Now in EL2, so prepare jump to EL1
 	ldr	x0, =(CNTHCTL_EL2_EL1PCTEN|CNTHCTL_EL2_EL1PCEN)
 	msr	cnthctl_el2, x0
 	msr	cntvoff_el2, xzr
+
+	// VTTBR_EL2, which the assembler doesn't know by name here.  Its VMID resets
+	// to an UNKNOWN value and tags the TLB entries of EL1 even without stage 2
+	// (Arm ARM DDI 0487 N.a, D8.16.3 and D24.2.233).  With another one a core
+	// would miss the invalidations that the others broadcast.
+	msr	S3_4_C2_C1_0, xzr
+
 	ldr	x0, =CPTR_EL2_RES1
 	msr	cptr_el2, x0
 
@@ -153,7 +180,25 @@ el1:	// In EL1
 	adr	x19, start
 	ldr	x20, =boottext_pa
 	sub	x19, x19, x20
+	br	x28
 
+other_core:
+	ldr	x20, =cpu_startup
+	ldr	x0, =(KZERO)
+	sub	x20, x20, x0
+	add	x20, x20, x19
+	ldp	x0, x1, [x20], #16
+	msr	ttbr0_el1, x0
+	msr	ttbr1_el1, x1
+	ldp	x0, x1, [x20], #16
+	msr	tcr_el1, x0
+	msr	mair_el1, x1
+	ldr	x21, [x20, x27, lsl #3]
+	mov	x22, x27
+	ldr	x23, =other_main
+	b	enable_mmu
+
+first_core:
 	// Set up the initial stack using the physical address: SP at the top
 	// of the slot, with the guard half of the slot below it unused.
 	ldr	x0, =stack
@@ -198,7 +243,22 @@ el1:	// In EL1
 	// This also completes every earlier write.
 	bl	inval_boot_data
 
-	// The instruction cache can hold lines even while it is off (D7.5.7)
+	// In the higher half, go on in main9 at the top of the same stack with
+	// its virtual address, and pass the DTB at the virtual address the kernel
+	// mappings give it: KZERO + physical address - load offset.
+	ldr	x21, =stack
+	add	x21, x21, #SLOTSZ
+	ldr	x22, =(KZERO)
+	add	x22, x22, x27
+	sub	x22, x22, x19
+	ldr	x23, =main9
+
+enable_mmu:
+	// The translation registers take effect before the TLB is flushed, which
+	// may hold anything after a reset (D8.16.1).  The instruction cache can
+	// hold lines even while it is off (D7.5.7).
+	isb
+	tlbi	vmalle1
 	ic	iallu
 	dsb	nsh
 	isb
@@ -222,22 +282,14 @@ higher_half:
 	orr	x0, x0, #TCR_EL1_EPD0
 	msr	tcr_el1, x0
 	isb
-	tlbi	vmalle1is
-	dsb	ish
+	tlbi	vmalle1
+	dsb	nsh
 	isb
 
-	// Now that the kernel is mapped, the MMU is enabled and we're in the
-	// higher half, we can set up the initial stack using the virtual address.
-	ldr	x0, =stack
-	add	x0, x0, #SLOTSZ
-	mov	sp, x0
-
-	// Jump to rust, passing the DTB at the virtual address the kernel
-	// mappings give it: KZERO + physical address - load offset.
-	ldr	x0, =(KZERO)
-	add	x0, x0, x27
-	sub	x0, x0, x19
-	bl	main9
+	// Jump to rust
+	mov	sp, x21
+	mov	x0, x22
+	blr	x23
 
 // Invalidate, to the point of coherency, everything boot writes with the MMU
 // off: the BSS, which holds the early stack, and the early page tables that

@@ -11,8 +11,9 @@ use crate::elf::{PF_R, PF_W, PF_X};
 use crate::proc::tests::load::{Part, part_bytes, program};
 use crate::proc::{ERR_CUT_SHORT, up};
 use crate::segment::UZERO;
-use crate::testalloc::{in_use, without_allocation};
+use crate::testalloc::{in_use, without_allocation_if_any};
 use crate::testspace::{self, with_free_pages};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ninep::msg::{R, T};
 use std::boxed::Box;
@@ -130,30 +131,55 @@ fn a_failed_exec_returns_to_the_caller() {
         }
         serve(conn, file, usize::MAX);
         with_free_pages(9, || refused("load: out of memory for pages"));
-        for failing in (0..).step_by(if cfg!(miri) { 8 } else { 1 }) {
-            let called = without_allocation(failing, || exec_call(page, b"/bin/f1", &[b"f1"]));
-            let Err(called) = called else {
-                assert!(failing > 5, "hardly an allocation");
-                break;
-            };
-            failed_with(called, ERR_NOMEM);
-            assert_eq!((testspace::usage(), live(conn)), (usage, 1));
-            assert_eq!(test_loaded_aspace(), Some(own));
-        }
     });
+    let failures = without_each_allocation(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
+    });
+    assert!(failures > if cfg!(miri) { 1 } else { 5 }, "hardly an allocation");
+}
+
+/// Exec `/bin/f1` in a process that `start` has made ready, once for each allocation that can
+/// fail, and return how many of them made the call fail, which left nothing behind.
+pub(super) fn without_each_allocation(start: impl Fn(&mut UserPage, &Arc<Chan>)) -> usize {
+    let (mut failures, mut is_done) = (0, false);
+    for failing in (0..).step_by(if cfg!(miri) { 8 } else { 1 }) {
+        in_a_process(|page, conn| {
+            start(page, conn);
+            let own = crate::proc::current_aspace().expect("a space");
+            crate::arch::aspace_switch(own);
+            let usage = testspace::usage();
+            let exec = || exec_call(page, b"/bin/f1", &[b"f1"]);
+            let (called, has_failed) = without_allocation_if_any(failing, exec);
+            is_done = !has_failed;
+            if let Err(called) = called {
+                failed_with(called, ERR_NOMEM);
+                assert_eq!((testspace::usage(), testspace::shared_pages()), (usage, 0));
+                assert_eq!((live(conn), test_loaded_aspace()), (1, Some(own)));
+                failures += 1;
+            }
+        });
+        if is_done {
+            break;
+        }
+    }
+    failures
 }
 
 /// Nothing the call held is held any more when the program is entered, from
 /// where the kernel's stack is never unwound: the file is clunked by then, and
-/// the heap is as it was before the call.
+/// the heap is as it was before the call but for the text of the program.
 #[test]
 fn an_exec_holds_nothing_at_the_entry() {
     in_a_process(|page, conn| {
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
         serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
         let at_entry = Rc::new(Cell::new((0, 0)));
-        let (seen, far) = (Rc::clone(&at_entry), alloc::sync::Arc::clone(conn));
-        at_test_entry(move || seen.set((in_use(), live(&far))));
+        let (seen, far) = (Rc::clone(&at_entry), Arc::clone(conn));
+        at_test_entry(move || {
+            crate::proc::end_text_for_test();
+            seen.set((in_use(), live(&far)));
+        });
         let before = (in_use(), live(conn));
         exec_call(page, b"/bin/f1", &[b"f1", b"two"]).expect("it is entered");
         assert_eq!(at_entry.get(), before, "heap bytes, files open at the server");
@@ -190,4 +216,258 @@ fn a_killed_exec_stops_loading() {
             assert_eq!(test_loaded_aspace(), Some(own));
         });
     }
+}
+
+/// What the server of [`serve_versions`] has: the version that it gives for every file, or
+/// `None` to refuse the question, what it adds to each byte of the program's segments, and
+/// the reads there were.
+pub(super) struct Versions {
+    version: Cell<Option<u32>>,
+    seed: Cell<u8>,
+    reads: Cell<usize>,
+}
+
+/// Where in the file of [`PARTS`] the bytes of the first segment start.
+const TEXT_AT: usize = 64 + 2 * 56;
+
+/// Make the server give the program of [`PARTS`] for every file, at a version, and run
+/// `before` with the number of reads before it answers one.
+pub(super) fn serve_versions(
+    conn: &Chan,
+    before: impl Fn(&Versions, usize) + 'static,
+) -> Rc<Versions> {
+    let versions =
+        Versions { version: Cell::new(Some(1)), seed: Cell::new(0), reads: Cell::new(0) };
+    let (versions, file) = (Rc::new(versions), program(UZERO, 0, &PARTS));
+    let served = Rc::clone(&versions);
+    let script = move |tag, request: &T| match *request {
+        T::Read { offset, count, .. } => {
+            before(&served, served.reads.replace(served.reads.get() + 1));
+            let seeded = |(at, byte): (usize, &u8)| {
+                if at < TEXT_AT { *byte } else { byte.wrapping_add(served.seed.get()) }
+            };
+            let from = file.len().min(offset as usize);
+            let to = file.len().min(from + count as usize);
+            let bytes: Vec<u8> = file.iter().enumerate().map(seeded).collect();
+            Some(encoded(tag, &R::Read { data: &bytes[from..to] }))
+        }
+        T::Stat { .. } => {
+            let Some(version) = served.version.get() else {
+                return Some(encoded(tag, &R::Error { name: "ask me no questions" }));
+            };
+            let qid = crate::chan::Qid { path: 1, version, ty: 0 };
+            let stat = crate::dev::record_of(crate::dev::MOUNT, qid, "f1");
+            Some(encoded(tag, &R::Stat { stat }))
+        }
+        _ => None,
+    };
+    server(conn, |server| server.script = Some(Box::new(script)));
+    versions
+}
+
+/// Exec `path` in a child of the running process, and give the child, the seed that both
+/// segments have there, and the pages of the text.
+fn exec_in_child(page: &mut UserPage, path: &[u8]) -> (usize, Option<u8>, Vec<Option<u64>>) {
+    let me = up().expect("a process");
+    let child = dispatch(RFORK, [RFPROC, 0, 0, 0, 0, 0], 0) as usize;
+    crate::proc::tests::set_running(child);
+    exec_call(page, path, &[b"f1"]).expect("it is entered");
+    let aspace = test_aspace_number(test_loaded_aspace().expect("a space is loaded"));
+    crate::proc::tests::set_running(me);
+    let seeds = [0, 1].map(|part| {
+        let (_, vaddr, len, _) = PARTS[part];
+        let (bytes, want) = (testspace::bytes(aspace, vaddr, len), part_bytes(part, len));
+        let seed = bytes[0].wrapping_sub(want[0]);
+        let is_whole = bytes.iter().zip(want).all(|(byte, want)| *byte == want.wrapping_add(seed));
+        is_whole.then_some(seed)
+    });
+    let pages = testspace::pages(aspace);
+    let text = pages.range(UZERO..DATA).map(|(_, page)| page.shared).collect();
+    (child, seeds[0].filter(|_| seeds[0] == seeds[1]), text)
+}
+
+/// The number of reads for a program that is read whole, and for one whose text is there.
+const ALL_READS: usize = 1 + 3 + 2;
+const DATA_READS: usize = 1 + 2;
+
+/// A second process that runs a file of a server has the pages of the first, and the server
+/// is asked for the data alone.  A new version is read whole, though the name that leads to
+/// it is as old as a bind before the change, and the first process keeps the old one.
+#[test]
+fn processes_share_the_text_of_a_mounted_program() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let versions = serve_versions(conn, |_, _| {});
+        assert_eq!(bind_call(page, b"/bin/f1", b"/dev/null", MREPL), 0);
+        let (first, seed, old) = exec_in_child(page, b"/bin/f1");
+        assert_eq!((seed, versions.reads.take()), (Some(0), ALL_READS));
+        let (second, seed, text) = exec_in_child(page, b"/dev/null");
+        assert_eq!((seed, versions.reads.take()), (Some(0), DATA_READS));
+        assert_eq!(text, old);
+
+        versions.version.set(Some(2));
+        versions.seed.set(1);
+        let (third, seed, new) = exec_in_child(page, b"/dev/null");
+        assert_eq!((seed, versions.reads.take()), (Some(1), ALL_READS));
+        assert!(new.iter().all(|page| page.is_some() && !old.contains(page)));
+        assert_eq!(testspace::shared_pages(), old.len() + new.len());
+
+        for child in [first, second, third] {
+            crate::proc::end_for_test(child);
+        }
+        assert_eq!(testspace::shared_pages(), 0);
+    });
+}
+
+/// A server that has no version for its files, or refuses to say, has its programs read
+/// whole each time.  They run, and the question leaves no error behind.
+#[test]
+fn a_server_without_versions_shares_no_text() {
+    for version in [Some(0), None] {
+        in_a_process(|page, conn| {
+            assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+            let versions = serve_versions(conn, |_, _| {});
+            versions.version.set(version);
+            let children = [(); 2].map(|_| {
+                let (child, seed, text) = exec_in_child(page, b"/bin/f1");
+                assert_eq!((seed, versions.reads.take()), (Some(0), ALL_READS));
+                (child, text)
+            });
+            assert_ne!(children[0].1, children[1].1);
+            for (child, _) in children {
+                let me = up().expect("a process");
+                crate::proc::tests::set_running(child);
+                assert_eq!(last_error(), b"");
+                crate::proc::tests::set_running(me);
+                crate::proc::end_for_test(child);
+            }
+        });
+    }
+}
+
+/// A file that changes while the data for a text that was there is read is read again from
+/// the start, and the program that runs is the new one, all of it.
+#[test]
+fn an_exec_starts_again_when_the_file_changes() {
+    for changes_in in 0..DATA_READS {
+        in_a_process(|page, conn| {
+            assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+            let versions = serve_versions(conn, move |versions, reads| {
+                if reads == ALL_READS + changes_in {
+                    versions.version.set(Some(2));
+                    versions.seed.set(1);
+                }
+            });
+            let (first, _, old) = exec_in_child(page, b"/bin/f1");
+            let (second, seed, new) = exec_in_child(page, b"/bin/f1");
+            assert_eq!(versions.reads.take(), ALL_READS + DATA_READS + ALL_READS);
+            assert_eq!((seed, live(conn)), (Some(1), 1));
+            assert!(new.iter().all(|page| page.is_some() && !old.contains(page)));
+            crate::proc::end_for_test(second);
+            crate::proc::end_for_test(first);
+        });
+    }
+}
+
+/// A process that runs a program and execs it again has the text it had, and lets go of it
+/// for that of another.
+#[test]
+fn an_exec_gives_up_the_text_it_had() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let versions = serve_versions(conn, |_, _| {});
+        let segments = crate::proc::segments_for_test();
+        let mut exec = |reads| {
+            crate::proc::set_segments_for_test(segments);
+            exec_call(page, b"/bin/f1", &[b"f1"]).expect("it is entered");
+            assert_eq!(versions.reads.take(), reads);
+            let aspace = test_aspace_number(test_loaded_aspace().expect("a space is loaded"));
+            let text = testspace::bytes(aspace, UZERO, 1)[0];
+            assert_eq!(testspace::shared_pages(), (3 * MESSAGE).div_ceil(4096));
+            text.wrapping_sub(part_bytes(0, 1)[0])
+        };
+        assert_eq!([exec(ALL_READS), exec(DATA_READS)], [0, 0]);
+        versions.version.set(Some(2));
+        versions.seed.set(1);
+        assert_eq!([exec(ALL_READS), exec(DATA_READS)], [1, 1]);
+    });
+}
+
+/// A child has a hold of its own on the text, which it runs on when its parent has gone on to
+/// another program and nobody else has the old one.
+#[test]
+fn a_child_keeps_the_text_that_its_parent_gives_up() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let versions = serve_versions(conn, |_, _| {});
+        let segments = crate::proc::segments_for_test();
+        let exec = |page: &mut UserPage| {
+            crate::proc::set_segments_for_test(segments);
+            exec_call(page, b"/bin/f1", &[b"f1"]).expect("it is entered");
+            test_aspace_number(test_loaded_aspace().expect("a space is loaded"))
+        };
+        let parent = exec(page);
+        let pages = testspace::shared_pages();
+        let child = dispatch(RFORK, [RFPROC, 0, 0, 0, 0, 0], 0) as usize;
+        let me = up().expect("a process");
+        crate::proc::tests::set_running(child);
+        let aspace = crate::proc::current_aspace().expect("a child has a space");
+        crate::proc::tests::set_running(me);
+        assert_eq!(testspace::shared_pages(), pages);
+
+        versions.version.set(Some(2));
+        versions.seed.set(1);
+        assert_ne!(exec(page), parent);
+        assert_eq!(testspace::shared_pages(), 2 * pages);
+        let len = PARTS[0].2;
+        assert_eq!(testspace::bytes(test_aspace_number(aspace), UZERO, len), part_bytes(0, len));
+        crate::proc::end_for_test(child);
+        assert_eq!(testspace::shared_pages(), pages);
+    });
+}
+
+/// An exec whose file changes again while it reads the new version ends there, and the last
+/// of its loads takes no text and offers none, though another process runs what the file held
+/// when that load began.
+#[test]
+fn a_second_change_does_not_start_an_exec_again() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let versions = serve_versions(conn, |versions, reads| {
+            if reads == 2 * ALL_READS + 1 {
+                versions.version.set(Some(2));
+            } else if reads == 2 * ALL_READS + DATA_READS + 1 {
+                versions.version.set(Some(3));
+            }
+        });
+        versions.version.set(Some(2));
+        let (new, ..) = exec_in_child(page, b"/bin/f1");
+        versions.version.set(Some(1));
+        let (old, ..) = exec_in_child(page, b"/bin/f1");
+        let pages = testspace::shared_pages();
+        let (third, seed, _) = exec_in_child(page, b"/bin/f1");
+        assert_eq!((seed, live(conn)), (Some(0), 1));
+        assert_eq!(versions.reads.take(), 3 * ALL_READS + DATA_READS);
+        assert_eq!(testspace::shared_pages(), pages / 2 * 3);
+        for child in [third, old, new] {
+            crate::proc::end_for_test(child);
+        }
+    });
+}
+
+/// Files that two mounts have share no text, though their servers give them the same qid.
+#[test]
+fn programs_of_two_mounts_share_no_text() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let versions = serve_versions(conn, |_, _| {});
+        assert_eq!(mount_call(page, 0, b"/dev", MREPL, b""), 0);
+        let (first, _, one) = exec_in_child(page, b"/bin/f1");
+        versions.seed.set(1);
+        let (second, seed, other) = exec_in_child(page, b"/dev/f1");
+        assert_eq!((seed, versions.reads.take()), (Some(1), 2 * ALL_READS));
+        assert!(other.iter().all(|page| page.is_some() && !one.contains(page)));
+        crate::proc::end_for_test(second);
+        crate::proc::end_for_test(first);
+    });
 }

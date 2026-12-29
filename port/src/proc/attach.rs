@@ -7,6 +7,7 @@
 //! What it has attached is a list in the heap, with room for all of it from the first
 //! attach on, so that the holds of the table lock that change it allocate nothing.
 
+use super::text::Hold;
 use super::*;
 use crate::arch::{aspace_free, aspace_switch};
 use crate::dev::{ERR_BADADDR, ERR_NOMEM};
@@ -124,15 +125,19 @@ pub fn detach(addr: usize) -> crate::Result<()> {
     Ok(())
 }
 
-/// Unmap all shared memory from the process `pid`, which is ending.
+/// Unmap all shared memory from the process `pid`, which is ending and so runs its program
+/// no more, and the text of that program, and let go of them.
 pub(super) fn detach_all(pid: Pid) {
-    let (attached, aspace) = with_table(|table| {
+    let (attached, text, aspace) = with_table(|table| {
         let idx = table.slot_of(pid).expect("detach_all: process has no slot");
         let proc = &mut table.procs[idx];
-        (core::mem::take(&mut proc.attached), proc.aspace)
+        (core::mem::take(&mut proc.attached), proc.text.take(), proc.aspace)
     });
     if let Some(aspace) = aspace {
         unmap_all(attached, aspace);
+        if let Some(text) = text {
+            text.unmap(aspace);
+        }
     }
 }
 
@@ -143,26 +148,30 @@ fn unmap_all(attached: Vec<Attached>, aspace: AddrSpace) {
     }
 }
 
-/// What a process had before an exec: its address space, and what is attached there.
+/// What a process had before an exec: its address space, what is attached there, and its text.
 #[must_use]
 pub struct Replaced {
     aspace: AddrSpace,
     attached: Vec<Attached>,
+    text: Option<Hold>,
 }
 
 impl Replaced {
-    pub(super) fn new(aspace: AddrSpace, attached: Vec<Attached>) -> Replaced {
-        Replaced { aspace, attached }
+    pub(super) fn new(aspace: AddrSpace, attached: Vec<Attached>, text: Option<Hold>) -> Replaced {
+        Replaced { aspace, attached, text }
     }
 }
 
-/// Free the address space `old`, once what was attached there is unmapped.
+/// Free the address space `old`, once what was attached there is unmapped, and then let go of
+/// its text.
 pub fn free_replaced(old: Replaced) {
     unmap_all(old.attached, old.aspace);
     aspace_free(old.aspace);
+    drop(old.text);
 }
 
-/// Free `child`, the space of a fork that has failed, where [`share`] mapped `attached`.
+/// Free `child`, the space of a fork that has failed, where [`share`] mapped `attached`.  The
+/// caller lets go of its text after that.
 pub(super) fn discard_child(attached: Vec<Attached>, child: AddrSpace) {
     unmap_all(attached, child);
     discard_aspace(child);

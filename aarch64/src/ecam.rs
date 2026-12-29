@@ -439,7 +439,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::rc::Rc;
 
-    static VIRT_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test7.dtb");
+    static VIRT_DTB: &[u8] = include_bytes!("../../port/lib/test/fdt/test9.dtb");
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
 

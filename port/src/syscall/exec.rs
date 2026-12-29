@@ -2,7 +2,8 @@ use super::file::{copy_path, on_raw_path};
 use super::*;
 use crate::chan::Chan;
 use crate::dev::PATH_MAX;
-use crate::proc::{Image, MAX_ARGS};
+use crate::proc::text::Edition;
+use crate::proc::{ERR_CHANGED, Image, MAX_ARGS};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -33,6 +34,8 @@ struct Program {
     chan: Arc<Chan>,
     start: [u8; LINE_MAX],
     len: usize,
+    /// What the file held when it had been opened and nothing of it read.
+    edition: Option<Edition>,
 }
 
 impl Image for Program {
@@ -48,6 +51,10 @@ impl Image for Program {
             None => crate::dev::read(&self.chan, offset, buf),
         }
     }
+
+    fn edition(&self) -> Option<Edition> {
+        Edition::of(&self.chan)
+    }
 }
 
 impl Program {
@@ -59,7 +66,8 @@ impl Program {
     fn open(path: &[u8]) -> crate::Result<Box<Program>> {
         let chan = on_raw_path(path, |ns, path| crate::namespace::lookup(ns, path, true))?;
         let chan = crate::dev::open(chan, OEXEC)?;
-        let program = Program { chan, start: [0; LINE_MAX], len: 0 };
+        let edition = Edition::of(&chan);
+        let program = Program { chan, start: [0; LINE_MAX], len: 0, edition };
         let mut program = Box::try_new(program).map_err(|_| crate::dev::ERR_NOMEM)?;
         while program.len < LINE_MAX {
             let room = &mut program.start[program.len..];
@@ -123,11 +131,20 @@ impl Program {
 /// program's arguments are its name and the argument in the line, both as they are
 /// there, `path` as it was given, and then the caller's without the first, and the
 /// limits are for these.  The process takes the script's name.
+///
+/// The text comes from a process that runs the same file, when there is one, as
+/// [`text`](crate::proc::text) says.  When the file changes meanwhile the call starts again
+/// and reads all of it.
 pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     if argc > MAX_ARGS as u64 {
         return failed(ERR_MANYARGS);
     }
-    let (loaded, chan) = match load_path(path, len, argv, argc as usize) {
+    let load = |shares| load_path(path, len, argv, argc as usize, shares);
+    let loaded = match load(true) {
+        Err(ERR_CHANGED) => load(false),
+        loaded => loaded,
+    };
+    let (loaded, chan) = match loaded {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
     };
@@ -136,7 +153,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
         (loaded.entry, loaded.sp, loaded.argc, loaded.argv);
     let name = crate::devroot::last_component(chan.name());
     let Some(fdg) = crate::proc::current_fds() else {
-        crate::proc::discard_aspace(aspace);
+        loaded.discard();
         return failed(crate::dev::ERR_BADFD);
     };
     fdg.close_on_exec();
@@ -155,26 +172,29 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
 }
 
 /// Load the file the path at `path`, a pointer, and `len` its byte length names, or
-/// its interpreter, and give the Chan of the file with what was loaded.
+/// its interpreter, and give the Chan of the file with what was loaded.  Its text is shared
+/// with others only when `shares` says so: a load that took one and fails with
+/// [`ERR_CHANGED`] is made again without.
 #[inline(never)]
 fn load_path(
     path: u64,
     len: u64,
     argv: u64,
     argc: usize,
+    shares: bool,
 ) -> crate::Result<(crate::proc::Loaded, Arc<Chan>)> {
     let mut raw = [0u8; PATH_MAX];
     let path = copy_path(path, len, &mut raw)?;
     let file = Program::open(path)?;
     let loaded = match file.interpreter()? {
-        None => load_exec(&file, core::iter::empty(), argv, argc)?,
+        None => load_exec(&file, core::iter::empty(), argv, argc, shares)?,
         Some((name, arg)) => {
             let interpreter = Program::open(name)?;
             if interpreter.start().starts_with(SCRIPT_MARK) {
                 return Err(ERR_BADHEADER);
             }
             let first = [Some(name), arg, Some(path)].into_iter().flatten();
-            load_exec(&interpreter, first, argv, argc)?
+            load_exec(&interpreter, first, argv, argc, shares)?
         }
     };
     Ok((loaded, Arc::clone(&file.chan)))
@@ -191,6 +211,7 @@ fn load_exec<'a>(
     first: impl Iterator<Item = &'a [u8]> + Clone,
     argv: u64,
     argc: usize,
+    shares: bool,
 ) -> crate::Result<crate::proc::Loaded> {
     let before = first.clone().count();
     let given = before.min(1).min(argc)..argc;
@@ -219,7 +240,7 @@ fn load_exec<'a>(
         args.push(arg);
         rest = after;
     }
-    crate::proc::load_image(file, &args)
+    crate::proc::load_image(file, file.edition.filter(|_| shares), &args)
 }
 
 /// The length of argument `i` in the copied pair bytes: the second u64 of

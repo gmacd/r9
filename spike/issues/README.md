@@ -42,17 +42,17 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-4 | User programs cannot use FP or SIMD | done |
 | S-5 | exec reads the whole program into one static buffer | done |
 | S-6 | A killed process that is asleep stays asleep | done (M6-T1) |
-| S-7 | rfork copies the address space with interrupts masked | unassigned |
+| S-7 | rfork copies the address space with interrupts masked | done (M8-T1) |
 | S-9 | Timing windows in self-tests can fail on a stalled host | done |
 | S-10 | The flat kernel image seems to carry .bss as file bytes | unassigned |
-| S-14 | QLock releases its lock before sched: unsafe on several CPUs | M9 |
+| S-14 | QLock releases its lock before sched: unsafe on several CPUs | done (M8-T3) |
 | S-15 | A removed mount point strands its mount | unassigned |
 | S-16 | The srv table is global with no owners | unassigned |
 | S-17 | proc and srv files have no owner or mode | unassigned |
 | S-18 | rfork and the boot name space use most of a kernel stack | done |
 | S-19 | What the mount device does not do | M6 |
 | S-20 | Large address spaces mask interrupts, and cannot fork | unassigned |
-| S-21 | Program text is not shared | unassigned |
+| S-21 | Program text is not shared | done (M8-T2) |
 | S-22 | No exclusive create | unassigned |
 | S-23 | A kernel device's stat has no device letter and no permissions | done |
 | S-24 | A write tried again after a handled note: shared offsets, and a server saying `interrupted` | unassigned |
@@ -62,3 +62,8 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-28 | Left in rc and init: a note just before a read is seen a line late; two ^C within 10 ms count as one; init's failed fork and wait paths are untested | unassigned |
 | S-29 | diskfs at size: mkfs, mount, check and create cost at hundreds of GB; stack figures unguarded; one flush an operation | open |
 | S-30 | Left in the virtio disk driver: a broken device holds its callers; a late failure keeps a disk place | open |
+| S-32 | A failed write to diskfs can change a file and not its version, which shared text relies on | done (M7-T7) |
+| S-34 | A raspi4b boot stops at a typed key, once in 40 boots | done: the keys were read by a grep |
+| S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | open |
+| S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |
+| S-37 | Each interrupt from user mode takes the lock of the process table | open |

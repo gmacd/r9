@@ -1,0 +1,214 @@
+# r9 on four cores: the audit
+
+What was written before four cores ran processes, read again for them (M8-T7). Read the order
+of the locks before you add one.
+
+## The order of the locks
+
+Two kinds:
+
+- **Sleeping** (`QLock`): the process sleeps while it waits, and may sleep while it holds it.
+- **Spinning** (`IrqLock`): interrupts are off while it is held. Nothing sleeps under one.
+
+The rules:
+
+1. A sleeping lock is never taken with a spinning one held. A spinning one may be taken in a sleeping one.
+2. Take a spinning lock only if it is to the right of all that you hold.
+3. A leaf takes nothing inside. Use `with_leaf`: in a host test of `port` it panics when another lock is taken in it.
+4. Drop a `Chan`, a group or a `Vec` of them after the hold, not in it: its close may sleep.
+5. Wake after the hold. `wakeup` takes the process table.
+6. The condition of a sleep runs with the process table held. It may take only locks under which
+   nobody takes the table or wakes anyone.
+7. What an interrupt handler takes must be an `IrqLock`. No handler takes a `QLock`.
+8. Add no lock that every CPU takes at each tick or interrupt. The locks hand over in order, so when the host of an
+   emulator has stopped the CPU whose turn it is, all others wait for it. `procs` is such a lock still: an interrupt
+   from user mode takes it, an idle CPU after each tick, and CPU 0 to wake sleepers (S-37).
+
+| First | Then, inside it |
+|---|---|
+| `qlock` (the inside of each `QLock`) | `procs` |
+| `procs` | in a condition: `pipe`, `session`, `input`, `virtio-blk`, `sd events` |
+| `procs` | in the making of a process: `kstack_slots`, `kstack_stacks`, `kernel_pagetable`, `page_alloc` |
+| `session` | `fid` |
+| `srv` | `chan` |
+| `fd`, `ns` | the same lock of a new copy, which nobody else has yet |
+| `as_roots` | `page_alloc` |
+| `kernel_pagetable` | `page_alloc` |
+| `rp1` | `gic`; `cons`, when it prints |
+| any | `global_alloc`, by an allocation; `cons`, by a print. Neither takes another |
+
+Each goes from the left to the right only, so there is no cycle. A panic prints with any lock held: it takes
+`cons` by force after a wait that ends.
+
+Sleeping locks inside each other:
+
+| First | Then |
+|---|---|
+| `writing` of a disk | `turn` of its driver |
+| `vars` of an environment | `vars` of its new copy |
+| `starting` of a session | the pipe's `readers` and `writers` |
+| `writing` of a session | the pipe's `readers` and `writers` |
+| `listing` of a file | `writing` of its session |
+| `reading` of a Chan | what its device takes |
+
+## Every spinning lock
+
+"IRQ" says whether an interrupt handler takes it. None is held for longer than it says.
+
+| Lock | Guards | IRQ | Longest hold |
+|---|---|---|---|
+| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack |
+| `texts` | the table of shared texts | no | a walk; leaf |
+| `input` | the console's line and its echo | yes | one byte or character; leaf |
+| `cons` | the UART's output | yes | one print, at the speed of the line |
+| `boot` | the slice of the archive | no | a copy of the slice; leaf |
+| `srv`, `segments`, `mnt` | tables of names | no | a walk |
+| `session`, `fid` | tags and clunks of a 9P session | no | a walk of the tags |
+| `pipe` | one pipe's state and rings | no | a copy of 8 KiB or less; leaf |
+| `fd`, `ns` | a descriptor group, a mount table | no | a copy of the table |
+| `chan` | a Chan's state | no | a few fields; leaf |
+| `watchdog` | the countdown and its registers | no | a few registers |
+| `virtio-blk`, `sd events` | what a disk has said | yes | a walk of the slots; leaves |
+| `disk partitions` | a disk's partitions | no | a walk |
+| `global_alloc` | the kernel heap | none does yet, but it may | a walk of the large free blocks; a copy in `realloc` |
+| `page_alloc` | the bitmaps, and how many share a page | no | a walk of the bitmap |
+| `kernel_pagetable` | the kernel's page tables | no | the map of a stack or a device |
+| `kstack_slots`, `kstack_stacks` | kernel stacks | no | a few words |
+| `as_roots` | the root of each space | no | the clear of a page |
+| `fork_states` | registers for a child | no | a copy; leaf |
+| `gic` | the enabling of an interrupt, with its handler | no | a few registers |
+| `rp1` | interrupts of the RP1 | yes | a few registers |
+| `selftest` | a self-test's note | no | leaf |
+
+`MAILBOX` is the only plain `Lock`. Only boot asks the mailbox, on CPU 0 and not from a handler, so nobody waits
+for it and leaving interrupts on is right. It is held for a whole exchange, which has no limit. If a process or a
+handler is ever to ask, it needs a lock that sleeps, and a limit.
+
+## Every sleeping lock
+
+| Lock | One at a time |
+|---|---|
+| `READERS` | reads of the console |
+| `WRITERS` | writes to the console by processes |
+| `reading` of a Chan or a union | reads that move its offset |
+| `readers`, `writers` of a pipe | reads and writes of one direction, so a write stays whole |
+| `starting`, `writing` of a session | the exchange of versions; a request that takes its tag and is sent |
+| `listing` of a mounted file | reads of a directory |
+| `vars` | an environment group |
+| `Framebuffer` | flips and draws |
+| `writing` of a disk, `turn` of a driver | writes to its table; a request when the device has room for one |
+
+## No lock
+
+| What | Why it is right |
+|---|---|
+| `Once` values: `REGS`, `CONSOLE`, `SCREEN`, `DISPLAY`, `WATCHDOG`, `CARD`, `DEVICES`, `BUS`, `CONDUIT`, `RESET` | written once, with release, and read with acquire |
+| `FATAL` | who panicked first, and what each CPU does. Each side writes its own and then reads the other's, which only `SeqCst` makes right |
+| `is_live` of the SD controller | set once, with release, and read with acquire |
+| the temporary page of each CPU | used with interrupts off |
+| `MACHES`, `LOADED_USER_ROOTS`, `TICKS`, `EMERGENCY_STACKS` | one for each CPU, and used with interrupts off. `preempt_due` is set by others too, under `procs` |
+| `CONTEXTS` | the CPU that has the process; it goes on through `procs` |
+| `Cons::uart`, `EARLY_UART`, `LOAD_OFFSET` | written before the others start |
+| `STARTUP`, `AFFINITIES`, `CONTROLS` | CPU 0 writes them before it calls the CPU that reads |
+| `ARRIVALS`, `ALL_HERE`, `MAY_RUN` | release and acquire |
+| `HANDLERS` | each set once, before its interrupt can be raised. The handler is looked up by the ID that the CPU has read, so after it |
+| `INTERFACES` | each CPU writes its own before it is ever marked idle, and is called only after |
+| `RINGS` | the lock of the pipe |
+| `NEXT_PATH`, `NEXT_INSTANCE`, `NEXT_NUMBER`, `next_fid`, `next_free_device_va` | a number is only to be new, so one atomic step is enough |
+| the reset keys | a load and a store: each source has its own, and one call at a time |
+| `Rendez` | touched only under `procs`, but for `is_sleeping`, which is for self-tests |
+| `DISPLAY.taken`, `FLIPPED` | one flip at a time, by the lock of the framebuffer; release and acquire |
+| riscv64 and x86-64 `static mut` | one CPU runs there |
+| user programs | a process has one thread; what forks share is a segment, used with atomics |
+
+`unsafe impl Send` or `Sync`:
+
+| For | Why |
+|---|---|
+| `Lock`, `QLock` | one holder at a time |
+| `Once` | written once |
+| `Ring` | used under the pipe's lock |
+| `QuickFit` | only behind its lock |
+| `SleepPoint`, `Entry` of a session | a pointer that is used under `procs`, or only compared |
+
+## `Relaxed`
+
+| Where | Enough, because |
+|---|---|
+| `mach`, `sleep`, `sched`, `proc` | read and written under `procs`, or by its own CPU with interrupts off |
+| `devmnt`: `msize` | every mount goes through the lock `starting`, under which it is set |
+| `devmnt`: `iounit` | set before the file is handed on, by a lock |
+| `allocator`: cursor, `used` | the cursor is under the lock; `used` is exact when all is quiet, which is when it is looked at |
+| `cpus`, `kmem`, `timer`: `FREQ`, `PERIOD`; `watchdog` | set by CPU 0 before the others start |
+| `gic`: `INTERFACES`; `timer`: `TICKS` | see above; one for each CPU |
+| `mcslock`: a failed exchange | the load after it is an acquire |
+| `cons`: `EPOCH`; `devcons`: raw mode | one value that orders nothing else |
+| `devcons`: `seized_by` | a CPU looks only for its own number, which only it writes |
+| `display`: `taken` | a `dsb` follows |
+| the numbers that are only to be new, `told_of_*`, `fatal::is_again` | nothing else hangs on them |
+| self-tests | flags, and sums that are read after all have ended |
+
+Two CPUs that write to one device: a lock, or the switch of a process, is enough to have the writes arrive in
+order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that takes `write32_and_wait`.
+
+## Two holds, where the second acts on what the first saw
+
+| Where | Why it is right |
+|---|---|
+| `dup` | the first hold gives a reference to the Chan, not the slot, and the second finds its slot itself |
+| `bind`, `unmount` | the place is found and changed in one hold |
+| `create`: a file is looked for and then made | when another made it since, that one is opened |
+| `remove` with a mount on the file | a bind that comes in between is not held off. It says so, as in Plan 9 |
+| `/proc`: a pid is looked up at each read and write | pids are not used again, so it is that process or none |
+| `#s`, `#g`: made in one hold, filled in the next | the number is not used again, and the second looks for it |
+| segments of a process | only the process itself changes them |
+| a write at the Chan's own offset: the range is taken, then given back if the write is short | **wrong**, and older than M8: another may have written the next range, and the write after that goes over it. S-24 |
+| a text is looked for, read, then offered | `offer` looks again |
+| a 9P session is made, then put in the table | the one that is there already wins, and the new one is dropped |
+| pipes: look, then sleep | the condition looks again under `procs` |
+| mounts: a tag is taken, then the message sent | `writing` is held over both |
+| `is_physpage_shared`, then written | nobody else can add a share of a page that only one space has |
+| a disk's partition: opened, written, removed | each in one hold, by a number that is not used again |
+
+## The drivers
+
+- **All device interrupts go to CPU 0.** So a handler never runs twice at once, but it does run beside a process
+  on another CPU: what they share needs an `IrqLock`.
+- **PCIe**: after boot only read. The one register that selects a device is always given the same value.
+- **RP1**: all under `rp1`. The handler of a device runs with it released, and the source is looked at again after.
+  A source that was disabled can't be enabled again.
+- **Display**: one flip at a time. If a flip gives up after 100 ms while the handler is held up, the next one may
+  hear of the flip before it, a frame early. No memory is at risk.
+- **`gic::mask`** keeps the handler, as an interrupt may be on its way. No handler is ever taken back.
+
+## What was wrong
+
+| Fault | Fix | What notices |
+|---|---|---|
+| The kernel heap gave a large block out twice, or lost all large free blocks. One CPU is enough | `QuickFit::unlink` keeps the head of the list | two host tests; the memory self-test |
+| The same in the heap's table of allocated blocks, where a free could walk a loop for good with the lock held | the same | a host test; the memory self-test, by a hang |
+| Each interrupt on each CPU took the `gic` lock. On an overloaded host QEMU's CPUs then did little but hand it over, for up to 3 s | `irq` looks the handler up without a lock | a stress run, once in 200 boots |
+| ^T ^T r could wait for good while other CPUs print | `flush` has a limit | a host test |
+
+## The merge of M13 and M14
+
+- **The console has two sources**, the UART's handler and the process that writes `/dev/kbdin`, and they may run at once.
+  Each edits the line in a hold of `input`. One of them owns the echo, writes it, and then wakes the reader and sends the
+  note for both. Nothing is read while the echo has an owner. Each source has its own reset keys.
+  The price: while the keyboard's process is preempted as the owner, a line and a ^C from the UART wait for it.
+- **A panic** stops the other CPUs, prints, and then halts the USB controllers and the sound's DMA. That takes no lock.
+  The sound's handler starts its DMA channel again, but it has ended or its CPU has stopped by then.
+- **Memory for devices** of USB and of the sound is allocated before the other CPUs start.
+- **At the halt** all processes have ended before the check that nobody holds a USB device.
+- What a handler shares with a process is under an `IrqLock` in both; the wake comes after the hold.
+
+## Self-tests on all cores
+
+| Test | Uses at once |
+|---|---|
+| `memory` | the heap, with small and large blocks, and pages, each its own |
+| `crowd` | processes, copies on write, a segment; then one descriptor group, one name space, a server that is mounted, one pipe and many |
+| in `user` | a process is killed, and is all gone after the wait before a leak check |
+| in boot | no other CPU schedules before it may |
+
+Not one looks at a time. None sees a missing barrier: QEMU on x86 hides those.
