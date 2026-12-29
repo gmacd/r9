@@ -80,6 +80,9 @@ const POST: &str = "initdisk";
 /// The partition that is all of a disk.
 const WHOLE: &str = "data";
 
+/// The partition that has the files of the machine's firmware, and no file system of r9's.
+const FIRMWARE: &str = "boot";
+
 /// How long the servers of disks have to end at a halt, in nanoseconds.  That is far more than
 /// one needs, as a server that is killed at work leaves a disk to repair.
 const SERVER_LIMIT: i64 = 15_000_000_000;
@@ -238,7 +241,7 @@ fn partitions() -> Result<Vec<String>, Error> {
 }
 
 /// Give the kernel the partition table of the disk whose directory is `dir`, and return its
-/// partitions, or all of the disk when it has no table.  When the table can't be read there
+/// partitions but [`FIRMWARE`], or all of the disk when it has no table.  When the table can't be read there
 /// may be partitions all the same.  Then to repair the whole disk could destroy them, so that is
 /// an error.
 fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
@@ -249,8 +252,11 @@ fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
     }
     let names = Dir::open(dir)?.read_all()?.into_iter().map(|file| file.name);
     let is_part = |name: &String| ![WHOLE, "ctl"].contains(&&name[..]);
-    let files: Vec<_> = names.filter(is_part).map(|name| format!("{dir}/{name}")).collect();
-    Ok(if files.is_empty() { alloc::vec![data] } else { files })
+    let parts: Vec<_> = names.filter(is_part).collect();
+    if parts.is_empty() {
+        return Ok(alloc::vec![data]);
+    }
+    Ok(parts.iter().filter(|name| *name != FIRMWARE).map(|name| format!("{dir}/{name}")).collect())
 }
 
 /// Make the user's home on the disk, if it isn't there.  Something else of its name is an

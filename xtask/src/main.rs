@@ -20,6 +20,7 @@ mod cuts;
 mod disk;
 mod doom;
 mod expect;
+mod fat;
 mod frames;
 mod gdb;
 mod serve;
@@ -376,6 +377,7 @@ fn main() {
             clap::arg!(-r --repair "Repair what can be repaired"),
             clap::arg!(<image> "The image").value_parser(clap::value_parser!(PathBuf)),
         ]))
+        .subcommand(image_command())
         .subcommand(cuts_command())
         .subcommand(stop_check_command())
         .subcommand(netboot_command())
@@ -422,6 +424,7 @@ fn main() {
             disk::fsck(image, m.get_flag("repair"), &mut io::stdout())
                 .map(|summary| println!("{summary}"))
         }
+        Some(("image", m)) => make_card(m),
         Some(("cuts", m)) => {
             let path = |name| m.get_one::<PathBuf>(name).unwrap().as_path();
             let text = |name| m.get_one::<String>(name).unwrap().as_str();
@@ -467,6 +470,22 @@ fn netboot_command() -> clap::Command {
             clap::arg!(--verbose "Print commands"),
         ])
         .args(serve::args())
+}
+
+fn image_command() -> clap::Command {
+    clap::Command::new("image")
+        .about("Builds r9 and makes the image of an SD card that a Raspberry Pi 500 starts from")
+        .args(&[
+            clap::arg!(--release "Build a release version").conflicts_with("debug"),
+            clap::arg!(--debug "Build a debug version").conflicts_with("release"),
+            clap::arg!(--size <size> "Its size in bytes, or with a K, M or G")
+                .default_value("512M"),
+            doom_arg(),
+            clap::arg!(--"header-uart" "Put the console on the 40-pin header's UART (GPIO 14/15)"),
+            clap::arg!(--verbose "Print commands"),
+            clap::arg!([image] "The file to make (default: target/r9-sd.img)")
+                .value_parser(clap::value_parser!(PathBuf)),
+        ])
 }
 
 /// The option that puts Doom into the boot archive.
@@ -1208,6 +1227,38 @@ impl NetbootStep {
         println!("  2. Add --uart <device> to see the console, and power on the Pi.");
         Ok(())
     }
+}
+
+/// Build r9 with only what starts it in memory, and make the image of a card with the rest.
+fn make_card(matches: &clap::ArgMatches) -> Result<()> {
+    let (arch, profile) = (Arch::Aarch64, Profile::from(matches));
+    let verbose = verbose(matches);
+    BuildStep {
+        arch,
+        config: load_config(arch, matches),
+        profile,
+        doom: matches.get_one::<PathBuf>("doom").cloned(),
+        is_core: true,
+        verbose,
+    }
+    .run()?;
+    DistStep { arch, profile, verbose }.run()?;
+
+    let read = |path: PathBuf| fs::read(&path).map_err(|err| format!("{}: {err}", path.display()));
+    let kernel = format!("target/{}/{}/aarch64-qemu.gz", arch.target(), profile.dir());
+    let kernel = read(workspace().join(kernel))?;
+    let dtb = read(workspace().join("aarch64/lib").join(NETBOOT_DTB))?;
+    let config = NetbootStep::config_txt();
+    let mut boot =
+        vec![("config.txt", config.as_bytes()), (NETBOOT_DTB, &dtb), (NETBOOT_KERNEL, &kernel)];
+    if matches.get_flag("header-uart") {
+        boot.push((NETBOOT_CMDLINE, HEADER_UART_CMDLINE.as_bytes()));
+    }
+    let image = matches.get_one::<PathBuf>("image").cloned();
+    let image = image.unwrap_or_else(|| workspace().join("target/r9-sd.img"));
+    let size = matches.get_one::<String>("size").unwrap();
+    println!("{}", disk::card(&image, size, &boot, &workspace().join(CARD))?);
+    Ok(())
 }
 
 struct ExpandStep {
