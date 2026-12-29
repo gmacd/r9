@@ -15,6 +15,7 @@ mod config;
 mod cross;
 mod cuts;
 mod disk;
+mod doom;
 mod expect;
 mod frames;
 mod serve;
@@ -212,6 +213,7 @@ fn qemu_commands() -> [clap::Command; 2] {
                 .value_parser(clap::builder::EnumValueParser::<Machine>::new())
                 .default_value("virt"),
             clap::arg!(--disk <file> "Raw disk image, on raspi4b the SD card, of a size that is a power of two"),
+            doom_arg(),
             clap::arg!(--gdb "Wait for gdb connection on start"),
             clap::arg!(--kvm "Run with KVM"),
             clap::arg!(--verbose "Print commands"),
@@ -294,6 +296,7 @@ fn main() {
                 clap::arg!(--config <name> "Configuration")
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
                     .default_value("default"),
+                doom_arg(),
                 clap::arg!(--verbose "Print commands"),
             ]),
         )
@@ -419,10 +422,17 @@ fn netboot_command() -> clap::Command {
                 .default_value("default"),
             clap::arg!(--dir <path> "TFTP root directory (default: target/netboot)")
                 .value_parser(clap::value_parser!(PathBuf)),
+            doom_arg(),
             clap::arg!(--"header-uart" "Put the console on the 40-pin header's UART (GPIO 14/15)"),
             clap::arg!(--verbose "Print commands"),
         ])
         .args(serve::args())
+}
+
+/// The option that puts Doom into the boot archive.
+fn doom_arg() -> clap::Arg {
+    clap::arg!(--doom <wad> "Fetch and build Doom, and put it and this game into the boot archive")
+        .value_parser(clap::value_parser!(PathBuf))
 }
 
 fn env_or(var: &str, default: &str) -> String {
@@ -484,6 +494,7 @@ struct BuildStep {
     arch: Arch,
     config: Configuration,
     profile: Profile,
+    doom: Option<PathBuf>,
     verbose: bool,
 }
 
@@ -492,13 +503,17 @@ impl BuildStep {
         let arch = Arch::from(matches);
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
+        let doom = matches.try_get_one("doom").ok().flatten().cloned();
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, verbose }
+        Self { arch, config, profile, doom, verbose }
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, self.verbose)?;
+        if self.doom.is_some() && self.arch != Arch::Aarch64 {
+            return Err("only aarch64 has programs: pass --arch aarch64".into());
+        }
+        build_user(self.arch, self.profile, self.doom.as_deref(), self.verbose)?;
 
         let mut cmd = Command::new(cargo());
         cmd.arg("build");
@@ -545,30 +560,16 @@ const USER_TARGET: &str = "aarch64-unknown-none";
 /// caps the segment alignment at the 4 KiB page: lld's aarch64 default
 /// of 64 KiB pads the files out to the segment alignment, leaving the
 /// embedded image many times the size of the segments it loads.
-fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
+fn build_user(arch: Arch, profile: Profile, doom: Option<&Path>, verbose: bool) -> Result<()> {
     if arch != Arch::Aarch64 {
         return Ok(());
     }
+    let game = doom.map(doom::game).transpose()?;
 
-    let mut cmd = Command::new(cargo());
-    cmd.arg("build");
-    cmd.arg("--manifest-path").arg("user/Cargo.toml");
-    cmd.arg("--target").arg(USER_TARGET);
-    cmd.arg("-Z").arg("build-std=core,alloc");
-    cmd.arg("--config").arg(format!(
-        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
-        workspace().display()
-    ));
-    if profile == Profile::Release {
-        cmd.arg("--release");
-    }
-    cmd.current_dir(workspace());
-    if verbose {
-        println!("Executing {cmd:?}");
-    }
-    let status = annotated_status(&mut cmd)?;
-    if !status.success() {
-        return Err("build user failed".into());
+    build_programs("user/Cargo.toml", profile, None, verbose)?;
+    if game.is_some() {
+        let source = doom::source(&workspace())?;
+        build_programs(DOOM_MANIFEST, profile, Some(&source), verbose)?;
     }
 
     let mut names: Vec<String> = Vec::new();
@@ -578,6 +579,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
             names.push(dir.file_name().to_string_lossy().into_owned());
         }
     }
+    names.retain(|name| name != "doom" || game.is_some());
     names.sort();
 
     let mut files: Vec<ArchiveFile> = Vec::new();
@@ -591,6 +593,9 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
         files.push((format!("bin/{name}"), data));
     }
     add_tree(&workspace().join("user/archive"), "", &mut files)?;
+    if let Some((name, data)) = game {
+        files.push((format!("lib/{name}"), data));
+    }
     check_paths(&files)?;
 
     let entries: Vec<(&str, &[u8])> =
@@ -608,6 +613,44 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<()> {
     let path = dir.join("boot.img");
     if fs::read(&path).map(|old| old != image).unwrap_or(true) {
         fs::write(&path, image)?;
+    }
+    Ok(())
+}
+
+/// The workspace of Doom, whose C is only there when it is asked for.
+const DOOM_MANIFEST: &str = "user/doom/Cargo.toml";
+
+/// Builds the programs of the workspace of `manifest` into `user/target`, with Doom's C if its
+/// directory is given.
+fn build_programs(
+    manifest: &str,
+    profile: Profile,
+    doom_source: Option<&Path>,
+    verbose: bool,
+) -> Result<()> {
+    let mut cmd = Command::new(cargo());
+    cmd.arg("build");
+    cmd.arg("--manifest-path").arg(manifest);
+    cmd.arg("--target-dir").arg("user/target");
+    cmd.arg("--target").arg(USER_TARGET);
+    cmd.arg("-Z").arg("build-std=core,alloc");
+    cmd.arg("--config").arg(format!(
+        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
+        workspace().display()
+    ));
+    if profile == Profile::Release {
+        cmd.arg("--release");
+    }
+    if let Some(source) = doom_source {
+        cmd.env("DOOM_SOURCE", source);
+    }
+    cmd.current_dir(workspace());
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let status = annotated_status(&mut cmd)?;
+    if !status.success() {
+        return Err(format!("build {manifest} failed").into());
     }
     Ok(())
 }
@@ -663,32 +706,26 @@ fn lint_user(arch: Arch, verbose: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut cmd = Command::new(cargo());
-    cmd.arg("clippy");
-    cmd.arg("--manifest-path").arg("user/Cargo.toml");
-    cmd.arg("--target").arg(USER_TARGET);
-    cmd.arg("-Z").arg("build-std=core,alloc");
-    cmd.arg("--").arg("-Dwarnings");
-    cmd.current_dir(workspace());
-    if verbose {
-        println!("Executing {cmd:?}");
-    }
-    let status = annotated_status(&mut cmd)?;
-    if !status.success() {
-        return Err("clippy user failed".into());
-    }
-
-    let mut cmd = Command::new(cargo());
-    cmd.arg("fmt");
-    cmd.arg("--manifest-path").arg("user/Cargo.toml");
-    cmd.arg("--check");
-    cmd.current_dir(workspace());
-    if verbose {
-        println!("Executing {cmd:?}");
-    }
-    let status = annotated_status(&mut cmd)?;
-    if !status.success() {
-        return Err("format user failed".into());
+    for manifest in ["user/Cargo.toml", DOOM_MANIFEST] {
+        let mut clippy = Command::new(cargo());
+        clippy.arg("clippy");
+        clippy.arg("--manifest-path").arg(manifest);
+        clippy.arg("--target-dir").arg("user/target");
+        clippy.arg("--target").arg(USER_TARGET);
+        clippy.arg("-Z").arg("build-std=core,alloc");
+        clippy.arg("--").arg("-Dwarnings");
+        let mut fmt = Command::new(cargo());
+        fmt.arg("fmt").arg("--manifest-path").arg(manifest).arg("--check");
+        for (what, mut cmd) in [("clippy", clippy), ("fmt", fmt)] {
+            cmd.current_dir(workspace());
+            if verbose {
+                println!("Executing {cmd:?}");
+            }
+            let status = annotated_status(&mut cmd)?;
+            if !status.success() {
+                return Err(format!("{what} {manifest} failed").into());
+            }
+        }
     }
     Ok(())
 }
@@ -1089,7 +1126,7 @@ impl ExpandStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, self.verbose)?;
+        build_user(self.arch, self.profile, None, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
         cmd.current_dir(workspace());
@@ -1129,7 +1166,7 @@ impl KasmStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, self.verbose)?;
+        build_user(self.arch, self.profile, None, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
         cmd.current_dir(workspace());
@@ -1351,7 +1388,7 @@ impl ClippyStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(self.arch, self.profile, self.verbose)?;
+        build_user(self.arch, self.profile, None, self.verbose)?;
         lint_user(self.arch, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
@@ -1394,7 +1431,7 @@ impl CheckStep {
     }
 
     fn run(self) -> Result<()> {
-        build_user(Arch::Aarch64, Profile::Debug, false)?;
+        build_user(Arch::Aarch64, Profile::Debug, None, false)?;
 
         // To run check for bins and lib we use the default toolchain, which has
         // been set to the OS-independent arch toolchain in each Cargo.toml file.

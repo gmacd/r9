@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "check.h"
+
 static int zeros[1000];
 static int numbers[] = {3, 1, 4, 1, 5};
 
@@ -39,5 +41,6 @@ int chello_main(int argc, char **argv)
 	printf("chello: %s of %d\n", brief, all);
 	if (argv[argc] != NULL)
 		puts("chello: the arguments have no end");
+	check_library();
 	exit(argc - 1);
 }

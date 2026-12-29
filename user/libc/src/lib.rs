@@ -12,7 +12,11 @@ extern crate alloc;
 use alloc::{format, vec::Vec};
 use core::ffi::{CStr, VaList, c_char, c_int};
 
-use libr9::Output;
+mod memory;
+mod stream;
+mod text;
+
+use stream::print;
 
 /// C's `main`.
 pub type Main = unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char) -> c_int;
@@ -23,21 +27,29 @@ pub type Main = unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char) -> c_i
 ///
 /// `main` is a C program's, which keeps C's rules.
 pub unsafe fn run(main: Main) -> ! {
+    let (argc, argv) = arguments(libr9::args());
+    // SAFETY: these are the arguments as C has them.
+    exit(unsafe { main(argc, argv) })
+}
+
+/// `args` as C has them: their count, and a list of strings that ends in a null pointer.  They
+/// stay until the program ends.
+pub fn arguments<A: AsRef<str>>(args: impl Iterator<Item = A>) -> (c_int, *mut *mut c_char) {
     let mut argv = Vec::new();
-    for arg in libr9::args() {
-        let mut bytes = Vec::from(arg.as_bytes());
+    for arg in args {
+        let mut bytes = Vec::from(arg.as_ref().as_bytes());
         bytes.push(0);
         argv.push(bytes.leak().as_mut_ptr().cast::<c_char>());
     }
     let argc = argv.len() as c_int;
     argv.push(core::ptr::null_mut());
-    // SAFETY: the arguments end in zero bytes, the list in a null pointer, and both stay.
-    exit(unsafe { main(argc, argv.leak().as_mut_ptr()) })
+    (argc, argv.leak().as_mut_ptr())
 }
 
-/// End the program.  Its status is empty, which is success, for 0, and otherwise the number.
+/// End the program, with its files written.  Its status is empty, which is success, for 0, and otherwise the number.
 #[unsafe(no_mangle)]
 pub extern "C" fn exit(status: c_int) -> ! {
+    stream::flush_all();
     match status {
         0 => libr9::exits(""),
         _ => libr9::exits(&format!("{status}")),
@@ -72,7 +84,8 @@ impl cformat::Args for Passed<'_, '_> {
         // SAFETY: as for `int`.
         let text = unsafe { self.0.next_arg::<*const u8>() };
         if text.is_null() {
-            return b"(null)";
+            // As other C libraries do, which never print a part of it.
+            return if limit.is_none_or(|limit| limit >= 6) { b"(null)" } else { b"" };
         }
         let mut len = 0;
         // SAFETY: the string has a zero byte, or at least `limit` bytes.
@@ -105,9 +118,8 @@ unsafe fn format_to(
 /// As C has it: `format` is a string, and `args` has what it says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vprintf(format: *const c_char, mut args: VaList) -> c_int {
-    let mut out = Output::stdout();
     // SAFETY: the caller's.
-    unsafe { format_to(&mut |bytes| out.write(bytes), format, &mut args) }
+    unsafe { format_to(&mut print, format, &mut args) }
 }
 
 /// # Safety
@@ -166,18 +178,44 @@ pub unsafe extern "C" fn snprintf(
 
 /// # Safety
 ///
-/// `text` is a C string.
+/// `line` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn puts(text: *const c_char) -> c_int {
-    let mut out = Output::stdout();
+pub unsafe extern "C" fn puts(line: *const c_char) -> c_int {
     // SAFETY: the caller's.
-    out.write(unsafe { CStr::from_ptr(text) }.to_bytes());
-    out.write(b"\n");
+    print(unsafe { text::bytes(line) });
+    print(b"\n");
     0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn putchar(byte: c_int) -> c_int {
-    Output::stdout().write(&[byte as u8]);
+    print(&[byte as u8]);
     c_int::from(byte as u8)
+}
+
+/// End the program as one that failed.
+#[unsafe(no_mangle)]
+pub extern "C" fn abort() -> ! {
+    libr9::exits("abort")
+}
+
+/// # Safety
+///
+/// Both are C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __assert_failed(
+    what: *const c_char,
+    file: *const c_char,
+    line: c_int,
+) -> ! {
+    // SAFETY: the caller's.
+    let (what, file) = unsafe { (text::bytes(what), text::bytes(file)) };
+    let name = |bytes| core::str::from_utf8(bytes).unwrap_or("?");
+    libr9::fail(name(file), format!("line {line}: {} does not hold", name(what)).as_str().into())
+}
+
+/// There is no shell that C can count on, so this always fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn system(_: *const c_char) -> c_int {
+    -1
 }
