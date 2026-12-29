@@ -814,7 +814,6 @@ fn a_dead_connection_sends_no_note() {
     for wait in [Wait::Interruptible, Wait::Killable] {
         assert_eq!(wire.send(&near, b"message", wait), Err(crate::devpipe::ERR_CLOSED));
     }
-    assert_eq!(wire.offer(&near, b"message"), Err(crate::devpipe::ERR_CLOSED));
     assert_eq!(wire.offer_spare(&near, b"message"), Err(crate::devpipe::ERR_CLOSED));
     assert!(!crate::proc::has_note_for_test(me));
 }

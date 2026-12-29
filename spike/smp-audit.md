@@ -173,6 +173,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 | a 9P session is made, then put in the table | the one that is there already wins, and the new one is dropped |
 | pipes: look, then sleep | the condition looks again under `procs` |
 | mounts: a tag is taken, then the message sent | `writing` is held over both |
+| mounts: a clunk is taken off the list with its tag, then sent | the tag stays taken until the reply, and a clunk goes past `writing`, into room that the pipe keeps for it |
 | `is_physpage_shared`, then written | nobody else can add a share of a page that only one space has |
 | a disk's partition: opened, written, removed | each in one hold, by a number that is not used again |
 
