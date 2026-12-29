@@ -1280,6 +1280,35 @@ fn a_write_that_ends_early_raises_the_version() {
     assert!(changed > 0, "no write ended early");
 }
 
+/// A file system that is only read refuses every change, and has nothing written to its disk.
+#[test]
+fn a_disk_that_is_only_read_stays_as_it_is() {
+    let mut tape = Tape::blank(96);
+    crate::format(&mut tape, BY).unwrap();
+    let mut fs = Fs::mount(tape).unwrap();
+    let id = fs.create(ROOT, "a", 0o644, BY).unwrap();
+    fs.write(id, 0, &[1; 3 * BLOCK], BY).unwrap();
+    let version = fs.qid(id).unwrap().version;
+    let start = fs.into_device().image();
+    let tape = Tape::new(start.clone());
+    let mut fs = Fs::mount(tape.clone()).unwrap().read_only();
+    let renamed = Stat { name: "b", ..Stat::unchanged() };
+    assert_eq!(fs.create(ROOT, "b", 0o644, BY), Err(ERR_READONLY));
+    assert_eq!(fs.write(id, 5, &[2], BY), Err(ERR_READONLY));
+    assert_eq!(fs.set_len(id, 0, BY), Err(ERR_READONLY));
+    assert_eq!(fs.wstat(id, &renamed, BY), Err(ERR_READONLY));
+    assert_eq!(fs.remove(id, BY), Err(ERR_READONLY));
+    fs.open(id).unwrap();
+    let mut data = [0; 4 * BLOCK];
+    assert_eq!(fs.read(id, 0, &mut data), Ok(3 * BLOCK));
+    fs.set_atime(id, 99).unwrap();
+    fs.close(id).unwrap();
+    assert!(data[..3 * BLOCK].iter().all(|&byte| byte == 1));
+    assert_eq!(fs.qid(id).unwrap().version, version);
+    assert_eq!(fs.walk(ROOT, "a"), Ok(id));
+    assert!(tape.image() == start);
+}
+
 /// A write that the disk fails ends all changes, so what the version of a file says can't be kept,
 /// and each has 0, which stands for no contents.
 #[test]

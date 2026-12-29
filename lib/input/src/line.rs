@@ -1,6 +1,7 @@
 //! The line discipline of the console: what each byte typed at a terminal does to the
-//! input its readers get.  This is only the state and its rules.  [`crate::devcons`]
-//! has the one there is, and does what an [`Effect`] says.
+//! input its readers get.  This is only the state and its rules.  The kernel's console,
+//! `port/src/devcons.rs`, has one and each window has one, and they do what an [`Effect`]
+//! says.
 //!
 //! All input is in one ring, in three parts: what readers have taken, the lines that
 //! are ready for them, and after those the pending line, which is still edited.  To
@@ -131,6 +132,11 @@ impl Line {
     /// Whether a read has something to take.
     pub fn is_ready(&self) -> bool {
         self.taken != self.ready
+    }
+
+    /// Whether anybody holds the console raw.
+    pub fn is_raw(&self) -> bool {
+        self.raw > 0
     }
 
     /// How many bytes the pending line has.
@@ -304,6 +310,8 @@ fn char_len(b: u8) -> usize {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use std::string::String;
     use std::vec::Vec;

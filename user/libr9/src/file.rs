@@ -117,10 +117,15 @@ impl File {
         Ok(path.into())
     }
 
-    /// Whether the file is the console.
+    /// Whether the file is the console, or that of a window, which a server has.
     pub fn is_console(&self) -> bool {
-        let stat = self.stat();
-        stat.is_ok_and(|stat| stat.ty == u16::from(b'c') && stat.name == "cons")
+        let is_right = |ty| ty == u16::from(b'c') || ty == u16::from(b'M');
+        self.stat().is_ok_and(|stat| is_right(stat.ty) && stat.name == "cons")
+    }
+
+    /// Whether the file is `/dev/null`.
+    pub fn is_null(&self) -> bool {
+        self.stat().is_ok_and(|stat| stat.ty == u16::from(b'c') && stat.name == "null")
     }
 
     /// Change the fields of the file's stat that `change` has set over

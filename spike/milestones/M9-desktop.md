@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 and T15a written and reviewed. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T14 are done, T15a is written and reviewed. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -208,12 +208,13 @@ start, has ended or was killed. Without a screen the boot goes on. With a card `
 | **done** T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
 | **done** T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
 | T14 | Text: `lib/wintext`, `cons`, `consctl`, raw, ^C, scrolling | T12, T13 | no | `window rc -i` runs commands typed on QEMU's keyboard; ^C ends `cat` and not the shell |
+| T14b | ^C drops all that was typed and not read; the title names the program that runs | T14 | yes, by eye | Host tests, and `desktop-check.sh` for both |
 | T15a | In `wsys`: `new -m`, `sweep`, `pick`, the starter, and borders that move the window | T13 | no | Host tests, a quick click and a program that never comes among them |
 | T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
 | T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another. The parts of a menu's click are timed |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
 | T18 | Resize: a line in `winmenu`, and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
-| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll | T14, T15b | yes, by hand | A command is copied from one window and run in another |
+| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll; the file `text` | T14, T15b | yes, by hand | A command is copied from one window and run in another |
 | T20 | On the Pi: measure, and Graham uses it | all | yes, by hand | Below |
 
 T12 and T13 go side by side, then T14 and T15a, then T15b, and T18 and T19 later. **Graham can use it from T16**, and play
@@ -242,6 +243,14 @@ What waits for Graham and the board, to be done in one go:
 - Starting into windows, New, Move, Delete, Hide and back, and `halt` in a window.
 - Doom in a window with sound, two of them, one deleted. `audiostat` before and after.
 - 11 boots and `selftest crowd`, as for M8.
+
+Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:
+
+- The pointer has a good size and doesn't lag. Typing, ^C, and scrolling with the wheel work.
+- Doom works in a window with good sound. **Two at once are a little sluggish**: T17 measures where the time goes.
+- Lines typed while `cat /dev/zero` ran went to `rc` after ^C. ^C is to drop them: T14b.
+- The title is to show the program that runs, such as `doom`, and not only `rc`: T14b.
+- Moving, resizing and the menu are missed: T15a, T18 and T15b.
 
 ## Risks
 
