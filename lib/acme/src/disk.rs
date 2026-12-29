@@ -58,6 +58,9 @@ struct Disk {
     device: Option<u8>,
     /// The files that were asked for.
     asked: Vec<String>,
+    /// The time, and how long each step takes.
+    now: u64,
+    pace: u64,
     /// Where the mouse was moved to last.
     pointed: Option<(i32, i32)>,
 }
@@ -93,6 +96,7 @@ impl Disk {
     /// Do a step, which may fail.
     fn act(&mut self, what: &str, path: &str) -> Result<(), Reason> {
         self.steps += 1;
+        self.now += self.pace;
         let line = format!("{what} {path}");
         let fault = self.faults.iter().find(|(at, _)| *at == line).map(|(_, why)| *why);
         let is_change = !["stat", "read", "list", "check"].contains(&what);
@@ -187,6 +191,10 @@ impl Files for Disk {
 
     fn point(&mut self, x: i32, y: i32) {
         self.pointed = Some((x, y));
+    }
+
+    fn now(&mut self) -> u64 {
+        self.now
     }
 
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason> {

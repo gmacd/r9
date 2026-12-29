@@ -130,6 +130,8 @@ struct Command {
     /// holds its outputs.
     pid: Option<u64>,
     is_killed: bool,
+    /// Whether its shell has.
+    is_ended: bool,
     /// Whether it has written something, for which its window was brought in sight.
     is_heard: bool,
     /// Its name in the tag at the top.
@@ -211,6 +213,7 @@ impl Session {
             keeper: None,
             pid: None,
             is_killed: false,
+            is_ended: false,
             is_heard: false,
             shown: None,
             target: None,
@@ -320,16 +323,21 @@ impl Session {
             Report::Output(bytes) if command.target.is_some() => self.collect(at, bytes),
             Report::Output(bytes) => self.hear(at, 0, bytes),
             Report::Errors(bytes) => self.hear(at, 1, bytes),
-            Report::Ended(status) => self.end(at, status),
+            Report::Ended(status) => self.end(at, Some(status)),
             Report::Failed(why) => {
                 let (name, dir) = (command.name.clone(), command.dir.clone());
                 self.forget(at);
                 self.say(&dir, &format!("{name}: can't start: {why}\n"));
             }
             Report::Gone => {
-                self.flush(at);
+                let is_left = command.is_killed && command.pid.is_some();
+                if command.is_ended {
+                    self.flush(at);
+                } else {
+                    self.end(at, None);
+                }
                 let command = &self.commands.list[at];
-                if command.is_killed && command.pid.is_some() {
+                if is_left {
                     let (name, dir) = (command.name.clone(), command.dir.clone());
                     self.say(&dir, &format!("{name}: what it left behind may still run\n"));
                 }
@@ -460,18 +468,22 @@ impl Session {
         self.heed(result);
     }
 
-    /// Do what the end of a command's shell asks for.
-    fn end(&mut self, at: usize, status: &str) {
+    /// Do what the end of a command's shell asks for, or of one that is gone without a status.
+    fn end(&mut self, at: usize, status: Option<&str>) {
         self.flush(at);
         let command = &mut self.commands.list[at];
         command.pid = None;
+        command.is_ended = true;
         let target = command.target.take();
         let (name, dir) = (command.name.clone(), command.dir.clone());
         let why = match target.as_ref().and_then(|target| target.fault) {
             Some(fault) => fault.into(),
             None if command.is_killed => "killed".into(),
-            None if !is_good(status) => format!("exit status: {status}"),
-            None => String::new(),
+            None => match status {
+                Some(status) if is_good(status) => String::new(),
+                Some(status) => format!("exit status: {status}"),
+                None => "it is gone without a status".into(),
+            },
         };
         let said = match target {
             Some(target) => self.put_output(target, why, &dir),
@@ -513,11 +525,15 @@ impl Session {
 
     /// Put `new` in place of a text, as a group of its own for undo, and select it if the old text
     /// is selected still, wherever the user types by now.  It isn't selected when a button is held
-    /// there, as a chord would then replace it.
-    fn put_new(&mut self, body: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
+    /// there, as a chord would then replace it.  What could not be undone is always refused, as
+    /// nobody asked for it with its length in sight.
+    fn put_new(&mut self, body: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Reason> {
         let start = range.start;
         let is_selected = self.editor.selection(body)? == range;
         self.editor.end_group(body)?;
+        if !self.editor.text(body)?.could_undo(range.clone(), new.len()) {
+            return Err("too large to undo".into());
+        }
         self.editor.change(body, range, new)?;
         self.editor.end_group(body)?;
         if is_selected {

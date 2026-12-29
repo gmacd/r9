@@ -182,7 +182,7 @@ fn no_memory_changes_no_window() {
         let mut patterns = Patterns::default();
         let mut out = vec![];
         let User { session, disk, .. } = &mut user;
-        let mut host = Host { session, files: disk, selected: vec![] };
+        let mut host = Host::new(session, disk);
         let source = b"X ,s/a/long text/g\n,x/c/ d\n/bat|text/ k\n,p";
         let done = with_allocations(fails, || {
             sam::run(source, &mut host, Some(f), &mut patterns, &mut out)
@@ -304,7 +304,7 @@ fn no_memory_for_a_file_is_an_error() {
             let mut patterns = Patterns::default();
             let mut out = vec![];
             let User { session, disk } = &mut user;
-            let mut host = Host { session, files: disk, selected: vec![] };
+            let mut host = Host::new(session, disk);
             let done = with_large_allocations(fails, LARGE, || {
                 sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)
             });
@@ -348,7 +348,7 @@ fn no_memory_for_a_name_is_an_error() {
         let mut patterns = Patterns::default();
         let mut out = vec![];
         let User { session, disk } = &mut user;
-        let mut host = Host { session, files: disk, selected: vec![] };
+        let mut host = Host::new(session, disk);
         let source = format!("e {long}");
         let done = with_large_allocations(fails, 200, || {
             sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)
@@ -360,5 +360,53 @@ fn no_memory_for_a_name_is_an_error() {
         }
         assert_eq!((user.name(id).as_str(), user.body(id).as_str()), ("/d/f", "old\n"), "{fails}");
         assert!(!user.is_unsaved(id));
+    }
+}
+
+/// Slow files end a loop too, and the first is always written.
+#[test]
+fn files_have_a_limit_of_time() {
+    for (pace, source, want) in [(100, ",x .w new", 8..=30), (9000, ",x .w new", 1..=1)] {
+        let (mut user, id) = User::with_file(&"a\n".repeat(100));
+        user.disk.pace = pace;
+        assert_eq!(user.edit_by(id, source), "Edit: too much to read and write\n");
+        let written = user.disk.done.iter().filter(|done| done.starts_with("create")).count();
+        assert!(want.contains(&written), "{pace} {written}");
+        assert_eq!(user.edit_by(id, "1w new"), "");
+    }
+    let mut user = User::new(&[("/d/f", "f"), ("/d/g", "g"), ("/d/h", "h")]);
+    let id = user.open("f");
+    user.disk.pace = 3000;
+    assert_eq!(user.edit_by(id, "B g h"), "Edit: too much to read and write\n");
+    assert_eq!(user.names().len(), 2);
+}
+
+/// A text that is too large to undo and a name are taken together or not at all.
+#[test]
+fn a_large_text_and_its_name_come_together() {
+    let long = format!("/d/{}", "g".repeat(180));
+    let large = "line\n".repeat(2 << 20);
+    for fails in 0.. {
+        let mut user = User::new(&[("/d/f", "old\n"), (&long, &large)]);
+        let id = user.open("f");
+        let tag = user.text(TextId::Tag(id));
+        let source = format!("e {long}");
+        let said = format!("Edit: {long}: too large to undo, do it again to have it done\n");
+        assert_eq!(user.edit_by(id, &source), said);
+        assert_eq!((user.text(TextId::Tag(id)), user.body(id)), (tag, "old\n".into()));
+        let mut patterns = Patterns::default();
+        let mut out = vec![];
+        let User { session, disk } = &mut user;
+        let mut host = Host::new(session, disk);
+        let done = with_large_allocations(fails, 200, || {
+            sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)
+        });
+        let is_new = user.body(id) == large;
+        assert_eq!((done.is_ok(), user.name(id) == long), (is_new, is_new), "{fails}");
+        assert!(is_new || user.body(id) == "old\n" && user.name(id) == "/d/f", "{fails}");
+        if is_new {
+            assert!(fails > 1);
+            return;
+        }
     }
 }
