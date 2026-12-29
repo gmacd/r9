@@ -43,6 +43,7 @@ mod ramfs;
 mod scripts;
 mod segments;
 mod shell;
+mod usb;
 mod vectors;
 mod windows;
 
@@ -127,7 +128,7 @@ const PATH_BUF_LEN: usize = 256;
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's, the
 /// mouse's and keyboard's, those of sound and the disks', in the order its read lists them.
 /// [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 20] = [
+const DEV_FILES: [&str; 21] = [
     "cons",
     "null",
     "zero",
@@ -148,16 +149,19 @@ const DEV_FILES: [&str; 20] = [
     "audiostat",
     "sd0",
     "sd1",
+    "usb",
 ];
 
 /// The files `/dev` holds here: a disk's directory is there only with the disk.
-fn dev_files() -> &'static [&'static str] {
-    let absent = ["#S/sd0", "#S/sd1"].iter().filter(|disk| libr9::path_stat(disk).is_err()).count();
-    &DEV_FILES[..DEV_FILES.len() - absent]
+fn dev_files() -> Vec<&'static str> {
+    let is_there = |name: &&str| {
+        !name.starts_with("sd") || libr9::path_stat(&alloc::format!("#S/{name}")).is_ok()
+    };
+    DEV_FILES.into_iter().filter(is_there).collect()
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 38] = [
+const BOOT_PROGRAMS: [&str; 39] = [
     "basename",
     "bind",
     "cat",
@@ -193,6 +197,7 @@ const BOOT_PROGRAMS: [&str; 38] = [
     "tone",
     "touch",
     "unmount",
+    "usbd",
     "wc",
     "window",
     "wsys",
@@ -227,11 +232,22 @@ extern "C" fn main() {
     if libr9::args().any(|arg| arg == vectors::NEW) {
         vectors::check_new();
     }
+    match libr9::args().nth(1) {
+        Some(usb::UNPLUG) => {
+            usb::stop_driver();
+            usb::check_unplugs();
+            usb::start_driver();
+            return;
+        }
+        Some(usb::INPUT) => return usb::check_input(),
+        _ => {}
+    }
     if let Some(dir) = libr9::flags().operands().next() {
         commands::check_in(dir);
         libr9::println!("selftest: commands ok in {dir}");
         return;
     }
+    usb::stop_driver();
     let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
     match libr9::fork(libr9::RFPROC | groups) {
@@ -254,6 +270,7 @@ extern "C" fn main() {
         libr9::println!("selftest: failed: left behind: {left}");
         libr9::exits(&alloc::format!("left behind: {left}"))
     }
+    usb::start_driver();
     libr9::println!("selftest: ok");
 }
 
@@ -319,6 +336,7 @@ fn check_all() {
     check_pci();
     input::check();
     disk::check();
+    usb::check();
     check_screen();
     check_null_pointer();
     check_statuses();
@@ -2680,16 +2698,16 @@ fn check_no_walk_through_a_file() {
 /// then the files of `/dev` after them, and a read lists the one and then the
 /// other.  An `unmount` with an empty name is refused and takes nothing,
 /// `unmount /dev /bin` takes the first member of `/dev`, the console, away
-/// again, those of `#w`, `#$`, `#f`, `#i`, `#A` and `#S` the others, `bind -bc` puts all
+/// again, those of `#w`, `#$`, `#f`, `#i`, `#A`, `#S` and `#u` the others, `bind -bc` puts all
 /// first, `unmount /bin` empties it, and one more is refused.
 fn check_bind_and_unmount_commands() {
     run("/boot/bin/bind", &["/boot/bin", "/bin"], "");
     run("/boot/bin/bind", &["-a", "/dev", "/bin"], "");
-    check_bin_lists(&[&BOOT_PROGRAMS, dev_files()]);
+    check_bin_lists(&[&BOOT_PROGRAMS, &dev_files()]);
     check_two_readers_share_a_union();
     run("/bin/unmount", &["", "/bin"], "bad path");
     check_command_usage();
-    check_bin_lists(&[&BOOT_PROGRAMS, dev_files()]);
+    check_bin_lists(&[&BOOT_PROGRAMS, &dev_files()]);
     run("/bin/unmount", &["/dev", "/bin"], "");
     run("/bin/unmount", &["#w", "/bin"], "");
     run("/bin/unmount", &["#$", "/bin"], "");
@@ -2697,13 +2715,14 @@ fn check_bind_and_unmount_commands() {
     run("/bin/unmount", &["#i", "/bin"], "");
     run("/bin/unmount", &["#A", "/bin"], "");
     run("/bin/unmount", &["#S", "/bin"], "");
+    run("/bin/unmount", &["#u", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {
         libr9::exits("selftest: /bin/cons survived the unmount");
     }
     check_union_finds("/bin/echo");
     run("/bin/bind", &["-bc", "/dev", "/bin"], "");
-    check_bin_lists(&[dev_files(), &BOOT_PROGRAMS]);
+    check_bin_lists(&[&dev_files(), &BOOT_PROGRAMS]);
     run("/bin/unmount", &["/bin"], "");
     check_bin_lists(&[]);
     run("/boot/bin/unmount", &["--", "/bin"], "not mounted");
@@ -2777,6 +2796,7 @@ fn check_two_readers_share_a_union() {
 
 /// One child of [`check_two_readers_share_a_union`].
 fn union_reader(bin: u64) -> ! {
+    let dev_files = dev_files();
     let mut places = [0u8; UNION_RECORDS];
     for got in 0..=UNION_RECORDS {
         let mut buf = [0u8; ONE_RECORD_LEN];
@@ -2786,7 +2806,7 @@ fn union_reader(bin: u64) -> ! {
             None => libr9::exits("read failed"),
         };
         let name = libr9::Stat::decode(&buf[..n]).map_or("", |st| st.name);
-        let place = BOOT_PROGRAMS.iter().chain(&DEV_FILES).position(|&known| known == name);
+        let place = BOOT_PROGRAMS.iter().chain(&dev_files).position(|&known| known == name);
         match (places.get_mut(got), place) {
             (Some(slot), Some(place)) => *slot = b'0' + place as u8,
             _ => libr9::exits("wrong record"),
@@ -3130,18 +3150,22 @@ fn check_rfcnameg_sees_no_binds() {
 }
 
 /// Binding until the union is full fails cleanly: a child with `RFNAMEG`
-/// fills the union on `/tmp` to its most members — the archive's `bin` and
-/// `lib` and six more directories — and the next bind fails with the
+/// fills the union on `/tmp` to its most members — the archive's `bin`, and
+/// its `lib` and six more directories again and again — and the next bind fails with the
 /// out-of-memory string while `/tmp` still serves the archive's files.
 /// The child's group leaves the parent's untouched: the parent finds no
 /// bind on `/tmp`.
 fn check_bind_union_fills() {
+    /// The most members of a union.
+    const UNION_MAX: usize = 16;
+
     match libr9::rfork(libr9::RFPROC | libr9::RFNAMEG) {
         Some(libr9::Forked::Child) => {
             if !libr9::bind("/boot/bin", "/tmp", libr9::MREPL) {
                 libr9::exits("selftest: the filling child's first bind failed");
             }
-            for place in ["/boot/lib", "/boot", "/proc", "/fd", "/env", "/", "/srv"] {
+            let places = ["/boot/lib", "/boot", "/proc", "/fd", "/env", "/", "/srv"];
+            for place in places.into_iter().cycle().take(UNION_MAX - 1) {
                 if !libr9::bind(place, "/tmp", libr9::MBEFORE) {
                     libr9::exits("selftest: a bind of the filling child failed too early");
                 }

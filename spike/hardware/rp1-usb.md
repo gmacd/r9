@@ -172,3 +172,12 @@ Third boot, the same kernel, with a mouse in one of the sockets:
   from the left, looking at the back of the machine. The other sockets haven't been tried.
 - The keyboard is where it was, and the other two USB 2 ports are empty. So the two devices are on
   different controllers, and r9 has to drive both.
+
+Fourth boot, on T4a's code (5a18c28), with the mouse still in its socket:
+- **Edges without IACK work** for both controllers' sources, 31 and 36, raised by hand with TEST: one
+  by itself, and one from inside the handler.
+- **RP1 keeps an edge that comes while the vector is masked**, and sends its message once that is
+  unmasked.
+- The memory for a device was at CPU 0x160_0000, which the driver would call 0x10_0160_0000. No
+  device has used such an address yet.
+- The board can be reset from the host while r9 runs: `netboot --reboot` sends the reset keys.

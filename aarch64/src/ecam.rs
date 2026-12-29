@@ -12,7 +12,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use port::Result;
 use port::devpci;
@@ -29,7 +29,7 @@ use port::println;
 use crate::deviceutil::{Registers, map_device_register};
 use crate::io::Mmio;
 use crate::v2m::{self, Frame};
-use crate::{gic, pcie, timer, vm};
+use crate::{gic, pcie, vm};
 
 const COMPATIBLE: &str = "pci-host-ecam-generic";
 
@@ -43,15 +43,6 @@ const BUS_REQUESTERS: u32 = 1 << 8;
 
 /// The class code of an xHCI USB controller.
 pub const XHCI: u32 = 0x0c_0330;
-
-/// The version of an xHCI controller is in bits 31:16 of its first register.
-const XHCI_VERSION_SHIFT: u32 = 16;
-
-/// The self-test sends this many messages.
-const SELFTEST_ROUNDS: usize = 2;
-
-/// How long the self-test waits for each, which takes microseconds.
-const SELFTEST_LIMIT_NS: u64 = 1_000_000_000;
 
 /// What the device tree says about a host.
 #[derive(Debug, PartialEq)]
@@ -170,7 +161,7 @@ fn place(
 struct Host<R> {
     config: R,
     window: RangeMapping,
-    frame: Frame<R>,
+    frame: Frame,
     functions: Vec<devpci::Function>,
 
     /// Whether there is a [`Device`] of each function.
@@ -182,7 +173,7 @@ impl<R: Registers> Host<R> {
     /// `description.config`.
     fn new(config: R, description: &Description) -> Result<Self> {
         let Description { window, frame, .. } = *description;
-        let frame = Frame::new(config.map(frame)?, frame)?;
+        let frame = Frame::new(&config.map(frame)?, frame)?;
         let mut free = Window::new(window.child_bus_addr, window.len)?;
         let mut functions = Vec::new();
         for device in 0..DEVICES {
@@ -239,7 +230,7 @@ impl<R: Registers + Sync> devpci::Bus for Host<R> {
 }
 
 /// A function that answers at its BARs, and is its driver's alone.  Dropping this
-/// turns the function off, and lets it be opened again.
+/// turns the function off, and lets it be opened again if that worked.
 pub struct Device<'a, R: Registers = Mmio> {
     host: &'a Host<R>,
     config: Config<'a, R>,
@@ -249,14 +240,24 @@ pub struct Device<'a, R: Registers = Mmio> {
 
 impl<R: Registers> Drop for Device<'_, R> {
     fn drop(&mut self) {
-        if let Err(err) = self.config.change_command(COMMAND_MEMORY | COMMAND_MASTER, 0) {
-            println!("pci: a function stays on: {err}");
+        match self.turn_off() {
+            Ok(()) => self.is_open.store(false, Ordering::Release),
+            Err(err) => println!("pci: a function stays on, and isn't opened again: {err}"),
         }
-        self.is_open.store(false, Ordering::Release);
     }
 }
 
 impl<'a, R: Registers> Device<'a, R> {
+    /// Keep the function from answering, from DMA and from messages, in that order, so
+    /// that it doesn't fall back to its interrupt pin while it can still be a master.
+    fn turn_off(&mut self) -> Result<()> {
+        self.config.change_command(COMMAND_MEMORY | COMMAND_MASTER, 0)?;
+        match self.config.msix()? {
+            Some(msix) => self.config.set_msix(&msix, false),
+            None => Ok(()),
+        }
+    }
+
     /// Let the function start accesses of its own, which are DMA and messages.  Its
     /// driver should reset it first, so that it doesn't go on with old ones.
     pub fn enable_bus_master(&mut self) -> Result<()> {
@@ -267,6 +268,11 @@ impl<'a, R: Registers> Device<'a, R> {
     pub fn map_bar(&self, n: usize) -> Result<R> {
         let bar = self.bar(n)?;
         self.map(n, 0, bar.size)
+    }
+
+    /// The bytes of memory BAR `n`.
+    pub fn bar_len(&self, n: usize) -> Result<usize> {
+        self.bar(n).map(|bar| bar.size as usize)
     }
 
     fn bar(&self, n: usize) -> Result<devpci::Bar> {
@@ -383,44 +389,34 @@ impl<R: Registers> Vectors<'_, R> {
         Ok(())
     }
 
-    /// Send by hand the message that the table has for a vector, unless it is masked.
-    fn raise(&self, attached: &Attached) -> Result<()> {
-        self.check(attached)?;
-        let [low, high, data, control] =
-            MsixEntry::registers(attached.vector).map(|reg| self.table.read32(reg));
-        if control & MsixEntry::MASKED != 0 {
-            return Err("the pci function's vector is masked");
-        }
-        let address = u64::from(high) << 32 | u64::from(low);
-        self.device.host.frame.send(MsixEntry { address, data })
+    /// Keep the function from starting accesses of its own, DMA and messages, for good.
+    /// This is for one that failed, whose vectors stay attached.
+    pub fn stop(&mut self) -> Result<()> {
+        self.device.config.change_command(COMMAND_MASTER, 0)
     }
 
-    /// Check that `attached` is of this function.  No two have the same interrupt.
+    /// Check that `attached` is a vector of this function that is attached now.  No two
+    /// ever have the same interrupt.
     fn check(&self, attached: &Attached) -> Result<()> {
         if self.intids.get(attached.vector) == Some(&Some(attached.intid)) {
             Ok(())
         } else {
-            Err("the vector is of another pci function")
+            Err("the vector isn't attached")
         }
     }
 }
 
 static HOST: Once<Host<Mmio>> = Once::new();
 
-/// Find and place the functions of the first host in the tree, serve them as
-/// files, and test the interrupts of an xHCI controller if there is one.  Does
-/// nothing on a machine without such a host.  IRQ must be unmasked, and the timer
-/// running.
+/// Find and place the functions of the first host in the tree, and serve them as
+/// files.  Does nothing on a machine without such a host.
 pub fn init(dt: &DeviceTree) {
     let Some(node) = dt.find_compatible(COMPATIBLE).find(|node| dt.node_is_enabled(node)) else {
         return;
     };
     match start(dt, node) {
         Ok(host) => devpci::register(host),
-        Err(err) => return println!("pci: host left alone: {err}"),
-    }
-    if let Err(err) = selftest() {
-        println!("pci: self-test failed: {err}");
+        Err(err) => println!("pci: host left alone: {err}"),
     }
 }
 
@@ -434,52 +430,6 @@ fn start(dt: &DeviceTree, node: Node) -> Result<&'static Host<Mmio>> {
 /// its BARs.  `None` if there is none left that has BARs in place and isn't open.
 pub fn open(class: u32) -> Result<Option<Device<'static>>> {
     HOST.get().map_or(Ok(None), |host| host.open(class))
-}
-
-/// The self-test's interrupt, and how often it was taken.
-static SELFTEST_INTID: AtomicUsize = AtomicUsize::new(0);
-static TAKEN: AtomicUsize = AtomicUsize::new(0);
-
-fn selftest_handler(intid: usize) {
-    if intid == SELFTEST_INTID.load(Ordering::Relaxed) {
-        TAKEN.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Check that an xHCI controller answers at its BAR, and that a message with what
-/// its table has for a vector arrives, each time it is sent.  The CPU sends it: that
-/// the controller can is not shown.  The controller is as the machine's reset left
-/// it, and is off again after this.
-fn selftest() -> Result<()> {
-    let Some(mut device) = open(XHCI)? else {
-        return Ok(());
-    };
-    let first = device.map_bar(0)?.read32(0);
-    if first == !0 {
-        return Err("the xhci controller doesn't answer at its bar");
-    }
-    let version = first >> XHCI_VERSION_SHIFT;
-    let devpci::Function { device: number, function, .. } = device.function;
-    println!("pci: 0.{number}.{function}: xhci {:x}.{:02x}", version >> 8, version & 0xff);
-
-    device.enable_bus_master()?;
-    let mut vectors = device.vectors()?;
-    let attached = vectors.attach(0, selftest_handler)?;
-    SELFTEST_INTID.store(attached.intid(), Ordering::Relaxed);
-    vectors.unmask(&attached)?;
-    let result = (1..=SELFTEST_ROUNDS).try_for_each(|round| {
-        let mut arrived = || TAKEN.load(Ordering::Relaxed) == round;
-        vectors.raise(&attached)?;
-        if timer::wait_for(SELFTEST_LIMIT_NS, &mut arrived) || arrived() {
-            Ok(())
-        } else {
-            Err("a message didn't arrive once")
-        }
-    });
-    vectors.detach(attached)?;
-    result?;
-    println!("pci: interrupt ok");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -835,6 +785,7 @@ mod tests {
         assert_eq!(host.command(2), 0x0010_0002);
         let range = PhysRange::with_len(0x70_0000_8000, 0x4000);
         assert_eq!(device.map_bar(0).unwrap().range, range);
+        assert_eq!(device.bar_len(0), Ok(0x4000));
         for n in [1, 6] {
             assert!(device.map_bar(n).is_err(), "{n}");
         }
@@ -859,6 +810,57 @@ mod tests {
         assert!(host.open(XHCI).unwrap().is_some());
     }
 
+    /// Its driver may drop it with a vector attached and unmasked.  The next one finds
+    /// MSI-X off, and it isn't on again before the old vector is masked.
+    #[test]
+    fn a_function_that_was_dropped_has_no_msix_left() {
+        let host = host(two_devices(), &description()).unwrap();
+        let control = CONFIG + (2 << 15) + 0x90;
+        let word = |address| host.config.machine.borrow().words[&address];
+        let mut vectors = host.open(XHCI).unwrap().unwrap().vectors().unwrap();
+        let old = vectors.connect(0, |_| Ok(())).unwrap();
+        vectors.unmask(&old).unwrap();
+        assert_eq!((word(control), word(TABLE + 12) & 1), (0x800f_0011, 0));
+        let _ = host.writes();
+        drop(vectors);
+        let command = CONFIG + (2 << 15) + 4;
+        assert_eq!(host.writes(), [(command, 0), (control, 0x000f_0011)]);
+
+        let vectors = host.open(XHCI).unwrap().unwrap().vectors().unwrap();
+        assert_eq!((word(control), word(TABLE + 12) & 1), (0x800f_0011, 1));
+        assert_eq!(vectors.unmask(&old), Err("the vector isn't attached"));
+    }
+
+    #[test]
+    fn a_function_that_failed_can_be_stopped() {
+        let host = host(two_devices(), &description()).unwrap();
+        let mut device = host.open(XHCI).unwrap().unwrap();
+        device.enable_bus_master().unwrap();
+        let mut vectors = device.vectors().unwrap();
+        let attached = vectors.connect(0, |_| Ok(())).unwrap();
+        assert_eq!(host.command(2), 0x0010_0006);
+        assert_eq!(vectors.stop(), Ok(()));
+        assert_eq!(host.command(2), 0x0010_0002);
+        assert_eq!(vectors.stop(), Ok(()));
+        assert_eq!(vectors.disconnect(attached, |_| {}), Ok(()));
+    }
+
+    /// The command register, or the control of MSI-X, keeps a bit that is on.
+    #[test]
+    fn a_function_that_stays_on_is_not_opened_again() {
+        for (reg, kept) in [(0x04, 0x0010_0004), (0x90, 0x800f_0011)] {
+            let host = host(two_devices(), &description()).unwrap();
+            let mut device = host.open(XHCI).unwrap().unwrap();
+            device.enable_bus_master().unwrap();
+            let mut vectors = device.vectors().unwrap();
+            let masks = &host.config.machine;
+            masks.borrow_mut().masks.insert(CONFIG + (2 << 15) + reg, (0x7, kept));
+            assert_eq!(vectors.stop().is_err(), reg == 0x04);
+            drop(vectors);
+            assert!(host.open(XHCI).unwrap().is_none(), "{reg:#x}");
+        }
+    }
+
     #[test]
     fn functions_of_one_class_are_opened_one_after_another() {
         let mut machine = two_devices();
@@ -879,7 +881,6 @@ mod tests {
         assert_ne!(of_other, own);
         let _ = host.writes();
         assert!(vectors.unmask(&of_other).is_err());
-        assert!(vectors.raise(&of_other).is_err());
         assert!(vectors.disconnect(of_other, |_| panic!("masked at the gic")).is_err());
         assert!(host.writes().is_empty());
     }
@@ -917,16 +918,12 @@ mod tests {
         let attached = vectors.connect(3, enable).unwrap();
         assert_eq!(attached.intid(), 80);
         assert_eq!(host.writes(), [(entry, 0x802_0040), (entry + 4, 0), (entry + 8, 80)]);
-        assert!(vectors.raise(&attached).is_err());
         assert!(vectors.connect(3, enable).is_err());
         assert!(vectors.connect(16, enable).is_err());
         assert!(host.writes().is_empty());
 
         assert_eq!(vectors.unmask(&attached), Ok(()));
         assert_eq!(host.writes(), [(entry + 12, 0xabcd_0000)]);
-        assert_eq!(vectors.raise(&attached), Ok(()));
-        assert_eq!(host.writes(), [(FRAME + 0x40, 80)]);
-
         assert_eq!(vectors.connect(0, enable).unwrap().intid(), 81);
         assert!(vectors.connect(5, |_| Err("no")).is_err());
         let _ = host.writes();

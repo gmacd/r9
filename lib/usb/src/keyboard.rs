@@ -37,6 +37,10 @@ impl KeySet {
         }
     }
 
+    pub(crate) fn remove(&mut self, usage: u8) {
+        self.words[usize::from(usage / 64)] &= !(1 << (usage % 64));
+    }
+
     /// The keys in either set.
     fn union(self, other: Self) -> Self {
         self.combine(other, |a, b| a | b)

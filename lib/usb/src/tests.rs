@@ -6,6 +6,7 @@ mod keys;
 mod model;
 mod reports;
 mod samples;
+mod typing;
 
 use std::vec::Vec;
 
