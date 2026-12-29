@@ -54,7 +54,7 @@ impl Marks {
         self.sought = self.sought.map(moved);
         self.typing = self.typing.map(|(era, start)| (era, moved(start)));
         for tracked in &mut self.tracked {
-            tracked.range = change.adjust(tracked.range.clone());
+            tracked.range = without_new(change, tracked.range.clone());
         }
         let is_over_end = change.at < self.fixed && change.at + change.old > self.fixed;
         self.fixed =
@@ -79,6 +79,16 @@ impl Marks {
     }
 }
 
+/// Where the text is after `change` that was in `range` before it, as [`Change::adjust`] says,
+/// but without what was put in place of the last of it.
+fn without_new(change: Change, range: Range<usize>) -> Range<usize> {
+    if range.start < change.at && change.at + change.old == range.end {
+        range.start..change.at
+    } else {
+        change.adjust(range)
+    }
+}
+
 /// What to do with the last group of changes.
 #[derive(Clone, Copy)]
 enum Replay {
@@ -100,9 +110,9 @@ pub struct Pane {
     marks: Marks,
     /// Whether the user was told that the text, as it is, isn't saved.
     pub is_warned: bool,
-    /// The change that was refused last, if nothing came after it: a range, and the bytes to put
-    /// there.
-    refused: Option<(Range<usize>, usize)>,
+    /// The change that was refused last, if the text is still the same: what it belonged to, its
+    /// range, and how many bytes it was to put there.
+    refused: Option<(Run, Range<usize>, usize)>,
 }
 
 impl Pane {
@@ -234,19 +244,37 @@ impl Pane {
         self.marks.typing = None;
     }
 
-    /// Do as [`change`](Pane::change), but refuse the first time what couldn't be undone.
+    /// Do as [`change`](Pane::change), but refuse what couldn't be undone: the first time, or
+    /// always when it is typed, as one key comes after another.
     pub fn edit(&mut self, range: Range<usize>, new: &[u8]) -> Result<Change, Error> {
-        let asked = Some((range.clone(), new.len()));
-        if !self.text.could_undo(range.clone(), new.len()) && self.refused != asked {
-            self.refused = asked;
-            return Err(Error::TooLarge);
+        let range = self.whole(range);
+        if !self.make_undoable(range.clone(), new.len()) {
+            if self.marks.run == Run::Typing {
+                return Err(Error::CutFirst);
+            }
+            let asked = Some((self.marks.run, range.clone(), new.len()));
+            if self.refused != asked {
+                self.refused = asked;
+                return Err(Error::TooLarge);
+            }
         }
         Ok(self.change(range, new)?)
+    }
+
+    /// Whether a change can be undone.  What only puts text in begins a new group if it has no
+    /// room in the last.
+    fn make_undoable(&mut self, range: Range<usize>, new: usize) -> bool {
+        if range.is_empty() && !self.text.could_undo(range.clone(), new) {
+            self.text.end_group();
+        }
+        self.text.could_undo(range, new)
     }
 
     /// Put `new` in place of the text in `range`, and keep all places at the text they are
     /// at.
     pub fn change(&mut self, range: Range<usize>, new: &[u8]) -> Result<Change, NoMemory> {
+        let range = self.whole(range);
+        self.make_undoable(range.clone(), new.len());
         let Changed { change, is_undoable } = self.text.change(range, new)?;
         if !is_undoable {
             self.text.end_group();
@@ -338,9 +366,6 @@ impl Pane {
 
     pub fn select(&mut self, range: Range<usize>) {
         let range = self.whole(range);
-        if range != self.selection() {
-            self.refused = None;
-        }
         self.view.select(range, look::selected(&self.colours));
         self.is_stale = true;
     }

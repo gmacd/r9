@@ -121,7 +121,14 @@ fn a_chord_takes_only_its_own_change_back() {
     p.click(1, start).hold(1).hold(3).hold(1);
     p.editor.change(body, 8..8, b"!").unwrap();
     p.hold(5).hold(0);
-    assert_eq!(p.said(body), "  three\n!");
+    assert_eq!(p.said(body), "otwone  three\n!");
+    let word = p.at(body, "three");
+    p.click(1, word).hold(1).hold(3).hold(1);
+    p.editor.mark(ids[0]).unwrap();
+    p.hold(5).hold(1);
+    assert_eq!(p.said(body), "otwone  three\n!");
+    p.hold(3).hold(0);
+    assert_eq!(p.said(body), "otwone  \n!");
 }
 
 #[test]
@@ -823,8 +830,8 @@ fn what_cannot_be_undone_is_done_when_asked_again() {
         assert_eq!(p.send(), if buttons == 5 { refused } else { Ok(()) });
     }
     p.hold(0);
-    for key in ['a', '\u{8}'] {
-        assert_eq!(p.editor.key(Key::Typed(key)), refused);
+    for key in ['a', '\u{8}', '\u{8}', 'a', 'b'] {
+        assert_eq!(p.editor.key(Key::Typed(key)), Err(Error::CutFirst));
     }
     assert_eq!(p.editor.text(body).unwrap().len(), large.len());
     assert_eq!(p.editor.snarf(), b"xx");
@@ -832,7 +839,6 @@ fn what_cannot_be_undone_is_done_when_asked_again() {
     assert_eq!(fail(&mut p, tag, "Paste"), refused);
     p.click(1, at);
     p.editor.select(body, all).unwrap();
-    assert_eq!(fail(&mut p, tag, "Paste"), refused);
     assert_eq!(fail(&mut p, tag, "Paste"), Ok(()));
     assert_eq!(p.said(body), "xx");
     p.go(at).type_all("yz");
@@ -843,9 +849,83 @@ fn what_cannot_be_undone_is_done_when_asked_again() {
     p.editor.change(body, 0..0, large.as_bytes()).unwrap();
     p.editor.select(body, 0..large.len()).unwrap();
     p.go(at);
-    assert_eq!(p.editor.key(Key::Typed('a')), refused);
-    p.type_all("abc").run(Tag(id), "Undo");
-    assert_eq!(p.said(body), "a");
+    assert_eq!(p.editor.key(Key::Typed(ESC)), refused);
+    assert_eq!(p.editor.key(Key::Typed('a')), Err(Error::CutFirst));
+    p.type_all(&ESC.to_string()).type_all("abc").run(Tag(id), "Undo");
+    assert_eq!(p.said(body), "");
+}
+
+/// A window with one line that is too large for its history.
+fn large_line(p: &mut Player) -> TextId {
+    let body = Body(p.open("/a", ""));
+    p.editor.change(body, 0..0, "0123456789abcdef".repeat(9 << 16).as_bytes()).unwrap();
+    body
+}
+
+#[test]
+fn a_gesture_that_was_refused_can_be_made_again() {
+    let mut p = Player::sized(1, 600, 200);
+    let body = large_line(&mut p);
+    let at = p.spot(body, 0);
+    for is_done in [false, true] {
+        p.click(1, at).hold(1);
+        p.pointer.buttons = 3;
+        assert_eq!(p.send(), if is_done { Ok(()) } else { Err(Error::TooLarge) });
+        p.hold(0);
+        assert_eq!(p.said(body).is_empty(), is_done);
+    }
+}
+
+#[test]
+fn a_refusal_is_for_one_change_of_the_text_as_it_is() {
+    let mut p = Player::sized(1, 600, 200);
+    let body = large_line(&mut p);
+    let (tag, refused) = (left_tag(&p), Err(Error::TooLarge));
+    let len = p.editor.text(body).unwrap().len();
+    let cut = |p: &mut Player| {
+        p.editor.select(body, 0..len).unwrap();
+        fail(p, tag, "Cut")
+    };
+    assert_eq!(cut(&mut p), refused);
+    assert_eq!(p.editor.change(body, 0..len, b""), refused);
+    assert_eq!(cut(&mut p), refused);
+    p.editor.select(body, 1..len).unwrap();
+    assert_eq!(fail(&mut p, tag, "Cut"), refused);
+    assert_eq!(cut(&mut p), refused);
+    p.editor.change(body, 0..1, b"x").unwrap();
+    assert_eq!(cut(&mut p), refused);
+    let TextId::Body(id) = body else { panic!() };
+    p.run(Tag(id), "Undo");
+    assert_eq!(cut(&mut p), refused);
+    assert_eq!(cut(&mut p), Ok(()));
+    assert_eq!(p.said(body), "");
+}
+
+#[test]
+fn a_group_that_is_full_is_ended_by_what_is_put_in() {
+    let mut p = Player::sized(1, 600, 200);
+    let body = Body(p.open("/a", "text"));
+    let part = "0123456789abcde\n".repeat(3 << 16);
+    p.editor.change(body, 0..4, b"").unwrap();
+    for at in 0..3 {
+        p.editor.change(body, at * part.len()..at * part.len(), part.as_bytes()).unwrap();
+    }
+    assert!(p.editor.text(body).unwrap().can_undo());
+    p.run(Tag(body.window().unwrap()), "Undo");
+    assert_eq!(p.editor.text(body).unwrap().len(), 2 * part.len());
+}
+
+#[test]
+fn both_ends_of_a_tracked_range_leave_out_what_is_put_there() {
+    let changes = [(1..3, 4..9), (2..4, 5..9), (5..8, 2..5), (6..9, 2..6), (4..5, 2..10)];
+    let ends = [(2..2, 5..11), (8..8, 2..8), (2..8, 5..5), (1..9, 1..1)];
+    for (at, after) in changes.into_iter().chain(ends) {
+        let (mut p, ids) = Player::new(&["0123456789\n"]);
+        let body = Body(ids[0]);
+        let track = p.editor.track(body, 2..8).unwrap();
+        p.editor.change(body, at.clone(), b"new").unwrap();
+        assert_eq!(p.editor.tracked(track), Ok(after), "{at:?}");
+    }
 }
 
 #[test]
@@ -890,8 +970,10 @@ fn the_same_chord_again_does_nothing() {
     p.click(1, word).hold(1).hold(5).hold(1);
     let mark = p.editor.mark(ids[0]).unwrap();
     p.editor.mark_saved(ids[0], Some(mark)).unwrap();
-    p.hold(3).hold(1).hold(5).hold(0);
+    p.hold(3);
     assert_eq!((p.said(body).as_str(), p.editor.snarf()), ("one S three\n", &b"S"[..]));
+    p.hold(1).hold(5).hold(0);
+    assert_eq!(p.said(body), "one S three\n");
     let word = p.at(body, "three");
     p.click(1, word).hold(1);
     p.pointer.buttons = 5;
@@ -899,6 +981,12 @@ fn the_same_chord_again_does_nothing() {
     p.hold(1).hold(3).hold(1);
     assert_eq!(p.said(body), "one S three\n");
     p.hold(5).hold(0);
+    assert_eq!(p.said(body), "one S S\n");
+    let word = p.at(body, "one");
+    p.click(1, word).hold(1);
+    p.pointer.buttons = 3;
+    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    p.hold(1).hold(5).hold(0);
     assert_eq!(p.said(body), "one S S\n");
 }
 

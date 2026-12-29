@@ -4,9 +4,10 @@
 //!   place within half a second it selects what [`Text::double_click`] says, and then moves
 //!   don't change that.
 //! - **1, then 2 or 3** while it is held cuts, or pastes.  The other one after that takes it
-//!   back: 1-2-3 only copies, and 1-3-2 does nothing.  When it can't be taken back, as when the
-//!   program changed the text in between, or failed, the other one does nothing.  The same one
-//!   again does nothing either, unless it failed.  The selection doesn't follow the mouse any
+//!   back: 1-2-3 only copies, and 1-3-2 does nothing.  When the program changed the
+//!   text or saved it in between, nothing can be taken back: then 3 pastes what 2 cut, and 2
+//!   does nothing after 3.  The other one does nothing either when the first failed, nor does the
+//!   same one again, unless it failed.  The selection doesn't follow the mouse any
 //!   more.  What could be redone before a chord can't be after it, not even when the chord is
 //!   taken back.
 //! - **2 and 3** give the text they are swept over to be run or looked for.  A click means
@@ -295,10 +296,16 @@ impl Editor {
     fn chord(&mut self, text: TextId, last: Option<Chord>, button: Button) -> Result<(), Error> {
         let edit = if button == Button::Middle { Edit::Cut } else { Edit::Paste };
         if let Some(last) = last.filter(|last| last.is_done || last.edit != edit) {
-            if last.is_done && last.edit != edit && self.desk.pane_mut(text)?.take_back() {
-                self.hold = Hold::Chord { text, last: None };
+            if !last.is_done || last.edit == edit {
+                return Ok(());
             }
-            return Ok(());
+            if self.desk.pane_mut(text)?.take_back() {
+                self.hold = Hold::Chord { text, last: None };
+                return Ok(());
+            }
+            if edit == Edit::Cut {
+                return Ok(());
+            }
         }
         let result = match edit {
             Edit::Cut => self.cut(text, Run::Chord),
