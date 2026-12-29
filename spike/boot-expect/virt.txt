@@ -97,6 +97,7 @@ test: ok
 sleep: ok
 tee: ok
 touch: ok
+cmp: ok
 basename: ok
 pwd: ok
 lc: ok
