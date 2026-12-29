@@ -33,7 +33,12 @@ impl Screen {
 /// The machine's screen.  It is an error to have none, or one that this library
 /// does not know how to draw on.
 pub fn screen() -> Result<Screen, Error> {
-    Ok(describe(&File::open("/dev/fbctl", OREAD)?)?.0)
+    screen_of("/dev/fbctl")
+}
+
+/// The screen that the file `ctl` describes, as `/dev/fbctl` does.
+pub fn screen_of(ctl: &str) -> Result<Screen, Error> {
+    Ok(describe(&File::open(ctl, OREAD)?)?.0)
 }
 
 /// Have the new window that `spec` describes, which `server`, `/srv/wsys`, makes, be the

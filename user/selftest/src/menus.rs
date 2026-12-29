@@ -115,6 +115,10 @@ pub fn check(screen: &Shown) {
 
     check_hung(screen, &point);
     expect_mouse(38);
+    for (clicked, y, printed) in [(480, 315, "two words\n"), (200, 300, "")] {
+        check_menu(screen, &point, (clicked, y), printed);
+    }
+    expect_mouse(37);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
     regain_mouse(42);
@@ -137,7 +141,7 @@ pub fn check(screen: &Shown) {
     }
 
     write_file("/mnt/1/wctl", b"hide");
-    expect(read_file("/mnt/hidden") == b"/boot/bin/cat\n", "the hidden windows");
+    expect(read_file("/mnt/hidden") == b"1 /boot/bin/cat\n", "the hidden windows");
     write_file("/mnt/1/wctl", b"unhide");
 
     let ours = processes();
@@ -181,6 +185,34 @@ fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
             screen.expect_all(&[(481, 281, BACKGROUND)]);
         }
         Err(err) => libr9::fail("window", err),
+    }
+}
+
+/// The program `menu`, at 500, 300, prints what a click at `place` chooses, and ends without an
+/// error.
+fn check_menu(
+    screen: &Shown,
+    point: &impl Fn(&[(usize, usize, u32)]),
+    place: (usize, usize),
+    printed: &str,
+) {
+    point(&[(500, 300, 0)]);
+    screen.expect_all(&[(501, 301, WHITE)]);
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(Forked::Child) => {
+            capture("/boot/bin/menu", &["one", "two words"], b"").expect_ok(printed);
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(_)) => {
+            screen.expect_all(&[(443, 271, menu::PAPER), (443, 328, menu::PAPER)]);
+            point(&[(480, 280, 0)]);
+            screen.expect_all(&[(443, 271, menu::CHOSEN_PAPER), (443, 328, menu::PAPER)]);
+            point(&[(place.0, place.1, 1), (place.0, place.1, 0)]);
+            let is_ended = libr9::wait().is_ok_and(|ended| ended.status.is_empty());
+            expect(is_ended, "menu");
+            screen.expect_all(&[(443, 271, BACKGROUND)]);
+        }
+        Err(err) => libr9::fail("menu", err),
     }
 }
 
