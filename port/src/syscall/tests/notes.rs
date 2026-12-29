@@ -533,6 +533,39 @@ fn interrupt_key_notes_a_group(type_keys: fn(&[u8])) {
     crate::devcons::tests::reset();
 }
 
+/// The interrupt key is given to the group of a process by its pid, whoever writes that, and
+/// not to a process that has ended, nor to one of the kernel's, which has no group.
+#[test]
+fn the_interrupt_key_is_given_by_pid() {
+    let _lock = crate::proc::lock_for_test();
+    crate::devcons::tests::reset();
+    let mut page = UserPage::new(1024);
+    let me = start(&mut page);
+    let (apart, ended) = (fork(RFNOTEG), fork(RFNOTEG));
+    end_for_test(ended);
+    let kernel = kproc("kernel", |_| {}, 0);
+    let consctl = path_call(&mut page, OPEN, b"/dev/consctl", [OWRITE, 0]);
+    let mut give = |text: &str| write_call(&mut page, consctl, text.as_bytes());
+    let noted = || {
+        crate::devcons::tests::type_keys(b"\x03");
+        let noted = [me, apart, kernel].map(crate::proc::has_note_for_test);
+        [me, apart].into_iter().for_each(crate::proc::take_notes_for_test);
+        noted
+    };
+    for text in [format!("notegroup {apart}"), format!("notegroup  {apart}\n")] {
+        assert_eq!(give("notegroup"), 9);
+        assert_eq!(noted(), [true, false, false]);
+        assert_eq!(give(&text), text.len() as u64);
+        assert_eq!(noted(), [false, true, false]);
+    }
+    for (pid, err) in [(ended, ERR_GONE), (0, ERR_GONE), (Pid::MAX, ERR_GONE), (kernel, ERR_PERM)] {
+        assert_eq!(give(&format!("notegroup {pid}")), ERR);
+        assert_eq!(last_error(), err.as_bytes(), "{pid}");
+        assert_eq!(noted(), [false, true, false], "{pid}");
+    }
+    crate::devcons::tests::reset();
+}
+
 /// `pid` and `ppid` are of the process that reads, whoever opened the file.
 #[test]
 fn a_process_reads_its_own_pid() {

@@ -7,7 +7,9 @@
 //!   read of `cons` gives bytes as they are typed, until `rawoff` is written to the same
 //!   open file or that is closed.  The mode lasts while any open file asks for it.
 //!   `notegroup`, r9's own, has the interrupt key send its note to the note group the
-//!   writer is in then.
+//!   writer is in then, and `notegroup N` to the one the process N is in then.  A process
+//!   that has ended is refused with [`ERR_GONE`](proc::ERR_GONE) and a kernel process,
+//!   which is in no group, with [`ERR_PERM`]; the key stays with the group that had it.
 //! - `pid` and `ppid`: the pid of the process that reads, and of its parent, or 0 when
 //!   that has gone.  It is a decimal number and nothing after it.
 //! - `time`: the seconds and the nanoseconds since the epoch, the ticks of the monotonic
@@ -31,9 +33,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Text};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Text};
 use crate::devcons::{self, RawHold};
-use crate::proc;
+use crate::proc::{self, Pid};
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
@@ -129,9 +131,22 @@ fn control(chan: &Chan, buf: &[u8]) -> crate::Result<()> {
     match buf.trim_ascii() {
         b"rawon" => hold.set(true),
         b"rawoff" => hold.set(false),
-        b"notegroup" => devcons::set_note_group(proc::note::group(caller()?.pid)?),
-        _ => return Err(ERR_BADCTL),
+        b"notegroup" => set_note_group_of(caller()?.pid)?,
+        message => {
+            let pid = message.strip_prefix(b"notegroup ").ok_or(ERR_BADCTL)?;
+            set_note_group_of(decimal(pid.trim_ascii_start())? as Pid)?;
+        }
     }
+    Ok(())
+}
+
+/// Have the interrupt key send its note to the group that the process `pid` is in.
+fn set_note_group_of(pid: Pid) -> crate::Result<()> {
+    let group = proc::note::group(pid)?;
+    if group == 0 {
+        return Err(ERR_PERM);
+    }
+    devcons::set_note_group(group);
     Ok(())
 }
 
@@ -395,8 +410,11 @@ pub(crate) mod tests {
         assert!(!is_raw());
 
         let c = open(CONSCTL_PATH, OWRITE).expect("it opens");
-        for bad in [&b""[..], b"raw", b"holdon", b"rawon rawoff"] {
+        for bad in [&b""[..], b"raw", b"holdon", b"rawon rawoff", b"notegroups"] {
             assert_eq!(write(&c, bad), Err(ERR_BADCTL));
+        }
+        for bad in [&b"notegroup x"[..], b"notegroup -1", b"notegroup 1 2"] {
+            assert_eq!(write(&c, bad), Err(ERR_BADARG));
         }
         crate::proc::reset_for_test();
     }

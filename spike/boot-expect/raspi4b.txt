@@ -137,6 +137,7 @@ screentest: drew
 statuses: ok
 cons: pid ok
 cons: time ok
+cons: claim ok
 selftest: echoes each line until ^D
 ping
 echo: ping

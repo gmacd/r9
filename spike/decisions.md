@@ -129,7 +129,7 @@ was complete; there is no journal.
 
 - The interrupt key is ^C, not Plan 9's DEL: a serial terminal's
   backspace sends DEL.
-- ^C notes the group that wrote `notegroup` to `#c/consctl`; `rc`
+- ^C notes the group that wrote `notegroup` to `consctl`, or that of the pid after it; `rc`
   claims the key before each prompt and after each foreground wait.
 - An error of `rc`'s own ends a shell that is not interactive, as
   Plan 9's; a second ^C gives up the wait for a foreground command.
