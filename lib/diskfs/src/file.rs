@@ -172,6 +172,7 @@ impl<D: Device> Fs<D> {
             }
             return Ok(());
         };
+        self.has_linked |= table_at != 0;
         let new_at = if table_at == 0 { taken[0] } else { table_at };
         self.write_data(new_at, table)?;
         let Some(outer_at) = path.outer_at else {
@@ -180,6 +181,7 @@ impl<D: Device> Fs<D> {
         };
         if table_at == 0 {
             self.read_or_zero(outer_at, table)?;
+            self.has_linked |= outer_at != 0;
             set_pointer(table, path.outer_index(), new_at);
             let outer_at = if outer_at == 0 { taken[1] } else { outer_at };
             self.write_data(outer_at, table)?;
@@ -359,12 +361,22 @@ impl<D: Device> Fs<D> {
         if len > inode.length {
             self.clear_tail(inode)?;
         }
-        let keep = blocks_in(len);
         let is_cut = len < inode.length || !inode.is_used;
         inode.length = len;
         if !is_cut {
             return self.write_inode(ino, inode);
         }
+        self.end_at_length(ino, inode)
+    }
+
+    /// Take the blocks after the end of the file `inode`, whose number is `ino`, out of it, and
+    /// write the inode.
+    pub(crate) fn end_at_length(
+        &mut self,
+        ino: u32,
+        inode: &mut Inode,
+    ) -> Result<(), &'static str> {
+        let keep = blocks_in(inode.length);
         let old = inode.pointers;
         for (index, &block) in old.iter().enumerate() {
             let (base, depth) = pointer_place(index);

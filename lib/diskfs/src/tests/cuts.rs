@@ -1124,8 +1124,8 @@ fn a_file_cut_in_part_grows_with_zeros() {
     let old = vec![1; 1100 * BLOCK];
     fs.write(id, 0, &old, BY).unwrap();
     let start = fs.into_device().image();
-    let (mut kept, mut stopped) = (0, 0);
-    for len in [13 * BLOCK + 3, 1060 * BLOCK] {
+    let (mut kept, mut stopped) = ([0; 2], 0);
+    for (turn, len) in [13 * BLOCK + 3, 1060 * BLOCK].into_iter().enumerate() {
         for bad in 1.. {
             let tape = Tape::new(start.clone());
             let mut fs = Fs::mount(tape.clone()).unwrap();
@@ -1145,14 +1145,50 @@ fn a_file_cut_in_part_grows_with_zeros() {
                     stopped += 1;
                 }
                 Ok(()) => {
-                    kept += usize::from(now == old.len());
+                    kept[turn] += usize::from(now == old.len());
                     assert_eq!(fs.read(id, 0, &mut data).unwrap(), old.len());
                     assert!(data[now..].iter().all(|&byte| byte == 0), "read {bad} fails");
                 }
             }
         }
     }
-    assert!(kept > 0 && stopped > 0, "{kept} kept, {stopped} stopped");
+    // The first read is of the inode, and the next are of the pointers that change: one block for
+    // the first length and two for the other.
+    assert!(kept[0] >= 2 && kept[1] >= 3 && stopped > 0, "{kept:?} kept, {stopped} stopped");
+}
+
+/// What a write that a failed read ended has put after the end of a file doesn't show when the
+/// file grows.
+#[test]
+fn a_refused_write_does_not_show_later() {
+    let mut refused = 0;
+    for blocks in [5, 13, 1035, 2059] {
+        let mut tape = Tape::blank(2200);
+        crate::format(&mut tape, BY).unwrap();
+        let mut fs = Fs::mount(tape).unwrap();
+        let id = fs.create(ROOT, "a", 0o644, BY).unwrap();
+        let old = vec![1; blocks * BLOCK];
+        fs.write(id, 0, &old, BY).unwrap();
+        let start = fs.into_device().image();
+        for bad in 1.. {
+            let tape = Tape::new(start.clone());
+            let mut fs = Fs::mount(tape.clone()).unwrap();
+            tape.reel().reads = 0;
+            tape.reel().bad_read = bad;
+            let result = fs.write(id, old.len() as u64, &[3; 2 * BLOCK], BY);
+            tape.reel().bad_read = 0;
+            if result.is_ok() {
+                break;
+            }
+            refused += 1;
+            fs.set_len(id, (old.len() + 4 * BLOCK) as u64, BY).unwrap();
+            let mut data = vec![2; old.len() + 4 * BLOCK];
+            assert_eq!(fs.read(id, 0, &mut data).unwrap(), data.len());
+            let is_zero = data[old.len()..].iter().all(|&byte| byte == 0);
+            assert!(data.starts_with(&old) && is_zero, "{blocks} blocks: read {bad} fails");
+        }
+    }
+    assert!(refused > 8, "{refused} refused");
 }
 
 /// A write that a failed read ends may have changed the file, whose version says so.
