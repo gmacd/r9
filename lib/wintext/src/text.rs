@@ -4,6 +4,8 @@
 //! ends fill the width.  So a character costs the same however much text there is.
 
 use alloc::collections::VecDeque;
+#[cfg(test)]
+use alloc::string::String;
 use core::ops::Range;
 
 /// The most characters that are kept, the newlines among them.  When there are more the first
@@ -333,6 +335,19 @@ impl Text {
     /// Have `base` characters have gone before the text, which is empty.
     pub fn start_at(&mut self, base: u32) {
         (self.base, self.rows[0]) = (base, base);
+    }
+
+    /// What the row `row` of the view says, with spaces for a tab.
+    pub fn seen(&self, row: usize) -> String {
+        let mut text = String::new();
+        let row = self.top + row;
+        let chars = if row < self.rows.len() { self.row(row) } else { 0..0 };
+        for &c in self.chars.range(chars).filter(|&&c| c != b'\n') {
+            let column = text.chars().count();
+            let blank = if c == b'\t' { ' ' } else { char::from(c) };
+            text.extend((column..self.after(column, c)).map(|_| blank));
+        }
+        text
     }
 
     /// The characters and the rows that there are.

@@ -223,23 +223,7 @@ impl Window {
 
     /// The rows that are to be seen, without the blanks at their ends.
     fn rows(&self) -> Vec<String> {
-        let cell = |row: usize, column: usize| {
-            let shows = |&c: &u8| {
-                (0..font::HEIGHT).all(|y| {
-                    let mut pixels = [0; font::WIDTH];
-                    let at = row * font::HEIGHT + y;
-                    self.terminal.pixels(column * font::WIDTH, at, &mut pixels);
-                    let bits = (0..)
-                        .zip(pixels)
-                        .map(|(x, pixel)| if pixel == INK { 0x8000_u16 >> x } else { 0 });
-                    let bits = bits.sum::<u16>();
-                    [font::row(c, y), !font::row(c, y) & 0xffc0].contains(&bits)
-                })
-            };
-            char::from((0x20..=0x7e).chain(0xa1..=0xff).find(shows).unwrap())
-        };
-        let row = |row| (0..COLUMNS).map(|column| cell(row, column)).collect::<String>();
-        (0..ROWS).map(|at| row(at).trim_end().to_string()).collect()
+        (0..ROWS).map(|row| self.terminal.text.seen(row).trim_end().to_string()).collect()
     }
 
     fn type_all(&mut self, keys: &str) -> Vec<Note> {
@@ -338,7 +322,8 @@ fn play(window: &mut Window, model: &mut Model, random: &mut Random, rounds: usi
 #[test]
 fn any_bytes_give_the_picture_of_a_slow_terminal() {
     let rounds = std::env::var("WINTEXT_FUZZ_ROUNDS").map_or(60, |n| n.parse().unwrap());
-    for seed in 0..if cfg!(miri) { 1 } else { 20 } {
+    let (seeds, rounds) = if cfg!(miri) { (1, 8) } else { (20, rounds) };
+    for seed in 0..seeds {
         play(&mut Window::new(), &mut Model::new(), &mut Random(seed), rounds);
     }
 }

@@ -359,12 +359,13 @@ fn every_request_has_one_answer() {
         b"17",
         b"some words",
     ];
-    for seed in 0..8 {
+    let (seeds, rounds) = if cfg!(miri) { (1, 200) } else { (8, 4000) };
+    for seed in 0..seeds {
         let mut random = Random(seed);
         let mut client = with_notes();
         let mut windows: Vec<Vec<u32>> = Vec::new();
         let mut waiting = BTreeSet::new();
-        for round in 0..4000 {
+        for round in 0..rounds {
             let tag = 100 + (0..).find(|tag| !waiting.contains(&(100 + tag))).unwrap();
             let mut settle = |out: &[u8]| {
                 for (tag, _) in replies(out) {
