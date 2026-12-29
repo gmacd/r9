@@ -92,6 +92,18 @@ has " wsys"
 has " 1 *5 *10"
 run 'rm -r $home/bin; halt' "$halted" "$drive"
 
+# A shell that halts the machine runs its sigexit, also one that another started, but one that hangs
+# doesn't keep the machine.  A shell that can't tell init ends all the same.
+bye='fn sigexit {for(i in 1 2 3) {echo bye $i >>$home/bye; ls / >/dev/null}}; halt'
+run "$bye" "$halted" "$drive"
+run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
+has "bye 3"
+run "rc -c '$bye'" "$halted" "$drive"
+run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
+has "bye 3"
+run 'fn sigexit {while() sleep 1000}; halt' "$halted" "$drive"
+run 'init=99999; halt' "$halted" "$drive"
+
 run 'mv /n/disk/bin /n/disk/old; mkdir /n/disk/bin; rm -r /n/disk/lib; halt' "$halted" "$drive"
 hasnt "did not end"
 run 'echo shell^ed' "shelled" "$drive"

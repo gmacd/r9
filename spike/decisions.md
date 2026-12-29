@@ -337,9 +337,12 @@ that has the console's keys does it, and nothing is new in the kernel or in the 
 2026-12-29, M9-T16.
 
 - `init` waits for its own shell only, so the status `halt` of a shell in a window reaches nobody. The function `halt` of the profile now
-  writes the note `halt` to `init`, whose pid is in `$init`, and then ends its shell with `halt` as before. Every shell inherits it, so `halt`
+  writes the note `halt $pid` to `init`, whose pid is in `$init`, and then ends its shell with `halt` as before. Every shell inherits it, so `halt`
   ends the machine from anywhere, also from an `rc` started in the first shell, which only ended itself before. A profile of a user's own that has the old `halt` works
   as before in the first shell, and in a window ends that shell only.
+- `init` waits until the shell that the note names has ended, so that it runs its `sigexit`, and then ends all others. It waits 2 s at most for all such shells together, so one that hangs doesn't keep the machine.
+  Up to 8 are remembered. A note without a pid ends the work at once. In a subshell `$pid` is that of its shell, which goes on for those 2 s, unless it ends by itself. The shell around a nested `rc` is ended without its `sigexit`.
+- The note is written in a subshell, so that a wrong `$init` can't keep `exit halt` from being run.
 - A note that comes just before a wait doesn't end it. So `init` sets an alarm of 100 ms until its main program has seen the note.
 - The kernel hands `init` one boot argument, `windows`, as `windows=no` among its arguments, and `init` puts each argument with a `=` in the environment. Others are not passed: the firmware of
   a Raspberry Pi adds many of its own.
@@ -353,6 +356,8 @@ seen in the windows, so the line is the last.
 - The profile binds `$home/bin/rc` before `/bin` also with `windows=no`, if the directory is there.
 - Each login runs the profile. `wsys -i` does nothing, and says nothing, if a window system answers already. When it was killed, the next login
   brings the windows back.
+- `wsys -i` asks that first, so it is quiet in a window too. When the screen, the mouse or the keyboard is in use it tries again for 2 s each: another login may be starting the windows,
+  or a window system that was killed may be ending. If another program has the screen, its error comes that much later.
 - `wsys -i name` runs `/bin/name`, without arguments, as it runs the scripts of the menus: with the name space and environment of the login, a note group of its own, and nobody who waits for it.
 
 ## 54. `window` returns once its command runs, and has the error as its status

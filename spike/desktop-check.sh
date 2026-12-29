@@ -187,6 +187,8 @@ enter_for_file "pwd >/tmp/first" /tmp/first '$home'
 shell "wsys -i winstart && echo another^' start'" "another start"
 has_said "wsys: " && fail "a window system that runs already is an error"
 shell "if(! test -d /mnt/2) echo no^' second window'" "no second window"
+shell "window -w -r 40 60 100 80 rc -c 'wsys -i winstart' >[2]/tmp/said; cat /tmp/said; if(! test -s /tmp/said) echo quiet^' in a window'" \
+    "quiet in a window"
 
 # Scripts for the other buttons go here, in place of those of the machine, which has none for
 # the middle one.
@@ -580,13 +582,22 @@ wait_for "the console has no keyboard" types
 
 # The keys that were typed are on the shell's line yet.
 printf '\025' >&4
-shell "wsys -i winstart; echo; echo started^' again'" "started again"
-shell "while(! mount /srv/wsys /mnt >[2]/dev/null || ! test -d /mnt/2) sleep 1; echo all^' is back'" \
-    "all is back"
+# Two logins at once start one window system, and one just after another was killed starts its own.
+all_back() {
+    shell "while(! mount /srv/wsys /mnt >[2]/dev/null || ! test -d /mnt/2) sleep 1; echo $1^' is back'" \
+        "$1 is back"
+}
+shell "wsys -i winstart & wsys -i winstart; wait; echo; echo started^' again'" "started again"
+all_back all
+shell "kill wsys | rc; wsys -i winstart; echo; echo started^' at once'" "started at once"
+all_back everything
+has_said "wsys: /" && fail "a window system that starts beside another says so"
 shell "window -r 20 520 300 200 cat /dev/zero; window -r 340 520 200 200 fbflip 100000; echo busy^' windows'" \
     "busy windows"
+echo "fn sigexit {for(i in 1 2 3) {echo bye^' of the window' \$i >'#c/cons'; ls / >/dev/null}}" >&4
 shell "window -r $place; echo last^' window'" "last window"
 wait_for "the last window is not the current one" has_pixels 559,200,$current
 enter halt has_said "init: all memory was given back"
+has_said "bye of the window 3" || fail "halt keeps a shell in a window from its sigexit"
 grep -qi panic "$dir/log" && fail "panic"
 echo "desktop-check: ok"
