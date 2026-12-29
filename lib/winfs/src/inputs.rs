@@ -118,6 +118,27 @@ impl Inputs {
         }
     }
 
+    /// Give the mouse to `window`, whose picture is at `area`, with all that `kept` has.
+    pub fn give_mouse(&mut self, window: u32, area: Rect, kept: &mut Mouse) {
+        self.holder = Some(window);
+        let Some(queues) = self.windows.get_mut(&window) else { return };
+        while let Some(then) = kept.take() {
+            queues.mouse.put(Pointer { x: then.x - area.left, y: then.y - area.top, ..then });
+        }
+    }
+
+    /// Whether a program has `mouse` of `window` open.
+    pub fn has_mouse_open(&self, window: u32) -> bool {
+        self.windows.get(&window).is_some_and(|queues| queues.mouse.is_open())
+    }
+
+    /// Take the mouse from the window that has it, until all buttons are up.
+    pub fn free_mouse(&mut self) {
+        if let Some(window) = self.holder {
+            self.take_mouse(window);
+        }
+    }
+
     /// Take the mouse from `window` until all buttons are up, if it has it.
     pub fn take_mouse(&mut self, window: u32) {
         if self.holder == Some(window) {
