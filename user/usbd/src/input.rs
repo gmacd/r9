@@ -35,7 +35,7 @@ const RESTART_PAUSE_MS: u64 = 500;
 const LONG_ENOUGH_MS: i64 = 60_000;
 
 /// How often a device is asked what it is before it counts as silent, with [`RESTART_PAUSE_MS`]
-/// after each.
+/// between two.
 const QUESTIONS: usize = 3;
 
 /// The most clicks of the wheel that one report passes on.
@@ -67,8 +67,10 @@ impl From<&'static str> for Failure {
 }
 
 /// Drive the device called `name` until it is gone, or doesn't work any more.  An interface that
-/// fails again and again is left out, and the others go on.  One that doesn't answer at all is not
-/// tried again here: the error is [`NO_ANSWER`] then, and only a reset helps.
+/// fails again and again is left out, and the others go on.  The error is
+/// [`NO_ANSWER`] if only a reset may help: at once for a device that doesn't even say what it is,
+/// and after the restarts for one that always leaves another request for the whole device
+/// unanswered.
 pub fn drive(name: &str) -> Result<(), Error> {
     let mut left_out = Vec::new();
     let mut restarts = 0;
@@ -98,13 +100,12 @@ pub fn drive(name: &str) -> Result<(), Error> {
 /// Whether the device called `name` doesn't even say what it is, which any device has to.  One
 /// that refuses to does answer.
 fn is_silent(name: &str) -> bool {
-    (0..QUESTIONS).all(|_| {
-        let answer = Device::open(name).and_then(|device| device.ask(Setup::device_descriptor(18)));
-        let is_silent = answer.is_err_and(|err| err == NO_ANSWER);
-        if is_silent {
+    (0..QUESTIONS).all(|n| {
+        if n > 0 {
             libr9::sleep(RESTART_PAUSE_MS);
         }
-        is_silent
+        let answer = Device::open(name).and_then(|device| device.ask(Setup::device_descriptor(18)));
+        answer.is_err_and(|err| err == NO_ANSWER)
     })
 }
 
@@ -387,7 +388,7 @@ static IS_REPEATING: AtomicBool = AtomicBool::new(false);
 
 /// Have reads interrupted in `ms` milliseconds and then again at every repeat, so that one which
 /// starts just after the alarm doesn't miss it; or never.
-fn set_alarm(ms: Option<u64>) {
+pub fn set_alarm(ms: Option<u64>) {
     IS_REPEATING.store(ms.is_some(), Ordering::Relaxed);
     libr9::alarm(ms.unwrap_or(0));
 }
