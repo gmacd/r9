@@ -10,6 +10,7 @@ use ninep::msg::{
     message_len,
 };
 use ninep::{DMDIR, QTDIR, Qid, Stat};
+use wintext::Note;
 
 use input::Pointer;
 
@@ -845,6 +846,7 @@ impl<M: Memory> Server<M> {
             ("unhide", []) => self.desk.set_hidden(id, false),
             ("delete", []) => {
                 self.desk.window(id)?;
+                self.consoles.send(id, Note::Hangup);
                 self.remove(id, out);
                 Ok(())
             }

@@ -4,6 +4,10 @@
 //! What a program prints is in the text at once.  Once a window was given more than
 //! [`FRAME_TEXT`] since the last frame, the reply to a write waits for the next, so a program
 //! that prints without end gets no further than the screen does, and leaves time for input.
+//!
+//! A process has one request at a time, so the kernel's 64 processes, all at consoles, stay below
+//! [`WAITING_MAX`].  Only a client that is no mount of this kernel gets there.  More of its writes
+//! are answered at once then, and more of its reads fail.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -19,11 +23,10 @@ use crate::desk::{Desk, ERR_GONE};
 use crate::inputs::ERR_CLOSED;
 use crate::server::put;
 
-/// The most reads and writes of one window's `cons` that wait.  With a flip and a read of
-/// `mouse` and of `kbd`, those of all windows leave room in the 256 requests that the kernel
-/// can have unanswered.
-pub(crate) const READS_MAX: usize = 4;
-pub(crate) const WRITES_MAX: usize = 2;
+/// The most reads and writes of `cons` that wait, in all windows together.  With a flip and a
+/// read of `mouse` and of `kbd` for each window they leave room in the 256 requests that the
+/// kernel can have unanswered.
+pub(crate) const WAITING_MAX: usize = 128;
 
 /// The bytes that a window takes for a frame before a write waits.
 pub(crate) const FRAME_TEXT: usize = 16 * 1024;
@@ -36,7 +39,7 @@ const NOTE_LEN: usize = 32;
 
 const ERR_MESSAGE: &str = "bad console control message";
 const ERR_NOPID: &str = "notegroup needs a pid in a window";
-const ERR_READS: &str = "too many reads of the console wait";
+const ERR_READS: &str = "too many reads of consoles wait";
 const ERR_READER: &str = "file in use";
 
 /// A read whose reply waits.
@@ -123,8 +126,13 @@ impl Consoles {
         }
     }
 
-    /// Have a read of up to `count` bytes, which is not 0, wait for [`answer`](Consoles::answer), which comes
-    /// after each request.
+    /// The number of reads and writes that wait.
+    fn waiting(&self) -> usize {
+        self.windows.values().map(|console| console.reads.len() + console.writes.len()).sum()
+    }
+
+    /// Have a read of up to `count` bytes, which is not 0, wait for
+    /// [`answer`](Consoles::answer), which comes after each request.
     pub fn read(
         &mut self,
         window: u32,
@@ -132,11 +140,12 @@ impl Consoles {
         fid: u32,
         count: usize,
     ) -> Result<(), &'static str> {
-        let reads = &mut self.console(window)?.reads;
-        if reads.len() == READS_MAX {
+        let is_full = self.waiting() >= WAITING_MAX;
+        let console = self.console(window)?;
+        if is_full {
             return Err(ERR_READS);
         }
-        reads.push_back(Read { tag, fid, count });
+        console.reads.push_back(Read { tag, fid, count });
         Ok(())
     }
 
@@ -148,10 +157,11 @@ impl Consoles {
         data: &[u8],
         desk: &mut Desk<M>,
     ) -> Result<bool, &'static str> {
+        let is_full = self.waiting() >= WAITING_MAX;
         let console = self.console(window)?;
         desk.change_terminal(window, |terminal| terminal.write(data))?;
         console.taken = console.taken.saturating_add(data.len());
-        if console.taken <= FRAME_TEXT || console.writes.len() == WRITES_MAX {
+        if console.taken <= FRAME_TEXT || is_full {
             return Ok(true);
         }
         console.writes.push(Write { tag, count: data.len() as u32 });
@@ -183,9 +193,14 @@ impl Consoles {
 
     /// Do what the character `key`, typed in `window`, does.
     pub fn type_key<M: Memory>(&mut self, window: u32, key: char, desk: &mut Desk<M>) {
-        let note = desk.change_terminal(window, |terminal| terminal.type_key(key));
-        let group = self.windows.get(&window).and_then(|console| console.group);
-        if let (Ok(Some(note)), Some(pid)) = (note, group)
+        if let Ok(Some(note)) = desk.change_terminal(window, |terminal| terminal.type_key(key)) {
+            self.send(window, note);
+        }
+    }
+
+    /// Have `note` sent to the group that asked for the notes of `window`, if one did.
+    pub fn send(&mut self, window: u32, note: Note) {
+        if let Some(pid) = self.windows.get(&window).and_then(|console| console.group)
             && self.notes.len() < NOTES_MAX
             && !self.notes.contains(&(pid, note))
         {

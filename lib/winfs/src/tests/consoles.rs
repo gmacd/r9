@@ -3,7 +3,7 @@
 use alloc::collections::BTreeSet;
 
 use super::*;
-use crate::consoles::{FRAME_TEXT, READS_MAX, WRITES_MAX};
+use crate::consoles::{FRAME_TEXT, WAITING_MAX};
 use wintext::Terminal;
 
 const NOTES: u32 = FRAME + 3;
@@ -120,13 +120,9 @@ fn reads_are_answered_in_turn() {
     let mut client = Client::new();
     let [root, cons] = with_console(&mut client);
     let other = client.open(root, "cons", OREAD).unwrap();
-    let last = 10 + READS_MAX as u16;
-    for tag in 10..last {
-        let fid = if tag % 2 == 0 { cons } else { other };
+    for (tag, fid) in [(10, cons), (11, other), (12, cons), (13, other)] {
         assert!(client.start_read(tag, fid).is_empty());
     }
-    let refused = [say(last, "too many reads of the console wait")];
-    assert_eq!(client.start_read(last, cons), refused);
     assert_eq!(client.press("ca|c\n|"), [say(10, "a\n")]);
     assert_eq!(replies(&client.send(9, &T::Flush { oldtag: 11 })), [(9, R::Flush)]);
     let out = client.send(9, &T::Clunk { fid: cons });
@@ -172,10 +168,9 @@ fn a_program_that_prints_without_end_waits_for_frames() {
                 sent += 8000;
                 assert!(sent <= FRAME_TEXT, "{sent} bytes were taken for a frame");
             }
-            for tag in 8..7 + WRITES_MAX as u16 {
+            for tag in 8..70 {
                 assert!(client.send(tag, &write(cons, b"x")).is_empty());
             }
-            assert_eq!(client.call(&write(cons, b"x")).unwrap(), b"1", "no more of them wait");
             client.press("cq|");
             assert_eq!(client.drain(kbd).len(), usize::from(command == "top"));
             client.send(FRAME_TAG, &T::Read { fid: FRAME, offset: 0, count: 100 });
@@ -184,10 +179,62 @@ fn a_program_that_prints_without_end_waits_for_frames() {
             client.server.compose(&mut client.buffers[1 - client.shown], &mut out);
             client.shown = 1 - client.shown;
             let tags: Vec<_> = replies(&out).iter().map(|(tag, _)| *tag).collect();
-            assert_eq!(tags, [FRAME_TAG, 7, 8]);
+            assert_eq!(tags, [FRAME_TAG].into_iter().chain(7..70).collect::<Vec<_>>());
             assert!(!client.server.is_due());
         }
     }
+}
+
+#[test]
+fn a_frame_starts_the_count_of_what_is_written_again() {
+    let mut client = Client::new();
+    let [_, cons] = with_console(&mut client);
+    for letter in b'a'..b'f' {
+        assert_eq!(client.call(&write(cons, &[letter; 8000])).unwrap(), b"8000");
+        assert!(client.frame());
+        client.say_shown();
+    }
+}
+
+#[test]
+fn there_is_an_end_to_what_waits_at_all_consoles() {
+    let mut client = Client::new();
+    let [_, first] = with_console(&mut client);
+    let [_, second] = with_console(&mut client);
+    (0..3).for_each(|tag| drop(client.send(900 + tag, &write(first, &[0; 8000]))));
+    for tag in 1..WAITING_MAX as u16 {
+        let out = match tag % 2 {
+            0 => client.send(tag, &write(first, b"x")),
+            _ => client.send(tag, &T::Read { fid: second, offset: 0, count: 9 }),
+        };
+        assert!(out.is_empty(), "{tag}");
+    }
+    assert_eq!(client.call(&write(first, b"x")).unwrap(), b"1");
+    assert_eq!(client.start_read(800, second), [say(800, "too many reads of consoles wait")]);
+    client.send(801, &T::Flush { oldtag: 1 });
+    assert!(client.start_read(800, second).is_empty());
+}
+
+/// Requests from before a new version have no answer after it.
+#[test]
+fn a_new_version_forgets_what_waits_at_a_console() {
+    let version = T::Version { msize: MSIZE as u32, version: VERSION };
+    let agreed = [(NOTAG, R::Version { msize: MSIZE as u32, version: VERSION })];
+    let mut client = with_notes();
+    let [_, cons] = with_console(&mut client);
+    assert!(client.start_read(7, cons).is_empty());
+    assert!(client.start_read(8, NOTES).is_empty());
+    assert_eq!(replies(&client.send(NOTAG, &version)), agreed);
+    let [root, _] = with_console(&mut client);
+    client.put(root, "consctl", "notegroup 41").unwrap();
+    let ctl = client.open(root, "wctl", OWRITE).unwrap();
+    assert_eq!(read_replies(&client.send(9, &write(ctl, b"delete"))), [say(9, "6")]);
+
+    let mut client = Client::new();
+    let [_, cons] = with_console(&mut client);
+    (0..FRAME_TEXT / 8000).for_each(|_| drop(client.call(&write(cons, &[0; 8000])).unwrap()));
+    assert!(client.send(7, &write(cons, &[0; 8000])).is_empty());
+    assert_eq!(replies(&client.send(NOTAG, &version)), agreed);
 }
 
 #[test]
@@ -246,6 +293,30 @@ fn a_key_sends_a_note_to_the_group_that_asked() {
     assert_eq!(replies(&client.send(9, &T::Flush { oldtag: 7 })), [(9, R::Flush)]);
     client.press("c\x03|");
     assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 42")]);
+}
+
+#[test]
+fn a_window_that_is_deleted_hangs_up_on_its_programs() {
+    let mut client = with_notes();
+    let windows = [(); 3].map(|()| with_console(&mut client));
+    client.put(windows[0][0], "consctl", "notegroup 41").unwrap();
+    client.put(windows[1][0], "consctl", "notegroup 42").unwrap();
+    client.clunk(windows[0][1]);
+    client.clunk(windows[0][0]);
+    assert!(client.start_read(7, NOTES).is_empty(), "the programs of the first closed it");
+    let ctl = [1, 2].map(|at: usize| client.open(windows[at][0], "wctl", OWRITE).unwrap());
+    let out = client.send(9, &write(ctl[0], b"delete"));
+    assert_eq!(read_replies(&out), [say(9, "6"), say(7, "hangup 42")]);
+    client.write(ctl[1], "delete").unwrap();
+    assert!(client.start_read(7, NOTES).is_empty(), "nobody asked for the notes of the last");
+}
+
+#[test]
+fn a_read_of_notes_has_room_for_one() {
+    let mut client = with_notes();
+    let short = T::Read { fid: NOTES, offset: 0, count: 31 };
+    assert_eq!(client.call(&short).unwrap_err(), input::ERR_SMALL);
+    assert!(client.send(7, &T::Read { fid: NOTES, offset: 0, count: 32 }).is_empty());
 }
 
 #[test]
