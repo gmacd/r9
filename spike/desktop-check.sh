@@ -4,8 +4,11 @@
 # keyboard, by QEMU's monitor.
 # usage: desktop-check.sh
 # Passes when the keys go to the window that was made last, a click in the other raises it and
-# makes it the current one, which a screenshot shows, the keys go there then, and the console
-# has the keyboard again when the window system has ended.
+# makes it the current one, which a screenshot shows, the keys go there then, a shell in a
+# window does what is typed there, which it shows, ^C ends the shell's command and not the
+# shell, a window moves while a program prints without end in another, the text is there again
+# after a program has drawn, and the console has the keyboard again when the window system has
+# ended.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -79,6 +82,28 @@ has_pixels() {
     done
 }
 
+# Press the keys that type the line $1, and Enter.
+type_line() {
+    for key in $(echo "$1" | sed 's/./& /g; s/   / spc /g; s/^  / spc /; s|/|slash|g; s/>/shift-dot/g; s/;/semicolon/g'); do
+        echo "sendkey $key 20" >&3
+        sleep 0.05
+    done
+    echo "sendkey ret 20" >&3
+}
+
+# Wait until the file $1 has the text $2, which something in a window writes.
+has_file() {
+    shell "while(! ~ \`{cat $1 >[2]/dev/null} $2) sleep 1; echo $3^' came'" "$3 came"
+}
+
+# Press ^C, and wait until no process has the argument $1.  Another process than the one that
+# carries the keys sends the note, so what is typed next could else be read by the last command.
+interrupt() {
+    echo "sendkey ctrl-c 20" >&3
+    shell "while(grep $1 /proc/*/args >/dev/null >[2]/dev/null) sleep 1; echo $2^' has ended'" \
+        "$2 has ended"
+}
+
 frame=707880 current=4080d0 black=000000 white=ffffff
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
 shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
@@ -111,6 +136,36 @@ has_key() { echo "sendkey q 40" >&3; sleep 0.5; echo "cat /tmp/one" >&4; grep -q
 wait_for "the first window gets no key" has_key
 shell "if(! grep cq /tmp/two >/dev/null) echo two^' has none'" "two has none"
 
+# The shell's prompt is two columns, and then comes what is typed.  Its cursor is a block.
+place="560 60 440 300"
+shell "window -r $place -l shell &; while(! ~ \`{cat /mnt/3/wctl >[2]/dev/null} current) sleep 1; echo shell^' is there'" \
+    "shell is there"
+wait_for "the shell shows no prompt" has_pixels 581,61,$white 591,61,$black
+type_line "pwd >/tmp/typed"
+has_file /tmp/typed '$home' "the home"
+# The stem of the d, and the cursor in the next row.
+wait_for "what is typed is not shown" has_pixels 607,64,$white 581,81,$white 591,81,$black
+
+type_line "cat /dev/cons >/tmp/kept"
+type_line "to cat"
+has_file /tmp/kept to "a line for cat"
+interrupt /dev/cons "cat of the console"
+type_line "echo alive >/tmp/alive"
+has_file /tmp/alive alive "a line for the shell"
+
+type_line "echo endless >/tmp/endless ; cat /dev/zero"
+has_file /tmp/endless endless "the program without end"
+shell "echo move 20 400 >/mnt/1/wctl; echo move^' is done'" "move is done"
+wait_for "no window moves beside a program without end" has_pixels 200,385,$frame 200,85,304050
+shell "if(grep zero /proc/*/args >/dev/null >[2]/dev/null) echo cat^' runs yet'" "cat runs yet"
+interrupt zero "cat without end"
+
+type_line "fbflip 100000"
+wait_for "no program draws in the shell's window" has_pixels 980,300,404040
+interrupt 100000 "the program that draws"
+wait_for "the text is not there again" has_pixels 607,64,$white 980,300,$black
+type_line "echo again >/tmp/again"
+has_file /tmp/again again "the shell again"
 shell "kill wsys | rc; while(ps | grep wsys >/dev/null) sleep 1; echo wsys^' is gone'" "wsys is gone"
 types() {
     for key in f r minus e e; do echo "sendkey $key 40" >&3; sleep 0.1; done
