@@ -27,7 +27,7 @@ pub struct History {
     oldest: Mark,
     /// The text made last.  Each has a number of its own, which never comes again.
     newest: Mark,
-    saved: Mark,
+    saved: Option<Mark>,
     group: Group,
 }
 
@@ -69,7 +69,7 @@ impl History {
             done_bytes: 0,
             oldest: Mark(0),
             newest: Mark(0),
-            saved: Mark(0),
+            saved: Some(Mark(0)),
             group: Group::New,
         }
     }
@@ -93,12 +93,12 @@ impl History {
         self.records[..self.done].last().map_or(self.oldest, |record| record.after)
     }
 
-    pub fn mark_saved(&mut self, mark: Mark) {
+    pub fn mark_saved(&mut self, mark: Option<Mark>) {
         self.saved = mark;
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved == self.now()
+        self.saved == Some(self.now())
     }
 
     /// Forget what could be redone.

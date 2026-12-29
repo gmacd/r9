@@ -209,7 +209,7 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
             }
             7 if !marks.is_empty() => {
                 let (mark, change) = marks[random.below(marks.len())];
-                text.mark_saved(mark);
+                text.mark_saved(Some(mark));
                 model.saved = change;
             }
             8 => {
@@ -438,7 +438,7 @@ fn a_text_is_changed_until_it_is_as_saved() {
     expect(true, |text| assert!(text.redo(|_| ()).is_some()));
     expect(false, |text| {
         let mark = text.mark();
-        text.mark_saved(mark);
+        text.mark_saved(Some(mark));
     });
     expect(true, |text| assert!(text.change(2..2, b"c").is_ok()));
     expect(false, |text| assert!(text.undo(|_| ()).is_some()));
@@ -453,13 +453,13 @@ fn a_mark_is_of_the_text_it_was_taken_from() {
     text.change(3..3, b" two").unwrap();
     let mark = text.mark();
     text.change(7..7, b" three").unwrap();
-    text.mark_saved(mark);
+    text.mark_saved(Some(mark));
     assert!(text.is_changed());
     text.undo(|_| ());
     assert_eq!((all(&text), text.is_changed()), (b"one two".to_vec(), false));
     text.undo(|_| ());
     text.change(3..3, b" 2").unwrap();
-    text.mark_saved(mark);
+    text.mark_saved(Some(mark));
     assert!(text.is_changed());
 }
 
@@ -468,7 +468,7 @@ fn a_mark_outlives_its_history_but_not_its_text() {
     let mut text = Text::new(b"start".to_vec(), RECORD + 1).unwrap();
     text.change(0..0, b"x").unwrap();
     let mark = text.mark();
-    text.mark_saved(mark);
+    text.mark_saved(Some(mark));
     assert!(!text.change(0..0, b"yy").unwrap().is_undoable);
     assert!(text.is_changed() && !text.can_undo());
     text.change(0..2, b"").unwrap();
@@ -495,7 +495,7 @@ fn a_group_that_fails_is_taken_back() {
     text.change(0..1, b"a").unwrap();
     text.end_group();
     let mark = text.mark();
-    text.mark_saved(mark);
+    text.mark_saved(Some(mark));
     assert_eq!(text.take_back(|_| ()), None);
     let old = all(&text);
     text.change(0..1, b"1").unwrap();
@@ -658,6 +658,20 @@ fn text_is_found_again() {
     assert_eq!(text.find_again(2..2), None);
 }
 
+#[test]
+fn a_save_that_breaks_off_leaves_nothing_saved() {
+    let mut text = text("one");
+    assert!(!text.is_changed());
+    text.mark_saved(None);
+    assert!(text.is_changed());
+    text.change(0..0, b"x").unwrap();
+    text.undo(|_| {});
+    assert!(text.is_changed());
+    let mark = text.mark();
+    text.mark_saved(Some(mark));
+    assert!(!text.is_changed());
+}
+
 /// Expect the click at `|` in `marked` to give the text `wanted`.
 fn clicked(find: fn(&Text, usize) -> Range<usize>, marked: &str, wanted: &str) {
     let at = marked.find('|').unwrap();
@@ -696,6 +710,9 @@ fn a_double_click_selects() {
         ("don|'t say 'x'", "don"),
         ("'|don't' say", "don't"),
         ("'don't|' say", "don't"),
+        ("(b'a'..=b'z|')", "z"),
+        ("f'|hi yo'", "hi yo"),
+        ("I'm 'x|'", "x"),
         ("x 'y'|", "x 'y'"),
         ("r\"|a\"", "a"),
         ("a + | b", ""),

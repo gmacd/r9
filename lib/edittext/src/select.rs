@@ -16,13 +16,17 @@ const PAIRS: [(char, char); 8] = [
     ('"', '"'),
 ];
 
+/// The letters that programming languages and shells put before a quoted text.
+const PREFIXES: [char; 6] = ['b', 'r', 'f', 'u', 'L', 'F'];
+
 impl Text {
     /// What a double click at `at` selects, the first of these that there is:
     ///
     /// - Just after one of ``{[(<«`'"`` or just before one of ``}])>»`'"``, the text
     ///   between that and its partner.  Pairs of the same brackets may be between
     ///   them, and quotes in the text don't count.  A quote has its partner on the
-    ///   same line, and a `'` between two letters is none, as in `don't`.
+    ///   same line, and a `'` between two letters is none, as in `don't`, unless the first
+    ///   is a prefix by itself, as in `b'x'`.
     /// - At the start or the end of a line, the line with its newline.
     /// - The word that `at` is in or at an edge of: letters, digits and `_`.
     /// - Nothing: `at..at`.
@@ -75,12 +79,16 @@ impl Text {
         }
     }
 
-    /// Whether a `'` is at `at` that is between two letters.
+    /// Whether a `'` is at `at` that is between two letters, the first of which is no prefix
+    /// of a quoted text.
     fn is_apostrophe(&self, at: usize) -> bool {
         let is_letter = |c: Option<(char, usize)>| c.is_some_and(|(c, _)| c.is_alphabetic());
+        let is_prefix = at - self.run_before(at, is_word) == 1
+            && self.char_before(at).is_some_and(|(c, _)| PREFIXES.contains(&c));
         self.char_at(at) == Some(('\'', 1))
             && is_letter(self.char_before(at))
             && is_letter(self.char_at(at + 1))
+            && !is_prefix
     }
 
     /// The characters about `at` that are all `wanted`.
