@@ -329,8 +329,10 @@ wait_asked() { wait_for "$1 does not ask" has_pixels $at_x,$at_y,$white $((at_x 
 # Wait until the command $1 succeeds at the machine's shell, and print the word $2 for it.
 await() { shell "while(! $1 >/dev/null >[2]/dev/null) sleep 1; echo $2^' is so'" "$2 is so"; }
 
-# A quick click is over before anybody can read the items, so the menu stays.
+# A quick click is over before anybody can read the items, so the menu stays.  A menu that was late
+# for the last try goes first, or what that asks for.
 is_quick() {
+    go 600 660; click 1; sleep 0.5
     go 800 600; click $right
     place_menu 5 800 600
     is_soon has_menu 3 && sleep 1 && has_menu 3
@@ -411,6 +413,7 @@ wait_over many
 
 # The parts of the time from a press to the menu.  The clock is read twice before all else, and
 # what is between those is what one small program takes.
+put winmenu '#!/bin/rc'
 put winmenu 'cat /dev/time >/tmp/t1'
 put winmenu 'cat /dev/time >/tmp/t2'
 shell "sed -e 's/menu New/menu -t New/' /rc/bin/winmenu >>/tmp/bin/winmenu; echo clocks^' are in'" \
@@ -422,7 +425,10 @@ for round in 1 2 3; do
     shell "t=\`{cat /tmp/t1 /tmp/t2}; echo; echo clocks^$round \$t(3) \$t(7)" "clocks$round"
 done
 tr -d '\r' <"$dir/log" | awk '
-    $1 == "menu:" && $2 == "first" { first = $3; start = $5; window = $7; shown = $9 }
+    match($0, /menu: first .*/) {
+        split(substr($0, RSTART), said, " ")
+        first = said[3]; start = said[5]; window = said[7]; shown = said[9]
+    }
     /^clocks[123] / {
         script = $2 / 1e6; small = $3 / 1e6 - script
         printf "desktop-check: a menu in %.0f ms: %.0f to the script\047s first program, %.0f for each" \

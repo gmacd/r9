@@ -817,6 +817,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "1/label").unwrap(), "two words\n");
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
+    let mut paths = Vec::new();
     const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl";
     for (path, wanted) in [("", "sweep pick drag hidden 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
@@ -824,7 +825,10 @@ fn the_files_say_what_the_window_is() {
         let mut rest = &data[..];
         let mut names = Vec::new();
         while !rest.is_empty() {
-            names.push(Stat::decode(rest).unwrap().name);
+            let stat = Stat::decode(rest).unwrap();
+            assert!(!paths.contains(&stat.qid.path), "{} has the qid of another", stat.name);
+            paths.push(stat.qid.path);
+            names.push(stat.name);
             rest = &rest[record_len(rest).unwrap()..];
         }
         assert_eq!(names.join(" "), wanted);

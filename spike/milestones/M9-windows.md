@@ -29,15 +29,16 @@ knows about windows.
 | none | a directory for each window, by number, for a control program or a script. Mounted on `/mnt`, the third window is moved by `echo move 100 100 >/mnt/3/wctl` |
 | `new [-m] [-p press] [-r x y width height] [-l label]` | makes a window, and shows its directory. With `-m` it is a popup, for a menu: see below |
 
-Beside the windows' directories the first has three files (T15a):
+Beside the windows' directories the first has four files:
 
 | File | A read gives |
 |---|---|
 | `sweep` | `x y width height` of the rectangle that the user draws with the right button, once that is done |
 | `pick` | the number of the window that the user clicks with the right button |
-| `hidden` | the labels of the hidden windows, each on a line |
+| `drag` | the number of the window that the user moves with the right button, which goes down on any part of it, once that is done |
+| `hidden` | the number and the label of each hidden window, on a line |
 
-- `sweep` and `pick` have one reader each. An open gives one answer, and then the end of the file. Another button gives up: the answer is empty.
+- `sweep`, `pick` and `drag` have one reader each. An open gives one answer, and then the end of the file. Another button gives up: the answer is empty.
 - A **popup** has no border, is above all others and all on the screen, and has the mouse until it goes, but never the keys. Its middle is where the press was
   that it is for, or where the mouse is. Of `-r` only the size counts. There is one at a time. Its `wctl` takes only `delete`. A press beside it removes it and, as `delete`, sends `hangup` to its program. Its text is never shown: it is black until the program draws.
 - `-p` is the number of the press that a popup is for, which the script has in the variable `wsyspress`. `window -m` passes it on. While a press is kept for a popup, one

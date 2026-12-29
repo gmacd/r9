@@ -26,6 +26,13 @@ const WINMENU: &[u8] = b"#!/boot/bin/rc
 /boot/bin/echo $menucheck window $1 >/tmp/menus/said
 ";
 
+/// A script whose menu is for another press, and is refused.
+const REFUSED: &[u8] = b"#!/boot/bin/rc
+wsyspress=1000000
+/boot/bin/menu one >/tmp/menus/said >[2=1]
+/boot/bin/echo ended $status >>/tmp/menus/said
+";
+
 /// Run every check on `screen`, with a window system of their own.
 ///
 /// A click is kept for a menu for a while only, so on a slow machine it takes more than one.
@@ -121,6 +128,16 @@ pub fn check(screen: &Shown) {
         check_menu(screen, &point, (clicked, y), printed);
     }
     expect_mouse(37);
+
+    expect(libr9::path_remove(SAID).is_ok(), "the script said nothing");
+    write_file(SCRIPT, REFUSED);
+    point(&[(300, 260, 4), (300, 260, 0)]);
+    let has_ended = || {
+        point(&[(200, 300, 1), (200, 300, 0)]);
+        said() == "ended \n"
+    };
+    expect(wait_until(has_ended), "a menu that is refused says something");
+    regain_mouse(36);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
     regain_mouse(42);
