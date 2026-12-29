@@ -177,6 +177,8 @@ From sort(1), read at 9p.io on 2026-12-29. `sort [-cmuMbdfginrw] [-t x]
   from 1, as in POSIX; no separator is part of the end of a key.
 - r9 compares bytes, which for UTF-8 is the order of runes. It sorts in
   memory, so `-m` changes nothing and `-T` is taken and not used.
+- With `-o f` and `f` an input, r9 writes `f.~sort` and renames it. One
+  that is there already is not touched: `sort` says to remove it.
 
 ## uniq
 

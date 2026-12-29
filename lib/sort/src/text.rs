@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use command::{ERR_NOMEM, Error};
 
-use crate::order::Order;
+use crate::order::{Line, Order};
 
 /// The bytes that [`Text::write`] gives out at once.
 const BLOCK: usize = 8192;
@@ -13,14 +13,23 @@ const BLOCK: usize = 8192;
 #[derive(Default)]
 pub struct Text {
     bytes: Vec<u8>,
-    lines: Vec<Line>,
+    lines: Vec<Place>,
 }
 
-/// Where a line is in the text, without its newline.
+/// Where a line is in the text, without its newline, and the first key of it.
 #[derive(Clone, Copy)]
-struct Line {
+struct Place {
     start: usize,
     end: usize,
+    first_start: usize,
+    first_end: usize,
+}
+
+impl Place {
+    fn line<'a>(&self, text: &'a [u8]) -> Line<'a> {
+        let first = &text[self.first_start..self.first_end];
+        Line { bytes: &text[self.start..self.end], first }
+    }
 }
 
 impl Text {
@@ -53,14 +62,17 @@ impl Text {
         Ok(())
     }
 
-    /// Find the lines, once every file has ended.
-    pub fn split(&mut self) -> Result<(), Error> {
+    /// Find the lines, and their first keys in `order`, once every file has ended.  What is
+    /// compared later is by the same `order`.
+    pub fn split(&mut self, order: &Order) -> Result<(), Error> {
         let count = self.bytes.iter().filter(|&&byte| byte == b'\n').count();
         self.lines.clear();
         self.lines.try_reserve_exact(count).map_err(|_| ERR_NOMEM)?;
         let mut start = 0;
         for (end, _) in self.bytes.iter().enumerate().filter(|&(_, &byte)| byte == b'\n') {
-            self.lines.push(Line { start, end });
+            let first = order.first(&self.bytes[start..end]);
+            let (first_start, first_end) = (start + first.start, start + first.end);
+            self.lines.push(Place { start, end, first_start, first_end });
             start = end + 1;
         }
         Ok(())
@@ -69,12 +81,12 @@ impl Text {
     /// The number of the first line that is not in its place, counted from 1.  With `is_unique`
     /// a line whose keys equal those of the line before it isn't either.
     pub fn disorder(&self, order: &Order, is_unique: bool) -> Option<usize> {
-        let is_wrong = |pair: &[Line]| {
-            let [one, other] = [pair[0], pair[1]].map(|line| &self.bytes[line.start..line.end]);
+        let is_wrong = |pair: &[Place]| {
+            let [one, other] = [pair[0], pair[1]].map(|place| place.line(&self.bytes));
             if is_unique {
-                order.compare_keys(one, other).is_ge()
+                order.compare_keys(&one, &other).is_ge()
             } else {
-                order.compare(one, other).is_gt()
+                order.compare(&one, &other).is_gt()
             }
         };
         self.lines.windows(2).position(is_wrong).map(|at| at + 2)
@@ -83,17 +95,18 @@ impl Text {
     /// Sort the lines, without any more memory.  With `is_unique` only the first line that was
     /// added stays of those whose keys are equal.
     pub fn sort(&mut self, order: &Order, is_unique: bool) {
-        let bytes = &self.bytes;
-        let slice = |line: &Line| &bytes[line.start..line.end];
+        let text = &self.bytes;
         if is_unique {
             self.lines.sort_unstable_by(|one, other| {
-                let keys = order.compare_keys(slice(one), slice(other));
+                let keys = order.compare_keys(&one.line(text), &other.line(text));
                 keys.then_with(|| one.start.cmp(&other.start))
             });
-            self.lines
-                .dedup_by(|later, first| order.compare_keys(slice(first), slice(later)).is_eq());
+            self.lines.dedup_by(|later, first| {
+                order.compare_keys(&first.line(text), &later.line(text)).is_eq()
+            });
         } else {
-            self.lines.sort_unstable_by(|one, other| order.compare(slice(one), slice(other)));
+            self.lines
+                .sort_unstable_by(|one, other| order.compare(&one.line(text), &other.line(text)));
         }
     }
 

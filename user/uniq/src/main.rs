@@ -7,13 +7,14 @@
 //! - `-num` compares lines without their first `num` fields and the spaces and tabs before each
 //!   of these, and `+num` without the next `num` characters.
 //!
-//! A last line without a newline gets one.
+//! A last line without a newline gets one.  When a read fails, what was read before it is
+//! written all the same.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-use libr9::{Input, Output};
+use libr9::{Error, Input, Output};
 use sort::uniq::{Options, Run};
 
 /// The program's main: the runtime's `_start` calls it.
@@ -31,10 +32,20 @@ extern "C" fn main() {
     };
     libr9::each_input(file.into_iter(), |_, mut input: Input| {
         let mut run = Run::new(options);
-        while let Some(line) = input.line()? {
-            run.line(line, &mut write)?;
-        }
+        let copied = copy(&mut input, &mut run, &mut write);
         run.end(&mut write);
-        Ok(())
+        copied
     });
+}
+
+/// Give `run` every line of `input`.
+fn copy(
+    input: &mut Input,
+    run: &mut Run,
+    mut write: impl FnMut(Option<usize>, &[u8]),
+) -> Result<(), Error> {
+    while let Some(line) = input.line()? {
+        run.line(line, &mut write)?;
+    }
+    Ok(())
 }

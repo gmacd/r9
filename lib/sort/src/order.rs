@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::ops::Range;
 
 use crate::character::{Significant, blanks, is_blank, length_of};
 use crate::number::{Number, month};
@@ -103,33 +104,50 @@ pub struct Order {
     pub reverse: bool,
 }
 
+/// A line, and the part of it that the first key is, which is found only once.
+#[derive(Clone, Copy)]
+pub struct Line<'a> {
+    pub bytes: &'a [u8],
+    pub first: &'a [u8],
+}
+
 impl Order {
+    /// Where the first key is in `line`.
+    pub fn first(&self, line: &[u8]) -> Range<usize> {
+        self.keys.first().map_or(0..0, |key| self.range(line, key))
+    }
+
     /// The order by the keys alone.
-    pub fn compare_keys(&self, one: &[u8], other: &[u8]) -> Ordering {
-        let orders = self.keys.iter().map(|key| {
-            let [one, other] = [one, other].map(|line| self.part(line, key));
-            key.rules.compare(one, other)
-        });
-        orders.into_iter().find(|order| order.is_ne()).unwrap_or(Ordering::Equal)
+    pub fn compare_keys(&self, one: &Line, other: &Line) -> Ordering {
+        let Some((first, later)) = self.keys.split_first() else { return Ordering::Equal };
+        let mut order = first.rules.compare(one.first, other.first);
+        for key in later {
+            if order.is_ne() {
+                break;
+            }
+            let [one, other] = [one, other].map(|line| &line.bytes[self.range(line.bytes, key)]);
+            order = key.rules.compare(one, other);
+        }
+        order
     }
 
     /// The order by the keys, and then by all bytes.
-    pub fn compare(&self, one: &[u8], other: &[u8]) -> Ordering {
+    pub fn compare(&self, one: &Line, other: &Line) -> Ordering {
         self.compare_keys(one, other).then_with(|| {
-            let order = one.cmp(other);
+            let order = one.bytes.cmp(other.bytes);
             if self.reverse { order.reverse() } else { order }
         })
     }
 
-    /// The part of `line` that `key` is.
-    fn part<'a>(&self, line: &'a [u8], key: &Key) -> &'a [u8] {
+    /// Where `key` is in `line`.
+    fn range(&self, line: &[u8], key: &Key) -> Range<usize> {
         let start = self.place(line, &key.start);
         let end = match &key.end {
             None => line.len(),
             Some(end) if end.characters == 0 => skip_fields(line, end.fields, self.separator).0,
             Some(end) => self.place(line, end),
         };
-        &line[start.min(end)..end]
+        start.min(end)..end
     }
 
     fn place(&self, line: &[u8], position: &Position) -> usize {

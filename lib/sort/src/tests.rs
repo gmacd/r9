@@ -53,13 +53,13 @@ fn command<'a>(args: &[&'a str]) -> Command<'a> {
     command
 }
 
-fn text(files: &[&[u8]]) -> Text {
+fn text(files: &[&[u8]], order: &Order) -> Text {
     let mut text = Text::new();
     for file in files {
         file.chunks(3).for_each(|piece| text.add(piece).unwrap());
         text.end_file().unwrap();
     }
-    text.split().unwrap();
+    text.split(order).unwrap();
     text
 }
 
@@ -75,7 +75,7 @@ fn written(text: &Text) -> Vec<u8> {
 
 fn sorted(args: &[&str], files: &[&[u8]]) -> Vec<u8> {
     let command = command(args);
-    let mut text = text(files);
+    let mut text = text(files, &command.order);
     text.sort(&command.order, command.is_unique);
     assert_eq!(text.disorder(&command.order, command.is_unique), None, "{args:?}");
     written(&text)
@@ -119,6 +119,7 @@ fn what_counts_in_text() {
         ("-f", "b|B|a|C", "a|B|b|C"),
         ("-f", "éb|Ea|ec|ñ|O|n", "Ea|éb|ec|n|ñ|O"),
         ("-fu", "É|e|E|ế|ǻ", "ǻ|É"),
+        ("-fu", "\u{1e9b}|s|ſ|\u{1e61}|\u{1e60}", "\u{1e9b}"),
         ("-fu", "ß|SS|ø|Ø|æ|ǽ|я|Я", "SS|æ|ø|ß|я"),
         ("-d", "a-c|ab|a.a", "a.a|ab|a-c"),
         ("-du", "a-b|ab|a b|a\u{301}b", "a b|a-b"),
@@ -288,7 +289,7 @@ fn files_are_ended_and_may_be_empty() {
 fn disorder_is_found() {
     let disorder = |args: &[&str], lines: &str| {
         let command = command(args);
-        text(&[lines.as_bytes()]).disorder(&command.order, command.is_unique)
+        text(&[lines.as_bytes()], &command.order).disorder(&command.order, command.is_unique)
     };
     assert_eq!(disorder(&["-c"], "a\nb\nb\nc"), None);
     assert_eq!(disorder(&["-c"], "a\nc\nb\na"), Some(3));
@@ -301,7 +302,7 @@ fn disorder_is_found() {
 
 #[test]
 fn a_failed_write_ends_the_writing() {
-    let text = text(&[&[b'\n'; 20_000]]);
+    let text = text(&[&[b'\n'; 20_000]], &command(&[]).order);
     let mut writes = 0;
     let result = text.write(|_| {
         writes += 1;
@@ -317,9 +318,10 @@ fn no_memory_is_an_error() {
     text.add(b"b\na").unwrap();
     assert_eq!(text.reserve(usize::MAX), Err("out of memory".into()));
     text.end_file().unwrap();
-    assert_eq!(with_allocations(0, || text.split()), Err("out of memory".into()));
-    text.split().unwrap();
     let order = command(&["-u"]).order;
+    let split = with_allocations(0, || text.split(&order));
+    assert_eq!(split, Err("out of memory".into()));
+    text.split(&order).unwrap();
     with_allocations(0, || {
         text.sort(&order, true);
         assert_eq!(text.write(|_| Ok(())), Ok(()));
@@ -722,7 +724,8 @@ fn random_arguments() {
             Ok((command, files)) => {
                 right += 1;
                 assert!(files.count() <= args.len() && !command.order.keys.is_empty());
-                let mut text = text(&[&random.line(), &random.line(), &random.line()]);
+                let mut text =
+                    text(&[&random.line(), &random.line(), &random.line()], &command.order);
                 text.sort(&command.order, command.is_unique);
                 assert_eq!(text.disorder(&command.order, command.is_unique), None);
             }
