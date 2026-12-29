@@ -1,7 +1,7 @@
 [workspace]
 exclude = ["doom"]
 resolver = "2"
-members = ["libr9", "acme", "init", "selftest", "echo", "cat", "libc", "chello", "bind", "unmount", "usbd", "mount", "ps", "kill", "ls", "ramfs", "screentest", "fbtext", "fbflip", "wc", "mkdir", "rm", "cp", "mv", "date", "diskfs", "grep", "sed", "ed", "rc", "basename", "mc", "pbd", "prep", "pwd", "sleep", "tone", "tee", "test", "touch", "window", "wsys"]
+members = ["libr9", "acme", "init", "selftest", "echo", "cat", "libc", "chello", "bind", "unmount", "usbd", "mount", "ps", "kill", "ls", "ramfs", "screentest", "fbtext", "fbflip", "wc", "mkdir", "rm", "cp", "mv", "date", "diskfs", "grep", "sed", "sort", "uniq", "ed", "rc", "basename", "mc", "pbd", "prep", "pwd", "sleep", "tone", "tee", "test", "touch", "window", "wsys"]
 
 # The embedded ELF is loaded and run as it is: no debug info and no
 # symbol table, so the kernel image does not carry them per program.

@@ -4,6 +4,11 @@
 //! existing one keeps its own, unless `-x` sets it.  `-x` does not set the
 //! modification time until there is a clock.  A file that cannot be copied is
 //! reported and the next gets its turn; what was written of it by then stays.
+//!
+//! `cannot copy a file onto itself` can also mean two files on two mounts that have the same
+//! number and name, when they are alike in all else, with what is in them, or while the first is
+//! being written: they may be one, which would be lost.  When they are two, removing the target
+//! gets round it.
 
 #![no_std]
 #![no_main]

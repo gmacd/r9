@@ -350,6 +350,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sort"
+version = "0.1.0"
+dependencies = [
+ "command",
+]
+
+[[package]]
+name = "sort-cmd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "sort",
+]
+
+[[package]]
 name = "tee"
 version = "0.1.0"
 dependencies = [
@@ -375,6 +390,14 @@ name = "touch"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "uniq"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "sort",
 ]
 
 [[package]]
