@@ -1,4 +1,4 @@
-//! Drives the USB keyboards and mice: `usbd`.
+//! Drives the USB keyboards and mice: `usbd [-v]`.
 //!
 //! What they do goes to the input device, `#i`, as if typed and moved there.  They can come
 //! and go at any time.  The program returns at once and leaves a process for each controller,
@@ -9,6 +9,8 @@
 //! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so
 //! is a hub.  Tablets, which say where they are and not how far they moved, do nothing.
 //!
+//! With `-v` it prints the descriptors of each device that comes, in hexadecimal.
+//!
 //! The processes are in a note group of their own, or a ^C that is typed would end them, and
 //! they have a name space without mounts.
 
@@ -17,6 +19,10 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
+
+use alloc::{format, string::String};
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 mod device;
 mod hub;
@@ -27,6 +33,22 @@ const USB: &str = "#u/usb";
 
 /// A device that is gone, which is no fault.
 const DETACHED: &str = "usb device is detached";
+
+const USAGE: &str = "usbd [-v]";
+
+/// Whether to print the devices' descriptors.
+static IS_VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// Print a descriptor of the device called `name`, if that is asked for.
+fn print_descriptor(name: &str, what: &str, bytes: &[u8]) {
+    if !IS_VERBOSE.load(Ordering::Relaxed) {
+        return;
+    }
+    for (i, line) in bytes.chunks(32).enumerate() {
+        let hex: String = line.iter().map(|byte| format!(" {byte:02x}")).collect();
+        libr9::eprintln!("usbd: {name}: {what} {:3}:{hex}", i * 32);
+    }
+}
 
 /// The number of descriptors a process can have.
 const NFD: u64 = 64;
@@ -53,8 +75,15 @@ fn keep_nothing() -> Result<(), libr9::Error> {
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
-    if libr9::flags().operands().next().is_some() {
-        libr9::usage("usbd");
+    let mut flags = libr9::flags();
+    while let Some(flag) = flags.next_flag() {
+        match flag {
+            'v' => IS_VERBOSE.store(true, Ordering::Relaxed),
+            _ => libr9::usage(USAGE),
+        }
+    }
+    if flags.operands().next().is_some() {
+        libr9::usage(USAGE);
     }
     // A kernel for a machine without USB may lack the device.
     let Ok(hubs) = hub::all() else { return };
