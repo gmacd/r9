@@ -517,23 +517,13 @@ fn a_clock_can_come_from_elsewhere() {
 }
 
 #[test]
-fn a_card_can_be_made_read_only() {
-    let _guard = setup();
-    let device = Device::new(|_| {});
-    let card = Card::start(Arc::clone(&device), None).unwrap().unwrap();
-    assert!(!card.geometry().is_read_only);
-    let card = card.read_only();
-    assert!(card.geometry().is_read_only);
-    device.inner().commands.clear();
-    assert_eq!(card.write(0, &[0; 512]), Err(crate::dev::ERR_PERM));
-    assert!(device.inner().commands.is_empty());
-}
-
-#[test]
 fn a_protected_card_is_read_only() {
     let _guard = setup();
-    let (_, driver) = started(|inner| inner.is_protected = true);
+    let (device, driver) = started(|inner| inner.is_protected = true);
     assert!(driver.geometry().is_read_only);
+    device.inner().commands.clear();
+    assert_eq!(driver.write(0, &[0; 512]), Err(crate::dev::ERR_PERM));
+    assert!(device.inner().commands.is_empty());
 }
 
 #[test]

@@ -123,8 +123,7 @@ run 'cat $home/note; echo shell^ed' "shelled" "$card"
 has "kept"
 dd if="$dir/card.img" bs=1M skip=1 count=64 status=none | cmp - "$dir/boot" || fail "the firmware's part was changed"
 
-# A disk that can only be read, as is any card in the slot of a Raspberry Pi 5 for now.  QEMU has no
-# such cards.
+# A disk that can only be read, as is a card that says so.  QEMU has no such cards.
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt 2>/dev/null) || fail "no arguments"
 cp "$dir/card.img" "$dir/locked"
 run 'echo a b c | wc; echo x >/n/disk/new

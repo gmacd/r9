@@ -9,6 +9,7 @@ pub fn check() {
     check_sleep();
     check_tee();
     check_touch();
+    check_cmp();
     check_basename();
     check_pwd();
     check_lc();
@@ -118,6 +119,32 @@ fn check_sleep() {
     ends_with(pid, "interrupted");
     misused("sleep", "time", &[&[], &["x"], &["1", "2"]]);
     libr9::println!("sleep: ok");
+}
+
+/// What `cmp` finds in files of more than one block, and in what follows an offset.
+fn check_cmp() {
+    enter("/tmp/cmp");
+    let text = "one\ntwo\n".repeat(3000);
+    let mut other = text.clone().into_bytes();
+    other[20000] = b'?';
+    make_file("a", text.as_bytes(), 0o666);
+    make_file("b", text.as_bytes(), 0o666);
+    make_file("c", &other, 0o666);
+    make_file("d", format!("{text}more").as_bytes(), 0o666);
+    let cmp = |args: &[&str]| capture("/boot/bin/cmp", args, b"");
+    cmp(&["a", "b"]).expect_ok("");
+    cmp(&["a", "c"]).expect_error("a c differ: byte 20001\n", "", "differ");
+    cmp(&["-L", "a", "c"]).expect_error("a c differ: byte 20001 line 5001\n", "", "differ");
+    cmp(&["-l", "a", "c"]).expect_error(" 20001 6f 3f\n", "", "differ");
+    cmp(&["-s", "a", "c"]).expect_error("", "", "differ");
+    cmp(&["a", "c", "20001", "0x4e21"]).expect_ok("");
+    cmp(&["a", "b", "010"]).expect_error("EOF on a after 23992 bytes\n", "", "EOF");
+    cmp(&["a", "d"]).expect_error("EOF on a after 24000 bytes\n", "", "EOF");
+    cmp(&["d", "a"]).expect_error("EOF on a after 24000 bytes\n", "", "EOF");
+    cmp(&["a", "none"]).expect_error("", "cmp: none: file does not exist\n", "open");
+    cmp(&["-s", "a", "none"]).expect_error("", "", "open");
+    misused("cmp", "[-lLs] file1 file2 [offset1 [offset2]]", &[&[], &["a"], &["a", "b", "x"]]);
+    libr9::println!("cmp: ok");
 }
 
 /// Where `tee` writes, and what ends it.  An interrupt may come while `tee` still opens its

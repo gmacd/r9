@@ -3,7 +3,6 @@ sd0: card,
 console: ready
 init: starting rc
  512 part data 0 
-rc: /dev/sd0/data: permission denied
 counted twice
 !counts differ
 the card is read

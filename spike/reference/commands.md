@@ -158,6 +158,14 @@ touch directories.
 slash, then `suffix` if the rest ends with it, and prints that. `-d`
 prints what is before the last slash instead, or `.` if there is none.
 
+## cmp
+
+`cmp [-lLs] file1 file2 [offset1 [offset2]]`: prints a message when the files differ. `-l` prints for
+each difference the byte's number in decimal and both bytes in hexadecimal, `-L` the line number of
+the first, `-s` nothing. The comparison starts at the offsets: `0x` hexadecimal, `0` octal, else
+decimal. The status is empty for the same, `EOF` when only the length differs, `open` for a file
+that can't be, and else `differ`. The page does not give the message's words, nor what the first byte's number is: r9 counts from 1.
+
 ## pwd, pbd
 
 `pwd` prints the current directory's path, as it was entered. `pbd`

@@ -6,8 +6,8 @@
 //! the older one, where the board has its radio, which doesn't answer as a card of memory does.
 //!
 //! The Pi 500+ has two controllers of one kind, and the one that is not for a card to be put in is
-//! its radio's, which is left alone.  The card in the slot is only read, as writing was not tried
-//! there.
+//! its radio's, which is left alone.  Its slot takes cards without a lock switch, so only the card
+//! itself can say that it is not to be written.
 
 use port::Result;
 use port::devsd::{DISKS, Disk};
@@ -69,11 +69,6 @@ fn controllers<'a>(dt: &'a DeviceTree) -> impl Iterator<Item = Node> + 'a {
     })
 }
 
-/// Whether the card of the controller of `node` is only read.
-fn is_read_only(dt: &DeviceTree, node: Node) -> bool {
-    dt.node_is_compatible(&node, PI_5)
-}
-
 /// Silence the controller of `node`, and if its card `is_wanted`, start both.
 fn start(dt: &DeviceTree, node: Node, is_wanted: bool) -> Result<Option<Card<Mmio>>> {
     let range = dt.node_reg(node, 0).ok_or("its node has no registers")?;
@@ -85,8 +80,7 @@ fn start(dt: &DeviceTree, node: Node, is_wanted: bool) -> Result<Option<Card<Mmi
     if !is_wanted {
         return Ok(None);
     }
-    let card = Card::start(regs, clock(dt, node))?;
-    Ok(if is_read_only(dt, node) { card.map(Card::read_only) } else { card })
+    Card::start(regs, clock(dt, node))
 }
 
 /// The rate of the clock of `node` in hertz, if it is a fixed one.
@@ -119,24 +113,24 @@ mod tests {
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
 
-    /// Where the controllers are, whether each is only read, and its clock.
-    fn found(dtb: &[u8]) -> Vec<(u64, bool, Option<u32>)> {
+    /// Where the controllers are, and the clock of each.
+    fn found(dtb: &[u8]) -> Vec<(u64, Option<u32>)> {
         let dt = DeviceTree::new(dtb).unwrap();
         controllers(&dt)
             .map(|node| {
                 let start = dt.node_reg(node, 0).unwrap().start.addr();
-                (start, is_read_only(&dt, node), clock(&dt, node))
+                (start, clock(&dt, node))
             })
             .collect()
     }
 
     #[test]
-    fn the_pi_500s_slot_is_only_read_and_its_radio_is_left_alone() {
-        assert_eq!(found(PI500_DTB), [(0x10_00ff_f000, true, Some(200_000_000))]);
+    fn the_pi_500s_radio_is_left_alone() {
+        assert_eq!(found(PI500_DTB), [(0x10_00ff_f000, Some(200_000_000))]);
     }
 
     #[test]
     fn the_pi_4_has_two_controllers() {
-        assert_eq!(found(RPI4_DTB), [(0xfe34_0000, false, None), (0xfe30_0000, false, None)]);
+        assert_eq!(found(RPI4_DTB), [(0xfe34_0000, None), (0xfe30_0000, None)]);
     }
 }
