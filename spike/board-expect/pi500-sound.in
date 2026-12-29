@@ -1,0 +1,1 @@
+init: starting rc|cat /dev/volume; tone 440 3; tone 660 2; sleep 1; echo audio out 30 >/dev/volume; tone 440 3; echo audio out left 100 right 0 >/dev/volume; tone 440 2; echo audio out left 0 right 100 >/dev/volume; tone 440 2; sleep 1; cat /dev/audiostat; echo audio out 100 >/dev/volume; echo the sound is pl^ayed\n

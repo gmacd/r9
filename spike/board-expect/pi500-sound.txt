@@ -1,0 +1,8 @@
+main9: started
+sound: over HDMI, port 0
+init: starting rc
+speed 48000
+buffered 0 offset 2304000 
+gaps 0
+!sound: DMA failed
+the sound is played

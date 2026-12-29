@@ -16,6 +16,7 @@ pub mod chan;
 pub mod cons;
 pub mod dat;
 pub mod dev;
+pub mod devaudio;
 pub mod devcons;
 pub mod devdup;
 pub mod devenv;

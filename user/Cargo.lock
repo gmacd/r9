@@ -333,6 +333,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tone"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "touch"
 version = "0.1.0"
 dependencies = [

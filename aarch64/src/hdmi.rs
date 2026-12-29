@@ -1,18 +1,23 @@
-//! The BCM2712's HDMI port that shows the screen: sound over it.
+//! Sound over the BCM2712's HDMI port that shows the screen.
 //!
-//! The registers are described in `spike/hardware/bcm2712-hdmi-audio.md`.  This is a trial of
-//! them, a stage after the other, and not a driver yet.
-
-use core::sync::atomic::{AtomicU32, Ordering};
+//! The firmware sets the port up for the picture.  [`init`] only finds it and offers it to the sound
+//! device, [`port::devaudio`], which starts it when a program first plays something.  From then on a
+//! DMA channel goes round a ring of [`PERIODS`] periods and gives the port's FIFO a word whenever
+//! that has room.  It interrupts after each period, and the handler fills those that were played.
+//!
+//! The registers are described in `spike/hardware/bcm2712-hdmi-audio.md`, for D0 silicon.
 
 use port::Result;
+use port::devaudio::{AUDIO, Frame, Output};
 use port::fdt::DeviceTree;
-use port::iec60958::Encoder;
+use port::iec60958::{BLOCK_FRAMES, Encoder};
+use port::mcslock::IrqLock;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
+use port::once::Once;
 
 use crate::deviceutil::{self, Registers, map_device_register};
 use crate::io::Mmio;
-use crate::{display, gic, mailbox, pagealloc, timer, vm, watchdog};
+use crate::{display, gic, mailbox, pagealloc, timer, vm};
 
 #[cfg(not(test))]
 use port::println;
@@ -30,17 +35,9 @@ const FIFO: usize = 8;
 /// the core's registers never ends.
 const CORE_CLOCK: u32 = 13;
 
-/// Try the sound of the port that shows the screen.
-pub fn init(dt: &DeviceTree) {
-    let Some(port) = display::port() else {
-        return;
-    };
-    match trial(dt, port) {
-        Ok(()) => println!("hdmi{port}: every stage is ok"),
-        Err(err) => println!("hdmi{port}: stopped: {err}"),
-    }
-    println!("hdmi{port}: trial done");
-}
+/// The register with a bit for each port that stops its audio clock, and port 0's bit.
+const GATES: usize = 0x08;
+const GATE_SHIFT: usize = 3;
 
 /// Registers of the core.
 const CHANNEL_MAP: usize = 0xa4;
@@ -52,15 +49,30 @@ const CLOCK_N: usize = 0xd0;
 const CLOCK_CTS: [usize; 2] = [0xd4, 0xd8];
 const MODE: usize = 0xe8;
 
+/// HDMI and not DVI, as asked for and as it is.
 const MODE_HDMI: u32 = 0b11;
+
+/// The left and right channel, 24 bits of each word used, and zeros for the others.
+const BUS_STEREO: u32 = 0x0c00_0003;
+const MAP_STEREO: u32 = 0x0000_0010;
+const SOUND_PACKETS_STEREO: u32 = 0x2100_2003;
+
+/// N for 48 kHz.  The hardware works out CTS from it.  The value of CTS is for 1080p at 60 Hz, and
+/// only used if it didn't.
+const N_AUTOMATIC: u32 = 0x0100_1800;
+const CTS: u32 = 148_500;
+
 const PACKETS_ON: u32 = 1 << 16;
 
-/// The packet that has the audio infoframe, and where its words are.
+/// The packet that has the audio infoframe, and where its words are.  The firmware has the name of
+/// the board there, which is lost.
 const INFO_PACKET: u32 = 1 << 4;
 const INFO_WORDS: usize = 0x90;
+
+/// The audio infoframe for two channels.
 const INFO: [u32; 9] = [0x000a_0184, 0x0000_0170, 0, 0, 0, 0, 0, 0, 0];
 
-/// Registers of the FIFO, from where a port's start.
+/// Registers of a port's part of the FIFO block, each part [`FIFO_PORT_LEN`] long.
 const FIFO_CONTROL: usize = 0x10;
 const FIFO_THRESHOLDS: usize = 0x14;
 const FIFO_FORMAT: usize = 0x18;
@@ -68,136 +80,170 @@ const FIFO_DATA: usize = 0x1c;
 const FIFO_DIVIDER: usize = 0x20;
 const FIFO_PORT_LEN: usize = 0x20;
 
+/// Reset and flush, and clear the errors.
 const FIFO_RESET: u32 = 0x8207;
+
+/// Run with two channels, and parity as the words have it.
 const FIFO_RUN: u32 = 0x3028;
 const FIFO_ERRORS: u32 = 1 << 1 | 1 << 2 | 1 << 15;
-const FIFO_EMPTY: u32 = 1 << 10;
-const FIFO_FULL: u32 = 1 << 11;
+
+const RATE: u32 = 48_000;
+
+/// The audio clock of 108 MHz over [`RATE`], in bits 31:8.
+const DIVIDER: u32 = (108_000_000 / RATE) << 8;
+const FORMAT_PCM_48K: u32 = 0x0002_0900;
+const THRESHOLDS: u32 = 0x0808_0e1c;
 
 /// Registers of a DMA channel.
+const DMA_LEN: usize = 0x100;
 const DMA_CONTROL: usize = 0x00;
 const DMA_BLOCK: usize = 0x04;
 const DMA_DEBUG: usize = 0x0c;
 const DMA_SOURCE: usize = 0x14;
+
 const DMA_ACTIVE: u32 = 1 << 0;
 const DMA_INTERRUPT: u32 = 1 << 2;
 const DMA_ERROR: u32 = 1 << 10;
-const DMA_BUSY: u32 = 1 << 25;
-const DMA_PRIORITY: u32 = 0x00fa_0300;
-const DMA_RESET: u32 = 1 << 23;
 
-const RATE: u64 = 48_000;
-const PERIOD_FRAMES: usize = 384;
+/// The bus priorities and the access rights that go with every write of the control register.
+const DMA_RIGHTS: u32 = 0x00fa_0300;
+
+/// Words of a control block: an interrupt at the end, waits for the writes' answers, and writes
+/// that a request line paces.  The source goes up 16 bytes at a time, and the destination takes
+/// single words in bursts of 4.
+const TRANSFER: u32 = 0x8005;
+const TRANSFER_REQUEST_SHIFT: u32 = 9;
+const SOURCE_MEMORY: u32 = 0x5300;
+const DESTINATION_FIFO: u32 = 0x0300;
+
+/// The ring: 8 ms a period.  A period holds whole blocks of IEC 60958, so each starts one.
 const PERIODS: usize = 4;
-const PERIOD_LEN: usize = PERIOD_FRAMES * 8;
-const RING_LEN: usize = PERIOD_LEN * PERIODS;
+const PERIOD_FRAMES: usize = 384;
+const PERIOD_LEN: usize = PERIOD_FRAMES * size_of::<[u32; 2]>();
+const RING_LEN: usize = PERIODS * PERIOD_LEN;
+const _: () = assert!(PERIOD_FRAMES.is_multiple_of(BLOCK_FRAMES));
 
-/// Where things are in the memory for DMA: the ring, then the control blocks.
-const BLOCKS: usize = RING_LEN;
+/// The control blocks follow the ring in memory.
 const BLOCK_LEN: usize = 32;
-const COPY: usize = RING_LEN + 4096;
-const MEMORY_LEN: usize = COPY + 4096;
+const MEMORY_LEN: usize = RING_LEN + PERIODS * BLOCK_LEN;
 
-const MS: u64 = 1_000_000;
+const PACKET_LIMIT_NS: u64 = 100_000_000;
 
-static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
-static ERRORS: AtomicU32 = AtomicU32::new(0);
-static CHANNEL: port::once::Once<Mmio> = port::once::Once::new();
+static SOUND: Once<Sound> = Once::new();
 
-fn interrupt(_intid: usize) {
-    let Some(dma) = CHANNEL.get() else { return };
-    if dma.read32(DMA_CONTROL) & DMA_ERROR != 0 {
-        ERRORS.fetch_or(dma.read32(DMA_DEBUG) | 1 << 31, Ordering::Relaxed);
-    }
-    let active = if dma.read32(DMA_BLOCK) == 0 { 0 } else { DMA_ACTIVE };
-    dma.write32_and_wait(DMA_CONTROL, DMA_PRIORITY | DMA_INTERRUPT | active);
-    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// A square wave, `half` frames up and as many down, not loud.
-fn square(frame: usize, half: usize) -> [i16; 2] {
-    let level = if (frame / half).is_multiple_of(2) { 2000 } else { -2000 };
-    [level; 2]
-}
-
+/// The port, and the DMA channel that feeds it.
 struct Sound {
     port: usize,
+    /// The registers from the clock gates to the packets, and where two blocks are in them.
     core: Mmio,
     core_at: usize,
     packets_at: usize,
     fifo: Mmio,
     dma: Mmio,
+    intid: usize,
+    /// The request line of the FIFO, and the address of its data register.
     request: u32,
     data: PhysAddr,
     memory: VirtRange,
     memory_at: PhysAddr,
+    /// The next period to fill, and whether an error of DMA was reported.  Only the handler has
+    /// it.
+    next: IrqLock<(usize, bool)>,
 }
 
-fn wait(ms: u64, mut done: impl FnMut() -> bool) -> bool {
-    timer::wait_for(ms * MS, &mut done)
+/// Offer the port that shows the screen to the sound device, if it can carry sound.
+pub fn init(dt: &DeviceTree) {
+    let Some(port) = display::port() else {
+        return;
+    };
+    match Sound::new(dt, port) {
+        Ok(sound) => {
+            if let Ok(sound) = SOUND.set(sound) {
+                AUDIO.register(sound);
+                println!("sound: over HDMI, port {port}");
+            }
+        }
+        Err(err) => println!("sound: none: {err}"),
+    }
 }
 
-/// Wait, for less time than the watchdog's.  Its own process doesn't run yet.
-fn pause(ms: u64) {
-    watchdog::feed();
-    wait(ms, || false);
+fn interrupt(_intid: usize) {
+    if let Some(sound) = SOUND.get() {
+        sound.interrupt();
+    }
 }
 
-fn trial(dt: &DeviceTree, port: usize) -> Result<()> {
-    let sound = Sound::new(dt, port)?;
-    sound.start()?;
-    sound.measure()?;
-    sound.tone_by_cpu()?;
-    sound.copy_by_dma()?;
-    sound.play_one_block()?;
-    sound.ring()
+impl Output for Sound {
+    fn rate(&self) -> u32 {
+        RATE
+    }
+
+    fn start(&self) -> Result<()> {
+        self.set_up()?;
+        for period in 0..PERIODS {
+            self.write_period(period, &[[0, 0]; PERIOD_FRAMES]);
+            self.write_block(period);
+        }
+        gic::try_enable(self.intid, interrupt)?;
+        deviceutil::complete_accesses();
+        let first = self.physical(RING_LEN) >> 5;
+        self.dma.write32_and_wait(DMA_BLOCK, first as u32);
+        self.dma.write32_and_wait(DMA_CONTROL, DMA_RIGHTS | DMA_ACTIVE);
+        self.set_fifo(FIFO_CONTROL, FIFO_RUN | FIFO_ERRORS);
+        Ok(())
+    }
 }
 
 impl Sound {
+    /// Find the registers and check them.  Nothing of the port is changed.
     fn new(dt: &DeviceTree, port: usize) -> Result<Sound> {
-        let clock = mailbox::get_clock(CORE_CLOCK).map_err(|_| "its clock is not known")?;
+        let clock = mailbox::get_clock(CORE_CLOCK).map_err(|_| "HDMI's clock is not known")?;
         if !clock.on || clock.rate == 0 {
-            return Err("its clock is off");
+            return Err("HDMI's clock is off");
         }
-        let node = dt.find_compatible(PORTS[port]).next().ok_or("it is not in the tree")?;
-        let block = |index| dt.node_reg(node, index).ok_or("it lacks registers");
-        let base = dt.find_compatible_reg(CLOCK_GATES, 0).ok_or("it has no clock gates")?.start;
-        let all = PhysRange::new(base, block(PACKETS)?.end);
-        let core = map_device_register(all, vm::PageSize::Page4K)?;
-        let offset = |range: PhysRange| (range.start.addr() - base.addr()) as usize;
-        let fifo_range = block(FIFO)?;
-        let fifo = map_device_register(fifo_range, vm::PageSize::Page4K)?;
-        let data =
-            PhysAddr::new(fifo_range.start.addr() + (FIFO_PORT_LEN * port + FIFO_DATA) as u64);
-        let requests = dt.property(&node, "dmas").ok_or("it has no DMA request")?;
+        let node = dt.find_compatible(PORTS[port]).next().ok_or("the board has no known port")?;
+        let block = |index| dt.node_reg(node, index).ok_or("the port lacks registers");
+        let gates = dt.find_compatible_reg(CLOCK_GATES, 0).ok_or("there are no clock gates")?;
+        let offset = |range: PhysRange| (range.start.addr() - gates.start.addr()) as usize;
+        let (core_range, packets, fifo_range) = (block(CORE)?, block(PACKETS)?, block(FIFO)?);
+        let core = PhysRange::new(gates.start, packets.end);
+        let core = map_device_register(core, vm::PageSize::Page4K)?;
+        if core.read32(offset(core_range) + MODE) & MODE_HDMI != MODE_HDMI {
+            return Err("the display is connected as DVI");
+        }
+        let requests = dt.property(&node, "dmas").ok_or("the port has no DMA request")?;
         let request = dt.property_value_as_u32_iter(&requests).nth(1);
-        let request = request.ok_or("it has no DMA request")? & 0x1f;
+        let request = request.ok_or("the port has no DMA request")? & 0x1f;
 
-        let dma_node = dt.find_compatible(DMA).nth(1).ok_or("there is no second controller")?;
-        let dma = dt.node_reg(dma_node, 0).ok_or("the DMA controller has no registers")?;
+        // The second controller is the one that both ports name.
+        let node = dt.find_compatible(DMA).nth(1).ok_or("there is no DMA controller")?;
+        let dma = dt.node_reg(node, 0).ok_or("the DMA controller has no registers")?;
+        let dma = PhysRange::with_len(dma.start.addr(), DMA_LEN);
         let dma = map_device_register(dma, vm::PageSize::Page4K)?;
         if dma.read32(DMA_BLOCK) != 0 || dma.read32(DMA_CONTROL) & DMA_ACTIVE != 0 {
             return Err("the DMA channel is in use");
         }
-        CHANNEL.set(dma).map_err(|_| "tried twice")?;
-        gic::try_enable(gic::intid_from_dt(dt, dma_node, 0)?, interrupt)?;
+        let intid = gic::intid_from_dt(dt, node, 0)?;
 
         let pages = pagealloc::allocate_physrange(MEMORY_LEN, PhysAddr::new(1 << 32))
-            .map_err(|_| "no memory for DMA")?;
+            .map_err(|_| "there is not enough memory")?;
         let memory = deviceutil::map_uncached(pages)?;
         deviceutil::clean_and_invalidate(memory);
-        println!("hdmi{port}: request line {request}, FIFO at {:#x}", data.addr());
         Ok(Sound {
             port,
             core,
-            core_at: offset(block(CORE)?),
-            packets_at: offset(block(PACKETS)?),
-            fifo,
+            core_at: offset(core_range),
+            packets_at: offset(packets),
+            fifo: map_device_register(fifo_range, vm::PageSize::Page4K)?,
             dma,
+            intid,
             request,
-            data,
+            data: PhysAddr::new(
+                fifo_range.start.addr() + (FIFO_PORT_LEN * port + FIFO_DATA) as u64,
+            ),
             memory,
             memory_at: pages.start,
+            next: IrqLock::new("hdmi", (0, false)),
         })
     }
 
@@ -205,274 +251,111 @@ impl Sound {
         self.core.read32(self.core_at + offset)
     }
 
-    fn set_core(&self, offset: usize, value: u32) -> bool {
-        self.core.write32_and_wait(self.core_at + offset, value) == value
+    fn set_core(&self, offset: usize, value: u32) {
+        self.core.write32_and_wait(self.core_at + offset, value);
     }
 
-    fn fifo(&self, offset: usize) -> u32 {
-        self.fifo.read32(FIFO_PORT_LEN * self.port + offset)
+    fn set_fifo(&self, offset: usize, value: u32) {
+        self.fifo.write32_and_wait(FIFO_PORT_LEN * self.port + offset, value);
     }
 
-    fn set_fifo(&self, offset: usize, value: u32) -> bool {
-        self.fifo.write32_and_wait(FIFO_PORT_LEN * self.port + offset, value) == value
-    }
-
-    /// Give the FIFO a frame, once it has room.
-    fn put(&self, words: [u32; 2]) -> bool {
-        words.iter().all(|word| {
-            let has_room = wait(10, || self.fifo(FIFO_CONTROL) & FIFO_FULL == 0);
-            self.fifo.write32(FIFO_PORT_LEN * self.port + FIFO_DATA, *word);
-            has_room
-        })
-    }
-
-    /// Set the port up for sound, up to its first sample.
-    fn start(&self) -> Result<()> {
-        let port = self.port;
-        if self.core(MODE) & MODE_HDMI != MODE_HDMI {
-            return Err("the link is DVI, which has no sound");
-        }
-        let gates = self.core.read32(0x8);
-        self.core.write32_and_wait(0x8, gates & !(1 << (3 + port)));
+    /// Set the port up for sound, up to its first sample.  Doing it again does no harm.
+    fn set_up(&self) -> Result<()> {
+        let gates = self.core.read32(GATES);
+        self.core.write32_and_wait(GATES, gates & !(1 << (GATE_SHIFT + self.port)));
         self.set_fifo(FIFO_CONTROL, FIFO_RESET);
-        let mut is_kept = self.set_fifo(FIFO_DIVIDER, 0x0008_ca00);
+        self.set_fifo(FIFO_DIVIDER, DIVIDER);
         self.set_fifo(FIFO_CONTROL, FIFO_RUN);
-        is_kept &= self.set_fifo(FIFO_FORMAT, 0x0002_0900);
-        is_kept &= self.set_fifo(FIFO_THRESHOLDS, 0x0808_0e1c);
-        is_kept &= self.set_core(BUS_CONFIG, 0x0c00_0003);
-        is_kept &= self.set_core(CHANNEL_MAP, 0x0000_0010);
-        is_kept &= self.set_core(SOUND_PACKETS, 0x2100_2003);
-        is_kept &= self.set_core(CLOCK_N, 0x0100_1800);
-        println!("hdmi{port}: registers keep what is written: {is_kept}");
+        self.set_fifo(FIFO_FORMAT, FORMAT_PCM_48K);
+        self.set_fifo(FIFO_THRESHOLDS, THRESHOLDS);
+        self.set_core(BUS_CONFIG, BUS_STEREO);
+        self.set_core(CHANNEL_MAP, MAP_STEREO);
+        self.set_core(SOUND_PACKETS, SOUND_PACKETS_STEREO);
+        self.set_core(CLOCK_N, N_AUTOMATIC);
         for offset in CLOCK_CTS {
-            self.set_core(offset, 148_500);
+            self.set_core(offset, CTS);
         }
-        self.send_info()?;
-        println!("hdmi{port}: infoframe ok, fifo {:#x}", self.fifo(FIFO_CONTROL));
-        Ok(())
+        self.send_info()
     }
 
+    /// Put the audio infoframe in its packet, which must not be sent meanwhile.
     fn send_info(&self) -> Result<()> {
+        let is_sent = |wanted: bool| {
+            let mut done = || (self.core(PACKET_STATUS) & INFO_PACKET != 0) == wanted;
+            timer::wait_for(PACKET_LIMIT_NS, &mut done)
+        };
         let config = self.core(PACKET_CONFIG) | PACKETS_ON;
         self.set_core(PACKET_CONFIG, config & !INFO_PACKET);
-        if !wait(100, || self.core(PACKET_STATUS) & INFO_PACKET == 0) {
-            return Err("the old packet does not stop");
+        if !is_sent(false) {
+            return Err("the display's packets do not stop");
         }
         for (i, word) in INFO.iter().enumerate() {
             self.core.write32(self.packets_at + INFO_WORDS + 4 * i, *word);
         }
         self.set_core(PACKET_CONFIG, config | INFO_PACKET);
-        if !wait(100, || self.core(PACKET_STATUS) & INFO_PACKET != 0) {
-            return Err("the infoframe is not sent");
-        }
-        Ok(())
-    }
-
-    /// Fill the FIFO with silence, and see how much it takes and how long that lasts.
-    fn measure(&self) -> Result<()> {
-        let port = self.port;
-        let mut encoder = Encoder::new();
-        let status = port::arch::splhi();
-        let mut words = 0;
-        while words < 1000 && self.fifo(FIFO_CONTROL) & FIFO_FULL == 0 {
-            for word in encoder.encode([0, 0]) {
-                self.fifo.write32(FIFO_PORT_LEN * port + FIFO_DATA, word);
-            }
-            words += 2;
-        }
-        let from = timer::monotonic_ns();
-        let is_empty = wait(100, || self.fifo(FIFO_CONTROL) & FIFO_EMPTY != 0);
-        let us = (timer::monotonic_ns() - from) / 1000;
-        port::arch::splx(status);
-        println!("hdmi{port}: fifo took {words} words and was empty ({is_empty}) after {us} us");
-        println!("hdmi{port}: fifo {:#x}", self.fifo(FIFO_CONTROL));
-        if !is_empty || us == 0 {
-            return Err("the FIFO does not drain");
-        }
-        Ok(())
-    }
-
-    /// A second of silence and two of 1 kHz.
-    fn tone_by_cpu(&self) -> Result<()> {
-        let port = self.port;
-        println!("hdmi{port}: 1 kHz for 2 s, by the CPU");
-        let mut encoder = Encoder::new();
-        watchdog::feed();
-        self.set_fifo(FIFO_CONTROL, FIFO_RUN | FIFO_ERRORS);
-        let from = timer::monotonic_ns();
-        for frame in 0..3 * RATE as usize {
-            let samples = if frame < RATE as usize { [0, 0] } else { square(frame, 24) };
-            if !self.put(encoder.encode(samples)) {
-                return Err("the FIFO stays full");
-            }
-        }
-        let ms = (timer::monotonic_ns() - from) / MS;
-        println!("hdmi{port}: it took {ms} ms, fifo {:#x}", self.fifo(FIFO_CONTROL));
-        Ok(())
+        if is_sent(true) { Ok(()) } else { Err("the display is not told of sound") }
     }
 
     fn write_memory(&self, at: usize, word: u32) {
-        assert!(at.is_multiple_of(4) && at + 4 <= self.memory.size());
-        // SAFETY: the word is in the memory, which is mapped here for this alone.
+        assert!(at.is_multiple_of(4) && at < self.memory.size(), "outside the memory for DMA");
+        // SAFETY: the word is in memory that was mapped for this alone, and only written.
         unsafe { core::ptr::write_volatile((self.memory.start + at) as *mut u32, word) };
-    }
-
-    fn read_memory(&self, at: usize) -> u32 {
-        assert!(at.is_multiple_of(4) && at + 4 <= self.memory.size());
-        // SAFETY: as in `write_memory`.
-        unsafe { core::ptr::read_volatile((self.memory.start + at) as *const u32) }
     }
 
     fn physical(&self, at: usize) -> u64 {
         self.memory_at.addr() + at as u64
     }
 
-    fn write_block(&self, index: usize, words: [u32; 6], next: Option<usize>) {
-        let at = |index| BLOCKS + BLOCK_LEN * index;
-        for (i, word) in words.iter().enumerate() {
-            self.write_memory(at(index) + 4 * i, *word);
-        }
-        let next = next.map_or(0, |next| (self.physical(at(next)) >> 5) as u32);
-        self.write_memory(at(index) + 24, next);
-        self.write_memory(at(index) + 28, 0);
-    }
-
-    /// The control block that plays the period `index`.
-    fn write_period(&self, index: usize, next: Option<usize>) {
-        let from = self.physical(PERIOD_LEN * index);
+    /// Write the control block of `period`, which goes on to the next one's.
+    fn write_block(&self, period: usize) {
+        let block = |period: usize| RING_LEN + BLOCK_LEN * (period % PERIODS);
+        let (from, to) = (self.physical(PERIOD_LEN * period), self.data.addr());
         let words = [
-            0x8005 | self.request << 9,
+            TRANSFER | self.request << TRANSFER_REQUEST_SHIFT,
             from as u32,
-            0x5300 | (from >> 32) as u32,
-            self.data.addr() as u32,
-            0x0300 | (self.data.addr() >> 32) as u32,
+            SOURCE_MEMORY | (from >> 32) as u32,
+            to as u32,
+            DESTINATION_FIFO | (to >> 32) as u32,
             PERIOD_LEN as u32,
+            (self.physical(block(period + 1)) >> 5) as u32,
+            0,
         ];
-        self.write_block(index, words, next);
-    }
-
-    fn go(&self) {
-        INTERRUPTS.store(0, Ordering::Relaxed);
-        deviceutil::complete_accesses();
-        self.dma.write32_and_wait(DMA_BLOCK, (self.physical(BLOCKS) >> 5) as u32);
-        self.dma.write32_and_wait(DMA_CONTROL, DMA_PRIORITY | DMA_ACTIVE);
-    }
-
-    fn has_ended(&self) -> bool {
-        self.dma.read32(DMA_BLOCK) == 0
-    }
-
-    fn report(&self, what: &str) {
-        let port = self.port;
-        println!(
-            "hdmi{port}: {what}: {} interrupts, errors {:#x}, control {:#x}, debug {:#x}, fifo {:#x}",
-            INTERRUPTS.load(Ordering::Relaxed),
-            ERRORS.swap(0, Ordering::Relaxed),
-            self.dma.read32(DMA_CONTROL),
-            self.dma.read32(DMA_DEBUG),
-            self.fifo(FIFO_CONTROL)
-        );
-    }
-
-    /// Copy memory to memory, without the port.
-    fn copy_by_dma(&self) -> Result<()> {
-        for i in 0..1024 {
-            self.write_memory(4 * i, (i as u32).wrapping_mul(0x9e37_79b9));
-            self.write_memory(COPY + 4 * i, 0);
+        for (i, word) in words.into_iter().enumerate() {
+            self.write_memory(block(period) + 4 * i, word);
         }
-        let (from, to) = (self.physical(0), self.physical(COPY));
-        let info = |address: u64| 0x5300 | (address >> 32) as u32;
-        let words = [0x5, from as u32, info(from), to as u32, info(to), 4096];
-        self.write_block(0, words, None);
-        self.go();
-        let has_ended = wait(100, || self.has_ended());
-        pause(1);
-        let is_same = (0..1024).all(|i| self.read_memory(4 * i) == self.read_memory(COPY + 4 * i));
-        self.report("copy");
-        if !has_ended || !is_same {
-            self.stop();
-            return Err("DMA does not copy");
-        }
-        Ok(())
     }
 
-    /// Fill the ring with 500 Hz.
-    fn fill(&self) {
+    fn write_period(&self, period: usize, frames: &[Frame; PERIOD_FRAMES]) {
         let mut encoder = Encoder::new();
-        for frame in 0..PERIOD_FRAMES * PERIODS {
-            let [left, right] = encoder.encode(square(frame, 48));
-            self.write_memory(8 * frame, left);
-            self.write_memory(8 * frame + 4, right);
+        for (i, frame) in frames.iter().enumerate() {
+            let at = PERIOD_LEN * period + 8 * i;
+            let [left, right] = encoder.encode(*frame);
+            self.write_memory(at, left);
+            self.write_memory(at + 4, right);
         }
     }
 
-    /// Play a period, which takes 8 ms less what the FIFO holds.
-    fn play_one_block(&self) -> Result<()> {
-        self.fill();
-        self.write_period(0, None);
-        let from = timer::monotonic_ns();
-        self.go();
-        let has_ended = wait(100, || self.has_ended());
-        let us = (timer::monotonic_ns() - from) / 1000;
-        pause(5);
-        self.report("one period");
-        println!("hdmi{}: it ended ({has_ended}) after {us} us", self.port);
-        if !has_ended {
-            self.stop();
-            return Err("the FIFO asks for no data");
-        }
-        if us < 2000 {
-            return Err("the FIFO does not pace DMA");
-        }
-        Ok(())
-    }
-
-    fn start_ring(&self) {
-        for i in 0..PERIODS {
-            self.write_period(i, Some((i + 1) % PERIODS));
-        }
-        self.go();
-        self.set_fifo(FIFO_CONTROL, FIFO_RUN | FIFO_ERRORS);
-    }
-
-    /// Play 500 Hz for 10 s, and then start and stop ten times.
-    fn ring(&self) -> Result<()> {
-        let port = self.port;
-        println!("hdmi{port}: 500 Hz for 10 s, by DMA");
-        self.start_ring();
-        for _ in 0..5 {
-            pause(2000);
-            let place = self.dma.read32(DMA_SOURCE).wrapping_sub(self.physical(0) as u32);
-            println!("hdmi{port}: at byte {place}, fifo {:#x}", self.fifo(FIFO_CONTROL));
-        }
-        self.report("ring");
-        let interrupts = INTERRUPTS.load(Ordering::Relaxed);
-        let mut has_stopped = self.stop();
-        for _ in 0..10 {
-            pause(100);
-            self.start_ring();
-            pause(100);
-            has_stopped &= self.stop();
-        }
-        self.report("ten more");
-        if !has_stopped {
-            return Err("DMA does not stop");
-        }
-        if !(1240..=1260).contains(&interrupts) {
-            return Err("the ring has the wrong speed");
-        }
-        Ok(())
-    }
-
-    /// Stop DMA, and return whether that went well.
-    fn stop(&self) -> bool {
-        let status = port::arch::splhi();
-        self.dma.write32_and_wait(DMA_CONTROL, DMA_PRIORITY);
-        let is_quiet = wait(10, || self.dma.read32(DMA_CONTROL) & DMA_BUSY == 0);
-        self.dma.write32_and_wait(DMA_CONTROL, 0x300);
-        let debug = self.dma.read32(DMA_DEBUG);
-        self.dma.write32_and_wait(DMA_DEBUG, debug | DMA_RESET);
-        port::arch::splx(status);
-        is_quiet && self.has_ended()
+    /// Fill all periods up to the one that is being played.
+    fn interrupt(&self) {
+        let has_failed = self.dma.read32(DMA_CONTROL) & DMA_ERROR != 0;
+        self.dma.write32_and_wait(DMA_CONTROL, DMA_RIGHTS | DMA_INTERRUPT | DMA_ACTIVE);
+        let source = self.dma.read32(DMA_SOURCE).wrapping_sub(self.memory_at.addr() as u32);
+        let playing = source as usize / PERIOD_LEN % PERIODS;
+        self.next.with(|(next, is_reported)| {
+            if has_failed {
+                // The read clears the error.
+                let error = self.dma.read32(DMA_DEBUG);
+                if !core::mem::replace(is_reported, true) {
+                    println!("sound: DMA failed: {error:#x}");
+                }
+            }
+            while *next != playing {
+                let mut frames = [[0, 0]; PERIOD_FRAMES];
+                AUDIO.play(&mut frames);
+                self.write_period(*next, &frames);
+                *next = (*next + 1) % PERIODS;
+            }
+        });
+        deviceutil::complete_accesses();
     }
 }

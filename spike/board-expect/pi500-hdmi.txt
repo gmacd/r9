@@ -1,3 +1,0 @@
-main9: started
-hdmi0: every stage is ok
-console: ready
