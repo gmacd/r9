@@ -5,10 +5,11 @@
 //! which gives the devices at its ports their addresses, and some for each keyboard or
 //! mouse, so that one that breaks stops no other.  Without a controller it does nothing.
 //!
-//! A device that doesn't come up, or doesn't answer any more, is reset and added anew for as long
-//! as it is plugged in.  After 5 failures in a row that is reported, and then done every 10 to 30
-//! seconds.  A new plug starts afresh, and so does a failure after a minute's work.  One that
-//! answers, but whose reports or settings fail 6 times, is left alone until it is plugged anew.
+//! A device that doesn't come up, doesn't answer any more, or of which nothing works after some
+//! tries, is reset and added anew for as long as it is plugged in.  After 5 failures in a row that
+//! is reported, and then done every 10 to 30 seconds.  A new plug starts afresh, and so does a
+//! failure after a minute's work.  If only some of its interfaces work, those go on.  The others
+//! are tried every 10 to 30 seconds, and the device is set up anew when one sends something.
 //!
 //! The keys are those of a UK keyboard.  One that is held types its character again and again.
 //! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so

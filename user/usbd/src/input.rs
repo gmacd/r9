@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use libr9::{Error, File, Forked};
 use usb::{
-    Axis, CLASS_HID, CLASS_HUB, Configuration, Interface, Layout, Packets, Pointer, Protocol,
-    ReportMap, SOURCES_MAX, Setup, Typist,
+    Axis, CLASS_HID, CLASS_HUB, Configuration, Interface, Layout, PACKET_MAX, Packets, Pointer,
+    Protocol, ReportMap, SOURCES_MAX, Setup, Typist,
 };
 
 use crate::device::Device;
@@ -38,12 +38,23 @@ const LONG_ENOUGH_MS: i64 = 60_000;
 /// between two.
 const QUESTIONS: usize = 3;
 
+/// The pause before an interface that is left out is tried again, in milliseconds.  It grows by
+/// itself up to the longest.
+const SLOW_PAUSE_MS: u64 = 10_000;
+const SLOW_PAUSE_MAX_MS: u64 = 30_000;
+
+/// The error of an interface that was left out and works again, for which the device is set up
+/// anew.
+const IS_BACK: &str = "it works again";
+
 /// The most clicks of the wheel that one report passes on.
 const CLICKS_MAX: u32 = 16;
 
 /// The bytes of messages that go to the keyboard's file in one write, which the kernel
 /// takes whole.
 const WRITE_MAX: usize = 4096;
+
+const BAD_CONFIGURATION: &str = "bad configuration";
 
 /// Why a device was not driven any more.
 struct Failure {
@@ -66,19 +77,24 @@ impl From<&'static str> for Failure {
     }
 }
 
-/// Drive the device called `name` until it is gone, or doesn't work any more.  An interface that
-/// fails again and again is left out, and the others go on.  The error is
-/// [`NO_ANSWER`] if only a reset may help: at once for a device that doesn't even say what it is,
-/// and after the restarts for one that always leaves another request for the whole device
-/// unanswered.
+/// Drive the device called `name` until it is gone, or nothing of it works any more.  An interface
+/// that fails again and again is left out until it works again, and the others go on.  An error
+/// asks for a reset: at once for a device that doesn't even say what it is, and else after the
+/// restarts.  One that is no keyboard or mouse is no error.
 pub fn drive(name: &str) -> Result<(), Error> {
     let mut left_out = Vec::new();
+    let mut result = Ok(());
     let mut restarts = 0;
     loop {
-        let Err(failure) = drive_once(name, &left_out) else { return Ok(()) };
+        let Err(failure) = drive_once(name, &left_out) else { return result };
         let Failure { err, interface, since } = failure;
         if Device::is_gone(name) {
             return Err(err);
+        }
+        if err == IS_BACK {
+            left_out.retain(|number| Some(*number) != interface);
+            restarts = RESTARTS;
+            continue;
         }
         if is_silent(name) {
             return Err(NO_ANSWER.into());
@@ -90,6 +106,7 @@ pub fn drive(name: &str) -> Result<(), Error> {
             let Some(interface) = interface else { return Err(err) };
             libr9::report(&format!("{name} interface {interface}, left out"), err);
             left_out.push(interface);
+            result = Err(err);
             restarts = 0;
         }
         libr9::sleep(RESTART_PAUSE_MS << restarts);
@@ -110,15 +127,15 @@ fn is_silent(name: &str) -> bool {
 }
 
 /// Set the device up, without the interfaces that are `left_out`, and drive it.  Returns when it
-/// fails, or at once if it is of no use.
+/// fails or an interface is back, or at once if there is nothing of use.
 fn drive_once(name: &str, left_out: &[u8]) -> Result<(), Failure> {
     let device = Device::open(name)?;
     let descriptor = device.ask(Setup::device_descriptor(18))?;
     crate::print_descriptor(name, "device", &descriptor);
     let descriptor = usb::Device::parse(&descriptor).map_err(|_| "bad device descriptor")?;
-    let mut sources = Vec::new();
+    let (mut sources, mut missing) = (Vec::new(), Vec::new());
     if descriptor.class != CLASS_HUB {
-        sources = open_sources(&device, left_out)?;
+        (sources, missing) = open_sources(&device, left_out)?;
     }
     if sources.is_empty() {
         if left_out.is_empty() {
@@ -130,25 +147,34 @@ fn drive_once(name: &str, left_out: &[u8]) -> Result<(), Failure> {
     let has_keys = sources.iter().any(|source| source.map.has_keys());
     device.control(if has_keys { "info keyboard" } else { "info mouse" })?;
     drop(device);
-    pass_on(sources)
+    pass_on(name, sources, &missing)
+}
+
+/// The bytes of the configuration of `device`.
+fn ask_configuration(device: &Device) -> Result<Vec<u8>, Error> {
+    let start = device.ask(Setup::configuration_descriptor(0, 9))?;
+    let len = Configuration::total_len(&start).map_err(|_| BAD_CONFIGURATION)?;
+    device.ask(Setup::configuration_descriptor(0, len))
+}
+
+/// The interfaces that may have keys or a pointer.
+fn inputs<'a>(configuration: &Configuration<'a>) -> impl Iterator<Item = Interface<'a>> {
+    let is_input = |interface: &Interface| interface.class == CLASS_HID && interface.alternate == 0;
+    configuration.interfaces().filter(is_input)
 }
 
 /// Configure `device` and open those of its interfaces that have keys or a pointer and aren't
-/// `left_out`.  It is an error if there are none because they failed.
-fn open_sources(device: &Device, left_out: &[u8]) -> Result<Vec<Source>, Failure> {
-    let bad = "bad configuration";
-    let start = device.ask(Setup::configuration_descriptor(0, 9))?;
-    let len = Configuration::total_len(&start).map_err(|_| bad)?;
-    let all = device.ask(Setup::configuration_descriptor(0, len))?;
+/// `left_out`.  Returns them, and the numbers of those that are left out or failed.  It is an error
+/// if there are none because they failed.
+fn open_sources(device: &Device, left_out: &[u8]) -> Result<(Vec<Source>, Vec<u8>), Failure> {
+    let all = ask_configuration(device)?;
     crate::print_descriptor(&device.name, "configuration", &all);
-    let configuration = Configuration::parse(&all).map_err(|_| bad)?;
-    let mut inputs = configuration
-        .interfaces()
-        .filter(|interface| interface.class == CLASS_HID && interface.alternate == 0)
-        .filter(|interface| !left_out.contains(&interface.number))
-        .peekable();
+    let configuration = Configuration::parse(&all).map_err(|_| BAD_CONFIGURATION)?;
+    let mut missing = left_out.to_vec();
+    let mut inputs =
+        inputs(&configuration).filter(|interface| !left_out.contains(&interface.number)).peekable();
     if inputs.peek().is_none() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), missing));
     }
     device.ask(Setup::set_configuration(configuration.value))?;
     let mut sources = Vec::new();
@@ -164,12 +190,13 @@ fn open_sources(device: &Device, left_out: &[u8]) -> Result<Vec<Source>, Failure
                 let number = interface.number;
                 libr9::report(&format!("{} interface {number}", device.name), err);
                 failure = Some(Failure { err, interface: Some(number), since: None });
+                missing.push(number);
             }
         }
     }
     match failure {
         Some(failure) if sources.is_empty() => Err(failure),
-        _ => Ok(sources),
+        _ => Ok((sources, missing)),
     }
 }
 
@@ -230,6 +257,8 @@ const REPORT: u8 = 0;
 const LOST: u8 = 1;
 /// The source has failed for good, and its error follows.
 const FAILED: u8 = 2;
+/// An interface that was missing works again.  Its own number is in place of a source's.
+const BACK: u8 = 3;
 
 /// Write a message in one piece.
 fn send(pipe: &File, number: u8, what: u8, bytes: &[u8]) -> Result<(), Error> {
@@ -283,6 +312,31 @@ impl Source {
     }
 }
 
+/// Return once the interface `number` of the device called `name`, which is missing, can be opened
+/// and has sent something.  It is tried at a slow pace, and nothing else of the device is touched.
+fn wait_until_back(name: &str, number: u8) {
+    let open = || {
+        let device = Device::open(name)?;
+        let all = ask_configuration(&device)?;
+        let configuration = Configuration::parse(&all).map_err(|_| BAD_CONFIGURATION)?;
+        let interface = inputs(&configuration).find(|interface| interface.number == number);
+        interface.map_or(Ok(None), |interface| Source::open(&device, &interface))
+    };
+    let mut source = None;
+    let mut pause = SLOW_PAUSE_MS;
+    loop {
+        libr9::sleep(pause);
+        pause = SLOW_PAUSE_MAX_MS.min(pause + SLOW_PAUSE_MS);
+        source = source.or_else(|| open().ok().flatten());
+        if let Some(Source { data, ctl, .. }) = &source {
+            let _ = ctl.write(b"clrhalt");
+            if data.read(&mut [0; PACKET_MAX]).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
 /// The processes that read the sources.  They end with this.
 struct Readers(Vec<u64>);
 
@@ -303,8 +357,9 @@ impl Drop for Readers {
     }
 }
 
-/// Pass on what `sources` report, until one fails.
-fn pass_on(mut sources: Vec<Source>) -> Result<(), Failure> {
+/// Pass on what `sources` of the device called `name` report, until one fails or one of the
+/// interfaces that are `missing` is back.
+fn pass_on(name: &str, mut sources: Vec<Source>, missing: &[u8]) -> Result<(), Failure> {
     let (ours, theirs) = File::pipe()?;
     let mut readers = Readers(Vec::new());
     for number in 0..sources.len() {
@@ -317,6 +372,18 @@ fn pass_on(mut sources: Vec<Source>) -> Result<(), Failure> {
                 let Err(err) = source.read_to(&theirs, number as u8) else { libr9::exits("") };
                 let _ = send(&theirs, number as u8, FAILED, err.as_str().as_bytes());
                 libr9::exits(err.as_str())
+            }
+            Forked::Parent(pid) => readers.0.push(pid),
+        }
+    }
+    for &number in missing {
+        match libr9::fork(libr9::RFPROC | libr9::RFFDG)? {
+            Forked::Child => {
+                sources.clear();
+                let _ = ours.close();
+                wait_until_back(name, number);
+                let _ = send(&theirs, number, BACK, &[]);
+                libr9::exits("")
             }
             Forked::Parent(pid) => readers.0.push(pid),
         }
@@ -357,6 +424,10 @@ fn take_reports(
             let len = u16::from_le_bytes([low, high]).into();
             let Some((bytes, after)) = after.split_at_checked(len) else { break };
             rest = after;
+            if what == BACK {
+                let err = IS_BACK.into();
+                return Err(Failure { err, interface: Some(number), since: None });
+            }
             let number = usize::from(number);
             let (interface, map) = &sources[number];
             if what == FAILED {
