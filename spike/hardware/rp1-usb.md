@@ -214,3 +214,14 @@ Twenty boots of `spike/usb` (da810cb) by remote reset, 2026-12-29: all passed `p
 - The keyboard and the mouse were found in each. On both controllers all 10000 commands ended by an
   interrupt, 0 found late, 56 ms.
 - r9 said `rp1 is kept from memory` at each of the 19 resets of a kernel with this driver.
+
+By hand, on `spike/m14-smp` (223623e) with four CPUs, 2026-12-29:
+
+- Typed at the built-in keyboard and compared on the serial console: all letters with and without
+  Shift, the digits, and the characters of the UK layout, among them £ " @ # ~ \\ | ¬ `. All right.
+  Repeat, Backspace and ^C work. AltGr+4 for € is still to be tried.
+- A second mouse, 093a:2510, at **low speed**: endpoint 0 has packets of 8 bytes, and its interrupt
+  endpoint 4, every 10 ms. Movement, three buttons and the wheel both ways work, over 1766 messages.
+- **Plugged in by hand it often fails** with "crc/timeout": once it had no address after three tries,
+  and twice it had one and then stopped answering. Left in its socket, `usbd` set it up 15 times out
+  of 15. The plug's bounce is suspected. Being fixed on `spike/m13-t9-replug`.
