@@ -51,6 +51,7 @@ pub struct Fs<D> {
     next_ino: u32,
     opens: [Open; NOPEN],
     pub(crate) is_stopped: bool,
+    is_read_only: bool,
     /// Whether the write that goes on has changed what the file had before: its bytes, or a block
     /// of its pointers.
     pub(crate) must_undo: bool,
@@ -139,10 +140,22 @@ impl<D: Device> Fs<D> {
             next_ino: ROOT_INO,
             opens: [Open { id: 0, count: 0, is_removed: false }; NOPEN],
             is_stopped: false,
+            is_read_only: false,
             must_undo: false,
         };
         fs.free = fs.count_free()?;
         Ok(fs)
+    }
+
+    /// Refuse all changes from now on, but that the time a file was last read is not kept is no
+    /// error.
+    pub fn read_only(mut self) -> Fs<D> {
+        self.is_read_only = true;
+        self
+    }
+
+    fn check_writable(&self) -> Result<(), &'static str> {
+        if self.is_read_only { Err(ERR_READONLY) } else { Ok(()) }
     }
 
     /// Give the device back.
@@ -356,6 +369,7 @@ impl<D: Device> Fs<D> {
         mode: u32,
         by: By<'_>,
     ) -> Result<Id, &'static str> {
+        self.check_writable()?;
         self.check_new_name(dir, name)?;
         if mode & !(DMDIR | MODES) != 0 {
             return Err(ERR_BADMODE);
@@ -389,6 +403,7 @@ impl<D: Device> Fs<D> {
 
     /// Take the file `id` out of its directory, and free it unless it is open.
     pub fn remove(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str> {
+        self.check_writable()?;
         self.parent(id)?;
         if id == ROOT {
             return Err(ERR_ROOT);
@@ -478,6 +493,7 @@ impl<D: Device> Fs<D> {
         data: &[u8],
         by: By<'_>,
     ) -> Result<(), &'static str> {
+        self.check_writable()?;
         let check_end = |offset: u64| {
             let end = offset.checked_add(data.len() as u64);
             end.filter(|&end| end <= FILE_MAX).ok_or(ERR_FILEMAX)
@@ -509,6 +525,7 @@ impl<D: Device> Fs<D> {
     /// Cut the file `id` to `len` bytes, or lengthen it to that with zeros, for which
     /// it takes no blocks.
     pub fn set_len(&mut self, id: Id, len: u64, by: By<'_>) -> Result<(), &'static str> {
+        self.check_writable()?;
         if len > FILE_MAX {
             return Err(ERR_FILEMAX);
         }
@@ -520,6 +537,9 @@ impl<D: Device> Fs<D> {
 
     /// Set the time the file `id` was last read, which [`read`](Fs::read) does not.
     pub fn set_atime(&mut self, id: Id, time: u32) -> Result<(), &'static str> {
+        if self.is_read_only {
+            return Ok(());
+        }
         let (ino, mut inode) = self.inode(id)?;
         inode.atime = time;
         self.write_inode(ino, &inode)?;
@@ -584,6 +604,7 @@ impl<D: Device> Fs<D> {
     /// other is refused, and then nothing changes.  A file that has been removed has no
     /// name to change.  The muid is the user of `by` when `wanted` has none.
     pub fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
+        self.check_writable()?;
         const KEEP: Stat<'static> = Stat::unchanged();
         let (ino, mut inode) = self.inode(id)?;
         let fixed = (wanted.ty, wanted.dev, wanted.qid, wanted.atime);
