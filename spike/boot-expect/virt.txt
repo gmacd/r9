@@ -1,8 +1,7 @@
 main9: started
 gic: self-test ok
 timer: self-test ok
-xhci 1.00
-pci: interrupt ok
+usb: xhci 1.00 on pci, 64 slots, 8 ports
 r9 from the Internet
 console: ready
 sched: self-test ok
@@ -11,6 +10,7 @@ qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
 user: self-test ok
+usb: 10000 commands ok, each by an interrupt
 init: starting rc
 selftest: hello
 cat: stdin: bad file descriptor

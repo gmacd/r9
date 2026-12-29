@@ -200,6 +200,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     rtc::init(&dt);
     virtio::init(&dt);
     ecam::init(&dt);
+    usb::init_pci();
     emmc::init(&dt);
 
     println!();
@@ -233,6 +234,7 @@ fn boot_process(_arg: usize) {
     preempt_selftest();
     addrspace_selftest();
     user_selftest();
+    usb::test();
     boot_init();
 }
 

@@ -43,9 +43,7 @@ fn decode_type(value: u32) -> Result<(usize, usize)> {
 }
 
 /// A frame, whose interrupts are given out one after another and never taken back.
-pub struct Frame<R> {
-    regs: R,
-
+pub struct Frame {
     /// The address that devices write to.
     address: u64,
 
@@ -54,13 +52,13 @@ pub struct Frame<R> {
     given: AtomicUsize,
 }
 
-impl<R: Registers> Frame<R> {
+impl Frame {
     /// The frame at `range`, where `regs` are.  Devices must see it at the same
     /// address as the CPU.
-    pub fn new(regs: R, range: PhysRange) -> Result<Self> {
+    pub fn new(regs: &impl Registers, range: PhysRange) -> Result<Self> {
         let (first, count) = decode_type(regs.read32(MSI_TYPER))?;
         let address = range.start.addr() + MSI_SETSPI_NS as u64;
-        Ok(Self { regs, address, first, count, given: AtomicUsize::new(0) })
+        Ok(Self { address, first, count, given: AtomicUsize::new(0) })
     }
 
     /// The ID of an interrupt that nothing has yet.
@@ -75,24 +73,13 @@ impl<R: Registers> Frame<R> {
     pub fn message(&self, intid: usize) -> MsixEntry {
         MsixEntry { address: self.address, data: intid as u32 }
     }
-
-    /// Do what a device does that sends `message`, an error if it isn't for this
-    /// frame.
-    pub fn send(&self, message: MsixEntry) -> Result<()> {
-        if message.address != self.address {
-            return Err("the message is not for the v2m frame");
-        }
-        self.regs.write32(MSI_SETSPI_NS, message.data);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
-    struct FakeFrame(u32, RefCell<Vec<(usize, u32)>>);
+    struct FakeFrame(u32);
 
     impl Registers for FakeFrame {
         fn read32(&self, offset: usize) -> u32 {
@@ -100,8 +87,8 @@ mod tests {
             self.0
         }
 
-        fn write32(&self, offset: usize, value: u32) {
-            self.1.borrow_mut().push((offset, value));
+        fn write32(&self, offset: usize, _value: u32) {
+            panic!("a write to {offset:#x}");
         }
 
         fn map(&self, _range: PhysRange) -> Result<Self> {
@@ -109,9 +96,9 @@ mod tests {
         }
     }
 
-    fn frame(typer: u32) -> Result<Frame<FakeFrame>> {
+    fn frame(typer: u32) -> Result<Frame> {
         let range = PhysRange::with_len(0x802_0000, REGISTERS_LEN);
-        Frame::new(FakeFrame(typer, RefCell::default()), range)
+        Frame::new(&FakeFrame(typer), range)
     }
 
     #[test]
@@ -138,8 +125,5 @@ mod tests {
         let frame = frame(0x0050_0040).unwrap();
         let message = frame.message(81);
         assert_eq!(message, MsixEntry { address: 0x802_0040, data: 81 });
-        assert_eq!(frame.send(message), Ok(()));
-        assert!(frame.send(MsixEntry { address: 0x802_0044, data: 81 }).is_err());
-        assert_eq!(*frame.regs.1.borrow(), [(0x040, 81)]);
     }
 }
