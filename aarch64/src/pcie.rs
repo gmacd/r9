@@ -490,7 +490,7 @@ impl Layout {
 
 /// The ranges of PCI memory in the property `name` of the root complex's node,
 /// each with its space.
-fn memory_ranges<'a>(
+pub fn memory_ranges<'a>(
     dt: &'a DeviceTree,
     rc: Node,
     name: &'a str,
@@ -981,6 +981,9 @@ pub struct Rp1<R = Mmio> {
     rc: Rc<R>,
     bars: [Bar; 3],
     inbound: [Option<Inbound>; INBOUND_WINDOWS],
+
+    /// A device in it may still use memory that the firmware gave it.
+    kept_from_memory: bool,
 }
 
 impl<R: Registers> Rp1<R> {
@@ -994,7 +997,7 @@ impl<R: Registers> Rp1<R> {
         };
         rc.bring_up(&resets, plan, wait)?;
         let bars = rc.place_rp1(&plan.layout, wait)?;
-        Ok(Self { rc, bars, inbound: plan.layout.inbound })
+        Ok(Self { rc, bars, inbound: plan.layout.inbound, kept_from_memory: false })
     }
 
     /// The CPU address of RP1's peripherals.
@@ -1011,6 +1014,20 @@ impl<R: Registers> Rp1<R> {
             return Err("no such rp1 peripheral");
         }
         self.rc.map_page(peripherals.pci + offset)
+    }
+
+    /// Map the registers of a device in RP1, which are at `range` by the device
+    /// tree.  They must be among RP1's peripherals.
+    pub fn map_device(&self, range: PhysRange) -> Result<R> {
+        self.rc.check_link()?;
+        let [_, peripherals, _] = self.bars;
+        let start = self.peripherals_address().ok_or("no outbound window covers rp1")?;
+        let end = start + u64::from(peripherals.size);
+        if range.start.addr() < start || range.end.addr() > end || range.end <= range.start {
+            return Err("the device is not among rp1's peripherals");
+        }
+        complete_accesses();
+        self.rc.regs.map(range)
     }
 
     pub fn msix(&mut self) -> Result<Msix> {
@@ -1036,8 +1053,16 @@ impl<R: Registers> Rp1<R> {
         self.inbound.iter().flatten().find_map(|window| window.translate(pci))
     }
 
+    /// Have [`Rp1::set_bus_master`] refuse to let RP1 start accesses from now on.
+    pub fn keep_from_memory(&mut self) {
+        self.kept_from_memory = true;
+    }
+
     /// Let RP1 start accesses of its own, which its messages are, or stop it.
     pub fn set_bus_master(&mut self, on: bool) -> Result<()> {
+        if on && self.kept_from_memory {
+            return Err("rp1 is kept from memory, as a device in it may still run");
+        }
         let (off, on) = if on { (0, COMMAND_MASTER) } else { (COMMAND_MASTER, 0) };
         self.rc.change_command(off, on)
     }
@@ -1258,6 +1283,16 @@ pub mod tests {
         }
     }
 
+    /// A device in RP1 that a test brings with it.  It gets the board's time, and
+    /// offsets in BAR1.
+    pub trait Peripheral {
+        fn read(&mut self, now: u64, offset: u64) -> u32;
+        fn write(&mut self, now: u64, offset: u64, value: u32);
+    }
+
+    /// The USB controllers' registers, by offset in BAR1.
+    const USB: core::ops::Range<u64> = 0x20_0000..0x40_0000;
+
     /// The root complex, its resets, RP1 and the MIP as the firmware leaves them,
     /// with the link up.  It checks that each access is one the hardware can take,
     /// and records the writes to the root complex by offset, and others by CPU
@@ -1294,6 +1329,9 @@ pub mod tests {
 
         /// RP1's registers but those of its interrupts, by offset in BAR1.
         pub rp1_regs: HashMap<u64, u32>,
+
+        /// RP1's USB controllers, for the tests that use them.
+        pub usb: Option<Box<dyn Peripheral>>,
 
         pub regs: HashMap<usize, u32>,
         pub config: HashMap<usize, u32>,
@@ -1361,6 +1399,7 @@ pub mod tests {
                 answer_ns: 300_000_000,
                 bridge_stuck: false,
                 rp1_regs: RP1_RESET_REGS.into(),
+                usb: None,
                 regs,
                 config,
                 bar_sizes,
@@ -1615,6 +1654,9 @@ pub mod tests {
                     self.sources[(offset - CONFIGURATION) as usize / 4].configuration
                 }
                 (1, offset) if self.rp1_regs.contains_key(&offset) => self.rp1_regs[&offset],
+                (1, offset) if USB.contains(&offset) => {
+                    self.usb.as_mut().expect("no usb").read(self.now, offset)
+                }
                 place => panic!("a read of rp1 at {place:x?}"),
             }
         }
@@ -1639,6 +1681,9 @@ pub mod tests {
                 }
                 (1, offset) if self.rp1_regs.contains_key(&offset) => {
                     self.rp1_regs.insert(offset, value);
+                }
+                (1, offset) if USB.contains(&offset) => {
+                    self.usb.as_mut().expect("no usb").write(self.now, offset, value)
                 }
                 place => panic!("a write to rp1 at {place:x?}"),
             }
@@ -2206,6 +2251,35 @@ pub mod tests {
         assert_eq!(rp1.inbound_address(0xff_ffff_efff), None);
         assert_eq!(rp1.inbound_address(0x10_0000_1000), Some(0x1000));
         assert_eq!(rp1.peripherals_address(), Some(0x1f_0000_0000));
+    }
+
+    #[test]
+    fn a_device_must_be_among_rp1s_peripherals() {
+        let (rp1, board) = placed_rp1(Board::new());
+        let map = |start, end| rp1.map_device(PhysRange::with_end(start, end));
+        assert_eq!(map(0x1f_0030_0000, 0x1f_0040_0000).ok().unwrap().at, Some(0x1f_0030_0000));
+        assert!(map(0x1f_0000_0000, 0x1f_0040_0000).is_ok());
+        for (start, end) in [
+            (0x1e_ffff_f000, 0x1f_0000_1000),
+            (0x1f_0030_0000, 0x1f_0040_0001),
+            (0x1f_0040_0000, 0x1f_0040_1000),
+            (0x1f_0030_0000, 0x1f_0030_0000),
+            (0x1f_0030_0000, 0x1f_0020_0000),
+            (0x1c_0030_0000, 0x1c_0040_0000),
+        ] {
+            assert!(map(start, end).is_err(), "{start:#x} {end:#x}");
+        }
+        assert!(board.borrow().writes.is_empty());
+    }
+
+    #[test]
+    fn rp1_can_be_kept_from_memory() {
+        let (mut rp1, board) = placed_rp1(Board::new());
+        assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
+        rp1.keep_from_memory();
+        assert!(rp1.set_bus_master(true).is_err());
+        assert_eq!(rp1.set_bus_master(false), Ok(()));
+        assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
     }
 
     #[test]

@@ -67,7 +67,7 @@ make_disk() {
 }
 
 cd "$root"
-# virt-8g is the machine without a screen, and with disks.
+# virt-8g is the machine without a screen and USB, and with disks.
 disk=
 files=
 if [ "$machine" = virt-8g ]; then
@@ -81,7 +81,7 @@ if [ "$machine" = virt-8g ]; then
         cargo xtask mkfs "$files" 16M "$tree" >/dev/null 2>&1 ||
         { echo "boot-check: no file system image" >&2; exit 1; }
     args=$(qemu_args virt --disk @disk@) || exit 1
-    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//')
+    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//; s/-device qemu-xhci -device usb-kbd -device usb-mouse//')
     file=$(printf '%s' "$disk" | sed 's/,/,,/g')
     for arg; do
         shift

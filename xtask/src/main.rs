@@ -117,6 +117,12 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
             "virtio-mmio.force-legacy=false",
             "-device",
             "ramfb",
+            "-device",
+            "qemu-xhci",
+            "-device",
+            "usb-kbd",
+            "-device",
+            "usb-mouse",
         ],
         Machine::Raspi4b => &[
             "-M",
@@ -1231,6 +1237,7 @@ impl TestStep {
             "disktable",
             "fileserver",
             "cformat",
+            "usb",
             "xtask",
         ];
         let mut all_cmd_args = packages.map(|name| vec!["test", "--package", name]).to_vec();
@@ -1310,6 +1317,7 @@ impl TestStep {
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", "cformat"]), vec![]));
+        runs.push((strings(&["--package", "usb"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs
     }

@@ -20,6 +20,7 @@ pub mod devcons;
 pub mod devdup;
 pub mod devenv;
 pub mod devfb;
+pub mod devinput;
 pub mod devmnt;
 pub mod devpci;
 pub mod devpipe;
@@ -55,6 +56,7 @@ mod testalloc;
 #[cfg(test)]
 mod testspace;
 pub mod umem;
+pub mod usb;
 pub mod virtio;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
