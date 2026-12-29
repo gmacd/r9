@@ -87,6 +87,7 @@ mod substitute;
 mod tests;
 
 pub use compile::Builder;
+pub use rune::decode;
 pub use substitute::substitute;
 
 use alloc::vec::Vec;

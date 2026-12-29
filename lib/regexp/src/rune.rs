@@ -5,6 +5,7 @@ const BROKEN: u32 = char::MAX as u32 + 1;
 
 /// The first character of `bytes` and its length: a rune, or a byte that begins none,
 /// which is numbered above them.
+#[inline]
 pub fn decode(bytes: &[u8]) -> Option<(u32, usize)> {
     let first = *bytes.first()?;
     let len = match first {
