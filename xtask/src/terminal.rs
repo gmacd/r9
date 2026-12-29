@@ -13,31 +13,49 @@ use std::{
 /// output.  A line of our own always starts at the left edge, after a line
 /// break if the board has left a line unfinished.
 struct Screen {
+    raw: bool,
     newline: &'static str,
-    mid_line: bool,
+    /// How many characters the unfinished line has.
+    column: usize,
 }
 
 impl Screen {
     /// In raw mode the terminal does not return the cursor to the left edge
     /// at a newline, so every line ends with a carriage return too.
     fn new(raw: bool) -> Self {
-        Self { newline: if raw { "\r\n" } else { "\n" }, mid_line: false }
+        Self { raw, newline: if raw { "\r\n" } else { "\n" }, column: 0 }
     }
 
     /// Makes output from the board safe to print.  Newlines and tabs are
     /// kept, carriage returns are dropped, and every other byte that is not
     /// printable ASCII is shown as an escape such as `\x1b`, so the board
-    /// cannot send the terminal control sequences.
+    /// cannot send the terminal control sequences.  In raw mode a backspace
+    /// is kept too, as far as the start of the line.
     fn console(&mut self, bytes: &[u8]) -> String {
         let mut text = String::with_capacity(bytes.len());
         for &byte in bytes {
             match byte {
-                b'\r' => continue,
-                b'\n' => text.push_str(self.newline),
-                b'\t' | b' '..=b'~' => text.push(byte.into()),
-                _ => write!(text, "\\x{byte:02x}").unwrap(),
+                b'\r' => {}
+                b'\n' => {
+                    text.push_str(self.newline);
+                    self.column = 0;
+                }
+                b'\t' | b' '..=b'~' => {
+                    text.push(byte.into());
+                    self.column += 1;
+                }
+                0x08 if self.raw => {
+                    if self.column > 0 {
+                        text.push('\x08');
+                        self.column -= 1;
+                    }
+                }
+                _ => {
+                    let start = text.len();
+                    write!(text, "\\x{byte:02x}").unwrap();
+                    self.column += text.len() - start;
+                }
             }
-            self.mid_line = byte != b'\n';
         }
         text
     }
@@ -49,7 +67,7 @@ impl Screen {
 
     /// Ends an unfinished line.
     fn fresh_line(&mut self) -> &'static str {
-        if mem::take(&mut self.mid_line) { self.newline } else { "" }
+        if mem::take(&mut self.column) > 0 { self.newline } else { "" }
     }
 }
 
@@ -188,6 +206,16 @@ mod tests {
         assert_eq!(screen.line("ours"), "\r\nours\r\n");
         assert_eq!(screen.line("ours"), "ours\r\n");
         assert_eq!(screen.fresh_line(), "");
+    }
+
+    #[test]
+    fn a_backspace_stays_inside_the_line() {
+        let mut screen = Screen::new(true);
+        assert_eq!(screen.console(b"% ab\x08 \x08"), "% ab\x08 \x08");
+        assert_eq!(screen.console(b"c\r\n\x08"), "c\r\n");
+        assert_eq!(screen.console(b"a\x08\x08\x08b"), "a\x08b");
+        assert_eq!(screen.console(b"\n\x1b\x08\x08\x08\x08\x08"), "\r\n\\x1b\x08\x08\x08\x08");
+        assert_eq!(screen.line("ours"), "ours\r\n");
     }
 
     #[test]
