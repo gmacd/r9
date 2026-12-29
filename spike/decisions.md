@@ -331,3 +331,13 @@ that has the console's keys does it, and nothing is new in the kernel or in the 
 - The name is the last part of the path, at most 64 bytes, which is what a window takes, cut between characters, with `?` for control characters and what is no UTF-8.
 - An error is ignored without a word. Without a `/dev/label` that is one failed open for each program.
 - A new label now draws the title and not the whole window.
+
+## 56. What is typed after ^C in a window is read when the note is out
+
+2026-12-29, after M9-T14b. Another process of `wsys` sends the notes, so a line typed right after ^C could be read by the program before
+its note came, and `rc` then dropped it. Now the reads of a window's `cons` wait from when a note of its keys is queued until the
+sender reads `notes` again, which it does only after its write to `notepg`. Other windows, `mouse` and `kbd` don't wait.
+
+- Nothing waits while nobody has `notes` open, so a sender that has ended stops no shell, nor for a note that the full queue dropped.
+- `notes` can be open once at a time, as one sender's read says nothing about another's note. When it is closed its read fails.
+- Two windows with one note group each have their own note in the queue. Before, the second was left out if the first still waited.

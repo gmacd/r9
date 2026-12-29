@@ -5,6 +5,11 @@
 //! [`FRAME_TEXT`] since the last frame, the reply to a write waits for the next, so a program
 //! that prints without end gets no further than the screen does, and leaves time for input.
 //!
+//! What is typed after a key that sends a note is for whoever is there once the note has come.
+//! So the reads of a window wait from when its note is queued until that is sent, which the
+//! process that sends them says by its next read of `notes`.  They do not wait while nobody has
+//! `notes` open, nor for a note that was dropped.
+//!
 //! A process has one request at a time, so the kernel's 64 processes, all at consoles, stay below
 //! [`WAITING_MAX`].  Only a client that is no mount of this kernel gets there.  More of its writes
 //! are answered at once then, and more of its reads fail.
@@ -85,14 +90,27 @@ impl Console {
     }
 }
 
+/// A note to send.
+#[derive(PartialEq, Eq)]
+struct Queued {
+    /// The window whose key it is of.
+    window: u32,
+    /// The process whose group it is for.
+    pid: u64,
+    note: Note,
+}
+
 /// The consoles of all windows.
 #[derive(Default)]
 pub(crate) struct Consoles {
     windows: BTreeMap<u32, Console>,
-    /// The notes to send, each to the group of a process.
-    notes: VecDeque<(u64, Note)>,
+    notes: VecDeque<Queued>,
+    /// Somebody has `notes` open.
+    has_sender: bool,
     /// The tag of the read of `notes`, when it waits.
     sender: Option<u16>,
+    /// The window of the note that the last read of `notes` gave, until the next one.
+    sending: Option<u32>,
 }
 
 impl Consoles {
@@ -202,13 +220,29 @@ impl Consoles {
     pub fn send(&mut self, window: u32, note: Note) {
         if let Some(pid) = self.windows.get(&window).and_then(|console| console.group)
             && self.notes.len() < NOTES_MAX
-            && !self.notes.contains(&(pid, note))
         {
-            self.notes.push_back((pid, note));
+            let queued = Queued { window, pid, note };
+            if !self.notes.contains(&queued) {
+                self.notes.push_back(queued);
+            }
         }
     }
 
-    /// Have the read with `tag` of `notes`, which one at a time can, wait for one.
+    /// `notes` is opened, which it can be once at a time.
+    pub fn open_notes(&mut self) -> Result<(), &'static str> {
+        if core::mem::replace(&mut self.has_sender, true) { Err(ERR_READER) } else { Ok(()) }
+    }
+
+    /// `notes` is closed: its read fails, and no note holds up a window.
+    pub fn close_notes(&mut self, out: &mut Vec<u8>) {
+        (self.has_sender, self.sending) = (false, None);
+        if let Some(tag) = self.sender.take() {
+            put(tag, &R::Error { name: ERR_CLOSED }, out);
+        }
+    }
+
+    /// Have the read with `tag` of `notes`, which one at a time can, wait for one.  The note
+    /// that the last read gave is sent.
     pub fn read_note(&mut self, tag: u16, count: usize) -> Result<(), &'static str> {
         if self.sender.is_some() {
             return Err(ERR_READER);
@@ -216,13 +250,17 @@ impl Consoles {
         if count < NOTE_LEN {
             return Err(ERR_SMALL);
         }
-        self.sender = Some(tag);
+        (self.sender, self.sending) = (Some(tag), None);
         Ok(())
     }
 
     /// Reply to the reads that there is something for now.
     pub fn answer<M: Memory>(&mut self, desk: &mut Desk<M>, out: &mut Vec<u8>) {
         for (&window, console) in &mut self.windows {
+            let is_its = |queued: &Queued| queued.window == window;
+            if self.has_sender && (self.sending == Some(window) || self.notes.iter().any(is_its)) {
+                continue;
+            }
             let Ok(terminal) = desk.terminal(window) else { continue };
             while terminal.is_ready()
                 && let Some(read) = console.reads.pop_front()
@@ -233,14 +271,14 @@ impl Consoles {
             }
         }
         if let Some(tag) = self.sender
-            && let Some((pid, note)) = self.notes.pop_front()
+            && let Some(Queued { window, pid, note }) = self.notes.pop_front()
         {
             let note = match note {
                 Note::Interrupt => "interrupt",
                 Note::Hangup => "hangup",
             };
             put(tag, &R::Read { data: format!("{note} {pid}").as_bytes() }, out);
-            self.sender = None;
+            (self.sender, self.sending) = (None, Some(window));
         }
     }
 
