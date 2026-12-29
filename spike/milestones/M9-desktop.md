@@ -243,7 +243,8 @@ What waits for Graham and the board, to be done in one go:
 - Starting into windows, New, Move, Delete, Hide and back, and `halt` in a window.
 - Doom in a window with sound, two of them, one deleted. `audiostat` before and after.
 - Resizing: by an edge and a corner with the left button, by Resize in the menu, and two clicks on the title and back. Is an edge easy to hit, and are
-  500 ms right for the two clicks? Doom while it is resized, and below 320x200.
+  500 ms and less than 4 pixels right for the two clicks? The 4 pixels beside a border also take presses of the left and the middle button that are meant for the
+  picture of the window next to it: is that a nuisance? Doom while it is resized, and below 320x200.
 - 11 boots and `selftest crowd`, as for M8.
 
 Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:
