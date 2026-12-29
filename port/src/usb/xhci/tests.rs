@@ -589,6 +589,7 @@ impl Registers for Arc<Device> {
 
     fn barrier(&self) {
         core::sync::atomic::fence(Ordering::SeqCst);
+        self.fence();
     }
 }
 
@@ -983,7 +984,10 @@ fn a_full_event_ring_loses_nothing() {
     assert_eq!(counts.dropped, 2 * TRBS);
     assert!(counts.full >= 1);
     assert!(device.inner().held.is_empty());
-    assert_eq!(changed(&driver), [2], "a full ring may have lost the event of any port");
+    let mut map = [0];
+    let read = || driver.read_changes(&mut map);
+    assert_eq!(during(&device, &driver, |_| {}, read), Ok(1));
+    assert_eq!(map, [1 << 2], "a full ring may have lost the event of any port");
     assert_eq!(no_op(&device, &driver), DONE);
 }
 

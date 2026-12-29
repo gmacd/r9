@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::vec::Vec;
 
-use super::{Death, Device, Inner, PORTS};
+use super::{Death, Device, Inner, NOW_MS, PORTS};
 
 /// The states of an endpoint, as in a context.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,6 +37,10 @@ pub(super) struct End {
 
     /// The data toggle of the next packet.
     pub toggle: bool,
+
+    /// What the driver's last two barriers have made certain, the later one last: how many
+    /// TRBs are given from the next on, and whether the one after the next is.
+    pub fenced: [(usize, bool); 2],
 }
 
 /// How far a slot is.
@@ -70,6 +74,9 @@ pub(super) struct Gadget {
 
     /// Has an address, at which it was reached since its port's last reset.
     pub is_addressed: bool,
+
+    /// When it has recovered from its reset or from being given an address.
+    pub ready_ms: u64,
     pub configuration: u16,
 
     /// Answers nothing, so that a transfer never ends.
@@ -128,6 +135,7 @@ impl Gadget {
             speed,
             descriptor,
             is_addressed: false,
+            ready_ms: 0,
             configuration: 0,
             is_silent: false,
             fails: None,
@@ -399,7 +407,7 @@ impl Device {
                     }
                     (15, EndState::Running) => {
                         end.state = EndState::Stopped;
-                        let at = end.at;
+                        let at = end.seen.first().map_or(end.at, |(at, _)| *at);
                         end.seen.clear();
                         self.transfer_event(inner, n, index, at, 27, 0);
                         1
@@ -440,6 +448,8 @@ impl Device {
         assert!(self.words(inner, context, 8 * len as usize).iter().all(|word| *word == 0));
         let is_taken = |(other, slot): (usize, &Slot)| other != n && slot.port == port;
         assert!(!inner.bus.slots.iter().enumerate().any(is_taken), "the port has a slot");
+        let mut others = inner.bus.slots.iter();
+        assert!(others.all(|slot| slot.state != SlotState::Default), "two slots in default");
         let nobody = inner.bus.gadgets.iter().zip(inner.portsc).filter(|(gadget, portsc)| {
             portsc & 2 != 0 && gadget.as_ref().is_some_and(|gadget| !gadget.is_addressed)
         });
@@ -453,6 +463,8 @@ impl Device {
         let gadget = inner.bus.gadgets[port - 1].as_mut().filter(|_| is_enabled);
         let (state, code) = match gadget {
             Some(gadget) if !gadget.is_silent => {
+                assert!(NOW_MS.get() >= gadget.ready_ms, "no time to recover from a reset");
+                gadget.ready_ms = NOW_MS.get() + 2;
                 gadget.is_addressed = true;
                 (SlotState::Addressed, 1)
             }
@@ -512,11 +524,57 @@ impl Device {
         assert!(state >= SlotState::Default, "the doorbell of slot {slot}, which is off");
         let end = inner.bus.slots[slot].ends.get_mut(&index);
         let end = end.expect("the doorbell of an endpoint that is off");
+        let (at, cycle, fenced) = (end.at, end.cycle, end.fenced);
+        let given = self.given(inner, at, cycle);
+        assert_eq!(fenced[1], given, "a doorbell without a barrier");
+        if index == 1 {
+            assert_eq!(fenced[0], (0, true), "a transfer whose first trb wasn't given last");
+        }
+        let end = inner.bus.slots[slot].ends.get_mut(&index).expect("it was there");
         if end.state == EndState::Stopped {
             end.state = EndState::Running;
             self.write_context(inner, slot);
         }
         self.work(inner, slot, index);
+    }
+
+    /// How many TRBs are given from that at `at` on, and whether the one after it is.
+    fn given(&self, inner: &Inner, mut at: u64, mut cycle: u32) -> (usize, bool) {
+        let (mut count, mut is_next, mut has_ended) = (0, false, false);
+        for n in 0..16 {
+            let mut control = self.load(inner, at + 12);
+            if control >> 10 & 0x3f == 6 && control & 1 == cycle {
+                at = self.load64(inner, at);
+                cycle ^= 1;
+                control = self.load(inner, at + 12);
+            }
+            let is_given = control & 1 == cycle;
+            has_ended |= !is_given;
+            count += usize::from(!has_ended);
+            is_next |= n == 1 && is_given;
+            if has_ended && n >= 1 {
+                break;
+            }
+            at += 16;
+        }
+        (count, is_next)
+    }
+
+    /// Everything that the driver wrote before is there for the controller to see.
+    pub(super) fn fence(&self) {
+        let inner = &mut *self.inner();
+        if !inner.running || inner.is_dead() {
+            return;
+        }
+        for slot in 1..inner.bus.slots.len() {
+            let indices: Vec<u32> = inner.bus.slots[slot].ends.keys().copied().collect();
+            for index in indices {
+                let end = self.end_mut(inner, slot, index);
+                let (at, cycle, last) = (end.at, end.cycle, end.fenced[1]);
+                let given = self.given(inner, at, cycle);
+                self.end_mut(inner, slot, index).fenced = [last, given];
+            }
+        }
     }
 
     /// Take in what is queued at an endpoint, and do what its device is ready for.
@@ -619,6 +677,7 @@ impl Device {
         if gadget.is_silent {
             return;
         }
+        assert!(NOW_MS.get() >= gadget.ready_ms, "no time to take the address");
         let is_right = max_packet == gadget.descriptor[7].into();
         assert!(len <= 8 || is_right, "packets of {max_packet} bytes at endpoint 0");
         let (fails, claims) = (gadget.fails, gadget.claims_left);
@@ -750,7 +809,10 @@ impl Device {
 
     /// End the reset of a port, which finds the speed of what is there.
     pub(super) fn end_reset(&self, inner: &mut Inner, port: usize) {
-        let speed = inner.bus.gadgets[port - 1].as_ref().map_or(1, |gadget| gadget.speed);
+        let speed = inner.bus.gadgets[port - 1].as_mut().map_or(1, |gadget| {
+            gadget.ready_ms = NOW_MS.get() + 10;
+            gadget.speed
+        });
         let new = inner.portsc[port - 1] & !(0x10 | 0xf << 5 | 0xf << 10);
         inner.portsc[port - 1] = new | 2 | speed << 10;
         self.change_port(inner, port, 1 << 21);

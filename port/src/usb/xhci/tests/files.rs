@@ -204,6 +204,7 @@ fn ctl_says_what_an_endpoint_is() {
         std::format!("enabled control rw speed full maxpkt 16 pollival 0 hub {hub} port 1 ");
     let text = |name: &str| files.text(&std::format!("usb/{name}/ctl")).unwrap();
     assert_eq!(text(&control), std::format!("{first}idle\n\n"));
+    files.say(&control, "info ").unwrap();
     files.say(&control, "info a keyboard, 2 €\n").unwrap();
     files.say(&control, "new 1 intr r").unwrap();
     let keys = std::format!("ep{n}.1");
@@ -248,6 +249,7 @@ fn wrong_messages_are_refused() {
     for message in [
         "",
         "\n",
+        "info",
         "new",
         "new 1",
         "new 1 intr",
@@ -356,6 +358,9 @@ fn endpoint_0_does_requests() {
         assert_eq!(data.read(9), Err(ERR_BADREQUEST));
     }
     assert_eq!(data.write(&[0x80; 7]), Err(ERR_BADARG));
+    data.request(get(5), &[]).unwrap();
+    data.request(put(0), &[]).unwrap();
+    assert_eq!(data.read(9), Err(ERR_BADREQUEST), "the answer to an old request");
     assert_eq!(data.ask(Setup::string_descriptor(1, 0, 9), 9), Err(ERR_STALLED));
 
     data.request(get(5), &[]).unwrap();
@@ -459,6 +464,8 @@ fn a_root_hub_refuses_what_it_lacks() {
     let clear = Setup::clear_port_feature(1, PortFeature::ConnectionChange);
     assert_eq!(hub.request(clear, b"more"), Err(ERR_BADARG));
     assert_eq!(hub.request(clear, &[]), Ok(8));
+    let whole = hub.ask(Setup::hub_descriptor(71), 71).unwrap();
+    assert_eq!((&whole[..3], &whole[4..]), (&[9, 0x29, 4][..], &[0, 10, 0, 0, 0xff][..]));
     let short = hub.ask(Setup::hub_descriptor(7), 3).unwrap();
     assert_eq!(short, [9, 0x29, 4]);
     drop(hub);

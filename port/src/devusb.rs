@@ -29,14 +29,14 @@
 //!
 //! | Message | At | What it does |
 //! |---|---|---|
-//! | `newdev full 2` | a root hub | gives the device at port 2 an address, and makes its endpoint 0 |
+//! | `newdev full 2` | a root hub | gives the device at port 2 an address, and makes its endpoint 0; if it fails, the port has to be reset again |
 //! | `new 1 intr r` | endpoint 0 | makes endpoint 1, or makes it anew; `w` for one that takes |
-//! | `info text` | endpoint 0 | keeps up to 64 bytes for the second line |
-//! | `detach` | any but a root hub's | lets the whole device go and disables its port |
-//! | `maxpkt 8` | an endpoint in `config` | its descriptor's size of a packet |
+//! | `info text` | endpoint 0 | keeps up to 64 bytes for the second line, none a control character; `info` alone, without a blank after it, is refused |
+//! | `detach` | any but a root hub's | lets the whole device go and has the controller disable its port |
+//! | `maxpkt 8` | an endpoint in `config` | the bytes of a packet: at most 8 at low, 64 at full and 1024 at high speed, without the bits 12:11 of `wMaxPacketSize` |
 //! | `pollival 10` | an endpoint in `config` | its descriptor's `bInterval` |
 //! | `clrhalt` | any but a root hub's | ends the halt, at the device too; if that fails it can be tried again |
-//! | `timeout 500` | any but a root hub's | bounds each read and write, in ms |
+//! | `timeout 500` | any but a root hub's | bounds each read and write, in ms: 1 to 5000 at endpoint 0, and at others 0 for no limit |
 //!
 //! `/dev/usb/ctl` is only read.  It has the first line of every endpoint, after its name, and
 //! for each root hub how much of its controller's memory is in use:
@@ -60,24 +60,29 @@
 //!
 //! At an interrupt endpoint a read waits for a packet and gives one, which may be empty.  A
 //! report that is longer than a packet comes in several, the last of which is shorter than
-//! the others or ends it by length.  Eight packets are taken from the device while nobody
-//! reads, or three if they are large, and then it keeps its own.  A read that is interrupted,
+//! the others or ends it by length.  While nobody reads, 3 to 8 packets are taken from the
+//! device, fewer the larger they are, and then it keeps its own.  A read that is interrupted,
 //! or that got nothing in the time set with `timeout`, has taken nothing and stops nothing.  A
-//! write sends one packet and waits until it was sent.  One that is interrupted leaves the
-//! packet to be sent.
+//! write sends one packet and waits until it was sent.  One that is interrupted, or whose time
+//! is up, leaves the packet to be sent.
 //!
 //! # A root hub
 //!
 //! `data` of its endpoint 0 answers the requests of a hub (USB 2.0, 11.24.2) that are for the
 //! hub's descriptor, its status and its ports, and no others.  A reset has ended when the
-//! request for it returns.  A read of endpoint 1 waits until a port has a change and gives the
-//! map of those that have one, for as long as they do: it is for the program to clear them.
-//! Once the controller has failed, the read fails.
+//! request for it returns.  It turns off any other port that was reset and had no `newdev`
+//! since, as only one device may be without an address: one port is done after the other.  To
+//! wait until a new connection is steady, 100 ms (USB 2.0, 7.1.7.3), is for the program.  A
+//! read of endpoint 1 waits until a port has a change and gives the map of those that have
+//! one, for as long as they do: it is for the program to clear them.  Once the controller has
+//! failed, the read fails.
 //!
-//! If the controller can't go on with a device, the kernel gives that device up.  It disables
-//! the port and has it tell of a change of that, `C_PORT_ENABLE`, as a hub does for an error.
-//! The port still has something connected then, and a reset and `newdev` add it anew.  A program
-//! that sends `detach`, or whose `newdev` fails, knows that itself, and no change is told.
+//! If the controller can't go on with a device, the kernel gives that device up.  It has the
+//! controller disable the port, and the port tells of a change of that, `C_PORT_ENABLE`, as a
+//! hub does for an error.  There still is something connected then, and a reset and `newdev`
+//! add it anew.  A program goes by that change and not by the bit for an enabled port: some
+//! controllers, as that of QEMU, leave the port enabled.  A program that sends `detach`, or
+//! whose `newdev` fails, knows that itself, and no change is told.
 //!
 //! A program that opens endpoint 1 is told of every port with a device as if that had just
 //! been plugged in.  So one that starts after another has died does with each what it
@@ -105,8 +110,10 @@
 //! controller sends it.  SET_CONFIGURATION is while an interrupt endpoint is open, and so is
 //! CLEAR_FEATURE for the halt of an endpoint that was made: the controller has to follow both.
 //! After SET_INTERFACE a program has to make the endpoints of that interface anew, with `new`.
-//! Otherwise the two sides may disagree on the next packet, and it is lost.  No request reaches
-//! memory but a buffer of the driver's.
+//! And it uses `new` for an endpoint that has moved data only after SET_INTERFACE or
+//! SET_CONFIGURATION.  A SET_CONFIGURATION that failed may have been heard, so it is sent
+//! again before endpoints are opened.  Otherwise the two sides may disagree on the next
+//! packet, and it is lost.  No request reaches memory but a buffer of the driver's.
 //!
 //! # Locks
 //!
