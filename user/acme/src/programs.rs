@@ -22,8 +22,8 @@
 //! starter waits for nobody, so that is short: only when a keeper can't be forked does it write, to
 //! the pipe of the input, which would have to be full just then.
 //!
-//! A report must be one write that nothing cuts in two, so a keeper gets no notes while the first
-//! process is there: `Kill` is a note to the command's own group, and the keeper sees that the
+//! A note would cut the write of a report in two, so a keeper gets none while the first process is
+//! there: `Kill` is a note to the command's own group, and the keeper sees that the
 //! shell has ended.
 //!
 //! # A command
@@ -36,14 +36,15 @@
 //!
 //! The commands have no files of the editor's window: a window is there for as long as somebody has
 //! them, and what a command leaves behind would keep it.  In their place are those that `window`
-//! left there, which give nothing.  A command can have a window of its own by `window`.
+//! left there, which give nothing.  A command can have a window of its own by `window`.  What was
+//! bound before `/dev` in the window is not there for commands either.
 //!
 //! When the first process ends, each keeper sends the note `kill` to its command's group, and after
 //! [`GRACE`] ends what is left of that.  Processes that went to another group stay.  The first
 //! process says itself that it ends when it can, for the case that the starter was killed.
 //!
 //! A keeper that is killed can't say so.  The first process looks for that now and then, when it
-//! has something else to do.  A report that was cut in two by that may spoil one after it.
+//! has something else to do.  Only a report that it was writing is lost.
 
 use alloc::format;
 use alloc::string::String;
@@ -72,6 +73,9 @@ const LONG: i64 = 500_000_000;
 const GRACE: i64 = 500_000_000;
 
 const NOTE: &str = "kill";
+
+/// The milliseconds from one look of a holder for its keeper to the next.
+const HOLD: u64 = 2000;
 
 /// The nanoseconds from one look for the keepers to the next.
 const LOOK: i64 = 1_000_000_000;
@@ -146,7 +150,7 @@ impl Programs {
         let before = core::mem::replace(&mut self.missing, lost.map(|(id, ..)| id));
         let Some((id, _, pid)) = lost.filter(|&(id, ..)| before == Some(id)) else { return };
         if Report::command(&self.bytes[..self.len]) == Some(id) {
-            self.len = 0;
+            self.take(Report::skip(&self.bytes[..self.len]), session);
         }
         if let Some(Ok(group)) = pid.map(group_of) {
             end_group(group);
@@ -158,7 +162,13 @@ impl Programs {
     /// Read some reports, of which some must wait, and do what they ask for.
     pub fn hear(&mut self, session: &mut Session) -> Result<(), Error> {
         self.len += self.reports.read(&mut self.bytes[self.len..])?;
-        let mut at = 0;
+        self.take(0, session);
+        self.carry_out(session);
+        Ok(())
+    }
+
+    /// Take the reports that are all there, from the byte `at` on, and leave the rest.
+    fn take(&mut self, mut at: usize, session: &mut Session) {
         while let Some((report, len)) = Report::parse(&self.bytes[at..self.len]) {
             if let Some((id, report)) = report {
                 session.take_report(id, report);
@@ -167,8 +177,6 @@ impl Programs {
         }
         self.bytes.copy_within(at..self.len, 0);
         self.len -= at;
-        self.carry_out(session);
-        Ok(())
     }
 
     /// Do what the session wants done for its commands.
@@ -341,13 +349,15 @@ fn start_helper(files: &[&File], work: impl FnOnce() -> Result<(), Error>) -> Re
     })
 }
 
-/// Start a child that does nothing, in a note group of its own.
+/// Start a child that does nothing for as long as this keeper is there, in a note group of its own.
 fn start_holder() -> Result<u64, Error> {
+    let keeper = libr9::own_pid()?;
     start(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG, &[], || {
         IS_KEEPER.store(false, Ordering::Relaxed);
-        loop {
-            libr9::sleep(1 << 20);
+        while group_of(keeper).is_ok() {
+            libr9::sleep(HOLD);
         }
+        Ok(())
     })
 }
 

@@ -6,11 +6,15 @@
 # Passes when the keys go to the window that was made last, a click in the other raises it and
 # makes it the current one, which a screenshot shows, the keys go there then, scripts that a press
 # of another button starts make a window that is swept out and hide one that is picked, a
-# border moves its window, a shell in a window does what is typed there, which it shows, ^C ends the
-# shell's command and not the shell, a window moves while a program prints without end in
+# border moves its window, each entry of the menu on the right button does its part and leaves no
+# process, a shell in a window does what is typed there, which it shows, ^C ends the
+# shell's command and not the shell, what is typed before a ^C and not read is dropped, the
+# label of the window is the name of the program that the shell waits for and then its own again
+# or the one that the program set, a window moves while a program prints without end in
 # another, the text is there again after a program has drawn, `window` says at the machine's
 # shell that there is no such command, and the console has the keyboard again when the window
-# system has ended.
+# system has ended.  It prints the parts of the time from a press to the menu, which can't fail.
+# KEEP_SHOTS is a directory for a screenshot of each menu, if it is set.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -25,7 +29,8 @@ clean_up() {
 }
 trap clean_up EXIT
 trap 'exit 1' HUP INT TERM
-limit=${BOOT_TIMEOUT:-240}
+# This does far more than a boot.
+limit=$((2 * ${BOOT_TIMEOUT:-240}))
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt) || exit 1
 set -- $args
@@ -95,6 +100,24 @@ type_text() {
 
 has_said() { grep -qaF "$1" "$dir/log"; }
 
+# See whether the line "echo stray >/tmp/stray" is above the cursor, a block at the start of its
+# row: the bar of the first e, and the tail of the last y, where it is if no key was lost.
+has_stray() {
+    for y in $(seq 81 20 341); do
+        has_pixels 561,$y,$white 569,$y,$white 571,$y,$black \
+            561,$((y - 10)),$white 777,$((y - 5)),$white && return
+    done
+    return 1
+}
+
+# Wait until the label of the window $1 is $2.
+expect_label() {
+    labels=$((labels + 1))
+    shell "while(! ~ \`{cat /mnt/$1/label} $2) sleep 1; echo label $labels^' is right'" \
+        "label $labels is right"
+}
+labels=0
+
 # See whether the command given succeeds soon.  On a busy machine it may yet do so later.
 is_soon() {
     for _ in $(seq 100); do
@@ -148,7 +171,8 @@ interrupt() {
 
 background=304050 line=e04040 frame=707880 current=4080d0 black=000000 white=ffffff
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
-# The scripts for the other buttons go here, once a press has found none.
+# Scripts for the other buttons go here, in place of those of the machine, which has none for
+# the middle one.
 shell "mkdir /tmp/bin && bind -b /tmp/bin /bin && echo scripts^' can come'" "scripts can come"
 shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
 for name in one two; do
@@ -204,7 +228,7 @@ is_current() {
     echo "if(~ \`{cat /mnt/$1/wctl} current) echo $2^' is it'" >&4
     grep -qaF "$2 is it" "$dir/log"
 }
-go 800 600; click $right
+go 800 600; click $middle
 go 600 450
 wait_for "the mouse is lost without a script" is_current 2 missing
 
@@ -219,12 +243,13 @@ put textmenu 'echo died >/tmp/died'
 put textmenu 'exit dies'
 shell "echo scripts^' are there'" "scripts are there"
 
-# The menu is a window with a program that never ends, and a click beside it closes it.
+# The menu is a window with a program that never ends and draws nothing, so it is not seen, and a
+# click beside it closes it.
 go 800 600; click $right
-wait_for "no window for a menu" has_pixels 781,581,$black 819,619,$black 779,581,$background
+shell "while(! grep '^7[78][019] 5[78][019] 40 40 ' /mnt/*/wctl >/dev/null >[2]/dev/null) sleep 1; echo popup^' is there'" "popup is there"
+wait_for "a menu that has drawn nothing is seen" has_pixels 781,581,$background 819,619,$background
 go 900 300; click 1
-wait_for "the script does not ask for a place" has_pixels 900,300,$white 895,300,$white \
-    781,581,$background
+wait_for "the script does not ask for a place" has_pixels 900,300,$white 895,300,$white
 press 900 300 901,301,$white 896,301,$white
 go 950 400
 wait_for "no outline" has_pixels 901,350,$line 930,301,$line 930,350,$background
@@ -270,10 +295,196 @@ shell "while(! test -s /tmp/died) sleep 1; echo menu^' has died'" "menu has died
 go 200 200
 wait_for "the mouse is lost with a script that dies" is_current 1 dead
 
+# The menu on the right button, which the machine's own script makes from here on.  The windows
+# there are: 1, at 118 120, one that was swept, and 2, hidden.
+shell "rm /tmp/bin/winmenu; echo own^' menu'" "own menu"
+paper=e8ecf0 chosen=4080d0
+# Say where a menu of $1 items is whose middle is at $2, $3.
+place_menu() {
+    items=$1 left=$(($2 - 60)) top=$(($3 - 15 * $1 - 2))
+}
+# See whether the menu is there with the item $1 under the mouse, counted from 1, or none for 0.
+# The cursor goes 14 to the right and 13 down.
+has_menu() {
+    under=$1
+    set --
+    for item in $(seq $items); do
+        colour=$paper
+        [ $item = "$under" ] && colour=$chosen
+        set -- "$@" $((left + 4)),$((top + 30 * item - 25)),$colour
+        set -- "$@" $((left + 115)),$((top + 30 * item)),$colour
+    done
+    has_pixels "$@"
+}
+has_no_menu() { ! has_menu "$1" && ! has_menu 0; }
+keep_shot() { [ -z "${KEEP_SHOTS:-}" ] || cp "$dir/shot.ppm" "$KEEP_SHOTS/$1.ppm"; }
+# Move the mouse to the item $1 of the menu.
+go_to_item() {
+    go $((left + 90)) $((top + 30 * $1 - 20))
+    wait_for "the item $1 is not under the mouse" has_menu "$1"
+}
+# Choose the item $1 of $2 with a press at $3, $4, and call its screenshot $5.  The mouse is moved
+# to the first one before, as a button that is held where the mouse lay chooses nothing.  Nor does
+# one that is let go too early for the menu on a busy machine, and then a click must.
+choose() {
+    go "$3" "$4"
+    place_menu "$2" "$3" "$4"
+    echo "mouse_button $right" >&3
+    is_there() { has_menu 0 || has_menu $((items / 2)) || has_menu $((items / 2 + 1)); }
+    wait_for "no menu of $2 items for $5" is_there
+    [ "$1" = 1 ] || go_to_item 1
+    go_to_item "$1"
+    keep_shot "$5"
+    sleep 0.5
+    echo "mouse_button 0" >&3
+    until is_soon has_no_menu "$1"; do
+        [ "$(date +%s)" -ge "$end" ] && fail "the menu stays for $5"
+        click 1
+    done
+}
+# Wait until no process of a menu is there, and print the word $1 for the wait.
+is_over() {
+    echo "ps | grep -e '(menu|winmenu)\$' >/dev/null || grep -e '/mnt/(sweep|pick|drag)' /proc/*/args >/dev/null >[2]/dev/null || echo $1^' is over'" >&4
+    is_soon has_said "$1 is over"
+}
+wait_over() { wait_for "a menu leaves a process: $1" is_over "$1"; }
+# Wait for the cross at the mouse, which a script that asks has there.
+wait_asked() { wait_for "$1 does not ask" has_pixels $at_x,$at_y,$white $((at_x - 5)),$at_y,$white; }
+# Wait until the command $1 succeeds at the machine's shell, and print the word $2 for it.
+await() { shell "while(! $1 >/dev/null >[2]/dev/null) sleep 1; echo $2^' is so'" "$2 is so"; }
+
+# A quick click is over before anybody can read the items, so the menu stays.  A menu that was late
+# for the last try goes first, or what that asks for.
+is_quick() {
+    go 600 660; click 1; sleep 0.5
+    go 800 600; click $right
+    place_menu 5 800 600
+    is_soon has_menu 3 && sleep 1 && has_menu 3
+}
+wait_for "the menu does not stay after a quick click" is_quick
+keep_shot quick
+go 600 660; click 1
+wait_for "a press beside the menu does not remove it" has_no_menu 3
+wait_over beside
+# So it does when the button is held without a move, also at the top of the screen, where the menu is
+# not around the mouse but has Delete there.
+hold_still() {
+    go 600 660; click 1; sleep 0.5
+    go 700 45
+    items=5 left=640 top=0
+    echo "mouse_button $right" >&3
+    is_soon has_menu 2; held=$?
+    sleep 0.5
+    echo "mouse_button 0" >&3
+    [ $held = 0 ] && sleep 1 && has_menu 2
+}
+wait_for "a button that is held still chooses" hold_still
+keep_shot still
+go 600 660; click 1
+wait_for "the menu at the top of the screen stays" has_no_menu 2
+wait_over still
+wait_for "the menu that is killed does not come" is_quick
+shell "kill menu | rc; echo menu^' was killed'" "menu was killed"
+wait_for "a menu that was killed is there" has_no_menu 3
+wait_over killed
+go 200 200
+wait_for "the mouse is lost with a menu that was killed" is_current 1 killed
+shell "before=\`{ps | wc -l}; echo all^' are counted'" "all are counted"
+
+# Where the window is that New makes, and then Move, but for a pixel, as in `press`.
+swept='^20[01] 44[01] 30[01] 20[01] ' moved='^24[01] 46[01] 30[01] 20[01] '
+choose 1 5 800 600 new
+wait_asked New
+press 200 440 201,441,$white 196,441,$white
+go 500 640
+echo "mouse_button 0" >&3
+await "grep '$swept.*current' /mnt/*/wctl" new
+wait_over new
+enter_for_file "echo swept >/tmp/swept" /tmp/swept swept
+
+choose 3 5 800 600 move
+wait_asked Move
+press 300 500 301,501,$white 296,501,$white
+go 341 521
+echo "mouse_button 0" >&3
+await "grep '$moved.*current' /mnt/*/wctl" move
+wait_for "the window is not where it was moved" has_pixels 239,600,$current 210,630,$background
+wait_over move
+
+choose 4 5 800 600 hide
+wait_asked Hide
+go 341 521; click $right
+await "grep ' rc\$' /mnt/hidden" hide
+wait_for "the window is there after Hide" has_pixels 239,600,$background
+wait_over hide
+
+# Two hidden windows with one name, which come back each by its number.
+shell "echo rc >/mnt/1/label; echo hide >/mnt/1/wctl; echo both^' are hidden'" "both are hidden"
+choose 5 7 800 600 first
+await "grep 'visible current' /mnt/1/wctl" first
+await "~ \`{grep -c ' rc\$' /mnt/hidden} 1" other
+wait_over first
+choose 6 6 800 600 second
+await "grep '$moved.*current' /mnt/*/wctl" second
+wait_over second
+
+choose 2 5 800 600 delete
+wait_asked Delete
+go 341 521; click $right
+await "! grep '$moved' /mnt/*/wctl" delete
+wait_for "the window is there after Delete" has_pixels 239,600,$background
+wait_over delete
+
+choose 1 5 800 600 again
+wait_asked "New again"
+click 1
+wait_for "the cross stays after a question was given up" has_pixels $((at_x - 5)),$at_y,$background
+wait_over given-up
+await "~ \`{ps | wc -l} \$before" "the number of processes"
+go 200 200
+wait_for "the mouse is lost after the menus" is_current 1 used
+
+go 512 384
+shell "menu \`{ls /bin} &; echo many^' items'" "many items"
+wait_for "nothing says that items are left out" has_said "menu: no room on the screen for the last"
+wait_for "no menu as high as the screen" has_pixels 440,15,$paper 440,755,$paper
+keep_shot many
+go 100 384; click 1
+wait_over many
+
+# The parts of the time from a press to the menu.  The clock is read twice before all else, and
+# what is between those is what one small program takes.
+put winmenu '#!/bin/rc'
+put winmenu 'cat /dev/time >/tmp/t1'
+put winmenu 'cat /dev/time >/tmp/t2'
+shell "sed -e 's/menu New/menu -t New/' /rc/bin/winmenu >>/tmp/bin/winmenu; echo clocks^' are in'" \
+    "clocks are in"
+for round in 1 2 3; do
+    wait_for "no menu to time" is_quick
+    go 600 660; click 1
+    wait_over "round $round"
+    shell "t=\`{cat /tmp/t1 /tmp/t2}; echo; echo clocks^$round \$t(3) \$t(7)" "clocks$round"
+done
+tr -d '\r' <"$dir/log" | awk '
+    match($0, /menu: first .*/) {
+        split(substr($0, RSTART), said, " ")
+        first = said[3]; start = said[5]; window = said[7]; shown = said[9]
+    }
+    /^clocks[123] / {
+        script = $2 / 1e6; small = $3 / 1e6 - script
+        printf "desktop-check: a menu in %.0f ms: %.0f to the script\047s first program, %.0f for each" \
+            " such program, %.0f to the menu\047s start, %.0f to its window, %.0f to its picture\n",
+            shown - first, script - first, small, start - script - small, window - start, shown - window
+    }'
+shell "rm /tmp/bin/winmenu; echo clocks^' are out'" "clocks are out"
+
 # The shell's prompt is two columns, and then comes what is typed.  Its cursor is a block.
 place="560 60 440 300"
 shell "window -r $place -l shell &; while(! grep '^560 60 .*current' /mnt/*/wctl >/dev/null >[2]/dev/null) sleep 1; echo shell^' is there'" \
     "shell is there"
+shell "for(w in /mnt/[0-9]*) if(grep '^560 60 ' \$w/wctl >/dev/null >[2]/dev/null) echo the^' shell has' \$w" \
+    "the shell has /mnt/"
+number=$(tr -d '\r' <"$dir/log" | sed -n 's|.*the shell has /mnt/\([0-9]*\)$|\1|p')
 wait_for "the shell shows no prompt" has_pixels 581,61,$white 591,61,$black
 # The stem of the d, and the cursor after it.
 shows_text() {
@@ -293,12 +504,24 @@ again=ctrl-c
 interrupt /dev/cons "cat of the console"
 enter_for_file "echo alive >/tmp/alive" /tmp/alive alive
 
+expect_label $number shell
 watch_for "cat without end" "grep zero /proc/*/args"
 enter "cat /dev/zero" has_said "cat without end came"
+expect_label $number cat
 shell "echo move 20 400 >/mnt/1/wctl; echo move^' is done'" "move is done"
 wait_for "no window moves beside a program without end" has_pixels 200,385,$frame 200,105,$background
 shell "if(grep zero /proc/*/args >/dev/null >[2]/dev/null) echo cat^' runs yet'" "cat runs yet"
+# Nobody reads the line.  A line that is typed again leaves the one before, so `cat` goes on.
+again=
+enter "echo stray >/tmp/stray" has_stray
+again=ctrl-c
 interrupt zero "cat without end"
+enter_for_file "echo clean >/tmp/clean" /tmp/clean clean
+shell "if(! cat /tmp/stray >/dev/null >[2]/dev/null) echo nothing^' strayed'" "nothing strayed"
+expect_label $number shell
+enter_for_file "echo mine >/dev/label" /mnt/$number/label mine
+enter_for_file "cat /dev/label >/tmp/label" /tmp/label cat
+expect_label $number mine
 
 enter "fbflip 100000" has_pixels 980,300,404040
 interrupt 100000 "the program that draws"

@@ -82,6 +82,24 @@ fn a_character_is_drawn_alone() {
     assert_eq!(drawn, 3 * font::WIDTH * font::HEIGHT, "it, the one before and the cursor");
 }
 
+/// A shell changes the label for each command, so that draws the title and not the window.
+#[test]
+fn a_label_draws_the_title_alone() {
+    let mut client = Client::new();
+    let [root, cons] = with_console(&mut client);
+    client.write(cons, "text").unwrap();
+    client.frame();
+    for label in ["doom", "rc"] {
+        client.buffers.iter_mut().for_each(|buffer| buffer.0.fill(1));
+        client.put(root, "label", label).unwrap();
+        assert!(client.frame());
+    }
+    let drawn = |at: &usize| client.buffers[client.shown].0[*at] != 1;
+    let rows: BTreeSet<_> = (0..WIDTH * HEIGHT).filter(drawn).map(|at| at / WIDTH).collect();
+    assert_eq!(rows.last(), Some(&29), "what is under the title is drawn");
+    assert!(rows.len() >= font::HEIGHT, "the title is not drawn");
+}
+
 #[test]
 fn a_line_that_is_typed_answers_a_read() {
     let mut client = Client::new();
@@ -293,6 +311,32 @@ fn a_key_sends_a_note_to_the_group_that_asked() {
     assert_eq!(replies(&client.send(9, &T::Flush { oldtag: 7 })), [(9, R::Flush)]);
     client.press("c\x03|");
     assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 42")]);
+}
+
+/// The keys of notes drop what was typed in their own window before them, for a read that
+/// waits and for the next, and no output, be it shown or a write that waits.
+#[test]
+fn a_note_drops_the_lines_of_its_window_alone() {
+    for key in ["c\x03|", "c\x7f|"] {
+        let mut client = Client::new();
+        let [first_root, first] = with_console(&mut client);
+        client.press("ca|c\n|");
+        let [_, second] = with_console(&mut client);
+        client.write(second, "out\n").unwrap();
+        client.press("cb|c\n|c\x04|cc|");
+        assert!(client.press(key).is_empty());
+        assert!(client.start_read(7, second).is_empty(), "a line is left");
+        assert_eq!(client.press(&format!("cd|c\n|{key}ce|c\n|")), [say(7, "e\n")]);
+        for _ in 0..FRAME_TEXT / 8000 {
+            client.send(8, &write(second, &[0; 8000]));
+        }
+        assert!(client.send(9, &write(second, &[0; 8000])).is_empty());
+        assert!(client.press(key).is_empty());
+        let out = client.send(11, &T::Flush { oldtag: 9 });
+        assert_eq!(replies(&out)[0], (9, R::Write { count: 8000 }), "the write is lost");
+        client.put(first_root, "wctl", "current").unwrap();
+        assert_eq!(client.start_read(10, first), [say(10, "a\n")]);
+    }
 }
 
 #[test]

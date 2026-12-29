@@ -1,22 +1,34 @@
 //! What goes between the process that has the editor and those that run commands: a [`Request`]
 //! to run one, and each [`Report`] of what it does.
 //!
-//! Each of the two has a pipe of its own.  A report is written at once and is no longer than what a
-//! pipe takes whole, so those of several commands don't mix.  It begins with [`HEAD`] bytes: a
-//! letter for its kind, the number of the command, and the length of the rest.
+//! Each of the two has a pipe of its own.  A report is one write, so those of several commands
+//! don't mix.  It begins with [`HEAD`] bytes: a mark, a hash of what it says, a letter for its
+//! kind, the number of the command, and the length of the rest.  It ends with a zero, as the mark
+//! of the next could otherwise be the end of one that was cut.
+//!
+//! A pipe takes no write of more than a byte whole for certain: when it is nearly full, it takes
+//! what fits, and a writer that is killed then never writes the rest.  What comes next is taken for
+//! that at first.  The hash then is wrong, and what is there is looked through for the next mark,
+//! so only the report that was cut is lost.
 
 use alloc::vec::Vec;
 
 use edittext::NoMemory;
 
-/// The most bytes of a report.
+/// The most bytes of a report, and as many as a pipe holds.
 pub const REPORT_MAX: usize = 8192;
 
+/// What a report begins with, which is in no UTF-8.
+const MARK: [u8; 2] = [0xff, 0xfe];
+
+/// Where the bytes begin that the hash is of.
+const HASHED: usize = MARK.len() + 4;
+
 /// The bytes before what a report says.
-const HEAD: usize = 7;
+const HEAD: usize = HASHED + 7;
 
 /// The most bytes of output in one report.
-pub const OUTPUT_MAX: usize = REPORT_MAX - HEAD;
+pub const OUTPUT_MAX: usize = REPORT_MAX - HEAD - 1;
 
 /// What a command did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,26 +78,47 @@ impl<'a> Report<'a> {
             Report::Gone => (b'g', b""),
         };
         let len = rest.len().min(OUTPUT_MAX);
-        to[0] = letter;
-        to[1..5].copy_from_slice(&id.to_le_bytes());
-        to[5..HEAD].copy_from_slice(&(len as u16).to_le_bytes());
+        to[HASHED] = letter;
+        to[HASHED + 1..HASHED + 5].copy_from_slice(&id.to_le_bytes());
+        to[HASHED + 5..HEAD].copy_from_slice(&(len as u16).to_le_bytes());
         to[HEAD..HEAD + len].copy_from_slice(&rest[..len]);
-        &to[..HEAD + len]
+        let hash = hash(&to[HASHED..HEAD + len]);
+        to[..MARK.len()].copy_from_slice(&MARK);
+        to[MARK.len()..HASHED].copy_from_slice(&hash.to_le_bytes());
+        to[HEAD + len] = 0;
+        &to[..HEAD + len + 1]
+    }
+
+    /// The bytes before the next place in `bytes`, after the first, where a report may begin.
+    pub fn skip(bytes: &[u8]) -> usize {
+        let is_mark = |at: &usize| MARK.starts_with(&bytes[*at..bytes.len().min(at + MARK.len())]);
+        (1..bytes.len()).find(is_mark).unwrap_or(bytes.len())
     }
 
     /// The number of the command that the report at the start of `bytes` is of, which need not be
     /// all there.
     pub fn command(bytes: &[u8]) -> Option<u32> {
-        bytes.get(1..5)?.try_into().ok().map(u32::from_le_bytes)
+        bytes.get(HASHED + 1..HASHED + 5)?.try_into().ok().map(u32::from_le_bytes)
     }
 
     /// The first report in `bytes` with the number of its command, and its length, or `None` when
-    /// it isn't all there yet.  One of no known kind has only a length.
+    /// it isn't all there yet, which [`REPORT_MAX`] bytes always are.  What is no whole report, or
+    /// of no known kind, has only a length.
     pub fn parse(bytes: &'a [u8]) -> Option<(Option<(u32, Report<'a>)>, usize)> {
+        let marked = bytes.len().min(MARK.len());
+        if bytes[..marked] != MARK[..marked] {
+            return Some((None, Report::skip(bytes)));
+        }
         let (head, rest) = bytes.split_first_chunk::<HEAD>()?;
-        let [letter, a, b, c, d, low, high] = *head;
+        let [.., h0, h1, h2, h3, letter, a, b, c, d, low, high] = *head;
         let len = usize::from(u16::from_le_bytes([low, high]));
-        let rest = rest.get(..len)?;
+        if len > OUTPUT_MAX {
+            return Some((None, Report::skip(bytes)));
+        }
+        let (&end, rest) = rest.get(..=len)?.split_last()?;
+        if end != 0 || hash(&bytes[HASHED..HEAD + len]) != u32::from_le_bytes([h0, h1, h2, h3]) {
+            return Some((None, Report::skip(bytes)));
+        }
         let text = || core::str::from_utf8(rest).unwrap_or("not text");
         let number = || rest.try_into().ok().map(u64::from_le_bytes);
         let report = match letter {
@@ -101,8 +134,13 @@ impl<'a> Report<'a> {
             _ => None,
         };
         let id = u32::from_le_bytes([a, b, c, d]);
-        Some((report.map(|report| (id, report)), HEAD + len))
+        Some((report.map(|report| (id, report)), HEAD + len + 1))
     }
+}
+
+/// FNV-1a.
+fn hash(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |hash, &byte| (hash ^ u32::from(byte)).wrapping_mul(0x100_0193))
 }
 
 /// The parts of a request that are not its input.
@@ -230,8 +268,71 @@ mod tests {
         let long = [b'x'; 2 * REPORT_MAX];
         let mut to = [0; REPORT_MAX];
         assert_eq!(Report::Output(&long).write(1, &mut to).len(), REPORT_MAX);
-        for strange in [&b"?\x01\0\0\0\x02\0abc"[..], b"s\x01\0\0\0\x02\0abc"] {
-            assert_eq!(Report::parse(strange), Some((None, 9)));
+        for letter in [b'?', b's'] {
+            let len = Report::Output(b"ab").write(1, &mut to).len();
+            to[HASHED] = letter;
+            let hash = hash(&to[HASHED..len - 1]).to_le_bytes();
+            to[MARK.len()..HASHED].copy_from_slice(&hash);
+            assert_eq!(Report::parse(&to[..len + 1]), Some((None, len)));
+        }
+    }
+
+    /// Take `bytes` as they come through a pipe, some at a time, and return the reports in them by
+    /// their numbers, with the bytes that are left.
+    fn taken(bytes: &[u8], piece: usize) -> (Vec<u32>, usize) {
+        let (mut held, mut ids) = (vec![], vec![]);
+        for piece in bytes.chunks(piece) {
+            for piece in piece.chunks(REPORT_MAX) {
+                let mut piece = piece;
+                while !piece.is_empty() {
+                    assert!(held.len() < REPORT_MAX, "there is no room to read");
+                    let (now, later) = piece.split_at(piece.len().min(REPORT_MAX - held.len()));
+                    held.extend_from_slice(now);
+                    piece = later;
+                    while let Some((report, len)) = Report::parse(&held) {
+                        ids.extend(report.map(|(id, _)| id));
+                        held.drain(..len);
+                    }
+                }
+            }
+        }
+        (ids, held.len())
+    }
+
+    /// Wherever the writer of a report was killed, only that report is lost, once enough comes
+    /// after it.
+    #[test]
+    fn a_report_that_was_cut_spoils_no_other() {
+        let marks = [&MARK[..], b"text", &MARK, &[0xff; 9]].concat();
+        let longest = [b'y'; OUTPUT_MAX];
+        let numbered = |id: u32| {
+            let said = if id.is_multiple_of(2) { &longest[..] } else { &marks };
+            Report::Output(said).write(id, &mut [0; REPORT_MAX]).to_vec()
+        };
+        let whole: Vec<u8> = (1..=5).flat_map(numbered).collect();
+        for said in [&b""[..], &marks, &longest] {
+            let cut = Report::Errors(said).write(9, &mut [0; REPORT_MAX]).to_vec();
+            let step = if said.len() > 100 { 97 } else { 1 };
+            for len in (0..cut.len()).step_by(step).chain([cut.len() - 1]) {
+                let bytes = [&cut[..len], &whole].concat();
+                for piece in [bytes.len(), 1000, REPORT_MAX] {
+                    assert_eq!(taken(&bytes, piece), (vec![1, 2, 3, 4, 5], 0), "{len} {piece}");
+                }
+            }
+        }
+    }
+
+    /// So there is always room to read more.
+    #[test]
+    fn a_full_buffer_always_gives_something() {
+        let mut bytes = [0xff; REPORT_MAX];
+        for at in 0..REPORT_MAX {
+            assert!(Report::parse(&bytes).is_some_and(|(_, len)| len > 0), "{at}");
+            bytes[at] = MARK[at % 2];
+        }
+        for len in 0..=u16::MAX {
+            bytes[HEAD - 2..HEAD].copy_from_slice(&len.to_le_bytes());
+            assert!(Report::parse(&bytes).is_some_and(|(_, len)| len > 0), "{len}");
         }
     }
 

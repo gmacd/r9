@@ -37,7 +37,8 @@
 //! What a command leaves behind when its shell ends, as with `&`, is in a note group that isn't
 //! known here.  What it writes goes to `+Errors`.  While it holds the command's outputs, the
 //! command stays in the list.  `Kill` and `Exit` close them, so that the next write fails, which
-//! ends a program that doesn't care.  One that writes nothing, as `sleep 1000 &`, goes on.
+//! ends a program that doesn't care.  One that writes nothing, as `sleep 1000 &`, goes on, and so
+//! does a loop of the shell around programs that write, so `Kill` says that something may.
 //!
 //! # Output that replaces text
 //!
@@ -327,6 +328,11 @@ impl Session {
             }
             Report::Gone => {
                 self.flush(at);
+                let command = &self.commands.list[at];
+                if command.is_killed && command.pid.is_some() {
+                    let (name, dir) = (command.name.clone(), command.dir.clone());
+                    self.say(&dir, &format!("{name}: what it left behind may still run\n"));
+                }
                 self.forget(at);
             }
         }

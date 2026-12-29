@@ -12,6 +12,10 @@
 //! pending line only says where it stops.  One with nothing pending is an end of file,
 //! and is read by itself.
 //!
+//! `^C` drops all input that nobody has read: whole lines, the rest of one that was read in
+//! part, and ends of file, as well as the pending line.  It was typed for the program that is
+//! interrupted, and is not for whoever reads next.  What is typed after it stays.
+//!
 //! While anybody holds the console raw, a byte is ready as it comes and none is
 //! special.  The rubbing out of a tab, or of a character that is not one column wide,
 //! leaves the terminal's cursor in the wrong column, and that of a line which has gone on
@@ -36,7 +40,7 @@ const KILL: u8 = 0x15;
 /// Complete the pending line as it is, or, with none, end the file.
 const EOF: u8 = 0x04;
 
-/// Drop the pending line, and interrupt.
+/// Drop all input, and interrupt.
 const INTERRUPT: u8 = 0x03;
 
 /// What a slot of the ring holds.
@@ -185,18 +189,12 @@ impl Line {
             BACKSPACE | DELETE if self.pending() > 0 => {
                 Effect::echo(Echo::RubOut(self.remove_last()))
             }
-            KILL if self.pending() > 0 => {
-                let mut columns = 0;
-                while self.pending() > 0 {
-                    columns += self.remove_last();
-                }
-                Effect::echo(Echo::RubOut(columns))
-            }
+            KILL if self.pending() > 0 => Effect::echo(Echo::RubOut(self.remove_pending())),
             BACKSPACE | DELETE | KILL => Effect::NOTHING,
             EOF if self.pending() > 0 => self.complete(Slot::Stop, Echo::Nothing),
             EOF => self.complete(Slot::End, Echo::Nothing),
             INTERRUPT => {
-                self.end = self.ready;
+                self.drop_input();
                 Effect { echo: Echo::Control(b), is_interrupt: true }
             }
             _ if is_refused || !self.takes(char_len(b)) => {
@@ -234,6 +232,29 @@ impl Line {
         let len = (1..=count).find(|&len| core::str::from_utf8(tail(len)).is_ok()).unwrap_or(1);
         self.end = self.end.wrapping_sub(len);
         if is_control(tail(len)[0]) { 2 } else { 1 }
+    }
+
+    /// Remove the pending line, and return how many columns its echo took.
+    fn remove_pending(&mut self) -> usize {
+        let mut columns = 0;
+        while self.pending() > 0 {
+            columns += self.remove_last();
+        }
+        columns
+    }
+
+    fn drop_input(&mut self) {
+        (self.ready, self.end) = (self.taken, self.taken);
+    }
+
+    /// Drop all input as the interrupt key does, for a key of the terminal's own that sends a
+    /// note, and return the echo, which takes the pending line away.  What was typed before says
+    /// nothing about what is typed after.
+    pub fn hang_up(&mut self) -> Echo {
+        self.before = [Before::NOTHING; SOURCES];
+        let columns = self.remove_pending();
+        self.drop_input();
+        Echo::RubOut(columns)
     }
 
     /// Take what one read gets into `buf`, which must have room, and return how much
@@ -330,7 +351,8 @@ mod tests {
                 Echo::RubOut(columns) => shown.extend(core::iter::repeat_n(b'<', columns)),
             }
             shown.extend(effect.is_interrupt.then_some(b'!'));
-            shown.extend((line.ready != ready).then_some(b';'));
+            let is_more = line.ready != ready && !effect.is_interrupt;
+            shown.extend(is_more.then_some(b';'));
         }
         String::from_utf8_lossy(&shown).into_owned()
     }
@@ -368,7 +390,8 @@ mod tests {
             (b"\x01\t\x1b\x08\x15\n", "^A\t^[<<<<<\n;", &["\n"]),
             (b"abc\x03d\n", "abc^C!d\n;", &["d\n"]),
             (b"\x03\x03", "^C!^C!", &[]),
-            (b"a\nb\x03", "a\n;b^C!", &["a\n"]),
+            (b"a\nb\x03", "a\n;b^C!", &[]),
+            (b"a\nb\n\x03c\nd", "a\n;b\n;^C!c\n;d", &["c\n"]),
         ] {
             let mut line = Line::new();
             assert_eq!(typed(&mut line, keys), shown, "{keys:?}");
@@ -404,6 +427,8 @@ mod tests {
             (b"ab\x04c\n", &["ab", "c\n"]),
             (b"a\x08\x04", &[""]),
             (b"a\x03\x04", &[""]),
+            (b"\x04ab\x04\x04\x03", &[]),
+            (b"\x04\x03c\n", &["c\n"]),
         ] {
             let mut line = Line::new();
             typed(&mut line, keys);
@@ -437,6 +462,54 @@ mod tests {
         assert_eq!(read(&mut line, 2).as_deref(), Some(&b"ab"[..]));
         typed(&mut line, b"\x08e\n");
         assert_eq!(reads(&mut line), ["c\n", "e\n"]);
+    }
+
+    /// Both keys that send a note drop all that no read has taken, be it a whole line, the rest
+    /// of one, an end of file or what came raw, and leave all of the ring free.  What is typed
+    /// after them is read as ever.
+    #[test]
+    fn a_note_drops_what_nobody_has_read() {
+        let interrupt = |line: &mut Line| {
+            assert!(line.input(Source::Keyboard, INTERRUPT).is_interrupt);
+        };
+        let hang_up = |line: &mut Line| assert_eq!(line.hang_up(), Echo::RubOut(2));
+        for drop in [&interrupt as &dyn Fn(&mut Line), &hang_up] {
+            let mut line = Line::new();
+            for _ in 0..3 {
+                line.hold_raw();
+                typed(&mut line, b"\x03raw");
+                line.end_raw();
+                typed(&mut line, b"abcd\n\x04ef\n");
+                assert_eq!(read(&mut line, 6).as_deref(), Some(&b"\x03rawab"[..]));
+                typed(&mut line, "gé".as_bytes());
+                drop(&mut line);
+                assert!(!line.is_ready());
+                assert_eq!(read(&mut line, 9), None);
+                assert_eq!(typed(&mut line, b"\x08\x15"), "", "there is a pending line");
+                typed(&mut line, &b"x\n".repeat(RING_LEN / 2));
+                assert_eq!(reads(&mut line).concat(), "x\n".repeat(RING_LEN / 2));
+            }
+        }
+    }
+
+    /// While the console is raw the interrupt key is a byte that drops nothing.
+    #[test]
+    fn a_raw_interrupt_drops_nothing() {
+        let mut line = Line::new();
+        typed(&mut line, b"a\nb");
+        line.hold_raw();
+        typed(&mut line, b"\x03c");
+        assert_eq!(reads(&mut line), ["a\n", "b\x03c"]);
+    }
+
+    /// The delete key of a terminal is no part of a return that comes before a newline.
+    #[test]
+    fn a_newline_after_hanging_up_is_one() {
+        let mut line = Line::new();
+        typed(&mut line, b"a\r");
+        line.hang_up();
+        assert_eq!(typed(&mut line, b"\n"), "\n;");
+        assert_eq!(reads(&mut line), ["\n"]);
     }
 
     /// A pending line that is full shows and keeps no more, can be edited, and can be

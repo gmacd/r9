@@ -36,8 +36,8 @@ const NFID: usize = 4096;
 const NWAITING: usize = WINDOWS_MAX + 1;
 
 /// All that can wait at once: for each window a flip and a read of `mouse` and of `kbd`, what the
-/// consoles have, and a read each of `frame`, `notes`, `start`, `sweep` and `pick`.
-const ALL_WAITING: usize = 3 * NWAITING + WAITING_MAX + 5;
+/// consoles have, and a read each of `frame`, `notes`, `start`, `sweep`, `pick` and `drag`.
+const ALL_WAITING: usize = 3 * NWAITING + WAITING_MAX + 6;
 const _: () = assert!(ALL_WAITING < 256 - 8);
 
 /// The most bytes of a label.
@@ -139,13 +139,14 @@ const LINKS: [(Link, &str, u32); 5] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shared {
     Ask(Question),
-    /// The labels of the hidden windows, each on a line.
+    /// The number and the label of each hidden window, on a line.
     Hidden,
 }
 
-const SHARED: [(Shared, &str); 3] = [
+const SHARED: [(Shared, &str); 4] = [
     (Shared::Ask(Question::Sweep), "sweep"),
     (Shared::Ask(Question::Pick), "pick"),
+    (Shared::Ask(Question::Drag), "drag"),
     (Shared::Hidden, "hidden"),
 ];
 
@@ -168,7 +169,7 @@ impl Node {
         let (path, ty) = match self {
             Node::Root => (0, QTDIR),
             Node::Shared(Shared::Ask(question)) => (8 + question as u64, 0),
-            Node::Shared(Shared::Hidden) => (10, 0),
+            Node::Shared(Shared::Hidden) => (11, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
             Node::Window(id) => (u64::from(id) << 4, QTDIR),
@@ -648,7 +649,7 @@ impl<M: Memory> Server<M> {
                 return self.hand.read(question, tag, offset, count, data);
             }
             Node::Shared(Shared::Hidden) => {
-                data.extend_from_slice(part(&self.desk.hidden_labels(), offset, count));
+                data.extend_from_slice(part(&self.desk.hidden_list(), offset, count));
                 return Ok(true);
             }
             Node::Link(Link::Start) => return self.hand.read_start(tag).map(|()| false),
@@ -712,7 +713,7 @@ impl<M: Memory> Server<M> {
                 (name.into(), mode, 0)
             }
             Node::Shared(Shared::Hidden) => {
-                ("hidden".into(), 0o444, self.desk.hidden_labels().len() as u64)
+                ("hidden".into(), 0o444, self.desk.hidden_list().len() as u64)
             }
             Node::Shared(shared) => {
                 let (_, name) =
