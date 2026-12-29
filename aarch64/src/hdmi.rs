@@ -185,6 +185,10 @@ pub fn init(dt: &DeviceTree) {
 
 /// Stop the sound for good, when the kernel does.  DMA would go on without it and repeat the
 /// ring.  This takes no lock and waits for nothing.
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "the panic handler, which calls it, is left out of tests")
+)]
 pub fn silence() {
     if let Some(sound) = SOUND.get() {
         sound.dma.write32_and_wait(DMA_CONTROL, DMA_RIGHTS);
