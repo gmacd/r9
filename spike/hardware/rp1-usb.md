@@ -192,3 +192,16 @@ Boot of T4b (bced90a), 2026-12-29, with the mouse in the same socket: `netboot: 
   edge interrupts, the uncached memory and the inbound window work.
 - After `halt` both controllers said that they had halted.
 - Transfers were not tried: this kernel has none.
+
+Boot of `spike/m14-play` (27d02bc), 2026-12-29, the first with transfers and `usbd`. The descriptors
+are in `lib/usb/src/tests/board.rs`, but for the mouse's device descriptor.
+
+- 10000 commands on each controller again, 0 found late, 56 ms. Control transfers work: `usbd -v`
+  read all descriptors of both devices without an error.
+- **The built-in keyboard is a device by itself, 2e8a:0011, with no hub**, on port 2 of the second
+  controller. Interface 0 has keys in the boot protocol, in packets of 8 bytes. Interface 1 has
+  system keys (report 3), media keys (report 4) and a bit for each key (report 6), in packets of 32
+  bytes; report 6 fills one.
+- The mouse is 1e7d:2e22, on port 1 of the first. Interface 0 has buttons, 16-bit movement and a
+  wheel in report 1, which fills a packet of 8 bytes. Interface 1 is a keyboard in the boot protocol.
+- Which of its two interfaces the keyboard types on isn't known yet, nor has a key been seen.
