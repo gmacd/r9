@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "lib/ninep", "lib/heap", "lib/memfs", "lib/font", "lib/winfs", "lib/command", "lib/regexp", "lib/sed", "lib/ed", "lib/rc", "lib/diskfs", "lib/disktable", "lib/fileserver", "lib/usb"]
+members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "lib/ninep", "lib/heap", "lib/memfs", "lib/font", "lib/winfs", "lib/command", "lib/regexp", "lib/sed", "lib/ed", "lib/rc", "lib/diskfs", "lib/disktable", "lib/fileserver", "lib/cformat", "lib/cbuild", "lib/usb"]
 
 [profile.dev]
 panic = "abort"

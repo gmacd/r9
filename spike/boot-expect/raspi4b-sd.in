@@ -25,5 +25,6 @@ edited c|\0004
 init: rc ended|cat /env/x >[2]/dev/null || echo x is^' 'gone\n
 x is gone|mkdir $home/lib; echo '. /rc/lib/profile; cd /loop; while() {}' >$home/lib/profile\nexit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0303\0251'\n
 rc: cd: /loop: file does not exist|\0003echo a third^' 'shell\n
-a third shell|lc /rc\n
+a third shell|chello a b; echo chello^' 'status $status\n
+chello status 2|lc /rc\n
 bin lib|ramfs -s ram; cat /dev/zero >/dev/null &\nhalt\n

@@ -30,6 +30,12 @@ SECTIONS {
 		. = ALIGN(4096);
 	}
 
+	/* Functions that C wants called before main: nothing calls them. */
+	.init_array : {
+		*(.init_array* .ctors*)
+	}
+	ASSERT(SIZEOF(.init_array) == 0, "a C constructor is never called")
+
 	.bss : {
 		*(.bss*)
 		*(COMMON)

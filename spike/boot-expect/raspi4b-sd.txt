@@ -177,6 +177,14 @@ x is gone
 init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 rc: cd: /loop: file does not exist
 a third shell
+chello: argument 1 is a
+chello: argument 2 is b
+chello: 14, 0xbeef, 2.928968
+chello: 1 2 3 4 5 6 7 1 2 3 4 5 6 7 8 9.5 1099511627776 end
+chello: too lon of 15
+!no end
+chello: the library is right
+chello status 2
 bin lib
 !init: rc ended
 init: exited: init: halt

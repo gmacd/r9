@@ -1,0 +1,23 @@
+[package]
+name = "doom"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = { path = "../libc" }
+libr9 = { path = "../libr9" }
+
+[build-dependencies]
+cbuild = { path = "../../lib/cbuild" }
+
+# Built only when it is asked for, as its C has to be fetched.
+[workspace]
+
+[profile.dev]
+opt-level = 1
+debug = false
+strip = true
+
+[profile.release]
+debug = false
+strip = true
