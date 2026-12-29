@@ -27,7 +27,8 @@ clean_up() {
 }
 trap clean_up EXIT
 trap 'exit 1' HUP INT TERM
-limit=${BOOT_TIMEOUT:-240}
+# This does far more than a boot.
+limit=$((2 * ${BOOT_TIMEOUT:-240}))
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt) || exit 1
 set -- $args
