@@ -454,7 +454,7 @@ press 200 440 201,441,$white 196,441,$white
 go 500 640
 echo "mouse_button 0" >&3
 place_menu 1 500 640
-wait_for "nothing shows that New failed" has_menu 1
+wait_for "nothing shows that New failed" has_menu 0
 keep_shot failed
 go 800 600; click 1
 wait_over failed
@@ -559,6 +559,8 @@ types() {
 }
 wait_for "the console has no keyboard" types
 
+# The keys that were typed are on the shell's line yet.
+printf '\025' >&4
 shell "wsys -i winstart; echo; echo started^' again'" "started again"
 shell "while(! mount /srv/wsys /mnt >[2]/dev/null || ! test -d /mnt/2) sleep 1; echo all^' is back'" \
     "all is back"

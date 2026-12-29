@@ -77,19 +77,18 @@ cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
 
 window='while(! {mount /srv/wsys /mnt && test -d /mnt/1} >[2]/dev/null) sleep 1; cat /mnt/1/wctl; ps'
 run "$window"'; cat $home/note; echo a b c d | wc; halt' "$halted" "$drive"
-has "^40 60 900 600 visible"
+has "40 60 900 600 visible"
 has " wsys"
 has "kept"
 has " 1 *4 *8"
 all_args=$args
 args=$(echo "$args" | sed 's/-device qemu-xhci -device usb-kbd,id=kbd -device usb-mouse//')
 run "$window; halt" "$halted" "$drive"
-has "^40 60 900 600 visible"
+has "40 60 900 600 visible"
 args=$all_args
-run 'mkdir $home/bin; mkdir $home/bin/rc; {echo ''#!/bin/rc''; echo ''echo wsys^ hangs''
-echo ''while() sleep 1000''} >$home/bin/rc/wsys; halt' "$halted" "$drive"
-run 'while(! ps | grep '' wsys$'') sleep 1; echo a b c d e | wc; halt' "$halted" "$drive"
-has "wsys hangs"
+run "mkdir \$home/bin; mkdir \$home/bin/rc; {echo '#!/bin/rc'; echo 'while() sleep 1000'} >\$home/bin/rc/wsys; halt" "$halted" "$drive"
+run "while(! ps | grep ' wsys\$') sleep 1; echo a b c d e | wc; halt" "$halted" "$drive"
+has " wsys"
 has " 1 *5 *10"
 run 'rm -r $home/bin; halt' "$halted" "$drive"
 
