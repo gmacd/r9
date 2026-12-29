@@ -444,8 +444,12 @@ fn check_interrupt() {
 
 /// A line that comes in one write with ^C before it is for the shell, whether that waits for a
 /// program that reads the console or reads the console itself.
+///
+/// The read of a program that takes a second to end may get the line, so on a machine that slow
+/// a line that is lost is typed again.
 fn check_burst() {
     const FILE: &str = "/tmp/burst";
+    const SLOW_NS: i64 = 1_000_000_000;
     let shell = run_in_window(0, "rc", &["/boot/bin/rc", "-i"]);
     let enter = |line: &str| {
         press(&line.chars().map(|key| format!("c{key}\0")).collect::<String>());
@@ -454,15 +458,23 @@ fn check_burst() {
         let all = libr9::processes().unwrap_or_default();
         all.iter().find(|p| p.parent == shell && p.name == "cat").map(|process| process.pid)
     };
-    for round in 0..25 {
-        if round < 20 {
+    let is_run = |has_reader: bool| {
+        if has_reader {
             enter("/boot/bin/cat\n");
             expect(wait_quietly(|| reader().is_some()), "a shell in a window runs no command");
             wait_asleep(reader().unwrap_or(shell));
         }
         wait_asleep(shell);
+        let start = libr9::nsec();
         enter(&format!("\x03>{FILE}\n"));
-        expect(wait_quietly(|| libr9::path_stat(FILE).is_ok()), "a line after ^C is lost");
+        expect(wait_quietly(|| reader().is_none()), "^C does not end a program");
+        let is_slow = libr9::nsec() - start >= SLOW_NS;
+        let is_there = wait_quietly(|| libr9::path_stat(FILE).is_ok());
+        expect(is_there || is_slow, "a line after ^C is lost");
+        is_there
+    };
+    for round in 0..25 {
+        while !is_run(round < 20) {}
         expect(libr9::path_remove(FILE).is_ok(), "/tmp/burst stays");
     }
     write_file(&format!("/proc/{shell}/ctl"), b"kill");

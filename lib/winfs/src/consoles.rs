@@ -14,7 +14,7 @@
 //! for.  That process flushes it, but the flush can come after the sender's next read.  So such a
 //! read is passed over, and what is typed is for the reads that come later.  One that is not
 //! flushed is of a process in another note group, and once [`FLUSH_MS`] are over it is as any
-//! other.  No timer is needed for that, as each key that is pressed or let go is a request.
+//! other.  There is no timer for that: it gets what was typed with the first request after them.
 //!
 //! A process has one request at a time, so the kernel's 64 processes, all at consoles, stay below
 //! [`WAITING_MAX`].  Only a client that is no mount of this kernel gets there.  More of its writes
