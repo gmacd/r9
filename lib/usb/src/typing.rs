@@ -122,9 +122,13 @@ impl Typist {
         result
     }
 
-    /// Let go of all keys.
-    pub fn release(&mut self, tell: &mut dyn FnMut(&[u8])) {
-        self.keyboards.fill_with(Keyboard::new);
+    /// Let go of all keys of `source`, as when a report of it was lost.
+    ///
+    /// # Panics
+    ///
+    /// If `source` is not below [`SOURCES_MAX`].
+    pub fn release(&mut self, source: usize, tell: &mut dyn FnMut(&[u8])) {
+        self.keyboards[source].release();
         self.change_to_reported(tell);
     }
 

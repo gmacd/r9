@@ -17,8 +17,10 @@ const DEBOUNCE_MS: u64 = 100;
 /// How often a device that doesn't come up is tried.
 const TRIES: usize = 3;
 
-/// How often a device that the controller gives up is tried again.
+/// How often a device that the controller gives up is tried again.  One that has worked for
+/// [`LONG_ENOUGH_NS`] starts anew.
 const LOSSES_MAX: usize = 5;
+const LONG_ENOUGH_NS: i64 = 60_000_000_000;
 
 /// The names of the root hubs.
 pub fn all() -> Result<Vec<String>, Error> {
@@ -35,12 +37,17 @@ pub fn watch(name: &str) -> Result<(), Error> {
     let descriptor = hub.ask(Setup::hub_descriptor(DESCRIPTOR_LEN))?;
     let ports = HubDescriptor::parse(&descriptor).map_err(|_| "bad hub descriptor")?.ports;
     let events = File::open(&format!("{USB}/{name}.1/data"), libr9::OREAD)?;
-    let mut losses = [0; 256];
+    // How many losses each port has had, and when the last was.
+    let mut losses = [(0, 0); 256];
     loop {
         let mut map = [0; 32];
         let len = events.read(&mut map)?;
         for port in changes(&map[..len], ports).filter(|&port| port != 0) {
-            let lost = &mut losses[usize::from(port)];
+            let (lost, last) = &mut losses[usize::from(port)];
+            let now = libr9::nsec();
+            if now - core::mem::replace(last, now) > LONG_ENOUGH_NS {
+                *lost = 0;
+            }
             match take_change(&hub, port)? {
                 Change::None => continue,
                 Change::Plugged => *lost = 0,
