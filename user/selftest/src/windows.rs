@@ -1,5 +1,5 @@
 //! The checks of the window system: programs that know only a screen, in windows on top
-//! of each other, what the real screen has then, and who gets the mouse and the keys.
+//! of each other, what the real screen has then, who gets the mouse and the keys, and text.
 
 use alloc::format;
 use alloc::string::String;
@@ -30,7 +30,7 @@ struct Holder {
     done: File,
 }
 
-/// A child with a window of its own, in which it reads `/dev/mouse` or `/dev/kbd`.
+/// A child with a window of its own, in which it reads a file like `/dev/kbd`.
 struct Listener {
     pid: u64,
     /// Has all that the child read, after a line that says that it reads.
@@ -38,7 +38,7 @@ struct Listener {
 }
 
 /// The number of processes of the window system.
-const PROCESSES: usize = 4;
+const PROCESSES: usize = 5;
 
 /// Run every check, on a machine with the screen `screen`.
 ///
@@ -116,6 +116,9 @@ pub fn check(screen: &Screen) {
     check_deleted();
     expect(names("#g") == segments, "a window's segment stays");
     check_input();
+    check_text(&screen);
+    check_flood(&screen);
+    check_interrupt();
     stop(0);
     capture("/boot/bin/wsys", &[], b"").expect_ok("");
     let again = capture("/boot/bin/wsys", &[], b"");
@@ -179,8 +182,9 @@ fn check_deleted() {
             write_file("/dev/wctl", b"delete");
             expect(libr9::screen::screen().is_err(), "a screen after delete");
             expect(Pixels::open().is_err(), "pixels after delete");
-            let has_input =
-                ["/dev/mouse", "/dev/kbd"].iter().any(|path| !read_file(path).is_empty());
+            let has_input = ["/dev/mouse", "/dev/kbd", "/dev/cons"]
+                .iter()
+                .any(|path| !read_file(path).is_empty());
             expect(!has_input, "input after delete");
             libr9::exits("")
         }
@@ -216,8 +220,9 @@ fn check_both_killed() {
         }
         expect(wait_until(|| !processes().iter().any(|pid| ours[..2].contains(pid))), "a kill");
         expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
+        expect(wait_until(|| !processes().contains(&ours[4])), "wsys sends notes yet");
         libr9::sleep(ENDING_MS);
-        is_done = processes() == ours[2..];
+        is_done = processes() == ours[2..4];
         write_file("/dev/mousein", b"A 5 5 0");
         write_file("/dev/mousein", b"A 6 6 0");
         expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
@@ -259,10 +264,7 @@ fn check_input() {
     second.expect_all("K\0");
     expect(mousein.write(b"A 350 90 2").is_ok(), "a press");
     third.expect_all(&format!("m{:>11} {:>11} {:>11} ", 10, 30, 2));
-    for listener in [first, second, third] {
-        write_file(&format!("/proc/{}/ctl", listener.pid), b"kill");
-        expect(libr9::wait().is_ok(), "a listener is lost");
-    }
+    end(&[first, second, third]);
 }
 
 /// Start a child that reads `path` in the window that `spec` describes, and wait until it
@@ -315,6 +317,114 @@ impl Listener {
     }
 }
 
+/// Give the machine's keyboard `messages`.
+fn press(messages: &str) {
+    write_file("/dev/kbdin", messages.as_bytes());
+}
+
+/// End `listeners`, and their windows with them.
+fn end(listeners: &[Listener]) {
+    for listener in listeners {
+        write_file(&format!("/proc/{}/ctl", listener.pid), b"kill");
+        expect(libr9::wait().is_ok(), "a listener is lost");
+    }
+}
+
+/// What is typed is shown and read a line at a time, in the window that is the current one
+/// then.  The cursor, a white block of 10 by 20 pixels, says where the text ends, and the wheel
+/// moves it out of sight.
+fn check_text(screen: &Shown) {
+    let first = listen("-r 20 60 100 80", "/dev/cons");
+    let second = listen("-r 200 60 100 80", "/dev/cons");
+    press("ca\0c\x08\0cb\0");
+    screen.expect_all(&[(211, 61, WHITE), (221, 61, BLACK), (21, 61, WHITE)]);
+    press("c\n\0");
+    second.expect_all("b\n");
+    screen.expect_all(&[(201, 81, WHITE), (211, 61, BLACK)]);
+    for _ in 0..5 {
+        press("c\n\0");
+    }
+    second.expect_all("\n\n\n\n\n");
+    screen.expect_all(&[(201, 121, WHITE), (201, 81, BLACK)]);
+    write_file("/dev/mousein", b"A 250 90 8");
+    screen.expect_all(&[(201, 121, BLACK)]);
+    write_file("/dev/mousein", b"A 250 90 16");
+    screen.expect_all(&[(201, 121, WHITE)]);
+    end(&[second]);
+    press("cx\0c\n\0");
+    first.expect_all("x\n");
+    end(&[first]);
+}
+
+/// While one program prints without end, keys get to another, and its window moves.  That one
+/// also has ^C send a note to the window system, which [`check_interrupt`] must find running.
+fn check_flood(screen: &Shown) {
+    let flood = match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
+        Ok(Forked::Parent(pid)) => pid,
+        Ok(Forked::Child) => {
+            let opened = File::open("/srv/wsys", ORDWR)
+                .and_then(|server| open_window(&server, "-r 200 60 300 200"))
+                .and_then(|()| File::open("/dev/cons", libr9::OWRITE));
+            let console = opened.unwrap_or_else(|err| libr9::fail("/dev/cons", err));
+            let text = "|||||||||||||||||||||||||||||\n".repeat(200);
+            loop {
+                let _ = console.write(text.as_bytes());
+            }
+        }
+        Err(err) => libr9::fail("a flood", err),
+    };
+    let is_printing = || (0..20).any(|x| screen.pixel(200 + x, 70) == WHITE);
+    expect(wait_until(is_printing), "a program that prints without end shows nothing");
+    let listener = listen("-r 20 60 100 80", "/dev/cons");
+    press("ca\0c\n\0");
+    listener.expect_all("a\n");
+    let server = File::open("/srv/wsys", ORDWR);
+    let mounted = server.and_then(|s| libr9::path_mount(&s, "/mnt", libr9::MREPL, None));
+    expect(mounted.is_ok(), "no mount of /srv/wsys");
+    let is_its =
+        |number: &String| read_file(&format!("/mnt/{number}/wctl")).starts_with(b"20 60 100 80 ");
+    let number = names("/mnt").into_iter().find(is_its).unwrap_or_default();
+    let itself = format!("notegroup {}", processes().first().copied().unwrap_or(0));
+    write_file(&format!("/mnt/{number}/consctl"), itself.as_bytes());
+    press("c\x03\0");
+    write_file(&format!("/mnt/{number}/wctl"), b"move 20 300");
+    screen.expect_all(&[(21, 341, WHITE), (21, 81, BACKGROUND)]);
+    expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
+    let is_running = libr9::process(flood).is_ok_and(|process| process.is_some());
+    expect(is_running, "the program that prints has ended");
+    end(&[listener]);
+    write_file(&format!("/proc/{flood}/ctl"), b"kill");
+    expect(libr9::wait().is_ok(), "the program that prints is lost");
+}
+
+/// The interrupt key ends the command of `window`, which reads the window's console, and not
+/// this program.
+fn check_interrupt() {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(Forked::Child) => {
+            for fd in 0..=1 {
+                let null = File::open("/dev/null", ORDWR).and_then(|null| null.dup_to(fd));
+                null.unwrap_or_else(|err| libr9::fail("/dev/null", err));
+            }
+            libr9::exec("/boot/bin/window", &["-r", "20", "60", "100", "80", "/boot/bin/cat"]);
+            libr9::fail("window", libr9::last_error())
+        }
+        Ok(Forked::Parent(pid)) => {
+            let is_cat = || {
+                let process = libr9::process(pid).ok().flatten();
+                process.is_some_and(|process| process.name == "cat")
+            };
+            expect(wait_until(is_cat), "window runs no cat");
+            press("c\x03\0");
+            let ended = libr9::wait();
+            let is_interrupted = ended.is_ok_and(|e| e.pid == pid && e.status == "interrupt");
+            expect(is_interrupted, "the interrupt key did not end a program in a window");
+            expect(processes().len() == PROCESSES, "a window's program had wsys end itself");
+        }
+        Err(err) => libr9::fail("window", err),
+    }
+}
+
 /// Kill the process `which` of the window system, by age: the server or the one that shows
 /// the frames.  After that the screen, the mouse and the keyboard are free, and nothing can
 /// be mounted.
@@ -332,7 +442,8 @@ fn stop(which: usize) {
     expect(mounted.is_err(), "a mount of a server that is gone");
 }
 
-/// Start a child with the window that `spec` describes, in which it runs `program`.  With
+/// Start a child with the window that `spec` describes, in which it runs `program`, and keep
+/// the picture of that, which else gives way to the text of the window.  With
 /// `is_far` the program cannot attach the window's memory, as on another machine.
 fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
     let (Ok((go, wait)), Ok((done, say))) = (File::pipe(), File::pipe()) else {
@@ -356,6 +467,8 @@ fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
             if !ran.status.is_empty() {
                 libr9::exits(&ran.status)
             }
+            let picture = File::open("/dev/fb", libr9::OWRITE);
+            expect(picture.is_ok(), "no picture stays when its program has ended");
             let _ = say.write(b"ok");
             let _ = wait.read(&mut [0; 8]);
             libr9::exits("")
@@ -406,13 +519,21 @@ fn wait_until(is_so: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Open and close a tiny window in the corner of the screen, which takes a frame.
+/// Open and close a tiny window in the corner of the screen, which takes a frame, and wait
+/// until it is gone, as it has the keys meanwhile.
 fn nudge() {
-    let Ok(Forked::Child) = libr9::fork(libr9::RFPROC | libr9::RFNAMEG | libr9::RFNOWAIT) else {
-        return;
-    };
-    if let Ok(server) = File::open("/srv/wsys", ORDWR) {
-        let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, Some("new -r 0 0 1 1"));
+    match libr9::fork(libr9::RFPROC | libr9::RFNAMEG | libr9::RFNOWAIT) {
+        Ok(Forked::Child) => {
+            if let Ok(server) = File::open("/srv/wsys", ORDWR) {
+                let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, Some("new -r 0 0 1 1"));
+            }
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(pid)) => {
+            while libr9::process(pid).is_ok_and(|process| process.is_some()) {
+                libr9::sleep(1);
+            }
+        }
+        Err(_) => {}
     }
-    libr9::exits("")
 }

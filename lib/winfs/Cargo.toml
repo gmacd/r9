@@ -7,3 +7,4 @@ edition = "2024"
 font = { path = "../font" }
 input = { path = "../input" }
 ninep = { path = "../ninep" }
+wintext = { path = "../wintext" }
