@@ -1,5 +1,10 @@
-//! An editor like Plan 9's `acme` without its system calls.  So far it has the [`View`] of
-//! a text in a rectangle of the screen.
+//! An editor like Plan 9's `acme` without its system calls: what the keys and the mouse do,
+//! what is on the screen, and what a program is to do for it.  The program has an
+//! [`Editor`], which says how to use it.
+//!
+//! What is here is as Plan 9's manual says, in `acme(1)` and where that refers to them `rio(1)`
+//! and `sam(1)`, and as in Rob Pike's paper "Acme: A User Interface for Programmers".  Where
+//! they leave something open, the module that does it says what was chosen.
 
 #![no_std]
 #![cfg_attr(not(test), forbid(unsafe_code))]
@@ -7,6 +12,19 @@
 extern crate alloc;
 
 mod area;
+mod command;
+mod desk;
+mod editor;
+mod keys;
+mod look;
+mod mouse;
+mod pane;
+#[cfg(test)]
+mod played;
+#[cfg(all(test, not(miri)))]
+mod scenes;
+mod strip;
+mod tag;
 #[cfg(test)]
 #[path = "../../command/src/testalloc.rs"]
 mod testalloc;
@@ -15,5 +33,7 @@ mod tests;
 mod view;
 mod wrap;
 
-pub use area::Rect;
+pub use area::{Damage, Rect};
+pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, WindowId};
+pub use mouse::TICK;
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

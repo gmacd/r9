@@ -1,0 +1,63 @@
+//! The commands that only touch texts and windows, which are done here.  All others are for the
+//! program.
+//!
+//! | Command | What |
+//! |---|---|
+//! | `Cut`, `Paste`, `Snarf` | with the text in which something was selected or typed last |
+//! | `Undo`, `Redo` | in the body of the window, and what changed is selected |
+//! | `New` | a window without a name; with arguments it is for the program |
+//! | `Newcol`, `Delcol` | |
+//! | `Del`, `Delete` | |
+//!
+//! The window or column is the one whose text the command is in.  In a tag that is no
+//! window's, a command for a window is for the one where something was selected or typed
+//! last.  `Del` and `Delcol` fail the first time when that would lose changes, and `Delete`
+//! doesn't care.
+
+use alloc::vec::Vec;
+
+use crate::editor::{Editor, Error, Piece, Side, Task, TextId};
+use crate::pane::Run;
+
+impl Editor {
+    /// Run `command`, or have the program do so.
+    pub(crate) fn run(
+        &mut self,
+        command: Piece,
+        argument: Option<Piece>,
+    ) -> Result<Option<Task>, Error> {
+        let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
+        let Some(name) = words.next() else { return Ok(None) };
+        let is_alone = words.next().is_none() && argument.is_none();
+        let window = command.text.window();
+        match name {
+            b"Cut" => drop(self.cut(self.last, Run::Single)?),
+            b"Paste" => drop(self.paste(self.last, Run::Single)?),
+            b"Snarf" => self.copy(self.last)?,
+            b"Undo" | b"Redo" => {
+                if let Some(id) = window.or(self.last.window()) {
+                    self.desk.window_mut(id)?.body.undo(name == b"Redo");
+                }
+            }
+            b"New" if is_alone => {
+                if let TextId::Column(id) = command.text {
+                    self.activate(id);
+                }
+                self.open(b"", Vec::new(), Side::Active)?;
+            }
+            b"Newcol" => self.add_column()?,
+            b"Delcol" => {
+                if let Some(id) = self.desk.column_of(command.text) {
+                    self.delete_column(id)?;
+                }
+            }
+            b"Del" | b"Delete" => {
+                if let Some(id) = window.or(self.last.window()) {
+                    if name == b"Del" { self.delete(id)? } else { self.close(id)? }
+                }
+            }
+            _ => return Ok(Some(Task::Run { command, argument })),
+        }
+        Ok(None)
+    }
+}
