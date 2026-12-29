@@ -6,7 +6,7 @@ use libr9::{Error, File, Forked};
 use usb::{Debounce, HubDescriptor, PortFeature, PortStatus, Setup, Speed, changes};
 
 use crate::device::{Device, read_text};
-use crate::{NO_ANSWER, USB, input};
+use crate::{USB, input};
 
 /// The most bytes of a hub's descriptor: 7, and two maps of its 255 ports.
 const DESCRIPTOR_LEN: u16 = 71;
@@ -36,13 +36,15 @@ const IN_USE: &str = "file is in use";
 
 const NS_PER_MS: i64 = 1_000_000;
 
-/// The text that a driver gives a device whose port has to be reset, for the hub's process.
-const SILENT: &str = "doesn't answer";
+/// What the text begins with that a driver gives a device whose port has to be reset, for the
+/// hub's process.  The error follows, cut to what fits.
+const FAILED: &str = "!";
+const ERROR_MAX: usize = 60;
 
 /// The note with which it has the hub's process look for such devices, and how long it waits
 /// before it sends another, in milliseconds.  One that comes just before the hub's changes are
 /// read is missed.
-const REMINDER: &str = "usb device is silent";
+const REMINDER: &str = "usb device has failed";
 const REMIND_MS: u64 = 500;
 
 /// The names of the root hubs.
@@ -54,7 +56,6 @@ pub fn all() -> Result<Vec<String>, Error> {
 }
 
 /// What is known of a port.
-#[derive(Clone, Copy)]
 struct Port {
     /// How often what is there has failed in a row.
     failures: u32,
@@ -63,17 +64,26 @@ struct Port {
     /// When the last reset was over, and when the next try is due, if there is to be one.
     tried_at: i64,
     retry_at: Option<i64>,
+    /// The error that was reported last, since it began to fail.
+    told: String,
 }
 
 impl Port {
     /// A port that nothing was tried at.
-    const NEW: Port = Port { failures: 0, is_up: false, tried_at: -LONG_ENOUGH_NS, retry_at: None };
+    const NEW: Port = Port {
+        failures: 0,
+        is_up: false,
+        tried_at: -LONG_ENOUGH_NS,
+        retry_at: None,
+        told: String::new(),
+    };
 
-    /// Note at the time `now` that the device has failed, and when it is tried again.  Returns
-    /// whether to report it.
-    fn fail(&mut self, now: i64) -> bool {
+    /// Note at the time `now` that the device has failed with `err`, and when it is tried again.
+    /// Returns whether to report it, which is so after some failures and if it is no repeat.
+    fn fail(&mut self, now: i64, err: &str) -> bool {
         if now - self.tried_at > LONG_ENOUGH_NS {
             self.failures = 0;
+            self.told.clear();
         }
         self.failures += 1;
         self.is_up = false;
@@ -82,7 +92,11 @@ impl Port {
             Some(more) => (SLOW_PAUSE_NS * (i64::from(more) + 1)).min(SLOW_PAUSE_MAX_NS),
         };
         self.retry_at = Some(now + pause);
-        self.failures == FAILURES_MAX
+        let is_news = self.failures >= FAILURES_MAX && self.told != err;
+        if is_news {
+            self.told = err.into();
+        }
+        is_news
     }
 }
 
@@ -96,7 +110,7 @@ pub fn watch(name: &str) -> Result<(), Error> {
     let descriptor = hub.ask(Setup::hub_descriptor(DESCRIPTOR_LEN))?;
     let count = HubDescriptor::parse(&descriptor).map_err(|_| "bad hub descriptor")?.ports;
     let events = File::open(&format!("{USB}/{name}.1/data"), libr9::OREAD)?;
-    let mut ports = [Port::NEW; 256];
+    let mut ports = [const { Port::NEW }; 256];
     loop {
         let next = ports.iter().filter_map(|port| port.retry_at).min();
         input::set_alarm(next.map(|at| ((at - libr9::nsec()) / NS_PER_MS).max(1) as u64));
@@ -106,14 +120,14 @@ pub fn watch(name: &str) -> Result<(), Error> {
             len => len?,
         };
         input::set_alarm(None);
-        let silent = silent_devices(name)?;
+        let failed = failed_devices(name)?;
         for number in 1..=count {
             let port = &mut ports[usize::from(number)];
             let now = libr9::nsec();
             let is_due = |port: &Port| port.retry_at.is_some_and(|at| at <= now);
-            let silent = silent.iter().find(|(at, _)| *at == number).map(|(_, device)| device);
+            let failed = failed.iter().find(|(at, ..)| *at == number);
             let has_changed = changes(&map[..len], count).any(|changed| changed == number);
-            if !has_changed && silent.is_none() && !is_due(port) {
+            if !has_changed && failed.is_none() && !is_due(port) {
                 continue;
             }
             let report = |err: Error| {
@@ -130,14 +144,14 @@ pub fn watch(name: &str) -> Result<(), Error> {
                 }
                 Change::Plugged => Some("the connection changes after a reset"),
                 Change::Lost if port.is_up => Some("the controller gave the device up"),
-                Change::None if port.is_up && silent.is_some() => Some(NO_ANSWER),
+                Change::None if port.is_up => failed.map(|(_, _, err)| &err[..]),
                 _ => None,
             };
-            if let Some(device) = silent {
+            if let Some((_, device, _)) = failed {
                 let _ = Device::tell(device, "detach");
             }
             if let Some(err) = err {
-                if port.fail(now) {
+                if port.fail(now, err) {
                     report(err.into());
                 } else if port.failures < FAILURES_MAX {
                     libr9::eprintln!("usbd: {name} port {number}: {err}, so it is reset");
@@ -151,13 +165,13 @@ pub fn watch(name: &str) -> Result<(), Error> {
                 continue;
             }
             let result = attach(&hub, number).and_then(|device| match device {
-                Some(device) => start(&hub, &events, own_pid, &device),
+                Some(device) => start(&hub, &events, own_pid, &device, &port.told),
                 None => Ok(()),
             });
             (port.is_up, port.tried_at) = (true, libr9::nsec());
             match result {
                 Err(err) if err == IN_USE => libr9::report(&format!("{name} port {number}"), err),
-                Err(err) if port.fail(port.tried_at) => report(err),
+                Err(err) if port.fail(port.tried_at, err.as_str()) => report(err),
                 _ => {}
             }
         }
@@ -173,13 +187,13 @@ fn devices(name: &str) -> Result<Vec<(u8, String)>, Error> {
     Ok(Device::lines(name)?.lines().filter_map(device).collect())
 }
 
-/// Those of them whose drivers ask for a reset.
-fn silent_devices(name: &str) -> Result<Vec<(u8, String)>, Error> {
-    let mut devices = devices(name)?;
-    devices.retain(|(_, device)| {
-        Device::lines(device).is_ok_and(|lines| lines.lines().nth(1) == Some(SILENT))
-    });
-    Ok(devices)
+/// Those of them whose drivers ask for a reset, each with the error.
+fn failed_devices(name: &str) -> Result<Vec<(u8, String, String)>, Error> {
+    let with_error = |(port, device): (u8, String)| {
+        let err = Device::lines(&device).ok()?.lines().nth(1)?.strip_prefix(FAILED)?.into();
+        Some((port, device, err))
+    };
+    Ok(devices(name)?.into_iter().filter_map(with_error).collect())
 }
 
 /// What has happened at a port.
@@ -265,17 +279,16 @@ fn address(hub: &Device, port: u8) -> Result<(), Error> {
 
 /// Start the process that drives `device`, if it is still there.  It has none of the hub's files,
 /// so that a later `usbd` can open them once the hub's own process, `hub_pid`, has ended.
-fn start(hub: &Device, events: &File, hub_pid: u64, device: &str) -> Result<(), Error> {
+/// The error that was reported last is `told`.
+fn start(hub: &Device, events: &File, hub_pid: u64, device: &str, told: &str) -> Result<(), Error> {
     let driver = libr9::RFPROC | libr9::RFFDG | libr9::RFNOWAIT;
     if let Forked::Child = libr9::fork(driver)? {
         for fd in hub.fds().into_iter().chain([events.fd()]) {
             let _ = libr9::close(fd);
         }
-        let result = input::drive(device).or_else(|err| {
-            if err != NO_ANSWER || Device::is_gone(device) {
-                return Err(err);
-            }
-            have_reset(device, hub_pid)
+        let result = input::drive(device, told).or_else(|err| match err {
+            err if err == input::BAD_DESCRIPTOR && told == input::BAD_DESCRIPTOR => Err(err),
+            err => have_reset(device, hub_pid, err),
         });
         match result {
             Err(err) if !Device::is_gone(device) => libr9::fail(device, err),
@@ -285,10 +298,11 @@ fn start(hub: &Device, events: &File, hub_pid: u64, device: &str) -> Result<(), 
     Ok(())
 }
 
-/// Have the process `hub_pid` let `device` go, reset its port and add it anew.  Returns when the
-/// device is gone.  A note that can't be sent, as too many wait, is made up for by the next.
-fn have_reset(device: &str, hub_pid: u64) -> Result<(), Error> {
-    Device::tell(device, &format!("info {SILENT}"))?;
+/// Have the process `hub_pid` let `device` go, which has failed with `err`, reset its port and add
+/// it anew.  Returns when the device is gone.  A note that can't be sent, as too many wait, is made
+/// up for by the next.
+fn have_reset(device: &str, hub_pid: u64, err: Error) -> Result<(), Error> {
+    Device::tell(device, &format!("info {FAILED}{:.ERROR_MAX$}", err.as_str()))?;
     while !Device::is_gone(device) {
         let note = File::open(&format!("#p/{hub_pid}/note"), libr9::OWRITE)?;
         let _ = note.write(REMINDER.as_bytes());
