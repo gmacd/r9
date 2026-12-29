@@ -27,8 +27,8 @@
 //! [`RECORD`] for each change; text put in just after what its group put in last is part of
 //! that change.  When a change would go over the limit, the oldest groups are forgotten
 //! until a quarter of it is free.  A group that is too large by itself can't be undone, nor
-//! can what came before it: [`Changed::is_undoable`] tells.  The memory that the history has may be twice the limit, and
-//! while that grows there is the old one besides.
+//! can what came before it: [`Changed::is_undoable`] tells.  The memory that the history has
+//! may be twice the limit, and while that grows there is the old one besides.
 //!
 //! A caller that fails halfway through a group calls [`Text::take_back`].  That can't
 //! be done for a group that is too large.  To know before the first change, add up the
@@ -201,7 +201,8 @@ impl Text {
     /// that it can't be redone.  It is `None`, and the text stays as it is, when no such group has
     /// changed anything, or the group is too large for the history.
     ///
-    /// Whoever may need this calls [`end_group`](Text::end_group) before the first change.
+    /// Whoever may need this calls [`end_group`](Text::end_group) before the first change, and
+    /// not [`mark`](Text::mark) before the last, which starts a new group.
     /// What could be redone before that change is lost all the same.
     pub fn take_back(&mut self, each: impl FnMut(Change)) -> Option<Range<usize>> {
         let is_open = self.history.is_open();
@@ -251,8 +252,10 @@ impl Text {
         self.history.now()
     }
 
-    /// Take the text as it was at `mark`, which is one of this text's own, for what is saved.
-    pub fn mark_saved(&mut self, mark: Mark) {
+    /// Take the text as it was at `mark` for what is saved, or with `None` nothing, as when
+    /// saving broke off halfway.  The mark must be one of this text's own: another's may
+    /// stand for something else here.
+    pub fn mark_saved(&mut self, mark: Option<Mark>) {
         self.history.mark_saved(mark);
     }
 
@@ -350,8 +353,8 @@ impl Text {
         literal::find(self.bytes(0..self.len()), wanted, from)
     }
 
-    /// Where the text in `range` is again after it, or else the first in the text, which is
-    /// `range` itself when there is no other.
+    /// Where the text in `range` is again after its end, or else the first in the text.  That
+    /// may be `range` itself.
     pub fn find_again(&mut self, range: Range<usize>) -> Option<Range<usize>> {
         let range = self.whole(range);
         let text = self.bytes(0..self.len());
