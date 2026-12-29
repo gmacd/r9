@@ -92,6 +92,9 @@ pub(super) struct Hub {
 
     /// Refuses to turn a port off.
     pub keeps_ports_on: bool,
+
+    /// Does a reset, and says that it doesn't.
+    pub denies_resets: bool,
 }
 
 /// A port of a hub: its status and changes, as the hub sends them.
@@ -137,6 +140,7 @@ impl Hub {
             busy: Vec::new(),
             cleared: 0,
             keeps_ports_on: false,
+            denies_resets: false,
         }
     }
 
@@ -195,6 +199,9 @@ impl Hub {
                 if let Some(gadget) = port.gadget.as_mut().filter(|_| port.status & 1 != 0) {
                     gadget.reset();
                     port.status = POWERED | 1 | IN_RESET;
+                }
+                if self.denies_resets {
+                    return None;
                 }
             }
             (0x23, 1, 1) if self.keeps_ports_on => return None,
@@ -391,6 +398,10 @@ pub(super) struct Bus {
 
     /// Ports whose reset doesn't end.
     pub never_resets: bool,
+
+    /// When the reset of each root port is over, and how many there were.
+    pub resets_end: [u64; PORTS],
+    pub root_resets: usize,
     pub enabled: usize,
     pub disabled: usize,
     pub doorbells: usize,
@@ -1147,8 +1158,19 @@ impl Device {
             gadget.reset();
         }
         inner.portsc[port - 1] = new & !2 | 0x10;
-        if !inner.bus.never_resets {
-            self.end_reset(inner, port);
+        inner.bus.root_resets += 1;
+        inner.bus.resets_end[port - 1] = NOW_MS.get() + 50;
+    }
+
+    /// End the resets that have taken their time.
+    pub(super) fn end_resets(&self) {
+        let inner = &mut *self.inner();
+        for port in 1..=PORTS {
+            let is_over = inner.bus.resets_end[port - 1] <= NOW_MS.get();
+            let is_in_reset = inner.portsc[port - 1] & 0x10 != 0;
+            if is_in_reset && is_over && !inner.bus.never_resets && !inner.is_dead() {
+                self.end_reset(inner, port);
+            }
         }
     }
 

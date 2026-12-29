@@ -22,7 +22,7 @@ use crate::chan::ERR_INUSE;
 use crate::proc::check_interrupted;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
-use crate::usb::{ERR_BADREQUEST, ERR_PACKET, ERR_PORT, Pipe};
+use crate::usb::{ERR_BADREQUEST, ERR_PACKET, ERR_PORT, Pipe, Socket};
 use alloc::boxed::Box;
 use usb::{PortFeature, Speed};
 
@@ -237,7 +237,7 @@ impl<H: Host> Controller<H> {
     /// disabled first, one of another hub too.  The turn keeps a device from being addressed
     /// meanwhile.
     fn reset_port(&self, port: u8) -> Result<()> {
-        self.fresh.with(|_| {
+        self.reset_in_turn(0, || {
             self.turn_off_unaddressed(None);
             self.turn.with(|_| self.reset_root_port(port))
         })
@@ -269,7 +269,10 @@ impl<H: Host> Controller<H> {
         if !self.sleep_until(&self.done, RESET_MS, is_over) {
             return Err(ERR_RESET);
         }
-        self.with_port(port, |_, _| Ok(()))
+        self.with_port(port, |state, _| {
+            state.claim = Some(Socket { hub: 0, port });
+            Ok(())
+        })
     }
 
     pub(super) fn open_hub(&self, pipe: Pipe) -> Result<()> {

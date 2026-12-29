@@ -724,6 +724,7 @@ fn pass_time(device: &Arc<Device>, driver: &Driver, more: &Rc<RefCell<dyn FnMut(
         }
         NOW_MS.set(NOW_MS.get() + TICK_MS);
         set_test_monotonic_ns(NOW_MS.get() * 1_000_000);
+        device.end_resets();
         more.borrow_mut()(NOW_MS.get());
         timer_tick();
     }

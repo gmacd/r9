@@ -48,6 +48,9 @@ const LONG_ENOUGH_NS: i64 = 60_000 * NS_PER_MS;
 /// failure.  A later one is a new plug.
 const OWN_CHANGE_NS: i64 = 500 * NS_PER_MS;
 
+/// How long ports that too much current has switched off stay off before they are tried again.
+const POWER_PAUSE_MS: u64 = 1_000;
+
 /// Why a device is tried again that the kernel let go though it is still plugged in.
 const GIVEN_UP: &str = "the controller gave the device up";
 
@@ -119,8 +122,13 @@ impl Port {
     }
 }
 
+/// Send `hub` a request, and once more if that fails, as all that is behind the hub depends on it.
+fn ask(hub: &Device, setup: Setup) -> Result<Vec<u8>, Error> {
+    hub.ask(setup).or_else(|_| hub.ask(setup))
+}
+
 fn describe(hub: &Device) -> Result<HubDescriptor, Error> {
-    let descriptor = hub.ask(Setup::hub_descriptor(DESCRIPTOR_LEN))?;
+    let descriptor = ask(hub, Setup::hub_descriptor(DESCRIPTOR_LEN))?;
     crate::print_descriptor(&hub.name, "hub", &descriptor);
     HubDescriptor::parse(&descriptor).map_err(|_| BAD_DESCRIPTOR.into())
 }
@@ -136,18 +144,18 @@ pub fn drive_root(name: &str) -> Result<(), Error> {
 /// Set up a hub that is plugged in, and do [`watch`] for it.  What was at its ports before is
 /// gone, as it begins anew.
 pub fn drive(hub: &Device) -> Result<(), Error> {
-    let start = hub.ask(Setup::configuration_descriptor(0, 9))?;
+    let start = ask(hub, Setup::configuration_descriptor(0, 9))?;
     let len = Configuration::total_len(&start).map_err(|_| BAD_DESCRIPTOR)?;
-    let all = hub.ask(Setup::configuration_descriptor(0, len))?;
+    let all = ask(hub, Setup::configuration_descriptor(0, len))?;
     crate::print_descriptor(&hub.name, "configuration", &all);
     let configuration = Configuration::parse(&all).map_err(|_| BAD_DESCRIPTOR)?;
     let settings = || configuration.interfaces().filter(|setting| setting.class == CLASS_HUB);
     let many = settings().find(|setting| setting.protocol == MANY_TRANSLATORS);
     let setting = many.or_else(|| settings().next()).ok_or(BAD_DESCRIPTOR)?;
     let endpoint = setting.interrupt_in().ok_or(BAD_DESCRIPTOR)?;
-    hub.ask(Setup::set_configuration(configuration.value))?;
+    ask(hub, Setup::set_configuration(configuration.value))?;
     if many.is_some() {
-        hub.ask(Setup::set_interface(setting.number, setting.alternate))?;
+        ask(hub, Setup::set_interface(setting.number, setting.alternate))?;
     }
     let HubDescriptor { ports, think_time, power_good_ms, .. } = describe(hub)?;
     let translators = if many.is_some() { "many" } else { "one" };
@@ -160,8 +168,9 @@ pub fn drive(hub: &Device) -> Result<(), Error> {
 }
 
 fn switch_on(hub: &Device, count: u8) -> Result<(), Error> {
-    (1..=count)
-        .try_for_each(|port| hub.ask(Setup::set_port_feature(port, PortFeature::Power)).map(|_| ()))
+    (1..=count).try_for_each(|port| {
+        ask(hub, Setup::set_port_feature(port, PortFeature::Power)).map(|_| ())
+    })
 }
 
 /// Start a process for each device at the `count` ports of `hub`, now and later.  Returns only
@@ -207,7 +216,14 @@ fn watch(hub: &Device, events: &File, count: u8, is_root: bool) -> Result<(), Er
             let report = |err: Error| {
                 libr9::report(&format!("{name} port {number}, which is tried again"), err);
             };
+            let later = || Some(libr9::nsec() + POWER_PAUSE_MS as i64 * NS_PER_MS);
             let err = match take_change(hub, number)? {
+                Change::Off => {
+                    let is_on = is_due(port) && power(hub, number)?;
+                    port.retry_at = if is_on { None } else { later() };
+                    port.is_up = false;
+                    None
+                }
                 Change::Plugged if now - port.tried_at > OWN_CHANGE_NS => {
                     *port = Port { retry_at: Some(now), ..Port::NEW };
                     None
@@ -236,8 +252,13 @@ fn watch(hub: &Device, events: &File, count: u8, is_root: bool) -> Result<(), Er
                 continue;
             }
             port.retry_at = None;
-            if !settle(hub, number)? {
-                continue;
+            match settle(hub, number)? {
+                Change::Gone => continue,
+                Change::Off => {
+                    port.retry_at = later();
+                    continue;
+                }
+                _ => {}
             }
             let result = attach(hub, number).and_then(|device| match device {
                 Some(device) => start(hub, events, own_pid, &device, &port.told),
@@ -275,16 +296,18 @@ fn failed_devices(devices: &[(u8, String)]) -> Vec<(u8, String, String)> {
 }
 
 /// Clear what has changed at the hub itself.  Too much current has switched its ports off, and
-/// once that is over they are to be switched on again (USB 2.0, 11.12.5).
+/// once that is over they are to be switched on again (USB 2.0, 11.12.5), after a pause, as what
+/// caused it may still be there.
 fn take_hub_change(hub: &Device, count: u8) -> Result<(), Error> {
-    let answer = hub.ask(Setup::hub_status())?;
+    let answer = ask(hub, Setup::hub_status())?;
     let status = HubStatus::parse(&answer).map_err(|_| "bad hub status")?;
     if status.local_power_changed {
-        hub.ask(Setup::clear_hub_feature(HubFeature::LocalPowerChange))?;
+        ask(hub, Setup::clear_hub_feature(HubFeature::LocalPowerChange))?;
     }
     if status.over_current_changed {
-        hub.ask(Setup::clear_hub_feature(HubFeature::OverCurrentChange))?;
+        ask(hub, Setup::clear_hub_feature(HubFeature::OverCurrentChange))?;
         if !status.is_over_current {
+            pause(POWER_PAUSE_MS);
             switch_on(hub, count)?;
         }
     }
@@ -301,6 +324,8 @@ enum Change {
     Plugged,
     /// The device is still there, but the controller had to give it up.
     Lost,
+    /// The port has no power.
+    Off,
 }
 
 /// Clear what has changed at `port`, and return what that means.
@@ -309,12 +334,12 @@ fn take_change(hub: &Device, port: u8) -> Result<Change, Error> {
     for change in status(hub, port)?.changes() {
         is_new |= change == PortFeature::ConnectionChange;
         is_lost |= change == PortFeature::EnableChange;
-        hub.ask(Setup::clear_port_feature(port, change))?;
+        ask(hub, Setup::clear_port_feature(port, change))?;
     }
     // Only now, as a change that came before it was cleared is told no more.
     let status = status(hub, port)?;
-    if !status.is_powered() && !status.is_over_current() {
-        hub.ask(Setup::set_port_feature(port, PortFeature::Power))?;
+    if !status.is_powered() {
+        return Ok(Change::Off);
     }
     Ok(match status.is_connected() {
         true if is_new => Change::Plugged,
@@ -325,8 +350,20 @@ fn take_change(hub: &Device, port: u8) -> Result<Change, Error> {
     })
 }
 
+/// Switch `port` on again, unless there is still too much current, and return whether that was done.
+/// Not each hub says at which port that is.
+fn power(hub: &Device, port: u8) -> Result<bool, Error> {
+    let answer = ask(hub, Setup::hub_status())?;
+    let of_hub = HubStatus::parse(&answer).map_err(|_| "bad hub status")?;
+    let is_safe = !of_hub.is_over_current && !status(hub, port)?.is_over_current();
+    if is_safe {
+        ask(hub, Setup::set_port_feature(port, PortFeature::Power))?;
+    }
+    Ok(is_safe)
+}
+
 fn status(hub: &Device, port: u8) -> Result<PortStatus, Error> {
-    let answer = hub.ask(Setup::port_status(port))?;
+    let answer = ask(hub, Setup::port_status(port))?;
     PortStatus::parse(&answer).map_err(|_| "bad port status".into())
 }
 
@@ -340,19 +377,18 @@ fn pause(ms: u64) {
     }
 }
 
-/// Wait until what was plugged in at `port` doesn't bounce any more.  Returns false if it is not
-/// connected, and a later connection is a new change then.
-fn settle(hub: &Device, port: u8) -> Result<bool, Error> {
+/// Wait until what was plugged in at `port` doesn't bounce any more.  Returns the last change, which
+/// is that it has gone or the port is off if it is not connected.  A later connection is a new
+/// change then.
+fn settle(hub: &Device, port: u8) -> Result<Change, Error> {
     let now = || (libr9::nsec() / NS_PER_MS) as u64;
     let mut debounce = Debounce::new(now());
     loop {
         pause(LOOK_MS);
         let change = take_change(hub, port)?;
-        if matches!(change, Change::Gone) {
-            return Ok(false);
-        }
-        if debounce.is_over(now(), matches!(change, Change::Plugged)) {
-            return Ok(true);
+        let is_gone = matches!(change, Change::Gone | Change::Off);
+        if is_gone || debounce.is_over(now(), matches!(change, Change::Plugged)) {
+            return Ok(change);
         }
     }
 }
@@ -378,7 +414,7 @@ fn address(hub: &Device, port: u8) -> Result<(), Error> {
     let is_own =
         |change: &_| matches!(change, PortFeature::ResetChange | PortFeature::EnableChange);
     for change in now.changes().filter(is_own) {
-        hub.ask(Setup::clear_port_feature(port, change))?;
+        ask(hub, Setup::clear_port_feature(port, change))?;
     }
     let speed = match now.speed().ok_or("not enabled by a reset")? {
         Speed::Low => "low",

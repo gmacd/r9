@@ -64,7 +64,7 @@ use super::driver::{
 };
 use super::hub::Hub;
 use super::ring::{TRB_LEN, TransferRing, Trb};
-use super::{PORTSC_ENABLED, port_speed_id};
+use super::{NO_ANSWER, PORTSC_ENABLED, port_speed_id};
 use crate::Result;
 use crate::arch::monotonic_ns;
 use crate::chan::ERR_INUSE;
@@ -142,6 +142,15 @@ const MAX_PACKET: u16 = 1024;
 /// What an endpoint has until a program says otherwise.
 const DEFAULT_PACKET: u16 = 8;
 const DEFAULT_INTERVAL: u8 = 10;
+
+/// How long a hub may take for a request.  50 ms are allowed for one without data, and for each
+/// part of others 500 (USB 2.0, 9.2.6.4).
+const HUB_LIMIT_MS: u64 = 500;
+
+/// How long the port that was reset last is left to its program.  A hub's reset takes up to 20 ms,
+/// and `usbd` waits for up to 500.
+const CLAIM_MS: u64 = 1_000;
+const NS_PER_MS: u64 = 1_000_000;
 
 /// How long a device may take to recover from a reset, and from being given an address
 /// (USB 2.0, 7.1.7.5 and 9.2.6.3).
@@ -439,6 +448,16 @@ impl Gate {
     }
 
     #[cfg(test)]
+    pub fn hold_for_test(&self) {
+        self.lock.hold_for_test();
+    }
+
+    #[cfg(test)]
+    pub fn release_for_test(&self) {
+        self.lock.release_for_test();
+    }
+
+    #[cfg(test)]
     pub fn is_held(&self) -> bool {
         self.lock.is_held()
     }
@@ -506,6 +525,7 @@ impl State {
         }
         let hub = self.devices[n].number;
         self.devices[n].presence = Presence::Gone;
+        self.unaddressed.take_if(|unaddressed| hub != 0 && unaddressed.hub == hub);
         self.wakes.devices |= 1 << n;
         for endpoint in &self.devices[n].endpoints {
             if let Some(pipe) = endpoint.pipe {
@@ -519,7 +539,7 @@ impl State {
 
     /// Lose what is at `port` of the hub `hub`, or at all of its ports.  Hubs are
     /// [`HUBS_MAX`] deep, and so is this.
-    fn lose_devices_behind(&mut self, hub: u32, port: Option<u8>) {
+    pub(super) fn lose_devices_behind(&mut self, hub: u32, port: Option<u8>) {
         for n in 0..DEVICES {
             let socket = self.devices[n].socket;
             if hub != 0 && socket.hub == hub && port.is_none_or(|port| socket.port == port) {
@@ -704,7 +724,7 @@ impl<H: Host> Controller<H> {
         let socket = self.state.with_leaf(|state| state.usable(id).map(|device| device.socket));
         match socket {
             Ok(Socket { hub: 0, .. }) => {}
-            Ok(socket) => return self.turn_off(socket),
+            Ok(socket) => return self.turn_off(socket, &|state| state.usable(id).is_ok()),
             Err(_) => return,
         }
         self.state.with_leaf(|state| {
@@ -722,34 +742,38 @@ impl<H: Host> Controller<H> {
         self.tell(false);
     }
 
-    /// Turn off a port, and lose what is there.  The caller has no gate but of what is behind
-    /// that hub, and not the turn.
+    /// Turn off a port, and lose what is there, if `is_meant` still says so when nobody else can
+    /// use the port: it may have been reset for another device meanwhile.  The caller has no gate
+    /// but of what is behind that hub, and not the turn.
     ///
     /// If the port isn't one of the root hub, its hub is asked.  One that doesn't do it is
     /// given up, and has its own port turned off.
-    fn turn_off(&self, socket: Socket) {
+    fn turn_off(&self, socket: Socket, is_meant: &dyn Fn(&mut State) -> bool) {
         let Socket { hub, port } = socket;
         if hub == 0 {
             self.state.with_leaf(|state| {
-                let portsc = self.look_at_port(state, port);
-                self.disable_port(state, port, portsc);
+                if is_meant(state) {
+                    let portsc = self.look_at_port(state, port);
+                    self.disable_port(state, port, portsc);
+                }
             });
         } else {
             let _ = self.with_gate(Wait::Uninterrupted, hub, |id| {
-                let setup = Setup::clear_port_feature(port, PortFeature::Enable);
-                let result = self.transfer(id, setup, Data::ToDevice(&[]));
-                if result.is_err() {
+                if !self.state.with_leaf(|state| is_meant(state)) {
+                    return Ok(());
+                }
+                if self.ask_hub(id, Setup::clear_port_feature(port, PortFeature::Enable)).is_err() {
                     self.lose(id);
+                    return Ok(());
                 }
-                result
-            });
-            self.state.with_leaf(|state| {
-                state.lose_devices_behind(hub, Some(port));
-                if state.unaddressed == Some(socket) {
-                    state.unaddressed = None;
-                }
+                self.state.with_leaf(|state| {
+                    state.lose_devices_behind(hub, Some(port));
+                    state.unaddressed.take_if(|unaddressed| *unaddressed == socket);
+                });
+                Ok(())
             });
         }
+        self.unclaimed.wakeup();
         self.tell(false);
     }
 
@@ -758,8 +782,50 @@ impl<H: Host> Controller<H> {
     pub(super) fn turn_off_unaddressed(&self, but: Option<Socket>) {
         let socket = self.state.with_leaf(|state| state.unaddressed);
         if let Some(socket) = socket.filter(|socket| Some(*socket) != but) {
-            self.turn_off(socket);
+            self.turn_off(socket, &|state| state.unaddressed == Some(socket));
         }
+    }
+
+    /// Do a request of the driver's own, or one that others wait for, with the hub `id`, whose
+    /// gate the caller has.  A hub that lets the time for it pass is given up at once, so that
+    /// nobody waits for it a second time.
+    fn ask_hub(&self, id: Id, setup: Setup) -> Result<usize> {
+        let start = monotonic_ns();
+        let result = self.transfer(id, setup, Data::ToDevice(&[]));
+        if result.is_err() && monotonic_ns() - start >= HUB_LIMIT_MS * NS_PER_MS {
+            self.lose(id);
+        }
+        result
+    }
+
+    /// Do `reset`, which resets a port of the hub `hub`, or of the root hub if that is 0.
+    ///
+    /// Only one device may answer without an address, so a reset ends the chance of the one
+    /// before to get one.  It waits for that if the last was at another hub, whose program is
+    /// about to add the device, but no longer than [`CLAIM_MS`], as the program may have
+    /// ended.  A program that goes on to another port of its own hub has given up the last.
+    pub(super) fn reset_in_turn<R>(&self, hub: u32, reset: impl FnOnce() -> R) -> R {
+        self.state.with_leaf(|state| _ = state.claim.take_if(|claim| claim.hub == hub));
+        self.resets.with(|_| {
+            let is_free = |state: &State| !self.is_claimed(state);
+            self.sleep_until(&self.unclaimed, CLAIM_MS, is_free);
+            self.fresh.with(|_| reset())
+        })
+    }
+
+    /// Whether the device at the port that was reset last may still get its address.
+    fn is_claimed(&self, state: &State) -> bool {
+        let Some(socket) = state.claim else {
+            return false;
+        };
+        let is_waiting = if socket.hub == 0 {
+            let portsc = self.host.read32(self.portsc(socket.port));
+            let is_on = portsc != NO_ANSWER && portsc & PORTSC_ENABLED != 0;
+            is_on && !state.has_address_at(socket.port)
+        } else {
+            state.unaddressed == Some(socket)
+        };
+        is_waiting && state.failure.is_none()
     }
 
     /// Do the request `setup`, which has the hub `hub` reset its port `port`.
@@ -770,20 +836,24 @@ impl<H: Host> Controller<H> {
     /// and if it hasn't, the port is turned off, as it may have.
     fn reset_behind(&self, hub: u32, port: u8, setup: Setup) -> Result<usize> {
         let socket = Socket { hub, port };
-        self.fresh.with(|_| {
-            self.state.with_leaf(|state| state.place_at(socket, Speed::Low).map(|_| ()))?;
+        self.state.with_leaf(|state| state.place_at(socket, Speed::Low).map(|_| ()))?;
+        self.reset_in_turn(hub, || {
             self.turn_off_unaddressed(Some(socket));
             self.state.with_leaf(|state| self.disable_unaddressed(state, None));
             self.tell(false);
-            let result = self.with_gate(Wait::Interruptible, hub, |id| {
+            let result = self.with_gate(Wait::Uninterrupted, hub, |id| {
                 self.state.with_leaf(|state| state.unaddressed = Some(socket));
-                self.transfer(id, setup, Data::ToDevice(&[]))
+                let result = self.ask_hub(id, setup);
+                if result.is_ok() {
+                    self.state.with_leaf(|state| {
+                        state.lose_devices_behind(hub, Some(port));
+                        state.claim = Some(socket);
+                    });
+                    self.tell(false);
+                }
+                result
             });
-            if result.is_ok() {
-                self.state.with_leaf(|state| state.lose_devices_behind(hub, Some(port)));
-                self.tell(false);
-                self.let_go(Gone::New);
-            } else {
+            if result.is_err() {
                 self.turn_off_unaddressed(None);
             }
             result
@@ -796,17 +866,23 @@ impl<H: Host> Controller<H> {
     /// A new configuration or setting starts the hub anew, without its ports.
     fn follow_hub(&self, id: Id, setup: Setup, answer: &[u8]) {
         let is = |feature: PortFeature| setup.value == feature as u16;
-        let gone = match (setup.request_type, setup.request) {
-            SET_CONFIGURATION | SET_INTERFACE => None,
-            CLEAR_PORT_FEATURE if is(PortFeature::Enable) || is(PortFeature::Power) => {
-                Some(setup.index as u8)
-            }
-            GET_PORT_STATUS if PortStatus::parse(answer).is_ok_and(has_lost_its_device) => {
-                Some(setup.index as u8)
+        let port = Some(setup.index as u8);
+        let status = PortStatus::parse(answer);
+        let (gone, is_off) = match (setup.request_type, setup.request) {
+            SET_CONFIGURATION | SET_INTERFACE => (None, true),
+            CLEAR_PORT_FEATURE if is(PortFeature::Enable) || is(PortFeature::Power) => (port, true),
+            GET_PORT_STATUS if status.is_ok_and(has_lost_its_device) => {
+                (port, status.is_ok_and(|status| !status.is_connected()))
             }
             _ => return,
         };
-        self.state.with_leaf(|state| state.lose_devices_behind(id.number, gone));
+        self.state.with_leaf(|state| {
+            state.lose_devices_behind(id.number, gone);
+            state.unaddressed.take_if(|Socket { hub, port }| {
+                is_off && *hub == id.number && gone.is_none_or(|gone| gone == *port)
+            });
+        });
+        self.unclaimed.wakeup();
         self.tell(false);
     }
 
@@ -818,9 +894,8 @@ impl<H: Host> Controller<H> {
         if let Some(translator) = place.translator {
             let port = if translator.is_one_of_many { translator.port } else { 1 };
             let setup = Setup::clear_translator(address, port);
-            let _ = self.with_gate(Wait::Uninterrupted, translator.hub, |id| {
-                self.transfer(id, setup, Data::ToDevice(&[]))
-            });
+            let _ =
+                self.with_gate(Wait::Uninterrupted, translator.hub, |id| self.ask_hub(id, setup));
         }
     }
 
@@ -986,7 +1061,7 @@ impl<H: Host> Controller<H> {
             self.let_go(Gone::All);
         }
         let number = bus::new_number()?;
-        let (id, place) = self.fresh.with(|_| {
+        let added = self.fresh.with(|_| {
             let reserved = self.state.with_leaf(|state| {
                 state.check()?;
                 let portsc = self.look_at_port(state, place.port);
@@ -1011,7 +1086,9 @@ impl<H: Host> Controller<H> {
             self.tell(false);
             let (id, place) = reserved?;
             self.add_or_lose(id, || self.add(id, place)).map(|()| (id, place))
-        })?;
+        });
+        self.unclaimed.wakeup();
+        let (id, place) = added?;
         self.add_or_lose(id, || {
             sleep_ms_uninterrupted(ADDRESS_RECOVERY_MS);
             self.find_packet_size(id, place)?;
@@ -1139,9 +1216,9 @@ impl<H: Host> Controller<H> {
     /// Do a control transfer with the device `id`, whose gate the caller has, and return how
     /// many bytes of data were moved.
     ///
-    /// It isn't interrupted, but bounded.  The controller itself waits for ever for a device
-    /// that says it isn't ready, so a transfer whose time is up is taken off the ring.  Only
-    /// then is the room of its data used again.
+    /// It isn't interrupted, but bounded, and more tightly for a hub, as others wait for that.
+    /// The controller itself waits for ever for a device that says it isn't ready, so a transfer
+    /// whose time is up is taken off the ring.  Only then is the room of its data used again.
     fn transfer(&self, id: Id, setup: Setup, mut data: Data<'_>) -> Result<usize> {
         let room = device_memory(id.n) + DATA;
         let (len, sends) = match &data {
@@ -1186,7 +1263,8 @@ impl<H: Host> Controller<H> {
             };
             device.transfer = Some(Transfer { setup, data, status, len, left: 0, result: None });
             self.ring_doorbell(device.slot, CONTROL);
-            Ok(u64::from(device.limit_ms))
+            let limit_ms = u64::from(device.limit_ms);
+            Ok(if device.hub.is_some() { limit_ms.min(HUB_LIMIT_MS) } else { limit_ms })
         })?;
         self.sleep_until(&self.gates[id.n].done, limit_ms, |state| {
             let device = &state.devices[id.n];
@@ -1524,9 +1602,7 @@ impl<H: Host + Sync> Bus for Controller<H> {
             let result = self.add_at(socket, speed);
             if result.is_err_and(|err| err != ERR_INUSE) {
                 self.fresh.with(|_| {
-                    if self.state.with_leaf(|state| state.unaddressed == Some(socket)) {
-                        self.turn_off(socket);
-                    }
+                    self.turn_off(socket, &|state| state.unaddressed == Some(socket));
                 });
             }
             return result;
@@ -1550,10 +1626,10 @@ impl<H: Host + Sync> Bus for Controller<H> {
     /// The port is disabled first, so that nothing answers any more at an address that the
     /// controller may give to another device.
     fn detach(&self, number: u32) -> Result<()> {
-        let socket = self
+        let (id, socket) = self
             .state
-            .with_leaf(|state| state.id_of(number).map(|id| state.devices[id.n].socket))?;
-        self.turn_off(socket);
+            .with_leaf(|state| state.id_of(number).map(|id| (id, state.devices[id.n].socket)))?;
+        self.turn_off(socket, &|state| state.usable(id).is_ok());
         self.let_go(Gone::New);
         Ok(())
     }
@@ -1587,7 +1663,7 @@ impl<H: Host + Sync> Bus for Controller<H> {
             check(completion?)?;
             self.state.with_leaf(|state| state.usable(id).map(|device| device.hub = Some(hub)))
         };
-        self.fresh.with(|_| self.with_gate(Wait::Interruptible, number, set))
+        self.with_gate(Wait::Uninterrupted, number, set)
     }
 
     fn device(&self, n: usize) -> Option<DeviceInfo> {
@@ -1759,7 +1835,8 @@ impl<H: Host + Sync> Bus for Controller<H> {
     /// SET_ADDRESS is the controller's to send.  A new configuration has the device's
     /// endpoints start anew, so none may be open.  CLEAR_FEATURE has one do so of which the
     /// controller must be told, which [`Bus::clear_halt`] does.  The reset of a hub's port is
-    /// only for a hub that the driver knows as one.
+    /// only for a hub that the driver knows as one.  The driver itself sends such a hub requests,
+    /// so a note that comes while this one waits for them doesn't fail it.
     fn control(&self, number: u32, setup: Setup, mut data: Data<'_>) -> Result<usize> {
         let request = (setup.request_type, setup.request);
         if request == SET_ADDRESS {
@@ -1769,7 +1846,11 @@ impl<H: Host + Sync> Bus for Controller<H> {
             let port = u8::try_from(setup.index).map_err(|_| ERR_BADREQUEST)?;
             return self.reset_behind(number, port, setup);
         }
-        self.with_gate(Wait::Interruptible, number, |id| {
+        let is_hub = self.state.with_leaf(|state| {
+            state.id_of(number).is_ok_and(|id| state.devices[id.n].hub.is_some())
+        });
+        let wait = if is_hub { Wait::Uninterrupted } else { Wait::Interruptible };
+        self.with_gate(wait, number, |id| {
             let is_hub = self.state.with_leaf(|state| {
                 let device = state.usable(id)?;
                 if request == SET_CONFIGURATION && device.endpoints.iter().any(|end| end.is_open) {

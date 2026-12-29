@@ -5,12 +5,12 @@ use std::vec::Vec;
 
 use super::devices::{
     FULL, HIGH, LOW, Machine, again, as_other, ask, at_root, at_switch, count_up, every, get, keys,
-    open, put, read, use_device,
+    open, read, use_device,
 };
 use super::model::{Gadget, Report, Slot, SlotState, Stage};
 use super::*;
 use crate::chan::ERR_INUSE;
-use crate::dev::{ERR_BADARG, ERR_INTERRUPTED};
+use crate::dev::ERR_BADARG;
 use crate::proc::kill_for_test;
 use crate::usb::xhci::device::Gone;
 use crate::usb::{
@@ -682,19 +682,229 @@ fn is_gate_held(driver: &Driver) -> bool {
     driver.gates.iter().any(|gate| gate.is_held())
 }
 
-/// A process waits for the reset of a hub's port while another adds a device at the root, and is
-/// killed.  It has reset nothing.
+/// A process is killed while it waits for a hub that another uses.  What it asked for is done all
+/// the same, as a note must not fail it either.
 #[test]
-fn a_reset_behind_a_hub_can_be_interrupted() {
+fn a_note_fails_no_request_to_a_hub() {
+    let (machine, hub) = with_hub(HIGH);
+    let socket = Socket { hub, port: 1 };
+    let old = add(&machine, 1, LOW, socket);
+    let n = (0..).find(|n| machine.driver.device(*n).is_some_and(|d| d.number == hub)).unwrap();
+    for resets in [false, true] {
+        machine.driver.gates[n].hold_for_test();
+        let driver = Arc::clone(&machine.driver);
+        let end = NOW_MS.get() + 20;
+        let more = move |now| {
+            if now == end {
+                driver.gates[n].release_for_test();
+            }
+        };
+        kill_for_test(A);
+        let result = machine.run_with(more, |driver| {
+            if resets { reset(driver, socket) } else { look(driver, socket).map(|_| ()) }
+        });
+        again();
+        assert_eq!(result, Ok(()));
+        assert_eq!(machine.driver.find(old).is_some(), !resets);
+    }
+    let number = machine.run(|driver| attach(driver, socket)).unwrap();
+    assert_eq!(machine.get(number, 9), Ok(count_up(9)));
+    machine.finish();
+}
+
+/// The port that was reset last is left alone until its device has an address, whoever wants to
+/// reset one at another hub.
+#[test]
+fn a_reset_waits_for_the_device_before_it() {
+    let (machine, hub) = with_hub(HIGH);
+    let second = add_hub(&machine, 4, FULL, Socket { hub, port: 4 }, false);
+    machine.device.plug(2, device(FULL));
+    machine.device.plug_at(1, 1, device(LOW));
+    machine.device.plug_at(1, 0x14, device(FULL));
+    let b = kproc("b", |_| {}, 0);
+    let sockets = [at_root(2), Socket { hub, port: 1 }, Socket { hub: second, port: 1 }];
+    for first in sockets {
+        for next in sockets.into_iter().filter(|next| *next != first) {
+            for is_late in [false, true] {
+                machine
+                    .run(|driver| look(driver, first).and_then(|_| reset(driver, first)))
+                    .unwrap();
+                let speed = machine.run(|driver| look(driver, first)).unwrap().speed().unwrap();
+                let start = NOW_MS.get();
+                let added = Rc::new(Cell::new(None));
+                let (its_added, device) = (Rc::clone(&added), Arc::clone(&machine.device));
+                let driver = Arc::clone(&machine.driver);
+                let more = move |now: u64| {
+                    if now == start + 200 && !is_late {
+                        let add =
+                            || during(&device, &driver, |_| {}, || driver.attach(first, speed));
+                        its_added.set(Some(as_other(b, add)));
+                    }
+                };
+                let result = machine.run_with(more, |driver| attach(driver, next));
+                let took = NOW_MS.get() - start;
+                let number = result.unwrap();
+                if is_late {
+                    assert!((1000..1200).contains(&took), "{first:?} {next:?}: {took}");
+                    let late = machine.run(|driver| driver.attach(first, speed));
+                    assert_eq!(late, Err(ERR_PORT));
+                } else {
+                    assert!((200..400).contains(&took), "{first:?} {next:?}: {took}");
+                    let added = added.get().unwrap().unwrap();
+                    assert_eq!(machine.get(added, 9), Ok(count_up(9)));
+                    machine.run(|driver| driver.detach(added)).unwrap();
+                }
+                assert_eq!(machine.get(number, 9), Ok(count_up(9)));
+                machine.run(|driver| driver.detach(number)).unwrap();
+            }
+        }
+    }
+    machine.finish();
+}
+
+/// A reset waits no longer for a device whose port was turned off, which has gone, or whose
+/// program goes on to the next port of its hub.
+#[test]
+fn a_reset_waits_for_nobody_who_is_gone() {
+    for way in 0..6 {
+        let (machine, hub) = with_hub(HIGH);
+        machine.device.plug(2, device(FULL));
+        machine.device.plug_at(1, 1, device(LOW));
+        machine.device.plug_at(1, 2, device(LOW));
+        let behind = |port| Socket { hub, port };
+        let (first, next) = match way {
+            0 | 1 => (at_root(2), behind(1)),
+            2..=4 => (behind(1), at_root(2)),
+            _ => (behind(1), behind(2)),
+        };
+        machine.run(|driver| look(driver, next)).unwrap();
+        machine.run(|driver| look(driver, first).and_then(|_| reset(driver, first))).unwrap();
+        machine.run(|driver| look(driver, first)).unwrap();
+        let off = Setup::clear_port_feature(1, PortFeature::Enable);
+        match way {
+            0 => _ = machine.device.unplug(2, true),
+            1 => machine.driver.clear_port_feature(2, PortFeature::Enable as u16).unwrap(),
+            2 => machine.run(|driver| send(driver, hub, off)).unwrap(),
+            3 => {
+                machine.device.unplug_at(1, 1, true);
+                machine.run(|driver| look(driver, first)).unwrap();
+            }
+            4 => machine.run(|driver| driver.detach(hub)).unwrap(),
+            _ => {}
+        }
+        let start = NOW_MS.get();
+        machine.run(|driver| reset(driver, next)).unwrap();
+        assert!(NOW_MS.get() - start < 100, "{way}: {}", NOW_MS.get() - start);
+        machine.run(|driver| look(driver, next)).unwrap();
+        machine.finish();
+    }
+}
+
+/// Without a hub a reset waits for nobody.
+#[test]
+fn a_root_port_waits_for_no_other() {
+    let machine = Machine::new(|inner| inner.portsc[0] = 0x2a0);
+    for port in [1, 2] {
+        machine.device.plug(port, device(FULL));
+        machine.run(|driver| look(driver, at_root(port as u8))).unwrap();
+    }
+    for port in [1, 2, 1] {
+        let start = NOW_MS.get();
+        machine.run(|driver| reset(driver, at_root(port))).unwrap();
+        assert_eq!(NOW_MS.get() - start, 50, "{port}");
+    }
+    assert_eq!(machine.device.inner().bus.root_resets, 3);
+    machine.finish();
+}
+
+/// Hubs that don't answer keep others from resetting a port for a short time only, however many
+/// are behind one another.
+#[test]
+fn a_silent_hub_holds_up_others_for_a_short_time() {
+    for depth in 1..=5usize {
+        for silent in (1..=depth).map(|first| first..=depth).chain((1..depth).map(|n| n..=n)) {
+            let machine = Machine::new(|inner| {
+                (inner.portsc[0], inner.params1) = (0x2a0, inner.params1 & !0xff | 16);
+            });
+            let (mut socket, mut route) = (at_root(1), 0);
+            for n in 0..depth {
+                let speed = if n == 0 { HIGH } else { FULL };
+                let hub = add_hub(&machine, route, speed, socket, false);
+                (socket, route) = (Socket { hub, port: 2 }, route | 2 << (4 * n));
+            }
+            machine.device.plug_at(1, route, device(LOW));
+            machine.run(|driver| look(driver, socket)).unwrap();
+            for n in silent.clone() {
+                let route = route & ((1 << (4 * (n - 1))) - 1);
+                machine.device.with_gadget_at(1, route, |gadget| gadget.is_silent = true);
+            }
+            let held = Rc::new(Cell::new(0));
+            let (its_held, driver) = (Rc::clone(&held), Arc::clone(&machine.driver));
+            let more = move |_| {
+                if driver.fresh.is_held() {
+                    its_held.set(its_held.get() + TICK_MS);
+                }
+            };
+            let _ = machine.run_with(more, |driver| reset(driver, socket));
+            assert!(held.get() <= 600 * silent.count() as u64, "{depth}: {}", held.get());
+            machine.finish();
+        }
+    }
+}
+
+/// A hub says that it can't reset a port, and has.  The port is turned off, and the hub stays.
+#[test]
+fn a_port_is_off_after_a_reset_that_failed() {
     let (machine, hub) = with_hub(HIGH);
     machine.device.plug_at(1, 1, device(LOW));
-    kill_for_test(A);
+    machine.run(|driver| look(driver, Socket { hub, port: 1 })).unwrap();
+    machine.device.with_gadget(1, |gadget| gadget.hub_mut().denies_resets = true);
     let result = machine.run(|driver| reset(driver, Socket { hub, port: 1 }));
-    again();
-    assert!(matches!(result, Ok(()) | Err(ERR_INTERRUPTED)), "{result:?}");
-    let number = machine.run(|driver| attach(driver, Socket { hub, port: 1 })).unwrap();
-    assert_eq!(machine.run(|driver| ask(driver, number, get(3))), Ok(count_up(3)));
-    machine.run(|driver| driver.control(number, put(0), NOTHING)).unwrap();
+    assert_eq!(result, Err(ERR_STALLED));
+    let status = machine.device.with_gadget(1, |gadget| gadget.hub_mut().ports[0].status);
+    assert_eq!(status & (1 << 1 | 1 << 4), 0);
+    assert!(machine.driver.find(hub).is_some());
+    machine.finish();
+}
+
+/// A fast device can't be behind a slow hub, whatever the program says, and its port is turned
+/// off, also when there is no room for it.
+#[test]
+fn a_device_that_is_not_added_has_its_port_turned_off() {
+    let (machine, hub) = with_hub(FULL);
+    let socket = Socket { hub, port: 1 };
+    machine.device.plug_at(1, 1, device(FULL));
+    machine.run(|driver| look(driver, socket).and_then(|_| reset(driver, socket))).unwrap();
+    machine.run(|driver| look(driver, socket)).unwrap();
+    assert_eq!(machine.run(|driver| driver.attach(socket, Speed::High)), Err(ERR_PORT));
+    let status = machine.device.with_gadget(1, |gadget| gadget.hub_mut().ports[0].status);
+    assert_eq!(status & (1 << 1 | 1 << 4), 0);
+    let number = machine.run(|driver| attach(driver, socket)).unwrap();
+    assert_eq!(machine.get(number, 9), Ok(count_up(9)));
+    machine.finish();
+}
+
+/// A device is let go while its hub is busy, and meanwhile its port was reset for the next one,
+/// which is left alone.
+#[test]
+fn a_late_turn_off_spares_the_next_device() {
+    let (machine, hub) = with_hub(HIGH);
+    let socket = Socket { hub, port: 1 };
+    let old = add(&machine, 1, LOW, socket);
+    let n = (0..).find(|n| machine.driver.device(*n).is_some_and(|d| d.number == hub)).unwrap();
+    machine.driver.gates[n].hold_for_test();
+    let driver = Arc::clone(&machine.driver);
+    let end = NOW_MS.get() + 20;
+    let more = move |now| {
+        if now == end {
+            driver.state.with_leaf(|state| state.lose_devices_behind(hub, Some(1)));
+            driver.gates[n].release_for_test();
+        }
+    };
+    machine.run_with(more, |driver| driver.detach(old)).unwrap();
+    let status = machine.device.with_gadget(1, |gadget| gadget.hub_mut().ports[0].status);
+    assert_ne!(status & 1 << 1, 0, "the port was turned off");
+    machine.run(|driver| attach(driver, socket)).unwrap();
     machine.finish();
 }
 

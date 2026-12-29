@@ -99,11 +99,17 @@
 //! `hub`, and powers the ports.  Then for each device it sends the port's reset, waits until the
 //! port's status says that this is over, and says `newdev` at the hub.  A reset is refused
 //! before `hub`, as the kernel has to know of it: it turns off any port of any hub that was
-//! reset and had no `newdev` since, and `newdev` fails at a port that is off.
+//! reset and had no `newdev` since, and `newdev` fails at a port that is off.  So that the
+//! programs of several hubs don't do that to one another, a reset at another hub waits for the
+//! `newdev`, for up to a second.
+//!
+//! A hub has half a second for a request, whatever the limit of its endpoint 0 is, as others may
+//! wait for it.  A program had better send one that failed once more, as nothing behind a hub
+//! outlasts its program.
 //!
 //! The kernel sends a hub two requests by itself.  It turns off the port of a device that it
-//! lets go, and gives up a hub that doesn't do that.  And after a transfer that failed it has
-//! the translator of a fast hub forget it.
+//! lets go, and gives up a hub that doesn't do that or doesn't answer.  And after a transfer that
+//! failed it has the translator of a fast hub forget it.
 //!
 //! What is behind a hub goes when the hub does.  A single device goes when its port is reset or
 //! turned off, or when a program reads the port's status and that says that the device was

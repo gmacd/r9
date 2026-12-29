@@ -126,6 +126,11 @@ reset, 8 powered, 9 low speed, 10 high speed (neither: full); changes 0 connecti
 1 enable, 2 suspend, 3 over-current, 4 reset. Clearing C_x acknowledges change x. The
 speed means something only while the port is enabled.
 
+**Too much current** (11.12.5): the hub switches the affected ports off. One that notices it for
+all ports together switches all off, and says so only in its own status: neither the state nor the
+change is set at a port. The host waits until the state is 0, powers the ports, and sets up anew
+what is there.
+
 **Status change endpoint** (11.12.4): a bitmap in whole bytes; bit 0 the hub, bit n port n.
 
 **Beginning** (11.13, 11.23.1): at most 5 hubs are between the host and a device (4.1.1). The

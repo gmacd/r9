@@ -12,6 +12,8 @@
 //!
 //! - The turn of an open interrupt endpoint, and that of the root hub's changes, are
 //!   sleeping locks held by the process that reads or writes there.
+//! - `resets` is a sleeping lock, which a reset of any port waits its turn at.  Who has it waits a
+//!   bounded time at `unclaimed` for the device at the port that was reset last.
 //! - `fresh` is a sleeping lock, held to reset a port and to give a device its address, since
 //!   only one device on the whole bus may answer without one (4.5.3).  A hub is asked for the
 //!   reset of its port under it, and for that of another port to be turned off.
@@ -35,7 +37,12 @@
 //!
 //! No transfer is waited for under `turn`, so a device that doesn't answer holds up only who
 //! uses that device.  A hub that doesn't holds up who uses it or gives up what is behind it, and
-//! under `fresh` who resets a port or adds a device, for as long as its requests may take.
+//! under `fresh` who resets a port or adds a device.  So its requests have a short limit, and it
+//! is given up after the first of the driver's own that exceeds that.
+//!
+//! `fresh` is free between a reset and the message that adds the device, which is up to a program.
+//! A reset at another hub would turn off the port that was just reset, so it waits for that
+//! message, holding `resets` only, and no longer than the program may reasonably take.
 //!
 //! # A wait that nothing interrupts
 //!
@@ -330,6 +337,9 @@ pub(super) struct State {
     /// The port of a hub that was reset last, if the device there has no address.  Such a root
     /// port is known by its register.
     pub unaddressed: Option<Socket>,
+
+    /// The port that was reset last, at any hub, unless its program has gone on to another.
+    pub claim: Option<Socket>,
     pub devices: Box<[Device]>,
     pub pipes: Box<[Pipe]>,
     pub counts: Counts,
@@ -486,6 +496,8 @@ pub struct Controller<H> {
 
     /// The reserved bits of IMAN, which a write has to keep.
     iman_kept: u32,
+    pub(super) resets: QLock<()>,
+    pub(super) unclaimed: Rendez,
     pub(super) fresh: QLock<()>,
     pub(super) turn: QLock<()>,
     pub(super) state: IrqLock<State>,
@@ -564,6 +576,7 @@ impl<H: Host> Controller<H> {
             pending: Pending::None,
             hub: Hub::new(),
             unaddressed: None,
+            claim: None,
             devices: (0..DEVICES).map(|_| Device::new()).collect(),
             pipes: (0..PIPES).map(|_| Pipe::new()).collect(),
             wakes: Wakes::default(),
@@ -580,6 +593,8 @@ impl<H: Host> Controller<H> {
             limits,
             usb2_ports,
             iman_kept,
+            resets: QLock::new(()),
+            unclaimed: Rendez::new(),
             fresh: QLock::new(()),
             turn: QLock::new(()),
             state: IrqLock::new("xhci", state),

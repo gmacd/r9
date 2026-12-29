@@ -188,8 +188,9 @@ fn a_controller_can_be_stopped_with_devices() {
     let number = machine.attach(1).unwrap();
     machine.open(number, keys(), 8).unwrap();
     let driver = Arc::clone(&machine.driver);
+    let start = NOW_MS.get();
     let stop = move |now| {
-        if now == 50 {
+        if now == start + 50 {
             driver.stop("not wanted");
             driver.stop("again");
         }
@@ -318,8 +319,9 @@ fn a_silent_device_holds_up_no_other() {
     let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
     let done = Rc::new(Cell::new(false));
     let its_done = Rc::clone(&done);
+    let start = NOW_MS.get();
     let more = move |now: u64| {
-        if now == 50 {
+        if now == start + 50 {
             let answer =
                 as_other(b, || during(&device, &driver, |_| {}, || ask(&driver, other, get(9))));
             its_done.set(answer == Ok(count_up(9)));
@@ -1058,8 +1060,9 @@ fn a_write_does_not_wait_for_what_was_taken_away() {
     machine.device.with_gadget(1, |gadget| gadget.is_silent = true);
     let b = kproc("b", |_| {}, 0);
     let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
+    let start = NOW_MS.get();
     let more = move |now: u64| {
-        if now == 50 {
+        if now == start + 50 {
             device.with_gadget(1, |gadget| {
                 (gadget.is_silent, gadget.halted) = (false, std::vec![2]);
             });
