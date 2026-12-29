@@ -101,9 +101,10 @@
 //! before `hub`, as the kernel has to know of it: it turns off any port of any hub that was
 //! reset and had no `newdev` since, and `newdev` fails at a port that is off.  So that the
 //! programs of several hubs don't do that to one another, a reset at another hub waits for the
-//! `newdev`, for up to a second.
+//! `newdev`, for up to a second.  A `newdev` whose device takes no address holds up the resets and
+//! `newdev`s at all hubs for about 5 s.
 //!
-//! A hub has half a second for a request, whatever the limit of its endpoint 0 is, as others may
+//! A hub has 600 ms for a request, whatever the limit of its endpoint 0 is, as others may
 //! wait for it.  A program had better send one that failed once more, as nothing behind a hub
 //! outlasts its program.
 //!

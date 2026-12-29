@@ -366,6 +366,8 @@ fn hub_and_port_status() {
     assert!(plugged.is_connected() && plugged.is_powered() && !plugged.is_enabled());
     assert_eq!(plugged.speed(), None);
     assert_eq!(plugged.changes().collect::<Vec<_>>(), [PortFeature::ConnectionChange]);
+    assert!(port("01 00 00 00").is_powered(), "a connected port has power");
+    assert!(port("00 01 00 00").is_powered() && !port("00 00 00 00").is_powered());
     let ready = port("03 03 10 00");
     assert_eq!(ready.speed(), Some(Speed::Low));
     assert_eq!(ready.changes().collect::<Vec<_>>(), [PortFeature::ResetChange]);

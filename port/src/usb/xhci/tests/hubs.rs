@@ -846,10 +846,20 @@ fn a_silent_hub_holds_up_others_for_a_short_time() {
                 }
             };
             let _ = machine.run_with(more, |driver| reset(driver, socket));
-            assert!(held.get() <= 600 * silent.count() as u64, "{depth}: {}", held.get());
+            assert!(held.get() <= 700 * silent.count() as u64, "{depth}: {}", held.get());
             machine.finish();
         }
     }
+}
+
+/// A hub says during a reset that nothing is connected.  The device can be added all the same.
+#[test]
+fn a_port_in_reset_may_hide_its_device() {
+    let (machine, hub) = with_hub(HIGH);
+    machine.device.with_gadget(1, |gadget| gadget.hub_mut().hides_in_reset = true);
+    let number = add(&machine, 1, LOW, Socket { hub, port: 1 });
+    assert_eq!(machine.get(number, 9), Ok(count_up(9)));
+    machine.finish();
 }
 
 /// A hub says that it can't reset a port, and has.  The port is turned off, and the hub stays.

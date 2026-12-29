@@ -95,6 +95,9 @@ pub(super) struct Hub {
 
     /// Does a reset, and says that it doesn't.
     pub denies_resets: bool,
+
+    /// Says that nothing is connected to a port in reset.
+    pub hides_in_reset: bool,
 }
 
 /// A port of a hub: its status and changes, as the hub sends them.
@@ -141,6 +144,7 @@ impl Hub {
             cleared: 0,
             keeps_ports_on: false,
             denies_resets: false,
+            hides_in_reset: false,
         }
     }
 
@@ -184,7 +188,9 @@ impl Hub {
         let port = self.ports.get_mut(usize::from(index).checked_sub(1)?)?;
         match (setup[0], setup[1], value) {
             (0xa3, 0, 0) => {
-                let status = [port.status.to_le_bytes(), port.change.to_le_bytes()].concat();
+                let is_hidden = self.hides_in_reset && port.status & IN_RESET != 0;
+                let state = port.status & !u16::from(is_hidden);
+                let status = [state.to_le_bytes(), port.change.to_le_bytes()].concat();
                 if port.status & IN_RESET != 0 {
                     port.end_reset();
                 }

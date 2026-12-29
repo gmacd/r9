@@ -38,7 +38,9 @@
 //! No transfer is waited for under `turn`, so a device that doesn't answer holds up only who
 //! uses that device.  A hub that doesn't holds up who uses it or gives up what is behind it, and
 //! under `fresh` who resets a port or adds a device.  So its requests have a short limit, and it
-//! is given up after the first of the driver's own that exceeds that.
+//! is given up after the first of the driver's own that exceeds that.  The command that gives a
+//! device its address runs under `fresh` too, so a device for which it hangs, at any hub, holds up
+//! a new one elsewhere for [`Limits::address_ms`] at each try: 5 s on the board.
 //!
 //! `fresh` is free between a reset and the message that adds the device, which is up to a program.
 //! A reset at another hub would turn off the port that was just reset, so it waits for that

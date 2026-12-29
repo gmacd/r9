@@ -143,9 +143,9 @@ const MAX_PACKET: u16 = 1024;
 const DEFAULT_PACKET: u16 = 8;
 const DEFAULT_INTERVAL: u8 = 10;
 
-/// How long a hub may take for a request.  50 ms are allowed for one without data, and for each
-/// part of others 500 (USB 2.0, 9.2.6.4).
-const HUB_LIMIT_MS: u64 = 500;
+/// How long a hub may take for a request.  500 ms are allowed for a packet of data, and 50 for the
+/// end of the request (USB 2.0, 9.2.6.4).
+const HUB_LIMIT_MS: u64 = 600;
 
 /// How long the port that was reset last is left to its program.  A hub's reset takes up to 20 ms,
 /// and `usbd` waits for up to 500.
@@ -863,7 +863,8 @@ impl<H: Host> Controller<H> {
     /// Follow what the hub `id` was asked for with `setup`, and has done, with `answer` as what
     /// it sent.
     ///
-    /// A new configuration or setting starts the hub anew, without its ports.
+    /// A new configuration or setting starts the hub anew, without its ports.  A port in reset may
+    /// say that nothing is connected.
     fn follow_hub(&self, id: Id, setup: Setup, answer: &[u8]) {
         let is = |feature: PortFeature| setup.value == feature as u16;
         let port = Some(setup.index as u8);
@@ -872,7 +873,8 @@ impl<H: Host> Controller<H> {
             SET_CONFIGURATION | SET_INTERFACE => (None, true),
             CLEAR_PORT_FEATURE if is(PortFeature::Enable) || is(PortFeature::Power) => (port, true),
             GET_PORT_STATUS if status.is_ok_and(has_lost_its_device) => {
-                (port, status.is_ok_and(|status| !status.is_connected()))
+                let is_off = |now: PortStatus| !now.is_connected() && !now.is_in_reset();
+                (port, status.is_ok_and(is_off))
             }
             _ => return,
         };
