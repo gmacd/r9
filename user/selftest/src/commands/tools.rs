@@ -9,6 +9,8 @@ pub fn check() {
     check_sleep();
     check_tee();
     check_touch();
+    check_sort();
+    check_uniq();
     check_basename();
     check_pwd();
     check_lc();
@@ -197,6 +199,132 @@ fn check_touch() {
     expect(is_gone("none"), "touch made a file when it was used wrongly");
     leave("/tmp/touch");
     libr9::println!("touch: ok");
+}
+
+/// The files that `sort` reads and writes, and what it refuses.  The order is tested with the
+/// `sort` crate.
+fn check_sort() {
+    enter("/tmp/sort");
+    let sort = |args: &[&str], input: &[u8]| capture("/boot/bin/sort", args, input);
+    make_file("a", b"b 2\na 10\n\nb 2", 0o644);
+    make_file("b", b"c 1\nB 3\n", 0o644);
+    make_file("empty", b"", 0o644);
+    for (args, output) in [
+        (&["a", "empty", "b"][..], "\nB 3\na 10\nb 2\nb 2\nc 1\n"),
+        (&["-u", "-fr", "+0", "-1", "a", "b"], "c 1\nb 2\na 10\n\n"),
+        (&["-t ", "-k2n", "b", "a"], "\nc 1\nb 2\nb 2\nB 3\na 10\n"),
+        (&["-c", "-k2,2n", "b"], ""),
+        (&["empty"], ""),
+    ] {
+        prints("sort", args, output);
+    }
+    let long = "x".repeat(20_000);
+    sort(&[], format!("{long}y\n{long}").as_bytes()).expect_ok(&format!("{long}\n{long}y\n"));
+    sort(&[], b"").expect_ok("");
+
+    works("sort", &["-o", "new", "b"]);
+    expect_file("new", b"B 3\nc 1\n", 0o666);
+    make_file("same", b"b\n\xff\na", 0o600);
+    works("sort", &["-o", "same", "same", "b"]);
+    expect_file("same", b"B 3\na\nb\nc 1\n\xff\n", 0o600);
+    works("sort", &["-o", "/dev/null", "/dev/null", "b"]);
+    fails("sort", &["-o", "b", "b", "none"], &[("none", NOT_FOUND)]);
+    expect_file("b", b"c 1\nB 3\n", 0o644);
+    make_dir("d");
+    make_file("d/a", b"2\n1\n", 0o644);
+    let bound = libr9::path_bind("a", "d/a", libr9::MREPL);
+    bound.unwrap_or_else(|err| libr9::fail("d/a", err));
+    fails("sort", &["-o", "d/a", "d/a"], &[("d/a", "another file is bound there")]);
+    unbind("d/a");
+    expect_file("a", b"b 2\na 10\n\nb 2", 0o644);
+    expect_file("d/a", b"2\n1\n", 0o644);
+    expect(is_gone("d/a.~sort") && is_gone("same.~sort"), "sort left a file");
+    check_sort_leftovers();
+    check_sort_mounts();
+
+    fails("sort", &["-c", "a"], &[("a:2", "out of order")]);
+    sort(&["-cu"], b"a\na\n").expect_error("", "sort: stdin:2: out of order\n", "out of order");
+    fails("sort", &["-k0", "a"], &[("0", "bad position")]);
+    fails("sort", &["-tab", "a"], &[("ab", "not one character")]);
+    let synopsis = "[-cmuMbdfginrw] [-t x] [-k pos1[,pos2]] [+pos1 [-pos2]] \
+                    [-o output] [-T dir] [file ...]";
+    misused("sort", synopsis, &[&["-z"], &["-o"], &["-c", "a", "b"]]);
+    leave("/tmp/sort");
+    libr9::println!("sort: ok");
+}
+
+/// What a `sort -o` that was cut short, or that has no room, leaves.
+fn check_sort_leftovers() {
+    let exists = "file already exists: remove it first";
+    make_file("f", b"2\n1\n", 0o644);
+    make_file("f.~sort", b"other", 0o644);
+    fails("sort", &["-o", "f", "f"], &[("f.~sort", exists)]);
+    expect_file("f.~sort", b"other", 0o644);
+    works("rm", &["f.~sort"]);
+    make_dir("f.~sort");
+    fails("sort", &["-o", "f", "f"], &[("f.~sort", exists)]);
+    expect_file("f", b"2\n1\n", 0o644);
+    works("rm", &["-r", "f.~sort"]);
+
+    rename("f", "f.~old");
+    fails("sort", &["-c", "-o", "f", "f"], &[("f", NOT_FOUND)]);
+    works("sort", &["-o", "f", "f"]);
+    expect_file("f", b"1\n2\n", 0o644);
+    expect(is_gone("f.~old") && is_gone("f.~sort"), "sort left a file");
+
+    make_dir("full");
+    works("ramfs", &["-m", "1", "full"]);
+    let large = "2\n1\n".repeat(150_000);
+    make_file("full/f", large.as_bytes(), 0o640);
+    fails("sort", &["-o", "full/f", "full/f"], &[("full/f.~sort", "file system full")]);
+    expect_file("full/f", large.as_bytes(), 0o640);
+    expect(is_gone("full/f.~sort"), "sort left a part of a file");
+    unbind("full");
+}
+
+/// `sort -o` where a file that is read is reached by another mount of its server, and where
+/// another file has the same number.
+fn check_sort_mounts() {
+    mount_twice();
+    make_dir("other");
+    works("ramfs", &["other"]);
+    make_file("one/f", b"2\n1\n", 0o600);
+    make_file("other/f", b"longer\n", 0o644);
+    make_file("other/g", b"", 0o644);
+    let number = |path| path_stat(path).map_or(0, |stat| stat.qid.path);
+    expect(number("one/f") == number("other/f"), "two servers gave files other numbers");
+    let bound = libr9::path_bind("other/f", "other/g", libr9::MREPL);
+    bound.unwrap_or_else(|err| libr9::fail("other/g", err));
+    works("sort", &["-o", "other/g", "one/f"]);
+    expect_file("other/f", b"1\n2\n", 0o644);
+    expect(is_gone("other/g.~sort"), "sort left a file");
+    unbind("other/g");
+
+    works("sort", &["-o", "two/f", "one/f"]);
+    expect_file("one/f", b"1\n2\n", 0o600);
+    for dir in ["one", "two", "other"] {
+        unbind(dir);
+    }
+}
+
+/// The input and output of `uniq`.  Which lines it writes is tested with the `sort` crate.
+fn check_uniq() {
+    enter("/tmp/uniq");
+    make_file("a", b"1 a\n2 a\n2 a\n\n3 b", 0o644);
+    for (args, output) in [
+        (&["a"][..], "1 a\n2 a\n\n3 b\n"),
+        (&["-c", "-1", "a"], "3\t1 a\n1\t\n1\t3 b\n"),
+        (&["-d", "+2", "a"], "1 a\n"),
+        (&["-u", "a"], "1 a\n\n3 b\n"),
+    ] {
+        prints("uniq", args, output);
+    }
+    capture("/boot/bin/uniq", &[], b"x\nx\n").expect_ok("x\n");
+    capture("/boot/bin/uniq", &[], b"").expect_ok("");
+    fails("uniq", &["none"], &[("none", NOT_FOUND)]);
+    misused("uniq", "[-udc] [-num] [+num] [file]", &[&["-z"], &["a", "b"], &["-1x"]]);
+    leave("/tmp/uniq");
+    libr9::println!("uniq: ok");
 }
 
 /// The parts of a path that `basename` prints.

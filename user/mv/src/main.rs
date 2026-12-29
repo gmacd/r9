@@ -4,6 +4,11 @@
 //! `cp -x` copies it, and is then removed; a directory does not.  A file that is
 //! there already is replaced.  A file that cannot be moved is reported and the next
 //! gets its turn.
+//!
+//! `cannot move a file onto itself` can also mean two files on two mounts that have the same
+//! number and name, when they are alike in all else, with what is in them, or while the first is
+//! being written: they may be one, which would be lost.  When they are two, removing the target
+//! gets round it.
 
 #![no_std]
 #![no_main]
@@ -26,7 +31,7 @@ extern "C" fn main() {
 fn move_file<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
     let stat = path_stat(source).map_err(|err| (source, err))?;
     let old = path_stat(dest).ok();
-    if old.as_ref().is_some_and(|old| old.is_same_file(&stat)) {
+    if old.as_ref().is_some_and(|old| libr9::may_be_one(source, &stat, dest, old)) {
         return Err((source, "cannot move a file onto itself".into()));
     }
     let (mut from, mut to) = ([0; path::PATH_MAX], [0; path::PATH_MAX]);
