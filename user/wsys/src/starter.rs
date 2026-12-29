@@ -3,7 +3,7 @@
 //! the window as the argument, or none beside all windows.
 //!
 //! Each script gets a copy of the name space, the environment and the working directory that
-//! `wsys` was started with, and the number of the press in the variable `press`, by which the
+//! `wsys` was started with, and the number of the press in the variable `wsyspress`, by which the
 //! server knows that a window for a menu is for it.  It has a note group of its own, so it
 //! outlives `wsys`, writes to the console, and reads nothing.  Nobody waits for it: it may go
 //! on for as long as a window that it made.

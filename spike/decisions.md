@@ -241,10 +241,12 @@ did since is given to it when it opens `mouse`. The 2 s that this is kept need n
 tell whether they are over, so the server looks at the clock at each. A script that is not
 there is noticed at once by the process that starts them; one that dies costs the 2 s.
 
-Each such press has a number. The script gets it in the variable `press`, `window -m` passes it on as
-`-p`, and while a press is kept only a popup with its number is made. So a script that is late does not
-take the press of the next. When none is kept, a late popup opens at the mouse, without a click. What
+Each such press has a number. The script gets it in the variable `wsyspress`, `window -m` passes it on as
+`-p`, and while a press is kept a popup with another number is refused. So a script that is late does not
+take the press of the next. One without a number, as a script that mounts it itself may make, takes the press. When none is kept, a late popup opens at the mouse, without a click. What
 is kept is dropped when `sweep` or `pick` is asked: such a script needs the mouse and no popup.
+The script of the press that was dropped may run already, so its popup is refused while the question waits.
+After that it may come: the script that asked may be the same one.
 
 ## 44. `sweep` and `pick` take the right button, and a sweep is the picture
 
