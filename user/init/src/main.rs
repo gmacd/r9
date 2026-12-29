@@ -32,9 +32,9 @@
 //! A shell that ends with `halt` ends the machine's work, and so does the note `halt` to `init`,
 //! whose pid is in the variable `init`: that is for the shells that others have started, such as
 //! those in windows.  The note can be `halt pid`.  Then that process, a shell that has something to
-//! do as it ends, has a short time for it.  `init` ends every other process, and then itself, with nothing left behind.
-//! The servers of disks come last, and have time to end by themselves, so that a disk is left in
-//! order.
+//! do as it ends, has a short time for it.  `init` ends every other process, and then itself, with
+//! nothing left behind.  The servers of disks come last, and have time to end by themselves, so
+//! that a disk is left in order.
 
 #![no_std]
 #![no_main]
