@@ -10,10 +10,11 @@
 //!   before a question, and a question before a press that is kept for a popup.
 //! - **A title or a border** that the right button goes down on moves its window.
 //! - **A title** that the left button goes down on raises its window, and moves it once the mouse
-//!   has gone [`MOVED`].  Two clicks there within [`DOUBLE_MS`] have the window fill the screen, or
-//!   go back to where it was before.
+//!   has gone [`MOVED`].  Two clicks there within [`DOUBLE_MS`], and nearer than that to each other,
+//!   have the window fill the screen, or go back to where it was before.
 //! - **An edge or a corner** goes with the left or the middle button, by which it can be held also a
-//!   little beside the window.  The window stays until the button is up.  Another button gives up.
+//!   little beside the window.  The window stays until the button is up.  Another button gives up,
+//!   and so does another size that the window gets meanwhile.
 //! - **A script**: when the middle or the right button goes down where no program reads the
 //!   mouse, a read of the private file `start` says which button, the number of the press, and
 //!   which window.  What the mouse does from the press on is kept for [`KEEP_MS`], and is
@@ -101,6 +102,28 @@ enum Grip {
     Pick(u32),
 }
 
+/// A press on the title of a window, which nothing else has followed yet.
+#[derive(Clone, Copy)]
+struct Click {
+    window: u32,
+    at: (i32, i32),
+    ms: u32,
+}
+
+impl Click {
+    /// Whether this and `last`, which was before it, are two clicks that are one.
+    fn is_second(&self, last: &Click) -> bool {
+        self.window == last.window
+            && self.ms.wrapping_sub(last.ms) < DOUBLE_MS
+            && distance(self.at, last.at) < MOVED
+    }
+}
+
+/// How far `at` is from `from`, in pixels one way.
+fn distance(at: (i32, i32), from: (i32, i32)) -> u32 {
+    at.0.abs_diff(from.0).max(at.1.abs_diff(from.1))
+}
+
 /// A window that a button holds until it is up.
 #[derive(Clone, Copy)]
 struct Hold {
@@ -159,8 +182,8 @@ pub(crate) struct Hand {
     last_press: u32,
     /// The number of the last press that was dropped for a question.
     dropped: Option<u32>,
-    /// The window whose title was clicked last, and the time of the press.
-    clicked: Option<(u32, u32)>,
+    /// The last click on a title.
+    clicked: Option<Click>,
 }
 
 impl Hand {
@@ -233,15 +256,15 @@ impl Hand {
                         && hold.button != RIGHT
                     {
                         rest = Rest::Raise(hold.window);
-                        self.clicked = hold.edges.is_none().then_some((hold.window, now.ms));
+                        let click = Click { window: hold.window, at, ms: now.ms };
+                        self.clicked = hold.edges.is_none().then_some(click);
                     }
                     self.grip = grip;
-                    if let (Some((window, ms)), Some((last, last_ms))) = (self.clicked, clicked)
-                        && window == last
-                        && ms.wrapping_sub(last_ms) < DOUBLE_MS
+                    if let (Some(click), Some(last)) = (self.clicked, clicked)
+                        && click.is_second(&last)
                     {
                         (self.grip, self.clicked) = (Grip::Spent, None);
-                        rest = Rest::Toggle(window);
+                        rest = Rest::Toggle(click.window);
                     }
                 }
                 None if self.asking.is_none() => return Rest::Windows,
@@ -269,8 +292,7 @@ impl Hand {
                 self.give_up(&mut reply);
             }
             Grip::Held(hold) => {
-                let far = at.0.abs_diff(hold.from.0).max(at.1.abs_diff(hold.from.1));
-                hold.is_moved |= far >= MOVED;
+                hold.is_moved |= distance(at, hold.from) >= MOVED;
                 let Hold { window, button, edges, offset, is_moved, is_asked, .. } = *hold;
                 let area = hold.area(desk, at);
                 if is_moved || held & !button != 0 {
@@ -413,7 +435,7 @@ impl Hand {
 
     /// The window `window` is gone or hidden.
     pub fn forget(&mut self, window: u32) {
-        self.clicked.take_if(|(clicked, _)| *clicked == window);
+        self.clicked.take_if(|click| click.window == window);
         match self.grip {
             Grip::Popup { window: id, .. }
             | Grip::Held(Hold { window: id, .. })
@@ -423,6 +445,15 @@ impl Hand {
                 self.let_go()
             }
             _ => {}
+        }
+    }
+
+    /// The window `window` has another size, so its edges are not where they were held.
+    pub fn forget_edges(&mut self, window: u32) {
+        if let Grip::Held(Hold { window: id, edges: Some(_), .. }) = self.grip
+            && id == window
+        {
+            self.let_go();
         }
     }
 

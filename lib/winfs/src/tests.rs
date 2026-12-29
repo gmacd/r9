@@ -406,7 +406,7 @@ struct World {
     held: Option<Held>,
     /// The time, the window whose title was clicked last, and when.
     ms: u32,
-    clicked: Option<(u32, u32)>,
+    clicked: Option<(u32, u32, (i32, i32))>,
     /// How often the mouse gave a window another size, and a double click did.
     pulled: usize,
     toggled: usize,
@@ -481,8 +481,11 @@ impl World {
                 self.raise(held.root);
             }
             if buttons == 1 && held.edges == [false; 4] {
-                self.clicked = Some((held.root, self.ms));
-                if last.is_some_and(|(root, ms)| root == held.root && self.ms - ms < 500) {
+                self.clicked = Some((held.root, self.ms, (x, y)));
+                let is_near = |at: (i32, i32)| (x - at.0).abs() < 4 && (y - at.1).abs() < 4;
+                if last.is_some_and(|(root, ms, at)| {
+                    root == held.root && self.ms - ms < 500 && is_near(at)
+                }) {
                     (self.held, self.clicked) = (None, None);
                     self.find(Some(held.root)).unwrap().toggle();
                     self.toggled += 1;
@@ -591,7 +594,7 @@ impl World {
 
     /// Nothing holds the window `root` any more.
     fn let_go_of(&mut self, root: u32) {
-        self.clicked.take_if(|(clicked, _)| *clicked == root);
+        self.clicked.take_if(|(clicked, ..)| *clicked == root);
         self.held.take_if(|held| held.root == root);
     }
 }
@@ -934,7 +937,11 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
             let done = client.write(model.ctl, &format!("resize {x} {y} {width} {height}"));
             assert_eq!(done.is_err(), width < 8 || height < 8);
             if done.is_ok() {
-                model.place(Rect::new(x, y, width, height), None);
+                let (rect, was) = (Rect::new(x, y, width, height), model.rect);
+                let is_same = (was.width(), was.height()) == (width, height);
+                model.place(rect, model.old.filter(|_| is_same));
+                let is_hold = |held: &mut Held| held.root == root && held.edges != [false; 4];
+                world.held.take_if(|held| !is_same && is_hold(held));
             }
         }
         8 | 9 => {

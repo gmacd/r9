@@ -197,6 +197,8 @@ struct Fid {
     /// The window that this came from the attach of, and that lives as long as such a
     /// fid does.
     owned: Option<u32>,
+    /// The number of the attach that this came from.
+    attach: u32,
     mode: Option<u8>,
     /// How often the size of the window of the file had changed when it was opened.
     sizes: u32,
@@ -221,6 +223,8 @@ pub struct Server<M: Memory> {
     fids: BTreeMap<u32, Fid>,
     msize: usize,
     has_version: bool,
+    /// The number of attaches so far.  It wraps around.
+    attaches: u32,
     /// The fid that has each window's `fb` open for writing.
     writers: BTreeMap<u32, u32>,
     /// The windows whose memory a program may have.
@@ -244,6 +248,7 @@ impl<M: Memory> Server<M> {
             fids: BTreeMap::new(),
             msize: MSIZE,
             has_version: false,
+            attaches: 0,
             writers: BTreeMap::new(),
             given: Vec::new(),
             flips: Vec::new(),
@@ -469,7 +474,10 @@ impl<M: Memory> Server<M> {
             }
             _ => return Err(ERR_SPEC),
         };
-        self.fids.insert(fid, Fid { node, owned, mode: None, sizes: 0, offset: 0, index: 0 });
+        self.attaches = self.attaches.wrapping_add(1);
+        let attach = self.attaches;
+        self.fids
+            .insert(fid, Fid { node, owned, attach, mode: None, sizes: 0, offset: 0, index: 0 });
         Ok(R::Attach { qid: node.qid() })
     }
 
@@ -540,7 +548,7 @@ impl<M: Memory> Server<M> {
     }
 
     fn open(&mut self, fid: u32, mode: u8) -> Result<R<'static>, &'static str> {
-        let Fid { node, .. } = self.closed_fid(fid)?;
+        let Fid { node, attach, .. } = self.closed_fid(fid)?;
         let mut sizes = 0;
         if let Some(id) = node.window() {
             sizes = self.desk.window(id)?.sizes;
@@ -561,7 +569,9 @@ impl<M: Memory> Server<M> {
         if let Node::File(id, Kind::Fb) = node
             && access != OREAD
         {
-            if self.writers.get(&id).is_some_and(|&writer| self.check_size(id, writer).is_ok()) {
+            if let Some(&writer) = self.writers.get(&id)
+                && (self.check_size(id, writer).is_ok() || self.fid(writer)?.attach != attach)
+            {
                 return Err(ERR_INUSE);
             }
             if self.given.contains(&id) || self.desk.window(id)?.pictures.path().is_empty() {
@@ -962,6 +972,7 @@ impl<M: Memory> Server<M> {
         if self.desk.place(id, area, old_area)? {
             self.given.retain(|&given| given != id);
             self.inputs.resize(id);
+            self.hand.forget_edges(id);
         }
         Ok(())
     }
@@ -995,6 +1006,10 @@ impl<M: Memory> Server<M> {
                 let area = Rect::checked(x, y, width, height).ok_or(ERR_BADARG)?;
                 if width.min(height) < SIDE_MIN {
                     return Err(ERR_AREA);
+                }
+                let was = self.desk.window(id)?.area;
+                if (was.width(), was.height()) == (width, height) {
+                    return self.desk.move_to(id, x, y);
                 }
                 self.place(id, area, None)
             }

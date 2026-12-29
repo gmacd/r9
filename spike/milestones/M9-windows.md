@@ -84,7 +84,7 @@ half a drawing.
 ## When a window gets another size
 
 By `resize x y width height` in `wctl`, by an edge, or by two clicks on the title. Each side is 8 pixels at least and 4096 at most, and both
-pictures take 64 MiB at most. A `resize` to the size there is only moves the window.
+pictures take 64 MiB at most. A `resize` to the size there is only moves the window, as `move` does.
 
 `wsys` gives the window new memory, with as much of the shown picture as fits at the top left and black beside it. What was opened before is
 of the old size for good, and what is opened after is of the new one:
@@ -119,6 +119,10 @@ is the old one, so no address goes away under a program that is in the middle of
 
 **Without `Pixels`**: on `window resized` open `fb` again, then `fbctl`, read the size, then `fbmem`, attach, `double`. If that says `window resized` too, start again. `fb` can be
 opened while the old one is still open, so the window doesn't show its text in between.
+
+**Who may open `fb` anew**: while the old one is open, only one of the same attach, which is the same mount: the program itself and whoever shares its name space or a copy of it.
+Any other gets `file in use`, as before the resize. `wsys` can't tell two programs of one mount apart, so of those the first to open `fb` after a resize has the window,
+and the other's `Pixels::flip` fails with `file in use`. So don't run two programs that draw in one window: before a resize the second is refused, after it either may be.
 
 **After `delete`** the files fail with `window is gone`, those opened before a resize too, and a read of `mouse` that waits ends with that. `wsys` keeps no memory for the window, so
 a program may go on for as long as it likes, and what it has attached goes with it. `Pixels::flip` gives an error then, never `Resized`.

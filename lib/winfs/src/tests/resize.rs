@@ -66,6 +66,28 @@ fn the_files_from_before_are_of_no_use_and_new_ones_are() {
     assert_eq!(client.pixel(40, 80), PAPER, "the text is not seen");
 }
 
+/// Whoever had no part in a window's program gets it no sooner than without the new size.
+#[test]
+fn only_the_same_attach_takes_a_window_again() {
+    let mut client = Client::new();
+    let [root, fb, _] = doubled(&mut client);
+    let all = client.attach("").unwrap();
+    client.put(root, "wctl", "resize 10 30 50 20").unwrap();
+    assert_eq!(client.open(all, "1/fb", ORDWR).unwrap_err(), "file in use");
+    let new = client.open(root, "fb", ORDWR).unwrap();
+    client.clunk(fb);
+    client.put(root, "wctl", "resize 10 30 60 20").unwrap();
+    assert_eq!(client.open(all, "1/fb", ORDWR).unwrap_err(), "file in use");
+    client.clunk(new);
+    let other = client.open(all, "1/fb", ORDWR).unwrap();
+    client.put(root, "wctl", "resize 10 30 50 20").unwrap();
+    assert_eq!(client.open(root, "fb", ORDWR).unwrap_err(), "file in use");
+    let again = client.attach("").unwrap();
+    assert_eq!(client.open(again, "1/fb", ORDWR).unwrap_err(), "file in use");
+    client.clunk(other);
+    client.open(root, "fb", ORDWR).unwrap();
+}
+
 /// Memory that no program has seen is good for the next one.
 #[test]
 fn opening_the_files_again_makes_no_memory() {
@@ -373,6 +395,34 @@ fn other_things_between_two_clicks_make_them_two() {
     }
 }
 
+#[test]
+fn two_clicks_that_are_apart_are_two() {
+    for (x, y, wanted) in [(33, 12, WHOLE), (34, 15, "10 30 40 20"), (30, 11, "10 30 40 20")] {
+        let mut client = Client::new();
+        let [root, _] = window(&mut client, 10);
+        click(&mut client, 30, 15, 1000);
+        click(&mut client, x, y, 1100);
+        assert_eq!(place(&mut client, root), wanted, "{x} {y}");
+    }
+}
+
+#[test]
+fn a_size_that_a_program_gives_ends_the_hold_of_an_edge() {
+    let mut client = Client::new();
+    let [root, mouse] = window(&mut client, 10);
+    drag(&mut client, &[(51, 25, 1), (61, 25, 1)]);
+    client.put(root, "wctl", "resize 10 30 70 20").unwrap();
+    client.frame();
+    assert!(!client.buffers[client.shown].0.contains(&0xffe0_4040), "the outline stays");
+    drag(&mut client, &[(71, 25, 1), (71, 25, 0)]);
+    assert_eq!(place(&mut client, root), "10 30 70 20");
+    assert_eq!(client.drain(mouse), ["r 0 0 0"]);
+    drag(&mut client, &[(81, 25, 1), (91, 25, 1)]);
+    client.put(root, "wctl", "resize 20 30 70 20").unwrap();
+    client.point(101, 25, 0);
+    assert_eq!(place(&mut client, root), "20 30 90 20", "a move ends it");
+}
+
 /// A window that fills the screen goes back to its old place after it was moved or hidden, and
 /// when it was given a size it fills the screen again and goes back to that.
 #[test]
@@ -395,6 +445,10 @@ fn a_window_goes_back_to_the_last_size_it_was_given() {
     assert_eq!(toggle(&mut client, 50, 35), "10 30 40 20");
     assert_eq!(toggle(&mut client, 30, 15), WHOLE);
     client.put(root, "wctl", "resize 20 40 50 60").unwrap();
+    assert_eq!(toggle(&mut client, 40, 25), WHOLE);
+    client.put(root, "wctl", "resize 2 26 156 92").unwrap();
+    client.put(root, "wctl", "resize 3 27 156 92").unwrap();
+    assert_eq!(toggle(&mut client, 40, 15), "20 40 50 60", "the same size is no other");
     assert_eq!(toggle(&mut client, 40, 25), WHOLE);
     drag(&mut client, &[(159, 70, 1), (149, 70, 1), (159, 70, 0)]);
     assert_eq!(toggle(&mut client, 40, 15), "20 40 50 60", "an edge that is where it was");

@@ -399,6 +399,7 @@ sender reads `notes` again, which it does only after its write to `notepg`. Othe
 a new one works. `M9-windows.md` has the rest.
 
 - `fb` can be opened anew while the old opening is there. If a program had to close it first, the window would show its text for a frame.
+  Only one of the same attach may do so. Two programs of one mount look alike to `wsys`; `M9-windows.md` has the rule for them.
 - The error stays for the old files also after somebody opened new ones, so an old program can't flip another's picture.
 - `Pixels::flip` returns `Flipped::Shown` or `Flipped::Resized`, which the compiler wants looked at. Nothing else in it is new, so a program has one way to find out.
 - `mouse` says it by an `r` in place of the `m` of the next message, or in a message of its own when there is none. `Pointer::parse` takes both letters, so
@@ -412,7 +413,8 @@ which rio, without titles, has not.
 
 - The border is 2 pixels wide, so an edge can be held up to 4 pixels beside the window too, with buttons 1 and 2 only. There the window goes before those below it. `REACH` in `lib/winfs/src/edges.rs`.
 - A corner is the last 16 pixels of an edge.
-- An outline shows the new place, and the window gets it when the button is up: each size takes new memory. Another button gives up. Moving is seen at once, as before.
+- An outline shows the new place, and the window gets it when the button is up: each size takes new memory. Another button gives up, and so does
+  another size that the window gets by `wctl` meanwhile, as the edge isn't under the mouse then. Moving is seen at once, as before.
 - With buttons 1 and 2 nothing moves before the mouse has gone 4 pixels, as a hand trembles in a click.
 - Each of these presses makes the window the current one and the highest, but not that of button 3.
 - The upper border of a window at the top of the screen counts as its title, since there the mouse is easily pushed as far up as it goes.
@@ -422,10 +424,11 @@ which rio, without titles, has not.
 
 2026-12-29, M9-T18. They have the window fill the screen with its title and border in sight, and two more have it go back.
 
-- They are two clicks when less than 500 ms lie between the presses, by the time in the mouse's messages, so a busy machine doesn't change it. The second press counts, not its release.
+- They are two clicks when less than 500 ms lie between the presses, by the time in the mouse's messages, so a busy machine doesn't change it, and less than 4 pixels
+  each way, as a click may move. The second press counts, not its release.
 - The first is an ordinary press on the title: the window is raised, and moves if the mouse does. Then it was no click. Nor is it when another button, a click elsewhere or `hide` comes between.
 - A window has an old place from when it fills the screen until it goes back or gets another size. So one that was moved, hidden or brought back meanwhile goes back to its old size and place,
-  and one that was resized fills the screen again and then goes back to the new one.
+  and one that was resized fills the screen again and then goes back to the new one. A `resize` to the size it has is no other size.
 - Without the memory for it nothing happens.
 
 ## 60. Resize in the menu
