@@ -23,7 +23,7 @@
 //! An interrupt ends it all; other notes are ignored.
 //!
 //! `selftest crowd` runs only the checks of many processes at once, which the kernel has done
-//! before there is a shell.
+//! before there is a shell.  From a shell it leaves the shell's `/tmp` as it is.
 //!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
 //! the root of a disk that is mounted.
@@ -217,6 +217,8 @@ extern "C" fn main() {
         vectors::check_new();
     }
     if libr9::args().nth(1).is_some_and(|arg| arg == crowd::CROWD) {
+        libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
+        ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
         crowd::check();
         shares::check();
         return;

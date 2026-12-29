@@ -18,7 +18,7 @@ static FIRST: AtomicU64 = AtomicU64::new(0);
 /// Run every check.  A `ramfs` is mounted on `/tmp` after them, for [`end`].  The pid
 /// of this process is `own`.
 pub fn check(own: u64) {
-    FIRST.store(own, Ordering::Relaxed);
+    watch_from(own);
     run("/boot/bin/ramfs", &["-s"], "usage");
     run("/boot/bin/ramfs", &["-m", "0"], "usage");
     run("/boot/bin/ramfs", &[], "");
@@ -35,6 +35,11 @@ pub fn check(own: u64) {
     check_ends_with_name_space();
     check_posted();
     run("/boot/bin/ramfs", &["/tmp"], "");
+}
+
+/// Look only at servers that are younger than the process `own`.
+pub fn watch_from(own: u64) {
+    FIRST.store(own, Ordering::Relaxed);
 }
 
 /// Unmount `/tmp` and wait until its server has ended.
