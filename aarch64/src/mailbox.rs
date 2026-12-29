@@ -280,32 +280,6 @@ pub fn get_clock(id: u32) -> Answer<Clock> {
     Ok(Clock { on: state & (CLOCK_ON | NO_SUCH_CLOCK) == CLOCK_ON, rate, measured })
 }
 
-const GET_EDID_BLOCK: u32 = 0x0003_0020;
-
-/// The bytes of a block of the display's EDID.
-pub const EDID_BLOCK_LEN: usize = 128;
-
-/// A block of the EDID of the display, as words with the first byte lowest.
-pub fn get_edid_block(block: u32) -> Answer<[u32; EDID_BLOCK_LEN / 4]> {
-    const VALUE: usize = 5;
-    const WORDS: usize = VALUE + 2 + EDID_BLOCK_LEN / 4 + 1;
-    let mut message = [0; WORDS];
-    message[0] = size_of_val(&message) as u32;
-    message[2] = GET_EDID_BLOCK;
-    message[3] = (8 + EDID_BLOCK_LEN) as u32;
-    message[VALUE] = block;
-    let response = MAILBOX
-        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&message)))
-        .ok_or(Error::NoMailbox)?;
-    if response[1] != RESPONSE_OK {
-        return Err(Error::Refused(response[1]));
-    }
-    if response[4] & TAG_ANSWERED == 0 || response[VALUE + 1] != 0 {
-        return Err(Error::Unanswered(response[4]));
-    }
-    Ok(core::array::from_fn(|i| response[VALUE + 2 + i]))
-}
-
 /// The firmware's framebuffer: the screen's sizes, and the memory it shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Framebuffer {
