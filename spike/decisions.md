@@ -223,3 +223,31 @@ process has no CPU of its own, so one that slept may go on anywhere.
 - White on black, as `fbtext`, with a block as the cursor. A turn of the wheel is 3 rows, and
   typing shows the end again.
 - A file `cons` that a server has counts as a console, so `rc` asks for ^C in a window.
+
+## 50. ^C drops all that was typed and not read
+
+2026-12-29, M9-T14b. What is typed while a program runs is for that program, so what it left goes with it: whole lines,
+the rest of a line that was read in part, ends of file, and what came raw before raw mode ended, and not only the line that is being typed
+as M6 had it. Delete does the same in a window, and takes the unfinished line off the window too, as it has no echo of
+its own. The rule is in the line discipline, so the kernel's console and the windows can't differ. What is typed after the key
+stays. In raw mode ^C is a byte as others and drops nothing. A program that has `kbd` open gets ^C as a key, so `cons` is left alone. `wctl delete`
+drops nothing, as the window goes.
+
+## 51. The shell writes the name of the program it waits for to `/dev/label`
+
+2026-12-29, M9-T14b. `wsys` can't tell which program runs in a window, and no process knows whom a shell waits for but the shell. So an interactive `rc`
+that has the console's keys does it, and nothing is new in the kernel or in the windows' files.
+
+- The label is read before each program and put back after it, so that of `window -l` stays the shell's. If it isn't the one
+  that `rc` wrote, somebody else has set it, and it stays: `echo mine >/dev/label` names a window. So a program that sets the label itself
+  and doesn't put it back leaves it.
+- A pipeline has the name of its last program, which is the one that writes to the window. Names are taken from what is written, as the children
+  work out the words: `$x`, functions, built-ins and blocks of several commands are passed over for the program before them.
+- After ^C the shell puts its label back, also when a second ^C gave up the wait and the program goes on.
+- A script has the name it was called by. The shell that runs it isn't interactive and labels nothing.
+- A nested `rc` finds the label `rc`, which its shell gave it, and puts that back after each program. If it is killed while a program runs, that one's name stays.
+- `/dev/label` is looked up each time, so a shell in a window labels its own, whichever window it was started from. The shell that waits for `window` has the label `window`.
+- `exec doom` leaves the label `doom`.
+- The name is the last part of the path, at most 64 bytes, which is what a window takes, cut between characters, with `?` for control characters and what is no UTF-8.
+- An error is ignored without a word. Without a `/dev/label` that is one failed open for each program.
+- A new label now draws the title and not the whole window.

@@ -6,7 +6,9 @@
 # Passes when the keys go to the window that was made last, a click in the other raises it and
 # makes it the current one, which a screenshot shows, the keys go there then, a shell in a
 # window does what is typed there, which it shows, ^C ends the shell's command and not the
-# shell, a window moves while a program prints without end in another, the text is there again
+# shell, what is typed before a ^C and not read is dropped, the label of the window is the name
+# of the program that the shell waits for and then its own again or the one that the program
+# set, a window moves while a program prints without end in another, the text is there again
 # after a program has drawn, `window` says at the machine's shell that there is no such command,
 # and the console has the keyboard again when the window system has ended.
 set -u
@@ -92,6 +94,24 @@ type_text() {
 }
 
 has_said() { grep -qaF "$1" "$dir/log"; }
+
+# See whether the line "echo stray >/tmp/stray" is above the cursor, a block at the start of its
+# row: the bar of the first e, and the tail of the last y, where it is if no key was lost.
+has_stray() {
+    for y in $(seq 81 20 341); do
+        has_pixels 561,$y,$white 569,$y,$white 571,$y,$black \
+            561,$((y - 10)),$white 777,$((y - 5)),$white && return
+    done
+    return 1
+}
+
+# Wait until the label of the window $1 is $2.
+expect_label() {
+    labels=$((labels + 1))
+    shell "while(! ~ \`{cat /mnt/$1/label} $2) sleep 1; echo label $labels^' is right'" \
+        "label $labels is right"
+}
+labels=0
 
 # See whether the command given succeeds soon.  On a busy machine it may yet do so later.
 is_soon() {
@@ -199,12 +219,24 @@ again=ctrl-c
 interrupt /dev/cons "cat of the console"
 enter_for_file "echo alive >/tmp/alive" /tmp/alive alive
 
+expect_label 3 shell
 watch_for "cat without end" "grep zero /proc/*/args"
 enter "cat /dev/zero" has_said "cat without end came"
+expect_label 3 cat
 shell "echo move 20 400 >/mnt/1/wctl; echo move^' is done'" "move is done"
 wait_for "no window moves beside a program without end" has_pixels 200,385,$frame 200,85,304050
 shell "if(grep zero /proc/*/args >/dev/null >[2]/dev/null) echo cat^' runs yet'" "cat runs yet"
+# Nobody reads the line.  A line that is typed again leaves the one before, so `cat` goes on.
+again=
+enter "echo stray >/tmp/stray" has_stray
+again=ctrl-c
 interrupt zero "cat without end"
+enter_for_file "echo clean >/tmp/clean" /tmp/clean clean
+shell "if(! cat /tmp/stray >/dev/null >[2]/dev/null) echo nothing^' strayed'" "nothing strayed"
+expect_label 3 shell
+enter_for_file "echo mine >/dev/label" /mnt/3/label mine
+enter_for_file "cat /dev/label >/tmp/label" /tmp/label cat
+expect_label 3 mine
 
 enter "fbflip 100000" has_pixels 980,300,404040
 interrupt 100000 "the program that draws"
