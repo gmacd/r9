@@ -65,6 +65,8 @@ struct Fake {
     is_on_console: bool,
     /// How many times a shell took the console's keys.
     claims: usize,
+    /// Whether the interrupt key is pressed when the shell looks for a program.
+    is_interrupted_early: bool,
     /// How many of the next waits the interrupt key ends.
     interrupts: usize,
     /// How many of the next calls with [`WINDOW`] an interrupt ends.
@@ -129,6 +131,7 @@ impl Fake {
             children_left: 1000,
             is_on_console: false,
             claims: 0,
+            is_interrupted_early: false,
             interrupts: 0,
             window_interrupts: 0,
             start_interrupts: 0,
@@ -436,6 +439,9 @@ impl Machine for Fake {
     }
 
     fn is_program(&mut self, path: &[u8]) -> bool {
+        if core::mem::take(&mut self.is_interrupted_early) {
+            self.notes.push_back(b"interrupt".to_vec());
+        }
         self.path(path).is_ok_and(|path| self.files.get(&path).is_some_and(|file| file.1))
     }
 
@@ -443,6 +449,8 @@ impl Machine for Fake {
         if let Some(left) = self.start_interrupts.checked_sub(1) {
             self.start_interrupts = left;
             self.notes.push_back(b"interrupt".to_vec());
+        }
+        if !self.notes.is_empty() {
             return Err(Error::new("interrupted"));
         }
         if self.process.ended.len() == 60 {
@@ -1507,6 +1515,24 @@ fn a_shell_in_no_window_makes_no_label() {
     let found = outcome(&mut fake, &[]);
     assert_eq!(found, ("a\n".into(), "% % ".into(), "".into()));
     assert!(!fake.files.contains_key(WINDOW));
+}
+
+#[test]
+fn an_interrupt_just_before_a_program_starts_isnt_lost() {
+    for (input, expected, started) in [
+        ("true; echo no\n", "next\n", 1),
+        ("fn sigint {echo int}; true; echo on\n", "int\non\nnext\n", 4),
+    ] {
+        for is_at_start in [false, true] {
+            let mut fake = Fake::new(&[input, "echo next\n"]);
+            fake.is_interrupted_early = !is_at_start;
+            fake.start_interrupts = is_at_start.into();
+            let first = fake.last_pid;
+            let (output, _, _) = outcome(&mut fake, &["-i"]);
+            let found = (output.as_str(), fake.last_pid - first);
+            assert_eq!(found, (expected, started), "{input} {is_at_start}");
+        }
+    }
 }
 
 #[test]
