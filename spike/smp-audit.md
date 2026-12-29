@@ -27,7 +27,8 @@ The rules:
 | First | Then, inside it |
 |---|---|
 | `qlock` (the inside of each `QLock`) | `procs` |
-| `procs` | in a condition: `pipe`, `session`, `input`, `virtio-blk`, `sd events` |
+| `procs` | in a condition: `pipe`, `session`, `input`, `virtio-blk`, `sd events`, `xhci`, `keyboard`, `mouse`, `audio` |
+| `hdmi` | `audio`; `procs`, to wake the writer; `cons`, when it prints |
 | `procs` | in the making of a process: `kstack_slots`, `kstack_stacks`, `kernel_pagetable`, `page_alloc` |
 | `session` | `fid` |
 | `srv` | `chan` |
@@ -78,6 +79,11 @@ Sleeping locks inside each other:
 | `fork_states` | registers for a child | no | a copy; leaf |
 | `gic` | the enabling of an interrupt, with its handler | no | a few registers |
 | `rp1` | interrupts of the RP1 | yes | a few registers |
+| `xhci` | a controller's rings, ports and devices | yes | the events that wait; leaf |
+| `keyboard`, `mouse` | what waits in `#i` | no | a message; leaf |
+| `audio` | the samples that wait, and the volume | yes | a copy of 256 frames; leaf |
+| `hdmi` | which period of the ring is next | yes | the periods that were played: 4 at most |
+| `usb vectors`, `usb stopped`, `usb memory` | a controller's start and its end | no | a few words |
 | `selftest` | a self-test's note | no | leaf |
 
 `MAILBOX` is the only plain `Lock`. Only boot asks the mailbox, on CPU 0 and not from a handler, so nobody waits
