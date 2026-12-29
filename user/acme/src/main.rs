@@ -1,5 +1,9 @@
 //! An editor like Plan 9's `acme`: `acme [file ...]` in a window, or `window acme file ...`.
 //! It opens the files and directories, or the current directory, and ends with `Exit`.
+//! `acme -l file` begins with the state that `Dump` wrote to the file, and opens no others.  When
+//! that fails, a window says why, and there is no other.
+//!
+//! Nothing is dumped when the program is killed, which it can't notice, though the manual says so.
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
@@ -27,6 +31,8 @@ mod disk;
 mod processes;
 mod programs;
 
+use alloc::string::String;
+
 use acme::{Editor, Message, Report, Session, TICK, message_len};
 use libr9::screen::Pixels;
 use libr9::{Error, File};
@@ -49,8 +55,12 @@ const NS_PER_MS: i64 = 1_000_000;
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
-    if flags.next_flag().is_some() {
-        libr9::usage("acme [file ...]")
+    let mut dump = None;
+    while let Some(flag) = flags.next_flag() {
+        dump = flags.value().filter(|_| flag == 'l');
+        if dump.is_none() {
+            libr9::usage("acme [-l file | file ...]")
+        }
     }
     if libr9::path_stat(WINDOW).is_err() {
         libr9::fail("no window", "run it as `window acme` when wsys is running".into())
@@ -67,15 +77,29 @@ extern "C" fn main() {
     });
     let editor = editor.unwrap_or_else(|err| libr9::fail("no editor", err.into()));
     let mut session = Session::new(editor, dir);
+    if let Some(home) = home() {
+        session.set_home(home);
+    }
     let mut disk = Disk::new(pixels);
-    let mut names = flags.operands().peekable();
-    let current = names.peek().is_none().then_some(".");
-    current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
+    if let Some(dump) = dump {
+        session.restore(dump, &mut disk);
+    } else {
+        let mut names = flags.operands().peekable();
+        let current = names.peek().is_none().then_some(".");
+        current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
+    }
     let result = serve(&mut session, &mut disk, input, programs);
     let _ = programs::end_others();
     if let Err(err) = result {
         libr9::exits(err.as_str())
     }
+}
+
+/// The value of `$home`, if that is a whole path.
+fn home() -> Option<String> {
+    let mut value = [0; libr9::ENV_VALUE_MAX];
+    let home = core::str::from_utf8(libr9::getenv("home", &mut value).ok()?).ok()?;
+    home.starts_with('/').then(|| home.into())
 }
 
 /// Do what the messages say, until one ends the program, or the window is gone.

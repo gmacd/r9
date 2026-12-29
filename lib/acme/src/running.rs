@@ -809,3 +809,66 @@ fn a_program_of_edit_can_be_an_argument() {
     user.finish(started.id, "a\nb\n");
     assert_eq!(user.body(), "a\nb\n");
 }
+
+/// The output of a command goes to the text though the window that it was run in is closed, and
+/// each window has a number of its own.
+#[test]
+fn a_command_outlives_one_of_two_windows() {
+    let mut user = User::new("b\na\n");
+    user.select("b\na\n");
+    let first = user.window;
+    user.hold(Tag(first), &[(0, 0), (0, 1), (0, 0)]);
+    let started = user.run("|sort");
+    let second = user.session.editor.open_twin(first).unwrap();
+    user.session.editor.close(first).unwrap();
+    user.finish(started.id, "a\nb\n");
+    user.window = second;
+    assert_eq!((user.body().as_str(), user.errors().as_str()), ("a\nb\n", ""));
+    let started = user.run("date");
+    assert_eq!(started.variables[..2], ["/w/f".into(), format!("{}", second.0)]);
+}
+
+/// Messages go to a window for them that is in sight.
+#[test]
+fn two_windows_for_messages_have_one_text() {
+    let mut user = User::new("");
+    let id = user.run("ls").id;
+    user.finish(id, "one\n");
+    let first = user.find("/w/+Errors").unwrap();
+    let second = user.session.editor.open_twin(first).unwrap();
+    let id = user.run("ls").id;
+    user.finish(id, "two\n");
+    assert_eq!([first, second].map(|id| user.said(Body(id))), ["one\ntwo\n"; 2]);
+    assert_eq!(user.session.editor.windows().count(), 3);
+}
+
+/// A dump doesn't have the names of the commands that run, which go on after a load.  What they
+/// print for a text that is gone isn't lost.
+#[test]
+fn commands_go_on_after_a_load() {
+    let mut user = User::new("b\na\n");
+    let plain = user.said(Screen);
+    user.select("b\na\n");
+    user.hold(Tag(user.window), &[(0, 0), (0, 1), (0, 0)]);
+    let started = user.run("|sort");
+    user.tell(started.id, &[Report::Started(1), Report::Long]);
+    let end = user.said(Screen).len();
+    user.session.editor.change(Screen, end..end, b"mine").unwrap();
+    user.session.editor.select(Screen, end..end + 2).unwrap();
+    assert!(user.said(Screen).contains("sort"));
+    let (tag, selection) = user.session.lasting_tag().unwrap();
+    assert_eq!(tag, (plain.clone() + "mine").as_bytes());
+    assert_eq!(selection, plain.len()..plain.len() + 2);
+    let bytes = crate::dump::write(&user.session.editor, "/d", (tag, selection)).unwrap();
+    let mut last_id = 100;
+    let dump = crate::dump::Dump::parse(&bytes).unwrap();
+    let desk = dump.build(&mut last_id, |_, _, _| Ok(b"other\n".to_vec())).unwrap();
+    user.session.editor.install(desk, last_id);
+    user.session.show_names_again();
+    assert!(user.said(Screen).contains("sort"));
+    user.finish(started.id, "a\nb\n");
+    assert_eq!(user.said(Screen).trim_end(), plain + "mine");
+    let ids: Vec<_> = user.session.editor.windows().collect();
+    let said: Vec<_> = ids.into_iter().map(|id| user.said(Body(id))).collect();
+    assert!(said.contains(&"other\n".into()) && said.iter().any(|said| said.contains("a\nb\n")));
+}

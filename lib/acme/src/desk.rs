@@ -22,7 +22,7 @@ use crate::body::{Bodies, Body};
 use crate::editor::{ColumnId, Error, TextId, WindowId, copied};
 use crate::look::{self, MARGIN, RULE, TAG};
 use crate::pane::{Pane, Sheet};
-use crate::strip::Strip;
+use crate::strip::{Slot, Strip};
 use crate::tag;
 use crate::view::{BAR, Button, Surface};
 
@@ -103,6 +103,19 @@ impl Window {
         let mut tag = new_tag(text)?;
         tag.pane_mut().set_fixed(fixed);
         Ok(Window { id, tag, area: Rect::default(), is_marked: false })
+    }
+
+    /// Give the window another name.
+    fn set_name(&mut self, name: &[u8]) -> Result<(), NoMemory> {
+        if self.name().into_iter().flatten().eq(name) {
+            return Ok(());
+        }
+        let end = tag::name_end(&self.tag);
+        let mut tag = self.tag.pane_mut();
+        let fixed = tag.fixed() - end + name.len();
+        tag.change(0..end, name)?;
+        tag.set_fixed(fixed);
+        Ok(())
     }
 
     /// The name that the tag has.
@@ -381,6 +394,84 @@ impl Desk {
         Ok(())
     }
 
+    /// Put a window `new` in that shows the text of the window `id`, with a tag, a selection and a
+    /// place like those, in the same column.
+    pub fn add_twin(&mut self, new: WindowId, id: WindowId) -> Result<(), Error> {
+        let (column, _) = self.find(id)?;
+        let old = self.window(id)?;
+        let (text, name) = (old.tag.text(), copied(old.name())?);
+        let text = copied(text.slices(0..text.len()))?;
+        let window = Window::new(new, text, old.tag.pane().fixed())?;
+        self.columns.get_mut(column).windows.reserve()?;
+        let body = self.bodies.of_mut(id)?;
+        body.sheet.reserve_face()?;
+        if body.windows().nth(1).is_none() {
+            body.set_name(name);
+        }
+        body.sheet.add_face(new.0, id.0);
+        self.put_window(column, window);
+        Ok(())
+    }
+
+    /// Put a column after all others.
+    pub fn push_column(&mut self, column: Column, width: i32) -> Result<(), NoMemory> {
+        self.columns.push(Slot { thing: column, size: width, least: COLUMN_LEAST })
+    }
+
+    /// Put a window after all others of the last column, with a `body` of its own or that of the
+    /// window `twin`.
+    pub fn push_window(
+        &mut self,
+        window: Window,
+        height: i32,
+        body: Option<Body>,
+        twin: Option<WindowId>,
+    ) -> Result<(), NoMemory> {
+        let (id, name) = (window.id, copied(window.name())?);
+        let Some(last) = self.columns.len().checked_sub(1) else { return Ok(()) };
+        self.bodies.reserve()?;
+        if let Some(body) = body {
+            self.bodies.add(body);
+        } else if let Some((twin, body)) =
+            twin.and_then(|id| Some((id, self.bodies.of_mut(id).ok()?)))
+        {
+            body.sheet.reserve_face()?;
+            body.sheet.add_face(id.0, twin.0);
+            body.set_name(name);
+        }
+        let slot = Slot { thing: window, size: height, least: RULE + ROW };
+        self.columns.get_mut(last).windows.push(slot)
+    }
+
+    /// Have the window with the number `first` of a column be the first in sight, or the only one.
+    pub fn show_from(&mut self, id: ColumnId, first: usize, is_alone: bool) {
+        let Ok(at) = self.find_column(id) else { return };
+        let windows = &mut self.columns.get_mut(at).windows;
+        if is_alone {
+            windows.set_alone(first);
+        } else {
+            windows.set_first(first);
+        }
+    }
+
+    /// Put the windows of a column in the order of their names, and those with the same name in that
+    /// of their numbers.
+    pub fn sort_windows(&mut self, id: ColumnId) -> Result<(), Error> {
+        let at = self.find_column(id)?;
+        let windows = &mut self.columns.get_mut(at).windows;
+        let alone = if windows.is_alone() { Some(windows.get(windows.first()).id) } else { None };
+        windows.sort_by(|a, b| {
+            let [one, other] = [a, b].map(|window| window.name().into_iter().flatten());
+            one.cmp(other).then(a.id.0.cmp(&b.id.0))
+        });
+        let at = windows.iter().position(|window| Some(window.id) == alone);
+        if let Some(at) = at {
+            windows.set_alone(at);
+        }
+        self.is_loose = true;
+        Ok(())
+    }
+
     /// Put a window whose body is there already in a column that has room for one more.
     fn put_window(&mut self, column: usize, window: Window) {
         let id = window.id;
@@ -465,8 +556,30 @@ impl Desk {
         Ok(())
     }
 
+    /// Have all windows of a text have the name that one of them got, which is `named` if that got
+    /// one.
+    pub fn share_names(&mut self, named: Option<WindowId>) -> Result<(), NoMemory> {
+        let Desk { columns, bodies, .. } = self;
+        for body in bodies.iter_mut().filter(|body| body.windows().nth(1).is_some()) {
+            let is_of = |window: &Window| body.windows().any(|id| id == window.id);
+            let is_named = |window: &Window| window.name().into_iter().flatten().eq(body.name());
+            let renamed = columns
+                .iter()
+                .flat_map(|column| column.windows.iter())
+                .filter(|window| is_of(window) && !is_named(window))
+                .min_by_key(|window| Some(window.id) != named)
+                .map(|window| copied(window.name()));
+            let Some(name) = renamed.transpose()? else { continue };
+            let windows = columns.iter_mut().flat_map(|column| column.windows.iter_mut());
+            windows.filter(|window| is_of(window)).try_for_each(|window| window.set_name(&name))?;
+            body.set_name(name);
+        }
+        Ok(())
+    }
+
     /// Write what the editor writes in the tags of windows.
     pub fn repair_tags(&mut self) -> Result<(), NoMemory> {
+        let shared = self.share_names(None);
         let Desk { columns, bodies, .. } = self;
         let windows = columns.iter_mut().flat_map(|column| column.windows.iter_mut());
         let repaired = windows.map(|window| {
@@ -476,7 +589,7 @@ impl Desk {
             let file = body.is_kept.then_some(body.file());
             tag::repair(&mut window.tag, body.sheet.text(), file)
         });
-        repaired.fold(Ok(()), Result::and)
+        repaired.fold(shared, Result::and)
     }
 
     /// Have everything in its place, and the views show the texts as they are.  `last` stays in

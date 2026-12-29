@@ -174,9 +174,11 @@ impl Session {
         Ok(at..at)
     }
 
-    /// The window that has the file `path`.
+    /// The window that has the file `path`: of several the one that was used last, or the first.
     pub(crate) fn holder(&mut self, path: &str) -> Option<WindowId> {
-        self.windows().into_iter().find(|&id| self.path(id).is_ok_and(|held| held == path))
+        let last = self.editor.last().and_then(TextId::window);
+        let ids = last.into_iter().chain(self.windows());
+        ids.into_iter().find(|&id| self.path(id).is_ok_and(|held| held == path))
     }
 
     /// The window that a text is of, or else the one that was used last.

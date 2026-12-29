@@ -182,7 +182,7 @@ fn no_memory_changes_no_window() {
         let mut patterns = Patterns::default();
         let mut out = vec![];
         let User { session, disk, .. } = &mut user;
-        let mut host = Host { session, files: disk, selected: vec![] };
+        let mut host = Host { session, files: disk, chosen: vec![], selected: vec![] };
         let source = b"X ,s/a/long text/g\n,x/c/ d\n/bat|text/ k\n,p";
         let done = with_allocations(fails, || {
             sam::run(source, &mut host, Some(f), &mut patterns, &mut out)
@@ -305,7 +305,7 @@ fn no_memory_for_a_file_is_an_error() {
             let mut patterns = Patterns::default();
             let mut out = vec![];
             let User { session, disk } = &mut user;
-            let mut host = Host { session, files: disk, selected: vec![] };
+            let mut host = Host { session, files: disk, chosen: vec![], selected: vec![] };
             let done = with_large_allocations(fails, LARGE, || {
                 sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)
             });
@@ -349,7 +349,7 @@ fn no_memory_for_a_name_is_an_error() {
         let mut patterns = Patterns::default();
         let mut out = vec![];
         let User { session, disk } = &mut user;
-        let mut host = Host { session, files: disk, selected: vec![] };
+        let mut host = Host { session, files: disk, chosen: vec![], selected: vec![] };
         let source = format!("e {long}");
         let done = with_large_allocations(fails, 200, || {
             sam::run(source.as_bytes(), &mut host, Some(id), &mut patterns, &mut out)

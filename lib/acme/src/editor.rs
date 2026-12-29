@@ -36,7 +36,7 @@ use edittext::{Mark, NoMemory, Text};
 use input::Pointer;
 
 use crate::area::{Damage, Rect};
-use crate::body::Body;
+use crate::body::{Body, BodyId};
 use crate::desk::{Column, Desk, Window};
 use crate::keys::Keys;
 use crate::mouse::{Click, Hold};
@@ -249,6 +249,42 @@ impl Editor {
         Ok(id)
     }
 
+    /// Open a second window for the text of the window `id`, in the same column.  It has the same
+    /// name, selection and place, and what is changed in one is changed in the other.
+    pub fn open_twin(&mut self, id: WindowId) -> Result<WindowId, Error> {
+        let new = WindowId(self.last_id + 1);
+        self.desk.add_twin(new, id)?;
+        self.last_id += 1;
+        self.arrange();
+        Ok(new)
+    }
+
+    /// The windows that show the text of the window `id`, with that itself, the oldest first.
+    pub fn twins(&self, id: WindowId) -> Result<impl Iterator<Item = WindowId>, Error> {
+        Ok(self.desk.bodies.of(id)?.windows())
+    }
+
+    /// One window for each text, in the order of [`windows`](Editor::windows).
+    pub fn texts(&self) -> impl Iterator<Item = WindowId> {
+        self.windows().filter(|&id| self.twins(id).is_ok_and(|mut twins| twins.next() == Some(id)))
+    }
+
+    /// The text that is the body of a window.
+    pub(crate) fn body_id(&self, id: WindowId) -> Result<BodyId, Error> {
+        Ok(self.desk.bodies.of(id)?.id)
+    }
+
+    /// Put the windows of a column in the order of their names.
+    pub(crate) fn sort_windows(&mut self, id: ColumnId) -> Result<(), Error> {
+        self.desk.sort_windows(id)?;
+        let at = self.desk.find_column(id)?;
+        let last = self.last.filter(|&last| self.desk.column_of(last) == Some(id));
+        if let Some(last) = last.filter(|_| !self.desk.columns.get(at).windows.is_alone()) {
+            self.desk.reveal(last);
+        }
+        Ok(())
+    }
+
     /// Close a window, whatever is in it.
     pub fn close(&mut self, id: WindowId) -> Result<(), Error> {
         self.desk.remove_window(id)?;
@@ -274,9 +310,11 @@ impl Editor {
         Ok(bodies.filter_map(|body| body.windows().next()))
     }
 
-    /// Close a window, but the first time only if its text is saved.
+    /// Close a window, but if no other shows its text, the first time only if that is saved.
     pub(crate) fn delete(&mut self, id: WindowId) -> Result<(), Error> {
-        self.check_saved(id)?;
+        if self.twins(id)?.nth(1).is_none() {
+            self.check_saved(id)?;
+        }
         self.close(id)
     }
 
@@ -323,13 +361,17 @@ impl Editor {
 
     /// Put `new` in place of the text in `range`.  What the program changes one after another in
     /// a text is undone together, until [`end_group`](Editor::end_group) or the user does
-    /// something there, or until it is too large.  When the end of a text was in sight and more is put in there, the
-    /// new end is, unless the text was empty: [`show`](Editor::show) does that then.
+    /// something there, or until it is too large.  When the end of a text was in sight in a window and more is put
+    /// in there, the new end is, unless the text was empty: [`show`](Editor::show) does that then.
     pub fn change(&mut self, id: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
-        let mut pane = self.desk.pane_mut(id)?;
-        let len = pane.text().len();
+        let sheet = self.desk.sheet_mut(id)?;
+        let len = sheet.text().len();
         let range = range.start.min(len)..range.end.min(len);
-        let is_followed = len > 0 && range.start == len && pane.is_end_seen();
+        let is_followed = len > 0 && range.start == len;
+        if is_followed {
+            sheet.note_end();
+        }
+        let mut pane = sheet.pane_mut();
         pane.begin(Run::Program);
         if range.is_empty() {
             pane.change(range, new)?
@@ -337,7 +379,7 @@ impl Editor {
             pane.edit(range, new)?
         };
         if is_followed {
-            pane.seek(pane.text().len());
+            sheet.follow_end();
         }
         self.arrange();
         Ok(())
@@ -370,6 +412,11 @@ impl Editor {
         let body = bodies.find(|body| body.sheet.is_tracking(track.id)).ok_or(Error::Gone)?;
         let id = body.windows().find(|&held| held == id).or(body.windows().next());
         id.map(TextId::Body).ok_or(Error::Gone)
+    }
+
+    /// Whether a tracked range is in the body of the window `id`.
+    pub(crate) fn is_in(&self, track: Track, id: WindowId) -> bool {
+        self.desk.bodies.of(id).is_ok_and(|body| body.sheet.is_tracking(track.id))
     }
 
     /// Track a range no longer.
@@ -478,10 +525,28 @@ impl Editor {
         Ok(tag.text_mut().bytes(0..end))
     }
 
-    /// Give a window the name `name`, which should have no blanks.
+    /// Have the columns and windows of `desk` in place of all that there are, with numbers up to
+    /// `last_id`.
+    pub(crate) fn install(&mut self, desk: Desk, last_id: u64) {
+        let screen = self.desk.screen();
+        self.desk = desk;
+        self.desk.resize(screen.width(), screen.height());
+        self.last_id = last_id;
+        (self.last, self.active, self.click) = (None, None, None);
+        self.hold = if self.buttons == 0 { Hold::Free } else { Hold::Spent };
+        self.arrange();
+    }
+
+    /// The number that was given last.
+    pub(crate) fn last_id(&self) -> u64 {
+        self.last_id
+    }
+
+    /// Give a window the name `name`, which should have no blanks, and so all others of its text.
     pub fn set_name(&mut self, id: WindowId, name: &[u8]) -> Result<(), Error> {
         let end = tag::name_end(&self.desk.window(id)?.tag);
-        self.change(TextId::Tag(id), 0..end, name)
+        self.change(TextId::Tag(id), 0..end, name)?;
+        Ok(self.desk.share_names(Some(id))?)
     }
 
     /// Whether a window has a text that is to be saved, which it goes on having whatever its name

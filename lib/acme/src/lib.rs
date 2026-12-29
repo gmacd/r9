@@ -18,6 +18,7 @@ mod commands;
 mod desk;
 #[cfg(all(test, not(miri)))]
 mod disk;
+mod dump;
 mod edit;
 mod editor;
 mod find;
@@ -43,6 +44,8 @@ mod tag;
 mod testalloc;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod twins;
 mod view;
 mod wrap;
 

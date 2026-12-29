@@ -1,7 +1,9 @@
 //! Files in memory, and what the commands do with them.
 
+mod dumped;
 mod edited;
 mod looked;
+mod shared;
 
 extern crate std;
 
@@ -359,6 +361,9 @@ impl User {
         let start = self.text(tag).len();
         self.session.editor.change(tag, start..start, command.as_bytes()).unwrap();
         let is_end = self.sweep_word(tag, command);
+        if self.session.editor.name(id).is_err() {
+            return is_end;
+        }
         let len = self.text(tag).len();
         self.session.editor.change(tag, len - command.len()..len, b"").unwrap();
         is_end

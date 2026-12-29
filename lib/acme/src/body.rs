@@ -17,12 +17,19 @@ use crate::tag;
 const HISTORY: usize = 8 << 20;
 const TEXTS: usize = 2;
 
+/// The text of a window: the number of the one that it was opened in, so no other ever has it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BodyId(u64);
+
 pub struct Body {
+    pub id: BodyId,
     pub sheet: Sheet,
     /// Whether the text is to be saved.  When it is, no name that it gets changes that.
     pub is_kept: bool,
     /// The name that it was opened or saved with last.
     file: Vec<u8>,
+    /// The name that its windows have, when there are several.
+    name: Vec<u8>,
 }
 
 impl Body {
@@ -30,9 +37,11 @@ impl Body {
     pub fn new(id: WindowId, name: &[u8], bytes: Vec<u8>) -> Result<Body, NoMemory> {
         let history = bytes.len().saturating_mul(TEXTS).saturating_add(HISTORY);
         Ok(Body {
+            id: BodyId(id.0),
             sheet: Sheet::new(bytes, id.0, BODY, history)?,
             is_kept: tag::is_kept(name),
             file: copied([name, b""])?,
+            name: Vec::new(),
         })
     }
 
@@ -52,6 +61,15 @@ impl Body {
 
     pub fn set_file(&mut self, file: Vec<u8>) {
         self.file = file;
+    }
+
+    /// The name that all its windows had last, when there are several.
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    pub fn set_name(&mut self, name: Vec<u8>) {
+        self.name = name;
     }
 }
 

@@ -40,6 +40,9 @@ pub struct Player {
     pub tasks: Vec<Task>,
     /// The texts of the windows that a warning named, as they were then.
     pub told: Vec<(WindowId, Vec<u8>)>,
+    /// Whether a name may not be that of all windows of a text yet, as the mouse is held or was
+    /// when the last event came, or there was too little memory.
+    is_late: bool,
 }
 
 impl Player {
@@ -48,8 +51,14 @@ impl Player {
         let mut editor = Editor::new(columns).unwrap();
         editor.resize(width, height).unwrap();
         let pictures = [(); 2].map(|()| Screen::new(width.max(1), height));
-        let mut player =
-            Player { editor, pictures, pointer: Pointer::default(), tasks: vec![], told: vec![] };
+        let mut player = Player {
+            editor,
+            pictures,
+            pointer: Pointer::default(),
+            tasks: vec![],
+            told: vec![],
+            is_late: false,
+        };
         player.check();
         player
     }
@@ -251,6 +260,22 @@ impl Player {
         assert!(!is_room || desk.columns.is_empty() || columns.any(|c| !c.area.is_empty()));
     }
 
+    /// Expect each window to have a body and each body a window, and those with one body one name.
+    pub fn check_bodies(&self, is_named: bool) {
+        let desk = &self.editor.desk;
+        let is_free = matches!(self.editor.hold, Hold::Free);
+        let mut ids: Vec<_> = desk.bodies.iter().flat_map(|body| body.windows()).collect();
+        let mut windows: Vec<_> = self.editor.windows().collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        windows.sort_unstable_by_key(|id| id.0);
+        assert_eq!(ids, windows);
+        for body in desk.bodies.iter() {
+            let mut names = body.windows().map(|id| desk.window(id).unwrap().name().concat());
+            let first = names.next().unwrap();
+            assert!(!is_named || !is_free || names.all(|name| name == first));
+        }
+    }
+
     /// Draw what changed, and expect it to be the picture that is drawn anew.
     pub fn check_picture(&mut self) {
         let drawn = self.editor.draw(&mut self.pictures[0]);
@@ -356,7 +381,7 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
         let start = random.below(len + 2);
         start..start + random.below(9)
     };
-    match random.below(43) {
+    match random.below(45) {
         0..=11 => {
             if random.below(30) == 0 {
                 p.pointer.x = [i32::MIN, -1, 0, i32::MAX][random.below(4)];
@@ -435,7 +460,8 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             (Ok(()), nothing)
         }
         39 => {
-            let command = ["Newcol", "New", "Undo", "Redo", "Cut", "Paste", "Delcol", "Del"];
+            let command =
+                ["Newcol", "New", "Undo", "Redo", "Cut", "Paste", "Sort", "Delcol", "Del"];
             let command = command[random.below(command.len() - usize::from(ids.len() < 5))];
             let command = Piece { bytes: command.into(), text, range: 0..0 };
             let last = p.editor.last;
@@ -455,6 +481,9 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             (result, nothing)
         }
         41 => (p.editor.reveal(id), nothing),
+        42 | 43 if ids.contains(&id) && ids.len() < 9 => {
+            (p.editor.open_twin(id).map(drop), (vec![], true))
+        }
         _ => (p.editor.show(text, range.start), nothing),
     }
 }
@@ -466,6 +495,12 @@ fn run(seed: u64, steps: usize, is_poor: bool) {
     for step in 0..steps {
         let before = p.texts();
         let unsaved = p.unsaved();
+        let twins: Vec<Vec<_>> =
+            p.editor.texts().map(|id| p.editor.twins(id).unwrap().collect()).collect();
+        let are_twins = |one: WindowId, other: WindowId| {
+            one == other || twins.iter().any(|ids| ids.contains(&one) && ids.contains(&other))
+        };
+        p.is_late = is_poor || !matches!(p.editor.hold, Hold::Free);
         let limit = if is_poor && random.below(2) == 0 { random.below(4) } else { usize::MAX };
         let (result, (allowed, is_new)) = if limit < usize::MAX {
             let mut other = Random::new(seed ^ step as u64);
@@ -481,13 +516,25 @@ fn run(seed: u64, steps: usize, is_poor: bool) {
             let now = after.iter().find(|(there, _)| there == id);
             assert!(is_new || now.is_some());
             let is_same = now.is_none_or(|(_, now)| now == text);
-            assert!(is_same || allowed.contains(id), "seed {seed}, step {step}: {id:?} changed");
+            let is_allowed = allowed.iter().any(|allowed| match (allowed, id) {
+                (Body(one), Body(other)) | (Tag(one), Tag(other)) => are_twins(*one, *other),
+                _ => allowed == id,
+            });
+            let is_twin = |id| twins.iter().any(|ids| ids.len() > 1 && ids.contains(&id));
+            let is_late = p.is_late && matches!(id, Tag(id) if is_twin(*id));
+            assert!(is_same || is_allowed || is_late, "seed {seed}, step {step}: {id:?} changed");
         }
         for held in unsaved {
-            let is_there = p.editor.windows().any(|id| id == held.0);
-            assert!(is_there || p.told.contains(&held), "seed {seed}, step {step}: {held:?} lost");
+            let is_there = p.editor.windows().any(|id| are_twins(id, held.0));
+            let mut told = p.told.iter();
+            let is_told = told.any(|(id, text)| are_twins(*id, held.0) && *text == held.1);
+            assert!(is_there || is_told, "seed {seed}, step {step}: {held:?} lost");
         }
         p.check_layout();
+        p.check_bodies(!is_poor);
+        if random.below(60) == 0 && !is_poor && matches!(p.editor.hold, Hold::Free) {
+            crate::dump::tests::check_round_trip(&p);
+        }
         if random.below(3) > 0 && !cfg!(miri) {
             p.check_picture();
         }

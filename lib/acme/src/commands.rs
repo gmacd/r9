@@ -43,9 +43,9 @@
 //! # Output that replaces text
 //!
 //! It is collected, and put in by one change when the command has ended well, where the selected
-//! text is by then.  That must have the bytes that it had at the start: what the command didn't
+//! text is by then, also when only another window of that text is left.  That must have the bytes that it had at the start: what the command didn't
 //! read, as what the user typed there or another command put there, is never replaced.  Then, and
-//! when the command failed or was killed, or the window is gone, or it could not be undone, the
+//! when the command failed or was killed, or the text is gone, or it could not be undone, the
 //! text stays, and what came goes to a window `+Output`.
 //!
 //! # Limits
@@ -60,12 +60,13 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::ops::Range;
 
 use command::{ERR_NOMEM, Error as Reason};
-use edittext::Text;
+use edittext::{Change, NoMemory, Text};
 
-use crate::editor::{Error, Piece, Side, TextId, Track, WindowId};
+use crate::editor::{Error, Piece, Side, TextId, Track, WindowId, copied};
 use crate::names;
 use crate::report::{Report, Request};
 use crate::session::Session;
@@ -362,6 +363,32 @@ impl Session {
         self.commands.list[at].shown = shown.ok();
     }
 
+    /// What the tag at the top says, and what is selected there, without the commands that run.
+    pub(crate) fn lasting_tag(&self) -> Result<(Vec<u8>, Range<usize>), Error> {
+        let text = self.editor.text(TextId::Screen)?;
+        let mut bytes = copied(text.slices(0..text.len()))?;
+        let mut selection = self.editor.selection(TextId::Screen)?;
+        let mut shown: Vec<_> = Vec::new();
+        shown.try_reserve(self.commands.list.len()).map_err(NoMemory::from)?;
+        let tracks = self.commands.list.iter().filter_map(|command| command.shown);
+        shown.extend(tracks.filter_map(|track| self.editor.tracked(track).ok()));
+        shown.sort_unstable_by_key(|range| Reverse(range.start));
+        for range in shown {
+            selection = Change { at: range.start, old: range.len(), new: 0 }.adjust(selection);
+            bytes.drain(range);
+        }
+        Ok((bytes, selection))
+    }
+
+    /// Write the names of the commands that run in the tag at the top, which is another.
+    pub(crate) fn show_names_again(&mut self) {
+        for at in 0..self.commands.list.len() {
+            if self.commands.list[at].shown.take().is_some() {
+                self.show_name(at);
+            }
+        }
+    }
+
     fn add_name(&mut self, name: &str) -> Result<Track, Error> {
         let tag = self.editor.text(TextId::Screen)?;
         let len = tag.len();
@@ -487,16 +514,17 @@ impl Session {
     fn put_output(&mut self, target: Target, why: String, dir: &str) -> String {
         let Target { track, digest: before, output, .. } = target;
         let range = self.editor.tracked(track);
-        let text = self.editor.text(track.text);
+        let home = self.editor.home(track);
+        let text = home.and_then(|home| self.editor.text(home));
         let is_same = matches!((text, &range), (Ok(text), Ok(range))
             if digest(text, range.clone()) == before);
         let mut said = match range {
             _ if !why.is_empty() => why + STAYS,
             Ok(_) if !is_same => String::from("the selected text has changed") + STAYS,
-            Ok(range) => match self.put_new(track.text, range, &output) {
-                Ok(()) => String::new(),
-                Err(why) => format!("{why}"),
-            },
+            Ok(range) => {
+                let put = home.and_then(|home| self.put_new(home, range, &output));
+                put.map_or_else(|why| format!("{why}"), |()| String::new())
+            }
             Err(why) => format!("{why}"),
         };
         self.editor.untrack(track);
@@ -534,11 +562,13 @@ impl Session {
     /// `is_news`.
     fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
         let name = names::of_directory(dir) + names::ERRORS;
-        let ids: Vec<_> = self.editor.windows().collect();
-        let held = ids.into_iter().find(|&id| {
+        let mut ids: Vec<_> = self.editor.windows().collect();
+        ids.retain(|&id| {
             self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
         });
-        match held {
+        let is_seen = |id| self.editor.desk.pane(TextId::Tag(id)).is_ok_and(|tag| tag.is_seen());
+        let seen = ids.iter().find(|&&id| is_seen(id));
+        match seen.or(ids.first()).copied() {
             Some(id) if is_news => self.editor.reveal(id).map(|()| id),
             Some(id) => Ok(id),
             None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right),

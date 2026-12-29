@@ -63,6 +63,8 @@ pub struct Face {
     /// since.
     selected_before: Option<Range<usize>>,
     origin_before: Option<usize>,
+    /// Whether the end of the text was in sight when that was asked last.
+    is_at_end: bool,
 }
 
 /// A text and the places where it is seen.
@@ -104,6 +106,7 @@ impl Face {
             fixed_before: 0,
             selected_before: None,
             origin_before: None,
+            is_at_end: false,
         }
     }
 
@@ -245,6 +248,20 @@ impl Sheet {
         self.faces.iter().map(|face| face.key)
     }
 
+    /// Have room for one more face, so that [`add_face`](Sheet::add_face) works.
+    pub fn reserve_face(&mut self) -> Result<(), NoMemory> {
+        Ok(self.faces.try_reserve(1)?)
+    }
+
+    /// Add a face that has the selection and the place of the one with the key `like`.
+    pub fn add_face(&mut self, key: u64, like: u64) {
+        let Some(old) = self.at(like).map(|at| &self.faces[at]) else { return };
+        let mut face = Face::new(key, old.colours);
+        face.select(old.view.selection());
+        face.view.set_origin(old.view.asked());
+        self.faces.push(face);
+    }
+
     /// Take the face with this key out, and return whether that was the last.
     pub fn remove_face(&mut self, key: u64) -> bool {
         self.faces.retain(|face| face.key != key);
@@ -269,6 +286,24 @@ impl Sheet {
     pub fn damage(&mut self, mut each: impl FnMut(Rect)) {
         for face in self.faces.iter_mut().filter(|face| face.is_seen()) {
             face.view.damage().for_each(&mut each);
+        }
+    }
+
+    /// Find out for all faces whether the end of the text is in sight there.
+    pub fn note_end(&mut self) {
+        let Sheet { text, faces, .. } = self;
+        for face in faces {
+            face.update(text);
+            face.is_at_end = face.spot(text, text.len()).is_some();
+        }
+    }
+
+    /// Have the end of the text be in sight where it was at the last
+    /// [`note_end`](Sheet::note_end).
+    pub fn follow_end(&mut self) {
+        let len = self.text.len();
+        for face in self.faces.iter_mut().filter(|face| face.is_at_end) {
+            face.sought = Some(len);
         }
     }
 
@@ -396,6 +431,11 @@ impl<S: Deref<Target = Sheet>> Pane<S> {
 
     pub fn selection(&self) -> Range<usize> {
         self.view().selection()
+    }
+
+    /// The place that the text is to be shown from.
+    pub fn asked(&self) -> usize {
+        self.face().sought.unwrap_or(self.view().asked())
     }
 
     /// Where the character at `at` is on the screen, if it is in sight.
