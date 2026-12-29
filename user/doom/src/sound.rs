@@ -1,8 +1,9 @@
 //! The game's sound, on `/dev/audio`.
 //!
 //! The game has no thread for sound, so each of its frames writes a little ahead of what is
-//! being played: up to [`AHEAD_FRAMES`], and never so much that the write would wait.  A frame that
-//! takes longer than that is heard as a gap.  There is no music.
+//! being played: up to [`AHEAD_FRAMES`], and never so much that the write would wait.  So does each
+//! picture and each wait, as some come without a frame.  What takes longer than that is heard as a
+//! gap.
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
@@ -58,27 +59,6 @@ pub struct SoundModule {
 // SAFETY: it is never written.
 unsafe impl Sync for SoundModule {}
 
-/// What the game calls for music.
-#[repr(C)]
-pub struct MusicModule {
-    devices: *const c_int,
-    devices_len: c_int,
-    init: extern "C" fn() -> c_uint,
-    shutdown: extern "C" fn(),
-    set_volume: extern "C" fn(c_int),
-    pause: extern "C" fn(),
-    resume: extern "C" fn(),
-    register: extern "C" fn(*mut c_void, c_int) -> *mut c_void,
-    unregister: extern "C" fn(*mut c_void),
-    play: extern "C" fn(*mut c_void, c_uint),
-    stop: extern "C" fn(),
-    is_playing: extern "C" fn() -> c_uint,
-    poll: Option<extern "C" fn()>,
-}
-
-// SAFETY: it is never written.
-unsafe impl Sync for MusicModule {}
-
 #[unsafe(no_mangle)]
 static DG_sound_module: SoundModule = SoundModule {
     devices: DEVICES.as_ptr(),
@@ -92,35 +72,6 @@ static DG_sound_module: SoundModule = SoundModule {
     stop,
     is_playing,
     cache: None,
-};
-
-#[unsafe(no_mangle)]
-static DG_music_module: MusicModule = {
-    extern "C" fn init() -> c_uint {
-        0
-    }
-    extern "C" fn nothing() {}
-    extern "C" fn set_volume(_volume: c_int) {}
-    extern "C" fn register(_data: *mut c_void, _len: c_int) -> *mut c_void {
-        core::ptr::null_mut()
-    }
-    extern "C" fn unregister(_song: *mut c_void) {}
-    extern "C" fn play(_song: *mut c_void, _is_looping: c_uint) {}
-    MusicModule {
-        devices: DEVICES.as_ptr(),
-        devices_len: DEVICES.len() as c_int,
-        init,
-        shutdown: nothing,
-        set_volume,
-        pause: nothing,
-        resume: nothing,
-        register,
-        unregister,
-        play,
-        stop: nothing,
-        is_playing: init,
-        poll: None,
-    }
 };
 
 /// Settings of a library that isn't used, which the game keeps in its file.
@@ -187,6 +138,7 @@ impl Sound {
         while wanted > 0 {
             let some = &mut frames[..wanted.min(256)];
             some.fill([0; 2]);
+            crate::music::mix(some);
             self.mixer.mix(some);
             self.bytes.extend(some.iter().flatten().flat_map(|sample| sample.to_le_bytes()));
             wanted -= some.len();
@@ -241,7 +193,8 @@ unsafe extern "C" fn lump_of(info: *const SoundInfo) -> c_int {
     unsafe { W_GetNumForName(name.as_ptr()) }
 }
 
-extern "C" fn update() {
+/// Write what is to be played next, if there is sound.
+pub extern "C" fn update() {
     if let Some(Err(err)) = with(Sound::update) {
         libr9::report("the sound ends", err);
         shutdown();

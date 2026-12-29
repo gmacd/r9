@@ -443,6 +443,16 @@ pub unsafe extern "C" fn fprintf(file: *mut Stream, format: *const c_char, args:
 ///
 /// `file` is an open `FILE`.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn fgetc(file: *mut Stream) -> c_int {
+    let mut byte = [0];
+    // SAFETY: the caller's.
+    if unsafe { &mut *file }.read(&mut byte) == 1 { byte[0].into() } else { EOF }
+}
+
+/// # Safety
+///
+/// `file` is an open `FILE`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fputc(byte: c_int, file: *mut Stream) -> c_int {
     // SAFETY: the caller's.
     if unsafe { &mut *file }.write(&[byte as u8]) { c_int::from(byte as u8) } else { EOF }

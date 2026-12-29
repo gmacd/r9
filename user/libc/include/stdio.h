@@ -25,6 +25,7 @@ size_t fread(void *to, size_t size, size_t count, FILE *file);
 size_t fwrite(const void *from, size_t size, size_t count, FILE *file);
 int fseek(FILE *file, long offset, int whence);
 long ftell(FILE *file);
+int fgetc(FILE *file);
 int feof(FILE *file);
 int ferror(FILE *file);
 int remove(const char *path);

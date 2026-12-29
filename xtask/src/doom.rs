@@ -5,35 +5,62 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const URL: &str = "https://github.com/ozkl/doomgeneric";
-const COMMIT: &str = "e257a09527062bfb986b6e5e0780839b6cbd5b71";
+/// A repository of which one commit is used.
+struct Repository {
+    name: &'static str,
+    url: &'static str,
+    commit: &'static str,
+}
+
+/// The game, and Chocolate Doom's release 3.1.1 for its music.
+const REPOSITORIES: [Repository; 2] = [
+    Repository {
+        name: "doomgeneric",
+        url: "https://github.com/ozkl/doomgeneric",
+        commit: "e257a09527062bfb986b6e5e0780839b6cbd5b71",
+    },
+    Repository {
+        name: "chocolate-doom",
+        url: "https://github.com/chocolate-doom/chocolate-doom",
+        commit: "410d96855b5df5410ff591a90efeafa889119224",
+    },
+];
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The C files at the pinned commit, fetched if they aren't there yet.
+/// The directory of the repositories, fetched if they aren't there yet.
 pub fn source(workspace: &Path) -> Result<PathBuf> {
-    let dir = workspace.join("target/doom/doomgeneric");
+    let home = workspace.join("target/doom");
+    for repository in &REPOSITORIES {
+        fetch(&home, repository)?;
+    }
+    Ok(home)
+}
+
+/// Make sure that `home` has `repository` at its commit.
+fn fetch(home: &Path, &Repository { name, url, commit }: &Repository) -> Result<()> {
+    let dir = home.join(name);
     if !dir.exists() {
         // It gets its name when it is whole.
-        let part = workspace.join("target/doom/part");
+        let part = home.join("part");
         if part.exists() {
             fs::remove_dir_all(&part)?;
         }
         fs::create_dir_all(&part)?;
-        println!("Fetching {URL} at {COMMIT}");
+        println!("Fetching {url} at {commit}");
         git(&part, &["init", "--quiet"])?;
-        git(&part, &["fetch", "--quiet", "--depth", "1", URL, COMMIT])?;
-        git(&part, &["checkout", "--quiet", "--detach", COMMIT])?;
+        git(&part, &["fetch", "--quiet", "--depth", "1", url, commit])?;
+        git(&part, &["checkout", "--quiet", "--detach", commit])?;
         fs::rename(&part, &dir)?;
     }
     let is_ours = git(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
-        .is_ok_and(|head| head == COMMIT)
+        .is_ok_and(|head| head == commit)
         && git(&dir, &["status", "--porcelain"]).is_ok_and(|changes| changes.is_empty());
     if !is_ours {
         let why = "it isn't what was fetched, or of another version: remove it to fetch it again";
         return Err(format!("{}: {why}", dir.display()).into());
     }
-    Ok(dir.join("doomgeneric"))
+    Ok(())
 }
 
 /// What git takes from the environment before what it is told, as in a hook of another

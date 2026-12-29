@@ -1,7 +1,7 @@
-//! Compiles doomgeneric, which `cargo xtask` has fetched into the directory that `DOOM_SOURCE`
-//! names.  Without it only the Rust is checked.
+//! Compiles doomgeneric, and the music of Chocolate Doom, which `cargo xtask` has fetched into the
+//! directory that `DOOM_SOURCE` names.  Without it only the Rust is checked.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The files of the game: not those of the platforms, nor what needs a library of theirs.
 const SOURCES: &str = "am_map d_event d_items d_iwad d_loop d_main d_mode d_net doomdef \
@@ -12,6 +12,23 @@ const SOURCES: &str = "am_map d_event d_items d_iwad d_loop d_main d_mode d_net 
     p_switch p_telept p_tick p_user r_bsp r_data r_draw r_main r_plane r_segs r_sky r_things \
     s_sound sha1 sounds st_lib st_stuff statdump tables v_video w_checksum w_file w_file_stdc \
     w_main w_wad wi_stuff z_zone";
+
+/// The player of the music, and the emulator of the chip that plays it.  doomgeneric has the rest
+/// of what they need.
+const MUSIC: &str = "opl/opl opl/opl3 opl/opl_queue src/deh_str src/i_oplmusic src/midifile \
+    src/mus2mid";
+
+/// The player's name as doomgeneric calls it, and functions that Chocolate Doom has only for
+/// another system's sake.
+const MUSIC_FLAGS: &[&str] = &[
+    "-Dmusic_opl_module=DG_music_module",
+    "-DM_fopen=fopen",
+    "-DM_remove=remove",
+    "-DI_Realloc=realloc",
+    "-fno-strict-aliasing",
+    "-fwrapv",
+    "-w",
+];
 
 /// The size of the game's picture, one pixel for each of its own, and what old C counts on.
 const FLAGS: &[&str] = &[
@@ -27,7 +44,15 @@ const FLAGS: &[&str] = &[
 fn main() {
     println!("cargo:rerun-if-env-changed=DOOM_SOURCE");
     let Some(dir) = std::env::var_os("DOOM_SOURCE").map(PathBuf::from) else { return };
-    let sources: Vec<_> =
-        SOURCES.split_whitespace().map(|name| dir.join(name).with_extension("c")).collect();
-    cbuild::compile(&sources, &["../libc/include".into(), "include".into()], FLAGS);
+    let sources = |dir: &Path, names: &str| -> Vec<_> {
+        names.split_whitespace().map(|name| dir.join(name).with_extension("c")).collect()
+    };
+    let ours = [PathBuf::from("../libc/include"), "include".into()];
+    cbuild::compile(&sources(&dir.join("doomgeneric/doomgeneric"), SOURCES), &ours, FLAGS);
+
+    let dir = dir.join("chocolate-doom");
+    let mut music = sources(&dir, MUSIC);
+    music.push("c/chip.c".into());
+    let includes = [&ours[..], &[dir.join("src"), dir.join("opl")]].concat();
+    cbuild::compile(&music, &includes, MUSIC_FLAGS);
 }

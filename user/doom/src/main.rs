@@ -20,6 +20,7 @@ use doomport::scale::{self, Place};
 use doomport::{HEIGHT, WIDTH, keys};
 
 mod keyboard;
+mod music;
 mod sound;
 
 use keyboard::Queue;
@@ -120,6 +121,7 @@ extern "C" fn DG_Init() {
 /// Show the game's picture.
 #[unsafe(no_mangle)]
 extern "C" fn DG_DrawFrame() {
+    sound::update();
     let mut display = DISPLAY.0.borrow_mut();
     let Some(display) = display.as_mut() else { return };
     // SAFETY: the game made the picture, of this size, before it called `DG_Init`, and doesn't
@@ -152,6 +154,7 @@ impl Display {
 /// Wait for `ms` milliseconds.
 #[unsafe(no_mangle)]
 extern "C" fn DG_SleepMs(ms: u32) {
+    sound::update();
     libr9::sleep(ms.into());
 }
 

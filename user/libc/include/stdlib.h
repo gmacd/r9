@@ -11,6 +11,8 @@ void *realloc(void *old, size_t len);
 void free(void *old);
 _Noreturn void exit(int status);
 _Noreturn void abort(void);
+/* The value stays until the program ends. */
+char *getenv(const char *name);
 int system(const char *command);
 int abs(int n);
 int atoi(const char *text);
