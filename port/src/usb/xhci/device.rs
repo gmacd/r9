@@ -734,12 +734,18 @@ impl<H: Host> Controller<H> {
             if failure.is_some() {
                 return;
             }
-            if self.turn.with(|_| self.disable(n, slot)).is_err() {
+            // The controller may give the slot to who has the turn next.
+            let disabled = self.turn.with(|_| {
+                self.disable(n, slot)?;
+                self.set_context(slot, 0);
+                self.state.with_leaf(|state| state.devices[n].slot = 0);
+                Ok::<_, &'static str>(())
+            });
+            if disabled.is_err() {
                 self.state.with_leaf(|state| state.devices[n].is_kept = true);
                 return;
             }
-        }
-        if slot != 0 {
+        } else if slot != 0 {
             self.set_context(slot, 0);
         }
         self.state.with_leaf(|state| state.free(n));

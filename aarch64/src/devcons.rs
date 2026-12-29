@@ -114,6 +114,7 @@ fn reset() {
     }
     println!("console: resetting");
     crate::usb::stop(crate::usb::End::Now);
+    crate::hdmi::silence();
     if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
         uart.flush(&timer::wait_for);
     }

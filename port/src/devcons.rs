@@ -58,12 +58,6 @@
 //! lock masks it.  On another CPU the echo spins until the print's hold of the lock is
 //! over.
 //!
-//! What was typed is ready to be read, and the note of the interrupt key is sent, when the
-//! call of [`receive`] ends.  So a program on another CPU, or one that preempts the process that
-//! polls, does not print what comes of a line before the echo of that line is out.  Several
-//! interrupt keys in one call are one note, unless the note group changes in between: then the
-//! one before has its note at once.
-//!
 //! After a panic one CPU has the output for good, with [`seize`], whoever held the lock.
 //!
 //! No wakeup is lost: input is ready before its reader is woken, both the wakeup and

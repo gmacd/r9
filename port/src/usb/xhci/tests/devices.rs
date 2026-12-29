@@ -592,6 +592,40 @@ fn slots_are_bounded() {
     machine.finish();
 }
 
+/// A second process attaches a device wherever the first is after it had a slot disabled, but
+/// for where it would wait for the turn or for the place in memory.  It gets the slot that was free just before.
+#[test]
+fn a_slot_is_forgotten_before_the_turn_goes_on() {
+    /// The commands that let a device go which has no endpoint open.
+    const COMMANDS: usize = 2;
+    let mut count = 0;
+    for after in 0..12 {
+        let (machine, number) = Machine::with_keyboard();
+        machine.device.plug(2, Gadget::new(FULL, 8));
+        let b = kproc("b", |_| {}, 0);
+        let result = Rc::new(Cell::new(None));
+        let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
+        let its_result = Rc::clone(&result);
+        let other = move || {
+            let waits_for_place = driver.usage().devices == 0;
+            if !driver.turn.is_held() && !waits_for_place {
+                let attach = || during(&device, &driver, |_| {}, || attach(&driver, 2));
+                its_result.set(Some(as_other(b, attach)));
+                set_running(A);
+            }
+        };
+        AFTER_SWITCH.set(Some((COMMANDS, after, Box::new(other))));
+        machine.run(|driver| driver.detach(number)).unwrap();
+        AFTER_SWITCH.set(None);
+        if let Some(result) = result.take() {
+            assert!(result.is_ok(), "{after}: {result:?}");
+            count += 1;
+        }
+        machine.finish();
+    }
+    assert!(count > 0, "the second process never ran");
+}
+
 /// Only one device at a time answers without an address.  The model checks it.
 #[test]
 fn a_reset_turns_off_who_has_no_address() {
