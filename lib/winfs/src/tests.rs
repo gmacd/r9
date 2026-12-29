@@ -1,5 +1,7 @@
 //! The server as a client sees it, and its pictures beside those of a slow model.
 
+mod hand;
+
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -14,7 +16,7 @@ use wintext::{PAPER, Terminal};
 
 mod consoles;
 
-use crate::cursor;
+use crate::cursor::Shape;
 use crate::{MSIZE, Memory, PIXEL_LEN, Pictures, Rect, Server, Surface, WINDOWS_MAX};
 
 /// Numbers that look random, the same ones each time.
@@ -115,6 +117,9 @@ const FRAME_TAG: u16 = 1000;
 const MOUSE: u32 = FRAME + 1;
 const KBD: u32 = FRAME + 2;
 
+/// The fid of `start`, which is not open at first.
+const START: u32 = FRAME + 3;
+
 /// The replies in `out`, as their tags and themselves.
 fn replies(out: &[u8]) -> Vec<(u16, R<'_>)> {
     let mut rest = out;
@@ -166,6 +171,7 @@ impl Client {
     fn open_links(&mut self) {
         self.walk_as(FRAME, MOUSE, &["mouse"]).unwrap();
         self.walk_as(FRAME, KBD, &["kbd"]).unwrap();
+        self.walk_as(FRAME, START, &["start"]).unwrap();
         self.walk_as(FRAME, FRAME, &["frame"]).unwrap();
         for (fid, mode) in [(FRAME, ORDWR), (MOUSE, OWRITE), (KBD, OWRITE)] {
             self.call(&T::Open { fid, mode }).unwrap();
@@ -187,7 +193,8 @@ impl Client {
     fn tell(&mut self, fid: u32, data: &[u8]) -> Vec<(u16, String)> {
         let out = self.send(3, &T::Write { fid, offset: 0, data });
         let mut told = read_replies(&out);
-        assert_eq!(told.remove(0), (3, data.len().to_string()));
+        let own = told.iter().position(|(tag, _)| *tag == 3).unwrap();
+        assert_eq!(told.remove(own).1, data.len().to_string());
         told
     }
 
@@ -336,6 +343,7 @@ struct Model {
     hidden: Vec<u32>,
     mouse: u32,
     kbd: u32,
+    is_popup: bool,
     /// What `mouse` and `kbd` are to give, one message after another.
     clicks: Vec<String>,
     keys: String,
@@ -350,6 +358,10 @@ struct World {
     /// The windows that have the keys and the mouse, by the fid of their directory.
     current: Option<u32>,
     holder: Option<u32>,
+    /// The window that a border moves, and how far its corner is from the mouse.
+    carried: Option<(u32, i32, i32)>,
+    cross: bool,
+    outline: Option<Rect>,
     cursor: Option<(i32, i32)>,
     buttons: u32,
     down: String,
@@ -379,10 +391,22 @@ impl World {
         }
     }
 
+    /// Take the mouse from the window `root`, if it has it, until all buttons are up.
+    fn drop_mouse_of(&mut self, root: u32) {
+        if self.holder != Some(root) {
+            return;
+        }
+        let is_held = self.buttons != 0;
+        if let Some(model) = self.find(Some(root)).filter(|_| is_held) {
+            model.clicks.push(format!("{} {} 0", model.place.0, model.place.1));
+        }
+        self.holder = None;
+    }
+
     /// Have the highest be the current window when that is not to be seen.
     fn settle(&mut self) {
         if !self.models.iter().any(|m| Some(m.root) == self.current && !m.is_hidden) {
-            let top = self.models.iter().rfind(|model| !model.is_hidden);
+            let top = self.models.iter().rfind(|model| !model.is_hidden && !model.is_popup);
             self.focus(top.map(|model| model.root));
         }
     }
@@ -391,9 +415,25 @@ impl World {
         let hit = self.models.iter().rposition(|model| model.pixel(x, y, false).is_some());
         let hit_root = hit.map(|at| self.models[at].root);
         let is_held = self.buttons != 0;
+        let is_in = hit.is_some_and(|at| self.models[at].rect.has(x, y));
+        let popup = self.models.iter().position(|model| model.is_popup);
+        if popup.is_none() && !is_held && buttons == 4 && hit.is_some() && !is_in {
+            let Model { root, rect, .. } = self.models[hit.unwrap()];
+            self.carried = Some((root, rect.left - x, rect.top - y));
+        }
         if !is_held {
-            let is_in = |at: usize| self.models[at].rect.has(x, y);
-            self.holder = hit_root.filter(|_| hit_root == self.current && hit.is_some_and(is_in));
+            self.holder = hit_root.filter(|_| is_in && hit_root == self.current);
+        }
+        let is_dismissed =
+            popup.is_some_and(|at| !is_held && buttons != 0 && !self.models[at].rect.has(x, y));
+        if let Some(at) = popup {
+            self.holder = Some(self.models[at].root).filter(|_| !is_dismissed);
+        }
+        if let Some((root, left, top)) = self.carried {
+            if let Some(Model { rect, .. }) = self.find(Some(root)) {
+                *rect = rect.moved(x + left - rect.left, y + top - rect.top);
+            }
+            self.carried.take_if(|_| buttons & 4 == 0);
         }
         let is_changed = buttons != self.buttons;
         if let Some(model) = self.find(self.holder) {
@@ -404,7 +444,10 @@ impl World {
             }
         }
         (self.cursor, self.buttons) = (Some((x, y)), buttons);
-        if let Some(at) = hit
+        if is_dismissed {
+            self.models.remove(popup.unwrap());
+        } else if let Some(at) = hit
+            && popup.is_none()
             && !is_held
             && buttons & 1 != 0
         {
@@ -419,6 +462,9 @@ impl Model {
     /// The pixel at `x`, `y` of the screen, if the window has one there.
     fn pixel(&self, x: i32, y: i32, is_current: bool) -> Option<u32> {
         let Rect { left, top, right, bottom } = self.rect;
+        if self.is_popup && !self.rect.has(x, y) {
+            return None;
+        }
         if self.is_hidden || x < left - 2 || x >= right + 2 || y < top - 26 || y >= bottom + 2 {
             return None;
         }
@@ -444,12 +490,20 @@ impl Model {
 fn check_picture(client: &Client, world: &World) {
     for y in 0..HEIGHT as i32 {
         for x in 0..WIDTH as i32 {
-            let arrow = world.cursor.and_then(|(left, top)| cursor::pixel(x - left, y - top));
+            let shape = if world.cross { Shape::Cross } else { Shape::Arrow };
+            let mark = world.cursor.and_then(|(left, top)| shape.pixel(x - left, y - top));
+            let is_line = world.outline.is_some_and(|Rect { left, top, right, bottom }| {
+                let is_inside = |by| {
+                    (left + by..right - by).contains(&x) && (top + by..bottom - by).contains(&y)
+                };
+                is_inside(0) && !is_inside(2)
+            });
+            let mark = mark.or(is_line.then_some(0xffe0_4040));
             let of_windows = || {
                 let mut highest_first = world.models.iter().rev();
                 highest_first.find_map(|model| model.pixel(x, y, world.current == Some(model.root)))
             };
-            let wanted = arrow.or_else(of_windows).unwrap_or(BACKGROUND);
+            let wanted = mark.or_else(of_windows).unwrap_or(BACKGROUND);
             assert_eq!(client.pixel(x as usize, y as usize), wanted, "at {x}, {y}");
         }
     }
@@ -466,10 +520,15 @@ fn check_inputs(client: &mut Client, world: &mut World) {
 }
 
 fn new_model(client: &mut Client, random: &mut Random) -> Model {
+    new_model_of(client, random, false)
+}
+
+fn new_model_of(client: &mut Client, random: &mut Random, is_popup: bool) -> Model {
     let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 40) as i32 - 40);
     let [width, height] = [(); 2].map(|()| random.below(70) as i32 + 1);
     let label = ["one", "", "a long name for a window"][random.below(3)];
-    let spec = format!("new -r {x} {y} {width} {height} -l {label}");
+    let kind = if is_popup { "-m " } else { "" };
+    let spec = format!("new {kind}-r {x} {y} {width} {height} -l {label}");
     let root = client.attach(&spec).unwrap();
     let [ctl, fb, fbctl, cons] =
         ["wctl", "fb", "fbctl", "cons"].map(|name| client.open(root, name, ORDWR).unwrap());
@@ -491,6 +550,7 @@ fn new_model(client: &mut Client, random: &mut Random) -> Model {
         hidden: vec![0; len],
         mouse,
         kbd,
+        is_popup,
         clicks: Vec::new(),
         keys: String::new(),
         place: (0, 0),
@@ -565,16 +625,55 @@ fn play(client: &mut Client, world: &mut World, random: &mut Random) {
     world.point(x, y, buttons);
 }
 
+/// Close all files of `model`, and with them its window.
+fn let_go(client: &mut Client, model: &Model) {
+    let fids = [model.root, model.ctl, model.fbctl, model.cons, model.mouse, model.kbd];
+    for fid in fids.into_iter().chain(model.fb) {
+        client.clunk(fid);
+    }
+}
+
+/// Make a popup of some size, which takes the mouse from the window that has it.
+fn add_popup(client: &mut Client, world: &mut World, random: &mut Random) {
+    let mut model = new_model_of(client, random, true);
+    let (width, height) = (model.rect.width(), model.rect.height());
+    let (screen_width, screen_height) = (WIDTH as i32, HEIGHT as i32);
+    let (x, y) = world.cursor.unwrap_or((screen_width / 2, screen_height / 2));
+    let left = (x - width / 2).max(0).min(screen_width - width);
+    let top = (y - height / 2).max(0).min(screen_height - height);
+    model.rect = Rect::new(left, top, width, height);
+    if world.buttons != 0 {
+        model.place = (x - left, y - top);
+        model.clicks.push(format!("{} {} {}", x - left, y - top, world.buttons));
+    }
+    if let Some(holder) = world.holder {
+        world.drop_mouse_of(holder);
+    }
+    world.carried = None;
+    world.holder = Some(model.root);
+    world.models.push(model);
+}
+
 /// Do something at random to one of the windows, or to how many there are.
 fn act(client: &mut Client, world: &mut World, random: &mut Random) {
     if random.below(2) == 0 {
         return play(client, world, random);
     }
-    let count = world.models.len();
+    let popup = world.models.iter().position(|model| model.is_popup);
+    match popup {
+        None if random.below(12) == 0 => return add_popup(client, world, random),
+        Some(at) if random.below(12) == 0 => {
+            let model = world.models.remove(at);
+            world.holder.take_if(|holder| *holder == model.root);
+            return let_go(client, &model);
+        }
+        _ => {}
+    }
+    let count = popup.unwrap_or(world.models.len());
     if count == 0 || (count < 6 && random.below(6) == 0) {
         let model = new_model(client, random);
         let root = model.root;
-        world.models.push(model);
+        world.models.insert(count, model);
         world.focus(Some(root));
         return;
     }
@@ -611,7 +710,7 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
         2 => {
             client.write(model.ctl, "top\n").unwrap();
             let model = world.models.remove(at);
-            world.models.push(model);
+            world.models.insert(count - 1, model);
         }
         3 => {
             client.write(model.ctl, "bottom").unwrap();
@@ -622,12 +721,9 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
             model.is_hidden = !model.is_hidden;
             let command = if model.is_hidden { "hide" } else { "unhide" };
             client.write(model.ctl, command).unwrap();
-            if model.is_hidden && world.holder == Some(root) {
-                if world.buttons != 0 {
-                    let (x, y) = model.place;
-                    model.clicks.push(format!("{x} {y} 0"));
-                }
-                world.holder = None;
+            if model.is_hidden {
+                world.carried.take_if(|(carried, ..)| *carried == root);
+                world.drop_mouse_of(root);
             }
             world.settle();
         }
@@ -644,10 +740,8 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
         }
         _ => {
             let model = world.models.remove(at);
-            let fids = [model.root, model.ctl, model.fbctl, model.cons, model.mouse, model.kbd];
-            for fid in fids.into_iter().chain(model.fb) {
-                client.clunk(fid);
-            }
+            let_go(client, &model);
+            world.carried.take_if(|(carried, ..)| *carried == root);
             if world.holder == Some(root) {
                 world.holder = None;
             }
@@ -724,7 +818,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
     const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl";
-    for (path, wanted) in [("", "1 2"), ("1", FILES)] {
+    for (path, wanted) in [("", "sweep pick hidden 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
         let mut rest = &data[..];
@@ -1018,7 +1112,7 @@ fn there_is_an_end_to_fids() {
     let mut client = Client::new();
     let all = client.attach("").unwrap();
     let refused = (100..10_000).find(|&fid| client.walk_as(all, fid, &[]).is_err());
-    assert_eq!(refused, Some(100 + 4096 - 4));
+    assert_eq!(refused, Some(100 + 4096 - 5));
     client.clunk(100);
     client.walk_as(all, 100, &[]).unwrap();
 }

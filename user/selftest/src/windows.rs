@@ -9,12 +9,13 @@ use libr9::screen::{PIXEL_LEN, Pixels, Screen, open_window};
 use libr9::{Dir, File, Forked, ORDWR, OREAD};
 
 use super::harness::{capture, expect, read_file, write_file};
+use super::menus;
 
-const BACKGROUND: u32 = 0xff30_4050;
+pub const BACKGROUND: u32 = 0xff30_4050;
 const CURRENT_FRAME: u32 = 0xff40_80d0;
 const FRAME: u32 = 0xff70_7880;
-const WHITE: u32 = 0xffff_ffff;
-const BLACK: u32 = 0xff00_0000;
+pub const WHITE: u32 = 0xffff_ffff;
+pub const BLACK: u32 = 0xff00_0000;
 const RED: u32 = 0xffff_0000;
 const GREEN: u32 = 0xff00_ff00;
 const GREY: u32 = 0xff40_4040;
@@ -38,7 +39,7 @@ struct Listener {
 }
 
 /// The number of processes of the window system.
-const PROCESSES: usize = 5;
+pub const PROCESSES: usize = 6;
 
 /// Run every check, on a machine with the screen `screen`.
 ///
@@ -132,6 +133,7 @@ pub fn check(screen: &Screen) {
     expect(processes().len() == PROCESSES - 1, "wsys without a keyboard");
     drop(kbd);
     stop(1);
+    menus::check(&screen);
     check_both_killed();
     expect(libr9::path_remove("/srv/wsys").is_ok(), "/srv/wsys stays");
     libr9::println!("windows: ok");
@@ -156,7 +158,7 @@ fn start() {
 }
 
 /// The processes of the window system.
-fn processes() -> Vec<u64> {
+pub fn processes() -> Vec<u64> {
     let all = libr9::processes().unwrap_or_default();
     all.iter().filter(|process| process.name == "wsys").map(|process| process.pid).collect()
 }
@@ -224,7 +226,7 @@ fn check_both_killed() {
         expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
         expect(wait_until(|| !processes().contains(&ours[4])), "wsys sends notes yet");
         libr9::sleep(ENDING_MS);
-        is_done = processes() == ours[2..4];
+        is_done = processes().starts_with(&ours[2..4]);
         write_file("/dev/mousein", b"A 5 5 0");
         write_file("/dev/mousein", b"A 6 6 0");
         expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
@@ -468,7 +470,7 @@ fn check_no_output() {
 /// Kill the process `which` of the window system, by age: the server or the one that shows
 /// the frames.  After that the screen, the mouse and the keyboard are free, and nothing can
 /// be mounted.
-fn stop(which: usize) {
+pub fn stop(which: usize) {
     let ours = processes();
     expect(ours.len() >= PROCESSES - 1, "wsys has too few processes");
     write_file(&format!("/proc/{}/ctl", ours[which]), b"kill");
@@ -518,14 +520,14 @@ fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
 }
 
 /// The real screen, behind the window system's back.
-struct Shown {
+pub struct Shown {
     screen: Screen,
 }
 
 impl Shown {
     /// Expect the pixels in `wanted`, as `x`, `y` and colour, to be there soon.
     #[track_caller]
-    fn expect_all(&self, wanted: &[(usize, usize, u32)]) {
+    pub fn expect_all(&self, wanted: &[(usize, usize, u32)]) {
         let is_right = || wanted.iter().all(|&(x, y, pixel)| self.pixel(x, y) == pixel);
         if !wait_until(is_right) {
             for &(x, y, pixel) in wanted {
@@ -547,13 +549,22 @@ impl Shown {
 
 /// Wait until `is_so`, and return whether it came to be.  There are frames meanwhile, so
 /// that both buffers get what has changed.
-fn wait_until(is_so: impl Fn() -> bool) -> bool {
+pub fn wait_until(is_so: impl Fn() -> bool) -> bool {
+    wait_with(is_so, nudge)
+}
+
+/// Wait as [`wait_until`] does, and make no window, which would take a number.
+pub fn wait_quietly(is_so: impl Fn() -> bool) -> bool {
+    wait_with(is_so, || {})
+}
+
+fn wait_with(is_so: impl Fn() -> bool, meanwhile: impl Fn()) -> bool {
     let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
     while !is_so() {
         if libr9::nsec() > end {
             return false;
         }
-        nudge();
+        meanwhile();
         libr9::sleep(20);
     }
     true

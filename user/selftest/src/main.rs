@@ -43,6 +43,7 @@ mod forks;
 mod harness;
 mod input;
 mod interrupt;
+mod menus;
 mod notes;
 mod ramfs;
 mod scripts;

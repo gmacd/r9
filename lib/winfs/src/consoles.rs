@@ -23,8 +23,8 @@ use crate::desk::{Desk, ERR_GONE};
 use crate::inputs::ERR_CLOSED;
 use crate::server::put;
 
-/// The most reads and writes of `cons` that wait, in all windows together.  With a flip and a
-/// read of `mouse` and of `kbd` for each window they leave room in the 256 requests that the
+/// The most reads and writes of `cons` that wait, in all windows together.  With what
+/// else can wait they leave room in the 256 requests that the
 /// kernel can have unanswered.
 pub(crate) const WAITING_MAX: usize = 128;
 
