@@ -26,6 +26,7 @@ pub fn check(own: u64) {
     check_directory();
     check_remove();
     check_large_file();
+    check_replace();
     check_cat();
     check_exec();
     check_two_writers();
@@ -106,6 +107,34 @@ fn check_large_file() {
     expect(read_file("/tmp/large") == data, "a large file read back wrong");
     expect(libr9::remove("/tmp/large"), "the remove of a large file failed");
     libr9::println!("ramfs: large file ok");
+}
+
+/// A file takes the place of another, also where that was cut short at any step before.
+fn check_replace() {
+    let (path, new, aside) = ("/tmp/saved", "/tmp/new", "/tmp/saved.~old");
+    let is_there = |path: &str| libr9::path_stat(path).is_ok();
+    // The files that are there before, and what they have.
+    for before in [&[][..], &[path], &[aside], &[path, aside]] {
+        for &file in before {
+            write_file(file, b"old");
+        }
+        write_file(new, b"new");
+        let is_done = libr9::path_replace(path, new).is_ok();
+        expect(is_done && read_file(path) == b"new", "a file did not take another's place");
+        expect(!is_there(new) && !is_there(aside), "a replaced file left something");
+        expect(libr9::remove(path), "the remove of a replaced file failed");
+    }
+    write_file(aside, b"old");
+    let is_done = libr9::finish_replace(path).is_ok() && libr9::finish_replace(path).is_ok();
+    expect(is_done && read_file(path) == b"old", "the old file did not get its name back");
+    let is_kept = libr9::path_replace(path, new).is_err() && read_file(path) == b"old";
+    expect(is_kept && !is_there(aside), "a failed replacement lost the old file");
+    for (path, new) in [(path, "/new"), (path, aside), ("/tmp/", path), ("/tmp/dir", path)] {
+        let _ = libr9::File::create("/tmp/dir", libr9::OREAD, libr9::DMDIR | 0o755);
+        expect(libr9::path_replace(path, new).is_err(), "a bad replacement was done");
+    }
+    expect(libr9::path_remove("/tmp/dir").is_ok(), "a directory was replaced");
+    expect(libr9::remove(path), "the remove of a replaced file failed");
 }
 
 /// `cat` prints a file.

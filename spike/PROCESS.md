@@ -32,6 +32,8 @@
 `spike/gate.sh` runs: `cargo fmt --check`, aarch64 build and clippy, a build of x86_64 and
 riscv64, `cargo xtask test`, and the QEMU boot check for each supported
 machine.
+It ends with `card-check.sh`, which leaves a kernel in `target` that has only a core of programs in
+memory: run `xtask dist` before measuring or checking anything else.
 
 ## Code rules
 
