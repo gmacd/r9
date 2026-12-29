@@ -67,8 +67,10 @@
 //! shell gives up what it does for an `interrupt`, and any other ends with the note as its
 //! status.  `sigexit` runs when the shell ends, but not when a child does.
 //!
-//! Three things are left as they are.  A note that comes between the last look and the
-//! read of standard input is seen only after that read, whose line then runs.  When two
+//! Four things are left as they are.  A note that comes between the last look and the
+//! read of standard input is seen only after that read, whose line then runs, and one between
+//! the last look and `wait` only when a child ends or another note comes.  A note with a
+//! function that comes just before a program starts doesn't reach the program.  When two
 //! notes with no function come at once the second ends `sigexit`.  The shell remembers each
 //! command with `&` until a `wait` asks for it, so a loop that makes them without end grows.
 //!

@@ -66,6 +66,8 @@ struct Fake {
     claims: usize,
     /// Whether the interrupt key is pressed when the shell looks for a program.
     is_interrupted_early: bool,
+    /// Whether it is pressed when a child is about to be started.
+    is_interrupted_at_start: bool,
     /// How many of the next waits the interrupt key ends.
     interrupts: usize,
 }
@@ -123,6 +125,7 @@ impl Fake {
             is_on_console: false,
             claims: 0,
             is_interrupted_early: false,
+            is_interrupted_at_start: false,
             interrupts: 0,
         }
     }
@@ -413,6 +416,12 @@ impl Machine for Fake {
     }
 
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
+        if core::mem::take(&mut self.is_interrupted_at_start) {
+            self.notes.push_back(b"interrupt".to_vec());
+        }
+        if !self.notes.is_empty() {
+            return Err(Error::new("interrupted"));
+        }
         if self.process.ended.len() == 60 {
             return Err(Error::new("no processes"));
         }
@@ -1306,16 +1315,20 @@ fn a_note_before_a_read_loses_no_line() {
 }
 
 #[test]
-fn an_interrupt_keeps_a_program_that_is_looked_for_from_starting() {
+fn an_interrupt_just_before_a_program_starts_isnt_lost() {
     for (input, expected, started) in [
         ("true; echo no\n", "next\n", 1),
         ("fn sigint {echo int}; true; echo on\n", "int\non\nnext\n", 4),
     ] {
-        let mut fake = Fake::new(&[input, "echo next\n"]);
-        fake.is_interrupted_early = true;
-        let first = fake.last_pid;
-        let (output, _, _) = outcome(&mut fake, &["-i"]);
-        assert_eq!((output.as_str(), fake.last_pid - first), (expected, started), "{input}");
+        for is_at_start in [false, true] {
+            let mut fake = Fake::new(&[input, "echo next\n"]);
+            fake.is_interrupted_early = !is_at_start;
+            fake.is_interrupted_at_start = is_at_start;
+            let first = fake.last_pid;
+            let (output, _, _) = outcome(&mut fake, &["-i"]);
+            let found = (output.as_str(), fake.last_pid - first);
+            assert_eq!(found, (expected, started), "{input} {is_at_start}");
+        }
     }
 }
 

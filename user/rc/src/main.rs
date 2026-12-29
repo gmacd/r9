@@ -176,6 +176,9 @@ impl Machine for System {
     }
 
     fn wait(&mut self) -> Result<Waited, Error> {
+        if CAME.load(Ordering::Relaxed) != 0 {
+            return Ok(Waited::Interrupted);
+        }
         match libr9::wait() {
             Ok(ended) => Ok(Waited::Ended(ended.pid, ended.status.into_bytes())),
             Err(err) if err == "wait: no children" => Ok(Waited::Nobody),
