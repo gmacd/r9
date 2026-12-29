@@ -14,24 +14,24 @@ use crate::usb::xhci::device::{
 };
 use crate::usb::{
     Bus as _, CONTROL_MAX, Data, ERR_BADREQUEST, ERR_DETACHED, ERR_NO_ANSWER, ERR_PACKET, ERR_PORT,
-    ERR_STALLED, ERR_TIMED_OUT, Phase, Pipe,
+    ERR_STALLED, ERR_TIMED_OUT, Phase, Pipe, Socket,
 };
 use usb::{PortFeature, Setup, Speed};
 
 pub(super) const FULL: u32 = 1;
-const LOW: u32 = 2;
+pub(super) const LOW: u32 = 2;
 pub(super) const HIGH: u32 = 3;
 
 /// Reads `len` bytes that count up, and writes as many.
-fn get(len: u16) -> Setup {
+pub(super) fn get(len: u16) -> Setup {
     Setup { request_type: 0xc0, request: 1, value: 0, index: 0, len }
 }
 
-fn put(len: u16) -> Setup {
+pub(super) fn put(len: u16) -> Setup {
     Setup { request_type: 0x40, ..get(len) }
 }
 
-fn keys() -> Pipe {
+pub(super) fn keys() -> Pipe {
     Pipe::new(1, true).unwrap()
 }
 
@@ -70,25 +70,25 @@ impl Machine {
         result
     }
 
-    fn attach(&self, port: u8) -> crate::Result<u32> {
+    pub fn attach(&self, port: u8) -> crate::Result<u32> {
         self.run(|driver| attach(driver, port))
     }
 
-    fn get(&self, number: u32, len: u16) -> crate::Result<Vec<u8>> {
+    pub fn get(&self, number: u32, len: u16) -> crate::Result<Vec<u8>> {
         self.run(|driver| ask(driver, number, get(len)))
     }
 
-    fn put(&self, number: u32, bytes: &[u8]) -> crate::Result<usize> {
+    pub fn put(&self, number: u32, bytes: &[u8]) -> crate::Result<usize> {
         let setup = put(bytes.len() as u16);
         self.run(|driver| driver.control(number, setup, Data::ToDevice(bytes)))
     }
 
     /// Make an endpoint and open it.
-    fn open(&self, number: u32, pipe: Pipe, max_packet: u16) -> crate::Result<()> {
+    pub fn open(&self, number: u32, pipe: Pipe, max_packet: u16) -> crate::Result<()> {
         self.run(|driver| open(driver, number, pipe, max_packet))
     }
 
-    fn read(&self, number: u32, pipe: Pipe) -> crate::Result<Vec<u8>> {
+    pub fn read(&self, number: u32, pipe: Pipe) -> crate::Result<Vec<u8>> {
         self.run(|driver| read(driver, number, pipe))
     }
 
@@ -107,18 +107,23 @@ impl Machine {
 }
 
 /// The step from one case to the next, which is `step` where each takes long.
-fn every(step: usize) -> usize {
+pub(super) fn every(step: usize) -> usize {
     if cfg!(miri) { step } else { 1 }
+}
+
+/// A root port.
+pub(super) fn at_root(port: u8) -> Socket {
+    Socket { hub: 0, port }
 }
 
 fn attach(driver: &Driver, port: u8) -> crate::Result<u32> {
     driver.set_port_feature(port, PortFeature::Reset as u16)?;
     let status = driver.port_status(port)?;
     let speed = ::usb::PortStatus::parse(&status).unwrap().speed().ok_or(ERR_PORT)?;
-    driver.attach(port, speed)
+    driver.attach(at_root(port), speed)
 }
 
-fn ask(driver: &Driver, number: u32, setup: Setup) -> crate::Result<Vec<u8>> {
+pub(super) fn ask(driver: &Driver, number: u32, setup: Setup) -> crate::Result<Vec<u8>> {
     let mut answer = std::vec![0xee; setup.len.into()];
     let len = driver.control(number, setup, Data::ToHost(&mut answer))?;
     assert!(answer[len..].iter().all(|byte| *byte == 0xee), "more than the answer");
@@ -126,13 +131,13 @@ fn ask(driver: &Driver, number: u32, setup: Setup) -> crate::Result<Vec<u8>> {
     Ok(answer)
 }
 
-fn open(driver: &Driver, number: u32, pipe: Pipe, max_packet: u16) -> crate::Result<()> {
+pub(super) fn open(driver: &Driver, number: u32, pipe: Pipe, max_packet: u16) -> crate::Result<()> {
     driver.make_endpoint(number, pipe)?;
     driver.set_max_packet(number, pipe, max_packet)?;
     driver.open(number, pipe)
 }
 
-fn read(driver: &Driver, number: u32, pipe: Pipe) -> crate::Result<Vec<u8>> {
+pub(super) fn read(driver: &Driver, number: u32, pipe: Pipe) -> crate::Result<Vec<u8>> {
     let mut packet = std::vec![0xee; 1024];
     let len = driver.read(number, pipe, &mut packet)?;
     packet.truncate(len);
@@ -154,7 +159,7 @@ fn devices_of_every_speed_get_an_address() {
             assert_eq!(machine.get(number, 200), Ok(count_up(200)));
             let info = machine.driver.endpoint(number, Pipe::CONTROL).unwrap();
             assert_eq!((info.max_packet, info.phase), (size.into(), Phase::Enabled));
-            assert_eq!(machine.driver.find(number).map(|device| device.port), Some(2));
+            assert_eq!(machine.driver.find(number).map(|device| device.socket), Some(at_root(2)));
             machine.finish();
         }
     }
@@ -183,8 +188,9 @@ fn a_controller_can_be_stopped_with_devices() {
     let number = machine.attach(1).unwrap();
     machine.open(number, keys(), 8).unwrap();
     let driver = Arc::clone(&machine.driver);
+    let start = NOW_MS.get();
     let stop = move |now| {
-        if now == 50 {
+        if now == start + 50 {
             driver.stop("not wanted");
             driver.stop("again");
         }
@@ -313,8 +319,9 @@ fn a_silent_device_holds_up_no_other() {
     let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
     let done = Rc::new(Cell::new(false));
     let its_done = Rc::clone(&done);
+    let start = NOW_MS.get();
     let more = move |now: u64| {
-        if now == 50 {
+        if now == start + 50 {
             let answer =
                 as_other(b, || during(&device, &driver, |_| {}, || ask(&driver, other, get(9))));
             its_done.set(answer == Ok(count_up(9)));
@@ -635,11 +642,11 @@ fn a_reset_turns_off_who_has_no_address() {
     let reset = |port| machine.run(|driver| driver.set_port_feature(port, 4));
     reset(1).unwrap();
     reset(2).unwrap();
-    assert_eq!(machine.run(|driver| driver.attach(1, Speed::Full)), Err(ERR_PORT));
-    assert_eq!(machine.run(|driver| driver.attach(2, Speed::Full)), Err(ERR_PORT));
+    assert_eq!(machine.run(|driver| driver.attach(at_root(1), Speed::Full)), Err(ERR_PORT));
+    assert_eq!(machine.run(|driver| driver.attach(at_root(2), Speed::Full)), Err(ERR_PORT));
     reset(2).unwrap();
-    let low = machine.run(|driver| driver.attach(2, Speed::Low)).unwrap();
-    assert_eq!(machine.run(|driver| driver.attach(2, Speed::Low)), Err(ERR_INUSE));
+    let low = machine.run(|driver| driver.attach(at_root(2), Speed::Low)).unwrap();
+    assert_eq!(machine.run(|driver| driver.attach(at_root(2), Speed::Low)), Err(ERR_INUSE));
     machine.attach(1).unwrap();
     assert_eq!(machine.get(low, 9), Ok(count_up(9)));
     assert_eq!(reset(3), Err(ERR_PORT));
@@ -717,12 +724,12 @@ fn session(driver: &Driver, port: u8) -> crate::Result<()> {
     result
 }
 
-fn use_device(driver: &Driver, number: u32) -> crate::Result<()> {
+pub(super) fn use_device(driver: &Driver, number: u32) -> crate::Result<()> {
     use_device_but_detach(driver, number)?;
     driver.detach(number)
 }
 
-fn use_device_but_detach(driver: &Driver, number: u32) -> crate::Result<()> {
+pub(super) fn use_device_but_detach(driver: &Driver, number: u32) -> crate::Result<()> {
     driver.open(number, Pipe::CONTROL)?;
     ask(driver, number, Setup::device_descriptor(18))?;
     driver.control(number, Setup::set_configuration(1), Data::ToDevice(&[]))?;
@@ -765,7 +772,7 @@ fn a_device_may_go_at_any_time() {
             let machine = Machine::new(|_| {});
             machine.device.plug(1, keyboard());
             let at = machine.device.inner().accesses + at;
-            machine.device.inner().bus.unplugs_at = Some((at, 1, tells));
+            machine.device.inner().bus.unplugs_at = Some((at, 1, 0, tells));
             let result = machine.run(|driver| session(driver, 1));
             assert!(NOW_MS.get() < 100, "{result:?} took {} ms", NOW_MS.get());
             let is_over = machine.device.inner().bus.unplugs_at.is_some();
@@ -1053,8 +1060,9 @@ fn a_write_does_not_wait_for_what_was_taken_away() {
     machine.device.with_gadget(1, |gadget| gadget.is_silent = true);
     let b = kproc("b", |_| {}, 0);
     let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
+    let start = NOW_MS.get();
     let more = move |now: u64| {
-        if now == 50 {
+        if now == start + 50 {
             device.with_gadget(1, |gadget| {
                 (gadget.is_silent, gadget.halted) = (false, std::vec![2]);
             });
@@ -1253,10 +1261,10 @@ fn a_port_is_off_after_any_failed_attach() {
     machine.device.plug(1, Gadget::new(FULL, 8));
     let is_enabled = || machine.device.inner().portsc[0] & 2 != 0;
     machine.run(|driver| driver.set_port_feature(1, 4)).unwrap();
-    assert_eq!(machine.run(|driver| driver.attach(1, Speed::High)), Err(ERR_PORT));
+    assert_eq!(machine.run(|driver| driver.attach(at_root(1), Speed::High)), Err(ERR_PORT));
     assert!(!is_enabled());
     let number = machine.attach(1).unwrap();
-    assert_eq!(machine.run(|driver| driver.attach(1, Speed::Full)), Err(ERR_INUSE));
+    assert_eq!(machine.run(|driver| driver.attach(at_root(1), Speed::Full)), Err(ERR_INUSE));
     assert!(is_enabled());
     assert_eq!(machine.get(number, 3), Ok(count_up(3)));
 
@@ -1280,7 +1288,7 @@ fn a_reset_waits_until_the_other_device_has_its_address() {
     let was_held = Rc::new(Cell::new(false));
     let its_look = Rc::clone(&was_held);
     at_switch(0, move || its_look.set(driver.turn.is_held()));
-    let number = machine.run(|driver| driver.attach(2, Speed::Full)).unwrap();
+    let number = machine.run(|driver| driver.attach(at_root(2), Speed::Full)).unwrap();
     assert!(was_held.get(), "a reset could come between");
     assert_eq!(machine.get(number, 3), Ok(count_up(3)));
     machine.finish();

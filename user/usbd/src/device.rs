@@ -3,7 +3,7 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use libr9::{Error, File};
-use usb::Setup;
+use usb::{Endpoint, Setup};
 
 use crate::USB;
 
@@ -51,6 +51,16 @@ impl Device {
     /// What `ctl` of the device called `name` says.
     pub fn lines(name: &str) -> Result<String, Error> {
         read_text(&format!("{USB}/{name}.0/ctl"))
+    }
+
+    /// Make `endpoint`, which sends by interrupts, and open its `data` and `ctl`.
+    pub fn open_endpoint(&self, endpoint: &Endpoint) -> Result<(File, File), Error> {
+        self.control(&format!("new {} intr r", endpoint.number))?;
+        let name = format!("{}.{}", self.name, endpoint.number);
+        let ctl = File::open(&format!("{USB}/{name}/ctl"), libr9::OWRITE)?;
+        ctl.write(format!("maxpkt {}", endpoint.max_packet_size).as_bytes())?;
+        ctl.write(format!("pollival {}", endpoint.interval).as_bytes())?;
+        Ok((File::open(&format!("{USB}/{name}/data"), libr9::OREAD)?, ctl))
     }
 
     pub fn fds(&self) -> [u64; 2] {

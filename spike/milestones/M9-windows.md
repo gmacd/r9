@@ -39,6 +39,8 @@ A window's directory:
 | `label` | the title | sets it |
 | `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete` |
 | `mouse`, `kbd` | as the kernel's, for this window (T13) | |
+| `cons` | what is typed while nobody has `kbd` open (T14) | adds to the window's text |
+| `consctl` | | `rawon`, `rawoff`, `notegroup pid` |
 
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.

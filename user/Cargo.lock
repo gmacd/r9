@@ -417,6 +417,15 @@ dependencies = [
  "font",
  "input",
  "ninep",
+ "wintext",
+]
+
+[[package]]
+name = "wintext"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
 ]
 
 [[package]]

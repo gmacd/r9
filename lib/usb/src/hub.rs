@@ -155,8 +155,9 @@ impl PortStatus {
         self.has(4)
     }
 
+    /// Some hubs never set the bit for it, but a port with a connection has power.
     pub fn is_powered(self) -> bool {
-        self.has(8)
+        self.has(8) || self.is_connected()
     }
 
     /// The speed of the device, known once the port is enabled.

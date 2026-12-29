@@ -2,7 +2,7 @@
 //! output lock, and is kept in an [`EarlyLog`] until there is one.  Input comes from two
 //! sources: the UART's driver, in its interrupt handler or a process that polls, gives it
 //! to [`receive`], and a keyboard's, by way of [`crate::devinput`], to [`receive_key`].
-//! Both edit and echo it as one terminal's, as [`crate::line`] says, whether or not
+//! Both edit and echo it as one terminal's, as [`input::line`] says, whether or not
 //! anybody reads.  Readers take it with [`read`].
 //!
 //! # Locks
@@ -80,7 +80,6 @@
 //! as the FIFO takes to have in it what raises that.
 
 use crate::arch::cpu_id;
-use crate::line::{Echo, Line, SOURCES, Source, is_continuation};
 use crate::mcslock::{IrqLock, LockNode};
 use crate::once::Once;
 use crate::proc::note;
@@ -89,6 +88,7 @@ use crate::sleep::Rendez;
 use core::cell::SyncUnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use input::line::{Echo, Line, SOURCES, Source, is_continuation};
 
 pub trait Uart: Sync {
     fn putb(&self, b: u8);
@@ -338,7 +338,7 @@ pub fn set_reset(reset: fn()) {
 /// reset keys.  [`receive`] does this for every byte.  After a panic, when
 /// nobody reads the input, the panic handler does it alone.
 pub fn watch_for_reset(b: u8) {
-    Source::Uart.watch_for_reset(b);
+    watch_source_for_reset(Source::Uart, b);
 }
 
 /// Note a character of the keyboard as [`watch_for_reset`] does, for one that does not
@@ -347,15 +347,13 @@ pub(crate) fn watch_key_for_reset(key: char) {
     Typed::key(key).watch_for_reset();
 }
 
-impl Source {
-    /// Note the byte `b`, typed at this source, as [`watch_for_reset`] says.
-    fn watch_for_reset(self, b: u8) {
-        static KEYS: [ResetKeys; SOURCES] = [const { ResetKeys::new() }; SOURCES];
-        if KEYS[self as usize].completed_by(b)
-            && let Some(reset) = RESET.get()
-        {
-            reset();
-        }
+/// Note the byte `b`, typed at `source`, as [`watch_for_reset`] says.
+fn watch_source_for_reset(source: Source, b: u8) {
+    static KEYS: [ResetKeys; SOURCES] = [const { ResetKeys::new() }; SOURCES];
+    if KEYS[source as usize].completed_by(b)
+        && let Some(reset) = RESET.get()
+    {
+        reset();
     }
 }
 
@@ -384,7 +382,7 @@ impl Typed {
     }
 
     fn watch_for_reset(&self) {
-        self.bytes().iter().for_each(|&b| self.source.watch_for_reset(b));
+        self.bytes().iter().for_each(|&b| watch_source_for_reset(self.source, b));
     }
 }
 
@@ -1151,7 +1149,7 @@ pub(crate) mod tests {
         let _lock = crate::proc::lock_for_test();
         crate::proc::reset_for_test();
         record();
-        type_keys(&[1; crate::line::LINE_LEN]);
+        type_keys(&[1; input::line::LINE_LEN]);
         Console::set_uart(&PastedUart);
         let paste = b"abcdefg\n".repeat(400);
         *PASTED.lock().unwrap() = Pasted {
@@ -1171,7 +1169,7 @@ pub(crate) mod tests {
             let pasted = PASTED.lock().unwrap();
             (paste.len() - pasted.paste.len(), pasted.lost)
         };
-        assert!(came >= 2 * crate::line::LINE_LEN * RUB_OUT.len());
+        assert!(came >= 2 * input::line::LINE_LEN * RUB_OUT.len());
         assert_eq!(lost, 0);
         INPUT.with_leaf(|input| input.line.hold_raw());
         assert_eq!(taken(), paste[..came]);

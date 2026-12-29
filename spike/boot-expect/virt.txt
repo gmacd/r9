@@ -173,6 +173,8 @@ usb: plug 200 high
 usb: 200 unplugs ok
 usb: input ok
 qwerty
+hubs
+no hubs
 keys
 pipeline 1
 script a b

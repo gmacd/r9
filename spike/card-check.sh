@@ -86,7 +86,7 @@ run 'echo a | wc; lc /boot; echo shell^ed' "shelled" ""
 hasnt "mc: "
 has "^bin .*rc"
 has "init: no disk with the other programs"
-hasnt " 1 *1 *2"
+hasnt " 1 *1 *2 *$"
 
 echo other >"$dir/build"
 cp "$dir/build" "$dir/card/lib/build"
@@ -122,4 +122,50 @@ cargo xtask fsck "$dir/card.img" >/dev/null 2>&1 || fail "the card is not in ord
 run 'cat $home/note; echo shell^ed' "shelled" "$card"
 has "kept"
 dd if="$dir/card.img" bs=1M skip=1 count=64 status=none | cmp - "$dir/boot" || fail "the firmware's part was changed"
+
+# A disk that can only be read, as is any card in the slot of a Raspberry Pi 5 for now.  QEMU has no
+# such cards.
+args=$(cargo xtask qemu-args --arch aarch64 --machine virt 2>/dev/null) || fail "no arguments"
+cp "$dir/card.img" "$dir/locked"
+run 'echo a b c | wc; echo x >/n/disk/new
+touch /n/disk/bin/wc; echo kept >$home/note; cat $home/note; echo home $home; halt' \
+    "$halted" "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "^init: /dev/sd0/fs is on /n/disk, only read"
+has " 1 *3 *6"
+has "file system is only read"
+has "kept"
+has "home /tmp"
+hasnt "did not end"
+hasnt "another build"
+cmp "$dir/card.img" "$dir/locked" || fail "a locked card was changed"
+
+# A disk that can be written is taken before one that can't.
+cargo xtask mkfs "$dir/other" 16M >/dev/null 2>&1 || fail "no image"
+run 'echo home $home; halt' "$halted" \
+    "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0 \
+    -drive if=none,id=d1,format=raw,file=$dir/other -device virtio-blk-device,drive=d1"
+has "home /n/disk/usr/none"
+run 'echo home $home; halt' "$halted" \
+    "-drive if=none,id=d1,format=raw,file=$dir/other -device virtio-blk-device,drive=d1 \
+    -drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "home /n/disk/usr/none"
+
+# A free block is marked as used: a locked disk isn't repaired, and there is a shell all the same.
+python3 - "$dir/locked" <<'EOF' || fail "no damage"
+import sys
+FS, BITMAP, BLOCK = 133120 * 512, 2 * 4096, 129024 // 8 - 10
+with open(sys.argv[1], 'r+b') as disk:
+    at = FS + BITMAP + BLOCK // 8
+    disk.seek(at)
+    byte = disk.read(1)[0]
+    assert byte >> BLOCK % 8 & 1 == 0
+    disk.seek(at)
+    disk.write(bytes([byte | 1 << BLOCK % 8]))
+EOF
+cp "$dir/locked" "$dir/before"
+run 'echo shell^ed' "shelled" \
+    "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "needs a repair, but the disk can only be read"
+has "^init: no disk with the other programs"
+cmp "$dir/before" "$dir/locked" || fail "a locked disk was repaired"
 echo "card-check: ok"
