@@ -114,7 +114,7 @@ pub fn check(screen: &Shown) {
         }
         true
     };
-    expect(wait_until(is_kept), "every click is lost");
+    expect(wait_long(is_kept), "every click is lost");
     screen.expect_all(&[(281, 241, BACKGROUND), (319, 279, BACKGROUND)]);
     point(&[(200, 300, 1), (200, 300, 0)]);
     expect(wait_until(|| said() == "started window\n"), "the script");
@@ -130,12 +130,17 @@ pub fn check(screen: &Shown) {
 
     expect(libr9::path_remove(SAID).is_ok(), "the script said nothing");
     write_file(SCRIPT, REFUSED);
-    point(&[(300, 260, 4), (300, 260, 0)]);
-    let has_ended = || {
-        point(&[(200, 300, 1), (200, 300, 0)]);
+    let is_refused = || {
+        let _ = libr9::path_remove(SAID);
+        point(&[(300, 260, 4), (300, 260, 0)]);
+        let has_ended = || {
+            point(&[(200, 300, 1), (200, 300, 0)]);
+            said().ends_with("ended \n")
+        };
+        expect(wait_until(has_ended), "a menu that is refused goes on");
         said() == "ended \n"
     };
-    expect(wait_until(has_ended), "a menu that is refused says something");
+    expect(wait_long(is_refused), "a menu that is refused says something");
     regain_mouse(36);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
@@ -228,7 +233,7 @@ fn check_menu(
             let is_over = || {
                 point(&[(place.0, place.1, 1), (place.0, place.1, 0)]);
                 libr9::sleep(20);
-                libr9::process(pid).ok().flatten().is_none()
+                matches!(libr9::process(pid), Ok(None))
             };
             expect(wait_quietly(is_over), "a click does not end the menu");
             let is_ended = libr9::wait().is_ok_and(|ended| ended.status.is_empty());
@@ -237,6 +242,12 @@ fn check_menu(
         }
         Err(err) => libr9::fail("menu", err),
     }
+}
+
+/// Wait three times as long as [`wait_until`] does, for what takes a click that a slow machine may
+/// come too late for.
+fn wait_long(is_so: impl Fn() -> bool) -> bool {
+    (0..3).any(|_| wait_until(&is_so))
 }
 
 /// What the script said, if it has said it.

@@ -270,16 +270,24 @@ a window be dragged as its border is, and gives its number at the end. Another b
 stays where it is then. A line of `hidden` begins with the number of the window, as two may have the same label or
 none. The menu shows the line as it is. With `drag` 209 of the 256 requests of a mount can wait.
 
-## 47. For the first 0.2 s after its items came a menu lets nothing be chosen
+## 47. A menu lets nothing be chosen that the user did not go to, or can't have read
 
-2026-12-29, M9-T15b, changed after its review. The design has a button that is let go before the items are on the screen choose nothing, so
-that a quick click never picks what nobody has seen. A menu comes in about the time that a quick click takes, and its middle
-is at the mouse. So with that rule alone a click let go just after would pick what is there. The button that made the menu come must therefore be held
-until 200 ms after the items came, and a press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double
-click. The menu stays then, and a later click counts at once. To have it as literally designed, `SEEN_MS` in `lib/menu` is 0.
+2026-12-29, M9-T15b, changed after both its reviews. The design has a button that is let go before the items are on the screen choose nothing, so
+that a quick click never picks what nobody has seen. A menu comes in about the time that a quick click takes, and has an item
+under the mouse. With that rule alone a click let go just after, or a button held still for half a second, would pick what is there. So:
 
-A button that is held longer without a move still picks the middle, and so does a second click that comes later. So Delete is not there: the order is New,
-Delete, Move, Hide and the hidden windows, and the middle is Move with 4 or 5 items and Hide with 6 or 7. With T18 it is New, Delete, Resize, Move, Hide.
+- The button that made the menu come chooses only if the mouse was moved since: to another item than the one where it was pressed, or beside all. It may come back to the first one. Else the menu
+  stays when it is let go, as after a quick click. A move is 8 pixels at least, along one side, and to another item: with an even number of items the mouse lies
+  on the line between two, where a hand that trembles by one pixel would be a move. An item is 30 high, so the middle of the next is always far enough.
+- It also has to be let go 200 ms after the items came or later. That still does something: a hand that is on its way
+  as it clicks gets to another item, or lets go on it, before anybody could read that.
+- A press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double click. The menu stays then.
+- A click that begins later counts at once, without a move.
+
+The numbers are `SEEN_MS` and `MOVED` in `lib/menu`. As literally designed both would be 0, and no other item be asked for.
+
+The order is New, Delete, Move, Hide and the hidden windows, so that Delete is not in the middle, where a late second click would be: that is Move with 4 or 5 items and Hide with 6 or 7.
+With T18 it is New, Delete, Resize, Move, Hide. Near the top and the bottom of the screen the menu is pushed away from there, and another item is under the mouse.
 
 ## 48. `menu` makes its window itself, and its errors go where the script's do
 

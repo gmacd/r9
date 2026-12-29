@@ -1408,6 +1408,7 @@ impl TestStep {
             "ninep",
             "heap",
             "memfs",
+            "menu",
             "winfs",
             "input",
             "wintext",

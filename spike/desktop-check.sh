@@ -342,14 +342,16 @@ go_to_item() {
     go $((left + 90)) $((top + 30 * $1 - 20))
     wait_for "the item $1 is not under the mouse" has_menu "$1"
 }
-# Choose the item $1 of $2 with a press at $3, $4, and call its screenshot $5.  A button that is
-# let go too early for the menu on a busy machine chooses nothing, and then a click must.
+# Choose the item $1 of $2 with a press at $3, $4, and call its screenshot $5.  The mouse is moved
+# to the first one before, as a button that is held where the mouse lay chooses nothing.  Nor does
+# one that is let go too early for the menu on a busy machine, and then a click must.
 choose() {
     go "$3" "$4"
     place_menu "$2" "$3" "$4"
     echo "mouse_button $right" >&3
     is_there() { has_menu 0 || has_menu $((items / 2)) || has_menu $((items / 2 + 1)); }
     wait_for "no menu of $2 items for $5" is_there
+    [ "$1" = 1 ] || go_to_item 1
     go_to_item "$1"
     keep_shot "$5"
     sleep 0.5
@@ -383,6 +385,23 @@ keep_shot quick
 go 600 660; click 1
 wait_for "a press beside the menu does not remove it" has_no_menu 3
 wait_over beside
+# So it does when the button is held without a move, also at the top of the screen, where the menu is
+# not around the mouse but has Delete there.
+hold_still() {
+    go 600 660; click 1; sleep 0.5
+    go 700 45
+    items=5 left=640 top=0
+    echo "mouse_button $right" >&3
+    is_soon has_menu 2; held=$?
+    sleep 0.5
+    echo "mouse_button 0" >&3
+    [ $held = 0 ] && sleep 1 && has_menu 2
+}
+wait_for "a button that is held still chooses" hold_still
+keep_shot still
+go 600 660; click 1
+wait_for "the menu at the top of the screen stays" has_no_menu 2
+wait_over still
 wait_for "the menu that is killed does not come" is_quick
 shell "kill menu | rc; echo menu^' was killed'" "menu was killed"
 wait_for "a menu that was killed is there" has_no_menu 3
