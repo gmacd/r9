@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 to T14 are done, T15a is written and reviewed. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T15a are done. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -213,7 +213,7 @@ start, has ended or was killed. Without a screen the boot goes on. With a card `
 | T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
 | T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another. The parts of a menu's click are timed |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
-| T18 | Resize: a line in `winmenu`, and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
+| T18 | Resize: a line in `winmenu`, by a border, and a double click on the title, which fills the screen or goes back to the old size and place; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
 | T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll; the file `text` | T14, T15b | yes, by hand | A command is copied from one window and run in another |
 | T20 | On the Pi: measure, and Graham uses it | all | yes, by hand | Below |
 
@@ -247,10 +247,14 @@ What waits for Graham and the board, to be done in one go:
 Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:
 
 - The pointer has a good size and doesn't lag. Typing, ^C, and scrolling with the wheel work.
-- Doom works in a window with good sound. **Two at once are a little sluggish**: T17 measures where the time goes.
+- Doom works in a window with good sound. **Two at once are a little sluggish.** Measured on the board at ff8bc67, `-timedemo demo3`, one run
+  each: 58.2 pictures a second in a window of 640x400, 58.2 in one of 1000x700, and both at once 48.5 (the small one) and 58.1. The game needs
+  35, so the rate alone doesn't explain it. T17 measures the gaps between pictures, and between a key and its picture, in play.
 - Lines typed while `cat /dev/zero` ran went to `rc` after ^C. ^C is to drop them: T14b.
 - The title is to show the program that runs, such as `doom`, and not only `rc`: T14b.
 - Moving, resizing and the menu are missed: T15a, T18 and T15b.
+- Graham wants a double click on a title to switch between the full screen and the old size: T18. The title stays in sight, since it is
+  what is clicked to go back.
 
 ## Risks
 

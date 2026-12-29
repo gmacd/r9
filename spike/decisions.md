@@ -214,7 +214,7 @@ process has no CPU of its own, so one that slept may go on anywhere.
   more than 16 KiB since the last. That holds for any number of writers. So for each frame a window
   takes 16 KiB and one more write from each process.
 - At most 128 reads and writes of consoles wait, in all windows together, which with the other 3 for each
-  window is 200 of the 256 requests of a mount. The kernel has 64 processes with one request each, so no
+  window and a popup, and one each for `frame`, `notes`, `start`, `sweep` and `pick`, is 208 of the 256 requests of a mount. The kernel has 64 processes with one request each, so no
   program gets there. If a client that is no mount does, its reads fail and its writes are answered at once.
 - `delete` sends `hangup` to the window's note group, which ends its shell and the command it waits for.
   A command with `&` has a group of its own and goes on. A window that goes because its last file was
@@ -223,3 +223,40 @@ process has no CPU of its own, so one that slept may go on anywhere.
 - White on black, as `fbtext`, with a block as the cursor. A turn of the wheel is 3 rows, and
   typing shows the end again.
 - A file `cons` that a server has counts as a console, so `rc` asks for ^C in a window.
+
+## 42. A press beside a popup removes it
+
+2026-12-29, M9-T15a. A popup, which is what `wsys` calls a window made with `-m`, has the mouse
+until it goes. Its program may hang, or read the mouse and never end, and a server can't tell
+that from a user who thinks. So the first press outside it, after it has come, deletes it, and no
+window is told of that press. A popup that covers the whole screen would leave no such place, so
+one must leave 40 columns or 40 rows free. The press does what `delete` does, so the group of the popup's
+program gets `hangup`, and one that hangs ends. A popup shows no text, only what its program draws. For the same reason it can't be hidden, moved or lowered.
+
+## 43. Where a popup goes, and what is kept for it
+
+2026-12-29, M9-T15a. Its middle is where the button went down, not where the mouse is when the
+program has started: a quick click is in the menu even if the mouse has moved on. What the mouse
+did since is given to it when it opens `mouse`. The 2 s that this is kept need no timer: only a request can
+tell whether they are over, so the server looks at the clock at each. A script that is not
+there is noticed at once by the process that starts them; one that dies costs the 2 s.
+
+Each such press has a number. The script gets it in the variable `wsyspress`, `window -m` passes it on as
+`-p`, and while a press is kept a popup with another number is refused. So a script that is late does not
+take the press of the next. One without a number, as a script that mounts it itself may make, takes the press. When none is kept, a late popup opens at the mouse, without a click. What
+is kept is dropped when `sweep` or `pick` is asked: such a script needs the mouse and no popup.
+The script of the press that was dropped may run already, so its popup is refused while the question waits.
+After that it may come: the script that asked may be the same one.
+
+## 44. `sweep` and `pick` take the right button, and a sweep is the picture
+
+2026-12-29, M9-T15a. As in Plan 9, the right button answers and any other gives up. A click
+answers when the button comes up, so the next question starts with no button down. A press on
+the background is no answer to `pick`, and neither are fewer than 8 pixels, either way, to `sweep`. What was
+swept is the window's picture, as `-r` takes it, so the border and the title are outside it.
+
+## 45. A menu's script has the console and copies of what `wsys` was started with
+
+2026-12-29, M9-T15a. The name space, the environment and the working directory are those at the start of
+`wsys`, not those of the shell now. The windows are not mounted there: a script that needs them
+mounts `/srv/wsys` itself. What it prints goes to `/dev/cons`, and it reads `/dev/null`.

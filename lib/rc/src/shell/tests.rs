@@ -66,6 +66,8 @@ struct Fake {
     claims: usize,
     /// How many of the next waits the interrupt key ends.
     interrupts: usize,
+    /// How many of the next starts of a child fail, as the interrupt key was typed before.
+    early_interrupts: usize,
 }
 
 const PROGRAMS: [&str; 16] = [
@@ -121,6 +123,7 @@ impl Fake {
             is_on_console: false,
             claims: 0,
             interrupts: 0,
+            early_interrupts: 0,
         }
     }
 
@@ -407,6 +410,11 @@ impl Machine for Fake {
     }
 
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
+        if self.early_interrupts > 0 {
+            self.early_interrupts -= 1;
+            self.notes.push_back(b"interrupt".to_vec());
+            return Err(Error::new("interrupted"));
+        }
         if self.process.ended.len() == 60 {
             return Err(Error::new("no processes"));
         }
@@ -1287,6 +1295,24 @@ fn a_second_interrupt_leaves_a_command_behind() {
         let found = outcome(&mut fake, &["-i"]);
         let errors = format!("% \n% {error}% ");
         assert_eq!(found, (output.into(), errors, "".into()), "{line}");
+    }
+}
+
+/// An interrupt that comes just before a command starts gives up the line, or runs its function
+/// once the command is over.
+#[test]
+fn an_early_interrupt_is_not_lost() {
+    for (line, output, errors) in [
+        ("echo no; echo no\n", "a\n", "% \n% % "),
+        ("echo no | cat\n", "a\n", "% \n% % "),
+        ("x=`{echo no}; echo no\n", "a\n", "% \n% % "),
+        ("echo no &\n", "a\n", "% \n% % "),
+        ("fn sigint {echo f}; echo b\n", "b\nf\na\n", "% % % "),
+    ] {
+        let mut fake = Fake::new(&[line, "echo a\n"]);
+        fake.early_interrupts = 1;
+        let found = outcome(&mut fake, &["-i"]);
+        assert_eq!(found, (output.into(), errors.into(), "".into()), "{line}");
     }
 }
 

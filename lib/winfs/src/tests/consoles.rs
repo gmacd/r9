@@ -6,7 +6,7 @@ use super::*;
 use crate::consoles::{FRAME_TEXT, WAITING_MAX};
 use wintext::Terminal;
 
-const NOTES: u32 = FRAME + 3;
+pub const NOTES: u32 = FRAME + 4;
 
 /// A window of 100 by 60 at 10, 30, with its fid of `cons`.
 fn with_console(client: &mut Client) -> [u32; 2] {
@@ -15,7 +15,7 @@ fn with_console(client: &mut Client) -> [u32; 2] {
 }
 
 /// A client that reads `notes` too.
-fn with_notes() -> Client {
+pub fn with_notes() -> Client {
     let mut client = Client::unopened();
     client.walk_as(FRAME, NOTES, &["notes"]).unwrap();
     client.call(&T::Open { fid: NOTES, mode: OREAD }).unwrap();
