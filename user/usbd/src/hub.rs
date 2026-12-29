@@ -17,6 +17,9 @@ const DEBOUNCE_MS: u64 = 100;
 /// How often a device that doesn't come up is tried.
 const TRIES: usize = 3;
 
+/// The error of a port that already has a device.
+const IN_USE: &str = "file is in use";
+
 /// How often a device that the controller gives up is tried again.  One that has worked for
 /// [`LONG_ENOUGH_NS`] starts anew.
 const LOSSES_MAX: usize = 5;
@@ -112,6 +115,10 @@ fn attach(hub: &Device, port: u8) -> Result<Option<String>, Error> {
             return Ok(None);
         }
         result = address(hub, port);
+        if result.is_err_and(|err| err == IN_USE) {
+            // The device that is there works, and another reset would let it go.
+            break;
+        }
         if result.is_ok() {
             let prefix = format!("port {port} device ");
             let lines = hub.lines()?;
