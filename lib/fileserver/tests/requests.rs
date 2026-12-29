@@ -136,6 +136,10 @@ fn an_attach_needs_a_new_fid_and_no_authentication<S: Subject>() {
     client.refused(attach(1, 2, ""), ERR_NOAUTH);
     client.refused(attach(1, NOFID, "other"), ERR_NOTREE);
     client.refused(T::Auth { afid: 1, uname: "none", aname: "" }, ERR_NOAUTH);
+    for uname in ["", "a\nb", "\x7f"] {
+        let attach = T::Attach { fid: 1, afid: NOFID, uname, aname: "" };
+        client.refused(attach, ERR_BADUSER);
+    }
     client.ok(attach(1, NOFID, ""));
 }
 

@@ -221,8 +221,8 @@ const ONE_RECORD_LEN: usize = 100;
 
 /// The directories the root holds, in the order the root's read lists
 /// them.
-const ROOT_DIRS: [&str; 11] =
-    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc", "n"];
+const ROOT_DIRS: [&str; 12] =
+    ["dev", "boot", "bin", "tmp", "env", "proc", "fd", "srv", "mnt", "rc", "n", "lib"];
 
 /// The prefix the echo writes before each line it reads from descriptor
 /// 0.
@@ -996,7 +996,7 @@ fn check_dev_lists_its_files() {
     }
 }
 
-/// Reading `/` lists the root's ten directories, in the root's order.
+/// Reading `/` lists the root's directories, in the root's order.
 fn check_root_lists_its_directories() {
     let root = match libr9::open("/", libr9::OREAD) {
         Some(fd) => fd,
@@ -2997,8 +2997,9 @@ fn check_chdir_under_a_bind() {
 
 /// `MAFTER / /boot` adds the root's directories to `/boot` behind its own:
 /// `/boot/tmp` is there, and `/boot/bin` is still the archive's and not the
-/// root's empty one.  `MBEFORE` puts the empty one first.  A child does
-/// this in a fresh group, where nothing else is bound.
+/// root's empty one.  `MBEFORE /boot/rc /boot` puts the scripts' `bin`, which has no `echo`,
+/// first, and `/boot/rc` is still there behind it.  A child does this in a fresh group, where
+/// nothing else is bound.
 fn check_bind_order() {
     match libr9::rfork(libr9::RFPROC | libr9::RFCNAMEG) {
         Some(libr9::Forked::Child) => {
@@ -3007,10 +3008,11 @@ fn check_bind_order() {
             }
             check_union_finds("/boot/tmp");
             check_union_finds("/boot/bin/echo");
-            if !libr9::bind("/", "/boot", libr9::MBEFORE) {
-                libr9::exits("selftest: the before bind of / onto /boot failed");
+            if !libr9::bind("/boot/rc", "/boot", libr9::MBEFORE) {
+                libr9::exits("selftest: the before bind of /boot/rc onto /boot failed");
             }
-            check_union_finds("/boot/lib/motd");
+            check_union_finds("/boot/bin/lc");
+            check_union_finds("/boot/rc/bin/lc");
             if libr9::open("/boot/bin/echo", libr9::OREAD).is_some() {
                 libr9::exits("selftest: the before bind did not come first");
             }

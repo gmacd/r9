@@ -308,8 +308,12 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         Ok(R::Version { msize: msize as u32, version: VERSION })
     }
 
-    /// The number of the user `name`, who is noted if new.
+    /// The number of the user `name`, who is noted if new.  A name must be one that a file's
+    /// owner can have.
     fn user(&mut self, name: &str) -> Result<u8, &'static str> {
+        if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(ERR_BADUSER);
+        }
         let known = self.users[..self.user_count].iter().position(|user| user.name() == name);
         let at = known.unwrap_or(self.user_count);
         if known.is_none() {
@@ -395,6 +399,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         let (dir, user) = self.closed_fid(fid)?;
         check_open_mode(mode, perm & DMDIR != 0)?;
         let perm = new_mode(perm, self.tree.mode(dir)?);
+        self.tree.check_open_room()?;
         let file = self.change(user, |tree, by| tree.create(dir, name, perm, by))?;
         if let Err(err) = self.tree.open(file) {
             let _ = self.change(user, |tree, by| tree.remove(file, by));

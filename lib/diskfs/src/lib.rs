@@ -99,8 +99,8 @@
 //!
 //! After a crash the disk must be repaired before it is written to again.  What is past
 //! the end of a file could else come back when it grows, though never another file's.
-//! When the device fails to write, [`Fs`] writes nothing more: the disk is as after a
-//! crash.
+//! When the device fails to write, or to read what is needed to finish or undo a change,
+//! [`Fs`] writes nothing more: the disk is as after a crash.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -177,8 +177,12 @@ pub const ERR_SMALL: &str = "disk too small";
 /// The error for a disk that says what cannot be: [`check`] tells more.
 pub const ERR_DAMAGED: &str = "file system damaged";
 
-/// The error for any change after the device has failed to write.
-pub const ERR_STOPPED: &str = "file system stopped by a write error";
+/// The error for any change after the device has failed to write, or to read what a change that
+/// was begun needs.
+pub const ERR_STOPPED: &str = "file system stopped by a disk error";
+
+/// The error for any change to a file system that is only read.
+pub const ERR_READONLY: &str = "file system is only read";
 
 /// The error for a check with less memory than [`scratch_len`] asks for.
 pub const ERR_SCRATCH: &str = "not enough memory to check";

@@ -1,15 +1,19 @@
 //! The first user program: it readies the machine for a user, and keeps a shell running
 //! on the console.
 //!
-//! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the
-//! devices already in their places in the name space.  To that it adds the programs of
-//! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
-//! programs, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
+//! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the devices
+//! already in their places in the name space.  To that it adds the programs of the boot archive on
+//! `/bin`, its files of `rc` on `/rc` and the scripts among them after the programs, its other
+//! files on `/lib`, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
 //! USB keyboards and mice.
 //!
 //! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
 //! stopped in the middle of a change.  The user's home is then on it, `/n/disk/usr/none`, and
-//! outlasts the machine's work.  Without such a disk it is `/tmp`.
+//! outlasts the machine's work.  A disk that can only be read is taken when there is no other.
+//! With such a one, or none, the home is `/tmp`.
+//!
+//! The boot archive may have only what starts the machine, with the rest on the disk.  So the
+//! disk's `bin` and `lib`, where it has them, come after what `/bin` and `/lib` have already.
 //!
 //! The shell is a login, so the profile sets its prompt and its functions.  After several in
 //! a row that ended at once the next reads no profile, as that may be what ends them.
@@ -44,10 +48,11 @@ const NO_SHELL: &str = "init: no shell";
 const HALT: &str = "halt";
 
 /// What the name space gets of the boot archive: a directory, where it goes, and how.
-const BINDS: [(&str, &str, u64); 3] = [
+const BINDS: [(&str, &str, u64); 4] = [
     ("/boot/bin", "/bin", libr9::MREPL),
     ("/boot/rc", "/rc", libr9::MREPL),
     ("/rc/bin", "/bin", libr9::MAFTER),
+    ("/boot/lib", "/lib", libr9::MREPL),
 ];
 
 /// The variables of a shell but `home`, whose elements a `\x01` separates.
@@ -58,6 +63,13 @@ const VARIABLES: [(&str, &str); 3] =
 const DISK: &str = "/n/disk";
 const HOMES: [&str; 2] = ["/n/disk/usr", "/n/disk/usr/none"];
 
+/// The directories of the disk that go behind others.
+const DISK_BINDS: [(&str, &str); 2] = [("/n/disk/bin", "/bin"), ("/n/disk/lib", "/lib")];
+
+/// The files that name the build of the boot archive and of the disk's programs, where the
+/// two were made to go together.
+const BUILDS: [&str; 2] = ["/boot/lib/build", "/n/disk/lib/build"];
+
 /// The home without a disk.
 const NO_DISK_HOME: &str = "/tmp";
 
@@ -66,8 +78,14 @@ const NO_DISK_HOME: &str = "/tmp";
 const DISKFS: &str = "diskfs";
 const POST: &str = "initdisk";
 
+/// The bits of a file's mode that let anyone write it.
+const WRITE: u32 = 0o222;
+
 /// The partition that is all of a disk.
 const WHOLE: &str = "data";
+
+/// The partition that has the files of the machine's firmware, and no file system of r9's.
+const FIRMWARE: &str = "boot";
 
 /// How long the servers of disks have to end at a halt, in nanoseconds.  That is far more than
 /// one needs, as a server that is killed at work leaves a disk to repair.
@@ -148,7 +166,14 @@ fn set_up() {
         Ok(status) => libr9::eprintln!("init: usbd: {status}"),
         Err(err) => libr9::report("usbd", err),
     }
-    let home = match mount_disk().and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
+    let mounted = mount_disk();
+    if let Ok(Some(_)) = mounted {
+        add_disk();
+    } else if File::open(BUILDS[0], libr9::OREAD).is_ok() {
+        libr9::eprintln!("init: no disk with the other programs: only those in /boot/bin");
+    }
+    let is_writable = mounted.map(|mounted| mounted == Some(true));
+    let home = match is_writable.and_then(|is_writable| is_writable.then(make_home).transpose()) {
         Ok(home) => home.unwrap_or(NO_DISK_HOME),
         Err(err) => {
             libr9::report(DISK, err);
@@ -162,9 +187,30 @@ fn set_up() {
     }
 }
 
-/// Mount the first disk that has a file system, and return whether there is one.  What is wrong
-/// with the others is reported.
-fn mount_disk() -> Result<bool, Error> {
+/// Put the directories of the mounted disk in their places, and say if its programs are of
+/// another build than the boot archive.
+fn add_disk() {
+    for (new, old) in DISK_BINDS {
+        let is_there = libr9::path_stat(new).is_ok_and(|stat| stat.mode & libr9::DMDIR != 0);
+        if is_there && let Err(err) = libr9::path_bind(new, old, libr9::MAFTER) {
+            libr9::report(new, err);
+        }
+    }
+    let [ours, disks] = BUILDS.map(|path| {
+        let mut text = [0; 64];
+        let len = File::open(path, libr9::OREAD).and_then(|file| file.read(&mut text));
+        len.ok().map(|len| (len, text))
+    });
+    if ours.is_some() && disks.is_none() {
+        libr9::eprintln!("init: the disk has none of the other programs");
+    } else if ours.is_some() && ours != disks {
+        libr9::eprintln!("init: the programs on the disk are of another build");
+    }
+}
+
+/// Mount the first disk that has a file system, and return whether it can be written, if there is
+/// one.  What is wrong with the others is reported.
+fn mount_disk() -> Result<Option<bool>, Error> {
     let post = format!("/srv/{POST}");
     let mount = || {
         let server = File::open(&post, libr9::ORDWR);
@@ -178,17 +224,24 @@ fn mount_disk() -> Result<bool, Error> {
         }
         match mount() {
             Ok(()) => {
-                libr9::println!("init: {data} is on {DISK}");
-                return Ok(true);
+                let is_writable = is_writable(&data);
+                let note = if is_writable { "" } else { ", only read, so $home is in memory" };
+                libr9::println!("init: {data} is on {DISK}{note}");
+                return Ok(Some(is_writable));
             }
             Err(err) => libr9::report(&data, err),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-/// The files that may have a file system, of all disks.  A disk that something is wrong with is
-/// reported and has none.
+/// Whether the file at `path` can be written, by its mode.
+fn is_writable(path: &str) -> bool {
+    libr9::path_stat(path).is_ok_and(|stat| stat.mode & WRITE != 0)
+}
+
+/// The files that may have a file system, of all disks, those that can be written first.  A disk
+/// that something is wrong with is reported and has none.
 fn partitions() -> Result<Vec<String>, Error> {
     let mut files = Vec::new();
     for disk in Dir::open("#S")?.read_all()? {
@@ -198,13 +251,14 @@ fn partitions() -> Result<Vec<String>, Error> {
             Err(err) => libr9::report(&dir, err),
         }
     }
+    files.sort_by_key(|file| !is_writable(file));
     Ok(files)
 }
 
 /// Give the kernel the partition table of the disk whose directory is `dir`, and return its
-/// partitions, or all of the disk when it has no table.  When the table can't be read there
-/// may be partitions all the same.  Then to repair the whole disk could destroy them, so that is
-/// an error.
+/// partitions but [`FIRMWARE`], or all of the disk when it has no table.  When the table can't be
+/// read there may be partitions all the same.  Then to repair the whole disk could destroy them,
+/// so that is an error.
 fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
     let data = format!("{dir}/{WHOLE}");
     let control = File::open(&format!("{dir}/ctl"), libr9::OWRITE)?;
@@ -213,8 +267,11 @@ fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
     }
     let names = Dir::open(dir)?.read_all()?.into_iter().map(|file| file.name);
     let is_part = |name: &String| ![WHOLE, "ctl"].contains(&&name[..]);
-    let files: Vec<_> = names.filter(is_part).map(|name| format!("{dir}/{name}")).collect();
-    Ok(if files.is_empty() { alloc::vec![data] } else { files })
+    let parts: Vec<_> = names.filter(is_part).collect();
+    if parts.is_empty() {
+        return Ok(alloc::vec![data]);
+    }
+    Ok(parts.iter().filter(|name| *name != FIRMWARE).map(|name| format!("{dir}/{name}")).collect())
 }
 
 /// Make the user's home on the disk, if it isn't there.  Something else of its name is an
@@ -259,10 +316,14 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
 }
 
 /// Unmount `/tmp` and the disk, take away what is posted in `/srv`, and kill every process but
-/// this one and the kernel's, which can't be.  Return whether there was none.  The servers
+/// this one and the kernel's, which can't be.  All that is on the places of [`DISK_BINDS`] goes, as
+/// the disk's directories may have other names by now.  Return whether there was none.  The servers
 /// of disks are only waited for, unless `is_late`.
 fn end_all(is_late: bool) -> Result<bool, Error> {
     let _ = libr9::path_unmount(None, "/tmp");
+    for (_, old) in DISK_BINDS {
+        let _ = libr9::path_unmount(None, old);
+    }
     let _ = libr9::path_unmount(None, DISK);
     for posted in Dir::open("/srv")?.read_all()? {
         let _ = libr9::path_remove(&format!("/srv/{}", posted.name));

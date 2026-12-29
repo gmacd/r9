@@ -1,6 +1,6 @@
 //! Open files, and what is done to a file by its path.
 
-use alloc::string::String;
+use alloc::{format, string::String};
 
 use crate::error::check;
 use crate::{Error, OwnedStat, Stat, last_error, output, syscall};
@@ -178,6 +178,67 @@ pub fn path_wstat(path: &str, change: &Stat) -> Result<(), Error> {
 /// Remove the file or empty directory at `path`.
 pub fn path_remove(path: &str) -> Result<(), Error> {
     check(syscall::remove(path))
+}
+
+/// What the name of a file has at its end while another takes its place.
+const ASIDE: &str = ".~old";
+
+/// Put the file at `new` in the place of the one at `path`, which need not be there.  Both are in
+/// one directory.  To change a file so that a loss of power leaves either the old one or the new
+/// one whole, write the new one beside it and close it, and then do this.
+///
+/// The old one is called something else in between.  It gets its name back when this fails, and
+/// from [`finish_replace`] when this was cut short.  Only one program at a time may do either for
+/// one `path`: two can lose both files.
+pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
+    let (dir, name) = split(path);
+    let aside = format!("{path}{ASIDE}");
+    if split(new).0 != dir {
+        return Err("not in one directory".into());
+    }
+    if name.is_empty() || new == aside {
+        return Err("bad file name".into());
+    }
+    finish_replace(path)?;
+    match path_stat(path) {
+        Err(err) if err.is_not_found() => return set_name(new, name),
+        Err(err) => return Err(err),
+        Ok(stat) if stat.mode & crate::DMDIR != 0 => return Err("is a directory".into()),
+        Ok(_) => {}
+    }
+    set_name(path, &format!("{name}{ASIDE}"))?;
+    if let Err(err) = set_name(new, name) {
+        let _ = set_name(&aside, name);
+        return Err(err);
+    }
+    // The new file is in place: what is left here goes at the next call.
+    let _ = path_remove(&aside);
+    Ok(())
+}
+
+/// Finish what a [`path_replace`] of `path` left when it was cut short: the old file gets its name
+/// back, or goes if the new one is in place.  A program does this before it opens such a file.
+pub fn finish_replace(path: &str) -> Result<(), Error> {
+    let aside = format!("{path}{ASIDE}");
+    match path_stat(&aside) {
+        Err(err) if err.is_not_found() => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    match path_stat(path) {
+        Err(err) if err.is_not_found() => set_name(&aside, split(path).1),
+        Err(err) => Err(err),
+        Ok(_) => path_remove(&aside),
+    }
+}
+
+fn set_name(path: &str, name: &str) -> Result<(), Error> {
+    path_wstat(path, &Stat { name, ..Stat::unchanged() })
+}
+
+/// The directory and the name in `path`.
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or((".", path))
 }
 
 /// Make the directory at `path` the current one.

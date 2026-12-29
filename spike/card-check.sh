@@ -1,0 +1,171 @@
+#!/bin/sh
+# Check a machine that has only a core of programs in memory, and the others on its disk, and
+# the image of a card for a Raspberry Pi, with other programs that know its formats.
+# usage: card-check.sh
+# The kernel in target is then such a one: build it again for the other checks.
+set -u
+PATH=$PATH:/usr/sbin
+cd "$(dirname "$0")/.." || exit 1
+dir=$(mktemp -d)
+log="$dir/console"
+pid=
+trap '[ -n "$pid" ] && kill -9 $pid 2>/dev/null; rm -rf "$dir"' EXIT
+trap 'exit 1' HUP INT PIPE TERM
+
+fail() {
+    echo "card-check: $1"
+    tail -n 60 "$log"
+    exit 1
+}
+
+# Boot with the options $3, type $1, and wait until $2 is at the end of a line.
+run() {
+    : >"$log"
+    rm -f "$dir/keys"
+    mkfifo "$dir/keys"
+    # shellcheck disable=SC2086
+    qemu-system-aarch64 $args $3 -display none -monitor none \
+        -kernel target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz <"$dir/keys" >"$log" 2>&1 &
+    pid=$!
+    exec 3>"$dir/keys"
+    await "init: starting rc"
+    echo "$1" >&3
+    await "$2"
+    kill $pid
+    wait $pid 2>/dev/null
+    pid=
+    exec 3>&-
+}
+
+await() {
+    i=0
+    until tr -d '\r' <"$log" | grep -q -e "$1\$"; do
+        grep -qi panic "$log" && fail "panic"
+        kill -0 $pid 2>/dev/null || fail "QEMU ended"
+        [ $i -lt 900 ] || fail "missing: $1"
+        sleep 0.1
+        i=$((i + 1))
+    done
+}
+
+has() { tr -d '\r' <"$log" | grep -q -e "$1" || fail "missing: $1"; }
+hasnt() { ! tr -d '\r' <"$log" | grep -q -e "$1" || fail "there: $1"; }
+
+: >"$log"
+cargo xtask image --size 128M "$dir/card.img" >/dev/null 2>&1 || fail "no card"
+cp -r target/user/card "$dir/card"
+echo "only on the disk" >"$dir/card/lib/extra"
+cp target/user/card/bin/wc "$dir/card/bin/ls"
+cargo xtask mkfs "$dir/disk" 64M "$dir/card" >/dev/null 2>&1 || fail "no image"
+args=$(cargo xtask qemu-args --arch aarch64 --machine virt 2>/dev/null) || fail "no arguments"
+drive="-drive if=none,id=d0,format=raw,file=$dir/disk -device virtio-blk-device,drive=d0"
+halted="init: all memory was given back"
+
+run 'ls /boot/bin/wc; echo a b c | wc; lc /lib; cat /lib/extra; ls -d /lib; whatis grep; echo kept >$home/note; halt' "$halted" "$drive"
+has "^crowd: not tested"
+has "ls: /boot/bin/wc: "
+has " 1 *3 *6"
+has "motd"
+has "^only on the disk"
+has "^/lib"
+has "^/bin/grep"
+hasnt "another build"
+hasnt "did not end"
+cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
+
+run 'cat $home/note; echo a b c d | wc; halt' "$halted" "$drive"
+has "kept"
+has " 1 *4 *8"
+
+run 'mv /n/disk/bin /n/disk/old; mkdir /n/disk/bin; rm -r /n/disk/lib; halt' "$halted" "$drive"
+hasnt "did not end"
+run 'echo shell^ed' "shelled" "$drive"
+has "^init: the disk has none of the other programs"
+
+run 'echo a | wc; lc /boot; echo shell^ed' "shelled" ""
+hasnt "mc: "
+has "^bin .*rc"
+has "init: no disk with the other programs"
+hasnt " 1 *1 *2 *$"
+
+echo other >"$dir/build"
+cp "$dir/build" "$dir/card/lib/build"
+cargo xtask mkfs "$dir/disk" 64M "$dir/card" >/dev/null 2>&1 || fail "no image"
+run 'echo shell^ed' "shelled" "$drive"
+has "^init: the programs on the disk are of another build"
+
+sfdisk -l "$dir/card.img" >"$log" 2>&1 || fail "sfdisk"
+has "card.img1 *2048 *133119 *131072 *64M *c "
+has "card.img2 *133120 *262143 *129024 *63M *da "
+dd if="$dir/card.img" bs=1M skip=1 count=64 of="$dir/boot" status=none
+fsck.vfat -n "$dir/boot" >"$log" 2>&1 || fail "fsck.vfat"
+printf '%s\n' kernel=kernel_2712.img kernel_address=0x80000 device_tree=bcm2712-rpi-500.dtb \
+    os_check=0 uart_2ndstage=1 framebuffer_depth=32 >"$dir/config.txt"
+if command -v grub-fstest >/dev/null; then
+    while read -r name file; do
+        grub-fstest "$dir/boot" cp "/$name" "$dir/out" && cmp "$dir/out" "$file" || fail "$name"
+    done <<EOF
+config.txt $dir/config.txt
+kernel_2712.img target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz
+bcm2712-rpi-500.dtb aarch64/lib/bcm2712-rpi-500.dtb
+EOF
+else
+    echo "card-check: no grub-fstest, so the firmware's files are not compared"
+fi
+args=$(cargo xtask qemu-args --arch aarch64 --machine raspi4b 2>/dev/null) || fail "no arguments"
+card="-drive if=sd,format=raw,file=$dir/card.img"
+run 'echo a b c | wc; echo kept >$home/note; halt' "$halted" "$card"
+has "^init: /dev/sd0/fs is on /n/disk"
+hasnt "not a file system"
+has " 1 *3 *6"
+cargo xtask fsck "$dir/card.img" >/dev/null 2>&1 || fail "the card is not in order"
+run 'cat $home/note; echo shell^ed' "shelled" "$card"
+has "kept"
+dd if="$dir/card.img" bs=1M skip=1 count=64 status=none | cmp - "$dir/boot" || fail "the firmware's part was changed"
+
+# A disk that can only be read, as is any card in the slot of a Raspberry Pi 5 for now.  QEMU has no
+# such cards.
+args=$(cargo xtask qemu-args --arch aarch64 --machine virt 2>/dev/null) || fail "no arguments"
+cp "$dir/card.img" "$dir/locked"
+run 'echo a b c | wc; echo x >/n/disk/new
+touch /n/disk/bin/wc; echo kept >$home/note; cat $home/note; echo home $home; halt' \
+    "$halted" "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "^init: /dev/sd0/fs is on /n/disk, only read"
+has " 1 *3 *6"
+has "file system is only read"
+has "kept"
+has "home /tmp"
+hasnt "did not end"
+hasnt "another build"
+cmp "$dir/card.img" "$dir/locked" || fail "a locked card was changed"
+
+# A disk that can be written is taken before one that can't.
+cargo xtask mkfs "$dir/other" 16M >/dev/null 2>&1 || fail "no image"
+run 'echo home $home; halt' "$halted" \
+    "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0 \
+    -drive if=none,id=d1,format=raw,file=$dir/other -device virtio-blk-device,drive=d1"
+has "home /n/disk/usr/none"
+run 'echo home $home; halt' "$halted" \
+    "-drive if=none,id=d1,format=raw,file=$dir/other -device virtio-blk-device,drive=d1 \
+    -drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "home /n/disk/usr/none"
+
+# A free block is marked as used: a locked disk isn't repaired, and there is a shell all the same.
+python3 - "$dir/locked" <<'EOF' || fail "no damage"
+import sys
+FS, BITMAP, BLOCK = 133120 * 512, 2 * 4096, 129024 // 8 - 10
+with open(sys.argv[1], 'r+b') as disk:
+    at = FS + BITMAP + BLOCK // 8
+    disk.seek(at)
+    byte = disk.read(1)[0]
+    assert byte >> BLOCK % 8 & 1 == 0
+    disk.seek(at)
+    disk.write(bytes([byte | 1 << BLOCK % 8]))
+EOF
+cp "$dir/locked" "$dir/before"
+run 'echo shell^ed' "shelled" \
+    "-drive if=none,id=d0,format=raw,readonly=on,file=$dir/locked -device virtio-blk-device,drive=d0"
+has "needs a repair, but the disk can only be read"
+has "^init: no disk with the other programs"
+cmp "$dir/before" "$dir/locked" || fail "a locked disk was repaired"
+echo "card-check: ok"
