@@ -148,6 +148,8 @@ pub trait Machine: Directories {
     /// Start a child that does [`run_job`] with copies of the descriptors, the
     /// environment and `state`, and ends with the status that returns.  Return its pid.
     /// Nothing waits for a [`Task::Write`], so it leaves no status.
+    /// Fail with `interrupted` when a note came that [`Machine::take_note`] hasn't given yet:
+    /// the child would not have it, and the shell would wait for the child.
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error>;
 
     /// Become the program at `path`.  This returns only an error, or, on a machine that
@@ -414,7 +416,12 @@ impl Shell<'_> {
         if self.state.started.len() >= MANY_CHILDREN {
             self.collect_ended();
         }
-        let pid = self.uninterrupted(|shell| shell.machine.start(shell.state, job))?;
+        let pid = self.uninterrupted(|shell| {
+            if shell.is_given_up() {
+                return Err(Error::new("interrupted"));
+            }
+            shell.machine.start(shell.state, job)
+        })?;
         if !matches!(job.task, Task::Write(_)) {
             self.state.started.push(pid);
         }
