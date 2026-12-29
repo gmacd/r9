@@ -227,7 +227,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     port::devroot::set_boot(bootfiles::BOOT);
 
     assert!(!port::proc::is_any_scheduling(), "cpus: self-test failed: one runs processes already");
-    port::proc::kproc("boot", boot_process, 0);
+    port::proc::kproc("boot", boot_process, dtb_va);
     cpus::run_processes();
 
     port::proc::scheduler()
@@ -235,8 +235,8 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
 /// The first kernel process: run the self-tests, then load `init` from the
 /// boot archive, which keeps a shell on the console, and wait for it to
-/// exit.  [`boot_main`] creates it and becomes the scheduler.
-fn boot_process(_arg: usize) {
+/// exit.  [`boot_main`] creates it, with the address of the DTB, and becomes the scheduler.
+fn boot_process(dtb_va: usize) {
     scheduler_selftest();
     sleep_selftest();
     qlock_selftest();
@@ -251,7 +251,7 @@ fn boot_process(_arg: usize) {
     speed_selftest();
     check_none_left();
     usb::test();
-    boot_init();
+    boot_init(dtb_va);
 }
 
 /// The file of the program `name` in the boot archive's `bin`.
@@ -322,19 +322,29 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
 const INIT_OK: &str = "init: halt";
 
 /// Load the `bin/init` entry of the boot archive as a user process with the console as its
-/// descriptors 0, 1 and 2 and the one argument `init`, wait for it to exit, and print the message
-/// it exited with: the reason the process table keeps for it.  When that is [`INIT_OK`], the used
-/// bytes of the page allocator and of the kernel heap must have returned to where they began:
-/// init ends every other process before it exits so, and one that leaks a page of its fork, or a
-/// reference that keeps a Chan, a descriptor group or a name-space group on the heap, fails the
-/// boot check.  Some may still give back theirs on other CPUs, which is waited for.  The last
-/// line printed says that all is back.  An init that ended in any other way, killed or by a
-/// failed check, may leave children and files behind, so then the one line `init died: <reason>`
-/// is all there is.
-fn boot_init() {
+/// descriptors 0, 1 and 2, wait for it to exit, and print the message it exited with.  Its
+/// arguments are `init` and, if the DTB at `dtb_va` has a boot argument `windows`, that one, as
+/// `windows=no`.  The message is the reason the process table keeps for it.  When that is
+/// [`INIT_OK`], the used bytes of the page allocator and of the kernel heap must have returned to
+/// where they began: init ends every other process before it exits so, and one that leaks a page of
+/// its fork, or a reference that keeps a Chan, a descriptor group or a name-space group on the
+/// heap, fails the boot check.  Some may still give back theirs on other CPUs, which is waited
+/// for.  The last line printed says that all is back.  An init that ended in any other way, killed
+/// or by a failed check, may leave children and files behind, so then the one line
+/// `init died: <reason>` is all there is.
+fn boot_init(dtb_va: usize) {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
-    let pid = boot_program("init", &[b"init"]);
+    let pid = {
+        // SAFETY: `main9` read the DTB there, and its pages are never given out.
+        let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
+        match dt.boot_args("windows").next() {
+            Some(value) => {
+                boot_program("init", &[b"init", alloc::format!("windows={value}").as_bytes()])
+            }
+            None => boot_program("init", &[b"init"]),
+        }
+    };
     let reason = match port::proc::wait(pid) {
         Ok((_pid, reason)) => reason,
         Err(err) => panic!("init: cannot wait: {err}"),

@@ -1,2 +1,7 @@
 prompt=('% ' ' ')
-fn halt { exit halt }
+fn halt {
+	if(~ $#init 1) @{ echo halt $pid >/proc/$init/note }
+	exit halt
+}
+if(~ $#home 1 && test -d $home/bin/rc) bind -b $home/bin/rc /bin
+if(! ~ $windows no) wsys -i winstart &

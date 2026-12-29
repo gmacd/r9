@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 to T15b are done. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T15b are done, and T16 but for the board. Follows `M9-windows.md`.
 
 Graham decided:
 

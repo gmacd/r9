@@ -23,7 +23,7 @@ trap clean_up EXIT
 trap 'exit 1' HUP INT TERM
 limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
-args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine") || exit 1
+args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine" --no-windows) || exit 1
 set -- $args
 
 mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"

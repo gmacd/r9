@@ -302,7 +302,7 @@ A menu that `wsys` refuses, because its press is over, prints nothing and is no 
 
 2026-12-29, M9-T15b. The windows are mounted in the name space of that child only. The shell of a new window
 so has the name space and the variables that `wsys` was started with, but for `wsyspress`. For New the script
-becomes `window` by `exec`, so no shell waits for the window to close.
+becomes `window` by `exec`, so no shell waits for the window to close. Since T16 `window` returns by itself (54).
 
 ## 50. ^C drops all that was typed and not read
 
@@ -331,3 +331,46 @@ that has the console's keys does it, and nothing is new in the kernel or in the 
 - The name is the last part of the path, at most 64 bytes, which is what a window takes, cut between characters, with `?` for control characters and what is no UTF-8.
 - An error is ignored without a word. Without a `/dev/label` that is one failed open for each program.
 - A new label now draws the title and not the whole window.
+
+## 52. `halt` tells `init` by a note, and the kernel gives `init` the boot argument
+
+2026-12-29, M9-T16.
+
+- `init` waits for its own shell only, so the status `halt` of a shell in a window reaches nobody. The function `halt` of the profile now
+  writes the note `halt $pid` to `init`, whose pid is in `$init`, and then ends its shell with `halt` as before. Every shell inherits it, so `halt`
+  ends the machine from anywhere, also from an `rc` started in the first shell, which only ended itself before. A profile of a user's own that has the old `halt` works
+  as before in the first shell, and in a window ends that shell only.
+- `init` waits until the shell that the note names has ended, so that it runs its `sigexit`, and then ends all others. It waits 2 s at most for all such shells together, so one that hangs doesn't keep the machine.
+  Up to 8 are remembered. A note without a pid ends the work at once. In a subshell `$pid` is that of its shell, which goes on for those 2 s, unless it ends by itself. The shell around a nested `rc` is ended without its `sigexit`.
+- The note is written in a subshell, so that a wrong `$init` can't keep `exit halt` from being run.
+- A note that comes just before a wait doesn't end it. So `init` sets an alarm of 100 ms until its main program has seen the note.
+- The kernel hands `init` one boot argument, `windows`, as `windows=no` among its arguments, and `init` puts each argument with a `=` in the environment. Others are not passed: the firmware of
+  a Raspberry Pi adds many of its own.
+
+## 53. The profile starts `wsys` with `&`
+
+2026-12-29, M9-T16. The design has the line without it. With it the serial shell comes whatever `wsys` does: hang, come slowly from a card, or wait for a server that hangs.
+Two things follow. What `wsys` says can come after the prompt. And what a profile of the user's own binds after this line may or may not be
+seen in the windows, so the line is the last.
+
+- The profile binds `$home/bin/rc` before `/bin` also with `windows=no`, if the directory is there.
+- Each login runs the profile. `wsys -i` does nothing, and says nothing, if a window system answers already. When it was killed, the next login
+  brings the windows back.
+- `wsys -i` asks that first, so it is quiet in a window too. When the screen, the mouse or the keyboard is in use it tries again for 2 s each: another login may be starting the windows,
+  or a window system that was killed may be ending. If another program has the screen, its error comes that much later.
+- `wsys -i name` runs `/bin/name`, without arguments, as it runs the scripts of the menus: with the name space and environment of the login, a note group of its own, and nobody who waits for it.
+
+## 54. `window` returns once its command runs, and has the error as its status
+
+2026-12-29, M9-T16. A child becomes the command, and `window` waits on a pipe that the child's `exec` closes. The error of what can't run is said on descriptor 2, as before,
+and is the status. `window -w` is the old way. The command's note group is not that of `window`, which so can be interrupted while it waits for the window system.
+
+- A command keeps the files that `window` was given, so a backquote or a pipe around `window` waits for the command and not for `window`. Give it another output there.
+- `winmenu` shows the error of New in a menu of one item, which a click closes. `menu` can do it when there are 24 windows, as a popup is beside them, and nothing is new in `wsys`. This replaces the `exec` of 49.
+- Errors of `winstart`, and of a menu's script itself, go to the machine's console, which is the serial one.
+
+## 55. `--no-windows` in `xtask`
+
+2026-12-29, M9-T16. `qemu`, `qemu-args`, `netboot` and `image` have it. For QEMU it is `-append windows=no`, for the board a line in `cmdline.txt`. On a card
+that is written already that file can be made or changed by hand: it is on the first partition, which is FAT32. `netboot --expect` with the lists
+of `boot-expect` needs the option, as `selftest` wants the whole screen.
