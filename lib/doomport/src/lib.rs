@@ -1,5 +1,5 @@
 //! What the port of Doom works out itself, apart from r9 and from the game: where the picture
-//! goes on a screen, which of the game's keys a keyboard's messages mean, and how its sounds are
+//! goes on a screen, which files its options name, which of the game's keys a keyboard's messages mean, and how its sounds are
 //! mixed.
 
 #![cfg_attr(not(test), no_std)]
@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod args;
 pub mod keys;
 pub mod scale;
 pub mod sound;

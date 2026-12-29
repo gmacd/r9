@@ -142,7 +142,19 @@ static void check_files(void)
 	CHECK(rename("/tmp/chello/b", "/tmp/chello/b") == 0);
 	CHECK(mkdir("/tmp/chello/d", 0755) == 0 && rename("/tmp/chello/b", "/tmp/chello/d") == -1);
 	CHECK(errno == EISDIR && remove("/tmp/chello/d") == 0);
-	CHECK(fopen("/tmp/chello/b~", "rb") == NULL);
+	CHECK(fopen("/tmp/chello/b.~old", "rb") == NULL);
+	/* What a rename that was cut short leaves is in nobody's way. */
+	for (int i = 0; i < 2; i++) {
+		file = fopen("/tmp/chello/b.~old", "w");
+		CHECK(file != NULL && fclose(file) == 0);
+		file = fopen("/tmp/chello/a", "w");
+		CHECK(file != NULL && fputs("new", file) >= 0 && fclose(file) == 0);
+		CHECK(rename("/tmp/chello/a", "/tmp/chello/b") == 0);
+		CHECK(fopen("/tmp/chello/b.~old", "rb") == NULL);
+		file = fopen("/tmp/chello/b", "rb");
+		CHECK(file != NULL && fread(got, 1, sizeof got, file) == 3 && got[0] == 'n');
+		CHECK(fclose(file) == 0 && (i == 1 || remove("/tmp/chello/b") == 0));
+	}
 
 	file = fopen("/tmp/chello/c", "w");
 	CHECK(file != NULL && fputs("kept", file) >= 0 && fflush(NULL) == 0);

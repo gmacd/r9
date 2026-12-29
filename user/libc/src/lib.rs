@@ -16,6 +16,7 @@ mod memory;
 mod stream;
 mod text;
 
+pub use stream::finish_rename;
 use stream::print;
 
 /// C's `main`.

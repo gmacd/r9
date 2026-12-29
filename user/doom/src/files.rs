@@ -1,22 +1,25 @@
 //! Where the game keeps its files, and how it puts a saved game in its place.
 //!
 //! The game writes to a file beside the old one, takes the old one away, and gives the new one its
-//! name, without a look at what failed.  So `g_game.c` is compiled with these functions for C's,
-//! and a game that couldn't be written leaves the old one as it is.
+//! name, without a look at what failed, and ends if it can't make the file.  So `g_game.c` is
+//! compiled with these functions for C's.  A game that can't be saved goes on, and the old one
+//! stays as it is.
 
 use alloc::{format, string::String};
-use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use doomport::args;
 use libr9::{Error, File};
-
-/// The options that name files, up to the next option.
-const FILE_OPTIONS: [&str; 2] = ["-iwad", "-file"];
 
 /// The directory in the user's home.
 const DIRS: [&str; 2] = ["lib", "lib/doom"];
 
+/// How many saved games the game's menu has.
+const SLOTS: u32 = 6;
+
 unsafe extern "C" {
+    fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
     fn fclose(file: *mut c_void) -> c_int;
     fn ferror(file: *mut c_void) -> c_int;
     fn remove(path: *const c_char) -> c_int;
@@ -41,24 +44,61 @@ pub fn enter(args: &mut [String]) -> Result<(), Error> {
     if !libr9::chdir(&dir) {
         return Err(libr9::last_error());
     }
-    let mut names_files = false;
-    for arg in args {
-        if arg.starts_with('-') {
-            names_files = FILE_OPTIONS.contains(&&arg[..]);
-        } else if names_files && !arg.starts_with(['/', '#']) {
-            *arg = format!("{here}/{arg}");
-        }
-    }
+    args::name_wholly(args, &here, |path| libr9::path_stat(path).is_ok());
     Ok(())
 }
 
+/// The file of a saved game, from the directory of [`enter`].
+fn saved(slot: u32) -> String {
+    format!(".savegame/doomsav{slot}.dsg")
+}
+
+/// Get back the old games whose places were being taken when the machine stopped.
+pub fn recover() {
+    for slot in 0..SLOTS {
+        let path = saved(slot);
+        if let Err(err) = libc::finish_rename(&path) {
+            libr9::report(&path, err);
+        }
+    }
+}
+
+/// End if `args` ask for a saved game that isn't there: the game would go on without a level.
+pub fn check_load(args: &[String]) {
+    let Some(slot) = args::value(args, "-loadgame").and_then(|slot| slot.parse().ok()) else {
+        return;
+    };
+    let path = saved(slot);
+    if let Err(err) = libr9::path_stat(&path) {
+        libr9::fail(&path, err);
+    }
+}
+
 /// Whether the file that was closed last isn't whole.
-struct Shared(Cell<bool>);
+static IS_BROKEN: AtomicBool = AtomicBool::new(false);
 
-// SAFETY: a process has one thread.
-unsafe impl Sync for Shared {}
+/// Whether the game that is being saved has no file.
+static HAS_NO_FILE: AtomicBool = AtomicBool::new(false);
 
-static IS_BROKEN: Shared = Shared(Cell::new(false));
+/// C's `fopen`, but what is written to a file that can't be made goes nowhere.
+///
+/// # Safety
+///
+/// As C's `fopen`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn doom_fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
+    // SAFETY: the caller's.
+    let (file, is_read) = unsafe { (fopen(path, mode), *mode.cast::<u8>() == b'r') };
+    if is_read {
+        return file;
+    }
+    HAS_NO_FILE.store(file.is_null(), Relaxed);
+    if !file.is_null() {
+        return file;
+    }
+    // SAFETY: both are C strings.
+    unsafe { fopen(c"/dev/null".as_ptr(), mode) }
+}
 
 /// # Safety
 ///
@@ -67,7 +107,7 @@ static IS_BROKEN: Shared = Shared(Cell::new(false));
 unsafe extern "C" fn doom_fclose(file: *mut c_void) -> c_int {
     // SAFETY: the caller's.
     let (failed, closed) = unsafe { (ferror(file) != 0, fclose(file)) };
-    IS_BROKEN.0.set(failed || closed != 0);
+    IS_BROKEN.store(failed || closed != 0, Relaxed);
     closed
 }
 
@@ -84,14 +124,25 @@ extern "C" fn doom_remove(_path: *const c_char) -> c_int {
 /// As C's `rename`, while the game runs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn doom_rename(old: *const c_char, new: *const c_char) -> c_int {
-    const NOT_SAVED: &CStr = c"the game could not be saved.\nis the disk full?\n\npress a key.";
-    // SAFETY: the caller's, and the message stays.
-    unsafe {
-        if !IS_BROKEN.0.get() && rename(old, new) == 0 {
+    const NO_FILE: &CStr =
+        c"the game could not be saved.\nthere is no place for it on a disk.\n\npress a key.";
+    const NOT_WHOLE: &CStr = c"the game could not be saved.\nis the disk full?\n\npress a key.";
+    const NOT_PLACED: &CStr =
+        c"the game could not be saved.\nit is in the file temp.dsg.\n\npress a key.";
+    let message = if HAS_NO_FILE.load(Relaxed) {
+        NO_FILE
+    } else if IS_BROKEN.load(Relaxed) {
+        // SAFETY: the caller's.
+        unsafe { remove(old) };
+        NOT_WHOLE
+    } else {
+        // SAFETY: the caller's.
+        if unsafe { rename(old, new) } == 0 {
             return 0;
         }
-        remove(old);
-        M_StartMessage(NOT_SAVED.as_ptr(), core::ptr::null(), 0);
-    }
+        NOT_PLACED
+    };
+    // SAFETY: the message stays, and the game runs.
+    unsafe { M_StartMessage(message.as_ptr(), core::ptr::null(), 0) };
     -1
 }

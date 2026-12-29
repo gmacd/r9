@@ -1,7 +1,8 @@
 //! Doom: the C of doomgeneric, and here what it asks of its platform.
 //!
 //! `doom [option ...]` plays the first game in `/boot/lib`, or the one after `-iwad`.  The options
-//! are the game's.  Its saved games are in `$home/lib/doom`.  It has the screen to itself, or a window.
+//! are the game's.  Its saved games, and the demos that it records, are in
+//! `$home/lib/doom`.  It has the screen to itself, or a window.
 
 #![no_std]
 #![no_main]
@@ -52,7 +53,7 @@ static INPUT: Input = Input(RefCell::new(None));
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut args: Vec<String> = libr9::args().map(String::from).collect();
-    if !args.iter().any(|arg| arg == "-iwad") {
+    if !args.iter().any(|arg| arg.eq_ignore_ascii_case("-iwad")) {
         match game() {
             Ok(Some(path)) => args.extend(["-iwad".into(), path]),
             Ok(None) => {}
@@ -62,6 +63,8 @@ extern "C" fn main() {
     if let Err(err) = files::enter(&mut args) {
         libr9::report("$home/lib/doom: no place for saved games", err);
     }
+    files::recover();
+    files::check_load(&args);
     match keyboard::start() {
         Ok(queue) => *INPUT.0.borrow_mut() = Some(queue),
         Err(err) => libr9::report("no keyboard", err),

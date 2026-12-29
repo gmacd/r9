@@ -16,7 +16,7 @@ const SOURCES: &str = "am_map d_event d_items d_iwad d_loop d_main d_mode d_net 
 /// The file that saves games, and what it calls in place of C's functions: see `files.rs`.
 const SAVES: &str = "g_game";
 const SAVES_FLAGS: &[&str] =
-    &["-Dfclose=doom_fclose", "-Dremove=doom_remove", "-Drename=doom_rename"];
+    &["-Dfopen=doom_fopen", "-Dfclose=doom_fclose", "-Dremove=doom_remove", "-Drename=doom_rename"];
 
 /// The player of the music, and the emulator of the chip that plays it.  doomgeneric has the rest
 /// of what they need.
