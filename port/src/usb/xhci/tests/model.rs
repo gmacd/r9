@@ -362,7 +362,8 @@ impl Device {
                 self.address(inner, n, input)
             }
             12 if words[3] & 1 << 9 != 0 => {
-                assert_eq!((words[0], words[1], words[2]), (0, 0, 0));
+                assert_eq!((words[2], input % 64), (0, 0));
+                self.words(inner, input, 33 * len as usize / 4);
                 let slot = &mut inner.bus.slots[n];
                 assert!(slot.state >= SlotState::Addressed);
                 for (_, end) in slot.ends.iter().filter(|(index, _)| **index != 1) {

@@ -249,9 +249,10 @@ impl Command {
         Self::new(CONFIGURE_ENDPOINT, input).of_slot(slot)
     }
 
-    /// Drops all endpoints but endpoint 0.
-    pub(super) const fn deconfigure(slot: u8) -> Self {
-        Self::new(CONFIGURE_ENDPOINT, 0).of_slot(slot).with(DROP_ALL)
+    /// Drops all endpoints but endpoint 0.  The controller has to ignore `input` (6.4.3.5), but
+    /// one that looks at it finds an address that it may use.
+    pub(super) const fn deconfigure(slot: u8, input: u64) -> Self {
+        Self::new(CONFIGURE_ENDPOINT, input).of_slot(slot).with(DROP_ALL)
     }
 
     /// Changes the packets of endpoint 0 (4.6.7).

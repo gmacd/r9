@@ -1,3 +1,6 @@
+!!the keyboard isn't quiet
+!!doesn't refuse a descriptor
+!!configuration is odd
 main9: started
 gic: self-test ok
 timer: self-test ok

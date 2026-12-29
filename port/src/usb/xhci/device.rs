@@ -966,7 +966,8 @@ impl<H: Host> Controller<H> {
             state.usable(id).map(|device| (device.slot, device.configured().next().is_some()))
         })?;
         if has_some {
-            let result = self.turn.with(|_| check(self.run_for(Command::deconfigure(slot))?));
+            let command = Command::deconfigure(slot, self.memory.address(INPUT));
+            let result = self.turn.with(|_| check(self.run_for(command)?));
             if result.is_err() {
                 self.lose(id);
             }

@@ -884,31 +884,42 @@ fn find_started(is_it: impl Fn(&Interface) -> bool) -> Option<&'static Started> 
 /// Then it finishes the reset of the controllers that have failed so far, and has a process
 /// wait for those that fail later.
 pub fn test() {
-    for (n, controller) in STARTED.iter().enumerate() {
-        let Some(controller) = controller.get() else {
-            continue;
-        };
+    let started = STARTED.iter().enumerate().filter_map(|(n, place)| Some((n, &**place.get()?)));
+    let test = |controller: &Started| controller.test(TEST_COMMANDS);
+    let register = |controller: &'static Started| devusb::USB.register(controller).map(|_| ());
+    test_each(started, test, register, &mut |line| println!("usb: {line}"));
+    finish_resets(behind_rp1(), &wait_asleep, confirm);
+    if behind_rp1().next().is_some() {
+        port::proc::kproc("usb-reset", reset_failed, 0);
+    }
+}
+
+/// `test` each controller that has `started`, and `register` it for programs if it passes.
+/// Give up those that don't, or that can't be served.
+fn test_each<'a, H: Host + 'a>(
+    started: impl Iterator<Item = (usize, &'a driver::Controller<H>)>,
+    test: impl Fn(&'a driver::Controller<H>) -> Result<()>,
+    register: impl Fn(&'a driver::Controller<H>) -> Result<()>,
+    print: &mut Print<'_>,
+) {
+    for (n, controller) in started {
         let start = timer::monotonic_ns();
-        let result = controller.test(TEST_COMMANDS);
+        let result = test(controller);
         let ms = (timer::monotonic_ns() - start) / 1_000_000;
         let counts = controller.counts();
         let late = counts.found_late;
         if let Err(err) = result {
-            println!("usb: self-test failed: controller {n}: {err}: {counts:?}");
+            print(format_args!("self-test failed: controller {n}: {err}: {counts:?}"));
             controller.stop(err);
             continue;
         }
-        println!(
-            "usb: {TEST_COMMANDS} commands ok, each by an interrupt, {late} found late, controller {n}, {ms} ms"
-        );
-        if let Err(err) = devusb::USB.register(&**controller) {
-            println!("usb: controller {n} is not served to programs: {err}");
+        print(format_args!(
+            "{TEST_COMMANDS} commands ok, each by an interrupt, {late} found late, controller {n}, {ms} ms"
+        ));
+        if let Err(err) = register(controller) {
+            print(format_args!("controller {n} is not served to programs: {err}"));
             controller.stop(err);
         }
-    }
-    finish_resets(behind_rp1(), &wait_asleep, confirm);
-    if behind_rp1().next().is_some() {
-        port::proc::kproc("usb-reset", reset_failed, 0);
     }
 }
 
@@ -1271,8 +1282,26 @@ pub enum End {
     Idle,
 }
 
+impl End {
+    /// How long the controllers may take to halt, and how to wait for that.  Only a kernel that
+    /// goes on can sleep: after a panic there may be no process, and interrupts are masked.
+    fn wait(self) -> (u64, &'static Wait<'static>) {
+        match self {
+            End::Now => (STOP_LIMIT_NS, &timer::wait_for),
+            End::Idle => (HALT_LIMIT_NS, &wait_asleep),
+        }
+    }
+}
+
 /// Stop the controllers in RP1 for good, because the kernel ends.  Prints whether each has
 /// halted, and nothing if there is none.
+///
+/// For [`End::Now`] RP1 is kept from memory after that, whether they have halted or not, so
+/// that whatever runs next doesn't rest on what a controller with transfers queued does.
+/// This ends RP1's interrupts too.  The console's UART in RP1 needs none here: it sends and
+/// is read by the CPU's accesses to its registers, which go on, and [`crate::devcons`] looks
+/// for the reset keys itself after a panic.  Only if the firmware refuses the reset that they ask
+/// for may the console stay deaf, when nothing but its interrupt has it read.
 ///
 /// This takes no lock and allocates nothing, and handlers and a panic may call it, any number
 /// of times.  It takes [`STOP_LIMIT_NS`] at most, or for [`End::Idle`] [`HALT_LIMIT_NS`], in
@@ -1286,32 +1315,39 @@ pub fn stop(end: End) {
         println!("usb: rp1 can't be reached, and its controllers can't reach memory");
         return;
     }
-    let (limit_ns, wait): (_, &Wait<'_>) = match end {
-        End::Now => (STOP_LIMIT_NS, &timer::wait_for),
-        End::Idle => (HALT_LIMIT_NS, &wait_asleep),
-    };
-    let print = &mut |line: fmt::Arguments<'_>| println!("usb: {line}");
-    if !stop_all(behind_rp1(), limit_ns, wait, print) && end == End::Now {
-        match pcie::stop_rp1() {
-            Ok(()) => println!("usb: rp1 is kept from memory"),
-            Err(err) => println!("usb: rp1 may still use memory: {err}"),
+    stop_for(end, behind_rp1(), pcie::stop_rp1, &mut |line| println!("usb: {line}"));
+}
+
+/// Do as [`stop`] does with `behinds`, where `keep_from_memory` is [`pcie::stop_rp1`].
+fn stop_for<'a, R: Registers + 'a, M: Machine + 'a>(
+    end: End,
+    behinds: impl Iterator<Item = &'a Behind<R, M>> + Clone,
+    keep_from_memory: impl FnOnce() -> Result<()>,
+    print: &mut Print<'_>,
+) {
+    let (limit_ns, wait) = end.wait();
+    stop_all(behinds, limit_ns, wait, print);
+    if end == End::Now {
+        match keep_from_memory() {
+            Ok(()) => print(format_args!("rp1 is kept from memory")),
+            Err(err) => print(format_args!("rp1 may still use memory: {err}")),
         }
     }
 }
 
-/// Tell `behinds` to stop, and wait until they have halted, for `limit_ns` at most.  Prints and
-/// returns whether all have.  All are told before one is waited for, so that they halt at the
+/// Tell `behinds` to stop, and wait until they have halted, for `limit_ns` at most.  Prints
+/// whether each has.  All are told before one is waited for, so that they halt at the
 /// same time.
 fn stop_all<'a, R: Registers + 'a, M: Machine + 'a>(
     behinds: impl Iterator<Item = &'a Behind<R, M>> + Clone,
     limit_ns: u64,
     wait: &Wait<'_>,
     print: &mut Print<'_>,
-) -> bool {
+) {
     for Behind { core, .. } in behinds.clone() {
         core.regs.write32(core.at(USBCMD), 0);
     }
-    let have_halted = wait(limit_ns, &mut || behinds.clone().all(Behind::is_halted));
+    wait(limit_ns, &mut || behinds.clone().all(Behind::is_halted));
     for behind in behinds {
         let number = behind.number;
         if behind.is_halted() {
@@ -1321,7 +1357,6 @@ fn stop_all<'a, R: Registers + 'a, M: Machine + 'a>(
             print(format_args!("{number}: doesn't halt for the end: usbsts {status:#010x}"));
         }
     }
-    have_halted
 }
 
 /// Wait as [`timer::wait_for`] does, but let other processes run meanwhile.
@@ -2136,8 +2171,7 @@ mod tests {
             };
             let mut lines = vec![];
             let print = &mut |line: fmt::Arguments<'_>| lines.push(line.to_string());
-            let is_good = !never_halts && !is_gone;
-            assert_eq!(stop_all([a, b].into_iter(), 20_000_000, &wait, print), is_good);
+            stop_all([a, b].into_iter(), 20_000_000, &wait, print);
             let first = match (never_halts, is_gone) {
                 (true, _) => "0: doesn't halt for the end: usbsts 0x00000000",
                 (_, true) => "0: doesn't halt for the end: usbsts 0xffffffff",
@@ -2148,6 +2182,75 @@ mod tests {
             assert_eq!(waits.get(), 20_000_000);
             assert_eq!([a, b].map(|behind| behind.machine.take()), [vec![], vec![]]);
         }
+    }
+
+    /// There is no process here that could sleep, as after a panic, so the wait has to look by
+    /// itself.  RP1 is kept from memory whatever the controllers do, and only after they had
+    /// their time to halt.
+    #[test]
+    fn a_kernel_that_ends_now_polls_and_keeps_rp1_from_memory() {
+        for (never_halts, result, last) in [
+            (false, Ok(()), "rp1 is kept from memory"),
+            (true, Ok(()), "rp1 is kept from memory"),
+            (true, Err("the link is down"), "rp1 may still use memory: the link is down"),
+        ] {
+            let core = Core::new();
+            let (_started, behind) = start_core(&core);
+            core.0.borrow_mut().never_halts = never_halts;
+            let start = std::time::Instant::now();
+            let keep = || {
+                assert_eq!(core.0.borrow().regs[&0x20], 0);
+                assert!(!never_halts || start.elapsed().as_millis() >= 20);
+                result
+            };
+            let mut lines = vec![];
+            stop_for(End::Now, [behind].into_iter(), keep, &mut |line| {
+                lines.push(line.to_string())
+            });
+            assert_eq!((lines.len(), lines[1].as_str()), (2, last));
+        }
+        assert_eq!(End::Now.wait().0, 20_000_000);
+    }
+
+    /// The console goes on, and with it RP1's messages.
+    #[test]
+    fn a_kernel_that_idles_leaves_rp1_its_messages() {
+        assert_eq!(End::Idle.wait().0, 100_000_000);
+        let print = &mut |line: fmt::Arguments<'_>| panic!("{line}");
+        let none = core::iter::empty::<&BehindCore>();
+        stop_for(End::Idle, none, || panic!("rp1 was kept from memory"), print);
+    }
+
+    /// The first fails its test, the second passes, and the third can't be served.
+    #[test]
+    fn only_a_controller_that_passes_is_served() {
+        let cores = [Core::new(), Core::new(), Core::new()];
+        let started = cores.each_ref().map(start_core);
+        let behinds = started.each_ref().map(|(_, behind)| *behind);
+        let drivers = started.each_ref().map(|(driver, _)| driver.as_ref().unwrap());
+        behinds.iter().for_each(|behind| _ = behind.machine.take());
+        let is = |driver: &StartedCore, n: usize| core::ptr::eq(driver, drivers[n]);
+        let registered = RefCell::new(vec![]);
+        let test = |driver: &StartedCore| if is(driver, 0) { Err("no interrupt") } else { Ok(()) };
+        let register = |driver: &StartedCore| {
+            registered
+                .borrow_mut()
+                .push(drivers.iter().position(|one| core::ptr::eq(*one, driver)));
+            if is(driver, 2) { Err("no room") } else { Ok(()) }
+        };
+        let mut lines = vec![];
+        let print = &mut |line: fmt::Arguments<'_>| lines.push(line.to_string());
+        test_each(drivers.into_iter().enumerate(), test, register, print);
+        assert_eq!(registered.take(), [Some(1), Some(2)]);
+        let cut_off = [Asked::Mask(31), Asked::Wake];
+        assert_eq!(
+            behinds.map(|behind| behind.machine.take()),
+            [cut_off.to_vec(), vec![], cut_off.to_vec()]
+        );
+        assert_eq!(cores.each_ref().map(Core::is_running), [false, true, false]);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with("self-test failed: controller 0: no interrupt: "));
+        assert_eq!(lines[3], "controller 2 is not served to programs: no room");
     }
 
     /// The first was left with the memory that the second has now.

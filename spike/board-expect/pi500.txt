@@ -145,7 +145,7 @@ usage: mount [-a|-b] [-c] servefile old [spec]
 mount: /dev/null /tmp: cannot mount that file
 input: ok
 disk: none
- port 2: Full speed, 2e8a:0011, a keyboard
+ port 2: Full speed, 2e8a:0011
 usb: ok
 fbtext: ok
 fbflip: 30 frames

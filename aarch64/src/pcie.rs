@@ -977,9 +977,8 @@ impl<R: Registers> Rc<R> {
     }
 
     /// Turn the device's bus mastering off, if the link is up.  Without a link it reaches no
-    /// memory, and its config space may not be read.
+    /// memory, and its config space may not be read, which [`Rc::select_device`] refuses.
     fn keep_device_from_memory(&mut self) -> Result<()> {
-        self.check_link()?;
         self.change_command(COMMAND_MASTER, 0)
     }
 
@@ -2497,6 +2496,16 @@ pub mod tests {
             assert_eq!(rp1.rc.keep_device_from_memory(), Ok(()));
             assert_eq!(board.borrow().config(0x04) & 0b110, 0b010);
         }
+    }
+
+    /// The board's model takes no access to RP1's config space then.
+    #[test]
+    fn rp1_is_left_alone_at_the_end_without_a_link() {
+        let (mut rp1, board) = placed_rp1(Board::new());
+        board.borrow_mut().link_up_at = u64::MAX;
+        board.borrow_mut().writes.clear();
+        assert_eq!(rp1.rc.keep_device_from_memory(), Err("the link is down"));
+        assert!(board.borrow().writes.is_empty());
     }
 
     #[test]

@@ -211,7 +211,7 @@ controller starts at its first TRB with cycle 1.
 | Enable Slot (4.6.3) | | slot type 20:16; the event has the slot |
 | Disable Slot (4.6.4) | | slot |
 | Address Device (4.6.5) | input context | slot; 9 BSR: don't send SET_ADDRESS |
-| Configure Endpoint (4.6.6) | input context | slot; 9 DC: drop all |
+| Configure Endpoint (4.6.6) | input context, ignored with DC (6.4.3.5) | slot; 9 DC: drop all |
 | Evaluate Context (4.6.7) | input context | slot |
 | Reset Endpoint (4.6.8) | | slot, endpoint; 9 TSP: keep the transfer's state |
 | Stop Endpoint (4.6.9) | | slot, endpoint; 23 SP: for a suspend |

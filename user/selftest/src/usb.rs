@@ -5,9 +5,8 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use super::harness::{expect, read_file};
-use super::interrupt::wait_asleep;
-use super::notes::{child, collect, send};
-use super::write_ctl;
+use super::interrupt::{falls_asleep, wait_asleep};
+use super::notes::{child, collect, wait_status};
 use ::usb::{Configuration, Device, HubDescriptor, PortFeature, PortStatus, Setup, Speed, changes};
 use libr9::File;
 
@@ -20,6 +19,11 @@ pub const UNPLUG: &str = "unplug";
 const SETTLE_MS: u64 = 100;
 const SETTLE_REPORTS: usize = 20;
 
+/// How often a keyboard's reports are waited for without one coming, and how often that is
+/// tried.
+const ROUNDS: usize = 3;
+const TRIES: usize = 8;
+
 /// How often the keyboard is unplugged.
 const UNPLUGS: usize = 200;
 
@@ -27,8 +31,8 @@ const UNPLUGS: usize = 200;
 ///
 /// The devices may be any, and there may be none.  Each is reset, given an address, asked
 /// what it is and let go, which turns its port off until the next reset.  Whoever opens the
-/// hub's changes later is told of it as if it had just been plugged in.  Nobody may press a
-/// key of a USB keyboard meanwhile, because the checks wait for reports that don't come.
+/// hub's changes later is told of it as if it had just been plugged in.  A device that is odd
+/// is printed and is no failure, as only what the kernel does wrong is.
 pub fn check() {
     let hubs = hubs();
     if hubs.is_empty() {
@@ -266,13 +270,14 @@ impl Attached {
         self.control.try_ask(setup)
     }
 
-    /// The endpoint for its keys, if it is a keyboard.
+    /// The endpoint for its keys, if it is a keyboard.  A configuration that can't be read is
+    /// printed, and is none of a keyboard.
     fn find_keyboard(&self) -> Option<Keyboard> {
+        let odd = |err| libr9::println!("usb: the device's configuration is odd: {err}");
         let start = self.control.ask(Setup::configuration_descriptor(0, 9));
-        let len = Configuration::total_len(&start).unwrap_or_else(|_| libr9::exits("no length"));
+        let len = Configuration::total_len(&start).map_err(odd).ok()?;
         let all = self.control.ask(Setup::configuration_descriptor(0, len));
-        let configuration =
-            Configuration::parse(&all).unwrap_or_else(|_| libr9::exits("no configuration"));
+        let configuration = Configuration::parse(&all).map_err(odd).ok()?;
         let interface = configuration.interfaces().find(|one| one.is_boot_keyboard())?;
         let endpoint = interface.interrupt_in()?;
         let (configuration, interface) = (configuration.value, interface.number);
@@ -312,8 +317,11 @@ fn check_device(hub: &Hub, device: &Attached) {
     };
     let descriptor = describe();
     let unknown = Setup { value: 0xff00, ..Setup::device_descriptor(18) };
-    let refusal = "usb device refuses the request or has halted the endpoint";
-    expect(device.ask(unknown).is_err_and(|err| err == refusal), "no such descriptor was refused");
+    match device.ask(unknown) {
+        Err(err) if err == "usb device refuses the request or has halted the endpoint" => {}
+        Err(err) => libr9::println!("usb: the device doesn't refuse a descriptor: {err}"),
+        Ok(_) => libr9::println!("usb: the device doesn't refuse a descriptor, and gives one"),
+    }
     let address = Setup { request_type: 0, request: 5, value: 1, index: 0, len: 0 };
     expect(device.ask(address).is_err(), "a program gave the device an address");
     expect(describe() == descriptor, "the device describes itself otherwise");
@@ -337,42 +345,91 @@ fn check_device(hub: &Hub, device: &Attached) {
 /// A read of a report ends when its time is up, by a note and by a kill, and takes nothing.
 /// Closing the endpoint and opening it again works.
 ///
-/// What the keyboard sends just after it was configured is read first.
+/// What the keyboard sends just after it was configured is read first.  A report that comes
+/// later, because somebody presses a key or because the keyboard repeats itself, is no fault,
+/// but it ends a read that had to wait.  Then that round is tried again, and a keyboard that
+/// sends too often for that is left unchecked, which is printed.
 fn check_reports(device: &Attached, keyboard: &Keyboard) {
     let number = keyboard.endpoint.address() & 0xf;
     let mut reports = device.start_keyboard();
     let directory = format!("/dev/usb/{}.{number}", device.control.name);
     let ctl = open(&format!("{directory}/ctl"), libr9::ORDWR);
-    let settle = format!("timeout {SETTLE_MS}");
-    ctl.write(settle.as_bytes()).unwrap_or_else(|err| libr9::fail(&settle, err));
-    let is_quiet = (0..SETTLE_REPORTS).any(|_| reports.read(&mut [0; 64]).is_err());
-    expect(is_quiet, "the keyboard doesn't stop sending");
-    ctl.write(b"timeout 0").unwrap_or_else(|err| libr9::fail("timeout 0", err));
-    for _ in 0..3 {
+    let mut rounds = 0;
+    for _ in 0..TRIES {
         let second = File::open(&format!("{directory}/data"), libr9::OREAD);
         expect(second.is_err_and(|err| err == "file is in use"), "an endpoint was opened twice");
-        let pid = child(0, || {
-            let _ = reports.read(&mut [0; 64]);
-        });
-        wait_asleep(pid);
-        expect(write_ctl(pid, b"kill"), "a kill failed");
-        collect("killed");
-        let limit = |ms: &str| ctl.write(ms.as_bytes()).unwrap_or_else(|err| libr9::fail(ms, err));
-        limit("timeout 20");
-        expect(reports.read(&mut [0; 64]).is_err_and(|err| err == "timed out"), "no limit");
-        limit("timeout 0");
-        let pid = child(0, || {
-            expect(libr9::on_note(|note| note == "look"), "no room for a handler");
-            let result = reports.read(&mut [0; 64]);
-            expect(result.is_err_and(|err| err == "interrupted"), "a note ended no read");
-            libr9::exits("interrupted")
-        });
-        wait_asleep(pid);
-        send(pid, "note", "look");
-        collect("interrupted");
+        rounds += usize::from(check_waits(&reports, &ctl));
         drop(reports);
+        if rounds == ROUNDS {
+            return;
+        }
         reports = open(&format!("{directory}/data"), libr9::OREAD);
     }
+    libr9::println!("usb: the keyboard isn't quiet, so waiting for it is unchecked");
+}
+
+/// Read what the keyboard has to say, and then have a read ended by a kill, by its limit and
+/// by a note.  Gives whether no report came meanwhile.
+fn check_waits(reports: &File, ctl: &File) -> bool {
+    let limit = |ms: u64| {
+        let message = format!("timeout {ms}");
+        ctl.write(message.as_bytes()).unwrap_or_else(|err| libr9::fail(&message, err));
+    };
+    limit(SETTLE_MS);
+    if !(0..SETTLE_REPORTS).any(|_| is_quiet(reports)) {
+        return false;
+    }
+    limit(0);
+    if !ends_read(reports, "ctl", "kill", "killed") {
+        return false;
+    }
+    limit(20);
+    if !is_quiet(reports) {
+        return false;
+    }
+    limit(0);
+    ends_read(reports, "note", "look", "interrupted")
+}
+
+/// Whether no report comes until the limit is over.  Any other end of the read is a failure.
+fn is_quiet(reports: &File) -> bool {
+    match reports.read(&mut [0; 64]) {
+        Ok(_) => false,
+        Err(err) if err == "timed out" => true,
+        Err(err) => libr9::fail("a report", err),
+    }
+}
+
+/// Have a child wait for a report, and write `message` to its `file` in `/proc`, with which it
+/// must end with `status`.  Gives false if a report came first.
+///
+/// The report may come at any moment, also between the look at the child and the message, so
+/// only the status tells what happened.  A child that is still asleep when the message is
+/// refused would never end, and isn't waited for.
+fn ends_read(reports: &File, file: &str, message: &str, status: &str) -> bool {
+    const REPORT: &str = "a report";
+    let pid = child(0, || {
+        expect(libr9::on_note(|note| note == "look"), "no room for a handler");
+        match reports.read(&mut [0; 64]) {
+            Ok(_) => libr9::exits(REPORT),
+            Err(err) if err == "interrupted" => libr9::exits("interrupted"),
+            Err(err) => libr9::fail(REPORT, err),
+        }
+    });
+    falls_asleep(pid);
+    let sent = File::open(&format!("/proc/{pid}/{file}"), libr9::OWRITE)
+        .and_then(|file| file.write(message.as_bytes()));
+    if let Err(err) = sent
+        && falls_asleep(pid)
+    {
+        libr9::fail(message, err);
+    }
+    let ended = wait_status();
+    if ended != status && ended != REPORT {
+        libr9::println!("usb: a read ended with {ended:?} and not {status:?}");
+        libr9::exits("a read ended wrongly");
+    }
+    ended == status
 }
 
 /// The hub refuses what it doesn't have.

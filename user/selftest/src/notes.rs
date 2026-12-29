@@ -72,19 +72,21 @@ pub(super) fn send(pid: u64, file: &str, note: &str) {
 
 /// Wait for a child, which must end with `status`.
 pub(super) fn collect(status: &str) {
-    let ended = loop {
+    let ended = wait_status();
+    if ended != status {
+        libr9::eprintln!("selftest: notes: {ended:?} and not {status:?}");
+        libr9::exits("selftest: a check of notes failed")
+    }
+}
+
+/// Wait for a child, and give the status with which it ended.
+pub(super) fn wait_status() -> String {
+    loop {
         match libr9::wait() {
+            Ok(ended) => return ended.status,
             Err(err) if err == "interrupted" => {}
-            ended => break ended,
+            Err(_) => libr9::exits("selftest: no child ended"),
         }
-    };
-    match ended {
-        Ok(ended) if ended.status == status => {}
-        Ok(ended) => {
-            libr9::eprintln!("selftest: notes: {:?} and not {status:?}", ended.status);
-            libr9::exits("selftest: a check of notes failed")
-        }
-        Err(_) => expect(false, "no child ended"),
     }
 }
 
