@@ -34,6 +34,6 @@ mod view;
 mod wrap;
 
 pub use area::{Damage, Rect};
-pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, WindowId};
+pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
 pub use mouse::TICK;
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

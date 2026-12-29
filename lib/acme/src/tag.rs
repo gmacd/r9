@@ -41,9 +41,11 @@ pub fn name_end(tag: &Pane) -> usize {
     at
 }
 
-/// Whether a text with the name that `tag` begins with is one that is saved.  A directory isn't,
-/// nor what a name with `+` or `-` at the start of its last part stands for, such as
-/// `/lib/+Errors`.
+/// What programs print has a name that ends in this.
+const ERRORS: &[u8] = b"+Errors";
+
+/// Whether a text with the name that `tag` begins with is one that is saved.  A directory, whose
+/// name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of its name.
 fn is_saved_text(tag: &Pane, end: usize) -> bool {
     let text = tag.text();
     let mut start = end;
@@ -53,8 +55,7 @@ fn is_saved_text(tag: &Pane, end: usize) -> bool {
     {
         start -= len;
     }
-    let first = text.char_at(start).filter(|_| start < end);
-    !matches!(first, Some(('+' | '-', _))) && (first.is_some() || end == 0)
+    end == 0 || (start < end && !text.slices(start..end).iter().copied().flatten().eq(ERRORS))
 }
 
 /// Whether `body` has changes that would be lost with the window.

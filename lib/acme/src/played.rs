@@ -38,6 +38,8 @@ pub struct Player {
     pub pictures: [Screen; 2],
     pub pointer: Pointer,
     pub tasks: Vec<Task>,
+    /// The texts of the windows that a warning named, as they were then.
+    pub told: Vec<(WindowId, Vec<u8>)>,
 }
 
 impl Player {
@@ -46,7 +48,8 @@ impl Player {
         let mut editor = Editor::new(columns).unwrap();
         editor.resize(width, height).unwrap();
         let pictures = [(); 2].map(|()| Screen::new(width.max(1), height));
-        let mut player = Player { editor, pictures, pointer: Pointer::default(), tasks: vec![] };
+        let mut player =
+            Player { editor, pictures, pointer: Pointer::default(), tasks: vec![], told: vec![] };
         player.check();
         player
     }
@@ -74,9 +77,28 @@ impl Player {
     /// Send the mouse, and leave what is wrong to the caller.
     pub fn send(&mut self) -> Result<(), Error> {
         self.pointer.ms = self.pointer.ms.wrapping_add(10);
-        let task = self.editor.mouse(self.pointer)?;
-        self.tasks.extend(task);
+        let task = self.editor.mouse(self.pointer);
+        self.hear(&task);
+        self.tasks.extend(task?);
         Ok(())
+    }
+
+    /// Remember which windows a warning names.
+    pub fn hear<T>(&mut self, result: &Result<T, Error>) {
+        let ids: Vec<_> = match result {
+            Err(Error::Unsaved(id)) => vec![*id],
+            Err(Error::UnsavedIn(id)) => self.editor.unsaved_in(*id).unwrap().collect(),
+            _ => vec![],
+        };
+        for id in ids {
+            self.told.push((id, self.bytes(Body(id))));
+        }
+    }
+
+    /// The windows with changes that aren't saved, and their texts.
+    pub fn unsaved(&self) -> Vec<(WindowId, Vec<u8>)> {
+        let ids = self.editor.windows().filter(|id| self.editor.is_unsaved(*id) == Ok(true));
+        ids.map(|id| (id, self.bytes(Body(id)))).collect()
     }
 
     pub fn go(&mut self, (x, y): (i32, i32)) -> &mut Player {
@@ -218,7 +240,7 @@ impl Player {
                 assert_eq!(desk.pane(*id).unwrap().area(), *area);
             }
         }
-        assert!(desk.pane(self.editor.last).is_ok());
+        assert!(self.editor.last.is_none_or(|last| desk.pane(last).is_ok()));
         assert!(self.editor.hold.text().is_none_or(|text| desk.pane(text).is_ok()));
         for column in desk.columns.iter().filter(|column| column.area.bottom > column.head.bottom) {
             let mut windows = column.windows.iter();
@@ -334,7 +356,7 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
         let start = random.below(len + 2);
         start..start + random.below(9)
     };
-    match random.below(40) {
+    match random.below(43) {
         0..=11 => {
             if random.below(30) == 0 {
                 p.pointer.x = [i32::MIN, -1, 0, i32::MAX][random.below(4)];
@@ -361,9 +383,9 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             let last = p.editor.last;
             let is_run = matches!(p.editor.hold, Hold::Sweep { .. });
             let is_chord = matches!(p.editor.hold, Hold::Select { .. } | Hold::Chord { .. });
-            let bodies = held.and_then(TextId::window).or(last.window()).map(Body);
+            let bodies = held.and_then(TextId::window).or(last.and_then(TextId::window)).map(Body);
             let allowed = match () {
-                _ if is_run => ([Some(last), bodies].into_iter().flatten().collect(), true),
+                _ if is_run => ([last, bodies].into_iter().flatten().collect(), true),
                 _ if is_chord => (held.into_iter().collect(), false),
                 _ => nothing,
             };
@@ -372,8 +394,8 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
         21..=27 => {
             let keys = "ab \n\té\u{1}\u{5}\u{8}\u{7f}\u{15}\u{17}\u{1b}\u{3}€";
             let key = keys.chars().nth(random.below(keys.chars().count())).unwrap();
-            let to = p.editor.under_mouse().unwrap_or(p.editor.last);
-            (p.editor.key(Key::Typed(key)), (vec![to], false))
+            let to = p.editor.under_mouse().or(p.editor.last);
+            (p.editor.key(Key::Typed(key)), (to.into_iter().collect(), false))
         }
         28..=29 => {
             let keys = [LEFT, RIGHT, DOWN, PAGE_UP, HOME, END, CTRL, ALT, ""][random.below(9)];
@@ -394,7 +416,10 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             let side = [Side::Active, Side::Right][random.below(2)];
             (p.editor.open(name.as_bytes(), bytes, side).map(drop), (vec![], true))
         }
-        34 if random.below(3) == 0 => (p.editor.close(id), (vec![], true)),
+        34 if random.below(3) == 0 => {
+            p.told.extend(p.unsaved());
+            (p.editor.close(id), (vec![], true))
+        }
         35 => {
             let new = random.bytes(3);
             (p.editor.change(text, range, &new), (vec![text], false))
@@ -414,16 +439,23 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             let command = command[random.below(command.len() - usize::from(ids.len() < 5))];
             let command = Piece { bytes: command.into(), text, range: 0..0 };
             let last = p.editor.last;
-            let bodies = text.window().or(last.window()).map(Body);
+            let bodies = text.window().or(last.and_then(TextId::window)).map(Body);
             let result = if p.editor.text(text).is_ok() {
                 let result = p.editor.run(command, None).map(drop);
+                p.hear(&result);
                 result.and(p.editor.settle())
             } else {
                 Ok(())
             };
-            (result, ([Some(last), bodies].into_iter().flatten().collect(), true))
+            (result, ([last, bodies].into_iter().flatten().collect(), true))
         }
-        _ => (Ok(()), nothing),
+        40 => {
+            let result = p.editor.check_saved(id);
+            p.hear(&result);
+            (result, nothing)
+        }
+        41 => (p.editor.reveal(id), nothing),
+        _ => (p.editor.show(text, range.start), nothing),
     }
 }
 
@@ -433,6 +465,7 @@ fn run(seed: u64, steps: usize, is_poor: bool) {
     let mut p = Player::sized(random.below(4), 100 + random.below(300), 60 + random.below(250));
     for step in 0..steps {
         let before = p.texts();
+        let unsaved = p.unsaved();
         let limit = if is_poor && random.below(2) == 0 { random.below(4) } else { usize::MAX };
         let (result, (allowed, is_new)) = if limit < usize::MAX {
             let mut other = Random::new(seed ^ step as u64);
@@ -449,6 +482,10 @@ fn run(seed: u64, steps: usize, is_poor: bool) {
             assert!(is_new || now.is_some());
             let is_same = now.is_none_or(|(_, now)| now == text);
             assert!(is_same || allowed.contains(id), "seed {seed}, step {step}: {id:?} changed");
+        }
+        for held in unsaved {
+            let is_there = p.editor.windows().any(|id| id == held.0);
+            assert!(is_there || p.told.contains(&held), "seed {seed}, step {step}: {held:?} lost");
         }
         p.check_layout();
         if random.below(3) > 0 && !cfg!(miri) {
@@ -471,19 +508,23 @@ fn run(seed: u64, steps: usize, is_poor: bool) {
 /// Type, click or change something with memory for `limit` allocations.
 fn poor_act(random: &mut Random, p: &mut Player, limit: usize) -> (Result<(), Error>, Allowed) {
     let last = p.editor.last;
-    let to = p.editor.under_mouse().unwrap_or(last);
+    let to = p.editor.under_mouse().or(last);
     let held = p.editor.hold.text();
-    let body = held.or(Some(last)).and_then(TextId::window).map(Body);
-    let all = [Some(last), Some(to), held, body].into_iter().flatten().collect();
+    let body = held.or(last).and_then(TextId::window).map(Body);
+    let all = [last.or(Some(TextId::Screen)), to, held, body].into_iter().flatten().collect();
     let new = random.bytes(30);
     let result = match random.below(6) {
         0 => with_allocations(limit, || p.editor.key(Key::Typed('x'))),
         1 => with_allocations(limit, || p.editor.key(Key::Typed(ESC))),
         2 => {
             p.pointer.buttons ^= 1 << random.below(3);
-            with_allocations(limit, || p.editor.mouse(p.pointer)).map(drop)
+            let result = with_allocations(limit, || p.editor.mouse(p.pointer)).map(drop);
+            p.hear(&result);
+            result
         }
-        3 => with_allocations(limit, || p.editor.change(last, 0..0, &new)),
+        3 => {
+            with_allocations(limit, || p.editor.change(last.unwrap_or(TextId::Screen), 0..0, &new))
+        }
         4 => {
             let result = with_allocations(limit, || p.editor.open(b"/x", new, Side::Active));
             if let Ok(id) = result {

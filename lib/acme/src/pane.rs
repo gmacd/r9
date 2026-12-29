@@ -3,10 +3,11 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use edittext::{Change, NoMemory, Text};
+use edittext::{Change, Changed, NoMemory, Text};
 use font::HEIGHT;
 
 use crate::area::{Rect, distance};
+use crate::editor::Error;
 use crate::look;
 use crate::view::{Colours, Spot, View};
 
@@ -19,8 +20,15 @@ pub enum Run {
     Program,
     /// A cut or a paste with button 1 held.
     Chord,
-    /// Typing, which began at `start`, after as many actions of the user as `era`.
-    Typing { era: u64, start: usize },
+    Typing,
+}
+
+/// A range of the text that the program asked to keep.
+struct Tracked {
+    id: u64,
+    range: Range<usize>,
+    /// Where it was before the last chord, if it was tracked then.
+    before: Option<Range<usize>>,
 }
 
 /// The places in a text that are kept at the characters they are at.
@@ -28,10 +36,15 @@ struct Marks {
     /// A place to have in sight.
     sought: Option<usize>,
     run: Run,
+    /// Where typing began, after as many other actions of the user as the first number.
+    typing: Option<(u64, usize)>,
     /// Where a sweep began.
     anchor: usize,
-    /// The end of what the editor writes, in the tag of a window.
+    /// The end of what the editor writes, in the tag of a window, and that before the last
+    /// chord.
     fixed: usize,
+    fixed_before: usize,
+    tracked: Vec<Tracked>,
 }
 
 impl Marks {
@@ -39,12 +52,30 @@ impl Marks {
         let moved = |at: usize| change.adjust(at..at).start;
         self.anchor = moved(self.anchor);
         self.sought = self.sought.map(moved);
-        if let Run::Typing { start, .. } = &mut self.run {
-            *start = moved(*start);
+        self.typing = self.typing.map(|(era, start)| (era, moved(start)));
+        for tracked in &mut self.tracked {
+            tracked.range = change.adjust(tracked.range.clone());
         }
         let is_over_end = change.at < self.fixed && change.at + change.old > self.fixed;
         self.fixed =
             if is_over_end { change.range().end } else { change.adjust(0..self.fixed).end };
+    }
+
+    /// Keep what a chord that is taken back is to leave as it was.
+    fn save(&mut self) {
+        self.fixed_before = self.fixed;
+        for tracked in &mut self.tracked {
+            tracked.before = Some(tracked.range.clone());
+        }
+    }
+
+    fn restore(&mut self) {
+        self.fixed = self.fixed_before;
+        for tracked in &mut self.tracked {
+            if let Some(before) = tracked.before.take() {
+                tracked.range = before;
+            }
+        }
     }
 }
 
@@ -69,12 +100,24 @@ pub struct Pane {
     marks: Marks,
     /// Whether the user was told that the text, as it is, isn't saved.
     pub is_warned: bool,
+    /// The change that was refused last, if nothing came after it: a range, and the bytes to put
+    /// there.
+    refused: Option<(Range<usize>, usize)>,
 }
 
 impl Pane {
     pub fn new(bytes: Vec<u8>, colours: Colours, history: usize) -> Result<Pane, NoMemory> {
         let mut view = View::new(colours);
         view.select(0..0, look::selected(&colours));
+        let marks = Marks {
+            sought: None,
+            run: Run::Single,
+            typing: None,
+            anchor: 0,
+            fixed: 0,
+            fixed_before: 0,
+            tracked: Vec::new(),
+        };
         Ok(Pane {
             text: Text::new(bytes, history)?,
             view,
@@ -82,8 +125,9 @@ impl Pane {
             colours,
             is_fit: true,
             is_stale: true,
-            marks: Marks { sought: None, run: Run::Single, anchor: 0, fixed: 0 },
+            marks,
             is_warned: false,
+            refused: None,
         })
     }
 
@@ -147,7 +191,11 @@ impl Pane {
         if !self.is_seen() {
             return;
         }
-        match self.marks.sought.take() {
+        let sought = self.marks.sought.take();
+        if self.is_stale && self.colours.bar.is_none() && self.view.origin() != 0 {
+            self.set_origin(self.view.origin());
+        }
+        match sought {
             Some(at) => self.view.show(&self.text, at),
             None if self.is_stale => self.view.update(&self.text),
             None => (),
@@ -161,32 +209,77 @@ impl Pane {
             self.text.end_group();
             self.marks.run = run;
         }
+        if run == Run::Chord {
+            self.marks.save();
+        }
     }
 
     /// Have the next changes belong to the typing of `era`, or begin it at the selection.
     pub fn begin_typing(&mut self, era: u64) {
         if self.typed(era).is_none() {
-            self.begin(Run::Typing { era, start: self.selection().start });
+            self.begin(Run::Single);
+            self.marks.typing = Some((era, self.selection().start));
         }
+        self.begin(Run::Typing);
     }
 
     /// Where the typing of `era` began, if there was any.
     pub fn typed(&self, era: u64) -> Option<usize> {
-        match self.marks.run {
-            Run::Typing { era: held, start } if held == era => Some(start),
-            _ => None,
+        self.marks.typing.filter(|&(held, _)| held == era).map(|(_, start)| start)
+    }
+
+    /// Have what is typed next be typing of its own.
+    pub fn end_typing(&mut self) {
+        self.begin(Run::Single);
+        self.marks.typing = None;
+    }
+
+    /// Do as [`change`](Pane::change), but refuse the first time what couldn't be undone.
+    pub fn edit(&mut self, range: Range<usize>, new: &[u8]) -> Result<Change, Error> {
+        let asked = Some((range.clone(), new.len()));
+        if !self.text.could_undo(range.clone(), new.len()) && self.refused != asked {
+            self.refused = asked;
+            return Err(Error::TooLarge);
         }
+        Ok(self.change(range, new)?)
     }
 
     /// Put `new` in place of the text in `range`, and keep all places at the text they are
     /// at.
     pub fn change(&mut self, range: Range<usize>, new: &[u8]) -> Result<Change, NoMemory> {
-        let change = self.text.change(range, new)?.change;
+        let Changed { change, is_undoable } = self.text.change(range, new)?;
+        if !is_undoable {
+            self.text.end_group();
+        }
         self.view.adjust(change);
         self.marks.adjust(change);
         self.is_warned = false;
+        self.refused = None;
         self.is_stale = true;
         Ok(change)
+    }
+
+    /// Keep `range`, as `id`, at its text from now on.
+    pub fn track(&mut self, id: u64, range: Range<usize>) -> Result<(), NoMemory> {
+        self.marks.tracked.try_reserve(1)?;
+        let range = self.whole(range);
+        self.marks.tracked.push(Tracked { id, range, before: None });
+        Ok(())
+    }
+
+    pub fn tracked(&self, id: u64) -> Option<Range<usize>> {
+        let tracked = self.marks.tracked.iter().find(|tracked| tracked.id == id);
+        tracked.map(|tracked| self.whole(tracked.range.clone()))
+    }
+
+    pub fn untrack(&mut self, id: u64) {
+        self.marks.tracked.retain(|tracked| tracked.id != id);
+    }
+
+    /// `range` with ends that are places of the text.
+    fn whole(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.text.floor(range.start);
+        start..self.text.floor(range.end).max(start)
     }
 
     /// The end of what the editor writes.
@@ -212,7 +305,11 @@ impl Pane {
     /// Undo a chord, as if it had never been, and select what is there again.  Return false when
     /// that can't be done, as after another change.
     pub fn take_back(&mut self) -> bool {
-        self.marks.run == Run::Chord && self.replay(Replay::TakeBack)
+        let is_done = self.marks.run == Run::Chord && self.replay(Replay::TakeBack);
+        if is_done {
+            self.marks.restore();
+        }
+        is_done
     }
 
     fn replay(&mut self, what: Replay) -> bool {
@@ -229,6 +326,7 @@ impl Pane {
         self.marks.run = Run::Single;
         let Some(range) = changed else { return false };
         self.is_warned = false;
+        self.refused = None;
         self.seek(range.start);
         self.select(range);
         true
@@ -239,6 +337,10 @@ impl Pane {
     }
 
     pub fn select(&mut self, range: Range<usize>) {
+        let range = self.whole(range);
+        if range != self.selection() {
+            self.refused = None;
+        }
         self.view.select(range, look::selected(&self.colours));
         self.is_stale = true;
     }
@@ -288,15 +390,26 @@ impl Pane {
         self.is_stale = true;
     }
 
+    /// Where the character at `at` is on the screen, if it is in sight.
+    pub fn spot(&self, at: usize) -> Option<(i32, i32)> {
+        match self.view.spot(&self.text, at) {
+            Spot::At(x, y) if self.is_seen() => Some((x, y)),
+            _ => None,
+        }
+    }
+
     /// Whether the end of the text is in sight.
     pub fn is_end_seen(&mut self) -> bool {
         self.update();
-        self.is_seen() && matches!(self.view.spot(&self.text, self.text.len()), Spot::At(..))
+        self.spot(self.text.len()).is_some()
     }
 
     /// How many rows the point at the height `y` is outside, but no more than there are, and
-    /// above if that is negative.
+    /// above if that is negative.  Nothing is outside of a text that is out of sight.
     pub fn rows_outside(&self, y: i32) -> isize {
+        if !self.is_seen() {
+            return 0;
+        }
         let most = self.view.rows().max(1);
         let rows = |pixels: usize| (1 + pixels / HEIGHT).min(most) as isize;
         match y {

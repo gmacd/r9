@@ -4,8 +4,11 @@
 //!   place within half a second it selects what [`Text::double_click`] says, and then moves
 //!   don't change that.
 //! - **1, then 2 or 3** while it is held cuts, or pastes.  The other one after that takes it
-//!   back: 1-2-3 only copies, and 1-3-2 does nothing.  The selection doesn't follow the mouse any
-//!   more.
+//!   back: 1-2-3 only copies, and 1-3-2 does nothing.  When it can't be taken back, as when the
+//!   program changed the text in between, or failed, the other one does nothing.  The same one
+//!   again does nothing either, unless it failed.  The selection doesn't follow the mouse any
+//!   more.  What could be redone before a chord can't be after it, not even when the chord is
+//!   taken back.
 //! - **2 and 3** give the text they are swept over to be run or looked for.  A click means
 //!   the selection that it is in, or else the name there, as [`Text::name_at`] says.
 //! - **2, then 1** while it is held gives the command what button 1 pointed at last as an
@@ -78,6 +81,13 @@ pub struct Click {
     ms: u32,
 }
 
+/// What a button that was added to button 1 did, or failed to do.
+#[derive(Clone, Copy)]
+pub struct Chord {
+    edit: Edit,
+    is_done: bool,
+}
+
 /// What the buttons that are down do.
 #[derive(Clone, Copy)]
 pub enum Hold {
@@ -89,10 +99,10 @@ pub enum Hold {
     Select {
         text: TextId,
     },
-    /// It has selected, and `last` was cut or pasted if it was not taken back.
+    /// It has selected, and `last` is the cut or the paste if it was not taken back.
     Chord {
         text: TextId,
-        last: Option<Edit>,
+        last: Option<Chord>,
     },
     /// Button 2 or 3 is swept.
     Sweep {
@@ -282,18 +292,22 @@ impl Editor {
     }
 
     /// Cut or paste with button 1 held, or take back what the other button did.
-    fn chord(&mut self, text: TextId, last: Option<Edit>, button: Button) -> Result<(), Error> {
+    fn chord(&mut self, text: TextId, last: Option<Chord>, button: Button) -> Result<(), Error> {
         let edit = if button == Button::Middle { Edit::Cut } else { Edit::Paste };
-        self.hold = Hold::Chord { text, last: None };
-        if last.is_some_and(|last| last != edit) && self.desk.pane_mut(text)?.take_back() {
+        if let Some(last) = last.filter(|last| last.is_done || last.edit != edit) {
+            if last.is_done && last.edit != edit && self.desk.pane_mut(text)?.take_back() {
+                self.hold = Hold::Chord { text, last: None };
+            }
             return Ok(());
         }
-        let is_done = match edit {
-            Edit::Cut => self.cut(text, Run::Chord)?,
-            Edit::Paste => self.paste(text, Run::Chord)?,
+        let result = match edit {
+            Edit::Cut => self.cut(text, Run::Chord),
+            Edit::Paste => self.paste(text, Run::Chord),
         };
-        self.hold = Hold::Chord { text, last: if is_done { Some(edit) } else { last } };
-        Ok(())
+        let is_nothing = result == Ok(false);
+        let last = Chord { edit, is_done: result.is_ok() };
+        self.hold = Hold::Chord { text, last: (!is_nothing).then_some(last) };
+        result.map(drop)
     }
 
     /// Have what is held follow the mouse.
@@ -303,7 +317,7 @@ impl Editor {
             Hold::Select { text } => {
                 let pane = self.desk.pane_mut(text)?;
                 let range = pane.swept(x, y);
-                if range != pane.selection() {
+                if pane.is_seen() && range != pane.selection() {
                     pane.select(range);
                 }
             }
@@ -353,6 +367,9 @@ impl Editor {
     ) -> Result<Option<Task>, Error> {
         let Pointer { x, y, .. } = self.pointer;
         let pane = self.desk.pane_mut(text)?;
+        if !pane.is_seen() {
+            return Ok(None);
+        }
         let swept = pane.swept(x, y);
         let click = swept.is_empty().then_some(swept.start);
         let range = match click {
@@ -373,11 +390,12 @@ impl Editor {
 
     /// What button 1 pointed at last.
     fn argument(&self) -> Result<Option<Piece>, Error> {
-        let pane = self.desk.pane(self.last)?;
+        let Some(last) = self.last else { return Ok(None) };
+        let pane = self.desk.pane(last)?;
         let selection = pane.selection();
         let range =
             if selection.is_empty() { pane.text().name_at(selection.start) } else { selection };
-        Ok(if range.is_empty() { None } else { Some(self.piece(self.last, range)?) })
+        Ok(if range.is_empty() { None } else { Some(self.piece(last, range)?) })
     }
 
     fn rows_outside(&self, text: TextId) -> isize {

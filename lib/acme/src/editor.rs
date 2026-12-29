@@ -5,6 +5,19 @@
 //! only touches texts and windows is done here, and what needs a file or a program comes out
 //! as a [`Task`].
 //!
+//! No text of a [`Task`] is lost when the user goes on, but what it says of places is of then:
+//! a program that is to change a text later has the place kept with [`Editor::track`].
+//!
+//! Nothing tells that the user closed a window.  It isn't one of [`Editor::windows`] any more, and
+//! what is asked of it fails with [`Error::Gone`].
+//!
+//! # Changes that can't be undone
+//!
+//! The history of a text has a limit.  What would take text away or put some in, and is too
+//! large to be undone, is refused with [`Error::TooLarge`] before anything is changed, and
+//! done when it is asked for again with nothing between.  That is so for what the user does and
+//! for [`Editor::change`], but there only when it takes text away.
+//!
 //! The program has all other functions to do its tasks with.  A change that it makes keeps the
 //! user's selections at the text they are at, and also what is being swept.
 //!
@@ -92,6 +105,11 @@ pub enum Error {
     Gone,
     /// This window has changes that aren't saved.  Asked once more, it is done.
     Unsaved(WindowId),
+    /// So have those of this column that [`Editor::unsaved_in`] names, all of which the user is to
+    /// be told of.  Asked once more, it is done.
+    UnsavedIn(ColumnId),
+    /// The change could not be undone.  Asked once more, it is done.
+    TooLarge,
 }
 
 impl fmt::Display for Error {
@@ -99,7 +117,8 @@ impl fmt::Display for Error {
         f.pad(match self {
             Error::NoMemory => "out of memory",
             Error::Gone => "window is gone",
-            Error::Unsaved(_) => "changes are not saved",
+            Error::Unsaved(_) | Error::UnsavedIn(_) => "changes are not saved",
+            Error::TooLarge => "too large to undo, do it again to have it done",
         })
     }
 }
@@ -108,6 +127,13 @@ impl From<NoMemory> for Error {
     fn from(_: NoMemory) -> Error {
         Error::NoMemory
     }
+}
+
+/// A range of a text that is kept, for [`Editor::tracked`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Track {
+    pub text: TextId,
+    id: u64,
 }
 
 /// Where a new window goes.
@@ -124,8 +150,8 @@ pub struct Editor {
     last_id: u64,
     /// What was cut or copied last.
     snarf: Vec<u8>,
-    /// The text in which something was selected or typed last, which is one there is.
-    pub(crate) last: TextId,
+    /// The text in which something was selected or typed last, if it is still there.
+    pub(crate) last: Option<TextId>,
     /// The column where the user did that last, which may be gone.
     active: Option<ColumnId>,
     /// How many times the user did something else than typing.
@@ -149,7 +175,7 @@ impl Editor {
             desk: Desk::new(SCREEN_TAG)?,
             last_id: 0,
             snarf: Vec::new(),
-            last: TextId::Screen,
+            last: None,
             active: None,
             era: 0,
             pointer: Pointer::default(),
@@ -206,30 +232,38 @@ impl Editor {
 
     /// Close a window, whatever is in it.
     pub fn close(&mut self, id: WindowId) -> Result<(), Error> {
-        let column = self.desk.column_of(TextId::Body(id));
         self.desk.remove_window(id)?;
-        self.leave(column);
+        self.leave();
         self.arrange();
         Ok(())
     }
 
-    /// Find out whether the editor can end.  It is an error when there are changes that aren't
-    /// saved, but only once for each.
-    pub fn exit(&mut self) -> Result<(), Error> {
-        warn(self.desk.windows_mut())
+    /// Find out whether the text of a window may be lost.  It is an error when it has changes
+    /// that aren't saved, but only once until it changes again or a save of it ends.
+    pub fn check_saved(&mut self, id: WindowId) -> Result<(), Error> {
+        if warn(self.desk.window_mut(id)?) { Err(Error::Unsaved(id)) } else { Ok(()) }
+    }
+
+    /// The windows of a column that have changes which aren't saved.
+    pub fn unsaved_in(&self, id: ColumnId) -> Result<impl Iterator<Item = WindowId>, Error> {
+        let column = self.desk.columns.get(self.desk.find_column(id)?);
+        Ok(column.windows.iter().filter(|window| window.is_unsaved()).map(|window| window.id))
     }
 
     /// Close a window, but the first time only if its text is saved.
     pub(crate) fn delete(&mut self, id: WindowId) -> Result<(), Error> {
-        warn(core::iter::once(self.desk.window_mut(id)?))?;
+        self.check_saved(id)?;
         self.close(id)
     }
 
     pub(crate) fn delete_column(&mut self, id: ColumnId) -> Result<(), Error> {
         let at = self.desk.find_column(id)?;
-        warn(self.desk.columns.get_mut(at).windows.iter_mut())?;
+        let windows = self.desk.columns.get_mut(at).windows.iter_mut();
+        if windows.fold(false, |is_new, window| warn(window) | is_new) {
+            return Err(Error::UnsavedIn(id));
+        }
         self.desk.remove_column(id)?;
-        self.leave(None);
+        self.leave();
         Ok(())
     }
 
@@ -240,12 +274,9 @@ impl Editor {
         Ok(())
     }
 
-    /// Have `last` be a text that there is, in `column` if it was one that is gone, and leave
-    /// what is gone alone with the mouse.
-    fn leave(&mut self, column: Option<ColumnId>) {
-        if self.desk.pane(self.last).is_err() {
-            self.last = column.map_or(TextId::Screen, TextId::Column);
-        }
+    /// Forget a text that is gone, also in what the mouse is doing.
+    fn leave(&mut self) {
+        self.last = self.last.filter(|&last| self.desk.pane(last).is_ok());
         if self.hold.text().is_some_and(|text| self.desk.pane(text).is_err()) {
             self.hold = Hold::Spent;
         }
@@ -253,7 +284,7 @@ impl Editor {
 
     /// Have `id` be the text that the user selects or types in.
     pub(crate) fn enter(&mut self, id: TextId) {
-        self.last = id;
+        self.last = Some(id);
         self.active = self.desk.column_of(id).or(self.active);
     }
 
@@ -265,18 +296,47 @@ impl Editor {
     /// Put `new` in place of the text in `range`.  What the program changes one after another in
     /// a text is undone together, until [`end_group`](Editor::end_group) or the user does
     /// something there.  When the end of a text was in sight and more is put in there, the
-    /// new end is, unless the text was empty.
+    /// new end is, unless the text was empty: [`show`](Editor::show) does that then.
     pub fn change(&mut self, id: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
         let pane = self.desk.pane_mut(id)?;
         let len = pane.text().len();
         let is_followed = len > 0 && range.start >= len && pane.is_end_seen();
         pane.begin(Run::Program);
-        pane.change(range, new)?;
+        if range.is_empty() {
+            pane.change(range, new)?
+        } else {
+            pane.edit(range, new)?
+        };
         if is_followed {
             pane.seek(pane.text().len());
         }
         self.arrange();
         Ok(())
+    }
+
+    /// Keep `range` at its text, for a change that comes later, until
+    /// [`untrack`](Editor::untrack) or until the window is closed.
+    pub fn track(&mut self, id: TextId, range: Range<usize>) -> Result<Track, Error> {
+        let track = Track { text: id, id: self.last_id + 1 };
+        self.desk.pane_mut(id)?.track(track.id, range)?;
+        self.last_id += 1;
+        Ok(track)
+    }
+
+    /// Where the text is now that was in a range when it was tracked.  What was put in at its
+    /// ends is not part of it, and what was put in between is.  What was deleted from it is not,
+    /// even when that is undone, unless a chord took it back; when all was, the range is empty
+    /// and where the text had been.  After [`change`](Editor::change) has put a new text in place
+    /// of all of it, it is empty and after that.
+    pub fn tracked(&self, track: Track) -> Result<Range<usize>, Error> {
+        self.desk.pane(track.text)?.tracked(track.id).ok_or(Error::Gone)
+    }
+
+    /// Track a range no longer.
+    pub fn untrack(&mut self, track: Track) {
+        if let Ok(pane) = self.desk.pane_mut(track.text) {
+            pane.untrack(track.id);
+        }
     }
 
     /// Have the next change start a new group for undo.
@@ -287,15 +347,15 @@ impl Editor {
 
     /// Mark the body of a window as it is, when its bytes are taken to be saved.
     pub fn mark(&mut self, id: WindowId) -> Result<Mark, Error> {
-        let body = &mut self.desk.window_mut(id)?.body;
-        body.begin(Run::Single);
-        Ok(body.text_mut().mark())
+        Ok(self.desk.window_mut(id)?.body.text_mut().mark())
     }
 
     /// Take the body as it was at `mark` for what is saved, or with `None` nothing, as when
     /// saving broke off halfway.
     pub fn mark_saved(&mut self, id: WindowId, mark: Option<Mark>) -> Result<(), Error> {
-        self.desk.window_mut(id)?.body.text_mut().mark_saved(mark);
+        let body = &mut self.desk.window_mut(id)?.body;
+        body.is_warned = false;
+        body.text_mut().mark_saved(mark);
         self.arrange();
         Ok(())
     }
@@ -326,16 +386,38 @@ impl Editor {
     /// Select `range` and have its start in sight, and the window too.
     pub fn select(&mut self, id: TextId, range: Range<usize>) -> Result<(), Error> {
         let pane = self.desk.pane_mut(id)?;
+        pane.end_typing();
         pane.seek(range.start);
         pane.select(range);
-        self.last = id;
+        self.last = Some(id);
         self.desk.reveal(id);
         self.arrange();
         Ok(())
     }
 
-    /// The text in which something was selected or typed last.
-    pub fn last(&self) -> TextId {
+    /// Have the place `at` be in sight in its window, and leave the selection.  A window that is
+    /// out of sight stays so.
+    pub fn show(&mut self, id: TextId, at: usize) -> Result<(), Error> {
+        self.desk.pane_mut(id)?.seek(at);
+        self.arrange();
+        Ok(())
+    }
+
+    /// Bring a window in sight, and leave all else that the user did.
+    pub fn reveal(&mut self, id: WindowId) -> Result<(), Error> {
+        self.desk.window(id)?;
+        self.desk.reveal(TextId::Body(id));
+        self.arrange();
+        Ok(())
+    }
+
+    /// The upper left corner of the character at `at` on the screen, if it is in sight.
+    pub fn spot(&self, id: TextId, at: usize) -> Result<Option<(i32, i32)>, Error> {
+        Ok(self.desk.pane(id)?.spot(at))
+    }
+
+    /// The text in which something was selected or typed last, if it is still there.
+    pub fn last(&self) -> Option<TextId> {
         self.last
     }
 
@@ -357,8 +439,7 @@ impl Editor {
         self.change(TextId::Tag(id), 0..end, name)
     }
 
-    /// Whether a window has changes that aren't saved.  A directory and a window like `+Errors`
-    /// never have.
+    /// Whether a window has changes that aren't saved.  A directory never has, nor `+Errors`.
     pub fn is_unsaved(&self, id: WindowId) -> Result<bool, Error> {
         Ok(self.desk.window(id)?.is_unsaved())
     }
@@ -372,26 +453,20 @@ impl Editor {
         self.snarf = bytes;
     }
 
-    /// Copy what is selected in `id`, if anything is.
-    pub(crate) fn copy(&mut self, id: TextId) -> Result<(), Error> {
+    /// A copy of what is selected in `id`, if anything is.
+    pub(crate) fn selected(&self, id: TextId) -> Result<Option<Vec<u8>>, Error> {
         let pane = self.desk.pane(id)?;
         let range = pane.selection();
-        if !range.is_empty() {
-            self.snarf = copied(pane.text().slices(range))?;
-        }
-        Ok(())
+        Ok(if range.is_empty() { None } else { Some(copied(pane.text().slices(range))?) })
     }
 
     /// Cut what is selected in `id`, and return whether anything was.
     pub(crate) fn cut(&mut self, id: TextId, run: Run) -> Result<bool, Error> {
+        let Some(bytes) = self.selected(id)? else { return Ok(false) };
         let pane = self.desk.pane_mut(id)?;
         let range = pane.selection();
-        if range.is_empty() {
-            return Ok(false);
-        }
-        let bytes = copied(pane.text().slices(range.clone()))?;
         pane.begin(run);
-        pane.change(range.clone(), b"")?;
+        pane.edit(range.clone(), b"")?;
         pane.move_to(range.start);
         self.snarf = bytes;
         Ok(true)
@@ -405,7 +480,7 @@ impl Editor {
             return Ok(false);
         }
         pane.begin(run);
-        let change = pane.change(pane.selection(), &self.snarf)?;
+        let change = pane.edit(pane.selection(), &self.snarf)?;
         pane.select(change.range());
         pane.seek(change.at);
         Ok(true)
@@ -432,16 +507,10 @@ impl Editor {
     }
 }
 
-/// Fail with the first of `windows` that has changes which the user wasn't told of, and
-/// take it that they are told of all.
-fn warn<'a>(windows: impl Iterator<Item = &'a mut Window>) -> Result<(), Error> {
-    let mut result = Ok(());
-    for window in windows.filter(|window| window.is_unsaved()) {
-        if !core::mem::replace(&mut window.body.is_warned, true) {
-            result = result.and(Err(Error::Unsaved(window.id)));
-        }
-    }
-    result
+/// Take it that the user is told of the changes in a window that aren't saved.  Return whether
+/// there are any that weren't told of.
+fn warn(window: &mut Window) -> bool {
+    window.is_unsaved() && !core::mem::replace(&mut window.body.is_warned, true)
 }
 
 /// The two pieces in one.
