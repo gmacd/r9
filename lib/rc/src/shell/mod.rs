@@ -68,7 +68,8 @@
 //! status.  `sigexit` runs when the shell ends, but not when a child does.
 //!
 //! Three things are left as they are.  A note that comes between the last look and the
-//! read of standard input is seen only after that read, whose line then runs.  When two
+//! read of standard input is seen only after that read, whose line then runs, and one between
+//! the last look and a `wait` only after a child ends or the next note.  When two
 //! notes with no function come at once the second ends `sigexit`.  The shell remembers each
 //! command with `&` until a `wait` asks for it, so a loop that makes them without end grows.
 //!
@@ -147,7 +148,8 @@ pub trait Machine: Directories {
 
     /// Start a child that does [`run_job`] with copies of the descriptors, the
     /// environment and `state`, and ends with the status that returns.  Return its pid.
-    /// Nothing waits for a [`Task::Write`], so it leaves no status.
+    /// Nothing waits for a [`Task::Write`], so it leaves no status.  There is no child after an
+    /// error, which is `interrupted` when a note came that [`Machine::take_note`] has not given.
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error>;
 
     /// Become the program at `path`.  This returns only an error, or, on a machine that
