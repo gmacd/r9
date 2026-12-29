@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 to T15b are done, and T16 but for the board. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T16 are done, but for the timing of a menu's click on the board. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -255,6 +255,13 @@ Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened
 - Moving, resizing and the menu are missed: T15a, T18 and T15b.
 - Graham wants a double click on a title to switch between the full screen and the old size: T18. The title stays in sight, since it is
   what is clicked to go back.
+
+Seen by Graham on the Pi 500+, 2026-12-29, 22:33 to 22:44, with starting into windows, the menus and acme (spike/m10-acme 136c723, which has 72b19a1):
+
+- It came up with one window and the serial shell. "right click works now, the menu shows up", "new, move and hide all work". Delete works too.
+- "acme -l, doom and ctrl+c all work": they had been asked to look at the title with Doom, and for a line typed before ^C that must not run.
+- Not tried: moving by the border, and `halt` in a window. Not timed: the parts of a menu's click (S-61).
+- Nothing wrong on the console. Its log is in `target/kept/board-acme` of the `r9-spike1` worktree.
 
 ## Risks
 
