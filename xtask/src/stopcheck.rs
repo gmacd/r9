@@ -173,18 +173,28 @@ pub fn check(qemu: &str, args: &[String], elf: &Path, image: &Path) -> Result<St
     })
 }
 
-/// Do what the module says with the machine behind `gdb`, whose shell computes.
+/// Do what the module says with the machine behind `gdb`, whose shell computes.  A CPU that is
+/// given the shell once its timer is off keeps it, having no tick, so then another's is turned
+/// off too.
 fn fail_one(gdb: &mut Gdb, places: &Places) -> Result<String> {
-    let quiet = turn_timer_off(gdb, places)?;
-    let others_idle = |states: &[State]| {
+    let other_idle = |quiet: usize, states: &[State]| {
         (0..states.len()).find(|&cpu| cpu != quiet && places.is_idle(states[cpu]))
     };
-    let states = run_until(gdb, SETTLE, |states| {
-        let is_ready = places.is_idle(states[quiet]) && others_idle(states).is_some();
-        is_ready && states.iter().copied().any(is_in_user_mode)
-    })
-    .map_err(|err| format!("no idle cpu beside {quiet} and one in user mode: {err}"))?;
-    let failing = others_idle(&states).expect("one is");
+    let start = Instant::now();
+    let (quiet, failing, states) = loop {
+        let quiet = turn_timer_off(gdb, places)?;
+        let has_process = |states: &[State]| is_in_user_mode(states[quiet]);
+        let states = run_until(gdb, SETTLE, |states| {
+            let is_ready = places.is_idle(states[quiet]) && other_idle(quiet, states).is_some();
+            has_process(states) || is_ready && states.iter().copied().any(is_in_user_mode)
+        })
+        .map_err(|err| format!("no idle cpu beside {quiet} and one in user mode: {err}"))?;
+        match other_idle(quiet, &states) {
+            Some(failing) if !has_process(&states) => break (quiet, failing, states),
+            _ if start.elapsed() > SETTLE => return Err("no quiet cpu stays idle".into()),
+            _ => {}
+        }
+    };
     let user = states.iter().copied().position(is_in_user_mode).expect("one is");
     gdb.write(places.start, &FAIL.to_le_bytes())?;
     gdb.set_pc(failing, places.start)?;
