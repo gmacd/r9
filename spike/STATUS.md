@@ -5,7 +5,7 @@ Updated: 2026-12-28
 - M7 (storage, `milestones/M7.md`) is done: all of T1 to T8 is merged.
 - M8 (SMP, `milestones/M8.md`) is done, on the Pi 500+ too, and merged.
 - M13 (USB, `milestones/M13.md`) and M14 (Doom, `milestones/M14.md`) work on the Pi 500+ on four CPUs, and are merged.
-- M15 (an SD card image, `milestones/M15.md`): `xtask image` makes a card that starts the Pi 500+ without a network, also with Doom. The card is only read there; writing to it is next, and waits for Graham to give a card for that.
+- M15 (an SD card image, `milestones/M15.md`): `xtask image` makes a card that starts the Pi 500+ without a network, also with Doom. The card is only read there; writing to it is next (T3), on the card Graham gave for it.
 - M9 (the desktop) goes on in the session that did M8, on `spike/m9-desktop`; its shared memory, windows, screen and scheduler are merged here.
 - Done: M0, M1, M2, M3, M4, M5, M6, M7.
 - Hardware: H3 (netboot served by xtask) is merged and checked against Raspberry Pi OS. H1 (netboot, `hardware/H1.md`) and H4 (console on the header UART, `hardware/H4.md`) passed on the Pi 500+ on 2026-12-27. The kernel with M5-T3a printed every line of `boot-expect/raspi4b.txt` there, exec and typed input included. The debug connector inside the case is untested. M11 (`milestones/M11.md`) runs beside M5 on `spike/m11-pcie`: r9 brings up the PCIe link and the header UART itself, with the stock device tree and no firmware settings.
