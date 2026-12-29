@@ -8,6 +8,7 @@
 
 use super::ring::TRB_LEN;
 use crate::dma::Shared;
+use crate::usb::HubInfo;
 use usb::Speed;
 
 /// The contexts of a device, that of the slot among them.
@@ -23,11 +24,17 @@ pub(super) const CONTROL: u8 = 1;
 const DROPS: usize = 0;
 const ADDS: usize = 4;
 
-/// Slot context: the speed, and the last context that is used, in word 0.  The port is in
-/// word 1.
+/// Slot context: the route, the speed, whether there are many translators, whether it is a hub
+/// and the last context that is used, in word 0.  The root port and a hub's number of ports are
+/// in word 1, and in word 2 the slot and port of the hub that translates, and a hub's think time.
 const SPEED_SHIFT: u32 = 20;
+const MANY_TRANSLATORS: u32 = 1 << 25;
+const IS_HUB: u32 = 1 << 26;
 const LAST_SHIFT: u32 = 27;
 const PORT_SHIFT: u32 = 16;
+const PORTS_SHIFT: u32 = 24;
+const TRANSLATOR_PORT_SHIFT: u32 = 8;
+const THINK_TIME_SHIFT: u32 = 16;
 
 /// Endpoint context: the interval in word 0, and in word 1 how often a transfer is tried
 /// again, the type and the size of a packet.
@@ -44,15 +51,63 @@ const TYPE_INTERRUPT_IN: u32 = 7;
 const CONTROL_AVERAGE: u32 = 8;
 const PER_INTERVAL_SHIFT: u32 = 16;
 
-/// Where a device is.
-///
-/// It is at a root port.  One behind a hub also has a route from that port, and at low or
-/// full speed behind a fast hub the slot and port of the hub that translates for it.  They
-/// go into words 0 and 2 of the slot context, which are 0 without them.
-#[derive(Clone, Copy)]
-pub(super) struct Place {
+/// The most hubs that can be between a device and its root port (USB 2.0, 4.1.1).
+pub(super) const HUBS_MAX: u32 = 5;
+
+/// The bits of a route for each hub, and the highest port that they can say.
+const ROUTE_BITS: u32 = 4;
+const ROUTE_PORT_MAX: u8 = 15;
+
+/// The hub that translates for a slow device: the last fast one on the way to it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Translator {
+    /// The hub's number and slot.
+    pub hub: u32,
+    pub slot: u8,
+
+    /// Its port that leads to the device.
     pub port: u8,
+
+    /// Whether each of its ports has a translator.
+    pub is_one_of_many: bool,
+}
+
+/// Where a device is.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Place {
+    /// The root port that leads to it.
+    pub port: u8,
+
+    /// The ports of the hubs that do from there, the first in the lowest bits.
+    pub route: u32,
     pub speed: Speed,
+    pub translator: Option<Translator>,
+}
+
+impl Place {
+    /// The place of a device at the root port `port`.
+    pub const fn at_root(port: u8, speed: Speed) -> Self {
+        Self { port, route: 0, speed, translator: None }
+    }
+
+    /// The place of a device at `port` of the hub `number` which is here and has `slot`.
+    pub fn behind(&self, number: u32, slot: u8, hub: HubInfo, port: u8, speed: Speed) -> Self {
+        let translator = match (speed, self.speed) {
+            (Speed::High, _) => None,
+            (_, Speed::High) => {
+                let is_one_of_many = hub.has_many_translators;
+                Some(Translator { hub: number, slot, port, is_one_of_many })
+            }
+            _ => self.translator,
+        };
+        let step = u32::from(port.min(ROUTE_PORT_MAX)) << (ROUTE_BITS * self.hubs());
+        Self { port: self.port, route: self.route | step, speed, translator }
+    }
+
+    /// The number of hubs between the device and its root port.
+    pub fn hubs(&self) -> u32 {
+        (u32::BITS - self.route.leading_zeros()).div_ceil(ROUTE_BITS)
+    }
 }
 
 /// The kinds of endpoint that there are transfers for.  Isochronous ones would have the
@@ -127,12 +182,36 @@ impl<'a> Input<'a> {
         self.memory.write(self.start + word, old | bits);
     }
 
-    /// Say where the device is, and that `last` is the last context it uses.
-    pub fn add_slot(&self, place: Place, last: u8) {
+    /// Say where the device is, whether it is a `hub`, and that `last` is the last context it
+    /// uses.  Only a fast hub translates.
+    pub fn add_slot(&self, place: Place, hub: Option<HubInfo>, last: u8) {
         let at = self.at(0);
         let speed = u32::from(speed_id(place.speed));
-        self.memory.write(at, speed << SPEED_SHIFT | u32::from(last) << LAST_SHIFT);
-        self.memory.write(at + 4, u32::from(place.port) << PORT_SHIFT);
+        let mut words = [
+            place.route | speed << SPEED_SHIFT | u32::from(last) << LAST_SHIFT,
+            u32::from(place.port) << PORT_SHIFT,
+            0,
+        ];
+        let mut has_many = false;
+        if let Some(translator) = place.translator {
+            has_many = translator.is_one_of_many;
+            words[2] =
+                u32::from(translator.slot) | u32::from(translator.port) << TRANSLATOR_PORT_SHIFT;
+        }
+        if let Some(hub) = hub {
+            words[0] |= IS_HUB;
+            words[1] |= u32::from(hub.ports) << PORTS_SHIFT;
+            if place.speed == Speed::High {
+                has_many = hub.has_many_translators;
+                words[2] = (u32::from(hub.think_time) / 8).saturating_sub(1) << THINK_TIME_SHIFT;
+            }
+        }
+        if has_many {
+            words[0] |= MANY_TRANSLATORS;
+        }
+        self.memory.write(at, words[0]);
+        self.memory.write(at + 4, words[1]);
+        self.memory.write(at + 8, words[2]);
         self.set(ADDS, 1);
     }
 
@@ -165,6 +244,26 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hubs behind one another, of which the second is the last fast one.
+    #[test]
+    fn places() {
+        let hub = |has_many_translators| HubInfo { ports: 20, think_time: 8, has_many_translators };
+        let first = Place::at_root(2, Speed::High);
+        let second = first.behind(7, 1, hub(true), 3, Speed::High);
+        let third = second.behind(8, 2, hub(false), 20, Speed::Full);
+        let fourth = third.behind(9, 3, hub(true), 1, Speed::Full);
+        let mouse = fourth.behind(10, 4, hub(true), 4, Speed::Low);
+        let places = [first, second, third, fourth, mouse];
+        assert_eq!(places.map(|place| place.route), [0, 0x3, 0xf3, 0x1f3, 0x41f3]);
+        assert_eq!(places.map(|place| place.hubs()), [0, 1, 2, 3, 4]);
+        assert!(places.iter().all(|place| place.port == 2));
+        let translator = Some(Translator { hub: 8, slot: 2, port: 20, is_one_of_many: false });
+        assert!(first.translator.is_none() && second.translator.is_none());
+        assert!(places[2..].iter().all(|place| place.translator == translator));
+        let slow = Place::at_root(1, Speed::Full).behind(7, 1, hub(true), 1, Speed::Low);
+        assert!(slow.translator.is_none());
+    }
 
     /// The table of 6.2.3.6, at its edges.
     #[test]
