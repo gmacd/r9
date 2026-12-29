@@ -39,8 +39,9 @@
 //!   source types, and an owner that is an interrupt handler does too.
 //! - The note of an interrupt key is sent while the echo still has an owner.  So who reads a line
 //!   that was typed after the key has the note already, and does not take it to be for that line.
-//! - Several interrupt keys in one run are one note, unless the note group changes in between, or
-//!   more is typed as the note is sent: then the one before has its note at once.
+//! - Several interrupt keys in one run are one note, also when one comes as the note is sent, so
+//!   that a run ends whatever the other source types.  But if the note group changes in between,
+//!   the one before has its note at once.
 //! - The UART's handler takes all that its FIFO holds whether or not it is the owner, so
 //!   its interrupt ends, and nothing typed waits for the other source.
 //! - The reset keys are watched for as they come and before any lock, for each source by
@@ -469,6 +470,8 @@ struct Input {
     is_owned: bool,
     /// The group that the owner is to send the note.
     interrupted: Option<usize>,
+    /// The group that it has sent the note in this run, once the echo was out.
+    told: Option<usize>,
 }
 
 /// What a source does next, once it has given up the input lock.
@@ -492,6 +495,7 @@ impl Input {
             group: 0,
             is_owned: false,
             interrupted: None,
+            told: None,
         }
     }
 
@@ -507,6 +511,7 @@ impl Input {
             if !self.is_owned {
                 (*is_owner, self.is_owned) = (true, true);
                 self.echoes.start();
+                self.told = None;
             }
             return Step::Post { interrupts: self.edit(typed) };
         }
@@ -516,8 +521,10 @@ impl Input {
         if let Some(echo) = self.echoes.pop() {
             return Step::Write(echo);
         }
-        if self.interrupted.is_some() {
-            return Step::Post { interrupts: self.interrupted.take() };
+        let interrupts = self.interrupted.take();
+        if interrupts.is_some() && interrupts != self.told {
+            self.told = interrupts;
+            return Step::Post { interrupts };
         }
         (*is_owner, self.is_owned) = (false, false);
         Step::Tell { is_ready: self.is_ready() }
@@ -1132,6 +1139,28 @@ pub(crate) mod tests {
         type_keys(b"!\n");
         assert_eq!(taken(), [&line[..], b"!\n"].concat());
         assert!(echoed().ends_with("!\r\n"));
+    }
+
+    /// A run ends though the other source types an interrupt key each time that a note is sent.
+    #[test]
+    fn a_run_ends_however_often_it_is_interrupted() {
+        let mut input = Input::new();
+        input.group = 1;
+        let (mut is_owner, mut is_other) = (false, false);
+        input.step(&mut is_owner, Some(Typed::byte(b'\x03')));
+        let mut notes = 0;
+        for _ in 0..ECHO_LEN * 2 {
+            input.step(&mut is_other, Some(Typed::key('\x03')));
+            match input.step(&mut is_owner, None) {
+                Step::Post { interrupts } => notes += usize::from(interrupts.is_some()),
+                Step::Tell { .. } => {
+                    assert_eq!(notes, 1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("the run goes on");
     }
 
     /// One run of echo ends though the other source types as fast as it is written, or
