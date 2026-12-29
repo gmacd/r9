@@ -10,10 +10,12 @@ use ninep::msg::{
     message_len,
 };
 use ninep::{DMDIR, QTDIR, Qid, Stat};
+use wintext::Note;
 
 use input::Pointer;
 
 use crate::area::Rect;
+use crate::consoles::Consoles;
 use crate::desk::{Desk, Surface, WINDOWS_MAX, Window};
 use crate::inputs::{Inputs, Reply, Source};
 use crate::{Memory, Pictures};
@@ -28,8 +30,8 @@ const MSIZE_MIN: usize = 512;
 const NFID: usize = 4096;
 
 /// The most flips that wait: one for each window.  The kernel can have 256 requests
-/// unanswered at once, so they leave room for the reads that wait and for the one that says
-/// that their pictures are shown.
+/// unanswered at once, so they leave room for the reads and writes that wait and for the one
+/// that says that their pictures are shown.
 const NWAITING: usize = WINDOWS_MAX;
 
 /// The most bytes of a label.
@@ -37,6 +39,9 @@ const LABEL_MAX: usize = 64;
 
 /// The button that makes a window the current one.
 const LEFT: u32 = 1;
+
+/// The rows of text that a turn of the wheel moves by.
+const TURN: i32 = 3;
 
 const HEADER: usize = 7;
 
@@ -71,6 +76,8 @@ enum Kind {
     Wctl,
     Mouse,
     Kbd,
+    Cons,
+    Consctl,
 }
 
 impl Kind {
@@ -84,7 +91,7 @@ impl Kind {
     }
 }
 
-const KINDS: [(Kind, &str, u32); 7] = [
+const KINDS: [(Kind, &str, u32); 9] = [
     (Kind::Fb, "fb", 0o666),
     (Kind::Fbctl, "fbctl", 0o666),
     (Kind::Fbmem, "fbmem", 0o444),
@@ -92,6 +99,8 @@ const KINDS: [(Kind, &str, u32); 7] = [
     (Kind::Wctl, "wctl", 0o666),
     (Kind::Mouse, "mouse", 0o444),
     (Kind::Kbd, "kbd", 0o444),
+    (Kind::Cons, "cons", 0o666),
+    (Kind::Consctl, "consctl", 0o222),
 ];
 
 /// The files for the other processes of the window system, in the order their directory
@@ -104,10 +113,17 @@ enum Link {
     Mouse,
     /// The same for the keyboard.
     Kbd,
+    /// A read waits for a note that a key sends, and gives it and a process of the group that
+    /// it is for.
+    Notes,
 }
 
-const LINKS: [(Link, &str, u32); 3] =
-    [(Link::Frame, "frame", 0o600), (Link::Mouse, "mouse", 0o200), (Link::Kbd, "kbd", 0o200)];
+const LINKS: [(Link, &str, u32); 4] = [
+    (Link::Frame, "frame", 0o600),
+    (Link::Mouse, "mouse", 0o200),
+    (Link::Kbd, "kbd", 0o200),
+    (Link::Notes, "notes", 0o400),
+];
 
 /// A file or directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,6 +196,7 @@ pub struct Server<M: Memory> {
     given: Vec<u32>,
     flips: Vec<Flip>,
     inputs: Inputs,
+    consoles: Consoles,
     /// The tag of the read of `frame`, when it waits.
     pace: Option<u16>,
     /// The directory for the other processes was attached, which it can be once.
@@ -199,6 +216,7 @@ impl<M: Memory> Server<M> {
             given: Vec::new(),
             flips: Vec::new(),
             inputs: Inputs::default(),
+            consoles: Consoles::default(),
             pace: None,
             has_links: false,
             is_over: false,
@@ -234,13 +252,15 @@ impl<M: Memory> Server<M> {
         }
         self.inputs.follow(self.desk.current());
         self.inputs.answer(put_read(out));
+        self.consoles.answer(&mut self.desk, out);
         Ok(())
     }
 
     /// Whether [`compose`](Server::compose) has something to do.  While it does not, and
     /// no request comes, nothing changes.
     pub fn is_due(&self) -> bool {
-        self.pace.is_some() && (self.desk.is_damaged() || self.flips.iter().any(|f| !f.is_drawn))
+        let has_waiting = || self.flips.iter().any(|f| !f.is_drawn) || self.consoles.is_due();
+        self.pace.is_some() && (self.desk.is_damaged() || has_waiting())
     }
 
     /// Draw the next frame on `surface`, the screen's hidden buffer, and add the reply
@@ -251,6 +271,7 @@ impl<M: Memory> Server<M> {
             self.desk.compose(surface);
             self.flips.iter_mut().for_each(|flip| flip.is_drawn = true);
             put(tag, &R::Read { data: b"frame\n" }, out);
+            self.consoles.go_on(out);
         }
     }
 
@@ -286,12 +307,17 @@ impl<M: Memory> Server<M> {
             T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM),
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;
-                if self.open_fid(fid, OWRITE)?.node == Node::Link(Link::Frame) {
-                    if self.pace.is_some() {
-                        return Err(ERR_INUSE);
+                match self.open_fid(fid, OWRITE)?.node {
+                    Node::Link(Link::Frame) if self.pace.is_some() => return Err(ERR_INUSE),
+                    Node::Link(Link::Frame) => {
+                        self.pace = Some(tag);
+                        return Ok(None);
                     }
-                    self.pace = Some(tag);
-                    return Ok(None);
+                    Node::Link(Link::Notes) => {
+                        self.consoles.read_note(tag, count)?;
+                        return Ok(None);
+                    }
+                    _ => {}
                 }
                 if !self.read(tag, fid, offset, count, data)? {
                     return Ok(None);
@@ -350,6 +376,7 @@ impl<M: Memory> Server<M> {
     ) -> Result<R<'static>, &'static str> {
         self.flips.clear();
         self.inputs.forget_reads();
+        self.consoles.forget_requests();
         while let Some((&fid, _)) = self.fids.first_key_value() {
             self.close(fid, out)?;
         }
@@ -385,6 +412,7 @@ impl<M: Memory> Server<M> {
                 let (area, label) = parse_options(options)?;
                 let id = self.desk.make(area, label)?;
                 self.inputs.add(id);
+                self.consoles.add(id);
                 (Node::Window(id), Some(id))
             }
             _ => return Err(ERR_SPEC),
@@ -395,12 +423,13 @@ impl<M: Memory> Server<M> {
 
     /// Forget the request `tag`.  A read has taken nothing, so what it would have got is for
     /// the next.  A flip has been done already, so it is answered as if
-    /// its picture were on the screen: the program must not do it again.
+    /// its picture were on the screen: the program must not do it again.  So is a write.
     fn flush(&mut self, tag: u16, out: &mut Vec<u8>) -> R<'static> {
         if self.pace == Some(tag) {
             self.pace = None;
         }
         self.inputs.flush(tag);
+        self.consoles.flush(tag, out);
         if let Some(at) = self.flips.iter().position(|flip| flip.tag == tag) {
             let flip = self.flips.remove(at);
             put(tag, &R::Write { count: flip.count }, out);
@@ -465,7 +494,8 @@ impl<M: Memory> Server<M> {
         }
         let is_right = match node {
             Node::File(_, Kind::Fbmem | Kind::Mouse | Kind::Kbd) => mode == OREAD,
-            Node::Link(Link::Mouse | Link::Kbd) => access == OWRITE,
+            Node::Link(Link::Mouse | Link::Kbd) | Node::File(_, Kind::Consctl) => access == OWRITE,
+            Node::Link(Link::Notes) => mode == OREAD,
             _ => mode == OREAD || !node.is_dir(),
         };
         if !is_right {
@@ -482,6 +512,7 @@ impl<M: Memory> Server<M> {
                 self.given.retain(|&given| given != id);
             }
             self.writers.insert(id, fid);
+            self.desk.set_drawn(id, true)?;
         }
         if let Node::File(id, kind) = node
             && let Some(source) = kind.source()
@@ -499,13 +530,16 @@ impl<M: Memory> Server<M> {
             && self.writers.get(&id) == Some(&fid)
         {
             self.writers.remove(&id);
-            let _ = self.desk.set_double(id, false);
+            let _ = self.desk.set_double(id, false).and_then(|()| self.desk.set_drawn(id, false));
         }
         match closed.node {
             _ if closed.mode.is_none() => {}
             Node::File(id, kind) => {
                 if let Some(source) = kind.source() {
                     self.inputs.close(id, source, put_read(out));
+                }
+                if matches!(kind, Kind::Cons | Kind::Consctl) {
+                    self.consoles.close(id, fid, &mut self.desk, out);
                 }
             }
             Node::Link(Link::Mouse) => {
@@ -534,6 +568,7 @@ impl<M: Memory> Server<M> {
             put(flip.tag, &R::Write { count: flip.count }, out);
         }
         self.inputs.remove(id, put_read(out));
+        self.consoles.remove(id, out);
         let _ = self.desk.remove(id);
         self.writers.remove(&id);
         self.given.retain(|&given| given != id);
@@ -560,6 +595,10 @@ impl<M: Memory> Server<M> {
             self.inputs.wait(tag, id, source, count);
             return Ok(false);
         }
+        if kind == Kind::Cons && count > 0 {
+            self.consoles.read(id, tag, fid, count)?;
+            return Ok(false);
+        }
         let window = self.desk.window(id)?;
         if kind == Kind::Fb {
             let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(window.picture_len());
@@ -582,7 +621,7 @@ impl<M: Memory> Server<M> {
         let window = self.desk.window(id)?;
         let (width, height) = (window.area.width(), window.area.height());
         Ok(match kind {
-            Kind::Fb | Kind::Mouse | Kind::Kbd => String::new(),
+            Kind::Fb | Kind::Mouse | Kind::Kbd | Kind::Cons | Kind::Consctl => String::new(),
             Kind::Fbctl => {
                 format!("{width} {height} {} x8r8g8b8 {}\n", window.pitch(), window.start())
             }
@@ -696,7 +735,8 @@ impl<M: Memory> Server<M> {
                 return done;
             }
             Node::Link(Link::Kbd) => {
-                self.inputs.press(data)?;
+                let type_key = |id, key| self.consoles.type_key(id, key, &mut self.desk);
+                self.inputs.press(data, type_key)?;
                 return done;
             }
             _ => return Err(ERR_BADARG),
@@ -709,6 +749,10 @@ impl<M: Memory> Server<M> {
             }
             return Ok(Some(R::Write { count: count as u32 }));
         }
+        if kind == Kind::Cons {
+            let is_done = self.consoles.write(id, tag, data, &mut self.desk)?;
+            return Ok(is_done.then_some(R::Write { count }));
+        }
         let text = core::str::from_utf8(data).map_err(|_| ERR_BADARG)?;
         let text = text.strip_suffix('\n').unwrap_or(text);
         match kind {
@@ -720,7 +764,8 @@ impl<M: Memory> Server<M> {
             }
             Kind::Label => self.desk.set_label(id, check_label(text)?)?,
             Kind::Wctl => self.window_control(id, text, out)?,
-            Kind::Fb | Kind::Fbmem | Kind::Mouse | Kind::Kbd => return Err(ERR_PERM),
+            Kind::Consctl => self.consoles.control(id, fid, text, &mut self.desk)?,
+            Kind::Fb | Kind::Fbmem | Kind::Mouse | Kind::Kbd | Kind::Cons => return Err(ERR_PERM),
         }
         done
     }
@@ -757,7 +802,8 @@ impl<M: Memory> Server<M> {
 
     /// The machine's mouse is as `now` says.  A press of the left button makes the window
     /// under it the current one and the highest.  If it was another before, no window is
-    /// told of the press.
+    /// told of the press.  The wheel moves the text of the window that has the mouse, unless a
+    /// program there reads it.
     fn point(&mut self, now: Pointer) {
         let screen = self.desk.screen();
         let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
@@ -770,6 +816,9 @@ impl<M: Memory> Server<M> {
         let raised = hit.filter(|_| is_press).map(|window| window.id);
         let area = |id| self.desk.window(id).ok().map(|window| window.area);
         self.inputs.point(Pointer { x, y, ..now }, holder, area);
+        if let Some(id) = self.inputs.unread_mouse() {
+            let _ = self.desk.scroll(id, (now.turn() * TURN) as isize);
+        }
         if let Some(id) = raised {
             let _ = self.desk.restack(id, true).and_then(|()| self.desk.set_current(id));
         }
@@ -797,6 +846,7 @@ impl<M: Memory> Server<M> {
             ("unhide", []) => self.desk.set_hidden(id, false),
             ("delete", []) => {
                 self.desk.window(id)?;
+                self.consoles.send(id, Note::Hangup);
                 self.remove(id, out);
                 Ok(())
             }
@@ -836,7 +886,7 @@ impl Record {
 }
 
 /// Add the message `reply` to `out`.
-fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
+pub(crate) fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
     let start = out.len();
     out.resize(start + MSIZE, 0);
     let len = reply

@@ -1375,6 +1375,7 @@ impl TestStep {
             "memfs",
             "winfs",
             "input",
+            "wintext",
             "command",
             "regexp",
             "sed",
@@ -1457,6 +1458,7 @@ impl TestStep {
         runs.push((strings(&["--package", "memfs"]), vec![]));
         runs.push((strings(&["--package", "winfs"]), vec![]));
         runs.push((strings(&["--package", "input"]), vec![]));
+        runs.push((strings(&["--package", "wintext"]), vec![]));
         runs.push((strings(&["--package", "command"]), vec![]));
         runs.push((strings(&["--package", "regexp"]), vec![]));
         runs.push((strings(&["--package", "sed"]), vec![]));
