@@ -172,6 +172,10 @@ name = "disktable"
 version = "0.1.0"
 
 [[package]]
+name = "doomport"
+version = "0.1.0"
+
+[[package]]
 name = "ed"
 version = "0.1.0"
 dependencies = [

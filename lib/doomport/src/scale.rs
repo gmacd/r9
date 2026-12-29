@@ -10,7 +10,7 @@ pub const BLACK: u32 = 0xff00_0000;
 /// The picture in the middle of a screen, each of its pixels `across` wide and `down` high.
 /// The game was made for pixels that are 6 to 5 higher than wide, so this is as near that as
 /// whole numbers allow.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Place {
     across: usize,
     down: usize,
@@ -52,5 +52,45 @@ impl Place {
         for pixel in line {
             row.extend(core::iter::repeat_n(pixel | BLACK, self.across));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_is_as_large_as_fits_and_in_the_middle() {
+        for (screen, size, corner) in [
+            ((320, 200), (320, 200), (0, 0)),
+            ((640, 480), (640, 400), (0, 40)),
+            ((1024, 768), (960, 600), (32, 84)),
+            ((1920, 1080), (1280, 1000), (320, 40)),
+        ] {
+            let place = Place::new(screen.0, screen.1).unwrap();
+            let height = place.rows(HEIGHT - 1).end - place.rows(0).start;
+            assert_eq!((place.width(), height), size, "{screen:?}");
+            assert_eq!((place.columns().start, place.rows(0).start), corner, "{screen:?}");
+        }
+        assert!(Place::new(319, 200).is_none() && Place::new(320, 199).is_none());
+    }
+
+    #[test]
+    fn rows_follow_each_other_inside_every_screen() {
+        for (width, height) in
+            (320..2600).step_by(53).flat_map(|w| (200..1600).map(move |h| (w, h)))
+        {
+            let place = Place::new(width, height).unwrap();
+            assert!(place.columns().end <= width && place.rows(HEIGHT - 1).end <= height);
+            assert!((1..HEIGHT).all(|i| place.rows(i - 1).end == place.rows(i).start));
+        }
+    }
+
+    #[test]
+    fn a_line_is_widened() {
+        let place = Place::new(640, 480).unwrap();
+        let mut row = vec![7];
+        place.widen(&[1, 2], &mut row);
+        assert_eq!(row, [1, 1, 2, 2].map(|pixel| pixel | BLACK));
     }
 }

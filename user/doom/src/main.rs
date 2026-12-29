@@ -16,13 +16,12 @@ use core::ffi::{c_char, c_int};
 use libr9::screen::Pixels;
 use libr9::{Dir, Error};
 
-mod scale;
+use doomport::scale::{self, Place};
+use doomport::{HEIGHT, WIDTH, keys};
 
-use scale::Place;
+mod keyboard;
 
-/// The size of the game's picture.
-const WIDTH: usize = 320;
-const HEIGHT: usize = 200;
+use keyboard::Queue;
 
 /// Where the games are.
 const GAMES: &str = "/boot/lib";
@@ -31,7 +30,20 @@ unsafe extern "C" {
     static mut DG_ScreenBuffer: *mut u32;
     fn doomgeneric_Create(argc: c_int, argv: *mut *mut c_char);
     fn doomgeneric_Tick();
+
+    static mut key_fire: c_int;
+    static mut key_use: c_int;
+    static mut key_strafeleft: c_int;
+    static mut key_straferight: c_int;
 }
+
+/// Where the keys come from, if there are any.
+struct Input(RefCell<Option<&'static Queue>>);
+
+// SAFETY: a process has one thread.
+unsafe impl Sync for Input {}
+
+static INPUT: Input = Input(RefCell::new(None));
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -44,7 +56,19 @@ extern "C" fn main() {
             Err(err) => libr9::fail(GAMES, err),
         }
     }
+    match keyboard::start() {
+        Ok(queue) => *INPUT.0.borrow_mut() = Some(queue),
+        Err(err) => libr9::report("no keyboard", err),
+    }
     let (argc, argv) = libc::arguments(args.iter());
+    // SAFETY: the game isn't running yet.  These are the keys that the original has, for which
+    // doomgeneric has numbers of its own.
+    unsafe {
+        key_fire = keys::FIRE.into();
+        key_use = keys::USE.into();
+        key_strafeleft = keys::STEP_LEFT.into();
+        key_straferight = keys::STEP_RIGHT.into();
+    }
     // SAFETY: the arguments are C strings that stay, and the list ends in a null pointer.
     unsafe {
         doomgeneric_Create(argc, argv);
@@ -136,10 +160,20 @@ extern "C" fn DG_GetTicksMs() -> u32 {
     (libr9::nsec() / 1_000_000) as u32
 }
 
-/// The next key that went down or up: there are none yet.
+/// The next key that went down or up, if there is one.
+///
+/// # Safety
+///
+/// Both can be written to.
 #[unsafe(no_mangle)]
-extern "C" fn DG_GetKey(_is_pressed: *mut c_int, _key: *mut u8) -> c_int {
-    0
+unsafe extern "C" fn DG_GetKey(is_pressed: *mut c_int, key: *mut u8) -> c_int {
+    let Some(change) = INPUT.0.borrow().and_then(Queue::take) else { return 0 };
+    // SAFETY: the caller's.
+    unsafe {
+        *is_pressed = change.is_down.into();
+        *key = change.key;
+    }
+    1
 }
 
 /// A window has the title that it was made with.
