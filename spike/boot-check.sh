@@ -16,12 +16,16 @@
 # a text to wait for on the console, a "|", and the keys to type once it has
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
 # is the end of a line, whose newline is waited for too, so that the echo of the
-# keys does not land inside it.
+# keys does not land inside it.  QEMU on a busy host can let go of a key so late that it is
+# repeated, which spoils a line.  So where the text has a "~" before it, the keys are typed
+# again, after a ^C, when what the next line waits for has not come in 20 seconds.  With a "+"
+# it is without the ^C, which would hide that a key ^C did nothing.
 # On virt the console also plugs and unplugs the keyboard: a line "usb: unplug ..." takes it
 # out, and "usb: plug ... full" or "... high" puts one of that speed in.  "usb: keys a ret"
 # presses keys, "usb: hold a" one for longer, and "usb: mouse_move 1 1" or "usb: mouse_button 1"
 # is for the mouse.  "usb: hub in" plugs in two hubs, one behind the other, with a keyboard, and
-# "usb: hub out" takes all of that out.
+# "usb: hub out" takes all of that out.  Both come a second after the last key: QEMU has the
+# newest keyboard let go of a key, whichever it was pressed on.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -113,6 +117,8 @@ else
 fi
 
 input="$root/spike/boot-expect/$machine.in"
+# How often to look, five times a second, before keys are typed again.
+AGAIN=100
 # In a directory of its own, so that a grep over /tmp/* does not read the keys.
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
@@ -134,7 +140,7 @@ plug_as_told() {
     while IFS= read -r line; do
         line=${line%"$cr"}
         # The shell's prompt comes first when the command was typed before it.
-        line=${line#"% "}
+        while [ "$line" != "${line#"% "}" ]; do line=${line#"% "}; done
         case "$line" in
         "usb: unplug "*) echo "device_del kbd" >&4 ;;
         "usb: plug "*full*) echo "device_add usb-kbd,id=kbd,usb_version=1" >&4 ;;
@@ -163,13 +169,29 @@ fi
 step=1
 next=$(sed -n 1p "$input" 2>/dev/null)
 last=$(tail -n 1 "$expect")
+again=
+typed=0
 i=0
 while [ $i -lt $((limit * 5)) ]; do
     if grep -q -e "panic" -e "selftest: failed" "$log" || grep -qF -e "$last" "$log"; then break; fi
-    if [ -n "$next" ] && grep -qF -e "${next%%|*}$cr" "$log"; then
+    wanted=${next%%|*}
+    if [ -n "$next" ] && grep -qF -e "${wanted#[~+]}$cr" "$log"; then
         printf '%b' "${next#*|}" >&3
+        again=
+        first=
+        case "$wanted" in
+        "~"*) again=${next#*|}; first='\0003' ;;
+        "+"*) again=${next#*|} ;;
+        esac
+        typed=$i
         step=$((step + 1))
         next=$(sed -n "${step}p" "$input")
+    elif [ -n "$again" ] && [ $((i - typed)) -eq $AGAIN ]; then
+        echo "boot-check $machine: typed again: $again"
+        printf '%b' "$first" >&3
+    elif [ -n "$again" ] && [ $((i - typed)) -gt $AGAIN ]; then
+        printf '%b' "$again" >&3
+        typed=$i
     fi
     sleep 0.2
     i=$((i + 1))
