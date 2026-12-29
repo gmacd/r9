@@ -3,6 +3,9 @@
 /// The character that is byte 0, when that is no part of a rune.
 const BROKEN: u32 = char::MAX as u32 + 1;
 
+/// The most bytes in a character.
+const LONGEST: usize = 4;
+
 /// The first character of `bytes` and its length: a rune, or a byte that begins none,
 /// which is numbered above them.
 #[inline]
@@ -16,6 +19,18 @@ pub fn decode(bytes: &[u8]) -> Option<(u32, usize)> {
     };
     let rune = bytes.get(..len).and_then(|bytes| core::str::from_utf8(bytes).ok()?.chars().next());
     Some(rune.map_or((BROKEN + u32::from(first), 1), |rune| (u32::from(rune), len)))
+}
+
+/// The last character of `bytes` and its length, as [`decode`] gives it when all before it was
+/// decoded.
+pub fn decode_last(bytes: &[u8]) -> Option<(u32, usize)> {
+    let last = *bytes.last()?;
+    let starts = (2..=LONGEST.min(bytes.len())).map(|len| bytes.len() - len);
+    let mut starts = starts.take_while(|&start| last >= 0x80 && bytes[start + 1] & 0xc0 == 0x80);
+    let rune = starts.find_map(|start| {
+        decode(&bytes[start..]).filter(|&(_, len)| len > 1 && start + len == bytes.len())
+    });
+    Some(rune.unwrap_or(if last < 0x80 { (last.into(), 1) } else { (BROKEN + u32::from(last), 1) }))
 }
 
 /// The lower case of `rune`, or `rune` when that is not one rune.

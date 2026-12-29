@@ -1,0 +1,245 @@
+//! What button 3 and `Look` do with files in memory.
+
+use super::*;
+use crate::editor::Side;
+
+impl User {
+    /// Click button 3 at the start of the last `word` of a text.
+    fn click(&mut self, text: TextId, word: &str) {
+        let at = self.text(text).rfind(word).unwrap();
+        let (x, y) = self.session.editor.spot(text, at).unwrap().unwrap();
+        for buttons in [0, 4, 0] {
+            self.session.mouse(Pointer { x: x + 1, y: y + 1, buttons, ms: 0 }, &mut self.disk);
+        }
+    }
+
+    /// Have a window say `text`, and click `word` in it.
+    fn click_in(&mut self, id: WindowId, text: &str, word: &str) {
+        self.edit(id, text);
+        self.session.editor.select(TextId::Body(id), 0..0).unwrap();
+        self.click(TextId::Body(id), word);
+    }
+
+    fn selected(&mut self, id: WindowId) -> Range<usize> {
+        self.session.editor.selection(TextId::Body(id)).unwrap()
+    }
+
+    fn holder(&mut self, name: &str) -> WindowId {
+        let ids: Vec<_> = self.session.editor.windows().collect();
+        ids.into_iter().find(|&id| self.name(id) == name).unwrap()
+    }
+}
+
+const POEM: &str = "one two\ntwo three\nthree one\n";
+
+#[test]
+fn a_line_of_grep_opens_the_file_there() {
+    let mut user = User::new(&[("/d/a.rs", POEM), ("/d/s/", "")]);
+    let id = user.session.editor.open(b"/d/+Errors", vec![], Side::Right).unwrap();
+    user.click_in(id, "a.rs:2: two three\n", "rs:2");
+    let a = user.holder("/d/a.rs");
+    assert_eq!(user.selected(a), 8..18);
+    for (said, word, want) in [
+        ("see a.rs:3.", "a.rs", 18..28),
+        ("a.rs:3:7: error", "rs", 24..24),
+        ("a.rs:3:99: error", ":99", 27..27),
+        ("(a.rs:$)", "a.rs", 28..28),
+        ("a.rs:/three/", "three", 12..17),
+        ("a.rs:#4,1", "#4", 4..8),
+        ("a.rs:1,2", "1,2", 0..18),
+        ("a.rs", "rs", 0..18),
+        ("a.rs:2x", "a.rs", 0..18),
+    ] {
+        user.click_in(id, said, word);
+        assert_eq!(user.selected(a), want, "{said}");
+    }
+    assert_eq!((user.names().len(), user.body(id)), (2, "a.rs:2x".into()));
+}
+
+#[test]
+fn a_place_that_is_not_there_is_told_of_and_the_file_is_shown() {
+    for (said, want) in [
+        ("a.rs:9", "/d/a.rs:9: no such line\n"),
+        ("a.rs:#99", "/d/a.rs:#99: no such character\n"),
+        ("a.rs:/four/", "/d/a.rs:/four/: no match\n"),
+        ("a.rs:/(/", "/d/a.rs:/(/: unmatched (\n"),
+        ("a.rs:3,1", "/d/a.rs:3,1: the second place is before the first\n"),
+    ] {
+        let mut user = User::new(&[("/d/a.rs", POEM), ("/d/f", "")]);
+        let id = user.open("f");
+        user.click_in(id, said, "rs");
+        let a = user.holder("/d/a.rs");
+        assert_eq!((user.selected(a), user.errors("/d").as_str()), (0..0, want));
+    }
+    let mut user = User::new(&[("/d/a.rs", POEM), ("/d/f", "")]);
+    let id = user.open("f");
+    user.edit(id, "a.rs:foo");
+    user.sweep(TextId::Body(id), 4);
+    assert_eq!(user.errors("/d"), "/d/a.rs:foo: no address\n");
+    user.holder("/d/a.rs");
+}
+
+#[test]
+fn a_place_in_the_window_itself_has_no_name() {
+    let (mut user, id) = User::with_file(POEM);
+    let tag = TextId::Tag(id);
+    let len = user.text(tag).len();
+    user.session.editor.change(tag, len..len, b":2 :/one/ :9").unwrap();
+    user.click(tag, ":2");
+    assert_eq!(user.selected(id), 8..18);
+    user.click(tag, "one");
+    assert_eq!(user.selected(id), 24..27);
+    user.click(tag, "one");
+    assert_eq!(user.selected(id), 0..3);
+    user.click(tag, "9");
+    assert_eq!((user.selected(id), user.errors("/d").as_str()), (0..3, ":9: no such line\n"));
+}
+
+/// What is selected is taken as it is, whatever is around it.
+#[test]
+fn a_click_in_the_selection_takes_that() {
+    let mut user = User::new(&[("/d/a.rs", POEM), ("/d/f", "a.rs:2 rs\n")]);
+    let id = user.open("f");
+    user.session.editor.select(TextId::Body(id), 2..4).unwrap();
+    user.click(TextId::Body(id), "rs:");
+    assert_eq!((user.selected(id), user.names().len()), (7..9, 1));
+    user.click(TextId::Body(id), "rs:");
+    assert_eq!(user.names().len(), 2);
+}
+
+/// The same place of the screen is clicked, so it is the word there and then the selection.
+#[test]
+fn a_word_is_searched_from_the_selection_on() {
+    let (mut user, id) = User::with_file("two one two. two\n");
+    let body = TextId::Body(id);
+    let mut places = vec![];
+    for _ in 0..4 {
+        let (x, y) = user.session.editor.spot(body, 0).unwrap().unwrap();
+        for buttons in [0, 4, 0] {
+            user.session.mouse(Pointer { x: x + 1, y, buttons, ms: 0 }, &mut user.disk);
+        }
+        places.push(user.selected(id).start);
+    }
+    assert_eq!(places, [0, 8, 13, 0]);
+    user.click(body, "one");
+    assert_eq!(user.selected(id), 4..7);
+    user.click(TextId::Tag(id), "Snarf");
+    assert_eq!((user.selected(id), user.errors("/d").as_str()), (4..7, ""));
+}
+
+#[test]
+fn a_sentence_does_not_keep_a_word_or_a_name() {
+    let mut user = User::new(&[("/d/a.rs", POEM), ("/d/x.", ""), ("/d/f", "")]);
+    let id = user.open("f");
+    user.click_in(id, "word. a word->b\n", "word.");
+    assert_eq!(user.selected(id), 0..4);
+    user.click_in(id, "It is in a.rs.", "a.rs");
+    user.click_in(id, "It is in x.", "x");
+    let mut names = user.names();
+    names.sort_unstable();
+    assert_eq!(names, ["/d/a.rs", "/d/f", "/d/x."]);
+}
+
+#[test]
+fn a_sweep_is_searched_for_with_its_blanks() {
+    let (mut user, id) = User::with_file("a b\nab\n b\nx b\n");
+    let tag = TextId::Tag(id);
+    let len = user.text(tag).len();
+    user.session.editor.change(tag, len..len, b"x b |").unwrap();
+    let [from, to] =
+        [len + 1, len + 3].map(|at| user.session.editor.spot(tag, at).unwrap().unwrap());
+    for ((x, y), buttons) in [(from, 0), (from, 4), (to, 4), (to, 0)] {
+        user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+    }
+    assert_eq!(user.selected(id), 1..3);
+    user.edit(id, "a::b(c) a::b");
+    user.session.editor.select(TextId::Body(id), 0..4).unwrap();
+    user.click(TextId::Body(id), "a::b(");
+    assert_eq!(user.selected(id), 8..12);
+}
+
+#[test]
+fn a_window_is_shown_without_a_file() {
+    let (mut user, id) = User::with_file("");
+    user.session.say("/d", "hello\n");
+    user.open("new");
+    user.disk.asked = 0;
+    user.click_in(id, "+Errors new", "Errors");
+    user.click_in(id, "+Errors new:1", "new");
+    assert_eq!((user.disk.asked, user.names().len()), (0, 3));
+}
+
+#[test]
+fn a_click_asks_for_two_files_at_most() {
+    let (mut user, id) = User::with_file("");
+    for said in
+        ["word", "word.", "word:12", "x word:12.", "12:30", "a:/b/", "word-", "a::b", "...", ""]
+    {
+        for at in 0..=said.len() {
+            user.edit(id, said);
+            user.session.editor.select(TextId::Body(id), 0..0).unwrap();
+            user.disk.asked = 0;
+            let (x, y) = user.session.editor.spot(TextId::Body(id), at).unwrap().unwrap();
+            for buttons in [0, 4, 0] {
+                user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+            }
+            assert!(user.disk.asked <= 2, "{said} at {at}: {}", user.disk.asked);
+        }
+    }
+    assert_eq!((user.names().len(), user.errors("/d").as_str()), (1, ""));
+}
+
+#[test]
+fn look_searches_for_its_argument_or_the_selection() {
+    let (mut user, id) = User::with_file("two (one) two = two\n");
+    let body = TextId::Body(id);
+    user.run(id, "Look two");
+    assert_eq!(user.selected(id), 0..3);
+    user.sweep_word(TextId::Tag(id), "Look");
+    assert_eq!(user.selected(id), 10..13);
+    user.sweep_word(TextId::Tag(id), "Look");
+    assert_eq!(user.selected(id), 16..19);
+    user.run(id, "Look  (one) two ");
+    assert_eq!(user.selected(id), 4..13);
+    user.run(id, "Look four");
+    assert_eq!((user.selected(id), user.errors("/d").as_str()), (4..13, ""));
+    user.session.editor.select(body, 0..0).unwrap();
+    user.run(id, "Look");
+    assert_eq!(user.selected(id), 0..0);
+    let piece = |bytes: &[u8]| crate::Piece { bytes: bytes.to_vec(), text: body, range: 0..0 };
+    let found = user.session.look_for(id, &piece(b"Look"), Some(&piece(b" = ")));
+    assert!(found.is_ok());
+    assert_eq!(user.selected(id), 13..16);
+    user.session.editor.close(id).unwrap();
+    let column = user.session.editor.desk.columns.get(0).id;
+    let screen = TextId::Column(column);
+    user.session.editor.change(screen, 0..0, b"Look x ").unwrap();
+    user.sweep_word(screen, "Look x");
+    assert_eq!(user.errors("/d"), "Look: no window\n");
+    user.click(screen, "x");
+}
+
+/// Whatever is clicked, texts stay as they are, and only files that are there are opened.
+#[test]
+fn random_clicks_change_no_text() {
+    let mut random = crate::tests::Random::new(31);
+    let parts =
+        ["a", "b.c", ":", "2", "/a/", "?b?", ".", " ", "\n", "(", ")", ",", "é", "$", "s/", "-"];
+    for _ in 0..400 {
+        let said: String =
+            (0..random.below(20)).map(|_| parts[random.below(parts.len())]).collect();
+        let files = [("/d/f", said.as_str()), ("/d/a", "a\nb\n"), ("/d/b.c", ""), ("/d/s/", "")];
+        let mut user = User::new(&files);
+        let id = user.open("f");
+        for _ in 0..8 {
+            let (x, y) = (random.below(1600) as i32, random.below(900) as i32);
+            let (x, y) = if random.below(4) > 0 { (x % 250, 40 + y % 100) } else { (x, y) };
+            let to = if random.below(3) == 0 { x + 60 } else { x };
+            for (x, buttons) in [(x, 0), (x, 4), (to, 4), (to, 0)] {
+                user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+            }
+            assert_eq!(user.body(id), said);
+            assert!(user.disk.done.iter().all(|act| !act.starts_with("write")));
+        }
+    }
+}

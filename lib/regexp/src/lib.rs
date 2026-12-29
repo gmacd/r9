@@ -64,14 +64,23 @@
 //! The machine keeps every way to match at once and goes over the text once, never
 //! back.  A search takes time in proportion to the length of the text times that of
 //! the pattern, and no memory: what it needs is allocated with the program.  That is
-//! at most 400 bytes for each instruction and 16 for each byte of the pattern, and
+//! at most 400 bytes for each instruction, 40 for each byte of the pattern and 16 KiB, and
 //! there are at most two instructions for each byte and two more.  [`MAX_PATTERN`],
 //! [`MAX_DEPTH`] and [`MAX_INSTRUCTIONS`] are the limits.  A pattern near them is slow,
 //! though bounded: a search of 32 KiB can take seconds.
 //!
+//! What is before a match is passed over much faster than that, a few nanoseconds for a
+//! character, when the pattern has at most 256 instructions and case is not folded.
+//!
 //! [`Regexp::find_all`] is a search for each match, and each may look at all of the
 //! text that is left, so its time can grow as the square of the text's length: with
 //! `a*b|a` it does on a run of `a`.
+//!
+//! # Backward
+//!
+//! A [`Backward`] searches from a place to the start of the text, as if text and pattern were
+//! read from right to left: the match is the one that ends last, and the longest of those that end
+//! there.  Subexpressions are those of the way that is preferred when it is read so.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -81,6 +90,7 @@ extern crate alloc;
 mod compile;
 mod machine;
 mod rune;
+mod scout;
 mod substitute;
 
 #[cfg(test)]
@@ -169,6 +179,24 @@ impl Regexp {
             last_end = Some(found.end());
             Some(found)
         })
+    }
+}
+
+/// A compiled pattern that is looked for from right to left.
+pub struct Backward(Regexp);
+
+impl Backward {
+    /// Compile `pattern`.
+    pub fn new(pattern: impl AsRef<[u8]>) -> Result<Backward, Error> {
+        let mut builder = Builder::backward(Options::default());
+        builder.add(pattern)?;
+        Ok(Backward(builder.build()?))
+    }
+
+    /// The match in `text` that ends last at the offset `end`, where a character starts, or
+    /// before it.
+    pub fn find_before(&self, text: &[u8], end: usize) -> Option<Match> {
+        self.0.find_at(text, end)
     }
 }
 

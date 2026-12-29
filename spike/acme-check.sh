@@ -6,7 +6,8 @@
 # that somebody else changed, and text that isn't saved, need to be asked for twice; a file of
 # 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
 # and one in directories that are bound together stay where they are; keys that are typed after a
-# click while a file is saved go to the text that was clicked; and no process of acme is left
+# click while a file is saved go to the text that was clicked; button 3 at a line of grep opens the
+# file there, and at a word finds the next one, twice; and no process of acme is left
 # after Exit, a kill of all or only the first, and when its window is deleted.
 # With KEEP_SHOT the last screenshot is kept in that file.
 set -u
@@ -27,6 +28,7 @@ limit=${BOOT_TIMEOUT:-240}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 mkdir "$dir/files"
 seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
+seq 20 | sed '12s/.*/ needle/; 14s/.*/word/; 17s/.*/word/' >"$dir/files/c"
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt --disk "$dir/disk") || exit 1
 set -- $args
@@ -216,6 +218,23 @@ type_keys y z
 wait_for "the 8 MB are not saved" has_pixels "16,84,ffffff" 985,31,$tag
 wait_for "the keys went elsewhere" has_pixels "16,413,$filled" "16,84,ffffff"
 shell "kill acme | rc; echo these^' were killed'" "these were killed"
+until_shell gone "a kill leaves a process"
+
+# Button 3 at a line that grep printed opens the file there, and has the line selected.  At a word
+# it finds the next one, which is the one that was clicked, and then the one after that.
+shell "cp /n/disk/c c; grep -n needle c /dev/null >g; has g 'c:12: needle' && echo g^' is made'" "g is made"
+selection=ece494
+row() { echo $((top + 20 + 20 * ($1 - 1) + 1)); }
+start g
+click $right 50 104
+wait_for "line 12 is not selected" has_pixels "500,$((top + 10)),$tag" "26,$(row 12),$selection" \
+    "26,$(row 11),$body" "26,$(row 13),$body"
+click $right 40 $(($(row 14) + 9))
+wait_for "the word is not found" has_pixels "26,$(row 14),$selection" "26,$(row 12),$body"
+echo "mouse_button $right" >&3
+echo "mouse_button 0" >&3
+wait_for "the second word is not found" has_pixels "26,$(row 17),$selection" "26,$(row 14),$body"
+shell "kill acme | rc; echo finders^' were killed'" "finders were killed"
 until_shell gone "a kill leaves a process"
 
 # A path that is bound to a file in another directory, and a file whose directory has another

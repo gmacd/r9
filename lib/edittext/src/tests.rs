@@ -14,7 +14,7 @@ use crate::testalloc::with_allocations;
 use crate::{Change, NoMemory, RECORD, Text};
 
 /// A limit that no test comes to but those about it.
-const LARGE: usize = 1 << 26;
+pub const LARGE: usize = 1 << 26;
 
 /// What the random texts are made of: characters of each length, and pieces of them.
 const PARTS: [&[u8]; 16] = [
@@ -37,29 +37,29 @@ const PARTS: [&[u8]; 16] = [
 ];
 
 /// A generator of numbers that are not quite random, the same for the same seed.
-struct Random(u64);
+pub struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Random {
+    pub fn new(seed: u64) -> Random {
         Random((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
 
     /// A number below `limit`.
-    fn below(&mut self, limit: usize) -> usize {
+    pub fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 11) % limit as u64) as usize
     }
 
-    fn bytes(&mut self, parts: usize) -> Vec<u8> {
+    pub fn bytes(&mut self, parts: usize) -> Vec<u8> {
         (0..parts).flat_map(|_| PARTS[self.below(PARTS.len())]).copied().collect()
     }
 }
 
 /// How many random runs a test does: the number in the variable `EDITTEXT_ROUNDS` if there
 /// is one, and `usual` if not, or `few` under Miri.
-fn rounds(usual: u64, few: u64) -> u64 {
+pub fn rounds(usual: u64, few: u64) -> u64 {
     match std::env::var("EDITTEXT_ROUNDS") {
         Ok(text) => text.parse().unwrap(),
         Err(_) if cfg!(miri) => few,
@@ -68,7 +68,7 @@ fn rounds(usual: u64, few: u64) -> u64 {
 }
 
 /// Where the characters of `text` start, and its length.
-fn starts(text: &[u8]) -> Vec<usize> {
+pub fn starts(text: &[u8]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 0;
     for chunk in text.utf8_chunks() {
@@ -81,7 +81,7 @@ fn starts(text: &[u8]) -> Vec<usize> {
     starts
 }
 
-fn text(bytes: impl AsRef<[u8]>) -> Text {
+pub fn text(bytes: impl AsRef<[u8]>) -> Text {
     Text::new(bytes.as_ref().to_vec(), LARGE).unwrap()
 }
 
@@ -739,7 +739,7 @@ fn a_click_of_button_2_finds_a_name() {
 }
 
 /// Print the middle and the longest of the times that `act` takes.
-fn time(name: &str, count: usize, mut act: impl FnMut(usize)) {
+pub fn time(name: &str, count: usize, mut act: impl FnMut(usize)) {
     let mut times: Vec<_> = (0..count)
         .map(|n| {
             let start = Instant::now();
