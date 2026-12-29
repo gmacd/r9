@@ -181,3 +181,14 @@ Fourth boot, on T4a's code (5a18c28), with the mouse still in its socket:
 - The memory for a device was at CPU 0x160_0000, which the driver would call 0x10_0160_0000. No
   device has used such an address yet.
 - The board can be reset from the host while r9 runs: `netboot --reboot` sends the reset keys.
+
+Boot of T4b (bced90a), 2026-12-29, with the mouse in the same socket: `netboot: ok`.
+
+- The firmware left both controllers running, with dcbaap 0x3b014000 and 0x3b114000. r9 stopped and
+  reset them.
+- Both: xHCI 1.10, 64 slots, 3 ports. Their memory was at 0x10015fb000 and 0x1001601000, as the
+  device sees it, 0x6000 bytes each.
+- 10000 commands on each controller, each ended by an interrupt, 0 found late, in 55 ms. So the
+  edge interrupts, the uncached memory and the inbound window work.
+- After `halt` both controllers said that they had halted.
+- Transfers were not tried: this kernel has none.
