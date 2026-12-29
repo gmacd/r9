@@ -374,3 +374,13 @@ and is the status. `window -w` is the old way. The command's note group is not t
 2026-12-29, M9-T16. `qemu`, `qemu-args`, `netboot` and `image` have it. For QEMU it is `-append windows=no`, for the board a line in `cmdline.txt`. On a card
 that is written already that file can be made or changed by hand: it is on the first partition, which is FAT32. `netboot --expect` with the lists
 of `boot-expect` needs the option, as `selftest` wants the whole screen.
+
+## 56. What is typed after ^C in a window is read when the note is out
+
+2026-12-29, after M9-T14b. Another process of `wsys` sends the notes, so a line typed right after ^C could be read by the program before
+its note came, and `rc` then dropped it. Now the reads of a window's `cons` wait from when a note of its keys is queued until the
+sender reads `notes` again, which it does only after its write to `notepg`. Other windows, `mouse` and `kbd` don't wait.
+
+- Nothing waits while nobody has `notes` open, so a sender that has ended stops no shell, nor for a note that the full queue dropped.
+- `notes` can be open once at a time, as one sender's read says nothing about another's note. When it is closed its read fails.
+- Two windows with one note group each have their own note in the queue. Before, the second was left out if the first still waited.

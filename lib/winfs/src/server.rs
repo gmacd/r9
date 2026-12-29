@@ -570,6 +570,7 @@ impl<M: Memory> Server<M> {
         match node {
             Node::Shared(Shared::Ask(question)) => self.hand.open(question)?,
             Node::Link(Link::Start) => self.hand.open_start()?,
+            Node::Link(Link::Notes) => self.consoles.open_notes()?,
             Node::Link(Link::Mouse) => self.hand.start_mouse(),
             _ => {}
         }
@@ -598,6 +599,7 @@ impl<M: Memory> Server<M> {
             }
             Node::Shared(Shared::Ask(question)) => self.hand.close(question, put_read(out)),
             Node::Link(Link::Start) => self.hand.close_start(put_read(out)),
+            Node::Link(Link::Notes) => self.consoles.close_notes(out),
             Node::Link(Link::Mouse) => {
                 self.hand.end_mouse(put_read(out));
                 self.point(Pointer { buttons: 0, ..self.inputs.pointer() }, out);

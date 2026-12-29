@@ -1,12 +1,15 @@
 //! The text of the windows, and `cons` and `consctl`.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::consoles::{FRAME_TEXT, WAITING_MAX};
 use wintext::Terminal;
 
 pub const NOTES: u32 = FRAME + 4;
+
+/// The directory that has `notes`.
+const LINKS: u32 = FRAME + 5;
 
 /// A window of 100 by 60 at 10, 30, with its fid of `cons`.
 fn with_console(client: &mut Client) -> [u32; 2] {
@@ -17,7 +20,8 @@ fn with_console(client: &mut Client) -> [u32; 2] {
 /// A client that reads `notes` too.
 pub fn with_notes() -> Client {
     let mut client = Client::unopened();
-    client.walk_as(FRAME, NOTES, &["notes"]).unwrap();
+    client.walk_as(FRAME, LINKS, &[]).unwrap();
+    client.walk_as(LINKS, NOTES, &["notes"]).unwrap();
     client.call(&T::Open { fid: NOTES, mode: OREAD }).unwrap();
     client.open_links();
     client
@@ -456,8 +460,258 @@ fn a_console_refuses_what_it_does_not_know() {
     }
 }
 
+/// A client whose window, with its fid of `cons`, has the note group of 41, where a read with
+/// the tag 9 waits.
+fn with_group() -> (Client, [u32; 2]) {
+    let mut client = with_notes();
+    let window = with_console(&mut client);
+    client.put(window[0], "consctl", "notegroup 41").unwrap();
+    assert!(client.start_read(9, window[1]).is_empty());
+    (client, window)
+}
+
+/// What is typed after a key that sends a note, be it a line, the end of the file or raw, is
+/// read when the note was sent, which the next read of `notes` says, whether that waited for it or not.
+#[test]
+fn a_line_after_a_note_is_read_when_that_is_sent() {
+    for (key, note) in [("c\x03|", "interrupt 41"), ("c\x7f|", "hangup 41")] {
+        for (keys, line) in [("cb|c\n|", "b\n"), ("c\x04|", "")] {
+            for (is_first, is_one_message) in [(true, true), (true, false), (false, true)] {
+                let (mut client, _) = with_group();
+                if is_first {
+                    assert!(client.start_read(7, NOTES).is_empty());
+                }
+                let mut told = if is_one_message {
+                    client.press(&format!("ca|c\n|{key}{keys}"))
+                } else {
+                    let told = client.press(key);
+                    assert!(client.press(keys).is_empty(), "read before {note}");
+                    told
+                };
+                if !is_first {
+                    assert!(told.is_empty(), "read before {note}");
+                    told = client.start_read(7, NOTES);
+                }
+                assert_eq!(told, [say(7, note)]);
+                assert!(client.press("K|").is_empty());
+                assert_eq!(client.start_read(7, NOTES), [say(9, line)]);
+            }
+        }
+    }
+    let (mut client, [root, cons]) = with_group();
+    client.press("c\x03|");
+    let consctl = client.open(root, "consctl", OWRITE).unwrap();
+    client.write(consctl, "rawon").unwrap();
+    assert!(client.press("cr|c\x03|").is_empty());
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(9, "r\x03")]);
+    client.press("cs|");
+    assert_eq!(client.start_read(9, cons), [say(9, "s")], "a raw key sends no note");
+}
+
+/// Two notes of a window hold it up until both are sent, and another window not at all.
+#[test]
+fn a_note_holds_up_its_window_alone() {
+    let (mut client, [root, first]) = with_group();
+    client.press("c\x03|c\x7f|ca|c\n|");
+    let [other, second] = with_console(&mut client);
+    client.put(other, "consctl", "notegroup 41").unwrap();
+    assert!(client.start_read(10, second).is_empty());
+    assert_eq!(client.press("cb|c\n|"), [say(10, "b\n")]);
+    assert!(client.start_read(10, second).is_empty());
+    assert!(client.press("c\x03|cc|c\n|").is_empty(), "the same group, by another window");
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(9, "a\n"), say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(10, "c\n")]);
+
+    let mouse = client.open(root, "mouse", OREAD).unwrap();
+    client.put(root, "wctl", "top").unwrap();
+    client.put(root, "wctl", "current").unwrap();
+    client.start_read(9, first);
+    assert_eq!(client.press("c\x03|cd|c\n|"), [say(7, "interrupt 41")]);
+    client.point(20, 40, 1);
+    client.point(20, 40, 0);
+    assert!(!client.drain(mouse).is_empty(), "the mouse is held up");
+    let kbd = client.open(root, "kbd", OREAD).unwrap();
+    client.press("ce|");
+    assert_eq!(client.drain(kbd), ["ce|"], "the keyboard is held up");
+}
+
+/// Nothing is held up when nobody sends the notes, whether `notes` was never open or is closed
+/// with a note queued or given, or its read waiting.
+#[test]
+fn a_sender_that_is_gone_holds_nothing_up() {
+    let mut client = Client::new();
+    let [root, cons] = with_console(&mut client);
+    client.put(root, "consctl", "notegroup 41").unwrap();
+    client.start_read(9, cons);
+    assert_eq!(client.press("c\x03|ca|c\n|"), [say(9, "a\n")]);
+
+    for is_given in [false, true] {
+        let (mut client, [_, cons]) = with_group();
+        if is_given {
+            client.start_read(7, NOTES);
+        }
+        client.press("c\x03|ca|c\n|");
+        let closed = replies_as_text(&client.send(8, &T::Clunk { fid: NOTES }));
+        assert_eq!(closed, [say(9, "a\n")], "{is_given}");
+        client.start_read(9, cons);
+        if is_given {
+            client.walk_as(LINKS, NOTES, &["notes"]).unwrap();
+            client.call(&T::Open { fid: NOTES, mode: OREAD }).unwrap();
+            assert_eq!(client.press("cb|c\n|"), [say(9, "b\n")], "the next sender has no note");
+            client.clunk(NOTES);
+            client.start_read(9, cons);
+        }
+        assert_eq!(client.press("c\x03|cb|c\n|"), [say(9, "b\n")]);
+    }
+
+    let (mut client, _) = with_group();
+    client.start_read(7, NOTES);
+    let closed = replies_as_text(&client.send(8, &T::Clunk { fid: NOTES }));
+    assert_eq!(closed, [say(7, "file was closed")]);
+}
+
+/// The replies but those to a clunk.
+fn replies_as_text(out: &[u8]) -> Vec<(u16, String)> {
+    let mut texts = Vec::new();
+    for (tag, reply) in replies(out) {
+        match reply {
+            R::Read { data } => texts.push(say(tag, core::str::from_utf8(data).unwrap())),
+            R::Error { name } => texts.push(say(tag, name)),
+            _ => {}
+        }
+    }
+    texts
+}
+
+#[test]
+fn one_process_sends_the_notes() {
+    let mut client = Client::unopened();
+    client.walk_as(FRAME, NOTES, &["notes"]).unwrap();
+    client.walk_as(FRAME, 60, &["notes"]).unwrap();
+    client.call(&T::Open { fid: NOTES, mode: OREAD }).unwrap();
+    let other = T::Open { fid: 60, mode: OREAD };
+    assert_eq!(client.call(&other).unwrap_err(), "file in use");
+    client.clunk(NOTES);
+    client.call(&other).unwrap();
+}
+
+/// A note that there was no room for, or that no group asked for, holds nothing up.
+#[test]
+fn a_note_that_is_dropped_holds_nothing_up() {
+    let (mut client, [root, _]) = with_group();
+    for pid in 100..132 {
+        client.put(root, "consctl", &format!("notegroup {pid}")).unwrap();
+        client.press("c\x03|");
+    }
+    let [other, cons] = with_console(&mut client);
+    client.start_read(10, cons);
+    assert_eq!(client.press("c\x03|ca|c\n|"), [say(10, "a\n")], "no group");
+    client.put(other, "consctl", "notegroup 42").unwrap();
+    client.start_read(10, cons);
+    assert_eq!(client.press("c\x03|cb|c\n|"), [say(10, "b\n")], "no room");
+}
+
+/// A read that is held up can be flushed, with nothing taken, and fails when its window goes,
+/// whose note is sent all the same.
+#[test]
+fn a_read_that_is_held_up_can_end() {
+    let (mut client, [root, cons]) = with_group();
+    client.press("c\x03|ca|c\n|");
+    assert_eq!(replies(&client.send(8, &T::Flush { oldtag: 9 })), [(8, R::Flush)]);
+    assert!(client.start_read(10, cons).is_empty());
+    let ctl = client.open(root, "wctl", OWRITE).unwrap();
+    let out = client.send(8, &write(ctl, b"delete"));
+    assert_eq!(read_replies(&out), [say(10, "window is gone"), say(8, "6")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
+    assert!(client.start_read(7, NOTES).is_empty());
+
+    let (mut client, [_, cons]) = with_group();
+    client.press("c\x03|ca|c\n|");
+    client.send(8, &T::Flush { oldtag: 9 });
+    client.start_read(7, NOTES);
+    assert!(client.start_read(10, cons).is_empty());
+    assert_eq!(client.start_read(7, NOTES), [say(10, "a\n")], "the line is lost");
+}
+
+/// What the server is to know, for [`every_request_has_one_answer`].  A window goes by the pid
+/// that has its notes, which no other has.
+#[derive(Default)]
+struct Model {
+    /// The tags that have no answer yet, those of reads of `cons` with their window.
+    waiting: BTreeMap<u16, Option<u64>>,
+    /// The windows that a fid of `consctl` holds raw.
+    raw: BTreeSet<u64>,
+    is_closed: bool,
+    /// The tag of the read of `notes` that waits.
+    reader: Option<u16>,
+    queued: Vec<(u64, &'static str)>,
+    sending: Option<u64>,
+}
+
+impl Model {
+    /// The key of `note` is typed in the window `pid`.
+    fn press(&mut self, pid: u64, note: &'static str) {
+        let is_new = !self.queued.contains(&(pid, note)) && self.queued.len() < 32;
+        if is_new && !self.raw.contains(&pid) {
+            self.queued.push((pid, note));
+        }
+    }
+
+    /// `notes` is read with `tag`.
+    fn read_notes(&mut self, tag: u16) {
+        if self.reader.is_none() {
+            (self.reader, self.sending) = (Some(tag), None);
+        }
+    }
+
+    /// `notes` is closed, or open again.
+    fn close_notes(&mut self, is_closed: bool) {
+        (self.is_closed, self.reader, self.sending) = (is_closed, None, None);
+    }
+
+    /// Check the replies in `out` to a request that was told of already.
+    fn settle(&mut self, out: &[u8]) {
+        let mut given = None;
+        if !self.queued.is_empty()
+            && let Some(tag) = self.reader.take()
+        {
+            let (pid, note) = self.queued.remove(0);
+            self.sending = Some(pid);
+            given = Some((tag, format!("{note} {pid}")));
+        }
+        for (tag, reply) in replies(out) {
+            let window = self.waiting.remove(&tag);
+            let window = window.unwrap_or_else(|| panic!("an answer to nothing, {tag}"));
+            if let Some((_, note)) = given.take_if(|(reader, _)| *reader == tag) {
+                assert_eq!(reply, R::Read { data: note.as_bytes() });
+            }
+            let is_held = |pid| {
+                self.sending == Some(pid) || self.queued.iter().any(|&(queued, _)| queued == pid)
+            };
+            if let (R::Read { .. }, Some(pid)) = (reply, window) {
+                assert!(self.is_closed || !is_held(pid), "{pid} reads before its note");
+            }
+        }
+        assert_eq!(given, None, "a note is not given");
+    }
+}
+
+/// A window of [`every_request_has_one_answer`].
+struct Opened {
+    pid: u64,
+    cons: u32,
+    consctl: u32,
+    /// The fids of it that are open.
+    fids: Vec<u32>,
+}
+
 /// Whatever is asked of the consoles of windows that come and go, each request has one answer,
-/// and none waits once its window is gone.
+/// none waits once its window is gone, and no read is answered while a note of its window is
+/// to be sent.
 #[test]
 fn every_request_has_one_answer() {
     const PIECES: [&[u8]; 12] = [
@@ -471,48 +725,55 @@ fn every_request_has_one_answer() {
         b"rawon",
         b"rawoff",
         b"notegroup ",
-        b"17",
+        b"1 7",
         b"some words",
     ];
     let (seeds, rounds) = if cfg!(miri) { (1, 200) } else { (8, 4000) };
     for seed in 0..seeds {
         let mut random = Random(seed);
         let mut client = with_notes();
-        let mut windows: Vec<Vec<u32>> = Vec::new();
-        let mut waiting = BTreeSet::new();
+        let mut windows: Vec<Opened> = Vec::new();
+        let mut model = Model::default();
         for round in 0..rounds {
-            let tag = 100 + (0..).find(|tag| !waiting.contains(&(100 + tag))).unwrap();
-            let mut settle = |out: &[u8]| {
-                for (tag, _) in replies(out) {
-                    assert!(waiting.remove(&tag), "an answer to nothing, {tag}, in {round}");
-                }
-            };
+            let tag = (100..).find(|tag| !model.waiting.contains_key(tag)).unwrap();
             if windows.is_empty() || (windows.len() < 5 && random.below(40) == 0) {
                 let [root, cons] = with_console(&mut client);
-                let ctl = client.open(root, "consctl", OWRITE).unwrap();
-                windows.push(vec![cons, ctl, root]);
+                let consctl = client.open(root, "consctl", OWRITE).unwrap();
+                let pid = round;
+                client.write(consctl, &format!("notegroup {pid}")).unwrap();
+                windows.push(Opened { pid, cons, consctl, fids: vec![cons, consctl, root] });
             }
             let at = random.below(windows.len());
-            let fid = |random: &mut Random| windows[at][random.below(windows[at].len())];
+            let Opened { pid, cons, consctl, .. } = windows[at];
+            let fid = windows[at].fids[random.below(windows[at].fids.len())];
             let pieces = (0..random.below(6)).map(|_| PIECES[random.below(PIECES.len())]);
             let mut data = pieces.collect::<Vec<_>>().concat();
             let request = match random.below(9) {
-                0 | 1 => T::Read { fid: fid(&mut random), offset: 0, count: 40 },
-                2 | 3 => write(fid(&mut random), &data),
+                0 | 1 => T::Read { fid, offset: 0, count: 40 },
+                2 | 3 => write(fid, &data),
                 4 => {
                     data.resize(8000, b'x');
-                    write(windows[at][0], &data)
+                    write(windows[at].fids[0], &data)
                 }
+                5 if random.below(8) == 0 => T::Clunk { fid: NOTES },
                 5 => T::Read { fid: NOTES, offset: 0, count: 40 },
                 6 => {
-                    let key = ["ca|", "c\n|", "c\x03|", "c\x7f|", "c\x04|"][random.below(5)];
-                    let out = client.press(key);
-                    out.iter().for_each(|(tag, _)| assert!(waiting.remove(tag)));
-                    continue;
+                    let key = random.below(5);
+                    let last = windows.last().unwrap().pid;
+                    match key {
+                        2 => model.press(last, "interrupt"),
+                        3 => model.press(last, "hangup"),
+                        _ => {}
+                    }
+                    let keys = ["ca\0", "c\n\0", "c\x03\0", "c\x7f\0", "c\x04\0"];
+                    write(KBD, keys[key].as_bytes())
                 }
                 7 if random.below(4) == 0 => {
-                    let fid = windows[at].remove(0);
-                    if windows[at].is_empty() {
+                    let fid = windows[at].fids.remove(0);
+                    if fid == consctl {
+                        model.raw.remove(&pid);
+                    }
+                    if windows[at].fids.is_empty() {
                         windows.remove(at);
                     }
                     T::Clunk { fid }
@@ -523,28 +784,46 @@ fn every_request_has_one_answer() {
                     let mut out = Vec::new();
                     client.server.compose(&mut client.buffers[0], &mut out);
                     let frame = message_len(&out).unwrap();
-                    settle(&out[frame..]);
+                    model.settle(&out[frame..]);
                     continue;
                 }
             };
             let out = client.send(tag, &request);
-            waiting.insert(tag);
-            if let T::Flush { oldtag } = request {
-                waiting.remove(&oldtag);
-                let last = replies(&out).last().map(|(tag, _)| *tag);
-                assert_eq!(last, Some(tag), "a flush is answered last");
-                waiting.remove(&tag);
-                continue;
+            let is_read = matches!(request, T::Read { fid, .. } if fid == cons);
+            model.waiting.insert(tag, is_read.then_some(pid));
+            match request {
+                T::Read { fid: NOTES, .. } => model.read_notes(tag),
+                T::Write { fid, data, .. } if fid == consctl => match data.trim_ascii() {
+                    b"rawon" => drop(model.raw.insert(pid)),
+                    b"rawoff" => drop(model.raw.remove(&pid)),
+                    _ => {}
+                },
+                T::Clunk { fid: NOTES } => {
+                    model.close_notes(true);
+                    model.settle(&out);
+                    client.walk_as(LINKS, NOTES, &["notes"]).unwrap();
+                    client.call(&T::Open { fid: NOTES, mode: OREAD }).unwrap();
+                    model.close_notes(false);
+                    continue;
+                }
+                T::Flush { oldtag } => {
+                    model.reader.take_if(|reader| *reader == oldtag);
+                    let last = replies(&out).last().map(|(tag, _)| *tag);
+                    assert_eq!(last, Some(tag), "a flush is answered last");
+                    model.settle(&out);
+                    model.waiting.remove(&oldtag);
+                    continue;
+                }
+                _ => {}
             }
-            for (tag, _) in replies(&out) {
-                assert!(waiting.remove(&tag), "an answer to nothing, {tag}, in {round}");
-            }
+            model.settle(&out);
         }
-        for fid in windows.concat() {
+        let fids = windows.iter().flat_map(|window| window.fids.iter().copied());
+        for fid in fids.chain([NOTES]) {
             let out = client.send(3, &T::Clunk { fid });
-            replies(&out).iter().for_each(|(tag, _)| assert!(waiting.remove(tag) || *tag == 3));
+            let answered = replies(&out).into_iter().map(|(tag, _)| tag).filter(|&tag| tag != 3);
+            answered.for_each(|tag| assert!(model.waiting.remove(&tag).is_some(), "{tag}"));
         }
-        client.send(3, &T::Flush { oldtag: 100 });
-        assert!(waiting.len() <= 1, "only a read of notes waits: {waiting:?}");
+        assert!(model.waiting.is_empty(), "{:?} have no answer", model.waiting);
     }
 }
