@@ -1,6 +1,6 @@
 //! The characters of a window as rows, the cursor, and the rows that are to be seen.
 //!
-//! Only the last row changes.  Those before it are whole, and all but the ones that a newline
+//! Only the last row changes, unless the view gets another size.  Those before it are whole, and all but the ones that a newline
 //! ends fill the width.  So a character costs the same however much text there is.
 
 use alloc::collections::VecDeque;
@@ -77,6 +77,51 @@ impl Text {
             changed: None,
             last_cursor: None,
         }
+    }
+
+    /// Have the view be of `columns` by `height` cells, and wrap all rows anew.
+    ///
+    /// The character that the view began with is in its first row again, unless it follows the
+    /// end.  The cursor stays before the character that it was before.  Where that is above the
+    /// last row now, it goes to the start of that.
+    pub fn resize(&mut self, columns: usize, height: usize) {
+        let first = self.row(self.top).start;
+        let after_cursor = self.width - self.column;
+        (self.columns, self.height) = (columns.clamp(1, COLUMNS_MAX), height.max(1));
+        self.wrap();
+        self.measure();
+        let is_at = |start: &u32| start.wrapping_sub(self.base) as usize <= first;
+        self.top = self.rows.partition_point(is_at) - 1;
+        if after_cursor > 0 {
+            self.spread_tabs();
+            self.column = self.width.saturating_sub(after_cursor);
+        }
+        self.settle();
+        self.is_following |= self.top == self.end();
+        self.mark_all();
+        self.last_cursor = None;
+    }
+
+    /// Find where each row starts.
+    fn wrap(&mut self) {
+        let mut rows = core::mem::take(&mut self.rows);
+        rows.clear();
+        rows.push_back(self.base);
+        let mut column = 0;
+        for (at, &c) in (0..).zip(&self.chars) {
+            let here = self.base.wrapping_add(at);
+            if c == b'\n' {
+                rows.push_back(here.wrapping_add(1));
+                column = 0;
+                continue;
+            }
+            if column == self.columns {
+                rows.push_back(here);
+                column = 0;
+            }
+            column = self.after(column, c);
+        }
+        self.rows = rows;
     }
 
     /// Add `c` at the cursor.

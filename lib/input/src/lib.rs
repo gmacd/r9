@@ -69,10 +69,10 @@ impl Pointer {
         message
     }
 
-    /// What [`message`](Pointer::message) said.
+    /// What [`message`](Pointer::message) said, also in a message that [`says_resized`].
     pub fn parse(message: &[u8]) -> Result<Pointer> {
         let message = core::str::from_utf8(message).map_err(|_| ERR_BADINPUT)?;
-        let numbers = message.strip_prefix('m').ok_or(ERR_BADINPUT)?;
+        let numbers = message.strip_prefix(['m', 'r']).ok_or(ERR_BADINPUT)?;
         let mut words = numbers.split_ascii_whitespace();
         let mut next = || words.next().ok_or(ERR_BADINPUT);
         let (x, y, buttons, ms) = (next()?, next()?, next()?, next()?);
@@ -97,6 +97,16 @@ impl Pointer {
             _ => 0,
         }
     }
+}
+
+/// The letter that a message of `mouse` begins with, in place of `m`, when it is the first one after
+/// the window has got another size.
+const RESIZED: u8 = b'r';
+
+/// Whether `message`, which a read of `mouse` gave, says that the window has another size than
+/// before.  The rest of it is as in any other.
+pub fn says_resized(message: &[u8]) -> bool {
+    message.first() == Some(&RESIZED)
 }
 
 /// Put `number` in `column` in decimal, with a blank after it.
@@ -153,6 +163,8 @@ pub struct Mouse {
     len: usize,
     /// It is not now as the last message says, waiting or read.
     is_changed: bool,
+    /// The window has another size, and no message has said so.
+    is_resized: bool,
     /// Somebody has `mouse` open.
     is_open: bool,
 }
@@ -166,6 +178,7 @@ impl Mouse {
             first: 0,
             len: 0,
             is_changed: false,
+            is_resized: false,
             is_open: false,
         }
     }
@@ -207,11 +220,27 @@ impl Mouse {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.len > 0 || self.is_changed
+    /// Have the next message say that the window has another size.
+    pub fn resize(&mut self) {
+        self.is_resized = self.is_open;
     }
 
-    /// Take the next message.
+    pub fn is_ready(&self) -> bool {
+        self.len > 0 || self.is_changed || self.is_resized
+    }
+
+    /// Take the next message as a read gives it, which may be one that [`says_resized`].
+    pub fn take_message(&mut self) -> Option<[u8; MOUSE_LEN]> {
+        let is_resized = core::mem::take(&mut self.is_resized);
+        let pointer = self.take().or(is_resized.then_some(self.now))?;
+        let mut message = pointer.message();
+        if is_resized {
+            message[0] = RESIZED;
+        }
+        Some(message)
+    }
+
+    /// Take where the mouse was next, and what was pressed there.
     pub fn take(&mut self) -> Option<Pointer> {
         if self.len > 0 {
             let change = self.changes[self.first];
@@ -228,12 +257,13 @@ impl Mouse {
             return Err(ERR_INUSE);
         }
         (self.is_open, self.len, self.is_changed) = (true, 0, self.now.buttons != 0);
+        self.is_resized = false;
         Ok(())
     }
 
     /// Have no program read any more.
     pub fn close(&mut self) {
-        self.is_open = false;
+        (self.is_open, self.is_resized) = (false, false);
     }
 
     /// Whether a program reads.
@@ -460,7 +490,7 @@ mod tests {
             b"m",
             b"m 1 2 3",
             b"m 1 2 3 4 5",
-            b"r 1 2 3 4",
+            b"M 1 2 3 4",
             b"m 1 2 32 4",
             b"m 1 2 -1 4",
             b"m 2147483648 2 0 4",
@@ -469,6 +499,33 @@ mod tests {
         ] {
             assert_eq!(Pointer::parse(bad), Err(ERR_BADINPUT), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_first_message_after_a_new_size_says_so() {
+        let mut mouse = Mouse::new();
+        mouse.resize();
+        mouse.open().expect("nobody has it");
+        assert_eq!(mouse.take_message(), None, "the size is known to who opens the file later");
+        let at = |x, buttons| Pointer { x, y: 2, buttons, ms: 7 };
+        mouse.put(at(1, 1));
+        mouse.put(at(1, 0));
+        mouse.resize();
+        for (letter, pointer) in [(b'r', at(1, 1)), (b'm', at(1, 0))] {
+            let message = mouse.take_message().expect("a button changed");
+            assert_eq!((message[0], Pointer::parse(&message)), (letter, Ok(pointer)));
+            assert_eq!(says_resized(&message), letter == b'r');
+        }
+        assert!(!mouse.is_ready());
+        mouse.resize();
+        mouse.resize();
+        assert!(mouse.is_ready(), "a mouse that is still tells nobody");
+        let message = mouse.take_message().expect("the size changed");
+        assert_eq!((message[0], Pointer::parse(&message)), (b'r', Ok(at(1, 0))));
+        assert_eq!(mouse.take_message(), None);
+        mouse.resize();
+        mouse.close();
+        assert!(!mouse.is_ready());
     }
 
     #[test]
