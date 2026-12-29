@@ -34,6 +34,7 @@ unsafe extern "C" {
     static mut DG_ScreenBuffer: *mut u32;
     fn doomgeneric_Create(argc: c_int, argv: *mut *mut c_char);
     fn doomgeneric_Tick();
+    fn I_AtExit(function: extern "C" fn(), runs_on_error: c_int);
 
     static mut key_fire: c_int;
     static mut key_use: c_int;
@@ -81,6 +82,8 @@ extern "C" fn main() {
     // SAFETY: the arguments are C strings that stay, and the list ends in a null pointer.
     unsafe {
         doomgeneric_Create(argc, argv);
+        // The last comes first, and one of the game's own ends the program.
+        I_AtExit(leave_screen, 1);
         loop {
             doomgeneric_Tick();
         }
@@ -125,6 +128,16 @@ extern "C" fn DG_Init() {
     *DISPLAY.0.borrow_mut() = Some(Display { pixels, place, bare: 2, row });
 }
 
+/// Leave the screen black: it keeps the last picture of a program that ends.
+extern "C" fn leave_screen() {
+    // An error while a picture is drawn finds the display taken.
+    let Ok(mut display) = DISPLAY.0.try_borrow_mut() else { return };
+    if let Some(display) = display.as_mut() {
+        display.blacken();
+        let _ = display.pixels.flip();
+    }
+}
+
 /// Show the game's picture.
 #[unsafe(no_mangle)]
 extern "C" fn DG_DrawFrame() {
@@ -140,13 +153,17 @@ extern "C" fn DG_DrawFrame() {
 }
 
 impl Display {
+    fn blacken(&mut self) {
+        for y in 0..self.pixels.screen().height {
+            self.pixels.row(y).fill(scale::BLACK);
+        }
+    }
+
     fn show(&mut self, picture: &[u32]) -> Result<(), Error> {
         let place = self.place;
         if self.bare > 0 {
             self.bare -= 1;
-            for y in 0..self.pixels.screen().height {
-                self.pixels.row(y).fill(scale::BLACK);
-            }
+            self.blacken();
         }
         for (i, line) in picture.as_chunks::<WIDTH>().0.iter().enumerate() {
             place.widen(line, &mut self.row);
