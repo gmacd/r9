@@ -2,6 +2,8 @@
 # Boot the aarch64 kernel under QEMU and check the console output.
 # usage: boot-check.sh <machine>   (raspi4b | raspi4b-sd | virt | virt-8g)
 # raspi4b-sd has an SD card, which is as the first disk of virt-8g.
+# The machines start without the windows, as the checks need the whole screen, but for virt-8g, which
+# has no screen: there the window system says so.
 # virt-8g has two disks, new for each boot; the others have none.  sd0 is 16 MiB of zeros,
 # whose first and last sectors begin with a line that says which they are.  sd1 is a file
 # system that `cargo xtask mkfs` makes, in which `cargo xtask fsck` must find nothing wrong
@@ -105,10 +107,10 @@ elif [ "$machine" = raspi4b-sd ]; then
     trap 'rm -f "$disk"' EXIT
     trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
-    args=$(qemu_args raspi4b) || exit 1
+    args=$(qemu_args raspi4b --no-windows) || exit 1
     set -- $args -drive "if=sd,file=$(printf '%s' "$disk" | sed 's/,/,,/g'),format=raw"
 else
-    args=$(qemu_args "$machine") || exit 1
+    args=$(qemu_args "$machine" --no-windows) || exit 1
     set -- $args
 fi
 
