@@ -66,7 +66,7 @@ const ERRORS: u32 = 0x017f << 16;
 const EVENTS: u32 = COMMAND_DONE | TRANSFER_DONE | WRITE_READY | READ_READY | ERRORS;
 
 /// How long the controller may take for a step, in milliseconds.  Its own limit for the data
-/// lines comes first with most clocks.
+/// lines may be far longer.
 const STEP_MS: u64 = 2000;
 const RESET_MS: u64 = 100;
 const CLOCK_MS: u64 = 150;

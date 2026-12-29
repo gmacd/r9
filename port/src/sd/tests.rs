@@ -52,6 +52,11 @@ struct Inner {
     busy: usize,
     programming: usize,
     fault: Option<Fault>,
+    /// The answer to an automatic stop is there only when the next command begins.
+    stops_late: bool,
+    late_stop: Option<u32>,
+    /// The answer to the next CMD13 has a bad CRC.
+    has_bad_status: bool,
 
     regs: [u32; 64],
     now: u64,
@@ -89,6 +94,9 @@ impl Device {
             busy: 2,
             programming: 0,
             fault: None,
+            stops_late: false,
+            late_stop: None,
+            has_bad_status: false,
             regs: [0; 64],
             now: 0,
             status: 0,
@@ -163,6 +171,13 @@ impl Inner {
         assert_eq!(value >> 16 & 0x3f, flags, "command {index}");
         let is_app = std::mem::take(&mut self.is_app);
         self.commands.push(index);
+        if let Some(answer) = self.late_stop.take() {
+            self.regs[7] = answer;
+        }
+        if index == 13 && std::mem::take(&mut self.has_bad_status) {
+            self.raise(1 << 17);
+            return;
+        }
 
         let was_illegal = if index == 13 { std::mem::take(&mut self.is_illegal) } else { false };
         let answer = match (index, is_app) {
@@ -315,7 +330,12 @@ impl Inner {
                 let is_at_end = is_read && at + 4 == self.disk.len();
                 let error = if let Some(Fault::Stop(error)) = self.fault { error } else { 0 };
                 self.is_out_of_range = is_at_end && self.is_late;
-                self.regs[7] = 0xb00 | u32::from(is_at_end && !self.is_late) << 31 | error;
+                let answer = 0xb00 | u32::from(is_at_end && !self.is_late) << 31 | error;
+                if self.stops_late {
+                    self.late_stop = Some(answer);
+                } else {
+                    self.regs[7] = answer;
+                }
             }
             if self.fault == Some(Fault::Program) {
                 self.fault = None;
@@ -628,6 +648,32 @@ fn a_write_that_fails_as_the_card_stops_fails() {
     assert_eq!(read(last), Err(ERR_IO));
     device.inner().fault = None;
     assert_eq!([write(8), write(last), read(8), read(last)], [Ok(()); 4]);
+}
+
+/// The controller may end a transfer before it has the card's answer to the stop.
+#[test]
+fn a_late_answer_to_the_stop_belongs_to_its_write() {
+    let _guard = setup();
+    let (device, driver) = started(|inner| inner.stops_late = true);
+    let write = || served(&device, &driver, || driver.write(8, &[1; 4096]));
+    assert_eq!(write(), Ok(()));
+    device.inner().fault = Some(Fault::Stop(1 << 19));
+    assert_eq!(write(), Err(ERR_IO));
+    device.inner().fault = None;
+    assert_eq!(write(), Ok(()));
+}
+
+/// A card that programs still does so after an error that is not its own.
+#[test]
+fn a_card_that_programs_is_waited_for_after_an_error() {
+    let _guard = setup();
+    let (device, driver) = started(|_| {});
+    device.inner().programming = 8;
+    device.inner().has_bad_status = true;
+    assert_eq!(served(&device, &driver, || driver.write(8, &[1; 512])), Err(ERR_IO));
+    assert_eq!(device.inner().programming, 0);
+    assert!(!device.inner().is_illegal, "an error was left for the next status");
+    assert_eq!(served(&device, &driver, || driver.write(8, &[1; 512])), Ok(()));
 }
 
 /// After the last block a card says that it is out of range, some with the next answer.

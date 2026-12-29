@@ -66,11 +66,13 @@ const READY_MS: u64 = 1500;
 const PROGRAM_MS: u64 = 1000;
 
 /// The card's status (P 4.10.1): the errors, that it takes data, and the state, which is
-/// [`TRANSFER`] when it waits for a command.
+/// [`TRANSFER`] when it waits for a command, and [`SENDING`] or [`RECEIVING`] in a transfer.
 const ERRORS: u32 = 0xfdf9_8008;
 const OUT_OF_RANGE: u32 = 1 << 31;
 const READY_FOR_DATA: u32 = 1 << 8;
 const TRANSFER: u32 = 4;
+const SENDING: u32 = 5;
+const RECEIVING: u32 = 6;
 
 /// A card and its controller.
 pub struct Card<R> {
@@ -144,7 +146,9 @@ impl<R: Registers> Card<R> {
     /// wait for the next command.
     ///
     /// The card says how a transfer of many blocks went as it stops, and only then: the errors
-    /// are gone from its status after that.  It may say that it is out of range after a read of
+    /// are gone from its status after that.  The controller may end the transfer before it has that
+    /// answer (H 2.2.18), but takes no command before, so a write looks at it after the card's
+    /// status.  It may say that it is out of range after a read of
     /// its last block, then or in its next answer, which means nothing (P 4.3.3, H 3.7.1.2).
     fn transfer(&self, sector: u64, data: Data) -> crate::Result<()> {
         let is_read = matches!(data, Data::Read { .. });
@@ -163,14 +167,14 @@ impl<R: Registers> Card<R> {
         let done = self
             .controller
             .transfer(command, argument, data)
-            .and_then(|()| match is_many {
-                true => checked(self.controller.stop_answer() & !ignored),
-                false => Ok(()),
-            })
             .and_then(|()| match (is_read, ignores_range) {
                 (false, _) => self.settle(),
                 (true, true) => checked(self.status()? & !ignored),
                 (true, false) => Ok(()),
+            })
+            .and_then(|()| match is_many {
+                true => checked(self.controller.stop_answer() & !ignored),
+                false => Ok(()),
             });
         done.map_err(|_| {
             self.recover();
@@ -182,12 +186,17 @@ impl<R: Registers> Card<R> {
         self.controller.command(SEND_STATUS, self.address)
     }
 
-    /// Have the card wait for a command after an error (H 3.8.1).
+    /// Have the card wait for a command after an error (H 3.8.1).  One that programs does not take
+    /// the stop, and is given its time.
     fn recover(&self) {
         self.controller.free_lines();
         for _ in 0..2 {
             self.controller.stop();
-            if self.status().is_ok_and(|status| state(status) == TRANSFER) {
+            let is_done = self.controller.wait_for(PROGRAM_MS, || match self.status()? {
+                status if matches!(state(status), SENDING | RECEIVING) => Err(ERR_IO),
+                status => Ok(is_idle(status)),
+            });
+            if is_done == Ok(true) {
                 return;
             }
         }
@@ -199,7 +208,7 @@ impl<R: Registers> Card<R> {
         let is_done = self.controller.wait_for(PROGRAM_MS, || {
             let status = self.status()?;
             checked(status)?;
-            Ok(status & READY_FOR_DATA != 0 && state(status) == TRANSFER)
+            Ok(is_idle(status))
         })?;
         if is_done { Ok(()) } else { Err(ERR_IO) }
     }
@@ -208,6 +217,11 @@ impl<R: Registers> Card<R> {
 /// The state in the card's `status`.
 fn state(status: u32) -> u32 {
     status >> 9 & 0xf
+}
+
+/// Whether the card waits for a command, by its `status`.
+fn is_idle(status: u32) -> bool {
+    status & READY_FOR_DATA != 0 && state(status) == TRANSFER
 }
 
 /// Fail if the card's `status` has an error.
