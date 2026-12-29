@@ -133,7 +133,7 @@ const VALUE_WORDS: usize = 2;
 /// | 2 | tag ID | |
 /// | 3 | size of the value buffer in bytes | |
 /// | 4 | 0 | `TAG_ANSWERED` plus the value's length in bytes |
-/// | 5, 6 | 0 | the value |
+/// | 5, 6 | what is asked for or set | the value |
 /// | 7 | 0, the end tag | |
 ///
 /// <https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface>
@@ -145,10 +145,7 @@ const RESPONSE_OK: u32 = 0x8000_0000;
 /// Bit 31 of message word 4: the firmware has answered the tag.
 const TAG_ANSWERED: u32 = 1 << 31;
 
-/// The mailbox property interface's tag ids.  The `Get` prefix is the
-/// protocol's own: these tags read values, and a future Set tag would write
-/// them, so the prefix says what each tag does.
-#[allow(clippy::enum_variant_names)]
+/// The mailbox property interface's tag ids.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
 enum TagId {
@@ -159,6 +156,7 @@ enum TagId {
     GetPhysicalSize = 0x0004_0003,
     GetClockState = 0x0003_0001,
     GetClockRate = 0x0003_0002,
+    SetClockState = 0x0003_8001,
 }
 
 /// A value from the firmware, or why there is none.
@@ -189,11 +187,11 @@ impl fmt::Display for Error {
     }
 }
 
-/// The message that asks for the value of `tag`, of the thing that `id` names.
-fn request_message(tag: TagId, id: u32) -> Message {
+/// The message that asks for the value of `tag`, or sets it, with what the tag takes.
+fn request_message(tag: TagId, [low, high]: [u32; VALUE_WORDS]) -> Message {
     let size = size_of::<Message>() as u32;
     let value_size = (VALUE_WORDS * size_of::<u32>()) as u32;
-    [size, 0, tag as u32, value_size, 0, id, 0, 0]
+    [size, 0, tag as u32, value_size, 0, low, high, 0]
 }
 
 /// The value in a response, if the firmware gave at least `len` bytes of it.
@@ -210,13 +208,13 @@ fn response_value(response: &Message, len: u32) -> Answer<[u32; VALUE_WORDS]> {
 
 /// Ask the firmware for the value of `tag`, which is `len` bytes long.
 fn get(tag: TagId, len: u32) -> Answer<[u32; VALUE_WORDS]> {
-    get_of(tag, 0, len)
+    ask(tag, [0, 0], len)
 }
 
-/// Ask the firmware for the value that `tag` has for `id`.
-fn get_of(tag: TagId, id: u32, len: u32) -> Answer<[u32; VALUE_WORDS]> {
+/// Give the firmware `request` with `tag`, and return its answer, which is `len` bytes long.
+fn ask(tag: TagId, request: [u32; VALUE_WORDS], len: u32) -> Answer<[u32; VALUE_WORDS]> {
     let response = MAILBOX
-        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&request_message(tag, id))))
+        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&request_message(tag, request))))
         .ok_or(Error::NoMailbox)?;
     response_value(&response, len)
 }
@@ -274,9 +272,14 @@ const CLOCK_ON: u32 = 1 << 0;
 const NO_SUCH_CLOCK: u32 = 1 << 1;
 
 pub fn get_clock(id: u32) -> Answer<Clock> {
-    let [_, state] = get_of(TagId::GetClockState, id, 8)?;
-    let [_, rate] = get_of(TagId::GetClockRate, id, 8)?;
+    let [_, state] = ask(TagId::GetClockState, [id, 0], 8)?;
+    let [_, rate] = ask(TagId::GetClockRate, [id, 0], 8)?;
     Ok(Clock { on: state & (CLOCK_ON | NO_SUCH_CLOCK) == CLOCK_ON, rate })
+}
+
+/// Have the firmware turn the clock `id` on.  [`get_clock`] says whether it did.
+pub fn turn_clock_on(id: u32) -> Answer<()> {
+    ask(TagId::SetClockState, [id, CLOCK_ON], 8).map(|_| ())
 }
 
 /// The firmware's framebuffer: the screen's sizes, and the memory it shows.
@@ -359,9 +362,11 @@ mod tests {
 
     #[test]
     fn request_describes_its_whole_length() {
-        let message = request_message(TagId::GetBoardSerial, 0);
+        let message = request_message(TagId::GetBoardSerial, [0, 0]);
         assert_eq!(size_of_val(&message), 32);
         assert_eq!(message, [32, 0, 0x0001_0004, 8, 0, 0, 0, 0]);
+        let message = request_message(TagId::SetClockState, [13, CLOCK_ON]);
+        assert_eq!(message, [32, 0, 0x0003_8001, 8, 0, 13, 1, 0]);
     }
 
     #[test]

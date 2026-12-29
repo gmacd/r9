@@ -222,13 +222,25 @@ impl Output for Sound {
     }
 }
 
+/// Have the clock of the port's registers run, without which to read one stops the CPU.  The
+/// firmware leaves it off when the board was restarted from Linux.
+fn start_clock() -> Result<()> {
+    let clock = || mailbox::get_clock(CORE_CLOCK).map_err(|_| "HDMI's clock is not known");
+    let runs = |clock: mailbox::Clock| clock.on && clock.rate > 0;
+    let before = clock()?;
+    if runs(before) {
+        return Ok(());
+    }
+    mailbox::turn_clock_on(CORE_CLOCK).map_err(|_| "HDMI's clock is off for good")?;
+    let after = clock()?;
+    println!("hdmi: clock before: {before:?}, after: {after:?}");
+    if runs(after) { Ok(()) } else { Err("HDMI's clock stays off") }
+}
+
 impl Sound {
     /// Find the registers and check them.  Nothing of the port is changed.
     fn new(dt: &DeviceTree, port: usize) -> Result<Sound> {
-        let clock = mailbox::get_clock(CORE_CLOCK).map_err(|_| "HDMI's clock is not known")?;
-        if !clock.on || clock.rate == 0 {
-            return Err("HDMI's clock is off");
-        }
+        start_clock()?;
         let node = dt.find_compatible(PORTS[port]).next().ok_or("the board has no known port")?;
         let block = |index| dt.node_reg(node, index).ok_or("the port lacks registers");
         let gates = dt.find_compatible_reg(CLOCK_GATES, 0).ok_or("there are no clock gates")?;
