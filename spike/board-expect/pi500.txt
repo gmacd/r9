@@ -112,6 +112,8 @@ sleep: ok
 tee: ok
 touch: ok
 cmp: ok
+sort: ok
+uniq: ok
 basename: ok
 pwd: ok
 lc: ok

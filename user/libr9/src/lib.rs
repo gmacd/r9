@@ -80,8 +80,11 @@ pub mod screen;
 mod server;
 mod syscall;
 
-pub use command::{Date, Error, Flags, Mode, OwnedStat, Process, columns, expression, path, time};
-pub use copy::{Copying, Fault, each_target};
+pub use command::{
+    Date, ERR_BOUND, ERR_ELSEWHERE, Error, Flags, Mode, OwnedStat, Process, columns, expression,
+    path, time,
+};
+pub use copy::{Copying, Fault, each_target, may_be_one};
 pub use dir::Dir;
 pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, quiet, report, reported, usage};

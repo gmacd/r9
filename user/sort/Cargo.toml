@@ -1,0 +1,13 @@
+[package]
+name = "sort-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+libr9 = { path = "../libr9" }
+sort = { path = "../../lib/sort" }
+
+[[bin]]
+name = "sort"
+path = "src/main.rs"

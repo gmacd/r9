@@ -237,3 +237,6 @@ By hand, on `spike/m13-t10-hubs` (c471c0f, external hubs) with `r9-spike1` (5521
   the wheel both ways, 533 messages.
 - 10000 commands on each controller, each by an interrupt, 0 late, 55 ms.
 - No hub was tried: the one at hand has a USB-C plug, which the board has no socket for.
+
+`r9-spike1` (3a28a25, all of T10 and the changes for read-only disks) by remote reset, the slot empty, 2026-12-29: passed `pi500.txt`. The keyboard
+and the low speed mouse were found, 10000 commands on each controller, 0 late, 55 ms, and both controllers halted for the end.
