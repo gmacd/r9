@@ -823,6 +823,28 @@ clicks. Then stop and start ten times, then a device.
 
 HDMI1 is the same with its own column. Do it last, with the cable moved.
 
+### What stage A found on the board
+
+2026-12-29, Pi 500+, 1080p60 on HDMI0 [board]:
+
+| Step | Read | Meaning |
+|---|---|---|
+| A1 | clock 13 on, 648 MHz; clock 14 on, 324 MHz; clock 9 "off", yet measured at 148.5 MHz | the registers can be read. Clock 9's state says nothing |
+| A3 | resets 0, gates 0 | the audio clock runs already |
+| A4 | hot plug 1 | |
+| **A5** | mode 0x000c_b00b | **HDMI**, asked for and in effect. `hdmi_drive` isn't needed |
+| A6 | video control 0x8001_0000 | video on. Two reads of the frame count in a row were the same, as they were too close |
+| A7 | 1920+88+44+148 by 1080+4+5+36; PLL 0x9810_0000, divider 0x407 | 2200 x 1125, and 148.5 MHz by section 3's formula, with bits 30:0 and 9:0 |
+| A8 | configuration 0x0001_0014, status 0x14 | packets 2 and 4 are sent |
+| A9 | FIFO control 0x420, thresholds 0x0080_8081; map 0x7654_3210; bus 3; packets 0x2100_0403; N 0x0c00_0000 | sound isn't set up: these look like the values after a reset |
+| A10 | channels 6 to 10: no block address, not active | all are free |
+
+**Packet 4 isn't free**: the firmware sends its source infoframe (type 0x83, "Raspberry Pi") from
+there. So the place of a packet doesn't have to be its type's. Writing the audio infoframe to
+packet 4 replaces it, which costs only the name that a display may show.
+
+The firmware refuses the EDID tag (0x8000_0001).
+
 ## 9. Open questions
 
 | Question | Settled by |
