@@ -307,7 +307,7 @@ the first TRB whose cycle bit isn't its own.
   **T7** takes the bits, reads and clears.
 - Ports of a protocol with major 3 are left alone. **r9** drops their events.
 
-## 7. Slots and contexts: for T7 (4.5, 6.2)
+## 7. Slots and contexts (4.5, 6.2)
 
 Contexts take 32 bytes, or 64 with CSZ, and then the second half is reserved. A *device
 context*, which the controller writes, has a slot context and up to 31 endpoint
@@ -353,16 +353,24 @@ SET_ADDRESS, so software never does. Only one slot may be in the default state a
 Evaluate Context with only endpoint 0 added.
 
 **Configuring** (4.6.6): an input context with slot added (and entries up to the last
-endpoint) and each new endpoint; never endpoint 0. Configure Endpoint first, then
-SET_CONFIGURATION, and transfers only after both. An endpoint in use is dropped and
-added in one command.
+endpoint) and each new endpoint; never endpoint 0. Transfers only after both Configure
+Endpoint and SET_CONFIGURATION have succeeded (4.3.5). 3.3.5 has the command first, since
+a controller without the bandwidth can then refuse before the device is told. An endpoint
+that is changed is dropped and added, in one command or in two. **r9**: a program sends
+SET_CONFIGURATION, and the driver adds an endpoint when it is first opened. After a
+later SET_CONFIGURATION it drops all of them (the command with bit 9, DC), as the
+device's toggles start again. An endpoint that was refused is only not used.
+
+**High speed**: bits 12:11 of `wMaxPacketSize`, the further transactions, are the burst of
+the context. **r9** serves none, so it is 0.
 
 **Removing** (4.6.4): transfers stopped, Disable Slot, and only after its completion the
-entry in the base address array is zeroed and memory given back. If the command fails
+entry in the base address array is zeroed and memory given back. Code 11 says that the slot
+was disabled already. If the command fails
 because the controller is dead, it may still write until it is reset or its bus
 mastering is off.
 
-## 8. Transfers: for T7
+## 8. Transfers
 
 **Transfer TRBs** (6.4.1): address; status word: length 16:0, 21:17 packets left, 31:22
 interrupter; control word: 2 ISP, event at a short packet; 4 chain; 5 IOC, event when
@@ -378,13 +386,19 @@ doesn't cross 64 KiB.
 | Status | | 0 | 16 the other direction, IN without data; IOC |
 
 - A short packet in the data stage gives an event with code 13 and the bytes left, and
-  the status stage still gives its own (4.10.1.1). The transfer is done with the second.
+  the status stage still gives its own (4.10.1.1), which may repeat code 13. The transfer
+  is done with the second.
 - **Interrupt IN**: a Normal TRB with IOC and ISP for each report. Code 1 or 13; length
   less residue is what came.
 - *Stall* (4.10.2.1): code 6, and the endpoint is halted. Also after 3, 4 and 36. Then
   Reset Endpoint, Set TR Dequeue Pointer past the transfer, and the doorbell for the
   next. An endpoint other than 0 needs CLEAR_FEATURE(ENDPOINT_HALT) at the device before
   that doorbell.
+- *Error* (4.8.3): code 5 puts the endpoint in the error state and not in the halted one.
+  Reset Endpoint fails with 19 there, and Set TR Dequeue Pointer alone ends it. That command
+  works in the stopped and the error state only, and Reset Endpoint in the halted state only.
+- *Data toggle* (4.6.8): Reset Endpoint starts it again, and Set TR Dequeue Pointer doesn't.
+  For an endpoint that isn't halted only dropping and adding it does.
 - *Giving a transfer up* (4.6.9): Stop Endpoint. It gives a transfer event with 26, 27
   or 28, then its completion. It may fail with 19 if the endpoint halted by itself
   meanwhile. Then Set TR Dequeue Pointer. The controller waits for ever for a status

@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{array, fmt};
 
 use port::Result;
+use port::devusb;
 use port::dma::{self, Shared};
 use port::fdt::{DeviceTree, Node};
 use port::mcslock::IrqLock;
@@ -568,7 +569,8 @@ pub fn init(dt: &DeviceTree, rp1: Option<&mut pcie::Rp1>) {
 }
 
 /// How long a controller on PCI may take.  The start needs some microseconds.
-const PCI_LIMITS: Limits = Limits { start_ns: 1_000_000_000, command_ms: 5_000, abort_ms: 5_000 };
+const PCI_LIMITS: Limits =
+    Limits { start_ns: 1_000_000_000, command_ms: 5_000, address_ms: 5_000, abort_ms: 5_000 };
 
 /// The commands of [`test`], which go round both rings of 256 places many times, in less
 /// than 0.1 s on QEMU.
@@ -655,6 +657,7 @@ fn start_pci(place: &'static Once<Box<Started>>) -> Result<bool> {
         vectors.unmask(attached)
     })?;
     started.interrupt();
+    devusb::USB.register(&**started)?;
     let Capabilities { version, slots, ports, .. } = started.capabilities();
     let (major, minor) = (version >> 8, version & 0xff);
     println!("usb: xhci {major:x}.{minor:02x} on pci, {slots} slots, {ports} ports");
@@ -708,6 +711,19 @@ pub fn test() {
             Err(err) => println!("usb: self-test failed: {err}: {:?}", controller.counts()),
         }
     }
+}
+
+/// Let every device go, now that the programs have ended, and check that nothing was
+/// forgotten.  Panics if a file of an endpoint is still open, as nobody is left who could
+/// close it.  Memory that a controller may still use is only told of: it has to be kept, and
+/// that is no error of the kernel's.
+pub fn check_all_let_go() {
+    devusb::USB.settle(|remains| {
+        assert_eq!(remains.open_files, 0, "usb: endpoints are still open");
+        if remains.kept_devices > 0 {
+            println!("usb: a controller keeps the memory of {} devices", remains.kept_devices);
+        }
+    });
 }
 
 #[cfg(test)]

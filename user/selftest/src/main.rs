@@ -43,6 +43,7 @@ mod ramfs;
 mod scripts;
 mod segments;
 mod shell;
+mod usb;
 mod vectors;
 mod windows;
 
@@ -127,15 +128,17 @@ const PATH_BUF_LEN: usize = 256;
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's, the
 /// mouse's and keyboard's and the disks', in the order its read lists them.
 /// [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 17] = [
+const DEV_FILES: [&str; 18] = [
     "cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl",
-    "mouse", "mousein", "kbd", "kbdin", "sd0", "sd1",
+    "mouse", "mousein", "kbd", "kbdin", "sd0", "sd1", "usb",
 ];
 
 /// The files `/dev` holds here: a disk's directory is there only with the disk.
-fn dev_files() -> &'static [&'static str] {
-    let absent = ["#S/sd0", "#S/sd1"].iter().filter(|disk| libr9::path_stat(disk).is_err()).count();
-    &DEV_FILES[..DEV_FILES.len() - absent]
+fn dev_files() -> Vec<&'static str> {
+    let is_there = |name: &&str| {
+        !name.starts_with("sd") || libr9::path_stat(&alloc::format!("#S/{name}")).is_ok()
+    };
+    DEV_FILES.into_iter().filter(is_there).collect()
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
@@ -206,6 +209,10 @@ const LEFT_PAUSE_MS: u64 = 10;
 extern "C" fn main() {
     if libr9::args().any(|arg| arg == vectors::NEW) {
         vectors::check_new();
+    }
+    if libr9::args().nth(1) == Some(usb::UNPLUG) {
+        usb::check_unplugs();
+        return;
     }
     if let Some(dir) = libr9::flags().operands().next() {
         commands::check_in(dir);
@@ -299,6 +306,7 @@ fn check_all() {
     check_pci();
     input::check();
     disk::check();
+    usb::check();
     check_screen();
     check_null_pointer();
     check_statuses();
@@ -2660,29 +2668,30 @@ fn check_no_walk_through_a_file() {
 /// then the files of `/dev` after them, and a read lists the one and then the
 /// other.  An `unmount` with an empty name is refused and takes nothing,
 /// `unmount /dev /bin` takes the first member of `/dev`, the console, away
-/// again, those of `#w`, `#$`, `#f`, `#i` and `#S` the others, `bind -bc` puts all
+/// again, those of `#w`, `#$`, `#f`, `#i`, `#S` and `#u` the others, `bind -bc` puts all
 /// first, `unmount /bin` empties it, and one more is refused.
 fn check_bind_and_unmount_commands() {
     run("/boot/bin/bind", &["/boot/bin", "/bin"], "");
     run("/boot/bin/bind", &["-a", "/dev", "/bin"], "");
-    check_bin_lists(&[&BOOT_PROGRAMS, dev_files()]);
+    check_bin_lists(&[&BOOT_PROGRAMS, &dev_files()]);
     check_two_readers_share_a_union();
     run("/bin/unmount", &["", "/bin"], "bad path");
     check_command_usage();
-    check_bin_lists(&[&BOOT_PROGRAMS, dev_files()]);
+    check_bin_lists(&[&BOOT_PROGRAMS, &dev_files()]);
     run("/bin/unmount", &["/dev", "/bin"], "");
     run("/bin/unmount", &["#w", "/bin"], "");
     run("/bin/unmount", &["#$", "/bin"], "");
     run("/bin/unmount", &["#f", "/bin"], "");
     run("/bin/unmount", &["#i", "/bin"], "");
     run("/bin/unmount", &["#S", "/bin"], "");
+    run("/bin/unmount", &["#u", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {
         libr9::exits("selftest: /bin/cons survived the unmount");
     }
     check_union_finds("/bin/echo");
     run("/bin/bind", &["-bc", "/dev", "/bin"], "");
-    check_bin_lists(&[dev_files(), &BOOT_PROGRAMS]);
+    check_bin_lists(&[&dev_files(), &BOOT_PROGRAMS]);
     run("/bin/unmount", &["/bin"], "");
     check_bin_lists(&[]);
     run("/boot/bin/unmount", &["--", "/bin"], "not mounted");
@@ -2756,6 +2765,7 @@ fn check_two_readers_share_a_union() {
 
 /// One child of [`check_two_readers_share_a_union`].
 fn union_reader(bin: u64) -> ! {
+    let dev_files = dev_files();
     let mut places = [0u8; UNION_RECORDS];
     for got in 0..=UNION_RECORDS {
         let mut buf = [0u8; ONE_RECORD_LEN];
@@ -2765,7 +2775,7 @@ fn union_reader(bin: u64) -> ! {
             None => libr9::exits("read failed"),
         };
         let name = libr9::Stat::decode(&buf[..n]).map_or("", |st| st.name);
-        let place = BOOT_PROGRAMS.iter().chain(&DEV_FILES).position(|&known| known == name);
+        let place = BOOT_PROGRAMS.iter().chain(&dev_files).position(|&known| known == name);
         match (places.get_mut(got), place) {
             (Some(slot), Some(place)) => *slot = b'0' + place as u8,
             _ => libr9::exits("wrong record"),

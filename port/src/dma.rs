@@ -100,9 +100,14 @@ impl Shared {
 
     /// Zero the whole block.
     pub(crate) fn clear(&self) {
-        let at = ptr::with_exposed_provenance_mut::<u8>(self.at(0, self.range.size()));
+        self.clear_part(0, self.range.size());
+    }
+
+    /// Zero the `len` bytes at `offset`, which nothing else uses now.
+    pub(crate) fn clear_part(&self, offset: usize, len: usize) {
+        let at = ptr::with_exposed_provenance_mut::<u8>(self.at(offset, len));
         // SAFETY: as for `copy_out`.
-        unsafe { ptr::write_bytes(at, 0, self.range.size()) };
+        unsafe { ptr::write_bytes(at, 0, len) };
     }
 }
 
@@ -126,6 +131,8 @@ mod tests {
             block.copy_in(0, &[7; 64]);
             assert_eq!(block.read::<u8>(63), 7);
             assert_eq!((block.size(), block.address(60)), (64, 0x103c));
+            block.clear_part(4, 56);
+            assert_eq!([0, 3, 4, 59, 60, 63].map(|at| block.read::<u8>(at)), [7, 7, 0, 0, 7, 7]);
         });
     }
 

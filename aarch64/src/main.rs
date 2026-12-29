@@ -300,6 +300,7 @@ fn boot_init() {
         return;
     }
     println!("init: exited: {}", reason.as_str());
+    usb::check_all_let_go();
     assert_eq!(
         pagealloc::usage_bytes().0,
         start_used,

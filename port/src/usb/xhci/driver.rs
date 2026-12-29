@@ -3,22 +3,44 @@
 //! The machine finds the controller and gives it as a [`Host`]: its registers, and a way
 //! to cut it off from memory.  Once the controller is reset the machine allocates the one
 //! block of memory that it shares with the driver, and connects its interrupt to
-//! [`Controller::interrupt`].  Nothing is allocated after that.
+//! [`Controller::interrupt`].  Nothing is allocated after that: the block has the rings and
+//! contexts of [`DEVICES`] devices and [`PIPES`] open interrupt endpoints.
 //!
 //! # Locks
 //!
+//! Each comes before those after it, and nobody needs two of a kind at once.
+//!
+//! - The turn of an open interrupt endpoint, and that of the root hub's changes, are
+//!   sleeping locks held by the process that reads or writes there.
+//! - A device's `gate` is a sleeping lock, held for a control transfer and for whatever
+//!   changes the device or its endpoints.  Its slot and memory don't change under a holder.
 //! - `turn` is a sleeping lock, held by the process whose command is on the ring, from
 //!   before it writes the command until it has the result.  So there is one command at a
-//!   time.
-//! - `state` is an interrupt-masking lock on both rings, the command that is waited for,
-//!   the port changes, the counts, and whether the controller has failed.  Every access
-//!   to the rings is under it, and so are the registers that go with them.
+//!   time.  It also covers the input context, which is the only one, and the reset of a
+//!   port up to the device's address, since only one device may answer without one (4.5.3).
+//! - The process table lock, of a process that goes to sleep or is woken.
+//! - `state` is an interrupt-masking lock on all rings, the command that is waited for, the
+//!   ports, the devices, the counts, and whether the controller has failed.  Every access
+//!   to the rings is under it, and so are the registers that go with them.  It is a leaf.
 //!
-//! `turn` comes first, then the process table lock of a process that goes to sleep,
-//! then `state`, which is a leaf.  The interrupt handler takes `state` alone, for all that
-//! it does with the controller, and releases it before it wakes anyone or calls the
-//! [`Host`].  Handlers on two CPUs therefore take turns, and the second finds what the
-//! first left.  None of this relies on there being one CPU.
+//! The interrupt handler takes `state` alone, for all that it does with the controller, and
+//! releases it before it wakes anyone or calls the [`Host`].  Handlers on two CPUs
+//! therefore take turns, and the second finds what the first left.  None of this relies on
+//! there being one CPU.
+//!
+//! No transfer is waited for under `turn`, so a device that doesn't answer holds up only who
+//! uses that device.
+//!
+//! # A wait that nothing interrupts
+//!
+//! A process waits for `turn`, and for its own command, whatever happens to it.  A command
+//! can't be taken back without an abort, which would harm nobody else but takes as long as
+//! the command, and a process that dies needs commands to give a device's memory back.  A
+//! controller that works needs microseconds, or for an address as long as the device takes,
+//! which it bounds itself.  One that doesn't is given up after one command and its abort.  If
+//! it stops the command, the next has its own limit; if it doesn't, it has failed, and all
+//! who wait for `turn` get the error at once.  So only a broken controller holds a process
+//! for long, and never without an end.
 //!
 //! # Waiting
 //!
@@ -26,11 +48,15 @@
 //! seen by who takes `state` later.  Who does so notes the completion there and then wakes
 //! the process.  The process tests for the note under the process table lock, which the
 //! wakeup takes too: either it sees the note, or it is asleep when the wakeup comes.
+//! Transfers and port changes work in the same way.
 //!
-//! No wait is without an end.  A waiting process looks at the controller itself every
-//! [`LOOK_MS`], which finds a controller that failed without an interrupt, and events
-//! whose interrupt is late or lost.  After [`Limits::command_ms`] the command is aborted
-//! (4.6.1.2), and if the controller doesn't stop within [`Limits::abort_ms`], it has failed.
+//! No wait for a command or a control transfer is without an end.  The process looks at the
+//! controller itself every [`LOOK_MS`], which finds a controller that failed without an
+//! interrupt, and events whose interrupt is late or lost.  After its limit a command is
+//! aborted (4.6.1.2), and if the controller doesn't stop within [`Limits::abort_ms`], it has
+//! failed.  A read of an interrupt endpoint or of the hub's changes may wait for ever, as a
+//! keyboard may have nothing to say.  It sleeps until something wakes it and looks at
+//! nothing, so that an idle keyboard costs nothing.
 //!
 //! # Failure
 //!
@@ -38,7 +64,7 @@
 //! HCE), when it is halted, when it doesn't stop its commands, and when it finishes none
 //! of many.  That is noted in `state` and never taken back.  The process that waits is
 //! woken with an error, every later command gets the same error at once, and
-//! [`Host::cut_off`] is called once.
+//! [`Host::cut_off`] is called once.  Then everyone who waits for anything is woken.
 //!
 //! Who notes the failure calls that, with no lock held.  So on another CPU a command may
 //! return its error before the controller is kept from memory.  Memory that a failed
@@ -54,6 +80,9 @@
 //! then every command is given up in turn, each starts the ring at another place, and
 //! after [`STARTS`] of them the controller has failed, before a place comes round again.
 
+use super::context::INPUT_LEN;
+use super::device::{self, DEVICE_LEN, DEVICES, Device, Gate, PIPE_LEN, PIPES, Pipe, Turn};
+use super::hub::{Hub, HubGate};
 use super::ring::{CommandRing, EventRing, RING_LEN, STARTS, TRBS, Trb};
 use super::{
     CONFIG, CONFIG_SLOTS, CRCR, CRCR_ABORT, CRCR_RUNNING, Capabilities, DBOFF, DBOFF_RESERVED,
@@ -69,6 +98,7 @@ use crate::mcslock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
+use alloc::boxed::Box;
 
 /// The error string for a command that the controller didn't finish in time.
 pub const ERR_TIMEOUT: &str = "the usb controller didn't finish a command";
@@ -80,6 +110,9 @@ pub const ERR_INTERNAL: &str = "the usb controller failed inside";
 pub const ERR_HALTED: &str = "the usb controller has halted";
 pub const ERR_STUCK: &str = "the usb controller doesn't stop its commands";
 pub const ERR_SILENT: &str = "the usb controller finishes no commands";
+
+/// The error string for a controller that names a slot beyond its last.
+pub const ERR_SLOT: &str = "the usb controller names a slot that it doesn't have";
 
 /// The completion code of a command that succeeded (6.4.5).
 pub const SUCCESS: u8 = 1;
@@ -94,27 +127,56 @@ const RING_STOPPED: u8 = 24;
 const ABORTED: u8 = 25;
 
 /// The types of TRBs (6.4.6).
+const ENABLE_SLOT: u32 = 9;
+const DISABLE_SLOT: u32 = 10;
+const ADDRESS_DEVICE: u32 = 11;
+const CONFIGURE_ENDPOINT: u32 = 12;
+const EVALUATE_CONTEXT: u32 = 13;
+const RESET_ENDPOINT: u32 = 14;
+const STOP_ENDPOINT: u32 = 15;
+const SET_DEQUEUE: u32 = 16;
 const NO_OP: u32 = 23;
+const TRANSFER: u32 = 32;
 const COMMAND_COMPLETION: u32 = 33;
 const PORT_STATUS_CHANGE: u32 = 34;
 const HOST_CONTROLLER: u32 = 37;
 
+/// Where a command has the endpoint and the slot, and the sign with Configure Endpoint that
+/// all endpoints are dropped.
+const ENDPOINT_SHIFT: u32 = 16;
+const SLOT_SHIFT: u32 = 24;
+const DROP_ALL: u32 = 1 << 9;
+
 /// Where the parts of the shared memory are.  A page has the device contexts' addresses
 /// (6.1), one for each slot after one for the scratchpads, and the one entry of the
-/// segment table (6.5).  Then come the rings, and from the controller's first page after
+/// segment table (6.5).  Then come the rings, the input context, the memory of the devices
+/// and that of the open interrupt endpoints, and from the controller's first page after
 /// them the addresses of the scratchpads (6.6), and those.
 const CONTEXTS: usize = 0;
 const SEGMENTS: usize = PAGE_SIZE_4K / 2;
 const COMMANDS: usize = PAGE_SIZE_4K;
 const EVENTS: usize = COMMANDS + RING_LEN;
-const SCRATCHPADS: usize = EVENTS + RING_LEN;
+pub(super) const INPUT: usize = EVENTS + RING_LEN;
+const DEVICE_MEMORY: usize = INPUT + PAGE_SIZE_4K;
+const PIPE_MEMORY: usize = DEVICE_MEMORY + DEVICES * DEVICE_LEN;
+const SCRATCHPADS: usize = PIPE_MEMORY + PIPES * PIPE_LEN;
 
 /// The bytes of an address in memory.
 const ADDRESS_LEN: usize = 8;
 const _: () = assert!(CONTEXTS + 256 * ADDRESS_LEN <= SEGMENTS && RING_LEN == PAGE_SIZE_4K);
+const _: () = assert!(INPUT_LEN <= PAGE_SIZE_4K);
+
+/// Where the memory of the device at the place `n` is, and that of an open endpoint.
+pub(super) const fn device_memory(n: usize) -> usize {
+    DEVICE_MEMORY + n * DEVICE_LEN
+}
+
+pub(super) const fn pipe_memory(n: usize) -> usize {
+    PIPE_MEMORY + n * PIPE_LEN
+}
 
 /// The ports a controller can have, as bits.
-type PortSet = [u32; 8];
+pub(super) type PortSet = [u32; 8];
 
 /// Waits until a condition is true, for some nanoseconds at most, and returns whether it
 /// became so.
@@ -133,11 +195,13 @@ pub trait Host: Registers {
 /// The start waits at most five times for `start_ns`, before any process needs to run: for
 /// the controller to be ready, to halt, to reset itself, to be ready again and to run.  A
 /// command and its abort come on top, `command_ms` and `abort_ms`, in the process that
-/// asks for them, and only there.
+/// asks for them, and only there.  `address_ms` is for the command that gives a device its
+/// address, which waits for the device.
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub start_ns: u64,
     pub command_ms: u64,
+    pub address_ms: u64,
     pub abort_ms: u64,
 }
 
@@ -147,7 +211,68 @@ pub struct Command(Trb);
 
 impl Command {
     /// Does nothing but complete (4.6.2).
-    pub const NO_OP: Self = Self(Trb { parameter: 0, status: 0, control: Trb::control_of(NO_OP) });
+    pub const NO_OP: Self = Self::new(NO_OP, 0);
+
+    /// Finds a free slot (4.6.3).  USB 2 has the slot type 0.
+    pub(super) const ENABLE_SLOT: Self = Self::new(ENABLE_SLOT, 0);
+
+    const fn new(kind: u32, parameter: u64) -> Self {
+        Self(Trb { parameter, status: 0, control: Trb::control_of(kind) })
+    }
+
+    const fn with(mut self, bits: u32) -> Self {
+        self.0.control |= bits;
+        self
+    }
+
+    const fn of_slot(self, slot: u8) -> Self {
+        self.with((slot as u32) << SLOT_SHIFT)
+    }
+
+    const fn of_endpoint(self, slot: u8, index: u8) -> Self {
+        self.of_slot(slot).with((index as u32) << ENDPOINT_SHIFT)
+    }
+
+    /// Lets a slot go, after which the controller no longer uses its memory (4.6.4).
+    pub(super) const fn disable_slot(slot: u8) -> Self {
+        Self::new(DISABLE_SLOT, 0).of_slot(slot)
+    }
+
+    /// Gives a device its address (4.6.5), with the input context at `input`.
+    pub(super) const fn address(slot: u8, input: u64) -> Self {
+        Self::new(ADDRESS_DEVICE, input).of_slot(slot)
+    }
+
+    /// Adds and drops endpoints (4.6.6).
+    pub(super) const fn configure(slot: u8, input: u64) -> Self {
+        Self::new(CONFIGURE_ENDPOINT, input).of_slot(slot)
+    }
+
+    /// Drops all endpoints but endpoint 0.
+    pub(super) const fn deconfigure(slot: u8) -> Self {
+        Self::new(CONFIGURE_ENDPOINT, 0).of_slot(slot).with(DROP_ALL)
+    }
+
+    /// Changes the packets of endpoint 0 (4.6.7).
+    pub(super) const fn evaluate(slot: u8, input: u64) -> Self {
+        Self::new(EVALUATE_CONTEXT, input).of_slot(slot)
+    }
+
+    /// Takes a halted endpoint to where it is stopped (4.6.8).
+    pub(super) const fn reset_endpoint(slot: u8, index: u8) -> Self {
+        Self::new(RESET_ENDPOINT, 0).of_endpoint(slot, index)
+    }
+
+    /// Stops a running endpoint (4.6.9).
+    pub(super) const fn stop_endpoint(slot: u8, index: u8) -> Self {
+        Self::new(STOP_ENDPOINT, 0).of_endpoint(slot, index)
+    }
+
+    /// Has a stopped endpoint go on at `position`, which has the cycle state in bit 0
+    /// (4.6.10).
+    pub(super) const fn set_dequeue(slot: u8, index: u8, position: u64) -> Self {
+        Self::new(SET_DEQUEUE, position).of_endpoint(slot, index)
+    }
 }
 
 /// How a command ended.
@@ -186,20 +311,38 @@ enum Pending {
     Done(Completion),
 }
 
-struct State {
+pub(super) struct State {
     commands: CommandRing,
     events: EventRing,
     pending: Pending,
+    pub hub: Hub,
+    pub devices: Box<[Device]>,
+    pub pipes: Box<[Pipe]>,
+    pub counts: Counts,
+    pub failure: Option<&'static str>,
+    pub is_cut_off: bool,
 
-    /// The USB 2 ports that have to be looked at.
-    changed: PortSet,
-    counts: Counts,
-    failure: Option<&'static str>,
-    is_cut_off: bool,
+    /// Who has to be woken once `state` is released.
+    pub wakes: Wakes,
 
     /// The commands given up since the last completion that was matched.
     given_up: usize,
 }
+
+/// Who sleeps for what has happened: a bit for each device whose control transfer is over,
+/// and for each open endpoint, and whether the reader of the hub's changes does.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Wakes {
+    pub devices: u32,
+    pub pipes: u32,
+    pub hub: bool,
+}
+
+impl Wakes {
+    const ALL: Self = Self { devices: !0, pipes: !0, hub: true };
+}
+
+const _: () = assert!(DEVICES <= 32 && PIPES <= 32);
 
 /// Where the registers are that are not the capability registers.
 #[derive(Clone, Copy)]
@@ -307,22 +450,27 @@ fn write_segment_table(regs: &impl Registers, runtime: usize, address: u64, posi
 
 /// One controller, which runs.
 pub struct Controller<H> {
-    host: H,
-    memory: Shared,
-    capabilities: Capabilities,
+    pub(super) host: H,
+    pub(super) memory: Shared,
+    pub(super) capabilities: Capabilities,
     spaces: Spaces,
-    limits: Limits,
+    pub(super) limits: Limits,
 
     /// The ports that speak USB 2.  The others are left alone.
-    usb2_ports: PortSet,
+    pub(super) usb2_ports: PortSet,
 
     /// The reserved bits of IMAN, which a write has to keep.
     iman_kept: u32,
-    turn: QLock<()>,
-    state: IrqLock<State>,
+    pub(super) turn: QLock<()>,
+    pub(super) state: IrqLock<State>,
 
     /// Where the process that has the turn sleeps.
-    done: Rendez,
+    pub(super) done: Rendez,
+
+    /// The locks and sleep points of the devices, the open endpoints and the root hub.
+    pub(super) gates: Box<[Gate]>,
+    pub(super) turns: Box<[Turn]>,
+    pub(super) hub_gate: HubGate,
 }
 
 impl<H: Host> Controller<H> {
@@ -388,7 +536,10 @@ impl<H: Host> Controller<H> {
             commands,
             events,
             pending: Pending::None,
-            changed: usb2_ports,
+            hub: Hub::new(),
+            devices: (0..DEVICES).map(|_| Device::new()).collect(),
+            pipes: (0..PIPES).map(|_| Pipe::new()).collect(),
+            wakes: Wakes::default(),
             counts: Counts::default(),
             failure: None,
             is_cut_off: false,
@@ -405,6 +556,9 @@ impl<H: Host> Controller<H> {
             turn: QLock::new(()),
             state: IrqLock::new("xhci", state),
             done: Rendez::new(),
+            gates: (0..DEVICES).map(|_| Gate::new()).collect(),
+            turns: (0..PIPES).map(|_| Turn::new()).collect(),
+            hub_gate: HubGate::new(),
         };
         controller.power_ports();
         Ok(controller)
@@ -444,21 +598,25 @@ impl<H: Host> Controller<H> {
         self.state.with_leaf(|state| state.is_cut_off)
     }
 
-    fn is_usb2(&self, port: u8) -> bool {
+    pub(super) fn is_usb2(&self, port: u8) -> bool {
         self.usb2_ports[usize::from(port / 32)] & 1 << (port % 32) != 0
     }
 
-    /// The lowest USB 2 port that has changed since this last gave it.  After the start
-    /// that is each of them once, as a controller may not tell of what was plugged in
-    /// before.  What has changed its PORTSC says, and no more changes of the port are told
-    /// until the bits there that say so are cleared (4.19.2).
-    pub fn take_port_change(&self) -> Option<u8> {
-        self.state.with_leaf(|state| {
-            let (n, bits) = (0..).zip(&mut state.changed).find(|(_, bits)| **bits != 0)?;
-            let bit = bits.trailing_zeros();
-            *bits &= !(1 << bit);
-            Some((32 * n + bit) as u8)
-        })
+    /// Where the PORTSC of `port` is, which must be one that the controller has.
+    pub(super) fn portsc(&self, port: u8) -> usize {
+        self.spaces.operational + portsc(port)
+    }
+
+    /// Tell the controller that an endpoint has something to do (5.6).
+    pub(super) fn ring_doorbell(&self, slot: u8, index: u8) {
+        self.host.barrier();
+        let reg = self.spaces.doorbells + size_of::<u32>() * usize::from(slot);
+        self.host.write32(reg, index.into());
+    }
+
+    /// Put the address of a slot's device context where the controller finds it, or 0.
+    pub(super) fn set_context(&self, slot: u8, address: u64) {
+        self.memory.write(CONTEXTS + ADDRESS_LEN * usize::from(slot), address);
     }
 
     /// Take the controller's interrupt.  One for nothing does no harm.
@@ -470,13 +628,31 @@ impl<H: Host> Controller<H> {
         self.tell(has_failed);
     }
 
-    /// Wake the process that waits, and cut off a controller that `has_failed` just now.
-    fn tell(&self, has_failed: bool) {
+    /// Wake those who wait for what has happened, and cut off a controller that
+    /// `has_failed` just now.  Then all are woken, after it is known whether memory can be
+    /// given back.
+    pub(super) fn tell(&self, has_failed: bool) {
         if has_failed {
             let is_cut_off = self.host.cut_off();
-            self.state.with_leaf(|state| state.is_cut_off = is_cut_off);
+            self.state.with_leaf(|state| {
+                state.is_cut_off = is_cut_off;
+                state.lose_all();
+                state.hub.has_gone_devices = true;
+                state.wakes = Wakes::ALL;
+            });
         }
         self.done.wakeup();
+        let wakes = self.state.with_leaf(|state| core::mem::take(&mut state.wakes));
+        let is_in = |set: u32, n: usize| set & 1 << n != 0;
+        for (_, gate) in (0..).zip(&self.gates).filter(|(n, _)| is_in(wakes.devices, *n)) {
+            gate.done.wakeup();
+        }
+        for (_, turn) in (0..).zip(&self.turns).filter(|(n, _)| is_in(wakes.pipes, *n)) {
+            turn.ready.wakeup();
+        }
+        if wakes.hub {
+            self.hub_gate.changed.wakeup();
+        }
     }
 
     /// Note that the controller, which hadn't failed before, has failed now.
@@ -548,14 +724,25 @@ impl<H: Host> Controller<H> {
             PORT_STATUS_CHANGE => {
                 let port = (event.parameter >> 24) as u8;
                 if self.is_usb2(port) {
-                    state.changed[usize::from(port / 32)] |= 1 << (port % 32);
+                    self.look_at_port(state, port);
                 } else if port == 0 || port > self.capabilities.ports {
                     state.counts.dropped += 1;
                 }
             }
             HOST_CONTROLLER if code == RING_FULL => {
                 state.counts.full += 1;
-                state.changed = self.usb2_ports;
+                self.look_at_ports(state);
+            }
+            TRANSFER => {
+                let (slot, index) = ((event.control >> 24) as u8, (event.control >> 16) as u8);
+                let ended = device::Ended {
+                    address: event.parameter,
+                    code,
+                    left: (event.status & 0xff_ffff) as usize,
+                };
+                if !state.end_transfer(slot, index & 0x1f, ended) {
+                    state.counts.dropped += 1;
+                }
             }
             _ => state.counts.dropped += 1,
         }
@@ -565,7 +752,7 @@ impl<H: Host> Controller<H> {
     /// the controller has failed, or didn't finish the command in time; then it isn't
     /// known whether the command had an effect.  A process has to run.
     pub fn command(&self, command: Command) -> Result<Completion> {
-        self.turn.with(|_| self.run(command))
+        self.turn.with(|_| self.run(command, self.limits.command_ms))
     }
 
     /// Do `count` commands that do nothing, and check that an interrupt came for each.
@@ -581,7 +768,7 @@ impl<H: Host> Controller<H> {
         self.turn.with(|_| {
             for _ in 0..count {
                 let before = self.counts().interrupts;
-                if self.run(Command::NO_OP)?.code != SUCCESS {
+                if self.run(Command::NO_OP, self.limits.command_ms)?.code != SUCCESS {
                     return Err("the usb controller refuses a command that does nothing");
                 }
                 let has_come = || self.counts().interrupts != before;
@@ -593,8 +780,9 @@ impl<H: Host> Controller<H> {
         })
     }
 
-    /// Do as [`Controller::command`] does, with the turn taken.
-    fn run(&self, command: Command) -> Result<Completion> {
+    /// Do as [`Controller::command`] does, with the turn taken, and with a limit of
+    /// `limit_ms`.
+    pub(super) fn run(&self, command: Command, limit_ms: u64) -> Result<Completion> {
         self.state.with_leaf(|state| {
             if let Some(why) = state.failure {
                 return Err(why);
@@ -607,7 +795,7 @@ impl<H: Host> Controller<H> {
         })?;
         let is_over =
             |state: &State| state.failure.is_some() || matches!(state.pending, Pending::Done(_));
-        if !self.sleep_until(self.limits.command_ms, is_over) {
+        if !self.sleep_until(&self.done, limit_ms, is_over) {
             self.abort();
         }
         let (pending, failure) = self.state.with_leaf(|state| {
@@ -618,26 +806,34 @@ impl<H: Host> Controller<H> {
             Pending::Done(completion) if completion.slot <= self.capabilities.slots => {
                 Ok(completion)
             }
-            Pending::Done(_) => Err("the usb controller names a slot that it doesn't have"),
+            Pending::Done(_) => Err(ERR_SLOT),
             _ => Err(failure.unwrap_or(ERR_TIMEOUT)),
         }
     }
 
-    /// Sleep until `is_over`, and look at the controller every [`LOOK_MS`] meanwhile.
-    /// Returns false if that takes more than `limit_ms`.
-    fn sleep_until(&self, limit_ms: u64, is_over: impl Fn(&State) -> bool) -> bool {
+    /// Sleep at `point` until `is_over`, and look at the controller every [`LOOK_MS`]
+    /// meanwhile.  Returns false if that takes more than `limit_ms`.
+    pub(super) fn sleep_until(
+        &self,
+        point: &Rendez,
+        limit_ms: u64,
+        is_over: impl Fn(&State) -> bool,
+    ) -> bool {
         let is_over = || self.state.with_leaf(|state| is_over(state));
-        for _ in 0..limit_ms.div_ceil(LOOK_MS) {
-            if self.done.tsleep(is_over, LOOK_MS) {
+        let mut left_ms = limit_ms;
+        while left_ms > 0 {
+            let ms = left_ms.min(LOOK_MS);
+            if point.tsleep(is_over, ms) {
                 return true;
             }
             self.look_late();
+            left_ms -= ms;
         }
         is_over()
     }
 
     /// Look for what no interrupt has told of.
-    fn look_late(&self) {
+    pub(super) fn look_late(&self) {
         let has_failed = self.state.with_leaf(|state| {
             let was_posted = matches!(state.pending, Pending::Posted(_));
             let has_failed = self.look(state);
@@ -660,7 +856,7 @@ impl<H: Host> Controller<H> {
         write64(&self.host, crcr, CRCR_ABORT.into());
         let has_stopped =
             |state: &State| state.failure.is_some() || self.host.read32(crcr) & CRCR_RUNNING == 0;
-        let is_over = self.sleep_until(self.limits.abort_ms, has_stopped);
+        let is_over = self.sleep_until(&self.done, self.limits.abort_ms, has_stopped);
         self.look_late();
         let has_failed = self.state.with_leaf(|state| {
             if state.failure.is_some() {
