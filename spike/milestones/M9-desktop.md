@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 is written, T15a under way. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 and T15a written and reviewed. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -183,6 +183,17 @@ Host tests for each, and a test script in place of `winmenu`, which T15b writes.
 
 T14 and T15a both change `lib/winfs/src/server.rs`: each puts what is its own in a module of its own, and T14 merges first.
 
+**T15b. The menus.** `user/menu`: `menu item ...` opens a popup with `window -m`'s spec, as large as its items need, draws them with `Pixels` and `lib/font`, shows the one under the mouse, and prints the one
+that the button is let go on. Let go beside it, or the window gone, it prints nothing and ends well. **A button let go before the items were on the screen chooses nothing**: the menu then stays, and a click chooses. So a quick
+click never picks what nobody has seen. An item may hold blanks and any byte; too many for the screen are cut, and that is said on descriptor 2. It is in `CORE` in `xtask/src/main.rs`.
+`user/archive/rc/bin/winmenu`: New (`sweep`, then `window -r ... &`), Move, Delete, Hide, and the hidden windows, which come back by their number and not by a name that may be there twice. Each asks with `pick` where it needs a window. An
+answer that is empty does nothing. The scripts end when they have done it, and leave no process. Checks: the program's logic on the host; each entry by QEMU's mouse in `desktop-check.sh`, with a screenshot; the time from the press to
+the menu in parts (fork, read, window, first picture) is printed and not checked, for S-61.
+
+**T16. Startup.** As designed under "Startup", on top of M15-T1, which gave `init` `add_disk` and the root `/lib`: the boot argument `windows`, the profile's two lines, `wsys -i winstart`, `winstart`. `window` returns once its window is there and its
+command runs, as Plan 9's does, and with `-w` waits as today, for the checks. `halt` in a window ends the machine as it does in the first shell: all processes ended, disks unmounted, no memory lost. The serial shell stays, and works when `wsys` could not
+start, has ended or was killed. Without a screen the boot goes on. With a card `wsys` is on the card, so it is started after that is mounted. The gate's checks that need the whole screen start with `windows=no`; `desktop-check.sh` starts without it.
+
 ## Not in this part
 
 - Changing text that a program wrote, or that is not at the end: M10's editor needs that, and brings it here.
@@ -220,6 +231,17 @@ a shell in the first window meanwhile; quits Doom and has the shell again. Doom 
   screenshot and the files of the windows say what came of it. It waits for states, never for a time.
 - Doom in a window is an option of `spike/doom-check.sh`, as its data is not in the gate.
 - Opus implements, another Opus agent reviews. T12 and the processes of T13 get stress runs.
+
+## To try on the Pi
+
+What waits for Graham and the board, to be done in one go:
+
+- The pointer: is it large enough at 1920x1080, does it lag, is a middle button there and easy to press?
+- A shell in a window: typing, ^C, the wheel, a program that prints without end while a window is moved.
+- The menu on the right button: does it come at once? The parts of its time are printed there (S-61).
+- Starting into windows, New, Move, Delete, Hide and back, and `halt` in a window.
+- Doom in a window with sound, two of them, one deleted. `audiostat` before and after.
+- 11 boots and `selftest crowd`, as for M8.
 
 ## Risks
 

@@ -723,7 +723,8 @@ fn threads_switch_many_processes() {
 /// Every CPU is a thread that waits, when it finds nothing to run, until it is called, as one that
 /// idles does with no tick coming.  The processes hand a few pieces of work around, fewer than
 /// there are CPUs, and one without any sleeps until another gives it some.  So some CPU idles
-/// most of the time, and a wake that is lost stops them all.
+/// most of the time, and a wake that is lost stops them all.  Each thread lets the others go on
+/// while it has a process, or on a host with much to do one could do all the work.
 #[test]
 fn threads_idle_until_they_are_called() {
     const PROCS: usize = 6;
@@ -748,6 +749,7 @@ fn threads_idle_until_they_are_called() {
         if is_asleep {
             return sched();
         }
+        std::thread::yield_now();
         let next = (pid + cpu + done.fetch_add(1, Ordering::Relaxed)) % PROCS + 1;
         with_table(|table| {
             WORK[pid - 1].fetch_sub(1, Ordering::Relaxed);

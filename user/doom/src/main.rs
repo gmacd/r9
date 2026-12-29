@@ -1,6 +1,6 @@
 //! Doom: the C of doomgeneric, and here what it asks of its platform.
 //!
-//! `doom [option ...]` plays the first game in `/boot/lib`, or the one after `-iwad`.  The options
+//! `doom [option ...]` plays the first game in `/lib`, or the one after `-iwad`.  The options
 //! are the game's.  Its saved games, and the demos that it records, are in
 //! `$home/lib/doom`.  It has the screen to itself, or a window.
 
@@ -28,7 +28,7 @@ mod sound;
 use keyboard::Queue;
 
 /// Where the games are.
-const GAMES: &str = "/boot/lib";
+const GAMES: &str = "/lib";
 
 unsafe extern "C" {
     static mut DG_ScreenBuffer: *mut u32;
