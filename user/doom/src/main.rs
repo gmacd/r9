@@ -28,7 +28,7 @@ const HEIGHT: usize = 200;
 const GAMES: &str = "/boot/lib";
 
 unsafe extern "C" {
-    static DG_ScreenBuffer: *const u32;
+    static mut DG_ScreenBuffer: *mut u32;
     fn doomgeneric_Create(argc: c_int, argv: *mut *mut c_char);
     fn doomgeneric_Tick();
 }

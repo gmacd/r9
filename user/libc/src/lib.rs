@@ -46,9 +46,10 @@ pub fn arguments<A: AsRef<str>>(args: impl Iterator<Item = A>) -> (c_int, *mut *
     (argc, argv.leak().as_mut_ptr())
 }
 
-/// End the program.  Its status is empty, which is success, for 0, and otherwise the number.
+/// End the program, with its files written.  Its status is empty, which is success, for 0, and otherwise the number.
 #[unsafe(no_mangle)]
 pub extern "C" fn exit(status: c_int) -> ! {
+    stream::flush_all();
     match status {
         0 => libr9::exits(""),
         _ => libr9::exits(&format!("{status}")),
@@ -83,7 +84,8 @@ impl cformat::Args for Passed<'_, '_> {
         // SAFETY: as for `int`.
         let text = unsafe { self.0.next_arg::<*const u8>() };
         if text.is_null() {
-            return b"(null)";
+            // As other C libraries do, which never print a part of it.
+            return if limit.is_none_or(|limit| limit >= 6) { b"(null)" } else { b"" };
         }
         let mut len = 0;
         // SAFETY: the string has a zero byte, or at least `limit` bytes.

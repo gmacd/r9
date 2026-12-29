@@ -13,7 +13,9 @@ args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine") || exit 1
 log=$(mktemp)
 fifo=$(mktemp -u)
 mkfifo "$fifo" || exit 1
-trap 'rm -f "$log" "$fifo"' EXIT
+pid=
+trap 'rm -f "$log" "$fifo"; [ -z "$pid" ] || kill "$pid" 2>/dev/null' EXIT
+trap 'exit 1' INT TERM
 # shellcheck disable=SC2086
 qemu-system-aarch64 $args -display none -monitor none \
     -kernel target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz <"$fifo" >"$log" 2>&1 &
@@ -27,11 +29,13 @@ while [ $i -lt $((${DOOM_TIMEOUT:-180} * 5)) ]; do
         typed=1
     fi
     if grep -q -e "gametics in" -e "panic" "$log"; then break; fi
+    kill -0 $pid 2>/dev/null || break
     sleep 0.2
     i=$((i + 1))
 done
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
+pid=
 exec 3>&-
 if grep "timed 5026 gametics" "$log"; then
     echo "doom-check $machine: ok"
