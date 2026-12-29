@@ -7,7 +7,6 @@ use alloc::{format, string::String, vec, vec::Vec};
 use super::harness::{expect, read_file};
 use super::interrupt::{falls_asleep, wait_asleep};
 use super::notes::{child, collect, wait_status};
-use super::write_ctl;
 use ::usb::{Configuration, Device, HubDescriptor, PortFeature, PortStatus, Setup, Speed, changes};
 use libr9::File;
 
@@ -100,7 +99,8 @@ pub fn check_unplugs() {
     libr9::println!("usb: {UNPLUGS} unplugs ok");
 }
 
-/// End `usbd`, and let its devices go, so that the checks can have them.
+/// End `usbd`, and let its devices go, so that the checks can have them.  One of its processes
+/// may end by itself before it is killed.
 pub fn stop_driver() {
     let find = || {
         let all = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
@@ -110,7 +110,8 @@ pub fn stop_driver() {
         && !drivers.is_empty()
     {
         for driver in drivers {
-            let _ = write_ctl(driver.pid, b"kill");
+            let ctl = File::open(&format!("/proc/{}/ctl", driver.pid), libr9::OWRITE);
+            let _ = ctl.and_then(|ctl| ctl.write(b"kill"));
         }
         libr9::sleep(10);
     }
