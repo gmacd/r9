@@ -12,6 +12,7 @@ use port::devaudio::{AUDIO, Frame, Output};
 use port::fdt::DeviceTree;
 use port::iec60958::{BLOCK_FRAMES, Encoder};
 use port::mcslock::IrqLock;
+use port::mem::PAGE_SIZE_4K;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
 use port::once::Once;
 
@@ -253,7 +254,7 @@ impl Sound {
         let intid = gic::intid_from_dt(dt, node, 0)?;
 
         let fifo = map_device_register(fifo_range, vm::PageSize::Page4K)?;
-        let pages = pagealloc::allocate_physrange(MEMORY_LEN, PhysAddr::new(1 << 32))
+        let pages = pagealloc::allocate_physrange(MEMORY_LEN, PAGE_SIZE_4K, PhysAddr::new(1 << 32))
             .map_err(|_| "there is not enough memory")?;
         let memory = deviceutil::map_uncached(pages)?;
         deviceutil::clean_and_invalidate(memory);

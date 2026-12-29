@@ -225,10 +225,12 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
     }
 
     /// Allocate `count` pages that follow each other, the lowest that are free,
-    /// and return the address of the first.  All of them are below `limit`.
+    /// and return the address of the first, which is a multiple of `align`.  All of
+    /// them are below `limit`.
     pub fn allocate_run(
         &mut self,
         count: usize,
+        align: u64,
         limit: PhysAddr,
     ) -> Result<PhysAddr, PageAllocError> {
         let end = limit.min(self.end).max(self.start).addr();
@@ -236,7 +238,10 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         let pages_per_bitmap = BITMAP_SIZE_BYTES * 8;
         let mut free = 0;
         for page in 0..pages {
-            if self.bitmaps[page / pages_per_bitmap].get(page % pages_per_bitmap) {
+            let address = self.start + (page * self.page_size) as u64;
+            if self.bitmaps[page / pages_per_bitmap].get(page % pages_per_bitmap)
+                || free == 0 && !address.is_multiple_of(align)
+            {
                 free = 0;
                 continue;
             }
@@ -666,20 +671,43 @@ mod tests {
         alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), used.into_iter())?;
         let limit = PhysAddr::new(0x180);
 
-        assert_eq!(alloc.allocate_run(3, limit)?, PhysAddr::new(0x10c));
+        assert_eq!(alloc.allocate_run(3, 4, limit)?, PhysAddr::new(0x10c));
         assert_eq!(alloc.bytes(), [0xfc, 0x00, 0x00, 0x00]);
-        assert_eq!(alloc.allocate_run(12, PhysAddr::new(0x14f)), Err(PageAllocError::OutOfSpace));
-        assert_eq!(alloc.allocate_run(12, PhysAddr::new(0x150))?, PhysAddr::new(0x120));
+        assert_eq!(
+            alloc.allocate_run(12, 4, PhysAddr::new(0x14f)),
+            Err(PageAllocError::OutOfSpace)
+        );
+        assert_eq!(alloc.allocate_run(12, 4, PhysAddr::new(0x150))?, PhysAddr::new(0x120));
         assert_eq!(alloc.bytes(), [0xfc, 0xff, 0x0f, 0x00]);
-        assert_eq!(alloc.allocate_run(13, limit), Err(PageAllocError::OutOfSpace));
-        assert_eq!(alloc.allocate_run(1, PhysAddr::new(0x80)), Err(PageAllocError::OutOfSpace));
-        assert_eq!(alloc.allocate_run(0, limit), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(13, 4, limit), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(1, 4, PhysAddr::new(0x80)), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(0, 4, limit), Err(PageAllocError::OutOfSpace));
         assert_eq!(alloc.allocate()?, PhysAddr::new(0x100));
 
         for page in 0..12 {
             alloc.deallocate(PhysAddr::new(0x120 + 4 * page))?;
         }
-        assert_eq!(alloc.allocate_run(24, PhysAddr::new(u64::MAX))?, PhysAddr::new(0x120));
+        assert_eq!(alloc.allocate_run(24, 4, PhysAddr::new(u64::MAX))?, PhysAddr::new(0x120));
+        Ok(())
+    }
+
+    /// The addresses are aligned, not the places in the bitmap, and a run that breaks
+    /// off starts again at the next multiple.  There are 30 pages of 4 bytes from 0x108
+    /// on, of which the one at 0x124 is in use.
+    #[test]
+    fn a_run_starts_at_a_multiple_of_its_alignment() -> Result<(), PageAllocError> {
+        let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
+        let ram = PhysRange::with_end(0x108, 0x180);
+        let used = PhysRange::with_len(0x124, 4);
+        alloc.free_unused_ranges([ram].into_iter(), core::iter::empty(), [used].into_iter())?;
+        let limit = PhysAddr::new(u64::MAX);
+
+        assert_eq!(alloc.allocate_run(3, 0x10, limit)?, PhysAddr::new(0x110));
+        assert_eq!(alloc.allocate_run(2, 0x20, limit)?, PhysAddr::new(0x140));
+        assert_eq!(alloc.allocate_run(1, 0x20, limit)?, PhysAddr::new(0x120));
+        assert_eq!(alloc.allocate_run(8, 0x20, limit)?, PhysAddr::new(0x160));
+        assert_eq!(alloc.allocate_run(1, 0x20, limit), Err(PageAllocError::OutOfSpace));
+        assert_eq!(alloc.allocate_run(1, 4, limit)?, PhysAddr::new(0x108));
         Ok(())
     }
 

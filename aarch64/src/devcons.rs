@@ -103,13 +103,15 @@ impl ConsoleUart {
 }
 
 /// Reset the machine, because the reset keys were typed.  `cargo xtask netboot
-/// --reboot` looks for the first message.
+/// --reboot` looks for the first message.  The kernel may hang, so nothing here takes a
+/// lock but the console's own.
 fn reset() {
     if !crate::psci::present() {
         println!("console: can't reset: no psci");
         return;
     }
     println!("console: resetting");
+    crate::usb::stop(crate::usb::End::Now);
     if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
         uart.flush();
     }
@@ -223,15 +225,15 @@ pub fn start(dt: &DeviceTree) {
 
 /// Start the input of a console UART behind RP1, from its receive interrupt if
 /// that passes a self-test, else by polling.  IRQ must be unmasked and the timer
-/// running.
-pub fn start_behind_rp1(dt: &DeviceTree, rp1: Option<pcie::Rp1>) {
-    let (Some(uart), Some(rp1)) = (CONSOLE.get(), rp1) else {
+/// running, and [`rp1::init`] comes first.
+pub fn start_behind_rp1(dt: &DeviceTree) {
+    let Some(uart) = CONSOLE.get() else {
         return;
     };
     if !console::is_behind_pci(dt, &uart.node()) {
         return;
     }
-    match enable_rp1_interrupt(dt, uart, rp1) {
+    match enable_rp1_interrupt(dt, uart) {
         Ok(()) => println!("rp1: interrupt self-test ok"),
         Err(msg) => poll(msg),
     }
@@ -240,11 +242,11 @@ pub fn start_behind_rp1(dt: &DeviceTree, rp1: Option<pcie::Rp1>) {
 /// Have the console UART's receive interrupt reach [`rx_interrupt`] through RP1.
 /// After an error the UART's interrupts are still masked, and so is its source
 /// in RP1.
-fn enable_rp1_interrupt(dt: &DeviceTree, uart: &ConsoleUart, rp1: pcie::Rp1) -> Result<()> {
+fn enable_rp1_interrupt(dt: &DeviceTree, uart: &ConsoleUart) -> Result<()> {
     let source = rp1::source_from_dt(dt, uart.node())?;
-    rp1::init(dt, rp1)?;
-    rp1::enable(source, rx_interrupt)?;
-    rp1::selftest(source)?;
+    rp1::INTERRUPTS.attach(source, rx_interrupt)?;
+    rp1::INTERRUPTS.unmask(source.number)?;
+    rp1::INTERRUPTS.selftest(source, &timer::wait_for)?;
     uart.enable_receive_interrupt();
     Ok(())
 }

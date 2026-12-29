@@ -29,7 +29,7 @@
 //!
 //! | Message | At | What it does |
 //! |---|---|---|
-//! | `newdev full 2` | a root hub | gives the device at port 2 an address, and makes its endpoint 0; if it fails, the port has to be reset again |
+//! | `newdev full 2` | a root hub | gives the device at port 2 an address, and makes its endpoint 0; if it fails, the port has to be reset again, but not after `file is in use`: the device that was added there works, and a reset would let it go |
 //! | `new 1 intr r` | endpoint 0 | makes endpoint 1, or makes it anew; `w` for one that takes |
 //! | `info text` | endpoint 0 | keeps up to 64 bytes for the second line, none a control character; `info` alone, without a blank after it, is refused |
 //! | `detach` | any but a root hub's | lets the whole device go and has the controller disable its port |

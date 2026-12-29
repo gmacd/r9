@@ -9,7 +9,8 @@
 # Passes when every line of spike/boot-expect/<machine>.txt appears, in order,
 # and no panic is printed, within the time limit.  The lines have the escapes of
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
-# that must not appear between the line before it and the one after it.
+# that must not appear between the line before it and the one after it, and one that starts
+# with "!!" is a text that must not appear at all.
 # If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
 # a text to wait for on the console, a "|", and the keys to type once it has
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
@@ -110,7 +111,8 @@ else
 fi
 
 input="$root/spike/boot-expect/$machine.in"
-fifo=$(mktemp -u)
+# In a directory of its own, so that a grep over /tmp/* does not read the keys.
+fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
 if [ "$machine" = virt ]; then
@@ -173,7 +175,7 @@ if [ -n "$followers" ]; then
     wait $followers 2>/dev/null
     exec 4>&- 5>&-
 fi
-rm -f "$fifo" "$fifo.in" "$fifo.out" "$fifo.log"
+rm -r "${fifo%/*}"
 
 status=0
 if grep -q -i "panic" "$log"; then
@@ -186,6 +188,11 @@ while IFS= read -r want || [ -n "$want" ]; do
     [ -z "$want" ] && continue
     want=$(printf '%b' "$want")
     case "$want" in
+    !!*)
+        if grep -qF -e "${want#!!}" "$log"; then
+            echo "boot-check $machine: must not appear: ${want#!!}"; status=1; break
+        fi
+        continue ;;
     !*)
         absent=${want#!}; continue ;;
     esac

@@ -20,7 +20,7 @@ use crate::mem::{PhysAddr, VirtRange};
 use crate::proc::tests::{pop_ready, set_running};
 use crate::proc::{Pid, State, kproc, lock_for_test, reset_for_test, with_table};
 use crate::sleep::timer_tick;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where the registers of the model are.
 const LEN: usize = 0x3000;
@@ -152,6 +152,9 @@ impl Drop for Memory {
 struct Device {
     inner: Mutex<Inner>,
     memory: Memory,
+
+    /// How much of the memory the driver has been given.  The rest is out of bounds.
+    given: AtomicUsize,
 }
 
 impl Device {
@@ -178,7 +181,7 @@ impl Device {
         assert!(!memory.0.is_null());
         // SAFETY: the memory was just allocated with this size.
         unsafe { memory.0.write_bytes(0xa5, MEMORY_LEN) };
-        Arc::new(Device { inner: Mutex::new(inner), memory })
+        Arc::new(Device { inner: Mutex::new(inner), memory, given: AtomicUsize::new(0) })
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -189,6 +192,7 @@ impl Device {
         assert!(len <= MEMORY_LEN, "the driver wants more memory than there is");
         let start = self.memory.0.expose_provenance();
         let physical = PhysAddr::new(self.inner().address(start, 0));
+        self.given.store(len, Ordering::Relaxed);
         // SAFETY: the device keeps the memory for as long as the driver has the device.
         unsafe { Shared::new(VirtRange::with_len(start, len), physical) }
     }
@@ -197,7 +201,7 @@ impl Device {
     fn at(&self, inner: &Inner, address: u64) -> *mut u32 {
         let start = inner.address(self.memory.0.addr(), 0);
         let offset = address.checked_sub(start).expect("an address below the memory") as usize;
-        assert!(offset + 4 <= self.memory.1, "an address above the memory");
+        assert!(offset + 4 <= self.given.load(Ordering::Relaxed), "an address above the memory");
         self.memory.0.wrapping_add(offset).cast()
     }
 
@@ -1314,6 +1318,26 @@ fn a_controller_is_cut_off_only_when_the_machine_says_so() {
         let result = during(&device, &driver, kill, || driver.command(Command::NO_OP));
         assert_eq!((result, was_called.get()), (Err(ERR_MEMORY), true));
         assert_eq!(driver.is_cut_off(), !stays_on);
+    }
+}
+
+/// The machine says so later, or while it is still being asked.
+#[test]
+fn a_controller_can_be_confirmed_to_be_cut_off_later() {
+    for is_at_once in [false, true] {
+        let (_guard, device, driver) = started(|inner| inner.stays_on = true);
+        driver.confirm_cut_off();
+        assert!(!driver.is_cut_off(), "it hasn't failed");
+        if is_at_once {
+            let its_driver = Arc::clone(&driver);
+            AT_CUT_OFF.set(Some(Box::new(move || its_driver.confirm_cut_off())));
+        }
+        device.kill(Death::MemoryError);
+        driver.interrupt();
+        assert_eq!(driver.is_cut_off(), is_at_once);
+        driver.confirm_cut_off();
+        assert!(driver.is_cut_off());
+        assert_eq!(driver.failure(), Some(ERR_MEMORY));
     }
 }
 

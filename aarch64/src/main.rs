@@ -189,8 +189,15 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     timer::selftest();
     screen::init(&dt);
-    usb::init(&dt, rp1.as_mut());
-    devcons::start_behind_rp1(&dt, rp1);
+    let usb_controllers = usb::init(&dt, rp1.as_mut());
+    if let Some(rp1) = rp1
+        && let Err(msg) = rp1::init(&dt, rp1)
+    {
+        println!("rp1: no interrupts, and no memory for its devices: {msg}");
+    }
+    devcons::start_behind_rp1(&dt);
+    rp1::selftest(&dt);
+    usb::start_in_rp1(&dt, usb_controllers);
     watchdog::start();
     rtc::init(&dt);
     virtio::init(&dt);
@@ -299,10 +306,13 @@ fn boot_init() {
     };
     if reason.as_str() != INIT_OK {
         println!("init died: {}", reason.as_str());
+        usb::let_all_go();
+        usb::stop(usb::End::Idle);
         return;
     }
     println!("init: exited: {}", reason.as_str());
     usb::check_all_let_go();
+    usb::stop(usb::End::Idle);
     assert_eq!(
         pagealloc::usage_bytes().0,
         start_used,

@@ -31,9 +31,9 @@ pub const HCCPARAMS1: usize = 0x10;
 
 /// Where the doorbells and the runtime registers are, in bits 31:2 and 31:5.
 const DBOFF: usize = 0x14;
-const RTSOFF: usize = 0x18;
+pub const RTSOFF: usize = 0x18;
 const DBOFF_RESERVED: u32 = 0b11;
-const RTSOFF_RESERVED: u32 = 0b1_1111;
+pub const RTSOFF_RESERVED: u32 = 0b1_1111;
 
 /// The least length of the capability registers.
 const MIN_CAPLENGTH: usize = 0x20;
@@ -43,8 +43,8 @@ pub const USBCMD: usize = 0x00;
 pub const USBSTS: usize = 0x04;
 pub const PAGESIZE: usize = 0x08;
 pub const CONFIG: usize = 0x38;
-const CRCR: usize = 0x18;
-const DCBAAP: usize = 0x30;
+pub const CRCR: usize = 0x18;
+pub const DCBAAP: usize = 0x30;
 
 /// USBCMD: runs the controller, and resets it, which clears the bit when it is
 /// done (5.4.1).
@@ -75,9 +75,9 @@ const CRCR_RUNNING: u32 = 1 << 3;
 /// start, and the end of them.
 const IMAN: usize = 0x20;
 const IMOD: usize = 0x24;
-const ERSTSZ: usize = 0x28;
-const ERSTBA: usize = 0x30;
-const ERDP: usize = 0x38;
+pub const ERSTSZ: usize = 0x28;
+pub const ERSTBA: usize = 0x30;
+pub const ERDP: usize = 0x38;
 const RUNTIME_LEN: usize = 0x40;
 
 /// IMAN: an interrupt is pending, which a 1 clears, and interrupts are enabled.
@@ -85,7 +85,7 @@ const IMAN_PENDING: u32 = 1 << 0;
 const IMAN_ENABLE: u32 = 1 << 1;
 
 /// ERSTSZ: the entries of the segment table.
-const ERSTSZ_SIZE: u32 = 0xffff;
+pub const ERSTSZ_SIZE: u32 = 0xffff;
 
 /// ERDP: no interrupt comes while this is set, and a 1 clears it.
 const ERDP_BUSY: u32 = 1 << 3;

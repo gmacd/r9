@@ -4,7 +4,7 @@
 use crate::{deviceutil, display, mailbox, pagealloc, ramfb};
 use port::Result;
 use port::fdt::DeviceTree;
-use port::mem::{PhysAddr, PhysRange, VirtRange};
+use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
 use port::screen::{Geometry, Screen, Second};
 
 #[cfg(not(test))]
@@ -36,7 +36,7 @@ fn from_firmware(dt: &DeviceTree) -> Result<Screen> {
     let mailbox::Framebuffer { geometry, memory } =
         mailbox::get_framebuffer().map_err(|_| "the firmware gave no framebuffer")?;
     geometry.check(&memory)?;
-    if pagealloc::is_memory(dt, &memory.round(port::mem::PAGE_SIZE_4K)) {
+    if pagealloc::is_memory(dt, &memory.round(PAGE_SIZE_4K)) {
         return Err("the framebuffer is in memory that r9 uses");
     }
     let pages = deviceutil::map_uncached(memory)?;
@@ -80,18 +80,7 @@ fn second(dt: &DeviceTree, screen: &Screen) -> Option<Second> {
 
 /// Allocate a black buffer of `len` bytes, and return where it is mapped and its pages.
 fn allocate(len: usize) -> Result<(VirtRange, PhysRange)> {
-    let memory = pagealloc::allocate_physrange(len, SECOND_BELOW)
-        .map_err(|_| "there is not enough memory in one piece")?;
-    let pages = match deviceutil::map_uncached(memory) {
-        Ok(pages) => pages,
-        Err(err) => {
-            for page in memory.step_by_rounded(port::mem::PAGE_SIZE_4K) {
-                let _ = pagealloc::free_physpage(page);
-            }
-            return Err(err);
-        }
-    };
-    deviceutil::clean_and_invalidate(pages);
+    let (pages, memory) = deviceutil::alloc_uncached(len, PAGE_SIZE_4K, SECOND_BELOW)?;
     let pixels = core::ptr::with_exposed_provenance_mut::<u32>(pages.start);
     // SAFETY: the pages were just mapped here for writing, nothing else uses them,
     // and they hold whole words.

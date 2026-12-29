@@ -1,3 +1,7 @@
+!!is told to stop
+!!given up
+!!is not served to programs
+!!doesn't halt for the end
 main9: started
 sound: over HDMI, port 0
 init: starting rc

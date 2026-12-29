@@ -160,6 +160,45 @@ fn devices_of_every_speed_get_an_address() {
     }
 }
 
+/// A controller like those of RP1, which has 64 slots, larger contexts and scratchpads, and is
+/// given addresses that aren't the CPU's.
+#[test]
+fn a_controller_like_rp1s_serves_a_keyboard() {
+    let machine = Machine::new(|inner| {
+        (inner.version, inner.params1) = (0x0110, 3 << 24 | 4 << 8 | 64);
+        (inner.params2, inner.cparams1) = (2 << 27, inner.cparams1 | 1 << 3 | 1 << 2);
+        (inner.reads_table_early, inner.keeps_pending) = (true, true);
+    });
+    machine.device.plug(2, keyboard());
+    assert_eq!(machine.run(|driver| session(driver, 2)), Ok(()));
+    machine.finish();
+}
+
+/// The machine doesn't want a controller that works.  Its devices are lost at once, a process
+/// that reads is woken with the reason, and memory is given back once the machine says so.
+#[test]
+fn a_controller_can_be_stopped_with_devices() {
+    let machine = Machine::new(|inner| inner.stays_on = true);
+    machine.device.plug(1, Gadget::new(FULL, 8));
+    let number = machine.attach(1).unwrap();
+    machine.open(number, keys(), 8).unwrap();
+    let driver = Arc::clone(&machine.driver);
+    let stop = move |now| {
+        if now == 50 {
+            driver.stop("not wanted");
+            driver.stop("again");
+        }
+    };
+    let result = machine.run_with(stop, |driver| read(driver, number, keys()));
+    assert_eq!(result, Err("not wanted"));
+    let inner = machine.device.inner();
+    assert_eq!((inner.cut_off, inner.usbcmd & 1), (1, 0));
+    drop(inner);
+    assert_eq!(machine.driver.usage().devices, 1);
+    machine.run(|driver| driver.confirm_cut_off());
+    assert_eq!(machine.driver.usage().devices, 0);
+}
+
 /// What a device says of itself may be nonsense.  Then it isn't added, its port is off, and
 /// a good one works there next.
 #[test]
@@ -864,10 +903,12 @@ fn a_controller_may_die_with_devices() {
                     assert_eq!(kept, 0, "{death:?} at {at}");
                     assert_eq!(machine.driver.usage().open_endpoints, 0);
                 } else if machine.driver.failure().is_some() {
-                    let slots = &machine.device.inner().bus.slots;
                     let has_memory = |slot: &&Slot| slot.state >= SlotState::Default;
-                    let held = slots.iter().filter(has_memory).count();
+                    let held = machine.device.inner().bus.slots.iter().filter(has_memory).count();
                     assert!(kept >= held, "{death:?} at {at}: memory in use was given back");
+                    machine.run(|driver| driver.confirm_cut_off());
+                    let usage = machine.driver.usage();
+                    assert_eq!((usage.devices, usage.open_endpoints), (0, 0), "{death:?} at {at}");
                 }
             }
         }
@@ -1214,6 +1255,10 @@ fn a_reset_waits_until_the_other_device_has_its_address() {
 /// The machine is only later certain that a dead controller doesn't use memory any more, or
 /// even earlier than the driver has asked.  Either way everything is given back, though nobody
 /// uses the controller any more.
+///
+/// The early call comes from within `cut_off`, where a machine may not make it.  It stands for
+/// a process on another CPU at that moment, and nothing waits for itself here only because the
+/// failure is found by a look from outside, with no gate and no turn taken.
 #[test]
 fn memory_goes_back_when_the_cut_off_is_confirmed() {
     for is_early in [false, true] {
@@ -1380,9 +1425,11 @@ fn an_unplug_is_told_once() {
 
 /// A device that doesn't take its address leaves a slot in the default state.  It is disabled
 /// at once, before another may be addressed, and again with the device if that was refused.
+/// It is never disabled again after that worked, as another device may have its number then.
 #[test]
 fn a_slot_without_an_address_is_disabled_at_once() {
     for refusals in [std::vec![], std::vec![(10, 19, false)]] {
+        let tries = 1 + refusals.len();
         let machine = Machine::new(|_| {});
         machine.device.plug(1, Gadget::new(FULL, 8));
         machine.device.with_gadget(1, |gadget| gadget.is_silent = true);
@@ -1390,6 +1437,8 @@ fn a_slot_without_an_address_is_disabled_at_once() {
         assert!(machine.attach(1).is_err());
         assert!(machine.device.inner().bus.refusals.is_empty());
         assert_eq!(machine.driver.usage().devices, 0, "it was tried only once");
+        let disabled = machine.device.inner().bus.log.iter().filter(|kind| **kind == 10).count();
+        assert_eq!(disabled, tries, "a slot was disabled that may be another's");
         machine.device.with_gadget(1, |gadget| gadget.is_silent = false);
         machine.attach(1).unwrap();
         machine.finish();
