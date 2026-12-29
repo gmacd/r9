@@ -119,7 +119,7 @@ frames late, up to 33 ms. The display chip could show it as a layer of its own; 
 **Resizing.** The window gets new memory. A program that holds the old goes on drawing there,
 and its next `flip` fails with `window resized`. `Pixels` then takes the window again and tells the
 program, which asks for the size. A program that ignores it keeps its old picture, at the top left. Doom
-works out its place again. Below 320x200 it shows black and plays on.
+works out its place again. Below 320x200 it shows black and plays on. Done: what a program sees of it is in `M9-windows.md`, the mouse in decisions 57 to 60.
 
 **Text.** The 10x20 font there is, Latin-1. The text wraps, and is laid out anew at a resize. Its
 last 256 KiB are kept. Its logic is a crate without system calls, `lib/wintext`, tested on the host.
@@ -242,6 +242,9 @@ What waits for Graham and the board, to be done in one go:
 - The menu on the right button: does it come at once? The parts of its time are printed there (S-61).
 - Starting into windows, New, Move, Delete, Hide and back, and `halt` in a window.
 - Doom in a window with sound, two of them, one deleted. `audiostat` before and after.
+- Resizing: by an edge and a corner with the left button, by Resize in the menu, and two clicks on the title and back. Is an edge easy to hit, and are
+  500 ms and less than 4 pixels right for the two clicks? The 4 pixels beside a border also take presses of the left and the middle button that are meant for the
+  picture of the window next to it: is that a nuisance? Doom while it is resized, and below 320x200.
 - 11 boots and `selftest crowd`, as for M8.
 
 Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:

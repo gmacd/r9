@@ -12,7 +12,8 @@
 //!   comes then is written over what is there.
 //! - Other control characters are left out.
 //!
-//! A row that is full goes on in the next.  The last [`KEPT`] characters are kept.  The view
+//! A row that is full goes on in the next, and when the window gets another size all rows are
+//! wrapped anew.  The last [`KEPT`] characters are kept.  The view
 //! follows the end of the text, until it is scrolled away from there.
 //!
 //! [`Text`] is that without the typing and the bytes: it wraps the rows, has the view, and
@@ -56,6 +57,11 @@ impl Terminal {
     pub fn new(width: usize, height: usize) -> Terminal {
         let text = Text::new(width / font::WIDTH, height / font::HEIGHT);
         Terminal { text, line: Line::new(), printed: Decoder::default() }
+    }
+
+    /// Have the window be of `width` by `height` pixels, and wrap the text anew.
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.text.resize(width / font::WIDTH, height / font::HEIGHT);
     }
 
     /// Print `bytes`, which are any at all.
