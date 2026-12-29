@@ -344,6 +344,8 @@ struct Model {
     mouse: u32,
     kbd: u32,
     is_popup: bool,
+    /// Its program has drawn a picture, without which a popup is not seen.
+    is_drawn: bool,
     /// What `mouse` and `kbd` are to give, one message after another.
     clicks: Vec<String>,
     keys: String,
@@ -462,7 +464,7 @@ impl Model {
     /// The pixel at `x`, `y` of the screen, if the window has one there.
     fn pixel(&self, x: i32, y: i32, is_current: bool) -> Option<u32> {
         let Rect { left, top, right, bottom } = self.rect;
-        if self.is_popup && !self.rect.has(x, y) {
+        if self.is_popup && (!self.is_drawn || !self.rect.has(x, y)) {
             return None;
         }
         if self.is_hidden || x < left - 2 || x >= right + 2 || y < top - 26 || y >= bottom + 2 {
@@ -551,6 +553,7 @@ fn new_model_of(client: &mut Client, random: &mut Random, is_popup: bool) -> Mod
         mouse,
         kbd,
         is_popup,
+        is_drawn: false,
         clicks: Vec::new(),
         keys: String::new(),
         place: (0, 0),
@@ -571,6 +574,7 @@ fn draw(client: &mut Client, model: &mut Model, random: &mut Random, tag: u16) -
         let offset = (start * PIXEL_LEN) as u64;
         client.call(&T::Write { fid: fb, offset, data: &data }).unwrap();
         model.shown[start..start + count].fill(color);
+        model.is_drawn = true;
         if random.below(3) == 0 {
             client.write(model.fbctl, "double").unwrap();
             model.double = true;
@@ -592,6 +596,7 @@ fn draw(client: &mut Client, model: &mut Model, random: &mut Random, tag: u16) -
         model.memory.borrow_mut()[at..at + PIXEL_LEN].copy_from_slice(&pixel.to_le_bytes());
     }
     model.hidden = core::mem::replace(&mut model.shown, next);
+    model.is_drawn = true;
     let flip = match random.below(3) {
         0 => "flip".into(),
         _ => format!("flip {left} {top} {across} {down}\n"),
@@ -636,6 +641,10 @@ fn let_go(client: &mut Client, model: &Model) {
 /// Make a popup of some size, which takes the mouse from the window that has it.
 fn add_popup(client: &mut Client, world: &mut World, random: &mut Random) {
     let mut model = new_model_of(client, random, true);
+    if random.below(2) == 0 {
+        client.write(model.fbctl, "double").unwrap();
+        model.double = true;
+    }
     let (width, height) = (model.rect.width(), model.rect.height());
     let (screen_width, screen_height) = (WIDTH as i32, HEIGHT as i32);
     let (x, y) = world.cursor.unwrap_or((screen_width / 2, screen_height / 2));
@@ -654,6 +663,24 @@ fn add_popup(client: &mut Client, world: &mut World, random: &mut Random) {
     world.models.push(model);
 }
 
+/// Close `fb` of `model` if it is open, and open it if not.
+fn open_or_close_fb(client: &mut Client, model: &mut Model) {
+    model.fb = match model.fb.take() {
+        Some(fb) => {
+            client.clunk(fb);
+            (model.double, model.is_drawn) = (false, false);
+            None
+        }
+        None => {
+            let fb = client.open(model.root, "fb", ORDWR).unwrap();
+            let path = client.get(model.root, "fbmem").unwrap();
+            let made: usize = path.trim_end().parse().unwrap();
+            model.memory = client.segments.made.borrow()[made].clone();
+            Some(fb)
+        }
+    };
+}
+
 /// Do something at random to one of the windows, or to how many there are.
 fn act(client: &mut Client, world: &mut World, random: &mut Random) {
     if random.below(2) == 0 {
@@ -666,6 +693,9 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
             let model = world.models.remove(at);
             world.holder.take_if(|holder| *holder == model.root);
             return let_go(client, &model);
+        }
+        Some(at) if random.below(12) == 0 => {
+            return open_or_close_fb(client, &mut world.models[at]);
         }
         _ => {}
     }
@@ -687,20 +717,7 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
             model.terminal.write(text.as_bytes());
         }
         10 => {
-            model.fb = match model.fb.take() {
-                Some(fb) => {
-                    client.clunk(fb);
-                    model.double = false;
-                    None
-                }
-                None => {
-                    let fb = client.open(root, "fb", ORDWR).unwrap();
-                    let path = client.get(root, "fbmem").unwrap();
-                    let made: usize = path.trim_end().parse().unwrap();
-                    model.memory = client.segments.made.borrow()[made].clone();
-                    Some(fb)
-                }
-            };
+            open_or_close_fb(client, model);
         }
         0 | 1 => {
             let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 80) as i32 - 60);
@@ -817,14 +834,18 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "1/label").unwrap(), "two words\n");
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
+    let mut paths = Vec::new();
     const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl";
-    for (path, wanted) in [("", "sweep pick hidden 1 2"), ("1", FILES)] {
+    for (path, wanted) in [("", "sweep pick drag hidden 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
         let mut rest = &data[..];
         let mut names = Vec::new();
         while !rest.is_empty() {
-            names.push(Stat::decode(rest).unwrap().name);
+            let stat = Stat::decode(rest).unwrap();
+            assert!(!paths.contains(&stat.qid.path), "{} has the qid of another", stat.name);
+            paths.push(stat.qid.path);
+            names.push(stat.name);
             rest = &rest[record_len(rest).unwrap()..];
         }
         assert_eq!(names.join(" "), wanted);

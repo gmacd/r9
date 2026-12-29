@@ -612,7 +612,8 @@ fn a_command_whose_outputs_are_held_can_be_killed() {
     user.sweep(Screen, "Kill left", false);
     assert_eq!((user.session.next_action(), user.session.next_action()), (kill(6), None));
     user.tell(id, &[Report::Gone]);
-    assert_eq!((user.said(Screen), user.errors().as_str()), (before, ""));
+    let said = "left: what it left behind may still run\n";
+    assert_eq!((user.said(Screen), user.errors().as_str()), (before, said));
     let id = user.run("both").id;
     user.tell(id, &[Report::Started(7)]);
     user.sweep(Screen, "Kill", false);

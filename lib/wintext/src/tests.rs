@@ -403,8 +403,24 @@ fn the_keys_that_send_notes() {
     assert_eq!(window.type_all("ab\x03c\n"), [Note::Interrupt]);
     assert_eq!(window.rows()[..2], ["ab^C", "c"]);
     assert_eq!(window.reads(), ["c\n"], "the line before is dropped");
-    assert_eq!(window.type_all("ab\x7f\n"), [Note::Hangup]);
-    assert_eq!(window.reads(), ["ab\n"]);
+    assert_eq!(window.type_all("ab\x7fd\n"), [Note::Hangup]);
+    assert_eq!(window.rows()[..3], ["ab^C", "c", "d"], "the line goes from the window too");
+    assert_eq!(window.reads(), ["d\n"]);
+}
+
+/// The keys that send notes drop the lines that nobody has read, and nothing that is shown.
+#[test]
+fn a_note_drops_whole_lines_and_no_text() {
+    for (key, note, last) in [('\x03', Note::Interrupt, "^C"), ('\x7f', Note::Hangup, "")] {
+        let mut window = Window::new();
+        window.terminal.write(b"out\n");
+        assert!(window.type_all("one\ntwo\n\x04").is_empty());
+        assert_eq!(window.terminal.type_key(key), Some(note));
+        assert_eq!(window.rows()[..4], ["out", "one", "two", last]);
+        assert!(!window.terminal.is_ready());
+        window.type_all("three\n");
+        assert_eq!(window.reads(), ["three\n"]);
+    }
 }
 
 #[test]
