@@ -1,0 +1,8 @@
+[package]
+name = "usbd"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libr9 = { path = "../libr9" }
+usb = { path = "../../lib/usb" }

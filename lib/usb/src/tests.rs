@@ -4,8 +4,10 @@ mod descriptors;
 mod fuzz;
 mod keys;
 mod model;
+mod packets;
 mod reports;
 mod samples;
+mod typing;
 
 use std::vec::Vec;
 

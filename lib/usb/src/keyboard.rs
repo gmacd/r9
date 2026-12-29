@@ -37,8 +37,12 @@ impl KeySet {
         }
     }
 
+    pub(crate) fn remove(&mut self, usage: u8) {
+        self.words[usize::from(usage / 64)] &= !(1 << (usage % 64));
+    }
+
     /// The keys in either set.
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         self.combine(other, |a, b| a | b)
     }
 
@@ -86,7 +90,7 @@ pub struct Changes {
 }
 
 impl Changes {
-    fn between(before: KeySet, after: KeySet) -> Self {
+    pub(crate) fn between(before: KeySet, after: KeySet) -> Self {
         let up = before.difference(after);
         let down = after.difference(before);
         Self {

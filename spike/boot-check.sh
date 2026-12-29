@@ -17,7 +17,9 @@
 # is the end of a line, whose newline is waited for too, so that the echo of the
 # keys does not land inside it.
 # On virt the console also plugs and unplugs the keyboard: a line "usb: unplug ..." takes it
-# out, and "usb: plug ... full" or "... high" puts one of that speed in.
+# out, and "usb: plug ... full" or "... high" puts one of that speed in.  "usb: keys a ret"
+# presses keys, "usb: hold a" one for longer, and "usb: mouse_move 1 1" or "usb: mouse_button 1"
+# is for the mouse.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -123,13 +125,21 @@ qemu-system-aarch64 "$@" -display none -monitor "$monitor" -kernel "$kernel" <"$
 pid=$!
 exec 3>"$fifo"
 
+cr=$(printf '\r')
+
 # Do on QEMU's monitor what the console asks for, line by line, as soon as it does.
 plug_as_told() {
     while IFS= read -r line; do
+        line=${line%"$cr"}
+        # The shell's prompt comes first when the command was typed before it.
+        line=${line#"% "}
         case "$line" in
         "usb: unplug "*) echo "device_del kbd" >&4 ;;
         "usb: plug "*full*) echo "device_add usb-kbd,id=kbd,usb_version=1" >&4 ;;
         "usb: plug "*high*) echo "device_add usb-kbd,id=kbd" >&4 ;;
+        "usb: hold "*) echo "sendkey ${line#usb: hold } 1500" >&4 ;;
+        "usb: keys "*) for key in ${line#usb: keys }; do echo "sendkey $key 40"; sleep 0.1; done >&4 ;;
+        "usb: mouse_"*) echo "${line#usb: }" >&4 ;;
         esac
     done
 }
@@ -144,7 +154,6 @@ if [ "$machine" = virt ]; then
     followers="$followers $!"
 fi
 step=1
-cr=$(printf '\r')
 next=$(sed -n 1p "$input" 2>/dev/null)
 last=$(tail -n 1 "$expect")
 i=0
