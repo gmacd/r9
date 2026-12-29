@@ -55,5 +55,5 @@ pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, Wind
 pub use message::{Message, Relay, message_len};
 pub use mouse::TICK;
 pub use report::{OUTPUT_MAX, REPORT_MAX, Report, Request};
-pub use session::{Files, Session};
+pub use session::{Files, Give, Session};
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

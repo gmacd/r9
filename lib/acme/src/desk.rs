@@ -454,8 +454,8 @@ impl Desk {
         }
     }
 
-    /// Put the windows of a column in the order of their names, and those with the same name in that
-    /// of their numbers.
+    /// Put the windows of a column in the order of their names, and those with the same name in
+    /// that of their numbers.
     pub fn sort_windows(&mut self, id: ColumnId) -> Result<(), Error> {
         let at = self.find_column(id)?;
         let windows = &mut self.columns.get_mut(at).windows;

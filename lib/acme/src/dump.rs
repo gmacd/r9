@@ -7,15 +7,17 @@
 //! |---|---|---|
 //! | `acme dump 1` | | the first line, with the version |
 //! | `in LEN` | a path | the directory that names without one are in |
-//! | `tag FIXED START END LEN` | a text | a tag, what is selected, and how much of it the editor writes: first that at the top, and then one after each `column` and `window` |
+//! | `tag FIXED START END LEN` | a text | a tag, and what is selected.  The editor writes the |
+//! | | | first `FIXED` bytes.  The first is that at the top, and one is after each column and window |
 //! | `columns FIRST` | | the first column that is in sight |
 //! | `column WIDTH FIRST ALONE` | | a column, its first window in sight, and 1 if that is alone |
-//! | `window HEIGHT TEXT START END ORIGIN` | | a window of the last column, the number of its text, what is selected there, and the place that it is seen from |
-//! | `file LEN` | | a text without changes, which is in the file with the window's name |
-//! | `directory` | | the names in a directory |
-//! | `unsaved NAMELEN LEN` | a name, a text | a text with changes, and the name that it was opened or saved with |
-//! | `saved NAMELEN LEN` | a name, a text | one without, that is in no file with the window's name |
-//! | `other LEN` | a text | one that isn't to be saved |
+//! | `window HEIGHT TEXT START END ORIGIN` | | a window of the last column, the number of its |
+//! | | | text, what is selected there, and the place that it is seen from |
+//! | `file LEN` | | a text that was read from the file with the window's name, or saved there |
+//! | `directory` | | the names in a directory, as they were read |
+//! | `unsaved NAMELEN LEN` | a name, a text | one with changes, and the name that it had before |
+//! | `saved NAMELEN LEN` | a name, a text | one without, that is in no file of that name |
+//! | `other CHANGED LEN` | a text | one that isn't to be saved, and 1 if it was changed |
 //! | `end` | | the last line |
 //!
 //! Texts have the numbers 0, 1 and so on.  The one that a window is the first to have follows after
@@ -68,7 +70,8 @@ enum Content<'a> {
         text: &'a [u8],
         is_unsaved: bool,
     },
-    Other(&'a [u8]),
+    /// One that isn't to be saved, and whether it was changed.
+    Other(&'a [u8], bool),
 }
 
 struct DumpedColumn<'a> {
@@ -107,22 +110,26 @@ pub enum Wanted {
     Directory,
 }
 
-/// Bytes that grow as far as there is memory.
-struct Out(Vec<u8>);
+/// What takes a dump, a piece after the other.
+type Put<'a> = dyn FnMut(&[u8]) -> Result<(), Reason> + 'a;
 
-impl Out {
-    fn add(&mut self, bytes: &[u8]) -> Result<(), NoMemory> {
-        self.0.try_reserve(bytes.len())?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
+struct Out<'a> {
+    put: &'a mut Put<'a>,
+    /// Why the last line was not taken.
+    fault: Option<Reason>,
+}
+
+impl Out<'_> {
+    fn add(&mut self, bytes: &[u8]) -> Result<(), Reason> {
+        (self.put)(bytes)
     }
 
-    fn line(&mut self, line: fmt::Arguments) -> Result<(), NoMemory> {
-        self.write_fmt(line).map_err(|_| NoMemory)?;
+    fn line(&mut self, line: fmt::Arguments) -> Result<(), Reason> {
+        self.write_fmt(line).map_err(|_| self.fault.take().unwrap_or(ERR_NOMEM.into()))?;
         self.add(b"\n")
     }
 
-    fn text(&mut self, pieces: [&[u8]; 2]) -> Result<(), NoMemory> {
+    fn text(&mut self, pieces: [&[u8]; 2]) -> Result<(), Reason> {
         pieces.into_iter().try_for_each(|piece| self.add(piece))?;
         self.add(b"\n")
     }
@@ -132,33 +139,31 @@ impl Out {
         text: [&[u8]; 2],
         fixed: usize,
         selection: Range<usize>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), Reason> {
         let Range { start, end } = selection;
         let len = text[0].len() + text[1].len();
         self.line(format_args!("tag {fixed} {start} {end} {len}"))?;
         self.text(text)
     }
 
-    fn sheet_tag(&mut self, tag: &Sheet) -> Result<(), NoMemory> {
+    fn sheet_tag(&mut self, tag: &Sheet) -> Result<(), Reason> {
         let (text, pane) = (tag.text(), tag.pane());
         self.tag(text.slices(0..text.len()), pane.fixed(), pane.selection())
     }
 
-    fn content(&mut self, name: &[u8], body: &Body) -> Result<(), NoMemory> {
+    fn content(&mut self, name: &[u8], body: &Body) -> Result<(), Reason> {
         let (text, file) = (body.sheet.text(), body.file());
         let len = text.len();
+        let is_same = name == file && !name.is_empty() && !text.is_changed();
+        let is_file = body.is_from_file && is_same && body.is_kept != name.ends_with(b"/");
         let word = match () {
             _ if body.is_unsaved() => "unsaved",
-            _ if !body.is_kept && name.ends_with(b"/") => {
-                return self.line(format_args!("directory"));
-            }
+            _ if is_file && !body.is_kept => return self.line(format_args!("directory")),
             _ if !body.is_kept => {
-                self.line(format_args!("other {len}"))?;
+                self.line(format_args!("other {} {len}", u8::from(text.is_changed())))?;
                 return self.text(text.slices(0..len));
             }
-            _ if name == file && !name.is_empty() => {
-                return self.line(format_args!("file {len}"));
-            }
+            _ if is_file => return self.line(format_args!("file {len}")),
             _ => "saved",
         };
         self.line(format_args!("{word} {} {len}", file.len()))?;
@@ -167,53 +172,71 @@ impl Out {
     }
 }
 
-impl Write for Out {
+impl Write for Out<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.add(text.as_bytes()).map_err(|_| fmt::Error)
+        self.add(text.as_bytes()).map_err(|why| {
+            self.fault = Some(why);
+            fmt::Error
+        })
     }
 }
 
-/// The state of `editor`, whose names are relative to the directory `dir`.  The tag at the top is
-/// given as it is to be, with what is selected there.  It is an error if that couldn't be read
-/// again.
-pub fn write(editor: &Editor, dir: &str, tag: (Vec<u8>, Range<usize>)) -> Result<Vec<u8>, Reason> {
-    let desk = &editor.desk;
-    let mut out = Out(Vec::new());
-    let mut numbers: Vec<BodyId> = Vec::new();
-    numbers.try_reserve_exact(desk.windows().count()).map_err(|_| ERR_NOMEM)?;
-    let mut write = || {
-        out.add(HEAD)?;
-        out.line(format_args!("in {}", dir.len()))?;
-        out.text([dir.as_bytes(), b""])?;
-        out.tag([&tag.0, b""], 0, tag.1.clone())?;
-        out.line(format_args!("columns {}", desk.columns.first()))?;
-        for (column, width) in desk.columns.sizes() {
-            let windows = &column.windows;
-            let (first, is_alone) = (windows.first(), u8::from(windows.is_alone()));
-            out.line(format_args!("column {width} {first} {is_alone}"))?;
-            out.sheet_tag(&column.tag)?;
-            for (window, height) in windows.sizes() {
-                let Ok(body) = desk.bodies.of(window.id) else { continue };
-                let Ok(pane) = desk.bodies.pane(window.id) else { continue };
-                let held = numbers.iter().position(|&id| id == body.id);
-                let number = held.unwrap_or(numbers.len());
-                let (Range { start, end }, origin) = (pane.selection(), pane.asked());
-                out.line(format_args!("window {height} {number} {start} {end} {origin}"))?;
-                out.sheet_tag(&window.tag)?;
-                if held.is_none() {
-                    numbers.push(body.id);
-                    out.content(&copied(window.name())?, body)?;
-                }
-            }
-        }
-        out.line(format_args!("end"))
-    };
-    write().map_err(|_: NoMemory| ERR_NOMEM)?;
-    if out.0.len() > LARGEST {
+/// What the tag at the top is to say, and what is selected there.
+pub type TopTag = (Vec<u8>, Range<usize>);
+
+/// The state of `editor`, whose names are relative to the directory `dir`, with this tag at the
+/// top.  It is an error if that couldn't be read again.
+pub fn write(editor: &Editor, dir: &str, tag: &TopTag) -> Result<Vec<u8>, Reason> {
+    let mut bytes = Vec::new();
+    write_to(editor, dir, tag, &mut |piece| {
+        bytes.try_reserve(piece.len()).map_err(|_| ERR_NOMEM)?;
+        bytes.extend_from_slice(piece);
+        Ok(())
+    })?;
+    if bytes.len() > LARGEST {
         return Err("too large".into());
     }
-    Dump::parse(&out.0)?;
-    Ok(out.0)
+    Dump::parse(&bytes)?;
+    Ok(bytes)
+}
+
+/// Give the state to `put`, which needs little memory.
+pub fn write_to(
+    editor: &Editor,
+    dir: &str,
+    (tag, selection): &TopTag,
+    put: &mut Put,
+) -> Result<(), Reason> {
+    let desk = &editor.desk;
+    let mut put = |piece: &[u8]| put(piece);
+    let mut out = Out { put: &mut put, fault: None };
+    let mut numbers: Vec<BodyId> = Vec::new();
+    numbers.try_reserve_exact(desk.windows().count()).map_err(|_| ERR_NOMEM)?;
+    out.add(HEAD)?;
+    out.line(format_args!("in {}", dir.len()))?;
+    out.text([dir.as_bytes(), b""])?;
+    out.tag([tag, b""], 0, selection.clone())?;
+    out.line(format_args!("columns {}", desk.columns.first()))?;
+    for (column, width) in desk.columns.sizes() {
+        let windows = &column.windows;
+        let (first, is_alone) = (windows.first(), u8::from(windows.is_alone()));
+        out.line(format_args!("column {width} {first} {is_alone}"))?;
+        out.sheet_tag(&column.tag)?;
+        for (window, height) in windows.sizes() {
+            let Ok(body) = desk.bodies.of(window.id) else { continue };
+            let Ok(pane) = desk.bodies.pane(window.id) else { continue };
+            let held = numbers.iter().position(|&id| id == body.id);
+            let number = held.unwrap_or(numbers.len());
+            let (Range { start, end }, origin) = (pane.selection(), pane.asked());
+            out.line(format_args!("window {height} {number} {start} {end} {origin}"))?;
+            out.sheet_tag(&window.tag)?;
+            if held.is_none() {
+                numbers.push(body.id);
+                out.content(&copied(window.name()).map_err(|_| ERR_NOMEM)?, body)?;
+            }
+        }
+    }
+    out.line(format_args!("end"))
 }
 
 /// What is left of the bytes of a dump.
@@ -264,8 +287,13 @@ impl<'a> Reader<'a> {
         if let Some([]) = self.line_if("directory")? {
             return Ok(Content::Directory);
         }
-        if let Some([len]) = self.line_if("other")? {
-            return Ok(Content::Other(self.bytes(len)?));
+        if let Some([changed, len]) = self.line_if("other")? {
+            let text = self.bytes(len)?;
+            return if changed > 1 {
+                Err(DAMAGED.into())
+            } else {
+                Ok(Content::Other(text, changed > 0))
+            };
         }
         let unsaved = self.line_if("unsaved")?;
         let is_unsaved = unsaved.is_some();
@@ -398,15 +426,16 @@ fn body(
     let bytes = match content {
         Content::File(len) => load(id, name, Wanted::File(len))?,
         Content::Directory => load(id, name, Wanted::Directory)?,
-        Content::Kept { text, .. } | Content::Other(text) => copied([text, b""])?,
+        Content::Kept { text, .. } | Content::Other(text, _) => copied([text, b""])?,
     };
     let mut body = Body::new(id, name, bytes)?;
     body.is_kept = matches!(content, Content::File(_) | Content::Kept { .. });
-    if let Content::Kept { file, is_unsaved, .. } = content {
+    body.is_from_file = matches!(content, Content::File(_) | Content::Directory);
+    if let Content::Kept { file, .. } = content {
         body.set_file(copied([file, b""])?);
-        if is_unsaved {
-            body.sheet.text_mut().mark_saved(None);
-        }
+    }
+    if let Content::Kept { is_unsaved: true, .. } | Content::Other(_, true) = content {
+        body.sheet.text_mut().mark_saved(None);
     }
     Ok(body)
 }

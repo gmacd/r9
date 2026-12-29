@@ -29,13 +29,14 @@
 //!
 //! # Two windows on one text
 //!
-//! `Zerox` with button 1 added is for the window in which something was selected last, as the
-//! manual has it.  The windows then have one text, one history, one name, and are saved together:
-//! what is typed in one is in the other, and what is selected and seen there stays at its
-//! text.  `Undo` selects what changed only in the window that it is for.  `Del` closes one, and only
-//! that of the last asks for changes that aren't saved, but `Edit D` closes all, as there the text
-//! is meant.  Each has its own number for `$winid`.  What is said of a file, as that somebody else
-//! changed it, is said once for all.
+//! In the manual `Zerox` is for the window in which something was selected last.  Here it is so
+//! when button 1 is added.  Without that it is for the window whose tag it is in, as `Put` is, and
+//! with names for those that have these files.  The windows then have one text, one history, one
+//! name, and are saved together: what is typed in one is in the other, and what is selected and
+//! seen there stays at its text.  `Undo` selects what changed only in the window that it is for.
+//! `Del` closes one, and only that of the last asks for changes that aren't saved, but `Edit D`
+//! closes all, as there the text is meant.  Each has its own number for `$winid`.  What is said of
+//! a file, as that somebody else changed it, is said once for all.
 //!
 //! What a command has to do with the text is done though its window is closed meanwhile, if another
 //! has the text.  A file that button 3 looks for is shown in the window that was used last, if that
@@ -56,7 +57,7 @@
 //!   window: a loss of power would then lose both.
 //! - The new file takes the place of the old one in two steps.  If the second fails, and what
 //!   takes back the first does too, no file has the name: the old one has [`ASIDE`] at the end of
-//!   its name and the new one [`BESIDE`].  The next `Put` or `Get` tries to give the old one its
+//!   its name and the new one a number.  The next `Put` or `Get` tries to give the old one its
 //!   name back.
 //!
 //! The message says which of them it is, and the text counts as unsaved.
@@ -82,16 +83,25 @@
 //! - A text without changes is read from its file again, as that is by then, and so is a directory.
 //!   What can't be read is said, and its window is there with nothing in it, so that the texts
 //!   that are only in the dump come back all the same.
-//! - A dump is written as `Put` writes a file, over an older one without asking, but never over a
-//!   file that is none.  Only its owner can read a new one.
+//! - A dump is written as `Put` writes a file, over an older one or an empty file without asking,
+//!   but never over a file that is none, or a device.  Only its owner can read a new one.
 //! - A dump saves no text: `Exit` still asks for them.
-//! - `Load` fails the first time when that would lose changes, as `Exit` does.  A file that isn't a
-//!   whole dump changes nothing, and neither does want of memory for what is in it.
+//! - `Load` fails the first time when that would lose changes, as `Exit` does.  What was told of
+//!   counts until the text is changed or saved, however long that is, and for `Exit` and `Load`
+//!   alike: after an `Exit` that asked, a `Load` doesn't.  A file that isn't a whole dump changes
+//!   nothing, and neither does want of memory for what is in it, after which all is asked again.
 //! - Names without a directory, and commands in the tag at the top, are then in the directory that
 //!   the dumped editor was started in.
 //! - The first `Put` of a text that was unsaved asks, as the file may be another by now.
 //! - Commands go on running, and a text that waited for the output of one is gone.  Their names in
 //!   the tag at the top are not dumped.
+//!
+//! When the window goes, or the program is told to end, it writes the state to `$home/acme.dump`,
+//! as the manual says, but only if a text isn't saved: [`Session::rescue`].  A dump that is there
+//! already gets a number at its end, and is never lost.  Nobody takes these away but the user.
+//!
+//! Two programs that write one dump at once have each a new file of its own, and the one that ends
+//! last has its dump in place.  If they rename in the same moment, one may fail and says so.
 //!
 //! What can be undone, the marks of `Edit`, what was cut last and where something was selected last
 //! are not in a dump.  Windows get new numbers.
@@ -130,14 +140,14 @@ const NEW_MODE: u32 = 0o666;
 /// Those of a new dump, which may have any text in it.
 const DUMP_MODE: u32 = 0o600;
 
+/// The most dumps that are kept when the program ends unasked.
+const OLD_MAX: usize = 99;
+
 /// The file for `Dump` and `Load` when none is named.
 const DUMP: &[u8] = b"acme.dump";
 
 /// The bits of a mode that are permissions.
 const PERMISSIONS: u32 = 0o777;
-
-/// What the name of a new file has at its end until it takes the place of the old.
-const BESIDE: &str = ".~new";
 
 /// What the name of an old file has at its end while the new one takes its place.
 const ASIDE: &str = ".~old";
@@ -154,7 +164,8 @@ const READABLE: [u8; 4] = *b"Mrep";
 
 /// The errors for a file that can't take the place of another, or of a directory that takes no
 /// new ones.  `file already exists` is said where the directory for new files, of several bound
-/// together, has one that the old hides.  A full or broken disk has others, and there a write in place could lose both texts.
+/// together, has one that the old hides.  A full or broken disk has others, and there a write in
+/// place could lose both texts.
 const REFUSALS: [&str; 8] = [
     ERR_BOUND,
     ERR_ELSEWHERE,
@@ -172,6 +183,8 @@ pub trait Files {
     fn show(&mut self, editor: &mut Editor);
     /// Move the mouse to a point of the screen, if that can be done.
     fn point(&mut self, x: i32, y: i32);
+    /// The path for a new file beside `path`, which no other program has for one.
+    fn beside(&mut self, path: &str) -> String;
     /// The time in milliseconds, from any start.
     fn now(&mut self) -> u64;
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
@@ -187,6 +200,8 @@ pub trait Files {
     /// Make a file with these permissions, or empty the one that is there, and write the
     /// pieces to it, one after the other.
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason>;
+    /// Do as [`write`](Files::write) with the pieces that `give` gives, one after the other.
+    fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason>;
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason>;
     /// Put the file `new` in the place of `path`, both in one directory.  It is [`ERR_BOUND`] or
     /// [`ERR_ELSEWHERE`], and nothing is changed, when their paths don't lead there.
@@ -218,6 +233,10 @@ struct Known {
     path: String,
     version: Version,
 }
+
+/// What gives the pieces of a file to what it is given.
+pub type Give<'a> =
+    dyn FnMut(&mut dyn FnMut(&[u8]) -> Result<(), Reason>) -> Result<(), Reason> + 'a;
 
 /// What is written to a file.
 #[derive(Clone, Copy)]
@@ -266,21 +285,44 @@ enum Unsaved {
 
 /// What is said of a save that didn't go as it should, and where the text is then.  `held` says it
 /// when it is in no file.
-fn told(path: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String> {
+fn told(path: &str, new: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String> {
     let said = match result {
         Ok(Saved::Replaced) => return None,
         Ok(Saved::InPlace(why)) => format!("written in place: {why}"),
         Err(Unsaved::Whole(why)) => format!("{why}"),
         Err(Unsaved::Damaged(why, true)) => {
-            format!("{why}; the file is damaged, and the whole text is in {path}{BESIDE}")
+            format!("{why}; the file is damaged, and the whole text is in {new}")
         }
         Err(Unsaved::Damaged(why, false)) => format!("{why}{held}"),
         Err(Unsaved::Aside(why)) => format!(
             "{why}; if there is no such file now, the old one is {path}{ASIDE} and the new one \
-             {path}{BESIDE}"
+             {new}"
         ),
     };
     Some(format!("{path}: {said}\n"))
+}
+
+/// Give the dump `new` the name `path`, and the file that has it another, which is returned.
+fn put_in_place(path: &str, new: &str, files: &mut impl Files) -> Result<Option<String>, Reason> {
+    let mut old = None;
+    if let Some(held) = stat(path, files)? {
+        if held.is_dir() {
+            return Err("is a directory".into());
+        }
+        for number in 1..=OLD_MAX {
+            let name = format!("{path}.{number}");
+            if stat(&name, files)?.is_none() {
+                files.replace(&name, path)?;
+                old = Some(name);
+                break;
+            }
+        }
+        if old.is_none() {
+            return Err("there are too many of them".into());
+        }
+    }
+    files.replace(path, new)?;
+    Ok(old)
 }
 
 impl From<Reason> for Unsaved {
@@ -480,6 +522,7 @@ impl Session {
         let is_kept = !stat.as_ref().is_some_and(OwnedStat::is_dir);
         self.editor.set_kept(id, is_kept).map_err(with(path))?;
         if let Some(stat) = &stat {
+            self.editor.set_from_file(id).map_err(with(path))?;
             self.know(id, path, stat);
         }
         Ok(())
@@ -527,8 +570,8 @@ impl Session {
         Ok(())
     }
 
-    /// Have `bytes` be the body of a window that gets the name `name`.  That comes first, as it can be
-    /// taken back without memory, and a text that is too large for its history can't.
+    /// Have `bytes` be the body of a window that gets the name `name`.  That comes first, as it can
+    /// be taken back without memory, and a text that is too large for its history can't.
     fn fill_named(&mut self, id: WindowId, name: &[u8], bytes: &[u8]) -> Result<(), Reason> {
         let is_kept = self.editor.is_kept(id)?;
         let before = self.editor.tags(id)?;
@@ -616,7 +659,7 @@ impl Session {
             self.editor.set_kept(id, true).map_err(with(&path))?;
             self.editor.mark_saved(id, mark).map_err(with(&path))?;
         }
-        if let Some(said) = told(&path, result, DAMAGED) {
+        if let Some(said) = told(&path, &files.beside(&path), result, DAMAGED) {
             self.say(dir, &said);
         }
         Ok(())
@@ -670,7 +713,7 @@ impl Session {
         old: Option<&OwnedStat>,
         files: &mut impl Files,
     ) -> Result<Saved, Unsaved> {
-        let new = format!("{path}{BESIDE}");
+        let new = files.beside(path);
         let whole = 0..match source {
             Source::Body(id) => self.editor.text(TextId::Body(id)).map_err(Reason::from)?.len(),
             Source::Dump(bytes) => bytes.len(),
@@ -778,6 +821,40 @@ impl Session {
         }
     }
 
+    /// Write a dump because the program ends without having been told to by `Exit`, if a text isn't
+    /// saved, and return what is to be said of that.
+    pub fn rescue(&mut self, files: &mut impl Files) -> Result<Option<String>, String> {
+        if !self.editor.texts().any(|id| self.editor.is_unsaved(id) == Ok(true)) {
+            return Ok(None);
+        }
+        let tag = self.lasting_tag().unwrap_or_default();
+        let whole = dump::write(&self.editor, &self.dir, &tag);
+        let mut fault = String::new();
+        for dir in [&self.home[..], "/tmp"] {
+            let path = format!("{}/{}", dir.trim_end_matches('/'), lossy(DUMP));
+            let new = files.beside(&path);
+            let written = match &whole {
+                Ok(bytes) => files.write(&new, DUMP_MODE, [bytes, b""]),
+                Err(_) => files.write_by(&new, DUMP_MODE, &mut |put| {
+                    dump::write_to(&self.editor, &self.dir, &tag, put)
+                }),
+            };
+            if let Err(why) = written {
+                let _ = files.remove(&new);
+                fault += &format!("{path}: {why}; ");
+                continue;
+            }
+            return Ok(Some(match put_in_place(&path, &new, files) {
+                Ok(None) => format!("what isn't saved is in {path}"),
+                Ok(Some(old)) => {
+                    format!("what isn't saved is in {path}, and the dump before in {old}")
+                }
+                Err(why) => format!("what isn't saved is in {new}: {path}: {why}"),
+            }));
+        }
+        Err(fault + "what isn't saved is lost")
+    }
+
     /// The path of the file for `Dump` and `Load`, which is called `name` in the directory `dir`.
     fn dump_path(&self, dir: &str, name: Option<&[u8]>) -> Result<String, Fault> {
         let path =
@@ -795,11 +872,11 @@ impl Session {
         let path = self.dump_path(dir, to)?;
         let old = self.check_dump(&path, files).map_err(with(&path))?;
         let tag = self.lasting_tag().map_err(with("Dump"))?;
-        let bytes = dump::write(&self.editor, &self.dir, tag).map_err(with("Dump"))?;
+        let bytes = dump::write(&self.editor, &self.dir, &tag).map_err(with("Dump"))?;
         let result = self.with_notice("Dump", bytes.len(), files, |session, files| {
             session.save(Source::Dump(&bytes), &path, old.as_ref(), files)
         });
-        if let Some(said) = told(&path, result, "; the file is damaged") {
+        if let Some(said) = told(&path, &files.beside(&path), result, "; the file is damaged") {
             self.say(dir, &said);
         }
         Ok(())
@@ -817,7 +894,9 @@ impl Session {
                 return Err("is a directory".into());
             }
             files.check_writable(path)?;
-            if old.length > 0 && !self.load(path, old, files)?.starts_with(dump::HEAD) {
+            let bytes = self.load(path, old, files)?;
+            let is_empty = old.length == 0 && bytes.is_empty();
+            if !is_empty && !bytes.starts_with(dump::HEAD) {
                 return Err("not written, as the file there is no dump".into());
             }
         }
@@ -863,7 +942,10 @@ impl Session {
                 }
             }
         });
-        let desk = desk.map_err(|_| with(&path)(ERR_NOMEM))?;
+        let Ok(desk) = desk else {
+            self.editor.forget_warnings();
+            return Err(with(&path)(ERR_NOMEM));
+        };
         self.editor.install(desk, last_id);
         self.dir = dump.dir.into();
         self.known.clear();

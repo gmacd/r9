@@ -299,15 +299,23 @@ impl Editor {
         if warn(self.desk.bodies.of_mut(id)?) { Err(Error::Unsaved(id)) } else { Ok(()) }
     }
 
-    /// The windows of a column that have changes which would be lost with it, one for each text.
+    /// The windows of a column that have changes which would be lost with it, from the top, one for
+    /// each text.
     pub fn unsaved_in(&self, id: ColumnId) -> Result<impl Iterator<Item = WindowId>, Error> {
-        let column = self.desk.columns.get(self.desk.find_column(id)?);
-        let is_lost = |body: &Body| {
-            let is_in = |id| column.windows.iter().any(|window| window.id == id);
-            body.is_unsaved() && body.windows().all(is_in)
+        let windows = &self.desk.columns.get(self.desk.find_column(id)?).windows;
+        let is_named = move |id: &WindowId| {
+            let Ok(body) = self.desk.bodies.of(*id) else { return false };
+            let mut shown =
+                windows.iter().filter(|window| body.windows().any(|id| id == window.id));
+            let is_first = shown.next().is_some_and(|window| window.id == *id);
+            is_first && body.is_unsaved() && shown.count() + 1 == body.windows().count()
         };
-        let bodies = self.desk.bodies.iter().filter(move |body| is_lost(body));
-        Ok(bodies.filter_map(|body| body.windows().next()))
+        Ok(windows.iter().map(|window| window.id).filter(is_named))
+    }
+
+    /// Have all changes that aren't saved be told of again.
+    pub(crate) fn forget_warnings(&mut self) {
+        self.desk.bodies.iter_mut().for_each(|body| body.sheet.is_warned = false);
     }
 
     /// Close a window, but if no other shows its text, the first time only if that is saved.
@@ -361,8 +369,9 @@ impl Editor {
 
     /// Put `new` in place of the text in `range`.  What the program changes one after another in
     /// a text is undone together, until [`end_group`](Editor::end_group) or the user does
-    /// something there, or until it is too large.  When the end of a text was in sight in a window and more is put
-    /// in there, the new end is, unless the text was empty: [`show`](Editor::show) does that then.
+    /// something there, or until it is too large.  When the end of a text was in sight in a window
+    /// and more is put in there, the new end is, unless the text was empty: [`show`](Editor::show)
+    /// does that then.
     pub fn change(&mut self, id: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
         let sheet = self.desk.sheet_mut(id)?;
         let len = sheet.text().len();
@@ -444,11 +453,18 @@ impl Editor {
     pub fn mark_saved(&mut self, id: WindowId, mark: Option<Mark>) -> Result<(), Error> {
         if mark.is_some() {
             self.desk.keep_name(id)?;
+            self.set_from_file(id)?;
         }
         let sheet = &mut self.desk.bodies.of_mut(id)?.sheet;
         sheet.is_warned = false;
         sheet.text_mut().mark_saved(mark);
         self.arrange();
+        Ok(())
+    }
+
+    /// Take it that the text of a window is what is in its file.
+    pub(crate) fn set_from_file(&mut self, id: WindowId) -> Result<(), Error> {
+        self.desk.bodies.of_mut(id)?.is_from_file = true;
         Ok(())
     }
 
@@ -583,8 +599,8 @@ impl Editor {
         Ok(self.desk.bodies.of(id)?.is_kept)
     }
 
-    /// Say whether a window has a text that is to be saved.  One that has not has again when its name
-    /// is not that of a directory or `+Errors`.
+    /// Say whether a window has a text that is to be saved.  One that has not has again when its
+    /// name is not that of a directory or `+Errors`.
     pub fn set_kept(&mut self, id: WindowId, is_kept: bool) -> Result<(), Error> {
         self.desk.bodies.of_mut(id)?.is_kept = is_kept;
         self.arrange();

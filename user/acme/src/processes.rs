@@ -36,6 +36,14 @@
 //! - The first process finds out by a stat how many bytes wait, and takes them all before it
 //!   draws.
 //!
+//! # The end
+//!
+//! The first process takes the notes `hangup`, `interrupt` and `kill` as the end of its input, and
+//! then [rescues](rescue) what isn't saved, as it does when the window is gone.  What it does with
+//! a file is broken off or goes on, and if that takes more than [`LATE_MAX`] alarms, or the rescue
+//! more than [`RESCUE`] milliseconds, as with a server that doesn't answer, the program ends all
+//! the same.  What ends a process by its `ctl` can't be noticed.
+//!
 //! # What repeats
 //!
 //! A read that is to end at some time has an alarm.  One that goes off just before the read begins
@@ -43,7 +51,7 @@
 //! middle of a write, which could be cut in two by it and have another's bytes in between.
 
 use alloc::format;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use acme::{Message, Relay, TICK};
 use input::Pointer;
@@ -70,6 +78,26 @@ const PIPE_LEN: usize = 8192;
 /// Whether a read has an alarm.
 static IS_TIMED: AtomicBool = AtomicBool::new(false);
 
+/// The notes that end the program, also with the newline that `echo` puts at the end.
+const ENDS: [&str; 3] = ["hangup", "interrupt", "kill"];
+
+/// The milliseconds that a rescue may take.
+const RESCUE: u64 = 10_000;
+
+/// The alarms, one for each [`TICK`], after which a program that was told to end does.
+const LATE_MAX: u32 = 10_000 / TICK;
+
+/// Whether this is the first process, with all others started.
+static IS_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process was told to end, and how many alarms ago.
+static IS_TOLD: AtomicBool = AtomicBool::new(false);
+static LATE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether it rescues what isn't saved, and whether a note came meanwhile.
+static IS_RESCUING: AtomicBool = AtomicBool::new(false);
+static IS_DISTURBED: AtomicBool = AtomicBool::new(false);
+
 /// The messages to the first process.
 pub struct Input {
     pipe: File,
@@ -86,6 +114,7 @@ impl Input {
         let programs = Programs::start(&to)?;
         start(BARE, &[&mouse, &to], || end_with(pass_mouse(&mouse, &to), &to))?;
         start(BARE, &[&keys, &to], || end_with(pass_keys(&keys, &to), &to))?;
+        IS_FIRST.store(true, Ordering::Relaxed);
         Ok((Input { pipe, bytes: [0; PIPE_LEN], len: 0 }, programs))
     }
 
@@ -102,8 +131,11 @@ impl Input {
     }
 
     /// Whether more is there already than the bytes that only say that a report waits, which are
-    /// taken.
+    /// taken.  It is an error when the program was told to end.
     pub fn is_waiting(&mut self) -> Result<bool, Error> {
+        if IS_TOLD.load(Ordering::Relaxed) {
+            return Err("killed".into());
+        }
         if self.len < PIPE_LEN && waiting(&self.pipe) > 0 {
             self.wait(None)?;
         }
@@ -133,12 +165,46 @@ impl Input {
 /// Do what the alarm of a read is for.
 fn handle(note: &str) -> bool {
     if note == "alarm" {
-        if IS_TIMED.load(Ordering::Relaxed) {
-            libr9::alarm(TICK.into());
+        if IS_RESCUING.load(Ordering::Relaxed) {
+            libr9::exits("no time to save what isn't saved");
+        }
+        if IS_TOLD.load(Ordering::Relaxed) && LATE.fetch_add(1, Ordering::Relaxed) >= LATE_MAX {
+            libr9::exits("killed");
+        }
+        end_alarm();
+        return true;
+    }
+    if ENDS.contains(&note.trim_end_matches('\n')) && IS_FIRST.load(Ordering::Relaxed) {
+        if IS_RESCUING.load(Ordering::Relaxed) {
+            IS_DISTURBED.store(true, Ordering::Relaxed);
+        } else {
+            IS_TOLD.store(true, Ordering::Relaxed);
+            end_alarm();
         }
         return true;
     }
     note == libr9::NOTE_CLOSED_PIPE || programs::is_kept(note)
+}
+
+/// Have no alarm, or if one is to come again and again, the next.
+pub fn end_alarm() {
+    let is_repeated = IS_TIMED.load(Ordering::Relaxed) || IS_TOLD.load(Ordering::Relaxed);
+    libr9::alarm(if is_repeated { TICK.into() } else { 0 });
+}
+
+/// Do `work`, the last of this process, which ends if that takes too long.  When it fails and a
+/// note came, that may be why, so it is done again.
+pub fn rescue<T, E>(mut work: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    IS_TOLD.store(false, Ordering::Relaxed);
+    libr9::alarm(RESCUE);
+    IS_RESCUING.store(true, Ordering::Relaxed);
+    libr9::alarm(RESCUE);
+    loop {
+        let result = work();
+        if result.is_ok() || !IS_DISTURBED.swap(false, Ordering::Relaxed) {
+            return result;
+        }
+    }
 }
 
 /// Start a process, made with `flags`, that does `work` with the descriptors of `files` and has no
@@ -169,7 +235,7 @@ pub fn within<T>(ms: u64, work: impl FnOnce() -> T) -> T {
     libr9::alarm(ms.max(1));
     let result = work();
     IS_TIMED.store(false, Ordering::Relaxed);
-    libr9::alarm(0);
+    end_alarm();
     result
 }
 

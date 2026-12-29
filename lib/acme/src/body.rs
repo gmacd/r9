@@ -26,6 +26,9 @@ pub struct Body {
     pub sheet: Sheet,
     /// Whether the text is to be saved.  When it is, no name that it gets changes that.
     pub is_kept: bool,
+    /// Whether what it was when it was saved last, or opened, is in the file with that name, or in
+    /// that directory.
+    pub is_from_file: bool,
     /// The name that it was opened or saved with last.
     file: Vec<u8>,
     /// The name that its windows have, when there are several.
@@ -40,6 +43,7 @@ impl Body {
             id: BodyId(id.0),
             sheet: Sheet::new(bytes, id.0, BODY, history)?,
             is_kept: tag::is_kept(name),
+            is_from_file: false,
             file: copied([name, b""])?,
             name: Vec::new(),
         })

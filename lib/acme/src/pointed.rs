@@ -6,8 +6,8 @@
 //!
 //! - A name with a `:` and an address after it, as [`Address`] has them.  The name is of the
 //!   characters that [`name_start`] knows.
-//! - A `:` and an address, at the start of the line or after a blank or a `(`.  It is a place in the
-//!   window itself.  After a quote or another bracket it is part of a program, as in `x[:12]`.
+//! - A `:` and an address, at the start of the line or after a blank or a `(`.  It is a place in
+//!   the window itself.  After a quote or another bracket it is part of a program, as in `x[:12]`.
 //! - The name or the word there, for which there is nothing to do here.
 //!
 //! An address goes on as long as it can.  But `,`, `;`, `+`, `-` and `'` at its end are taken for

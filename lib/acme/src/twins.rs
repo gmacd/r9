@@ -143,6 +143,20 @@ fn a_column_asks_for_what_is_only_there() {
     assert_eq!(p.said(Body(two)), "yxone\n");
 }
 
+/// The windows that a column asks for come from the top, whichever is the oldest.
+#[test]
+fn a_column_names_its_windows_from_the_top() {
+    let mut p = Player::sized(1, 600, 900);
+    let ids = ["/c", "/a", "/b"].map(|name| p.open(name, name));
+    ids.iter().for_each(|&id| p.editor.change(Body(id), 0..0, b"x").unwrap());
+    let twin = p.editor.open_twin(ids[0]).unwrap();
+    p.editor.set_name(twin, b"/0").unwrap();
+    let column = p.editor.desk.column_of(Body(twin)).unwrap();
+    p.order(TextId::Column(column), "Sort").unwrap();
+    let named: Vec<_> = p.editor.unsaved_in(column).unwrap().collect();
+    assert_eq!(named, [ids[0], ids[1], ids[2]]);
+}
+
 #[test]
 fn a_new_name_is_that_of_all() {
     let (mut p, ids) = Player::new(&["one\n", "two\n"]);

@@ -44,8 +44,9 @@ pub fn name_end(tag: &Sheet) -> usize {
 /// What programs print has a name that ends in this.
 const ERRORS: &[u8] = b"+Errors";
 
-/// Whether a window that is opened with this name, or gets it, has a text that is to be saved.  A directory,
-/// whose name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of its name.
+/// Whether a window that is opened with this name, or gets it, has a text that is to be saved.  A
+/// directory, whose name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of
+/// its name.
 pub fn is_kept(name: &[u8]) -> bool {
     let start = name.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
     name.is_empty() || (start < name.len() && &name[start..] != ERRORS)

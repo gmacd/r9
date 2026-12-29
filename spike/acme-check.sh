@@ -16,6 +16,7 @@
 # left after Exit and a kill, and what one left behind doesn't keep the window.
 # What is typed in a window made by Zerox is in the other too, Putall saves it once for both, and after
 # Dump, which saves no file, and Exit, `acme -l` shows both windows with the text that wasn't saved.
+# A text that isn't saved when the window is deleted or acme killed comes back with `acme -l` too.
 # With KEEP_SHOT the last screenshot is kept in that file when the check fails.  With KEEP_RUN one of
 # the output of `grep -n` is, with KEEP_EDIT the one after the first Edit, and with KEEP_LOAD the one
 # after `acme -l`.  EDIT_LINES says how many
@@ -554,6 +555,35 @@ run "/tmp/t/a Del Snarf Put" 74 Put
 until_shell "has a xyone" "the text has not come back"
 wait_for "Put leaves a box full" has_pixels "16,84,ffffff" "16,$twin,ffffff"
 shell "kill acme | rc; echo loaders^' were killed'" "loaders were killed"
+until_shell gone "a kill leaves a process"
+
+# What isn't saved when the window is deleted, or a note kills acme, is in the home, and a dump
+# that is there gets a number.  Without such a text there is none.
+shell "echo one >a; rm -f \$home/acme.dump*; echo home^' is empty'" "home is empty"
+start a
+shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo a^' was deleted'" "a was deleted"
+until_shell gone "a window that is deleted leaves a process"
+shell "! ls \$home | grep acme.dump >/dev/null && echo nothing^' to save'" "nothing to save"
+start a
+go 200 600
+type_keys q r
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo q^' was deleted'" "q was deleted"
+until_shell gone "a window that is deleted leaves a process"
+wait_for "the console says nothing" grep -qa "acme: what isn't saved is in .*/acme.dump" "$dir/log"
+shell "has a one && echo a^' is as it was'" "a is as it was"
+wait_for "the window is still there" has_pixels 500,400,304050
+echo "window -r 10 30 1000 700 acme -l \$home/acme.dump &" >&4
+wait_for "acme -l doesn't show the text" has_pixels "500,84,$tag" "16,84,$filled" 800,400,$blank
+shell "kill acme | sed 's/ctl/note/' | rc; echo that^' was killed'" "that was killed"
+until_shell gone "a kill leaves a process"
+until_shell "{ls \$home | grep 'acme.dump.1' >/dev/null}" "the first dump is not kept"
+wait_for "the window is still there" has_pixels 500,400,304050
+echo "window -r 10 30 1000 700 acme -l \$home/acme.dump &" >&4
+wait_for "acme -l doesn't show the text" has_pixels "500,84,$tag" "16,84,$filled" 800,400,$blank
+for time in 1 2; do run "/tmp/t/a Del Snarf Put" 74 Put; wait_for "Put says nothing" has_pixels 800,400,$body; done
+until_shell "has a qrone" "the text has not come back"
+shell "kill acme | rc; echo last^' was killed'" "last was killed"
 until_shell gone "a kill leaves a process"
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

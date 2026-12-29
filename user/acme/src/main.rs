@@ -3,7 +3,10 @@
 //! `acme -l file` begins with the state that `Dump` wrote to the file, and opens no others.  When
 //! that fails, a window says why, and there is no other.
 //!
-//! Nothing is dumped when the program is killed, which it can't notice, though the manual says so.
+//! When the window is deleted or the program killed, and a text isn't saved, the state is written
+//! to `$home/acme.dump`, or to `/tmp` if that fails, and the console says so.  A dump that is there
+//! gets a number at its end.  Nothing can be done when memory runs out in the middle of something,
+//! or a process is ended by its `ctl`.
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
@@ -31,6 +34,7 @@ mod disk;
 mod processes;
 mod programs;
 
+use alloc::format;
 use alloc::string::String;
 
 use acme::{Editor, Message, Report, Session, TICK, message_len};
@@ -69,7 +73,7 @@ extern "C" fn main() {
     let (mouse, keys) = (open("/dev/mouse"), open("/dev/kbd"));
     let dir = libr9::path_current().unwrap_or_else(|err| libr9::fail(".", err));
     let started = Input::start(mouse, keys);
-    let (input, programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
+    let (input, mut programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
     let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     let editor = Editor::new(COLUMNS).and_then(|mut editor| {
         editor.resize(pixels.screen().width, pixels.screen().height)?;
@@ -88,7 +92,13 @@ extern "C" fn main() {
         let current = names.peek().is_none().then_some(".");
         current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
     }
-    let result = serve(&mut session, &mut disk, input, programs);
+    let result = serve(&mut session, &mut disk, input, &mut programs);
+    if result.is_err() {
+        match processes::rescue(|| session.rescue(&mut disk)) {
+            Ok(None) => (),
+            Ok(Some(said)) | Err(said) => tell_console(&said),
+        }
+    }
     let _ = programs::end_others();
     if let Err(err) = result {
         libr9::exits(err.as_str())
@@ -102,12 +112,18 @@ fn home() -> Option<String> {
     home.starts_with('/').then(|| home.into())
 }
 
+/// Say something where it is seen without a window, if there is such a place.
+fn tell_console(said: &str) {
+    let console = File::open("#c/cons", libr9::OWRITE);
+    let _ = console.and_then(|console| console.write(format!("acme: {said}\n").as_bytes()));
+}
+
 /// Do what the messages say, until one ends the program, or the window is gone.
 fn serve(
     session: &mut Session,
     disk: &mut Disk,
     mut input: Input,
-    mut programs: Programs,
+    programs: &mut Programs,
 ) -> Result<(), Error> {
     let mut tick = None;
     loop {

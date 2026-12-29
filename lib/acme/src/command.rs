@@ -13,8 +13,9 @@
 //! The window or column is the one whose text the command is in.  In a tag that is no
 //! window's, a command for a window is for the one where something was selected or typed
 //! last, and so is one for a column.  `Del` and `Delcol` fail the first time when that would lose
-//! changes, which it doesn't while another window has the text, and `Delete` doesn't care.  After a window is closed in which something was selected or typed last, `Cut` and
-//! the like do nothing until that is done in another.
+//! changes, which it doesn't while another window has the text, and `Delete` doesn't care.  After a
+//! window is closed in which something was selected or typed last, `Cut` and the like do nothing
+//! until that is done in another.
 
 use alloc::vec::Vec;
 

@@ -14,7 +14,7 @@ use crate::commands::{Action, COLLECTED_MAX, ERRORS_LEFT, ERRORS_MAX, MOST};
 use crate::editor::TextId::{self, Body, Screen, Tag};
 use crate::editor::{Editor, Side, WindowId};
 use crate::report::{OUTPUT_MAX, Report, Request};
-use crate::session::{Files, Session};
+use crate::session::{Files, Give, Session};
 use crate::testalloc::with_allocations;
 
 /// A system that has no files.
@@ -45,6 +45,12 @@ impl Files for NoFiles {
         Err(NONE.into())
     }
     fn write(&mut self, _: &str, _: u32, _: [&[u8]; 2]) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn beside(&mut self, path: &str) -> String {
+        path.into()
+    }
+    fn write_by(&mut self, _: &str, _: u32, _: &mut Give) -> Result<(), Reason> {
         Err(NONE.into())
     }
     fn set_mode(&mut self, _: &str, _: u32) -> Result<(), Reason> {
@@ -888,7 +894,7 @@ fn commands_go_on_after_a_load() {
     let (tag, selection) = user.session.lasting_tag().unwrap();
     assert_eq!(tag, (plain.clone() + "mine").as_bytes());
     assert_eq!(selection, plain.len()..plain.len() + 2);
-    let bytes = crate::dump::write(&user.session.editor, "/d", (tag, selection)).unwrap();
+    let bytes = crate::dump::write(&user.session.editor, "/d", &(tag, selection)).unwrap();
     let mut last_id = 100;
     let dump = crate::dump::Dump::parse(&bytes).unwrap();
     let desk = dump.build(&mut last_id, |_, _, _| Ok(b"other\n".to_vec())).unwrap();
@@ -899,7 +905,7 @@ fn commands_go_on_after_a_load() {
     assert_eq!(user.said(Screen).trim_end(), plain + "mine");
     let ids: Vec<_> = user.session.editor.windows().collect();
     let said: Vec<_> = ids.into_iter().map(|id| user.said(Body(id))).collect();
-    assert!(said.contains(&"other\n".into()) && said.iter().any(|said| said.contains("a\nb\n")));
+    assert!(said.contains(&"b\na\n".into()) && said.iter().any(|said| said.contains("a\nb\n")));
 }
 
 /// Output that can't be undone is refused for a text whose first window is closed too, and what
@@ -921,5 +927,22 @@ fn output_for_the_window_that_is_left_is_put_in_as_for_one() {
         assert_eq!(user.body() == output, is_put);
         assert_eq!(user.errors().contains("undo"), !is_put);
         assert!(is_put || user.body() == "b\n");
+    }
+}
+
+/// What the user typed inside the name of a command that runs is in a dump, as it stays when the
+/// command ends.
+#[test]
+fn words_in_the_name_of_a_command_are_dumped() {
+    for (at, word) in [(5, " Mine"), (2, "x"), (0, "a "), (6, "b")] {
+        let mut user = User::new("");
+        let id = user.run("sleep").id;
+        user.tell(id, &[Report::Started(1), Report::Long]);
+        let start = user.said(Screen).find("sleep").unwrap();
+        user.session.editor.change(Screen, start + at..start + at, word.as_bytes()).unwrap();
+        let (tag, _) = user.session.lasting_tag().unwrap();
+        user.tell(id, &[Report::Ended(""), Report::Gone]);
+        assert_eq!(String::from_utf8(tag).unwrap(), user.said(Screen));
+        assert!(user.said(Screen).contains(word));
     }
 }

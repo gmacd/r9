@@ -17,12 +17,12 @@
 //!   aren't saved, `+`, `.` if it is the window at hand, a blank and its name.
 //! - `=` prints the name too, as `name:3,5`, which button 3 can go to.
 //! - The names of files are relative to the directory of the window at hand.
-//! - `e` is `Get`, but the window gets the name of the file.  It fails the first time when that would
-//!   lose changes, and so does `D`.
+//! - `e` is `Get`, but the window gets the name of the file.  It fails the first time when that
+//!   would lose changes, and so does `D`.
 //! - `w` is `Put`.  A part of the text is only written to other files than the window's own, and in
 //!   place.
-//! - Files are read and written for some 5 seconds at most.  What is begun then is finished, and the
-//!   next is an error.  `X/'/ w` goes on where an `X w` has ended.
+//! - Files are read and written for some 5 seconds at most.  What is begun then is finished, and
+//!   the next is an error.  `X/'/ w` goes on where an `X w` has ended.
 //! - `u` undoes changes of the window at hand only, whatever the same command did in others.
 //! - `D` closes all windows of a text.
 //! - The mark that `k` sets is of the text, for all its windows, stays there while that is changed,
@@ -47,8 +47,8 @@
 //! After an error the texts are as before and so is what is seen of them, but `Redo` may be gone,
 //! and what files and windows had done to them stands, as [`sam`] says.
 //!
-//! What `p`, `=`, `n` and `f` print, and what is wrong, is in `+Errors`.  An error in one of several
-//! lines says which.
+//! What `p`, `=`, `n` and `f` print, and what is wrong, is in `+Errors`.  An error in one of
+//! several lines says which.
 
 use alloc::format;
 use alloc::string::String;

@@ -43,10 +43,11 @@
 //! # Output that replaces text
 //!
 //! It is collected, and put in by one change when the command has ended well, where the selected
-//! text is by then, also when only another window of that text is left.  That must have the bytes that it had at the start: what the command didn't
-//! read, as what the user typed there or another command put there, is never replaced.  Then, and
-//! when the command failed or was killed, or the text is gone, or it could not be undone, the
-//! text stays, and what came goes to a window `+Output`.
+//! text is by then, also when only another window of that text is left.  That must have the bytes
+//! that it had at the start: what the command didn't read, as what the user typed there or another
+//! command put there, is never replaced.  Then, and when the command failed or was killed, or the
+//! text is gone, or it could not be undone, the text stays, and what came goes to a window
+//! `+Output`.
 //!
 //! # Limits
 //!
@@ -66,6 +67,7 @@ use core::ops::Range;
 use command::{ERR_NOMEM, Error as Reason};
 use edittext::{Change, NoMemory, Text};
 
+use crate::dump::TopTag;
 use crate::editor::{Error, Piece, Side, TextId, Track, WindowId, copied};
 use crate::names;
 use crate::report::{Report, Request};
@@ -169,6 +171,16 @@ impl Command {
     fn shown_name(&self) -> String {
         self.name.chars().take(NAME_MAX).collect::<String>() + " "
     }
+}
+
+/// How much at the start and at the end of `held` is of `name`, or nothing if some of that is
+/// missing.
+fn parts(held: &[u8], name: &[u8]) -> (usize, usize) {
+    let most = held.len().min(name.len());
+    let first = held.iter().zip(name).take_while(|(a, b)| a == b).count();
+    let ends = held.iter().rev().zip(name.iter().rev());
+    let last = ends.take(most - first).take_while(|(a, b)| a == b).count();
+    if first + last < most { (0, 0) } else { (first, last) }
 }
 
 impl Session {
@@ -372,18 +384,25 @@ impl Session {
     }
 
     /// What the tag at the top says, and what is selected there, without the commands that run.
-    pub(crate) fn lasting_tag(&self) -> Result<(Vec<u8>, Range<usize>), Error> {
+    pub(crate) fn lasting_tag(&self) -> Result<TopTag, Error> {
         let text = self.editor.text(TextId::Screen)?;
         let mut bytes = copied(text.slices(0..text.len()))?;
         let mut selection = self.editor.selection(TextId::Screen)?;
         let mut shown: Vec<_> = Vec::new();
         shown.try_reserve(self.commands.list.len()).map_err(NoMemory::from)?;
-        let tracks = self.commands.list.iter().filter_map(|command| command.shown);
-        shown.extend(tracks.filter_map(|track| self.editor.tracked(track).ok()));
-        shown.sort_unstable_by_key(|range| Reverse(range.start));
-        for range in shown {
-            selection = Change { at: range.start, old: range.len(), new: 0 }.adjust(selection);
-            bytes.drain(range);
+        shown.extend(
+            self.commands
+                .list
+                .iter()
+                .filter_map(|command| Some((self.editor.tracked(command.shown?).ok()?, command))),
+        );
+        shown.sort_unstable_by_key(|(range, _)| Reverse(range.start));
+        for (range, command) in shown {
+            let (first, last) = parts(&bytes[range.clone()], command.shown_name().as_bytes());
+            for part in [range.end - last..range.end, range.start..range.start + first] {
+                selection = Change { at: part.start, old: part.len(), new: 0 }.adjust(selection);
+                bytes.drain(part);
+            }
         }
         Ok((bytes, selection))
     }
@@ -423,11 +442,8 @@ impl Session {
     /// some at its end.
     fn take_out(&mut self, range: Range<usize>, name: &[u8]) -> Result<(), Error> {
         let held = self.editor.bytes(TextId::Screen, range.clone())?;
-        let most = held.len().min(name.len());
-        let first = held.iter().zip(name).take_while(|(a, b)| a == b).count();
-        let ends = held.iter().rev().zip(name.iter().rev());
-        let last = ends.take(most - first).take_while(|(a, b)| a == b).count();
-        if first + last < most {
+        let (first, last) = parts(held, name);
+        if first + last == 0 {
             return Ok(());
         }
         self.editor.change(TextId::Screen, range.end - last..range.end, b"")?;

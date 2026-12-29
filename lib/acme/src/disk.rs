@@ -19,7 +19,7 @@ use input::{Key, Pointer};
 use ninep::{DMDIR, Qid, Stat};
 
 use crate::editor::{Editor, TextId, WindowId, copied};
-use crate::session::{Files, Session};
+use crate::session::{Files, Give, Session};
 use crate::testalloc::with_allocations;
 
 struct File {
@@ -237,6 +237,19 @@ impl Files for Disk {
 
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason> {
         with_allocations(usize::MAX, || self.write_now(path, mode, pieces))
+    }
+
+    fn beside(&mut self, path: &str) -> String {
+        format!("{path}.~new")
+    }
+
+    fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason> {
+        let mut bytes = vec![];
+        give(&mut |piece| {
+            with_allocations(usize::MAX, || bytes.extend_from_slice(piece));
+            Ok(())
+        })?;
+        self.write(path, mode, [&bytes, b""])
     }
 
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {

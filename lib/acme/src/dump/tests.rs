@@ -16,7 +16,7 @@ use crate::tests::{Random, rounds};
 fn dumped(editor: &Editor) -> Vec<u8> {
     let tag = editor.text(TextId::Screen).unwrap();
     let selection = editor.selection(TextId::Screen).unwrap();
-    write(editor, "/d", (tag.slices(0..tag.len()).concat(), selection)).unwrap()
+    write(editor, "/d", &(tag.slices(0..tag.len()).concat(), selection)).unwrap()
 }
 
 /// The bytes of each text, in the order of a dump.
@@ -72,11 +72,12 @@ fn state(editor: &Editor) -> Vec<String> {
             let number = bodies.iter().position(|&id| id == body.id).unwrap_or(bodies.len());
             bodies.push(body.id);
             lines.push(format!(
-                "{:?} {number} {:?} {} {} {:?}",
+                "{:?} {number} {:?} {} {} {} {:?}",
                 of_tag(&window.tag),
                 pane.selection(),
                 body.is_kept,
                 body.is_unsaved(),
+                body.sheet.text().is_changed(),
                 body.sheet.text().slices(0..body.sheet.text().len()).concat(),
             ));
         }
@@ -107,8 +108,17 @@ fn varied() -> Player {
     p.editor.change(TextId::Body(unsaved), 0..3, b"1\n\xff").unwrap();
     let saved = p.open("/a/other", "text\n");
     p.editor.set_name(saved, b"/a/renamed").unwrap();
-    p.open("/a/", "file\nnew\n");
+    let dir = p.open("/a/", "file\nnew\n");
+    for id in [file, dir] {
+        p.editor.set_from_file(id).unwrap();
+    }
     p.open("/a/+Errors", "none\n");
+    p.open("/a/+Output", "output\n");
+    let said = p.open("/b/+Errors", "said\n");
+    p.editor.change(TextId::Body(said), 0..0, b"I").unwrap();
+    let typed = p.open("/b/", "listing\n");
+    p.editor.set_from_file(typed).unwrap();
+    p.editor.change(TextId::Body(typed), 0..0, b"I").unwrap();
     p.open("", "");
     let twin = p.editor.open_twin(file).unwrap();
     p.editor.open_twin(unsaved).unwrap();
@@ -126,7 +136,16 @@ fn all_kinds_of_texts_come_back() {
     check_round_trip(&p);
     let said = dumped(&p.editor);
     let said = String::from_utf8_lossy(&said);
-    for line in ["\nfile 470\n", "\ndirectory\n", "\nunsaved 6 ", "\nsaved 8 5\n", "\nother 5\n"] {
+    for line in [
+        "\nfile 470\n",
+        "\ndirectory\n",
+        "\nunsaved 6 ",
+        "\nsaved 8 5\n",
+        "\nother 0 5\n",
+        "\nother 1 6\n",
+        "\nsaved 10 7\n",
+        "\nother 1 9\n",
+    ] {
         assert!(said.contains(line), "{line:?} is not in {said}");
     }
     check_round_trip(&Player::sized(0, 300, 200));
@@ -155,7 +174,8 @@ fn places_and_sizes_come_back() {
     let others: Vec<_> = q.editor.windows().collect();
     for (id, other) in ids.into_iter().zip(others) {
         assert_eq!(p.area(TextId::Body(id)), q.area(TextId::Body(other)));
-        assert_eq!(p.origin(id), q.origin(other));
+        let place = |p: &Player, id| p.editor.desk.pane(TextId::Body(id)).unwrap().asked();
+        assert_eq!(place(&p, id), place(&q, other));
     }
 }
 
@@ -238,7 +258,7 @@ fn want_of_memory_is_an_error() {
     let whole = dumped(&p.editor);
     let is_done = |fails: usize| {
         let tag = (vec![], 0..0);
-        let written = with_allocations(fails, || write(&p.editor, "/d", tag).map(drop));
+        let written = with_allocations(fails, || write(&p.editor, "/d", &tag).map(drop));
         let built = with_allocations(fails, || {
             let mut last_id = 0;
             Dump::parse(&whole)?
