@@ -69,4 +69,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-37 | Each interrupt from user mode takes the lock of the process table | open |
 | S-60 | Stop the shell on the serial console, once the desktop can do without | after M9 |
 | S-61 | Keep the text of a program for a while after its last process | measure at M9-T15b, T16 |
-| S-62 | The boot self-tests leave ended processes in the process table | before M9-T17 |
+| S-62 | The boot self-tests leave ended processes in the process table | done (M9) |

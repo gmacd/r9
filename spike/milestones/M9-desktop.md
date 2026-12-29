@@ -149,8 +149,8 @@ and `winstart` is an `rc` script, by default in `/rc/bin`:
 - `NTAG` is 32: a mount has at most 32 requests unanswered. Every window has a read of `cons` waiting, or of `kbd` and
   `mouse`, and a flip. **Ten windows could stop all of them**, flips too. It has to be over 100, and a request that waits must never keep out
   the one that ends the wait. T12.
-- `NPROC` is 64, but ended self-tests hold 16 of them on `virt` with 8 GB (S-62), which leaves 48. A machine with windows has about 15,
-  each shell is one more, Doom three. Enough for now; S-62 goes before T17.
+- `NPROC` is 64. A machine with windows has about 15, each shell is one more, Doom three. Enough for now, since the ended
+  self-tests no longer hold 16 of them (S-62).
 
 ## Briefs
 

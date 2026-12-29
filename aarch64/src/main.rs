@@ -274,6 +274,14 @@ fn boot_program(name: &str, args: &[&[u8]]) -> port::proc::Pid {
     port::proc::uproc_loaded(name, loaded, Some(init_fds()))
 }
 
+/// Wait until each of `pids`, processes that the caller made, has ended, and free its place in
+/// the process table.
+fn collect(pids: impl IntoIterator<Item = port::proc::Pid>) {
+    for pid in pids {
+        port::proc::wait(pid).expect("the process ends");
+    }
+}
+
 /// Wait until no process that has ended still gives back memory, before a look at how much is
 /// used.
 fn wait_until_all_ended() {
@@ -310,8 +318,10 @@ const INIT_OK: &str = "init: halt";
 /// boot check.  Some may still give back theirs on other CPUs, which is waited for.  The last
 /// line printed says that all is back.  An init that ended in any other way, killed or by a
 /// failed check, may leave children and files behind, so then the one line `init died: <reason>`
-/// is all there is.
+/// is all there is.  The self-tests must have left no process before it.
 fn boot_init() {
+    let left = port::proc::wait(0);
+    assert!(left.is_err(), "init: a self-test left a process: {left:?}");
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
     let pid = boot_program("init", &[b"init"]);
@@ -357,8 +367,8 @@ static SELFTEST: port::mcslock::IrqLock<Selftest> =
     port::mcslock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
 
 /// The scheduler self-test: two letter processes each append their letter
-/// three times, yielding between, then exit; the caller waits by yielding
-/// until both are dead and prints `sched: self-test ok` if the buffer holds
+/// three times, yielding between, then exit; the caller waits until
+/// both are dead and prints `sched: self-test ok` if the buffer holds
 /// three `a`s and three `b`s, else panics.  Preemption lets the two
 /// processes run in any interleave, so the letters need not alternate; each
 /// append is atomic under the buffer's lock and each process appends its
@@ -367,9 +377,7 @@ static SELFTEST: port::mcslock::IrqLock<Selftest> =
 fn scheduler_selftest() {
     let pid_a = port::proc::kproc("a", selftest_letter, b'a' as usize);
     let pid_b = port::proc::kproc("b", selftest_letter, b'b' as usize);
-    while !port::proc::is_dead(pid_a) || !port::proc::is_dead(pid_b) {
-        port::proc::yield_now();
-    }
+    collect([pid_a, pid_b]);
 
     let (mut a_count, mut b_count) = (0usize, 0usize);
     SELFTEST.with(|selftest| {
@@ -420,9 +428,7 @@ fn sleep_selftest() {
 
     SLEEP_RENDEZ.sleep_uninterrupted(|| SLEEP_WAKED.load(core::sync::atomic::Ordering::Relaxed));
 
-    while !port::proc::is_dead(waker) {
-        port::proc::yield_now();
-    }
+    collect([waker]);
 
     let start = timer::monotonic_ns();
     port::sleep::sleep_ms_uninterrupted(50);
@@ -460,9 +466,7 @@ fn qlock_selftest() {
     let holder = port::proc::kproc("holder", selftest_qlock_holder, 0);
     let contender = port::proc::kproc("contender", selftest_qlock_contender, 0);
 
-    while !port::proc::is_dead(holder) || !port::proc::is_dead(contender) {
-        port::proc::yield_now();
-    }
+    collect([holder, contender]);
 
     let count = QLOCK_TEST.with(|count| *count);
     assert!(
@@ -513,9 +517,7 @@ fn preempt_selftest() {
         [(); port::mach::MAX_CPUS].map(|()| port::proc::kproc("spinner", selftest_spin, 0));
     let waker = port::proc::kproc("waker", selftest_flag, 0);
 
-    while !spinners.into_iter().chain([waker]).all(port::proc::is_dead) {
-        port::proc::yield_now();
-    }
+    collect(spinners.into_iter().chain([waker]));
 
     assert_eq!(
         PREEMPT_SPUN.load(core::sync::atomic::Ordering::Relaxed),
@@ -966,9 +968,7 @@ fn call_selftest() {
     }
     CALLS.store(usize::MAX, Release);
     CALL_RENDEZ.wakeup();
-    while !port::proc::is_dead(called) {
-        port::proc::yield_now();
-    }
+    collect([called]);
     println!("call: self-test ok, after {tries} wakes");
 }
 
@@ -998,9 +998,7 @@ fn memory_selftest() {
     let start = used();
     let pids: [_; MEMORY_PROCS] =
         core::array::from_fn(|n| port::proc::kproc("memory", selftest_memory, n + 1));
-    for pid in pids {
-        port::proc::wait(pid).expect("the process ends");
-    }
+    collect(pids);
     wait_until_all_ended();
     assert_eq!(used(), start, "memory: self-test failed: memory was lost");
     println!("memory: self-test ok");
@@ -1099,9 +1097,7 @@ fn compute(procs: usize, rounds: usize) -> u64 {
     });
     SPEED_RENDEZ.sleep_uninterrupted(|| SPEED_LEFT.load(Acquire) == 0);
     let took = timer::monotonic_ns() - start;
-    while !pids.into_iter().flatten().all(port::proc::is_dead) {
-        port::proc::yield_now();
-    }
+    collect(pids.into_iter().flatten());
     took
 }
 
