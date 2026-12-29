@@ -24,6 +24,8 @@ pub struct Buffer {
     bytes: Vec<u8>,
     gap: Range<usize>,
     blocks: Vec<Counts<u16>>,
+    /// The memory whose bytes may not be the ones that were counted.
+    stale: Range<usize>,
 }
 
 /// How many newlines and starts of characters there are in some bytes.
@@ -54,7 +56,7 @@ impl Buffer {
     /// A buffer that holds `bytes`.
     pub fn new(bytes: Vec<u8>) -> Result<Buffer, NoMemory> {
         let len = bytes.len();
-        let mut buffer = Buffer { bytes, gap: len..len, blocks: Vec::new() };
+        let mut buffer = Buffer { bytes, gap: len..len, blocks: Vec::new(), stale: 0..0 };
         buffer.blocks.try_reserve_exact(len.div_ceil(BLOCK))?;
         buffer.blocks.resize(len.div_ceil(BLOCK), Counts::default());
         buffer.recount(0..len);
@@ -93,6 +95,7 @@ impl Buffer {
         if range.start < gap && gap < range.end {
             let is_start_near = gap - range.start < range.end - gap;
             self.move_gap(if is_start_near { range.start } else { range.end });
+            self.settle();
         }
         let (side, base) = self.side(range.start);
         &side[range.start - base..range.end - base]
@@ -119,13 +122,36 @@ impl Buffer {
     /// Put `new` in place of the `old` bytes from `at` on.  What it has more than those must
     /// have been reserved, or be no more than the text had once.
     pub fn splice(&mut self, at: usize, old: usize, new: &[u8]) {
+        self.splice_first(at, old, new);
+        self.settle();
+    }
+
+    /// Do as [`splice`](Buffer::splice) for a change with more after it.  Only bytes can be asked
+    /// for then, until [`settle`](Buffer::settle).
+    pub fn splice_first(&mut self, at: usize, old: usize, new: &[u8]) {
         self.move_gap(at);
         let Range { start, end } = self.gap;
         self.bytes[start..start + new.len()].copy_from_slice(new);
         self.gap = start + new.len()..end + old;
-        self.recount(start..start + new.len());
-        self.recount(end..end + old);
+        self.spoil(start..end + old);
+    }
+
+    /// Have the memory in `range` be counted again.
+    fn spoil(&mut self, range: Range<usize>) {
+        self.stale = if self.stale.is_empty() {
+            range
+        } else {
+            self.stale.start.min(range.start)..self.stale.end.max(range.end)
+        };
+    }
+
+    /// Have all be in order after changes.
+    pub fn settle(&mut self) {
         self.mend();
+        let stale = core::mem::take(&mut self.stale);
+        if !stale.is_empty() {
+            self.recount(stale);
+        }
     }
 
     /// Move the gap out of the character it is in, if the bytes about it make one.
@@ -156,7 +182,7 @@ impl Buffer {
         }
         self.bytes.copy_within(from.clone(), into);
         self.gap = to..to + (end - start);
-        self.recount(from.start.min(into)..from.end.max(into + from.len()));
+        self.spoil(from.start.min(into)..from.end.max(into + from.len()));
     }
 
     /// Count again in the blocks where a byte in `range` of the memory may matter.

@@ -57,6 +57,9 @@
 extern crate alloc;
 
 mod address;
+mod batch;
+#[cfg(test)]
+mod batched;
 mod buffer;
 mod history;
 mod literal;
@@ -72,6 +75,7 @@ mod testalloc;
 mod tests;
 
 pub use address::{Address, AddressError, Patterns, delimited};
+pub use batch::{Batch, BatchError};
 pub use history::{Mark, RECORD};
 pub use select::name_start;
 
@@ -178,7 +182,8 @@ impl Text {
         if change.len() > 0 {
             self.history.reserve(change)?;
             self.buffer.reserve(change.new.saturating_sub(change.old))?;
-            self.history.add(change, self.buffer.slices(range), new);
+            let old = self.buffer.slices(range).into_iter();
+            self.history.add(change, old.chain([new]));
             self.buffer.splice(change.at, change.old, new);
         }
         Ok(Changed { change, is_undoable: !self.history.is_lost() })
@@ -189,6 +194,52 @@ impl Text {
     pub fn could_undo(&self, range: Range<usize>, new: usize) -> bool {
         let range = self.whole(range);
         self.history.can_keep(Change { at: range.start, old: range.len(), new })
+    }
+
+    /// Make all changes of a [`Batch`], which belong to one group.  `each` is given them in order,
+    /// each with the place where it is then.  Return whether the group can be undone.
+    ///
+    /// It takes time for the changes and for the bytes from the first of them to the last.  What is
+    /// between two that are very near counts as changed for the history, and in the changes that
+    /// undo and redo give.
+    pub fn change_all(
+        &mut self,
+        batch: &Batch,
+        mut each: impl FnMut(Change),
+    ) -> Result<bool, NoMemory> {
+        let (bytes, records) = batch.cost();
+        if records == 0 {
+            return Ok(true);
+        }
+        self.history.reserve_all(bytes, records)?;
+        self.buffer.reserve(batch.growth())?;
+        self.history.make_room(bytes, records);
+        let (mut put, mut taken) = (0, 0);
+        for run in batch.runs() {
+            let at = run.old.start + put - taken;
+            let old = self.buffer.slices(at..at + run.old.len());
+            let change = Change { at, old: run.old.len(), new: run.new_len() };
+            self.history.add(change, old.into_iter().chain(run.pieces(old)));
+            for (change, new) in run.changes() {
+                let change = Change { at: change.at + put - taken, ..change };
+                self.buffer.splice_first(change.at, change.old, new);
+                (put, taken) = (put + change.new, taken + change.old);
+                each(change);
+            }
+        }
+        self.buffer.settle();
+        Ok(!self.history.is_lost())
+    }
+
+    /// Whether all changes of `batch` could be undone if they were the next.
+    pub fn could_undo_all(&self, batch: &Batch) -> bool {
+        let (bytes, records) = batch.cost();
+        self.history.can_keep_all(bytes, records)
+    }
+
+    /// The most that the history may have.
+    pub fn history_limit(&self) -> usize {
+        self.history.limit()
     }
 
     /// Have the next change start a new group.
@@ -233,7 +284,7 @@ impl Text {
         let mut changed: Option<Range<usize>> = None;
         for _ in 0..count {
             let (change, new) = self.history.step(is_redo);
-            self.buffer.splice(change.at, change.old, new);
+            self.buffer.splice_first(change.at, change.old, new);
             let Range { start, end } = change.range();
             changed = Some(changed.map_or(start..end, |changed| {
                 let changed = change.adjust(changed);
@@ -241,6 +292,7 @@ impl Text {
             }));
             each(change);
         }
+        self.buffer.settle();
         changed.map(|Range { start, end }| {
             let last = self.floor(end);
             self.floor(start)..if last == end { end } else { self.next(last) }

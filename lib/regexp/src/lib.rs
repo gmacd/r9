@@ -184,6 +184,18 @@ impl Regexp {
         self.machine.borrow_mut().search(&self.program, text, start, work)
     }
 
+    /// The first match that is all in `range` of `text`, whose ends are where characters start, by
+    /// [`find_within`](Regexp::find_within).  `^` and `$` match only where a line of the whole text
+    /// starts and ends.
+    pub fn find_in(
+        &self,
+        text: &[u8],
+        range: Range<usize>,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
+        self.machine.borrow_mut().search_in(&self.program, text, range, work)
+    }
+
     /// Every match in `text`, each looked for from the end of the last.  An empty one
     /// right there is passed over.
     pub fn find_all(&self, text: &[u8]) -> impl Iterator<Item = Match> {

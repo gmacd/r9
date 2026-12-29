@@ -8,6 +8,7 @@ command = { path = "../command" }
 edittext = { path = "../edittext" }
 font = { path = "../font" }
 input = { path = "../input" }
+sam = { path = "../sam" }
 
 [dev-dependencies]
 ninep = { path = "../ninep" }

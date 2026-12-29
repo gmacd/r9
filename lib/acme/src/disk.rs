@@ -1,5 +1,6 @@
 //! Files in memory, and what the commands do with them.
 
+mod edited;
 mod looked;
 
 extern crate std;

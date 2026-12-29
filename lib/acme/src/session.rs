@@ -12,6 +12,7 @@
 //! | `Putall` | every window with changes whose file is there |
 //! | `New file ...` | a window for each |
 //! | `Look [text]` | the text, or else the selection, is found in the body, as [`find`] says |
+//! | `Edit command` | the command, one of `sam`'s, is done on the body, as [`edit`] says |
 //! | `Exit` | the program is to end |
 //!
 //! They are for the window whose tag or body they are in, or in another tag for the one where
@@ -56,6 +57,7 @@
 //! others.  A mounted file can't be told from one that nothing comes from, such as the console of
 //! a window: to open that takes what is typed there, until the program's patience ends.
 //!
+//! [`edit`]: crate::edit
 //! [`find`]: crate::find
 
 use alloc::format;
@@ -67,14 +69,14 @@ use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
 use edittext::Patterns;
 use input::{Key, Pointer};
 
-use crate::editor::{Editor, Error, Piece, Side, Task, TextId, WindowId};
+use crate::editor::{Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
 use crate::names;
 
 /// The permissions of a new file.
-const NEW_MODE: u32 = 0o666;
+pub(crate) const NEW_MODE: u32 = 0o666;
 
 /// The bits of a mode that are permissions.
-const PERMISSIONS: u32 = 0o777;
+pub(crate) const PERMISSIONS: u32 = 0o777;
 
 /// What the name of a new file has at its end until it takes the place of the old.
 const BESIDE: &str = ".~new";
@@ -156,8 +158,8 @@ struct Known {
 
 /// What could not be done, and why.
 pub(crate) struct Fault {
-    what: String,
-    why: Reason,
+    pub what: String,
+    pub why: Reason,
 }
 
 /// The fault of something with `what`.
@@ -198,11 +200,20 @@ pub struct Session {
     is_short: bool,
     /// The expression that was searched for last.
     pub(crate) patterns: Patterns,
+    /// The marks of windows that have one.
+    pub(crate) marks: Vec<Track>,
 }
 
 impl Session {
     pub fn new(editor: Editor, dir: String) -> Session {
-        Session { editor, dir, known: Vec::new(), is_short: false, patterns: Patterns::default() }
+        Session {
+            editor,
+            dir,
+            known: Vec::new(),
+            is_short: false,
+            patterns: Patterns::default(),
+            marks: Vec::new(),
+        }
     }
 
     /// Take a message of the mouse, and return whether the program is to end.
@@ -279,6 +290,7 @@ impl Session {
             }
             (b"Get", Some(id)) => self.get(id, &dir, arguments.next(), files),
             (b"Put", Some(id)) => self.put(id, &dir, arguments.next(), files),
+            (b"Edit", _) => self.edit(window, command, argument, &dir, files),
             (b"Look", Some(id)) => self.look_for(id, command, argument),
             (b"Get" | b"Put" | b"Look", None) => {
                 Err(with(&String::from_utf8_lossy(name))("no window"))
@@ -337,7 +349,7 @@ impl Session {
         Ok(())
     }
 
-    fn get(
+    pub(crate) fn get(
         &mut self,
         id: WindowId,
         dir: &str,
@@ -366,7 +378,7 @@ impl Session {
     }
 
     /// What a window for the file `path` has in its body.
-    fn load(
+    pub(crate) fn load(
         &mut self,
         path: &str,
         stat: &OwnedStat,
@@ -384,7 +396,7 @@ impl Session {
     }
 
     /// Do `work` on `len` bytes, and have `word` on the screen meanwhile if that may take long.
-    fn with_notice<F: Files, T>(
+    pub(crate) fn with_notice<F: Files, T>(
         &mut self,
         word: &str,
         len: usize,
@@ -412,7 +424,7 @@ impl Session {
         Ok(())
     }
 
-    fn put(
+    pub(crate) fn put(
         &mut self,
         id: WindowId,
         dir: &str,
@@ -569,7 +581,12 @@ impl Session {
 
     /// Find out whether a window may write over the file `path`.  It is an error, but only once,
     /// when that is not as the window knows it.
-    fn check_known(&mut self, id: WindowId, path: &str, now: &OwnedStat) -> Result<(), Reason> {
+    pub(crate) fn check_known(
+        &mut self,
+        id: WindowId,
+        path: &str,
+        now: &OwnedStat,
+    ) -> Result<(), Reason> {
         let known = self.known.iter().find(|known| known.window == id && known.path == path);
         let why = match known {
             Some(known) if known.version == Version::of(now) => return Ok(()),
@@ -581,7 +598,7 @@ impl Session {
     }
 
     /// Take it that a window may write over the file `path` as it is.
-    fn know(&mut self, id: WindowId, path: &str, stat: &OwnedStat) {
+    pub(crate) fn know(&mut self, id: WindowId, path: &str, stat: &OwnedStat) {
         let Session { editor, known, .. } = self;
         known.retain(|known| {
             let is_there = editor.windows().any(|other| other == known.window);
@@ -606,25 +623,35 @@ impl Session {
     /// Put `text` at the end of the window for messages of the directory `dir`.  Without memory
     /// for that nothing can be said.
     pub fn say(&mut self, dir: &str, text: &str) {
+        let _ = self.add_errors(dir, text.as_bytes(), true);
+    }
+
+    /// Put `bytes` at the end of the window for messages of `dir`, and have that in sight if this
+    /// `is_news`.
+    pub(crate) fn add_errors(
+        &mut self,
+        dir: &str,
+        bytes: &[u8],
+        is_news: bool,
+    ) -> Result<(), Error> {
         let name = names::of_directory(dir) + names::ERRORS;
         let mut windows = self.windows().into_iter();
         let held = windows.find(|&id| {
             self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
         });
         let id = match held {
-            Some(id) => self.editor.reveal(id).map(|()| id),
-            None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right),
+            Some(id) if is_news => self.editor.reveal(id).map(|()| id)?,
+            Some(id) => id,
+            None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right)?,
         };
-        let _ = id.and_then(|id| {
-            let body = TextId::Body(id);
-            let end = self.editor.text(body)?.len();
-            self.editor.change(body, end..end, text.as_bytes())
-        });
+        let body = TextId::Body(id);
+        let end = self.editor.text(body)?.len();
+        self.editor.change(body, end..end, bytes)
     }
 }
 
 /// The stat of the file `path`, or `None` when there is none.
-fn stat(path: &str, files: &mut impl Files) -> Result<Option<OwnedStat>, Reason> {
+pub(crate) fn stat(path: &str, files: &mut impl Files) -> Result<Option<OwnedStat>, Reason> {
     match files.stat(path) {
         Err(err) if err.is_not_found() => Ok(None),
         stat => stat.map(Some),

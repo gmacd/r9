@@ -74,6 +74,10 @@ impl History {
         }
     }
 
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub fn end_group(&mut self) {
         self.group = Group::New;
     }
@@ -114,11 +118,15 @@ impl History {
         change.old == 0 && last.is_some_and(|last| last.change.range().end == change.at)
     }
 
-    /// How to make room for `change`.  When there is too little, a quarter
-    /// of the limit is made free, so that this is seldom.  The open group stays whole.
+    /// How to make room for `change`.
     fn plan(&self, change: Change) -> Plan {
+        self.plan_for(change.len() + if self.is_joined(change) { 0 } else { RECORD })
+    }
+
+    /// How to make room for changes that count for `more`.  When there is too little, a quarter
+    /// of the limit is made free, so that this is seldom.  The open group stays whole.
+    fn plan_for(&self, more: usize) -> Plan {
         let mut plan = Plan { records: 0, bytes: 0, is_kept: !self.is_lost() };
-        let more = change.len() + if self.is_joined(change) { 0 } else { RECORD };
         let all = self.done_bytes + self.done * RECORD + more;
         if all <= self.limit {
             return plan;
@@ -142,18 +150,53 @@ impl History {
 
     /// Make room for `change`, so that [`add`](History::add) works.
     pub fn reserve(&mut self, change: Change) -> Result<(), NoMemory> {
-        let plan = self.plan(change);
+        self.reserve_for(self.plan(change), change.len(), 1)
+    }
+
+    /// Whether `records` changes, which take out and put in `bytes`, could be undone with the group.
+    pub fn can_keep_all(&self, bytes: usize, records: usize) -> bool {
+        records == 0 || self.plan_for(bytes + records * RECORD).is_kept
+    }
+
+    /// Do as [`reserve`](History::reserve) for so many changes.
+    pub fn reserve_all(&mut self, bytes: usize, records: usize) -> Result<(), NoMemory> {
+        self.reserve_for(self.plan_for(bytes + records * RECORD), bytes, records)
+    }
+
+    fn reserve_for(&mut self, plan: Plan, bytes: usize, records: usize) -> Result<(), NoMemory> {
         if plan.is_kept {
-            let bytes = self.done_bytes - plan.bytes + change.len();
+            let bytes = self.done_bytes - plan.bytes + bytes;
             self.bytes.try_reserve(bytes.saturating_sub(self.bytes.len()))?;
-            let records = self.done - plan.records + 1;
+            let records = self.done - plan.records + records;
             self.records.try_reserve(records.saturating_sub(self.records.len()))?;
         }
         Ok(())
     }
 
-    /// Add a change that has been given room, which takes out `old` and puts in `new`.
-    pub fn add(&mut self, change: Change, old: [&[u8]; 2], new: &[u8]) {
+    /// Forget what could be redone, and as much of the oldest as changes need that were given room
+    /// by [`reserve_all`](History::reserve_all).
+    pub fn make_room(&mut self, bytes: usize, records: usize) {
+        let plan = self.plan_for(bytes + records * RECORD);
+        self.drop_undone();
+        if plan.is_kept {
+            self.forget(plan);
+        }
+    }
+
+    fn forget(&mut self, plan: Plan) {
+        self.oldest =
+            self.records.drain(..plan.records).next_back().map_or(self.oldest, |last| last.after);
+        self.bytes.drain(..plan.bytes);
+        if let Group::Open(first) = &mut self.group {
+            *first -= plan.records;
+        }
+        self.done = self.records.len();
+        self.done_bytes = self.bytes.len();
+    }
+
+    /// Add a change that has been given room, with the bytes that it takes out and after them those
+    /// that it puts in.
+    pub fn add<'a>(&mut self, change: Change, bytes: impl Iterator<Item = &'a [u8]>) {
         let plan = self.plan(change);
         let is_joined = self.is_joined(change);
         self.newest.0 += 1;
@@ -167,22 +210,12 @@ impl History {
             self.group = Group::Lost;
             return;
         }
-        self.oldest =
-            self.records.drain(..plan.records).next_back().map_or(self.oldest, |last| last.after);
-        self.bytes.drain(..plan.bytes);
-        let is_first = match &mut self.group {
-            Group::Open(first) => {
-                *first -= plan.records;
-                false
-            }
-            _ => {
-                self.group = Group::Open(self.records.len());
-                true
-            }
-        };
-        for bytes in [old[0], old[1], new] {
-            self.bytes.extend_from_slice(bytes);
+        self.forget(plan);
+        let is_first = !self.is_open();
+        if is_first {
+            self.group = Group::Open(self.records.len());
         }
+        bytes.for_each(|bytes| self.bytes.extend_from_slice(bytes));
         match self.records.last_mut() {
             Some(last) if is_joined => {
                 last.change.new += change.new;

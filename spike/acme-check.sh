@@ -7,9 +7,11 @@
 # 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
 # and one in directories that are bound together stay where they are; keys that are typed after a
 # click while a file is saved go to the text that was clicked; button 3 at a line of grep opens the
-# file there, and three clicks at one word go to three places; and no process of acme is left
+# file there, and three clicks at one word go to three places; Edit replaces and deletes all
+# matches, and one Undo takes that back; and no process of acme is left
 # after Exit, a kill of all or only the first, and when its window is deleted.
-# With KEEP_SHOT the last screenshot is kept in that file.
+# With KEEP_SHOT the last screenshot is kept in that file when the check fails, and with KEEP_EDIT
+# the one after the first Edit.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -236,6 +238,40 @@ wait_for "the word after it is not found" has_pixels "26,$(row 19),$selection" "
 click $right 40 $(($(row 14) + 9))
 wait_for "the first word is not found again" has_pixels "26,$(row 14),$selection" "26,$(row 19),$body"
 shell "kill acme | rc; echo finders^' were killed'" "finders were killed"
+until_shell gone "a kill leaves a process"
+
+# Two commands of Edit are typed in the tag, each after all that is there, and run by a sweep.
+# One Undo takes back all that the second did.  The right column goes first, so that the tag has room.
+shell "{ echo a cat; echo a bat } >e; echo e^' is made'" "e is made"
+start e
+click $middle 760 62
+wait_for "Delcol leaves the column" has_pixels 800,84,$tag 800,400,$body
+edit_with() {
+    before=$1 command=$2
+    shift 2
+    click $left 900 84
+    type_keys "$@"
+    wait_for "the command is not typed" has_pixels $((26 + 10 * (${#before} + ${#command}))),84,000000
+    go $((26 + 10 * ${#before} + 2)) 84
+    echo "mouse_button $middle" >&3
+    go $((26 + 10 * (${#before} + ${#command}) + 3)) 84
+    echo "mouse_button 0" >&3
+}
+edit_with "/tmp/t/e Del Snarf | Look " "Edit ,s/a/b/g" shift-e d i t spc comma s slash a slash b slash g
+wait_for "Edit changes nothing" has_pixels "16,84,$filled"
+[ -z "${KEEP_EDIT:-}" ] || cp "$dir/shot.ppm" "$KEEP_EDIT"
+run "/tmp/t/e Del Snarf Undo Put" 74 Put
+until_shell "has e 'b cbt b bbt'" "Edit ,s has not replaced all"
+edit_with "/tmp/t/e Del Snarf Undo | Look Edit ,s/a/b/g" " Edit ,x/b/ d" \
+    spc shift-e d i t spc comma x slash b slash spc d
+wait_for "Edit changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/e Del Snarf Undo Put" 74 Put
+until_shell "has e 'ct t'" "Edit ,x has not deleted all"
+run "/tmp/t/e Del Snarf Undo" 74 Undo
+wait_for "Undo changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/e Del Snarf Undo Redo Put" 74 Put
+until_shell "has e 'b cbt b bbt'" "one Undo is not enough"
+shell "kill acme | rc; echo editors^' were killed'" "editors were killed"
 until_shell gone "a kill leaves a process"
 
 # A path that is bound to a file in another directory, and a file whose directory has another
