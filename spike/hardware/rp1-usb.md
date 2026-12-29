@@ -208,3 +208,9 @@ are in `lib/usb/src/tests/board.rs`, but for the mouse's device descriptor.
   about running, turning and firing together and about keys that stick. Not tried yet: repeat, the
   shell, the mouse. Which of its two
   interfaces the keyboard types on isn't known.
+
+Twenty boots of `spike/usb` (da810cb) by remote reset, 2026-12-29: all passed `pi500.txt`.
+
+- The keyboard and the mouse were found in each. On both controllers all 10000 commands ended by an
+  interrupt, 0 found late, 56 ms.
+- r9 said `rp1 is kept from memory` at each of the 19 resets of a kernel with this driver.
