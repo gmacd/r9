@@ -198,7 +198,7 @@ queues the process it has just run calls nobody, since it looks at the queue nex
 process that yields, or is cut short, thus stays where it is while others idle. A
 process has no CPU of its own, so one that slept may go on anywhere.
 
-## 41. A press beside a popup removes it
+## 42. A press beside a popup removes it
 
 2026-12-29, M9-T15a. A popup, which is what `wsys` calls a window made with `-m`, has the mouse
 until it goes. Its program may hang, or read the mouse and never end, and a server can't tell
@@ -206,7 +206,7 @@ that from a user who thinks. So the first press outside it, after it has come, d
 window is told of that press. A popup that covers the whole screen would leave no such place, so
 one must leave 40 columns or 40 rows free. For the same reason it can't be hidden, moved or lowered.
 
-## 42. Where a popup goes, and what is kept for it
+## 43. Where a popup goes, and what is kept for it
 
 2026-12-29, M9-T15a. Its middle is where the button went down, not where the mouse is when the
 program has started: a quick click is in the menu even if the mouse has moved on. What the mouse
@@ -214,14 +214,19 @@ did since is given to it when it opens `mouse`. The 2 s that this is kept need n
 tell whether they are over, so the server looks at the clock at each. A script that is not
 there is noticed at once by the process that starts them; one that dies costs the 2 s.
 
-## 43. `sweep` and `pick` take the right button, and a sweep is the picture
+Each such press has a number. The script gets it in the variable `press`, `window -m` passes it on as
+`-p`, and while a press is kept only a popup with its number is made. So a script that is late does not
+take the press of the next. When none is kept, a late popup opens at the mouse, without a click. What
+is kept is dropped when `sweep` or `pick` is asked: such a script needs the mouse and no popup.
+
+## 44. `sweep` and `pick` take the right button, and a sweep is the picture
 
 2026-12-29, M9-T15a. As in Plan 9, the right button answers and any other gives up. A click
 answers when the button comes up, so the next question starts with no button down. A press on
 the background is no answer to `pick`, and neither are fewer than 8 pixels, either way, to `sweep`. What was
 swept is the window's picture, as `-r` takes it, so the border and the title are outside it.
 
-## 44. A menu's script has the console and copies of what `wsys` was started with
+## 45. A menu's script has the console and copies of what `wsys` was started with
 
 2026-12-29, M9-T15a. The name space, the environment and the working directory are those at the start of
 `wsys`, not those of the shell now. The windows are not mounted there: a script that needs them

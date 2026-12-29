@@ -293,9 +293,9 @@ fn a_popup_has_room_beside_the_most_windows() {
     assert_eq!(client.attach("new").unwrap_err(), "too many windows");
 }
 
-/// Make a popup of 20 by 20 and open its `mouse`: the fids of both.
-fn popup(client: &mut Client) -> [u32; 2] {
-    let root = client.attach("new -m -r 0 0 20 20").unwrap();
+/// Make a popup of 20 by 20 for the press `press` and open its `mouse`: the fids of both.
+fn popup(client: &mut Client, press: u32) -> [u32; 2] {
+    let root = client.attach(&format!("new -p {press} -m -r 0 0 20 20")).unwrap();
     [root, client.open(root, "mouse", OREAD).unwrap()]
 }
 
@@ -304,7 +304,7 @@ fn a_popup_has_the_mouse_until_it_goes() {
     let mut client = Client::new();
     let [_, window, _] = with_inputs(&mut client, 10);
     client.point(12, 33, 1);
-    let [root, mouse] = popup(&mut client);
+    let [root, mouse] = popup(&mut client, 0);
     drag(&mut client, &[(150, 110, 1), (12, 33, 0), (12, 34, 0), (12, 34, 4)]);
     assert_eq!(client.drain(window), ["2 3 1", "2 3 0"], "the window did not let go");
     assert_eq!(client.drain(mouse), ["10 10 1", "10 10 0", "10 11 4"]);
@@ -348,10 +348,10 @@ fn a_script_is_told_the_button_and_the_window() {
     client.attach("new -r 10 30 40 20").unwrap();
     let [_, _, _] = with_inputs(&mut client, 60);
     let cases = [
-        ((12, 33, 4), "3 1\n"),
-        ((12, 33, 2), "2 1\n"),
-        ((150, 110, 4), "3\n"),
-        ((150, 110, 2), "2\n"),
+        ((12, 33, 4), "3 % 1\n"),
+        ((12, 33, 2), "2 % 1\n"),
+        ((150, 110, 4), "3 %\n"),
+        ((150, 110, 2), "2 %\n"),
         ((12, 33, 6), ""),
         ((12, 33, 8), ""),
         ((62, 33, 4), ""),
@@ -359,13 +359,15 @@ fn a_script_is_told_the_button_and_the_window() {
         ((12, 10, 2), ""),
         ((12, 10, 4), ""),
     ];
+    let mut number = 0;
     for ((x, y, buttons), text) in cases {
         let mut replies = client.point(x, y, buttons);
         replies.extend(client.point(x, y, 0));
         if text.is_empty() {
             assert!(replies.is_empty(), "{replies:?} at {x}, {y}, {buttons}");
         } else {
-            assert_eq!(replies, told(text));
+            number += 1;
+            assert_eq!(replies, told(&text.replace('%', &number.to_string())));
             assert!(client.start_read(START_TAG, START).is_empty());
             client.write(START, "none").unwrap();
         }
@@ -376,10 +378,10 @@ fn a_script_is_told_the_button_and_the_window() {
 fn a_quick_click_is_kept_for_the_popup() {
     let mut client = with_starter();
     let [_, window, _] = with_inputs(&mut client, 10);
-    assert_eq!(client.point(100, 90, 4), told("3\n"));
+    assert_eq!(client.point(100, 90, 4), told("3 1\n"));
     drag(&mut client, &[(104, 92, 4), (105, 93, 0), (12, 33, 0)]);
     client.server.set_time(1000 + KEEP_MS - 1);
-    let root = client.attach("new -m -r 0 0 20 20").unwrap();
+    let root = client.attach("new -p 1 -m -r 0 0 20 20").unwrap();
     assert_eq!(client.get(root, "wctl").unwrap(), "90 80 20 20 visible\n");
     client.point(13, 34, 0);
     client.server.set_time(1000 + 5 * KEEP_MS);
@@ -411,7 +413,7 @@ fn a_popup_that_never_comes_leaves_the_mouse() {
         let first = if is_held { vec![] } else { vec!["4 3 0"] };
         assert_eq!(client.drain(window), first);
         expect_mouse(&mut client, window);
-        let [_, mouse] = popup(&mut client);
+        let [_, mouse] = popup(&mut client, 1);
         assert!(client.drain(mouse).is_empty(), "it got what is over");
     }
 }
@@ -429,7 +431,7 @@ fn a_script_that_cannot_run_leaves_the_mouse_at_once() {
     client.point(100, 90, 0);
     client.point(12, 33, 0);
     assert!(client.drain(window).is_empty(), "none was said of a press that was not told");
-    assert_eq!(client.start_read(START_TAG, START), told("3\n"));
+    assert_eq!(client.start_read(START_TAG, START), told("3 2\n"));
     assert_eq!(client.write(START, "some").unwrap_err(), "bad argument");
     client.write(START, "none").unwrap();
     expect_mouse(&mut client, window);
@@ -452,22 +454,22 @@ fn without_a_starter_no_press_is_kept() {
 #[test]
 fn one_script_at_a_time_is_told() {
     let mut client = with_starter();
-    assert_eq!(client.point(100, 90, 4), told("3\n"));
+    assert_eq!(client.point(100, 90, 4), told("3 1\n"));
     assert!(client.start_read(START_TAG, START).is_empty());
     assert!(drag(&mut client, &[(100, 90, 0), (100, 90, 2), (100, 90, 0)]).is_empty());
-    let [root, mouse] = popup(&mut client);
+    let [root, mouse] = popup(&mut client, 1);
     assert_eq!(client.drain(mouse), ["10 10 4", "10 10 0", "10 10 2", "10 10 0"]);
     assert!(drag(&mut client, &[(100, 90, 4), (100, 90, 0)]).is_empty());
     client.clunk(mouse);
     client.clunk(root);
-    assert_eq!(client.point(100, 90, 2), told("2\n"));
+    assert_eq!(client.point(100, 90, 2), told("2 2\n"));
 }
 
 #[test]
 fn a_question_waits_for_the_popup_to_go() {
     let mut client = with_starter();
     client.point(100, 90, 4);
-    let [root, mouse] = popup(&mut client);
+    let [root, mouse] = popup(&mut client, 1);
     ask(&mut client, "sweep", 7);
     client.point(100, 90, 0);
     assert_eq!(client.drain(mouse), ["10 10 4", "10 10 0"]);
@@ -478,6 +480,48 @@ fn a_question_waits_for_the_popup_to_go() {
     client.frame();
     assert_eq!(client.pixel(100, 90), 0xffff_ffff, "there is no cross");
     assert_eq!(drag(&mut client, &[(10, 10, 4), (29, 29, 0)]), [say(7, "10 10 20 20\n")]);
+}
+
+#[test]
+fn a_question_ends_the_keeping_of_a_press() {
+    for is_held in [true, false] {
+        for name in ["sweep", "pick"] {
+            let mut client = with_starter();
+            with_inputs(&mut client, 10);
+            client.point(100, 90, 4);
+            client.point(101, 90, 4 * u32::from(is_held));
+            ask(&mut client, name, 7);
+            client.frame();
+            assert_eq!(client.pixel(101, 90), 0xffff_ffff, "there is no cross");
+            assert!(client.point(100, 90, 0).is_empty(), "the kept press answered");
+            let wanted = if name == "sweep" { "12 33 20 20\n" } else { "1\n" };
+            assert_eq!(drag(&mut client, &[(12, 33, 4), (31, 52, 0)][..1]), []);
+            let to = if name == "sweep" { (31, 52, 0) } else { (13, 33, 0) };
+            assert_eq!(drag(&mut client, &[to]), [say(7, wanted)]);
+        }
+    }
+}
+
+#[test]
+fn a_late_popup_does_not_take_the_next_press() {
+    let mut client = with_starter();
+    client.point(20, 90, 4);
+    client.point(20, 90, 0);
+    client.server.set_time(1000 + KEEP_MS);
+    assert!(client.start_read(START_TAG, START).is_empty());
+    assert_eq!(client.point(100, 90, 2), told("2 2\n"));
+    for late in ["new -p 1 -m", "new -m", "new -m -p 3"] {
+        let refused = client.attach(late).unwrap_err();
+        assert_eq!(refused, "popup is not for the last press", "{late}");
+    }
+    let [root, mouse] = popup(&mut client, 2);
+    assert_eq!(client.drain(mouse), ["10 10 2"]);
+    client.point(100, 90, 0);
+    client.clunk(mouse);
+    client.clunk(root);
+    let [_, mouse] = popup(&mut client, 1);
+    assert!(client.drain(mouse).is_empty(), "a late one is there without a click");
+    assert_eq!(client.attach("new -p x -m").unwrap_err(), "bad argument");
 }
 
 #[test]
@@ -521,43 +565,94 @@ fn the_hidden_windows_are_named() {
     assert_eq!(client.get(all, "hidden").unwrap(), "one\n");
 }
 
+/// What one round of [`whatever_clients_do_the_mouse_comes_back`] has open.
+#[derive(Default)]
+struct Opened {
+    popup: Option<u32>,
+    mouse: Option<u32>,
+    questions: Vec<u32>,
+}
+
+/// Do something at random that a program or a user can do.
+fn do_anything(client: &mut Client, opened: &mut Opened, all: u32, tag: u16, random: &mut Random) {
+    match random.below(16) {
+        0 | 1 => {
+            let press = random.below(4);
+            if let Ok(root) = client.attach(&format!("new -m -p {press} -r 0 0 20 20")) {
+                opened.popup = Some(root);
+                opened.mouse = None;
+            }
+        }
+        2 => {
+            if let Some(root) = opened.popup {
+                opened.mouse = client.open(root, "mouse", OREAD).ok().or(opened.mouse);
+            }
+        }
+        3 => opened.mouse.take().into_iter().for_each(|fid| client.clunk(fid)),
+        4 => {
+            for fid in opened.popup.take().into_iter().chain(opened.mouse.take()) {
+                client.clunk(fid);
+            }
+        }
+        5 | 6 => {
+            let name = ["sweep", "pick"][random.below(2)];
+            if let Ok(fid) = client.open(all, name, OREAD) {
+                opened.questions.push(fid);
+                client.start_read(tag, fid);
+            }
+        }
+        7 if !opened.questions.is_empty() => {
+            let fid = opened.questions.swap_remove(random.below(opened.questions.len()));
+            client.send(9, &T::Clunk { fid });
+        }
+        8 => drop(client.send(9, &T::Flush { oldtag: tag - random.below(9) as u16 })),
+        9 => drop(client.send(START_TAG, &T::Read { fid: START, offset: 0, count: 20 })),
+        10 => client.write(START, "none").unwrap(),
+        11 | 12 => {
+            let id = random.below(3) + 1;
+            let command = ["hide", "unhide", "top", "bottom", "current"][random.below(5)];
+            let _ = client.put(all, &format!("{id}/wctl"), command);
+        }
+        _ => {
+            let buttons = [0, 0, 1, 2, 4, 4, 5, 8, 12, 16][random.below(10)];
+            client.point(random.below(WIDTH) as i32, random.below(HEIGHT) as i32, buttons);
+        }
+    }
+}
+
 #[test]
 fn whatever_clients_do_the_mouse_comes_back() {
     let mut random = Random(11);
-    for _ in 0..300 {
+    for _ in 0..500 {
         let mut client = with_starter();
         let mut time = 1000;
         let [_, window, _] = with_inputs(&mut client, 10);
+        let [_, other, _] = with_inputs(&mut client, 60);
         let all = client.attach("").unwrap();
-        for tag in 10..60 {
-            match random.below(9) {
-                0 => drop(client.attach("new -m -r 0 0 20 20")),
-                1 | 2 => {
-                    let name = ["sweep", "pick"][random.below(2)];
-                    if let Ok(fid) = client.open(all, name, OREAD) {
-                        client.start_read(tag, fid);
-                    }
-                }
-                3 => drop(client.send(9, &T::Flush { oldtag: tag - random.below(9) as u16 })),
-                4 => {
-                    client.send(START_TAG, &T::Read { fid: START, offset: 0, count: 20 });
-                }
-                5 => time += random.below(900) as u32,
-                _ => {
-                    let buttons = [0, 1, 2, 4, 4, 5][random.below(6)];
-                    client.point(random.below(WIDTH) as i32, random.below(HEIGHT) as i32, buttons);
-                }
-            }
+        let mut opened = Opened::default();
+        for tag in 10..90 {
+            do_anything(&mut client, &mut opened, all, tag, &mut random);
+            time += random.below(300) as u32;
             client.server.set_time(time);
+            if let Some(mouse) = opened.mouse.filter(|_| random.below(4) == 0)
+                && client.get(opened.popup.unwrap(), "wctl").is_ok()
+            {
+                client.drain(window);
+                client.drain(other);
+                client.point(tag.into(), 60, 0);
+                assert_ne!(client.drain(mouse), [""; 0], "the popup has no mouse");
+                let of_windows = [client.drain(window), client.drain(other)].concat();
+                assert!(of_windows.is_empty(), "a window has the mouse of a popup");
+            }
         }
-        client.put(all, "1/wctl", "move 10 30").unwrap();
-        client.put(all, "1/wctl", "current").unwrap();
         client.point(150, 5, 0);
         client.server.set_time(time + KEEP_MS);
         for (x, y) in [(159, 0), (0, 119), (159, 119), (0, 0)] {
             drag(&mut client, &[(x, y, 1), (x, y, 0)]);
         }
-        client.put(all, "1/wctl", "move 10 30").unwrap();
+        for command in ["unhide", "move 10 30", "top", "current"] {
+            client.put(all, "1/wctl", command).unwrap();
+        }
         expect_mouse(&mut client, window);
     }
 }

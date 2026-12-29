@@ -193,11 +193,6 @@ impl Mouse {
         }
     }
 
-    /// Whether a program reads.
-    pub fn is_open(&self) -> bool {
-        self.is_open
-    }
-
     pub fn is_ready(&self) -> bool {
         self.len > 0 || self.is_changed
     }
@@ -225,6 +220,11 @@ impl Mouse {
     /// Have no program read any more.
     pub fn close(&mut self) {
         self.is_open = false;
+    }
+
+    /// Whether a program reads.
+    pub fn is_open(&self) -> bool {
+        self.is_open
     }
 }
 

@@ -1,5 +1,6 @@
 //! The screen: its sizes, as `/dev/fbctl` describes them, and its pixels in memory.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -7,6 +8,9 @@ use crate::{Error, File, MBEFORE, MREPL, ORDWR, OREAD, last_error};
 
 /// The bytes of a pixel in `/dev/fb`: blue, green, red, and one that is all ones.
 pub const PIXEL_LEN: usize = 4;
+
+/// The variable that a script has which `wsys` starts for a press of a button: its number.
+pub const PRESS: &str = "press";
 
 /// The sizes of the screen.
 #[derive(Clone, Copy)]
@@ -42,7 +46,19 @@ pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
             crate::path_bind("/dev/null", path, MREPL)?;
         }
     }
-    crate::path_mount(server, "/dev", MBEFORE, Some(&alloc::format!("new {spec}")))
+    let press = if spec.starts_with("-m") { press() } else { String::new() };
+    crate::path_mount(server, "/dev", MBEFORE, Some(&alloc::format!("new {press}{spec}")))
+}
+
+/// The option that says which press of a button a window for a menu is for, if this program is
+/// of a script that was started for one.
+fn press() -> String {
+    let mut number = [0; 12];
+    let number = crate::getenv(PRESS, &mut number).unwrap_or(b"");
+    match core::str::from_utf8(number) {
+        Ok(number) if !number.is_empty() => alloc::format!("-p {number} "),
+        _ => String::new(),
+    }
 }
 
 /// What `ctl`, which is `/dev/fbctl`, says: the screen, and where in its memory

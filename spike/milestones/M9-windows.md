@@ -27,7 +27,7 @@ knows about windows.
 | Spec | Tree |
 |---|---|
 | none | a directory for each window, by number, for a control program or a script. Mounted on `/mnt`, the third window is moved by `echo move 100 100 >/mnt/3/wctl` |
-| `new [-m] [-r x y width height] [-l label]` | makes a window, and shows its directory. With `-m` it is a popup, for a menu: see below |
+| `new [-m] [-p press] [-r x y width height] [-l label]` | makes a window, and shows its directory. With `-m` it is a popup, for a menu: see below |
 
 Beside the windows' directories the first has three files (T15a):
 
@@ -40,6 +40,8 @@ Beside the windows' directories the first has three files (T15a):
 - `sweep` and `pick` have one reader each. An open gives one answer, and then the end of the file. Another button gives up: the answer is empty.
 - A **popup** has no border, is above all others and all on the screen, and has the mouse until it goes, but never the keys. Its middle is where the press was
   that it is for, or where the mouse is. Of `-r` only the size counts. There is one at a time. Its `wctl` takes only `delete`. A press beside it removes it.
+- `-p` is the number of the press that a popup is for, which the script has in the variable `press`. `window -m` passes it on. While a press is kept for a popup, one
+  with another number, or none, is refused.
 
 A window's directory:
 

@@ -5,12 +5,15 @@
 //!   come, removes it, so one whose program hangs is in nobody's way.
 //! - **A question**: a read of `sweep` waits until a rectangle was drawn with the right button
 //!   down, and one of `pick` until a window was clicked with it.  Another button gives up,
-//!   and the read is then empty, as it is when there is no mouse.
+//!   and the read is then empty, as it is when there is no mouse.  A popup goes before a
+//!   question, and a question before a press that is kept for a popup.
 //! - **A border** that the right button goes down on moves its window.
 //! - **A script**: when the middle or the right button goes down where no program reads the
-//!   mouse, a read of the private file `start` says which button and which window.  What the
-//!   mouse does from the press on is kept for [`KEEP_MS`], and is given to the popup that comes by then.
-//!   It is dropped then, or at once when `none` is written to `start`.
+//!   mouse, a read of the private file `start` says which button, the number of the press, and
+//!   which window.  What the mouse does from the press on is kept for [`KEEP_MS`], and is
+//!   given to the popup that comes by then with that number.  No other can come meanwhile.  It
+//!   is dropped when the time is over, when a question is asked, and when `none` is written to
+//!   `start`.
 //!
 //! No timer is needed for that: only a request can tell whether the time is over, so it is
 //! enough to look at the clock at each.
@@ -40,6 +43,7 @@ const RIGHT: u32 = 4;
 const ERR_INUSE: &str = "file in use";
 const ERR_READING: &str = "a read of the file waits already";
 const ERR_CLOSED: &str = "file was closed";
+const ERR_PRESS: &str = "popup is not for the last press";
 const ERR_BADARG: &str = "bad argument";
 
 /// A file whose read waits for what the user does with the mouse.
@@ -80,8 +84,9 @@ enum Grip {
     Spent,
     /// The popup `window`.  Until its program opens `mouse`, what that will read is in `unread`.
     Popup { window: u32, unread: Option<Box<Mouse>> },
-    /// The popup that a script may make, for a press at `at`, of which `start` says `text`.
-    Kept { at: (i32, i32), since: u32, text: String, is_told: bool, kept: Box<Mouse> },
+    /// The popup that a script may make, for the press `number` at `at`, of which `start` says
+    /// `text`.
+    Kept { number: u32, at: (i32, i32), since: u32, text: String, is_told: bool, kept: Box<Mouse> },
     /// The window `window`, whose corner is `offset` from the mouse.
     Border { window: u32, offset: (i32, i32) },
     /// The rectangle from this place on.
@@ -112,6 +117,8 @@ pub(crate) struct Hand {
     /// Whether scripts can be started, and the tag of the read that waits for one.
     has_starter: bool,
     starter: Option<u16>,
+    /// The number of the last press that a script is for.
+    last_press: u32,
 }
 
 impl Hand {
@@ -125,6 +132,7 @@ impl Hand {
             asking: None,
             has_starter: false,
             starter: None,
+            last_press: 0,
         }
     }
 
@@ -230,7 +238,7 @@ impl Hand {
 
     /// What the press that just came takes the mouse for, if it is for none of the windows and
     /// gives no question up.
-    fn grasp<M: Memory>(&self, desk: &Desk<M>, inputs: &Inputs) -> Option<Grip> {
+    fn grasp<M: Memory>(&mut self, desk: &Desk<M>, inputs: &Inputs) -> Option<Grip> {
         let Pointer { x, y, .. } = self.now;
         let hit = desk.window_at(x, y);
         let button = match self.now.held() {
@@ -253,21 +261,26 @@ impl Hand {
         if !self.has_starter || hit.is_some_and(|hit| inputs.has_mouse_open(hit.id)) {
             return None;
         }
+        self.last_press = self.last_press.wrapping_add(1);
+        let number = self.last_press;
         let text = match hit {
-            Some(hit) => format!("{button} {}\n", hit.id),
-            None => format!("{button}\n"),
+            Some(hit) => format!("{button} {number} {}\n", hit.id),
+            None => format!("{button} {number}\n"),
         };
         let mut kept = new_queue(Pointer { buttons: 0, ..self.now });
         kept.put(self.now);
-        Some(Grip::Kept { at: (x, y), since: self.time, text, is_told: false, kept })
+        Some(Grip::Kept { number, at: (x, y), since: self.time, text, is_told: false, kept })
     }
 
     /// Where the press was that a popup is for, if it is for one.  Its middle goes there, so that
-    /// a quick click is in it wherever the mouse is by then.
-    pub fn press_place(&self) -> Option<(i32, i32)> {
+    /// a quick click is in it wherever the mouse is by then.  While a press is kept, a popup
+    /// that is not for its `number` is an error: a script whose time is over must not get what
+    /// is for the next.
+    pub fn press_place(&self, number: Option<u32>) -> Result<Option<(i32, i32)>, &'static str> {
         match self.grip {
-            Grip::Kept { at, .. } => Some(at),
-            _ => None,
+            Grip::Kept { number: kept, .. } if number != Some(kept) => Err(ERR_PRESS),
+            Grip::Kept { at, .. } => Ok(Some(at)),
+            _ => Ok(None),
         }
     }
 
@@ -348,6 +361,9 @@ impl Hand {
         }
         asked.read = Some(Read { tag, offset, count });
         self.asking.get_or_insert(question);
+        if matches!(self.grip, Grip::Kept { .. }) {
+            self.let_go();
+        }
         Ok(false)
     }
 
@@ -445,8 +461,7 @@ impl Hand {
             *is_told = true;
             reply((tag, Ok(text.as_bytes())));
         }
-        let is_script = matches!(self.grip, Grip::Popup { .. } | Grip::Kept { .. });
-        let is_cross = self.asking.is_some() && !is_script;
+        let is_cross = self.asking.is_some() && !matches!(self.grip, Grip::Popup { .. });
         let outline = match self.grip {
             Grip::Sweep(from) => Some(Rect::between(from, (self.now.x, self.now.y))),
             _ => None,

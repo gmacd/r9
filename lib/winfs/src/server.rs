@@ -416,9 +416,9 @@ impl<M: Memory> Server<M> {
                 (Node::Links, None)
             }
             ("new", options) => {
-                let Options { area, label, is_popup } = parse_options(options)?;
+                let Options { area, label, is_popup, press } = parse_options(options)?;
                 let id = if is_popup {
-                    self.make_popup(area, label)?
+                    self.make_popup(area, label, press)?
                 } else {
                     self.desk.make(area, label)?
                 };
@@ -831,10 +831,15 @@ impl<M: Memory> Server<M> {
         Ok(true)
     }
 
-    /// Make a popup of the size of `area`, which has the mouse from now on.
-    fn make_popup(&mut self, area: Option<Rect>, label: &str) -> Result<u32, &'static str> {
+    /// Make a popup of the size of `area` for the press `press`, which has the mouse from now on.
+    fn make_popup(
+        &mut self,
+        area: Option<Rect>,
+        label: &str,
+        press: Option<u32>,
+    ) -> Result<u32, &'static str> {
         let screen = self.desk.screen();
-        let place = self.hand.press_place().or(self.desk.cursor());
+        let place = self.hand.press_place(press)?.or(self.desk.cursor());
         let place = place.unwrap_or((screen.right / 2, screen.bottom / 2));
         let size = area.map(|area| (area.width(), area.height()));
         let id = self.desk.make_popup(size, place, label)?;
@@ -853,7 +858,10 @@ impl<M: Memory> Server<M> {
         match self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out)) {
             Rest::Windows => {}
             Rest::Nothing => return,
-            Rest::Remove(id) => return self.remove(id, out),
+            Rest::Remove(id) => {
+                let _ = self.window_control(id, "delete", out);
+                return;
+            }
         }
         let hit = self.desk.window_at(x, y);
         let is_its =
@@ -950,15 +958,17 @@ fn put_read(out: &mut Vec<u8>) -> impl FnMut(Reply) {
     }
 }
 
-/// What is asked of a new window.  A popup has only its size from `area`.
+/// What is asked of a new window.  A popup has only its size from `area`, and may be for the
+/// press with the number `press`.
 struct Options<'a> {
     area: Option<Rect>,
     label: &'a str,
     is_popup: bool,
+    press: Option<u32>,
 }
 
 fn parse_options(mut options: &str) -> Result<Options<'_>, &'static str> {
-    let (mut area, mut label, mut is_popup) = (None, "window", false);
+    let (mut area, mut label, mut is_popup, mut press) = (None, "window", false, None);
     loop {
         options = options.trim();
         match options.split_once(' ') {
@@ -971,10 +981,15 @@ fn parse_options(mut options: &str) -> Result<Options<'_>, &'static str> {
                 label = check_label(rest.trim())?;
                 options = "";
             }
+            Some(("-p", rest)) => {
+                let (number, after) = rest.split_once(' ').unwrap_or((rest, ""));
+                press = Some(number.parse().map_err(|_| ERR_BADARG)?);
+                options = after;
+            }
             Some(("-m", rest)) => (is_popup, options) = (true, rest),
             None if options == "-m" => (is_popup, options) = (true, ""),
-            None if options == "-l" => return Ok(Options { area, label: "", is_popup }),
-            _ if options.is_empty() => return Ok(Options { area, label, is_popup }),
+            None if options == "-l" => return Ok(Options { area, label: "", is_popup, press }),
+            _ if options.is_empty() => return Ok(Options { area, label, is_popup, press }),
             _ => return Err(ERR_SPEC),
         }
     }
