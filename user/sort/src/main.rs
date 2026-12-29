@@ -163,7 +163,7 @@ fn write(text: &Text, file: File) {
     });
 }
 
-/// The file that [`replace`] has made and that is not yet in its place, or null.
+/// The file that [`replace`] makes, from before it is there until it is in its place, or null.
 static NEW: AtomicPtr<String> = AtomicPtr::new(ptr::null_mut());
 
 /// Whether files are being renamed.
@@ -198,8 +198,11 @@ fn replace(path: &str, old: &OwnedStat, text: &Text) -> Result<(), (String, Erro
         Ok(_) => return Err(new_fault("file already exists: remove it first".into())),
     }
     let _ = libr9::on_note(clean_up);
-    let file = File::create(new, OWRITE, old.mode & 0o777).map_err(new_fault)?;
     NEW.store(at, Ordering::Relaxed);
+    let file = File::create(new, OWRITE, old.mode & 0o777).map_err(|err| {
+        NEW.store(ptr::null_mut(), Ordering::Relaxed);
+        new_fault(err)
+    })?;
     let written = text.write(|block| file.write(block)).and_then(|()| {
         if file.stat()?.mode != old.mode {
             file.wstat(&Stat { mode: old.mode, ..Stat::unchanged() })?;
@@ -208,10 +211,9 @@ fn replace(path: &str, old: &OwnedStat, text: &Text) -> Result<(), (String, Erro
     });
     IS_RENAMING.store(true, Ordering::Relaxed);
     let replaced = written.map_err(new_fault).and_then(|()| {
-        libr9::path_replace(path, new).map_err(|err| {
-            let _ = libr9::finish_replace(path);
-            fault(err)
-        })
+        let replaced = libr9::path_replace(path, new);
+        let _ = libr9::finish_replace(path);
+        replaced.map_err(fault)
     });
     if replaced.is_err() {
         let _ = libr9::path_remove(new);
