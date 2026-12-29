@@ -204,4 +204,6 @@ are in `lib/usb/src/tests/board.rs`, but for the mouse's device descriptor.
   bytes; report 6 fills one.
 - The mouse is 1e7d:2e22, on port 1 of the first. Interface 0 has buttons, 16-bit movement and a
   wheel in report 1, which fills a packet of 8 bytes. Interface 1 is a keyboard in the boot protocol.
-- Which of its two interfaces the keyboard types on isn't known yet, nor has a key been seen.
+- **The built-in keyboard works in Doom**: Graham played it and says that the keys work. Not reported
+  on yet: held keys, several at once, keys that stick, the shell, the mouse. Which of its two
+  interfaces the keyboard types on isn't known.
