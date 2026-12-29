@@ -348,7 +348,8 @@ impl<D: Device> Fs<D> {
     }
 
     /// Give the file `inode`, whose number is `ino`, the length `len`, and write the
-    /// inode with that and all else that has changed in it.
+    /// inode with that and all else that has changed in it.  What must be read to take the blocks
+    /// after the end out of the file is read first, so that a disk that can't leaves it as it is.
     pub(crate) fn resize(
         &mut self,
         ino: u32,
@@ -365,6 +366,10 @@ impl<D: Device> Fs<D> {
             return self.write_inode(ino, inode);
         }
         let old = inode.pointers;
+        for (index, &block) in old.iter().enumerate() {
+            let (base, depth) = pointer_place(index);
+            self.check_cut(block, depth, base, keep)?;
+        }
         for (index, block) in inode.pointers.iter_mut().enumerate() {
             if pointer_place(index).0 >= keep {
                 *block = 0;
@@ -376,6 +381,27 @@ impl<D: Device> Fs<D> {
             self.cut(block, depth, base, keep)?;
         }
         self.save_bitmap()
+    }
+
+    /// Read the blocks of pointers that a [`cut`](Fs::cut) changes, which are those with blocks both
+    /// before and after `keep`.
+    #[inline(never)]
+    fn check_cut(
+        &mut self,
+        mut block: u32,
+        mut depth: u32,
+        mut base: u32,
+        keep: u32,
+    ) -> Result<(), &'static str> {
+        let mut table = [0; BLOCK];
+        while block != 0 && depth > 0 && base < keep && base + FANOUT.pow(depth) > keep {
+            self.read_data(block, &mut table)?;
+            depth -= 1;
+            let index = (keep - base) / FANOUT.pow(depth);
+            block = pointer(&table, index);
+            base += index * FANOUT.pow(depth);
+        }
+        Ok(())
     }
 
     /// Free what the pointer `block`, which leads to the blocks of a file from `base`
@@ -391,7 +417,9 @@ impl<D: Device> Fs<D> {
         if base >= keep { self.give_block(block) } else { Ok(()) }
     }
 
-    /// The part of [`cut`](Fs::cut) for what the block of pointers `block` leads to.
+    /// The part of [`cut`](Fs::cut) for what the block of pointers `block` leads to.  One that
+    /// stays in the file and can't be read has pointers past the end, which would show old bytes when
+    /// the file grows: then all changes end.
     #[inline(never)]
     fn cut_below(
         &mut self,
@@ -402,7 +430,7 @@ impl<D: Device> Fs<D> {
     ) -> Result<(), &'static str> {
         let step = FANOUT.pow(depth - 1);
         let mut table = [0; BLOCK];
-        self.read_data(block, &mut table)?;
+        self.read_data(block, &mut table).inspect_err(|_| self.is_stopped |= base < keep)?;
         if base < keep {
             self.cut_pointers(block, &table, (keep - base).div_ceil(step))?;
         }

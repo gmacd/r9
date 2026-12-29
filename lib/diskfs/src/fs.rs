@@ -15,7 +15,7 @@ pub const NOPEN: usize = 256;
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
-struct Open {
+pub(crate) struct Open {
     id: Id,
     count: u32,
     is_removed: bool,
@@ -421,9 +421,13 @@ impl<D: Device> Fs<D> {
             open.count += 1;
             return Ok(());
         }
-        let open = self.opens.iter_mut().find(|open| open.count == 0).ok_or(ERR_TOOMANY)?;
-        *open = Open { id, count: 1, is_removed: false };
+        *self.find_open_room()? = Open { id, count: 1, is_removed: false };
         Ok(())
+    }
+
+    /// The place for one more open file.
+    pub(crate) fn find_open_room(&mut self) -> Result<&mut Open, &'static str> {
+        self.opens.iter_mut().find(|open| open.count == 0).ok_or(ERR_TOOMANY)
     }
 
     /// Note that one fid fewer has the file `id` open, and free the file when it has

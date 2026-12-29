@@ -62,8 +62,10 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-28 | Left in rc and init: a note just before a read is seen a line late; two ^C within 10 ms count as one; init's failed fork and wait paths are untested | unassigned |
 | S-29 | diskfs at size: mkfs, mount, check and create cost at hundreds of GB; stack figures unguarded; one flush an operation | open |
 | S-30 | Left in the virtio disk driver: a broken device holds its callers; a late failure keeps a disk place | open |
+| S-31 | Left in the disk's file server: a file that is no disk can be served twice | open |
 | S-32 | A failed write to diskfs can change a file and not its version, which shared text relies on | done (M7-T7) |
 | S-34 | A raspi4b boot stops at a typed key, once in 40 boots | done: the keys were read by a grep |
 | S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | open |
 | S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |
 | S-37 | Each interrupt from user mode takes the lock of the process table | open |
+| S-63 | Two checks fail at times on a busy host: idle CPUs, and `usb: plug` within its time | open |
