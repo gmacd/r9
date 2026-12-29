@@ -15,6 +15,10 @@ use libr9::File;
 /// to unplug and plug as it says.
 pub const UNPLUG: &str = "unplug";
 
+/// The argument with which selftest checks what `usbd` makes of a keyboard and a mouse, whose
+/// keys somebody has to press as it says.
+pub const INPUT: &str = "input";
+
 /// How often the keyboard is unplugged.
 const UNPLUGS: usize = 200;
 
@@ -79,6 +83,118 @@ pub fn check_unplugs() {
         expect(usage() == before, "an unplugged keyboard left something behind");
     }
     libr9::println!("usb: {UNPLUGS} unplugs ok");
+}
+
+/// End `usbd`, and let its devices go, so that the checks can have them.
+pub fn stop_driver() {
+    let find = || {
+        let all = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
+        all.into_iter().filter(|process| process.name == "usbd").collect::<Vec<_>>()
+    };
+    while let drivers = find()
+        && !drivers.is_empty()
+    {
+        for driver in drivers {
+            let _ = write_ctl(driver.pid, b"kill");
+        }
+        libr9::sleep(10);
+    }
+    let all = String::from_utf8_lossy(&read_file("/dev/usb/ctl")).into_owned();
+    let is_device = |line: &&str| line.contains(" control ") && !line.contains(" hub 0 ");
+    for name in all.lines().filter(is_device).filter_map(|line| line.split(' ').next()) {
+        let ctl = File::open(&format!("/dev/usb/{name}/ctl"), libr9::OWRITE);
+        ctl.and_then(|ctl| ctl.write(b"detach")).unwrap_or_else(|err| libr9::fail(name, err));
+    }
+}
+
+/// Start `usbd` again.
+pub fn start_driver() {
+    let pid = child(0, || {
+        libr9::exec("/boot/bin/usbd", &[]);
+        libr9::exits("no usbd")
+    });
+    let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("wait", err));
+    expect(ended.pid == pid && ended.status.is_empty(), "usbd didn't start");
+}
+
+/// The characters of Up, Shift and Ctrl in the keyboard's messages.
+const UP: char = '\u{f00e}';
+const SHIFT: char = '\u{f016}';
+const CTRL: char = '\u{f017}';
+
+/// Read the keyboard and the mouse while somebody does what the lines that this prints say.
+pub fn check_input() {
+    wait_for_input();
+    let kbd = open("/dev/kbd", libr9::OREAD);
+    let mut messages = Vec::new();
+    let mut wait_for = |is_it: &dyn Fn(&str) -> bool| {
+        let mut count = 0;
+        loop {
+            while messages.is_empty() {
+                let mut buf = [0; 512];
+                let len = kbd.read(&mut buf).unwrap_or_else(|err| libr9::fail("kbd", err));
+                let text = String::from_utf8_lossy(&buf[..len]).into_owned();
+                messages.extend(text.split_terminator('\0').map(String::from));
+            }
+            let message = messages.remove(0);
+            count += usize::from(message.starts_with('c'));
+            if is_it(&message) {
+                return count;
+            }
+        }
+    };
+    let has_all = |message: &str| {
+        message.starts_with('k') && [UP, SHIFT, CTRL].iter().all(|key| message.contains(*key))
+    };
+    libr9::println!("usb: keys ctrl-shift-up");
+    expect(wait_for(&has_all) == 0, "a key that types nothing typed");
+    expect(wait_for(&|message| message == "K") == 0, "a key that types nothing typed");
+
+    libr9::println!("usb: hold x");
+    expect(wait_for(&|message| message == "K") >= 10, "a held key doesn't repeat");
+
+    // The keyboard goes while a key is down, which lets go of it.
+    libr9::println!("usb: hold y");
+    wait_for(&|message| message == "ky");
+    libr9::println!("usb: unplug held");
+    wait_for(&|message| message == "K");
+    libr9::println!("usb: plug full");
+    wait_for_input();
+    libr9::println!("usb: keys z");
+    wait_for(&|message| message == "cz");
+    wait_for(&|message| message == "K");
+
+    let mouse = open("/dev/mouse", libr9::OREAD);
+    let mouse_is = |is_it: &dyn Fn(&[i64]) -> bool| {
+        loop {
+            let mut buf = [0; 49];
+            mouse.read(&mut buf).unwrap_or_else(|err| libr9::fail("mouse", err));
+            let text = String::from_utf8_lossy(&buf[1..]).into_owned();
+            let numbers: Vec<i64> =
+                text.split_whitespace().filter_map(|word| word.parse().ok()).collect();
+            if is_it(&numbers) {
+                return;
+            }
+        }
+    };
+    libr9::println!("usb: mouse_move 30 20");
+    mouse_is(&|at| at[0] >= 30 && at[1] >= 20 && at[2] == 0);
+    // QEMU's monitor has the right button as 2 and the middle one as 4, as USB does.
+    for (theirs, ours) in [(1, 1), (2, 4), (4, 2), (0, 0)] {
+        libr9::println!("usb: mouse_button {theirs}");
+        mouse_is(&|at| at[2] == ours);
+    }
+    libr9::println!("usb: input ok");
+}
+
+/// Wait until `usbd` reads both a keyboard and a mouse.
+fn wait_for_input() {
+    let is_read = |line: &&str| {
+        line.contains(" interrupt ") && !line.contains(" hub 0 ") && line.ends_with(" busy")
+    };
+    while String::from_utf8_lossy(&read_file("/dev/usb/ctl")).lines().filter(is_read).count() < 2 {
+        libr9::sleep(10);
+    }
 }
 
 /// The names of the root hubs' endpoints 0.

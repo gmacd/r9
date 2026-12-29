@@ -119,9 +119,9 @@ impl Typist {
         self.keyboard.release().for_each(|event| self.change(event, tell));
     }
 
-    /// Whether a key is held that repeats.
-    pub fn is_held(&self) -> bool {
-        self.held.is_some()
+    /// The usage of the key that is held and repeats.
+    pub fn held(&self) -> Option<u8> {
+        self.held
     }
 
     /// Type the character of the key that is held once more.

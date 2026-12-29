@@ -4,7 +4,8 @@
 //! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the
 //! devices already in their places in the name space.  To that it adds the programs of
 //! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
-//! programs, a `ramfs` on `/tmp`, and the variables of a user.
+//! programs, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
+//! USB keyboards and mice.
 //!
 //! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
 //! stopped in the middle of a change.  The user's home is then on it, `/n/disk/usr/none`, and
@@ -141,6 +142,11 @@ fn set_up() {
         Ok(status) if status.is_empty() => {}
         Ok(status) => libr9::eprintln!("init: /tmp: {status}"),
         Err(err) => libr9::report("/tmp", err),
+    }
+    match run("/bin/usbd", &[], 0) {
+        Ok(status) if status.is_empty() => {}
+        Ok(status) => libr9::eprintln!("init: usbd: {status}"),
+        Err(err) => libr9::report("usbd", err),
     }
     let home = match mount_disk().and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
         Ok(home) => home.unwrap_or(NO_DISK_HOME),

@@ -328,6 +328,14 @@ name = "usb"
 version = "0.1.0"
 
 [[package]]
+name = "usbd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "usb",
+]
+
+[[package]]
 name = "wc"
 version = "0.1.0"
 dependencies = [

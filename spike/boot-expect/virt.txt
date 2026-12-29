@@ -155,6 +155,9 @@ selftest: ok
 usb: unplug 1
 usb: plug 200 high
 usb: 200 unplugs ok
+usb: input ok
+typed
+keys
 pipeline 1
 script a b
 x is mine

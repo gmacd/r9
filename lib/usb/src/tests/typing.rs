@@ -43,7 +43,7 @@ fn modifiers_and_arrows_are_told_of_and_type_nothing() {
     assert_eq!(report(&mut typist, 0x01, &[]), "k\u{f017} ");
     assert_eq!(report(&mut typist, 0x03, &[]), "k\u{f017}\u{f016} ");
     assert_eq!(report(&mut typist, 0x03, &[0x52]), "k\u{f00e}\u{f017}\u{f016} ");
-    assert!(!typist.is_held());
+    assert!(typist.held().is_none());
     assert_eq!(report(&mut typist, 0, &[]), "K\u{f017}\u{f016} K\u{f016} K ");
 }
 
@@ -78,9 +78,9 @@ fn the_last_key_that_typed_repeats_until_it_is_up() {
     assert_eq!(repeat(&typist), "cB ");
     // Another key that goes up doesn't end it.
     report(&mut typist, 0, &[0x05]);
-    assert!(typist.is_held());
+    assert!(typist.held().is_some());
     report(&mut typist, 0, &[]);
-    assert!(!typist.is_held());
+    assert!(typist.held().is_none());
     assert_eq!(repeat(&typist), "");
 }
 
@@ -104,7 +104,7 @@ fn a_bad_report_lets_all_keys_go() {
     let map = ReportMap::boot_keyboard();
     assert!(typist.report(&map, &[0; 3], &mut |message| told.extend(message)).is_err());
     assert_eq!(text(told), "K\u{f017} K ");
-    assert!(!typist.is_held());
+    assert!(typist.held().is_none());
 }
 
 /// The names that `port/src/devinput.rs` lists, by usage.

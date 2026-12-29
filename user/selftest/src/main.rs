@@ -142,7 +142,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 36] = [
+const BOOT_PROGRAMS: [&str; 37] = [
     "basename",
     "bind",
     "cat",
@@ -176,6 +176,7 @@ const BOOT_PROGRAMS: [&str; 36] = [
     "test",
     "touch",
     "unmount",
+    "usbd",
     "wc",
     "window",
     "wsys",
@@ -210,15 +211,22 @@ extern "C" fn main() {
     if libr9::args().any(|arg| arg == vectors::NEW) {
         vectors::check_new();
     }
-    if libr9::args().nth(1) == Some(usb::UNPLUG) {
-        usb::check_unplugs();
-        return;
+    match libr9::args().nth(1) {
+        Some(usb::UNPLUG) => {
+            usb::stop_driver();
+            usb::check_unplugs();
+            usb::start_driver();
+            return;
+        }
+        Some(usb::INPUT) => return usb::check_input(),
+        _ => {}
     }
     if let Some(dir) = libr9::flags().operands().next() {
         commands::check_in(dir);
         libr9::println!("selftest: commands ok in {dir}");
         return;
     }
+    usb::stop_driver();
     let posts = posts();
     let groups = libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG;
     match libr9::fork(libr9::RFPROC | groups) {
@@ -241,6 +249,7 @@ extern "C" fn main() {
         libr9::println!("selftest: failed: left behind: {left}");
         libr9::exits(&alloc::format!("left behind: {left}"))
     }
+    usb::start_driver();
     libr9::println!("selftest: ok");
 }
 
