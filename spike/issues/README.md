@@ -63,3 +63,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-29 | diskfs at size: mkfs, mount, check and create cost at hundreds of GB; stack figures unguarded; one flush an operation | open |
 | S-30 | Left in the virtio disk driver: a broken device holds its callers; a late failure keeps a disk place | open |
 | S-32 | A failed write to diskfs can change a file and not its version, which shared text relies on | done (M7-T7) |
+| S-34 | A raspi4b boot stops at a typed key, once in 40 boots | open |
