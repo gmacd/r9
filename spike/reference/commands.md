@@ -152,6 +152,42 @@ now, or to `time` (the page does not give its form: r9 takes seconds
 since the epoch). A missing file is made, unless `-c`. It does not
 touch directories.
 
+## sort
+
+From sort(1), read at 9p.io on 2026-12-29. `sort [-cmuMbdfginrw] [-t x]
+[-k pos1[,pos2]] [+pos1 [-pos2]] [-o output] [-T dir] [file ...]`
+
+- Sorts the lines of all files together. By default the key is the whole
+  line and the order is by runes. Lines whose keys are equal are ordered
+  with all bytes significant.
+- `-b` ignores leading spaces and tabs; `-d` only letters, digits and
+  white space count; `-f` folds onto upper case without accents; `-i`
+  only 040 to 0176 count; `-w` ignores spaces and tabs; `-n` a number;
+  `-g` one with an exponent; `-M` a month, anything else before January;
+  `-r` reverses; `-tx` fields are separated by `x`.
+- `+m.n -m.n`: skip `m` fields and `n` characters; the key ends just
+  before the second position. Letters after a position override all the
+  global ones; `b` goes with each position. `-k m.n,m.n` is POSIX's.
+- `-c` checks one file; `-m` the files are sorted already; `-u` one of
+  each set of lines whose keys are equal, with `-m` and one file the
+  first; `-o` may be an input; `-T` a directory for temporary files.
+- The page is silent on these, and r9 rules: `-r` also reverses the
+  order by all bytes, the `r` of a key does not; `-u` always keeps the
+  first; `-c` with `-u` also finds equal keys; the `n` of `-k` counts
+  from 1, as in POSIX; no separator is part of the end of a key.
+- r9 compares bytes, which for UTF-8 is the order of runes. It sorts in
+  memory, so `-m` changes nothing and `-T` is taken and not used.
+
+## uniq
+
+From uniq(1), read at 9p.io on 2026-12-29. `uniq [-udc] [-num] [+num]
+[file]`: of adjacent lines that are equal, writes the first.
+
+- `-u` those not repeated, `-d` one of those repeated, `-c` all, each
+  after its count and a tab.
+- `-num` ignores the first `num` fields with the blanks before each,
+  then `+num` that many characters.
+
 ## basename
 
 `basename [-d] string [suffix]`: removes everything up to the last

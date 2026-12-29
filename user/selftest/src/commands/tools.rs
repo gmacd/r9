@@ -9,6 +9,8 @@ pub fn check() {
     check_sleep();
     check_tee();
     check_touch();
+    check_sort();
+    check_uniq();
     check_basename();
     check_pwd();
     check_lc();
@@ -197,6 +199,75 @@ fn check_touch() {
     expect(is_gone("none"), "touch made a file when it was used wrongly");
     leave("/tmp/touch");
     libr9::println!("touch: ok");
+}
+
+/// The files that `sort` reads and writes, and what it refuses.  The order is tested with the
+/// `sort` crate.
+fn check_sort() {
+    enter("/tmp/sort");
+    let sort = |args: &[&str], input: &[u8]| capture("/boot/bin/sort", args, input);
+    make_file("a", b"b 2\na 10\n\nb 2", 0o644);
+    make_file("b", b"c 1\nB 3\n", 0o644);
+    make_file("empty", b"", 0o644);
+    for (args, output) in [
+        (&["a", "empty", "b"][..], "\nB 3\na 10\nb 2\nb 2\nc 1\n"),
+        (&["-u", "-fr", "+0", "-1", "a", "b"], "c 1\nb 2\na 10\n\n"),
+        (&["-t ", "-k2n", "b", "a"], "\nc 1\nb 2\nb 2\nB 3\na 10\n"),
+        (&["-c", "-k2,2n", "b"], ""),
+        (&["empty"], ""),
+    ] {
+        prints("sort", args, output);
+    }
+    let long = "x".repeat(20_000);
+    sort(&[], format!("{long}y\n{long}").as_bytes()).expect_ok(&format!("{long}\n{long}y\n"));
+    sort(&[], b"").expect_ok("");
+
+    works("sort", &["-o", "new", "b"]);
+    expect_file("new", b"B 3\nc 1\n", 0o666);
+    make_file("same", b"b\n\xff\na", 0o600);
+    works("sort", &["-o", "same", "same", "b"]);
+    expect_file("same", b"B 3\na\nb\nc 1\n\xff\n", 0o600);
+    works("sort", &["-o", "/dev/null", "/dev/null", "b"]);
+    fails("sort", &["-o", "b", "b", "none"], &[("none", NOT_FOUND)]);
+    expect_file("b", b"c 1\nB 3\n", 0o644);
+    make_dir("d");
+    make_file("d/a", b"2\n1\n", 0o644);
+    let bound = libr9::path_bind("a", "d/a", libr9::MREPL);
+    bound.unwrap_or_else(|err| libr9::fail("d/a", err));
+    fails("sort", &["-o", "d/a", "d/a"], &[("d/a", "another file is bound there")]);
+    unbind("d/a");
+    expect_file("a", b"b 2\na 10\n\nb 2", 0o644);
+    expect_file("d/a", b"2\n1\n", 0o644);
+    expect(is_gone("d/a.~sort") && is_gone("same.~sort"), "sort left a file");
+
+    fails("sort", &["-c", "a"], &[("a:2", "out of order")]);
+    sort(&["-cu"], b"a\na\n").expect_error("", "sort: stdin:2: out of order\n", "out of order");
+    fails("sort", &["-k0", "a"], &[("0", "bad position")]);
+    fails("sort", &["-tab", "a"], &[("ab", "not one character")]);
+    let synopsis = "[-cmuMbdfginrw] [-t x] [-k pos1[,pos2]] [+pos1 [-pos2]] [-o output] [file ...]";
+    misused("sort", synopsis, &[&["-z"], &["-o"], &["-c", "a", "b"]]);
+    leave("/tmp/sort");
+    libr9::println!("sort: ok");
+}
+
+/// The input and output of `uniq`.  Which lines it writes is tested with the `sort` crate.
+fn check_uniq() {
+    enter("/tmp/uniq");
+    make_file("a", b"1 a\n2 a\n2 a\n\n3 b", 0o644);
+    for (args, output) in [
+        (&["a"][..], "1 a\n2 a\n\n3 b\n"),
+        (&["-c", "-1", "a"], "3\t1 a\n1\t\n1\t3 b\n"),
+        (&["-d", "+2", "a"], "1 a\n"),
+        (&["-u", "a"], "1 a\n\n3 b\n"),
+    ] {
+        prints("uniq", args, output);
+    }
+    capture("/boot/bin/uniq", &[], b"x\nx\n").expect_ok("x\n");
+    capture("/boot/bin/uniq", &[], b"").expect_ok("");
+    fails("uniq", &["none"], &[("none", NOT_FOUND)]);
+    misused("uniq", "[-udc] [-num] [+num] [file]", &[&["-z"], &["a", "b"], &["-1x"]]);
+    leave("/tmp/uniq");
+    libr9::println!("uniq: ok");
 }
 
 /// The parts of a path that `basename` prints.
