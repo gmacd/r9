@@ -1,7 +1,7 @@
 //! Run a command in a window: `window [-r x y width height] [-l label] command [arg ...]`.
 //! `wsys` must be running.  The window is the command's screen, in place of the machine's,
-//! and closes when the command and all that it started have ended.  A command without a
-//! `/` in its name is one of `/bin`.
+//! and has a mouse and a keyboard of its own.  It closes when the command and all that it
+//! started have ended.  A command without a `/` in its name is one of `/bin`.
 
 #![no_std]
 #![no_main]

@@ -37,7 +37,8 @@ A window's directory:
 | `fbctl` | `width height pitch x8r8g8b8 start` | `double`, `flip`, `flip x y width height` |
 | `fbmem` | the path of a segment with both pictures | |
 | `label` | the title | sets it |
-| `wctl` | `x y width height visible` or `hidden` | `move x y`, `top`, `bottom`, `hide`, `unhide`, `delete` |
+| `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete` |
+| `mouse`, `kbd` | as the kernel's, for this window (T13) | |
 
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.
@@ -69,7 +70,7 @@ half a drawing.
 - The **server** answers 9P and composes. It is one loop, with no locks.
 - The **shower** flips. It is a client of the server like any other, with a file
   `frame` that only it can open. A read of `frame` is answered when the hidden buffer
-  holds something new. That file is the tree of a spec of its own, `frame`. It then
+  holds something new. That file is in the tree of a spec of its own, `private`, with those that input comes by (T13). It then
   writes `flip` to the real `fbctl`, writes `shown` to `frame`, sleeps about 4 ms, and
   reads again.
 

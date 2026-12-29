@@ -228,6 +228,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "input"
+version = "0.1.0"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -277,6 +281,7 @@ name = "port"
 version = "0.1.0"
 dependencies = [
  "disktable",
+ "input",
  "ninep",
  "usb",
 ]
@@ -574,6 +579,7 @@ name = "winfs"
 version = "0.1.0"
 dependencies = [
  "font",
+ "input",
  "ninep",
 ]
 
