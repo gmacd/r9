@@ -1377,6 +1377,7 @@ impl TestStep {
             "command",
             "regexp",
             "sed",
+            "sort",
             "ed",
             "rc",
             "diskfs",
@@ -1458,6 +1459,7 @@ impl TestStep {
         runs.push((strings(&["--package", "command"]), vec![]));
         runs.push((strings(&["--package", "regexp"]), vec![]));
         runs.push((strings(&["--package", "sed"]), vec![]));
+        runs.push((strings(&["--package", "sort"]), vec![]));
         runs.push((strings(&["--package", "ed"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
