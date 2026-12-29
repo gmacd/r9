@@ -1,5 +1,7 @@
-//! The window system: `wsys` takes the screen, posts its files as `/srv/wsys`, and ends
-//! once that is done.  `window` runs a command in a window.  `mount /srv/wsys /mnt` gives
+//! The window system: `wsys [-i program]` takes the screen, posts its files as `/srv/wsys`, and
+//! ends once that is done.  `window` runs a command in a window.  With `-i` it has
+//! `/bin/program` make the first windows, and does nothing, without an error, if it runs already:
+//! each login does this.  `mount /srv/wsys /mnt` gives
 //! a directory for each window, by its number, where `label` can be changed, and `wctl`
 //! takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and `delete`.  Beside them
 //! are `sweep`, whose read gives the `x y width height` of what is drawn with the right button
@@ -25,7 +27,7 @@
 //!   was clicked.
 //! - One reads `notes`, and sends each note, which a key like ^C causes, to the note group that
 //!   it is for.  It sends none to that of the window system.
-//! - One runs a script when the middle or the right button goes down and no program reads the
+//! - One runs the program of `-i`, and a script when the middle or the right button goes down and no program reads the
 //!   mouse there, as `starter` describes.  `start` tells it.  It has the name space and the
 //!   environment of the user, which the others have not.
 //!
@@ -73,28 +75,56 @@ const HUNG_UP: &str = "mount connection closed";
 const FRAME_NS: i64 = 16_000_000;
 const DRAW_MS: u64 = 4;
 
-/// The program's main: the runtime's `_start` calls it.  It takes no arguments.
+/// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
-    if flags.next_flag().is_some() || flags.operands().next().is_some() {
-        libr9::usage("wsys")
+    let mut first = None;
+    while let Some(flag) = flags.next_flag() {
+        match flag {
+            'i' => first = Some(flags.value().unwrap_or_else(|| usage())),
+            _ => usage(),
+        }
     }
-    let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    if flags.operands().next().is_some() {
+        usage()
+    }
+    let pixels = Pixels::open().unwrap_or_else(|err| {
+        if first.is_some() && runs_already() {
+            libr9::exits("")
+        }
+        libr9::fail("/dev/fb", err)
+    });
     if !pixels.is_shared() {
         libr9::fail("/dev/fb", "its memory cannot be attached".into())
     }
-    if let Err(err) = start(pixels) {
+    if let Err(err) = start(pixels, first) {
         libr9::fail(POSTED, err)
     }
+}
+
+/// Say how the command is used and exit.
+fn usage() -> ! {
+    libr9::usage("wsys [-i program]")
+}
+
+/// Whether a window system answers.
+fn runs_already() -> bool {
+    libr9::change_groups(libr9::RFNAMEG).and_then(|()| mount_posted()).is_ok()
+}
+
+/// Mount what is posted on `/mnt`, which only a server that runs lets do.
+fn mount_posted() -> Result<(), Error> {
+    let posted = File::open(POSTED, libr9::ORDWR)?;
+    libr9::path_mount(&posted, "/mnt", libr9::MREPL, None)
 }
 
 /// Start the processes, in a note group of their own, so that a ^C is not for them, and post
 /// the connection.  When this fails none stays: the server ends with the last use of
 /// `frame`.  The readers of input and the starter give up the screen, which they would keep for
 /// as long as they wait.  The private files are taken out of the name space again, whose copy
-/// the starter gets.
-fn start(pixels: Pixels) -> Result<(), Error> {
+/// the starter gets, which runs `first`.
+fn start(pixels: Pixels, first: Option<&str>) -> Result<(), Error> {
     let (ours, theirs) = File::pipe()?;
     libr9::new_note_group()?;
     if let Forked::Child = libr9::fork(DETACHED)? {
@@ -143,7 +173,7 @@ fn start(pixels: Pixels) -> Result<(), Error> {
     match libr9::fork(OF_USER) {
         Ok(Forked::Child) => {
             drop(pixels);
-            let ended = keep_only(&[start.fd()]).and_then(|()| starter::run_scripts(&start));
+            let ended = keep_only(&[start.fd()]).and_then(|()| starter::run_scripts(&start, first));
             libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
         }
         Ok(Forked::Parent(_)) => {}
@@ -247,9 +277,7 @@ fn keep_only(fds: &[u64]) -> Result<(), Error> {
 /// given the descriptor does not stay.
 fn post(connection: &File) -> Result<(), Error> {
     let number = format!("{}", connection.fd());
-    let last = File::open(POSTED, libr9::ORDWR)
-        .and_then(|last| libr9::path_mount(&last, "/mnt", libr9::MREPL, None));
-    if last.is_err_and(|err| err.as_str() == HUNG_UP) {
+    if mount_posted().is_err_and(|err| err.as_str() == HUNG_UP) {
         libr9::path_remove(POSTED)?;
     }
     let posted = File::create(POSTED, libr9::OWRITE, 0o600)?.write(number.as_bytes());
