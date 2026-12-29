@@ -1,11 +1,12 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 is written and reviewed, T13 and T14 written. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 is written, T15a under way. Follows `M9-windows.md`.
 
 Graham decided:
 
 - The serial console keeps its shell for now. To stop it is S-60.
-- This starts from `spike/m14-smp`, and is rebased once that is in `r9-spike1`.
+- This started from `spike/m14-smp`. That is in `r9-spike1` since 2026-12-29, which was merged in here and not rebased onto, as other
+  branches are built on this one.
 - **Menus are programs of their own, in windows**, made of what is there, and not a part of `wsys`.
 
 Result: the Pi 500+ starts into windows, as Plan 9 does with rio. With the mouse Graham
@@ -193,15 +194,15 @@ T14 and T15a both change `lib/winfs/src/server.rs`: each puts what is its own in
 
 | Step | What | Needs | Pi | Done when |
 |---|---|---|---|---|
-| T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
-| T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
+| **done** T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
+| **done** T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
 | T14 | Text: `lib/wintext`, `cons`, `consctl`, raw, ^C, scrolling | T12, T13 | no | `window rc -i` runs commands typed on QEMU's keyboard; ^C ends `cat` and not the shell |
 | T15a | In `wsys`: `new -m`, `sweep`, `pick`, the starter, and borders that move the window | T13 | no | Host tests, a quick click and a program that never comes among them |
 | T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
 | T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another. The parts of a menu's click are timed |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
 | T18 | Resize: a line in `winmenu`, and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
-| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll | T14, T15b | yes, by hand | A command is copied from one window and run in another |
+| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll; the file `text` | T14, T15b | yes, by hand | A command is copied from one window and run in another |
 | T20 | On the Pi: measure, and Graham uses it | all | yes, by hand | Below |
 
 T12 and T13 go side by side, then T14 and T15a, then T15b, and T18 and T19 later. **Graham can use it from T16**, and play

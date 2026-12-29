@@ -1,6 +1,6 @@
 //! `malloc` and the like, on the program's one heap.  The length is kept before each block.
 
-use alloc::alloc::{alloc, dealloc};
+use alloc::alloc::{alloc, dealloc, realloc as resize};
 use core::alloc::Layout;
 use core::ptr;
 
@@ -49,6 +49,9 @@ unsafe fn len(block: *mut u8) -> usize {
     unsafe { block.sub(HEAD).cast::<usize>().read() }
 }
 
+/// `block` with `new` bytes, where it is if there is room after it: a program may let a list grow
+/// by one entry at a time.  The old block stays as it was when this gives null.
+///
 /// # Safety
 ///
 /// `block` is null, or came from this library and is not freed.
@@ -57,15 +60,19 @@ pub unsafe extern "C" fn realloc(block: *mut u8, new: usize) -> *mut u8 {
     if block.is_null() {
         return malloc(new);
     }
-    let moved = malloc(new);
-    if !moved.is_null() {
-        // SAFETY: the old block is the caller's, and each has the bytes that are copied.
-        unsafe {
-            ptr::copy_nonoverlapping(block, moved, len(block).min(new));
-            free(block);
+    // SAFETY: `malloc` gave the block with the old layout.  A block that the heap gives has HEAD
+    // bytes and `new` more, and is aligned for a usize.
+    unsafe {
+        let (Some(old), Some(wanted)) = (layout(len(block)), layout(new)) else {
+            return ptr::null_mut();
+        };
+        let start = resize(block.sub(HEAD), old, wanted.size());
+        if start.is_null() {
+            return start;
         }
+        start.cast::<usize>().write(new);
+        start.add(HEAD)
     }
-    moved
 }
 
 /// # Safety

@@ -181,3 +181,51 @@ Fourth boot, on T4a's code (5a18c28), with the mouse still in its socket:
 - The memory for a device was at CPU 0x160_0000, which the driver would call 0x10_0160_0000. No
   device has used such an address yet.
 - The board can be reset from the host while r9 runs: `netboot --reboot` sends the reset keys.
+
+Boot of T4b (bced90a), 2026-12-29, with the mouse in the same socket: `netboot: ok`.
+
+- The firmware left both controllers running, with dcbaap 0x3b014000 and 0x3b114000. r9 stopped and
+  reset them.
+- Both: xHCI 1.10, 64 slots, 3 ports. Their memory was at 0x10015fb000 and 0x1001601000, as the
+  device sees it, 0x6000 bytes each.
+- 10000 commands on each controller, each ended by an interrupt, 0 found late, in 55 ms. So the
+  edge interrupts, the uncached memory and the inbound window work.
+- After `halt` both controllers said that they had halted.
+- Transfers were not tried: this kernel has none.
+
+Boot of `spike/m14-play` (27d02bc), 2026-12-29, the first with transfers and `usbd`. The descriptors
+are in `lib/usb/src/tests/board.rs`, but for the mouse's device descriptor.
+
+- 10000 commands on each controller again, 0 found late, 56 ms. Control transfers work: `usbd -v`
+  read all descriptors of both devices without an error.
+- **The built-in keyboard is a device by itself, 2e8a:0011, with no hub**, on port 2 of the second
+  controller. Interface 0 has keys in the boot protocol, in packets of 8 bytes. Interface 1 has
+  system keys (report 3), media keys (report 4) and a bit for each key (report 6), in packets of 32
+  bytes; report 6 fills one.
+- The mouse is 1e7d:2e22, on port 1 of the first. Interface 0 has buttons, 16-bit movement and a
+  wheel in report 1, which fills a packet of 8 bytes. Interface 1 is a keyboard in the boot protocol.
+- **The built-in keyboard works in Doom**: Graham played it, and says that the keys are fine, asked
+  about running, turning and firing together and about keys that stick. Not tried yet: repeat, the
+  shell, the mouse. Which of its two
+  interfaces the keyboard types on isn't known.
+
+Twenty boots of `spike/usb` (da810cb) by remote reset, 2026-12-29: all passed `pi500.txt`.
+
+- The keyboard and the mouse were found in each. On both controllers all 10000 commands ended by an
+  interrupt, 0 found late, 56 ms.
+- r9 said `rp1 is kept from memory` at each of the 19 resets of a kernel with this driver.
+
+By hand, on `spike/m14-smp` (223623e) with four CPUs, 2026-12-29:
+
+- Typed at the built-in keyboard and compared on the serial console: all letters with and without
+  Shift, the digits, and the characters of the UK layout, among them £ " @ # ~ \\ | ¬ `. All right.
+  Repeat, Backspace and ^C work. So does AltGr+4 for €.
+- A second mouse, 093a:2510, at **low speed**: endpoint 0 has packets of 8 bytes, and its interrupt
+  endpoint 4, every 10 ms. Movement, three buttons and the wheel both ways work, over 1766 messages.
+- **Plugged in by hand it often fails** with "crc/timeout": once it had no address after three tries,
+  and twice it had one and then stopped answering. Left in its socket, `usbd` set it up 15 times out
+  of 15. The plug's bounce is suspected, but was not seen directly.
+- `usbd` now resets the port of a device that is silent (`spike/m13-t9-replug`). The mouse went silent
+  3 times in about 10 plugs with it, and came back by itself each time.
+- The sockets, looking at the back: the left one is port 2 of the first controller, the one in the
+  middle port 1 of the second, and the right one port 1 of the first. The mouse works in all three.
