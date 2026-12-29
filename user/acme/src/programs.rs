@@ -6,12 +6,14 @@
 //!   starter ends all others.
 //! - A keeper is there for each command, and is the parent of its shell.  It passes on what the
 //!   command writes, waits for its end, and says all that in a [`Report`].
-//! - Two more may help it: one writes the command's input, which may be more than a pipe holds and
-//!   which the command may leave unread, and one passes on its errors when its output is collected.
+//! - Up to three more may help it: one writes the command's input, which may be more than a pipe
+//!   holds and which the command may leave unread, one passes on its errors when its output is
+//!   collected, and a holder does nothing, as below.
 //!
 //! # Pipes
 //!
-//! The starter's pipe has requests in one direction and the reports of all keepers in the other.
+//! One brings requests to the starter, and only the first process and the starter have it, so that
+//! each sees when the other has ended.  One brings the reports of all keepers.
 //! For each report the pipe of the input gets one byte, and the first process looks at the reports
 //! only when no input waits.  While it doesn't, the reports fill their pipe, and the keepers and
 //! then the commands wait.
@@ -29,10 +31,19 @@
 //! Its shell and what that starts have the descriptors 0, 1 and 2, a copy of the name space and the
 //! environment that the editor was started with, and a note group of their own.  The command has
 //! ended when the shell has.  What is left behind may keep the pipes open; the keeper then stays,
-//! and passes on what still comes.
+//! passes on what still comes, and starts the holder.  When that is killed, the keeper ends, which
+//! closes the pipes.
+//!
+//! The commands have no files of the editor's window: a window is there for as long as somebody has
+//! them, and what a command leaves behind would keep it.  In their place are those that `window`
+//! left there, which give nothing.  A command can have a window of its own by `window`.
 //!
 //! When the first process ends, each keeper sends the note `kill` to its command's group, and after
-//! [`GRACE`] ends what is left of that.  Processes that went to another group stay.
+//! [`GRACE`] ends what is left of that.  Processes that went to another group stay.  The first
+//! process says itself that it ends when it can, for the case that the starter was killed.
+//!
+//! A keeper that is killed can't say so.  The first process looks for that now and then, when it
+//! has something else to do.  A report that was cut in two by that may spoil one after it.
 
 use alloc::format;
 use alloc::string::String;
@@ -46,6 +57,9 @@ use crate::processes::{DETACHED, close_but, start, waiting, within};
 
 const SHELL: &str = "/bin/rc";
 
+/// A file that only a window has.
+const WINDOW: &str = "/dev/wctl";
+
 /// The milliseconds that a keeper waits before it looks at something else.
 const SOON: u64 = 200;
 
@@ -58,6 +72,9 @@ const LONG: i64 = 500_000_000;
 const GRACE: i64 = 500_000_000;
 
 const NOTE: &str = "kill";
+
+/// The nanoseconds from one look for the keepers to the next.
+const LOOK: i64 = 1_000_000_000;
 
 /// The descriptors that a command has.  They are never closed by a [`File`], so in the processes
 /// here they are always something, and no pipe.
@@ -81,30 +98,66 @@ pub fn is_kept(note: &str) -> bool {
 /// The way to the starter, and what comes back.
 pub struct Programs {
     /// The only descriptor of this end, whose close says that this process has ended.
-    pipe: File,
+    requests: File,
+    reports: File,
     bytes: [u8; REPORT_MAX],
     len: usize,
+    /// When to look for the keepers next.
+    look_at: i64,
+    /// The command whose keeper was missing at the last look.
+    missing: Option<u32>,
 }
 
 impl Programs {
     /// Start the starter, which writes to `input` when a report waits.
     pub fn start(input: &File) -> Result<Programs, Error> {
-        let (pipe, end) = File::pipe()?;
-        start(DETACHED, &[&end, input], || {
-            let result = serve(&end, input);
-            write_to(&format!("#p/{}/notepg", libr9::own_pid()?), "hangup")?;
+        let (requests, from) = File::pipe()?;
+        let (reports, to) = File::pipe()?;
+        start(DETACHED | libr9::RFNAMEG, &[&from, &to, input], || {
+            let result = leave_window().and_then(|()| serve(&from, &to, input));
+            end_others()?;
             result
         })?;
-        Ok(Programs { pipe, bytes: [0; REPORT_MAX], len: 0 })
+        Ok(Programs {
+            requests,
+            reports,
+            bytes: [0; REPORT_MAX],
+            len: 0,
+            look_at: 0,
+            missing: None,
+        })
     }
 
     pub fn is_waiting(&self) -> bool {
-        waiting(&self.pipe) > 0
+        waiting(&self.reports) > 0
+    }
+
+    /// Look for commands whose keeper has been killed, if it is time for that, and end them.  One
+    /// that ended by itself has said so before the next look.
+    pub fn look(&mut self, session: &mut Session) {
+        let now = libr9::nsec();
+        if now < self.look_at {
+            return;
+        }
+        self.look_at = now + LOOK;
+        let lost = session
+            .commands()
+            .find(|&(_, keeper, _)| keeper.is_some_and(|keeper| group_of(keeper).is_err()));
+        let before = core::mem::replace(&mut self.missing, lost.map(|(id, ..)| id));
+        let Some((id, _, pid)) = lost.filter(|&(id, ..)| before == Some(id)) else { return };
+        if Report::command(&self.bytes[..self.len]) == Some(id) {
+            self.len = 0;
+        }
+        if let Some(Ok(group)) = pid.map(group_of) {
+            end_group(group);
+        }
+        session.take_report(id, Report::Ended("its keeper was killed"));
+        session.take_report(id, Report::Gone);
     }
 
     /// Read some reports, of which some must wait, and do what they ask for.
     pub fn hear(&mut self, session: &mut Session) -> Result<(), Error> {
-        self.len += self.pipe.read(&mut self.bytes[self.len..])?;
+        self.len += self.reports.read(&mut self.bytes[self.len..])?;
         let mut at = 0;
         while let Some((report, len)) = Report::parse(&self.bytes[at..self.len]) {
             if let Some((id, report)) = report {
@@ -123,8 +176,8 @@ impl Programs {
         while let Some(action) = session.next_action() {
             match action {
                 Action::Start { id, request } => {
-                    if let Err(err) = self.pipe.write(&request) {
-                        session.take_report(id, Report::Failed(err.as_str()));
+                    if self.requests.write(&request).is_err() {
+                        session.take_report(id, Report::Failed("what starts commands has ended"));
                     }
                 }
                 Action::Kill { pid, is_forced: false } => drop(send_note(pid)),
@@ -166,20 +219,33 @@ fn end_group(group: u64) {
     }
 }
 
-/// Take requests from `pipe` until its other end is closed.
-fn serve(pipe: &File, input: &File) -> Result<(), Error> {
+/// Tell the other processes of the editor that it ends.
+pub fn end_others() -> Result<(), Error> {
+    write_to(&format!("#p/{}/notepg", libr9::own_pid()?), "hangup")
+}
+
+/// Take the files of the window out of this process's name space.
+fn leave_window() -> Result<(), Error> {
+    while libr9::path_stat(WINDOW).is_ok() {
+        libr9::path_unmount(Some("/dev"), "/dev")?;
+    }
+    Ok(())
+}
+
+/// Take requests from `requests` until its other end is closed.
+fn serve(requests: &File, reports: &File, input: &File) -> Result<(), Error> {
     let null = File::open("#c/null", libr9::ORDWR)?;
     STANDARD.into_iter().try_for_each(|fd| null.dup_to(fd))?;
     let mut head = [0; Request::HEAD];
-    while read_whole(pipe, &mut head)? {
+    while read_whole(requests, &mut head)? {
         let (id, len) = Request::head(&head);
         let mut bytes = Vec::new();
         let result = if bytes.try_reserve_exact(len).is_ok() {
             bytes.resize(len, 0);
-            read_whole(pipe, &mut bytes)?;
-            start_keeper(id, &bytes, pipe, input)
+            read_whole(requests, &mut bytes)?;
+            start_keeper(id, &bytes, reports, input)
         } else {
-            skip(pipe, len)?;
+            skip(requests, len)?;
             Err(ERR_NOMEM.into())
         };
         if let Err(err) = result {
@@ -195,12 +261,16 @@ fn start_keeper(id: u32, request: &[u8], pipe: &File, input: &File) -> Result<u6
     start(flags, &[&stdin, &stdout, &stderr, pipe, input], || {
         IS_KEEPER.store(true, Ordering::Relaxed);
         let teller = Teller { id, pipe, input };
+        teller.tell(Report::Kept(libr9::own_pid()?))?;
         let begun = Request::parse(id, request).ok_or_else(|| "bad request".into());
         match begun.and_then(|request| Running::begin(&request, &teller)) {
             Ok(mut running) => {
                 let result = running.follow(&teller);
                 if result.is_err() {
                     running.end();
+                }
+                if let Some(holder) = running.holder {
+                    let _ = send_note(holder);
                 }
                 result
             }
@@ -256,16 +326,29 @@ struct Running {
     errors: Option<u64>,
     /// The process that writes the input, until it has ended.
     feeder: Option<u64>,
+    /// The holder, from when the shell has ended and the pipes are still open.
+    holder: Option<u64>,
+    is_long: bool,
+    start: i64,
     status: Option<String>,
 }
 
 /// Start a child of a keeper, which is none.
-fn start_helper(files: &[&File], work: impl FnOnce() -> Result<(), Error>) -> Result<u64, String> {
-    let started = start(libr9::RFPROC | libr9::RFFDG, files, || {
+fn start_helper(files: &[&File], work: impl FnOnce() -> Result<(), Error>) -> Result<u64, Error> {
+    start(libr9::RFPROC | libr9::RFFDG, files, || {
         IS_KEEPER.store(false, Ordering::Relaxed);
         work()
-    });
-    started.map_err(no_process)
+    })
+}
+
+/// Start a child that does nothing, in a note group of its own.
+fn start_holder() -> Result<u64, Error> {
+    start(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG, &[], || {
+        IS_KEEPER.store(false, Ordering::Relaxed);
+        loop {
+            libr9::sleep(1 << 20);
+        }
+    })
 }
 
 fn no_process(err: Error) -> String {
@@ -300,13 +383,16 @@ impl Running {
         let helper = match &errors {
             Some((errors, _)) => {
                 let files = [errors, teller.pipe, teller.input];
-                Some(start_helper(&files, || pass_errors(errors, teller))?)
+                let keeper = libr9::own_pid().map_err(no_process)?;
+                let pass = || pass_errors(errors, teller, keeper);
+                Some(start_helper(&files, pass).map_err(no_process)?)
             }
             None => None,
         };
         let feeder = match (&input, request.input) {
             (Some((_, to)), Some(pieces)) => {
-                Some(start_helper(&[to], || pieces.iter().try_for_each(|piece| to.write(piece)))?)
+                let feed = || pieces.iter().try_for_each(|piece| to.write(piece));
+                Some(start_helper(&[to], feed).map_err(no_process)?)
             }
             _ => None,
         };
@@ -320,21 +406,27 @@ impl Running {
             }
         };
         let group = group_of(shell).ok();
-        Ok(Running { shell, group, output, errors: helper, feeder, status: None })
+        Ok(Running {
+            shell,
+            group,
+            output,
+            errors: helper,
+            feeder,
+            holder: None,
+            is_long: false,
+            start: libr9::nsec(),
+            status: None,
+        })
     }
 
     /// Pass on what the command does until nothing more comes of it.  It is an error when the
     /// editor ends first.
     fn follow(&mut self, teller: &Teller) -> Result<(), Error> {
         teller.tell(Report::Started(self.shell))?;
-        let start = libr9::nsec();
-        let (mut is_long, mut is_open, mut look_at) = (false, true, start + SOON_NS);
+        let (mut is_open, mut look_at) = (true, self.start + SOON_NS);
         while self.status.is_none() {
+            self.tell_long(teller)?;
             let now = libr9::nsec();
-            if !is_long && now - start >= LONG {
-                is_long = true;
-                teller.tell(Report::Long)?;
-            }
             if is_open && now < look_at {
                 is_open = self.pass(OUTPUT_MAX, teller)? != Some(0);
             } else if is_open && group_of(self.shell).is_ok() {
@@ -357,13 +449,36 @@ impl Running {
             self.wait()?;
         }
         teller.tell(Report::Ended(self.status.as_deref().unwrap_or_default()))?;
-        while is_open {
-            is_open = self.pass(OUTPUT_MAX, teller)? != Some(0);
-        }
-        while self.errors.is_some() {
-            self.wait()?;
+        let mut look_at = libr9::nsec() + SOON_NS;
+        while is_open || self.errors.is_some() {
+            if is_open && libr9::nsec() < look_at {
+                is_open = self.pass(OUTPUT_MAX, teller)? != Some(0);
+                continue;
+            }
+            if !is_open {
+                self.wait()?;
+            }
+            look_at = libr9::nsec() + SOON_NS;
+            match self.holder {
+                Some(holder) if group_of(holder).is_err() => break,
+                Some(_) => self.tell_long(teller)?,
+                None => {
+                    let Ok(holder) = start_holder() else { break };
+                    self.holder = Some(holder);
+                    teller.tell(Report::Held(holder))?;
+                }
+            }
         }
         teller.tell(Report::Gone)
+    }
+
+    /// Say once that the command has been there for long, when it has.
+    fn tell_long(&mut self, teller: &Teller) -> Result<(), Error> {
+        if self.is_long || libr9::nsec() - self.start < LONG {
+            return Ok(());
+        }
+        self.is_long = true;
+        teller.tell(Report::Long)
     }
 
     /// Pass on at most `most` bytes that the command writes, and return how many: none is the end,
@@ -415,13 +530,20 @@ fn check_over() -> Result<(), Error> {
     if IS_OVER.load(Ordering::Relaxed) { Err("the editor has ended".into()) } else { Ok(()) }
 }
 
-/// Pass on what comes from `errors`.
-fn pass_errors(errors: &File, teller: &Teller) -> Result<(), Error> {
+/// Pass on what comes from `errors`, for as long as `keeper` is there.
+fn pass_errors(errors: &File, teller: &Teller, keeper: u64) -> Result<(), Error> {
     let mut block = [0; OUTPUT_MAX];
+    let mut look_at = 0;
     loop {
-        match errors.read(&mut block)? {
-            0 => return Ok(()),
-            len => teller.tell(Report::Errors(&block[..len]))?,
+        if libr9::nsec() >= look_at {
+            group_of(keeper)?;
+            look_at = libr9::nsec() + SOON_NS;
+        }
+        match within(SOON, || errors.read(&mut block)) {
+            Err(err) if err.is_interrupted() => (),
+            Err(err) => return Err(err),
+            Ok(0) => return Ok(()),
+            Ok(len) => teller.tell(Report::Errors(&block[..len]))?,
         }
     }
 }

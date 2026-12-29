@@ -43,7 +43,8 @@
 //!
 //! - Any byte that needs no quotes can be in an unquoted word, `"`, `!` and `~` too.  A
 //!   variable's name after `$` goes on through letters, digits, `_`, `*` and all that
-//!   isn't ASCII.
+//!   isn't ASCII.  `$%` is the variable `%`, which acme sets, and in the manual an error; in a
+//!   here document it is itself.
 //! - `$$x(1)` is `$` of `$x(1)`, and `$($x)(1)` is the first element of `$$x`.
 //! - Only what was written without quotes is a pattern: a `*` out of a variable or a
 //!   command stands for itself.

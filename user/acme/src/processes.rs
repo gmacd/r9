@@ -45,7 +45,7 @@
 use alloc::format;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use acme::{Relay, TICK};
+use acme::{Message, Relay, TICK};
 use input::Pointer;
 use libr9::{Error, File, Forked};
 
@@ -101,9 +101,16 @@ impl Input {
         }
     }
 
-    /// Whether more bytes are there already.
-    pub fn is_waiting(&self) -> bool {
-        waiting(&self.pipe) > 0
+    /// Whether more is there already than the bytes that only say that a report waits, which are
+    /// taken.
+    pub fn is_waiting(&mut self) -> Result<bool, Error> {
+        if self.len < PIPE_LEN && waiting(&self.pipe) > 0 {
+            self.wait(None)?;
+        }
+        while let Ok(Some((Message::Reported, len))) = Message::parse(self.bytes()) {
+            self.take(len);
+        }
+        Ok(self.len > 0)
     }
 
     /// The bytes that came and are not taken.

@@ -190,6 +190,8 @@ fn words_are_read_with_free_carets() {
         (" \techo\t hi \t", "echo hi"),
         ("cc -$flags $stem.c", "cc -^$flags $stem^.c"),
         ("echo $stem^.c", "echo $stem^.c"),
+        ("echo $% $%.c $%%a", "echo $% $%^.c $%^%a"),
+        ("echo $x% $#% $\"%(1)", "echo $x^% $#% $\"% (1)"),
         ("echo a'b'", "echo a^'b'"),
         ("echo 'a'b", "echo 'a'^b"),
         ("echo 'a'$b", "echo 'a'^$b"),
@@ -1648,7 +1650,7 @@ impl Random {
         match &name {
             _ if self.is_wild => name,
             Word::PipeName(..) => Word::List(vec![name]),
-            Word::Literal(word) if !word.bytes().iter().copied().all(scan::is_name_byte) => {
+            Word::Literal(word) if !scan::is_name(word.bytes()) => {
                 Word::Literal(Literal::quoted(word.bytes()))
             }
             _ => name,

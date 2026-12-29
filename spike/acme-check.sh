@@ -10,8 +10,9 @@
 # file there, and three clicks at one word go to three places; and no process of acme is left
 # after Exit, a kill of all or only the first, and when its window is deleted.  Commands run from
 # tags too: `ls` and `grep -n` print to a window, a selection is piped through a sort and that is
-# undone, 200 KB go through `cat`, keys and Kill work while a command prints without end, and no
-# command is left after Exit and a kill.
+# undone, two on one selection don't both replace it, 200 KB go through `cat`, `$%` has the name of
+# the file, keys and Kill work while a command prints without end, also with `&`, no command is
+# left after Exit and a kill, and what one left behind doesn't keep the window.
 # With KEEP_SHOT the last screenshot is kept in that file.  With KEEP_RUN one of the output of
 # `grep -n` is.
 set -u
@@ -134,7 +135,8 @@ type_text() {
         c=${rest%"${rest#?}"} rest=${rest#?} place=$((place + 1))
         case $c in
         ' ') c=spc ;; -) c=minus ;; .) c=dot ;; /) c=slash ;;
-        '|') c=shift-less ;; '<') c=shift-comma ;;
+        '|') c=shift-less ;; '<') c=shift-comma ;; '>') c=shift-dot ;;
+        '$') c=shift-4 ;; %) c=shift-5 ;; '&') c=shift-7 ;;
         esac
         type_keys "$c"
         if [ $((place % 6)) -eq 0 ] || [ -z "$rest" ]; then
@@ -312,8 +314,11 @@ until_shell gone "a window that is deleted leaves a process"
 # command runs when a shell has it as an argument.
 shell "fn sort { rm -rf /tmp/s; mkdir /tmp/s; for(i in \`{cat}) touch /tmp/s/\$i; cd /tmp/s; ls }; echo it^' sorts'" "it sorts"
 shell "fn yes { while() cat /n/disk/middle }; echo it^' prints'" "it prints"
+shell "fn slow { cat; sleep 4; echo end }; echo it^' is slow'" "it is slow"
+shell "many=/n/disk/big; for(i in 1 2) many=(\$many \$many \$many \$many); echo so^' many'" "so many"
+shell "fn many { cat \$many \$many \$many }; echo and^' more'" "and more"
 shell "fn runs { {for(i in /proc/*/args) {cat \$i; echo}} >[2]/dev/null | grep '^[^ ]*'^\$1 >/dev/null }; echo it^' looks'" "it looks"
-shell "rm -rf x y; {echo b; echo c; echo a} >a; echo there^' is text'" "there is text"
+shell "rm -rf x y c g; {echo b; echo c; echo a} >a; echo there^' is text'" "there is text"
 start a
 # Whether the rows of the second column from the first on have text, or not, as each argument says.
 rows() {
@@ -349,7 +354,30 @@ run "/tmp/t/a Del Snarf Redo Put" 74 Put
 until_shell "has a 'b c a'" "one Undo leaves something of |sort"
 wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
 
-# Undo has selected the lines, and what takes their place is selected again.
+# Undo has selected the lines.  Of two commands on them only the first replaces them, and what the
+# other says goes to a window under that for messages.
+command "/tmp/t/a Del Snarf Redo | Look " "|slow"
+click $middle $((end_x + 5)) 84
+wait_for "|slow changes nothing" has_pixels "16,84,$filled"
+has_output() {
+    has_pixels || return 1
+    y=700
+    while [ $y -gt 130 ]; do
+        at=$((header + (y * 1024 + 990) * 3)) y=$((y - 10))
+        [ "$(od -An -v -tx1 -j $at -N 3 "$dir/shot.ppm" | tr -d ' ')" = $tag ] && return 0
+    done
+    return 1
+}
+wait_for "the output of the second |slow is nowhere" has_output
+run "/tmp/t/a Del Snarf Undo Put" 74 Put
+until_shell "has a 'b c a end'" "two commands on one selection do more than one"
+run "/tmp/t/a Del Snarf Undo" 74 Undo
+wait_for "Undo changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Redo Put" 74 Put
+until_shell "has a 'b c a'" "one Undo leaves something of |slow"
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+
+# Undo has selected them again, and what takes their place is selected too.
 shell "cp /n/disk/middle /tmp/m; echo it^' is near'" "it is near"
 command "/tmp/t/a Del Snarf Redo | Look " "<cat /tmp/m"
 wait_for "<cat changes nothing" has_pixels "16,84,$filled"
@@ -364,7 +392,7 @@ until_shell "{sum a >/tmp/got; x=\`{cat /tmp/got}; has /tmp/want \$\"x}" "200 KB
 
 # A command that prints without end: its name is in the first tag, keys work, and Kill.
 command "/tmp/t/a Del Snarf Undo | Look " yes
-wait_for "yes prints nothing" rows yes yes yes yes yes yes yes yes yes yes
+wait_for "yes prints nothing" has_pixels "517,110,a4a060"
 is_named() {
     has_pixels && od -An -v -tx1 -w3 -j $((header + (40 * 1024 + 196) * 3)) -N 90 "$dir/shot.ppm" |
         grep -q "00 00 00"
@@ -379,11 +407,27 @@ until_shell "{! runs 'rc -c yes'}" "Kill leaves yes"
 run "/tmp/t/a Del Snarf Undo Put" 74 Put
 wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
 
-# No command stays when acme ends by Exit or by a kill.
-command "/tmp/t/a Del Snarf Undo | Look " "sleep 1000"
-until_shell "{runs 'sleep 1000'}" "sleep doesn't run"
+# What a command leaves behind can be killed for as long as it writes.
+command "/tmp/t/a Del Snarf Undo | Look " 'echo $% >/tmp/n'
+until_shell "has /tmp/n /tmp/t/a" "\$% is not the name of the file"
+command "/tmp/t/a Del Snarf Undo | Look " "many &"
+until_shell "{runs '/bin/cat /n/disk/big'}" "many doesn't run"
+wait_for "the first tag doesn't say that many is held" is_named
+run "Newcol Kill Exit" 30 Kill
+until_shell "{! runs '/bin/cat /n/disk/big'}" "Kill leaves what writes"
+is_unnamed() { ! is_named; }
+wait_for "the first tag says that many is held still" is_unnamed
+
+# No command stays when acme ends by Exit or by a kill, and what was left behind and writes nothing
+# doesn't keep the window.
+command "/tmp/t/a Del Snarf Undo | Look " "sleep 1000 &"
+until_shell "{runs '/bin/sleep 1000'}" "sleep doesn't run"
+command "/tmp/t/a Del Snarf Undo | Look " "sleep 2000"
+until_shell "{runs '/bin/sleep 2000'}" "sleep doesn't run"
 run "Newcol Kill Exit" 30 Exit
-until_shell "{gone && ! runs 'sleep 1000'}" "Exit leaves a command"
+until_shell "{gone && ! runs '/bin/sleep 2000'}" "Exit leaves a command"
+wait_for "what a command left behind keeps the window" has_pixels 500,400,304050
+shell "runs '/bin/sleep 1000' && kill sleep | rc; echo sleep^' was killed'" "sleep was killed"
 start a
 command "$clean" yes first
 until_shell "{runs 'rc -c yes'}" "yes doesn't run"

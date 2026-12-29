@@ -21,29 +21,34 @@
 //!   window.  `$acmeaddr` is where the argument of a 2-1 chord is, as `file:#1,#5` in characters,
 //!   when that is in the body of a window with a name.  The manual has no `$samfile`, and it isn't
 //!   set.
-//! - The manual says nothing of a status.  One that isn't empty is said in `+Errors`.
+//! - The manual says nothing of a status.  One that isn't empty is said in `+Errors`, unless the
+//!   last command of a pipeline ended well, and the others had only nobody to read what they wrote.
 //! - `Kill` sends the note `kill` to the commands with these names, a name being the first word, or
 //!   without any to all.  For a command that goes on after that a second `Kill` ends all processes
-//!   in its note group.
+//!   in its note group.  For one that is held it closes the outputs, as below.
 //! - The tag at the top lists the commands that have been running for a moment.  Their names are at
 //!   its end, so that no other word moves away from the mouse.
 //! - `Exit` asks only about texts that aren't saved, as the manual says.  Commands that still run
 //!   end with the editor.
 //!
-//! What a command leaves behind when its shell ends, as with `&`, is no command any more: it isn't
-//! listed, `Kill` doesn't reach it, and it goes on after `Exit`.  What it writes goes to `+Errors`.
+//! What a command leaves behind when its shell ends, as with `&`, is in a note group that isn't
+//! known here.  What it writes goes to `+Errors`.  While it holds the command's outputs, the
+//! command stays in the list.  `Kill` and `Exit` close them, so that the next write fails, which
+//! ends a program that doesn't care.  One that writes nothing, as `sleep 1000 &`, goes on.
 //!
 //! # Output that replaces text
 //!
-//! It is collected, and put in by one change when the command has ended with an empty status, where
-//! the selected text is by then.  When the command failed or was killed, the text stays, and the
-//! output is dropped.  When the output can't be put in, as the window is gone or it could not be
-//! undone, it goes to a window `+Output`.
+//! It is collected, and put in by one change when the command has ended well, where the selected
+//! text is by then.  That must have the bytes that it had at the start: what the command didn't
+//! read, as what the user typed there or another command put there, is never replaced.  Then, and
+//! when the command failed or was killed, or the window is gone, or it could not be undone, the
+//! text stays, and what came goes to a window `+Output`.
 //!
 //! # Limits
 //!
-//! - At most [`MOST`] commands run at once, since each needs up to three pipes, of which the whole
-//!   system has few.
+//! - At most [`MOST`] commands run at once, and they have no more than [`PIPES_MAX`] pipes, as the
+//!   whole system has only 32: with those of the editor itself that is half.  A command has one,
+//!   one more for its input, and one more for its errors when its output is collected.
 //! - `+Errors` has no more than [`ERRORS_MAX`] bytes.  When more come, whole lines at its start go,
 //!   so that some [`ERRORS_LEFT`] are left, and the first line then says how many bytes have gone.
 //! - A command whose collected output is more than [`COLLECTED_MAX`] bytes is killed.
@@ -51,8 +56,10 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use command::{ERR_NOMEM, Error as Reason};
+use edittext::Text;
 
 use crate::editor::{Error, Piece, Side, TextId, Track, WindowId};
 use crate::names;
@@ -62,9 +69,18 @@ use crate::session::Session;
 /// The most commands that run at once.
 pub(crate) const MOST: usize = 8;
 
+/// The most pipes that they have together.
+pub(crate) const PIPES_MAX: usize = 13;
+
 pub(crate) const ERRORS_MAX: usize = 1 << 20;
 pub(crate) const ERRORS_LEFT: usize = ERRORS_MAX / 2;
 pub(crate) const COLLECTED_MAX: usize = 64 << 20;
+
+/// What is said when a selection isn't replaced.
+const STAYS: &str = "; the text stays as it is";
+
+/// What a program has said that wrote where nobody reads any more.
+const CLOSED_PIPE: &str = "sys: write on closed pipe";
 
 /// The last part of the name of a window for output that could not be put in its place.
 const OUTPUT: &str = "+Output";
@@ -92,6 +108,8 @@ struct Tail {
 /// What a command's output replaces, and the output.
 struct Target {
     track: Track,
+    /// What [`digest`] says of the text that it replaces.
+    digest: (usize, u64),
     output: Vec<u8>,
     /// Why it won't be put in, whatever the status.
     fault: Option<&'static str>,
@@ -101,11 +119,13 @@ struct Command {
     id: u32,
     name: String,
     dir: String,
-    /// Its shell, once that runs.
+    pipes: usize,
+    /// The process that says what it does, once that is known.
+    keeper: Option<u64>,
+    /// The process whose note group `Kill` is for: its shell while that runs, and then what
+    /// holds its outputs.
     pid: Option<u64>,
     is_killed: bool,
-    /// Whether its shell has ended, and only what that left behind may still write.
-    is_ended: bool,
     /// Whether it has written something, for which its window was brought in sight.
     is_heard: bool,
     /// Its name in the tag at the top.
@@ -121,8 +141,13 @@ pub(crate) struct Commands {
     list: Vec<Command>,
     last_id: u32,
     actions: Vec<Action>,
-    /// How many bytes at the start of windows for messages have gone.
-    dropped: Vec<(WindowId, usize)>,
+}
+
+impl Command {
+    /// What the tag at the top has for it.
+    fn shown_name(&self) -> String {
+        self.name.chars().take(NAME_MAX).collect::<String>() + " "
+    }
 }
 
 impl Session {
@@ -141,6 +166,7 @@ impl Session {
         window: Option<WindowId>,
         dir: &str,
     ) {
+        let argument = argument.filter(|argument| !argument.bytes.trim_ascii().is_empty());
         let text = piece.bytes.trim_ascii();
         let (first, text) = match text {
             [first @ (b'|' | b'<' | b'>'), rest @ ..] => (Some(*first), rest.trim_ascii_start()),
@@ -154,9 +180,12 @@ impl Session {
             id: self.commands.last_id.wrapping_add(1),
             name: String::from_utf8_lossy(name).into_owned(),
             dir: dir.into(),
+            pipes: 1
+                + usize::from(matches!(first, Some(b'|' | b'>')))
+                + usize::from(matches!(first, Some(b'|' | b'<'))),
+            keeper: None,
             pid: None,
             is_killed: false,
-            is_ended: false,
             is_heard: false,
             shown: None,
             target: None,
@@ -180,7 +209,8 @@ impl Session {
         argument: Option<&Piece>,
         window: Option<WindowId>,
     ) -> Result<(), Reason> {
-        if self.commands.list.iter().filter(|command| !command.is_ended).count() >= MOST {
+        let pipes = self.commands.list.iter().map(|command| command.pipes).sum::<usize>();
+        if self.commands.list.len() >= MOST || pipes + command.pipes > PIPES_MAX {
             return Err("too many commands run already".into());
         }
         let file = own.map(|id| self.editor.name(id).map(<[u8]>::to_vec)).transpose()?;
@@ -212,8 +242,9 @@ impl Session {
         };
         let request = request.bytes().map_err(|_| ERR_NOMEM)?;
         if let Some((body, range)) = selection.filter(|_| is_collected) {
+            let digest = digest(self.editor.text(body)?, range.clone());
             let track = self.editor.track(body, range)?;
-            command.target = Some(Target { track, output: Vec::new(), fault: None });
+            command.target = Some(Target { track, digest, output: Vec::new(), fault: None });
         }
         let id = command.id;
         self.commands.last_id = id;
@@ -249,7 +280,7 @@ impl Session {
     fn kill_those(&mut self, is_wanted: impl Fn(&Command) -> bool) -> bool {
         let Commands { list, actions, .. } = &mut self.commands;
         let mut is_any = false;
-        for command in list.iter_mut().filter(|command| !command.is_ended && is_wanted(command)) {
+        for command in list.iter_mut().filter(|command| is_wanted(command)) {
             is_any = true;
             let is_forced = core::mem::replace(&mut command.is_killed, true);
             actions.extend(command.pid.map(|pid| Action::Kill { pid, is_forced }));
@@ -264,7 +295,8 @@ impl Session {
         };
         let command = &mut self.commands.list[at];
         match report {
-            Report::Started(pid) => {
+            Report::Kept(pid) => command.keeper = Some(pid),
+            Report::Started(pid) | Report::Held(pid) => {
                 command.pid = Some(pid);
                 if command.is_killed {
                     self.commands.actions.push(Action::Kill { pid, is_forced: false });
@@ -287,6 +319,12 @@ impl Session {
         }
     }
 
+    /// The commands that there are: the number of each, and its keeper and its shell once they
+    /// are known.
+    pub fn commands(&self) -> impl Iterator<Item = (u32, Option<u64>, Option<u64>)> {
+        self.commands.list.iter().map(|command| (command.id, command.keeper, command.pid))
+    }
+
     /// Leave a command out, of which nothing more comes.
     fn forget(&mut self, at: usize) {
         self.hide_name(at);
@@ -298,11 +336,10 @@ impl Session {
     /// Put the name of a command at the end of the tag at the top.
     fn show_name(&mut self, at: usize) {
         let command = &self.commands.list[at];
-        if command.shown.is_some() || command.is_ended {
+        if command.shown.is_some() {
             return;
         }
-        let name = command.name.chars().take(NAME_MAX).collect::<String>() + " ";
-        let shown = self.add_name(&name);
+        let shown = self.add_name(&command.shown_name());
         self.commands.list[at].shown = shown.ok();
     }
 
@@ -316,13 +353,31 @@ impl Session {
         self.editor.track(TextId::Screen, len + blank.len()..len + new.len())
     }
 
+    /// Take the name out of the tag at the top, but for what the user has put into it.
     fn hide_name(&mut self, at: usize) {
-        if let Some(track) = self.commands.list[at].shown.take() {
+        let command = &mut self.commands.list[at];
+        if let Some(track) = command.shown.take() {
+            let name = command.shown_name();
             let range = self.editor.tracked(track);
             self.editor.untrack(track);
             let _ = self.editor.end_group(TextId::Screen);
-            let _ = range.and_then(|range| self.editor.change(TextId::Screen, range, b""));
+            let _ = range.and_then(|range| self.take_out(range, name.as_bytes()));
         }
+    }
+
+    /// Take what is there of `name` out of a range of the tag at the top: some at its start, and
+    /// some at its end.
+    fn take_out(&mut self, range: Range<usize>, name: &[u8]) -> Result<(), Error> {
+        let held = self.editor.bytes(TextId::Screen, range.clone())?;
+        let most = held.len().min(name.len());
+        let first = held.iter().zip(name).take_while(|(a, b)| a == b).count();
+        let ends = held.iter().rev().zip(name.iter().rev());
+        let last = ends.take(most - first).take_while(|(a, b)| a == b).count();
+        if first + last < most {
+            return Ok(());
+        }
+        self.editor.change(TextId::Screen, range.end - last..range.end, b"")?;
+        self.editor.change(TextId::Screen, range.start..range.start + first, b"")
     }
 
     /// Keep output that is to replace text.
@@ -341,7 +396,6 @@ impl Session {
             output.extend_from_slice(bytes);
             return;
         };
-        drop(core::mem::take(output));
         target.fault = Some(fault);
         self.kill_those(|command| command.id == id);
     }
@@ -390,23 +444,18 @@ impl Session {
     /// Do what the end of a command's shell asks for.
     fn end(&mut self, at: usize, status: &str) {
         self.flush(at);
-        self.hide_name(at);
         let command = &mut self.commands.list[at];
-        command.is_ended = true;
+        command.pid = None;
         let target = command.target.take();
         let (name, dir) = (command.name.clone(), command.dir.clone());
         let why = match target.as_ref().and_then(|target| target.fault) {
             Some(fault) => fault.into(),
             None if command.is_killed => "killed".into(),
-            None if !status.is_empty() => format!("exit status: {status}"),
+            None if !is_good(status) => format!("exit status: {status}"),
             None => String::new(),
         };
         let said = match target {
-            Some(target) if why.is_empty() => self.put_output(target, &dir),
-            Some(target) => {
-                self.editor.untrack(target.track);
-                why + "; the text stays as it is"
-            }
+            Some(target) => self.put_output(target, why, &dir),
             None => why,
         };
         if !said.is_empty() {
@@ -414,35 +463,49 @@ impl Session {
         }
     }
 
-    /// Put collected output in its place, and return what is to be said, which is nothing when that
-    /// was done.
-    fn put_output(&mut self, target: Target, dir: &str) -> String {
-        let Target { track, output, .. } = target;
-        let result = self.replace_tracked(track, &output);
+    /// Put collected output in its place, or, if there is a `why` not to or it can't be, in a
+    /// window of its own.  Return what is to be said, which is nothing in the first case.
+    fn put_output(&mut self, target: Target, why: String, dir: &str) -> String {
+        let Target { track, digest: before, output, .. } = target;
+        let range = self.editor.tracked(track);
+        let text = self.editor.text(track.text);
+        let is_same = matches!((text, &range), (Ok(text), Ok(range))
+            if digest(text, range.clone()) == before);
+        let mut said = match range {
+            _ if !why.is_empty() => why + STAYS,
+            Ok(_) if !is_same => String::from("the selected text has changed") + STAYS,
+            Ok(range) => match self.put_new(track.text, range, &output) {
+                Ok(()) => String::new(),
+                Err(why) => format!("{why}"),
+            },
+            Err(why) => format!("{why}"),
+        };
         self.editor.untrack(track);
-        let Err(why) = result else { return String::new() };
-        if output.is_empty() {
-            return format!("{why}");
+        if said.is_empty() || output.is_empty() {
+            return said;
         }
         let name = names::of_directory(dir) + OUTPUT;
-        match self.editor.open(name.as_bytes(), output, Side::Right) {
-            Ok(_) => format!("{why}; the output is in {name}"),
-            Err(_) => format!("{why}; the output is lost"),
-        }
+        said += &match self.editor.open(name.as_bytes(), output, Side::Right) {
+            Ok(_) => format!("; the output is in {name}"),
+            Err(_) => "; the output is lost".into(),
+        };
+        said
     }
 
-    /// Put `new` in place of a tracked text, as a group of its own for undo, and select it if the
-    /// old text is selected still, wherever the user types by now.
-    fn replace_tracked(&mut self, track: Track, new: &[u8]) -> Result<(), Error> {
-        let body = track.text;
-        let range = self.editor.tracked(track)?;
+    /// Put `new` in place of a text, as a group of its own for undo, and select it if the old text
+    /// is selected still, wherever the user types by now.  It isn't selected when a button is held
+    /// there, as a chord would then replace it.
+    fn put_new(&mut self, body: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
         let start = range.start;
         let is_selected = self.editor.selection(body)? == range;
         self.editor.end_group(body)?;
         self.editor.change(body, range, new)?;
         self.editor.end_group(body)?;
         if is_selected {
-            self.editor.desk.pane_mut(body)?.select(start..start + new.len());
+            let end = start + new.len();
+            let is_held = self.editor.end_sweep(body);
+            let selection = if is_held { end..end } else { start..end };
+            self.editor.desk.pane_mut(body)?.select(selection);
             self.editor.settle()?;
         }
         Ok(())
@@ -488,29 +551,48 @@ impl Session {
 
     /// Have the start of a window for messages go, and say so there.
     fn drop_oldest(&mut self, id: WindowId) -> Result<(), Error> {
-        let Session { editor, commands, .. } = self;
         let body = TextId::Body(id);
-        let text = editor.text(body)?;
-        let middle = text.floor(text.len() - ERRORS_LEFT);
+        let len = self.editor.text(body)?.len();
+        let first = self.editor.bytes(body, 0..len.min(DROPPED_MAX))?;
+        let (told, before) = dropped(first).unwrap_or((0, 0));
+        let text = self.editor.text(body)?;
+        let middle = text.floor(len - ERRORS_LEFT);
         let line_end = text.line(text.line_at(middle)).map_or(middle, |line| line.end);
-        let end = if line_end < text.len() { line_end } else { middle };
-        let before = commands.dropped.iter().find(|(held, _)| *held == id).map(|held| held.1);
-        let told = before.map(dropped_line).unwrap_or_default();
-        let start = text.slices(0..told.len());
-        let is_told = start.into_iter().flatten().eq(told.as_bytes());
-        let count = before.unwrap_or(0) + end - if is_told { told.len() } else { 0 };
-        editor.end_group(body)?;
-        editor.change(body, 0..end, dropped_line(count).as_bytes())?;
-        let is_open = |id: WindowId| editor.windows().any(|there| there == id);
-        commands.dropped.retain(|&(held, _)| held != id && is_open(held));
-        commands.dropped.push((id, count));
-        Ok(())
+        let end = if line_end < len { line_end } else { middle };
+        let line = format!("({}{DROPPED}", before.saturating_add(end - told));
+        self.editor.end_group(body)?;
+        self.editor.change(body, 0..end, line.as_bytes())
     }
 }
 
-/// The first line of a window whose first `count` bytes have gone.
-fn dropped_line(count: usize) -> String {
-    format!("({count} bytes before this were dropped)\n")
+/// What the first line of a window whose start has gone says after a bracket and the number of
+/// bytes.
+const DROPPED: &str = " bytes before this were dropped)\n";
+
+/// More than that line has.
+const DROPPED_MAX: usize = 64;
+
+/// The length of the first line in `bytes`, and its number, if it says that bytes were dropped.
+fn dropped(bytes: &[u8]) -> Option<(usize, usize)> {
+    let len = bytes.iter().position(|&byte| byte == b'\n')? + 1;
+    let line = core::str::from_utf8(&bytes[..len]).ok()?;
+    Some((len, line.strip_prefix('(')?.strip_suffix(DROPPED)?.parse().ok()?))
+}
+
+/// The length of a part of a text, and a hash of it: FNV-1a.
+fn digest(text: &Text, range: Range<usize>) -> (usize, u64) {
+    let bytes = text.slices(range.clone()).into_iter().flatten();
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    (range.len(), hash)
+}
+
+/// Whether a status, which has a part for each command of a pipeline, says that the last ended
+/// well, and the others too but for what they couldn't write.
+fn is_good(status: &str) -> bool {
+    let (others, last) = status.rsplit_once('|').unwrap_or(("", status));
+    last.is_empty() && others.split('|').all(|part| part.is_empty() || part == CLOSED_PIPE)
 }
 
 /// The line for the shell: `text`, and `argument` after it as one word.

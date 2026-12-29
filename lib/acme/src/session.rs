@@ -276,7 +276,7 @@ impl Session {
     fn run(&mut self, command: &Piece, argument: Option<&Piece>, files: &mut impl Files) -> bool {
         let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let Some(name) = words.next() else { return false };
-        let last = argument.map(|piece| piece.bytes.trim_ascii());
+        let last = argument.map(|piece| piece.bytes.trim_ascii()).filter(|word| !word.is_empty());
         let mut arguments = words.chain(last);
         let dir = self.directory(command.text);
         let window = command.text.window().or(self.editor.last().and_then(TextId::window));

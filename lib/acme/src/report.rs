@@ -1,9 +1,9 @@
 //! What goes between the process that has the editor and those that run commands: a [`Request`]
 //! to run one, and each [`Report`] of what it does.
 //!
-//! Both go through one pipe, a direction each.  A report is written at once and is no longer than
-//! what a pipe takes whole, so those of several commands don't mix.  It begins with [`HEAD`]
-//! bytes: a letter for its kind, the number of the command, and the length of the rest.
+//! Each of the two has a pipe of its own.  A report is written at once and is no longer than what a
+//! pipe takes whole, so those of several commands don't mix.  It begins with [`HEAD`] bytes: a
+//! letter for its kind, the number of the command, and the length of the rest.
 
 use alloc::vec::Vec;
 
@@ -21,6 +21,8 @@ pub const OUTPUT_MAX: usize = REPORT_MAX - HEAD;
 /// What a command did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Report<'a> {
+    /// This process keeps it, and says the rest.
+    Kept(u64),
     /// Its shell runs, and is this process, which leads its note group.
     Started(u64),
     /// It has been running for so long that the user is to see its name.
@@ -32,6 +34,9 @@ pub enum Report<'a> {
     Errors(&'a [u8]),
     /// Its shell has ended, with this status.  What it left behind may still write.
     Ended(&'a str),
+    /// What it left behind holds its outputs, which are closed when this process ends.  That
+    /// does nothing, and leads a note group.
+    Held(u64),
     /// It could not be started.
     Failed(&'a str),
     /// Nothing more comes of it.
@@ -44,9 +49,14 @@ impl<'a> Report<'a> {
     pub fn write<'b>(&self, id: u32, to: &'b mut [u8; REPORT_MAX]) -> &'b [u8] {
         let number;
         let (letter, rest): (u8, &[u8]) = match self {
-            Report::Started(pid) => {
+            Report::Kept(pid) | Report::Started(pid) | Report::Held(pid) => {
                 number = pid.to_le_bytes();
-                (b's', &number)
+                let letter = match self {
+                    Report::Kept(_) => b'k',
+                    Report::Held(_) => b'h',
+                    _ => b's',
+                };
+                (letter, &number)
             }
             Report::Long => (b'l', b""),
             Report::Output(bytes) => (b'o', bytes),
@@ -63,6 +73,12 @@ impl<'a> Report<'a> {
         &to[..HEAD + len]
     }
 
+    /// The number of the command that the report at the start of `bytes` is of, which need not be
+    /// all there.
+    pub fn command(bytes: &[u8]) -> Option<u32> {
+        bytes.get(1..5)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
     /// The first report in `bytes` with the number of its command, and its length, or `None` when
     /// it isn't all there yet.  One of no known kind has only a length.
     pub fn parse(bytes: &'a [u8]) -> Option<(Option<(u32, Report<'a>)>, usize)> {
@@ -71,8 +87,11 @@ impl<'a> Report<'a> {
         let len = usize::from(u16::from_le_bytes([low, high]));
         let rest = rest.get(..len)?;
         let text = || core::str::from_utf8(rest).unwrap_or("not text");
+        let number = || rest.try_into().ok().map(u64::from_le_bytes);
         let report = match letter {
-            b's' => rest.try_into().ok().map(|pid| Report::Started(u64::from_le_bytes(pid))),
+            b'k' => number().map(Report::Kept),
+            b's' => number().map(Report::Started),
+            b'h' => number().map(Report::Held),
             b'l' => Some(Report::Long),
             b'o' => Some(Report::Output(rest)),
             b'e' => Some(Report::Errors(rest)),
@@ -178,7 +197,9 @@ mod tests {
     #[test]
     fn reports_are_found_wherever_the_bytes_are_cut() {
         let wanted = [
+            (1, Report::Kept(3)),
             (1, Report::Started(1 << 40)),
+            (1, Report::Held(4)),
             (u32::MAX, Report::Output(b"a\0\xff")),
             (1, Report::Errors(b"")),
             (2, Report::Long),

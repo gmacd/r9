@@ -71,7 +71,9 @@ extern "C" fn main() {
     let mut names = flags.operands().peekable();
     let current = names.peek().is_none().then_some(".");
     current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
-    if let Err(err) = serve(&mut session, &mut disk, input, programs) {
+    let result = serve(&mut session, &mut disk, input, programs);
+    let _ = programs::end_others();
+    if let Err(err) = result {
         libr9::exits(err.as_str())
     }
 }
@@ -89,7 +91,7 @@ fn serve(
         let now = libr9::nsec();
         let is_repeating = session.editor.is_repeating();
         tick = tick.or(Some(now + i64::from(TICK) * NS_PER_MS)).filter(|_| is_repeating);
-        if input.is_waiting() || !programs.is_waiting() {
+        if !input.is_waiting()? && !programs.is_waiting() {
             input.wait(tick.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
         }
         if tick.take_if(|at| libr9::nsec() >= *at).is_some() {
@@ -99,16 +101,16 @@ fn serve(
             if take(session, disk, &mut input)? {
                 return Ok(());
             }
-            if !input.is_waiting() {
+            if !input.is_waiting()? {
                 break;
             }
-            input.wait(None)?;
         }
         programs.carry_out(session);
+        programs.look(session);
         let end = libr9::nsec() + MOMENT;
         while programs.is_waiting() {
             programs.hear(session)?;
-            if input.is_waiting() || libr9::nsec() >= end {
+            if input.is_waiting()? || libr9::nsec() >= end {
                 break;
             }
         }

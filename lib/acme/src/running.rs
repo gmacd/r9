@@ -195,6 +195,10 @@ fn an_argument_is_one_word_and_says_where_it_is() {
     let started = user.started().unwrap();
     assert_eq!(started.command, "grep -n 'it''s so'");
     assert_eq!(started.variables[2], "/w/f:#2,#10");
+    user.select(" ");
+    user.sweep(Tag(user.window), "date", true);
+    let started = user.started().unwrap();
+    assert_eq!((started.command.as_str(), started.variables[2].as_str()), ("date", ""));
 }
 
 #[test]
@@ -264,7 +268,7 @@ fn a_selection_is_piped_through_a_command_and_undone_at_once() {
     }
 }
 
-/// What the user types meanwhile stays, before, after and in the text, and so does the selection.
+/// What the user types meanwhile stays, before and after the text, and so does the selection.
 #[test]
 fn output_goes_where_the_text_is_by_then() {
     let mut user = User::new("x\nb\na\ny\n");
@@ -273,11 +277,9 @@ fn output_goes_where_the_text_is_by_then() {
     let body = Body(user.window);
     user.hold(body, &[(0, 0), (0, 1), (0, 0)]);
     user.session.key(Key::Typed('1'));
-    user.hold(body, &[(5, 0), (5, 1), (5, 0)]);
-    user.session.key(Key::Typed('2'));
-    user.hold(body, &[(8, 0), (8, 1), (8, 0)]);
+    user.hold(body, &[(7, 0), (7, 1), (7, 0)]);
     user.session.key(Key::Typed('3'));
-    assert_eq!(user.body(), "1x\nb\n2a\n3y\n");
+    assert_eq!(user.body(), "1x\nb\na\n3y\n");
     user.finish(id, "sorted\n");
     assert_eq!(user.body(), "1x\nsorted\n3y\n");
     let end = user.body().find('y').unwrap();
@@ -286,7 +288,96 @@ fn output_goes_where_the_text_is_by_then() {
     assert_eq!(user.body(), "1x\nsorted\n34y\n");
     user.undo();
     user.undo();
-    assert_eq!(user.body(), "1x\nb\n2a\n3y\n");
+    assert_eq!(user.body(), "1x\nb\na\n3y\n");
+}
+
+/// The command didn't read what is there now, whoever put it there, so that stays.
+#[test]
+fn output_never_replaces_what_was_not_read() {
+    let changed = "sort: the selected text has changed; the text stays as it is; \
+                   the output is in /w/+Output\n";
+    let change = |user: &mut User, range: core::ops::Range<usize>, new: &str| {
+        user.session.editor.change(Body(user.window), range, new.as_bytes()).unwrap();
+    };
+    let cases: [(&str, &dyn Fn(&mut User), &str); 5] = [
+        ("typed inside", &|user| change(user, 4..4, "2"), "x\nb\n2a\ny\n"),
+        (
+            "typed over and undone",
+            &|user| {
+                user.session.key(Key::Typed('q'));
+                assert_eq!(user.body(), "x\nqy\n");
+                user.undo();
+            },
+            "x\nb\na\ny\n",
+        ),
+        ("read again", &|user| change(user, 0..8, "b\nc\na\nend\n"), "b\nc\na\nend\n"),
+        ("of the same length", &|user| change(user, 2..3, "c"), "x\nc\na\ny\n"),
+        ("deleted", &|user| change(user, 2..6, ""), "x\ny\n"),
+    ];
+    for command in ["|sort", "<sort"] {
+        for (what, act, wanted) in &cases {
+            let mut user = User::new("x\nb\na\ny\n");
+            user.select("b\na\n");
+            user.hold(Tag(user.window), &[(0, 0), (0, 1), (0, 0)]);
+            let id = user.run(command).id;
+            user.hold(Body(user.window), &[(0, 0)]);
+            act(&mut user);
+            user.finish(id, "a\nb\n");
+            assert_eq!(user.body(), *wanted, "{what}");
+            assert_eq!(user.window_said("/w/+Output"), "a\nb\n", "{what}");
+            assert_eq!(user.errors(), changed, "{what}");
+        }
+    }
+}
+
+#[test]
+fn two_commands_do_not_replace_the_same_text() {
+    for second in ["b\na\n", "a\ny\n"] {
+        let mut user = User::new("x\nb\na\ny\n");
+        user.select("b\na\n");
+        let first = user.run("|sort").id;
+        user.select(second);
+        let other = user.run("|tr").id;
+        user.finish(first, "a\nb\n");
+        user.finish(other, "OTHER\n");
+        assert_eq!(user.body(), "x\na\nb\ny\n");
+        assert_eq!(user.window_said("/w/+Output"), "OTHER\n");
+        user.undo();
+        assert_eq!(user.body(), "x\nb\na\ny\n");
+    }
+}
+
+/// Neither when the chord cut the text, nor when the output comes to where the caret then is.
+#[test]
+fn a_chord_does_not_replace_output() {
+    for second in [3, 5] {
+        let mut user = User::new("x\nb\na\ny\n");
+        user.session.editor.set_snarf(b"SNARF".to_vec());
+        user.select("b\na\n");
+        let id = user.run("|sort").id;
+        let body = Body(user.window);
+        user.hold(body, &[(2, 0), (2, 1), (6, 1), (6, second)]);
+        user.finish(id, "a\nb\n");
+        user.hold(body, &[(0, 1), (0, 8 - second), (0, 0)]);
+        assert_eq!(user.body(), "x\nb\na\ny\n");
+        assert_eq!(user.window_said("/w/+Output"), "a\nb\n");
+    }
+    let mut user = User::new("ab word\n");
+    let body = Body(user.window);
+    user.session.editor.select(body, 3..3).unwrap();
+    let id = user.run("<date").id;
+    user.hold(body, &[(3, 0), (3, 1), (7, 1), (7, 3)]);
+    assert_eq!(user.body(), "ab \n");
+    user.finish(id, "DATE");
+    user.hold(body, &[(0, 1), (0, 5), (0, 0)]);
+    assert_eq!(user.body(), "ab DATEword\n");
+    let mut user = User::new("ab word\n");
+    user.select("word");
+    let id = user.run("|date").id;
+    user.hold(body, &[(3, 0), (3, 1), (7, 1)]);
+    user.finish(id, "DATE");
+    user.hold(body, &[(0, 1), (0, 5), (0, 0)]);
+    assert!(user.body().contains("DATE"), "{}", user.body());
 }
 
 #[test]
@@ -303,9 +394,38 @@ fn a_command_that_fails_leaves_the_text() {
     assert_eq!(user.body(), "text\n");
     assert_eq!(
         user.errors(),
-        "no: exit status: bad; the text stays as it is\nkill: killed; the text stays as it is\n"
+        "no: exit status: bad; the text stays as it is; the output is in /w/+Output\n\
+         kill: killed; the text stays as it is; the output is in /w/+Output\n"
     );
+    assert_eq!(user.window_said("/w/+Output"), "part");
     assert!(!user.session.editor.is_unsaved(user.window).unwrap());
+}
+
+/// Commands that couldn't write, as nobody read any more, have done what was wanted of them.
+#[test]
+fn a_pipeline_is_as_good_as_its_last_command() {
+    let closed = "sys: write on closed pipe";
+    let cases = [
+        ("", true),
+        ("|", true),
+        (&format!("{closed}|"), true),
+        (&format!("{closed}||{closed}|"), true),
+        (closed, false),
+        (&format!("|{closed}"), false),
+        (&format!("no|{closed}|"), false),
+        ("no|", false),
+        ("|no", false),
+    ];
+    for (status, is_good) in cases {
+        let mut user = User::new("text\n");
+        user.select("text");
+        let id = user.run("|yes | sed 1q").id;
+        user.tell(id, &[Report::Output(b"y"), Report::Ended(status), Report::Gone]);
+        assert_eq!(user.body() == "y\n", is_good, "{status}");
+        let id = user.run("yes | sed 1q").id;
+        user.tell(id, &[Report::Ended(status), Report::Gone]);
+        assert_eq!(user.errors().is_empty(), is_good, "{status}");
+    }
 }
 
 /// The window that has the output then counts as saved.
@@ -362,6 +482,26 @@ fn output_without_end_is_dropped_from_its_start() {
     assert_eq!(first, format!("({} bytes before this were dropped)", count - rest.len()));
 }
 
+/// Also when the user takes back that something was dropped, or the line that says so.
+#[test]
+fn bytes_that_are_dropped_are_counted_once() {
+    let mut user = User::new("");
+    let id = user.run("yes").id;
+    let piece = "a line of 20 bytes.\n".repeat(400);
+    let print = |user: &mut User| user.tell(id, &[Report::Output(piece.as_bytes())]);
+    (0..ERRORS_MAX / piece.len() + 1).for_each(|_| print(&mut user));
+    let said = user.errors();
+    assert!(said.starts_with('('));
+    let errors = user.find("/w/+Errors").unwrap();
+    user.sweep(Tag(errors), "Undo", false);
+    assert!(!user.errors().starts_with('('));
+    print(&mut user);
+    let said = user.errors();
+    let (first, rest) = said.split_once('\n').unwrap();
+    let all = (ERRORS_MAX / piece.len() + 2) * piece.len();
+    assert_eq!(first, format!("({} bytes before this were dropped)", all - rest.len()));
+}
+
 #[test]
 fn one_long_line_is_dropped_too() {
     let mut user = User::new("");
@@ -415,7 +555,10 @@ fn collected_output_has_a_limit() {
     assert_eq!(user.session.next_action(), Some(Action::Kill { pid: 9, is_forced: false }));
     assert_eq!(user.session.next_action(), None);
     user.tell(id, &[Report::Ended("kill"), Report::Gone]);
-    assert_eq!(user.errors(), "yes: its output is too large; the text stays as it is\n");
+    let said = "yes: its output is too large; the text stays as it is; \
+                the output is in /w/+Output\n";
+    assert_eq!(user.errors(), said);
+    assert_eq!(user.window_said("/w/+Output").len(), COLLECTED_MAX / OUTPUT_MAX * OUTPUT_MAX);
     assert_eq!(user.body(), "text\n");
 }
 
@@ -452,9 +595,29 @@ fn kill_ends_the_commands_that_are_named_or_all() {
     for id in [a, b, late] {
         user.tell(id, &[Report::Ended("kill"), Report::Output(b"left\n")]);
     }
-    user.sweep(tag, "Kill", false);
     assert_eq!(user.session.next_action(), None);
     assert!(user.errors().ends_with("a: killed\nleft\nb: killed\nleft\na: killed\nleft\n"));
+}
+
+/// Its name stays, `Kill` is for what holds its outputs, and a command that was killed before is
+/// let go at once.
+#[test]
+fn a_command_whose_outputs_are_held_can_be_killed() {
+    let mut user = User::new("");
+    let before = user.said(Screen);
+    let kill = |pid| Some(Action::Kill { pid, is_forced: false });
+    let id = user.run("left").id;
+    user.tell(id, &[Report::Started(5), Report::Ended(""), Report::Held(6), Report::Long]);
+    assert_eq!(user.said(Screen), before.clone() + "left ");
+    user.sweep(Screen, "Kill left", false);
+    assert_eq!((user.session.next_action(), user.session.next_action()), (kill(6), None));
+    user.tell(id, &[Report::Gone]);
+    assert_eq!((user.said(Screen), user.errors().as_str()), (before, ""));
+    let id = user.run("both").id;
+    user.tell(id, &[Report::Started(7)]);
+    user.sweep(Screen, "Kill", false);
+    user.tell(id, &[Report::Ended("kill"), Report::Held(8)]);
+    assert_eq!([(); 3].map(|()| user.session.next_action()), [kill(7), kill(8), None]);
 }
 
 #[test]
@@ -468,13 +631,27 @@ fn the_tag_at_the_top_lists_what_runs_long() {
         id
     });
     assert_eq!(user.said(Screen), before.clone() + "one two a-name-that-is-much- ");
-    user.tell(ids[0], &[Report::Ended(""), Report::Long]);
+    user.tell(ids[0], &[Report::Ended(""), Report::Gone]);
     assert_eq!(user.said(Screen), before.clone() + "two a-name-that-is-much- ");
     let len = user.said(Screen).len();
     user.session.editor.change(Screen, len..len, b"mine").unwrap();
     user.tell(ids[2], &[Report::Gone]);
-    user.tell(ids[1], &[Report::Ended("")]);
+    user.tell(ids[1], &[Report::Ended(""), Report::Gone]);
     assert_eq!(user.said(Screen), before + "mine");
+}
+
+#[test]
+fn a_name_goes_and_what_was_typed_in_it_stays() {
+    for (range, new, left) in [(4..4, " mine ", " mine "), (0..0, "a", "a"), (2..5, "", "")] {
+        let mut user = User::new("");
+        let before = user.said(Screen);
+        let id = user.run("verylong").id;
+        user.tell(id, &[Report::Started(1), Report::Long]);
+        let range = before.len() + range.start..before.len() + range.end;
+        user.session.editor.change(Screen, range, new.as_bytes()).unwrap();
+        user.tell(id, &[Report::Gone]);
+        assert_eq!(user.said(Screen), before + left);
+    }
 }
 
 #[test]
@@ -484,8 +661,25 @@ fn only_so_many_run_at_once() {
     user.sweep(Tag(user.window), "ls", false);
     assert!(user.started().is_none());
     assert_eq!(user.errors(), "ls: too many commands run already\n");
-    user.tell(ids[3], &[Report::Ended("")]);
+    user.tell(ids[3], &[Report::Ended(""), Report::Gone]);
     user.run("ls");
+}
+
+/// Half of the system's are left to others, and what is over has room for commands with fewer.
+#[test]
+fn commands_have_only_so_many_pipes() {
+    let mut user = User::new("");
+    let ids = [(); 4].map(|()| user.run("|a").id);
+    user.sweep(Tag(user.window), "|b", false);
+    user.sweep(Tag(user.window), ">b", false);
+    assert!(user.started().is_none());
+    assert_eq!(user.errors(), "b: too many commands run already\n".repeat(2));
+    user.run("c");
+    user.tell(ids[0], &[Report::Ended(""), Report::Held(1)]);
+    user.sweep(Tag(user.window), "c", false);
+    assert!(user.started().is_none());
+    user.tell(ids[0], &[Report::Gone]);
+    user.run("|d");
 }
 
 #[test]
