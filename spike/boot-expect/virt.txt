@@ -1,8 +1,7 @@
 main9: started
 gic: self-test ok
 timer: self-test ok
-xhci 1.00
-pci: interrupt ok
+usb: xhci 1.00 on pci, 64 slots, 8 ports
 r9 from the Internet
 console: ready
 sched: self-test ok
@@ -11,6 +10,7 @@ qlock: self-test ok
 preempt: self-test ok
 addrspace: self-test ok
 user: self-test ok
+usb: 10000 commands ok, each by an interrupt
 init: starting rc
 selftest: hello
 cat: stdin: bad file descriptor
@@ -119,6 +119,7 @@ mount: /dev/null /tmp: cannot mount that file
 0c.03.30 1b36/000d
 input: ok
 disk: none
+usb: ok
 fbtext: ok
 fbflip: 30 frames
 flip: ok
@@ -151,6 +152,9 @@ cons: type gone and ^C
 gone^C
 cons: interrupt ok
 selftest: ok
+usb: unplug 1
+usb: plug 200 high
+usb: 200 unplugs ok
 pipeline 1
 script a b
 x is mine

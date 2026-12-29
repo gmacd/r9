@@ -194,6 +194,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     rtc::init(&dt);
     virtio::init(&dt);
     ecam::init(&dt);
+    usb::init_pci();
     emmc::init(&dt);
 
     println!();
@@ -227,6 +228,7 @@ fn boot_process(_arg: usize) {
     preempt_selftest();
     addrspace_selftest();
     user_selftest();
+    usb::test();
     boot_init();
 }
 
@@ -298,6 +300,7 @@ fn boot_init() {
         return;
     }
     println!("init: exited: {}", reason.as_str());
+    usb::check_all_let_go();
     assert_eq!(
         pagealloc::usage_bytes().0,
         start_used,

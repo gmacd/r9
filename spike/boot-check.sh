@@ -15,6 +15,8 @@
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
 # is the end of a line, whose newline is waited for too, so that the echo of the
 # keys does not land inside it.
+# On virt the console also plugs and unplugs the keyboard: a line "usb: unplug ..." takes it
+# out, and "usb: plug ... full" or "... high" puts one of that speed in.
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -81,7 +83,7 @@ if [ "$machine" = virt-8g ]; then
         cargo xtask mkfs "$files" 16M "$tree" >/dev/null 2>&1 ||
         { echo "boot-check: no file system image" >&2; exit 1; }
     args=$(qemu_args virt --disk @disk@) || exit 1
-    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//; s/-device qemu-xhci -device usb-kbd -device usb-mouse//')
+    set -- $(echo "$args" | sed 's/-m 1G/-m 8G/; s/-device ramfb//; s/-device qemu-xhci -device usb-kbd,id=kbd -device usb-mouse//')
     file=$(printf '%s' "$disk" | sed 's/,/,,/g')
     for arg; do
         shift
@@ -108,9 +110,37 @@ fi
 input="$root/spike/boot-expect/$machine.in"
 fifo=$(mktemp -u)
 mkfifo "$fifo"
-qemu-system-aarch64 "$@" -display none -monitor none -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
+monitor=none
+if [ "$machine" = virt ]; then
+    mkfifo "$fifo.in" "$fifo.out"
+    # Opened to read as well, so that neither side waits for the other to open its end.
+    exec 4<>"$fifo.in" 5<>"$fifo.out"
+    monitor="pipe:$fifo"
+fi
+qemu-system-aarch64 "$@" -display none -monitor "$monitor" -kernel "$kernel" <"$fifo" >"$log" 2>&1 &
 pid=$!
 exec 3>"$fifo"
+
+# Do on QEMU's monitor what the console asks for, line by line, as soon as it does.
+plug_as_told() {
+    while IFS= read -r line; do
+        case "$line" in
+        "usb: unplug "*) echo "device_del kbd" >&4 ;;
+        "usb: plug "*full*) echo "device_add usb-kbd,id=kbd,usb_version=1" >&4 ;;
+        "usb: plug "*high*) echo "device_add usb-kbd,id=kbd" >&4 ;;
+        esac
+    done
+}
+followers=
+if [ "$machine" = virt ]; then
+    mkfifo "$fifo.log"
+    tail -n +1 --pid=$pid -f "$log" >"$fifo.log" 2>/dev/null &
+    followers=$!
+    plug_as_told <"$fifo.log" &
+    followers="$followers $!"
+    cat <&5 >/dev/null &
+    followers="$followers $!"
+fi
 step=1
 cr=$(printf '\r')
 next=$(sed -n 1p "$input" 2>/dev/null)
@@ -129,7 +159,12 @@ done
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
 exec 3>&-
-rm -f "$fifo"
+if [ -n "$followers" ]; then
+    kill $followers 2>/dev/null
+    wait $followers 2>/dev/null
+    exec 4>&- 5>&-
+fi
+rm -f "$fifo" "$fifo.in" "$fifo.out" "$fifo.log"
 
 status=0
 if grep -q -i "panic" "$log"; then

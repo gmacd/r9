@@ -16,6 +16,8 @@ pub mod queue;
 #[cfg(test)]
 mod tests;
 
+pub use crate::dma::Registers;
+
 /// The bytes the registers of a device take, its configuration space included, as far as
 /// a driver here looks.
 pub const REGISTERS_LEN: usize = 0x200;
@@ -68,16 +70,6 @@ const VERSION_1: u64 = 1 << 32;
 
 /// How often a register that should settle is read before the device is given up.
 const TRIES: usize = 1000;
-
-/// The registers of one device, which are read and written 32 bits at a time.
-pub trait Registers {
-    fn read32(&self, offset: usize) -> u32;
-    fn write32(&self, offset: usize, value: u32);
-
-    /// Order every access before this, to memory or to a register, before every one
-    /// after it, as the device sees them.
-    fn barrier(&self);
-}
 
 /// The ID of the device behind `regs`, or `None` for a place that has none, which is not
 /// an error (VIRTIO 4.2.2.2).

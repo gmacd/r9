@@ -1,9 +1,21 @@
-//! An xHCI host controller's registers, and what they mean.
+//! xHCI host controllers: here the registers and what they mean, in [`driver`] the
+//! driver of a controller, in [`device`] what it does with devices, in [`hub`] the ports
+//! as those of a hub, and in [`ring`] and [`context`] what is in the memory that it shares
+//! with the controller.
 //!
 //! The sections named here are those of Intel's eXtensible Host Controller
-//! Interface specification, revision 1.2.  The capability registers start at
-//! offset 0, and the operational ones after them, at [`Capabilities::operational`].
-//! What they hold comes from the device and isn't trusted.
+//! Interface specification, revision 1.2.  `spike/reference/xhci.md` has what is needed
+//! of it.  The capability registers start at offset 0, and the operational ones after
+//! them, at [`Capabilities::operational`].  What they hold comes from the device and
+//! isn't trusted.
+
+pub mod context;
+pub mod device;
+pub mod driver;
+pub mod hub;
+pub mod ring;
+#[cfg(test)]
+mod tests;
 
 use core::iter::from_fn;
 use core::ops::RangeInclusive;
@@ -17,6 +29,12 @@ pub const HCSPARAMS1: usize = 0x04;
 pub const HCSPARAMS2: usize = 0x08;
 pub const HCCPARAMS1: usize = 0x10;
 
+/// Where the doorbells and the runtime registers are, in bits 31:2 and 31:5.
+const DBOFF: usize = 0x14;
+const RTSOFF: usize = 0x18;
+const DBOFF_RESERVED: u32 = 0b11;
+const RTSOFF_RESERVED: u32 = 0b1_1111;
+
 /// The least length of the capability registers.
 const MIN_CAPLENGTH: usize = 0x20;
 
@@ -25,11 +43,16 @@ pub const USBCMD: usize = 0x00;
 pub const USBSTS: usize = 0x04;
 pub const PAGESIZE: usize = 0x08;
 pub const CONFIG: usize = 0x38;
+const CRCR: usize = 0x18;
+const DCBAAP: usize = 0x30;
 
 /// USBCMD: runs the controller, and resets it, which clears the bit when it is
 /// done (5.4.1).
 pub const USBCMD_RUN: u32 = 1 << 0;
 pub const USBCMD_RESET: u32 = 1 << 1;
+
+/// USBCMD: lets the interrupters interrupt.
+const USBCMD_INTERRUPTER: u32 = 1 << 2;
 
 /// USBCMD: lets the controller interrupt, and signal an error of the system.
 pub const USBCMD_INTERRUPTS: u32 = 0b11 << 2;
@@ -37,6 +60,38 @@ pub const USBCMD_INTERRUPTS: u32 = 0b11 << 2;
 /// USBSTS: the controller is halted, and it isn't ready to be written to (5.4.2).
 pub const USBSTS_HALTED: u32 = 1 << 0;
 pub const USBSTS_NOT_READY: u32 = 1 << 11;
+
+/// USBSTS: an access to memory failed, an interrupter has interrupted, which a 1
+/// clears, and the controller failed inside.
+const USBSTS_MEMORY_ERROR: u32 = 1 << 2;
+const USBSTS_INTERRUPT: u32 = 1 << 3;
+const USBSTS_CONTROLLER_ERROR: u32 = 1 << 12;
+
+/// CRCR (5.4.5): aborts the command in progress, and says that the ring runs.
+const CRCR_ABORT: u32 = 1 << 2;
+const CRCR_RUNNING: u32 = 1 << 3;
+
+/// The runtime registers of the first interrupter (5.5.2), from the runtime registers'
+/// start, and the end of them.
+const IMAN: usize = 0x20;
+const IMOD: usize = 0x24;
+const ERSTSZ: usize = 0x28;
+const ERSTBA: usize = 0x30;
+const ERDP: usize = 0x38;
+const RUNTIME_LEN: usize = 0x40;
+
+/// IMAN: an interrupt is pending, which a 1 clears, and interrupts are enabled.
+const IMAN_PENDING: u32 = 1 << 0;
+const IMAN_ENABLE: u32 = 1 << 1;
+
+/// ERSTSZ: the entries of the segment table.
+const ERSTSZ_SIZE: u32 = 0xffff;
+
+/// ERDP: no interrupt comes while this is set, and a 1 clears it.
+const ERDP_BUSY: u32 = 1 << 3;
+
+/// What registers give that nothing answers for.
+const NO_ANSWER: u32 = !0;
 
 /// CONFIG: how many device slots are enabled (5.4.7).
 pub const CONFIG_SLOTS: u32 = 0xff;
@@ -47,6 +102,23 @@ pub const PORTSC_CONNECTED: u32 = 1 << 0;
 pub const PORTSC_ENABLED: u32 = 1 << 1;
 pub const PORTSC_OVERCURRENT: u32 = 1 << 3;
 pub const PORTSC_POWER: u32 = 1 << 9;
+
+/// PORTSC: the port is being reset, which a 1 starts.
+const PORTSC_RESET: u32 = 1 << 4;
+
+/// PORTSC: the state of the link, and that of a suspended one.
+const PORTSC_LINK: u32 = 0xf << 5;
+const PORTSC_LINK_SUSPENDED: u32 = 3 << 5;
+
+/// PORTSC: what has changed, each cleared by a 1: the connection, the port having been
+/// disabled by an error, the overcurrent, and a reset having ended.
+const PORTSC_CONNECTION_CHANGE: u32 = 1 << 17;
+const PORTSC_ENABLE_CHANGE: u32 = 1 << 18;
+const PORTSC_OVERCURRENT_CHANGE: u32 = 1 << 20;
+const PORTSC_RESET_CHANGE: u32 = 1 << 21;
+
+/// PORTSC: all changes, with those of a warm reset, the link and the port's configuration.
+const PORTSC_CHANGES: u32 = 0x7f << 17;
 
 /// The bits of PORTSC that a write has to repeat to keep: the power, the
 /// indicators, and what wakes the system.  Among the others are those that a 1
@@ -71,6 +143,12 @@ pub const fn portsc(port: u8) -> usize {
 /// change nothing else.
 pub const fn portsc_with_power(portsc: u32, on: bool) -> u32 {
     portsc & PORTSC_KEPT & !PORTSC_POWER | if on { PORTSC_POWER } else { 0 }
+}
+
+/// What to write to a PORTSC that reads `portsc` to write a 1 to the bits `bits` too, and
+/// change nothing else.
+const fn portsc_with(portsc: u32, bits: u32) -> u32 {
+    portsc & PORTSC_KEPT | bits
 }
 
 /// The speed that a PORTSC shows, by the ID that it has for its protocol.  On a
@@ -120,6 +198,9 @@ pub struct Capabilities {
     /// The bytes that a context takes.
     pub context_size: usize,
 
+    /// The controller uses all 64 bits of an address, and not only the lower half.
+    pub has_wide_addresses: bool,
+
     /// The ports' power can be switched.
     pub power_switches: bool,
 
@@ -148,6 +229,7 @@ impl Capabilities {
             ports,
             scratchpads: ((params2 >> 21 & 0x1f) << 5 | params2 >> 27) as u16,
             context_size: if cparams1 & 1 << 2 == 0 { 32 } else { 64 },
+            has_wide_addresses: cparams1 & 1 << 0 != 0,
             power_switches: cparams1 & 1 << 3 != 0,
             extended: (cparams1 >> 16) as usize * 4,
         })
@@ -224,7 +306,7 @@ impl Protocol {
 }
 
 #[cfg(test)]
-mod tests {
+mod register_tests {
     use super::*;
     use std::cell::Cell;
 
@@ -255,6 +337,7 @@ mod tests {
             ports: 3,
             scratchpads: 2 << 5 | 3,
             context_size: 64,
+            has_wide_addresses: true,
             power_switches: true,
             extended: 0x880,
         };

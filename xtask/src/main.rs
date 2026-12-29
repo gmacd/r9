@@ -119,7 +119,7 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
             "-device",
             "qemu-xhci",
             "-device",
-            "usb-kbd",
+            "usb-kbd,id=kbd",
             "-device",
             "usb-mouse",
         ],
