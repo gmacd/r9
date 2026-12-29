@@ -247,8 +247,8 @@ is_kept() {
     go 850 650
     for _ in 1 2 3 4 5 6; do
         sleep 0.5
-        echo "grep ' 4 ' /tmp/told >/dev/null >[2]/dev/null && echo press^' was kept'" >&4
-        grep -qaF "press was kept" "$dir/log" && return 0
+        echo "grep ' 4 ' /tmp/told >/dev/null >[2]/dev/null && echo press^' $tries was kept'" >&4
+        grep -qaF "press $tries was kept" "$dir/log" && return 0
     done
     return 1
 }

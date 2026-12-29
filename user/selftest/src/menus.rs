@@ -96,6 +96,7 @@ pub fn check(screen: &Shown) {
     };
     let is_kept = || {
         expect(wait_until(is_over), "a script goes on");
+        let _ = libr9::path_remove(TOLD);
         point(&[(300, 260, 4), (305, 265, 0)]);
         let end = libr9::nsec() + CLICK_MS * 1_000_000;
         while !mouse_of(TOLD).starts_with(",20 20 4,25 25 0,") {
@@ -114,6 +115,7 @@ pub fn check(screen: &Shown) {
     expect_mouse(41);
 
     check_hung(screen, &point);
+    remove_all(&[&format!("/env/{}", libr9::screen::PRESS)]);
     expect_mouse(38);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
@@ -157,9 +159,11 @@ pub fn check(screen: &Shown) {
 }
 
 /// A menu that reads nothing and never ends is ended by a click beside it, which `point` makes.
+/// It comes though the variable for the number of its press has something else.
 fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
     point(&[(500, 300, 0)]);
     screen.expect_all(&[(501, 301, WHITE)]);
+    expect(libr9::putenv(libr9::screen::PRESS, b"New\0Old").is_ok(), "no variable");
     match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
         Ok(Forked::Child) => {
             let args = ["-m", "-r", "0", "0", "40", "40", "/boot/bin/sleep", "100000"];
