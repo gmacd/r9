@@ -1,7 +1,7 @@
 //! Doom: the C of doomgeneric, and here what it asks of its platform.
 //!
 //! `doom [option ...]` plays the first game in `/boot/lib`, or the one after `-iwad`.  The options
-//! are the game's.  It has the screen to itself, or a window.
+//! are the game's.  Its saved games are in `$home/lib/doom`.  It has the screen to itself, or a window.
 
 #![no_std]
 #![no_main]
@@ -19,6 +19,7 @@ use libr9::{Dir, Error};
 use doomport::scale::{self, Place};
 use doomport::{HEIGHT, WIDTH, keys};
 
+mod files;
 mod keyboard;
 mod music;
 mod sound;
@@ -57,6 +58,9 @@ extern "C" fn main() {
             Ok(None) => {}
             Err(err) => libr9::fail(GAMES, err),
         }
+    }
+    if let Err(err) = files::enter(&mut args) {
+        libr9::report("$home/lib/doom: no place for saved games", err);
     }
     match keyboard::start() {
         Ok(queue) => *INPUT.0.borrow_mut() = Some(queue),
