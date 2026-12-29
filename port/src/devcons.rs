@@ -14,8 +14,8 @@
 //!
 //! A source works in steps, and gives up each lock before it takes the next: the
 //! input lock for an edit, and, once it has no input, the input lock for the next piece of echo
-//! and the output lock to write it, and at the end the process table lock to wake a reader and
-//! again to send the note.  So the input and output locks have no order between them.
+//! and the output lock to write it, and at the end the process table lock to send the note
+//! and again to wake a reader.  So the input and output locks have no order between them.
 //! No lock is taken under the input lock.  It is itself taken under the process table
 //! lock, by the test of a sleeper.
 //!
@@ -37,8 +37,10 @@
 //! - A run has [`ECHO_LEN`] bytes, whoever's edits they are for.  What does not fit is
 //!   dropped and its edit is done all the same.  So a run ends however much the other
 //!   source types, and an owner that is an interrupt handler does too.
-//! - Several interrupt keys in one run are one note, unless the note group changes in between:
-//!   then the one before has its note at once.
+//! - The note of an interrupt key is sent while the echo still has an owner.  So who reads a line
+//!   that was typed after the key has the note already, and does not take it to be for that line.
+//! - Several interrupt keys in one run are one note, unless the note group changes in between, or
+//!   more is typed as the note is sent: then the one before has its note at once.
 //! - The UART's handler takes all that its FIFO holds whether or not it is the owner, so
 //!   its interrupt ends, and nothing typed waits for the other source.
 //! - The reset keys are watched for as they come and before any lock, for each source by
@@ -471,14 +473,13 @@ struct Input {
 
 /// What a source does next, once it has given up the input lock.
 enum Step {
-    /// Send this group its note, as the interrupt key has another group now, and look for more
-    /// input.
-    Edited { interrupts: Option<usize> },
+    /// Send this group, if there is one, the note of the interrupt key, and look for more input.
+    Post { interrupts: Option<usize> },
     /// Write a piece of echo.
     Write(Echo),
-    /// Tell of what was typed, now that its echo is out: a reader, if there is something to
-    /// read, and the group of the interrupt key.  Then it is over.
-    Tell { is_ready: bool, interrupts: Option<usize> },
+    /// Tell a reader of what was typed, if there is something to read, now that its echo is out and
+    /// the note of an interrupt key is sent.  Then it is over.
+    Tell { is_ready: bool },
     /// Nothing: there is no more input, and the echo is not this source's to write.
     Over,
 }
@@ -507,7 +508,7 @@ impl Input {
                 (*is_owner, self.is_owned) = (true, true);
                 self.echoes.start();
             }
-            return Step::Edited { interrupts: self.edit(typed) };
+            return Step::Post { interrupts: self.edit(typed) };
         }
         if !*is_owner {
             return Step::Over;
@@ -515,8 +516,11 @@ impl Input {
         if let Some(echo) = self.echoes.pop() {
             return Step::Write(echo);
         }
+        if self.interrupted.is_some() {
+            return Step::Post { interrupts: self.interrupted.take() };
+        }
         (*is_owner, self.is_owned) = (false, false);
-        Step::Tell { is_ready: self.is_ready(), interrupts: self.interrupted.take() }
+        Step::Tell { is_ready: self.is_ready() }
     }
 
     /// Do to the line what `typed` does, and leave its echo to be written.  When it has the
@@ -578,16 +582,15 @@ fn receive_from(mut next: impl FnMut() -> Option<Typed>) {
             typed.watch_for_reset();
         }
         match INPUT.with_leaf(|input| input.step(&mut is_owner, own)) {
-            Step::Edited { interrupts } => post(interrupts),
+            Step::Post { interrupts } => post(interrupts),
             Step::Write(Echo::Nothing) => {}
             Step::Write(Echo::Byte(b)) => write_bytes(&[b]),
             Step::Write(Echo::Control(b)) => write_bytes(&[b'^', b + b'@']),
             Step::Write(Echo::RubOut(_)) => write_bytes(RUB_OUT),
-            Step::Tell { is_ready, interrupts } => {
+            Step::Tell { is_ready } => {
                 if is_ready {
                     READABLE.wakeup();
                 }
-                post(interrupts);
                 return;
             }
             Step::Over => return,
@@ -666,7 +669,9 @@ pub(crate) mod tests {
     pub(crate) fn press_interrupt_key(look: impl Fn()) {
         let keys = std::cell::RefCell::new(b"line\x03\x03".iter().copied());
         receive(|| {
-            look();
+            if INPUT.with_leaf(|input| input.echoes.done < input.echoes.len) {
+                look();
+            }
             keys.borrow_mut().next()
         });
     }
@@ -1072,6 +1077,35 @@ pub(crate) mod tests {
             assert_eq!(echoed(), "x^C\r\nab\r\n");
             if !was_owned.get() {
                 assert!(after > 2, "the source was hardly cut");
+                break;
+            }
+        }
+        crate::proc::reset_for_test();
+        reset();
+    }
+
+    /// Nobody can read a line before the note of an interrupt key that was typed before it is sent.
+    /// A shell would take the note to be for that line.
+    #[test]
+    fn a_note_comes_before_the_line_that_was_typed_after_its_key() {
+        let _lock = crate::proc::lock_for_test();
+        for after in 0.. {
+            crate::proc::reset_for_test();
+            record();
+            let _files = crate::proc::run_for_test("noted");
+            let noted = crate::proc::up().expect("it runs");
+            set_note_group(note::group(noted).expect("it lives"));
+            let look = move || {
+                let is_ready = INPUT.with_leaf(|input| input.is_ready());
+                let is_noted = crate::proc::has_note_for_test(noted);
+                assert!(is_noted || !is_ready, "{after}: the line is there first");
+            };
+            let type_all = || type_keys(b"x\x03ab\n");
+            let ((), was_cut) = crate::arch::preempt_after(after, look, type_all);
+            assert_eq!(taken(), b"ab\n");
+            assert!(crate::proc::has_note_for_test(noted), "the note is lost");
+            if !was_cut {
+                assert!(after > 4, "the source was hardly cut");
                 break;
             }
         }
