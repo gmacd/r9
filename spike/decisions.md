@@ -392,3 +392,46 @@ sender reads `notes` again, which it does only after its write to `notepg`. Othe
   it is as any other. `wsys` has no timer, so a line that such a reader alone waits for comes with the first request after that second,
   such as a key or a move of the mouse. If a flush takes longer than the second, the line can be lost as before.
 - A read that starts after the note was given and before it is posted is not passed over, and can still get the line.
+
+## 57. What a program sees of a window's new size
+
+2026-12-29, M9-T18. Each opening of `fb` and `fbctl` is of the size that the window had then. After a resize it fails with `window resized`, and
+a new one works. `M9-windows.md` has the rest.
+
+- `fb` can be opened anew while the old opening is there. If a program had to close it first, the window would show its text for a frame.
+- The error stays for the old files also after somebody opened new ones, so an old program can't flip another's picture.
+- `Pixels::flip` returns `Flipped::Shown` or `Flipped::Resized`, which the compiler wants looked at. Nothing else in it is new, so a program has one way to find out.
+- `mouse` says it by an `r` in place of the `m` of the next message, or in a message of its own when there is none. `Pointer::parse` takes both letters, so
+  a program that doesn't care needs no change. The kernel's `mouse` never says it.
+- The size isn't in the message, as rio's isn't: it could be old by the time it is read.
+
+## 58. The mouse on a window's border and title
+
+2026-12-29, M9-T18. As in rio button 1 or 2 on an edge or a corner moves that, and button 3 on the border or the title moves the window. In addition **button 1 on the title moves the window**,
+which rio, without titles, has not.
+
+- The border is 2 pixels wide, so an edge can be held up to 4 pixels beside the window too, with buttons 1 and 2 only. There the window goes before those below it. `REACH` in `lib/winfs/src/edges.rs`.
+- A corner is the last 16 pixels of an edge.
+- An outline shows the new place, and the window gets it when the button is up: each size takes new memory. Another button gives up. Moving is seen at once, as before.
+- With buttons 1 and 2 nothing moves before the mouse has gone 4 pixels, as a hand trembles in a click.
+- Each of these presses makes the window the current one and the highest, but not that of button 3.
+- The upper border of a window at the top of the screen counts as its title, since there the mouse is easily pushed as far up as it goes.
+- The least size is that of sweeping, 8 pixels each way. `window -r` can still make a smaller one, as before.
+
+## 59. Two clicks on a title
+
+2026-12-29, M9-T18. They have the window fill the screen with its title and border in sight, and two more have it go back.
+
+- They are two clicks when less than 500 ms lie between the presses, by the time in the mouse's messages, so a busy machine doesn't change it. The second press counts, not its release.
+- The first is an ordinary press on the title: the window is raised, and moves if the mouse does. Then it was no click. Nor is it when another button, a click elsewhere or `hide` comes between.
+- A window has an old place from when it fills the screen until it goes back or gets another size. So one that was moved, hidden or brought back meanwhile goes back to its old size and place,
+  and one that was resized fills the screen again and then goes back to the new one.
+- Without the memory for it nothing happens.
+
+## 60. Resize in the menu
+
+2026-12-29, M9-T18. New, Delete, Resize, Move, Hide. It reads `pick`, then `sweep`, and writes `resize` to the window's `wctl`. An error is shown in a menu of one item, as for New.
+
+- With no window hidden Resize is under the mouse when the menu comes. A stray click there asks for a window, with the cross. Nothing changes until a window was clicked and a rectangle of 8
+  pixels was swept out, and the left button gives up at either.
+- Between the two questions the cross is gone for the start of one `cat`. A press of the right button in that time opens another menu.
