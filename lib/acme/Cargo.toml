@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+command = { path = "../command" }
 edittext = { path = "../edittext" }
 font = { path = "../font" }
 input = { path = "../input" }
+
+[dev-dependencies]
+ninep = { path = "../ninep" }

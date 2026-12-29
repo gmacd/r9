@@ -152,11 +152,22 @@ impl Pixels {
     /// Show the hidden picture, and hide the one that was shown.  That is then the one
     /// from before the picture now shown.
     pub fn flip(&mut self) -> Result<(), Error> {
+        self.flip_as(b"flip")
+    }
+
+    /// Do as [`flip`](Pixels::flip) when the two pictures are the same but for a part, whose left
+    /// top corner is at `corner` and which has the width and height `size`.
+    pub fn flip_part(&mut self, corner: [usize; 2], size: [usize; 2]) -> Result<(), Error> {
+        let ([x, y], [width, height]) = (corner, size);
+        self.flip_as(alloc::format!("flip {x} {y} {width} {height}").as_bytes())
+    }
+
+    fn flip_as(&mut self, message: &[u8]) -> Result<(), Error> {
         if let Memory::Own { pictures, hidden } = &mut self.memory {
             send(&mut pictures[*hidden], &self.screen, &self.fb)?;
             *hidden = 1 - *hidden;
         }
-        self.show()?;
+        self.ctl.write(message)?;
         self.find_hidden()
     }
 

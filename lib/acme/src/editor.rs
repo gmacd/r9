@@ -112,14 +112,26 @@ pub enum Error {
     TooLarge,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.pad(match self {
-            Error::NoMemory => "out of memory",
+impl Error {
+    fn text(self) -> &'static str {
+        match self {
+            Error::NoMemory => command::ERR_NOMEM,
             Error::Gone => "window is gone",
             Error::Unsaved(_) | Error::UnsavedIn(_) => "changes are not saved",
             Error::TooLarge => "too large to undo, do it again to have it done",
-        })
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(self.text())
+    }
+}
+
+impl From<Error> for command::Error {
+    fn from(error: Error) -> command::Error {
+        error.text().into()
     }
 }
 

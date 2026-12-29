@@ -25,9 +25,11 @@ dependencies = [
 name = "acme"
 version = "0.1.0"
 dependencies = [
+ "command",
  "edittext",
  "font",
  "input",
+ "ninep",
 ]
 
 [[package]]
