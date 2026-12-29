@@ -214,7 +214,7 @@ start, has ended or was killed. Without a screen the boot goes on. With a card `
 | T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another. The parts of a menu's click are timed |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
 | T18 | Resize: a line in `winmenu`, by a border, and a double click on the title, which fills the screen or goes back to the old size and place; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
-| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll; the file `text`; `m x y` written to a window's `mouse` moves the pointer there, for acme | T14, T15b | yes, by hand | A command is copied from one window and run in another |
+| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll; the file `text`; `m x y` written to a window's `mouse` moves the pointer there, for acme (`mouse` is 0444 until then; `spike/acme-check.sh` has to allow for the move, and the acme session changes it when told) | T14, T15b | yes, by hand | A command is copied from one window and run in another |
 | T20 | On the Pi: measure, and Graham uses it | all | yes, by hand | Below |
 
 T12 and T13 go side by side, then T14 and T15a, then T15b, and T18 and T19 later. **Graham can use it from T16**, and play
