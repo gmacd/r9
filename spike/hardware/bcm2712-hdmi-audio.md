@@ -845,6 +845,23 @@ packet 4 replaces it, which costs only the name that a display may show.
 
 The firmware refuses the EDID tag (0x8000_0001).
 
+### What stages C to H found on the board
+
+2026-12-29, the same board, by the trial in commit aaba6f8. Graham heard the tones [board]:
+
+| Stage | Found |
+|---|---|
+| Registers | each keeps what is written: divider, format, thresholds, bus, map, packets and N |
+| C | the infoframe goes out from packet 4, and the picture stays |
+| D | the FIFO took 66 words before it was full, some of which it played meanwhile, so it holds about 64. They lasted 661 us, which fits 96,000 words a second |
+| E | 3 s of samples by the CPU took 2999 ms |
+| F | the copy was right, with one interrupt |
+| G | a period of 8 ms ended after 7.7 ms, so the request line paces it. The channel ends with its block address 0 and bit 0 clear |
+| H | 1250 interrupts in 10 s, which is exact; no error; the FIFO never ran dry. Ten stops and starts went well |
+
+So the values of sections 3 to 7 are right as they stand, for 1080p60 on HDMI0. Not tried: HDMI1,
+other modes, parity by the hardware.
+
 ## 9. Open questions
 
 | Question | Settled by |
