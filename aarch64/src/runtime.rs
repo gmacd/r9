@@ -10,12 +10,14 @@ use port::println;
 
 // TODO
 //  - Add qemu integration test
-/// Print the panic and stop, but for the console's reset keys.  Interrupts are masked first, so the tick cannot
-/// preempt the panicking process and let the rest of the kernel run on.
+/// Print the panic, stop the devices that would go on using memory, and then do nothing but
+/// wait for the console's reset keys.  Interrupts are masked first, so the tick cannot preempt
+/// the panicking process and let the rest of the kernel run on.
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
     port::arch::splhi();
     println!("{}\n", info);
+    crate::usb::stop(crate::usb::End::Now);
 
     crate::devcons::wait_for_reset()
 }

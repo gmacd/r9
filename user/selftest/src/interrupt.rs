@@ -40,10 +40,27 @@ pub(super) fn child(flags: u64, blocks: impl FnOnce()) -> u64 {
     }
 }
 
-/// Wait until the child `pid` is asleep.
+/// Wait until the process `pid` is asleep.  One that has ended never will be, and that fails
+/// here, because its end would otherwise look like a hang.
+#[track_caller]
 pub(super) fn wait_asleep(pid: u64) {
-    while !process(pid, &mut [0; PROC_BUF_LEN]).is_some_and(|(_, state, _)| state == "Sleeping") {
-        libr9::sleep(1);
+    if !falls_asleep(pid) {
+        let at = core::panic::Location::caller();
+        libr9::eprintln!("selftest: {at}: process {pid} has ended and won't sleep");
+        libr9::exits("selftest: a process ended that had to sleep");
+    }
+}
+
+/// Wait until the process `pid` is asleep or has ended, and return whether it is asleep.
+/// `/proc` shows nothing of a process that has ended, whether its parent has waited for it or
+/// not.
+pub(super) fn falls_asleep(pid: u64) -> bool {
+    loop {
+        match process(pid, &mut [0; PROC_BUF_LEN]).map(|(_, state, _)| state == "Sleeping") {
+            Some(true) => return true,
+            Some(false) => libr9::sleep(1),
+            None => return false,
+        };
     }
 }
 
