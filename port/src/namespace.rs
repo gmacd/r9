@@ -258,7 +258,7 @@ impl Default for Nspace {
 }
 
 /// The boot name space every user process starts with: `/` is the root
-/// device, `#c` is bound onto `/dev` with `#w`, `#$`, `#f`, `#i` and `#S` after it, `#d`
+/// device, `#c` is bound onto `/dev` with `#w`, `#$`, `#f`, `#i`, `#A` and `#S` after it, `#d`
 /// onto `/fd` and `#p` onto `/proc`, and `#e` onto `/env` and `#s` onto `/srv`,
 /// where files can be created.  Fails when there is no memory.
 pub fn boot() -> crate::Result<Arc<Nspace>> {
@@ -270,6 +270,7 @@ pub fn boot() -> crate::Result<Arc<Nspace>> {
         (dev::PCI, b"#$", b"/dev", MAFTER),
         (dev::FB, b"#f", b"/dev", MAFTER),
         (dev::INPUT, b"#i", b"/dev", MAFTER),
+        (dev::AUDIO, b"#A", b"/dev", MAFTER),
         (dev::SD, b"#S", b"/dev", MAFTER),
         (dev::ENV, b"#e", b"/env", MREPL | MCREATE),
         (dev::DUP, b"#d", b"/fd", MREPL),
@@ -1034,7 +1035,7 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 22);
+        assert_eq!(at_every_failure(boot, || true), 24);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");

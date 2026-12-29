@@ -125,11 +125,29 @@ const STAT_BUF_LEN: usize = libr9::HEADER_LEN + 4 * (libr9::STR_HEADER_LEN + 256
 const PATH_BUF_LEN: usize = 256;
 
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's, the
-/// mouse's and keyboard's and the disks', in the order its read lists them.
+/// mouse's and keyboard's, those of sound and the disks', in the order its read lists them.
 /// [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 17] = [
-    "cons", "null", "zero", "consctl", "pid", "ppid", "time", "wdctl", "pci", "fb", "fbctl",
-    "mouse", "mousein", "kbd", "kbdin", "sd0", "sd1",
+const DEV_FILES: [&str; 20] = [
+    "cons",
+    "null",
+    "zero",
+    "consctl",
+    "pid",
+    "ppid",
+    "time",
+    "wdctl",
+    "pci",
+    "fb",
+    "fbctl",
+    "mouse",
+    "mousein",
+    "kbd",
+    "kbdin",
+    "audio",
+    "volume",
+    "audiostat",
+    "sd0",
+    "sd1",
 ];
 
 /// The files `/dev` holds here: a disk's directory is there only with the disk.
@@ -139,7 +157,7 @@ fn dev_files() -> &'static [&'static str] {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 37] = [
+const BOOT_PROGRAMS: [&str; 38] = [
     "basename",
     "bind",
     "cat",
@@ -172,6 +190,7 @@ const BOOT_PROGRAMS: [&str; 37] = [
     "sleep",
     "tee",
     "test",
+    "tone",
     "touch",
     "unmount",
     "wc",
@@ -2661,7 +2680,7 @@ fn check_no_walk_through_a_file() {
 /// then the files of `/dev` after them, and a read lists the one and then the
 /// other.  An `unmount` with an empty name is refused and takes nothing,
 /// `unmount /dev /bin` takes the first member of `/dev`, the console, away
-/// again, those of `#w`, `#$`, `#f`, `#i` and `#S` the others, `bind -bc` puts all
+/// again, those of `#w`, `#$`, `#f`, `#i`, `#A` and `#S` the others, `bind -bc` puts all
 /// first, `unmount /bin` empties it, and one more is refused.
 fn check_bind_and_unmount_commands() {
     run("/boot/bin/bind", &["/boot/bin", "/bin"], "");
@@ -2676,6 +2695,7 @@ fn check_bind_and_unmount_commands() {
     run("/bin/unmount", &["#$", "/bin"], "");
     run("/bin/unmount", &["#f", "/bin"], "");
     run("/bin/unmount", &["#i", "/bin"], "");
+    run("/bin/unmount", &["#A", "/bin"], "");
     run("/bin/unmount", &["#S", "/bin"], "");
     check_bin_lists(&[&BOOT_PROGRAMS]);
     if libr9::open("/bin/cons", libr9::OREAD).is_some() {

@@ -19,6 +19,7 @@ mod ecam;
 mod emmc;
 mod fp;
 mod gic;
+mod hdmi;
 mod io;
 mod kmem;
 mod kstack;
@@ -195,6 +196,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     virtio::init(&dt);
     ecam::init(&dt);
     emmc::init(&dt);
+    hdmi::init(&dt);
 
     println!();
     println!("r9 from the Internet");
