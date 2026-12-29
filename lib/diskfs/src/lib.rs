@@ -181,5 +181,8 @@ pub const ERR_DAMAGED: &str = "file system damaged";
 /// was begun needs.
 pub const ERR_STOPPED: &str = "file system stopped by a disk error";
 
+/// The error for any change to a file system that is only read.
+pub const ERR_READONLY: &str = "file system is only read";
+
 /// The error for a check with less memory than [`scratch_len`] asks for.
 pub const ERR_SCRATCH: &str = "not enough memory to check";
