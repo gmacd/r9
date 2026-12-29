@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 is written and reviewed, T13 written. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 and T15a under way. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -193,8 +193,8 @@ T14 and T15a both change `lib/winfs/src/server.rs`: each puts what is its own in
 
 | Step | What | Needs | Pi | Done when |
 |---|---|---|---|---|
-| T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
-| T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
+| **done** T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
+| **done** T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
 | T14 | Text: `lib/wintext`, `cons`, `consctl`, raw, ^C, scrolling | T12, T13 | no | `window rc -i` runs commands typed on QEMU's keyboard; ^C ends `cat` and not the shell |
 | T15a | In `wsys`: `new -m`, `sweep`, `pick`, the starter, and borders that move the window | T13 | no | Host tests, a quick click and a program that never comes among them |
 | T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
