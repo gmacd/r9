@@ -266,6 +266,7 @@ impl<M: Memory> Server<M> {
     /// Have it be `time`, in milliseconds from any start, for the requests that follow.
     pub fn set_time(&mut self, time: u32) {
         self.hand.set_time(time);
+        self.consoles.set_time(time);
     }
 
     /// Take the request `message`, and add the replies there are now to `out`, one after

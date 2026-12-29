@@ -384,3 +384,11 @@ sender reads `notes` again, which it does only after its write to `notepg`. Othe
 - Nothing waits while nobody has `notes` open, so a sender that has ended stops no shell, nor for a note that the full queue dropped.
 - `notes` can be open once at a time, as one sender's read says nothing about another's note. When it is closed its read fails.
 - Two windows with one note group each have their own note in the queue. Before, the second was left out if the first still waited.
+- A read that waits when the note is given to the sender may be of the program that the note ends, as with `cat`. Its flush can come
+  after the sender's next read, so such a read is passed over, and the line goes to a read that comes later. With ^C and a line in one
+  write to `/dev/kbdin`, 8 of 40 lines were lost with `cat` reading; now none is.
+- Such a read is not answered with an error. A reader in another note group, as `cat /dev/cons &` in a window with its shell, or one of a
+  group whose process has ended, gets no note, and would take the error for the end of its input. It waits on, and after `FLUSH_MS` (1 s)
+  it is as any other. `wsys` has no timer, so a line that such a reader alone waits for comes with the first request after that second,
+  such as a key or a move of the mouse. If a flush takes longer than the second, the line can be lost as before.
+- A read that starts after the note was given and before it is posted is not passed over, and can still get the line.

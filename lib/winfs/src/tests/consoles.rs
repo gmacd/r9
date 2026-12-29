@@ -3,7 +3,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::consoles::{FRAME_TEXT, WAITING_MAX};
+use crate::consoles::{FLUSH_MS, FRAME_TEXT, WAITING_MAX};
 use wintext::Terminal;
 
 pub const NOTES: u32 = FRAME + 4;
@@ -470,14 +470,22 @@ fn with_group() -> (Client, [u32; 2]) {
     (client, window)
 }
 
+/// Flush the read of `cons` with `tag`, as a process does that has got a note, and return what
+/// another read then gets.
+fn read_anew(client: &mut Client, tag: u16, cons: u32) -> Vec<(u16, String)> {
+    assert_eq!(replies(&client.send(8, &T::Flush { oldtag: tag })), [(8, R::Flush)]);
+    client.start_read(tag, cons)
+}
+
 /// What is typed after a key that sends a note, be it a line, the end of the file or raw, is
 /// read when the note was sent, which the next read of `notes` says, whether that waited for it or not.
+/// The read that the note is to end does not get it.
 #[test]
 fn a_line_after_a_note_is_read_when_that_is_sent() {
     for (key, note) in [("c\x03|", "interrupt 41"), ("c\x7f|", "hangup 41")] {
         for (keys, line) in [("cb|c\n|", "b\n"), ("c\x04|", "")] {
             for (is_first, is_one_message) in [(true, true), (true, false), (false, true)] {
-                let (mut client, _) = with_group();
+                let (mut client, [_, cons]) = with_group();
                 if is_first {
                     assert!(client.start_read(7, NOTES).is_empty());
                 }
@@ -494,7 +502,8 @@ fn a_line_after_a_note_is_read_when_that_is_sent() {
                 }
                 assert_eq!(told, [say(7, note)]);
                 assert!(client.press("K|").is_empty());
-                assert_eq!(client.start_read(7, NOTES), [say(9, line)]);
+                assert!(client.start_read(7, NOTES).is_empty(), "read by who gets {note}");
+                assert_eq!(read_anew(&mut client, 9, cons), [say(9, line)]);
             }
         }
     }
@@ -504,7 +513,8 @@ fn a_line_after_a_note_is_read_when_that_is_sent() {
     client.write(consctl, "rawon").unwrap();
     assert!(client.press("cr|c\x03|").is_empty());
     assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
-    assert_eq!(client.start_read(7, NOTES), [say(9, "r\x03")]);
+    assert!(client.start_read(7, NOTES).is_empty());
+    assert_eq!(read_anew(&mut client, 9, cons), [say(9, "r\x03")]);
     client.press("cs|");
     assert_eq!(client.start_read(9, cons), [say(9, "s")], "a raw key sends no note");
 }
@@ -522,7 +532,9 @@ fn a_note_holds_up_its_window_alone() {
     assert!(client.press("c\x03|cc|c\n|").is_empty(), "the same group, by another window");
     assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
     assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
-    assert_eq!(client.start_read(7, NOTES), [say(9, "a\n"), say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(read_anew(&mut client, 9, first), [say(9, "a\n")]);
+    assert!(read_anew(&mut client, 10, second).is_empty(), "its own note is not out");
     assert_eq!(client.start_read(7, NOTES), [say(10, "c\n")]);
 
     let mouse = client.open(root, "mouse", OREAD).unwrap();
@@ -536,6 +548,38 @@ fn a_note_holds_up_its_window_alone() {
     let kbd = client.open(root, "kbd", OREAD).unwrap();
     client.press("ce|");
     assert_eq!(client.drain(kbd), ["ce|"], "the keyboard is held up");
+}
+
+/// A read that waited when the note was given, and that nobody flushes, is of another note
+/// group.  The reads that come after the note have the lines before it, until a flush is not to be
+/// expected any more.
+#[test]
+fn a_read_that_no_note_ends_goes_on() {
+    for start in [5, u32::MAX - 100] {
+        let (mut client, [_, cons]) = with_group();
+        client.server.set_time(start);
+        client.press("c\x03|ca|c\n|cb|c\n|cc|c\n|cd|c\n|");
+        assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+        assert_eq!(client.start_read(10, cons), [], "the note is not out");
+        client.server.set_time(start.wrapping_add(20));
+        assert_eq!(client.start_read(7, NOTES), [say(10, "a\n")]);
+        client.server.set_time(start.wrapping_add(20 + FLUSH_MS - 1));
+        assert_eq!(client.start_read(10, cons), [say(10, "b\n")]);
+        client.server.set_time(start.wrapping_add(20 + FLUSH_MS));
+        assert_eq!(client.press("K|"), [say(9, "c\n")]);
+        assert_eq!(client.start_read(9, cons), [say(9, "d\n")]);
+    }
+}
+
+/// A read that waits in another window gets what is typed there right after the note is given.
+#[test]
+fn a_note_passes_over_no_read_of_another_window() {
+    let (mut client, _) = with_group();
+    client.press("c\x03|");
+    let [_, second] = with_console(&mut client);
+    assert!(client.start_read(10, second).is_empty());
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.press("cb|c\n|"), [say(10, "b\n")]);
 }
 
 /// Nothing is held up when nobody sends the notes, whether `notes` was never open or is closed
@@ -650,6 +694,11 @@ struct Model {
     reader: Option<u16>,
     queued: Vec<(u64, &'static str)>,
     sending: Option<u64>,
+    time: u32,
+    /// When the last note of a window was sent.
+    sent: BTreeMap<u64, u32>,
+    /// The reads that waited when a note of their window was given.
+    noted: BTreeSet<u16>,
 }
 
 impl Model {
@@ -664,13 +713,15 @@ impl Model {
     /// `notes` is read with `tag`.
     fn read_notes(&mut self, tag: u16) {
         if self.reader.is_none() {
-            (self.reader, self.sending) = (Some(tag), None);
+            self.reader = Some(tag);
+            self.sent.extend(self.sending.take().map(|pid| (pid, self.time)));
         }
     }
 
     /// `notes` is closed, or open again.
     fn close_notes(&mut self, is_closed: bool) {
         (self.is_closed, self.reader, self.sending) = (is_closed, None, None);
+        self.noted.clear();
     }
 
     /// Check the replies in `out` to a request that was told of already.
@@ -682,6 +733,8 @@ impl Model {
             let (pid, note) = self.queued.remove(0);
             self.sending = Some(pid);
             given = Some((tag, format!("{note} {pid}")));
+            let reads = self.waiting.iter().filter(|(_, window)| **window == Some(pid));
+            self.noted.extend(reads.map(|(tag, _)| *tag));
         }
         for (tag, reply) in replies(out) {
             let window = self.waiting.remove(&tag);
@@ -694,7 +747,11 @@ impl Model {
             };
             if let (R::Read { .. }, Some(pid)) = (reply, window) {
                 assert!(self.is_closed || !is_held(pid), "{pid} reads before its note");
+                let since = self.sent.get(&pid).map(|&sent| self.time.wrapping_sub(sent));
+                let is_over = since.is_some_and(|since| since >= FLUSH_MS);
+                assert!(is_over || !self.noted.contains(&tag), "{pid} reads after its note");
             }
+            self.noted.remove(&tag);
         }
         assert_eq!(given, None, "a note is not given");
     }
@@ -733,9 +790,11 @@ fn every_request_has_one_answer() {
         let mut random = Random(seed);
         let mut client = with_notes();
         let mut windows: Vec<Opened> = Vec::new();
-        let mut model = Model::default();
+        let mut model = Model { time: u32::MAX - 100_000, ..Model::default() };
         for round in 0..rounds {
             let tag = (100..).find(|tag| !model.waiting.contains_key(tag)).unwrap();
+            model.time = model.time.wrapping_add(random.below(100) as u32);
+            client.server.set_time(model.time);
             if windows.is_empty() || (windows.len() < 5 && random.below(40) == 0) {
                 let [root, cons] = with_console(&mut client);
                 let consctl = client.open(root, "consctl", OWRITE).unwrap();
@@ -808,10 +867,12 @@ fn every_request_has_one_answer() {
                 }
                 T::Flush { oldtag } => {
                     model.reader.take_if(|reader| *reader == oldtag);
-                    let last = replies(&out).last().map(|(tag, _)| *tag);
-                    assert_eq!(last, Some(tag), "a flush is answered last");
+                    let mut tags = replies(&out).into_iter().map(|(tag, _)| tag);
+                    assert!(tags.any(|answered| answered == tag), "a flush has no answer");
+                    assert!(tags.all(|answered| answered != oldtag), "an answer after the flush");
                     model.settle(&out);
                     model.waiting.remove(&oldtag);
+                    model.noted.remove(&oldtag);
                     continue;
                 }
                 _ => {}
