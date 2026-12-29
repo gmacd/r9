@@ -81,7 +81,7 @@
 //! after [`STARTS`] of them the controller has failed, before a place comes round again.
 
 use super::context::INPUT_LEN;
-use super::device::{self, DEVICE_LEN, DEVICES, Device, Gate, PIPE_LEN, PIPES, Pipe, Turn};
+use super::device::{self, DEVICE_LEN, DEVICES, Device, Gate, Gone, PIPE_LEN, PIPES, Pipe, Turn};
 use super::hub::{Hub, HubGate};
 use super::ring::{CommandRing, EventRing, RING_LEN, STARTS, TRBS, Trb};
 use super::{
@@ -327,6 +327,17 @@ pub(super) struct State {
 
     /// The commands given up since the last completion that was matched.
     given_up: usize,
+}
+
+impl State {
+    /// The controller has failed, which loses every device, and is certain not to use memory
+    /// any more if `is_cut_off`.  Who said so once isn't contradicted by who says it later.
+    fn has_failed(&mut self, is_cut_off: bool) {
+        self.is_cut_off |= is_cut_off;
+        self.lose_all();
+        self.hub.has_gone_devices = true;
+        self.wakes = Wakes::ALL;
+    }
 }
 
 /// Who sleeps for what has happened: a bit for each device whose control transfer is over,
@@ -598,6 +609,26 @@ impl<H: Host> Controller<H> {
         self.state.with_leaf(|state| state.is_cut_off)
     }
 
+    /// Take the machine's word that a controller which has failed is certain not to use
+    /// memory any more, after [`Host::cut_off`] couldn't say so yet.  It may come before
+    /// that has returned, on another CPU.  Does nothing for one that hasn't failed.
+    ///
+    /// The memory of all devices is given back here, as nobody else may use this controller
+    /// again.  That may sleep, until who used a device has found out.  A process has to run.
+    pub fn confirm_cut_off(&self) {
+        let has_failed = self.state.with_leaf(|state| {
+            let has_failed = state.failure.is_some();
+            if has_failed {
+                state.has_failed(true);
+            }
+            has_failed
+        });
+        if has_failed {
+            self.tell(false);
+            self.let_go(Gone::All);
+        }
+    }
+
     pub(super) fn is_usb2(&self, port: u8) -> bool {
         self.usb2_ports[usize::from(port / 32)] & 1 << (port % 32) != 0
     }
@@ -634,12 +665,7 @@ impl<H: Host> Controller<H> {
     pub(super) fn tell(&self, has_failed: bool) {
         if has_failed {
             let is_cut_off = self.host.cut_off();
-            self.state.with_leaf(|state| {
-                state.is_cut_off = is_cut_off;
-                state.lose_all();
-                state.hub.has_gone_devices = true;
-                state.wakes = Wakes::ALL;
-            });
+            self.state.with_leaf(|state| state.has_failed(is_cut_off));
         }
         self.done.wakeup();
         let wakes = self.state.with_leaf(|state| core::mem::take(&mut state.wakes));

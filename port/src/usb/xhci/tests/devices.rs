@@ -9,7 +9,8 @@ use crate::chan::ERR_INUSE;
 use crate::dev::{ERR_BADARG, ERR_INTERRUPTED};
 use crate::proc::kill_for_test;
 use crate::usb::xhci::device::{
-    ERR_BANDWIDTH, ERR_KEPT, ERR_NONSENSE, ERR_PIPES, ERR_SLOTS, ERR_TRANSFER, PIPES,
+    DEVICES, ERR_BANDWIDTH, ERR_DEVICES, ERR_KEPT, ERR_NONSENSE, ERR_PIPES, ERR_SLOTS,
+    ERR_TRANSFER, Gone, PIPES,
 };
 use crate::usb::{
     Bus as _, CONTROL_MAX, Data, ERR_BADREQUEST, ERR_DETACHED, ERR_NO_ANSWER, ERR_PACKET, ERR_PORT,
@@ -312,6 +313,8 @@ fn reports_are_read_in_their_order() {
         if round % 5 == 4 {
             machine.run(|driver| driver.close(number, keys()));
             assert_eq!(machine.driver.usage().open_endpoints, 0);
+            let info = machine.driver.endpoint(number, keys()).unwrap();
+            assert_eq!(info.phase, Phase::Enabled, "a stop was taken for an error");
             machine.run(|driver| driver.open(number, keys())).unwrap();
         }
     }
@@ -561,6 +564,7 @@ fn a_reset_turns_off_who_has_no_address() {
     reset(2).unwrap();
     assert_eq!(machine.run(|driver| driver.attach(1, Speed::Full)), Err(ERR_PORT));
     assert_eq!(machine.run(|driver| driver.attach(2, Speed::Full)), Err(ERR_PORT));
+    reset(2).unwrap();
     let low = machine.run(|driver| driver.attach(2, Speed::Low)).unwrap();
     assert_eq!(machine.run(|driver| driver.attach(2, Speed::Low)), Err(ERR_INUSE));
     machine.attach(1).unwrap();
@@ -1163,5 +1167,231 @@ fn a_failed_controller_ends_the_reads_of_the_hub() {
             assert_eq!(machine.driver.port_status(1), Err(why));
             assert_eq!(machine.driver.clear_port_feature(1, 16), Err(why));
         }
+    }
+}
+
+/// `attach` fails before it has begun, and the port is off all the same.  A device that is
+/// there already isn't harmed by another try.
+#[test]
+fn a_port_is_off_after_any_failed_attach() {
+    let machine = Machine::new(|_| {});
+    machine.device.plug(1, Gadget::new(FULL, 8));
+    let is_enabled = || machine.device.inner().portsc[0] & 2 != 0;
+    machine.run(|driver| driver.set_port_feature(1, 4)).unwrap();
+    assert_eq!(machine.run(|driver| driver.attach(1, Speed::High)), Err(ERR_PORT));
+    assert!(!is_enabled());
+    let number = machine.attach(1).unwrap();
+    assert_eq!(machine.run(|driver| driver.attach(1, Speed::Full)), Err(ERR_INUSE));
+    assert!(is_enabled());
+    assert_eq!(machine.get(number, 3), Ok(count_up(3)));
+
+    machine.device.inner().bus.refusals = std::vec![(10, 19, false); 9];
+    machine.device.unplug(1, true);
+    machine.device.plug(1, Gadget::new(FULL, 8));
+    assert_eq!(machine.attach(1), Err(ERR_KEPT));
+    assert!(!is_enabled());
+    machine.device.inner().bus.refusals.clear();
+    machine.finish();
+}
+
+/// Another process resets the other port while a device recovers from its reset.  It waits, and
+/// both devices work.
+#[test]
+fn a_reset_waits_until_the_other_device_has_its_address() {
+    let (machine, _) = Machine::with_keyboard();
+    machine.device.plug(2, Gadget::new(FULL, 8));
+    machine.run(|driver| driver.set_port_feature(2, 4)).unwrap();
+    let driver = Arc::clone(&machine.driver);
+    let was_held = Rc::new(Cell::new(false));
+    let its_look = Rc::clone(&was_held);
+    at_switch(0, move || its_look.set(driver.turn.is_held()));
+    let number = machine.run(|driver| driver.attach(2, Speed::Full)).unwrap();
+    assert!(was_held.get(), "a reset could come between");
+    assert_eq!(machine.get(number, 3), Ok(count_up(3)));
+    machine.finish();
+}
+
+/// The machine is only later certain that a dead controller doesn't use memory any more, or
+/// even earlier than the driver has asked.  Either way everything is given back, though nobody
+/// uses the controller any more.
+#[test]
+fn memory_goes_back_when_the_cut_off_is_confirmed() {
+    for is_early in [false, true] {
+        let machine = Machine::new(|inner| inner.stays_on = true);
+        machine.device.plug(1, Gadget::new(FULL, 8));
+        let number = machine.attach(1).unwrap();
+        machine.open(number, keys(), 8).unwrap();
+        machine.run(|driver| driver.confirm_cut_off());
+        assert!(!machine.driver.is_cut_off() && machine.driver.find(number).is_some());
+        machine.device.kill(Death::MemoryError);
+        if is_early {
+            let driver = Arc::clone(&machine.driver);
+            AT_CUT_OFF.set(Some(Box::new(move || driver.confirm_cut_off())));
+        }
+        machine.driver.look_late();
+        if !is_early {
+            assert_eq!(machine.run(|driver| driver.settle()).kept_devices, 1);
+            machine.run(|driver| driver.confirm_cut_off());
+        }
+        assert!(machine.driver.is_cut_off());
+        let usage = machine.driver.usage();
+        assert_eq!((usage.devices, usage.open_endpoints), (0, 0));
+        assert_eq!(machine.device.inner().cut_off, 1);
+    }
+}
+
+/// The event of a packet is lost, and one for the next comes, with an error or without.  The
+/// endpoint counts as halted, and works after that.
+#[test]
+fn an_event_out_of_order_halts_the_endpoint() {
+    for (code, error) in [(6, ERR_STALLED), (4, ERR_NO_ANSWER), (1, ERR_NONSENSE)] {
+        let (machine, number) = Machine::with_keyboard();
+        machine.open(number, keys(), 8).unwrap();
+        {
+            let mut inner = machine.device.inner();
+            let slot = inner.bus.slots.iter().position(|slot| slot.ends.contains_key(&3)).unwrap();
+            let at = inner.bus.slots[slot].ends[&3].seen[1].0;
+            machine.device.transfer_event(&mut inner, slot, 3, at, code, 0);
+        }
+        assert_eq!(machine.read(number, keys()), Err(error));
+        machine.run(|driver| driver.clear_halt(number, keys())).unwrap();
+        machine.device.report(1, b"key");
+        assert_eq!(machine.read(number, keys()), Ok(b"key".to_vec()));
+        machine.finish();
+    }
+}
+
+/// A read with too little room fails, and leaves the packet for the next.
+#[test]
+fn a_packet_is_never_cut_short() {
+    let (machine, number) = Machine::with_keyboard();
+    machine.open(number, keys(), 8).unwrap();
+    machine.device.report(1, b"report");
+    let short = machine.run(|driver| driver.read(number, keys(), &mut [0; 5]));
+    assert_eq!(short, Err(ERR_PACKET));
+    assert_eq!(machine.read(number, keys()), Ok(b"report".to_vec()));
+    machine.finish();
+}
+
+/// With every place taken nothing is added and the port is off.  Places of devices that are
+/// gone, but were not let go at first, are used again.
+#[test]
+fn places_for_devices_are_bounded() {
+    for is_gone in [false, true] {
+        let machine = Machine::new(|_| {});
+        machine.device.plug(1, Gadget::new(FULL, 8));
+        machine.driver.state.with_leaf(|state| {
+            state.devices.iter_mut().for_each(|device| device.occupy(is_gone));
+        });
+        assert_eq!(machine.driver.usage().devices, DEVICES);
+        let result = machine.attach(1);
+        if is_gone {
+            assert_eq!(machine.get(result.unwrap(), 3), Ok(count_up(3)));
+            machine.finish();
+        } else {
+            assert_eq!(result, Err(ERR_DEVICES));
+            assert_eq!(machine.device.inner().portsc[0] & 2, 0);
+            assert_eq!(machine.device.inner().bus.enabled, 0);
+        }
+    }
+}
+
+/// The reader of the hub lets go what is gone, though it is told of nothing: a device whose
+/// port another process disables, and one that is unplugged.
+#[test]
+fn the_reader_of_the_hub_lets_devices_go() {
+    let (machine, _) = Machine::with_keyboard();
+    machine.run(|driver| driver.open_hub(keys())).unwrap();
+    [1, 2].into_iter().for_each(|port| clear_changes(&machine, port));
+    let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
+    let start = NOW_MS.get();
+    let more = move |now: u64| match now - start {
+        100 => {
+            driver.clear_port_feature(1, PortFeature::Enable as u16).unwrap();
+            assert_eq!(driver.usage().devices, 1);
+        }
+        200 => {
+            assert_eq!(driver.usage().devices, 0, "the reader has not been woken");
+            device.plug(2, Gadget::new(FULL, 8));
+        }
+        _ => {}
+    };
+    assert_eq!(machine.run_with(more, changes), Ok(1 << 2));
+    machine.attach(1).unwrap();
+    [1, 2].into_iter().for_each(|port| clear_changes(&machine, port));
+    let device = Arc::clone(&machine.device);
+    at_switch(0, move || _ = device.unplug(1, true));
+    assert_eq!(machine.run(changes), Ok(1 << 1));
+    assert_eq!(machine.driver.usage().devices, 0, "the reader has not let it go");
+    machine.finish();
+}
+
+#[test]
+fn a_port_without_power_has_no_device() {
+    let (machine, number) = Machine::with_keyboard();
+    let power = PortFeature::Power as u16;
+    machine.driver.clear_port_feature(1, power).unwrap();
+    assert_eq!(machine.driver.find(number), None);
+    assert_eq!(machine.driver.port_status(1).unwrap()[1] & 1, 0);
+    machine.driver.set_port_feature(1, power).unwrap();
+    assert!(machine.attach(1).is_ok());
+    machine.finish();
+}
+
+/// The controller fails while a process waits for a device.  That process lets everything go,
+/// also a device that the controller had refused to.
+#[test]
+fn a_failure_loses_all_devices() {
+    let (machine, _) = Machine::with_keyboard();
+    machine.device.plug(2, Gadget::new(FULL, 8));
+    machine.device.inner().bus.refusals = std::vec![(10, 19, false); 9];
+    let second = machine.attach(2).unwrap();
+    machine.device.unplug(1, true);
+    take_messages(&machine.device, &machine.driver);
+    assert_eq!(machine.run(|driver| driver.let_go(Gone::New)), 1);
+    assert_eq!(machine.driver.usage().devices, 2);
+    machine.device.with_gadget(2, |gadget| gadget.is_silent = true);
+    let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
+    at_switch(0, move || {
+        device.kill(Death::MemoryError);
+        driver.look_late();
+    });
+    assert_eq!(machine.get(second, 4), Err(ERR_MEMORY));
+    assert_eq!(machine.driver.usage().devices, 0);
+}
+
+/// A device is unplugged, which the driver finds out only as it gives it up.  The port tells of
+/// the connection and of nothing else.
+#[test]
+fn an_unplug_is_told_once() {
+    let (machine, number) = Machine::with_keyboard();
+    machine.open(number, keys(), 8).unwrap();
+    clear_changes(&machine, 1);
+    {
+        let mut inner = machine.device.inner();
+        inner.portsc[0] = 0x2a0 | 1 << 17;
+        inner.bus.refusals = std::vec![(15, 17, false)];
+    }
+    machine.run(|driver| driver.close(number, keys()));
+    assert_eq!(machine.driver.find(number), None);
+    assert_eq!(machine.driver.port_status(1), Ok([0, 1, 1, 0]));
+    machine.finish();
+}
+
+/// A device that doesn't take its address leaves a slot in the default state.  It is disabled
+/// at once, before another may be addressed, and again with the device if that was refused.
+#[test]
+fn a_slot_without_an_address_is_disabled_at_once() {
+    for refusals in [std::vec![], std::vec![(10, 19, false)]] {
+        let machine = Machine::new(|_| {});
+        machine.device.plug(1, Gadget::new(FULL, 8));
+        machine.device.with_gadget(1, |gadget| gadget.is_silent = true);
+        machine.device.inner().bus.refusals = refusals;
+        assert!(machine.attach(1).is_err());
+        assert!(machine.device.inner().bus.refusals.is_empty());
+        assert_eq!(machine.driver.usage().devices, 0, "it was tried only once");
+        machine.device.with_gadget(1, |gadget| gadget.is_silent = false);
+        machine.attach(1).unwrap();
+        machine.finish();
     }
 }

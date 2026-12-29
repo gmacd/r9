@@ -6,7 +6,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 
 use super::harness::{expect, read_file};
 use super::interrupt::wait_asleep;
-use super::notes::{child, collect};
+use super::notes::{child, collect, send};
 use super::write_ctl;
 use ::usb::{Configuration, Device, HubDescriptor, PortFeature, PortStatus, Setup, Speed, changes};
 use libr9::File;
@@ -422,7 +422,7 @@ fn check_device(device: &Attached) {
     }
 }
 
-/// A read of a report ends when its time is up, by an alarm and by a kill, and takes nothing.
+/// A read of a report ends when its time is up, by a note and by a kill, and takes nothing.
 /// Closing the endpoint and opening it again works.
 fn check_reports(device: &Attached, keyboard: &Keyboard) {
     let number = keyboard.endpoint.address() & 0xf;
@@ -442,9 +442,15 @@ fn check_reports(device: &Attached, keyboard: &Keyboard) {
         limit("timeout 20");
         expect(reports.read(&mut [0; 64]).is_err_and(|err| err == "timed out"), "no limit");
         limit("timeout 0");
-        libr9::alarm(20);
-        let result = reports.read(&mut [0; 64]);
-        expect(result.is_err_and(|err| err == "interrupted"), "an alarm ended no read");
+        let pid = child(0, || {
+            expect(libr9::on_note(|note| note == "look"), "no room for a handler");
+            let result = reports.read(&mut [0; 64]);
+            expect(result.is_err_and(|err| err == "interrupted"), "a note ended no read");
+            libr9::exits("interrupted")
+        });
+        wait_asleep(pid);
+        send(pid, "note", "look");
+        collect("interrupted");
         drop(reports);
         reports = open(&format!("{directory}/data"), libr9::OREAD);
     }
