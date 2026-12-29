@@ -6,7 +6,8 @@
 # that somebody else changed, and text that isn't saved, need to be asked for twice; a file of
 # 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
 # and one in directories that are bound together stay where they are; keys that are typed after a
-# click while a file is saved go to the text that was clicked; and no process of acme is left
+# click while a file is saved go to the text that was clicked; button 3 at a line of grep opens the
+# file there, and three clicks at one word go to three places; and no process of acme is left
 # after Exit, a kill of all or only the first, and when its window is deleted.
 # With KEEP_SHOT the last screenshot is kept in that file.
 set -u
@@ -27,6 +28,7 @@ limit=${BOOT_TIMEOUT:-240}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 mkdir "$dir/files"
 seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
+seq 20 | sed '12s/.*/ needle/; 14s/.*/word/; 17s/.*/word/; 19s/.*/word/' >"$dir/files/c"
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt --disk "$dir/disk") || exit 1
 set -- $args
@@ -218,6 +220,24 @@ wait_for "the keys went elsewhere" has_pixels "16,413,$filled" "16,84,ffffff"
 shell "kill acme | rc; echo these^' were killed'" "these were killed"
 until_shell gone "a kill leaves a process"
 
+# Button 3 at a line that grep printed opens the file there, and has the line selected.  Three
+# clicks at one word go to the next one, the one after it, and around the end to the word itself.
+shell "cp /n/disk/c c; grep -n needle c /dev/null >g; has g 'c:12: needle' && echo g^' is made'" "g is made"
+selection=ece494
+row() { echo $((top + 20 + 20 * ($1 - 1) + 1)); }
+start g
+click $right 50 104
+wait_for "line 12 is not selected" has_pixels "500,$((top + 10)),$tag" "26,$(row 12),$selection" \
+    "26,$(row 11),$body" "26,$(row 13),$body"
+click $right 40 $(($(row 14) + 9))
+wait_for "the next word is not found" has_pixels "26,$(row 17),$selection" "26,$(row 14),$body"
+click $right 40 $(($(row 14) + 9))
+wait_for "the word after it is not found" has_pixels "26,$(row 19),$selection" "26,$(row 17),$body"
+click $right 40 $(($(row 14) + 9))
+wait_for "the first word is not found again" has_pixels "26,$(row 14),$selection" "26,$(row 19),$body"
+shell "kill acme | rc; echo finders^' were killed'" "finders were killed"
+until_shell gone "a kill leaves a process"
+
 # A path that is bound to a file in another directory, and a file whose directory has another
 # before it that takes new files.
 shell "mkdir x y; echo one >x/f; echo no >y/f; bind x/f y/f; echo f^' is bound'" "f is bound"
@@ -250,7 +270,7 @@ start a
 shell "x=\`{ps | grep acme}; kill -x \$x(1); echo one^' was killed'" "one was killed"
 until_shell gone "the end of the first process leaves another"
 start a
-shell "for(w in /mnt/*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
+shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
 until_shell gone "a window that is deleted leaves a process"
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

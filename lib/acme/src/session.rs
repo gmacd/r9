@@ -11,12 +11,13 @@
 //! | `Put [file]` | its file is written, or another |
 //! | `Putall` | every window with changes whose file is there |
 //! | `New file ...` | a window for each |
+//! | `Look [text]` | the text, or else the selection, is found in the body, as [`find`] says |
 //! | `Exit` | the program is to end |
 //!
 //! They are for the window whose tag or body they are in, or in another tag for the one where
-//! something was selected or typed last.  A name that button 3 points at is opened if there
-//! is such a file.  A file that isn't there can be opened by its name: the window is empty, and
-//! `Put` makes it.  One that is open already is brought into sight, and not opened again.
+//! something was selected or typed last.  [`find`] says what button 3 does.
+//! A file that isn't there can be opened by its name: the window is empty, and `Put` makes it.
+//! One that is open already is brought into sight, and not opened again.
 //!
 //! Messages go to the window `+Errors` in the directory of the window that they are about.
 //!
@@ -54,6 +55,8 @@
 //! Only files are opened: to read a device, such as the console, would take what is meant for
 //! others.  A mounted file can't be told from one that nothing comes from, such as the console of
 //! a window: to open that takes what is typed there, until the program's patience ends.
+//!
+//! [`find`]: crate::find
 
 use alloc::format;
 use alloc::string::String;
@@ -61,6 +64,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
+use edittext::Patterns;
 use input::{Key, Pointer};
 
 use crate::editor::{Editor, Error, Piece, Side, Task, TextId, WindowId};
@@ -149,13 +153,13 @@ struct Known {
 }
 
 /// What could not be done, and why.
-struct Fault {
+pub(crate) struct Fault {
     what: String,
     why: Reason,
 }
 
 /// The fault of something with `what`.
-fn with<E: Into<Reason>>(what: &str) -> impl FnOnce(E) -> Fault {
+pub(crate) fn with<E: Into<Reason>>(what: &str) -> impl FnOnce(E) -> Fault {
     move |why| Fault { what: what.into(), why: why.into() }
 }
 
@@ -190,11 +194,13 @@ pub struct Session {
     known: Vec<Known>,
     /// Whether the last event had no memory, which is said only once.
     is_short: bool,
+    /// The expression that was searched for last.
+    pub(crate) patterns: Patterns,
 }
 
 impl Session {
     pub fn new(editor: Editor, dir: String) -> Session {
-        Session { editor, dir, known: Vec::new(), is_short: false }
+        Session { editor, dir, known: Vec::new(), is_short: false, patterns: Patterns::default() }
     }
 
     /// Take a message of the mouse, and return whether the program is to end.
@@ -202,8 +208,8 @@ impl Session {
         let result = self.editor.mouse(message);
         match self.heed(result).flatten() {
             Some(Task::Run { command, argument }) => self.run(&command, argument.as_ref(), files),
-            Some(Task::Look { wanted, .. }) => {
-                self.look(&wanted, files);
+            Some(Task::Look { wanted, click }) => {
+                self.look(&wanted, click, files);
                 false
             }
             None => false,
@@ -255,8 +261,8 @@ impl Session {
     fn run(&mut self, command: &Piece, argument: Option<&Piece>, files: &mut impl Files) -> bool {
         let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let Some(name) = words.next() else { return false };
-        let argument = argument.map(|piece| piece.bytes.trim_ascii());
-        let mut arguments = words.chain(argument);
+        let last = argument.map(|piece| piece.bytes.trim_ascii());
+        let mut arguments = words.chain(last);
         let dir = self.directory(command.text);
         let window = command.text.window().or(self.editor.last().and_then(TextId::window));
         let result = match (name, window) {
@@ -271,21 +277,14 @@ impl Session {
             }
             (b"Get", Some(id)) => self.get(id, &dir, arguments.next(), files),
             (b"Put", Some(id)) => self.put(id, &dir, arguments.next(), files),
-            (b"Get" | b"Put", None) => Err(with(&String::from_utf8_lossy(name))("no window")),
+            (b"Look", Some(id)) => self.look_for(id, command, argument),
+            (b"Get" | b"Put" | b"Look", None) => {
+                Err(with(&String::from_utf8_lossy(name))("no window"))
+            }
             _ => Err(with(&String::from_utf8_lossy(name))("unknown command")),
         };
         self.report(&dir, result);
         false
-    }
-
-    /// Open the file that button 3 points at, if there is one.
-    fn look(&mut self, wanted: &Piece, files: &mut impl Files) {
-        let dir = self.directory(wanted.text);
-        let Ok(path) = names::resolve(&dir, wanted.bytes.trim_ascii()) else { return };
-        if files.stat(&path).is_ok() {
-            let result = self.show(&path, files);
-            self.report(&dir, result);
-        }
     }
 
     /// Whether the program can end.  Changes that would be lost are told of once.
@@ -301,23 +300,23 @@ impl Session {
     }
 
     /// The directory that names in a text are relative to.
-    fn directory(&mut self, text: TextId) -> String {
+    pub(crate) fn directory(&mut self, text: TextId) -> String {
         let name = text.window().and_then(|id| self.editor.name(id).ok());
         let dir = name.and_then(names::directory);
         dir.and_then(|dir| names::resolve(&self.dir, dir).ok()).unwrap_or_else(|| self.dir.clone())
     }
 
     /// The path that a window's name stands for.
-    fn path(&mut self, id: WindowId) -> Result<String, Reason> {
+    pub(crate) fn path(&mut self, id: WindowId) -> Result<String, Reason> {
         names::resolve(&self.dir, self.editor.name(id)?)
     }
 
-    fn windows(&self) -> Vec<WindowId> {
+    pub(crate) fn windows(&self) -> Vec<WindowId> {
         self.editor.windows().collect()
     }
 
     /// Bring the window of the file `path` into sight, or open one.
-    fn show(&mut self, path: &str, files: &mut impl Files) -> Result<(), Fault> {
+    pub(crate) fn show(&mut self, path: &str, files: &mut impl Files) -> Result<(), Fault> {
         for id in self.windows() {
             if self.path(id).is_ok_and(|held| held == path) {
                 return self.editor.reveal(id).map_err(with(path));
@@ -589,7 +588,7 @@ impl Session {
         known.push(Known { window: id, path: path.into(), version: Version::of(stat) });
     }
 
-    fn report(&mut self, dir: &str, result: Result<(), Fault>) {
+    pub(crate) fn report(&mut self, dir: &str, result: Result<(), Fault>) {
         if let Err(Fault { what, why }) = result {
             self.say(dir, &format!("{what}: {why}\n"));
         }
@@ -630,7 +629,7 @@ fn stat(path: &str, files: &mut impl Files) -> Result<Option<OwnedStat>, Reason>
     }
 }
 
-fn lossy(name: &[u8]) -> String {
+pub(crate) fn lossy(name: &[u8]) -> String {
     String::from_utf8_lossy(name).into_owned()
 }
 

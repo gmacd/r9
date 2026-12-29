@@ -5,12 +5,20 @@
 //! order they are preferred: by where they started, and then as the forks say.  When
 //! two come to one instruction at one offset the first is kept, since whatever
 //! follows is the same for both.  So there are never more threads than instructions.
+//!
+//! A program that is backward is run from the end of the text to its start.  It takes the
+//! character before the offset, and is made so that it comes to the end of each part first.
 
 use alloc::vec::Vec;
 
 use crate::compile::{Op, Program};
-use crate::rune::{Cased, decode};
+use crate::rune::{Cased, decode, decode_last};
+use crate::scout::Scout;
 use crate::{Error, Match, SLOTS, UNSET};
+
+/// The work that following one instruction is, or having one thread at a character, with a
+/// character that the scout passes over as the unit.
+const VISIT: u64 = 4;
 
 type Slots = [usize; SLOTS];
 
@@ -19,6 +27,7 @@ pub struct Machine {
     now: Threads,
     next: Threads,
     reached: Reached,
+    scout: Option<Scout>,
 }
 
 /// The threads at one offset.
@@ -35,6 +44,8 @@ struct Reached {
     step: u64,
     /// What is still to be followed.
     todo: Vec<Todo>,
+    /// The instructions that were followed since the work was counted.
+    visits: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -58,16 +69,44 @@ impl Machine {
         Ok(Machine {
             now: Threads::new(threads, program.slots)?,
             next: Threads::new(threads, program.slots)?,
-            reached: Reached { steps, step: 0, todo: with_room(len + 1)? },
+            reached: Reached { steps, step: 0, todo: with_room(len + 1)?, visits: 0 },
+            scout: Scout::new(program)?,
         })
     }
 
-    /// The match of `program` in `text` that starts at `start` or after it.
-    pub fn search(&mut self, program: &Program, text: &[u8], start: usize) -> Option<Match> {
-        let Machine { now, next, reached } = self;
+    /// The match of `program` in `text` that starts at `start` or after it, or for a backward
+    /// program ends there or before it.  It fails when that is more than `work`, which it takes
+    /// from there.
+    pub fn search(
+        &mut self,
+        program: &Program,
+        text: &[u8],
+        start: usize,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
+        if start > text.len() {
+            return Ok(None);
+        }
+        let start = match &mut self.scout {
+            Some(scout) => scout.find(program, text, start, work)?,
+            None => Some(start),
+        };
+        start.map_or(Ok(None), |start| self.run(program, text, start, work))
+    }
+
+    /// Do as [`search`](Machine::search), one character after another from `start` on.
+    pub fn run(
+        &mut self,
+        program: &Program,
+        text: &[u8],
+        start: usize,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
+        let Machine { now, next, reached, .. } = self;
         let mut best: Option<Slots> = None;
         let mut offset = start;
-        let mut rest = text.get(start..)?;
+        let is_later =
+            |at: usize, than: usize| if program.is_backward { at < than } else { at > than };
         now.clear();
         reached.step += 1;
         loop {
@@ -76,13 +115,16 @@ impl Machine {
                 slots[0] = offset;
                 reached.follow(program, program.start, text, offset, &mut slots, now);
             }
-            let rune = decode(rest);
+            let rune = next_rune(program, text, offset);
             let cased = rune.map(|(rune, _)| Cased::new(rune, program.fold));
-            let after = offset + rune.map_or(0, |(_, len)| len);
+            let len = rune.map_or(0, |(_, len)| len);
+            let after = if program.is_backward { offset - len } else { offset + len };
             next.clear();
             reached.step += 1;
+            spend(work, (reached.visits + now.at.len() as u64) * VISIT)?;
+            reached.visits = 0;
             for (&at, kept) in now.at.iter().zip(now.slots.chunks_exact(program.slots)) {
-                if best.is_some_and(|best| best[0] < kept[0]) {
+                if best.is_some_and(|best| is_later(kept[0], best[0])) {
                     break;
                 }
                 let instruction = program.code[at as usize];
@@ -95,15 +137,18 @@ impl Machine {
                     reached.follow(program, instruction.next, text, after, &mut slots, next);
                 }
             }
-            let Some((_, len)) = rune else { break };
-            if next.at.is_empty() && best.is_some() {
+            if rune.is_none() || next.at.is_empty() && best.is_some() {
                 break;
             }
             core::mem::swap(now, next);
             offset = after;
-            rest = &rest[len..];
         }
-        best.map(|slots| Match { slots })
+        Ok(best.map(|mut slots| {
+            if program.is_backward {
+                slots.swap(0, 1);
+            }
+            Match { slots }
+        }))
     }
 }
 
@@ -142,6 +187,7 @@ impl Reached {
             };
             while self.steps[at as usize] != self.step {
                 self.steps[at as usize] = self.step;
+                self.visits += 1;
                 let instruction = program.code[at as usize];
                 match instruction.op {
                     Op::Start if !starts_line(text, offset) => break,
@@ -166,6 +212,22 @@ impl Reached {
     }
 }
 
+/// Take `cost` from the work that may still be done.
+pub fn spend(work: &mut u64, cost: u64) -> Result<(), Error> {
+    *work = work.checked_sub(cost).ok_or(Error::TooSlow)?;
+    Ok(())
+}
+
+/// The character that `program` takes at `offset`, and its length.
+pub fn next_rune(program: &Program, text: &[u8], offset: usize) -> Option<(u32, usize)> {
+    if program.is_backward { decode_last(&text[..offset]) } else { decode(&text[offset..]) }
+}
+
+/// Whether a line ends at `offset`, for one who comes from where the program does.
+pub fn is_edge(program: &Program, text: &[u8], offset: usize) -> bool {
+    if program.is_backward { ends_line(text, offset) } else { starts_line(text, offset) }
+}
+
 /// Whether `offset` is where a line of `text` starts.
 fn starts_line(text: &[u8], offset: usize) -> bool {
     offset == 0 || text.get(offset - 1) == Some(&b'\n')
@@ -177,7 +239,7 @@ fn ends_line(text: &[u8], offset: usize) -> bool {
 }
 
 /// Whether the instruction `op` takes `rune`.
-fn takes(program: &Program, op: Op, rune: &Cased) -> bool {
+pub fn takes(program: &Program, op: Op, rune: &Cased) -> bool {
     let is_newline = rune.rune == u32::from(b'\n');
     match op {
         Op::Rune(wanted) => wanted == rune.lower,
@@ -193,7 +255,7 @@ fn takes(program: &Program, op: Op, rune: &Cased) -> bool {
 }
 
 /// An empty vector that `len` items fit in.
-fn with_room<T>(len: usize) -> Result<Vec<T>, Error> {
+pub fn with_room<T>(len: usize) -> Result<Vec<T>, Error> {
     let mut items = Vec::new();
     items.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
     Ok(items)

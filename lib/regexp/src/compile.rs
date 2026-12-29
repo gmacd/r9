@@ -53,6 +53,15 @@ pub struct Program {
     /// The slots of a match in use.
     pub slots: usize,
     pub fold: bool,
+    /// Whether it goes from the end of the text to the start.
+    pub is_backward: bool,
+}
+
+impl Program {
+    /// Whether `op` asks for an end of a line on the side where the search goes.
+    pub fn is_ahead(&self, op: Op) -> bool {
+        if self.is_backward { matches!(op, Op::Start) } else { matches!(op, Op::End) }
+    }
 }
 
 /// Compiles several patterns to one [`Regexp`] that matches what any of them does.
@@ -60,6 +69,8 @@ pub struct Program {
 /// numbered through.
 pub struct Builder {
     options: Options,
+    /// What comes later in a pattern is matched first.
+    is_backward: bool,
     code: Vec<Instruction>,
     ranges: Vec<(u32, u32)>,
     patterns: Alternatives,
@@ -102,12 +113,18 @@ impl Builder {
     pub fn new(options: Options) -> Builder {
         Builder {
             options,
+            is_backward: false,
             code: Vec::new(),
             ranges: Vec::new(),
             patterns: Alternatives::default(),
             len: 0,
             groups: 0,
         }
+    }
+
+    /// One whose programs go from the end of the text to the start.
+    pub(crate) fn backward(options: Options) -> Builder {
+        Builder { is_backward: true, ..Builder::new(options) }
     }
 
     /// Add `pattern`.  A wrong one adds nothing, but its parentheses are still counted.
@@ -196,6 +213,7 @@ impl Builder {
             start: forks.first,
             slots: 2 * (self.groups.min(MAX_GROUPS) + 1),
             fold: self.options.fold_case,
+            is_backward: self.is_backward,
         };
         let machine = Machine::new(&program)?;
         Ok(Regexp { program, machine: RefCell::new(machine) })
@@ -239,14 +257,16 @@ impl Builder {
         level.operand = Some(part);
     }
 
-    /// Put the operand, which no repetition follows, at the end of the sequence.
+    /// Put the operand, which no repetition follows, at the end of the sequence, or at the start
+    /// if that is matched last to first.
     fn settle(&mut self, level: &mut Level) {
         if let Some(operand) = level.operand.take() {
-            let start = level.sequence.map_or(operand.start, |before| {
-                self.link(before.end, operand.start);
-                before.start
-            });
-            level.sequence = Some(Part { start, end: operand.end });
+            level.sequence = Some(level.sequence.map_or(operand, |before| {
+                let (first, then) =
+                    if self.is_backward { (operand, before) } else { (before, operand) };
+                self.link(first.end, then.start);
+                Part { start: first.start, end: then.end }
+            }));
         }
     }
 
@@ -298,8 +318,9 @@ impl Builder {
         if group > MAX_GROUPS {
             return Ok(part);
         }
-        let before = self.emit(Op::Save(2 * group as u8))?.start;
-        let after = self.emit(Op::Save(2 * group as u8 + 1))?.start;
+        let first = 2 * group as u8 + u8::from(self.is_backward);
+        let before = self.emit(Op::Save(first))?.start;
+        let after = self.emit(Op::Save(first ^ 1))?.start;
         self.link(before, part.start);
         self.link(part.end, after);
         Ok(Part { start: before, end: after })
