@@ -1447,9 +1447,12 @@ fn a_label_is_one_that_a_window_takes() {
 /// label stays.
 #[test]
 fn a_shell_that_becomes_a_program_names_it() {
-    for (line, label) in
-        [("exec tool", "tool"), ("exec >/tmp/x", "shell"), ("exec nosuch", "shell")]
-    {
+    for (line, label) in [
+        ("exec tool", "tool"),
+        ("exec >/tmp/x", "shell"),
+        ("exec nosuch", "shell"),
+        ("exec bad", "shell"),
+    ] {
         let mut fake = in_window(&[&format!("{line}\n")]);
         outcome(&mut fake, &[]);
         assert_eq!(window_label(&fake), label, "{line}");

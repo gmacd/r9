@@ -2,7 +2,7 @@
 
 use alloc::{string::String, vec::Vec};
 
-use super::{Run, Shell, builtin::is_builtin};
+use super::{Run, Shell, Stop, builtin::is_builtin};
 use crate::{Command, Error, Mode, Word};
 
 /// The file that has the label.  There is none on the machine's own console.
@@ -12,9 +12,10 @@ const LABEL: &[u8] = b"/dev/label";
 const LABEL_MAX: usize = 64;
 
 impl Shell<'_> {
-    /// Do `run`, which waits for the program called `name`, with that as the window's label.
+    /// Do `run`, which waits for or becomes the program called `name`, with that as the window's label.
     /// After it the label is again what it was, however `run` ends, unless somebody else has
-    /// changed it meanwhile.  Only a shell that has the console's keys does this.
+    /// changed it meanwhile or the shell became the program.  Only a shell that has the console's
+    /// keys does this.
     pub(super) fn labelled<T>(
         &mut self,
         name: Option<&[u8]>,
@@ -23,17 +24,12 @@ impl Shell<'_> {
         let label = name.and_then(label);
         let old = label.as_ref().and_then(|label| self.change_label(label.as_bytes(), None));
         let result = run(self);
-        if let (Some(label), Some(old)) = (label, old) {
+        if let (Some(label), Some(old)) = (label, old)
+            && !matches!(result, Err(Stop::Replaced))
+        {
             self.change_label(&old, Some(label.as_bytes()));
         }
         result
-    }
-
-    /// Have the window's label name the program that this process is about to become.
-    pub(super) fn label_for_good(&mut self, name: &[u8]) {
-        if let Some(label) = label(name) {
-            self.change_label(label.as_bytes(), None);
-        }
     }
 
     /// Have the label be `new` if it is `expected`, or whatever it is when that is `None`, and

@@ -87,8 +87,8 @@ impl Shell<'_> {
     fn program_in_place(&mut self, name: &[u8], arguments: &[Vec<u8>]) -> Run {
         let path = self.find(name).unwrap_or_else(|| name.to_vec());
         if self.machine.is_program(&path) {
-            self.label_for_good(name);
-            return self.become_program(name, &path, arguments);
+            let run = |shell: &mut Self| shell.become_program(name, &path, arguments);
+            return self.labelled(Some(name), run);
         }
         let is_there = name.contains(&b'/') && self.machine.exists(&path).unwrap_or(false);
         let error = if is_there { "file is not executable" } else { "file does not exist" };
