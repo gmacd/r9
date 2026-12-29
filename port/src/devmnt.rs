@@ -33,7 +33,8 @@
 //! does, so what ends a wait needs no such tag: a flush and a clunk have tags of their
 //! own, and the connection keeps [`SPARE`](dev::SPARE) bytes of room that hold all of
 //! them.  They are sent at once, whoever waits for a tag or for room.  The process that
-//! waits for room may be waiting for this very one to read.
+//! waits for room may be waiting for this very one to read.  A server that answers clunks
+//! before it has read them can fill that room, which ends the session.
 //!
 //! A sleeper tests its condition and goes to sleep in one step, and whoever
 //! makes the condition true wakes it after, so no wakeup is lost.
