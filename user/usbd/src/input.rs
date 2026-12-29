@@ -62,6 +62,7 @@ pub fn drive(name: &str) -> Result<(), Error> {
 fn drive_once(name: &str) -> Result<(), Error> {
     let device = Device::open(name)?;
     let descriptor = device.ask(Setup::device_descriptor(18))?;
+    crate::print_descriptor(name, "device", &descriptor);
     let descriptor = usb::Device::parse(&descriptor).map_err(|_| "bad device descriptor")?;
     let mut sources = Vec::new();
     if descriptor.class != CLASS_HUB {
@@ -84,6 +85,7 @@ fn open_sources(device: &Device) -> Result<Vec<Source>, Error> {
     let start = device.ask(Setup::configuration_descriptor(0, 9))?;
     let len = Configuration::total_len(&start).map_err(|_| bad)?;
     let all = device.ask(Setup::configuration_descriptor(0, len))?;
+    crate::print_descriptor(&device.name, "configuration", &all);
     let configuration = Configuration::parse(&all).map_err(|_| bad)?;
     let mut inputs = configuration
         .interfaces()
@@ -142,6 +144,8 @@ fn describe(device: &Device, interface: &Interface) -> Result<ReportMap, Error> 
     let hid = interface.hid().map_err(|_| bad)?.ok_or(bad)?;
     let len = hid.report_descriptor_len;
     let descriptor = device.ask(Setup::report_descriptor(interface.number, len))?;
+    let what = format!("interface {} report", interface.number);
+    crate::print_descriptor(&device.name, &what, &descriptor);
     ReportMap::parse(&descriptor).map_err(|_| bad.into())
 }
 
