@@ -4,8 +4,9 @@
 # keyboard, by QEMU's monitor.
 # usage: desktop-check.sh
 # Passes when the keys go to the window that was made last, a click in the other raises it and
-# makes it the current one, which a screenshot shows, the keys go there then, and the console
-# has the keyboard again when the window system has ended.
+# makes it the current one, which a screenshot shows, the keys go there then, scripts that a press
+# of another button starts make a window that is swept out and hide one that is picked, a
+# border moves its window, and the console has the keyboard again when the window system has ended.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -79,8 +80,10 @@ has_pixels() {
     done
 }
 
-frame=707880 current=4080d0 black=000000 white=ffffff
+background=304050 line=e04040 frame=707880 current=4080d0 black=000000 white=ffffff
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
+# The scripts for the other buttons go here, once a press has found none.
+shell "mkdir /tmp/bin && bind -b /tmp/bin /bin && echo scripts^' can come'" "scripts can come"
 shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
 for name in one two; do
     case $name in
@@ -100,16 +103,88 @@ wait_for "the second window gets no key" reads
 
 # The mouse starts in the middle of the screen.
 wait_for "no cursor before the mouse moves" has_pixels 512,384,$black 513,385,$white
-echo "mouse_move -362 -234" >&3
+at_x=512 at_y=384 right=2 middle=4
+# Move the mouse to $1, $2.
+go() {
+    echo "mouse_move $(($1 - at_x)) $(($2 - at_y))" >&3
+    at_x=$1 at_y=$2
+}
+# Press and let go of the button $1. The monitor numbers them as QEMU does, not as r9 does.
+click() { echo "mouse_button $1" >&3; echo "mouse_button 0" >&3; }
+# Press the right button at the place $1, $2 or the next pixel, and wait until the pixels after
+# those say so.  The machine may get a press together with the move that follows it, so the next
+# move must wait for that.
+press() {
+    go "$1" "$2"
+    echo "mouse_button $right" >&3
+    go $(($1 + 1)) $(($2 + 1))
+    shift 2
+    wait_for "no press" has_pixels "$@"
+}
+go 150 150
 wait_for "no cursor where the mouse is" has_pixels 150,150,$black 151,151,$white
-echo "mouse_button 1" >&3
-echo "mouse_button 0" >&3
+click 1
 shell "while(! ~ \`{cat /mnt/1/wctl} current) sleep 1; echo one^' was clicked'" "one was clicked"
 wait_for "the first window is not on top" has_pixels 400,85,$current 400,185,$black 600,185,$frame
 
 has_key() { echo "sendkey q 40" >&3; sleep 0.5; echo "cat /tmp/one" >&4; grep -qaF cq "$dir/log"; }
 wait_for "the first window gets no key" has_key
 shell "if(! grep cq /tmp/two >/dev/null) echo two^' has none'" "two has none"
+
+# Click in the window $1 until it is the current one, and print the word $2 then:
+# a script that does not come may have the first click dropped.
+is_current() {
+    click 1; sleep 0.5
+    echo "if(~ \`{cat /mnt/$1/wctl} current) echo $2^' is it'" >&4
+    grep -qaF "$2 is it" "$dir/log"
+}
+go 800 600; click $right
+go 600 450
+wait_for "the mouse is lost without a script" is_current 2 missing
+
+put() { echo "echo '$2' >>/tmp/bin/$1" >&4; }
+put winmenu '#!/bin/rc'
+put winmenu 'window -m -r 0 0 40 40 cat /dev/mouse >/tmp/told >[2]/dev/null'
+put winmenu 'mount /srv/wsys /mnt'
+put winmenu 'if(~ $#* 0) window -r `{cat /mnt/sweep} -l swept cat /dev/kbd'
+put winmenu 'if(~ $1 1) echo hide >/mnt/`{cat /mnt/pick}/wctl'
+put textmenu '#!/bin/rc'
+put textmenu 'echo died >/tmp/died'
+put textmenu 'exit dies'
+shell "echo scripts^' are there'" "scripts are there"
+
+# The menu is a window with a program that never ends, and a click beside it closes it.
+go 800 600; click $right
+wait_for "no window for a menu" has_pixels 781,581,$black 819,619,$black 779,581,$background
+go 900 300; click 1
+wait_for "the script does not ask for a place" has_pixels 900,300,$white 895,300,$white \
+    781,581,$background
+press 900 300 901,301,$white 896,301,$white
+go 950 400
+wait_for "no outline" has_pixels 901,350,$line 930,301,$line 930,350,$background
+echo "mouse_button 0" >&3
+wait_for "no window where it was swept" has_pixels 905,310,$black 899,310,$current 930,275,$current
+
+shell "rm /tmp/told && echo told^' is gone'" "told is gone"
+go 150 150; click $right
+go 850 650
+shell "while(! test -s /tmp/told) sleep 1; echo menu^' has the mouse'" "menu has the mouse"
+click 1
+wait_for "the script does not ask for a window" has_pixels 850,650,$white 845,650,$white
+go 600 450; click $right
+shell "while(! ~ \`{cat /mnt/hidden} two) sleep 1; echo two^' is hidden'" "two is hidden"
+wait_for "a hidden window is shown" has_pixels 650,450,$background
+
+press 300 85 301,86,$black 302,87,$white
+go 320 105
+echo "mouse_button 0" >&3
+shell "while(~ \`{cat /mnt/1/wctl} 100) sleep 1; echo one^' was moved'" "one was moved"
+wait_for "a border does not move the window" has_pixels 116,300,$background 118,300,$frame
+
+go 850 650; click $middle
+shell "while(! test -s /tmp/died) sleep 1; echo menu^' has died'" "menu has died"
+go 200 200
+wait_for "the mouse is lost with a script that dies" is_current 1 dead
 
 shell "kill wsys | rc; while(ps | grep wsys >/dev/null) sleep 1; echo wsys^' is gone'" "wsys is gone"
 types() {
