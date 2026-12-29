@@ -14,6 +14,9 @@ use super::windows::{
 /// A pixel of a window in which nothing was drawn.
 const UNDRAWN: u32 = 0;
 
+/// How long a click may take to get to a menu before there is another.
+const CLICK_MS: i64 = 3000;
+
 const DIR: &str = "/tmp/menus";
 const SCRIPT: &str = "/tmp/menus/winmenu";
 const SAID: &str = "/tmp/menus/said";
@@ -27,6 +30,9 @@ const WINMENU: &[u8] = b"#!/boot/bin/rc
 ";
 
 /// Run every check on `screen`, with a window system of their own.
+///
+/// A click is kept for a menu for a while only, so on a slow machine it takes more than one.
+/// The menu of a script that is late comes where the mouse is, so one of two clicks is beside it.
 ///
 /// The checks of name spaces have left something else on `/env`.  A buffer of the screen may
 /// have an old frame, so the cross for each question is waited for where none was yet.
@@ -86,8 +92,24 @@ pub fn check(screen: &Shown) {
     regain_mouse(39);
     expect_mouse(40);
 
-    point(&[(300, 260, 4), (305, 265, 0)]);
-    expect(wait_until(|| mouse_of(TOLD).starts_with(",20 20 4,25 25 0,")), "a click is lost");
+    let is_over = || {
+        point(&[(200, 300, 1), (200, 300, 0), (260, 300, 1), (260, 300, 0)]);
+        let all = libr9::processes().unwrap_or_default();
+        !all.iter().any(|process| process.name == "winmenu") && processes().len() == PROCESSES
+    };
+    let is_kept = || {
+        expect(wait_until(is_over), "a script goes on");
+        point(&[(300, 260, 4), (305, 265, 0)]);
+        let end = libr9::nsec() + CLICK_MS * 1_000_000;
+        while !mouse_of(TOLD).starts_with(",20 20 4,25 25 0,") {
+            if libr9::nsec() > end {
+                return false;
+            }
+            libr9::sleep(20);
+        }
+        true
+    };
+    expect(wait_until(is_kept), "every click is lost");
     screen.expect_all(&[(280, 240, UNDRAWN), (319, 279, UNDRAWN), (279, 240, BACKGROUND)]);
     point(&[(200, 300, 1), (200, 300, 0)]);
     screen.expect_all(&[(280, 240, BACKGROUND)]);
@@ -97,7 +119,7 @@ pub fn check(screen: &Shown) {
     point(&[(300, 260, 2), (300, 260, 0)]);
     regain_mouse(42);
 
-    for (name, wanted, y) in [("sweep", "200 200 51 31\n", 300), ("pick", "1\n", 340)] {
+    for (name, wanted, y, x) in [("sweep", "200 200 51 31\n", 300, 44), ("pick", "1\n", 340, 46)] {
         let asker = libr9::fork(libr9::RFPROC | libr9::RFFDG);
         if let Ok(Forked::Child) = asker {
             capture("/boot/bin/cat", &[&format!("/mnt/{name}")], b"").expect_ok(wanted);
@@ -111,7 +133,7 @@ pub fn check(screen: &Shown) {
             _ => point(&[(43, 90, 4), (43, 90, 0)]),
         }
         expect(libr9::wait().is_ok_and(|ended| ended.status.is_empty()), name);
-        expect_mouse(44);
+        expect_mouse(x);
     }
 
     write_file("/mnt/1/wctl", b"hide");

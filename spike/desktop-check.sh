@@ -146,7 +146,7 @@ put() { echo "echo '$2' >>/tmp/bin/$1" >&4; }
 put winmenu '#!/bin/rc'
 put winmenu 'window -m -r 0 0 40 40 cat /dev/mouse >/tmp/told >[2]/dev/null'
 put winmenu 'mount /srv/wsys /mnt'
-put winmenu 'if(~ $#* 0) window -r `{cat /mnt/sweep} -l swept cat /dev/kbd'
+put winmenu 'if(~ $#* 0) exec window -r `{cat /mnt/sweep} -l swept cat /dev/kbd'
 put winmenu 'if(~ $1 1) echo hide >/mnt/`{cat /mnt/pick}/wctl'
 put textmenu '#!/bin/rc'
 put textmenu 'echo died >/tmp/died'
@@ -165,10 +165,28 @@ wait_for "no outline" has_pixels 901,350,$line 930,301,$line 930,350,$background
 echo "mouse_button 0" >&3
 wait_for "no window where it was swept" has_pixels 905,310,$black 899,310,$current 930,275,$current
 
-shell "rm /tmp/told && echo told^' is gone'" "told is gone"
-go 150 150; click $right
-go 850 650
-shell "while(! test -s /tmp/told) sleep 1; echo menu^' has the mouse'" "menu has the mouse"
+# Click in the first window and leave it at once, and see whether the menu is told of the press.
+# That is kept for a while only, so on a slow machine it takes more than one.  The script before
+# must be over first: a click closes its menu, which is around the mouse when the script is late, so
+# one of two is beside it, and another ends its question.
+tries=0
+is_kept() {
+    tries=$((tries + 1))
+    go 950 500; click 1; sleep 0.5
+    go 950 600; click 1; sleep 0.5
+    echo "rm -f /tmp/told; ps | grep winmenu >/dev/null || echo try^' $tries can begin'" >&4
+    sleep 0.5
+    grep -qaF "try $tries can begin" "$dir/log" || return 1
+    go 150 150; click $right
+    go 850 650
+    for _ in 1 2 3 4 5 6; do
+        sleep 0.5
+        echo "grep ' 4 ' /tmp/told >/dev/null >[2]/dev/null && echo press^' was kept'" >&4
+        grep -qaF "press was kept" "$dir/log" && return 0
+    done
+    return 1
+}
+wait_for "the menu gets no press" is_kept
 click 1
 wait_for "the script does not ask for a window" has_pixels 850,650,$white 845,650,$white
 go 600 450; click $right

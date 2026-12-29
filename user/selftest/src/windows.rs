@@ -62,8 +62,8 @@ pub fn check(screen: &Screen) {
     expect(ran.status.is_empty() && ran.output.starts_with("fbflip: 5 frames"), "window");
 
     let middle = (screen.width / 2, screen.height / 2);
-    let shown = Shown { screen: *screen };
-    shown.expect_all(&[
+    let screen = Shown { screen: *screen };
+    screen.expect_all(&[
         (5, 5, BACKGROUND),
         (300, 50, BACKGROUND),
         (20, 60, WHITE),
@@ -97,7 +97,7 @@ pub fn check(screen: &Screen) {
     expect(read_file(&wctl) == b"60 60 200 120 visible\n", "wctl");
     write_file(&wctl, b"current");
     expect(read_file(&wctl) == b"60 60 200 120 visible current\n", "wctl of the current one");
-    shown.expect_all(&[
+    screen.expect_all(&[
         (30, 70, BACKGROUND),
         (70, 70, RED),
         (59, 100, CURRENT_FRAME),
@@ -105,14 +105,14 @@ pub fn check(screen: &Screen) {
         (321, 200, FRAME),
     ]);
     write_file(&wctl, b"delete");
-    shown.expect_all(&[(70, 70, BACKGROUND), (122, 132, BLACK)]);
+    screen.expect_all(&[(70, 70, BACKGROUND), (122, 132, BLACK)]);
 
     for Holder { go, done } in [stripes, bar, copied, text] {
         expect(go.write(b"x").is_ok(), "a holder ended");
         expect(done.read(&mut [0; 8]) == Ok(0), "a holder goes on");
         expect(libr9::wait().is_ok_and(|ended| ended.status.is_empty()), "a holder failed");
     }
-    shown.expect_all(&[(122, 132, BACKGROUND), (345, 70, BACKGROUND)]);
+    screen.expect_all(&[(122, 132, BACKGROUND), (345, 70, BACKGROUND)]);
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
     check_deleted();
     expect(names("#g") == segments, "a window's segment stays");
@@ -128,7 +128,7 @@ pub fn check(screen: &Screen) {
     expect(processes().len() == PROCESSES - 1, "wsys without a keyboard");
     drop(kbd);
     stop(1);
-    menus::check(&shown);
+    menus::check(&screen);
     check_both_killed();
     expect(libr9::path_remove("/srv/wsys").is_ok(), "/srv/wsys stays");
     libr9::println!("windows: ok");
@@ -417,21 +417,20 @@ fn wait_with(is_so: impl Fn() -> bool, meanwhile: impl Fn()) -> bool {
     true
 }
 
-/// Open and close a tiny window in the corner of the screen, which takes a frame, and wait for
-/// the process that does so to end.  Its window may be there for a moment longer.
+/// Open and close a tiny window in the corner of the screen, which takes a frame, and wait
+/// until it is gone, as it has the keys meanwhile.
 fn nudge() {
-    let Ok((ended, end)) = File::pipe() else { return };
-    let flags = libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG | libr9::RFNOWAIT;
-    match libr9::fork(flags) {
+    match libr9::fork(libr9::RFPROC | libr9::RFNAMEG | libr9::RFNOWAIT) {
         Ok(Forked::Child) => {
             if let Ok(server) = File::open("/srv/wsys", ORDWR) {
                 let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, Some("new -r 0 0 1 1"));
             }
             libr9::exits("")
         }
-        Ok(Forked::Parent(_)) => {
-            drop(end);
-            let _ = ended.read(&mut [0; 1]);
+        Ok(Forked::Parent(pid)) => {
+            while libr9::process(pid).is_ok_and(|process| process.is_some()) {
+                libr9::sleep(1);
+            }
         }
         Err(_) => {}
     }
