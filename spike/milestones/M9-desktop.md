@@ -102,7 +102,8 @@ for it, `winmenu` for button 3 and `textmenu` for button 2, with the number of t
   and the read is then empty.
 - So New, Delete and the rest are a line of `rc` each, and Graham can change a menu without building anything but the script. Cut, paste and the like are messages to
   a window's `wctl`, which the script for button 2 writes.
-- *The cost:* a press starts `rc` and `menu`, perhaps 10 ms on the board, not measured. If it can be felt, `menu` stays and waits.
+- *The cost:* a press starts `rc` and `menu`, perhaps 10 ms on the board, not measured. T15b counts its parts on QEMU, and T16 times
+  them on the Pi. Then either texts are kept (S-61) or `menu` stays and waits.
 
 **Processes.** `wsys` has two today, a server that never waits and one that waits for the display. It
 gets three more of the second kind, which wait and tell the server, each by a file that only it can open:
@@ -180,7 +181,7 @@ Host tests against the slow way of drawing, with random events; a check on QEMU 
 | T14 | Text: `lib/wintext`, `cons`, `consctl`, raw, ^C, scrolling | T12, T13 | no | `window rc -i` runs commands typed on QEMU's keyboard; ^C ends `cat` and not the shell |
 | T15a | In `wsys`: `new -m`, `sweep`, `pick`, the starter, and borders that move the window | T13 | no | Host tests, a quick click and a program that never comes among them |
 | T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
-| T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another |
+| T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another. The parts of a menu's click are timed |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
 | T18 | Resize: a line in `winmenu`, and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
 | T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll | T14, T15b | yes, by hand | A command is copied from one window and run in another |
@@ -206,7 +207,7 @@ a shell in the first window meanwhile; quits Doom and has the shell again. Doom 
 
 | Risk | What shows it | Then |
 |---|---|---|
-| A menu comes late | T15b, T16 | `menu` stays and waits for the next press |
+| A menu comes late | T15b, T16 | The times of its parts decide: S-61, or `menu` stays and waits for the next press |
 | The cursor lags | Graham, at T16 | The display chip's own layer |
 | `wsys` is one process for all text, input and pictures; a program that prints without end could hold up the mouse | T14: `cat /dev/zero` in one window while another is moved | Answer input first, and limit the text taken for a frame |
 | The board's mouse has no button in the middle, or it is a wheel that is hard to press | T16 | Shift and the right button, as in `mouse(3)` |
