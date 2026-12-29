@@ -680,6 +680,27 @@ mod tests {
         assert_eq!(q.malloc(small), first);
     }
 
+    /// A block freed behind another in its bucket of allocated blocks leaves the other's header
+    /// there, so each has its whole size again.
+    #[test]
+    fn a_misc_block_freed_behind_another_in_its_bucket_keeps_both_whole() {
+        const COUNT: usize = NUM_HASH_BUCKETS + 1;
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let [small, large] = [64, 128].map(|n| Layout::from_size_align(n, 256).unwrap());
+        for block in [(); COUNT].map(|_| q.malloc(large)) {
+            q.free(block, large);
+        }
+        let blocks = [(); COUNT].map(|_| q.malloc(small));
+        let (older, newer) = (0..COUNT)
+            .flat_map(|i| (i + 1..COUNT).map(move |j| (blocks[i], blocks[j])))
+            .find(|&(a, b)| QuickFit::hash(a) == QuickFit::hash(b))
+            .expect("there are more blocks than buckets");
+        q.free(older, small);
+        q.free(newer, small);
+        assert_eq!([q.malloc(large), q.malloc(large)], [newer, older]);
+    }
+
     #[test]
     fn a_misc_block_freed_with_no_room_for_a_header_holds_its_own() {
         let mut arena = Arena::new();
