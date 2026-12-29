@@ -1,13 +1,13 @@
 //! `FILE`s: files that are read or written through a buffer, never both.
 
-use alloc::{boxed::Box, format, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::cell::RefCell;
 use core::ffi::{VaList, c_char, c_int, c_long};
 use core::mem::ManuallyDrop;
 use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-use libr9::{Error, File, OREAD, OWRITE, Output, SEEK_CUR, SEEK_END, SEEK_SET, Stat};
+use libr9::{Error, File, OREAD, OWRITE, Output, SEEK_CUR, SEEK_END, SEEK_SET};
 
 use crate::{format_to, text};
 
@@ -486,35 +486,8 @@ pub unsafe extern "C" fn remove(name: *const c_char) -> c_int {
     result(libr9::path_remove(path))
 }
 
-/// Behind the name of a file while [`rename`] puts another in its place.
-const ASIDE: &str = ".~old";
-
-/// Finish what a [`rename`] to `path` left when it was cut short: the old file gets its name back,
-/// or goes if the new one is in place.
-pub fn finish_rename(path: &str) -> Result<(), Error> {
-    let aside = format!("{path}{ASIDE}");
-    match libr9::path_stat(&aside) {
-        Err(err) if err.is_not_found() => return Ok(()),
-        Err(err) => return Err(err),
-        Ok(_) => {}
-    }
-    match libr9::path_stat(path) {
-        Err(err) if err.is_not_found() => set_name(&aside, file_name(path)),
-        Err(err) => Err(err),
-        Ok(_) => libr9::path_remove(&aside),
-    }
-}
-
-fn set_name(path: &str, name: &str) -> Result<(), Error> {
-    libr9::path_wstat(path, &Stat { name, ..Stat::unchanged() })
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit_once('/').map_or(path, |(_, name)| name)
-}
-
-/// Give a file another name in its directory, and take away the file that has it.  That one has
-/// another name in between, and gets its own back if this fails.
+/// Give a file another name in its directory, and take away the file that has it, as
+/// [`libr9::path_replace`] does.
 ///
 /// # Safety
 ///
@@ -536,31 +509,16 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
     if old_name == name {
         return 0;
     }
-    if let Err(err) = finish_rename(new) {
+    if let Err(err) = libr9::finish_replace(new) {
         return result(Err(err));
     }
     match libr9::path_stat(new) {
-        Err(err) if err.is_not_found() => return result(set_name(old, name)),
-        Err(err) => return result(Err(err)),
         Ok(stat) if is_dir || stat.mode & libr9::DMDIR != 0 => {
             fail(if is_dir { EEXIST } else { EISDIR });
-            return -1;
+            -1
         }
-        Ok(_) => {}
+        _ => result(libr9::path_replace(new, old)),
     }
-    let aside = format!("{name}{ASIDE}");
-    let aside_path = format!("{new}{ASIDE}");
-    result(set_name(new, &aside).and_then(|()| match set_name(old, name) {
-        Ok(()) => {
-            // The new file is in place: what is left here goes at the next call.
-            let _ = libr9::path_remove(&aside_path);
-            Ok(())
-        }
-        Err(err) => {
-            let _ = set_name(&aside_path, name);
-            Err(err)
-        }
-    }))
 }
 
 /// # Safety
