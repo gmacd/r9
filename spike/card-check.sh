@@ -103,6 +103,7 @@ run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
 has "bye 3"
 run 'fn sigexit {while() sleep 1000}; halt' "$halted" "$drive"
 run 'init=99999; halt' "$halted" "$drive"
+run 'rc -c halt & rc -c halt & @{halt}' "$halted" "$drive"
 
 run 'mv /n/disk/bin /n/disk/old; mkdir /n/disk/bin; rm -r /n/disk/lib; halt' "$halted" "$drive"
 hasnt "did not end"
