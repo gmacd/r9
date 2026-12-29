@@ -7,8 +7,8 @@ use crate::proc::kill_for_test;
 
 /// The Tflush and the Rflush for the request with the tag `tag`.
 fn flush_bytes(tag: u8) -> ([u8; 9], [u8; 7]) {
-    let own = NTAG as u8 + tag;
-    ([9, 0, 0, 0, 108, own, 0, tag, 0], [7, 0, 0, 0, 109, own, 0])
+    let [low, high] = (NTAG as u16 + u16::from(tag)).to_le_bytes();
+    ([9, 0, 0, 0, 108, low, high, tag, 0], [7, 0, 0, 0, 109, low, high])
 }
 
 /// Mark `pid` to die where it stopped, and let it go on.  It must not be left
@@ -45,15 +45,15 @@ fn flushes(conn: &Chan) -> usize {
     server(conn, |server| server.sent.iter().filter(|sent| sent[4] == 108).count())
 }
 
-/// Fail unless nobody waits in `session`, nobody reads, and every tag but those of
-/// clunks is free.
+/// Fail unless nobody waits in `session`, nobody reads, and every tag of a request is
+/// free.
 fn assert_idle(session: &Session) {
     assert!(session.waits.iter().chain([&session.tag_wait]).all(|point| !point.is_sleeping()));
     assert!(!session.writing.is_held());
     session.state.with(|state| {
         assert!(!state.reading, "the role was kept");
         assert_eq!(state.flushing, [false; NTAG]);
-        let is_over = |slot: &Slot| matches!(slot, Slot::Free | Slot::Unwanted);
+        let is_over = |slot: &Slot| matches!(slot, Slot::Free);
         assert!(state.slots.iter().all(is_over), "a tag was kept");
     });
 }
@@ -708,21 +708,26 @@ fn an_interrupted_second_walk_fails_the_create() {
     assert!(was_second, "the second walk was not interrupted");
 }
 
-/// With every tag taken, a process that waits for one holds `writing`, and the flush
-/// that will free one goes past it.
+/// With every tag taken and no room in the pipe, a process that waits for a tag holds
+/// `writing`.  The clunk of a file goes past it, and so does the flush of a process that is
+/// killed, which frees the tag.
 #[test]
-fn a_flush_goes_past_who_waits_for_a_tag() {
+fn a_flush_and_a_clunk_go_past_who_waits_for_a_tag() {
     let _guard = setup();
     let conn = connection();
     let root = mount(&conn);
     let (session, fid) = session_of(&root);
+    let file = walk(&root, "f1").expect("it walks");
     stall(&conn);
     let stat = T::Stat { fid };
     let tags = [(); NTAG].map(|_| session.send(&stat, 0).expect("it is sent"));
-    let shared = Arc::clone(&session);
+    server(&conn, |server| server.is_jammed = true);
+    let (shared, wire) = (Arc::clone(&session), Arc::clone(&conn));
     when_idle(&conn, move || {
         assert!(as_process(B, A, || shared.send(&T::Stat { fid }, 0)).is_none());
         assert!(shared.writing.is_held() && shared.tag_wait.is_sleeping());
+        drop(file);
+        assert_eq!((clunks(&wire), server(&wire, |server| server.live())), (1, 1));
         kill_and_go_on(A);
     });
     assert_eq!(session.receive(tags[0]), Err(ERR_INTERRUPTED));
@@ -730,6 +735,7 @@ fn a_flush_goes_past_who_waits_for_a_tag() {
     assert_eq!(state_of(B), ProcState::Ready, "the free tag was not told");
     run(C);
     session.writing.release_for_test();
+    server(&conn, |server| server.is_jammed = false);
     server(&conn, Server::resume);
     assert!(tags[1..].iter().all(|&tag| session.receive(tag).is_ok()));
     assert_idle(&session);

@@ -349,7 +349,7 @@ pub trait Dev: Sync {
 
 /// The bytes a stream that carries 9P has room for beyond what any other write may
 /// fill, for [`offer_spare`](Connection::offer_spare).
-pub const SPARE: usize = 512;
+pub const SPARE: usize = 3 * 1024;
 
 /// What a device whose files can carry 9P does for the mount device.  A message
 /// goes in whole and in one step, so messages do not mix, whoever sends them.
@@ -366,12 +366,8 @@ pub trait Connection: Sync {
     fn send(&self, chan: &Chan, message: &[u8], wait: Wait) -> crate::Result<()>;
 
     /// Write the whole of `message` to `chan` and return true, or write nothing
-    /// and return false when there is no room for all of it now or somebody waits
-    /// for room.  This does not sleep.
-    fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool>;
-
-    /// Write as [`offer`](Connection::offer) does, ahead of those who wait for
-    /// room, and into the [`SPARE`] bytes too.
+    /// and return false when there is no room for all of it now.  It goes ahead of those
+    /// who wait for room, and into the [`SPARE`] bytes too.  This does not sleep.
     fn offer_spare(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool>;
 
     /// End the stream, both ways, as the close of `chan` will: whoever sleeps in

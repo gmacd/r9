@@ -225,9 +225,12 @@ impl Machine for System {
         }
     }
 
+    /// This names the process, since a file server that has its own `/dev/consctl`, as that of
+    /// a window, can't tell who writes.
     fn claim_console(&mut self) {
-        let _ =
-            File::open("#c/consctl", libr9::OWRITE).and_then(|console| console.write(b"notegroup"));
+        let message = format!("notegroup {}", self.pid);
+        let _ = File::open("/dev/consctl", libr9::OWRITE)
+            .and_then(|console| console.write(message.as_bytes()));
     }
 
     fn is_console(&mut self, descriptor: u32) -> bool {

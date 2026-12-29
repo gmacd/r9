@@ -81,6 +81,7 @@ interrupt: queued reader ok
 interrupt: sleep ok
 interrupt: held read ok
 interrupt: held exec ok
+interrupt: many held ok
 notes: running ok
 notes: read ok
 notes: uncaught ok
@@ -156,6 +157,7 @@ screentest: drew
 statuses: ok
 cons: pid ok
 cons: time ok
+cons: claim ok
 selftest: echoes each line until ^D
 ping
 echo: ping

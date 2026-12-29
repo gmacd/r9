@@ -4,7 +4,7 @@
 
 use alloc::string::String;
 
-use super::harness::{expect, read_file};
+use super::harness::{expect, read_file, remove_all, write_file};
 use super::interrupt::wait_asleep;
 use super::notes::{child, collect};
 use super::*;
@@ -17,6 +17,7 @@ const ON_SECONDS: i64 = 1000;
 pub fn check() {
     check_pid();
     check_time();
+    check_claim();
 }
 
 /// Run the checks of what is typed.
@@ -95,18 +96,22 @@ fn check_raw() {
     libr9::println!("cons: raw mode ok");
 }
 
-/// The interrupt key ends a process of the group that asked for it, though nobody reads
-/// the console, and none of another group.
+/// The interrupt key ends a process of the group that it was given to by a pid, though nobody
+/// reads the console, and none of another group.  The pid of a process that has ended is
+/// refused.
 fn check_interrupt_key() {
     let (r, _w) = File::pipe().unwrap_or_else(|err| libr9::fail("pipe", err));
     let block = || {
         let _ = r.read(&mut [0; 1]);
     };
-    let inside = child(libr9::RFNOTEG, || {
-        write(&open("/dev/consctl", libr9::OWRITE), "notegroup");
-        block()
-    });
+    let consctl = open("/dev/consctl", libr9::OWRITE);
+    let ended = child(0, || libr9::exits("ended"));
+    collect("ended");
+    let inside = child(libr9::RFNOTEG, block);
     let outside = child(libr9::RFNOTEG, block);
+    write(&consctl, &alloc::format!("notegroup {inside}"));
+    let is_refused = consctl.write(alloc::format!("notegroup {ended}").as_bytes()).is_err();
+    expect(is_refused, "the interrupt key was given to a process that has ended");
     wait_asleep(inside);
     wait_asleep(outside);
     libr9::println!("cons: type gone and ^C");
@@ -115,6 +120,34 @@ fn check_interrupt_key() {
     write(&open(&alloc::format!("/proc/{outside}/ctl"), libr9::OWRITE), "kill");
     collect("killed");
     libr9::println!("cons: interrupt ok");
+}
+
+/// An interactive shell asks for the interrupt key by its pid and in `/dev`, which here has
+/// a file in place of `consctl`, as a window has its own.
+fn check_claim() {
+    const CLAIMS: &str = "/tmp/claims";
+    write_file(CLAIMS, b"");
+    let pid = child(libr9::RFNAMEG | libr9::RFFDG, || {
+        let bound = libr9::path_bind(CLAIMS, "/dev/consctl", libr9::MREPL);
+        bound.unwrap_or_else(|err| libr9::fail("bind", err));
+        for (fd, path) in [(0, "/dev/cons"), (1, "/dev/null"), (2, "/dev/null")] {
+            let file = open(path, if fd == 0 { libr9::OREAD } else { libr9::OWRITE });
+            file.dup_to(fd).unwrap_or_else(|err| libr9::fail(path, err));
+        }
+        libr9::exec("/boot/bin/rc", &["-i"]);
+    });
+    let mut claim = Vec::new();
+    while claim.is_empty() {
+        let is_running = libr9::process(pid).is_ok_and(|process| process.is_some());
+        expect(is_running, "the shell ended before it asked for the interrupt key");
+        libr9::sleep(1);
+        claim = read_file(CLAIMS);
+    }
+    write(&open(&alloc::format!("/proc/{pid}/ctl"), libr9::OWRITE), "kill");
+    collect("killed");
+    expect(claim == alloc::format!("notegroup {pid}").as_bytes(), "the shell asked otherwise");
+    remove_all(&[CLAIMS]);
+    libr9::println!("cons: claim ok");
 }
 
 /// `pid` and `ppid` are of the process that reads them.
