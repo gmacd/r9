@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 and T13 are under way. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 is written and reviewed, T13 written. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -165,6 +165,22 @@ it, and is not passed on. A window's `mouse` and `kbd`, with the messages, the q
 it began in. `K` without keys for the window that is left, and a `K` with those that are down for the one that comes. A window that goes, is hidden or made while buttons or keys are down. `user/wsys`: the
 two processes; without a mouse or a keyboard, or when another program has them, windows work as before; when `wsys` ends or is killed both files are free. Not menus, not text, not `cons`.
 Host tests against the slow way of drawing, with random events; a check on QEMU that a click raises a window and that a program in a window gets its keys. Stress.
+
+**T14. Text.** `lib/wintext`, a crate without system calls: the text of a window as lines that wrap, its end 256 KiB, what is typed and not yet read, the place of the
+view. It gives what changed as rectangles, so one character doesn't draw a window anew. `lib/winfs`: a window shows its text until `fb` is opened to write, and again when it is closed. `cons`: a write
+adds text, in Latin-1 from UTF-8, with a character cut in two between writes; a read waits for a line, or for anything when raw; ^D ends a read, backspace, ^U and ^W edit as the
+kernel's console does; what is typed before a program reads is kept. `consctl` with `rawon`, `rawoff` and `notegroup N`; raw ends when it is closed. While nobody has `kbd` open its characters go to `cons`. The view follows the end;
+the wheel scrolls it, unless a program has `mouse` open. ^C and Delete send their notes by `/proc/<pid>/notepg`, from a process that may wait and not from the server. `window` without a command runs `rc -i`.
+A program that prints without end must not hold up input: input is answered first, and the text taken for a frame is limited. Any bytes at all may be written to `cons`: fuzz it.
+Checks on QEMU: commands typed in a window, ^C ends `cat` and not the shell, one window moves while `cat /dev/zero` runs in another. Not selection, not `snarf`, not a scroll bar.
+
+**T15a. What menus need of `wsys`.** `new -m`: no border, no title, always on top, not the current window, centred on the cursor and inside the screen, and it has the mouse until it goes. `sweep` and `pick` as designed: one
+reader each, another button gives up with an empty read, and a flush of the read ends the sweep. The other cursor and the outline meanwhile. The starter: a process with the user's name space and environment that runs
+`winmenu N` or `textmenu N` when button 3 or 2 goes down over no program that has `mouse` open; `N` is the window's number, or nothing over the background. One menu at a time. Messages from the press on are kept for the menu, 2 s at the most, and a
+program that never comes, that dies, or that has no script leaves the mouse as it was. A border moved: button 1 and 2 are for T18, button 3 moves the window. `hidden`, a file with the names of the hidden windows.
+Host tests for each, and a test script in place of `winmenu`, which T15b writes. Not `menu`, not the real scripts.
+
+T14 and T15a both change `lib/winfs/src/server.rs`: each puts what is its own in a module of its own, and T14 merges first.
 
 ## Not in this part
 
