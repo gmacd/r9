@@ -22,6 +22,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "acme"
+version = "0.1.0"
+dependencies = [
+ "edittext",
+ "font",
+]
+
+[[package]]
 name = "anstream"
 version = "0.6.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
