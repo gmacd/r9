@@ -8,7 +8,7 @@
 	choice=`{
 		ifs='
 '
-		menu New Delete Move Hide `{cat /mnt/hidden}
+		menu New Delete Resize Move Hide `{cat /mnt/hidden}
 	}
 	switch($"choice){
 	case New
@@ -16,6 +16,12 @@
 	case Delete
 		window=`{cat /mnt/pick}
 		if(~ $#window 1) echo delete >/mnt/$window/wctl
+	case Resize
+		window=`{cat /mnt/pick}
+		if(~ $#window 1) place=`{cat /mnt/sweep}
+		if(~ $#place 4){
+			echo resize $place >/mnt/$window/wctl || menu 'Resize: '^$"status >/dev/null
+		}
 	case Move
 		cat /mnt/drag >/dev/null
 	case Hide

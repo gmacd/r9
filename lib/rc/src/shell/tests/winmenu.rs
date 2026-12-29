@@ -26,15 +26,21 @@ fn choose(hidden: &str, chosen: &str, answer: &str) -> Done {
     choose_with("", hidden, chosen, answer)
 }
 
-/// Run the script, with the functions `more`, with the list `hidden`, a user who chooses `chosen`, and questions that are
-/// answered with `answer`.  It must print no error and leave its name space as it was.
+/// Do as [`choose_with`] does, with the same answer to each question.
 #[track_caller]
 fn choose_with(more: &str, hidden: &str, chosen: &str, answer: &str) -> Done {
+    answer_each(more, hidden, chosen, [answer; 3])
+}
+
+/// Run the script, with the functions `more`, with the list `hidden`, a user who chooses `chosen`, and questions that are
+/// answered with `answers`, those to `sweep`, `pick` and `drag`.  It must print no error and leave its name space as it was.
+#[track_caller]
+fn answer_each(more: &str, hidden: &str, chosen: &str, answers: [&str; 3]) -> Done {
     let mut fake = Fake::new(&[]);
     let directories = ["/mnt/", "/mnt/3/", "/mnt/17/"].map(|path| (path, "", false));
     let texts = [("/tmp/chosen", chosen), ("/mnt/hidden", hidden)];
-    let answers = ["/mnt/sweep", "/mnt/pick", "/mnt/drag"].map(|path| (path, answer));
-    let texts = texts.into_iter().chain(answers).map(|(path, text)| (path, text, false));
+    let questions = ["/mnt/sweep", "/mnt/pick", "/mnt/drag"].into_iter().zip(answers);
+    let texts = texts.into_iter().chain(questions).map(|(path, text)| (path, text, false));
     for (path, text, is_program) in
         directories.into_iter().chain(texts).chain([("/bin/window", "", true)])
     {
@@ -55,13 +61,14 @@ fn choose_with(more: &str, hidden: &str, chosen: &str, answer: &str) -> Done {
 #[test]
 fn the_menu_has_the_hidden_windows_with_their_numbers() {
     let done = choose("3 rc\n17 two  words\n20 rc\n21 \n22 $x `{y} *\n", "", "3\n");
-    let shown = "<New><Delete><Move><Hide><3 rc><17 two  words><20 rc><21 ><22 $x `{y} *>\n";
+    let shown =
+        "<New><Delete><Resize><Move><Hide><3 rc><17 two  words><20 rc><21 ><22 $x `{y} *>\n";
     assert_eq!(done, Done { shown: shown.into(), ..Done::default() });
 }
 
 #[test]
 fn each_entry_asks_and_does_its_part() {
-    let shown = String::from("<New><Delete><Move><Hide>\n");
+    let shown = String::from("<New><Delete><Resize><Move><Hide>\n");
     let nothing = Done { shown, ..Done::default() };
     let done = choose("", "New\n", "10 20 300 400\n");
     assert_eq!(done.window, "<-r><10><20><300><400>\n");
@@ -72,9 +79,24 @@ fn each_entry_asks_and_does_its_part() {
         assert_eq!((&*done.said, &done.to[..]), (said, &["/mnt/17/wctl".to_string()][..]));
         assert_eq!(done.window, "");
     }
-    for chosen in ["New\n", "Move\n", "Delete\n", "Hide\n"] {
+    for chosen in ["New\n", "Move\n", "Delete\n", "Hide\n", "Resize\n"] {
         assert_eq!(choose("", chosen, ""), nothing, "{chosen} without an answer");
     }
+}
+
+#[test]
+fn a_resize_asks_for_the_window_and_then_for_the_place() {
+    let done = answer_each("", "", "Resize\n", ["10 20 300 400\n", "17\n", ""]);
+    assert_eq!(done.said, "<resize><10><20><300><400>\n");
+    assert_eq!(done.to, ["/mnt/17/wctl"]);
+    assert_eq!((&*done.window, &*done.shown), ("", "<New><Delete><Resize><Move><Hide>\n"));
+    for answers in [["10 20 300 400\n", "", ""], ["", "17\n", ""]] {
+        let done = answer_each("", "", "Resize\n", answers);
+        assert_eq!((&*done.said, done.to.len(), &*done.window), ("", 0, ""), "{answers:?}");
+    }
+    let refuse = "fn echo {args $* >>/tmp/said; false}\n";
+    let done = answer_each(refuse, "", "Resize\n", ["1 2 3 4\n", "17\n", ""]);
+    assert_eq!(done.shown, "<Resize: false>\n");
 }
 
 #[test]
