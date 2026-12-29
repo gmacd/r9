@@ -3,8 +3,7 @@
 //! The game has no thread for sound, so each of its frames writes a little ahead of what is
 //! being played: up to [`AHEAD_FRAMES`], and never so much that the write would wait.  So does each
 //! picture, each wait and each piece of data that is read, as some come without a frame.  What takes
-//! longer than that is heard as a gap.  A level starts with a song that is converted first, which
-//! may take longer, so before it more is written.
+//! longer than that is heard as a gap.
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
@@ -17,9 +16,6 @@ use libr9::{Error, File};
 
 /// What is played after now, in frames: 60 ms.
 const AHEAD_FRAMES: usize = 2880;
-
-/// The same while a song is converted: 160 ms, which the device has room for.
-const SONG_AHEAD_FRAMES: usize = 7680;
 
 const FRAME_LEN: usize = size_of::<Frame>();
 
@@ -89,7 +85,6 @@ unsafe extern "C" {
     fn W_LumpLength(lump: c_uint) -> c_int;
     fn W_CacheLumpNum(lump: c_int, tag: c_int) -> *const u8;
     fn W_ReleaseLumpNum(lump: c_int);
-    fn M_TempFile(name: *const c_char) -> *mut c_char;
 }
 
 struct Sound {
@@ -135,10 +130,10 @@ impl Sound {
         Ok(buffered.ok_or("audiostat makes no sense")? / FRAME_LEN)
     }
 
-    /// Write what is to be played next, until `ahead` frames wait.
-    fn update(&mut self, ahead: usize) -> Result<(), Error> {
+    /// Write what is to be played next.
+    fn update(&mut self) -> Result<(), Error> {
         let mut frames = [[0; 2]; 256];
-        let mut wanted = ahead.saturating_sub(self.waiting()?);
+        let mut wanted = AHEAD_FRAMES.saturating_sub(self.waiting()?);
         self.bytes.clear();
         while wanted > 0 {
             let some = &mut frames[..wanted.min(256)];
@@ -204,11 +199,7 @@ unsafe extern "C" fn lump_of(info: *const SoundInfo) -> c_int {
 
 /// Write what is to be played next, if there is sound.
 pub extern "C" fn update() {
-    write_ahead(AHEAD_FRAMES);
-}
-
-fn write_ahead(ahead: usize) {
-    if let Some(Err(err)) = with(|sound| sound.update(ahead)) {
+    if let Some(Err(err)) = with(Sound::update) {
         libr9::report("the sound ends", err);
         shutdown();
     }
@@ -218,18 +209,6 @@ fn write_ahead(ahead: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn doom_end_read() {
     update();
-}
-
-/// The name of the file for a song that is to be converted now.
-///
-/// # Safety
-///
-/// `name` is a C string.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn doom_song_file(name: *const c_char) -> *mut c_char {
-    write_ahead(SONG_AHEAD_FRAMES);
-    // SAFETY: the caller's.
-    unsafe { M_TempFile(name) }
 }
 
 extern "C" fn place(channel: c_int, volume: c_int, place: c_int) {

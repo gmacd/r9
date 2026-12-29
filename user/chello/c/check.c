@@ -70,6 +70,27 @@ static void check_memory(void)
 			CHECK(grown[at] == i);
 		free(grown);
 	}
+	/* A list that grows by an entry at a time, with other blocks made meanwhile, hardly moves. */
+	grown = NULL;
+	for (int i = 0, moves = 0; i < 4000; i++) {
+		unsigned char *longer = realloc(grown, (size_t)i * 24 + 24);
+
+		CHECK(longer != NULL);
+		moves += longer != grown;
+		grown = longer;
+		memset(grown + i * 24, i % 251, 24);
+		if (i % 400 == 0)
+			blocks[i / 400] = malloc(40);
+		CHECK(i < 3999 || moves < 40);
+	}
+	CHECK(realloc(grown, SIZE_MAX) == NULL && realloc(grown, SIZE_MAX / 2) == NULL);
+	for (int at = 0; at < 4000 * 24; at++)
+		CHECK(grown[at] == at / 24 % 251);
+	grown = realloc(grown, 48);
+	CHECK(grown != NULL && grown[23] == 0 && grown[47] == 1);
+	free(grown);
+	for (int i = 0; i < 10; i++)
+		free(blocks[i]);
 	grown = calloc(300, 7);
 	CHECK(grown != NULL);
 	for (int at = 0; at < 2100; at++)

@@ -27,14 +27,13 @@ const DATA_FLAGS: &[&str] = &["-DI_EndRead=doom_end_read"];
 const MUSIC: &str = "opl/opl opl/opl3 opl/opl_queue src/deh_str src/i_oplmusic src/midifile \
     src/mus2mid";
 
-/// The player's name as doomgeneric calls it, functions that Chocolate Doom has only for
-/// another system's sake, and what it calls before it converts a song: see `sound.rs`.
+/// The player's name as doomgeneric calls it, and functions that Chocolate Doom has only for
+/// another system's sake.
 const MUSIC_FLAGS: &[&str] = &[
     "-Dmusic_opl_module=DG_music_module",
     "-DM_fopen=fopen",
     "-DM_remove=remove",
     "-DI_Realloc=realloc",
-    "-DM_TempFile=doom_song_file",
     "-fno-strict-aliasing",
     "-fwrapv",
     "-w",
