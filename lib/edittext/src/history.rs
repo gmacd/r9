@@ -7,11 +7,15 @@ use alloc::vec::Vec;
 
 use crate::{Change, NoMemory};
 
+/// A text as it was at one time, for [`Text::mark_saved`](crate::Text::mark_saved).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark(u64);
+
 /// What a record counts for in the limit, besides its bytes.
 pub const RECORD: usize = size_of::<Record>();
 
 pub struct History {
-    /// The most that [`used`](History::used) may be.
+    /// The most that the bytes and the records may take.
     limit: usize,
     records: Vec<Record>,
     bytes: Vec<u8>,
@@ -19,15 +23,18 @@ pub struct History {
     done: usize,
     /// How many of the bytes are theirs.
     done_bytes: usize,
-    /// How many changes came before the first record.
-    forgotten: usize,
-    /// How many changes there were when the text was saved, unless they can't come back.
-    saved: Option<usize>,
+    /// The text before the first record.
+    oldest: Mark,
+    /// The text made last.  Each has a number of its own, which never comes again.
+    newest: Mark,
+    saved: Mark,
     group: Group,
 }
 
 struct Record {
     change: Change,
+    /// The text after it.
+    after: Mark,
     /// It is the first of its group.
     is_first: bool,
 }
@@ -60,8 +67,9 @@ impl History {
             bytes: Vec::new(),
             done: 0,
             done_bytes: 0,
-            forgotten: 0,
-            saved: Some(0),
+            oldest: Mark(0),
+            newest: Mark(0),
+            saved: Mark(0),
             group: Group::New,
         }
     }
@@ -70,20 +78,48 @@ impl History {
         self.group = Group::New;
     }
 
-    pub fn mark_saved(&mut self) {
-        self.end_group();
-        self.saved = Some(self.forgotten + self.done);
+    /// Whether the next change goes to a group that can be undone so far.
+    pub fn is_open(&self) -> bool {
+        matches!(self.group, Group::Open(_))
+    }
+
+    /// Whether the group is too large to be undone.
+    pub fn is_lost(&self) -> bool {
+        self.group == Group::Lost
+    }
+
+    /// The text as it is.
+    pub fn now(&self) -> Mark {
+        self.records[..self.done].last().map_or(self.oldest, |record| record.after)
+    }
+
+    pub fn mark_saved(&mut self, mark: Mark) {
+        self.saved = mark;
     }
 
     pub fn is_saved(&self) -> bool {
-        self.saved == Some(self.forgotten + self.done)
+        self.saved == self.now()
     }
 
-    /// How to make room for a change with `len` bytes.  When there is too little, a quarter
+    /// Forget what could be redone.
+    pub fn drop_undone(&mut self) {
+        self.records.truncate(self.done);
+        self.bytes.truncate(self.done_bytes);
+    }
+
+    /// Whether `change` only puts in more just after what its group put in last, and so belongs
+    /// to the same record.
+    fn is_joined(&self, change: Change) -> bool {
+        let last = self.records[..self.done].last().filter(|_| self.is_open());
+        change.old == 0 && last.is_some_and(|last| last.change.range().end == change.at)
+    }
+
+    /// How to make room for `change`.  When there is too little, a quarter
     /// of the limit is made free, so that this is seldom.  The open group stays whole.
-    fn plan(&self, len: usize) -> Plan {
-        let mut plan = Plan { records: 0, bytes: 0, is_kept: self.group != Group::Lost };
-        let all = (self.done_bytes + self.done * RECORD).saturating_add(len + RECORD);
+    fn plan(&self, change: Change) -> Plan {
+        let mut plan = Plan { records: 0, bytes: 0, is_kept: !self.is_lost() };
+        let more = change.len() + if self.is_joined(change) { 0 } else { RECORD };
+        let all = self.done_bytes + self.done * RECORD + more;
         if all <= self.limit {
             return plan;
         }
@@ -99,11 +135,11 @@ impl History {
         plan
     }
 
-    /// Make room for a change with `len` bytes, so that [`add`](History::add) works.
-    pub fn reserve(&mut self, len: usize) -> Result<(), NoMemory> {
-        let plan = self.plan(len);
+    /// Make room for `change`, so that [`add`](History::add) works.
+    pub fn reserve(&mut self, change: Change) -> Result<(), NoMemory> {
+        let plan = self.plan(change);
         if plan.is_kept {
-            let bytes = self.done_bytes - plan.bytes + len;
+            let bytes = self.done_bytes - plan.bytes + change.len();
             self.bytes.try_reserve(bytes.saturating_sub(self.bytes.len()))?;
             let records = self.done - plan.records + 1;
             self.records.try_reserve(records.saturating_sub(self.records.len()))?;
@@ -113,23 +149,22 @@ impl History {
 
     /// Add a change that has been given room, which takes out `old` and puts in `new`.
     pub fn add(&mut self, change: Change, old: [&[u8]; 2], new: &[u8]) {
-        let plan = self.plan(change.len());
-        if self.saved.is_some_and(|saved| saved > self.forgotten + self.done) {
-            self.saved = None;
-        }
-        self.records.truncate(self.done);
-        self.bytes.truncate(self.done_bytes);
+        let plan = self.plan(change);
+        let is_joined = self.is_joined(change);
+        self.newest.0 += 1;
+        let after = self.newest;
+        self.drop_undone();
         if !plan.is_kept {
             self.records.clear();
             self.bytes.clear();
-            self.forgotten += self.done + 1;
+            self.oldest = after;
             (self.done, self.done_bytes) = (0, 0);
             self.group = Group::Lost;
             return;
         }
-        self.records.drain(..plan.records);
+        self.oldest =
+            self.records.drain(..plan.records).next_back().map_or(self.oldest, |last| last.after);
         self.bytes.drain(..plan.bytes);
-        self.forgotten += plan.records;
         let is_first = match &mut self.group {
             Group::Open(first) => {
                 *first -= plan.records;
@@ -144,10 +179,11 @@ impl History {
             self.bytes.extend_from_slice(bytes);
         }
         match self.records.last_mut() {
-            Some(last) if !is_first && change.old == 0 && change.at == last.change.range().end => {
+            Some(last) if is_joined => {
                 last.change.new += change.new;
+                last.after = after;
             }
-            _ => self.records.push(Record { change, is_first }),
+            _ => self.records.push(Record { change, after, is_first }),
         }
         self.done = self.records.len();
         self.done_bytes = self.bytes.len();
@@ -167,7 +203,6 @@ impl History {
     /// Undo the last record that is done, or with `is_redo` do the one after it again:
     /// the change this makes, and the bytes it puts in.
     pub fn step(&mut self, is_redo: bool) -> (Change, &[u8]) {
-        self.end_group();
         if is_redo {
             let change = self.records[self.done].change;
             self.done += 1;

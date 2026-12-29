@@ -11,7 +11,7 @@ use std::vec::Vec;
 use regexp::Regexp;
 
 use crate::testalloc::with_allocations;
-use crate::{Change, NoMemory, Place, RECORD, Text};
+use crate::{Change, NoMemory, RECORD, Text};
 
 /// A limit that no test comes to but those about it.
 const LARGE: usize = 1 << 26;
@@ -100,6 +100,8 @@ struct Model {
     states: Vec<State>,
     now: usize,
     is_open: bool,
+    /// The open group is too large for the history.
+    is_lost: bool,
     changes: usize,
     saved: usize,
 }
@@ -107,11 +109,15 @@ struct Model {
 impl Model {
     fn new(bytes: Vec<u8>) -> Model {
         let states = vec![State { bytes, change: 0 }];
-        Model { states, now: 0, is_open: false, changes: 0, saved: 0 }
+        Model { states, now: 0, is_open: false, is_lost: false, changes: 0, saved: 0 }
     }
 
     fn bytes(&self) -> &[u8] {
         &self.states[self.now].bytes
+    }
+
+    fn end_group(&mut self) {
+        (self.is_open, self.is_lost) = (false, false);
     }
 
     fn change(&mut self, range: Range<usize>, new: &[u8]) {
@@ -137,6 +143,7 @@ fn compare(text: &Text, model: &Model, random: &mut Random) {
     assert_eq!(all(text), bytes);
     assert_eq!(text.len(), bytes.len());
     assert_eq!(text.is_changed(), model.states[model.now].change != model.saved);
+    assert_eq!(text.can_redo(), model.now + 1 < model.states.len());
     let starts = starts(bytes);
     let lines: Vec<&[u8]> = bytes.split_inclusive(|&byte| byte == b'\n').collect();
     let is_ended = bytes.last().is_none_or(|&byte| byte == b'\n');
@@ -187,22 +194,38 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
     let mut model = Model::new(bytes);
     let mut near = 0;
     let mut undos = 0;
+    let mut marks = Vec::new();
     for _ in 0..steps {
         let memory = if random.below(4) == 0 { random.below(3) } else { usize::MAX };
         let old = model.bytes().to_vec();
         match random.below(16) {
             0 => {
                 text.end_group();
-                model.is_open = false;
+                model.end_group();
             }
             1 => {
-                text.mark_saved();
-                model.is_open = false;
-                model.saved = model.states[model.now].change;
+                marks.push((text.mark(), model.states[model.now].change));
+                model.end_group();
+            }
+            7 if !marks.is_empty() => {
+                let (mark, change) = marks[random.below(marks.len())];
+                text.mark_saved(mark);
+                model.saved = change;
+            }
+            8 => {
+                let is_done = with_allocations(0, || text.take_back(|_| ()));
+                assert_eq!(is_done.is_some(), model.is_open && !model.is_lost);
+                if let Some(range) = is_done {
+                    model.now -= 1;
+                    model.states.truncate(model.now + 1);
+                    only_changed(&old, model.bytes(), range);
+                }
+                model.end_group();
             }
             2..6 => {
                 let is_redo = random.below(3) == 0;
                 let mut changes = Vec::with_capacity(steps);
+                model.end_group();
                 let can = if is_redo { text.can_redo() } else { text.can_undo() };
                 let done = with_allocations(0, || {
                     let each = |change| changes.push(change);
@@ -220,7 +243,6 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
                     Some(range) => {
                         assert!(can);
                         model.now = if is_redo { model.now + 1 } else { model.now - 1 };
-                        model.is_open = false;
                         only_changed(&old, model.bytes(), range);
                         let len = changes
                             .iter()
@@ -236,7 +258,7 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
                 assert_eq!(text.bytes(from..to), &old[from..to.max(from)]);
             }
             action => {
-                let at = if action < 11 { near } else { random.below(old.len() + 3) };
+                let at = if action < 12 { near } else { random.below(old.len() + 3) };
                 let most = if random.below(8) == 0 { old.len() + 1 } else { 4 };
                 let count = if random.below(2) == 0 { 0 } else { random.below(most) };
                 let most = if random.below(16) == 0 { parts + 1 } else { 4 };
@@ -246,12 +268,15 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
                 let end = text.floor(at + count).max(start);
                 match with_allocations(memory, || text.change(at..at + count, &new)) {
                     Err(NoMemory) => assert!(memory < 3),
-                    Ok(change) => {
+                    Ok(changed) => {
+                        let change = changed.change;
                         assert_eq!((change.at, change.old), (start, end - start));
                         assert_eq!(change.new, new.len());
                         near = change.range().end;
                         if change.old + change.new > 0 {
                             model.change(start..end, &new);
+                            model.is_lost |= !changed.is_undoable;
+                            assert_eq!(text.can_undo(), !model.is_lost);
                         }
                     }
                 }
@@ -306,7 +331,6 @@ fn an_empty_text_has_one_line() {
     assert_eq!((text.after_chars(0), text.after_chars(1)), (Some(0), None));
     assert_eq!((text.next(0), text.previous(0), text.char_at(0)), (0, 0, None));
     assert_eq!(text.double_click(0), 0..0);
-    assert_eq!(text.place_at(0), Place { name: 0..0, address: None });
     assert_eq!(text.find_literal(b"a", 0), None);
     assert!(text.find(&Regexp::new("a*").unwrap(), 0).unwrap().range().is_empty());
     assert_eq!(text.undo(|_| ()), None);
@@ -327,10 +351,12 @@ fn a_last_newline_begins_an_empty_line() {
 #[test]
 fn a_place_inside_a_character_is_its_start() {
     let mut text = text("aéb");
-    assert_eq!(text.change(2..3, b"x"), Ok(Change { at: 1, old: 2, new: 1 }));
+    let change = text.change(2..3, b"x").unwrap().change;
+    assert_eq!(change, Change { at: 1, old: 2, new: 1 });
     assert_eq!(all(&text), b"axb");
     text.undo(|_| ());
-    assert_eq!(text.change(2..2, b"y"), Ok(Change { at: 1, old: 0, new: 1 }));
+    let change = text.change(2..2, b"y").unwrap().change;
+    assert_eq!(change, Change { at: 1, old: 0, new: 1 });
     assert_eq!(all(&text), "ayéb".as_bytes());
 }
 
@@ -410,12 +436,106 @@ fn a_text_is_changed_until_it_is_as_saved() {
     expect(true, |text| assert!(text.change(1..1, b"b").is_ok()));
     expect(false, |text| assert!(text.undo(|_| ()).is_some()));
     expect(true, |text| assert!(text.redo(|_| ()).is_some()));
-    expect(false, Text::mark_saved);
+    expect(false, |text| {
+        let mark = text.mark();
+        text.mark_saved(mark);
+    });
     expect(true, |text| assert!(text.change(2..2, b"c").is_ok()));
     expect(false, |text| assert!(text.undo(|_| ()).is_some()));
     expect(true, |text| assert!(text.undo(|_| ()).is_some()));
     expect(true, |text| assert!(text.change(1..1, b"b").is_ok()));
     expect(true, |text| assert!(text.undo(|_| ()).is_some()));
+}
+
+#[test]
+fn a_mark_is_of_the_text_it_was_taken_from() {
+    let mut text = text("one");
+    text.change(3..3, b" two").unwrap();
+    let mark = text.mark();
+    text.change(7..7, b" three").unwrap();
+    text.mark_saved(mark);
+    assert!(text.is_changed());
+    text.undo(|_| ());
+    assert_eq!((all(&text), text.is_changed()), (b"one two".to_vec(), false));
+    text.undo(|_| ());
+    text.change(3..3, b" 2").unwrap();
+    text.mark_saved(mark);
+    assert!(text.is_changed());
+}
+
+#[test]
+fn a_mark_outlives_its_history_but_not_its_text() {
+    let mut text = Text::new(b"start".to_vec(), RECORD + 1).unwrap();
+    text.change(0..0, b"x").unwrap();
+    let mark = text.mark();
+    text.mark_saved(mark);
+    assert!(!text.change(0..0, b"yy").unwrap().is_undoable);
+    assert!(text.is_changed() && !text.can_undo());
+    text.change(0..2, b"").unwrap();
+    assert!(text.is_changed());
+}
+
+#[test]
+fn undo_that_finds_nothing_ends_the_group() {
+    let mut text = text("");
+    text.change(0..0, b"a").unwrap();
+    assert_eq!(text.redo(|_| ()), None);
+    text.change(1..1, b"b").unwrap();
+    text.undo(|_| ());
+    assert_eq!(all(&text), b"a");
+    let mut text = Text::new(Vec::new(), RECORD + 1).unwrap();
+    text.change(0..0, b"too long").unwrap();
+    assert_eq!(text.undo(|_| ()), None);
+    assert!(text.change(0..0, b"b").unwrap().is_undoable);
+}
+
+#[test]
+fn a_group_that_fails_is_taken_back() {
+    let mut text = text([b'.'; 100]);
+    text.change(0..1, b"a").unwrap();
+    text.end_group();
+    let mark = text.mark();
+    text.mark_saved(mark);
+    assert_eq!(text.take_back(|_| ()), None);
+    let old = all(&text);
+    text.change(0..1, b"1").unwrap();
+    assert_eq!(with_allocations(0, || text.change(50..51, &[b'2'; 500])), Err(NoMemory));
+    let mut changes = Vec::new();
+    assert_eq!(text.take_back(|change| changes.push(change)), Some(0..1));
+    assert_eq!(changes, [Change { at: 0, old: 1, new: 1 }]);
+    assert_eq!(all(&text), old);
+    assert!(!text.can_redo() && text.can_undo() && !text.is_changed());
+}
+
+#[test]
+fn a_full_history_keeps_three_quarters() {
+    let mut text = Text::new(Vec::new(), 100 * (RECORD + 1)).unwrap();
+    for _ in 0..101 {
+        assert!(text.change(0..0, b"a").unwrap().is_undoable);
+        text.end_group();
+    }
+    let undos = core::iter::from_fn(|| text.undo(|_| ())).count();
+    assert_eq!(undos, 75);
+}
+
+#[test]
+fn typed_characters_are_one_record() {
+    let mut text = Text::new(Vec::new(), RECORD + 100).unwrap();
+    for at in 0..100 {
+        assert!(text.change(at..at, b"a").unwrap().is_undoable);
+    }
+    assert!(!text.change(100..100, b"a").unwrap().is_undoable);
+}
+
+#[test]
+fn the_gap_moves_the_shorter_way() {
+    for (gap, moved) in [(5, 5), (20, 10), (49, 10), (51, 90), (80, 90), (95, 95)] {
+        let mut text = text([b'a'; 100]);
+        text.change(gap - 1..gap, b"b").unwrap();
+        assert_eq!(text.slices(0..100)[0].len(), gap);
+        assert_eq!(text.bytes(10..90).len(), 80);
+        assert_eq!(text.slices(0..100)[0].len(), moved);
+    }
 }
 
 #[test]
@@ -451,6 +571,8 @@ fn a_range_keeps_its_text() {
     assert_eq!(put_in.adjust(10..12), 13..15);
     assert_eq!(put_in.adjust(8..10), 8..10);
     assert_eq!(put_in.adjust(11..11), 14..14);
+    assert_eq!(put_in.adjust(5..usize::MAX), 5..usize::MAX);
+    assert_eq!(put_in.adjust(usize::MAX..usize::MAX), usize::MAX..usize::MAX);
 }
 
 #[test]
@@ -501,6 +623,41 @@ fn searching_goes_round_the_end() {
     assert!(text.find(&Regexp::new("fox").unwrap(), 3).is_none());
 }
 
+#[test]
+fn literal_searches_are_those_of_a_slow_one() {
+    let mut random = Random::new(7);
+    for _ in 0..rounds(3000, 30) {
+        let parts = random.below(60);
+        let bytes: Vec<u8> = random.bytes(parts);
+        let mut text = text(&bytes);
+        let starts = starts(&bytes);
+        let mut place = || starts[random.below(starts.len())];
+        let (from, start, end) = (place(), place(), place());
+        let range = start..end.max(start);
+        let wanted = &bytes[range.clone()];
+        let search = |from: usize| {
+            let mut found = (from..bytes.len()).map(|at| at..at + wanted.len());
+            found.find(|found| {
+                let is_place = |at| starts.binary_search(at).is_ok();
+                bytes.get(found.clone()) == Some(wanted)
+                    && [found.start, found.end].iter().all(is_place)
+            })
+        };
+        let slow = |from| if wanted.is_empty() { None } else { search(from).or_else(|| search(0)) };
+        assert_eq!(text.find_literal(wanted, from), slow(from));
+        assert_eq!(text.find_again(range.clone()), slow(range.end));
+    }
+}
+
+#[test]
+fn text_is_found_again() {
+    let mut text = text("ab ab  ab");
+    assert_eq!(text.find_again(0..2), Some(3..5));
+    assert_eq!(text.find_again(7..9), Some(0..2));
+    assert_eq!(text.find_again(5..8), Some(5..8));
+    assert_eq!(text.find_again(2..2), None);
+}
+
 /// Expect the click at `|` in `marked` to give the text `wanted`.
 fn clicked(find: fn(&Text, usize) -> Range<usize>, marked: &str, wanted: &str) {
     let at = marked.find('|').unwrap();
@@ -535,6 +692,12 @@ fn a_double_click_selects() {
         ("a |one b", "one"),
         ("a one| b", "one"),
         ("a né|e b", "née"),
+        ("don'|t say 'x'", "t"),
+        ("don|'t say 'x'", "don"),
+        ("'|don't' say", "don't"),
+        ("'don't|' say", "don't"),
+        ("x 'y'|", "x 'y'"),
+        ("r\"|a\"", "a"),
         ("a + | b", ""),
     ];
     for (marked, wanted) in cases {
@@ -553,44 +716,6 @@ fn a_click_of_button_2_finds_a_name() {
     ];
     for (marked, wanted) in cases {
         clicked(Text::name_at, marked, wanted);
-    }
-}
-
-#[test]
-fn a_click_of_button_3_finds_a_place() {
-    let cases = [
-        ("see fi|le.c:27 now", "file.c", Some("27")),
-        ("see file.c|:27 now", "file.c", Some("27")),
-        ("see file.c:|27 now", "file.c", Some("27")),
-        ("see file.c:27| now", "file.c", Some("27")),
-        ("fi|le.c:27:5: error", "file.c", Some("27")),
-        ("file.c:2|7:5: error", "file.c", Some("27")),
-        ("file.c:27:|5: error", "file.c", Some("27")),
-        ("file.c:27:5: er|ror", "error", None),
-        ("file.c:27:th|e line", "the", None),
-        ("fi|le.c:27.", "file.c", Some("27")),
-        ("a.c:/int m|ain/ x", "a.c", Some("/int main/")),
-        ("a.c:/a\\/b|/+3,$ x", "a.c", Some("/a\\/b/+3,$")),
-        ("a|.c:#12,#15", "a.c", Some("#12,#15")),
-        ("a|.c:27, and", "a.c", Some("27")),
-        ("a|.c:-/x/ y", "a.c", Some("-/x/")),
-        (":1|27", "", Some("127")),
-        ("|:127", "", Some("127")),
-        ("Put :/ma|in Get", "", Some("/main")),
-        ("a:/usr/b|in", "/usr/bin", None),
-        ("|a:/usr/bin", "a", None),
-        ("ma|in: x", "main", None),
-        ("http|://a.b/c", "http", None),
-        ("one a:1\nt|wo", "two", None),
-        ("a , | b", "", None),
-    ];
-    for (marked, name, address) in cases {
-        let at = marked.find('|').unwrap();
-        let text = text(format!("{}{}", &marked[..at], &marked[at + 1..]));
-        let place = text.place_at(at);
-        let get = |range| std::string::String::from_utf8(text.slices(range).concat()).unwrap();
-        assert_eq!(get(place.name), name, "{marked}");
-        assert_eq!(place.address.map(get).as_deref(), address, "{marked}");
     }
 }
 
@@ -643,6 +768,11 @@ fn speed() {
     });
     time("search for a string that isn't there", 5, |_| {
         assert_eq!(text.find_literal(b"dodo", 100), None);
+    });
+    let wanted = [&[b' '; 50_000][..], b"y"].concat();
+    let mut blanks = Text::new(vec![b' '; 4_000_000], 0).unwrap();
+    time("search 4 MB of blanks for 50,000 and a letter", 5, |_| {
+        assert_eq!(blanks.find_literal(&wanted, 0), None);
     });
     let regexp = Regexp::new("dodo").unwrap();
     time("search for an expression that isn't there", 3, |_| {

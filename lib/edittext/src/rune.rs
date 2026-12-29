@@ -3,22 +3,10 @@
 //! A byte that begins a rune is never inside another, so whether a character starts at
 //! an offset is seen from the three bytes on either side.
 
+use regexp::decode;
+
 /// The most bytes in a character.
 pub const LONGEST: usize = 4;
-
-/// The first character of `bytes` and its length.  A byte that is no part of a rune is
-/// [`char::REPLACEMENT_CHARACTER`] with the length 1.
-pub fn decode(bytes: &[u8]) -> Option<(char, usize)> {
-    let first = *bytes.first()?;
-    let len = match first {
-        0x00..=0x7f => return Some((char::from(first), 1)),
-        0x80..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xff => LONGEST,
-    };
-    let rune = bytes.get(..len).and_then(|bytes| core::str::from_utf8(bytes).ok()?.chars().next());
-    Some(rune.map_or((char::REPLACEMENT_CHARACTER, 1), |rune| (rune, len)))
-}
 
 /// Where the character starts that has the offset `at` inside it, or `at` when none has.
 pub fn floor(bytes: &[u8], at: usize) -> usize {
