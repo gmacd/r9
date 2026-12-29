@@ -140,7 +140,7 @@ fn open_sources(device: &Device, left_out: &[u8]) -> Result<Vec<Source>, Failure
             Err(err) if Device::is_gone(&device.name) => return Err(err.into()),
             Err(err) => {
                 let number = interface.number;
-                libr9::report(&format!("{} interface {number}", device.name), err.clone());
+                libr9::report(&format!("{} interface {number}", device.name), err);
                 failure = Some(Failure { err, interface: Some(number), since: None });
             }
         }

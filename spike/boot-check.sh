@@ -129,6 +129,8 @@ cr=$(printf '\r')
 plug_as_told() {
     while IFS= read -r line; do
         line=${line%"$cr"}
+        # The shell's prompt comes first when the command was typed before it.
+        line=${line#"% "}
         case "$line" in
         "usb: unplug "*) echo "device_del kbd" >&4 ;;
         "usb: plug "*full*) echo "device_add usb-kbd,id=kbd,usb_version=1" >&4 ;;
