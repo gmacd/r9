@@ -46,6 +46,10 @@ pub struct Window {
     pub body: Pane,
     pub area: Rect,
     is_marked: bool,
+    /// Whether the text is to be saved, whatever name the window gets.
+    pub is_kept: bool,
+    /// The name that it was opened or saved with last.
+    file: Vec<u8>,
 }
 
 pub struct Column {
@@ -71,6 +75,8 @@ pub struct Desk {
     /// What changed since the last picture, and in it: the picture that is drawn in is two old.
     damage: Damage,
     last_damage: Damage,
+    /// What is said over the end of the tag at the top.
+    pub notice: Option<Pane>,
 }
 
 /// What has a box.
@@ -97,12 +103,21 @@ impl Window {
         tag.set_fixed(name.len());
         let history = bytes.len().saturating_mul(TEXTS).saturating_add(BODY_HISTORY);
         let body = Pane::new(bytes, BODY, history)?;
-        Ok(Window { id, tag, body, area: Rect::default(), is_marked: false })
+        let (area, is_kept) = (Rect::default(), tag::is_kept(name));
+        let file = copied([name, b""])?;
+        Ok(Window { id, tag, body, area, is_marked: false, is_kept, file })
+    }
+
+    /// Take the name that the window has for that of its text.  Without memory for it the text
+    /// has none.
+    pub fn keep_name(&mut self) {
+        let end = tag::name_end(&self.tag);
+        self.file = copied(self.tag.text().slices(0..end)).unwrap_or_default();
     }
 
     /// Whether there are changes that would be lost with the window.
     pub fn is_unsaved(&self) -> bool {
-        tag::is_unsaved(&self.tag, self.body.text())
+        self.is_kept && self.body.text().is_changed()
     }
 
     /// Be in `area`, with the first `head` rows of it for the tag and its rule.
@@ -201,6 +216,7 @@ impl Desk {
             is_loose: true,
             damage: Damage::default(),
             last_damage: Damage::default(),
+            notice: None,
         })
     }
 
@@ -418,7 +434,10 @@ impl Desk {
 
     /// Write what the editor writes in the tags of windows.
     pub fn repair_tags(&mut self) -> Result<(), NoMemory> {
-        let repaired = self.windows_mut().map(|w| tag::repair(&mut w.tag, w.body.text()));
+        let repaired = self.windows_mut().map(|window| {
+            let file = window.is_kept.then_some(&window.file[..]);
+            tag::repair(&mut window.tag, window.body.text(), file)
+        });
         repaired.fold(Ok(()), Result::and)
     }
 
@@ -483,6 +502,23 @@ impl Desk {
         }
     }
 
+    /// Say `text` over the end of the tag at the top, or nothing more when it is empty.
+    pub fn set_notice(&mut self, text: &str) -> Result<(), NoMemory> {
+        if let Some(notice) = self.notice.take() {
+            self.damage.add(notice.area());
+        }
+        if !text.is_empty() {
+            let mut notice = Pane::new(copied([b" ", text.as_bytes()])?, look::NOTICE, 0)?;
+            let Rect { right, .. } = self.screen();
+            let left = right - ((text.chars().count() + 2) * WIDTH) as i32;
+            notice.fit(Rect { left, top: 0, right, bottom: ROW }.and(&self.screen()))?;
+            notice.update();
+            self.damage.add(notice.area());
+            self.notice = Some(notice);
+        }
+        Ok(())
+    }
+
     /// Draw what changed in the last two pictures, this one and the one before, and return what
     /// changed in this one.  When that is nothing, nothing is drawn.
     pub fn draw(&mut self, surface: &mut impl Surface) -> Damage {
@@ -508,6 +544,9 @@ impl Desk {
             look::draw_blank(self.under_head(), &part, surface);
         }
         self.columns.iter().for_each(|column| column.draw(&part, surface));
+        if let Some(notice) = &self.notice {
+            draw_pane(notice, &part, surface);
+        }
     }
 
     /// The areas of all parts, some of which are empty, and the texts of those that have one.

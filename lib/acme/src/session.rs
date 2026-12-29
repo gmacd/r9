@@ -23,21 +23,42 @@
 //! # Saving
 //!
 //! `Put` writes a new file beside the old, which then takes its place, so that the old one is
-//! whole until the new one is.  Where the server of the file has no way to do so, the file is
-//! written in place, and a message says so.  All other errors leave the old file as it is.
+//! whole until the new one is.  Where that can't be done, as the server doesn't let it or the
+//! path is bound to a file elsewhere, the file is written in place, and a message says so.
+//! What can go wrong, and what is there then:
 //!
-//! A file is only written over when it is as this window read or wrote it last.  Any other
-//! needs a second `Put`, and a third if it has changed again in between.
+//! - Most errors leave the old file as it is.
+//! - A write in place that breaks off leaves a damaged file, and the whole text is only in the
+//!   window.
+//! - The new file takes the place of the old one in two steps.  If the second fails, and what
+//!   takes back the first does too, no file has the name: the old one has [`ASIDE`] at the end of
+//!   its name and the new one [`BESIDE`].  The next `Put` or `Get` tries to give the old one its
+//!   name back.
+//!
+//! The message says which of them it is, and the text counts as unsaved.
+//!
+//! A file is only written over when it is as this window read or wrote it last, which is looked
+//! at before the new one is written and after that.  Any other needs a second `Put`, and a third
+//! if it has changed again in between.
 //!
 //! Only a `Put` to the name that the window has makes the text saved, and only a `Get` from
 //! there.
+//!
+//! # What takes long
+//!
+//! All of this is done before the next message is taken.  Before a file of [`LONG`] bytes or
+//! more is read or written, a word on the screen says so.  A server that doesn't answer holds up
+//! the whole editor, and is not told of.
+//!
+//! Only files are opened: to read a device, such as the console, would take what is meant for
+//! others.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use command::{Error as Reason, OwnedStat};
+use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
 use input::{Key, Pointer};
 
 use crate::editor::{Editor, Error, Piece, Side, Task, TextId, WindowId};
@@ -52,11 +73,21 @@ const PERMISSIONS: u32 = 0o777;
 /// What the name of a new file has at its end until it takes the place of the old.
 const BESIDE: &str = ".~new";
 
-/// The errors of a server that can't put a file in the place of another, or of a directory
-/// that takes no new ones.  A full or broken disk has others, and there a write in place could
-/// lose both texts.
-const REFUSALS: [&str; 6] = [
-    ELSEWHERE,
+/// What the name of an old file has at its end while the new one takes its place.
+const ASIDE: &str = ".~old";
+
+/// The bytes of a file that may take long to read or write.
+const LONG: usize = 128 << 10;
+
+/// The devices whose files are read as texts: what is mounted, the files of the kernel's own, the
+/// environment and the processes.
+const READABLE: [u8; 4] = *b"Mrep";
+
+/// The errors for a file that can't take the place of another, or of a directory that takes no
+/// new ones.  A full or broken disk has others, and there a write in place could lose both texts.
+const REFUSALS: [&str; 7] = [
+    ERR_BOUND,
+    ERR_ELSEWHERE,
     "permission denied",
     "unsupported",
     "mounted directory forbids creation",
@@ -64,23 +95,26 @@ const REFUSALS: [&str; 6] = [
     "name too long",
 ];
 
-/// The error for a new file that isn't where the old one is, as in a directory that has several
-/// bound to it.
-const ELSEWHERE: &str = "new files go to another directory";
-
 /// The files, as the system calls reach them by their paths.
 pub trait Files {
+    /// Show what has changed in the editor, before something that takes long.
+    fn show(&mut self, editor: &mut Editor);
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason>;
-    /// What is in a directory, in any order.
-    fn list(&mut self, path: &str) -> Result<Vec<OwnedStat>, Reason>;
+    /// Give `each` the name of everything in a directory, and whether it is one.
+    fn list(
+        &mut self,
+        path: &str,
+        each: &mut dyn FnMut(&str, bool) -> Result<(), Reason>,
+    ) -> Result<(), Reason>;
     /// Find out whether a file that is there may be written.
     fn check_writable(&mut self, path: &str) -> Result<(), Reason>;
     /// Make a file with these permissions, or empty the one that is there, and write the
     /// pieces to it, one after the other.
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason>;
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason>;
-    /// Put the file `new` in the place of `path`, both in one directory.
+    /// Put the file `new` in the place of `path`, both in one directory.  It is [`ERR_BOUND`] or
+    /// [`ERR_ELSEWHERE`], and nothing is changed, when their paths don't lead there.
     fn replace(&mut self, path: &str, new: &str) -> Result<(), Reason>;
     fn remove(&mut self, path: &str) -> Result<(), Reason>;
 }
@@ -126,6 +160,22 @@ enum Saved {
     Replaced,
     /// It was written in place, for want of a way to replace it.
     InPlace(Reason),
+}
+
+/// What is left of a file that was not saved.
+enum Unsaved {
+    /// All that was there.
+    Whole(Reason),
+    /// A part of the text, in place of the old.
+    Damaged(Reason),
+    /// Maybe nothing of its name.
+    Aside(Reason),
+}
+
+impl From<Reason> for Unsaved {
+    fn from(why: Reason) -> Unsaved {
+        Unsaved::Whole(why)
+    }
 }
 
 /// The editor, and what it knows of the files in it.
@@ -270,10 +320,12 @@ impl Session {
             }
         }
         let stat = stat(path, files).map_err(with(path))?;
-        let bytes = stat.as_ref().map_or(Ok(Vec::new()), |stat| load(path, stat, files));
+        let bytes = stat.as_ref().map_or(Ok(Vec::new()), |stat| self.load(path, stat, files));
         let bytes = bytes.map_err(with(path))?;
         let name = name(path, stat.as_ref());
         let id = self.editor.open(name.as_bytes(), bytes, Side::Active).map_err(with(path))?;
+        let is_kept = !stat.as_ref().is_some_and(OwnedStat::is_dir);
+        self.editor.set_kept(id, is_kept).map_err(with(path))?;
         if let Some(stat) = &stat {
             self.know(id, path, stat);
         }
@@ -292,17 +344,54 @@ impl Session {
         let path = path.map_err(with("Get"))?;
         self.editor.check_saved(id).map_err(with(&path))?;
         let stat = files.stat(&path).map_err(with(&path))?;
-        let bytes = load(&path, &stat, files).map_err(with(&path))?;
+        let bytes = self.load(&path, &stat, files).map_err(with(&path))?;
         self.put_in(id, &bytes).map_err(with(&path))?;
         let is_own = own.is_ok_and(|own| own == path);
-        let mark = self.editor.mark(id).map_err(with(&path))?;
-        self.editor.mark_saved(id, is_own.then_some(mark)).map_err(with(&path))?;
-        self.know(id, &path, &stat);
         let name = name(&path, Some(&stat));
         if from.is_none() && self.editor.name(id) != Ok(name.as_bytes()) {
             self.editor.set_name(id, name.as_bytes()).map_err(with(&path))?;
         }
+        if is_own {
+            self.editor.set_kept(id, !stat.is_dir()).map_err(with(&path))?;
+        }
+        let mark = self.editor.mark(id).map_err(with(&path))?;
+        self.editor.mark_saved(id, is_own.then_some(mark)).map_err(with(&path))?;
+        self.know(id, &path, &stat);
         Ok(())
+    }
+
+    /// What a window for the file `path` has in its body.
+    fn load(
+        &mut self,
+        path: &str,
+        stat: &OwnedStat,
+        files: &mut impl Files,
+    ) -> Result<Vec<u8>, Reason> {
+        if stat.is_dir() {
+            let mut listing = Listing::default();
+            files.list(path, &mut |name, is_dir| listing.add(name, is_dir))?;
+            return listing.text();
+        }
+        if !READABLE.iter().any(|&letter| stat.ty == letter.into()) {
+            return Err("is a device, and only files can be opened".into());
+        }
+        self.with_notice("Get", stat.length as usize, files, |_, files| files.read(path))
+    }
+
+    /// Do `work` on `len` bytes, and have `word` on the screen meanwhile if that may take long.
+    fn with_notice<F: Files, T>(
+        &mut self,
+        word: &str,
+        len: usize,
+        files: &mut F,
+        work: impl FnOnce(&mut Session, &mut F) -> T,
+    ) -> T {
+        if len >= LONG && self.editor.set_notice(word).is_ok() {
+            files.show(&mut self.editor);
+        }
+        let result = work(self, files);
+        let _ = self.editor.set_notice("");
+        result
     }
 
     /// Have `bytes` be the body of a window, by one change of the lines that differ.
@@ -338,22 +427,109 @@ impl Session {
         }
         let is_own = own.is_ok_and(|own| own == path);
         let mark = self.editor.mark(id).map_err(with(&path))?;
-        let text = self.editor.text(TextId::Body(id)).map_err(with(&path))?;
-        let result = save(&path, old.as_ref(), text.slices(0..text.len()), files);
-        if matches!(result, Err((_, false))) {
-            return result.map(drop).map_err(|(why, _)| with(&path)(why));
+        let len = self.editor.text(TextId::Body(id)).map_err(with(&path))?.len();
+        let result = self.with_notice("Put", len, files, |session, files| {
+            session.save(id, &path, old.as_ref(), files)
+        });
+        if let Err(Unsaved::Whole(why)) = result {
+            return Err(with(&path)(why));
         }
         if let Ok(stat) = files.stat(&path) {
             self.know(id, &path, &stat);
         }
         if is_own {
             let mark = result.is_ok().then_some(mark);
+            self.editor.set_kept(id, true).map_err(with(&path))?;
             self.editor.mark_saved(id, mark).map_err(with(&path))?;
         }
-        if let Saved::InPlace(why) = result.map_err(|(why, _)| with(&path)(why))? {
-            self.say(dir, &format!("{path}: written in place: {why}\n"));
-        }
+        let said = match result {
+            Ok(Saved::Replaced) | Err(Unsaved::Whole(_)) => return Ok(()),
+            Ok(Saved::InPlace(why)) => format!("written in place: {why}"),
+            Err(Unsaved::Damaged(why)) => {
+                format!("{why}; the file is damaged, and the whole text is only in the window")
+            }
+            Err(Unsaved::Aside(why)) => format!(
+                "{why}; if there is no such file now, the old one is {path}{ASIDE} and the new one \
+                 {path}{BESIDE}"
+            ),
+        };
+        self.say(dir, &format!("{path}: {said}\n"));
         Ok(())
+    }
+
+    /// Save the text of a window as the file `path`, which was `old`.
+    fn save(
+        &mut self,
+        id: WindowId,
+        path: &str,
+        old: Option<&OwnedStat>,
+        files: &mut impl Files,
+    ) -> Result<Saved, Unsaved> {
+        let new = format!("{path}{BESIDE}");
+        let result = self.replace(id, path, &new, old, files);
+        if !matches!(result, Ok(()) | Err(Unsaved::Aside(_))) {
+            let _ = files.remove(&new);
+        }
+        let why = match result {
+            Ok(()) => return Ok(Saved::Replaced),
+            Err(Unsaved::Whole(why)) if REFUSALS.contains(&why.as_str()) => why,
+            Err(unsaved) => return Err(unsaved),
+        };
+        let before = stat(path, files)?;
+        let version = |stat: &Option<OwnedStat>| stat.as_ref().map(Version::of);
+        match self.write(id, path, old, files) {
+            Ok(()) => Ok(Saved::InPlace(why)),
+            Err(why) if stat(path, files).is_ok_and(|now| version(&now) == version(&before)) => {
+                Err(Unsaved::Whole(why))
+            }
+            Err(why) => Err(Unsaved::Damaged(why)),
+        }
+    }
+
+    /// Write the text of a window to the file `new`, and have that take the place of `path`.
+    fn replace(
+        &mut self,
+        id: WindowId,
+        path: &str,
+        new: &str,
+        old: Option<&OwnedStat>,
+        files: &mut impl Files,
+    ) -> Result<(), Unsaved> {
+        self.write(id, new, old, files)?;
+        let made = files.stat(new)?;
+        if let Some(old) = old
+            && made.mode != old.mode
+        {
+            files.set_mode(new, old.mode)?;
+        }
+        if let Some(now) = stat(path, files)? {
+            self.check_known(id, path, &now)?;
+        }
+        let Err(why) = files.replace(path, new) else { return Ok(()) };
+        match (stat(path, files), old) {
+            (Ok(Some(now)), _) if now.is_same_file(&made) => Ok(()),
+            (Ok(Some(now)), Some(old)) if now.is_same_file(old) => {
+                if (now.length, now.mtime) == (old.length, old.mtime) {
+                    self.know(id, path, &now);
+                }
+                Err(Unsaved::Whole(why))
+            }
+            (Ok(None), None) => Err(Unsaved::Whole(why)),
+            _ => Err(Unsaved::Aside(why)),
+        }
+    }
+
+    /// Write the text of a window to a file, with the permissions of `old` if it is a new one.
+    fn write(
+        &self,
+        id: WindowId,
+        path: &str,
+        old: Option<&OwnedStat>,
+        files: &mut impl Files,
+    ) -> Result<(), Reason> {
+        let mode = old.map_or(NEW_MODE, |old| old.mode & PERMISSIONS);
+        let text = self.editor.text(TextId::Body(id))?;
+        files.write(path, mode, text.slices(0..text.len()))
     }
 
     fn put_all(&mut self, files: &mut impl Files) {
@@ -409,7 +585,9 @@ impl Session {
     pub fn say(&mut self, dir: &str, text: &str) {
         let name = names::of_directory(dir) + names::ERRORS;
         let mut windows = self.windows().into_iter();
-        let held = windows.find(|&id| self.editor.name(id) == Ok(name.as_bytes()));
+        let held = windows.find(|&id| {
+            self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
+        });
         let id = match held {
             Some(id) => self.editor.reveal(id).map(|()| id),
             None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right),
@@ -439,22 +617,40 @@ fn name(path: &str, stat: Option<&OwnedStat>) -> String {
     if stat.is_some_and(OwnedStat::is_dir) { names::of_directory(path) } else { path.into() }
 }
 
-/// What a window for the file `path` has in its body.
-fn load(path: &str, stat: &OwnedStat, files: &mut impl Files) -> Result<Vec<u8>, Reason> {
-    if stat.is_dir() { Ok(listing(files.list(path)?)) } else { files.read(path) }
+/// The names in a directory.
+#[derive(Default)]
+pub(crate) struct Listing {
+    bytes: Vec<u8>,
+    /// Where each is in the bytes, with its newline.
+    lines: Vec<Range<usize>>,
 }
 
-/// The names in a directory, sorted and one on a line, those of directories with a `/`.  One
-/// that is there twice, as in directories bound together, is the name of the first.
-fn listing(mut entries: Vec<OwnedStat>) -> Vec<u8> {
-    entries.sort_by(OwnedStat::by_name);
-    entries.dedup_by(|next, held| next.name == held.name);
-    let mut text = Vec::new();
-    for entry in &entries {
-        text.extend_from_slice(entry.name.as_bytes());
-        text.extend_from_slice(if entry.is_dir() { b"/\n" } else { b"\n" });
+impl Listing {
+    pub fn add(&mut self, name: &str, is_dir: bool) -> Result<(), Reason> {
+        let start = self.bytes.len();
+        self.bytes.try_reserve(name.len() + 2).map_err(|_| ERR_NOMEM)?;
+        self.lines.try_reserve(1).map_err(|_| ERR_NOMEM)?;
+        self.bytes.extend_from_slice(name.as_bytes());
+        self.bytes.extend_from_slice(if is_dir { b"/\n" } else { b"\n" });
+        self.lines.push(start..self.bytes.len());
+        Ok(())
     }
-    text
+
+    /// The names, sorted and one on a line, those of directories with a `/`.  One that is there
+    /// twice, as in directories bound together, is the name of the first.
+    pub fn text(self) -> Result<Vec<u8>, Reason> {
+        let Listing { bytes, mut lines } = self;
+        let name = |line: &Range<usize>| {
+            let line = &bytes[line.start..line.end - 1];
+            line.strip_suffix(b"/").unwrap_or(line)
+        };
+        lines.sort_unstable_by(|a, b| name(a).cmp(name(b)).then(a.start.cmp(&b.start)));
+        lines.dedup_by(|next, held| name(next) == name(held));
+        let mut text = Vec::new();
+        text.try_reserve_exact(bytes.len()).map_err(|_| ERR_NOMEM)?;
+        lines.into_iter().for_each(|line| text.extend_from_slice(&bytes[line]));
+        Ok(text)
+    }
 }
 
 /// Where a text and `new` differ, in each: whole lines, but for a last one without a newline.
@@ -471,35 +667,4 @@ pub(crate) fn difference(old: [&[u8]; 2], new: &[u8]) -> (Range<usize>, Range<us
     let after = &new[new.len() - same..];
     let after = after.iter().position(|&b| b == b'\n').map_or(0, |at| after.len() - at - 1);
     (before..len - after, before..new.len() - after)
-}
-
-/// Save a text as the file `path`, which was `old`.  An error comes with whether the file is
-/// changed.
-fn save(
-    path: &str,
-    old: Option<&OwnedStat>,
-    text: [&[u8]; 2],
-    files: &mut impl Files,
-) -> Result<Saved, (Reason, bool)> {
-    let mode = old.map_or(NEW_MODE, |old| old.mode & PERMISSIONS);
-    let new = format!("{path}{BESIDE}");
-    let replaced = files.write(&new, mode, text).and_then(|()| {
-        if let Some(old) = old {
-            let made = files.stat(&new)?;
-            if (made.ty, made.dev) != (old.ty, old.dev) {
-                return Err(ELSEWHERE.into());
-            }
-            if made.mode != old.mode {
-                files.set_mode(&new, old.mode)?;
-            }
-        }
-        files.replace(path, &new)
-    });
-    let Err(why) = replaced else { return Ok(Saved::Replaced) };
-    let _ = files.remove(&new);
-    if !REFUSALS.contains(&why.as_str()) {
-        return Err((why, false));
-    }
-    files.write(path, mode, text).map_err(|why| (why, true))?;
-    Ok(Saved::InPlace(why))
 }

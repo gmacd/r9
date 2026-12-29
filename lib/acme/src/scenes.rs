@@ -408,10 +408,12 @@ fn a_tag_is_written_again_and_has_the_name() {
     p.type_all("new");
     assert_eq!(p.said(tag), "new Del Snarf Undo Put |");
     p.editor.set_name(ids[0], b"/lib/").unwrap();
+    assert_eq!(p.said(tag), "/lib/ Del Snarf Undo Put |");
+    assert!(p.is_filled(tag));
+    p.editor.set_kept(ids[0], false).unwrap();
     assert_eq!(p.said(tag), "/lib/ Del Snarf Undo |");
     assert!(!p.is_filled(tag));
-    p.editor.set_name(ids[0], b"/lib/+Errors").unwrap();
-    assert!(!p.is_filled(tag));
+    p.editor.set_kept(ids[0], true).unwrap();
     p.editor.set_name(ids[0], b"").unwrap();
     assert_eq!(p.said(tag), " Del Snarf Undo |");
     assert!(p.is_filled(tag));

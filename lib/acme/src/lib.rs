@@ -40,7 +40,7 @@ mod wrap;
 
 pub use area::{Damage, Rect};
 pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
-pub use message::Message;
+pub use message::{Message, Relay, message_len};
 pub use mouse::TICK;
 pub use session::{Files, Session};
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

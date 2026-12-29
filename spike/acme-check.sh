@@ -4,7 +4,9 @@
 # usage: acme-check.sh
 # Passes when a file is opened from a directory by the mouse, changed, saved and undone; one
 # that somebody else changed, and text that isn't saved, need to be asked for twice; a file of
-# 2 MB on the disk is saved with 200 quick keys in it, in order; and no process of acme is left
+# 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
+# and one in directories that are bound together stay where they are; keys that are typed after a
+# click while a file is saved go to the text that was clicked; and no process of acme is left
 # after Exit, a kill of all or only the first, and when its window is deleted.
 # With KEEP_SHOT the last screenshot is kept in that file.
 set -u
@@ -21,7 +23,7 @@ clean_up() {
 }
 trap clean_up EXIT
 trap 'exit 1' HUP INT TERM
-limit=${BOOT_TIMEOUT:-120}
+limit=${BOOT_TIMEOUT:-240}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 mkdir "$dir/files"
 seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
@@ -195,6 +197,50 @@ until_shell "{wc /n/disk/big | grep '^ *32000 .* $size ' >/dev/null}" "the large
 until_shell "{! ls /n/disk | grep '~' >/dev/null}" "Put left a file behind"
 
 shell "kill acme | rc; echo all^' were killed'" "all were killed"
+until_shell gone "a kill leaves a process"
+
+# While a file of 8 MB is saved, which the red word at the right says, the text under it is clicked
+# and gets the keys.  The window system has passed the click on when it shows the next move.
+shell "cd /n/disk; cat big big big big >b; cd /tmp/t; echo large^' is made'" "large is made"
+echo "window -r 10 30 1000 700 acme /n/disk/b a &" >&4
+wait_for "no two files are shown" has_pixels 500,84,$tag "16,84,ffffff" "16,413,ffffff"
+go 200 200
+type_keys x
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+run "/n/disk/b Del Snarf Undo Put" 74 Put
+is_saving() { has_pixels 985,31,a81818 || has_pixels "16,84,ffffff"; }
+wait_for "nothing says that a file is saved" is_saving
+click $left 200 600
+go 210 610
+type_keys y z
+wait_for "the 8 MB are not saved" has_pixels "16,84,ffffff" 985,31,$tag
+wait_for "the keys went elsewhere" has_pixels "16,413,$filled" "16,84,ffffff"
+shell "kill acme | rc; echo these^' were killed'" "these were killed"
+until_shell gone "a kill leaves a process"
+
+# A path that is bound to a file in another directory, and a file whose directory has another
+# before it that takes new files.
+shell "mkdir x y; echo one >x/f; echo no >y/f; bind x/f y/f; echo f^' is bound'" "f is bound"
+start y/f
+go 200 600
+type_keys b ret
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/y/f Del Snarf Undo Put" 74 Put
+until_shell "has x/f 'b one'" "a bound file is not written"
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+until_shell "{~ \`{ls y | wc -l} 1}" "Put left a file beside a bound one"
+shell "unmount y/f; has y/f no && bind -bc y x && echo x^' is bound'" "x is bound"
+shell "kill acme | rc; echo it^' was killed'" "it was killed"
+until_shell gone "a kill leaves a process"
+shell "rm y/f; echo y^' is empty'" "y is empty"
+start x/f
+go 200 600
+type_keys u ret
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/x/f Del Snarf Undo Put" 74 Put
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+shell "unmount y x; has x/f 'u b one' && ~ \`{ls y | wc -l} 0 && echo f^' stayed'" "f stayed"
+shell "kill acme | rc; echo that^' was killed'" "that was killed"
 until_shell gone "a kill leaves a process"
 wait_for "the window is there after a kill" has_pixels 500,400,304050
 start a

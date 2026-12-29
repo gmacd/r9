@@ -1,21 +1,53 @@
-//! The files that the editor reads and writes.
+//! The files that the editor reads and writes, and the screen.
 
 use alloc::vec::Vec;
 
-use acme::Files;
+use acme::{Editor, Files, Rect, Surface};
+use libr9::screen::Pixels;
 use libr9::{Dir, ERR_NOMEM, Error, File, OwnedStat, Stat};
 
 /// The most bytes that a text is read of, as some files have no end.
 const LARGEST: usize = 256 << 20;
 
-/// The milliseconds to wait for the next bytes of a file: `/dev/cons` may never have any.
+/// The milliseconds to wait for the next bytes of a file: `a server may never send any.
 const PATIENCE: u64 = 5000;
 
 const BLOCK: usize = 8192;
 
-pub struct Disk;
+/// The files, and the screen for what is to be seen before they are read or written.
+pub struct Disk {
+    pixels: Pixels,
+}
+
+impl Disk {
+    pub fn new(pixels: Pixels) -> Disk {
+        Disk { pixels }
+    }
+
+    /// Draw what has changed, if anything has, and show it.
+    pub fn draw(&mut self, editor: &mut Editor) -> Result<(), Error> {
+        let damage = editor.draw(&mut Picture(&mut self.pixels));
+        let all = damage.areas().iter().copied().reduce(|all, area| all.around(&area));
+        let Some(all) = all else { return Ok(()) };
+        let Rect { left, top, .. } = all;
+        self.pixels.flip_part([left as usize, top as usize], [all.width(), all.height()])
+    }
+}
+
+struct Picture<'a>(&'a mut Pixels);
+
+impl Surface for Picture<'_> {
+    fn row(&mut self, y: usize) -> &mut [u32] {
+        if y < self.0.screen().height { self.0.row(y) } else { &mut [] }
+    }
+}
 
 impl Files for Disk {
+    /// A picture that fails is told of when the next one does.
+    fn show(&mut self, editor: &mut Editor) {
+        let _ = self.draw(editor);
+    }
+
     /// A file whose replacement was cut short is there again first.
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Error> {
         libr9::path_stat(path).or_else(|err| {
@@ -49,8 +81,16 @@ impl Files for Disk {
         }
     }
 
-    fn list(&mut self, path: &str) -> Result<Vec<OwnedStat>, Error> {
-        Dir::open(path)?.read_all()
+    fn list(
+        &mut self,
+        path: &str,
+        each: &mut dyn FnMut(&str, bool) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut dir = Dir::open(path)?;
+        while let Some(entry) = dir.next_entry()? {
+            each(entry.name, entry.qid.is_dir())?;
+        }
+        Ok(())
     }
 
     fn check_writable(&mut self, path: &str) -> Result<(), Error> {

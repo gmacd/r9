@@ -8,8 +8,10 @@
 //! All messages that wait are taken before one picture is drawn, and nothing is shown when nothing
 //! has changed.
 //!
-//! Files are read and written by the process that has the editor, so nothing is drawn meanwhile.
-//! What is typed then is done after it.
+//! Files are read and written by the process that has the editor, so nothing is drawn meanwhile,
+//! and a word at the end of the first row says so where it may take long.  What is typed then is
+//! done after it.  A file server that doesn't answer holds up the program until it is killed or
+//! its window deleted.
 //!
 //! The window's size is asked for once, in [`main`], and what was cut stays in the editor.
 
@@ -22,7 +24,7 @@ extern crate alloc;
 mod disk;
 mod processes;
 
-use acme::{Editor, Message, Rect, Session, Surface, TICK};
+use acme::{Editor, Message, Session, TICK, message_len};
 use libr9::screen::Pixels;
 use libr9::{Error, File};
 
@@ -50,26 +52,27 @@ extern "C" fn main() {
     let (mouse, keys) = (open("/dev/mouse"), open("/dev/kbd"));
     let dir = libr9::path_current().unwrap_or_else(|err| libr9::fail(".", err));
     let input = Input::start(mouse, keys).unwrap_or_else(|err| libr9::fail("no process", err));
-    let mut pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     let editor = Editor::new(COLUMNS).and_then(|mut editor| {
         editor.resize(pixels.screen().width, pixels.screen().height)?;
         Ok(editor)
     });
     let editor = editor.unwrap_or_else(|err| libr9::fail("no editor", err.into()));
     let mut session = Session::new(editor, dir);
+    let mut disk = Disk::new(pixels);
     let mut names = flags.operands().peekable();
     let current = names.peek().is_none().then_some(".");
-    current.into_iter().chain(names).for_each(|name| session.open(name, &mut Disk));
-    if let Err(err) = serve(&mut session, &mut pixels, input) {
+    current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
+    if let Err(err) = serve(&mut session, &mut disk, input) {
         libr9::exits(err.as_str())
     }
 }
 
 /// Do what the messages say, until one ends the program, or the window is gone.
-fn serve(session: &mut Session, pixels: &mut Pixels, mut input: Input) -> Result<(), Error> {
+fn serve(session: &mut Session, disk: &mut Disk, mut input: Input) -> Result<(), Error> {
     let mut tick = None;
     loop {
-        show(&mut session.editor, pixels)?;
+        disk.draw(&mut session.editor)?;
         let now = libr9::nsec();
         let is_repeating = session.editor.is_repeating();
         tick = tick.or(Some(now + i64::from(TICK) * NS_PER_MS)).filter(|_| is_repeating);
@@ -78,7 +81,7 @@ fn serve(session: &mut Session, pixels: &mut Pixels, mut input: Input) -> Result
             session.tick();
         }
         loop {
-            if take(session, &mut input)? {
+            if take(session, disk, &mut input)? {
                 return Ok(());
             }
             if !input.is_waiting() {
@@ -90,7 +93,7 @@ fn serve(session: &mut Session, pixels: &mut Pixels, mut input: Input) -> Result
 }
 
 /// Take all messages that are there, and return whether one ends the program.
-fn take(session: &mut Session, input: &mut Input) -> Result<bool, Error> {
+fn take(session: &mut Session, disk: &mut Disk, input: &mut Input) -> Result<bool, Error> {
     loop {
         let (len, is_end) = match Message::parse(input.bytes()) {
             Ok(None) => return Ok(false),
@@ -99,33 +102,16 @@ fn take(session: &mut Session, input: &mut Input) -> Result<bool, Error> {
                 session.key(key);
                 (len, false)
             }
-            Ok(Some((Message::Mouse(pointer), len))) => {
-                input.next_mouse();
-                (len, session.mouse(pointer, &mut Disk))
+            Ok(Some((Message::Mouse(pointer), len))) => (len, session.mouse(pointer, disk)),
+            Ok(Some((Message::Turn, len))) => {
+                input.give_turn();
+                (len, false)
             }
-            Err(_) => (input.bytes().len(), false),
+            Err(_) => (message_len(input.bytes()).unwrap_or(1), false),
         };
         input.take(len);
         if is_end {
             return Ok(true);
         }
-    }
-}
-
-/// Draw what has changed, if anything has, and show it.
-fn show(editor: &mut Editor, pixels: &mut Pixels) -> Result<(), Error> {
-    let damage = editor.draw(&mut Picture(pixels));
-    let Some(all) = damage.areas().iter().copied().reduce(|all, area| all.around(&area)) else {
-        return Ok(());
-    };
-    let Rect { left, top, .. } = all;
-    pixels.flip_part([left as usize, top as usize], [all.width(), all.height()])
-}
-
-struct Picture<'a>(&'a mut Pixels);
-
-impl Surface for Picture<'_> {
-    fn row(&mut self, y: usize) -> &mut [u32] {
-        if y < self.0.screen().height { self.0.row(y) } else { &mut [] }
     }
 }

@@ -9,8 +9,8 @@
 //!   which may be waiting for input that keeps the window there.
 //!
 //! They are a note group of their own, so that a ^C elsewhere is not for them.  When the window
-//! is deleted, the reads of the two fail, they say so, and all end.  Only if the first and the
-//! one that waits for it are killed, and the others not, do those stay until the next input.
+//! is deleted, the reads of the two fail, they say so, and all end.  If the first and the one
+//! that waits for it are both killed, and the others not, those stay until the next input.
 //!
 //! # What the pipe promises
 //!
@@ -21,9 +21,13 @@
 //!   then, and the window keeps what comes: 2 KiB of keys, 64 changes of the buttons, and moves
 //!   of the mouse as one.  No key is lost while the first process is busy with a file, for some
 //!   800 keys typed ahead.
-//! - The mouse could fill the pipe alone, by moving, and leave the keys no room.  So its reader
-//!   waits after each message for a byte in the other direction, which says that the message was
-//!   taken.
+//! - Moves of the mouse could fill the pipe, so [`acme::Relay`] holds most of them back while
+//!   they aren't taken.  Changes of the buttons go in at once, before the keys that are typed
+//!   after them.  Some 160 fill the pipe; after that the order of the mouse and the keys isn't
+//!   kept any more, but none is lost.
+//! - A full pipe can't hang: the readers wait only for the first process to read, and that never
+//!   waits for them, as it writes one byte for each move, and the pipe can't hold so many moves
+//!   as it has room for bytes in the other direction.
 //! - The first process finds out by a stat how many bytes wait, and takes them all before it
 //!   draws.
 //!
@@ -34,7 +38,8 @@
 
 use alloc::format;
 
-use acme::TICK;
+use acme::{Relay, TICK};
+use input::Pointer;
 use libr9::{Error, File, Forked};
 
 /// The number of descriptors a process can have.
@@ -44,6 +49,9 @@ const NFD: u64 = 64;
 /// no mounts, an empty environment, and no parent to wait for it.
 const DETACHED: u64 =
     libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
+
+/// The milliseconds after which a move that is held back is looked at again.
+const SOON: u64 = 10;
 
 /// More than a message of any kind has.
 const PIPE_LEN: usize = 8192;
@@ -69,8 +77,8 @@ impl Input {
             let pid = libr9::own_pid()?;
             File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE)?.write(b"hangup")
         })?;
-        start(&[&mouse, &to], || pass_on(&mouse, &to, true))?;
-        start(&[&keys, &to], || pass_on(&keys, &to, false))?;
+        start(&[&mouse, &to], || end_with(pass_mouse(&mouse, &to), &to))?;
+        start(&[&keys, &to], || end_with(pass_keys(&keys, &to), &to))?;
         Ok(Input { pipe, _alive: alive, bytes: [0; PIPE_LEN], len: 0 })
     }
 
@@ -79,14 +87,7 @@ impl Input {
         if self.len == PIPE_LEN {
             self.len = 0;
         }
-        if let Some(ms) = ms {
-            libr9::alarm(ms.max(1));
-        }
-        let read = self.pipe.read(&mut self.bytes[self.len..]);
-        if ms.is_some() {
-            libr9::alarm(0);
-        }
-        match read {
+        match read_for(&self.pipe, &mut self.bytes[self.len..], ms) {
             Err(err) if err.is_interrupted() => Ok(()),
             Ok(0) => Err("no more input".into()),
             read => read.map(|len| self.len += len),
@@ -95,7 +96,7 @@ impl Input {
 
     /// Whether more bytes are there already.
     pub fn is_waiting(&self) -> bool {
-        self.pipe.stat().is_ok_and(|stat| stat.length > 0)
+        waiting(&self.pipe) > 0
     }
 
     /// The bytes that came and are not taken.
@@ -109,8 +110,8 @@ impl Input {
         self.len -= len;
     }
 
-    /// Have the reader of the mouse go on.
-    pub fn next_mouse(&self) {
+    /// Tell the reader of the mouse that a move was taken.
+    pub fn give_turn(&self) {
         let _ = self.pipe.write(&[0]);
     }
 }
@@ -135,22 +136,65 @@ fn start(files: &[&File], work: impl FnOnce() -> Result<(), Error>) -> Result<()
     libr9::exits(work().err().as_ref().map_or("", Error::as_str))
 }
 
-/// Write what each read of `from` gives to `to`, and in the end why there is no more.  With
-/// `in_turn` wait after each for a byte from there.
-fn pass_on(from: &File, to: &File, in_turn: bool) -> Result<(), Error> {
+/// Read once, but wait no longer than `ms` milliseconds if that is given: then the error is that of
+/// a note.
+fn read_for(file: &File, buf: &mut [u8], ms: Option<u64>) -> Result<usize, Error> {
+    if let Some(ms) = ms {
+        libr9::alarm(ms.max(1));
+    }
+    let read = file.read(buf);
+    if ms.is_some() {
+        libr9::alarm(0);
+    }
+    read
+}
+
+/// The bytes that a read of this end of a pipe would give now.
+fn waiting(pipe: &File) -> usize {
+    pipe.stat().map_or(0, |stat| stat.length as usize)
+}
+
+/// Write to the pipe why there is no more input.
+fn end_with(result: Result<(), Error>, to: &File) -> Result<(), Error> {
+    let why = result.err().unwrap_or_else(|| "no more input".into());
+    to.write(format!("e{why}\0").as_bytes())
+}
+
+fn pass_keys(keys: &File, to: &File) -> Result<(), Error> {
     let mut messages = [0; 1024];
     loop {
-        let why = match from.read(&mut messages) {
-            Ok(0) => "no more input".into(),
-            Ok(len) => {
-                to.write(&messages[..len])?;
-                if in_turn && to.read(&mut [0])? == 0 {
-                    return Ok(());
+        match keys.read(&mut messages)? {
+            0 => return Ok(()),
+            len => to.write(&messages[..len])?,
+        }
+    }
+}
+
+/// Pass on what the mouse does, as `Relay` says.  What is no message is left out.
+fn pass_mouse(mouse: &File, to: &File) -> Result<(), Error> {
+    let mut relay = Relay::default();
+    let mut message = [0; 128];
+    loop {
+        match read_for(mouse, &mut message, relay.is_holding().then_some(SOON)) {
+            Err(err) if err.is_interrupted() => {}
+            Ok(0) => return Ok(()),
+            read => {
+                if let Ok(pointer) = Pointer::parse(&message[..read?])
+                    && let Some(change) = relay.change(pointer)
+                {
+                    to.write(&change.message())?;
                 }
-                continue;
             }
-            Err(err) => err,
-        };
-        return to.write(format!("e{why}\0").as_bytes());
+        }
+        let count = waiting(to).min(message.len());
+        if count > 0 {
+            relay.taken(to.read(&mut message[..count])?);
+        }
+        if let Some(next) = relay.next_move() {
+            let mut bytes = [0; input::MOUSE_LEN + 2];
+            bytes[..input::MOUSE_LEN].copy_from_slice(&next.message());
+            bytes[input::MOUSE_LEN] = b't';
+            to.write(&bytes)?;
+        }
     }
 }

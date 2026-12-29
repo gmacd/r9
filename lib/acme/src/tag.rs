@@ -5,8 +5,8 @@
 //! changed.  The name is the first word, and changing it changes the window's.  When the bar is
 //! deleted together with what is on both sides, what is typed in its place is the name.
 //!
-//! `Undo` and `Redo` are there when they would do something, and `Put` when the text isn't
-//! saved and there is a name.
+//! `Undo` and `Redo` are there when they would do something, and `Put` when there is a name and
+//! the text isn't saved, or was saved under another name.
 
 use alloc::vec::Vec;
 
@@ -44,29 +44,19 @@ pub fn name_end(tag: &Pane) -> usize {
 /// What programs print has a name that ends in this.
 const ERRORS: &[u8] = b"+Errors";
 
-/// Whether a text with the name that `tag` begins with is one that is saved.  A directory, whose
-/// name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of its name.
-fn is_saved_text(tag: &Pane, end: usize) -> bool {
-    let text = tag.text();
-    let mut start = end;
-    while let Some((c, len)) = text.char_before(start)
-        && c != '/'
-        && start > 0
-    {
-        start -= len;
-    }
-    end == 0 || (start < end && !text.slices(start..end).iter().copied().flatten().eq(ERRORS))
+/// Whether a window that is opened with this name has a text that is to be saved.  A directory,
+/// whose name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of its name.
+pub fn is_kept(name: &[u8]) -> bool {
+    let start = name.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+    name.is_empty() || (start < name.len() && &name[start..] != ERRORS)
 }
 
-/// Whether `body` has changes that would be lost with the window.
-pub fn is_unsaved(tag: &Pane, body: &Text) -> bool {
-    body.is_changed() && is_saved_text(tag, name_end(tag))
-}
-
-/// Write the commands that fit `body`, where they aren't there.
-pub fn repair(tag: &mut Pane, body: &Text) -> Result<(), NoMemory> {
+/// Write the commands that fit `body`, where they aren't there.  `file` is the name that a text
+/// to be saved was opened or saved with last.
+pub fn repair(tag: &mut Pane, body: &Text, file: Option<&[u8]>) -> Result<(), NoMemory> {
     let end = name_end(tag);
-    let is_put = end > 0 && body.is_changed() && is_saved_text(tag, end);
+    let is_named = |file: &[u8]| tag.text().slices(0..end).iter().copied().flatten().eq(file);
+    let is_put = end > 0 && file.is_some_and(|file| body.is_changed() || !is_named(file));
     let words = [
         (" Del Snarf", true),
         (" Undo", body.can_undo()),
