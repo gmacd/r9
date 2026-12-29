@@ -188,20 +188,25 @@ const ASIDE: &str = ".~old";
 /// one whole, write the new one beside it and close it, and then do this.
 ///
 /// The old one is called something else in between.  It gets its name back when this fails, and
-/// from [`finish_replace`] when this was cut short.
+/// from [`finish_replace`] when this was cut short.  Only one program at a time may do either for
+/// one `path`: two can lose both files.
 pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     let (dir, name) = split(path);
+    let aside = format!("{path}{ASIDE}");
     if split(new).0 != dir {
         return Err("not in one directory".into());
+    }
+    if name.is_empty() || new == aside {
+        return Err("bad file name".into());
     }
     finish_replace(path)?;
     match path_stat(path) {
         Err(err) if err.is_not_found() => return set_name(new, name),
         Err(err) => return Err(err),
+        Ok(stat) if stat.mode & crate::DMDIR != 0 => return Err("is a directory".into()),
         Ok(_) => {}
     }
     set_name(path, &format!("{name}{ASIDE}"))?;
-    let aside = format!("{path}{ASIDE}");
     if let Err(err) = set_name(new, name) {
         let _ = set_name(&aside, name);
         return Err(err);

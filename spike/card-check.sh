@@ -99,13 +99,18 @@ has "card.img1 *2048 *133119 *131072 *64M *c "
 has "card.img2 *133120 *262143 *129024 *63M *da "
 dd if="$dir/card.img" bs=1M skip=1 count=64 of="$dir/boot" status=none
 fsck.vfat -n "$dir/boot" >"$log" 2>&1 || fail "fsck.vfat"
+printf '%s\n' kernel=kernel_2712.img kernel_address=0x80000 device_tree=bcm2712-rpi-500.dtb \
+    os_check=0 uart_2ndstage=1 framebuffer_depth=32 >"$dir/config.txt"
 if command -v grub-fstest >/dev/null; then
     while read -r name file; do
         grub-fstest "$dir/boot" cp "/$name" "$dir/out" && cmp "$dir/out" "$file" || fail "$name"
     done <<EOF
+config.txt $dir/config.txt
 kernel_2712.img target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz
 bcm2712-rpi-500.dtb aarch64/lib/bcm2712-rpi-500.dtb
 EOF
+else
+    echo "card-check: no grub-fstest, so the firmware's files are not compared"
 fi
 args=$(cargo xtask qemu-args --arch aarch64 --machine raspi4b 2>/dev/null) || fail "no arguments"
 card="-drive if=sd,format=raw,file=$dir/card.img"

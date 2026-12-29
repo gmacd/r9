@@ -129,7 +129,11 @@ fn check_replace() {
     expect(is_done && read_file(path) == b"old", "the old file did not get its name back");
     let is_kept = libr9::path_replace(path, new).is_err() && read_file(path) == b"old";
     expect(is_kept && !is_there(aside), "a failed replacement lost the old file");
-    expect(libr9::path_replace(path, "/new").is_err(), "a file of another directory was taken");
+    for (path, new) in [(path, "/new"), (path, aside), ("/tmp/", path), ("/tmp/dir", path)] {
+        let _ = libr9::File::create("/tmp/dir", libr9::OREAD, libr9::DMDIR | 0o755);
+        expect(libr9::path_replace(path, new).is_err(), "a bad replacement was done");
+    }
+    expect(libr9::path_remove("/tmp/dir").is_ok(), "a directory was replaced");
     expect(libr9::remove(path), "the remove of a replaced file failed");
 }
 

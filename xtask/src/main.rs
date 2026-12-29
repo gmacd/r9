@@ -490,7 +490,7 @@ fn image_command() -> clap::Command {
 
 /// The option that puts Doom into the boot archive.
 fn doom_arg() -> clap::Arg {
-    clap::arg!(--doom <wad> "Fetch and build Doom, and put it and this game into the boot archive")
+    clap::arg!(--doom <wad> "Fetch and build Doom, and put it and this game with the other programs")
         .value_parser(clap::value_parser!(PathBuf))
 }
 
@@ -1233,6 +1233,10 @@ impl NetbootStep {
 fn make_card(matches: &clap::ArgMatches) -> Result<()> {
     let (arch, profile) = (Arch::Aarch64, Profile::from(matches));
     let verbose = verbose(matches);
+    let image = matches.get_one::<PathBuf>("image").cloned();
+    let image = image.unwrap_or_else(|| workspace().join("target/r9-sd.img"));
+    let size = matches.get_one::<String>("size").unwrap();
+    disk::card_sectors(&image, size, &workspace().join(CARD))?;
     BuildStep {
         arch,
         config: load_config(arch, matches),
@@ -1254,9 +1258,6 @@ fn make_card(matches: &clap::ArgMatches) -> Result<()> {
     if matches.get_flag("header-uart") {
         boot.push((NETBOOT_CMDLINE, HEADER_UART_CMDLINE.as_bytes()));
     }
-    let image = matches.get_one::<PathBuf>("image").cloned();
-    let image = image.unwrap_or_else(|| workspace().join("target/r9-sd.img"));
-    let size = matches.get_one::<String>("size").unwrap();
     println!("{}", disk::card(&image, size, &boot, &workspace().join(CARD))?);
     Ok(())
 }

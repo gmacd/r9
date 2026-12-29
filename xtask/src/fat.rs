@@ -5,11 +5,17 @@ use crate::Result;
 
 const SECTOR: usize = 512;
 
-/// The sectors before the first table: the boot sector, the count of what is free, and their
-/// copies from [`BACKUP`] on.
+/// The fewest sectors before the first table: the boot sector, the count of what is free, and
+/// their copies from [`BACKUP`] on.
 const RESERVED: usize = 32;
 const INFO: usize = 1;
 const BACKUP: usize = 6;
+
+/// What the first sector of a file is a multiple of, within the file system.
+const ALIGN: usize = 8;
+
+/// What the count of what is free says in place of the first free cluster when there is none.
+const UNKNOWN: u32 = 0xffff_ffff;
 
 /// The tables, which are copies.
 const TABLES: usize = 2;
@@ -41,7 +47,8 @@ pub fn format(sectors: u32, start: u32, files: &[(&str, &[u8])]) -> Result<Vec<u
     let total = sectors as usize;
     let per_table = SECTOR / 4;
     let table = (total.saturating_sub(RESERVED) + FIRST_CLUSTER).div_ceil(per_table + TABLES);
-    let first = RESERVED + TABLES * table;
+    let first = (RESERVED + TABLES * table).next_multiple_of(ALIGN);
+    let reserved = first - TABLES * table;
     let clusters = total.saturating_sub(first);
     if clusters < CLUSTERS_MIN {
         return Err("too small for FAT32".into());
@@ -74,7 +81,7 @@ pub fn format(sectors: u32, start: u32, files: &[(&str, &[u8])]) -> Result<Vec<u
 
     let mut out = vec![0; (first + used) * SECTOR];
     for at in [0, BACKUP] {
-        put(&mut out, at * SECTOR, &boot_sector(sectors, start, table as u32));
+        put(&mut out, at * SECTOR, &boot_sector(sectors, start, reserved, table));
         put(&mut out, (at + INFO) * SECTOR, &info_sector(clusters - used, next));
     }
     let mut numbers = vec![0x0fff_ff00 | u32::from(MEDIA), END];
@@ -85,7 +92,7 @@ pub fn format(sectors: u32, start: u32, files: &[(&str, &[u8])]) -> Result<Vec<u
     }
     let numbers: Vec<u8> = numbers.into_iter().flat_map(u32::to_le_bytes).collect();
     for copy in 0..TABLES {
-        put(&mut out, (RESERVED + copy * table) * SECTOR, &numbers);
+        put(&mut out, (reserved + copy * table) * SECTOR, &numbers);
     }
     let mut cluster = 0;
     for data in [&root[..]].into_iter().chain(files.iter().map(|(_, data)| *data)) {
@@ -99,25 +106,27 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
     out[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
-fn boot_sector(sectors: u32, start: u32, table: u32) -> [u8; SECTOR] {
+/// The first sector.  Its clusters have one sector, and the 63 and 255 are a disk's shape, which
+/// nothing uses.
+fn boot_sector(sectors: u32, start: u32, reserved: usize, table: usize) -> [u8; SECTOR] {
     let mut out = [0; SECTOR];
     put(&mut out, 0, &[0xeb, 0x58, 0x90]);
     put(&mut out, 3, b"R9      ");
     put(&mut out, 11, &(SECTOR as u16).to_le_bytes());
-    out[13] = 1; // The sectors of a cluster.
-    put(&mut out, 14, &(RESERVED as u16).to_le_bytes());
+    out[13] = 1;
+    put(&mut out, 14, &(reserved as u16).to_le_bytes());
     out[16] = TABLES as u8;
     out[21] = MEDIA;
-    put(&mut out, 24, &63u16.to_le_bytes()); // A disk's shape, which nothing uses.
+    put(&mut out, 24, &63u16.to_le_bytes());
     put(&mut out, 26, &255u16.to_le_bytes());
     put(&mut out, 28, &start.to_le_bytes());
     put(&mut out, 32, &sectors.to_le_bytes());
-    put(&mut out, 36, &table.to_le_bytes());
+    put(&mut out, 36, &(table as u32).to_le_bytes());
     put(&mut out, 44, &(FIRST_CLUSTER as u32).to_le_bytes());
     put(&mut out, 48, &(INFO as u16).to_le_bytes());
     put(&mut out, 50, &(BACKUP as u16).to_le_bytes());
     out[64] = 0x80;
-    out[66] = 0x29; // The three that follow are there.
+    out[66] = 0x29;
     put(&mut out, 67, b"r9r9");
     put(&mut out, 71, b"R9 BOOT    ");
     put(&mut out, 82, b"FAT32   ");
@@ -127,11 +136,12 @@ fn boot_sector(sectors: u32, start: u32, table: u32) -> [u8; SECTOR] {
 
 /// The sector that says how many clusters are free, and the first that is.
 fn info_sector(free: usize, next: usize) -> [u8; SECTOR] {
+    let next = if free == 0 { UNKNOWN } else { next as u32 };
     let mut out = [0; SECTOR];
     put(&mut out, 0, b"RRaA");
     put(&mut out, 484, b"rrAa");
     put(&mut out, 488, &(free as u32).to_le_bytes());
-    put(&mut out, 492, &(next as u32).to_le_bytes());
+    put(&mut out, 492, &next.to_le_bytes());
     put(&mut out, 510, &[0x55, 0xaa]);
     out
 }
@@ -222,10 +232,15 @@ mod tests {
         let files = [("config.txt", &b"a=b\n"[..]), ("empty", b""), ("kernel_2712.img", &long)];
         let disk = format(SECTORS, 2048, &files).unwrap();
         assert_eq!(disk[..SECTOR], disk[BACKUP * SECTOR..][..SECTOR]);
+        assert_eq!(number(&disk, 28), 2048);
         let table = number(&disk, 36) * SECTOR;
-        let numbers = &disk[RESERVED * SECTOR..][..table];
-        assert_eq!(numbers, &disk[RESERVED * SECTOR + table..][..table]);
-        let first = RESERVED * SECTOR + TABLES * table;
+        let reserved = usize::from(u16::from_le_bytes([disk[14], disk[15]])) * SECTOR;
+        let numbers = &disk[reserved..][..table];
+        assert_eq!(numbers, &disk[reserved + table..][..table]);
+        let first = reserved + TABLES * table;
+        assert!(first.is_multiple_of(ALIGN * SECTOR));
+        let next = number(&disk, SECTOR + 492);
+        assert_eq!((number(numbers, (next - 1) * 4), number(numbers, next * 4)), (END as usize, 0));
         let last = &disk[first..first + SECTOR]
             .chunks(ENTRY)
             .find(|entry| entry.starts_with(b"KERNEL~1IMG"))
@@ -262,8 +277,13 @@ mod tests {
     #[test]
     fn what_does_not_fit_is_refused() {
         assert!(format(65536, 0, &[]).is_err());
-        let large = vec![0; SECTORS as usize * SECTOR];
+        let empty = format(SECTORS, 0, &[]).unwrap();
+        let free = number(&empty, SECTOR + 488);
+        let large = vec![0; free * SECTOR + 1];
         assert!(format(SECTORS, 0, &[("a", &large)]).is_err());
+        let full = format(SECTORS, 0, &[("a", &large[1..])]).unwrap();
+        assert_eq!(full.len(), SECTORS as usize * SECTOR);
+        assert_eq!(full[SECTOR + 488..][..8], [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
         assert!(format(SECTORS, 0, &[("a", b""), ("A", b"")]).is_err());
     }
 }

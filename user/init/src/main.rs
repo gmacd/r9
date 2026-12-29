@@ -1,10 +1,10 @@
 //! The first user program: it readies the machine for a user, and keeps a shell running
 //! on the console.
 //!
-//! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the
-//! devices already in their places in the name space.  To that it adds the programs of
-//! the boot archive on `/bin`, its files of `rc` on `/rc` and the scripts among them after the
-//! programs, its other files on `/lib`, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
+//! The kernel starts it with the console as its descriptors 0, 1 and 2, and with the devices
+//! already in their places in the name space.  To that it adds the programs of the boot archive on
+//! `/bin`, its files of `rc` on `/rc` and the scripts among them after the programs, its other
+//! files on `/lib`, a `ramfs` on `/tmp`, and the variables of a user.  It also starts `usbd`, for
 //! USB keyboards and mice.
 //!
 //! The first disk that has a file system is mounted on `/n/disk`, repaired first if the machine
@@ -243,9 +243,9 @@ fn partitions() -> Result<Vec<String>, Error> {
 }
 
 /// Give the kernel the partition table of the disk whose directory is `dir`, and return its
-/// partitions but [`FIRMWARE`], or all of the disk when it has no table.  When the table can't be read there
-/// may be partitions all the same.  Then to repair the whole disk could destroy them, so that is
-/// an error.
+/// partitions but [`FIRMWARE`], or all of the disk when it has no table.  When the table can't be
+/// read there may be partitions all the same.  Then to repair the whole disk could destroy them,
+/// so that is an error.
 fn disk_partitions(dir: &str) -> Result<Vec<String>, Error> {
     let data = format!("{dir}/{WHOLE}");
     let control = File::open(&format!("{dir}/ctl"), libr9::OWRITE)?;
@@ -303,11 +303,11 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
 }
 
 /// Unmount `/tmp` and the disk, take away what is posted in `/srv`, and kill every process but
-/// this one and the kernel's, which can't be.  Return whether there was none.  The servers
+/// this one and the kernel's, which can't be.  All that is on the places of [`DISK_BINDS`] goes, as
+/// the disk's directories may have other names by now.  Return whether there was none.  The servers
 /// of disks are only waited for, unless `is_late`.
 fn end_all(is_late: bool) -> Result<bool, Error> {
     let _ = libr9::path_unmount(None, "/tmp");
-    // By the place alone: the disk's directory may have another name by now, or be gone.
     for (_, old) in DISK_BINDS {
         let _ = libr9::path_unmount(None, old);
     }

@@ -100,7 +100,8 @@ fn parse_size(text: &str) -> Result<u64> {
 
 /// Make the file `image` a file system of `size` bytes, with a copy of what is in `dir` if
 /// that is given, and say what was made.  With `part` it is in a partition of that name, which
-/// is all of the image but its first block.  When it fails there is no `image`.
+/// is all of the image but its first block.  When it fails after it has begun to write there is no
+/// `image`.
 pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>, part: Option<&str>) -> Result<String> {
     let size = parse_size(size)?;
     if image.exists() && !image.is_file() {
@@ -145,15 +146,29 @@ fn fill_image(file: File, size: u64, dir: Option<&Path>, part: Option<&str>) -> 
     fill(file, dir)
 }
 
-/// Make the file `image` a disk of `size` bytes that a machine starts from: `boot` are the files
-/// of its firmware, and the file system has a copy of what is in `dir`.  When it fails there is
-/// no `image`.
-pub fn card(image: &Path, size: &str, boot: &[(&str, &[u8])], dir: &Path) -> Result<String> {
-    let size = parse_size(size)?;
+/// The sectors of a [`card`] of `size` bytes, unless it can't be made in the file `image` from
+/// `dir`.
+pub fn card_sectors(image: &Path, size: &str, dir: &Path) -> Result<u32> {
+    const LEAST: u32 = BOOT_SECTORS.end + (1 << 11);
+    let sectors = parse_size(size)? / disktable::SECTOR_LEN as u64;
+    let sectors = u32::try_from(sectors).map_err(|_| format!("size is over 2 TiB: {size}"))?;
+    if sectors < LEAST {
+        return Err(format!("size is less than {} MiB: {size}", LEAST >> 11).into());
+    }
     if image.exists() && !image.is_file() {
         return Err(format!("{}: not a file", image.display()).into());
     }
-    let sectors = u32::try_from(size / disktable::SECTOR_LEN as u64)?;
+    if dir.is_dir() && is_in(image, dir)? {
+        return Err(format!("{}: is in {}", image.display(), dir.display()).into());
+    }
+    Ok(sectors)
+}
+
+/// Make the file `image` a disk of `size` bytes that a machine starts from: `boot` are the files
+/// of its firmware, and the file system has a copy of what is in `dir`.  When it fails after it
+/// has begun to write there is no `image`.
+pub fn card(image: &Path, size: &str, boot: &[(&str, &[u8])], dir: &Path) -> Result<String> {
+    let sectors = card_sectors(image, size, dir)?;
     let start = u64::from(BOOT_SECTORS.start);
     let mut table = Table::new(u64::from(sectors));
     table.add(Partition { name: BOOT, start, end: u64::from(BOOT_SECTORS.end) })?;
@@ -161,7 +176,7 @@ pub fn card(image: &Path, size: &str, boot: &[(&str, &[u8])], dir: &Path) -> Res
     let firmware = fat::format(BOOT_SECTORS.len() as u32, BOOT_SECTORS.start, boot)?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(image)?;
     let write = |file: File| {
-        file.set_len(size)?;
+        file.set_len(u64::from(sectors) * disktable::SECTOR_LEN as u64)?;
         file.write_all_at(&boot_record(sectors), 0)?;
         file.write_all_at(&table.encode()?, disktable::SECTOR * disktable::SECTOR_LEN as u64)?;
         file.write_all_at(&firmware, start * disktable::SECTOR_LEN as u64)?;
