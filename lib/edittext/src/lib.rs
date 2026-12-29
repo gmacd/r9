@@ -20,14 +20,20 @@
 //! # Undo
 //!
 //! Changes are undone and redone by groups.  A change belongs to the group of the one
-//! before, until [`Text::end_group`] is called or something is undone, redone or saved.
+//! before, until [`Text::end_group`], [`Text::mark`], [`Text::undo`], [`Text::redo`] or
+//! [`Text::take_back`] is called.
 //!
 //! The history has a limit, for the bytes that all changes took out and put in and
 //! [`RECORD`] for each change; text put in just after what its group put in last is part of
 //! that change.  When a change would go over the limit, the oldest groups are forgotten
 //! until a quarter of it is free.  A group that is too large by itself can't be undone, nor
-//! can what came before it.  The memory that the history has may be twice the limit, and
+//! can what came before it: [`Changed::is_undoable`] tells.  The memory that the history has may be twice the limit, and
 //! while that grows there is the old one besides.
+//!
+//! A caller that fails halfway through a group calls [`Text::take_back`].  That can't
+//! be done for a group that is too large.  To know before the first change, add up the
+//! bytes that all changes take out and put in, and [`RECORD`] for each: the sum must not be
+//! over the limit.
 //!
 //! # Searching
 //!
@@ -52,6 +58,7 @@ extern crate alloc;
 
 mod buffer;
 mod history;
+mod literal;
 mod rune;
 mod select;
 
@@ -61,8 +68,7 @@ mod testalloc;
 #[cfg(test)]
 mod tests;
 
-pub use history::RECORD;
-pub use select::Place;
+pub use history::{Mark, RECORD};
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -108,16 +114,17 @@ impl Change {
     /// is not part of it, unless it is in the middle.  An empty range stays before what is
     /// put in there.
     pub fn adjust(&self, range: Range<usize>) -> Range<usize> {
-        let after = self.at + self.old;
+        let after = self.at.saturating_add(self.old);
+        let moved = |place: usize| (place - self.old).saturating_add(self.new);
         let end = match range.end {
             end if end <= self.at => end,
-            end if end >= after => end - self.old + self.new,
+            end if end >= after => moved(end),
             _ => self.at,
         };
         let start = match range.start {
             _ if range.is_empty() => end,
             start if start < self.at => start,
-            start => start.max(after) - self.old + self.new,
+            start => moved(start.max(after)),
         };
         start.min(end)..end
     }
@@ -126,6 +133,15 @@ impl Change {
     fn len(&self) -> usize {
         self.old + self.new
     }
+}
+
+/// What [`Text::change`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub change: Change,
+    /// Whether its group can be undone.  When not, the group is too large for the history,
+    /// which now has nothing to undo.
+    pub is_undoable: bool,
 }
 
 /// A text that can be changed, and its history.
@@ -151,16 +167,16 @@ impl Text {
     }
 
     /// Put `new` in place of the text in `range`.
-    pub fn change(&mut self, range: Range<usize>, new: &[u8]) -> Result<Change, NoMemory> {
+    pub fn change(&mut self, range: Range<usize>, new: &[u8]) -> Result<Changed, NoMemory> {
         let range = self.whole(range);
         let change = Change { at: range.start, old: range.len(), new: new.len() };
         if change.len() > 0 {
-            self.history.reserve(change.len())?;
+            self.history.reserve(change)?;
             self.buffer.reserve(change.new.saturating_sub(change.old))?;
             self.history.add(change, self.buffer.slices(range), new);
             self.buffer.splice(change.at, change.old, new);
         }
-        Ok(change)
+        Ok(Changed { change, is_undoable: !self.history.is_lost() })
     }
 
     /// Have the next change start a new group.
@@ -181,7 +197,25 @@ impl Text {
         self.replay(true, each)
     }
 
+    /// Undo the group that is not ended yet, as [`undo`](Text::undo) does, and forget it, so
+    /// that it can't be redone.  It is `None`, and the text stays as it is, when no such group has
+    /// changed anything, or the group is too large for the history.
+    ///
+    /// Whoever may need this calls [`end_group`](Text::end_group) before the first change.
+    /// What could be redone before that change is lost all the same.
+    pub fn take_back(&mut self, each: impl FnMut(Change)) -> Option<Range<usize>> {
+        let is_open = self.history.is_open();
+        self.end_group();
+        if !is_open {
+            return None;
+        }
+        let changed = self.undo(each);
+        self.history.drop_undone();
+        changed
+    }
+
     fn replay(&mut self, is_redo: bool, mut each: impl FnMut(Change)) -> Option<Range<usize>> {
+        self.end_group();
         let count = self.history.group(is_redo)?;
         let mut changed: Option<Range<usize>> = None;
         for _ in 0..count {
@@ -210,12 +244,19 @@ impl Text {
         self.history.group(true).is_some()
     }
 
-    /// Take the text as it is for saved.  The next change starts a new group.
-    pub fn mark_saved(&mut self) {
-        self.history.mark_saved();
+    /// Mark the text as it is, when its bytes are taken to be saved.  The next change starts a
+    /// new group, so that undo can come back to this text.
+    pub fn mark(&mut self) -> Mark {
+        self.end_group();
+        self.history.now()
     }
 
-    /// Whether the text was changed since it was saved and that is not undone.  Changes
+    /// Take the text as it was at `mark`, which is one of this text's own, for what is saved.
+    pub fn mark_saved(&mut self, mark: Mark) {
+        self.history.mark_saved(mark);
+    }
+
+    /// Whether the text is not the one that was saved, also after undo and redo.  Changes
     /// count, not what they come to: a character put in and deleted is two.
     pub fn is_changed(&self) -> bool {
         !self.history.is_saved()
@@ -255,7 +296,8 @@ impl Text {
     pub fn char_at(&self, at: usize) -> Option<(char, usize)> {
         let at = self.floor(at);
         let (side, base) = self.buffer.side(at);
-        rune::decode(&side[at - base..])
+        let (rune, len) = regexp::decode(&side[at - base..])?;
+        Some((char::from_u32(rune).unwrap_or(char::REPLACEMENT_CHARACTER), len))
     }
 
     /// The character before `at` and its length.
@@ -305,17 +347,15 @@ impl Text {
     /// the first in the text.  The empty string is nowhere.
     pub fn find_literal(&mut self, wanted: &[u8], from: usize) -> Option<Range<usize>> {
         let from = self.floor(from);
+        literal::find(self.bytes(0..self.len()), wanted, from)
+    }
+
+    /// Where the text in `range` is again after it, or else the first in the text, which is
+    /// `range` itself when there is no other.
+    pub fn find_again(&mut self, range: Range<usize>) -> Option<Range<usize>> {
+        let range = self.whole(range);
         let text = self.bytes(0..self.len());
-        let first = wanted.first()?;
-        let is_place = |at| rune::floor(text, at) == at;
-        let find = |from: usize| {
-            let windows = text[from..].windows(wanted.len()).enumerate();
-            let mut found = windows
-                .filter(|(_, window)| window[0] == *first && *window == wanted)
-                .map(|(at, _)| from + at..from + at + wanted.len());
-            found.find(|found| is_place(found.start) && is_place(found.end))
-        };
-        find(from).or_else(|| find(0))
+        literal::find(text, &text[range.clone()], range.end)
     }
 
     /// `range` with ends that are places.
