@@ -9,11 +9,12 @@ use libr9::screen::{PIXEL_LEN, Pixels, Screen, open_window};
 use libr9::{Dir, File, Forked, ORDWR, OREAD};
 
 use super::harness::{capture, expect, read_file, write_file};
+use super::menus;
 
-const BACKGROUND: u32 = 0xff30_4050;
+pub const BACKGROUND: u32 = 0xff30_4050;
 const CURRENT_FRAME: u32 = 0xff40_80d0;
 const FRAME: u32 = 0xff70_7880;
-const WHITE: u32 = 0xffff_ffff;
+pub const WHITE: u32 = 0xffff_ffff;
 const BLACK: u32 = 0xff00_0000;
 const RED: u32 = 0xffff_0000;
 const GREEN: u32 = 0xff00_ff00;
@@ -38,7 +39,7 @@ struct Listener {
 }
 
 /// The number of processes of the window system.
-const PROCESSES: usize = 4;
+pub const PROCESSES: usize = 5;
 
 /// Run every check, on a machine with the screen `screen`.
 ///
@@ -61,8 +62,8 @@ pub fn check(screen: &Screen) {
     expect(ran.status.is_empty() && ran.output.starts_with("fbflip: 5 frames"), "window");
 
     let middle = (screen.width / 2, screen.height / 2);
-    let screen = Shown { screen: *screen };
-    screen.expect_all(&[
+    let shown = Shown { screen: *screen };
+    shown.expect_all(&[
         (5, 5, BACKGROUND),
         (300, 50, BACKGROUND),
         (20, 60, WHITE),
@@ -96,7 +97,7 @@ pub fn check(screen: &Screen) {
     expect(read_file(&wctl) == b"60 60 200 120 visible\n", "wctl");
     write_file(&wctl, b"current");
     expect(read_file(&wctl) == b"60 60 200 120 visible current\n", "wctl of the current one");
-    screen.expect_all(&[
+    shown.expect_all(&[
         (30, 70, BACKGROUND),
         (70, 70, RED),
         (59, 100, CURRENT_FRAME),
@@ -104,14 +105,14 @@ pub fn check(screen: &Screen) {
         (321, 200, FRAME),
     ]);
     write_file(&wctl, b"delete");
-    screen.expect_all(&[(70, 70, BACKGROUND), (122, 132, BLACK)]);
+    shown.expect_all(&[(70, 70, BACKGROUND), (122, 132, BLACK)]);
 
     for Holder { go, done } in [stripes, bar, copied, text] {
         expect(go.write(b"x").is_ok(), "a holder ended");
         expect(done.read(&mut [0; 8]) == Ok(0), "a holder goes on");
         expect(libr9::wait().is_ok_and(|ended| ended.status.is_empty()), "a holder failed");
     }
-    screen.expect_all(&[(122, 132, BACKGROUND), (345, 70, BACKGROUND)]);
+    shown.expect_all(&[(122, 132, BACKGROUND), (345, 70, BACKGROUND)]);
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
     check_deleted();
     expect(names("#g") == segments, "a window's segment stays");
@@ -127,6 +128,7 @@ pub fn check(screen: &Screen) {
     expect(processes().len() == PROCESSES - 1, "wsys without a keyboard");
     drop(kbd);
     stop(1);
+    menus::check(&shown);
     check_both_killed();
     expect(libr9::path_remove("/srv/wsys").is_ok(), "/srv/wsys stays");
     libr9::println!("windows: ok");
@@ -151,7 +153,7 @@ fn start() {
 }
 
 /// The processes of the window system.
-fn processes() -> Vec<u64> {
+pub fn processes() -> Vec<u64> {
     let all = libr9::processes().unwrap_or_default();
     all.iter().filter(|process| process.name == "wsys").map(|process| process.pid).collect()
 }
@@ -217,7 +219,7 @@ fn check_both_killed() {
         expect(wait_until(|| !processes().iter().any(|pid| ours[..2].contains(pid))), "a kill");
         expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
         libr9::sleep(ENDING_MS);
-        is_done = processes() == ours[2..];
+        is_done = processes().starts_with(&ours[2..4]);
         write_file("/dev/mousein", b"A 5 5 0");
         write_file("/dev/mousein", b"A 6 6 0");
         expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
@@ -318,7 +320,7 @@ impl Listener {
 /// Kill the process `which` of the window system, by age: the server or the one that shows
 /// the frames.  After that the screen, the mouse and the keyboard are free, and nothing can
 /// be mounted.
-fn stop(which: usize) {
+pub fn stop(which: usize) {
     let ours = processes();
     expect(ours.len() >= PROCESSES - 1, "wsys has too few processes");
     write_file(&format!("/proc/{}/ctl", ours[which]), b"kill");
@@ -365,14 +367,14 @@ fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
 }
 
 /// The real screen, behind the window system's back.
-struct Shown {
+pub struct Shown {
     screen: Screen,
 }
 
 impl Shown {
     /// Expect the pixels in `wanted`, as `x`, `y` and colour, to be there soon.
     #[track_caller]
-    fn expect_all(&self, wanted: &[(usize, usize, u32)]) {
+    pub fn expect_all(&self, wanted: &[(usize, usize, u32)]) {
         let is_right = || wanted.iter().all(|&(x, y, pixel)| self.pixel(x, y) == pixel);
         if !wait_until(is_right) {
             for &(x, y, pixel) in wanted {
@@ -394,25 +396,43 @@ impl Shown {
 
 /// Wait until `is_so`, and return whether it came to be.  There are frames meanwhile, so
 /// that both buffers get what has changed.
-fn wait_until(is_so: impl Fn() -> bool) -> bool {
+pub fn wait_until(is_so: impl Fn() -> bool) -> bool {
+    wait_with(is_so, nudge)
+}
+
+/// Wait as [`wait_until`] does, and make no window, which would take a number.
+pub fn wait_quietly(is_so: impl Fn() -> bool) -> bool {
+    wait_with(is_so, || {})
+}
+
+fn wait_with(is_so: impl Fn() -> bool, meanwhile: impl Fn()) -> bool {
     let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
     while !is_so() {
         if libr9::nsec() > end {
             return false;
         }
-        nudge();
+        meanwhile();
         libr9::sleep(20);
     }
     true
 }
 
-/// Open and close a tiny window in the corner of the screen, which takes a frame.
+/// Open and close a tiny window in the corner of the screen, which takes a frame, and wait for
+/// the process that does so to end.  Its window may be there for a moment longer.
 fn nudge() {
-    let Ok(Forked::Child) = libr9::fork(libr9::RFPROC | libr9::RFNAMEG | libr9::RFNOWAIT) else {
-        return;
-    };
-    if let Ok(server) = File::open("/srv/wsys", ORDWR) {
-        let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, Some("new -r 0 0 1 1"));
+    let Ok((ended, end)) = File::pipe() else { return };
+    let flags = libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG | libr9::RFNOWAIT;
+    match libr9::fork(flags) {
+        Ok(Forked::Child) => {
+            if let Ok(server) = File::open("/srv/wsys", ORDWR) {
+                let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, Some("new -r 0 0 1 1"));
+            }
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(_)) => {
+            drop(end);
+            let _ = ended.read(&mut [0; 1]);
+        }
+        Err(_) => {}
     }
-    libr9::exits("")
 }
