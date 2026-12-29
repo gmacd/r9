@@ -1,0 +1,506 @@
+//! Programs in memory, and what commands do with them.
+
+extern crate std;
+
+use std::format;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+use command::{Error as Reason, OwnedStat};
+use input::{Key, Pointer};
+
+use crate::commands::{Action, COLLECTED_MAX, ERRORS_LEFT, ERRORS_MAX, MOST};
+use crate::editor::TextId::{self, Body, Screen, Tag};
+use crate::editor::{Editor, Side, WindowId};
+use crate::report::{OUTPUT_MAX, Report, Request};
+use crate::session::{Files, Session};
+use crate::testalloc::with_allocations;
+
+/// A system that has no files.
+struct NoFiles;
+
+const NONE: &str = "file does not exist";
+
+impl Files for NoFiles {
+    fn show(&mut self, _: &mut Editor) {}
+    fn stat(&mut self, _: &str) -> Result<OwnedStat, Reason> {
+        Err(NONE.into())
+    }
+    fn read(&mut self, _: &str) -> Result<Vec<u8>, Reason> {
+        Err(NONE.into())
+    }
+    fn list(
+        &mut self,
+        _: &str,
+        _: &mut dyn FnMut(&str, bool) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn check_writable(&mut self, _: &str) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn write(&mut self, _: &str, _: u32, _: [&[u8]; 2]) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn set_mode(&mut self, _: &str, _: u32) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn replace(&mut self, _: &str, _: &str) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn remove(&mut self, _: &str) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+}
+
+/// What a command was started with.
+struct Started {
+    id: u32,
+    dir: String,
+    command: String,
+    variables: [String; 3],
+    is_collected: bool,
+    input: Option<String>,
+}
+
+/// A user with one window for `/w/f`, and an editor that was started in `/d`.
+struct User {
+    session: Session,
+    window: WindowId,
+}
+
+impl User {
+    fn new(text: &str) -> User {
+        let mut editor = Editor::new(2).unwrap();
+        editor.resize(1600, 900).unwrap();
+        let window = editor.open(b"/w/f", text.as_bytes().to_vec(), Side::Active).unwrap();
+        User { session: Session::new(editor, "/d".into()), window }
+    }
+
+    fn said(&mut self, text: TextId) -> String {
+        let len = self.session.editor.text(text).unwrap().len();
+        String::from_utf8(self.session.editor.bytes(text, 0..len).unwrap().to_vec()).unwrap()
+    }
+
+    fn body(&mut self) -> String {
+        self.said(Body(self.window))
+    }
+
+    fn find(&mut self, name: &str) -> Option<WindowId> {
+        let ids: Vec<_> = self.session.editor.windows().collect();
+        ids.into_iter().find(|&id| self.session.editor.name(id) == Ok(name.as_bytes()))
+    }
+
+    /// What the window called `name` says, or nothing when there is none.
+    fn window_said(&mut self, name: &str) -> String {
+        self.find(name).map_or(String::new(), |id| self.said(Body(id)))
+    }
+
+    fn errors(&mut self) -> String {
+        self.window_said("/w/+Errors")
+    }
+
+    /// Select the first `wanted` in the body.
+    fn select(&mut self, wanted: &str) {
+        let start = self.body().find(wanted).unwrap();
+        self.session.editor.select(Body(self.window), start..start + wanted.len()).unwrap();
+    }
+
+    /// Hold these buttons at places of a text, one after the other, and return whether the program
+    /// is to end.
+    fn hold(&mut self, text: TextId, steps: &[(usize, u32)]) -> bool {
+        steps.iter().fold(false, |is_end, &(at, buttons)| {
+            let (x, y) = self.session.editor.spot(text, at).unwrap().unwrap();
+            self.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut NoFiles) | is_end
+        })
+    }
+
+    /// Sweep button 2 over a command that is written at the end of a text and taken away again,
+    /// with a click of button 1 if it `has_argument`.
+    fn sweep(&mut self, text: TextId, command: &str, has_argument: bool) -> bool {
+        let start = self.said(text).len();
+        let end = start + command.len();
+        self.session.editor.change(text, start..start, command.as_bytes()).unwrap();
+        let added = if has_argument { 3 } else { 2 };
+        let steps = [(start, 0), (start, 2), (end, 2), (end, added), (end, 2), (end, 0)];
+        let is_end = self.hold(text, &steps);
+        let now = self.said(text);
+        let start = now.rfind(command).unwrap();
+        self.session.editor.change(text, start..start + command.len(), b"").unwrap();
+        is_end
+    }
+
+    /// Run a command from the tag of the window.
+    fn run(&mut self, command: &str) -> Started {
+        self.sweep(Tag(self.window), command, false);
+        self.started().expect("nothing was started")
+    }
+
+    fn started(&mut self) -> Option<Started> {
+        let Action::Start { id, request } = self.session.next_action()? else { panic!("no start") };
+        let request = Request::parse(id, &request[Request::HEAD..]).unwrap();
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        Some(Started {
+            id,
+            dir: request.dir.into(),
+            command: request.command.into(),
+            variables: [request.file, request.window, request.place].map(text),
+            is_collected: request.is_collected,
+            input: request.input.map(|input| text(&input.concat())),
+        })
+    }
+
+    fn tell(&mut self, id: u32, reports: &[Report]) {
+        reports.iter().for_each(|&report| self.session.take_report(id, report));
+    }
+
+    /// Have a command print this and end well.
+    fn finish(&mut self, id: u32, output: &str) {
+        for piece in output.as_bytes().chunks(OUTPUT_MAX) {
+            self.tell(id, &[Report::Output(piece)]);
+        }
+        self.tell(id, &[Report::Ended(""), Report::Gone]);
+    }
+
+    fn undo(&mut self) {
+        self.sweep(Tag(self.window), "Undo", false);
+    }
+}
+
+#[test]
+fn a_command_runs_in_the_directory_of_its_window() {
+    let mut user = User::new("one two\n");
+    let started = user.run("ls -l");
+    assert_eq!((started.dir.as_str(), started.command.as_str()), ("/w", "ls -l"));
+    assert_eq!((started.input, started.is_collected), (None, false));
+    let number = format!("{}", user.window.0);
+    assert_eq!(started.variables, ["/w/f", &number, ""]);
+    user.sweep(Screen, "date", false);
+    let started = user.started().unwrap();
+    assert_eq!((started.dir.as_str(), started.command.as_str()), ("/d", "date"));
+    assert_eq!(started.variables, ["", "", ""]);
+    let dir = user.session.editor.open(b"/x/", vec![], Side::Active).unwrap();
+    user.sweep(Tag(dir), "pwd", false);
+    assert_eq!(user.started().unwrap().dir, "/x");
+    assert_eq!(user.errors(), "");
+}
+
+#[test]
+fn an_argument_is_one_word_and_says_where_it_is() {
+    let mut user = User::new("é it's so\n");
+    user.select("it's so\n");
+    user.sweep(Tag(user.window), "grep -n", true);
+    let started = user.started().unwrap();
+    assert_eq!(started.command, "grep -n 'it''s so'");
+    assert_eq!(started.variables[2], "/w/f:#2,#10");
+}
+
+#[test]
+fn output_goes_to_the_window_for_messages_as_it_comes() {
+    let mut user = User::new("");
+    let id = user.run("ls").id;
+    user.tell(id, &[Report::Started(5)]);
+    assert!(user.find("/w/+Errors").is_none());
+    user.tell(id, &[Report::Output(b"a\nb")]);
+    assert_eq!(user.errors(), "a\nb");
+    user.tell(id, &[Report::Ended("no"), Report::Gone]);
+    assert_eq!(user.errors(), "a\nb\nls: exit status: no\n");
+    let shown = user.find("/w/+Errors").unwrap();
+    assert!(!user.session.editor.is_unsaved(shown).unwrap());
+    let id = user.run("true").id;
+    user.finish(id, "");
+    assert_eq!(user.errors(), "a\nb\nls: exit status: no\n");
+    user.session.editor.close(shown).unwrap();
+    let id = user.run("none").id;
+    user.tell(id, &[Report::Failed("no pipe is left")]);
+    assert_eq!(user.errors(), "none: can't start: no pipe is left\n");
+}
+
+/// Also when others print in between, and what is no character comes out as it is.
+#[test]
+fn characters_are_whole_wherever_the_output_is_cut() {
+    let text = "a\u{e9}\u{20ac}\u{1f600}z".as_bytes();
+    for cut in 0..=text.len() {
+        let mut user = User::new("");
+        let [a, b] = ["a", "b"].map(|name| user.run(name).id);
+        user.tell(a, &[Report::Output(&text[..cut])]);
+        user.tell(b, &[Report::Output(b"-")]);
+        user.tell(a, &[Report::Output(&text[cut..])]);
+        let said = user.errors();
+        assert_eq!(said.replacen('-', "", 1).as_bytes(), text, "{cut}");
+        assert_eq!(said.len(), text.len() + 1);
+    }
+    let mut user = User::new("");
+    let id = user.run("a").id;
+    user.tell(id, &[Report::Output(b"\x80\x80\x80\xff\xe2\x82"), Report::Ended("")]);
+    let errors = Body(user.find("/w/+Errors").unwrap());
+    assert_eq!(user.session.editor.bytes(errors, 0..9).unwrap(), b"\x80\x80\x80\xff\xe2\x82");
+}
+
+#[test]
+fn a_selection_is_piped_through_a_command_and_undone_at_once() {
+    for command in ["|sort", "| sort", "<sort", ">sort"] {
+        let mut user = User::new("x\nb\na\ny\n");
+        user.select("b\na\n");
+        user.hold(Tag(user.window), &[(0, 0), (0, 1), (0, 0)]);
+        let started = user.run(command);
+        assert_eq!(started.command, "sort");
+        let (is_read, is_written) = (!command.starts_with('<'), !command.starts_with('>'));
+        assert_eq!(started.input, is_read.then(|| "b\na\n".into()));
+        assert_eq!(started.is_collected, is_written);
+        user.tell(started.id, &[Report::Output(b"a\n"), Report::Errors(b"hm\n")]);
+        assert_eq!(user.body(), "x\nb\na\ny\n");
+        user.finish(started.id, "b\n");
+        if is_written {
+            assert_eq!((user.body().as_str(), user.errors().as_str()), ("x\na\nb\ny\n", "hm\n"));
+            assert_eq!(user.session.editor.selection(Body(user.window)), Ok(2..6));
+            user.undo();
+        } else {
+            assert_eq!(user.errors(), "a\nhm\nb\n");
+        }
+        assert_eq!(user.body(), "x\nb\na\ny\n");
+    }
+}
+
+/// What the user types meanwhile stays, before, after and in the text, and so does the selection.
+#[test]
+fn output_goes_where_the_text_is_by_then() {
+    let mut user = User::new("x\nb\na\ny\n");
+    user.select("b\na\n");
+    let id = user.run("|sort").id;
+    let body = Body(user.window);
+    user.hold(body, &[(0, 0), (0, 1), (0, 0)]);
+    user.session.key(Key::Typed('1'));
+    user.hold(body, &[(5, 0), (5, 1), (5, 0)]);
+    user.session.key(Key::Typed('2'));
+    user.hold(body, &[(8, 0), (8, 1), (8, 0)]);
+    user.session.key(Key::Typed('3'));
+    assert_eq!(user.body(), "1x\nb\n2a\n3y\n");
+    user.finish(id, "sorted\n");
+    assert_eq!(user.body(), "1x\nsorted\n3y\n");
+    let end = user.body().find('y').unwrap();
+    assert_eq!(user.session.editor.selection(body), Ok(end..end));
+    user.session.key(Key::Typed('4'));
+    assert_eq!(user.body(), "1x\nsorted\n34y\n");
+    user.undo();
+    user.undo();
+    assert_eq!(user.body(), "1x\nb\n2a\n3y\n");
+}
+
+#[test]
+fn a_command_that_fails_leaves_the_text() {
+    let mut user = User::new("text\n");
+    user.select("text");
+    let id = user.run("|no").id;
+    user.tell(id, &[Report::Output(b"part"), Report::Ended("bad"), Report::Gone]);
+    let id = user.run("|kill").id;
+    user.tell(id, &[Report::Started(9), Report::Output(b"part")]);
+    user.sweep(Screen, "Kill", false);
+    assert_eq!(user.session.next_action(), Some(Action::Kill { pid: 9, is_forced: false }));
+    user.tell(id, &[Report::Ended("kill"), Report::Gone]);
+    assert_eq!(user.body(), "text\n");
+    assert_eq!(
+        user.errors(),
+        "no: exit status: bad; the text stays as it is\nkill: killed; the text stays as it is\n"
+    );
+    assert!(!user.session.editor.is_unsaved(user.window).unwrap());
+}
+
+/// The window that has the output then counts as saved.
+#[test]
+fn output_without_a_place_goes_to_a_window() {
+    let mut user = User::new("text\n");
+    user.select("text");
+    let id = user.run("|sort").id;
+    user.session.editor.close(user.window).unwrap();
+    user.finish(id, "sorted\n");
+    assert_eq!(user.window_said("/w/+Output"), "sorted\n");
+    assert_eq!(user.errors(), "sort: window is gone; the output is in /w/+Output\n");
+    assert!(user.sweep(Screen, "Exit", false));
+}
+
+/// The same command again does it, as the message says.
+#[test]
+fn output_that_could_not_be_undone_is_asked_for_twice() {
+    let large = "line\n".repeat(2 << 20);
+    let mut user = User::new("text\n");
+    user.select("text\n");
+    let id = user.run("<large").id;
+    user.finish(id, &large);
+    assert_eq!(user.body(), "text\n");
+    assert_eq!(user.window_said("/w/+Output").len(), large.len());
+    let said =
+        "large: too large to undo, do it again to have it done; the output is in /w/+Output\n";
+    assert_eq!(user.errors(), said);
+    let id = user.run("<large").id;
+    user.finish(id, &large);
+    assert_eq!((user.body().len(), user.errors().as_str()), (large.len(), said));
+}
+
+/// What is left is the end, in whole lines, and the count of what is gone is right.
+#[test]
+fn output_without_end_is_dropped_from_its_start() {
+    let mut user = User::new("");
+    let id = user.run("yes").id;
+    let line = "a line of 20 bytes.\n";
+    let piece = line.repeat(400);
+    let mut count = 0;
+    while count < 5 * ERRORS_MAX / 2 {
+        user.tell(id, &[Report::Output(piece.as_bytes())]);
+        count += piece.len();
+        let errors = Body(user.find("/w/+Errors").unwrap());
+        let text = user.session.editor.text(errors).unwrap();
+        let len = text.len();
+        assert!(len <= ERRORS_MAX && (count < ERRORS_MAX || len >= ERRORS_LEFT - line.len()));
+        assert!(user.session.editor.spot(errors, len).unwrap().is_some(), "the end is not seen");
+    }
+    let said = user.errors();
+    let (first, rest) = said.split_once('\n').unwrap();
+    assert_eq!(rest, line.repeat(rest.len() / line.len()));
+    assert_eq!(first, format!("({} bytes before this were dropped)", count - rest.len()));
+}
+
+#[test]
+fn one_long_line_is_dropped_too() {
+    let mut user = User::new("");
+    let id = user.run("cat").id;
+    let piece = "\u{e9}".repeat(OUTPUT_MAX / 2);
+    for _ in 0..2 * ERRORS_MAX / piece.len() {
+        user.tell(id, &[Report::Output(piece.as_bytes())]);
+    }
+    let said = user.errors();
+    assert!(said.len() <= ERRORS_MAX);
+    assert!(said.split_once('\n').unwrap().1.chars().all(|c| c == '\u{e9}'));
+}
+
+/// The window comes in sight for the first output, and then stays as the user has it.
+#[test]
+fn a_window_that_is_put_away_stays_so() {
+    let mut user = User::new("");
+    let id = user.run("yes").id;
+    user.tell(id, &[Report::Output(b"y\n")]);
+    let errors = user.find("/w/+Errors").unwrap();
+    let other = user.session.editor.open(b"/o", vec![], Side::Right).unwrap();
+    let is_seen = |user: &User| user.session.editor.desk.window(errors).unwrap().tag.is_seen();
+    user.session
+        .editor
+        .desk
+        .click(crate::desk::Boxed::Window(other), crate::Button::Right)
+        .unwrap();
+    user.session.editor.settle().unwrap();
+    assert!(!is_seen(&user));
+    user.tell(id, &[Report::Output(b"y\n")]);
+    assert!(!is_seen(&user));
+    let id = user.run("ls").id;
+    user.tell(id, &[Report::Output(b"a\n")]);
+    assert!(is_seen(&user));
+    user.session.editor.close(errors).unwrap();
+    user.tell(id, &[Report::Output(b"b\n")]);
+    assert_eq!(user.errors(), "b\n");
+}
+
+#[test]
+fn collected_output_has_a_limit() {
+    let mut user = User::new("text\n");
+    let id = user.run("|yes").id;
+    user.tell(id, &[Report::Started(9)]);
+    let piece = [b'y'; OUTPUT_MAX];
+    for _ in 0..COLLECTED_MAX / OUTPUT_MAX {
+        user.tell(id, &[Report::Output(&piece)]);
+    }
+    assert_eq!(user.session.next_action(), None);
+    user.tell(id, &[Report::Output(&piece), Report::Output(&piece)]);
+    assert_eq!(user.session.next_action(), Some(Action::Kill { pid: 9, is_forced: false }));
+    assert_eq!(user.session.next_action(), None);
+    user.tell(id, &[Report::Ended("kill"), Report::Gone]);
+    assert_eq!(user.errors(), "yes: its output is too large; the text stays as it is\n");
+    assert_eq!(user.body(), "text\n");
+}
+
+#[test]
+fn want_of_memory_for_output_is_said() {
+    let mut user = User::new("text\n");
+    user.select("text");
+    let id = user.run("|cat").id;
+    user.tell(id, &[Report::Started(9)]);
+    with_allocations(0, || user.tell(id, &[Report::Output(b"more")]));
+    assert!(matches!(user.session.next_action(), Some(Action::Kill { pid: 9, .. })));
+    user.tell(id, &[Report::Ended("")]);
+    assert_eq!(user.errors(), "cat: out of memory; the text stays as it is\n");
+    assert_eq!(user.body(), "text\n");
+}
+
+#[test]
+fn kill_ends_the_commands_that_are_named_or_all() {
+    let mut user = User::new("");
+    let [a, b, late] = ["a 1", "b 2", "a late"].map(|command| user.run(command).id);
+    user.tell(a, &[Report::Started(10)]);
+    user.tell(b, &[Report::Started(20)]);
+    let tag = Tag(user.window);
+    let kill = |pid, is_forced| Some(Action::Kill { pid, is_forced });
+    user.sweep(tag, "Kill a c", false);
+    assert_eq!(user.errors(), "c: no such command runs\n");
+    assert_eq!(user.session.next_action(), kill(10, false));
+    assert_eq!(user.session.next_action(), None);
+    user.tell(late, &[Report::Started(30)]);
+    assert_eq!(user.session.next_action(), kill(30, false));
+    user.sweep(tag, "Kill", false);
+    let next = [(); 4].map(|()| user.session.next_action());
+    assert_eq!(next, [kill(10, true), kill(20, false), kill(30, true), None]);
+    for id in [a, b, late] {
+        user.tell(id, &[Report::Ended("kill"), Report::Output(b"left\n")]);
+    }
+    user.sweep(tag, "Kill", false);
+    assert_eq!(user.session.next_action(), None);
+    assert!(user.errors().ends_with("a: killed\nleft\nb: killed\nleft\na: killed\nleft\n"));
+}
+
+#[test]
+fn the_tag_at_the_top_lists_what_runs_long() {
+    let mut user = User::new("");
+    let before = user.said(Screen);
+    let ids = ["one", "two 2", "a-name-that-is-much-too-long"].map(|command| {
+        let id = user.run(command).id;
+        assert!(user.said(Screen) == before || id > 1);
+        user.tell(id, &[Report::Started(1), Report::Long, Report::Long]);
+        id
+    });
+    assert_eq!(user.said(Screen), before.clone() + "one two a-name-that-is-much- ");
+    user.tell(ids[0], &[Report::Ended(""), Report::Long]);
+    assert_eq!(user.said(Screen), before.clone() + "two a-name-that-is-much- ");
+    let len = user.said(Screen).len();
+    user.session.editor.change(Screen, len..len, b"mine").unwrap();
+    user.tell(ids[2], &[Report::Gone]);
+    user.tell(ids[1], &[Report::Ended("")]);
+    assert_eq!(user.said(Screen), before + "mine");
+}
+
+#[test]
+fn only_so_many_run_at_once() {
+    let mut user = User::new("");
+    let ids: Vec<_> = (0..MOST).map(|_| user.run("a").id).collect();
+    user.sweep(Tag(user.window), "ls", false);
+    assert!(user.started().is_none());
+    assert_eq!(user.errors(), "ls: too many commands run already\n");
+    user.tell(ids[3], &[Report::Ended("")]);
+    user.run("ls");
+}
+
+#[test]
+fn exit_does_not_ask_about_commands() {
+    let mut user = User::new("");
+    let id = user.run("yes").id;
+    user.tell(id, &[Report::Started(1)]);
+    assert!(user.sweep(Screen, "Exit", false));
+}
+
+#[test]
+fn what_is_no_command_is_nothing() {
+    let mut user = User::new("");
+    for command in ["|", " > ", "<"] {
+        user.sweep(Tag(user.window), command, false);
+        assert!(user.started().is_none());
+    }
+    assert_eq!(user.errors(), "");
+}

@@ -3,10 +3,12 @@
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
-//! [`processes`] says which processes there are, and what brings the input together.
+//! [`processes`] says which processes there are, and what brings the input together, and
+//! [`programs`] how commands are run.
 //!
 //! All messages that wait are taken before one picture is drawn, and nothing is shown when nothing
-//! has changed.
+//! has changed.  Then comes what commands have printed, for a moment only, so that one that prints
+//! without end holds nothing up.
 //!
 //! Files are read and written by the process that has the editor, so nothing is drawn meanwhile,
 //! and a word at the end of the first row says so where it may take long.  What is typed then is
@@ -23,18 +25,23 @@ extern crate alloc;
 
 mod disk;
 mod processes;
+mod programs;
 
-use acme::{Editor, Message, Session, TICK, message_len};
+use acme::{Editor, Message, Report, Session, TICK, message_len};
 use libr9::screen::Pixels;
 use libr9::{Error, File};
 
 use disk::Disk;
 use processes::Input;
+use programs::Programs;
 
 /// A file that a window has, and the machine's own screen has not.
 const WINDOW: &str = "/dev/wctl";
 
 const COLUMNS: usize = 2;
+
+/// The nanoseconds to take what commands print, before the next picture.
+const MOMENT: i64 = 10 * NS_PER_MS;
 
 const NS_PER_MS: i64 = 1_000_000;
 
@@ -51,7 +58,8 @@ extern "C" fn main() {
     let open = |path| File::open(path, libr9::OREAD).unwrap_or_else(|err| libr9::fail(path, err));
     let (mouse, keys) = (open("/dev/mouse"), open("/dev/kbd"));
     let dir = libr9::path_current().unwrap_or_else(|err| libr9::fail(".", err));
-    let input = Input::start(mouse, keys).unwrap_or_else(|err| libr9::fail("no process", err));
+    let started = Input::start(mouse, keys);
+    let (input, programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
     let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     let editor = Editor::new(COLUMNS).and_then(|mut editor| {
         editor.resize(pixels.screen().width, pixels.screen().height)?;
@@ -63,20 +71,27 @@ extern "C" fn main() {
     let mut names = flags.operands().peekable();
     let current = names.peek().is_none().then_some(".");
     current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
-    if let Err(err) = serve(&mut session, &mut disk, input) {
+    if let Err(err) = serve(&mut session, &mut disk, input, programs) {
         libr9::exits(err.as_str())
     }
 }
 
 /// Do what the messages say, until one ends the program, or the window is gone.
-fn serve(session: &mut Session, disk: &mut Disk, mut input: Input) -> Result<(), Error> {
+fn serve(
+    session: &mut Session,
+    disk: &mut Disk,
+    mut input: Input,
+    mut programs: Programs,
+) -> Result<(), Error> {
     let mut tick = None;
     loop {
         disk.draw(&mut session.editor)?;
         let now = libr9::nsec();
         let is_repeating = session.editor.is_repeating();
         tick = tick.or(Some(now + i64::from(TICK) * NS_PER_MS)).filter(|_| is_repeating);
-        input.wait(tick.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
+        if input.is_waiting() || !programs.is_waiting() {
+            input.wait(tick.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
+        }
         if tick.take_if(|at| libr9::nsec() >= *at).is_some() {
             session.tick();
         }
@@ -88,6 +103,14 @@ fn serve(session: &mut Session, disk: &mut Disk, mut input: Input) -> Result<(),
                 break;
             }
             input.wait(None)?;
+        }
+        programs.carry_out(session);
+        let end = libr9::nsec() + MOMENT;
+        while programs.is_waiting() {
+            programs.hear(session)?;
+            if input.is_waiting() || libr9::nsec() >= end {
+                break;
+            }
         }
     }
 }
@@ -105,6 +128,11 @@ fn take(session: &mut Session, disk: &mut Disk, input: &mut Input) -> Result<boo
             Ok(Some((Message::Mouse(pointer), len))) => (len, session.mouse(pointer, disk)),
             Ok(Some((Message::Turn, len))) => {
                 input.give_turn();
+                (len, false)
+            }
+            Ok(Some((Message::Reported, len))) => (len, false),
+            Ok(Some((Message::Failed(id, why), len))) => {
+                session.take_report(id, Report::Failed(why));
                 (len, false)
             }
             Err(_) => (message_len(input.bytes()).unwrap_or(1), false),

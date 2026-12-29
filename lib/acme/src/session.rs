@@ -11,12 +11,16 @@
 //! | `Put [file]` | its file is written, or another |
 //! | `Putall` | every window with changes whose file is there |
 //! | `New file ...` | a window for each |
+//! | `Kill [name ...]` | the running commands with these names end, or all |
 //! | `Exit` | the program is to end |
 //!
 //! They are for the window whose tag or body they are in, or in another tag for the one where
 //! something was selected or typed last.  A name that button 3 points at is opened if there
 //! is such a file.  A file that isn't there can be opened by its name: the window is empty, and
 //! `Put` makes it.  One that is open already is brought into sight, and not opened again.
+//! Any other text that button 2 points at is a program to run, as [`commands`](crate::commands)
+//! says: the session asks for that by [`Session::next_action`], and is told what becomes of it by
+//! [`Session::take_report`].
 //!
 //! Messages go to the window `+Errors` in the directory of the window that they are about.
 //!
@@ -63,6 +67,7 @@ use core::ops::Range;
 use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
 use input::{Key, Pointer};
 
+use crate::commands::Commands;
 use crate::editor::{Editor, Error, Piece, Side, Task, TextId, WindowId};
 use crate::names;
 
@@ -190,11 +195,12 @@ pub struct Session {
     known: Vec<Known>,
     /// Whether the last event had no memory, which is said only once.
     is_short: bool,
+    pub(crate) commands: Commands,
 }
 
 impl Session {
     pub fn new(editor: Editor, dir: String) -> Session {
-        Session { editor, dir, known: Vec::new(), is_short: false }
+        Session { editor, dir, known: Vec::new(), is_short: false, commands: Commands::default() }
     }
 
     /// Take a message of the mouse, and return whether the program is to end.
@@ -255,8 +261,7 @@ impl Session {
     fn run(&mut self, command: &Piece, argument: Option<&Piece>, files: &mut impl Files) -> bool {
         let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let Some(name) = words.next() else { return false };
-        let argument = argument.map(|piece| piece.bytes.trim_ascii());
-        let mut arguments = words.chain(argument);
+        let mut arguments = words.chain(argument.map(|piece| piece.bytes.trim_ascii()));
         let dir = self.directory(command.text);
         let window = command.text.window().or(self.editor.last().and_then(TextId::window));
         let result = match (name, window) {
@@ -272,7 +277,14 @@ impl Session {
             (b"Get", Some(id)) => self.get(id, &dir, arguments.next(), files),
             (b"Put", Some(id)) => self.put(id, &dir, arguments.next(), files),
             (b"Get" | b"Put", None) => Err(with(&String::from_utf8_lossy(name))("no window")),
-            _ => Err(with(&String::from_utf8_lossy(name))("unknown command")),
+            (b"Kill", _) => {
+                self.kill(&dir, arguments);
+                Ok(())
+            }
+            _ => {
+                self.start(command, argument, window, &dir);
+                Ok(())
+            }
         };
         self.report(&dir, result);
         false
@@ -605,20 +617,7 @@ impl Session {
     /// Put `text` at the end of the window for messages of the directory `dir`.  Without memory
     /// for that nothing can be said.
     pub fn say(&mut self, dir: &str, text: &str) {
-        let name = names::of_directory(dir) + names::ERRORS;
-        let mut windows = self.windows().into_iter();
-        let held = windows.find(|&id| {
-            self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
-        });
-        let id = match held {
-            Some(id) => self.editor.reveal(id).map(|()| id),
-            None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right),
-        };
-        let _ = id.and_then(|id| {
-            let body = TextId::Body(id);
-            let end = self.editor.text(body)?.len();
-            self.editor.change(body, end..end, text.as_bytes())
-        });
+        let _ = self.add_line(dir, text);
     }
 }
 

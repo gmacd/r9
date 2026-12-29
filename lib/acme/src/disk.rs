@@ -926,15 +926,13 @@ fn get_of_what_cannot_be_undone_needs_to_be_asked_for_twice() {
 }
 
 #[test]
-fn new_opens_files_and_other_words_are_unknown() {
+fn new_opens_files() {
     let (mut user, id) = User::with_file("");
     user.disk.put("/d/a", 0o644, b"a\n");
     user.run(id, "New a b");
     let mut names = user.names();
     names.sort_unstable();
     assert_eq!(names, ["/d/a", "/d/b", "/d/f"]);
-    user.run(id, "ls -l");
-    assert_eq!(user.errors("/d"), "ls: unknown command\n");
 }
 
 #[test]

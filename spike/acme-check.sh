@@ -7,8 +7,12 @@
 # 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
 # and one in directories that are bound together stay where they are; keys that are typed after a
 # click while a file is saved go to the text that was clicked; and no process of acme is left
-# after Exit, a kill of all or only the first, and when its window is deleted.
-# With KEEP_SHOT the last screenshot is kept in that file.
+# after Exit, a kill of all or only the first, and when its window is deleted.  Commands run from
+# tags too: `ls` and `grep -n` print to a window, a selection is piped through a sort and that is
+# undone, 200 KB go through `cat`, keys and Kill work while a command prints without end, and no
+# command is left after Exit and a kill.
+# With KEEP_SHOT the last screenshot is kept in that file.  With KEEP_RUN one of the output of
+# `grep -n` is.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -27,6 +31,7 @@ limit=${BOOT_TIMEOUT:-240}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 mkdir "$dir/files"
 seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
+head -n 3200 "$dir/files/big" >"$dir/files/middle"
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt --disk "$dir/disk") || exit 1
 set -- $args
@@ -119,6 +124,36 @@ type_keys() {
     for key; do echo "sendkey $key 10" >&3; done
 }
 
+# Type the text $2 in the tag at the height 74, after the text $1, and then Escape, which selects
+# it.  QEMU keeps some 16 keys that the machine hasn't asked for, so the caret is waited for.
+type_text() {
+    place=${#1} rest=$2
+    while [ -n "$rest" ]; do
+        c=${rest%"${rest#?}"} rest=${rest#?} place=$((place + 1))
+        case $c in
+        ' ') c=spc ;; -) c=minus ;; .) c=dot ;; /) c=slash ;;
+        '|') c=shift-less ;; '<') c=shift-comma ;;
+        esac
+        type_keys "$c"
+        if [ $((place % 6)) -eq 0 ] || [ -z "$rest" ]; then
+            x=$((26 + place % 48 * 10)) y=$((74 + place / 48 * 20))
+            wait_for "\"$2\" is not typed" has_pixels $x,$((y + 1)),000000 $x,$((y + 18)),000000
+        fi
+    done
+    type_keys esc
+}
+
+# Run the command $2, written at the end of the tag at the height 74 that says $1.  A click there
+# comes first if $3 is given, and otherwise it takes the place of the one before.
+command() {
+    end_x=$((26 + 10 * ${#1}))
+    [ -n "${3:-}" ] && click $left $end_x 84
+    go $((end_x + 5)) 84
+    type_text "$1" "$2"
+    wait_for "$2 is not selected" has_pixels "$((end_x + 9)),75,98dce8"
+    click $middle $((end_x + 5)) 84
+}
+
 tag=e4f8fc body=fffee6 blank=f4f4f0 filled=101870
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
 shell "acme" "acme: no window: run it as"
@@ -164,10 +199,10 @@ wait_for "typing changes nothing" has_pixels "$box,$filled"
 said() { has_pixels 1000,84,$tag && od -An -v -tx1 -j "$header" -N $((1024 * 170 * 3)) "$dir/shot.ppm" | cksum; }
 before=$(said)
 changed() { [ "$(said)" != "$before" ]; }
-run "Newcol Exit" 30 Exit
+run "Newcol Kill Exit" 30 Exit
 wait_for "Exit says nothing" changed
 shell "if(! gone) echo it^' is there'" "it is there"
-run "Newcol Exit" 30 Exit
+run "Newcol Kill Exit" 30 Exit
 until_shell gone "Exit leaves a process"
 wait_for "the window is still there" has_pixels 500,400,304050
 
@@ -250,7 +285,89 @@ start a
 shell "x=\`{ps | grep acme}; kill -x \$x(1); echo one^' was killed'" "one was killed"
 until_shell gone "the end of the first process leaves another"
 start a
-shell "for(w in /mnt/*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
+shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
 until_shell gone "a window that is deleted leaves a process"
+
+# Commands.  There is no sort and no yes on the machine, so the shell brings them for acme.  A
+# command runs when a shell has it as an argument.
+shell "fn sort { rm -rf /tmp/s; mkdir /tmp/s; for(i in \`{cat}) touch /tmp/s/\$i; cd /tmp/s; ls }; echo it^' sorts'" "it sorts"
+shell "fn yes { while() cat /n/disk/middle }; echo it^' prints'" "it prints"
+shell "fn runs { {for(i in /proc/*/args) {cat \$i; echo}} >[2]/dev/null | grep '^[^ ]*'^\$1 >/dev/null }; echo it^' looks'" "it looks"
+shell "rm -rf x y; {echo b; echo c; echo a} >a; echo there^' is text'" "there is text"
+start a
+# Whether the rows of the second column from the first on have text, or not, as each argument says.
+rows() {
+    has_pixels || return 1
+    y=104
+    for wanted; do
+        got=no
+        od -An -v -tx1 -w3 -j $((header + (y * 1024 + 530) * 3)) -N 600 "$dir/shot.ppm" |
+            grep -q "00 00 00" && got=yes
+        [ $got = "$wanted" ] || return 1
+        y=$((y + 20))
+    done
+}
+clean="/tmp/t/a Del Snarf | Look "
+command "$clean" "ls /tmp/t" first
+wait_for "ls prints nothing" rows yes yes no
+command "$clean" "grep -n . a /dev/null"
+wait_for "grep prints nothing" rows yes yes yes yes yes no
+[ -n "${KEEP_RUN:-}" ] && cp "$dir/shot.ppm" "$KEEP_RUN"
+
+# Select the three lines, and sort them.
+go 27 104
+echo "mouse_button $left" >&3
+go 27 158
+echo "mouse_button 0" >&3
+command "$clean" "|sort"
+wait_for "|sort changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Undo Put" 74 Put
+until_shell "has a 'a b c'" "the lines are not sorted"
+run "/tmp/t/a Del Snarf Undo" 74 Undo
+wait_for "Undo changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Redo Put" 74 Put
+until_shell "has a 'b c a'" "one Undo leaves something of |sort"
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+
+# Undo has selected the lines, and what takes their place is selected again.
+shell "cp /n/disk/middle /tmp/m; echo it^' is near'" "it is near"
+command "/tmp/t/a Del Snarf Redo | Look " "<cat /tmp/m"
+wait_for "<cat changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Undo Put" 74 Put
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+command "/tmp/t/a Del Snarf Undo | Look " "|cat"
+wait_for "|cat changes nothing" has_pixels "16,84,$filled"
+run "/tmp/t/a Del Snarf Undo Put" 74 Put
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+shell "fn sum { sed -n '1p; 1600p; \$p' \$1; cat \$1 | wc }; sum /tmp/m >/tmp/want; echo it^' is known'" "it is known"
+until_shell "{sum a >/tmp/got; x=\`{cat /tmp/got}; has /tmp/want \$\"x}" "200 KB don't come through |cat"
+
+# A command that prints without end: its name is in the first tag, keys work, and Kill.
+command "/tmp/t/a Del Snarf Undo | Look " yes
+wait_for "yes prints nothing" rows yes yes yes yes yes yes yes yes yes yes
+is_named() {
+    has_pixels && od -An -v -tx1 -w3 -j $((header + (40 * 1024 + 196) * 3)) -N 90 "$dir/shot.ppm" |
+        grep -q "00 00 00"
+}
+wait_for "the first tag doesn't say that yes runs" is_named
+until_shell "{runs 'rc -c yes'}" "yes doesn't run"
+go 200 600
+type_keys q
+wait_for "keys do nothing while yes runs" has_pixels "16,84,$filled"
+run "Newcol Kill Exit" 30 Kill
+until_shell "{! runs 'rc -c yes'}" "Kill leaves yes"
+run "/tmp/t/a Del Snarf Undo Put" 74 Put
+wait_for "Put leaves the text unsaved" has_pixels "16,84,ffffff"
+
+# No command stays when acme ends by Exit or by a kill.
+command "/tmp/t/a Del Snarf Undo | Look " "sleep 1000"
+until_shell "{runs 'sleep 1000'}" "sleep doesn't run"
+run "Newcol Kill Exit" 30 Exit
+until_shell "{gone && ! runs 'sleep 1000'}" "Exit leaves a command"
+start a
+command "$clean" yes first
+until_shell "{runs 'rc -c yes'}" "yes doesn't run"
+shell "kill acme | rc; echo acme^' was killed'" "acme was killed"
+until_shell "{gone && ! runs 'rc -c yes'}" "a kill leaves a command"
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

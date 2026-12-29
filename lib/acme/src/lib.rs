@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod area;
 mod command;
+mod commands;
 mod desk;
 #[cfg(all(test, not(miri)))]
 mod disk;
@@ -25,6 +26,9 @@ mod names;
 mod pane;
 #[cfg(test)]
 mod played;
+mod report;
+#[cfg(all(test, not(miri)))]
+mod running;
 #[cfg(all(test, not(miri)))]
 mod scenes;
 mod session;
@@ -39,8 +43,10 @@ mod view;
 mod wrap;
 
 pub use area::{Damage, Rect};
+pub use commands::Action;
 pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
 pub use message::{Message, Relay, message_len};
 pub use mouse::TICK;
+pub use report::{OUTPUT_MAX, REPORT_MAX, Report, Request};
 pub use session::{Files, Session};
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

@@ -5,12 +5,14 @@
 //!
 //! - One each reads `mouse` and `kbd` of the window, and writes what it gets to the pipe, as
 //!   the messages of [`acme::Message`].
-//! - One waits for the end of the first, in whatever way that comes, and then ends the others,
-//!   which may be waiting for input that keeps the window there.
+//! - One runs the commands, as [`programs`](crate::programs) says.  It gets to know the end of the
+//!   first, in whatever way that comes, and then ends the others, which may be waiting for input
+//!   that keeps the window there.
 //!
-//! They are a note group of their own, so that a ^C elsewhere is not for them.  When the window
-//! is deleted, the reads of the two fail, they say so, and all end.  If the first and the one
-//! that waits for it are both killed, and the others not, those stay until the next input.
+//! They are a note group of their own, so that a ^C elsewhere is not for them, nor what ends a
+//! command.  When the window is deleted, the reads of the two fail, they say so, and all end.  If
+//! the first and the one that runs commands are both killed, and the others not, those stay until
+//! the next input.
 //!
 //! # What the pipe promises
 //!
@@ -29,27 +31,35 @@
 //! - A full pipe can't hang: the readers wait only for the first process to read, and that never
 //!   waits for them, as it writes one byte for each move, and the pipe can't hold so many moves
 //!   as it has room for bytes in the other direction.
+//! - What commands print has a pipe of its own, so that keys and the mouse never wait behind it.
+//!   Here comes one byte for each piece of it.
 //! - The first process finds out by a stat how many bytes wait, and takes them all before it
 //!   draws.
 //!
 //! # What repeats
 //!
-//! A read that is to end at some time has an alarm.  One that goes off just before the read
-//! begins would be lost, so its handler sets the next.
+//! A read that is to end at some time has an alarm.  One that goes off just before the read begins
+//! would be lost, so its handler sets the next while a read is to end.  No alarm comes in the
+//! middle of a write, which could be cut in two by it and have another's bytes in between.
 
 use alloc::format;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use acme::{Relay, TICK};
 use input::Pointer;
 use libr9::{Error, File, Forked};
 
+use crate::programs::{self, Programs};
+
 /// The number of descriptors a process can have.
 const NFD: u64 = 64;
 
-/// How each process is forked: with its own copy of the descriptors, to close, a name space with
-/// no mounts, an empty environment, and no parent to wait for it.
-const DETACHED: u64 =
-    libr9::RFPROC | libr9::RFFDG | libr9::RFCNAMEG | libr9::RFCENVG | libr9::RFNOWAIT;
+/// How each process is forked: with its own copy of the descriptors, to close, and no parent to
+/// wait for it.
+pub const DETACHED: u64 = libr9::RFPROC | libr9::RFFDG | libr9::RFNOWAIT;
+
+/// And one that needs no files, with a name space without mounts and an empty environment.
+const BARE: u64 = DETACHED | libr9::RFCNAMEG | libr9::RFCENVG;
 
 /// The milliseconds after which a move that is held back is looked at again.
 const SOON: u64 = 10;
@@ -57,30 +67,26 @@ const SOON: u64 = 10;
 /// More than a message of any kind has.
 const PIPE_LEN: usize = 8192;
 
-/// The messages to the first process, and what keeps the others alive.
+/// Whether a read has an alarm.
+static IS_TIMED: AtomicBool = AtomicBool::new(false);
+
+/// The messages to the first process.
 pub struct Input {
     pipe: File,
-    /// The only descriptor of this end, whose close says that this process has ended.
-    _alive: File,
     bytes: [u8; PIPE_LEN],
     len: usize,
 }
 
 impl Input {
-    /// Start the others, which get `mouse` and `keys`.
-    pub fn start(mouse: File, keys: File) -> Result<Input, Error> {
+    /// Start the others, which get `mouse` and `keys`, before this process has any texts.
+    pub fn start(mouse: File, keys: File) -> Result<(Input, Programs), Error> {
         let _ = libr9::on_note(handle);
         libr9::new_note_group()?;
         let (pipe, to) = File::pipe()?;
-        let (alive, end) = File::pipe()?;
-        start(&[&end], || {
-            let _ = end.read(&mut [0]);
-            let pid = libr9::own_pid()?;
-            File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE)?.write(b"hangup")
-        })?;
-        start(&[&mouse, &to], || end_with(pass_mouse(&mouse, &to), &to))?;
-        start(&[&keys, &to], || end_with(pass_keys(&keys, &to), &to))?;
-        Ok(Input { pipe, _alive: alive, bytes: [0; PIPE_LEN], len: 0 })
+        let programs = Programs::start(&to)?;
+        start(BARE, &[&mouse, &to], || end_with(pass_mouse(&mouse, &to), &to))?;
+        start(BARE, &[&keys, &to], || end_with(pass_keys(&keys, &to), &to))?;
+        Ok((Input { pipe, bytes: [0; PIPE_LEN], len: 0 }, programs))
     }
 
     /// Wait for more bytes, but no longer than `ms` milliseconds if that is given.
@@ -120,38 +126,56 @@ impl Input {
 /// Do what the alarm of a read is for.
 fn handle(note: &str) -> bool {
     if note == "alarm" {
-        libr9::alarm(TICK.into());
+        if IS_TIMED.load(Ordering::Relaxed) {
+            libr9::alarm(TICK.into());
+        }
         return true;
     }
-    note == libr9::NOTE_CLOSED_PIPE
+    note == libr9::NOTE_CLOSED_PIPE || programs::is_kept(note)
 }
 
-/// Start a process that does `work` with the descriptors of `files`, and has no others.
-fn start(files: &[&File], work: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
-    if let Forked::Parent(_) = libr9::fork(DETACHED)? {
-        return Ok(());
+/// Start a process, made with `flags`, that does `work` with the descriptors of `files` and has no
+/// others.  Return its number.
+pub fn start(
+    flags: u64,
+    files: &[&File],
+    work: impl FnOnce() -> Result<(), Error>,
+) -> Result<u64, Error> {
+    if let Forked::Parent(pid) = libr9::fork(flags)? {
+        return Ok(pid);
     }
-    for other in (0..NFD).filter(|other| files.iter().all(|file| file.fd() != *other)) {
-        let _ = File::from_fd(other).close();
-    }
+    close_but(files);
     libr9::exits(work().err().as_ref().map_or("", Error::as_str))
 }
 
-/// Read once, but wait no longer than `ms` milliseconds if that is given: then the error is that of
+/// Close all descriptors but those of `files`.
+pub fn close_but(files: &[&File]) {
+    for other in (0..NFD).filter(|other| files.iter().all(|file| file.fd() != *other)) {
+        let _ = File::from_fd(other).close();
+    }
+}
+
+/// Do `work`, which waits once, but for no longer than `ms` milliseconds: then its error is that of
 /// a note.
+pub fn within<T>(ms: u64, work: impl FnOnce() -> T) -> T {
+    IS_TIMED.store(true, Ordering::Relaxed);
+    libr9::alarm(ms.max(1));
+    let result = work();
+    IS_TIMED.store(false, Ordering::Relaxed);
+    libr9::alarm(0);
+    result
+}
+
+/// Read once, but wait no longer than `ms` milliseconds if that is given.
 fn read_for(file: &File, buf: &mut [u8], ms: Option<u64>) -> Result<usize, Error> {
-    if let Some(ms) = ms {
-        libr9::alarm(ms.max(1));
+    match ms {
+        Some(ms) => within(ms, || file.read(buf)),
+        None => file.read(buf),
     }
-    let read = file.read(buf);
-    if ms.is_some() {
-        libr9::alarm(0);
-    }
-    read
 }
 
 /// The bytes that a read of this end of a pipe would give now.
-fn waiting(pipe: &File) -> usize {
+pub fn waiting(pipe: &File) -> usize {
     pipe.stat().map_or(0, |stat| stat.length as usize)
 }
 
