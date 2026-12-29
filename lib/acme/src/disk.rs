@@ -56,6 +56,8 @@ struct Disk {
     device: Option<u8>,
     /// The files that were asked for.
     asked: Vec<String>,
+    /// Where the mouse was moved to last.
+    pointed: Option<(i32, i32)>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -164,6 +166,10 @@ impl Files for Disk {
         let notice = editor.desk.notice.as_ref().unwrap().text();
         let said = String::from_utf8(notice.slices(0..notice.len()).concat()).unwrap();
         self.done.push(said.trim().into());
+    }
+
+    fn point(&mut self, x: i32, y: i32) {
+        self.pointed = Some((x, y));
     }
 
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason> {

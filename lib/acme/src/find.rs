@@ -18,17 +18,17 @@
 //! `Look` searches for the text after it, or for what button 1 pointed at when that is given as an
 //! argument, or for the selection in the body, and starts at the end of that selection.
 //!
-//! # The mouse stays where it is
+//! # The mouse goes along
 //!
-//! In Plan 9 it jumps to what was found, and another click there finds the next.  No program in
-//! a window can move it here, but as the search goes on from a selection that is the same text,
-//! clicks at one spot go from one place to the next too.  What that costs: with one place
-//! selected, a click on another of the same word goes on from the selected one, and not from
-//! where the mouse is.
+//! After button 3 the mouse is to be on the first character of what was found, so that another
+//! click there finds the next.  In a file that is shown without a place that is the selection, or
+//! the first character in sight when the selection isn't.  When there is something to tell, or
+//! nothing was found, the mouse stays, and so it does after `Look`, for another click on that.
 //!
-//! When the window has to scroll, another text is under the mouse.  Then the mouse is to be moved
-//! to what is selected, or the word clicked in the tag, or `Look` there with button 2, which stay
-//! where they are.
+//! The window system may refuse to move it, as when the user has gone on to another window.  As
+//! the search goes on from a selection that is the same text, clicks at one spot go from one place
+//! to the next then too.  What that costs: with one place selected, a click on another of the same
+//! word goes on from the selected one, and not from where the mouse is.
 //!
 //! # What it costs
 //!
@@ -51,66 +51,77 @@ impl Session {
     /// Do what button 3 asks for, which was swept over `wanted`, or clicked at `click`.
     pub(crate) fn look(&mut self, wanted: &Piece, click: Option<usize>, files: &mut impl Files) {
         let dir = self.directory(wanted.text);
-        let result = self.look_in(&dir, wanted, click, files);
-        self.report(&dir, result);
+        let shown = self.look_in(&dir, wanted, click, files);
+        if let Ok(Some(id)) = shown
+            && let Some((x, y)) = self.point(id)
+        {
+            files.point(x, y);
+        }
+        self.report(&dir, shown.map(drop));
     }
 
+    /// Where the mouse is to be in a window that something was found in, if the window has room.
+    fn point(&mut self, id: WindowId) -> Option<(i32, i32)> {
+        self.editor.desk.pane_mut(TextId::Body(id)).ok()?.point()
+    }
+
+    /// Return the window in which something was found, if there is one.
     fn look_in(
         &mut self,
         dir: &str,
         wanted: &Piece,
         click: Option<usize>,
         files: &mut impl Files,
-    ) -> Result<(), Fault> {
+    ) -> Result<Option<WindowId>, Fault> {
         let text = wanted.text;
         let whole = wanted.bytes.trim_ascii();
         let selection = self.editor.selection(text).map_err(with("Look"))?;
         let Some(at) = click.filter(|at| !selection.contains(at)) else {
             let target = pointed::swept(whole);
-            let is_shown = match target {
-                Some(target) => self.visit(dir, text, target, files)?,
-                None => false,
-            };
-            if !is_shown && !self.visit(dir, text, unsaid(whole), files)? {
-                self.search(text, &wanted.bytes, wanted.range.end)?;
+            for target in target.into_iter().chain([unsaid(whole)]) {
+                if let Some(id) = self.visit(dir, text, target, files)? {
+                    return Ok(Some(id));
+                }
             }
-            return Ok(());
+            return self.search(text, &wanted.bytes, wanted.range.end);
         };
         let around = at.saturating_sub(REACH)..at.saturating_add(REACH);
         let start = self.editor.text(text).map_err(with("Look"))?.floor(around.start);
         let around = self.editor.piece(text, around).map_err(with("Look"))?;
         let target = pointed::clicked(&around.bytes, at - start);
         if let Some(target) = target
-            && self.visit(dir, text, target, files)?
+            && let Some(id) = self.visit(dir, text, target, files)?
         {
-            return Ok(());
+            return Ok(Some(id));
         }
         let word = pointed::trimmed(whole);
         let asked = target.map(|target| target.name);
         let is_whole = asked.is_none() && word != whole;
-        if is_whole && self.visit(dir, text, unsaid(whole), files)? {
-            return Ok(());
+        if is_whole && let Some(id) = self.visit(dir, text, unsaid(whole), files)? {
+            return Ok(Some(id));
         }
-        if asked == Some(word) || !self.visit(dir, text, unsaid(word), files)? {
-            self.search(text, word, wanted.range.start + word.len())?;
+        if asked != Some(word)
+            && let Some(id) = self.visit(dir, text, unsaid(word), files)?
+        {
+            return Ok(Some(id));
         }
-        Ok(())
+        self.search(text, word, wanted.range.start + word.len())
     }
 
-    /// Show the file and the place of `target`, which is in the text `from`.  Return false when
-    /// there is no such file.
+    /// Show the file and the place of `target`, which is in the text `from`.  Return the
+    /// window, or `None` when there is no such file.
     fn visit(
         &mut self,
         dir: &str,
         from: TextId,
         target: Target,
         files: &mut impl Files,
-    ) -> Result<bool, Fault> {
+    ) -> Result<Option<WindowId>, Fault> {
         let (id, path) = if target.name.is_empty() {
             let id = if target.place == Place::Unsaid { None } else { self.window(from) };
             (id, String::new())
         } else {
-            let Ok(path) = names::resolve(dir, target.name) else { return Ok(false) };
+            let Ok(path) = names::resolve(dir, target.name) else { return Ok(None) };
             let id = match self.holder(&path) {
                 Some(id) => {
                     self.editor.reveal(id).map_err(with(&path))?;
@@ -124,9 +135,9 @@ impl Session {
             };
             (id, path)
         };
-        let Some(id) = id else { return Ok(false) };
+        let Some(id) = id else { return Ok(None) };
         let (first, column, last) = match target.place {
-            Place::Unsaid => return Ok(true),
+            Place::Unsaid => return Ok(Some(id)),
             Place::At(address, column) => (address, column, None),
             Place::Lines(first, last) => (first, None, Some(last)),
         };
@@ -137,7 +148,7 @@ impl Session {
             place = if at == 0 { found } else { place.start..found.end };
         }
         self.editor.select(TextId::Body(id), place).map_err(with(&path))?;
-        Ok(true)
+        Ok(Some(id))
     }
 
     /// Where an address is in the body of a window.  A character after the end of the line is
@@ -174,13 +185,19 @@ impl Session {
     }
 
     /// Select where `wanted`, which ends at `end` in `text`, is next in the body of the window
-    /// that `text` is of.
-    fn search(&mut self, text: TextId, wanted: &[u8], end: usize) -> Result<(), Fault> {
-        let Some(id) = self.window(text) else { return Ok(()) };
+    /// that `text` is of.  Return the window if it is there.
+    fn search(
+        &mut self,
+        text: TextId,
+        wanted: &[u8],
+        end: usize,
+    ) -> Result<Option<WindowId>, Fault> {
+        let Some(id) = self.window(text) else { return Ok(None) };
         let is_from_body = matches!(text, TextId::Body(_));
         let is_selected = self.is_selected(id, wanted).map_err(with("Look"))?;
         let from = (is_from_body && !is_selected).then_some(end);
-        self.search_in(id, wanted, from).map_err(with("Look"))
+        let is_found = self.search_in(id, wanted, from).map_err(with("Look"))?;
+        Ok(is_found.then_some(id))
     }
 
     /// Whether the selection in the body of a window is the text `wanted`.
@@ -192,14 +209,18 @@ impl Session {
     }
 
     /// Select where `wanted` is next in the body of a window from `from` on, or else from the
-    /// end of the selection.
-    fn search_in(&mut self, id: WindowId, wanted: &[u8], from: Option<usize>) -> Result<(), Error> {
+    /// end of the selection.  Return whether it is there.
+    fn search_in(
+        &mut self,
+        id: WindowId,
+        wanted: &[u8],
+        from: Option<usize>,
+    ) -> Result<bool, Error> {
         let body = TextId::Body(id);
         let from = from.unwrap_or(self.editor.selection(body)?.end);
-        match self.editor.find(body, wanted, from)? {
-            Some(found) => self.editor.select(body, found),
-            None => Ok(()),
-        }
+        let Some(found) = self.editor.find(body, wanted, from)? else { return Ok(false) };
+        self.editor.select(body, found)?;
+        Ok(true)
     }
 
     /// Do the command `Look` in a window.
@@ -220,7 +241,7 @@ impl Session {
             }
             (written, _) => written,
         };
-        self.search_in(id, wanted, None).map_err(with("Look"))
+        self.search_in(id, wanted, None).map(drop).map_err(with("Look"))
     }
 }
 

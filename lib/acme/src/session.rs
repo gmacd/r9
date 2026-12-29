@@ -107,6 +107,8 @@ const REFUSALS: [&str; 8] = [
 pub trait Files {
     /// Show what has changed in the editor, before something that takes long.
     fn show(&mut self, editor: &mut Editor);
+    /// Move the mouse to a point of the screen, if that can be done.
+    fn point(&mut self, x: i32, y: i32);
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>, Reason>;
     /// Give `each` the name of everything in a directory, and whether it is one.
