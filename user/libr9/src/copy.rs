@@ -54,7 +54,8 @@ pub struct Copying<'a> {
 
 impl<'a> Copying<'a> {
     /// Open `source`, and then make `dest` with its mode, or empty it when it is
-    /// there.  A directory as either is refused, and so are two paths of one file.
+    /// there.  A directory as either is refused, and so are two paths of one file, as far as
+    /// [`may_be_same_file`](crate::OwnedStat::may_be_same_file) can tell.
     pub fn start(source: &'a str, dest: &'a str) -> Result<Copying<'a>, Fault<'a>> {
         let stat = path_stat(source).map_err(|err| (source, err))?;
         if stat.is_dir() {
@@ -62,7 +63,7 @@ impl<'a> Copying<'a> {
         }
         let old = path_stat(dest).ok();
         if let Some(old) = &old {
-            if old.is_same_file(&stat) {
+            if old.may_be_same_file(&stat) {
                 return Err((source, "cannot copy a file onto itself".into()));
             }
             if old.is_dir() {

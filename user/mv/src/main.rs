@@ -26,7 +26,7 @@ extern "C" fn main() {
 fn move_file<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
     let stat = path_stat(source).map_err(|err| (source, err))?;
     let old = path_stat(dest).ok();
-    if old.as_ref().is_some_and(|old| old.is_same_file(&stat)) {
+    if old.as_ref().is_some_and(|old| old.may_be_same_file(&stat)) {
         return Err((source, "cannot move a file onto itself".into()));
     }
     let (mut from, mut to) = ([0; path::PATH_MAX], [0; path::PATH_MAX]);

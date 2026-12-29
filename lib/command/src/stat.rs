@@ -43,6 +43,15 @@ impl OwnedStat {
         id(self) == id(other)
     }
 
+    /// Whether both may be of one file.  A server that is mounted twice has a `dev` for each
+    /// mount, and nothing says that its files are the same ones.  Two that differ in no more
+    /// than that and in when they were read are taken for one, to be safe.
+    pub fn may_be_same_file(&self, other: &OwnedStat) -> bool {
+        let is_mounted = self.ty == u16::from(b'M');
+        let twin = || OwnedStat { dev: other.dev, atime: other.atime, ..self.clone() };
+        self.is_same_file(other) || is_mounted && twin() == *other
+    }
+
     /// The order by name, in bytes.
     pub fn by_name(&self, other: &OwnedStat) -> Ordering {
         self.name.cmp(&other.name)
@@ -167,6 +176,21 @@ mod tests {
         assert!(!same(Stat { dev: 3, ..stat }));
         assert!(!same(Stat { ty: 0, ..stat }));
         assert!(!same(Stat { qid: Qid { path: 8, ..qid }, ..stat }));
+    }
+
+    #[test]
+    fn a_file_of_another_mount_may_be_the_same() {
+        let qid = Qid { path: 7, version: 1, ty: 0 };
+        let stat = Stat { ty: 77, dev: 2, qid, name: "a", ..Stat::unchanged() };
+        let may = |one: Stat, other: Stat| {
+            OwnedStat::from(&one).may_be_same_file(&OwnedStat::from(&other))
+        };
+        assert!(may(stat, Stat { dev: 3, atime: 1, ..stat }));
+        assert!(may(stat, Stat { name: "b", length: 0, ..stat }));
+        assert!(!may(stat, Stat { dev: 3, length: 0, ..stat }));
+        assert!(!may(stat, Stat { dev: 3, mtime: 1, ..stat }));
+        assert!(!may(stat, Stat { dev: 3, qid: Qid { version: 2, ..qid }, ..stat }));
+        assert!(!may(Stat { ty: 99, ..stat }, Stat { ty: 99, dev: 3, ..stat }));
     }
 
     #[test]

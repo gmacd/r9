@@ -281,6 +281,33 @@ fn make_large() {
     works("ramfs", &["-m", "1", "full"]);
 }
 
+/// Have a new server of files, and mount it on the new directories `one` and `two`.  It ends
+/// when both are unbound.
+fn mount_twice() {
+    works("ramfs", &["-s", "twice"]);
+    for dir in ["one", "two"] {
+        make_dir(dir);
+        works("mount", &["-c", "/srv/twice", dir]);
+    }
+    remove_all(&["/srv/twice"]);
+}
+
+/// Expect `name` to refuse to put a file on itself, with `error`, where the file is reached by
+/// two mounts of its server, and to put it on another there.
+#[track_caller]
+fn keeps_twice_mounted(name: &str, error: &str) {
+    mount_twice();
+    make_file("one/f", b"kept", 0o644);
+    make_file("one/g", b"other", 0o644);
+    fails(name, &["one/f", "two/f"], &[("one/f", error)]);
+    fails(name, &["one/f", "two"], &[("one/f", error)]);
+    expect_file("one/f", b"kept", 0o644);
+    works(name, &["one/f", "two/g"]);
+    expect_file("one/g", b"kept", 0o644);
+    unbind("one");
+    unbind("two");
+}
+
 /// The bytes of a file that does not fit in a tree of a megabyte.
 const LARGE: u64 = 1200 * 1024;
 
@@ -318,6 +345,8 @@ fn check_cp() {
     }
     expect_file("a", &data, 0o600);
     expect_file("d/a", &data, 0o600);
+
+    keeps_twice_mounted("cp", SELF);
 
     make_large();
     fails("cp", &["large", "new", "full"], &[("full/large", "file system full")]);
@@ -382,6 +411,8 @@ fn check_mv() {
     fails("mv", &["a", "b"], &faults);
     unbind("a");
     expect_file("a", b"a", 0o644);
+
+    keeps_twice_mounted("mv", SELF);
 
     make_large();
     fails("mv", &["large", "a", "full"], &[("full/large", "file system full")]);
