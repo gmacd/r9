@@ -77,6 +77,9 @@ const NO_DISK_HOME: &str = "/tmp";
 const DISKFS: &str = "diskfs";
 const POST: &str = "initdisk";
 
+/// The bits of a file's mode that let anyone write it.
+const WRITE: u32 = 0o222;
+
 /// The partition that is all of a disk.
 const WHOLE: &str = "data";
 
@@ -162,13 +165,14 @@ fn set_up() {
         Ok(status) => libr9::eprintln!("init: usbd: {status}"),
         Err(err) => libr9::report("usbd", err),
     }
-    let is_mounted = mount_disk();
-    if let Ok(true) = is_mounted {
+    let mounted = mount_disk();
+    if let Ok(Some(_)) = mounted {
         add_disk();
     } else if File::open(BUILDS[0], libr9::OREAD).is_ok() {
         libr9::eprintln!("init: no disk with the other programs: only those in /boot/bin");
     }
-    let home = match is_mounted.and_then(|is_mounted| is_mounted.then(make_home).transpose()) {
+    let is_writable = mounted.map(|mounted| mounted == Some(true));
+    let home = match is_writable.and_then(|is_writable| is_writable.then(make_home).transpose()) {
         Ok(home) => home.unwrap_or(NO_DISK_HOME),
         Err(err) => {
             libr9::report(DISK, err);
@@ -203,9 +207,9 @@ fn add_disk() {
     }
 }
 
-/// Mount the first disk that has a file system, and return whether there is one.  What is wrong
-/// with the others is reported.
-fn mount_disk() -> Result<bool, Error> {
+/// Mount the first disk that has a file system, and return whether it can be written, if there is
+/// one.  What is wrong with the others is reported.
+fn mount_disk() -> Result<Option<bool>, Error> {
     let post = format!("/srv/{POST}");
     let mount = || {
         let server = File::open(&post, libr9::ORDWR);
@@ -219,13 +223,15 @@ fn mount_disk() -> Result<bool, Error> {
         }
         match mount() {
             Ok(()) => {
-                libr9::println!("init: {data} is on {DISK}");
-                return Ok(true);
+                let is_writable = libr9::path_stat(&data)?.mode & WRITE != 0;
+                let note = if is_writable { "" } else { ", only read, so $home is in memory" };
+                libr9::println!("init: {data} is on {DISK}{note}");
+                return Ok(Some(is_writable));
             }
             Err(err) => libr9::report(&data, err),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The files that may have a file system, of all disks.  A disk that something is wrong with is

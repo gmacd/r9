@@ -12,6 +12,9 @@
 //! be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a
 //! byte for every four, which is 104 kilobytes for a gigabyte.
 //!
+//! A disk that can only be read, such as a card that is locked, is served so when nothing is wrong
+//! with its file system.  Every change to it is refused.
+//!
 //! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
 //! It refuses a file that has one already, which `-F` replaces.
 //!
@@ -36,11 +39,17 @@ use libr9::{Clock, Error, File, path};
 /// The error for a file that `-f` would wipe.
 const ERR_FORMATTED: &str = "has a file system already: -F replaces it";
 
+/// The bits of a file's mode that let anyone write it.
+const WRITE: u32 = 0o222;
+
 /// The error for a name that `/srv` has.
 const ERR_POSTED: &str = "/srv has a server of that name already";
 
 /// The error for a file system that a repair can put in order.
 const ERR_REPAIR: &str = "needs a repair: -r does it";
+
+/// The error for a file system that needs a repair on a disk that can only be read.
+const ERR_LOCKED: &str = "needs a repair, but the disk can only be read";
 
 /// The user a new file system belongs to when `$user` is not set.
 const USER: &str = "none";
@@ -76,7 +85,7 @@ fn usage() -> ! {
 
 /// Make an empty file system in `file`, in place of one that is there if `is_forced`.
 fn make(file: &str, is_forced: bool) -> Result<(), Error> {
-    let mut disk = Disk::open(file)?;
+    let mut disk = Disk::open(file, true)?;
     match diskfs::scratch_len(&mut disk) {
         Ok(_) | Err(diskfs::ERR_CUT) if !is_forced => return Err(ERR_FORMATTED.into()),
         Ok(_) | Err(diskfs::ERR_CUT | diskfs::ERR_FORMAT) => {}
@@ -92,7 +101,8 @@ fn make(file: &str, is_forced: bool) -> Result<(), Error> {
 
 /// Check the file system in `file`, start its server and post that as `name`.
 fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
-    let mut disk = Disk::open(file)?;
+    let is_writable = libr9::path_stat(file)?.mode & WRITE != 0;
+    let mut disk = Disk::open(file, is_writable)?;
     let name = match name {
         Some(name) => name.into(),
         None => {
@@ -104,10 +114,17 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
     if libr9::path_stat(&format!("/srv/{name}")).is_ok() {
         return Err(ERR_POSTED.into());
     }
-    check(file, &mut disk, is_repair)?;
+    if is_writable {
+        check(file, &mut disk, is_repair)?;
+    } else {
+        let is_repair = false;
+        check(file, &mut disk, is_repair)
+            .map_err(|err| if err == ERR_REPAIR { ERR_LOCKED.into() } else { err })?;
+    }
     let data = disk.file.fd();
     let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
-    let fs = Box::new(Fs::mount(disk)?);
+    let fs = Fs::mount(disk)?;
+    let fs = Box::new(if is_writable { fs } else { fs.read_only() });
     let server = libr9::start_server(&keep, move |connection| {
         let mut clock = Clock::open();
         let mut server = Box::new(Server::new(*fs, move || clock.now()));
@@ -161,8 +178,8 @@ struct Disk {
 }
 
 impl Disk {
-    fn open(name: &str) -> Result<Disk, Error> {
-        let file = File::open(name, libr9::ORDWR)?;
+    fn open(name: &str, is_writable: bool) -> Result<Disk, Error> {
+        let file = File::open(name, if is_writable { libr9::ORDWR } else { libr9::OREAD })?;
         let (path, stat) = (file.path()?, file.stat()?);
         let control = match path::disk_dir(&path) {
             Some(dir) if stat.ty == u16::from(b'S') => {
