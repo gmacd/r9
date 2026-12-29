@@ -97,8 +97,10 @@ fn a_create_that_cannot_be_opened_makes_no_file() {
         client.create(1000 + fid, &format!("{fid}"), 0o644, OREAD);
     }
     client.walk(0, 1, &[]);
+    let before = client.stat(1);
     let create = T::Create { fid: 1, name: "more", perm: 0o644, mode: OREAD };
     client.refused(create, ERR_TOOMANY);
+    assert_eq!(client.stat(1), before);
     client.refused(walk(0, 2, &["more"]), ERR_NOENT);
     client.refused(T::Read { fid: 1, offset: 0, count: 1 }, fileserver::ERR_ACCESS);
     client.ok(T::Clunk { fid: 1000 });
