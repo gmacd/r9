@@ -2,12 +2,13 @@
 //! where the first byte is that differs.
 //!
 //! `-l` prints each byte that differs instead: its number, and what it is in each file, in
-//! hexadecimal.  `-L` adds the number of the line that the first is in.  `-s` prints nothing.
+//! hexadecimal.  `-L` adds the number of the line that the first is in, which `-l` does not print.  `-s` prints nothing.
 //! An offset is where a file is compared from, in decimal, in hexadecimal after `0x`, or in octal
 //! after `0`.  Bytes and lines are counted from there, from 1 on.
 //!
 //! The exit status is empty when the files are the same, `differ`, `EOF` when one ends first and
-//! is the same up to there, or `open` for a file that can't be opened.
+//! is the same up to there, `open` for a file that can't be opened, or the error of one that can't be
+//! read.  An error is printed, but not with `-s`.
 
 #![no_std]
 #![no_main]
@@ -92,8 +93,12 @@ fn compare(names: [&str; 2], files: &[File; 2], want: &Want) -> &'static str {
     loop {
         let mut lens = [0; 2];
         for n in 0..2 {
-            lens[n] =
-                fill(&files[n], &mut blocks[n]).unwrap_or_else(|err| libr9::fail(names[n], err));
+            lens[n] = fill(&files[n], &mut blocks[n]).unwrap_or_else(|err| {
+                if want.nothing {
+                    libr9::exits(err.as_str())
+                }
+                libr9::fail(names[n], err)
+            });
         }
         let len = lens[0].min(lens[1]);
         for (at, (&a, &b)) in blocks[0][..len].iter().zip(&blocks[1][..len]).enumerate() {

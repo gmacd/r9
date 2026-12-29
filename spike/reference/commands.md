@@ -164,7 +164,9 @@ prints what is before the last slash instead, or `.` if there is none.
 each difference the byte's number in decimal and both bytes in hexadecimal, `-L` the line number of
 the first, `-s` nothing. The comparison starts at the offsets: `0x` hexadecimal, `0` octal, else
 decimal. The status is empty for the same, `EOF` when only the length differs, `open` for a file
-that can't be, and else `differ`. The page does not give the message's words, nor what the first byte's number is: r9 counts from 1.
+that can't be, and else `differ`. The page does not give the message's
+words, what the first byte's number is, or the status when a read fails: r9 counts from 1, and gives
+the error.
 
 ## pwd, pbd
 
