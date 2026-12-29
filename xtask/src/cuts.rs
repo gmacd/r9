@@ -328,10 +328,13 @@ mod tests {
 
     const BY: By = By { uid: "none", time: 1 };
 
+    /// A write, with the number of the block and what it holds then, or a flush.
+    type Request = (u64, Option<Block>);
+
     /// A device that logs its writes, and flushes after each unless `is_lazy`.
     struct Logged {
         blocks: Vec<Block>,
-        log: Rc<RefCell<Vec<(u64, Option<Block>)>>>,
+        log: Rc<RefCell<Vec<Request>>>,
         is_lazy: bool,
     }
 
