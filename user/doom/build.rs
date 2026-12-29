@@ -16,6 +16,7 @@ const SOURCES: &str = "am_map d_event d_items d_iwad d_loop d_main d_mode d_net 
 /// The size of the game's picture, one pixel for each of its own, and what old C counts on.
 const FLAGS: &[&str] = &[
     "-DNORMALUNIX",
+    "-DFEATURE_SOUND",
     "-DDOOMGENERIC_RESX=320",
     "-DDOOMGENERIC_RESY=200",
     "-fno-strict-aliasing",
@@ -28,5 +29,5 @@ fn main() {
     let Some(dir) = std::env::var_os("DOOM_SOURCE").map(PathBuf::from) else { return };
     let sources: Vec<_> =
         SOURCES.split_whitespace().map(|name| dir.join(name).with_extension("c")).collect();
-    cbuild::compile(&sources, &["../libc/include".into()], FLAGS);
+    cbuild::compile(&sources, &["../libc/include".into(), "include".into()], FLAGS);
 }

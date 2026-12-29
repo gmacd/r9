@@ -20,6 +20,7 @@ use doomport::scale::{self, Place};
 use doomport::{HEIGHT, WIDTH, keys};
 
 mod keyboard;
+mod sound;
 
 use keyboard::Queue;
 
