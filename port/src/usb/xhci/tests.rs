@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::driver::*;
 use super::ring::{RING_LEN, STARTS, TRBS};
-use crate::arch::{at_next_switch, preempt_after, set_test_monotonic_ns};
+use crate::arch::{at_next_switch, preempt_after, preempt_next, set_test_monotonic_ns};
 use crate::dma::{Registers, Shared};
 use crate::mem::{PhysAddr, VirtRange};
 use crate::proc::tests::{pop_ready, set_running};
@@ -687,6 +687,11 @@ std::thread_local! {
     /// What to do when [`A`] sleeps, after it has slept so many times.
     static AT_SWITCH: RefCell<Hook> = const { RefCell::new(None) };
 
+    /// What to do once [`A`] has slept so many times and interrupts then came back on so
+    /// often.
+    static AFTER_SWITCH: Cell<Option<(usize, usize, Box<dyn FnOnce()>)>> =
+        const { Cell::new(None) };
+
     /// The process that runs, which is [`A`] but for a while.
     static WHO: Cell<Pid> = const { Cell::new(A) };
     static NOW_MS: Cell<u64> = const { Cell::new(0) };
@@ -724,7 +729,17 @@ fn pass_time(device: &Arc<Device>, driver: &Driver, more: &Rc<RefCell<dyn FnMut(
     assert!(!is_asleep(), "nothing wakes the process");
     run_a();
     let (device, driver, more) = (Arc::clone(device), Arc::clone(driver), Rc::clone(more));
-    at_next_switch(move || pass_time(&device, &driver, &more));
+    let next = move || pass_time(&device, &driver, &more);
+    match AFTER_SWITCH.take() {
+        Some((1, after, other)) => preempt_next(after, || {
+            other();
+            at_next_switch(next);
+        }),
+        later => {
+            AFTER_SWITCH.set(later.map(|(left, after, other)| (left - 1, after, other)));
+            at_next_switch(next);
+        }
+    }
 }
 
 /// Run `op` as [`A`] in such a machine.
