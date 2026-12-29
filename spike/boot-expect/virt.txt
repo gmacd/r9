@@ -97,6 +97,8 @@ test: ok
 sleep: ok
 tee: ok
 touch: ok
+sort: ok
+uniq: ok
 basename: ok
 pwd: ok
 lc: ok

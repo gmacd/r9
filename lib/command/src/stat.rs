@@ -43,6 +43,26 @@ impl OwnedStat {
         id(self) == id(other)
     }
 
+    /// Whether both may be of one file.  A server that is mounted twice has a `dev` for each
+    /// mount, and nothing says that its files are the same ones.  Two that differ in no more
+    /// than that and in when they were read are taken for one, to be safe.
+    pub fn may_be_same_file(&self, other: &OwnedStat) -> bool {
+        self.is_same_file(other) || self.is_twin(other) && self.is_unchanged(other)
+    }
+
+    /// Whether both have one number and one name on two mounts, as a file has that is reached by
+    /// both, whatever is written to it between the two stats.
+    pub fn is_twin(&self, other: &OwnedStat) -> bool {
+        let id = |stat: &OwnedStat| (stat.ty, stat.qid.path, stat.qid.ty);
+        let is_mounted = self.ty == u16::from(b'M') && self.dev != other.dev;
+        is_mounted && id(self) == id(other) && self.name == other.name
+    }
+
+    /// Whether both say the same, except for the mount and when the file was read.
+    pub fn is_unchanged(&self, other: &OwnedStat) -> bool {
+        OwnedStat { dev: other.dev, atime: other.atime, ..self.clone() } == *other
+    }
+
     /// The order by name, in bytes.
     pub fn by_name(&self, other: &OwnedStat) -> Ordering {
         self.name.cmp(&other.name)
@@ -167,6 +187,27 @@ mod tests {
         assert!(!same(Stat { dev: 3, ..stat }));
         assert!(!same(Stat { ty: 0, ..stat }));
         assert!(!same(Stat { qid: Qid { path: 8, ..qid }, ..stat }));
+    }
+
+    #[test]
+    fn a_file_of_another_mount_may_be_the_same() {
+        let qid = Qid { path: 7, version: 1, ty: 0 };
+        let stat = Stat { ty: 77, dev: 2, qid, name: "a", ..Stat::unchanged() };
+        let may = |one: Stat, other: Stat| {
+            OwnedStat::from(&one).may_be_same_file(&OwnedStat::from(&other))
+        };
+        assert!(may(stat, Stat { dev: 3, atime: 1, ..stat }));
+        assert!(may(stat, Stat { name: "b", length: 0, ..stat }));
+        assert!(!may(stat, Stat { dev: 3, length: 0, ..stat }));
+        assert!(!may(stat, Stat { dev: 3, mtime: 1, ..stat }));
+        assert!(!may(stat, Stat { dev: 3, qid: Qid { version: 2, ..qid }, ..stat }));
+        assert!(!may(Stat { ty: 99, ..stat }, Stat { ty: 99, dev: 3, ..stat }));
+
+        let twin = |other: Stat| OwnedStat::from(&stat).is_twin(&OwnedStat::from(&other));
+        assert!(twin(Stat { dev: 3, length: 0, qid: Qid { version: 2, ..qid }, ..stat }));
+        assert!(!twin(Stat { length: 0, ..stat }));
+        assert!(!twin(Stat { dev: 3, name: "b", ..stat }));
+        assert!(!twin(Stat { dev: 3, qid: Qid { path: 8, ..qid }, ..stat }));
     }
 
     #[test]
