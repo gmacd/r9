@@ -559,13 +559,17 @@ fn wait_until(is_so: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Open and close a tiny window in the corner of the screen, which takes a frame, and wait
-/// until it is gone, as it has the keys meanwhile.
+/// Have a frame shown, and wait until whoever asked for it is gone.  A window that there is gets its
+/// own label again, since a new one would have the keys that are on their way to it.
 fn nudge() {
     match libr9::fork(libr9::RFPROC | libr9::RFNAMEG | libr9::RFNOWAIT) {
         Ok(Forked::Child) => {
             if let Ok(server) = File::open("/srv/wsys", ORDWR) {
-                let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, Some("new -r 0 0 1 1"));
+                let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, None);
+                if relabel().is_none() {
+                    let spec = Some("new -r 0 0 1 1");
+                    let _ = libr9::path_mount(&server, "/mnt", libr9::MREPL, spec);
+                }
             }
             libr9::exits("")
         }
@@ -576,4 +580,14 @@ fn nudge() {
         }
         Err(_) => {}
     }
+}
+
+/// Give one of the windows below `/mnt` its own label again, if there is any.
+fn relabel() -> Option<()> {
+    let entries = Dir::open("/mnt").and_then(|mut dir| dir.read_all()).ok()?;
+    let window = entries.iter().find(|entry| entry.name.parse::<u32>().is_ok())?;
+    let file = File::open(&format!("/mnt/{}/label", window.name), ORDWR).ok()?;
+    let mut label = [0; 256];
+    let len = file.read(&mut label).ok()?;
+    file.write(label[..len].trim_ascii_end()).ok()
 }
