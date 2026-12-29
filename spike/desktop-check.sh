@@ -243,12 +243,13 @@ put textmenu 'echo died >/tmp/died'
 put textmenu 'exit dies'
 shell "echo scripts^' are there'" "scripts are there"
 
-# The menu is a window with a program that never ends, and a click beside it closes it.
+# The menu is a window with a program that never ends and draws nothing, so it is not seen, and a
+# click beside it closes it.
 go 800 600; click $right
-wait_for "no window for a menu" has_pixels 781,581,$black 819,619,$black 779,581,$background
+shell "while(! grep '^7[78][019] 5[78][019] 40 40 ' /mnt/*/wctl >/dev/null >[2]/dev/null) sleep 1; echo popup^' is there'" "popup is there"
+wait_for "a menu that has drawn nothing is seen" has_pixels 781,581,$background 819,619,$background
 go 900 300; click 1
-wait_for "the script does not ask for a place" has_pixels 900,300,$white 895,300,$white \
-    781,581,$background
+wait_for "the script does not ask for a place" has_pixels 900,300,$white 895,300,$white
 press 900 300 901,301,$white 896,301,$white
 go 950 400
 wait_for "no outline" has_pixels 901,350,$line 930,301,$line 930,350,$background

@@ -311,12 +311,14 @@ fn a_popup_stays_above_and_never_has_the_keys() {
     client.point(30, 40, 0);
     let popup = client.attach("new -m -r 0 0 20 20").unwrap();
     let kbd = client.open(popup, "kbd", OREAD).unwrap();
+    let fb = client.open(popup, "fb", OWRITE).unwrap();
+    fill(&mut client, fb, 20 * 20, 0xff30_2010);
     let [second, _, second_kbd] = with_inputs(&mut client, 12);
     client.put(first, "wctl", "top").unwrap();
     client.press("ca|");
     assert_eq!(client.drain(second_kbd), ["ca|"]);
     client.frame();
-    assert_eq!(client.pixel(22, 32), PAPER, "it is not the highest");
+    assert_eq!(client.pixel(22, 32), 0xff30_2010, "it is not the highest");
     assert_eq!(client.pixel(11, 28), 0xff70_7880);
     for command in ["move 0 0", "top", "bottom", "current", "hide", "unhide", "x", ""] {
         let refused = client.put(popup, "wctl", command);
@@ -531,30 +533,104 @@ fn a_question_waits_for_the_popup_to_go() {
     assert_eq!(drag(&mut client, &[(10, 10, 4), (29, 29, 0)]), [say(7, "10 10 20 20\n")]);
 }
 
-#[test]
-fn a_popup_shows_only_what_its_program_draws() {
-    let mut client = Client::new();
+/// Write `len` pixels of `color` to `fb`.
+fn fill(client: &mut Client, fb: u32, len: usize, color: u32) {
+    let data = color.to_le_bytes().repeat(len);
+    client.call(&T::Write { fid: fb, offset: 0, data: &data }).unwrap();
+}
+
+/// All of the screen as the next frame has it, if there is one, and whether there is.
+fn picture(client: &mut Client) -> (Vec<u32>, bool) {
+    let is_due = client.frame();
+    if is_due {
+        client.say_shown();
+    }
+    (client.buffers[client.shown].0.clone(), is_due)
+}
+
+/// `below` with `color` in the popup of the test, which has 40 rows of 40 pixels.
+fn with_popup(below: &[u32], color: u32) -> Vec<u32> {
+    let mut wanted = below.to_vec();
+    for y in 70..110 {
+        wanted[y * WIDTH + 80..][..40].fill(color);
+    }
+    wanted
+}
+
+/// A window, the mouse at the edge of the screen, both buffers with the same picture, and a popup
+/// that is partly on the window: its root and the picture.
+fn popup_on_a_window(client: &mut Client) -> (u32, Vec<u32>) {
+    client.attach("new -r 60 50 50 40 -l below").unwrap();
     client.point(100, 90, 0);
     let root = client.attach("new -m -r 0 0 40 40").unwrap();
-    let cons = client.open(root, "cons", ORDWR).unwrap();
-    let expect_all = |client: &mut Client, color: u32| {
-        client.point(0, 119, 0);
-        client.frame();
-        client.say_shown();
-        for (x, y) in (80..120).flat_map(|x| (70..110).map(move |y| (x, y))) {
-            assert_eq!(client.pixel(x, y), color, "at {x}, {y}");
+    client.point(0, 119, 0);
+    let first = picture(client).0;
+    client.point(1, 119, 0);
+    client.frame();
+    client.say_shown();
+    client.point(0, 119, 0);
+    assert!(picture(client) == (first.clone(), true), "the buffers differ");
+    (root, first)
+}
+
+#[test]
+fn a_popup_is_seen_from_its_first_picture_on() {
+    for is_double in [true, false] {
+        let mut client = Client::new();
+        let (root, below) = popup_on_a_window(&mut client);
+        let cons = client.open(root, "cons", ORDWR).unwrap();
+        client.write(cons, "words\nand more").unwrap();
+        let fbctl = client.open(root, "fbctl", ORDWR).unwrap();
+        for color in [0xff30_2010, 0xff00_ff00] {
+            let fb = client.open(root, "fb", OWRITE).unwrap();
+            if is_double {
+                client.write(fbctl, "double").unwrap();
+                fill(&mut client, fb, 40 * 40, color);
+                assert!(picture(&mut client) == (below.clone(), false), "seen before its flip");
+                let flip = T::Write { fid: fbctl, offset: 0, data: b"flip 3 4 5 6" };
+                assert!(client.send(9, &flip).is_empty(), "a flip was answered before its frame");
+            } else {
+                assert!(picture(&mut client) == (below.clone(), false), "seen without a picture");
+                fill(&mut client, fb, 40 * 40, color);
+            }
+            let wanted = with_popup(&below, color);
+            assert!(picture(&mut client) == (wanted.clone(), true), "not all of it is seen");
+            client.point(1, 119, 0);
+            picture(&mut client);
+            client.point(0, 119, 0);
+            assert!(picture(&mut client).0 == wanted, "the other buffer has less of it");
+            client.clunk(fb);
+            for x in [0, 1, 0] {
+                client.point(x, 119, 0);
+                picture(&mut client);
+            }
+            assert!(picture(&mut client).0 == below, "something of it stays");
         }
-    };
-    expect_all(&mut client, PAPER);
-    client.write(cons, "words\nand more").unwrap();
-    assert!(!client.frame(), "text that is not to be seen has a frame");
-    expect_all(&mut client, PAPER);
+    }
+}
+
+#[test]
+fn a_popup_that_goes_without_a_picture_leaves_no_trace() {
+    let mut client = Client::new();
+    let (root, below) = popup_on_a_window(&mut client);
+    let mouse = client.open(root, "mouse", OREAD).unwrap();
     let fb = client.open(root, "fb", OWRITE).unwrap();
-    let picture = [0x10, 0x20, 0x30, 0xff].repeat(40 * 40);
-    client.call(&T::Write { fid: fb, offset: 0, data: &picture }).unwrap();
-    expect_all(&mut client, 0xff30_2010);
+    client.point(90, 80, 1);
+    client.point(90, 80, 0);
+    assert_eq!(client.drain(mouse).last().unwrap(), "10 10 0", "it has no mouse");
+    client.point(0, 119, 0);
+    picture(&mut client);
+    client.point(1, 119, 1);
+    assert_eq!(client.read(mouse).unwrap_err(), "window is gone");
+    client.point(0, 119, 0);
+    assert!(picture(&mut client).0 == below, "the picture is another");
+    assert_eq!(client.write(fb, "x").unwrap_err(), "window is gone");
     client.clunk(fb);
-    expect_all(&mut client, PAPER);
+    client.clunk(mouse);
+    client.clunk(root);
+    assert!(picture(&mut client) == (below.clone(), false), "it has a frame at its end");
+    client.attach("new -m -r 0 0 40 40").map(|root| client.clunk(root)).unwrap();
+    assert!(picture(&mut client) == (below, false), "it has a frame though it was never seen");
 }
 
 #[test]
