@@ -74,3 +74,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-63 | Unit and boot checks depend on a quiet machine | two of five open |
 | S-64 | Left in disks that can only be read: images on them, harmless leftovers, a card taken out | open |
 | S-65 | No sound when the Pi 500+ is restarted from Raspberry Pi OS: HDMI's clock is off | open |
+| S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | open |
