@@ -334,7 +334,8 @@ pub fn mask(id: usize) {
     regs().dist.write32_and_wait(GICD_ICENABLER + 4 * (id / 32), 1 << (id % 32));
 }
 
-/// Disable interrupt `id` and forget its handler.
+/// Disable interrupt `id` and forget its handler.  None may be on its way to a CPU, as [`irq`]
+/// would panic, so this is for boot, and a driver uses [`mask`].
 pub fn disable(id: usize) {
     GIC.with(|gic| {
         let regs = regs();

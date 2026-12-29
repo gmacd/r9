@@ -16,6 +16,10 @@ use port::println;
 /// Accesses to one block arrive in program order.  A write may still be on its
 /// way when the next instruction runs, so nothing orders it before an access to
 /// another block: that takes [`Registers::write32_and_wait`].
+///
+/// Those of two CPUs arrive in order when a lock, or the switch of a process, orders them: device
+/// memory here is never gathered, and then what is ordered before arrives before (Arm ARM DDI
+/// 0487 N.a, B2.4.2.1).
 pub trait Registers: Sized {
     fn read32(&self, offset: usize) -> u32;
     fn write32(&self, offset: usize, value: u32);

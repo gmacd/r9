@@ -22,7 +22,7 @@
 //!
 //! An interrupt ends it all; other notes are ignored.
 //!
-//! `selftest crowd` runs only the check of many processes at once, which the kernel has done
+//! `selftest crowd` runs only the checks of many processes at once, which the kernel has done
 //! before there is a shell.
 //!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
@@ -46,6 +46,7 @@ mod notes;
 mod ramfs;
 mod scripts;
 mod segments;
+mod shares;
 mod shell;
 mod texts;
 mod vectors;
@@ -217,6 +218,7 @@ extern "C" fn main() {
     }
     if libr9::args().nth(1).is_some_and(|arg| arg == crowd::CROWD) {
         crowd::check();
+        shares::check();
         return;
     }
     if let Some(dir) = libr9::flags().operands().next() {

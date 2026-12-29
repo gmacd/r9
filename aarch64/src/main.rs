@@ -211,6 +211,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
     port::devroot::set_boot(bootfiles::BOOT);
 
+    assert!(!port::proc::is_any_scheduling(), "cpus: self-test failed: one runs processes already");
     port::proc::kproc("boot", boot_process, 0);
     cpus::run_processes();
 
@@ -230,6 +231,7 @@ fn boot_process(_arg: usize) {
     aspace::text_selftest();
     user_selftest();
     call_selftest();
+    memory_selftest();
     crowd_selftest();
     speed_selftest();
     boot_init();
@@ -809,15 +811,29 @@ fn user_selftest() {
 /// is needed to land inside a lock.
 const KILL_ROUNDS: usize = 8;
 
+/// Kill a process, and check that it has ended and given all back after
+/// [`wait_until_all_ended`], which begins while it still does so, unless that is over already.
+fn wait_selftest() {
+    wait_until_all_ended();
+    let pid = user_selftest_proc("ending", USER_CODE_SPIN, None, None);
+    port::proc::kill(pid).expect("the process to kill lives");
+    while !port::proc::is_any_ending() && !port::proc::is_dead(pid) {
+        core::hint::spin_loop();
+    }
+    wait_until_all_ended();
+    assert!(port::proc::is_dead(pid), "user: self-test failed: the wait ended too early");
+    collect_killed(pid);
+}
+
 /// The kill self-test: user processes are killed while they are switched out in a system call,
 /// and each must end with `killed` and leave no lock held.  One is killed as soon as it is made,
-/// maybe before it first runs, and one asleep in `sleep`.  Then [`KILL_ROUNDS`] are killed in a
-/// loop of `pread`s of the one Chan they all share, and as many in a loop of failing `exec`s,
-/// each after 10 ms, wherever it is then, on another CPU or preempted.  Then
-/// [`kill_in_pipe_selftest`] runs.  A lock left held stops the next round, or init, whose own
-/// reads and execs follow.
+/// maybe before it first runs, by [`wait_selftest`], and one asleep in `sleep`.  Then
+/// [`KILL_ROUNDS`] are killed in a loop of `pread`s of the one Chan they all share, and as many
+/// in a loop of failing `exec`s, each after 10 ms, wherever it is then, on another CPU or
+/// preempted.  Then [`kill_in_pipe_selftest`] runs.  A lock left held stops the next round, or
+/// init, whose own reads and execs follow.
 fn kill_in_call_selftest() {
-    kill_and_collect(user_selftest_proc("unrun", USER_CODE_SPIN, None, None));
+    wait_selftest();
 
     let sleeper = user_selftest_proc("usleeper", USER_CODE_SLEEP, None, None);
     port::sleep::sleep_ms_uninterrupted(10);
@@ -946,12 +962,63 @@ fn selftest_answer(_arg: usize) {
     }
 }
 
+/// The processes of [`memory_selftest`], more than there are CPUs, the rounds of each, and the
+/// sizes of the blocks it has in each round.  The last two are too large for the heap's lists of
+/// sizes, and the smaller is freed last, so that the larger is then found behind it.
+const MEMORY_PROCS: usize = 2 * port::mach::MAX_CPUS;
+const MEMORY_ROUNDS: usize = 100;
+const MEMORY_SIZES: [usize; 4] = [40, 900, 20_000, 17_000];
+
+/// The memory self-test: several processes take blocks of the kernel heap and pages at once,
+/// and each finds in its own what it wrote.  At the end all memory is back.
+fn memory_selftest() {
+    let used = || (pagealloc::usage_bytes().0, allocator::used_bytes());
+    wait_until_all_ended();
+    let start = used();
+    let pids: [_; MEMORY_PROCS] =
+        core::array::from_fn(|n| port::proc::kproc("memory", selftest_memory, n + 1));
+    for pid in pids {
+        port::proc::wait(pid).expect("the process ends");
+    }
+    wait_until_all_ended();
+    assert_eq!(used(), start, "memory: self-test failed: memory was lost");
+    println!("memory: self-test ok");
+}
+
+/// A process of the memory self-test, which fills what it takes with the byte `own`.
+fn selftest_memory(own: usize) {
+    const LEN: usize = port::mem::PAGE_SIZE_4K;
+    let own = own as u8;
+    for _ in 0..MEMORY_ROUNDS {
+        let blocks = MEMORY_SIZES.map(|size| alloc::vec![own; size]);
+        let page = pagealloc::allocate_physpage().expect("there is memory");
+        // SAFETY: the page is this process's, and mapped for the length of the call.
+        vm::with_tmp_page(page, |page| unsafe { page.write_bytes(own, LEN) });
+        assert!(pagealloc::share_physpage(page), "memory: self-test failed: a page is not shared");
+        port::proc::yield_now();
+
+        let is_own = blocks.iter().flatten().all(|&byte| byte == own);
+        assert!(is_own, "memory: self-test failed: another wrote a block");
+        // SAFETY: as above, and nobody writes the page.
+        let is_own = vm::with_tmp_page(page, |page| unsafe {
+            core::slice::from_raw_parts(page, LEN).iter().all(|&byte| byte == own)
+        });
+        assert!(is_own, "memory: self-test failed: another wrote a page");
+        for is_shared in [true, false] {
+            let found = pagealloc::is_physpage_shared(page);
+            assert!(found == is_shared, "memory: self-test failed: a wrong count");
+            pagealloc::free_physpage(page).expect("the page is allocated");
+        }
+    }
+}
+
 /// How often [`crowd_selftest`] runs its program at most, on a machine that is so slow
 /// that a CPU gets to do nothing meanwhile.
 const CROWD_TRIES: usize = 5;
 
 /// The crowd self-test: a program has more processes than there are CPUs compute, sleep, fork,
-/// exec, write memory they share and end, all at once, and ends well only if each did it right.
+/// exec, write memory they share and end, all at once.  Then they use one descriptor group, one
+/// name space, a mounted server and a pipe together.  It ends well only if each did it right.
 /// Every CPU must have run some of them, and all memory be given back.  Then it prints how many
 /// CPUs did.
 fn crowd_selftest() {

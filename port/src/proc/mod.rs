@@ -541,6 +541,13 @@ pub fn is_any_ending() -> bool {
     TABLE.with(|table| table.procs.iter().any(|proc| proc.state == State::Dead))
 }
 
+/// Whether a CPU runs a process or looks for one, for a check that none does before it may.
+pub fn is_any_scheduling() -> bool {
+    TABLE.with(|table| {
+        table.is_idle.contains(&true) || table.procs.iter().any(|proc| proc.cpu.is_some())
+    })
+}
+
 /// Whether the process `pid` is asleep, for a self-test that waits until
 /// another process has blocked.
 pub fn is_asleep(pid: Pid) -> bool {
