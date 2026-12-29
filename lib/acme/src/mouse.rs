@@ -234,6 +234,15 @@ impl Editor {
         }
     }
 
+    /// Have the selection of `text` not follow the mouse any more, as after a chord, and return
+    /// whether button 1 is held there.
+    pub(crate) fn end_sweep(&mut self, text: TextId) -> bool {
+        if matches!(self.hold, Hold::Select { text: held } if held == text) {
+            self.hold = Hold::Chord { text, last: None };
+        }
+        matches!(self.hold, Hold::Chord { text: held, .. } if held == text)
+    }
+
     fn press(&mut self, button: Button) -> Result<(), Error> {
         self.era += 1;
         let click = self.click.take();

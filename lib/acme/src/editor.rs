@@ -44,7 +44,7 @@ use crate::tag;
 use crate::view::Surface;
 
 /// What the tag at the top and that of a column have at first.
-const SCREEN_TAG: &[u8] = b"Newcol Exit ";
+const SCREEN_TAG: &[u8] = b"Newcol Kill Exit ";
 const COLUMN_TAG: &[u8] = b"New Cut Paste Snarf Delcol ";
 
 /// A window.  No other ever has the same number.
