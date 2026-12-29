@@ -5,6 +5,9 @@
 //! which gives the devices at its ports their addresses, and some for each keyboard or
 //! mouse, so that one that breaks stops no other.  Without a controller it does nothing.
 //!
+//! A device that doesn't answer any more is reset and added anew, 5 times at most until it is
+//! plugged anew.
+//!
 //! The keys are those of a UK keyboard.  One that is held types its character again and again.
 //! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so
 //! is a hub.  Tablets, which say where they are and not how far they moved, do nothing.
@@ -33,6 +36,9 @@ const USB: &str = "#u/usb";
 
 /// A device that is gone, which is no fault.
 const DETACHED: &str = "usb device is detached";
+
+/// The error of a request that a device didn't answer.
+const NO_ANSWER: &str = "crc/timeout";
 
 const USAGE: &str = "usbd [-v]";
 
@@ -97,7 +103,7 @@ extern "C" fn main() {
         match libr9::fork(server) {
             Ok(libr9::Forked::Child) => {
                 keep_nothing().unwrap_or_else(|err| libr9::fail("console", err));
-                if !libr9::on_note(input::on_alarm) {
+                if !libr9::on_note(input::on_alarm) || !libr9::on_note(hub::on_reminder) {
                     libr9::exits("no handler");
                 }
                 hub::watch(&name).unwrap_or_else(|err| libr9::fail(&name, err));

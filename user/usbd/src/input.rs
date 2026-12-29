@@ -14,8 +14,8 @@ use usb::{
     ReportMap, SOURCES_MAX, Setup, Typist,
 };
 
-use crate::USB;
 use crate::device::Device;
+use crate::{NO_ANSWER, USB};
 
 /// How long a key is held before it repeats, and how long between two repeats, in milliseconds.
 const REPEAT_DELAY_MS: u64 = 400;
@@ -33,6 +33,10 @@ const FAILURE_PAUSE_MS: u64 = 100;
 const RESTARTS: u32 = 5;
 const RESTART_PAUSE_MS: u64 = 500;
 const LONG_ENOUGH_MS: i64 = 60_000;
+
+/// How often a device is asked what it is before it counts as silent, with [`RESTART_PAUSE_MS`]
+/// after each.
+const QUESTIONS: usize = 3;
 
 /// The most clicks of the wheel that one report passes on.
 const CLICKS_MAX: u32 = 16;
@@ -63,7 +67,8 @@ impl From<&'static str> for Failure {
 }
 
 /// Drive the device called `name` until it is gone, or doesn't work any more.  An interface that
-/// fails again and again is left out, and the others go on.
+/// fails again and again is left out, and the others go on.  One that doesn't answer at all is not
+/// tried again here: the error is [`NO_ANSWER`] then, and only a reset helps.
 pub fn drive(name: &str) -> Result<(), Error> {
     let mut left_out = Vec::new();
     let mut restarts = 0;
@@ -72,6 +77,9 @@ pub fn drive(name: &str) -> Result<(), Error> {
         let Failure { err, interface, since } = failure;
         if Device::is_gone(name) {
             return Err(err);
+        }
+        if is_silent(name) {
+            return Err(NO_ANSWER.into());
         }
         if since.is_some_and(|since| libr9::nsec() - since > LONG_ENOUGH_MS * NS_PER_MS) {
             restarts = 0;
@@ -85,6 +93,19 @@ pub fn drive(name: &str) -> Result<(), Error> {
         libr9::sleep(RESTART_PAUSE_MS << restarts);
         restarts += 1;
     }
+}
+
+/// Whether the device called `name` doesn't even say what it is, which any device has to.  One
+/// that refuses to does answer.
+fn is_silent(name: &str) -> bool {
+    (0..QUESTIONS).all(|_| {
+        let answer = Device::open(name).and_then(|device| device.ask(Setup::device_descriptor(18)));
+        let is_silent = answer.is_err_and(|err| err == NO_ANSWER);
+        if is_silent {
+            libr9::sleep(RESTART_PAUSE_MS);
+        }
+        is_silent
+    })
 }
 
 /// Set the device up, without the interfaces that are `left_out`, and drive it.  Returns when it

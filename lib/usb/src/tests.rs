@@ -1,6 +1,7 @@
 //! Tests from the documents' own examples, and from what QEMU's devices and a Pi 500+'s send.
 
 mod board;
+mod debounce;
 mod descriptors;
 mod fuzz;
 mod keys;
