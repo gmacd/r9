@@ -9,6 +9,7 @@ use libr9::screen::{PIXEL_LEN, Pixels, Screen, open_window};
 use libr9::{Dir, File, Forked, ORDWR, OREAD};
 
 use super::harness::{capture, expect, read_file, write_file};
+use super::interrupt::wait_asleep;
 use super::menus;
 
 pub const BACKGROUND: u32 = 0xff30_4050;
@@ -120,6 +121,7 @@ pub fn check(screen: &Screen) {
     check_text(&screen);
     check_flood(&screen);
     check_interrupt();
+    check_burst();
     check_hangup();
     check_no_output();
     stop(0);
@@ -438,6 +440,33 @@ fn check_interrupt() {
     let is_interrupted = ended.is_ok_and(|e| e.pid == pid && e.status == "interrupt");
     expect(is_interrupted, "the interrupt key did not end a program in a window");
     expect(processes().len() == PROCESSES, "a window's program had wsys end itself");
+}
+
+/// A line that comes in one write with ^C before it is for the shell, whether that waits for a
+/// program that reads the console or reads the console itself.
+fn check_burst() {
+    const FILE: &str = "/tmp/burst";
+    let shell = run_in_window(0, "rc", &["/boot/bin/rc", "-i"]);
+    let enter = |line: &str| {
+        press(&line.chars().map(|key| format!("c{key}\0")).collect::<String>());
+    };
+    let reader = || {
+        let all = libr9::processes().unwrap_or_default();
+        all.iter().find(|p| p.parent == shell && p.name == "cat").map(|process| process.pid)
+    };
+    for round in 0..25 {
+        if round < 20 {
+            enter("/boot/bin/cat\n");
+            expect(wait_quietly(|| reader().is_some()), "a shell in a window runs no command");
+            wait_asleep(reader().unwrap_or(shell));
+        }
+        wait_asleep(shell);
+        enter(&format!("\x03>{FILE}\n"));
+        expect(wait_quietly(|| libr9::path_stat(FILE).is_ok()), "a line after ^C is lost");
+        expect(libr9::path_remove(FILE).is_ok(), "/tmp/burst stays");
+    }
+    write_file(&format!("/proc/{shell}/ctl"), b"kill");
+    expect(libr9::wait().is_ok_and(|ended| ended.pid == shell), "the shell is lost");
 }
 
 /// A window that is deleted ends its shell, which reads the window's console in place of
