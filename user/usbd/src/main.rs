@@ -7,7 +7,8 @@
 //!
 //! A device that doesn't come up, or doesn't answer any more, is reset and added anew for as long
 //! as it is plugged in.  After 5 failures in a row that is reported, and then done every 10 to 30
-//! seconds.  A new plug starts afresh, and so does a failure after a minute's work.
+//! seconds.  A new plug starts afresh, and so does a failure after a minute's work.  One that
+//! answers, but whose reports or settings fail 6 times, is left alone until it is plugged anew.
 //!
 //! The keys are those of a UK keyboard.  One that is held types its character again and again.
 //! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so

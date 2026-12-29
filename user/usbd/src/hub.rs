@@ -245,7 +245,8 @@ fn settle(hub: &Device, port: u8) -> Result<bool, Error> {
     }
 }
 
-/// Reset `port` and give the device there an address, and return its name, or nothing if it has gone.
+/// Reset `port` and give the device there an address, and return its name, or nothing if it
+/// has gone.
 fn attach(hub: &Device, port: u8) -> Result<Option<String>, Error> {
     address(hub, port)?;
     let mut devices = devices(&hub.name)?.into_iter();
