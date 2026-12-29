@@ -208,6 +208,8 @@ struct Told {
     stretch: usize,
     area: Rect,
     asked: usize,
+    /// The start of its row at the last update, unless it was asked for since.
+    asked_row: Option<usize>,
     selected: (Range<usize>, Ink),
     swept: (Range<usize>, Ink),
     has_caret: bool,
@@ -215,6 +217,12 @@ struct Told {
 
 impl Told {
     fn adjust(&mut self, change: Change) {
+        if let Some(start) = self.asked_row {
+            if start <= change.at && change.at < self.asked {
+                self.asked = start;
+            }
+            self.asked_row = Some(change.adjust(start..start).start);
+        }
         self.asked = change.adjust(self.asked..self.asked).start;
         self.selected.0 = change.adjust(self.selected.0.clone());
         self.swept.0 = change.adjust(self.swept.0.clone());
@@ -246,6 +254,7 @@ impl Model {
         let layout = Layout::new(&all(text), columns, told.stretch);
         told.floor(&layout);
         let first = layout.row_of(told.asked);
+        told.asked_row = Some(layout.start(first));
         Model { layout, told: told.clone(), first, columns, count }
     }
 
@@ -421,6 +430,7 @@ fn act(random: &mut Random, text: &mut Text, view: &mut View, told: &mut Told) {
         }
         13 => {
             told.asked = random.below(len + 9);
+            told.asked_row = None;
             view.set_origin(told.asked);
         }
         14 => {
@@ -429,6 +439,7 @@ fn act(random: &mut Random, text: &mut Text, view: &mut View, told: &mut Told) {
             let model = Model::new(text, told);
             if !matches!(model.spot(at), Spot::At(..)) {
                 told.asked = model.layout.start(model.shown(at));
+                told.asked_row = Some(told.asked);
             }
         }
         _ => (),
@@ -443,6 +454,7 @@ fn run(seed: u64, steps: usize) {
         stretch: [4, 7, 50, 200, STRETCH][random.below(5)],
         area: Rect::default(),
         asked: 0,
+        asked_row: None,
         selected: (0..0, PLAIN),
         swept: (0..0, PLAIN),
         has_caret: true,
@@ -648,6 +660,36 @@ fn a_view_stays_at_its_text() {
 }
 
 #[test]
+fn what_is_typed_in_the_first_row_stays_in_the_view() {
+    let mut text = text("x".repeat(1000));
+    let (mut view, _) = drawn(&text, 20, 5);
+    view.set_origin(300);
+    view.update(&text);
+    let area = view.area();
+    view.resize(Rect { right: 20 + 17 * 10, ..area }).unwrap();
+    view.update(&text);
+    assert_eq!(view.origin(), 289);
+    for at in 291..340 {
+        view.adjust(text.change(at..at, b"y").unwrap().change);
+        view.select(at + 1..at + 1, SELECTED);
+        view.update(&text);
+        assert_eq!(view.origin(), 289);
+        assert!(matches!(view.spot(&text, at + 1), Spot::At(..)));
+    }
+}
+
+#[test]
+fn rows_are_counted_from_the_origin_that_was_asked_for() {
+    let text = text("x".repeat(1000));
+    let (mut view, _) = drawn(&text, 20, 5);
+    for origin in [410, 90] {
+        view.set_origin(origin);
+        assert_eq!(view.moved(&text, 2), origin / 20 * 20 + 40);
+        assert_eq!(view.moved(&text, -2), origin / 20 * 20 - 40);
+    }
+}
+
+#[test]
 fn a_huge_line_is_laid_out_from_its_stretch() {
     let stretch = 1010;
     let mut line = String::from("start\n");
@@ -697,6 +739,7 @@ fn no_memory_leaves_the_view_as_it_was() {
         stretch: STRETCH,
         area,
         asked: 0,
+        asked_row: None,
         selected: (0..0, PLAIN),
         swept: (0..0, PLAIN),
         has_caret: true,
