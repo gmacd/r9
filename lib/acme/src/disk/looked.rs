@@ -270,6 +270,75 @@ fn look_searches_for_its_argument_or_the_selection() {
     user.click(screen, "x");
 }
 
+/// Click button 3 where the mouse was moved to.
+fn click_again(user: &mut User) {
+    let (x, y) = user.disk.pointed.take().unwrap();
+    for buttons in [0, 4, 0] {
+        user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+    }
+}
+
+impl User {
+    /// The character of a body that the mouse was moved to.
+    fn pointed(&mut self, id: WindowId) -> Option<usize> {
+        let (x, y) = self.disk.pointed?;
+        let pane = self.session.editor.desk.pane_mut(TextId::Body(id)).unwrap();
+        let area = pane.area();
+        let is_in = (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y);
+        is_in.then(|| pane.place(x, y))
+    }
+}
+
+/// The mouse goes to a word that is out of sight at first, and from there to the next one.
+#[test]
+fn the_mouse_goes_to_what_was_found() {
+    let rows = |count| "row\n".repeat(count);
+    let text = format!("a word\n{}\tword\n{}word", rows(200), rows(200));
+    let (mut user, id) = User::with_file(&text);
+    let places: Vec<usize> = text.match_indices("word").map(|(at, _)| at).collect();
+    user.session.editor.select(TextId::Body(id), 0..0).unwrap();
+    let (x, y) = user.session.editor.spot(TextId::Body(id), places[0]).unwrap().unwrap();
+    user.disk.pointed = Some((x + 1, y + 1));
+    for at in [places[1], places[2], places[0], places[1]] {
+        click_again(&mut user);
+        assert_eq!((user.selected(id), user.pointed(id)), (at..at + 4, Some(at)));
+    }
+}
+
+/// In a new window, one that is there, one that was scrolled, and one without a character.
+#[test]
+fn the_mouse_goes_to_the_file_that_is_shown() {
+    let long = "row\n".repeat(300);
+    let mut user = User::new(&[("/d/long", &long), ("/d/empty", "")]);
+    let id = user.session.editor.open(b"/d/+Errors", vec![], Side::Right).unwrap();
+    for (said, at) in [("long:200", 796), ("long:7:3", 26), ("long", 26), ("long:$", 1200)] {
+        user.click_in(id, said, "long");
+        let shown = user.holder("/d/long");
+        assert_eq!(user.pointed(shown), Some(at), "{said}");
+    }
+    let shown = user.holder("/d/long");
+    user.session.editor.show(TextId::Body(shown), 0).unwrap();
+    user.click_in(id, "long", "long");
+    assert_eq!(user.pointed(shown), Some(0));
+    user.click_in(id, "empty", "empty");
+    let empty = user.holder("/d/empty");
+    assert_eq!(user.pointed(empty), Some(0));
+}
+
+/// It stays when nothing is found, when there is an error, and after a command.
+#[test]
+fn the_mouse_stays_when_there_is_nothing_to_go_to() {
+    let mut user = User::new(&[("/d/a.rs", POEM), ("/d/f", "")]);
+    let id = user.open("f");
+    user.click_in(id, "word", "word");
+    assert_eq!((user.pointed(id), user.disk.pointed.take().is_some()), (Some(0), true));
+    user.click_in(id, "a.rs:9", "a.rs");
+    user.edit(id, "one two one");
+    user.click(TextId::Tag(id), "Look");
+    user.run(id, "Look one");
+    assert_eq!(user.disk.pointed, None);
+}
+
 /// Whatever is clicked, the texts, the tag and what was cut stay as they are, and no file is
 /// changed.
 #[test]
@@ -289,9 +358,17 @@ fn random_clicks_change_no_text() {
             let (x, y) = (random.below(1600) as i32, random.below(900) as i32);
             let (x, y) = if random.below(4) > 0 { (x % 250, 40 + y % 100) } else { (x, y) };
             let to = if random.below(3) == 0 { x + 60 } else { x };
+            user.disk.pointed = None;
             for (x, buttons) in [(x, 0), (x, 4), (to, 4), (to, 0)] {
                 user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
             }
+            let ids: Vec<_> = user.session.editor.windows().collect();
+            let is_there = ids.into_iter().any(|id| {
+                let start = user.selected(id).start;
+                let seen = user.session.editor.spot(TextId::Body(id), start).unwrap();
+                user.pointed(id).is_some_and(|at| at == start || seen.is_none())
+            });
+            assert_eq!(is_there, user.disk.pointed.is_some(), "{said:?}");
             assert_eq!(user.body(id), said);
             assert_eq!(user.text(TextId::Tag(id)), tag);
             assert_eq!(user.session.editor.snarf(), b"cut");

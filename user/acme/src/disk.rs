@@ -1,5 +1,6 @@
 //! The files that the editor reads and writes, and the screen.
 
+use alloc::format;
 use alloc::vec::Vec;
 
 use acme::{Editor, Files, Rect, Surface};
@@ -46,6 +47,12 @@ impl Files for Disk {
     /// A picture that fails is told of when the next one does.
     fn show(&mut self, editor: &mut Editor) {
         let _ = self.draw(editor);
+    }
+
+    /// The window system moves it only in the current window, and while it is in there.
+    fn point(&mut self, x: i32, y: i32) {
+        let mouse = File::open("/dev/mouse", libr9::OWRITE);
+        let _ = mouse.and_then(|mouse| mouse.write(format!("m {x} {y}").as_bytes()));
     }
 
     /// A file whose replacement was cut short is there again first.
