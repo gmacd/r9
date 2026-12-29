@@ -1281,6 +1281,26 @@ fn a_controller_is_cut_off_only_when_the_machine_says_so() {
     }
 }
 
+/// The machine says so later, or while it is still being asked.
+#[test]
+fn a_controller_can_be_confirmed_to_be_cut_off_later() {
+    for is_at_once in [false, true] {
+        let (_guard, device, driver) = started(|inner| inner.stays_on = true);
+        driver.confirm_cut_off();
+        assert!(!driver.is_cut_off(), "it hasn't failed");
+        if is_at_once {
+            let its_driver = Arc::clone(&driver);
+            AT_CUT_OFF.set(Some(Box::new(move || its_driver.confirm_cut_off())));
+        }
+        device.kill(Death::MemoryError);
+        driver.interrupt();
+        assert_eq!(driver.is_cut_off(), is_at_once);
+        driver.confirm_cut_off();
+        assert!(driver.is_cut_off());
+        assert_eq!(driver.failure(), Some(ERR_MEMORY));
+    }
+}
+
 /// It runs, and says at once that it has failed.
 #[test]
 fn a_controller_that_fails_as_it_starts_is_cut_off() {

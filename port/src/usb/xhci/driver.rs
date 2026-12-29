@@ -43,7 +43,8 @@
 //! Who notes the failure calls that, with no lock held.  So on another CPU a command may
 //! return its error before the controller is kept from memory.  Memory that a failed
 //! controller was given may be used for something else only once
-//! [`Controller::is_cut_off`] is true.
+//! [`Controller::is_cut_off`] is true.  A machine that can't tell at once says it later,
+//! with [`Controller::confirm_cut_off`].
 //!
 //! # A command that was given up
 //!
@@ -444,6 +445,14 @@ impl<H: Host> Controller<H> {
         self.state.with_leaf(|state| state.is_cut_off)
     }
 
+    /// Take the machine's word that a controller which has failed is certain not to use
+    /// memory any more, after [`Host::cut_off`] couldn't say so yet.  It may come before
+    /// that has returned, on another CPU.  Does nothing for one that hasn't failed.
+    pub fn confirm_cut_off(&self) {
+        self.state.with_leaf(|state| state.is_cut_off |= state.failure.is_some());
+        self.done.wakeup();
+    }
+
     fn is_usb2(&self, port: u8) -> bool {
         self.usb2_ports[usize::from(port / 32)] & 1 << (port % 32) != 0
     }
@@ -474,7 +483,7 @@ impl<H: Host> Controller<H> {
     fn tell(&self, has_failed: bool) {
         if has_failed {
             let is_cut_off = self.host.cut_off();
-            self.state.with_leaf(|state| state.is_cut_off = is_cut_off);
+            self.state.with_leaf(|state| state.is_cut_off |= is_cut_off);
         }
         self.done.wakeup();
     }

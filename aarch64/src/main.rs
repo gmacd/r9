@@ -188,7 +188,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     timer::selftest();
     screen::init(&dt);
-    usb::init(&dt, rp1.as_mut());
+    let usb_controllers = usb::init(&dt, rp1.as_mut());
     if let Some(rp1) = rp1
         && let Err(msg) = rp1::init(&dt, rp1)
     {
@@ -196,6 +196,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     devcons::start_behind_rp1(&dt);
     rp1::selftest(&dt);
+    usb::start_in_rp1(&dt, usb_controllers);
     watchdog::start();
     rtc::init(&dt);
     virtio::init(&dt);
