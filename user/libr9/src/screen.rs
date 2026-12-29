@@ -46,7 +46,7 @@ pub fn screen_of(ctl: &str) -> Result<Screen, Error> {
 /// hidden, so that nothing draws or reads there once the window is gone: `/dev/fb`, `/dev/cons`
 /// and the like are then `/dev/null`.  What is open stays as it is.
 pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
-    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl", "wctl"] {
+    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl", "wctl", "label"] {
         let path = alloc::format!("/dev/{name}");
         if crate::path_stat(&path).is_ok() {
             crate::path_bind("/dev/null", &path, MREPL)?;

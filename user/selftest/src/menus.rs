@@ -228,7 +228,7 @@ fn check_menu(
             let is_over = || {
                 point(&[(place.0, place.1, 1), (place.0, place.1, 0)]);
                 libr9::sleep(20);
-                libr9::process(pid).ok().flatten().is_none()
+                matches!(libr9::process(pid), Ok(None))
             };
             expect(wait_quietly(is_over), "a click does not end the menu");
             let is_ended = libr9::wait().is_ok_and(|ended| ended.status.is_empty());
