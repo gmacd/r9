@@ -417,6 +417,8 @@ fn requests() {
         (Setup::set_port_feature(1, PortFeature::Reset), "23 03 04 00 01 00 00 00"),
         (Setup::clear_port_feature(2, PortFeature::ConnectionChange), "23 01 10 00 02 00 00 00"),
         (Setup::clear_port_feature(2, PortFeature::Enable), "23 01 01 00 02 00 00 00"),
+        (Setup::clear_translator(5, 3), "23 08 50 00 03 00 00 00"),
+        (Setup::clear_translator(127, 1), "23 08 f0 07 01 00 00 00"),
     ];
     for (setup, expected) in cases {
         assert_eq!(setup.to_bytes()[..], bytes(expected), "{setup:?}");

@@ -19,20 +19,22 @@
 //!   `clrhalt`, and `detached` for a root hub whose controller failed;
 //! - `control` or `interrupt`, and `r`, `w` or `rw`;
 //! - the speed, the largest packet, and the interval as the endpoint's descriptor has it;
-//! - the root hub's number and its port, both 0 for a root hub;
+//! - the number of the hub that it is at and its port there, both 0 for a root hub;
 //! - `busy` while `data` is open and else `idle`.
 //!
 //! The second line is the text that a program gave the device, or says what is wrong with a
-//! root hub's controller.  After them a root hub has a line `port 2 device 5` for each device.
+//! root hub's controller.  After them a hub has a line `port 2 device 5` for each device that is
+//! plugged into it.
 //!
 //! A write is one message.  Those of endpoint 0 are for the whole device:
 //!
 //! | Message | At | What it does |
 //! |---|---|---|
-//! | `newdev full 2` | a root hub | gives the device at port 2 an address, and makes its endpoint 0; if it fails, the port has to be reset again, but not after `file is in use`: the device that was added there works, and a reset would let it go |
+//! | `hub 4 8 one` | endpoint 0 | has the kernel know the device as a hub with 4 ports, a translator that needs 8 bit times between transactions (8, 16, 24 or 32), and `one` translator or, if its setting for that was chosen, `many` |
+//! | `newdev full 2` | a hub | gives the device at port 2 an address, and makes its endpoint 0; if it fails, the port has to be reset again, but not after `file is in use`: the device that was added there works, and a reset would let it go |
 //! | `new 1 intr r` | endpoint 0 | makes endpoint 1, or makes it anew; `w` for one that takes |
 //! | `info text` | endpoint 0 | keeps up to 64 bytes for the second line, none a control character; `info` alone, without a blank after it, is refused |
-//! | `detach` | any but a root hub's | lets the whole device go and has the controller disable its port |
+//! | `detach` | any but a root hub's | lets the whole device go, with all that is behind it if it is a hub, and has its port disabled |
 //! | `maxpkt 8` | an endpoint in `config` | the bytes of a packet: at most 8 at low, 64 at full and 1024 at high speed, without the bits 12:11 of `wMaxPacketSize` |
 //! | `pollival 10` | an endpoint in `config` | its descriptor's `bInterval` |
 //! | `clrhalt` | any but a root hub's | ends the halt, at the device too; if that fails it can be tried again |
@@ -89,6 +91,27 @@
 //! always does: it resets the port, which lets go of the device that was there, and adds the
 //! device anew.  It takes nothing over, as it can't know how far the other had come.
 //!
+//! # Another hub
+//!
+//! A hub that is plugged in is a device like any other, and a program drives it through its
+//! endpoint 0 and the one that tells of changes, with the requests that a root hub takes too.
+//! There are up to 5 behind one another.  The program gives the hub its configuration, says
+//! `hub`, and powers the ports.  Then for each device it sends the port's reset, waits until the
+//! port's status says that this is over, and says `newdev` at the hub.  A reset is refused
+//! before `hub`, as the kernel has to know of it: it turns off any port of any hub that was
+//! reset and had no `newdev` since, and `newdev` fails at a port that is off.
+//!
+//! The kernel sends a hub two requests by itself.  It turns off the port of a device that it
+//! lets go, and gives up a hub that doesn't do that.  And after a transfer that failed it has
+//! the translator of a fast hub forget it.
+//!
+//! What is behind a hub goes when the hub does.  A single device goes when its port is reset or
+//! turned off, or when a program reads the port's status and that says that the device was
+//! unplugged or the port is off.  So a program clears what a reset has
+//! changed before it says `newdev`.
+//! If the kernel gives up a device behind a hub, the hub tells of no change.  Who uses the
+//! device finds out, and the hub's `ctl` has no line for it any more.
+//!
 //! # Differences from `usb(3)`
 //!
 //! - A stall is an error and not a count of 0, which is an empty packet or answer.
@@ -97,8 +120,9 @@
 //! - `pollival` is what the descriptor has, both when it is written and read.  Only who has
 //!   read the descriptor sets it.
 //! - An endpoint has one direction, as in USB.
-//! - Messages for bulk and isochronous endpoints, `samplesz`, `hz` and `ntds`, and those for
-//!   external hubs aren't there, nor are these.
+//! - `hub` says what the controller has to know of a hub.
+//! - Messages for bulk and isochronous endpoints, `samplesz`, `hz` and `ntds`, aren't there, nor
+//!   are these.
 //! - `address`, `name` and `debug` aren't there.  The kernel gives the address, and nothing
 //!   needed the others.
 //! - The files of a device vanish when it goes, though some are open.  What is done with
@@ -106,8 +130,9 @@
 //!
 //! # What a program can't do
 //!
-//! Requests go to the device as they are, but three.  SET_ADDRESS is refused, because the
-//! controller sends it.  SET_CONFIGURATION is while an interrupt endpoint is open, and so is
+//! Requests go to the device as they are, but a few.  SET_ADDRESS is refused, because the
+//! controller sends it.  So is the reset of a port by a device that the kernel doesn't know as a
+//! hub.  SET_CONFIGURATION is while an interrupt endpoint is open, and so is
 //! CLEAR_FEATURE for the halt of an endpoint that was made: the controller has to follow both.
 //! After SET_INTERFACE a program has to make the endpoints of that interface anew, with `new`.
 //! And it uses `new` for an endpoint that has moved data only after SET_INTERFACE or
@@ -133,8 +158,8 @@ use crate::mcslock::IrqLock;
 use crate::once::Once;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 use crate::usb::{
-    Bus, CONTROL_MAX, Data, DeviceInfo, ERR_BADREQUEST, ERR_DETACHED, EndpointInfo, Phase, Pipe,
-    Remains, Usage, new_number,
+    Bus, CONTROL_MAX, Data, DeviceInfo, ERR_BADREQUEST, ERR_DETACHED, EndpointInfo, HubInfo, Phase,
+    Pipe, Remains, Socket, Usage, new_number,
 };
 use usb::{Setup, Speed};
 
@@ -375,14 +400,28 @@ impl Root {
             speed: device.speed,
             max_packet: info.max_packet,
             interval: info.interval,
-            hub: self.number,
-            port: device.port,
+            hub: self.number_of(device.socket),
+            port: device.socket.port,
             is_open: info.is_open,
         }
     }
 
     fn devices(&self) -> impl Iterator<Item = DeviceInfo> {
         (0..self.bus.usage().max_devices).filter_map(|n| self.bus.device(n))
+    }
+
+    /// The number of the hub that has `socket`.
+    fn number_of(&self, socket: Socket) -> u32 {
+        if socket.hub == 0 { self.number } else { socket.hub }
+    }
+
+    /// Add a line for each device at a port of the hub `hub`.
+    fn add_ports(&self, hub: u32, lines: &mut Lines<'_>) {
+        for DeviceInfo { number, socket, .. } in self.devices() {
+            if self.number_of(socket) == hub {
+                lines.add(Text::format(format_args!("port {} device {number}\n", socket.port)));
+            }
+        }
     }
 
     /// The endpoints that the device `number` has.
@@ -432,9 +471,7 @@ impl Root {
             Some(failure) => Text::format(format_args!("{failure}\n")),
             None => Text::format(format_args!("root hub with {ports} ports\n")),
         });
-        for DeviceInfo { number, port, .. } in self.devices() {
-            lines.add(Text::format(format_args!("port {port} device {number}\n")));
-        }
+        self.add_ports(self.number, lines);
     }
 
     /// Answer a request for data to the hub, and return how long the answer is.
@@ -484,12 +521,18 @@ impl Root {
     fn control(&self, pipe: Pipe, words: &[Option<&str>; WORDS]) -> crate::Result<()> {
         match words {
             [Some("newdev"), Some(speed), Some(port), None, ..] if pipe == Pipe::CONTROL => {
-                let speed = parse_speed(speed).ok_or(ERR_BADARG)?;
-                self.bus.attach(port.parse().map_err(|_| ERR_BADARG)?, speed).map(|_| ())
+                attach(self.bus, 0, speed, port)
             }
             _ => Err(ERR_BADARG),
         }
     }
+}
+
+/// Add the device at `port` of the hub `hub`, or of the root hub if that is 0.
+fn attach(bus: &dyn Bus, hub: u32, speed: &str, port: &str) -> crate::Result<()> {
+    let speed = parse_speed(speed).ok_or(ERR_BADARG)?;
+    let port = port.parse().map_err(|_| ERR_BADARG)?;
+    bus.attach(Socket { hub, port }, speed).map(|_| ())
 }
 
 /// The words that a message can have, and one more to see that there are no more.
@@ -523,6 +566,26 @@ fn control(bus: &dyn Bus, number: u32, pipe: Pipe, message: &str) -> crate::Resu
         {
             let made = Pipe::new(number_of(endpoint)?, mode == "r").ok_or(ERR_BADARG)?;
             bus.make_endpoint(number, made)
+        }
+        [Some("newdev"), Some(speed), Some(port), None, ..] if pipe == Pipe::CONTROL => {
+            attach(bus, number, speed, port)
+        }
+        [
+            Some("hub"),
+            Some(ports),
+            Some(think_time),
+            Some(translators @ ("one" | "many")),
+            None,
+        ] if pipe == Pipe::CONTROL => {
+            let think_time = number_of(think_time)?;
+            if !matches!(think_time, 8 | 16 | 24 | 32) {
+                return Err(ERR_BADARG);
+            }
+            let has_many_translators = translators == "many";
+            bus.set_hub(
+                number,
+                HubInfo { ports: number_of(ports)?, think_time, has_many_translators },
+            )
         }
         _ => Err(ERR_BADARG),
     }
@@ -645,6 +708,7 @@ impl Usb {
         let (text, len) = root.bus.info(number).ok_or(ERR_DETACHED)?;
         let text = core::str::from_utf8(&text[..len]).unwrap_or("");
         lines.add(Text::format(format_args!("{text}\n")));
+        root.add_ports(number, lines);
         Ok(())
     }
 

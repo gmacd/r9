@@ -15,7 +15,7 @@ use usb::{
 };
 
 use crate::device::Device;
-use crate::{NO_ANSWER, USB};
+use crate::{NO_ANSWER, hub};
 
 /// How long a key is held before it repeats, and how long between two repeats, in milliseconds.
 const REPEAT_DELAY_MS: u64 = 400;
@@ -122,21 +122,24 @@ fn is_silent(name: &str) -> bool {
     })
 }
 
-/// Set the device up, without the interfaces that are `left_out`, and drive it.  Returns when it
-/// fails, or at once if it is of no use.
+/// Set the device up, without the interfaces that are `left_out`, and drive it, which may be a hub
+/// with devices of its own.  Returns when it fails, or at once if it is of no use.
 fn drive_once(name: &str, left_out: &[u8]) -> Result<(), Failure> {
     let device = Device::open(name)?;
     let descriptor = device.ask(Setup::device_descriptor(18))?;
     crate::print_descriptor(name, "device", &descriptor);
     let descriptor = usb::Device::parse(&descriptor).map_err(|_| BAD_DESCRIPTOR)?;
-    let mut sources = Vec::new();
-    if descriptor.class != CLASS_HUB {
-        sources = open_sources(&device, left_out)?;
+    if descriptor.class == CLASS_HUB {
+        let since = Some(libr9::nsec());
+        return hub::drive(&device).map_err(|err| Failure { err, interface: None, since });
     }
+    let sources = open_sources(&device, left_out)?;
     if sources.is_empty() {
         if left_out.is_empty() {
             let (vendor, product) = (descriptor.vendor, descriptor.product);
-            libr9::eprintln!("usbd: {name}: {vendor:04x}:{product:04x} is no keyboard or mouse");
+            libr9::eprintln!(
+                "usbd: {name}: {vendor:04x}:{product:04x} is no keyboard, mouse or hub"
+            );
         }
         return Ok(());
     }
@@ -258,12 +261,7 @@ impl Source {
         let Some(map) = report_map(device, interface)? else { return Ok(None) };
         // Only changes are reported, unless the device refuses that.
         let _ = device.ask(Setup::set_idle(interface.number, 0, 0));
-        device.control(&format!("new {} intr r", endpoint.number))?;
-        let name = format!("{}.{}", device.name, endpoint.number);
-        let ctl = File::open(&format!("{USB}/{name}/ctl"), libr9::OWRITE)?;
-        ctl.write(format!("maxpkt {}", endpoint.max_packet_size).as_bytes())?;
-        ctl.write(format!("pollival {}", endpoint.interval).as_bytes())?;
-        let data = File::open(&format!("{USB}/{name}/data"), libr9::OREAD)?;
+        let (data, ctl) = device.open_endpoint(&endpoint)?;
         let max_packet_size = endpoint.max_packet_size;
         Ok(Some(Source { interface: interface.number, map, data, ctl, max_packet_size }))
     }
