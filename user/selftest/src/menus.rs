@@ -159,6 +159,7 @@ pub fn check(screen: &Shown) {
 /// A menu that reads nothing and never ends is ended by a click beside it, which `point` makes.
 fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
     point(&[(500, 300, 0)]);
+    screen.expect_all(&[(501, 301, WHITE)]);
     match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
         Ok(Forked::Child) => {
             let args = ["-m", "-r", "0", "0", "40", "40", "/boot/bin/sleep", "100000"];
