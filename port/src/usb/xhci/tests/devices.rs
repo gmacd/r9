@@ -561,6 +561,7 @@ fn a_reset_turns_off_who_has_no_address() {
     reset(2).unwrap();
     assert_eq!(machine.run(|driver| driver.attach(1, Speed::Full)), Err(ERR_PORT));
     assert_eq!(machine.run(|driver| driver.attach(2, Speed::Full)), Err(ERR_PORT));
+    reset(2).unwrap();
     let low = machine.run(|driver| driver.attach(2, Speed::Low)).unwrap();
     assert_eq!(machine.run(|driver| driver.attach(2, Speed::Low)), Err(ERR_INUSE));
     machine.attach(1).unwrap();
@@ -1163,5 +1164,98 @@ fn a_failed_controller_ends_the_reads_of_the_hub() {
             assert_eq!(machine.driver.port_status(1), Err(why));
             assert_eq!(machine.driver.clear_port_feature(1, 16), Err(why));
         }
+    }
+}
+
+/// `attach` fails before it has begun, and the port is off all the same.  A device that is
+/// there already isn't harmed by another try.
+#[test]
+fn a_port_is_off_after_any_failed_attach() {
+    let machine = Machine::new(|_| {});
+    machine.device.plug(1, Gadget::new(FULL, 8));
+    let is_enabled = || machine.device.inner().portsc[0] & 2 != 0;
+    machine.run(|driver| driver.set_port_feature(1, 4)).unwrap();
+    assert_eq!(machine.run(|driver| driver.attach(1, Speed::High)), Err(ERR_PORT));
+    assert!(!is_enabled());
+    let number = machine.attach(1).unwrap();
+    assert_eq!(machine.run(|driver| driver.attach(1, Speed::Full)), Err(ERR_INUSE));
+    assert!(is_enabled());
+    assert_eq!(machine.get(number, 3), Ok(count_up(3)));
+
+    machine.device.inner().bus.refusals = std::vec![(10, 19, false); 9];
+    machine.device.unplug(1, true);
+    machine.device.plug(1, Gadget::new(FULL, 8));
+    assert_eq!(machine.attach(1), Err(ERR_KEPT));
+    assert!(!is_enabled());
+    machine.device.inner().bus.refusals.clear();
+    machine.finish();
+}
+
+/// Another process resets the other port while a device recovers from its reset.  It waits, and
+/// both devices work.
+#[test]
+fn a_reset_waits_until_the_other_device_has_its_address() {
+    let (machine, _) = Machine::with_keyboard();
+    machine.device.plug(2, Gadget::new(FULL, 8));
+    machine.run(|driver| driver.set_port_feature(2, 4)).unwrap();
+    let driver = Arc::clone(&machine.driver);
+    let was_held = Rc::new(Cell::new(false));
+    let its_look = Rc::clone(&was_held);
+    at_switch(0, move || its_look.set(driver.turn.is_held()));
+    let number = machine.run(|driver| driver.attach(2, Speed::Full)).unwrap();
+    assert!(was_held.get(), "a reset could come between");
+    let start = NOW_MS.get();
+    assert_eq!(machine.get(number, 3), Ok(count_up(3)));
+    assert!(start >= 20, "no time to recover");
+    machine.finish();
+}
+
+/// The machine is only later certain that a dead controller doesn't use memory any more, or
+/// even earlier than the driver has asked.  Either way everything is given back, though nobody
+/// uses the controller any more.
+#[test]
+fn memory_goes_back_when_the_cut_off_is_confirmed() {
+    for is_early in [false, true] {
+        let machine = Machine::new(|inner| inner.stays_on = true);
+        machine.device.plug(1, Gadget::new(FULL, 8));
+        let number = machine.attach(1).unwrap();
+        machine.open(number, keys(), 8).unwrap();
+        machine.run(|driver| driver.confirm_cut_off());
+        assert!(!machine.driver.is_cut_off() && machine.driver.find(number).is_some());
+        machine.device.kill(Death::MemoryError);
+        if is_early {
+            let driver = Arc::clone(&machine.driver);
+            AT_CUT_OFF.set(Some(Box::new(move || driver.confirm_cut_off())));
+        }
+        machine.driver.look_late();
+        if !is_early {
+            assert_eq!(machine.run(|driver| driver.settle()).kept_devices, 1);
+            machine.run(|driver| driver.confirm_cut_off());
+        }
+        assert!(machine.driver.is_cut_off());
+        let usage = machine.driver.usage();
+        assert_eq!((usage.devices, usage.open_endpoints), (0, 0));
+        assert_eq!(machine.device.inner().cut_off, 1);
+    }
+}
+
+/// The event of a packet is lost, and one for the next comes, with an error or without.  The
+/// endpoint counts as halted, and works after that.
+#[test]
+fn an_event_out_of_order_halts_the_endpoint() {
+    for (code, error) in [(6, ERR_STALLED), (4, ERR_NO_ANSWER), (1, ERR_NONSENSE)] {
+        let (machine, number) = Machine::with_keyboard();
+        machine.open(number, keys(), 8).unwrap();
+        {
+            let mut inner = machine.device.inner();
+            let slot = inner.bus.slots.iter().position(|slot| slot.ends.contains_key(&3)).unwrap();
+            let at = inner.bus.slots[slot].ends[&3].seen[1].0;
+            machine.device.transfer_event(&mut inner, slot, 3, at, code, 0);
+        }
+        assert_eq!(machine.read(number, keys()), Err(error));
+        machine.run(|driver| driver.clear_halt(number, keys())).unwrap();
+        machine.device.report(1, b"key");
+        assert_eq!(machine.read(number, keys()), Ok(b"key".to_vec()));
+        machine.finish();
     }
 }

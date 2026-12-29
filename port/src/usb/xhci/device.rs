@@ -356,15 +356,22 @@ impl Pipe {
         pipe_memory(pipe) + PACKETS + n * self.max_packet
     }
 
-    /// Note that the oldest packet that the controller has is over.  Returns what is wrong if
-    /// the endpoint halted, or `None` if the event is for no such packet.
+    /// Note that a packet that the controller has is over.  Returns what is wrong if the
+    /// endpoint halted, or `None` if the event is for no such packet.
+    ///
+    /// The packets are done in their order.  An event for one that isn't the oldest means that
+    /// one before it was lost.  If it is an error, the endpoint doesn't go on all the same, and
+    /// otherwise nobody knows what the older packets have, so it counts as halted too.
     fn end(&mut self, ended: Ended) -> Option<Result<()>> {
-        let n = (self.first + self.done) % self.count.max(1);
-        if self.queued == 0 || self.addresses[n] != ended.address {
-            return None;
-        }
+        let count = self.count.max(1);
+        let place = |k: usize| (self.first + self.done + k) % count;
+        let k = (0..self.queued).find(|k| self.addresses[place(*k)] == ended.address)?;
+        let n = place(k);
         if !matches!(ended.code, SUCCESS | SHORT_PACKET) {
             return Some(Err(error_of(ended.code)));
+        }
+        if k > 0 {
+            return Some(Err(ERR_NONSENSE));
         }
         let Some(len) = self.max_packet.checked_sub(ended.left) else {
             return Some(Err(ERR_NONSENSE));
@@ -474,6 +481,11 @@ impl State {
                 self.lose(n);
             }
         }
+    }
+
+    /// Whether there is a device at `port`, or one is being added.
+    fn has_usable_at(&self, port: u8) -> bool {
+        self.devices.iter().any(|device| device.place.port == port && device.is_usable())
     }
 
     /// Whether a device at `port` answers at an address of its own.
@@ -743,10 +755,50 @@ impl<H: Host> Controller<H> {
         })
     }
 
+    /// Take a place for the device at `port`, which speaks USB 2, and add it.
+    fn add_at(&self, port: u8, speed: Speed) -> Result<u32> {
+        self.clear_port(port)?;
+        let is_full =
+            |state: &State| state.devices.iter().all(|device| device.presence != Presence::Free);
+        if self.state.with_leaf(|state| is_full(state)) {
+            self.let_go(Gone::All);
+        }
+        let number = bus::new_number()?;
+        let place = Place { port, speed };
+        let reserved = self.state.with_leaf(|state| {
+            state.check()?;
+            let portsc = self.look_at_port(state, port);
+            if state.has_usable_at(port) {
+                return Err(ERR_INUSE);
+            }
+            if portsc & PORTSC_ENABLED == 0 || port_speed_id(portsc) != context::speed_id(speed) {
+                return Err(ERR_PORT);
+            }
+            let is_free = |device: &Device| device.presence == Presence::Free;
+            let n = state.devices.iter().position(is_free).ok_or(ERR_DEVICES)?;
+            state.devices[n].reserve(number, place);
+            Ok(Id { n, number })
+        });
+        self.tell(false);
+        let id = reserved?;
+        let result = self.gates[id.n].lock.with(|_| {
+            let result = self.add(id, place);
+            if result.is_err() {
+                self.lose(id);
+            }
+            result
+        });
+        self.leave(id.n);
+        result.map(|()| number)
+    }
+
     /// Give the device `id` a slot and an address, with its gate taken.
+    ///
+    /// The turn is held while the device recovers from its reset too, so that the reset of
+    /// another port, which would disable this one, waits until this device has its address.
     fn add(&self, id: Id, place: Place) -> Result<()> {
-        sleep_ms_uninterrupted(RESET_RECOVERY_MS);
         self.turn.with(|_| {
+            sleep_ms_uninterrupted(RESET_RECOVERY_MS);
             self.state.with_leaf(|state| state.usable(id).map(|_| ()))?;
             let completion = self.run_for(Command::ENABLE_SLOT)?;
             check(completion)?;
@@ -1189,52 +1241,23 @@ impl<H: Host + Sync> Bus for Controller<H> {
         Controller::read_changes(self, buf)
     }
 
-    /// If this fails, the port is disabled, as what is there may have no address.
+    /// If this fails, the port is disabled, as what is there may have no address, and then no
+    /// other device may be without one.  A device that was added there before is left alone.
     fn attach(&self, port: u8, speed: Speed) -> Result<u32> {
         if port == 0 || port > self.capabilities.ports || !self.is_usb2(port) {
             return Err(ERR_PORT);
         }
-        self.clear_port(port)?;
-        let is_full =
-            |state: &State| state.devices.iter().all(|device| device.presence != Presence::Free);
-        if self.state.with_leaf(|state| is_full(state)) {
-            self.let_go(Gone::All);
+        let result = self.add_at(port, speed);
+        if result.is_err() {
+            self.state.with_leaf(|state| {
+                if state.failure.is_none() && !state.has_usable_at(port) {
+                    let portsc = self.look_at_port(state, port);
+                    self.disable_port(state, port, portsc);
+                }
+            });
+            self.tell(false);
         }
-        let number = bus::new_number()?;
-        let place = Place { port, speed };
-        let reserved = self.state.with_leaf(|state| {
-            state.check()?;
-            let portsc = self.look_at_port(state, port);
-            let is_there = |device: &Device| device.place.port == port && device.is_usable();
-            if state.devices.iter().any(is_there) {
-                return Err(ERR_INUSE);
-            }
-            if portsc & PORTSC_ENABLED == 0 || port_speed_id(portsc) != context::speed_id(speed) {
-                return Err(ERR_PORT);
-            }
-            let is_free = |device: &Device| device.presence == Presence::Free;
-            let n = state.devices.iter().position(is_free).ok_or(ERR_DEVICES)?;
-            state.devices[n].reserve(number, place);
-            Ok(Id { n, number })
-        });
-        self.tell(false);
-        let id = reserved?;
-        let result = self.gates[id.n].lock.with(|_| {
-            let result = self.add(id, place);
-            if result.is_err() {
-                self.state.with_leaf(|state| {
-                    let is_it = state.devices[id.n].number == number;
-                    if is_it && state.devices[id.n].is_usable() && state.failure.is_none() {
-                        let portsc = self.look_at_port(state, port);
-                        self.disable_port(state, port, portsc);
-                    }
-                });
-                self.lose(id);
-            }
-            result
-        });
-        self.leave(id.n);
-        result.map(|()| number)
+        result
     }
 
     /// The port is disabled first, so that nothing answers any more at an address that the
