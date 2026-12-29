@@ -6,9 +6,12 @@
 //! keep the sizes they come back with.
 
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::ops::Range;
 
 use edittext::NoMemory;
+
+use crate::look::SIDE_MAX;
 
 /// A thing and its size.
 pub struct Slot<T> {
@@ -159,6 +162,33 @@ impl<T> Strip<T> {
     /// Show the one at `at` alone.
     pub fn set_alone(&mut self, at: usize) {
         (self.first, self.is_alone, self.wanted) = (at, true, None);
+    }
+
+    /// Put all in the order that `compare` says, which must not have two be equal.  Each keeps its
+    /// size.
+    pub fn sort_by(&mut self, mut compare: impl FnMut(&T, &T) -> Ordering) {
+        self.slots.sort_unstable_by(|a, b| compare(&a.thing, &b.thing));
+    }
+
+    /// The first that is to be seen.
+    pub fn first(&self) -> usize {
+        self.first
+    }
+
+    pub fn set_first(&mut self, first: usize) {
+        self.first = first;
+    }
+
+    /// Each with its size.
+    pub fn sizes(&self) -> impl Iterator<Item = (&T, i32)> {
+        self.slots.iter().map(|slot| (&slot.thing, slot.size.clamp(0, SIDE_MAX as i32)))
+    }
+
+    /// Put one in after all others, with a size that is shared with them at the next fit.
+    pub fn push(&mut self, slot: Slot<T>) -> Result<(), NoMemory> {
+        self.reserve()?;
+        self.slots.push(slot);
+        Ok(())
     }
 
     /// Bring back what is out of sight: all that have room if one is alone, and else those after

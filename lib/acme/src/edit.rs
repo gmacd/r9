@@ -12,18 +12,21 @@
 //! What the commands mean here:
 //!
 //! - The files of the menu, and of `X` and `Y`, are the windows with a text that is to be saved: no
-//!   directories and no `+Errors`.  In the menu each has `'` if it has changes that
+//!   directories and no `+Errors`.  A text with several windows is there once: as the window at
+//!   hand if that has it.  In the menu each has `'` if it has changes that
 //!   aren't saved, `+`, `.` if it is the window at hand, a blank and its name.
 //! - `=` prints the name too, as `name:3,5`, which button 3 can go to.
 //! - The names of files are relative to the directory of the window at hand.
-//! - `e` is `Get`, but the window gets the name of the file.  It fails the first time when that would
-//!   lose changes, and so does `D`.
+//! - `e` is `Get`, but the window gets the name of the file.  It fails the first time when that
+//!   would lose changes, and so does `D`.
 //! - `w` is `Put`.  A part of the text is only written to other files than the window's own, and in
 //!   place.
-//! - Files are read and written for some 5 seconds at most.  What is begun then is finished, and the
-//!   next is an error.  `X/'/ w` goes on where an `X w` has ended.
+//! - Files are read and written for some 5 seconds at most.  What is begun then is finished, and
+//!   the next is an error.  `X/'/ w` goes on where an `X w` has ended.
 //! - `u` undoes changes of the window at hand only, whatever the same command did in others.
-//! - The mark that `k` sets stays at its text while that is changed, and goes with the window.
+//! - `D` closes all windows of a text.
+//! - The mark that `k` sets is of the text, for all its windows, stays there while that is changed,
+//!   and goes with the last of them.
 //!
 //! # Programs
 //!
@@ -44,8 +47,8 @@
 //! After an error the texts are as before and so is what is seen of them, but `Redo` may be gone,
 //! and what files and windows had done to them stands, as [`sam`] says.
 //!
-//! What `p`, `=`, `n` and `f` print, and what is wrong, is in `+Errors`.  An error in one of several
-//! lines says which.
+//! What `p`, `=`, `n` and `f` print, and what is wrong, is in `+Errors`.  An error in one of
+//! several lines says which.
 
 use alloc::format;
 use alloc::string::String;
@@ -54,12 +57,12 @@ use core::ops::Range;
 
 use command::path::PATH_MAX;
 use edittext::{Batch, Text};
-use sam::{FileCommand, Shell, Windows};
+use sam::{Failure, FileCommand, Shell, Windows};
 
 use crate::commands::Job;
 use crate::editor::{Error, Piece, TextId, WindowId};
 use crate::names;
-use crate::pane::{Pane, Run};
+use crate::pane::{Pane, Run, Sheet};
 use crate::session::{Fault, Files, Session, lossy, with};
 
 impl From<sam::Error> for Fault {
@@ -72,6 +75,8 @@ impl From<sam::Error> for Fault {
 pub(crate) struct Host<'a, F> {
     pub session: &'a mut Session,
     pub files: &'a mut F,
+    /// The window that each text is known by to the commands: the first that they got to.
+    chosen: Vec<WindowId>,
     /// The windows whose text was changed, what was selected there, and where it was seen from.
     selected: Vec<(WindowId, Range<usize>, usize)>,
     /// When the first file was read or written.
@@ -119,6 +124,10 @@ impl Session {
         let mut out = Vec::new();
         let done = self.with_notice("Edit", len, files, |session, files| {
             let mut host = Host::new(session, files);
+            let window = match window.map(|id| host.choose(id)).transpose() {
+                Ok(window) => window,
+                Err(why) => return Err(Failure { at: 0, why: why.into() }),
+            };
             sam::run(source, &mut host, window, &mut patterns, &mut out)
         });
         self.patterns = patterns;
@@ -163,7 +172,7 @@ impl Session {
 
 impl<'a, F: Files> Host<'a, F> {
     pub fn new(session: &'a mut Session, files: &'a mut F) -> Host<'a, F> {
-        Host { session, files, selected: Vec::new(), begun: None }
+        Host { session, files, chosen: Vec::new(), selected: Vec::new(), begun: None }
     }
 
     /// Find out whether there is time to read or write another file.
@@ -176,8 +185,36 @@ impl<'a, F: Files> Host<'a, F> {
         Ok(())
     }
 
-    fn pane(&mut self, id: WindowId) -> Result<&mut Pane, Fault> {
+    fn pane(&mut self, id: WindowId) -> Result<Pane<&mut Sheet>, Fault> {
         self.session.editor.desk.pane_mut(TextId::Body(id)).map_err(with(""))
+    }
+
+    /// The window that the text of the window `id` is known by.
+    fn choose(&mut self, id: WindowId) -> Result<WindowId, sam::Error> {
+        let editor = &self.session.editor;
+        let mut chosen = self.chosen.iter();
+        let is_twin = |other: &&WindowId| {
+            editor.twins(id).is_ok_and(|mut twins| twins.any(|twin| twin == **other))
+        };
+        if let Some(&held) = chosen.find(is_twin) {
+            return Ok(held);
+        }
+        self.chosen.try_reserve(1).map_err(|_| sam::Error::NoMemory)?;
+        self.chosen.push(id);
+        Ok(id)
+    }
+
+    /// Close all windows of a text, but the first time only if it is saved.
+    fn close(&mut self, id: WindowId) -> Result<(), Error> {
+        let editor = &mut self.session.editor;
+        editor.check_saved(id)?;
+        loop {
+            let other = editor.twins(id)?.find(|&other| other != id);
+            editor.close(other.unwrap_or(id))?;
+            if other.is_none() {
+                return Ok(());
+            }
+        }
     }
 
     /// The path of `name`, from the directory of a window, or of the window's own file.
@@ -207,11 +244,16 @@ impl<F: Files> Windows for Host<'_, F> {
         each: &mut dyn FnMut(WindowId) -> Result<(), sam::Error>,
     ) -> Result<(), sam::Error> {
         let editor = &self.session.editor;
-        editor.windows().filter(|&id| editor.is_kept(id) == Ok(true)).try_for_each(each)
+        let mut ids = Vec::new();
+        for id in editor.texts().filter(|&id| editor.is_kept(id) == Ok(true)) {
+            ids.try_reserve(1).map_err(|_| sam::Error::NoMemory)?;
+            ids.push(id);
+        }
+        ids.into_iter().try_for_each(|id| each(self.choose(id)?))
     }
 
     fn text(&mut self, id: WindowId) -> Result<&mut Text, Fault> {
-        Ok(self.pane(id)?.text_mut())
+        Ok(self.pane(id)?.into_text_mut())
     }
 
     fn dot(&mut self, id: WindowId) -> Result<Range<usize>, Fault> {
@@ -219,8 +261,9 @@ impl<F: Files> Windows for Host<'_, F> {
     }
 
     fn mark(&mut self, id: WindowId) -> Option<Range<usize>> {
-        let track = self.session.marks.iter().find(|track| track.text == TextId::Body(id))?;
-        self.session.editor.tracked(*track).ok()
+        let Session { editor, marks, .. } = &*self.session;
+        let track = marks.iter().find(|track| editor.is_in(**track, id))?;
+        editor.tracked(*track).ok()
     }
 
     fn name(&mut self, id: WindowId, out: &mut Vec<u8>) -> Result<(), Fault> {
@@ -250,21 +293,21 @@ impl<F: Files> Windows for Host<'_, F> {
         let selected = self.selected.iter().find(|(held, ..)| *held == id);
         let (selection, origin) =
             selected.map_or((0..0, 0), |(_, range, origin)| (range.clone(), *origin));
-        if let Ok(pane) = self.pane(id) {
+        if let Ok(mut pane) = self.pane(id) {
             pane.withdraw(selection, origin);
         }
         let _ = self.session.editor.settle();
     }
 
     fn finish(&mut self, id: WindowId) {
-        if let Ok(pane) = self.pane(id) {
+        if let Ok(mut pane) = self.pane(id) {
             pane.begin(Run::Single);
         }
         let _ = self.session.editor.settle();
     }
 
     fn undo(&mut self, id: WindowId, n: isize) -> Result<(), Fault> {
-        let pane = self.pane(id)?;
+        let mut pane = self.pane(id)?;
         let _ = (0..n.unsigned_abs()).try_for_each(|_| pane.undo(n < 0).then_some(()));
         let _ = self.session.editor.settle();
         Ok(())
@@ -274,7 +317,7 @@ impl<F: Files> Windows for Host<'_, F> {
         if is_shown {
             return self.session.editor.select(TextId::Body(id), range).map_err(with(""));
         }
-        let pane = self.pane(id)?;
+        let mut pane = self.pane(id)?;
         pane.end_typing();
         pane.select(range);
         let _ = self.session.editor.settle();
@@ -286,7 +329,7 @@ impl<F: Files> Windows for Host<'_, F> {
         marks.try_reserve(1).map_err(|_| with("")(Error::NoMemory))?;
         let track = editor.track(TextId::Body(id), range).map_err(with(""))?;
         marks.retain(|held| {
-            let is_other = held.text != track.text && editor.tracked(*held).is_ok();
+            let is_other = !editor.is_in(*held, id) && editor.tracked(*held).is_ok();
             if !is_other {
                 editor.untrack(*held);
             }
@@ -353,8 +396,7 @@ impl<F: Files> Windows for Host<'_, F> {
             }
             FileCommand::Close if names.is_empty() => {
                 let name = shown(self.session.editor.name(here?).unwrap_or(b""));
-                self.session.editor.delete(here?).map_err(with(&name))?;
-                let _ = self.session.editor.settle();
+                self.close(here?).map_err(with(&name))?;
                 return Ok(None);
             }
             _ => (),
@@ -369,8 +411,7 @@ impl<F: Files> Windows for Host<'_, F> {
             let held = self.session.holder(&path);
             match (command, held) {
                 (FileCommand::Close, Some(held)) => {
-                    self.session.editor.delete(held).map_err(with(&path))?;
-                    let _ = self.session.editor.settle();
+                    self.close(held).map_err(with(&path))?;
                 }
                 (FileCommand::Close, None) => return Err(with(&path)("no such window")),
                 _ => first = first.or(held),
@@ -383,6 +424,7 @@ impl<F: Files> Windows for Host<'_, F> {
             return Ok(id.filter(|&id| self.session.editor.text(TextId::Body(id)).is_ok()));
         }
         let first = first.ok_or_else(|| with(&shown(names))("no such window"))?;
+        let first = self.choose(first)?;
         self.session.editor.reveal(first).map_err(with(""))?;
         Ok(Some(first))
     }

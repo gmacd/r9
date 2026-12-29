@@ -282,7 +282,7 @@ impl User {
     /// The character of a body that the mouse was moved to.
     fn pointed(&mut self, id: WindowId) -> Option<usize> {
         let (x, y) = self.disk.pointed?;
-        let pane = self.session.editor.desk.pane_mut(TextId::Body(id)).unwrap();
+        let mut pane = self.session.editor.desk.pane_mut(TextId::Body(id)).unwrap();
         let area = pane.area();
         let is_in = (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y);
         is_in.then(|| pane.place(x, y))

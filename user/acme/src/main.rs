@@ -1,5 +1,16 @@
 //! An editor like Plan 9's `acme`: `acme [file ...]` in a window, or `window acme file ...`.
 //! It opens the files and directories, or the current directory, and ends with `Exit`.
+//! `acme -l file` begins with the state that `Dump` wrote to the file, and opens no others.  When
+//! that fails, a window says why, and there is no other.  `acme -l` takes the newest in `$home`,
+//! which is that with the highest number.
+//!
+//! When the window is deleted or a note ends the program, and a text isn't saved, the state is
+//! written to a new file `$home/acme.dump.N.PID`, or to `/tmp` if that can't be done, and the
+//! console says so.  Nobody removes these files.
+//!
+//! `kill acme | rc` rescues nothing: it writes to the `ctl` of each process, which can't be caught.
+//! `kill acme | sed 's/ctl/note/' | rc` sends notes, and what isn't saved is written.  Nothing can
+//! be done either when memory runs out in the middle of something.
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
@@ -27,6 +38,9 @@ mod disk;
 mod processes;
 mod programs;
 
+use alloc::format;
+use alloc::string::String;
+
 use acme::{Editor, Message, Report, Session, TICK, message_len};
 use libr9::screen::Pixels;
 use libr9::{Error, File};
@@ -49,8 +63,12 @@ const NS_PER_MS: i64 = 1_000_000;
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
-    if flags.next_flag().is_some() {
-        libr9::usage("acme [file ...]")
+    let (mut is_loading, mut dump) = (false, None);
+    while let Some(flag) = flags.next_flag() {
+        if flag != 'l' {
+            libr9::usage("acme [-l [file] | file ...]")
+        }
+        (is_loading, dump) = (true, flags.value());
     }
     if libr9::path_stat(WINDOW).is_err() {
         libr9::fail("no window", "run it as `window acme` when wsys is running".into())
@@ -58,8 +76,9 @@ extern "C" fn main() {
     let open = |path| File::open(path, libr9::OREAD).unwrap_or_else(|err| libr9::fail(path, err));
     let (mouse, keys) = (open("/dev/mouse"), open("/dev/kbd"));
     let dir = libr9::path_current().unwrap_or_else(|err| libr9::fail(".", err));
+    let pid = libr9::own_pid().unwrap_or_else(|err| libr9::fail("#c/pid", err));
     let started = Input::start(mouse, keys);
-    let (input, programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
+    let (input, mut programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
     let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     let editor = Editor::new(COLUMNS).and_then(|mut editor| {
         editor.resize(pixels.screen().width, pixels.screen().height)?;
@@ -67,15 +86,44 @@ extern "C" fn main() {
     });
     let editor = editor.unwrap_or_else(|err| libr9::fail("no editor", err.into()));
     let mut session = Session::new(editor, dir);
-    let mut disk = Disk::new(pixels);
-    let mut names = flags.operands().peekable();
-    let current = names.peek().is_none().then_some(".");
-    current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
-    let result = serve(&mut session, &mut disk, input, programs);
+    if let Some(home) = home() {
+        session.set_home(home);
+    }
+    let mut disk = Disk::new(pixels, pid);
+    if let Some(dump) = dump {
+        session.restore(dump, &mut disk);
+    } else if is_loading {
+        session.restore_newest(&mut disk);
+    } else {
+        let mut names = flags.operands().peekable();
+        let current = names.peek().is_none().then_some(".");
+        current.into_iter().chain(names).for_each(|name| session.open(name, &mut disk));
+    }
+    let result = serve(&mut session, &mut disk, input, &mut programs);
+    if result.is_err() {
+        processes::begin_rescue();
+        match session.rescue(&mut disk) {
+            Ok(None) => (),
+            Ok(Some(said)) | Err(said) => tell_console(&said),
+        }
+    }
     let _ = programs::end_others();
     if let Err(err) = result {
         libr9::exits(err.as_str())
     }
+}
+
+/// The value of `$home`, if that is a whole path.
+fn home() -> Option<String> {
+    let mut value = [0; libr9::ENV_VALUE_MAX];
+    let home = core::str::from_utf8(libr9::getenv("home", &mut value).ok()?).ok()?;
+    home.starts_with('/').then(|| home.into())
+}
+
+/// Say something where it is seen without a window, if there is such a place.
+fn tell_console(said: &str) {
+    let console = File::open("#c/cons", libr9::OWRITE);
+    let _ = console.and_then(|console| console.write(format!("acme: {said}\n").as_bytes()));
 }
 
 /// Do what the messages say, until one ends the program, or the window is gone.
@@ -83,7 +131,7 @@ fn serve(
     session: &mut Session,
     disk: &mut Disk,
     mut input: Input,
-    mut programs: Programs,
+    programs: &mut Programs,
 ) -> Result<(), Error> {
     let mut tick = None;
     loop {

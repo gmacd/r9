@@ -200,7 +200,7 @@ impl Editor {
             Hold::Scroll { window, button } if is_due => self.scroll_bar(window, button),
             Hold::Select { text } | Hold::Sweep { text, .. } => {
                 let rows = self.rows_outside(text);
-                let pane = self.desk.pane_mut(text)?;
+                let mut pane = self.desk.pane_mut(text)?;
                 if rows < 0 || (rows > 0 && !pane.is_end_seen()) {
                     pane.scroll(rows);
                 }
@@ -228,7 +228,7 @@ impl Editor {
     /// Leave what the buttons are doing undone.
     pub(crate) fn give_up(&mut self) {
         if let Hold::Sweep { text, button, .. } = replace(&mut self.hold, Hold::Spent)
-            && let Ok(pane) = self.desk.pane_mut(text)
+            && let Ok(mut pane) = self.desk.pane_mut(text)
         {
             pane.sweep(None, look::swept(button));
         }
@@ -274,13 +274,13 @@ impl Editor {
                 self.scroll_bar(window, button)?;
             }
             Hit::Text(text) if button != Button::Left => {
-                let pane = self.desk.pane_mut(text)?;
+                let mut pane = self.desk.pane_mut(text)?;
                 let at = pane.place(x, y);
                 pane.set_anchor(at);
                 self.hold = Hold::Sweep { text, button, has_argument: false };
             }
             Hit::Text(text) => {
-                let pane = self.desk.pane_mut(text)?;
+                let mut pane = self.desk.pane_mut(text)?;
                 let at = pane.place(x, y);
                 let is_double = click.is_some_and(|click| {
                     (click.text, click.at) == (text, at)
@@ -331,14 +331,14 @@ impl Editor {
         let Pointer { x, y, .. } = self.pointer;
         match self.hold {
             Hold::Select { text } => {
-                let pane = self.desk.pane_mut(text)?;
+                let mut pane = self.desk.pane_mut(text)?;
                 let range = pane.swept(x, y);
                 if pane.is_seen() && range != pane.selection() {
                     pane.select(range);
                 }
             }
             Hold::Sweep { text, button, .. } => {
-                let pane = self.desk.pane_mut(text)?;
+                let mut pane = self.desk.pane_mut(text)?;
                 let range = pane.swept(x, y);
                 pane.sweep(Some(range), look::swept(button));
             }
@@ -382,7 +382,7 @@ impl Editor {
         has_argument: bool,
     ) -> Result<Option<Task>, Error> {
         let Pointer { x, y, .. } = self.pointer;
-        let pane = self.desk.pane_mut(text)?;
+        let mut pane = self.desk.pane_mut(text)?;
         if !pane.is_seen() {
             return Ok(None);
         }
@@ -419,7 +419,7 @@ impl Editor {
     }
 
     fn scroll_bar(&mut self, window: WindowId, button: Button) -> Result<(), Error> {
-        let body = &mut self.desk.window_mut(window)?.body;
+        let mut body = self.desk.pane_mut(TextId::Body(window))?;
         body.update();
         body.set_origin(body.view().scrolled(body.text(), button, self.pointer.y));
         Ok(())
@@ -432,7 +432,7 @@ impl Editor {
             _ => return Ok(()),
         };
         if let Some(window) = self.under_mouse().and_then(TextId::window) {
-            self.desk.window_mut(window)?.body.scroll(rows);
+            self.desk.pane_mut(TextId::Body(window))?.scroll(rows);
         }
         Ok(())
     }

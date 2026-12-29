@@ -18,18 +18,16 @@ use edittext::NoMemory;
 use font::{HEIGHT, WIDTH};
 
 use crate::area::{Damage, Rect};
+use crate::body::{Bodies, Body};
 use crate::editor::{ColumnId, Error, TextId, WindowId, copied};
-use crate::look::{self, BODY, MARGIN, RULE, TAG};
-use crate::pane::Pane;
-use crate::strip::Strip;
+use crate::look::{self, MARGIN, RULE, TAG};
+use crate::pane::{Pane, Sheet};
+use crate::strip::{Slot, Strip};
 use crate::tag;
 use crate::view::{BAR, Button, Surface};
 
-/// The bytes that the history of a body and of a tag may have.  A body has [`TEXTS`] times its
-/// length at first besides, so that all of it can be replaced and that undone.
-const BODY_HISTORY: usize = 8 << 20;
+/// The bytes that the history of a tag may have.
 const TAG_HISTORY: usize = 64 << 10;
-const TEXTS: usize = 2;
 
 /// The least width of a column.
 const COLUMN_LEAST: i32 = MARGIN + 10 * WIDTH as i32;
@@ -40,21 +38,17 @@ const FEW_ROWS: i32 = 5;
 
 const ROW: i32 = HEIGHT as i32;
 
+/// A window, whose body is one of the [`Bodies`].
 pub struct Window {
     pub id: WindowId,
-    pub tag: Pane,
-    pub body: Pane,
+    pub tag: Sheet,
     pub area: Rect,
     is_marked: bool,
-    /// Whether the text is to be saved.  When it is, no name that the window gets changes that.
-    pub is_kept: bool,
-    /// The name that it was opened or saved with last.
-    file: Vec<u8>,
 }
 
 pub struct Column {
     pub id: ColumnId,
-    pub tag: Pane,
+    pub tag: Sheet,
     pub windows: Strip<Window>,
     pub area: Rect,
     /// The tag with its margin and the rule above it.
@@ -67,8 +61,9 @@ pub struct Column {
 pub struct Desk {
     width: i32,
     height: i32,
-    pub tag: Pane,
+    pub tag: Sheet,
     pub columns: Strip<Column>,
+    pub bodies: Bodies,
     is_marked: bool,
     /// Whether something may have to be at another place.
     is_loose: bool,
@@ -76,7 +71,7 @@ pub struct Desk {
     damage: Damage,
     last_damage: Damage,
     /// What is said over the end of the tag at the top.
-    pub notice: Option<Pane>,
+    pub notice: Option<Sheet>,
 }
 
 /// What has a box.
@@ -97,53 +92,64 @@ pub enum Hit {
     Nothing,
 }
 
+/// A tag that says `text`.
+fn new_tag(text: Vec<u8>) -> Result<Sheet, NoMemory> {
+    Sheet::new(text, 0, TAG, TAG_HISTORY)
+}
+
 impl Window {
-    pub fn new(id: WindowId, name: &[u8], bytes: Vec<u8>) -> Result<Window, NoMemory> {
-        let mut tag = Pane::new(tag::new(name)?, TAG, TAG_HISTORY)?;
-        tag.set_fixed(name.len());
-        let history = bytes.len().saturating_mul(TEXTS).saturating_add(BODY_HISTORY);
-        let body = Pane::new(bytes, BODY, history)?;
-        let (area, is_kept) = (Rect::default(), tag::is_kept(name));
-        let file = copied([name, b""])?;
-        Ok(Window { id, tag, body, area, is_marked: false, is_kept, file })
+    /// A window with the tag `text`, of which the editor writes all before `fixed`.
+    pub fn new(id: WindowId, text: Vec<u8>, fixed: usize) -> Result<Window, NoMemory> {
+        let mut tag = new_tag(text)?;
+        tag.pane_mut().set_fixed(fixed);
+        Ok(Window { id, tag, area: Rect::default(), is_marked: false })
     }
 
-    /// Have the text be one to be saved when the name is that of one.
-    fn keep_named(&mut self) {
+    /// Give the window another name.
+    fn set_name(&mut self, name: &[u8]) -> Result<(), NoMemory> {
+        if self.name().into_iter().flatten().eq(name) {
+            return Ok(());
+        }
         let end = tag::name_end(&self.tag);
-        self.is_kept = self.is_kept || tag::is_kept(self.tag.text_mut().bytes(0..end));
+        let mut tag = self.tag.pane_mut();
+        let fixed = tag.fixed() - end + name.len();
+        tag.change(0..end, name)?;
+        tag.set_fixed(fixed);
+        Ok(())
     }
 
-    /// Take the name that the window has for that of its text.  Without memory for it the text
-    /// has none.
-    pub fn keep_name(&mut self) {
-        let end = tag::name_end(&self.tag);
-        self.file = copied(self.tag.text().slices(0..end)).unwrap_or_default();
-    }
-
-    /// Whether there are changes that would be lost with the window.
-    pub fn is_unsaved(&self) -> bool {
-        self.is_kept && self.body.text().is_changed()
+    /// The name that the tag has.
+    pub fn name(&self) -> [&[u8]; 2] {
+        self.tag.text().slices(0..tag::name_end(&self.tag))
     }
 
     /// Be in `area`, with the first `head` rows of it for the tag and its rule.
-    fn lay(&mut self, area: Rect, head: i32, damage: &mut Damage) -> Result<(), NoMemory> {
+    fn lay(
+        &mut self,
+        area: Rect,
+        head: i32,
+        bodies: &mut Bodies,
+        damage: &mut Damage,
+    ) -> Result<(), NoMemory> {
         let top = area.bottom.min(area.top + RULE);
         let bottom = area.bottom.min(area.top + head);
         let tag = divided(Rect { top, bottom, ..area }).1;
-        if (self.area, self.tag.area()) != (area, tag) {
+        if (self.area, self.tag.pane().area()) != (area, tag) {
             damage.add(area);
         }
         self.area = area;
-        let result = self.tag.fit(tag);
-        result.and(self.body.fit(Rect { top: bottom, ..area }))
+        let result = self.tag.pane_mut().fit(tag);
+        let body = bodies.pane_mut(self.id);
+        result.and(body.map_or(Ok(()), |mut body| body.fit(Rect { top: bottom, ..area })))
     }
 
-    fn draw(&self, part: &Rect, surface: &mut impl Surface) {
-        if !self.area.and(part).is_empty() {
-            let head = Rect { bottom: self.body.area().top, ..self.area };
+    fn draw(&self, bodies: &Bodies, part: &Rect, surface: &mut impl Surface) {
+        if !self.area.and(part).is_empty()
+            && let Ok(body) = bodies.pane(self.id)
+        {
+            let head = Rect { bottom: body.area().top, ..self.area };
             draw_head(head, &self.tag, self.is_marked, part, surface);
-            draw_pane(&self.body, part, surface);
+            body.draw(part, surface);
         }
     }
 }
@@ -151,11 +157,16 @@ impl Window {
 impl Column {
     pub fn new(id: ColumnId, text: &[u8]) -> Result<Column, NoMemory> {
         let (area, head, blank) = Default::default();
-        let tag = Pane::new(copied([text, b""])?, TAG, TAG_HISTORY)?;
+        let tag = new_tag(copied([text, b""])?)?;
         Ok(Column { id, tag, windows: Strip::new(), area, head, blank, is_marked: false })
     }
 
-    fn lay(&mut self, area: Rect, damage: &mut Damage) -> Result<(), NoMemory> {
+    fn lay(
+        &mut self,
+        area: Rect,
+        bodies: &mut Bodies,
+        damage: &mut Damage,
+    ) -> Result<(), NoMemory> {
         let mut set = |held: &mut Rect, area: Rect| {
             if core::mem::replace(held, area) != area {
                 damage.add(area);
@@ -165,15 +176,16 @@ impl Column {
         let left = if area.left > 0 { area.left + RULE } else { area.left };
         let inner = Rect { left: left.min(area.right), ..area };
         let width = inner.width().saturating_sub(MARGIN as usize);
-        let head_rows =
-            |tag: &Pane, height: usize| RULE + tag.rows_needed(width, most(height)) as i32 * ROW;
+        let head_rows = |tag: &Sheet, height: usize| {
+            RULE + tag.pane().rows_needed(width, most(height)) as i32 * ROW
+        };
         let bottom = area.bottom.min(area.top + head_rows(&self.tag, area.height()));
         set(&mut self.head, Rect { bottom, ..inner });
         let region = Rect { top: bottom, ..inner };
         set(&mut self.blank, if self.windows.is_empty() { region } else { Rect::default() });
 
         let top = bottom.min(area.top + RULE);
-        let mut result = self.tag.fit(divided(Rect { top, ..self.head }).1);
+        let mut result = self.tag.pane_mut().fit(divided(Rect { top, ..self.head }).1);
         for slot in self.windows.slots_mut() {
             slot.least = head_rows(&slot.thing.tag, region.height());
         }
@@ -184,27 +196,28 @@ impl Column {
                 bottom: region.top + place.end,
                 ..region
             });
-            result = result.and(slot.thing.lay(area, slot.least, damage));
+            result = result.and(slot.thing.lay(area, slot.least, bodies, damage));
         });
         result
     }
 
-    fn draw(&self, part: &Rect, surface: &mut impl Surface) {
+    fn draw(&self, bodies: &Bodies, part: &Rect, surface: &mut impl Surface) {
         if !self.area.and(part).is_empty() {
             look::draw_rule(Rect { right: self.head.left, ..self.area }, part, surface);
             draw_head(self.head, &self.tag, self.is_marked, part, surface);
             look::draw_blank(self.blank, part, surface);
-            self.windows.iter().for_each(|window| window.draw(part, surface));
+            self.windows.iter().for_each(|window| window.draw(bodies, part, surface));
         }
     }
 
     /// Put `window` in where there is most room: the blank rows under a text, or the lower
     /// half of a window.
-    fn add(&mut self, window: Window) {
+    fn add(&mut self, window: Window, bodies: &Bodies) {
         self.windows.divide(window, RULE + ROW, |slot| {
-            let body = &slot.thing.body;
-            let rows = body.area().height() / HEIGHT;
-            let used = body.view().rows_needed(body.text(), body.area().width(), rows) as i32;
+            let used = bodies.pane(slot.thing.id).map_or(0, |body| {
+                let rows = body.area().height() / HEIGHT;
+                body.view().rows_needed(body.text(), body.area().width(), rows) as i32
+            });
             let blank = slot.size - slot.least - used.max(FEW_ROWS) * ROW;
             blank.max(slot.size / 2)
         });
@@ -216,8 +229,9 @@ impl Desk {
         Ok(Desk {
             width: 0,
             height: 0,
-            tag: Pane::new(copied([text, b""])?, TAG, TAG_HISTORY)?,
+            tag: new_tag(copied([text, b""])?)?,
             columns: Strip::new(),
+            bodies: Bodies::default(),
             is_marked: false,
             is_loose: true,
             damage: Damage::default(),
@@ -240,27 +254,24 @@ impl Desk {
 
     /// The tag at the top with its margin.
     fn head(&self) -> Rect {
-        Rect { bottom: self.tag.area().bottom, ..self.screen() }
+        Rect { bottom: self.tag.pane().area().bottom, ..self.screen() }
     }
 
     fn under_head(&self) -> Rect {
-        Rect { top: self.tag.area().bottom, ..self.screen() }
+        Rect { top: self.tag.pane().area().bottom, ..self.screen() }
     }
 
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         self.columns.iter().flat_map(|column| column.windows.iter())
     }
 
-    pub fn windows_mut(&mut self) -> impl Iterator<Item = &mut Window> {
-        self.columns.iter_mut().flat_map(|column| column.windows.iter_mut())
-    }
-
-    fn panes_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+    fn sheets_mut(&mut self) -> impl Iterator<Item = &mut Sheet> {
         let of_columns = self.columns.iter_mut().flat_map(|column| {
-            let of_windows = column.windows.iter_mut().flat_map(|w| [&mut w.tag, &mut w.body]);
+            let of_windows = column.windows.iter_mut().map(|window| &mut window.tag);
             core::iter::once(&mut column.tag).chain(of_windows)
         });
-        core::iter::once(&mut self.tag).chain(of_columns)
+        let bodies = self.bodies.iter_mut().map(|body| &mut body.sheet);
+        core::iter::once(&mut self.tag).chain(of_columns).chain(bodies)
     }
 
     pub fn find_column(&self, id: ColumnId) -> Result<usize, Error> {
@@ -286,16 +297,16 @@ impl Desk {
         Ok(self.columns.get_mut(column).windows.get_mut(at))
     }
 
-    pub fn pane(&self, id: TextId) -> Result<&Pane, Error> {
+    pub fn pane(&self, id: TextId) -> Result<Pane<&Sheet>, Error> {
         Ok(match id {
-            TextId::Screen => &self.tag,
-            TextId::Column(id) => &self.columns.get(self.find_column(id)?).tag,
-            TextId::Tag(id) => &self.window(id)?.tag,
-            TextId::Body(id) => &self.window(id)?.body,
+            TextId::Screen => self.tag.pane(),
+            TextId::Column(id) => self.columns.get(self.find_column(id)?).tag.pane(),
+            TextId::Tag(id) => self.window(id)?.tag.pane(),
+            TextId::Body(id) => self.bodies.pane(id)?,
         })
     }
 
-    pub fn pane_mut(&mut self, id: TextId) -> Result<&mut Pane, Error> {
+    pub fn sheet_mut(&mut self, id: TextId) -> Result<&mut Sheet, Error> {
         Ok(match id {
             TextId::Screen => &mut self.tag,
             TextId::Column(id) => {
@@ -303,8 +314,15 @@ impl Desk {
                 &mut self.columns.get_mut(at).tag
             }
             TextId::Tag(id) => &mut self.window_mut(id)?.tag,
-            TextId::Body(id) => &mut self.window_mut(id)?.body,
+            TextId::Body(id) => &mut self.bodies.of_mut(id)?.sheet,
         })
+    }
+
+    pub fn pane_mut(&mut self, id: TextId) -> Result<Pane<&mut Sheet>, Error> {
+        match id {
+            TextId::Body(id) => self.bodies.pane_mut(id),
+            id => Ok(self.sheet_mut(id)?.pane_mut()),
+        }
     }
 
     /// The column that a text is in.
@@ -332,12 +350,13 @@ impl Desk {
 
     /// What is at a point of the screen.
     pub fn hit(&self, x: i32, y: i32) -> Hit {
-        let of_tag = |tag: &Pane, id, boxed| match tag.area() {
+        let of_tag = |tag: &Sheet, id, boxed| match tag.pane().area() {
             area if area.has(x, y) => Some(Hit::Text(id)),
             area if Rect { left: area.left - MARGIN, ..area }.has(x, y) => Some(Hit::Box(boxed)),
             _ => None,
         };
-        let of_window = |window: &Window| match window.body.area() {
+        let body = |id| self.bodies.pane(id).map_or(Rect::default(), |body| body.area());
+        let of_window = |window: &Window| match body(window.id) {
             area if !area.has(x, y) => {
                 of_tag(&window.tag, TextId::Tag(window.id), Boxed::Window(window.id))
             }
@@ -362,25 +381,116 @@ impl Desk {
     }
 
     /// Put a new window in the column with the number `column`.
-    pub fn add_window(&mut self, column: usize, window: Window) -> Result<(), NoMemory> {
-        let column = self.columns.get_mut(column);
-        column.windows.reserve()?;
-        let id = window.id;
-        column.add(window);
-        self.reveal(TextId::Body(id));
+    pub fn add_window(
+        &mut self,
+        column: usize,
+        window: Window,
+        body: Body,
+    ) -> Result<(), NoMemory> {
+        self.columns.get_mut(column).windows.reserve()?;
+        self.bodies.reserve()?;
+        self.bodies.add(body);
+        self.put_window(column, window);
         Ok(())
+    }
+
+    /// Put a window `new` in that shows the text of the window `id`, with a tag, a selection and a
+    /// place like those, in the same column.
+    pub fn add_twin(&mut self, new: WindowId, id: WindowId) -> Result<(), Error> {
+        let (column, _) = self.find(id)?;
+        let old = self.window(id)?;
+        let (text, name) = (old.tag.text(), copied(old.name())?);
+        let text = copied(text.slices(0..text.len()))?;
+        let window = Window::new(new, text, old.tag.pane().fixed())?;
+        self.columns.get_mut(column).windows.reserve()?;
+        let body = self.bodies.of_mut(id)?;
+        body.sheet.reserve_face()?;
+        if body.windows().nth(1).is_none() {
+            body.set_name(name);
+        }
+        body.sheet.add_face(new.0, id.0);
+        self.put_window(column, window);
+        Ok(())
+    }
+
+    /// Put a column after all others.
+    pub fn push_column(&mut self, column: Column, width: i32) -> Result<(), NoMemory> {
+        self.columns.push(Slot { thing: column, size: width, least: COLUMN_LEAST })
+    }
+
+    /// Put a window after all others of the last column, with a `body` of its own or that of the
+    /// window `twin`.
+    pub fn push_window(
+        &mut self,
+        window: Window,
+        height: i32,
+        body: Option<Body>,
+        twin: Option<WindowId>,
+    ) -> Result<(), NoMemory> {
+        let (id, name) = (window.id, copied(window.name())?);
+        let Some(last) = self.columns.len().checked_sub(1) else { return Ok(()) };
+        self.bodies.reserve()?;
+        if let Some(body) = body {
+            self.bodies.add(body);
+        } else if let Some((twin, body)) =
+            twin.and_then(|id| Some((id, self.bodies.of_mut(id).ok()?)))
+        {
+            body.sheet.reserve_face()?;
+            body.sheet.add_face(id.0, twin.0);
+            body.set_name(name);
+        }
+        let slot = Slot { thing: window, size: height, least: RULE + ROW };
+        self.columns.get_mut(last).windows.push(slot)
+    }
+
+    /// Have the window with the number `first` of a column be the first in sight, or the only one.
+    pub fn show_from(&mut self, id: ColumnId, first: usize, is_alone: bool) {
+        let Ok(at) = self.find_column(id) else { return };
+        let windows = &mut self.columns.get_mut(at).windows;
+        if is_alone {
+            windows.set_alone(first);
+        } else {
+            windows.set_first(first);
+        }
+    }
+
+    /// Put the windows of a column in the order of their names, and those with the same name in
+    /// that of their numbers.
+    pub fn sort_windows(&mut self, id: ColumnId) -> Result<(), Error> {
+        let at = self.find_column(id)?;
+        let windows = &mut self.columns.get_mut(at).windows;
+        let alone = if windows.is_alone() { Some(windows.get(windows.first()).id) } else { None };
+        windows.sort_by(|a, b| {
+            let [one, other] = [a, b].map(|window| window.name().into_iter().flatten());
+            one.cmp(other).then(a.id.0.cmp(&b.id.0))
+        });
+        let at = windows.iter().position(|window| Some(window.id) == alone);
+        if let Some(at) = at {
+            windows.set_alone(at);
+        }
+        self.is_loose = true;
+        Ok(())
+    }
+
+    /// Put a window whose body is there already in a column that has room for one more.
+    fn put_window(&mut self, column: usize, window: Window) {
+        let id = window.id;
+        self.columns.get_mut(column).add(window, &self.bodies);
+        self.reveal(TextId::Body(id));
     }
 
     pub fn remove_window(&mut self, id: WindowId) -> Result<(), Error> {
         let (column, at) = self.find(id)?;
         self.columns.get_mut(column).windows.remove(at);
+        self.bodies.leave(id);
         self.is_loose = true;
         Ok(())
     }
 
     pub fn remove_column(&mut self, id: ColumnId) -> Result<(), Error> {
         let at = self.find_column(id)?;
-        self.columns.remove(at);
+        let column = self.columns.remove(at).thing;
+        column.windows.iter().for_each(|window| self.bodies.leave(window.id));
         self.is_loose = true;
         Ok(())
     }
@@ -438,31 +548,68 @@ impl Desk {
         Ok(())
     }
 
+    /// Take the name that a window has for that of its text.  Without memory for it the text has
+    /// none.
+    pub fn keep_name(&mut self, id: WindowId) -> Result<(), Error> {
+        let name = copied(self.window(id)?.name()).unwrap_or_default();
+        self.bodies.of_mut(id)?.set_file(name);
+        Ok(())
+    }
+
+    /// Have all windows of a text have the name that one of them got, which is `named` if that got
+    /// one.
+    pub fn share_names(&mut self, named: Option<WindowId>) -> Result<(), NoMemory> {
+        let Desk { columns, bodies, .. } = self;
+        for body in bodies.iter_mut().filter(|body| body.windows().nth(1).is_some()) {
+            let is_of = |window: &Window| body.windows().any(|id| id == window.id);
+            let is_named = |window: &Window| window.name().into_iter().flatten().eq(body.name());
+            let renamed = columns
+                .iter()
+                .flat_map(|column| column.windows.iter())
+                .filter(|window| is_of(window) && !is_named(window))
+                .min_by_key(|window| Some(window.id) != named)
+                .map(|window| copied(window.name()));
+            let Some(name) = renamed.transpose()? else { continue };
+            let windows = columns.iter_mut().flat_map(|column| column.windows.iter_mut());
+            windows.filter(|window| is_of(window)).try_for_each(|window| window.set_name(&name))?;
+            body.set_name(name);
+        }
+        Ok(())
+    }
+
     /// Write what the editor writes in the tags of windows.
     pub fn repair_tags(&mut self) -> Result<(), NoMemory> {
-        let repaired = self.windows_mut().map(|window| {
-            window.keep_named();
-            let file = window.is_kept.then_some(&window.file[..]);
-            tag::repair(&mut window.tag, window.body.text(), file)
+        let shared = self.share_names(None);
+        let Desk { columns, bodies, .. } = self;
+        let windows = columns.iter_mut().flat_map(|column| column.windows.iter_mut());
+        let repaired = windows.map(|window| {
+            let Ok(body) = bodies.of_mut(window.id) else { return Ok(()) };
+            let end = tag::name_end(&window.tag);
+            body.is_kept = body.is_kept || tag::is_kept(window.tag.text_mut().bytes(0..end));
+            let file = body.is_kept.then_some(body.file());
+            tag::repair(&mut window.tag, body.sheet.text(), file)
         });
-        repaired.fold(Ok(()), Result::and)
+        repaired.fold(shared, Result::and)
     }
 
     /// Have everything in its place, and the views show the texts as they are.  `last` stays in
     /// sight when tags grow.  What there is no memory for is blank, until the next time.
     pub fn settle(&mut self, last: Option<TextId>) -> Result<(), NoMemory> {
+        let is_new = |tag: &Sheet| tag.pane().is_stale();
         let is_stale = |column: &Column| {
-            column.tag.is_stale() || column.windows.iter().any(|window| window.tag.is_stale())
+            is_new(&column.tag) || column.windows.iter().any(|window| is_new(&window.tag))
         };
-        if !self.is_loose && (self.tag.is_stale() || self.columns.iter().any(is_stale)) {
+        if !self.is_loose && (is_new(&self.tag) || self.columns.iter().any(is_stale)) {
             self.is_loose = true;
-            if let Some(last) = last.filter(|&last| self.pane(last).is_ok_and(Pane::is_seen)) {
+            if let Some(last) =
+                last.filter(|&last| self.pane(last).is_ok_and(|pane| pane.is_seen()))
+            {
                 self.reveal(last);
             }
         }
         let result = if self.is_loose { self.lay() } else { Ok(()) };
         self.is_loose = result.is_err();
-        self.panes_mut().for_each(Pane::update);
+        self.sheets_mut().for_each(Sheet::update);
         self.mark();
         result
     }
@@ -470,23 +617,23 @@ impl Desk {
     fn lay(&mut self) -> Result<(), NoMemory> {
         let screen = self.screen();
         let width = screen.width().saturating_sub(MARGIN as usize);
-        let rows = self.tag.rows_needed(width, most(screen.height())) as i32;
+        let rows = self.tag.pane().rows_needed(width, most(screen.height())) as i32;
         let bottom = screen.bottom.min(rows * ROW);
-        if self.tag.area().bottom != bottom {
+        if self.tag.pane().area().bottom != bottom {
             self.damage.add(Rect { bottom, ..screen });
         }
-        let mut result = self.tag.fit(divided(Rect { bottom, ..screen }).1);
+        let mut result = self.tag.pane_mut().fit(divided(Rect { bottom, ..screen }).1);
         let under = self.under_head();
         if self.columns.is_empty() {
             self.damage.add(under);
         }
         self.columns.slots_mut().for_each(|slot| slot.least = COLUMN_LEAST);
         self.columns.fit(self.width);
-        let damage = &mut self.damage;
-        self.columns.for_each(|place, slot| {
+        let Desk { columns, bodies, damage, .. } = self;
+        columns.for_each(|place, slot| {
             let area = place.map(|x| Rect { left: x.start, right: x.end, ..under });
             let area = area.filter(|area| !area.is_empty()).unwrap_or_default();
-            result = result.and(slot.thing.lay(area, damage));
+            result = result.and(slot.thing.lay(area, bodies, damage));
         });
         result
     }
@@ -494,16 +641,17 @@ impl Desk {
     /// Fill the boxes that are to be, and empty the others.
     fn mark(&mut self) {
         let damage = &mut self.damage;
-        let mut mark = |held: &mut bool, is_marked: bool, tag: &Pane| {
+        let mut mark = |held: &mut bool, is_marked: bool, tag: &Sheet| {
             if core::mem::replace(held, is_marked) != is_marked {
-                damage.add(Rect { left: tag.area().left - MARGIN, ..tag.area() });
+                let area = tag.pane().area();
+                damage.add(Rect { left: area.left - MARGIN, ..area });
             }
         };
         mark(&mut self.is_marked, !self.columns.is_whole(), &self.tag);
         for column in self.columns.iter_mut() {
             mark(&mut column.is_marked, !column.windows.is_whole(), &column.tag);
             for window in column.windows.iter_mut() {
-                let is_unsaved = window.is_unsaved();
+                let is_unsaved = self.bodies.of(window.id).is_ok_and(Body::is_unsaved);
                 mark(&mut window.is_marked, is_unsaved, &window.tag);
             }
         }
@@ -512,15 +660,15 @@ impl Desk {
     /// Say `text` over the end of the tag at the top, or nothing more when it is empty.
     pub fn set_notice(&mut self, text: &str) -> Result<(), NoMemory> {
         if let Some(notice) = self.notice.take() {
-            self.damage.add(notice.area());
+            self.damage.add(notice.pane().area());
         }
         if !text.is_empty() {
-            let mut notice = Pane::new(copied([b" ", text.as_bytes()])?, look::NOTICE, 0)?;
+            let mut notice = Sheet::new(copied([b" ", text.as_bytes()])?, 0, look::NOTICE, 0)?;
             let Rect { right, .. } = self.screen();
             let left = right - ((text.chars().count() + 2) * WIDTH) as i32;
-            notice.fit(Rect { left, top: 0, right, bottom: ROW }.and(&self.screen()))?;
+            notice.pane_mut().fit(Rect { left, top: 0, right, bottom: ROW }.and(&self.screen()))?;
             notice.update();
-            self.damage.add(notice.area());
+            self.damage.add(notice.pane().area());
             self.notice = Some(notice);
         }
         Ok(())
@@ -530,9 +678,7 @@ impl Desk {
     /// changed in this one.  When that is nothing, nothing is drawn.
     pub fn draw(&mut self, surface: &mut impl Surface) -> Damage {
         let mut damage = core::mem::take(&mut self.damage);
-        for pane in self.panes_mut().filter(|pane| pane.is_seen()) {
-            pane.view_mut().damage().for_each(|area| damage.add(area));
-        }
+        self.sheets_mut().for_each(|sheet| sheet.damage(|area| damage.add(area)));
         if !damage.is_empty() {
             let mut all = core::mem::replace(&mut self.last_damage, damage);
             damage.areas().iter().for_each(|&area| all.add(area));
@@ -546,13 +692,13 @@ impl Desk {
         let part = part.and(&self.screen());
         let is_marked = self.is_marked.then_some(true);
         look::draw_margin(divided(self.head()).0, is_marked, &part, surface);
-        draw_pane(&self.tag, &part, surface);
+        self.tag.pane().draw(&part, surface);
         if self.columns.is_empty() {
             look::draw_blank(self.under_head(), &part, surface);
         }
-        self.columns.iter().for_each(|column| column.draw(&part, surface));
+        self.columns.iter().for_each(|column| column.draw(&self.bodies, &part, surface));
         if let Some(notice) = &self.notice {
-            draw_pane(notice, &part, surface);
+            notice.pane().draw(&part, surface);
         }
     }
 
@@ -560,8 +706,9 @@ impl Desk {
     #[cfg(test)]
     pub fn areas(&self) -> Vec<(Option<TextId>, Rect)> {
         let mut areas = Vec::new();
-        let mut tag = |id, head: Rect, tag: &Pane| {
-            let area = tag.area();
+        let body = |id| self.bodies.pane(id).unwrap().area();
+        let mut tag = |id, head: Rect, tag: &Sheet| {
+            let area = tag.pane().area();
             areas.push((None, Rect { bottom: area.top, ..head }));
             areas.push((None, Rect { right: area.left, top: area.top, ..head }));
             areas.push((Some(id), area));
@@ -570,7 +717,7 @@ impl Desk {
         for column in self.columns.iter() {
             tag(TextId::Column(column.id), column.head, &column.tag);
             for window in column.windows.iter() {
-                let head = Rect { bottom: window.body.area().top, ..window.area };
+                let head = Rect { bottom: body(window.id).top, ..window.area };
                 tag(TextId::Tag(window.id), head, &window.tag);
             }
         }
@@ -578,7 +725,7 @@ impl Desk {
             areas.push((None, Rect { right: column.head.left, ..column.area }));
             areas.push((None, column.blank));
         }
-        areas.extend(self.windows().map(|w| (Some(TextId::Body(w.id)), w.body.area())));
+        areas.extend(self.windows().map(|w| (Some(TextId::Body(w.id)), body(w.id))));
         if self.columns.is_empty() {
             areas.push((None, self.under_head()));
         }
@@ -598,17 +745,9 @@ fn divided(tag: Rect) -> (Rect, Rect) {
 }
 
 /// Draw a tag that has a rule above it.
-fn draw_head(area: Rect, tag: &Pane, is_marked: bool, part: &Rect, surface: &mut impl Surface) {
+fn draw_head(area: Rect, tag: &Sheet, is_marked: bool, part: &Rect, surface: &mut impl Surface) {
     let top = area.bottom.min(area.top + RULE);
     look::draw_rule(Rect { bottom: top, ..area }, part, surface);
     look::draw_margin(divided(Rect { top, ..area }).0, Some(is_marked), part, surface);
-    draw_pane(tag, part, surface);
-}
-
-fn draw_pane(pane: &Pane, part: &Rect, surface: &mut impl Surface) {
-    if pane.is_fit() {
-        pane.view().draw(*part, surface);
-    } else {
-        look::draw_lost(pane.area(), pane.colours(), part, surface);
-    }
+    tag.pane().draw(part, surface);
 }

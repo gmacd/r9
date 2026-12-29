@@ -14,7 +14,7 @@ use crate::commands::{Action, COLLECTED_MAX, ERRORS_LEFT, ERRORS_MAX, MOST};
 use crate::editor::TextId::{self, Body, Screen, Tag};
 use crate::editor::{Editor, Side, WindowId};
 use crate::report::{OUTPUT_MAX, Report, Request};
-use crate::session::{Files, Session};
+use crate::session::{Files, Give, Session};
 use crate::testalloc::with_allocations;
 
 /// A system that has no files.
@@ -45,6 +45,15 @@ impl Files for NoFiles {
         Err(NONE.into())
     }
     fn write(&mut self, _: &str, _: u32, _: [&[u8]; 2]) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
+    fn pid(&mut self) -> u64 {
+        1
+    }
+    fn start(&mut self, _: &str, _: &mut [u8]) -> Result<usize, Reason> {
+        Err(NONE.into())
+    }
+    fn write_by(&mut self, _: &str, _: u32, _: &mut Give) -> Result<(), Reason> {
         Err(NONE.into())
     }
     fn set_mode(&mut self, _: &str, _: u32) -> Result<(), Reason> {
@@ -552,7 +561,8 @@ fn a_window_that_is_put_away_stays_so() {
     user.tell(id, &[Report::Output(b"y\n")]);
     let errors = user.find("/w/+Errors").unwrap();
     let other = user.session.editor.open(b"/o", vec![], Side::Right).unwrap();
-    let is_seen = |user: &User| user.session.editor.desk.window(errors).unwrap().tag.is_seen();
+    let is_seen =
+        |user: &User| user.session.editor.desk.window(errors).unwrap().tag.pane().is_seen();
     user.session
         .editor
         .desk
@@ -836,4 +846,106 @@ fn a_program_of_edit_can_be_an_argument() {
     assert_eq!(started.input.as_deref(), Some("b\na\n"));
     user.finish(started.id, "a\nb\n");
     assert_eq!(user.body(), "a\nb\n");
+}
+
+/// The output of a command goes to the text though the window that it was run in is closed, and
+/// each window has a number of its own.
+#[test]
+fn a_command_outlives_one_of_two_windows() {
+    let mut user = User::new("b\na\n");
+    user.select("b\na\n");
+    let first = user.window;
+    user.hold(Tag(first), &[(0, 0), (0, 1), (0, 0)]);
+    let started = user.run("|sort");
+    let second = user.session.editor.open_twin(first).unwrap();
+    user.session.editor.close(first).unwrap();
+    user.finish(started.id, "a\nb\n");
+    user.window = second;
+    assert_eq!((user.body().as_str(), user.errors().as_str()), ("a\nb\n", ""));
+    let started = user.run("date");
+    assert_eq!(started.variables[..2], ["/w/f".into(), format!("{}", second.0)]);
+}
+
+/// Messages go to a window for them that is in sight.
+#[test]
+fn two_windows_for_messages_have_one_text() {
+    let mut user = User::new("");
+    let id = user.run("ls").id;
+    user.finish(id, "one\n");
+    let first = user.find("/w/+Errors").unwrap();
+    let second = user.session.editor.open_twin(first).unwrap();
+    let id = user.run("ls").id;
+    user.finish(id, "two\n");
+    assert_eq!([first, second].map(|id| user.said(Body(id))), ["one\ntwo\n"; 2]);
+    assert_eq!(user.session.editor.windows().count(), 3);
+}
+
+/// A dump doesn't have the names of the commands that run, which go on after a load.  What they
+/// print for a text that is gone isn't lost.
+#[test]
+fn commands_go_on_after_a_load() {
+    let mut user = User::new("b\na\n");
+    let plain = user.said(Screen);
+    user.select("b\na\n");
+    user.hold(Tag(user.window), &[(0, 0), (0, 1), (0, 0)]);
+    let started = user.run("|sort");
+    user.tell(started.id, &[Report::Started(1), Report::Long]);
+    let end = user.said(Screen).len();
+    user.session.editor.change(Screen, end..end, b"mine").unwrap();
+    user.session.editor.select(Screen, end..end + 2).unwrap();
+    assert!(user.said(Screen).contains("sort"));
+    let (tag, selection) = user.session.lasting_tag().unwrap();
+    assert_eq!(tag, (plain.clone() + "mine").as_bytes());
+    assert_eq!(selection, plain.len()..plain.len() + 2);
+    let bytes = crate::dump::write(&user.session.editor, "/d", &(tag, selection), 0).unwrap();
+    let mut last_id = 100;
+    let dump = crate::dump::Dump::parse(&bytes).unwrap();
+    let desk = dump.build(&mut last_id, |_, _, _| Ok(b"other\n".to_vec())).unwrap();
+    user.session.editor.install(desk, last_id);
+    user.session.show_names_again();
+    assert!(user.said(Screen).contains("sort"));
+    user.finish(started.id, "a\nb\n");
+    assert_eq!(user.said(Screen).trim_end(), plain + "mine");
+    let ids: Vec<_> = user.session.editor.windows().collect();
+    let said: Vec<_> = ids.into_iter().map(|id| user.said(Body(id))).collect();
+    assert!(said.contains(&"b\na\n".into()) && said.iter().any(|said| said.contains("a\nb\n")));
+}
+
+/// Output that can't be undone is refused for a text whose first window is closed too, and what
+/// is put in is selected in the window that is left if the old text was.
+#[test]
+fn output_for_the_window_that_is_left_is_put_in_as_for_one() {
+    for (count, is_put) in [(1, true), (10 << 20, false)] {
+        let mut user = User::new("b\n");
+        user.select("b\n");
+        let first = user.window;
+        user.hold(Tag(first), &[(0, 0), (0, 1), (0, 0)]);
+        let started = user.run("|big");
+        user.window = user.session.editor.open_twin(first).unwrap();
+        user.session.editor.close(first).unwrap();
+        let output = "z".repeat(count);
+        user.finish(started.id, &output);
+        let selected = user.session.editor.selection(Body(user.window)).unwrap();
+        assert_eq!(selected, if is_put { 0..count } else { 0..2 });
+        assert_eq!(user.body() == output, is_put);
+        assert_eq!(user.errors().contains("undo"), !is_put);
+        assert!(is_put || user.body() == "b\n");
+    }
+}
+
+/// What the user typed inside the name of a command that runs is in a dump, as it stays when the
+/// command ends.
+#[test]
+fn words_in_the_name_of_a_command_are_dumped() {
+    for (at, word) in [(5, " Mine"), (2, "x"), (0, "a "), (6, "b")] {
+        let mut user = User::new("");
+        let id = user.run("sleep").id;
+        user.tell(id, &[Report::Started(1), Report::Long]);
+        let start = user.said(Screen).find("sleep").unwrap();
+        user.session.editor.change(Screen, start + at..start + at, word.as_bytes()).unwrap();
+        let (tag, _) = user.session.lasting_tag().unwrap();
+        user.tell(id, &[Report::Ended(""), Report::Gone]);
+        assert_eq!(String::from_utf8(tag).unwrap(), user.said(Screen));
+        assert!(user.said(Screen).contains(word));
+    }
 }

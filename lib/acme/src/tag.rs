@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use edittext::{NoMemory, Text};
 
-use crate::pane::Pane;
+use crate::pane::Sheet;
 
 /// What a new window has after the bar.
 const SCRATCH: &[u8] = b" Look ";
@@ -30,10 +30,10 @@ pub fn new(name: &[u8]) -> Result<Vec<u8>, NoMemory> {
 }
 
 /// Where the name ends that `tag` begins with.
-pub fn name_end(tag: &Pane) -> usize {
+pub fn name_end(tag: &Sheet) -> usize {
     let mut at = 0;
     while let Some((c, len)) = tag.text().char_at(at)
-        && at < tag.fixed()
+        && at < tag.pane().fixed()
         && !c.is_whitespace()
     {
         at += len;
@@ -44,8 +44,9 @@ pub fn name_end(tag: &Pane) -> usize {
 /// What programs print has a name that ends in this.
 const ERRORS: &[u8] = b"+Errors";
 
-/// Whether a window that is opened with this name, or gets it, has a text that is to be saved.  A directory,
-/// whose name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of its name.
+/// Whether a window that is opened with this name, or gets it, has a text that is to be saved.  A
+/// directory, whose name ends in `/`, isn't, and neither is what has [`ERRORS`] as the last part of
+/// its name.
 pub fn is_kept(name: &[u8]) -> bool {
     let start = name.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
     name.is_empty() || (start < name.len() && &name[start..] != ERRORS)
@@ -53,7 +54,7 @@ pub fn is_kept(name: &[u8]) -> bool {
 
 /// Write the commands that fit `body`, where they aren't there.  `file` is the name that a text
 /// to be saved was opened or saved with last.
-pub fn repair(tag: &mut Pane, body: &Text, file: Option<&[u8]>) -> Result<(), NoMemory> {
+pub fn repair(tag: &mut Sheet, body: &Text, file: Option<&[u8]>) -> Result<(), NoMemory> {
     let end = name_end(tag);
     let is_named = |file: &[u8]| tag.text().slices(0..end).iter().copied().flatten().eq(file);
     let is_put = end > 0 && file.is_some_and(|file| body.is_changed() || !is_named(file));
@@ -71,7 +72,7 @@ pub fn repair(tag: &mut Pane, body: &Text, file: Option<&[u8]>) -> Result<(), No
         len += word.len();
     }
     let commands = &commands[..len];
-    let [left, right] = tag.text().slices(end..tag.fixed());
+    let [left, right] = tag.text().slices(end..tag.pane().fixed());
     let old = || left.iter().chain(right);
     let old_len = left.len() + right.len();
     if old().eq(commands) {
@@ -82,6 +83,7 @@ pub fn repair(tag: &mut Pane, body: &Text, file: Option<&[u8]>) -> Result<(), No
     let after =
         old().rev().zip(commands.iter().rev()).take(most).take_while(|(old, new)| old == new);
     let after = after.count();
+    let mut tag = tag.pane_mut();
     tag.change(end + before..end + old_len - after, &commands[before..len - after])?;
     tag.set_fixed(end + len);
     Ok(())

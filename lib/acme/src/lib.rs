@@ -12,11 +12,13 @@
 extern crate alloc;
 
 mod area;
+mod body;
 mod command;
 mod commands;
 mod desk;
 #[cfg(all(test, not(miri)))]
 mod disk;
+mod dump;
 mod edit;
 mod editor;
 mod find;
@@ -42,6 +44,8 @@ mod tag;
 mod testalloc;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod twins;
 mod view;
 mod wrap;
 
@@ -51,5 +55,5 @@ pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, Wind
 pub use message::{Message, Relay, message_len};
 pub use mouse::TICK;
 pub use report::{OUTPUT_MAX, REPORT_MAX, Report, Request};
-pub use session::{Files, Session};
+pub use session::{Files, Give, Session};
 pub use view::{BAR, Bar, Button, Colours, Ink, Spot, Surface, View};

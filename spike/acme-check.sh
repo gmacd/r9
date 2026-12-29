@@ -14,8 +14,12 @@
 # undone, two on one selection don't both replace it, 200 KB go through `cat`, `$%` has the name of
 # the file, keys and Kill work while a command prints without end, also with `&`, no command is
 # left after Exit and a kill, and what one left behind doesn't keep the window.
+# What is typed in a window made by Zerox is in the other too, Putall saves it once for both, and after
+# Dump, which saves no file, and Exit, `acme -l` shows both windows with the text that wasn't saved.
+# A text that isn't saved when the window is deleted or acme killed comes back with `acme -l` too.
 # With KEEP_SHOT the last screenshot is kept in that file when the check fails.  With KEEP_RUN one of
-# the output of `grep -n` is, and with KEEP_EDIT the one after the first Edit.  EDIT_LINES says how many
+# the output of `grep -n` is, with KEEP_EDIT the one after the first Edit, and with KEEP_LOAD the one
+# after `acme -l`.  EDIT_LINES says how many
 # lines the loop has, as "3000 24000", and has the times printed.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -130,18 +134,19 @@ type_keys() {
 }
 
 # Type the text $2 in the tag at the height 74, after the text $1, and then Escape, which selects
-# it.  QEMU keeps some 16 keys that the machine hasn't asked for, so the caret is waited for.
+# it.  QEMU keeps some 16 keys that the machine hasn't asked for, so the caret is waited for, but not
+# after the first one, where the mouse may cover it.
 type_text() {
     place=${#1} rest=$2
     while [ -n "$rest" ]; do
         c=${rest%"${rest#?}"} rest=${rest#?} place=$((place + 1))
         case $c in
-        ' ') c=spc ;; ,) c=comma ;; E) c=shift-e ;; -) c=minus ;; .) c=dot ;; /) c=slash ;;
+        ' ') c=spc ;; ,) c=comma ;; D) c=shift-d ;; E) c=shift-e ;; P) c=shift-p ;; Z) c=shift-z ;; -) c=minus ;; .) c=dot ;; /) c=slash ;;
         '|') c=shift-less ;; '<') c=shift-comma ;; '>') c=shift-dot ;;
         '$') c=shift-4 ;; %) c=shift-5 ;; '&') c=shift-7 ;;
         esac
         type_keys "$c"
-        if [ $((place % 6)) -eq 0 ] || [ -z "$rest" ]; then
+        if [ $((place % 6)) -eq 0 ] && [ $place -gt $((${#1} + 1)) ] || [ -z "$rest" ]; then
             x=$((26 + place % 48 * 10)) y=$((74 + place / 48 * 20))
             wait_for "\"$2\" is not typed" has_pixels $x,$((y + 1)),000000 $x,$((y + 18)),000000
         fi
@@ -514,5 +519,110 @@ command "$clean" yes first
 until_shell "{runs 'rc -c yes'}" "yes doesn't run"
 shell "kill acme | rc; echo acme^' was killed'" "acme was killed"
 until_shell "{gone && ! runs 'rc -c yes'}" "a kill leaves a command"
+
+# Two windows on one text, the second under the text of the first.  Its box is as full as the other.
+shell "echo one >a; echo a^' is short'" "a is short"
+start a
+twin=206
+command "$clean" Zerox first
+wait_for "Zerox opens no window" has_pixels "500,$twin,$tag" "16,$twin,ffffff" "16,84,ffffff"
+go 200 600
+type_keys x
+wait_for "a key in one window is not in the other" has_pixels "16,84,$filled" "16,$twin,$filled"
+command "/tmp/t/a Del Snarf Undo Put | Look " Putall
+until_shell "has a xone" "Putall wrote nothing"
+wait_for "Putall leaves a box full" has_pixels "16,84,ffffff" "16,$twin,ffffff" 800,400,$blank
+go 200 600
+type_keys y
+wait_for "typing changes nothing" has_pixels "16,84,$filled" "16,$twin,$filled"
+command "/tmp/t/a Del Snarf Undo Put | Look " "Dump ../state"
+until_shell "{grep '^end' /tmp/state >/dev/null}" "Dump wrote nothing"
+shell "has a xone && echo no^' file is saved'" "no file is saved"
+run "Newcol Kill Exit" 30 Exit
+wait_for "Exit says nothing" has_pixels 1000,84,$tag 800,400,$body
+run "Newcol Kill Exit" 30 Exit
+until_shell gone "Exit leaves a process"
+wait_for "the window is still there" has_pixels 500,400,304050
+echo "window -r 10 30 1000 700 acme -l /tmp/state &" >&4
+wait_for "acme -l doesn't show both windows" \
+    has_pixels "500,84,$tag" "16,84,$filled" "500,$twin,$tag" "16,$twin,$filled" 800,400,$blank
+[ -z "${KEEP_LOAD:-}" ] || cp "$dir/shot.ppm" "$KEEP_LOAD"
+# The text is as it was, and the file may be another by now, so Put asks once.
+run "/tmp/t/a Del Snarf Put" 74 Put
+wait_for "Put doesn't ask" has_pixels 1000,84,$tag 800,400,$body "16,84,$filled"
+shell "has a xone && echo it^' was asked'" "it was asked"
+run "/tmp/t/a Del Snarf Put" 74 Put
+until_shell "has a xyone" "the text has not come back"
+wait_for "Put leaves a box full" has_pixels "16,84,ffffff" "16,$twin,ffffff"
+shell "kill acme | rc; echo loaders^' were killed'" "loaders were killed"
+until_shell gone "a kill leaves a process"
+
+# What isn't saved when the window is deleted, or a note ends acme, is in a new file in the home each
+# time, and not in /tmp.  Without such a text there is none.
+rescued="acme: what isn't saved is in /n/disk/usr/none/acme.dump."
+shell "echo one >a; rm -f \$home/acme.dump*; ~ \$home /n/disk/usr/none && echo home^' is on the disk'" \
+    "home is on the disk"
+delete='for(w in /mnt/[0-9]*) {echo delete >$w/wctl &}'
+start a
+shell "$delete; echo a^' was deleted'" "a was deleted"
+until_shell gone "a window that is deleted leaves a process"
+shell "! ls \$home | grep acme.dump >/dev/null && echo nothing^' to save'" "nothing to save"
+start a
+go 200 600
+type_keys q r
+wait_for "typing changes nothing" has_pixels "16,84,$filled"
+shell "$delete; echo q^' was deleted'" "q was deleted"
+until_shell gone "a window that is deleted leaves a process"
+wait_for "the console says nothing" grep -qaF "$rescued" "$dir/log"
+shell "has a one && echo a^' is as it was'" "a is as it was"
+wait_for "the window is still there" has_pixels 500,400,304050
+echo "window -r 10 30 1000 700 acme -l &" >&4
+wait_for "acme -l doesn't show the text" has_pixels "16,84,$filled"
+go 200 300
+go 200 200
+type_keys v w
+shell "sleep 1; kill acme | sed 's/ctl/note/' | rc; echo that^' was killed'" "that was killed"
+until_shell gone "a kill leaves a process"
+shell "count=\`{ls \$home | grep 'acme.dump\.' | wc -l}; ~ \$count 2 && echo both^' are kept'" "both are kept"
+# The last is the newest by its number, whatever the times are, as some machines have no clock.
+shell "sleep 1; touch \$home/acme.dump.1.*; grep -l vw \$home/acme.dump.2.* && echo the^' second has more'" \
+    "the second has more"
+wait_for "the window is still there" has_pixels 500,400,304050
+echo "window -r 10 30 1000 700 acme -l &" >&4
+wait_for "acme -l doesn't show the text" has_pixels "16,84,$filled"
+shell "kill acme | sed 's/ctl/note/' | rc; echo it^' was killed'" "it was killed"
+until_shell gone "a kill leaves a process"
+shell "grep vw \$home/acme.dump.3.* >/dev/null && grep 'acme.dump.2.*: loaded' \$home/acme.dump.3.* >/dev/null && echo newest^' was loaded'" \
+    "newest was loaded"
+
+# Two that end at once lose neither's text, and acme -l says which of the two dumps it took.
+shell "rm -f \$home/acme.dump*; echo two >b; echo home^' is empty'" "home is empty"
+for name in a b; do
+    wait_for "the window is still there" has_pixels 500,400,304050
+    start $name
+    go 200 500
+    go 200 600
+    type_keys $name $name z
+    wait_for "typing changes nothing" has_pixels "16,84,$filled"
+    [ $name = b ] || shell "for(w in /mnt/[0-9]*) echo hide >\$w/wctl; echo $name^' is hidden'" "$name is hidden"
+done
+shell "$delete; echo two^' were deleted'" "two were deleted"
+until_shell gone "windows that are deleted leave a process"
+shell "cat \$home/acme.dump.* >both; grep '^aazone' both >/dev/null && grep '^bbztwo' both >/dev/null && echo both^' texts are there'" \
+    "both texts are there"
+shell "! ls /tmp | grep acme.dump >/dev/null && echo none^' is in tmp'" "none is in tmp"
+for name in a b; do
+    shell "file=\`{grep -l '^$name$name' \$home/acme.dump.*}; echo found^' $name'" "found $name"
+    wait_for "the window is still there" has_pixels 500,400,304050
+    echo "window -r 10 30 1000 700 acme -l \$file &" >&4
+    wait_for "acme -l doesn't show the text" has_pixels "500,84,$tag" "16,84,$filled" 800,400,$blank
+    for time in 1 2; do
+        run "/tmp/t/$name Del Snarf Put" 74 Put
+        [ $time = 2 ] || wait_for "Put says nothing" has_pixels 800,400,$body
+    done
+    until_shell "grep '^$name$name' $name >/dev/null" "the text has not come back"
+    shell "kill acme | rc; echo $name^' was killed'" "$name was killed"
+    until_shell gone "a kill leaves a process"
+done
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

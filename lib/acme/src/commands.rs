@@ -43,10 +43,11 @@
 //! # Output that replaces text
 //!
 //! It is collected, and put in by one change when the command has ended well, where the selected
-//! text is by then.  That must have the bytes that it had at the start: what the command didn't
-//! read, as what the user typed there or another command put there, is never replaced.  Then, and
-//! when the command failed or was killed, or the window is gone, or it could not be undone, the
-//! text stays, and what came goes to a window `+Output`.
+//! text is by then, also when only another window of that text is left.  That must have the bytes
+//! that it had at the start: what the command didn't read, as what the user typed there or another
+//! command put there, is never replaced.  Then, and when the command failed or was killed, or the
+//! text is gone, or it could not be undone, the text stays, and what came goes to a window
+//! `+Output`.
 //!
 //! # Limits
 //!
@@ -60,12 +61,14 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::ops::Range;
 
 use command::{ERR_NOMEM, Error as Reason};
-use edittext::Text;
+use edittext::{Change, NoMemory, Text};
 
-use crate::editor::{Error, Piece, Side, TextId, Track, WindowId};
+use crate::dump::TopTag;
+use crate::editor::{Error, Piece, Side, TextId, Track, WindowId, copied};
 use crate::names;
 use crate::report::{Report, Request};
 use crate::session::Session;
@@ -168,6 +171,16 @@ impl Command {
     fn shown_name(&self) -> String {
         self.name.chars().take(NAME_MAX).collect::<String>() + " "
     }
+}
+
+/// How much at the start and at the end of `held` is of `name`, or nothing if some of that is
+/// missing.
+fn parts(held: &[u8], name: &[u8]) -> (usize, usize) {
+    let most = held.len().min(name.len());
+    let first = held.iter().zip(name).take_while(|(a, b)| a == b).count();
+    let ends = held.iter().rev().zip(name.iter().rev());
+    let last = ends.take(most - first).take_while(|(a, b)| a == b).count();
+    if first + last < most { (0, 0) } else { (first, last) }
 }
 
 impl Session {
@@ -370,6 +383,39 @@ impl Session {
         self.commands.list[at].shown = shown.ok();
     }
 
+    /// What the tag at the top says, and what is selected there, without the commands that run.
+    pub(crate) fn lasting_tag(&self) -> Result<TopTag, Error> {
+        let text = self.editor.text(TextId::Screen)?;
+        let mut bytes = copied(text.slices(0..text.len()))?;
+        let mut selection = self.editor.selection(TextId::Screen)?;
+        let mut shown: Vec<_> = Vec::new();
+        shown.try_reserve(self.commands.list.len()).map_err(NoMemory::from)?;
+        shown.extend(
+            self.commands
+                .list
+                .iter()
+                .filter_map(|command| Some((self.editor.tracked(command.shown?).ok()?, command))),
+        );
+        shown.sort_unstable_by_key(|(range, _)| Reverse(range.start));
+        for (range, command) in shown {
+            let (first, last) = parts(&bytes[range.clone()], command.shown_name().as_bytes());
+            for part in [range.end - last..range.end, range.start..range.start + first] {
+                selection = Change { at: part.start, old: part.len(), new: 0 }.adjust(selection);
+                bytes.drain(part);
+            }
+        }
+        Ok((bytes, selection))
+    }
+
+    /// Write the names of the commands that run in the tag at the top, which is another.
+    pub(crate) fn show_names_again(&mut self) {
+        for at in 0..self.commands.list.len() {
+            if self.commands.list[at].shown.take().is_some() {
+                self.show_name(at);
+            }
+        }
+    }
+
     fn add_name(&mut self, name: &str) -> Result<Track, Error> {
         let tag = self.editor.text(TextId::Screen)?;
         let len = tag.len();
@@ -396,11 +442,8 @@ impl Session {
     /// some at its end.
     fn take_out(&mut self, range: Range<usize>, name: &[u8]) -> Result<(), Error> {
         let held = self.editor.bytes(TextId::Screen, range.clone())?;
-        let most = held.len().min(name.len());
-        let first = held.iter().zip(name).take_while(|(a, b)| a == b).count();
-        let ends = held.iter().rev().zip(name.iter().rev());
-        let last = ends.take(most - first).take_while(|(a, b)| a == b).count();
-        if first + last < most {
+        let (first, last) = parts(held, name);
+        if first + last == 0 {
             return Ok(());
         }
         self.editor.change(TextId::Screen, range.end - last..range.end, b"")?;
@@ -499,16 +542,18 @@ impl Session {
     fn put_output(&mut self, target: Target, why: String, dir: &str) -> String {
         let Target { track, digest: before, output, .. } = target;
         let range = self.editor.tracked(track);
-        let text = self.editor.text(track.text);
+        let home = self.editor.home(track);
+        let text = home.and_then(|home| self.editor.text(home));
         let is_same = matches!((text, &range), (Ok(text), Ok(range))
             if digest(text, range.clone()) == before);
         let mut said = match range {
             _ if !why.is_empty() => why + STAYS,
             Ok(_) if !is_same => String::from("the selected text has changed") + STAYS,
-            Ok(range) => match self.put_new(track.text, range, &output) {
-                Ok(()) => String::new(),
-                Err(why) => format!("{why}"),
-            },
+            Ok(range) => {
+                let put =
+                    home.map_err(Reason::from).and_then(|home| self.put_new(home, range, &output));
+                put.map_or_else(|why| format!("{why}"), |()| String::new())
+            }
             Err(why) => format!("{why}"),
         };
         self.editor.untrack(track);
@@ -548,13 +593,15 @@ impl Session {
 
     /// The window for messages of the directory `dir`, which is brought in sight if this
     /// `is_news`.
-    fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
+    pub(crate) fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
         let name = names::of_directory(dir) + names::ERRORS;
-        let ids: Vec<_> = self.editor.windows().collect();
-        let held = ids.into_iter().find(|&id| {
+        let mut ids: Vec<_> = self.editor.windows().collect();
+        ids.retain(|&id| {
             self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
         });
-        match held {
+        let is_seen = |id| self.editor.desk.pane(TextId::Tag(id)).is_ok_and(|tag| tag.is_seen());
+        let seen = ids.iter().find(|&&id| is_seen(id));
+        match seen.or(ids.first()).copied() {
             Some(id) if is_news => self.editor.reveal(id).map(|()| id),
             Some(id) => Ok(id),
             None => self.editor.open(name.as_bytes(), Vec::new(), Side::Right),

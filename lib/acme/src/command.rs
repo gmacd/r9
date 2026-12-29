@@ -7,13 +7,15 @@
 //! | `Undo`, `Redo` | in the body of the window, and what changed is selected there |
 //! | `New` | a window without a name; with arguments it is for the program |
 //! | `Newcol`, `Delcol` | |
+//! | `Sort` | the windows of the column in the order of their names, from the top |
 //! | `Del`, `Delete` | |
 //!
 //! The window or column is the one whose text the command is in.  In a tag that is no
 //! window's, a command for a window is for the one where something was selected or typed
-//! last.  `Del` and `Delcol` fail the first time when that would lose changes, and `Delete`
-//! doesn't care.  After a window is closed in which something was selected or typed last, `Cut` and
-//! the like do nothing until that is done in another.
+//! last, and so is one for a column.  `Del` and `Delcol` fail the first time when that would lose
+//! changes, which it doesn't while another window has the text, and `Delete` doesn't care.  After a
+//! window is closed in which something was selected or typed last, `Cut` and the like do nothing
+//! until that is done in another.
 
 use alloc::vec::Vec;
 
@@ -46,7 +48,7 @@ impl Editor {
             }
             b"Undo" | b"Redo" => {
                 if let Some(id) = window
-                    && self.desk.window_mut(id)?.body.undo(name == b"Redo")
+                    && self.desk.pane_mut(TextId::Body(id))?.undo(name == b"Redo")
                 {
                     self.last = Some(TextId::Body(id));
                 }
@@ -61,6 +63,12 @@ impl Editor {
             b"Delcol" => {
                 if let Some(id) = self.desk.column_of(command.text) {
                     self.delete_column(id)?;
+                }
+            }
+            b"Sort" => {
+                let last = self.last.and_then(|last| self.desk.column_of(last));
+                if let Some(id) = self.desk.column_of(command.text).or(last) {
+                    self.sort_windows(id)?;
                 }
             }
             b"Del" | b"Delete" => {

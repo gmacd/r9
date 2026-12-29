@@ -1,7 +1,9 @@
 //! Files in memory, and what the commands do with them.
 
+mod dumped;
 mod edited;
 mod looked;
+mod shared;
 
 extern crate std;
 
@@ -17,13 +19,15 @@ use input::{Key, Pointer};
 use ninep::{DMDIR, Qid, Stat};
 
 use crate::editor::{Editor, TextId, WindowId, copied};
-use crate::session::{Files, Session};
+use crate::session::{Files, Give, Session};
 use crate::testalloc::with_allocations;
 
 struct File {
     id: u64,
     version: u32,
     mode: u32,
+    /// When it was changed last, in seconds.
+    mtime: u32,
     bytes: Vec<u8>,
 }
 
@@ -43,7 +47,7 @@ struct Disk {
     files: BTreeMap<String, File>,
     last_id: u64,
     done: Vec<String>,
-    /// What fails, as `write /a.~new`, and with what.  A write that fails has written the half.
+    /// What fails, as `write /a.~0.1`, and with what.  A write that fails has written the half.
     faults: Vec<(&'static str, &'static str)>,
     steps: usize,
     trouble: Option<Trouble>,
@@ -58,6 +62,10 @@ struct Disk {
     device: Option<u8>,
     /// The files that were asked for.
     asked: Vec<String>,
+    /// The number of the program.
+    pid: u64,
+    /// The time in seconds that new files get.
+    clock: u32,
     /// The time, and how long each step takes.
     now: u64,
     pace: u64,
@@ -83,9 +91,10 @@ impl Disk {
         self.last_id += 1;
         let mode = if path.ends_with('/') { mode | DMDIR } else { mode };
         let path = path.strip_suffix('/').filter(|path| !path.is_empty()).unwrap_or(path);
-        let new = File { id: self.last_id, version: 0, mode, bytes: vec![] };
+        let new = File { id: self.last_id, version: 0, mode, mtime: 0, bytes: vec![] };
         let file = self.files.entry(path.into()).or_insert(new);
         file.version += 1;
+        file.mtime = self.clock;
         file.bytes = bytes.to_vec();
     }
 
@@ -132,8 +141,8 @@ impl Disk {
         let ty = self.device.unwrap_or(b'M').into();
         let file = self.file(path)?;
         let qid = Qid { path: file.id, version: file.version, ty: (file.mode >> 24) as u8 };
-        let (mode, length) = (file.mode, file.bytes.len() as u64);
-        let stat = Stat { ty, qid, mode, length, name: split(path).1, ..Stat::unchanged() };
+        let (mode, mtime, length) = (file.mode, file.mtime, file.bytes.len() as u64);
+        let stat = Stat { ty, qid, mode, mtime, length, name: split(path).1, ..Stat::unchanged() };
         Ok(OwnedStat::from(&stat))
     }
 
@@ -235,6 +244,27 @@ impl Files for Disk {
 
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason> {
         with_allocations(usize::MAX, || self.write_now(path, mode, pieces))
+    }
+
+    fn pid(&mut self) -> u64 {
+        self.pid
+    }
+
+    fn start(&mut self, path: &str, to: &mut [u8]) -> Result<usize, Reason> {
+        self.act("read", path)?;
+        let bytes = &self.file(path)?.bytes;
+        let len = bytes.len().min(to.len());
+        to[..len].copy_from_slice(&bytes[..len]);
+        Ok(len)
+    }
+
+    fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason> {
+        let mut bytes = vec![];
+        give(&mut |piece| {
+            with_allocations(usize::MAX, || bytes.extend_from_slice(piece));
+            Ok(())
+        })?;
+        self.write(path, mode, [&bytes, b""])
     }
 
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {
@@ -367,6 +397,9 @@ impl User {
         let start = self.text(tag).len();
         self.session.editor.change(tag, start..start, command.as_bytes()).unwrap();
         let is_end = self.sweep_word(tag, command);
+        if self.session.editor.name(id).is_err() {
+            return is_end;
+        }
         let len = self.text(tag).len();
         self.session.editor.change(tag, len - command.len()..len, b"").unwrap();
         is_end
@@ -435,11 +468,11 @@ fn put_replaces_the_file_and_keeps_its_mode() {
         user.disk.done,
         [
             "check /d/f",
-            "create /d/f.~new",
-            "write /d/f.~new",
-            "mode /d/f.~new",
+            "create /d/f.~0.1",
+            "write /d/f.~0.1",
+            "mode /d/f.~0.1",
             "rename /d/f",
-            "rename /d/f.~new",
+            "rename /d/f.~0.1",
             "remove /d/f.~old"
         ]
     );
@@ -447,7 +480,7 @@ fn put_replaces_the_file_and_keeps_its_mode() {
     user.run(id, "Put");
     assert_eq!((user.disk.said("/d/f").as_str(), user.errors("/d").as_str()), ("newer\n", ""));
     assert_eq!(user.disk.files.len(), 1);
-    user.session.editor.desk.window_mut(id).unwrap().body.undo(false);
+    user.session.editor.desk.pane_mut(TextId::Body(id)).unwrap().undo(false);
     assert!(user.is_unsaved(id));
 }
 
@@ -500,8 +533,8 @@ fn put_elsewhere_leaves_the_window_unsaved() {
 fn a_put_that_fails_leaves_the_old_file() {
     for (fault, why) in [
         ("check /d/f", "permission denied"),
-        ("write /d/f.~new", "file system full"),
-        ("rename /d/f.~new", "disk error"),
+        ("write /d/f.~0.1", "file system full"),
+        ("rename /d/f.~0.1", "disk error"),
     ] {
         let (mut user, id) = User::with_file("old\n");
         user.edit(id, "new\n");
@@ -518,7 +551,7 @@ fn a_put_that_fails_leaves_the_old_file() {
 
 #[test]
 fn a_file_that_cannot_be_replaced_is_written_in_place() {
-    for fault in ["create /d/f.~new", "write /d/f.~new", "rename /d/f", "rename /d/f.~new"] {
+    for fault in ["create /d/f.~0.1", "write /d/f.~0.1", "rename /d/f", "rename /d/f.~0.1"] {
         let (mut user, id) = User::with_file("old\n");
         user.edit(id, "new\n");
         user.disk.faults = vec![(fault, "permission denied")];
@@ -579,7 +612,7 @@ fn a_file_that_hides_another_is_written_in_place() {
 fn a_write_in_place_that_breaks_off_leaves_the_text_unsaved() {
     let (mut user, id) = User::with_file("old\n");
     user.disk.faults =
-        vec![("write /d/f.~new", "permission denied"), ("write /d/f", "file system full")];
+        vec![("write /d/f.~0.1", "permission denied"), ("write /d/f", "file system full")];
     user.run(id, "Put");
     assert_eq!(
         user.errors("/d"),
@@ -625,11 +658,12 @@ fn with_faults(faults: &[(&'static str, &'static str)]) -> (User, WindowId) {
     (user, id)
 }
 
-const NO_NEW: &[(&str, &str)] = &[("create /d/f.~new", "permission denied")];
+const NO_NEW: &[(&str, &str)] = &[("create /d/f.~0.1", "permission denied")];
 const NO_RENAME: &[(&str, &str)] = &[("rename /d/f", "permission denied")];
 
 /// Whatever step of a `Put` fails, alone or with all changes after it, the old or the new text is
-/// whole in a file that the message names, or the message says that only the window has it.
+/// whole in a file that the message names, or the message says that only the window has it.  A new
+/// file that couldn't be removed stays.
 #[test]
 fn no_step_that_fails_loses_a_text() {
     let cases = ["disk error", "permission denied"].map(|why| [(why, false), (why, true)]);
@@ -643,17 +677,18 @@ fn no_step_that_fails_loses_a_text() {
         } else {
             assert!(said.contains(why) && said.starts_with("/d/f: "), "{case} {said}");
             let is_named = |path, text| has(path, text) && said.contains(path);
-            let is_new_named = is_named("/d/f.~new", NEW);
+            let is_new_named = is_named("/d/f.~0.1", NEW);
             let is_aside = is_named("/d/f.~old", "old\n") && is_new_named;
             let is_damaged = said.contains("damaged");
             let is_told = is_new_named || said.contains("only in the window");
             assert!(has("/d/f", "old\n") || is_aside || is_damaged && is_told, "{case} {said}");
             assert!(!is_damaged || !has("/d/f", "old\n"), "{case} {said}");
         }
+        let left = usize::from(user.disk.files.contains_key("/d/f.~0.1"));
         user.run(id, "Put");
         user.run(id, "Put");
         assert_eq!(user.disk.said("/d/f"), NEW, "{case}");
-        assert!(!user.is_unsaved(id) && user.disk.files.len() == 1, "{case}");
+        assert!(!user.is_unsaved(id) && user.disk.files.len() == 1 + left, "{case}");
     };
     for faults in [&[], NO_NEW, NO_RENAME] {
         for (why, is_lasting) in cases.into_iter().flatten() {
@@ -696,14 +731,14 @@ fn no_kill_loses_both_texts() {
 fn a_file_without_its_name_is_told_of_and_gets_it_back() {
     let (mut user, id) = User::with_file("old\n");
     user.edit(id, "new\n");
-    user.disk.faults = vec![("rename /d/f.~new", "disk error"), ("rename /d/f.~old", "no")];
+    user.disk.faults = vec![("rename /d/f.~0.1", "disk error"), ("rename /d/f.~old", "no")];
     user.run(id, "Put");
     assert_eq!(
         user.errors("/d"),
         "/d/f: disk error; if there is no such file now, the old one is /d/f.~old and the new one \
-         /d/f.~new\n"
+         /d/f.~0.1\n"
     );
-    assert_eq!(user.disk.said("/d/f.~old") + &user.disk.said("/d/f.~new"), "old\nnew\n");
+    assert_eq!(user.disk.said("/d/f.~old") + &user.disk.said("/d/f.~0.1"), "old\nnew\n");
     assert!(user.is_unsaved(id));
     user.disk.faults.clear();
     user.open("f");
@@ -800,7 +835,7 @@ fn a_large_file_is_told_of_before_it_is_read_or_written() {
     let (mut user, id) = User::with_file(&large);
     user.run(id, "Get");
     user.run(id, "Put");
-    let start = ["Get", "read /d/f", "check /d/f", "Put", "create /d/f.~new"];
+    let start = ["Get", "read /d/f", "check /d/f", "Put", "create /d/f.~0.1"];
     assert_eq!(user.disk.done[..start.len()], start);
     assert!(user.session.editor.desk.notice.is_none());
 }
@@ -834,9 +869,9 @@ fn get_is_one_undo_and_asks_before_it_loses_changes() {
     );
     user.run(id, "Get");
     assert_eq!((user.body(id).as_str(), user.is_unsaved(id)), ("1\ntwo\n3\n4\n", false));
-    user.session.editor.desk.window_mut(id).unwrap().body.undo(false);
+    user.session.editor.desk.pane_mut(TextId::Body(id)).unwrap().undo(false);
     assert_eq!((user.body(id).as_str(), user.is_unsaved(id)), ("mine\n", true));
-    user.session.editor.desk.window_mut(id).unwrap().body.undo(true);
+    user.session.editor.desk.pane_mut(TextId::Body(id)).unwrap().undo(true);
     assert!(!user.is_unsaved(id));
     user.run(id, "Put");
     assert_eq!(user.errors("/d"), "");
