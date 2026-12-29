@@ -6,8 +6,8 @@
 //!
 //! - A name with a `:` and an address after it, as [`Address`] has them.  The name is of the
 //!   characters that [`name_start`] knows.
-//! - A `:` and an address, at the start of the line or after a blank, a bracket or a quote.  It is
-//!   a place in the window itself.
+//! - A `:` and an address, at the start of the line or after a blank or a `(`.  It is a place in the
+//!   window itself.  After a quote or another bracket it is part of a program, as in `x[:12]`.
 //! - The name or the word there, for which there is nothing to do here.
 //!
 //! An address goes on as long as it can.  But `,`, `;`, `+`, `-` and `'` at its end are taken for
@@ -16,13 +16,17 @@
 //! a `?` or `/` may also be something else, and a `?` before a blank ends a question.  Only an
 //! expression without a name may go on without the delimiter, to the next blank.
 //!
-//! What compilers print, `name:12:5`, is character 5 of line 12.  So a line of `grep -n` whose text
-//! begins with a number, as `name:12:5 apples`, is taken for that too.
+//! What compilers print, `name:12:5` or `name:12.5`, is character 5 of line 12, and where that goes
+//! on to another place, as in `name:12.5-12.9` and `name:12:5-9`, it is where it begins.
+//! `name:12-14` is those lines, if the second isn't before the first: in `sam` it would be
+//! before the start of the text.  So a line of `grep -n` whose text begins with a number, as
+//! `name:12:5 apples`, is taken for the character 5 too.
 //!
 //! # A sweep
 //!
 //! All of it is a name, or one with an address: `name:/a b` is the expression `a b`.  When there is
-//! more after the address, as in a whole line of `grep -n`, that is as for a click.
+//! more after the address, as in a whole line of `grep -n`, that is as for a click.  When no
+//! address is after the `:`, it is a text to be searched for.
 
 use edittext::{Address, name_start};
 
@@ -42,8 +46,8 @@ pub enum Place<'a> {
     Unsaid,
     /// An address, and the number of a character in the line that it is, from 1.
     At(Address<'a>, Option<usize>),
-    /// What is no address.
-    Wrong(&'a [u8]),
+    /// From a line to another.
+    Lines(Address<'a>, Address<'a>),
 }
 
 /// What a click at the offset `at` in `text` points at, if there is a `:`.
@@ -60,9 +64,9 @@ pub fn clicked(text: &[u8], at: usize) -> Option<Target<'_>> {
         if is_own && !line[..colon].last().is_none_or(is_opening) {
             return None;
         }
-        let (address, column, len) = address(&line[colon + 1..], is_own)?;
+        let (place, len) = place(&line[colon + 1..], is_own)?;
         let is_in = at <= colon + 1 + len;
-        is_in.then_some(Target { name: &line[name..colon], place: Place::At(address, column) })
+        is_in.then_some(Target { name: &line[name..colon], place })
     })
 }
 
@@ -70,16 +74,17 @@ pub fn clicked(text: &[u8], at: usize) -> Option<Target<'_>> {
 pub fn swept(text: &[u8]) -> Option<Target<'_>> {
     let colon = text.iter().position(|&byte| byte == b':')?;
     let (name, rest) = (&text[..colon], &text[colon + 1..]);
-    let whole = Address::parse(rest).filter(|address| address.as_bytes() == rest);
-    let first = whole.map(|whole| (whole, None, rest.len())).or_else(|| address(rest, false));
+    let whole = || {
+        let whole = Address::parse(rest).filter(|address| address.as_bytes() == rest);
+        whole.map(|whole| (Place::At(whole, None), rest.len()))
+    };
+    let first = printed(rest).or_else(whole).or_else(|| place(rest, false));
     let is_mark = |byte: &u8| b".,:;".contains(byte);
     let place = match first {
-        Some((_, _, len)) if name.is_empty() && !rest[len..].iter().all(is_mark) => return None,
-        Some((address, column, _)) => Place::At(address, column),
-        None if name.is_empty() => return None,
-        None if rest.is_empty() => Place::Unsaid,
-        None if rest[0] == b':' || rest[0].is_ascii_whitespace() => return None,
-        None => Place::Wrong(rest),
+        Some((_, len)) if name.is_empty() && !rest[len..].iter().all(is_mark) => return None,
+        Some((place, _)) => place,
+        None if rest.is_empty() && !name.is_empty() => Place::Unsaid,
+        None => return None,
     };
     Some(Target { name, place })
 }
@@ -90,9 +95,12 @@ pub fn trimmed(name: &[u8]) -> &[u8] {
     &name[..len]
 }
 
-/// The address that `text` begins with, the character in its line, and the length of both.
-/// `may_be_open` says whether an expression may lack its last delimiter.
-fn address(text: &[u8], may_be_open: bool) -> Option<(Address<'_>, Option<usize>, usize)> {
+/// The place that `text` begins with, and its length.  `may_be_open` says whether an expression may
+/// lack its last delimiter.
+fn place(text: &[u8], may_be_open: bool) -> Option<(Place<'_>, usize)> {
+    if let Some(printed) = printed(text) {
+        return Some(printed);
+    }
     let is_question = |pair: &[u8]| pair[0] == b'?' && pair[1].is_ascii_whitespace();
     let question = text.windows(2).position(is_question).unwrap_or(text.len());
     let mut address = Address::parse(&text[..question])?;
@@ -111,35 +119,45 @@ fn address(text: &[u8], may_be_open: bool) -> Option<(Address<'_>, Option<usize>
         address = Address::parse(&source[..end]).filter(|_| !is_dot)?;
     }
     let len = address.as_bytes().len();
-    if !is_end(&text[len..]) {
-        return None;
-    }
-    let column = address.as_bytes().iter().all(u8::is_ascii_digit).then(|| column(&text[len..]));
-    match column.flatten() {
-        Some((column, more)) => Some((address, Some(column), len + more)),
-        None => Some((address, None, len)),
-    }
+    is_end(&text[len..]).then_some((Place::At(address, None), len))
 }
 
-/// The number that is in `text` after a `:`, and the length of both.
-fn column(text: &[u8]) -> Option<(usize, usize)> {
-    let digits = text.strip_prefix(b":")?;
-    let count = digits.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    let column = core::str::from_utf8(&digits[..count]).ok()?.parse().ok()?;
-    is_end(&digits[count..]).then_some((column, 1 + count))
+/// The place that `text` begins with as compilers print one, with the number of a character or
+/// from one line to another, and its length.
+fn printed(text: &[u8]) -> Option<(Place<'_>, usize)> {
+    let (line, len) = number(text)?;
+    let address = Address::parse(&text[..len])?;
+    let after = |start: usize, marks: &[u8]| {
+        let (mark, rest) = text[start..].split_first()?;
+        let (n, len) = number(rest).filter(|_| marks.contains(mark))?;
+        Some((n, start + 1 + len))
+    };
+    if let Some((column, end)) = after(len, b":.") {
+        let to = after(end, b"-").map(|(_, end)| after(end, b":.").map_or(end, |(_, end)| end));
+        let end = [to, Some(end)].into_iter().flatten().find(|&end| is_end(&text[end..]))?;
+        return Some((Place::At(address, Some(column)), end));
+    }
+    let (last, end) =
+        after(len, b"-").filter(|&(last, end)| last >= line && is_end(&text[end..]))?;
+    let last = Address::parse(&text[len + 1..end]).filter(|_| last > 0)?;
+    Some((Place::Lines(address, last), end))
+}
+
+/// The number that `text` begins with, and its length.
+fn number(text: &[u8]) -> Option<(usize, usize)> {
+    let len = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    Some((core::str::from_utf8(&text[..len]).ok()?.parse().ok()?, len))
 }
 
 /// Whether an address may end where `rest` follows.
 fn is_end(rest: &[u8]) -> bool {
     let after = rest.iter().find(|byte| !b".+-'\"".contains(byte));
-    after.is_none_or(|&byte| {
-        !(byte.is_ascii_alphanumeric() || byte >= 0x80 || b"_/#".contains(&byte))
-    })
+    after.is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || b"_/#".contains(&byte)))
 }
 
 /// Whether what follows `byte` is not a part of what is before it.
 fn is_opening(byte: &u8) -> bool {
-    byte.is_ascii_whitespace() || b"([{<\"'`".contains(byte)
+    byte.is_ascii_whitespace() || *byte == b'('
 }
 
 #[cfg(test)]
@@ -158,7 +176,9 @@ mod tests {
             Place::Unsaid => String::new(),
             Place::At(address, None) => lossy(address.as_bytes()),
             Place::At(address, Some(column)) => format!("{} {column}", lossy(address.as_bytes())),
-            Place::Wrong(rest) => format!("wrong {}", lossy(rest)),
+            Place::Lines(first, last) => {
+                format!("{} to {}", lossy(first.as_bytes()), lossy(last.as_bytes()))
+            }
         };
         format!("{}|{place}", lossy(name))
     }
@@ -181,6 +201,18 @@ mod tests {
             ("  --> [src/main.rs:12:5]", "src/main.rs|12 5"),
             ("[/a/b.c:12:5]: error: no", "/a/b.c|12 5"),
             ("[a.c:12:5].", "a.c|12 5"),
+            ("[a.y:12.3]: x", "a.y|12 3"),
+            ("[a.y:12.3-12.9]: x", "a.y|12 3"),
+            ("[a.y:12.3-9]: x", "a.y|12 3"),
+            ("[a.c:12:3-9]: x", "a.c|12 3"),
+            ("[a.c:12:3-14:9]: x", "a.c|12 3"),
+            ("[a.c:12]:3-x", "a.c|12"),
+            ("[a.c:12-14]: x", "a.c|12 to 14"),
+            ("[a.c:12-12].", "a.c|12 to 12"),
+            ("[a.c:14-12]", "a.c|14-12"),
+            ("[a.c:12-#1]", "a.c|12-#1"),
+            ("“[a.c:2]”", "a.c|2"),
+            ("[a.c:2]é", "a.c|2"),
             ("[a.c:12]:5x", "a.c|12"),
             ("[a.c:12,14] is", "a.c|12,14"),
             ("[a.c:12,14]; is", "a.c|12,14"),
@@ -217,7 +249,11 @@ mod tests {
             "a::b",
             "a::12",
             "a:5th",
-            "a:1.5",
+            "a:1.5x",
+            "\"a\":12",
+            "x[:12]",
+            "{:12}",
+            "':2'",
             "a:1/b",
             "a:.",
             "a:,",
@@ -253,8 +289,10 @@ mod tests {
             ("a.c:/fn a/", "a.c|/fn a/"),
             ("a.c:'", "a.c|'"),
             ("a.c:", "a.c|"),
-            ("a.c:foo", "a.c|wrong foo"),
-            ("a.c:12x", "a.c|wrong 12x"),
+            ("a.c:foo", "none"),
+            ("a.c:12-14", "a.c|12 to 14"),
+            ("a.c:12.3-12.9: x", "a.c|12 3"),
+            ("a.c:12x", "none"),
             ("a.c: foo", "none"),
             ("a::b", "none"),
             ("a.c", "none"),

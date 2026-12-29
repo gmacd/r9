@@ -16,6 +16,10 @@ use crate::rune::{Cased, decode, decode_last};
 use crate::scout::Scout;
 use crate::{Error, Match, SLOTS, UNSET};
 
+/// The work that following one instruction is, or having one thread at a character, with a
+/// character that the scout passes over as the unit.
+const VISIT: u64 = 4;
+
 type Slots = [usize; SLOTS];
 
 /// What a search works in.  It is as large as any search with the program needs.
@@ -40,6 +44,8 @@ struct Reached {
     step: u64,
     /// What is still to be followed.
     todo: Vec<Todo>,
+    /// The instructions that were followed since the work was counted.
+    visits: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -63,26 +69,39 @@ impl Machine {
         Ok(Machine {
             now: Threads::new(threads, program.slots)?,
             next: Threads::new(threads, program.slots)?,
-            reached: Reached { steps, step: 0, todo: with_room(len + 1)? },
+            reached: Reached { steps, step: 0, todo: with_room(len + 1)?, visits: 0 },
             scout: Scout::new(program)?,
         })
     }
 
     /// The match of `program` in `text` that starts at `start` or after it, or for a backward
-    /// program ends there or before it.
-    pub fn search(&mut self, program: &Program, text: &[u8], start: usize) -> Option<Match> {
+    /// program ends there or before it.  It fails when that is more than `work`, which it takes
+    /// from there.
+    pub fn search(
+        &mut self,
+        program: &Program,
+        text: &[u8],
+        start: usize,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
         if start > text.len() {
-            return None;
+            return Ok(None);
         }
         let start = match &mut self.scout {
-            Some(scout) => scout.find(program, text, start)?,
-            None => start,
+            Some(scout) => scout.find(program, text, start, work)?,
+            None => Some(start),
         };
-        self.run(program, text, start)
+        start.map_or(Ok(None), |start| self.run(program, text, start, work))
     }
 
     /// Do as [`search`](Machine::search), one character after another from `start` on.
-    pub fn run(&mut self, program: &Program, text: &[u8], start: usize) -> Option<Match> {
+    pub fn run(
+        &mut self,
+        program: &Program,
+        text: &[u8],
+        start: usize,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
         let Machine { now, next, reached, .. } = self;
         let mut best: Option<Slots> = None;
         let mut offset = start;
@@ -102,6 +121,8 @@ impl Machine {
             let after = if program.is_backward { offset - len } else { offset + len };
             next.clear();
             reached.step += 1;
+            spend(work, (reached.visits + now.at.len() as u64) * VISIT)?;
+            reached.visits = 0;
             for (&at, kept) in now.at.iter().zip(now.slots.chunks_exact(program.slots)) {
                 if best.is_some_and(|best| is_later(kept[0], best[0])) {
                     break;
@@ -122,12 +143,12 @@ impl Machine {
             core::mem::swap(now, next);
             offset = after;
         }
-        best.map(|mut slots| {
+        Ok(best.map(|mut slots| {
             if program.is_backward {
                 slots.swap(0, 1);
             }
             Match { slots }
-        })
+        }))
     }
 }
 
@@ -166,6 +187,7 @@ impl Reached {
             };
             while self.steps[at as usize] != self.step {
                 self.steps[at as usize] = self.step;
+                self.visits += 1;
                 let instruction = program.code[at as usize];
                 match instruction.op {
                     Op::Start if !starts_line(text, offset) => break,
@@ -188,6 +210,12 @@ impl Reached {
             }
         }
     }
+}
+
+/// Take `cost` from the work that may still be done.
+pub fn spend(work: &mut u64, cost: u64) -> Result<(), Error> {
+    *work = work.checked_sub(cost).ok_or(Error::TooSlow)?;
+    Ok(())
 }
 
 /// The character that `program` takes at `offset`, and its length.

@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use crate::Error;
 use crate::compile::{Op, Program};
-use crate::machine::{is_edge, next_rune, takes, with_room};
+use crate::machine::{is_edge, next_rune, spend, takes, with_room};
 use crate::rune::Cased;
 
 /// The most instructions in a program that this is done for.
@@ -30,6 +30,9 @@ const STATES: usize = 64;
 const UNKNOWN: u8 = 255;
 const FOUND: u8 = 254;
 const ENDED: u8 = 253;
+
+/// The work that following one instruction is, with a look in the table as the unit.
+const VISIT: u64 = 4;
 
 const NEWLINE: u32 = b'\n' as u32;
 
@@ -55,12 +58,17 @@ pub struct Scout {
     states: Vec<State>,
     /// What follows each state for each kind of character, and in the end for the end of the text.
     steps: Vec<u8>,
+    /// The states that a search begins in, at the end of a line and elsewhere, if they are known.
+    first: [Option<u8>; 2],
     /// What is still to be followed.
     todo: Vec<u32>,
+    /// The instructions that were followed since the work was counted.
+    visits: u64,
 }
 
 impl Scout {
-    /// A scout for `program`, unless that is too large or folds case.
+    /// A scout for `program`, unless that is too large or folds case, or matches everywhere, so
+    /// that there is nothing to pass over.
     pub fn new(program: &Program) -> Result<Option<Scout>, Error> {
         if program.fold || program.code.len() > LENGTH_MAX {
             return Ok(None);
@@ -83,19 +91,29 @@ impl Scout {
         let mut steps = with_room(STATES * (bounds.len() + 2))?;
         steps.resize(steps.capacity(), UNKNOWN);
         let todo = with_room(2 * program.code.len() + 1)?;
-        Ok(Some(Scout { bounds, of_bytes, states: with_room(STATES)?, steps, todo }))
+        let states = with_room(STATES)?;
+        let mut scout =
+            Scout { bounds, of_bytes, states, steps, first: [None; 2], todo, visits: 0 };
+        let mut reached = Set::default();
+        scout.follow(program, program.start, [false; 2], &mut reached);
+        let is_match = |at: usize| matches!(program.code[at].op, Op::Match);
+        Ok((!numbers(reached).any(is_match)).then_some(scout))
     }
 
     /// Where to look for the match of `program` in `text` from `start` on, or `None` when there
-    /// is none.
-    pub fn find(&mut self, program: &Program, text: &[u8], start: usize) -> Option<usize> {
+    /// is none.  It fails when that is more than `work`, which it takes from there.
+    pub fn find(
+        &mut self,
+        program: &Program,
+        text: &[u8],
+        start: usize,
+        work: &mut u64,
+    ) -> Result<Option<usize>, Error> {
         let width = self.bounds.len() + 2;
         let mut offset = start;
         let mut fresh = start;
-        let mut reached = Set::default();
-        let is_edge = is_edge(program, text, offset);
-        self.follow(program, program.start, [is_edge, false], &mut reached);
-        let (mut state, _) = self.number(State { reached, is_edge, is_fresh: true });
+        let mut counted = start;
+        let mut state = self.first(program, is_edge(program, text, offset));
         loop {
             if self.states[usize::from(state)].is_fresh {
                 fresh = offset;
@@ -107,14 +125,36 @@ impl Scout {
                     .map_or((width - 1, 0), |(rune, len)| (kind(&self.bounds, rune), len)),
             };
             let known = self.steps[usize::from(state) * width + kind];
-            state = if known == UNKNOWN { self.step(program, state, kind) } else { known };
+            state = if known == UNKNOWN {
+                let next = self.step(program, state, kind);
+                spend(work, offset.abs_diff(counted) as u64 + self.visits * VISIT)?;
+                (counted, self.visits) = (offset, 0);
+                next
+            } else {
+                known
+            };
             match state {
-                FOUND => return Some(fresh),
-                ENDED => return None,
+                FOUND | ENDED => {
+                    spend(work, offset.abs_diff(counted) as u64 + self.visits * VISIT)?;
+                    self.visits = 0;
+                    return Ok((state == FOUND).then_some(fresh));
+                }
                 _ if program.is_backward => offset -= len,
                 _ => offset += len,
             }
         }
+    }
+
+    /// The state that a search begins in.
+    fn first(&mut self, program: &Program, is_edge: bool) -> u8 {
+        if let Some(state) = self.first[usize::from(is_edge)] {
+            return state;
+        }
+        let mut reached = Set::default();
+        self.follow(program, program.start, [is_edge, false], &mut reached);
+        let (state, _) = self.number(State { reached, is_edge, is_fresh: true });
+        self.first[usize::from(is_edge)] = Some(state);
+        state
     }
 
     /// Find what follows the state `from` for a character of this kind, and put it in the table.
@@ -164,6 +204,7 @@ impl Scout {
         if !is_room {
             self.states.clear();
             self.steps.fill(UNKNOWN);
+            self.first = [None; 2];
         }
         self.states.push(state);
         (self.states.len() as u8 - 1, is_room)
@@ -180,6 +221,7 @@ impl Scout {
                 continue;
             }
             reached[word] |= bit;
+            self.visits += 1;
             let instruction = program.code[at as usize];
             match instruction.op {
                 Op::Start | Op::End if !passes[usize::from(program.is_ahead(instruction.op))] => (),

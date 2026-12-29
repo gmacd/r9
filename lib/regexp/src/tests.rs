@@ -989,12 +989,39 @@ fn passing_over_text_changes_no_match() {
             continue;
         };
         for regexp in [&forward, &backward.0] {
-            let slow = regexp.machine.borrow_mut().run(&regexp.program, &text, start);
+            let slow = regexp
+                .machine
+                .borrow_mut()
+                .run(&regexp.program, &text, start, &mut { u64::MAX })
+                .unwrap();
             assert_eq!(regexp.find_at(&text, start), slow, "{pattern:?} on {text:?} from {start}");
             found += usize::from(slow.is_some());
         }
     }
     assert!(found > 100, "{found}");
+}
+
+/// A search does the same within enough work, takes what it did from that, and fails with less.
+/// The first one costs more, as it finds out what follows each state.
+#[test]
+fn a_search_has_only_the_work_it_is_given() {
+    let text = "ab ".repeat(100) + "abc";
+    let large = "(a|b)?".repeat(80) + "c";
+    for pattern in ["c", "(a|b)+c", large.as_str(), "x*"] {
+        let (forward, backward) = (Regexp::new(pattern).unwrap(), Backward::new(pattern).unwrap());
+        forward.find(text.as_bytes());
+        let mut left = u64::MAX;
+        let found = forward.find_within(text.as_bytes(), 0, &mut left).unwrap();
+        assert_eq!(found, forward.find(text.as_bytes()));
+        let cost = u64::MAX - left;
+        let mut work = cost;
+        assert_eq!(forward.find_within(text.as_bytes(), 0, &mut work), Ok(found));
+        assert_eq!(work, 0);
+        let within = forward.find_within(text.as_bytes(), 0, &mut { cost - 1 });
+        assert_eq!(within, Err(Error::TooSlow), "{pattern}");
+        assert_eq!(backward.find_within(text.as_bytes(), 0, &mut 0), Err(Error::TooSlow));
+        assert_eq!(forward.find(text.as_bytes()), found);
+    }
 }
 
 /// What follows a state is forgotten with it when there are more than the table has room for.
@@ -1011,7 +1038,8 @@ fn a_full_table_is_begun_again() {
             text.push(b'c');
             text.extend_from_slice(&random.bytes(b"ab", 200));
         }
-        let slow = regexp.machine.borrow_mut().run(&regexp.program, &text, 0);
+        let slow =
+            regexp.machine.borrow_mut().run(&regexp.program, &text, 0, &mut { u64::MAX }).unwrap();
         assert_eq!(regexp.find(&text), slow);
         found += usize::from(slow.is_some());
     }

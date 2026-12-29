@@ -33,7 +33,8 @@
 //! # What it costs
 //!
 //! A click asks for at most two files whether they are there, and that waits for their server.
-//! A file that has a window is not asked for.
+//! One that is opened is asked for once more, and one that has a window not at all.  A search has
+//! a limit, as [`edittext::Address`] has it, and says so when it comes to that.
 
 use alloc::format;
 use alloc::string::String;
@@ -124,22 +125,24 @@ impl Session {
             (id, path)
         };
         let Some(id) = id else { return Ok(false) };
-        let named = |place: &[u8]| format!("{path}:{}", lossy(place));
-        match target.place {
-            Place::Unsaid => (),
-            Place::Wrong(rest) => return Err(with(&named(rest))("no address")),
-            Place::At(address, column) => {
-                let place = self.place(id, &address, column);
-                let place = place.map_err(with(&named(address.as_bytes())))?;
-                self.editor.select(TextId::Body(id), place).map_err(with(&path))?;
-            }
+        let (first, column, last) = match target.place {
+            Place::Unsaid => return Ok(true),
+            Place::At(address, column) => (address, column, None),
+            Place::Lines(first, last) => (first, None, Some(last)),
+        };
+        let mut place = 0..0;
+        for (at, address) in core::iter::once(first).chain(last).enumerate() {
+            let named = format!("{path}:{}", lossy(address.as_bytes()));
+            let found = self.locate(id, &address, column).map_err(with(&named))?;
+            place = if at == 0 { found } else { place.start..found.end };
         }
+        self.editor.select(TextId::Body(id), place).map_err(with(&path))?;
         Ok(true)
     }
 
     /// Where an address is in the body of a window.  A character after the end of the line is
     /// its end.
-    fn place(
+    fn locate(
         &mut self,
         id: WindowId,
         address: &Address,

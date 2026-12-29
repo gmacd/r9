@@ -46,6 +46,8 @@ fn a_line_of_grep_opens_the_file_there() {
         ("(a.rs:$)", "a.rs", 28..28),
         ("a.rs:/three/", "three", 12..17),
         ("a.rs:#4,1", "#4", 4..8),
+        ("a.rs:2-3: x", "2-3", 8..28),
+        ("a.rs:2.5-2.9: x", "a.rs", 12..12),
         ("a.rs:1,2", "1,2", 0..18),
         ("a.rs", "rs", 0..18),
         ("a.rs:2x", "a.rs", 0..18),
@@ -62,6 +64,7 @@ fn a_place_that_is_not_there_is_told_of_and_the_file_is_shown() {
         ("a.rs:9", "/d/a.rs:9: no such line\n"),
         ("a.rs:#99", "/d/a.rs:#99: no such character\n"),
         ("a.rs:/four/", "/d/a.rs:/four/: no match\n"),
+        ("a.rs:2-9", "/d/a.rs:9: no such line\n"),
         ("a.rs:/(/", "/d/a.rs:/(/: unmatched (\n"),
         ("a.rs:3,1", "/d/a.rs:3,1: the second place is before the first\n"),
     ] {
@@ -71,12 +74,19 @@ fn a_place_that_is_not_there_is_told_of_and_the_file_is_shown() {
         let a = user.holder("/d/a.rs");
         assert_eq!((user.selected(a), user.errors("/d").as_str()), (0..0, want));
     }
-    let mut user = User::new(&[("/d/a.rs", POEM), ("/d/f", "")]);
-    let id = user.open("f");
-    user.edit(id, "a.rs:foo");
-    user.sweep(TextId::Body(id), 4);
-    assert_eq!(user.errors("/d"), "/d/a.rs:foo: no address\n");
-    user.holder("/d/a.rs");
+}
+
+/// What is no address makes the whole a text to be searched for, even if there is such a file.
+#[test]
+fn a_sweep_without_an_address_is_searched_for() {
+    let (mut user, id) = User::with_file("s:foo s:foo");
+    user.disk.put("/d/s/", 0o755, b"");
+    let body = TextId::Body(id);
+    let [from, to] = [0, 5].map(|at| user.session.editor.spot(body, at).unwrap().unwrap());
+    for ((x, y), buttons) in [(from, 0), (from, 4), (to, 4), (to, 0)] {
+        user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+    }
+    assert_eq!((user.selected(id), user.names().len()), (6..11, 1));
 }
 
 #[test]
@@ -195,30 +205,39 @@ fn a_window_is_shown_without_a_file() {
     let (mut user, id) = User::with_file("");
     user.session.say("/d", "hello\n");
     user.open("new");
-    user.disk.asked = 0;
+    user.disk.asked.clear();
     user.click_in(id, "+Errors new", "Errors");
     user.click_in(id, "+Errors new:1", "new");
-    assert_eq!((user.disk.asked, user.names().len()), (0, 3));
+    assert_eq!((user.disk.asked.len(), user.names().len()), (0, 3));
 }
 
+/// Two names at most are asked for, each once, and once more the one that is opened.
 #[test]
 fn a_click_asks_for_two_files_at_most() {
-    let (mut user, id) = User::with_file("");
-    for said in
-        ["word", "word.", "word:12", "x word:12.", "12:30", "a:/b/", "word-", "a::b", "...", ""]
-    {
+    let said =
+        ["word", "word.", "word:12", "x word:12.", "12:30", "a:/b/", "word-", "a::b", "...", ""];
+    for (said, there) in said.iter().flat_map(|said| [(said, ""), (said, "word"), (said, "12")]) {
         for at in 0..=said.len() {
-            user.edit(id, said);
-            user.session.editor.select(TextId::Body(id), 0..0).unwrap();
-            user.disk.asked = 0;
+            let (mut user, id) = User::with_file(said);
+            user.disk.put(&format!("/d/{there}"), 0o644, b"x\n");
+            user.disk.asked.clear();
             let (x, y) = user.session.editor.spot(TextId::Body(id), at).unwrap().unwrap();
             for buttons in [0, 4, 0] {
                 user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
             }
-            assert!(user.disk.asked <= 2, "{said} at {at}: {}", user.disk.asked);
+            let is_opened = user.names().iter().any(|name| *name == format!("/d/{there}"));
+            let asked = std::mem::take(&mut user.disk.asked);
+            let mut names = asked.clone();
+            names.sort_unstable();
+            names.dedup();
+            assert!(names.len() <= 2, "{said} at {at}: {asked:?}");
+            assert_eq!(
+                asked.len(),
+                names.len() + usize::from(is_opened),
+                "{said} at {at}: {asked:?}"
+            );
         }
     }
-    assert_eq!((user.names().len(), user.errors("/d").as_str()), (1, ""));
 }
 
 #[test]
@@ -251,7 +270,8 @@ fn look_searches_for_its_argument_or_the_selection() {
     user.click(screen, "x");
 }
 
-/// Whatever is clicked, texts stay as they are, and only files that are there are opened.
+/// Whatever is clicked, the texts, the tag and what was cut stay as they are, and no file is
+/// changed.
 #[test]
 fn random_clicks_change_no_text() {
     let mut random = crate::tests::Random::new(31);
@@ -263,6 +283,8 @@ fn random_clicks_change_no_text() {
         let files = [("/d/f", said.as_str()), ("/d/a", "a\nb\n"), ("/d/b.c", ""), ("/d/s/", "")];
         let mut user = User::new(&files);
         let id = user.open("f");
+        user.session.editor.set_snarf(b"cut".to_vec());
+        let tag = user.text(TextId::Tag(id));
         for _ in 0..8 {
             let (x, y) = (random.below(1600) as i32, random.below(900) as i32);
             let (x, y) = if random.below(4) > 0 { (x % 250, 40 + y % 100) } else { (x, y) };
@@ -271,7 +293,10 @@ fn random_clicks_change_no_text() {
                 user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
             }
             assert_eq!(user.body(id), said);
-            assert!(user.disk.done.iter().all(|act| !act.starts_with("write")));
+            assert_eq!(user.text(TextId::Tag(id)), tag);
+            assert_eq!(user.session.editor.snarf(), b"cut");
+            let is_look = |act: &String| act.starts_with("read ") || act.starts_with("list ");
+            assert!(user.disk.done.iter().all(is_look), "{:?}", user.disk.done);
         }
     }
 }

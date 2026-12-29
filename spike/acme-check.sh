@@ -270,7 +270,7 @@ start a
 shell "x=\`{ps | grep acme}; kill -x \$x(1); echo one^' was killed'" "one was killed"
 until_shell gone "the end of the first process leaves another"
 start a
-shell "for(w in /mnt/*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
+shell "for(w in /mnt/[0-9]*) echo delete >\$w/wctl; echo it^' was deleted'" "it was deleted"
 until_shell gone "a window that is deleted leaves a process"
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

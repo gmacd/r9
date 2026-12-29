@@ -179,6 +179,27 @@ fn an_empty_expression_is_the_last_right_one() {
     assert_eq!(find("//", 7..8), Ok(1..2));
 }
 
+/// What would take minutes in a large text is an error after a while.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_long_search_is_given_up() {
+    let mut text = text("a word and\n".repeat(200_000) + "zebra");
+    let mut patterns = Patterns::default();
+    let mut find = |source: &str| {
+        let address = Address::parse(source.as_bytes()).unwrap();
+        text.find_address(&address, 0..0, None, &mut patterns)
+    };
+    assert!(find("/zebra/").is_ok());
+    assert!(find("/no zebra/").is_err_and(|error| error == NoMatch));
+    let slow = Err(Expression(regexp::Error::TooSlow));
+    assert_eq!(find(&("/zebra/".to_string() + &"//".repeat(400))), slow);
+    assert_eq!(find(&format!("/{}Z/", "[a-z]?".repeat(200))), slow);
+    assert_eq!(find(&format!("-/Z{}/", "[a-z]?".repeat(200))), slow);
+    assert_eq!(find(&"+-".repeat(200_000)), slow);
+    assert!(find("//").is_err_and(|error| error != NoExpression));
+    assert!(find("/zebra/").is_ok());
+}
+
 /// Without memory for an expression nothing is lost, and it can be asked for again.
 #[test]
 fn no_memory_for_an_expression_is_an_error() {

@@ -25,7 +25,10 @@
 //!
 //! A caller whose pattern ends at a delimiter scans from the left, skips the character
 //! after each `\`, and stops at the first delimiter it comes to, in a class too.  In
-//! `s/a\\/b/` that is the second `/`.  The pattern is what is before it, as it is.
+//! `s/a\\/b/` that is the second `/`.  The pattern is what is before it, as it is.  `ed` and `sed`
+//! do so, since `regexp(6)` wants a `\` before a delimiter in a class.  Addresses as in `sam` don't
+//! end in a class, since `sam(1)` has a question mark written as a member of one.  With the `\`
+//! a pattern means the same in all of them.
 //!
 //! Patterns and texts are bytes that hold UTF-8, and a character is one rune.  A byte
 //! that is no part of a rune is a character of its own, above every rune, which only
@@ -71,6 +74,10 @@
 //!
 //! What is before a match is passed over much faster than that, a few nanoseconds for a
 //! character, when the pattern has at most 256 instructions and case is not folded.
+//!
+//! [`Regexp::find_within`] ends a search that is more work than its caller wants to wait for.  A
+//! character that is passed over so is 1, and one that isn't is at least 8.  Whatever a pattern
+//! was, 100 million took at most 0.2 s on a PC.
 //!
 //! [`Regexp::find_all`] is a search for each match, and each may look at all of the
 //! text that is left, so its time can grow as the square of the text's length: with
@@ -163,7 +170,18 @@ impl Regexp {
     /// The match in `text` that starts at the offset `start`, where a character does,
     /// or after it.
     pub fn find_at(&self, text: &[u8], start: usize) -> Option<Match> {
-        self.machine.borrow_mut().search(&self.program, text, start)
+        self.find_within(text, start, &mut { u64::MAX }).unwrap_or(None)
+    }
+
+    /// Do as [`find_at`](Regexp::find_at), but fail with [`Error::TooSlow`] when that is more than
+    /// `work`, and take from that what was done.
+    pub fn find_within(
+        &self,
+        text: &[u8],
+        start: usize,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
+        self.machine.borrow_mut().search(&self.program, text, start, work)
     }
 
     /// Every match in `text`, each looked for from the end of the last.  An empty one
@@ -197,6 +215,16 @@ impl Backward {
     /// before it.
     pub fn find_before(&self, text: &[u8], end: usize) -> Option<Match> {
         self.0.find_at(text, end)
+    }
+
+    /// Do as [`find_before`](Backward::find_before) within `work`, as [`Regexp::find_within`] does.
+    pub fn find_within(
+        &self,
+        text: &[u8],
+        end: usize,
+        work: &mut u64,
+    ) -> Result<Option<Match>, Error> {
+        self.0.find_within(text, end, work)
     }
 }
 
@@ -261,6 +289,8 @@ pub enum Error {
     TooDeep,
     ProgramTooLarge,
     NoMemory,
+    /// A search was more work than it was given.
+    TooSlow,
 }
 
 impl Error {
@@ -282,6 +312,7 @@ impl Error {
             Error::TooDeep => "parentheses too deep",
             Error::ProgramTooLarge => "pattern too large",
             Error::NoMemory => "out of memory",
+            Error::TooSlow => "search takes too long",
         }
     }
 }

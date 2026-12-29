@@ -54,8 +54,8 @@ struct Disk {
     meddler: Option<(&'static str, &'static [u8])>,
     /// The device that all is on, if it isn't a mount.
     device: Option<u8>,
-    /// How many files were asked for.
-    asked: usize,
+    /// The files that were asked for.
+    asked: Vec<String>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -167,7 +167,7 @@ impl Files for Disk {
     }
 
     fn stat(&mut self, path: &str) -> Result<OwnedStat, Reason> {
-        self.asked += 1;
+        self.asked.push(path.into());
         self.stat_now(path).or_else(|err| {
             if err.is_not_found() {
                 self.finish(path)?;

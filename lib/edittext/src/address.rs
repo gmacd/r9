@@ -23,13 +23,17 @@
 //!   in, which at the start of a line is the one before.
 //! - A search that begins at dot or at a match passes over an empty match right there, so
 //!   that `/^/` goes on from line to line.
-//! - A delimiter in a class doesn't end an expression, so `?[?]?` looks for a question mark.
-//!   The last delimiter may be left out, and the expression goes on to the end of the line then.
+//! - A delimiter in a class doesn't end an expression, as [`delimited`] says.  The last one may be
+//!   left out, and the expression goes on to the end of the line then.
 //! - `.`, `$` and `'` need the `+` before them.  They mean the same after it as alone.
 //! - An address has no blanks but in expressions, and `"re"`, which names a file, is none.
 //!
 //! An [`Address`] is the text it was read from, and that is read again when it is looked for.  So
-//! it needs no memory but for expressions, and none is so long that it can't be used.
+//! it needs no memory but for expressions.
+//!
+//! What it takes to look for one has a limit, as many or large expressions would hold up an
+//! editor for minutes: with all its searches it may go over the text four times, and have
+//! [`WORK`] besides, as [`Regexp::find_within`] counts it.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -38,6 +42,15 @@ use core::ops::Range;
 use regexp::{Backward, Regexp};
 
 use crate::Text;
+
+/// The work for an address, besides that for the length of the text.
+const WORK: u64 = 200_000_000;
+
+/// How often an address may go over all of the text.
+const PASSES: u64 = 4;
+
+/// The work of finding a line or a character.
+const STEP: u64 = 1000;
 
 /// An address that is well formed, though there may be no such place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +222,10 @@ impl<'a> Address<'a> {
 
 /// How long an expression is that `source` begins with and `delimiter` ends, and whether it does.
 /// The expression is what [`regexp`] takes, with each `\` still in it.
+///
+/// A delimiter in a class is part of that, so `?[?]?` looks for a question mark: `sam(1)` wants that
+/// written as a member of a class.  `ed` and `sed` end an expression there, and want a `\` before
+/// it by `regexp(6)`.  With that, as in `?[\?]?`, it means the same here.
 pub fn delimited(source: &[u8], delimiter: u8) -> (usize, bool) {
     let (mut at, mut is_class) = (0, false);
     while let Some(&byte) = source.get(at).filter(|&&byte| byte != b'\n') {
@@ -268,6 +285,8 @@ struct Seeker<'a> {
     dot: Place,
     mark: Option<Range<usize>>,
     patterns: &'a mut Patterns,
+    /// The work that may still be done.
+    work: u64,
 }
 
 impl Text {
@@ -284,7 +303,8 @@ impl Text {
     ) -> Result<Range<usize>, AddressError> {
         let dot = Place::found(self.whole(dot));
         let mark = mark.map(|mark| self.whole(mark));
-        Seeker { text: self, dot, mark, patterns }.find(address)
+        let work = WORK.saturating_add(PASSES.saturating_mul(self.len() as u64));
+        Seeker { text: self, dot, mark, patterns, work }.find(address)
     }
 }
 
@@ -296,6 +316,10 @@ impl Seeker<'_> {
         let mut sign = None;
         let (mut at, mut last) = (0, None);
         while let Some((token, end)) = token(address.source, at, last) {
+            self.work = self
+                .work
+                .checked_sub(STEP)
+                .ok_or(AddressError::Expression(regexp::Error::TooSlow))?;
             if !matches!(token, Token::Simple(_))
                 && let Some(is_back) = sign.take()
             {
@@ -420,13 +444,17 @@ impl Seeker<'_> {
     ) -> Result<Range<usize>, AddressError> {
         let regexp = self.patterns.forward(pattern)?;
         let next = self.text.next(from);
-        let len = self.text.len();
-        let text = self.text.bytes(0..len);
-        let mut found = regexp.find_at(text, from).map(|found| found.range());
+        let text = self.text.bytes(0..self.text.len());
+        let mut find = |from| {
+            let found = regexp.find_within(text, from, &mut self.work)?;
+            Ok::<_, AddressError>(found.map(|found| found.range()))
+        };
+        let mut found = find(from)?;
         if is_found && found == Some(from..from) {
-            found = (next > from).then(|| regexp.find_at(text, next)).flatten().map(|f| f.range());
+            found = if next > from { find(next)? } else { None };
         }
-        found.or_else(|| Some(regexp.find(text)?.range())).ok_or(AddressError::NoMatch)
+        let found = if found.is_some() { found } else { find(0)? };
+        found.ok_or(AddressError::NoMatch)
     }
 
     /// The last match that ends at `to` or before it, or else in the text.
@@ -437,15 +465,18 @@ impl Seeker<'_> {
         is_found: bool,
     ) -> Result<Range<usize>, AddressError> {
         let regexp = self.patterns.backward(pattern)?;
-        let next = self.text.previous(to);
-        let len = self.text.len();
-        let text = self.text.bytes(0..len);
-        let mut found = regexp.find_before(text, to).map(|found| found.range());
+        let previous = self.text.previous(to);
+        let text = self.text.bytes(0..self.text.len());
+        let mut find = |to| {
+            let found = regexp.find_within(text, to, &mut self.work)?;
+            Ok::<_, AddressError>(found.map(|found| found.range()))
+        };
+        let mut found = find(to)?;
         if is_found && found == Some(to..to) {
-            found =
-                (next < to).then(|| regexp.find_before(text, next)).flatten().map(|f| f.range());
+            found = if previous < to { find(previous)? } else { None };
         }
-        found.or_else(|| Some(regexp.find_before(text, len)?.range())).ok_or(AddressError::NoMatch)
+        let found = if found.is_some() { found } else { find(text.len())? };
+        found.ok_or(AddressError::NoMatch)
     }
 }
 
