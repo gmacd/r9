@@ -1,0 +1,4 @@
+#!/bin/rc
+# The first windows, which wsys has this make when the machine starts. A script of this name in
+# $home/bin/rc is taken instead.
+window -r 40 60 900 600

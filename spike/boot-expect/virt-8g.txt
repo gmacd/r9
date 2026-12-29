@@ -22,6 +22,7 @@ memory: self-test ok
 crowd: self-test ok, 4 cpus ran processes
 speed: 4 processes compute for
 init: starting rc
+wsys: /dev/fb: no screen
 selftest: hello
 cat: stdin: bad file descriptor
 heap: ok

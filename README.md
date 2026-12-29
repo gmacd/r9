@@ -60,6 +60,8 @@ R9 can be run using qemu for the various supported architectures:
 | x86-64 (with kvm) | q35               | cargo xtask qemu --arch x86-64 --kvm --verbose           |
 | riscv             | virt              | cargo xtask qemu --arch riscv64 --verbose                |
 
+On aarch64 the machine starts into windows if it has a screen, and its serial console has a shell in any case. With `--no-windows` it starts without them.
+
 ## Running on Real Hardware™️
 
 R9 has been run on the following hardware to a greater or lesser degree:
