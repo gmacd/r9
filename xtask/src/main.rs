@@ -694,9 +694,9 @@ fn build_user(
 
 /// The programs that start the machine, mend a disk that can't be mounted, or run so often that
 /// they are kept in memory.
-const CORE: [&str; 19] = [
-    "bind", "cat", "cp", "diskfs", "echo", "init", "kill", "ls", "mkdir", "mount", "prep", "ps",
-    "ramfs", "rc", "rm", "test", "unmount", "usbd", "window",
+const CORE: [&str; 20] = [
+    "bind", "cat", "cp", "diskfs", "echo", "init", "kill", "ls", "mc", "mkdir", "mount", "prep",
+    "ps", "ramfs", "rc", "rm", "test", "unmount", "usbd", "window",
 ];
 
 /// The directory for the files that go on the disk.

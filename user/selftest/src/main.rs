@@ -996,7 +996,7 @@ fn check_dev_lists_its_files() {
     }
 }
 
-/// Reading `/` lists the root's ten directories, in the root's order.
+/// Reading `/` lists the root's directories, in the root's order.
 fn check_root_lists_its_directories() {
     let root = match libr9::open("/", libr9::OREAD) {
         Some(fd) => fd,

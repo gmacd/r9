@@ -196,7 +196,9 @@ fn add_disk() {
         let len = File::open(path, libr9::OREAD).and_then(|file| file.read(&mut text));
         len.ok().map(|len| (len, text))
     });
-    if ours.is_some() && ours != disks {
+    if ours.is_some() && disks.is_none() {
+        libr9::eprintln!("init: the disk has none of the other programs");
+    } else if ours.is_some() && ours != disks {
         libr9::eprintln!("init: the programs on the disk are of another build");
     }
 }
@@ -305,8 +307,9 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
 /// of disks are only waited for, unless `is_late`.
 fn end_all(is_late: bool) -> Result<bool, Error> {
     let _ = libr9::path_unmount(None, "/tmp");
-    for (new, old) in DISK_BINDS {
-        let _ = libr9::path_unmount(Some(new), old);
+    // By the place alone: the disk's directory may have another name by now, or be gone.
+    for (_, old) in DISK_BINDS {
+        let _ = libr9::path_unmount(None, old);
     }
     let _ = libr9::path_unmount(None, DISK);
     for posted in Dir::open("/srv")?.read_all()? {
