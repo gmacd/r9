@@ -192,6 +192,10 @@ fn check_deleted() {
     }
 }
 
+/// How long a process that got a note is given to end.  With too little a check is weaker, but
+/// doesn't fail.
+const ENDING_MS: u64 = 50;
+
 /// When the server and the one that shows the frames are killed before either can end the
 /// others, the screen is free at once, and the mouse and the keyboard with their next event.
 fn check_both_killed() {
@@ -212,7 +216,8 @@ fn check_both_killed() {
         }
         expect(wait_until(|| !processes().iter().any(|pid| ours[..2].contains(pid))), "a kill");
         expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
-        is_done = !processes().is_empty();
+        libr9::sleep(ENDING_MS);
+        is_done = processes() == ours[2..];
         write_file("/dev/mousein", b"A 5 5 0");
         write_file("/dev/mousein", b"A 6 6 0");
         expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
