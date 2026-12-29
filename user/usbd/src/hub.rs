@@ -56,7 +56,6 @@ pub fn all() -> Result<Vec<String>, Error> {
 }
 
 /// What is known of a port.
-#[derive(Clone, Copy)]
 struct Port {
     /// How often what is there has failed in a row.
     failures: u32,
@@ -65,17 +64,26 @@ struct Port {
     /// When the last reset was over, and when the next try is due, if there is to be one.
     tried_at: i64,
     retry_at: Option<i64>,
+    /// The error that was reported last, since it began to fail.
+    told: String,
 }
 
 impl Port {
     /// A port that nothing was tried at.
-    const NEW: Port = Port { failures: 0, is_up: false, tried_at: -LONG_ENOUGH_NS, retry_at: None };
+    const NEW: Port = Port {
+        failures: 0,
+        is_up: false,
+        tried_at: -LONG_ENOUGH_NS,
+        retry_at: None,
+        told: String::new(),
+    };
 
-    /// Note at the time `now` that the device has failed, and when it is tried again.  Returns
-    /// whether to report it.
-    fn fail(&mut self, now: i64) -> bool {
+    /// Note at the time `now` that the device has failed with `err`, and when it is tried again.
+    /// Returns whether to report it, which is so after some failures and if it is no repeat.
+    fn fail(&mut self, now: i64, err: &str) -> bool {
         if now - self.tried_at > LONG_ENOUGH_NS {
             self.failures = 0;
+            self.told.clear();
         }
         self.failures += 1;
         self.is_up = false;
@@ -84,7 +92,11 @@ impl Port {
             Some(more) => (SLOW_PAUSE_NS * (i64::from(more) + 1)).min(SLOW_PAUSE_MAX_NS),
         };
         self.retry_at = Some(now + pause);
-        self.failures == FAILURES_MAX
+        let is_news = self.failures >= FAILURES_MAX && self.told != err;
+        if is_news {
+            self.told = err.into();
+        }
+        is_news
     }
 }
 
@@ -98,7 +110,7 @@ pub fn watch(name: &str) -> Result<(), Error> {
     let descriptor = hub.ask(Setup::hub_descriptor(DESCRIPTOR_LEN))?;
     let count = HubDescriptor::parse(&descriptor).map_err(|_| "bad hub descriptor")?.ports;
     let events = File::open(&format!("{USB}/{name}.1/data"), libr9::OREAD)?;
-    let mut ports = [Port::NEW; 256];
+    let mut ports = [const { Port::NEW }; 256];
     loop {
         let next = ports.iter().filter_map(|port| port.retry_at).min();
         input::set_alarm(next.map(|at| ((at - libr9::nsec()) / NS_PER_MS).max(1) as u64));
@@ -139,7 +151,7 @@ pub fn watch(name: &str) -> Result<(), Error> {
                 let _ = Device::tell(device, "detach");
             }
             if let Some(err) = err {
-                if port.fail(now) {
+                if port.fail(now, err) {
                     report(err.into());
                 } else if port.failures < FAILURES_MAX {
                     libr9::eprintln!("usbd: {name} port {number}: {err}, so it is reset");
@@ -152,15 +164,14 @@ pub fn watch(name: &str) -> Result<(), Error> {
             if !settle(&hub, number)? {
                 continue;
             }
-            let is_told = port.failures >= FAILURES_MAX;
             let result = attach(&hub, number).and_then(|device| match device {
-                Some(device) => start(&hub, &events, own_pid, &device, is_told),
+                Some(device) => start(&hub, &events, own_pid, &device, &port.told),
                 None => Ok(()),
             });
             (port.is_up, port.tried_at) = (true, libr9::nsec());
             match result {
                 Err(err) if err == IN_USE => libr9::report(&format!("{name} port {number}"), err),
-                Err(err) if port.fail(port.tried_at) => report(err),
+                Err(err) if port.fail(port.tried_at, err.as_str()) => report(err),
                 _ => {}
             }
         }
@@ -267,24 +278,18 @@ fn address(hub: &Device, port: u8) -> Result<(), Error> {
 }
 
 /// Start the process that drives `device`, if it is still there.  It has none of the hub's files,
-/// so that a later `usbd` can open them once the hub's own process, `hub_pid`, has ended.  It
-/// prints nothing if what is wrong with the device `is_told` already.
-fn start(
-    hub: &Device,
-    events: &File,
-    hub_pid: u64,
-    device: &str,
-    is_told: bool,
-) -> Result<(), Error> {
+/// so that a later `usbd` can open them once the hub's own process, `hub_pid`, has ended.
+/// The error that was reported last is `told`.
+fn start(hub: &Device, events: &File, hub_pid: u64, device: &str, told: &str) -> Result<(), Error> {
     let driver = libr9::RFPROC | libr9::RFFDG | libr9::RFNOWAIT;
     if let Forked::Child = libr9::fork(driver)? {
         for fd in hub.fds().into_iter().chain([events.fd()]) {
             let _ = libr9::close(fd);
         }
-        if is_told {
-            let _ = File::open("#c/null", libr9::OWRITE).and_then(|null| null.dup_to(2));
-        }
-        let result = input::drive(device).or_else(|err| have_reset(device, hub_pid, err));
+        let result = input::drive(device, told).or_else(|err| match err {
+            err if err == input::BAD_DESCRIPTOR => Err(err),
+            err => have_reset(device, hub_pid, err),
+        });
         match result {
             Err(err) if !Device::is_gone(device) => libr9::fail(device, err),
             _ => libr9::exits(""),
