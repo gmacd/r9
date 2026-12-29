@@ -1,0 +1,306 @@
+//! What waits at the consoles of the windows, and what the programs there have asked for.
+//! The text itself is in each window's [`Terminal`](wintext::Terminal).
+//!
+//! What a program prints is in the text at once.  Once a window was given more than
+//! [`FRAME_TEXT`] since the last frame, the reply to a write waits for the next, so a program
+//! that prints without end gets no further than the screen does, and leaves time for input.
+//!
+//! A process has one request at a time, so the kernel's 64 processes, all at consoles, stay below
+//! [`WAITING_MAX`].  Only a client that is no mount of this kernel gets there.  More of its writes
+//! are answered at once then, and more of its reads fail.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use input::ERR_SMALL;
+use ninep::msg::R;
+use wintext::Note;
+
+use crate::Memory;
+use crate::desk::{Desk, ERR_GONE};
+use crate::inputs::ERR_CLOSED;
+use crate::server::put;
+
+/// The most reads and writes of `cons` that wait, in all windows together.  With what
+/// else can wait they leave room in the 256 requests that the
+/// kernel can have unanswered.
+pub(crate) const WAITING_MAX: usize = 128;
+
+/// The bytes that a window takes for a frame before a write waits.
+pub(crate) const FRAME_TEXT: usize = 16 * 1024;
+
+/// The most notes that wait to be sent.  Any more are dropped.
+const NOTES_MAX: usize = 32;
+
+/// Room for a note and a pid, as a read gives them.
+const NOTE_LEN: usize = 32;
+
+const ERR_MESSAGE: &str = "bad console control message";
+const ERR_NOPID: &str = "notegroup needs a pid in a window";
+const ERR_READS: &str = "too many reads of consoles wait";
+const ERR_READER: &str = "file in use";
+
+/// A read whose reply waits.
+struct Read {
+    tag: u16,
+    fid: u32,
+    count: usize,
+}
+
+/// A write that was done, and whose reply waits.
+struct Write {
+    tag: u16,
+    count: u32,
+}
+
+#[derive(Default)]
+struct Console {
+    /// The process whose note group gets the notes of the keys.
+    group: Option<u64>,
+    /// The fids of `consctl` that hold it raw.
+    raw: Vec<u32>,
+    reads: VecDeque<Read>,
+    writes: Vec<Write>,
+    /// The bytes written since the last frame.
+    taken: usize,
+}
+
+impl Console {
+    fn answer_writes(&mut self, out: &mut Vec<u8>) {
+        for Write { tag, count } in self.writes.drain(..) {
+            put(tag, &R::Write { count }, out);
+        }
+    }
+
+    fn fail_reads(&mut self, name: &str, is_one: impl Fn(&Read) -> bool, out: &mut Vec<u8>) {
+        self.reads.retain(|read| {
+            let is_kept = !is_one(read);
+            if !is_kept {
+                put(read.tag, &R::Error { name }, out);
+            }
+            is_kept
+        });
+    }
+}
+
+/// The consoles of all windows.
+#[derive(Default)]
+pub(crate) struct Consoles {
+    windows: BTreeMap<u32, Console>,
+    /// The notes to send, each to the group of a process.
+    notes: VecDeque<(u64, Note)>,
+    /// The tag of the read of `notes`, when it waits.
+    sender: Option<u16>,
+}
+
+impl Consoles {
+    pub fn add(&mut self, window: u32) {
+        self.windows.insert(window, Console::default());
+    }
+
+    /// Forget `window`, and answer all that waits there.
+    pub fn remove(&mut self, window: u32, out: &mut Vec<u8>) {
+        if let Some(mut console) = self.windows.remove(&window) {
+            console.answer_writes(out);
+            console.fail_reads(ERR_GONE, |_| true, out);
+        }
+    }
+
+    fn console(&mut self, window: u32) -> Result<&mut Console, &'static str> {
+        self.windows.get_mut(&window).ok_or(ERR_GONE)
+    }
+
+    /// The `fid` of `cons` or `consctl` is closed: its reads fail, and it holds nothing raw.
+    pub fn close<M: Memory>(
+        &mut self,
+        window: u32,
+        fid: u32,
+        desk: &mut Desk<M>,
+        out: &mut Vec<u8>,
+    ) {
+        if let Ok(console) = self.console(window) {
+            console.fail_reads(ERR_CLOSED, |read| read.fid == fid, out);
+            let _ = console.set_raw(window, fid, false, desk);
+        }
+    }
+
+    /// The number of reads and writes that wait.
+    fn waiting(&self) -> usize {
+        self.windows.values().map(|console| console.reads.len() + console.writes.len()).sum()
+    }
+
+    /// Have a read of up to `count` bytes, which is not 0, wait for
+    /// [`answer`](Consoles::answer), which comes after each request.
+    pub fn read(
+        &mut self,
+        window: u32,
+        tag: u16,
+        fid: u32,
+        count: usize,
+    ) -> Result<(), &'static str> {
+        let is_full = self.waiting() >= WAITING_MAX;
+        let console = self.console(window)?;
+        if is_full {
+            return Err(ERR_READS);
+        }
+        console.reads.push_back(Read { tag, fid, count });
+        Ok(())
+    }
+
+    /// Print `data`, and return whether the write is to be answered now.
+    pub fn write<M: Memory>(
+        &mut self,
+        window: u32,
+        tag: u16,
+        data: &[u8],
+        desk: &mut Desk<M>,
+    ) -> Result<bool, &'static str> {
+        let is_full = self.waiting() >= WAITING_MAX;
+        let console = self.console(window)?;
+        desk.change_terminal(window, |terminal| terminal.write(data))?;
+        console.taken = console.taken.saturating_add(data.len());
+        if console.taken <= FRAME_TEXT || is_full {
+            return Ok(true);
+        }
+        console.writes.push(Write { tag, count: data.len() as u32 });
+        Ok(false)
+    }
+
+    /// Do what `message` to `consctl`, open as `fid`, asks.
+    pub fn control<M: Memory>(
+        &mut self,
+        window: u32,
+        fid: u32,
+        message: &str,
+        desk: &mut Desk<M>,
+    ) -> Result<(), &'static str> {
+        let console = self.console(window)?;
+        match message.trim_ascii() {
+            "rawon" => console.set_raw(window, fid, true, desk),
+            "rawoff" => console.set_raw(window, fid, false, desk),
+            "notegroup" => Err(ERR_NOPID),
+            message => {
+                let pid = message.strip_prefix("notegroup ").ok_or(ERR_MESSAGE)?.trim_ascii();
+                let is_number = pid.bytes().all(|b| b.is_ascii_digit());
+                let pid = pid.parse().ok().filter(|_| is_number);
+                console.group = Some(pid.ok_or(ERR_MESSAGE)?);
+                Ok(())
+            }
+        }
+    }
+
+    /// Do what the character `key`, typed in `window`, does.
+    pub fn type_key<M: Memory>(&mut self, window: u32, key: char, desk: &mut Desk<M>) {
+        if let Ok(Some(note)) = desk.change_terminal(window, |terminal| terminal.type_key(key)) {
+            self.send(window, note);
+        }
+    }
+
+    /// Have `note` sent to the group that asked for the notes of `window`, if one did.
+    pub fn send(&mut self, window: u32, note: Note) {
+        if let Some(pid) = self.windows.get(&window).and_then(|console| console.group)
+            && self.notes.len() < NOTES_MAX
+            && !self.notes.contains(&(pid, note))
+        {
+            self.notes.push_back((pid, note));
+        }
+    }
+
+    /// Have the read with `tag` of `notes`, which one at a time can, wait for one.
+    pub fn read_note(&mut self, tag: u16, count: usize) -> Result<(), &'static str> {
+        if self.sender.is_some() {
+            return Err(ERR_READER);
+        }
+        if count < NOTE_LEN {
+            return Err(ERR_SMALL);
+        }
+        self.sender = Some(tag);
+        Ok(())
+    }
+
+    /// Reply to the reads that there is something for now.
+    pub fn answer<M: Memory>(&mut self, desk: &mut Desk<M>, out: &mut Vec<u8>) {
+        for (&window, console) in &mut self.windows {
+            let Ok(terminal) = desk.terminal(window) else { continue };
+            while terminal.is_ready()
+                && let Some(read) = console.reads.pop_front()
+            {
+                let mut data = vec![0; read.count];
+                let len = terminal.take(&mut data).unwrap_or(0);
+                put(read.tag, &R::Read { data: &data[..len] }, out);
+            }
+        }
+        if let Some(tag) = self.sender
+            && let Some((pid, note)) = self.notes.pop_front()
+        {
+            let note = match note {
+                Note::Interrupt => "interrupt",
+                Note::Hangup => "hangup",
+            };
+            put(tag, &R::Read { data: format!("{note} {pid}").as_bytes() }, out);
+            self.sender = None;
+        }
+    }
+
+    /// Whether a write waits for a frame.
+    pub fn is_due(&self) -> bool {
+        self.windows.values().any(|console| !console.writes.is_empty())
+    }
+
+    /// A frame has all that was written: go on with the writes that waited for it.
+    pub fn go_on(&mut self, out: &mut Vec<u8>) {
+        for console in self.windows.values_mut() {
+            console.taken = 0;
+            console.answer_writes(out);
+        }
+    }
+
+    /// Forget the request `tag`, if it waits.  A read has taken nothing.  A write was done, so
+    /// it is answered as such.
+    pub fn flush(&mut self, tag: u16, out: &mut Vec<u8>) {
+        self.sender = self.sender.filter(|&sender| sender != tag);
+        for console in self.windows.values_mut() {
+            console.reads.retain(|read| read.tag != tag);
+            if let Some(at) = console.writes.iter().position(|write| write.tag == tag) {
+                let Write { count, .. } = console.writes.remove(at);
+                put(tag, &R::Write { count }, out);
+            }
+        }
+    }
+
+    /// Forget all requests.
+    pub fn forget_requests(&mut self) {
+        self.sender = None;
+        for console in self.windows.values_mut() {
+            console.reads.clear();
+            console.writes.clear();
+        }
+    }
+}
+
+impl Console {
+    /// Have `fid` hold the terminal of `window` raw, or no more, as `is_raw` says.
+    fn set_raw<M: Memory>(
+        &mut self,
+        window: u32,
+        fid: u32,
+        is_raw: bool,
+        desk: &mut Desk<M>,
+    ) -> Result<(), &'static str> {
+        let terminal = desk.terminal(window)?;
+        match self.raw.iter().position(|&holder| holder == fid) {
+            None if is_raw => {
+                self.raw.push(fid);
+                terminal.hold_raw();
+            }
+            Some(at) if !is_raw => {
+                self.raw.swap_remove(at);
+                terminal.end_raw();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

@@ -1,5 +1,6 @@
 //! Images of `diskfs` file systems: `mkfs` makes one, and `fsck` looks one over.  The file system
-//! is in the first partition of an image that has a table, and else it is all of the image.  An
+//! is in the partition `fs` of an image that has a table, or in the first if none is called that,
+//! and else it is all of the image.  [`card`] makes an image that a machine starts from.  An
 //! image has sectors of 512 bytes: the table of a disk with larger ones is not found.
 
 use std::{
@@ -12,13 +13,21 @@ use std::{
 };
 
 use diskfs::{BLOCK, Block, By, Device, Finding, Fs, Id, ROOT, Summary};
-use disktable::Table;
+use disktable::{Partition, Table};
 use ninep::{DMDIR, Stat};
 
-use crate::Result;
+use crate::{Result, fat};
 
 /// The user and group of the files `mkfs` makes.
 const OWNER: &str = "none";
+
+/// The partitions of a disk that a machine starts from: the firmware's, and r9's.
+const BOOT: &str = "boot";
+const FS: &str = "fs";
+
+/// The sectors of [`BOOT`], from a mebibyte into the disk on, where other systems put a first
+/// partition too.
+const BOOT_SECTORS: std::ops::Range<u32> = 2048..2048 + (64 << 11);
 
 /// The blocks of the file system in an image file, the first of which is the image's `first`.
 /// A write is on the host's disk only after a sync.
@@ -49,12 +58,13 @@ pub fn blocks(start: &[u8], len: u64) -> Result<Range<u64>> {
     const PER_BLOCK: u64 = (BLOCK / disktable::SECTOR_LEN) as u64;
     let sector = start.get(disktable::SECTOR_LEN..2 * disktable::SECTOR_LEN).unwrap_or(&[]);
     let table = Table::decode(sector, len / disktable::SECTOR_LEN as u64)?;
-    match table.partitions() {
-        [] => Ok(0..len / BLOCK as u64),
-        [first, ..] if first.start.is_multiple_of(PER_BLOCK) => {
-            Ok(first.start / PER_BLOCK..first.end / PER_BLOCK)
+    let partitions = table.partitions();
+    match partitions.iter().find(|part| part.name == FS).or(partitions.first()) {
+        None => Ok(0..len / BLOCK as u64),
+        Some(part) if part.start.is_multiple_of(PER_BLOCK) => {
+            Ok(part.start / PER_BLOCK..part.end / PER_BLOCK)
         }
-        _ => Err("the first partition does not start at a block".into()),
+        Some(part) => Err(format!("the partition {} does not start at a block", part.name).into()),
     }
 }
 
@@ -90,7 +100,8 @@ fn parse_size(text: &str) -> Result<u64> {
 
 /// Make the file `image` a file system of `size` bytes, with a copy of what is in `dir` if
 /// that is given, and say what was made.  With `part` it is in a partition of that name, which
-/// is all of the image but its first block.  When it fails there is no `image`.
+/// is all of the image but its first block.  When it fails after it has begun to write there is no
+/// `image`.
 pub fn mkfs(image: &Path, size: &str, dir: Option<&Path>, part: Option<&str>) -> Result<String> {
     let size = parse_size(size)?;
     if image.exists() && !image.is_file() {
@@ -132,6 +143,71 @@ fn fill_image(file: File, size: u64, dir: Option<&Path>, part: Option<&str>) -> 
         table.append(part, None)?;
         file.write_all_at(&table.encode()?, disktable::SECTOR * disktable::SECTOR_LEN as u64)?;
     }
+    fill(file, dir)
+}
+
+/// The sectors of a [`card`] of `size` bytes, unless it can't be made in the file `image` from
+/// `dir`.
+pub fn card_sectors(image: &Path, size: &str, dir: &Path) -> Result<u32> {
+    const LEAST: u32 = BOOT_SECTORS.end + (1 << 11);
+    let sectors = parse_size(size)? / disktable::SECTOR_LEN as u64;
+    let sectors = u32::try_from(sectors).map_err(|_| format!("size is over 2 TiB: {size}"))?;
+    if sectors < LEAST {
+        return Err(format!("size is less than {} MiB: {size}", LEAST >> 11).into());
+    }
+    if image.exists() && !image.is_file() {
+        return Err(format!("{}: not a file", image.display()).into());
+    }
+    if dir.is_dir() && is_in(image, dir)? {
+        return Err(format!("{}: is in {}", image.display(), dir.display()).into());
+    }
+    Ok(sectors)
+}
+
+/// Make the file `image` a disk of `size` bytes that a machine starts from: `boot` are the files
+/// of its firmware, and the file system has a copy of what is in `dir`.  When it fails after it
+/// has begun to write there is no `image`.
+pub fn card(image: &Path, size: &str, boot: &[(&str, &[u8])], dir: &Path) -> Result<String> {
+    let sectors = card_sectors(image, size, dir)?;
+    let start = u64::from(BOOT_SECTORS.start);
+    let mut table = Table::new(u64::from(sectors));
+    table.add(Partition { name: BOOT, start, end: u64::from(BOOT_SECTORS.end) })?;
+    table.append(FS, None)?;
+    let firmware = fat::format(BOOT_SECTORS.len() as u32, BOOT_SECTORS.start, boot)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(image)?;
+    let write = |file: File| {
+        file.set_len(u64::from(sectors) * disktable::SECTOR_LEN as u64)?;
+        file.write_all_at(&boot_record(sectors), 0)?;
+        file.write_all_at(&table.encode()?, disktable::SECTOR * disktable::SECTOR_LEN as u64)?;
+        file.write_all_at(&firmware, start * disktable::SECTOR_LEN as u64)?;
+        fill(file, Some(dir))
+    };
+    let made = write(file);
+    if made.is_err() {
+        let _ = fs::remove_file(image);
+    }
+    Ok(format!("{}: {}", image.display(), made?))
+}
+
+/// The first sector of a disk of `sectors`, whose partitions are [`BOOT`] and one with all that is
+/// after it, so that other systems see that it is taken.
+fn boot_record(sectors: u32) -> [u8; disktable::SECTOR_LEN] {
+    const FAT32: u8 = 0x0c;
+    const NO_FS: u8 = 0xda;
+    let mut out = [0; disktable::SECTOR_LEN];
+    let parts = [(FAT32, BOOT_SECTORS), (NO_FS, BOOT_SECTORS.end..sectors)];
+    for (entry, (kind, range)) in out[446..].chunks_mut(16).zip(parts) {
+        // The places by cylinder say that they can't say it.
+        entry[1..8].copy_from_slice(&[0xfe, 0xff, 0xff, kind, 0xfe, 0xff, 0xff]);
+        entry[8..12].copy_from_slice(&range.start.to_le_bytes());
+        entry[12..16].copy_from_slice(&(range.end - range.start).to_le_bytes());
+    }
+    out[510..].copy_from_slice(&[0x55, 0xaa]);
+    out
+}
+
+/// Make the file system of the image `file`, with a copy of what is in `dir`.
+fn fill(file: File, dir: Option<&Path>) -> Result<String> {
     let mut disk = Image::new(file)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let layout = diskfs::format(&mut disk, By { uid: OWNER, time: seconds(now as i64) })?;

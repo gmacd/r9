@@ -1,7 +1,8 @@
 //! What the machine's mouse and keyboard do, given to the windows.
 //!
 //! The keys are those of the current window.  When another becomes the current one, the
-//! last is told that no key is down, and the new one which are.
+//! last is told that no key is down, and the new one which are.  The characters for a window
+//! where no program reads them are its console's.
 //!
 //! While no button is down the mouse is the current window's, where that is the highest
 //! under it and shows its picture.  From a press to the last release it stays with the
@@ -18,7 +19,7 @@ use crate::area::Rect;
 use crate::desk::ERR_GONE;
 
 const ERR_READING: &str = "a read of the file waits already";
-const ERR_CLOSED: &str = "file was closed";
+pub(crate) const ERR_CLOSED: &str = "file was closed";
 
 /// The file that a program reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,8 +149,18 @@ impl Inputs {
         }
     }
 
+    /// The window that has the mouse, if no program there reads it.
+    pub fn unread_mouse(&self) -> Option<u32> {
+        self.holder.filter(|id| self.windows.get(id).is_some_and(|q| !q.mouse.is_open()))
+    }
+
     /// Do what `messages` of the keyboard say, all of them or, when one is wrong, none.
-    pub fn press(&mut self, messages: &[u8]) -> Result<(), &'static str> {
+    /// `type_key` gets the characters for a window where no program reads the keyboard.
+    pub fn press(
+        &mut self,
+        messages: &[u8],
+        mut type_key: impl FnMut(u32, char),
+    ) -> Result<(), &'static str> {
         let mut left = Key::parse(messages)?.1;
         while !left.is_empty() {
             left = Key::parse(left)?.1;
@@ -162,8 +173,11 @@ impl Inputs {
                 self.keys.clear();
                 self.keys.push_str(keys);
             }
-            if let Some(queues) = self.current.and_then(|id| self.windows.get_mut(&id)) {
-                queues.keyboard.write(key);
+            if let Some(id) = self.current
+                && let Some(queues) = self.windows.get_mut(&id)
+                && let Some(typed) = queues.keyboard.write(key)
+            {
+                type_key(id, typed);
             }
         }
         Ok(())

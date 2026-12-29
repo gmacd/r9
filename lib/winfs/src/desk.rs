@@ -1,7 +1,10 @@
 //! The windows, from the lowest to the highest, and the picture of them.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use wintext::Terminal;
 
 use crate::area::{Damage, Rect};
 use crate::cursor::Shape;
@@ -62,8 +65,12 @@ pub(crate) struct Window<P> {
     pub area: Rect,
     pub label: String,
     pub is_hidden: bool,
-    /// It has no border and no title, and is above all that are not one.
+    /// It has no border and no title, is above all that are not one, and shows no text: it is
+    /// black until a program draws.
     pub is_popup: bool,
+    terminal: Box<Terminal>,
+    /// A program draws, so its pictures are to be seen and not the text.
+    is_drawn: bool,
     pub pictures: P,
     /// The picture that is shown, 0 or 1, and whether `fb` is the other one.
     shown: usize,
@@ -86,6 +93,11 @@ impl<P: Pictures> Window<P> {
 
     fn start_of(&self, picture: usize) -> usize {
         picture * self.picture_len().next_multiple_of(PAGE)
+    }
+
+    /// Whether the text is to be seen.
+    fn shows_text(&self) -> bool {
+        !self.is_drawn && !self.is_popup
     }
 
     /// All that the window covers.
@@ -117,10 +129,16 @@ impl<P: Pictures> Window<P> {
                 continue;
             }
             row[part.left as usize..inside.left as usize].fill(frame);
-            let at = (y - self.area.top) as usize * self.pitch()
-                + (inside.left - self.area.left) as usize * PIXEL_LEN;
+            let (x, down) = (inside.left - self.area.left, y - self.area.top);
             let to = &mut row[inside.left as usize..inside.right as usize];
-            self.pictures.pixels(self.start_of(self.shown) + at, to);
+            if self.is_drawn {
+                let at = down as usize * self.pitch() + x as usize * PIXEL_LEN;
+                self.pictures.pixels(self.start_of(self.shown) + at, to);
+            } else if self.is_popup {
+                to.fill(wintext::PAPER);
+            } else {
+                self.terminal.pixels(x as usize, down as usize, to);
+            }
             row[inside.right as usize..part.right as usize].fill(frame);
         }
     }
@@ -232,7 +250,7 @@ impl<M: Memory> Desk<M> {
         Ok(&mut self.windows[at])
     }
 
-    /// Make the window `label`, all black, the highest and the current one, at `area` or a
+    /// Make the window `label`, without text, the highest and the current one, at `area` or a
     /// place of its own, and return its number.
     pub fn make(&mut self, area: Option<Rect>, label: &str) -> Result<u32, &'static str> {
         if self.count() == WINDOWS_MAX {
@@ -279,6 +297,7 @@ impl<M: Memory> Desk<M> {
             return Err(ERR_AREA);
         }
         let pictures = self.new_pictures(area)?;
+        let terminal = Terminal::new(area.width() as usize, area.height() as usize);
         self.last_id += 1;
         let window = Window {
             id: self.last_id,
@@ -286,6 +305,8 @@ impl<M: Memory> Desk<M> {
             label: label.into(),
             is_hidden: false,
             is_popup,
+            terminal: Box::new(terminal),
+            is_drawn: false,
             pictures,
             shown: 0,
             double: false,
@@ -405,6 +426,48 @@ impl<M: Memory> Desk<M> {
         Ok(())
     }
 
+    /// Have the pictures of the window `id` be seen, or its text.
+    pub fn set_drawn(&mut self, id: u32, is_drawn: bool) -> Result<(), &'static str> {
+        self.window_mut(id)?.is_drawn = is_drawn;
+        self.damage_inside(id, None)
+    }
+
+    /// The terminal of the window `id`, for what changes nothing that is to be seen.
+    pub fn terminal(&mut self, id: u32) -> Result<&mut Terminal, &'static str> {
+        Ok(&mut self.window_mut(id)?.terminal)
+    }
+
+    /// Do `change` to the terminal of the window `id`, and draw what it changed.
+    pub fn change_terminal<X>(
+        &mut self,
+        id: u32,
+        change: impl FnOnce(&mut Terminal) -> X,
+    ) -> Result<X, &'static str> {
+        let window = self.window_mut(id)?;
+        let done = change(&mut window.terminal);
+        let whole = Rect::new(0, 0, window.area.width(), window.area.height());
+        if let Some(cells) = window.terminal.take_change()
+            && window.shows_text()
+        {
+            let part = Rect {
+                left: (cells.columns.start * font::WIDTH) as i32,
+                top: (cells.rows.start * font::HEIGHT) as i32,
+                right: (cells.columns.end * font::WIDTH) as i32,
+                bottom: (cells.rows.end * font::HEIGHT) as i32,
+            };
+            self.damage_inside(id, Some(part.and(&whole)))?;
+        }
+        Ok(done)
+    }
+
+    /// Move the view of the text of the window `id` by `rows`, if the text is to be seen.
+    pub fn scroll(&mut self, id: u32, rows: isize) -> Result<(), &'static str> {
+        if !self.window(id)?.shows_text() {
+            return Ok(());
+        }
+        self.change_terminal(id, |terminal| terminal.scroll(rows))
+    }
+
     /// Have `fb` be the hidden picture of the window `id`, or again the one shown.
     pub fn set_double(&mut self, id: u32, double: bool) -> Result<(), &'static str> {
         let window = self.window_mut(id)?;
@@ -423,7 +486,7 @@ impl<M: Memory> Desk<M> {
             return Err(ERR_NOHIDDEN);
         }
         window.shown = 1 - window.shown;
-        self.damage_picture(id, part)
+        self.damage_inside(id, part)
     }
 
     /// Write to `fb` of the window `id`, which `offset` is in, and return the bytes that
@@ -445,12 +508,12 @@ impl<M: Memory> Desk<M> {
             part.left = (offset % pitch / PIXEL_LEN) as i32;
             part.right = ((offset + len - 1) % pitch / PIXEL_LEN + 1) as i32;
         }
-        self.damage_picture(id, Some(part))?;
+        self.damage_inside(id, Some(part))?;
         Ok(len)
     }
 
-    /// Have `part` of the window `id` drawn again, or all its picture.
-    fn damage_picture(&mut self, id: u32, part: Option<Rect>) -> Result<(), &'static str> {
+    /// Have `part` of what is inside the window `id` drawn again, or all of it.
+    fn damage_inside(&mut self, id: u32, part: Option<Rect>) -> Result<(), &'static str> {
         let window = self.window(id)?;
         let area = window.area;
         if !window.is_hidden {

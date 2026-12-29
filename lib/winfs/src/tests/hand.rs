@@ -1,5 +1,6 @@
 //! What the mouse does for popups, questions, scripts and borders.
 
+use super::consoles::{NOTES, with_notes};
 use super::*;
 use crate::hand::KEEP_MS;
 
@@ -267,7 +268,7 @@ fn a_popup_stays_above_and_never_has_the_keys() {
     client.press("ca|");
     assert_eq!(client.drain(second_kbd), ["ca|"]);
     client.frame();
-    assert_eq!(client.pixel(22, 32), 0, "it is not the highest");
+    assert_eq!(client.pixel(22, 32), PAPER, "it is not the highest");
     assert_eq!(client.pixel(11, 28), 0xff70_7880);
     for command in ["move 0 0", "top", "bottom", "current", "hide", "unhide", "x", ""] {
         let refused = client.put(popup, "wctl", command);
@@ -480,6 +481,75 @@ fn a_question_waits_for_the_popup_to_go() {
     client.frame();
     assert_eq!(client.pixel(100, 90), 0xffff_ffff, "there is no cross");
     assert_eq!(drag(&mut client, &[(10, 10, 4), (29, 29, 0)]), [say(7, "10 10 20 20\n")]);
+}
+
+#[test]
+fn a_popup_shows_only_what_its_program_draws() {
+    let mut client = Client::new();
+    client.point(100, 90, 0);
+    let root = client.attach("new -m -r 0 0 40 40").unwrap();
+    let cons = client.open(root, "cons", ORDWR).unwrap();
+    let expect_all = |client: &mut Client, color: u32| {
+        client.point(0, 119, 0);
+        client.frame();
+        client.say_shown();
+        for (x, y) in (80..120).flat_map(|x| (70..110).map(move |y| (x, y))) {
+            assert_eq!(client.pixel(x, y), color, "at {x}, {y}");
+        }
+    };
+    expect_all(&mut client, PAPER);
+    client.write(cons, "words\nand more").unwrap();
+    assert!(!client.frame(), "text that is not to be seen has a frame");
+    expect_all(&mut client, PAPER);
+    let fb = client.open(root, "fb", OWRITE).unwrap();
+    let picture = [0x10, 0x20, 0x30, 0xff].repeat(40 * 40);
+    client.call(&T::Write { fid: fb, offset: 0, data: &picture }).unwrap();
+    expect_all(&mut client, 0xff30_2010);
+    client.clunk(fb);
+    expect_all(&mut client, PAPER);
+}
+
+#[test]
+fn a_press_beside_a_popup_hangs_up_on_its_program() {
+    for is_deleted in [true, false] {
+        let mut client = with_notes();
+        let all = client.attach("").unwrap();
+        let root = client.attach("new -m -r 0 0 20 20").unwrap();
+        client.put(root, "consctl", "notegroup 41").unwrap();
+        if is_deleted {
+            client.put(all, "1/wctl", "delete").unwrap();
+        } else {
+            drag(&mut client, &[(5, 5, 1), (5, 5, 0)]);
+        }
+        assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
+        assert_eq!(client.open(root, "wctl", OREAD).unwrap_err(), "window is gone");
+    }
+}
+
+/// What the wheel does while a popup, a question or a border has the mouse is not for the text.
+#[test]
+fn the_wheel_moves_no_text_while_the_mouse_is_used() {
+    for what in ["popup", "sweep", "border", "nothing"] {
+        let mut client = with_starter();
+        let root = client.attach("new -r 10 30 100 60").unwrap();
+        let cons = client.open(root, "cons", ORDWR).unwrap();
+        client.write(cons, "a\nb\nc\nd\ne\nf\ng\nh\ni").unwrap();
+        client.point(50, 50, 0);
+        match what {
+            "popup" => drop(client.attach("new -m -r 0 0 20 20").unwrap()),
+            "sweep" => drop(ask(&mut client, "sweep", 7)),
+            "border" => drop(client.point(9, 60, 4)),
+            _ => {}
+        }
+        while client.frame() {
+            client.say_shown();
+        }
+        let before = client.buffers[client.shown].0.clone();
+        let (x, y, held) = if what == "border" { (9, 60, 4) } else { (50, 50, 0) };
+        client.point(x, y, held | 8);
+        client.frame();
+        assert_eq!(client.buffers[client.shown].0 != before, what == "nothing", "{what}");
+    }
 }
 
 #[test]

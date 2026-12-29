@@ -8,11 +8,8 @@ use libr9::{File, Forked, ORDWR};
 
 use super::harness::{capture, expect, read_file, remove_all, write_file};
 use super::windows::{
-    BACKGROUND, PROCESSES, Shown, WHITE, processes, stop, wait_quietly, wait_until,
+    BACKGROUND, BLACK, PROCESSES, Shown, WHITE, processes, stop, wait_quietly, wait_until,
 };
-
-/// A pixel of a window in which nothing was drawn.
-const UNDRAWN: u32 = 0;
 
 /// How long a click may take to get to a menu before there is another.
 const CLICK_MS: i64 = 3000;
@@ -110,11 +107,14 @@ pub fn check(screen: &Shown) {
         true
     };
     expect(wait_until(is_kept), "every click is lost");
-    screen.expect_all(&[(280, 240, UNDRAWN), (319, 279, UNDRAWN), (279, 240, BACKGROUND)]);
+    screen.expect_all(&[(281, 241, BLACK), (319, 279, BLACK), (279, 240, BACKGROUND)]);
     point(&[(200, 300, 1), (200, 300, 0)]);
     screen.expect_all(&[(280, 240, BACKGROUND)]);
     expect(wait_until(|| said() == "started window\n"), "the script");
     expect_mouse(41);
+
+    check_hung(screen, &point);
+    expect_mouse(38);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
     regain_mouse(42);
@@ -154,6 +154,33 @@ pub fn check(screen: &Shown) {
     let undone = libr9::path_unmount(Some(DIR), "/bin");
     expect(undone.is_ok(), "no unmount of the script");
     remove_all(&["/env/menucheck", SAID, TOLD, HEARD, SCRIPT, DIR]);
+}
+
+/// A menu that reads nothing and never ends is ended by a click beside it, which `point` makes.
+fn check_hung(screen: &Shown, point: &impl Fn(&[(usize, usize, u32)])) {
+    point(&[(500, 300, 0)]);
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(Forked::Child) => {
+            let args = ["-m", "-r", "0", "0", "40", "40", "/boot/bin/sleep", "100000"];
+            libr9::exec("/boot/bin/window", &args);
+            libr9::fail("/boot/bin/window", libr9::last_error())
+        }
+        Ok(Forked::Parent(pid)) => {
+            let is_asleep = || {
+                let process = libr9::process(pid).ok().flatten();
+                process.is_some_and(|process| process.name == "sleep")
+            };
+            expect(wait_until(is_asleep), "no menu that hangs");
+            screen.expect_all(&[(481, 281, BLACK), (519, 281, BLACK)]);
+            point(&[(200, 300, 1), (200, 300, 0)]);
+            expect(wait_until(|| !is_asleep()), "a menu that hangs goes on");
+            let ended = libr9::wait();
+            let is_hung_up = ended.is_ok_and(|e| e.pid == pid && e.status == "hangup");
+            expect(is_hung_up, "a menu that hangs did not end by a hangup");
+            screen.expect_all(&[(481, 281, BACKGROUND)]);
+        }
+        Err(err) => libr9::fail("window", err),
+    }
 }
 
 /// What the script said, if it has said it.

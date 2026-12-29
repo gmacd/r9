@@ -12,6 +12,9 @@ use core::cell::{Cell, RefCell};
 use input::{CHANGES_LEN, MOUSE_LEN, Pointer};
 use ninep::msg::{NOFID, NOTAG, Names, ORDWR, OREAD, OWRITE, R, T, VERSION, message_len};
 use ninep::{Stat, record_len};
+use wintext::{PAPER, Terminal};
+
+mod consoles;
 
 use crate::cursor::Shape;
 use crate::{MSIZE, Memory, PIXEL_LEN, Pictures, Rect, Server, Surface, WINDOWS_MAX};
@@ -148,6 +151,13 @@ fn read_replies(out: &[u8]) -> Vec<(u16, String)> {
 
 impl Client {
     fn new() -> Client {
+        let mut client = Client::unopened();
+        client.open_links();
+        client
+    }
+
+    /// A client that has the directory of the private files, as `FRAME`.
+    fn unopened() -> Client {
         let segments = Segments::default();
         let buffers = [0x1111_1111, 0x2222_2222].map(|junk| Buffer(vec![junk; WIDTH * HEIGHT]));
         let server = Server::new(segments.clone(), WIDTH, HEIGHT);
@@ -155,14 +165,17 @@ impl Client {
         let version = T::Version { msize: MSIZE as u32, version: VERSION };
         assert_eq!(replies(&client.send(NOTAG, &version)).len(), 1);
         client.attach_as(FRAME, "private").unwrap();
-        client.walk_as(FRAME, MOUSE, &["mouse"]).unwrap();
-        client.walk_as(FRAME, KBD, &["kbd"]).unwrap();
-        client.walk_as(FRAME, START, &["start"]).unwrap();
-        client.walk_as(FRAME, FRAME, &["frame"]).unwrap();
-        for (fid, mode) in [(FRAME, ORDWR), (MOUSE, OWRITE), (KBD, OWRITE)] {
-            client.call(&T::Open { fid, mode }).unwrap();
-        }
         client
+    }
+
+    fn open_links(&mut self) {
+        self.walk_as(FRAME, MOUSE, &["mouse"]).unwrap();
+        self.walk_as(FRAME, KBD, &["kbd"]).unwrap();
+        self.walk_as(FRAME, START, &["start"]).unwrap();
+        self.walk_as(FRAME, FRAME, &["frame"]).unwrap();
+        for (fid, mode) in [(FRAME, ORDWR), (MOUSE, OWRITE), (KBD, OWRITE)] {
+            self.call(&T::Open { fid, mode }).unwrap();
+        }
     }
 
     /// Have the machine's mouse be at `x`, `y` with `buttons`, and return all replies but
@@ -316,8 +329,11 @@ impl Client {
 struct Model {
     root: u32,
     ctl: u32,
-    fb: u32,
+    /// While it is closed the text is to be seen.
+    fb: Option<u32>,
     fbctl: u32,
+    cons: u32,
+    terminal: Terminal,
     rect: Rect,
     label: String,
     is_hidden: bool,
@@ -453,6 +469,11 @@ impl Model {
             return None;
         }
         if x >= left && x < right && y >= top && y < bottom {
+            if self.fb.is_none() {
+                let mut pixel = [0];
+                self.terminal.pixels((x - left) as usize, (y - top) as usize, &mut pixel);
+                return Some(pixel[0]);
+            }
             return Some(self.shown[((y - top) * (right - left) + x - left) as usize]);
         }
         let (frame, ink) =
@@ -509,15 +530,17 @@ fn new_model_of(client: &mut Client, random: &mut Random, is_popup: bool) -> Mod
     let kind = if is_popup { "-m " } else { "" };
     let spec = format!("new {kind}-r {x} {y} {width} {height} -l {label}");
     let root = client.attach(&spec).unwrap();
-    let [ctl, fb, fbctl] =
-        ["wctl", "fb", "fbctl"].map(|name| client.open(root, name, ORDWR).unwrap());
+    let [ctl, fb, fbctl, cons] =
+        ["wctl", "fb", "fbctl", "cons"].map(|name| client.open(root, name, ORDWR).unwrap());
     let [mouse, kbd] = ["mouse", "kbd"].map(|name| client.open(root, name, OREAD).unwrap());
     let len = (width * height) as usize;
     Model {
         root,
         ctl,
-        fb,
+        fb: Some(fb),
         fbctl,
+        cons,
+        terminal: Terminal::new(width as usize, height as usize),
         rect: Rect::new(x, y, width, height),
         label: label.into(),
         is_hidden: false,
@@ -537,6 +560,7 @@ fn new_model_of(client: &mut Client, random: &mut Random, is_popup: bool) -> Mod
 /// Draw at random in `model`, through the file or its memory, and flip.  Return the tag
 /// of the flip.
 fn draw(client: &mut Client, model: &mut Model, random: &mut Random, tag: u16) -> Option<u16> {
+    let fb = model.fb?;
     let width = model.rect.width() as usize;
     let len = model.shown.len();
     if !model.double {
@@ -545,7 +569,7 @@ fn draw(client: &mut Client, model: &mut Model, random: &mut Random, tag: u16) -
         let color = 0xff00_0000 | random.below(1 << 24) as u32;
         let data = color.to_le_bytes().repeat(count);
         let offset = (start * PIXEL_LEN) as u64;
-        client.call(&T::Write { fid: model.fb, offset, data: &data }).unwrap();
+        client.call(&T::Write { fid: fb, offset, data: &data }).unwrap();
         model.shown[start..start + count].fill(color);
         if random.below(3) == 0 {
             client.write(model.fbctl, "double").unwrap();
@@ -603,7 +627,8 @@ fn play(client: &mut Client, world: &mut World, random: &mut Random) {
 
 /// Close all files of `model`, and with them its window.
 fn let_go(client: &mut Client, model: &Model) {
-    for fid in [model.root, model.ctl, model.fb, model.fbctl, model.mouse, model.kbd] {
+    let fids = [model.root, model.ctl, model.fbctl, model.cons, model.mouse, model.kbd];
+    for fid in fids.into_iter().chain(model.fb) {
         client.clunk(fid);
     }
 }
@@ -655,7 +680,28 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
     let at = random.below(count);
     let model = &mut world.models[at];
     let root = model.root;
-    match random.below(8) {
+    match random.below(11) {
+        8 | 9 => {
+            let text = ["a", "word\n", "a longer line\n", "\r", "\x08\t", "é"][random.below(6)];
+            client.write(model.cons, text).unwrap();
+            model.terminal.write(text.as_bytes());
+        }
+        10 => {
+            model.fb = match model.fb.take() {
+                Some(fb) => {
+                    client.clunk(fb);
+                    model.double = false;
+                    None
+                }
+                None => {
+                    let fb = client.open(root, "fb", ORDWR).unwrap();
+                    let path = client.get(root, "fbmem").unwrap();
+                    let made: usize = path.trim_end().parse().unwrap();
+                    model.memory = client.segments.made.borrow()[made].clone();
+                    Some(fb)
+                }
+            };
+        }
         0 | 1 => {
             let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 80) as i32 - 60);
             client.write(model.ctl, &format!("move {x} {y}")).unwrap();
@@ -744,7 +790,7 @@ fn an_empty_screen_is_drawn_once_in_each_buffer() {
     client.attach("new -r 10 30 5 5").unwrap();
     assert!(client.frame());
     assert_eq!(client.pixel(159, 119), BACKGROUND);
-    assert_eq!(client.pixel(12, 32), 0);
+    assert_eq!(client.pixel(13, 33), PAPER ^ 0xff_ffff, "the cursor of the text");
 }
 
 /// A window with `fb` open for writing and doubled: its fids `root`, `fb`, `fbctl`.
@@ -771,9 +817,8 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "1/label").unwrap(), "two words\n");
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
-    for (path, wanted) in
-        [("", "sweep pick hidden 1 2"), ("1", "fb fbctl fbmem label wctl mouse kbd")]
-    {
+    const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl";
+    for (path, wanted) in [("", "sweep pick hidden 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
         let mut rest = &data[..];
@@ -1246,17 +1291,18 @@ fn keys_go_with_the_current_window() {
 #[test]
 fn a_mouse_and_a_keyboard_that_go_let_go() {
     let mut client = Client::new();
-    let [_, mouse, kbd] = with_inputs(&mut client, 10);
+    let [root, mouse, kbd] = with_inputs(&mut client, 10);
     client.point(12, 33, 4);
     client.press("ka|");
+    client.put(root, "cons", "  ").unwrap();
     assert!(client.frame());
-    assert_ne!(client.pixel(12, 33), 0);
+    assert_ne!(client.pixel(13, 34), PAPER);
     client.clunk(MOUSE);
     client.clunk(KBD);
     assert_eq!(client.drain(mouse), ["2 3 4", "2 3 0"]);
     assert_eq!(client.drain(kbd), ["ka|K|"]);
     assert!(client.frame());
-    assert_eq!(client.pixel(12, 33), 0, "the cursor stays");
+    assert_eq!(client.pixel(13, 34), PAPER, "the cursor stays");
     assert!(!client.server.is_over());
 }
 

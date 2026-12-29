@@ -7,13 +7,17 @@
 //! window.  `spike/milestones/M9-windows.md` says what each file does.  Its `mouse` and
 //! `kbd` are as the kernel's, which `port/src/devinput.rs` describes, but that the position
 //! is counted from the corner of the window's picture, and that one read of each can wait.
+//! Its `cons` and `consctl` are as the kernel's, which `port/src/cons.rs` describes, but that
+//! `notegroup` needs a pid, and what is written to `cons` is the text of the window, which
+//! `lib/wintext` describes.  The text is to be seen while no program has `fb` open to write,
+//! and gets the characters that are typed while none has `kbd` open.
 //!
 //! [`Server`] answers one request at a time, and waits for nothing else.  Other processes
 //! wait for the display and for input, and tell it in requests, by the files of the tree
-//! `private`, which can be attached once.  Some requests may wait for those, and hold up no
-//! other: a read of `frame`, until there is something to show, a flip, until its picture is
-//! on the screen, and the reads of `mouse`, `kbd`, `sweep`, `pick` and the private `start`,
-//! until the mouse or the keyboard does what they are for.
+//! `private`, which can be attached once.  Some kinds of request may wait for those, and
+//! hold up no other: a read of `frame`, until there is something to show, a flip, until its
+//! picture is on the screen, a read of `mouse`, `kbd`, `cons`, `sweep`, `pick`, `notes` or
+//! `start`, and a write to `cons` when the window got much text since the last frame.
 //!
 //! A window can be a popup, which has the mouse for as long as it is there.  `hand` says
 //! what that is, and when a script is started that may make one.  What a script does with it
@@ -32,6 +36,7 @@
 extern crate alloc;
 
 mod area;
+mod consoles;
 mod cursor;
 mod desk;
 mod hand;

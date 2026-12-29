@@ -39,7 +39,7 @@ Beside the windows' directories the first has three files (T15a):
 
 - `sweep` and `pick` have one reader each. An open gives one answer, and then the end of the file. Another button gives up: the answer is empty.
 - A **popup** has no border, is above all others and all on the screen, and has the mouse until it goes, but never the keys. Its middle is where the press was
-  that it is for, or where the mouse is. Of `-r` only the size counts. There is one at a time. Its `wctl` takes only `delete`. A press beside it removes it.
+  that it is for, or where the mouse is. Of `-r` only the size counts. There is one at a time. Its `wctl` takes only `delete`. A press beside it removes it and, as `delete`, sends `hangup` to its program. Its text is never shown: it is black until the program draws.
 - `-p` is the number of the press that a popup is for, which the script has in the variable `press`. `window -m` passes it on. While a press is kept for a popup, one
   with another number, or none, is refused.
 
@@ -53,6 +53,8 @@ A window's directory:
 | `label` | the title | sets it |
 | `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete` |
 | `mouse`, `kbd` | as the kernel's, for this window (T13) | |
+| `cons` | what is typed while nobody has `kbd` open (T14) | adds to the window's text |
+| `consctl` | | `rawon`, `rawoff`, `notegroup pid` |
 
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.

@@ -1,11 +1,12 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 and T13 are done, T15a is written and reviewed, and waits for T14. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 and T13 are done, T14 and T15a written and reviewed, their merge not. Follows `M9-windows.md`.
 
 Graham decided:
 
 - The serial console keeps its shell for now. To stop it is S-60.
-- This starts from `spike/m14-smp`, and is rebased once that is in `r9-spike1`.
+- This started from `spike/m14-smp`. That is in `r9-spike1` since 2026-12-29, which was merged in here and not rebased onto, as other
+  branches are built on this one.
 - **Menus are programs of their own, in windows**, made of what is there, and not a part of `wsys`.
 
 Result: the Pi 500+ starts into windows, as Plan 9 does with rio. With the mouse Graham
@@ -182,6 +183,17 @@ Host tests for each, and a test script in place of `winmenu`, which T15b writes.
 
 T14 and T15a both change `lib/winfs/src/server.rs`: each puts what is its own in a module of its own, and T14 merges first.
 
+**T15b. The menus.** `user/menu`: `menu item ...` opens a popup with `window -m`'s spec, as large as its items need, draws them with `Pixels` and `lib/font`, shows the one under the mouse, and prints the one
+that the button is let go on. Let go beside it, or the window gone, it prints nothing and ends well. **A button let go before the items were on the screen chooses nothing**: the menu then stays, and a click chooses. So a quick
+click never picks what nobody has seen. An item may hold blanks and any byte; too many for the screen are cut, and that is said on descriptor 2. It is in `CORE` in `xtask/src/main.rs`.
+`user/archive/rc/bin/winmenu`: New (`sweep`, then `window -r ... &`), Move, Delete, Hide, and the hidden windows, which come back by their number and not by a name that may be there twice. Each asks with `pick` where it needs a window. An
+answer that is empty does nothing. The scripts end when they have done it, and leave no process. Checks: the program's logic on the host; each entry by QEMU's mouse in `desktop-check.sh`, with a screenshot; the time from the press to
+the menu in parts (fork, read, window, first picture) is printed and not checked, for S-61.
+
+**T16. Startup.** As designed under "Startup", on top of M15-T1, which gave `init` `add_disk` and the root `/lib`: the boot argument `windows`, the profile's two lines, `wsys -i winstart`, `winstart`. `window` returns once its window is there and its
+command runs, as Plan 9's does, and with `-w` waits as today, for the checks. `halt` in a window ends the machine as it does in the first shell: all processes ended, disks unmounted, no memory lost. The serial shell stays, and works when `wsys` could not
+start, has ended or was killed. Without a screen the boot goes on. With a card `wsys` is on the card, so it is started after that is mounted. The gate's checks that need the whole screen start with `windows=no`; `desktop-check.sh` starts without it.
+
 ## Not in this part
 
 - Changing text that a program wrote, or that is not at the end: M10's editor needs that, and brings it here.
@@ -193,15 +205,15 @@ T14 and T15a both change `lib/winfs/src/server.rs`: each puts what is its own in
 
 | Step | What | Needs | Pi | Done when |
 |---|---|---|---|---|
-| T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
-| T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
+| **done** T12 | The kernel: more waiting requests, `notegroup` with a pid | | no | 200 reads wait on one mount and another request is still answered; stress passes |
+| **done** T13 | Mouse and keys: the cursor, the current window, raising by a click, `mouse` and `kbd` of a window | | no | Host tests play events and compare pictures with ones drawn the slow way; on QEMU a click raises a window |
 | T14 | Text: `lib/wintext`, `cons`, `consctl`, raw, ^C, scrolling | T12, T13 | no | `window rc -i` runs commands typed on QEMU's keyboard; ^C ends `cat` and not the shell |
 | T15a | In `wsys`: `new -m`, `sweep`, `pick`, the starter, and borders that move the window | T13 | no | Host tests, a quick click and a program that never comes among them |
 | T15b | `menu`, and `winmenu`: New, Move, Delete, Hide, the hidden ones | T14, T15a | no | Each is done by the mouse on QEMU, and the screenshot is right |
 | T16 | Startup: `-i`, `winstart`, the profile, `windows=no`, `halt` | T14, T15b | yes, by eye | The Pi starts into a window with `rc`, and New makes another. The parts of a menu's click are timed |
 | T17 | Doom from the shell in a window | T16 | yes, by hand | Typed, played with sound, quit, and the text is there again; two windows with Doom, one deleted |
 | T18 | Resize: a line in `winmenu`, and by a border; `Pixels`, Doom, `fbtext`, `fbflip` | T15b | yes, by hand | A window of text is wrapped anew; Doom's is resized in play and goes on |
-| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll | T14, T15b | yes, by hand | A command is copied from one window and run in another |
+| T19 | `textmenu` and the scroll bar: select, cut, paste, snarf, send, scroll; the file `text` | T14, T15b | yes, by hand | A command is copied from one window and run in another |
 | T20 | On the Pi: measure, and Graham uses it | all | yes, by hand | Below |
 
 T12 and T13 go side by side, then T14 and T15a, then T15b, and T18 and T19 later. **Graham can use it from T16**, and play
@@ -219,6 +231,17 @@ a shell in the first window meanwhile; quits Doom and has the shell again. Doom 
   screenshot and the files of the windows say what came of it. It waits for states, never for a time.
 - Doom in a window is an option of `spike/doom-check.sh`, as its data is not in the gate.
 - Opus implements, another Opus agent reviews. T12 and the processes of T13 get stress runs.
+
+## To try on the Pi
+
+What waits for Graham and the board, to be done in one go:
+
+- The pointer: is it large enough at 1920x1080, does it lag, is a middle button there and easy to press?
+- A shell in a window: typing, ^C, the wheel, a program that prints without end while a window is moved.
+- The menu on the right button: does it come at once? The parts of its time are printed there (S-61).
+- Starting into windows, New, Move, Delete, Hide and back, and `halt` in a window.
+- Doom in a window with sound, two of them, one deleted. `audiostat` before and after.
+- 11 boots and `selftest crowd`, as for M8.
 
 ## Risks
 

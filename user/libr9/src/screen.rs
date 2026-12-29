@@ -37,13 +37,14 @@ pub fn screen() -> Result<Screen, Error> {
 }
 
 /// Have the new window that `spec` describes, which `server`, `/srv/wsys`, makes, be the
-/// screen, the mouse and the keyboard in this name space.  Those there were are hidden, so
-/// that nothing draws or reads there once the window is gone: `/dev/fb`, `/dev/kbd` and the
-/// like are then `/dev/null`.
+/// screen, the mouse, the keyboard and the console in this name space.  Those there were are
+/// hidden, so that nothing draws or reads there once the window is gone: `/dev/fb`, `/dev/cons`
+/// and the like are then `/dev/null`.  What is open stays as it is.
 pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
-    for path in ["/dev/fb", "/dev/fbctl", "/dev/fbmem", "/dev/mouse", "/dev/kbd"] {
-        if crate::path_stat(path).is_ok() {
-            crate::path_bind("/dev/null", path, MREPL)?;
+    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl"] {
+        let path = alloc::format!("/dev/{name}");
+        if crate::path_stat(&path).is_ok() {
+            crate::path_bind("/dev/null", &path, MREPL)?;
         }
     }
     let press = if spec.starts_with("-m") { press() } else { String::new() };

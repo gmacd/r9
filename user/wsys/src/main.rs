@@ -10,7 +10,10 @@
 //! while that is over it.  A click with the left button in another makes that the current
 //! one and the highest.  The right button moves a window by its border.
 //!
-//! Five processes stay.  The server answers all requests and draws the frames, and waits
+//! The keys that no program in the window reads are its console's, whose text the window
+//! shows until a program draws there.  The wheel moves that text.
+//!
+//! Six processes stay.  The server answers all requests and draws the frames, and waits
 //! for nothing but a request.  The others wait, and tell the server, each by a private file:
 //!
 //! - One shows the frames: it reads one from `frame` whenever something has changed, flips
@@ -19,6 +22,8 @@
 //!   `kbd`.  When another program has such a file `wsys` says so, and goes on without it.
 //!   As two processes carry them, a key typed just before a click can reach the window that
 //!   was clicked.
+//! - One reads `notes`, and sends each note, which a key like ^C causes, to the note group that
+//!   it is for.  It sends none to that of the window system.
 //! - One runs a script when the middle or the right button goes down and no program reads the
 //!   mouse there, as `starter` describes.  `start` tells it.  It has the name space and the
 //!   environment of the user, which the others have not.
@@ -28,6 +33,7 @@
 //! the keyboard are free.  When both are killed together nobody ends the group.  The screen is
 //! free then too, but the mouse is only once it has moved or clicked, and the keyboard only
 //! once a key has been typed, as each reader ends when it cannot pass on what it got.
+//! The one that sends notes and the one that runs scripts end with the server.
 
 #![no_std]
 #![no_main]
@@ -99,6 +105,7 @@ fn start(pixels: Pixels) -> Result<(), Error> {
     libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG)?;
     libr9::path_mount(&ours, "/mnt", libr9::MBEFORE, Some("private"))?;
     let frames = File::open("/mnt/frame", libr9::ORDWR)?;
+    let notes = File::open("/mnt/notes", libr9::OREAD)?;
     let inputs = [("/dev/mouse", "/mnt/mouse"), ("/dev/kbd", "/mnt/kbd")].map(open_input);
     let start = File::open("/mnt/start", libr9::ORDWR)?;
     libr9::path_unmount(Some("/mnt"), "/mnt")?;
@@ -121,16 +128,15 @@ fn start(pixels: Pixels) -> Result<(), Error> {
             return Err(err);
         }
     }
-    for (from, to) in inputs.into_iter().flatten() {
+    let inputs = inputs.into_iter().flatten().map(|(from, to)| Reader::Input { from, to });
+    for reader in inputs.chain([Reader::Notes(notes)]) {
         match libr9::fork(DETACHED) {
             Ok(Forked::Child) => {
                 drop(pixels);
-                let kept = keep_only(&[from.fd(), to.fd()]);
-                let ended = kept.and_then(|()| pass_on(&from, &to));
-                libr9::exits(ended.as_ref().err().map_or("", Error::as_str))
+                libr9::exits(reader.run().as_ref().err().map_or("", Error::as_str))
             }
             Ok(Forked::Parent(_)) => {}
-            Err(err) => libr9::eprintln!("wsys: no input: {err}"),
+            Err(err) => libr9::eprintln!("wsys: no {}: {err}", reader.name()),
         }
     }
     match libr9::fork(OF_USER) {
@@ -143,6 +149,33 @@ fn start(pixels: Pixels) -> Result<(), Error> {
         Err(err) => libr9::eprintln!("wsys: no scripts: {err}"),
     }
     Ok(())
+}
+
+/// What a process that waits for something to read does with it.
+enum Reader {
+    /// Write what `from` gives to `to`.
+    Input { from: File, to: File },
+    /// Send the notes that this gives.
+    Notes(File),
+}
+
+impl Reader {
+    fn name(&self) -> &'static str {
+        match self {
+            Reader::Input { .. } => "input",
+            Reader::Notes(_) => "notes",
+        }
+    }
+
+    /// Do it for as long as there is something to read, with no other file open.
+    fn run(&self) -> Result<(), Error> {
+        match self {
+            Reader::Input { from, to } => {
+                keep_only(&[from.fd(), to.fd()]).and_then(|()| pass_on(from, to))
+            }
+            Reader::Notes(notes) => keep_only(&[notes.fd()]).and_then(|()| send_notes(notes)),
+        }
+    }
 }
 
 /// Open the file `from` of the machine's mouse or keyboard, and the server's file `to` for
@@ -173,7 +206,23 @@ fn pass_on(from: &File, to: &File) -> Result<(), Error> {
     }
 }
 
-/// End the other processes, two of which may be waiting for input that does not come.
+/// Send each note that `notes` gives, with a process whose group it is for.  When that has
+/// ended nobody gets it.
+fn send_notes(notes: &File) -> Result<(), Error> {
+    let own = libr9::file_number(&format!("#p/{}/noteid", libr9::own_pid()?))?;
+    let mut message = [0; 64];
+    loop {
+        let len = notes.read(&mut message)?;
+        let message = core::str::from_utf8(&message[..len]).unwrap_or("");
+        let Some((note, pid)) = message.split_once(' ') else { return Ok(()) };
+        if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own) {
+            let _ = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE)
+                .and_then(|group| group.write(note.as_bytes()));
+        }
+    }
+}
+
+/// End the other processes, three of which may be waiting for what does not come.
 fn end_group() {
     let _ = libr9::own_pid()
         .and_then(|pid| File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE)?.write(b"hangup"));

@@ -4,9 +4,12 @@
 //! the messages are and what a reader is told.
 //!
 //! A queue only has a state, and whoever holds it lets readers wait and wakes them.
+//! [`line`] is what a console does with what is typed, in the kernel and in a window.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod line;
 
 /// The result of an operation that fails with the error string that a program gets.
 pub type Result<T> = core::result::Result<T, &'static str>;
@@ -36,7 +39,9 @@ const COLUMN_LEN: usize = 12;
 pub const MOUSE_LEN: usize = 1 + 4 * COLUMN_LEN;
 
 /// The bits of the buttons that are one click of the wheel each.
-const WHEEL: u32 = 8 | 16;
+const WHEEL_UP: u32 = 8;
+const WHEEL_DOWN: u32 = 16;
+const WHEEL: u32 = WHEEL_UP | WHEEL_DOWN;
 
 /// Every bit the buttons can have.
 const BUTTONS: u32 = 1 | 2 | 4 | WHEEL;
@@ -82,6 +87,15 @@ impl Pointer {
     /// The buttons that are down, which a turn of the wheel is not.
     pub fn held(&self) -> u32 {
         self.buttons & !WHEEL
+    }
+
+    /// The way that the wheel was turned: -1 for up, 1 for down, and 0 for not at all.
+    pub fn turn(&self) -> i32 {
+        match self.buttons & WHEEL {
+            WHEEL_UP => -1,
+            WHEEL_DOWN => 1,
+            _ => 0,
+        }
     }
 }
 

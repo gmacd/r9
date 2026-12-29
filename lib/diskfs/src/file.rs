@@ -172,6 +172,7 @@ impl<D: Device> Fs<D> {
             }
             return Ok(());
         };
+        self.must_undo |= table_at != 0;
         let new_at = if table_at == 0 { taken[0] } else { table_at };
         self.write_data(new_at, table)?;
         let Some(outer_at) = path.outer_at else {
@@ -180,6 +181,7 @@ impl<D: Device> Fs<D> {
         };
         if table_at == 0 {
             self.read_or_zero(outer_at, table)?;
+            self.must_undo |= outer_at != 0;
             set_pointer(table, path.outer_index(), new_at);
             let outer_at = if outer_at == 0 { taken[1] } else { outer_at };
             self.write_data(outer_at, table)?;
@@ -335,6 +337,7 @@ impl<D: Device> Fs<D> {
                     }
                 }
                 whole[start..start + len].copy_from_slice(now);
+                self.must_undo |= index as u64 * BLOCK as u64 + (start as u64) < inode.length;
                 self.write_data(block, &whole)?;
                 rest = later;
                 start = 0;
@@ -348,7 +351,8 @@ impl<D: Device> Fs<D> {
     }
 
     /// Give the file `inode`, whose number is `ino`, the length `len`, and write the
-    /// inode with that and all else that has changed in it.
+    /// inode with that and all else that has changed in it.  What must be read to take the blocks
+    /// after the end out of the file is read first, so that a disk that can't leaves it as it is.
     pub(crate) fn resize(
         &mut self,
         ino: u32,
@@ -358,13 +362,27 @@ impl<D: Device> Fs<D> {
         if len > inode.length {
             self.clear_tail(inode)?;
         }
-        let keep = blocks_in(len);
         let is_cut = len < inode.length || !inode.is_used;
         inode.length = len;
         if !is_cut {
             return self.write_inode(ino, inode);
         }
+        self.end_at_length(ino, inode)
+    }
+
+    /// Take the blocks after the end of the file `inode`, whose number is `ino`, out of it, and
+    /// write the inode.
+    pub(crate) fn end_at_length(
+        &mut self,
+        ino: u32,
+        inode: &mut Inode,
+    ) -> Result<(), &'static str> {
+        let keep = blocks_in(inode.length);
         let old = inode.pointers;
+        for (index, &block) in old.iter().enumerate() {
+            let (base, depth) = pointer_place(index);
+            self.check_cut(block, depth, base, keep)?;
+        }
         for (index, block) in inode.pointers.iter_mut().enumerate() {
             if pointer_place(index).0 >= keep {
                 *block = 0;
@@ -376,6 +394,27 @@ impl<D: Device> Fs<D> {
             self.cut(block, depth, base, keep)?;
         }
         self.save_bitmap()
+    }
+
+    /// Read the blocks of pointers that a [`cut`](Fs::cut) changes, which are those with blocks both
+    /// before and after `keep`.
+    #[inline(never)]
+    fn check_cut(
+        &mut self,
+        mut block: u32,
+        mut depth: u32,
+        mut base: u32,
+        keep: u32,
+    ) -> Result<(), &'static str> {
+        let mut table = [0; BLOCK];
+        while block != 0 && depth > 0 && base < keep && base + FANOUT.pow(depth) > keep {
+            self.read_data(block, &mut table)?;
+            depth -= 1;
+            let index = (keep - base) / FANOUT.pow(depth);
+            block = pointer(&table, index);
+            base += index * FANOUT.pow(depth);
+        }
+        Ok(())
     }
 
     /// Free what the pointer `block`, which leads to the blocks of a file from `base`
@@ -391,7 +430,9 @@ impl<D: Device> Fs<D> {
         if base >= keep { self.give_block(block) } else { Ok(()) }
     }
 
-    /// The part of [`cut`](Fs::cut) for what the block of pointers `block` leads to.
+    /// The part of [`cut`](Fs::cut) for what the block of pointers `block` leads to.  One that
+    /// stays in the file and can't be read has pointers past the end, which would show old bytes when
+    /// the file grows: then all changes end.
     #[inline(never)]
     fn cut_below(
         &mut self,
@@ -402,7 +443,7 @@ impl<D: Device> Fs<D> {
     ) -> Result<(), &'static str> {
         let step = FANOUT.pow(depth - 1);
         let mut table = [0; BLOCK];
-        self.read_data(block, &mut table)?;
+        self.read_data(block, &mut table).inspect_err(|_| self.is_stopped |= base < keep)?;
         if base < keep {
             self.cut_pointers(block, &table, (keep - base).div_ceil(step))?;
         }

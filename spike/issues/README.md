@@ -62,6 +62,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-28 | Left in rc and init: a note just before a read is seen a line late; two ^C within 10 ms count as one; init's failed fork and wait paths are untested | unassigned |
 | S-29 | diskfs at size: mkfs, mount, check and create cost at hundreds of GB; stack figures unguarded; one flush an operation | open |
 | S-30 | Left in the virtio disk driver: a broken device holds its callers; a late failure keeps a disk place | open |
+| S-31 | Left in the disk's file server: a file that is no disk can be served twice | open |
 | S-32 | A failed write to diskfs can change a file and not its version, which shared text relies on | done (M7-T7) |
 | S-34 | A raspi4b boot stops at a typed key, once in 40 boots | done: the keys were read by a grep |
 | S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | open |
@@ -70,3 +71,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-60 | Stop the shell on the serial console, once the desktop can do without | after M9 |
 | S-61 | Keep the text of a program for a while after its last process | measure at M9-T15b, T16 |
 | S-62 | The boot self-tests leave ended processes in the process table | done (M9) |
+| S-63 | Unit and boot checks depend on a quiet machine | one of four open |
