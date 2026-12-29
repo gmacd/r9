@@ -8,7 +8,12 @@
 //!   was moved with it.  Another button gives up, and the read is then empty, as it is when
 //!   there is no mouse.  A window that was being moved stays where it is then.  A popup goes
 //!   before a question, and a question before a press that is kept for a popup.
-//! - **A border** that the right button goes down on moves its window.
+//! - **A title or a border** that the right button goes down on moves its window.
+//! - **A title** that the left button goes down on raises its window, and moves it once the mouse
+//!   has gone [`MOVED`].  Two clicks there within [`DOUBLE_MS`] have the window fill the screen, or
+//!   go back to where it was before.
+//! - **An edge or a corner** goes with the left or the middle button, by which it can be held also a
+//!   little beside the window.  The window stays until the button is up.  Another button gives up.
 //! - **A script**: when the middle or the right button goes down where no program reads the
 //!   mouse, a read of the private file `start` says which button, the number of the press, and
 //!   which window.  What the mouse does from the press on is kept for [`KEEP_MS`], and is
@@ -29,15 +34,21 @@ use input::{Mouse, Pointer};
 use crate::Memory;
 use crate::area::Rect;
 use crate::cursor::Shape;
-use crate::desk::Desk;
+use crate::desk::{Desk, SIDE_MIN};
+use crate::edges::Edges;
 use crate::inputs::{Inputs, Reply};
 
 /// How long the mouse's messages are kept for a popup, in milliseconds.
 pub(crate) const KEEP_MS: u32 = 2000;
 
-/// The least pixels of a rectangle that was meant, each way.
-const SWEEP_MIN: i32 = 8;
+/// The most milliseconds between the presses of two clicks that are one.
+pub(crate) const DOUBLE_MS: u32 = 500;
 
+/// How far the mouse goes, in pixels one way, before the left or the middle button moves
+/// something.  In a click the hand may tremble.
+const MOVED: u32 = 4;
+
+const LEFT: u32 = 1;
 const MIDDLE: u32 = 2;
 const RIGHT: u32 = 4;
 
@@ -82,13 +93,38 @@ enum Grip {
     /// The popup that a script may make, for the press `number` at `at`, of which `start` says
     /// `text`.
     Kept { number: u32, at: (i32, i32), since: u32, text: String, is_told: bool, kept: Box<Mouse> },
-    /// The window `window`, whose corner is `offset` from the mouse.  It is moved by its border,
-    /// or by any part of it to answer a question.
-    Window { window: u32, offset: (i32, i32), is_asked: bool },
+    /// A window or its edges.
+    Held(Hold),
     /// The rectangle from this place on.
     Sweep((i32, i32)),
     /// A click in this window.
     Pick(u32),
+}
+
+/// A window that a button holds until it is up.
+#[derive(Clone, Copy)]
+struct Hold {
+    window: u32,
+    button: u32,
+    /// Where the button went down.
+    from: (i32, i32),
+    /// The edges that are held, or none when all of the window is.
+    edges: Option<Edges>,
+    /// Where the corner of the window was from there.
+    offset: (i32, i32),
+    /// The mouse has gone far enough to move it.
+    is_moved: bool,
+    /// It is to answer a question.
+    is_asked: bool,
+}
+
+impl Hold {
+    /// Where the window would be with its edges at the mouse, which is at `at`.
+    fn area<M: Memory>(&self, desk: &Desk<M>, at: (i32, i32)) -> Option<Rect> {
+        let edges = self.edges.filter(|_| self.is_moved)?;
+        let area = desk.window(self.window).ok()?.area;
+        Some(edges.moved(&area, (at.0 - self.from.0, at.1 - self.from.1)))
+    }
 }
 
 /// What is left to do with what the mouse did.
@@ -99,6 +135,12 @@ pub(crate) enum Rest {
     Windows,
     /// This popup is to be removed.
     Remove(u32),
+    /// This window is to be the highest and the current one.
+    Raise(u32),
+    /// This window gets this place.
+    Place(u32, Rect),
+    /// This window is to fill the screen, or to go back.
+    Toggle(u32),
 }
 
 pub(crate) struct Hand {
@@ -117,6 +159,8 @@ pub(crate) struct Hand {
     last_press: u32,
     /// The number of the last press that was dropped for a question.
     dropped: Option<u32>,
+    /// The window whose title was clicked last, and the time of the press.
+    clicked: Option<(u32, u32)>,
 }
 
 impl Hand {
@@ -132,6 +176,7 @@ impl Hand {
             starter: None,
             last_press: 0,
             dropped: None,
+            clicked: None,
         }
     }
 
@@ -174,6 +219,7 @@ impl Hand {
         mut reply: impl FnMut(Reply),
     ) -> Rest {
         let is_press = self.now.held() == 0 && now.held() != 0;
+        let clicked = self.clicked.take_if(|_| is_press);
         self.now = now;
         let (at, held) = ((now.x, now.y), now.held());
         let mut rest = Rest::Nothing;
@@ -182,7 +228,22 @@ impl Hand {
             Grip::Free if !is_press && self.asking.is_none() => return Rest::Windows,
             Grip::Free if !is_press => {}
             Grip::Free => match self.grasp(desk, inputs) {
-                Some(grip) => self.grip = grip,
+                Some(grip) => {
+                    if let Grip::Held(hold) = grip
+                        && hold.button != RIGHT
+                    {
+                        rest = Rest::Raise(hold.window);
+                        self.clicked = hold.edges.is_none().then_some((hold.window, now.ms));
+                    }
+                    self.grip = grip;
+                    if let (Some((window, ms)), Some((last, last_ms))) = (self.clicked, clicked)
+                        && window == last
+                        && ms.wrapping_sub(last_ms) < DOUBLE_MS
+                    {
+                        (self.grip, self.clicked) = (Grip::Spent, None);
+                        rest = Rest::Toggle(window);
+                    }
+                }
                 None if self.asking.is_none() => return Rest::Windows,
                 None => {
                     self.grip = Grip::Spent;
@@ -201,18 +262,33 @@ impl Hand {
                 }
             }
             Grip::Kept { kept, .. } => kept.put(now),
-            Grip::Sweep(_) | Grip::Pick(_) | Grip::Window { is_asked: true, .. }
+            Grip::Sweep(_) | Grip::Pick(_) | Grip::Held(Hold { is_asked: true, .. })
                 if held & !RIGHT != 0 =>
             {
                 self.grip = Grip::Spent;
                 self.give_up(&mut reply);
             }
-            &mut Grip::Window { window, offset, is_asked } => {
-                let _ = desk.move_to(window, at.0 + offset.0, at.1 + offset.1);
-                if held & RIGHT == 0 {
+            Grip::Held(hold) => {
+                let far = at.0.abs_diff(hold.from.0).max(at.1.abs_diff(hold.from.1));
+                hold.is_moved |= far >= MOVED;
+                let Hold { window, button, edges, offset, is_moved, is_asked, .. } = *hold;
+                let area = hold.area(desk, at);
+                if is_moved || held & !button != 0 {
+                    self.clicked = None;
+                }
+                if edges.is_none() && is_moved {
+                    let _ = desk.move_to(window, at.0 + offset.0, at.1 + offset.1);
+                }
+                if edges.is_some() && held & !button != 0 {
+                    self.grip = Grip::Spent;
+                } else if held & button == 0 {
                     self.let_go();
                     if is_asked {
                         self.answer(Question::Drag, format!("{window}\n"), &mut reply);
+                    } else if let Some(area) = area
+                        && desk.window(window).is_ok_and(|window| window.area != area)
+                    {
+                        rest = Rest::Place(window, area);
                     }
                 }
             }
@@ -220,7 +296,7 @@ impl Hand {
                 self.grip = Grip::Free;
                 let Rect { left, top, .. } = Rect::between(from, at);
                 let (width, height) = ((from.0 - at.0).abs() + 1, (from.1 - at.1).abs() + 1);
-                if width.min(height) >= SWEEP_MIN {
+                if width.min(height) >= SIDE_MIN {
                     let text = format!("{left} {top} {width} {height}\n");
                     self.answer(Question::Sweep, text, &mut reply);
                 }
@@ -245,9 +321,31 @@ impl Hand {
     fn grasp<M: Memory>(&mut self, desk: &Desk<M>, inputs: &Inputs) -> Option<Grip> {
         let Pointer { x, y, .. } = self.now;
         let hit = desk.window_at(x, y);
-        let button = match self.now.held() {
+        let held = self.now.held();
+        let hold = |window, edges, corner: (i32, i32)| {
+            Grip::Held(Hold {
+                window,
+                button: held,
+                from: (x, y),
+                edges,
+                offset: (corner.0 - x, corner.1 - y),
+                is_moved: held == RIGHT,
+                is_asked: self.asking.is_some(),
+            })
+        };
+        if let LEFT | MIDDLE = held
+            && self.asking.is_none()
+            && let Some((window, edges)) = desk.edges_at(x, y)
+        {
+            return Some(hold(window, Some(edges), (x, y)));
+        }
+        let button = match held {
             RIGHT => 3,
             MIDDLE => 2,
+            LEFT if self.asking.is_none() => {
+                let hit = hit.filter(|hit| !hit.area.has(x, y))?;
+                return Some(hold(hit.id, None, (hit.area.left, hit.area.top)));
+            }
             _ => return None,
         };
         match self.asking {
@@ -257,12 +355,10 @@ impl Hand {
             Some(Question::Drag) if hit.is_none() => return Some(Grip::Spent),
             Some(Question::Drag) | None => {}
         }
-        let is_asked = self.asking.is_some();
         if let Some(hit) = hit
-            && (is_asked || !hit.area.has(x, y))
+            && (self.asking.is_some() || !hit.area.has(x, y))
         {
-            let offset = (hit.area.left - x, hit.area.top - y);
-            return (button == 3).then_some(Grip::Window { window: hit.id, offset, is_asked });
+            return (button == 3).then(|| hold(hit.id, None, (hit.area.left, hit.area.top)));
         }
         if !self.has_starter || hit.is_some_and(|hit| inputs.has_mouse_open(hit.id)) {
             return None;
@@ -317,8 +413,11 @@ impl Hand {
 
     /// The window `window` is gone or hidden.
     pub fn forget(&mut self, window: u32) {
+        self.clicked.take_if(|(clicked, _)| *clicked == window);
         match self.grip {
-            Grip::Popup { window: id, .. } | Grip::Window { window: id, .. } | Grip::Pick(id)
+            Grip::Popup { window: id, .. }
+            | Grip::Held(Hold { window: id, .. })
+            | Grip::Pick(id)
                 if id == window =>
             {
                 self.let_go()
@@ -398,7 +497,8 @@ impl Hand {
         if self.asking == Some(question) {
             let is_waiting = |other: &Question| self.asked[*other as usize].read.is_some();
             self.asking = QUESTIONS.into_iter().find(is_waiting);
-            if let Grip::Sweep(_) | Grip::Pick(_) | Grip::Window { is_asked: true, .. } = self.grip
+            if let Grip::Sweep(_) | Grip::Pick(_) | Grip::Held(Hold { is_asked: true, .. }) =
+                self.grip
             {
                 self.let_go();
             }
@@ -473,8 +573,10 @@ impl Hand {
             reply((tag, Ok(text.as_bytes())));
         }
         let is_cross = self.asking.is_some() && !matches!(self.grip, Grip::Popup { .. });
-        let outline = match self.grip {
-            Grip::Sweep(from) => Some(Rect::between(from, (self.now.x, self.now.y))),
+        let at = (self.now.x, self.now.y);
+        let outline = match &self.grip {
+            Grip::Sweep(from) => Some(Rect::between(*from, at)),
+            Grip::Held(hold) => hold.area(desk, at),
             _ => None,
         };
         desk.set_marks(if is_cross { Shape::Cross } else { Shape::Arrow }, outline);

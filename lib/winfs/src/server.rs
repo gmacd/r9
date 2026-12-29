@@ -16,7 +16,7 @@ use input::Pointer;
 
 use crate::area::Rect;
 use crate::consoles::{Consoles, WAITING_MAX};
-use crate::desk::{Desk, Surface, WINDOWS_MAX, Window};
+use crate::desk::{Desk, ERR_AREA, SIDE_MIN, Surface, WINDOWS_MAX, Window};
 use crate::hand::{Hand, Question, Rest, part};
 use crate::inputs::{Inputs, Reply, Source};
 use crate::{Memory, Pictures};
@@ -67,6 +67,7 @@ const ERR_NOTDIR: &str = "not a directory";
 const ERR_PERM: &str = "permission denied";
 const ERR_INUSE: &str = "file in use";
 const ERR_BADARG: &str = "bad argument";
+const ERR_RESIZED: &str = "window resized";
 const ERR_NOWRITER: &str = "fb is not open for writing";
 const ERR_BUSY: &str = "too many flips wait";
 const ERR_DIROFFSET: &str = "bad offset in directory";
@@ -197,6 +198,8 @@ struct Fid {
     /// fid does.
     owned: Option<u32>,
     mode: Option<u8>,
+    /// How often the size of the window of the file had changed when it was opened.
+    sizes: u32,
     /// Where the last read of a directory ended, in bytes and in files.
     offset: u64,
     index: usize,
@@ -397,6 +400,13 @@ impl<M: Memory> Server<M> {
         }
     }
 
+    /// It is an error if the window `id` has another size than when `fid`, a file of it, was
+    /// opened.
+    fn check_size(&self, id: u32, fid: u32) -> Result<(), &'static str> {
+        let is_same = self.fid(fid)?.sizes == self.desk.window(id)?.sizes;
+        if is_same { Ok(()) } else { Err(ERR_RESIZED) }
+    }
+
     fn check_new_fid(&self, fid: u32) -> Result<(), &'static str> {
         if fid == NOFID || self.fids.contains_key(&fid) {
             return Err(ERR_FIDUSED);
@@ -459,7 +469,7 @@ impl<M: Memory> Server<M> {
             }
             _ => return Err(ERR_SPEC),
         };
-        self.fids.insert(fid, Fid { node, owned, mode: None, offset: 0, index: 0 });
+        self.fids.insert(fid, Fid { node, owned, mode: None, sizes: 0, offset: 0, index: 0 });
         Ok(R::Attach { qid: node.qid() })
     }
 
@@ -531,8 +541,9 @@ impl<M: Memory> Server<M> {
 
     fn open(&mut self, fid: u32, mode: u8) -> Result<R<'static>, &'static str> {
         let Fid { node, .. } = self.closed_fid(fid)?;
+        let mut sizes = 0;
         if let Some(id) = node.window() {
-            self.desk.window(id)?;
+            sizes = self.desk.window(id)?.sizes;
         }
         let access = mode & 3;
         if mode & !(3 | OTRUNC) != 0 || access == OEXEC {
@@ -550,7 +561,7 @@ impl<M: Memory> Server<M> {
         if let Node::File(id, Kind::Fb) = node
             && access != OREAD
         {
-            if self.writers.contains_key(&id) {
+            if self.writers.get(&id).is_some_and(|&writer| self.check_size(id, writer).is_ok()) {
                 return Err(ERR_INUSE);
             }
             if self.given.contains(&id) || self.desk.window(id)?.pictures.path().is_empty() {
@@ -575,7 +586,8 @@ impl<M: Memory> Server<M> {
             Node::Link(Link::Mouse) => self.hand.start_mouse(),
             _ => {}
         }
-        self.fids.get_mut(&fid).ok_or(ERR_NOFID)?.mode = Some(mode);
+        let opened = self.fids.get_mut(&fid).ok_or(ERR_NOFID)?;
+        (opened.mode, opened.sizes) = (Some(mode), sizes);
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
     }
 
@@ -671,6 +683,7 @@ impl<M: Memory> Server<M> {
         }
         let window = self.desk.window(id)?;
         if kind == Kind::Fb {
+            self.check_size(id, fid)?;
             let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(window.picture_len());
             data.resize(count.min(window.picture_len() - offset), 0);
             window.pictures.read(window.start() + offset, data);
@@ -823,6 +836,7 @@ impl<M: Memory> Server<M> {
             _ => return Err(ERR_BADARG),
         };
         if kind == Kind::Fb {
+            self.check_size(id, fid)?;
             let offset = usize::try_from(offset).map_err(|_| ERR_BADARG)?;
             let count = self.desk.write(id, offset, data)?;
             if count == 0 && !data.is_empty() {
@@ -838,7 +852,7 @@ impl<M: Memory> Server<M> {
         let text = text.strip_suffix('\n').unwrap_or(text);
         match kind {
             Kind::Fbctl => {
-                if self.draw_control(id, text)? {
+                if self.draw_control(id, fid, text)? {
                     self.flips.push(Flip { tag, window: id, count, is_drawn: false });
                     return Ok(None);
                 }
@@ -851,12 +865,12 @@ impl<M: Memory> Server<M> {
         done
     }
 
-    /// Do what `message` to `fbctl` asks, and return whether it was a flip.
-    fn draw_control(&mut self, id: u32, message: &str) -> Result<bool, &'static str> {
+    /// Do what `message` to `fbctl`, open as `fid`, asks, and return whether it was a flip.
+    fn draw_control(&mut self, id: u32, fid: u32, message: &str) -> Result<bool, &'static str> {
         let area = self.desk.window(id)?.area;
-        if !self.writers.contains_key(&id) {
-            return Err(ERR_NOWRITER);
-        }
+        let writer = *self.writers.get(&id).ok_or(ERR_NOWRITER)?;
+        self.check_size(id, writer)?;
+        self.check_size(id, fid)?;
         if message == "double" {
             self.desk.set_double(id, true)?;
             return Ok(false);
@@ -901,7 +915,7 @@ impl<M: Memory> Server<M> {
     /// under it the current one and the highest.  If it was another before, no window is
     /// told of the press.  The wheel moves the text of the window that has the mouse, unless a
     /// program there reads it.  While the mouse is a popup's, or is used for a script, a
-    /// question or a border, no text moves.
+    /// question, a title or a border, no text moves.
     fn point(&mut self, now: Pointer, out: &mut Vec<u8>) {
         let screen = self.desk.screen();
         let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
@@ -914,6 +928,12 @@ impl<M: Memory> Server<M> {
                 let _ = self.window_control(id, "delete", out);
                 return;
             }
+            Rest::Raise(id) => return self.raise(id),
+            Rest::Place(id, area) => {
+                let _ = self.place(id, area, None);
+                return;
+            }
+            Rest::Toggle(id) => return self.toggle(id),
         }
         let hit = self.desk.window_at(x, y);
         let is_its =
@@ -927,8 +947,33 @@ impl<M: Memory> Server<M> {
             let _ = self.desk.scroll(id, (now.turn() * TURN) as isize);
         }
         if let Some(id) = raised {
-            let _ = self.desk.restack(id, true).and_then(|()| self.desk.set_current(id));
+            self.raise(id);
         }
+    }
+
+    /// Make the window `id` the highest and the current one.
+    fn raise(&mut self, id: u32) {
+        let _ = self.desk.restack(id, true).and_then(|()| self.desk.set_current(id));
+    }
+
+    /// Give the window `id` the place `area`, as [`Desk::place`] does.  Who reads its mouse is told
+    /// of another size, and who draws there has to open the files for that again.
+    fn place(&mut self, id: u32, area: Rect, old_area: Option<Rect>) -> Result<(), &'static str> {
+        if self.desk.place(id, area, old_area)? {
+            self.given.retain(|&given| given != id);
+            self.inputs.resize(id);
+        }
+        Ok(())
+    }
+
+    /// Have the window `id` fill the screen, or go back to where it was before it did.  Without the
+    /// memory for that it stays as it is.
+    fn toggle(&mut self, id: u32) {
+        let Ok(window) = self.desk.window(id) else { return };
+        let _ = match window.old_area {
+            Some(old_area) => self.place(id, old_area, None),
+            None => self.place(id, self.desk.whole(), Some(window.area)),
+        };
     }
 
     /// Do what `message` to `wctl` asks.
@@ -946,6 +991,13 @@ impl<M: Memory> Server<M> {
         let numbers: Result<Vec<i32>, _> = words.map(str::parse).collect();
         match (command, &numbers.map_err(|_| ERR_BADARG)?[..]) {
             ("move", &[x, y]) => self.desk.move_to(id, x, y),
+            ("resize", &[x, y, width, height]) => {
+                let area = Rect::checked(x, y, width, height).ok_or(ERR_BADARG)?;
+                if width.min(height) < SIDE_MIN {
+                    return Err(ERR_AREA);
+                }
+                self.place(id, area, None)
+            }
             ("top", []) => self.desk.restack(id, true),
             ("bottom", []) => self.desk.restack(id, false),
             ("current", []) => self.desk.set_current(id),
@@ -1056,15 +1108,8 @@ fn parse_area(text: &str) -> Result<Rect, &'static str> {
     let mut words = text.split(' ').map(|word| word.parse::<i32>().map_err(|_| ERR_BADARG));
     let mut next = || words.next().unwrap_or(Err(ERR_BADARG));
     let (x, y, width, height) = (next()?, next()?, next()?, next()?);
-    let is_right = width >= 0
-        && height >= 0
-        && x.checked_add(width).is_some()
-        && y.checked_add(height).is_some();
-    if is_right && words.next().is_none() {
-        Ok(Rect::new(x, y, width, height))
-    } else {
-        Err(ERR_BADARG)
-    }
+    let is_end = words.next().is_none();
+    Rect::checked(x, y, width, height).filter(|_| is_end).ok_or(ERR_BADARG)
 }
 
 /// `label`, if it can be one.

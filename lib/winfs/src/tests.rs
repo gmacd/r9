@@ -9,12 +9,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use input::{CHANGES_LEN, MOUSE_LEN, Pointer};
+use input::{CHANGES_LEN, MOUSE_LEN, Pointer, says_resized};
 use ninep::msg::{NOFID, NOTAG, Names, ORDWR, OREAD, OWRITE, R, T, VERSION, message_len};
 use ninep::{Stat, record_len};
 use wintext::{PAPER, Terminal};
 
 mod consoles;
+mod resize;
 
 use crate::cursor::Shape;
 use crate::{MSIZE, Memory, PIXEL_LEN, Pictures, Rect, Server, Surface, WINDOWS_MAX};
@@ -133,13 +134,13 @@ fn replies(out: &[u8]) -> Vec<(u16, R<'_>)> {
 }
 
 /// The replies in `out`, with their data as text, in which zero is `|`, and a message of the
-/// mouse is its place and its buttons.
+/// mouse is its place and its buttons, after an `r` if it says that the window was resized.
 fn read_replies(out: &[u8]) -> Vec<(u16, String)> {
     let text = |reply: &R<'_>| match reply {
-        R::Read { data } if data.first() == Some(&b'm') => {
-            assert_eq!(data.len(), MOUSE_LEN);
+        R::Read { data } if data.len() == MOUSE_LEN && b"mr".contains(&data[0]) => {
             let Pointer { x, y, buttons, .. } = Pointer::parse(data).unwrap();
-            format!("{x} {y} {buttons}")
+            let letter = if says_resized(data) { "r " } else { "" };
+            format!("{letter}{x} {y} {buttons}")
         }
         R::Read { data } => core::str::from_utf8(data).unwrap().replace('\0', "|"),
         R::Write { count } => count.to_string(),
@@ -181,8 +182,12 @@ impl Client {
     /// Have the machine's mouse be at `x`, `y` with `buttons`, and return all replies but
     /// that to this.
     fn point(&mut self, x: i32, y: i32, buttons: u32) -> Vec<(u16, String)> {
-        let message = Pointer { x, y, buttons, ms: 7 }.message();
-        self.tell(MOUSE, &message)
+        self.point_at(x, y, buttons, 7)
+    }
+
+    /// Do that at the time `ms`.
+    fn point_at(&mut self, x: i32, y: i32, buttons: u32, ms: u32) -> Vec<(u16, String)> {
+        self.tell(MOUSE, &Pointer { x, y, buttons, ms }.message())
     }
 
     /// Have the machine's keyboard say `messages`, in which `|` is zero.
@@ -349,8 +354,46 @@ struct Model {
     /// What `mouse` and `kbd` are to give, one message after another.
     clicks: Vec<String>,
     keys: String,
-    /// The mouse was last told to be here, as the window counts.
+    /// The mouse was last told to be here, as the window counts, with these buttons.
     place: (i32, i32),
+    pressed: u32,
+    /// Where it was before it filled the screen.
+    old: Option<Rect>,
+    /// It has another size than when `fb` was opened.
+    is_stale: bool,
+}
+
+/// What a button holds: a window, or its left, top, right and bottom edge.
+#[derive(Clone, Copy)]
+struct Held {
+    root: u32,
+    button: u32,
+    edges: [bool; 4],
+    from: (i32, i32),
+    /// How far the window's corner is from the mouse.
+    offset: (i32, i32),
+    is_moved: bool,
+}
+
+impl Held {
+    /// `rect` with the edges at the mouse.
+    fn pulled(&self, mut rect: Rect, (x, y): (i32, i32)) -> Rect {
+        let (across, down) = (x - self.from.0, y - self.from.1);
+        let [left, top, right, bottom] = self.edges;
+        if left {
+            rect.left = (rect.left + across).clamp(rect.right - 4096, rect.right - 8);
+        }
+        if top {
+            rect.top = (rect.top + down).clamp(rect.bottom - 4096, rect.bottom - 8);
+        }
+        if right {
+            rect.right = (rect.right + across).clamp(rect.left + 8, rect.left + 4096);
+        }
+        if bottom {
+            rect.bottom = (rect.bottom + down).clamp(rect.top + 8, rect.top + 4096);
+        }
+        rect
+    }
 }
 
 /// The windows, the lowest first, and the machine's mouse and keyboard, as they should be.
@@ -360,8 +403,13 @@ struct World {
     /// The windows that have the keys and the mouse, by the fid of their directory.
     current: Option<u32>,
     holder: Option<u32>,
-    /// The window that a border moves, and how far its corner is from the mouse.
-    carried: Option<(u32, i32, i32)>,
+    held: Option<Held>,
+    /// The time, the window whose title was clicked last, and when.
+    ms: u32,
+    clicked: Option<(u32, u32)>,
+    /// How often the mouse gave a window another size, and a double click did.
+    pulled: usize,
+    toggled: usize,
     cross: bool,
     outline: Option<Rect>,
     cursor: Option<(i32, i32)>,
@@ -401,6 +449,7 @@ impl World {
         let is_held = self.buttons != 0;
         if let Some(model) = self.find(Some(root)).filter(|_| is_held) {
             model.clicks.push(format!("{} {} 0", model.place.0, model.place.1));
+            model.pressed = 0;
         }
         self.holder = None;
     }
@@ -419,30 +468,39 @@ impl World {
         let is_held = self.buttons != 0;
         let is_in = hit.is_some_and(|at| self.models[at].rect.has(x, y));
         let popup = self.models.iter().position(|model| model.is_popup);
-        if popup.is_none() && !is_held && buttons == 4 && hit.is_some() && !is_in {
-            let Model { root, rect, .. } = self.models[hit.unwrap()];
-            self.carried = Some((root, rect.left - x, rect.top - y));
-        }
+        let is_press = !is_held && buttons != 0;
+        let last = self.clicked.take_if(|_| is_press);
+        let grasped = if is_press && popup.is_none() { self.grasp(x, y, buttons) } else { None };
         if !is_held {
-            self.holder = hit_root.filter(|_| is_in && hit_root == self.current);
+            let is_its = is_in && hit_root == self.current && grasped.is_none();
+            self.holder = hit_root.filter(|_| is_its);
+        }
+        if let Some(held) = grasped {
+            self.held = grasped;
+            if buttons != 4 {
+                self.raise(held.root);
+            }
+            if buttons == 1 && held.edges == [false; 4] {
+                self.clicked = Some((held.root, self.ms));
+                if last.is_some_and(|(root, ms)| root == held.root && self.ms - ms < 500) {
+                    (self.held, self.clicked) = (None, None);
+                    self.find(Some(held.root)).unwrap().toggle();
+                    self.toggled += 1;
+                }
+            }
         }
         let is_dismissed =
             popup.is_some_and(|at| !is_held && buttons != 0 && !self.models[at].rect.has(x, y));
         if let Some(at) = popup {
             self.holder = Some(self.models[at].root).filter(|_| !is_dismissed);
         }
-        if let Some((root, left, top)) = self.carried {
-            if let Some(Model { rect, .. }) = self.find(Some(root)) {
-                *rect = rect.moved(x + left - rect.left, y + top - rect.top);
-            }
-            self.carried.take_if(|_| buttons & 4 == 0);
-        }
+        self.pull(x, y, buttons);
         let is_changed = buttons != self.buttons;
         if let Some(model) = self.find(self.holder) {
             let place = (x - model.rect.left, y - model.rect.top);
             if place != model.place || is_changed {
                 model.clicks.push(format!("{} {} {buttons}", place.0, place.1));
-                model.place = place;
+                (model.place, model.pressed) = (place, buttons);
             }
         }
         (self.cursor, self.buttons) = (Some((x, y)), buttons);
@@ -450,17 +508,146 @@ impl World {
             self.models.remove(popup.unwrap());
         } else if let Some(at) = hit
             && popup.is_none()
+            && grasped.is_none()
             && !is_held
             && buttons & 1 != 0
         {
-            let model = self.models.remove(at);
-            self.models.push(model);
-            self.focus(hit_root);
+            self.raise(self.models[at].root);
         }
+    }
+
+    /// Make the window `root` the highest and the current one, where there is no popup.
+    fn raise(&mut self, root: u32) {
+        let at = self.models.iter().position(|model| model.root == root).unwrap();
+        let model = self.models.remove(at);
+        self.models.push(model);
+        self.focus(Some(root));
+    }
+
+    /// What a press of `button` at `x`, `y` holds, if it is for no window's program.
+    fn grasp(&self, x: i32, y: i32, button: u32) -> Option<Held> {
+        let held = |model: &Model, edges| Held {
+            root: model.root,
+            button,
+            edges,
+            from: (x, y),
+            offset: (model.rect.left - x, model.rect.top - y),
+            is_moved: button == 4,
+        };
+        let mut highest_first = self.models.iter().rev().filter(|model| !model.is_hidden);
+        if button == 1 || button == 2 {
+            let is_near = |model: &&Model| {
+                let Rect { left, top, right, bottom } = model.rect;
+                (left - 6..right + 6).contains(&x) && (top - 30..bottom + 6).contains(&y)
+            };
+            if let Some(model) = highest_first.clone().find(is_near)
+                && let Some(edges) = model.edges(x, y)
+            {
+                return Some(held(model, edges));
+            }
+        }
+        let hit = highest_first.find(|model| model.pixel(x, y, false).is_some())?;
+        let is_title = !hit.rect.has(x, y) && (button == 1 || button == 4);
+        is_title.then(|| held(hit, [false; 4]))
+    }
+
+    /// Move what is held to the mouse, or give it up, or have a window get the size it was
+    /// given.
+    fn pull(&mut self, x: i32, y: i32, buttons: u32) {
+        let Some(mut held) = self.held else { return };
+        let (across, down) = (x - held.from.0, y - held.from.1);
+        held.is_moved |= across.abs() >= 4 || down.abs() >= 4;
+        self.held = Some(held);
+        let (is_let_go, has_other) = (buttons & held.button == 0, buttons & !held.button != 0);
+        if held.is_moved || has_other {
+            self.clicked = None;
+        }
+        let is_whole = held.edges == [false; 4];
+        if is_let_go || (has_other && !is_whole) {
+            self.held = None;
+        }
+        let model = self.find(Some(held.root)).unwrap();
+        if !held.is_moved {
+            return;
+        }
+        if is_whole {
+            let Rect { left, top, .. } = model.rect;
+            model.rect = model.rect.moved(x + held.offset.0 - left, y + held.offset.1 - top);
+            return;
+        }
+        let rect = held.pulled(model.rect, (x, y));
+        if is_let_go && !has_other && rect != model.rect {
+            model.place(rect, None);
+            self.pulled += 1;
+        }
+    }
+
+    /// The place that the window would have whose edge is held.
+    fn wanted(&self) -> Option<Rect> {
+        let held = self.held.filter(|held| held.is_moved && held.edges != [false; 4])?;
+        let model = self.models.iter().find(|model| model.root == held.root)?;
+        Some(held.pulled(model.rect, self.cursor?))
+    }
+
+    /// Nothing holds the window `root` any more.
+    fn let_go_of(&mut self, root: u32) {
+        self.clicked.take_if(|(clicked, _)| *clicked == root);
+        self.held.take_if(|held| held.root == root);
     }
 }
 
 impl Model {
+    /// Have the picture be at `rect`, and the window lose what of it has no room there.
+    fn place(&mut self, rect: Rect, old: Option<Rect>) {
+        let was = core::mem::replace(&mut self.rect, rect);
+        self.old = old;
+        if (was.width(), was.height()) == (rect.width(), rect.height()) {
+            return;
+        }
+        let pixel = |x, y| {
+            let is_in = x < was.width() && y < was.height();
+            if is_in { self.shown[(y * was.width() + x) as usize] } else { 0 }
+        };
+        let row = |y| (0..rect.width()).map(move |x| (x, y));
+        self.shown = (0..rect.height()).flat_map(row).map(|(x, y)| pixel(x, y)).collect();
+        self.hidden = vec![0; self.shown.len()];
+        self.terminal.resize(rect.width() as usize, rect.height() as usize);
+        (self.double, self.is_stale) = (false, true);
+        match self.clicks.first_mut() {
+            Some(first) => first.insert_str(0, "r "),
+            None => {
+                let (x, y) = self.place;
+                self.clicks.push(format!("r {x} {y} {}", self.pressed));
+            }
+        }
+    }
+
+    /// Fill the screen, or go back.
+    fn toggle(&mut self) {
+        match self.old {
+            Some(old) => self.place(old, None),
+            None => self.place(
+                Rect { left: 2, top: 26, right: WIDTH as i32 - 2, bottom: HEIGHT as i32 - 2 },
+                Some(self.rect),
+            ),
+        }
+    }
+
+    /// The left, top, right and bottom edge that `x`, `y`, which is near the window, is on.
+    fn edges(&self, x: i32, y: i32) -> Option<[bool; 4]> {
+        let Rect { left, top, right, bottom } = self.rect;
+        let far = [x - left + 2, y - top + 26, right + 1 - x, bottom + 1 - y];
+        let within = |reach| {
+            let [left, top, right, bottom] = far;
+            let is_near = |this: i32, other: i32| this < reach && this < other;
+            let (is_left, is_top) = (left < reach && left <= right, top < reach && top <= bottom);
+            [is_left, is_top, is_near(right, left), is_near(bottom, top)]
+        };
+        let [is_left, is_top, is_right, is_bottom] = within(2);
+        let is_edge = is_left || (is_top && top - 26 > 0) || is_right || is_bottom;
+        is_edge.then(|| within(16))
+    }
+
     /// The pixel at `x`, `y` of the screen, if the window has one there.
     fn pixel(&self, x: i32, y: i32, is_current: bool) -> Option<u32> {
         let Rect { left, top, right, bottom } = self.rect;
@@ -494,7 +681,8 @@ fn check_picture(client: &Client, world: &World) {
         for x in 0..WIDTH as i32 {
             let shape = if world.cross { Shape::Cross } else { Shape::Arrow };
             let mark = world.cursor.and_then(|(left, top)| shape.pixel(x - left, y - top));
-            let is_line = world.outline.is_some_and(|Rect { left, top, right, bottom }| {
+            let outline = world.outline.or(world.wanted());
+            let is_line = outline.is_some_and(|Rect { left, top, right, bottom }| {
                 let is_inside = |by| {
                     (left + by..right - by).contains(&x) && (top + by..bottom - by).contains(&y)
                 };
@@ -557,13 +745,27 @@ fn new_model_of(client: &mut Client, random: &mut Random, is_popup: bool) -> Mod
         clicks: Vec::new(),
         keys: String::new(),
         place: (0, 0),
+        pressed: 0,
+        old: None,
+        is_stale: false,
     }
 }
 
 /// Draw at random in `model`, through the file or its memory, and flip.  Return the tag
 /// of the flip.
 fn draw(client: &mut Client, model: &mut Model, random: &mut Random, tag: u16) -> Option<u16> {
-    let fb = model.fb?;
+    let mut fb = model.fb?;
+    if model.is_stale {
+        for (fid, text) in [(fb, "abcd"), (model.fbctl, "double"), (model.fbctl, "flip")] {
+            assert_eq!(client.write(fid, text).unwrap_err(), "window resized");
+        }
+        if random.below(2) == 0 {
+            return None;
+        }
+        open_fb(client, model);
+        client.clunk(fb);
+        fb = model.fb?;
+    }
     let width = model.rect.width() as usize;
     let len = model.shown.len();
     if !model.double {
@@ -625,9 +827,20 @@ fn play(client: &mut Client, world: &mut World, random: &mut Random) {
     {
         (x, y) = (last_x, last_y);
     }
-    let buttons = [world.buttons, 0, 1, 1, random.below(8) as u32][random.below(5)];
-    client.point(x, y, buttons);
-    world.point(x, y, buttons);
+    let mut clicks = vec![[world.buttons, 0, 1, 1, random.below(8) as u32][random.below(5)]];
+    if world.buttons == 0 && !world.models.is_empty() && random.below(2) == 0 {
+        let rect = world.models[random.below(world.models.len())].rect;
+        let place = |from: i32, to: i32, at| [from - 1, (from + to) / 2, to][at];
+        x = place(rect.left, rect.right, random.below(3));
+        y = [rect.top - 13, place(rect.top - 24, rect.bottom, random.below(3))][random.below(2)];
+        clicks = [vec![1], vec![2], vec![1, 0, 1], vec![1, 0, 1, 0]][random.below(4)].clone();
+    }
+    let (x, y) = (x.clamp(0, WIDTH as i32 - 1), y.clamp(0, HEIGHT as i32 - 1));
+    for buttons in clicks {
+        world.ms += random.below(400) as u32;
+        client.point_at(x, y, buttons, world.ms);
+        world.point(x, y, buttons);
+    }
 }
 
 /// Close all files of `model`, and with them its window.
@@ -652,33 +865,37 @@ fn add_popup(client: &mut Client, world: &mut World, random: &mut Random) {
     let top = (y - height / 2).max(0).min(screen_height - height);
     model.rect = Rect::new(left, top, width, height);
     if world.buttons != 0 {
-        model.place = (x - left, y - top);
+        (model.place, model.pressed) = ((x - left, y - top), world.buttons);
         model.clicks.push(format!("{} {} {}", x - left, y - top, world.buttons));
     }
     if let Some(holder) = world.holder {
         world.drop_mouse_of(holder);
     }
-    world.carried = None;
+    world.held = None;
     world.holder = Some(model.root);
     world.models.push(model);
 }
 
+/// Open `fb` of `model`, and `fbctl` again.
+fn open_fb(client: &mut Client, model: &mut Model) {
+    model.fb = Some(client.open(model.root, "fb", ORDWR).unwrap());
+    client.clunk(model.fbctl);
+    model.fbctl = client.open(model.root, "fbctl", ORDWR).unwrap();
+    let path = client.get(model.root, "fbmem").unwrap();
+    let made: usize = path.trim_end().parse().unwrap();
+    model.memory = client.segments.made.borrow()[made].clone();
+    model.is_stale = false;
+}
+
 /// Close `fb` of `model` if it is open, and open it if not.
 fn open_or_close_fb(client: &mut Client, model: &mut Model) {
-    model.fb = match model.fb.take() {
+    match model.fb.take() {
         Some(fb) => {
             client.clunk(fb);
             (model.double, model.is_drawn) = (false, false);
-            None
         }
-        None => {
-            let fb = client.open(model.root, "fb", ORDWR).unwrap();
-            let path = client.get(model.root, "fbmem").unwrap();
-            let made: usize = path.trim_end().parse().unwrap();
-            model.memory = client.segments.made.borrow()[made].clone();
-            Some(fb)
-        }
-    };
+        None => open_fb(client, model),
+    }
 }
 
 /// Do something at random to one of the windows, or to how many there are.
@@ -710,7 +927,16 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
     let at = random.below(count);
     let model = &mut world.models[at];
     let root = model.root;
-    match random.below(11) {
+    match random.below(13) {
+        11 | 12 => {
+            let [x, y] = [WIDTH, HEIGHT].map(|side| random.below(side + 80) as i32 - 60);
+            let [width, height] = [(); 2].map(|()| random.below(90) as i32 + 3);
+            let done = client.write(model.ctl, &format!("resize {x} {y} {width} {height}"));
+            assert_eq!(done.is_err(), width < 8 || height < 8);
+            if done.is_ok() {
+                model.place(Rect::new(x, y, width, height), None);
+            }
+        }
         8 | 9 => {
             let text = ["a", "word\n", "a longer line\n", "\r", "\x08\t", "é"][random.below(6)];
             client.write(model.cons, text).unwrap();
@@ -739,7 +965,7 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
             let command = if model.is_hidden { "hide" } else { "unhide" };
             client.write(model.ctl, command).unwrap();
             if model.is_hidden {
-                world.carried.take_if(|(carried, ..)| *carried == root);
+                world.let_go_of(root);
                 world.drop_mouse_of(root);
             }
             world.settle();
@@ -758,7 +984,7 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
         _ => {
             let model = world.models.remove(at);
             let_go(client, &model);
-            world.carried.take_if(|(carried, ..)| *carried == root);
+            world.let_go_of(root);
             if world.holder == Some(root) {
                 world.holder = None;
             }
@@ -769,7 +995,8 @@ fn act(client: &mut Client, world: &mut World, random: &mut Random) {
 
 #[test]
 fn every_frame_is_the_windows_on_top_of_each_other() {
-    for seed in 0..30 {
+    let (mut pulled, mut toggled) = (0, 0);
+    for seed in 0..60 {
         let mut random = Random(seed);
         let mut client = Client::new();
         let mut world = World::default();
@@ -795,7 +1022,9 @@ fn every_frame_is_the_windows_on_top_of_each_other() {
             assert!(!client.frame(), "nothing changed");
         }
         assert_eq!(client.segments.live.get(), world.models.len());
+        (pulled, toggled) = (pulled + world.pulled, toggled + world.toggled);
     }
+    assert!(pulled > 20 && toggled > 10, "the mouse resized {pulled} times, a click {toggled}");
 }
 
 #[test]

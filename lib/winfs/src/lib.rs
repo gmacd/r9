@@ -39,6 +39,7 @@ mod area;
 mod consoles;
 mod cursor;
 mod desk;
+mod edges;
 mod hand;
 mod inputs;
 mod overlay;
