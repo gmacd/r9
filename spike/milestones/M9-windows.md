@@ -27,7 +27,19 @@ knows about windows.
 | Spec | Tree |
 |---|---|
 | none | a directory for each window, by number, for a control program or a script. Mounted on `/mnt`, the third window is moved by `echo move 100 100 >/mnt/3/wctl` |
-| `new [-r x y width height] [-l label]` | makes a window, and shows its directory |
+| `new [-m] [-r x y width height] [-l label]` | makes a window, and shows its directory. With `-m` it is a popup, for a menu: see below |
+
+Beside the windows' directories the first has three files (T15a):
+
+| File | A read gives |
+|---|---|
+| `sweep` | `x y width height` of the rectangle that the user draws with the right button, once that is done |
+| `pick` | the number of the window that the user clicks with the right button |
+| `hidden` | the labels of the hidden windows, each on a line |
+
+- `sweep` and `pick` have one reader each. An open gives one answer, and then the end of the file. Another button gives up: the answer is empty.
+- A **popup** has no border, is above all others and all on the screen, and has the mouse until it goes, but never the keys. Its middle is where the press was
+  that it is for, or where the mouse is. Of `-r` only the size counts. There is one at a time. Its `wctl` takes only `delete`. A press beside it removes it.
 
 A window's directory:
 

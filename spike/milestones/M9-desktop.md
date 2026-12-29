@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 is written and reviewed, T13 written. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 and T13 are done, T15a is written and not reviewed. Follows `M9-windows.md`.
 
 Graham decided:
 
