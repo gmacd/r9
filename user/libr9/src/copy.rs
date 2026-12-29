@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{Error, File, OREAD, OWRITE, Stat, path, path_stat, report};
+use crate::{Error, File, OREAD, OWRITE, OwnedStat, Stat, path, path_stat, report};
 
 /// The path of the file at fault, and what went wrong with it.
 pub type Fault<'a> = (&'a str, Error);
@@ -42,6 +42,51 @@ fn path_in<'a>(dir: &str, file: &str, buf: &'a mut [u8]) -> Result<&'a str, Erro
     path::join(dir, &path_stat(file)?.name, buf)
 }
 
+/// Whether `source` and `dest`, which had the stats `stat` and then `old`, may be one file: a
+/// copy would empty it.  Nothing tells one that is reached by two mounts of its server from two
+/// that have the same number, name and stat, so those are taken for one when they hold the same.
+/// While the source is changed by another program nothing can be told, and they are too.
+pub fn may_be_one(source: &str, stat: &OwnedStat, dest: &str, old: &OwnedStat) -> bool {
+    if !old.is_twin(stat) || stat.is_dir() {
+        return old.is_same_file(stat);
+    }
+    let is_alike = || holds_same(source, dest, stat.length).unwrap_or(true);
+    old.is_unchanged(stat) && is_alike()
+        || !path_stat(source).is_ok_and(|now| now.is_unchanged(stat))
+}
+
+/// Whether the first `len` bytes of two files are the same.
+fn holds_same(one: &str, other: &str, len: u64) -> Result<bool, Error> {
+    let (one, other) = (File::open(one, OREAD)?, File::open(other, OREAD)?);
+    let mut blocks = [[0; BLOCK]; 2];
+    let mut left = len;
+    while left > 0 {
+        let want = left.min(BLOCK as u64) as usize;
+        let [a, b] = &mut blocks;
+        let (a, b) = (fill(&one, &mut a[..want])?, fill(&other, &mut b[..want])?);
+        if a != b {
+            return Ok(false);
+        }
+        if a.len() < want {
+            break;
+        }
+        left -= want as u64;
+    }
+    Ok(true)
+}
+
+/// Read into `block` until it is full or the file ends, and return what was read.
+fn fill<'a>(file: &File, block: &'a mut [u8]) -> Result<&'a [u8], Error> {
+    let mut len = 0;
+    while len < block.len() {
+        match file.read(&mut block[len..])? {
+            0 => break,
+            count => len += count,
+        }
+    }
+    Ok(&block[..len])
+}
+
 /// A copy of a plain file that has been started: the target is there, and empty.
 pub struct Copying<'a> {
     source: &'a str,
@@ -55,7 +100,7 @@ pub struct Copying<'a> {
 impl<'a> Copying<'a> {
     /// Open `source`, and then make `dest` with its mode, or empty it when it is
     /// there.  A directory as either is refused, and so are two paths of one file, as far as
-    /// [`may_be_same_file`](crate::OwnedStat::may_be_same_file) can tell.
+    /// [`may_be_one`] can tell.
     pub fn start(source: &'a str, dest: &'a str) -> Result<Copying<'a>, Fault<'a>> {
         let stat = path_stat(source).map_err(|err| (source, err))?;
         if stat.is_dir() {
@@ -63,7 +108,7 @@ impl<'a> Copying<'a> {
         }
         let old = path_stat(dest).ok();
         if let Some(old) = &old {
-            if old.may_be_same_file(&stat) {
+            if may_be_one(source, &stat, dest, old) {
                 return Err((source, "cannot copy a file onto itself".into()));
             }
             if old.is_dir() {

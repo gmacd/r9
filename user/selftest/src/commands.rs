@@ -304,8 +304,63 @@ fn keeps_twice_mounted(name: &str, error: &str) {
     expect_file("one/f", b"kept", 0o644);
     works(name, &["one/f", "two/g"]);
     expect_file("one/g", b"kept", 0o644);
+    keeps_while_written(name, error);
     unbind("one");
     unbind("two");
+}
+
+/// Expect the same where the file is written all the while, so that no two stats are alike.
+#[track_caller]
+fn keeps_while_written(name: &str, error: &str) {
+    let old = [b'x'; 5000];
+    make_file("one/log", &old, 0o644);
+    let writer = match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(Forked::Child) => {
+            let file = File::append("one/log", 0o644);
+            let file = file.unwrap_or_else(|err| libr9::fail("one/log", err));
+            for _ in 0..1_000_000 {
+                file.write(b"y").unwrap_or_else(|err| libr9::fail("one/log", err));
+            }
+            libr9::exits("too many writes")
+        }
+        Ok(Forked::Parent(pid)) => pid,
+        Err(err) => libr9::fail("fork", err),
+    };
+    while path_stat("one/log").is_ok_and(|stat| stat.length == 5000) {
+        libr9::sleep(1);
+    }
+    for _ in 0..10 {
+        fails(name, &["one/log", "two/log"], &[("one/log", error)]);
+    }
+    write_file(&format!("/proc/{writer}/ctl"), b"kill");
+    expect(libr9::wait().is_ok_and(|ended| ended.pid == writer), "a writer did not end");
+    expect(read_file("one/log").starts_with(&old), "a file that was written was lost");
+}
+
+/// Expect `name` to put a file in the place of one on another server that has the same stat, but
+/// not when they hold the same, for then they may be one.
+#[track_caller]
+fn tells_twins_apart(name: &str, error: &str) {
+    for (dir, text) in [("left", b"one"), ("right", b"two")] {
+        make_dir(dir);
+        works("ramfs", &[dir]);
+        make_file(&format!("{dir}/f"), text, 0o644);
+        make_file(&format!("{dir}/g"), b"same", 0o644);
+        for file in ["f", "g"] {
+            set_time(&format!("{dir}/{file}"), 0);
+        }
+    }
+    for file in ["f", "g"] {
+        let [left, right] = ["left", "right"].map(|dir| path_stat(&format!("{dir}/{file}")));
+        let is_alike =
+            left.is_ok_and(|left| right.is_ok_and(|right| left.may_be_same_file(&right)));
+        expect(is_alike, "files of two servers had other stats");
+    }
+    fails(name, &["left/g", "right/g"], &[("left/g", error)]);
+    works(name, &["left/f", "right/f"]);
+    expect_file("right/f", b"one", 0o644);
+    unbind("left");
+    unbind("right");
 }
 
 /// The bytes of a file that does not fit in a tree of a megabyte.
@@ -347,6 +402,7 @@ fn check_cp() {
     expect_file("d/a", &data, 0o600);
 
     keeps_twice_mounted("cp", SELF);
+    tells_twins_apart("cp", SELF);
 
     make_large();
     fails("cp", &["large", "new", "full"], &[("full/large", "file system full")]);
@@ -413,6 +469,7 @@ fn check_mv() {
     expect_file("a", b"a", 0o644);
 
     keeps_twice_mounted("mv", SELF);
+    tells_twins_apart("mv", SELF);
 
     make_large();
     fails("mv", &["large", "a", "full"], &[("full/large", "file system full")]);

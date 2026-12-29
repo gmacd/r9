@@ -47,9 +47,20 @@ impl OwnedStat {
     /// mount, and nothing says that its files are the same ones.  Two that differ in no more
     /// than that and in when they were read are taken for one, to be safe.
     pub fn may_be_same_file(&self, other: &OwnedStat) -> bool {
-        let is_mounted = self.ty == u16::from(b'M');
-        let twin = || OwnedStat { dev: other.dev, atime: other.atime, ..self.clone() };
-        self.is_same_file(other) || is_mounted && twin() == *other
+        self.is_same_file(other) || self.is_twin(other) && self.is_unchanged(other)
+    }
+
+    /// Whether both have one number and one name on two mounts, as a file has that is reached by
+    /// both, whatever is written to it between the two stats.
+    pub fn is_twin(&self, other: &OwnedStat) -> bool {
+        let id = |stat: &OwnedStat| (stat.ty, stat.qid.path, stat.qid.ty);
+        let is_mounted = self.ty == u16::from(b'M') && self.dev != other.dev;
+        is_mounted && id(self) == id(other) && self.name == other.name
+    }
+
+    /// Whether both say the same, except for the mount and when the file was read.
+    pub fn is_unchanged(&self, other: &OwnedStat) -> bool {
+        OwnedStat { dev: other.dev, atime: other.atime, ..self.clone() } == *other
     }
 
     /// The order by name, in bytes.
@@ -191,6 +202,12 @@ mod tests {
         assert!(!may(stat, Stat { dev: 3, mtime: 1, ..stat }));
         assert!(!may(stat, Stat { dev: 3, qid: Qid { version: 2, ..qid }, ..stat }));
         assert!(!may(Stat { ty: 99, ..stat }, Stat { ty: 99, dev: 3, ..stat }));
+
+        let twin = |other: Stat| OwnedStat::from(&stat).is_twin(&OwnedStat::from(&other));
+        assert!(twin(Stat { dev: 3, length: 0, qid: Qid { version: 2, ..qid }, ..stat }));
+        assert!(!twin(Stat { length: 0, ..stat }));
+        assert!(!twin(Stat { dev: 3, name: "b", ..stat }));
+        assert!(!twin(Stat { dev: 3, qid: Qid { path: 8, ..qid }, ..stat }));
     }
 
     #[test]
