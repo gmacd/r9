@@ -1,0 +1,3 @@
+main9: started
+hdmi0: looked
+console: ready

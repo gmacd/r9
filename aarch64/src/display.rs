@@ -137,6 +137,12 @@ fn valve(dt: &DeviceTree, channel: usize) -> Result<(PhysRange, usize)> {
     Ok((range, gic::intid_from_dt(dt, node, 0)?))
 }
 
+/// The HDMI port that shows the screen, if r9 drives the display.  Each channel of the
+/// scaler feeds the port of its number.
+pub fn port() -> Option<usize> {
+    DISPLAY.get().map(|display| (display.channel - CHANNELS) / CHANNEL_LEN)
+}
+
 fn interrupt(_intid: usize) {
     if let Some(display) = DISPLAY.get() {
         display.interrupt();
