@@ -31,7 +31,8 @@
 //! may be twice the limit, and while that grows there is the old one besides.
 //!
 //! A caller that fails halfway through a group calls [`Text::take_back`].  That can't
-//! be done for a group that is too large.  To know before the first change, add up the
+//! be done for a group that is too large.  [`Text::could_undo`] tells before a change, and to
+//! know before the first of a group, add up the
 //! bytes that all changes take out and put in, and [`RECORD`] for each: the sum must not be
 //! over the limit.
 //!
@@ -177,6 +178,13 @@ impl Text {
             self.buffer.splice(change.at, change.old, new);
         }
         Ok(Changed { change, is_undoable: !self.history.is_lost() })
+    }
+
+    /// Whether a change that puts `new` bytes in place of the text in `range` could be undone
+    /// if it were the next, or its group is too large for the history then.
+    pub fn could_undo(&self, range: Range<usize>, new: usize) -> bool {
+        let range = self.whole(range);
+        self.history.can_keep(Change { at: range.start, old: range.len(), new })
     }
 
     /// Have the next change start a new group.

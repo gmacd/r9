@@ -71,22 +71,22 @@ const PARTS: [&[u8]; 20] = [
 ];
 
 /// A generator of numbers that are not quite random, the same for the same seed.
-struct Random(u64);
+pub struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Random {
+    pub fn new(seed: u64) -> Random {
         Random((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
 
     /// A number below `limit`.
-    fn below(&mut self, limit: usize) -> usize {
+    pub fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 11) % limit as u64) as usize
     }
 
-    fn bytes(&mut self, parts: usize) -> Vec<u8> {
+    pub fn bytes(&mut self, parts: usize) -> Vec<u8> {
         (0..parts).flat_map(|_| PARTS[self.below(PARTS.len())]).copied().collect()
     }
 
@@ -106,13 +106,13 @@ impl Random {
     }
 }
 
-struct Screen {
-    width: usize,
-    pixels: Vec<u32>,
+pub struct Screen {
+    pub width: usize,
+    pub pixels: Vec<u32>,
 }
 
 impl Screen {
-    fn new(width: usize, height: usize) -> Screen {
+    pub fn new(width: usize, height: usize) -> Screen {
         Screen { width, pixels: vec![OUTSIDE; width * height] }
     }
 
@@ -532,7 +532,7 @@ fn run(seed: u64, steps: usize) {
 
 /// How many random runs a test does: the number in the variable `ACME_ROUNDS` if there is
 /// one, and `usual` if not, or `few` under Miri.
-fn rounds(usual: u64, few: u64) -> u64 {
+pub fn rounds(usual: u64, few: u64) -> u64 {
     match std::env::var("ACME_ROUNDS") {
         Ok(text) => text.parse().unwrap(),
         Err(_) if cfg!(miri) => few,
@@ -823,7 +823,7 @@ fn an_area_off_the_screen_is_cut() {
 }
 
 /// Print the middle and the longest of the times that `act` takes.
-fn time(name: &str, count: usize, mut act: impl FnMut(usize)) {
+pub fn time(name: &str, count: usize, mut act: impl FnMut(usize)) {
     let mut times: Vec<_> = (0..count)
         .map(|n| {
             let start = Instant::now();

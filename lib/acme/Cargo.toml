@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 edittext = { path = "../edittext" }
 font = { path = "../font" }
+input = { path = "../input" }
