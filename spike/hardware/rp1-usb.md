@@ -208,3 +208,24 @@ are in `lib/usb/src/tests/board.rs`, but for the mouse's device descriptor.
   about running, turning and firing together and about keys that stick. Not tried yet: repeat, the
   shell, the mouse. Which of its two
   interfaces the keyboard types on isn't known.
+
+Twenty boots of `spike/usb` (da810cb) by remote reset, 2026-12-29: all passed `pi500.txt`.
+
+- The keyboard and the mouse were found in each. On both controllers all 10000 commands ended by an
+  interrupt, 0 found late, 56 ms.
+- r9 said `rp1 is kept from memory` at each of the 19 resets of a kernel with this driver.
+
+By hand, on `spike/m14-smp` (223623e) with four CPUs, 2026-12-29:
+
+- Typed at the built-in keyboard and compared on the serial console: all letters with and without
+  Shift, the digits, and the characters of the UK layout, among them £ " @ # ~ \\ | ¬ `. All right.
+  Repeat, Backspace and ^C work. So does AltGr+4 for €.
+- A second mouse, 093a:2510, at **low speed**: endpoint 0 has packets of 8 bytes, and its interrupt
+  endpoint 4, every 10 ms. Movement, three buttons and the wheel both ways work, over 1766 messages.
+- **Plugged in by hand it often fails** with "crc/timeout": once it had no address after three tries,
+  and twice it had one and then stopped answering. Left in its socket, `usbd` set it up 15 times out
+  of 15. The plug's bounce is suspected, but was not seen directly.
+- `usbd` now resets the port of a device that is silent (`spike/m13-t9-replug`). The mouse went silent
+  3 times in about 10 plugs with it, and came back by itself each time.
+- The sockets, looking at the back: the left one is port 2 of the first controller, the one in the
+  middle port 1 of the second, and the right one port 1 of the first. The mouse works in all three.

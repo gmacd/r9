@@ -57,6 +57,8 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M12 | Pi 500+ | Everything above on real hardware (`milestones/M12.md`) |
 | M13 | USB | xHCI, a keyboard and a mouse, on `virt` and the Pi 500+; before the rest of M9 (`milestones/M13.md`) |
 | M14 | Doom | The C game, ported, as a user program on the Pi 500+, with sound over HDMI (`milestones/M14.md`) |
+| M15 | SD card image | An image that starts the Pi 500+ from its card alone: a core in the RAM drive, the rest on the card, which programs can write to |
+| M16 | Bluetooth | A Bluetooth mouse on the Pi 500+ (`milestones/M16.md`) |
 
 Core commands: rc, ls, cat, echo, cp, mv, rm, mkdir, grep, sed, wc, ps, kill,
 bind, mount, date, ed.

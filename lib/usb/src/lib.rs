@@ -7,7 +7,7 @@
 //! [`Packets`] puts the reports together.  Then each report goes to [`Keyboard::update`], which says what keys have changed, or
 //! to [`ReportMap::pointer`].  [`KeyState`] keeps the modifiers and locks, and a
 //! [`Layout`] turns a key into a [`Key`].  [`Typist`] does all of that for a keyboard, and gives
-//! the messages that r9's input device takes.
+//! the messages that r9's input device takes.  [`Debounce`] tells when a new device can be reset.
 //!
 //! # Bounds
 //!
@@ -34,6 +34,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod debounce;
 mod descriptor;
 mod error;
 mod hub;
@@ -46,6 +47,7 @@ mod request;
 mod tests;
 mod typing;
 
+pub use debounce::{DEBOUNCE_MAX_MS, DEBOUNCE_MS, Debounce};
 pub use descriptor::{
     CLASS_HID, CLASS_HUB, Configuration, Descriptor, Descriptors, Device, Direction, Endpoint, Hid,
     Interface, StringDescriptor, Transfer, kind, max_packet_size0,
