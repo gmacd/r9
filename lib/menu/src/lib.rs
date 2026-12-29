@@ -30,6 +30,10 @@ const BESIDE: usize = 40;
 /// one.  In less nobody reads them.
 pub const SEEN_MS: u32 = 200;
 
+/// How far the mouse is from where a button went down, in pixels along one side, when it was moved
+/// on purpose and not by a hand that trembles.  It is less than half an item.
+const MOVED: u32 = 8;
+
 pub const FRAME: u32 = 0xff30_4050;
 pub const PAPER: u32 = 0xffe8_ecf0;
 pub const INK: u32 = 0xff10_1820;
@@ -104,32 +108,49 @@ impl<'a> Menu<'a> {
 pub struct Buttons {
     /// When the items were on the screen, in the time of the mouse's messages.
     shown: u32,
-    /// How long after that the buttons that are down went down, which may be less than none.
-    pressed: Option<i32>,
+    /// How those that are down went down.
+    press: Option<Press>,
+}
+
+struct Press {
+    /// How long after the items were on the screen it was, which may be less than none.
+    since_shown: i32,
+    at: (i32, i32),
+    /// The item that was there.
+    under: Option<usize>,
+    /// The mouse was moved to another item since, or beside all.
+    is_moved: bool,
 }
 
 impl Buttons {
     /// None is down yet, and the items are there since `shown`.
     pub fn new(shown: u32) -> Buttons {
-        Buttons { shown, pressed: None }
+        Buttons { shown, press: None }
     }
 
-    /// Take the next message, and return whether with it all buttons were let go, which ends the
-    /// menu.  It does not when that was before anybody could read the items.  Nor does it when
-    /// they went down in that time: that is the second click of two that were meant for something
-    /// else.  A button that was down before the items came may be held until they are read.
-    pub fn is_end(&mut self, now: &Pointer) -> bool {
+    /// Take the next message, with the item that is `under` the mouse then, and return whether with
+    /// it all buttons were let go in a way that ends the menu.
+    ///
+    /// Those that went down before the items came do so when the items could be read, and the mouse
+    /// was moved to another item meanwhile, or beside all: where it lay nobody chose.  Those that
+    /// went down later do so at once, but not when nobody could read the items yet: that is the
+    /// second click of two that were meant for something else.
+    pub fn is_end(&mut self, now: &Pointer, under: Option<usize>) -> bool {
         let since_shown = now.ms.wrapping_sub(self.shown).cast_signed();
         let is_held = now.held() != 0;
-        let Some(pressed) = self.pressed else {
-            self.pressed = is_held.then_some(since_shown);
+        let at = (now.x, now.y);
+        let Some(press) = &mut self.press else {
+            self.press = is_held.then_some(Press { since_shown, at, under, is_moved: false });
             return false;
         };
+        let far = at.0.abs_diff(press.at.0).max(at.1.abs_diff(press.at.1));
+        press.is_moved |= under != press.under && far >= MOVED;
         if is_held {
             return false;
         }
-        self.pressed = None;
         let unread = 0..SEEN_MS.cast_signed();
-        since_shown >= unread.end && !unread.contains(&pressed)
+        let is_meant = press.since_shown >= unread.end || press.since_shown < 0 && press.is_moved;
+        self.press = None;
+        since_shown >= unread.end && is_meant
     }
 }

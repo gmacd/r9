@@ -4,8 +4,9 @@
 //! The window is as one of `window -m`, and has the mouse until it goes.  When a press of a
 //! button had `wsys` start a script, which runs this, the same button can choose: it is held,
 //! moved to the item, and let go.  When it was let go before the items could be read, less than
-//! a fifth of a second after they came, nothing is chosen and the menu stays, for a click.  A
-//! click that begins in that time chooses nothing either.
+//! a fifth of a second after they came, nothing is chosen and the menu stays, for a click.  So it
+//! does when the mouse was held still, or never left the item where it lay.  A click that begins
+//! in that fifth of a second chooses nothing either.
 //!
 //! It prints nothing when a button is let go beside the items, when a press beside the window or
 //! something else takes that away, and when `wsys` refuses it, as the press is over.  None of
@@ -122,7 +123,7 @@ fn ask(menu: &Menu, mut start: Option<u32>) -> Result<Option<usize>, Error> {
             libr9::eprintln!("menu: first {first} start {start} window {opened} shown {shown}");
         }
         let under = menu.item_at(now.x, now.y);
-        if buttons.is_end(&now) {
+        if buttons.is_end(&now, under) {
             return Ok(under);
         }
         if under != chosen {
