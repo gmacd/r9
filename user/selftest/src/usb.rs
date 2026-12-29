@@ -103,7 +103,8 @@ pub fn stop_driver() {
     let is_device = |line: &&str| line.contains(" control ") && !line.contains(" hub 0 ");
     for name in all.lines().filter(is_device).filter_map(|line| line.split(' ').next()) {
         let ctl = File::open(&format!("/dev/usb/{name}/ctl"), libr9::OWRITE);
-        ctl.and_then(|ctl| ctl.write(b"detach")).unwrap_or_else(|err| libr9::fail(name, err));
+        // It may have been unplugged since.
+        let _ = ctl.and_then(|ctl| ctl.write(b"detach"));
     }
 }
 

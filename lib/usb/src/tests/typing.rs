@@ -6,12 +6,16 @@ use crate::{Layout, ReportMap, Typist};
 /// The messages for a report of the boot protocol with `modifiers` and `keys`, a blank for each
 /// zero byte.
 fn report(typist: &mut Typist, modifiers: u8, keys: &[u8]) -> String {
+    report_of(typist, 0, modifiers, keys)
+}
+
+fn report_of(typist: &mut Typist, source: usize, modifiers: u8, keys: &[u8]) -> String {
     let mut bytes = [0; 8];
     bytes[0] = modifiers;
     bytes[2..2 + keys.len()].copy_from_slice(keys);
     let mut told = Vec::new();
     typist
-        .report(&ReportMap::boot_keyboard(), &bytes, &mut |message| told.extend(message))
+        .report(source, &ReportMap::boot_keyboard(), &bytes, &mut |message| told.extend(message))
         .unwrap();
     text(told)
 }
@@ -102,7 +106,7 @@ fn a_bad_report_lets_all_keys_go() {
     report(&mut typist, 0x01, &[0x04]);
     let mut told = Vec::new();
     let map = ReportMap::boot_keyboard();
-    assert!(typist.report(&map, &[0; 3], &mut |message| told.extend(message)).is_err());
+    assert!(typist.report(0, &map, &[0; 3], &mut |message| told.extend(message)).is_err());
     assert_eq!(text(told), "K\u{f017} K ");
     assert!(typist.held().is_none());
 }
@@ -153,4 +157,18 @@ fn any_number_of_keys_fits() {
             assert!(core::str::from_utf8(message).is_ok());
         });
     }
+}
+
+/// Ctrl on one interface makes ^C of a key on another, and each speaks for its own keys only.
+#[test]
+fn the_interfaces_of_a_keyboard_are_one() {
+    let mut typist = Typist::new(Layout::Uk);
+    assert_eq!(report_of(&mut typist, 0, 0x01, &[]), "k\u{f017} ");
+    assert_eq!(report_of(&mut typist, 1, 0, &[0x06]), "kc\u{f017} c\u{3} ");
+    assert_eq!(report_of(&mut typist, 3, 0, &[0x06]), "");
+    assert_eq!(report_of(&mut typist, 1, 0, &[]), "");
+    assert_eq!(report_of(&mut typist, 0, 0, &[]), "Kc ");
+    let mut told = Vec::new();
+    typist.release(&mut |message| told.extend(message));
+    assert_eq!(text(told), "K ");
 }

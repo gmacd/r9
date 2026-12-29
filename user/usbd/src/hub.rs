@@ -17,6 +17,9 @@ const DEBOUNCE_MS: u64 = 100;
 /// How often a device that doesn't come up is tried.
 const TRIES: usize = 3;
 
+/// How often a device that the controller gives up is tried again.
+const LOSSES_MAX: usize = 5;
+
 /// The names of the root hubs.
 pub fn all() -> Result<Vec<String>, Error> {
     let endpoints = read_text(&format!("{USB}/ctl"))?;
@@ -32,31 +35,59 @@ pub fn watch(name: &str) -> Result<(), Error> {
     let descriptor = hub.ask(Setup::hub_descriptor(DESCRIPTOR_LEN))?;
     let ports = HubDescriptor::parse(&descriptor).map_err(|_| "bad hub descriptor")?.ports;
     let events = File::open(&format!("{USB}/{name}.1/data"), libr9::OREAD)?;
+    let mut losses = [0; 256];
     loop {
         let mut map = [0; 32];
         let len = events.read(&mut map)?;
         for port in changes(&map[..len], ports).filter(|&port| port != 0) {
-            if !has_come(&hub, port)? {
-                continue;
+            let lost = &mut losses[usize::from(port)];
+            match take_change(&hub, port)? {
+                Change::None => continue,
+                Change::Plugged => *lost = 0,
+                Change::Lost if *lost == LOSSES_MAX => {
+                    libr9::eprintln!(
+                        "usbd: {name} port {port}: given up, until it is plugged anew"
+                    );
+                    continue;
+                }
+                Change::Lost => *lost += 1,
             }
-            match attach(&hub, port) {
-                Ok(Some(device)) => start(&hub, &events, &device)?,
-                Ok(None) => {}
-                Err(err) => libr9::report(&format!("{name} port {port}"), err),
+            let result = attach(&hub, port).and_then(|device| match device {
+                Some(device) => start(&hub, &events, &device),
+                None => Ok(()),
+            });
+            if let Err(err) = result {
+                libr9::report(&format!("{name} port {port}"), err);
             }
         }
     }
 }
 
-/// Clear what has changed at `port`, and return whether a device was plugged in.
-fn has_come(hub: &Device, port: u8) -> Result<bool, Error> {
-    let status = status(hub, port)?;
-    let mut has_changed = false;
-    for change in status.changes() {
-        has_changed |= change == PortFeature::ConnectionChange;
+/// What has happened at a port.
+enum Change {
+    /// Nothing that needs work.
+    None,
+    /// A device was plugged in.
+    Plugged,
+    /// The device is still there, but the controller had to give it up.
+    Lost,
+}
+
+/// Clear what has changed at `port`, and return what that means.
+fn take_change(hub: &Device, port: u8) -> Result<Change, Error> {
+    let (mut is_new, mut is_lost) = (false, false);
+    for change in status(hub, port)?.changes() {
+        is_new |= change == PortFeature::ConnectionChange;
+        is_lost |= change == PortFeature::EnableChange;
         hub.ask(Setup::clear_port_feature(port, change))?;
     }
-    Ok(has_changed && status.is_connected())
+    // Only now, as a change that came before it was cleared is told no more.
+    let status = status(hub, port)?;
+    Ok(match status.is_connected() {
+        true if is_new => Change::Plugged,
+        true if is_lost && !status.is_enabled() => Change::Lost,
+        _ => Change::None,
+    })
 }
 
 fn status(hub: &Device, port: u8) -> Result<PortStatus, Error> {
@@ -93,7 +124,7 @@ fn address(hub: &Device, port: u8) -> Result<(), Error> {
     hub.control(&format!("newdev {speed} {port}"))
 }
 
-/// Start the process that drives `device`.  It has none of the hub's files, so that a
+/// Start the process that drives `device`, if it is still there.  It has none of the hub's files, so that a
 /// later `usbd` can open them once the hub's own process has ended.
 fn start(hub: &Device, events: &File, device: &str) -> Result<(), Error> {
     let driver = libr9::RFPROC | libr9::RFFDG | libr9::RFNOWAIT;
@@ -102,7 +133,7 @@ fn start(hub: &Device, events: &File, device: &str) -> Result<(), Error> {
             let _ = libr9::close(fd);
         }
         match input::drive(device) {
-            Err(err) if err != crate::DETACHED => libr9::fail(device, err),
+            Err(err) if !Device::is_gone(device) => libr9::fail(device, err),
             _ => libr9::exits(""),
         }
     }

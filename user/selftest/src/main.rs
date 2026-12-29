@@ -262,15 +262,18 @@ extern "C" fn main() {
         Err(err) => libr9::fail("fork", err),
     }
     let status = libr9::wait().unwrap_or_else(|err| libr9::fail("wait", err)).status;
-    if status != ALL_WELL {
-        libr9::println!("selftest: failed: {status}");
-        libr9::exits(if status.is_empty() { "ended early" } else { &status })
-    }
-    if let Some(left) = left_behind(&posts) {
-        libr9::println!("selftest: failed: left behind: {left}");
-        libr9::exits(&alloc::format!("left behind: {left}"))
-    }
+    let failure = if status.is_empty() {
+        Some("ended early".into())
+    } else if status != ALL_WELL {
+        Some(status)
+    } else {
+        left_behind(&posts).map(|left| alloc::format!("left behind: {left}"))
+    };
     usb::start_driver();
+    if let Some(failure) = failure {
+        libr9::println!("selftest: failed: {failure}");
+        libr9::exits(&failure)
+    }
     libr9::println!("selftest: ok");
 }
 

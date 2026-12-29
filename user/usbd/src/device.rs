@@ -21,6 +21,11 @@ impl Device {
         Ok(Device { name: name.into(), data: open("data")?, ctl: open("ctl")? })
     }
 
+    /// Whether the device called `name` was unplugged, which is no fault.
+    pub fn is_gone(name: &str) -> bool {
+        libr9::path_stat(&format!("{USB}/{name}.0")).is_err()
+    }
+
     /// Send a request, and return the answer if it is for data.
     pub fn ask(&self, setup: Setup) -> Result<Vec<u8>, Error> {
         self.data.write(&setup.to_bytes())?;

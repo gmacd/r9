@@ -2,8 +2,8 @@
 //!
 //! What they do goes to the input device, `#i`, as if typed and moved there.  They can come
 //! and go at any time.  The program returns at once and leaves a process for each controller,
-//! which gives the devices at its ports their addresses, and one for each keyboard or mouse,
-//! so that one that breaks stops no other.  Without a controller it does nothing.
+//! which gives the devices at its ports their addresses, and some for each keyboard or
+//! mouse, so that one that breaks stops no other.  Without a controller it does nothing.
 //!
 //! The keys are those of a UK keyboard.  One that is held types its character again and again.
 //! A device that is no keyboard or mouse gets a line on descriptor 2 and is left alone, and so
@@ -28,6 +28,28 @@ const USB: &str = "#u/usb";
 /// A device that is gone, which is no fault.
 const DETACHED: &str = "usb device is detached";
 
+/// The number of descriptors a process can have.
+const NFD: u64 = 64;
+
+/// Give up the descriptors of who started this, which may wait for the end of a pipe.  What is
+/// printed goes to the console.
+fn keep_nothing() -> Result<(), libr9::Error> {
+    for fd in 0..NFD {
+        let _ = libr9::File::from_fd(fd).close();
+    }
+    for (fd, path, mode) in
+        [(0, "#c/null", libr9::OREAD), (1, "#c/null", libr9::OWRITE), (2, "#c/cons", libr9::OWRITE)]
+    {
+        let file = libr9::File::open(path, mode)?;
+        if file.fd() == fd {
+            file.into_fd();
+        } else {
+            file.dup_to(fd)?;
+        }
+    }
+    Ok(())
+}
+
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
@@ -45,6 +67,10 @@ extern "C" fn main() {
     for name in hubs {
         match libr9::fork(server) {
             Ok(libr9::Forked::Child) => {
+                keep_nothing().unwrap_or_else(|err| libr9::fail("console", err));
+                if !libr9::on_note(input::on_alarm) {
+                    libr9::exits("no handler");
+                }
                 hub::watch(&name).unwrap_or_else(|err| libr9::fail(&name, err));
                 libr9::exits("");
             }
