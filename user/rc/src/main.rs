@@ -141,18 +141,23 @@ impl Machine for System {
         })
     }
 
-    /// A note that comes while this is done goes to the child too, which forgets only
-    /// those that came before.
+    /// This is interrupted if a note has come that the shell hasn't seen, since it was not for
+    /// the child, which nobody would tell.  One that comes later goes to the child too, unless that
+    /// has a note group of its own.
     fn start(&mut self, state: &mut State, job: &Job) -> Result<u64, Error> {
         let group = if job.is_background { libr9::RFNOTEG } else { 0 };
         let is_write = matches!(job.task, Task::Write(_));
         let parent = if is_write { libr9::RFNOWAIT } else { 0 };
         let flags = libr9::RFPROC | libr9::RFFDG | libr9::RFENVG | group | parent;
-        let came = CAME.load(Ordering::Relaxed);
+        if CAME.load(Ordering::Relaxed) != 0 {
+            return Err(Error::new("interrupted"));
+        }
         match libr9::fork(flags).map_err(error)? {
             Forked::Parent(pid) => Ok(pid),
             Forked::Child => {
-                CAME.fetch_and(!came, Ordering::Relaxed);
+                if job.is_background {
+                    CAME.store(0, Ordering::Relaxed);
+                }
                 exits(&rc::run_job(self, state, job))
             }
         }
@@ -176,7 +181,11 @@ impl Machine for System {
         matches!(libr9::process(pid), Ok(None))
     }
 
+    /// A note that has come already doesn't end the kernel's wait, so there is a look first.
     fn wait(&mut self) -> Result<Waited, Error> {
+        if CAME.load(Ordering::Relaxed) != 0 {
+            return Ok(Waited::Interrupted);
+        }
         match libr9::wait() {
             Ok(ended) => Ok(Waited::Ended(ended.pid, ended.status.into_bytes())),
             Err(err) if err == "wait: no children" => Ok(Waited::Nobody),
