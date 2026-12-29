@@ -107,20 +107,24 @@ fn a_click_in_the_selection_takes_that() {
     assert_eq!(user.names().len(), 2);
 }
 
-/// The same place of the screen is clicked, so it is the word there and then the selection.
+/// The first click goes to the next place, wherever the selection was, and the ones after it go
+/// on from there, at the same spot or at another of the same word.
 #[test]
-fn a_word_is_searched_from_the_selection_on() {
+fn a_word_in_a_body_is_searched_from_its_end_on() {
     let (mut user, id) = User::with_file("two one two. two\n");
     let body = TextId::Body(id);
     let mut places = vec![];
-    for _ in 0..4 {
-        let (x, y) = user.session.editor.spot(body, 0).unwrap().unwrap();
+    for at in [0, 0, 0, 0, 13, 8] {
+        let (x, y) = user.session.editor.spot(body, at).unwrap().unwrap();
         for buttons in [0, 4, 0] {
             user.session.mouse(Pointer { x: x + 1, y, buttons, ms: 0 }, &mut user.disk);
         }
         places.push(user.selected(id).start);
     }
-    assert_eq!(places, [0, 8, 13, 0]);
+    assert_eq!(places, [8, 13, 0, 8, 13, 0]);
+    user.session.editor.select(body, 4..7).unwrap();
+    user.click(body, "two.");
+    assert_eq!(user.selected(id), 13..16);
     user.click(body, "one");
     assert_eq!(user.selected(id), 4..7);
     user.click(TextId::Tag(id), "Snarf");
@@ -128,11 +132,39 @@ fn a_word_is_searched_from_the_selection_on() {
 }
 
 #[test]
+fn a_word_in_a_tag_is_searched_from_the_selection_on() {
+    let (mut user, id) = User::with_file("two one two. two\n");
+    let tag = TextId::Tag(id);
+    let len = user.text(tag).len();
+    user.session.editor.change(tag, len..len, b"two").unwrap();
+    for want in [0..3, 8..11, 13..16, 0..3] {
+        user.click(tag, "two");
+        assert_eq!(user.selected(id), want);
+    }
+}
+
+/// What is swept in a body is no selection, and the search starts at its end all the same.
+#[test]
+fn a_sweep_in_a_body_is_searched_from_its_end_on() {
+    let (mut user, id) = User::with_file("a b a b a b\n");
+    let body = TextId::Body(id);
+    let [from, to] = [4, 7].map(|at| user.session.editor.spot(body, at).unwrap().unwrap());
+    for ((x, y), buttons) in [(from, 0), (from, 4), (to, 4), (to, 0)] {
+        user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+    }
+    assert_eq!(user.selected(id), 8..11);
+    for ((x, y), buttons) in [(from, 0), (from, 4), (to, 4), (to, 0)] {
+        user.session.mouse(Pointer { x, y, buttons, ms: 0 }, &mut user.disk);
+    }
+    assert_eq!(user.selected(id), 0..3);
+}
+
+#[test]
 fn a_sentence_does_not_keep_a_word_or_a_name() {
     let mut user = User::new(&[("/d/a.rs", POEM), ("/d/x.", ""), ("/d/f", "")]);
     let id = user.open("f");
     user.click_in(id, "word. a word->b\n", "word.");
-    assert_eq!(user.selected(id), 0..4);
+    assert_eq!(user.selected(id), 8..12);
     user.click_in(id, "It is in a.rs.", "a.rs");
     user.click_in(id, "It is in x.", "x");
     let mut names = user.names();

@@ -8,21 +8,27 @@
 //!   of the text.  Its window is shown, or opened, and the place is selected there.  Dot is
 //!   the selection of that window, so that the same click on `name:/re/` goes from match
 //!   to match.  When there is no such place the message says why, and the file is shown.
-//! - **Any other text** is searched for letter for letter in the body of the window, from the
-//!   end of the selection on and around the end of the text.  That is so in a tag too, and in one
-//!   that is no window's the window is where something was selected or typed last.  When it is
-//!   not there nothing changes, and nothing is said.
+//! - **Any other text** is searched for letter for letter in the body of the window, and around
+//!   the end of the text.  From a body the search starts at the end of what was clicked or
+//!   swept, or at the end of the selection when that is the same text already, as after the click
+//!   before.  From a tag it starts at the end of the selection in the body, and in a tag that is
+//!   no window's the window is where something was selected or typed last.  When the text is not
+//!   there nothing changes, and nothing is said.
 //!
 //! `Look` searches for the text after it, or for what button 1 pointed at when that is given as an
-//! argument, or for the selection in the body.
+//! argument, or for the selection in the body, and starts at the end of that selection.
 //!
 //! # The mouse stays where it is
 //!
 //! In Plan 9 it jumps to what was found, and another click there finds the next.  No program in
-//! a window can move it here.  A click at the same place finds the next all the same while the
-//! text under the mouse stays, which it doesn't when the window has to scroll.  Then the mouse
-//! is to be moved to what is selected, or `Look` in the tag clicked with button 2, which stays
-//! where it is.
+//! a window can move it here, but as the search goes on from a selection that is the same text,
+//! clicks at one spot go from one place to the next too.  What that costs: with one place
+//! selected, a click on another of the same word goes on from the selected one, and not from
+//! where the mouse is.
+//!
+//! When the window has to scroll, another text is under the mouse.  Then the mouse is to be moved
+//! to what is selected, or the word clicked in the tag, or `Look` there with button 2, which stay
+//! where they are.
 //!
 //! # What it costs
 //!
@@ -65,7 +71,7 @@ impl Session {
                 None => false,
             };
             if !is_shown && !self.visit(dir, text, unsaid(whole), files)? {
-                self.search(text, &wanted.bytes)?;
+                self.search(text, &wanted.bytes, wanted.range.end)?;
             }
             return Ok(());
         };
@@ -85,7 +91,7 @@ impl Session {
             return Ok(());
         }
         if asked == Some(word) || !self.visit(dir, text, unsaid(word), files)? {
-            self.search(text, word)?;
+            self.search(text, word, wanted.range.start + word.len())?;
         }
         Ok(())
     }
@@ -164,15 +170,29 @@ impl Session {
         text.window().or(self.editor.last().and_then(TextId::window))
     }
 
-    /// Select where `wanted` is next in the body of the window that `text` is of.
-    fn search(&mut self, text: TextId, wanted: &[u8]) -> Result<(), Fault> {
+    /// Select where `wanted`, which ends at `end` in `text`, is next in the body of the window
+    /// that `text` is of.
+    fn search(&mut self, text: TextId, wanted: &[u8], end: usize) -> Result<(), Fault> {
         let Some(id) = self.window(text) else { return Ok(()) };
-        self.search_in(id, wanted).map_err(with("Look"))
+        let is_from_body = matches!(text, TextId::Body(_));
+        let is_selected = self.is_selected(id, wanted).map_err(with("Look"))?;
+        let from = (is_from_body && !is_selected).then_some(end);
+        self.search_in(id, wanted, from).map_err(with("Look"))
     }
 
-    fn search_in(&mut self, id: WindowId, wanted: &[u8]) -> Result<(), Error> {
+    /// Whether the selection in the body of a window is the text `wanted`.
+    fn is_selected(&self, id: WindowId, wanted: &[u8]) -> Result<bool, Error> {
         let body = TextId::Body(id);
-        let from = self.editor.selection(body)?.end;
+        let selection = self.editor.selection(body)?;
+        let pieces = self.editor.text(body)?.slices(selection.clone());
+        Ok(selection.len() == wanted.len() && pieces.into_iter().flatten().eq(wanted))
+    }
+
+    /// Select where `wanted` is next in the body of a window from `from` on, or else from the
+    /// end of the selection.
+    fn search_in(&mut self, id: WindowId, wanted: &[u8], from: Option<usize>) -> Result<(), Error> {
+        let body = TextId::Body(id);
+        let from = from.unwrap_or(self.editor.selection(body)?.end);
         match self.editor.find(body, wanted, from)? {
             Some(found) => self.editor.select(body, found),
             None => Ok(()),
@@ -197,7 +217,7 @@ impl Session {
             }
             (written, _) => written,
         };
-        self.search_in(id, wanted).map_err(with("Look"))
+        self.search_in(id, wanted, None).map_err(with("Look"))
     }
 }
 
