@@ -48,9 +48,10 @@
 //!
 //! After that the controller has forgotten every address that it was given, and its memory
 //! may be [freed](Memory::free).  If either wait runs out, or the registers read as all
-//! ones, its memory is dropped and so never used for anything else: a controller that
-//! still runs can go on using what it was given.  One that uses other addresses can't be
-//! stopped in this way, as there is no IOMMU.
+//! ones, its driver [gives the memory up](Memory::give_up): it is never used for anything
+//! else, as a controller that still runs can go on using what it was given, and RP1 can't be
+//! made a bus master again once the UART's source has gone too.  A controller that uses
+//! other addresses can't be stopped in this way, as there is no IOMMU.
 //!
 //! A controller that doesn't halt may not be given HCRST (5.4.1).  What would stop it is a
 //! reset from outside xHCI.  Three are likely to exist, and `spike/hardware` describes
@@ -502,7 +503,7 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
             self.gic.unmask(intid);
         }
         self.mip.unmask(source);
-        self.update_bus_master()?;
+        self.rp1.set_bus_master(true)?;
 
         let [address_low, address_high, data, control] = MsixEntry::registers(source);
         let entry = MsixEntry { address: self.mip_description.address, data: source as u32 };
@@ -513,10 +514,12 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
         self.rp1.enable_msix(&self.msix)
     }
 
-    /// Let RP1 start accesses of its own exactly while something needs it to.
-    fn update_bus_master(&mut self) -> Result<()> {
+    /// Stop RP1's accesses if the user that has just gone was the last one.
+    fn release_bus_master(&mut self) {
         let is_needed = self.blocks > 0 || self.handlers.iter().any(Option::is_some);
-        self.rp1.set_bus_master(is_needed)
+        if !is_needed && let Err(msg) = self.rp1.set_bus_master(false) {
+            println!("rp1: can't stop its accesses: {msg}");
+        }
     }
 
     fn detach(&mut self, source: usize) {
@@ -529,15 +532,10 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
         self.configuration.write32_and_wait(configuration_register(source), 0);
         self.set_masked(source, true);
         self.mip.mask(source);
-        self.gic.mask(intid);
-        self.report_bus_master();
-    }
-
-    /// As [`Interrupts::update_bus_master`], when a user has gone.
-    fn report_bus_master(&mut self) {
-        if let Err(msg) = self.update_bus_master() {
-            println!("rp1: can't stop its accesses: {msg}");
+        if self.known_to_gic.has(source) {
+            self.gic.mask(intid);
         }
+        self.release_bus_master();
     }
 
     /// Mask or unmask the vector of a source.
@@ -600,14 +598,16 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
     }
 
     /// End an interrupt whose handler has returned.  RP1 looks at a level again.  Writes
-    /// to one device stay in order, so the handler's to RP1 come first.
+    /// to one device stay in order, so the handler's to RP1 come first.  A masked source is
+    /// left alone: [`Interrupts::unmask`] has RP1 look, and one that was attached again
+    /// while the old handler ran must stay off until then.
     fn finish(&mut self, source: usize) {
         if let Some(selftest) = self.selftest.as_mut().filter(|test| test.source == source)
             && core::mem::take(&mut selftest.raise_again)
         {
             self.raise();
         }
-        if let Ok(Attached { trigger: Trigger::Level, .. }) = self.attached(source) {
+        if let Ok(Attached { trigger: Trigger::Level, masked: false, .. }) = self.attached(source) {
             let on = enabled(Trigger::Level);
             self.configuration.write32(configuration_register(source), on | IACK);
         }
@@ -620,13 +620,20 @@ impl<R: Registers, G: Gic> Interrupts<R, G> {
             return Err("the memory is not aligned for the device");
         }
         self.blocks += 1;
-        self.update_bus_master().inspect_err(|_| self.unshare())?;
+        self.rp1.set_bus_master(true).inspect_err(|_| self.unshare())?;
         Ok(address)
     }
 
     fn unshare(&mut self) {
         self.blocks -= 1;
-        self.report_bus_master();
+        self.release_bus_master();
+    }
+
+    /// Count a block no more that a device may still use, and let nothing make RP1 a bus
+    /// master again.
+    fn give_up(&mut self) {
+        self.rp1.keep_from_memory();
+        self.unshare();
     }
 
     fn begin_selftest(&mut self, source: usize) -> Result<()> {
@@ -716,19 +723,20 @@ impl<R: Registers, G: Gic> Shared<R, G> {
     /// the handler on another at the same time, so what the handler uses needs an
     /// [`IrqLock`], and masked interrupts don't stand in for one.
     pub fn unmask(&self, source: usize) -> Result<()> {
-        let Attached { handler, trigger, .. } =
-            self.with(|interrupts| interrupts.unmask(source))??;
-        if trigger == Trigger::Edge {
-            let status = splhi();
+        let status = splhi();
+        let unmasked = self.with(|interrupts| interrupts.unmask(source)).flatten();
+        if let Ok(Attached { handler, trigger: Trigger::Edge, .. }) = unmasked {
             handler(source);
-            splx(status);
         }
-        Ok(())
+        splx(status);
+        unmasked.map(|_| ())
     }
 
-    /// Keep an attached source from interrupting until [`Shared::unmask`].  No call of the
-    /// handler starts after this, but one that has started may still run on another CPU.
-    /// This doesn't wait, and a handler may call it.
+    /// Keep an attached source from interrupting until [`Shared::unmask`].  This doesn't
+    /// wait, and a handler may call it.
+    ///
+    /// The handler can still run, and even start, after this on another CPU: it is looked
+    /// up under the lock and called without it, by an interrupt and by [`Shared::unmask`].
     pub fn mask(&self, source: usize) -> Result<()> {
         self.with(|interrupts| interrupts.mask(source))?
     }
@@ -736,8 +744,10 @@ impl<R: Registers, G: Gic> Shared<R, G> {
     /// Switch a source off, from RP1 on, and forget its handler.  It can be attached again.
     /// Does nothing if the source is off.
     ///
-    /// A message may still be on its way, which is ignored.  As with [`Shared::mask`], a
-    /// call of the handler that has started may still run on another CPU.
+    /// A message may still be on its way, which is ignored.  But as with [`Shared::mask`],
+    /// the handler can still run, and even start, on another CPU.  So this alone doesn't
+    /// allow the caller to free what the handler uses: that has to stay for good, or be
+    /// where the handler looks for it under a lock and finds it gone.
     pub fn detach(&self, source: usize) {
         let _ = self.with(|interrupts| interrupts.detach(source));
     }
@@ -839,6 +849,11 @@ impl<R: Registers, G: Gic> Shared<R, G> {
     fn unshare(&self) {
         let _ = self.with(Interrupts::unshare);
     }
+
+    /// As [`Interrupts::give_up`].
+    fn give_up(&self) {
+        let _ = self.with(Interrupts::give_up);
+    }
 }
 
 pub static INTERRUPTS: Shared<Mmio, SystemGic> = Shared::new();
@@ -860,7 +875,8 @@ fn interrupt(intid: usize) {
 /// so the kernel's mapping goes past them.
 ///
 /// Dropping this gives nothing back: the memory stays mapped and allocated, and RP1 a bus
-/// master.  That is right for a device that may still use it.
+/// master.  That is right for a device that works for as long as the kernel runs.  For one
+/// that can't be stopped there is [`Memory::give_up`].
 #[must_use]
 pub struct Memory {
     /// Where the kernel has it.
@@ -881,6 +897,19 @@ impl Memory {
         INTERRUPTS.unshare();
         // SAFETY: as the caller says.
         unsafe { deviceutil::free_uncached(self.range, self.pages) };
+    }
+
+    /// Give the memory up, because a device may still use it that should not: one whose
+    /// reset has failed, for which its driver calls this.
+    ///
+    /// The memory stays mapped and allocated for good, so that a device that still runs
+    /// spoils nothing else.  It no longer keeps RP1 a bus master, and nothing can make RP1
+    /// one from now on: no source can be attached and no memory allocated for any device in
+    /// it.  Sources and memory that are in use go on working, and until the last of them
+    /// has gone RP1 stays a bus master, and the device can reach memory too.  This doesn't
+    /// wait, and a handler may call it.
+    pub fn give_up(self) {
+        INTERRUPTS.give_up();
     }
 }
 
@@ -957,7 +986,8 @@ const SELFTEST_LEN: usize = 0x6000;
 const SELFTEST_ALIGN: usize = 0x1_0000;
 
 /// Allocate a block, check that it is zeroed and takes writes, and free it.  Whether a
-/// device finds it at its address is not shown.
+/// device finds it at its address is not shown.  A block that fails is given up, as no
+/// device in RP1 can be trusted with memory like it.
 fn selftest_memory() -> Result<()> {
     let memory = allocate(SELFTEST_LEN, SELFTEST_ALIGN)?;
     let words = core::ptr::with_exposed_provenance_mut::<u32>(memory.range.start);
@@ -975,9 +1005,13 @@ fn selftest_memory() -> Result<()> {
         "rp1: {SELFTEST_LEN:#x} bytes at {}, {:#x} for a device",
         memory.pages, memory.address
     );
+    if !good {
+        memory.give_up();
+        return Err("it isn't zeroed, or doesn't take writes");
+    }
     // SAFETY: no device was told of the block, and this is done with it.
     unsafe { memory.free() };
-    if good { Ok(()) } else { Err("it isn't zeroed, or doesn't take writes") }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1399,6 +1433,39 @@ mod tests {
         assert!(enable(usize::MAX).is_err());
     }
 
+    /// Another device has the interrupt, which goes on working.
+    #[test]
+    fn an_interrupt_that_the_gic_refuses_stays_its_owners() {
+        let mut board = Board::new();
+        board.gic_enabled.push(INTID);
+        let (shared, board) = set_up(board, RefusingGic);
+        assert_eq!(shared.attach(LEVEL, handler), Err("refused"));
+        assert_eq!(board.borrow().gic_enabled, [INTID]);
+        assert!(!is_bus_master(&board));
+    }
+
+    /// Its new owner hasn't unmasked it.
+    #[test]
+    fn a_level_attached_again_while_its_old_handler_runs_stays_off() {
+        let (shared, board) = enabled(Board::new());
+        let shared: &'static _ = Box::leak(Box::new(shared));
+        shared.detach(UART0);
+        assert_eq!(shared.attach(LEVEL, |_| FIRST.take().unwrap()()), Ok(()));
+        FIRST.set(Some(Box::new(|| {
+            shared.detach(UART0);
+            assert_eq!(shared.attach(LEVEL, handler), Ok(()));
+        })));
+        assert_eq!(shared.unmask(UART0), Ok(()));
+        board.borrow_mut().set_raised(UART0, true);
+        assert!(take_one(shared, &board));
+        assert_eq!(board.borrow().sources[UART0].configuration, 0);
+        assert!(!take_one(shared, &board));
+
+        assert_eq!(shared.unmask(UART0), Ok(()));
+        assert!(take_one(shared, &board));
+        assert_eq!(HANDLED.get(), 1);
+    }
+
     #[test]
     fn interrupts_of_no_source_are_ignored() {
         let (shared, _) = enabled(Board::new());
@@ -1467,6 +1534,19 @@ mod tests {
         assert!(take_one(shared, &board));
         assert!(!take_one(shared, &board));
         assert_eq!(calls(), [2, 0]);
+    }
+
+    #[test]
+    fn unmask_calls_the_handler_with_interrupts_masked() {
+        let (shared, _) = set_up(Board::new(), |gic| gic);
+        assert_eq!(shared.attach(USB[0], first), Ok(()));
+        FIRST.set(Some(Box::new(|| assert!(!port::arch::islo()))));
+        assert!(port::arch::islo());
+        assert_eq!(shared.unmask(31), Ok(()));
+        assert_eq!(calls(), [1, 0]);
+        assert!(port::arch::islo());
+        assert!(shared.unmask(36).is_err());
+        assert!(port::arch::islo());
     }
 
     /// RP1 forgets an edge of a source that is off, and may forget one under the mask.
@@ -1603,6 +1683,21 @@ mod tests {
         }
     }
 
+    /// Each alone makes the next one an edge, so without either nothing else fails while
+    /// the other is there.
+    #[test]
+    fn test_goes_low_before_it_is_raised_and_when_it_is_taken() {
+        let (shared, board) = edges(Board::new());
+        assert_eq!(shared.with(|interrupts| interrupts.begin_selftest(31)), Ok(Ok(())));
+        board.borrow_mut().writes.clear();
+        assert_eq!(shared.with(Interrupts::raise), Ok(()));
+        let configuration = 0x1f_0010_8084;
+        let raised = [(configuration, 0b1), (configuration, 0b11)];
+        assert_eq!(std::mem::take(&mut board.borrow_mut().writes), raised);
+        assert!(take_one(shared, &board));
+        assert_eq!(board.borrow().writes, [(configuration, 0b1)]);
+    }
+
     /// The GIC, which has a level here, forgets what comes while the interrupt is active.
     #[test]
     fn the_selftest_notices_an_edge_lost_in_the_handler() {
@@ -1685,6 +1780,31 @@ mod tests {
         }
         assert!(is_bus_master(&board));
         shared.unshare();
+        assert!(!is_bus_master(&board));
+    }
+
+    /// What is in use goes on, and the last one ends it for good.
+    #[test]
+    fn memory_that_is_given_up_ends_bus_mastering_for_good() {
+        let (shared, board) = enabled(Board::new());
+        for _ in 0..2 {
+            assert!(shared.share(PAGES, 0x1000).is_ok());
+        }
+        shared.give_up();
+        assert!(is_bus_master(&board));
+        assert!(shared.share(PAGES, 0x1000).is_err());
+        assert!(shared.attach(USB[0], first).is_err());
+        assert_eq!(shared.with(|interrupts| interrupts.blocks), Ok(1));
+        board.borrow_mut().set_raised(UART0, true);
+        assert!(take_one(&shared, &board));
+        assert_eq!(HANDLED.get(), 1);
+
+        shared.unshare();
+        assert!(is_bus_master(&board));
+        shared.detach(UART0);
+        assert!(!is_bus_master(&board));
+        assert!(shared.attach(LEVEL, handler).is_err());
+        assert!(shared.share(PAGES, 0x1000).is_err());
         assert!(!is_bus_master(&board));
     }
 

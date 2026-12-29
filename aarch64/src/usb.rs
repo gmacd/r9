@@ -484,11 +484,11 @@ fn settle<R: Registers>(
 /// [`watchdog::init`], or after it was fed here.
 fn look<R: Registers>(
     dt: &DeviceTree,
-    rp1: &pcie::Rp1<R>,
+    rp1: &mut pcie::Rp1<R>,
     wait: &Wait<'_>,
     bus_error: &dyn Fn() -> bool,
     print: &mut Print<'_>,
-) -> bool {
+) {
     let mut controllers = [const { None }; MAX_CONTROLLERS];
     let mut all_stopped = true;
     let mut errors = BusErrors { is_pending: bus_error, seen: false };
@@ -517,9 +517,10 @@ fn look<R: Registers>(
     }
     if !all_stopped {
         print(format_args!("a controller may still run, so rp1 is kept from memory"));
+        rp1.keep_from_memory();
     }
     if controllers.iter().all(Option::is_none) {
-        return all_stopped;
+        return;
     }
     watchdog::feed();
     settle(&controllers, wait, print);
@@ -531,7 +532,6 @@ fn look<R: Registers>(
         }
     }
     errors.check(format_args!("after the ports"), print);
-    all_stopped
 }
 
 /// Ready RP1's USB controllers and print what they find.  Does nothing on a machine
@@ -540,11 +540,7 @@ fn look<R: Registers>(
 pub fn init(dt: &DeviceTree, rp1: Option<&mut pcie::Rp1>) {
     if let Some(rp1) = rp1 {
         let bus_error = &deviceutil::serror_is_pending;
-        let all_stopped =
-            look(dt, rp1, &timer::wait_for, bus_error, &mut |line| println!("usb: {line}"));
-        if !all_stopped {
-            rp1.keep_from_memory();
-        }
+        look(dt, rp1, &timer::wait_for, bus_error, &mut |line| println!("usb: {line}"));
     }
 }
 
@@ -799,18 +795,21 @@ mod tests {
     }
 
     fn look_at(dtb: &[u8], models: [Model; 2]) -> Outcome {
-        let (rp1, board) = board_with(models);
+        let (mut rp1, board) = board_with(models);
         let mut lines = vec![];
         let dt = DeviceTree::new(dtb).unwrap();
         let command = board.borrow().config[&0x04];
-        let stopped =
-            look(&dt, &rp1, &wait_on(&board), &|| false, &mut |line| lines.push(line.to_string()));
+        let print = &mut |line: fmt::Arguments<'_>| lines.push(line.to_string());
+        look(&dt, &mut rp1, &wait_on(&board), &|| false, print);
         let failed = lines.iter().any(|line: &String| line.contains("can't be used"));
-        assert_eq!(stopped, !failed);
-        let board = board.borrow();
-        board.check_all_arrived();
-        assert_eq!(board.config[&0x04], command, "rp1's bus mastering changed");
-        (lines, board.writes.clone())
+        let writes = {
+            let board = board.borrow();
+            board.check_all_arrived();
+            assert_eq!(board.config[&0x04], command, "rp1's bus mastering changed");
+            board.writes.clone()
+        };
+        assert_eq!(rp1.set_bus_master(true).is_err(), failed, "whether rp1 is kept from memory");
+        (lines, writes)
     }
 
     /// Ready one controller, without the tree, which Miri reads too slowly.
@@ -1312,12 +1311,12 @@ mod tests {
             (5, Some("after the ports")),
             (6, None),
         ] {
-            let (rp1, board) = board_with([Model::new(KEYBOARD), Model::new(NOTHING)]);
+            let (mut rp1, board) = board_with([Model::new(KEYBOARD), Model::new(NOTHING)]);
             let checks = Cell::new(0);
             let bus_error = || checks.replace(checks.get() + 1) >= first;
             let mut lines = vec![];
             let print = &mut |line: fmt::Arguments<'_>| lines.push(line.to_string());
-            look(&dt, &rp1, &wait_on(&board), &bus_error, print);
+            look(&dt, &mut rp1, &wait_on(&board), &bus_error, print);
             let errors: Vec<_> = lines.iter().filter(|line| line.contains("serror")).collect();
             let expected = when.map(|when| format!("a bus error (serror) is pending {when}"));
             assert_eq!(errors, expected.iter().collect::<Vec<_>>());
