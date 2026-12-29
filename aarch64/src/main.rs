@@ -249,6 +249,7 @@ fn boot_process(_arg: usize) {
     memory_selftest();
     crowd_selftest();
     speed_selftest();
+    check_none_left();
     usb::test();
     boot_init();
 }
@@ -284,6 +285,13 @@ fn collect(pids: impl IntoIterator<Item = port::proc::Pid>) {
     for pid in pids {
         port::proc::wait(pid).expect("the process ends");
     }
+}
+
+/// Check that the self-tests have left no process.  This must come before [`usb::test`], which
+/// on a board with an RP1 makes a process that never ends, as a wait would then never end either.
+fn check_none_left() {
+    let left = port::proc::wait(0);
+    assert!(left.is_err(), "a self-test left a process: {left:?}");
 }
 
 /// Wait until no process that has ended still gives back memory, before a look at how much is
@@ -322,10 +330,8 @@ const INIT_OK: &str = "init: halt";
 /// boot check.  Some may still give back theirs on other CPUs, which is waited for.  The last
 /// line printed says that all is back.  An init that ended in any other way, killed or by a
 /// failed check, may leave children and files behind, so then the one line `init died: <reason>`
-/// is all there is.  The self-tests must have left no process before it.
+/// is all there is.
 fn boot_init() {
-    let left = port::proc::wait(0);
-    assert!(left.is_err(), "init: a self-test left a process: {left:?}");
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
     let pid = boot_program("init", &[b"init"]);
