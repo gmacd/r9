@@ -266,6 +266,7 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
                 let new = random.bytes(parts);
                 let start = text.floor(at);
                 let end = text.floor(at + count).max(start);
+                let could_undo = text.could_undo(at..at + count, new.len());
                 match with_allocations(memory, || text.change(at..at + count, &new)) {
                     Err(NoMemory) => assert!(memory < 3),
                     Ok(changed) => {
@@ -276,6 +277,7 @@ fn run(seed: u64, parts: usize, limit: usize, steps: usize) {
                         if change.old + change.new > 0 {
                             model.change(start..end, &new);
                             model.is_lost |= !changed.is_undoable;
+                            assert_eq!(could_undo, changed.is_undoable);
                             assert_eq!(text.can_undo(), !model.is_lost);
                         }
                     }

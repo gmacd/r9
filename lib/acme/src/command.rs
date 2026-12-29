@@ -4,7 +4,7 @@
 //! | Command | What |
 //! |---|---|
 //! | `Cut`, `Paste`, `Snarf` | with the text in which something was selected or typed last |
-//! | `Undo`, `Redo` | in the body of the window, and what changed is selected |
+//! | `Undo`, `Redo` | in the body of the window, and what changed is selected there |
 //! | `New` | a window without a name; with arguments it is for the program |
 //! | `Newcol`, `Delcol` | |
 //! | `Del`, `Delete` | |
@@ -12,7 +12,8 @@
 //! The window or column is the one whose text the command is in.  In a tag that is no
 //! window's, a command for a window is for the one where something was selected or typed
 //! last.  `Del` and `Delcol` fail the first time when that would lose changes, and `Delete`
-//! doesn't care.
+//! doesn't care.  After a window is closed in which something was selected or typed last, `Cut` and
+//! the like do nothing until that is done in another.
 
 use alloc::vec::Vec;
 
@@ -29,14 +30,25 @@ impl Editor {
         let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let Some(name) = words.next() else { return Ok(None) };
         let is_alone = words.next().is_none() && argument.is_none();
-        let window = command.text.window();
+        let window = command.text.window().or(self.last.and_then(TextId::window));
         match name {
-            b"Cut" => drop(self.cut(self.last, Run::Single)?),
-            b"Paste" => drop(self.paste(self.last, Run::Single)?),
-            b"Snarf" => self.copy(self.last)?,
+            b"Cut" | b"Paste" | b"Snarf" => {
+                let Some(last) = self.last else { return Ok(None) };
+                match name {
+                    b"Cut" => drop(self.cut(last, Run::Single)?),
+                    b"Paste" => drop(self.paste(last, Run::Single)?),
+                    _ => {
+                        if let Some(bytes) = self.selected(last)? {
+                            self.set_snarf(bytes);
+                        }
+                    }
+                }
+            }
             b"Undo" | b"Redo" => {
-                if let Some(id) = window.or(self.last.window()) {
-                    self.desk.window_mut(id)?.body.undo(name == b"Redo");
+                if let Some(id) = window
+                    && self.desk.window_mut(id)?.body.undo(name == b"Redo")
+                {
+                    self.last = Some(TextId::Body(id));
                 }
             }
             b"New" if is_alone => {
@@ -52,7 +64,7 @@ impl Editor {
                 }
             }
             b"Del" | b"Delete" => {
-                if let Some(id) = window.or(self.last.window()) {
+                if let Some(id) = window {
                     if name == b"Del" { self.delete(id)? } else { self.close(id)? }
                 }
             }

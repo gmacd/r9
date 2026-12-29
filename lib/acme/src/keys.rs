@@ -20,7 +20,12 @@
 //! What is typed one after another is undone together.  A key that moves the caret and
 //! anything that the mouse does ends that, and what Escape selects begins after it.
 //!
+//! What a program puts in a text while the user types there is undone by itself, so the typing
+//! before it and that after it are two; Escape selects both.
+//!
 //! Keys that type no character are only told to be down, so [`Editor::tick`] repeats them.
+
+use alloc::vec::Vec;
 
 use input::Key;
 
@@ -115,7 +120,7 @@ impl Editor {
         &mut self,
         act: impl FnOnce(&mut Editor, TextId) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let id = self.under_mouse().unwrap_or(self.last);
+        let Some(id) = self.under_mouse().or(self.last) else { return Ok(()) };
         if !self.desk.pane(id)?.is_seen() {
             return Ok(());
         }
@@ -138,19 +143,27 @@ impl Editor {
     }
 
     fn insert(&mut self, id: TextId, c: char) -> Result<(), Error> {
-        self.copy(id)?;
+        let selected = self.selected(id)?;
         self.enter(id);
         let era = self.era;
         let pane = self.desk.pane_mut(id)?;
         pane.begin_typing(era);
-        let change = pane.change(pane.selection(), c.encode_utf8(&mut [0; 4]).as_bytes())?;
+        let change = pane.edit(pane.selection(), c.encode_utf8(&mut [0; 4]).as_bytes())?;
         pane.move_to(change.range().end);
+        self.keep(selected);
         Ok(())
+    }
+
+    /// Have what a key deleted be what was cut last, if it was selected.
+    fn keep(&mut self, selected: Option<Vec<u8>>) {
+        if let Some(bytes) = selected {
+            self.set_snarf(bytes);
+        }
     }
 
     /// Delete the selection, and what the key `c` deletes besides.
     fn erase(&mut self, id: TextId, c: char) -> Result<(), Error> {
-        self.copy(id)?;
+        let selected = self.selected(id)?;
         self.enter(id);
         let era = self.era;
         let pane = self.desk.pane_mut(id)?;
@@ -165,8 +178,9 @@ impl Editor {
             _ => text.previous(start)..end,
         };
         pane.begin_typing(era);
-        let change = pane.change(range, b"")?;
+        let change = pane.edit(range, b"")?;
         pane.move_to(change.at);
+        self.keep(selected);
         Ok(())
     }
 
@@ -176,7 +190,6 @@ impl Editor {
         let pane = self.desk.pane_mut(id)?;
         let selection = pane.selection();
         if !selection.is_empty() {
-            self.era += 1;
             return self.cut(id, Run::Single).map(drop);
         }
         if let Some(start) = pane.typed(era) {

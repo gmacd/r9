@@ -25,9 +25,11 @@ use crate::strip::Strip;
 use crate::tag;
 use crate::view::{BAR, Button, Surface};
 
-/// The bytes that the history of a body and of a tag may have.
+/// The bytes that the history of a body and of a tag may have.  A body has [`TEXTS`] times its
+/// length at first besides, so that all of it can be replaced and that undone.
 const BODY_HISTORY: usize = 8 << 20;
 const TAG_HISTORY: usize = 64 << 10;
+const TEXTS: usize = 3;
 
 /// The least width of a column.
 const COLUMN_LEAST: i32 = MARGIN + 10 * WIDTH as i32;
@@ -93,7 +95,8 @@ impl Window {
     pub fn new(id: WindowId, name: &[u8], bytes: Vec<u8>) -> Result<Window, NoMemory> {
         let mut tag = Pane::new(tag::new(name)?, TAG, TAG_HISTORY)?;
         tag.set_fixed(name.len());
-        let body = Pane::new(bytes, BODY, BODY_HISTORY)?;
+        let history = bytes.len().saturating_mul(TEXTS).saturating_add(BODY_HISTORY);
+        let body = Pane::new(bytes, BODY, history)?;
         Ok(Window { id, tag, body, area: Rect::default(), is_marked: false })
     }
 
@@ -421,13 +424,13 @@ impl Desk {
 
     /// Have everything in its place, and the views show the texts as they are.  `last` stays in
     /// sight when tags grow.  What there is no memory for is blank, until the next time.
-    pub fn settle(&mut self, last: TextId) -> Result<(), NoMemory> {
+    pub fn settle(&mut self, last: Option<TextId>) -> Result<(), NoMemory> {
         let is_stale = |column: &Column| {
             column.tag.is_stale() || column.windows.iter().any(|window| window.tag.is_stale())
         };
         if !self.is_loose && (self.tag.is_stale() || self.columns.iter().any(is_stale)) {
             self.is_loose = true;
-            if self.pane(last).is_ok_and(Pane::is_seen) {
+            if let Some(last) = last.filter(|&last| self.pane(last).is_ok_and(Pane::is_seen)) {
                 self.reveal(last);
             }
         }

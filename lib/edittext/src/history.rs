@@ -135,6 +135,11 @@ impl History {
         plan
     }
 
+    /// Whether `change` could be undone with its group.
+    pub fn can_keep(&self, change: Change) -> bool {
+        change.len() == 0 || self.plan(change).is_kept
+    }
+
     /// Make room for `change`, so that [`add`](History::add) works.
     pub fn reserve(&mut self, change: Change) -> Result<(), NoMemory> {
         let plan = self.plan(change);

@@ -121,7 +121,7 @@ fn a_chord_takes_only_its_own_change_back() {
     p.click(1, start).hold(1).hold(3).hold(1);
     p.editor.change(body, 8..8, b"!").unwrap();
     p.hold(5).hold(0);
-    assert_eq!(p.said(body), "otwone  three\n!");
+    assert_eq!(p.said(body), "  three\n!");
 }
 
 #[test]
@@ -279,9 +279,9 @@ fn escape_selects_what_was_typed_and_then_cuts_it() {
     p.click(1, at).type_all("ab\u{8}cd");
     p.editor.change(body, 0..0, b">> ").unwrap();
     p.type_all("e").type_all(&ESC.to_string());
-    assert_eq!(p.selected(body), "e");
+    assert_eq!(p.selected(body), "acde");
     p.type_all(&ESC.to_string());
-    assert_eq!((p.said(body).as_str(), p.editor.snarf()), (">> oacdne\n", &b"e"[..]));
+    assert_eq!((p.said(body).as_str(), p.editor.snarf()), (">> one\n", &b"acde"[..]));
     p.type_all("xy").type_all(&ESC.to_string());
     assert_eq!(p.selected(body), "xy");
     p.press(RIGHT).type_all(&ESC.to_string());
@@ -553,8 +553,8 @@ fn commands_open_and_close() {
         let word = p.at(Body(ids[0]), "one");
         p.go(word).type_all("y");
     }
-    assert_eq!(p.editor.exit(), Err(Error::Unsaved(ids[0])));
-    assert_eq!(p.editor.exit(), Ok(()));
+    assert_eq!(p.editor.check_saved(ids[0]), Err(Error::Unsaved(ids[0])));
+    assert_eq!(p.editor.check_saved(ids[0]), Ok(()));
     p.run(Tag(ids[0]), "Del");
     assert_eq!(p.editor.text(Body(ids[0])).err(), Some(Error::Gone));
     let left = column(&p, 0);
@@ -564,7 +564,7 @@ fn commands_open_and_close() {
         let first = column(&p, 0);
         p.run(first, "Delcol");
     }
-    assert_eq!(p.editor.last(), TextId::Screen);
+    assert_eq!(p.editor.last(), None);
     p.open("/again", "text");
 }
 
@@ -765,4 +765,501 @@ fn speed_of_the_editor() {
         draw(&mut p);
         draw(&mut p);
     });
+}
+
+/// Run a command by a click on it, and return its error.
+fn fail(p: &mut Player, tag: TextId, command: &str) -> Result<(), Error> {
+    let at = p.at(tag, command);
+    p.wait(1000).go(at).hold(2);
+    p.pointer.buttons = 0;
+    let result = p.send();
+    p.check();
+    result
+}
+
+/// The tag of the column at the left.
+fn left_tag(p: &Player) -> TextId {
+    TextId::Column(p.editor.desk.columns.get(0).id)
+}
+
+#[test]
+fn a_warning_is_for_one_text_as_it_is() {
+    let (mut p, ids) = Player::new(&["one\n", "two\n"]);
+    for id in &ids {
+        let at = p.spot(Body(*id), 1);
+        p.click(1, at).type_all("a").press(LEFT).type_all("b");
+    }
+    let (first, second) = (Tag(ids[0]), Tag(ids[1]));
+    assert_eq!(fail(&mut p, first, "Del"), Err(Error::Unsaved(ids[0])));
+    p.run(first, "Undo");
+    assert_eq!(fail(&mut p, first, "Del"), Err(Error::Unsaved(ids[0])));
+    p.editor.mark_saved(ids[0], None).unwrap();
+    assert_eq!(fail(&mut p, first, "Del"), Err(Error::Unsaved(ids[0])));
+    let TextId::Column(column) = left_tag(&p) else { panic!() };
+    assert_eq!(fail(&mut p, TextId::Column(column), "Delcol"), Err(Error::UnsavedIn(column)));
+    assert!(p.editor.unsaved_in(column).unwrap().eq(ids.iter().copied()));
+    assert_eq!(fail(&mut p, second, "Del"), Ok(()));
+    assert_eq!(fail(&mut p, TextId::Column(column), "Delcol"), Ok(()));
+    assert_eq!(p.editor.windows().count(), 0);
+}
+
+#[test]
+fn what_cannot_be_undone_is_done_when_asked_again() {
+    let mut p = Player::sized(1, 600, 200);
+    let id = p.open("/a", "start\n");
+    let body = Body(id);
+    let large = "0123456789abcdef".repeat(9 << 16);
+    p.editor.change(body, 0..6, large.as_bytes()).unwrap_err();
+    assert_eq!(p.said(body), "start\n");
+    p.editor.change(body, 0..6, large.as_bytes()).unwrap();
+    p.editor.set_snarf(b"xx".to_vec());
+    let at = p.spot(body, 0);
+    let all = 0..large.len();
+    let refused = Err(Error::TooLarge);
+    p.click(1, at).hold(1);
+    assert_eq!(p.editor.selection(body), Ok(all.clone()));
+    for buttons in [5, 1, 3, 1] {
+        p.pointer.buttons = buttons;
+        assert_eq!(p.send(), if buttons == 5 { refused } else { Ok(()) });
+    }
+    p.hold(0);
+    for key in ['a', '\u{8}'] {
+        assert_eq!(p.editor.key(Key::Typed(key)), refused);
+    }
+    assert_eq!(p.editor.text(body).unwrap().len(), large.len());
+    assert_eq!(p.editor.snarf(), b"xx");
+    let tag = left_tag(&p);
+    assert_eq!(fail(&mut p, tag, "Paste"), refused);
+    p.click(1, at);
+    p.editor.select(body, all).unwrap();
+    assert_eq!(fail(&mut p, tag, "Paste"), refused);
+    assert_eq!(fail(&mut p, tag, "Paste"), Ok(()));
+    assert_eq!(p.said(body), "xx");
+    p.go(at).type_all("yz");
+    assert_eq!(p.said(body), "yz");
+    p.run(Tag(id), "Undo");
+    assert_eq!(p.said(body), "xx");
+    p.editor.change(body, 0..usize::MAX, b"").unwrap();
+    p.editor.change(body, 0..0, large.as_bytes()).unwrap();
+    p.editor.select(body, 0..large.len()).unwrap();
+    p.go(at);
+    assert_eq!(p.editor.key(Key::Typed('a')), refused);
+    p.type_all("abc").run(Tag(id), "Undo");
+    assert_eq!(p.said(body), "a");
+}
+
+#[test]
+fn a_large_text_can_be_read_again_and_that_undone() {
+    let mut p = Player::sized(1, 300, 200);
+    let large = "0123456789abcde\n".repeat(9 << 16);
+    let id = p.open("/a", &large);
+    p.editor.change(Body(id), 0..large.len(), &large.as_bytes()[1..]).unwrap();
+    p.run(Tag(id), "Undo");
+    assert_eq!(p.editor.text(Body(id)).unwrap().len(), large.len());
+}
+
+#[test]
+fn a_chord_that_is_taken_back_leaves_the_tag() {
+    for (from, to) in [("Snarf", "Look"), ("/a", "Look"), (" |", "Look"), ("/a", " Del")] {
+        for chords in [[3, 1, 5], [5, 1, 3]] {
+            let (mut p, ids) = Player::new(&["one\n"]);
+            let tag = Tag(ids[0]);
+            let before = p.said(tag);
+            p.editor.set_snarf(b"snarf".to_vec());
+            let (from, to) = (p.at(tag, from), p.at(tag, to));
+            p.wait(1000).go(from).hold(1).go(to);
+            for buttons in chords {
+                p.hold(buttons);
+            }
+            p.hold(0);
+            assert_eq!(p.said(tag), before);
+        }
+    }
+}
+
+#[test]
+fn the_same_chord_again_does_nothing() {
+    let (mut p, ids) = Player::new(&["one two three\n"]);
+    let body = Body(ids[0]);
+    p.editor.set_snarf(b"S".to_vec());
+    let word = p.at(body, "two");
+    p.click(1, word).hold(1).hold(5).hold(1).hold(5);
+    assert_eq!(p.said(body), "one S three\n");
+    p.hold(1).hold(3).hold(0);
+    assert_eq!(p.said(body), "one two three\n");
+    p.click(1, word).hold(1).hold(5).hold(1);
+    let mark = p.editor.mark(ids[0]).unwrap();
+    p.editor.mark_saved(ids[0], Some(mark)).unwrap();
+    p.hold(3).hold(1).hold(5).hold(0);
+    assert_eq!((p.said(body).as_str(), p.editor.snarf()), ("one S three\n", &b"S"[..]));
+    let word = p.at(body, "three");
+    p.click(1, word).hold(1);
+    p.pointer.buttons = 5;
+    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    p.hold(1).hold(3).hold(1);
+    assert_eq!(p.said(body), "one S three\n");
+    p.hold(5).hold(0);
+    assert_eq!(p.said(body), "one S S\n");
+}
+
+#[test]
+fn a_tracked_range_stays_at_its_text() {
+    let (mut p, ids) = Player::new(&["keep\nb\na\nend\n"]);
+    let body = Body(ids[0]);
+    let track = p.editor.track(body, 5..9).unwrap();
+    let other = p.editor.track(body, 0..4).unwrap();
+    let at = p.at(body, "keep");
+    p.click(1, at).type_all("new ");
+    assert_eq!(p.editor.tracked(track), Ok(9..13));
+    assert_eq!(p.editor.tracked(other), Ok(4..8));
+    let (from, to) = (p.at(body, "b\n"), p.at(body, "end"));
+    p.wait(1000).go(from).hold(1).go(to).hold(3);
+    assert_eq!(p.editor.tracked(track), Ok(9..9));
+    let late = p.editor.track(body, 9..12).unwrap();
+    p.hold(1).hold(5).hold(0);
+    assert_eq!(p.editor.tracked(track), Ok(9..13));
+    assert_eq!(p.editor.tracked(late), Ok(13..16));
+    let range = p.editor.tracked(track).unwrap();
+    p.editor.change(body, range, b"a\nb\n").unwrap();
+    assert_eq!(p.said(body), "new keep\na\nb\nend\n");
+    assert_eq!(p.editor.tracked(track), Ok(13..13));
+    p.editor.untrack(track);
+    assert_eq!(p.editor.tracked(track), Err(Error::Gone));
+    p.editor.close(ids[0]).unwrap();
+    assert_eq!(p.editor.tracked(other), Err(Error::Gone));
+    assert_eq!(p.editor.track(body, 0..0), Err(Error::Gone));
+    p.editor.untrack(other);
+}
+
+#[test]
+fn commands_know_the_text_that_was_used_last() {
+    let (mut p, ids) = Player::new(&["aaa\n", "bbb\n"]);
+    let [a, b] = [ids[0], ids[1]];
+    let at = p.spot(Body(b), 1);
+    p.click(1, at).hold(1).hold(3).hold(0);
+    let at = p.spot(Body(a), 1);
+    p.click(1, at).hold(1).hold(0);
+    p.run(Tag(b), "Undo");
+    p.run(Tag(b), "Snarf");
+    assert_eq!((p.editor.last(), p.editor.snarf()), (Some(Body(b)), &b"bbb"[..]));
+    let column = left_tag(&p);
+    p.editor.change(column, 0..0, b"Del ").unwrap();
+    p.run(column, "Del ");
+    assert!(p.editor.windows().eq([a]));
+    let before = p.said(column);
+    p.run(column, "Paste").run(column, "Cut").run(column, "Del ");
+    assert_eq!((p.said(column), p.editor.last()), (before, None));
+    let at = p.at(Body(a), "aaa");
+    p.go(at).hold(2).hold(3).hold(2).hold(0);
+    assert_eq!(p.command(), Some(("aaa".into(), None)));
+}
+
+#[test]
+fn new_with_arguments_is_for_the_program() {
+    let (mut p, ids) = Player::new(&["New /b\n"]);
+    let body = Body(ids[0]);
+    let (from, to) = (p.at(body, "New"), p.at(body, "\n"));
+    p.sweep(2, from, to);
+    assert_eq!(p.command(), Some(("New /b".into(), None)));
+    let name = p.at(body, "/b");
+    p.click(1, name).go(from).hold(2).hold(3).hold(0);
+    assert_eq!(p.command(), Some(("New".into(), Some("/b".into()))));
+    assert_eq!(p.editor.windows().count(), 1);
+}
+
+#[test]
+fn only_what_is_printed_and_directories_are_never_unsaved() {
+    let names = [("/a/+page.svelte", true), ("-notes", true), ("", true), ("/a/dir/", false)];
+    let more = [("+Errors", false), ("/a/+Errors", false), ("/a/x+Errors", true), ("/", false)];
+    for (name, is_unsaved) in names.into_iter().chain(more) {
+        let (mut p, _) = Player::new(&[]);
+        let id = p.open(name, "one\n");
+        let at = p.at(Body(id), "one");
+        p.click(1, at).type_all("x");
+        assert_eq!(p.editor.is_unsaved(id), Ok(is_unsaved), "{name}");
+    }
+}
+
+#[test]
+fn output_and_typing_go_on_together() {
+    let (mut p, ids) = Player::new(&["start\n"]);
+    let body = Body(ids[0]);
+    let end = p.spot(body, 6);
+    p.click(1, end).type_all("ab");
+    p.editor.change(body, 8..8, b"OUT\n").unwrap();
+    p.type_all("cd").type_all(&ESC.to_string());
+    assert_eq!((p.said(body).as_str(), p.selected(body).as_str()), ("start\nabcdOUT\n", "abcd"));
+    p.press(RIGHT).type_all("e");
+    p.editor.select(body, 0..0).unwrap();
+    p.type_all("fg").type_all(&ESC.to_string());
+    assert_eq!(p.selected(body), "fg");
+    p.run(Tag(ids[0]), "Undo");
+    assert!(p.said(body).starts_with("start\nabcd") && !p.said(body).contains("fg"));
+}
+
+#[test]
+fn changes_of_the_program_are_undone_by_groups() {
+    let (mut p, ids) = Player::new(&["one\n"]);
+    let body = Body(ids[0]);
+    for text in [&b"a"[..], b"b"] {
+        p.editor.change(body, 0..0, text).unwrap();
+        p.editor.change(body, 0..0, text).unwrap();
+        p.editor.end_group(body).unwrap();
+    }
+    p.run(Tag(ids[0]), "Undo");
+    assert_eq!(p.said(body), "aaone\n");
+    p.run(Tag(ids[0]), "Undo");
+    assert_eq!(p.said(body), "one\n");
+}
+
+#[test]
+fn a_tag_that_grows_stays_in_sight() {
+    let mut p = Player::sized(1, 400, 300);
+    let mut ids = vec![];
+    while p.editor.desk.columns.get(0).windows.is_whole() {
+        ids.push(p.open("/f", "text\n"));
+    }
+    let id = ids.pop().unwrap();
+    let id = if p.area(Tag(id)).is_empty() { ids[0] } else { id };
+    let end = p.at(Tag(id), "Look");
+    p.click(1, end).type_all(&"word ".repeat(20));
+    assert!(p.area(Tag(id)).height() > HEIGHT);
+    let caret = p.editor.selection(Tag(id)).unwrap().start;
+    p.spot(Tag(id), caret);
+}
+
+#[test]
+fn a_closed_window_leaves_its_room_to_the_one_before() {
+    let (mut p, ids) = Player::new(&["a\n".repeat(99).as_str(); 3]);
+    assert!(p.editor.windows().eq([ids[0], ids[2], ids[1]]));
+    let ids = [ids[0], ids[2], ids[1]];
+    let height = |p: &Player, id| p.editor.desk.window(id).unwrap().area.height();
+    let heights = [ids[0], ids[1], ids[2]].map(|id| height(&p, id));
+    p.editor.close(ids[1]).unwrap();
+    let [first, second, third] = heights;
+    assert_eq!((height(&p, ids[0]), height(&p, ids[2])), (first + second, third));
+    let boxed = p.boxed(Tag(ids[2]));
+    p.click(4, boxed);
+    p.editor.close(ids[0]).unwrap();
+    p.check();
+    assert!(p.editor.desk.columns.get(0).windows.is_alone());
+    let other = p.open("/b", "b\n");
+    let boxed = p.boxed(Tag(other));
+    p.click(4, boxed);
+    assert!(p.area(Tag(ids[2])).is_empty());
+    p.editor.close(other).unwrap();
+    assert!(!p.editor.desk.columns.get(0).windows.is_alone());
+}
+
+#[test]
+fn a_window_is_not_moved_without_memory() {
+    let (mut p, ids) = Player::new(&["one\n"]);
+    let boxed = p.boxed(Tag(ids[0]));
+    p.wait(1000).go(boxed).hold(1).go((900, 400));
+    p.pointer.buttons = 0;
+    let result = with_allocations(0, || p.editor.mouse(p.pointer));
+    assert_eq!(result, Err(Error::NoMemory));
+    p.check();
+    assert_eq!(p.editor.desk.columns.get(0).windows.len(), 1);
+}
+
+#[test]
+fn a_sweep_below_the_end_does_not_scroll() {
+    let (mut p, ids) = Player::new(&["one\ntwo\nthree\n"]);
+    let body = Body(ids[0]);
+    let from = p.at(body, "one");
+    p.go(from).hold(1).go((from.0, 900)).tick(20).hold(0);
+    assert_eq!((p.origin(ids[0]), p.selected(body).as_str()), (0, "one\ntwo\nthree\n"));
+}
+
+#[test]
+fn nothing_happens_to_a_text_out_of_sight() {
+    let (mut p, ids) = Player::new(&[&lines(99), "two\n"]);
+    let body = Body(ids[0]);
+    let at = p.at(body, "line 1\n");
+    p.click(1, at);
+    let boxed = p.boxed(Tag(ids[1]));
+    p.click(4, boxed);
+    p.go((900, 700)).go((-5, -5)).type_all("x\u{8}y");
+    assert_eq!(p.said(body), lines(99));
+    p.editor.select(body, 1..1).unwrap();
+    p.go(at).hold(1);
+    p.editor.desk.click(Boxed::Window(ids[1]), crate::Button::Right).unwrap();
+    p.editor.settle().unwrap();
+    p.go((at.0, 900));
+    assert!(!p.editor.is_repeating());
+    p.tick(9).hold(0);
+    assert_eq!(p.selected(body), "");
+    p.editor.select(Body(ids[1]), 0..0).unwrap();
+    p.editor.desk.click(Boxed::Window(ids[1]), crate::Button::Right).unwrap();
+    p.editor.settle().unwrap();
+    p.editor.change(body, 0..usize::MAX, b"short").unwrap();
+    p.editor.desk.pane_mut(body).unwrap().select(900..999);
+    assert_eq!(p.editor.selection(body), Ok(5..5));
+}
+
+#[test]
+fn the_program_brings_things_in_sight() {
+    let (mut p, ids) = Player::new(&["one\n", "two\n"]);
+    let [first, second] = [Body(ids[0]), Body(ids[1])];
+    let at = p.at(second, "wo");
+    p.click(1, at);
+    let boxed = p.boxed(Tag(ids[1]));
+    p.click(4, boxed);
+    assert_eq!(p.editor.spot(first, 0), Ok(None));
+    p.editor.reveal(ids[0]).unwrap();
+    p.check();
+    let area = p.area(first);
+    assert_eq!(p.editor.spot(first, 1), Ok(Some((area.left + MARGIN + 10, area.top))));
+    assert_eq!((p.editor.last(), p.editor.selection(second)), (Some(second), Ok(1..1)));
+    assert_eq!(p.editor.reveal(crate::editor::WindowId(99)), Err(Error::Gone));
+    let output = lines(200);
+    p.editor.change(first, 0..4, b"").unwrap();
+    p.editor.change(first, 0..0, output.as_bytes()).unwrap();
+    assert_eq!(p.origin(ids[0]), 0);
+    p.editor.show(first, output.len()).unwrap();
+    p.at(first, "line 199\n");
+    p.editor.change(first, output.len()..usize::MAX, b"more\nlast\n").unwrap();
+    p.at(first, "last\n");
+}
+
+#[test]
+fn typing_without_memory_leaves_the_snarf() {
+    for key in ['x', '\u{8}'] {
+        let mut is_refused = false;
+        for limit in 0.. {
+            let (mut p, ids) = Player::new(&["one two\n"]);
+            let two = p.at(Body(ids[0]), "two");
+            p.editor.set_snarf(b"S".to_vec());
+            p.click(1, two).hold(1).hold(0);
+            let result = with_allocations(limit, || p.editor.key(Key::Typed(key)));
+            let is_done = p.said(Body(ids[0])) != "one two\n";
+            assert_eq!(p.editor.snarf(), if is_done { &b"two"[..] } else { b"S" });
+            is_refused |= !is_done;
+            if result.is_ok() {
+                break;
+            }
+        }
+        assert!(is_refused);
+    }
+}
+
+#[test]
+fn a_place_is_sought_when_its_window_comes_in_sight() {
+    let (mut p, ids) = Player::new(&[&lines(300), "two\n"]);
+    let body = Body(ids[0]);
+    let boxed = p.boxed(Tag(ids[1]));
+    p.click(4, boxed);
+    p.editor.show(body, lines(200).len()).unwrap();
+    p.editor.change(body, 0..0, lines(90).as_bytes()).unwrap();
+    p.editor.reveal(ids[0]).unwrap();
+    p.at(body, "line 200\n");
+}
+
+#[test]
+fn a_tag_that_has_room_again_is_seen_from_its_start() {
+    let mut p = Player::sized(1, 200, 100);
+    let tag = left_tag(&p);
+    p.editor.change(tag, 0..0, "word ".repeat(80).as_bytes()).unwrap();
+    p.editor.show(tag, 400).unwrap();
+    assert_ne!(p.editor.desk.pane(tag).unwrap().view().origin(), 0);
+    p.resize(1000, 800).unwrap();
+    p.check();
+    assert_eq!(p.editor.desk.pane(tag).unwrap().view().origin(), 0);
+}
+
+#[test]
+fn ctrl_leaves_a_button_1_that_is_added() {
+    let (mut p, ids) = Player::new(&["cat main.c\n"]);
+    let body = Body(ids[0]);
+    let (cat, name) = (p.at(body, "cat"), p.at(body, "in.c"));
+    p.click(1, name).go(cat).hold(2);
+    p.editor.key(Key::Down(CTRL)).unwrap();
+    p.hold(3).hold(0);
+    assert_eq!(p.command(), Some(("cat".into(), Some("main.c".into()))));
+}
+
+#[test]
+fn a_key_ends_a_double_click() {
+    let (mut p, ids) = Player::new(&["one two\n"]);
+    let body = Body(ids[0]);
+    let word = p.at(body, "wo");
+    p.click(1, word).press(LEFT).hold(1).hold(0);
+    assert_eq!(p.editor.selection(body), Ok(5..5));
+}
+
+#[test]
+fn each_key_that_is_held_waits_before_it_repeats() {
+    let (mut p, ids) = Player::new(&["one two\n"]);
+    let body = Body(ids[0]);
+    let start = p.at(body, "one");
+    p.click(1, start);
+    for at in 1..4 {
+        p.editor.key(Key::Down(RIGHT)).unwrap();
+        p.tick(DELAY);
+        p.editor.key(Key::Up("")).unwrap();
+        assert_eq!(p.editor.selection(body), Ok(at..at));
+    }
+}
+
+#[test]
+fn a_window_whose_tag_grows_by_the_program_stays_in_sight() {
+    let mut p = Player::sized(1, 400, 300);
+    for _ in 0..12 {
+        p.open("/f", "text\n");
+    }
+    let ids: Vec<_> = p.editor.windows().collect();
+    let is_seen = |p: &Player, id: &crate::editor::WindowId| !p.area(Body(*id)).is_empty();
+    let last = *ids.iter().rfind(|id| is_seen(&p, id)).unwrap();
+    let at = p.spot(Tag(last), 0);
+    p.click(1, at);
+    p.editor.resize(400, 300).unwrap();
+    p.editor.set_name(last, "/name".repeat(40).as_bytes()).unwrap();
+    p.check();
+    assert!(p.area(Tag(last)).height() > HEIGHT);
+}
+
+#[test]
+fn a_window_dropped_beside_the_screen_goes_to_the_nearest_column() {
+    let (mut p, ids) = Player::new(&["one\n"]);
+    let right = p.editor.desk.columns.get(1).id;
+    let boxed = p.boxed(Tag(ids[0]));
+    p.wait(1000).go(boxed).hold(1).go((5000, 300)).hold(0);
+    assert_eq!(p.editor.desk.column_of(Tag(ids[0])), Some(right));
+}
+
+#[test]
+fn a_window_that_is_alone_stays_so_when_one_before_it_goes() {
+    let (mut p, _) = Player::new(&["one\n", "two\n", "three\n"]);
+    let ids: Vec<_> = p.editor.windows().collect();
+    let boxed = p.boxed(Tag(ids[1]));
+    p.click(4, boxed);
+    p.editor.close(ids[0]).unwrap();
+    p.check();
+    assert!(!p.area(Tag(ids[1])).is_empty());
+    assert!(p.area(Tag(ids[2])).is_empty());
+}
+
+#[test]
+fn undo_shows_the_place() {
+    let (mut p, ids) = Player::new(&[&lines(300)]);
+    let body = Body(ids[0]);
+    let at = p.at(body, "line 1\n");
+    p.click(1, at).type_all("new ");
+    p.editor.show(body, lines(200).len()).unwrap();
+    p.run(Tag(ids[0]), "Undo");
+    p.at(body, "line 1\n");
+}
+
+#[test]
+fn delcol_warns_of_all_at_once() {
+    let (mut p, ids) = Player::new(&["one\n", "two\n"]);
+    for id in ids {
+        let at = p.spot(Body(id), 1);
+        p.click(1, at).type_all("a");
+    }
+    let tag = left_tag(&p);
+    let TextId::Column(column) = tag else { panic!() };
+    assert_eq!(fail(&mut p, tag, "Delcol"), Err(Error::UnsavedIn(column)));
+    assert_eq!(fail(&mut p, tag, "Delcol"), Ok(()));
 }
