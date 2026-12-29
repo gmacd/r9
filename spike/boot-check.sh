@@ -109,7 +109,8 @@ else
 fi
 
 input="$root/spike/boot-expect/$machine.in"
-fifo=$(mktemp -u)
+# In a directory of its own, so that a grep over /tmp/* does not read the keys.
+fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
 if [ "$machine" = virt ]; then
@@ -165,7 +166,7 @@ if [ -n "$followers" ]; then
     wait $followers 2>/dev/null
     exec 4>&- 5>&-
 fi
-rm -f "$fifo" "$fifo.in" "$fifo.out" "$fifo.log"
+rm -r "${fifo%/*}"
 
 status=0
 if grep -q -i "panic" "$log"; then
