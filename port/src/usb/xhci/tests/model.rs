@@ -6,6 +6,7 @@
 //! endpoint that is off, lets a slot go with a transfer still queued, or takes the contexts of
 //! a slot away that it hasn't let go.
 
+use std::boxed::Box;
 use std::collections::{BTreeMap, VecDeque};
 use std::vec::Vec;
 
@@ -58,6 +59,12 @@ pub(super) enum SlotState {
 pub(super) struct Slot {
     pub state: SlotState,
     pub port: usize,
+    pub route: u32,
+    pub speed: u32,
+
+    /// The words of the slot's context that say where the device is, but its last context.
+    pub place: [u32; 3],
+    pub is_hub: bool,
     pub context: u64,
 
     /// What the controller has written to its context.
@@ -65,9 +72,159 @@ pub(super) struct Slot {
     pub ends: BTreeMap<u32, End>,
 }
 
+/// What makes a device a hub.
+#[derive(Clone)]
+pub(super) struct Hub {
+    pub ports: Vec<HubPort>,
+
+    /// The think time as the slot's context has it.
+    pub think_time: u32,
+
+    /// Each port has a translator in use, which SET_INTERFACE chooses.
+    pub has_many: bool,
+
+    /// The translators that are busy with a transfer that failed: its port, or 1 for the only
+    /// one, and what names the transfer.
+    pub busy: Vec<(u16, u16)>,
+
+    /// The translators that were told to forget one.
+    pub cleared: usize,
+
+    /// Refuses to turn a port off.
+    pub keeps_ports_on: bool,
+
+    /// Does a reset, and says that it doesn't.
+    pub denies_resets: bool,
+
+    /// Says that nothing is connected to a port in reset.
+    pub hides_in_reset: bool,
+}
+
+/// A port of a hub: its status and changes, as the hub sends them.
+#[derive(Clone, Default)]
+pub(super) struct HubPort {
+    pub status: u16,
+    pub change: u16,
+    pub gadget: Option<Box<Gadget>>,
+}
+
+const ENABLED: u16 = 1 << 1;
+const IN_RESET: u16 = 1 << 4;
+const POWERED: u16 = 1 << 8;
+
+impl HubPort {
+    fn is_on(&self) -> bool {
+        self.status & (ENABLED | IN_RESET) != 0
+    }
+
+    fn connect(&mut self) {
+        if self.gadget.is_some() && self.status & POWERED != 0 {
+            (self.status, self.change) = (POWERED | 1, self.change | 1);
+        }
+    }
+
+    /// End the reset, which finds the speed.
+    fn end_reset(&mut self) {
+        let Some(gadget) = &mut self.gadget else {
+            return;
+        };
+        gadget.ready_ms = NOW_MS.get() + 10;
+        let speed = [0, 0, 1 << 9, 1 << 10][gadget.speed as usize];
+        (self.status, self.change) = (POWERED | ENABLED | 1 | speed, self.change | 1 << 4);
+    }
+}
+
+impl Hub {
+    pub fn new(ports: usize) -> Hub {
+        Hub {
+            ports: std::vec![HubPort::default(); ports],
+            think_time: 2,
+            has_many: false,
+            busy: Vec::new(),
+            cleared: 0,
+            keeps_ports_on: false,
+            denies_resets: false,
+            hides_in_reset: false,
+        }
+    }
+
+    /// Start again, without power at the ports.
+    fn reset(&mut self) {
+        for port in &mut self.ports {
+            (port.status, port.change) = (0, 0);
+        }
+        self.has_many = false;
+        self.busy.clear();
+    }
+
+    /// The map of the ports that have changed.
+    fn map(&self) -> Vec<u8> {
+        let mut map = std::vec![0; self.ports.len() / 8 + 1];
+        for (n, _) in (1..).zip(&self.ports).filter(|(_, port)| port.change != 0) {
+            map[n / 8] |= 1 << (n % 8);
+        }
+        map
+    }
+
+    /// The answer to a request of the class, or `None` if it is refused.
+    fn answer(&mut self, setup: [u8; 8]) -> Option<Vec<u8>> {
+        let value = u16::from_le_bytes([setup[2], setup[3]]);
+        let index = u16::from_le_bytes([setup[4], setup[5]]);
+        if (setup[0], setup[1]) == (0xa0, 6) {
+            let ports = self.ports.len() as u8;
+            let think_time = (self.think_time as u8) << 5;
+            let mut all = std::vec![0, 0x29, ports, 1 | think_time, 0, 10, 0];
+            all.resize(7 + 2 * (self.ports.len() / 8 + 1), 0);
+            all[0] = all.len() as u8;
+            return Some(all);
+        }
+        if (setup[0], setup[1]) == (0x23, 8) {
+            let expected = if self.has_many { 1..=self.ports.len() as u16 } else { 1..=1 };
+            assert!(expected.contains(&index), "there is no translator {index}");
+            self.busy.retain(|busy| *busy != (index, value));
+            self.cleared += 1;
+            return Some(Vec::new());
+        }
+        let port = self.ports.get_mut(usize::from(index).checked_sub(1)?)?;
+        match (setup[0], setup[1], value) {
+            (0xa3, 0, 0) => {
+                let is_hidden = self.hides_in_reset && port.status & IN_RESET != 0;
+                let state = port.status & !u16::from(is_hidden);
+                let status = [state.to_le_bytes(), port.change.to_le_bytes()].concat();
+                if port.status & IN_RESET != 0 {
+                    port.end_reset();
+                }
+                return Some(status);
+            }
+            (0x23, 3, 8) if port.status & POWERED == 0 => {
+                port.status = POWERED;
+                port.connect();
+            }
+            (0x23, 3, 8) => {}
+            (0x23, 3, 4) => {
+                if let Some(gadget) = port.gadget.as_mut().filter(|_| port.status & 1 != 0) {
+                    gadget.reset();
+                    port.status = POWERED | 1 | IN_RESET;
+                }
+                if self.denies_resets {
+                    return None;
+                }
+            }
+            (0x23, 1, 1) if self.keeps_ports_on => return None,
+            (0x23, 1, 1) => port.status &= !(ENABLED | IN_RESET),
+            (0x23, 1, 8) => (port.status, port.change) = (0, 0),
+            (0x23, 1, 16..=20) => port.change &= !(1 << (value - 16)),
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+}
+
 /// What is plugged into a port.
 #[derive(Clone)]
 pub(super) struct Gadget {
+    pub hub: Option<Hub>,
+
     /// The speed's ID.
     pub speed: u32,
     pub descriptor: [u8; 18],
@@ -132,6 +289,7 @@ impl Gadget {
         descriptor[..8].copy_from_slice(&[18, 1, 0, 2, 0, 0, 0, size]);
         descriptor[17] = 1;
         Gadget {
+            hub: None,
             speed,
             descriptor,
             is_addressed: false,
@@ -150,9 +308,62 @@ impl Gadget {
         }
     }
 
+    /// A hub with `ports` ports.
+    pub fn new_hub(speed: u32, ports: usize) -> Gadget {
+        let mut gadget = Gadget::new(speed, 64);
+        gadget.descriptor[4] = 9;
+        gadget.hub = Some(Hub::new(ports));
+        gadget
+    }
+
+    pub fn hub_mut(&mut self) -> &mut Hub {
+        self.hub.as_mut().expect("a hub")
+    }
+
+    /// What a reset of its port does.
+    fn reset(&mut self) {
+        (self.is_addressed, self.configuration) = (false, 0);
+        self.toggles.clear();
+        self.halted.clear();
+        if let Some(hub) = &mut self.hub {
+            hub.reset();
+        }
+    }
+
+    /// The devices from this one on that answer without an address.
+    fn unaddressed(&self) -> usize {
+        let ports = self.hub.iter().flat_map(|hub| &hub.ports).filter(|port| port.is_on());
+        let behind =
+            ports.filter_map(|port| port.gadget.as_ref()).map(|gadget| gadget.unaddressed());
+        usize::from(!self.is_addressed) + behind.sum::<usize>()
+    }
+
     /// The answer to a request, or `None` if it is refused.
     fn answer(&mut self, setup: [u8; 8], data: &[u8]) -> Option<Vec<u8>> {
         self.requests.push(setup);
+        if let Some(hub) = &mut self.hub {
+            match (setup[0], setup[1]) {
+                (0x20..=0x3f | 0xa0..=0xbf, _) => {
+                    let had_changes = hub.map();
+                    let answer = hub.answer(setup);
+                    let map = hub.map();
+                    if map != had_changes && map.iter().any(|byte| *byte != 0) {
+                        self.reports.push_back(Report::Packet(map));
+                    }
+                    return answer.map(|mut answer| {
+                        answer.truncate(u16::from_le_bytes([setup[6], setup[7]]).into());
+                        answer
+                    });
+                }
+                (0x01, 11) => {
+                    hub.reset();
+                    hub.has_many = setup[2] == 1;
+                    return Some(Vec::new());
+                }
+                (0x00, 9) => hub.reset(),
+                _ => {}
+            }
+        }
         let len = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
         match (setup[0], setup[1]) {
             (0x80, 6) if setup[3] == 1 => Some(self.descriptor[..len.min(18)].to_vec()),
@@ -186,12 +397,17 @@ pub(super) struct Bus {
     /// The commands to come that fail: the type, the code, and whether they do what they are
     /// for all the same.
     pub refusals: Vec<(u32, u8, bool)>,
+    pub has_refused: bool,
 
     /// The slot that Enable Slot claims to have enabled.
     pub claims_slot: Option<u8>,
 
     /// Ports whose reset doesn't end.
     pub never_resets: bool,
+
+    /// When the reset of each root port is over, and how many there were.
+    pub resets_end: [u64; PORTS],
+    pub root_resets: usize,
     pub enabled: usize,
     pub disabled: usize,
     pub doorbells: usize,
@@ -199,8 +415,9 @@ pub(super) struct Bus {
     /// The types of the commands that were done.
     pub log: Vec<u32>,
 
-    /// Unplug what is at a port at this access, and whether its transfers fail then.
-    pub unplugs_at: Option<(usize, usize, bool)>,
+    /// Unplug what is at a root port and route at this access, and whether its transfers fail
+    /// then.
+    pub unplugs_at: Option<(usize, usize, u32, bool)>,
     pub has_unplugged: bool,
 
     /// The input context that a command which hangs is reading.
@@ -208,6 +425,76 @@ pub(super) struct Bus {
 }
 
 const CHANGES: u32 = 0x7f << 17;
+
+/// The ports that a route has, and the route to each of the hubs that has them.
+fn steps(route: u32) -> impl Iterator<Item = (usize, u32)> {
+    (0..5)
+        .map(move |n| ((route >> (4 * n) & 0xf) as usize, route & ((1 << (4 * n)) - 1)))
+        .take_while(|(port, _)| *port != 0)
+}
+
+/// Whether what is at `route` is there only with what is at `hub`, or is that itself.
+fn leads_to(hub: u32, route: u32) -> bool {
+    hub == 0 || hub == route || steps(route).any(|(_, before)| before == hub)
+}
+
+impl Bus {
+    /// What is plugged in at a root port and route, if the hubs are there.
+    pub fn plugged(&mut self, port: usize, route: u32) -> Option<&mut Gadget> {
+        let first = self.gadgets[port - 1].as_mut()?;
+        steps(route).try_fold(first, |gadget, (port, _)| {
+            gadget.hub.as_mut()?.ports.get_mut(port - 1)?.gadget.as_deref_mut()
+        })
+    }
+
+    /// Whether every port of a hub on the way is on.
+    fn is_route_on(&mut self, port: usize, route: u32) -> bool {
+        steps(route).all(|(step, before)| {
+            let hub = self.plugged(port, before).and_then(|gadget| gadget.hub.as_ref());
+            hub.and_then(|hub| hub.ports.get(step - 1))
+                .is_some_and(|port| port.status & ENABLED != 0)
+        })
+    }
+
+    fn unaddressed(&self, portsc: &[u32; PORTS]) -> usize {
+        let on = self.gadgets.iter().zip(portsc).filter(|(_, portsc)| **portsc & 2 != 0);
+        on.filter_map(|(gadget, _)| gadget.as_ref()).map(Gadget::unaddressed).sum()
+    }
+
+    /// What the words of a slot's context have to be, from which hubs there are.
+    fn expected_place(&mut self, port: usize, route: u32, speed: u32) -> [u32; 3] {
+        let mut place = [speed << 20 | route, (port as u32) << 16, 0];
+        for (step, before) in steps(route) {
+            let is_it = |slot: &Slot| {
+                slot.state >= SlotState::Addressed && (slot.port, slot.route) == (port, before)
+            };
+            let n = self.slots.iter().position(is_it).expect("a hub on the way has no slot");
+            assert!(self.slots[n].is_hub, "the controller doesn't know the hub {n}");
+            let gadget = self.plugged(port, before).expect("it is there");
+            if gadget.speed == 3 && speed != 3 {
+                place[0] = place[0] & !(1 << 25) | u32::from(gadget.hub_mut().has_many) << 25;
+                place[2] = n as u32 | (step as u32) << 8;
+            }
+        }
+        place
+    }
+
+    /// The hub that translates for a slot, and its translator.
+    fn translator(&mut self, n: usize) -> Option<(&mut Hub, u16)> {
+        let place = self.slots[n].place;
+        let hub = self.slots.get((place[2] & 0xff) as usize).filter(|_| place[2] != 0)?;
+        let (port, route) = (hub.port, hub.route);
+        let hub = self.plugged(port, route)?.hub.as_mut()?;
+        Some((hub, if place[0] & 1 << 25 != 0 { (place[2] >> 8) as u16 } else { 1 }))
+    }
+
+    /// A control transfer with a slow device at `address` failed, or was stopped.
+    fn keep_translator_busy(&mut self, n: usize, address: u8) {
+        if let Some((hub, translator)) = self.translator(n) {
+            hub.busy.push((translator, u16::from(address) << 4));
+        }
+    }
+}
 
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.0 + b.1 && b.0 < a.0 + a.1
@@ -325,6 +612,7 @@ impl Device {
         inner.bus.log.push(kind);
         let refusal = inner.bus.refusals.iter().position(|(refused, ..)| *refused == kind);
         let refusal = refusal.map(|n| inner.bus.refusals.remove(n));
+        inner.bus.has_refused |= refusal.is_some_and(|(_, code, _)| code != 1);
         if let Some((_, code, false)) = refusal {
             return (code, slot as u8);
         }
@@ -360,6 +648,15 @@ impl Device {
                     let is_idle = end.state != EndState::Running || end.seen.is_empty();
                     assert!(is_idle, "slot {n} is let go while endpoint {index} works");
                 }
+                let hub = inner.bus.slots[n].clone();
+                let is_behind = |slot: &Slot| {
+                    slot.state >= SlotState::Default
+                        && slot.port == hub.port
+                        && slot.route != hub.route
+                        && leads_to(hub.route, slot.route)
+                };
+                let is_first = hub.is_hub && inner.bus.slots.iter().any(is_behind);
+                assert!(!is_first || inner.bus.has_refused, "a hub is let go before its devices");
                 inner.bus.slots[n] = Slot::default();
                 inner.bus.disabled += 1;
                 1
@@ -409,7 +706,13 @@ impl Device {
                     (15, EndState::Running) => {
                         end.state = EndState::Stopped;
                         let at = end.seen.first().map_or(end.at, |(at, _)| *at);
+                        let is_under_way = index == 1 && !end.seen.is_empty();
                         end.seen.clear();
+                        if is_under_way {
+                            let context = inner.bus.slots[n].context;
+                            let address = self.load(inner, context + 12) as u8;
+                            inner.bus.keep_translator_busy(n, address);
+                        }
                         self.transfer_event(inner, n, index, at, 27, 0);
                         1
                     }
@@ -432,7 +735,7 @@ impl Device {
     }
 
     fn speed_of(&self, inner: &Inner, n: usize) -> u32 {
-        inner.portsc[inner.bus.slots[n].port - 1] >> 10 & 0xf
+        inner.bus.slots[n].speed
     }
 
     fn address(&self, inner: &mut Inner, n: usize, input: u64) -> u8 {
@@ -440,28 +743,43 @@ impl Device {
         assert_eq!(self.words(inner, input, 2), [0, 3], "what Address Device adds");
         let words = self.words(inner, input + len, 8);
         let (port, speed) = ((words[1] >> 16) as usize, words[0] >> 20 & 0xf);
-        assert_eq!((words[0], words[1]), (1 << 27 | speed << 20, (port as u32) << 16));
-        assert_eq!(words[2..], [0; 6]);
+        let route = words[0] & 0xf_ffff;
+        assert_eq!(words[0] >> 26, 1 << 1, "the last context, or a hub");
+        assert_eq!(words[3..], [0; 5]);
+        let place = [words[0] & !(0x1f << 27), words[1], words[2]];
+        let is_there = inner.bus.is_route_on(port, route);
+        assert!(is_there || inner.bus.has_unplugged, "nothing is on at the route {route:#x}");
+        if is_there {
+            assert_eq!(place, inner.bus.expected_place(port, route, speed), "where it is");
+        }
         let end = self.read_end(inner, input + 2 * len, speed);
         assert_eq!(end.kind, 4);
         let context = self.load64(inner, inner.dcbaap + 8 * n as u64);
         assert!(context != 0 && context % 64 == 0, "a slot without a context");
         assert!(self.words(inner, context, 8 * len as usize).iter().all(|word| *word == 0));
-        let is_taken = |(other, slot): (usize, &Slot)| other != n && slot.port == port;
+        let is_taken = |(other, slot): (usize, &Slot)| {
+            other != n
+                && slot.state >= SlotState::Default
+                && (slot.port, slot.route) == (port, route)
+        };
         assert!(!inner.bus.slots.iter().enumerate().any(is_taken), "the port has a slot");
         let mut others = inner.bus.slots.iter();
         assert!(others.all(|slot| slot.state != SlotState::Default), "two slots in default");
-        let nobody = inner.bus.gadgets.iter().zip(inner.portsc).filter(|(gadget, portsc)| {
-            portsc & 2 != 0 && gadget.as_ref().is_some_and(|gadget| !gadget.is_addressed)
-        });
-        assert!(nobody.count() <= 1, "two devices have no address");
-        let is_enabled = inner.portsc[port - 1] & 2 != 0;
-        if is_enabled {
+        assert!(inner.bus.unaddressed(&inner.portsc) <= 1, "two devices have no address");
+        let is_enabled = inner.portsc[port - 1] & 2 != 0 && is_there;
+        if is_enabled && route == 0 {
             assert_eq!(inner.portsc[port - 1] >> 10 & 0xf, speed, "the speed");
         }
-        inner.bus.slots[n].port = port;
-        inner.bus.slots[n].context = context;
-        let gadget = inner.bus.gadgets[port - 1].as_mut().filter(|_| is_enabled);
+        let slot = &mut inner.bus.slots[n];
+        (slot.port, slot.route, slot.speed, slot.place) = (port, route, speed, place);
+        slot.context = context;
+        if let Some((hub, translator)) = inner.bus.translator(n) {
+            let is_busy = hub.busy.iter().any(|(busy, _)| *busy == translator);
+            assert!(!is_busy, "a translator is used that is busy");
+        }
+        let gadget = inner.bus.plugged(port, route).filter(|_| is_enabled);
+        let had_address = gadget.as_ref().is_some_and(|gadget| gadget.is_addressed);
+        assert!(!had_address, "a device is given a second address");
         let (state, code) = match gadget {
             Some(gadget) if !gadget.is_silent => {
                 assert!(NOW_MS.get() >= gadget.ready_ms, "no time to recover from a reset");
@@ -471,6 +789,9 @@ impl Device {
             }
             _ => (SlotState::Default, 4),
         };
+        if code != 1 && is_there {
+            inner.bus.keep_translator_busy(n, 0);
+        }
         inner.bus.slots[n].state = state;
         inner.bus.slots[n].ends.insert(1, end);
         self.write_context(inner, n);
@@ -496,7 +817,26 @@ impl Device {
                 assert!(old.is_none(), "an endpoint is added twice");
             }
         }
-        let last = self.load(inner, input + len) >> 27;
+        let words = self.words(inner, input + len, 8);
+        let last = words[0] >> 27;
+        assert_eq!(words[3..], [0; 5]);
+        let says_hub = words[0] & 1 << 26 != 0;
+        let slot = &inner.bus.slots[n];
+        let (port, route, mut place) = (slot.port, slot.route, slot.place);
+        assert!(says_hub || !slot.is_hub, "a hub isn't one any more");
+        let gadget = inner.bus.plugged(port, route);
+        if let Some(hub) = gadget.filter(|_| says_hub).map(Gadget::hub_mut) {
+            place[0] |= 1 << 26;
+            place[1] |= (hub.ports.len() as u32) << 24;
+            if speed == 3 {
+                place[0] |= u32::from(hub.has_many) << 25;
+                place[2] = hub.think_time << 16;
+            }
+            assert_eq!([words[0] & !(0x1f << 27), words[1], words[2]], place, "the hub");
+        } else if !says_hub {
+            assert_eq!([words[0] & !(0x1f << 27), words[1], words[2]], place, "where it is");
+        }
+        inner.bus.slots[n].is_hub = says_hub;
         assert_eq!(Some(&last), inner.bus.slots[n].ends.keys().max(), "the last context");
         inner.bus.slots[n].state =
             if last > 1 { SlotState::Configured } else { SlotState::Addressed };
@@ -518,13 +858,17 @@ impl Device {
         self.event(inner, [at as u32, (at >> 32) as u32, status, control]);
     }
 
-    /// The doorbell of an endpoint.
+    /// The doorbell of an endpoint.  One that has just halted, as its device was unplugged, has
+    /// gone back to a transfer before those that the driver tells of.
     pub(super) fn ring(&self, inner: &mut Inner, slot: usize, index: u32) {
         inner.bus.doorbells += 1;
         let state = inner.bus.slots.get(slot).map_or(SlotState::Off, |slot| slot.state);
         assert!(state >= SlotState::Default, "the doorbell of slot {slot}, which is off");
         let end = inner.bus.slots[slot].ends.get_mut(&index);
         let end = end.expect("the doorbell of an endpoint that is off");
+        if end.state == EndState::Halted && inner.bus.has_unplugged {
+            return;
+        }
         let (at, cycle, fenced) = (end.at, end.cycle, end.fenced);
         let given = self.given(inner, at, cycle);
         assert_eq!(fenced[1], given, "a doorbell without a barrier");
@@ -631,15 +975,17 @@ impl Device {
     }
 
     fn copy_from(&self, inner: &Inner, at: u64, len: usize) -> Vec<u8> {
-        let words = (0..len.div_ceil(4) as u64).map(|n| self.load(inner, at + 4 * n));
-        words.flat_map(u32::to_le_bytes).take(len).collect()
+        let skipped = (at % 4) as usize;
+        let words = (skipped + len).div_ceil(4) as u64;
+        let words = (0..words).map(|n| self.load(inner, at - at % 4 + 4 * n));
+        words.flat_map(u32::to_le_bytes).skip(skipped).take(len).collect()
     }
 
     fn copy_to(&self, inner: &Inner, at: u64, bytes: &[u8]) {
-        for (n, chunk) in (0..).zip(bytes.chunks(4)) {
-            let mut word = self.load(inner, at + 4 * n).to_le_bytes();
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.store(inner, at + 4 * n, u32::from_le_bytes(word));
+        for (at, byte) in (at..).zip(bytes) {
+            let mut word = self.load(inner, at - at % 4).to_le_bytes();
+            word[(at % 4) as usize] = *byte;
+            self.store(inner, at - at % 4, u32::from_le_bytes(word));
         }
     }
 
@@ -665,19 +1011,25 @@ impl Device {
         assert_eq!(status[3] & !1, 4 << 10 | (direction ^ 1) << 16 | 1 << 5, "a status");
         assert_eq!(seen.len(), 2 + usize::from(len > 0), "one control transfer at a time");
 
-        let port = inner.bus.slots[slot].port;
-        let is_there = inner.portsc[port - 1] & 2 != 0;
+        let (port, route) = (inner.bus.slots[slot].port, inner.bus.slots[slot].route);
+        let is_there = inner.portsc[port - 1] & 2 != 0 && inner.bus.is_route_on(port, route);
+        let address = self.load(inner, inner.bus.slots[slot].context + 12) as u8;
+        if let Some((hub, translator)) = inner.bus.translator(slot) {
+            let is_busy = hub.busy.iter().any(|(busy, _)| *busy == translator);
+            assert!(!is_busy, "a translator is used that is busy");
+        }
         let max_packet = self.end_mut(inner, slot, 1).max_packet;
         let sent = data.filter(|_| !sends).map(|(_, trb)| {
             let at = u64::from(trb[1]) << 32 | u64::from(trb[0]);
             self.copy_from(inner, at, len as usize)
         });
-        let Some(gadget) = inner.bus.gadgets[port - 1].as_mut().filter(|_| is_there) else {
+        let Some(gadget) = inner.bus.plugged(port, route).filter(|_| is_there) else {
             return self.finish(inner, (slot, 1), setup_at, 4, 8);
         };
         if gadget.is_silent {
             return;
         }
+        assert!(gadget.is_addressed, "a request to a device that was reset");
         assert!(NOW_MS.get() >= gadget.ready_ms, "no time to take the address");
         let is_right = max_packet == gadget.descriptor[7].into();
         assert!(len <= 8 || is_right, "packets of {max_packet} bytes at endpoint 0");
@@ -689,6 +1041,9 @@ impl Device {
                 (Stage::Data, Some((at, _))) => at,
                 _ => status_at,
             };
+            if code != 6 {
+                inner.bus.keep_translator_busy(slot, address);
+            }
             return self.finish(inner, (slot, 1), at, code, len);
         }
         let Some(answer) = answer else {
@@ -707,11 +1062,16 @@ impl Device {
             }
         }
         self.finish(inner, (slot, 1), status_at, 1, 0);
+        assert!(inner.bus.unaddressed(&inner.portsc) <= 1, "two devices have no address");
+        if inner.bus.slots[slot].is_hub && inner.bus.slots[slot].ends.contains_key(&3) {
+            self.work(inner, slot, 3);
+        }
     }
 
-    /// Move the packets of an interrupt endpoint that both sides are ready for.
+    /// Move the packets of an interrupt endpoint that both sides are ready for.  Behind a hub
+    /// nothing answers for a device that isn't there any more, and the transfer fails.
     fn interrupt_end(&self, inner: &mut Inner, slot: usize, index: u32) {
-        let port = inner.bus.slots[slot].port;
+        let (port, route) = (inner.bus.slots[slot].port, inner.bus.slots[slot].route);
         let address = (index / 2) as u8 | if index % 2 == 1 { 0x80 } else { 0 };
         loop {
             let end = self.end_mut(inner, slot, index);
@@ -727,7 +1087,10 @@ impl Device {
             assert!(trb[2] == len && len <= max_packet, "more than a packet");
             let buffer = u64::from(trb[1]) << 32 | u64::from(trb[0]);
             let sent = self.copy_from(inner, buffer, len as usize);
-            let Some(gadget) = inner.bus.gadgets[port - 1].as_mut() else {
+            let Some(gadget) = inner.bus.plugged(port, route) else {
+                if route != 0 {
+                    self.finish(inner, (slot, index), at, 4, len);
+                }
                 return;
             };
             if gadget.is_silent {
@@ -798,13 +1161,22 @@ impl Device {
             return;
         }
         if let Some(gadget) = &mut inner.bus.gadgets[port - 1] {
-            (gadget.is_addressed, gadget.configuration) = (false, 0);
-            gadget.toggles.clear();
-            gadget.halted.clear();
+            gadget.reset();
         }
         inner.portsc[port - 1] = new & !2 | 0x10;
-        if !inner.bus.never_resets {
-            self.end_reset(inner, port);
+        inner.bus.root_resets += 1;
+        inner.bus.resets_end[port - 1] = NOW_MS.get() + 50;
+    }
+
+    /// End the resets that have taken their time.
+    pub(super) fn end_resets(&self) {
+        let inner = &mut *self.inner();
+        for port in 1..=PORTS {
+            let is_over = inner.bus.resets_end[port - 1] <= NOW_MS.get();
+            let is_in_reset = inner.portsc[port - 1] & 0x10 != 0;
+            if is_in_reset && is_over && !inner.bus.never_resets && !inner.is_dead() {
+                self.end_reset(inner, port);
+            }
         }
     }
 
@@ -829,20 +1201,52 @@ impl Device {
     /// Pull out what is at `port`.  With `tells` its transfers fail, and else the controller
     /// goes on waiting for it.
     pub(super) fn unplug(&self, port: usize, tells: bool) -> Option<Gadget> {
-        self.unplug_from(&mut self.inner(), port, tells)
+        self.unplug_from(&mut self.inner(), port, 0, tells)
+    }
+
+    /// Plug `gadget` in at a root port and route, whose last hub is there.
+    pub(super) fn plug_at(&self, port: usize, route: u32, gadget: Gadget) {
+        let (step, before) = steps(route).last().expect("a route");
+        self.with_gadget_at(port, before, |hub| {
+            let port = &mut hub.hub_mut().ports[step - 1];
+            port.gadget = Some(Box::new(gadget));
+            port.connect();
+            let map = hub.hub_mut().map();
+            hub.reports.push_back(Report::Packet(map));
+        });
+    }
+
+    /// Pull out what is at a root port and route.
+    pub(super) fn unplug_at(&self, port: usize, route: u32, tells: bool) {
+        self.unplug_from(&mut self.inner(), port, route, tells);
     }
 
     pub(super) fn unplug_from(
         &self,
         inner: &mut Inner,
         port: usize,
+        route: u32,
         tells: bool,
     ) -> Option<Gadget> {
-        let gadget = inner.bus.gadgets[port - 1].take();
-        inner.portsc[port - 1] = inner.portsc[port - 1] & CHANGES | 0x2a0;
-        self.change_port(inner, port, 1 << 17);
+        let gadget = if let Some((step, before)) = steps(route).last() {
+            let hub = inner.bus.plugged(port, before)?;
+            let place = &mut hub.hub_mut().ports[step - 1];
+            let gadget = place.gadget.take().map(|gadget| *gadget);
+            if place.status & POWERED != 0 {
+                (place.status, place.change) = (POWERED, place.change | 1);
+            }
+            let map = hub.hub_mut().map();
+            hub.reports.push_back(Report::Packet(map));
+            gadget
+        } else {
+            let gadget = inner.bus.gadgets[port - 1].take();
+            inner.portsc[port - 1] = inner.portsc[port - 1] & CHANGES | 0x2a0;
+            self.change_port(inner, port, 1 << 17);
+            gadget
+        };
         for slot in 1..inner.bus.slots.len() {
-            if !tells || inner.bus.slots[slot].port != port {
+            let Slot { port: its_port, route: its_route, .. } = inner.bus.slots[slot];
+            if !tells || its_port != port || !leads_to(route, its_route) {
                 continue;
             }
             let indices: Vec<u32> = inner.bus.slots[slot].ends.keys().copied().collect();
@@ -860,8 +1264,18 @@ impl Device {
 
     /// Change the device at `port`, and let its endpoints go on.
     pub(super) fn with_gadget<R>(&self, port: usize, op: impl FnOnce(&mut Gadget) -> R) -> R {
+        self.with_gadget_at(port, 0, op)
+    }
+
+    /// Do the same with the device at a root port and route.
+    pub(super) fn with_gadget_at<R>(
+        &self,
+        port: usize,
+        route: u32,
+        op: impl FnOnce(&mut Gadget) -> R,
+    ) -> R {
         let inner = &mut *self.inner();
-        let result = op(inner.bus.gadgets[port - 1].as_mut().expect("a device at the port"));
+        let result = op(inner.bus.plugged(port, route).expect("a device at the port"));
         if inner.death == Some(Death::Gone) {
             return result;
         }

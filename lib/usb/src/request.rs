@@ -15,6 +15,7 @@ const SET_FEATURE: u8 = 3;
 const GET_DESCRIPTOR: u8 = 6;
 const SET_CONFIGURATION: u8 = 9;
 const SET_INTERFACE: u8 = 11;
+const CLEAR_TT_BUFFER: u8 = 8;
 
 const HID_SET_REPORT: u8 = 0x09;
 const HID_SET_IDLE: u8 = 0x0a;
@@ -143,6 +144,14 @@ impl Setup {
     /// The state of `port`, which counts from 1.
     pub fn port_status(port: u8) -> Self {
         Self::new(TO_HOST | CLASS | PORT, GET_STATUS, 0, port.into(), STATUS_LEN)
+    }
+
+    /// Have a hub's translator forget a control transfer with the slow device at `address` that
+    /// failed, or it may take no other.  `port` is the device's if each has a translator, and
+    /// else 1.
+    pub fn clear_translator(address: u8, port: u8) -> Self {
+        let value = u16::from(address & 0x7f) << 4;
+        Self::new(CLASS | PORT, CLEAR_TT_BUFFER, value, port.into(), 0)
     }
 
     pub fn set_port_feature(port: u8, feature: PortFeature) -> Self {
