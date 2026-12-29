@@ -1,9 +1,11 @@
 #!/bin/sh
-# Boot the aarch64 kernel on QEMU's virt machine, start the window system with two windows
-# that show nothing and read their keyboard, and use them with the machine's USB mouse and
-# keyboard, by QEMU's monitor.
+# Boot the aarch64 kernel on QEMU's virt machine, which starts into a window with a shell, and use
+# that.  Then log in again with a `winstart` in the home, which makes two windows that show nothing
+# and read their keyboard, and use those with the machine's USB mouse and keyboard, by QEMU's
+# monitor.
 # usage: desktop-check.sh
-# Passes when the keys go to the window that was made last, a click in the other raises it and
+# Passes when the machine's own window runs what is typed there, a login while the windows are there
+# leaves them alone, the next one after the window system was killed starts it again, the keys go to the window that was made last, a click in the other raises it and
 # makes it the current one, which a screenshot shows, the keys go there then, scripts that a press
 # of another button starts make a window that is swept out and hide one that is picked, a
 # border moves its window, each entry of the menu on the right button does its part and leaves no
@@ -12,8 +14,9 @@
 # label of the window is the name of the program that the shell waits for and then its own again
 # or the one that the program set, a window moves while a program prints without end in
 # another, the text is there again after a program has drawn, `window` says at the machine's
-# shell that there is no such command, and the console has the keyboard again when the window
-# system has ended.  It prints the parts of the time from a press to the menu, which can't fail.
+# shell that there is no such command, New shows it when there are too many windows, the console has
+# the keyboard again when the window system has ended, and `halt` in a window, beside others with
+# programs that run, ends the machine with all memory given back.  It prints the parts of the time from a press to the menu, which can't fail.
 # KEEP_SHOTS is a directory for a screenshot of each menu, if it is set.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -169,21 +172,40 @@ interrupt() {
     wait_for "^C does not end $2" try_interrupt "$2"
 }
 
-background=304050 line=e04040 frame=707880 current=4080d0 black=000000 white=ffffff
+background=304050 outline=e04040 frame=707880 current=4080d0 black=000000 white=ffffff
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
+# Mount the windows on /mnt, once they are there, and print the word $1 then.
+mount_windows() {
+    shell "while(! mount /srv/wsys /mnt >[2]/dev/null) sleep 1; echo $1^' can come'" "$1 can come"
+}
+mount_windows windows
+shell "while(! ~ \`{cat /mnt/1/wctl >[2]/dev/null} current) sleep 1; echo first^' is there'" \
+    "first is there"
+shell "cat /mnt/1/wctl" "40 60 900 600 visible current"
+wait_for "no first window" has_pixels 39,300,$current 20,300,$background
+enter_for_file "pwd >/tmp/first" /tmp/first '$home'
+shell "wsys -i winstart && echo another^' start'" "another start"
+has_said "wsys: " && fail "a window system that runs already is an error"
+shell "if(! test -d /mnt/2) echo no^' second window'" "no second window"
+shell "window -w -r 40 60 100 80 rc -c 'wsys -i winstart' >[2]/tmp/said; cat /tmp/said; if(! test -s /tmp/said) echo quiet^' in a window'" \
+    "quiet in a window"
+
 # Scripts for the other buttons go here, in place of those of the machine, which has none for
 # the middle one.
-shell "mkdir /tmp/bin && bind -b /tmp/bin /bin && echo scripts^' can come'" "scripts can come"
-shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
-for name in one two; do
-    case $name in
-    one) id=1 place="100 100 400 300" ;;
-    two) id=2 place="300 200 400 300" ;;
-    esac
-    echo "window -r $place -l $name cat /dev/kbd >/tmp/$name &" >&4
-    shell "while(! ~ \`{cat /mnt/$id/wctl >[2]/dev/null} current) sleep 1; echo $name^' is there'" \
-        "$name is there"
-done
+own=/tmp/bin/rc
+shell "mkdir /tmp/bin && mkdir $own && echo scripts^' can come'" "scripts can come"
+put() { echo "echo '$2' >>$own/$1" >&4; }
+put winstart '#!/bin/rc'
+put winstart 'window -r 100 100 400 300 -l one cat /dev/kbd >/tmp/one'
+put winstart 'nosuch'
+put winstart 'window -r 300 200 400 300 -l two cat /dev/kbd >/tmp/two'
+put winstart 'while() sleep 1000'
+shell "kill wsys | rc; while(ps | grep wsys >/dev/null) sleep 1; echo the^' first is gone'" \
+    "the first is gone"
+shell exit "init: rc ended"
+mount_windows "own windows"
+shell "while(! ~ \`{cat /mnt/2/wctl >[2]/dev/null} current) sleep 1; echo both^' are there'" \
+    "both are there"
 # The title of the second is over the first's picture.
 wait_for "the second window is not on top" has_pixels 400,85,$frame 400,185,$current
 
@@ -232,9 +254,8 @@ go 800 600; click $middle
 go 600 450
 wait_for "the mouse is lost without a script" is_current 2 missing
 
-put() { echo "echo '$2' >>/tmp/bin/$1" >&4; }
 put winmenu '#!/bin/rc'
-put winmenu 'window -m -r 0 0 40 40 cat /dev/mouse >/tmp/told >[2]/dev/null'
+put winmenu 'window -mw -r 0 0 40 40 cat /dev/mouse >/tmp/told >[2]/dev/null'
 put winmenu 'mount /srv/wsys /mnt'
 put winmenu 'if(~ $#* 0) exec window -r `{cat /mnt/sweep} -l swept cat /dev/kbd'
 put winmenu 'if(~ $1 1) echo hide >/mnt/`{cat /mnt/pick}/wctl'
@@ -252,7 +273,7 @@ go 900 300; click 1
 wait_for "the script does not ask for a place" has_pixels 900,300,$white 895,300,$white
 press 900 300 901,301,$white 896,301,$white
 go 950 400
-wait_for "no outline" has_pixels 901,350,$line 930,301,$line 930,350,$background
+wait_for "no outline" has_pixels 901,350,$outline 930,301,$outline 930,350,$background
 echo "mouse_button 0" >&3
 wait_for "no window where it was swept" has_pixels 915,310,$black 899,310,$current 930,275,$current
 
@@ -297,7 +318,7 @@ wait_for "the mouse is lost with a script that dies" is_current 1 dead
 
 # The menu on the right button, which the machine's own script makes from here on.  The windows
 # there are: 1, at 118 120, one that was swept, and 2, hidden.
-shell "rm /tmp/bin/winmenu; echo own^' menu'" "own menu"
+shell "rm $own/winmenu; echo own^' menu'" "own menu"
 paper=e8ecf0 chosen=4080d0
 # Say where a menu of $1 items is whose middle is at $2, $3.
 place_menu() {
@@ -444,6 +465,23 @@ await "~ \`{ps | wc -l} \$before" "the number of processes"
 go 200 200
 wait_for "the mouse is lost after the menus" is_current 1 used
 
+# New with as many windows as there can be shows what is wrong, until a click.
+another="window -r 0 700 40 40 sleep 100000 >[2]/dev/null"
+shell "while($another) {}; $another; echo no^' more:' \$status" \
+    "no more: too many windows"
+choose 1 5 800 600 full
+wait_asked "New with too many windows"
+press 200 440 201,441,$white 196,441,$white
+go 500 640
+echo "mouse_button 0" >&3
+place_menu 1 500 640
+wait_for "nothing shows that New failed" has_menu 0
+keep_shot failed
+go 800 600; click 1
+wait_over failed
+shell "kill sleep | rc; echo room^' again'" "room again"
+await "~ \`{ps | wc -l} \$before" "the number after too many"
+
 go 512 384
 shell "menu \`{ls /bin} &; echo many^' items'" "many items"
 wait_for "nothing says that items are left out" has_said "menu: no room on the screen for the last"
@@ -457,7 +495,7 @@ wait_over many
 put winmenu '#!/bin/rc'
 put winmenu 'cat /dev/time >/tmp/t1'
 put winmenu 'cat /dev/time >/tmp/t2'
-shell "sed -e 's/menu New/menu -t New/' /rc/bin/winmenu >>/tmp/bin/winmenu; echo clocks^' are in'" \
+shell "sed -e 's/menu New/menu -t New/' /rc/bin/winmenu >>$own/winmenu; echo clocks^' are in'" \
     "clocks are in"
 for round in 1 2 3; do
     wait_for "no menu to time" is_quick
@@ -476,11 +514,11 @@ tr -d '\r' <"$dir/log" | awk '
             " such program, %.0f to the menu\047s start, %.0f to its window, %.0f to its picture\n",
             shown - first, script - first, small, start - script - small, window - start, shown - window
     }'
-shell "rm /tmp/bin/winmenu; echo clocks^' are out'" "clocks are out"
+shell "rm $own/winmenu; echo clocks^' are out'" "clocks are out"
 
 # The shell's prompt is two columns, and then comes what is typed.  Its cursor is a block.
 place="560 60 440 300"
-shell "window -r $place -l shell &; while(! grep '^560 60 .*current' /mnt/*/wctl >/dev/null >[2]/dev/null) sleep 1; echo shell^' is there'" \
+shell "window -r $place -l shell; while(! grep '^560 60 .*current' /mnt/*/wctl >/dev/null >[2]/dev/null) sleep 1; echo shell^' is there'" \
     "shell is there"
 shell "for(w in /mnt/[0-9]*) if(grep '^560 60 ' \$w/wctl >/dev/null >[2]/dev/null) echo the^' shell has' \$w" \
     "the shell has /mnt/"
@@ -541,5 +579,25 @@ types() {
     grep -qF "fr-ee" "$dir/log"
 }
 wait_for "the console has no keyboard" types
+
+# The keys that were typed are on the shell's line yet.
+printf '\025' >&4
+# Two logins at once start one window system, and one just after another was killed starts its own.
+all_back() {
+    shell "while(! mount /srv/wsys /mnt >[2]/dev/null || ! test -d /mnt/2) sleep 1; echo $1^' is back'" \
+        "$1 is back"
+}
+shell "wsys -i winstart & wsys -i winstart; wait; echo; echo started^' again'" "started again"
+all_back all
+shell "kill wsys | rc; wsys -i winstart; echo; echo started^' at once'" "started at once"
+all_back everything
+has_said "wsys: /" && fail "a window system that starts beside another says so"
+shell "window -r 20 520 300 200 cat /dev/zero; window -r 340 520 200 200 fbflip 100000; echo busy^' windows'" \
+    "busy windows"
+echo "fn sigexit {for(i in 1 2 3) {echo bye^' of the window' \$i >'#c/cons'; ls / >/dev/null}}" >&4
+shell "window -r $place; echo last^' window'" "last window"
+wait_for "the last window is not the current one" has_pixels 559,200,$current
+enter halt has_said "init: all memory was given back"
+has_said "bye of the window 3" || fail "halt keeps a shell in a window from its sigexit"
 grep -qi panic "$dir/log" && fail "panic"
 echo "desktop-check: ok"

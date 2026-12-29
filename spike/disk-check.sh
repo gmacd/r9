@@ -67,7 +67,7 @@ seq 5000 >"$dir/files/sub/numbers"
 cargo xtask mkfs ${part:+--part "$part"} "$dir/disk" 16M "$dir/files" >/dev/null 2>&1 || fail "no image"
 cp "$dir/disk" "$dir/before"
 : >"$dir/writes"
-args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine" 2>/dev/null) || fail "no arguments"
+args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine" --no-windows 2>/dev/null) || fail "no arguments"
 
 logged="$drive,driver=blklogwrites,file.driver=file,file.filename=$dir/disk,log.driver=file,log.filename=$dir/writes"
 boot -drive "$logged" $device

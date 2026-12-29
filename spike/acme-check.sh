@@ -38,7 +38,7 @@ seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/
 head -n 3200 "$dir/files/big" >"$dir/files/middle"
 seq 20 | sed '12s/.*/ needle/; 14s/.*/word/; 17s/.*/word/; 19s/.*/word/' >"$dir/files/c"
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
-args=$(cargo xtask qemu-args --arch aarch64 --machine virt --disk "$dir/disk") || exit 1
+args=$(cargo xtask qemu-args --arch aarch64 --machine virt --no-windows --disk "$dir/disk") || exit 1
 set -- $args
 
 mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"

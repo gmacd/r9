@@ -8,6 +8,7 @@ use alloc::{
 use core::cell::RefCell;
 
 mod manual;
+mod startup;
 mod winmenu;
 
 type Bytes = Rc<RefCell<VecDeque<u8>>>;
