@@ -105,10 +105,22 @@ impl Machine {
     }
 }
 
+/// The boot argument that has the profile start no windows.
+const NO_WINDOWS: &str = "windows=no";
+
+/// The option for [`NO_WINDOWS`].
+fn no_windows_arg() -> clap::Arg {
+    clap::arg!(--"no-windows" "Start without the window system, for what needs the whole screen")
+}
+
 /// QEMU's arguments for `machine`, with the raw image `disk`, if there is one, as the block
-/// device of a `virt` or the SD card of a `raspi4b`.  The virtio transports are of the current version, not the legacy
+/// device of a `virt` or the SD card of a `raspi4b`, and without the windows if `no_windows`.  The virtio transports are of the current version, not the legacy
 /// one that is QEMU's default.
-fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>> {
+fn machine_qemu_args(
+    machine: Machine,
+    disk: Option<&str>,
+    no_windows: bool,
+) -> Result<Vec<String>> {
     let args: &[&str] = match machine {
         Machine::Virt => &[
             "-M",
@@ -154,6 +166,9 @@ fn machine_qemu_args(machine: Machine, disk: Option<&str>) -> Result<Vec<String>
             }
             Machine::Raspi4b => args.extend(drive("if=sd")),
         }
+    }
+    if no_windows {
+        args.extend(["-append", NO_WINDOWS].map(String::from));
     }
     Ok(args)
 }
@@ -227,6 +242,7 @@ fn qemu_commands() -> [clap::Command; 2] {
                 .value_parser(clap::builder::EnumValueParser::<Machine>::new())
                 .default_value("virt"),
             clap::arg!(--disk <file> "Raw disk image, on raspi4b the SD card, of a size that is a power of two"),
+            no_windows_arg(),
             doom_arg(),
             clap::arg!(--gdb "Wait for gdb connection on start"),
             clap::arg!(--kvm "Run with KVM"),
@@ -242,6 +258,7 @@ fn qemu_commands() -> [clap::Command; 2] {
                 .value_parser(clap::builder::EnumValueParser::<Machine>::new())
                 .default_value("virt"),
             clap::arg!(--disk <file> "Raw disk image, on raspi4b the SD card, of a size that is a power of two"),
+            no_windows_arg(),
         ]),
     ]
 }
@@ -260,7 +277,7 @@ fn stop_check_command() -> clap::Command {
 /// Run `stop-check` for the machine that `matches` names.
 fn stop_check(matches: &clap::ArgMatches) -> Result<()> {
     let machine = Machine::from(matches);
-    let args = machine_qemu_args(machine, None)?;
+    let args = machine_qemu_args(machine, None, true)?;
     let dir = Path::new("target").join(Arch::Aarch64.target()).join(Profile::Debug.dir());
     let (elf, image) = (dir.join("aarch64"), dir.join("aarch64-qemu.gz"));
     let said = stopcheck::check(&Arch::Aarch64.qemu_system(), &args, &elf, &image)
@@ -403,7 +420,7 @@ fn main() {
             s1.run().and_then(|_| s2.run()).and_then(|_| s3.run())
         }
         Some(("qemu-args", m)) => match Arch::from(m) {
-            Arch::Aarch64 => machine_qemu_args(Machine::from(m), disk(m))
+            Arch::Aarch64 => machine_qemu_args(Machine::from(m), disk(m), m.get_flag("no-windows"))
                 .map(|args| println!("{}", args.join(" "))),
             _ => Err("qemu-args is only supported for aarch64".into()),
         },
@@ -467,6 +484,7 @@ fn netboot_command() -> clap::Command {
                 .value_parser(clap::value_parser!(PathBuf)),
             doom_arg(),
             clap::arg!(--"header-uart" "Put the console on the 40-pin header's UART (GPIO 14/15)"),
+            no_windows_arg(),
             clap::arg!(--verbose "Print commands"),
         ])
         .args(serve::args())
@@ -482,6 +500,7 @@ fn image_command() -> clap::Command {
                 .default_value("512M"),
             doom_arg(),
             clap::arg!(--"header-uart" "Put the console on the 40-pin header's UART (GPIO 14/15)"),
+            no_windows_arg(),
             clap::arg!(--verbose "Print commands"),
             clap::arg!([image] "The file to make (default: target/r9-sd.img)")
                 .value_parser(clap::value_parser!(PathBuf)),
@@ -959,6 +978,7 @@ struct QemuStep {
     arch: Arch,
     machine: Machine,
     disk: Option<String>,
+    no_windows: bool,
     profile: Profile,
     wait_for_gdb: bool,
     kvm: bool,
@@ -972,6 +992,7 @@ impl QemuStep {
         let arch = Arch::from(matches);
         let machine = Machine::from(matches);
         let disk = disk(matches).map(String::from);
+        let no_windows = matches.get_flag("no-windows");
         let profile = Profile::from(matches);
         let wait_for_gdb = matches.get_flag("gdb");
         let kvm = matches.get_flag("kvm");
@@ -988,6 +1009,7 @@ impl QemuStep {
             arch,
             machine,
             disk,
+            no_windows,
             profile,
             wait_for_gdb,
             kvm,
@@ -1008,12 +1030,15 @@ impl QemuStep {
         if self.disk.is_some() && self.arch != Arch::Aarch64 {
             return Err("--disk is only supported for aarch64".into());
         }
+        if self.no_windows && self.arch != Arch::Aarch64 {
+            return Err("--no-windows is only supported for aarch64".into());
+        }
 
         match self.arch {
             Arch::Aarch64 => {
                 let mut cmd = Command::new(qemu_system);
 
-                cmd.args(machine_qemu_args(self.machine, self.disk.as_deref())?);
+                cmd.args(machine_qemu_args(self.machine, self.disk.as_deref(), self.no_windows)?);
                 cmd.arg("-display").arg("none");
                 cmd.arg("-monitor").arg("none");
 
@@ -1132,7 +1157,16 @@ const NETBOOT_CMDLINE: &str = "cmdline.txt";
 /// The boot arguments that put the console on the header UART.  Both names
 /// are aliases of the same UART.  The firmware can replace `serial0` with
 /// Linux's name for the device, which the kernel ignores, so `uart0` follows.
-const HEADER_UART_CMDLINE: &str = "console=serial0 console=uart0\n";
+const HEADER_UART: &str = "console=serial0 console=uart0";
+
+/// The text of [`NETBOOT_CMDLINE`] that the options `--header-uart` and `--no-windows` ask for, or
+/// `None` without both.
+fn cmdline(matches: &clap::ArgMatches) -> Option<String> {
+    let options = [("header-uart", HEADER_UART), ("no-windows", NO_WINDOWS)];
+    let args = options.into_iter().filter(|(option, _)| matches.get_flag(option));
+    let args: Vec<_> = args.map(|(_, argument)| argument).collect();
+    (!args.is_empty()).then(|| args.join(" ") + "\n")
+}
 
 /// Lays out a TFTP root directory for a Raspberry Pi 500 or 500+, and serves
 /// it if asked to.
@@ -1140,7 +1174,7 @@ struct NetbootStep {
     arch: Arch,
     profile: Profile,
     dir: PathBuf,
-    header_uart: bool,
+    cmdline: Option<String>,
     serve: Option<serve::ServeStep>,
 }
 
@@ -1155,10 +1189,10 @@ impl NetbootStep {
             .get_one::<PathBuf>("dir")
             .cloned()
             .unwrap_or_else(|| workspace().join("target/netboot"));
-        let header_uart = matches.get_flag("header-uart");
+        let cmdline = cmdline(matches);
         let serve = serve::ServeStep::new(matches, &workspace())?;
 
-        Ok(Self { arch, profile, dir, header_uart, serve })
+        Ok(Self { arch, profile, dir, cmdline, serve })
     }
 
     /// The firmware settings.  The kernel is linked to run at 0x80000, and
@@ -1178,14 +1212,14 @@ impl NetbootStep {
     }
 
     /// Writes the firmware's text files to `dir`: `config.txt`, and
-    /// `cmdline.txt` for the header UART.  Without it an old `cmdline.txt` is
+    /// `cmdline.txt` with the text `cmdline`.  Without one an old `cmdline.txt` is
     /// removed, because the kernel would follow it.
-    fn write_settings(dir: &Path, header_uart: bool) -> Result<()> {
+    fn write_settings(dir: &Path, cmdline: Option<&str>) -> Result<()> {
         fs::write(dir.join("config.txt"), Self::config_txt())?;
-        let cmdline = dir.join(NETBOOT_CMDLINE);
-        if header_uart {
-            fs::write(cmdline, HEADER_UART_CMDLINE)?;
-        } else if let Err(e) = fs::remove_file(cmdline)
+        let path = dir.join(NETBOOT_CMDLINE);
+        if let Some(cmdline) = cmdline {
+            fs::write(path, cmdline)?;
+        } else if let Err(e) = fs::remove_file(path)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(e.into());
@@ -1209,13 +1243,13 @@ impl NetbootStep {
         };
         fs::copy(&image, self.dir.join(NETBOOT_KERNEL))?;
         fs::copy(&dtb, self.dir.join(NETBOOT_DTB))?;
-        Self::write_settings(&self.dir, self.header_uart)?;
+        Self::write_settings(&self.dir, self.cmdline.as_deref())?;
 
         println!("TFTP root: {}", dir.display());
         println!("  wrote {NETBOOT_KERNEL}");
         println!("  wrote {NETBOOT_DTB}");
         println!("  wrote config.txt");
-        if self.header_uart {
+        if self.cmdline.is_some() {
             println!("  wrote {NETBOOT_CMDLINE}");
         }
         println!();
@@ -1255,8 +1289,9 @@ fn make_card(matches: &clap::ArgMatches) -> Result<()> {
     let config = NetbootStep::config_txt();
     let mut boot =
         vec![("config.txt", config.as_bytes()), (NETBOOT_DTB, &dtb), (NETBOOT_KERNEL, &kernel)];
-    if matches.get_flag("header-uart") {
-        boot.push((NETBOOT_CMDLINE, HEADER_UART_CMDLINE.as_bytes()));
+    let cmdline = cmdline(matches);
+    if let Some(cmdline) = &cmdline {
+        boot.push((NETBOOT_CMDLINE, cmdline.as_bytes()));
     }
     println!("{}", disk::card(&image, size, &boot, &workspace().join(CARD))?);
     Ok(())
@@ -1809,32 +1844,45 @@ mod tests {
     }
 
     #[test]
-    fn header_uart_is_a_netboot_flag() {
-        let flag = |args: &[&str]| {
-            netboot_command().try_get_matches_from(args).unwrap().get_flag("header-uart")
-        };
-        assert!(!flag(&["netboot"]));
-        assert!(flag(&["netboot", "--header-uart"]));
+    fn the_options_make_the_boot_arguments() {
+        for command in [netboot_command, image_command] {
+            let made = |args: &[&str]| {
+                let args = [""].iter().chain(args);
+                cmdline(&command().try_get_matches_from(args).unwrap())
+            };
+            assert_eq!(made(&[]), None);
+            let console = "console=serial0 console=uart0";
+            assert_eq!(made(&["--header-uart"]), Some(format!("{console}\n")));
+            assert_eq!(made(&["--no-windows"]), Some("windows=no\n".into()));
+            let both = made(&["--no-windows", "--header-uart"]);
+            assert_eq!(both, Some(format!("{console} windows=no\n")));
+        }
     }
 
     #[test]
-    fn header_uart_settings_are_written_and_removed() {
+    fn qemu_gives_the_kernel_boot_arguments_only_when_asked() {
+        for machine in [Machine::Virt, Machine::Raspi4b] {
+            let args = |no_windows| machine_qemu_args(machine, None, no_windows).unwrap();
+            assert!(!args(false).contains(&"-append".to_string()));
+            assert!(args(true).ends_with(&["-append", "windows=no"].map(String::from)));
+        }
+    }
+
+    #[test]
+    fn the_boot_arguments_are_written_and_removed() {
         let dir = TestDir::new("settings");
         let config = || fs::read_to_string(dir.path().join("config.txt")).unwrap();
         let cmdline = || tftp::resolve(dir.path(), b"cmdline.txt");
 
-        NetbootStep::write_settings(dir.path(), false).unwrap();
+        NetbootStep::write_settings(dir.path(), None).unwrap();
         assert_eq!(config(), CONFIG);
         assert!(cmdline().is_err());
 
-        NetbootStep::write_settings(dir.path(), true).unwrap();
+        NetbootStep::write_settings(dir.path(), Some("windows=no\n")).unwrap();
         assert_eq!(config(), CONFIG);
-        assert_eq!(
-            fs::read_to_string(cmdline().unwrap()).unwrap(),
-            "console=serial0 console=uart0\n"
-        );
+        assert_eq!(fs::read_to_string(cmdline().unwrap()).unwrap(), "windows=no\n");
 
-        NetbootStep::write_settings(dir.path(), false).unwrap();
+        NetbootStep::write_settings(dir.path(), None).unwrap();
         assert_eq!(config(), CONFIG);
         assert!(cmdline().is_err());
     }
