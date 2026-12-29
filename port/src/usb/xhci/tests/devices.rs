@@ -345,7 +345,8 @@ fn a_report_wakes_its_reader() {
 fn a_program_sends_packets() {
     let (machine, number) = Machine::with_keyboard();
     machine.open(number, lights(), 8).unwrap();
-    for n in 0..200 {
+    let count = if cfg!(miri) { 70 } else { 200 };
+    for n in 0..count {
         let packet = std::vec![n as u8; n % 9];
         machine.run(|driver| driver.write(number, lights(), &packet)).unwrap();
     }
@@ -353,7 +354,7 @@ fn a_program_sends_packets() {
     assert_eq!(long, Err(ERR_PACKET));
     let (received, lost) =
         machine.device.with_gadget(1, |gadget| (gadget.received.clone(), gadget.lost));
-    assert!((0..200).map(|n| std::vec![n as u8; n % 9]).eq(received));
+    assert!((0..count).map(|n| std::vec![n as u8; n % 9]).eq(received));
     assert_eq!(lost, 0);
     assert_eq!(machine.read(number, lights()), Err(ERR_BADARG));
     machine.finish();
@@ -640,6 +641,11 @@ fn session(driver: &Driver, port: u8) -> crate::Result<()> {
 }
 
 fn use_device(driver: &Driver, number: u32) -> crate::Result<()> {
+    use_device_but_detach(driver, number)?;
+    driver.detach(number)
+}
+
+fn use_device_but_detach(driver: &Driver, number: u32) -> crate::Result<()> {
     driver.open(number, Pipe::CONTROL)?;
     ask(driver, number, Setup::device_descriptor(18))?;
     driver.control(number, Setup::set_configuration(1), Data::ToDevice(&[]))?;
@@ -654,8 +660,7 @@ fn use_device(driver: &Driver, number: u32) -> crate::Result<()> {
     driver.make_endpoint(number, keys())?;
     driver.open(number, keys())?;
     driver.close(number, keys());
-    driver.control(number, put(3), Data::ToDevice(b"end"))?;
-    driver.detach(number)
+    driver.control(number, put(3), Data::ToDevice(b"end")).map(|_| ())
 }
 
 pub(super) fn keyboard() -> Gadget {
@@ -744,7 +749,7 @@ fn a_process_may_die_at_any_time() {
 /// controller may still use is kept, and the model fails if it is not.
 #[test]
 fn a_command_may_fail() {
-    for kind in 9..=16 {
+    for kind in (9..=16).step_by(every(3)) {
         for code in [19, 0, 4, 5, 6, 8, 11, 12, 17, 33, 255].into_iter().step_by(every(11)) {
             for is_done in [false, true] {
                 let says_it_was_off = (kind, code) == (10, 11);
@@ -1020,4 +1025,143 @@ fn a_refused_endpoint_leaves_nothing_behind() {
     machine.device.report(1, b"key");
     assert_eq!(machine.read(number, keys()), Ok(b"key".to_vec()));
     machine.finish();
+}
+
+/// The device refuses to end a halt, or doesn't answer.  The endpoint stays halted, and the
+/// device stays: the next try works, and so do a close and an open.
+#[test]
+fn a_halt_that_does_not_end_can_be_tried_again() {
+    for is_silent in [false, true] {
+        for is_closed in [false, true] {
+            let (machine, number) = Machine::with_keyboard();
+            machine.driver.set_limit(number, Pipe::CONTROL, 100).unwrap();
+            machine.open(number, keys(), 8).unwrap();
+            machine.device.report(1, b"one");
+            machine.device.with_gadget(1, |gadget| gadget.reports.push_back(Report::Stall));
+            assert_eq!(machine.read(number, keys()), Ok(b"one".to_vec()));
+            assert_eq!(machine.read(number, keys()), Err(ERR_STALLED));
+            let set = |is_bad: bool| {
+                machine.device.with_gadget(1, |gadget| {
+                    (gadget.stays_halted, gadget.is_silent) = (is_bad, is_bad && is_silent);
+                });
+            };
+            set(true);
+            let error = if is_silent { ERR_NO_ANSWER } else { ERR_STALLED };
+            for _ in 0..3 {
+                let clear = machine.run(|driver| driver.clear_halt(number, keys()));
+                assert_eq!(clear, Err(error));
+                let info = machine.driver.endpoint(number, keys()).unwrap();
+                assert_eq!((info.phase, info.is_open), (Phase::Halted, true));
+                assert_eq!(machine.read(number, keys()), Err(ERR_STALLED));
+            }
+            if is_closed {
+                machine.run(|driver| driver.close(number, keys()));
+                assert_eq!(machine.driver.usage().open_endpoints, 0);
+                assert_eq!(machine.run(|driver| driver.open(number, keys())), Err(error));
+                assert_eq!(machine.driver.usage().open_endpoints, 0);
+            }
+            set(false);
+            if is_closed {
+                machine.run(|driver| driver.open(number, keys())).unwrap();
+            } else {
+                machine.run(|driver| driver.clear_halt(number, keys())).unwrap();
+            }
+            machine.device.report(1, b"two");
+            assert_eq!(machine.read(number, keys()), Ok(b"two".to_vec()));
+            assert_eq!(machine.device.with_gadget(1, |gadget| gadget.lost), 0);
+            machine.finish();
+        }
+    }
+}
+
+/// Clear all changes of `port`.
+fn clear_changes(machine: &Machine, port: u8) {
+    for feature in 16..=20 {
+        machine.run(|driver| driver.clear_port_feature(port, feature)).unwrap();
+    }
+}
+
+/// Each command that may have the driver give a device up fails.  Whenever the device is gone,
+/// the reader of the hub is woken and told that the port is off, and can add it again.
+#[test]
+fn the_reader_of_the_hub_is_told_of_a_device_given_up() {
+    let mut given_up = 0;
+    for kind in [12, 14, 15, 16] {
+        for nth in (0..4).step_by(every(4)) {
+            let machine = Machine::new(|inner| inner.portsc[0] = 0x2a0);
+            machine.device.plug(1, keyboard());
+            let number = machine.attach(1).unwrap();
+            machine.run(|driver| driver.open_hub(keys())).unwrap();
+            [1, 2].into_iter().for_each(|port| clear_changes(&machine, port));
+            let refusals = core::iter::repeat_n((kind, 1, true), nth).chain([(kind, 17, false)]);
+            machine.device.inner().bus.refusals = refusals.collect();
+            let _ = machine.run(|driver| use_device_but_detach(driver, number));
+            machine.device.inner().bus.refusals.clear();
+            if machine.driver.find(number).is_some() {
+                assert_eq!(machine.driver.port_status(1), Ok([3, 1, 0, 0]));
+                machine.finish();
+                continue;
+            }
+            given_up += 1;
+            assert_eq!(machine.run(changes), Ok(1 << 1), "{kind} {nth}");
+            assert_eq!(machine.driver.port_status(1), Ok([1, 1, 2, 0]), "{kind} {nth}");
+            clear_changes(&machine, 1);
+            assert!(machine.attach(1).is_ok());
+            machine.finish();
+        }
+    }
+    assert!(given_up > if cfg!(miri) { 0 } else { 5 }, "{given_up}");
+}
+
+/// Its own process asked for these, or gets an error for them.
+#[test]
+fn the_reader_of_the_hub_is_not_told_of_what_a_program_did() {
+    let machine = Machine::new(|inner| inner.portsc[0] = 0x2a0);
+    machine.device.plug(1, Gadget::new(FULL, 8));
+    let number = machine.attach(1).unwrap();
+    clear_changes(&machine, 1);
+    machine.run(|driver| driver.detach(number)).unwrap();
+    assert_eq!(machine.driver.port_status(1), Ok([1, 1, 0, 0]));
+    machine.device.plug(1, Gadget::new(FULL, 9));
+    assert_eq!(machine.attach(1), Err(ERR_NO_ANSWER));
+    clear_changes(&machine, 1);
+    machine.device.with_gadget(1, |gadget| gadget.fails = Some((Stage::Data, 4)));
+    for refusals in [std::vec![], std::vec![(16, 17, false)]] {
+        machine.device.inner().bus.refusals = refusals;
+        assert!(machine.attach(1).is_err());
+        assert!(machine.device.inner().bus.refusals.is_empty());
+        let status = machine.driver.port_status(1).unwrap();
+        assert_eq!(status[2] & 2, 0, "{status:?}");
+    }
+    machine.finish();
+}
+
+/// A controller fails while a port has a change that nobody cleared.  The read tells of the
+/// failure, as nobody can clear the change any more, and one that waits is woken.
+#[test]
+fn a_failed_controller_ends_the_reads_of_the_hub() {
+    for has_change in [false, true] {
+        for (death, why) in DEATHS {
+            let machine = Machine::new(|inner| inner.portsc[0] = 0x2a0);
+            machine.run(|driver| driver.open_hub(keys())).unwrap();
+            [1, 2].into_iter().for_each(|port| clear_changes(&machine, port));
+            if has_change {
+                machine.device.plug(1, Gadget::new(FULL, 8));
+                assert_eq!(machine.run(changes), Ok(1 << 1));
+                machine.device.kill(death);
+                machine.driver.look_late();
+            } else {
+                let (device, driver) = (Arc::clone(&machine.device), Arc::clone(&machine.driver));
+                at_switch(0, move || {
+                    device.kill(death);
+                    driver.look_late();
+                });
+            }
+            for _ in 0..3 {
+                assert_eq!(machine.run(changes), Err(why));
+            }
+            assert_eq!(machine.driver.port_status(1), Err(why));
+            assert_eq!(machine.driver.clear_port_feature(1, 16), Err(why));
+        }
+    }
 }

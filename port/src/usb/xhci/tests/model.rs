@@ -78,6 +78,9 @@ pub(super) struct Gadget {
     /// Ends each control transfer with this code, at the stage given.
     pub fails: Option<(Stage, u8)>,
 
+    /// Refuses to end a halt.
+    pub stays_halted: bool,
+
     /// Says that so many bytes of data were not moved.
     pub claims_left: Option<u32>,
 
@@ -128,6 +131,7 @@ impl Gadget {
             configuration: 0,
             is_silent: false,
             fails: None,
+            stays_halted: false,
             claims_left: None,
             reports: VecDeque::new(),
             received: Vec::new(),
@@ -150,7 +154,7 @@ impl Gadget {
                 self.halted.clear();
                 Some(Vec::new())
             }
-            (0x02, 1) => {
+            (0x02, 1) if !self.stays_halted => {
                 self.halted.retain(|address| *address != setup[4]);
                 self.toggles.remove(&setup[4]);
                 Some(Vec::new())
@@ -386,7 +390,7 @@ impl Device {
                     assert_ne!(owner, words[0] & 1, "a dequeue pointer at a trb that is given");
                 }
                 let Some(end) = inner.bus.slots[n].ends.get_mut(&index) else {
-                    return (12, n as u8);
+                    return (CONTEXT_STATE_ERROR, n as u8);
                 };
                 let code = match (kind, end.state) {
                     (14, EndState::Halted) => {

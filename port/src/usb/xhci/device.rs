@@ -597,11 +597,23 @@ impl<H: Host> Controller<H> {
         self.let_go(Gone::New);
     }
 
-    /// The device `id`, whose gate the caller has, is gone.
+    /// The device `id`, whose gate the caller has, is given up, though it may still be
+    /// plugged in.
+    ///
+    /// Its port is disabled, and the reader of the hub's changes is told so, as a hub tells of
+    /// a port that it disabled for an error.  Otherwise nobody would add the device again.
+    /// Who is only just adding it gets the error, and need not be told.
     fn lose(&self, id: Id) {
         self.state.with_leaf(|state| {
-            if state.devices[id.n].number == id.number {
-                state.lose(id.n);
+            let Ok(&mut Device { place: Place { port, .. }, presence, .. }) = state.usable(id)
+            else {
+                return;
+            };
+            let portsc = self.look_at_port(state, port);
+            let is_known = state.usable(id).is_err();
+            self.disable_port(state, port, portsc);
+            if presence == Presence::Here && !is_known {
+                state.tell_of_disabled(port);
             }
         });
         self.tell(false);
@@ -1044,7 +1056,7 @@ impl<H: Host> Controller<H> {
 
     /// Stop the endpoint `pipe`, which is being closed, and free its room.
     fn stop_endpoint(&self, id: Id, pipe: bus::Pipe) -> Result<()> {
-        self.move_or_lose(id, pipe.index(), |_| Ok(self.parked(id.n)))?;
+        self.park(id, pipe)?;
         self.state.with_leaf(|state| {
             let endpoint = state.usable(id)?.endpoint(pipe)?;
             if let Some(n) = endpoint.pipe.take() {
@@ -1066,9 +1078,19 @@ impl<H: Host> Controller<H> {
         self.transfer(id, Setup::clear_halt(pipe.address()), Data::ToDevice(&[])).map(|_| ())
     }
 
-    /// The TRB of the device at the place `n` that is never given, with its cycle state.
-    fn parked(&self, n: usize) -> u64 {
-        self.memory.address(device_memory(n) + PARKED) | 1
+    /// Stop the endpoint `pipe` of the device `id`, whose gate the caller has, and point it at
+    /// the TRB that is never given.  The controller doesn't look at its ring any more then.
+    ///
+    /// It doesn't either if it has no such endpoint, which is so for an open one if the device
+    /// didn't take the end of a halt.  Then the commands would only fail.
+    fn park(&self, id: Id, pipe: bus::Pipe) -> Result<()> {
+        let is_configured =
+            self.state.with_leaf(|state| Ok(state.usable(id)?.endpoint(pipe)?.is_configured))?;
+        if !is_configured {
+            return Ok(());
+        }
+        let parked = self.memory.address(device_memory(id.n) + PARKED) | 1;
+        self.move_or_lose(id, pipe.index(), |_| Ok(parked))
     }
 
     /// Take turns at an open endpoint, and sleep until `take` gives something, for as long
@@ -1488,6 +1510,7 @@ impl<H: Host + Sync> Bus for Controller<H> {
 
     /// The controller's side of an open endpoint is stopped before the device is told, so
     /// that nothing moves until both start again.  One that isn't halted is left alone.  If the
+    /// device doesn't do its part, the endpoint stays halted, and this can be tried again.  If the
     /// controller doesn't take the endpoint back, the device is gone, as an open endpoint has
     /// to have room.
     fn clear_halt(&self, number: u32, pipe: bus::Pipe) -> Result<()> {
@@ -1503,7 +1526,7 @@ impl<H: Host + Sync> Bus for Controller<H> {
                 return Ok(());
             }
             if is_open {
-                self.move_or_lose(id, pipe.index(), |_| Ok(self.parked(id.n)))?;
+                self.park(id, pipe)?;
             }
             self.end_halt(id, pipe)?;
             if !is_open {
