@@ -6,7 +6,8 @@
 //! report descriptor and makes a [`ReportMap`] of it, or takes that of the boot protocol.
 //! Then each report goes to [`Keyboard::update`], which says what keys have changed, or
 //! to [`ReportMap::pointer`].  [`KeyState`] keeps the modifiers and locks, and a
-//! [`Layout`] turns a key into a [`Key`].
+//! [`Layout`] turns a key into a [`Key`].  [`Typist`] does all of that for a keyboard, and gives
+//! the messages that r9's input device takes.
 //!
 //! # Bounds
 //!
@@ -42,6 +43,7 @@ mod report;
 mod request;
 #[cfg(test)]
 mod tests;
+mod typing;
 
 pub use descriptor::{
     CLASS_HID, CLASS_HUB, Configuration, Descriptor, Descriptors, Device, Direction, Endpoint, Hid,
@@ -56,6 +58,7 @@ pub use report::{
     ReportMap, STACK_MAX, USAGES_MAX,
 };
 pub use request::{HubFeature, Protocol, ReportKind, Setup};
+pub use typing::{KEYS_MAX, Typist};
 
 /// The result of reading what a device sent.
 pub type Result<T> = core::result::Result<T, Error>;
