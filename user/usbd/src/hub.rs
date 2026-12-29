@@ -92,7 +92,8 @@ fn take_change(hub: &Device, port: u8) -> Result<Change, Error> {
     let status = status(hub, port)?;
     Ok(match status.is_connected() {
         true if is_new => Change::Plugged,
-        true if is_lost && !status.is_enabled() => Change::Lost,
+        // The port may say that it is enabled all the same.
+        true if is_lost => Change::Lost,
         _ => Change::None,
     })
 }
