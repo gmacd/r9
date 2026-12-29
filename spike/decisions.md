@@ -129,7 +129,7 @@ was complete; there is no journal.
 
 - The interrupt key is ^C, not Plan 9's DEL: a serial terminal's
   backspace sends DEL.
-- ^C notes the group that wrote `notegroup` to `#c/consctl`; `rc`
+- ^C notes the group that wrote `notegroup` to `consctl`, or that of the pid after it; `rc`
   claims the key before each prompt and after each foreground wait.
 - An error of `rc`'s own ends a shell that is not interactive, as
   Plan 9's; a second ^C gives up the wait for a foreground command.
@@ -197,3 +197,198 @@ slice; an idle CPU has no other way to learn of it before its next tick. A CPU t
 queues the process it has just run calls nobody, since it looks at the queue next: a
 process that yields, or is cut short, thus stays where it is while others idle. A
 process has no CPU of its own, so one that slept may go on anywhere.
+
+## 41. The console of a window
+
+2026-12-29, M9-T14. Where the design left it open:
+
+- The line discipline of the kernel's console moved to `lib/input`, and a window uses the same
+  code. So ^W is a character like others in both. Only Delete differs: in a window it sends
+  `hangup`, and is no backspace. In raw mode neither key sends a note.
+- `window` gives its command the window's console on the descriptors 0 to 2 that are a console, and on
+  0 if that is `/dev/null`, which `rc` has a command with `&` read. So `window rc -i &` works. Files and
+  pipes stay, and so does `/dev/null` for output. When the command can't be run, `window` says so on
+  the descriptor 2 that it was given, since the window closes at once.
+- The command of `window` has a note group of its own, and ^C goes there before any shell asks.
+- A write to `cons` is done at once, and its reply waits for the next frame once the window got
+  more than 16 KiB since the last. That holds for any number of writers. So for each frame a window
+  takes 16 KiB and one more write from each process.
+- At most 128 reads and writes of consoles wait, in all windows together, which with the other 3 for each
+  window and a popup, and one each for `frame`, `notes`, `start`, `sweep` and `pick`, is 208 of the 256 requests of a mount. The kernel has 64 processes with one request each, so no
+  program gets there. If a client that is no mount does, its reads fail and its writes are answered at once.
+- `delete` sends `hangup` to the window's note group, which ends its shell and the command it waits for.
+  A command with `&` has a group of its own and goes on. A window that goes because its last file was
+  closed sends nothing.
+- `notegroup` without a pid is refused in a window, since the server can't know who asks.
+- White on black, as `fbtext`, with a block as the cursor. A turn of the wheel is 3 rows, and
+  typing shows the end again.
+- A file `cons` that a server has counts as a console, so `rc` asks for ^C in a window.
+
+## 42. A press beside a popup removes it
+
+2026-12-29, M9-T15a. A popup, which is what `wsys` calls a window made with `-m`, has the mouse
+until it goes. Its program may hang, or read the mouse and never end, and a server can't tell
+that from a user who thinks. So the first press outside it, after it has come, deletes it, and no
+window is told of that press. A popup that covers the whole screen would leave no such place, so
+one must leave 40 columns or 40 rows free. The press does what `delete` does, so the group of the popup's
+program gets `hangup`, and one that hangs ends. A popup shows no text, only what its program draws. For the same reason it can't be hidden, moved or lowered.
+
+## 43. Where a popup goes, and what is kept for it
+
+2026-12-29, M9-T15a. Its middle is where the button went down, not where the mouse is when the
+program has started: a quick click is in the menu even if the mouse has moved on. What the mouse
+did since is given to it when it opens `mouse`. The 2 s that this is kept need no timer: only a request can
+tell whether they are over, so the server looks at the clock at each. A script that is not
+there is noticed at once by the process that starts them; one that dies costs the 2 s.
+
+Each such press has a number. The script gets it in the variable `wsyspress`, `window -m` passes it on as
+`-p`, and while a press is kept a popup with another number is refused. So a script that is late does not
+take the press of the next. One without a number, as a script that mounts it itself may make, takes the press. When none is kept, a late popup opens at the mouse, without a click. What
+is kept is dropped when `sweep` or `pick` is asked: such a script needs the mouse and no popup.
+The script of the press that was dropped may run already, so its popup is refused while the question waits.
+After that it may come: the script that asked may be the same one.
+
+## 44. `sweep` and `pick` take the right button, and a sweep is the picture
+
+2026-12-29, M9-T15a. As in Plan 9, the right button answers and any other gives up. A click
+answers when the button comes up, so the next question starts with no button down. A press on
+the background is no answer to `pick`, and neither are fewer than 8 pixels, either way, to `sweep`. What was
+swept is the window's picture, as `-r` takes it, so the border and the title are outside it.
+
+## 45. A menu's script has the console and copies of what `wsys` was started with
+
+2026-12-29, M9-T15a. The name space, the environment and the working directory are those at the start of
+`wsys`, not those of the shell now. The windows are not mounted there: a script that needs them
+mounts `/srv/wsys` itself. What it prints goes to `/dev/cons`, and it reads `/dev/null`.
+
+## 46. `wsys` has a file `drag`, and `hidden` has numbers
+
+2026-12-29, M9-T15b. As in Plan 9 a window is moved from the menu by holding the right button on it and
+dragging. `pick` answers when the button comes up, and only in the same window, so with it Move would be two
+steps, and a user who drags would get nothing. A read of `drag` waits as one of `pick` does, lets any part of
+a window be dragged as its border is, and gives its number at the end. Another button gives up; the window
+stays where it is then. A line of `hidden` begins with the number of the window, as two may have the same label or
+none. The menu shows the line as it is. With `drag` 209 of the 256 requests of a mount can wait.
+
+## 47. A menu lets nothing be chosen that the user did not go to, or can't have read
+
+2026-12-29, M9-T15b, changed after both its reviews. The design has a button that is let go before the items are on the screen choose nothing, so
+that a quick click never picks what nobody has seen. A menu comes in about the time that a quick click takes, and has an item
+under the mouse. With that rule alone a click let go just after, or a button held still for half a second, would pick what is there. So:
+
+- The button that made the menu come chooses only if the mouse was moved since: to another item than the one where it was pressed, or beside all. It may come back to the first one. Else the menu
+  stays when it is let go, as after a quick click. A move is 8 pixels at least, along one side, and to another item: with an even number of items the mouse lies
+  on the line between two, where a hand that trembles by one pixel would be a move. An item is 30 high, so the middle of the next is always far enough.
+- It also has to be let go 200 ms after the items came or later. That still does something: a hand that is on its way
+  as it clicks gets to another item, or lets go on it, before anybody could read that.
+- A press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double click. The menu stays then.
+- A click that begins later counts at once, without a move.
+
+The numbers are `SEEN_MS` and `MOVED` in `lib/menu`. As literally designed both would be 0, and no other item be asked for.
+
+The order is New, Delete, Move, Hide and the hidden windows, so that Delete is not in the middle, where a late second click would be: that is Move with 4 or 5 items and Hide with 6 or 7.
+With T18 it is New, Delete, Resize, Move, Hide. Near the top and the bottom of the screen the menu is pushed away from there, and another item is under the mouse.
+
+## 48. `menu` makes its window itself, and its errors go where the script's do
+
+2026-12-29, M9-T15b. `window -m menu ...` would have the menu's descriptors be the console of a popup, whose text
+nobody sees. `menu` opens its popup itself, and keeps its own descriptors: the choice goes to 1, for the
+script, and errors to 2, which for a script that `wsys` starts is the machine's console. `window`
+says there too what it can't do for New. It has a note group of its own and names that to its console, so a press beside it ends
+it though it hangs. The size of the machine's screen comes from `#f/fbctl`, as `/dev/fbctl` may be of a window.
+A menu that `wsys` refuses, because its press is over, prints nothing and is no error.
+
+## 49. A child of `winmenu` does all but a new window
+
+2026-12-29, M9-T15b. The windows are mounted in the name space of that child only. The shell of a new window
+so has the name space and the variables that `wsys` was started with, but for `wsyspress`. For New the script
+becomes `window` by `exec`, so no shell waits for the window to close. Since T16 `window` returns by itself (54).
+
+## 50. ^C drops all that was typed and not read
+
+2026-12-29, M9-T14b. What is typed while a program runs is for that program, so what it left goes with it: whole lines,
+the rest of a line that was read in part, ends of file, and what came raw before raw mode ended, and not only the line that is being typed
+as M6 had it. Delete does the same in a window, and takes the unfinished line off the window too, as it has no echo of
+its own. The rule is in the line discipline, so the kernel's console and the windows can't differ. What is typed after the key
+stays. In raw mode ^C is a byte as others and drops nothing. A program that has `kbd` open gets ^C as a key, so `cons` is left alone. `wctl delete`
+drops nothing, as the window goes.
+
+## 51. The shell writes the name of the program it waits for to `/dev/label`
+
+2026-12-29, M9-T14b. `wsys` can't tell which program runs in a window, and no process knows whom a shell waits for but the shell. So an interactive `rc`
+that has the console's keys does it, and nothing is new in the kernel or in the windows' files.
+
+- The label is read before each program and put back after it, so that of `window -l` stays the shell's. If it isn't the one
+  that `rc` wrote, somebody else has set it, and it stays: `echo mine >/dev/label` names a window. So a program that sets the label itself
+  and doesn't put it back leaves it.
+- A pipeline has the name of its last program, which is the one that writes to the window. Names are taken from what is written, as the children
+  work out the words: `$x`, functions, built-ins and blocks of several commands are passed over for the program before them.
+- After ^C the shell puts its label back, also when a second ^C gave up the wait and the program goes on.
+- A script has the name it was called by. The shell that runs it isn't interactive and labels nothing.
+- A nested `rc` finds the label `rc`, which its shell gave it, and puts that back after each program. If it is killed while a program runs, that one's name stays.
+- `/dev/label` is looked up each time, so a shell in a window labels its own, whichever window it was started from. The shell that waits for `window` has the label `window`.
+- `exec doom` leaves the label `doom`.
+- The name is the last part of the path, at most 64 bytes, which is what a window takes, cut between characters, with `?` for control characters and what is no UTF-8.
+- An error is ignored without a word. Without a `/dev/label` that is one failed open for each program.
+- A new label now draws the title and not the whole window.
+
+## 52. `halt` tells `init` by a note, and the kernel gives `init` the boot argument
+
+2026-12-29, M9-T16.
+
+- `init` waits for its own shell only, so the status `halt` of a shell in a window reaches nobody. The function `halt` of the profile now
+  writes the note `halt $pid` to `init`, whose pid is in `$init`, and then ends its shell with `halt` as before. Every shell inherits it, so `halt`
+  ends the machine from anywhere, also from an `rc` started in the first shell, which only ended itself before. A profile of a user's own that has the old `halt` works
+  as before in the first shell, and in a window ends that shell only.
+- `init` waits until the shell that the note names has ended, so that it runs its `sigexit`, and then ends all others. It waits 2 s at most for all such shells together, so one that hangs doesn't keep the machine.
+  Up to 8 are remembered. A note without a pid ends the work at once. In a subshell `$pid` is that of its shell, which goes on for those 2 s, unless it ends by itself. The shell around a nested `rc` is ended without its `sigexit`.
+- The note is written in a subshell, so that a wrong `$init` can't keep `exit halt` from being run.
+- A note that comes just before a wait doesn't end it. So `init` sets an alarm of 100 ms until its main program has seen the note.
+- The kernel hands `init` one boot argument, `windows`, as `windows=no` among its arguments, and `init` puts each argument with a `=` in the environment. Others are not passed: the firmware of
+  a Raspberry Pi adds many of its own.
+
+## 53. The profile starts `wsys` with `&`
+
+2026-12-29, M9-T16. The design has the line without it. With it the serial shell comes whatever `wsys` does: hang, come slowly from a card, or wait for a server that hangs.
+Two things follow. What `wsys` says can come after the prompt. And what a profile of the user's own binds after this line may or may not be
+seen in the windows, so the line is the last.
+
+- The profile binds `$home/bin/rc` before `/bin` also with `windows=no`, if the directory is there.
+- Each login runs the profile. `wsys -i` does nothing, and says nothing, if a window system answers already. When it was killed, the next login
+  brings the windows back.
+- `wsys -i` asks that first, so it is quiet in a window too. When the screen, the mouse or the keyboard is in use it tries again for 2 s each: another login may be starting the windows,
+  or a window system that was killed may be ending. If another program has the screen, its error comes that much later.
+- `wsys -i name` runs `/bin/name`, without arguments, as it runs the scripts of the menus: with the name space and environment of the login, a note group of its own, and nobody who waits for it.
+
+## 54. `window` returns once its command runs, and has the error as its status
+
+2026-12-29, M9-T16. A child becomes the command, and `window` waits on a pipe that the child's `exec` closes. The error of what can't run is said on descriptor 2, as before,
+and is the status. `window -w` is the old way. The command's note group is not that of `window`, which so can be interrupted while it waits for the window system.
+
+- A command keeps the files that `window` was given, so a backquote or a pipe around `window` waits for the command and not for `window`. Give it another output there.
+- `winmenu` shows the error of New in a menu of one item, which a click closes. `menu` can do it when there are 24 windows, as a popup is beside them, and nothing is new in `wsys`. This replaces the `exec` of 49.
+- Errors of `winstart`, and of a menu's script itself, go to the machine's console, which is the serial one.
+
+## 55. `--no-windows` in `xtask`
+
+2026-12-29, M9-T16. `qemu`, `qemu-args`, `netboot` and `image` have it. For QEMU it is `-append windows=no`, for the board a line in `cmdline.txt`. On a card
+that is written already that file can be made or changed by hand: it is on the first partition, which is FAT32. `netboot --expect` with the lists
+of `boot-expect` needs the option, as `selftest` wants the whole screen.
+
+## 56. What is typed after ^C in a window is read when the note is out
+
+2026-12-29, after M9-T14b. Another process of `wsys` sends the notes, so a line typed right after ^C could be read by the program before
+its note came, and `rc` then dropped it. Now the reads of a window's `cons` wait from when a note of its keys is queued until the
+sender reads `notes` again, which it does only after its write to `notepg`. Other windows, `mouse` and `kbd` don't wait.
+
+- Nothing waits while nobody has `notes` open, so a sender that has ended stops no shell, nor for a note that the full queue dropped.
+- `notes` can be open once at a time, as one sender's read says nothing about another's note. When it is closed its read fails.
+- Two windows with one note group each have their own note in the queue. Before, the second was left out if the first still waited.
+- A read that waits when the note is given to the sender may be of the program that the note ends, as with `cat`. Its flush can come
+  after the sender's next read, so such a read is passed over, and the line goes to a read that comes later. With ^C and a line in one
+  write to `/dev/kbdin`, 8 of 40 lines were lost with `cat` reading; now none is.
+- Such a read is not answered with an error. A reader in another note group, as `cat /dev/cons &` in a window with its shell, or one of a
+  group whose process has ended, gets no note, and would take the error for the end of its input. It waits on, and after `FLUSH_MS` (1 s)
+  it is as any other. `wsys` has no timer, so a line that such a reader alone waits for comes with the first request after that second,
+  such as a key or a move of the mouse. If a flush takes longer than the second, the line can be lost as before.
+- A read that starts after the note was given and before it is posted is not passed over, and can still get the line.

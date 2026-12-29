@@ -227,7 +227,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     port::devroot::set_boot(bootfiles::BOOT);
 
     assert!(!port::proc::is_any_scheduling(), "cpus: self-test failed: one runs processes already");
-    port::proc::kproc("boot", boot_process, 0);
+    port::proc::kproc("boot", boot_process, dtb_va);
     cpus::run_processes();
 
     port::proc::scheduler()
@@ -235,8 +235,8 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
 
 /// The first kernel process: run the self-tests, then load `init` from the
 /// boot archive, which keeps a shell on the console, and wait for it to
-/// exit.  [`boot_main`] creates it and becomes the scheduler.
-fn boot_process(_arg: usize) {
+/// exit.  [`boot_main`] creates it, with the address of the DTB, and becomes the scheduler.
+fn boot_process(dtb_va: usize) {
     scheduler_selftest();
     sleep_selftest();
     qlock_selftest();
@@ -249,8 +249,9 @@ fn boot_process(_arg: usize) {
     memory_selftest();
     crowd_selftest();
     speed_selftest();
+    check_none_left();
     usb::test();
-    boot_init();
+    boot_init(dtb_va);
 }
 
 /// The file of the program `name` in the boot archive's `bin`.
@@ -276,6 +277,21 @@ fn boot_program(name: &str, args: &[&[u8]]) -> port::proc::Pid {
         Err(err) => panic!("{name}: cannot load: {err}"),
     };
     port::proc::uproc_loaded(name, loaded, Some(init_fds()))
+}
+
+/// Wait until each of `pids`, processes that the caller made, has ended, and free its place in
+/// the process table.
+fn collect(pids: impl IntoIterator<Item = port::proc::Pid>) {
+    for pid in pids {
+        port::proc::wait(pid).expect("the process ends");
+    }
+}
+
+/// Check that the self-tests have left no process.  This must come before [`usb::test`], which
+/// on a board with an RP1 makes a process that never ends, as a wait would then never end either.
+fn check_none_left() {
+    let left = port::proc::wait(0);
+    assert!(left.is_err(), "a self-test left a process: {left:?}");
 }
 
 /// Wait until no process that has ended still gives back memory, before a look at how much is
@@ -306,19 +322,29 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
 const INIT_OK: &str = "init: halt";
 
 /// Load the `bin/init` entry of the boot archive as a user process with the console as its
-/// descriptors 0, 1 and 2 and the one argument `init`, wait for it to exit, and print the message
-/// it exited with: the reason the process table keeps for it.  When that is [`INIT_OK`], the used
-/// bytes of the page allocator and of the kernel heap must have returned to where they began:
-/// init ends every other process before it exits so, and one that leaks a page of its fork, or a
-/// reference that keeps a Chan, a descriptor group or a name-space group on the heap, fails the
-/// boot check.  Some may still give back theirs on other CPUs, which is waited for.  The last
-/// line printed says that all is back.  An init that ended in any other way, killed or by a
-/// failed check, may leave children and files behind, so then the one line `init died: <reason>`
-/// is all there is.
-fn boot_init() {
+/// descriptors 0, 1 and 2, wait for it to exit, and print the message it exited with.  Its
+/// arguments are `init` and, if the DTB at `dtb_va` has a boot argument `windows`, that one, as
+/// `windows=no`.  The message is the reason the process table keeps for it.  When that is
+/// [`INIT_OK`], the used bytes of the page allocator and of the kernel heap must have returned to
+/// where they began: init ends every other process before it exits so, and one that leaks a page of
+/// its fork, or a reference that keeps a Chan, a descriptor group or a name-space group on the
+/// heap, fails the boot check.  Some may still give back theirs on other CPUs, which is waited
+/// for.  The last line printed says that all is back.  An init that ended in any other way, killed
+/// or by a failed check, may leave children and files behind, so then the one line
+/// `init died: <reason>` is all there is.
+fn boot_init(dtb_va: usize) {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
-    let pid = boot_program("init", &[b"init"]);
+    let pid = {
+        // SAFETY: `main9` read the DTB there, and its pages are never given out.
+        let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
+        match dt.boot_args("windows").next() {
+            Some(value) => {
+                boot_program("init", &[b"init", alloc::format!("windows={value}").as_bytes()])
+            }
+            None => boot_program("init", &[b"init"]),
+        }
+    };
     let reason = match port::proc::wait(pid) {
         Ok((_pid, reason)) => reason,
         Err(err) => panic!("init: cannot wait: {err}"),
@@ -361,8 +387,8 @@ static SELFTEST: port::mcslock::IrqLock<Selftest> =
     port::mcslock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
 
 /// The scheduler self-test: two letter processes each append their letter
-/// three times, yielding between, then exit; the caller waits by yielding
-/// until both are dead and prints `sched: self-test ok` if the buffer holds
+/// three times, yielding between, then exit; the caller waits until
+/// both are dead and prints `sched: self-test ok` if the buffer holds
 /// three `a`s and three `b`s, else panics.  Preemption lets the two
 /// processes run in any interleave, so the letters need not alternate; each
 /// append is atomic under the buffer's lock and each process appends its
@@ -371,9 +397,7 @@ static SELFTEST: port::mcslock::IrqLock<Selftest> =
 fn scheduler_selftest() {
     let pid_a = port::proc::kproc("a", selftest_letter, b'a' as usize);
     let pid_b = port::proc::kproc("b", selftest_letter, b'b' as usize);
-    while !port::proc::is_dead(pid_a) || !port::proc::is_dead(pid_b) {
-        port::proc::yield_now();
-    }
+    collect([pid_a, pid_b]);
 
     let (mut a_count, mut b_count) = (0usize, 0usize);
     SELFTEST.with(|selftest| {
@@ -424,9 +448,7 @@ fn sleep_selftest() {
 
     SLEEP_RENDEZ.sleep_uninterrupted(|| SLEEP_WAKED.load(core::sync::atomic::Ordering::Relaxed));
 
-    while !port::proc::is_dead(waker) {
-        port::proc::yield_now();
-    }
+    collect([waker]);
 
     let start = timer::monotonic_ns();
     port::sleep::sleep_ms_uninterrupted(50);
@@ -464,9 +486,7 @@ fn qlock_selftest() {
     let holder = port::proc::kproc("holder", selftest_qlock_holder, 0);
     let contender = port::proc::kproc("contender", selftest_qlock_contender, 0);
 
-    while !port::proc::is_dead(holder) || !port::proc::is_dead(contender) {
-        port::proc::yield_now();
-    }
+    collect([holder, contender]);
 
     let count = QLOCK_TEST.with(|count| *count);
     assert!(
@@ -517,9 +537,7 @@ fn preempt_selftest() {
         [(); port::mach::MAX_CPUS].map(|()| port::proc::kproc("spinner", selftest_spin, 0));
     let waker = port::proc::kproc("waker", selftest_flag, 0);
 
-    while !spinners.into_iter().chain([waker]).all(port::proc::is_dead) {
-        port::proc::yield_now();
-    }
+    collect(spinners.into_iter().chain([waker]));
 
     assert_eq!(
         PREEMPT_SPUN.load(core::sync::atomic::Ordering::Relaxed),
@@ -970,9 +988,7 @@ fn call_selftest() {
     }
     CALLS.store(usize::MAX, Release);
     CALL_RENDEZ.wakeup();
-    while !port::proc::is_dead(called) {
-        port::proc::yield_now();
-    }
+    collect([called]);
     println!("call: self-test ok, after {tries} wakes");
 }
 
@@ -1002,9 +1018,7 @@ fn memory_selftest() {
     let start = used();
     let pids: [_; MEMORY_PROCS] =
         core::array::from_fn(|n| port::proc::kproc("memory", selftest_memory, n + 1));
-    for pid in pids {
-        port::proc::wait(pid).expect("the process ends");
-    }
+    collect(pids);
     wait_until_all_ended();
     assert_eq!(used(), start, "memory: self-test failed: memory was lost");
     println!("memory: self-test ok");
@@ -1107,9 +1121,7 @@ fn compute(procs: usize, rounds: usize) -> u64 {
     });
     SPEED_RENDEZ.sleep_uninterrupted(|| SPEED_LEFT.load(Acquire) == 0);
     let took = timer::monotonic_ns() - start;
-    while !pids.into_iter().flatten().all(port::proc::is_dead) {
-        port::proc::yield_now();
-    }
+    collect(pids.into_iter().flatten());
     took
 }
 

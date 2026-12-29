@@ -3,6 +3,26 @@
 version = 4
 
 [[package]]
+name = "acme"
+version = "0.1.0"
+dependencies = [
+ "command",
+ "edittext",
+ "font",
+ "input",
+ "sam",
+]
+
+[[package]]
+name = "acme-cmd"
+version = "0.1.0"
+dependencies = [
+ "acme",
+ "input",
+ "libr9",
+]
+
+[[package]]
 name = "basename"
 version = "0.1.0"
 dependencies = [
@@ -111,6 +131,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "edittext"
+version = "0.1.0"
+dependencies = [
+ "regexp",
+]
+
+[[package]]
 name = "fbflip"
 version = "0.1.0"
 dependencies = [
@@ -156,6 +183,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "input"
+version = "0.1.0"
+
+[[package]]
 name = "kill"
 version = "0.1.0"
 dependencies = [
@@ -199,6 +230,23 @@ version = "0.1.0"
 dependencies = [
  "fileserver",
  "ninep",
+]
+
+[[package]]
+name = "menu"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
+]
+
+[[package]]
+name = "menu-cmd"
+version = "0.1.0"
+dependencies = [
+ "input",
+ "libr9",
+ "menu",
 ]
 
 [[package]]
@@ -288,6 +336,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sam"
+version = "0.1.0"
+dependencies = [
+ "edittext",
+ "regexp",
+]
+
+[[package]]
 name = "screentest"
 version = "0.1.0"
 dependencies = [
@@ -316,6 +372,7 @@ dependencies = [
  "fileserver",
  "libr9",
  "memfs",
+ "menu",
  "usb",
 ]
 
@@ -415,7 +472,17 @@ name = "winfs"
 version = "0.1.0"
 dependencies = [
  "font",
+ "input",
  "ninep",
+ "wintext",
+]
+
+[[package]]
+name = "wintext"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
 ]
 
 [[package]]

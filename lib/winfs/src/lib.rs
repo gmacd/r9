@@ -4,11 +4,28 @@
 //!
 //! A window is a small screen.  Its directory has the files `fb` and `fbctl`, which take
 //! what the kernel's do, so a program that has the directory before `/dev` draws in the
-//! window.  `spike/milestones/M9-windows.md` says what each file does.
+//! window.  `spike/milestones/M9-windows.md` says what each file does.  Its `mouse` and
+//! `kbd` are as the kernel's, which `port/src/devinput.rs` describes, but that the position
+//! is counted from the corner of the window's picture, and that one read of each can wait.
+//! Its `cons` and `consctl` are as the kernel's, which `port/src/cons.rs` describes, but that
+//! `notegroup` needs a pid, and what is written to `cons` is the text of the window, which
+//! `lib/wintext` describes.  The text is to be seen while no program has `fb` open to write,
+//! and gets the characters that are typed while none has `kbd` open.
 //!
-//! [`Server`] answers one request at a time.  Two kinds of request may wait, and hold up
-//! no other: a read of `frame`, until there is something to show, and a flip, until its
-//! picture is on the screen.
+//! [`Server`] answers one request at a time, and waits for nothing else.  Other processes
+//! wait for the display and for input, and tell it in requests, by the files of the tree
+//! `private`, which can be attached once.  Some kinds of request may wait for those, and
+//! hold up no other: a read of `frame`, until there is something to show, a flip, until its
+//! picture is on the screen, a read of `mouse`, `kbd`, `cons`, `sweep`, `pick`, `drag`,
+//! `notes` or `start`, and a write to `cons` when the window got much text since the last frame.
+//!
+//! A window can be a popup, which has the mouse for as long as it is there.  `hand` says
+//! what that is, and when a script is started that may make one.  What a script does with it
+//! is not known here.
+//!
+//! A frame is composed when one is asked for and something has changed.  What changes
+//! before that is in the same frame, so a mouse that moves faster than the display is drawn
+//! once, where it is then.
 //!
 //! The other sizes here are bounded, and small beside the pictures.  A program without
 //! the memory for them ends, as it does for any allocation.
@@ -19,7 +36,12 @@
 extern crate alloc;
 
 mod area;
+mod consoles;
+mod cursor;
 mod desk;
+mod hand;
+mod inputs;
+mod overlay;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -63,13 +85,15 @@ pub trait Pictures {
 /// Serve `server` until its connection ends between two messages, or its last frame has
 /// been taken, and draw the frames on `surface`.  `read` reads up to the length of its
 /// buffer and gives how much, zero at the end, or `None` when it fails.  `write` writes
-/// all of its buffer or gives false.  Fails when either does, and on a message whose size
-/// is not one the connection allows.
+/// all of its buffer or gives false.  `clock` gives the time in milliseconds, and waits for
+/// nothing.  Fails when a read or a write does, and on a message whose size is not one the
+/// connection allows.
 pub fn serve<M: Memory>(
     mut server: Server<M>,
     surface: &mut impl Surface,
     mut read: impl FnMut(&mut [u8]) -> Option<usize>,
     mut write: impl FnMut(&[u8]) -> bool,
+    mut clock: impl FnMut() -> u32,
 ) -> Result<(), &'static str> {
     let mut message = vec![0; MSIZE];
     let mut replies = Vec::new();
@@ -83,6 +107,7 @@ pub fn serve<M: Memory>(
             return Err(ERR_READ);
         }
         replies.clear();
+        server.set_time(clock());
         server.request(&message[..len], &mut replies)?;
         if server.is_due() {
             server.compose(surface, &mut replies);

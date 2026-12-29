@@ -51,8 +51,8 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M6 | User land | Runtime library, `rc`, the core commands, boot to a shell |
 | M7 | Storage | virtio-blk and SD drivers, a disk file system server |
 | M8 | SMP | All cores scheduled, locking audited |
-| M9 | Graphics and input | Framebuffer, keyboard and mouse, compositor, rio-like windows |
-| M10 | Editor | acme-like editor |
+| M9 | Graphics and input | Framebuffer, keyboard and mouse, compositor, rio-like windows (`milestones/M9.md`, `M9-windows.md`, `M9-desktop.md`) |
+| M10 | Editor | acme-like editor (`milestones/M10.md`) |
 | M11 | PCIe and RP1 | A PCIe root complex driver for BCM2712; RP1's clocks, pins, resets and interrupts; the header UART driven wholly by r9 |
 | M12 | Pi 500+ | Everything above on real hardware (`milestones/M12.md`) |
 | M13 | USB | xHCI, a keyboard and a mouse, on `virt` and the Pi 500+; before the rest of M9 (`milestones/M13.md`) |

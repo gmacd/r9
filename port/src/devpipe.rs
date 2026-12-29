@@ -274,16 +274,6 @@ impl End {
         }
     }
 
-    /// Put the whole of `message` in the ring, filling no more than `most` of it,
-    /// or nothing, and return which.
-    fn put_whole(self, message: &[u8], most: usize) -> crate::Result<bool> {
-        let is_whole = self.put(message, message.len(), most)? == message.len();
-        if is_whole {
-            self.pipe().queues[self.end].data.wakeup();
-        }
-        Ok(is_whole)
-    }
-
     /// Mark this end closed and wake all who sleep on the pipe.
     fn hang_up(self) {
         self.with(|state| state.open[self.end] = false);
@@ -305,15 +295,13 @@ impl Connection for Pipes {
         writers.with_as(wait, |_| end.put_when_room(message, message.len(), wait)).map(|_| ())
     }
 
-    fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
-        let end = End::of(chan);
-        let writers = &end.pipe().queues[end.end].writers;
-        let put = writers.try_with(|_| end.put_whole(message, IOUNIT));
-        Ok(put.transpose()? == Some(true))
-    }
-
     fn offer_spare(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
-        End::of(chan).put_whole(message, RING_LEN)
+        let end = End::of(chan);
+        let is_whole = end.put(message, message.len(), RING_LEN)? == message.len();
+        if is_whole {
+            end.pipe().queues[end.end].data.wakeup();
+        }
+        Ok(is_whole)
     }
 
     fn hang_up(&self, chan: &Chan) {
@@ -689,36 +677,6 @@ mod tests {
         });
     }
 
-    /// An offered message goes in whole or not at all, and never into the middle of
-    /// another writer's.
-    #[test]
-    fn an_offer_is_whole_or_nothing() {
-        let _guard = setup();
-        let (a, b) = super::make().expect("a free slot");
-        let offer = |bytes: &[u8]| dev::connection(&a).expect("a pipe").offer(&a, bytes);
-        write(&a, &[b'f'; IOUNIT - 4]).expect("the fill");
-        assert_eq!(offer(b"12345"), Ok(false));
-        assert_eq!(length(&b), IOUNIT as u64 - 4);
-        assert_eq!(offer(b"1234"), Ok(true));
-        assert_eq!(offer(b"5"), Ok(false));
-        assert!(read(&b, IOUNIT).ends_with(b"ff1234"));
-
-        write(&a, &[b'f'; IOUNIT - 2]).expect("the fill");
-        let (ours, theirs) = (Arc::clone(&a), Arc::clone(&b));
-        let other = move || {
-            as_b(|| {
-                assert_eq!(read(&theirs, 100).len(), 100);
-                let offered = dev::connection(&ours).expect("a pipe").offer(&ours, b"no");
-                assert_eq!(offered, Ok(false));
-            })
-        };
-        assert_eq!(preempt_after(usize::MAX, other, || write(&a, b"more")).0, Ok(4));
-        run(A);
-        assert!(read(&b, IOUNIT).ends_with(b"ffmore"));
-        drop(b);
-        assert_eq!(offer(b"x"), Err(ERR_CLOSED));
-    }
-
     /// A pipe hung up at one end is closed for both, a read of either that sleeps
     /// is woken, and the close of the end still frees the slot once.
     #[test]
@@ -939,8 +897,8 @@ mod tests {
         });
     }
 
-    /// The spare room takes a message when there is no other, and while a writer
-    /// waits, and what is in it is read in its place.
+    /// The spare room takes a message when there is no other, whole or not at all, and while
+    /// a writer waits, and what is in it is read in its place.
     #[test]
     fn the_spare_room_is_for_who_must_not_wait() {
         let _guard = setup();
@@ -952,7 +910,10 @@ mod tests {
         let (ours, theirs) = (Arc::clone(&a), Arc::clone(&b));
         let other = move || {
             as_b(|| {
-                assert_eq!(spare(&ours, &[b's'; dev::SPARE]), Ok(true));
+                assert_eq!(spare(&ours, &[b's'; dev::SPARE - 4]), Ok(true));
+                assert_eq!(spare(&ours, b"12345"), Ok(false));
+                assert_eq!(length(&theirs), (IOUNIT + dev::SPARE - 4) as u64);
+                assert_eq!(spare(&ours, b"ssss"), Ok(true));
                 assert_eq!(spare(&ours, b"x"), Ok(false));
                 assert_eq!(read(&theirs, IOUNIT), [b'f'; IOUNIT]);
             })

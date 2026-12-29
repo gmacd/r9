@@ -29,6 +29,16 @@ impl Rect {
         self.bottom - self.top
     }
 
+    /// The one with a corner in the pixel `from` and the opposite one in the pixel `to`.
+    pub fn between(from: (i32, i32), to: (i32, i32)) -> Rect {
+        Rect {
+            left: from.0.min(to.0),
+            top: from.1.min(to.1),
+            right: from.0.max(to.0) + 1,
+            bottom: from.1.max(to.1) + 1,
+        }
+    }
+
     /// What is in both, which may be empty.
     pub fn and(&self, other: &Rect) -> Rect {
         Rect {
@@ -52,6 +62,11 @@ impl Rect {
     /// Whether all of `other`, which is not empty, is in this.
     pub fn holds(&self, other: &Rect) -> bool {
         self.and(other) == *other
+    }
+
+    /// Whether the pixel at `x`, `y` is in this.
+    pub fn has(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
     }
 
     pub const fn moved(&self, x: i32, y: i32) -> Rect {

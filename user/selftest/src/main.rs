@@ -43,6 +43,7 @@ mod forks;
 mod harness;
 mod input;
 mod interrupt;
+mod menus;
 mod notes;
 mod ramfs;
 mod scripts;
@@ -171,7 +172,8 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 42] = [
+const BOOT_PROGRAMS: [&str; 44] = [
+    "acme",
     "basename",
     "bind",
     "cat",
@@ -189,6 +191,7 @@ const BOOT_PROGRAMS: [&str; 42] = [
     "kill",
     "ls",
     "mc",
+    "menu",
     "mkdir",
     "mount",
     "mv",

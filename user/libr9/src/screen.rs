@@ -1,5 +1,6 @@
 //! The screen: its sizes, as `/dev/fbctl` describes them, and its pixels in memory.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -7,6 +8,9 @@ use crate::{Error, File, MBEFORE, MREPL, ORDWR, OREAD, last_error};
 
 /// The bytes of a pixel in `/dev/fb`: blue, green, red, and one that is all ones.
 pub const PIXEL_LEN: usize = 4;
+
+/// The variable that a script has which `wsys` starts for a press of a button: its number.
+pub const PRESS: &str = "wsyspress";
 
 /// The sizes of the screen.
 #[derive(Clone, Copy)]
@@ -29,19 +33,36 @@ impl Screen {
 /// The machine's screen.  It is an error to have none, or one that this library
 /// does not know how to draw on.
 pub fn screen() -> Result<Screen, Error> {
-    Ok(describe(&File::open("/dev/fbctl", OREAD)?)?.0)
+    screen_of("/dev/fbctl")
+}
+
+/// The screen that the file `ctl` describes, as `/dev/fbctl` does.
+pub fn screen_of(ctl: &str) -> Result<Screen, Error> {
+    Ok(describe(&File::open(ctl, OREAD)?)?.0)
 }
 
 /// Have the new window that `spec` describes, which `server`, `/srv/wsys`, makes, be the
-/// screen in this name space.  The screen there was is hidden, so that nothing draws on it
-/// once the window is gone: `/dev/fb` and `/dev/fbctl` are then `/dev/null`.
+/// screen, the mouse, the keyboard and the console in this name space.  Those there were are
+/// hidden, so that nothing draws or reads there once the window is gone: `/dev/fb`, `/dev/cons`
+/// and the like are then `/dev/null`.  What is open stays as it is.
 pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
-    for path in ["/dev/fb", "/dev/fbctl", "/dev/fbmem"] {
-        if crate::path_stat(path).is_ok() {
-            crate::path_bind("/dev/null", path, MREPL)?;
+    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl", "wctl", "label"] {
+        let path = alloc::format!("/dev/{name}");
+        if crate::path_stat(&path).is_ok() {
+            crate::path_bind("/dev/null", &path, MREPL)?;
         }
     }
-    crate::path_mount(server, "/dev", MBEFORE, Some(&alloc::format!("new {spec}")))
+    let press = if spec.starts_with("-m") { press() } else { String::new() };
+    crate::path_mount(server, "/dev", MBEFORE, Some(&alloc::format!("new {press}{spec}")))
+}
+
+/// The option that says which press of a button a window for a menu is for, if this program is
+/// of a script that was started for one.  Anything but a number in the variable is ignored.
+fn press() -> String {
+    let mut number = [0; 12];
+    let number = crate::getenv(PRESS, &mut number).unwrap_or(b"");
+    let number = core::str::from_utf8(number).ok().and_then(|number| number.parse::<u32>().ok());
+    number.map_or(String::new(), |number| alloc::format!("-p {number} "))
 }
 
 /// What `ctl`, which is `/dev/fbctl`, says: the screen, and where in its memory
@@ -151,11 +172,22 @@ impl Pixels {
     /// Show the hidden picture, and hide the one that was shown.  That is then the one
     /// from before the picture now shown.
     pub fn flip(&mut self) -> Result<(), Error> {
+        self.flip_as(b"flip")
+    }
+
+    /// Do as [`flip`](Pixels::flip) when the two pictures are the same but for a part, whose left
+    /// top corner is at `corner` and which has the width and height `size`.
+    pub fn flip_part(&mut self, corner: [usize; 2], size: [usize; 2]) -> Result<(), Error> {
+        let ([x, y], [width, height]) = (corner, size);
+        self.flip_as(alloc::format!("flip {x} {y} {width} {height}").as_bytes())
+    }
+
+    fn flip_as(&mut self, message: &[u8]) -> Result<(), Error> {
         if let Memory::Own { pictures, hidden } = &mut self.memory {
             send(&mut pictures[*hidden], &self.screen, &self.fb)?;
             *hidden = 1 - *hidden;
         }
-        self.show()?;
+        self.ctl.write(message)?;
         self.find_hidden()
     }
 

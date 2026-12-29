@@ -267,7 +267,8 @@ impl Shell<'_> {
 
     /// Read once from standard input, and say whether there was anything.  An interrupt
     /// drops what is there of a command, but not a line that this read got.  The key itself
-    /// drops the line that is being typed and no whole one, so lines typed ahead still run.
+    /// drops all that was typed before it and not read, so such a line was typed after it, or
+    /// was read before it.
     fn read_more(&mut self, input: &mut Vec<u8>) -> Run<bool> {
         let start = input.len();
         match self.note_at_prompt() {

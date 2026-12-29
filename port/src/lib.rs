@@ -37,7 +37,6 @@ pub mod elf;
 pub mod fd;
 pub mod fdt;
 pub mod iec60958;
-pub mod line;
 pub mod mach;
 pub mod maths;
 pub mod mcslock;

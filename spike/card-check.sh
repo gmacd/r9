@@ -2,6 +2,8 @@
 # Check a machine that has only a core of programs in memory, and the others on its disk, and
 # the image of a card for a Raspberry Pi, with other programs that know its formats.
 # usage: card-check.sh
+# The machines start into windows where they can, with `wsys` from the disk.  There is a shell, and
+# it can halt the machine, when `wsys` is not there, has no mouse and no keyboard, or hangs.
 # The kernel in target is then such a one: build it again for the other checks.
 set -u
 PATH=$PATH:/usr/sbin
@@ -73,9 +75,35 @@ hasnt "another build"
 hasnt "did not end"
 cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
 
-run 'cat $home/note; echo a b c d | wc; halt' "$halted" "$drive"
+window='while(! {mount /srv/wsys /mnt && test -d /mnt/1} >[2]/dev/null) sleep 1; cat /mnt/1/wctl; ps'
+run "$window"'; cat $home/note; echo a b c d | wc; halt' "$halted" "$drive"
+has "40 60 900 600 visible"
+has " wsys"
 has "kept"
 has " 1 *4 *8"
+all_args=$args
+args=$(echo "$args" | sed 's/-device qemu-xhci -device usb-kbd,id=kbd -device usb-mouse//')
+run "$window; halt" "$halted" "$drive"
+has "40 60 900 600 visible"
+args=$all_args
+run "mkdir \$home/bin; mkdir \$home/bin/rc; {echo '#!/bin/rc'; echo 'while() sleep 1000'} >\$home/bin/rc/wsys; halt" "$halted" "$drive"
+run "while(! ps | grep ' wsys\$') sleep 1; echo a b c d e | wc; halt" "$halted" "$drive"
+has " wsys"
+has " 1 *5 *10"
+run 'rm -r $home/bin; halt' "$halted" "$drive"
+
+# A shell that halts the machine runs its sigexit, also one that another started, but one that hangs
+# doesn't keep the machine.  A shell that can't tell init ends all the same.
+bye='fn sigexit {for(i in 1 2 3) {echo bye $i >>$home/bye; ls / >/dev/null}}; halt'
+run "$bye" "$halted" "$drive"
+run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
+has "bye 3"
+run "rc -c '$bye'" "$halted" "$drive"
+run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
+has "bye 3"
+run 'fn sigexit {while() sleep 1000}; halt' "$halted" "$drive"
+run 'init=99999; halt' "$halted" "$drive"
+run 'rc -c halt & rc -c halt & @{halt}' "$halted" "$drive"
 
 run 'mv /n/disk/bin /n/disk/old; mkdir /n/disk/bin; rm -r /n/disk/lib; halt' "$halted" "$drive"
 hasnt "did not end"
@@ -84,6 +112,7 @@ has "^init: the disk has none of the other programs"
 
 run 'echo a | wc; lc /boot; echo shell^ed' "shelled" ""
 hasnt "mc: "
+has "wsys: file does not exist"
 has "^bin .*rc"
 has "init: no disk with the other programs"
 hasnt " 1 *1 *2 *$"

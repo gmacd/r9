@@ -58,7 +58,6 @@ pub(crate) struct Server {
     iounit: u32,
     piece: usize,
     pub(crate) hung_up: bool,
-    full: bool,
     is_jammed: bool,
     pub(crate) closes: usize,
 }
@@ -107,7 +106,6 @@ pub(crate) fn connection() -> Arc<Chan> {
             iounit: 0,
             piece: usize::MAX,
             hung_up: false,
-            full: false,
             is_jammed: false,
             closes: 0,
         };
@@ -477,13 +475,6 @@ impl Connection for Script {
         self.write(chan, 0, message).map(|_| true)
     }
 
-    fn offer(&self, chan: &Chan, message: &[u8]) -> crate::Result<bool> {
-        if is_known(chan) && server(chan, |server| server.full) {
-            return Ok(false);
-        }
-        self.write(chan, 0, message).map(|_| true)
-    }
-
     fn hang_up(&self, chan: &Chan) {
         if is_known(chan) {
             server(chan, |server| server.hung_up = true);
@@ -766,11 +757,18 @@ fn a_mount_refuses_other_versions() {
     refused(Box::new(|tag| encoded(tag, &R::Clunk)), ERR_BADREPLY);
     refused(Box::new(|tag| encoded(tag, &R::Read { data: &[0; 600] })), ERR_BADREPLY);
     refused(Box::new(|_| vec![6, 0, 0, 0, ninep::msg::RVERSION, 0xff, 0xff]), ERR_BADREPLY);
-    refused(Box::new(|_| encoded(1, &R::Clunk).repeat(NTAG + 1)), ERR_BADREPLY);
+    refused(Box::new(|_| encoded(1, &R::Clunk).repeat(TAGS + 1)), ERR_BADREPLY);
     refused(Box::new(|tag| encoded(tag, &R::Error { name: "go away" })), ERR_SERVER);
     assert_eq!(error_text(), "go away");
     refused(Box::new(|tag| encoded(tag, &R::Error { name: &"x".repeat(1000) })), ERR_SERVER);
     assert_eq!(error_text(), "x".repeat(crate::proc::ERRSTR_LEN));
+
+    let conn = connection();
+    let late =
+        move |tag| [encoded(1, &R::Clunk).repeat(TAGS), version(MSIZE, VERSION)(tag)].concat();
+    answer_with(&conn, |request| matches!(request, T::Version { .. }), late);
+    drop(mount(&conn));
+    assert_over(conn);
 
     let conn = connection();
     server(&conn, |server| server.msize = MSIZE_MIN);
@@ -1124,7 +1122,7 @@ fn a_reply_that_does_not_fit_fails_its_request() {
 #[test]
 fn a_reply_that_cannot_be_placed_ends_the_session() {
     let _guard = setup();
-    let bad: [(&str, fn(u16) -> Vec<u8>); 7] = [
+    let bad: [(&str, fn(u16) -> Vec<u8>); 9] = [
         ("size under 7", |_| vec![6, 0, 0, 0, 121, 0, 0]),
         ("size 0", |_| vec![0; 7]),
         ("size over msize", |tag| {
@@ -1134,7 +1132,9 @@ fn a_reply_that_cannot_be_placed_ends_the_session() {
         }),
         ("largest size", |_| vec![0xff; 7]),
         ("free tag", |tag| encoded(tag + 1, &R::Clunk)),
-        ("no tag of ours", |_| encoded(NTAG as u16, &R::Clunk)),
+        ("the tag of no flush", |_| encoded(NTAG as u16, &R::Flush)),
+        ("the tag of no clunk", |_| encoded(CLUNK_TAG as u16, &R::Clunk)),
+        ("no tag of ours", |_| encoded(TAGS as u16, &R::Clunk)),
         ("no tag", |_| encoded(NOTAG, &R::Clunk)),
     ];
     for (what, reply) in bad {
@@ -1281,42 +1281,101 @@ fn a_record_has_a_name_a_path_can_hold() {
     assert_over(conn);
 }
 
-/// Closing never waits, whatever is under way: with every tag taken, with a
-/// message being written, and with no room in the pipe, the clunk is left for
-/// later, and is sent, once, when that is over.
+/// The number of clunks the server was sent.
+fn clunks(conn: &Chan) -> usize {
+    server(conn, |server| server.sent.iter().filter(|sent| sent[4] == 120).count())
+}
+
+/// Closing never waits, whatever is under way.  While a message is being written, and
+/// with no room in the pipe, the clunk is sent there and then.  With all tags of clunks
+/// taken it is left for later, and is sent, once, when the next request is.
 #[test]
 fn a_clunk_does_not_wait() {
     let _guard = setup();
     let conn = connection();
     let root = mount(&conn);
-    let clunks = || {
-        let sent = server(&conn, |server| server.requests());
-        sent.iter().filter(|request| request.contains("Clunk")).count()
-    };
-    let files: Vec<_> = (0..NTAG + 8).map(|_| walk(&root, "f1").expect("it walks")).collect();
+    let files: Vec<_> = (0..NCLUNK + 8).map(|_| walk(&root, "f1").expect("it walks")).collect();
     drop(files);
-    assert_eq!(clunks(), NTAG);
+    assert_eq!(clunks(&conn), NCLUNK);
     assert_eq!(name_of(&root), Ok("n1000".into()));
-    assert_eq!(clunks(), NTAG + 8);
+    assert_eq!(clunks(&conn), NCLUNK + 8);
     assert_eq!(server(&conn, |server| server.live()), 1);
 
-    let file = walk(&root, "f1").expect("it walks");
-    let before = clunks();
-    session_of(&root).0.writing.with(|_| drop(file));
-    assert_eq!(clunks(), before);
-    assert_eq!(name_of(&root), Ok("n1000".into()));
-    assert_eq!(clunks(), before + 1);
-
     let files = ["f1", "f2"].map(|name| walk(&root, name).expect("it walks"));
-    server(&conn, |server| server.full = true);
-    drop(files);
-    assert_eq!(clunks(), before + 1);
+    server(&conn, |server| server.is_jammed = true);
+    session_of(&root).0.writing.with(|_| drop(files));
+    assert_eq!(clunks(&conn), NCLUNK + 10);
+    server(&conn, |server| server.is_jammed = false);
     assert_eq!(name_of(&root), Ok("n1000".into()));
-    assert_eq!(clunks(), before + 1);
-    server(&conn, |server| server.full = false);
-    assert_eq!(name_of(&root), Ok("n1000".into()));
-    assert_eq!(clunks(), before + 3);
     drop(root);
+    assert_over(conn);
+}
+
+/// With all tags of clunks taken, one more close and the reply that gives a tag back cut
+/// into each other at any point, and the clunk is sent, though no request follows.
+#[test]
+fn a_clunk_gets_the_tag_that_comes_free() {
+    let _guard = setup();
+    for close_first in [true, false] {
+        for after in 0.. {
+            fresh();
+            let conn = connection();
+            let root = mount(&conn);
+            let session = session_of(&root).0;
+            let last = walk(&root, "f1").expect("it walks");
+            let files: Vec<_> = (0..NCLUNK).map(|_| walk(&root, "f1").expect("it walks")).collect();
+            drop(files);
+            assert_eq!(clunks(&conn), NCLUNK);
+            let reader = Arc::clone(&session);
+            let read = move || assert_eq!(reader.read_reply(Wait::Uninterrupted), Ok(()));
+            let cut = if close_first {
+                preempt_after(after, move || _ = as_process(B, A, read), || drop(last)).1
+            } else {
+                preempt_after(after, move || _ = as_process(B, A, || drop(last)), read).1
+            };
+            assert_eq!(clunks(&conn), NCLUNK + 1);
+            run(A);
+            assert_eq!(name_of(&root), Ok("n1000".into()));
+            drop((session, root));
+            assert_over(conn);
+            if !cut {
+                assert!(after > 2, "the operation was hardly cut");
+                break;
+            }
+        }
+    }
+}
+
+/// While 200 reads wait for what may never come, the server is asked other things, and
+/// closes are told to it.
+#[test]
+fn many_reads_wait_and_others_are_answered() {
+    const READS: usize = 200;
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let file = open(&root, "f9", OREAD).expect("it opens");
+    let (session, fid) = session_of(&file);
+    answer_with(&conn, |request| matches!(request, T::Read { .. }), |_| Vec::new());
+    let read = T::Read { fid, offset: 0, count: 8 };
+    let tags = [(); READS].map(|_| session.send(&read, 0).expect("it is sent"));
+    let other = open(&root, "f2", OREAD).expect("it opens");
+    assert_eq!(name_of(&other), Ok("n2".into()));
+    let before = clunks(&conn);
+    drop(other);
+    assert_eq!(clunks(&conn), before + 1);
+    assert_eq!(name_of(&root), Ok("n1000".into()));
+
+    server(&conn, |server| {
+        for tag in tags.iter().rev() {
+            server.reply(&encoded(*tag as u16, &R::Read { data: &tag.to_le_bytes() }));
+        }
+    });
+    for tag in tags {
+        let reply = session.receive(tag).expect("a reply");
+        assert_eq!(reply[READ_HEADER..], tag.to_le_bytes());
+    }
+    drop((session, file, root));
     assert_over(conn);
 }
 
@@ -1754,7 +1813,9 @@ fn take_requests(theirs: &Chan, n: usize) -> Vec<String> {
         let mut buf = vec![0; len];
         let mut got = 0;
         while got < len {
-            got += dev::read(theirs, 0, &mut buf[got..]).expect("a request");
+            let n = dev::read(theirs, 0, &mut buf[got..]).expect("a request");
+            assert!(n > 0, "the connection has ended");
+            got += n;
         }
         buf
     };
@@ -1783,36 +1844,23 @@ fn pipe_mount() -> (Arc<Chan>, Arc<Chan>, Arc<Chan>, Arc<Chan>) {
 }
 
 /// A server that answers a large write before it has read it leaves the pipe
-/// full with nothing unanswered.  A close returns all the same, and its clunk goes
-/// out whole, once, after the server has read, or not at all when the last file
-/// goes first.
+/// full with nothing unanswered.  A close returns all the same, and its clunk is there
+/// whole when the server has read the write, that of the last file too.
 #[test]
 fn a_close_returns_when_the_pipe_is_full() {
     let _guard = setup();
-    for server_reads in [true, false] {
-        fresh();
-        let (ours, theirs, root, file) = pipe_mount();
-        let most = max_data(MSIZE);
-        answer_ahead(&theirs, &[(0, R::Write { count: most })]);
-        assert_eq!(Mount.write(&root, 0, &vec![0; most as usize]), Ok(most as usize));
-        as_process(B, A, move || drop(file)).expect("a close does not sleep");
-        run(A);
-        if server_reads {
-            assert!(take_requests(&theirs, 1)[0].contains("Write"));
-            let qid = ROOT;
-            answer_ahead(&theirs, &[(0, R::Stat { stat: dev::record_of(3, qid, "/") })]);
-            assert_eq!(name_of(&root), Ok("/".into()));
-            let sent = take_requests(&theirs, 2);
-            assert_eq!(sent, ["Stat { fid: 0 }", "Clunk { fid: 1 }"]);
-        }
-        as_process(B, A, move || drop(root)).expect("a close does not sleep");
-        run(A);
-        assert_eq!(sessions(), 0);
-        drop(ours);
-        let last = if server_reads { "Clunk { fid: 0 }" } else { "Write" };
-        assert!(take_requests(&theirs, 1)[0].contains(last));
-        assert_eq!(dev::read(&theirs, 0, &mut [0; 9]), Ok(0));
-    }
+    let (ours, theirs, root, file) = pipe_mount();
+    let most = max_data(MSIZE);
+    answer_ahead(&theirs, &[(0, R::Write { count: most })]);
+    assert_eq!(Mount.write(&root, 0, &vec![0; most as usize]), Ok(most as usize));
+    as_process(B, A, move || drop((file, root))).expect("a close does not sleep");
+    run(A);
+    assert_eq!(sessions(), 0);
+    drop(ours);
+    let sent = take_requests(&theirs, 3);
+    assert!(sent[0].contains("Write"));
+    assert_eq!(sent[1..], ["Clunk { fid: 1 }", "Clunk { fid: 0 }"]);
+    assert_eq!(dev::read(&theirs, 0, &mut [0; 9]), Ok(0));
 }
 
 /// A clunk wakes a server that sleeps until there is something to read.

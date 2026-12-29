@@ -68,7 +68,11 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | open |
 | S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |
 | S-37 | Each interrupt from user mode takes the lock of the process table | open |
-| S-63 | Two checks fail at times on a busy host: idle CPUs, and `usb: plug` within its time | open |
+| S-60 | Stop the shell on the serial console, once the desktop can do without | after M9 |
+| S-61 | Keep the text of a program for a while after its last process | measure at M9-T15b, T16 |
+| S-62 | The boot self-tests leave ended processes in the process table | done (M9) |
+| S-63 | Unit and boot checks depend on a quiet machine | one of five open |
 | S-64 | Left in disks that can only be read: images on them, harmless leftovers, a card taken out | open |
 | S-65 | No sound when the Pi 500+ is restarted from Raspberry Pi OS: HDMI's clock is off | open |
 | S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | open |
+| S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |

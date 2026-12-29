@@ -10,9 +10,15 @@ use ninep::msg::{
     message_len,
 };
 use ninep::{DMDIR, QTDIR, Qid, Stat};
+use wintext::Note;
+
+use input::Pointer;
 
 use crate::area::Rect;
-use crate::desk::{Desk, Surface, WINDOWS_MAX};
+use crate::consoles::{Consoles, WAITING_MAX};
+use crate::desk::{Desk, Surface, WINDOWS_MAX, Window};
+use crate::hand::{Hand, Question, Rest, part};
+use crate::inputs::{Inputs, Reply, Source};
 use crate::{Memory, Pictures};
 
 /// The largest message the server takes or sends.
@@ -24,12 +30,24 @@ const MSIZE_MIN: usize = 512;
 /// The most fids at once.
 const NFID: usize = 4096;
 
-/// The most flips that wait.  They must leave some of the 32 requests that the kernel
-/// has unanswered at once, for the one that says that their pictures are shown.
-const NWAITING: usize = WINDOWS_MAX;
+/// The most flips that wait: one for each window, a popup among them.  The kernel can have 256
+/// requests unanswered at once, so they leave room for the reads and writes that wait and for
+/// the one that says that their pictures are shown.
+const NWAITING: usize = WINDOWS_MAX + 1;
+
+/// All that can wait at once: for each window a flip and a read of `mouse` and of `kbd`, what the
+/// consoles have, and a read each of `frame`, `notes`, `start`, `sweep`, `pick` and `drag`.
+const ALL_WAITING: usize = 3 * NWAITING + WAITING_MAX + 6;
+const _: () = assert!(ALL_WAITING < 256 - 8);
 
 /// The most bytes of a label.
 const LABEL_MAX: usize = 64;
+
+/// The button that makes a window the current one.
+const LEFT: u32 = 1;
+
+/// The rows of text that a turn of the wheel moves by.
+const TURN: i32 = 3;
 
 const HEADER: usize = 7;
 
@@ -62,14 +80,74 @@ enum Kind {
     Fbmem,
     Label,
     Wctl,
+    Mouse,
+    Kbd,
+    Cons,
+    Consctl,
 }
 
-const KINDS: [(Kind, &str, u32); 5] = [
+impl Kind {
+    /// What a read of the file waits for, if it does.
+    fn source(self) -> Option<Source> {
+        match self {
+            Kind::Mouse => Some(Source::Mouse),
+            Kind::Kbd => Some(Source::Keyboard),
+            _ => None,
+        }
+    }
+}
+
+const KINDS: [(Kind, &str, u32); 9] = [
     (Kind::Fb, "fb", 0o666),
     (Kind::Fbctl, "fbctl", 0o666),
     (Kind::Fbmem, "fbmem", 0o444),
     (Kind::Label, "label", 0o666),
     (Kind::Wctl, "wctl", 0o666),
+    (Kind::Mouse, "mouse", 0o444),
+    (Kind::Kbd, "kbd", 0o444),
+    (Kind::Cons, "cons", 0o666),
+    (Kind::Consctl, "consctl", 0o222),
+];
+
+/// The files for the other processes of the window system, in the order their directory
+/// lists them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Link {
+    /// A read waits for a frame, and `shown` is written when the screen has it.
+    Frame,
+    /// What was read of the machine's mouse is written here.
+    Mouse,
+    /// The same for the keyboard.
+    Kbd,
+    /// A read waits for a press that a script is for, and `none` is written when there is none.
+    Start,
+    /// A read waits for a note that a key sends, and gives it and a process of the group that
+    /// it is for.
+    Notes,
+}
+
+const LINKS: [(Link, &str, u32); 5] = [
+    (Link::Frame, "frame", 0o600),
+    (Link::Mouse, "mouse", 0o200),
+    (Link::Kbd, "kbd", 0o200),
+    (Link::Start, "start", 0o600),
+    (Link::Notes, "notes", 0o400),
+];
+
+/// The files beside the directories of the windows, in the order that they are listed, which
+/// is before those.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shared {
+    Ask(Question),
+    /// The number and the label of each hidden window, on a line.
+    Hidden,
+}
+
+const SHARED: [(Shared, &str); 4] = [
+    (Shared::Ask(Question::Sweep), "sweep"),
+    (Shared::Ask(Question::Pick), "pick"),
+    (Shared::Ask(Question::Drag), "drag"),
+    (Shared::Hidden, "hidden"),
 ];
 
 /// A file or directory.
@@ -77,9 +155,10 @@ const KINDS: [(Kind, &str, u32); 5] = [
 enum Node {
     /// The directory of all windows.
     Root,
-    /// The directory with `frame`, for the process that flips the screen.
-    Pace,
-    Frame,
+    Shared(Shared),
+    /// The directory for the other processes of the window system.
+    Links,
+    Link(Link),
     /// The directory of a window.
     Window(u32),
     File(u32, Kind),
@@ -89,8 +168,10 @@ impl Node {
     fn qid(self) -> Qid {
         let (path, ty) = match self {
             Node::Root => (0, QTDIR),
-            Node::Pace => (1, QTDIR),
-            Node::Frame => (2, 0),
+            Node::Shared(Shared::Ask(question)) => (8 + question as u64, 0),
+            Node::Shared(Shared::Hidden) => (11, 0),
+            Node::Links => (1, QTDIR),
+            Node::Link(link) => (2 + link as u64, 0),
             Node::Window(id) => (u64::from(id) << 4, QTDIR),
             Node::File(id, kind) => (u64::from(id) << 4 | (kind as u64 + 1), 0),
         };
@@ -142,9 +223,13 @@ pub struct Server<M: Memory> {
     /// The windows whose memory a program may have.
     given: Vec<u32>,
     flips: Vec<Flip>,
+    inputs: Inputs,
+    hand: Hand,
+    consoles: Consoles,
     /// The tag of the read of `frame`, when it waits.
     pace: Option<u16>,
-    has_pace: bool,
+    /// The directory for the other processes was attached, which it can be once.
+    has_links: bool,
     is_over: bool,
 }
 
@@ -159,8 +244,11 @@ impl<M: Memory> Server<M> {
             writers: BTreeMap::new(),
             given: Vec::new(),
             flips: Vec::new(),
+            inputs: Inputs::default(),
+            hand: Hand::new(),
+            consoles: Consoles::default(),
             pace: None,
-            has_pace: false,
+            has_links: false,
             is_over: false,
         }
     }
@@ -173,6 +261,12 @@ impl<M: Memory> Server<M> {
     /// Whether the process that flips the screen has gone, and with it all use of this.
     pub fn is_over(&self) -> bool {
         self.is_over
+    }
+
+    /// Have it be `time`, in milliseconds from any start, for the requests that follow.
+    pub fn set_time(&mut self, time: u32) {
+        self.hand.set_time(time);
+        self.consoles.set_time(time);
     }
 
     /// Take the request `message`, and add the replies there are now to `out`, one after
@@ -192,13 +286,18 @@ impl<M: Memory> Server<M> {
             Ok(None) => {}
             Err(name) => put(tag, &R::Error { name }, out),
         }
+        self.inputs.follow(self.desk.current());
+        self.inputs.answer(put_read(out));
+        self.hand.settle(&mut self.desk, put_read(out));
+        self.consoles.answer(&mut self.desk, out);
         Ok(())
     }
 
     /// Whether [`compose`](Server::compose) has something to do.  While it does not, and
     /// no request comes, nothing changes.
     pub fn is_due(&self) -> bool {
-        self.pace.is_some() && (self.desk.is_damaged() || self.flips.iter().any(|f| !f.is_drawn))
+        let has_waiting = || self.flips.iter().any(|f| !f.is_drawn) || self.consoles.is_due();
+        self.pace.is_some() && (self.desk.is_damaged() || has_waiting())
     }
 
     /// Draw the next frame on `surface`, the screen's hidden buffer, and add the reply
@@ -209,6 +308,7 @@ impl<M: Memory> Server<M> {
             self.desk.compose(surface);
             self.flips.iter_mut().for_each(|flip| flip.is_drawn = true);
             put(tag, &R::Read { data: b"frame\n" }, out);
+            self.consoles.go_on(out);
         }
     }
 
@@ -244,14 +344,21 @@ impl<M: Memory> Server<M> {
             T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM),
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;
-                if self.open_fid(fid, OWRITE)?.node == Node::Frame {
-                    if self.pace.is_some() {
-                        return Err(ERR_INUSE);
+                match self.open_fid(fid, OWRITE)?.node {
+                    Node::Link(Link::Frame) if self.pace.is_some() => return Err(ERR_INUSE),
+                    Node::Link(Link::Frame) => {
+                        self.pace = Some(tag);
+                        return Ok(None);
                     }
-                    self.pace = Some(tag);
+                    Node::Link(Link::Notes) => {
+                        self.consoles.read_note(tag, count)?;
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+                if !self.read(tag, fid, offset, count, data)? {
                     return Ok(None);
                 }
-                self.read(fid, offset, count, data)?;
                 R::Read { data }
             }
             T::Write { fid, offset, data } => return self.write(tag, fid, offset, data, out),
@@ -305,6 +412,9 @@ impl<M: Memory> Server<M> {
         out: &mut Vec<u8>,
     ) -> Result<R<'static>, &'static str> {
         self.flips.clear();
+        self.inputs.forget_reads();
+        self.hand.forget_reads();
+        self.consoles.forget_requests();
         while let Some((&fid, _)) = self.fids.first_key_value() {
             self.close(fid, out)?;
         }
@@ -331,14 +441,20 @@ impl<M: Memory> Server<M> {
         self.check_new_fid(fid)?;
         let (node, owned) = match spec.trim().split_once(' ').unwrap_or((spec.trim(), "")) {
             ("", _) => (Node::Root, None),
-            ("frame", "") if self.has_pace => return Err(ERR_INUSE),
-            ("frame", "") => {
-                self.has_pace = true;
-                (Node::Pace, None)
+            ("private", "") if self.has_links => return Err(ERR_INUSE),
+            ("private", "") => {
+                self.has_links = true;
+                (Node::Links, None)
             }
             ("new", options) => {
-                let (area, label) = parse_options(options)?;
-                let id = self.desk.make(area, label)?;
+                let Options { area, label, is_popup, press } = parse_options(options)?;
+                let id = if is_popup {
+                    self.make_popup(area, label, press)?
+                } else {
+                    self.desk.make(area, label)?
+                };
+                self.inputs.add(id);
+                self.consoles.add(id);
                 (Node::Window(id), Some(id))
             }
             _ => return Err(ERR_SPEC),
@@ -347,12 +463,16 @@ impl<M: Memory> Server<M> {
         Ok(R::Attach { qid: node.qid() })
     }
 
-    /// Forget the request `tag`.  A flip has been done already, so it is answered as if
-    /// its picture were on the screen: the program must not do it again.
+    /// Forget the request `tag`.  A read has taken nothing, so what it would have got is for
+    /// the next.  A flip has been done already, so it is answered as if
+    /// its picture were on the screen: the program must not do it again.  So is a write.
     fn flush(&mut self, tag: u16, out: &mut Vec<u8>) -> R<'static> {
         if self.pace == Some(tag) {
             self.pace = None;
         }
+        self.inputs.flush(tag);
+        self.hand.flush(tag);
+        self.consoles.flush(tag, out);
         if let Some(at) = self.flips.iter().position(|flip| flip.tag == tag) {
             let flip = self.flips.remove(at);
             put(tag, &R::Write { count: flip.count }, out);
@@ -389,11 +509,17 @@ impl<M: Memory> Server<M> {
             (Node::Window(_), "..") if from.owned.is_none() => Ok(Node::Root),
             (dir, "..") if dir.is_dir() => Ok(dir),
             (Node::Root, _) => {
+                if let Some(&(shared, _)) = SHARED.iter().find(|(_, known)| *known == name) {
+                    return Ok(Node::Shared(shared));
+                }
                 let id = name.parse().map_err(|_| ERR_NOENT)?;
                 self.desk.window(id).map_err(|_| ERR_NOENT)?;
                 Ok(Node::Window(id))
             }
-            (Node::Pace, "frame") => Ok(Node::Frame),
+            (Node::Links, _) => {
+                let link = LINKS.iter().find(|(_, known, _)| *known == name).ok_or(ERR_NOENT)?;
+                Ok(Node::Link(link.0))
+            }
             (Node::Window(id), _) => {
                 self.desk.window(id)?;
                 let kind = KINDS.iter().find(|(_, known, _)| *known == name).ok_or(ERR_NOENT)?;
@@ -412,8 +538,13 @@ impl<M: Memory> Server<M> {
         if mode & !(3 | OTRUNC) != 0 || access == OEXEC {
             return Err(ERR_OPENMODE);
         }
-        let is_read_only = node.is_dir() || matches!(node, Node::File(_, Kind::Fbmem));
-        if is_read_only && mode != OREAD {
+        let is_right = match node {
+            Node::File(_, Kind::Fbmem | Kind::Mouse | Kind::Kbd) => mode == OREAD,
+            Node::Shared(_) | Node::Link(Link::Notes) => mode == OREAD,
+            Node::Link(Link::Mouse | Link::Kbd) | Node::File(_, Kind::Consctl) => access == OWRITE,
+            _ => mode == OREAD || !node.is_dir(),
+        };
+        if !is_right {
             return Err(ERR_PERM);
         }
         if let Node::File(id, Kind::Fb) = node
@@ -427,6 +558,22 @@ impl<M: Memory> Server<M> {
                 self.given.retain(|&given| given != id);
             }
             self.writers.insert(id, fid);
+            self.desk.set_drawn(id, true)?;
+        }
+        if let Node::File(id, kind) = node
+            && let Some(source) = kind.source()
+        {
+            self.inputs.open(id, source)?;
+            if source == Source::Mouse {
+                self.hand.open_mouse(id, self.desk.window(id)?.area, &mut self.inputs);
+            }
+        }
+        match node {
+            Node::Shared(Shared::Ask(question)) => self.hand.open(question)?,
+            Node::Link(Link::Start) => self.hand.open_start()?,
+            Node::Link(Link::Notes) => self.consoles.open_notes()?,
+            Node::Link(Link::Mouse) => self.hand.start_mouse(),
+            _ => {}
         }
         self.fids.get_mut(&fid).ok_or(ERR_NOFID)?.mode = Some(mode);
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
@@ -439,15 +586,36 @@ impl<M: Memory> Server<M> {
             && self.writers.get(&id) == Some(&fid)
         {
             self.writers.remove(&id);
-            let _ = self.desk.set_double(id, false);
+            let _ = self.desk.set_double(id, false).and_then(|()| self.desk.set_drawn(id, false));
+        }
+        match closed.node {
+            _ if closed.mode.is_none() => {}
+            Node::File(id, kind) => {
+                if let Some(source) = kind.source() {
+                    self.inputs.close(id, source, put_read(out));
+                }
+                if matches!(kind, Kind::Cons | Kind::Consctl) {
+                    self.consoles.close(id, fid, &mut self.desk, out);
+                }
+            }
+            Node::Shared(Shared::Ask(question)) => self.hand.close(question, put_read(out)),
+            Node::Link(Link::Start) => self.hand.close_start(put_read(out)),
+            Node::Link(Link::Notes) => self.consoles.close_notes(out),
+            Node::Link(Link::Mouse) => {
+                self.hand.end_mouse(put_read(out));
+                self.point(Pointer { buttons: 0, ..self.inputs.pointer() }, out);
+                self.desk.set_cursor(None);
+            }
+            Node::Link(Link::Kbd) => self.inputs.release_keys(),
+            _ => {}
         }
         if let Some(id) = closed.owned
             && !self.fids.values().any(|other| other.owned == Some(id))
         {
             self.remove(id, out);
         }
-        let is_pace = |node| matches!(node, Node::Pace | Node::Frame);
-        if is_pace(closed.node) && !self.fids.values().any(|other| is_pace(other.node)) {
+        let has_frames = |node| matches!(node, Node::Links | Node::Link(Link::Frame));
+        if has_frames(closed.node) && !self.fids.values().any(|other| has_frames(other.node)) {
             self.is_over = true;
         }
         Ok(())
@@ -459,46 +627,69 @@ impl<M: Memory> Server<M> {
             let flip = self.flips.remove(at);
             put(flip.tag, &R::Write { count: flip.count }, out);
         }
+        self.inputs.remove(id, put_read(out));
+        self.hand.forget(id);
+        self.consoles.remove(id, out);
         let _ = self.desk.remove(id);
         self.writers.remove(&id);
         self.given.retain(|&given| given != id);
     }
 
-    /// Put up to `count` bytes of `fid` from `offset` on in `data`.
+    /// Put up to `count` bytes of `fid` from `offset` on in `data`, and return true, or have
+    /// the read, whose tag is `tag`, wait.
     fn read(
         &mut self,
+        tag: u16,
         fid: u32,
         offset: u64,
         count: usize,
         data: &mut Vec<u8>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let Fid { node, .. } = self.open_fid(fid, OWRITE)?;
-        let Node::File(id, kind) = node else {
-            return self.read_dir(fid, offset, count, data);
+        let (id, kind) = match node {
+            Node::File(id, kind) => (id, kind),
+            Node::Shared(Shared::Ask(question)) => {
+                return self.hand.read(question, tag, offset, count, data);
+            }
+            Node::Shared(Shared::Hidden) => {
+                data.extend_from_slice(part(&self.desk.hidden_list(), offset, count));
+                return Ok(true);
+            }
+            Node::Link(Link::Start) => return self.hand.read_start(tag).map(|()| false),
+            _ => return self.read_dir(fid, offset, count, data).map(|()| true),
         };
+        if let Some(source) = kind.source() {
+            if self.inputs.read(id, source, count, data)? {
+                return Ok(true);
+            }
+            self.inputs.wait(tag, id, source, count);
+            return Ok(false);
+        }
+        if kind == Kind::Cons && count > 0 {
+            self.consoles.read(id, tag, fid, count)?;
+            return Ok(false);
+        }
         let window = self.desk.window(id)?;
         if kind == Kind::Fb {
             let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(window.picture_len());
             data.resize(count.min(window.picture_len() - offset), 0);
             window.pictures.read(window.start() + offset, data);
-            return Ok(());
+            return Ok(true);
         }
         let text = self.text(id, kind)?;
         if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
             self.given.push(id);
         }
-        let text = text.as_bytes();
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(text.len());
-        data.extend_from_slice(&text[start..text.len().min(start.saturating_add(count))]);
-        Ok(())
+        data.extend_from_slice(part(&text, offset, count));
+        Ok(true)
     }
 
-    /// What the file `kind` of the window `id` says, for all but `fb`.
+    /// What the file `kind` of the window `id` says, for those that hold a text.
     fn text(&self, id: u32, kind: Kind) -> Result<String, &'static str> {
         let window = self.desk.window(id)?;
         let (width, height) = (window.area.width(), window.area.height());
         Ok(match kind {
-            Kind::Fb => String::new(),
+            Kind::Fb | Kind::Mouse | Kind::Kbd | Kind::Cons | Kind::Consctl => String::new(),
             Kind::Fbctl => {
                 format!("{width} {height} {} x8r8g8b8 {}\n", window.pitch(), window.start())
             }
@@ -509,7 +700,9 @@ impl<M: Memory> Server<M> {
             Kind::Label => format!("{}\n", window.label),
             Kind::Wctl => {
                 let state = if window.is_hidden { "hidden" } else { "visible" };
-                format!("{} {} {width} {height} {state}\n", window.area.left, window.area.top)
+                let current = if self.desk.current() == Some(id) { " current" } else { "" };
+                let Rect { left, top, .. } = window.area;
+                format!("{left} {top} {width} {height} {state}{current}\n")
             }
         })
     }
@@ -517,8 +710,19 @@ impl<M: Memory> Server<M> {
     /// Give `with` the record of `node`.
     fn stat<X>(&self, node: Node, with: impl FnOnce(&Record) -> X) -> Result<X, &'static str> {
         let (name, mode, length) = match node {
-            Node::Root | Node::Pace => ("/".into(), 0o555, 0),
-            Node::Frame => ("frame".into(), 0o600, 0),
+            Node::Root | Node::Links => ("/".into(), 0o555, 0),
+            Node::Link(link) => {
+                let (_, name, mode) = LINKS[link as usize];
+                (name.into(), mode, 0)
+            }
+            Node::Shared(Shared::Hidden) => {
+                ("hidden".into(), 0o444, self.desk.hidden_list().len() as u64)
+            }
+            Node::Shared(shared) => {
+                let (_, name) =
+                    SHARED.iter().find(|(known, _)| *known == shared).ok_or(ERR_NOENT)?;
+                ((*name).into(), 0o444, 0)
+            }
             Node::Window(id) => {
                 self.desk.window(id)?;
                 (format!("{id}"), 0o555, 0)
@@ -571,12 +775,13 @@ impl<M: Memory> Server<M> {
     /// The file number `index` of the directory `dir`.
     fn child(&self, dir: Node, index: usize) -> Result<Option<Node>, &'static str> {
         Ok(match dir {
+            Node::Root if index < SHARED.len() => Some(Node::Shared(SHARED[index].0)),
             Node::Root => {
                 let mut ids: Vec<_> = self.desk.windows().iter().map(|window| window.id).collect();
                 ids.sort_unstable();
-                ids.get(index).map(|&id| Node::Window(id))
+                ids.get(index - SHARED.len()).map(|&id| Node::Window(id))
             }
-            Node::Pace => (index == 0).then_some(Node::Frame),
+            Node::Links => LINKS.get(index).map(|&(link, ..)| Node::Link(link)),
             Node::Window(id) => {
                 self.desk.window(id)?;
                 KINDS.get(index).map(|&(kind, ..)| Node::File(id, kind))
@@ -596,12 +801,26 @@ impl<M: Memory> Server<M> {
         let Fid { node, .. } = self.open_fid(fid, OREAD)?;
         let count = data.len() as u32;
         let done = Ok(Some(R::Write { count }));
-        let Node::File(id, kind) = node else {
-            if data.trim_ascii_end() != b"shown" {
-                return Err(ERR_BADARG);
+        let (id, kind) = match node {
+            Node::File(id, kind) => (id, kind),
+            Node::Link(Link::Frame) if data.trim_ascii_end() == b"shown" => {
+                self.shown(out);
+                return done;
             }
-            self.shown(out);
-            return done;
+            Node::Link(Link::Mouse) => {
+                self.point(Pointer::parse(data)?, out);
+                return done;
+            }
+            Node::Link(Link::Kbd) => {
+                let type_key = |id, key| self.consoles.type_key(id, key, &mut self.desk);
+                self.inputs.press(data, type_key)?;
+                return done;
+            }
+            Node::Link(Link::Start) => {
+                self.hand.write_start(data)?;
+                return done;
+            }
+            _ => return Err(ERR_BADARG),
         };
         if kind == Kind::Fb {
             let offset = usize::try_from(offset).map_err(|_| ERR_BADARG)?;
@@ -610,6 +829,10 @@ impl<M: Memory> Server<M> {
                 return Err(ERR_BADARG);
             }
             return Ok(Some(R::Write { count: count as u32 }));
+        }
+        if kind == Kind::Cons {
+            let is_done = self.consoles.write(id, tag, data, &mut self.desk)?;
+            return Ok(is_done.then_some(R::Write { count }));
         }
         let text = core::str::from_utf8(data).map_err(|_| ERR_BADARG)?;
         let text = text.strip_suffix('\n').unwrap_or(text);
@@ -622,7 +845,8 @@ impl<M: Memory> Server<M> {
             }
             Kind::Label => self.desk.set_label(id, check_label(text)?)?,
             Kind::Wctl => self.window_control(id, text, out)?,
-            Kind::Fb | Kind::Fbmem => return Err(ERR_PERM),
+            Kind::Consctl => self.consoles.control(id, fid, text, &mut self.desk)?,
+            Kind::Fb | Kind::Fbmem | Kind::Mouse | Kind::Kbd | Kind::Cons => return Err(ERR_PERM),
         }
         done
     }
@@ -657,6 +881,56 @@ impl<M: Memory> Server<M> {
         Ok(true)
     }
 
+    /// Make a popup of the size of `area` for the press `press`, which has the mouse from now on.
+    fn make_popup(
+        &mut self,
+        area: Option<Rect>,
+        label: &str,
+        press: Option<u32>,
+    ) -> Result<u32, &'static str> {
+        let screen = self.desk.screen();
+        let place = self.hand.press_place(press)?.or(self.desk.cursor());
+        let place = place.unwrap_or((screen.right / 2, screen.bottom / 2));
+        let size = area.map(|area| (area.width(), area.height()));
+        let id = self.desk.make_popup(size, place, label)?;
+        self.hand.start_popup(id, &mut self.inputs);
+        Ok(id)
+    }
+
+    /// The machine's mouse is as `now` says.  A press of the left button makes the window
+    /// under it the current one and the highest.  If it was another before, no window is
+    /// told of the press.  The wheel moves the text of the window that has the mouse, unless a
+    /// program there reads it.  While the mouse is a popup's, or is used for a script, a
+    /// question or a border, no text moves.
+    fn point(&mut self, now: Pointer, out: &mut Vec<u8>) {
+        let screen = self.desk.screen();
+        let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
+        let now = Pointer { x, y, ..now };
+        self.desk.set_cursor(Some((x, y)));
+        match self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out)) {
+            Rest::Windows => {}
+            Rest::Nothing => return,
+            Rest::Remove(id) => {
+                let _ = self.window_control(id, "delete", out);
+                return;
+            }
+        }
+        let hit = self.desk.window_at(x, y);
+        let is_its =
+            |window: &&Window<_>| self.desk.current() == Some(window.id) && window.area.has(x, y);
+        let holder = hit.filter(is_its).map(|window| window.id);
+        let is_press = self.inputs.pointer().held() == 0 && now.held() & LEFT != 0;
+        let raised = hit.filter(|_| is_press).map(|window| window.id);
+        let area = |id| self.desk.window(id).ok().map(|window| window.area);
+        self.inputs.point(now, holder, area);
+        if let Some(id) = self.inputs.unread_mouse() {
+            let _ = self.desk.scroll(id, (now.turn() * TURN) as isize);
+        }
+        if let Some(id) = raised {
+            let _ = self.desk.restack(id, true).and_then(|()| self.desk.set_current(id));
+        }
+    }
+
     /// Do what `message` to `wctl` asks.
     fn window_control(
         &mut self,
@@ -664,6 +938,9 @@ impl<M: Memory> Server<M> {
         message: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), &'static str> {
+        if self.desk.window(id)?.is_popup && message.trim() != "delete" {
+            return Err(ERR_PERM);
+        }
         let mut words = message.split_ascii_whitespace();
         let command = words.next().unwrap_or("");
         let numbers: Result<Vec<i32>, _> = words.map(str::parse).collect();
@@ -671,10 +948,16 @@ impl<M: Memory> Server<M> {
             ("move", &[x, y]) => self.desk.move_to(id, x, y),
             ("top", []) => self.desk.restack(id, true),
             ("bottom", []) => self.desk.restack(id, false),
-            ("hide", []) => self.desk.set_hidden(id, true),
+            ("current", []) => self.desk.set_current(id),
+            ("hide", []) => {
+                self.inputs.take_mouse(id);
+                self.hand.forget(id);
+                self.desk.set_hidden(id, true)
+            }
             ("unhide", []) => self.desk.set_hidden(id, false),
             ("delete", []) => {
                 self.desk.window(id)?;
+                self.consoles.send(id, Note::Hangup);
                 self.remove(id, out);
                 Ok(())
             }
@@ -714,7 +997,7 @@ impl Record {
 }
 
 /// Add the message `reply` to `out`.
-fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
+pub(crate) fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
     let start = out.len();
     out.resize(start + MSIZE, 0);
     let len = reply
@@ -723,9 +1006,25 @@ fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
     out.truncate(start + len.unwrap_or(0));
 }
 
-/// The place and the label in the options of a new window.
-fn parse_options(mut options: &str) -> Result<(Option<Rect>, &str), &'static str> {
-    let (mut area, mut label) = (None, "window");
+/// What adds the reply to a read that waited to `out`.
+fn put_read(out: &mut Vec<u8>) -> impl FnMut(Reply) {
+    |(tag, result)| match result {
+        Ok(data) => put(tag, &R::Read { data }, out),
+        Err(name) => put(tag, &R::Error { name }, out),
+    }
+}
+
+/// What is asked of a new window.  A popup has only its size from `area`, and may be for the
+/// press with the number `press`.
+struct Options<'a> {
+    area: Option<Rect>,
+    label: &'a str,
+    is_popup: bool,
+    press: Option<u32>,
+}
+
+fn parse_options(mut options: &str) -> Result<Options<'_>, &'static str> {
+    let (mut area, mut label, mut is_popup, mut press) = (None, "window", false, None);
     loop {
         options = options.trim();
         match options.split_once(' ') {
@@ -738,8 +1037,15 @@ fn parse_options(mut options: &str) -> Result<(Option<Rect>, &str), &'static str
                 label = check_label(rest.trim())?;
                 options = "";
             }
-            None if options == "-l" => return Ok((area, "")),
-            _ if options.is_empty() => return Ok((area, label)),
+            Some(("-p", rest)) => {
+                let (number, after) = rest.split_once(' ').unwrap_or((rest, ""));
+                press = Some(number.parse().map_err(|_| ERR_BADARG)?);
+                options = after;
+            }
+            Some(("-m", rest)) => (is_popup, options) = (true, rest),
+            None if options == "-m" => (is_popup, options) = (true, ""),
+            None if options == "-l" => return Ok(Options { area, label: "", is_popup, press }),
+            _ if options.is_empty() => return Ok(Options { area, label, is_popup, press }),
             _ => return Err(ERR_SPEC),
         }
     }

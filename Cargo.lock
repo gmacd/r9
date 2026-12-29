@@ -22,6 +22,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "acme"
+version = "0.1.0"
+dependencies = [
+ "command",
+ "edittext",
+ "font",
+ "input",
+ "ninep",
+ "sam",
+]
+
+[[package]]
 name = "anstream"
 version = "0.6.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -183,6 +195,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "edittext"
+version = "0.1.0"
+dependencies = [
+ "regexp",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -228,6 +247,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "input"
+version = "0.1.0"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -239,6 +262,14 @@ version = "0.1.0"
 dependencies = [
  "fileserver",
  "ninep",
+]
+
+[[package]]
+name = "menu"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
 ]
 
 [[package]]
@@ -277,6 +308,7 @@ name = "port"
 version = "0.1.0"
 dependencies = [
  "disktable",
+ "input",
  "ninep",
  "usb",
 ]
@@ -320,6 +352,14 @@ name = "rustversion"
 version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+
+[[package]]
+name = "sam"
+version = "0.1.0"
+dependencies = [
+ "edittext",
+ "regexp",
+]
 
 [[package]]
 name = "sbi-rt"
@@ -581,7 +621,9 @@ name = "winfs"
 version = "0.1.0"
 dependencies = [
  "font",
+ "input",
  "ninep",
+ "wintext",
 ]
 
 [[package]]
@@ -589,6 +631,14 @@ name = "winnow"
 version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21a0236b59786fed61e2a80582dd500fe61f18b5dca67a4a067d0bc9039339cf"
+
+[[package]]
+name = "wintext"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "input",
+]
 
 [[package]]
 name = "x86_64"

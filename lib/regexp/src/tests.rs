@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use alloc::boxed::Box;
 use alloc::format;
@@ -833,6 +835,19 @@ impl Tree {
         }
     }
 
+    /// The match that ends last at `end` or before it, and the longest of those.
+    fn find_before(&self, text: &[u8], end: usize) -> Option<Range<usize>> {
+        let mut best: Option<Range<usize>> = None;
+        for start in (0..=end).rev() {
+            self.each_way(text, start, &mut [UNSET; SLOTS], &mut |found, _| {
+                if found <= end && best.as_ref().is_none_or(|best| best.end <= found) {
+                    best = Some(start..found);
+                }
+            });
+        }
+        best
+    }
+
     /// The leftmost match, the longest there, and the preferred way to it.
     fn find(&self, text: &[u8]) -> Option<Match> {
         (0..=text.len()).find_map(|start| {
@@ -874,4 +889,214 @@ fn random_patterns_match_as_trying_every_way_does() {
     }
     assert!(matched > rounds / 4 && matched < rounds, "{matched}");
     assert!(compared > rounds / 4, "{compared}");
+}
+
+#[test]
+fn backward_searches_match_as_trying_every_way_does() {
+    let mut random = Random(3);
+    let mut matched = 0;
+    let rounds = if cfg!(miri) { 200 } else { 100_000 };
+    for _ in 0..rounds {
+        let mut tree = Tree::random(&mut random, 4);
+        let mut pattern = String::new();
+        tree.write(&mut 0, &mut pattern);
+        let regexp = Backward::new(&pattern).expect("a right pattern");
+        let text = random.bytes(b"aabbcc\n", 6);
+        let end = random.below(text.len() + 1);
+        let found = regexp.find_before(&text, end);
+        for range in (1..=MAX_GROUPS).filter_map(|n| found?.group(n)) {
+            assert!(range.start <= range.end && range.end <= end);
+        }
+        let expected = tree.find_before(&text, end);
+        let shown = String::from_utf8_lossy(&text);
+        assert_eq!(found.map(|found| found.range()), expected, "{pattern} on {shown:?} to {end}");
+        matched += usize::from(expected.is_some());
+    }
+    assert!(matched > rounds / 4 && matched < rounds, "{matched}");
+}
+
+#[test]
+fn a_backward_search_finds_what_ends_last() {
+    let text = "ab aab\nb é b".as_bytes();
+    for (pattern, end, want) in [
+        ("a*b", 13, Some(12..13)),
+        ("a*b", 12, Some(7..8)),
+        ("a*b", 7, Some(3..6)),
+        ("a+b", 13, Some(3..6)),
+        ("^b", 13, Some(7..8)),
+        ("b$", 13, Some(12..13)),
+        ("b$", 12, Some(5..6)),
+        ("^", 13, Some(7..7)),
+        ("b\\nb", 13, Some(5..8)),
+        ("é", 13, Some(9..11)),
+        ("é|b.", 11, Some(9..11)),
+        ("x", 13, None),
+        ("b", 14, None),
+    ] {
+        let found = Backward::new(pattern).unwrap().find_before(text, end);
+        assert_eq!(found.map(|found| found.range()), want, "{pattern} to {end}");
+    }
+    let found = Backward::new("(a+)(b)").unwrap().find_before(text, 13).unwrap();
+    assert_eq!((found.group(1), found.group(2)), (Some(3..5), Some(5..6)));
+}
+
+/// Read from its end, a text has the same characters as from its start.
+#[test]
+fn characters_are_the_same_from_both_ends() {
+    let mut random = Random(4);
+    for _ in 0..if cfg!(miri) { 300 } else { 100_000 } {
+        let text = random.bytes(b"a\n\xc3\xa9\xe2\x82\xac\xf0\x9d\x84\x9e\xff\x80", 10);
+        let (mut forward, mut at) = (Vec::new(), 0);
+        while let Some((rune, len)) = decode(&text[at..]) {
+            forward.push((rune, len));
+            at += len;
+        }
+        let mut backward = Vec::new();
+        while let Some((rune, len)) = rune::decode_last(&text[..at]) {
+            backward.insert(0, (rune, len));
+            at -= len;
+        }
+        assert_eq!(backward, forward, "{text:x?}");
+    }
+}
+
+/// What is passed over fast has no match, whatever is in the text and wherever the search
+/// starts, also when there are more states than are kept.
+#[test]
+fn passing_over_text_changes_no_match() {
+    let mut random = Random(5);
+    let bytes = "ab\n\0é€\u{10ffff}\u{e8}".as_bytes();
+    let many = "(a|b|é)*a".to_string() + &"(a|b|[^a])".repeat(8);
+    let mut found = 0;
+    for round in 0..if cfg!(miri) { 200 } else { 60_000 } {
+        let mut pattern = random.bytes(b"ab.\n*+?[]()|\\^$-\xc3\xa9\xff", 9);
+        if round % 50 == 0 {
+            pattern = many.clone().into_bytes();
+        }
+        let most = if round % 50 == 0 { 300 } else { 20 };
+        let mut text = random.bytes(bytes, most);
+        text.extend_from_slice(&random.bytes(b"ab\xff\xa9", 5));
+        let mut starts: Vec<_> = (0..=text.len()).collect();
+        let mut at = 0;
+        starts.retain(|&start| {
+            while at < start {
+                at += decode(&text[at..]).unwrap().1;
+            }
+            at == start
+        });
+        let start = starts[random.below(starts.len())];
+        let (Ok(forward), Ok(backward)) = (Regexp::new(&pattern), Backward::new(&pattern)) else {
+            continue;
+        };
+        for regexp in [&forward, &backward.0] {
+            let slow = regexp
+                .machine
+                .borrow_mut()
+                .run(&regexp.program, &text, start, &mut { u64::MAX })
+                .unwrap();
+            assert_eq!(regexp.find_at(&text, start), slow, "{pattern:?} on {text:?} from {start}");
+            found += usize::from(slow.is_some());
+        }
+    }
+    assert!(found > 100, "{found}");
+}
+
+/// A match in a part of a text is as if each way were tried that ends in it, with the lines of
+/// the whole text.
+#[test]
+fn a_search_in_a_part_sees_what_is_around_it() {
+    let mut random = Random(6);
+    let (mut matched, mut cut) = (0, 0);
+    for _ in 0..if cfg!(miri) { 200 } else { 100_000 } {
+        let mut tree = Tree::random(&mut random, 3);
+        let mut pattern = String::new();
+        tree.write(&mut 0, &mut pattern);
+        let regexp = Regexp::new(&pattern).expect("a right pattern");
+        let text = random.bytes(b"aabbc\n", 8);
+        for _ in 0..3 {
+            let [a, b] = [(); 2].map(|()| random.below(text.len() + 1));
+            let part = a.min(b)..a.max(b);
+            let want = part.clone().chain([part.end]).find_map(|start| {
+                let mut best = None;
+                tree.each_way(&text, start, &mut [UNSET; SLOTS], &mut |end, _| {
+                    best = best.max(Some(end).filter(|&end| end <= part.end));
+                });
+                best.map(|end| start..end)
+            });
+            let found = regexp.find_in(&text, part.clone(), &mut { u64::MAX }).unwrap();
+            let shown = String::from_utf8_lossy(&text);
+            assert_eq!(
+                found.map(|found| found.range()),
+                want,
+                "{pattern} on {shown:?} in {part:?}"
+            );
+            matched += usize::from(want.is_some());
+            cut += usize::from(
+                pattern.contains('$') && text.get(part.end).is_some_and(|&b| b != b'\n'),
+            );
+        }
+    }
+    assert!(cfg!(miri) || matched > 50_000 && cut > 10_000, "{matched} {cut}");
+}
+
+/// A search does the same within enough work, takes what it did from that, and fails with less.
+/// The first one costs more, as it finds out what follows each state.
+#[test]
+fn a_search_has_only_the_work_it_is_given() {
+    let text = "ab ".repeat(100) + "abc";
+    let large = "(a|b)?".repeat(80) + "c";
+    for pattern in ["c", "(a|b)+c", large.as_str(), "x*"] {
+        let (forward, backward) = (Regexp::new(pattern).unwrap(), Backward::new(pattern).unwrap());
+        forward.find(text.as_bytes());
+        let mut left = u64::MAX;
+        let found = forward.find_within(text.as_bytes(), 0, &mut left).unwrap();
+        assert_eq!(found, forward.find(text.as_bytes()));
+        let cost = u64::MAX - left;
+        let mut work = cost;
+        assert_eq!(forward.find_within(text.as_bytes(), 0, &mut work), Ok(found));
+        assert_eq!(work, 0);
+        let within = forward.find_within(text.as_bytes(), 0, &mut { cost - 1 });
+        assert_eq!(within, Err(Error::TooSlow), "{pattern}");
+        assert_eq!(backward.find_within(text.as_bytes(), 0, &mut 0), Err(Error::TooSlow));
+        assert_eq!(forward.find(text.as_bytes()), found);
+    }
+}
+
+/// What follows a state is forgotten with it when there are more than the table has room for.
+#[test]
+fn a_full_table_is_begun_again() {
+    let mut random = Random(6);
+    let pattern = "(a|b)*a".to_string() + &"(a|b)".repeat(8) + "c";
+    let regexp = Regexp::new(pattern).unwrap();
+    let mut found = 0;
+    let rounds = if cfg!(miri) { 3 } else { 300 };
+    for _ in 0..rounds {
+        let mut text = random.bytes(b"ab", 2000);
+        for _ in 0..random.below(4) {
+            text.push(b'c');
+            text.extend_from_slice(&random.bytes(b"ab", 200));
+        }
+        let slow =
+            regexp.machine.borrow_mut().run(&regexp.program, &text, 0, &mut { u64::MAX }).unwrap();
+        assert_eq!(regexp.find(&text), slow);
+        found += usize::from(slow.is_some());
+    }
+    assert!(cfg!(miri) || (found > 0 && found < rounds), "{found}");
+}
+
+#[test]
+#[ignore = "measures, in a release build"]
+fn speed() {
+    let line = "The quick brown fox jumps over the lazy d\u{f6}g (once), and\n";
+    let text = line.repeat(10_000_000 / line.len()).into_bytes();
+    let many = "(a|b| )*o".to_string() + &"[a-z ]".repeat(9) + "Z";
+    for pattern in ["dodo", "[a-z]+ing", ".*dodo.*", "(fox|dog)s", "^$", "ö.*Z", &many] {
+        let (forward, backward) = (Regexp::new(pattern).unwrap(), Backward::new(pattern).unwrap());
+        let start = std::time::Instant::now();
+        assert!(forward.find(&text).is_none_or(|found| found.start() == text.len()));
+        let middle = start.elapsed();
+        assert!(backward.find_before(&text, text.len() - 1).is_none());
+        let shown = &pattern[..pattern.len().min(20)];
+        std::println!("{shown}: {middle:?}, backward {:?}", start.elapsed() - middle);
+    }
 }

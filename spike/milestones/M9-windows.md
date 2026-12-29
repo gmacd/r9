@@ -27,7 +27,23 @@ knows about windows.
 | Spec | Tree |
 |---|---|
 | none | a directory for each window, by number, for a control program or a script. Mounted on `/mnt`, the third window is moved by `echo move 100 100 >/mnt/3/wctl` |
-| `new [-r x y width height] [-l label]` | makes a window, and shows its directory |
+| `new [-m] [-p press] [-r x y width height] [-l label]` | makes a window, and shows its directory. With `-m` it is a popup, for a menu: see below |
+
+Beside the windows' directories the first has four files:
+
+| File | A read gives |
+|---|---|
+| `sweep` | `x y width height` of the rectangle that the user draws with the right button, once that is done |
+| `pick` | the number of the window that the user clicks with the right button |
+| `drag` | the number of the window that the user moves with the right button, which goes down on any part of it, once that is done |
+| `hidden` | the number and the label of each hidden window, on a line |
+
+- `sweep`, `pick` and `drag` have one reader each. An open gives one answer, and then the end of the file. Another button gives up: the answer is empty.
+- A **popup** has no border, is above all others and all on the screen, and has the mouse until it goes, but never the keys. Its middle is where the press was
+  that it is for, or where the mouse is. Of `-r` only the size counts. There is one at a time. Its `wctl` takes only `delete`. A press beside it removes it and, as `delete`, sends `hangup` to its program. Its text is never shown, and until the program's first `flip` or write to `fb`
+  nothing of it is on the screen, though it has the mouse. When the program closes `fb` it is not seen either.
+- `-p` is the number of the press that a popup is for, which the script has in the variable `wsyspress`. `window -m` passes it on. While a press is kept for a popup, one
+  with another number is refused, and one without a number takes the press. A popup is also refused while a question waits that dropped its press.
 
 A window's directory:
 
@@ -37,7 +53,10 @@ A window's directory:
 | `fbctl` | `width height pitch x8r8g8b8 start` | `double`, `flip`, `flip x y width height` |
 | `fbmem` | the path of a segment with both pictures | |
 | `label` | the title | sets it |
-| `wctl` | `x y width height visible` or `hidden` | `move x y`, `top`, `bottom`, `hide`, `unhide`, `delete` |
+| `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete` |
+| `mouse`, `kbd` | as the kernel's, for this window (T13) | |
+| `cons` | what is typed while nobody has `kbd` open (T14) | adds to the window's text |
+| `consctl` | | `rawon`, `rawoff`, `notegroup pid` |
 
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.
@@ -69,7 +88,7 @@ half a drawing.
 - The **server** answers 9P and composes. It is one loop, with no locks.
 - The **shower** flips. It is a client of the server like any other, with a file
   `frame` that only it can open. A read of `frame` is answered when the hidden buffer
-  holds something new. That file is the tree of a spec of its own, `frame`. It then
+  holds something new. That file is in the tree of a spec of its own, `private`, with those that input comes by (T13). It then
   writes `flip` to the real `fbctl`, writes `shown` to `frame`, sleeps about 4 ms, and
   reads again.
 

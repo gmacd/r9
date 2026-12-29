@@ -9,6 +9,10 @@ const LONG_MS: u64 = 60 * 60 * 1000;
 /// The type of a 9P message that asks for a read.
 const TREAD: u8 = 116;
 
+/// The processes that read a file of the held server at once: more than 32, which was once the
+/// most that a mount had unanswered, and few enough for the process table.
+const READERS: usize = 34;
+
 /// The bytes the files of the held server may take.
 const BUDGET: usize = 1024 * 1024;
 
@@ -161,9 +165,31 @@ fn check_held() {
         libr9::println!("interrupt: held {name} ok");
     }
 
+    check_many_held(file, held);
+
     expect(libr9::close(file) && libr9::close(held), "a close failed");
     expect(libr9::unmount(None, "/mnt"), "a held server was not unmounted");
     let mut buf = [0; AWAIT_BUF_LEN];
     let msg = libr9::await_child(&mut buf);
     expect(msg.is_some_and(|msg| exited_with(msg, "served")), "a held server did not end");
+}
+
+/// Many children read `file` of the held server at once, which says so for each through
+/// `held`.  The server still answers what else it is asked, and every child can be killed.
+fn check_many_held(file: u64, held: u64) {
+    let readers = [(); READERS].map(|_| {
+        let pid = child(0, || {
+            let _ = libr9::pread(file, &mut [0; 8], 0);
+        });
+        expect(libr9::read(held, &mut [0]) == Some(1), "a server did not hear of a read");
+        pid
+    });
+    let goes_on = || {
+        let other = libr9::open("/mnt/note", libr9::OWRITE).unwrap_or(BAD_FD);
+        libr9::write_all(other, b"another") && libr9::close(other)
+    };
+    expect(goes_on(), "a server with many reads did not go on");
+    readers.into_iter().for_each(kill_asleep);
+    expect(goes_on(), "a server did not go on after many kills");
+    libr9::println!("interrupt: many held ok");
 }
