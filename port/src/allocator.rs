@@ -419,18 +419,18 @@ impl QuickFit {
     }
 
     /// Unlinks the first node matching the given predicate from
-    /// the given list, if it exists, returning the node, or
-    /// None, and the list head.  The list head will be None if
-    /// the list is empty.
+    /// the list that starts at `head`, if it exists, returning the
+    /// node, or None, and the head of the list that is left.
     fn unlink<F>(
-        mut list: Option<NonNull<Header>>,
+        mut head: Option<NonNull<Header>>,
         predicate: F,
     ) -> (Option<NonNull<Header>>, Option<NonNull<Header>>)
     where
         F: Fn(&Header) -> bool,
     {
         let mut prev: Option<NonNull<Header>> = None;
-        while let Some(mut node) = list {
+        let mut at = head;
+        while let Some(mut node) = at {
             let node = unsafe { node.as_mut() };
             if predicate(node) {
                 let next = node.next.take();
@@ -438,14 +438,14 @@ impl QuickFit {
                     let prev = unsafe { prev.as_mut() };
                     prev.next = next;
                 } else {
-                    list = next;
+                    head = next;
                 }
-                return (NonNull::new(node), list);
+                return (NonNull::new(node), head);
             }
             prev = NonNull::new(node);
-            list = node.next;
+            at = node.next;
         }
-        (None, list)
+        (None, head)
     }
 
     /// Splits the list into it's first element and tail and
@@ -652,6 +652,32 @@ mod tests {
         assert!(!p.is_null());
         q.free(p, layout);
         assert_eq!(q.malloc(layout), p);
+    }
+
+    /// A block found behind another in the misc list is given out once, and the other stays.
+    #[test]
+    fn a_misc_block_behind_another_is_given_out_once() {
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let [small, large] = [17_000, 20_000].map(|n| Layout::from_size_align(n, 64).unwrap());
+        let (first, second) = (q.malloc(small), q.malloc(large));
+        q.free(second, large);
+        q.free(first, small);
+        assert_eq!(q.malloc(large), second);
+        assert_ne!(q.malloc(large), second);
+        assert_eq!(q.malloc(small), first);
+    }
+
+    /// A request that no block of the misc list has room for leaves them all there.
+    #[test]
+    fn a_misc_block_too_small_for_a_request_stays() {
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let [small, large] = [17_000, 20_000].map(|n| Layout::from_size_align(n, 64).unwrap());
+        let first = q.malloc(small);
+        q.free(first, small);
+        assert_ne!(q.malloc(large), first);
+        assert_eq!(q.malloc(small), first);
     }
 
     #[test]
