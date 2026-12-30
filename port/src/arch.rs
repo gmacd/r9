@@ -544,8 +544,8 @@ std::thread_local! {
     static TEST_FAULT: Cell<(usize, usize, Owned)> = const { Cell::new((0, 0, Owned::Yes)) };
 }
 
-/// Have the next `count` copies over the user address `addr` fault there, and [`own_page`] give
-/// `owned` meanwhile.
+/// Have the next `count` copies over the user address `addr` fault there.  Until the last of them
+/// [`own_page`] gives `owned` for it.
 #[cfg(test)]
 pub(crate) fn test_fault(addr: usize, count: usize, owned: Owned) {
     TEST_FAULT.set((addr, count, owned));

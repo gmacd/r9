@@ -728,11 +728,11 @@ fn selftest_unmap(space: AddrSpace, va: usize) {
 
 /// Check the copies of user memory with the first two pages of `space`, from `va` up: that each
 /// length moves its bytes and no others, and that a page that is unmapped, or not to be written yet,
-/// or the kernel's, ends a copy where it starts.  The pages are as they were after it, but the second
+/// or the kernel's, ends a copy where it starts, whichever access of a step comes to it first.  The pages are as they were after it, but the second
 /// is a new one.
 fn selftest_user_copy(space: AddrSpace, va: usize) {
     use port::arch::{Copied, user_copy_in, user_copy_out};
-    const LEN: usize = 200;
+    const LEN: usize = 205;
     let next = va + PAGE_SIZE_4K;
     let status = port::arch::splhi();
     port::arch::aspace_switch(space);
@@ -761,20 +761,22 @@ fn selftest_user_copy(space: AddrSpace, va: usize) {
         assert!(is_right, "copy: self-test failed: {copied:?}, not {before} bytes to {fault:#x}");
     };
     let mut buf = [0; LEN];
-    let own = selftest_kernel_byte();
-    ends_at(user_copy_in(own, &mut buf), 0, own);
-    ends_at(user_copy_out(own, &source), 0, own);
+    let own = selftest_kernel_bytes();
+    for len in [1, 8, LEN] {
+        ends_at(user_copy_in(own, &mut buf[..len]), 0, own);
+        ends_at(user_copy_out(own, &source[..len]), 0, own);
+    }
     let slot = user_leaf_entry_slot(next).expect("copy: self-test failed: no page");
     let entry = *slot;
     vm::change_permission(slot, entry.for_many());
     vm::invalidate_user_pages(core::iter::once(next));
-    for before in [0, 1, 7, 8, 64, 100] {
+    for before in 0..LEN {
         ends_at(user_copy_out(next - before, &source), before, next);
     }
     assert!(is_all(user_copy_in(next, &mut buf), LEN), "copy: self-test failed: a read");
     let unmapped = port::arch::aspace_unmap(space, next, PAGE_SIZE_4K);
     assert!(unmapped, "copy: self-test failed: cannot unmap a page");
-    for before in [0, 1, 7, 8, 64, 100] {
+    for before in 0..LEN {
         ends_at(user_copy_in(next - before, &mut buf), before, next);
         ends_at(user_copy_out(next - before, &source), before, next);
     }
@@ -785,10 +787,10 @@ fn selftest_user_copy(space: AddrSpace, va: usize) {
     port::arch::splx(status);
 }
 
-/// The address of a byte that the kernel may read and write, and no program.
-fn selftest_kernel_byte() -> usize {
-    static BYTE: AtomicU64 = AtomicU64::new(0);
-    BYTE.as_ptr().addr()
+/// The address of memory that the kernel may read and write, and no program.
+fn selftest_kernel_bytes() -> usize {
+    static BYTES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+    BYTES[0].as_ptr().addr()
 }
 
 /// Check that the first page of `space`, at `va`, and the start of the next can be read while no
