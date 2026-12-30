@@ -115,7 +115,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 - Kept places are counted from the start of the table. So the owner has these places in all, not as many that are free, and where the owner's own entries fill the first ones a user gets none.
 - Who may open a posted name can post its Chan under a name of their own once the first name is gone, and `ns` then says that one. So a name that is open to others, as the disk's will be, must never be removed.
 - Names and segments outlive their makers. The end of a login must remove what isn't the host's: T9.
-- T3: `/proc` as in section 3. Every file there but `status`, `args`, `ns`, `crash` and `broken` is checked at each read and write as at the open. That holds for `text` and `mem` too until an open `mem` keeps the memory of its moment, which needs M18's counted `Space`; then `mem` is checked at the open only.
+- T3: `/proc` as in section 3. Every file there but `status`, `args`, `ns`, `crash` and `broken` is checked at each read and write as at the open. That holds for `text` and `mem` too. An open `mem` is of the memory of its moment besides, by M18: after an exec it fails.
 - T3: `notegroup N` in `consctl` is refused for a process whose `note` the writer may not open, but for the writer itself. The window system's own `consctl` doesn't ask yet: T8.
 - T3: `crash` and `broken` are checked at the open only, so `login` must close them: T9.
 - T3: nobody looks at the user again after a wait for a stop. A change of user ends the wait with `permission denied`, and one that comes after the process is still tells nothing but that it was.

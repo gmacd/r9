@@ -104,7 +104,17 @@ fn who_shares_a_group_stays_who_they_are() {
         assert_eq!((user_of(a), note::group(a)), ("r9".into(), group));
         regroup(RFFDG | RFNAMEG | RFENVG).expect("there is memory");
     }
+    let lend = |space| {
+        with_table(|table| {
+            let b = table.slot_of(b).expect("it lives");
+            core::mem::replace(&mut table.procs[b].space, space)
+        })
+    };
+    let of_a = with_table(|table| table.procs[table.slot_of(a).expect("it lives")].space.clone());
+    let own = lend(of_a);
     switch_to(a);
+    assert_eq!(become_user(user(NOBODY)), Err(ERR_SHARED));
+    drop(lend(own));
     assert_eq!(become_user(user(NOBODY)), Ok(()));
     assert_eq!((user_of(a), user_of(b)), (NOBODY.into(), "r9".into()));
     reset_for_test();

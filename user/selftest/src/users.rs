@@ -13,7 +13,7 @@ use super::windows::wait_quietly;
 const ERR_PERM: &str = "permission denied";
 
 /// The error for a process that shares a group.
-const ERR_SHARED: &str = "files, name space or environment are shared";
+const ERR_SHARED: &str = "files, name space, environment or memory are shared";
 
 /// What a process has for itself that changes its user.
 const OWN: u64 = RFFDG | RFNAMEG | RFENVG;

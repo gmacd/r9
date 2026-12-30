@@ -20,7 +20,7 @@ const KEEPER: &str = "adm";
 pub const ERR_BADUSER: &str = "bad user name";
 
 /// The error string for a change of user by a process that shares a group with another.
-pub const ERR_SHARED: &str = "files, name space or environment are shared";
+pub const ERR_SHARED: &str = "files, name space, environment or memory are shared";
 
 /// The name of a user: 1 to [`USER_LEN`] bytes, which are letters, digits, `_`, `.` or characters
 /// beyond ASCII but for controls and white space, with no `.` first.
@@ -159,8 +159,8 @@ pub(super) fn may_control(table: &Table, sender: usize, idx: usize) -> bool {
 
 /// Have the running process belong to `user` from now on, in a new note group, and forget what
 /// debuggers want of it.  Only the host's owner may become another than [`NOBODY`].  A process that shares
-/// its open files, its name space or its environment with another may not: what one of them opens,
-/// binds or sets would be the other's.
+/// its open files, its name space, its environment or its memory with another may not: what one of
+/// them opens, binds, sets or writes would be the other's.
 pub fn become_user(user: User) -> crate::Result<()> {
     let me = up().expect("become_user: no process runs");
     with_table(|table| {
@@ -173,6 +173,7 @@ pub fn become_user(user: User) -> crate::Result<()> {
             is_same(&own.fdg, &other.fdg)
                 || is_same(&own.ns, &other.ns)
                 || is_same(&own.env, &other.env)
+                || is_same(&own.space, &other.space)
         };
         if table.procs.iter().any(|other| other.pid != me && shares(other)) {
             return Err(ERR_SHARED);
