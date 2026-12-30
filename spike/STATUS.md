@@ -14,17 +14,16 @@ Updated: 2026-12-30
 | M14, Doom | done |
 | M15, the SD card image | all code is merged, T4 (loss of power) too. Writing to the card was only tried in QEMU; T5, its speed, needs the board |
 | M16, Bluetooth | an outline. It needs the board from its first step |
-| M17, debugging | in work. Merged: T1 to T4 and T11, so `stack` shows a crash with names. T5, T6, T7 and T12 are reviewed and go through one stress run together, on `spike/m17-t7-broken` |
+| M17, debugging | in work. Merged: T1 to T7, T11 and T12. T8 and T9, writes and the debugger `db`, are reviewed on `spike/m17-t9-step` and wait for their stress. Left: T10 (`ratrace`), T13 (lines in stacks) |
 | M18, shared memory | planned and decided; after M17 |
-| M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar` and `time` with user and system times are in review |
+| M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar`, `dircp` and `time` with user and system times too. `bc`, `fmt`, `file` and `ns` are reviewed and come next |
 | M20, users; M21, the plumber | outlines; after M18 |
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
 
 ## Waiting for Graham
 
 - The board: the desktop, `acme`, writing to the card, sound after a restart from Raspberry Pi OS (S-65), and the
-  Ethernet after a network boot (S-69). One list for one sitting is `checkpoints/next-board-session.md` on
-  `spike/board-session`; it can be used once that is merged, with M17-T5 and T6.
+  Ethernet after a network boot (S-69). One list for one sitting is `checkpoints/next-board-session.md`, ready to be used.
 - A choice: whether a window goes when its program has ended and one with `&` goes on (S-67).
 - A choice, once it is timed on the board: records of calls in all functions, or only in those that call others (decision 67).
 
