@@ -72,6 +72,7 @@ mod env;
 mod error;
 mod file;
 mod input;
+mod newfile;
 pub mod note;
 mod one_thread;
 mod output;
@@ -93,6 +94,7 @@ pub use file::{
     path_remove, path_replace, path_stat, path_unmount, path_wstat,
 };
 pub use input::{Input, each_input};
+pub use newfile::{NewFile, remove_unfinished, replace_file};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;

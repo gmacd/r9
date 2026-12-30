@@ -65,7 +65,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-31 | Left in the disk's file server: a file that is no disk can be served twice | open |
 | S-32 | A failed write to diskfs can change a file and not its version, which shared text relies on | done (M7-T7) |
 | S-34 | A raspi4b boot stops at a typed key, once in 40 boots | done: the keys were read by a grep |
-| S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | fixed on `spike/s35-heap` |
+| S-35 | Freed heap memory keeps its size for good: a heap once filled with one size has none for others | done |
 | S-36 | The preempt self-test timed out on a loaded host | done (M8-T7) |
 | S-37 | Each interrupt from user mode takes the lock of the process table | open |
 | S-60 | Stop the shell on the serial console, once the desktop can do without | after M9 |
@@ -79,3 +79,6 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | open, after M9-T18 |
 | S-69 | RP1's Ethernet may still receive into memory after a network boot | open, needs the board |
 | S-80 | `kill name \| rc` stops at the first process that has already ended | done |
+| S-90 | What a cut replacement of a file leaves beside it | open |
+| S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
+| S-92 | While a file is replaced, there is a moment without it | open |

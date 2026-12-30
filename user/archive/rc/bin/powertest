@@ -1,0 +1,47 @@
+#!/bin/rc
+# Whether files outlast a loss of power. `powertest write` replaces four files again and again, each
+# by another program, and says which version of a file is on the disk, until the power goes.
+# `powertest check`, after the next start, says which version each has. That is the last one that was
+# said to be there, or a later one. Each line of a version starts with its number, so no part of
+# another can be in it. They are in $home/power.
+rfork e
+dir=$home/power
+files=(cp ed sort mv)
+fn version {
+	sed 's/^/'$1' /' $dir/text
+}
+switch($1){
+case write
+	test -d $dir || mkdir $dir
+	if(! test -s $dir/text) for(i in 1 2 3 4 5 6 7 8) cat /rc/bin/* >>$dir/text
+	echo start >>$dir/starts
+	start=`{wc -l <$dir/starts}
+	new=/tmp/power.$pid
+	for(i in 0 1 2 3 4 5 6 7 8 9) for(j in 0 1 2 3 4 5 6 7 8 9) for(k in 0 1 2 3 4 5 6 7 8 9) {
+		n=$start(1).$i$j$k
+		version $n >$new
+		cp $new $dir/cp.data && echo cp $n is on the disk
+		{ echo ,d; echo r $new; echo w } | ed - $dir/ed.data >/dev/null && echo ed $n is on the disk
+		sort -o $dir/sort.data $new && echo sort $n is on the disk
+		cp $new $dir/next && mv $dir/next $dir/mv.data && echo mv $n is on the disk
+	}
+case check
+	bad=()
+	old=/tmp/power.$pid
+	for(f in $files) {
+		if(! test -s $dir/$f.data) { echo $f is not there; bad=($bad $f) }
+		if not {
+			n=`{sed 's/ .*//
+1q' $dir/$f.data}
+			version $"n >$old
+			if(~ $f sort) sort -o $old $old
+			if(~ $#n 1 && cmp -s $old $dir/$f.data) echo $f $n is whole
+			if not { echo $f is not whole; bad=($bad $f) }
+		}
+	}
+	rm -f $old
+	if(! ~ $#bad 0) exit damaged
+case *
+	echo usage: powertest 'write|check' >[1=2]
+	exit usage
+}

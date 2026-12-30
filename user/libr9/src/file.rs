@@ -192,8 +192,11 @@ pub fn path_remove(path: &str) -> Result<(), Error> {
     check(syscall::remove(path))
 }
 
-/// What the name of a file has at its end while another takes its place.
-const ASIDE: &str = ".~old";
+/// The error for a name that a file has, which a server says when another is to get it.
+const ERR_EXISTS: &str = "file already exists";
+
+/// What the name of a file has at its end while another takes its place.  `diskfs -r` knows it too.
+pub(crate) const ASIDE: &str = ".~old";
 
 /// Put the file at `new` in the place of the one at `path`, which need not be there.  Both are in
 /// one directory.  To change a file so that a loss of power leaves either the old one or the new
@@ -204,9 +207,9 @@ const ASIDE: &str = ".~old";
 /// `path`, and both files are there under their other names.  Only one program at a time may do
 /// either for one `path`: two can lose both files.
 ///
-/// Before anything is changed this is refused with [`ERR_BOUND`] when `path` leads to a file that
-/// is only bound there, and with [`ERR_ELSEWHERE`] when `new` is in another directory of those
-/// that are bound to one place.
+/// This is refused, with both files as they were, with [`ERR_BOUND`] when `path` leads to a file
+/// that is only bound there, and with [`ERR_ELSEWHERE`] when `new` is in another directory of those
+/// that are bound to one place, or a directory has the name for the time in between.
 pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     let (dir, name) = split(path);
     let aside = format!("{path}{ASIDE}");
@@ -221,13 +224,14 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
         Err(err) if err.is_not_found() => return set_name(new, name),
         Err(err) => return Err(err),
         Ok(stat) if stat.is_dir() => return Err("is a directory".into()),
-        Ok(old) => check_place(dir, name, &old)?,
+        Ok(old) => check_place(path, &old)?,
     }
     check_beside(new, name)?;
-    set_name(path, &format!("{name}{ASIDE}"))?;
+    let elsewhere = |err| if err == ERR_EXISTS { ERR_ELSEWHERE.into() } else { err };
+    set_name(path, &format!("{name}{ASIDE}")).map_err(elsewhere)?;
     if let Err(err) = set_name(new, name) {
-        let _ = set_name(&aside, name);
-        return Err(err);
+        let is_back = set_name(&aside, name).is_ok();
+        return Err(if is_back { elsewhere(err) } else { err });
     }
     // The new file is in place: what is left here goes at the next call.
     let _ = path_remove(&aside);
@@ -236,13 +240,16 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
 
 /// Finish what a [`path_replace`] of `path` left when it was cut short: the old file gets its name
 /// back, or goes if the new one is in place.  It stays when `path` leads to that very file, by a
-/// bind.  A program does this before it opens such a file.
+/// bind, and a directory is left alone.  A program does this before it opens such a file.
 pub fn finish_replace(path: &str) -> Result<(), Error> {
     let aside = format!("{path}{ASIDE}");
     let old = match path_stat(&aside) {
         Err(err) if err.is_not_found() => return Ok(()),
         old => old?,
     };
+    if old.is_dir() {
+        return Ok(());
+    }
     match path_stat(path) {
         Err(err) if err.is_not_found() => set_name(&aside, split(path).1),
         Err(err) => Err(err),
@@ -251,21 +258,25 @@ pub fn finish_replace(path: &str) -> Result<(), Error> {
     }
 }
 
-/// Find out whether what `name` in the directory `dir` leads to, `file`, has its place there: a
-/// directory lists what it holds, whatever is bound to that.
-fn check_place(dir: &str, name: &str, file: &OwnedStat) -> Result<(), Error> {
+/// Find out whether what `path` leads to, `file`, has its place there: a directory lists what it
+/// holds, whatever is bound to that.
+pub(crate) fn check_place(path: &str, file: &OwnedStat) -> Result<(), Error> {
+    let (dir, name) = split(path);
     let mut entries = Dir::open(if dir.is_empty() { "/" } else { dir })?;
     while let Some(entry) = entries.next_entry()? {
         if entry.name == name && OwnedStat::from(&entry).is_same_file(file) {
             return Ok(());
         }
     }
+    if !path_stat(path)?.is_same_file(file) {
+        return Err("another program replaces the file".into());
+    }
     Err(ERR_BOUND.into())
 }
 
 /// Find out whether the file `new` is in the directory that holds `name`: only there it can't
 /// have that name too.
-fn check_beside(new: &str, name: &str) -> Result<(), Error> {
+pub(crate) fn check_beside(new: &str, name: &str) -> Result<(), Error> {
     let file = File::open(new, crate::OREAD).or_else(|_| File::open(new, crate::OWRITE))?;
     if file.wstat(&Stat { name, ..Stat::unchanged() }).is_err() {
         return Ok(());
@@ -279,7 +290,7 @@ fn set_name(path: &str, name: &str) -> Result<(), Error> {
 }
 
 /// The directory and the name in `path`.
-fn split(path: &str) -> (&str, &str) {
+pub(crate) fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or((".", path))
 }
 

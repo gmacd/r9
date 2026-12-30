@@ -2,8 +2,11 @@
 //! under its own name, or one file to `target` when that is no directory.  A move
 //! within one directory is a rename.  A plain file goes to another directory as
 //! `cp -x` copies it, and is then removed; a directory does not.  A file that is
-//! there already is replaced.  A file that cannot be moved is reported and the next
-//! gets its turn.
+//! there already is replaced once the other is whole, so that also a loss of power leaves one of
+//! them, though `diskfs -r` may have to give the old one its name back.  The name
+//! `name.~old` is for this: a file called so counts as what a loss of power left of `name`, and goes
+//! when `name` is replaced.  A file that cannot be
+//! moved is reported and the next gets its turn.
 //!
 //! `cannot move a file onto itself` can also mean two files on two mounts that have the same
 //! number and name, when they are alike in all else, with what is in them, or while the first is
@@ -14,12 +17,20 @@
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-use libr9::{Copying, Error, Fault, File, Stat, path, path_remove, path_stat, path_wstat};
+extern crate alloc;
+
+use alloc::format;
+
+use libr9::{
+    Copying, ERR_BOUND, ERR_ELSEWHERE, Error, Fault, File, Stat, path, path_remove, path_stat,
+    path_wstat,
+};
 
 /// The program's main: the runtime's `_start` calls it.  The exit status is the last
 /// error reported.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    let _ = libr9::on_note(libr9::remove_unfinished);
     let mut flags = libr9::flags();
     if flags.next_flag().is_some() || !libr9::each_target(flags.operands(), move_file) {
         libr9::usage("mv file ... target")
@@ -35,7 +46,7 @@ fn move_file<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
         return Err((source, "cannot move a file onto itself".into()));
     }
     let (mut from, mut to) = ([0; path::PATH_MAX], [0; path::PATH_MAX]);
-    let (from, _) = split(source, &mut from).map_err(|err| (source, err))?;
+    let (from, old_name) = split(source, &mut from).map_err(|err| (source, err))?;
     let (to, name) = split(dest, &mut to).map_err(|err| (dest, err))?;
     if from != to && stat.is_dir() {
         return Err((source, "cannot move a directory to another directory".into()));
@@ -43,29 +54,41 @@ fn move_file<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
     if old.as_ref().is_some_and(|old| old.is_dir()) {
         return Err((dest, "is a directory".into()));
     }
-    if from == to { rename(source, dest, name, old.is_some()) } else { copy(source, dest) }
-}
-
-/// Give `source` the name `name`, which makes its path `dest`.  When `replace` says
-/// that there is such a file it is removed first, for a server refuses a name in
-/// use; if the rename then fails, that it is gone is reported too.
-fn rename<'a>(source: &'a str, dest: &'a str, name: &str, replace: bool) -> Result<(), Fault<'a>> {
-    if replace {
-        path_remove(dest).map_err(|err| (dest, err))?;
+    if from != to {
+        copy(source, dest)
+    } else if old.is_some() {
+        replace(source, &format!("{from}/{old_name}"), dest, &format!("{to}/{name}"))
+    } else {
+        path_wstat(source, &Stat { name, ..Stat::unchanged() }).map_err(|err| (source, err))
     }
-    path_wstat(source, &Stat { name, ..Stat::unchanged() }).map_err(|err| {
-        if replace {
-            libr9::report(dest, "removed but not replaced".into());
-        }
-        (source, err)
-    })
 }
 
-/// Copy `source` to `dest` and remove it.  When the copy fails, what there is of
-/// `dest` is removed instead.
+/// Have `new`, the whole path of `source`, take the place of the file at `path`, that of `dest` in the
+/// same directory.  It is copied there if it can't: a path in one directory can lead to another
+/// one that is bound there.
+fn replace<'a>(source: &'a str, new: &str, dest: &'a str, path: &str) -> Result<(), Fault<'a>> {
+    match libr9::replace_file(path, new) {
+        Err(err) if err == ERR_ELSEWHERE => copy(source, dest),
+        Err(err) if err == ERR_BOUND => Err((dest, err)),
+        Err(err) => {
+            if path_stat(path).is_err_and(|err| err.is_not_found()) {
+                libr9::report(dest, "is called .~old at its end now".into());
+            }
+            Err((source, err))
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Copy `source` to `dest` and remove it.  When the copy fails, what there is of a new `dest` is
+/// removed instead, and an old one is as it was unless it can only be written in place.
 fn copy<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
-    Copying::start(source, dest)?.finish(true).inspect_err(|_| {
-        path_remove(dest).unwrap_or_else(|err| libr9::report(dest, err));
+    let copying = Copying::start(source, dest)?;
+    let is_made = copying.is_made();
+    copying.finish(true).inspect_err(|_| {
+        if is_made {
+            path_remove(dest).unwrap_or_else(|err| libr9::report(dest, err));
+        }
     })?;
     path_remove(source).map_err(|err| (source, err))
 }
