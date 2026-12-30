@@ -60,6 +60,7 @@ Sleeping locks inside each other:
 |---|---|---|---|
 | `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack |
 | `texts` | the table of shared texts | no | a walk; leaf |
+| `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
 | `cons` | the UART's output | yes | one print, at the speed of the line |
 | `boot` | the slice of the archive | no | a copy of the slice; leaf |

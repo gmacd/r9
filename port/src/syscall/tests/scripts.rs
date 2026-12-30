@@ -44,6 +44,13 @@ fn serve_files(
             let to = bytes.len().min(from + most.min(count as usize));
             Some(encoded(tag, &R::Read { data: &bytes[from..to] }))
         }
+        T::Stat { fid } => {
+            let name = &names[&fid];
+            let path = name.trim_start_matches('f').parse().unwrap_or(0);
+            let qid = crate::chan::Qid { path, version: 5, ty: 0 };
+            let stat = crate::dev::record_of(crate::dev::MOUNT, qid, name);
+            Some(encoded(tag, &R::Stat { stat }))
+        }
         _ => None,
     };
     server(conn, |server| server.script = Some(Box::new(script)));
@@ -99,6 +106,9 @@ fn a_script_runs_its_interpreter() {
             assert_eq!(live(conn), open);
             let info = crate::proc::info(up().expect("it runs")).expect("it runs");
             assert_eq!(info.name(27), "f1");
+            assert_eq!(crate::proc::path_for_test(info.pid), b"/bin/f2");
+            let edition = crate::proc::edition_for_test(info.pid);
+            assert!(edition.is_some_and(|text| text.ends_with(" 0x2 5")));
         });
     }
 }

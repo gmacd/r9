@@ -1,4 +1,5 @@
-//! Where the table of names is in a program's ELF file, by the file's section headers.
+//! Where the table of names is in a program's ELF file, by the file's section headers, and where
+//! its instructions are, by the program headers.
 
 use crate::names::{LEN_MAX, SECTION};
 use crate::{Error, array, u32_at};
@@ -15,6 +16,15 @@ const MAGIC: &[u8] = b"\x7fELF\x02\x01";
 
 /// The type of a section that has no bytes in the file.
 const NO_BITS: u32 = 8;
+
+/// The length of a program header of such a file.
+const SEGMENT_LEN: usize = 56;
+
+/// The type of a segment that is loaded.
+const LOADED: u32 = 1;
+
+/// The flag of a segment whose bytes are executed.
+const EXECUTED: u32 = 1;
 
 /// What the header of a section says: its type, where its name starts in the section of the names
 /// of sections, and its place in the file, whose end doesn't wrap.
@@ -57,6 +67,82 @@ pub fn names_range<E: From<Error>>(
         return Ok(section.range);
     }
     Err(Error::NoNames.into())
+}
+
+/// Where the instructions of a program are: in the first segment that is loaded to be executed.
+/// r9's programs have only that one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Code {
+    /// The addresses of those that the file has.  Neither they nor their offsets wrap.
+    addresses: Range<u64>,
+    /// Where the first is in the file.
+    offset: u64,
+}
+
+impl Code {
+    /// Find the instructions in an ELF file, which `read` reads as for [`names_range`].
+    pub fn find<E: From<Error>>(
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Code, E> {
+        let mut header = [0; HEADER_LEN];
+        read(0, &mut header)?;
+        let (table, count) = segment_table(&header).ok_or(Error::NotElf)?;
+        for index in 0..u64::from(count) {
+            let at = table.checked_add(index * SEGMENT_LEN as u64).ok_or(Error::NotElf)?;
+            let mut bytes = [0; SEGMENT_LEN];
+            read(at, &mut bytes)?;
+            if u32_at(&bytes, 0) == Some(LOADED)
+                && u32_at(&bytes, 4).is_some_and(|flags| flags & EXECUTED != 0)
+            {
+                return Ok(code(&bytes).ok_or(Error::NotElf)?);
+            }
+        }
+        Err(Error::NotElf.into())
+    }
+
+    /// Whether the instruction before `address` is a call, as it is for each address that a call
+    /// returns to.  One that can't be read is none.
+    pub fn follows_call<E>(
+        &self,
+        address: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    ) -> bool {
+        let Some(call) = address.checked_sub(CALL_LEN) else { return false };
+        if !address.is_multiple_of(CALL_LEN)
+            || call < self.addresses.start
+            || address > self.addresses.end
+        {
+            return false;
+        }
+        let mut word = [0; CALL_LEN as usize];
+        read(self.offset + (call - self.addresses.start), &mut word).is_ok()
+            && is_call(u32::from_le_bytes(word))
+    }
+}
+
+/// The length of an instruction of aarch64, which a call is.
+pub(crate) const CALL_LEN: u64 = 4;
+
+/// Whether the instruction `word` of aarch64 is `bl` or `blr`.
+fn is_call(word: u32) -> bool {
+    word >> 26 == 0b100101 || word & 0xffff_fc1f == 0xd63f_0000
+}
+
+/// Where the program headers start by the ELF header, and how many there are.
+fn segment_table(header: &[u8; HEADER_LEN]) -> Option<(u64, u16)> {
+    let is_right =
+        header.starts_with(MAGIC) && u16::from_le_bytes(array(header, 54)?) as usize == SEGMENT_LEN;
+    let table = u64::from_le_bytes(array(header, 32)?);
+    is_right.then_some((table, u16::from_le_bytes(array(header, 56)?)))
+}
+
+/// The code that a program header is of.
+fn code(bytes: &[u8; SEGMENT_LEN]) -> Option<Code> {
+    let [offset, start] = [8, 16].map(|at| array(bytes, at).map(u64::from_le_bytes));
+    let (offset, start) = (offset?, start?);
+    let len = u64::from_le_bytes(array(bytes, 32)?);
+    offset.checked_add(len)?;
+    Some(Code { addresses: start..start.checked_add(len)?, offset })
 }
 
 /// Where the section headers start by the ELF header, how many there are, and which of them is of

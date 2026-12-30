@@ -333,9 +333,13 @@ const ERR_INTERRUPTED: &str = "interrupted";
 
 /// Write all of `bytes` to `fd`, at `offset`, or where the file is when that is
 /// -1.  A write that fails for a note has written nothing, and the program goes on
-/// only when it has handled the note, so the write is tried again.
+/// only when it has handled the note, so the write is tried again, unless the program
+/// aborts and that takes too long.
 pub(crate) fn write_whole(fd: u64, mut bytes: &[u8], mut offset: i64) -> Result<(), Error> {
     while !bytes.is_empty() {
+        if crate::note::is_overdue() {
+            return Err(ERR_INTERRUPTED.into());
+        }
         let count = match syscall::pwrite(fd, bytes, offset).ok_or_else(last_error) {
             Err(err) if err == ERR_INTERRUPTED => continue,
             result => result?,
