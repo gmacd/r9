@@ -13,7 +13,8 @@
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
 # that must not appear between the line before it and the one after it, and one that starts
 # with "!!" is a text that must not appear at all.
-# The log of a boot that fails is kept in target/boot-check.
+# The log of a boot that fails is kept in target/boot-check.  A kernel without the selftest is
+# refused before it is booted.
 # If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
 # a text to wait for on the console, a "|", and the keys to type once it has
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
@@ -45,6 +46,13 @@ raspi4b | raspi4b-sd | virt | virt-8g) ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
+
+# `cargo xtask image` and card-check.sh leave a kernel without the selftest, which no machine passes with.
+[ -f "$kernel" ] || { echo "boot-check: no kernel: run cargo xtask dist --arch aarch64" >&2; exit 1; }
+if ! gzip -dc "$kernel" | grep -aqF bin/selftest; then
+    echo "boot-check: the kernel in target has no selftest: run cargo xtask dist --arch aarch64" >&2
+    exit 1
+fi
 
 # Print QEMU's arguments for a machine and the options after it. On a loaded
 # macOS host the tool has stuck in the dynamic loader before running, so it gets
