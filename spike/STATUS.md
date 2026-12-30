@@ -12,19 +12,17 @@ Updated: 2026-12-30
 | M12, the Pi 500+ | T1 is done. What else belongs in it is not written down yet |
 | M13, USB | done; no real external hub was tried |
 | M14, Doom | done |
-| M15, the SD card image | all code is merged, T4 (loss of power) too. Writing to the card was only tried in QEMU; T5, its speed, needs the board |
+| M15, the SD card image | all code is merged. Writing (T3), loss of power (T4) and speed (T5) were tried on the board on 2026-12-30; the speed is below what is wanted (S-91) |
 | M16, Bluetooth | an outline. It needs the board from its first step |
-| M17, debugging | in work. Merged: T1 to T4 and T11, so `stack` shows a crash with names. T5, T6, T7 and T12 are reviewed and go through one stress run together, on `spike/m17-t7-broken` |
-| M18, shared memory | planned and decided; after M17 |
-| M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar` and `time` with user and system times are in review |
-| M20, users; M21, the plumber | outlines; after M18 |
+| M17, debugging | in work. Merged: T1 to T7, T11 and T12. T8 and T9, writes and the debugger `db`, are reviewed on `spike/m17-t9-step` and wait for their stress. T10, `ratrace`, is in review. T13, file and line in stacks for calls only, was agreed by Graham on 2026-12-30 |
+| M18, shared memory | in work: T1 on `spike/m18-t1` |
+| M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar`, `dircp` and `time` with user and system times too. `bc`, `fmt`, `file` and `ns` are reviewed and come next |
+| M20, users | designed and decided on 2026-12-30 (`reference/users.md` on `spike/m20-users`); posts for mounts only come first |
+| M21, the plumber | designed and decided on 2026-12-30 (`reference/plumber.md` on `spike/m21-plumber`); after M20-T4 |
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
 
 ## Waiting for Graham
 
-- The board: the desktop, `acme`, writing to the card, sound after a restart from Raspberry Pi OS (S-65), and the
-  Ethernet after a network boot (S-69). One list for one sitting is `checkpoints/next-board-session.md` on
-  `spike/board-session`; it can be used once that is merged, with M17-T5 and T6.
 - A choice: whether a window goes when its program has ended and one with `&` goes on (S-67).
 - A choice, once it is timed on the board: records of calls in all functions, or only in those that call others (decision 67).
 
@@ -33,6 +31,7 @@ Updated: 2026-12-30
 - `r9-spike1` at 3a28a25 passed `spike/board-expect/pi500.txt` on 2026-12-29 by remote reset, the slot empty (`hardware/rp1-usb.md`).
 - The desktop with its menus and `acme` were used by Graham the same evening, at 136c723 (`milestones/M9-desktop.md`, `milestones/M10.md`).
 - The board starts from the SD card alone, and Doom plays from it.
+- 2026-12-30, at 375eaea: the whole of `checkpoints/next-board-session.md` but steps 1b and the card in the computer. The results are at the end of `hardware/H5.md`.
 - The debug connector inside the case is untested; the console is on the header UART.
 
 ## How to resume

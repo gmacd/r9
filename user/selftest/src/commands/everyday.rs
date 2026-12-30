@@ -3,6 +3,7 @@
 
 use super::tools::{ends_with, now, pipe, start};
 use super::*;
+use crate::harness::Ran;
 
 /// Run every check.
 pub fn check() {
@@ -18,6 +19,8 @@ pub fn check() {
     check_man();
     check_history();
     check_tar();
+    check_bc_fmt_file();
+    check_ns();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -486,11 +489,6 @@ fn check_tar() {
     let tar = |args: &[&str]| capture("/boot/bin/tar", args, b"");
     let mtime = |path: &str| path_stat(path).map_or(0, |stat| stat.mtime);
     let long = format!("{}/{}", "d".repeat(60), "e".repeat(60));
-    let shell = |script: &str| {
-        let script =
-            format!("rfork ne; /boot/bin/bind /boot/bin /bin; bind -a /boot/rc/bin /bin; {script}");
-        capture("/boot/bin/rc", &["-c", &script], b"")
-    };
     shell(&format!("mkdir from from/empty from/{0}; echo one >from/a", "d".repeat(60)))
         .expect_ok("");
     make_file(&format!("from/{long}"), &[b'x'; 20_000], 0o600);
@@ -564,4 +562,117 @@ fn check_tar() {
     fails("tar", &["xf", "x.tgz"], &[("x.tgz", "there is no program for compressed archives")]);
     misused("tar", "[crtx][PRTfgikmpsuvz] [archive] [file ...]", &[&[], &["q"], &["xf"], &["cx"]]);
     libr9::println!("tar and dircp: ok");
+}
+
+/// What `script` does in a shell that has the programs of the boot archive only.
+fn shell(script: &str) -> Ran {
+    let script =
+        format!("rfork ne; /boot/bin/bind /boot/bin /bin; bind -a /boot/rc/bin /bin; {script}");
+    capture("/boot/bin/rc", &["-c", &script], b"")
+}
+
+/// `bc` calculates from files and from standard input, `fmt` fills lines, and `file` knows what is in the
+/// files of the archive, without reading from devices.
+fn check_bc_fmt_file() {
+    enter("/tmp/bc");
+    makes(
+        "bc",
+        &[],
+        b"scale=20; 1/3; 2^100",
+        ".33333333333333333333\n1267650600228229401496703205376\n",
+    );
+    makes(
+        "bc",
+        &["-l"],
+        b"s(1); scale=5; e(1)",
+        ".84147098480789650665250232163029899962256306079837\n2.71828\n",
+    );
+    make_file("fact", b"define f(n) {\nif (n < 2) return 1\nreturn n * f(n - 1)\n}\n5\n", 0o644);
+    makes("bc", &["-s", "fact"], b"print f(20); 7", "2432902008176640000\n");
+    make_file("ends", b"\"end\n\"; quit\n", 0o644);
+    makes("bc", &["ends"], b"5", "end\n");
+    capture("/boot/bin/bc", &["fact"], b"f(3)\n1/0; 8\n9\n").expect_error(
+        "5\n6\n9\n",
+        "bc: stdin:2: division by zero\n",
+        "error",
+    );
+    fails("bc", &["none"], &[("none", NOT_FOUND)]);
+    misused("bc", "[-l] [-s] [file ...]", &[&["-c"]]);
+
+    makes("fmt", &["-l", "10"], b"aa bb cc dd\n\n  ee\n", "aa bb cc\ndd\n\n  ee\n");
+    make_file("text", b"One.\nTwo\n", 0o644);
+    makes("fmt", &["-ji9", "text", "text"], b"", "\t One.\n\t Two\n\n\t One.\n\t Two\n");
+    shell("tabstop=4 fmt -i4 text").expect_ok("\tOne.  Two\n");
+    capture("/boot/bin/fmt", &["none", "text"], b"").expect_error(
+        "One.  Two\n",
+        &format!("fmt: none: {NOT_FOUND}\n"),
+        NOT_FOUND,
+    );
+    misused("fmt", "[-j] [-l n] [-w n] [-i n] [file ...]", &[&["-l"], &["-l0"], &["-ix"], &["-q"]]);
+
+    make_file("empty", b"", 0o644);
+    shell("tar cf a.tar text; file a.tar empty text /tmp /dev/null /dev/consctl /boot/rc/bin/dircp")
+        .expect_ok(
+            "a.tar:              tar archive\nempty:              empty\ntext:               ASCII text\n/tmp:               directory\n/dev/null:          device\n/dev/consctl:       device\n/boot/rc/bin/dircp: rc script\n",
+    );
+    makes("file", &["-m", "text"], b"", "text: text/plain\n");
+    shell("cat text | file; file </dev/cons; echo x | file -m")
+        .expect_ok("stdin: ASCII text\nstdin: device\ntext/plain\n");
+    let own = capture("/boot/bin/file", &["/boot/bin/file"], b"");
+    expect(own.output.starts_with("/boot/bin/file: ELF program, 64 bits, "), "is no program");
+    fails("file", &["none"], &[("none", NOT_FOUND)]);
+    misused("file", "[-m] [file ...]", &[&["-x"]]);
+    libr9::println!("bc, fmt and file: ok");
+}
+
+/// `ns` prints a script that makes the name space again, that of any process, and an error for
+/// none.  A process whose name space changes all the time, and that then ends, is read meanwhile.
+fn check_ns() {
+    let line = "path=/boot/bin; rfork n; unmount /tmp \\
+        bind -bc '#s' /bin; bind -a /boot/lib /bin; bind -c /boot/lib /mnt; bind -a '#e' /mnt; bind /mnt /fd \\
+        cd /boot/lib; ns >/env/space; ns $pid >/env/other \\
+        rfork N; path=(/boot/bin /bin); . /env/space; ns >/env/again; cmp /env/space /env/again && cmp /env/space /env/other \\
+        cat /env/again; rm /env/space /env/again /env/other"
+        .replace("\\\n", "\n");
+    let ran = capture("/boot/bin/rc", &["-c", &line], b"");
+    let is_right = ran.errors.is_empty()
+        && ran.output.starts_with("bind '#c' /dev\n")
+        && ran.output.contains(
+            "\nbind -bc '#s' /bin\nbind -a /boot/lib /bin\n\
+             bind -c /boot/lib /mnt\nbind -a '#e' /mnt\nbind /mnt /fd\ncd /boot/lib\n",
+        );
+    if !is_right {
+        libr9::eprintln!("{}{}", ran.output, ran.errors);
+    }
+    expect(is_right, "ns printed another name space");
+    fails("ns", &["99999999"], &[("/proc/99999999/ns", "process does not exist")]);
+    misused("ns", "[pid]", &[&["-r"], &["x"], &["1", "2"]]);
+
+    for _ in 0..4 {
+        let pid = crate::interrupt::child(libr9::RFNAMEG, || {
+            loop {
+                let is_bound = libr9::path_bind("/boot/lib", "/mnt", libr9::MAFTER).is_ok()
+                    && libr9::path_bind("/boot/bin", "/mnt", libr9::MBEFORE).is_ok();
+                expect(is_bound, "no bind");
+                expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
+            }
+        });
+        let path = format!("/proc/{pid}/ns");
+        for n in 0..400 {
+            if n == 300 {
+                write_file(&format!("/proc/{pid}/ctl"), b"kill");
+            }
+            let Ok(text) = libr9::File::open(&path, libr9::OREAD).and_then(|file| {
+                let mut buf = [0; 4096];
+                file.read(&mut buf).map(|n| buf[..n].to_vec())
+            }) else {
+                expect(n >= 300, "a name space can't be read");
+                break;
+            };
+            let binds = text.split(|&byte| byte == b'\n').filter(|line| line.ends_with(b" /mnt"));
+            expect(binds.count() <= 2, "a name space has too much");
+        }
+        expect(libr9::wait().is_ok(), "no child to wait for");
+    }
+    libr9::println!("ns: ok");
 }

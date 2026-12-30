@@ -1177,7 +1177,8 @@ fn a_servers_error_is_text() {
 }
 
 /// An error text longer than the buffer for the reply is an error like any other,
-/// wherever the buffer cuts it, and one with no text gets some.  A text that is
+/// wherever the buffer cuts it, and one with no text gets some.  No control character is left in
+/// it.  A text that is
 /// not text, or a length that is not its own, is still a bad reply.
 #[test]
 fn an_error_of_any_length_is_an_error() {
@@ -1198,6 +1199,14 @@ fn an_error_of_any_length_is_an_error() {
         let kept = &name[..name.floor_char_boundary(crate::proc::ERRSTR_LEN)];
         let sent = name.clone();
         let reply = move |tag| encoded(tag, &R::Error { name: &sent });
+        assert_eq!(stat_after(Box::new(reply)), (Some(ERR_SERVER), kept.into()));
+    }
+    for (sent, kept) in [
+        ("\x1b[2J\nls: \u{e9}\x7f\t", "?[2J?ls: \u{e9}??"),
+        ("\r", "?"),
+        ("not found", "not found"),
+    ] {
+        let reply = move |tag| encoded(tag, &R::Error { name: sent });
         assert_eq!(stat_after(Box::new(reply)), (Some(ERR_SERVER), kept.into()));
     }
     let empty = stat_after(Box::new(|tag| encoded(tag, &R::Error { name: "" })));
@@ -1240,6 +1249,29 @@ fn a_record_names_its_mount() {
     conns.into_iter().for_each(assert_over);
 }
 
+/// What a stat of `root`, and a read of `dir`, which is open, give when the server answers both
+/// with the record `bad`.
+fn answers_with_record(
+    conn: &Arc<Chan>,
+    root: &Chan,
+    dir: &Chan,
+    bad: Vec<u8>,
+) -> [crate::Result<usize>; 2] {
+    answer_with(conn, |request| matches!(request, T::Read { .. } | T::Stat { .. }), {
+        let mut is_stat = true;
+        move |tag| {
+            let stat = ninep::Stat::decode(&bad).expect("a record");
+            let reply = if is_stat { R::Stat { stat } } else { R::Read { data: &bad } };
+            is_stat = !is_stat;
+            encoded(tag, &reply)
+        }
+    });
+    let mut buf = [0u8; 2 * dev::RECORD_MAX];
+    let got = [dev::stat(root, &mut buf), dir.read_at(0, &mut buf)];
+    server(conn, |server| server.script = None);
+    got
+}
+
 /// A record with a name no path can hold, or too long for the kernel's buffers, is
 /// a bad reply, whether of a stat or in a directory.  A root is called `/` in its
 /// stat, and a name longer than the kernel's own is a name.
@@ -1251,32 +1283,51 @@ fn a_record_has_a_name_a_path_can_hold() {
     let dir = open(&root, "d1", OREAD).expect("it opens");
     let longest = "x".repeat(dev::RECORD_MAX - record(ROOT, "").len());
     let too_long = format!("{longest}x");
-    let both = |name: &str| {
-        let bad = record(ROOT, name);
-        answer_with(&conn, |request| matches!(request, T::Read { .. } | T::Stat { .. }), {
-            let mut is_stat = true;
-            move |tag| {
-                let stat = ninep::Stat::decode(&bad).expect("a record");
-                let reply = if is_stat { R::Stat { stat } } else { R::Read { data: &bad } };
-                is_stat = !is_stat;
-                encoded(tag, &reply)
-            }
-        });
-        let mut buf = [0u8; 2 * dev::RECORD_MAX];
-        let stat = dev::stat(&root, &mut buf);
-        let read = dir.read_at(0, &mut buf);
-        server(&conn, |server| server.script = None);
-        (stat, read)
-    };
+    let both = |name: &str| answers_with_record(&conn, &root, &dir, record(ROOT, name));
     for name in BAD_NAMES.into_iter().chain([too_long.as_str()]) {
-        assert_eq!(both(name), (Err(ERR_BADREPLY), Err(ERR_BADREPLY)), "{name:?}");
+        assert_eq!(both(name), [Err(ERR_BADREPLY); 2], "{name:?}");
     }
     assert!(longest.len() > dev::NAME_MAX);
     for name in ["...", "a b", "\u{e9}", longest.as_str()] {
-        let len = record(ROOT, name).len();
-        assert_eq!(both(name), (Ok(len), Ok(len)), "{name:?}");
+        assert_eq!(both(name), [Ok(record(ROOT, name).len()); 2], "{name:?}");
     }
-    assert_eq!(both("/"), (Ok(record(ROOT, "/").len()), Err(ERR_BADREPLY)));
+    assert_eq!(both("/"), [Ok(record(ROOT, "/").len()), Err(ERR_BADREPLY)]);
+    drop((root, dir));
+    assert_over(conn);
+}
+
+/// So is one whose owner, group or last changer has a control character, or is too long.  They
+/// may be empty, and what no path can hold is no harm in them.
+#[test]
+fn a_record_has_users_a_terminal_can_show() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let dir = open(&root, "d1", OREAD).expect("it opens");
+    let plain = dev::record_of(3, ROOT, "x");
+    let of_users = |[uid, gid, muid]: [&str; 3]| {
+        let mut buf = vec![0; 2 * dev::RECORD_MAX];
+        let len = ninep::Stat { uid, gid, muid, ..plain }.encode(&mut buf).expect("a record");
+        buf.truncate(len);
+        buf
+    };
+    let longest = "u".repeat(dev::RECORD_MAX - of_users(["", "a", "a"]).len());
+    let too_long = format!("{longest}u");
+    for place in 0..3 {
+        let both = |user| {
+            let mut users = ["a"; 3];
+            users[place] = user;
+            let bytes = of_users(users);
+            (bytes.len(), answers_with_record(&conn, &root, &dir, bytes))
+        };
+        for user in ["a\nb", "\x1b[2J", "a\x7f", too_long.as_str()] {
+            assert_eq!(both(user).1, [Err(ERR_BADREPLY); 2], "{place} {user:?}");
+        }
+        for user in ["", "..", "a/b", "\u{e9}", longest.as_str()] {
+            let (len, got) = both(user);
+            assert_eq!(got, [Ok(len); 2], "{place} {user:?}");
+        }
+    }
     drop((root, dir));
     assert_over(conn);
 }

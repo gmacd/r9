@@ -22,4 +22,13 @@ All 62 programs of `spike/m17-t9-step` at 467b7b7 were built with line tables, a
 
 ## What it came to
 
-The tables of all programs grew from 1,295,311 to 1,519,930 bytes: 224,619 more, about 2 % of the programs, where 630,038 were agreed. The kernel's grew from 258,884 to 321,037. The estimate had a row for the calls inside of the library's own functions, which have no place now, and an index for each function, where the table has one for 32 rows.
+Measured on integrate8 (153195e) with T13 and without:
+
+| | without | with | more |
+|---|---|---|---|
+| tables of all programs | 1,365,551 | 1,505,697 | 140,146 |
+| all shipped programs | 11,991,632 | 12,168,664 | 177,032 (1.5 %) |
+| the kernel's table | 265,003 | 287,683 | 22,680 |
+| the boot image, compressed | 4,853,178 | 4,971,792 | 118,614 |
+
+630,038 were agreed for the programs' tables. The estimate had a row for the calls inside of the library's own functions, which have no place now, and an index for each function, where the table has one for 32 rows. The outermost place also changes less often than the innermost, which took 225 KB.

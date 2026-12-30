@@ -1,0 +1,13 @@
+[package]
+name = "bc-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+bc = { path = "../../lib/bc" }
+libr9 = { path = "../libr9" }
+
+[[bin]]
+name = "bc"
+path = "src/main.rs"

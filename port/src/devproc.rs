@@ -57,7 +57,9 @@
 //! has the name of the current directory, and then a line for each descriptor: its number, `r`,
 //! `w` or `rw`, the letter of the device, which of its trees the file is in, the file's qid, the
 //! most that one call moves, the offset, and the name.  `text` is the file that the process runs,
-//! which its last exec opened; it reads whatever became of the name since.  One that is kept after
+//! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
+//! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
+//! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
 //! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
 //! program.
 //!
@@ -83,11 +85,15 @@
 //! mix two moments.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::arch::{FpState, UserRegisters};
 use crate::chan::{Chan, Node, Place, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
+use crate::devmnt;
+use crate::devsrv;
+use crate::namespace::Order;
 use crate::proc::crash;
 use crate::proc::note::{self, Note};
 use crate::proc::{self, Pid, Reason, State};
@@ -146,7 +152,8 @@ enum File {
     Crash = 12,
     Broken = 13,
     FpRegisters = 14,
-    Call = 15,
+    Space = 15,
+    Call = 16,
 }
 
 impl File {
@@ -167,7 +174,7 @@ impl File {
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 13] = [
+const FILES: [(File, &str); 14] = [
     (File::Status, "status"),
     (File::Ctl, "ctl"),
     (File::Args, "args"),
@@ -181,6 +188,7 @@ const FILES: [(File, &str); 13] = [
     (File::Descriptors, "fd"),
     (File::Call, "syscall"),
     (File::Text, "text"),
+    (File::Space, "ns"),
 ];
 
 const _: () = assert!(
@@ -414,6 +422,76 @@ fn read_files(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     Ok(lines.len())
 }
 
+/// Add ` ` and `name`, quoted if `rc` would take a byte of it for anything else.
+fn add_name(lines: &mut Lines, name: &[u8]) {
+    let is_plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"/._-+:,%@".contains(byte);
+    if !name.is_empty() && name.iter().all(is_plain) {
+        lines.add_bytes(b" ");
+        return lines.add_bytes(name);
+    }
+    lines.add_bytes(b" '");
+    for (at, part) in name.split(|&byte| byte == b'\'').enumerate() {
+        if at > 0 {
+            lines.add_bytes(b"''");
+        }
+        lines.add_bytes(part);
+    }
+    lines.add_bytes(b"'");
+}
+
+/// Read the `ns` of the process `pid` at `offset` into `buf`.  All Chans that it is made from drop
+/// here, with no lock held.
+#[inline(never)]
+fn read_space(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let proc::Surroundings { space, dir } = proc::surroundings(pid)?;
+    let mut lines = Lines::new(offset, buf);
+    let binds = space.map_or(Ok(Vec::new()), |space| space.binds())?;
+    for bind in &binds {
+        let origin = match bind.union() {
+            Some(_) => None,
+            None => devmnt::origin(bind.chan()),
+        };
+        lines.add_bytes(if origin.is_some() { b"mount" } else { b"bind" });
+        lines.add_bytes(match (bind.order, bind.is_creator) {
+            (Order::Replace, false) => b"",
+            (Order::Replace, true) => b" -c",
+            (Order::Before, false) => b" -b",
+            (Order::Before, true) => b" -bc",
+            (Order::After, false) => b" -a",
+            (Order::After, true) => b" -ac",
+        });
+        match origin {
+            Some((conn, aname)) => {
+                match devsrv::name_of(&conn) {
+                    Some(name) => {
+                        let path = Text::<{ "/srv/".len() + dev::NAME_MAX }>::format(format_args!(
+                            "/srv/{}",
+                            name.as_str()
+                        ));
+                        add_name(&mut lines, path.as_bytes());
+                    }
+                    None => add_name(&mut lines, conn.name()),
+                }
+                add_name(&mut lines, bind.old());
+                if !aname.is_empty() {
+                    add_name(&mut lines, aname);
+                }
+            }
+            None => {
+                add_name(&mut lines, bind.union().unwrap_or(bind.chan().name()));
+                add_name(&mut lines, bind.old());
+            }
+        }
+        lines.add_bytes(b"\n");
+    }
+    if let Some(dir) = dir {
+        lines.add_bytes(b"cd");
+        add_name(&mut lines, dir.name());
+        lines.add_bytes(b"\n");
+    }
+    Ok(lines.len())
+}
+
 impl Dev for Processes {
     /// The device has one root and takes no attach spec.
     fn attach(&self, spec: &[u8]) -> crate::Result<Node> {
@@ -519,6 +597,7 @@ impl Dev for Processes {
             File::Memory => proc::read_memory(pid, address(offset)?, buf),
             File::Segments => read_segments(pid, offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
+            File::Space => read_space(pid, offset, buf),
             File::Call => read_call(pid, offset, buf),
             File::Text => dev::read(&*proc::text_file(pid)?, offset, buf),
             File::Ctl => Ok(dev::read_at(ctl_line(pid)?.as_bytes(), offset, buf)),
@@ -569,6 +648,7 @@ impl Dev for Processes {
 
 #[cfg(test)]
 mod tests {
+    use crate::syscall::{MAFTER, MBEFORE, MCREATE};
     use std::cell::Cell;
     use std::format;
     use std::rc::Rc;
@@ -1153,6 +1233,61 @@ mod tests {
         let qid = Qid { path: u64::MAX, version: u32::MAX, ty: u8::MAX };
         let wide = Chan::new(dev::DEVICES.len() - 1, qid, b"x").expect("there is memory");
         assert!(descriptor_text(63, &wide).as_bytes().ends_with(b" 8192        0 "));
+    }
+
+    /// `ns` has the binds and the current directory, quoted for `rc`, and reads in pieces.  Nothing
+    /// is left of the references the read took, and a kernel process has none.
+    #[test]
+    fn a_name_space_is_a_script() {
+        let (_guard, maker) = setup();
+        let ns = crate::proc::current_ns();
+        let find = |path: &[u8]| crate::namespace::lookup(&ns, path, false).expect("it is there");
+        let odd = Chan::new(dev::ROOT, find(b"/bin").qid(), b"/it's a").expect("there is memory");
+        let start = contents(&format!("{maker}/ns")).expect("it reads");
+        ns.bind(&find(b"#e"), &find(b"/mnt"), MBEFORE | MCREATE).expect("it binds");
+        ns.bind(&odd, &find(b"/mnt"), MAFTER).expect("it binds");
+        let held = Arc::strong_count(&odd);
+        let want = "bind -bc '#e' /mnt\nbind -a '/it''s a' /mnt\ncd /\n";
+        let want = [start.strip_suffix("cd /\n").expect("a directory"), want].concat();
+        assert_eq!(contents(&format!("{maker}/ns")).as_ref(), Ok(&want));
+        let in_pieces = || {
+            let chan = open(&format!("{maker}/ns"), OREAD).expect("it opens");
+            let mut got = Vec::new();
+            let mut buf = [0; 7];
+            while let n @ 1.. = chan.read_next(&mut buf).expect("it reads") {
+                got.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(got).expect("text")
+        };
+        assert_eq!(in_pieces(), want);
+        assert_eq!(Arc::strong_count(&odd), held);
+
+        let quoted = |name: &[u8]| {
+            let mut buf = [0; 64];
+            let mut lines = Lines::new(0, &mut buf);
+            add_name(&mut lines, name);
+            let len = lines.len();
+            String::from_utf8(buf[..len].to_vec()).expect("text")
+        };
+        for byte in b' '..=b'~' {
+            let name = [b'/', byte, b'a'];
+            let text = core::str::from_utf8(&name).expect("text");
+            let is_plain = byte.is_ascii_alphanumeric() || b"/._-+:,%@".contains(&byte);
+            let want = if is_plain {
+                format!(" {text}")
+            } else {
+                format!(" '{}'", text.replace('\'', "''"))
+            };
+            assert_eq!(quoted(&name), want);
+        }
+        assert_eq!(quoted(b""), " ''");
+        ns.bind(&find(b"#s"), &find(b"/tmp"), MAFTER | MCREATE).expect("it binds");
+        crate::proc::set_cwd(Arc::clone(&odd));
+        let text = in_pieces();
+        assert!(text.ends_with("\nbind -ac '#s' /tmp\ncd '/it''s a'\n"), "{text}");
+        crate::proc::set_cwd(find(b"/"));
+        let kernel = kproc("kernel", |_| {}, 0);
+        assert_eq!(contents(&format!("{kernel}/ns")).as_deref(), Ok(""));
     }
 
     /// `text` reads the file that was executed, each open of it from the start, and it is closed when the last process that runs it has ended.

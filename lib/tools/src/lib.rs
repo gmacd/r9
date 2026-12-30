@@ -14,6 +14,8 @@ pub mod comm;
 pub mod dd;
 pub mod diff;
 pub mod dump;
+pub mod file;
+pub mod fmt;
 pub mod join;
 mod runes;
 pub mod split;

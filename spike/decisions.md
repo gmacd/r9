@@ -604,6 +604,40 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 2026-12-30, S-101. The limit is by size and not by count: a quarter of the stack, 16 bytes for each argument included. It replaces 64 arguments and 8 KiB. Plan 9 has
 400 KiB on a PC and 1 MiB on the Pi. More would need a larger stack, whose pages every process has from the start.
 
+## 84. Users and permissions (M20), decided by the user
+
+2026-12-30. All eight recommendations of section 9 of `reference/users.md`:
+
+- A user is a name, one for each process, and there is no setuid. The user of this machine is called `r9`.
+- The person at the machine is the host's owner, and may become any user by a write to `/dev/user`. `cap(3)` comes with the network.
+- Posts for mounts only, so that servers can believe the name. They come first, as they also cure S-85 and need no users.
+- `nologin` on the user's card for now. Passwords are in M20, and only the host's owner sets them.
+- One's own processes may read each other's memory, unless a program closes itself with `private`.
+- The cards that exist are changed once by hand by the user, after a copy. Nobody writes to a card before T9 is ready and that step is written.
+- Argon2id from the crate `argon2`, in `login` and `passwd` only. The user has seen the facts and agreed to 0.6.0, pinned to exact versions, when T9 comes. First the RFC's vectors are run on our targets, and the time for one password
+  is measured on the Pi.
+  - It is MIT or Apache-2.0, and so are the 10 crates that it brings: base64ct, blake2, block-buffer, cmov, crypto-common, ctutils, digest, hybrid-array, typenum, and cpufeatures, which is for x86-64 only.
+  - Without its default features it builds without std and without an allocator for all three architectures. It takes about 32 KB in a program on aarch64.
+
+## 85. The plumber (M21), decided by the user
+
+2026-12-30. All six recommendations of section 9 of `reference/plumber.md`:
+
+- Plan 9's messages, files and rules, with the changes of 7.2 and 7.3. No rule that comes with r9 starts anything but `acme` and `man`, and none uses a shell.
+- The sources of r9 are on the card, under `/src`, and not in the core in memory.
+- Stacks have file and line: M17-T13 is decided so, and with r9-spike1-4d.
+- The windows' menu gets `Plumb`, and `acme` sends with button 3.
+- M21 starts after M20-T4.
+
+## 87. A post for mounts only
+
+2026-12-30, S-85 and the first part of M20-T4. A file in `/srv` that is made with `DMMOUNT` (0x10000000) in its permissions is only for mounts.
+
+- The post claims the Chan for the kernel, which a mount did until now. So there is no moment between them, and it holds for every descriptor of that Chan, that of the server's parent too.
+- Only what could be mounted can be posted there. Otherwise a program could post the console that it shares with others, and nobody could use that any more. A pipe that it shares it can take from the others so, as it could before by a mount.
+- The bit is Plan 9's for a mounted channel, and is in the file's record. `ls -l` doesn't show it.
+- The owner and the mode of a post, and one post for a Chan, are left for the rest of T4.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.

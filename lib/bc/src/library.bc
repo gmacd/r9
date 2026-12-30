@@ -1,0 +1,161 @@
+/* The mathematical library.  Each function calculates with more digits than are wanted, and
+ * drops them at the end. */
+
+/* e to the power of x: the series for x / 2^n, which is then squared n times.  A power that has
+ * no digit but 0 is known before. */
+define e(x) {
+	auto i, m, n, s, t, y
+	t = scale
+	if (x < 0) {
+		m = 1
+		x = -x
+		if (.43 * x > t + 1) return 0
+	}
+	scale = t + .44 * x + 2 * length(x) + 10
+	while (x > .1) {
+		x /= 2
+		n++
+	}
+	s = 1
+	y = 1
+	for (i = 1; y != 0; i++) {
+		y = y * x / i
+		s += y
+	}
+	while (n > 0) {
+		s *= s
+		n--
+	}
+	scale = t
+	if (m == 1) return 1 / s
+	return s / 1
+}
+
+/* The logarithm to e: roots are taken until x is near 1, and then comes the series for
+ * (x - 1) / (x + 1). */
+define l(x) {
+	auto f, i, s, t, w, y, z
+	if (x == 0) return 1 / x
+	if (x < 0) return sqrt(x)
+	t = scale
+	scale = t + length(x) + scale(x) + 10
+	f = 2
+	while (x > 1.2) {
+		x = sqrt(x)
+		f *= 2
+	}
+	while (x < .8) {
+		x = sqrt(x)
+		f *= 2
+	}
+	y = (x - 1) / (x + 1)
+	z = y * y
+	s = y
+	w = y
+	for (i = 3; w != 0; i += 2) {
+		y *= z
+		w = y / i
+		s += w
+	}
+	s *= f
+	scale = t
+	return s / 1
+}
+
+/* The arctangent: the angle is halved until x is small, and then comes the series. */
+define a(x) {
+	auto f, i, m, s, t, w, y, z
+	t = scale
+	scale = t + 10
+	if (x < 0) {
+		m = 1
+		x = -x
+	}
+	f = 1
+	while (x > .1) {
+		x = x / (1 + sqrt(1 + x * x))
+		f *= 2
+	}
+	z = -x * x
+	y = x
+	s = x
+	w = x
+	for (i = 3; w != 0; i += 2) {
+		y *= z
+		w = y / i
+		s += w
+	}
+	s *= f
+	if (m == 1) s = -s
+	scale = t
+	return s / 1
+}
+
+/* The sine: whole turns are taken away, and then comes the series. */
+define s(x) {
+	auto i, n, p, s, t, y, z
+	t = scale
+	scale = t + length(x) + 10
+	p = 8 * a(1)
+	scale = 0
+	n = x / p
+	scale = t + length(x) + 10
+	x -= n * p
+	z = -x * x
+	y = x
+	s = x
+	for (i = 3; y != 0; i += 2) {
+		y = y * z / (i * (i - 1))
+		s += y
+	}
+	scale = t
+	return s / 1
+}
+
+/* The cosine, in the same way. */
+define c(x) {
+	auto i, n, p, s, t, y, z
+	t = scale
+	scale = t + length(x) + 10
+	p = 8 * a(1)
+	scale = 0
+	n = x / p
+	scale = t + length(x) + 10
+	x -= n * p
+	z = -x * x
+	y = 1
+	s = 1
+	for (i = 2; y != 0; i += 2) {
+		y = y * z / (i * (i - 1))
+		s += y
+	}
+	scale = t
+	return s / 1
+}
+
+/* The Bessel function of the whole order n: the series around 0. */
+define j(n, x) {
+	auto i, m, s, t, y, z
+	t = scale
+	scale = 0
+	n /= 1
+	if (n < 0) {
+		n = -n
+		if (n % 2 != 0) m = 1
+	}
+	z = x
+	if (z < 0) z = -z
+	scale = t + .9 * z + length(x) + 10
+	x /= 2
+	y = 1
+	for (i = 1; i <= n; i++) y = y * x / i
+	z = -x * x
+	s = y
+	for (i = 1; y != 0; i++) {
+		y = y * z / (i * (n + i))
+		s += y
+	}
+	if (m == 1) s = -s
+	scale = t
+	return s / 1
+}

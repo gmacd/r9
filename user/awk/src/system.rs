@@ -130,7 +130,7 @@ impl System for Kernel {
 
     fn read(&mut self, input: &mut Stream, bytes: &mut Vec<u8>) -> Result<bool, String> {
         let start = bytes.len();
-        bytes.resize(start + BLOCK_LEN, 0);
+        bytes.extend_from_slice(&[0; BLOCK_LEN]);
         let len = input.file.read(&mut bytes[start..]);
         bytes.truncate(start + *len.as_ref().unwrap_or(&0));
         len.map(|len| len > 0).map_err(said)

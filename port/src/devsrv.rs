@@ -10,6 +10,12 @@
 //! A remove takes the file away and lets go of the Chan; those who have it
 //! open keep it.  With `ORCLOSE` the create's own last close removes the file.
 //!
+//! A file made with [`DMMOUNT`](ninep::DMMOUNT) in its permissions is only for mounts.  The
+//! post then claims the Chan for the kernel, as its first mount would: no process reads
+//! or writes it from then on, by whatever descriptor.  So no program can send the server
+//! bytes that aren't the kernel's, and end it with them.  Only a Chan that could be mounted
+//! is posted there, or one that others share, as a console, would be lost to them.
+//!
 //! No file of this device can be posted: one could hold itself, and then
 //! never close.
 //!
@@ -19,6 +25,7 @@
 //! after.  A qid path is given out once, so a file that was removed is never
 //! taken for a later one of its name.
 
+use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
@@ -52,11 +59,12 @@ static NEXT_PATH: AtomicU64 = AtomicU64::new(ROOT_PATH + 1);
 /// The device of posted files.
 pub struct Srv;
 
-/// One file: the path of its qid, its name, and the Chan it holds once one is
-/// posted.
+/// One file: the path of its qid, its name, whether it is only for mounts, and the Chan it
+/// holds once one is posted.
 struct Post {
     path: u64,
     name: Name,
+    is_for_mounts: bool,
     chan: Option<Arc<Chan>>,
 }
 
@@ -75,6 +83,14 @@ fn with_post<R>(chan: &Chan, f: impl FnOnce(&mut Post) -> crate::Result<R>) -> c
     let path = chan.qid().path;
     POSTS.with(|posts| {
         f(posts.iter_mut().flatten().find(|post| post.path == path).ok_or(ERR_NOENT)?)
+    })
+}
+
+/// The name of the file that holds `chan`, if there is one.
+pub fn name_of(chan: &Chan) -> Option<Name> {
+    POSTS.with(|posts| {
+        let holds = |post: &&Post| post.chan.as_deref().is_some_and(|held| ptr::eq(held, chan));
+        posts.iter().flatten().find(holds).map(|post| post.name)
     })
 }
 
@@ -122,7 +138,10 @@ impl Dev for Srv {
         }
         POSTS.with(|posts| {
             let post = posts.iter().flatten().find(|post| post.path == qid.path);
-            post.and_then(|post| post.chan.as_ref()).map_or(0, |chan| chan.access_bits() * 0o111)
+            post.map_or(0, |post| {
+                let kind = if post.is_for_mounts { ninep::DMMOUNT } else { 0 };
+                kind | post.chan.as_ref().map_or(0, |chan| chan.access_bits() * 0o111)
+            })
         })
     }
 
@@ -144,15 +163,16 @@ impl Dev for Srv {
         Ok(held)
     }
 
-    /// Make a file that holds nothing, open to write.  The permissions say
-    /// nothing here, except that a directory is refused.  The Chan comes first,
+    /// Make a file that holds nothing, open to write.  Of the permissions only
+    /// [`DMMOUNT`](ninep::DMMOUNT) says something here, and a directory is refused.  The Chan comes first,
     /// since the file, once made, is there for others to use.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         if mode & !(OTRUNC | ORCLOSE) != OWRITE || perm & ninep::DMDIR != 0 {
             return Err(ERR_BADARG);
         }
         let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
-        let post = Post { path, name: Name::new(name)?, chan: None };
+        let is_for_mounts = perm & ninep::DMMOUNT != 0;
+        let post = Post { path, name: Name::new(name)?, is_for_mounts, chan: None };
         let chan = dir.child(Node::from(post.qid()), name)?;
         POSTS.with(|posts| {
             if posts.iter().flatten().any(|other| other.name.as_str() == post.name.as_str()) {
@@ -193,6 +213,10 @@ impl Dev for Srv {
         with_post(chan, |post| {
             if post.chan.is_some() {
                 return Err(ERR_POSTED);
+            }
+            if post.is_for_mounts {
+                crate::devmnt::check_connection(&posted)?;
+                posted.claim()?;
             }
             post.chan = Some(Arc::clone(&posted));
             Ok(buf.len())
@@ -441,6 +465,57 @@ mod tests {
         let other = make("dir", OWRITE).expect("it is made");
         dev::write(&other, 0, b"3").expect("it posts");
         assert!(Arc::ptr_eq(&open("dir", OREAD).expect("it opens"), &dir));
+    }
+
+    /// A post for mounts is for no process to read or write, by the descriptor that was posted
+    /// too, and its record says what it is.  A file that could not be mounted, or that is being
+    /// read, is refused and stays as it was, and so does one whose post fails, or that is posted in the
+    /// usual way.
+    #[test]
+    fn a_post_for_mounts_is_the_kernels() {
+        let (_guard, group) = setup();
+        let conn = crate::devmnt::tests::connection();
+        assert_eq!(group.alloc(&conn, false), Ok(0));
+        alloc_file(&group, ORDWR);
+        let make =
+            |name: &str| dev::create(&root(), name.as_bytes(), OWRITE, ninep::DMMOUNT | 0o600);
+        let mode = |name: &str| {
+            let mut buf = [0; 256];
+            let len = dev::stat(&walk(name).unwrap(), &mut buf).unwrap();
+            ninep::Stat::decode(&buf[..len]).unwrap().mode
+        };
+        let is_free = |fd: u64| group.get(fd).unwrap().for_process(|| Ok(())) == Ok(());
+
+        let post = make("m").expect("it is made");
+        assert_eq!(mode("m"), ninep::DMMOUNT);
+        assert_eq!(dev::write(&post, 0, b"1"), Err(crate::devmnt::ERR_BADCONN));
+        assert!(is_free(1));
+        let refused = conn.for_process(|| Ok(dev::write(&post, 0, b"0")));
+        assert_eq!(refused, Ok(Err(crate::chan::ERR_INUSE)));
+        assert!(is_free(0));
+        assert_eq!(open("m", ORDWR).err(), Some(ERR_NOTPOSTED));
+
+        let usual = super::tests::make("usual", OWRITE).expect("it is made");
+        dev::write(&usual, 0, b"0").expect("it posts");
+        assert!(is_free(0) && mode("usual") & ninep::DMMOUNT == 0);
+
+        dev::write(&post, 0, b"0").expect("it posts");
+        assert_eq!(mode("m"), ninep::DMMOUNT | 0o666);
+        for chan in [open("m", ORDWR), open("usual", ORDWR), group.get(0)] {
+            let transfer = chan.unwrap().for_process(|| Ok(()));
+            assert_eq!(transfer, Err(crate::chan::ERR_CLAIMED));
+        }
+
+        let other = crate::devmnt::tests::connection();
+        let fd = group.alloc(&other, false).expect("a free slot");
+        let text = format!("{fd}");
+        assert_eq!(dev::write(&post, 0, text.as_bytes()), Err(ERR_POSTED));
+        let removed = make("gone").expect("it is made");
+        remove("gone").expect("it is there");
+        assert_eq!(dev::write(&removed, 0, text.as_bytes()), Err(ERR_NOENT));
+        assert!(is_free(fd as u64), "a refused post has taken a connection");
+        let mounted = crate::devmnt::attach(&open("m", ORDWR).unwrap(), "");
+        assert!(mounted.is_ok());
     }
 
     /// A create that is refused makes nothing: a name too long, empty, not text

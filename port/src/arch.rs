@@ -152,6 +152,16 @@ pub enum Forked {
     Failed,
 }
 
+/// What became of a copy from or to user memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct Copied {
+    /// How many bytes were copied, from the first on.
+    pub done: usize,
+    /// The user address of the fault that ended the copy, if it did not copy all.
+    pub fault: usize,
+}
+
 /// Whether a page can be written after a call of [`own_page`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Owned {
@@ -210,6 +220,8 @@ unsafe extern "Rust" {
     fn arch_aspace_write(aspace: usize, addr: usize, src: *const u8, len: usize) -> Owned;
     fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
     fn arch_own_page(addr: usize) -> Owned;
+    fn arch_user_copy_in(addr: usize, dst: *mut u8, len: usize) -> Copied;
+    fn arch_user_copy_out(addr: usize, src: *const u8, len: usize) -> Copied;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
@@ -561,10 +573,53 @@ unsafe fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    /// What [`test_fault`] set: the address, how many copies fault there, and what comes of the page.
+    static TEST_FAULT: Cell<(usize, usize, Owned)> = const { Cell::new((0, 0, Owned::Yes)) };
+}
+
+/// Have the next `count` copies over the user address `addr` fault there.  Until the last of them
+/// [`own_page`] gives `owned` for it.
+#[cfg(test)]
+pub(crate) fn test_fault(addr: usize, count: usize, owned: Owned) {
+    TEST_FAULT.set((addr, count, owned));
+}
+
+/// How many of `len` bytes from `addr` on a copy does, and where it faults.
+#[cfg(test)]
+fn test_copied(addr: usize, len: usize) -> Copied {
+    let (fault, count, owned) = TEST_FAULT.get();
+    if count == 0 || !(addr..addr + len).contains(&fault) {
+        return Copied { done: len, fault: 0 };
+    }
+    TEST_FAULT.set((fault, count - 1, owned));
+    Copied { done: (fault - addr) & !7, fault }
+}
+
+#[cfg(test)]
+unsafe fn arch_user_copy_in(addr: usize, dst: *mut u8, len: usize) -> Copied {
+    let copied = test_copied(addr, len);
+    // SAFETY: the user memory of a test is the test's own, and `dst` has room for `len` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, dst, copied.done) };
+    copied
+}
+
+#[cfg(test)]
+unsafe fn arch_user_copy_out(addr: usize, src: *const u8, len: usize) -> Copied {
+    let copied = test_copied(addr, len);
+    // SAFETY: the user memory of a test is the test's own, and `src` has `len` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(src, addr as *mut u8, copied.done) };
+    copied
+}
+
+#[cfg(test)]
 unsafe fn arch_own_page(addr: usize) -> Owned {
     let status = splhi();
     let loaded = test_loaded_aspace();
-    let owned = loaded.map_or(Owned::Yes, |aspace| crate::testspace::own_page(aspace.0, addr));
+    let owned = match TEST_FAULT.get() {
+        (fault, 1.., owned) if fault == addr => owned,
+        _ => loaded.map_or(Owned::Yes, |aspace| crate::testspace::own_page(aspace.0, addr)),
+    };
     splx(status);
     owned
 }
@@ -1008,6 +1063,20 @@ pub fn aspace_fork_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Forked {
 pub fn own_page(addr: usize) -> Owned {
     // SAFETY: the caller runs with the process's address space loaded.
     unsafe { arch_own_page(addr) }
+}
+
+/// Copy from the user address `addr` into `dst`, until a fault.  The running process's address space
+/// is loaded.  The machine allows the copy what it allows the program.
+pub fn user_copy_in(addr: usize, dst: &mut [u8]) -> Copied {
+    // SAFETY: the slice names the bytes this may write, and a fault on user memory ends the copy.
+    unsafe { arch_user_copy_in(addr, dst.as_mut_ptr(), dst.len()) }
+}
+
+/// Copy `src` to the user address `addr`, until a fault.  The running process's address space is
+/// loaded.  The machine allows the copy what it allows the program.
+pub fn user_copy_out(addr: usize, src: &[u8]) -> Copied {
+    // SAFETY: the slice names the bytes this reads, and a fault on user memory ends the copy.
+    unsafe { arch_user_copy_out(addr, src.as_ptr(), src.len()) }
 }
 
 /// Free `aspace` with every page and table it owns, a fixed number at most in

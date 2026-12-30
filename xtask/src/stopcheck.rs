@@ -57,8 +57,12 @@ struct Places {
     stop: Range<u64>,
     /// The switch to another process, which comes with the lock of the processes held.
     switch: u64,
-    /// The handler of interrupts, and what panics without memory.
+    /// The handler of interrupts, what every exception runs through before, and the loop of a CPU
+    /// that has nothing to do.
     interrupt: u64,
+    entry: Range<u64>,
+    scheduler: Range<u64>,
+    /// What panics without memory.
     panic: u64,
     /// What prints the stack.
     print: u64,
@@ -76,16 +80,21 @@ const RESET_SAID: [&str; 2] = ["console: resetting", "console: can't reset"];
 /// A way to fail, and what is printed then, in this order.
 struct Case {
     name: &'static str,
-    /// Have a CPU, which is idle and in this state, fail.
+    /// What the shell is told before.
+    keys: &'static [u8],
+    /// Have a CPU, which is idle and in this state, fail, or another.
     fail: fn(&mut Gdb, &Places, usize, State) -> Result<()>,
     expected: &'static [&'static str],
+    /// Whether the stack ends with the last of these.
+    is_all: bool,
     /// Whether the kernel listens to the reset keys then.  If not, the CPU must have stopped.
     resets: bool,
 }
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 8] = [
     Case {
         name: "a lock is held",
+        keys: b"",
         fail: |gdb, places, _, _| gdb.write(places.switch, &FAIL.to_le_bytes()),
         expected: &[
             "panic: Unhandled synchronous exception from EL1",
@@ -93,11 +102,13 @@ const CASES: [Case; 7] = [
             "    aarch64::swtch::swtch+0x0",
             " perhaps port/src/proc/sched.rs:",
         ],
+        is_all: false,
         resets: true,
     },
     Case {
-        name: "it is in the handler of an interrupt",
-        fail: |gdb, places, _, _| gdb.write(places.interrupt, &FAIL.to_le_bytes()),
+        name: "it is in the handler of an interrupt of the kernel",
+        keys: b"",
+        fail: |gdb, places, _, _| fail_in_interrupt(gdb, places, Interrupted::Idle),
         expected: &[
             "panic: Unhandled synchronous exception from EL1",
             "stack:",
@@ -106,10 +117,25 @@ const CASES: [Case; 7] = [
             "  in an exception, which interrupted",
             "    port::proc::",
         ],
+        is_all: false,
+        resets: true,
+    },
+    Case {
+        name: "it is in the handler of an interrupt of a program",
+        keys: COMPUTE,
+        fail: |gdb, places, _, _| fail_in_interrupt(gdb, places, Interrupted::Program),
+        expected: &[
+            "panic: Unhandled synchronous exception from EL1",
+            "stack:",
+            "    aarch64::gic::irq+0x0",
+            "    aarch64::trap::entry::trap_entry+0x",
+        ],
+        is_all: true,
         resets: true,
     },
     Case {
         name: "it is the code that panics",
+        keys: b"",
         fail: |gdb, places, cpu, _| gdb.set_pc(cpu, places.panic),
         expected: &[
             "oom",
@@ -118,42 +144,51 @@ const CASES: [Case; 7] = [
             "aarch64::runtime::",
             "port::proc::",
         ],
+        is_all: false,
         resets: true,
     },
     Case {
         name: "the stack has overflowed",
+        keys: b"",
         fail: |gdb, places, cpu, state| {
             gdb.set_sp(cpu, state.sp & !SLOT | IN_GUARD)?;
             fail_at_start(gdb, places, cpu)
         },
         expected: &["panic: kernel stack overflow", "stack:", "    port::proc::"],
+        is_all: false,
         resets: true,
     },
     Case {
         name: "x29 points into the guard",
+        keys: b"",
         fail: |gdb, places, cpu, state| {
             gdb.set_fp(cpu, state.sp & !SLOT | IN_GUARD)?;
             fail_at_start(gdb, places, cpu)
         },
         expected: &["panic: Unhandled", "stack:", "    the stack is damaged: no record at 0x"],
+        is_all: false,
         resets: true,
     },
     Case {
         name: "x29 points to a stack that isn't there",
+        keys: b"",
         fail: |gdb, places, cpu, state| {
             gdb.set_fp(cpu, (state.sp & !SLOT) + 40 * (SLOT + 1) + 0x4100)?;
             fail_at_start(gdb, places, cpu)
         },
         expected: &["panic: Unhandled", "stack:", "    the stack is damaged: no record at 0x"],
+        is_all: false,
         resets: true,
     },
     Case {
         name: "printing the stack fails",
+        keys: b"",
         fail: |gdb, places, cpu, _| {
             gdb.write(places.print, &FAIL.to_le_bytes())?;
             fail_at_start(gdb, places, cpu)
         },
         expected: &["panic: Unhandled", "panic: fatal path re-entered", "panic: Unhandled"],
+        is_all: false,
         resets: false,
     },
 ];
@@ -162,6 +197,65 @@ const CASES: [Case; 7] = [
 fn fail_at_start(gdb: &mut Gdb, places: &Places, cpu: usize) -> Result<()> {
     gdb.write(places.start, &FAIL.to_le_bytes())?;
     gdb.set_pc(cpu, places.start)
+}
+
+/// What an interrupt came in the middle of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Interrupted {
+    /// The loop of a CPU that has nothing to do.
+    Idle,
+    Program,
+    /// Anything else of the kernel.
+    Kernel,
+}
+
+/// Where the interrupted x30 and SPSR_EL1 are in what a trap saves, in words from its x29.
+const SAVED_LR: usize = 1;
+const SAVED_PSTATE: usize = 6;
+
+/// What the interrupt came in the middle of whose handler `cpu` is about to start, with x29 at `fp`.
+/// The records of the stack lead to what [`Places::entry`] saved.
+fn interrupted(gdb: &mut Gdb, places: &Places, cpu: usize, mut fp: u64) -> Result<Interrupted> {
+    for _ in 0..4 {
+        let [older, lr] = gdb.read(cpu, fp)?;
+        if places.entry.contains(&lr) {
+            let saved: [u64; SAVED_PSTATE + 1] = gdb.read(cpu, older)?;
+            return Ok(match saved[SAVED_PSTATE] & u64::from(MODE) {
+                0 => Interrupted::Program,
+                _ if places.scheduler.contains(&saved[SAVED_LR]) => Interrupted::Idle,
+                _ => Interrupted::Kernel,
+            });
+        }
+        fp = older;
+    }
+    Err(format!("cpu {cpu} handles an interrupt without an exception").into())
+}
+
+/// Have a CPU fail at the start of the handler of an interrupt that came in the middle of `wanted`.
+/// Each interrupt is looked at, as those of one CPU can always come just before those of another.
+/// The others stand still while the handler has the instruction that fails, so none of
+/// them fails instead.
+fn fail_in_interrupt(gdb: &mut Gdb, places: &Places, wanted: Interrupted) -> Result<()> {
+    let start = Instant::now();
+    while start.elapsed() < SETTLE {
+        gdb.run_to(places.interrupt)?;
+        let states = gdb.states()?;
+        for (cpu, state) in states.iter().enumerate().filter(|(_, s)| s.pc == places.interrupt) {
+            if interrupted(gdb, places, cpu, state.fp)? != wanted {
+                gdb.step(cpu)?;
+                continue;
+            }
+            let [code] = gdb.read(cpu, places.interrupt)?;
+            gdb.write(places.interrupt, &FAIL.to_le_bytes())?;
+            gdb.step(cpu)?;
+            gdb.write(places.interrupt, &code.to_le_bytes())?;
+            return match gdb.states()?[cpu].pc {
+                pc if pc == places.interrupt => Err(format!("cpu {cpu} did not fail").into()),
+                _ => Ok(()),
+            };
+        }
+    }
+    Err(format!("no interrupt came in the middle of {wanted:?}").into())
 }
 
 impl Places {
@@ -184,6 +278,8 @@ impl Places {
             stop: find("aarch64::fatal::stop")?,
             switch: find("aarch64::swtch::swtch")?.start,
             interrupt: find("aarch64::gic::irq")?.start,
+            entry: find("aarch64::trap::entry::trap_entry")?,
+            scheduler: find("port::proc::sched::scheduler")?,
             panic: find("aarch64::runtime::oom")?.start,
             print: find("aarch64::stack::here::print_start")?.start,
         })
@@ -326,6 +422,7 @@ fn prints_stack(machine: &mut Machine, places: &Places, case: &Case) -> Result<S
     let before = machine.printed().len();
     let states = run_until(&mut gdb, SETTLE, |states| idle(states).is_some())?;
     let cpu = idle(&states).expect("one is");
+    machine.type_keys(case.keys)?;
     (case.fail)(&mut gdb, places, cpu, states[cpu])?;
     machine.type_keys(b"\n")?;
     let start = Instant::now();
@@ -342,6 +439,9 @@ fn prints_stack(machine: &mut Machine, places: &Places, case: &Case) -> Result<S
                 true => RESET_SAID.iter().any(|said| printed[before..].contains(said)),
                 false => places.is_stopped(gdb.states()?[cpu]),
             };
+            if has_ended && case.is_all && !is_end(&printed[before..], case.expected) {
+                return Err(format!("when {}: the stack goes on", case.name).into());
+            }
             if has_ended {
                 return Ok(format!("ok, a panic comes to its end when {}", case.name));
             }
@@ -358,6 +458,13 @@ fn prints_stack(machine: &mut Machine, places: &Places, case: &Case) -> Result<S
 fn missing<'a>(text: &str, expected: &[&'a str]) -> Option<&'a str> {
     let mut lines = text.lines();
     expected.iter().copied().find(|expected| !lines.any(|line| line.contains(expected)))
+}
+
+/// Whether no line of a stack comes after the last of `expected`, which are all in `text`.
+fn is_end(text: &str, expected: &[&str]) -> bool {
+    let mut lines = text.lines();
+    expected.iter().for_each(|expected| _ = lines.find(|line| line.contains(expected)));
+    !lines.next().is_some_and(|line| line.starts_with("  "))
 }
 
 /// Do what the module says with the machine behind `gdb`, whose shell computes.  A CPU that is
@@ -458,6 +565,8 @@ ffff8000000b0000 0000000000000040 t aarch64::swtch::swtch
 ffff8000000b1000 0000000000000140 t aarch64::stack::here::print_start
 ffff8000000b2000 0000000000000140 t aarch64::gic::irq
 ffff8000000b3000 0000000000000024 t aarch64::runtime::oom
+ffff8000000b4000 00000000000000e0 t aarch64::trap::entry::trap_entry
+ffff8000000b5000 0000000000000200 T port::proc::sched::scheduler
 ffff80000088d650 0000000000000018 d aarch64::fatal::FATAL (.llvm.10921556009089104624)
 ";
 
@@ -470,6 +579,8 @@ ffff80000088d650 0000000000000018 d aarch64::fatal::FATAL (.llvm.109215560090891
         let expected = Places {
             switch: 0xffff_8000_000b_0000,
             interrupt: 0xffff_8000_000b_2000,
+            entry: 0xffff_8000_000b_4000..0xffff_8000_000b_40e0,
+            scheduler: 0xffff_8000_000b_5000..0xffff_8000_000b_5200,
             panic: 0xffff_8000_000b_3000,
             print: 0xffff_8000_000b_1000,
             start: 0xffff_8000_0000_0000,
@@ -489,10 +600,20 @@ ffff80000088d650 0000000000000018 d aarch64::fatal::FATAL (.llvm.109215560090891
         assert_eq!(missing(text, &["one", "one", "  two"]), Some("  two"));
     }
 
+    #[test]
+    fn a_stack_that_goes_on_is_seen() {
+        let expected = ["stack:", "    one"];
+        assert!(is_end("stack:\r\n    one+0x4\r\n", &expected));
+        assert!(is_end("stack:\n    one+0x4\nconsole: resetting\n    two\n", &expected));
+        for next in ["    two", "  in an exception, which interrupted"] {
+            assert!(!is_end(&format!("stack:\n    one+0x4\n{next}\n"), &expected));
+        }
+    }
+
     /// A CPU has stopped only in the one function and with interrupts masked.
     #[test]
     fn a_stopped_cpu_is_told_from_an_idle_one() {
-        let at = |pc, pstate| State { sp: 0, pc, pstate };
+        let at = |pc, pstate| State { pc, pstate, ..State::default() };
         let (idle, stop) = (0xffff_8000_0009_687c, 0xffff_8000_000a_cdf0);
         let places = places();
         assert!(places.is_idle(at(idle, 0x3c5)) && !places.is_stopped(at(idle, 0x3c5)));

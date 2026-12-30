@@ -48,6 +48,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bc"
+version = "0.1.0"
+
+[[package]]
+name = "bc-cmd"
+version = "0.1.0"
+dependencies = [
+ "bc",
+ "libr9",
+]
+
+[[package]]
 name = "bind"
 version = "0.1.0"
 dependencies = [
@@ -231,10 +243,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "file"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "fileserver"
 version = "0.1.0"
 dependencies = [
  "ninep",
+]
+
+[[package]]
+name = "fmt"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
 ]
 
 [[package]]
@@ -371,6 +399,13 @@ dependencies = [
 [[package]]
 name = "ninep"
 version = "0.1.0"
+
+[[package]]
+name = "ns"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
 
 [[package]]
 name = "pbd"
@@ -594,6 +629,7 @@ dependencies = [
  "command",
  "ninep",
  "regexp",
+ "tar",
 ]
 
 [[package]]
