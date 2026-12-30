@@ -37,6 +37,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cal"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "cat"
 version = "0.1.0"
 dependencies = [
@@ -57,6 +65,14 @@ version = "0.1.0"
 dependencies = [
  "cbuild",
  "libc",
+]
+
+[[package]]
+name = "chmod"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
 ]
 
 [[package]]
@@ -477,6 +493,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "time"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "tone"
 version = "0.1.0"
 dependencies = [
@@ -489,6 +512,7 @@ version = "0.1.0"
 dependencies = [
  "cformat",
  "command",
+ "ninep",
  "regexp",
 ]
 

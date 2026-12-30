@@ -74,7 +74,7 @@ pub(super) fn pipe() -> (File, File) {
 }
 
 /// The time of the console's device.
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     libr9::file_number(libr9::TIME).unwrap_or_else(|err| libr9::fail(libr9::TIME, err))
 }
 

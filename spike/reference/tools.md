@@ -122,3 +122,32 @@ the second. Both files are in order by that field. `-` is standard input.
 - **9f** The suffix is only for names from a subexpression, which have no stem. What comes before the first match goes to the first of `xaa` and on. After `xzz` the
   rest goes to the last file, and `split` says so.
 - **r9** An empty file makes no piece. A name that comes twice is the later piece's.
+
+## chmod
+
+`chmod mode file ...`: changes the mode of each file. The mode is octal, or `[who] op permission`.
+
+- Octal: `0400 0200 0100` read, write and execute (search) for the owner, `0070` for the group, `0007` for others. 9front's page also has the bits for `a`, `l` and `t` there.
+- Who: letters of `u g o a`; `a` is all three and the default. Op: `+` adds, `-` takes away, `=` sets, and resets all other bits. Permission: letters of `r w x`, `a` append
+  only, `l` exclusive use, `t` temporary.
+- **9f** (`chmod.c`) An octal mode changes only the nine permission bits, and leaves append, exclusive and temporary. With `=` the bits of those not named stay, and append, exclusive and
+  temporary are set or cleared as the letters say. No permission after the op is allowed. The other files are done after one that fails.
+- **r9** An octal mode is at most `0777`. Nothing checks a mode before M20. Files in memory (`ramfs`) refuse `a`, `l` and `t`.
+
+## time
+
+`time command [arg ...]`: runs the command, and then prints on descriptor 2 its user, system and real time in seconds, and the command line.
+
+- **9f** (`time.c`) The line is as `0.01u 0.02s 1.50r`, a space, a tab, a space and the command with at most five arguments and then `...`. If the status isn't empty it follows as ` # status=`.
+  `time` has the command's status. The command is looked for as it is, and then in `/bin`. An interrupt ends the command, and `time` still prints.
+- **r9** The kernel doesn't keep user and system times before M17, so only `1.50r` is printed. A name with a `/` is not looked for in `/bin`, and one without is only there.
+
+## cal
+
+`cal [month] [year]`: a month's calendar. The month is 1 to 12, a name in lower case or its first three letters; the year 1 to 9999. What is missing is the current one. One argument
+above 12 is a year, and all its months are printed. The calendar is England's: `cal sep 1752` lacks the days from 3 to 13. The year always starts in January.
+
+- 9front adds `-s 1..7`, the first day of the week from Monday to Sunday. Sunday is the default.
+- **9f** (`cal.c`) A month is a line with three blanks, the name's first three letters and the year; the days of the week `S M Tu W Th F S`, each in 2 places, with a space between; and a line for each of 6 weeks, with nothing
+  after the last day. A year has three months side by side, with three blanks between, each under its name, and the year alone above. Years up to 1752 are Julian.
+- **r9** `sept` is a month too, and a name may have capital letters. A year has no empty lines at its start and end, and a month none after its last week. The date is GMT, as `date` has it. `-s` is taken from 9front.

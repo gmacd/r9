@@ -1,7 +1,7 @@
 //! The checks of the commands of the `tools` crate, which is tested on the host: what they do with
 //! files, descriptors and errors.
 
-use super::tools::{ends_with, pipe, start};
+use super::tools::{ends_with, now, pipe, start};
 use super::*;
 
 /// Run every check.
@@ -11,6 +11,7 @@ pub fn check() {
     check_dumps();
     check_dd();
     check_pairs();
+    check_chmod();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -189,4 +190,51 @@ fn check_pairs() {
     fails("split", &["-e", "("], &[("(", "unmatched (")]);
     leave("/tmp/pairs");
     libr9::println!("comm, join and split: ok");
+}
+
+/// `chmod` of files and of a directory, `time` of commands that end in several ways, and `cal`.
+fn check_chmod() {
+    enter("/tmp/chmod");
+    make_file("a", b"", 0o644);
+    make_file("b", b"", 0o600);
+    make_dir("d");
+    let modes = || ["a", "b", "d"].map(|name| path_stat(name).map_or(0, |stat| stat.mode));
+    works("chmod", &["go+w", "a", "b", "d"]);
+    expect(modes() == [0o666, 0o622, libr9::DMDIR | 0o777], "chmod go+w did something else");
+    works("chmod", &["750", "a", "d"]);
+    expect(modes() == [0o750, 0o622, libr9::DMDIR | 0o750], "chmod 750 did something else");
+    fails("chmod", &["-x", "none", "a"], &[("none", NOT_FOUND)]);
+    expect(modes()[0] == 0o640, "chmod stopped at a file that is not there");
+    let wrong: [&[&str]; 4] = [&[], &["644"], &["888", "a"], &["+q", "a"]];
+    misused("chmod", "[0777 | [ugoa][+-=][rwxalt]] file ...", &wrong);
+
+    let time = |args: &[&str]| {
+        let ran = capture("/boot/bin/time", args, b"in");
+        let line = ran.errors.lines().last().unwrap_or("").split_once("r \t ");
+        let (real, line) = line.unwrap_or_else(|| libr9::exits("selftest: time printed no time"));
+        let is_time = real.split_once('.').is_some_and(|(whole, part)| {
+            whole.parse::<u64>().is_ok() && part.len() == 2 && part.parse::<u8>().is_ok()
+        });
+        expect(is_time, "time printed something else");
+        (ran.output, String::from(line), ran.status)
+    };
+    let done = |output: &str, line: &str, status: &str| (output.into(), line.into(), status.into());
+    expect(time(&["/boot/bin/cat"]) == done("in", "/boot/bin/cat", ""), "time of cat");
+    let many = ["/boot/bin/echo", "1", "2", "3", "4", "5"];
+    expect(time(&many) == done("1 2 3 4 5\n", "/boot/bin/echo 1 2 3 4 ...", ""), "time of echo");
+    let failed = done("", "/boot/bin/test # status=false", "false");
+    expect(time(&["/boot/bin/test"]) == failed, "time of a command that fails");
+    let missing = done("", "none # status=file does not exist", NOT_FOUND);
+    expect(time(&["none"]) == missing, "time of no command");
+    misused("time", "command [arg ...]", &[&[]]);
+
+    let sep =
+        " S  M Tu  W Th  F  S\n       1  2 14 15 16\n17 18 19 20 21 22 23\n24 25 26 27 28 29 30\n";
+    prints("cal", &["sep", "1752"], &format!("   Sep 1752\n{sep}"));
+    let year = Date::from_seconds(now().cast_signed()).year;
+    let this = capture("/boot/bin/cal", &[], b"").output;
+    expect(this.lines().next().is_some_and(|line| line.ends_with(&format!(" {year}"))), "cal");
+    misused("cal", "[-s 1..7] [month] [year]", &[&["0"], &["1", "2", "3"]]);
+    leave("/tmp/chmod");
+    libr9::println!("chmod, time and cal: ok");
 }

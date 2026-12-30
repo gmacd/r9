@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+pub mod cal;
+pub mod chmod;
 pub mod comm;
 pub mod dd;
 pub mod dump;

@@ -105,6 +105,7 @@ du: ok
 xd, strings and sum: ok
 dd: ok
 comm, join and split: ok
+chmod, time and cal: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok

@@ -5,10 +5,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
-use command::{Error, OwnedStat};
+use command::{Date, Error, OwnedStat};
 use ninep::Stat;
 
-use crate::{comm, dd, dump, join, split, strings, sum, tail, tr, usage};
+use crate::{cal, chmod, comm, dd, dump, join, split, strings, sum, tail, tr, usage};
 
 /// The lengths of the blocks that input is given in.
 const STEPS: [usize; 6] = [1, 2, 3, 5, 16, 100_000];
@@ -715,5 +715,104 @@ fn du_reads_its_command_line() {
     assert_eq!(files, ["a", "b"]);
     for line in ["-b", "-b 0", "-b x", "-b 1m", "-p x", "-p", "-z", "-b k"] {
         assert!(parse(line).is_none(), "{line}");
+    }
+}
+
+fn cal_of(line: &str) -> String {
+    let calendar = cal::Calendar::parse(words(line).into_iter(), || (12, 2026));
+    calendar.expect(line).to_string()
+}
+
+#[test]
+fn cal_prints_a_month() {
+    let sep = "   Sep 1752\n S  M Tu  W Th  F  S\n       1  2 14 15 16\n17 18 19 20 21 22 23\n24 25 26 27 28 29 30\n";
+    for line in ["sep 1752", "SEP 1752", "9 1752", "september 1752", "sept 1752"] {
+        assert_eq!(cal_of(line), sep, "{line}");
+    }
+    let dec = "   Dec 2026\n S  M Tu  W Th  F  S\n       1  2  3  4  5\n 6  7  8  9 10 11 12\n13 14 15 16 17 18 19\n20 21 22 23 24 25 26\n27 28 29 30 31\n";
+    for line in ["", "12", "dec", "december 2026"] {
+        assert_eq!(cal_of(line), dec, "{line}");
+    }
+    let monday = " M Tu  W Th  F  S  S\n    1  2  3  4  5  6\n 7  8  9";
+    assert!(cal_of("-s 1").contains(monday));
+    assert_eq!(cal_of("-s7"), dec);
+    assert!(cal_of("aug 2026").ends_with("\n30 31\n"));
+}
+
+#[test]
+fn cal_prints_a_year() {
+    let year = cal_of("2026");
+    let lines: Vec<&str> = year.lines().collect();
+    assert_eq!(lines[0], format!("{}2026", " ".repeat(32)));
+    assert_eq!(lines[1], "");
+    assert_eq!(lines[2], "         Jan                    Feb                    Mar");
+    assert_eq!(lines[3], [" S  M Tu  W Th  F  S"; 3].join("   "));
+    assert_eq!(lines[4], "             1  2  3    1  2  3  4  5  6  7    1  2  3  4  5  6  7");
+    assert_eq!(lines[8], "25 26 27 28 29 30 31                          29 30 31");
+    assert_eq!((lines[9], lines.iter().filter(|line| line.is_empty()).count()), ("", 4));
+    assert!(lines.iter().all(|line| line.trim_end() == *line));
+}
+
+/// The day of the week in which each month starts, by the calendar of `date`, and by a count from
+/// the start of the Gregorian calendar back.
+#[test]
+fn every_month_starts_where_the_last_ended() {
+    let first = |text: &str| -> usize {
+        let line = text.lines().nth(2).expect("a week");
+        (line.len() - line.trim_start().len()) / 3
+    };
+    let mut start = 6;
+    for year in 1..=9999 {
+        for month in 1..=12 {
+            let text = cal_of(&format!("{month} {year}"));
+            assert_eq!(first(&text), start, "{month} {year}");
+            let count = text.lines().skip(2).flat_map(str::split_ascii_whitespace).count();
+            start = (start + count) % 7;
+            if year >= 1970 && month == 1 {
+                let days = (1970..year)
+                    .map(|y| 365 + i64::from(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)));
+                let date = Date::from_seconds(days.sum::<i64>() * 86400);
+                assert_eq!((date.year, usize::from(date.weekday)), (i64::from(year), first(&text)));
+            }
+        }
+    }
+}
+
+#[test]
+fn cal_refuses_wrong_command_lines() {
+    let parse = |line| cal::Calendar::parse(words(line).into_iter(), || (1, 2000));
+    for line in
+        ["0", "10000", "x", "se", "13 2000", "1 0", "1 x", "1 2 3", "-s", "-s 0", "-s 8", "-x"]
+    {
+        assert_eq!(parse(line), None, "{line}");
+    }
+    assert_eq!(parse("13").map(|calendar| (calendar.year, calendar.month)), Some((13, None)));
+}
+
+#[test]
+fn chmod_changes_the_bits_asked_for() {
+    use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP};
+    for (change, mode, new) in [
+        ("644", 0o777, 0o644),
+        ("0", DMDIR | DMAPPEND | 0o777, DMDIR | DMAPPEND),
+        ("0777", 0, 0o777),
+        ("+x", 0o644, 0o755),
+        ("-w", 0o666, 0o444),
+        ("go-rwx", 0o755, 0o700),
+        ("u+w", 0o444, 0o644),
+        ("a+w", 0o444, 0o666),
+        ("o=r", 0o777, 0o774),
+        ("=r", DMDIR | DMAPPEND | 0o777, DMDIR | 0o444),
+        ("ug=", 0o777, 0o007),
+        ("+a", 0o644, DMAPPEND | 0o644),
+        ("u+l", 0, DMEXCL),
+        ("-at", DMAPPEND | DMTMP | 0o6, 0o6),
+        ("+", 0o12, 0o12),
+    ] {
+        let changed = chmod::Change::parse(change).map(|change| change.apply(mode));
+        assert_eq!(changed, Some(new), "{change} {mode:o}");
+    }
+    for wrong in ["", "8", "1000", "77777777777777", "u", "x+r", "+z", "u+r,g+w", "+r-w", "é"] {
+        assert_eq!(chmod::Change::parse(wrong), None, "{wrong}");
     }
 }

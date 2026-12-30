@@ -6,7 +6,5 @@ edition = "2024"
 [dependencies]
 cformat = { path = "../cformat" }
 command = { path = "../command" }
-regexp = { path = "../regexp" }
-
-[dev-dependencies]
 ninep = { path = "../ninep" }
+regexp = { path = "../regexp" }
