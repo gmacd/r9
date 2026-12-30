@@ -627,6 +627,9 @@ QEMU with `-icount` on one CPU, the same programs in each kernel; `checkpoints/M
 What is lost: when a function that calls nothing faults, its caller is only in x30, and is printed as `perhaps`. A `panic!` is always in a function that calls. The other way out is
 no records at all, and then no stacks. It is still over 3 % for a bare call, so it is Graham's to confirm. The time on the board is not measured.
 
+On the Pi 500+, 2026-12-30, 153195e with the records and without, `selftest cost` three times each: a call 211 to 238 ns against 214 to 223, a byte through a pipe and back 6502 to 6588 ns
+against 6423 to 6431, a read of 8192 bytes 2215 to 2310 ns against 2212 to 2245. That is about 1 %, so the records stay.
+
 ## 93. A spin lock is offered to the next CPU in turn, but another may take it if that one doesn't come
 
 2026-12-30, S-93. The lock was a queue that handed itself on in strict order. Under an emulator the host often doesn't run the next CPU just then, and nobody else could take a lock

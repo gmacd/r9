@@ -47,3 +47,8 @@ This in turn, with a `delete`, shows the caches: a breakpoint that is taken out 
 
 - All as above: the open point of `reviews/M17-T8.md` is closed.
 - The program ends with `breakpoint`, or runs past one: the log, the number of the round, and whether `selftest crowd` failed too. T8 and T9 stay on their branch then.
+
+## Done, 2026-12-30
+
+At 153195e, by network boot, while nobody was at the Pi. Step 1: `netboot: ok` 11 times of 11; `selftest crowd` 100 times without a failure, 0.4 s each. Step 2: every answer as in QEMU; the ten
+rounds gave ten `breakpoint:` lines at `assign+0x0`, ten `step:` lines and no `ended`, and the program still ran after.
