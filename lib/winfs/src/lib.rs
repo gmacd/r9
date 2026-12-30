@@ -9,7 +9,8 @@
 //! is counted from the corner of the window's picture, and that one read of each can wait.
 //! Its `cons` and `consctl` are as the kernel's, which `port/src/cons.rs` describes, but that
 //! `notegroup` needs a pid, and what is written to `cons` is the text of the window, which
-//! `lib/wintext` describes.  The text is to be seen while no program has `fb` open to write,
+//! `lib/wintext` describes.  `saves` and a pid, written to `consctl`, says that this program has
+//! something to save when the machine is halted, for as long as that file is open.  The text is to be seen while no program has `fb` open to write,
 //! and gets the characters that are typed while none has `kbd` open.  `text` has all of it, and
 //! `snarf`, which is the same file in all windows, what was cut or copied.  `m x y` written to
 //! `mouse` puts the mouse at a place in the window, and is only for the current one.

@@ -74,7 +74,8 @@ gives that of the window that is moved with it
 has a line for each hidden window, with its number and title
 .TP
 .B /mnt/groups
-has a line for each window, with its number and a process of the note group that gets its notes
+has a line for each window, with its number and a process of the note group that gets its notes,
+and one more for each program that said that it saves something
 .PD
 .PP
 A program in a window finds its own in
@@ -82,6 +83,11 @@ A program in a window finds its own in
 with
 .B /dev/snarf
 for the text that was cut.
+A program that has something to save when the machine is halted writes
+.B saves
+and its process number to
+.BR /dev/consctl ,
+and keeps that open.
 .SH SEE ALSO
 .IR window (1),
 .IR menu (1),

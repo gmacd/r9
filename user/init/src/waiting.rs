@@ -4,7 +4,8 @@
 //! one.  The window of a shell that ended with `halt` stays until that shell is done, as a
 //! `hangup` would cut it short.  A process of its own does this, since a window system that hangs
 //! would hold `init`.  It tells the note groups of the windows' programs.  A program that has left
-//! its group, as a server does, isn't waited for.
+//! its group, as a server or a job of the shell does, isn't waited for, unless it said that it saves
+//! something, as `acme` does.
 //!
 //! All have [`LIMIT`] together.  After [`WORD`] the console says who is still there, and so does a
 //! window, as the console isn't on the screen.  From then on another `halt` ends the wait, one that
@@ -40,16 +41,20 @@ const HELPER: u64 = libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG | libr9::RFNOW
 pub fn await_programs(shell: u64) {
     let (began, halts) = (libr9::nsec(), HALTS.load(Ordering::Relaxed));
     let init = libr9::own_pid().unwrap_or(0);
-    let mut windows = Windows::end().map_err(|err| libr9::report("windows", err)).ok();
+    let mut windows = None;
     let mut said: Option<String> = None;
     let (mut has_window, mut has_reader) = (false, false);
     loop {
+        if windows.is_none() {
+            windows = Windows::end(init).ok();
+        }
         let left = left(windows.as_mut());
         let passed = libr9::nsec() - began;
         let is_told = HALTS.load(Ordering::Relaxed) != halts;
-        if left.is_empty() {
+        if windows.is_some() && left.as_ref().is_ok_and(Vec::is_empty) {
             return;
         }
+        let left = left.unwrap_or_default();
         if passed > LIMIT || is_told && passed > WORD {
             let why = if passed > LIMIT { "" } else { "told again, " };
             for Process { pid, name, .. } in left {
@@ -57,7 +62,7 @@ pub fn await_programs(shell: u64) {
             }
             return;
         }
-        if passed > WORD {
+        if passed > WORD && !left.is_empty() {
             let said = said.get_or_insert_with(|| {
                 let said = say(&left);
                 said.lines().for_each(|line| libr9::println!("init: {line}"));
@@ -94,9 +99,9 @@ struct Windows {
 
 impl Windows {
     /// Start to delete all windows.
-    fn end() -> Result<Windows, Error> {
+    fn end(init: u64) -> Result<Windows, Error> {
         let (told, to) = File::pipe()?;
-        let pid = start(|| delete_windows(&to))?;
+        let pid = start(|| delete_windows(&to, init))?;
         Ok(Windows { pid, told, groups: Vec::new(), are_told: false })
     }
 
@@ -126,9 +131,9 @@ fn start(work: impl FnOnce() -> Result<(), Error>) -> Result<u64, Error> {
     }
 }
 
-/// The processes that are to end first and have not.  Whether that which deletes the windows has
+/// The processes that are to end first and have not, or an error when they can't be listed.  Whether that which deletes the windows has
 /// ended is asked before what it told is taken, as it tells before it ends.
-fn left(windows: Option<&mut Windows>) -> Vec<Process> {
+fn left(windows: Option<&mut Windows>) -> Result<Vec<Process>, Error> {
     let mut deleting = None;
     let mut groups = &[][..];
     if let Some(windows) = windows {
@@ -144,7 +149,7 @@ fn left(windows: Option<&mut Windows>) -> Vec<Process> {
                 || !groups.is_empty()
                     && group_of(process.pid).is_some_and(|own| groups.contains(&own)))
     };
-    libr9::processes().unwrap_or_default().into_iter().filter(is_left).collect()
+    Ok(libr9::processes()?.into_iter().filter(is_left).collect())
 }
 
 fn is_halting(pid: u64) -> bool {
@@ -156,9 +161,11 @@ fn group_of(pid: u64) -> Option<u64> {
     libr9::file_number(&format!("/proc/{pid}/noteid")).ok().filter(|&group| group != 0)
 }
 
-/// Delete each window until there is none but that of [`read_window`], and tell the groups of their programs.  Those that a
-/// read of the list has no room for have their turn when others are gone.
-fn delete_windows(to: &File) -> Result<(), Error> {
+/// Delete each window until there is none but that of [`read_window`], and tell the groups of
+/// their programs.  A window has a line for each group, and stays while one of them is of a shell
+/// that isn't done.  Lines that a read of the list has no room for have their turn when others are
+/// gone.
+fn delete_windows(to: &File, init: u64) -> Result<(), Error> {
     let posted = File::open(POSTED, libr9::ORDWR)?;
     libr9::path_mount(&posted, "/mnt", libr9::MREPL, None)?;
     drop(posted);
@@ -171,19 +178,26 @@ fn delete_windows(to: &File) -> Result<(), Error> {
         let pids = HALTING.iter().map(|slot| slot.load(Ordering::Relaxed));
         let busy: Vec<_> =
             pids.filter(|&pid| pid != 0 && !libr9::has_ended(pid)).filter_map(group_of).collect();
-        let (mut is_one_deleted, mut is_one_left) = (false, false);
-        for line in list.lines() {
+        let split = |line: &'_ str| {
             let (window, pid) = line.split_once(' ').unwrap_or((line, ""));
-            let group = pid.parse().ok().and_then(group_of);
-            if group.is_some() && group == own {
+            (String::from(window), pid.parse().ok())
+        };
+        let lines: Vec<(String, Option<u64>)> = list.lines().map(split).collect();
+        let is_busy = |group: Option<u64>| group.is_some_and(|group| busy.contains(&group));
+        let (mut is_one_deleted, mut is_one_left) = (false, false);
+        for (window, pid) in &lines {
+            let group = pid.and_then(group_of);
+            let is_own = group.is_some() && group == own;
+            if is_own && *pid != Some(init) {
                 continue;
             }
             is_one_left = true;
-            if let Some(group) = group.filter(|group| !told.contains(group)) {
+            if let Some(group) = group.filter(|group| !is_own && !told.contains(group)) {
                 to.write(&group.to_le_bytes())?;
                 told.push(group);
             }
-            if group.is_none_or(|group| !busy.contains(&group)) {
+            let mut same = lines.iter().filter(|(other, _)| other == window);
+            if !same.any(|(_, pid)| is_busy(pid.and_then(group_of))) {
                 is_one_deleted = true;
                 let _ = File::open(&format!("/mnt/{window}/wctl"), libr9::OWRITE)
                     .and_then(|wctl| wctl.write(b"delete"));
