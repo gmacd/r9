@@ -357,7 +357,9 @@ fn recover(
 /// message of a panic.
 fn listen_on(terminal: &Terminal, events: &mpsc::Receiver<Event>, log: &mut File) -> Result<()> {
     let end = Instant::now() + AFTER_PANIC;
-    while let Ok(event) = events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+    while let Some(left) = end.checked_duration_since(Instant::now())
+        && let Ok(event) = events.recv_timeout(left)
+    {
         if let Event::Console(bytes) = event {
             log.write_all(&bytes)?;
             terminal.console(&bytes);

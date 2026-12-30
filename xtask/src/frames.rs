@@ -28,8 +28,8 @@ struct Allowance {
 ///
 /// - The vector table is sixteen entries of one 304-byte trap frame each, of
 ///   which an exception takes one.
-/// - The page allocator, the PCIe link and the USB controllers of RP1 are each set up once, as the kernel
-///   starts and before any process runs, near the top of its stack.
+/// - The page allocator, the PCIe link and the USB controllers of RP1 are each set up once, as the
+///   kernel starts and before any process runs, near the top of its stack.
 const ALLOWED: [Allowance; 4] = [
     Allowance { name: "aarch64::trap::entry::exception_vectors", limit: 5120 },
     Allowance {

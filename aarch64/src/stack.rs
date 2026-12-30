@@ -57,6 +57,8 @@ struct Walk<M> {
     left: usize,
     /// Whether the next record is that of the registers which an exception saved.
     is_trap: bool,
+    /// Whether the last record points to itself or to one below it in the same stack.
+    goes_back: bool,
 }
 
 impl<M: Machine> Iterator for Walk<M> {
@@ -64,7 +66,7 @@ impl<M: Machine> Iterator for Walk<M> {
 
     /// The outermost function has nothing to return to, so what its record says is left out.
     fn next(&mut self) -> Option<u64> {
-        if self.is_trap || self.left == 0 {
+        if self.is_trap || self.goes_back || self.left == 0 {
             return None;
         }
         let fp = self.fp;
@@ -75,19 +77,23 @@ impl<M: Machine> Iterator for Walk<M> {
         }
         self.left -= 1;
         self.is_trap = self.machine.is_from_trap(address);
-        if up <= fp && self.machine.stack(up) == self.machine.stack(fp) {
-            self.left = 0;
-        }
+        self.goes_back = up <= fp && self.machine.stack(up) == self.machine.stack(fp);
         Some(address)
     }
 }
 
 impl<M: Machine> Walk<M> {
-    /// What the exception that the walk has come to interrupted.
+    /// What the exception that the walk has come to interrupted.  The chain ends at one that
+    /// interrupted a program, but not at one whose registers can't be read.
     fn interrupted(&mut self) -> Option<Place> {
-        let place = core::mem::take(&mut self.is_trap).then(|| self.machine.interrupted(self.fp));
-        self.fp = place.flatten().map_or(if place.is_some() { 0 } else { self.fp }, |at| at.fp);
-        place.flatten()
+        if self.goes_back || !core::mem::take(&mut self.is_trap) {
+            return None;
+        }
+        let place = self.machine.interrupted(self.fp);
+        if place.is_some() || self.machine.read(self.fp).is_some() {
+            self.fp = place.map_or(0, |place| place.fp);
+        }
+        place
     }
 }
 
@@ -100,7 +106,7 @@ fn write(
     start: Result<Place, u64>,
 ) -> fmt::Result {
     let fp = start.map_or_else(|fp| fp, |place| place.fp);
-    let mut walk = Walk { machine, fp, left: DEPTH, is_trap: false };
+    let mut walk = Walk { machine, fp, left: DEPTH, is_trap: false, goes_back: false };
     writeln!(out, "stack:")?;
     if let Err(why) = names {
         writeln!(out, "    no names: {why}")?;
@@ -116,6 +122,9 @@ fn write(
     }
     match walk.fp {
         0 => Ok(()),
+        fp if walk.goes_back => {
+            writeln!(lines.out(), "    the stack is damaged: it goes back to {fp:#x}")
+        }
         fp if walk.left == 0 => writeln!(lines.out(), "    and more, from {fp:#x}"),
         fp => writeln!(lines.out(), "    the stack is damaged: no record at {fp:#x}"),
     }
@@ -216,7 +225,7 @@ mod here {
     #[inline(never)]
     fn print_start(start: Result<Place, u64>) {
         let names = Names::parse_first(kmem::names());
-        let names = names.as_ref().map_err(|err| err.as_str());
+        let names = names.as_ref().map_err(|_| "the kernel's table is missing or damaged");
         let _ = super::write(&mut Console, Cpu, names, &follows_call, start);
     }
 }
@@ -302,9 +311,15 @@ mod tests {
     #[test]
     fn a_circle_ends() {
         let down = Made::default().record(0x100, 0x140, 0x10).record(0x140, 0x100, 0x20);
-        assert_eq!(down.from(0x100), "    0x10\n    0x20\n    and more, from 0x100\n");
+        assert_eq!(
+            down.from(0x100),
+            "    0x10\n    0x20\n    the stack is damaged: it goes back to 0x100\n"
+        );
         let itself = Made::default().record(0x100, 0x100, 0x10);
-        assert_eq!(itself.from(0x100), "    0x10\n    and more, from 0x100\n");
+        assert_eq!(
+            itself.from(0x100),
+            "    0x10\n    the stack is damaged: it goes back to 0x100\n"
+        );
         let two = Made::default().record(0x100, SLOT, 0x10).record(SLOT, 0x100, 0x20);
         let said = two.from(0x100);
         assert_eq!(said.lines().count(), DEPTH + 1, "{said}");
@@ -325,6 +340,9 @@ mod tests {
             .record(0x300, 0x340, 0x60)
             .record(0x340, 0, 0x70);
         assert_eq!(made.clone().from(0x100), "    0x999\n");
+        let lost = Made::default().record(0x100, 0x200, TRAP);
+        let want = "    0x999\n    the stack is damaged: no record at 0x200\n";
+        assert_eq!(lost.from(0x100), want);
         made.interrupted.insert(0x200, Place { pc: 0x44, lr: 0x50, fp: 0x300 });
         let want = "    0x999\n  in an exception, which interrupted\n    0x44\n    0x50 perhaps\n    0x60\n";
         assert_eq!(made.from(0x100), want);

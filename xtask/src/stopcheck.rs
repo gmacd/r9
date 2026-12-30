@@ -68,8 +68,10 @@ struct Places {
 const SLOT: u64 = 0x7fff;
 const IN_GUARD: u64 = 0x2000;
 
-/// The keys that reset the machine.
+/// The keys that reset the machine, and what the kernel says to them, on a machine that it can
+/// reset and on another.
 const RESET: &[u8] = b"\x14\x14r";
+const RESET_SAID: [&str; 2] = ["console: resetting", "console: can't reset"];
 
 /// A way to fail, and what is printed then, in this order.
 struct Case {
@@ -77,7 +79,7 @@ struct Case {
     /// Have a CPU, which is idle and in this state, fail.
     fail: fn(&mut Gdb, &Places, usize, State) -> Result<()>,
     expected: &'static [&'static str],
-    /// Whether the machine can be reset by its keys then.
+    /// Whether the kernel listens to the reset keys then.  If not, the CPU must have stopped.
     resets: bool,
 }
 
@@ -316,7 +318,8 @@ fn stops_all(machine: &mut Machine, places: &Places) -> Result<String> {
     fail_one(&mut Gdb::connect(&machine.dir.join("gdb"))?, places)
 }
 
-/// Have an idle CPU of `machine` fail as `case` says, and check what is printed.
+/// Have an idle CPU of `machine` fail as `case` says, and check what is printed.  A key wakes the
+/// shell, as an idle machine may not switch to another process for long.
 fn prints_stack(machine: &mut Machine, places: &Places, case: &Case) -> Result<String> {
     let mut gdb = Gdb::connect(&machine.dir.join("gdb"))?;
     let idle = |states: &[State]| states.iter().position(|&state| places.is_idle(state));
@@ -324,6 +327,7 @@ fn prints_stack(machine: &mut Machine, places: &Places, case: &Case) -> Result<S
     let states = run_until(&mut gdb, SETTLE, |states| idle(states).is_some())?;
     let cpu = idle(&states).expect("one is");
     (case.fail)(&mut gdb, places, cpu, states[cpu])?;
+    machine.type_keys(b"\n")?;
     let start = Instant::now();
     let mut keys = case.resets.then_some(RESET);
     loop {
@@ -334,12 +338,17 @@ fn prints_stack(machine: &mut Machine, places: &Places, case: &Case) -> Result<S
             if let Some(keys) = keys.take() {
                 machine.type_keys(keys)?;
             }
-            if !case.resets || printed[before..].contains("console: resetting") {
+            let has_ended = match case.resets {
+                true => RESET_SAID.iter().any(|said| printed[before..].contains(said)),
+                false => places.is_stopped(gdb.states()?[cpu]),
+            };
+            if has_ended {
                 return Ok(format!("ok, a panic comes to its end when {}", case.name));
             }
         }
         if start.elapsed() > STOP {
-            let missing = missing.unwrap_or("console: resetting");
+            let end = if case.resets { RESET_SAID[0] } else { "a cpu that has stopped" };
+            let missing = missing.unwrap_or(end);
             return Err(format!("when {}: missing: {missing}", case.name).into());
         }
     }

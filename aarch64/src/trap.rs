@@ -145,6 +145,13 @@ mod entry {
         mov x0, sp
         add x29, sp, #{x29}
         bl {trap_unsafe}
+    1:
+        .pushsection .rodata.trap_return, "a"
+        .balign 8
+        .globl trap_return
+    trap_return:
+        .quad 1b
+        .popsection
 
         ldp x2, x3, [sp, #{elr_el1}]
         msr elr_el1, x2
@@ -223,14 +230,16 @@ pub fn emergency_stacks() -> core::ops::Range<usize> {
 const RECORD: usize = offset_of!(TrapFrame, x29);
 const _: () = assert!(offset_of!(TrapFrame, x30) == RECORD + 8);
 
-/// The bytes of `trap_entry` up to behind its only call, that of [`trap_unsafe`]: 28 instructions.
 #[cfg(not(test))]
-const ENTRY_LEN: u64 = 28 * 4;
+unsafe extern "C" {
+    /// The address behind the call in `trap_entry`, which puts it here.
+    safe static trap_return: u64;
+}
 
 /// Whether `address` is where [`trap_unsafe`] returns to.
 #[cfg(not(test))]
 pub fn is_from_trap(address: u64) -> bool {
-    address == entry::trap_entry as *const () as u64 + ENTRY_LEN
+    address == trap_return
 }
 
 /// Where the kernel was when it took an exception, or `None` if a program did.  `read` reads a word
