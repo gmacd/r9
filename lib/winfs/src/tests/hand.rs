@@ -21,7 +21,7 @@ fn told(text: &str) -> Vec<(u16, String)> {
 }
 
 /// Open `name` beside the windows and start a read of it with the tag `tag`.
-fn ask(client: &mut Client, name: &str, tag: u16) -> u32 {
+pub(super) fn ask(client: &mut Client, name: &str, tag: u16) -> u32 {
     let root = client.attach("").unwrap();
     let fid = client.open(root, name, OREAD).unwrap();
     assert!(client.start_read(tag, fid).is_empty());

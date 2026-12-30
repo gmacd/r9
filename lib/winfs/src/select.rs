@@ -87,6 +87,11 @@ impl Selector {
         self.hold.filter(is_there)
     }
 
+    /// The mouse is not the windows' any more, so nothing says when the button is let go.
+    pub fn forget(&mut self) {
+        self.hold = None;
+    }
+
     /// The mouse is as `now` says, which `inputs` was told, and is the windows'.  `is_press` says
     /// that no button was down before.
     pub fn point<M: Memory>(

@@ -1004,7 +1004,11 @@ impl<M: Memory> Server<M> {
         let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
         let now = Pointer { x, y, ..now };
         self.desk.set_cursor(Some((x, y)));
-        match self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out)) {
+        let rest = self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out));
+        if !matches!(rest, Rest::Windows) {
+            self.selector.forget();
+        }
+        match rest {
             Rest::Windows => {}
             Rest::Nothing => return,
             Rest::Remove(id) => {

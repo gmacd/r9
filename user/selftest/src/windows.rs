@@ -377,10 +377,15 @@ fn check_selected(screen: &Shown) {
     screen.expect_all(&[(41, 81, WHITE)]);
     let mousein = File::open("/dev/mousein", libr9::OWRITE);
     let Ok(mousein) = mousein else { libr9::exits("selftest: no /dev/mousein") };
-    for message in [b"A 72 70 0", b"A 72 70 1", b"A 45 90 1", b"A 45 90 0"] {
-        expect(mousein.write(message).is_ok(), "a move");
+    for message in ["A 72 70 0", "A 72 70 1", "A 45 90 1", "A 45 90 0", "A 150 300 0"] {
+        expect(mousein.write(message.as_bytes()).is_ok(), "a move");
     }
-    screen.expect_all(&[(118, 61, SELECTED), (68, 61, BLACK)]);
+    screen.expect_all(&[
+        (118, 61, SELECTED),
+        (68, 61, BLACK),
+        (150, 300, BLACK),
+        (151, 301, WHITE),
+    ]);
     tell(place, "wctl", "snarf");
     let second = listen("-r 200 60 100 80", "/dev/cons");
     tell(other, "wctl", "send");

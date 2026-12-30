@@ -1,6 +1,6 @@
 //! Selecting with the mouse, the scroll bar, `snarf`, `text`, and a mouse that a program moves.
 
-use super::hand::{drag, with_starter};
+use super::hand::{ask, drag, with_starter};
 use super::*;
 use crate::copies::{OPEN_MAX, SNARF_MAX};
 use crate::inputs::MOVES_MAX;
@@ -164,6 +164,33 @@ fn a_drag_ends_with_what_it_was_for() {
         }
         let frames = (0..10).take_while(|_| client.frame()).count();
         assert!(frames < 5, "it goes on after {how}");
+    }
+    for how in ["popup", "sweep", "pick", "drag"] {
+        let mut client = Client::new();
+        let [root, _] = with_text(&mut client, &"a line\n".repeat(20));
+        let (x, y) = at(0, 0);
+        drag(&mut client, &[(x, y, 0), (x, y, 1), (x + 30, 5, 1)]);
+        client.frame();
+        assert!(client.frame(), "it is not under way");
+        if how == "popup" {
+            client.attach("new -m -r 0 0 40 40").unwrap();
+        } else {
+            ask(&mut client, how, 7);
+        }
+        drag(&mut client, &[(x, 5, 0), (150, 5, 2), (150, 5, 0)]);
+        while client.frame() {}
+        let shown = client.get(root, "wctl").unwrap();
+        assert!(shown.ends_with("current\n"), "{how} is not over: {shown}");
+        let selected = |client: &mut Client| {
+            client.put(root, "wctl", "snarf").unwrap();
+            client.get(root, "snarf").unwrap()
+        };
+        let before = selected(&mut client);
+        assert!(!before.is_empty());
+        client.point(x + 20, y + 20, 0);
+        let frames = (0..10).take_while(|_| client.frame()).count();
+        assert!(frames < 5, "it goes on after the release under {how}");
+        assert_eq!(selected(&mut client), before, "{how}");
     }
 }
 
