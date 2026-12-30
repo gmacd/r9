@@ -6,10 +6,13 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 use std::{format, vec};
 
-use crate::{INK, KEPT, Note, PAPER, Terminal};
+use crate::{INK, KEPT, Note, PAPER, SELECTED, Terminal};
 
-/// The size of the window at first, which is a bit more than 12 columns and 5 rows.
-const SIZE: (usize, usize) = (127, 109);
+mod select;
+
+/// The size of the window at first, which is a bit more than 12 columns and 5 rows, and the scroll
+/// bar.
+const SIZE: (usize, usize) = (137, 109);
 const ROWS: usize = 5;
 
 /// The first cell of a tab in the model, and each other.
@@ -52,13 +55,63 @@ struct Model {
     column: usize,
     top: usize,
     is_following: bool,
+    /// How wide the scroll bar is, and between which characters what is selected was begun and ends.
+    bar: usize,
+    selection: [usize; 2],
 }
 
 impl Model {
     fn new(size: (usize, usize)) -> Model {
-        let (columns, height) = ((size.0 / font::WIDTH).max(1), (size.1 / font::HEIGHT).max(1));
-        let rows = vec![Row::default()];
-        Model { size, columns, height, rows, len: 0, column: 0, top: 0, is_following: true }
+        let bar = if size.0 < 40 { 0 } else { 10 };
+        let columns = ((size.0 - bar) / font::WIDTH).max(1);
+        let height = (size.1 / font::HEIGHT).max(1);
+        Model {
+            size,
+            columns,
+            height,
+            rows: vec![Row::default()],
+            len: 0,
+            column: 0,
+            top: 0,
+            is_following: true,
+            bar,
+            selection: [0; 2],
+        }
+    }
+
+    /// How many characters are before `row`.
+    fn before(&self, row: usize) -> usize {
+        let len = |rows: &[Row]| rows.iter().map(Row::len).sum::<usize>();
+        let (before, after) = self.rows.split_at(row);
+        if before.len() < after.len() { len(before) } else { self.len - len(after) }
+    }
+
+    /// How many characters are before the one nearest to `x`, `y`.
+    fn place_at(&self, x: i32, y: i32) -> usize {
+        let row = self.top + (y.max(0) as usize / font::HEIGHT).min(self.height - 1);
+        let Some(Row { cells, .. }) = self.rows.get(row) else { return self.len };
+        let edges = |column: &usize| cells.get(*column).is_none_or(|&c| c != TAB_REST);
+        let far = |column: usize| (x - (self.bar + column * font::WIDTH) as i32).abs();
+        let nearest = (0..=cells.len()).filter(edges).rev().min_by_key(|&column| far(column));
+        let column = nearest.unwrap();
+        self.before(row) + cells[..column].iter().filter(|&&c| c != TAB_REST).count()
+    }
+
+    fn selected(&self) -> core::ops::Range<usize> {
+        let [from, to] = self.selection;
+        from.min(to)..from.max(to)
+    }
+
+    /// The characters that are selected.
+    fn copy(&self) -> String {
+        let row = |row: &Row| {
+            let cells: Vec<_> = row.cells.iter().copied().filter(|&c| c != TAB_REST).collect();
+            cells.into_iter().chain(row.is_ended.then_some('\n'))
+        };
+        let shown = |c: char| if u8::try_from(c).is_ok() { c } else { '?' };
+        let selected = self.selected();
+        let chars = self.rows.iter().flat_map(row).skip(selected.start);
+        chars.take(selected.len()).map(shown).collect()
     }
 
     /// Put all characters again in a window of another size.
@@ -82,6 +135,7 @@ impl Model {
             }
         }
         new.top = top.unwrap_or(new.rows.len() - 1);
+        new.selection = self.selection;
         if after > 0 {
             new.spread_tabs();
             new.column = new.last().cells.len().saturating_sub(after);
@@ -98,7 +152,9 @@ impl Model {
 
     fn make_room(&mut self) {
         if self.len == KEPT {
-            self.len -= self.rows.remove(0).len();
+            let gone = self.rows.remove(0).len();
+            self.len -= gone;
+            self.selection = self.selection.map(|place| place.saturating_sub(gone));
             self.top = self.top.saturating_sub(1);
         }
     }
@@ -115,6 +171,13 @@ impl Model {
     }
 
     fn spread_tabs(&mut self) {
+        let start = self.before(self.rows.len() - 1);
+        let cells = &self.rows[self.rows.len() - 1].cells;
+        let columns: Vec<_> =
+            (0..=cells.len()).filter(|&at| cells.get(at) != Some(&TAB_REST)).collect();
+        let spread =
+            |place: usize| place.checked_sub(start).map_or(place, |at| start + columns[at]);
+        self.selection = self.selection.map(spread);
         for at in 0..self.last().cells.len() {
             let cell = self.last().cells[at];
             if cell == TAB_REST {
@@ -193,6 +256,7 @@ impl Model {
         }
         while self.last().cells.pop() == Some(TAB_REST) {}
         self.len -= 1;
+        self.selection = self.selection.map(|place| place.min(self.len));
         let count = self.rows.len();
         if self.last().cells.is_empty() && count > 1 && !self.rows[count - 2].is_ended {
             self.rows.pop();
@@ -211,19 +275,40 @@ impl Model {
         let (width, height) = self.size;
         let mut picture = vec![PAPER; width * height];
         let last = self.rows.len() - 1;
+        let bar_height = self.height * font::HEIGHT;
+        let all = self.rows.len().max(self.height) as f64;
+        let place = |row: usize| (row * bar_height) as f64 / all;
+        let view_end = (place(self.top + self.height).ceil() as usize).max(6);
+        let view_start = (place(self.top) as usize).min(view_end - 6);
+        for (y, row) in picture.chunks_mut(width).enumerate().take(bar_height) {
+            let is_view = (view_start..view_end).contains(&y);
+            let color = if is_view { 0xffa8_b0b8 } else { 0xff40_4850 };
+            row[..self.bar.saturating_sub(1)].fill(color);
+        }
+        let mut start = self.before(self.top);
+        let selected = self.selected();
         for (row, line) in self.rows.iter().enumerate().skip(self.top).take(self.height) {
             for column in 0..self.columns {
+                let chars = line.cells.iter().take(column + 1).filter(|&&c| c != TAB_REST).count();
+                let is_beside = column >= line.cells.len();
+                let place = if is_beside { start + chars } else { start + chars - 1 };
+                let is_selected = selected.contains(&place) && (!is_beside || line.is_ended);
+                let paper = if is_selected { SELECTED } else { PAPER };
                 let c = line.cells.get(column).filter(|&&c| c != TAB && c != TAB_REST);
                 let c = c.map_or(b' ', |&c| u8::try_from(c).unwrap_or(b'?'));
                 let is_cursor = row == last && column == self.column.min(self.columns - 1);
                 for (x, y) in (0..font::HEIGHT).flat_map(|y| (0..font::WIDTH).map(move |x| (x, y)))
                 {
                     let is_ink = font::row(c, y) >> (15 - x) & 1 != 0;
-                    let at = ((row - self.top) * font::HEIGHT + y) * width;
-                    picture[at + column * font::WIDTH + x] =
-                        if is_ink != is_cursor { INK } else { PAPER };
+                    let at = ((row - self.top) * font::HEIGHT + y) * width + self.bar;
+                    picture[at + column * font::WIDTH + x] = match (is_ink, is_cursor) {
+                        (true, true) => PAPER,
+                        (false, false) => paper,
+                        _ => INK,
+                    };
                 }
             }
+            start += line.len();
         }
         picture
     }
@@ -325,7 +410,24 @@ const PIECES: [&[u8]; 18] = [
 
 /// Do something at random to both, and say what.
 fn act(window: &mut Window, model: &mut Model, left: &mut Vec<u8>, random: &mut Random) {
-    match random.below(9) {
+    match random.below(11) {
+        10 => {
+            let [from, to] = [(); 2].map(|()| {
+                let mut at = |side: usize| random.below(side + 40) as i32 - 20;
+                (at(model.size.0), at(model.size.1))
+            });
+            if random.below(3) > 0 {
+                window.terminal.start_selection(from);
+                model.selection = [model.place_at(from.0, from.1); 2];
+            }
+            window.terminal.select_to(to);
+            model.selection[1] = model.place_at(to.0, to.1);
+        }
+        9 => {
+            window.terminal.toggle_following();
+            model.is_following = !model.is_following;
+            model.settle();
+        }
         8 => {
             let size = [random.below(300) + font::WIDTH, random.below(200) + font::HEIGHT];
             window.resize(size.into());
@@ -370,6 +472,9 @@ fn play(window: &mut Window, model: &mut Model, random: &mut Random, rounds: usi
         window.draw();
         assert!(window.picture == model.picture(), "round {round}");
         assert_eq!(window.terminal.take_change(), None);
+        if model.rows.len() < 5000 {
+            assert_eq!(String::from_utf8(window.terminal.selected()).unwrap(), model.copy());
+        }
     }
 }
 
@@ -411,7 +516,7 @@ fn a_character_draws_its_cell_and_the_cursor() {
     terminal.take_change();
     terminal.type_key('x');
     let cells = terminal.take_change().unwrap();
-    assert_eq!((cells.columns, cells.rows), (2..4, 0..1));
+    assert_eq!((cells.columns, cells.rows), (3..5, 0..1));
     assert_eq!(terminal.take_change(), None);
 }
 
@@ -520,13 +625,13 @@ fn a_new_size_wraps_the_rows_anew() {
     window.terminal.write(b"0123456789abcdef\nx\ty\n% ");
     window.type_all("some words");
     assert_eq!(window.rows(), ["0123456789ab", "cdef", "x       y", "% some words", ""]);
-    window.resize((65, 125));
+    window.resize((75, 125));
     let narrow = ["012345", "6789ab", "cdef", "x", "y", "% some"];
     assert_eq!(window.terminal.text.seen(0), "6789ab", "the end is in view");
     window.terminal.scroll(-9);
     let rows: Vec<_> = (0..6).map(|row| window.terminal.text.seen(row)).collect();
     assert_eq!(rows.iter().map(|row| row.trim_end()).collect::<Vec<_>>(), narrow);
-    window.resize((205, 109));
+    window.resize((215, 109));
     assert_eq!(window.rows(), ["0123456789abcdef", "x       y", "% some words", "", ""]);
     window.type_all("\x08\x08\x08\x08\x08\x08!\n");
     assert_eq!(window.rows()[2..4], ["% some!", ""]);
@@ -539,13 +644,13 @@ fn a_new_size_keeps_what_was_scrolled_to() {
     (0..20).for_each(|n| window.terminal.write(format!("{n:02} and words\n").as_bytes()));
     window.terminal.scroll(-6);
     assert_eq!(window.rows()[0], "10 and words");
-    for (size, first) in [((65, 109), "10 and"), ((127, 69), "10 and words")] {
+    for (size, first) in [((75, 109), "10 and"), ((137, 69), "10 and words")] {
         window.resize(size);
         assert_eq!(window.terminal.text.seen(0).trim_end(), first);
         window.terminal.write(b"more\n");
         assert_eq!(window.terminal.text.seen(0).trim_end(), first, "it follows the end");
     }
-    window.resize((127, 1000));
+    window.resize((137, 1000));
     window.terminal.write(&[b'\n'; 60]);
     assert_eq!(window.terminal.text.seen(0), "", "it does not follow the end");
 }
@@ -554,10 +659,10 @@ fn a_new_size_keeps_what_was_scrolled_to() {
 fn a_new_size_leaves_the_cursor_where_it_was() {
     let mut window = Window::new();
     window.terminal.write(b"0123456789\rab");
-    window.resize((205, 109));
+    window.resize((215, 109));
     window.terminal.write(b"c");
     assert_eq!(window.rows()[0], "abc3456789");
-    window.resize((45, 109));
+    window.resize((55, 109));
     window.terminal.write(b"!");
     assert_eq!(window.rows()[..3], ["abc3", "4567", "!9"], "it is above the last row");
 }

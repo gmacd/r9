@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 to T16 and T18 are done, but for the timing of a menu's click and resizing on the board. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T16, T18 and T19 are done, but for the board: the timing of a menu's click, resizing, and copying text. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -245,6 +245,8 @@ What waits for Graham and the board, to be done in one go:
 - Resizing: by an edge and a corner with the left button, by Resize in the menu, and two clicks on the title and back. Is an edge easy to hit, and are
   500 ms and less than 4 pixels right for the two clicks? The 4 pixels beside a border also take presses of the left and the middle button that are meant for the
   picture of the window next to it: is that a nuisance? Doom while it is resized, and below 320x200.
+- Text: select with the left button and by two clicks, Snarf and Paste from one window to another, Send. The wheel pressed as the middle button, or Shift and the right one.
+  Is the scroll bar wide enough at 1920x1080?
 - 11 boots and `selftest crowd`, as for M8.
 
 Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:

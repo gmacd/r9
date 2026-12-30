@@ -74,6 +74,12 @@ impl<'a> Menu<'a> {
         (x < self.width && item < self.items.len()).then_some(item)
     }
 
+    /// The item in the middle, where the mouse is when the menu is not at an edge of the screen.
+    /// It is the lower one of two.
+    fn middle(&self) -> usize {
+        self.items.len() / 2
+    }
+
     /// Draw the row `y` of the menu, in which `chosen` is under the mouse, in `row`, which is as
     /// wide as the menu.
     pub fn draw(&self, y: usize, chosen: Option<usize>, row: &mut [u32]) {
@@ -108,6 +114,8 @@ impl<'a> Menu<'a> {
 pub struct Buttons {
     /// When the items were on the screen, in the time of the mouse's messages.
     shown: u32,
+    /// Where the mouse lay then.
+    lay: Option<(i32, i32)>,
     /// How those that are down went down.
     press: Option<Press>,
 }
@@ -120,37 +128,55 @@ struct Press {
     under: Option<usize>,
     /// The mouse was moved to another item since, or beside all.
     is_moved: bool,
+    /// The mouse was away from where it lay when the items came.
+    is_away: bool,
+}
+
+/// How far `at` is from `from`, in pixels along one side.
+fn distance(at: (i32, i32), from: (i32, i32)) -> u32 {
+    at.0.abs_diff(from.0).max(at.1.abs_diff(from.1))
 }
 
 impl Buttons {
     /// None is down yet, and the items are there since `shown`.
     pub fn new(shown: u32) -> Buttons {
-        Buttons { shown, press: None }
+        Buttons { shown, lay: None, press: None }
     }
 
-    /// Take the next message, with the item that is `under` the mouse then, and return whether with
-    /// it all buttons were let go in a way that ends the menu.
+    /// Take the next message, and return whether with it all buttons were let go in a way that ends
+    /// `menu`.
     ///
     /// Those that went down before the items came do so when the items could be read, and the mouse
     /// was moved to another item meanwhile, or beside all: where it lay nobody chose.  Those that
     /// went down later do so at once, but not when nobody could read the items yet: that is the
-    /// second click of two that were meant for something else.
-    pub fn is_end(&mut self, now: &Pointer, under: Option<usize>) -> bool {
+    /// second click of two that were meant for something else.  Such a click can also come later, so
+    /// one with the mouse where it lay when the items came does so only on the middle item.  Near
+    /// an edge of the screen another one is there.
+    pub fn is_end(&mut self, now: &Pointer, menu: &Menu) -> bool {
+        let under = menu.item_at(now.x, now.y);
         let since_shown = now.ms.wrapping_sub(self.shown).cast_signed();
         let is_held = now.held() != 0;
         let at = (now.x, now.y);
+        let lay = self.lay.filter(|_| since_shown >= 0).unwrap_or(at);
+        self.lay = Some(lay);
+        let is_away = distance(at, lay) >= MOVED;
         let Some(press) = &mut self.press else {
-            self.press = is_held.then_some(Press { since_shown, at, under, is_moved: false });
+            let press = Press { since_shown, at, under, is_moved: false, is_away };
+            self.press = is_held.then_some(press);
             return false;
         };
-        let far = at.0.abs_diff(press.at.0).max(at.1.abs_diff(press.at.1));
-        press.is_moved |= under != press.under && far >= MOVED;
+        press.is_moved |= under != press.under && distance(at, press.at) >= MOVED;
+        press.is_away |= is_away;
         if is_held {
             return false;
         }
-        let unread = 0..SEEN_MS.cast_signed();
-        let is_meant = press.since_shown >= unread.end || press.since_shown < 0 && press.is_moved;
+        let seen = SEEN_MS.cast_signed();
+        let is_meant = if press.since_shown < 0 {
+            press.is_moved
+        } else {
+            press.since_shown >= seen && (press.is_away || under == Some(menu.middle()))
+        };
         self.press = None;
-        since_shown >= unread.end && is_meant
+        since_shown >= seen && is_meant
     }
 }

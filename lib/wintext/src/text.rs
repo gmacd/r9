@@ -8,6 +8,8 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use core::ops::Range;
 
+mod select;
+
 /// The most characters that are kept, the newlines among them.  When there are more the first
 /// row goes.
 pub const KEPT: usize = 256 * 1024;
@@ -22,6 +24,9 @@ const TAB: usize = 8;
 pub const INK: u32 = 0xffff_ffff;
 pub const PAPER: u32 = 0xff00_0000;
 
+/// What is behind the text that is selected.
+pub const SELECTED: u32 = 0xff30_5888;
+
 /// A rectangle of cells, in columns and rows of the view.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Cells {
@@ -30,7 +35,8 @@ pub struct Cells {
 }
 
 impl Cells {
-    fn around(&self, other: &Cells) -> Cells {
+    /// The least that holds both.
+    pub(crate) fn around(&self, other: &Cells) -> Cells {
         let join = |a: &Range<usize>, b: &Range<usize>| a.start.min(b.start)..a.end.max(b.end);
         Cells { columns: join(&self.columns, &other.columns), rows: join(&self.rows, &other.rows) }
     }
@@ -55,6 +61,8 @@ pub struct Text {
     /// The first row of the view, and whether that is to follow the end.
     top: usize,
     is_following: bool,
+    /// Where the selection was begun and where it ends, as places before the characters of `chars`.
+    selection: (usize, usize),
     /// What changed since it was last asked for, and the cell the cursor had then.
     changed: Option<Cells>,
     last_cursor: Option<(usize, usize)>,
@@ -74,6 +82,7 @@ impl Text {
             column: 0,
             top: 0,
             is_following: true,
+            selection: (0, 0),
             changed: None,
             last_cursor: None,
         }
@@ -169,6 +178,11 @@ impl Text {
         self.mark(from..self.column);
     }
 
+    /// Whether what is put comes after all the text.
+    pub fn is_at_end(&self) -> bool {
+        self.column == self.width
+    }
+
     /// Take `columns` columns before the cursor away, or as many as there are up to the last
     /// newline.
     pub fn rub_out(&mut self, columns: usize) {
@@ -189,6 +203,8 @@ impl Text {
             return;
         }
         self.chars.pop_back();
+        let len = self.chars.len();
+        self.selection = (self.selection.0.min(len), self.selection.1.min(len));
         let was = self.width;
         self.measure();
         self.mark(self.width..was);
@@ -214,7 +230,13 @@ impl Text {
         if !core::mem::take(&mut self.has_tab) {
             return;
         }
-        let row = self.chars.split_off(self.row(self.last()).start);
+        let start = self.row(self.last()).start;
+        let spread = |place: usize| {
+            let before = self.chars.range(start.min(place)..place);
+            place.min(start) + before.fold(0, |column, &c| self.after(column, c))
+        };
+        self.selection = (spread(self.selection.0), spread(self.selection.1));
+        let row = self.chars.split_off(start);
         let mut column = 0;
         for c in row {
             let end = self.after(column, c);
@@ -250,7 +272,10 @@ impl Text {
 
     /// Forget the first row, which is not the last one.
     fn drop_row(&mut self) {
-        self.chars.drain(self.row(0));
+        let first = self.row(0);
+        let (from, to) = self.selection;
+        self.selection = (from.saturating_sub(first.end), to.saturating_sub(first.end));
+        self.chars.drain(first);
         self.rows.pop_front();
         self.base = self.rows[0];
         match self.top.checked_sub(1) {
@@ -347,30 +372,42 @@ impl Text {
         }
         let cursor = self.cursor().filter(|&(_, at)| at == row).map(|(column, _)| column);
         let right = left + to.len();
-        let mut draw = |column: usize, c: u8| {
-            let (x, bits) = (column * font::WIDTH, font::row(c, line));
-            let bits = if cursor == Some(column) { !bits } else { bits };
-            for x in (x..x + font::WIDTH).filter(|at| bits & (0x8000 >> (at - x)) != 0) {
-                if let Some(pixel) = x.checked_sub(left).and_then(|at| to.get_mut(at)) {
-                    *pixel = INK;
-                }
-            }
+        let mut fill = |cells: Range<usize>, color: u32| {
+            let at = |column: usize| (column * font::WIDTH).clamp(left, right) - left;
+            to[at(cells.start)..at(cells.end)].fill(color);
         };
+        let selected = self.selected();
+        let chars = self.row(self.top + row);
         let mut column = 0;
-        for &c in self.chars.range(self.row(self.top + row)).filter(|&&c| c != b'\n') {
+        for (place, &c) in chars.clone().zip(self.chars.range(chars.clone())) {
             if column * font::WIDTH >= right {
-                return;
+                break;
             }
-            let end = self.after(column, c);
-            match cursor.filter(|cursor| c == b'\t' && (column..end).contains(cursor)) {
-                Some(cursor) => draw(cursor, b' '),
-                None if c == b'\t' => {}
-                None => draw(column, c),
+            let end = if c == b'\n' { self.columns } else { self.after(column, c) };
+            if selected.contains(&place) {
+                fill(column..end, SELECTED);
             }
             column = end;
         }
-        if let Some(cursor) = cursor.filter(|&cursor| cursor >= column) {
-            draw(cursor, b' ');
+        if let Some(cursor) = cursor {
+            fill(cursor..cursor + 1, INK);
+        }
+        let mut column = 0;
+        for &c in self.chars.range(chars).filter(|&&c| c != b'\n') {
+            let x = column * font::WIDTH;
+            if x >= right {
+                return;
+            }
+            if c != b'\t' {
+                let ink = if cursor == Some(column) { PAPER } else { INK };
+                let bits = font::row(c, line);
+                for x in (x..x + font::WIDTH).filter(|at| bits & (0x8000 >> (at - x)) != 0) {
+                    if let Some(pixel) = x.checked_sub(left).and_then(|at| to.get_mut(at)) {
+                        *pixel = ink;
+                    }
+                }
+            }
+            column = self.after(column, c);
         }
     }
 }

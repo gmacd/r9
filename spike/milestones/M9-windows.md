@@ -53,10 +53,13 @@ A window's directory:
 | `fbctl` | `width height pitch x8r8g8b8 start` | `double`, `flip`, `flip x y width height` |
 | `fbmem` | the path of a segment with both pictures | |
 | `label` | the title | sets it |
-| `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `resize x y width height`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete` |
-| `mouse`, `kbd` | as the kernel's, for this window (T13) | |
+| `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `resize x y width height`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete`; for the text `cut`, `snarf`, `paste`, `send`, `scroll` |
+| `mouse` | as the kernel's, for this window (T13) | `m x y` puts the mouse there (T19) |
+| `kbd` | as the kernel's, for this window (T13) | |
 | `cons` | what is typed while nobody has `kbd` open (T14) | adds to the window's text |
 | `consctl` | | `rawon`, `rawoff`, `notegroup pid` |
+| `text` | all of the window's text, as it was at the open | |
+| `snarf` | what was cut or copied last, in any window | replaces it, once the file is closed |
 
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.
@@ -128,6 +131,33 @@ and the other's `Pixels::flip` fails with `file in use`. So don't run two progra
 a program may go on for as long as it likes, and what it has attached goes with it. `Pixels::flip` gives an error then, never `Resized`.
 
 A program that ignores all this keeps its old picture at the top left. Popups can't be resized.
+
+## `snarf`, for a program with a buffer of its own
+
+One text for all windows, 512 KiB at most, in each window's directory as `/dev/snarf`.
+
+- **Copy or cut:** open `/dev/snarf` with `OWRITE | OTRUNC`, write all pieces one after the other, close. The others see the new text at the close, all at once.
+  Without `OTRUNC` a first write at offset 0 replaces the text too, and one at its end adds to it.
+- **Paste:** open, read to the end, close. A reader gets the text as it was at its open, whatever is written meanwhile.
+- A write beyond the limit fails with `too much text for snarf`, and the write is then as if it had not been; what was written before it still counts at the close.
+- 16 openings of `snarf` and `text` at once, in all windows together. Any more fail, so don't keep the file open.
+- Any bytes may be in it. Who types what it holds must not take a control character for a key.
+
+`acme` reads it at each Paste and writes it at each Cut and Snarf, and keeps its own buffer for when there is no such file.
+
+## A program that moves the mouse
+
+`m x y` written to `mouse`, in pixels of the window. It has to be the current window, with the place in it, on the screen and with no other window above, and no menu,
+question or hold may have the mouse. The file can be opened to write also while another has it open to read.
+
+- The write is answered at once. The reader's **next message then has the new place**, with the buttons as they are, as if the user had moved the mouse. It has none if the mouse was there.
+- The user's next move goes on from there, since the kernel's mouse is what is moved: `A x y` written to `#i/mousein`, which leaves the buttons.
+- Four moves at most after each key and each press or release of a button. A program that moved it again and again would keep the user from the other windows.
+
+## The width of a text
+
+The scroll bar takes the first column, 10 pixels, of a window that shows its text and is 40 pixels wide or more. So 440 pixels have 43 columns of text and not 44. `fbctl` gives the
+same size as before: where a program draws there is no bar.
 
 ## Frames
 

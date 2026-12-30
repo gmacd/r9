@@ -296,12 +296,12 @@ impl Consoles {
             if self.has_sender && (self.sending == Some(window) || self.notes.iter().any(is_its)) {
                 continue;
             }
-            let Ok(terminal) = desk.terminal(window) else { continue };
-            while terminal.is_ready()
+            while desk.window(window).is_ok_and(|window| window.terminal().is_ready())
                 && let Some(read) = console.next_read(self.time)
             {
                 let mut data = vec![0; read.count];
-                let len = terminal.take(&mut data).unwrap_or(0);
+                let taken = desk.change_terminal(window, |terminal| terminal.take(&mut data));
+                let len = taken.ok().flatten().unwrap_or(0);
                 put(read.tag, &R::Read { data: &data[..len] }, out);
             }
         }
@@ -365,7 +365,7 @@ impl Console {
         is_raw: bool,
         desk: &mut Desk<M>,
     ) -> Result<(), &'static str> {
-        let terminal = desk.terminal(window)?;
+        let terminal = desk.terminal_mut(window)?;
         match self.raw.iter().position(|&holder| holder == fid) {
             None if is_raw => {
                 self.raw.push(fid);

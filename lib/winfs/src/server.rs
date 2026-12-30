@@ -10,15 +10,17 @@ use ninep::msg::{
     message_len,
 };
 use ninep::{DMDIR, QTDIR, Qid, Stat};
-use wintext::Note;
+use wintext::{Note, Terminal};
 
 use input::Pointer;
 
 use crate::area::Rect;
 use crate::consoles::{Consoles, WAITING_MAX};
+use crate::copies::Copies;
 use crate::desk::{Desk, ERR_AREA, SIDE_MIN, Surface, WINDOWS_MAX, Window};
-use crate::hand::{Hand, Question, Rest, part};
+use crate::hand::{Hand, LEFT, Question, Rest, part};
 use crate::inputs::{Inputs, Reply, Source};
+use crate::select::Selector;
 use crate::{Memory, Pictures};
 
 /// The largest message the server takes or sends.
@@ -43,9 +45,6 @@ const _: () = assert!(ALL_WAITING < 256 - 8);
 /// The most bytes of a label.
 const LABEL_MAX: usize = 64;
 
-/// The button that makes a window the current one.
-const LEFT: u32 = 1;
-
 /// The rows of text that a turn of the wheel moves by.
 const TURN: i32 = 3;
 
@@ -68,6 +67,8 @@ const ERR_PERM: &str = "permission denied";
 const ERR_INUSE: &str = "file in use";
 const ERR_BADARG: &str = "bad argument";
 const ERR_RESIZED: &str = "window resized";
+const ERR_NOTTHERE: &str = "window does not have the mouse there";
+const ERR_MOVES: &str = "programs moved the mouse too often";
 const ERR_NOWRITER: &str = "fb is not open for writing";
 const ERR_BUSY: &str = "too many flips wait";
 const ERR_DIROFFSET: &str = "bad offset in directory";
@@ -85,6 +86,8 @@ enum Kind {
     Kbd,
     Cons,
     Consctl,
+    Text,
+    Snarf,
 }
 
 impl Kind {
@@ -98,16 +101,18 @@ impl Kind {
     }
 }
 
-const KINDS: [(Kind, &str, u32); 9] = [
+const KINDS: [(Kind, &str, u32); 11] = [
     (Kind::Fb, "fb", 0o666),
     (Kind::Fbctl, "fbctl", 0o666),
     (Kind::Fbmem, "fbmem", 0o444),
     (Kind::Label, "label", 0o666),
     (Kind::Wctl, "wctl", 0o666),
-    (Kind::Mouse, "mouse", 0o444),
+    (Kind::Mouse, "mouse", 0o666),
     (Kind::Kbd, "kbd", 0o444),
     (Kind::Cons, "cons", 0o666),
     (Kind::Consctl, "consctl", 0o222),
+    (Kind::Text, "text", 0o444),
+    (Kind::Snarf, "snarf", 0o666),
 ];
 
 /// The files for the other processes of the window system, in the order their directory
@@ -219,7 +224,7 @@ struct Flip {
 
 /// The server of one connection and the windows.
 pub struct Server<M: Memory> {
-    desk: Desk<M>,
+    pub(crate) desk: Desk<M>,
     fids: BTreeMap<u32, Fid>,
     msize: usize,
     has_version: bool,
@@ -233,6 +238,9 @@ pub struct Server<M: Memory> {
     inputs: Inputs,
     hand: Hand,
     consoles: Consoles,
+    selector: Selector,
+    mouse_place: Option<(i32, i32)>,
+    copies: Copies,
     /// The tag of the read of `frame`, when it waits.
     pace: Option<u16>,
     /// The directory for the other processes was attached, which it can be once.
@@ -255,6 +263,9 @@ impl<M: Memory> Server<M> {
             inputs: Inputs::default(),
             hand: Hand::new(),
             consoles: Consoles::default(),
+            selector: Selector::default(),
+            mouse_place: None,
+            copies: Copies::default(),
             pace: None,
             has_links: false,
             is_over: false,
@@ -275,6 +286,7 @@ impl<M: Memory> Server<M> {
     pub fn set_time(&mut self, time: u32) {
         self.hand.set_time(time);
         self.consoles.set_time(time);
+        self.selector.set_time(time);
     }
 
     /// Take the request `message`, and add the replies there are now to `out`, one after
@@ -304,7 +316,11 @@ impl<M: Memory> Server<M> {
     /// Whether [`compose`](Server::compose) has something to do.  While it does not, and
     /// no request comes, nothing changes.
     pub fn is_due(&self) -> bool {
-        let has_waiting = || self.flips.iter().any(|f| !f.is_drawn) || self.consoles.is_due();
+        let has_waiting = || {
+            self.flips.iter().any(|f| !f.is_drawn)
+                || self.consoles.is_due()
+                || self.selector.is_due(&self.desk, &self.inputs)
+        };
         self.pace.is_some() && (self.desk.is_damaged() || has_waiting())
     }
 
@@ -313,6 +329,7 @@ impl<M: Memory> Server<M> {
     /// next time.
     pub fn compose(&mut self, surface: &mut impl Surface, out: &mut Vec<u8>) {
         if let Some(tag) = self.pace.take() {
+            self.selector.go_on(&mut self.desk, &self.inputs);
             self.desk.compose(surface);
             self.flips.iter_mut().for_each(|flip| flip.is_drawn = true);
             put(tag, &R::Read { data: b"frame\n" }, out);
@@ -558,7 +575,7 @@ impl<M: Memory> Server<M> {
             return Err(ERR_OPENMODE);
         }
         let is_right = match node {
-            Node::File(_, Kind::Fbmem | Kind::Mouse | Kind::Kbd) => mode == OREAD,
+            Node::File(_, Kind::Fbmem | Kind::Kbd | Kind::Text) => mode == OREAD,
             Node::Shared(_) | Node::Link(Link::Notes) => mode == OREAD,
             Node::Link(Link::Mouse | Link::Kbd) | Node::File(_, Kind::Consctl) => access == OWRITE,
             _ => mode == OREAD || !node.is_dir(),
@@ -581,8 +598,17 @@ impl<M: Memory> Server<M> {
             self.writers.insert(id, fid);
             self.desk.set_drawn(id, true)?;
         }
+        if let Node::File(id, kind @ (Kind::Text | Kind::Snarf)) = node {
+            self.copies.check_room()?;
+            let text = match kind {
+                Kind::Text => self.desk.window(id)?.terminal().copy().into(),
+                _ => self.copies.snarf(),
+            };
+            self.copies.open(fid, text, mode & OTRUNC != 0);
+        }
         if let Node::File(id, kind) = node
             && let Some(source) = kind.source()
+            && access != OWRITE
         {
             self.inputs.open(id, source)?;
             if source == Source::Mouse {
@@ -612,8 +638,11 @@ impl<M: Memory> Server<M> {
         }
         match closed.node {
             _ if closed.mode.is_none() => {}
+            Node::File(_, Kind::Text | Kind::Snarf) => self.copies.close(fid),
             Node::File(id, kind) => {
-                if let Some(source) = kind.source() {
+                if let Some(source) = kind.source()
+                    && closed.mode.is_some_and(|mode| mode & 3 != OWRITE)
+                {
                     self.inputs.close(id, source, put_read(out));
                 }
                 if matches!(kind, Kind::Cons | Kind::Consctl) {
@@ -699,6 +728,10 @@ impl<M: Memory> Server<M> {
             window.pictures.read(window.start() + offset, data);
             return Ok(true);
         }
+        if let Kind::Text | Kind::Snarf = kind {
+            data.extend_from_slice(self.copies.read(fid, offset, count));
+            return Ok(true);
+        }
         let text = self.text(id, kind)?;
         if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
             self.given.push(id);
@@ -713,6 +746,7 @@ impl<M: Memory> Server<M> {
         let (width, height) = (window.area.width(), window.area.height());
         Ok(match kind {
             Kind::Fb | Kind::Mouse | Kind::Kbd | Kind::Cons | Kind::Consctl => String::new(),
+            Kind::Text | Kind::Snarf => String::new(),
             Kind::Fbctl => {
                 format!("{width} {height} {} x8r8g8b8 {}\n", window.pitch(), window.start())
             }
@@ -754,6 +788,8 @@ impl<M: Memory> Server<M> {
                 let (_, name, mode) = KINDS[kind as usize];
                 let length = match kind {
                     Kind::Fb => self.desk.window(id)?.picture_len(),
+                    Kind::Text => self.desk.window(id)?.terminal().copy_len(),
+                    Kind::Snarf => self.copies.snarf().len(),
                     _ => self.text(id, kind)?.len(),
                 };
                 (name.into(), mode, length as u64)
@@ -858,6 +894,11 @@ impl<M: Memory> Server<M> {
             let is_done = self.consoles.write(id, tag, data, &mut self.desk)?;
             return Ok(is_done.then_some(R::Write { count }));
         }
+        if kind == Kind::Snarf {
+            self.desk.window(id)?;
+            self.copies.write(fid, offset, data)?;
+            return done;
+        }
         let text = core::str::from_utf8(data).map_err(|_| ERR_BADARG)?;
         let text = text.strip_suffix('\n').unwrap_or(text);
         match kind {
@@ -869,10 +910,42 @@ impl<M: Memory> Server<M> {
             }
             Kind::Label => self.desk.set_label(id, check_label(text)?)?,
             Kind::Wctl => self.window_control(id, text, out)?,
+            Kind::Mouse => self.move_mouse(id, text)?,
             Kind::Consctl => self.consoles.control(id, fid, text, &mut self.desk)?,
-            Kind::Fb | Kind::Fbmem | Kind::Mouse | Kind::Kbd | Kind::Cons => return Err(ERR_PERM),
+            _ => return Err(ERR_PERM),
         }
         done
+    }
+
+    /// Have the mouse go where `message`, `m x y`, says in the window `id`.  It has to be the current
+    /// one, and seen there.
+    fn move_mouse(&mut self, id: u32, message: &str) -> Result<(), &'static str> {
+        let mut words = message.strip_prefix('m').ok_or(ERR_BADARG)?.split_ascii_whitespace();
+        let mut next = || words.next().and_then(|word| word.parse::<i32>().ok());
+        let (Some(x), Some(y), None) = (next(), next(), words.next()) else {
+            return Err(ERR_BADARG);
+        };
+        let area = self.desk.window(id)?.area;
+        if !Rect::new(0, 0, area.width(), area.height()).has(x, y) {
+            return Err(ERR_BADARG);
+        }
+        let (x, y) = (area.left + x, area.top + y);
+        let is_there = self.desk.screen().has(x, y)
+            && self.desk.window_at(x, y).is_some_and(|hit| hit.id == id);
+        if self.desk.current() != Some(id) || !is_there || !self.hand.is_free() {
+            return Err(ERR_NOTTHERE);
+        }
+        if !self.inputs.may_move(id) {
+            return Err(ERR_MOVES);
+        }
+        self.mouse_place = Some((x, y));
+        Ok(())
+    }
+
+    /// Where a program has asked for the mouse to be, once.  The machine's mouse is to be put there,
+    /// and tells the server as if the user had moved it.
+    pub fn take_mouse_place(&mut self) -> Option<(i32, i32)> {
+        self.mouse_place.take()
     }
 
     /// Do what `message` to `fbctl`, open as `fid`, asks, and return whether it was a flip.
@@ -931,7 +1004,11 @@ impl<M: Memory> Server<M> {
         let (x, y) = (now.x.clamp(0, screen.right - 1), now.y.clamp(0, screen.bottom - 1));
         let now = Pointer { x, y, ..now };
         self.desk.set_cursor(Some((x, y)));
-        match self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out)) {
+        let rest = self.hand.point(now, &mut self.desk, &mut self.inputs, put_read(out));
+        if !matches!(rest, Rest::Windows) {
+            self.selector.forget();
+        }
+        match rest {
             Rest::Windows => {}
             Rest::Nothing => return,
             Rest::Remove(id) => {
@@ -949,13 +1026,14 @@ impl<M: Memory> Server<M> {
         let is_its =
             |window: &&Window<_>| self.desk.current() == Some(window.id) && window.area.has(x, y);
         let holder = hit.filter(is_its).map(|window| window.id);
-        let is_press = self.inputs.pointer().held() == 0 && now.held() & LEFT != 0;
-        let raised = hit.filter(|_| is_press).map(|window| window.id);
+        let is_press = self.inputs.pointer().held() == 0 && now.held() != 0;
+        let raised = hit.filter(|_| is_press && now.held() & LEFT != 0).map(|window| window.id);
         let area = |id| self.desk.window(id).ok().map(|window| window.area);
         self.inputs.point(now, holder, area);
         if let Some(id) = self.inputs.unread_mouse() {
             let _ = self.desk.scroll(id, (now.turn() * TURN) as isize);
         }
+        self.selector.point(now, is_press, &mut self.desk, &self.inputs);
         if let Some(id) = raised {
             self.raise(id);
         }
@@ -1022,6 +1100,23 @@ impl<M: Memory> Server<M> {
                 self.desk.set_hidden(id, true)
             }
             ("unhide", []) => self.desk.set_hidden(id, false),
+            ("snarf", []) => {
+                self.copies.set_snarf(self.desk.window(id)?.terminal().selected());
+                Ok(())
+            }
+            ("cut", []) => {
+                self.copies.set_snarf(self.desk.change_terminal(id, Terminal::cut)?);
+                Ok(())
+            }
+            ("paste", []) => {
+                let text = self.copies.snarf();
+                self.desk.change_terminal(id, |terminal| terminal.paste(text))?
+            }
+            ("send", []) => {
+                let text = self.copies.snarf();
+                self.desk.change_terminal(id, |terminal| terminal.send(text))?
+            }
+            ("scroll", []) => self.desk.change_terminal(id, Terminal::toggle_following),
             ("delete", []) => {
                 self.desk.window(id)?;
                 self.consoles.send(id, Note::Hangup);

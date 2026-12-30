@@ -30,6 +30,8 @@
 //!
 //! - `m dx dy buttons` moves the position by so much, to the right and down.
 //! - `A x y buttons` puts it there, in pixels of the screen.
+//! - `A x y` does that too, and leaves the buttons as they are.  It is for a program that is no
+//!   driver, like the window system.
 //!
 //! The position stays inside the screen.  On a machine without one it stays at or above
 //! 0 and has no other bound.  The buttons are all that are down, whichever driver wrote

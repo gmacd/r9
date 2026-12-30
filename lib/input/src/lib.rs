@@ -129,7 +129,8 @@ pub struct Motion {
     is_absolute: bool,
     x: i32,
     y: i32,
-    buttons: u32,
+    /// Those that are down, or none when nothing is said about them.
+    buttons: Option<u32>,
 }
 
 impl Motion {
@@ -144,12 +145,15 @@ impl Motion {
             _ => return Err(ERR_BADINPUT),
         };
         let mut number = || words.next()?.parse::<i32>().ok();
-        let (Some(x), Some(y), Some(buttons), None) = (number(), number(), number(), words.next())
-        else {
+        let (Some(x), Some(y)) = (number(), number()) else { return Err(ERR_BADINPUT) };
+        let buttons = words.next().map(|word| {
+            let buttons = word.parse::<u32>().ok().filter(|buttons| buttons & !BUTTONS == 0);
+            buttons.ok_or(ERR_BADINPUT)
+        });
+        if words.next().is_some() || (buttons.is_none() && !is_absolute) {
             return Err(ERR_BADINPUT);
-        };
-        let buttons = u32::try_from(buttons).ok().filter(|buttons| buttons & !BUTTONS == 0);
-        Ok(Motion { is_absolute, x, y, buttons: buttons.ok_or(ERR_BADINPUT)? })
+        }
+        Ok(Motion { is_absolute, x, y, buttons: buttons.transpose()? })
     }
 }
 
@@ -189,9 +193,9 @@ impl Mouse {
             let to = if motion.is_absolute { given } else { now.saturating_add(given) };
             to.clamp(0, size - 1)
         };
-        let Pointer { x, y, .. } = self.now;
+        let Pointer { x, y, buttons, .. } = self.now;
         let (x, y) = (place(x, motion.x, screen.0), place(y, motion.y, screen.1));
-        self.put(Pointer { x, y, buttons: motion.buttons, ms });
+        self.put(Pointer { x, y, buttons: motion.buttons.unwrap_or(buttons), ms });
     }
 
     /// Be where `to` says, with those buttons and turns of the wheel.
@@ -530,13 +534,14 @@ mod tests {
     }
 
     #[test]
-    fn a_motion_is_a_letter_and_three_numbers() {
+    fn a_motion_is_a_letter_and_numbers() {
         let motion = |is_absolute, x, y, buttons| Ok(Motion { is_absolute, x, y, buttons });
         for (message, want) in [
-            ("m 1 -2 4", motion(false, 1, -2, 4)),
-            ("A 30 40 0\n", motion(true, 30, 40, 0)),
-            ("m          -5           6          31 ", motion(false, -5, 6, 31)),
-            ("m 2147483647 -2147483648 0", motion(false, i32::MAX, i32::MIN, 0)),
+            ("m 1 -2 4", motion(false, 1, -2, Some(4))),
+            ("A 30 40 0\n", motion(true, 30, 40, Some(0))),
+            ("A 30 40", motion(true, 30, 40, None)),
+            ("m          -5           6          31 ", motion(false, -5, 6, Some(31))),
+            ("m 2147483647 -2147483648 0", motion(false, i32::MAX, i32::MIN, Some(0))),
         ] {
             assert_eq!(Motion::parse(message.as_bytes()), want, "{message}");
         }
@@ -546,6 +551,8 @@ mod tests {
             b"m",
             b"m 1 2",
             b"m 1 2 3 4",
+            b"A 1",
+            b"A 1 2 x",
             b"a 1 2 3",
             b"M 1 2 3",
             b"mm 1 2 3",
@@ -578,6 +585,13 @@ mod tests {
         assert_eq!(mouse.next(), None);
         mouse.say("m 0 0 0");
         assert_eq!(mouse.next(), None, "nothing changed");
+    }
+
+    #[test]
+    fn a_place_alone_leaves_the_buttons() {
+        let mut mouse = opened_mouse();
+        ["m 10 20 1", "A 30 40", "m 1 1 1", "A 5 5", "m 0 0 0"].iter().for_each(|m| mouse.say(m));
+        assert_eq!([mouse.next(), mouse.next()], [Some((10, 20, 1)), Some((5, 5, 0))]);
     }
 
     #[test]

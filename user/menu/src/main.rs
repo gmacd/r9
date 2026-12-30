@@ -123,7 +123,7 @@ fn ask(menu: &Menu, mut start: Option<u32>) -> Result<Option<usize>, Error> {
             libr9::eprintln!("menu: first {first} start {start} window {opened} shown {shown}");
         }
         let under = menu.item_at(now.x, now.y);
-        if buttons.is_end(&now, under) {
+        if buttons.is_end(&now, menu) {
             return Ok(under);
         }
         if under != chosen {
