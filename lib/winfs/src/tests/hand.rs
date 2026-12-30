@@ -8,7 +8,7 @@ use crate::hand::KEEP_MS;
 const START_TAG: u16 = 1001;
 
 /// A client whose scripts are started: `start` is open and a read of it waits.
-fn with_starter() -> Client {
+pub(super) fn with_starter() -> Client {
     let mut client = Client::new();
     client.server.set_time(1000);
     client.call(&T::Open { fid: START, mode: ORDWR }).unwrap();
@@ -29,7 +29,7 @@ fn ask(client: &mut Client, name: &str, tag: u16) -> u32 {
 }
 
 /// The replies when the mouse goes along `path`, of places and buttons.
-fn drag(client: &mut Client, path: &[(i32, i32, u32)]) -> Vec<(u16, String)> {
+pub(super) fn drag(client: &mut Client, path: &[(i32, i32, u32)]) -> Vec<(u16, String)> {
     path.iter().flat_map(|&(x, y, buttons)| client.point(x, y, buttons)).collect()
 }
 
@@ -839,7 +839,8 @@ fn do_anything(client: &mut Client, opened: &mut Opened, all: u32, tag: u16, ran
         10 => client.write(START, "none").unwrap(),
         11 | 12 => {
             let id = random.below(3) + 1;
-            let command = ["hide", "unhide", "top", "bottom", "current"][random.below(5)];
+            let resize = format!("resize {id}0 30 {} 60", random.below(90));
+            let command = ["hide", "unhide", "top", "bottom", "current", &resize][random.below(6)];
             let _ = client.put(all, &format!("{id}/wctl"), command);
         }
         _ => {
@@ -879,7 +880,7 @@ fn whatever_clients_do_the_mouse_comes_back() {
         for (x, y) in [(159, 0), (0, 119), (159, 119), (0, 0)] {
             drag(&mut client, &[(x, y, 1), (x, y, 0)]);
         }
-        for command in ["unhide", "move 10 30", "top", "current"] {
+        for command in ["unhide", "resize 10 30 40 20", "top", "current"] {
             client.put(all, "1/wctl", command).unwrap();
         }
         expect_mouse(&mut client, window);

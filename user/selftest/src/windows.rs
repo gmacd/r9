@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use libr9::screen::{PIXEL_LEN, Pixels, Screen, open_window};
+use libr9::screen::{Flipped, PIXEL_LEN, Pixels, RESIZED, Screen, open_window};
 use libr9::{Dir, File, Forked, ORDWR, OREAD};
 
 use super::harness::{capture, expect, read_file, write_file};
@@ -119,6 +119,8 @@ pub fn check(screen: &Screen) {
     expect(names("#g") == segments, "a window's segment stays");
     check_input();
     check_text(&screen);
+    check_resize(&screen);
+    check_text_resized(&screen);
     check_flood(&screen);
     check_interrupt();
     check_burst();
@@ -361,6 +363,111 @@ fn check_text(screen: &Shown) {
     press("cx\0c\n\0");
     first.expect_all("x\n");
     end(&[first]);
+}
+
+/// A window gets other sizes: with a program that draws there, one that sleeps until its mouse
+/// says so, and ones that draw without end, on this machine and as if on another.
+fn check_resize(screen: &Shown) {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
+        Ok(Forked::Child) => {
+            draw_through(screen)
+                .unwrap_or_else(|err| libr9::fail("a program in a window with another size", err));
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(_)) => {
+            let ended = libr9::wait();
+            expect(ended.is_ok_and(|ended| ended.status.is_empty()), "a window with another size");
+        }
+        Err(err) => libr9::fail("a window with another size", err),
+    }
+    let sleeper = listen("-r 20 60 100 80", "/dev/mouse");
+    tell("20 60 100 80 ", "wctl", "resize 20 60 110 80");
+    sleeper.expect_all("r");
+    end(&[sleeper]);
+
+    let segments = names("#g");
+    for is_far in [false, true] {
+        let drawer = libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG);
+        if let Ok(Forked::Child) = drawer {
+            let opened = File::open("/srv/wsys", ORDWR)
+                .and_then(|server| open_window(&server, "-r 20 60 100 80"));
+            expect(opened.is_ok(), "no window");
+            if is_far {
+                let hidden = libr9::path_bind("/dev/null", "/dev/fbmem", libr9::MREPL);
+                expect(hidden.is_ok(), "/dev/fbmem");
+            }
+            libr9::exec("/boot/bin/fbflip", &["100000000"]);
+            libr9::fail("/boot/bin/fbflip", libr9::last_error())
+        }
+        let Ok(Forked::Parent(drawer)) = drawer else { libr9::exits("selftest: no process") };
+        screen.expect_all(&[(20, 139, GREY), (119, 139, GREY)]);
+        let mut place = String::from("20 60 100 80 ");
+        for round in 0..40 {
+            let next = format!("20 60 {} {} ", 20 + round * 37 % 200, 10 + round * 23 % 150);
+            tell(&place, "wctl", &format!("resize {next}"));
+            place = next;
+        }
+        tell(&place, "wctl", "resize 20 60 300 160");
+        screen.expect_all(&[(20, 219, GREY), (319, 219, GREY), (321, 219, CURRENT_FRAME)]);
+        let is_running = libr9::process(drawer).is_ok_and(|process| process.is_some());
+        expect(is_running, "a program ends when its window gets another size");
+        write_file(&format!("/proc/{drawer}/ctl"), b"kill");
+        expect(libr9::wait().is_ok(), "the program that draws is lost");
+        screen.expect_all(&[(20, 219, BACKGROUND), (319, 219, BACKGROUND)]);
+        expect(names("#g") == segments, "the memory of a window with many sizes stays");
+    }
+}
+
+/// Draw in a new window, which gets another size meanwhile, and end after it is gone.
+fn draw_through(screen: &Shown) -> Result<(), libr9::Error> {
+    let fill = |pixels: &mut Pixels, colour| {
+        (0..pixels.screen().height).for_each(|y| pixels.row(y).fill(colour));
+    };
+    open_window(&File::open("/srv/wsys", ORDWR)?, "-r 20 60 100 80")?;
+    let mut pixels = Pixels::open()?;
+    fill(&mut pixels, RED);
+    expect(pixels.flip()? == Flipped::Shown, "a flip in a window");
+    write_file("/dev/wctl", b"resize 40 90 200 150");
+    screen.expect_all(&[
+        (30, 70, BACKGROUND),
+        (38, 100, CURRENT_FRAME),
+        (40, 90, RED),
+        (139, 169, RED),
+        (140, 169, 0),
+        (139, 170, 0),
+    ]);
+    fill(&mut pixels, GREEN);
+    screen.expect_all(&[(40, 90, RED), (239, 239, 0)]);
+    expect(pixels.show().is_err_and(|err| err == RESIZED), "a flip of the old size");
+    expect(pixels.flip()? == Flipped::Resized, "a flip that takes the window again");
+    let Screen { width, height, .. } = pixels.screen();
+    expect((width, height) == (200, 150), "the new size");
+    for colour in [GREEN, RED, GREEN] {
+        fill(&mut pixels, colour);
+        expect(pixels.flip()? == Flipped::Shown, "a flip of the new size");
+    }
+    screen.expect_all(&[(40, 90, GREEN), (239, 239, GREEN), (241, 239, CURRENT_FRAME)]);
+    write_file("/dev/wctl", b"resize 40 90 50 50");
+    write_file("/dev/wctl", b"delete");
+    fill(&mut pixels, RED);
+    expect(pixels.flip().is_err(), "a flip in a window that is gone");
+    screen.expect_all(&[(40, 90, BACKGROUND)]);
+    Ok(())
+}
+
+/// Text is wrapped anew, and what is typed before that stays one line.  The cursor says where it
+/// ends.
+fn check_text_resized(screen: &Shown) {
+    let listener = listen("-r 20 300 100 80", "/dev/cons");
+    press("ca\0cb\0cc\0cd\0ce\0cf\0");
+    screen.expect_all(&[(81, 301, WHITE), (21, 321, BLACK)]);
+    tell("20 300 100 80 ", "wctl", "resize 20 300 40 80");
+    screen.expect_all(&[(41, 321, WHITE), (51, 321, BLACK), (81, 301, BACKGROUND)]);
+    press("c\x08\0cg\0c\n\0");
+    listener.expect_all("abcdeg\n");
+    tell("20 300 40 80 ", "wctl", "resize 20 300 100 80");
+    screen.expect_all(&[(21, 321, WHITE), (31, 321, BLACK)]);
+    end(&[listener]);
 }
 
 /// While one program prints without end, keys get to another, and its window moves.  That one

@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 to T15b are done, and T16 but for the board. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T16 and T18 are done, but for the timing of a menu's click and resizing on the board. Follows `M9-windows.md`.
 
 Graham decided:
 
@@ -119,7 +119,7 @@ frames late, up to 33 ms. The display chip could show it as a layer of its own; 
 **Resizing.** The window gets new memory. A program that holds the old goes on drawing there,
 and its next `flip` fails with `window resized`. `Pixels` then takes the window again and tells the
 program, which asks for the size. A program that ignores it keeps its old picture, at the top left. Doom
-works out its place again. Below 320x200 it shows black and plays on.
+works out its place again. Below 320x200 it shows black and plays on. Done: what a program sees of it is in `M9-windows.md`, the mouse in decisions 57 to 60.
 
 **Text.** The 10x20 font there is, Latin-1. The text wraps, and is laid out anew at a resize. Its
 last 256 KiB are kept. Its logic is a crate without system calls, `lib/wintext`, tested on the host.
@@ -242,6 +242,9 @@ What waits for Graham and the board, to be done in one go:
 - The menu on the right button: does it come at once? The parts of its time are printed there (S-61).
 - Starting into windows, New, Move, Delete, Hide and back, and `halt` in a window.
 - Doom in a window with sound, two of them, one deleted. `audiostat` before and after.
+- Resizing: by an edge and a corner with the left button, by Resize in the menu, and two clicks on the title and back. Is an edge easy to hit, and are
+  500 ms and less than 4 pixels right for the two clicks? The 4 pixels beside a border also take presses of the left and the middle button that are meant for the
+  picture of the window next to it: is that a nuisance? Doom while it is resized, and below 320x200.
 - 11 boots and `selftest crowd`, as for M8.
 
 Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened from the serial shell:
@@ -255,6 +258,13 @@ Seen by Graham on the Pi 500+, 2026-12-29, with T14 (952b745) and windows opened
 - Moving, resizing and the menu are missed: T15a, T18 and T15b.
 - Graham wants a double click on a title to switch between the full screen and the old size: T18. The title stays in sight, since it is
   what is clicked to go back.
+
+Seen by Graham on the Pi 500+, 2026-12-29, 22:33 to 22:44, with starting into windows, the menus and acme (spike/m10-acme 136c723, which has 72b19a1):
+
+- It came up with one window and the serial shell. "right click works now, the menu shows up", "new, move and hide all work". Delete works too.
+- "acme -l, doom and ctrl+c all work": they had been asked to look at the title with Doom, and for a line typed before ^C that must not run.
+- Not tried: moving by the border, and `halt` in a window. Not timed: the parts of a menu's click (S-61).
+- Nothing wrong on the console. Its log is in `target/kept/board-acme` of the `r9-spike1` worktree.
 
 ## Risks
 

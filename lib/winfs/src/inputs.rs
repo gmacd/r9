@@ -47,9 +47,9 @@ impl Queues {
         match source {
             Source::Mouse if count < MOUSE_LEN => Err(ERR_SMALL),
             Source::Mouse => {
-                let pointer = self.mouse.take();
-                data.extend(pointer.iter().flat_map(Pointer::message));
-                Ok(pointer.is_some())
+                let message = self.mouse.take_message();
+                data.extend(message.iter().flatten());
+                Ok(message.is_some())
             }
             Source::Keyboard if self.keyboard.is_ready() => {
                 data.resize(count.min(MESSAGES_LEN), 0);
@@ -124,6 +124,13 @@ impl Inputs {
         let Some(queues) = self.windows.get_mut(&window) else { return };
         while let Some(then) = kept.take() {
             queues.mouse.put(Pointer { x: then.x - area.left, y: then.y - area.top, ..then });
+        }
+    }
+
+    /// Tell a program that reads `mouse` of `window` that the window has another size.
+    pub fn resize(&mut self, window: u32) {
+        if let Some(queues) = self.windows.get_mut(&window) {
+            queues.mouse.resize();
         }
     }
 

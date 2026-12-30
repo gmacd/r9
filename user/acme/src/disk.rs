@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use acme::{Editor, Files, Give, Rect, Surface};
-use libr9::screen::Pixels;
+use libr9::screen::{Flipped, Pixels};
 use libr9::{Dir, ERR_NOMEM, Error, File, OwnedStat, Stat};
 
 use crate::processes::{begin_alarm, end_alarm};
@@ -35,7 +35,13 @@ impl Disk {
         let all = damage.areas().iter().copied().reduce(|all, area| all.around(&area));
         let Some(all) = all else { return Ok(()) };
         let Rect { left, top, .. } = all;
-        self.pixels.flip_part([left as usize, top as usize], [all.width(), all.height()])
+        let corner = [left as usize, top as usize];
+        if self.pixels.flip_part(corner, [all.width(), all.height()])? == Flipped::Resized {
+            let screen = self.pixels.screen();
+            editor.resize(screen.width, screen.height)?;
+            return self.draw(editor);
+        }
+        Ok(())
     }
 }
 

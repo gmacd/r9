@@ -8,10 +8,8 @@ use std::{format, vec};
 
 use crate::{INK, KEPT, Note, PAPER, Terminal};
 
-/// The size of the window, which is a bit more than 12 columns and 5 rows.
-const WIDTH: usize = 127;
-const HEIGHT: usize = 109;
-const COLUMNS: usize = 12;
+/// The size of the window at first, which is a bit more than 12 columns and 5 rows.
+const SIZE: (usize, usize) = (127, 109);
 const ROWS: usize = 5;
 
 /// The first cell of a tab in the model, and each other.
@@ -45,6 +43,10 @@ impl Row {
 
 /// The text as it should be.
 struct Model {
+    /// The size of the window in pixels, and in cells.
+    size: (usize, usize),
+    columns: usize,
+    height: usize,
     rows: Vec<Row>,
     len: usize,
     column: usize,
@@ -53,9 +55,41 @@ struct Model {
 }
 
 impl Model {
-    fn new() -> Model {
+    fn new(size: (usize, usize)) -> Model {
+        let (columns, height) = ((size.0 / font::WIDTH).max(1), (size.1 / font::HEIGHT).max(1));
         let rows = vec![Row::default()];
-        Model { rows, len: 0, column: 0, top: 0, is_following: true }
+        Model { size, columns, height, rows, len: 0, column: 0, top: 0, is_following: true }
+    }
+
+    /// Put all characters again in a window of another size.
+    fn resize(&mut self, size: (usize, usize)) {
+        let chars = |rows: &[Row]| -> Vec<char> {
+            let row = |row: &Row| {
+                let cells: Vec<_> = row.cells.iter().copied().filter(|&c| c != TAB_REST).collect();
+                cells.into_iter().chain(row.is_ended.then_some('\n'))
+            };
+            rows.iter().flat_map(row).collect()
+        };
+        let first = chars(&self.rows[..self.top]).len();
+        let after = self.last().cells.len() - self.column;
+        let mut new = Model::new(size);
+        let mut top = None;
+        for (at, c) in chars(&self.rows).into_iter().enumerate() {
+            let rows = new.rows.len();
+            new.put(c);
+            if at == first {
+                top = Some(if c == '\n' { rows - 1 } else { new.rows.len() - 1 });
+            }
+        }
+        new.top = top.unwrap_or(new.rows.len() - 1);
+        if after > 0 {
+            new.spread_tabs();
+            new.column = new.last().cells.len().saturating_sub(after);
+        }
+        let end = new.rows.len().saturating_sub(new.height);
+        new.is_following = self.is_following || new.top >= end;
+        new.settle();
+        *self = new;
     }
 
     fn last(&mut self) -> &mut Row {
@@ -70,7 +104,7 @@ impl Model {
     }
 
     fn settle(&mut self) {
-        let end = self.rows.len().saturating_sub(ROWS);
+        let end = self.rows.len().saturating_sub(self.height);
         self.top = if self.is_following { end } else { self.top.min(end) };
     }
 
@@ -94,7 +128,7 @@ impl Model {
     }
 
     fn put(&mut self, c: char) {
-        let stop = ((self.column / 8 + 1) * 8).min(COLUMNS);
+        let stop = ((self.column / 8 + 1) * 8).min(self.columns);
         let is_inside = self.column < self.last().cells.len();
         match c {
             '\n' => {
@@ -122,7 +156,7 @@ impl Model {
             }
             c if c.is_control() && c != TAB => {}
             c => {
-                if self.column == COLUMNS {
+                if self.column == self.columns {
                     self.start_row();
                 }
                 let column = self.column;
@@ -136,7 +170,7 @@ impl Model {
                 self.last().cells.push(c);
                 while c == TAB
                     && self.last().cells.len() % 8 != 0
-                    && self.last().cells.len() < COLUMNS
+                    && self.last().cells.len() < self.columns
                 {
                     self.last().cells.push(TAB_REST);
                 }
@@ -168,23 +202,24 @@ impl Model {
     }
 
     fn scroll(&mut self, rows: isize) {
-        let end = self.rows.len().saturating_sub(ROWS);
+        let end = self.rows.len().saturating_sub(self.height);
         self.top = self.top.saturating_add_signed(rows).min(end);
         self.is_following = self.top == end;
     }
 
     fn picture(&self) -> Vec<u32> {
-        let mut picture = vec![PAPER; WIDTH * HEIGHT];
+        let (width, height) = self.size;
+        let mut picture = vec![PAPER; width * height];
         let last = self.rows.len() - 1;
-        for (row, line) in self.rows.iter().enumerate().skip(self.top).take(ROWS) {
-            for column in 0..COLUMNS {
+        for (row, line) in self.rows.iter().enumerate().skip(self.top).take(self.height) {
+            for column in 0..self.columns {
                 let c = line.cells.get(column).filter(|&&c| c != TAB && c != TAB_REST);
                 let c = c.map_or(b' ', |&c| u8::try_from(c).unwrap_or(b'?'));
-                let is_cursor = row == last && column == self.column.min(COLUMNS - 1);
+                let is_cursor = row == last && column == self.column.min(self.columns - 1);
                 for (x, y) in (0..font::HEIGHT).flat_map(|y| (0..font::WIDTH).map(move |x| (x, y)))
                 {
                     let is_ink = font::row(c, y) >> (15 - x) & 1 != 0;
-                    let at = ((row - self.top) * font::HEIGHT + y) * WIDTH;
+                    let at = ((row - self.top) * font::HEIGHT + y) * width;
                     picture[at + column * font::WIDTH + x] =
                         if is_ink != is_cursor { INK } else { PAPER };
                 }
@@ -196,27 +231,42 @@ impl Model {
 
 /// A terminal, and its picture, of which only what has changed is drawn.
 struct Window {
+    size: (usize, usize),
     terminal: Terminal,
     picture: Vec<u32>,
 }
 
 impl Window {
     fn new() -> Window {
-        let terminal = Terminal::new(WIDTH, HEIGHT);
-        let mut window = Window { terminal, picture: vec![1; WIDTH * HEIGHT] };
-        let _ = window.terminal.take_change();
-        for (y, row) in window.picture.chunks_mut(WIDTH).enumerate() {
-            window.terminal.pixels(0, y, row);
-        }
+        let terminal = Terminal::new(SIZE.0, SIZE.1);
+        let mut window = Window { size: SIZE, terminal, picture: Vec::new() };
+        window.draw_all();
         window
+    }
+
+    fn draw_all(&mut self) {
+        let _ = self.terminal.take_change();
+        self.picture = vec![1; self.size.0 * self.size.1];
+        for (y, row) in self.picture.chunks_mut(self.size.0).enumerate() {
+            self.terminal.pixels(0, y, row);
+        }
+    }
+
+    fn resize(&mut self, size: (usize, usize)) {
+        self.size = size;
+        self.terminal.resize(size.0, size.1);
+        self.draw_all();
     }
 
     fn draw(&mut self) {
         let Some(cells) = self.terminal.take_change() else { return };
-        assert!(cells.columns.end <= COLUMNS && cells.rows.end <= ROWS, "{cells:?}");
+        let (width, height) = self.size;
+        let is_in =
+            cells.columns.end <= width / font::WIDTH && cells.rows.end <= height / font::HEIGHT;
+        assert!(is_in, "{cells:?}");
         let columns = cells.columns.start * font::WIDTH..cells.columns.end * font::WIDTH;
         for y in cells.rows.start * font::HEIGHT..cells.rows.end * font::HEIGHT {
-            let row = &mut self.picture[y * WIDTH..][columns.clone()];
+            let row = &mut self.picture[y * width..][columns.clone()];
             self.terminal.pixels(columns.start, y, row);
         }
     }
@@ -275,7 +325,12 @@ const PIECES: [&[u8]; 18] = [
 
 /// Do something at random to both, and say what.
 fn act(window: &mut Window, model: &mut Model, left: &mut Vec<u8>, random: &mut Random) {
-    match random.below(8) {
+    match random.below(9) {
+        8 => {
+            let size = [random.below(300) + font::WIDTH, random.below(200) + font::HEIGHT];
+            window.resize(size.into());
+            model.resize(size.into());
+        }
         0 => {
             let rows = random.below(9) as isize - 4;
             window.terminal.scroll(rows);
@@ -324,7 +379,7 @@ fn any_bytes_give_the_picture_of_a_slow_terminal() {
     let rounds = std::env::var("WINTEXT_FUZZ_ROUNDS").map_or(60, |n| n.parse().unwrap());
     let (seeds, rounds) = if cfg!(miri) { (1, 8) } else { (20, rounds) };
     for seed in 0..seeds {
-        play(&mut Window::new(), &mut Model::new(), &mut Random(seed), rounds);
+        play(&mut Window::new(), &mut Model::new(SIZE), &mut Random(seed), rounds);
     }
 }
 
@@ -333,7 +388,7 @@ fn any_bytes_give_the_picture_of_a_slow_terminal() {
 #[cfg_attr(miri, ignore = "slow")]
 fn a_full_text_loses_its_first_rows() {
     for (seed, line) in [(1, "\n"), (2, "ab\n"), (3, "wraps around once\n"), (4, "x"), (5, "\t")] {
-        let (mut window, mut model) = (Window::new(), Model::new());
+        let (mut window, mut model) = (Window::new(), Model::new(SIZE));
         window.terminal.text.start_at(u32::MAX - 1000);
         let text = line.repeat(KEPT / line.len() - 3);
         window.terminal.write(text.as_bytes());
@@ -457,6 +512,54 @@ fn the_view_stays_where_it_was_scrolled_until_a_key() {
     window.terminal.scroll(-1);
     window.type_all("k");
     assert_eq!(window.rows(), ["19", "more", "and more", "last", "k"]);
+}
+
+#[test]
+fn a_new_size_wraps_the_rows_anew() {
+    let mut window = Window::new();
+    window.terminal.write(b"0123456789abcdef\nx\ty\n% ");
+    window.type_all("some words");
+    assert_eq!(window.rows(), ["0123456789ab", "cdef", "x       y", "% some words", ""]);
+    window.resize((65, 125));
+    let narrow = ["012345", "6789ab", "cdef", "x", "y", "% some"];
+    assert_eq!(window.terminal.text.seen(0), "6789ab", "the end is in view");
+    window.terminal.scroll(-9);
+    let rows: Vec<_> = (0..6).map(|row| window.terminal.text.seen(row)).collect();
+    assert_eq!(rows.iter().map(|row| row.trim_end()).collect::<Vec<_>>(), narrow);
+    window.resize((205, 109));
+    assert_eq!(window.rows(), ["0123456789abcdef", "x       y", "% some words", "", ""]);
+    window.type_all("\x08\x08\x08\x08\x08\x08!\n");
+    assert_eq!(window.rows()[2..4], ["% some!", ""]);
+    assert_eq!(window.reads(), ["some!\n"], "the line that was typed is another");
+}
+
+#[test]
+fn a_new_size_keeps_what_was_scrolled_to() {
+    let mut window = Window::new();
+    (0..20).for_each(|n| window.terminal.write(format!("{n:02} and words\n").as_bytes()));
+    window.terminal.scroll(-6);
+    assert_eq!(window.rows()[0], "10 and words");
+    for (size, first) in [((65, 109), "10 and"), ((127, 69), "10 and words")] {
+        window.resize(size);
+        assert_eq!(window.terminal.text.seen(0).trim_end(), first);
+        window.terminal.write(b"more\n");
+        assert_eq!(window.terminal.text.seen(0).trim_end(), first, "it follows the end");
+    }
+    window.resize((127, 1000));
+    window.terminal.write(&[b'\n'; 60]);
+    assert_eq!(window.terminal.text.seen(0), "", "it does not follow the end");
+}
+
+#[test]
+fn a_new_size_leaves_the_cursor_where_it_was() {
+    let mut window = Window::new();
+    window.terminal.write(b"0123456789\rab");
+    window.resize((205, 109));
+    window.terminal.write(b"c");
+    assert_eq!(window.rows()[0], "abc3456789");
+    window.resize((45, 109));
+    window.terminal.write(b"!");
+    assert_eq!(window.rows()[..3], ["abc3", "4567", "!9"], "it is above the last row");
 }
 
 /// A window with no room for a character still has a text.

@@ -2,7 +2,7 @@
 //! ends once that is done.  `window` runs a command in a window.  With `-i` it has `/bin/program`
 //! make the first windows, and does nothing, without an error, if it runs already: each login does
 //! this.  `mount /srv/wsys /mnt` gives a directory for each window, by its number, where `label`
-//! can be changed, and `wctl` takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and
+//! can be changed, and `wctl` takes `move x y`, `resize x y width height`, `top`, `bottom`, `current`, `hide`, `unhide` and
 //! `delete`.  Beside them are `sweep`, whose read gives the `x y width height` of what is drawn
 //! with the right button down, `pick`, whose read gives the number of the window that is clicked
 //! with it, `drag`, whose read gives that of the window that is moved with it, and `hidden`, with
@@ -11,7 +11,13 @@
 //!
 //! The current window, whose frame is the bright one, has the keyboard, and the mouse
 //! while that is over it.  A click with the left button in another makes that the current
-//! one and the highest.  The right button moves a window by its border.
+//! one and the highest.  The left button moves a window by its title, and the right one also by its
+//! border.  The left and the middle one move an edge or a corner, which is the border there and a
+//! few pixels beside it.  Two clicks on the title have the window fill the screen, but for the
+//! title, and two more have it go back.
+//!
+//! A window that gets another size has other memory, with as much of its picture as fits.  A
+//! program that draws there finds out by an error, and by its mouse.
 //!
 //! The keys that no program in the window reads are its console's, whose text the window
 //! shows until a program draws there.  The wheel moves that text.
