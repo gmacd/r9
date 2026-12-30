@@ -14,9 +14,9 @@ Updated: 2026-12-30
 | M14, Doom | done |
 | M15, the SD card image | all code is merged, T4 (loss of power) too. Writing to the card was only tried in QEMU; T5, its speed, needs the board |
 | M16, Bluetooth | an outline. It needs the board from its first step |
-| M17, debugging | in work. Merged: T1 to T4 and T11, so `stack` shows a crash with names. T5 and T6 are on `spike/m17-t6-stop`, held by two window checks that failed under stress; T7 is on `spike/m17-t7-broken`, T12 is begun |
+| M17, debugging | in work. Merged: T1 to T4 and T11, so `stack` shows a crash with names. T5, T6, T7 and T12 are reviewed and go through one stress run together, on `spike/m17-t7-broken` |
 | M18, shared memory | planned and decided; after M17 |
-| M19, everyday tools | in work. Merged: T1 to T4, with `awk`. `man`, the shell's history and longer argument lists (S-101) are reviewed; a faster heap for programs (S-81) is in review |
+| M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar` and `time` with user and system times are in review |
 | M20, users; M21, the plumber | outlines; after M18 |
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
 
