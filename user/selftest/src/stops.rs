@@ -194,8 +194,9 @@ fn check_an_exec() {
     expect_sent(pid, "waitstop");
     expect_reason(pid, " hang");
     let (found, segments) = (registers(pid), segments(pid));
-    let is_new = found[0] == 4 && found[1] == found[SP] && found[2..SP].iter().all(|&x| x == 0);
-    let is_there = is_in(&segments, "Text", found[PC]) && is_in(&segments, "Stack", found[SP]);
+    let is_new = found[0] == 4 && found[1] > found[SP] && found[2..SP].iter().all(|&x| x == 0);
+    let is_on_stack = [1, SP].iter().all(|&i| is_in(&segments, "Stack", found[i]));
+    let is_there = is_in(&segments, "Text", found[PC]) && is_on_stack;
     expect(is_new && is_there, "a new program has other registers");
     expect_sent(pid, "start");
     collect("");
