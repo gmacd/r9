@@ -820,6 +820,8 @@ fn redirections_are_made_and_undone() {
         ("cat <two", "one\ntwo\n", "", ""),
         ("cat <none; echo $status", "", "rc: none: file does not exist\n", "file does not exist"),
         ("echo a >none/x", "", "rc: none/x: file does not exist\n", "file does not exist"),
+        ("echo a >none/x\necho b", "", "rc: none/x: file does not exist\n", "file does not exist"),
+        ("@ echo a >none/x\necho b", "b\n", "rc: none/x: file does not exist\n", ""),
         ("warn a >[2]x; echo b; cat x", "b\na\n", "", ""),
         ("warn a >x >[2=1]; cat x", "a\n", "", ""),
         ("warn a >[2=1] >x; echo b; cat x", "a\nb\n", "", ""),

@@ -125,6 +125,7 @@ fn check_children() {
         ("{echo a; exit b} >/tmp/rc-x &\nwait $apid; echo $status; cat /tmp/rc-x", "b\na\n"),
         ("echo a >/tmp/rc-x &\necho b >/tmp/rc-y &\nwait; cat /tmp/rc-x /tmp/rc-y", "a\nb\n"),
         ("cat &\nwait $apid; cat", "input\n"),
+        ("{echo '@ echo kill >/proc/99999999/ctl'; echo 'echo on'} | rc >[2]/dev/null", "on\n"),
         ("while() {} &\necho kill >/proc/$apid/ctl; wait $apid; echo $status", "killed\n"),
         (
             "fn sigint {echo caught}; echo -n interrupt >/proc/$pid/note; echo on; fn sigint",

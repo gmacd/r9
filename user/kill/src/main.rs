@@ -1,6 +1,7 @@
 //! Plan 9's `kill`: `kill name ...` prints, for each live process whose name
-//! is one of the names, the line `echo kill >/proc/<pid>/ctl`, in ascending
-//! pid order, as Plan 9's does, and never its own process.  `kill -x pid ...`,
+//! is one of the names, the line `@ echo kill >/proc/<pid>/ctl`, in ascending
+//! pid order, and never its own process.  The `@` has a subshell do it, so that `rc`, which
+//! ends at a redirection that fails, goes on to the next line when a process has ended by itself.  `kill -x pid ...`,
 //! r9's own flag until there is a shell to run the printed lines, writes
 //! `kill` to each `/proc/<pid>/ctl` itself, and `kill -n note pid ...`, r9's own too,
 //! writes `note` to each `/proc/<pid>/note`.
@@ -59,7 +60,7 @@ fn print_lines(names: &[&str]) -> Result<(), Error> {
     let mut out = Output::stdout();
     for process in libr9::processes()? {
         if process.pid != own && names.contains(&&*process.name) {
-            writeln!(out, "echo kill >/proc/{}/ctl", process.pid);
+            writeln!(out, "@ echo kill >/proc/{}/ctl", process.pid);
         }
     }
     Ok(())
