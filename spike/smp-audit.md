@@ -20,8 +20,8 @@ The rules:
 6. The condition of a sleep runs with the process table held. It may take only locks under which
    nobody takes the table or wakes anyone.
 7. What an interrupt handler takes must be an `IrqLock`. No handler takes a `QLock`.
-8. Add no lock that every CPU takes at each tick or interrupt. The locks hand over in order, so when the host of an
-   emulator has stopped the CPU whose turn it is, all others wait for it. `procs` is such a lock still: an interrupt
+8. Add no lock that every CPU takes at each tick or interrupt. When the host of an emulator has stopped the CPU that
+   holds it, all others wait. One that only has the next turn keeps them for some microseconds (S-93). `procs` is such a lock still: an interrupt
    from user mode takes it, an idle CPU after each tick, and CPU 0 to wake sleepers (S-37).
 
 | First | Then, inside it |
@@ -150,7 +150,9 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `allocator`: cursor, `used` | the cursor is under the lock; `used` is exact when all is quiet, which is when it is looked at |
 | `cpus`, `kmem`, `timer`: `FREQ`, `PERIOD`; `watchdog` | set by CPU 0 before the others start |
 | `gic`: `INTERFACES`; `timer`: `TICKS` | see above; one for each CPU |
-| `mcslock`: a failed exchange | the load after it is an acquire |
+| `mcslock`: a failed exchange, and the looks of who waits | nothing is read under the lock before an exchange succeeds, which is an acquire |
+| `mcslock`: the set of CPUs that wait | it is advice on whom to offer the lock to; when it is out of date, others take the lock after a while |
+| `mcslock`: closing a lock | it changes the word in one step, so the last release is still seen by the acquire that finds it over |
 | `cons`: `EPOCH`; `devcons`: raw mode | one value that orders nothing else |
 | `devcons`: `seized_by` | a CPU looks only for its own number, which only it writes |
 | `display`: `taken` | a `dsb` follows |

@@ -253,6 +253,7 @@ fn boot_process(dtb_va: usize) {
     crowd_selftest();
     speed_selftest();
     heap_speed();
+    lock_speed();
     check_none_left();
     usb::test();
     boot_init(dtb_va);
@@ -1162,6 +1163,77 @@ fn heap_speed() {
         unsafe { dealloc(block, large) };
     }
     println!("heap: {count} free blocks are joined in {} us", took / 1000);
+}
+
+/// How often each process of [`lock_speed`] takes the lock, and the turns of a loop for which it has
+/// it.
+const LOCK_ROUNDS: usize = 20_000;
+const LOCK_TURNS: usize = 20;
+
+/// The lock that they take, how many are ready to, and what they waited: how often it was less than
+/// each power of two in nanoseconds, but not less than the one before, and the longest.
+static LOCK: port::mcslock::IrqLock<usize> = port::mcslock::IrqLock::new("speed", 0);
+static LOCK_READY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LOCK_WAITS: [core::sync::atomic::AtomicUsize; 40] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 40];
+static LOCK_LONGEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Print how long CPUs wait for a lock that all of them want all the time.  This checks nothing.
+fn lock_speed() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+    let cpus = cpus::count();
+    SPEED_LEFT.store(cpus, Relaxed);
+    let start = timer::monotonic_ns();
+    let pids: [_; port::mach::MAX_CPUS] =
+        core::array::from_fn(|at| (at < cpus).then(|| port::proc::kproc("lock", contend, cpus)));
+    SPEED_RENDEZ.sleep_uninterrupted(|| SPEED_LEFT.load(Acquire) == 0);
+    let took = timer::monotonic_ns() - start;
+    collect(pids.into_iter().flatten());
+    let all = LOCK.with(|count| *count);
+    let under = |part: usize| {
+        let mut left = all - all / part;
+        let is_last = |waits: &AtomicUsize| {
+            left = left.saturating_sub(waits.load(Relaxed));
+            left == 0
+        };
+        1u64 << LOCK_WAITS.iter().position(is_last).unwrap_or(LOCK_WAITS.len())
+    };
+    println!(
+        "lock: {cpus} cpus take it {all} times in {} us; waits: half under {} ns, 99% {}, 99.9% {}, longest {}",
+        took / 1000,
+        under(2),
+        under(100),
+        under(1000),
+        LOCK_LONGEST.load(Relaxed)
+    );
+}
+
+/// A process of [`lock_speed`], which waits until as many as there are CPUs are ready.  With
+/// interrupts off, a wait is not longer for what else its CPU does.
+fn contend(cpus: usize) {
+    use core::sync::atomic::Ordering::{AcqRel, Relaxed};
+    LOCK_READY.fetch_add(1, Relaxed);
+    while LOCK_READY.load(Relaxed) < cpus {
+        core::hint::spin_loop();
+    }
+    for _ in 0..LOCK_ROUNDS {
+        let status = port::arch::splhi();
+        let start = timer::counter_in_order();
+        let end = LOCK.with(|count| {
+            let end = timer::counter_in_order();
+            *count += 1;
+            (0..LOCK_TURNS).for_each(|turn| _ = core::hint::black_box(turn));
+            end
+        });
+        port::arch::splx(status);
+        let waited = port::arch::counter_to_ns(end.saturating_sub(start));
+        let power = (u64::BITS - waited.leading_zeros()) as usize;
+        LOCK_WAITS[power.min(LOCK_WAITS.len() - 1)].fetch_add(1, Relaxed);
+        LOCK_LONGEST.fetch_max(waited, Relaxed);
+    }
+    if SPEED_LEFT.fetch_sub(1, AcqRel) == 1 {
+        SPEED_RENDEZ.wakeup();
+    }
 }
 
 /// How many nanoseconds `procs` processes take, [`SPEED_PROCS`] at most, that each compute for

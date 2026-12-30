@@ -1,0 +1,7 @@
+#!/bin/rc
+# Copy all that is in one directory to another, with the times and the modes.
+if(! ~ $#* 2) {
+	echo usage: dircp from to >[1=2]
+	exit usage
+}
+@{builtin cd $1 && tar c .} | @{builtin cd $2 && tar xT}

@@ -38,7 +38,7 @@ wsyspress=1000000
 /// A click is kept for a menu for a while only, so on a slow machine it takes more than one.
 /// The menu of a script that is late comes where the mouse is, so one of two clicks is beside it.
 /// It is not refused either, and as its window goes only some time after it, the next click may be
-/// lost.
+/// lost.  A menu that is not refused waits for a click, so there is none until the script has ended.
 ///
 /// The checks of name spaces have left something else on `/env`.  A buffer of the screen may
 /// have an old frame, so the cross for each question is waited for where none was yet.
@@ -142,11 +142,12 @@ pub fn check(screen: &Shown) {
             }
             libr9::sleep(20);
         }
-        let has_ended = || is_over() && said().ends_with("ended \n");
-        expect(wait_until(has_ended), "a menu that is refused goes on");
-        said() == "ended \n"
+        wait_quietly(|| said().ends_with("ended \n")) && said() == "ended \n"
     };
-    expect(wait_long(is_refused), "every click is lost, or a menu that is refused says something");
+    if !wait_long(is_refused) {
+        libr9::eprintln!("the script said {:?}", said());
+        expect(false, "every click is lost, or a menu is not refused");
+    }
     regain_mouse(36);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
