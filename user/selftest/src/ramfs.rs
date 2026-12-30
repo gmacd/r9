@@ -391,7 +391,7 @@ fn check_posted() {
     let raw =
         File::open("/srv/ram", libr9::ORDWR).unwrap_or_else(|err| libr9::fail("/srv/ram", err));
     let is_refused = |result: Result<(), libr9::Error>| {
-        result.is_err_and(|err| err == "file is a mounted connection")
+        result.is_err_and(|err| err == "connection is only for mounts")
     };
     expect(is_refused(raw.write(&[0xff; 4])), "a post for mounts was written");
     expect(is_refused(raw.read(&mut [0; 4]).map(drop)), "a post for mounts was read");

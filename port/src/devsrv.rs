@@ -469,7 +469,8 @@ mod tests {
 
     /// A post for mounts is for no process to read or write, by the descriptor that was posted
     /// too, and its record says what it is.  A file that could not be mounted, or that is being
-    /// read, is refused and stays as it was, and so does one that is posted in the usual way.
+    /// read, is refused and stays as it was, and so does one whose post fails, or that is posted in the
+    /// usual way.
     #[test]
     fn a_post_for_mounts_is_the_kernels() {
         let (_guard, group) = setup();
@@ -504,6 +505,15 @@ mod tests {
             let transfer = chan.unwrap().for_process(|| Ok(()));
             assert_eq!(transfer, Err(crate::chan::ERR_CLAIMED));
         }
+
+        let other = crate::devmnt::tests::connection();
+        let fd = group.alloc(&other, false).expect("a free slot");
+        let text = format!("{fd}");
+        assert_eq!(dev::write(&post, 0, text.as_bytes()), Err(ERR_POSTED));
+        let removed = make("gone").expect("it is made");
+        remove("gone").expect("it is there");
+        assert_eq!(dev::write(&removed, 0, text.as_bytes()), Err(ERR_NOENT));
+        assert!(is_free(fd as u64), "a refused post has taken a connection");
         let mounted = crate::devmnt::attach(&open("m", ORDWR).unwrap(), "");
         assert!(mounted.is_ok());
     }

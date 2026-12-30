@@ -945,8 +945,8 @@ const ROOT_NAME: &[u8] = b"#M";
 
 /// A new Chan, not open, for the root of the tree `aname` that the server at the
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
-/// connection share its session.  From the first on, the connection is the
-/// kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
+/// connection share its session.  From the first on, or from a post that is only for mounts, the
+/// connection is the kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
 /// refused before the server is asked.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     let len = ROOT_NAME.len() + aname.len();
