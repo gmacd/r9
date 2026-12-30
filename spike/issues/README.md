@@ -90,4 +90,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-94 | Near the end of its stack, a panic can't print the stack | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
-| S-103 | `shutdown` and `reboot` | open; to be seen on the board |
+| S-103 | `shutdown` and `reboot` | done |
