@@ -299,6 +299,8 @@ pub(crate) struct Known {
     body: BodyId,
     path: String,
     version: Version,
+    /// Whether the user was told, and hasn't read or written it since.
+    is_told: bool,
 }
 
 /// What gives the pieces of a file to what it is given.
@@ -880,16 +882,19 @@ impl Session {
         files: &mut impl Files,
     ) -> Result<(), Fault> {
         let before = self.known_of(id);
-        let result = self.put(id, dir, None, files);
+        let own = before.clone().filter(|known| !known.is_told);
+        self.set_known_of(id, own.clone());
+        let mut result = self.put(id, dir, None, files);
         let now = self.known_of(id);
-        if result.is_ok() || now == before {
-            return result;
+        if result.is_err() && now != own {
+            if now == *refused {
+                result = self.put(id, dir, None, files);
+            }
+            *refused = now;
         }
-        if now.is_some() && now == *refused {
-            return self.put(id, dir, None, files);
+        if result.is_err() {
+            self.set_known_of(id, before);
         }
-        self.set_known_of(id, before);
-        *refused = now;
         result
     }
 
@@ -1385,6 +1390,9 @@ impl Session {
             None => "not written, as there is such a file; Put again to do so",
         };
         self.know(id, path, now);
+        if let Some(known) = self.known.last_mut() {
+            known.is_told = true;
+        }
         Err(why.into())
     }
 
@@ -1396,7 +1404,7 @@ impl Session {
             let is_there = editor.desk.bodies.iter().any(|other| other.id == known.body);
             is_there && (known.body != body || known.path != path)
         });
-        known.push(Known { body, path: path.into(), version: Version::of(stat) });
+        known.push(Known { body, path: path.into(), version: Version::of(stat), is_told: false });
     }
 
     pub(crate) fn report(&mut self, dir: &str, result: Result<(), Fault>) {

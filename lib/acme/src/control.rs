@@ -55,7 +55,7 @@ pub(crate) const TAG_MAX: usize = 8 << 10;
 /// The most messages of one write that may take long.
 pub(crate) const LONG_MAX: usize = 8;
 
-/// The commands that make a window each time.
+/// The commands that make a window, or one for each name.
 const MAKERS: [&[u8]; 2] = [b"New", b"Zerox"];
 
 /// The name of the font that everything is drawn in.
@@ -72,8 +72,8 @@ pub(crate) struct Control {
     is_joined: bool,
     /// Whether the window doesn't follow what is written.
     is_still: bool,
-    /// The text that a program was told isn't saved, and the file that it was told has changed.
-    unsaved: Option<Mark>,
+    /// The text that a program was told isn't saved, and whether by `get`, and the file that it was told has changed.
+    unsaved: Option<(Mark, bool)>,
     refused: Option<Known>,
 }
 
@@ -92,19 +92,19 @@ impl Control {
     }
 
     /// Find out whether a program may have the text be lost.  It is an error when that isn't saved,
-    /// but only once for a text as it is.
-    fn check_saved(&mut self, editor: &mut Editor) -> Result<(), Error> {
+    /// but only once for a text as it is, and for `get` and `del` each.
+    fn check_saved(&mut self, editor: &mut Editor, is_get: bool) -> Result<(), Error> {
         if !editor.is_unsaved(self.window)? {
             return Ok(());
         }
-        let mark = editor.mark(self.window)?;
-        let is_told = self.unsaved.replace(mark) == Some(mark);
+        let asked = (editor.mark(self.window)?, is_get);
+        let is_told = self.unsaved.replace(asked) == Some(asked);
         if is_told { Ok(()) } else { Err(Error::Unsaved(self.window)) }
     }
 
     fn delete(&mut self, editor: &mut Editor) -> Result<(), Error> {
         if editor.twins(self.window)?.nth(1).is_none() {
-            self.check_saved(editor)?;
+            self.check_saved(editor, false)?;
         }
         editor.close(self.window)
     }
@@ -300,7 +300,7 @@ impl Control {
                     let done = session.put_for_program(id, &dir, &mut self.refused, files);
                     return done.map_err(|fault| fault.why);
                 }
-                self.check_saved(&mut session.editor)?;
+                self.check_saved(&mut session.editor, true)?;
                 let is_warned = session.editor.set_warned(id, true)?;
                 let done = session.get(id, &dir, None, files);
                 if done.is_err() {
@@ -337,10 +337,10 @@ impl Control {
         };
         let wanted = editor.piece(text, range.clone())?;
         let is_look = letter.eq_ignore_ascii_case(&b'L');
-        let name = wanted.bytes.split(u8::is_ascii_whitespace).find(|word| !word.is_empty());
-        if (is_look || name.is_some_and(|name| MAKERS.contains(&name)))
-            && editor.windows().count() >= WINDOWS_MAX
-        {
+        let mut words = wanted.bytes.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
+        let is_maker = is_look || words.next().is_some_and(|name| MAKERS.contains(&name));
+        let count = if is_look { 1 } else { words.count().max(1) };
+        if is_maker && editor.windows().count() + count > WINDOWS_MAX {
             return Err(ERR_WINDOWS.into());
         }
         let task = if is_look {
