@@ -484,3 +484,18 @@ and then every 80. The middle one goes to that part of the text. Only the curren
 ## 66. Programs move the mouse, four times for each thing the user does
 
 2026-12-29, M9-T19. The limit isn't in Plan 9. `mousein` takes `A x y` without buttons for it: with them, a press that came at the same moment would be lost.
+
+## 70. acme reads `/dev/snarf` at each paste and writes it after each cut
+
+2026-12-30, M10-T8. It is read only when something is pasted, also by the chord, and written before a command runs or acme waits. What was cut and couldn't be written yet
+is newer than the file, so that is pasted.
+
+- **Too much for the file** (512 KiB): what a write that breaks off leaves is a part of the text, so acme then empties the file. It says so in `+Errors` and pastes its own copy. Leaving the older text there would have
+  other windows, and acme too, paste something else than what was cut last.
+- **An empty file means acme's own copy**, so emptying `/dev/snarf` doesn't empty acme's.
+- A file that can't be read is told of, and acme's own copy is pasted.
+
+## 71. acme lays out anew before it takes a press in a window of another size
+
+2026-12-30, M10-T8. The process that reads `mouse` passes on that the size changed, in front of the message that said so. acme draws all then, which finds the new size. A size that
+leaves room for only one column loses how the columns shared the width, as each layout starts from the one before.

@@ -51,7 +51,7 @@ mod wrap;
 
 pub use area::{Damage, Rect};
 pub use commands::Action;
-pub use editor::{ColumnId, Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
+pub use editor::{ColumnId, Editor, Error, Piece, Shared, Side, Task, TextId, Track, WindowId};
 pub use message::{Message, Relay, message_len};
 pub use mouse::TICK;
 pub use report::{OUTPUT_MAX, REPORT_MAX, Report, Request};

@@ -682,7 +682,10 @@ fn no_memory_does_nothing_and_says_so() {
     p.pointer.buttons = 2;
     p.send().unwrap();
     p.pointer.buttons = 0;
-    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    assert_eq!(
+        with_allocations(0, || p.editor.mouse(p.pointer, &mut || None)),
+        Err(Error::NoMemory)
+    );
     p.click(2, two);
     assert_eq!(p.command(), Some(("two".into(), None)));
     assert_eq!(with_allocations(0, || p.editor.resize(1500, 900)), Err(Error::NoMemory));
@@ -979,7 +982,10 @@ fn the_same_chord_again_does_nothing() {
     let word = p.at(body, "three");
     p.click(1, word).hold(1);
     p.pointer.buttons = 5;
-    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    assert_eq!(
+        with_allocations(0, || p.editor.mouse(p.pointer, &mut || None)),
+        Err(Error::NoMemory)
+    );
     p.hold(1).hold(3).hold(1);
     assert_eq!(p.said(body), "one S three\n");
     p.hold(5).hold(0);
@@ -987,7 +993,10 @@ fn the_same_chord_again_does_nothing() {
     let word = p.at(body, "one");
     p.click(1, word).hold(1);
     p.pointer.buttons = 3;
-    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    assert_eq!(
+        with_allocations(0, || p.editor.mouse(p.pointer, &mut || None)),
+        Err(Error::NoMemory)
+    );
     p.hold(1).hold(5).hold(0);
     assert_eq!(p.said(body), "one S S\n");
 }
@@ -1147,7 +1156,7 @@ fn a_window_is_not_moved_without_memory() {
     let boxed = p.boxed(Tag(ids[0]));
     p.wait(1000).go(boxed).hold(1).go((900, 400));
     p.pointer.buttons = 0;
-    let result = with_allocations(0, || p.editor.mouse(p.pointer));
+    let result = with_allocations(0, || p.editor.mouse(p.pointer, &mut || None));
     assert_eq!(result, Err(Error::NoMemory));
     p.check();
     assert_eq!(p.editor.desk.columns.get(0).windows.len(), 1);

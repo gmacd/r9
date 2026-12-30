@@ -268,7 +268,8 @@ fn pass_keys(keys: &File, to: &File) -> Result<(), Error> {
     }
 }
 
-/// Pass on what the mouse does, as `Relay` says.  What is no message is left out.
+/// Pass on what the mouse does, as `Relay` says, and before that when the window has another size.
+/// What is no message is left out.
 fn pass_mouse(mouse: &File, to: &File) -> Result<(), Error> {
     let mut relay = Relay::default();
     let mut message = [0; 128];
@@ -277,7 +278,11 @@ fn pass_mouse(mouse: &File, to: &File) -> Result<(), Error> {
             Err(err) if err.is_interrupted() => {}
             Ok(0) => return Ok(()),
             read => {
-                if let Ok(pointer) = Pointer::parse(&message[..read?])
+                let message = &message[..read?];
+                if input::says_resized(message) {
+                    to.write(b"r")?;
+                }
+                if let Ok(pointer) = Pointer::parse(message)
                     && let Some(change) = relay.change(pointer)
                 {
                     to.write(&change.message())?;
