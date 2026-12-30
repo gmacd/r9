@@ -2,8 +2,10 @@
 //!
 //! Two kernel processes have the same space loaded, on two CPUs when there are two.  In each round
 //! one of them forks the space, so that each of its pages is to be copied, and then both read and
-//! write the same pages.  A page that both copied would lose what one of them wrote, or be given up
-//! twice.  A reader finds no page for a moment while the other moves it, and must look again.
+//! write the same pages.  In one round they write each page at the same time: if both copied it, what
+//! one of them wrote would be lost, or the old page given up twice.  In the next, one reads each page
+//! until it sees what the other writes there.  So it reads all the while that the page is moved, finds
+//! none for a moment, and must look again.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,7 +26,8 @@ const PAGES: usize = 16;
 /// How often each page is read before it is written, by one of the two.
 const READS: usize = 8;
 
-/// How long one waits for the other to start at the same moment, in nanoseconds.
+/// How long one waits at most for the other, which may have no CPU: to start at the same moment, or
+/// to write a page.  In nanoseconds.
 const TOGETHER_NS: u64 = 100_000;
 
 static SPACE: IrqLock<Option<AddrSpace>> = IrqLock::new("neighbours", None);
@@ -78,6 +81,9 @@ fn neighbour(own: usize) {
                 let before = word(page, own);
                 assert!(before == round - 1, "neighbours: self-test failed: {before} in {round}");
             }
+            if own == 1 && round % 2 == 0 {
+                wait_until(|| word(page, 0) == round);
+            }
             set_word(page, own, round);
         }
         aspace_kernel();
@@ -97,12 +103,17 @@ fn neighbour(own: usize) {
     }
 }
 
-/// Wait until the other is here too in this round, but not for long, as it may have no CPU.
+/// Wait until the other is here too in this round, but not for long.
 fn start_together(own: usize, round: usize) {
     static HERE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
     HERE[own].store(round, Ordering::Release);
+    wait_until(|| HERE[1 - own].load(Ordering::Acquire) >= round);
+}
+
+/// Wait until `is_done`, for [`TOGETHER_NS`] at most.
+fn wait_until(is_done: impl Fn() -> bool) {
     let end = port::arch::monotonic_ns() + TOGETHER_NS;
-    while HERE[1 - own].load(Ordering::Acquire) < round && port::arch::monotonic_ns() < end {
+    while !is_done() && port::arch::monotonic_ns() < end {
         core::hint::spin_loop();
     }
 }
