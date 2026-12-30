@@ -17,8 +17,8 @@ cbuild = { path = "../../lib/cbuild" }
 [profile.dev]
 opt-level = 1
 debug = false
-strip = true
+strip = "none"
 
 [profile.release]
 debug = false
-strip = true
+strip = "none"

@@ -508,6 +508,10 @@ Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md`
 in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
 call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
 
+Frame pointers were to be looked at again above 3 %. Measured in M17-T1, in instructions under QEMU: `sed` takes 4.2 % more, the command checks as a whole 0.7 %.
+It was looked at, and all functions keep them, also those that call nothing: a crash in such a function then has a sure caller. With records only in
+functions that call others `sed` would take about 1.7 % more. The time on the Pi is still to be measured. Graham may change this.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),

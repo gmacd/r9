@@ -1,0 +1,200 @@
+//! Makes the user programs that r9 carries from those that cargo built, which keep their symbols
+//! for a debugger on the host.
+
+use crate::names::Function;
+use crate::{Result, frames, llvm_tool, names, output_text, records};
+use debug::names::SECTION;
+use std::{ffi::OsString, fs, num::NonZero, path::Path, process::Command, thread};
+
+/// Make the programs `names` of the directory `built` into what the boot archive and the card
+/// hold, and return them in that order: each is checked for its frame records, stripped, and given
+/// a table of its functions' names.  They are left in `out/bin` too, and the tables in `out/names`.
+pub fn ship(built: &Path, names: &[String], out: &Path, verbose: bool) -> Result<Vec<Vec<u8>>> {
+    let (bin, tables) = (out.join("bin"), out.join("names"));
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&tables)?;
+    let make = |name: &String| {
+        ship_one(&built.join(name), &bin.join(name), &tables.join(name), verbose)
+            .map_err(|err| format!("{name}: {err}"))
+    };
+    let at_once = thread::available_parallelism().map_or(1, NonZero::get);
+    let mut shipped = Vec::new();
+    for batch in names.chunks(at_once) {
+        let made: Vec<_> = thread::scope(|scope| {
+            let jobs: Vec<_> = batch.iter().map(|name| scope.spawn(move || make(name))).collect();
+            jobs.into_iter().map(|job| job.join().expect("a program is made")).collect()
+        });
+        for program in made {
+            shipped.push(program?);
+        }
+    }
+    Ok(shipped)
+}
+
+/// Make the program `built` into `out`, with its table of names in the file `table` on the way,
+/// and return its bytes.  No segment holds the table, so the kernel doesn't load it.
+fn ship_one(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<Vec<u8>> {
+    records::check(&frames::disassembly(built, verbose)?)?;
+    let functions = names::functions(built, verbose)?;
+    fs::write(table, names::table(&functions)?)?;
+    let mut section = OsString::from(format!("{SECTION}="));
+    section.push(table);
+    let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
+    cmd.arg("--strip-all").arg("--add-section").arg(section).arg(built).arg(out);
+    finish(&mut cmd, out, &functions, verbose)
+}
+
+/// Have `cmd` make the program `out`, and return its bytes if its table has `functions`.
+fn finish(cmd: &mut Command, out: &Path, functions: &[Function], verbose: bool) -> Result<Vec<u8>> {
+    output_text(cmd, verbose)?;
+    let program = fs::read(out)?;
+    names::check(&program, functions)?;
+    Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{USER_TARGET, testdir::TestDir, workspace};
+    use debug::{Error, Names, names_range};
+    use std::ops::Range;
+
+    /// A program with functions of generic types, two of one name, and one without a mangled name.
+    const SOURCE: &str = r#"
+        #![no_std]
+        #![no_main]
+        struct Pair<T>(T, T);
+        trait Total { fn total(&self) -> u64; }
+        impl Total for Pair<u64> {
+            #[inline(never)]
+            fn total(&self) -> u64 { put(self.0) ^ put(self.1) }
+        }
+        impl Total for Pair<u8> {
+            #[inline(never)]
+            fn total(&self) -> u64 { Pair(self.0 as u64, self.1 as u64).total() ^ 1 }
+        }
+        #[inline(never)]
+        fn put<T: Copy>(value: T) -> T {
+            unsafe { core::ptr::read_volatile(&value) }
+        }
+        mod first {
+            #[inline(never)]
+            pub fn wait() { super::put(1u32); }
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn _start(a: u8, b: u8) -> ! {
+            loop { put(Pair(a, b).total()); first::wait(); }
+        }
+        #[panic_handler]
+        fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+    "#;
+
+    /// Compile [`SOURCE`] into the directory `dir` as the program `name`, linked as r9's are.
+    fn compile(dir: &Path, name: &str, frame_pointers: &str) {
+        let source = dir.join("source.rs");
+        fs::write(&source, SOURCE).unwrap();
+        let script = workspace().join("user/lib/user.ld");
+        let mut cmd = Command::new("rustc");
+        cmd.args(["--edition=2024", "--crate-type=bin", "--crate-name", name, "--target"]);
+        cmd.args([
+            USER_TARGET,
+            "-Cpanic=abort",
+            "-Copt-level=1",
+            "-Clink-args=-zmax-page-size=4096",
+        ]);
+        cmd.arg(format!("-Clink-args=-T{}", script.display()));
+        cmd.arg(format!("-Cforce-frame-pointers={frame_pointers}"));
+        cmd.arg("-o").arg(dir.join(name)).arg(source);
+        output_text(&mut cmd, false).unwrap();
+    }
+
+    fn number(file: &[u8], at: usize) -> usize {
+        u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize
+    }
+
+    /// The program headers of an ELF file, and the bytes in the file of those that are loaded.
+    fn loads(file: &[u8]) -> (Vec<&[u8]>, Vec<Range<usize>>) {
+        let count = usize::from(file[56]);
+        let headers: Vec<_> = file[number(file, 32)..].chunks(56).take(count).collect();
+        let loaded = headers.iter().filter(|header| header[..4] == [1, 0, 0, 0]);
+        let ranges = loaded.map(|header| number(header, 8)..number(header, 8) + number(header, 32));
+        let ranges = ranges.collect();
+        (headers, ranges)
+    }
+
+    #[test]
+    fn a_shipped_program_loads_the_same_and_has_the_names_that_nm_says() {
+        let dir = TestDir::new("ship");
+        compile(dir.path(), "made", "yes");
+        let shipped = ship(dir.path(), &["made".into()], dir.path(), false).unwrap().remove(0);
+        assert_eq!(shipped, fs::read(dir.path().join("bin/made")).unwrap());
+
+        let built = fs::read(dir.path().join("made")).unwrap();
+        let ((headers, ranges), (built_headers, built_ranges)) = (loads(&shipped), loads(&built));
+        assert_eq!(headers, built_headers);
+        assert!(!ranges.is_empty());
+        for (range, built_range) in ranges.iter().zip(built_ranges) {
+            assert_eq!(shipped[range.clone()], built[built_range]);
+        }
+        let read = |at: u64, buf: &mut [u8]| {
+            buf.copy_from_slice(&shipped[at as usize..][..buf.len()]);
+            Ok::<_, Error>(())
+        };
+        let table = names_range(read).unwrap();
+        let table = table.start as usize..table.end as usize;
+        assert!(ranges.iter().all(|range| range.end <= table.start || table.end <= range.start));
+
+        let names = Names::parse(&shipped[table]).unwrap();
+        let mut nm = Command::new(llvm_tool("NM", "llvm-nm"));
+        nm.args(["--demangle", "--print-size"]).arg(dir.path().join("made"));
+        let mut count = 0;
+        for line in output_text(&mut nm, false).unwrap().lines() {
+            let fields: Vec<_> = line.splitn(4, ' ').collect();
+            let [start, len, "t" | "T", name] = fields[..] else { continue };
+            let number = |text| u64::from_str_radix(text, 16).unwrap();
+            let (start, len) = (number(start), number(len));
+            for address in start..start + len {
+                assert_eq!(names.find(address).unwrap().name, name);
+            }
+            count += 1;
+        }
+        assert_eq!(names.functions().count(), count);
+        for name in ["_start", "made::first::wait", "made::put::<u64>"] {
+            assert!(names.functions().any(|function| function.name == name), "{name}");
+        }
+        let has_symbols = |file: &[u8]| file.windows(8).any(|text| text == b".symtab\0");
+        assert!(has_symbols(&built) && !has_symbols(&shipped));
+    }
+
+    #[test]
+    fn programs_are_shipped_in_the_order_of_their_names() {
+        let dir = TestDir::new("ship-order");
+        let names = ["b", "a", "c"].map(String::from);
+        for name in &names {
+            compile(dir.path(), name, "yes");
+        }
+        let shipped = ship(dir.path(), &names, dir.path(), false).unwrap();
+        assert!(shipped[0] != shipped[1] && shipped[1] != shipped[2]);
+        for (name, program) in names.iter().zip(shipped) {
+            assert_eq!(program, fs::read(dir.path().join("bin").join(name)).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_program_without_its_table_is_not_shipped() {
+        let dir = TestDir::new("ship-bare");
+        compile(dir.path(), "made", "yes");
+        let made = dir.path().join("made");
+        let functions = names::functions(&made, false).unwrap();
+        let said = finish(&mut Command::new("true"), &made, &functions, false).unwrap_err();
+        assert_eq!(said.to_string(), Error::NoNames.as_str());
+    }
+
+    #[test]
+    fn a_program_without_frame_pointers_is_not_shipped() {
+        let dir = TestDir::new("ship-hidden");
+        compile(dir.path(), "made", "no");
+        let said = ship(dir.path(), &["made".into()], dir.path(), false).unwrap_err().to_string();
+        assert!(said.starts_with("made: functions that hide their callers"), "{said}");
+    }
+}
