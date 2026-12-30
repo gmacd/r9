@@ -326,7 +326,7 @@ impl Shell<'_> {
                 self.fail(b"", &Error::new("out of memory"));
                 return Err(Stop::Exit);
             }
-            input.resize(start + PIECE, 0);
+            input.extend_from_slice(&[0; PIECE]);
             let read = self.machine.read(0, &mut input[start..]);
             input.truncate(start + *read.as_ref().unwrap_or(&0));
             match (read, self.note_at_prompt()) {
@@ -364,7 +364,7 @@ impl Shell<'_> {
             if let Err(error) = text.try_reserve_exact(PIECE) {
                 break Err(error.into());
             }
-            text.resize(start + PIECE, 0);
+            text.extend_from_slice(&[0; PIECE]);
             match self.machine.read(file, &mut text[start..]) {
                 Ok(0) => {
                     text.truncate(start);

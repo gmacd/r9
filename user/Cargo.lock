@@ -446,6 +446,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratrace"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "rc"
 version = "0.1.0"
 

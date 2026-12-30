@@ -69,6 +69,10 @@ pub struct Mach {
     /// What the running process has run since then.
     pub(crate) clock: Clock,
 
+    /// Whether the program that runs here stops at its next system call.  Each way to user mode
+    /// sets it, and only this CPU uses it, with interrupts masked.
+    pub traces: AtomicBool,
+
     /// How often this CPU's scheduler has picked a process with an address space, for a
     /// self-test.
     pub user_picks: AtomicU64,
@@ -84,6 +88,7 @@ impl Mach {
             slice_ticks: AtomicU64::new(0),
             picked_at: AtomicU64::new(0),
             clock: Clock::new(),
+            traces: AtomicBool::new(false),
             user_picks: AtomicU64::new(0),
         }
     }
@@ -126,6 +131,7 @@ pub(crate) fn reset_for_test() {
         mach.slice_ticks.store(0, Relaxed);
         mach.picked_at.store(0, Relaxed);
         mach.clock.reset();
+        mach.traces.store(false, Ordering::Relaxed);
         mach.user_picks.store(0, Relaxed);
     }
 }

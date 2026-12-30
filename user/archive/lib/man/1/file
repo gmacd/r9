@@ -31,3 +31,4 @@ Nothing is read from a device.
 .IR xd (1)
 .SH BUGS
 It guesses, and can be wrong.
+An empty file whose time is 0 is taken for a device.

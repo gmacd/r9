@@ -74,7 +74,9 @@
 //! request, and one that cannot be framed ends the session.  What does not
 //! fit includes a record longer than [`RECORD_MAX`](dev::RECORD_MAX), and one with
 //! a name no path could hold: empty, `.`, `..`, or with a `/` or a control character in it, but
-//! that a root may be called `/` in its own stat.  A name longer than the kernel's
+//! that a root may be called `/` in its own stat.  Nor may its owner, its group and who changed it
+//! last have a control character, but they may be empty.  In the text of an error each such
+//! character becomes a `?`, as the reason is worth more than the refusal.  A name longer than the kernel's
 //! own files have, [`NAME_MAX`](dev::NAME_MAX), is allowed.  A server that answers
 //! neither a request nor its flush holds the process until the connection closes.
 
@@ -381,9 +383,7 @@ impl Session {
     /// The session of the connection `conn`, started, or a new one when it has
     /// none.
     fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
-        let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
-        conn.check_readable()?;
-        conn.check_writable()?;
+        let wire = check_connection(conn)?;
         let new = Session::new(conn, wire)?;
         let session = SESSIONS.with(|table| {
             let ours = table.iter().flatten().filter(|entry| entry.conn == Arc::as_ptr(conn));
@@ -850,16 +850,30 @@ impl Drop for Session {
     }
 }
 
+/// How `conn` carries 9P, if it can be mounted: a file that does, open to read and write.
+pub fn check_connection(conn: &Chan) -> crate::Result<&'static dyn Connection> {
+    let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
+    conn.check_readable()?;
+    conn.check_writable()?;
+    Ok(wire)
+}
+
 /// The reply in `message`.  The text of an error goes to the running process,
-/// and [`ERR_SERVER`] stands for it.
+/// and [`ERR_SERVER`] stands for it.  A terminal may show that text, so a `?` is there in place of
+/// each control character.
 fn decode(message: &[u8]) -> crate::Result<R<'_>> {
     let name = match R::decode(message) {
         Ok((_, R::Error { name })) => name,
         Ok((_, reply)) => return Ok(reply),
         Err(_) => cut_error(message).ok_or(ERR_BADREPLY)?,
     };
-    let len = name.floor_char_boundary(crate::proc::ERRSTR_LEN);
-    crate::proc::set_errstr(if name.is_empty() { UNSAID } else { &name[..len] });
+    let mut text = [0; crate::proc::ERRSTR_LEN];
+    let len = name.floor_char_boundary(text.len());
+    let text = &mut text[..len];
+    text.copy_from_slice(&name.as_bytes()[..len]);
+    text.iter_mut().filter(|byte| byte.is_ascii_control()).for_each(|byte| *byte = b'?');
+    let text = core::str::from_utf8(text).unwrap_or_default();
+    crate::proc::set_errstr(if text.is_empty() { UNSAID } else { text });
     Err(ERR_SERVER)
 }
 
@@ -896,6 +910,13 @@ fn is_name(name: &str) -> bool {
     crate::path::check_elem(name.as_bytes()).is_ok()
 }
 
+/// Whether the names of the users in `stat` can be shown on a terminal.
+fn has_plain_users(stat: &ninep::Stat) -> bool {
+    [stat.uid, stat.gid, stat.muid]
+        .iter()
+        .all(|user| crate::path::check_chars(user.as_bytes()).is_ok())
+}
+
 /// The record `stat` of a file in the tree of `chan`, with the letter of this
 /// device and the number of the mount, as in Plan 9, in place of the server's type
 /// and device: it cannot know of the other mounts, whose files may have the same
@@ -908,7 +929,9 @@ fn on_mount<'a>(stat: ninep::Stat<'a>, chan: &Chan) -> ninep::Stat<'a> {
 fn are_records(mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         match (ninep::Stat::decode(bytes), ninep::record_len(bytes)) {
-            (Ok(stat), Ok(len)) if len <= dev::RECORD_MAX && is_name(stat.name) => {
+            (Ok(stat), Ok(len))
+                if len <= dev::RECORD_MAX && is_name(stat.name) && has_plain_users(&stat) =>
+            {
                 bytes = &bytes[len..];
             }
             _ => return false,
@@ -922,8 +945,8 @@ const ROOT_NAME: &[u8] = b"#M";
 
 /// A new Chan, not open, for the root of the tree `aname` that the server at the
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
-/// connection share its session.  From the first on, the connection is the
-/// kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
+/// connection share its session.  From the first on, or from a post that is only for mounts, the
+/// connection is the kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
 /// refused before the server is asked.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     let len = ROOT_NAME.len() + aname.len();
@@ -1096,7 +1119,9 @@ impl Dev for Mount {
         let request = T::Stat { fid: mounted.file.fid };
         let reply = mounted.session.call(&request, STAT_HEADER + dev::RECORD_MAX)?;
         match decode(&reply)? {
-            R::Stat { stat } if stat.name == "/" || is_name(stat.name) => {
+            R::Stat { stat }
+                if (stat.name == "/" || is_name(stat.name)) && has_plain_users(&stat) =>
+            {
                 on_mount(stat, chan).encode(buf)
             }
             _ => Err(ERR_BADREPLY),

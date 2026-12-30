@@ -419,6 +419,66 @@ fn an_interrupt_ends_one_operation() {
     }
 }
 
+/// Each loop over the digits of a number asks whether to go on, once for each round.
+#[test]
+fn each_long_operation_asks() {
+    let number = |text: &str| Number::parse(text, 10, &mut || false).expect("a number");
+    let (long, half) = (number(&"7".repeat(900)), number(&"3".repeat(450)));
+    let ones = "1".repeat(100);
+    let fraction = number(&format!(".{}", "3".repeat(30)));
+    let asks = |least: usize, name: &str, operation: &dyn Fn(Stop) -> bool| {
+        let mut asked = 0;
+        let is_done = operation(&mut || {
+            asked += 1;
+            false
+        });
+        assert!(is_done && asked >= least, "{name}: asked {asked} times");
+        let is_done = operation(&mut || true);
+        assert!(!is_done, "{name}: not ended");
+    };
+    asks(100, "product", &|stop| long.multiply(&long, 0, stop).is_ok());
+    asks(50, "quotient", &|stop| long.divide(&half, 0, stop).is_ok());
+    asks(100, "remainder", &|stop| long.remainder(&half, 0, stop).is_ok());
+    asks(300, "power", &|stop| long.power(&number("3"), 0, stop).is_ok());
+    let below = number("0").subtract(&number("3")).expect("a number");
+    asks(350, "negative power", &|stop| long.power(&below, 3600, stop).is_ok());
+    let places = number(&format!("{}.{}", "7".repeat(900), "7".repeat(20)));
+    asks(50, "quotient with fewer places", &|stop| places.divide(&half, 0, stop).is_ok());
+    asks(50, "root", &|stop| long.root(0, stop).is_ok());
+    asks(100, "digits", &|stop| Number::parse(&ones, 2, stop).is_ok());
+    asks(210, "places", &|stop| Number::parse(&format!(".{ones}"), 2, stop).is_ok());
+    asks(2900, "text", &|stop| long.text(2, stop).is_ok());
+    asks(100, "text of a fraction", &|stop| fraction.text(2, stop).is_ok());
+}
+
+/// A program has few steps here, so nearly all it asks comes from inside one operation.
+#[test]
+fn an_interrupt_reaches_each_operation_of_a_program() {
+    let (long, half) = ("7".repeat(900), "3".repeat(450));
+    for (least, program) in [
+        (50, format!("z={long}*{long}")),
+        (25, format!("z={long}/{half}")),
+        (50, format!("z={long}%{half}")),
+        (150, format!("z={long}^3")),
+        (50, format!("z=sqrt({long})")),
+        (50, format!("ibase=2\nz={}", "1".repeat(100))),
+        (1450, format!("obase=2\n{long}")),
+        (125, "7".repeat(20_000)),
+    ] {
+        let run = |patience: usize| {
+            let output = String::new();
+            let mut paper = Paper { lines: program.lines(), output, patience };
+            Calculator::default().run(&mut paper);
+            (patience - paper.patience.min(patience), paper.output)
+        };
+        let shown = &program[..program.len().min(12)];
+        let (asked, output) = run(usize::MAX);
+        assert!(asked >= least && !output.contains('<'), "{shown}: asked {asked} times");
+        let (_, output) = run(asked / 2);
+        assert!(output.contains(": interrupted>"), "{shown}: not ended");
+    }
+}
+
 #[test]
 fn a_text_is_printed_as_it_is() {
     struct Raw(Option<&'static [u8]>, Vec<u8>);

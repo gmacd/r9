@@ -1,6 +1,6 @@
 # M17-T13: what file and line in stacks would cost
 
-2026-12-30, measured before any code. The choice is open.
+2026-12-30, measured before any code. **Decided on the same day: B** (decision 76).
 
 All 62 programs of `spike/m17-t9-step` at 467b7b7 were built with line tables, and those packed by a script (one to three bytes for most rows, the names of the files, 4 bytes for each function). The sizes are the script's; no reader exists yet, so take them as good to about a tenth.
 

@@ -1161,7 +1161,7 @@ impl Record {
 /// Add the message `reply` to `out`.
 pub(crate) fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
     let start = out.len();
-    out.resize(start + MSIZE, 0);
+    out.extend_from_slice(&[0; MSIZE]);
     let len = reply
         .encode(tag, &mut out[start..])
         .or_else(|name| R::Error { name }.encode(tag, &mut out[start..]));
