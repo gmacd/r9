@@ -301,7 +301,7 @@ The first is recommended. The server's own end stays with the server. A server o
 ### 7.6 The start, and a login
 
 - `init` runs as the host's owner. A file on the card, `/adm/owner`, names them; without a disk it is `r9`. So the automatic runs are never asked.
-- Nobody is asked for a password only where the card says so: `/adm/owner` has the word `nologin` after the name. If a disk is there and the file is missing or can't be read, `init` says so and asks at the
+- The shell starts without a password only if the card says so, by the word `nologin` after the name in `/adm/owner`. If a disk is there and the file is missing or can't be read, `init` says so and asks at the
   console what to do, but opens no shell as the owner by itself.
 - The shell runs as the host's owner, as on a terminal of Plan 9. Without `nologin`, `init` runs `login` first.
 - `login name` asks for the password, becomes the user, makes a name space from nothing by a file `/lib/namespace`, mounts the disk again as that user, and starts the shell in their home. It closes all but the console first.
