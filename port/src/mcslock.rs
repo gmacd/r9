@@ -1,109 +1,122 @@
-//! MCS locks
+//! Spin locks, which CPUs get in turn.
 //!
-//! Reference:
+//! Whoever releases a lock that others wait for offers it to the next of their CPUs, in a circle, so
+//! while all CPUs run, a CPU waits for one turn of each other at most.  Under an emulator the host may
+//! not be running just that CPU.  So once an offer has stood for [`PATIENCE`] looks, any CPU that waits
+//! takes the lock.  A lock that only the next in line may take is of no use for as long as that CPU
+//! is away, and with fewer CPUs of the host than of the machine nearly every release would come to that.
 //!
-//! John M. Mellor-Crummey and Michael L. Scott. 1991. Algorithms
-//! for Scalable Synchronization on Shared Memory Multiprocessors.
-//! ACM Transactions on Computer Systems 9, 1 (Feb. 1991), 21–65.
-//! DOI: https://doi.org/10.1145/103727.103729
+//! What a lock is, is in one word, and one compare-and-swap of that word takes it, whoever may do
+//! so.  Which CPUs wait is only advice on whom to offer it to: when that is out of date, the offer is
+//! to a CPU that doesn't want it, and stands until the patience of another is over.  Nothing is left
+//! behind by a CPU that is done.
+//!
+//! # Memory order
+//!
+//! - Taking the lock is an acquire that reads what the last release wrote, so the holder sees all
+//!   that the last one did.  Where it fails, or only looks, nothing is read under the lock, so
+//!   that is relaxed.
+//! - Releasing it is a release.
+//! - [`close`](SpinLock::close) changes the word in one step, so what the last release did is still
+//!   seen by who then reads it with an acquire.
+//! - The CPUs that wait are only advice, so all of that is relaxed.
+//!
+//! A CPU that waits looks again and again and sleeps on no event, so none can be lost.  This holds in
+//! the memory model of the language, and so for each architecture.
 
 use core::cell::UnsafeCell;
 use core::hint;
-use core::marker::{PhantomData, Send, Sized, Sync};
 use core::ops::{Deref, DerefMut};
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Represents a node in the lock structure.  Note, is cacheline
-/// aligned.
-#[repr(align(64))]
-pub struct LockNode {
-    next: AtomicPtr<LockNode>,
-    locked: AtomicBool,
+use crate::arch::cpu_id;
+use crate::mach::MAX_CPUS;
+
+/// How often a CPU looks at a lock that is offered to another before it takes it: some microseconds,
+/// which is long for a CPU that runs and waits, and short beside the turns that a host gives to CPUs.
+const PATIENCE: u32 = 1000;
+
+/// The states of a lock, but for that of being offered, for which see [`offer_to`].  A holder may
+/// have a lock that is closed, so these two are bits.
+const FREE: u32 = 0;
+const HELD: u32 = 1;
+const CLOSED: u32 = 2;
+
+/// The state of a lock that is free and offered to `cpu`.
+const fn offer_to(cpu: usize) -> u32 {
+    (cpu as u32 + 1) << 2
 }
 
-impl LockNode {
-    pub const fn new() -> LockNode {
-        LockNode { next: AtomicPtr::new(ptr::null_mut()), locked: AtomicBool::new(false) }
-    }
-
-    /// Whether the lock whose wait queue the node is on has come to it.
-    pub(crate) fn has_lock(&self) -> bool {
-        !self.locked.load(Ordering::Acquire)
-    }
+/// The CPU after `cpu` in the circle of those in the set `waiting`, which has one.
+fn next_after(cpu: usize, waiting: u32) -> usize {
+    const { assert!(MAX_CPUS < 30) };
+    let above = waiting & !((2 << cpu) - 1);
+    (if above == 0 { waiting } else { above }).trailing_zeros() as usize
 }
 
-impl Default for LockNode {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// An MCS lock.
-pub struct MCSLock {
+/// A lock without data.
+struct SpinLock {
     _name: &'static str,
-    queue: AtomicPtr<LockNode>,
+    state: AtomicU32,
+    /// The CPUs that wait, a bit for each.
+    waiting: AtomicU32,
 }
 
-impl MCSLock {
-    pub const fn new(name: &'static str) -> MCSLock {
-        MCSLock { _name: name, queue: AtomicPtr::new(ptr::null_mut()) }
+impl SpinLock {
+    const fn new(name: &'static str) -> SpinLock {
+        SpinLock { _name: name, state: AtomicU32::new(FREE), waiting: AtomicU32::new(0) }
     }
 
-    /// Acquire the lock, linking `node` onto the wait queue and
-    /// spinning until the lock is held.
-    ///
-    /// # Safety
-    /// `node` must be a valid, aligned pointer to a `LockNode` that is
-    /// not in use by any other lock operation, and it must stay valid
-    /// and untouched until the corresponding `unlock`.
-    pub unsafe fn lock(&self, node: *mut LockNode) {
-        unsafe {
-            self.join(node);
-            while !(*node).has_lock() {
-                hint::spin_loop();
-            }
+    /// Take the lock if its state is `seen`, which is one of a free lock.
+    fn take(&self, seen: u32) -> bool {
+        self.state.compare_exchange(seen, HELD, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    fn lock(&self) {
+        if !self.take(FREE) {
+            self.wait();
         }
     }
 
-    /// Link `node` onto the wait queue.  The lock is held once [`LockNode::has_lock`].
-    ///
-    /// # Safety
-    /// As for [`lock`](MCSLock::lock).
-    unsafe fn join(&self, node: *mut LockNode) {
-        unsafe {
-            (*node).next.store(ptr::null_mut(), Ordering::Release);
-            (*node).locked.store(false, Ordering::Release);
-            let predecessor = self.queue.swap(node, Ordering::AcqRel);
-            if !predecessor.is_null() {
-                (*node).locked.store(true, Ordering::Release);
-                (*predecessor).next.store(node, Ordering::Release);
+    /// Wait for the lock and take it.
+    #[cold]
+    fn wait(&self) {
+        let cpu = cpu_id();
+        self.waiting.fetch_or(1 << cpu, Ordering::Relaxed);
+        let (mut last, mut looks) = (HELD, 0);
+        loop {
+            let seen = self.state.load(Ordering::Relaxed);
+            looks = if seen == last { looks + 1 } else { 0 };
+            last = seen;
+            let is_free = seen & (HELD | CLOSED) == 0;
+            let is_ours = seen == FREE || seen == offer_to(cpu) || looks >= PATIENCE;
+            if is_free && is_ours && self.take(seen) {
+                break;
             }
+            hint::spin_loop();
+        }
+        self.waiting.fetch_and(!(1 << cpu), Ordering::Relaxed);
+    }
+
+    /// Release the lock, which the caller holds.
+    fn unlock(&self) {
+        let next = match self.waiting.load(Ordering::Relaxed) {
+            0 => FREE,
+            waiting => offer_to(next_after(cpu_id(), waiting)),
+        };
+        if self.state.compare_exchange(HELD, next, Ordering::Release, Ordering::Relaxed).is_err() {
+            self.state.store(CLOSED, Ordering::Release);
         }
     }
 
-    /// Release the lock, handing it to the next node in the queue.
-    ///
-    /// # Safety
-    /// `node` must be a valid, aligned pointer to a `LockNode` that was
-    /// acquired by `lock` on this lock and has not yet been released.
-    pub unsafe fn unlock(&self, node: *mut LockNode) {
-        unsafe {
-            if (*node).next.load(Ordering::Acquire).is_null() {
-                if self
-                    .queue
-                    .compare_exchange(node, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return;
-                }
-                while (*node).next.load(Ordering::Acquire).is_null() {
-                    hint::spin_loop();
-                }
-            }
-            let next = (*node).next.load(Ordering::Acquire);
-            (*next).locked.store(false, Ordering::Release);
-        }
+    /// Let nobody take the lock from now on.  Who holds it may go on.
+    fn close(&self) {
+        self.state.fetch_or(CLOSED, Ordering::Relaxed);
+    }
+
+    /// Whether the lock is closed, and whoever held it then has released it.
+    fn is_over(&self) -> bool {
+        self.state.load(Ordering::Acquire) & (HELD | CLOSED) == CLOSED
     }
 }
 
@@ -112,7 +125,7 @@ impl MCSLock {
 /// lock uses the `T`, so a lock can only be shared between threads if `T`
 /// can be sent between them.
 pub struct Lock<T: ?Sized> {
-    lock: MCSLock,
+    lock: SpinLock,
     data: UnsafeCell<T>,
 }
 
@@ -124,23 +137,13 @@ unsafe impl<T: ?Sized + Send> Sync for Lock<T> {}
 
 impl<T> Lock<T> {
     pub const fn new(name: &'static str, data: T) -> Lock<T> {
-        Lock { lock: MCSLock::new(name), data: UnsafeCell::new(data) }
-    }
-
-    /// Acquire the lock, returning a guard that releases it on drop.
-    pub fn lock<'a>(&'a self, node: &'a mut LockNode) -> LockGuard<'a, T> {
-        let node = node as *mut LockNode;
-        unsafe { self.lock.lock(node) };
-        LockGuard { lock: &self.lock, node, _node: PhantomData, data: &self.data }
+        Lock { lock: SpinLock::new(name), data: UnsafeCell::new(data) }
     }
 
     /// Call `f` with the data locked, then release the lock.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut node = LockNode::new();
-        let mut guard = self.lock(&mut node);
-        let result = f(&mut guard);
-        drop(guard);
-        result
+        self.lock.lock();
+        f(&mut LockGuard(self))
     }
 }
 
@@ -168,15 +171,16 @@ impl<T> IrqLock<T> {
         })
     }
 
-    /// Wait for the lock with `node`, and never give it up: whoever asks for it from now on
-    /// waits for good.  This returns at once, and [`LockNode::has_lock`] says when those
-    /// that were before are done with it.
-    ///
-    /// # Safety
-    /// `node` must never have been used.
-    pub(crate) unsafe fn join_for_good(&self, node: &'static LockNode) {
-        // SAFETY: the node lives for good and is on no other queue, and all in it is atomic.
-        unsafe { self.lock.lock.join(ptr::from_ref(node).cast_mut()) };
+    /// Let nobody have the lock from now on: whoever waits for it or asks for it later waits for
+    /// good.  This returns at once, and [`is_over`](IrqLock::is_over) says when whoever has it now is
+    /// done.
+    pub(crate) fn close(&self) {
+        self.lock.lock.close();
+    }
+
+    /// Whether the lock is [closed](IrqLock::close) and nobody has it any more.
+    pub(crate) fn is_over(&self) -> bool {
+        self.lock.lock.is_over()
     }
 
     /// Call `f` with the data locked and interrupts masked, then release the
@@ -194,36 +198,35 @@ impl<T> IrqLock<T> {
     }
 }
 
-pub struct LockGuard<'a, T: ?Sized + 'a> {
-    lock: &'a MCSLock,
-    node: *mut LockNode,
-    _node: PhantomData<&'a mut LockNode>,
-    data: &'a UnsafeCell<T>,
-}
-impl<T> Deref for LockGuard<'_, T> {
+/// Has the lock, and releases it when it is dropped.
+struct LockGuard<'a, T: ?Sized>(&'a Lock<T>);
+
+impl<T: ?Sized> Deref for LockGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.data.get() }
+        // SAFETY: the guard has the lock, so nobody else uses the data.
+        unsafe { &*self.0.data.get() }
     }
 }
 
-impl<T> DerefMut for LockGuard<'_, T> {
+impl<T: ?Sized> DerefMut for LockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.data.get() }
+        // SAFETY: the guard has the lock, so nobody else uses the data.
+        unsafe { &mut *self.0.data.get() }
     }
 }
 
 impl<T: ?Sized> Drop for LockGuard<'_, T> {
     fn drop(&mut self) {
-        unsafe { self.lock.unlock(self.node) };
+        self.0.lock.unlock();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::{islo, splhi, splx};
+    use crate::arch::{islo, set_test_cpu_id, splhi, splx};
     use std::sync::Barrier;
     use std::thread;
 
@@ -233,7 +236,7 @@ mod tests {
     }
 
     const THREADS: usize = 4;
-    const INCREMENTS: usize = 1000;
+    const INCREMENTS: usize = if cfg!(miri) { 20 } else { 1000 };
 
     #[test]
     fn irq_lock_masks_interrupts_while_it_holds_the_lock() {
@@ -269,12 +272,71 @@ mod tests {
     }
 
     #[test]
+    fn the_next_cpu_comes_after_in_the_circle() {
+        for (cpu, waiting, next) in [(0, 0b1110, 1), (1, 0b1101, 2), (3, 0b0110, 1), (2, 0b0111, 0)]
+        {
+            assert_eq!(next_after(cpu, waiting), next, "after {cpu} of {waiting:#b}");
+        }
+        assert_eq!(next_after(2, 0b0100), 2);
+    }
+
+    /// A release offers the lock to the next CPU that waits, who takes it at once.  Another takes it
+    /// once that one has not come for long, and leaves nothing behind.
+    #[test]
+    fn an_offer_that_is_not_taken_is_for_all() {
+        let lock = SpinLock::new("offered");
+        lock.lock();
+        lock.waiting.store(1 << 2, Ordering::Relaxed);
+        set_test_cpu_id(1);
+        lock.unlock();
+        assert_eq!(lock.state.load(Ordering::Relaxed), offer_to(2));
+        assert!(!lock.take(FREE), "it is not free for all");
+        lock.lock();
+        assert_eq!(lock.state.load(Ordering::Relaxed), HELD);
+        assert_eq!(lock.waiting.load(Ordering::Relaxed), 1 << 2);
+        lock.unlock();
+        set_test_cpu_id(2);
+        lock.lock();
+        lock.unlock();
+        assert_eq!(lock.state.load(Ordering::Relaxed), FREE);
+        assert_eq!(lock.waiting.load(Ordering::Relaxed), 0);
+        set_test_cpu_id(0);
+    }
+
+    /// Nobody gets a closed lock, whether it was free, held or offered, and it is over once its
+    /// holder is done.
+    #[test]
+    fn a_closed_lock_is_over_after_its_holder() {
+        let is_shut = |lock: &SpinLock| {
+            let state = lock.state.load(Ordering::Relaxed);
+            state & CLOSED != 0 && !lock.take(FREE)
+        };
+        let free = SpinLock::new("free");
+        assert!(!free.is_over());
+        free.close();
+        assert!(free.is_over() && is_shut(&free));
+        let offered = SpinLock::new("offered");
+        offered.state.store(offer_to(3), Ordering::Relaxed);
+        offered.close();
+        assert!(offered.is_over() && is_shut(&offered));
+        let held = SpinLock::new("held");
+        held.lock();
+        held.close();
+        assert!(!held.is_over() && is_shut(&held));
+        held.waiting.store(1 << 1, Ordering::Relaxed);
+        held.unlock();
+        assert!(held.is_over() && is_shut(&held));
+    }
+
+    #[test]
     fn counter_under_contention() {
         let lock: Lock<usize> = Lock::new("counter", 0);
         let barrier = Barrier::new(THREADS);
         thread::scope(|scope| {
-            for _ in 0..THREADS {
-                scope.spawn(|| {
+            for cpu in 0..THREADS {
+                let (lock, barrier) = (&lock, &barrier);
+                scope.spawn(move || {
+                    set_test_cpu_id(cpu);
                     barrier.wait();
                     for _ in 0..INCREMENTS {
                         lock.with(|counter| *counter += 1);

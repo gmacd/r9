@@ -22,6 +22,7 @@ machines=$(ls spike/boot-expect | sed -n 's/\.txt$//p' | sed 's/^virt-selftest$/
 for m in $machines; do
     run spike/boot-check.sh "$m"
 done
+run spike/few-cpus-check.sh
 run spike/reset-check.sh
 run spike/disk-check.sh virt
 run spike/disk-check.sh virt fs
