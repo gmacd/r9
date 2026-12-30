@@ -23,6 +23,9 @@ const KEPT: usize = 8;
 /// How long the program sleeps that a note interrupts: an hour.
 const LONG_MS: u64 = 60 * 60 * 1000;
 
+/// More bytes than a pipe holds.
+const MORE_THAN_A_PIPE: usize = 60_000;
+
 /// The number in a `brk` that ends a program as a panic does, and what it ends with.
 const PANIC_TRAP: u16 = 0x7239;
 const PANIC: &str = "panic";
@@ -443,6 +446,8 @@ fn check_message() {
     });
     expect(said.is_empty(), "a closed descriptor was written");
 
+    check_stuck_pipes();
+
     let record = crash(PANIC, || {
         expect(libr9::on_note(|_| panic!("in a handler")), "no room for a handler");
         expect(libr9::close(2), "a close");
@@ -452,6 +457,26 @@ fn check_message() {
     });
     let interrupted = record.interrupted.map(|chain| chain.at);
     expect(interrupted.is_some_and(|at| reaches_start(&at)), "a panic in a handler");
+}
+
+/// A program that panics ends so though nobody reads its message, whether the other end of the
+/// pipe is closed or only never read, and though it has buffered output for that pipe too.
+fn check_stuck_pipes() {
+    let stuck = |is_read_end_open: bool, len: usize| {
+        let record = crash(PANIC, || {
+            libr9::notify(None);
+            let (r, w) = libr9::pipe().unwrap_or_else(|| libr9::exits("no pipe"));
+            expect(libr9::dup(w, 1) == Some(1) && libr9::dup(w, 2) == Some(2), "a dup");
+            expect(is_read_end_open || libr9::close(r), "a close");
+            let mut out = libr9::Output::stdout();
+            writeln!(out, "never read");
+            panic!("{:len$}", black_box(1))
+        });
+        let is_whole = record.interrupted.is_none() && reaches_start(&record.own.at);
+        expect(is_whole, "the callers of a panic that nobody hears");
+    };
+    stuck(false, 1);
+    stuck(true, MORE_THAN_A_PIPE);
 }
 
 /// C's `abort` ends a program as a panic does.

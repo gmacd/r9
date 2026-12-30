@@ -2,7 +2,7 @@
 
 use super::notes::{HANDLER, call, dies, go_back, handle, note, noted_call, program_in, start};
 use super::*;
-use crate::arch::TestFrame;
+use crate::arch::{TestFrame, preempt_after};
 use crate::chan::Chan;
 use crate::dev::ERR_BADARG;
 use crate::devproc::ERR_BADCTL;
@@ -11,7 +11,9 @@ use crate::proc::{DEATH_REASON_LEN, DeathReason, Pid, set_segments_for_test, use
 use crate::segment::{Kind, Perms, Segment, Segments};
 use crate::testalloc::with_allocations;
 use alloc::sync::Arc;
+use std::cell::Cell;
 use std::format;
+use std::rc::Rc;
 use std::string::ToString;
 use std::vec::Vec;
 
@@ -168,6 +170,32 @@ fn a_wild_chain_ends_the_walk() {
     assert_eq!(walked(&mut page, bottom), []);
 }
 
+/// The machine comes from the fault with interrupts masked, and they come in from then on, also
+/// between two steps of the walk.
+#[test]
+fn interrupts_come_in_during_the_walk() {
+    let _lock = crate::proc::lock_for_test();
+    let mut page = UserPage::new(LEN);
+    let steps = 5;
+    let before_the_record = |after| {
+        start_with_stack(&mut page);
+        let first = on_stack(&page, 0);
+        for i in 0..steps {
+            put(&mut page, first + i * 2 * WORD, first + (i + 1) * 2 * WORD, 1);
+        }
+        let mut frame = frame_at(&mut page, 0x1111, first);
+        let was_empty = Rc::new(Cell::new(false));
+        let sink = Rc::clone(&was_empty);
+        let look = move || sink.set(crashes().is_empty());
+        crate::arch::splhi();
+        preempt_after(after, look, || fault(&mut frame, "why"));
+        was_empty.get()
+    };
+    let places = (0..100).map(before_the_record).take_while(|&was_empty| was_empty).count();
+    assert!(places > steps, "{places}");
+    clear();
+}
+
 /// A chain is cut after 32 callers.
 #[test]
 fn a_long_chain_is_cut() {
@@ -297,7 +325,7 @@ fn the_longest_records_are_whole() {
         let stack = Segment::new(Kind::Stack, base, base + LEN, Perms::of(Kind::Stack));
         segments.push(stack).expect("room");
         set_segments_for_test(segments);
-        crate::proc::set_path_for_test(&[b'p'; crate::dev::PATH_MAX]);
+        crate::proc::set_program_for_test(&[b'p'; crate::dev::PATH_MAX], &[b'n'; 28]);
         for i in 0..last {
             put(&mut page, base + i * 2 * WORD, base + (i + 1) * 2 * WORD, usize::MAX - i);
         }
@@ -317,9 +345,11 @@ fn a_name_cannot_forge_a_line() {
     let _lock = crate::proc::lock_for_test();
     let mut page = UserPage::new(LEN);
     let me = start_with_stack(&mut page);
-    crate::proc::set_path_for_test(b"/bin/a\nat 0x1\x7f\xff b\xc3\xa9");
+    let path = b"/bin/a\nat 0x1\x7f\xff b\xc3\xa9";
+    crate::proc::set_program_for_test(path, b"a b\nwhy\r\xff\xc3\xa9");
     fault(&mut frame_at(&mut page, 1, 0), "why");
     let line = "text /bin/a?at 0x1?\u{fffd} b\u{e9}";
-    assert_eq!(crashes(), format!("crash {me} piper\nwhy why\n{line}\npc 0x1\nlr 0x2222\n\n"));
+    let name = "a b?why?\u{fffd}\u{e9}";
+    assert_eq!(crashes(), format!("crash {me} {name}\nwhy why\n{line}\npc 0x1\nlr 0x2222\n\n"));
     clear();
 }
