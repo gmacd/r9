@@ -183,6 +183,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
   A pid names the waiter, and it takes its pid out of the slot before it returns, whatever woke it. So a slot never names a waiter that doesn't wait.
 - A Stopped process that is started or killed while its CPU still has it is Ready with `cpu` set, as one that is woken early, and `leave` puts it on the queue.
 - A Stopped process holds no lock and is in no call. But it keeps its files open, and whoever waits for its end or for an answer of it waits until it is started.
+  A kill doesn't end the wait for an answer of a file server: `devmnt` then waits for the answer to its flush, as with any server that hangs. So a client of a stopped server, also a debugger that uses its files, goes on only after a `start` or a `kill` of the server.
 
 ## Two holds, where the second acts on what the first saw
 

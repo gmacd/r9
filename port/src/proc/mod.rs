@@ -67,8 +67,8 @@
 //! ends the sleep it is in, when that can be interrupted.
 //! Every path to user mode calls [`note::before_user`] with interrupts masked:
 //! the return from an interrupt taken from user mode, once the preemption
-//! check is done, the return from a system call, the entry to a new program
-//! in `exec`, and a process's first run.  A marked process therefore
+//! check is done, the return from a system call, which is how an exec enters
+//! its new program too, and a process's first run.  A marked process therefore
 //! finishes the system call it is in, releasing the locks and memory the
 //! call holds, and never runs user code again.  From the mark on, each sleep of
 //! the call that can be interrupted fails, as [`crate::sleep`] says, so the call
@@ -355,8 +355,8 @@ pub(crate) struct Proc {
     /// The floating-point and vector registers of a user process while another runs.
     fp: FpState,
     stack: Option<KStackHandle>,
-    /// Whether the registers of the program are at the top of `stack` while the process sleeps:
-    /// it has been in the program it runs now.
+    /// Whether the registers of the program are at the top of `stack` while the process sleeps
+    /// or is stopped: it has been in the program it runs now.
     has_registers: bool,
     /// The process's own user segments: the view of its user memory without what it
     /// has attached.

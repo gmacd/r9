@@ -124,7 +124,7 @@ fn check_a_sleeper() {
         libr9::exits("")
     });
     wait_asleep(pid);
-    let waiter = child(0, || _ = send(pid, "waitstop"));
+    let waiter = child(libr9::RFFDG, || _ = send(pid, "waitstop"));
     wait_asleep(waiter);
     for message in ["waitstop", "stop"] {
         expect_refused(pid, message, "in use");

@@ -604,7 +604,7 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
 /// at EL1.  Every other return to user mode goes through the trap path's
 /// epilogue, which restores the stack to the depth the exception was taken
 /// at; this `eret` bypasses that epilogue, so without the reset the stack
-/// would stay where the deepest call of the exec path left it, and the new
+/// would stay where the calls of the process's first run left it, and the
 /// program's first exception — taken on it, with its frame and the trap
 /// path's chain below it — would run into the guard under the stack.
 #[cfg(not(test))]

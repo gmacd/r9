@@ -372,6 +372,7 @@ What that leaves open, settled for T6:
 - **The read of `ctl`** gives the pid, then a blank and the reason when there is one, and a newline. A stop that is pending shows as `pending`, so that `stack` can tell whether somebody else asked. Of a note, the text up to the first newline.
 - **`status`** says `Stopped`. **Kernel processes** refuse all these messages, as `kill`: `permission denied`.
 - **Who may write.** Anybody, as with `kill`; `ctl` opens to read, to write, or both.
+- **A stopped file server** holds its clients, and a kill of a client doesn't end that. `start` or `kill` the server. A debugger must not use files of the server it has stopped.
 
 ### States
 

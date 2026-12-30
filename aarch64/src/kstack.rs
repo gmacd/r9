@@ -305,8 +305,8 @@ mod tests {
     }
 
     /// Every address of a slot's stack half has that slot's top as the tile
-    /// boundary above it, which is what the exec entry resets the kernel
-    /// stack to.
+    /// boundary above it, which is what the first entry to a program resets
+    /// the kernel stack to.
     #[test]
     fn slot_top_at_finds_the_slot_top() {
         for idx in 0..NUM_SLOTS {
