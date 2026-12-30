@@ -1,8 +1,8 @@
 //! Files that are whole before anything sees them under their names.
 
-use alloc::{boxed::Box, format, string::String};
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use alloc::{format, string::String};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::{ptr, slice, str};
 
 use crate::file::{check_beside, check_place, split};
 use crate::{
@@ -29,9 +29,10 @@ const REFUSALS: [&str; 10] = [
     "file already exists",
 ];
 
-/// The path of the new file of a [`NewFile`], from before it is there until it is in its place, or
-/// null.
-static UNFINISHED: AtomicPtr<String> = AtomicPtr::new(ptr::null_mut());
+/// The text of the path of the new file of a [`NewFile`], from before it is there until it is in its
+/// place, or null, and its length.
+static UNFINISHED: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+static UNFINISHED_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether files are being renamed.
 static IS_RENAMING: AtomicBool = AtomicBool::new(false);
@@ -54,7 +55,7 @@ static IS_RENAMING: AtomicBool = AtomicBool::new(false);
 pub struct NewFile {
     path: String,
     /// The path of the file beside that at `path`, if it is not written in place.
-    beside: Option<Box<String>>,
+    beside: Option<String>,
     file: Option<File>,
     is_made: bool,
 }
@@ -95,8 +96,9 @@ impl NewFile {
         }
         let (dir, name) = split(path);
         check_place(dir, name, &old)?;
-        let new = Box::new(free_path(path)?);
-        UNFINISHED.store(ptr::from_ref(&*new).cast_mut(), Ordering::SeqCst);
+        let new = free_path(path)?;
+        UNFINISHED_LEN.store(new.len(), Ordering::SeqCst);
+        UNFINISHED.store(new.as_ptr().cast_mut(), Ordering::SeqCst);
         let file = File::create(&new, OWRITE, old.mode & 0o777).inspect_err(|_| forget())?;
         let started =
             NewFile { path: path.into(), beside: Some(new), file: Some(file), is_made: false };
@@ -185,10 +187,12 @@ pub fn remove_unfinished(note: &str) -> bool {
     if IS_RENAMING.load(Ordering::SeqCst) {
         return note == "interrupt";
     }
-    // SAFETY: the pointer is null, or that of a path that a `NewFile` has.  The handler runs in
-    // the only thread, and the path is freed only after the pointer is null.
-    if let Some(new) = unsafe { UNFINISHED.load(Ordering::SeqCst).as_ref() } {
-        let _ = crate::remove(new);
+    let path = UNFINISHED.load(Ordering::SeqCst);
+    if !path.is_null() {
+        // SAFETY: this is the text of a path that a `NewFile` has and doesn't change.  The handler
+        // runs in the only thread, and the path is freed only after the pointer is null.
+        let path = unsafe { slice::from_raw_parts(path, UNFINISHED_LEN.load(Ordering::SeqCst)) };
+        let _ = crate::remove(str::from_utf8(path).unwrap_or(""));
     }
     false
 }

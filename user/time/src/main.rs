@@ -1,5 +1,5 @@
 //! Plan 9's `time`: `time command [arg ...]` runs a command, and then prints on descriptor 2 how
-//! long that took, as in `0.052r 	ed -`: the seconds from before the program was looked for until
+//! long that took, as in `0.052r`, a tab and `ed -`: the seconds from before the program was looked for until
 //! it had ended.  The seconds that it computed are left out, as the kernel doesn't count them.
 //!
 //! A command without a `/` is one of `/bin`.  The exit status is the command's.  An `interrupt`

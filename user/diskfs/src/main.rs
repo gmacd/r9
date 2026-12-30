@@ -117,9 +117,8 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
         return Err(ERR_POSTED.into());
     }
     let is_repair = is_repair && is_writable;
-    let aside = check(file, &mut disk, is_repair).map_err(|err| {
-        if err == ERR_REPAIR && !is_writable { ERR_LOCKED.into() } else { err }
-    })?;
+    let aside = check(file, &mut disk, is_repair)
+        .map_err(|err| if err == ERR_REPAIR && !is_writable { ERR_LOCKED.into() } else { err })?;
     let data = disk.file.fd();
     let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
     let mut fs = Fs::mount(disk)?;
