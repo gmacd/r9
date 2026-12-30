@@ -1,17 +1,19 @@
 //! The self-test of a space that two processes change at once.
 //!
 //! Two kernel processes have the same space loaded, on two CPUs when there are two.  In each round
-//! one of them forks the space, so that each of its pages is to be copied, and then both read and
-//! write the same pages.  In one round they write each page at the same time: if both copied it, what
-//! one of them wrote would be lost, or the old page given up twice.  In the next, one reads each page
-//! until it sees what the other writes there.  So it reads all the while that the page is moved, finds
-//! none for a moment, and must look again.
+//! one of them forks the space twice, while the other writes in it what is there already.  So a page
+//! may be counted for the one and moved for the other at once.  After that both write the same pages,
+//! and a page that both copied would lose what one of them wrote, or be given up twice.  In each
+//! second round one reads each page until it sees what the other writes there.  So it reads while the
+//! page is moved, finds none for a moment, and must look again.  Once the other has written, it must
+//! see that, or it has a translation that should have gone.  The children have what was there before.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use port::arch::{
-    AddrSpace, Forked, Owned, aspace_fork_pages, aspace_free, aspace_kernel, aspace_make,
-    aspace_map, aspace_switch, is_user_page, own_page, splhi, splx, user_copy_in, user_copy_out,
+    AddrSpace, Forked, Owned, aspace_copy_out, aspace_fork_pages, aspace_free, aspace_kernel,
+    aspace_make, aspace_map, aspace_switch, is_user_page, own_page, splhi, splx, user_copy_in,
+    user_copy_out,
 };
 use port::mcslock::IrqLock;
 use port::mem::PAGE_SIZE_4K;
@@ -26,18 +28,29 @@ const PAGES: usize = 16;
 /// How often each page is read before it is written, by one of the two.
 const READS: usize = 8;
 
-/// How long one waits at most for the other, which may have no CPU: to start at the same moment, or
-/// to write a page.  In nanoseconds.
-const TOGETHER_NS: u64 = 100_000;
+/// How long one waits at most for the other, which may have no CPU, with interrupts masked.
+const WAIT_NS: u64 = 100_000;
 
 static SPACE: IrqLock<Option<AddrSpace>> = IrqLock::new("neighbours", None);
 
 /// How far each of the two is.
 static STEPS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// The last round in which the second is there, and in which the space is forked.
+static HERE: AtomicUsize = AtomicUsize::new(0);
+static FORKED: AtomicUsize = AtomicUsize::new(0);
+
+/// The last page that the first has written, and that the second has begun to read until it sees
+/// that, counted over all rounds.
+static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+static READING: AtomicUsize = AtomicUsize::new(0);
+
 /// How many pages were copied or taken over, and how many reads found none and looked again.
 static OWNED: AtomicUsize = AtomicUsize::new(0);
 static LOOKED_AGAIN: AtomicUsize = AtomicUsize::new(0);
+
+/// How many pages the second has seen right after the first wrote them.
+static SEEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Run the test and print `neighbours: self-test ok`.  At the end all memory is back.
 pub fn selftest() {
@@ -55,8 +68,11 @@ pub fn selftest() {
     aspace_free(space);
     let left = crate::pagealloc::usage_bytes().0;
     assert!(left == used, "neighbours: self-test failed: {left:#x} bytes used, not {used:#x}");
-    let [owned, again] = [&OWNED, &LOOKED_AGAIN].map(|count| count.load(Ordering::Relaxed));
-    port::println!("neighbours: self-test ok, {owned} pages owned, {again} reads looked again");
+    let counts = [&OWNED, &LOOKED_AGAIN, &SEEN].map(|count| count.load(Ordering::Relaxed));
+    let [owned, again, seen] = counts;
+    port::println!(
+        "neighbours: self-test ok, {owned} pages owned, {again} reads looked again, {seen} pages seen"
+    );
 }
 
 /// One of the two processes, which has the word `own` of each page.
@@ -71,51 +87,97 @@ fn neighbour(own: usize) {
         }
     };
     for round in 1..=ROUNDS {
-        let child = (own == 0).then(|| fork(space));
         meet();
-        let status = splhi();
-        aspace_switch(space);
-        start_together(own, round);
-        for page in 0..PAGES {
-            for _ in 0..if own == 0 { 0 } else { READS } {
-                let before = word(page, own);
-                assert!(before == round - 1, "neighbours: self-test failed: {before} in {round}");
-            }
-            if own == 1 && round % 2 == 0 {
-                wait_until(|| word(page, 0) == round);
-            }
-            set_word(page, own, round);
-        }
-        aspace_kernel();
-        splx(status);
+        let children = if own == 0 { fork_and_write(space, round) } else { follow(space, round) };
         meet();
 
         let status = splhi();
         aspace_switch(space);
-        for (page, of) in (0..PAGES).flat_map(|page| [(page, 0), (page, 1)]) {
+        for (page, of) in words() {
             let found = word(page, of);
             assert!(found == round, "neighbours: self-test failed: {found} left of {round}");
         }
         aspace_kernel();
         splx(status);
-        meet();
-        child.into_iter().for_each(aspace_free);
+        for child in children.into_iter().flatten() {
+            for (page, of) in words() {
+                let found = word_of(child, page, of);
+                assert!(found == round - 1, "neighbours: self-test failed: {found} in a child");
+            }
+            aspace_free(child);
+        }
     }
 }
 
-/// Wait until the other is here too in this round, but not for long.
-fn start_together(own: usize, round: usize) {
-    static HERE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-    HERE[own].store(round, Ordering::Release);
-    wait_until(|| HERE[1 - own].load(Ordering::Acquire) >= round);
+/// What the first of the two does in a round: fork `space` twice, and write its pages.
+fn fork_and_write(space: AddrSpace, round: usize) -> Option<[AddrSpace; 2]> {
+    wait_until(|| HERE.load(Ordering::Acquire) >= round);
+    let children = [fork(space), fork(space)];
+    let status = splhi();
+    aspace_switch(space);
+    FORKED.store(round, Ordering::Release);
+    for page in 0..PAGES {
+        if round % 2 == 0 {
+            wait_until(|| READING.load(Ordering::Acquire) >= round * PAGES + page);
+        }
+        set_word(page, 0, round);
+        WRITTEN.store(round * PAGES + page, Ordering::Release);
+    }
+    aspace_kernel();
+    splx(status);
+    Some(children)
 }
 
-/// Wait until `is_done`, for [`TOGETHER_NS`] at most.
-fn wait_until(is_done: impl Fn() -> bool) {
-    let end = port::arch::monotonic_ns() + TOGETHER_NS;
-    while !is_done() && port::arch::monotonic_ns() < end {
+/// What the second does: write what is there until `space` is forked, and then read and write the
+/// pages.
+fn follow(space: AddrSpace, round: usize) -> Option<[AddrSpace; 2]> {
+    let status = splhi();
+    aspace_switch(space);
+    HERE.store(round, Ordering::Release);
+    let is_forked = || {
+        (0..PAGES).for_each(|page| set_word(page, 1, round - 1));
+        FORKED.load(Ordering::Acquire) >= round
+    };
+    while !wait_until(is_forked) {
+        aspace_kernel();
+        splx(status);
+        yield_now();
+        splhi();
+        aspace_switch(space);
+    }
+    for page in 0..PAGES {
+        for _ in 0..READS {
+            let before = word(page, 1);
+            assert!(before == round - 1, "neighbours: self-test failed: {before} in {round}");
+        }
+        if round % 2 == 0 {
+            let is_aside = round % 4 == 0;
+            let read = || if is_aside { word_of(space, page, 0) } else { word(page, 0) };
+            READING.store(round * PAGES + page, Ordering::Release);
+            wait_until(|| read() == round);
+            if WRITTEN.load(Ordering::Acquire) >= round * PAGES + page {
+                let found = read();
+                assert!(found == round, "neighbours: self-test failed: {found} seen in {round}");
+                SEEN.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        set_word(page, 1, round);
+    }
+    aspace_kernel();
+    splx(status);
+    None
+}
+
+/// Wait until `is_done`, for [`WAIT_NS`] at most, and say whether it is.
+fn wait_until(is_done: impl Fn() -> bool) -> bool {
+    let end = port::arch::monotonic_ns() + WAIT_NS;
+    while !is_done() {
+        if port::arch::monotonic_ns() >= end {
+            return false;
+        }
         core::hint::spin_loop();
     }
+    true
 }
 
 /// A copy of `space`, with which that shares each of its pages.
@@ -134,6 +196,19 @@ fn fork(space: AddrSpace) -> AddrSpace {
 
 fn address(page: usize, of: usize) -> usize {
     UZERO + page * PAGE_SIZE_4K + of * size_of::<usize>()
+}
+
+/// The words of both in all pages, each as its page and whose it is.
+fn words() -> impl Iterator<Item = (usize, usize)> {
+    (0..PAGES).flat_map(|page| [(page, 0), (page, 1)])
+}
+
+/// The word of the process `of` in the page `page` of `space`, read as a debugger does.
+fn word_of(space: AddrSpace, page: usize, of: usize) -> usize {
+    let mut bytes = [0; size_of::<usize>()];
+    let is_there = aspace_copy_out(space, address(page, of), &mut bytes);
+    assert!(is_there, "neighbours: self-test failed: a page is gone");
+    usize::from_le_bytes(bytes)
 }
 
 /// The word of the process `of` in the page `page` of the loaded space.

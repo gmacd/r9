@@ -437,12 +437,17 @@ fn access(esr: &EsrEl1) -> Option<Access> {
 }
 
 /// Whether the program can make again the access that `frame` is of.  A neighbour in the same space
-/// may have it that a page isn't there for a moment, so this looks again.
-fn look_again(frame: &TrapFrame) -> Owned {
+/// may have it that a page isn't there for a moment, so this looks again, for a write with
+/// `own_page` and for a read with `is_user_page`.
+fn look_again(
+    frame: &TrapFrame,
+    own_page: impl FnOnce(usize) -> Owned,
+    is_user_page: impl FnOnce(usize) -> bool,
+) -> Owned {
     let addr = frame.far_el1 as usize;
     match access(&frame.esr_el1) {
-        Some(Access::Write) => port::proc::own_page(addr),
-        Some(Access::Read) if port::arch::is_user_page(addr) => Owned::Yes,
+        Some(Access::Write) => own_page(addr),
+        Some(Access::Read) if is_user_page(addr) => Owned::Yes,
         _ => Owned::NotWritable,
     }
 }
@@ -617,7 +622,8 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             port::proc::note::before_user(Some(&raw mut *frame as usize));
             return;
         }
-        if let Some(reason) = end_after_fault(frame, look_again(frame))
+        let owned = look_again(frame, port::proc::own_page, port::arch::is_user_page);
+        if let Some(reason) = end_after_fault(frame, owned)
             && !is_stop(&frame.esr_el1)
         {
             port::proc::user_faulted(reason, &raw mut *frame as usize);
@@ -1279,6 +1285,38 @@ mod tests {
         for class in [0x25, 0x20, 0x15] {
             assert_eq!(access(class, 0x4f), None, "{class:#x}");
         }
+    }
+
+    /// A read or a fetch is made again when there is a page by now, a write when the process has it
+    /// for its own, and nothing else is looked at.
+    #[test]
+    fn a_fault_looks_at_the_page_again() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        frame.far_el1 = 0x5008;
+        let mut look = |esr, owned, is_there| {
+            frame.esr_el1 = EsrEl1(esr);
+            let looked = core::cell::Cell::new("");
+            let own_page = |addr| {
+                assert_eq!(addr, 0x5008);
+                looked.set("write");
+                owned
+            };
+            let is_user_page = |addr| {
+                assert_eq!(addr, 0x5008);
+                looked.set("read");
+                is_there
+            };
+            (look_again(&frame, own_page, is_user_page), looked.get())
+        };
+        for esr in [0x24 << 26 | 0x7, 0x20 << 26 | 0x7] {
+            assert_eq!(look(esr, Owned::NoMemory, true), (Owned::Yes, "read"));
+            assert_eq!(look(esr, Owned::Yes, false), (Owned::NotWritable, "read"));
+        }
+        for owned in [Owned::Yes, Owned::NotWritable, Owned::NoMemory] {
+            assert_eq!(look(0x24 << 26 | 0x47, owned, false), (owned, "write"));
+        }
+        assert_eq!(look(0x20 << 26 | 0xf, Owned::Yes, true), (Owned::NotWritable, ""));
     }
 
     /// A process goes on after a fault only when it has the page, and otherwise ends with a

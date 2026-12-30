@@ -331,6 +331,13 @@ proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
 as it did before, and nothing is taken inside but `page_alloc`, so there is no cycle. So reads of `mem` take no reference either. A page that the program can write already, as the CPU translates it, needs no lock. A fault for want of a translation looks again, for reads, fetches and writes, by the program and by the kernel's copies. Not tested until T4: a **program** that meets a page in motion, as two
 programs can't have one space before that.
 
+**T4 has to settle**, from the review of T3; none of it can happen while a space has one member:
+
+- A breakpoint written while a neighbour runs. The new bytes are ready before they are mapped, but a CPU in user mode needs an `isb` to be sure to see them, and `with_stopped` looks only at the one process. Either all members are stopped, or each CPU is interrupted.
+- A system call checks its buffer, sleeps, and copies. A neighbour's fork in between can make the copy fail for want of memory, and its `brk` or detach by `ERR_BADADDR`. A read from a pipe has taken the bytes by then, and they are lost. The comment at `check_writable` says that only the process itself forks.
+- A fork is not a picture of one moment: the lock is let go every 64 pages, so the child may have a neighbour's later write and not an earlier one. `changing` doesn't prevent that. T8 builds on this with the lock of the heap.
+- `aspace_copy_out`, `aspace_write`, `aspace_fork_pages` and `own_page` in `port/src/arch.rs`, and the head of `inspect.rs`, say that no process runs in the space meanwhile. A plain copy of memory that a neighbour writes is a data race for Rust.
+
 Copies to and from user memory are made by a routine that may fault: unprivileged loads and stores (`ldtr`, `sttr`), so that
 the hardware checks what the program may do, and a table that sends a fault there to an error return. The copy then resolves the fault as a
 program's would be, and goes on or fails.

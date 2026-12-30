@@ -62,9 +62,9 @@ Sleeping locks inside each other:
 
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
-| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table; a write of 4 KiB into another space, with the copy of a page and its cache work besides |
+| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table; a write of 4 KiB into another space, with the copy of a page and its cache work besides; a wait for `entries` before either |
 | `layout` | where the segments of a space are, what is attached, and its text | no | a walk of the 40 that can be attached; leaf |
-| `entries`, one for each space | the entries of its page tables | no | a copy of a page with its two flushes; 64 pages of a fork; all pages of a shared segment as it is mapped. A CPU that waits has interrupts masked for as long |
+| `entries`, one for each space | the entries of its page tables | no | 64 pages mapped, unmapped or forked, each with a flush on all CPUs; a write to text, with the copy of a page and its cache work. A CPU that waits has interrupts masked for as long |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
@@ -191,14 +191,14 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - **The entries** are changed under a lock of the space, `entries` in `aarch64/src/aspace.rs`. It is found by the page of the root table, so two spaces may share one, which costs a wait and nothing else, as nobody takes two. The new space of a fork and one that is freed are nobody else's, and need none.
 - **TLB.** A space may be loaded on several CPUs. Each change of an entry is broadcast and waited for (`tlbi vae1is`, `dsb ish`) inside the lock, before a page is given up. Tables stay until the space is freed, when no CPU has it loaded, so no CPU walks a table that has gone.
 - **A page that moves** has no entry for a moment. A program's access that finds none, and the kernel's copy for a system call, take the lock and look again; the access is made again if the page is there. A program ends only if it isn't. That can't go round for ever: each time round needs another move by a neighbour.
-- **Tested** by `neighbours: self-test`, two processes that write and read the same copied pages. Without the lock it failed 3 times of 3.
+- **Tested** by `neighbours: self-test`, two processes that write and read the same copied pages. It also has one fork the space while the other writes, and looks for a translation that stayed. It notices the lock left out as a whole, in the fork, in the look again, in `own_page` and in a debugger's copies, and a flush of only its own CPU, in both places. It does **not** notice the lock left out in only one of map, unmap, share and copy in, which nobody does beside another before T4.
 
 ## Writes to another process
 
 `mem`, `regs` and `fpregs` are written only when the process is Stopped and `cpu` is `None`, in one hold of `procs` for each page or set of registers (`proc/inspect.rs`). No lock is new.
 
 - **Why not one that is asleep.** It is inside a call, which may be about to copy from the page, to make it its own, or to write x0 into the frame. A Stopped process is in no call, and leaves that state only under `procs`.
-- **The entries** are changed under the lock for them, by the steps of `own_page`, which are right whether or not another CPU has the space loaded.
+- **The entries** are changed under the lock for them, by the steps of `own_page`, which are right for data whether or not another CPU has the space loaded. A copy of text is mapped only when it can be executed, but a neighbour in user mode has had no `isb`: open for T4.
 - **The count of a page.** The space that shares it may give it up at the same moment, on another CPU, under `page_alloc` alone. Then the page is copied though that was not needed, or taken over once the other is gone. A space that has a page can only be joined by a fork of its own process, which doesn't run.
 - **Text.** The shared text is never written, since a page that is marked as shared is copied first. The copy is not marked, so the space frees it, a fork leaves it out as text, and nobody else has it.
   Each write cleans the lines of the page and then drops the instruction caches of all CPUs, before the hold ends. The process may be picked on any CPU after that, and its return to user mode is the `isb`.

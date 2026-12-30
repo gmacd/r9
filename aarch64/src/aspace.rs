@@ -306,7 +306,7 @@ pub unsafe extern "Rust" fn arch_aspace_map(
         }
         is_mapped
     };
-    with_entries(root_pa, || (base..end).step_by(PAGE_SIZE_4K).all(map))
+    in_stretches(root_pa, base, end, |mut pages| pages.all(map))
 }
 
 /// Unmap the pages of `[base, base + len)` from the space: each leaf entry
@@ -317,7 +317,7 @@ pub unsafe extern "Rust" fn arch_aspace_map(
 /// not a multiple of [`port::mem::PAGE_SIZE_4K`], or when an entry on the
 /// walk to a page is missing or is not a table: the pages unmapped before
 /// the failure stay unmapped, as [`arch_aspace_map`] leaves the pages mapped
-/// before its failure.  Interrupts are masked across the walk, as
+/// before its failure.  Interrupts are masked for a stretch at a time, as
 /// [`arch_aspace_map`] masks them.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
@@ -337,13 +337,29 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: u
         return false;
     }
 
-    with_entries(root_pa, || unmap_pages(base, end))
+    in_stretches(root_pa, base, end, unmap_pages)
 }
 
-/// Unmap the pages from `base` up to `end` from the loaded space, as [`arch_aspace_unmap`] says.
-fn unmap_pages(base: usize, end: usize) -> bool {
+/// The most pages that are mapped or unmapped while others wait for the entries.
+const STRETCH_PAGES: usize = 64;
+
+/// The address of each page of a range.
+type Pages = core::iter::StepBy<core::ops::Range<usize>>;
+
+/// Run `f` with [`with_entries`] for [`STRETCH_PAGES`] pages at a time of `[base, end)`, until it
+/// gives `false`.  Interrupts are as the caller had them in between.
+fn in_stretches(root: PhysAddr, base: usize, end: usize, f: impl Fn(Pages) -> bool) -> bool {
+    const LEN: usize = STRETCH_PAGES * PAGE_SIZE_4K;
+    (base..end).step_by(LEN).all(|from| {
+        let pages = (from..end.min(from + LEN)).step_by(PAGE_SIZE_4K);
+        with_entries(root, || f(pages))
+    })
+}
+
+/// Unmap `pages` from the loaded space, as [`arch_aspace_unmap`] says.
+fn unmap_pages(mut pages: Pages) -> bool {
     let vmtrait = vm::VmTraitImpl {};
-    (base..end).step_by(PAGE_SIZE_4K).all(|va| {
+    pages.all(|va| {
         let slot = user_leaf_entry_slot(va).filter(|slot| slot.valid() && slot.page_or_table());
         let Some(slot) = slot else {
             return false;
@@ -450,7 +466,7 @@ pub unsafe extern "Rust" fn arch_aspace_share(
         let places = (base..).step_by(PAGE_SIZE_4K).zip(pages);
         let mapped = places.take_while(|page| map(*page)).count();
         if mapped < count {
-            unmap_pages(base, base + mapped * PAGE_SIZE_4K);
+            unmap_pages((base..base + mapped * PAGE_SIZE_4K).step_by(PAGE_SIZE_4K));
         }
         mapped == count
     })
@@ -616,18 +632,16 @@ pub unsafe extern "Rust" fn arch_aspace_write(
 
     with_entries_aside(root_pa, || {
         let va = addr - offset;
-        let is_text = user_leaf_entry(va).is_some_and(|leaf| !leaf.uxn());
-        let owned = if is_text { own_text(va) } else { own_page(va) };
+        if user_leaf_entry(va).is_some_and(|leaf| !leaf.uxn()) {
+            // SAFETY: the caller's `src` has `len` bytes, which fit in the page.
+            return unsafe { write_text(va, offset, src, len) };
+        }
+        let owned = own_page(va);
         if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
-            let page = leaf.phys_addr().addr();
             // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to
             // which the kernel has no reference, and the caller's `src` has `len` bytes, which fit
             // in it.
-            unsafe { arch_page_write(page, offset, src, len) };
-            if is_text {
-                // SAFETY: the pointer is to one page's address.
-                unsafe { arch_pages_to_text(&page, 1) };
-            }
+            unsafe { arch_page_write(leaf.phys_addr().addr(), offset, src, len) };
         }
         owned
     })
@@ -794,22 +808,33 @@ fn own_page(va: usize) -> Owned {
     Owned::Yes
 }
 
-/// Have the page of text at `va` of the loaded space be the space's own, with a copy when it is
-/// shared, by the steps that [`own_page`] takes.  It stays read-only.
-fn own_text(va: usize) -> Owned {
+/// Write `len` bytes from `src` at `offset` in the page of text at `va` of the loaded space, which
+/// is the space's own first, with a copy when it is shared.  It stays read-only.  A copy is mapped
+/// only when it is ready to execute, since a neighbour may run in it right after.
+///
+/// # Safety
+///
+/// `src` has `len` bytes, which fit in the page from `offset` on.
+unsafe fn write_text(va: usize, offset: usize, src: *const u8, len: usize) -> Owned {
     let Some(slot) = user_leaf_entry_slot(va) else {
         return Owned::NotWritable;
     };
     let entry = *slot;
-    if !entry.shared() {
-        return Owned::Yes;
-    }
-    let Some(copy) = copy_page(va) else {
+    let copy = if entry.shared() { copy_page(va) } else { Some(entry.phys_addr()) };
+    let Some(page) = copy else {
         return Owned::NoMemory;
     };
-    let vmtrait = vm::VmTraitImpl {};
-    vmtrait.clear_entry(slot, va);
-    vmtrait.write_entry(slot, entry.with_shared(false).with_phys_addr(copy));
+    // SAFETY: the page is the space's own or a copy that nobody else knows, and the caller's bytes
+    // fit in it.  The second pointer is to one page's address.
+    unsafe {
+        arch_page_write(page.addr(), offset, src, len);
+        arch_pages_to_text(&page.addr(), 1);
+    }
+    if entry.shared() {
+        let vmtrait = vm::VmTraitImpl {};
+        vmtrait.clear_entry(slot, va);
+        vmtrait.write_entry(slot, entry.with_shared(false).with_phys_addr(page));
+    }
     Owned::Yes
 }
 
