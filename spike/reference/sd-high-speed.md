@@ -81,7 +81,9 @@ The tree has two supplies, one of 3.3 V for the slot and one for the lines, 3.3 
   - A second range of registers, `cfg` in the tree, is outside H. Two of them matter here, which L writes and r9 doesn't:
     **0x44**, bits 1:0, the timing of the pads: 2 for SD, 1 for eMMC; it is changed only while the card has no clock, and L sets it to 2 before each change of the clock. Mainline Linux never writes it on this chip. The field also decides whether the controller's own card detect works, so "card inserted" is not to be trusted after a write.
     **0x1ac**, bit 0 limits the slot to 50 MHz and keeps the delay line out; bit 31 makes that bit count in place of the chip's default. This is read from names and comments in L, as there is no manual. L clears bit 0 and sets bit 31 as the tree
-    allows SDR50 and SDR104, so there high speed runs *with* the delay line on. Nothing says that 50 MHz needs it. What the firmware leaves in both is not known: **read and print them on the board.**
+    allows SDR50 and SDR104, so there high speed runs *with* the delay line on. Nothing says that 50 MHz needs it. On r9's Pi 500+ both read 0 after a start from the network with no card, on 2026-12-30, before our driver and after it. **A start from the card is still to be looked at.**
+    With 0 in 0x1ac the chip's default decides on the delay line, and that isn't known. 0 is plausible for both after a reset, but it may also be that the range always reads as 0: no register in it is known
+    to be anything else, so reading alone can't tell. L's own write of 2 to 0x44, with the card clock off, and a look at what is there then would.
   - The tree wants pull-ups on the command and the four data lines. L's driver of the pins knows no strength for them.
   - With a card clock under 400 kHz, writes to registers can be lost (L).
 - **Pi 4,** `brcm,bcm2711-emmc2`: 100 MHz. The capabilities in a dump in Linux's history are 0x45ee6432 and 0x0000a525, version 0x1002. The tree names a clock of the firmware, without a rate, and another
