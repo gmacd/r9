@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, Qid};
-use crate::proc::User;
+use crate::proc::{Maker, User};
 use crate::shared::Shared;
 use crate::sleep::Wait;
 use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
@@ -229,8 +229,17 @@ pub enum Owner {
     Host,
     /// Whoever asks.
     Caller,
+    /// Who made it, and is not the host's owner.
+    Maker(Maker),
     /// Only the server knows, which makes the file's stat record and checks who does what.
     Server,
+}
+
+impl Owner {
+    /// The owner of what the running process makes.
+    pub fn of_new() -> Owner {
+        Maker::caller().map_or(Owner::Host, Owner::Maker)
+    }
 }
 
 /// A device: the files it serves in its own tree.  Every operation
@@ -619,7 +628,9 @@ fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
         Owner::Server => return Ok(()),
         Owner::Caller => 0o111,
         Owner::Host if crate::proc::is_host_owner() => 0o111,
-        Owner::Host => 0o001,
+        Owner::Maker(maker) if maker.is_caller() => 0o111,
+        Owner::Maker(_) if crate::proc::is_host_owner() => 0o011,
+        Owner::Host | Owner::Maker(_) => 0o001,
     };
     let perm = dev.perm(qid)?;
     let bits = [0, 3, 6].into_iter().filter(|class| classes >> class & 1 != 0);
@@ -629,10 +640,12 @@ fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
 
 /// Fail with [`ERR_PERM`] unless the running process may remove the file `qid`, now or at a close.
 fn check_remove(dev: &dyn Dev, qid: Qid) -> crate::Result<()> {
-    if dev.owner(qid) == Owner::Host && !crate::proc::is_host_owner() {
-        return Err(ERR_PERM);
-    }
-    Ok(())
+    let is_owner = match dev.owner(qid) {
+        Owner::Caller | Owner::Server => true,
+        Owner::Host => false,
+        Owner::Maker(maker) => maker.is_caller(),
+    };
+    if is_owner || crate::proc::is_host_owner() { Ok(()) } else { Err(ERR_PERM) }
 }
 
 /// What [`check`] needs for an open with `mode`.
@@ -770,6 +783,7 @@ pub fn record_with_len(dev: usize, qid: Qid, name: &str, length: u64) -> Record<
     let uid = match DEVICES[dev].dev.owner(qid) {
         Owner::Host | Owner::Server => gid,
         Owner::Caller => crate::proc::user(),
+        Owner::Maker(maker) => maker.user(),
     };
     Record { dev, qid, name, length, uid, gid }
 }

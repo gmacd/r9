@@ -129,6 +129,9 @@ pub const ERR_NOFIDS: &str = "out of fids";
 /// The number of connections that carry a session at once.
 pub const NSESSION: usize = 16;
 
+/// How many of them only the host's owner can start.
+const KEPT: usize = 2;
+
 /// The number of requests of one session that are unanswered at once, clunks and flushes
 /// not counted.  A server of windows has several reads waiting for each window, which
 /// only a key or the mouse ends, and must still be asked for the rest.  A process waits for one
@@ -385,12 +388,13 @@ impl Session {
     fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
         let wire = check_connection(conn)?;
         let new = Session::new(conn, wire)?;
+        let places = crate::proc::places(NSESSION, KEPT);
         let session = SESSIONS.with(|table| {
             let ours = table.iter().flatten().filter(|entry| entry.conn == Arc::as_ptr(conn));
             if let Some(session) = ours.filter_map(|entry| entry.session.upgrade()).next() {
                 return Ok(session);
             }
-            let slot = table.iter_mut().find(|slot| slot.is_none()).ok_or(ERR_FULL)?;
+            let slot = table[..places].iter_mut().find(|slot| slot.is_none()).ok_or(ERR_FULL)?;
             *slot = Some(Entry { conn: Arc::as_ptr(conn), session: Arc::downgrade(&new) });
             Ok(Arc::clone(&new))
         })?;

@@ -1,9 +1,10 @@
 //! The checks of whom a process belongs to: everybody may become `none`, and only the host's owner
 //! anybody else.
 
+use alloc::format;
 use alloc::string::String;
 
-use libr9::{File, Forked, ORDWR, OREAD, OWRITE, RFENVG, RFFDG, RFNAMEG, RFPROC};
+use libr9::{Error, File, Forked, ORDWR, OREAD, OWRITE, RFENVG, RFFDG, RFNAMEG, RFPROC};
 
 use super::harness::expect;
 
@@ -67,6 +68,7 @@ pub fn check() {
         let own = libr9::own_pid().ok().and_then(|pid| libr9::process(pid).ok().flatten());
         expect(own.is_some_and(|own| own.owner == "none"), "the status has another user");
     });
+    check_names(&user);
     expect(read("/dev/user") == owner, "a child changed its parent's user");
     libr9::println!("users: ok");
 }
@@ -84,6 +86,56 @@ fn check_files() {
     expect(libr9::path_remove("/env/users").is_ok(), "a variable stays");
     let made = File::create("#c/new", OWRITE, 0o666);
     expect(made.is_err_and(|err| err == ERR_PERM), "a file is made among the console's");
+}
+
+/// What a user posts, and the segments they make, are theirs: another, or another process of `none`,
+/// neither opens nor removes them, and trusts no server there.  A pipe is posted once.
+fn check_names(user: &File) {
+    let as_user = |name: &str, check: &dyn Fn()| {
+        in_child(OWN, || {
+            expect(user.write(name.as_bytes()).is_ok(), "the owner can't change");
+            check()
+        });
+    };
+    let is_refused = |result: Result<(), Error>| result.is_err_and(|err| err == ERR_PERM);
+    let open = |path| File::open(path, ORDWR).map(drop);
+    for (maker, other) in [("ann", "bob"), ("ann", "none"), ("none", "none"), ("none", "ann")] {
+        as_user(maker, &make_names);
+        as_user(other, &|| {
+            expect(is_refused(open("/srv/users")), "another opens a post");
+            expect(is_refused(open("#g/users/ctl")), "another opens a segment");
+            expect(is_refused(libr9::path_remove("/srv/users")), "another removes a post");
+            expect(is_refused(libr9::path_remove("#g/users")), "another removes a segment");
+            let server = libr9::open_post("/srv/shared");
+            expect(server.is_err_and(|err| err == "posted by another user"), "it is trusted");
+        });
+        for path in ["/srv/users", "/srv/shared", "#g/users"] {
+            expect(libr9::path_remove(path).is_ok(), "the host's owner can't remove a name");
+        }
+    }
+}
+
+/// Post a pipe for this user and one for everybody, and make a segment.
+fn make_names() {
+    for (path, perm) in [("/srv/users", 0o600), ("/srv/shared", 0o666)] {
+        let made = post(path, perm).and_then(|_| File::open(path, ORDWR));
+        let _ = made.unwrap_or_else(|err| libr9::fail(path, err));
+    }
+    let is_trusted = libr9::open_post("/srv/users").is_ok();
+    expect(is_trusted == (read("/dev/user") != "none"), "the wrong posts are trusted");
+    let segment = File::create("#g/users", OREAD, libr9::DMDIR | 0o700);
+    let ctl = segment.and_then(|_| File::open("#g/users/ctl", OWRITE));
+    expect(ctl.and_then(|ctl| ctl.write(b"size 4096")).is_ok(), "a segment is not one's own");
+}
+
+/// Post an end of a new pipe at `path`, which then can't be posted at another name.
+fn post(path: &str, perm: u32) -> Result<(), Error> {
+    let (end, _other_end) = File::pipe()?;
+    let number = format!("{}", end.fd());
+    File::create(path, OWRITE, perm)?.write(number.as_bytes())?;
+    let again = File::create("/srv/again", OWRITE, 0o600)?.write(number.as_bytes());
+    expect(again.is_err_and(|err| err == "posted under another name"), "a pipe has two names");
+    libr9::path_remove("/srv/again")
 }
 
 /// Run `check` in a child made with `flags`, and wait for its end.

@@ -280,7 +280,9 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         if table.procs[table.slot_of(me).expect("rfork: process has no slot")].must_wake() {
             return Err(crate::dev::ERR_INTERRUPTED);
         }
-        let Some(idx) = table.free_slot() else {
+        let user = table.procs[table.slot_of(me).expect("rfork: process has no slot")].user;
+        let kept = if user == table.owner { 0 } else { NPROC_KEPT };
+        let Some(idx) = table.free_slot_in(NPROC - kept) else {
             return Err(ERR_NOPROCS);
         };
         let stack = match kstack_alloc() {

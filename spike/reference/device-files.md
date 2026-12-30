@@ -107,7 +107,11 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 
 ## 5. What is done
 
-- T2: the check at open, create and remove, for all of section 2 but the owners in `#s` and `#g`. There everything is still the host's, so what another user makes they can't open again: T4. The code is `check` in `port/src/dev.rs`, tests in `port/src/dev/tests.rs` and the selftest's `users.rs`.
+- T2: the check at open, create and remove, for all of section 2. The code is `check` in `port/src/dev.rs`, tests in `port/src/dev/tests.rs` and the selftest's `users.rs`.
+- T4: names in `/srv` and segments of `#g` belong to who made them. For `none` that is the note group too, so two programs that run as `none` don't open each other's. The host's owner may remove all, and opens them as the group does, or by the mode's last bits.
+- T4: a Chan is posted once.
+- T4: places that only the host's owner can take: 4 of the 32 names in `/srv`, 8 of the 64 segments, 4 of the 32 pipes, 2 of the 16 mounted connections, 6 of the 64 processes. The kernel's own processes count for the host's owner.
+- T4: `open_post` of `libr9` opens a server's name only if the host's owner or the user of the process made it, and never one of `none`. `window` and `menu` use it. `mount` doesn't, as its user names the server.
 - In `/proc` the modes are still today's, and all is the host's: T3.
 
 ## 6. Attacks to try, by T2 to T4

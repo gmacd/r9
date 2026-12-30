@@ -178,6 +178,29 @@ pub fn file_number(path: &str) -> Result<u64, Error> {
     number.ok_or_else(|| "not a number".into())
 }
 
+/// Open the server posted at `path` in `/srv`, unless its name was made by somebody who is neither the
+/// user of this process nor the host's owner, as they could serve anything there.  What `none` has
+/// posted is nobody's to trust, as any program can be that user.
+pub fn open_post(path: &str) -> Result<File, Error> {
+    let before = path_stat(path)?;
+    let server = File::open(path, crate::ORDWR)?;
+    let is_same = path_stat(path)?.qid == before.qid;
+    let is_owner = |file| Ok::<_, Error>(short_text(file)? == before.uid);
+    let is_trusted = is_same && before.uid != "none";
+    if is_trusted && (is_owner("/dev/hostowner")? || is_owner("/dev/user")?) {
+        Ok(server)
+    } else {
+        Err("posted by another user".into())
+    }
+}
+
+/// The text of the file at `path`, which is a name.
+fn short_text(path: &str) -> Result<String, Error> {
+    let mut name = [0; 64];
+    let len = File::open(path, crate::OREAD)?.read(&mut name)?;
+    Ok(String::from_utf8_lossy(&name[..len]).into())
+}
+
 /// The stat of the file at `path`.
 pub fn path_stat(path: &str) -> Result<OwnedStat, Error> {
     whole_stat(|buf| syscall::stat(path, buf))

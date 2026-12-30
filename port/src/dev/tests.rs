@@ -190,3 +190,65 @@ fn a_record_has_the_owners_name() {
     }
     reset_for_test();
 }
+
+/// What a user makes in `/srv` and `#g` is theirs, whichever of their processes asks, and the host's
+/// owner may take it away.  What a process of `none` makes is for its note group only.
+#[test]
+fn what_is_made_belongs_to_its_maker() {
+    let _lock = lock_for_test();
+    for (maker, other) in [("ann", "bob"), ("ann", "none"), ("none", "none"), ("none", "ann")] {
+        reset_for_test();
+        let ns = run_as(maker);
+        let open = |ns: &Nspace, path: &str, mode| {
+            namespace::lookup(ns, path.as_bytes(), true).and_then(|chan| open(chan, mode)).err()
+        };
+        let make = |path: &str, mode, perm| namespace::create(&ns, path.as_bytes(), mode, perm);
+        drop(make("/srv/post", OWRITE, 0o600).expect("it is made"));
+        drop(make("#g/seg", OREAD, ninep::DMDIR | 0o600).expect("it is made"));
+        assert_eq!(open(&ns, "#g/seg/ctl", ORDWR), None, "{maker}");
+        assert_ne!(open(&ns, "/srv/post", ORDWR), Some(ERR_PERM), "{maker}");
+
+        let others = run_as(other);
+        for path in ["#g/seg/ctl", "/srv/post"] {
+            assert_eq!(open(&others, path, OREAD), Some(ERR_PERM), "{maker} {other} {path}");
+        }
+        for path in ["#g/seg", "/srv/post"] {
+            assert_eq!(namespace::remove(&others, path.as_bytes()), Err(ERR_PERM));
+        }
+        drop(run_for_test("owner"));
+        for path in ["#g/seg", "/srv/post"] {
+            assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{maker} {path}");
+        }
+    }
+    reset_for_test();
+}
+
+/// Whoever is not the host's owner fills no table: some places are left for the owner.
+#[test]
+fn the_owner_finds_a_place_when_others_took_all() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let ns = run_as("ann");
+    let fill = |ns: &Nspace, dir: &str, perm: u32, who: &str| {
+        let mode = if perm & ninep::DMDIR != 0 { OREAD } else { OWRITE };
+        let make = |n| namespace::create(ns, std::format!("{dir}/{who}{n}").as_bytes(), mode, perm);
+        (0..100).take_while(|&n| make(n).is_ok()).count()
+    };
+    let anns = [fill(&ns, "/srv", 0o600, "a"), fill(&ns, "#g", ninep::DMDIR | 0o700, "a")];
+    drop(run_for_test("owner"));
+    let owners = [fill(&ns, "/srv", 0o600, "o"), fill(&ns, "#g", ninep::DMDIR | 0o700, "o")];
+    assert_eq!(anns, [crate::devsrv::NSRV - 4, crate::devseg::NSEG - 8]);
+    assert_eq!(owners, [4, 8]);
+    for (dir, who, count) in [
+        ("/srv", "a", anns[0]),
+        ("#g", "a", anns[1]),
+        ("/srv", "o", owners[0]),
+        ("#g", "o", owners[1]),
+    ] {
+        for n in 0..count {
+            let path = std::format!("{dir}/{who}{n}");
+            assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{path}");
+        }
+    }
+    reset_for_test();
+}

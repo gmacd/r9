@@ -77,6 +77,44 @@ fn asker(table: &Table) -> User {
     me.map_or(table.owner, |idx| table.procs[idx].user)
 }
 
+/// How many of the `all` places of a table the running process may use, which are the first.  The
+/// last `kept` are for the host's owner, who can log in and repair what fills the others.
+pub fn places(all: usize, kept: usize) -> usize {
+    if is_host_owner() { all } else { all - kept }
+}
+
+/// Who made something, but the host's owner: a user, who for [`NOBODY`] is only the note group that
+/// made it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Maker {
+    user: User,
+    note_group: usize,
+}
+
+impl Maker {
+    /// The running process, unless it is the host's owner's.
+    pub fn caller() -> Option<Maker> {
+        with_table(|table| {
+            let proc = &table.procs[up().and_then(|me| table.slot_of(me))?];
+            let maker = Maker { user: proc.user, note_group: proc.note_group };
+            (proc.user != table.owner).then_some(maker)
+        })
+    }
+
+    /// Whether the running process counts as the one that made it.
+    pub fn is_caller(&self) -> bool {
+        let same = |other: Maker| {
+            other.user == self.user
+                && (self.user.as_str() != NOBODY || other.note_group == self.note_group)
+        };
+        Maker::caller().is_some_and(same)
+    }
+
+    pub fn user(&self) -> User {
+        self.user
+    }
+}
+
 /// Have the running process belong to `user` from now on, in a new note group, and stop after an
 /// exec no more.  Only the host's owner may become another than [`NOBODY`].  A process that shares
 /// its open files, its name space or its environment with another may not: what one of them opens,

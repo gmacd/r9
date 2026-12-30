@@ -31,6 +31,9 @@ use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 /// The most segments with a name.
 pub const NSEG: usize = 64;
 
+/// How many of them only the host's owner can make.
+const KEPT: usize = 8;
+
 /// The error for making a segment when there are [`NSEG`].
 pub const ERR_FULL: &str = "too many segments";
 
@@ -76,6 +79,7 @@ const FILES: [(File, &str); 2] = [(File::Ctl, "ctl"), (File::Data, "data")];
 struct Named {
     number: u64,
     name: Name,
+    owner: Owner,
     /// Who may do what with its files, as whoever made it said.
     perm: u32,
     memory: Option<Arc<Shared>>,
@@ -168,8 +172,8 @@ impl Dev for Segments {
         dev::record_with_len(dev::SEGMENT, chan.qid(), name, file_len(number, file)).encode(buf)
     }
 
-    fn owner(&self, _qid: Qid) -> Owner {
-        Owner::Host
+    fn owner(&self, qid: Qid) -> Owner {
+        with_segment(qid.path >> FILE_BITS, |seg| Ok(seg.owner)).unwrap_or(Owner::Host)
     }
 
     /// Segments are made in the root.
@@ -205,13 +209,21 @@ impl Dev for Segments {
             return Err(ERR_BADARG);
         }
         let number = NEXT_NUMBER.fetch_add(1, Ordering::Relaxed);
-        let named = Named { number, name: Name::new(name)?, perm: perm & 0o666, memory: None };
+        let named = Named {
+            number,
+            name: Name::new(name)?,
+            owner: Owner::of_new(),
+            perm: perm & 0o666,
+            memory: None,
+        };
         let chan = dir.child(Node::from(qid_of(number, File::Dir)), name)?;
+        let places = crate::proc::places(NSEG, KEPT);
         SEGMENTS.with(|segments| {
             if segments.iter().flatten().any(|other| other.name.as_str() == named.name.as_str()) {
                 return Err(ERR_EXISTS);
             }
-            *segments.iter_mut().find(|slot| slot.is_none()).ok_or(ERR_FULL)? = Some(named);
+            let slot = segments[..places].iter_mut().find(|slot| slot.is_none());
+            *slot.ok_or(ERR_FULL)? = Some(named);
             Ok(())
         })?;
         Ok(chan)

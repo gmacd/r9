@@ -16,6 +16,9 @@
 //! bytes that aren't the kernel's, and end it with them.  Only a Chan that could be mounted
 //! is posted there, or one that others share, as a console, would be lost to them.
 //!
+//! A Chan is posted once.  Else a second name for it could be taken away and made again for
+//! another server, while the name space of those who mounted the first says that name.
+//!
 //! No file of this device can be posted: one could hold itself, and then
 //! never close.
 //!
@@ -40,8 +43,14 @@ use crate::syscall::{ORCLOSE, OTRUNC, OWRITE};
 /// The most files the device holds.
 pub const NSRV: usize = 32;
 
+/// How many of them only the host's owner can make.
+const KEPT: usize = 4;
+
 /// The error string for making a file when there are [`NSRV`].
 pub const ERR_FULL: &str = "too many posted files";
+
+/// The error string for a descriptor whose Chan has a name already.
+pub const ERR_TWICE: &str = "posted under another name";
 
 /// The error string for a write to a file that holds a Chan.
 pub const ERR_POSTED: &str = "already posted";
@@ -67,6 +76,7 @@ struct Post {
     path: u64,
     name: Name,
     is_for_mounts: bool,
+    owner: Owner,
     /// Who may do what with it, as whoever made it said.
     perm: u32,
     chan: Option<Arc<Chan>>,
@@ -134,8 +144,11 @@ impl Dev for Srv {
         dev::record_of(dev::SRV, chan.qid(), name.as_str()).encode(buf)
     }
 
-    fn owner(&self, _qid: Qid) -> Owner {
-        Owner::Host
+    fn owner(&self, qid: Qid) -> Owner {
+        POSTS.with(|posts| {
+            let post = posts.iter().flatten().find(|post| post.path == qid.path);
+            post.map_or(Owner::Host, |post| post.owner)
+        })
     }
 
     /// Files are made in the directory.  What can be done with a file is what whoever made it
@@ -180,14 +193,22 @@ impl Dev for Srv {
         }
         let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
         let is_for_mounts = perm & ninep::DMMOUNT != 0;
-        let post =
-            Post { path, name: Name::new(name)?, is_for_mounts, perm: perm & 0o666, chan: None };
+        let post = Post {
+            path,
+            name: Name::new(name)?,
+            is_for_mounts,
+            owner: Owner::of_new(),
+            perm: perm & 0o666,
+            chan: None,
+        };
         let chan = dir.child(Node::from(post.qid()), name)?;
+        let places = crate::proc::places(NSRV, KEPT);
         POSTS.with(|posts| {
             if posts.iter().flatten().any(|other| other.name.as_str() == post.name.as_str()) {
                 return Err(ERR_EXISTS);
             }
-            *posts.iter_mut().find(|slot| slot.is_none()).ok_or(ERR_FULL)? = Some(post);
+            let slot = posts[..places].iter_mut().find(|slot| slot.is_none());
+            *slot.ok_or(ERR_FULL)? = Some(post);
             Ok(())
         })?;
         Ok(chan)
@@ -219,7 +240,14 @@ impl Dev for Srv {
         if posted.dev() == dev::SRV && !posted.qid().is_dir() {
             return Err(ERR_OWNFILE);
         }
-        with_post(chan, |post| {
+        let path = chan.qid().path;
+        POSTS.with(|posts| {
+            let holds = |post: &Post| post.chan.as_ref().is_some_and(|c| Arc::ptr_eq(c, &posted));
+            if posts.iter().flatten().any(holds) {
+                return Err(ERR_TWICE);
+            }
+            let post = posts.iter_mut().flatten().find(|post| post.path == path);
+            let post = post.ok_or(ERR_NOENT)?;
             if post.chan.is_some() {
                 return Err(ERR_POSTED);
             }
@@ -507,12 +535,17 @@ mod tests {
         assert_eq!(open("m", ORDWR).err(), Some(ERR_NOTPOSTED));
 
         let usual = super::tests::make("usual", OWRITE).expect("it is made");
-        dev::write(&usual, 0, b"0").expect("it posts");
-        assert!(is_free(0) && mode("usual") & ninep::DMMOUNT == 0);
+        let plain = crate::devmnt::tests::connection();
+        let fd = group.alloc(&plain, false).expect("a free slot");
+        dev::write(&usual, 0, format!("{fd}").as_bytes()).expect("it posts");
+        assert!(is_free(fd as u64) && mode("usual") & ninep::DMMOUNT == 0);
 
         dev::write(&post, 0, b"0").expect("it posts");
         assert_eq!(mode("m"), ninep::DMMOUNT | 0o600);
-        for chan in [open("m", ORDWR), open("usual", ORDWR), group.get(0)] {
+        let twice = super::tests::make("twice", OWRITE).expect("it is made");
+        assert_eq!(dev::write(&twice, 0, b"0"), Err(ERR_TWICE));
+        assert_eq!(open("twice", ORDWR).err(), Some(ERR_NOTPOSTED));
+        for chan in [open("m", ORDWR), group.get(0)] {
             let transfer = chan.unwrap().for_process(|| Ok(()));
             assert_eq!(transfer, Err(crate::chan::ERR_CLAIMED));
         }

@@ -44,6 +44,9 @@ pub const ERR_CLOSED: &str = "write on closed pipe";
 /// The number of pipes in the table.
 pub const NPIPES: usize = 32;
 
+/// How many of them only the host's owner can have.
+const KEPT: usize = 4;
+
 /// The names of the two ends.
 const NAMES: [&str; 2] = ["data", "data1"];
 
@@ -378,7 +381,7 @@ impl Dev for Pipes {
 /// there is no memory for a Chan.  Dropping a Chan closes its end, and so does
 /// failing to make it, so both are tried before either error is returned.
 pub fn make() -> crate::Result<(Arc<Chan>, Arc<Chan>)> {
-    let (slot, generation) = PIPES
+    let (slot, generation) = PIPES[..crate::proc::places(NPIPES, KEPT)]
         .iter()
         .enumerate()
         .find_map(|(slot, pipe)| Some((slot, pipe.take()?)))

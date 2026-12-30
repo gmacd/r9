@@ -137,14 +137,17 @@ pub use stop::{
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
 pub use user::{
-    ERR_BADUSER, ERR_SHARED, NOBODY, USER_LEN, User, become_user, host_owner, is_host_owner,
-    set_host_owner, user,
+    ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, host_owner, is_host_owner,
+    places, set_host_owner, user,
 };
 
 include!("../../../lib/syscalls.rs");
 
 /// The number of process table slots.
 pub const NPROC: usize = 64;
+
+/// How many of them only the host's owner can use.
+const NPROC_KEPT: usize = 6;
 
 /// The time slice in ticks: the machine's timer tick counts the ticks the
 /// process then running has used in the CPU's
@@ -577,7 +580,12 @@ impl Table {
     /// The slot of the first free process, or `None` when the table is
     /// full.
     fn free_slot(&self) -> Option<usize> {
-        self.procs.iter().position(|proc| proc.state == State::Free)
+        self.free_slot_in(NPROC)
+    }
+
+    /// The slot of the first free process among the first `places`.
+    fn free_slot_in(&self, places: usize) -> Option<usize> {
+        self.procs[..places].iter().position(|proc| proc.state == State::Free)
     }
 
     /// The slot holding `pid`, or `None` when no live process holds it.
