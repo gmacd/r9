@@ -54,7 +54,8 @@
 //! from the parent's saved register state with the call's return value
 //! zeroed.  An exception from user mode that is not an interrupt ends the
 //! process with a short [`DeathReason`] the machine formats from the trap
-//! frame, and leaves a record in [`crash`].
+//! frame, and leaves a record in [`crash`].  A few such processes are kept with their memory
+//! for a debugger, as [`broken`] says.
 //!
 //! Every process records the pid of its maker, its parent, and a process
 //! that dies leaves its slot in the table as a zombie holding its reason
@@ -67,8 +68,8 @@
 //! ends the sleep it is in, when that can be interrupted.
 //! Every path to user mode calls [`note::before_user`] with interrupts masked:
 //! the return from an interrupt taken from user mode, once the preemption
-//! check is done, the return from a system call, the entry to a new program
-//! in `exec`, and a process's first run.  A marked process therefore
+//! check is done, the return from a system call, which is how an exec enters
+//! its new program too, and a process's first run.  A marked process therefore
 //! finishes the system call it is in, releasing the locks and memory the
 //! call holds, and never runs user code again.  From the mark on, each sleep of
 //! the call that can be interrupted fails, as [`crate::sleep`] says, so the call
@@ -97,17 +98,21 @@ use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 
 mod attach;
+mod broken;
 pub mod crash;
 mod exec;
 mod exit;
 mod fork;
 mod info;
+mod inspect;
 pub mod note;
 mod sched;
+mod stop;
 pub mod text;
 mod times;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
+pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
 pub use exec::{
     ARGS_MAX, Arguments, ERR_CHANGED, ERR_CUT_SHORT, ERR_MANYARGS, Image, Loaded, PAIR_LEN,
     discard_aspace, load_image, load_program, replace_image,
@@ -116,7 +121,15 @@ pub use exit::{Ended, check_interrupted, kill, user_died, user_faulted, wait, wa
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
+pub use inspect::{
+    ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, Files, files, read_memory, registers, segments,
+    text_file,
+};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
+pub use stop::{
+    ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, stop, stop_reason,
+    wait_stopped,
+};
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
 
@@ -246,6 +259,12 @@ pub enum State {
     /// Asleep on a [`Rendez`](crate::sleep::Rendez) or in a timed sleep,
     /// until a wakeup or a timeout makes it ready again.
     Sleeping,
+    /// Kept out of its program for a debugger, as [`stop`](mod@stop) says, until it is started or
+    /// killed.
+    Stopped,
+    /// Ended by a fault, with a reason in its slot, and kept with its memory for a debugger, as
+    /// [`broken`] says.  It never runs again.
+    Broken,
     /// Ended, with a reason in its slot.  The scheduler frees its stack and address space
     /// after switching away from it, never while running on it, and then frees the slot, or
     /// makes it a [`Zombie`](State::Zombie) when the process has a parent.
@@ -312,6 +331,10 @@ pub(crate) struct Proc {
     /// Set by [`kill`] on a process marked to die at its next return to
     /// user mode, where [`note::before_user`] checks the mark.
     dying: bool,
+    /// Its number among those that have become [`Broken`](State::Broken), from 1 on, or 0.
+    broken_number: usize,
+    /// What debuggers want of it, and what it waits for as one.
+    stops: stop::Stops,
     /// What a user process has for notes, until it ends.  A kernel process has none.
     pub(crate) notes: Option<Box<note::Notes>>,
     /// The number of the group of processes that get a note together, or 0 for a
@@ -341,6 +364,9 @@ pub(crate) struct Proc {
     /// The floating-point and vector registers of a user process while another runs.
     fp: FpState,
     stack: Option<KStackHandle>,
+    /// Whether the registers of the program are at the top of `stack` while the process sleeps
+    /// or is stopped: it has been in the program it runs now.
+    has_registers: bool,
     /// The process's own user segments: the view of its user memory without what it
     /// has attached.
     /// A kernel process holds none.
@@ -351,6 +377,9 @@ pub(crate) struct Proc {
     aspace: Option<AddrSpace>,
     /// The hold on the text the process maps, for one that runs a program that was loaded.
     text: Option<text::Hold>,
+    /// The file that program was loaded from, open since the exec, or `None` for a program that
+    /// was loaded from memory.  It goes as `cwd` does.
+    file: Option<Arc<Chan>>,
     /// The shared memory the process maps.
     attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
@@ -403,6 +432,8 @@ impl Proc {
             made_at: 0,
             user_state: None,
             dying: false,
+            broken_number: 0,
+            stops: stop::Stops::NONE,
             notes: None,
             note_group: 0,
             reason: DeathReason::new(),
@@ -413,9 +444,11 @@ impl Proc {
             qnext: 0,
             fp: FpState::new(),
             stack: None,
+            has_registers: false,
             segments: Segments::new(),
             aspace: None,
             text: None,
+            file: None,
             attached: Vec::new(),
             fdg: None,
             cwd: None,
@@ -438,9 +471,15 @@ impl Proc {
         self.dying || self.notes.as_ref().is_some_and(|notes| notes.is_fatal())
     }
 
-    /// Whether the slot holds a process that has not ended.
+    /// Whether the slot holds a process that has not ended, or one that is kept after a fault.
     fn is_live(&self) -> bool {
         !matches!(self.state, State::Free | State::Dead | State::Zombie)
+    }
+
+    /// Be asleep after having been in the program, with no CPU.
+    #[cfg(test)]
+    pub(crate) fn be_still_for_test(&mut self) {
+        (self.state, self.cpu, self.has_registers) = (State::Sleeping, None, true);
     }
 
     /// Make the slot of a process that has ended, and given back what it had, free.
@@ -448,6 +487,9 @@ impl Proc {
         self.pid = 0;
         self.parent = 0;
         self.reason = DeathReason::new();
+        self.has_registers = false;
+        self.broken_number = 0;
+        self.stops = stop::Stops::NONE;
         self.state = State::Free;
     }
 }
@@ -486,6 +528,13 @@ pub(crate) struct Table {
     /// Whether each CPU found the run queue empty when it last looked, and has not been called
     /// since.  One that does not run the scheduler is never marked.
     is_idle: [bool; MAX_CPUS],
+    /// How many [`Broken`](State::Broken) processes are kept at most: none until
+    /// [`set_broken_limit`] says so.
+    broken_limit: usize,
+    /// The number of the next.
+    next_broken: usize,
+    /// How many that were kept have been freed.
+    freed_broken: usize,
 }
 
 impl Table {
@@ -496,6 +545,9 @@ impl Table {
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
             is_idle: [false; MAX_CPUS],
+            broken_limit: 0,
+            next_broken: 1,
+            freed_broken: 0,
         }
     }
 
@@ -746,6 +798,25 @@ pub(crate) fn set_segments_for_test(segments: Segments) {
     });
 }
 
+/// Have the CPU `cpu`, or none, have the process `pid`.
+#[cfg(test)]
+pub(crate) fn set_cpu_for_test(pid: Pid, cpu: Option<usize>) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("it has a slot");
+        table.procs[idx].cpu = cpu;
+    });
+}
+
+/// Have the process `pid` run the program in `file`.
+#[cfg(test)]
+pub(crate) fn set_file_for_test(pid: Pid, file: Arc<Chan>) {
+    let before = with_table(|table| {
+        let idx = table.slot_of(pid).expect("it has a slot");
+        table.procs[idx].file.replace(file)
+    });
+    drop(before);
+}
+
 /// Make a user process that enters at `entry` with the stack pointer `sp`, without text or
 /// arguments, as [`uproc_loaded`] does.
 #[cfg(test)]
@@ -758,7 +829,8 @@ pub(crate) fn uproc(
     fdg: Option<Arc<FdGroup>>,
 ) -> Pid {
     let args = Args::new();
-    let loaded = Loaded { aspace, text: None, segments, entry, sp, argc: 0, argv: 0, args };
+    let loaded =
+        Loaded { aspace, text: None, file: None, segments, entry, sp, argc: 0, argv: 0, args };
     uproc_loaded(name, loaded, fdg)
 }
 
@@ -801,13 +873,14 @@ pub(crate) fn set_text_for_test(text: text::Hold) {
     drop(old);
 }
 
-/// Unmap the text of the running process and let go of it.
+/// Unmap the text of the running process, and let go of it and of its file.
 #[cfg(test)]
-pub(crate) fn end_text_for_test() {
+pub(crate) fn end_program_for_test() {
     let me = up().expect("a process");
-    let text = info::with_live(me, |proc| Ok(proc.text.take())).expect("it lives");
-    let text = text.expect("it has a text");
-    text.unmap(current_aspace().expect("a space"));
+    let program = info::with_live(me, |proc| Ok((proc.text.take(), proc.file.take())));
+    let (text, file) = program.expect("it lives");
+    text.expect("it has a text").unmap(current_aspace().expect("a space"));
+    drop(file);
 }
 
 /// End the process `pid`, which need not run, and do what the scheduler does then: a
@@ -830,6 +903,25 @@ pub(crate) fn kill_for_test(pid: Pid) {
         let idx = table.slot_of(pid).expect("the process lives");
         exit::mark_to_die(table, idx);
     })
+}
+
+/// Have the process `pid` stop, which must have a reason to, after an exec if `is_new`, and no
+/// CPU have it.
+#[cfg(test)]
+pub(crate) fn stop_for_test(pid: Pid, is_new: bool) {
+    let stops = |proc: &mut Proc| {
+        proc.has_registers = !is_new;
+        assert!(stop::is_to_stop(proc), "it goes on");
+        Ok(())
+    };
+    info::with_live(pid, stops).expect("it lives");
+}
+
+/// Have the running process count as one that waits for the process `pid`.
+#[cfg(test)]
+pub(crate) fn wait_for_test(pid: Pid) {
+    let me = up().expect("a process");
+    info::with_live(pid, |proc| Ok(proc.stops.waiter = me)).expect("it lives");
 }
 
 /// Take back a [`kill_for_test`], for a test that goes on as the same process.

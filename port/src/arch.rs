@@ -182,16 +182,19 @@ unsafe extern "Rust" {
         is_uncached: bool,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
+    fn arch_aspace_copy_out(aspace: usize, addr: usize, dst: *mut u8, len: usize) -> bool;
     fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
     fn arch_own_page(addr: usize) -> Owned;
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
     fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize);
+    fn arch_user_start(frame: usize, entry: usize, sp: usize, argc: usize, argv: usize);
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
     fn arch_enter_user_state(handle: usize);
     fn arch_user_sp(frame: usize) -> usize;
+    fn arch_user_registers(stack: usize, registers: *mut UserRegisters);
     fn arch_user_links(context: *const UserContext) -> Links;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
@@ -509,6 +512,12 @@ unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: u
 }
 
 #[cfg(test)]
+unsafe fn arch_aspace_copy_out(aspace: usize, addr: usize, dst: *mut u8, len: usize) -> bool {
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    crate::testspace::read(aspace, addr, unsafe { core::slice::from_raw_parts_mut(dst, len) })
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked {
     let status = splhi();
     let forked = crate::testspace::fork_pages(from, to, at);
@@ -599,6 +608,13 @@ unsafe fn arch_user_sp(frame: usize) -> usize {
     unsafe { (*(frame as *const TestFrame)).sp as usize }
 }
 
+/// Registers that tell the stack and their place, by which a test knows them.
+#[cfg(test)]
+unsafe fn arch_user_registers(stack: usize, registers: *mut UserRegisters) {
+    // SAFETY: the caller's array is writable.
+    unsafe { registers.write(core::array::from_fn(|i| (stack << 8 | i) as u64)) };
+}
+
 #[cfg(test)]
 unsafe fn arch_user_links(context: *const UserContext) -> Links {
     // SAFETY: the context is a frame of a test, or a copy of one.
@@ -662,15 +678,15 @@ pub(crate) fn fp_for_test() -> Option<u64> {
     words.iter().all(|&word| word == words[0]).then_some(words[0])
 }
 
-/// Run `f` when this thread next enters a program with [`enter_user_args`],
+/// Run `f` when this thread next enters a program with [`enter_user_args`] or [`user_start`],
 /// before the unwinding that ends the call there frees anything.
 #[cfg(test)]
 pub fn at_test_entry(f: impl FnOnce() + 'static) {
     TEST_ENTRY.set(Some(std::boxed::Box::new(f)));
 }
 
-/// What a call that enters a program unwinds with in a test, since it does not
-/// return: the arguments of [`enter_user_args`], and whether interrupts were
+/// What a call that enters a program unwinds with in a test, which has no program to go to:
+/// the arguments of [`enter_user_args`] or [`user_start`], and whether interrupts were
 /// masked.  They are enabled for the unwinding, as they are in user mode.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -689,6 +705,12 @@ unsafe fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize
     }
     let entered = TestEntered { entry, sp, argc, argv, masked: TEST_MASKED.replace(false) };
     std::panic::resume_unwind(crate::testalloc::unlimited(|| std::boxed::Box::new(entered)));
+}
+
+#[cfg(test)]
+unsafe fn arch_user_start(_frame: usize, entry: usize, sp: usize, argc: usize, argv: usize) {
+    // SAFETY: in a test this enters nothing.
+    unsafe { arch_enter_user_args(entry, sp, argc, argv) };
 }
 
 /// Mask interrupts, returning their previous state.
@@ -872,6 +894,15 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
+/// Copy what `aspace` has at the user address `addr` into `dst`, or give `false` when the range is
+/// not mapped there.  The space is one that no process runs in meanwhile, on any CPU, and this
+/// leaves loaded what was.  Interrupts are masked for as long as it takes.
+pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed, and the slice names the
+    // bytes this may write for the length of the call.
+    unsafe { arch_aspace_copy_out(aspace.0, addr, dst.as_mut_ptr(), dst.len()) }
+}
+
 /// Map the next pages of `from`, from the address `at` up, in `to` too, which has none
 /// there, but for those of [`aspace_share`].  Those that `from` may write are copied when
 /// either space first writes them, as [`own_page`] says, so each space sees only what it
@@ -934,6 +965,16 @@ pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize)
     unsafe { arch_enter_user_args(entry, sp, argc, argv) };
 }
 
+/// Change `frame`, the machine's handle to the trap frame of the running process's current system
+/// call, so that the return from the call starts a program as [`enter_user_args`] does, once
+/// `argc` has been written as the call's result.  Nothing of the program that made the call is
+/// left in the registers.
+pub fn user_start(frame: usize, entry: usize, sp: usize, argc: usize, argv: usize) {
+    fp_clear();
+    // SAFETY: as for `user_sp`.
+    unsafe { arch_user_start(frame, entry, sp, argc, argv) };
+}
+
 /// Make the saved user state a child of the running process starts from:
 /// the machine's copy of the trap frame the handle `frame` — the
 /// machine's opaque handle to the trap frame of the process's current
@@ -993,6 +1034,21 @@ pub fn user_sp(frame: usize) -> usize {
     // SAFETY: the machine's trap path gave the handle, whose frame it keeps until it
     // returns to user mode.
     unsafe { arch_user_sp(frame) }
+}
+
+/// The registers a debugger sees of a program: x0 to x30, the stack pointer, the program counter
+/// and the processor's state.
+pub type UserRegisters = [u64; 34];
+
+/// The registers that the program of the process with the kernel stack `stack` had when it last
+/// entered the kernel.  The process has been in user mode since its stack was given or its program
+/// loaded, no CPU has it, and none may run it during the call.
+pub fn user_registers(stack: KStackHandle) -> UserRegisters {
+    let mut registers = [0; _];
+    // SAFETY: the slot came from kstack_alloc and has not been released, the caller says that a
+    // trap frame is at its top, and the array is this function's own.
+    unsafe { arch_user_registers(stack.0, &mut registers) };
+    registers
 }
 
 /// Where the program is that the machine's handle `frame` belongs to.

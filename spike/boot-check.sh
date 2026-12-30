@@ -243,6 +243,8 @@ done
 trap - PIPE
 # It may have printed the last line and ended since that was looked for.
 if grep -qF -e "$last" "$log"; then ended=; fi
+# The stack comes after the message of a panic.
+if grep -q "panic" "$log"; then sleep 1; fi
 kill $pid 2>/dev/null
 # One that is stopped or stuck doesn't end by that.
 ticks=0

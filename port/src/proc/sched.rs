@@ -154,7 +154,7 @@ pub(super) fn start_context(idx: usize, stack: KStackHandle) {
 }
 
 impl Table {
-    /// Make the process in the slot `idx`, which is new or was asleep, ready to run, with
+    /// Make the process in the slot `idx`, which is new, was asleep or was stopped, ready to run, with
     /// a whole slice, and have a CPU [look](Table::call_cpu) for it.  While a CPU is still on its
     /// stack no other may pick it, so [`leave`] puts it on the run queue, and that CPU looks next.
     pub(crate) fn make_ready(&mut self, idx: usize) {
@@ -299,7 +299,7 @@ pub fn sched() {
             crate::arch::fp_save(&mut proc.fp);
         }
         mach().clock.settle(&mut proc.times);
-        if proc.state == State::Dead {
+        if matches!(proc.state, State::Dead | State::Broken) {
             proc.times.own.real = proc.age();
         }
         context(idx)
@@ -436,18 +436,39 @@ pub(super) fn pick_next() -> Option<Picked> {
     })
 }
 
-/// What a process that has ended leaves for the scheduler to give back, which takes long and
+/// What the [`Dead`](State::Dead) process `pid` leaves to give back, which takes long and
 /// so is done with no lock held.  A process holds a saved user state only
 /// until its first run, which frees it, so there is one only for a process killed before it ran.
-struct Remains {
+/// Only one that was [kept](broken) has its text still.
+#[must_use]
+pub(super) struct Ending {
+    pid: Pid,
     stack: Option<KStackHandle>,
     aspace: Option<AddrSpace>,
+    text: Option<text::Hold>,
     user_state: Option<usize>,
 }
 
-impl Remains {
-    fn give_back(self) {
+/// Take what the [`Dead`](State::Dead) process `proc` leaves, which no CPU has any more.
+pub(super) fn take_remains(proc: &mut Proc) -> Ending {
+    debug_assert!(proc.state == State::Dead && proc.cpu.is_none());
+    Ending {
+        pid: proc.pid,
+        stack: proc.stack.take(),
+        aspace: proc.aspace.take(),
+        text: proc.text.take(),
+        user_state: proc.user_state.take(),
+    }
+}
+
+impl Ending {
+    /// Give all back, and then [`announce`] the end of the process.  No user space is loaded
+    /// after this.
+    pub(super) fn finish(self) {
         if let Some(aspace) = self.aspace {
+            if let Some(text) = self.text {
+                text.unmap(aspace);
+            }
             aspace_free(aspace);
         }
         if let Some(stack) = self.stack {
@@ -456,33 +477,49 @@ impl Remains {
         if let Some(state) = self.user_state {
             fork_state_free(state);
         }
+        announce(self.pid);
     }
 }
 
 /// Let go of the process `pid`, which has switched away from this CPU and whose space is not
 /// loaded here any more.  One that is ready by now goes on the run queue, where any CPU
-/// may pick it, and one that sleeps goes there when it is woken.  So the scheduler does
-/// not look at either again.  Of one that has ended this returns what is left.
+/// may pick it, and one that sleeps or is stopped goes there when it is woken or started.  So the scheduler does
+/// not look at either again.  Of one that has ended this returns what is left.  One that is
+/// [kept](broken) is told to its parent, and when it is one too many this returns what is left of
+/// the oldest.
 ///
 /// This calls no CPU for the one it queues, since this one looks at the queue next.
-fn leave(pid: Pid) -> Option<Remains> {
+fn leave(pid: Pid) -> Option<Ending> {
     TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("scheduler: process missing");
         let proc = &mut table.procs[idx];
         proc.cpu = None;
         match proc.state {
             State::Ready => table.runq.push(pid, proc.place),
-            State::Dead => {
-                return Some(Remains {
-                    stack: proc.stack.take(),
-                    aspace: proc.aspace.take(),
-                    user_state: proc.user_state.take(),
-                });
+            State::Dead => return Some(take_remains(proc)),
+            State::Broken => {
+                let parent = proc.parent;
+                stop::tell_if_still(table, idx);
+                wake_parent(table, parent);
+                return broken::end_excess(table, table.broken_limit);
             }
-            _ => debug_assert!(proc.state == State::Sleeping),
+            State::Sleeping | State::Stopped => stop::tell_if_still(table, idx),
+            _ => debug_assert!(false, "a process left its CPU as it was"),
         }
         None
     })
+}
+
+/// Wake the process `parent`, if there is one, when it waits for a child to end.
+fn wake_parent(table: &mut Table, parent: Pid) {
+    if parent == 0 {
+        return;
+    }
+    let parent = table.slot_of(parent).expect("scheduler: a parent has a slot");
+    let sleeper = table.procs[parent].wait_rendez.take_sleeper();
+    if sleeper != 0 {
+        crate::sleep::wake_process(table, sleeper);
+    }
 }
 
 /// Announce the end of the [`Dead`](State::Dead) process `pid`, which has given back all it
@@ -494,30 +531,26 @@ fn announce(pid: Pid) {
         let idx = table.slot_of(pid).expect("scheduler: dead process missing");
         let proc = &mut table.procs[idx];
         debug_assert!(proc.state == State::Dead);
+        table.freed_broken += usize::from(proc.broken_number != 0);
         let parent = proc.parent;
         if parent == 0 {
             proc.vacate();
             return;
         }
         proc.state = State::Zombie;
-        let parent = table.slot_of(parent).expect("scheduler: a parent has a slot");
-        let sleeper = table.procs[parent].wait_rendez.take_sleeper();
-        if sleeper != 0 {
-            crate::sleep::wake_process(table, sleeper);
-        }
+        wake_parent(table, parent);
     });
 }
 
 /// Do what follows the switch back from the process `pid` to this CPU's scheduler: unload
-/// its address space, [`leave`] it, restore the interrupt state `status`, and when it has
-/// ended give back what it had and then [`announce`] its end.
+/// its address space, [`leave`] it, restore the interrupt state `status`, and
+/// [finish](Ending::finish) one that has ended.
 pub(super) fn after_switch(pid: Pid, status: IntrStatus) {
     aspace_kernel();
-    let remains = leave(pid);
+    let ending = leave(pid);
     crate::arch::splx(status);
-    if let Some(remains) = remains {
-        remains.give_back();
-        announce(pid);
+    if let Some(ending) = ending {
+        ending.finish();
     }
 }
 

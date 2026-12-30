@@ -159,7 +159,7 @@ use alloc::sync::Arc;
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
 use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED,
-    Text,
+    Lines, Text,
 };
 use crate::mcslock::IrqLock;
 use crate::once::Once;
@@ -319,28 +319,6 @@ fn changes_pipe() -> Option<Pipe> {
     Pipe::new(1, true)
 }
 
-/// Puts lines after one another into the part of a file that a read is for.
-struct Lines<'a> {
-    offset: u64,
-    buf: &'a mut [u8],
-
-    /// The bytes of the file before the next line, and those that are in `buf`.
-    before: u64,
-    done: usize,
-}
-
-impl<'a> Lines<'a> {
-    fn new(offset: u64, buf: &'a mut [u8]) -> Self {
-        Self { offset, buf, before: 0, done: 0 }
-    }
-
-    fn add(&mut self, line: Text<LINE_MAX>) {
-        let skip = self.offset.saturating_add(self.done as u64).saturating_sub(self.before);
-        self.done += line.read_at(skip, &mut self.buf[self.done..]);
-        self.before += line.as_bytes().len() as u64;
-    }
-}
-
 /// What the first line of an endpoint's `ctl` has.
 struct Line<'a> {
     phase: &'a str,
@@ -426,7 +404,10 @@ impl Root {
     fn add_ports(&self, hub: u32, lines: &mut Lines<'_>) {
         for DeviceInfo { number, socket, .. } in self.devices() {
             if self.number_of(socket) == hub {
-                lines.add(Text::format(format_args!("port {} device {number}\n", socket.port)));
+                lines.add(Text::<LINE_MAX>::format(format_args!(
+                    "port {} device {number}\n",
+                    socket.port
+                )));
             }
         }
     }
@@ -464,7 +445,7 @@ impl Root {
             }
         }
         let Usage { devices, open_endpoints, max_devices, max_open_endpoints } = self.bus.usage();
-        lines.add(Text::format(format_args!(
+        lines.add(Text::<LINE_MAX>::format(format_args!(
             "usage {} devices {devices} of {max_devices} endpoints {open_endpoints} of {max_open_endpoints}\n",
             self.number
         )));
@@ -475,7 +456,7 @@ impl Root {
         lines.add(self.line(pipe).text(format_args!("")));
         let ports = self.bus.ports();
         lines.add(match self.bus.failure() {
-            Some(failure) => Text::format(format_args!("{failure}\n")),
+            Some(failure) => Text::<LINE_MAX>::format(format_args!("{failure}\n")),
             None => Text::format(format_args!("root hub with {ports} ports\n")),
         });
         self.add_ports(self.number, lines);
@@ -714,7 +695,7 @@ impl Usb {
         lines.add(root.device_line(&device, pipe, &info).text(format_args!("")));
         let (text, len) = root.bus.info(number).ok_or(ERR_DETACHED)?;
         let text = core::str::from_utf8(&text[..len]).unwrap_or("");
-        lines.add(Text::format(format_args!("{text}\n")));
+        lines.add(Text::<LINE_MAX>::format(format_args!("{text}\n")));
         root.add_ports(number, lines);
         Ok(())
     }
@@ -821,12 +802,12 @@ impl Dev for Usb {
             File::UsbCtl => {
                 let mut lines = Lines::new(offset, buf);
                 self.roots().for_each(|root| root.add_all(&mut lines));
-                Ok(lines.done)
+                Ok(lines.len())
             }
             File::Ctl(number, pipe) => {
                 let mut lines = Lines::new(offset, buf);
                 self.read_ctl(number, pipe, &mut lines)?;
-                Ok(lines.done)
+                Ok(lines.len())
             }
             File::Data(..) if buf.is_empty() => Ok(0),
             File::Data(number, pipe) => {

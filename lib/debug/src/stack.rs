@@ -41,36 +41,54 @@ pub fn write_stack(
         }
     };
     let mut lines = Lines { out, names, follows_call };
-    lines.chain(&crash.own)?;
+    lines.chain(crash.own.pc, crash.own.lr, crash.own.returns())?;
     if let Some(chain) = &crash.interrupted {
         writeln!(lines.out, "  in a note handler, which interrupted")?;
-        lines.chain(chain)?;
+        lines.chain(chain.pc, chain.lr, chain.returns())?;
     }
     Ok(())
 }
 
-/// What the lines of the functions are made with.
-struct Lines<'a, W, F> {
+/// Writes a line for each function of a stack, as [`write_stack`] says.
+pub struct Lines<'a, W: ?Sized, F> {
     out: &'a mut W,
     names: Option<&'a Names<'a>>,
     follows_call: F,
 }
 
-impl<W: Write, F: FnMut(u64) -> bool> Lines<'_, W, F> {
-    fn chain(&mut self, chain: &Chain) -> fmt::Result {
-        self.line(chain.pc, Some(chain.pc), "")?;
-        let is_told = chain.returns().next() == Some(chain.lr) || self.is_in_one(chain);
-        if chain.lr != 0 && !is_told {
-            self.returned_to(chain.lr, " perhaps")?;
+impl<'a, W: Write + ?Sized, F: FnMut(u64) -> bool> Lines<'a, W, F> {
+    /// Write to `out`, by `names` if there are any.  `follows_call` is as [`write_stack`] has it.
+    pub fn new(out: &'a mut W, names: Option<&'a Names<'a>>, follows_call: F) -> Self {
+        Lines { out, names, follows_call }
+    }
+
+    /// Where the lines go.
+    pub fn out(&mut self) -> &mut W {
+        self.out
+    }
+
+    /// Write the stack that leads to `pc`, where the link register was `lr`, by its return
+    /// addresses, the newest first.
+    pub fn chain(&mut self, pc: u64, lr: u64, returns: impl Iterator<Item = u64>) -> fmt::Result {
+        self.line(pc, Some(pc), "")?;
+        let mut returns = returns.peekable();
+        let is_told = returns.peek() == Some(&lr) || self.is_in_one(pc, lr);
+        if lr != 0 && !is_told {
+            self.returned_to(lr, " perhaps")?;
         }
-        chain.returns().try_for_each(|address| self.returned_to(address, ""))
+        self.returns(returns)
+    }
+
+    /// Write the lines of return addresses alone.
+    pub fn returns(&mut self, mut returns: impl Iterator<Item = u64>) -> fmt::Result {
+        returns.try_for_each(|address| self.returned_to(address, ""))
     }
 
     /// Whether the link register leads into the function that the pc is in.
-    fn is_in_one(&self, chain: &Chain) -> bool {
+    fn is_in_one(&self, pc: u64, lr: u64) -> bool {
         let find = |address| self.names?.find(address);
-        let caller = chain.lr.checked_sub(CALL_LEN).and_then(find);
-        caller.is_some() && caller == find(chain.pc)
+        let caller = lr.checked_sub(CALL_LEN).and_then(find);
+        caller.is_some() && caller == find(pc)
     }
 
     /// Write the line of a return address.

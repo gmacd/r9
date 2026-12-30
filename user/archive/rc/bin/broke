@@ -1,0 +1,3 @@
+#!/bin/rc
+# broke: print the commands that end the processes that are kept after a fault.  broke | rc does it.
+ps | awk '$4 == "Broken" { print "@ echo kill >/proc/" $1 "/ctl" }'

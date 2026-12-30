@@ -1,6 +1,6 @@
 //! What a CPU does that can't go on, after a panic or a trap that nothing handles: stop the
-//! other CPUs, print why, stop the devices that would go on by themselves, and wait for the
-//! reset keys.
+//! other CPUs, print why, stop the devices that would go on by themselves, print the stack, and
+//! wait for the reset keys.
 //!
 //! The first CPU to come here prints.  Any other stops without a word, though it may hold
 //! locks.  A CPU that comes here twice has failed while it did all this.  It prints why that
@@ -31,7 +31,9 @@ use port::arch::{cpu_id, splhi};
 use port::mach::MAX_CPUS;
 use port::println;
 
-use crate::{devcons, gic, timer};
+#[cfg(not(test))]
+use crate::stack;
+use crate::{devcons, gic, stack::Place, timer};
 
 /// How long the CPU that prints waits for the others to stop, and then for the console: longer
 /// than a line takes to print, or most of what is done with interrupts masked.
@@ -122,8 +124,9 @@ pub fn stop_after_panic() {
     }
 }
 
-/// End the kernel, for the reason `message`, as the module says.
-pub fn die(message: fmt::Arguments<'_>) -> ! {
+/// End the kernel, for the reason `message`, as the module says, and print the stack that leads to
+/// `place`, or here if there is none.
+pub fn die(message: fmt::Arguments<'_>, place: Option<Place>) -> ! {
     splhi();
     match FATAL.claim() {
         Claim::First => {
@@ -134,6 +137,7 @@ pub fn die(message: fmt::Arguments<'_>) -> ! {
             port::devcons::seize(wait);
             println!("{message}");
             stop_devices();
+            print_stack(place);
             devcons::wait_for_reset()
         }
         Claim::Again => {
@@ -144,6 +148,16 @@ pub fn die(message: fmt::Arguments<'_>) -> ! {
         Claim::Stop => stop(),
     }
 }
+
+/// Print the stack that leads to `place`, or here.
+#[cfg(not(test))]
+fn print_stack(place: Option<Place>) {
+    place.map_or_else(stack::print_from_here, stack::print);
+}
+
+/// The host has no kernel stack.
+#[cfg(test)]
+fn print_stack(_place: Option<Place>) {}
 
 /// Stop the devices that would go on using memory or making sound.  This takes no lock, and
 /// allocates nothing.

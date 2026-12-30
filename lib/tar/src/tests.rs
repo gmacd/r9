@@ -364,6 +364,21 @@ fn damage_is_passed_over_when_asked() {
     let mut damaged = holes;
     damaged[0] = b'q';
     assert_eq!(names(&damaged), ("b c".into(), true), "zeros in a damaged file");
+    for extra in [special(b'x', b"8 path=q\n"), special(b'L', b"q\0")] {
+        let lost = [&bad[..512], &extra, &[0; 512], &good].concat();
+        assert_eq!(names(&lost), ("a b".into(), true), "the name of a lost header went on");
+        let unended = [&good[..], &bad[..512]].concat();
+        assert_eq!(names(&unended).1, false, "the end came before the damage");
+    }
+    let mut again = [&bad[..512], &[0; 512], &good[..1024]].concat();
+    let mut reader = Reader::new(Bytes { bytes: &again, piece: 512, can_skip: false }, true);
+    while reader.next_member().expect("the rest").is_some() {}
+    assert!(!reader.has_end(), "the end was before a good member");
+    again.truncate(1024);
+    again.extend(&bad[..512]);
+    let mut reader = Reader::new(Bytes { bytes: &again, piece: 512, can_skip: false }, true);
+    while reader.next_member().expect("the rest").is_some() {}
+    assert!(!reader.has_end(), "the end was before more damage");
     let mut last = Reader::new(Bytes { bytes: &bad[..512], piece: 512, can_skip: false }, true);
     assert_eq!((last.next_member(), last.has_end()), (Ok(None), false));
     let ended = [&bad[..512], &[0; 1024]].concat();

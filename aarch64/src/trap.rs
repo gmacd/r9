@@ -2,8 +2,10 @@ use core::arch::asm;
 #[cfg(not(test))]
 use core::cell::SyncUnsafeCell;
 use core::fmt;
+use core::mem::offset_of;
 
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
+use crate::stack::Place;
 use crate::{fatal, gic};
 use port::arch::Owned;
 use port::mach::MAX_CPUS;
@@ -38,7 +40,9 @@ mod entry {
 
     use port::mach::Mach;
 
-    use super::{EMERGENCY_STACK_SIZE, EMERGENCY_STACKS, TrapFrame, stack_overflow, trap_unsafe};
+    use super::{
+        EMERGENCY_STACK_SIZE, EMERGENCY_STACKS, RECORD, TrapFrame, stack_overflow, trap_unsafe,
+    };
 
     /// The exception vector table for exceptions taken to EL1: 16 entries of
     /// 128 bytes (Arm ARM DDI 0487 M.d, D1.4.1.6).  Each entry makes room for
@@ -86,6 +90,8 @@ mod entry {
         add x1, x1, :lo12:{stacks}
         add x0, x1, x0, lsl #{stack_shift}
         mov sp, x0
+        mov x0, x29
+        mov x1, x30
         b {stack_overflow}
         "#,
             frame_size = const size_of::<TrapFrame>(),
@@ -102,7 +108,7 @@ mod entry {
     /// frame and return from the exception.  On entry SP points to the frame,
     /// x0 and x1 are saved in it, and x1 holds the vector index.
     #[unsafe(naked)]
-    unsafe extern "C" fn trap_entry() {
+    pub(super) unsafe extern "C" fn trap_entry() {
         naked_asm!(
             r#"
         stp x2, x3, [sp, #{x2}]
@@ -135,9 +141,17 @@ mod entry {
         mrs x3, far_el1
         stp x2, x3, [sp, #{esr_el1}]
 
-        // trap_unsafe(frame, vector)
+        // trap_unsafe(frame, vector), and x29 and x30 in the frame are a frame record
         mov x0, sp
+        add x29, sp, #{x29}
         bl {trap_unsafe}
+    1:
+        .pushsection .rodata.trap_return, "a"
+        .balign 8
+        .globl trap_return
+    trap_return:
+        .quad 1b
+        .popsection
 
         ldp x2, x3, [sp, #{elr_el1}]
         msr elr_el1, x2
@@ -183,6 +197,7 @@ mod entry {
             x24 = const offset_of!(TrapFrame, x24),
             x26 = const offset_of!(TrapFrame, x26),
             x28 = const offset_of!(TrapFrame, x28),
+            x29 = const RECORD,
             x30 = const offset_of!(TrapFrame, x30),
             sp_el0 = const offset_of!(TrapFrame, sp_el0),
             elr_el1 = const offset_of!(TrapFrame, elr_el1),
@@ -194,12 +209,56 @@ mod entry {
 
 /// Called from the exception vector entry when the entry test finds SP out
 /// of a kernel stack: SP has been switched to this CPU's [`EmergencyStack`], and this
-/// panics with a message that names the overflow.  The panic handler prints
-/// it and halts.
+/// ends the kernel with a message that names the overflow and the stack that did, whose x29 and x30
+/// these are.
 #[cfg(not(test))]
-fn stack_overflow() -> ! {
-    panic!("kernel stack overflow")
+extern "C" fn stack_overflow(fp: u64, lr: u64) -> ! {
+    let pc: u64;
+    // SAFETY: this reads where the exception came from.
+    unsafe { asm!("mrs {}, elr_el1", out(reg) pc, options(nomem, nostack, preserves_flags)) };
+    fatal::die(format_args!("panic: kernel stack overflow\n"), Some(Place { pc, lr, fp }))
 }
+
+/// Where the addresses of the emergency stacks are.
+#[cfg(not(test))]
+pub fn emergency_stacks() -> core::ops::Range<usize> {
+    let start = EMERGENCY_STACKS.get().addr();
+    start..start + MAX_CPUS * EMERGENCY_STACK_SIZE
+}
+
+/// Where the record of what was interrupted is in a [`TrapFrame`]: its x29 and x30.
+const RECORD: usize = offset_of!(TrapFrame, x29);
+const _: () = assert!(offset_of!(TrapFrame, x30) == RECORD + 8);
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    /// The address behind the call in `trap_entry`, which puts it here.
+    safe static trap_return: u64;
+}
+
+/// Whether `address` is where [`trap_unsafe`] returns to.
+#[cfg(not(test))]
+pub fn is_from_trap(address: u64) -> bool {
+    address == trap_return
+}
+
+/// Where the kernel was when it took an exception, or `None` if a program did.  `read` reads a word
+/// of the [`TrapFrame`], by how far it is from the frame's record.
+#[cfg(not(test))]
+pub fn interrupted(read: impl Fn(i64) -> Option<u64>) -> Option<Place> {
+    let read = |offset: usize| read(offset as i64 - RECORD as i64);
+    let is_kernel = read(offset_of!(TrapFrame, spsr_el1))? & SPSR_MODE != 0;
+    let [pc, lr, fp] = [
+        read(offset_of!(TrapFrame, elr_el1))?,
+        read(offset_of!(TrapFrame, x30))?,
+        read(offset_of!(TrapFrame, x29))?,
+    ];
+    is_kernel.then_some(Place { pc, lr, fp })
+}
+
+/// The bits of SPSR_EL1 that are 0 for an exception from user mode in AArch64.
+#[cfg(not(test))]
+const SPSR_MODE: u64 = 0x1f;
 
 /// IRQ mask bit in DAIF.
 #[cfg(not(test))]
@@ -443,7 +502,7 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// the handle a call that makes a child of the running process builds the
 /// child's saved state from — and the result written back to x0, a write
 /// from EL0 to a page that is to be copied first is made again once
-/// [`port::arch::own_page`] has done that, with interrupts masked all the while, and any
+/// [`port::proc::own_page`] has done that, with interrupts masked unless memory is short, and any
 /// other synchronous exception from EL0 ends the process with a short
 /// reason.  An IRQ from EL0 that finds the process killed ends it after the
 /// preemption check, so a process killed while it was switched out there
@@ -491,7 +550,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             return;
         }
         let owned = if is_write_to_read_only(&frame.esr_el1) {
-            port::arch::own_page(frame.far_el1 as usize)
+            port::proc::own_page(frame.far_el1 as usize)
         } else {
             Owned::NotWritable
         };
@@ -503,7 +562,9 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     }
 
     let (kind, source) = (KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
-    fatal::die(format_args!("{frame:#?}\npanic: Unhandled {kind} from {source}\n"));
+    let place = Place { pc: frame.elr_el1, lr: frame.x30, fp: frame.x29 };
+    let place = (!from_el0).then_some(place);
+    fatal::die(format_args!("{frame:#?}\npanic: Unhandled {kind} from {source}\n"), place);
 }
 
 /// Unmask IRQs.
@@ -604,7 +665,7 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
 /// at EL1.  Every other return to user mode goes through the trap path's
 /// epilogue, which restores the stack to the depth the exception was taken
 /// at; this `eret` bypasses that epilogue, so without the reset the stack
-/// would stay where the deepest call of the exec path left it, and the new
+/// would stay where the calls of the process's first run left it, and the
 /// program's first exception — taken on it, with its frame and the trap
 /// path's chain below it — would run into the guard under the stack.
 #[cfg(not(test))]
@@ -792,6 +853,11 @@ pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
 /// call — an EL0 mode with interrupts unmasked, since user mode cannot
 /// mask them — so user mode starts with them enabled.
 ///
+/// The kernel stack is reset to the top of its slot, as [`arch_enter_user_args`] resets it, so that
+/// the frame of the program's next entry is at the top, where [`arch_user_registers`] reads it.
+/// The frame that is loaded here is below that by then, and nothing writes the stack before the
+/// `eret`.
+///
 /// # Safety
 /// `frame` must name a readable trap frame for the length of the call.
 #[cfg(not(test))]
@@ -799,6 +865,10 @@ pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
 unsafe extern "C" fn enter_user_frame(_frame: *const TrapFrame) {
     core::arch::naked_asm!(
         "msr DAIFSet, #2",
+        "mov x1, sp",
+        "orr x1, x1, #{in_slot}",
+        "add x1, x1, #1",
+        "mov sp, x1",
         "ldr x1, [x0, #{o_sp_el0}]",
         "msr sp_el0, x1",
         "ldr x1, [x0, #{o_tpidr}]",
@@ -824,6 +894,7 @@ unsafe extern "C" fn enter_user_frame(_frame: *const TrapFrame) {
         "ldr x30, [x0, #{o_x30}]",
         "ldp x0, x1, [x0]",
         "eret",
+        in_slot = const crate::kstack::SLOT_SIZE - 1,
         o_sp_el0 = const core::mem::offset_of!(TrapFrame, sp_el0),
         o_tpidr = const core::mem::offset_of!(TrapFrame, tpidr_el0),
         o_elr = const core::mem::offset_of!(TrapFrame, elr_el1),
@@ -860,6 +931,33 @@ pub unsafe extern "Rust" fn arch_user_sp(frame: usize) -> usize {
     unsafe { (*(frame as *const TrapFrame)).sp_el0 as usize }
 }
 
+/// The registers that a debugger sees of `frame`.
+fn registers_of(frame: &TrapFrame) -> port::arch::UserRegisters {
+    let general = frame as *const TrapFrame as *const [u64; 31];
+    let mut registers = [0; 34];
+    // SAFETY: x0 to x30 are the first 31 words of a frame.
+    registers[..31].copy_from_slice(unsafe { &*general });
+    registers[31..].copy_from_slice(&[frame.sp_el0, frame.elr_el1, frame.spsr_el1]);
+    registers
+}
+
+/// Write the user registers in the trap frame at the top of the kernel stack `stack` to
+/// `registers`.
+///
+/// # Safety
+/// The process with the stack has entered the kernel from user mode, and does not run during the
+/// call.  `registers` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_registers(
+    stack: usize,
+    registers: *mut port::arch::UserRegisters,
+) {
+    let frame = crate::kstack::slot_top(stack) - size_of::<TrapFrame>();
+    // SAFETY: as the function's safety comment says: every way to user mode leaves the stack
+    // pointer at the top of the stack, so the frame of the next entry is right below it.
+    unsafe { registers.write(registers_of(&*(frame as *const TrapFrame))) };
+}
+
 /// The registers in `context` from which the program's stack is walked.
 ///
 /// # Safety
@@ -892,16 +990,39 @@ pub unsafe extern "Rust" fn arch_note_enter(
     // SAFETY: as the function's safety comment says, and a context has the room and
     // the alignment of a frame.
     unsafe {
-        let frame = frame as *mut TrapFrame;
+        let frame = &mut *(frame as *mut TrapFrame);
         kept.cast::<TrapFrame>().write(*frame);
-        let regs = frame.cast::<u64>();
-        regs.write_bytes(0, core::mem::offset_of!(TrapFrame, sp) / size_of::<u64>());
-        (*frame).x0 = sp as u64;
-        (*frame).x1 = len as u64;
-        (*frame).sp_el0 = sp as u64;
-        (*frame).elr_el1 = handler as u64;
-        (*frame).spsr_el1 = 0;
+        start_at(frame, handler, sp, [sp, len]);
     }
+}
+
+/// Change `frame` so that the exception return goes to `pc` at EL0, with every interrupt unmasked,
+/// the stack pointer `sp`, the arguments `args`, and every other general register zero.
+fn start_at(frame: &mut TrapFrame, pc: usize, sp: usize, args: [usize; 2]) {
+    let general = frame as *mut TrapFrame as *mut [u64; 31];
+    // SAFETY: x0 to x30 are the first 31 words of a frame.
+    unsafe { *general = [0; 31] };
+    [frame.x0, frame.x1] = args.map(|arg| arg as u64);
+    (frame.sp_el0, frame.elr_el1, frame.spsr_el1) = (sp as u64, pc as u64, 0);
+}
+
+/// Change `frame` so that the exception return starts the program at `entry` as
+/// [`arch_enter_user_args`] does.
+///
+/// # Safety
+/// As for [`arch_user_sp`].
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_start(
+    frame: usize,
+    entry: usize,
+    sp: usize,
+    argc: usize,
+    argv: usize,
+) {
+    // SAFETY: as the function's safety comment says.
+    let frame = unsafe { &mut *(frame as *mut TrapFrame) };
+    start_at(frame, entry, sp, [argc, argv]);
+    frame.tpidr_el0 = 0;
 }
 
 /// Copy `kept` back to `frame`, and return its x0, which the return of a system call
@@ -1014,6 +1135,29 @@ mod tests {
         assert_eq!(end(Owned::NotWritable).as_deref(), Some(refused));
         let no_memory = "fault: out of memory for a write at 0x5000 pc 0x1000";
         assert_eq!(end(Owned::NoMemory).as_deref(), Some(no_memory));
+    }
+
+    /// A debugger sees x0 to x30, then the stack pointer of the program and not the kernel's, and
+    /// where and in what state it was.
+    #[test]
+    fn the_registers_of_a_frame_are_in_order() {
+        let words = numbered();
+        // SAFETY: a frame is words, and any value is one of them.
+        let frame: TrapFrame = unsafe { core::mem::transmute(words) };
+        let registers = registers_of(&frame);
+        assert_eq!(registers[..31], words[..31]);
+        assert_eq!(registers[31..], [frame.sp_el0, frame.elr_el1, frame.spsr_el1]);
+    }
+
+    /// A new program has its arguments and nothing of the one that was there before.
+    #[test]
+    fn a_program_starts_clean() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        port::arch::user_start(&raw mut frame as usize, 0x1_2340, 0x7_0000, 3, 0x7_0010);
+        let registers = registers_of(&frame);
+        assert_eq!((registers[0], registers[1], &registers[2..31]), (3, 0x7_0010, &[0; 29][..]));
+        assert_eq!((registers[31..].to_vec(), frame.tpidr_el0), (vec![0x7_0000, 0x1_2340, 0], 0));
     }
 
     /// A `brk` is a panic with one number only, whatever else the syndrome holds.

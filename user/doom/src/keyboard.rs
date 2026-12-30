@@ -118,9 +118,8 @@ fn on_note(note: &str) -> bool {
     true
 }
 
-/// Read the keyboard for as long as it can be read and the process `first` is there.
+/// Read the keyboard for as long as it can be read and the process `first` runs.
 fn read(queue: &Queue, first: u64) -> ! {
-    let first = format!("/proc/{first}");
     if libr9::on_note(on_note) {
         libr9::alarm(LOOK_MS);
     }
@@ -130,7 +129,7 @@ fn read(queue: &Queue, first: u64) -> ! {
         loop {
             let len = match keyboard.read(&mut messages) {
                 Err(err) if err == "interrupted" => {
-                    if libr9::path_stat(&first).is_err() {
+                    if libr9::has_ended(first) {
                         end(queue.game.load(Ordering::Acquire));
                         libr9::exits("");
                     }

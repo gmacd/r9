@@ -1,0 +1,588 @@
+//! Stops for a debugger: a process is kept out of its program until it is started again.
+//!
+//! A process stops itself, in [`note::before_user`], the one place that every way to user mode
+//! goes through.  So it is in no call and holds no lock, and the registers of its program are at
+//! the top of its kernel stack.  It stops there for one of these reasons, in this order, and a
+//! kill goes before them all:
+//!
+//! - [`stop`] asked for it.  The stop uses that up.
+//! - It [hangs](set_hang) after an exec, and the program it is about to enter is new.
+//! - A note is due and somebody waits for a stop.  The note is delivered once the process is
+//!   started, and only the next one stops it again.
+//!
+//! A stop does not end a sleep, so that a debugger changes nothing that it looks at.  The process
+//! stops when its call is done.  But one that is asleep when a stop was asked for is as *still* as
+//! one that has stopped, since it runs no instruction of its program before it stops, so a wait
+//! for a stop is over then too.  A process is still only once no CPU has it.  One that is kept
+//! [after a fault](super::broken) is still for good, and is not to be started.
+//!
+//! One process at a time waits for another, whose slot has its pid.  What becomes of the wait is
+//! put into the slot of the one that waits, in the hold of the table lock in which it happens: the
+//! process is still, it has ended, or somebody has started it.  So the wait does not depend on what
+//! the process does after that.  A wait that is interrupted leaves what was asked for as it is.
+
+use super::note::Note;
+use super::*;
+use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
+
+/// The error string for a message that only a stopped process takes, and for a wait that ends as
+/// somebody else starts the process.
+pub const ERR_NOT_STOPPED: &str = "process not stopped";
+
+/// The error string for a second wait for the same process.
+pub const ERR_IN_USE: &str = "in use";
+
+/// Why a process is stopped.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Why {
+    Asked,
+    Exec,
+    Note,
+}
+
+/// What is wanted of a process by those that debug it, and what it waits for as one of them.
+#[derive(Clone, Copy)]
+pub(super) struct Stops {
+    /// Whether it is to stop at its next way to user mode.
+    is_asked: bool,
+    /// Whether it stops after each exec.
+    hangs: bool,
+    /// Why it stopped last.
+    why: Why,
+    /// Whether the note that it stopped for is to be delivered without another stop.
+    pub(super) passes_note: bool,
+    /// The process that waits for this one to be still, or 0.
+    pub(super) waiter: Pid,
+    /// What became of the wait of this process for another, which takes it as it returns.
+    told: Option<crate::Result<()>>,
+}
+
+impl Stops {
+    /// Forget that the process is to stop.
+    pub(super) fn take_back(&mut self) {
+        self.is_asked = false;
+    }
+
+    pub(super) const NONE: Stops = Stops {
+        is_asked: false,
+        hangs: false,
+        why: Why::Asked,
+        passes_note: false,
+        waiter: 0,
+        told: None,
+    };
+
+    /// Those of a child of a fork.
+    pub(super) fn inherited(&self) -> Stops {
+        Stops { hangs: self.hangs, ..Stops::NONE }
+    }
+}
+
+/// Why a process is stopped or will be, as a debugger is told.
+#[derive(Clone, Copy)]
+pub enum Reason {
+    /// It was asked to stop and has not yet.
+    Pending,
+    Asked,
+    Exec,
+    Note(Note),
+    /// A fault ended it, and it is kept.
+    Broken(DeathReason),
+}
+
+/// Whether the running process `proc`, on its way to user mode with a frame, stops now.  If so it
+/// is marked as stopped, and the caller switches away.
+pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
+    let is_note_due = proc.notes.as_ref().is_some_and(|notes| notes.is_due());
+    let stops = &mut proc.stops;
+    stops.why = if core::mem::take(&mut stops.is_asked) {
+        Why::Asked
+    } else if stops.hangs && !proc.has_registers {
+        Why::Exec
+    } else if is_note_due && stops.waiter != 0 && !stops.passes_note {
+        Why::Note
+    } else {
+        return false;
+    };
+    proc.has_registers = true;
+    proc.state = State::Stopped;
+    true
+}
+
+/// Whether `proc` runs no instruction of its program until it is started, and no CPU has it.
+fn is_still(proc: &Proc) -> bool {
+    let is_out = match proc.state {
+        State::Stopped | State::Broken => true,
+        State::Sleeping => proc.stops.is_asked,
+        _ => false,
+    };
+    is_out && proc.cpu.is_none()
+}
+
+/// End the wait for the process in the slot `idx`, if there is one, with `result`.
+pub(super) fn tell(table: &mut Table, idx: usize, result: crate::Result<()>) {
+    let waiter = core::mem::take(&mut table.procs[idx].stops.waiter);
+    if waiter != 0
+        && let Some(waiting) = table.slot_of(waiter)
+    {
+        table.procs[waiting].stops.told = Some(result);
+        crate::sleep::wake_process(table, waiter);
+    }
+}
+
+/// End the wait for the process in the slot `idx`, which its CPU has just let go of, when it is
+/// still.
+pub(super) fn tell_if_still(table: &mut Table, idx: usize) {
+    if is_still(&table.procs[idx]) {
+        tell(table, idx, Ok(()));
+    }
+}
+
+/// The slot of the live process `pid`, which must not be the kernel's.
+fn user_slot(table: &Table, pid: Pid) -> crate::Result<usize> {
+    let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
+    let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
+    if table.procs[idx].aspace.is_some() { Ok(idx) } else { Err(ERR_PERM) }
+}
+
+/// Have the process in the slot `idx`, which must be stopped, go on.
+fn go_on(table: &mut Table, idx: usize) -> crate::Result<()> {
+    let proc = &mut table.procs[idx];
+    if proc.state != State::Stopped {
+        return Err(ERR_NOT_STOPPED);
+    }
+    proc.stops.passes_note |= proc.stops.why == Why::Note;
+    table.make_ready(idx);
+    Ok(())
+}
+
+/// Have the process `pid` go on, or take back a stop that has not come yet.  Who waits for it is
+/// told [`ERR_NOT_STOPPED`].
+pub fn start(pid: Pid) -> crate::Result<()> {
+    with_table(|table| {
+        let idx = user_slot(table, pid)?;
+        if !core::mem::take(&mut table.procs[idx].stops.is_asked) {
+            go_on(table, idx)?;
+        }
+        tell(table, idx, Err(ERR_NOT_STOPPED));
+        Ok(())
+    })
+}
+
+/// Have the process `pid` stop after each exec, before the first instruction, or no more.
+pub fn set_hang(pid: Pid, hangs: bool) -> crate::Result<()> {
+    with_table(|table| {
+        let idx = user_slot(table, pid)?;
+        table.procs[idx].stops.hangs = hangs;
+        Ok(())
+    })
+}
+
+/// Ask the process `pid` to stop, unless it has, and wait until it is still.
+pub fn stop(pid: Pid) -> crate::Result<()> {
+    wait_after(pid, |table, idx| {
+        let proc = &mut table.procs[idx];
+        proc.stops.is_asked = !matches!(proc.state, State::Stopped | State::Broken);
+        Ok(())
+    })
+}
+
+/// Wait until the process `pid` is still, or fail with [`ERR_GONE`] once it has ended.
+pub fn wait_stopped(pid: Pid) -> crate::Result<()> {
+    wait_after(pid, |_, _| Ok(()))
+}
+
+/// Have the process `pid`, which must be stopped, go on, and wait until it is still again.
+pub fn start_and_wait(pid: Pid) -> crate::Result<()> {
+    wait_after(pid, go_on)
+}
+
+/// Do `first` with the slot of the process `pid`, and wait in the same hold of the table lock, so
+/// that no stop is missed, until the process is still.  Nothing is done while another waits.
+fn wait_after(
+    pid: Pid,
+    first: impl FnOnce(&mut Table, usize) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let me = up().expect("stop: no process to wait");
+    let is_over = with_table(|table| {
+        let idx = user_slot(table, pid)?;
+        if table.procs[idx].stops.waiter != 0 {
+            return Err(ERR_IN_USE);
+        }
+        first(table, idx)?;
+        if is_still(&table.procs[idx]) {
+            return Ok(true);
+        }
+        table.procs[idx].stops.waiter = me;
+        Ok(false)
+    })?;
+    if is_over {
+        return Ok(());
+    }
+    loop {
+        let ended = with_table(|table| {
+            let own = table.slot_of(me).expect("stop: process has no slot");
+            if let Some(result) = table.procs[own].stops.told.take() {
+                return Some(result);
+            }
+            if table.procs[own].must_wake() {
+                let target = table.slot_of(pid).expect("stop: nobody told of the end");
+                table.procs[target].stops.waiter = 0;
+                return Some(Err(ERR_INTERRUPTED));
+            }
+            crate::sleep::sleep_process(table, me, Wait::Interruptible, None);
+            None
+        });
+        match ended {
+            Some(result) => return result,
+            None => sched(),
+        }
+    }
+}
+
+/// Why the live process `pid` is stopped or will be, or `None` when it is not.
+pub fn stop_reason(pid: Pid) -> crate::Result<Option<Reason>> {
+    info::with_live(pid, |proc| {
+        if proc.state == State::Broken {
+            return Ok(Some(Reason::Broken(proc.reason)));
+        }
+        if proc.state != State::Stopped {
+            return Ok(proc.stops.is_asked.then_some(Reason::Pending));
+        }
+        Ok(match proc.stops.why {
+            Why::Asked => Some(Reason::Asked),
+            Why::Exec => Some(Reason::Exec),
+            Why::Note => proc.notes.as_ref().and_then(|notes| notes.oldest()).map(Reason::Note),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+    use std::string::String;
+    use std::sync::MutexGuard;
+
+    use super::*;
+    use crate::arch::at_next_switch;
+    use crate::proc::note::{before_user, post};
+    use crate::proc::tests::set_running;
+
+    /// The CPU of the process that is debugged.
+    const CPU: usize = 1;
+
+    /// A process that debugs, which runs, and one that runs its program on another CPU.
+    fn setup() -> (MutexGuard<'static, ()>, Pid, Pid) {
+        let guard = lock_for_test();
+        reset_for_test();
+        run_for_test("debugger");
+        let target = child();
+        with_proc(target, |proc| {
+            (proc.state, proc.cpu, proc.has_registers) = (State::Running, Some(CPU), true);
+        });
+        let me = up().expect("a process");
+        set_running(me);
+        (guard, me, target)
+    }
+
+    fn child() -> Pid {
+        let aspace = crate::arch::aspace_make().expect("a space");
+        uproc("target", aspace, Segments::new(), 0, 0, None)
+    }
+
+    fn with_proc<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> R) -> R {
+        info::with_live(pid, |proc| Ok(f(proc))).expect("it lives")
+    }
+
+    fn state(pid: Pid) -> State {
+        with_proc(pid, |proc| proc.state)
+    }
+
+    /// The process `pid` comes to its way to user mode, and `then` runs when it switches away.
+    fn enter(pid: Pid, then: impl FnOnce() + 'static) {
+        set_running(pid);
+        at_next_switch(then);
+        before_user(Some(0));
+        crate::arch::splx(crate::arch::IntrStatus::Enabled);
+    }
+
+    /// As [`enter`], and give what the process ends with.
+    fn dies(pid: Pid, then: impl FnOnce() + 'static) -> String {
+        assert!(catch_unwind(AssertUnwindSafe(|| enter(pid, then))).is_err(), "it goes on");
+        status_for_test(pid).expect("it ended")
+    }
+
+    /// The CPU of the process `pid` lets go of it.
+    fn leave(pid: Pid) {
+        sched::after_switch(pid, crate::arch::splhi());
+    }
+
+    fn reason(pid: Pid) -> Option<Why> {
+        stop_reason(pid).expect("it lives").map(|reason| match reason {
+            Reason::Pending | Reason::Broken(_) => panic!("it has not stopped"),
+            Reason::Asked => Why::Asked,
+            Reason::Exec => Why::Exec,
+            Reason::Note(_) => Why::Note,
+        })
+    }
+
+    fn is_pending(pid: Pid) -> bool {
+        matches!(stop_reason(pid), Ok(Some(Reason::Pending)))
+    }
+
+    /// A process in its program stops on its next way there, the wait is over once no CPU has it,
+    /// and it stays until it is started.  Whoever waited is told of the stop though the process
+    /// goes on before the other has run.
+    #[test]
+    fn a_running_process_stops() {
+        let (_guard, me, target) = setup();
+        at_next_switch(move || {
+            assert!(is_asleep(me) && is_pending(target));
+            enter(target, move || {
+                assert!(state(target) == State::Stopped && reason(target) == Some(Why::Asked));
+                assert!(is_asleep(me), "a CPU still has the process");
+                assert_eq!(registers(target), Err(ERR_RUNNING));
+                leave(target);
+                assert!(!is_asleep(me) && registers(target).is_ok());
+
+                set_running(me);
+                assert_eq!((stop(target), wait_stopped(target)), (Ok(()), Ok(())));
+                assert_eq!((start(target), start(target)), (Ok(()), Err(ERR_NOT_STOPPED)));
+                assert_eq!(start_and_wait(target), Err(ERR_NOT_STOPPED));
+                assert!(state(target) == State::Ready && reason(target).is_none());
+            });
+            enter(target, || panic!("it stopped twice"));
+            set_running(me);
+        });
+        assert_eq!(stop(target), Ok(()));
+    }
+
+    /// A process that is asleep is not woken for a stop and is still at once, or when its CPU has
+    /// let go of it.  A start takes the stop back.
+    #[test]
+    fn a_sleeping_process_is_still() {
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| proc.be_still_for_test());
+        for _ in 0..2 {
+            assert_eq!(stop(target), Ok(()));
+            assert!(state(target) == State::Sleeping && is_pending(target));
+        }
+        assert_eq!((start(target), start(target)), (Ok(()), Err(ERR_NOT_STOPPED)));
+        assert!(!is_pending(target));
+
+        with_proc(target, |proc| proc.cpu = Some(CPU));
+        at_next_switch(move || {
+            assert!(is_asleep(me));
+            leave(target);
+            assert!(!is_asleep(me));
+            set_running(me);
+        });
+        assert_eq!(stop(target), Ok(()));
+        assert!(with_proc(target, |proc| proc.cpu.is_none()), "nobody waited for the CPU");
+    }
+
+    /// A wait goes on while the process sleeps and nobody has asked it to stop.
+    #[test]
+    fn a_wait_alone_is_not_over_in_a_sleep() {
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| proc.be_still_for_test());
+        at_next_switch(move || {
+            assert!(is_asleep(me));
+            kill_for_test(me);
+            set_running(me);
+        });
+        assert_eq!(wait_stopped(target), Err(ERR_INTERRUPTED));
+    }
+
+    /// A child of a fork hangs as its parent does, and is not to stop as that is.  The next
+    /// process in a slot has nothing of the one before.
+    #[test]
+    fn what_a_new_process_has() {
+        let (_guard, me, target) = setup();
+        with_proc(me, |proc| (proc.stops.hangs, proc.stops.is_asked) = (true, true));
+        let forked = rfork(RFPROC, 0).expect("a child");
+        let wants = |pid| with_proc(pid, |proc| (proc.stops.hangs, proc.stops.is_asked));
+        assert_eq!(wants(forked), (true, false));
+
+        with_proc(target, |proc| (proc.stops.hangs, proc.stops.is_asked) = (true, true));
+        let slot = |pid| with_table(|table| table.slot_of(pid));
+        let old = slot(target);
+        end_for_test(target);
+        wait(target).expect("it ended");
+        let next = child();
+        assert_eq!((slot(next), wants(next)), (old, (false, false)));
+    }
+
+    /// Only the note that a process was stopped for is delivered without another stop.
+    #[test]
+    fn the_next_note_stops_again() {
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| proc.stops.passes_note = true);
+        enter(target, || panic!("it has no reason to stop"));
+        post(target, &Note::new(b"next").expect("a note")).expect("it lives");
+        with_proc(target, |proc| proc.stops.waiter = me);
+        let has_stopped = Rc::new(Cell::new(false));
+        let sink = Rc::clone(&has_stopped);
+        let then = move || {
+            assert_eq!(reason(target), Some(Why::Note));
+            sink.set(true);
+            leave(target);
+            assert_eq!(start(target), Ok(()));
+            set_running(target);
+        };
+        assert_eq!((dies(target, then).as_str(), has_stopped.get()), ("next", true));
+    }
+
+    /// A process that asks itself to stop goes on in its call, and stops after it.
+    #[test]
+    fn a_process_stops_itself() {
+        let (_guard, me, _target) = setup();
+        at_next_switch(move || {
+            assert!(is_asleep(me));
+            leave(me);
+            assert!(!is_asleep(me));
+            set_running(me);
+        });
+        assert_eq!(stop(me), Ok(()));
+        enter(me, move || {
+            assert_eq!(reason(me), Some(Why::Asked));
+            assert_eq!(start(me), Ok(()));
+            set_running(me);
+        });
+    }
+
+    /// While one waits a second is refused, with nothing done.  A wait that is interrupted leaves
+    /// the stop to come, and lets another wait.
+    #[test]
+    fn one_process_waits_at_a_time() {
+        let (_guard, me, target) = setup();
+        let second = child();
+        at_next_switch(move || {
+            set_running(second);
+            assert_eq!([stop(target), wait_stopped(target)], [Err(ERR_IN_USE); 2]);
+            kill_for_test(me);
+            assert!(!is_asleep(me));
+            set_running(me);
+        });
+        assert_eq!(stop(target), Err(ERR_INTERRUPTED));
+        assert!(is_pending(target));
+
+        at_next_switch(move || {
+            leave(target);
+            set_running(second);
+        });
+        with_proc(target, |proc| proc.state = State::Sleeping);
+        set_running(second);
+        assert_eq!(wait_stopped(target), Ok(()));
+    }
+
+    /// Whoever waits is told when another starts the process, and when it ends.
+    #[test]
+    fn a_wait_ends_without_a_stop() {
+        let (_guard, me, target) = setup();
+        let second = child();
+        at_next_switch(move || {
+            set_running(second);
+            assert_eq!(start(target), Ok(()));
+            assert!(!is_asleep(me));
+            set_running(me);
+        });
+        assert_eq!(stop(target), Err(ERR_NOT_STOPPED));
+        assert!(!is_pending(target));
+
+        at_next_switch(move || {
+            assert_eq!(kill(target), Ok(()));
+            assert!(is_asleep(me));
+            assert_eq!(dies(target, || {}), "killed");
+            assert!(!is_asleep(me));
+            set_running(me);
+        });
+        assert_eq!(stop(target), Err(ERR_GONE));
+        let kernel = kproc("kernel", |_| {}, 0);
+        for ask in [stop, wait_stopped, start, start_and_wait, |pid| set_hang(pid, true)] {
+            assert_eq!((ask(target), ask(kernel)), (Err(ERR_GONE), Err(ERR_PERM)));
+        }
+    }
+
+    /// A kill ends a process that is stopped, and one that is to stop.
+    #[test]
+    fn a_stopped_process_can_be_killed() {
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| proc.stops.is_asked = true);
+        let then = move || {
+            leave(target);
+            post(target, &Note::new(b"no matter").expect("a note")).expect("it lives");
+            assert_eq!(state(target), State::Stopped);
+            set_running(me);
+            assert_eq!(kill(target), Ok(()));
+            assert_eq!(state(target), State::Ready);
+            set_running(target);
+        };
+        assert_eq!(dies(target, then), "killed");
+    }
+
+    /// A note stops a process only while somebody waits, and is delivered after the start, though
+    /// somebody waits again and a stop came between.
+    #[test]
+    fn a_note_stops_a_process_that_is_waited_for() {
+        for is_asked_again in [false, true] {
+            let (_guard, me, target) = setup();
+            post(target, &Note::new(b"first\nline").expect("a note")).expect("it lives");
+            with_proc(target, |proc| proc.stops.waiter = me);
+            let wait_again = move || {
+                assert_eq!(reason(target), Some(Why::Note));
+                let Ok(Some(Reason::Note(note))) = stop_reason(target) else { panic!("no note") };
+                assert_eq!(note.first_line(), "first");
+                leave(target);
+                assert_eq!(start(target), Ok(()));
+                with_proc(target, |proc| {
+                    proc.stops.waiter = me;
+                    proc.stops.is_asked = is_asked_again;
+                });
+                set_running(target);
+                if is_asked_again {
+                    at_next_switch(move || {
+                        assert_eq!(reason(target), Some(Why::Asked));
+                        assert_eq!(start(target), Ok(()));
+                        with_proc(target, |proc| proc.stops.waiter = me);
+                        set_running(target);
+                    });
+                }
+            };
+            assert_eq!(dies(target, wait_again), "first\nline");
+        }
+        let (_guard, _me, target) = setup();
+        post(target, &Note::new(b"alone").expect("a note")).expect("it lives");
+        assert_eq!(dies(target, || {}), "alone");
+    }
+
+    /// A process that hangs stops once for each program, and one that has no frame yet does not
+    /// stop.
+    #[test]
+    fn a_process_hangs_after_an_exec() {
+        let (_guard, _me, target) = setup();
+        assert_eq!(set_hang(target, true), Ok(()));
+        enter(target, || panic!("it has the program that it had"));
+        with_proc(target, |proc| proc.has_registers = false);
+        enter(target, move || {
+            assert_eq!(reason(target), Some(Why::Exec));
+            leave(target);
+            assert!(registers(target).is_ok());
+            assert_eq!(start(target), Ok(()));
+            set_running(target);
+        });
+        assert!(with_proc(target, |proc| proc.stops.inherited().hangs));
+
+        with_proc(target, |proc| (proc.has_registers, proc.stops.is_asked) = (false, true));
+        set_running(target);
+        before_user(None);
+        crate::arch::splx(crate::arch::IntrStatus::Enabled);
+        assert!(is_pending(target));
+
+        with_proc(target, |proc| (proc.has_registers, proc.stops.is_asked) = (false, false));
+        assert_eq!(set_hang(target, false), Ok(()));
+        enter(target, || panic!("it hangs no more"));
+    }
+}

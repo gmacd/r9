@@ -10,7 +10,7 @@ use core::panic::PanicInfo;
 /// Print the panic and stop, as [`die`](crate::fatal::die) says.
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
-    crate::fatal::die(format_args!("{info}\n"))
+    crate::fatal::die(format_args!("{info}\n"), None)
 }
 
 #[alloc_error_handler]

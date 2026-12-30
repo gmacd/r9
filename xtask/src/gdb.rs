@@ -14,12 +14,15 @@ const ANSWER: Duration = Duration::from_secs(60);
 
 /// The numbers of an aarch64 CPU's pc and cpsr, by which the stub has its registers in
 /// order: 31 general ones and sp come before, of 8 bytes each as the pc is.
+const FP: usize = 29;
+const SP: usize = 31;
 const PC: usize = 32;
 const PSTATE_AT: usize = 8 * (PC + 1);
 
 /// What a CPU is about to do.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct State {
+    pub sp: u64,
     pub pc: u64,
     pub pstate: u32,
 }
@@ -68,14 +71,27 @@ impl Gdb {
 
     /// Have the CPU `cpu` go on at `pc`.
     pub fn set_pc(&mut self, cpu: usize, pc: u64) -> Result<()> {
-        self.select(cpu)?;
-        self.order(&format!("P{PC:x}={}", hex(&pc.to_le_bytes())))?;
+        self.set(cpu, PC, pc)?;
         match self.states()?[cpu].pc {
             now if now == pc => Ok(()),
             now => {
                 Err(format!("cpu {cpu} is at {now:x} and not at {pc:x}, where it was set").into())
             }
         }
+    }
+
+    /// Set x29 of the CPU `cpu`, which points to the newest record of its stack.
+    pub fn set_fp(&mut self, cpu: usize, fp: u64) -> Result<()> {
+        self.set(cpu, FP, fp)
+    }
+
+    pub fn set_sp(&mut self, cpu: usize, sp: u64) -> Result<()> {
+        self.set(cpu, SP, sp)
+    }
+
+    fn set(&mut self, cpu: usize, register: usize, value: u64) -> Result<()> {
+        self.select(cpu)?;
+        self.order(&format!("P{register:x}={}", hex(&value.to_le_bytes())))
     }
 
     /// Write `bytes` at the virtual address `at` of CPU 0, though it may be only to read.
@@ -144,9 +160,9 @@ fn state(registers: &str) -> Option<State> {
         let digits = registers.get(2 * at..2 * (at + len))?;
         (0..len).map(|at| u8::from_str_radix(&digits[2 * at..2 * at + 2], 16).ok()).collect()
     };
-    let pc = u64::from_le_bytes(bytes(8 * PC, 8)?.try_into().ok()?);
+    let word = |register| Some(u64::from_le_bytes(bytes(8 * register, 8)?.try_into().ok()?));
     let pstate = u32::from_le_bytes(bytes(PSTATE_AT, 4)?.try_into().ok()?);
-    Some(State { pc, pstate })
+    Some(State { sp: word(SP)?, pc: word(PC)?, pstate })
 }
 
 #[cfg(test)]
@@ -163,7 +179,7 @@ mod tests {
     fn a_state_is_read_from_the_registers() {
         let registers = "00".repeat(256) + "7868090000 80ffff".replace(' ', "").as_str();
         assert_eq!(state(&(registers.clone() + "c5")), None);
-        let expected = State { pc: 0xffff_8000_0009_6878, pstate: 0x6000_03c5 };
+        let expected = State { sp: 0, pc: 0xffff_8000_0009_6878, pstate: 0x6000_03c5 };
         assert_eq!(state(&(registers + "c5030060" + "00")), Some(expected));
     }
 }
