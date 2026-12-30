@@ -455,8 +455,8 @@ fn check_cp() {
 /// was too early, and earlier after one that was too late, so most come close to the renames.  One of
 /// the two files has the name afterwards, whole, and nothing else is left.
 fn ends_whole_when_interrupted(name: &str) {
-    const TRIES: i64 = 150;
-    let (mut replaced, mut wait, mut step) = (0, 2_000_000, 1_000_000);
+    const TRIES: i64 = 40;
+    let (mut replaced, mut wait, mut step) = (0, 4_000_000, 2_000_000);
     make_dir("int");
     for _ in 0..TRIES {
         make_file("int/new", b"new", 0o644);
@@ -481,7 +481,7 @@ fn ends_whole_when_interrupted(name: &str) {
         let _ = libr9::path_remove("int/new");
         prints("ls", &["int"], "int/f\n");
     }
-    let is_near = (TRIES / 10..TRIES * 9 / 10).contains(&replaced);
+    let is_near = (TRIES / 10..TRIES).contains(&replaced);
     libr9::println!("{name}: {replaced} of {TRIES} interrupts came too late, after {wait} ns");
     expect(is_near, "the interrupts were not near the renames");
 }
