@@ -5,7 +5,7 @@
 use super::*;
 use crate::harness::{PIECE, capture, expect, read_file, write_file};
 use alloc::format;
-use libr9::Stat;
+use libr9::{File, Stat};
 
 /// The bytes of the file that takes many messages.
 const LARGE: usize = 100 * 1024;
@@ -387,6 +387,15 @@ fn check_posted() {
     wait_for_servers(&posted);
     expect(libr9::open("/tmp/note", libr9::OREAD).is_none(), "a file outlived its server");
     libr9::println!("ramfs: unmount ok");
+
+    let raw =
+        File::open("/srv/ram", libr9::ORDWR).unwrap_or_else(|err| libr9::fail("/srv/ram", err));
+    let is_refused = |result: Result<(), libr9::Error>| {
+        result.is_err_and(|err| err == "connection is only for mounts")
+    };
+    expect(is_refused(raw.write(&[0xff; 4])), "a post for mounts was written");
+    expect(is_refused(raw.read(&mut [0; 4]).map(drop)), "a post for mounts was read");
+    drop(raw);
 
     run("/boot/bin/mount", &["-c", "/srv/ram", "/mnt"], "");
     write_file("/mnt/note", b"ramfs: posted ok\n");

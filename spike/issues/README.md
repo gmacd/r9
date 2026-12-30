@@ -84,7 +84,8 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-82 | On a slow or busy machine `halt` cuts a shell off in its `sigexit` | the check is mended; the limit is for the user to decide |
 | S-83 | A second interrupt gives a prompt while the program still runs | closed: meant so, and on the page of `rc` |
 | S-84 | A server's owner names and errors reach the terminal unchecked | done |
-| S-85 | Four bytes from any program end a file server | open, waits for M20's decision 4 |
+| S-85 | Four bytes from any program end a file server | done |
+| S-86 | A `mount` that is killed at the wrong moment ends the server | open |
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
 | S-92 | While a file is replaced, there is a moment without it | open |

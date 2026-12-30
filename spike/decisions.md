@@ -618,6 +618,15 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - The windows' menu gets `Plumb`, and `acme` sends with button 3.
 - M21 starts after M20-T4.
 
+## 87. A post for mounts only
+
+2026-12-30, S-85 and the first part of M20-T4. A file in `/srv` that is made with `DMMOUNT` (0x10000000) in its permissions is only for mounts.
+
+- The post claims the Chan for the kernel, which a mount did until now. So there is no moment between them, and it holds for every descriptor of that Chan, that of the server's parent too.
+- Only what could be mounted can be posted there. Otherwise a program could post the console that it shares with others, and nobody could use that any more. A pipe that it shares it can take from the others so, as it could before by a mount.
+- The bit is Plan 9's for a mounted channel, and is in the file's record. `ls -l` doesn't show it.
+- The owner and the mode of a post, and one post for a Chan, are left for the rest of T4.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.

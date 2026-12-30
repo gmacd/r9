@@ -258,7 +258,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 - The mount device sends `none` for everybody.
 - `lib/fileserver` keeps the user of each fid and hands it to the tree with each change. `diskfs` stores uid, gid and muid by it. `ramfs` doesn't, and no server checks anything. A wstat may
   change the owner.
-- Once a connection is mounted, no process can read or write it. Before that, whoever opens it can.
+- Once a connection is mounted, or posted for mounts only, no process can read or write it. Before that, whoever opens it can.
 
 ### 7.2 Names
 
@@ -317,7 +317,7 @@ T2 makes this table whole, with each file of each device, before its code.
 The kernel writes the name into the attach, and a server believes it. That is right only if no program can write to the connection itself. Three ways:
 
 1. **A post for mounts only.** Who makes the name says so with a bit in its mode. The write of the descriptor puts the bit on the **Chan**, so that it holds for every copy, and fails while somebody reads or writes it. From then on it can be mounted, and can't be read or written. The kernel already does that for a connection that
-   is mounted; this makes it so from the start. `diskfs`, `ramfs`, `wsys` and `acme` post that way. Names that are pipes for other uses stay as they are. It also ends what was tried besides: a server ended by four bytes, or a mount kept waiting by half a message.
+   is mounted; this makes it so from the start. `diskfs`, `ramfs` and `wsys` post that way (done, decision 87); `acme` posts nothing. Names that are pipes for other uses stay as they are. It also ends what was tried besides: a server ended by four bytes, or a mount kept waiting by half a message.
 2. Only the host's owner can open the name, and mounts it for others. Then all work as the host's owner through one mount, and no server can tell users apart.
 3. A proof for each attach, as with `factotum`. That is what a network needs, and much for one machine.
 
