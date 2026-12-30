@@ -118,6 +118,14 @@ fn check_a_program() {
         libr9::eprintln!("{}{}", ran.output, ran.errors);
     }
     expect(is_told, "db didn't show a crash");
+
+    let args = ["/boot/bin/rc", "-c", "exec /boot/bin/chello abort"];
+    let ran = db(&args, "cont\nmem 200000 1\nstack\nkill\n");
+    let is_told = ran.output.contains("\nbroken ") && ran.output.contains("\n    ");
+    if !is_told {
+        libr9::eprintln!("{}{}", ran.output, ran.errors);
+    }
+    expect(is_told, "db didn't follow a program into the next");
 }
 
 /// A process that counts by an atomic sequence is stepped over that, from a breakpoint at its

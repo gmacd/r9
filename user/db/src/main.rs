@@ -32,6 +32,9 @@ const GONE: &str = "process does not exist";
 /// The error for an address that no segment has.
 const NO_MEMORY: &str = "bad address";
 
+/// The error for memory that the process had before an exec.
+const REPLACED: &str = "process runs another program now";
+
 /// Whether a note came since the last command, and whether one said that the window is gone.
 static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static IS_HUNG_UP: AtomicBool = AtomicBool::new(false);
@@ -259,6 +262,7 @@ impl Write for Text {
 
 /// The files of a process.
 struct Files {
+    pid: u64,
     registers: File,
     memory: File,
     control: File,
@@ -268,11 +272,28 @@ impl Files {
     fn open(pid: u64) -> Result<Files, Error> {
         let open = |name: &str, mode| File::open(&format!("/proc/{pid}/{name}"), mode);
         Ok(Files {
+            pid,
             registers: open("regs", libr9::OREAD)?,
-            memory: open("mem", libr9::ORDWR)?,
+            memory: open_memory(pid)?,
             control: open("ctl", libr9::ORDWR)?,
         })
     }
+
+    /// Do `f` with the memory, and once more with that of the program that the process runs by
+    /// now, when it is another.
+    fn with_memory<R>(&mut self, mut f: impl FnMut(&File) -> Result<R, Error>) -> Result<R, Error> {
+        match f(&self.memory) {
+            Err(err) if err == REPLACED => {
+                self.memory = open_memory(self.pid)?;
+                f(&self.memory)
+            }
+            done => done,
+        }
+    }
+}
+
+fn open_memory(pid: u64) -> Result<File, Error> {
+    File::open(&format!("/proc/{pid}/mem"), libr9::ORDWR)
 }
 
 impl Process for Files {
@@ -288,13 +309,13 @@ impl Process for Files {
     }
 
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        read_at(&self.memory, at, buf)
+        self.with_memory(|memory| read_at(memory, at, buf))
             .or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Error> {
         let at = i64::try_from(at).map_err(|_| Error::from("bad address"))?;
-        self.memory.write_at(bytes, at)
+        self.with_memory(|memory| memory.write_at(bytes, at))
     }
 
     /// This is one call, since another after an interrupt would ask for something else.
