@@ -19,3 +19,18 @@ blockers. What was changed after it was tested, not reviewed again.
 
 After the review, a check that looked for a window by its place was made to pass over windows that are
 closing, and the gate was put back to one machine after another.
+
+## Second review
+
+Of what was changed after the first (7589908..1ffa215) and the merge 7316f0b, by another agent (claude-opus-5-6), 2026-12-30.
+Verdict: merge, no blockers, 6 notes, all fixed. These fixes were tested, not reviewed again.
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | A QEMU that ends right after the last line failed a good boot | The last line is looked for first, and again. Tried with a program in QEMU's place, 4 of 4 |
+| 2 | The gate took any `virt-s*` or `virt-t*` for a half of `virt`, and passed with no machine at all | The two names, and a list that must not be empty |
+| 3 | A message could go to an old window in the same place that is still closing | It waits until there is one window alone |
+| 4, 5 | Any error of `wctl` counted as "gone"; an error didn't name the file | Both corrected |
+| 6 | Programs started later ignored SIGPIPE too | Undone after the loop |
+
+16 of 16 boots of `virt-selftest` passed after that, four at a time.

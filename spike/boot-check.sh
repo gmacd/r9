@@ -164,7 +164,7 @@ AGAIN=100
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
-if [ "$machine" != "${machine#virt-[st]}" ]; then
+if [ "$machine" = virt-selftest ] || [ "$machine" = virt-typed ]; then
     mkfifo "$fifo.in" "$fifo.out"
     # Opened to read as well, so that neither side waits for the other to open its end.
     exec 4<>"$fifo.in" 5<>"$fifo.out"
@@ -197,7 +197,7 @@ plug_as_told() {
         esac
     done
 }
-if [ "$machine" != "${machine#virt-[st]}" ]; then
+if [ "$machine" = virt-selftest ] || [ "$machine" = virt-typed ]; then
     mkfifo "$fifo.log"
     tail -n +1 --pid=$pid -f "$log" >"$fifo.log" 2>/dev/null &
     followers=$!
@@ -216,8 +216,8 @@ i=0
 trap '' PIPE
 ended=
 while [ $i -lt $((limit * 5)) ]; do
-    kill -0 $pid 2>/dev/null || { ended=yes; break; }
     if grep -q -e "panic" -e "selftest: failed" "$log" || grep -qF -e "$last" "$log"; then break; fi
+    kill -0 $pid 2>/dev/null || { ended=yes; break; }
     wanted=${next%%|*}
     if [ -n "$next" ] && grep -qF -e "${wanted#[~+]}$cr" "$log"; then
         printf '%b' "${next#*|}" >&3
@@ -240,6 +240,9 @@ while [ $i -lt $((limit * 5)) ]; do
     sleep 0.2
     i=$((i + 1))
 done
+trap - PIPE
+# It may have printed the last line and ended since that was looked for.
+if grep -qF -e "$last" "$log"; then ended=; fi
 kill $pid 2>/dev/null
 # One that is stopped or stuck doesn't end by that.
 ticks=0

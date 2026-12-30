@@ -551,25 +551,41 @@ fn ask(place: &str, file: &str) -> Vec<u8> {
     with_file(place, file, try_read_file)
 }
 
-/// Do `with` to `file` of the window whose `wctl` starts with `place`.  Another window may go
-/// meanwhile, also one that was in the same place: its program has ended already.
+/// Do `with` to `file` of the window whose `wctl` starts with `place`.  One that was in the same place
+/// may still be there, as a window goes only some time after its program has ended, so this waits
+/// until there is one alone.
 fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> Result<T, Error>) -> T {
     let server = File::open("/srv/wsys", ORDWR);
     let mounted = server.and_then(|s| libr9::path_mount(&s, "/mnt", libr9::MREPL, None));
     expect(mounted.is_ok(), "no mount of /srv/wsys");
-    let is_its = |number: &String| {
-        let wctl = try_read_file(&format!("/mnt/{number}/wctl"));
-        wctl.is_ok_and(|wctl| wctl.starts_with(place.as_bytes()))
-    };
     let is_gone = |err: &Error| err.is_not_found() || *err == "window is gone";
-    let done = names("/mnt")
-        .into_iter()
-        .filter(is_its)
-        .map(|number| with(&format!("/mnt/{number}/{file}")))
-        .find(|done| !done.as_ref().is_err_and(is_gone));
+    let is_its = |number: &String| {
+        if number.parse::<u32>().is_err() {
+            return false;
+        }
+        let path = format!("/mnt/{number}/wctl");
+        match try_read_file(&path) {
+            Ok(wctl) => wctl.starts_with(place.as_bytes()),
+            Err(err) if is_gone(&err) => false,
+            Err(err) => libr9::fail(&path, err),
+        }
+    };
+    let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
+    let done = loop {
+        let its: Vec<String> = names("/mnt").into_iter().filter(is_its).collect();
+        if let [number] = &its[..] {
+            let done = with(&format!("/mnt/{number}/{file}"));
+            if !done.as_ref().is_err_and(is_gone) {
+                break done;
+            }
+        }
+        if libr9::nsec() > end {
+            break Err("not one window alone".into());
+        }
+        libr9::sleep(1);
+    };
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
-    let done = done.unwrap_or_else(|| Err("no such window".into()));
-    done.unwrap_or_else(|err| libr9::fail(place, err))
+    done.unwrap_or_else(|err| libr9::fail(&format!("{place}{file}"), err))
 }
 
 /// Start a child that has `window` run `command`, with `/dev/null` as its descriptor `null`,
