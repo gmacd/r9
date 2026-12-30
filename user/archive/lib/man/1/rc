@@ -217,6 +217,16 @@ or
 runs when the shell gets that note, and
 .B sigexit
 when it ends.
+.SS Interrupts
+An interrupt from the keyboard goes to the shell and to the command that it waits for.
+It ends most commands, and with them the rest of the line.
+A command that goes on after it, as
+.IR ed (1)
+does, has the keyboard as before, and the shell waits.
+At the second interrupt during one command the shell waits no longer, so that a command that hangs doesn't keep it.
+The command then goes on like one with
+.LR & ,
+and what is typed can go to either.
 .SH OPTIONS
 .TP
 .BI -c " command"
@@ -273,4 +283,8 @@ One's own, which come first.
 .IR bind (1),
 .IR init (8)
 .SH BUGS
+A command that handles interrupts is left behind at the second one too, since the shell can't tell it from one that hangs.
+.B wait
+waits for it again.
+.PP
 The arguments of a program can take 512 KiB together, each with 16 bytes more than it has.
