@@ -383,9 +383,7 @@ impl Session {
     /// The session of the connection `conn`, started, or a new one when it has
     /// none.
     fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
-        let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
-        conn.check_readable()?;
-        conn.check_writable()?;
+        let wire = check_connection(conn)?;
         let new = Session::new(conn, wire)?;
         let session = SESSIONS.with(|table| {
             let ours = table.iter().flatten().filter(|entry| entry.conn == Arc::as_ptr(conn));
@@ -850,6 +848,14 @@ impl Drop for Session {
         drop(entry);
         self.end();
     }
+}
+
+/// How `conn` carries 9P, if it can be mounted: a file that does, open to read and write.
+pub fn check_connection(conn: &Chan) -> crate::Result<&'static dyn Connection> {
+    let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
+    conn.check_readable()?;
+    conn.check_writable()?;
+    Ok(wire)
 }
 
 /// The reply in `message`.  The text of an error goes to the running process,

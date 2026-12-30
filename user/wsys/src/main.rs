@@ -310,7 +310,8 @@ fn post(connection: &File) -> Result<(), Error> {
     if mount_posted().is_err_and(|err| err.as_str() == HUNG_UP) {
         libr9::path_remove(POSTED)?;
     }
-    let posted = File::create(POSTED, libr9::OWRITE, 0o600)?.write(number.as_bytes());
+    let posted =
+        File::create(POSTED, libr9::OWRITE, libr9::DMMOUNT | 0o600)?.write(number.as_bytes());
     if posted.is_err() {
         let _ = libr9::path_remove(POSTED);
     }

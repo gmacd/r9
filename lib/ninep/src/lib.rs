@@ -51,6 +51,10 @@ pub const DMAPPEND: u32 = 0x4000_0000;
 /// The bit of a [`Stat`]'s mode that marks a file one fid at a time may open.
 pub const DMEXCL: u32 = 0x2000_0000;
 
+/// The bit of a [`Stat`]'s mode that marks the connection of a file server.  Here it is that of a
+/// posted file that is only for mounts.
+pub const DMMOUNT: u32 = 0x1000_0000;
+
 /// The bit of a [`Stat`]'s mode that marks an authentication file.
 pub const DMAUTH: u32 = 0x0800_0000;
 
