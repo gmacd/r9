@@ -14,11 +14,12 @@
 # shell's command and not the shell, what is typed before a ^C and not read is dropped, the
 # label of the window is the name of the program that the shell waits for and then its own again
 # or the one that the program set, a command that is selected in one window runs in another, by
-# Paste and Enter and by Send, the scroll bar goes to both ends, `text` has all the text of its
+# Paste and Enter and by Send, a second click near the lower edge of the screen sends nothing, a line
+# that is too long to paste is refused, ^C ends a paste that waits, one of 140 KB is all there, the scroll bar goes to both ends, `text` has all the text of its
 # window, a program puts the mouse at a place in its window, a window moves while a program prints without end in
 # another, the text is there again after a program has drawn, `window` says at the machine's
 # shell that there is no such command, New shows it when there are too many windows, the console has
-# the keyboard again when the window system has ended, and `halt` in a window, beside others with
+# the keyboard again when the window system has ended, the next one has the mouse though a button was held, and `halt` in a window, beside others with
 # programs that run, ends the machine with all memory given back.  It prints the parts of the time from a press to the menu, which can't fail.
 # KEEP_SHOTS is a directory for a screenshot of each menu, if it is set.
 set -u
@@ -708,6 +709,66 @@ choose 5 5 800 200 send
 await "~ \`{cat /tmp/copied} copied" send
 wait_over send
 
+# Near the lower edge of the screen the menu has Send under the mouse.  A second click there runs
+# nothing, and one after a move does.
+shell "echo move 560 460 >/mnt/$number/wctl; echo 'echo edge >/tmp/edge' >/mnt/$number/snarf; echo edge^' is set'" \
+    "edge is set"
+is_unsent() {
+    go 620 480; click 1; sleep 0.5
+    items=5 left=740 top=614
+    go 800 740; click $middle
+    is_soon has_menu 5 || return 1
+    sleep 0.5
+    click $middle
+    sleep 1 && has_menu 5
+}
+wait_for "a second click near the lower edge chooses" is_unsent
+keep_shot edge
+shell "if(! test -f /tmp/edge) echo nothing^' at the edge'" "nothing at the edge"
+go 800 752
+is_sent() { click $middle; is_soon has_no_menu 5; }
+wait_for "a click after a move chooses nothing" is_sent
+await "~ \`{cat /tmp/edge} edge" edge
+wait_over edge
+shell "echo move 560 60 >/mnt/$number/wctl; echo moved^' back'" "moved back"
+wait_for "the shell is not back" has_pixels 559,200,$current
+
+# A line that is longer than one can be is refused, which a menu of one item says.
+shell "s=xxxxxxxx; for(i in 1 2 3 4 5) s=\$s^\$s; echo -n \$s^y >/mnt/$number/snarf; echo long^' is set'" "long is set"
+for refused in 4 5; do
+    choose $refused 5 800 200 "long$refused"
+    error=$((top + 30 * refused - 20))
+    wait_for "no error for a long line" \
+        has_pixels 830,$((error - 18)),$black 830,$((error - 16)),$background 830,$((error - 13)),$paper
+    keep_shot "refused$refused"
+    is_read() { click 1; is_soon has_pixels 830,$((error - 16)),$black 830,$((error - 13)),$black; }
+    wait_for "the error stays" is_read
+    wait_over "refused$refused"
+done
+
+# A paste that waits, as nobody reads, ends with ^C, and its lines run nowhere.
+shell "echo 'echo strayed >>/tmp/strayed' >/tmp/lines; for(i in 1 2 3 4 5 6 7 8) {cat /tmp/lines /tmp/lines >/tmp/twice; cp /tmp/twice /tmp/lines}; cp /tmp/lines /mnt/$number/snarf; echo lines^' are set'" \
+    "lines are set"
+watch_for "a sleep" "grep 100001 /proc/*/args"
+enter "sleep 100001" has_said "a sleep came"
+shell "echo paste >/mnt/$number/wctl; echo paste^' waits'" "paste waits"
+shell "echo paste >/mnt/$number/wctl" "another paste waits for a reader"
+interrupt 100001 "a sleep"
+enter_for_file "echo calm >/tmp/calm" /tmp/calm calm
+shell "if(! test -f /tmp/strayed) echo no^' line strayed'" "no line strayed"
+
+# A paste of 140 KB, which goes on as it is read, is all there.
+shell "for(i in 1 2 3 4 5 6 7 8 9) for(j in 1 2 3 4 5 6 7 8 9) echo line \$i \$j of what is pasted >>/tmp/long2; for(i in 1 2 3 4 5 6) {cat /tmp/long2 /tmp/long2 >/tmp/twice; cp /tmp/twice /tmp/long2}; cp /tmp/long2 /mnt/$number/snarf; echo pages^' are set'" \
+    "pages are set"
+watch_for "a reader" "grep /dev/cons /proc/*/args"
+enter "cat /dev/cons >/tmp/pasted" has_said "a reader came"
+shell "echo paste >/mnt/$number/wctl; echo pages^' are pasted'" "pages are pasted"
+await "~ \`{cat /tmp/pasted | wc -c} \`{cat /tmp/long2 | wc -c}" aslong
+interrupt /dev/cons "a reader"
+# A variable holds less than that, so none is used.
+shell "sed 's/line 5 5 /line 5 6 /' /tmp/long2 >/tmp/other; fn same {ifs=() ~ \`{cat \$1} \`{cat \$2}}; if(same /tmp/pasted /tmp/long2 && ! same /tmp/pasted /tmp/other) echo pages^' are the same'" \
+    "pages are the same"
+
 # Shift and the right button are the middle one.
 is_shifted() {
     go 600 660; click 1; sleep 0.5
@@ -776,7 +837,18 @@ go 420 210
 wait_for "the mouse does not go on from there" has_pixels 420,210,$black 421,211,$white
 shell "kill sleep | rc; echo many^' are over'" "many are over"
 shell "window nosuch" "window: nosuch: "
-shell "kill wsys | rc; while(ps | grep wsys >/dev/null) sleep 1; echo wsys^' is gone'" "wsys is gone"
+# A button is held when the window system ends, and is up when the next one is there.  A process
+# that ends before its line of `kill` keeps the shell from those after it, so there are more tries.
+go 800 200
+wait_for "the shell is not the current window" is_current $number held
+sweep_held() {
+    echo "mouse_button 0" >&3; go 700 90; sleep 0.3
+    echo "mouse_button 1" >&3; sleep 0.3
+    go 750 210
+    is_soon has_pixels 571,141,$selected
+}
+wait_for "no text is selected" sweep_held
+shell "while(ps | grep wsys >/dev/null) {kill wsys | rc; sleep 1}; echo wsys^' is gone'" "wsys is gone"
 types() {
     for key in f r minus e e; do echo "sendkey $key 40" >&3; sleep 0.1; done
     grep -qF "fr-ee" "$dir/log"
@@ -794,6 +866,12 @@ shell "wsys -i winstart & wsys -i winstart; wait; echo; echo started^' again'" "
 all_back all
 shell "kill wsys | rc; wsys -i winstart; echo; echo started^' at once'" "started at once"
 all_back everything
+echo "mouse_button 0" >&3
+at_x=512 at_y=384
+go 150 150
+wait_for "the mouse is lost with a button that was held" is_current 1 freed
+go 600 450
+wait_for "the mouse stays with a window" is_current 2 other
 has_said "wsys: /" && fail "a window system that starts beside another says so"
 shell "window -r 20 520 300 200 cat /dev/zero; window -r 340 520 200 200 fbflip 100000; echo busy^' windows'" \
     "busy windows"
