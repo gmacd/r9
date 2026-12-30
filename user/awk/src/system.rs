@@ -113,7 +113,7 @@ impl System for Kernel {
     fn create(&mut self, name: &[u8], is_append: bool) -> Result<Stream, String> {
         let name = path(name)?;
         let file = if is_append {
-            File::append(name, 0o666)
+            File::append_with(name, OCEXEC, 0o666)
         } else {
             File::create(name, libr9::OWRITE | OCEXEC, 0o666)
         };
