@@ -726,6 +726,71 @@ fn selftest_unmap(space: AddrSpace, va: usize) {
     assert!(old != 0 && new == 0, "fork: self-test failed: {new} in a new page, {old} in the old");
 }
 
+/// Check the copies of user memory with the first two pages of `space`, from `va` up: that each
+/// length moves its bytes and no others, and that a page that is unmapped, or not to be written yet,
+/// or the kernel's, ends a copy where it starts.  The pages are as they were after it, but the second
+/// is a new one.
+fn selftest_user_copy(space: AddrSpace, va: usize) {
+    use port::arch::{Copied, user_copy_in, user_copy_out};
+    const LEN: usize = 200;
+    let next = va + PAGE_SIZE_4K;
+    let status = port::arch::splhi();
+    port::arch::aspace_switch(space);
+    let source: [u8; LEN] = core::array::from_fn(|i| i as u8 + 1);
+    let mut kept = [0; 2 * LEN];
+    let all = |done| Copied { done, fault: 0 };
+    let is_all = |copied: Copied, len| Copied { fault: 0, ..copied } == all(len);
+    assert!(is_all(user_copy_in(next - LEN, &mut kept), 2 * LEN));
+    for len in 0..=LEN {
+        let at = next - len / 2;
+        let mut read = [0; LEN + 1];
+        assert!(is_all(user_copy_out(at - 1, &[0; LEN + 2][..len + 2]), len + 2));
+        assert!(is_all(user_copy_out(at, &source[..len]), len));
+        assert!(is_all(user_copy_in(at, &mut read[..len]), len));
+        assert!(read[..len] == source[..len] && read[len] == 0, "copy: self-test failed: {len}");
+        let mut around = [1; 2];
+        assert!(is_all(user_copy_in(at - 1, &mut around[..1]), 1));
+        assert!(is_all(user_copy_in(at + len, &mut around[1..]), 1));
+        assert!(around == [0; 2], "copy: self-test failed: more than {len} bytes written");
+    }
+    assert!(is_all(user_copy_out(next - LEN, &kept), 2 * LEN));
+
+    let ends_at = |copied: Copied, before: usize, fault: usize| {
+        let is_right =
+            copied.fault == fault && (before.saturating_sub(63)..=before).contains(&copied.done);
+        assert!(is_right, "copy: self-test failed: {copied:?}, not {before} bytes to {fault:#x}");
+    };
+    let mut buf = [0; LEN];
+    let own = selftest_kernel_byte();
+    ends_at(user_copy_in(own, &mut buf), 0, own);
+    ends_at(user_copy_out(own, &source), 0, own);
+    let slot = user_leaf_entry_slot(next).expect("copy: self-test failed: no page");
+    let entry = *slot;
+    vm::change_permission(slot, entry.for_many());
+    vm::invalidate_user_pages(core::iter::once(next));
+    for before in [0, 1, 7, 8, 64, 100] {
+        ends_at(user_copy_out(next - before, &source), before, next);
+    }
+    assert!(is_all(user_copy_in(next, &mut buf), LEN), "copy: self-test failed: a read");
+    let unmapped = port::arch::aspace_unmap(space, next, PAGE_SIZE_4K);
+    assert!(unmapped, "copy: self-test failed: cannot unmap a page");
+    for before in [0, 1, 7, 8, 64, 100] {
+        ends_at(user_copy_in(next - before, &mut buf), before, next);
+        ends_at(user_copy_out(next - before, &source), before, next);
+    }
+    let perms = port::segment::Perms::of(port::segment::Kind::Data);
+    let mapped = aspace_map(space, next, PAGE_SIZE_4K, perms);
+    assert!(mapped && is_all(user_copy_out(next - LEN, &kept), 2 * LEN));
+    port::arch::aspace_kernel();
+    port::arch::splx(status);
+}
+
+/// The address of a byte that the kernel may read and write, and no program.
+fn selftest_kernel_byte() -> usize {
+    static BYTE: AtomicU64 = AtomicU64::new(0);
+    BYTE.as_ptr().addr()
+}
+
 /// Check that the first page of `space`, at `va`, and the start of the next can be read while no
 /// space is loaded and while another is, which has nothing there and is loaded still after that,
 /// and that a range that isn't all mapped can't.
@@ -756,7 +821,7 @@ fn selftest_copy_out(space: AddrSpace, va: usize) {
 /// child has mapped already.  Each time the parent then takes every page over, which it can
 /// only when the fork gave back all it counted.  After a fork that does not fail, the first
 /// to write a page gets a copy and the last takes the page over.  Then a page is
-/// [read](selftest_copy_out) from outside, and [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
+/// [copied](selftest_user_copy) as the calls of a program do, [read](selftest_copy_out) from outside, and [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
 /// `fork: self-test ok`.
 ///
 /// A handful of pages is all it needs, whatever memory the machine has.
@@ -815,6 +880,7 @@ pub fn selftest() {
     aspace_free(child);
     selftest_write(parent, 0, 1);
     taken_over("a child ended");
+    selftest_user_copy(parent, BASE);
     selftest_copy_out(parent, BASE);
     selftest_unmap(parent, BASE);
     aspace_free(parent);

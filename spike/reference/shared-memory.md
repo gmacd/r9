@@ -282,6 +282,16 @@ many members still run, and the reason of the end. Two locks:
 Two counts, since two things end. The last **member** that leaves unmaps what is attached and the text, as a process, because that may
 sleep. The last **reference** goes in `give_back`, after that CPU has unloaded the root, and only then `aspace_free` runs.
 
+**T1 is done** (2026-12-30): `aarch64/src/usercopy.rs` and `umem.rs`. A write that faults takes the page and goes on; a read that faults gives `bad address`, until T3 has it look again.
+`selftest cost`, in instructions, with `-icount` and one CPU, before and after: a null call 588 and 587, a read of 8192 bytes 117,943 and 116,092, of one byte 3555 and 3531, a write of 8192 bytes
+113,120 and 111,309, of one 2505 and 2505. The time on the Pi isn't measured.
+
+**Two things are newer than this section.** Neither changes the design:
+- S-101: an exec reads its arguments from the caller's memory while the new space is built, a piece at a time, with the caller's space loaded for each. Each pair is read once, so a neighbour that
+  changes them gives the old or the new argument, or an error. T2 must have `load_own` load the space of the `Space`. The test build checks which space is loaded at each copy.
+- S-93: a spin lock is offered to the next CPU in turn, but isn't kept for it. Nothing here counts on the order. `own_page` would hold the lock `space` while it copies a page, as it
+  masks interrupts for that today.
+
 Copies to and from user memory are made by a routine that may fault: unprivileged loads and stores (`ldtr`, `sttr`), so that
 the hardware checks what the program may do, and a table that sends a fault there to an error return. The copy then resolves the fault as a
 program's would be, and goes on or fails.

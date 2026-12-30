@@ -190,6 +190,26 @@ pub unsafe extern "Rust" fn arch_own_page(_addr: usize) -> port::arch::Owned {
     panic!("riscv64: address spaces are not implemented");
 }
 
+/// Copy from the user address `addr` to the kernel's `dst`, until a fault.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_copy_in(
+    _addr: usize,
+    _dst: *mut u8,
+    _len: usize,
+) -> port::arch::Copied {
+    panic!("riscv64: address spaces are not implemented");
+}
+
+/// Copy from the kernel's `src` to the user address `addr`, until a fault.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_copy_out(
+    _addr: usize,
+    _src: *const u8,
+    _len: usize,
+) -> port::arch::Copied {
+    panic!("riscv64: address spaces are not implemented");
+}
+
 /// Free the address space and the pages mapped in it.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_free(_aspace: usize) {
