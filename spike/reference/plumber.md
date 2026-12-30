@@ -237,6 +237,14 @@ Many pages were read through a tool that summarises them, so look at the page it
 
 ## 7. The design for r9
 
+**Reviewed on 2026-12-30, `reviews/M21-design.md`.** Each "Change" there holds where it differs from this section. No code of T2 or T4 is written before they are worked in here. The main ones:
+
+- The plumber is one process that never waits: a child matches a message, with a limit of time, and mounts `/mnt/plumb` for what it starts. So T3 keeps writes waiting too.
+- `acme` sends from a process of its own. It looks for files itself first, then sends, then looks for the text.
+- The limit of messages is for each reader, and one that doesn't read stops nobody else.
+- A rules file is read by the plumber after one `include`, so that its faults can be told.
+- `add` splits its argument before variables are put in, so that a message can't bring attributes of its own.
+
 ### 7.1 What there is
 
 - `lib/regexp` has groups and the search from a place. `lib/ninep` and `lib/fileserver` do the protocol, but `lib/fileserver` answers each request before the next. `lib/acme/src/server.rs` keeps reads that wait; that part becomes common.
