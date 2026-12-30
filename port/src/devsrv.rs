@@ -171,8 +171,8 @@ impl Dev for Srv {
         Ok(held)
     }
 
-    /// Make a file that holds nothing, open to write.  Of the permissions only
-    /// [`DMMOUNT`](ninep::DMMOUNT) says something here, and a directory is refused.  The Chan comes first,
+    /// Make a file that holds nothing, open to write.  [`DMMOUNT`](ninep::DMMOUNT) in the permissions
+    /// has it be for mounts only, and a directory is refused.  The Chan comes first,
     /// since the file, once made, is there for others to use.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         if mode & !(OTRUNC | ORCLOSE) != OWRITE || perm & ninep::DMDIR != 0 {

@@ -3,11 +3,11 @@
 use super::*;
 use crate::namespace::{self, Nspace};
 use crate::proc::{become_user, lock_for_test, regroup, reset_for_test, run_for_test};
-use crate::syscall::{OEXEC, ORCLOSE, RFENVG, RFFDG, RFNAMEG};
+use crate::syscall::{OEXEC, RFENVG, RFFDG, RFNAMEG};
 
 /// What each file of the kernel lets the host's owner do, and everybody else: 4 to read, 2 to
 /// write and 1 to execute.
-const FILES: [(&str, u32, u32); 34] = [
+const FILES: [(&str, u32, u32); 38] = [
     ("/", 5, 5),
     ("/boot", 5, 5),
     ("/dev", 5, 5),
@@ -39,7 +39,11 @@ const FILES: [(&str, u32, u32); 34] = [
     ("#u/usb", 5, 5),
     ("#u/usb/ctl", 4, 4),
     ("/srv", 7, 7),
+    ("/srv/shared", 6, 6),
+    ("/srv/private", 6, 0),
     ("#g", 7, 7),
+    ("#g/private/ctl", 6, 0),
+    ("#g/private/data", 6, 0),
     ("/env", 7, 7),
     ("/env/v", 6, 6),
 ];
@@ -59,6 +63,12 @@ fn run_as(name: &str) -> Arc<Nspace> {
 fn each_file_is_for_whom_it_says() {
     let _lock = lock_for_test();
     reset_for_test();
+    let owners = run_as("r9");
+    let posts = [("/srv/shared", OWRITE, 0o666), ("/srv/private", OWRITE, 0o600)];
+    let made = posts.into_iter().chain([("#g/private", OREAD, ninep::DMDIR | 0o700)]);
+    for (path, mode, perm) in made.clone() {
+        drop(namespace::create(&owners, path.as_bytes(), mode, perm).expect(path));
+    }
     for name in ["r9", "ann", "none"] {
         let ns = run_as(name);
         for (path, host, others) in FILES {
@@ -75,6 +85,36 @@ fn each_file_is_for_whom_it_says() {
                 );
             }
         }
+    }
+    drop(run_for_test("owner"));
+    for (path, ..) in made {
+        assert_eq!(namespace::remove(&owners, path.as_bytes()), Ok(()));
+    }
+    reset_for_test();
+}
+
+/// The records of the files that aren't everybody's say the same as the checks.
+#[test]
+fn a_record_has_the_mode() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let ns = run_as("r9");
+    for (path, mode) in [
+        ("#f/fb", 0o600),
+        ("#f/fbctl", 0o600),
+        ("#i/mouse", 0o400),
+        ("#i/mousein", 0o200),
+        ("#A/audio", 0o220),
+        ("#A/volume", 0o660),
+        ("#A/audiostat", 0o444),
+        ("#w/wdctl", 0o644),
+        ("/dev/time", 0o644),
+        ("/env/v", 0o600),
+    ] {
+        let chan = namespace::lookup(&ns, path.as_bytes(), true).expect(path);
+        let mut buf = [0; RECORD_MAX];
+        let len = stat(&chan, &mut buf).expect("a record");
+        assert_eq!(ninep::Stat::decode(&buf[..len]).expect("it decodes").mode, mode, "{path}");
     }
     reset_for_test();
 }

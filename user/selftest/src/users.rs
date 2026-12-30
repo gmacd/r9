@@ -82,8 +82,8 @@ fn check_files() {
     }
     expect(File::create("/env/users", OWRITE, 0o666).is_ok(), "a variable is not made");
     expect(libr9::path_remove("/env/users").is_ok(), "a variable stays");
-    let made = File::create("/dev/new", OWRITE, 0o666);
-    expect(made.is_err_and(|err| err == ERR_PERM), "a file is made in /dev");
+    let made = File::create("#c/new", OWRITE, 0o666);
+    expect(made.is_err_and(|err| err == ERR_PERM), "a file is made among the console's");
 }
 
 /// Run `check` in a child made with `flags`, and wait for its end.

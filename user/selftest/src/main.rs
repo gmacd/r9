@@ -2291,7 +2291,7 @@ fn check_fd() {
     check_lists("/fd", &FD_FILES);
     let mut path = [0u8; PATH_BUF_LEN];
     if libr9::open(fd_path(null, "", &mut path), libr9::OREAD).is_some()
-        || !last_error_is("file not open for that")
+        || !last_error_is("permission denied")
     {
         libr9::exits("selftest: /fd opened a file for more than it was open for");
     }

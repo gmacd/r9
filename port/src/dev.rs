@@ -20,7 +20,7 @@ use crate::chan::{Chan, Node, Private, Qid};
 use crate::proc::User;
 use crate::shared::Shared;
 use crate::sleep::Wait;
-use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The most bytes a path holds: the limit the open path enforces.
 pub const PATH_MAX: usize = 256;
@@ -627,6 +627,14 @@ fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
     if needs & !allowed == 0 { Ok(()) } else { Err(ERR_PERM) }
 }
 
+/// Fail with [`ERR_PERM`] unless the running process may remove the file `qid`, now or at a close.
+fn check_remove(dev: &dyn Dev, qid: Qid) -> crate::Result<()> {
+    if dev.owner(qid) == Owner::Host && !crate::proc::is_host_owner() {
+        return Err(ERR_PERM);
+    }
+    Ok(())
+}
+
 /// What [`check`] needs for an open with `mode`.
 fn open_needs(mode: u64) -> u32 {
     let access = match mode & 3 {
@@ -646,6 +654,9 @@ fn open_needs(mode: u64) -> u32 {
 pub fn open(chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
     let dev = DEVICES[chan.dev()].dev;
     check(dev, chan.qid(), open_needs(mode))?;
+    if mode & ORCLOSE != 0 {
+        check_remove(dev, chan.qid())?;
+    }
     let opened = dev.open(chan, mode)?;
     if opened.set_open(mode) {
         opened.open_members()?;
@@ -670,9 +681,7 @@ pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Ar
 /// remove by way of another reference fails.  Only the owner of the file and the host's may.
 pub fn remove(chan: Arc<Chan>) -> crate::Result<()> {
     let dev = DEVICES[chan.dev()].dev;
-    if dev.owner(chan.qid()) == Owner::Host && !crate::proc::is_host_owner() {
-        return Err(ERR_PERM);
-    }
+    check_remove(dev, chan.qid())?;
     if !chan.set_gone() {
         return Err(ERR_NOENT);
     }
@@ -771,6 +780,13 @@ pub fn record_with_len(dev: usize, qid: Qid, name: &str, length: u64) -> Record<
 pub(crate) const RECORD_MAX: usize =
     ninep::HEADER_LEN + 4 * (ninep::STR_HEADER_LEN + crate::chan::NAME_LEN);
 
+/// The most bytes that the stat record of a file of the kernel's own holds, whose users have names of
+/// at most [`USER_LEN`](crate::proc::USER_LEN) bytes.
+const OWN_RECORD_MAX: usize = ninep::HEADER_LEN
+    + 4 * ninep::STR_HEADER_LEN
+    + crate::chan::NAME_LEN
+    + 3 * crate::proc::USER_LEN;
+
 /// Write the stat records of the directory's children into `buf`,
 /// returning the bytes written: whole records, as many as fit, the
 /// offset counting the bytes of the records before it.  A buffer too
@@ -798,7 +814,7 @@ pub fn read_records_with_len(
     let mut written = 0;
     let mut before = 0u64;
     for (qid, name, length) in children {
-        let mut scratch = [0u8; RECORD_MAX];
+        let mut scratch = [0u8; OWN_RECORD_MAX];
         let n = record_with_len(dev, qid, name.as_ref(), length).encode(&mut scratch)?;
         if before + n as u64 <= offset {
             before += n as u64;

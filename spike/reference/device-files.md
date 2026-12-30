@@ -102,6 +102,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 
 - Until T9 every process is the host's, and nothing is refused that was allowed, but for a mode that a file doesn't have: a write to `pid` says `permission denied` and not `bad argument`.
 - A disk that is only read says `permission denied` when it is opened for writing, as before.
+- `test -r`, `-w` and `-x` go by the user: the bits for all, the owner's and those of a group with the user's name.
 - `ls -l` shows other modes. The checks at the prompt that have them must change.
 
 ## 5. What is done

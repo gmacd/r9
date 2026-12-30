@@ -76,6 +76,8 @@ const FILES: [(File, &str); 2] = [(File::Ctl, "ctl"), (File::Data, "data")];
 struct Named {
     number: u64,
     name: Name,
+    /// Who may do what with its files, as whoever made it said.
+    perm: u32,
     memory: Option<Arc<Shared>>,
 }
 
@@ -175,7 +177,7 @@ impl Dev for Segments {
         Ok(match qid {
             _ if qid == root_qid() => 0o777,
             _ if qid.is_dir() => 0o555,
-            _ => 0o666,
+            _ => with_segment(qid.path >> FILE_BITS, |seg| Ok(seg.perm))?,
         })
     }
 
@@ -203,7 +205,7 @@ impl Dev for Segments {
             return Err(ERR_BADARG);
         }
         let number = NEXT_NUMBER.fetch_add(1, Ordering::Relaxed);
-        let named = Named { number, name: Name::new(name)?, memory: None };
+        let named = Named { number, name: Name::new(name)?, perm: perm & 0o666, memory: None };
         let chan = dir.child(Node::from(qid_of(number, File::Dir)), name)?;
         SEGMENTS.with(|segments| {
             if segments.iter().flatten().any(|other| other.name.as_str() == named.name.as_str()) {
@@ -341,7 +343,7 @@ mod tests {
     }
 
     fn make(name: &str, mode: u64) -> crate::Result<Arc<Chan>> {
-        dev::create(&*walk("")?, name.as_bytes(), mode, ninep::DMDIR)
+        dev::create(&*walk("")?, name.as_bytes(), mode, ninep::DMDIR | 0o600)
     }
 
     fn control(name: &str, message: &str) -> crate::Result<usize> {
