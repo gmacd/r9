@@ -258,8 +258,19 @@ pub(super) fn until_gone(parents: &[u64], mut f: impl FnMut(u64, usize)) {
 
 /// Send one of the messages to the process `pid`, or a note.  One that was stopped is looked at.
 fn bother(pid: u64, turn: usize) {
-    const MESSAGES: [&str; 8] =
-        ["stop", "waitstop", "stop", "startstop", "hang", "stop", "nohang", "stop"];
+    const MESSAGES: [&str; 11] = [
+        "stop",
+        "startsyscall",
+        "waitstop",
+        "startsyscall",
+        "stop",
+        "startstop",
+        "hang",
+        "startsyscall",
+        "stop",
+        "nohang",
+        "startsyscall",
+    ];
     match turn % 13 {
         11 => _ = may_send(pid, "kill"),
         12 => {

@@ -312,7 +312,7 @@ of the context that the note interrupted, which the kernel keeps. Both chains to
 | `fd` | the current directory, then Plan 9's line for each descriptor | |
 | `text` | the file that was executed, opened to read | |
 | `syscall` | the call the process is in or was stopped at, as text | |
-| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `broken <why>` | the messages below |
+| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `syscall done`, `note <text>`, `broken <why>` | the messages below |
 | `/proc/crash` (in the root) | the last 8 crashes | `clear` |
 | `/proc/broken` (in the root) | how many Broken processes are kept at most | a number, 0 to 8 |
 
@@ -388,6 +388,8 @@ What that leaves open, settled for T6:
 - **`hang`.** The registers must be there at the stop, but an exec used to enter its program with no frame. It now writes the program's first registers over the frame of its own call, and goes back through that.
   So any stop that is pending at an exec comes before the first instruction, too.
 - **A process that has not run yet** (a fork's child, a program of the boot) has no frame, so it can't stop before its first instruction. It enters its program and stops at its next interrupt or call.
+- **`startsyscall`** (T10). At the entry the process has begun nothing, and a `kill` there keeps the call from being done. The call goes with the arguments that it came with, whatever is written to `regs`. `start`, `startstop` or `step` from there runs the call without a stop at its end; `step` then does one instruction more. The mark is for one stop of any kind. A child has it if the parent's fork is traced, and shows as `pending` until its first call.
+- **`syscall`** is made from the record when it is read, with the memory as it is then. A traced exec has its path at the entry only. When the process isn't traced, or its program goes on, it is empty.
 - **The read of `ctl`** gives the pid, then a blank and the reason when there is one, and a newline. A stop that is pending shows as `pending`, so that `stack` can tell whether somebody else asked. Of a note, the text up to the first newline.
 - **`status`** says `Stopped`. **Kernel processes** refuse all these messages, as `kill`: `permission denied`.
 - **Who may write.** Anybody, as with `kill`; `ctl` opens to read, to write, or both.
@@ -516,7 +518,7 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 | 2 | Names in each program, or beside it on the card? | **In it.** About 11 % more file. Doom's image doesn't matter here |
 | 3 | Keep Broken processes by default? | **Yes, at most 4**, as Plan 9 and 9front, none above 64 MiB. `/proc/broken` changes it; the automatic checks set 0 where they look for leaks |
 | 4 | Should a crash print its stack by itself? | **No**: the shell says the status as now, and `stack` shows the rest. A print would run over the desktop |
-| 5 | Lines (T13) in every program, 15 to 23 % more? | **Decide after T4.** For panics the place is in the message already |
+| 5 | Lines (T13) in every program, 15 to 23 % more? | **Decided on 2026-12-30: for calls only, about 6 % (decision 76).** For panics the place is in the message already |
 | 6 | A stop that also returns for a process asleep in a call, unlike Plan 9? | **Yes**: hung programs are half of why M17 exists |
 | 7 | A small `db`, or something like acid? | **Small `db`** |
 | 8 | May anybody debug any process until M20? | **Yes**, as with `kill` and `note` today. M20 then puts an owner on these files |

@@ -236,7 +236,8 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// own.  It shares the text the caller runs, with the file that came from, and the memory it
 /// has attached, at the same addresses.
 /// It has the caller's name, arguments and program until it execs.  It has the
-/// caller's note handler, stops after an exec if the caller would, and is in its note group
+/// caller's note handler, stops after an exec if the caller would,
+/// and at its first system call if the caller is traced, and is in its note group
 /// unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
 /// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have

@@ -1,7 +1,7 @@
 [workspace]
 exclude = ["doom"]
 resolver = "2"
-members = ["libr9", "acme", "init", "selftest", "echo", "cat", "awk", "bc", "man", "libc", "chello", "bind", "unmount", "usbd", "mount", "ns", "ps", "kill", "ls", "menu", "ramfs", "screentest", "fbtext", "fbflip", "wc", "mkdir", "rm", "cp", "mv", "date", "db", "diskfs", "grep", "sed", "sort", "uniq", "ed", "rc", "basename", "mc", "pbd", "prep", "pwd", "sleep", "tone", "tee", "test", "touch", "cal", "chmod", "cmp", "time", "comm", "dd", "diff", "du", "file", "fmt", "join", "split", "stack", "strings", "sum", "tail", "tar", "tr", "xd", "window", "wsys"]
+members = ["libr9", "acme", "init", "selftest", "echo", "cat", "awk", "bc", "man", "libc", "chello", "bind", "unmount", "usbd", "mount", "ns", "ps", "kill", "ls", "menu", "ramfs", "screentest", "fbtext", "fbflip", "wc", "mkdir", "rm", "cp", "mv", "date", "db", "diskfs", "grep", "sed", "sort", "uniq", "ed", "rc", "basename", "mc", "pbd", "prep", "pwd", "ratrace", "sleep", "tone", "tee", "test", "touch", "cal", "chmod", "cmp", "time", "comm", "dd", "diff", "du", "file", "fmt", "join", "split", "stack", "strings", "sum", "tail", "tar", "tr", "xd", "window", "wsys"]
 
 # No debug info. The symbol table stays, for a debugger on the host and for
 # xtask, which strips what the kernel image and the card carry.
