@@ -290,7 +290,8 @@ pub fn measure_clock(id: u32) -> Answer<u32> {
 }
 
 /// The message that sets the clock `id` to `rate` Hz.  Its value is a word longer than that of
-/// the other tags: 0 there leaves the firmware's other settings as they are.
+/// the other tags.  The word is about the clock of the CPUs alone: with 0 the firmware also sets
+/// the voltage and the clocks that go with a faster one.
 fn clock_rate_request(id: u32, rate: u32) -> [u32; 9] {
     [36, 0, TagId::SetClockRate as u32, 12, 0, id, rate, 0, 0]
 }

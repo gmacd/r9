@@ -206,8 +206,10 @@ Go on only if clock 13 is on and its rate isn't 0. Linux keeps it at 120 MHz or 
 unanswered tag means "don't know": then rely on r9 having found the running scaler
 channel and a display's framebuffer, with the watchdog as the net.
 
-Setting clock 13 (tags 0x0003_8001 and 0x0003_8002) should not be needed with a
-picture on the screen. Don't lower it.
+After a cold start clock 13 may be on with a rate of 0 Hz, though there is a picture (S-65, seen on the board).
+Then set it: tag 0x0003_8002, whose value is 12 bytes, the clock's number, the rate in Hz, and a word that matters
+only for the CPUs' clock (0: the firmware also raises voltage and memory for a faster one; 1: it doesn't). The answer
+has 8 bytes, the number and the rate that it took, which may be another. Measure it after that. Don't lower a clock that runs.
 
 ### Audio clock
 
