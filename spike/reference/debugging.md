@@ -477,7 +477,7 @@ Settled for T9, with what the Arm ARM says (section 5):
 - Made by `xtask` on the host from the unstripped ELF: demangled, sorted by address, each with a 4-byte offset. Later the line table follows.
 - **In the ELF, not beside it.** The loader reads only `PT_LOAD`, so a section costs no memory in a process. It can't be of another build. It grows the boot image by
   about 290 KB for the core, and the card by 430 KB more. A beside-file would be smaller to load, but can go stale, which gives wrong names without a sign.
-- Inlined functions don't appear in a stack by names alone. With opt-level 1 that hides few; the line table shows the innermost place. A full list of inlined
+- Inlined functions don't appear in a stack by names alone. With opt-level 1 that hides few; the lines of T13 show the place in the function that is named. A full list of inlined
   frames needs more of the DWARF, and is left for later.
 - The unstripped ELFs stay on the host under `user/target`, for `gdb`.
 

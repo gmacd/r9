@@ -579,6 +579,7 @@ that is short of memory. So:
 A place for every instruction would take 2.33 MB (`checkpoints/M17-T13-cost.md`). What is given up is the line of a fault that isn't at a call; the function and the distance into it are still shown.
 
 - The place is the line in r9's own code where the compiler has put a function of Rust's library there. A C program has its own files.
+- Where the compiler has put a small function of r9's own into another, the place is that in the outer one, whose name the line has. This was chosen by the agent after the review, and not asked: the place in the inner one was in another file for 41 % of the kernel's calls.
 - Paths are short and from the top of the tree, as `port/src/proc/text.rs:41`, so that a click can find the file (M21).
 - A return address belongs to the call before it, so 4 is taken from it first, as for the names.
 - A program that isn't the one that ran gives no lines, as it gives no names. A panic prints its stack also when the table is damaged.
