@@ -735,6 +735,14 @@ fn a_mount_is_in_the_name_space() {
         let tmp = lookup(&current_ns(), b"/tmp", false).expect("it is there");
         current_ns().bind(&dir, &tmp, MREPL).expect("it binds");
         assert!(read().contains("\nbind /mnt/d1 /tmp\n"), "{}", read());
+        let (env, mnt) =
+            (lookup(&current_ns(), b"#e", true), lookup(&current_ns(), b"/mnt", false));
+        let mnt = mnt.expect("it is there");
+        current_ns().bind(&env.expect("it is there"), &mnt, MAFTER).expect("it binds");
+        let union = lookup(&current_ns(), b"/mnt", true).expect("it is there");
+        current_ns().bind(&union, &tmp, MREPL).expect("it binds");
+        assert!(read().contains("\nbind -a '#e' /mnt\nbind /mnt /tmp\n"), "{}", read());
+        drop(union);
         current_ns().unmount(None, &tmp).expect("it goes");
         drop(dir);
         let null = path_call(page, OPEN, b"/dev/null", [ORDWR, 0]);

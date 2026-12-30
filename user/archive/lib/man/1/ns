@@ -48,6 +48,12 @@ What it prints.
 .IR rc (1)
 .SH BUGS
 A name can be wrong if a file was renamed, or something else was bound over it or unmounted, since.
+So a directory that was bound to itself, as by
+.LR "bind -c /tmp /tmp" ,
+loses what was bound to it before.
+.PP
+A copy of a union that has its own directory in it is made again only as long as neither has
+lost a member, and if it was bound by the same name.
 .PP
 There is no line for what was unmounted, so a new name space keeps what it has from the start.
 .PP

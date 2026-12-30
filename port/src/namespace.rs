@@ -1370,6 +1370,26 @@ mod tests {
         assert_eq!(names()[1], bound(None, b"/other"));
     }
 
+    /// A union and its copy that have each lost another member have as many members, but the copy is
+    /// not made by a bind of the union.
+    #[test]
+    fn a_copy_of_other_members_is_not_whole() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        let find = |name: &[u8], crosses| lookup(&ns, name, crosses).expect("it is there");
+        let (bin, tmp) = (find(b"/bin", false), find(b"/tmp", false));
+        for new in [b"#e", b"#s"] {
+            ns.bind(&find(new, true), &tmp, MAFTER).expect("it binds");
+        }
+        ns.bind(&find(b"/tmp", true), &bin, MREPL).expect("it binds");
+        let is_one =
+            || ns.binds().expect("there is memory").iter().any(|bind| bind.union().is_some());
+        assert!(is_one());
+        ns.unmount(Some(&find(b"#e", true)), &tmp).expect("it goes");
+        ns.unmount(Some(&find(b"#s", true)), &bin).expect("it goes");
+        assert!(!is_one());
+    }
+
     /// The binds that a name space gives make the same one, whatever binds and unmounts made it.
     #[test]
     fn the_binds_make_the_name_space_again() {
