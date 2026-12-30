@@ -1,10 +1,10 @@
-//! The checks of `stack`: the names of the functions of programs that crashed, and what it does
-//! with a program's file that is not as it was.  What it prints for a record is tested where the
-//! `debug` crate is.
+//! The checks of `stack`: the names of the functions of programs that crashed and the lines of
+//! their calls, and what it does with a program's file that is not as it was.  What it prints for
+//! a record is tested where the `debug` crate is.
 
 use alloc::format;
 
-use super::crashes::crash_in_handler;
+use super::crashes::{HANDLER_CALL, crash_in_handler};
 use super::harness::{Ran, capture, expect, read_file, remove_all, write_file};
 use super::*;
 
@@ -16,7 +16,7 @@ const COPY: &str = "/tmp/stacked";
 const OTHER: &str = "not the file that ran, or changed since";
 
 /// How a table of names starts in a file.
-const TABLE: &[u8] = b"r9n\x01";
+const TABLE: &[u8] = b"r9n\x02";
 
 /// Run every check.  The path of this program, in `/bin`, leads to its file meanwhile.
 pub fn check() {
@@ -70,10 +70,20 @@ fn check_names() -> u64 {
     let (pid, status) = crash_in_handler();
     let first = format!("{pid} selftest: {status}\n    crashes_inner+0xc\n");
     let callers = "    crashes_middle+0xc\n    crashes_outer+0xc\n    selftest::";
+    let call = format!(" user/selftest/src/crashes.rs:{HANDLER_CALL}\n");
     let interrupted = "  in a note handler, which interrupted\n    crashes_inner+0x18\n";
     shows(
         pid,
-        &[&first, callers, "crashes::handle+", interrupted, callers, "    main+", "    _start+"],
+        &[
+            &first,
+            callers,
+            "crashes::handle+",
+            &call,
+            interrupted,
+            callers,
+            "    main+",
+            "    _start+",
+        ],
     );
     pid
 }
@@ -93,7 +103,17 @@ fn check_files() -> u64 {
         shows(pid, &[&why, "\n    0x", "\n    0x"]);
     };
     let pid = crash();
-    shows(pid, &["    abort+", "    main+", "    _start+"]);
+    let calls = [
+        "    abort+",
+        " user/libc/src/lib.rs:",
+        "    chello_main+",
+        " user/chello/c/chello.c:",
+        "    main+",
+        " user/chello/src/main.rs:",
+        "    _start+",
+        " user/libr9/src/lib.rs:",
+    ];
+    shows(pid, &calls);
     let is_damaged = stack(&[&format!("{pid}")]).output.contains("is damaged");
     expect(!is_damaged, "a stack was said to be damaged");
 

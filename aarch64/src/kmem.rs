@@ -71,7 +71,8 @@ pub fn text() -> VirtRange {
     VirtRange::new(KZERO + code.start, KZERO + code.end)
 }
 
-/// The room for the names of the functions, at the start of which `cargo xtask dist` puts them.
+/// The room for the names of the functions and the lines of their calls, at the start of which
+/// `cargo xtask dist` puts them.
 #[cfg(not(test))]
 pub fn names() -> &'static [u8] {
     let (start, end) = unsafe { (names_pa.as_ptr().addr(), erodata_pa.as_ptr().addr()) };

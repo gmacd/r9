@@ -1,15 +1,16 @@
-//! A crash as it is printed, with the names of its functions.
+//! A crash as it is printed, with the names of its functions and the lines of its calls.
 
 use core::fmt::{self, Write};
 
 use crate::elf::CALL_LEN;
-use crate::{Chain, Crash, Function, Names};
+use crate::{Chain, Crash, Function, Line, Names};
 
 /// The most bytes that are printed of a name.
 const NAME_MAX: usize = 256;
 
 /// Write `crash` to `out`: a line with the pid, the program and the reason, and one for each
-/// function, the newest first, with how far into it the address is.
+/// function, the newest first, with how far into it the address is, and for a call its file and
+/// line.
 ///
 /// A return address is looked up as that of the call before it, since a call that never returns
 /// can be the last instruction of its function.  The link register is shown as `perhaps`, unless
@@ -70,7 +71,7 @@ impl<'a, W: Write + ?Sized, F: FnMut(u64) -> bool> Lines<'a, W, F> {
     /// Write the stack that leads to `pc`, where the link register was `lr`, by its return
     /// addresses, the newest first.
     pub fn chain(&mut self, pc: u64, lr: u64, returns: impl Iterator<Item = u64>) -> fmt::Result {
-        self.line(pc, Some(pc), "")?;
+        self.line(pc, Some(pc), "", None)?;
         let mut returns = returns.peekable();
         let is_told = returns.peek() == Some(&lr) || self.is_in_one(pc, lr);
         if lr != 0 && !is_told {
@@ -94,13 +95,24 @@ impl<'a, W: Write + ?Sized, F: FnMut(u64) -> bool> Lines<'a, W, F> {
     /// Write the line of a return address.
     fn returned_to(&mut self, address: u64, note: &str) -> fmt::Result {
         let call = address.checked_sub(CALL_LEN).filter(|_| (self.follows_call)(address));
-        self.line(address, call, note)
+        let place = call.and_then(|call| self.names?.line(call));
+        self.line(address, call, note, place)
     }
 
-    /// Write the line of `address`, by the name of the function that has `known`.
-    fn line(&mut self, address: u64, known: Option<u64>, note: &str) -> fmt::Result {
+    /// Write the line of `address`, by the name of the function that has `known`, with `place`.
+    fn line(
+        &mut self,
+        address: u64,
+        known: Option<u64>,
+        note: &str,
+        place: Option<Line>,
+    ) -> fmt::Result {
         let function = known.and_then(|known| self.names?.find(known));
-        writeln!(self.out, "    {}{note}", Place { address, function })
+        write!(self.out, "    {}{note}", Place { address, function })?;
+        if let Some(Line { file, line }) = place {
+            write!(self.out, " {}:{line}", Cut(file))?;
+        }
+        writeln!(self.out)
     }
 }
 
@@ -119,9 +131,18 @@ impl<'a> Place<'a> {
 impl fmt::Display for Place<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Some(function) = self.function else { return write!(f, "{:#x}", self.address) };
-        let name = &function.name[..function.name.floor_char_boundary(NAME_MAX)];
-        let cut = if name.len() < function.name.len() { "..." } else { "" };
-        write!(f, "{}{cut}+{:#x}", Clean(name), self.address - function.start)
+        write!(f, "{}+{:#x}", Cut(function.name), self.address - function.start)
+    }
+}
+
+/// A name or a path from a table, of which at most [`NAME_MAX`] bytes are written.
+struct Cut<'a>(&'a str);
+
+impl fmt::Display for Cut<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = &self.0[..self.0.floor_char_boundary(NAME_MAX)];
+        let cut = if text.len() < self.0.len() { "..." } else { "" };
+        write!(f, "{}{cut}", Clean(text))
     }
 }
 

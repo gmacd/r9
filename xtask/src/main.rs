@@ -23,6 +23,7 @@ mod expect;
 mod fat;
 mod frames;
 mod gdb;
+mod lines;
 mod names;
 mod programs;
 mod records;
