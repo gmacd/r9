@@ -14,17 +14,17 @@ Updated: 2026-12-30
 | M14, Doom | done |
 | M15, the SD card image | all code is merged. Writing (T3), loss of power (T4) and speed (T5) were tried on the board on 2026-12-30; the speed is below what is wanted (S-91) |
 | M16, Bluetooth | an outline. It needs the board from its first step |
-| M17, debugging | in work. Merged: T1 to T7, T11 and T12. T8 and T9, writes and the debugger `db`, are reviewed on `spike/m17-t9-step` and wait for their stress. T10, `ratrace`, is in review. T13, file and line in stacks for calls only, was agreed by Graham on 2026-12-30 |
-| M18, shared memory | in work: T1 on `spike/m18-t1` |
+| M17, debugging | merged but for T13, file and line in stacks, which is in `spike/integrate9` with its gate running |
+| M18, shared memory | in work. Merged: T1. T2 and T3 are reviewed on `spike/m18-t3` and were tried on the board, for `spike/integrate10` |
 | M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar`, `dircp` and `time` with user and system times too. `bc`, `fmt`, `file` and `ns` are reviewed and come next |
-| M20, users | designed and decided on 2026-12-30 (`reference/users.md` on `spike/m20-users`); posts for mounts only come first |
+| M20, users | in work. T6 is in `spike/integrate9`; T1 to T4 are for `spike/integrate10`, T3 still in review. Graham reads `reference/what-users-may-not.md` before the round that turns the checks on (T9, T10) |
 | M21, the plumber | designed and decided on 2026-12-30 (`reference/plumber.md` on `spike/m21-plumber`); after M20-T4 |
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
 
 ## Waiting for Graham
 
 - A choice: whether a window goes when its program has ended and one with `&` goes on (S-67).
-- A choice, once it is timed on the board: records of calls in all functions, or only in those that call others (decision 67).
+- Three choices about files on the disk (`checkpoints/S-91-plan.md` on `spike/s91-speed`), each recommended: a replacement in one step by a wstat to `/name` (S-92), `diskfs -r` clearing up after a save that was cut (S-90), and the time of the last access written less often.
 
 ## On the board so far
 
@@ -32,6 +32,7 @@ Updated: 2026-12-30
 - The desktop with its menus and `acme` were used by Graham the same evening, at 136c723 (`milestones/M9-desktop.md`, `milestones/M10.md`).
 - The board starts from the SD card alone, and Doom plays from it.
 - 2026-12-30, at 375eaea: the whole of `checkpoints/next-board-session.md` but steps 1b and the card in the computer. The results are at the end of `hardware/H5.md`.
+- 2026-12-30, by network boot with the self-tests: 153195e 11 of 11, b132131 (`halt`, `shutdown`, `reboot`, line numbers) 5 of 5, M18-T3 at 518372a 5 of 5; `reboot` 8 of 8 at 1089c2f. A step with the card in follows for S-91.
 - The debug connector inside the case is untested; the console is on the header UART.
 
 ## How to resume
