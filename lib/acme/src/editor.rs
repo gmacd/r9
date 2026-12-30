@@ -166,6 +166,17 @@ pub enum Side {
     Right,
 }
 
+/// Who has what was cut or copied last in an editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Other programs don't have it yet, and if `is_told` the user knows.
+    New { is_told: bool },
+    /// They have it, or had it until something else was cut.
+    Shared,
+    /// It is too large for them, and they have nothing until something else is cut.
+    Alone,
+}
+
 /// Gives what was cut or copied last in any program, or `None` when that is not known.
 pub type Shared<'a> = &'a mut dyn FnMut() -> Option<Vec<u8>>;
 
@@ -180,8 +191,7 @@ pub struct Editor {
     pub(crate) watches: Vec<Watch>,
     /// What was cut or copied last.
     snarf: Vec<u8>,
-    /// Whether that was here, and other programs can't have it yet.
-    is_snarf_new: bool,
+    held: Held,
     /// The text in which something was selected or typed last, if it is still there.
     pub(crate) last: Option<TextId>,
     /// The column where the user did that last, which may be gone.
@@ -210,7 +220,7 @@ impl Editor {
             uses: 0,
             watches: Vec::new(),
             snarf: Vec::new(),
-            is_snarf_new: false,
+            held: Held::Shared,
             last: None,
             active: None,
             era: 0,
@@ -732,17 +742,28 @@ impl Editor {
 
     pub fn set_snarf(&mut self, bytes: Vec<u8>) {
         self.snarf = bytes;
-        self.is_snarf_new = true;
+        self.held = Held::New { is_told: false };
     }
 
-    /// What was cut or copied here, until [`share_snarf`](Editor::share_snarf) is called after that.
+    /// What was cut or copied here, until one of the next two says what became of it.
     pub fn new_snarf(&self) -> Option<&[u8]> {
-        self.is_snarf_new.then_some(&self.snarf)
+        matches!(self.held, Held::New { .. }).then_some(&self.snarf)
     }
 
     /// Take it that other programs have what was cut or copied here.
     pub fn share_snarf(&mut self) {
-        self.is_snarf_new = false;
+        self.held = Held::Shared;
+    }
+
+    /// Take it that they can't have it, and have nothing now.
+    pub fn keep_snarf(&mut self) {
+        self.held = Held::Alone;
+    }
+
+    /// Take it that they can't have it yet, and return whether the user is to be told.
+    pub(crate) fn delay_snarf(&mut self) -> bool {
+        core::mem::replace(&mut self.held, Held::New { is_told: true })
+            != Held::New { is_told: true }
     }
 
     /// A copy of what is selected in `id`, if anything is.
@@ -765,14 +786,15 @@ impl Editor {
     }
 
     /// Put what was cut or copied last in place of the selection, and select it.  Return
-    /// false when there is nothing.  That is what `shared` gives, unless that is nothing or
-    /// something was cut here that others can't have yet.
+    /// false when there is nothing.  That is what `shared` gives, unless something was cut here
+    /// that others don't have.
     pub(crate) fn paste(&mut self, id: TextId, run: Run, shared: Shared) -> Result<bool, Error> {
         let mut pane = self.desk.pane_mut(id)?;
-        if !self.is_snarf_new
-            && let Some(bytes) = shared().filter(|bytes| !bytes.is_empty())
+        if !matches!(self.held, Held::New { .. })
+            && let Some(bytes) = shared()
+            && !(bytes.is_empty() && self.held == Held::Alone)
         {
-            self.snarf = bytes;
+            (self.snarf, self.held) = (bytes, Held::Shared);
         }
         if self.snarf.is_empty() {
             return Ok(false);

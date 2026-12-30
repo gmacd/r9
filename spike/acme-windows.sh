@@ -16,29 +16,39 @@ resize() {
     count=$((count + 1))
     shell "for(w in /mnt/[0-9]*) echo resize $1 >\$w/wctl; echo resized^' it' $count" "resized it $count"
 }
-# Type two keys in the file, whose first row is at the height $3 then, so that both of acme's pictures were
+# See whether the window looks as it did the last time, and have $picture be its sum.  A screenshot can
+# have the upper part of a frame and the lower one of that before.
+is_at_rest() {
+    sleep 0.1
+    has_pixels
+    before=$picture
+    picture=$(sum_of 10 30 "$1" "$2")
+    [ "$picture" = "$before" ]
+}
+# Type two keys in the file, whose second row is at the height $3 then, so that both of acme's pictures were
 # drawn, and have $picture be the sum of the window, which has the width $1 and the height $2.
 picture_of() {
-    # A new acme knows where the mouse is once that moves.
-    go 210 300
-    go 200 300
+    # The caret shows that acme has the click.  A key could get there before a mere move.
+    click $left 300 124
+    wait_for "no caret at the end of the line" has_pixels 36,115,000000 36,132,000000 46,115,$body
     type_keys x
-    wait_for "typing changes nothing" has_pixels "16,84,$filled" 36,$(($3 + 1)),000000 36,$(($3 + 18)),000000
+    wait_for "typing changes nothing" has_pixels "16,84,$filled" 46,$(($3 + 1)),000000 46,$(($3 + 18)),000000
     type_keys y
-    wait_for "typing changes nothing" has_pixels 46,$(($3 + 1)),000000 46,$(($3 + 18)),000000
-    picture=$(sum_of 10 30 "$1" "$2")
+    wait_for "typing changes nothing" has_pixels 56,$(($3 + 1)),000000 56,$(($3 + 18)),000000
+    picture=
+    wait_for "the picture doesn't come to rest" is_at_rest "$1" "$2"
 }
 shell "cp /n/disk/c c; echo c^' is there'" "c is there"
 wait_for "the window is still there" has_pixels 500,400,304050
 echo "window -r 10 30 700 400 acme c &" >&4
 wait_for "no small window" has_pixels 300,84,$tag "16,84,ffffff" 600,400,$blank 750,400,304050
-picture_of 700 400 114
+picture_of 700 400 134
 small=$picture
 shell "kill acme | rc; echo small^' was killed'" "small was killed"
 until_shell gone "a kill leaves a process"
 wait_for "the window is still there" has_pixels 300,400,304050
 start c
-picture_of 1000 700 94
+picture_of 1000 700 114
 large=$picture
 shell "kill acme | rc; echo large^' was killed'" "large was killed"
 until_shell gone "a kill leaves a process"
@@ -47,27 +57,31 @@ wait_for "the window is still there" has_pixels 500,400,304050
 start c
 resize "10 30 700 400"
 wait_for "acme doesn't take the smaller size" \
-    has_pixels 300,84,$tag "16,84,ffffff" 600,400,$blank 750,400,304050
-picture_of 700 400 114
+    has_pixels 300,84,$tag 400,84,$blank "16,84,ffffff" 600,400,$blank 750,400,304050
+picture_of 700 400 134
 [ "$picture" = "$small" ] || fail "a window made smaller has another picture"
 resize "10 30 1000 700"
 wait_for "acme doesn't take the larger size" has_pixels 500,84,$tag "16,84,$filled" 800,700,$blank
 type_keys backspace backspace
-wait_for "the keys go nowhere after a resize" has_pixels 26,95,000000 36,95,$body 46,95,$body
-picture_of 1000 700 94
+wait_for "the keys go nowhere after a resize" has_pixels 36,115,000000 46,115,$body 56,115,$body
+picture_of 1000 700 114
 [ "$picture" = "$large" ] || fail "a window made larger has another picture"
 run "/tmp/t/c Del Snarf Undo Put" 74 Put
-until_shell "{sed 1q c | grep '^xy' >/dev/null}" "Put is not where it is seen"
+until_shell "{grep '^2xy' c >/dev/null}" "Put is not where it is seen"
 # Many sizes, one after another, end in the last.  One has no room for the second column, whose share
 # of the width is another after that.
 resize "10 30 300 200"
 resize "200 100 60 40"
+resize "200 100 14 100"
+resize "200 100 8 8"
 resize "10 30 1000 700"
 wait_for "acme doesn't take the last of many sizes" \
     has_pixels 900,62,$tag 900,700,$blank 100,700,$body 1005,40,$tag
-go 100 600
+wait_for "the caret is not where it was" has_pixels 56,215,000000 56,232,000000
+click $left 100 600
+wait_for "the click goes nowhere after many sizes" has_pixels 56,215,$body 56,232,$body
 type_keys z
-wait_for "the keys go nowhere after many sizes" has_pixels 16,104,$filled
+wait_for "the keys go nowhere after many sizes" has_pixels 16,124,$filled
 shell "kill acme | rc; echo resized^' was killed'" "resized was killed"
 until_shell gone "a kill leaves a process"
 wait_for "the window is still there" has_pixels 500,400,304050

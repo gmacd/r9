@@ -492,7 +492,9 @@ is newer than the file, so that is pasted.
 
 - **Too much for the file** (512 KiB): what a write that breaks off leaves is a part of the text, so acme then empties the file. It says so in `+Errors` and pastes its own copy. Leaving the older text there would have
   other windows, and acme too, paste something else than what was cut last.
-- **An empty file means acme's own copy**, so emptying `/dev/snarf` doesn't empty acme's.
+  For a moment the file has the part: a write that is refused doesn't undo those before it (decision 65).
+- **An empty file means acme's own copy only after that**, and else nothing: another acme may have emptied it for a text of its own.
+  Of two that each had too much, the first can't tell.
 - A file that can't be read is told of, and acme's own copy is pasted.
 
 ## 71. acme lays out anew before it takes a press in a window of another size
