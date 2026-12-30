@@ -29,12 +29,15 @@ case check
 	bad=()
 	old=/tmp/power.$pid
 	for(f in $files) {
-		n=`{sed 's/ .*//
+		if(! test -s $dir/$f) { echo $f is not there; bad=($bad $f) }
+		if not {
+			n=`{sed 's/ .*//
 1q' $dir/$f}
-		version $"n >$old
-		if(~ $f sort) sort -o $old $old
-		if(~ $#n 1 && cmp -s $old $dir/$f) echo $f $n is whole
-		if not { echo $f is not whole; bad=($bad $f) }
+			version $"n >$old
+			if(~ $f sort) sort -o $old $old
+			if(~ $#n 1 && cmp -s $old $dir/$f) echo $f $n is whole
+			if not { echo $f is not whole; bad=($bad $f) }
+		}
 	}
 	rm -f $old
 	if(! ~ $#bad 0) exit damaged

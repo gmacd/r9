@@ -7,6 +7,7 @@ use super::*;
 pub fn check() {
     check_test();
     check_sleep();
+    check_time();
     check_tee();
     check_touch();
     check_cmp();
@@ -147,6 +148,26 @@ fn check_cmp() {
     cmp(&["-s", "a", "none"]).expect_error("", "", "open");
     misused("cmp", "[-lLs] file1 file2 [offset1 [offset2]]", &[&[], &["a"], &["a", "b", "x"]]);
     libr9::println!("cmp: ok");
+}
+
+/// What `time` says of a command, and that it ends as that does.
+fn check_time() {
+    let time = |args: &[&str]| capture("/boot/bin/time", args, b"");
+    let is_time = |said: &str, command: &str| {
+        let time = said.strip_suffix('\n').and_then(|said| said.strip_suffix(command));
+        let time = time.and_then(|said| said.strip_suffix("r \t"));
+        let time = time.and_then(|time| time.split_once('.'));
+        time.is_some_and(|(seconds, rest)| {
+            seconds.parse::<u32>().is_ok() && rest.len() == 3 && rest.parse::<u32>().is_ok()
+        })
+    };
+    let ran = time(&["/boot/bin/echo", "a", "b"]);
+    expect(ran.output == "a b\n" && ran.status.is_empty(), "time spoiled a command");
+    expect(is_time(&ran.errors, "/boot/bin/echo a b"), "time said something else");
+    let ran = time(&["/boot/bin/sleep", "x"]);
+    expect(ran.status == "usage", "time lost a status");
+    misused("time", "command [arg ...]", &[&[]]);
+    libr9::println!("time: ok");
 }
 
 /// Where `tee` writes, and what ends it.  An interrupt may come while `tee` still opens its

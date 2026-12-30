@@ -172,7 +172,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 44] = [
+const BOOT_PROGRAMS: [&str; 45] = [
     "acme",
     "basename",
     "bind",
@@ -209,6 +209,7 @@ const BOOT_PROGRAMS: [&str; 44] = [
     "sort",
     "tee",
     "test",
+    "time",
     "tone",
     "touch",
     "uniq",
@@ -2815,7 +2816,8 @@ fn check_two_readers_share_a_union() {
     }
 }
 
-/// One child of [`check_two_readers_share_a_union`].
+/// One child of [`check_two_readers_share_a_union`].  Both directories have a `time`, so programs
+/// are told from the files of `/dev` by their mode.
 fn union_reader(bin: u64) -> ! {
     let dev_files = dev_files();
     let mut places = [0u8; UNION_RECORDS];
@@ -2826,8 +2828,14 @@ fn union_reader(bin: u64) -> ! {
             Some(n) => n,
             None => libr9::exits("read failed"),
         };
-        let name = libr9::Stat::decode(&buf[..n]).map_or("", |st| st.name);
-        let place = BOOT_PROGRAMS.iter().chain(&dev_files).position(|&known| known == name);
+        let (name, mode) = libr9::Stat::decode(&buf[..n]).map_or(("", 0), |st| (st.name, st.mode));
+        let is_program = mode & libr9::DMDIR == 0 && mode & 0o111 != 0;
+        let place = if is_program {
+            BOOT_PROGRAMS.iter().position(|&known| known == name)
+        } else {
+            let place = dev_files.iter().position(|&known| known == name);
+            place.map(|place| BOOT_PROGRAMS.len() + place)
+        };
         match (places.get_mut(got), place) {
             (Some(slot), Some(place)) => *slot = b'0' + place as u8,
             _ => libr9::exits("wrong record"),

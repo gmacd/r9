@@ -1,0 +1,24 @@
+#!/bin/rc
+# How fast the disk is, for a card that r9 started from: a program is started, a file is saved and
+# much is read, each three times. The first number is the seconds it took. Nothing but
+# $home/speed is written.
+rfork e
+small=/tmp/speed.$pid
+sed 200q /rc/bin/powertest /rc/bin/winmenu >$small
+cp /n/disk/bin/ed /tmp/ed.$pid
+echo '# start a program of' `{wc -c </n/disk/bin/ed} 'bytes: 0.1 is wanted'
+for(i in 1 2 3) time /n/disk/bin/ed - </dev/null
+echo '# the same from memory'
+for(i in 1 2 3) time /tmp/ed.$pid - </dev/null
+echo '# save a new file of' `{wc -c <$small} 'bytes: 0.2 is wanted'
+for(i in 1 2 3) { rm -f $home/speed; time cp $small $home/speed }
+echo '# save it over the old one'
+for(i in 1 2 3) time cp $small $home/speed
+echo '# read a file of' `{wc -c </n/disk/bin/acme} bytes
+for(i in 1 2 3) time cat /n/disk/bin/acme >/dev/null
+echo '# read 8388608 bytes of the card, without a file system'
+echo part speed 2048 18432 >/dev/sd0/ctl
+for(i in 1 2 3) time cat /dev/sd0/speed >/dev/null
+echo delpart speed >/dev/sd0/ctl
+rm -f $home/speed $small /tmp/ed.$pid
+echo '# done'

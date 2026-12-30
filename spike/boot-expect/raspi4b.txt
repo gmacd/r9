@@ -92,6 +92,7 @@ sed: ok
 ed: ok
 test: ok
 sleep: ok
+time: ok
 tee: ok
 touch: ok
 cmp: ok
