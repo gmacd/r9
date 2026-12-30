@@ -109,7 +109,7 @@ impl Machine {
         if start > end || end > text.len() {
             return Ok(None);
         }
-        let is_cut = !ends_line(text, end);
+        let is_cut = !ends_line(program, text, end);
         let text = &text[..end];
         self.reached.is_cut = is_cut;
         let start = match &mut self.scout {
@@ -215,8 +215,8 @@ impl Reached {
                 self.visits += 1;
                 let instruction = program.code[at as usize];
                 match instruction.op {
-                    Op::Start if !starts_line(text, offset) => break,
-                    Op::End if !ends_line(text, offset) => break,
+                    Op::Start if !starts_line(program, text, offset) => break,
+                    Op::End if !ends_line(program, text, offset) => break,
                     Op::End if self.is_cut && offset == text.len() => break,
                     Op::Start | Op::End | Op::Join => at = instruction.next,
                     Op::Save(slot) => {
@@ -251,17 +251,21 @@ pub fn next_rune(program: &Program, text: &[u8], offset: usize) -> Option<(u32, 
 
 /// Whether a line ends at `offset`, for one who comes from where the program does.
 pub fn is_edge(program: &Program, text: &[u8], offset: usize) -> bool {
-    if program.is_backward { ends_line(text, offset) } else { starts_line(text, offset) }
+    if program.is_backward {
+        ends_line(program, text, offset)
+    } else {
+        starts_line(program, text, offset)
+    }
 }
 
 /// Whether `offset` is where a line of `text` starts.
-fn starts_line(text: &[u8], offset: usize) -> bool {
-    offset == 0 || text.get(offset - 1) == Some(&b'\n')
+fn starts_line(program: &Program, text: &[u8], offset: usize) -> bool {
+    offset == 0 || !program.is_one_line && text.get(offset - 1) == Some(&b'\n')
 }
 
 /// Whether `offset` is where a line of `text` ends, before its newline if it has one.
-fn ends_line(text: &[u8], offset: usize) -> bool {
-    text.get(offset).is_none_or(|&byte| byte == b'\n')
+fn ends_line(program: &Program, text: &[u8], offset: usize) -> bool {
+    text.get(offset).is_none_or(|&byte| byte == b'\n' && !program.is_one_line)
 }
 
 /// Whether the instruction `op` takes `rune`.
@@ -274,7 +278,7 @@ pub fn takes(program: &Program, op: Op, rune: &Cased) -> bool {
             let is_in = program.ranges[from as usize..to as usize].iter().any(|&(low, high)| {
                 [rune.rune, rune.lower, rune.upper].iter().any(|c| (low..=high).contains(c))
             });
-            if negated { !is_in && !is_newline } else { is_in }
+            if negated { !is_in && (!is_newline || program.is_one_line) } else { is_in }
         }
         _ => false,
     }

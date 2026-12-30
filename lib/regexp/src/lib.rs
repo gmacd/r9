@@ -22,6 +22,7 @@
 //!   newline, but not where [`Regexp::find_at`] begins unless that is one.  `$` matches
 //!   at the end of a line: at the end of the text and just before each newline.
 //!   Neither takes the newline, so `a$\nb` matches all of `a`, newline, `b`.
+//! - With [`Options::one_line`] a newline ends no line, and is a character like any other.
 //!
 //! A caller whose pattern ends at a delimiter scans from the left, skips the character
 //! after each `\`, and stops at the first delimiter it comes to, in a class too.  In
@@ -134,6 +135,11 @@ pub struct Options {
     pub dot_newline: bool,
     /// Upper and lower case are the same.
     pub fold_case: bool,
+    /// The text is one line, whatever it holds: `^` and `$` match only at its ends, and newline is
+    /// a character like any other, for `.` and a negated class too.
+    pub one_line: bool,
+    /// A pattern, an alternative and what is in parentheses may be empty, and match nothing.
+    pub may_be_empty: bool,
 }
 
 /// A compiled pattern.

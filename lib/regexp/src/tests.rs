@@ -32,7 +32,8 @@ fn check(options: Options, rows: &[(&str, &[u8], &str)]) {
     assert!(wrong.is_empty(), "\n{wrong}");
 }
 
-const PLAIN: Options = Options { dot_newline: false, fold_case: false };
+const PLAIN: Options =
+    Options { dot_newline: false, fold_case: false, one_line: false, may_be_empty: false };
 
 #[test]
 fn literals_and_escapes() {
@@ -378,6 +379,54 @@ fn dot_newline() {
 }
 
 #[test]
+fn one_line() {
+    let options = Options { one_line: true, ..PLAIN };
+    check(
+        options,
+        &[
+            (".*", b"a\nb", "0,3"),
+            ("[^a]", b"a\n", "1,2"),
+            ("^b", b"a\nb", "none"),
+            ("^a", b"a\nb", "0,1"),
+            ("a$", b"a\nb", "none"),
+            ("b$", b"b\nb", "2,3"),
+            ("$", b"a\n", "2,2"),
+            ("^\n", b"\n\n", "0,1"),
+            ("a\nb", b"a\nb", "0,3"),
+        ],
+    );
+    for (pattern, text, range, expected) in [
+        ("^b", "a\nb", 2..3, "none"),
+        ("a$", "a\nb", 0..1, "none"),
+        ("b$", "a\nb", 2..3, "2,3"),
+        ("x|a$", "a\nb", 0..2, "none"),
+    ] {
+        let regexp = Regexp::with_options(pattern, options).unwrap();
+        let found = regexp.find_in(text.as_bytes(), range, &mut { u64::MAX }).unwrap();
+        assert_eq!(show(found), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn nothing_can_be_a_pattern() {
+    check(
+        Options { may_be_empty: true, ..PLAIN },
+        &[
+            ("", b"ab", "0,0"),
+            ("()", b"ab", "0,0 0,0"),
+            ("a()b", b"xab", "1,3 2,2"),
+            ("ab|", b"ab", "0,2"),
+            ("|ab", b"xab", "0,0"),
+            ("x(a||b)*y", b"xabay", "0,5 3,4"),
+            ("(|)+c", b"abc", "2,3 2,2"),
+            ("()*", b"ab", "0,0"),
+        ],
+    );
+    let regexp = Regexp::with_options("|".repeat(1000), Options { may_be_empty: true, ..PLAIN });
+    assert_eq!(show(regexp.unwrap().find(b"a")), "0,0");
+}
+
+#[test]
 fn folding_case() {
     check(
         Options { fold_case: true, ..PLAIN },
@@ -651,8 +700,12 @@ fn random_bytes_never_panic() {
         let pattern = random.bytes(from, 12);
         let text = random.bytes(from, 12);
         let replacement = random.bytes(from, 6);
-        let options =
-            Options { dot_newline: random.below(2) == 0, fold_case: random.below(2) == 0 };
+        let options = Options {
+            dot_newline: random.below(2) == 0,
+            fold_case: random.below(2) == 0,
+            one_line: random.below(2) == 0,
+            may_be_empty: random.below(2) == 0,
+        };
         let Ok(regexp) = Regexp::with_options(&pattern, options) else { continue };
         compiled += 1;
         let start = random.below(14);
