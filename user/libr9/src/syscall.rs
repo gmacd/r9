@@ -6,6 +6,7 @@
 //! number comes in x8, the arguments in x0-x5, the result in x0, and the
 //! call is an `svc #0`.
 
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -680,36 +681,31 @@ pub fn dup(oldfd: u64, newfd: i64) -> Option<u64> {
     if result == u64::MAX { None } else { Some(result) }
 }
 
-/// The most arguments the kernel's `exec` call takes: the pair array
-/// built here holds this many (pointer, length) pairs, the path counting
-/// as the first argument.
-const MAX_ARGS: usize = 64;
-
 /// Replace the running process with the program the path names, run with
-/// `args` as its arguments: the pair array the kernel's `exec` reads is
-/// built here on the caller's stack — the path as the first argument,
-/// then `args` — and the kernel opens the file, reads it into its buffer,
-/// builds the new address space, and enters the program.  On success this
+/// `args` as its arguments, the path being the one before them.  The kernel opens the file, builds
+/// the new address space, and enters the program.  On success this
 /// never returns: the call comes back only when the kernel refuses — the
 /// path names no file, the file is neither an executable image nor a script
 /// whose first line, `#!` and a path, names one, or the
-/// arguments are too many or too long — and the string [`errstr`] carries
+/// arguments take more than 512 KiB, with 16 bytes for each — or when there is no memory for the
+/// list of them, and the string [`errstr`] carries
 /// says why, leaving the process as it was.  Buffered output is written
 /// first.
 pub fn exec(path: &str, args: &[&str]) {
     crate::output::flush();
     let count = args.len() + 1;
-    let mut pairs: [(u64, u64); MAX_ARGS] = [(0, 0); MAX_ARGS];
-    pairs[0] = (path.as_ptr() as u64, path.len() as u64);
-    for (slot, arg) in pairs[1..count.min(MAX_ARGS)].iter_mut().zip(args) {
-        *slot = (arg.as_ptr() as u64, arg.len() as u64);
+    let mut pairs = Vec::new();
+    if pairs.try_reserve_exact(count).is_err() {
+        return;
     }
+    let all = core::iter::once(path).chain(args.iter().copied());
+    pairs.extend(all.map(|arg| [arg.as_ptr() as u64, arg.len() as u64]));
     // SAFETY: the call is the kernel's convention: the `exec` number in
     // x8, the path's address in x0 and its length in x1, the pair array's
     // address in x2 and the argument count in x3, and an `svc #0`; the
     // result comes back in x0 and is dropped, for the call returns only
     // on refusal, which carries no more than [`errstr`] says.  The pair
-    // array is the caller's own, on its stack, and stays there for the
+    // array is this function's own, and stays there for the
     // duration of the call, which is what the kernel reads the pairs
     // through.
     unsafe {

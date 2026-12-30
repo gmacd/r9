@@ -218,6 +218,40 @@ fn a_file_that_ends_or_fails_leaves_nothing() {
     });
 }
 
+/// A load takes as many arguments as have room for their pairs, and one that is longer than the
+/// buffer.  They need no more allocations than none do, and the process keeps the start of them.
+#[test]
+fn many_arguments_need_no_more_of_the_heap() {
+    in_a_process(|| {
+        let file = program(UZERO, 0, &PARTS);
+        let image = Slow::new(&file, usize::MAX);
+        let most = ARGS_MAX / PAIR_LEN;
+        let long: Vec<u8> = (0..ARGS_MAX - 2 * PAIR_LEN).map(|i| b'a' + (i % 23) as u8).collect();
+        let many = vec![&b""[..]; most + 1];
+        let long_and_more = [&long[..], b"x"];
+        let cases = [&many[..most], &[&long[1..], b"x"], &many[..1]];
+        for args in &cases[if cfg!(miri) { 1 } else { 0 }..] {
+            let loaded = without_allocation(4, || load_image(&image, None, args));
+            let loaded = loaded.expect("the same four allocations");
+            let aspace = test_aspace_number(loaded.aspace);
+            assert_eq!((loaded.argc, loaded.sp % 16), (args.len(), 0));
+            assert!(loaded.sp >= USTKTOP - ARGS_MAX);
+            for (i, arg) in args.iter().enumerate().rev().take(3) {
+                let pair = testspace::bytes(aspace, loaded.argv + i * PAIR_LEN, PAIR_LEN);
+                let word = |at: usize| {
+                    usize::from_le_bytes(pair[at..at + 8].try_into().expect("eight bytes"))
+                };
+                assert!(testspace::bytes(aspace, word(0), word(8)) == **arg, "argument {i}");
+            }
+            assert_eq!(loaded.args.as_bytes(), Args::join(args).as_bytes());
+            taken(loaded);
+        }
+        for args in [&many[..], &long_and_more] {
+            assert_eq!(load_image(&image, None, args).err(), Some(ERR_MANYARGS));
+        }
+    });
+}
+
 /// Whichever page or heap allocation a load finds no memory for, nothing is left.
 #[test]
 fn a_load_without_memory_leaves_nothing() {

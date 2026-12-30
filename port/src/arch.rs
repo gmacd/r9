@@ -239,7 +239,7 @@ pub fn preempt_after<R>(
     TEST_PREEMPTED.set(false);
     let result = op();
     if let Some(preempt) = TEST_PREEMPT.take() {
-        (preempt.other)();
+        test_other(preempt.other);
     }
     (result, TEST_PREEMPTED.get())
 }
@@ -272,6 +272,15 @@ unsafe fn arch_splx(enabled: bool) {
     }
 }
 
+/// Run `other`, what others do while the process under test waits.  The scheduler lets go of
+/// its address space first, and loads it again after.
+#[cfg(test)]
+fn test_other(other: std::boxed::Box<dyn FnOnce()>) {
+    let loaded = TEST_LOADED_ASPACE.take();
+    other();
+    TEST_LOADED_ASPACE.set(loaded);
+}
+
 /// Count a place where the tick can come, and run what [`preempt_after`] has for it.
 #[cfg(test)]
 fn test_tick() {
@@ -280,7 +289,7 @@ fn test_tick() {
             TEST_PREEMPT.set(Some(TestPreempt { after: preempt.after - 1, ..preempt }));
         }
         Some(preempt) => {
-            (preempt.other)();
+            test_other(preempt.other);
             TEST_PREEMPTED.set(true);
         }
         None => {}
@@ -377,7 +386,7 @@ unsafe fn arch_context_new(_ctx: *mut ArchContext, _stack: usize, _entry: extern
 unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {
     if let Some(preempt) = TEST_PREEMPT.take() {
         let masked = TEST_MASKED.replace(false);
-        (preempt.other)();
+        test_other(preempt.other);
         TEST_MASKED.set(masked);
     }
 }

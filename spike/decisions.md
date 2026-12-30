@@ -536,6 +536,11 @@ as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails en
 
 2026-12-30, M19-T1. `-conv ascii`, `ebcdic` and `ibm` are refused by name. They need three tables of 256 codes for tapes that nobody will read here.
 
+## 83. The arguments of a program: 512 KiB
+
+2026-12-30, S-101. The limit is by size and not by count: a quarter of the stack, 16 bytes for each argument included. It replaces 64 arguments and 8 KiB. Plan 9 has
+400 KiB on a PC and 1 MiB on the Pi. More would need a larger stack, whose pages every process has from the start.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.

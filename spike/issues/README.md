@@ -79,8 +79,9 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | open, after M9-T18 |
 | S-69 | RP1's Ethernet may still receive into memory after a network boot | open, needs the board |
 | S-80 | `kill name \| rc` stops at the first process that has already ended | done |
+| S-81 | A program with many small allocations gets slow with their square | open |
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
 | S-92 | While a file is replaced, there is a moment without it | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | open |
-| S-101 | A command can have only 64 arguments | open |
+| S-101 | A command can have only 64 arguments | done |
