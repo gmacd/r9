@@ -36,8 +36,9 @@ usage: kill name ... | kill -x pid ...
 : process does not exist
 kill: 1: permission denied
 kill: 99999999: process does not exist
-usage: ps
+usage: ps [-r]
 usage: kill name ... | kill -x pid ...
+times: ok
 usage: ramfs [-m megabytes] [-s name | old]
 usage: ramfs [-m megabytes] [-s name | old]
 ramfs: file ok

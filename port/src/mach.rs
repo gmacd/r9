@@ -5,6 +5,7 @@ use core::cell::SyncUnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{ArchContext, cpu_id};
+use crate::proc::Clock;
 
 /// The greatest number of CPUs the kernel tracks.
 pub const MAX_CPUS: usize = 4;
@@ -20,6 +21,9 @@ pub const NO_PROCESS: usize = 0;
 /// that lands on it, with interrupts masked across every context switch
 /// that stores into or loads from it, so no other CPU or interrupt handler
 /// can see a half-written context.
+///
+/// Each has its cache lines for itself, since its CPU writes to it at each system call.
+#[repr(align(64))]
 pub struct Mach {
     /// This CPU's number, in `0..MAX_CPUS`.
     pub cpu: usize,
@@ -62,6 +66,9 @@ pub struct Mach {
     /// clock: how long that one has run is counted from here.
     pub picked_at: AtomicU64,
 
+    /// What the running process has run since then.
+    pub(crate) clock: Clock,
+
     /// How often this CPU's scheduler has picked a process with an address space, for a
     /// self-test.
     pub user_picks: AtomicU64,
@@ -76,6 +83,7 @@ impl Mach {
             preempt_due: AtomicBool::new(false),
             slice_ticks: AtomicU64::new(0),
             picked_at: AtomicU64::new(0),
+            clock: Clock::new(),
             user_picks: AtomicU64::new(0),
         }
     }
@@ -117,6 +125,7 @@ pub(crate) fn reset_for_test() {
         mach.preempt_due.store(false, Relaxed);
         mach.slice_ticks.store(0, Relaxed);
         mach.picked_at.store(0, Relaxed);
+        mach.clock.reset();
         mach.user_picks.store(0, Relaxed);
     }
 }

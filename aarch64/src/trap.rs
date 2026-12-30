@@ -425,7 +425,8 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
     }
 }
 
-/// Dispatch one exception taken to EL1 by its vector.  An IRQ stops this CPU if another
+/// Dispatch one exception taken to EL1 by its vector, having counted the time the program ran if
+/// it was in user mode.  An IRQ stops this CPU if another
 /// has panicked, before anything that takes a lock, and else goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
 /// number and arguments from the frame and the frame itself as its handle —
@@ -455,6 +456,9 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
     let vector = vector as usize;
     let from_el0 = vector / 4 == VECTOR_SOURCE_EL0;
+    if from_el0 {
+        port::proc::enter_kernel();
+    }
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
         fatal::stop_after_panic();

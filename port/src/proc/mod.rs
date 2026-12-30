@@ -104,16 +104,19 @@ mod info;
 pub mod note;
 mod sched;
 pub mod text;
+mod times;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use exec::{
     ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
 };
-pub use exit::{check_interrupted, kill, user_died, wait};
+pub use exit::{Ended, check_interrupted, kill, user_died, wait, wait_ended};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
+pub(crate) use times::Clock;
+pub use times::{Spent, Times, enter_kernel};
 
 include!("../../../lib/syscalls.rs");
 
@@ -293,6 +296,10 @@ pub(crate) struct Proc {
     is_spent: bool,
     /// How long it has run in its turn among those, in nanoseconds.
     turn: u64,
+    /// How long it has run, as [`times`] says, but for `real`, which is 0 until it has ended.
+    times: Times,
+    /// When it was made, by the machine's counter.
+    made_at: u64,
     /// The machine's saved user state a child of [`rfork`] enters user
     /// mode from: the parent's register state with the call's return
     /// value zeroed, kept until the process first runs, which frees it.
@@ -387,6 +394,8 @@ impl Proc {
             user_entry: None,
             is_spent: false,
             turn: 0,
+            times: Times { own: Spent::NONE, children: Spent::NONE },
+            made_at: 0,
             user_state: None,
             dying: false,
             notes: None,

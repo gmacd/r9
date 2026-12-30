@@ -298,6 +298,10 @@ pub fn sched() {
         if proc.aspace.is_some() {
             crate::arch::fp_save(&mut proc.fp);
         }
+        mach().clock.settle(&mut proc.times);
+        if proc.state == State::Dead {
+            proc.times.own.real = proc.age();
+        }
         context(idx)
     });
     mach().current.store(NO_PROCESS, Ordering::Relaxed);
@@ -424,6 +428,7 @@ pub(super) fn pick_next() -> Option<Picked> {
         mach.preempt_due.store(false, Ordering::Relaxed);
         mach.slice_ticks.store(0, Ordering::Relaxed);
         mach.picked_at.store(now, Ordering::Relaxed);
+        mach.clock.start();
         Some(Picked { pid, idx, aspace: proc.aspace })
     })
 }

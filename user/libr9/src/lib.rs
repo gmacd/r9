@@ -81,8 +81,8 @@ mod server;
 mod syscall;
 
 pub use command::{
-    Date, ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error, Flags, Mode, OwnedStat, Process, columns,
-    expression, path, time,
+    Date, ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error, Flags, Mode, OwnedStat, Process, Waited,
+    columns, expression, path, time,
 };
 pub use copy::{Copying, Fault, each_target, may_be_one};
 pub use dir::Dir;

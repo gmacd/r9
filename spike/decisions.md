@@ -398,3 +398,18 @@ sender reads `notes` again, which it does only after its write to `notepg`. Othe
 Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md` has the choices. All programs have frame pointers, and a table of names
 in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
 call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
+
+## 72. The times of processes are counted at each way into and out of the kernel
+
+2026-12-30, M17-T11. Each CPU reads the generic timer's counter when a program enters the kernel, when it goes back, and at each switch. It adds up in its own `Mach`,
+and `sched` puts the sum into the process's slot, in the hold of `procs` that it had already. The other way was to ask at each tick what runs, which costs nothing at a call.
+But a program that sleeps and wakes with the ticks would show no time, or far too much, and a short command always none.
+
+- Cost, in instructions, counted by QEMU with `-icount`, on one CPU: a null call (`nsec`) 488 before and 537 after, a `sleep(0)` with its two switches 2158 and 2207, a byte through a pipe to
+  another process and one back 18420 and 18494. The time on the board is not measured.
+- An interrupt counts for the process that it comes in, and so does a wait for a lock. The scheduler and an idle CPU count for nobody.
+- `status` of a process that another CPU runs is behind by a slice at most. To look into the other CPU's `Mach` would need an order between its fields.
+- `status` has six times now, as Plan 9 has them: user, system and real, and the same of the children that were waited for. The line is 136 bytes and not 100; what was there is where it was.
+- The wait message is that of wait(2): pid, three times, and the exit string in quotes. Nothing read it but `libr9`, whose `await_child` still gives `<pid> <message>`, and whose `wait` has the times too.
+  A buffer that is too small for the message is still an error, where Plan 9 cuts the text.
+- `ps` shows the user and the system time after the pid, as minutes and seconds, and with `-r` the real time before them. Our `ps` has the pid first, as before.

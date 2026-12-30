@@ -147,6 +147,8 @@ unsafe extern "Rust" {
     fn arch_idle();
     fn arch_interrupt_cpu(cpu: usize);
     fn arch_monotonic_ns() -> u64;
+    fn arch_counter() -> u64;
+    fn arch_counter_to_ns(steps: u64) -> u64;
     fn arch_aspace_make() -> usize;
     fn arch_aspace_map(
         aspace: usize,
@@ -340,6 +342,17 @@ pub fn set_test_monotonic_ns(ns: u64) {
 #[cfg(test)]
 unsafe fn arch_monotonic_ns() -> u64 {
     TEST_MONOTONIC_NS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// A step of the counter is a nanosecond in this test build.
+#[cfg(test)]
+unsafe fn arch_counter() -> u64 {
+    TEST_MONOTONIC_NS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+unsafe fn arch_counter_to_ns(steps: u64) -> u64 {
+    steps
 }
 
 #[cfg(test)]
@@ -667,6 +680,19 @@ pub fn islo() -> bool {
 /// The number of the CPU running the kernel.
 pub fn cpu_id() -> usize {
     unsafe { arch_cpu_id() }
+}
+
+/// The counter behind [`monotonic_ns`], which all CPUs share, in steps of the machine's own.  It
+/// is cheap to read, and may be read a little ahead of the instructions before it.
+pub fn counter() -> u64 {
+    // SAFETY: reads a counter, which has no preconditions.
+    unsafe { arch_counter() }
+}
+
+/// The nanoseconds that `steps` of [`counter`] take.
+pub fn counter_to_ns(steps: u64) -> u64 {
+    // SAFETY: only calculates.
+    unsafe { arch_counter_to_ns(steps) }
 }
 
 /// The machine's monotonic clock in nanoseconds, the time the timed sleeps
