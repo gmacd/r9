@@ -51,6 +51,7 @@ mod scripts;
 mod segments;
 mod shares;
 mod shell;
+mod stacks;
 mod texts;
 mod usb;
 mod vectors;
@@ -173,7 +174,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 44] = [
+const BOOT_PROGRAMS: [&str; 45] = [
     "acme",
     "basename",
     "bind",
@@ -208,6 +209,7 @@ const BOOT_PROGRAMS: [&str; 44] = [
     "selftest",
     "sleep",
     "sort",
+    "stack",
     "tee",
     "test",
     "tone",
@@ -257,6 +259,7 @@ extern "C" fn main() {
             return;
         }
         Some(usb::INPUT) => return usb::check_input(),
+        Some(crashes::CRASH) => crashes::crash_now(),
         Some(crowd::CROWD) => {
             libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
@@ -358,6 +361,7 @@ fn check_all() {
     scripts::check();
     segments::check();
     crashes::check();
+    stacks::check();
     forks::check();
     texts::check();
     vectors::check();

@@ -90,6 +90,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "debug"
+version = "0.1.0"
+
+[[package]]
 name = "diskfs"
 version = "0.1.0"
 dependencies = [
@@ -398,6 +402,14 @@ version = "0.1.0"
 dependencies = [
  "libr9",
  "sort",
+]
+
+[[package]]
+name = "stack"
+version = "0.1.0"
+dependencies = [
+ "debug",
+ "libr9",
 ]
 
 [[package]]

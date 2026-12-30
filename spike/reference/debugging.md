@@ -314,6 +314,10 @@ As built in T3: the oldest crash comes first. `text` is the path that the exec u
 started, such as init, has no `text` line. For a script the first line has the script's name and `text` its interpreter. C's `abort` ends with the status
 `panic` too, where it had `abort` before.
 
+As built in T4: `stack` looks each name up in the file at `text`, in its own name space. That can be another file than the one that ran. The kernel keeps nothing to tell them
+apart, but in the right file each return address comes after a `bl` or `blr`, which `stack` checks. An address that doesn't is printed as a number, and a line says that the
+file has changed or the stack is damaged. About every tenth instruction is a call, so a crash with only one or two return addresses in changed code can still get wrong names unnoticed.
+
 ### The messages of `ctl`
 
 | Message | In state | Does |

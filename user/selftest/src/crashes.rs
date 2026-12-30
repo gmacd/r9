@@ -14,6 +14,9 @@ use super::interrupt::{child, wait_asleep};
 use super::notes::{collect, send};
 use super::*;
 
+/// The argument with which the program only crashes, three calls deep.
+pub const CRASH: &str = "crash";
+
 /// The most return addresses in a record.
 const FRAMES: usize = 32;
 
@@ -166,6 +169,12 @@ pub fn check() {
     check_c();
     check_kept();
     libr9::println!("crashes: ok");
+}
+
+/// Read from address 0, three calls deep.
+pub fn crash_now() {
+    // SAFETY: the function keeps the convention, up to a load that ends the process.
+    unsafe { crashes_outer(0) }
 }
 
 /// One chain of a record.
@@ -335,15 +344,15 @@ fn check_overflow() {
     expect(own.at == [deep; FRAMES], "an overflow's callers");
 }
 
-/// A program that faults in a note handler has two chains: that of the handler, and that of what
-/// the note interrupted, here a system call.
-fn check_handler() {
-    extern "C" fn handle(_: *const u8, _: usize) -> ! {
-        // SAFETY: the function keeps the convention, up to a load that ends the process.
-        unsafe { crashes_outer(0) };
-        libr9::exits("the handler went on")
-    }
-    let places = &crashes_places;
+/// A note handler that faults, three calls deep.
+extern "C" fn handle(_: *const u8, _: usize) -> ! {
+    crash_now();
+    libr9::exits("the handler went on")
+}
+
+/// The pid and the status of a child that faulted in a note handler, three calls deep there, while
+/// a system call was interrupted as deep.
+pub fn crash_in_handler() -> (u64, String) {
     let pid = child(libr9::RFFDG, || {
         libr9::notify(Some(handle));
         // SAFETY: the function keeps the convention, and makes a system call.
@@ -353,6 +362,14 @@ fn check_handler() {
     send(pid, "note", "crash");
     let status = super::notes::wait_status();
     expect(status.starts_with("fault: data abort at 0x0 pc "), "a handler did not fault");
+    (pid, status)
+}
+
+/// A program that faults in a note handler has two chains: that of the handler, and that of what
+/// the note interrupted, here a system call.
+fn check_handler() {
+    let places = &crashes_places;
+    let (pid, status) = crash_in_handler();
     let record = newest(pid, &status);
     let own = record.own;
     expect((own.pc, own.lr) == (places.fault, places.middle), "a handler's place");
