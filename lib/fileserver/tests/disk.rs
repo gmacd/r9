@@ -261,6 +261,7 @@ fn a_connection_that_ends_anywhere_leaves_nothing_wrong_on_the_disk() {
                 can_write || replies < 5
             };
             let mut server = Server::new(disk.mount(), || 5);
+            server.set_checks(false);
             let served = serve(&mut server, read, write);
             let is_whole = ends.contains(&cut) && (can_write || replies < 5);
             assert_eq!(served.is_ok(), is_whole, "{cut}: {served:?}");

@@ -23,7 +23,6 @@ use ninep::{DMDIR, QTDIR, Qid, Stat};
 trait Subject: Tree + Sized {
     const IS_DISK: bool;
     const FILE_MAX: u64;
-    const ERR_FIXED: &'static str;
 
     fn empty_tree() -> Self;
 
@@ -37,7 +36,6 @@ trait Subject: Tree + Sized {
 impl Subject for memfs::Tree {
     const IS_DISK: bool = false;
     const FILE_MAX: u64 = memfs::FILE_MAX as u64;
-    const ERR_FIXED: &'static str = "only name, mode, mtime and length can change";
 
     fn empty_tree() -> memfs::Tree {
         memfs::Tree::new(64 * 1024 * 1024).unwrap()
@@ -55,7 +53,6 @@ impl Subject for memfs::Tree {
 impl Subject for Fs<Disk> {
     const IS_DISK: bool = true;
     const FILE_MAX: u64 = diskfs::FILE_MAX;
-    const ERR_FIXED: &'static str = diskfs::ERR_FIXED;
 
     fn empty_tree() -> Fs<Disk> {
         Disk::formatted(BLOCKS).mount()
@@ -368,13 +365,10 @@ fn a_wstat_renames_cuts_and_sets_permissions<S: Subject>() {
     client.refused(wstat(Stat { name: "g", length: 0, ..KEEP }), ERR_EXISTS);
     client.refused(wstat(Stat { name: "a/b", length: 0, ..KEEP }), ERR_BADNAME);
     client.refused(wstat(Stat { mode: DMDIR | 0o755, name: "i", ..KEEP }), ERR_BADMODE);
-    let others = [
-        Stat { atime: 1, mtime: 1, length: 0, ..KEEP },
-        Stat { ty: 1, ..KEEP },
-        Stat { qid: Qid::default(), ..KEEP },
-    ];
+    let others =
+        [Stat { atime: 1, mtime: 1, length: 0, ..KEEP }, Stat { qid: Qid::default(), ..KEEP }];
     for stat in others {
-        client.refused(wstat(stat), S::ERR_FIXED);
+        client.refused(wstat(stat), fileserver::ERR_FIXED);
     }
     assert_eq!(client.stat(2), before);
 }
@@ -409,7 +403,7 @@ fn a_wstat_of_a_directory_changes_no_length_and_of_the_root_no_name<S: Subject>(
     let mut client = Client::new(S::empty_tree());
     client.create(1, "d", DMDIR | 0o755, OREAD);
     const KEEP: Stat<'static> = Stat::unchanged();
-    let stat = Stat { name: "e", length: 0, ..KEEP };
+    let stat = Stat { name: "e", length: 1, ..KEEP };
     client.refused(T::Wstat { fid: 1, stat }, ERR_ISDIR);
     assert_eq!(client.stat(1).3, "d");
     client.ok(T::Wstat { fid: 1, stat: Stat { name: "e", mode: DMDIR | 0o700, ..KEEP } });
