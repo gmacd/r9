@@ -391,7 +391,8 @@ fn check_man() {
     let head = format!("PAGE(1){0}r9{0}PAGE(1)\n", " ".repeat(27));
     let set = format!("{head}\nNAME\n     page - one page\n\nFILES\n     x    has y(2)\n");
     prints("man", &["./page"], &set);
-    prints("man", &["./page", "./page"], &format!("{set}\n{set}"));
+    prints("man", &["./page", "./page"], &set);
+    prints("man", &["./page", "../man/page"], &format!("{set}\n{set}"));
     misused("man", "[-Snw] [section ...] title ...", &[&[], &["-x"]]);
 
     let manual = |command: &str| {
