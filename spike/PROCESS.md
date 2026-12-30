@@ -39,13 +39,13 @@ memory: run `xtask dist` before measuring or checking anything else.
 
 - Clean room: nothing is read or copied from another branch, remote, stash
   or older commit of this repository, nor from another project. An agent
-  that does so has its change rejected. The one exception is 9front, below.
-- 9front may be read for ideas, since 2026-12-30: Graham cloned it to
-  `~/code/r9/9front`. No code is copied or translated from it, comments and
-  tables neither. Read it to learn how a thing is done and why, close it,
+  that does so has its change rejected. The exceptions are Plan 9 and 9front, below.
+- Plan 9 and 9front may be read for ideas, since 2026-12-30: Graham put them in
+  `~/code/r9/plan9` and `~/code/r9/9front`. No code is copied or translated from them, comments and
+  tables neither. Read them to learn how a thing is done and why, close them,
   and write r9's own from a brief or a sheet in our own words. A sheet or a review
-  names the files that were read. Its manual, `sys/man`, comes first. The
-  clone is only read: nothing is changed, built or committed there.
+  names the files that were read. The manuals, `sys/man`, come first. Both
+  trees are only read: nothing is changed, built or committed there.
 - No inline comments in new code. A concise doc comment on a module,
   function or struct is fine. Existing comments stay, and are updated when
   the code under them changes. A `SAFETY:` comment on an unsafe block is
