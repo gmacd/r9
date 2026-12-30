@@ -1,0 +1,12 @@
+[package]
+name = "tar-cmd"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "tar"
+path = "src/main.rs"
+
+[dependencies]
+libr9 = { path = "../libr9" }
+tar = { path = "../../lib/tar" }

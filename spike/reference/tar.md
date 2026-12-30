@@ -24,6 +24,7 @@ The header, all in text; a number is octal digits, after blanks or zeros, and en
 | 329, 337 | 8 each | device numbers |
 | 345 | 155 | prefix |
 
+- **r9** A name that isn't UTF-8 gets the replacement character for what is wrong in it.
 - The name is `prefix/name` when the magic is there and the prefix isn't empty. GNU's older magic is `ustar` and a blank, and then there is no prefix.
 - Kinds: zero byte, `0` and `7` a file; `1` a link; `2` (and an old `s`) a symbolic link; `3` and `4` devices; `5` a directory; `6` a pipe. A name with `/` at its end is a directory too, and so is a mode with the type bits 040000.
 - A size of 8 GB or more isn't octal: the first byte is 0x80, and the last bytes are the number, the highest first. A first byte of 0xff is a negative number, which makes no sense as a size.
@@ -35,7 +36,8 @@ The header, all in text; a number is octal digits, after blanks or zeros, and en
 
 ## What it does
 
-`tar key [file ...]`. The key is one word of letters, with or without `-` before it. Letters that take a value have it as the next argument, in the order of the letters. Plan 9 takes the rest of the word as the value if there is any.
+`tar key [file ...]`. The key is one word of letters, with or without `-` before it. Letters that take a value have it as the next argument, in the order of the letters.
+Plan 9 takes the rest of the word as the value if there is any, so `cfv a` writes to `v`. **r9** always takes the next argument.
 
 One of these:
 - `c`: write a new archive of the files, to `f` or to standard output.
@@ -60,6 +62,7 @@ Writing:
 - Operands are cleaned (`a//b/.` is `a/b`). One that starts with `..` is written, with a warning.
 - A directory is written with `/` after its name, and then all that is in it. A file that can't be opened is reported, and the rest goes on.
   **r9** The status is then not empty. Plan 9 ends with an empty one.
+- **r9** What is in a directory is written in the order of the names.
 - A name over 100 bytes is cut at the last `/` that leaves at most 155 bytes before it and 100 after it. Without such a one it is reported and left out.
   **r9** writes an `x` with the `path`, as 9front does, since `dircp` would lose the file otherwise. The header after it has the end of the name.
 - A file has as many bytes as its header says: one that has got shorter meanwhile is filled with zeros, and one that has got longer is cut.
@@ -74,6 +77,7 @@ Reading:
 - The mode of a new file is that of the header; a directory's has 0700 too.
 - A link or a pipe can't be made, which is reported, and the rest goes on. **r9** So is a device. The status is not empty then.
 - **r9** A name with `..` as one of its parts is reported and left out, but for `R`, so an archive can't write outside the directory. Plan 9 follows it.
+- **r9** A file that is the archive itself is reported and left alone.
 - A file that can't be made is reported, and its bytes are passed over.
 - With `T` Plan 9 sets a directory's time before its files are made, which changes it again. **r9** sets those of directories at the end, the deepest first.
 

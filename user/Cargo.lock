@@ -529,6 +529,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.1.0"
+dependencies = [
+ "command",
+]
+
+[[package]]
+name = "tar-cmd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tar",
+]
+
+[[package]]
 name = "tee"
 version = "0.1.0"
 dependencies = [

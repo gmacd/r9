@@ -17,6 +17,7 @@ pub fn check() {
     check_many_arguments();
     check_man();
     check_history();
+    check_tar();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -476,4 +477,65 @@ fn check_history() {
     shell("history=(); '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
     shell("history=''; '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
     libr9::println!("history: ok");
+}
+
+/// `tar` writes a tree and makes it again, adds to an archive, and makes nothing outside the
+/// directory, and `dircp` copies a tree with its times.
+fn check_tar() {
+    enter("/tmp/tar");
+    let tar = |args: &[&str]| capture("/boot/bin/tar", args, b"");
+    let mtime = |path: &str| path_stat(path).map_or(0, |stat| stat.mtime);
+    let long = format!("{}/{}", "d".repeat(60), "e".repeat(60));
+    let shell = |script: &str| {
+        let script =
+            format!("rfork ne; /boot/bin/bind /boot/bin /bin; bind -a /boot/rc/bin /bin; {script}");
+        capture("/boot/bin/rc", &["-c", &script], b"")
+    };
+    shell(&format!("mkdir from from/empty from/{0}; echo one >from/a", "d".repeat(60)))
+        .expect_ok("");
+    make_file(&format!("from/{long}"), &[b'x'; 20_000], 0o600);
+    set_time("from/a", 77);
+    set_time("from/empty", 78);
+
+    tar(&["cf", "a.tar", "from"]).expect_ok("");
+    let names = format!("from/\nfrom/a\nfrom/{0}/\nfrom/{long}\nfrom/empty/\n", "d".repeat(60));
+    tar(&["tf", "a.tar"]).expect_ok(&names);
+    tar(&["tvf", "a.tar", "from/a"]).expect_ok("--rw-rw-rw-        4 Jan  1 00:01 1970 from/a\n");
+    tar(&["rf", "a.tar", "from/a"]).expect_ok("");
+    tar(&["tf", "a.tar"]).expect_ok(&format!("{names}from/a\n"));
+    tar(&["tf", "a.tar", "from/a", "none"]).expect_error(
+        "from/a\nfrom/a\n",
+        "tar: none: not in the archive\n",
+        "not in the archive",
+    );
+
+    shell("mkdir to; cd to; tar xf ../a.tar; echo two >from/a; tar xkf ../a.tar; cat from/a")
+        .expect_ok("two\n");
+    shell("cd to; tar xTf ../a.tar from/a; cat from/a").expect_ok("one\n");
+    expect(mtime("to/from/a") == 77, "tar set another time");
+    expect_file(&format!("to/from/{long}"), &[b'x'; 20_000], 0o600);
+
+    shell("cd to; tar cf ../up.tar ../from/a >[2]/dev/null; mkdir in; cd in; tar xf ../../up.tar")
+        .expect_error(
+            "",
+            "tar: ../from/a: leads out of the directory, and is left out\n",
+            "leads out of the directory, and is left out",
+        );
+    shell("tar cf from/self.tar from; tar tf from/self.tar from/self.tar")
+        .expect_error(
+            "",
+            "tar: from/self.tar: is the archive, and is left out\ntar: from/self.tar: not in the archive\n",
+            "not in the archive",
+        );
+    shell("rm from/self.tar; mkdir copy; dircp from copy").expect_ok("");
+    expect(mtime("copy/a") == 77 && mtime("copy/empty") == 78, "dircp set another time");
+    expect_file(&format!("copy/{long}"), &[b'x'; 20_000], 0o600);
+
+    make_file("bad", &[b'x'; 1024], 0o644);
+    fails("tar", &["tf", "bad"], &[("bad", "bad checksum in a header")]);
+    fails("tar", &["tf", "none"], &[("none", NOT_FOUND)]);
+    fails("tar", &["cf", "x.tar", "none"], &[("none", NOT_FOUND)]);
+    fails("tar", &["xf", "x.tgz"], &[("x.tgz", "there is no program for compressed archives")]);
+    misused("tar", "[crtx][PRTfgikmpsuvz] [archive] [file ...]", &[&[], &["q"], &["xf"], &["cx"]]);
+    libr9::println!("tar and dircp: ok");
 }
