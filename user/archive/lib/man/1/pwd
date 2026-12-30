@@ -1,0 +1,17 @@
+.TH PWD 1
+.SH NAME
+pwd, pbd \- print the current directory
+.SH SYNOPSIS
+.B pwd
+.PP
+.B pbd
+.SH DESCRIPTION
+.I Pwd
+prints the path of the current directory, as it was entered: through a bind, it is the path that
+the directory was bound to.
+.I Pbd
+prints only the last part of it, without a newline, for the shell's prompt.
+.SH SEE ALSO
+.IR rc (1),
+.IR bind (1),
+.IR basename (1)

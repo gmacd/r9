@@ -5,14 +5,14 @@ use super::mount::{failed_with, in_a_process, live, mount_call};
 use super::*;
 use crate::arch::{TestEntered, at_test_entry, test_aspace_number, test_loaded_aspace};
 use crate::chan::Chan;
-use crate::dev::ERR_NOMEM;
+use crate::dev::{ERR_BADADDR, ERR_NOMEM};
 use crate::devmnt::tests::{encoded, server};
 use crate::elf::{PF_R, PF_W, PF_X};
 use crate::proc::tests::load::{Part, part_bytes, program};
-use crate::proc::{ERR_CUT_SHORT, up};
-use crate::segment::{Kind, UZERO};
+use crate::proc::{ARGS_MAX, ERR_CUT_SHORT, ERR_MANYARGS, PAIR_LEN, up};
+use crate::segment::{Kind, USTKTOP, UZERO};
 use crate::testalloc::{in_use, without_allocation_if_any};
-use crate::testspace::{self, with_free_pages};
+use crate::testspace::{self, with_free_pages, with_free_spaces};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ninep::msg::{R, T};
@@ -51,8 +51,17 @@ pub(super) fn exec_call(
         page[pair + 8..pair + 16].copy_from_slice(&(arg.len() as u64).to_le_bytes());
         end += arg.len();
     }
-    let rest = [at + PAIRS as u64, args.len() as u64];
-    let call = AssertUnwindSafe(|| path_call(page, EXEC, path, rest));
+    exec_pairs(page, path, at + PAIRS as u64, args.len() as u64)
+}
+
+/// Do as [`exec_call`] does with the `count` argument pairs at `pairs`.
+pub(super) fn exec_pairs(
+    page: &mut UserPage,
+    path: &[u8],
+    pairs: u64,
+    count: u64,
+) -> Result<TestEntered, u64> {
+    let call = AssertUnwindSafe(|| path_call(page, EXEC, path, [pairs, count]));
     let entered: Box<TestEntered> = match catch_unwind(call) {
         Ok(value) => return Err(value),
         Err(payload) => payload.downcast().unwrap_or_else(|payload| resume_unwind(payload)),
@@ -84,7 +93,8 @@ fn a_program_comes_from_a_file_server() {
         serve(conn, program(UZERO + 0x40, 0, &PARTS), usize::MAX);
         let spaces = testspace::usage().0;
         let entered = exec_call(page, b"/bin/f1", &[b"f1", b"two"]).expect("it is entered");
-        assert_eq!((entered.entry, entered.argc, entered.argv), (UZERO + 0x40, 2, entered.sp));
+        assert_eq!((entered.entry, entered.argc), (UZERO + 0x40, 2));
+        assert_eq!((entered.argv, entered.sp), (USTKTOP - 32, USTKTOP - 48));
 
         let aspace = test_aspace_number(test_loaded_aspace().expect("a space is loaded"));
         assert_eq!(testspace::usage(), (spaces, testspace::pages(aspace).len()));
@@ -131,14 +141,99 @@ fn a_failed_exec_returns_to_the_caller() {
         serve(conn, file.clone(), usize::MAX);
         with_free_pages(9, || refused("load: out of memory for pages"));
         crate::proc::tests::broken::keep_one();
-        serve(conn, file, usize::MAX);
+        serve(conn, file.clone(), usize::MAX);
         with_free_pages(9, || assert!(exec_call(page, b"/bin/f1", &[b"f1"]).is_ok()));
+    });
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
+        crate::proc::tests::broken::keep_one();
+        with_free_spaces(0, || assert!(exec_call(page, b"/bin/f1", &[b"f1"]).is_ok()));
     });
     let failures = without_each_allocation(|page, conn| {
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
         serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
     });
     assert!(failures > if cfg!(miri) { 1 } else { 5 }, "hardly an allocation");
+}
+
+/// More pairs than fit are refused before the file is opened.  Pairs or arguments that are not
+/// in the caller's memory, wholly or in part, are refused after, and nothing is left.  No pairs
+/// at all may be anywhere.
+#[test]
+fn bad_arguments_leave_nothing() {
+    in_a_process(|page, conn| {
+        for count in [(ARGS_MAX / PAIR_LEN) as u64 + 1, u64::MAX / 16 + 2, u64::MAX] {
+            failed_with(exec_pairs(page, b"/none", 0, count).expect_err("many"), ERR_MANYARGS);
+        }
+        let most = exec_pairs(page, b"/none", 0, (ARGS_MAX / PAIR_LEN) as u64);
+        failed_with(most.expect_err("no file"), "file does not exist");
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
+        let (at, end) = (page.as_ptr() as u64, page.as_ptr() as u64 + page.len() as u64);
+        let usage = (testspace::usage(), live(conn));
+        let few = if cfg!(miri) { 1 } else { 4 };
+        let bad = [(end - 16, 2), (end, 1), (0, 1), (u64::MAX - 15, 2)];
+        for &(pairs, count) in &bad[..few] {
+            let called = exec_pairs(page, b"/bin/f1", pairs, count);
+            failed_with(called.expect_err("bad pairs"), ERR_BADADDR);
+            assert_eq!((testspace::usage(), live(conn)), usage);
+        }
+        let bad = [(end - 1, 2u64), (0, 1), (u64::MAX, 2), (end - 9000, 9001)];
+        for &(addr, len) in &bad[..few] {
+            page[PAIRS..PAIRS + 8].copy_from_slice(&addr.to_le_bytes());
+            page[PAIRS + 8..PAIRS + 16].copy_from_slice(&len.to_le_bytes());
+            let called = exec_pairs(page, b"/bin/f1", at + PAIRS as u64, 1);
+            failed_with(called.expect_err("a bad argument"), ERR_BADADDR);
+            assert_eq!((testspace::usage(), live(conn)), usage);
+        }
+        let entered = exec_pairs(page, b"/bin/f1", u64::MAX, 0).expect("it is entered");
+        assert_eq!((entered.argc, entered.sp), (0, USTKTOP));
+    });
+}
+
+/// Memory that the caller shares may change at any point of the copies.  What the program gets
+/// is of the old length or of the new one, and never outside of what the pair says.
+#[test]
+fn arguments_that_change_meanwhile_are_whole() {
+    let (mut olds, mut news) = (0, 0);
+    for after in (0..).step_by(if cfg!(miri) { 150 } else { 1 }) {
+        let mut is_over = false;
+        in_a_process(|page, conn| {
+            assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+            serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
+            let (at, pair) = (page.as_ptr() as usize, PAIRS + PAIR_LEN);
+            page[ARGS..ARGS + 9].copy_from_slice(b"f1abcdefg");
+            for (pair, (from, len)) in [(PAIRS, (ARGS, 2u64)), (pair, (ARGS + 2, 3))] {
+                page[pair..pair + 8].copy_from_slice(&((at + from) as u64).to_le_bytes());
+                page[pair + 8..pair + 16].copy_from_slice(&len.to_le_bytes());
+            }
+            let len_at = core::ptr::with_exposed_provenance_mut::<u64>(at + pair + 8);
+            // SAFETY: the page outlives the call, and only the kernel's copies read it meanwhile.
+            let change = move || unsafe { len_at.write_unaligned(7u64.to_le()) };
+            let pairs = (at + PAIRS) as u64;
+            let exec = || exec_pairs(page, b"/bin/f1", pairs, 2);
+            let (entered, cut_in) = crate::arch::preempt_after(after, change, exec);
+            let entered = entered.expect("it is entered");
+            let aspace = test_aspace_number(test_loaded_aspace().expect("a space is loaded"));
+            let word = |at| {
+                let bytes = testspace::bytes(aspace, at, 8);
+                usize::from_le_bytes(bytes.try_into().expect("eight bytes"))
+            };
+            let text = entered.argv + PAIR_LEN;
+            let text = testspace::bytes(aspace, word(text), word(text + 8));
+            match &text[..] {
+                b"abc" => olds += 1,
+                b"abcdefg" => news += 1,
+                _ => panic!("the program got {text:?}"),
+            }
+            is_over = !cut_in;
+        });
+        if is_over {
+            break;
+        }
+    }
+    assert!(cfg!(miri) || olds > 1 && news > 1, "{olds} with the old length, {news} with the new");
 }
 
 /// Exec `/bin/f1` in a process that `start` has made ready, once for each allocation that can

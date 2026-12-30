@@ -1,0 +1,53 @@
+.TH CARDTEST 8
+.SH NAME
+cardtest, cardspeed, powertest \- try the card or the disk of a machine
+.SH SYNOPSIS
+.B cardtest write
+.I sectors
+.br
+.B cardtest check
+.I sectors
+.PP
+.B cardspeed
+.PP
+.B powertest write
+.br
+.B powertest check
+.SH DESCRIPTION
+.I Cardtest write
+writes 2 MB to the card in the slot, 1 GiB from its start and so past the file system, and the
+same to a file, and reads both.
+.I Cardtest check
+reads them after another start.
+What was at 1 GiB is lost.
+It writes only to a card that has as many
+.I sectors
+of 512 bytes and the partitions of an image of r9.
+.PP
+.I Cardspeed
+prints how long it takes to start a program, to save a file and to read much, three times each,
+with the time that is wanted for some.
+.PP
+.I Powertest write
+replaces four files again and again, each by another program, and says which version is on the
+disk, until the power goes.
+After the next start
+.I powertest check
+says which version each file has, which must be the last one that was said to be there or a later
+one.
+.SH FILES
+.B $home/cardtest.data
+.br
+.B $home/speed
+.br
+.B $home/power
+.SH SEE ALSO
+.IR time (1),
+.IR diskfs (4),
+.IR prep (8)
+.SH DIAGNOSTICS
+The status of
+.I cardtest
+is
+.L wrong
+if something else was read than was written.

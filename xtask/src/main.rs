@@ -732,7 +732,7 @@ fn split(files: &mut Vec<ArchiveFile>) -> Vec<ArchiveFile> {
     let build = (BUILD.to_string(), format!("{:016x}\n", hasher.finish()).into_bytes());
     let is_core = |path: &str| match path.strip_prefix("bin/") {
         Some(name) => CORE.contains(&name),
-        None => !path.ends_with(".wad"),
+        None => !path.ends_with(".wad") && !path.starts_with("lib/man/"),
     };
     let mut rest: Vec<_> = files.extract_if(.., |(path, _)| !is_core(path)).collect();
     files.push(build.clone());
@@ -1400,7 +1400,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 27] = [
+const TESTED: [&str; 28] = [
     "port",
     "ninep",
     "heap",
@@ -1420,6 +1420,7 @@ const TESTED: [&str; 27] = [
     "rc",
     "tools",
     "awk",
+    "man",
     "diskfs",
     "disktable",
     "fileserver",
@@ -1525,6 +1526,7 @@ impl TestStep {
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "tools"]), vec![]));
         runs.push((strings(&["--package", "awk"]), vec![]));
+        runs.push((strings(&["--package", "man"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
@@ -1858,13 +1860,14 @@ mod tests {
     #[test]
     fn the_core_is_apart_from_the_rest() {
         let file = |path: &str| (path.to_string(), path.as_bytes().to_vec());
-        let all = ["bin/ed", "bin/rc", "lib/motd", "rc/bin/lc", "lib/doom1.wad"].map(file);
+        let all = ["bin/ed", "bin/rc", "lib/motd", "rc/bin/lc", "lib/doom1.wad", "lib/man/1/ls"]
+            .map(file);
         let mut core = all.to_vec();
         let rest = split(&mut core);
         let paths = |files: &[ArchiveFile]| files.iter().map(|(path, _)| path.clone()).collect();
         let (core_paths, rest_paths): (Vec<_>, Vec<_>) = (paths(&core), paths(&rest));
         assert_eq!(core_paths, ["bin/rc", "lib/motd", "rc/bin/lc", BUILD]);
-        assert_eq!(rest_paths, ["bin/ed", "lib/doom1.wad", BUILD]);
+        assert_eq!(rest_paths, ["bin/ed", "lib/doom1.wad", "lib/man/1/ls", BUILD]);
         assert_eq!(core.last(), rest.last());
         let mut other = all.to_vec();
         other[0].1.push(0);

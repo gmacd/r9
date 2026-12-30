@@ -14,12 +14,43 @@ pub fn check() {
     check_chmod();
     check_diff();
     check_awk();
+    check_many_arguments();
+    check_man();
+    check_history();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
 #[track_caller]
 fn makes(name: &str, args: &[&str], input: &[u8], output: &str) {
     capture(&format!("/boot/bin/{name}"), args, input).expect_ok(output);
+}
+
+/// A program gets every argument of thousands, also from the shell.  One more than fit is an error
+/// that the program at fault says.
+fn check_many_arguments() {
+    let names: Vec<String> =
+        (0..10_000).map(|n| format!("a_name_of_thirty_bytes_{n:07}")).collect();
+    let mut args: Vec<&str> = names.iter().map(String::as_str).collect();
+    prints("echo", &args, &(args.join(" ") + "\n"));
+    args.clear();
+    args.resize(32_766, "");
+    let ran = capture("/boot/bin/echo", &args, b"");
+    expect(ran.status.is_empty() && ran.output.len() == args.len(), "echo of the most arguments");
+    args.push("");
+    let ran = capture("/boot/bin/echo", &args, b"");
+    expect(ran.status == "too many arguments" && ran.output.is_empty(), "one argument too many");
+
+    enter("/tmp/many");
+    for n in 0..200 {
+        make_file(&format!("file{n}"), b"a word\n", 0o644);
+    }
+    let run = |line: &str, output: &str| {
+        capture("/boot/bin/rc", &["-c", line], b"").expect_ok(output);
+    };
+    run("/boot/bin/cat * | /boot/bin/wc -l", "    200 \n");
+    run("/boot/bin/rm *; /boot/bin/ls", "");
+    leave("/tmp/many");
+    libr9::println!("many arguments: ok");
 }
 
 /// `tail` of short and long files, of a pipe and of the rest of a file, and with `-f`; and `tr`.
@@ -380,4 +411,62 @@ fn check_awk() {
     capture("/boot/bin/rc", &["-c", script], b"").expect_ok(expected);
     leave("/tmp/awk");
     libr9::println!("awk: ok");
+}
+
+/// `man` of a page in a file, of pages by their names and by a name in them, and of none.
+fn check_man() {
+    enter("/tmp/man");
+    let page = b".TH PAGE 1\n.SH NAME\npage \\- one page\n.SH FILES\n.TP\n.B x\nhas\n.BR y (2)\n";
+    make_file("page", page, 0o644);
+    let head = format!("PAGE(1){0}r9{0}PAGE(1)\n", " ".repeat(27));
+    let set = format!("{head}\nNAME\n     page - one page\n\nFILES\n     x    has y(2)\n");
+    prints("man", &["./page"], &set);
+    prints("man", &["./page", "./page"], &set);
+    prints("man", &["./page", "../man/page"], &format!("{set}\n{set}"));
+    misused("man", "[-Snw] [section ...] title ...", &[&[], &["-x"]]);
+
+    let manual = |command: &str| {
+        let script = format!("rfork n; /boot/bin/bind /boot/lib /lib; /boot/bin/man {command}");
+        capture("/boot/bin/rc", &["-c", &script], b"")
+    };
+    manual("-w LS unmount 1 intro").expect_error(
+        "/lib/man/1/ls\n/lib/man/1/bind\n/lib/man/1/0intro\n",
+        "man: 1: no manual page\n",
+        "no man",
+    );
+    manual("-w cp MV 1").expect_error("/lib/man/1/cp\n", "man: 1: no manual page\n", "no man");
+    fails("man", &["./none"], &[("./none", NOT_FOUND)]);
+    fails("man", &["../man"], &[("../man", IS_DIR)]);
+    fails("man", &["-w", "../man"], &[("../man", IS_DIR)]);
+    manual("-w 1 4 man ramfs").expect_ok("/lib/man/1/man\n/lib/man/4/ramfs\n");
+    manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
+    expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");
+    libr9::println!("man: ok");
+}
+
+/// A shell that keeps what it reads, and `"`, which finds that again.
+fn check_history() {
+    enter("/tmp/history");
+    let shell = |arguments: &str, input: &[u8]| {
+        let script = format!(
+            "rfork ne; /boot/bin/bind /boot/bin /bin; bind -a /boot/rc/bin /bin
+             history=/tmp/history/kept; {arguments}"
+        );
+        capture("/boot/bin/rc", &["-c", &script], input)
+    };
+    let typed = b"echo a\n\nfor(i in b){\n\techo $i\n}\n\"\necho a\necho c\n";
+    let ran = shell("rc -i", typed);
+    expect(
+        ran.output == "a\nb\nfor(i in b){\n\techo $i\n}\na\nc\n",
+        "the shell did something else",
+    );
+    let kept = b"echo a\nfor(i in b){\x01\techo $i\x01}\n\"\necho a\necho c\n";
+    expect_file("kept", kept, 0o600);
+    shell("'\"'", b"").expect_ok("echo c\n");
+    shell("'\"' ec", b"").expect_ok("echo a\necho c\n");
+    shell("'\"' -1 for", b"").expect_ok("for(i in b){\n\techo $i\n}\n");
+    shell("'\"' x", b"").expect_ok("");
+    shell("history=(); '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
+    shell("history=''; '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
+    libr9::println!("history: ok");
 }

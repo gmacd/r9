@@ -1,0 +1,28 @@
+.TH USBD 4
+.SH NAME
+usbd \- drive USB keyboards and mice
+.SH SYNOPSIS
+.B usbd
+[
+.B -v
+]
+.SH DESCRIPTION
+.I Usbd
+finds the keyboards, mice and hubs at the USB ports, and gives what they do to the console and the
+mouse of the machine.
+They can come and go at any time.
+.IR Init (8)
+starts it.
+With
+.B -v
+it prints what each device says about itself.
+.PP
+The keys are those of a British keyboard.
+.PP
+A device that doesn't answer is reset and tried again, and reported after five failures.
+Other kinds of devices are named and left alone.
+.SH SEE ALSO
+.IR wsys (4),
+.IR init (8)
+.SH BUGS
+A tablet, which says where it is and not how far it moved, does nothing.

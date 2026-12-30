@@ -35,10 +35,6 @@ const _: () = assert!(AWAIT_LEN == 4 * 21 + 2 + 2 * crate::proc::DEATH_REASON_LE
 /// and a request longer than this is a short transfer of this many bytes.
 pub const IOUNIT: usize = 8 * 1024;
 
-/// The most bytes the `exec` call's arguments carry between them: the
-/// argument bytes the call copies out of the caller's memory.
-const EXEC_ARGS_MAX: usize = 8 * 1024;
-
 mod exec;
 mod file;
 mod process;

@@ -2,14 +2,19 @@ use super::exit::check_interrupted;
 use super::text::{Edition, Hold, is_text};
 use super::*;
 use crate::arch::{aspace_copy_in, aspace_free, aspace_make, aspace_map, aspace_switch};
+use crate::dev::ERR_BADADDR;
 use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE};
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{Kind, MAX_SEGMENTS, Perms, Segment, Segments, USTACK_SIZE, USTKTOP};
 use crate::syscall::{IOUNIT, bounce_buffer};
+use crate::umem::copy_in;
 
-/// The most arguments a process's entry takes: the `exec` call's limit,
-/// and the most the argument array placed at the top of a new stack holds.
-pub const MAX_ARGS: usize = 64;
+/// The most bytes of a new stack that a program's arguments take, each with its [`PAIR_LEN`]
+/// bytes in the array: a quarter, so that the program has the rest.
+pub const ARGS_MAX: usize = USTACK_SIZE / 4;
+
+/// The error string for arguments that take more than [`ARGS_MAX`].
+pub const ERR_MANYARGS: &str = "too many arguments";
 
 /// The error string for a file that ends before what its headers name.
 pub const ERR_CUT_SHORT: &str = "load: the file ends early";
@@ -17,6 +22,9 @@ pub const ERR_CUT_SHORT: &str = "load: the file ends early";
 /// The error string for a file that changed while the rest of a program was read whose text
 /// another process had read before.
 pub const ERR_CHANGED: &str = "load: the file changed";
+
+/// The error string for a machine that has no address space left, or no page to start one with.
+pub(super) const ERR_NOSPACE: &str = "load: cannot make the address space";
 
 /// The error string for a load that finds no page.
 pub(super) const ERR_NOPAGES: &str = "load: out of memory for pages";
@@ -28,6 +36,68 @@ const MAP_MOST: usize = 64 * PAGE_SIZE_4K;
 /// The user stack of every image.
 const STACK: Segment =
     Segment::new(Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP, Perms::of(Kind::Stack));
+
+/// What a program is started with: `first`, which the kernel has, and then `count` arguments that
+/// the caller of an exec has, whose (pointer, length) pairs start at the user address `pairs`.
+pub struct Arguments<'a> {
+    pub first: &'a [&'a [u8]],
+    pub pairs: usize,
+    pub count: usize,
+}
+
+/// One of the [`Arguments`]: bytes of the kernel's, or an address and a length of the caller's.
+#[derive(Clone, Copy)]
+enum Argument<'a> {
+    Kernel(&'a [u8]),
+    User(usize, usize),
+}
+
+impl<'a> Arguments<'a> {
+    /// How many there are.
+    fn len(&self) -> usize {
+        self.first.len().saturating_add(self.count)
+    }
+
+    /// Read the pairs of the arguments from `start` on into `pairs`, except of those that the kernel
+    /// has.
+    fn read_pairs(&self, start: usize, pairs: &mut [u8]) -> crate::Result<()> {
+        let skipped = self.first.len().saturating_sub(start) * PAIR_LEN;
+        let Some(pairs) = pairs.get_mut(skipped..).filter(|pairs| !pairs.is_empty()) else {
+            return Ok(());
+        };
+        let at = start.saturating_sub(self.first.len()) * PAIR_LEN;
+        let at = self.pairs.checked_add(at).ok_or(ERR_BADADDR)?;
+        copy_in(at, pairs).map_err(|_| ERR_BADADDR)
+    }
+
+    /// Argument `i`, whose pair is `pair` when the caller has it.
+    fn get(&self, i: usize, pair: &[u8]) -> Argument<'a> {
+        let word = |bytes: &[u8]| usize::from_le_bytes(bytes.try_into().expect("eight bytes"));
+        let (addr, len) = pair.split_at(PAIR_LEN / 2);
+        self.first.get(i).map_or(Argument::User(word(addr), word(len)), |arg| Argument::Kernel(arg))
+    }
+}
+
+impl Argument<'_> {
+    fn len(self) -> usize {
+        match self {
+            Argument::Kernel(bytes) => bytes.len(),
+            Argument::User(_, len) => len,
+        }
+    }
+
+    /// Fill `buf` with the bytes from `at` on, of which there are as many.
+    fn read(self, at: usize, buf: &mut [u8]) -> crate::Result<()> {
+        match self {
+            Argument::Kernel(bytes) => buf.copy_from_slice(&bytes[at..at + buf.len()]),
+            Argument::User(addr, _) => {
+                let addr = addr.checked_add(at).ok_or(ERR_BADADDR)?;
+                copy_in(addr, buf).map_err(|_| ERR_BADADDR)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A user image loaded into a fresh address space: the space itself, the hold on
 /// the text it maps, the file it came from when that is an open one, the segments it holds, the
@@ -56,7 +126,7 @@ impl Loaded {
     }
 }
 
-/// A file that holds a program, which [`load_image`] reads a piece at a time.
+/// A file that holds a program, which [`load_program`] reads a piece at a time.
 pub trait Image {
     /// Read up to `buf.len()` bytes of the file at `offset` into `buf` and
     /// return the number read, which may be fewer; zero is the end of the
@@ -106,9 +176,8 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 
 /// Load a static ELF64 image into a fresh address space: read and parse its
 /// headers, build an address space from its `PT_LOAD` segments and the user
-/// stack, read the file bytes in, and place `args` at the top of the new stack as
-/// an array of (pointer, length) pairs followed by the bytes themselves,
-/// the array below them and the stack pointer 16-byte aligned below both.
+/// stack, read the file bytes in, and place `args` at the top of the new stack, as
+/// [`place_args`] says.
 /// A segment that executes becomes a text segment, mapped read-execute and
 /// never writable; every other segment
 /// becomes a data segment, mapped read-write and never executable, and the
@@ -135,39 +204,52 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED).  The exec returns to the
 /// old program, which is as it was, and there a process that was killed ends and
 /// one with a note takes it.
-pub fn load_image(
+///
+/// The arguments go from the caller's memory to the new stack through the same buffer, so however
+/// many there are the kernel holds no more memory for them.
+pub fn load_program(
     image: &dyn Image,
     edition: Option<Edition>,
-    args: &[&[u8]],
+    args: &Arguments,
 ) -> crate::Result<Loaded> {
     let mut buf = bounce_buffer(IOUNIT)?;
     let parsed = read_headers(image, &mut buf);
     let exec = parsed.as_ref().map_err(|err| *err)?;
     let mut segments = Segments::new();
     lay_out(exec, &mut segments)?;
-    let aspace = aspace_make().ok_or("load: cannot make the address space")?;
-    let (text, (sp, argc, argv)) = match fill(aspace, exec.loads(), image, edition, args, &mut buf)
-    {
-        Ok(filled) => filled,
-        Err(err) => {
-            discard_aspace(aspace);
-            return Err(err);
-        }
-    };
+    let aspace = aspace_make().ok_or(ERR_NOSPACE)?;
+    let (text, Placed { sp, argv, args: kept }) =
+        match fill(aspace, exec.loads(), image, edition, args, &mut buf) {
+            Ok(filled) => filled,
+            Err(err) => {
+                discard_aspace(aspace);
+                return Err(err);
+            }
+        };
     let (text, entry) = (Some(text), exec.entry());
-    Ok(Loaded { aspace, text, file: None, segments, entry, sp, argc, argv, args: Args::join(args) })
+    let argc = args.len();
+    Ok(Loaded { aspace, text, file: None, segments, entry, sp, argc, argv, args: kept })
 }
 
-/// Fill the new space `aspace` as [`load_image`] says, and return the hold on its text, which
+/// Do as [`load_program`] does for a program that the kernel itself starts with `args`.
+pub fn load_image(
+    image: &dyn Image,
+    edition: Option<Edition>,
+    args: &[&[u8]],
+) -> crate::Result<Loaded> {
+    load_program(image, edition, &Arguments { first: args, pairs: 0, count: 0 })
+}
+
+/// Fill the new space `aspace` as [`load_program`] says, and return the hold on its text, which
 /// is mapped last, and what [`place_args`] gives.  After a failure `aspace` maps no text.
 fn fill(
     aspace: AddrSpace,
     loads: &[Load],
     image: &dyn Image,
     edition: Option<Edition>,
-    args: &[&[u8]],
+    args: &Arguments,
     buf: &mut [u8],
-) -> crate::Result<(Hold, (usize, usize, usize))> {
+) -> crate::Result<(Hold, Placed)> {
     let found = edition.and_then(|edition| Hold::find(edition, loads));
     let is_found = found.is_some();
     let mut text = match found {
@@ -178,7 +260,7 @@ fn fill(
         fill_segment(aspace, load, image, buf)?;
     }
     map_pages(aspace, STACK.base, STACK.top, STACK.perms)?;
-    let placed = place_args(aspace, STACK, args)?;
+    let placed = place_args(aspace, args, buf)?;
     if let Some(edition) = edition {
         let is_same = image.edition().is_some_and(|now| now.is(&edition));
         check_interrupted()?;
@@ -198,58 +280,113 @@ fn fill(
 /// no space to load, so for one this only frees.
 pub fn discard_aspace(aspace: AddrSpace) {
     aspace_free(aspace);
-    if let Some(own) = current_aspace() {
-        aspace_switch(own);
-    }
+    load_own();
 }
 
 /// The bytes of one (pointer, length) pair of the argument array.
-const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
+pub const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
 
-/// Place `args` at the top of the new stack: each argument's bytes copied
-/// down from the stack top, and the array of (pointer, length) pairs
-/// below them, 16-byte aligned, and return the stack pointer — the array's
-/// address, 16-byte aligned — with the argument count and the array
-/// address.  An image with no arguments enters at the stack top, masked to
-/// a whole number of 16, which the stack top already is, with a count of
-/// zero.  The placement stays inside the stack segment, and one that would
-/// run off its bottom fails.  Each pair is copied as it is made, since an
-/// array of them all is too much for the kernel's stack.
-fn place_args(
+/// What [`place_args`] leaves: the stack pointer to enter with, the address of the argument array,
+/// and the arguments as the process keeps them.
+struct Placed {
+    sp: usize,
+    argv: usize,
+    args: Args,
+}
+
+/// How many pairs [`place_args`] reads at once.
+const PAIRS_AT_ONCE: usize = 128;
+
+/// Most of the buffer is for the text.
+const _: () = assert!(PAIRS_AT_ONCE * PAIR_LEN <= IOUNIT / 2);
+
+/// Place `args` in the new stack of `aspace`: the array of (pointer, length) pairs at the top, and
+/// the bytes of each argument below those of the one before.  The stack pointer is below them
+/// all, 16-byte aligned.  Fails with [`ERR_MANYARGS`] when they need more than [`ARGS_MAX`].
+///
+/// All goes through `buf`, as much at a time as it holds, since each change between the caller's
+/// space and the new one costs a flush of the TLB.  A pair is read only once, as memory that
+/// the caller shares with others may change meanwhile.
+fn place_args(aspace: AddrSpace, args: &Arguments, buf: &mut [u8]) -> crate::Result<Placed> {
+    let array_len = args.len().checked_mul(PAIR_LEN).filter(|&len| len <= ARGS_MAX);
+    let argv = STACK.top - array_len.ok_or(ERR_MANYARGS)?;
+    let bottom = STACK.top - ARGS_MAX;
+    let (pairs, text) = buf.split_at_mut(PAIRS_AT_ONCE * PAIR_LEN);
+    let mut text = Text { aspace, free: text.len(), buf: text, end: argv };
+    let mut pos = argv;
+    let mut kept = Args::new();
+    let mut is_whole = true;
+    load_own();
+    for start in (0..args.len()).step_by(PAIRS_AT_ONCE) {
+        let pairs = &mut pairs[..PAIRS_AT_ONCE.min(args.len() - start) * PAIR_LEN];
+        args.read_pairs(start, pairs)?;
+        for (i, pair) in (start..).zip(pairs.as_chunks_mut::<PAIR_LEN>().0) {
+            let arg = args.get(i, pair);
+            let len = arg.len();
+            pos = pos.checked_sub(len).filter(|&pos| pos >= bottom).ok_or(ERR_MANYARGS)?;
+            is_whole = is_whole && (i == 0 || kept.push(b" "));
+            if is_whole {
+                let mut head = [0; ARGS_LEN + 1];
+                let head = &mut head[..len.min(ARGS_LEN + 1)];
+                arg.read(0, head)?;
+                is_whole = kept.push(head);
+            }
+            text.put(arg)?;
+            pair[..PAIR_LEN / 2].copy_from_slice(&pos.to_le_bytes());
+            pair[PAIR_LEN / 2..].copy_from_slice(&len.to_le_bytes());
+        }
+        copy_to(aspace, argv + start * PAIR_LEN, pairs)?;
+    }
+    text.flush()?;
+    Ok(Placed { sp: pos & !0xf, argv, args: kept })
+}
+
+/// The bytes of arguments on their way to a new stack, which is filled downwards: those in `buf`
+/// from `free` on go right below the address `end`.
+struct Text<'a> {
     aspace: AddrSpace,
-    stack: Segment,
-    args: &[&[u8]],
-) -> crate::Result<(usize, usize, usize)> {
-    if args.is_empty() {
-        let sp = stack.top & !0xf;
-        return Ok((sp, 0, sp));
-    }
-    if args.len() > MAX_ARGS {
-        return Err("load: too many arguments");
-    }
+    buf: &'a mut [u8],
+    free: usize,
+    end: usize,
+}
 
-    let arr = args
-        .iter()
-        .try_fold(stack.top - args.len() * PAIR_LEN, |left, arg| left.checked_sub(arg.len()))
-        .map(|arr| arr & !0xf)
-        .filter(|&arr| arr >= stack.base)
-        .ok_or("load: the arguments do not fit the stack")?;
-
-    let mut pos = stack.top;
-    for (i, arg) in args.iter().enumerate() {
-        pos -= arg.len();
-        if !arg.is_empty() && !aspace_copy_in(aspace, pos, arg) {
-            return Err("load: cannot copy the arguments");
+impl Text<'_> {
+    /// Add `arg` below what there is, from its last bytes to its first.
+    fn put(&mut self, arg: Argument) -> crate::Result<()> {
+        let mut left = arg.len();
+        while left > 0 {
+            if self.free == 0 {
+                self.flush()?;
+            }
+            let len = left.min(self.free);
+            left -= len;
+            arg.read(left, &mut self.buf[self.free - len..self.free])?;
+            self.free -= len;
         }
-        let mut pair = [0u8; PAIR_LEN];
-        pair[..PAIR_LEN / 2].copy_from_slice(&pos.to_le_bytes());
-        pair[PAIR_LEN / 2..].copy_from_slice(&arg.len().to_le_bytes());
-        if !aspace_copy_in(aspace, arr + i * PAIR_LEN, &pair) {
-            return Err("load: cannot copy the argument array");
-        }
+        Ok(())
     }
 
-    Ok((arr, args.len(), arr))
+    fn flush(&mut self) -> crate::Result<()> {
+        let bytes = &self.buf[self.free..];
+        self.end -= bytes.len();
+        self.free = self.buf.len();
+        copy_to(self.aspace, self.end, bytes)
+    }
+}
+
+/// Copy `bytes` to the address `at` of the new space `aspace`, and load the caller's again.
+fn copy_to(aspace: AddrSpace, at: usize, bytes: &[u8]) -> crate::Result<()> {
+    let is_copied = bytes.is_empty() || aspace_copy_in(aspace, at, bytes);
+    load_own();
+    if is_copied { Ok(()) } else { Err("load: cannot copy the arguments") }
+}
+
+/// Load the running process's own space, for a copy from it or the way back to it.  A kernel
+/// process has none, so for one this does nothing.
+fn load_own() {
+    if let Some(own) = current_aspace() {
+        aspace_switch(own);
+    }
 }
 
 /// Give the running process a new image, as an exec does: the process keeps its

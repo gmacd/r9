@@ -1,0 +1,42 @@
+.TH CMP 1
+.SH NAME
+cmp \- compare two files
+.SH SYNOPSIS
+.B cmp
+[
+.B -lLs
+]
+.I file1 file2
+[
+.I offset1
+[
+.I offset2
+] ]
+.SH DESCRIPTION
+.I Cmp
+prints nothing if two files are the same, and otherwise the number of the first byte that differs.
+.TP
+.B -l
+Print each byte that differs: its number, and what it is in each file in hexadecimal.
+.TP
+.B -L
+Print the line of the first difference too.
+.TP
+.B -s
+Print nothing, not even errors.
+.PP
+An offset is how many bytes of a file to pass over: in decimal, in hexadecimal after
+.L 0x
+or in octal after
+.LR 0 .
+Bytes and lines are counted from there, from 1.
+.SH SEE ALSO
+.IR diff (1),
+.IR comm (1)
+.SH DIAGNOSTICS
+The status is
+.LR differ ,
+.L EOF
+if one file is the start of the other,
+.L open
+if one can't be opened, or the error of one that can't be read.

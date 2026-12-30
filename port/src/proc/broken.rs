@@ -117,9 +117,10 @@ fn end_all_broken() {
 }
 
 /// The errors that say that there is no memory or no slot.
-const SHORTAGES: [&str; 6] = [
+const SHORTAGES: [&str; 7] = [
     ERR_NOMEM,
     exec::ERR_NOPAGES,
+    exec::ERR_NOSPACE,
     fork::ERR_NOCOPY,
     fork::ERR_NOSTATE,
     fork::ERR_NOPROCS,

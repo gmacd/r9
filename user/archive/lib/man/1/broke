@@ -1,0 +1,39 @@
+.TH BROKE 1
+.SH NAME
+broke \- print commands that end crashed processes
+.SH SYNOPSIS
+.B broke
+.SH DESCRIPTION
+A process that ends by a fault, such as a bad address or a panic, is kept with its memory and
+its registers, so that one can look for the cause.
+It doesn't run any more, has no open files, and
+.IR ps (1)
+shows it as
+.LR Broken .
+.PP
+.I Broke
+prints, for each of them, a command for
+.IR rc (1)
+that ends it and gives its memory back.
+.PP
+The kernel keeps four at most, and ends the oldest for another.
+When memory runs short it ends all.
+It keeps none with more than 64 MB.
+A number from 0 to 8 that is written to
+.B /proc/broken
+is the new limit, and ends those that are too many.
+.SH EXAMPLES
+.TP
+.L "broke | rc"
+End all.
+.TP
+.L "echo 0 >/proc/broken"
+End all, and keep no others.
+.SH FILES
+.B /proc/broken
+.br
+.B /proc/*/ctl
+.SH SEE ALSO
+.IR kill (1),
+.IR ps (1),
+.IR stack (1)

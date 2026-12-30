@@ -1,0 +1,95 @@
+.TH SORT 1
+.SH NAME
+sort \- put lines in order
+.SH SYNOPSIS
+.B sort
+[
+.B -cmubdfginrwM
+] [
+.BI -t " x"
+] [
+.BI -k " from\fR[\fP,to\fR]\fP"
+] [
+.BI -o " output"
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Sort
+prints the lines of all the files, or of its standard input, in the order of their bytes.
+.TP
+.B -r
+Turn the order round.
+.TP
+.B -n
+Go by the number at the start of the key, or with
+.B -g
+by one that may have an exponent.
+.TP
+.B -M
+Go by the name of a month.
+.TP
+.B -f
+Upper and lower case are the same.
+.TP
+.B -d
+Go only by letters, digits and white space.
+.TP
+.B -i
+Pass over what can't be printed.
+.TP
+.B -b
+Pass over white space at the start of a key, or with
+.B -w
+over all of it.
+.TP
+.BI -k " from,to"
+The key is these fields and not the line, counted from 1.
+Characters in a field are given as in
+.LR 2.3 ,
+and letters after it are flags for this key.
+There may be several keys.
+.TP
+.BI -t " x"
+This character is between fields, and not white space.
+.TP
+.B -u
+Print one line of those with equal keys.
+.TP
+.B -c
+Only see if the lines are in order.
+.TP
+.B -m
+Each file is in order already.
+.TP
+.BI -o " output"
+Write to this file, which may be one that is read.
+.PP
+The older
+.B +m.n
+.B -m.n
+for a key counts from 0, and the second place is the first that isn't in it.
+.B -T
+takes the name of a directory and does nothing with it.
+.SH EXAMPLES
+.TP
+.L "du -a | sort -rn | sed 10q"
+The ten largest.
+.TP
+.L "sort -t: -k3n users"
+.SH FILES
+.I output.~old
+is the old file for a moment, as in
+.IR cp (1).
+.SH SEE ALSO
+.IR uniq (1),
+.IR comm (1),
+.IR join (1)
+.SH DIAGNOSTICS
+With
+.B -c
+the status is
+.L "out of order"
+if the lines aren't.
+.SH BUGS
+All lines are held in memory.
