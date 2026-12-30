@@ -90,7 +90,8 @@ impl Files for Disk {
         }
     }
 
-    /// The others get it at the close, all at once.
+    /// The others get it at the close, all at once.  Of a text that is too large they get what came
+    /// before the end of the room.
     fn set_snarf(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let file = File::open(SNARF, libr9::OWRITE | libr9::OTRUNC)?;
         file.write(bytes)?;

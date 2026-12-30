@@ -130,9 +130,10 @@
 //!
 //! `Cut`, `Snarf` and the like write what was cut to `/dev/snarf`, by [`Session::share_snarf`], and
 //! `Paste` takes what is there, so that it goes from any window to any other.  The editor has its
-//! own copy, which is pasted when there is no such file, when it is empty, and when it couldn't be
-//! written.  A text that is too large for it is only in the editor, which is said, and then
-//! the file is empty, so that no older text is pasted for it.
+//! own copy, which is pasted when there is no such file or it can't be read or written.  A text that
+//! is too large for it is only in the editor, which is said, and then the file is emptied, so
+//! that no older text is pasted for it anywhere.  For a moment before that it has a part of the
+//! text.  When another program empties the file, `Paste` does nothing.
 //!
 //! # What takes long
 //!
@@ -488,17 +489,20 @@ impl Session {
         }
     }
 
-    /// Have other programs get what was cut or copied here since the last call.  When it can't be
-    /// told to them, they are to get nothing rather than what was cut before it, and so is
-    /// [`Files::snarf`], after which this editor pastes its own.  If that fails too, the next call
-    /// tries again.
+    /// Have other programs get what was cut or copied here since the last call.  When that fails,
+    /// as it is too large, they are to get nothing rather than what was cut before it, and this
+    /// editor pastes its own.  If that fails too, the next call tries again, and until one succeeds
+    /// what they cut isn't pasted here.  Either is said once.
     pub fn share_snarf(&mut self, files: &mut impl Files) {
         let Some(bytes) = self.editor.new_snarf() else { return };
         match files.set_snarf(bytes) {
             Err(why) if !why.is_not_found() => {
-                if files.set_snarf(b"").is_ok() {
-                    self.editor.share_snarf();
+                let is_empty = files.set_snarf(b"").is_ok();
+                if self.editor.delay_snarf() {
                     self.say(&self.dir.clone(), &format!("{SNARF}: {why}{ALONE}\n"));
+                }
+                if is_empty {
+                    self.editor.keep_snarf();
                 }
             }
             _ => self.editor.share_snarf(),

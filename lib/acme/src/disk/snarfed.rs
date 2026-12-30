@@ -114,7 +114,8 @@ fn a_place_that_cannot_be_opened_is_tried_again() {
     user.run_there("Cut");
     user.session.share_snarf(&mut user.disk);
     user.run_there("Paste");
-    assert_eq!((user.body(id).as_str(), user.errors("/d").as_str()), ("one\n", ""));
+    let said = "/dev/snarf: disk error; what was cut can be pasted only in acme\n";
+    assert_eq!((user.body(id).as_str(), user.errors("/d").as_str()), ("one\n", said));
     user.disk.snarf_fault = None;
     user.session.share_snarf(&mut user.disk);
     assert_eq!(user.shared().as_str(), "one\n");
@@ -135,4 +136,16 @@ fn without_a_place_the_editor_has_its_own() {
     user.select(id, 0..0);
     user.run_there("Paste");
     assert_eq!((user.body(id).as_str(), user.errors("/d").as_str()), ("oneone\n", ""));
+}
+
+/// Another program that had too much to share empties the place, and then what was cut here is old.
+#[test]
+fn an_empty_place_has_nothing_to_paste() {
+    let (mut user, id) = User::with_snarf("one\n", "");
+    user.select(id, 0..3);
+    user.run_there("Snarf");
+    user.session.share_snarf(&mut user.disk);
+    user.disk.snarf = Some(vec![]);
+    user.run_there("Paste");
+    assert_eq!((user.body(id).as_str(), user.errors("/d").as_str()), ("one\n", ""));
 }

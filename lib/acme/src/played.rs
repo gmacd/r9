@@ -279,6 +279,10 @@ impl Player {
     /// Draw what changed, and expect it to be the picture that is drawn anew.
     pub fn check_picture(&mut self) {
         let drawn = self.editor.draw(&mut self.pictures[0]);
+        let screen = self.editor.desk.screen();
+        for area in drawn.areas() {
+            assert_eq!(area.and(&screen), *area, "it is beside the screen");
+        }
         let (width, height) = (self.pictures[0].width, self.pictures[0].pixels.len());
         let mut anew = Screen::new(width, height / width);
         self.editor.draw_part(self.editor.desk.screen(), &mut anew);
@@ -481,6 +485,7 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             (result, nothing)
         }
         41 => (p.editor.reveal(id), nothing),
+        44 => (p.editor.set_notice(["Get", ""][random.below(2)]), nothing),
         42 | 43 if ids.contains(&id) && ids.len() < 9 => {
             (p.editor.open_twin(id).map(drop), (vec![], true))
         }

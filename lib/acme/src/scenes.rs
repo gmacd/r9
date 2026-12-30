@@ -11,6 +11,7 @@ use std::vec::Vec;
 use font::HEIGHT;
 use input::Key;
 
+use crate::area::Rect;
 use crate::desk::{Boxed, Hit};
 use crate::editor::TextId::{self, Body, Tag};
 use crate::editor::{Error, Piece, Side, Task};
@@ -1361,4 +1362,38 @@ fn delcol_warns_of_all_at_once() {
     let TextId::Column(column) = tag else { panic!() };
     assert_eq!(fail(&mut p, tag, "Delcol"), Err(Error::UnsavedIn(column)));
     assert_eq!(fail(&mut p, tag, "Delcol"), Ok(()));
+}
+
+/// The word that says what the editor is busy with is at the new end of the first row, and what is
+/// drawn when it goes is on the screen.
+#[test]
+fn a_notice_follows_the_size() {
+    let (mut p, _) = Player::new(&["one\n"]);
+    p.editor.set_notice("Get").unwrap();
+    p.check();
+    for (width, height) in [(300, 200), (1000, 700), (14, 100), (8, 8), (700, 400)] {
+        p.resize(width, height).unwrap();
+        p.check();
+        let area = p.editor.desk.notice.as_ref().unwrap().pane().area();
+        assert_eq!(area.right, width as i32);
+    }
+    p.editor.set_notice("").unwrap();
+    p.check();
+}
+
+/// The notice is not in line with the characters of the tag below, so one of those reaches into it.
+#[test]
+fn a_tag_below_a_notice_leaves_it() {
+    let mut p = Player::sized(1, 407, 300);
+    p.editor.change(TextId::Screen, 0..0, "word ".repeat(20).as_bytes()).unwrap();
+    p.editor.set_notice("Get").unwrap();
+    p.check();
+    let notice = p.editor.desk.notice.as_ref().unwrap().pane().area();
+    let part = Rect { left: notice.left - 5, right: notice.left, ..notice };
+    let whole = Rect { left: part.left, ..notice };
+    let [mut drawn, mut anew] = [(); 2].map(|()| Screen::new(407, 300));
+    p.editor.draw_part(whole, &mut drawn);
+    p.editor.draw_part(whole, &mut anew);
+    p.editor.draw_part(part, &mut drawn);
+    assert!(drawn.pixels == anew.pixels);
 }
