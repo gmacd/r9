@@ -459,7 +459,7 @@ What that leaves open, settled for T8:
 
 Settled for T9, with what the Arm ARM says (section 5):
 
-- **`step`** is `startstop` for one instruction, with the same waiter and the same errors. The reason is `step` when the instruction was done. When a note is due, it stops with `note` and nothing was run; the next `step` delivers the note and stops at the first instruction of the handler.
+- **`step`** is `startstop` for one instruction, with the same waiter and the same errors. The reason is `step` when the instruction was done. When a note is due, it stops with `note`. Nothing was run then, unless the note came in the call that is stepped or right after the instruction, which the pc tells. The next `step` delivers the note and stops at the first instruction of the handler.
 - **A system call** under `step` runs whole, and the process stops after it. If it sleeps, `step` waits for as long, as `startstop` does. An interrupt of the wait asks for a stop. An `exec` stops before the first instruction of the new program; a fork's child doesn't step.
 - **An interrupt** may come before the instruction or after it. `step` sets SS in the frame once, and nobody else touches it: each way out goes on where the last one was cut off. The slot has a mark that a step is under way, until the step exception, an `svc` that is done, or another stop.
 - **`MDSCR_EL1` belongs to a CPU**, so it is set for each way out of a process that has the mark, with an `isb` before the `eret`, and cleared at its next entry, before anything else can be scheduled. Interrupts are masked between.

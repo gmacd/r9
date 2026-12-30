@@ -43,6 +43,7 @@ A system call is one, and so is a short sequence that is atomic.
 .TP
 .B cont
 Go on, up to a breakpoint, a note or a fault.
+After a fault the program can be looked at, but not go on.
 .TP
 .B kill
 End the process, and
@@ -50,7 +51,7 @@ End the process, and
 .TP
 .B quit
 Take the breakpoints out, have the process go on, and end.
-The end of the input does the same.
+The end of the input or of the window does the same.
 .PP
 An
 .I address
@@ -69,7 +70,9 @@ Until then its registers and its memory can be read, and a
 .L step
 or
 .L cont
-waits.
+waits, and so does
+.L quit
+if there are breakpoints.
 .SH EXAMPLES
 .TP
 .L "db /bin/ls /tmp"
@@ -97,7 +100,7 @@ starts has the same standard input.
 .br
 When the program executes another one, the names are still those of the first.
 .br
-A process that crashed has no names here;
+A process that had crashed before has no names here;
 .IR stack (1)
 prints them.
 .br

@@ -126,6 +126,7 @@ to_el1:
 
 	// Must be EL3, so prepare jump to EL2
 	msr	cptr_el3, xzr
+	msr	mdcr_el3, xzr
 	ldr	x0, =(SCR_EL3_NS|SCR_EL3_SMD|SCR_EL3_HCE|SCR_EL3_RW)
 	msr	scr_el3, x0
 	ldr	x0, =(SPSR_EL3_M_EL2H|SPSR_EL3_F|SPSR_EL3_I|SPSR_EL3_A|SPSR_EL3_D)

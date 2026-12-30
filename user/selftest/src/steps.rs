@@ -109,10 +109,20 @@ fn check_a_program() {
     expect_lines(&ran, &["hang: _start+0x0", "* ended: false"]);
     let ran = db(&["/boot/bin/test", "a", "=", "a"], "kill\n");
     expect_lines(&ran, &["hang: _start+0x0"]);
+
+    let commands = "break main\ncont\ncont\nstack\nkill\n";
+    let ran = db(&["/boot/bin/chello", "abort"], commands);
+    let output = &ran.output;
+    let is_told = output.contains("\nbroken ") && output.contains("\n    main+");
+    if !is_told {
+        libr9::eprintln!("{}{}", ran.output, ran.errors);
+    }
+    expect(is_told, "db didn't show a crash");
 }
 
 /// A process that counts by an atomic sequence is stepped over that, from a breakpoint at its
-/// start, and counts on when `db` has left it.
+/// start, and counts on when `db` has left it.  So it does after interrupts, which may come at any
+/// moment, and without which the last steps would take for ever.
 fn check_an_atomic() {
     let count = COUNT.as_ptr();
     // SAFETY: the loop changes only the count and registers that a call may change.
@@ -129,10 +139,45 @@ fn check_an_atomic() {
         found
     };
     let before = counted();
-    libr9::sleep(5);
-    expect(before > 0 && counted() > before, "it doesn't count on");
+    while counted() == before {
+        libr9::sleep(5);
+    }
+
+    child(libr9::RFNOWAIT, || interrupt_db(pid));
+    db(&[&alloc::format!("{pid}")], "break steps_atomic\nstep 1000000000\nquit\n");
+    let before = counted();
+    while counted() == before {
+        libr9::sleep(5);
+    }
     expect_sent(pid, "kill");
     collect("killed");
+}
+
+/// Send interrupts to the `db` that has stopped the process `pid`, until it has ended.
+fn interrupt_db(pid: u64) {
+    wait_stopped_by_other(pid);
+    loop {
+        let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
+        let Some(db) = processes.iter().find(|process| process.name == "db") else {
+            libr9::exits("")
+        };
+        if let Ok(note) = libr9::File::open(&alloc::format!("/proc/{}/note", db.pid), libr9::OWRITE)
+        {
+            _ = note.write(b"interrupt");
+        }
+        libr9::sleep(20);
+    }
+}
+
+/// Wait until somebody has the process `pid` stopped.
+fn wait_stopped_by_other(pid: u64) {
+    let is_stopped = || {
+        let found = libr9::process(pid).ok().flatten();
+        found.is_some_and(|found| found.state == "Stopped")
+    };
+    while !is_stopped() {
+        libr9::sleep(1);
+    }
 }
 
 /// A program that isn't there, a process that isn't there, a wrong command, and wrong arguments.
@@ -150,13 +195,14 @@ fn check_the_errors() {
     }
 }
 
-/// Wait until the process `pid`, which may be asleep in a call, has come to the stop it is to make.
+/// Wait until the process `pid`, which may be asleep in a call, has come to the stop it is to make,
+/// and no processor has it.
 #[track_caller]
 fn wait_stopped(pid: u64) {
     loop {
         let found = libr9::process(pid).ok().flatten().expect("a process ended");
         if found.state == "Stopped" {
-            return;
+            return expect_sent(pid, "stop");
         }
         libr9::sleep(1);
     }

@@ -189,7 +189,8 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
   A `start` in between takes that stop back, in the hold in which it says so. The process then comes to the breakpoint again.
 - **A step.** `step` sets the mark in the slot and SPSR.SS in the frame in the hold in which the process is made ready, so no CPU has it yet. The mark is read in the same hold as the decision to go on.
   MDSCR_EL1 is the CPU's own. It is set after that hold, with interrupts masked up to the `eret`, and cleared at the next entry from user mode, before anything can be scheduled. So no other process returns with it.
-  A `start` or a stop that comes between the hold and the `eret` finds the process running: the trap then sees in a new hold that the mark is gone, and does nothing.
+  A `start` that comes between the hold and the `eret` takes the mark back: the trap sees that in a new hold, and does nothing. A stop that is asked for then is used up by the end of the step.
+- **Stopped, but not yet still.** A process shows as Stopped from the hold in which it marks itself until its CPU has let go of it, and can be neither read nor written then. Who sees the state only in `ctl` or `status` sends `stop` first, which waits for that.
 
 ## Stops
 

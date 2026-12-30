@@ -49,7 +49,8 @@ pub trait Process {
     /// The registers of its program.
     fn registers(&mut self) -> Result<Registers, Self::Error>;
 
-    /// Read its memory at `at` into the start of `buf`, and give how much that was.
+    /// Read its memory at `at` into the start of `buf`, and give how much that was: 0 where it has
+    /// none.
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Self::Error>;
 
     /// Write all of `bytes` to its memory at `at`.
@@ -63,6 +64,9 @@ pub trait Process {
 
     /// Let some time pass, and fail when the user interrupts that.
     fn pause(&mut self) -> Result<(), Self::Error>;
+
+    /// Whether the user has interrupted the command that is being done.
+    fn is_interrupted(&mut self) -> bool;
 }
 
 /// Why a command was not done.
@@ -99,6 +103,8 @@ enum State {
     /// It is to stop once its call is done.
     Asleep,
     Running,
+    /// A fault ended it, and it is kept to be read.
+    Broken,
 }
 
 /// An instruction that a breakpoint takes the place of.
@@ -108,17 +114,16 @@ struct Break {
     whole: u32,
 }
 
-/// A few breakpoints.
+/// A few breakpoints: as many as are wanted and as a sequence has ends.
 #[derive(Clone, Copy, Debug)]
 struct Breaks {
-    list: [Break; BREAKS_MAX],
+    list: [Break; BREAKS_MAX + ENDS_MAX],
     len: usize,
 }
 
-const _: () = assert!(ENDS_MAX <= BREAKS_MAX);
-
 impl Breaks {
-    const NONE: Breaks = Breaks { list: [Break { at: 0, whole: 0 }; BREAKS_MAX], len: 0 };
+    const NONE: Breaks =
+        Breaks { list: [Break { at: 0, whole: 0 }; BREAKS_MAX + ENDS_MAX], len: 0 };
 
     fn all(&self) -> &[Break] {
         &self.list[..self.len]
@@ -128,12 +133,12 @@ impl Breaks {
         self.all().iter().position(|found| found.at == at)
     }
 
-    /// Add `new`, or say that there is no room.
-    fn push(&mut self, new: Break) -> bool {
-        let Some(slot) = self.list.get_mut(self.len) else { return false };
-        *slot = new;
-        self.len += 1;
-        true
+    /// Add `new`, for which there must be room, unless there is one at its place.
+    fn push(&mut self, new: Break) {
+        if self.position(new.at).is_none() {
+            self.list[self.len] = new;
+            self.len += 1;
+        }
     }
 
     fn remove(&mut self, index: usize) {
@@ -171,6 +176,9 @@ impl<'a, P: Process> Session<'a, P> {
         let line = line.trim();
         let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
+        if !["", "kill"].contains(&command) {
+            self.settle()?;
+        }
         match command {
             "" => {}
             "stack" if rest.is_empty() => self.stack(out)?,
@@ -200,20 +208,28 @@ impl<'a, P: Process> Session<'a, P> {
 
     /// Take the breakpoints out, and have the process go on without the debugger.
     pub fn leave(&mut self) -> Done<(), P> {
-        if self.placed.len > 0 {
+        if self.placed.len > 0 && self.state()? != State::Broken {
             self.wait_stopped()?;
         }
         match self.state()? {
-            State::Running => Ok(()),
+            State::Running | State::Broken => Ok(()),
             _ => self.process.send("start").map_err(Failure::Process),
         }
     }
 
+    /// Wait until no processor has the process, which is to be stopped, or asleep.  It shows as
+    /// stopped a little before that, and can't be read then.
+    fn settle(&mut self) -> Done<(), P> {
+        self.process.send("stop").map_err(Failure::Process)
+    }
+
     fn state(&mut self) -> Done<State, P> {
         let mut buf = [0; REASON_LEN];
-        Ok(match self.process.reason(&mut buf).map_err(Failure::Process)? {
+        let reason = self.process.reason(&mut buf).map_err(Failure::Process)?;
+        Ok(match reason {
             "" => State::Running,
             "pending" => State::Asleep,
+            _ if is_broken(reason) => State::Broken,
             _ => State::Stopped,
         })
     }
@@ -224,7 +240,8 @@ impl<'a, P: Process> Session<'a, P> {
             match self.state()? {
                 State::Stopped => return self.take_out(),
                 State::Asleep => self.process.pause().map_err(Failure::Process)?,
-                State::Running => self.process.send("stop").map_err(Failure::Process)?,
+                State::Running => self.settle()?,
+                State::Broken => return Err(Failure::Command("it crashed, and can't go on")),
             }
         }
     }
@@ -248,12 +265,14 @@ impl<'a, P: Process> Session<'a, P> {
         Ok(())
     }
 
-    /// Take the breakpoints out of the memory.  One that is gone, as after an exec, is left alone.
+    /// Take the breakpoints out of the memory of the stopped process.  One that is gone, as after an
+    /// exec, is left alone, and one that can't be taken out now is still known afterwards.
     fn take_out(&mut self) -> Done<(), P> {
+        self.settle()?;
         while let Some(&placed) = self.placed.all().last() {
             let mut found = [0; 4];
-            let is_there = matches!(self.process.read(placed.at, &mut found), Ok(4));
-            if is_there && u32::from_le_bytes(found) == BREAK {
+            let len = self.process.read(placed.at, &mut found).map_err(Failure::Process)?;
+            if len == found.len() && u32::from_le_bytes(found) == BREAK {
                 let whole = placed.whole.to_le_bytes();
                 self.process.write(placed.at, &whole).map_err(Failure::Process)?;
             }
@@ -263,7 +282,8 @@ impl<'a, P: Process> Session<'a, P> {
     }
 
     /// Have the process go on by `message`, which waits for its next stop, and take the breakpoints
-    /// out then.  An interrupt stops it, unless it is asleep in a call.
+    /// out then.  An interrupt stops it, unless it is asleep in a call.  After a fault they stay, as
+    /// it can't be written any more.
     fn go(&mut self, message: &str) -> Done<(), P> {
         if let Err(err) = self.process.send(message)
             && self.process.send("stop").is_err()
@@ -277,7 +297,8 @@ impl<'a, P: Process> Session<'a, P> {
     }
 
     /// Have the stopped process do one instruction, or a whole sequence that is one, and say
-    /// whether it did.
+    /// whether it did.  A note's handler may run before the sequence, so the breakpoints that are
+    /// wanted elsewhere are in the memory too.
     fn step_once(&mut self) -> Done<bool, P> {
         let pc = self.pc()?;
         let mut bytes = [0; 4 * (REACH + 1)];
@@ -296,6 +317,8 @@ impl<'a, P: Process> Session<'a, P> {
                 for &at in &ends[..count] {
                     breaks.push(Break { at, whole: self.word(at)? });
                 }
+                let is_outside = |wanted: &&Break| !(pc..ends[0]).contains(&wanted.at);
+                self.wanted.all().iter().filter(is_outside).for_each(|&wanted| breaks.push(wanted));
                 self.put_in(&breaks)?;
                 self.go("startstop")?;
                 Ok(self.is_reason("breakpoint")? && ends[..count].contains(&self.pc()?))
@@ -318,7 +341,7 @@ impl<'a, P: Process> Session<'a, P> {
         };
         self.wait_stopped()?;
         for _ in 0..count {
-            if !self.step_once()? {
+            if !self.step_once()? || self.process.is_interrupted() {
                 return self.tell(out);
             }
         }
@@ -331,7 +354,10 @@ impl<'a, P: Process> Session<'a, P> {
         if self.wanted.position(pc).is_none() || self.step_once()? {
             let wanted = self.wanted;
             self.put_in(&wanted)?;
-            self.go("startstop")?;
+            match self.process.is_interrupted() {
+                true => self.take_out()?,
+                false => self.go("startstop")?,
+            }
         }
         self.tell(out)
     }
@@ -342,7 +368,10 @@ impl<'a, P: Process> Session<'a, P> {
         match self.process.reason(&mut buf).map_err(Failure::Process)? {
             "" => writeln!(out, "it runs")?,
             "pending" => writeln!(out, "asleep in a call, and stops when that is done")?,
-            reason => self.tell_place(reason, out)?,
+            reason => {
+                self.settle()?;
+                self.tell_place(reason, out)?
+            }
         }
         Ok(())
     }
@@ -455,10 +484,11 @@ impl<'a, P: Process> Session<'a, P> {
             return Err(Failure::Command("no instruction starts there"));
         }
         if self.wanted.position(at).is_none() {
-            let new = Break { at, whole: self.word(at)? };
-            if !self.wanted.push(new) {
+            let whole = self.word(at)?;
+            if self.wanted.len == BREAKS_MAX {
                 return Err(Failure::Command("there are too many breakpoints"));
             }
+            self.wanted.push(Break { at, whole });
         }
         Ok(writeln!(out, "break {}", Place::new(self.names, at))?)
     }
@@ -503,6 +533,11 @@ impl<'a, P: Process> Session<'a, P> {
             _ => Err("no function has that name"),
         }
     }
+}
+
+/// Whether a process that is stopped for `reason` had a fault.
+fn is_broken(reason: &str) -> bool {
+    reason.split(' ').next() == Some("broken")
 }
 
 /// The number that `text` is in hex, with `0x` before it or not.

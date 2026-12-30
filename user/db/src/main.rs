@@ -1,6 +1,7 @@
 //! `db pid` and `db program [arg ...]` debug a process, which stops, or a program from its first
 //! instruction on.  Commands are read from descriptor 0, a line each, and [`debug::session`] does
 //! them.  An interrupt stops the process, and the end of the input has it go on, as `quit` does.
+//! So does the end of the window, but nothing is printed any more then.
 //!
 //! The process is known by its files in `/proc` alone.  A program is started in a note group of
 //! its own, so that an interrupt is for `db`.
@@ -25,8 +26,15 @@ const PAUSE: u64 = 10;
 /// What stands before a command that is typed.
 const PROMPT: &[u8] = b"db> ";
 
-/// Whether an interrupt came since the last command.
+/// The error for a process that has ended.
+const GONE: &str = "process does not exist";
+
+/// The error for an address that no segment has.
+const NO_MEMORY: &str = "bad address";
+
+/// Whether a note came since the last command, and whether one said that the window is gone.
 static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static IS_HUNG_UP: AtomicBool = AtomicBool::new(false);
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -39,16 +47,12 @@ extern "C" fn main() {
     let Some((&first, rest)) = operands.split_first() else { usage() };
     let is_number = first.bytes().all(|byte| byte.is_ascii_digit());
     let is_child = !is_number;
+    _ = libr9::on_note(take_note);
     let pid = match (is_number, rest) {
         (true, []) => first.parse().unwrap_or_else(|_| usage()),
         (true, _) => usage(),
         _ => start(first, rest),
     };
-    _ = libr9::on_note(|note| {
-        let is_interrupt = note == "interrupt";
-        IS_INTERRUPTED.fetch_or(is_interrupt, Ordering::Relaxed);
-        is_interrupt
-    });
     let files = Files::open(pid).unwrap_or_else(|err| match is_child {
         true => end(pid, is_child, err),
         false => libr9::fail(first, err),
@@ -68,6 +72,15 @@ extern "C" fn main() {
     out.0.flush();
 }
 
+/// Remember the notes that end a command or the program.
+fn take_note(note: &str) -> bool {
+    let is_hangup = note == "hangup";
+    let is_known = is_hangup || note == "interrupt";
+    IS_HUNG_UP.fetch_or(is_hangup, Ordering::Relaxed);
+    IS_INTERRUPTED.fetch_or(is_known, Ordering::Relaxed);
+    is_known
+}
+
 fn usage() -> ! {
     libr9::usage("db pid | program [arg ...]")
 }
@@ -78,21 +91,25 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
     let is_typed = File::stdin().is_console();
     let mut line = Vec::new();
     loop {
+        if IS_HUNG_UP.load(Ordering::Relaxed) {
+            return hang_up(session);
+        }
         if is_typed {
             out.0.write(PROMPT);
         }
         out.0.flush();
-        let next = match input.line_into(&mut line) {
-            Ok(true) => {
-                IS_INTERRUPTED.store(false, Ordering::Relaxed);
-                match str::from_utf8(&line) {
-                    Ok(line) => session.command(line, out),
-                    Err(_) => Err(Failure::Command("that is no text")),
-                }
-            }
+        let read = input.line_into(&mut line);
+        IS_INTERRUPTED.store(false, Ordering::Relaxed);
+        let next = match read {
+            Ok(true) => match str::from_utf8(&line) {
+                Ok(line) => session.command(line, out),
+                Err(_) => Err(Failure::Command("that is no text")),
+            },
             Ok(false) => session.leave().map(|()| Next::Quit),
             Err(err) if err.is_interrupted() => {
-                out.0.write(b"\n");
+                if is_typed {
+                    out.0.write(b"\n");
+                }
                 continue;
             }
             Err(err) => {
@@ -112,10 +129,19 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
     }
 }
 
-/// Say why `what` was not done, and end if the process has.
+/// Have the process go on when nobody reads what is printed.  It may have to end a call first.
+fn hang_up(session: &mut Session<Files>) {
+    if let Ok(null) = File::open("/dev/null", libr9::OWRITE) {
+        _ = null.dup_to(1).and_then(|()| null.dup_to(2));
+    }
+    IS_INTERRUPTED.store(false, Ordering::Relaxed);
+    _ = session.leave();
+}
+
+/// Say why `what` was not done, and end if the process has.  One that crashed is still there.
 fn failed(pid: u64, is_child: bool, what: &str, failure: Failure<Error>) {
     match failure {
-        Failure::Process(err) if libr9::has_ended(pid) => end(pid, is_child, err),
+        Failure::Process(err) if err == GONE => end(pid, is_child, err),
         Failure::Process(err) => libr9::report(what, err),
         Failure::Command(why) => libr9::report(what, why.into()),
         Failure::Output => libr9::exits("write error"),
@@ -124,7 +150,7 @@ fn failed(pid: u64, is_child: bool, what: &str, failure: Failure<Error>) {
 
 /// End, as the process is gone or can't be had because of `err`.
 fn end(pid: u64, is_child: bool, err: Error) -> ! {
-    if !libr9::has_ended(pid) {
+    if err != GONE {
         libr9::fail(&format!("{pid}"), err)
     }
     let status = if is_child { status_of(pid) } else { String::new() };
@@ -171,6 +197,9 @@ fn start(program: &str, args: &[&str]) -> u64 {
         Err(err) => libr9::fail("fork", err),
     };
     if let Err(err) = send(pid, "waitstop").and_then(|()| send(pid, "nohang")) {
+        if err != GONE {
+            _ = send(pid, "kill");
+        }
         end(pid, true, err)
     }
     pid
@@ -250,6 +279,7 @@ impl Process for Files {
 
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
         read_at(&self.memory, at, buf)
+            .or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Error> {
@@ -271,9 +301,13 @@ impl Process for Files {
 
     fn pause(&mut self) -> Result<(), Error> {
         let is_slept = libr9::sleep(PAUSE);
-        if !is_slept || IS_INTERRUPTED.swap(false, Ordering::Relaxed) {
+        if !is_slept || self.is_interrupted() {
             return Err("interrupted".into());
         }
         Ok(())
+    }
+
+    fn is_interrupted(&mut self) -> bool {
+        IS_INTERRUPTED.load(Ordering::Relaxed)
     }
 }
