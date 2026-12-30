@@ -185,10 +185,18 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// End the program as one that went wrong by its own fault: print `program: why` to
 /// descriptor 2, write what is buffered as far as that goes, and end with the status
 /// `panic`.  The kernel records the stack in `/proc/crash`.  When the program gets here again
-/// meanwhile, by a panic in the printing of `why`, it ends at once.  A note handler may call
-/// this.
+/// meanwhile, by a panic in the printing of `why`, it ends at once.
+///
+/// Nothing keeps the program from that end: notes are ignored from here on, that of a closed
+/// pipe too, and what is not written after about a second is lost.
+///
+/// A note handler may call this, but there the kernel gives the program no notes.  So when
+/// nobody reads the pipe at descriptor 2 any more, the program ends with
+/// [`NOTE_CLOSED_PIPE`] and without a record, and when that pipe is full, the program waits
+/// until somebody reads it or kills the program.
 pub fn abort(why: core::fmt::Arguments) -> ! {
     if !IS_ABORTING.swap(true, Ordering::Relaxed) {
+        note::begin_last_words();
         let name = raw_args().next().and_then(|name| core::str::from_utf8(name).ok());
         let name = path::base_name(name.unwrap_or("?"));
         let _ = print_now(2, format_args!("{name}: {why}\n"));

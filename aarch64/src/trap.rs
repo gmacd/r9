@@ -350,8 +350,9 @@ fn is_write_to_read_only(esr: &EsrEl1) -> bool {
         && esr.iss() & (ABORT_STATUS | ABORT_WRITE) == PERMISSION_FAULT_LEVEL3 | ABORT_WRITE
 }
 
-/// The number in the instruction, in the ISS of a `brk` (Arm ARM DDI 0487, the ISS encoding for
-/// an exception from execution of a Breakpoint instruction).
+/// The number in the instruction, in the ISS of a `brk` (Arm's System Registers for A-profile,
+/// 2026-03, ESR_EL1, "ISS encoding for an exception from execution of a Breakpoint instruction",
+/// the field Comment).
 const BRK_COMMENT: u32 = 0xffff;
 
 /// A fixed buffer that [`core::fmt`] writes into, truncating at the end of

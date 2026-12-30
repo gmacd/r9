@@ -831,6 +831,24 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     assert_eq!(kproc("kernel", noop, 0), child + 1);
     is(child + 1, "kernel", b"");
     assert_eq!(path_for_test(child + 1), b"");
+
+    let slot = |pid| with_table(|table| table.slot_of(pid).expect("it has a slot"));
+    let mut old = child;
+    let make_user = || uproc("user", aspace(), Segments::new(), 0, 0, None);
+    let make_kernel = || kproc("kernel", noop, 0);
+    for make in [&make_user as &dyn Fn() -> Pid, &make_kernel] {
+        assert_eq!(path_for_test(old), b"/bin/cat");
+        let place = slot(old);
+        end_for_test(old);
+        wait(old).expect("it ended");
+        let new = make();
+        assert_eq!((slot(new), path_for_test(new)), (place, b"".into()));
+        end_for_test(new);
+        wait(new).expect("it ended");
+        exec(b"cat", &[]);
+        old = rfork(RFPROC, 1).expect("a child");
+        assert_eq!(slot(old), place);
+    }
     reset_for_test();
 }
 

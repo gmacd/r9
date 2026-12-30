@@ -36,7 +36,7 @@
 //! process up again, so a file outlives its process but then only fails.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
 //! bits and are never reused; if they came to wrap, a file left open would
-//! show the later process with its pid, and a qid has room for 61 bits of it.
+//! show the later process with its pid, and a qid has room for 59 bits of it.
 //!
 //! What a read needs is copied out of the process table, and formatted after
 //! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
@@ -69,7 +69,7 @@ const NAME_WIDTH: usize = 27;
 const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 3 * 12;
 
 /// The bits of a qid path below the pid, which hold the [`File`].
-const FILE_BITS: u32 = 3;
+const FILE_BITS: u32 = 5;
 
 /// The name of the file of the crashes, in the root.
 const CRASH_NAME: &str = "crash";
@@ -85,7 +85,7 @@ enum File {
     Note = 4,
     NoteGroup = 5,
     NoteId = 6,
-    Crash = 7,
+    Crash = 12,
 }
 
 impl File {

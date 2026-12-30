@@ -752,11 +752,13 @@ pub(crate) fn uproc(
     uproc_loaded(name, loaded, fdg)
 }
 
-/// Have the running process run the program `path`.
+/// Have the running process run the program `path` and be called `name`.
 #[cfg(test)]
-pub(crate) fn set_path_for_test(path: &[u8]) {
+pub(crate) fn set_program_for_test(path: &[u8], name: &[u8]) {
     let set = |proc: &mut Proc| {
         proc.path.set(path);
+        proc.name = [0; NAME_LEN];
+        proc.name[..name.len()].copy_from_slice(name);
         Ok(())
     };
     info::with_live(up().expect("a process"), set).expect("it lives");
