@@ -1,7 +1,7 @@
 //! The process that runs the program of `wsys -i` at the start, and then a script when a button
-//! goes down where no program reads the mouse: `/bin/textmenu` for the middle one and
-//! `/bin/winmenu` for the right one, with the number of the window as the argument, or none beside
-//! all windows.
+//! goes down where no program reads the mouse: `/bin/textmenu` for the middle one in a window, or
+//! for the right one there with the Shift key, and `/bin/winmenu` for the right one, with the number
+//! of the window as the argument, or none beside all windows.
 //!
 //! Each gets a copy of the name space, the environment and the working directory that `wsys` was
 //! started with.  A script for a press has its number in the variable `wsyspress`, by which the

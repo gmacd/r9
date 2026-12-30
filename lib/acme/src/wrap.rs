@@ -18,7 +18,7 @@ use edittext::Text;
 pub const STRETCH: usize = 16 * 1024;
 
 /// The columns from one tab stop to the next.
-const TAB: usize = 8;
+pub const TAB: usize = 8;
 
 /// How lines are wrapped.
 pub struct Wrap {

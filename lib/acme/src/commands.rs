@@ -52,7 +52,7 @@
 //! # Limits
 //!
 //! - At most [`MOST`] commands run at once, and they have no more than [`PIPES_MAX`] pipes, as the
-//!   whole system has only 32: with those of the editor itself that is half.  A command has one,
+//!   whole system has only 32: with the four of the editor itself that is half.  A command has one,
 //!   one more for its input, and one more for its errors when its output is collected.
 //! - `+Errors` has no more than [`ERRORS_MAX`] bytes.  When more come, whole lines at its start go,
 //!   so that some [`ERRORS_LEFT`] are left, and the first line then says how many bytes have gone.
@@ -69,6 +69,7 @@ use edittext::{Change, NoMemory, Text};
 
 use crate::dump::TopTag;
 use crate::editor::{Error, Piece, Side, TextId, Track, WindowId, copied};
+use crate::events::Origin;
 use crate::names;
 use crate::report::{Report, Request};
 use crate::session::Session;
@@ -77,11 +78,14 @@ use crate::session::Session;
 pub(crate) const MOST: usize = 8;
 
 /// The most pipes that they have together.
-pub(crate) const PIPES_MAX: usize = 13;
+pub(crate) const PIPES_MAX: usize = 12;
 
 pub(crate) const ERRORS_MAX: usize = 1 << 20;
 pub(crate) const ERRORS_LEFT: usize = ERRORS_MAX / 2;
 pub(crate) const COLLECTED_MAX: usize = 64 << 20;
+
+/// Where commands have the editor's files.
+const MOUNTED: &str = "/mnt/acme";
 
 /// What is said when a selection isn't replaced.
 const STAYS: &str = "; the text stays as it is";
@@ -106,8 +110,8 @@ pub enum Action {
 }
 
 /// The bytes of a character that isn't all there yet.
-#[derive(Default)]
-struct Tail {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tail {
     bytes: [u8; 3],
     len: usize,
 }
@@ -164,6 +168,31 @@ pub(crate) struct Commands {
     list: Vec<Command>,
     last_id: u32,
     actions: Vec<Action>,
+    /// Whether it was said that a command has no files of the editor.
+    is_unserved: bool,
+}
+
+impl Tail {
+    /// Whether nothing is held back.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// What was held back and `bytes`, but for the start of a character at the end, which is held
+    /// back now.  Without memory nothing is changed.
+    pub fn join(&mut self, bytes: &[u8]) -> Result<Vec<u8>, NoMemory> {
+        let mut joined = copied([self.bytes(), bytes])?;
+        let whole = joined.len() - unfinished(&joined);
+        let rest = &joined[whole..];
+        self.bytes[..rest.len()].copy_from_slice(rest);
+        self.len = rest.len();
+        joined.truncate(whole);
+        Ok(joined)
+    }
 }
 
 impl Command {
@@ -217,7 +246,7 @@ impl Session {
             return;
         }
         let command = Command {
-            id: self.commands.last_id.wrapping_add(1),
+            id: self.commands.last_id.wrapping_add(1).max(1),
             name: String::from_utf8_lossy(name).into_owned(),
             dir: dir.into(),
             pipes: 1
@@ -284,7 +313,7 @@ impl Session {
     }
 
     /// Where a piece of a body is, for `$acmeaddr`.
-    fn place(&mut self, piece: &Piece) -> Option<String> {
+    pub(crate) fn place(&mut self, piece: &Piece) -> Option<String> {
         let id = piece.text.window().filter(|&id| piece.text == TextId::Body(id))?;
         let text = self.editor.text(piece.text).ok()?;
         let [start, end] = [piece.range.start, piece.range.end].map(|at| text.chars_before(at));
@@ -320,6 +349,18 @@ impl Session {
 
     /// Take what a command did.
     pub fn take_report(&mut self, id: u32, report: Report) {
+        self.heed_report(id, report);
+        self.tell_changes(Origin::File);
+    }
+
+    /// Say that commands have to do without the editor's files from now on.  Then no command says it
+    /// of itself.
+    pub fn say_unserved(&mut self, why: &str) {
+        self.commands.is_unserved = true;
+        self.say(&self.dir().clone(), &format!("commands have no {MOUNTED}: {why}\n"));
+    }
+
+    fn heed_report(&mut self, id: u32, report: Report) {
         let Some(at) = self.commands.list.iter().position(|command| command.id == id) else {
             return;
         };
@@ -332,6 +373,9 @@ impl Session {
                     self.commands.actions.push(Action::Kill { pid, is_forced: false });
                 }
             }
+            Report::Unserved(why) if !self.commands.is_unserved => self.say_unserved(why),
+            Report::Unserved(_) => (),
+            Report::Message(_) => (),
             Report::Long => self.show_name(at),
             Report::Output(bytes) if command.target.is_some() => self.collect(at, bytes),
             Report::Output(bytes) => self.hear(at, 0, bytes),
@@ -473,30 +517,21 @@ impl Session {
     /// Print what a command wrote to one of its two outputs, but for the start of a character whose
     /// rest is to come.
     fn hear(&mut self, at: usize, stream: usize, bytes: &[u8]) {
-        let tail = core::mem::take(&mut self.commands.list[at].tails[stream]);
-        let mut joined = Vec::new();
-        let bytes = if tail.len == 0 {
-            bytes
-        } else {
-            if joined.try_reserve_exact(tail.len + bytes.len()).is_err() {
-                self.heed::<()>(Err(Error::NoMemory));
-                return;
-            }
-            joined.extend_from_slice(&tail.bytes[..tail.len]);
-            joined.extend_from_slice(bytes);
-            &joined
-        };
-        let (whole, rest) = bytes.split_at(bytes.len() - unfinished(bytes));
         let tail = &mut self.commands.list[at].tails[stream];
-        tail.bytes[..rest.len()].copy_from_slice(rest);
-        tail.len = rest.len();
-        self.print(at, whole);
+        if tail.is_empty() && unfinished(bytes) == 0 {
+            self.print(at, bytes);
+            return;
+        }
+        let whole = tail.join(bytes).map_err(Error::from);
+        if let Some(whole) = self.heed(whole) {
+            self.print(at, &whole);
+        }
     }
 
     /// Print what was held back.
     fn flush(&mut self, at: usize) {
         for tail in core::mem::take(&mut self.commands.list[at].tails) {
-            self.print(at, &tail.bytes[..tail.len]);
+            self.print(at, tail.bytes());
         }
     }
 
@@ -591,14 +626,25 @@ impl Session {
         Ok(())
     }
 
-    /// The window for messages of the directory `dir`, which is brought in sight if this
-    /// `is_news`.
-    pub(crate) fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
-        let name = names::of_directory(dir) + names::ERRORS;
+    /// The windows for messages with a name.
+    fn message_windows(&mut self, name: &str) -> Vec<WindowId> {
         let mut ids: Vec<_> = self.editor.windows().collect();
         ids.retain(|&id| {
             self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
         });
+        ids
+    }
+
+    /// Whether there is a window for messages of the directory `dir`.
+    pub(crate) fn has_errors_window(&mut self, dir: &str) -> bool {
+        !self.message_windows(&(names::of_directory(dir) + names::ERRORS)).is_empty()
+    }
+
+    /// The window for messages of the directory `dir`, which is brought in sight if this
+    /// `is_news`.
+    pub(crate) fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
+        let name = names::of_directory(dir) + names::ERRORS;
+        let ids = self.message_windows(&name);
         let is_seen = |id| self.editor.desk.pane(TextId::Tag(id)).is_ok_and(|tag| tag.is_seen());
         let seen = ids.iter().find(|&&id| is_seen(id));
         match seen.or(ids.first()).copied() {

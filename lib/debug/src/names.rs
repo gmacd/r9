@@ -21,6 +21,7 @@
 //! - The entries are in the order of their addresses and don't overlap.  An address between two
 //!   of them is in no function.
 //! - Names are demangled.  Functions of the same name can share its text.
+//! - A name has no control characters, so that none can forge what is printed around it.
 
 use crate::{Error, array, u32_at};
 
@@ -87,11 +88,11 @@ impl<'a> Names<'a> {
         if names.len() != names_len {
             return None;
         }
-        let table = Names {
-            base,
-            entries: entries.as_chunks().0,
-            names: core::str::from_utf8(names).ok()?,
-        };
+        let names = core::str::from_utf8(names).ok()?;
+        if names.chars().any(|c| c.is_control() && c != '\0') {
+            return None;
+        }
+        let table = Names { base, entries: entries.as_chunks().0, names };
         table.is_right().then_some(table)
     }
 

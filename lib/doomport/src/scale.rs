@@ -19,6 +19,9 @@ pub struct Place {
 }
 
 impl Place {
+    /// That of a picture that is not shown.
+    pub const NOWHERE: Place = Place { across: 0, down: 0, left: 0, top: 0 };
+
     /// The largest that fits, if the screen has room for any.
     pub fn new(width: usize, height: usize) -> Option<Place> {
         let (most_across, most_down) = (width / WIDTH, height / HEIGHT);
@@ -92,5 +95,14 @@ mod tests {
         let mut row = vec![7];
         place.widen(&[1, 2], &mut row);
         assert_eq!(row, [1, 1, 2, 2].map(|pixel| pixel | BLACK));
+    }
+
+    #[test]
+    fn a_picture_without_a_place_takes_no_pixel() {
+        assert!(Place::new(WIDTH - 1, HEIGHT).is_none() && Place::new(WIDTH, HEIGHT - 1).is_none());
+        let mut row = vec![1; 3];
+        Place::NOWHERE.widen(&[0; WIDTH], &mut row);
+        assert!(row.is_empty() && Place::NOWHERE.columns().is_empty());
+        assert!((0..HEIGHT).all(|i| Place::NOWHERE.rows(i).is_empty()));
     }
 }

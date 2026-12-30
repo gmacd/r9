@@ -23,12 +23,13 @@ pub fn functions(elf: &Path, verbose: bool) -> Result<Vec<Function>> {
 
 /// The functions in `text`, the lines of `llvm-nm` in the format of System V.  Of several at one
 /// address it takes the longest, and of these the first by name.  A function without a length, or
-/// one that goes on into the next, is an error.
+/// one that goes on into the next, is an error, and so is a symbol in the text that isn't said to be
+/// a function, as assembly makes it without `.type`.
 fn parse(text: &str) -> Result<Vec<Function>> {
     let mut functions = Vec::new();
     for line in text.lines() {
         let mut fields = line.rsplitn(7, '|').map(str::trim);
-        let (Some(_), Some(_), Some(len), Some("FUNC"), Some(_), Some(start), Some(name)) = (
+        let (Some(_), Some(_), Some(len), Some(kind), Some(class), Some(start), Some(name)) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -39,6 +40,12 @@ fn parse(text: &str) -> Result<Vec<Function>> {
         ) else {
             continue;
         };
+        if kind != "FUNC" {
+            if matches!(class, "t" | "T" | "w" | "W") && !name.starts_with('$') {
+                return Err(format!("{name}: in the text, and has no .type and .size").into());
+            }
+            continue;
+        }
         let number = |text| u64::from_str_radix(text, 16).map_err(|err| format!("{line}: {err}"));
         let function = Function { start: number(start)?, len: number(len)?, name: plain(name) };
         if function.len == 0 {
@@ -68,7 +75,7 @@ pub fn table(functions: &[Function]) -> Result<Vec<u8>> {
     let mut names = Vec::new();
     let mut places = HashMap::new();
     for Function { start, len, name } in functions {
-        if name.is_empty() || name.contains('\0') {
+        if name.is_empty() || name.contains(char::is_control) {
             return Err(format!("a bad name at {start:#x}: {name:?}").into());
         }
         let place = *places.entry(name).or_insert_with(|| {
@@ -136,9 +143,9 @@ $x                  |0000000000010000|   t  |            NOTYPE|0000000000000000
 main                |0000000000010020|   T  |              FUNC|0000000000000010|     |.text
 <a::B as c::D>::e::<{closure#0}> (.llvm.123)|0000000000010000|   t  |              FUNC|000000000000001c|     |.text
 a::either::<|x| y>  |0000000000010030|   t  |              FUNC|0000000000000004|     |.text
-main                |0000000000010040|   t  |              FUNC|0000000000000008|     |.text
 short               |0000000000010040|   t  |              FUNC|0000000000000004|     |.text
 other               |0000000000010040|   t  |              FUNC|0000000000000008|     |.text
+main                |0000000000010040|   t  |              FUNC|0000000000000008|     |.text
 a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008|     |.rodata
 ";
 
@@ -166,6 +173,56 @@ a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008
     }
 
     #[test]
+    fn a_function_without_a_type_is_an_error() {
+        for class in ["t", "T", "W"] {
+            let line =
+                format!("start|0000000000010050|   {class}  |NOTYPE|0000000000000000|     |.text");
+            let said = parse(&format!("{LINES}{line}\n")).unwrap_err().to_string();
+            assert!(said.starts_with("start: "), "{said}");
+        }
+        let end = "end|0000000000060000|   B  |NOTYPE|0000000000000000|     |.bss\n";
+        assert!(parse(&format!("{LINES}{end}")).is_ok());
+    }
+
+    /// An ELF file with nothing but the table `table`, its section and that of the names.
+    fn file(table: &[u8]) -> Vec<u8> {
+        let texts = format!("{}\0", debug::names::SECTION);
+        let at = 64 + texts.len() + table.len();
+        let mut file = vec![0; 64];
+        file[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        file[40..48].copy_from_slice(&(at as u64).to_le_bytes());
+        file[58..64].copy_from_slice(&[64, 0, 2, 0, 1, 0]);
+        file.extend(texts.as_bytes());
+        file.extend(table);
+        for (start, len) in [(64 + texts.len(), table.len()), (64, texts.len())] {
+            let mut header = [0; 64];
+            header[4] = 1;
+            header[24..32].copy_from_slice(&(start as u64).to_le_bytes());
+            header[32..40].copy_from_slice(&(len as u64).to_le_bytes());
+            file.extend(header);
+        }
+        file
+    }
+
+    #[test]
+    fn a_program_whose_table_says_something_else_is_an_error() {
+        let functions = parse(LINES).unwrap();
+        let shipped = file(&table(&functions).unwrap());
+        check(&shipped, &functions).unwrap();
+        assert!(check(&shipped, &functions[1..]).is_err());
+        let changes: [fn(&mut Function); 3] = [
+            |function| function.start -= 1,
+            |function| function.len += 1,
+            |function| function.name.push('x'),
+        ];
+        for change in changes {
+            let mut other = functions.clone();
+            change(&mut other[1]);
+            assert!(check(&shipped, &other).is_err(), "{:?}", other[1]);
+        }
+    }
+
+    #[test]
     fn a_table_is_read_as_it_was_written() {
         let functions = parse(LINES).unwrap();
         let bytes = table(&functions).unwrap();
@@ -185,7 +242,9 @@ a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008
         assert!(table(&[function(0, 1 << 32, "a")]).is_err());
         assert!(table(&[function(0, 1, "a"), function(1 << 32, 1, "b")]).is_err());
         assert!(table(&[function(0, 1, "")]).is_err());
-        assert!(table(&[function(0, 1, "a\0b")]).is_err());
+        for name in ["a\0b", "a\nb", "a\x1b[2Jb", "a\u{9b}b"] {
+            assert!(table(&[function(0, 1, name)]).is_err(), "{name:?}");
+        }
         assert!(table(&[function(0, 1, &"a".repeat(LEN_MAX))]).is_err());
     }
 }

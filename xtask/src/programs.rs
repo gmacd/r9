@@ -1,6 +1,7 @@
 //! Makes the user programs that r9 carries from those that cargo built, which keep their symbols
 //! for a debugger on the host.
 
+use crate::names::Function;
 use crate::{Result, frames, llvm_tool, names, output_text, records};
 use debug::names::SECTION;
 use std::{ffi::OsString, fs, num::NonZero, path::Path, process::Command, thread};
@@ -40,9 +41,14 @@ fn ship_one(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<Vec
     section.push(table);
     let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
     cmd.arg("--strip-all").arg("--add-section").arg(section).arg(built).arg(out);
-    output_text(&mut cmd, verbose)?;
+    finish(&mut cmd, out, &functions, verbose)
+}
+
+/// Have `cmd` make the program `out`, and return its bytes if its table has `functions`.
+fn finish(cmd: &mut Command, out: &Path, functions: &[Function], verbose: bool) -> Result<Vec<u8>> {
+    output_text(cmd, verbose)?;
     let program = fs::read(out)?;
-    names::check(&program, &functions)?;
+    names::check(&program, functions)?;
     Ok(program)
 }
 
@@ -89,7 +95,7 @@ mod tests {
         fs::write(&source, SOURCE).unwrap();
         let script = workspace().join("user/lib/user.ld");
         let mut cmd = Command::new("rustc");
-        cmd.args(["--edition=2024", "--crate-type=bin", "--crate-name=made", "--target"]);
+        cmd.args(["--edition=2024", "--crate-type=bin", "--crate-name", name, "--target"]);
         cmd.args([
             USER_TARGET,
             "-Cpanic=abort",
@@ -158,6 +164,30 @@ mod tests {
         }
         let has_symbols = |file: &[u8]| file.windows(8).any(|text| text == b".symtab\0");
         assert!(has_symbols(&built) && !has_symbols(&shipped));
+    }
+
+    #[test]
+    fn programs_are_shipped_in_the_order_of_their_names() {
+        let dir = TestDir::new("ship-order");
+        let names = ["b", "a", "c"].map(String::from);
+        for name in &names {
+            compile(dir.path(), name, "yes");
+        }
+        let shipped = ship(dir.path(), &names, dir.path(), false).unwrap();
+        assert!(shipped[0] != shipped[1] && shipped[1] != shipped[2]);
+        for (name, program) in names.iter().zip(shipped) {
+            assert_eq!(program, fs::read(dir.path().join("bin").join(name)).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_program_without_its_table_is_not_shipped() {
+        let dir = TestDir::new("ship-bare");
+        compile(dir.path(), "made", "yes");
+        let made = dir.path().join("made");
+        let functions = names::functions(&made, false).unwrap();
+        let said = finish(&mut Command::new("true"), &made, &functions, false).unwrap_err();
+        assert_eq!(said.to_string(), Error::NoNames.as_str());
     }
 
     #[test]

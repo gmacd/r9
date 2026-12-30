@@ -18,6 +18,13 @@ use input::{ERR_SMALL, Key, Keyboard, MESSAGES_LEN, MOUSE_LEN, Mouse, Pointer};
 use crate::area::Rect;
 use crate::desk::ERR_GONE;
 
+/// How often programs may move the mouse after each key and each press or release of a button.
+/// One that did so again and again would keep the user from every other window.
+pub(crate) const MOVES_MAX: u32 = 4;
+
+/// The Shift key among those that are down.
+const SHIFT: char = '\u{f016}';
+
 const ERR_READING: &str = "a read of the file waits already";
 pub(crate) const ERR_CLOSED: &str = "file was closed";
 
@@ -47,9 +54,9 @@ impl Queues {
         match source {
             Source::Mouse if count < MOUSE_LEN => Err(ERR_SMALL),
             Source::Mouse => {
-                let pointer = self.mouse.take();
-                data.extend(pointer.iter().flat_map(Pointer::message));
-                Ok(pointer.is_some())
+                let message = self.mouse.take_message();
+                data.extend(message.iter().flatten());
+                Ok(message.is_some())
             }
             Source::Keyboard if self.keyboard.is_ready() => {
                 data.resize(count.min(MESSAGES_LEN), 0);
@@ -80,6 +87,8 @@ pub(crate) struct Inputs {
     pointer: Pointer,
     /// The window that has the mouse.
     holder: Option<u32>,
+    /// How often programs have moved the mouse since the user did something.
+    moves: u32,
     /// The keys that are down, and the window that has them.
     keys: String,
     current: Option<u32>,
@@ -111,6 +120,9 @@ impl Inputs {
         if self.pointer.held() == 0 {
             self.holder = under;
         }
+        if self.pointer.held() != now.held() {
+            self.moves = 0;
+        }
         self.pointer = Pointer { buttons: now.held(), ..now };
         let Some(window) = self.holder else { return };
         if let (Some(queues), Some(area)) = (self.windows.get_mut(&window), area(window)) {
@@ -124,6 +136,13 @@ impl Inputs {
         let Some(queues) = self.windows.get_mut(&window) else { return };
         while let Some(then) = kept.take() {
             queues.mouse.put(Pointer { x: then.x - area.left, y: then.y - area.top, ..then });
+        }
+    }
+
+    /// Tell a program that reads `mouse` of `window` that the window has another size.
+    pub fn resize(&mut self, window: u32) {
+        if let Some(queues) = self.windows.get_mut(&window) {
+            queues.mouse.resize();
         }
     }
 
@@ -149,9 +168,22 @@ impl Inputs {
         }
     }
 
+    /// Whether a program in `window`, the current one, may move the mouse, which counts as once.
+    pub fn may_move(&mut self, window: u32) -> bool {
+        let is_its = self.pointer.held() == 0 || self.holder == Some(window);
+        let may = is_its && self.moves < MOVES_MAX;
+        self.moves += u32::from(may);
+        may
+    }
+
     /// The window that has the mouse, if no program there reads it.
     pub fn unread_mouse(&self) -> Option<u32> {
         self.holder.filter(|id| self.windows.get(id).is_some_and(|q| !q.mouse.is_open()))
+    }
+
+    /// Whether the Shift key is down.
+    pub fn has_shift(&self) -> bool {
+        self.keys.contains(SHIFT)
     }
 
     /// Do what `messages` of the keyboard say, all of them or, when one is wrong, none.
@@ -165,6 +197,7 @@ impl Inputs {
         while !left.is_empty() {
             left = Key::parse(left)?.1;
         }
+        self.moves = 0;
         left = messages;
         while !left.is_empty() {
             let (key, after) = Key::parse(left)?;

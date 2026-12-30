@@ -9,6 +9,7 @@ use wintext::Terminal;
 
 use crate::area::{Damage, Rect};
 use crate::cursor::Shape;
+use crate::edges::{Edges, REACH};
 use crate::overlay::Overlay;
 use crate::{Memory, PIXEL_LEN, Pictures};
 
@@ -16,8 +17,11 @@ use crate::{Memory, PIXEL_LEN, Pictures};
 pub const WINDOWS_MAX: usize = 24;
 
 /// The most pixels of a window, each way, and how far from the screen's corner one goes.
-const SIDE_MAX: i32 = 4096;
+pub(crate) const SIDE_MAX: i32 = 4096;
 const FAR: i32 = 16384;
+
+/// The least pixels of a place that the user gives a window, each way.
+pub(crate) const SIDE_MIN: i32 = 8;
 
 /// The bytes that a segment holds at most, for both pictures.
 const MEMORY_MAX: usize = 64 * 1024 * 1024;
@@ -30,7 +34,7 @@ const PAGE: usize = 4096;
 const BESIDE_POPUP: i32 = 40;
 
 /// The pixels around a window's own, and the rows of its title above them.
-const BORDER: i32 = 2;
+pub(crate) const BORDER: i32 = 2;
 const TITLE: i32 = font::HEIGHT as i32 + 4;
 
 /// How far each new window without a place is from the one before, and the number of
@@ -64,6 +68,10 @@ pub(crate) struct Window<P> {
     pub id: u32,
     /// The part of the screen that has the window's pictures.
     pub area: Rect,
+    /// Where it was before it filled the screen, until it has another size.
+    pub old_area: Option<Rect>,
+    /// How often its size has changed.  It wraps around.
+    pub sizes: u32,
     pub label: String,
     pub is_hidden: bool,
     /// It has no border and no title, is above all that are not one, and shows no text: until
@@ -103,8 +111,12 @@ impl<P: Pictures> Window<P> {
     }
 
     /// Whether the text is to be seen.
-    fn shows_text(&self) -> bool {
+    pub fn shows_text(&self) -> bool {
         !self.is_drawn && !self.is_popup
+    }
+
+    pub fn terminal(&self) -> &Terminal {
+        &self.terminal
     }
 
     /// All that the window covers.
@@ -118,6 +130,21 @@ impl<P: Pictures> Window<P> {
             top: top - BORDER - TITLE,
             right: right + BORDER,
             bottom: bottom + BORDER,
+        }
+    }
+
+    /// Put as much of the picture that is shown as fits in `to`, for a window at `area`.
+    fn copy_shown(&self, to: &mut P, area: &Rect) {
+        let both = self.area.moved(area.left - self.area.left, area.top - self.area.top).and(area);
+        let (len, pitch) = (both.width() as usize * PIXEL_LEN, area.width() as usize * PIXEL_LEN);
+        let start = self.start_of(self.shown);
+        let mut piece = [0; PAGE];
+        for y in 0..both.height() as usize {
+            for x in (0..len).step_by(PAGE) {
+                let piece = &mut piece[..PAGE.min(len - x)];
+                self.pictures.read(start + y * self.pitch() + x, piece);
+                to.write(y * pitch + x, piece);
+            }
         }
     }
 
@@ -216,6 +243,32 @@ impl<M: Memory> Desk<M> {
         self.windows.iter().rfind(|window| !window.is_hidden && window.outside().has(x, y))
     }
 
+    /// Whether the scroll bar of the current window is at `x`, `y`, and no other is above it.
+    pub fn has_bar_at(&self, x: i32, y: i32) -> bool {
+        self.window_at(x, y).is_some_and(|window| {
+            self.current == Some(window.id)
+                && window.shows_text()
+                && window.area.has(x, y)
+                && window.terminal.has_bar_at(x - window.area.left)
+        })
+    }
+
+    /// The window that the mouse can hold by its edges at `x`, `y`, and which these are.  A window
+    /// goes before those below it also just beside it.
+    pub fn edges_at(&self, x: i32, y: i32) -> Option<(u32, Edges)> {
+        let is_near = |window: &&Window<_>| {
+            !window.is_hidden && !window.is_popup && window.outside().grown(REACH).has(x, y)
+        };
+        let window = self.windows.iter().rfind(is_near)?;
+        Some((window.id, Edges::at(&window.outside(), x, y)?))
+    }
+
+    /// Where the picture of a window is that fills the screen, with its title and its border.
+    pub fn whole(&self) -> Rect {
+        let Rect { left, top, right, bottom } = self.screen.grown(-BORDER);
+        Rect { left, top: top + TITLE, right, bottom }
+    }
+
     /// Show the mouse at `at`, or not at all.
     pub fn set_cursor(&mut self, at: Option<(i32, i32)>) {
         self.overlay.cursor = at;
@@ -296,17 +349,15 @@ impl<M: Memory> Desk<M> {
 
     /// Add a window above all others but a popup.
     fn add(&mut self, area: Rect, label: &str, is_popup: bool) -> Result<u32, &'static str> {
-        let sides = 1..=SIDE_MAX;
-        let is_right = sides.contains(&area.width()) && sides.contains(&area.height());
-        if !is_right || !is_near(area.left, area.top) {
-            return Err(ERR_AREA);
-        }
+        check_area(&area)?;
         let pictures = self.new_pictures(area)?;
         let terminal = Terminal::new(area.width() as usize, area.height() as usize);
         self.last_id += 1;
         let window = Window {
             id: self.last_id,
             area,
+            old_area: None,
+            sizes: 0,
             label: label.into(),
             is_hidden: false,
             is_popup,
@@ -398,6 +449,38 @@ impl<M: Memory> Desk<M> {
         })
     }
 
+    /// Have the picture of the window `id` be at `area`, and `old_area` be where it was before it
+    /// filled the screen, if it does.  With another size it gets other memory, with as much of the
+    /// picture that is shown as fits, and its text is wrapped anew.  Return whether that was so.
+    pub fn place(
+        &mut self,
+        id: u32,
+        area: Rect,
+        old_area: Option<Rect>,
+    ) -> Result<bool, &'static str> {
+        check_area(&area)?;
+        let window = self.window(id)?;
+        let is_resized =
+            (area.width(), area.height()) != (window.area.width(), window.area.height());
+        let new = if is_resized {
+            let mut new = self.new_pictures(area)?;
+            self.window(id)?.copy_shown(&mut new, &area);
+            Some(new)
+        } else {
+            None
+        };
+        self.change(id, |window| {
+            (window.area, window.old_area) = (area, old_area);
+            if let Some(new) = new {
+                (window.pictures, window.shown, window.double) = (new, 0, false);
+                window.sizes = window.sizes.wrapping_add(1);
+                window.terminal.resize(area.width() as usize, area.height() as usize);
+                let _ = window.terminal.take_change();
+            }
+        })?;
+        Ok(is_resized)
+    }
+
     pub fn set_hidden(&mut self, id: u32, is_hidden: bool) -> Result<(), &'static str> {
         self.change(id, |window| window.is_hidden = is_hidden)?;
         self.settle_current();
@@ -428,13 +511,7 @@ impl<M: Memory> Desk<M> {
     pub fn renew(&mut self, id: u32) -> Result<(), &'static str> {
         let mut new = self.new_pictures(self.window(id)?.area)?;
         let window = self.window_mut(id)?;
-        let (from, len) = (window.start_of(window.shown), window.picture_len());
-        let mut piece = [0; PAGE];
-        for at in (0..len).step_by(PAGE) {
-            let piece = &mut piece[..PAGE.min(len - at)];
-            window.pictures.read(from + at, piece);
-            new.write(at, piece);
-        }
+        window.copy_shown(&mut new, &window.area);
         (window.pictures, window.shown) = (new, 0);
         Ok(())
     }
@@ -458,7 +535,7 @@ impl<M: Memory> Desk<M> {
     }
 
     /// The terminal of the window `id`, for what changes nothing that is to be seen.
-    pub fn terminal(&mut self, id: u32) -> Result<&mut Terminal, &'static str> {
+    pub fn terminal_mut(&mut self, id: u32) -> Result<&mut Terminal, &'static str> {
         Ok(&mut self.window_mut(id)?.terminal)
     }
 
@@ -595,6 +672,13 @@ trait LastPosition: Iterator + Sized {
 }
 
 impl<I: Iterator> LastPosition for I {}
+
+/// Whether a window can have its picture at `area`.
+fn check_area(area: &Rect) -> Result<(), &'static str> {
+    let sides = 1..=SIDE_MAX;
+    let is_right = sides.contains(&area.width()) && sides.contains(&area.height());
+    if is_right && is_near(area.left, area.top) { Ok(()) } else { Err(ERR_AREA) }
+}
 
 /// Whether a window can be at `x`, `y`.
 fn is_near(x: i32, y: i32) -> bool {
