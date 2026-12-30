@@ -18,6 +18,7 @@ pub fn check() {
     check_man();
     check_history();
     check_tar();
+    check_ns();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -564,4 +565,56 @@ fn check_tar() {
     fails("tar", &["xf", "x.tgz"], &[("x.tgz", "there is no program for compressed archives")]);
     misused("tar", "[crtx][PRTfgikmpsuvz] [archive] [file ...]", &[&[], &["q"], &["xf"], &["cx"]]);
     libr9::println!("tar and dircp: ok");
+}
+
+/// `ns` prints a script that makes the name space again, that of any process, and an error for
+/// none.  A process whose name space changes all the time, and that then ends, is read meanwhile.
+fn check_ns() {
+    let line = "path=/boot/bin; rfork n; unmount /tmp \\
+        bind -bc '#s' /bin; bind -a /boot/lib /bin; bind -c /boot/lib /mnt; bind -a '#e' /mnt \\
+        cd /boot/lib; ns >/env/space; ns $pid >/env/other \\
+        rfork N; . /env/space; ns >/env/again; cmp /env/space /env/again && cmp /env/space /env/other \\
+        cat /env/again; rm /env/space /env/again /env/other"
+        .replace("\\\n", "\n");
+    let ran = capture("/boot/bin/rc", &["-c", &line], b"");
+    let is_right = ran.errors.is_empty()
+        && ran.output.starts_with("bind '#c' /dev\n")
+        && ran.output.contains(
+            "\nbind -bc '#s' /bin\nbind -a /boot/lib /bin\n\
+             bind -c /boot/lib /mnt\nbind -a '#e' /mnt\ncd /boot/lib\n",
+        );
+    if !is_right {
+        libr9::eprintln!("{}{}", ran.output, ran.errors);
+    }
+    expect(is_right, "ns printed another name space");
+    fails("ns", &["99999999"], &[("/proc/99999999/ns", "process does not exist")]);
+    misused("ns", "[pid]", &[&["-r"], &["x"], &["1", "2"]]);
+
+    for _ in 0..4 {
+        let pid = crate::interrupt::child(libr9::RFNAMEG, || {
+            loop {
+                let is_bound = libr9::path_bind("/boot/lib", "/mnt", libr9::MAFTER).is_ok()
+                    && libr9::path_bind("/boot/bin", "/mnt", libr9::MBEFORE).is_ok();
+                expect(is_bound, "no bind");
+                expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
+            }
+        });
+        let path = format!("/proc/{pid}/ns");
+        for n in 0..400 {
+            if n == 300 {
+                write_file(&format!("/proc/{pid}/ctl"), b"kill");
+            }
+            let Ok(text) = libr9::File::open(&path, libr9::OREAD).and_then(|file| {
+                let mut buf = [0; 4096];
+                file.read(&mut buf).map(|n| buf[..n].to_vec())
+            }) else {
+                expect(n >= 300, "a name space can't be read");
+                break;
+            };
+            let binds = text.split(|&byte| byte == b'\n').filter(|line| line.ends_with(b" /mnt"));
+            expect(binds.count() <= 2, "a name space has too much");
+        }
+        expect(libr9::wait().is_ok(), "no child to wait for");
+    }
+    libr9::println!("ns: ok");
 }

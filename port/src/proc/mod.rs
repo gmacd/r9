@@ -122,8 +122,8 @@ pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
 pub use inspect::{
-    ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, Files, files, read_memory, registers, segments,
-    text_file,
+    ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, Files, Surroundings, files, read_memory, registers,
+    segments, surroundings, text_file,
 };
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 pub use stop::{

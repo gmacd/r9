@@ -15,6 +15,7 @@ use super::*;
 use crate::arch::{UserRegisters, aspace_copy_out, user_registers};
 use crate::dev::{ERR_BADADDR, ERR_NOMEM};
 use crate::mem::PAGE_SIZE_4K;
+use crate::namespace::Nspace;
 use crate::segment::{MAX_SEGMENTS, Segment};
 
 /// The error string for registers or memory of a process that is not still.
@@ -108,6 +109,18 @@ pub struct Files {
 /// What the process `pid` has open.
 pub fn files(pid: Pid) -> crate::Result<Files> {
     with_live(pid, |proc| Ok(Files { dir: proc.cwd.clone(), descriptors: proc.fdg.clone() }))
+}
+
+/// The name space of a process and its current directory, or nothing for one that is ending or a kernel
+/// process.
+pub struct Surroundings {
+    pub space: Option<Arc<Nspace>>,
+    pub dir: Option<Arc<Chan>>,
+}
+
+/// The name space of the process `pid` and its current directory.
+pub fn surroundings(pid: Pid) -> crate::Result<Surroundings> {
+    with_live(pid, |proc| Ok(Surroundings { space: proc.ns.clone(), dir: proc.cwd.clone() }))
 }
 
 /// The file that the last exec of the process `pid`, or of the one it was forked from, opened

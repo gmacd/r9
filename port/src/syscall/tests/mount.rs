@@ -711,3 +711,28 @@ fn a_seek_from_the_end_of_a_kernel_file() {
     assert_eq!(path_call(&mut page, OPEN, b"/dev/cons", [ORDWR, 0]), 1);
     failed_with(seek_end(1, 0), crate::dev::ERR_UNSUPPORTED);
 }
+
+/// The name space says what was mounted: the server by its name in `/srv` once it is posted, and
+/// the tree.
+#[test]
+fn a_mount_is_in_the_name_space() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/mnt", MREPL | MCREATE, b"d7"), 0);
+        let read = || {
+            let path = alloc::format!("/proc/{}/ns", up().expect("a process"));
+            let file = lookup(&current_ns(), path.as_bytes(), true).expect("it is there");
+            let file = crate::dev::open(file, OREAD).expect("it opens");
+            let mut buf = [0; 1024];
+            let len = file.read_next(&mut buf).expect("it reads");
+            alloc::string::String::from_utf8(buf[..len].to_vec()).expect("text")
+        };
+        let own = alloc::string::String::from_utf8_lossy(conn.name());
+        assert!(read().contains(&alloc::format!("\nmount -c {own} /mnt d7\n")), "{}", read());
+        let post = create(&current_ns(), b"/srv/a b", OWRITE, 0o600).expect("it is made");
+        post.write_next(b"0").expect("it is posted");
+        assert!(read().contains("\nmount -c '/srv/a b' /mnt d7\n"), "{}", read());
+        drop(post);
+        crate::namespace::remove(&current_ns(), b"/srv/a b").expect("it goes");
+        assert_eq!(unmount_call(page, b"/mnt"), 0);
+    });
+}

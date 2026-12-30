@@ -183,7 +183,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 62] = [
+const BOOT_PROGRAMS: [&str; 63] = [
     "acme",
     "awk",
     "basename",
@@ -215,6 +215,7 @@ const BOOT_PROGRAMS: [&str; 62] = [
     "mkdir",
     "mount",
     "mv",
+    "ns",
     "pbd",
     "prep",
     "ps",

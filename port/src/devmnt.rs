@@ -88,7 +88,7 @@ use ninep::msg::{
     IOHDRSZ, NOFID, NOTAG, Names, R, RERROR, RFLUSH, T, VERSION, max_data, message_len,
 };
 
-use crate::chan::{Chan, Node, Private, Qid};
+use crate::chan::{Chan, NAME_LEN, Node, Private, Qid};
 use crate::dev::{
     self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM,
     ERR_SERVER,
@@ -917,6 +917,9 @@ fn are_records(mut bytes: &[u8]) -> bool {
     true
 }
 
+/// What the name of a mounted tree's root begins with, before its `aname`.
+const ROOT_NAME: &[u8] = b"#M";
+
 /// A new Chan, not open, for the root of the tree `aname` that the server at the
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
 /// connection share its session.  From the first on, the connection is the
@@ -928,7 +931,19 @@ pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
         R::Attach { qid } => Some(qid),
         _ => None,
     })?;
-    Chan::root(dev::MOUNT, dev::new_instance(), Node { qid, private: Private::Mount(root) }, b"#M")
+    let mut name = [0; NAME_LEN];
+    let len = (ROOT_NAME.len() + aname.len()).min(NAME_LEN);
+    name[..ROOT_NAME.len()].copy_from_slice(ROOT_NAME);
+    name[ROOT_NAME.len()..len].copy_from_slice(&aname.as_bytes()[..len - ROOT_NAME.len()]);
+    let node = Node { qid, private: Private::Mount(root) };
+    Chan::root(dev::MOUNT, dev::new_instance(), node, &name[..len])
+}
+
+/// The connection and the `aname` that [`attach`] made `chan` of, or `None` for any other Chan.
+pub fn origin(chan: &Chan) -> Option<(Arc<Chan>, &[u8])> {
+    let aname = chan.name().strip_prefix(ROOT_NAME)?;
+    let mounted = Mounted::of(chan).ok()?;
+    Some((Arc::clone(&mounted.session.conn), aname))
 }
 
 impl Mounted {

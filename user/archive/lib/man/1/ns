@@ -1,0 +1,53 @@
+.TH NS 1
+.SH NAME
+ns \- print a name space
+.SH SYNOPSIS
+.B ns
+[
+.I pid
+]
+.SH DESCRIPTION
+.I Ns
+prints the name space of the process
+.IR pid ,
+or its own, which is that of the shell it was started from.
+It prints the
+.I bind
+and
+.I mount
+commands that make this name space again, and a
+.I cd
+to the current directory, as a script for
+.IR rc (1).
+Directories that make a union come in an order that gives the same union.
+.PP
+The names are those by which the files were bound.
+A server has its name in
+.BR /srv .
+.SH EXAMPLES
+.TP
+.L "ns | grep /bin"
+See what
+.B /bin
+is made of.
+.TP
+.L "ns >space; rfork N; . ./space"
+Make the same name space anew.
+.SH FILES
+.TF /proc/n/ns
+.TP
+.B /proc/n/ns
+What it prints.
+.SH SEE ALSO
+.IR bind (1),
+.IR ps (1),
+.IR rc (1)
+.SH BUGS
+A name can be wrong if a file was renamed, or something else was bound over it, since.
+.PP
+A union that begins with the old directory itself is made again only where nothing else has been
+bound to it.
+.PP
+A server that isn't in
+.B /srv
+any more can't be mounted from the script.

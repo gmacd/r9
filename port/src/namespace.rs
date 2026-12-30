@@ -15,10 +15,15 @@
 //! with the lock released, because a device walk may sleep.  No `Arc<Chan>`
 //! is dropped under the lock, because a close or a release may sleep too: a
 //! displaced member is carried out of the hold and dropped after.
+//!
+//! Each member has a number that says when it was bound, and each mount point the name it was
+//! bound by, so that [`Nspace::binds`] can say how the name space is made again.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::chan::{Chan, Members, Place};
+use crate::chan::{Chan, Members, NAME_LEN, Place};
 use crate::dev::{
     self, ERR_BADARG, ERR_BADPATH, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, KeptError,
     PATH_MAX,
@@ -42,18 +47,71 @@ pub const ERR_NOCREATE: &str = "mounted directory forbids creation";
 /// The error string for removing a file something is mounted on.
 pub const ERR_MOUNTPOINT: &str = "is a mount point";
 
-/// One member of a union: the Chan bound and the flags of its bind.
+/// One member of a union: the Chan bound, the flags of its bind, and when that was, as a number
+/// that later binds have a higher one of.
 struct Member {
     chan: Arc<Chan>,
     flags: u64,
+    serial: u64,
 }
+
+/// The number that the next member gets.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// The members of a union in order, the empty slots last.
 type Union = [Option<Member>; NUNION];
 
-/// One mount point: the file mounted on, and the union mounted there.
+/// The name by which a file was reached.
+struct PathName {
+    bytes: [u8; NAME_LEN],
+    len: usize,
+}
+
+impl PathName {
+    /// The name of `chan`, or an error when there is no memory.
+    fn of(chan: &Chan) -> crate::Result<Arc<PathName>> {
+        let name = chan.name();
+        let mut bytes = [0; NAME_LEN];
+        bytes[..name.len()].copy_from_slice(name);
+        Arc::try_new(PathName { bytes, len: name.len() }).map_err(|_| ERR_NOMEM)
+    }
+}
+
+/// How a member of a union is put where it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Order {
+    /// It takes the place of all that was there.
+    Replace,
+    Before,
+    After,
+}
+
+/// One bind of those that make a name space again.
+pub struct Bind {
+    chan: Arc<Chan>,
+    old: Arc<PathName>,
+    pub order: Order,
+    /// Whether files can be created there.
+    pub is_creator: bool,
+    serial: u64,
+}
+
+impl Bind {
+    /// What is bound.
+    pub fn chan(&self) -> &Chan {
+        &self.chan
+    }
+
+    /// The name of what it is bound on.
+    pub fn old(&self) -> &[u8] {
+        &self.old.bytes[..self.old.len]
+    }
+}
+
+/// One mount point: the file mounted on, its name, and the union mounted there.
 struct Mount {
     place: Place,
+    name: Arc<PathName>,
     members: Union,
 }
 
@@ -67,6 +125,41 @@ impl Mount {
     fn is_bare(&self) -> bool {
         let mut members = self.members.iter().flatten();
         members.next().is_none_or(|member| self.is_on(&member.chan)) && members.next().is_none()
+    }
+
+    /// The binds that make the union again, in no order.  Members are only added at an end, so
+    /// each one was before or after all that came earlier.  The place itself needs no bind when it
+    /// was there first and no file can be created in it, as the next one brings it along.
+    fn binds(&self) -> impl Iterator<Item = Bind> {
+        let first = self.members.iter().flatten().map(|member| member.serial).min();
+        let is_implied = move |member: &Member| {
+            Some(member.serial) == first
+                && member.flags & MCREATE == 0
+                && self.is_on(&member.chan)
+                && !self.is_bare()
+        };
+        self.members
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(move |(_, member)| !is_implied(member))
+            .map(move |(at, member)| {
+                let mut before = self.members[..at].iter().flatten();
+                let order = if Some(member.serial) == first {
+                    Order::Replace
+                } else if before.any(|other| other.serial < member.serial) {
+                    Order::After
+                } else {
+                    Order::Before
+                };
+                Bind {
+                    chan: Arc::clone(&member.chan),
+                    old: Arc::clone(&self.name),
+                    order,
+                    is_creator: member.flags & MCREATE != 0,
+                    serial: member.serial,
+                }
+            })
     }
 }
 
@@ -102,10 +195,12 @@ impl Nspace {
                 for (from, to) in src.iter().zip(dst.iter_mut()) {
                     *to = from.as_ref().map(|mount| Mount {
                         place: mount.place,
+                        name: Arc::clone(&mount.name),
                         members: mount.members.each_ref().map(|slot| {
                             slot.as_ref().map(|member| Member {
                                 chan: Arc::clone(&member.chan),
                                 flags: member.flags,
+                                serial: member.serial,
                             })
                         }),
                     });
@@ -134,6 +229,7 @@ impl Nspace {
         let order = check_flags(old, flags)?;
         let mut bound = members_of(new, flags);
         let added = bound.iter().flatten().count();
+        let name = PathName::of(old)?;
         self.mounts.with(|table| {
             let at = table
                 .iter()
@@ -144,12 +240,17 @@ impl Nspace {
             if order != 0 && held + added > NUNION {
                 return Err(ERR_NOMEM);
             }
+            let serial = NEXT_SERIAL.fetch_add(added as u64 + 1, Ordering::Relaxed);
+            for (at, member) in bound.iter_mut().flatten().enumerate() {
+                let place = if order == MBEFORE { added - at } else { at + 1 };
+                member.serial = serial + place as u64;
+            }
             let mount = table[at].get_or_insert_with(|| {
                 let mut members = [const { None }; NUNION];
                 if order != 0 {
-                    members[0] = Some(Member { chan: Arc::clone(old), flags: 0 });
+                    members[0] = Some(Member { chan: Arc::clone(old), flags: 0, serial });
                 }
-                Mount { place: old.place(), members }
+                Mount { place: old.place(), name: Arc::clone(&name), members }
             });
             if order == 0 {
                 core::mem::swap(&mut bound, &mut mount.members);
@@ -166,6 +267,28 @@ impl Nspace {
         })?;
         drop(bound);
         Ok(())
+    }
+
+    /// The binds that make the name space again when they are done in this order, which is that
+    /// of the binds that made it.  The table can change as soon as this returns.  What it gives is
+    /// dropped with no lock held, as closing a file may sleep.
+    pub fn binds(&self) -> crate::Result<Vec<Bind>> {
+        let mut binds = Vec::new();
+        loop {
+            let count = self.mounts.with(|table| {
+                let count = table.iter().flatten().map(|mount| mount.binds().count()).sum();
+                if count <= binds.capacity() {
+                    binds.extend(table.iter().flatten().flat_map(Mount::binds));
+                }
+                count
+            });
+            if binds.len() == count {
+                break;
+            }
+            binds.try_reserve_exact(count).map_err(|_| ERR_NOMEM)?;
+        }
+        binds.sort_unstable_by_key(|bind| bind.serial);
+        Ok(binds)
     }
 
     /// Remove what is mounted on the file `old` names: the whole union, or
@@ -240,12 +363,12 @@ pub fn check_flags(old: &Chan, flags: u64) -> crate::Result<u64> {
 fn members_of(new: &Arc<Chan>, flags: u64) -> Union {
     let Some(members) = new.members() else {
         let mut one = [const { None }; NUNION];
-        one[0] = Some(Member { chan: Arc::clone(new), flags });
+        one[0] = Some(Member { chan: Arc::clone(new), flags, serial: 0 });
         return one;
     };
     let mut flags = flags;
     members.each_ref().map(|slot| {
-        let member = Member { chan: Arc::clone(slot.as_ref()?), flags };
+        let member = Member { chan: Arc::clone(slot.as_ref()?), flags, serial: 0 };
         flags &= !MCREATE;
         Some(member)
     })
@@ -1009,7 +1132,7 @@ mod tests {
         op: impl Fn() -> crate::Result<R>,
         unchanged: impl Fn() -> bool,
     ) -> usize {
-        for allocations in 0..32 {
+        for allocations in 0..64 {
             match crate::testalloc::with_allocations(allocations, &op) {
                 Ok(_) => return allocations,
                 Err(err) => assert_eq!(err, ERR_NOMEM),
@@ -1019,8 +1142,8 @@ mod tests {
         panic!("the operation always fails");
     }
 
-    /// A lookup, an open of a union, a create, a copy of the group and a boot
-    /// group fail when any of their allocations does, and leave nothing made,
+    /// A lookup, an open of a union, a create, a copy of the group, its binds and a
+    /// boot group fail when any of their allocations does, and leave nothing made,
     /// open or changed.
     #[test]
     fn running_out_of_memory_changes_nothing() {
@@ -1036,8 +1159,9 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 26);
+        assert_eq!(at_every_failure(boot, || true), 38);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
+        assert_eq!(at_every_failure(|| ns.binds(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");
         for allocations in 0..2 {
@@ -1078,5 +1202,67 @@ mod tests {
             let file = dev::open(file, OREAD).expect("it opens");
             assert_eq!(dev::read(&file, 0, &mut [0u8; 8]), Ok(5));
         }
+    }
+
+    /// The mount points of `ns` that the paths name, each with its members and whether files can be
+    /// created there.  A member is its device, instance and qid path.
+    fn unions(ns: &Nspace, paths: &[&[u8]]) -> Vec<Vec<(usize, u64, u64, bool)>> {
+        let union_at = |path: &&[u8]| {
+            let place = lookup(ns, path, false).expect("it is there");
+            ns.mounts.with(|table| {
+                let mount = table.iter().flatten().find(|mount| mount.is_on(&place));
+                let members = mount.iter().flat_map(|mount| mount.members.iter().flatten());
+                let of = |member: &Member| {
+                    let place = member.chan.place();
+                    (place.dev, place.instance, place.qid.path, member.flags & MCREATE != 0)
+                };
+                members.map(of).collect()
+            })
+        };
+        paths.iter().map(union_at).collect()
+    }
+
+    /// The binds that a name space gives make the same one, whatever binds and unmounts made it.
+    #[test]
+    fn the_binds_make_the_name_space_again() {
+        let _guard = with_process();
+        let old: [&[u8]; 4] = [b"/bin", b"/env", b"/mnt", b"/tmp"];
+        let new: [&[u8]; 7] = [b"#e", b"#s", b"#c", b"/bin", b"/env", b"/mnt", b"/tmp"];
+        let mut random = 1u64;
+        let mut below = |n: usize| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (random >> 33) as usize % n
+        };
+        let mut most = 0;
+        for _ in 0..300 {
+            let ns = boot().expect("there is memory");
+            for _ in 0..below(16) {
+                let place = lookup(&ns, old[below(4)], false).expect("it is there");
+                let file = lookup(&ns, new[below(7)], true).expect("it is there");
+                if below(5) == 0 {
+                    let one = (below(2) == 0).then_some(&*file);
+                    let _ = ns.unmount(one, &place);
+                } else {
+                    let flags = [MREPL, MBEFORE, MAFTER][below(3)] | [0, MCREATE][below(2)];
+                    let _ = ns.bind(&file, &place, flags);
+                }
+            }
+            let copy = ns.copy().expect("there is memory");
+            let again = Nspace::new();
+            for bind in copy.binds().expect("there is memory") {
+                let place = lookup(&again, bind.old(), false).expect("it is there");
+                let order = match bind.order {
+                    Order::Replace => MREPL,
+                    Order::Before => MBEFORE,
+                    Order::After => MAFTER,
+                };
+                let flags = order | if bind.is_creator { MCREATE } else { 0 };
+                again.bind(&bind.chan, &place, flags).expect("there is room");
+            }
+            let want = unions(&ns, &old);
+            most = most.max(want.iter().map(Vec::len).max().unwrap_or(0));
+            assert_eq!(unions(&again, &old), want);
+        }
+        assert!(most > 4);
     }
 }
