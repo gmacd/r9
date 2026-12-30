@@ -24,12 +24,15 @@
 //! for one and waits until the process is still, `waitstop` only waits, `start` has a stopped
 //! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.
 //! `step` does that for one instruction, and a system call is one.
+//! `startsyscall` does it up to the entry of the next system call, and from there to the end of
+//! that one.  A child that is forked meanwhile stops at its own first call.
 //! `hang` has the process, and children that it forks from then on, stop after each exec, and
 //! `nohang` ends that.  A read gives the pid and, when it is stopped, why: `stop`, `hang`,
-//! `breakpoint`, `step`, or `note` and the note, or `pending` when it is to stop, or `broken` and
-//! the reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all
-//! that still does something.  It has given back all it had when the write returns, unless a CPU
-//! still has it or another process is ending it.
+//! `breakpoint`, `step`, `syscall` at the entry of one and `syscall done` at the end, or `note`
+//! and the note, or `pending` when it is to stop, or `broken` and the reason when a fault ended it
+//! and it is kept; and a newline.  To such a one `kill` is all that still does something.  It has
+//! given back all it had when the write returns, unless a CPU still has it or another process is
+//! ending it.
 //!
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
@@ -48,15 +51,17 @@
 //! write ends at the end of a segment at the latest.  A write to the text is seen by that process
 //! alone, and not by a child that it forks.  So a breakpoint is a `brk` that is written there: the
 //! process stops at it when somebody waits for a stop, and else it is a fault.  The other files
-//! are only read.  `segment` has a line for each segment: its type, `R` when it is only read, where
-//! it starts and ends, in hex, and how many hold its memory.  `fd` has the name of the current
-//! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
-//! device, which of its trees the file is in, the file's qid, the most that one call moves, the
-//! offset, and the name.  `text` is the file that the process runs, which its last exec opened;
-//! it reads whatever became of the name since.  `ns` has the commands that make the
-//! name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with the names as `rc` takes them, and
-//! then `cd` and the current directory.  One that is kept after a fault has its `regs`, `mem`
-//! and `segment`, but no file any more; `crash` has the name of its program.
+//! are only read.  `syscall` has the call that a traced process is in or was stopped at, as
+//! [`CallText`] says, and is empty for any other.  `segment` has a line for each segment: its type,
+//! `R` when it is only read, where it starts and ends, in hex, and how many hold its memory.  `fd`
+//! has the name of the current directory, and then a line for each descriptor: its number, `r`,
+//! `w` or `rw`, the letter of the device, which of its trees the file is in, the file's qid, the
+//! most that one call moves, the offset, and the name.  `text` is the file that the process runs,
+//! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
+//! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
+//! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
+//! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
+//! program.
 //!
 //! `crash` reads as the last programs that a fault ended, the oldest first, each as
 //! [`Crash`](crate::proc::crash::Crash) says.  Writing `clear` to it, with space around it
@@ -95,7 +100,7 @@ use crate::proc::crash;
 use crate::proc::note::{self, Note};
 use crate::proc::{self, Pid, Reason, SpaceId, State};
 use crate::segment::{Kind, Segment};
-use crate::syscall::{IOUNIT, ORDWR, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{CallText, IOUNIT, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The device of processes.
 pub struct Processes;
@@ -150,6 +155,7 @@ enum File {
     Broken = 13,
     FpRegisters = 14,
     Space = 15,
+    Call = 16,
 }
 
 impl File {
@@ -170,7 +176,7 @@ impl File {
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 13] = [
+const FILES: [(File, &str); 14] = [
     (File::Status, "status"),
     (File::Ctl, "ctl"),
     (File::Args, "args"),
@@ -182,6 +188,7 @@ const FILES: [(File, &str); 13] = [
     (File::Memory, "mem"),
     (File::Segments, "segment"),
     (File::Descriptors, "fd"),
+    (File::Call, "syscall"),
     (File::Text, "text"),
     (File::Space, "ns"),
 ];
@@ -287,6 +294,8 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
         None => Text::format(format_args!("{pid}\n")),
         Some(Reason::Pending) => Text::format(format_args!("{pid} pending\n")),
         Some(Reason::Breakpoint) => Text::format(format_args!("{pid} breakpoint\n")),
+        Some(Reason::Call) => Text::format(format_args!("{pid} syscall\n")),
+        Some(Reason::CallDone) => Text::format(format_args!("{pid} syscall done\n")),
         Some(Reason::Step) => Text::format(format_args!("{pid} step\n")),
         Some(Reason::Asked) => Text::format(format_args!("{pid} stop\n")),
         Some(Reason::Exec) => Text::format(format_args!("{pid} hang\n")),
@@ -295,6 +304,15 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
         }
         Some(Reason::Broken(why)) => Text::format(format_args!("{pid} broken {why}\n")),
     })
+}
+
+/// Read the `syscall` of the process `pid` at `offset` into `buf`.
+#[inline(never)]
+fn read_call(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let Some(traced) = proc::traced(pid)? else { return Ok(0) };
+    let mut lines = Lines::new(offset, buf);
+    _ = writeln!(lines, "{}", CallText(&traced));
+    Ok(lines.len())
 }
 
 /// Read the `regs` of the process `pid` at `offset` into `buf`.
@@ -596,6 +614,7 @@ impl Dev for Processes {
             File::Segments => read_segments(pid, offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
             File::Space => read_space(pid, offset, buf),
+            File::Call => read_call(pid, offset, buf),
             File::Text => dev::read(&*proc::text_file(pid)?, offset, buf),
             File::Ctl => Ok(dev::read_at(ctl_line(pid)?.as_bytes(), offset, buf)),
             File::Note | File::NoteGroup => Err(ERR_UNSUPPORTED),
@@ -633,6 +652,7 @@ impl Dev for Processes {
                 b"start" => proc::start(pid)?,
                 b"startstop" => proc::start_and_wait(pid)?,
                 b"step" => proc::step(pid)?,
+                b"startsyscall" => proc::trace(pid)?,
                 b"hang" => proc::set_hang(pid, true)?,
                 b"nohang" => proc::set_hang(pid, false)?,
                 _ => return Err(ERR_BADCTL),
@@ -1011,6 +1031,42 @@ mod tests {
         for at in [0, DATA - 1, DATA + 8192, TEXT, usize::MAX, usize::MAX - 4] {
             assert_eq!(read(at, 9), Err(dev::ERR_BADADDR), "{at:#x}");
         }
+    }
+
+    /// `syscall` is empty without a trace.  It has a path and what is read or written in quotes, as
+    /// much as there is and as is shown, and after an exec no memory, which is another program's.
+    #[test]
+    fn a_call_shows_its_memory() {
+        let (_guard, _maker) = setup();
+        let pid = sleeper();
+        let name = format!("{pid}/syscall");
+        assert_eq!(contents(&name), Ok(String::new()));
+        set_state(pid, State::Stopped);
+        let space = proc::space_of(pid).expect("it lives");
+        assert_eq!(proc::write_memory(pid, space, DATA, &[b'x'; 200]), Ok(200));
+        assert_eq!(proc::write_memory(pid, space, DATA, b"/a\"\n"), Ok(4));
+        let at = DATA as u64;
+        let done = |result| Some((result, 9));
+        let shown = |number, args, ended| {
+            let call = proc::Call { ended, ..proc::Call::new(number, args, 0) };
+            proc::set_call_for_test(pid, call);
+            let text = contents(&name).expect("it reads");
+            text.split_once(" 0x0 ").expect("an address").1.to_string()
+        };
+        let x = |count| "x".repeat(count);
+        assert_eq!(shown(22, [at, 3, 0, 0, 0, 0], None), "\"/a\\\"\"\n");
+        assert_eq!(shown(22, [at, 97, 0, 0, 0, 0], None), format!("\"/a\\\"\\n{}\"...\n", x(92)));
+        let read = [3, at + 4, 90, 0, 0, 0];
+        assert_eq!(shown(8, read, None), format!("3 {:#x} 90 0\n", at + 4));
+        let start = format!("3 {:#x} \"", at + 4);
+        assert_eq!(shown(8, read, done(5)), format!("{start}xxxxx\" 90 0 = 5 \"\" 0 9\n"));
+        assert_eq!(shown(9, read, None), format!("{start}{}\"... 90 0\n", x(32)));
+        assert!(
+            shown(8, read, done(u64::MAX)).starts_with(&format!("3 {:#x} 90 0 = -1 \"", at + 4))
+        );
+        let exec = [at, 3, at, 1, 0, 0];
+        assert_eq!(shown(17, exec, None), format!("\"/a\\\"\" {at:#x} 1\n"));
+        assert_eq!(shown(17, exec, done(1)), format!("{at:#x} 3 {at:#x} 1 = 1 \"\" 0 9\n"));
     }
 
     /// A read stops at the end of a segment that ends within a page, and at the start of the next

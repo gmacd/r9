@@ -93,9 +93,13 @@ fn text_is_selected_where_no_program_has_the_mouse() {
     select(&mut client, (3, 0), (3, 0));
     assert_eq!(snarf(&mut client, root, "snarf"), "two\nth", "nothing takes nothing's place");
     let fb = client.open(root, "fb", OWRITE).unwrap();
+    client.write(fb, "abcd").unwrap();
     select(&mut client, (0, 0), (3, 0));
     client.clunk(fb);
     assert_eq!(snarf(&mut client, root, "snarf"), "two\nth", "a picture was there");
+    client.open(root, "fb", OWRITE).unwrap();
+    select(&mut client, (0, 0), (3, 0));
+    assert_eq!(snarf(&mut client, root, "snarf"), "mor", "no picture was there yet");
 }
 
 #[test]
@@ -158,7 +162,11 @@ fn a_drag_ends_with_what_it_was_for() {
         client.frame();
         assert!(client.frame(), "it is not under way");
         match how {
-            "mouse" | "fb" => client.open(root, how, ORDWR).map(drop).unwrap(),
+            "mouse" => client.open(root, how, ORDWR).map(drop).unwrap(),
+            "fb" => {
+                let fb = client.open(root, how, ORDWR).unwrap();
+                client.write(fb, "abcd").unwrap();
+            }
             "popup" => client.attach("new -m -r 0 0 40 40").map(drop).unwrap(),
             how => client.put(root, "wctl", how).unwrap(),
         }

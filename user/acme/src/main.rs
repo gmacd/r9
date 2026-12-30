@@ -83,6 +83,8 @@ extern "C" fn main() {
     let pid = libr9::own_pid().unwrap_or_else(|err| libr9::fail("#c/pid", err));
     let started = Input::start(mouse, keys);
     let (input, mut programs) = started.unwrap_or_else(|err| libr9::fail("no process", err));
+    let _saves = libr9::File::open("/dev/consctl", libr9::OWRITE)
+        .and_then(|control| control.write(format!("saves {pid}").as_bytes()).map(|_| control));
     let pixels = Pixels::open().unwrap_or_else(|err| libr9::fail("/dev/fb", err));
     let editor = Editor::new(COLUMNS).and_then(|mut editor| {
         editor.resize(pixels.screen().width, pixels.screen().height)?;

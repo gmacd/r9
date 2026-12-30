@@ -577,7 +577,8 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// the process killed ends it after the preemption check, so a process killed while it was switched
 /// out there ends as soon as it runs again.  An `svc` from EL0 runs its dispatch with interrupts
 /// enabled, masked again before the frame is restored, so a long call does not block the tick and
-/// an interrupt taken in the call nests on the stack below the frame; a process killed during the
+/// an interrupt taken in the call nests on the stack below the frame.  A process that
+/// is traced stops before it, in [`port::proc::call`].  One that is killed during the
 /// call ends at this return, once the call has released what it holds.  Notes are delivered at all
 /// these returns, which may change the frame to enter a handler.  An `svc` whose dispatch comes
 /// back returns through the frame's link, already the instruction after the `svc`, as the exception
@@ -610,9 +611,14 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     if from_el0 && vector % 4 == 0 {
         if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
             let args = [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5];
-            spllo();
-            let result = port::syscall::dispatch(frame.x8, args, &raw mut *frame as usize);
-            port::arch::splhi();
+            let call = port::proc::Call::new(frame.x8, args, frame.elr_el1);
+            let number = frame.x8;
+            let result = port::proc::call(call, || {
+                spllo();
+                let result = port::syscall::dispatch(number, args, &raw mut *frame as usize);
+                port::arch::splhi();
+                result
+            });
             frame.x0 = result;
             port::proc::note::before_user(Some(&raw mut *frame as usize));
             return;

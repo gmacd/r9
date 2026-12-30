@@ -99,6 +99,7 @@ use crate::sleep::Wait;
 
 mod attach;
 mod broken;
+mod calls;
 pub mod crash;
 mod exec;
 mod exit;
@@ -114,6 +115,7 @@ mod times;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, attach, detach};
 pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
+pub use calls::{Call, Traced, call, trace, traced};
 pub use exec::{
     ARGS_MAX, Arguments, ERR_CHANGED, ERR_CUT_SHORT, ERR_MANYARGS, Image, Loaded, PAIR_LEN,
     load_image, load_program, replace_image,
@@ -776,6 +778,12 @@ pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
     let pid = uproc(name, aspace, Segments::new(), 0, 0, Some(Arc::clone(&group)));
     mach().current.store(pid, Ordering::Relaxed);
     group
+}
+
+/// Have `call` be the one that the live process `pid` was stopped at.
+#[cfg(test)]
+pub(crate) fn set_call_for_test(pid: Pid, call: Call) {
+    info::with_live(pid, |proc| Ok(proc.stops.call = Some(call))).expect("it lives");
 }
 
 /// Give the running process `segments`.

@@ -16,9 +16,14 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use debug::Names;
+use debug::names::HEADER_LEN;
 use debug::session::{Failure, Next, Process, REASON_LEN, Registers, Session};
-use libr9::{Error, File, Forked, Input, Output};
+use debug::{Identity, Names, names_range, read_names, records};
+use libr9::{Error, File, Forked, Input, Output, OwnedStat};
+
+/// The file of the crashes, and the most bytes that are read of it.
+const CRASHES: &str = "/proc/crash";
+const CRASHES_MAX: usize = 64 << 10;
 
 /// How long the process has until it is looked at again, in milliseconds.
 const PAUSE: u64 = 10;
@@ -56,11 +61,12 @@ extern "C" fn main() {
         (true, _) => usage(),
         _ => start(first, rest),
     };
-    let files = Files::open(pid).unwrap_or_else(|err| match is_child {
+    let mut files = Files::open(pid).unwrap_or_else(|err| match is_child {
         true => end(pid, is_child, err),
         false => libr9::fail(first, err),
     });
     let names = names(pid);
+    files.header = names.as_ref().ok().and_then(|names| names.first_chunk().copied());
     let names = match names.as_ref().map(|names| Names::parse(names)) {
         Ok(Ok(names)) => Some(names),
         Ok(Err(err)) => no_names(pid, err.as_str().into()),
@@ -221,18 +227,59 @@ fn start(program: &str, args: &[&str]) -> u64 {
 /// The table of names of the program that the process `pid` runs, unchecked.
 fn names(pid: u64) -> Result<Vec<u8>, Error> {
     let file = File::open(&format!("/proc/{pid}/text"), libr9::OREAD)?;
-    let read = |at: u64, buf: &mut [u8]| {
-        let mut done = 0;
-        while done < buf.len() {
-            let place = at.checked_add(done as u64).ok_or(debug::Error::NotElf)?;
-            match read_at(&file, place, &mut buf[done..]).map_err(Wrong)? {
-                0 => return Err(debug::Error::NotElf.into()),
-                len => done += len,
-            }
+    read_names(|at, buf| read_all(&file, at, buf)).map_err(|wrong| wrong.0)
+}
+
+/// How the table of names of the program in `file` starts.  That has the checksum of the rest, so
+/// two programs for which it is the same have the same names.
+fn header(file: &File) -> Result<Header, Error> {
+    let mut header = [0; HEADER_LEN];
+    names_range(|at, buf| read_all(file, at, buf))
+        .and_then(|range| read_all(file, range.start, &mut header))
+        .map_err(|wrong| wrong.0)?;
+    Ok(header)
+}
+
+/// The header for the program that the process `pid` crashed in, whose file the kernel has closed.
+/// Only the very file that ran is opened, which its record tells.
+fn crashed_header(pid: u64) -> Result<Header, Error> {
+    let mut text = Vec::new();
+    text.try_reserve_exact(CRASHES_MAX).map_err(|_| libr9::ERR_NOMEM)?;
+    text.resize(CRASHES_MAX, 0);
+    let file = File::open(CRASHES, libr9::OREAD)?;
+    let mut len = 0;
+    while len < text.len() {
+        match read_at(&file, len as u64, &mut text[len..])? {
+            0 => break,
+            more => len += more,
         }
-        Ok(())
+    }
+    let text = str::from_utf8(&text[..len]).map_err(|_| "not text")?;
+    let crash = records(text).flatten().filter(|crash| crash.pid == pid).last();
+    let crash = crash.ok_or("no crash is recorded")?;
+    let path = crash.text.ok_or("no exec started it")?;
+    let check = |stat: OwnedStat| {
+        let (kind, device) = (stat.ty, stat.dev);
+        crash.check_file(Identity { kind, device, path: stat.qid.path, version: stat.qid.version })
     };
-    debug::read_names(read).map_err(|wrong: Wrong| wrong.0)
+    check(libr9::path_stat(path)?)?;
+    let file = File::open(path, libr9::OREAD)?;
+    let header = header(&file)?;
+    check(file.stat()?)?;
+    Ok(header)
+}
+
+/// Read all of `buf` from `at` on, where a program that is whole has that much.
+fn read_all(file: &File, at: u64, buf: &mut [u8]) -> Result<(), Wrong> {
+    let mut done = 0;
+    while done < buf.len() {
+        let place = at.checked_add(done as u64).ok_or(debug::Error::NotElf)?;
+        match read_at(file, place, &mut buf[done..]).map_err(Wrong)? {
+            0 => return Err(debug::Error::NotElf.into()),
+            len => done += len,
+        }
+    }
+    Ok(())
 }
 
 /// Why a program's names can't be had.
@@ -260,9 +307,13 @@ impl Write for Text {
     }
 }
 
-/// The files of a process.
+/// How a table of names starts.
+type Header = [u8; HEADER_LEN];
+
+/// The files of a process, and which names are used for it.
 struct Files {
     pid: u64,
+    header: Option<Header>,
     registers: File,
     memory: File,
     control: File,
@@ -273,6 +324,7 @@ impl Files {
         let open = |name: &str, mode| File::open(&format!("/proc/{pid}/{name}"), mode);
         Ok(Files {
             pid,
+            header: None,
             registers: open("regs", libr9::OREAD)?,
             memory: open_memory(pid)?,
             control: open("ctl", libr9::ORDWR)?,
@@ -334,6 +386,23 @@ impl Process for Files {
             return Err("interrupted".into());
         }
         Ok(())
+    }
+
+    /// The text is that of the program which runs now, whenever it is read.  Whatever is wrong with
+    /// it, the names are not known to be right then.
+    fn is_same_program(&mut self) -> Result<bool, Error> {
+        loop {
+            let text = File::open(&format!("/proc/{}/text", self.pid), libr9::OREAD);
+            let found = match text.and_then(|file| header(&file)) {
+                Err(err) if err == GONE => return Err(err),
+                Err(err) if !err.is_interrupted() => crashed_header(self.pid),
+                found => found,
+            };
+            match found {
+                Err(err) if err.is_interrupted() => {}
+                found => return Ok(found.ok() == self.header),
+            }
+        }
     }
 
     fn is_interrupted(&mut self) -> bool {

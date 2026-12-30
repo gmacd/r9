@@ -258,7 +258,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 - The mount device sends `none` for everybody.
 - `lib/fileserver` keeps the user of each fid and hands it to the tree with each change. `diskfs` stores uid, gid and muid by it. `ramfs` doesn't, and no server checks anything. A wstat may
   change the owner.
-- Once a connection is mounted, no process can read or write it. Before that, whoever opens it can.
+- Once a connection is mounted, or posted for mounts only, no process can read or write it. Before that, whoever opens it can.
 
 ### 7.2 Names
 
@@ -266,7 +266,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 - Three have a meaning: the host's owner, whatever they are called; `none`; and `adm`, who owns `/adm`. The owner can't be called `none` or `adm`.
 - `none` never counts as an owner. A file of `none` is open to what its mode gives to others, and no more.
 - The kernel knows no groups. For its own files the host's owner has the group's rights, as in Plan 9.
-- **One rule for kernel and servers**, that of `intro(5)`: who fits several sets of bits may do what any of them allows. That is different from the table above, which follows Unix.
+- **One rule for kernel and servers**, that of `intro(5)`: who fits several sets of bits may do what any of them allows, and the owner has the group's bits also without being in the group. That is different from the table above, which follows Unix.
 
 ### 7.3 The kernel
 
@@ -317,7 +317,7 @@ T2 makes this table whole, with each file of each device, before its code.
 The kernel writes the name into the attach, and a server believes it. That is right only if no program can write to the connection itself. Three ways:
 
 1. **A post for mounts only.** Who makes the name says so with a bit in its mode. The write of the descriptor puts the bit on the **Chan**, so that it holds for every copy, and fails while somebody reads or writes it. From then on it can be mounted, and can't be read or written. The kernel already does that for a connection that
-   is mounted; this makes it so from the start. `diskfs`, `ramfs`, `wsys` and `acme` post that way. Names that are pipes for other uses stay as they are. It also ends what was tried besides: a server ended by four bytes, or a mount kept waiting by half a message.
+   is mounted; this makes it so from the start. `diskfs`, `ramfs` and `wsys` post that way (done, decision 87); `acme` posts nothing. Names that are pipes for other uses stay as they are. It also ends what was tried besides: a server ended by four bytes, or a mount kept waiting by half a message.
 2. Only the host's owner can open the name, and mounts it for others. Then all work as the host's owner through one mount, and no server can tell users apart.
 3. A proof for each attach, as with `factotum`. That is what a network needs, and much for one machine.
 
@@ -325,7 +325,7 @@ The first is recommended. The server's own end stays with the server. A server o
 
 ### 7.5 Servers
 
-- `lib/fileserver` does the checks, once for all: walk, open, create, remove and wstat by the rules of `intro(5)` and `stat(5)`. The cases are in `permissions.md`. A tree gives the owner, the group and the mode of a file, and answers whether a user is in a group or leads it.
+- `lib/fileserver` does the checks, once for all: walk, open, create, remove and wstat by the rules of `intro(5)` and `stat(5)`. The cases are in `permissions.md`. A tree gives the owner, the group, the mode and the directory of a file. The server has the list of groups and answers who is in one or leads it (done, `Groups` in `lib/fileserver`). The programs have the checks off until T7 and T8, as the kernel attaches everybody as `none` before T5.
 - `diskfs` reads `/adm/users` when it starts, and again when told. Without the file each user leads their own group, as `ramfs` does.
 - `diskfs -a` checks nothing, to mend a file system, and only the host's owner can start it, as the disk is theirs.
 - `ramfs` keeps the owner of each file.
@@ -389,7 +389,7 @@ Tests: a selftest runs as `none` and as a second user, and tries each file of ea
 
 ## 9. Decisions for the user
 
-**Decided on 2026-12-30: all as recommended** (decision 84). The user is called `r9`.
+**Decided on 2026-12-30: all as recommended** (decision 84). The user is called `r9`. For 8 that is `argon2` 0.6.0, pinned.
 
 1. **A user is a name, one for each process, and there is no setuid.** Recommended; it is Plan 9's. The other way is numbers with a table, as in Linux and QNX.
 2. **The person at the machine is the host's owner**, who has all devices, as on a terminal of Plan 9. Recommended for a machine with one person. The other way is an owner apart, `adm`, and a shell with

@@ -61,6 +61,7 @@
 
 use alloc::boxed::Box;
 
+use super::stop::Trace;
 use super::*;
 use crate::arch::{self, FpState, UserContext};
 use crate::dev::{ERR_BADARG, ERR_NOMEM, ERR_PERM};
@@ -393,7 +394,8 @@ enum Next {
 /// restores no frame gives `None`, and the handler is called at the next that does.
 /// Before a note is delivered the process stops, if a debugger wants that, as
 /// [`stop`](super::stop) says, which needs the frame too, and goes on here when it is started.
-/// One that is to go on for one instruction has its return trap after that.
+/// One that is to go on for one instruction has its return trap after that, and for one that is
+/// traced this CPU keeps that its next call is to [stop](super::calls).
 /// From here on, time is the program's, and what is at the top of the kernel stack when the
 /// process next sleeps is its registers.
 /// The caller holds no lock, and nothing on its stack that must be released, as
@@ -402,9 +404,12 @@ pub fn before_user(frame: Option<usize>) {
     if up().is_none() {
         return;
     }
-    let (next, steps) = loop {
-        match with_me(|proc| (next_step(proc, frame.is_some()), proc.stops.steps)) {
-            (Next::Stop, _) => sched(),
+    let (next, steps, traces) = loop {
+        match with_me(|proc| {
+            let next = next_step(proc, frame.is_some());
+            (next, proc.stops.steps, proc.stops.trace == Trace::ToEntry)
+        }) {
+            (Next::Stop, ..) => sched(),
             next => break next,
         }
     };
@@ -413,6 +418,7 @@ pub fn before_user(frame: Option<usize>) {
         (Next::Handle(handler, note), Some(frame)) => enter_handler(frame, handler, &note),
         _ => {}
     }
+    mach().traces.store(traces, Ordering::Relaxed);
     times::leave_kernel();
     if steps {
         arch::step_user();
@@ -432,7 +438,7 @@ fn next_step(proc: &mut Proc, has_frame: bool) -> Next {
         return Next::Stop;
     }
     proc.has_registers = true;
-    proc.stops.passes_note = false;
+    (proc.stops.passes_note, proc.stops.call) = (false, None);
     match proc.notes.as_mut().filter(|notes| notes.is_due()) {
         Some(notes) if notes.handler == 0 => Next::End(notes.take().reason()),
         Some(notes) if has_frame => Next::Handle(notes.handler, notes.take()),

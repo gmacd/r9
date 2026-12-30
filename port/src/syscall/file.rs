@@ -458,11 +458,15 @@ pub(super) fn transfer_len(len: u64) -> usize {
 
 /// A zeroed kernel buffer of `len` bytes for one read or write or one message,
 /// from the heap because the kernel stack has no room for it, or
-/// an error when the heap has none.
+/// an error when the heap has none.  [`Vec::resize`] would clear it a byte at a time.
 pub(crate) fn bounce_buffer(len: usize) -> crate::Result<Vec<u8>> {
-    let mut buf = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len).map_err(|_| crate::dev::ERR_NOMEM)?;
-    buf.resize(len, 0);
+    // SAFETY: there is room for `len` bytes, and all of them are written before they count.
+    unsafe {
+        buf.as_mut_ptr().write_bytes(0, len);
+        buf.set_len(len);
+    }
     Ok(buf)
 }
 

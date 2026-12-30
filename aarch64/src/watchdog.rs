@@ -126,6 +126,13 @@ pub fn allow_feeding() {
     FEEDING_ALLOWED.store(true, Ordering::Relaxed);
 }
 
+/// Keep [`feed`] from working, and return whether it did.  The firmware resets the machine and
+/// switches it off by a countdown of its own in the same register, so to feed it then on another
+/// CPU would undo that.
+pub fn forbid_feeding() -> bool {
+    FEEDING_ALLOWED.swap(false, Ordering::Relaxed)
+}
+
 /// The watchdog device's countdown, once the registers are mapped.
 struct PiCountdown;
 
@@ -206,6 +213,11 @@ mod tests {
         allow_feeding();
         feed();
         assert_eq!(regs.read32(PM_WDOG), wdog_value());
+        assert!(forbid_feeding() && !forbid_feeding());
+        regs.write32(PM_WDOG, 0);
+        feed();
+        assert_eq!(regs.read32(PM_WDOG), 0);
+        allow_feeding();
 
         PiCountdown.start();
         assert_eq!(regs.read32(PM_RSTC), 0x5a00_0020);

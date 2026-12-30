@@ -89,6 +89,7 @@ fn answer(server: &mut Server, request: T) -> Answer {
 impl Pair {
     fn new(blocks: u32) -> Pair {
         let mut server = Server::new(Tree::new(512 << 20).unwrap(), || 0);
+        server.set_checks(false);
         answer(&mut server, T::Version { msize: MSIZE as u32, version: VERSION }).unwrap();
         let attach = T::Attach { fid: ROOT_FID, afid: NOFID, uname: "glenda", aname: "" };
         answer(&mut server, attach).unwrap();
@@ -241,14 +242,16 @@ impl Pair {
         let stat = Stat { name, mode, length, ..Stat::unchanged() };
         let parent = self.fs.parent(node.id);
         let old = parent.and_then(|parent| self.fs.walk(parent, name));
-        let changed = self.fs.wstat(node.id, &stat, self.by());
+        let is_kept = node.is_dir && length == 0;
+        let kept = if is_kept { u64::MAX } else { length };
+        let changed = self.fs.wstat(node.id, &Stat { length: kept, ..stat }, self.by());
         let want = answer(&mut self.server, T::Wstat { fid: node.fid, stat });
         assert_eq!(changed.map_err(String::from), want);
         if changed.is_err() {
             return;
         }
         self.granted[3] += 1;
-        if length != u64::MAX {
+        if kept != u64::MAX {
             self.nodes[index].mtime = self.time;
         }
         if !name.is_empty() && old == Err(ERR_NOENT) {

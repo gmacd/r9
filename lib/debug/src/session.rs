@@ -66,6 +66,9 @@ pub trait Process {
     /// Let some time pass, and fail when the user interrupts that.
     fn pause(&mut self) -> Result<(), Self::Error>;
 
+    /// Whether it still runs the program that the names are of, or did when it crashed.
+    fn is_same_program(&mut self) -> Result<bool, Self::Error>;
+
     /// Whether the user has interrupted the command that is being done.
     fn is_interrupted(&mut self) -> bool;
 }
@@ -180,6 +183,9 @@ impl<'a, P: Process> Session<'a, P> {
         if ["stack", "regs", "mem"].contains(&command) || command == "break" && !rest.is_empty() {
             self.settle()?;
         }
+        if ["stack", "regs", "mem", "break", "delete"].contains(&command) {
+            self.check_names(out)?;
+        }
         match command {
             "" => {}
             "stack" if rest.is_empty() => self.stack(out)?,
@@ -222,6 +228,15 @@ impl<'a, P: Process> Session<'a, P> {
     /// stopped a little before that, and can't be read then.
     fn settle(&mut self) -> Done<(), P> {
         self.process.send("stop").map_err(Failure::Process)
+    }
+
+    /// Forget the names once they may be wrong, as the process has executed another program.
+    fn check_names(&mut self, out: &mut dyn Write) -> Done<(), P> {
+        if self.names.is_some() && !self.process.is_same_program().map_err(Failure::Process)? {
+            self.names = None;
+            writeln!(out, "it may run another program now, so there are no names")?;
+        }
+        Ok(())
     }
 
     fn state(&mut self) -> Done<State, P> {
@@ -378,6 +393,7 @@ impl<'a, P: Process> Session<'a, P> {
     }
 
     fn tell_place(&mut self, reason: &str, out: &mut dyn Write) -> Done<(), P> {
+        self.check_names(out)?;
         let place = Place::new(self.names, self.pc()?);
         Ok(writeln!(out, "{}: {place}", Clean(reason))?)
     }

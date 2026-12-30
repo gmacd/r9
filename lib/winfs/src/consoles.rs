@@ -22,6 +22,7 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -77,6 +78,8 @@ struct Console {
     group: Option<u64>,
     /// The fids of `consctl` that hold it raw.
     raw: Vec<u32>,
+    /// The fids of `consctl` that name a program with something to save, and a process of it.
+    savers: Vec<(u32, u64)>,
     reads: VecDeque<Read>,
     writes: Vec<Write>,
     /// The bytes written since the last frame.
@@ -161,7 +164,8 @@ impl Consoles {
         self.windows.get_mut(&window).ok_or(ERR_GONE)
     }
 
-    /// The `fid` of `cons` or `consctl` is closed: its reads fail, and it holds nothing raw.
+    /// The `fid` of `cons` or `consctl` is closed: its reads fail, it holds nothing raw,
+    /// and names no program.
     pub fn close<M: Memory>(
         &mut self,
         window: u32,
@@ -172,6 +176,7 @@ impl Consoles {
         if let Ok(console) = self.console(window) {
             console.fail_reads(ERR_CLOSED, |read| read.fid == fid, out);
             let _ = console.set_raw(window, fid, false, desk);
+            console.savers.retain(|&(holder, _)| holder != fid);
         }
     }
 
@@ -196,6 +201,19 @@ impl Consoles {
         }
         console.reads.push_back(Read { tag, fid, count, is_noted: false });
         Ok(())
+    }
+
+    /// The number of each window on a line, those made first first, and the process whose note
+    /// group gets its notes, if it has one.  A line more for each program there that saves
+    /// something has a process of that.
+    pub fn group_list(&self) -> String {
+        let mut list = String::new();
+        for (window, console) in &self.windows {
+            let group = console.group.map(|pid| format!(" {pid}")).unwrap_or_default();
+            list += &format!("{window}{group}\n");
+            list.extend(console.savers.iter().map(|(_, pid)| format!("{window} {pid}\n")));
+        }
+        list
     }
 
     /// Print `data`, and return whether the write is to be answered now.
@@ -231,10 +249,18 @@ impl Consoles {
             "rawoff" => console.set_raw(window, fid, false, desk),
             "notegroup" => Err(ERR_NOPID),
             message => {
-                let pid = message.strip_prefix("notegroup ").ok_or(ERR_MESSAGE)?.trim_ascii();
+                let (word, pid) = message.split_once(' ').ok_or(ERR_MESSAGE)?;
+                let pid = pid.trim_ascii();
                 let is_number = pid.bytes().all(|b| b.is_ascii_digit());
-                let pid = pid.parse().ok().filter(|_| is_number);
-                console.group = Some(pid.ok_or(ERR_MESSAGE)?);
+                let pid = pid.parse().ok().filter(|_| is_number).ok_or(ERR_MESSAGE)?;
+                match word {
+                    "notegroup" => console.group = Some(pid),
+                    "saves" => {
+                        console.savers.retain(|&(holder, _)| holder != fid);
+                        console.savers.push((fid, pid));
+                    }
+                    _ => return Err(ERR_MESSAGE),
+                }
                 Ok(())
             }
         }

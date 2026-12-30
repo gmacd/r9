@@ -327,18 +327,23 @@ fn init_fds() -> alloc::sync::Arc<port::fd::FdGroup> {
     ))
 }
 
-/// The message init exits with when a shell asked it to stop.
-const INIT_OK: &str = "init: halt";
+/// The messages init exits with when a shell asked it to stop, and what the kernel does then,
+/// once all is back.  After a halt it stays, for the reset keys.
+const INIT_OK: [(&str, Option<devcons::Leave>); 3] = [
+    ("init: halt", None),
+    ("init: shutdown", Some(devcons::Leave::Off)),
+    ("init: reboot", Some(devcons::Leave::Reset)),
+];
 
 /// Load the `bin/init` entry of the boot archive as a user process with the console as its
 /// descriptors 0, 1 and 2, wait for it to exit, and print the message it exited with.  Its
 /// arguments are `init` and, if the DTB at `dtb_va` has a boot argument `windows`, that one, as
 /// `windows=no`.  The message is the reason the process table keeps for it.  When that is
-/// [`INIT_OK`], the used bytes of the page allocator and of the kernel heap must have returned to
-/// where they began: init ends every other process before it exits so, and one that leaks a page of
+/// one of [`INIT_OK`], the used bytes of the page allocator and of the kernel heap must have
+/// returned to where they began: init ends every other process before it exits so, and one that leaks a page of
 /// its fork, or a reference that keeps a Chan, a descriptor group or a name-space group on the
 /// heap, fails the boot check.  Some may still give back theirs on other CPUs, which is waited
-/// for.  The last line printed says that all is back.  An init that ended in any other way, killed
+/// for.  A line then says that all is back.  An init that ended in any other way, killed
 /// or by a failed check, may leave children and files behind, so then the one line
 /// `init died: <reason>` is all there is.
 fn boot_init(dtb_va: usize) {
@@ -359,12 +364,12 @@ fn boot_init(dtb_va: usize) {
         Ok((_pid, reason)) => reason,
         Err(err) => panic!("init: cannot wait: {err}"),
     };
-    if reason.as_str() != INIT_OK {
+    let Some((_, leave)) = INIT_OK.iter().find(|(ok, _)| *ok == reason.as_str()) else {
         println!("init died: {}", reason.as_str());
         usb::let_all_go();
         usb::stop(usb::End::Idle);
         return;
-    }
+    };
     println!("init: exited: {}", reason.as_str());
     wait_until_all_ended();
     usb::check_all_let_go();
@@ -380,6 +385,9 @@ fn boot_init(dtb_va: usize) {
         "init: heap bytes did not return to {start_heap:#x}"
     );
     println!("init: all memory was given back");
+    if let Some(how) = leave {
+        devcons::leave(*how);
+    }
 }
 
 /// The scheduler self-test's shared state: the buffer the two letter

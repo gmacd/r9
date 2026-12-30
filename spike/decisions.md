@@ -506,7 +506,7 @@ leaves room for only one column loses how the columns shared the width, as each 
 
 Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md` has the choices. All programs have frame pointers, and a table of names
 in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
-call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
+call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided in 76.
 
 Frame pointers were to be looked at again above 3 %. Measured in M17-T1, in instructions under QEMU: `sed` takes 4.2 % more, the command checks as a whole 0.7 %.
 It was looked at, and all functions keep them, also those that call nothing: a crash in such a function then has a sure caller. With records only in
@@ -573,6 +573,18 @@ that is short of memory. So:
 - 4 are kept, `/proc/broken` takes 0 to 8, and one of more than 64 MiB is not kept. During the kernel's own checks at boot the number is 0.
 - `ps` shows them as `Broken`, and they count as processes: `kill name` prints their line too. `broke` prints the lines for all of them.
 
+## 76. Stacks have the file and line of each call, and of nothing else
+
+2026-12-30, M17-T13, decided by the user. Each program and the kernel gets a table with a place for each return address: about 0.63 MB for all programs, 0.19 MB of it in the boot image, and 0.08 MB for the kernel.
+A place for every instruction would take 2.33 MB (`checkpoints/M17-T13-cost.md`). What is given up is the line of a fault that isn't at a call; the function and the distance into it are still shown.
+
+- The place is the line in r9's own code where the compiler has put a function of Rust's library there. A C program has its own files.
+- Where the compiler has put a small function of r9's own into another, the place is that in the outer one, whose name the line has. This was chosen by the agent after the review, and not asked: the place in the inner one was in another file for 41 % of the kernel's calls.
+- Paths are short and from the top of the tree, as `port/src/proc/text.rs:41`, so that a click can find the file (M21).
+- A return address belongs to the call before it, so 4 is taken from it first, as for the names.
+- A program that isn't the one that ran gives no lines, as it gives no names. A panic prints its stack also when the table is damaged.
+- If the tables come out more than a quarter larger than this, the user is asked again.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),
@@ -603,7 +615,10 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - `nologin` on the user's card for now. Passwords are in M20, and only the host's owner sets them.
 - One's own processes may read each other's memory, unless a program closes itself with `private`.
 - The cards that exist are changed once by hand by the user, after a copy. Nobody writes to a card before T9 is ready and that step is written.
-- Argon2id from the crate `argon2`, in `login` and `passwd` only. Before it goes in the user is shown its version, licence, size and what it brings with it.
+- Argon2id from the crate `argon2`, in `login` and `passwd` only. The user has seen the facts and agreed to 0.6.0, pinned to exact versions, when T9 comes. First the RFC's vectors are run on our targets, and the time for one password
+  is measured on the Pi.
+  - It is MIT or Apache-2.0, and so are the 10 crates that it brings: base64ct, blake2, block-buffer, cmov, crypto-common, ctutils, digest, hybrid-array, typenum, and cpufeatures, which is for x86-64 only.
+  - Without its default features it builds without std and without an allocator for all three architectures. It takes about 32 KB in a program on aarch64.
 
 ## 85. The plumber (M21), decided by the user
 
@@ -614,6 +629,26 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - Stacks have file and line: M17-T13 is decided so, and with r9-spike1-4d.
 - The windows' menu gets `Plumb`, and `acme` sends with button 3.
 - M21 starts after M20-T4.
+
+## 86. `halt` waits up to 10 s, for shells and for programs with a window
+
+2026-12-30, S-82 and S-68. The user decided: 10 s, a word after 2 s, a second `halt` ends the wait, and `acme` saves its text. How it is done:
+
+- `init` has the windows deleted by a process of its own, as a window system that hangs must not hold `init`. `wsys` has a new file, `groups`, with a process of the note group of each window.
+- The window of a shell that halts stays until its `sigexit` is done.
+- A second `halt` counts from the moment that the word was said. One that comes in the first 2 s ends the wait then, and so two at nearly the same time have as long as before.
+- The kernel's console isn't on the screen. So the word is in a window too, which takes the second `halt`. At the serial console the first shell takes it, or `init` when that shell is gone.
+- The server of a disk has its own 15 s after that.
+- `spike/halt-check.sh` tries all this, and is in the gate.
+
+## 87. A post for mounts only
+
+2026-12-30, S-85 and the first part of M20-T4. A file in `/srv` that is made with `DMMOUNT` (0x10000000) in its permissions is only for mounts.
+
+- The post claims the Chan for the kernel, which a mount did until now. So there is no moment between them, and it holds for every descriptor of that Chan, that of the server's parent too.
+- Only what could be mounted can be posted there. Otherwise a program could post the console that it shares with others, and nobody could use that any more. A pipe that it shares it can take from the others so, as it could before by a mount.
+- The bit is Plan 9's for a mounted channel, and is in the file's record. `ls -l` doesn't show it.
+- The owner and the mode of a post, and one post for a Chan, are left for the rest of T4.
 
 ## 90. Which programs replace a file whole, and which write in place
 

@@ -769,3 +769,13 @@ fn an_open_of_a_descriptor_marks_only_the_new_one() {
     fdg.close_on_exec();
     assert_eq!((fdg.get(0).is_ok(), fdg.get(1).is_ok()), (true, false));
 }
+
+/// A buffer of any length is all zero, whatever was in its memory before.
+#[test]
+fn a_bounce_buffer_holds_nothing_old() {
+    for len in (0..100).chain([IOUNIT - 1, IOUNIT, IOUNIT + 1]) {
+        drop(std::vec![0xa5_u8; len]);
+        let buf = bounce_buffer(len).unwrap();
+        assert!(buf.len() == len && buf.iter().all(|&byte| byte == 0), "{len} bytes");
+    }
+}

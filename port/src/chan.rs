@@ -59,7 +59,7 @@ pub const NAME_LEN: usize = 256;
 
 /// The error string for a read or write a process asks for on a connection the
 /// kernel has claimed.
-pub const ERR_CLAIMED: &str = "file is a mounted connection";
+pub const ERR_CLAIMED: &str = "connection is only for mounts";
 
 /// The error string for claiming a connection a process is reading or writing.
 pub const ERR_INUSE: &str = "file is in use";

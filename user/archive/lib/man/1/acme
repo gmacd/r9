@@ -125,7 +125,10 @@ wrote to the file, or without a name the newest such file in
 .B $home/acme.dump
 .TP
 .B $home/acme.dump.N.PID
-What wasn't saved when the window was deleted or a note ended the program.
+What wasn't saved when the window was deleted, a note ended the program or the machine was halted.
+If the home has no room it is in
+.BR /tmp ,
+and a halt empties that.
 Nobody removes these files.
 .SH SEE ALSO
 .IR ed (1),

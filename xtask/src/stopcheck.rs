@@ -100,7 +100,7 @@ const CASES: [Case; 8] = [
             "panic: Unhandled synchronous exception from EL1",
             "stack:",
             "    aarch64::swtch::swtch+0x0",
-            "    port::proc::",
+            " perhaps port/src/proc/sched.rs:",
         ],
         is_all: false,
         resets: true,

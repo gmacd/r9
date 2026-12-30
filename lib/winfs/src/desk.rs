@@ -78,8 +78,7 @@ pub(crate) struct Window<P> {
     /// its program has drawn a picture nothing of it is on the screen.
     pub is_popup: bool,
     terminal: Box<Terminal>,
-    /// A program draws, so its pictures are to be seen and not the text.  In a popup it has
-    /// drawn one.
+    /// The program that has the pictures has drawn in one, so they are to be seen and not the text.
     is_drawn: bool,
     pub pictures: P,
     /// The picture that is shown, 0 or 1, and whether `fb` is the other one.
@@ -507,21 +506,22 @@ impl<M: Memory> Desk<M> {
         Ok(())
     }
 
-    /// Give the window `id` other memory, with the picture that is shown.
-    pub fn renew(&mut self, id: u32) -> Result<(), &'static str> {
+    /// Give the window `id` other memory, with the picture that is shown if `is_kept`, and else
+    /// black.
+    pub fn renew(&mut self, id: u32, is_kept: bool) -> Result<(), &'static str> {
         let mut new = self.new_pictures(self.window(id)?.area)?;
         let window = self.window_mut(id)?;
-        window.copy_shown(&mut new, &window.area);
+        if is_kept {
+            window.copy_shown(&mut new, &window.area);
+        }
         (window.pictures, window.shown) = (new, 0);
         Ok(())
     }
 
-    /// Have the pictures of the window `id` be seen, or its text.  Those of a popup are seen from
-    /// the first one that is drawn from now on, or not at all.
-    pub fn set_drawn(&mut self, id: u32, is_drawn: bool) -> Result<(), &'static str> {
-        let window = self.window_mut(id)?;
-        let is_drawn = is_drawn && !window.is_popup;
-        if core::mem::replace(&mut window.is_drawn, is_drawn) != is_drawn {
+    /// Have the text of the window `id` be seen, until something is drawn in its pictures.  Nothing
+    /// of a popup is seen then.
+    pub fn show_text(&mut self, id: u32) -> Result<(), &'static str> {
+        if core::mem::take(&mut self.window_mut(id)?.is_drawn) {
             self.damage_inside(id, None)?;
         }
         Ok(())

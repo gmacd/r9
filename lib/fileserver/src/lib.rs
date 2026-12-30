@@ -3,12 +3,16 @@
 //! connection and one to write to it, and [`Server`] turns one request into its reply.
 //!
 //! One request is answered at a time, in the order they come, so there is
-//! nothing for a Tflush to cancel.  Nobody has to authenticate, and permissions are
-//! kept but not enforced.  What a connection makes or changes is done in the name of the
+//! nothing for a Tflush to cancel.  Nobody has to authenticate: the server believes the name
+//! in an attach.  What a connection makes or changes is done in the name of the
 //! user its attach gave.
 //!
 //! The server keeps these rules, and the tree need not:
 //!
+//! - A request is granted only to a user who has the permission, by [`Groups`]: the owner has the
+//!   bits of all three sets, a member of the group those of two.
+//! - A wstat makes all the changes or none, and a value that is there already is no change.
+//!   The length of a file with [`DMAPPEND`](ninep::DMAPPEND) stays as it is.
 //! - A new file cannot be read or written by those its directory cannot, and a new
 //!   directory has no permission that its directory lacks: see [`new_mode`].
 //! - A file with [`DMEXCL`](ninep::DMEXCL) is open by one fid at a time.
@@ -31,10 +35,12 @@
 
 extern crate alloc;
 
+mod access;
 mod server;
 mod table;
 mod tree;
 
+pub use access::*;
 pub use server::*;
 pub use table::{ERR_NOMEM, Table, reserve_one, shrink, trim};
 pub use tree::{By, ERR_GONE, Id, Tree, new_mode};

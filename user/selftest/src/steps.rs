@@ -103,8 +103,10 @@ fn check_a_program() {
     let commands = "break main\ncont\nstep\nstack\ndelete main\nbreak\ncont\nregs\n";
     let ran = db(&["/boot/bin/test", "a", "=", "a"], commands);
     let started = ["hang: _start+0x0", "break main+0x0", "breakpoint: main+0x0"];
-    let stepped = ["step: main+0x4", "    main+0x4", "    _start+* perhaps", "* ended"];
+    let stepped = ["step: main+0x4", "    main+0x4", "    _start+*", "* ended"];
     expect_lines(&ran, &[&started[..], &stepped].concat());
+    let has_place = ran.output.contains(" perhaps user/libr9/src/lib.rs:");
+    expect(has_place, "db didn't show the line of a call");
     let ran = db(&["/boot/bin/test", "a", "=", "b"], "cont\n");
     expect_lines(&ran, &["hang: _start+0x0", "* ended: false"]);
     let ran = db(&["/boot/bin/test", "a", "=", "a"], "kill\n");
@@ -112,23 +114,23 @@ fn check_a_program() {
 
     let commands = "break main\ncont\ncont\nstack\nkill\n";
     let ran = db(&["/boot/bin/chello", "abort"], commands);
-    let output = &ran.output;
-    let is_told = output.contains("\nbroken ") && output.contains("\n    main+");
-    if !is_told {
-        libr9::eprintln!("{}{}", ran.output, ran.errors);
-    }
-    expect(is_told, "db didn't show a crash");
+    let has = |ran: &Ran, parts: &[&str]| {
+        let has_all = parts.iter().all(|part| ran.output.contains(part));
+        if !has_all {
+            libr9::eprintln!("{}{}", ran.output, ran.errors);
+        }
+        has_all
+    };
+    let parts = ["\nbroken ", "\n    main+", " user/chello/c/chello.c:"];
+    expect(has(&ran, &parts), "db didn't show a crash");
 
     let args = ["/boot/bin/rc", "-c", "exec /boot/bin/chello abort"];
     let ran = db(&args, "break main\ncont\ncont\nmem 10000 1\nstack\nkill\n");
-    let output = &ran.output;
-    let is_told = ["\nbreakpoint: main+0x0\n", "\nbroken ", "\n10000: ", "\n    "]
-        .iter()
-        .all(|line| output.contains(line));
-    if !is_told {
-        libr9::eprintln!("{output}{}", ran.errors);
-    }
-    expect(is_told, "db didn't follow a program into the next");
+    let parts = ["\nbreakpoint: main+0x0\n", "\nit may run another program now", "\nbroken "];
+    let is_told = has(&ran, &parts) && has(&ran, &["\n10000: ", "\n    0x"]);
+    let next = ran.output.split_once("it may run").map_or("", |(_, next)| next);
+    let has_names = next.contains('+') || next.contains(".rs:");
+    expect(is_told && !has_names, "db had the names of the program before an exec");
 }
 
 /// A process that counts by an atomic sequence is stepped over that, from a breakpoint at its

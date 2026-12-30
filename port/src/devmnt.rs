@@ -383,9 +383,7 @@ impl Session {
     /// The session of the connection `conn`, started, or a new one when it has
     /// none.
     fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
-        let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
-        conn.check_readable()?;
-        conn.check_writable()?;
+        let wire = check_connection(conn)?;
         let new = Session::new(conn, wire)?;
         let session = SESSIONS.with(|table| {
             let ours = table.iter().flatten().filter(|entry| entry.conn == Arc::as_ptr(conn));
@@ -852,6 +850,14 @@ impl Drop for Session {
     }
 }
 
+/// How `conn` carries 9P, if it can be mounted: a file that does, open to read and write.
+pub fn check_connection(conn: &Chan) -> crate::Result<&'static dyn Connection> {
+    let wire = dev::connection(conn).ok_or(ERR_BADCONN)?;
+    conn.check_readable()?;
+    conn.check_writable()?;
+    Ok(wire)
+}
+
 /// The reply in `message`.  The text of an error goes to the running process,
 /// and [`ERR_SERVER`] stands for it.  A terminal may show that text, so a `?` is there in place of
 /// each control character.
@@ -939,8 +945,8 @@ const ROOT_NAME: &[u8] = b"#M";
 
 /// A new Chan, not open, for the root of the tree `aname` that the server at the
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
-/// connection share its session.  From the first on, the connection is the
-/// kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
+/// connection share its session.  From the first on, or from a post that is only for mounts, the
+/// connection is the kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
 /// refused before the server is asked.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     let len = ROOT_NAME.len() + aname.len();

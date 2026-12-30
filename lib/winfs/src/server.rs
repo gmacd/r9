@@ -147,13 +147,16 @@ enum Shared {
     Ask(Question),
     /// The number and the label of each hidden window, on a line.
     Hidden,
+    /// The number of each window, on a line, and the process whose note group it has.
+    Groups,
 }
 
-const SHARED: [(Shared, &str); 4] = [
+const SHARED: [(Shared, &str); 5] = [
     (Shared::Ask(Question::Sweep), "sweep"),
     (Shared::Ask(Question::Pick), "pick"),
     (Shared::Ask(Question::Drag), "drag"),
     (Shared::Hidden, "hidden"),
+    (Shared::Groups, "groups"),
 ];
 
 /// A file or directory.
@@ -176,6 +179,7 @@ impl Node {
             Node::Root => (0, QTDIR),
             Node::Shared(Shared::Ask(question)) => (8 + question as u64, 0),
             Node::Shared(Shared::Hidden) => (11, 0),
+            Node::Shared(Shared::Groups) => (12, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
             Node::Window(id) => (u64::from(id) << 4, QTDIR),
@@ -232,7 +236,8 @@ pub struct Server<M: Memory> {
     attaches: u32,
     /// The fid that has each window's `fb` open for writing.
     writers: BTreeMap<u32, u32>,
-    /// The windows whose memory a program may have.
+    /// The windows whose memory a program may have, or that have the picture of one that is
+    /// done, as there was no memory for another.
     given: Vec<u32>,
     flips: Vec<Flip>,
     inputs: Inputs,
@@ -592,11 +597,10 @@ impl<M: Memory> Server<M> {
                 return Err(ERR_INUSE);
             }
             if self.given.contains(&id) || self.desk.window(id)?.pictures.path().is_empty() {
-                self.desk.renew(id)?;
+                self.desk.renew(id, self.writers.contains_key(&id))?;
                 self.given.retain(|&given| given != id);
             }
             self.writers.insert(id, fid);
-            self.desk.set_drawn(id, true)?;
         }
         if let Node::File(id, kind @ (Kind::Text | Kind::Snarf)) = node {
             self.copies.check_room()?;
@@ -627,6 +631,13 @@ impl<M: Memory> Server<M> {
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
     }
 
+    /// Have the window `id` get other memory when a program is to draw there.
+    fn give(&mut self, id: u32) {
+        if !self.given.contains(&id) {
+            self.given.push(id);
+        }
+    }
+
     /// Let go of `fid`, and of its window when it was the last that owned it.
     fn close(&mut self, fid: u32, out: &mut Vec<u8>) -> Result<(), &'static str> {
         let closed = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
@@ -634,7 +645,11 @@ impl<M: Memory> Server<M> {
             && self.writers.get(&id) == Some(&fid)
         {
             self.writers.remove(&id);
-            let _ = self.desk.set_double(id, false).and_then(|()| self.desk.set_drawn(id, false));
+            let _ = self.desk.set_double(id, false).and_then(|()| self.desk.show_text(id));
+            match self.desk.renew(id, false) {
+                Ok(()) => self.given.retain(|&given| given != id),
+                Err(_) => self.give(id),
+            }
         }
         match closed.node {
             _ if closed.mode.is_none() => {}
@@ -706,6 +721,10 @@ impl<M: Memory> Server<M> {
                 data.extend_from_slice(part(&self.desk.hidden_list(), offset, count));
                 return Ok(true);
             }
+            Node::Shared(Shared::Groups) => {
+                data.extend_from_slice(part(&self.consoles.group_list(), offset, count));
+                return Ok(true);
+            }
             Node::Link(Link::Start) => return self.hand.read_start(tag).map(|()| false),
             _ => return self.read_dir(fid, offset, count, data).map(|()| true),
         };
@@ -733,8 +752,8 @@ impl<M: Memory> Server<M> {
             return Ok(true);
         }
         let text = self.text(id, kind)?;
-        if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
-            self.given.push(id);
+        if kind == Kind::Fbmem && !text.is_empty() {
+            self.give(id);
         }
         data.extend_from_slice(part(&text, offset, count));
         Ok(true)
@@ -774,6 +793,9 @@ impl<M: Memory> Server<M> {
             }
             Node::Shared(Shared::Hidden) => {
                 ("hidden".into(), 0o444, self.desk.hidden_list().len() as u64)
+            }
+            Node::Shared(Shared::Groups) => {
+                ("groups".into(), 0o444, self.consoles.group_list().len() as u64)
             }
             Node::Shared(shared) => {
                 let (_, name) =
@@ -1048,7 +1070,9 @@ impl<M: Memory> Server<M> {
     /// of another size, and who draws there has to open the files for that again.
     fn place(&mut self, id: u32, area: Rect, old_area: Option<Rect>) -> Result<(), &'static str> {
         if self.desk.place(id, area, old_area)? {
-            self.given.retain(|&given| given != id);
+            if self.writers.contains_key(&id) {
+                self.given.retain(|&given| given != id);
+            }
             self.inputs.resize(id);
             self.hand.forget_edges(id);
         }
@@ -1161,7 +1185,7 @@ impl Record {
 /// Add the message `reply` to `out`.
 pub(crate) fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
     let start = out.len();
-    out.resize(start + MSIZE, 0);
+    out.extend_from_slice(&[0; MSIZE]);
     let len = reply
         .encode(tag, &mut out[start..])
         .or_else(|name| R::Error { name }.encode(tag, &mut out[start..]));

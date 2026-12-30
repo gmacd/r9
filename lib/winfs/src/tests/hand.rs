@@ -794,6 +794,38 @@ fn the_hidden_windows_are_named() {
     assert_eq!(client.get(all, "hidden").unwrap(), "1 one\n4 one\n5 \n", "two look the same");
 }
 
+#[test]
+fn the_groups_of_the_windows_are_named() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    assert_eq!(client.get(all, "groups").unwrap(), "");
+    let [one, two, three] =
+        ["one", "two", "three"].map(|label| client.attach(&format!("new -l {label}")).unwrap());
+    client.put(three, "consctl", "notegroup 43").unwrap();
+    client.put(one, "consctl", "notegroup 41").unwrap();
+    client.put(two, "wctl", "hide").unwrap();
+    assert_eq!(client.get(all, "groups").unwrap(), "1 41\n2\n3 43\n");
+    client.put(one, "consctl", "notegroup 44").unwrap();
+    let [first, second] = [51, 52].map(|pid| {
+        let fid = client.open(one, "consctl", OWRITE).unwrap();
+        client.write(fid, &format!("saves {pid}")).unwrap();
+        fid
+    });
+    client.put(one, "consctl", "notegroup 41").unwrap();
+    assert_eq!(client.get(all, "groups").unwrap(), "1 41\n1 51\n1 52\n2\n3 43\n");
+    client.write(second, "saves 53").unwrap();
+    client.clunk(first);
+    assert_eq!(client.get(all, "groups").unwrap(), "1 41\n1 53\n2\n3 43\n");
+    client.clunk(second);
+    for message in ["saves", "saves x", "saves -1", "save 1"] {
+        assert!(client.put(one, "consctl", message).is_err());
+    }
+    client.put(one, "consctl", "notegroup 44").unwrap();
+    client.put(three, "wctl", "delete").unwrap();
+    assert_eq!(client.get(all, "groups").unwrap(), "1 44\n2\n");
+    assert!(client.put(all, "groups", "1").is_err());
+}
+
 /// What one round of [`whatever_clients_do_the_mouse_comes_back`] has open.
 #[derive(Default)]
 struct Opened {

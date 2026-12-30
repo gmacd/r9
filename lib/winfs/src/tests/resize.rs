@@ -44,6 +44,7 @@ fn the_files_from_before_are_of_no_use_and_new_ones_are() {
     assert_eq!(client.read(fb).unwrap_err(), RESIZED);
     assert_eq!(client.read(fbctl).unwrap(), "30 50 120 x8r8g8b8 0\n");
     let new = client.open(root, "fb", ORDWR).unwrap();
+    client.write(new, "abcd").unwrap();
     assert_eq!(client.write(fbctl, "flip").unwrap_err(), RESIZED, "it flips for another program");
     assert_eq!(client.open(root, "fb", ORDWR).unwrap_err(), "file in use");
     let fbctl = client.open(root, "fbctl", ORDWR).unwrap();
