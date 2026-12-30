@@ -33,8 +33,14 @@ impl File {
     /// Open the file at `path` to write after what it holds, or make it with the
     /// permissions `perm` when it is not there.
     pub fn append(path: &str, perm: u32) -> Result<File, Error> {
-        match File::open(path, crate::OWRITE) {
-            Err(err) if err.is_not_found() => File::create(path, crate::OWRITE, perm),
+        File::append_with(path, 0, perm)
+    }
+
+    /// [`File::append`] with the bits `mode` too, such as [`OCEXEC`](crate::OCEXEC).
+    pub fn append_with(path: &str, mode: u64, perm: u32) -> Result<File, Error> {
+        let mode = crate::OWRITE | mode;
+        match File::open(path, mode) {
+            Err(err) if err.is_not_found() => File::create(path, mode, perm),
             opened => opened.and_then(|file| {
                 let end = file.stat()?.length;
                 file.seek(end as i64, crate::SEEK_SET)?;
