@@ -212,13 +212,17 @@ fn records() -> Vec<Record> {
     records
 }
 
-/// The record that the lines `text` are, without a path when no exec started the program, or `None` when they are not as they should be.
+/// The record that the lines `text` are, or `None` when they are not as they should be.  Only a
+/// program that an exec started has the lines of its file.
 fn parse(text: &str) -> Option<Record> {
     let mut lines = text.lines();
     let is_exec = text.contains("\ntext ");
     let mut field = |word| lines.next()?.strip_prefix(word)?.strip_prefix(' ');
     let (pid, name) = field("crash")?.split_once(' ')?;
     let (why, path) = (field("why")?, if is_exec { field("text")? } else { "" });
+    if is_exec {
+        field("file")?;
+    }
     let mut chains: Vec<Chain> = Vec::new();
     for line in lines {
         if line == "in note" {

@@ -813,7 +813,10 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
             args,
         };
         let path = [b"/bin/", name].concat();
-        free_replaced(replace_image(loaded, name, &path));
+        let qid = crate::chan::Qid { path: name.len() as u64, version: 0, ty: 0 };
+        let place = crate::chan::Place { dev: crate::dev::ROOT, instance: 0, qid };
+        let edition = Some(crate::proc::text::Edition { place, version: 9 });
+        free_replaced(replace_image(loaded, name, &path, edition));
     };
     is(parent, "parent", b"");
     exec(b"cat", &[b"/bin/cat", b"", b"a b"]);
@@ -828,9 +831,11 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
         (path_for_test(parent), path_for_test(child)),
         (b"/bin/ls".into(), b"/bin/cat".into())
     );
+    let editions = [parent, child].map(|pid| edition_for_test(pid).expect("it has one"));
+    assert_eq!(editions, ["r 0 0x2 9", "r 0 0x3 9"]);
     assert_eq!(kproc("kernel", noop, 0), child + 1);
     is(child + 1, "kernel", b"");
-    assert_eq!(path_for_test(child + 1), b"");
+    assert_eq!((path_for_test(child + 1), edition_for_test(child + 1)), (b"".into(), None));
 
     let slot = |pid| with_table(|table| table.slot_of(pid).expect("it has a slot"));
     let mut old = child;
@@ -843,6 +848,7 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
         wait(old).expect("it ended");
         let new = make();
         assert_eq!((slot(new), path_for_test(new)), (place, b"".into()));
+        assert_eq!(edition_for_test(new), None);
         end_for_test(new);
         wait(new).expect("it ended");
         exec(b"cat", &[]);
@@ -880,7 +886,7 @@ fn an_exec_lets_go_of_shared_memory() {
         argv: 0,
         args: Args::join(&[]),
     };
-    free_replaced(replace_image(loaded, b"new", b""));
+    free_replaced(replace_image(loaded, b"new", b"", None));
     assert_eq!(shared_pages(), 0);
     reset_for_test();
 }

@@ -3,10 +3,11 @@
 use super::notes::{HANDLER, call, dies, go_back, handle, note, noted_call, program_in, start};
 use super::*;
 use crate::arch::{TestFrame, preempt_after};
-use crate::chan::Chan;
+use crate::chan::{Chan, Place, Qid};
 use crate::dev::ERR_BADARG;
 use crate::devproc::ERR_BADCTL;
 use crate::proc::crash::{NCRASH, NFRAME, clear};
+use crate::proc::text::Edition;
 use crate::proc::{DEATH_REASON_LEN, DeathReason, Pid, set_segments_for_test, user_faulted};
 use crate::segment::{Kind, Perms, Segment, Segments};
 use crate::testalloc::with_allocations;
@@ -318,6 +319,9 @@ fn the_longest_records_are_whole() {
     let mut page = UserPage::new(LEN);
     clear();
     let last = STACK / (2 * WORD) - 1;
+    let qid = Qid { path: u64::MAX, version: 0, ty: 0 };
+    let place = Place { dev: crate::dev::MOUNT, instance: u64::MAX, qid };
+    let longest = Edition { place, version: u32::MAX };
     for _ in 0..NCRASH {
         start(&mut page);
         let base = page.as_ptr() as usize;
@@ -325,7 +329,11 @@ fn the_longest_records_are_whole() {
         let stack = Segment::new(Kind::Stack, base, base + LEN, Perms::of(Kind::Stack));
         segments.push(stack).expect("room");
         set_segments_for_test(segments);
-        crate::proc::set_program_for_test(&[b'p'; crate::dev::PATH_MAX], &[b'n'; 28]);
+        crate::proc::set_program_for_test(
+            &[b'p'; crate::dev::PATH_MAX],
+            Some(longest),
+            &[b'n'; 28],
+        );
         for i in 0..last {
             put(&mut page, base + i * 2 * WORD, base + (i + 1) * 2 * WORD, usize::MAX - i);
         }
@@ -336,6 +344,8 @@ fn the_longest_records_are_whole() {
     let ends = format!("at {:#x}\n\n", usize::MAX - (NFRAME - 1));
     assert_eq!(all.matches(&ends).count(), NCRASH);
     assert!(all.ends_with(&ends));
+    let file = "\nfile M 4294967295 0xffffffffffffffff 4294967295\npc 0x";
+    assert_eq!(all.matches(file).count(), NCRASH);
     clear();
 }
 
@@ -346,7 +356,7 @@ fn a_name_cannot_forge_a_line() {
     let mut page = UserPage::new(LEN);
     let me = start_with_stack(&mut page);
     let path = b"/bin/a\nat 0x1\x7f\xff b\xc3\xa9";
-    crate::proc::set_program_for_test(path, b"a b\nwhy\r\xff\xc3\xa9");
+    crate::proc::set_program_for_test(path, None, b"a b\nwhy\r\xff\xc3\xa9");
     fault(&mut frame_at(&mut page, 1, 0), "why");
     let line = "text /bin/a?at 0x1?\u{fffd} b\u{e9}";
     let name = "a b?why?\u{fffd}\u{e9}";

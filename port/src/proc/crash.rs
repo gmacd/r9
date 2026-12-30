@@ -36,7 +36,8 @@ const RECORD_ALIGN: usize = align_of::<usize>();
 /// A program that a fault ended.
 ///
 /// It is written as lines: `crash`, the pid and the name; `why` and the status; `text` and the
-/// path of the program, unless no exec started it; `pc`; `lr`, the link register; and `at` for
+/// path of the program, unless no exec started it; `file` and the [`Edition`](super::text::Edition)
+/// that the exec read there, unless the device can't tell that; `pc`; `lr`, the link register; and `at` for
 /// each return address, the newest first.  If it was in a note handler, `in note` follows, and
 /// then `pc`, `lr` and `at` of what the note interrupted.  An empty line ends it.  A control
 /// character in the name or the path is written as `?`.
@@ -45,7 +46,7 @@ pub struct Crash {
     pid: Pid,
     name: [u8; NAME_LEN],
     reason: DeathReason,
-    path: ProgramPath,
+    program: ProgramFile,
     pc: usize,
     lr: usize,
     /// The program counter and the link register of what a note interrupted.
@@ -63,7 +64,7 @@ impl Crash {
             pid: 0,
             name: [0; NAME_LEN],
             reason: DeathReason::new(),
-            path: ProgramPath::new(),
+            program: ProgramFile::new(),
             pc: 0,
             lr: 0,
             interrupted: None,
@@ -128,8 +129,11 @@ impl fmt::Display for Crash {
         let name = self.name.split(|&byte| byte == 0).next().unwrap_or_default();
         writeln!(f, "crash {} {}", self.pid, Line(name))?;
         writeln!(f, "why {}", self.reason)?;
-        if !self.path.as_bytes().is_empty() {
-            writeln!(f, "text {}", Line(self.path.as_bytes()))?;
+        if !self.program.path().is_empty() {
+            writeln!(f, "text {}", Line(self.program.path()))?;
+        }
+        if let Some(edition) = self.program.edition() {
+            writeln!(f, "file {edition}")?;
         }
         let (own, others) = self.frames[..self.count].split_at(self.own_count);
         write_chain(f, self.pc, self.lr, own)?;
@@ -160,7 +164,7 @@ pub(super) fn record(reason: DeathReason, links: Links) {
     let (stack, interrupted) = with_table(|table| {
         let proc = &table.procs[table.slot_of(me).expect("crash: process has no slot")];
         crash.name = proc.name;
-        crash.path.set(proc.path.as_bytes());
+        crash.program = proc.program;
         let interrupted = proc.notes.as_ref().and_then(|notes| notes.interrupted());
         (Layout::of(proc).stack().copied(), interrupted)
     });

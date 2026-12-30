@@ -5,6 +5,7 @@ const TEXT: &str = "\
 crash 57 my rc
 why fault: data abort at 0x0 pc 0x1a2c4 status 0x6
 text /bin/rc
+file M 3 0x1f 7
 pc 0x1a2c4
 lr 0x1b010
 at 0x1b010
@@ -21,6 +22,24 @@ at 0x40
 
 ";
 
+/// The file of the first of them.
+const RC: Identity = Identity { kind: b'M' as u16, device: 3, path: 0x1f, version: 7 };
+
+#[test]
+fn only_the_file_that_ran_has_the_names() {
+    let all: Vec<_> = records(TEXT).map(Option::unwrap).collect();
+    assert_eq!(all[0].check_file(RC), Ok(()));
+    for there in [
+        Identity { kind: b'r'.into(), ..RC },
+        Identity { device: 4, ..RC },
+        Identity { path: 0x20, ..RC },
+        Identity { version: 8, ..RC },
+    ] {
+        assert_eq!(all[0].check_file(there), Err("not the file that ran, or changed since"));
+    }
+    assert_eq!(all[1].check_file(RC), Err("no telling whether it is the file that ran"));
+}
+
 #[test]
 fn records_have_what_the_kernel_wrote() {
     let all: Vec<_> = records(TEXT).map(Option::unwrap).collect();
@@ -30,6 +49,8 @@ fn records_have_what_the_kernel_wrote() {
     assert_eq!((rc.own.pc, rc.own.lr), (0x1a2c4, 0x1b010));
     assert_eq!(rc.own.returns().collect::<Vec<_>>(), [0x1b010, 0x10a40]);
     assert_eq!(rc.interrupted, None);
+    assert_eq!(rc.file, Some(RC));
+    assert_eq!(other.file, None);
 
     assert_eq!((other.pid, other.name, other.text), (60, "ufault", None));
     assert_eq!((other.own.pc, other.own.lr, other.own.returns().count()), (0x20, 0, 0));
@@ -53,6 +74,12 @@ fn a_wrong_record_is_told_from_the_others() {
         ("why fault", "fault", [false, true]),
         ("text /bin/rc\n", "text /bin/rc\ntext /bin/rc\n", [false, true]),
         ("pc 0x1a2c4\nlr", "lr", [false, true]),
+        ("file M 3 0x1f 7", "file MM 3 0x1f 7", [false, true]),
+        ("file M 3 0x1f 7", "file M 3 0x1f", [false, true]),
+        ("file M 3 0x1f 7", "file M 3 0x1f 7 7", [false, true]),
+        ("file M 3 0x1f 7", "file M 3 1f 7", [false, true]),
+        ("file M 3 0x1f 7", "file M 4294967296 0x1f 7", [false, true]),
+        ("file M 3 0x1f 7", "file M 3 0x1f -7", [false, true]),
         ("at 0x10a40", "at 10a40", [false, true]),
         ("at 0x10a40", "at 0x10000000000000000", [false, true]),
         ("at 0x10a40", "at 0x10a40\nas 0x1", [false, true]),

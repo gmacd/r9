@@ -14,7 +14,7 @@ mod elf;
 pub mod names;
 mod stack;
 
-pub use crash::{Chain, Crash, records};
+pub use crash::{Chain, Crash, Identity, records};
 pub use elf::{Code, names_range};
 pub use names::{Function, Names};
 pub use stack::write_stack;

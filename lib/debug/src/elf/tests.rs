@@ -134,8 +134,9 @@ fn the_search_ends_after_the_most_sections() {
 /// Where the program header of the code is in [`program`], after one of data.
 const CODE: usize = HEADER_LEN + SEGMENT_LEN;
 
-/// A file by hand of two segments, whose code is these instructions at 0x10000: `nop`, `bl`,
-/// `blr x8`, `br x8`, `b`, `ret` and `bl`.  A `bl` that isn't part of it follows.
+/// A file by hand of two segments, whose code is these instructions at 0x10000: `bl`, `nop`,
+/// `blr x8`, `br x8`, `b`, `ret`, one that isn't any but has the last byte of a `bl` in its
+/// middle, and `bl`.  A `bl` that isn't part of it follows.
 fn program() -> Vec<u8> {
     let mut bytes = vec![0; HEADER_LEN + 2 * SEGMENT_LEN];
     bytes[..6].copy_from_slice(MAGIC);
@@ -146,14 +147,15 @@ fn program() -> Vec<u8> {
     let start = bytes.len() as u64;
     bytes[CODE + 8..CODE + 16].copy_from_slice(&start.to_le_bytes());
     bytes[CODE + 16..CODE + 24].copy_from_slice(&0x10000u64.to_le_bytes());
-    bytes[CODE + 32] = 7 * 4;
+    bytes[CODE + 32] = 8 * 4;
     for word in [
-        0xd503_201fu32,
-        0x9400_0001,
+        0x9400_0001u32,
+        0xd503_201f,
         0xd63f_0100,
         0xd61f_0100,
         0x1400_0001,
         0xd65f_03c0,
+        0x0000_9400,
         0x97ff_ffff,
         0x9400_0001,
     ] {
@@ -178,10 +180,10 @@ fn a_return_address_follows_a_call() {
     let follow: Vec<u64> = (0..=u64::from(u16::MAX) * 2)
         .filter(|&address| code.follows_call(address, reader(&bytes)))
         .collect();
-    assert_eq!(follow, [0x10008, 0x1000c, 0x1001c]);
+    assert_eq!(follow, [0x10004, 0x1000c, 0x10020]);
     assert!(!code.follows_call(u64::MAX, reader(&bytes)));
     assert!(!code.follows_call(u64::MAX - 3, reader(&bytes)));
-    assert!(!code.follows_call(0x1001c, reader(&bytes[..bytes.len() - 5])));
+    assert!(!code.follows_call(0x10020, reader(&bytes[..bytes.len() - 5])));
 }
 
 #[test]

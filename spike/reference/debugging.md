@@ -304,6 +304,7 @@ reason from `note` instead, and must take the note away; with ours a breakpoint 
 crash 57 rc
 why fault: data abort at 0x0 pc 0x1a2c4 status 0x6
 text /bin/rc
+file M 3 0x1f 7
 pc 0x1a2c4
 lr 0x1b010
 at 0x1b010
@@ -314,9 +315,16 @@ As built in T3: the oldest crash comes first. `text` is the path that the exec u
 started, such as init, has no `text` line. For a script the first line has the script's name and `text` its interpreter. C's `abort` ends with the status
 `panic` too, where it had `abort` before.
 
-As built in T4: `stack` looks each name up in the file at `text`, in its own name space. That can be another file than the one that ran. The kernel keeps nothing to tell them
-apart, but in the right file each return address comes after a `bl` or `blr`, which `stack` checks. An address that doesn't is printed as a number, and a line says that the
-file has changed or the stack is damaged. About every tenth instruction is a call, so a crash with only one or two return addresses in changed code can still get wrong names unnoticed.
+As built in T4: the line `file` says which file ran, by the type and number of its device and its qid's path and version, each as the file's `stat` has it. The kernel takes the version
+before the exec reads anything. A device that has no version, or a server that gives 0, has no such line. `stack` prints names only if the file at `text`, in its own name space, has the
+same four now, and reads no other file. So one that waits, as `/dev/cons` bound there, is not even opened. What this can't tell:
+
+- A server that gives a path to a new file again, or changes a file without a new version. `ramfs` and `diskfs` do neither, short of 2^32 changes or uses of an inode.
+- A file that is the same but seems another: written again with the same bytes, or reached by another mount, as after a restart of its server. Then there are only addresses.
+- A server that no longer answers: the `stat` waits as the `open` would, until ^C.
+
+A return address that doesn't come after a `bl` or `blr` in the right file means a damaged stack. It is printed as a number, and a line says so. About every tenth instruction is a call, so
+a wrong address can pass for a right one. `perhaps` is left out when x30 leads into the function of the pc; a direct recursion that faults on its way in is so shown one level short.
 
 ### The messages of `ctl`
 

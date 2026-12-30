@@ -345,6 +345,45 @@ fn a_server_without_versions_shares_no_text() {
     }
 }
 
+/// A process keeps which file it runs, and the version that this had before it was read: as the
+/// stat of the file has them until it changes, during the exec or after it.
+#[test]
+fn a_process_keeps_which_file_it_runs() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let versions = serve_versions(conn, |versions, reads| {
+            if reads == ALL_READS + 1 {
+                versions.version.set(Some(8));
+            }
+        });
+        let there = || {
+            let ns = crate::proc::current_ns();
+            let chan = crate::namespace::lookup(&ns, b"/bin/f1", true).expect("it is there");
+            let mut record = [0; 200];
+            let len = crate::dev::stat(&chan, &mut record).expect("a record");
+            let stat = ninep::Stat::decode(&record[..len]).expect("a record");
+            let (letter, qid) = (char::from(stat.ty as u8), stat.qid);
+            Some(std::format!("{letter} {} {:#x} {}", stat.dev, qid.path, qid.version))
+        };
+        versions.version.set(Some(7));
+        let (first, ..) = exec_in_child(page, b"/bin/f1");
+        let edition = crate::proc::edition_for_test(first);
+        assert!(edition.as_ref().is_some_and(|text| text.starts_with("M ")), "{edition:?}");
+        assert_eq!(edition, there());
+        crate::proc::end_for_test(first);
+
+        let (second, ..) = exec_in_child(page, b"/bin/f1");
+        assert_eq!(crate::proc::edition_for_test(second), edition);
+        assert_ne!(there(), edition);
+        crate::proc::end_for_test(second);
+
+        versions.version.set(None);
+        let (third, ..) = exec_in_child(page, b"/bin/f1");
+        assert_eq!(crate::proc::edition_for_test(third), None);
+        crate::proc::end_for_test(third);
+    });
+}
+
 /// A file that changes while the data for a text that was there is read is read again from
 /// the start, and the program that runs is the new one, all of it.
 #[test]

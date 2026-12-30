@@ -13,12 +13,12 @@ const NAME_MAX: usize = 256;
 ///
 /// A return address is looked up as that of the call before it, since a call that never returns
 /// can be the last instruction of its function.  The link register is shown as `perhaps`, unless
-/// it is the first return address or 0.  What a note interrupted comes after its handler.
+/// it is the first return address or 0, or leads into the function that crashed, as it does once
+/// that has called something.  What a note interrupted comes after its handler.
 ///
-/// `names` are those of the program's file, or why there are none, and `follows_call` says
-/// whether an address in that file comes after a call.  A return address that doesn't is no such
-/// address there: it is written as a number, as one without a name is, and a line says that the
-/// file is another one than ran, or the stack is damaged.
+/// `names` are those of the file that ran, or why there are none, and `follows_call` says
+/// whether an address in that file comes after a call.  A return address that doesn't is none: it
+/// is written as a number, as one without a name is, and a line says that the stack is damaged.
 pub fn write_stack(
     out: &mut impl Write,
     crash: &Crash,
@@ -26,19 +26,16 @@ pub fn write_stack(
     mut follows_call: impl FnMut(u64) -> bool,
 ) -> fmt::Result {
     writeln!(out, "{} {}: {}", crash.pid, Clean(crash.name), Clean(crash.why))?;
-    let path = Clean(crash.text.unwrap_or("its file"));
     let names = match names {
         Ok(names) => {
             let interrupted = crash.interrupted.iter().flat_map(Chain::returns);
             if !crash.own.returns().chain(interrupted).all(&mut follows_call) {
-                writeln!(
-                    out,
-                    "    names may be wrong: {path} has changed, or the stack is damaged"
-                )?;
+                writeln!(out, "    the stack is damaged: a return address follows no call")?;
             }
             Some(names)
         }
         Err(why) => {
+            let path = Clean(crash.text.unwrap_or("its file"));
             writeln!(out, "    no names: {path}: {}", Clean(why))?;
             None
         }
@@ -62,10 +59,18 @@ struct Lines<'a, W, F> {
 impl<W: Write, F: FnMut(u64) -> bool> Lines<'_, W, F> {
     fn chain(&mut self, chain: &Chain) -> fmt::Result {
         self.line(chain.pc, Some(chain.pc), "")?;
-        if chain.lr != 0 && chain.returns().next() != Some(chain.lr) {
+        let is_told = chain.returns().next() == Some(chain.lr) || self.is_in_one(chain);
+        if chain.lr != 0 && !is_told {
             self.returned_to(chain.lr, " perhaps")?;
         }
         chain.returns().try_for_each(|address| self.returned_to(address, ""))
+    }
+
+    /// Whether the link register leads into the function that the pc is in.
+    fn is_in_one(&self, chain: &Chain) -> bool {
+        let find = |address| self.names?.find(address);
+        let caller = chain.lr.checked_sub(CALL_LEN).and_then(find);
+        caller.is_some() && caller == find(chain.pc)
     }
 
     /// Write the line of a return address.

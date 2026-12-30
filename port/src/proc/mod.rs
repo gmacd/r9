@@ -113,7 +113,7 @@ pub use exec::{
 pub use exit::{check_interrupted, kill, user_died, user_faulted, wait};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
-pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramPath, args, info, pids};
+pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 
 include!("../../../lib/syscalls.rs");
@@ -271,7 +271,7 @@ pub(crate) struct Proc {
     /// The arguments of that exec.
     args: Args,
     /// The file of the program that exec loaded, which for a script is its interpreter.
-    path: ProgramPath,
+    program: ProgramFile,
     pub(crate) state: State,
     /// The CPU that is on its stack, or still has its context to save or its address space
     /// loaded.  The scheduler sets this as it picks the process and clears it after the
@@ -382,7 +382,7 @@ impl Proc {
             pid: 0,
             name: [0; NAME_LEN],
             args: Args::new(),
-            path: ProgramPath::new(),
+            program: ProgramFile::new(),
             state: State::Free,
             cpu: None,
             place: sched::Place::Fresh,
@@ -752,11 +752,11 @@ pub(crate) fn uproc(
     uproc_loaded(name, loaded, fdg)
 }
 
-/// Have the running process run the program `path` and be called `name`.
+/// Have the running process run the program `path`, which held `edition`, and be called `name`.
 #[cfg(test)]
-pub(crate) fn set_program_for_test(path: &[u8], name: &[u8]) {
+pub(crate) fn set_program_for_test(path: &[u8], edition: Option<text::Edition>, name: &[u8]) {
     let set = |proc: &mut Proc| {
-        proc.path.set(path);
+        proc.program.set(path, edition);
         proc.name = [0; NAME_LEN];
         proc.name[..name.len()].copy_from_slice(name);
         Ok(())
@@ -767,7 +767,14 @@ pub(crate) fn set_program_for_test(path: &[u8], name: &[u8]) {
 /// The program that the process `pid` runs.
 #[cfg(test)]
 pub(crate) fn path_for_test(pid: Pid) -> std::vec::Vec<u8> {
-    info::with_live(pid, |proc| Ok(proc.path.as_bytes().to_vec())).expect("it lives")
+    info::with_live(pid, |proc| Ok(proc.program.path().to_vec())).expect("it lives")
+}
+
+/// What the file of that program held, as a record of a crash has it.
+#[cfg(test)]
+pub(crate) fn edition_for_test(pid: Pid) -> Option<std::string::String> {
+    let edition = info::with_live(pid, |proc| Ok(proc.program.edition())).expect("it lives");
+    edition.map(|edition| std::string::ToString::to_string(&edition))
 }
 
 /// The segments of the running process.

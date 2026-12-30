@@ -27,6 +27,17 @@ const ERR_MANYARGS: &str = "too many arguments";
 /// The name of a script's interpreter, and the argument for it when there is one.
 type Interpreter<'a> = (&'a [u8], Option<&'a [u8]>);
 
+/// What an exec has when nothing can fail any more.
+struct Ready {
+    loaded: crate::proc::Loaded,
+    /// The file that the exec named, whose name the process gets.
+    chan: Arc<Chan>,
+    /// The file of the program, which for a script is another one, and what it held before it
+    /// was read.
+    program: Arc<Chan>,
+    edition: Option<Edition>,
+}
+
 /// The file an exec loads, read through its device, and its first bytes, which
 /// tell a script from a program.  The Chan is the exec's own: no open with
 /// [`OEXEC`] gives one that is shared.
@@ -144,7 +155,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
         Err(ERR_CHANGED) => load(false),
         loaded => loaded,
     };
-    let (loaded, chan, program) = match loaded {
+    let Ready { loaded, chan, program, edition } = match loaded {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
     };
@@ -158,7 +169,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     };
     fdg.close_on_exec();
     drop(fdg);
-    let old = crate::proc::replace_image(loaded, name, program.name());
+    let old = crate::proc::replace_image(loaded, name, program.name(), edition);
     drop((chan, program));
     crate::proc::free_replaced(old);
     crate::arch::aspace_switch(aspace);
@@ -172,24 +183,18 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
 }
 
 /// Load the file the path at `path`, a pointer, and `len` its byte length names, or
-/// its interpreter, and give the Chans of the file and of the program with what was loaded.
+/// its interpreter.
 /// Its text is shared with others only when `shares` says so: a load that took one and fails with
 /// [`ERR_CHANGED`] is made again without.
 #[inline(never)]
-fn load_path(
-    path: u64,
-    len: u64,
-    argv: u64,
-    argc: usize,
-    shares: bool,
-) -> crate::Result<(crate::proc::Loaded, Arc<Chan>, Arc<Chan>)> {
+fn load_path(path: u64, len: u64, argv: u64, argc: usize, shares: bool) -> crate::Result<Ready> {
     let mut raw = [0u8; PATH_MAX];
     let path = copy_path(path, len, &mut raw)?;
     let file = Program::open(path)?;
-    let (loaded, program) = match file.interpreter()? {
+    let (loaded, program, edition) = match file.interpreter()? {
         None => {
             let none = core::iter::empty();
-            (load_exec(&file, none, argv, argc, shares)?, Arc::clone(&file.chan))
+            (load_exec(&file, none, argv, argc, shares)?, Arc::clone(&file.chan), file.edition)
         }
         Some((name, arg)) => {
             let interpreter = Program::open(name)?;
@@ -198,10 +203,10 @@ fn load_path(
             }
             let first = [Some(name), arg, Some(path)].into_iter().flatten();
             let loaded = load_exec(&interpreter, first, argv, argc, shares)?;
-            (loaded, Arc::clone(&interpreter.chan))
+            (loaded, Arc::clone(&interpreter.chan), interpreter.edition)
         }
     };
-    Ok((loaded, Arc::clone(&file.chan), program))
+    Ok(Ready { loaded, chan: Arc::clone(&file.chan), program, edition })
 }
 
 /// Build a new address space from `file` and the arguments: `first`, in place of the

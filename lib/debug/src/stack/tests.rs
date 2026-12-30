@@ -63,6 +63,13 @@ fn the_link_register_is_perhaps_a_caller() {
     assert_eq!(show("0x0"), "    never+0x10\n");
     assert_eq!(show("0x110"), "    start+0x10 perhaps\n    never+0x10\n");
     assert_eq!(show("0x500"), "    0x500 perhaps\n    never+0x10\n");
+    assert_eq!(show("0x300"), "    never+0x100 perhaps\n    never+0x10\n");
+    for own in ["0x304", "0x3a0", "0x400"] {
+        assert_eq!(show(own), "    never+0x10\n", "{own}");
+    }
+    assert_eq!(show("0x404"), "    0x404 perhaps\n    never+0x10\n");
+    let lost = written("crash 7 p\nwhy x\npc 0x0\nlr 0x500\nat 0x210", Ok(&functions()), |_| true);
+    assert_eq!(lost, "7 p: x\n    0x0\n    0x500 perhaps\n    never+0x10\n");
     let alone = written("crash 7 p\nwhy x\npc 0x304\nlr 0x110", Ok(&functions()), |_| true);
     assert_eq!(alone, "7 p: x\n    deep+0x4\n    start+0x10 perhaps\n");
 }
@@ -77,14 +84,14 @@ fn what_a_note_interrupted_is_apart() {
 }
 
 #[test]
-fn a_changed_program_is_noticed() {
+fn a_damaged_stack_is_noticed() {
     let text = "crash 7 p\nwhy x\ntext /bin/p\npc 0x304\nlr 0x210\nat 0x210\nat 0x110";
-    let want = "7 p: x\n    names may be wrong: /bin/p has changed, or the stack is damaged\n    \
+    let want = "7 p: x\n    the stack is damaged: a return address follows no call\n    \
                 deep+0x4\n    never+0x10\n    0x110\n";
     assert_eq!(written(text, Ok(&functions()), |at| at != 0x110), want);
     let note = "crash 7 p\nwhy x\npc 0x304\nlr 0x0\nin note\npc 0x204\nlr 0x0\nat 0x110";
     let said = written(note, Ok(&functions()), |_| false);
-    assert!(said.contains("\n    names may be wrong: its file has"), "{said}");
+    assert!(said.contains("\n    the stack is damaged: "), "{said}");
     let old = "crash 7 p\nwhy x\npc 0x304\nlr 0x500\nat 0x210";
     let said = written(old, Ok(&functions()), |at| at == 0x210);
     assert_eq!(said, "7 p: x\n    deep+0x4\n    0x500 perhaps\n    never+0x10\n");

@@ -4,6 +4,7 @@
 //! A process that has ended is not there, whether its parent has collected it
 //! or not.
 
+use super::text::Edition;
 use super::*;
 use crate::dev::PATH_MAX;
 
@@ -57,32 +58,39 @@ impl Args {
     }
 }
 
-/// The path of the program that a process runs, as its exec found it, or nothing for a process
-/// that came from no exec.
+/// The file of the program that a process runs: its path, as its exec found it, and what it held
+/// then.  There is neither for a process that came from no exec.
 #[derive(Clone, Copy)]
-pub struct ProgramPath {
+pub struct ProgramFile {
     bytes: [u8; PATH_MAX],
     len: usize,
+    edition: Option<Edition>,
 }
 
-impl ProgramPath {
-    /// No path.
-    pub const fn new() -> ProgramPath {
-        ProgramPath { bytes: [0; PATH_MAX], len: 0 }
+impl ProgramFile {
+    /// No file.
+    pub const fn new() -> ProgramFile {
+        ProgramFile { bytes: [0; PATH_MAX], len: 0, edition: None }
     }
 
-    /// Make this `path`, which is the name of a Chan and so is no longer than [`PATH_MAX`].
-    pub fn set(&mut self, path: &[u8]) {
+    /// Make this the file at `path`, which is the name of a Chan and so is no longer than
+    /// [`PATH_MAX`].  It held `edition` before the exec read it, if its device can tell.
+    pub fn set(&mut self, path: &[u8], edition: Option<Edition>) {
+        self.edition = edition;
         self.len = path.len().min(PATH_MAX);
         self.bytes[..self.len].copy_from_slice(&path[..self.len]);
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
+    pub fn path(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+
+    pub fn edition(&self) -> Option<Edition> {
+        self.edition
     }
 }
 
-impl Default for ProgramPath {
+impl Default for ProgramFile {
     fn default() -> Self {
         Self::new()
     }

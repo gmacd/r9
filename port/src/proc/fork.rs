@@ -25,7 +25,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
-        proc.path = ProgramPath::new();
+        proc.program = ProgramFile::new();
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
@@ -86,7 +86,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
-        proc.path = ProgramPath::new();
+        proc.program = ProgramFile::new();
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
         proc.user_entry = Some(UserEntry {
@@ -267,7 +267,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             None => return Err("rfork: out of kernel stacks"),
         };
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        let (name, args, path) = (parent.name, parent.args, parent.path);
+        let (name, args, program) = (parent.name, parent.args, parent.program);
         let mut note_group = parent.note_group;
         if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
             child.inherit(parent);
@@ -282,7 +282,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.pid = pid;
         proc.name = name;
         proc.args = args;
-        proc.path = path;
+        proc.program = program;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;
