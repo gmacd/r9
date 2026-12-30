@@ -152,7 +152,9 @@ fn month(text: &str) -> Option<u32> {
     }
     let is_it = |name: &str| {
         let is_short = name[..3].eq_ignore_ascii_case(text);
-        is_short || name.eq_ignore_ascii_case(text) || name == "September" && text == "sept"
+        is_short
+            || name.eq_ignore_ascii_case(text)
+            || name == "September" && text.eq_ignore_ascii_case("sept")
     };
     MONTHS.iter().position(|name| is_it(name)).map(|at| at as u32 + 1)
 }

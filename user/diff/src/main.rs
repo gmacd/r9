@@ -17,7 +17,7 @@
 
 extern crate alloc;
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, rc::Rc, string::String, vec::Vec};
 
 use libr9::{Dir, Error, Input, Output, path_stat};
 use tools::diff::{self, Form, Options, Printer};
@@ -29,7 +29,8 @@ extern "C" fn main() {
         .unwrap_or_else(|| libr9::usage("diff [-abcefmnruw] file1 ... file2"));
     let Some((last, others)) = names.split_last() else { return };
     options.has_header |= others.len() == 1 && is_dir(others[0]) && is_dir(last);
-    let mut comparison = Comparison { options, out: Output::stdout(), is_different: false };
+    let mut comparison =
+        Comparison { options, out: Output::stdout(), is_different: false, stdin: None };
     for name in others {
         comparison.operands([name, last]);
     }
@@ -52,6 +53,8 @@ struct Comparison {
     options: Options,
     out: Output,
     is_different: bool,
+    /// What standard input gave.
+    stdin: Option<Rc<Vec<u8>>>,
 }
 
 impl Comparison {
@@ -99,7 +102,7 @@ impl Comparison {
 
     /// Compare two files.
     fn files(&mut self, names: [&str; 2]) {
-        let [Some(a), Some(b)] = names.map(contents) else { return };
+        let [Some(a), Some(b)] = names.map(|name| self.contents(name)) else { return };
         if a == b {
             return;
         }
@@ -109,6 +112,27 @@ impl Comparison {
         } else if let Err(err) = self.texts(names, [&a, &b]) {
             libr9::report(names[0], err);
         }
+    }
+
+    /// All that is in the file `name`.  Standard input is read once and kept.  An error is reported.
+    fn contents(&mut self, name: &str) -> Option<Rc<Vec<u8>>> {
+        if name == "-"
+            && let Some(bytes) = &self.stdin
+        {
+            return Some(Rc::clone(bytes));
+        }
+        let read = || {
+            let (mut input, mut bytes) = (Input::open_or_stdin(name)?, Vec::new());
+            while let Some(block) = input.block()? {
+                tools::append(&mut bytes, block)?;
+            }
+            Ok(Rc::new(bytes))
+        };
+        let bytes = read().inspect_err(|&err| libr9::report(name, err)).ok()?;
+        if name == "-" {
+            self.stdin = Some(Rc::clone(&bytes));
+        }
+        Some(bytes)
     }
 
     fn texts(&mut self, names: [&str; 2], [a, b]: [&[u8]; 2]) -> Result<(), Error> {
@@ -139,16 +163,4 @@ fn entries(path: &str) -> Option<Vec<(String, bool)>> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|a, b| a.0 == b.0);
     Some(entries)
-}
-
-/// All that is in the file `name`.  An error is reported.
-fn contents(name: &str) -> Option<Vec<u8>> {
-    let read = || {
-        let (mut input, mut bytes) = (Input::open_or_stdin(name)?, Vec::new());
-        while let Some(block) = input.block()? {
-            tools::append(&mut bytes, block)?;
-        }
-        Ok(bytes)
-    };
-    read().inspect_err(|&err| libr9::report(name, err)).ok()
 }

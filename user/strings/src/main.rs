@@ -42,9 +42,13 @@ fn print(input: &mut Input, least: usize, out: &mut Output) -> Result<(), Error>
     let mut write = |at: u64, text: &str, is_longer: bool| {
         writeln!(out, "{at:8}: {text}{}", if is_longer { "..." } else { "" });
     };
-    while let Some(block) = input.block()? {
-        strings.push(block, &mut write)?;
-    }
+    let end = loop {
+        match input.block() {
+            Ok(Some(block)) => strings.push(block, &mut write)?,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        }
+    };
     strings.finish(&mut write);
-    Ok(())
+    end
 }

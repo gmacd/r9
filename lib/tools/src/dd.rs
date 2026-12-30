@@ -137,7 +137,8 @@ impl<'a> Options<'a> {
         if options.record == 0 {
             options.records = Records::Kept;
         }
-        options.is_whole = block.is_some() && options.records == Records::Kept;
+        let is_converted = options.is_lower || options.is_upper || options.is_swapping;
+        options.is_whole = block.is_some() && options.records == Records::Kept && !is_converted;
         if input_blocks > 0 {
             options.input_start = place(input_blocks, options.input_block, "-iseek")?;
         }

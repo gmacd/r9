@@ -125,6 +125,11 @@ impl File {
         self.stat().is_ok_and(|stat| is_right(stat.ty) && stat.name == "cons")
     }
 
+    /// Whether the file is an end of a pipe, on which a seek does nothing.
+    pub fn is_pipe(&self) -> bool {
+        self.stat().is_ok_and(|stat| stat.ty == u16::from(b'|'))
+    }
+
     /// Whether the file is `/dev/null`.
     pub fn is_null(&self) -> bool {
         self.stat().is_ok_and(|stat| stat.ty == u16::from(b'c') && stat.name == "null")

@@ -202,9 +202,10 @@ fn numbered(files: [&[&[u8]]; 2], blanks: Blanks) -> Result<[Vec<Option<u32>>; 2
 /// What of a line is compared.
 fn key(line: &[u8], blanks: Blanks) -> Cow<'_, [u8]> {
     let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let is_space = |byte: &u8| byte.is_ascii_whitespace() || *byte == b'\x0b';
     match blanks {
-        Blanks::Ignored if line.iter().any(u8::is_ascii_whitespace) => {
-            line.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect()
+        Blanks::Ignored if line.iter().any(is_space) => {
+            line.iter().copied().filter(|byte| !is_space(byte)).collect()
         }
         Blanks::Squeezed if line.iter().any(is_blank) => {
             let len = line.iter().rposition(|byte| !is_blank(byte)).map_or(0, |last| last + 1);

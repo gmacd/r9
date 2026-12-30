@@ -134,6 +134,15 @@ impl Options {
     }
 }
 
+/// Takes what is not printed, of a line whose last rune still counts.
+struct Nowhere;
+
+impl Write for Nowhere {
+    fn write_str(&mut self, _text: &str) -> fmt::Result {
+        Ok(())
+    }
+}
+
 /// Prints the dump of one file.
 pub struct Dump<'a> {
     options: &'a Options,
@@ -192,14 +201,13 @@ impl<'a> Dump<'a> {
         let len = self.len.min(GROUP);
         let mut bytes = [0; GROUP + MOST_AFTER];
         bytes[..self.len].copy_from_slice(&self.held[..self.len]);
-        let mut shown = 0;
         let group: [u8; GROUP] = core::array::from_fn(|at| bytes[at]);
         let is_same = len == GROUP && self.options.is_short && self.last == Some(group);
-        if !is_same {
-            shown = self.lines(&mut bytes, len, out)?;
-        } else if !self.is_pausing {
+        if is_same && !self.is_pausing {
             out.write_str("*\n")?;
         }
+        let mut nowhere = Nowhere;
+        let shown = self.lines(&mut bytes, len, if is_same { &mut nowhere } else { out })?;
         self.is_pausing = is_same;
         self.last = Some(group);
         self.shown = shown;

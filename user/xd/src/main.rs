@@ -40,7 +40,12 @@ extern "C" fn main() {
 fn print(input: &mut Input, options: &Options, out: &mut Output) -> Result<(), Error> {
     let mut dump = Dump::new(options);
     let mut text = String::new();
-    while let Some(block) = input.block()? {
+    let end = loop {
+        let block = match input.block() {
+            Ok(Some(block)) => block,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        };
         for piece in block.chunks(LINE) {
             let _ = dump.push(piece, &mut text);
             out.write(text.as_bytes());
@@ -49,8 +54,8 @@ fn print(input: &mut Input, options: &Options, out: &mut Output) -> Result<(), E
                 out.flush();
             }
         }
-    }
+    };
     let _ = dump.finish(&mut text);
     out.write(text.as_bytes());
-    Ok(())
+    end
 }

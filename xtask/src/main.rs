@@ -1511,6 +1511,7 @@ impl TestStep {
         runs.push((strings(&["--package", "sam"]), vec![]));
         runs.push((strings(&["--package", "acme"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
+        runs.push((strings(&["--package", "tools"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));

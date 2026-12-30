@@ -60,7 +60,7 @@ fn print(file: &File, options: &Options) -> Result<(), Error> {
 /// is known.
 fn read_end(file: &File, options: &Options) -> Result<Keep, Error> {
     let first = file.seek(0, libr9::SEEK_CUR).unwrap_or(0);
-    let len = file.stat().map_or(0, |stat| stat.length);
+    let len = if file.is_pipe() { 0 } else { file.stat().map_or(0, |stat| stat.length) };
     let mut span = SPAN;
     if options.unit == Unit::Bytes {
         span = span.max(options.count);
@@ -80,11 +80,12 @@ fn read_end(file: &File, options: &Options) -> Result<Keep, Error> {
     }
 }
 
-/// Print what is added to `file`, for ever, or all of it when it has become shorter.  A pipe that
-/// has ended gets no more.
+/// Print what is added to `file`, for ever, or all of it when it has become shorter.  A length of 0 says
+/// nothing, as many devices give it.  A pipe that has ended gets no more.
 fn follow(file: &File, out: &mut Output) -> Result<(), Error> {
-    while let Ok(at) = file.seek(0, libr9::SEEK_CUR) {
-        if file.stat()?.length < at {
+    while !file.is_pipe() {
+        let at = file.seek(0, libr9::SEEK_CUR)?;
+        if (1..at).contains(&file.stat()?.length) {
             file.seek(0, libr9::SEEK_SET)?;
         }
         each_block(file, |block| {

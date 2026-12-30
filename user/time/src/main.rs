@@ -23,7 +23,7 @@ extern "C" fn main() {
     let args: Vec<&str> = libr9::args().skip(1).collect();
     let Some((&command, rest)) = args.split_first() else { libr9::usage("time command [arg ...]") };
     let start = libr9::nsec();
-    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+    let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
         Ok(Forked::Child) => {
             if command.contains('/') {
                 libr9::exec(command, rest);
@@ -32,11 +32,11 @@ extern "C" fn main() {
             }
             libr9::fail(command, libr9::last_error())
         }
-        Ok(Forked::Parent(_)) => {}
+        Ok(Forked::Parent(pid)) => pid,
         Err(err) => libr9::fail("fork", err),
-    }
+    };
     let _ = libr9::on_note(|note| note == "interrupt");
-    let ended = wait();
+    let ended = wait(pid);
     let hundredths = (libr9::nsec() - start) / 10_000_000;
     let mut line = format!("{}.{:02}r \t", hundredths / 100, hundredths % 100);
     for word in args.iter().take(WORDS) {
@@ -52,11 +52,13 @@ extern "C" fn main() {
     libr9::exits(&ended.status)
 }
 
-/// Wait for the command, also when a note comes.
-fn wait() -> Ended {
+/// Wait for the command `pid`, also when a note comes or when a child ends that this process had before
+/// it became `time`.
+fn wait(pid: u64) -> Ended {
     loop {
         match libr9::wait() {
-            Ok(ended) => return ended,
+            Ok(ended) if ended.pid == pid => return ended,
+            Ok(_) => {}
             Err(err) if err.is_interrupted() => {}
             Err(err) => libr9::fail("wait", err),
         }

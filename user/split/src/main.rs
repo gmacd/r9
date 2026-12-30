@@ -51,18 +51,15 @@ struct Pieces<'a> {
 }
 
 impl Pieces<'_> {
-    /// Start the next piece, and say whether there is one more.
-    fn next(&mut self) -> bool {
+    /// Start the next piece, if there is one more.
+    fn next(&mut self) {
         if let Some(name) = self.options.name(self.count) {
             self.count += 1;
             self.start(name);
-            return true;
-        }
-        if self.count != u16::MAX {
+        } else if self.count != u16::MAX {
             self.count = u16::MAX;
             libr9::report("the last piece", "has all the rest".into());
         }
-        false
     }
 
     fn start(&mut self, name: String) {
@@ -98,20 +95,16 @@ fn by_lines(input: &mut Input, lines: u64, pieces: &mut Pieces) -> Result<(), Er
 
 fn by_match(input: &mut Input, pieces: &mut Pieces) -> Result<(), Error> {
     while let Some(line) = input.line()? {
-        let is_new = match pieces.options.starts(line) {
-            Some(Name::Next) => pieces.next(),
+        let start = pieces.options.starts(line);
+        let is_left_out = start.is_some() && pieces.options.is_excluding;
+        match start {
             Some(Name::Is(name)) => {
                 pieces.start(String::from_utf8(name).map_err(|_| "a name is not text")?);
-                true
             }
-            None => {
-                if pieces.out.is_none() {
-                    pieces.next();
-                }
-                false
-            }
-        };
-        if !(is_new && pieces.options.is_excluding) {
+            None if pieces.out.is_some() => {}
+            _ => pieces.next(),
+        }
+        if !is_left_out {
             pieces.write(line);
             pieces.write(b"\n");
         }

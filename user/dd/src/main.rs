@@ -65,46 +65,55 @@ fn copy(
 ) -> Result<(), Failed> {
     let in_input = |err| Failed(true, err);
     let in_output = |err| Failed(false, err);
-    let is_whole = input.seek(0, libr9::SEEK_CUR).is_ok() && !input.is_console();
+    let is_whole = !input.is_pipe() && !input.is_console();
     let source = Source { file: input, is_whole };
     if options.input_start > 0 {
-        input.seek(options.input_start, libr9::SEEK_CUR).map_err(in_input)?;
+        seek(input, options.input_start, libr9::SEEK_CUR).map_err(in_input)?;
     }
     if options.output_start > 0 {
-        output.seek(options.output_start, libr9::SEEK_SET).map_err(in_output)?;
+        seek(output, options.output_start, libr9::SEEK_SET).map_err(in_output)?;
     }
     let mut block = Vec::new();
     let size = options.input_block;
     block.try_reserve_exact(size).map_err(|_| in_input(ERR_NOMEM.into()))?;
     block.resize(size, 0);
     for _ in 0..options.skip {
-        if source.read(&mut block).map_err(in_input)? == 0 {
-            break;
+        match source.read(&mut block) {
+            (_, Some(err)) => return Err(in_input(err)),
+            (0, None) => break,
+            _ => {}
         }
     }
     let mut write = |bytes: &[u8]| output.write(bytes);
     let mut files = options.files;
     let mut left = options.count.unwrap_or(u64::MAX);
     while left > 0 && files > 0 {
-        let len = match source.read(&mut block) {
-            Ok(0) => {
-                files -= 1;
-                continue;
+        let (len, error) = source.read(&mut block);
+        if len == 0 && error.is_none() {
+            files -= 1;
+            continue;
+        }
+        if let Some(err) = error {
+            libr9::report(options.input.unwrap_or("stdin"), err);
+            let rest = i64::try_from(size - len).unwrap_or(i64::MAX);
+            if !options.is_tolerant || seek(input, rest, libr9::SEEK_CUR).is_err() {
+                left = 1;
             }
-            Ok(len) => len,
-            Err(err) => {
-                libr9::report(options.input.unwrap_or("stdin"), err);
-                let next = i64::try_from(size).unwrap_or(i64::MAX);
-                if !options.is_tolerant || input.seek(next, libr9::SEEK_CUR).is_err() {
-                    break;
-                }
-                0
-            }
-        };
-        converter.push(&mut block, len, &mut write).map_err(in_output)?;
+        }
+        if len > 0 || options.is_tolerant {
+            converter.push(&mut block, len, &mut write).map_err(in_output)?;
+        }
         left -= 1;
     }
     converter.finish(&mut write).map_err(in_output)
+}
+
+/// Move the offset of `file`, which fails on a pipe.
+fn seek(file: &File, offset: i64, whence: u64) -> Result<(), Error> {
+    if file.is_pipe() {
+        return Err("a pipe has no places to seek to".into());
+    }
+    file.seek(offset, whence).map(drop)
 }
 
 /// The input, read by blocks.
@@ -115,16 +124,19 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Read a block, and return its length, which is 0 at the end.
-    fn read(&self, block: &mut [u8]) -> Result<usize, Error> {
+    /// Read a block, and return its length, which is 0 at the end, and the error that cut it off.
+    fn read(&self, block: &mut [u8]) -> (usize, Option<Error>) {
         let mut len = 0;
         while len < block.len() {
-            let more = self.file.read(&mut block[len..])?;
-            len += more;
-            if more == 0 || !self.is_whole {
+            match self.file.read(&mut block[len..]) {
+                Ok(0) => break,
+                Ok(more) => len += more,
+                Err(err) => return (len, Some(err)),
+            }
+            if !self.is_whole {
                 break;
             }
         }
-        Ok(len)
+        (len, None)
     }
 }

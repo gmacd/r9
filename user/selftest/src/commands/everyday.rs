@@ -35,6 +35,8 @@ fn check_tail() {
     prints("tail", &["-2r", "many"], &(line(29_999) + &line(29_998)));
     prints("tail", &["-r", "few"], "c\nb\na\n");
     makes("tail", &["-1"], b"x\ny\n", "y\n");
+    makes("tail", &["-1f"], b"x\ny\n", "y\n");
+    expect(capture("/boot/bin/tail", &["-r", "many"], b"").output.len() == many.len(), "tail -r");
     fails("tail", &["none"], &[("none", NOT_FOUND)]);
     misused("tail", "[+-number[lbc][rf]] [-fr] [-n lines] [-c bytes] [file]", &[&["-x"]]);
 
@@ -91,6 +93,7 @@ fn check_du() {
     prints("du", &[], "1\t./d/e\n3\t./d\n3\t.\n");
     prints("du", &["d", "d/a"], "1\td/e\n3\td\n2\td/a\n");
     prints("du", &["-s", "d/"], "3\td/\n");
+    prints("du", &["-s", "d", "d/e", "d"], "3\td\n1\td/e\n3\td\n");
     prints("du", &["-n", "d/e"], "1\td/e/b\n1\td/e\n");
     prints("du", &["-t", "d/a"], "77\td/a\n");
     let all = capture("/boot/bin/du", &["-a", "d"], b"").output;
@@ -157,6 +160,18 @@ fn check_dd() {
     dd("-conv ucase", b"abc").expect_error("ABC", "0+1 records in\n0+1 records out\n", "");
     let cut = "0+1 records in\n1+0 records out\n1 truncated records\n";
     dd("-obs 4 -cbs 4 -conv block", b"abcde\n").expect_error("abcd", cut, "");
+    let no_seek = "a pipe has no places to seek to";
+    let refused = format!("dd: stdin: {no_seek}\n0+0 records in\n0+0 records out\n");
+    dd("-iseekb 2", b"abc").expect_error("", &refused, no_seek);
+    let ((ours, input), (out, output)) = (pipe(), pipe());
+    let args = ["-bs", "100", "-count", "2", "-quiet", "1"];
+    let copy = start("dd", &args, [Some(&input), Some(&output)], &[&ours, &out]);
+    drop((input, output));
+    for part in [b"ab", b"cd"] {
+        ours.write(part).unwrap_or_else(|err| libr9::fail("pipe", err));
+        expect(takes(&out, part), "dd did not copy what a pipe gave");
+    }
+    ends_with(copy, "");
     dd("-if none", b"").expect_error("", "dd: none: file does not exist\n", NOT_FOUND);
     dd("-conv ibm", b"").expect_error("", "dd: ibm: no EBCDIC here\n", "no EBCDIC here");
     leave("/tmp/dd");
@@ -188,6 +203,12 @@ fn check_pairs() {
     let rest = capture("/boot/bin/split", &["-n1", "-f", "w"], &b"\n".repeat(678));
     rest.expect_error("", "split: the last piece: has all the rest\n", "has all the rest");
     expect(read_file("wzz") == b"\n\n\n", "split lost the rest");
+    let many = b"\n".repeat(678);
+    let rest = capture("/boot/bin/split", &["-x", "-e", "^$", "-f", "v"], &many);
+    expect(
+        rest.status == "has all the rest" && read_file("vzz").is_empty(),
+        "split -x wrote a line",
+    );
     fails("split", &["-e", "("], &[("(", "unmatched (")]);
     leave("/tmp/pairs");
     libr9::println!("comm, join and split: ok");
@@ -227,6 +248,10 @@ fn check_chmod() {
     expect(time(&["/boot/bin/test"]) == failed, "time of a command that fails");
     let missing = done("", "none # status=file does not exist", NOT_FOUND);
     expect(time(&["none"]) == missing, "time of no command");
+    let line = "/boot/bin/test & exec /boot/bin/time /boot/bin/sleep 1";
+    let ran = capture("/boot/bin/rc", &["-c", line], b"");
+    let is_right = ran.errors.ends_with(" /boot/bin/sleep 1\n") && ran.status.is_empty();
+    expect(is_right, "time took another child for its command");
     misused("time", "command [arg ...]", &[&[]]);
 
     let sep =
@@ -261,6 +286,9 @@ fn check_diff() {
     gives(&["a", "b/f"], b"", plain, "some");
     gives(&["-", "b/f"], old, plain, "some");
     gives(&["-", "a/f"], old, "", "");
+    gives(&["-", "-"], old, "", "");
+    gives(&["a/f", "a/f", "-"], old, "", "");
+    gives(&["a/f", "b/"], b"", plain, "some");
     gives(&["-m", "a/f", "b/f"], b"", &format!("diff a/f b/f\n{plain}"), "some");
     let script = capture("/boot/bin/diff", &["-e", "a/f", "b/f"], b"").output;
     works("cp", &["a/f", "copy"]);
@@ -284,6 +312,8 @@ fn check_diff() {
     let common = "Common subdirectories: a/sub and b/sub\n";
     let files = format!("{start}diff a/f b/f\n{plain}{mixed}{one}");
     gives(&["a", "b"], b"", &format!("{files}{common}{two}"), "some");
+    let script = capture("/boot/bin/diff", &["-e", "a", "b"], b"").output;
+    expect(!script.contains("Only in"), "diff -e said what is in one directory only");
     gives(&["-r", "a", "b"], b"", &format!("{files}{sub}{two}"), "some");
     gives(
         &["a", "a"],

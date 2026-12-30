@@ -91,6 +91,27 @@ fn tail_prints_from_the_place() {
     ] {
         assert_eq!(tail_of(line, input), output, "{line} {input:?}");
     }
+}
+
+/// What isn't wanted any more is dropped now and then, and the end stays right.
+#[test]
+#[cfg_attr(miri, ignore = "slow")]
+fn tail_drops_what_is_not_wanted() {
+    let input: String = (0..40_000).map(|n| format!("{n}\n")).collect();
+    let lines: Vec<&str> = input.lines().collect();
+    for count in [1, 10, 39_999, 40_000, 40_001] {
+        let end = lines[lines.len().saturating_sub(count)..].join("\n") + "\n";
+        let mut keep = tail::Keep::new(count as u64, tail::Unit::Lines);
+        let mut most = 0;
+        for block in input.as_bytes().chunks(8192) {
+            keep.push(block).expect("memory");
+            most = most.max(keep.end().len());
+        }
+        assert!(keep.end() == end.as_bytes(), "{count} lines");
+        assert!(count > 10 || most < 1000);
+    }
+    let bytes = tail_of("-c 70000", &input);
+    assert!(bytes == input[input.len() - 70_000..]);
     let many: String = (0..50_000).map(|n| format!("{n}\n")).collect();
     let last = |count| (50_000 - count..50_000).map(|n| format!("{n}\n")).collect::<String>();
     assert_eq!(tail_of("", &many), last(10));
@@ -309,7 +330,19 @@ fn sums_are_those_of_the_sheet() {
     assert_eq!(sum_of(Rotating, b"abc"), "16556     1");
     assert_eq!(sum_of(Adding, b"abc"), "00294     1");
     assert_eq!(sum_of(Adding, &[0xff; 1025]), "64770     3");
+    assert_eq!(sum_of(Adding, &[&[0xff; 514][..], &[1]].concat()), "00001     2");
     assert_eq!(sum_of(Rotating, &[0; 1025]), "00000     2");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow")]
+fn a_checksum_has_all_of_the_length() {
+    let long = [b"\x01".as_slice(), &[0; 0x1_0000]].concat();
+    let end = [0xcc, 0x55 ^ 1, 0xcc, 0x55 ^ 1];
+    assert_eq!(
+        sum_of(sum::Algorithm::Crc, &long),
+        format!("{:08x}  65537", remainder(&[&long[..], &end].concat()))
+    );
 }
 
 fn comm_of(columns: comm::Columns, a: &str, b: &str) -> String {
@@ -427,7 +460,7 @@ fn join_finds_the_pairs_that_a_search_of_all_does() {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
         (seed >> 16) % below
     };
-    for _ in 0..2000 {
+    for _ in 0..if cfg!(miri) { 20 } else { 2000 } {
         let mut file = || {
             let mut keys: Vec<u32> = (0..random(7)).map(|_| random(5)).collect();
             keys.sort_unstable();
@@ -506,7 +539,8 @@ fn dd_makes_new_blocks() {
         ("-ibs 4 -obs 3", &[&b"abcd"[..], b"ef", b"gh"][..], "abc|def|gh|", "1+2 2+1 0"),
         ("-bs 4", &[b"abcd", b"ef", b"gh"], "abcd|ef|gh|", "1+2 1+2 0"),
         ("-ibs 4 -obs 4", &[b"abcd", b"ef", b"gh"], "abcd|efgh|", "1+2 2+0 0"),
-        ("-bs 4 -conv ucase", &[b"abcd", b"ef"], "ABCD|EF|", "1+1 1+1 0"),
+        ("-bs 4 -conv ucase", &[b"ab", b"cd", b"ef"], "ABCD|EF|", "0+3 1+1 0"),
+        ("-ibs 9 -obs 9 -cbs 3 -conv block", &[b"abcdefg\nh"], "abch  |", "1+0 0+1 1"),
         ("-bs 4 -conv sync", &[b"abcd", b"ef", b""], "abcd|ef\0\0|\0\0\0\0|", "1+2 3+0 0"),
         ("-bs 5 -conv lcase,swab", &[b"ABCDE", b"FG"], "badce|gf|", "1+1 1+1 0"),
         ("-ibs 9 -obs 5 -cbs 3 -conv block", &[b"a\nbcde\n\nf"], "a  bc|d   f|  |", "1+0 2+1 1"),
@@ -644,6 +678,23 @@ fn xd_leaves_out_equal_lines() {
         format!("0000000 {a}\n*\n0000030 {b}\n0000040 {a}\n0000050  61000000\n0000051\n")
     );
     assert_eq!(xd_of("", input.as_bytes()).lines().count(), 7);
+    let twice = [line("a"), line("a"), line("b"), line("b"), "b".into()].concat();
+    assert_eq!(
+        xd_of("-r", twice.as_bytes()),
+        format!("0000000 {a}\n*\n0000020 {b}\n*\n0000040  62000000\n0000041\n")
+    );
+    let zeros = [&[b'a'; 1][..], &[0; 15], b"a"].concat();
+    assert_eq!(xd_of("-r", &zeros).lines().count(), 3);
+}
+
+/// The rest of a rune is left blank after a line that was left out, too.
+#[test]
+fn xd_knows_the_runes_of_lines_left_out() {
+    let line = ["\u{e9}".as_bytes()[1..].as_ref(), &[b'a'; 14], &"\u{e9}".as_bytes()[..1]].concat();
+    let input = [&line[..], &line, &line, "\u{e9}b".as_bytes()[1..].as_ref()].concat();
+    let dump = xd_of("-r -R", &input);
+    let lines: Vec<&str> = dump.lines().collect();
+    assert_eq!((lines[1], lines[2]), ("*", "0000030      b"), "{dump}");
 }
 
 #[test]
@@ -696,6 +747,7 @@ fn du_prints_sizes_as_asked() {
         ("du -h", 1, "1k"),
         ("du -h", 1_600_000, "1.52637M"),
         ("du -hn", 1000, "1000"),
+        ("du -he", 1_600_000, "1.52637M"),
         ("du -h", 0, "0"),
         ("du -t", 9, "5000"),
         ("du -tu", 9, "7"),
@@ -726,7 +778,7 @@ fn cal_of(line: &str) -> String {
 #[test]
 fn cal_prints_a_month() {
     let sep = "   Sep 1752\n S  M Tu  W Th  F  S\n       1  2 14 15 16\n17 18 19 20 21 22 23\n24 25 26 27 28 29 30\n";
-    for line in ["sep 1752", "SEP 1752", "9 1752", "september 1752", "sept 1752"] {
+    for line in ["sep 1752", "SEP 1752", "Sept 1752", "9 1752", "september 1752", "sept 1752"] {
         assert_eq!(cal_of(line), sep, "{line}");
     }
     let dec = "   Dec 2026\n S  M Tu  W Th  F  S\n       1  2  3  4  5\n 6  7  8  9 10 11 12\n13 14 15 16 17 18 19\n20 21 22 23 24 25 26\n27 28 29 30 31\n";
@@ -756,6 +808,7 @@ fn cal_prints_a_year() {
 /// The day of the week in which each month starts, by the calendar of `date`, and by a count from
 /// the start of the Gregorian calendar back.
 #[test]
+#[cfg_attr(miri, ignore = "slow")]
 fn every_month_starts_where_the_last_ended() {
     let first = |text: &str| -> usize {
         let line = text.lines().nth(2).expect("a week");
@@ -882,6 +935,7 @@ fn diff_can_pass_over_white_space() {
         ("ab", "a b", false, true),
         ("  \n", "\n", true, true),
         ("a\r", "a", false, true),
+        ("a\x0b", "a", false, true),
         ("a", "b", false, false),
     ] {
         assert!(!same("", old, new));
@@ -912,7 +966,7 @@ fn diff_finds_the_fewest_changes_and_they_are_right() {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
         (seed >> 16) % below
     };
-    for round in 0..30_000 {
+    for round in 0..if cfg!(miri) { 100 } else { 30_000 } {
         let letters = 1 + random(6);
         let most = if round % 100 == 0 { 120 } else { 12 };
         let mut file =
@@ -946,7 +1000,9 @@ fn diff_knows_text() {
 
 #[test]
 fn diff_reads_its_command_line() {
-    let parse = |line| diff::Options::parse(words(line).into_iter());
+    fn parse(line: &str) -> Option<(diff::Options, Vec<&str>)> {
+        diff::Options::parse(words(line).into_iter())
+    }
     let (options, files) = parse("-rm -cu - x").expect("it is right");
     assert!(options.is_recursive && options.has_header);
     assert_eq!((options.form, files), (diff::Form::Unified, vec!["-", "x"]));
@@ -954,6 +1010,10 @@ fn diff_reads_its_command_line() {
     let (options, _) = parse("a b c").expect("it is right");
     assert!(options.has_header);
     assert_eq!(options.header(["a", "b"]), "diff a b\n");
+    for form in ["-n", "-e", "-f", "-c", "-a", "-u"] {
+        let (options, _) = parse(&[form, " a b"].concat()).map(|(o, f)| (o, f.len())).expect(form);
+        assert_eq!(options.header(["a", "b"]), format!("diff {form} a b\n"));
+    }
     assert!(!parse("a b").expect("it is right").0.has_header);
     for line in ["", "a", "-x a b", "-h a b"] {
         assert_eq!(parse(line), None, "{line}");

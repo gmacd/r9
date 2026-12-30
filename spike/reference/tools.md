@@ -19,6 +19,7 @@ An error is printed and is the exit status as for r9's other commands.
 - It knows nothing of UTF.
 - **9f** `r` with no number is all lines. `r` can't go with bytes, `f` or a place from the beginning. A file that gets shorter is
   read from its start again. A pipe is not watched past its end.
+- **r9** A length of 0 doesn't count as shorter, since many devices give it for files that aren't empty.
 - **r9** A last line without a newline is a line. It gets a newline with `r` only. Two numbers are a usage error.
   It looks once a second.
 
@@ -45,8 +46,8 @@ the sum of what is in it. Sizes are rounded up to 1024 bytes, or to `-b size`, w
 - `-f` no warnings. `-n` bytes, and sets `-a`. `-t` the time of last change, `-tu` of last access, `-q` the qid's path, instead of the size.
 - `-e` as `%g`. `-h` below 1024 with a prefix of 1024s. `-p` in units of the prefix, in upper or lower case; the empty one is 1.
 - **9f** A line is the number, a tab and the name. The names under an operand have it before them. `-n` doesn't round. A qid's path is
-  16 hexadecimal digits. `%g` has 6 digits. With `-t`, `-q` and `-h` the unit is 1. A directory that was already seen is passed over. (`-r` of 9front is left out.)
-- **r9** `-u` alone is as `-tu`. The prefixes are `k M G T P E`.
+  16 hexadecimal digits. `%g` has 6 digits. With `-t`, `-q` and `-h` the unit is 1. A directory that was already seen is passed over: in r9 below one operand, so that each operand's number is right by itself. (`-r` of 9front is left out.)
+- **r9** `-h` may print 1024 by rounding. `-u` alone is as `-tu`. The prefixes are `k M G T P E`.
 
 ## xd
 
@@ -91,8 +92,9 @@ U+FFFF in Plan 9's page, all in 9front's). Prints the offset in decimal and the 
   with blanks; `unblock` takes the blanks off again and adds a newline; without `cbs` they do nothing. `sync` fills each input block. `noerror` goes on after an error.
 - A number may end with `k`, `b` (512) or, in 9front, `m`, and `x` multiplies.
 - **9f** The summary is `2+1 records in`, `records out`, and `truncated records` if `block` cut any, on descriptor 2.
-- **r9** A block of a file is read whole, by as many reads as it takes; a pipe or the console gives what one read has. `ascii`, `ebcdic` and `ibm` are refused (decision 81). `-count 0` copies nothing. A read that failed with `noerror` is an empty block, or one of zeros with
-  `sync`, and the input goes on behind it. A last line or block that is short is finished as the others.
+- **r9** A block of a file is read whole, by as many reads as it takes; a pipe or the console gives what one read has. `ascii`, `ebcdic` and `ibm` are refused (decision 81). `-count 0` copies nothing. A block whose read failed has what was read before; with `noerror` it is
+  written even when that is nothing, `sync` fills it with zeros, and the input goes on behind it. A last line or block that is short is finished as the others.
+- **r9** `lcase`, `ucase`, `swab`, `block` and `unblock` are conversions for `-bs`; `sync` and `noerror` are not. Seeking in a pipe does nothing, by seek(2), so `dd` refuses `-iseek`, `-iseekb`, `-oseek` and `-oseekb` there.
 
 ## comm
 
@@ -121,13 +123,13 @@ the second. Both files are in order by that field. `-` is standard input.
   has the names, but for the suffix, in lower case.
 - **9f** The suffix is only for names from a subexpression, which have no stem. What comes before the first match goes to the first of `xaa` and on. After `xzz` the
   rest goes to the last file, and `split` says so.
-- **r9** An empty file makes no piece. A name that comes twice is the later piece's.
+- **r9** With `-e` the last line gets a newline if it has none. An empty file makes no piece. A name that comes twice is the later piece's.
 
 ## chmod
 
 `chmod mode file ...`: changes the mode of each file. The mode is octal, or `[who] op permission`.
 
-- Octal: `0400 0200 0100` read, write and execute (search) for the owner, `0070` for the group, `0007` for others. 9front's page also has the bits for `a`, `l` and `t` there.
+- Octal: `0400 0200 0100` read, write and execute (search) for the owner, `0070` for the group, `0007` for others.
 - Who: letters of `u g o a`; `a` is all three and the default. Op: `+` adds, `-` takes away, `=` sets, and resets all other bits. Permission: letters of `r w x`, `a` append
   only, `l` exclusive use, `t` temporary.
 - **9f** (`chmod.c`) An octal mode changes only the nine permission bits, and leaves append, exclusive and temporary. With `=` the bits of those not named stay, and append, exclusive and
@@ -154,7 +156,7 @@ above 12 is a year, and all its months are printed. The calendar is England's: `
 
 ## diff
 
-`diff [-abcefmnrw] file1 ... file2`: which lines have to change to make `file2` from `file1`. For what the page leaves open Plan 9's and 9front's `sys/src/cmd/diff` were read on 2026-12-30.
+`diff [-abcefmnruw] file1 ... file2`, where `-u` is 9front's: which lines have to change to make `file2` from `file1`. For what the page leaves open Plan 9's and 9front's `sys/src/cmd/diff` were read on 2026-12-30.
 
 - If one of the two is a directory, the file in it that has the other's last name is taken. Of two directories the files of the same name are compared, text as text and others as by `cmp`;
   `-r` goes into directories that both have. With more than two names each is compared with the last.
@@ -169,7 +171,7 @@ above 12 is a year, and all its months are printed. The calendar is England's: `
 - Not mended, says the page: a line of only `.` spoils a script of `-e` or `-f`.
 - **From the sources**: between `<` and `>` lines of a `c` is a line `---`. `-e` prints the last change first, `n1,n2c` and the new lines and then `.`; `-f` prints `cn1 n2`. With `-c` a group starts with
   `file1:n1,n2 - file2:n3,n4`, and lines of context have two blanks. The line of `-m` has the letter of the form, `diff -c file1 file2`. In directories: `Only in dir: name`, in the default form and with `-n` only, and `Common subdirectories: a and b`
-  without `-r`. Names are in the order of their bytes. Files that aren't text and differ: `binary files a b differ`. `-` is standard input. Of several forms the last one counts. A last line without a newline is as one with it.
+  without `-r`. Names are in the order of their bytes. Files that aren't text and differ: `binary files a b differ`. `-` is standard input, which in r9 is read once for all the `-`. Of several forms the last one counts. A last line without a newline is as one with it.
 - **r9** A file is text if its first 8192 bytes have no zero byte and none that is no part of a rune. Several names may be compared with a last one that is no
   directory, as the page has it. After an error the other pairs are still compared, and the status is `error`. The changes are found by the algorithm
   of E. Myers, "An O(ND) Difference Algorithm and Its Variations", 1986, and are always a smallest set.

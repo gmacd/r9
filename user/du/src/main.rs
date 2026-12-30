@@ -7,7 +7,7 @@
 //! - `-e` prints fractions, `-h` numbers below 1024 with a prefix, and `-p` units of a prefix.
 //! - `-f` doesn't say what can't be read.
 //!
-//! A directory that is found twice, as by a bind, counts once.
+//! A directory that is found twice below one of the files, as by a bind, counts once.
 
 #![no_std]
 #![no_main]
@@ -35,6 +35,7 @@ extern "C" fn main() {
     }
     let mut count = Count { options, seen: BTreeSet::new(), out: Output::stdout() };
     for name in files {
+        count.seen.clear();
         match path_stat(name) {
             Ok(stat) => {
                 let size = count.size(name, &stat);
@@ -45,7 +46,7 @@ extern "C" fn main() {
     }
 }
 
-/// The work, and the directories it has been to.
+/// The work, and the directories it has been to below the file that is counted now.
 struct Count {
     options: Options,
     seen: BTreeSet<(u16, u32, u64)>,
