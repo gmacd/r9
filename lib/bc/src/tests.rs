@@ -245,6 +245,7 @@ fn an_error_in_a_function_puts_all_back() {
 
 #[test]
 fn what_is_too_deep_is_an_error() {
+    let many = if cfg!(miri) { 500 } else { 100_000 };
     let deep = format!("define f(n) {{ return f(n+1) }}\nf(0)\n{}", CALLS_MAX);
     assert_eq!(run(&deep), "<2: too many calls in each other>1000\n");
     for (open, close) in [
@@ -260,10 +261,10 @@ fn what_is_too_deep_is_an_error() {
         let nest =
             |depth: usize| run(&format!("{}1{}\n7", open.repeat(depth), close.repeat(depth)));
         assert!(!nest(20).contains("too many brackets"), "{open}");
-        assert!(nest(100_000).ends_with("in each other>7\n"), "{open}");
+        assert!(nest(many).ends_with("in each other>7\n"), "{open}");
     }
-    let long = format!("{}1", "1+".repeat(100_000));
-    assert_eq!(run(&long), "100001\n");
+    let long = format!("{}1", "1+".repeat(many));
+    assert_eq!(run(&long), format!("{}\n", many + 1));
 }
 
 #[test]
