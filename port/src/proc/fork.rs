@@ -41,7 +41,6 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.qnext = 0;
         proc.stack = Some(stack);
         proc.space = None;
-        proc.has_left = false;
         proc.fdg = None;
         proc.cwd = None;
         proc.ns = None;
@@ -108,7 +107,6 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.qnext = 0;
         proc.stack = Some(stack);
         proc.space = Some(loaded.space);
-        proc.has_left = false;
         proc.file = loaded.file;
         proc.fdg = fdg;
         proc.cwd = Some(cwd);
@@ -333,7 +331,6 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.qnext = 0;
         proc.stack = Some(stack);
         proc.space = child_space.take();
-        proc.has_left = false;
         (proc.file, proc.cwd) = core::mem::take(&mut child_files);
         groups.swap(proc);
         proc.errstr = ErrStr::new();

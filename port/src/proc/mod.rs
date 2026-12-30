@@ -492,6 +492,7 @@ impl Proc {
         self.parent = 0;
         self.reason = DeathReason::new();
         self.has_registers = false;
+        self.has_left = false;
         self.broken_number = 0;
         self.stops = stop::Stops::NONE;
         self.state = State::Free;

@@ -184,7 +184,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 
 `proc/space.rs`: a process has its `Space` by reference. Nobody but tests gives one to two processes yet (M18-T4 does).
 
-- **When it is freed.** A process gives its reference back in three places: `leave` of the scheduler, after the CPU has unloaded the root; the end of one that is kept after a fault, which no CPU has; and an exec, which unloads the root itself first. A reference that is taken for a call goes
+- **When it is freed.** A process gives its reference back in three places, and `discard` frees the space of a fork or an exec that failed, which no process has had: `leave` of the scheduler, after the CPU has unloaded the root; the end of one that is kept after a fault, which no CPU has; and an exec, which unloads the root itself first. A reference that is taken for a call goes
   before the call ends, while the process still has its own. So whoever drops the last one, and `Arc::into_inner` says who, frees an address space that no CPU has loaded. It holds no lock then.
 - **What is mapped there from others.** The last member unmaps it before it gives back its reference. The free of the address space leaves out pages of text, and the text goes after it.
 - **Order.** `changing` is a sleeping lock and is taken with nothing held. `layout` is a leaf, and may be taken inside `procs`. Under `changing` a call may end the processes that are kept after a fault, which needs no space of a process that runs.

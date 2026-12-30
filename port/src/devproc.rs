@@ -339,7 +339,6 @@ fn write_fp_registers(pid: Pid, offset: u64, buf: &[u8]) -> crate::Result<()> {
     proc::set_fp_registers(pid, &FpState::from_words(&whole(offset, buf)?))
 }
 
-/// The address that `offset` in `mem` is.
 /// The memory that the open file `chan` is of.
 fn space_of(chan: &Chan) -> Option<SpaceId> {
     match chan.private() {
@@ -348,6 +347,7 @@ fn space_of(chan: &Chan) -> Option<SpaceId> {
     }
 }
 
+/// The address that `offset` in `mem` is.
 fn address(offset: u64) -> crate::Result<usize> {
     usize::try_from(offset).map_err(|_| dev::ERR_BADADDR)
 }
