@@ -736,10 +736,13 @@ mod tests {
         }
         let status = crate::arch::splhi();
         let is_done = Cell::new(false);
-        let result = call(CALL, || {
-            is_done.set(true);
-            5
-        });
+        let result = call(
+            || CALL,
+            || {
+                is_done.set(true);
+                5
+            },
+        );
         crate::arch::splx(status);
         (result, is_done.get())
     }

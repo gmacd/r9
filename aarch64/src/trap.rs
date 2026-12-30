@@ -611,8 +611,8 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     if from_el0 && vector % 4 == 0 {
         if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
             let args = [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5];
-            let call = port::proc::Call::new(frame.x8, args, frame.elr_el1);
-            let number = frame.x8;
+            let (number, pc) = (frame.x8, frame.elr_el1);
+            let call = || port::proc::Call::new(number, args, pc);
             let result = port::proc::call(call, || {
                 spllo();
                 let result = port::syscall::dispatch(number, args, &raw mut *frame as usize);
