@@ -1,8 +1,12 @@
 .TH INIT 8
 .SH NAME
-init, halt \- start and stop the machine
+init, halt, shutdown, reboot \- start and stop the machine
 .SH SYNOPSIS
 .B halt
+.br
+.B shutdown
+.br
+.B reboot
 .SH DESCRIPTION
 The kernel starts
 .IR init ,
@@ -52,6 +56,11 @@ If shells keep ending at once, the next reads none.
 .I Halt
 is a function of the shell.
 It ends every process, and the servers of disks last, so that the machine can be switched off.
+.I Shutdown
+does the same and then switches it off, and
+.I reboot
+starts it again.
+A machine that can do neither says so on the console, and stays halted.
 .PP
 Before that all windows are deleted, so that programs there can save what they have, and the shell that halts does its
 .IR sigexit .

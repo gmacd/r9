@@ -104,22 +104,42 @@ impl ConsoleUart {
     }
 }
 
+/// How the kernel leaves the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Reset,
+    Off,
+}
+
 /// Reset the machine, because the reset keys were typed.  `cargo xtask netboot
-/// --reboot` looks for the first message.  The kernel may hang, so nothing here takes a
-/// lock but the console's own.
+/// --reboot` looks for the message.
 fn reset() {
+    leave(Leave::Reset);
+}
+
+/// Reset the machine or switch it off.  Returns only if that can't be done, and says so.  The
+/// kernel may hang, so nothing here takes a lock but the console's own.
+pub fn leave(how: Leave) {
+    let (doing, fails) = match how {
+        Leave::Reset => ("resetting", "can't reset"),
+        Leave::Off => ("switching off", "can't switch off"),
+    };
     if !crate::psci::present() {
-        println!("console: can't reset: no psci");
+        println!("console: {fails}: no psci");
         return;
     }
-    println!("console: resetting");
+    println!("console: {doing}");
     crate::usb::stop(crate::usb::End::Now);
     crate::hdmi::silence();
     if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
         uart.flush(&timer::wait_for);
     }
-    if let Err(msg) = crate::psci::system_reset() {
-        println!("console: can't reset: {msg}");
+    let left = match how {
+        Leave::Reset => crate::psci::system_reset(),
+        Leave::Off => crate::psci::system_off(),
+    };
+    if let Err(msg) = left {
+        println!("console: {fails}: {msg}");
     }
 }
 

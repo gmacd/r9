@@ -15,6 +15,9 @@
 # first: the sigexit of the shell that halts the machine is done to its end.
 # early: a second halt that comes at once still leaves the programs the first 2 seconds.
 # full: with no room on the disk acme says that its text is in memory only.
+# off: shutdown switches the machine off, though the program that hangs is waited for first and a
+#   halt ends that wait.
+# reboot: the machine starts again by itself, and the disk is in order.
 # With KEEP_SHOT the last screenshot is kept in that file when a case fails, and with KEEP_WINDOW the
 # one with the window of `again`.  Without a case all are done.
 # On a slow host init's 10 seconds may be over before the script has done its part.  Such a run says
@@ -254,7 +257,43 @@ full() {
     says "which a halt empties" || fail "acme doesn't say that its text is lost"
 }
 
-[ $# -gt 0 ] || set -- saves again serial window alone stopped job first early full
+off() {
+    boot
+    hang
+    echo shutdown >&4
+    wait_for "init doesn't say that it waits" says "$waits"
+    echo halt >&4
+    until is_off; do
+        [ "$(date +%s)" -ge "$end" ] && fail "the machine isn't switched off"
+        sleep 0.05
+    done
+    wait "$pid" 2>/dev/null
+    pid=
+    says "$halted" || fail "not all memory was given back"
+    says "console: switching off" || fail "the machine wasn't switched off by the kernel"
+    says "can't switch off" && fail "the firmware refused"
+    cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
+}
+# QEMU has ended, also when nobody has waited for it yet.
+is_off() {
+    case $(ps -o stat= -p "$pid") in
+    '' | Z*) true ;;
+    *) false ;;
+    esac
+}
+
+reboot() {
+    boot
+    echo reboot >&4
+    wait_for "the machine doesn't start again" started_twice
+    says "$halted" || fail "not all memory was given back"
+    says "repaired" && fail "the disk wasn't left in order"
+    echo halt >&4
+    ends
+}
+started_twice() { [ "$(grep -ac "init: starting rc" "$dir/log")" -ge 2 ]; }
+
+[ $# -gt 0 ] || set -- saves again serial window alone stopped job first early full off reboot
 while [ $# -gt 0 ]; do
     part=$1
     parts=$*

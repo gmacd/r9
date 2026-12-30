@@ -33,7 +33,8 @@
 //! whose pid is in the variable `init`: that is for the shells that others have started, such as
 //! those in windows.  The note can be `halt pid`.  Then that process, a shell that has something to
 //! do as it ends, has some seconds for it, and so have the programs in windows, as [`waiting`]
-//! says.  `init` ends every other process, and then itself, with
+//! says.  `shutdown` and `reboot` do the same, and the kernel then switches the machine off or
+//! starts it again.  `init` ends every other process, and then itself, with
 //! nothing left behind.  The servers of disks come last, and have time to end by themselves, so
 //! that a disk is left in order.
 
@@ -57,6 +58,13 @@ const NO_SHELL: &str = "init: no shell";
 
 /// The status that a shell ends with to stop the machine, and the note that does so too.
 const HALT: &str = "halt";
+
+/// The same, where the kernel then does more: it switches the machine off, or starts it again.
+const ENDS: [&str; 3] = [HALT, "shutdown", "reboot"];
+
+/// Which of [`ENDS`] was asked for first, counted from 1, or 0 before that.  A later one only ends
+/// a wait.
+static END: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the note [`HALT`] has come, and whether the machine's work ends already.
 static IS_HALTED: AtomicBool = AtomicBool::new(false);
@@ -146,7 +154,7 @@ extern "C" fn main() {
         let is_missing = ended.as_ref().is_ok_and(|status| status == NO_SHELL);
         failures = if is_missing { failures + 1 } else { 0 };
         match ended.as_deref() {
-            Ok(HALT) => break,
+            Ok(status) if ask_end(status) => break,
             Ok(NO_SHELL) if failures == TRIES => libr9::exits(NO_SHELL),
             Ok(NO_SHELL) => {}
             Ok("") => libr9::println!("init: rc ended"),
@@ -175,15 +183,25 @@ extern "C" fn main() {
         }
         libr9::sleep(1);
     }
-    libr9::exits("init: halt")
+    let end = (END.load(Ordering::Relaxed) as usize).saturating_sub(1);
+    libr9::exits(&format!("init: {}", ENDS[end]))
+}
+
+/// Whether `word` is one of [`ENDS`].  If none was asked for before, it is what the machine's work
+/// ends with.
+fn ask_end(word: &str) -> bool {
+    let Some(at) = ENDS.iter().position(|end| *end == word) else { return false };
+    let _ = END.compare_exchange(0, at as u64 + 1, Ordering::Relaxed, Ordering::Relaxed);
+    true
 }
 
 /// Handle a note.  None ends `init`.  A note doesn't end a wait that begins after it, so once
-/// [`HALT`] has come an alarm ends each, until `init` ends the machine's work.
+/// one of [`ENDS`] has come an alarm ends each, until `init` ends the machine's work.
 fn handle(note: &str) -> bool {
     let mut words = note.split_ascii_whitespace();
     let kind = words.next().unwrap_or("");
-    if kind == HALT {
+    let is_end = ask_end(kind);
+    if is_end {
         if let Some(pid) = words.next().and_then(|pid| pid.parse().ok())
             && let Some(slot) = HALTING.iter().find(|slot| slot.load(Ordering::Relaxed) == 0)
         {
@@ -193,7 +211,7 @@ fn handle(note: &str) -> bool {
         IS_HALTED.store(true, Ordering::Relaxed);
     }
     let is_unseen = IS_HALTED.load(Ordering::Relaxed) && !IS_ENDING.load(Ordering::Relaxed);
-    if is_unseen && [HALT, "alarm"].contains(&kind) {
+    if is_unseen && (is_end || kind == "alarm") {
         libr9::alarm(HALT_MS);
     }
     true
