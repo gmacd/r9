@@ -17,7 +17,8 @@ portable interface needs them, and nothing else.
 
 ## Out of scope
 
-Networking. Plan 9 binary compatibility. Porting code from `upstream/main` or
+Plan 9 binary compatibility. Networking was out of scope until Graham brought it in on
+2026-12-30, as M22, after M17 to M21. Porting code from `upstream/main` or
 the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 
 ## Architecture
@@ -59,6 +60,12 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M14 | Doom | The C game, ported, as a user program on the Pi 500+, with sound over HDMI (`milestones/M14.md`) |
 | M15 | SD card image | An image that starts the Pi 500+ from its card alone: a core in the RAM drive, the rest on the card, which programs can write to |
 | M16 | Bluetooth | A Bluetooth mouse on the Pi 500+ (`milestones/M16.md`) |
+| M17 | Debugging | A program that crashed or hangs can be looked into on r9 itself: stack with names, memory, registers, breakpoints (`milestones/M17.md`) |
+| M18 | Processes that share memory | `rfork` with shared memory, `rendezvous`, semaphores, and a library of threads and channels (`milestones/M18.md`) |
+| M19 | Everyday tools | The commands that are missed daily, and history in the shell (`milestones/M19.md`) |
+| M20 | Users and permissions | Owners of processes, files and posted names, and a login (`milestones/M20.md`) |
+| M21 | Plumber | Text that is clicked in any window goes to the program for it (`milestones/M21.md`) |
+| M22 | Networking | `/net` with IP, UDP, TCP and DNS, on QEMU and then on the Pi 500+ (`milestones/M22.md`) |
 
 Core commands: rc, ls, cat, echo, cp, mv, rm, mkdir, grep, sed, wc, ps, kill,
 bind, mount, date, ed.
@@ -184,3 +191,13 @@ and this file is updated.
   served device tree with T4, polling for console input with T5, except as a
   fallback, and the `config.txt` settings `enable_rp1_uart=1` and
   `pciex4_reset=0` with T6.
+
+### Closer to Plan 9 (2026-12-30)
+
+- Graham chose M17 to M21 from a list of ten gaps, and M22 once those are done. Debugging comes first,
+  so that the later ones are developed with it.
+- Not chosen now: `import`, `exportfs` and `cpu`; a draw device and fonts; snapshots of the file system;
+  building programs on r9.
+- Large milestones start with a review of what Plan 9, 9front, Linux, QNX and recent work do, as sheets in
+  `reference/`. The sheets are made from manuals, papers and specifications, not from sources: the clean room holds.
+- M19 needs nothing of the others, so its commands can be made beside them.

@@ -25,6 +25,12 @@ const NONE: &str = "file does not exist";
 impl Files for NoFiles {
     fn show(&mut self, _: &mut Editor) {}
     fn point(&mut self, _: i32, _: i32) {}
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        Ok(None)
+    }
+    fn set_snarf(&mut self, _: &[u8]) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
     fn now(&mut self) -> u64 {
         0
     }
@@ -709,7 +715,9 @@ fn only_so_many_run_at_once() {
 #[test]
 fn commands_have_only_so_many_pipes() {
     let mut user = User::new("");
-    let ids = [(); 4].map(|()| user.run("|a").id);
+    let ids = [(); 3].map(|()| user.run("|a").id);
+    user.run("b");
+    user.run("b");
     user.sweep(Tag(user.window), "|b", false);
     user.sweep(Tag(user.window), ">b", false);
     assert!(user.started().is_none());

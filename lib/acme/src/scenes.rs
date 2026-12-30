@@ -11,6 +11,7 @@ use std::vec::Vec;
 use font::HEIGHT;
 use input::Key;
 
+use crate::area::Rect;
 use crate::desk::{Boxed, Hit};
 use crate::editor::TextId::{self, Body, Tag};
 use crate::editor::{Error, Piece, Side, Task};
@@ -411,7 +412,7 @@ fn a_tag_is_written_again_and_has_the_name() {
     assert_eq!(p.said(tag), "/lib/ Del Snarf Undo Put |");
     assert!(p.is_filled(tag));
     p.editor.set_kept(ids[0], false).unwrap();
-    assert_eq!(p.said(tag), "/lib/ Del Snarf Undo |");
+    assert_eq!(p.said(tag), "/lib/ Del Snarf |");
     assert!(!p.is_filled(tag));
     p.editor.set_kept(ids[0], true).unwrap();
     p.editor.set_name(ids[0], b"").unwrap();
@@ -682,7 +683,10 @@ fn no_memory_does_nothing_and_says_so() {
     p.pointer.buttons = 2;
     p.send().unwrap();
     p.pointer.buttons = 0;
-    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    assert_eq!(
+        with_allocations(0, || p.editor.mouse(p.pointer, &mut || None)),
+        Err(Error::NoMemory)
+    );
     p.click(2, two);
     assert_eq!(p.command(), Some(("two".into(), None)));
     assert_eq!(with_allocations(0, || p.editor.resize(1500, 900)), Err(Error::NoMemory));
@@ -979,7 +983,10 @@ fn the_same_chord_again_does_nothing() {
     let word = p.at(body, "three");
     p.click(1, word).hold(1);
     p.pointer.buttons = 5;
-    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    assert_eq!(
+        with_allocations(0, || p.editor.mouse(p.pointer, &mut || None)),
+        Err(Error::NoMemory)
+    );
     p.hold(1).hold(3).hold(1);
     assert_eq!(p.said(body), "one S three\n");
     p.hold(5).hold(0);
@@ -987,7 +994,10 @@ fn the_same_chord_again_does_nothing() {
     let word = p.at(body, "one");
     p.click(1, word).hold(1);
     p.pointer.buttons = 3;
-    assert_eq!(with_allocations(0, || p.editor.mouse(p.pointer)), Err(Error::NoMemory));
+    assert_eq!(
+        with_allocations(0, || p.editor.mouse(p.pointer, &mut || None)),
+        Err(Error::NoMemory)
+    );
     p.hold(1).hold(5).hold(0);
     assert_eq!(p.said(body), "one S S\n");
 }
@@ -1147,7 +1157,7 @@ fn a_window_is_not_moved_without_memory() {
     let boxed = p.boxed(Tag(ids[0]));
     p.wait(1000).go(boxed).hold(1).go((900, 400));
     p.pointer.buttons = 0;
-    let result = with_allocations(0, || p.editor.mouse(p.pointer));
+    let result = with_allocations(0, || p.editor.mouse(p.pointer, &mut || None));
     assert_eq!(result, Err(Error::NoMemory));
     p.check();
     assert_eq!(p.editor.desk.columns.get(0).windows.len(), 1);
@@ -1352,4 +1362,38 @@ fn delcol_warns_of_all_at_once() {
     let TextId::Column(column) = tag else { panic!() };
     assert_eq!(fail(&mut p, tag, "Delcol"), Err(Error::UnsavedIn(column)));
     assert_eq!(fail(&mut p, tag, "Delcol"), Ok(()));
+}
+
+/// The word that says what the editor is busy with is at the new end of the first row, and what is
+/// drawn when it goes is on the screen.
+#[test]
+fn a_notice_follows_the_size() {
+    let (mut p, _) = Player::new(&["one\n"]);
+    p.editor.set_notice("Get").unwrap();
+    p.check();
+    for (width, height) in [(300, 200), (1000, 700), (14, 100), (8, 8), (700, 400)] {
+        p.resize(width, height).unwrap();
+        p.check();
+        let area = p.editor.desk.notice.as_ref().unwrap().pane().area();
+        assert_eq!(area.right, width as i32);
+    }
+    p.editor.set_notice("").unwrap();
+    p.check();
+}
+
+/// The notice is not in line with the characters of the tag below, so one of those reaches into it.
+#[test]
+fn a_tag_below_a_notice_leaves_it() {
+    let mut p = Player::sized(1, 407, 300);
+    p.editor.change(TextId::Screen, 0..0, "word ".repeat(20).as_bytes()).unwrap();
+    p.editor.set_notice("Get").unwrap();
+    p.check();
+    let notice = p.editor.desk.notice.as_ref().unwrap().pane().area();
+    let part = Rect { left: notice.left - 5, right: notice.left, ..notice };
+    let whole = Rect { left: part.left, ..notice };
+    let [mut drawn, mut anew] = [(); 2].map(|()| Screen::new(407, 300));
+    p.editor.draw_part(whole, &mut drawn);
+    p.editor.draw_part(whole, &mut anew);
+    p.editor.draw_part(part, &mut drawn);
+    assert!(drawn.pixels == anew.pixels);
 }

@@ -221,3 +221,10 @@ prints only its last element, with no newline.
 From rc(1): `rc -l`, or an rc whose argument zero starts with `-`,
 reads `$home/lib/profile` if it is there before its input. An
 interactive rc does not otherwise.
+
+## kill
+
+From kill(1), read at 9p.io on 2026-12-30: `kill name ...` prints commands that end all processes of
+that name, for `rc` to read. The page doesn't give the lines. 9front's `rc/bin/kill`, read on the same day,
+has each in a subshell, so that one that fails doesn't end the `rc` that reads them. r9 does so too. Its
+lines write to `ctl`, as those of `slay` do, and don't send a note.

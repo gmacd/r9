@@ -225,8 +225,8 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     let elsewhere = |err| if err == ERR_EXISTS { ERR_ELSEWHERE.into() } else { err };
     set_name(path, &format!("{name}{ASIDE}")).map_err(elsewhere)?;
     if let Err(err) = set_name(new, name) {
-        let _ = set_name(&aside, name);
-        return Err(elsewhere(err));
+        let is_back = set_name(&aside, name).is_ok();
+        return Err(if is_back { elsewhere(err) } else { err });
     }
     // The new file is in place: what is left here goes at the next call.
     let _ = path_remove(&aside);
