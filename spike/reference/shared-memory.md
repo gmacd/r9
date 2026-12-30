@@ -296,8 +296,33 @@ sleep. The last **reference** goes in `give_back`, after that CPU has unloaded t
 look again under `space`. Three plain copies in `aarch64/src/aspace.rs` don't go through the new routine: `arch_aspace_copy_in` (exec, into a space that nobody runs in), `arch_aspace_copy_out`
 (`/proc/n/mem`) and `copy_page` in `own_page`. The last two need `space` as soon as a neighbour can unmap.
 
-**For M20** (`users.md`): a process can't change its user while it shares its memory or its descriptor table. So `Space` can say, under a lock, whether it has more than one member, and a join takes the same lock, so that none slips
-in between the question and the change. M20-T3 has `/proc/n/mem` keep the memory of the moment of the open, by the reference that T2 gives.
+**For M20** (`users.md`): see the interface below, `is_alone` and `SpaceId`.
+
+**The interface of `Space`, for T2** (2026-12-30, before the code). Where it differs from the text above, this holds.
+
+```
+pub struct Space { number: SpaceId, aspace: AddrSpace, changing: QLock<()>, layout: IrqLock<Contents> }
+struct Contents { segments: Segments, attached: Vec<Attached>, text: Option<Hold> }
+
+Proc.space: Option<Arc<Space>>      in place of segments, aspace, text, attached; None for a kernel process
+Proc.has_left: bool                 set when it leaves the space, before it ends or execs
+Table::is_alone(idx) -> bool        whether no other process is a member of the space of that one
+proc::space_of(pid) -> Result<SpaceId>
+proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
+```
+
+- **Members are not counted, but looked up.** A member is a process in the table that has the space and has not left it. `procs` guards both, so a walk of the 64 slots in one hold tells how many there are, and no count can go
+  wrong. A join (`rfork` with `RFMEM`) puts the child into the table in one hold. So whoever asks `is_alone` and acts on it in the same hold can't have a join come between. M20 asks it like that for a change of user, and in the same
+  hold whether the descriptor group is its own.
+- **Leaving** sets `has_left` in one hold, which also tells whether it was the last. The last one unmaps what is attached and the text, as a process. A process that is Broken stays a member until it is freed.
+- **Freeing.** Each member drops its reference in `give_back`, after its CPU has unloaded the root. Whoever drops the last one calls `aspace_free`, with no lock held and interrupts enabled. That is a function and not `Drop`, since a
+  drop could come in any hold. A `Space` that is dropped without it is an error that the test build reports.
+- **Three locks and not two.** `changing` as above. `layout` is for the lists alone: it is held shortly, takes nothing inside and **may be taken inside `procs`**, as a debugger looks at the lists there. The lock for the **entries** comes with
+  T3. It is held while a page is copied, and is never taken inside `procs`. Order: `changing`, `procs`, `layout`; and `changing`, entries, `page_alloc`.
+- **An open `mem` keeps no memory.** It keeps the `SpaceId` of the open, which is never used again. A read or write looks for the process and fails with `process is gone` if it has another space by then, or has ended. So
+  nothing opened on one program ever reaches the next one, which is what M20 wants, and nobody can hold the memory of ended processes, so no limit is needed. What is lost: the memory of a process that has ended can't be read any
+  more through a file that is still open. Nothing in r9 does that; a debugger has the Broken one.
+- Until T3 a read of another's memory stays as it is, in one hold of `procs` with the process still. With T3 it takes a reference for each piece and the lock of the entries.
 
 Copies to and from user memory are made by a routine that may fault: unprivileged loads and stores (`ldtr`, `sttr`), so that
 the hardware checks what the program may do, and a table that sends a fault there to an error return. The copy then resolves the fault as a
@@ -379,7 +404,7 @@ Each is about a day of an agent's work or less. All architectures build without 
 | # | Work | Done when |
 |---|---|---|
 | T1 | Copies of user memory that may fault, in `umem` and aarch64 | A self-test unmaps the page under a copy and gets `bad address`; the timing of `read` is no worse |
-| T2 | `Space` with its counts and `changing`, still one member each; reads of `/proc/<pid>/mem` hold a reference | No test changes its meaning; a target that ends during a read does no harm; the leak checks pass; the audit has the new locks |
+| T2 | `Space` with `changing` and `layout`, still one member each; `/proc/<pid>/mem` is of the space of the open | No test changes its meaning; a target that ends during a read does no harm; the leak checks pass; the audit has the new locks |
 | T3 | The lock `space`, and faults that look again | Two kernel processes write and read the same copied pages on 2 CPUs with no fault and no lost page; without the lock it fails |
 | T4 | `RFMEM`: entry, stack, argument; `exits` of one; the last one frees | A self-test starts and ends 10 000 of them and all memory is back; a stack that overflows faults |
 | T5 | The end of all, `exitsall`, `exec` of one | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
