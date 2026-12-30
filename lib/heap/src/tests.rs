@@ -276,8 +276,26 @@ fn a_large_block_deep_in_its_list_is_found() {
     assert_eq!(check_empty(&heap), 1);
 }
 
-/// A block that is too deep in its list for the usual search is found when the kernel has no
-/// more memory, and before that a larger one is taken or the kernel asked.
+/// The first blocks of a list are looked at before a larger one is taken.
+#[test]
+fn the_last_of_the_tries_counts() {
+    let kernel = Kernel::new(0);
+    let mut heap = kernel.heap();
+    let (mut held, mut guards) = (Vec::new(), Vec::new());
+    for seed in 0..TRIES as u8 {
+        held.push(Held::new(&mut heap, if seed == 0 { 1200 } else { 1100 }, 1, seed).unwrap());
+        guards.push(Held::new(&mut heap, 1, 1, seed).unwrap());
+    }
+    let fitting = held[0].ptr;
+    held.into_iter().for_each(|one| one.free(&mut heap));
+    let found = Held::new(&mut heap, 1200, 1, 1).unwrap();
+    assert_eq!((found.ptr, TRIES), (fitting, 16));
+    guards.into_iter().chain([found]).for_each(|one| one.free(&mut heap));
+    assert_eq!(check_empty(&heap), 1);
+}
+
+/// A block that is too deep in its list for the usual search is found before the kernel is asked,
+/// but a larger one is taken first.
 #[test]
 fn a_block_deep_in_its_list_is_the_last_resort() {
     let kernel = Kernel::new(0);
@@ -294,12 +312,13 @@ fn a_block_deep_in_its_list_is_the_last_resort() {
     held.into_iter().for_each(|one| one.free(&mut heap));
     let next = Held::new(&mut heap, 1200, 1, 1).unwrap();
     assert_ne!(next.ptr, deep, "the search went on");
-    kernel.is_refusing.set(true);
+    let used = kernel.used.get();
     let mut rest = Vec::new();
-    while let Some(one) = Held::new(&mut heap, 1200, 1, 2) {
-        rest.push(one);
+    while rest.last().is_none_or(|one: &Held| one.ptr != deep) {
+        rest.push(Held::new(&mut heap, 1200, 1, 2).unwrap());
+        assert_eq!(kernel.used.get(), used, "the kernel was asked first");
     }
-    assert_eq!(rest.last().unwrap().ptr, deep);
+    assert!(rest.len() > 1);
     check_walk(&heap);
     rest.into_iter().chain(guards).chain([next]).for_each(|one| one.free(&mut heap));
     assert_eq!(check_empty(&heap), 1);
@@ -310,7 +329,7 @@ fn a_block_deep_in_its_list_is_the_last_resort() {
 fn check_empty<G: FnMut(usize) -> Option<usize>>(heap: &Heap<G>) -> usize {
     check_walk(heap);
     let mut count = 0;
-    for (index, block) in blocks(&heap).enumerate() {
+    for (index, block) in blocks(heap).enumerate() {
         assert_eq!(block.free, index % 2 == 0, "a block was not freed");
         count += 1;
     }

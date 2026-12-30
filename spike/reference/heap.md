@@ -20,9 +20,8 @@ One heap for a program with one thread, over `sbrk`, in `lib/heap`.
 - 75 lists: one for each size below 512 bytes, then four for each doubling, and one for all from 1 MiB on. A word of 128 bits says which hold any.
 - A request looks at the first 16 blocks of its own list, as there may be smaller ones in it. Then it takes the first of the next list that holds any: all there are large
   enough. The rest of the block goes back as a free one.
-- If there is none, it asks the kernel. If the kernel refuses, it looks through all of its own list, since a block deep in there may do.
-- The list from 1 MiB on is always looked through: there are at most as many as the program has MiB.
-- So no call takes longer with more blocks, but for a program that is out of memory.
+- If there is none, it looks through all of its own list, and then asks the kernel.
+- So a call takes longer with more blocks only when it is about to ask the kernel, and for blocks from 1 MiB on, which are all in one list: there are at most as many as the program has MiB.
 
 As before: the end is a block that is only a header; memory that follows on joins the last free block; a break that the program moved itself is stepped over; `realloc` stays in place
 if the block after it is free and large enough; the kernel is asked for 64 KiB at least, and gets nothing back.

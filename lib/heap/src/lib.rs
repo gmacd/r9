@@ -1,6 +1,7 @@
 //! A heap for a program with one thread, over memory it takes from the kernel in
-//! steps of at least [`STEP`] bytes.  No call takes longer when there are more
-//! blocks, except when the kernel has no more memory.
+//! steps of at least [`STEP`] bytes.  A call takes no longer when there are more
+//! blocks, except before it asks the kernel, when it looks at all free blocks of about
+//! the size, and for [`LARGE`] blocks, of which there are few.
 //!
 //! The heap is a run of blocks that fill it from its start to its end.  A block
 //! is a header of [`HEADER`] bytes and then the memory the caller is given.  The
@@ -44,21 +45,31 @@ const STEP: usize = 64 * 1024;
 /// The bit of a size word that says the block is free.
 const FREE: usize = 1;
 
-/// The bytes of a word, and where in a block the second word of the header and the two words of
-/// a free block's place in its list are.
+/// The bytes of a word.
 const WORD: usize = size_of::<usize>();
+
+/// Where in a block the second word of its header is.
 const BEFORE: usize = WORD;
+
+/// Where in a free block the address of the next one in its list is.
 const NEXT: usize = HEADER;
+
+/// Where in a free block the address of the one before in its list is.
 const PREVIOUS: usize = HEADER + WORD;
 
-/// Below this many bytes each size has a list of its own.  From there on each doubling has
-/// [`PARTS`] lists, up to [`LARGE`] bytes, and one list has all from there on.
+/// Below this many bytes each size has a list of its own.
 const SMALL: usize = 512;
+
+/// The number of lists for each doubling from [`SMALL`] to [`LARGE`].
 const PARTS: usize = 4;
+
+/// From this many bytes on all sizes are in one list.
 const LARGE: usize = 1024 * 1024;
 
-/// The number of lists of [`SMALL`] sizes, and of all lists.
+/// The number of lists for sizes below [`SMALL`].
 const SMALL_LISTS: usize = (SMALL - MIN_BLOCK) / ALIGN;
+
+/// The number of all lists.
 const LISTS: usize = SMALL_LISTS + (LARGE.ilog2() - SMALL.ilog2()) as usize * PARTS + 1;
 
 /// How many blocks of its own list a request looks at before it takes a larger one.
@@ -170,8 +181,8 @@ impl<G: FnMut(usize) -> Option<usize>> Heap<G> {
     ///
     /// # Safety
     ///
-    /// The bytes are memory of this heap that is in no list, and a block follows them, which
-    /// may have only its header yet.
+    /// The bytes are memory of this heap that is in no list, and room for the header of a block
+    /// follows them.
     unsafe fn set(&mut self, at: usize, size: usize) {
         // SAFETY: both words are in headers, this one's and the next one's.
         unsafe {
@@ -323,14 +334,15 @@ impl<G: FnMut(usize) -> Option<usize>> Heap<G> {
     }
 
     /// A free block of at least `bytes` bytes: one of the first in the list for that size, or the
-    /// first of the next list that has any.
+    /// first of the next list that has any, or else one that is deeper in the first list.
     fn find(&self, bytes: usize) -> Option<Block> {
         let list = class(bytes);
-        let tries = if list == LISTS - 1 { usize::MAX } else { TRIES };
-        self.search(list, bytes, tries).or_else(|| {
-            let larger = self.filled & (u128::MAX << list << 1);
-            (larger != 0).then(|| self.search(larger.trailing_zeros() as usize, bytes, 1))?
-        })
+        let larger = self.filled & (u128::MAX << list << 1);
+        self.search(list, bytes, TRIES)
+            .or_else(|| {
+                (larger != 0).then(|| self.search(larger.trailing_zeros() as usize, bytes, 1))?
+            })
+            .or_else(|| self.search(list, bytes, usize::MAX))
     }
 
     /// Memory for `layout`, or `None` when there is not enough.
@@ -342,9 +354,7 @@ impl<G: FnMut(usize) -> Option<usize>> Heap<G> {
             if let Some(block) = self.find(bytes) {
                 break block;
             }
-            if self.extend(bytes).is_none() {
-                break self.search(class(bytes), bytes, usize::MAX)?;
-            }
+            self.extend(bytes)?;
         };
         // SAFETY: the block is free, in its list, and has at least `bytes` bytes.
         unsafe {
