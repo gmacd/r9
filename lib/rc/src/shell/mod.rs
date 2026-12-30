@@ -152,6 +152,10 @@ pub trait Machine: Directories {
     /// or empties it, and [`Mode::Append`] makes it or goes to its end.
     fn open(&mut self, path: &[u8], mode: Mode) -> Result<u32, Error>;
 
+    /// Open the file at `path` to add to it, on the lowest descriptor there is.  One that isn't
+    /// there is made for its owner only, and to be added to only if its server has that.
+    fn open_private(&mut self, path: &[u8]) -> Result<u32, Error>;
+
     /// Make a pipe, and return the end to read and the end to write.
     fn pipe(&mut self) -> Result<(u32, u32), Error>;
 

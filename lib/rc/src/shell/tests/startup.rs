@@ -35,7 +35,7 @@ fn log_in(set: &[(&str, &str)], then: &str) -> (String, String, String) {
 
 #[test]
 fn the_profile_starts_the_windows_unless_told_not_to() {
-    let test = "<test><-e></tmp/lib/history>\n<test><-d></tmp/lib>\n<test><-d></tmp/bin/rc>\n";
+    let test = "<test><-d></tmp/lib>\n<test><-d></tmp/bin/rc>\n";
     let bind = "<bind><-b></tmp/bin/rc></bin>\n";
     let wsys = "<wsys><-i><winstart>\n";
     for (set, ran) in [
@@ -45,11 +45,6 @@ fn the_profile_starts_the_windows_unless_told_not_to() {
         (&[("has_scripts", "yes")], [test, bind, wsys].concat()),
         (&[("has_scripts", "yes"), ("windows", "no")], [test, bind].concat()),
     ] {
-        let ran = if set.contains(&("has_scripts", "yes")) {
-            ran.replace("<test><-d></tmp/lib>\n", "")
-        } else {
-            ran
-        };
         assert_eq!(log_in(set, "").0, ran, "{set:?}");
     }
 }

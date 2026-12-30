@@ -17,6 +17,8 @@ history, ", "" \- find commands again
 A shell that is typed to adds each command to the file
 .LR $history ,
 which is one for all windows, and stays when the machine is stopped if there is a disk.
+The shell makes it when it isn't there, for its owner only.
+A secret that is typed in a command is in it too.
 .PP
 .B \&"
 prints the commands in it that start with the arguments, the latest last, and each only once.
@@ -40,10 +42,15 @@ grep diskfs $history
 .TP
 .B $home/lib/history
 Each line is a command; where one had several lines there is the character 1 between them.
-To keep no history, put
-.L history=()
-in
-.BR $home/lib/profile .
+.PP
+To keep no history, have these lines in
+.BR $home/lib/profile ,
+which is read in place of
+.BR /rc/lib/profile :
+.EX
+\&. /rc/lib/profile
+history=()
+.EE
 .SH SEE ALSO
 .IR rc (1),
 .IR grep (1),
@@ -53,9 +60,27 @@ The status of
 .B \&""
 is
 .L "no such command"
-if there is none.
+if there is none, and that of
+.B \&"
+is
+.L "no history"
+if
+.L $history
+is empty.
+The shell empties it when it can't write to the file.
 .SH BUGS
 The file only grows.
 It takes additions only, so remove it to start again.
+.PP
+Until files have owners that are checked, others can read it.
+.PP
+A command with the character 1 in it comes back with a newline there.
+In one that
+.B \&""
+runs,
+.L $*
+is what
+.B \&""
+was given.
 .PP
 What is typed to a program, and not to the shell, isn't in it.

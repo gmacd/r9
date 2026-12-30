@@ -107,6 +107,14 @@ impl Machine for System {
         file.map(|file| file.into_fd() as u32).map_err(error)
     }
 
+    fn open_private(&mut self, path: &[u8]) -> Result<u32, Error> {
+        const PRIVATE: u32 = 0o600;
+        let path = text(path)?;
+        let file = File::append(path, libr9::DMAPPEND | PRIVATE);
+        let file = file.or_else(|_| File::append(path, PRIVATE));
+        file.map(|file| file.into_fd() as u32).map_err(error)
+    }
+
     fn pipe(&mut self) -> Result<(u32, u32), Error> {
         let (reader, writer) = File::pipe().map_err(error)?;
         Ok((reader.into_fd() as u32, writer.into_fd() as u32))

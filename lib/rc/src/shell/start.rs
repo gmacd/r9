@@ -244,20 +244,27 @@ impl Shell<'_> {
     }
 
     /// Add `command` to the file `$history`, if there is one, as a line in which [`LINE_END`] is
-    /// for each newline.  When that fails, the shell says so and keeps no more.
+    /// for each newline.  When that fails, the shell says so and keeps no more, but an interrupt
+    /// only loses this command.
     fn keep(&mut self, command: &[u8]) {
         let Some(path) = self.variable(b"history").first().cloned() else { return };
-        let mut line = command.trim_ascii().to_vec();
+        let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n');
+        let start = command.iter().position(|byte| !is_blank(byte)).unwrap_or(command.len());
+        let end = command.iter().rposition(|byte| !is_blank(byte)).map_or(start, |last| last + 1);
+        let mut line = command[start..end].to_vec();
         for byte in line.iter_mut().filter(|byte| **byte == b'\n') {
             *byte = LINE_END;
         }
         line.push(b'\n');
         let status = self.variable(b"status").to_vec();
-        let added = self.machine.open(&path, Mode::Append).and_then(|file| {
+        let added = self.machine.open_private(&path).and_then(|file| {
             let written = self.machine.write(file, &line);
             self.machine.close(file).and(written)
         });
-        if self.check(&path, added).is_none() {
+        if let Err(error) = added
+            && error.message() != "interrupted"
+        {
+            self.fail(&path, &error);
             self.set(b"history", Vec::new());
         }
         self.set_private(b"status", status);

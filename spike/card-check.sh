@@ -56,6 +56,16 @@ hasnt() { ! tr -d '\r' <"$log" | grep -q -e "$1" || fail "there: $1"; }
 : >"$log"
 cargo xtask image --size 128M "$dir/card.img" >/dev/null 2>&1 || fail "no card"
 cp -r target/user/card "$dir/card"
+# Four shells that add to the history at once, after it was removed.
+cat >"$dir/card/lib/many" <<'END'
+rm $history
+for(i in 1 2 3 4){
+	for(j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) echo echo $i $j | rc -i >/dev/null >[2=1] &
+	jobs=($jobs $apid)
+}
+for(i in $jobs) wait $i
+echo kept `{wc -l <$history} `{ls -l $history}
+END
 echo "only on the disk" >"$dir/card/lib/extra"
 cp target/user/card/bin/wc "$dir/card/bin/ls"
 cargo xtask mkfs "$dir/disk" 64M "$dir/card" >/dev/null 2>&1 || fail "no image"
@@ -76,9 +86,10 @@ hasnt "did not end"
 cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
 
 window='while(! {mount /srv/wsys /mnt && test -d /mnt/1} >[2]/dev/null) sleep 1; cat /mnt/1/wctl; ps'
-run "$window"'; cat $home/note; echo a b c d | wc; ls -l $history; " ls; halt' "$halted" "$drive"
+run "$window"'; cat $home/note; echo a b c d | wc; ls -l $history; " ls; rc /lib/many; halt' "$halted" "$drive"
 has "40 60 900 600 visible"
 has "^a-rw------- .*/lib/history"
+has "^kept 80 a-rw------- "
 has "^ls /boot/bin/wc; echo a b c | wc; "
 has " wsys"
 has "kept"

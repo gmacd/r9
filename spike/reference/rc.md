@@ -185,7 +185,7 @@ the last of them and runs it in a shell of its own. Commands that start with `"`
 r9 differs, as history is to outlast the window and the machine:
 
 - An interactive shell adds what it reads to the file `$history`, if that is set. The profile sets it to `$home/lib/history`.
-  There it is made a file that is only added to, so that shells which write at once lose nothing. A `ramfs`, which is the home without a disk, has no such files.
+  The shell makes it, for its owner only and as a file that is only added to, so that shells which write at once lose nothing, also after it was removed. A `ramfs`, which is the home without a disk, has no such files.
 - The scripts look in that file. So they need no prompt of a certain form, and find commands of several lines.
 - `""` runs the command in the shell itself, so that `cd` and assignments work.
 

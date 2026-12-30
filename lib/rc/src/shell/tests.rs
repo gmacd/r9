@@ -305,6 +305,10 @@ impl Directories for Fake {
 }
 
 impl Machine for Fake {
+    fn open_private(&mut self, path: &[u8]) -> Result<u32, Error> {
+        self.open(path, Mode::Append)
+    }
+
     fn open(&mut self, path: &[u8], mode: Mode) -> Result<u32, Error> {
         let path = self.path(path)?;
         self.interrupt_window(&path)?;
@@ -1735,6 +1739,24 @@ fn a_history_that_fails_is_given_up() {
     let (output, errors, _) = outcome(&mut fake, &["-i"]);
     let expected = "% rc: /none/h: file does not exist\n% % % ";
     assert_eq!((&*output, &*errors), ("false 0\n 0\n", expected));
+}
+
+/// A command is kept before it runs, each by itself, and by a shell that has any status.  An
+/// interrupt keeps the history, and an error of a write gives it up as one of an open does.
+#[test]
+fn a_history_is_kept_command_by_command() {
+    let seen = ["cat /tmp/h\ncat /tmp/h\n", "exit 'a b'\n"];
+    let (output, _, status) = outcome(&mut with_history(&seen, "/tmp/h"), &["-i"]);
+    assert_eq!(&*output, "cat /tmp/h\ncat /tmp/h\ncat /tmp/h\n");
+    assert_eq!(&*status, "a b");
+    let mut fake = with_history(&["echo a \r\n", " \t echo b \t\n"], "/tmp/h");
+    outcome(&mut fake, &["-i"]);
+    assert_eq!(fake.files["/tmp/h"].0, b"echo a \r\necho b\n");
+
+    let too_long = format!("echo $status $#history #{}\n", "x".repeat(64));
+    let mut fake = with_history(&["false\n", &too_long, &too_long], WINDOW);
+    let (output, errors, _) = outcome(&mut fake, &["-i"]);
+    assert_eq!((&*output, errors.matches("bad argument").count()), ("false 0\n 0\n", 1));
 }
 
 /// `""` of the profile prints the command that `"` gives it, and runs it in the shell.
