@@ -53,10 +53,13 @@ A window's directory:
 | `fbctl` | `width height pitch x8r8g8b8 start` | `double`, `flip`, `flip x y width height` |
 | `fbmem` | the path of a segment with both pictures | |
 | `label` | the title | sets it |
-| `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete` |
-| `mouse`, `kbd` | as the kernel's, for this window (T13) | |
+| `wctl` | `x y width height visible` or `hidden`, and ` current` for the window with the keys | `move x y`, `resize x y width height`, `top`, `bottom`, `current`, `hide`, `unhide`, `delete`; for the text `cut`, `snarf`, `paste`, `send`, `scroll` |
+| `mouse` | as the kernel's, for this window (T13) | `m x y` puts the mouse there (T19) |
+| `kbd` | as the kernel's, for this window (T13) | |
 | `cons` | what is typed while nobody has `kbd` open (T14) | adds to the window's text |
 | `consctl` | | `rawon`, `rawoff`, `notegroup pid` |
+| `text` | all of the window's text, as it was at the open | |
+| `snarf` | what was cut or copied last, in any window | replaces it, once the file is closed |
 
 - `flip` with a rectangle says which part changed since the picture that is shown. The
   kernel's `fbctl` takes it too, and flips everything. `flip` alone means all of it.
@@ -80,6 +83,81 @@ half a drawing.
   with the picture copied, so a program that was there before can't draw in it.
 - `wsys` removes the segment's name at `double`, when the program has attached it. Until
   then another program could open it.
+
+## When a window gets another size
+
+By `resize x y width height` in `wctl`, by an edge, or by two clicks on the title. Each side is 8 pixels at least and 4096 at most, and both
+pictures take 64 MiB at most. A `resize` to the size there is only moves the window, as `move` does.
+
+`wsys` gives the window new memory, with as much of the shown picture as fits at the top left and black beside it. What was opened before is
+of the old size for good, and what is opened after is of the new one:
+
+| Opened before | After the resize |
+|---|---|
+| `fb` | every read and write fails with `window resized` |
+| `fbctl` | `double` and `flip` fail with `window resized`; a read gives the new size |
+| the memory of `fbmem`, attached | still the program's: it can read and write it, and nobody sees that. `wsys` has let go of it, so it is freed when the program detaches it or ends |
+| `mouse` | stays open. The next message starts with `r` in place of `m`, and is the same otherwise |
+| `cons`, `kbd`, `wctl`, `label` | as before. The text is wrapped anew |
+
+**What a program does.** One that uses `Pixels`:
+
+1. Open `/dev/mouse`, and then `Pixels::open()`. In this order no resize is missed.
+2. Lay out and draw by `pixels.screen()`, and `flip()`.
+3. `Ok(Flipped::Resized)` means that this picture was of the old size and is not shown. `Pixels` has taken the window again by then. Go to 2 and
+   draw everything, twice, as neither of the two new pictures is known.
+4. When a message of the mouse has `input::says_resized`, draw and `flip()`, which then says `Resized` if no flip did before. `Pointer::parse`
+   takes the message as any other: it says where the mouse is, and has a press in it if one was next.
+
+Nothing else is needed: no size is in the message, and `Pixels` has no call for it.
+
+**A read that sleeps.** A read of `mouse` that waits is answered with the `r` message at once, wherever the mouse is, also when the window is hidden or not the current one. It is one
+message however many resizes there were. Only one that has `mouse` open is told. A read of `kbd` or `cons` is not, so a program with a process
+for each has the one that reads the mouse tell the other.
+
+**The old mapping** must be given up and the new `fbmem` attached; `Pixels` does both. Until then drawing in the old one does nothing and does no harm. Its size
+is the old one, so no address goes away under a program that is in the middle of a picture.
+
+**A `flip` of the old size** changes nothing on the screen, and is told by its error. One that was on its way before the resize is answered as shown.
+
+**Without `Pixels`**: on `window resized` open `fb` again, then `fbctl`, read the size, then `fbmem`, attach, `double`. If that says `window resized` too, start again. `fb` can be
+opened while the old one is still open, so the window doesn't show its text in between.
+
+**Who may open `fb` anew**: while the old one is open, only one of the same attach, which is the same mount: the program itself and whoever shares its name space or a copy of it.
+Any other gets `file in use`, as before the resize. `wsys` can't tell two programs of one mount apart, so of those the first to open `fb` after a resize has the window,
+and the other's `Pixels::flip` fails with `file in use`. So don't run two programs that draw in one window: before a resize the second is refused, after it either may be.
+
+**After `delete`** the files fail with `window is gone`, those opened before a resize too, and a read of `mouse` that waits ends with that. `wsys` keeps no memory for the window, so
+a program may go on for as long as it likes, and what it has attached goes with it. `Pixels::flip` gives an error then, never `Resized`.
+
+A program that ignores all this keeps its old picture at the top left. Popups can't be resized.
+
+## `snarf`, for a program with a buffer of its own
+
+One text for all windows, 512 KiB at most, in each window's directory as `/dev/snarf`.
+
+- **Copy or cut:** open `/dev/snarf` with `OWRITE | OTRUNC`, write all pieces one after the other, close. The others see the new text at the close, all at once.
+  Without `OTRUNC` a first write at offset 0 replaces the text too, and one at its end adds to it.
+- **Paste:** open, read to the end, close. A reader gets the text as it was at its open, whatever is written meanwhile.
+- A write beyond the limit fails with `too much text for snarf`, and the write is then as if it had not been; what was written before it still counts at the close.
+- 16 openings of `snarf` and `text` at once, in all windows together. Any more fail, so don't keep the file open.
+- Any bytes may be in it. Who types what it holds must not take a control character for a key.
+
+`acme` reads it at each Paste and writes it at each Cut and Snarf, and keeps its own buffer for when there is no such file.
+
+## A program that moves the mouse
+
+`m x y` written to `mouse`, in pixels of the window. It has to be the current window, with the place in it, on the screen and with no other window above, and no menu,
+question or hold may have the mouse. The file can be opened to write also while another has it open to read.
+
+- The write is answered at once. The reader's **next message then has the new place**, with the buttons as they are, as if the user had moved the mouse. It has none if the mouse was there.
+- The user's next move goes on from there, since the kernel's mouse is what is moved: `A x y` written to `#i/mousein`, which leaves the buttons.
+- Four moves at most after each key and each press or release of a button. A program that moved it again and again would keep the user from the other windows.
+
+## The width of a text
+
+The scroll bar takes the first column, 10 pixels, of a window that shows its text and is 40 pixels wide or more. So 440 pixels have 43 columns of text and not 44. `fbctl` gives the
+same size as before: where a program draws there is no bar.
 
 ## Frames
 

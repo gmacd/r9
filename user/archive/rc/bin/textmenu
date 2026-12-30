@@ -1,0 +1,20 @@
+#!/bin/rc
+# The menu for the text of window $1, which wsys runs when the middle button is pressed there, or the
+# right one with the Shift key. The mouse is on Scroll when it comes, which loses no text and runs
+# nothing. An error is shown in a menu of one item, until a click.
+rfork n
+mount /srv/wsys /mnt || exit
+wctl=/mnt/$1/wctl
+choice=`{menu Cut Snarf Scroll Paste Send}
+switch($"choice){
+case Cut
+	echo cut >$wctl
+case Snarf
+	echo snarf >$wctl
+case Scroll
+	echo scroll >$wctl
+case Paste
+	echo paste >$wctl || menu 'Paste: '^$"status >/dev/null
+case Send
+	echo send >$wctl || menu 'Send: '^$"status >/dev/null
+}

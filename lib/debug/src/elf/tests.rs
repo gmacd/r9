@@ -110,3 +110,23 @@ fn a_damaged_file_does_no_harm() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn the_search_ends_after_the_most_sections() {
+    let mut reads = 0;
+    let found = names_range(|at, buf| {
+        reads += 1;
+        buf.fill(0);
+        if at == 0 && buf.len() == HEADER_LEN {
+            buf[..6].copy_from_slice(MAGIC);
+            buf[40] = 64;
+            buf[58..62].copy_from_slice(&[64, 0, 0xff, 0xff]);
+        } else if buf.len() == SECTION_LEN {
+            buf[32] = 200;
+        }
+        Ok::<_, Error>(())
+    });
+    assert_eq!(found, Err(Error::NoNames));
+    assert_eq!(reads, 2 + 2 * u32::from(u16::MAX));
+}

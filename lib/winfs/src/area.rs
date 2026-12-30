@@ -17,6 +17,12 @@ impl Rect {
         Rect { left, top, right: left + width, bottom: top + height }
     }
 
+    /// The one with these sides, unless one is negative or an end is no number.
+    pub fn checked(left: i32, top: i32, width: i32, height: i32) -> Option<Rect> {
+        let (right, bottom) = (left.checked_add(width)?, top.checked_add(height)?);
+        (width >= 0 && height >= 0).then_some(Rect { left, top, right, bottom })
+    }
+
     pub const fn is_empty(&self) -> bool {
         self.left >= self.right || self.top >= self.bottom
     }
@@ -67,6 +73,16 @@ impl Rect {
     /// Whether the pixel at `x`, `y` is in this.
     pub fn has(&self, x: i32, y: i32) -> bool {
         (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+
+    /// The one that goes `by` pixels further on each side.
+    pub const fn grown(&self, by: i32) -> Rect {
+        Rect {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
     }
 
     pub const fn moved(&self, x: i32, y: i32) -> Rect {

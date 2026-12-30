@@ -14,19 +14,22 @@
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
-//! [`processes`] says which processes there are, and what brings the input together, and
-//! [`programs`] how commands are run.
+//! [`processes`] says which processes there are, and what brings the input together,
+//! [`programs`] how commands are run, and [`files`] how they get at the editor's own files.
 //!
 //! All messages that wait are taken before one picture is drawn, and nothing is shown when nothing
-//! has changed.  Then comes what commands have printed, for a moment only, so that one that prints
-//! without end holds nothing up.
+//! has changed.  Then comes what commands have printed and asked for, for a moment only, so that
+//! one that prints without end holds nothing up.
 //!
 //! Files are read and written by the process that has the editor, so nothing is drawn meanwhile,
 //! and a word at the end of the first row says so where it may take long.  What is typed then is
 //! done after it.  A file server that doesn't answer holds up the program until it is killed or
 //! its window deleted.
 //!
-//! The window's size is asked for once, in [`main`], and what was cut stays in the editor.
+//! When the window gets another size, a picture isn't shown and says so, or the mouse does, and all
+//! is laid out and drawn anew.  `mouse` is opened before the pictures, so that none is missed.  What
+//! is cut goes to `/dev/snarf`, which all windows have, before a command runs or the program waits,
+//! and is taken from there when it is pasted.
 
 #![no_std]
 #![no_main]
@@ -35,6 +38,7 @@
 extern crate alloc;
 
 mod disk;
+mod files;
 mod processes;
 mod programs;
 
@@ -140,7 +144,9 @@ fn serve(
         let is_repeating = session.editor.is_repeating();
         tick = tick.or(Some(now + i64::from(TICK) * NS_PER_MS)).filter(|_| is_repeating);
         if !input.is_waiting()? && !programs.is_waiting() {
-            input.wait(tick.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
+            let look = session.commands().next().is_some().then_some(now + programs::LOOK);
+            let until = tick.or(look);
+            input.wait(until.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
         }
         if tick.take_if(|at| libr9::nsec() >= *at).is_some() {
             session.tick();
@@ -153,11 +159,15 @@ fn serve(
                 break;
             }
         }
+        session.share_snarf(disk);
         programs.carry_out(session);
         programs.look(session);
+        programs.answer(session);
         let end = libr9::nsec() + MOMENT;
         while programs.is_waiting() {
-            programs.hear(session)?;
+            if programs.hear(session, disk)? {
+                return Ok(());
+            }
             if input.is_waiting()? || libr9::nsec() >= end {
                 break;
             }
@@ -176,6 +186,10 @@ fn take(session: &mut Session, disk: &mut Disk, input: &mut Input) -> Result<boo
                 (len, false)
             }
             Ok(Some((Message::Mouse(pointer), len))) => (len, session.mouse(pointer, disk)),
+            Ok(Some((Message::Resized, len))) => {
+                disk.draw_all(&mut session.editor)?;
+                (len, false)
+            }
             Ok(Some((Message::Turn, len))) => {
                 input.give_turn();
                 (len, false)

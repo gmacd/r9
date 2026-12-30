@@ -187,7 +187,7 @@ fn taken(code: &str, lowered: &mut Lowered) -> Option<u64> {
 }
 
 /// The value of an immediate, shifted or not, or `None` when it is not one.
-fn constant(text: &str) -> Option<u64> {
+pub fn constant(text: &str) -> Option<u64> {
     let (n, shift) = text.split_once(", lsl #").unwrap_or((text, "0"));
     number(n)?.checked_shl(number(shift)?.try_into().ok()?)
 }

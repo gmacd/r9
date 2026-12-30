@@ -2655,7 +2655,7 @@ fn check_kill_x_carries_on() {
 /// which that leaves alone, and `kill kill` prints none for itself.
 fn check_kill_name_prints() {
     let cat = BlockedCat::start();
-    let line = alloc::format!("echo kill >/proc/{}/ctl\n", cat.pid);
+    let line = alloc::format!("@ echo kill >/proc/{}/ctl\n", cat.pid);
     harness::capture("/boot/bin/kill", &["cat"], b"").expect_ok(&line);
     cat.end("");
     harness::capture("/boot/bin/kill", &["kill"], b"").expect_ok("");
