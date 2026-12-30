@@ -74,7 +74,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-63 | Unit and boot checks depend on a quiet machine | one of five open |
 | S-64 | Left in disks that can only be read: images on them, harmless leftovers, a card taken out | open |
 | S-65 | No sound when the Pi 500+ is restarted from Raspberry Pi OS: HDMI's clock is off | open |
-| S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | very likely done with S-93 |
+| S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | done with S-93, as far as can be told |
 | S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | open, after M9-T18 |
 | S-69 | RP1's Ethernet may still receive into memory after a network boot | done but for the board |
@@ -85,7 +85,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
 | S-92 | While a file is replaced, there is a moment without it | open |
-| S-93 | On a busy host a script of a few commands takes half a minute, or r9 stands still | done, but for the stress run and the board |
+| S-93 | On a busy host a script of a few commands takes half a minute, or r9 stands still | done, but for the board |
 | S-94 | Near the end of its stack, a panic can't print the stack | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
