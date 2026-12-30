@@ -1389,7 +1389,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 26] = [
+const TESTED: [&str; 27] = [
     "port",
     "ninep",
     "heap",
