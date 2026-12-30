@@ -232,6 +232,7 @@ const ENDING_MS: u64 = 50;
 /// the middle when `wsys` starts, and the server may have been stopped before it was told.
 fn check_both_killed() {
     let is_free = |path: &str, mode| wait_until(|| File::open(path, mode).is_ok());
+    expect(wait_until(|| processes().is_empty()), "an old wsys goes on");
     capture("/boot/bin/wsys", &[], b"").expect_ok("");
     let ours = processes();
     expect(ours.len() == PROCESSES, "wsys has too few processes");
@@ -244,7 +245,7 @@ fn check_both_killed() {
     expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
     expect(wait_until(|| !processes().contains(&ours[4])), "wsys sends notes yet");
     libr9::sleep(ENDING_MS);
-    expect(processes().contains(&ours[3]), "one of the two ended the others");
+    expect(processes().contains(&ours[3]), "somebody ended the group");
     write_file("/dev/mousein", b"A 5 5 0");
     write_file("/dev/mousein", b"A 6 6 0");
     expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
