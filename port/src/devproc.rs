@@ -377,6 +377,7 @@ fn segment_line(segment: &Segment, holders: usize) -> Text<SEGMENT_MAX> {
         Kind::Data => "Data",
         Kind::Bss => "Bss",
         Kind::Stack => "Stack",
+        Kind::Thread => "Thread",
         Kind::Shared => "Shared",
     };
     let mark = if segment.perms.write { ' ' } else { 'R' };
@@ -579,7 +580,7 @@ impl Dev for Processes {
 
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         if is_root(chan) {
-            let pids = proc::pids().into_iter().filter(|&pid| pid != 0);
+            let pids = proc::pids()?.into_iter();
             type Number = Text<20>;
             let files = ROOT_FILES
                 .iter()

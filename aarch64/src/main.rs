@@ -158,6 +158,7 @@ pub extern "C" fn main9(dtb_va: usize) {
         panic!("error:Couldn't mark unused pages as free: err: {:?}", err);
     }
 
+    kstack::make_tables();
     let stack = match kstack::alloc() {
         Ok(stack) => stack,
         Err(err) => panic!("error:Couldn't allocate a kernel stack: {err}"),
@@ -1075,7 +1076,8 @@ const CROWD_TRIES: usize = 5;
 
 /// The crowd self-test: a program has more processes than there are CPUs compute, sleep, fork,
 /// exec, write memory they share and end, all at once.  Then they use one descriptor group, one
-/// name space, a mounted server and a pipe together, and last some read all that `/proc` has of
+/// name space, a mounted server and a pipe together, 10000 that share the memory of the program
+/// start and end, and last some read all that `/proc` has of
 /// others that fork, exec and end.  It ends well only if each did it right.
 /// Every CPU must have run some of them, and all memory be given back.  Then it prints how many
 /// CPUs did.

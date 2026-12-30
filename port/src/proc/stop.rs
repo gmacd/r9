@@ -815,6 +815,9 @@ mod tests {
         assert!(call_of(target).is_some_and(|call| call.ended.is_some_and(|(is, _)| is == 5)));
         enter(target, || panic!("it stopped after the call"));
         assert_eq!((call_of(target), calls(target, None::<fn()>)), (None, (5, true)));
+        let status = crate::arch::splhi();
+        assert_eq!(call(|| panic!("a call that nobody traces is recorded"), || 5), 5);
+        crate::arch::splx(status);
 
         trace_it();
         set_running(me);

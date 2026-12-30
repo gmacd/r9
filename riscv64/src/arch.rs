@@ -254,6 +254,7 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     _sp: usize,
     _argc: usize,
     _argv: usize,
+    _thread: usize,
 ) {
     panic!("riscv64: user mode is not implemented");
 }

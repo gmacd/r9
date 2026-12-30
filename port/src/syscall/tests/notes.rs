@@ -162,7 +162,7 @@ fn a_new_program_has_clean_fp_registers() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let _lock = crate::proc::lock_for_test();
     // SAFETY: in a test this enters nothing.
-    let enter = || unsafe { enter_user_args(0, 0, 0, 0) };
+    let enter = || unsafe { enter_user_args(0, 0, 0, 0, 0) };
     for start in [&enter as &dyn Fn(), &|| user_start(0, 0, 0, 0, 0)] {
         set_fp_for_test(7);
         let _ = catch_unwind(AssertUnwindSafe(start));

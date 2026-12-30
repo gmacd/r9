@@ -26,6 +26,8 @@ pub enum Kind {
     Bss,
     /// The stack: read and write.
     Stack,
+    /// The stack of a process that shares the memory of another: read and write.
+    Thread,
     /// Memory shared with other processes: read, and write when the attach asked.
     Shared,
 }
@@ -48,7 +50,7 @@ impl Perms {
     pub const fn of(kind: Kind) -> Perms {
         match kind {
             Kind::Text => Perms { write: false, exec: true },
-            Kind::Data | Kind::Bss | Kind::Stack | Kind::Shared => {
+            Kind::Data | Kind::Bss | Kind::Stack | Kind::Thread | Kind::Shared => {
                 Perms { write: true, exec: false }
             }
         }
@@ -85,6 +87,15 @@ impl Segment {
         self.base < other.top && other.base < self.top
     }
 
+    /// The first address that no other segment may have.  A page below a stack stays free, so that
+    /// one that overflows faults.
+    pub const fn lowest(&self) -> usize {
+        match self.kind {
+            Kind::Stack | Kind::Thread => self.base - PAGE_SIZE_4K,
+            _ => self.base,
+        }
+    }
+
     /// The segment's size in bytes.
     pub const fn size(&self) -> usize {
         self.top - self.base
@@ -106,6 +117,10 @@ pub const USTKTOP: usize = 0x0000_ff80_0000_0000;
 
 /// The size of a user stack.
 pub const USTACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// The smallest stack of a process that shares the memory of another.  The largest is
+/// [`USTACK_SIZE`].
+pub const THREAD_STACK_MIN: usize = 16 * 1024;
 
 /// The segments of one address space: a fixed array of at most
 /// [`MAX_SEGMENTS`] segments, kept non-overlapping.
@@ -176,15 +191,15 @@ impl Default for Segments {
 }
 
 /// The highest address where `len` bytes, a whole number of pages, fit below the stack in
-/// `segs` and between the others there, or `None` when there is no room or no stack.  A
-/// page below the stack stays free, so that a stack that overflows faults.
+/// `segs` and between the others there, or `None` when there is no room or no stack.  What is
+/// [below](Segment::lowest) a stack stays free.
 pub fn room_for<'a>(segs: impl Iterator<Item = &'a Segment> + Clone, len: usize) -> Option<usize> {
     let stack = segs.clone().find(|seg| seg.kind == Kind::Stack)?;
-    let mut top = stack.base - PAGE_SIZE_4K;
+    let mut top = stack.lowest();
     loop {
         let base = top.checked_sub(len).filter(|&base| base >= UZERO)?;
-        match segs.clone().find(|seg| seg.base < top && base < seg.top) {
-            Some(seg) => top = seg.base,
+        match segs.clone().find(|seg| seg.lowest() < top && base < seg.top) {
+            Some(seg) => top = seg.lowest(),
             None => return Some(base),
         }
     }

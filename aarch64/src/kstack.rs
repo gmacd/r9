@@ -24,7 +24,7 @@ const PAGES: usize = STACK_SIZE / PAGE_SIZE_4K;
 
 /// The number of slots the free list tracks.  The virtual region is much
 /// larger, so the number of slots can grow without moving the region.
-const NUM_SLOTS: usize = 64;
+const NUM_SLOTS: usize = port::proc::NPROC;
 
 /// The virtual address of slot `idx` of the region, 32 KiB-aligned.
 const fn slot_va(idx: usize) -> usize {
@@ -137,6 +137,38 @@ fn stack_pages(
         }
     }
     Some(pages)
+}
+
+/// The slots whose stacks one table maps.
+const SLOTS_OF_A_TABLE: usize = vm::PageSize::Page2M.size() / SLOT_SIZE;
+
+/// Make the page tables of all slots, which stay for good, so that no later stack needs one and what
+/// is allocated for a process is all given back with it.
+pub fn make_tables() {
+    let page = pagealloc::allocate_physpage().expect("kstack: no page for a table");
+    let is_made = vm::with_kernel_pagetable(|table| {
+        (0..NUM_SLOTS).step_by(SLOTS_OF_A_TABLE).all(|idx| {
+            let map = table.map_phys_range(
+                &mut vm::PhysPageAllocator {},
+                &vm::VmTraitImpl {},
+                PhysRange::with_pa_len(page, PAGE_SIZE_4K),
+                vm::VaMapping::Addr(stack_va(idx)),
+                vm::Entry::rw_kernel_data(),
+                vm::PageSize::Page4K,
+                vm::RootPageTableType::Kernel,
+            );
+            let unmap = table.unmap_range(
+                &vm::VmTraitImpl {},
+                VirtRange::with_len(stack_va(idx), PAGE_SIZE_4K),
+                vm::PageSize::Page4K,
+                vm::RootPageTableType::Kernel,
+                |_| {},
+            );
+            map.is_ok() && unmap.is_ok()
+        })
+    });
+    assert!(is_made, "kstack: no table");
+    pagealloc::free_physpage(page).expect("kstack: the page is free");
 }
 
 /// Allocate a kernel stack: reserve the next slot of the region, allocate

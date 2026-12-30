@@ -54,6 +54,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     pagealloc,
+    usercopy::{arch_user_copy_in, arch_user_copy_out},
     vm::{self, VmTrait},
 };
 use port::{
@@ -580,7 +581,8 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
 /// Copy `len` bytes at the user address `addr` of the space to `dst`, or give `false` when the
 /// range is not mapped there.  They are read through the user mapping, so the space is loaded for
 /// that, and then what was loaded before is again.  Interrupts are masked for as long as it takes,
-/// and the caller sees to it that nobody writes that memory meanwhile.
+/// and the bytes are what the program itself could read, one after another: a neighbour may write
+/// them meanwhile.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_copy_out(
     aspace: usize,
@@ -601,11 +603,12 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
         while offset < len && user_leaf_entry(addr + offset).is_some() {
             let from = addr + offset;
             let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
-            // SAFETY: the leaf found above maps the page of `from` in the loaded space, and every
-            // user page is readable.  Interrupts are masked and nobody changes the entries, so it
-            // stays mapped, and the caller's `dst` has room for `len` bytes.
-            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, dst.add(offset), chunk) };
-            offset += chunk;
+            // SAFETY: the caller's `dst` has room for `len` bytes.
+            let copied = unsafe { arch_user_copy_in(from, dst.add(offset), chunk) };
+            offset += copied.done;
+            if copied.done < chunk {
+                break;
+            }
         }
         offset >= len
     })
@@ -638,13 +641,12 @@ pub unsafe extern "Rust" fn arch_aspace_write(
             return unsafe { write_text(va, offset, src, len) };
         }
         let owned = own_page(va);
-        if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
-            // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to
-            // which the kernel has no reference, and the caller's `src` has `len` bytes, which fit
-            // in it.
-            unsafe { arch_page_write(leaf.phys_addr().addr(), offset, src, len) };
+        if owned != Owned::Yes {
+            return owned;
         }
-        owned
+        // SAFETY: the caller's `src` has `len` bytes.
+        let copied = unsafe { arch_user_copy_out(addr, src, len) };
+        if copied.done == len { Owned::Yes } else { Owned::NotWritable }
     })
 }
 

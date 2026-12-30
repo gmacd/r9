@@ -61,6 +61,7 @@ mod stacks;
 mod steps;
 mod stops;
 mod texts;
+mod threads;
 mod times;
 mod traces;
 mod usb;
@@ -302,6 +303,7 @@ extern "C" fn main() {
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
             crowd::check();
             shares::check();
+            threads::stress();
             inspect::stress();
             stops::stress();
             breaks::stress();
@@ -406,6 +408,7 @@ fn check_all() {
     crashes::check();
     stacks::check();
     forks::check();
+    threads::check();
     texts::check();
     inspect::check();
     stops::check();

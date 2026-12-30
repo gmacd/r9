@@ -399,7 +399,8 @@ pub fn replace_image(
             notes.forget_handler();
         }
         let file = core::mem::replace(&mut proc.file, loaded.file);
-        Replaced { space: old, was_alone, file }
+        let stack = proc.thread_stack.take();
+        Replaced { space: old, was_alone, stack, file }
     })
 }
 

@@ -45,8 +45,8 @@ pub struct Traced {
 }
 
 /// Do a system call of the running process, which `run` does and gives the result of.  One that is
-/// traced stops first, and only for that `call` tells which it is.  The machine calls this with interrupts masked, and they are so when `run` begins
-/// and is to have them so when it returns.  The caller goes to user mode by
+/// traced stops first, and only for that `call` tells which it is.  The machine calls this with
+/// interrupts masked, and they are so when `run` begins and is to have them so when it returns.  The caller goes to user mode by
 /// [`before_user`](note::before_user), which does the stop at the end.
 #[inline]
 pub fn call(call: impl FnOnce() -> Call, run: impl FnOnce() -> u64) -> u64 {

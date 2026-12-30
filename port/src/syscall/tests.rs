@@ -11,8 +11,8 @@ mod scripts;
 mod states;
 
 /// The flags of the groups name a call with [`RFPROC`] and without, but not both
-/// flags of one group, and [`RFNOWAIT`] only with it.  No flags at all and any other
-/// flag, such as Plan 9's `RFMEM` and `RFNOMNT`, are refused.
+/// flags of one group, and [`RFNOWAIT`] and [`RFMEM`] only with it.  No flags at all and any other
+/// flag, such as Plan 9's `RFNOMNT`, are refused.
 #[test]
 fn rfork_flags_take_rfork_and_the_group_flags() {
     assert!(rfork_flags_ok(RFPROC));
@@ -34,8 +34,9 @@ fn rfork_flags_take_rfork_and_the_group_flags() {
         for flag in [RFFDG, RFCFDG, RFNAMEG, RFCNAMEG, RFENVG, RFCENVG] {
             assert!(rfork_flags_ok(proc | flag));
             assert_eq!(rfork_flags_ok(proc | flag | RFNOWAIT), proc != 0);
+            assert_eq!(rfork_flags_ok(proc | flag | RFMEM), proc != 0);
         }
-        for other in [RFFDG | RFCFDG, RFENVG | RFCENVG, RFNAMEG | RFCNAMEG, 1 << 5, 1 << 14] {
+        for other in [RFFDG | RFCFDG, RFENVG | RFCENVG, RFNAMEG | RFCNAMEG, 1 << 14] {
             assert!(!rfork_flags_ok(proc | other));
         }
     }
@@ -45,8 +46,9 @@ fn rfork_flags_take_rfork_and_the_group_flags() {
 /// The `rfork` flags have the values of Plan 9's `libc.h`.
 #[test]
 fn the_rfork_flags_are_plan_9s() {
-    let flags = [RFNAMEG, RFENVG, RFFDG, RFNOTEG, RFPROC, RFNOWAIT, RFCNAMEG, RFCENVG, RFCFDG];
-    assert_eq!(flags, [0x1, 0x2, 0x4, 0x8, 0x10, 0x40, 0x400, 0x800, 0x1000]);
+    let flags =
+        [RFNAMEG, RFENVG, RFFDG, RFNOTEG, RFPROC, RFMEM, RFNOWAIT, RFCNAMEG, RFCENVG, RFCFDG];
+    assert_eq!(flags, [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x400, 0x800, 0x1000]);
 }
 
 /// A child that ended with `reason`.

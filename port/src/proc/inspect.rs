@@ -2,14 +2,16 @@
 //! and the file it runs, and what it writes: the registers and the memory.
 //!
 //! Registers and memory are read only from a process that is still: asleep, stopped or kept after a
-//! fault, and no CPU has it.  Then its registers are at the top of its kernel stack, no CPU has
-//! its space loaded, and nothing changes either while the table lock is held.  So each piece is
-//! copied in one hold of that lock, a page at most, into a buffer of the kernel: the process can
-//! neither run nor end meanwhile, and there is nothing to give back.  Between two pieces it may do both.
+//! fault, and no CPU has it.  Then its registers are at the top of its kernel stack, and it can
+//! neither run nor end while the table lock is held.  So each piece is copied in one hold of that
+//! lock, a page at most, into a buffer of the kernel, and there is nothing to give back.  Between
+//! two pieces it may do both.  Others that have the same memory may run all along, and write what
+//! is read, so a piece is not a picture of one moment.
 //!
 //! Only a [stopped](super::stop) process is written, in the same way.  One that is asleep may be in
-//! a call that uses its memory, or that sets a register when it is done.  A page that others have
-//! too is copied first, and so is one of text, so that a breakpoint is in one process alone.
+//! a call that uses its memory, or that sets a register when it is done.  A page that other spaces
+//! have too is copied first, and so is one of text, so that a breakpoint is in one space alone.  Text
+//! is written only while no CPU has any process with that memory.
 //!
 //! What else is told of a process is copied out in one hold too, references to its files among
 //! it, which the caller lets go of with no lock held, since that may close them.
@@ -54,11 +56,21 @@ fn with_still<R>(pid: Pid, f: impl FnOnce(&Proc) -> crate::Result<R>) -> crate::
 /// Run `f` with the live process `pid`, or fail when there is none or it is not stopped, or its CPU
 /// has not let go of it yet.  This holds the table lock.
 fn with_stopped<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> crate::Result<R>) -> crate::Result<R> {
-    with_live(pid, |proc| match (proc.state, proc.cpu) {
-        (State::Stopped, None) => f(proc),
+    with_table(|table| {
+        let idx = stopped_slot(table, pid)?;
+        f(&mut table.procs[idx])
+    })
+}
+
+/// The slot of the live process `pid`, which must be stopped as [`with_stopped`] says.
+fn stopped_slot(table: &Table, pid: Pid) -> crate::Result<usize> {
+    let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
+    let idx = table.procs.iter().position(is_it).ok_or(super::info::ERR_GONE)?;
+    match (table.procs[idx].state, table.procs[idx].cpu) {
+        (State::Stopped, None) => Ok(idx),
         (State::Stopped, _) => Err(ERR_RUNNING),
         _ => Err(ERR_NOT_STOPPED),
-    })
+    }
 }
 
 /// The kernel stack of `proc`, with the registers of its program at the top.
@@ -161,6 +173,9 @@ pub fn read_memory(
 /// Write `bytes` to the memory `space` of the process `pid`, which must be stopped, from `addr` on, and
 /// return how many: up to the end of the segment, or to where it could go on no more.  Fails as
 /// [`read_memory`] does, and with [`ERR_PERM`] for a segment that is only read and is not text.
+/// Text is written only while no CPU has a process with that memory, else this fails with
+/// [`ERR_RUNNING`]: a CPU may not run an instruction as it is changed, and sees the new one for
+/// sure only after its return from the kernel.
 /// When there is no memory for the copy of a page it is tried again [without](with_room) the
 /// processes that are kept after a fault.
 pub fn write_memory(
@@ -169,9 +184,14 @@ pub fn write_memory(
     addr: usize,
     bytes: &[u8],
 ) -> crate::Result<usize> {
-    let write = |proc: &mut Proc, at: usize, piece: &[u8]| {
+    let write = |table: &Table, idx: usize, at: usize, piece: &[u8]| {
+        let proc = &table.procs[idx];
         let (aspace, segment) = memory_at(proc, space, at)?;
-        if !segment.perms.write && segment.kind != Kind::Text {
+        if segment.kind == Kind::Text {
+            if proc.space.as_ref().is_some_and(|space| table.is_running(space)) {
+                return Err(ERR_RUNNING);
+            }
+        } else if !segment.perms.write {
             return Err(ERR_PERM);
         }
         let len = piece.len().min(segment.top - at);
@@ -182,21 +202,28 @@ pub fn write_memory(
         }
     };
     in_pieces(addr, bytes.len(), |at, range| {
-        with_room(|| with_stopped(pid, |proc| write(proc, at, &bytes[range.clone()])))
+        with_room(|| {
+            with_table(|table| {
+                let idx = stopped_slot(table, pid)?;
+                write(table, idx, at, &bytes[range.clone()])
+            })
+        })
     })
 }
 
-/// The segments of the process `pid`, its own first and then what it has attached, each with how
+/// The segments of the process `pid`, its own first, then what it has attached, and then the stacks of
+/// those who joined its memory, each with how
 /// many hold its memory: for text the processes that run it and the execs that load it, for
 /// shared memory the processes and the files, and 1 for what is the process's own.
 pub fn segments(pid: Pid) -> crate::Result<Vec<(Segment, usize)>> {
     let mut list = Vec::new();
-    list.try_reserve_exact(MAX_SEGMENTS + MAX_ATTACHED).map_err(|_| ERR_NOMEM)?;
+    list.try_reserve_exact(MAX_SEGMENTS + MAX_ATTACHED + MAX_STACKS).map_err(|_| ERR_NOMEM)?;
     let text = with_live(pid, |proc| {
         let Some(space) = &proc.space else { return Ok(None) };
         Ok(space.layout.with_leaf(|contents| {
             list.extend(contents.segments.iter().map(|&segment| (segment, 1)));
             list.extend(contents.attached.iter().map(attach::Attached::with_holders));
+            list.extend(contents.stacks.iter().map(|&stack| (stack, 1)));
             contents.text.clone()
         }))
     })?;

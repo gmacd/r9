@@ -184,6 +184,11 @@ impl Notes {
         Ok(unsafe { new.assume_init() })
     }
 
+    /// Take over the handler of a process that this one joins, but none that runs.
+    pub(super) fn inherit_handler(&mut self, parent: &Notes) {
+        self.handler = parent.handler;
+    }
+
     /// Take over from the process that forks what its child has too.
     pub(super) fn inherit(&mut self, parent: &Notes) {
         self.handler = parent.handler;
@@ -192,6 +197,18 @@ impl Notes {
         self.context = parent.context;
         self.fp = parent.fp;
         self.errstr = parent.errstr;
+    }
+
+    /// Be in the handler at `at`.
+    #[cfg(test)]
+    pub(super) fn handle_for_test(&mut self, at: usize) {
+        (self.handler, self.is_handling) = (at, true);
+    }
+
+    /// The handler, and whether it runs.
+    #[cfg(test)]
+    pub(super) fn handler_for_test(&self) -> (usize, bool) {
+        (self.handler, self.is_handling)
     }
 
     /// Forget the handler, for an exec.

@@ -5,6 +5,7 @@ use crate::arch::{
     fork_state_free, kstack_alloc,
 };
 use crate::devroot;
+use crate::segment::Segment;
 
 /// Make a kernel process running `entry(arg)`: a free slot, a kernel stack
 /// and a context that starts [`proc_start`](super::sched::proc_start) on the stack.  The process is
@@ -94,6 +95,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
             sp: loaded.sp,
             argc: loaded.argc,
             argv: loaded.argv,
+            thread: 0,
         });
         proc.user_state = None;
         proc.dying = false;
@@ -199,12 +201,15 @@ pub fn regroup(flags: u64) -> crate::Result<()> {
 /// Make a copy of `own`, the space of the running process, with its text and what is attached, at
 /// the same addresses.  Each page is copied when one of the two first writes it.  On failure
 /// nothing is left of it.  The machine takes a few pages at a time and interrupts come in between,
-/// so a large program holds off nobody.  Nobody maps or unmaps anything in `own` meanwhile.
+/// so a large program holds off nobody.  Nobody maps or unmaps anything in `own` meanwhile.  Others
+/// that have it may write: the child has all that was written before something the caller has seen.
 fn copy_space(own: &Space) -> crate::Result<Arc<Space>> {
     own.change(|| {
         let (segments, text) =
             own.layout.with_leaf(|contents| (contents.segments, contents.text.clone()));
+        let stacks = stacks::copy_list(own)?;
         let child = Space::new(aspace_make().ok_or(ERR_NOCOPY)?, segments, None)?;
+        child.layout.with_leaf(|contents| contents.stacks = stacks);
         let copied = copy_pages(own.aspace(), child.aspace())
             .and_then(|()| match text {
                 Some(text) if !text.map(child.aspace()) => Err(ERR_NOCOPY),
@@ -266,43 +271,124 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
 /// Try [`rfork`] once.
 #[inline(never)]
 fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
-    let me = up().expect("rfork: no process to fork from");
-    let (own, mut child_files) = with_table(|table| {
-        let proc = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        (proc.space.clone(), (proc.file.clone(), proc.cwd.clone()))
-    });
-    let Some(own) = own else {
-        return Err("rfork: the caller has no address space");
+    let kin = Kin::new(flags)?;
+    let mut space = Some(copy_space(&kin.own)?);
+    let child = match fork_state(frame) {
+        Some(state) => add_child(kin, flags, Start::Copy(state), &mut space)
+            .inspect_err(|_| fork_state_free(state)),
+        None => Err(ERR_NOSTATE),
     };
-    let mut groups = Groups::new(flags)?;
-    let mut child_notes = Some(note::Notes::new()?);
-    let child_space = copy_space(&own)?;
-    let child_state = match fork_state(frame) {
-        Some(state) => state,
-        None => {
-            space::discard(child_space);
-            return Err(ERR_NOSTATE);
-        }
+    if let Some(space) = space {
+        space::discard(space);
+    }
+    child
+}
+
+/// How a process starts that joins the space of the running one.
+#[derive(Clone, Copy)]
+pub struct Thread {
+    /// Where its program starts.
+    pub entry: usize,
+    /// How long its stack is.
+    pub stack_len: usize,
+    /// What it starts with, as its argument and as its thread pointer.
+    pub arg: usize,
+}
+
+/// Make a child of the running process that has the same memory, and not a copy, and that starts as
+/// `thread` says, on a [stack](stacks) of its own.  All else is as for [`rfork`], but that it has
+/// only the note handler of the caller, and not one that runs.
+/// Fails with [`ERR_BADADDR`](crate::dev::ERR_BADADDR) when the entry is not in the text.
+pub fn rfork_thread(flags: u64, thread: Thread) -> crate::Result<Pid> {
+    broken::with_room(|| try_rfork_thread(flags, thread))
+}
+
+/// Try [`rfork_thread`] once.
+#[inline(never)]
+fn try_rfork_thread(flags: u64, thread: Thread) -> crate::Result<Pid> {
+    let kin = Kin::new(flags)?;
+    let space = Arc::clone(&kin.own);
+    let is_text = |segment: &&Segment| segment.perms.exec;
+    if space.with_layout(|layout| layout.find(thread.entry).filter(is_text).is_none()) {
+        return Err(crate::dev::ERR_BADADDR);
+    }
+    let stack = stacks::map(&space, thread.stack_len)?;
+    let entry = UserEntry {
+        entry: thread.entry,
+        sp: stack.top,
+        argc: thread.arg,
+        argv: 0,
+        thread: thread.arg,
     };
-    let mut child_space = Some(child_space);
+    add_child(kin, flags, Start::Joined(entry, stack.base), &mut Some(Arc::clone(&space)))
+        .inspect_err(|_| stacks::unmap(&space, stack.base))
+}
+
+/// What the running process hands on to a child, but for the memory.
+struct Kin {
+    parent: Pid,
+    own: Arc<Space>,
+    file: Option<Arc<Chan>>,
+    cwd: Option<Arc<Chan>>,
+    groups: Groups,
+    notes: Box<note::Notes>,
+}
+
+impl Kin {
+    fn new(flags: u64) -> crate::Result<Kin> {
+        let parent = up().expect("rfork: no process to fork from");
+        let (own, file, cwd) = with_table(|table| {
+            let proc = &table.procs[table.slot_of(parent).expect("rfork: process has no slot")];
+            (proc.space.clone(), proc.file.clone(), proc.cwd.clone())
+        });
+        let own = own.ok_or("rfork: the caller has no address space")?;
+        let groups = Groups::new(flags)?;
+        Ok(Kin { parent, own, file, cwd, groups, notes: note::Notes::new()? })
+    }
+}
+
+/// How a child starts.
+#[derive(Clone, Copy)]
+enum Start {
+    /// From the state that the machine saved, as a copy of the caller.
+    Copy(usize),
+    /// At an entry, on the stack that is there.
+    Joined(UserEntry, usize),
+}
+
+/// Make the child of the running process that has `kin`, and `space` as its memory, and starts by
+/// `start`.  A failure leaves `space` to the caller.  Else only the child has it, which may have
+/// ended, and freed it, before this returns.
+fn add_child(
+    kin: Kin,
+    flags: u64,
+    start: Start,
+    space: &mut Option<Arc<Space>>,
+) -> crate::Result<Pid> {
+    let Kin { parent: me, own, file, cwd, mut groups, notes } = kin;
+    let mut given = Some((notes, file, cwd));
     let child = TABLE.with(|table| {
-        if table.procs[table.slot_of(me).expect("rfork: process has no slot")].must_wake() {
+        let my_idx = table.slot_of(me).expect("rfork: process has no slot");
+        if table.procs[my_idx].must_wake() {
             return Err(crate::dev::ERR_INTERRUPTED);
         }
-        let Some(idx) = table.free_slot() else {
-            return Err(ERR_NOPROCS);
-        };
-        let stack = match kstack_alloc() {
-            Some(stack) => stack,
-            None => return Err(ERR_NOSTACKS),
-        };
-        let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
+        let idx = table.free_slot().ok_or(ERR_NOPROCS)?;
+        let stack = kstack_alloc().ok_or(ERR_NOSTACKS)?;
+        let (mut notes, file, cwd) = given.take().expect("it is given once");
+        let parent = &table.procs[my_idx];
         let (name, args, program) = (parent.name, parent.args, parent.program);
         let mut note_group = parent.note_group;
         let stops = parent.stops.inherited();
-        if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
-            child.inherit(parent);
+        if let Some(parent) = &parent.notes {
+            match start {
+                Start::Copy(_) => notes.inherit(parent),
+                Start::Joined(..) => notes.inherit_handler(parent),
+            }
         }
+        let (user_state, user_entry, thread_stack) = match start {
+            Start::Copy(state) => (Some(state), None, parent.thread_stack),
+            Start::Joined(entry, stack) => (None, Some(entry), Some(stack)),
+        };
         if flags & RFNOTEG != 0 {
             note_group = table.new_note_group();
         }
@@ -318,11 +404,11 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.program = program;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
-        proc.user_entry = None;
-        proc.user_state = Some(child_state);
+        proc.user_entry = user_entry;
+        proc.user_state = user_state;
         crate::arch::fp_save(&mut proc.fp);
         proc.dying = false;
-        proc.notes = child_notes.take();
+        proc.notes = Some(notes);
         proc.note_group = note_group;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
@@ -331,8 +417,9 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
-        proc.space = child_space.take();
-        (proc.file, proc.cwd) = core::mem::take(&mut child_files);
+        proc.space = space.take();
+        proc.thread_stack = thread_stack;
+        (proc.file, proc.cwd) = (file, cwd);
         groups.swap(proc);
         proc.errstr = ErrStr::new();
         start_context(idx, stack);
@@ -340,15 +427,6 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         table.make_ready(idx);
         Ok(pid)
     });
-    match child {
-        Ok(pid) => Ok(pid),
-        Err(err) => {
-            drop((groups, child_files, child_notes));
-            fork_state_free(child_state);
-            if let Some(space) = child_space {
-                space::discard(space);
-            }
-            Err(err)
-        }
-    }
+    drop((groups, given, own));
+    child
 }
