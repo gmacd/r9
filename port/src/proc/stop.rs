@@ -199,8 +199,8 @@ fn go_on(table: &mut Table, idx: usize) -> crate::Result<()> {
     Ok(())
 }
 
-/// Have the process `pid` go on, or take back a stop or a step that has not come yet.  Who waits for it is
-/// told [`ERR_NOT_STOPPED`].
+/// Have the process `pid` go on, or take back a stop or a step that has not come yet.  Who waits
+/// for it is told [`ERR_NOT_STOPPED`].
 pub fn start(pid: Pid) -> crate::Result<()> {
     with_table(|table| {
         let idx = user_slot(table, pid)?;
@@ -688,8 +688,8 @@ mod tests {
         step(target)
     }
 
-    /// A step sets the frame once, has every return trap until the instruction is done, and then the
-    /// process stops, once.  A trap that nobody wants any more does nothing.
+    /// A step sets the frame once, has every return trap until the instruction is done, and then
+    /// the process stops, once.  A trap that nobody wants any more does nothing.
     #[test]
     fn a_step_ends_with_a_stop() {
         let (_guard, me, target) = setup();

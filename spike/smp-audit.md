@@ -187,6 +187,9 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - **No page left.** The hold ends with nothing changed, the kept processes are freed outside of it, and the write is tried in a new hold, which looks at everything again.
 - **A breakpoint.** Whether somebody waits is read in a hold at the trap, and the process stops in a second one, on its way back. Who waited may have gone in between. Then it is Stopped with nobody waiting, as after a wait that was interrupted.
   A `start` in between takes that stop back, in the hold in which it says so. The process then comes to the breakpoint again.
+- **A step.** `step` sets the mark in the slot and SPSR.SS in the frame in the hold in which the process is made ready, so no CPU has it yet. The mark is read in the same hold as the decision to go on.
+  MDSCR_EL1 is the CPU's own. It is set after that hold, with interrupts masked up to the `eret`, and cleared at the next entry from user mode, before anything can be scheduled. So no other process returns with it.
+  A `start` or a stop that comes between the hold and the `eret` finds the process running: the trap then sees in a new hold that the mark is gone, and does nothing.
 
 ## Stops
 

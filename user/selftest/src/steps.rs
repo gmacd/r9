@@ -4,7 +4,7 @@ use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::breaks::{brk, expect_written, memory, set_registers};
-use super::harness::expect;
+use super::harness::{Ran, capture, expect};
 use super::inspect::{PC, SP, registers};
 use super::interrupt::child;
 use super::notes::collect;
@@ -16,6 +16,9 @@ const STEPS: usize = 2000;
 /// The numbers of the system calls.
 const SLEEP: u64 = 4;
 const EXEC: u64 = 17;
+
+/// What [`steps_atomic`] counts.
+static COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the process that waits for it is to go on.
 static MAY_CALL: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +41,15 @@ global_asm!(
     "svc #0",
     "ret",
     ".size steps_call, . - steps_call",
+    ".globl steps_atomic",
+    ".type steps_atomic, %function",
+    "steps_atomic:",
+    "ldxr x9, [x0]",
+    "add x9, x9, #1",
+    "stxr w10, x9, [x0]",
+    "cbnz w10, steps_atomic",
+    "b steps_atomic",
+    ".size steps_atomic, . - steps_atomic",
     ".popsection",
     sleep = const SLEEP,
 );
@@ -45,6 +57,8 @@ global_asm!(
 unsafe extern "C" {
     /// Count in x9 and sleep, for ever.
     fn steps_walk() -> !;
+    /// Add to `count` in one piece, for ever.
+    fn steps_atomic(count: *mut u64) -> !;
     /// Do a system call, whose number is in x8.
     fn steps_call();
 }
@@ -55,6 +69,85 @@ pub fn check() {
     check_a_note();
     check_an_exec();
     libr9::println!("steps: ok");
+    check_a_program();
+    check_an_atomic();
+    check_the_errors();
+    libr9::println!("db: ok");
+}
+
+/// Run `db` with `args` and the commands `input`.
+fn db(args: &[&str], input: &str) -> Ran {
+    capture("/boot/bin/db", args, input.as_bytes())
+}
+
+/// Expect that `ran` printed the lines `wanted`, `*` for any, and nothing else.
+#[track_caller]
+fn expect_lines(ran: &Ran, wanted: &[&str]) {
+    let is_line = |(found, wanted): (&str, &&str)| match wanted.split_once('*') {
+        Some((start, end)) => found.starts_with(start) && found.ends_with(end),
+        None => found == *wanted,
+    };
+    let is_right = ran.output.lines().count() == wanted.len()
+        && ran.output.lines().zip(wanted).all(is_line)
+        && ran.errors.is_empty()
+        && ran.status.is_empty();
+    if !is_right {
+        libr9::eprintln!("{}{}{}", ran.output, ran.errors, ran.status);
+    }
+    expect(is_right, "db printed something else");
+}
+
+/// A program is stopped before its first instruction, at a breakpoint by its name, and after a
+/// step from there, and then runs to its end, whose status is told.
+fn check_a_program() {
+    let commands = "break main\ncont\nstep\nstack\ndelete main\nbreak\ncont\nregs\n";
+    let ran = db(&["/boot/bin/test", "a", "=", "a"], commands);
+    let started = ["hang: _start+0x0", "break main+0x0", "breakpoint: main+0x0"];
+    let stepped = ["step: main+0x4", "    main+0x4", "    _start+* perhaps", "* ended"];
+    expect_lines(&ran, &[&started[..], &stepped].concat());
+    let ran = db(&["/boot/bin/test", "a", "=", "b"], "cont\n");
+    expect_lines(&ran, &["hang: _start+0x0", "* ended: false"]);
+    let ran = db(&["/boot/bin/test", "a", "=", "a"], "kill\n");
+    expect_lines(&ran, &["hang: _start+0x0"]);
+}
+
+/// A process that counts by an atomic sequence is stepped over that, from a breakpoint at its
+/// start, and counts on when `db` has left it.
+fn check_an_atomic() {
+    let count = COUNT.as_ptr();
+    // SAFETY: the loop changes only the count and registers that a call may change.
+    let pid = child(0, || unsafe { steps_atomic(count) });
+    let commands = "break steps_atomic\ncont\nstep\ncont\nstep 40\ncont\nstep\n";
+    let ran = db(&[&alloc::format!("{pid}")], commands);
+    let (at, behind) = ("breakpoint: steps_atomic+0x0", "step: steps_atomic+0xc");
+    let started = ["stop: *", "break steps_atomic+0x0", at, behind];
+    expect_lines(&ran, &[&started[..], &[at, "step: steps_atomic+*", at, behind]].concat());
+    let counted = || {
+        expect_sent(pid, "stop");
+        let found = u64::from_le_bytes(memory(pid, count as u64));
+        expect_sent(pid, "start");
+        found
+    };
+    let before = counted();
+    libr9::sleep(5);
+    expect(before > 0 && counted() > before, "it doesn't count on");
+    expect_sent(pid, "kill");
+    collect("killed");
+}
+
+/// A program that isn't there, a process that isn't there, a wrong command, and wrong arguments.
+fn check_the_errors() {
+    let missing = "db: /boot/bin/nothing: file does not exist\n";
+    let ran = db(&["/boot/bin/nothing"], "");
+    expect(ran.errors == missing && ran.output.contains(" ended: "), "db started nothing");
+    let gone = db(&["999999999"], "");
+    let is_told = gone.errors.starts_with("db: 999999999: ") && !gone.status.is_empty();
+    expect(is_told && gone.output.is_empty(), "db found a process");
+    let ran = db(&["/boot/bin/test", "a", "=", "a"], "jump\nkill\n");
+    expect(ran.errors == "db: jump: no such command\n", "db did a wrong command");
+    for wrong in [&[][..], &["1", "2"], &["-a"]] {
+        db(wrong, "").expect_error("", "usage: db pid | program [arg ...]\n", "usage");
+    }
 }
 
 /// Wait until the process `pid`, which may be asleep in a call, has come to the stop it is to make.
@@ -73,7 +166,6 @@ fn wait_stopped(pid: u64) {
 #[track_caller]
 fn step(pid: u64) -> [u64; 34] {
     expect_sent(pid, "step");
-    wait_stopped(pid);
     expect_reason(pid, " step");
     registers(pid)
 }

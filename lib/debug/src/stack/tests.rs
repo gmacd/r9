@@ -4,6 +4,11 @@ use crate::records;
 
 /// A table of `functions`, each a start, a length and a name.
 fn table(functions: &[(u32, u32, &str)]) -> Vec<u8> {
+    table_from(0, functions)
+}
+
+/// The same with starts that count from `base`.
+pub(crate) fn table_from(base: u64, functions: &[(u32, u32, &str)]) -> Vec<u8> {
     let (mut entries, mut names) = (Vec::new(), Vec::new());
     for (start, len, name) in functions {
         for word in [*start, *len, names.len() as u32] {
@@ -13,6 +18,7 @@ fn table(functions: &[(u32, u32, &str)]) -> Vec<u8> {
     }
     let mut bytes = vec![0; HEADER_LEN];
     bytes[..4].copy_from_slice(&MAGIC.to_le_bytes());
+    bytes[8..16].copy_from_slice(&base.to_le_bytes());
     bytes[16..20].copy_from_slice(&((entries.len() / ENTRY_LEN) as u32).to_le_bytes());
     bytes[20..].copy_from_slice(&(names.len() as u32).to_le_bytes());
     bytes.extend(entries);

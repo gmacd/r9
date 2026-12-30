@@ -1,0 +1,104 @@
+.TH DB 1
+.SH NAME
+db \- debug a program
+.SH SYNOPSIS
+.B db
+.I pid
+.br
+.B db
+.I program
+[
+.I arg ...
+]
+.SH DESCRIPTION
+.I Db
+stops the process
+.IR pid ,
+or starts
+.I program
+and stops it before its first instruction.
+Then it reads commands from the standard input, one in a line:
+.TP
+.B stack
+Print a line for each function that the program is in, the newest first.
+.TP
+.B regs
+Print the registers.
+.TP
+.BI mem " address \fR[\fP words \fR]\fP"
+Print memory in words of 8 bytes, 4 of them if no number is given.
+.TP
+.BI break " address"
+Set a breakpoint: the program stops before it does the instruction there.
+Without an address, print the breakpoints.
+.TP
+.BI delete " address"
+Take a breakpoint away.
+Without an address, take all away.
+.TP
+.BI step " \fR[\fP count \fR]\fP"
+Do one instruction, or
+.IR count .
+A system call is one, and so is a short sequence that is atomic.
+.TP
+.B cont
+Go on, up to a breakpoint, a note or a fault.
+.TP
+.B kill
+End the process, and
+.IR db .
+.TP
+.B quit
+Take the breakpoints out, have the process go on, and end.
+The end of the input does the same.
+.PP
+An
+.I address
+is a number in hex that starts with a digit, or the name of a function, and then perhaps
+.B +
+and a number in hex.
+The last part of a name, as in
+.L main
+for
+.LR ls::main ,
+is enough when no other function has it.
+.PP
+An interrupt stops the program.
+One that is asleep in a system call stops only when that is done.
+Until then its registers and its memory can be read, and a
+.L step
+or
+.L cont
+waits.
+.SH EXAMPLES
+.TP
+.L "db /bin/ls /tmp"
+Debug
+.IR ls .
+.TP
+.L "echo stack | db 57"
+Print where process 57 is, and have it go on.
+.SH FILES
+.B /proc/*/ctl
+.br
+.B /proc/*/mem
+.br
+.B /proc/*/regs
+.br
+.B /proc/*/text
+.SH SEE ALSO
+.IR broke (1),
+.IR ps (1),
+.IR stack (1)
+.SH BUGS
+A program that
+.I db
+starts has the same standard input.
+.br
+When the program executes another one, the names are still those of the first.
+.br
+A process that crashed has no names here;
+.IR stack (1)
+prints them.
+.br
+A breakpoint inside of an atomic sequence keeps the program from ever leaving it.

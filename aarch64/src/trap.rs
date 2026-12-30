@@ -516,23 +516,20 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// child's saved state from — and the result written back to x0, a write
 /// from EL0 to a page that is to be copied first is made again once
 /// [`port::proc::own_page`] has done that, with interrupts masked unless memory is short, a `brk`
-/// that a debugger waits for stops the process, as does the end of a step, and any other synchronous exception from EL0 ends
-/// the process with a short reason.  An IRQ from EL0 that finds the process killed ends it after the
-/// preemption check, so a process killed while it was switched out there
-/// ends as soon as it runs again.  An `svc` from EL0 runs its dispatch with
-/// interrupts enabled, masked again before the frame is restored, so a long
-/// call does not block the tick and an interrupt taken in the call nests on
-/// the stack below the frame; a process killed during the call ends at this
-/// return, once the call has released what it holds.  Notes are delivered at all these
-/// returns, which may change the frame to enter a handler.  An `svc` whose
-/// dispatch comes back returns through the frame's link, already the
-/// instruction after the `svc`, as the exception saved it when it was taken:
-/// the `exits` call and an unknown number end the process before the
-/// dispatch comes back, so every call that reaches the return is one that
-/// returns.  An FIQ or SError taken from EL0 is a kernel fault, taken as it
-/// is from EL1: an SError is asynchronous and need not belong to the process
-/// that was running, and the kernel never enables FIQ, so both stop the
-/// kernel on the fatal path below, as they do from EL1.
+/// that a debugger waits for stops the process, as does the end of a step, and any other
+/// synchronous exception from EL0 ends the process with a short reason.  An IRQ from EL0 that finds
+/// the process killed ends it after the preemption check, so a process killed while it was switched
+/// out there ends as soon as it runs again.  An `svc` from EL0 runs its dispatch with interrupts
+/// enabled, masked again before the frame is restored, so a long call does not block the tick and
+/// an interrupt taken in the call nests on the stack below the frame; a process killed during the
+/// call ends at this return, once the call has released what it holds.  Notes are delivered at all
+/// these returns, which may change the frame to enter a handler.  An `svc` whose dispatch comes
+/// back returns through the frame's link, already the instruction after the `svc`, as the exception
+/// saved it when it was taken: the `exits` call and an unknown number end the process before the
+/// dispatch comes back, so every call that reaches the return is one that returns.  An FIQ or
+/// SError taken from EL0 is a kernel fault, taken as it is from EL1: an SError is asynchronous and
+/// need not belong to the process that was running, and the kernel never enables FIQ, so both stop
+/// the kernel on the fatal path below, as they do from EL1.
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
@@ -1029,8 +1026,8 @@ pub unsafe extern "Rust" fn arch_set_user_step(stack: usize) {
     unsafe { (*(frame as *mut TrapFrame)).spsr_el1 |= SPSR_STEP };
 }
 
-/// Set [`MDSCR_STEP`] on this CPU.  The `eret` looks at it, so it has to be synchronized before that
-/// (D2.12.10).  The kernel itself takes no debug exception, as MDSCR_EL1.KDE is 0.
+/// Set [`MDSCR_STEP`] on this CPU.  The `eret` looks at it, so it has to be synchronized before
+/// that (D2.12.10).  The kernel itself takes no debug exception, as MDSCR_EL1.KDE is 0.
 ///
 /// # Safety
 /// Interrupts must be masked until the return to user mode.

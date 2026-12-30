@@ -22,13 +22,14 @@
 //! process to die as [`kill`](crate::proc::kill) says: one that is asleep dies when something else
 //! wakes it.  The others are for debuggers, and [`proc::stop`] says what a stop is.  `stop` asks
 //! for one and waits until the process is still, `waitstop` only waits, `start` has a stopped
-//! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.  `step` does that for one instruction, and a system call is one.
+//! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.
+//! `step` does that for one instruction, and a system call is one.
 //! `hang` has the process, and children that it forks from then on, stop after each exec, and
 //! `nohang` ends that.  A read gives the pid and, when it is stopped, why: `stop`, `hang`,
-//! `breakpoint`, `step`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
-//! reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all that
-//! still does something.  It has given back all it had when the write returns, unless a CPU still
-//! has it or another process is ending it.
+//! `breakpoint`, `step`, or `note` and the note, or `pending` when it is to stop, or `broken` and
+//! the reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all
+//! that still does something.  It has given back all it had when the write returns, unless a CPU
+//! still has it or another process is ending it.
 //!
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to

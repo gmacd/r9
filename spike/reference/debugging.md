@@ -460,13 +460,14 @@ What that leaves open, settled for T8:
 Settled for T9, with what the Arm ARM says (section 5):
 
 - **`step`** is `startstop` for one instruction, with the same waiter and the same errors. The reason is `step` when the instruction was done. When a note is due, it stops with `note` and nothing was run; the next `step` delivers the note and stops at the first instruction of the handler.
-- **A system call** under `step` runs whole, and the process stops after it. If it sleeps, the process is still, as with `stop`, and the step is pending. An `exec` stops before the first instruction of the new program; a fork's child doesn't step.
+- **A system call** under `step` runs whole, and the process stops after it. If it sleeps, `step` waits for as long, as `startstop` does. An interrupt of the wait asks for a stop. An `exec` stops before the first instruction of the new program; a fork's child doesn't step.
 - **An interrupt** may come before the instruction or after it. `step` sets SS in the frame once, and nobody else touches it: each way out goes on where the last one was cut off. The slot has a mark that a step is under way, until the step exception, an `svc` that is done, or another stop.
 - **`MDSCR_EL1` belongs to a CPU**, so it is set for each way out of a process that has the mark, with an `isb` before the `eret`, and cleared at its next entry, before anything else can be scheduled. Interrupts are masked between.
 - **At the start** each CPU clears its OS lock and, where it comes from EL2, has debug exceptions go to EL1 (MDCR_EL2.TDE 0), whose value after a reset may be anything.
 - **`db`** is a user of `/proc` only. `db <pid>` stops a process and takes it; `db <program> [arguments]` starts one with `hang`. Commands come from the standard input a line at a time, so a script can drive it. An address is a number in hex, a name, or a name `+` a number.
 - **Its breakpoints** are in the program only while it runs: they are taken out at each stop, so `mem` and `stack` show the real instructions, and a `db` that is killed at its prompt leaves none behind.
   `cont` from a breakpoint steps once with none in, then puts all in and goes on. `quit` takes them out and starts the process.
+  They can't be taken out of a process that is asleep in a call when the wait is interrupted. Then `mem` shows the instructions in their place, and the next `cont`, `step` or `quit` waits for the call. One whose instruction isn't as it was, as after an exec, is left alone.
 - **An atomic on the way.** Before a `step`, `db` looks at the instruction. At a load-exclusive it looks for the store-exclusive in the next 16 instructions, puts a breakpoint behind it and behind each branch that leaves the sequence, and runs to one of them. If it finds none, it says so and doesn't step.
 
 ### Names

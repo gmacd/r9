@@ -1,9 +1,11 @@
 //! Where the table of names is in a program's ELF file, by the file's section headers, and where
 //! its instructions are, by the program headers.
 
+use alloc::vec::Vec;
+use core::ops::Range;
+
 use crate::names::{LEN_MAX, SECTION};
 use crate::{Error, array, u32_at};
-use core::ops::Range;
 
 /// The length of the ELF header of a 64-bit file.
 const HEADER_LEN: usize = 64;
@@ -67,6 +69,27 @@ pub fn names_range<E: From<Error>>(
         return Ok(section.range);
     }
     Err(Error::NoNames.into())
+}
+
+/// The bytes of a table of names that are read at once.
+const PIECE: usize = 64 << 10;
+
+/// The table of names in an ELF file, unchecked, which `read` reads as for [`names_range`].
+pub fn read_names<E: From<Error>>(
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let range = names_range(&mut read)?;
+    let mut names = Vec::new();
+    let mut at = range.start;
+    while at < range.end {
+        let len = usize::try_from(range.end - at).map_or(PIECE, |rest| rest.min(PIECE));
+        names.try_reserve(len).map_err(|_| Error::NoMemory)?;
+        let done = names.len();
+        names.resize(done + len, 0);
+        read(at, &mut names[done..])?;
+        at += len as u64;
+    }
+    Ok(names)
 }
 
 /// Where the instructions of a program are: in the first segment that is loaded to be executed.
