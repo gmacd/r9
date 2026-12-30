@@ -292,7 +292,7 @@ The first is recommended. The server's own end stays with the server. A server o
 
 ### 7.5 Servers
 
-- `lib/fileserver` does the checks, once for all: walk, open, create, remove and wstat by the rules of `intro(5)` and `stat(5)`. A tree gives the owner, the group and the mode of a file, and answers whether a user is in a group or leads it.
+- `lib/fileserver` does the checks, once for all: walk, open, create, remove and wstat by the rules of `intro(5)` and `stat(5)`. The cases are in `permissions.md`. A tree gives the owner, the group and the mode of a file, and answers whether a user is in a group or leads it.
 - `diskfs` reads `/adm/users` when it starts, and again when told. Without the file each user leads their own group, as `ramfs` does.
 - `diskfs -a` checks nothing, to mend a file system, and only the host's owner can start it, as the disk is theirs.
 - `ramfs` keeps the owner of each file.
