@@ -1,7 +1,7 @@
 //! Spin locks, which CPUs get in turn.
 //!
 //! Whoever releases a lock that others wait for offers it to the next of their CPUs, in a circle, so
-//! while all CPUs run, a CPU waits for one turn of each other at most.  Under an emulator the host may
+//! while all CPUs run, a CPU that waits sees each other begin one turn at most before its own.  Under an emulator the host may
 //! not be running just that CPU.  So once an offer has stood for [`PATIENCE`] looks, any CPU that waits
 //! takes the lock.  A lock that only the next in line may take is of no use for as long as that CPU
 //! is away, and with fewer CPUs of the host than of the machine nearly every release would come to that.
@@ -54,6 +54,12 @@ fn next_after(cpu: usize, waiting: u32) -> usize {
     (if above == 0 { waiting } else { above }).trailing_zeros() as usize
 }
 
+/// Whether `cpu`, which waits, may take a lock whose state is `seen`, and was for the last `looks` looks.
+fn is_for(cpu: usize, seen: u32, looks: u32) -> bool {
+    let is_free = seen & (HELD | CLOSED) == 0;
+    is_free && (seen == FREE || seen == offer_to(cpu) || looks >= PATIENCE)
+}
+
 /// A lock without data.
 struct SpinLock {
     _name: &'static str,
@@ -88,9 +94,7 @@ impl SpinLock {
             let seen = self.state.load(Ordering::Relaxed);
             looks = if seen == last { looks + 1 } else { 0 };
             last = seen;
-            let is_free = seen & (HELD | CLOSED) == 0;
-            let is_ours = seen == FREE || seen == offer_to(cpu) || looks >= PATIENCE;
-            if is_free && is_ours && self.take(seen) {
+            if is_for(cpu, seen, looks) && self.take(seen) {
                 break;
             }
             hint::spin_loop();
@@ -124,6 +128,9 @@ impl SpinLock {
 /// handler; use [`IrqLock`] for data that is.  Whichever thread holds the
 /// lock uses the `T`, so a lock can only be shared between threads if `T`
 /// can be sent between them.
+///
+/// Of several processes that wait for it on one CPU, only one may be known to wait, so for the
+/// others there is no bound.
 pub struct Lock<T: ?Sized> {
     lock: SpinLock,
     data: UnsafeCell<T>,
@@ -278,6 +285,18 @@ mod tests {
             assert_eq!(next_after(cpu, waiting), next, "after {cpu} of {waiting:#b}");
         }
         assert_eq!(next_after(2, 0b0100), 2);
+    }
+
+    /// Nobody who waits takes a lock that is held or closed, however long it has been so.
+    #[test]
+    fn patience_is_only_for_a_free_lock() {
+        for looks in [0, PATIENCE, u32::MAX] {
+            assert!(is_for(1, FREE, looks) && is_for(1, offer_to(1), looks));
+            assert_eq!(is_for(1, offer_to(2), looks), looks >= PATIENCE);
+            for seen in [HELD, CLOSED, HELD | CLOSED, offer_to(1) | CLOSED, offer_to(2) | CLOSED] {
+                assert!(!is_for(1, seen, looks), "state {seen:#b} after {looks} looks");
+            }
+        }
     }
 
     /// A release offers the lock to the next CPU that waits, who takes it at once.  Another takes it

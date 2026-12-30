@@ -576,7 +576,7 @@ no records at all, and then no stacks. It is still over 3 % for a bare call, so 
 that was free. With QEMU's four CPUs on one of the host's, r9 stood still.
 
 Now the lock is one word. Whoever releases it offers it to the next CPU that waits, in a circle. After 1000 looks, some microseconds, any CPU that waits may take it. While all CPUs run,
-as on the Pi, one waits for one turn of each other at most, as before. One compare-and-swap decides who has the lock; the order is only advice.
+as on the Pi, one waits for the turn under way and one of each other CPU, as before. One compare-and-swap decides who has the lock; the order is only advice.
 
 | virt, four CPUs | the queue | the offer | whoever is first |
 |---|---|---|---|
@@ -589,4 +589,5 @@ as on the Pi, one waits for one turn of each other at most, as before. One compa
 "Whoever is first" is simpler still, but has no bound on the Pi. The user is free to choose it, or the queue; the Pi's numbers are not known (`lock:` in the boot's output gives them).
 
 Missed ticks count as one, and the next is always ahead of now. S-9 had them taken one after another, so that none was lost. But a tick whose handler takes longer than a period then
-never lets its CPU go on. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.
+never lets its CPU go on. The changed lock alone cures the standstill that was seen, so only unit tests cover this part. If what follows the handler takes as long as is left of the
+period, the next tick comes at once, but how much is left varies, so that doesn't last. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.

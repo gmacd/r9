@@ -1213,15 +1213,15 @@ fn contend(cpus: usize) {
     }
     for _ in 0..LOCK_ROUNDS {
         let status = port::arch::splhi();
-        let start = timer::monotonic_ns();
+        let start = timer::counter_in_order();
         let end = LOCK.with(|count| {
-            let end = timer::monotonic_ns();
+            let end = timer::counter_in_order();
             *count += 1;
             (0..LOCK_TURNS).for_each(|turn| _ = core::hint::black_box(turn));
             end
         });
         port::arch::splx(status);
-        let waited = end.saturating_sub(start);
+        let waited = port::arch::counter_to_ns(end.saturating_sub(start));
         let power = (u64::BITS - waited.leading_zeros()) as usize;
         LOCK_WAITS[power.min(LOCK_WAITS.len() - 1)].fetch_add(1, Relaxed);
         LOCK_LONGEST.fetch_max(waited, Relaxed);

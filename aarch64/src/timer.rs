@@ -5,7 +5,7 @@
 //! latency.  All ticks that fall due while interrupts are masked, the machine is
 //! stalled or the handler runs are taken as one.  Taken one after another they could keep a CPU
 //! from ever leaving the interrupt: with fewer CPUs than QEMU emulates, the host may take longer
-//! than a period to run the one whose turn it is to have a lock.
+//! than a period to run the one that has a lock.
 //! The monotonic clock is read from the counter, which never runs backwards.
 //!
 //! The registers are in the Arm ARM, DDI 0487 M.d, D24.10: CNTFRQ_EL0
@@ -62,7 +62,7 @@ fn counter() -> u64 {
 /// The virtual count, read after every instruction before this one is done.
 /// Without the barrier the count may be read early, and a wait that follows a
 /// device access would start before it.
-fn counter_in_order() -> u64 {
+pub fn counter_in_order() -> u64 {
     let value: u64;
     // SAFETY: reading the count has no side effects, and the barrier only orders
     // instructions.
@@ -90,10 +90,11 @@ fn read_compare() -> u64 {
     value
 }
 
-/// Set the virtual timer's compare value, CNTV_CVAL_EL0.
+/// Set the virtual timer's compare value, CNTV_CVAL_EL0.  The barrier has the timer know it before
+/// the interrupt is ended, or the tick that was just taken could come again.
 fn write_compare(value: u64) {
     unsafe {
-        asm!("msr cntv_cval_el0, {value}", value = in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("msr cntv_cval_el0, {value}", "isb", value = in(reg) value, options(nostack, preserves_flags));
     }
 }
 
@@ -118,9 +119,9 @@ fn counter_to_ns(counter: u64, freq: u64) -> u64 {
 }
 
 /// How many periods lie between the compare value of the tick that is taken at `now` and the
-/// next: one, or as many as it takes for that to be ahead of `now`.
+/// next: as many as it takes for that to be ahead of `now`, which is none if the tick isn't due.
 fn periods_due(compare: u64, now: u64, period: u64) -> u64 {
-    now.saturating_sub(compare) / period + 1
+    now.checked_sub(compare).map_or(0, |late| late / period + 1)
 }
 
 /// On CPU 0 drive the sleep hook so timed sleeps end at their deadline, then
@@ -138,6 +139,9 @@ fn tick_handler(_id: usize) {
     }
     let (compare, period) = (read_compare(), PERIOD.load(Ordering::Relaxed));
     let periods = periods_due(compare, counter_in_order(), period);
+    if periods == 0 {
+        return;
+    }
     write_compare(compare + periods * period);
     TICKS[cpu].fetch_add(periods, Ordering::Relaxed);
     let mach = port::mach::mach();
@@ -381,7 +385,7 @@ mod tests {
             let next = 1000 + periods * 100;
             assert!(next > now && next - now <= 100, "at {now}");
         }
-        assert_eq!(periods_due(1000, 999, 100), 1);
+        assert_eq!(periods_due(1000, 999, 100), 0, "it is not due");
     }
 
     #[test]

@@ -40,8 +40,13 @@ pid=$!
 exec 3>"$dir/keys"
 wait_for "init: starting rc" "${BOOT_TIMEOUT:-90}"
 sleep 2
-cpu=$(taskset -cp $$ | sed 's/.*[ ,-]//')
-taskset -a -cp "$cpu" "$pid" >/dev/null || exit 1
+cpu=$(taskset -cp $$ | sed 's/.*: //' | tr ',' '\n' | while IFS=- read -r first last; do
+    seq "$first" "${last:-$first}"
+done | shuf -n 1)
+if ! taskset -a -cp "$cpu" "$pid" >/dev/null; then
+    echo "few-cpus-check: QEMU can't be bound to cpu $cpu" >&2
+    exit 1
+fi
 echo "cd /tmp; for(i in 1 2 3 4 5) cat /rc/bin/* >>big; sed 700q big >lines; echo ma''de lines" >&3
 wait_for "made lines" 60
 echo "split -n1 -f w lines; ls | wc -l; rm w*; echo rem''oved" >&3
