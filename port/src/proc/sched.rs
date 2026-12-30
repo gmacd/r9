@@ -349,6 +349,9 @@ pub(super) extern "C" fn proc_start() -> ! {
         proc.user_state = None;
         start
     });
+    if is_user {
+        times::leave_kernel();
+    }
     match start {
         Start::Kernel(entry, arg) => {
             crate::arch::splx(IntrStatus::Enabled);

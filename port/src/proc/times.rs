@@ -12,9 +12,6 @@
 //! what it has run since its pick, which is about a slice at most.  For the caller
 //! itself it is exact.
 //!
-//! The first steps out of the kernel of a new process or program, after [`note::before_user`],
-//! count as the program's.
-//!
 //! All is kept in steps of the counter, and turned into milliseconds only where it is shown.
 
 use super::*;
@@ -40,10 +37,12 @@ impl Clock {
     }
 
     /// Add what has passed since the last call to `part`.  The CPU may read the counter ahead of
-    /// its turn, so it can be a little less than the last time.
+    /// its turn, so it can be a little less than the last time.  Then nothing has passed, and the
+    /// next count is from that last time.
     fn count(&self, part: &AtomicU64) {
-        let now = counter();
-        let passed = now.saturating_sub(self.since.load(Ordering::Relaxed));
+        let since = self.since.load(Ordering::Relaxed);
+        let now = counter().max(since);
+        let passed = now - since;
         part.store(part.load(Ordering::Relaxed) + passed, Ordering::Relaxed);
         self.since.store(now, Ordering::Relaxed);
     }
@@ -73,6 +72,7 @@ pub fn enter_kernel() {
 }
 
 /// Count what has passed as time of the kernel, on the way to user mode, with interrupts masked.
+/// [`note::before_user`] does this, and what has more to do after that calls it again.
 pub(super) fn leave_kernel() {
     let clock = &mach().clock;
     clock.count(&clock.system);

@@ -61,7 +61,7 @@ pub const ERR_BADCTL: &str = "bad process control message";
 /// The width of the name in a status line.
 const NAME_WIDTH: usize = 27;
 
-/// The most bytes a status line holds, with both pids of twenty digits and times of 3000 years.
+/// The most bytes a status line holds, with both pids of twenty digits and times of up to three years.
 const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 6 * 12;
 
 /// The bits of a qid path below the pid, which hold the [`File`].

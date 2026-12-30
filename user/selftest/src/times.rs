@@ -40,10 +40,23 @@ fn spin() {
     }
 }
 
-/// Wait for a child, which must end well and not have run for longer than it lived.
+/// The times that the sleeper is given.
+const TRIES: usize = 10;
+
+/// Wait for a child, which must end well.
 fn ended() -> Ended {
     let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("wait", err));
-    if !ended.status.is_empty() || ended.user + ended.system > ended.real {
+    if !ended.status.is_empty() {
+        libr9::exits(&ended.status);
+    }
+    ended
+}
+
+/// Wait for a child that had none of its own, so that it can't have run for longer than it lived.
+/// One that had may run at the same time as its child, whose time is in its own.
+fn ended_alone() -> Ended {
+    let ended = ended();
+    if ended.user + ended.system > ended.real {
         libr9::println!("times: {} {} {}", ended.user, ended.system, ended.real);
         libr9::exits("selftest: a child ran for longer than it lived");
     }
@@ -62,7 +75,7 @@ fn check_spinners() {
     }
     let (mut user, mut system) = (0, 0);
     for _ in 0..SPINNERS {
-        let ended = ended();
+        let ended = ended_alone();
         if ended.user < SPENT_MS {
             libr9::exits("selftest: a child that computed has no time");
         }
@@ -80,14 +93,19 @@ fn check_spinners() {
     }
 }
 
-/// The time asleep is no time of the processor.
+/// The time asleep is no time of the processor.  A host that stalls while the kernel works out
+/// when the sleep ends makes the sleep shorter, so one good try is enough: if the time asleep did
+/// count, there would be none.
 fn check_a_sleeper() {
-    child(0, || {
-        libr9::sleep(SPENT_MS);
-        libr9::exits("")
-    });
-    let ended = ended();
-    if ended.user + ended.system + SPENT_MS > ended.real {
+    let is_good = |_| {
+        child(0, || {
+            libr9::sleep(SPENT_MS);
+            libr9::exits("")
+        });
+        let ended = ended_alone();
+        ended.user + ended.system + SPENT_MS <= ended.real
+    };
+    if !(0..TRIES).any(is_good) {
         libr9::exits("selftest: a sleep counts as time of the processor");
     }
 }
@@ -100,7 +118,7 @@ fn check_a_caller() {
         }
         libr9::exits("")
     });
-    if ended().system < SPENT_MS {
+    if ended_alone().system < SPENT_MS {
         libr9::exits("selftest: a child that made calls has no time");
     }
 }
@@ -112,7 +130,7 @@ fn check_a_grandchild() {
             spin();
             libr9::exits("")
         });
-        ended();
+        ended_alone();
         libr9::exits("")
     });
     if ended().user < SPENT_MS {

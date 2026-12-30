@@ -78,12 +78,14 @@ fn another_cpus_process_has_the_times_of_its_last_switch() {
     end();
 }
 
-/// The counter may be read early, and a time that seems to go back is none.
+/// The counter may be read early, and a time that seems to go back is none, nor counts twice.
 #[test]
 fn a_counter_read_early_takes_nothing_away() {
     let (_guard, pid) = picked_at_100();
     compute(103, 102);
     assert_eq!(own(pid)[..2], [0, 3]);
+    set_test_monotonic_ns(110);
+    assert_eq!(own(pid)[..2], [0, 10]);
     end();
 }
 
