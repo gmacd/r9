@@ -10,7 +10,7 @@
 use alloc::alloc::Layout;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{mem, ptr};
+use core::{ptr, slice};
 
 /// The allocator works in terms of an owned region of memory
 /// that is represented by a Block, which describes the region
@@ -78,6 +78,11 @@ impl BumpAlloc {
         BumpAlloc { arena, cursor: AtomicUsize::new(0) }
     }
 
+    /// Takes the end of what was allocated back, from the offset `to` on, which nothing may use.
+    fn lower(&mut self, to: usize) {
+        *self.cursor.get_mut() = to;
+    }
+
     /// Allocates the requested number of bytes with the given
     /// alignment.  Returns `None` if the allocation cannot be
     /// satisfied, otherwise returns `Some` of a pair of blocks:
@@ -117,66 +122,46 @@ impl BumpAlloc {
 
 const ALLOC_UNIT_SHIFT: usize = 6;
 const ALLOC_UNIT_SIZE: usize = 1 << ALLOC_UNIT_SHIFT;
-const MIN_ALLOC_SIZE: usize = ALLOC_UNIT_SIZE;
 const MAX_QUICK_SHIFT: usize = 14;
 const MAX_QUICK_SIZE: usize = 1 << MAX_QUICK_SHIFT;
 
-const NUM_QLISTS: usize = 14 - ALLOC_UNIT_SHIFT + 1;
-const NUM_HASH_BUCKETS: usize = 31; // Prime.
+const NUM_QLISTS: usize = MAX_QUICK_SHIFT - ALLOC_UNIT_SHIFT + 1;
 
-/// A linked block header containing size, alignment, and
-/// address information for the block.  This is used both for
-/// linking unallocated blocks into one of the free lists and
-/// for keeping track of blocks allocated from the `misc` list.
-///
-/// For irregularly sized allocations, the header keeps track of
-/// the block's layout data, its virtual address, and a link
-/// pointer.  Such a header is either not in any list, if newly
-/// allocated and not yet freed, or always in exactly one of two
-/// lists: the free list, or a hash chain of allocated blocks.
-/// We do this because we need some way to preserve the
-/// allocation size after the initial allocation from the tail,
-/// and because misc blocks can be reused in a first-fit manner,
-/// we cannot rely on a `Layout` to recover the size of the
-/// block, so we must store it somewhere.  By allocating a tag
-/// outside of the buffer, which we look up in a hash table as
-/// needed, we can maintain this information without adding
-/// additional complexity to allocation.
-///
-/// For blocks on one of the quick lists, the size, address and
-/// alignment fields are redundant, but convenient.
-///
-/// We use the link pointer to point to the next entry in the
-/// list in all cases.
-#[derive(Debug)]
+/// The units that a word of the map has a bit for.
+const WORD_UNITS: usize = u64::BITS as usize;
+
+/// What a free block starts with: the next one of its list, and its size.
 #[repr(C, align(64))]
 struct Header {
     next: Option<NonNull<Header>>,
-    addr: NonNull<u8>,
     size: usize,
-    align: usize,
 }
 
-impl Header {
-    /// Returns a new header for a block of the given size and
-    /// alignment at the given address.
-    fn new(addr: NonNull<u8>, size: usize, align: usize, next: Option<NonNull<Header>>) -> Header {
-        Header { next, addr, size, align }
-    }
-}
+type List = Option<NonNull<Header>>;
 
-/// The QuickFit allocator itself.  The allocator takes
-/// ownership of a bump allocator for the tail, and contains a
-/// set of lists for the quick blocks, as well as a misc list
-/// for unusually sized regions, and a hash table of headers
-/// describing current misc allocations.  As mentioned above,
-/// these last data are kept outside of the allocations to keep
-/// allocation simple.
+/// The QuickFit allocator itself.  It hands out whole units of 64 bytes of its arena, from the
+/// first of these that has room:
+///
+/// 1. the quick list for the size: small sizes are rounded up to a power of two, to which their
+///    blocks are aligned, and each has a list of free blocks;
+/// 2. for other requests, a larger free block, the first that fits, whose rest stays free;
+/// 3. the tail, which was never used;
+/// 4. a larger free block for a small request too;
+/// 5. the same again, once all free blocks that touch have been joined, and those at the end given
+///    back to the tail.
+///
+/// A block is always as large as [`adjust`](QuickFit::adjust) makes its layout, so that says what is
+/// freed, and nothing is kept for a block in use.  Free blocks up to 16 KiB are in the quick lists,
+/// and larger ones in `misc`, which so has few.
+///
+/// To join takes a look at each free block and each word of the map, a bit for each unit, that is at
+/// the start of the arena.  It is not done again before something was freed.
 pub struct QuickFit {
     tail: BumpAlloc,
-    qlists: [Option<NonNull<Header>>; NUM_QLISTS],
-    misc: Option<NonNull<Header>>,
-    allocated_misc: [Option<NonNull<Header>>; NUM_HASH_BUCKETS],
+    qlists: [List; NUM_QLISTS],
+    misc: List,
+    /// Whether nothing was freed since the free blocks were joined.
+    is_joined: bool,
 }
 
 // SAFETY: QuickFit holds no thread-local state.  Every pointer in it names
@@ -188,12 +173,13 @@ pub struct QuickFit {
 unsafe impl Send for QuickFit {}
 
 impl QuickFit {
-    /// Constructs a QuickFit from the given `tail`.
-    pub const fn new(tail: BumpAlloc) -> QuickFit {
-        let qlists = [None; NUM_QLISTS];
-        let misc = None;
-        let allocated_misc = [None; NUM_HASH_BUCKETS];
-        QuickFit { tail, qlists, misc, allocated_misc }
+    /// Constructs a QuickFit that owns `arena`, which must start at a multiple of 64.
+    pub const fn new(arena: Block) -> QuickFit {
+        let units = arena.len / ALLOC_UNIT_SIZE;
+        let map = (units.div_ceil(WORD_UNITS) * 8).next_multiple_of(ALLOC_UNIT_SIZE);
+        let arena = Block { ptr: arena.ptr, len: units * ALLOC_UNIT_SIZE };
+        let tail = BumpAlloc { arena, cursor: AtomicUsize::new(map) };
+        QuickFit { tail, qlists: [None; NUM_QLISTS], misc: None, is_joined: true }
     }
 
     /// Allocates a block of memory of the requested size and
@@ -201,278 +187,183 @@ impl QuickFit {
     /// the block cannot be allocated.
     pub fn malloc(&mut self, layout: Layout) -> *mut u8 {
         let (size, align) = Self::adjust(layout);
-        let p = self.alloc_quick(size, align);
-        p.or_else(|| self.alloc_tail(size, align)).map(|p| p.as_ptr()).unwrap_or(ptr::null_mut())
+        let is_quick = size <= MAX_QUICK_SIZE && align == size;
+        let block = if is_quick { self.pop(Self::class(size)) } else { self.carve(size, align) };
+        block
+            .or_else(|| self.alloc_tail(size, align))
+            .or_else(|| self.carve(size, align))
+            .or_else(|| {
+                self.join();
+                self.carve(size, align).or_else(|| self.alloc_tail(size, align))
+            })
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
-    /// Adjusts the given layout so that blocks allocated from
-    /// one of the quick lists are appropriately sized and
-    /// aligned.  Otherwise, returns the original size and
-    /// alignment.
+    /// Frees the block that [`malloc`](QuickFit::malloc) gave for `layout`.
+    pub fn free(&mut self, block: *mut u8, layout: Layout) {
+        if !block.is_null() {
+            let (size, _) = Self::adjust(layout);
+            self.release(block, size);
+        }
+    }
+
+    /// Whether the block for `layout` is one for the size `new_size` too.
+    fn is_enough(layout: Layout, new_size: usize) -> bool {
+        Layout::from_size_align(new_size, layout.align())
+            .is_ok_and(|new| Self::adjust(new) == Self::adjust(layout))
+    }
+
+    /// The size and alignment of the block for a layout: a small size is rounded up to a power of
+    /// two, to which it is aligned, and any other to whole units.
     fn adjust(layout: Layout) -> (usize, usize) {
         let size = layout.size();
-        let align = layout.align();
         if size > MAX_QUICK_SIZE {
-            return (size, align);
+            let size = size.next_multiple_of(ALLOC_UNIT_SIZE);
+            return (size, layout.align().max(ALLOC_UNIT_SIZE));
         }
-        let size = usize::max(MIN_ALLOC_SIZE, size.next_power_of_two());
-        let align = usize::max(layout.align(), size);
-        (size, align)
+        let size = size.next_power_of_two().max(ALLOC_UNIT_SIZE);
+        (size, layout.align().max(size))
     }
 
-    /// Attempts to allocate from an existing list: for requests
-    /// that can be satisfied from one of the quick lists, try
-    /// and do so; otherwise, attempt an allocation from the
-    /// misc list.
-    fn alloc_quick(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
-        if size <= MAX_QUICK_SIZE && align == size {
-            let k: usize = size.ilog2() as usize - ALLOC_UNIT_SHIFT;
-            let (node, list) = Self::head(self.qlists[k].take());
-            self.qlists[k] = list;
-            node.map(|header| unsafe { header.as_ref() }.addr)
-        } else {
-            self.alloc_misc(size, align)
+    /// The quick list for blocks of `size`, a power of two.
+    fn class(size: usize) -> usize {
+        size.ilog2() as usize - ALLOC_UNIT_SHIFT
+    }
+
+    /// Takes the first block of a quick list.
+    fn pop(&mut self, class: usize) -> Option<NonNull<u8>> {
+        let first = self.qlists[class]?;
+        // SAFETY: what is in a list is a free block with a header.
+        self.qlists[class] = unsafe { first.as_ref() }.next;
+        Some(first.cast())
+    }
+
+    /// Allocates a part of a free block that may be larger, and frees the rest of that.
+    fn carve(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
+        let least = size.max(align);
+        if least <= MAX_QUICK_SIZE {
+            for class in Self::class(least)..NUM_QLISTS {
+                if let Some(block) = self.pop(class) {
+                    let len = ALLOC_UNIT_SIZE << class;
+                    self.release(block.as_ptr().wrapping_add(size), len - size);
+                    return Some(block);
+                }
+            }
+        }
+        let offset = |node: NonNull<Header>| node.cast::<u8>().align_offset(align);
+        let mut link = &mut self.misc;
+        loop {
+            let mut node = (*link)?;
+            // SAFETY: what is in a list is a free block with a header, and only this has it.
+            let header = unsafe { node.as_mut() };
+            let end = offset(node).checked_add(size);
+            if let Some(end) = end.filter(|&end| end <= header.size) {
+                let (len, start) = (header.size, node.cast::<u8>().as_ptr());
+                *link = header.next;
+                self.release(start, end - size);
+                self.release(start.wrapping_add(end), len - end);
+                return NonNull::new(start.wrapping_add(end - size));
+            }
+            link = &mut header.next;
         }
     }
 
-    /// Allocates a block from the misc list.  This is a simple
-    /// first-fit allocator.
-    fn alloc_misc(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
-        let (node, list) =
-            Self::unlink(self.misc.take(), |node| size <= node.size && align <= node.align);
-        self.misc = list;
-        node.map(|mut header| {
-            let header = unsafe { header.as_mut() };
-            let k = Self::hash(header.addr.as_ptr());
-            header.next = self.allocated_misc[k].take();
-            self.allocated_misc[k] = NonNull::new(header);
-            header.addr
-        })
-    }
-
-    /// Allocates an aligned block of size `size` from `tail`.
-    /// If `tail` is not already aligned to the given alignment,
-    /// then we try to free blocks larger than or equal in size
-    /// to the minimum allocation unit into the quick lists
-    /// until it is.
+    /// Allocates from the tail, and frees what is left out to align it.
     fn alloc_tail(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
-        let (prefix, block) = { self.tail.try_alloc(size, align)? };
-        self.free_prefix(prefix);
+        let (prefix, block) = self.tail.try_alloc(size, align)?;
+        self.release(prefix.as_ptr(), prefix.len());
         Some(block.ptr)
     }
 
-    /// Frees a prefix that came from a tail allocation.  This
-    /// attempts to store blocks into the quick lists.
-    fn free_prefix(&mut self, prefix: Block) {
-        let mut prefix = Self::align_prefix(prefix);
-        while let Some(rest) = self.try_free_prefix(prefix) {
-            prefix = rest;
+    /// Puts `len` bytes at `start`, whole units, into the lists: a large block as it is, and else in
+    /// pieces that are aligned to their sizes, each as large as can be.
+    fn release(&mut self, mut start: *mut u8, mut len: usize) {
+        self.is_joined &= len == 0;
+        while len > 0 {
+            let is_large = len > MAX_QUICK_SIZE;
+            let size =
+                if is_large { len } else { 1 << len.ilog2().min(start.addr().trailing_zeros()) };
+            let list = if is_large { &mut self.misc } else { &mut self.qlists[Self::class(size)] };
+            let node = start.cast::<Header>();
+            // SAFETY: the bytes are free, in the arena, and start at a unit, which a header fits.
+            unsafe { node.write(Header { next: list.take(), size }) };
+            *list = NonNull::new(node);
+            start = start.wrapping_add(size);
+            len -= size;
         }
     }
 
-    /// Aligns the prefix to the minimum allocation size.  A
-    /// prefix too short to reach that alignment is returned
-    /// empty, as none of it can be freed.
-    fn align_prefix(prefix: Block) -> Block {
-        let ptr = prefix.as_ptr();
-        let len = prefix.len();
-        let offset = ptr.align_offset(MIN_ALLOC_SIZE).min(len);
-        unsafe { Block::new_from_raw_parts(ptr.wrapping_add(offset), len - offset) }
-    }
-
-    /// Tries to free the largest section of the prefix that it
-    /// can, returning the remainder if it did so.  Otherwise,
-    /// returns None.
-    fn try_free_prefix(&mut self, prefix: Block) -> Option<Block> {
-        let ptr: *mut u8 = prefix.as_ptr();
-        for k in (0..NUM_QLISTS).rev() {
-            let size = 1 << (k + ALLOC_UNIT_SHIFT);
-            if prefix.len() >= size && ptr.align_offset(size) == 0 {
-                let (_, rest) = prefix.split_at_mut(size)?;
-                self.free(ptr, Layout::from_size_align(size, size).unwrap());
-                return (rest.len() >= MIN_ALLOC_SIZE).then_some(rest);
-            }
-        }
-        None
-    }
-
-    /// Attempts to reallocate the given block to a new size.
-    ///
-    /// This has a small optimization for the most common case,
-    /// where a block is being realloc'd to grow as data is
-    /// accumulated: it's subtle, but if the original block was
-    /// allocated from one of the quick lists, and the new size
-    /// can be accommodated by the existing allocation, simply
-    /// return the existing block pointer.  Otherwise, allocate
-    /// a new block, copy, and free the old block.
-    ///
-    /// Note that the case of a reduction in size might result
-    /// in a new allocation.  This is because we rely on the
-    /// accuracy of the `Layout` to find the correct quicklist
-    /// to store the block onto on free.  If we reduced below
-    /// the size of the current block, we would lose the layout
-    /// information and potentially leak memory.  But this is
-    /// very uncommon.
-    ///
-    /// We make no effort to optimize the case of a `realloc` in
-    /// a `misc` block, as a) it is relatively uncommon to do so
-    /// and b) there may not be a buffer tag for such a block
-    /// yet (one isn't allocated until the block is freed), and
-    /// the implementation would need to be more complex as a
-    /// result.
-    ///
-    /// # Safety
-    /// Must be called with a valid block pointer, layout, and
-    /// size.
-    pub unsafe fn realloc(&mut self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_layout = Layout::from_size_align(new_size, layout.align()).expect("layout");
-        if block.is_null() {
-            return self.malloc(new_layout);
-        }
-        if Self::adjust(new_layout) == Self::adjust(layout) {
-            return block;
-        }
-        let np = self.malloc(new_layout);
-        if !np.is_null() {
-            unsafe {
-                ptr::copy(block, np, usize::min(layout.size(), new_size));
-            }
-            self.free(block, layout)
-        }
-        np
-    }
-
-    /// Frees a block of memory characterized by the `layout`
-    /// argument.  If the block can be freed to one of the
-    /// quick lists, it is; otherwise, it is treated as a misc
-    /// block and freed there.
-    pub fn free(&mut self, block: *mut u8, layout: Layout) {
-        let Some(block) = NonNull::new(block) else {
+    /// Joins the free blocks that touch.
+    fn join(&mut self) {
+        if self.is_joined {
             return;
+        }
+        let arena = self.tail.arena;
+        let base = arena.as_ptr();
+        let units = arena.len() / ALLOC_UNIT_SIZE;
+        // SAFETY: the map is at the start of the arena, before all that is allocated.  It is
+        // written before it is read.
+        let map = unsafe {
+            base.write_bytes(0, units.div_ceil(WORD_UNITS) * 8);
+            slice::from_raw_parts_mut(base.cast::<u64>(), units.div_ceil(WORD_UNITS))
         };
-        let (size, align) = Self::adjust(layout);
-        if size <= MAX_QUICK_SIZE && align == size {
-            let k: usize = size.ilog2() as usize - ALLOC_UNIT_SHIFT;
-            let header = Header::new(block, size, align, self.qlists[k].take());
-            assert_eq!(block.align_offset(mem::align_of::<Header>()), 0);
-            let p = block.cast::<Header>();
-            unsafe {
-                ptr::write(p.as_ptr(), header);
+        for list in self.qlists.iter_mut().chain([&mut self.misc]) {
+            let mut next = list.take();
+            while let Some(node) = next {
+                // SAFETY: what is in a list is a free block with a header.
+                let header = unsafe { node.as_ref() };
+                let first = (node.addr().get() - base.addr()) / ALLOC_UNIT_SIZE;
+                mark(map, first, header.size / ALLOC_UNIT_SIZE);
+                next = header.next;
             }
-            self.qlists[k] = Some(p);
-        } else {
-            self.free_misc(block, size, align);
         }
-    }
-
-    /// Frees a block to the misc list.  This looks up the given
-    /// address in the hash of allocated misc blocks to find its
-    /// header.
-    ///
-    /// If the block header is not found in the hash table, we
-    /// assume that the block was allocated from the tail and
-    /// this is the first time it's been freed, so we allocate a
-    /// header for it and link that into the misc list.
-    ///
-    /// If we cannot allocate a header in the usual way, we take
-    /// it from the block to be freed, which is guaranteed to be
-    /// large enough to hold a header, since anything smaller
-    /// would have been allocated from one of the quick lists,
-    /// and thus freed through that path.
-    fn free_misc(&mut self, mut block: NonNull<u8>, mut size: usize, mut align: usize) {
-        let mut header = self
-            .unlink_allocated_misc(block)
-            .or_else(|| {
-                let mut hblock = self.malloc(Layout::new::<Header>()).cast::<Header>();
-                if hblock.is_null() {
-                    let offset = block.align_offset(MIN_ALLOC_SIZE);
-                    let carved = block.as_ptr().wrapping_add(offset);
-                    let next = carved.wrapping_add(MIN_ALLOC_SIZE);
-                    block = unsafe { NonNull::new_unchecked(next) };
-                    size -= offset + MIN_ALLOC_SIZE;
-                    align = MIN_ALLOC_SIZE;
-                    hblock = carved.cast();
-                }
-                let header = Header::new(block, size, align, None);
-                unsafe {
-                    ptr::write(hblock, header);
-                }
-                NonNull::new(hblock)
-            })
-            .expect("header");
-        let header = unsafe { header.as_mut() };
-        header.next = self.misc.take();
-        self.misc = NonNull::new(header);
-    }
-
-    /// Unlinks the header for the given address from the hash
-    /// table for allocated misc blocks and returns it, if such
-    /// a header exists.  If the block associated with the
-    /// address has not been freed yet, it's possible that no
-    /// header for it exists yet, in which case we return None.
-    fn unlink_allocated_misc(&mut self, block: NonNull<u8>) -> Option<NonNull<Header>> {
-        let k = Self::hash(block.as_ptr());
-        let list = self.allocated_misc[k].take();
-        let (node, list) = Self::unlink(list, |node| node.addr == block);
-        self.allocated_misc[k] = list;
-        node
-    }
-
-    /// Unlinks the first node matching the given predicate from
-    /// the list that starts at `head`, if it exists, returning the
-    /// node, or None, and the head of the list that is left.
-    fn unlink<F>(
-        mut head: Option<NonNull<Header>>,
-        predicate: F,
-    ) -> (Option<NonNull<Header>>, Option<NonNull<Header>>)
-    where
-        F: Fn(&Header) -> bool,
-    {
-        let mut prev: Option<NonNull<Header>> = None;
-        let mut at = head;
-        while let Some(mut node) = at {
-            let node = unsafe { node.as_mut() };
-            if predicate(node) {
-                let next = node.next.take();
-                if let Some(mut prev) = prev {
-                    let prev = unsafe { prev.as_mut() };
-                    prev.next = next;
-                } else {
-                    head = next;
-                }
-                return (NonNull::new(node), head);
+        let used = *self.tail.cursor.get_mut();
+        let mut at = 0;
+        while let Some(first) = find(map, at, true) {
+            let end = find(map, first, false).unwrap_or(units);
+            let (start, stop) = (first * ALLOC_UNIT_SIZE, end * ALLOC_UNIT_SIZE);
+            if stop == used {
+                self.tail.lower(start);
+            } else {
+                self.release(base.wrapping_add(start), stop - start);
             }
-            prev = NonNull::new(node);
-            at = node.next;
+            at = end;
         }
-        (None, head)
+        self.is_joined = true;
     }
+}
 
-    /// Splits the list into it's first element and tail and
-    /// returns both.
-    fn head(list: Option<NonNull<Header>>) -> (Option<NonNull<Header>>, Option<NonNull<Header>>) {
-        Self::unlink(list, |_| true)
+/// Sets `count` bits of `map` from the bit `first` on.
+fn mark(map: &mut [u64], first: usize, count: usize) {
+    let (mut at, end) = (first, first + count);
+    while at < end {
+        let bit = at % WORD_UNITS;
+        let len = (WORD_UNITS - bit).min(end - at);
+        map[at / WORD_UNITS] |= (u64::MAX >> (WORD_UNITS - len)) << bit;
+        at += len;
     }
+}
 
-    /// Hashes a pointer value.  This is the bit mixing algorithm
-    /// from Murmur3.
-    fn hash(ptr: *mut u8) -> usize {
-        let mut k = ptr.addr();
-        k ^= k >> 33;
-        k = k.wrapping_mul(0xff51afd7ed558ccd);
-        k ^= k >> 33;
-        k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
-        (k >> 33) % NUM_HASH_BUCKETS
+/// The first bit of `map` from `from` on that is set, or that is not.
+fn find(map: &[u64], from: usize, is_set: bool) -> Option<usize> {
+    let mut skip = u64::MAX << (from % WORD_UNITS);
+    for (index, &word) in map.iter().enumerate().skip(from / WORD_UNITS) {
+        let wanted = if is_set { word } else { !word } & skip;
+        if wanted != 0 {
+            return Some(index * WORD_UNITS + wanted.trailing_zeros() as usize);
+        }
+        skip = u64::MAX;
     }
+    None
 }
 
 #[allow(clippy::large_unopt_stack_frames)]
 pub mod global {
-    use super::{Block, BumpAlloc, QuickFit};
+    use super::{Block, QuickFit};
     use crate::mcslock::IrqLock;
     use alloc::alloc::{GlobalAlloc, Layout};
-    use core::mem;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::{mem, ptr};
 
     const GLOBAL_HEAP_SIZE: usize = 4 * 1024 * 1024;
 
@@ -510,7 +401,7 @@ pub mod global {
             let block =
                 unsafe { Block::new_from_raw_parts(heap.cast(), mem::size_of::<GlobalHeap>()) };
             Self {
-                quick: IrqLock::new("global_alloc", QuickFit::new(BumpAlloc::new(block))),
+                quick: IrqLock::new("global_alloc", QuickFit::new(block)),
                 used: AtomicUsize::new(0),
             }
         }
@@ -545,13 +436,26 @@ pub mod global {
             self.quick.with(|quick| quick.free(ptr, layout));
             self.used.fetch_sub(layout.size(), Ordering::Relaxed);
         }
+        /// The bytes are copied without the lock.
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let new = self.quick.with(|quick| unsafe { quick.realloc(ptr, layout, new_size) });
-            if !new.is_null() {
+            if QuickFit::is_enough(layout, new_size) {
                 self.used.fetch_add(new_size, Ordering::Relaxed);
                 self.used.fetch_sub(layout.size(), Ordering::Relaxed);
+                return ptr;
             }
-            new
+            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+                return ptr::null_mut();
+            };
+            // SAFETY: the new block is another one, both hold the bytes copied, and the old one is
+            // the caller's until it is freed here.
+            unsafe {
+                let new = self.alloc(new_layout);
+                if !new.is_null() {
+                    ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+                    self.dealloc(ptr, layout);
+                }
+                new
+            }
         }
     }
 }
@@ -563,6 +467,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
+    use std::vec::Vec;
 
     const ARENA_SIZE: usize = 64 * 1024;
 
@@ -581,8 +486,20 @@ mod tests {
         }
 
         fn quickfit(&mut self) -> QuickFit {
-            QuickFit::new(BumpAlloc::new(self.block()))
+            QuickFit::new(self.block())
         }
+    }
+
+    /// The bytes of an arena that are not the map's.
+    const FREE: usize = ARENA_SIZE - ARENA_SIZE / 512;
+
+    fn layout(size: usize, align: usize) -> Layout {
+        Layout::from_size_align(size, align).unwrap()
+    }
+
+    /// Allocate until there is no more.
+    fn fill(q: &mut QuickFit, layout: Layout) -> Vec<*mut u8> {
+        core::iter::from_fn(|| Some(q.malloc(layout)).filter(|block| !block.is_null())).collect()
     }
 
     fn overlaps(a: *mut u8, alen: usize, b: *mut u8, blen: usize) -> bool {
@@ -623,135 +540,180 @@ mod tests {
     }
 
     #[test]
-    fn a_large_misc_allocation_is_not_aligned_to_its_size() {
+    fn a_large_allocation_is_not_aligned_to_its_size() {
         let mut arena = Arena::new();
         let mut q = arena.quickfit();
-        let small = q.malloc(Layout::from_size_align(64, 64).unwrap());
-        let large = q.malloc(Layout::from_size_align(MAX_QUICK_SIZE + 1000, 64).unwrap());
+        let small = q.malloc(layout(64, 64));
+        let large = q.malloc(layout(MAX_QUICK_SIZE + 1000, 64));
         assert_eq!(large, small.wrapping_add(64));
     }
 
+    /// A block is whole units, so nothing of what lies between two is lost.
     #[test]
-    fn a_prefix_too_short_to_align_is_dropped() {
+    fn sizes_are_rounded_up_to_units() {
         let mut arena = Arena::new();
         let mut q = arena.quickfit();
-        // Leave the cursor off a MIN_ALLOC_SIZE boundary.
-        let a = q.malloc(Layout::from_size_align(20001, 8).unwrap());
-        assert!(!a.is_null());
-        // A 7-byte prefix; the next boundary is 31 bytes away.
-        let b = q.malloc(Layout::from_size_align(20000, 8).unwrap());
-        assert_eq!(b, a.wrapping_add(20008));
+        let first = q.malloc(layout(20_001, 8));
+        assert_eq!(q.malloc(layout(20_000, 8)), first.wrapping_add(20_032));
     }
 
     #[test]
-    fn a_freed_misc_block_is_reused() {
+    fn a_freed_block_is_the_next_of_its_size() {
         let mut arena = Arena::new();
         let mut q = arena.quickfit();
-        let layout = Layout::from_size_align(20000, 64).unwrap();
-        let p = q.malloc(layout);
-        assert!(!p.is_null());
-        q.free(p, layout);
-        assert_eq!(q.malloc(layout), p);
-    }
-
-    /// A block found behind another in the misc list is given out once, and the other stays.
-    #[test]
-    fn a_misc_block_behind_another_is_given_out_once() {
-        let mut arena = Arena::new();
-        let mut q = arena.quickfit();
-        let [small, large] = [17_000, 20_000].map(|n| Layout::from_size_align(n, 64).unwrap());
-        let (first, second) = (q.malloc(small), q.malloc(large));
-        q.free(second, large);
-        q.free(first, small);
-        assert_eq!(q.malloc(large), second);
-        assert_ne!(q.malloc(large), second);
-        assert_eq!(q.malloc(small), first);
-    }
-
-    /// A request that no block of the misc list has room for leaves them all there.
-    #[test]
-    fn a_misc_block_too_small_for_a_request_stays() {
-        let mut arena = Arena::new();
-        let mut q = arena.quickfit();
-        let [small, large] = [17_000, 20_000].map(|n| Layout::from_size_align(n, 64).unwrap());
-        let first = q.malloc(small);
-        q.free(first, small);
-        assert_ne!(q.malloc(large), first);
-        assert_eq!(q.malloc(small), first);
-    }
-
-    /// A block freed behind another in its bucket of allocated blocks leaves the other's header
-    /// there, so each has its whole size again.
-    #[test]
-    fn a_misc_block_freed_behind_another_in_its_bucket_keeps_both_whole() {
-        const COUNT: usize = NUM_HASH_BUCKETS + 1;
-        let mut arena = Arena::new();
-        let mut q = arena.quickfit();
-        let [small, large] = [64, 128].map(|n| Layout::from_size_align(n, 256).unwrap());
-        for block in [(); COUNT].map(|_| q.malloc(large)) {
-            q.free(block, large);
-        }
-        let blocks = [(); COUNT].map(|_| q.malloc(small));
-        let (older, newer) = (0..COUNT)
-            .flat_map(|i| (i + 1..COUNT).map(move |j| (blocks[i], blocks[j])))
-            .find(|&(a, b)| QuickFit::hash(a) == QuickFit::hash(b))
-            .expect("there are more blocks than buckets");
-        q.free(older, small);
-        q.free(newer, small);
-        assert_eq!([q.malloc(large), q.malloc(large)], [newer, older]);
-    }
-
-    #[test]
-    fn a_misc_block_freed_with_no_room_for_a_header_holds_its_own() {
-        let mut arena = Arena::new();
-        let mut q = arena.quickfit();
-        // Take the whole arena, so the header can't be allocated.
-        let layout = Layout::from_size_align(ARENA_SIZE, 64).unwrap();
-        let p = q.malloc(layout);
-        assert!(!p.is_null());
-        q.free(p, layout);
-        // The header took the block's first MIN_ALLOC_SIZE bytes.
-        let rest = Layout::from_size_align(ARENA_SIZE - MIN_ALLOC_SIZE, 64).unwrap();
-        assert_eq!(q.malloc(rest), p.wrapping_add(MIN_ALLOC_SIZE));
-    }
-
-    #[test]
-    fn realloc_within_a_quick_block_keeps_the_block() {
-        let mut arena = Arena::new();
-        let mut q = arena.quickfit();
-        // 100 bytes comes from the 128-byte quick list.
-        let layout = Layout::from_size_align(100, 1).unwrap();
-        let p = q.malloc(layout);
-        assert!(!p.is_null());
-        assert_eq!(unsafe { q.realloc(p, layout, 120) }, p);
-    }
-
-    #[test]
-    fn realloc_moves_the_contents_to_a_larger_block() {
-        let mut arena = Arena::new();
-        let mut q = arena.quickfit();
-        let layout = Layout::from_size_align(100, 1).unwrap();
-        let p = q.malloc(layout);
-        for i in 0..100 {
-            unsafe { p.add(i).write(i as u8) };
-        }
-        let np = unsafe { q.realloc(p, layout, 1000) };
-        assert!(!np.is_null());
-        assert_ne!(np, p);
-        for i in 0..100 {
-            assert_eq!(unsafe { np.add(i).read() }, i as u8);
+        for layout in [layout(20_000, 64), layout(100, 8)] {
+            let (block, _other) = (q.malloc(layout), q.malloc(layout));
+            q.free(block, layout);
+            assert_eq!(q.malloc(layout), block);
         }
     }
 
+    /// A free block that is larger than what is wanted is split, and its rest is given out too.
     #[test]
-    fn realloc_of_null_allocates_the_new_size() {
+    fn a_large_free_block_is_shared_by_smaller_ones() {
         let mut arena = Arena::new();
         let mut q = arena.quickfit();
-        let layout = Layout::from_size_align(8, 8).unwrap();
-        let p = unsafe { q.realloc(ptr::null_mut(), layout, 1000) };
-        assert!(!p.is_null());
-        let next = q.malloc(Layout::from_size_align(64, 64).unwrap());
-        assert!(!overlaps(p, 1000, next, 64), "a later allocation overlaps the realloc'd block");
+        let first = q.malloc(layout(40_000, 64));
+        q.free(first, layout(40_000, 64));
+        let a = q.malloc(layout(20_000, 64));
+        let b = q.malloc(layout(19_968, 64));
+        assert_eq!([a, b], [first, first.wrapping_add(20_032)]);
+    }
+
+    /// The arena filled with blocks of one size, all freed, has room for any other, and for a
+    /// block of the whole.
+    #[test]
+    fn memory_freed_in_one_size_serves_another() {
+        const SIZES: &[usize] =
+            if cfg!(miri) { &[1000, 20_000] } else { &[64, 65, 1000, 16_384, 16_385, 20_000] };
+        for (&small, &large) in SIZES.iter().flat_map(|a| SIZES.iter().map(move |b| (a, b))) {
+            let mut arena = Arena::new();
+            let mut q = arena.quickfit();
+            let (small, large) = (layout(small, 8), layout(large, 8));
+            let blocks = fill(&mut q, small);
+            blocks.iter().for_each(|&block| q.free(block, small));
+            let count = fill(&mut q, large).len();
+            assert!(count >= 1 && count >= FREE / 2 / large.size(), "{small:?} {large:?}");
+        }
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        for block in fill(&mut q, layout(64, 8)) {
+            q.free(block, layout(64, 8));
+        }
+        assert!(!q.malloc(layout(FREE, 64)).is_null());
+    }
+
+    /// Blocks in use are never joined with what lies around them.
+    #[test]
+    fn free_blocks_between_used_ones_are_not_joined() {
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let blocks = fill(&mut q, layout(64, 8));
+        let freed = blocks.iter().filter(|block| block.addr() / 64 % 2 == 0);
+        freed.for_each(|&block| q.free(block, layout(64, 8)));
+        assert!(q.malloc(layout(65, 8)).is_null());
+        assert!(!q.malloc(layout(64, 8)).is_null());
+    }
+
+    /// A small request with a large alignment takes no more than its size of a free block.
+    #[test]
+    fn an_aligned_request_leaves_the_rest_of_a_block() {
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let all = q.malloc(layout(FREE, 64));
+        q.free(all, layout(FREE, 64));
+        let count = fill(&mut q, layout(64, 4096)).len();
+        assert_eq!(count, ARENA_SIZE / 4096 - 1);
+        assert!(!q.malloc(layout(2048, 8)).is_null());
+    }
+
+    /// A request that can't be had changes nothing, however often it comes.
+    #[test]
+    fn a_request_that_is_too_large_fails() {
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let block = q.malloc(layout(100, 8));
+        q.free(block, layout(100, 8));
+        for size in [ARENA_SIZE, isize::MAX as usize - 63] {
+            assert!(q.malloc(layout(size, 8)).is_null());
+        }
+        assert!(!q.malloc(layout(FREE, 64)).is_null());
+    }
+
+    /// Blocks that come and go at random never overlap, keep what is written to them, and all of
+    /// the arena is there at the end.
+    #[test]
+    fn random_requests_get_memory_of_their_own() {
+        const ROUNDS: usize = if cfg!(miri) { 400 } else { 40_000 };
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let mut held: Vec<(*mut u8, Layout, u8)> = Vec::new();
+        let mut state = 1_u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let mut failed = 0;
+        for round in 0..ROUNDS {
+            if random(100) < 45 && !held.is_empty() {
+                let (block, layout, byte) = held.swap_remove(random(held.len()));
+                // SAFETY: the block is as large as its layout, and was written.
+                let bytes = unsafe { slice::from_raw_parts(block, layout.size()) };
+                assert!(bytes.iter().all(|&found| found == byte), "round {round}");
+                q.free(block, layout);
+                continue;
+            }
+            let most = [64, 600, 5000, 30_000][random(4)];
+            let layout = layout(1 + random(most), 1 << random(14));
+            let block = q.malloc(layout);
+            if block.is_null() {
+                failed += 1;
+                continue;
+            }
+            assert_eq!(block.align_offset(layout.align()), 0);
+            for &(other, of, _) in &held {
+                assert!(!overlaps(block, layout.size(), other, of.size()), "round {round}");
+            }
+            // SAFETY: the block is as large as its layout.
+            unsafe { block.write_bytes(round as u8, layout.size()) };
+            held.push((block, layout, round as u8));
+        }
+        assert!(failed > 0, "the arena was never full");
+        held.drain(..).for_each(|(block, layout, _)| q.free(block, layout));
+        assert!(!q.malloc(layout(FREE, 64)).is_null());
+    }
+
+    #[test]
+    fn a_map_finds_runs_across_its_words() {
+        for (first, count) in [(0, 1), (3, 61), (3, 62), (63, 2), (60, 130), (64, 64), (0, 192)] {
+            let mut map = [0; 3];
+            mark(&mut map, first, count);
+            assert_eq!(map.iter().map(|word| word.count_ones()).sum::<u32>() as usize, count);
+            assert_eq!(find(&map, 0, true), Some(first));
+            let end = Some(first + count).filter(|&end| end < 192);
+            assert_eq!(find(&map, first, false), end);
+            assert_eq!(end.and_then(|end| find(&map, end, true)), None);
+        }
+    }
+
+    #[test]
+    fn realloc_keeps_the_bytes_and_a_block_that_is_enough() {
+        let galloc = global::GlobalQuickAlloc::global();
+        let small = layout(100, 1);
+        // SAFETY: each block is used as large as its layout, and freed with it.
+        unsafe {
+            let block = galloc.alloc(small);
+            (0..100).for_each(|i| block.add(i).write(i as u8));
+            assert_eq!(galloc.realloc(block, small, 120), block);
+            let large = galloc.realloc(block, layout(120, 1), 1000);
+            assert_ne!(large, block);
+            assert!((0..100).all(|i| large.add(i).read() == i as u8));
+            let back = galloc.realloc(large, layout(1000, 1), 50);
+            assert!((0..50).all(|i| back.add(i).read() == i as u8));
+            galloc.dealloc(back, layout(50, 1));
+        }
     }
 
     /// The global allocator hands its heap to one caller at a time, so
