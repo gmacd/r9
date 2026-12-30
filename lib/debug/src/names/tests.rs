@@ -149,6 +149,10 @@ fn a_rule_that_is_broken_is_an_error() {
         ("a name from its middle", with(entry(1, 2), &[1])),
         ("a name from the middle of a letter", with(entry(1, 2), &[6])),
         ("an empty name", with(names, &[0])),
+        ("a new line in a name", with(names + 1, b"\n")),
+        ("an escape in a name", with(names + 1, b"\x1b")),
+        ("a delete in a name", with(names + 1, b"\x7f")),
+        ("a control character of two bytes in a name", with(names + 5, b"\xc2\x9b")),
         ("names that are not text", with(names + 5, &[0xff])),
         ("the last name without its end", with(names + 7, b"x")),
     ] {
@@ -175,4 +179,61 @@ fn a_table_that_is_wrong_and_has_a_right_checksum_does_no_harm() {
         }
     }
     assert!(accepted > 0);
+}
+
+/// A table with `entries`, each a start, a length and the place of a name, and a right checksum.
+fn made(base: u64, entries: &[[u32; 3]], names: &[u8]) -> Vec<u8> {
+    let mut bytes = b"r9n\x01----".to_vec();
+    bytes.extend(base.to_le_bytes());
+    bytes.extend((entries.len() as u32).to_le_bytes());
+    bytes.extend((names.len() as u32).to_le_bytes());
+    bytes.extend(entries.as_flattened().iter().flat_map(|number| number.to_le_bytes()));
+    bytes.extend(names);
+    summed(bytes)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_table_has_a_greatest_length() {
+    let mut names = vec![b'x'; LEN_MAX - HEADER_LEN - ENTRY_LEN];
+    *names.last_mut().unwrap() = 0;
+    assert!(Names::parse(&made(0, &[[0, 1, 0]], &names)).is_ok());
+    names.insert(0, b'x');
+    assert_eq!(Names::parse(&made(0, &[[0, 1, 0]], &names)).err(), Some(Error::BadNames));
+}
+
+#[test]
+fn a_table_by_chance_finds_what_a_plain_search_does() {
+    let mut state = 0x1234_5678_9abc_def1_u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let rounds = if cfg!(miri) { 300 } else { 100_000 };
+    let mut accepted = 0;
+    for _ in 0..rounds {
+        let mut entries: Vec<_> = (0..random(5))
+            .map(|_| [random(40) as u32, random(12) as u32, random(9) as u32])
+            .collect();
+        if random(4) != 0 {
+            entries.sort();
+        }
+        let names: Vec<u8> = (0..random(9)).map(|_| b"\0a\xc3\xa9"[random(4) as usize]).collect();
+        let base = if random(4) == 0 { u64::MAX - random(60) } else { random(100) };
+        let bytes = made(base, &entries, &names);
+        let Ok(names) = Names::parse(&bytes) else { continue };
+        accepted += 1;
+        use_all(&names);
+        for address in (0..64).map(|offset| base.wrapping_add(offset)) {
+            let is_in = |[start, len, _]: &&[u32; 3]| {
+                let offset = address.checked_sub(base);
+                offset.is_some_and(|at| (*start as u64..*start as u64 + *len as u64).contains(&at))
+            };
+            let start = entries.iter().find(is_in).map(|entry| base + u64::from(entry[0]));
+            assert_eq!(names.find(address).map(|function| function.start), start);
+        }
+    }
+    assert!(accepted > rounds / 100, "{accepted}");
 }
