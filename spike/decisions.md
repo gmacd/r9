@@ -536,6 +536,16 @@ But a program that sleeps and wakes with the ticks would show no time, or far to
 The third. A read goes through the kernel at the reader's own offset, so readers don't disturb each other. For a script it is the interpreter, whose memory it is. The programs of the kernel's own boot have
 no file, as they are loaded from the archive in memory; a read says `process has no text`.
 
+What that changes outside `/proc`, tried on both kernels in the review:
+
+- A program that runs keeps its file server alive, as an open file or a current directory does. After an unmount, `diskfs` goes on until the last program from it has ended, and a second one on the same disk is refused with `file in use`.
+  `halt` is as before: it ends the programs first, and the disk is clean.
+- A power cut while a removed program runs leaves its inode and blocks to repair, as with any removed file that is open.
+- A file that only one may have open (`DMEXCL`) can't be executed a second time while the first runs.
+- `cp` over a running program writes in the same file, so `text` gives the new bytes without a sign. `mv` and `path_replace` make another file. A mark can be made later from the `Edition` that the exec has already.
+
+The name with that `Edition` is the way back, if the unmount turns out to be a nuisance. The name alone isn't: it would show another program without a sign.
+
 `mem` loads the other space for each copy, rather than map its page by its address: a walk by hand needs a temporary mapping, with its own invalidation, for each of four tables and the page.
 
 ## 80. `kill` prints each command in a subshell
