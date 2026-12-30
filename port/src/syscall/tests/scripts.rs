@@ -1,15 +1,16 @@
 //! The `exec` call on scripts, whose files a server gives: what the interpreter is
 //! entered with, what is refused, and that nothing is given up before all is well.
 
-use super::exec::{PARTS, exec_call, without_each_allocation};
-use super::mount::{failed_with, in_a_process, live, mount_call};
+use super::exec::{PARTS, exec_call, exec_pairs, without_each_allocation};
+use super::mount::{failed_with, in_a_process, in_a_process_of, live, mount_call};
 use super::*;
 use crate::arch::{TestEntered, test_aspace_number, test_loaded_aspace};
 use crate::chan::Chan;
 use crate::devmnt::tests::{encoded, server};
 use crate::proc::tests::load::program;
 use crate::proc::up;
-use crate::segment::UZERO;
+use crate::proc::{ARGS_MAX, ERR_MANYARGS, PAIR_LEN};
+use crate::segment::{USTKTOP, UZERO};
 use crate::testspace;
 use alloc::vec::Vec;
 use ninep::msg::{R, T};
@@ -43,6 +44,13 @@ fn serve_files(
             let from = bytes.len().min(offset as usize);
             let to = bytes.len().min(from + most.min(count as usize));
             Some(encoded(tag, &R::Read { data: &bytes[from..to] }))
+        }
+        T::Stat { fid } => {
+            let name = &names[&fid];
+            let path = name.trim_start_matches('f').parse().unwrap_or(0);
+            let qid = crate::chan::Qid { path, version: 5, ty: 0 };
+            let stat = crate::dev::record_of(crate::dev::MOUNT, qid, name);
+            Some(encoded(tag, &R::Stat { stat }))
         }
         _ => None,
     };
@@ -99,6 +107,9 @@ fn a_script_runs_its_interpreter() {
             assert_eq!(live(conn), open);
             let info = crate::proc::info(up().expect("it runs")).expect("it runs");
             assert_eq!(info.name(27), "f1");
+            assert_eq!(crate::proc::path_for_test(info.pid), b"/bin/f2");
+            let edition = crate::proc::edition_for_test(info.pid);
+            assert!(edition.is_some_and(|text| text.ends_with(" 0x2 5")));
         });
     }
 }
@@ -155,33 +166,42 @@ fn a_script_that_cannot_run_is_refused() {
     });
 }
 
-/// The arguments the first line adds count towards the most an exec takes, in number
-/// and in bytes.
+/// The arguments the first line adds count towards the most an exec takes, each with its pair,
+/// and at the most every byte arrives.  A list that is one byte too long leaves the caller as it
+/// was.
 #[test]
-fn the_limits_are_for_all_the_arguments() {
-    const EACH: usize = 128;
-    in_a_process(|page, conn| {
-        let mut exec = |count: usize, len: usize, line: &[u8]| {
-            with_script(page, conn, line);
-            let at = page.as_ptr() as u64;
-            for pair in page[512..1536].chunks_mut(16) {
-                pair[..8].copy_from_slice(&(at + 1600).to_le_bytes());
+fn the_limit_is_for_all_the_arguments() {
+    const MANY: usize = 150;
+    let line = [&b"#!/bin/f2 "[..], &[b'x'; 115], b"\n"].concat();
+    let left = ARGS_MAX - (7 + 115 + 7) - (3 + MANY) * PAIR_LEN;
+    let (each, last) = (left / MANY, left / MANY + left % MANY);
+    in_a_process_of(8192, |page, conn| {
+        with_script(page, conn, &line);
+        let (at, texts) = (page.as_ptr() as u64, (MANY + 1) * PAIR_LEN);
+        for (i, byte) in page[texts..].iter_mut().enumerate() {
+            *byte = b'a' + (i % 23) as u8;
+        }
+        let text = String::from_utf8(page[texts..texts + last + 1].to_vec()).expect("text");
+        let mut exec = |last: usize| {
+            for i in 0..=MANY {
+                let len = if i == MANY { last } else { each };
+                let pair = &mut page[i * PAIR_LEN..][..PAIR_LEN];
+                pair[..8].copy_from_slice(&(at + texts as u64).to_le_bytes());
                 pair[8..].copy_from_slice(&(len as u64).to_le_bytes());
             }
-            let call = std::panic::AssertUnwindSafe(|| {
-                path_call(page, EXEC, b"/bin/f1", [at + 512, count as u64])
-            });
-            std::panic::catch_unwind(call).ok()
+            exec_pairs(page, b"/bin/f1", at, MANY as u64 + 1)
         };
-        let many = "too many arguments";
-        failed_with(exec(65, 1, b"#!/bin/f2\n").expect("it is refused"), many);
-        failed_with(exec(64, 1, b"#!/bin/f2\n").expect("it is refused"), many);
-        failed_with(exec(63, 1, b"#!/bin/f2 a\n").expect("it is refused"), many);
-        let line = [&b"#!/bin/f2 "[..], &[b'x'; 115], b"\n"].concat();
-        let bytes = "too many argument bytes";
-        assert_eq!(61 * EACH + 7 + 7 + 115, EXEC_ARGS_MAX - 255);
-        failed_with(exec(62, EACH + 5, &line).expect("it is refused"), bytes);
-        assert!(exec(62, EACH + 4, &line).is_none(), "it was refused");
+        let usage = testspace::usage();
+        for len in &[last + 1, ARGS_MAX, usize::MAX][..if cfg!(miri) { 1 } else { 3 }] {
+            failed_with(exec(*len).expect_err("it is refused"), ERR_MANYARGS);
+            assert_eq!(testspace::usage(), usage);
+        }
+        let entered = exec(last).expect("it is entered");
+        assert_eq!((entered.argc, entered.sp), (MANY + 3, USTKTOP - ARGS_MAX));
+        let found = arguments(&entered);
+        assert_eq!(found[..3], ["/bin/f2", &"x".repeat(115), "/bin/f1"]);
+        assert!(found[3..MANY + 2].iter().all(|arg| *arg == text[..each]));
+        assert_eq!(found[MANY + 2], text[..last]);
     });
 }
 

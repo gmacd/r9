@@ -138,6 +138,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "debug"
+version = "0.1.0"
+
+[[package]]
 name = "diff"
 version = "0.1.0"
 dependencies = [
@@ -490,6 +494,14 @@ version = "0.1.0"
 dependencies = [
  "libr9",
  "tools",
+]
+
+[[package]]
+name = "stack"
+version = "0.1.0"
+dependencies = [
+ "debug",
+ "libr9",
 ]
 
 [[package]]

@@ -20,6 +20,8 @@ const FLAGS: &[&str] = &[
     "-fno-pic",
     "-fno-stack-protector",
     "-fno-asynchronous-unwind-tables",
+    "-fno-omit-frame-pointer",
+    "-mno-omit-leaf-frame-pointer",
     "-ffunction-sections",
     "-fdata-sections",
 ];

@@ -459,3 +459,81 @@ fn a_disk_that_fails_to_write_is_left_as_by_a_cut() {
         check_cut(&fs.dev, &op, &old, &new);
     }
 }
+
+/// Wherever a file is cut off while another takes its place, as `libr9` does it, its name leads to
+/// the old one or the new one once the disk is repaired and settled.
+#[test]
+fn a_cut_while_a_file_is_replaced_leaves_the_old_or_the_new_one() {
+    let wstat = |path, name: &str| Wstat(op_path(path), name.to_string(), None);
+    let (old, new, len) = ("dir/large", "dir/large.~7.0", 9 * BLOCK + 5);
+    let ops = [
+        Create(op_path(new), 0o644),
+        Write(op_path(new), 0, 5 * BLOCK, 9),
+        Write(op_path(new), 5 * BLOCK as u64, 4 * BLOCK + 5, 9),
+        wstat(old, "large.~old"),
+        wstat(new, "large"),
+        Remove(op_path("dir/large.~old")),
+    ];
+    let mut fs = Fs::mount(used_disk(200)).unwrap();
+    let before = all_files(&mut fs)[&op_path(old)].clone();
+    let after = Some(vec![9; len]);
+    let mut disk = fs.dev.clone();
+    let (mut settled, mut found) = (0, [0; 2]);
+    for op in &ops {
+        fs.dev.log = Some(Vec::new());
+        op.apply(&mut fs).unwrap();
+        for write in in_steps(&disk, fs.dev.log.take().unwrap()) {
+            disk.set(&write);
+            let mut cut = disk.clone();
+            repair_disk(&mut cut).unwrap();
+            let aside = check_disk(&mut cut).1.aside;
+            let mut cut = Fs::mount(cut).unwrap();
+            let mut names = Vec::new();
+            if !aside.is_empty() {
+                cut.settle(&aside, BY, |name| names.push(name.to_string())).unwrap();
+            }
+            assert!(names.iter().all(|name| name == "large") && names.len() < 2);
+            settled += names.len();
+            assert_clean(&mut cut);
+            let now = all_files(&mut cut)[&op_path(old)].clone();
+            assert!(now == before || now == after, "{op:?}");
+            found[usize::from(now == after)] += 1;
+        }
+    }
+    assert!(settled > 0 && found[0] > 0 && found[1] > 0, "{settled} {found:?}");
+}
+
+/// Only a file that nothing has taken the place of is given its name back.
+#[test]
+fn settling_changes_no_other_name() {
+    let mut fs = new_fs(100);
+    for name in ["both", "both.~old", "alone.~old", ".~old", "other.~older"] {
+        add(&mut fs, name, name.as_bytes());
+    }
+    fs.create(ROOT, "dir.~old", DMDIR | 0o755, BY).unwrap();
+    let mut names = Vec::new();
+    let aside = check_disk(&mut fs.dev).1.aside;
+    fs.settle(&aside, BY, |name| names.push(name.to_string())).unwrap();
+    assert_eq!(names, ["alone"]);
+    let mut left: Vec<_> = all_files(&mut fs).into_keys().collect();
+    left.sort();
+    assert_eq!(left, ["/.~old", "/alone", "/both", "/both.~old", "/dir.~old", "/other.~older"]);
+}
+
+/// Files are found in as many directories as there may be, and few blocks are read for few.
+#[test]
+fn settling_reaches_every_directory() {
+    for count in [1, 8, 9, 40] {
+        let mut fs = new_fs(400);
+        for index in 0..count {
+            let dir = fs.create(ROOT, &format!("d{index}"), DMDIR | 0o755, BY).unwrap();
+            fs.create(dir, "f.~old", 0o644, BY).unwrap();
+        }
+        let aside = check_disk(&mut fs.dev).1.aside;
+        assert_eq!(aside.dirs().is_some(), count <= 8);
+        let mut settled = 0;
+        fs.settle(&aside, BY, |_| settled += 1).unwrap();
+        assert_eq!(settled, count);
+        assert!((0..count).all(|index| all_files(&mut fs).contains_key(&format!("/d{index}/f"))));
+    }
+}

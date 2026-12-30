@@ -6,7 +6,9 @@
 //! number comes in x8, the arguments in x0-x5, the result in x0, and the
 //! call is an `svc #0`.
 
+use alloc::vec::Vec;
 use core::arch::asm;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 include!("../../../lib/syscalls.rs");
@@ -34,6 +36,13 @@ pub(crate) fn exits(msg: &str) -> ! {
     }
     #[allow(clippy::empty_loop)]
     loop {}
+}
+
+/// End the process as one that panicked: its parent collects `panic`, and the kernel records
+/// where it was.  Output that is still buffered is lost.
+pub(crate) fn trap_panic() -> ! {
+    // SAFETY: the instruction traps to the kernel, which ends the process.
+    unsafe { asm!("brk #{number}", number = const PANIC_TRAP, options(noreturn, nostack)) }
 }
 
 /// What a fork left the caller: the child goes on from the call with 0,
@@ -86,14 +95,10 @@ pub fn rfork(flags: u64) -> Option<Forked> {
     }
 }
 
-/// Wait for any child of the caller to exit and write its wait message
-/// `<pid> <message>` — the pid in decimal, a space, and the child's
-/// message — into `buf` as text, returning it; `None` when the caller has
-/// no children, the message does not fit in `buf`, or the buffer fails
-/// the kernel's checked copy-out.  What is no text in the message is `?`, a byte each, as
-/// the child has been collected whatever it said.
-#[must_use]
-pub fn await_child(buf: &mut [u8]) -> Option<&str> {
+/// Wait for any child of the caller to exit, write its wait message, which takes no more than
+/// [`AWAIT_LEN`] bytes, into `buf`, and return its length, or `None` when the caller has no
+/// children or the call fails.
+pub(crate) fn await_message(buf: &mut [u8; AWAIT_LEN]) -> Option<usize> {
     crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `await` number in
     // x8, the buffer's address in x0 and its length in x1, and an `svc
@@ -104,21 +109,50 @@ pub fn await_child(buf: &mut [u8]) -> Option<&str> {
         asm!(
             "svc #0",
             inlateout("x8") AWAIT => _,
-            inlateout("x0") buf.as_ptr() => n,
+            inlateout("x0") buf.as_mut_ptr() => n,
             in("x1") buf.len(),
             options(nostack)
         );
     }
-    if n == u64::MAX {
-        return None;
+    (n != u64::MAX).then_some(n as usize)
+}
+
+/// The characters of `bytes`, with a `?` for each byte that is no text.
+pub(crate) fn text_of(bytes: &[u8]) -> impl Iterator<Item = char> {
+    bytes
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().chars().chain(chunk.invalid().iter().map(|_| '?')))
+}
+
+/// Wait for any child of the caller to exit and write `<pid> <message>` — the pid in decimal, a
+/// space, and the child's message — into `buf` as text, returning it; `None` when the caller has
+/// no children, or when that does not fit in `buf`.  What is no text in the message is `?`, a
+/// byte each, as the child has been collected whatever it said.  [`wait`](crate::wait) has the
+/// times as well.
+#[must_use]
+pub fn await_child(buf: &mut [u8]) -> Option<&str> {
+    let mut message = [0; AWAIT_LEN];
+    let len = await_message(&mut message)?;
+    let waited = crate::Waited::from_message(&mut message[..len])?;
+    let mut text = Written { bytes: buf, len: 0 };
+    write!(text, "{} ", waited.pid).ok()?;
+    text_of(waited.status).try_for_each(|c| text.write_char(c)).ok()?;
+    core::str::from_utf8(&text.bytes[..text.len]).ok()
+}
+
+/// Text that is written into a buffer, as long as there is room.
+struct Written<'a> {
+    bytes: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for Written<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let room = self.bytes.get_mut(self.len..self.len + text.len());
+        room.ok_or(core::fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.len += text.len();
+        Ok(())
     }
-    let message = &mut buf[..n as usize];
-    while let Err(err) = core::str::from_utf8(message) {
-        let wrong = &mut message[err.valid_up_to()..];
-        let len = err.error_len().unwrap_or(wrong.len());
-        wrong[..len].fill(b'?');
-    }
-    core::str::from_utf8(message).ok()
 }
 
 unsafe extern "C" {
@@ -647,36 +681,31 @@ pub fn dup(oldfd: u64, newfd: i64) -> Option<u64> {
     if result == u64::MAX { None } else { Some(result) }
 }
 
-/// The most arguments the kernel's `exec` call takes: the pair array
-/// built here holds this many (pointer, length) pairs, the path counting
-/// as the first argument.
-const MAX_ARGS: usize = 64;
-
 /// Replace the running process with the program the path names, run with
-/// `args` as its arguments: the pair array the kernel's `exec` reads is
-/// built here on the caller's stack — the path as the first argument,
-/// then `args` — and the kernel opens the file, reads it into its buffer,
-/// builds the new address space, and enters the program.  On success this
+/// `args` as its arguments, the path being the one before them.  The kernel opens the file, builds
+/// the new address space, and enters the program.  On success this
 /// never returns: the call comes back only when the kernel refuses — the
 /// path names no file, the file is neither an executable image nor a script
 /// whose first line, `#!` and a path, names one, or the
-/// arguments are too many or too long — and the string [`errstr`] carries
+/// arguments take more than 512 KiB, with 16 bytes for each — or when there is no memory for the
+/// list of them, and the string [`errstr`] carries
 /// says why, leaving the process as it was.  Buffered output is written
 /// first.
 pub fn exec(path: &str, args: &[&str]) {
     crate::output::flush();
     let count = args.len() + 1;
-    let mut pairs: [(u64, u64); MAX_ARGS] = [(0, 0); MAX_ARGS];
-    pairs[0] = (path.as_ptr() as u64, path.len() as u64);
-    for (slot, arg) in pairs[1..count.min(MAX_ARGS)].iter_mut().zip(args) {
-        *slot = (arg.as_ptr() as u64, arg.len() as u64);
+    let mut pairs = Vec::new();
+    if pairs.try_reserve_exact(count).is_err() {
+        return;
     }
+    let all = core::iter::once(path).chain(args.iter().copied());
+    pairs.extend(all.map(|arg| [arg.as_ptr() as u64, arg.len() as u64]));
     // SAFETY: the call is the kernel's convention: the `exec` number in
     // x8, the path's address in x0 and its length in x1, the pair array's
     // address in x2 and the argument count in x3, and an `svc #0`; the
     // result comes back in x0 and is dropped, for the call returns only
     // on refusal, which carries no more than [`errstr`] says.  The pair
-    // array is the caller's own, on its stack, and stays there for the
+    // array is this function's own, and stays there for the
     // duration of the call, which is what the kernel reads the pairs
     // through.
     unsafe {

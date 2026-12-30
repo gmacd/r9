@@ -8,7 +8,7 @@
 //! - It may set and read atomics, make system calls, send the program another
 //!   [`alarm`](crate::alarm), and end the program with [`exits`](crate::exits).
 //!   What is buffered is written then, unless the program was changing that.
-//! - It must not allocate or free memory, print, or use [`Output`](crate::Output),
+//! - It must not allocate or free memory, print, call [`exec`](crate::exec), or use [`Output`](crate::Output),
 //!   [`report`](crate::report) or [`fork`](crate::fork), whose state may be half
 //!   changed.  Doing so ends the program, with a line on descriptor 2 that says so.
 //! - It may use floating point and vectors: the kernel keeps what the program has in
@@ -73,6 +73,39 @@ extern "C" fn enter(text: *const u8, len: usize) -> ! {
     IS_HANDLING.store(false, Ordering::Relaxed);
     syscall::noted(if is_done { NCONT } else { NDFLT });
     syscall::exits("noted failed")
+}
+
+/// How long the last words of a program that aborts may take, and how long each write that is
+/// left may after that, in milliseconds.
+const LAST_WORDS_MS: u64 = 1000;
+const OVERDUE_MS: u64 = 100;
+
+/// Whether the last words have taken too long.
+static IS_OVERDUE: AtomicBool = AtomicBool::new(false);
+
+/// Have no note end the program or its handlers run from now on, and have writes that wait
+/// fail after a while, for a program that aborts.  In a note handler this does nothing: the
+/// kernel holds notes back until that is done, and it never is.
+pub(crate) fn begin_last_words() {
+    syscall::notify(Some(enter_in_last_words));
+    syscall::alarm(LAST_WORDS_MS);
+}
+
+/// Whether a write that a note interrupted, or one not begun, is to be given up.
+pub(crate) fn is_overdue() -> bool {
+    IS_OVERDUE.load(Ordering::Relaxed)
+}
+
+/// Where the kernel enters with a note while the program aborts.  The alarm is set again each
+/// time, since it can come just before a write that then waits.
+extern "C" fn enter_in_last_words(text: *const u8, len: usize) -> ! {
+    // SAFETY: the kernel put the text there, for the handler alone.
+    if unsafe { core::slice::from_raw_parts(text, len) } == b"alarm" {
+        IS_OVERDUE.store(true, Ordering::Relaxed);
+        syscall::alarm(OVERDUE_MS);
+    }
+    syscall::noted(NCONT);
+    syscall::trap_panic()
 }
 
 /// End the program, saying that a note handler did what it `cannot`, when one runs.

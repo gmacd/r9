@@ -74,6 +74,17 @@ pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
     0
 }
 
+/// The counter behind the monotonic clock, which this machine does not read yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_counter() -> u64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_counter_to_ns(_steps: u64) -> u64 {
+    0
+}
+
 /// Make a user address space, or [`port::arch::NO_AS`] when the machine
 /// has none left.
 #[unsafe(no_mangle)]
@@ -225,6 +236,14 @@ pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_user_sp(_frame: usize) -> usize {
     panic!("x86_64: notes are not implemented");
+}
+
+/// Where the program with the registers in `context` is.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_links(
+    _context: *const port::arch::UserContext,
+) -> port::arch::Links {
+    panic!("x86_64: user mode is not implemented");
 }
 
 /// Keep the user context in `frame` and have the return enter a note handler.

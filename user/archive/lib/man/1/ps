@@ -3,11 +3,17 @@
 ps \- list processes
 .SH SYNOPSIS
 .B ps
+[
+.B -r
+]
 .SH DESCRIPTION
 .I Ps
 prints a line for each process.
-It starts with the process's number and ends with what the process does or waits for, and the name
-of its program.
+It has the process's number, the time that it ran itself and the time that the kernel ran for it,
+in minutes and seconds, what it does or waits for, and the name of its program.
+With
+.B -r
+the time since its start comes before the two others.
 .SH FILES
 .B /proc/*/status
 .SH SEE ALSO

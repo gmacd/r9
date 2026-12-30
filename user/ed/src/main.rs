@@ -9,8 +9,11 @@
 //! `!` has `/bin/rc` do its command, and is `?` when that is not there.  An interrupt
 //! prints `?` and goes back to taking commands.
 //!
-//! `w` empties the file and then writes it: when that fails halfway, `?name`, the file has
-//! only a part of the text, which is still in the buffer to be written elsewhere.
+//! `w` writes a new file beside the old one, which it then replaces.  When that fails, `?name`, and
+//! also when the power goes, the old one is as it was.  A file called `name.~old` counts as what is left
+//! of `name` after that, and goes when `name` is written.  What can't be replaced, such as a device, is
+//! emptied and written, and `W` writes to the end of the file that is there: those can fail
+//! halfway, with the text still in the buffer to be written elsewhere.
 //!
 //! The end of standard input is `q`, but there is nobody to ask again: when the buffer
 //! has changes that are not written they are lost, and the program says so and ends with
@@ -26,10 +29,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ed::{Editor, Failed, World};
-use libr9::{Error, File, Forked, Input, Output};
+use libr9::{Error, File, Forked, Input, NewFile, Output};
 
 /// How many bytes of a file are written at once.
 const BLOCK_LEN: usize = 8192;
+
+/// The permissions of a file that is made.
+const PERMS: u32 = 0o666;
 
 /// The status of a child that found no shell.
 const NO_SHELL: &str = "no shell";
@@ -97,11 +103,11 @@ fn usage() -> ! {
 }
 
 fn handle(note: &str) -> bool {
-    let is_interrupt = note == "interrupt";
-    if is_interrupt {
+    if note == "interrupt" {
         IS_INTERRUPTED.store(true, Ordering::Relaxed);
+        return true;
     }
-    is_interrupt
+    libr9::remove_unfinished(note)
 }
 
 /// The files, the shell, and where the editor prints.
@@ -139,23 +145,16 @@ impl World for Terminal {
         is_appended: bool,
         pieces: &mut dyn Iterator<Item = &[u8]>,
     ) -> Result<(), Failed> {
-        let write = || -> Result<(), Error> {
-            let mut block = Vec::new();
-            block.try_reserve_exact(BLOCK_LEN).map_err(|_| "out of memory")?;
-            let file = if is_appended { open_end(name)? } else { create(name)? };
-            for piece in pieces {
-                if block.len() + piece.len() > BLOCK_LEN {
-                    file.write(&block)?;
-                    block.clear();
-                }
-                if piece.len() > BLOCK_LEN {
-                    file.write(piece)?;
-                } else {
-                    block.extend_from_slice(piece);
-                }
+        let mut write = || -> Result<(), Error> {
+            if is_appended {
+                let file = File::append(name, PERMS)?;
+                write_all(&file, pieces)?;
+                file.close()
+            } else {
+                let new = NewFile::create(name, PERMS)?;
+                write_all(new.file(), pieces)?;
+                new.finish()
             }
-            file.write(&block)?;
-            file.close()
         };
         write().map_err(|_| Failed)
     }
@@ -185,19 +184,20 @@ impl World for Terminal {
     }
 }
 
-fn create(name: &str) -> Result<File, Error> {
-    File::create(name, libr9::OWRITE, 0o666)
-}
-
-/// Open the file `name` to write after what it holds, or create it.
-fn open_end(name: &str) -> Result<File, Error> {
-    match File::open(name, libr9::OWRITE) {
-        Ok(file) => {
-            let len = i64::try_from(file.stat()?.length).map_err(|_| "file too long")?;
-            file.seek(len, libr9::SEEK_SET)?;
-            Ok(file)
+/// Write `pieces` to `file`, [`BLOCK_LEN`] bytes at once where they are shorter.
+fn write_all(file: &File, pieces: &mut dyn Iterator<Item = &[u8]>) -> Result<(), Error> {
+    let mut block = Vec::new();
+    block.try_reserve_exact(BLOCK_LEN).map_err(|_| "out of memory")?;
+    for piece in pieces {
+        if block.len() + piece.len() > BLOCK_LEN {
+            file.write(&block)?;
+            block.clear();
         }
-        Err(err) if err.is_not_found() => create(name),
-        Err(err) => Err(err),
+        if piece.len() > BLOCK_LEN {
+            file.write(piece)?;
+        } else {
+            block.extend_from_slice(piece);
+        }
     }
+    file.write(&block)
 }

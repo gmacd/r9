@@ -273,4 +273,4 @@ One's own, which come first.
 .IR bind (1),
 .IR init (8)
 .SH BUGS
-A program can have 63 arguments, of 8192 bytes together.
+The arguments of a program can take 512 KiB together, each with 16 bytes more than it has.

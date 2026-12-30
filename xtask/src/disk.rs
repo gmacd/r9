@@ -292,7 +292,7 @@ pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<Strin
     };
     let summary = diskfs::check(&mut disk, &mut scratch, report).map_err(named)?;
     written?;
-    let Summary { files, dirs, free_blocks, repairable, damage } = summary;
+    let Summary { files, dirs, free_blocks, repairable, damage, .. } = summary;
     let holds = format!("{files} files, {dirs} directories, {free_blocks} blocks free");
     if repairable + damage == 0 {
         return Ok(named(&format!("{holds}, nothing wrong")));

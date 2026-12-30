@@ -29,6 +29,7 @@ use crate::mcslock::IrqLock;
 use crate::segment::{Kind, MAX_SEGMENTS, Perms};
 use crate::shared::Shared;
 use alloc::sync::Arc;
+use core::fmt;
 
 /// The most texts that others may take at once.  One that finds no room is not shared.
 pub(super) const NTEXT: usize = super::NPROC;
@@ -39,8 +40,8 @@ static TEXTS: IrqLock<[Option<Arc<Text>>; NTEXT]> = IrqLock::new("texts", [const
 /// that are equal stand for the same bytes.
 #[derive(Clone, Copy)]
 pub struct Edition {
-    pub(super) place: Place,
-    pub(super) version: u32,
+    pub(crate) place: Place,
+    pub(crate) version: u32,
 }
 
 impl Edition {
@@ -53,6 +54,16 @@ impl Edition {
     /// Whether `other` is the same version of the same file.
     pub fn is(&self, other: &Edition) -> bool {
         self.place.is(other.place) && self.version == other.version
+    }
+}
+
+impl fmt::Display for Edition {
+    /// The type and the number of the device, and the qid's path and version, each as the stat of
+    /// the file has it.  So who reads that can tell whether a file is still at this edition.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let letter = char::from(crate::dev::DEVICES[self.place.dev].letter);
+        let number = crate::dev::number_of(self.place.instance);
+        write!(f, "{letter} {number} {:#x} {}", self.place.qid.path, self.version)
     }
 }
 
@@ -97,7 +108,7 @@ impl Hold {
     /// Read the segments of `loads` that execute from `image`, which is at `edition`, through
     /// `buf`.  A page is added only when the bytes for it have come.  Nobody else can take
     /// the text before it is [offered](Hold::offer).  This may sleep, and stops as
-    /// [`load_image`](super::load_image) says.
+    /// [`load_program`](super::load_program) says.
     pub fn read(
         image: &dyn Image,
         edition: Option<Edition>,

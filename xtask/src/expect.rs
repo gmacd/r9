@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn the_files_of_the_boot_check_pass() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spike/boot-expect");
-        for machine in ["raspi4b", "virt", "virt-8g"] {
+        for machine in ["raspi4b", "raspi4b-sd", "virt-selftest", "virt-typed", "virt-8g"] {
             let path = dir.join(machine).with_extension("txt");
             let mut script = Script::load(&path).unwrap();
             let Script { matcher, typist } = Script::load(&path).unwrap();

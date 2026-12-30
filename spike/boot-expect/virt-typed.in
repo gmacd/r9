@@ -1,16 +1,4 @@
-init: starting rc|selftest\n
-selftest: echoes each line until ^D|ping\n
-echo: ping|cons\n
-cons: type wrong, ^U, pg, backspace, ing and return|wrong\0025pg\0010ing\r
-cons: type ab, ^D, ^D, end and return|ab\0004\0004end\r
-cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode|\0003\0025\0004sh\0010\r
-cons: type xy, backspace and return|xy\0177\r
-cons: type vw, backspace and return|vw\0010\r
-cons: type half and return|half\r
-cons: type the digits and return in raw mode|0123456789\r
-cons: type gone and ^C|gone\0003
-cons: interrupt ok|\0004
-selftest: ok|selftest unplug\n
+init: starting rc|selftest unplug\n
 usb: 200 unplugs ok|selftest input\n
 ~usb: input ok|echo 'usb: 'keys e c h o spc q w e r t y ret\n
 ~qwerty|sleep 1; echo 'usb: 'hub in; while(! grep 'interrupt.* hub [0-9][0-9]+ port 1 ' '#u/usb/ctl') sleep 1; echo hubs^' 'in\n
@@ -33,5 +21,6 @@ init: rc ended|cat /env/x >[2]/dev/null || echo x is^' 'gone\n
 x is gone|mkdir $home/lib; echo '. /rc/lib/profile; cd /loop; while() {}' >$home/lib/profile\nexit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0303\0251'\n
 rc: cd: /loop: file does not exist|\0003echo a third^' 'shell\n
 a third shell|chello a b; echo chello^' 'status $status\n
-chello status 2|lc /rc\n
+chello status 2|selftest crash; stack; echo no more^' 'names\n
+no more names|lc /rc\n
 bin lib|ramfs -s ram; cat /dev/zero >/dev/null &\nhalt\n

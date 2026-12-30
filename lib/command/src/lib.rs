@@ -20,6 +20,7 @@ pub mod path;
 mod process;
 mod stat;
 pub mod time;
+mod wait;
 
 #[cfg(test)]
 mod testalloc;
@@ -33,6 +34,7 @@ pub use mode::Mode;
 pub use output::OutputBuffers;
 pub use process::Process;
 pub use stat::{OwnedStat, Records};
+pub use wait::Waited;
 
 use alloc::vec::Vec;
 

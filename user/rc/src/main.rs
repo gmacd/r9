@@ -5,8 +5,8 @@
 //! the machine it runs on: children by `fork`, programs by `exec`, `/env` and `/proc`.
 //!
 //! What a program cannot be given is refused before the kernel is asked: a path or an
-//! argument that is not text.  The kernel takes 63 arguments of 8 KiB together, and a
-//! variable of 8 KiB.
+//! argument that is not text.  The kernel takes 512 KiB of arguments, with 16 bytes for
+//! each, and a variable of 8 KiB.
 //!
 //! An interactive shell takes the console's interrupt key for the note group that it is in
 //! before each prompt.  `rfork` refuses `m`, which the kernel has nothing for.

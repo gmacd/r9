@@ -78,7 +78,9 @@ The ten largest.
 .TP
 .L "sort -t: -k3n users"
 .SH FILES
-.B output.~sort
+.I output.~old
+is the old file for a moment, as in
+.IR cp (1).
 .SH SEE ALSO
 .IR uniq (1),
 .IR comm (1),

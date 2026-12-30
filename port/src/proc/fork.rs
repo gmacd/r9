@@ -20,11 +20,13 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
+        proc.start_times();
         let bytes = name.as_bytes();
         let len = bytes.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
+        proc.program = ProgramFile::new();
         proc.parent = up().unwrap_or(0);
         proc.entry = Some((entry, arg));
         proc.user_entry = None;
@@ -80,11 +82,13 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
+        proc.start_times();
         let bytes = name.as_bytes();
         let len = bytes.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&bytes[..len]);
         proc.args = Args::new();
+        proc.program = ProgramFile::new();
         proc.parent = up().unwrap_or(0);
         proc.entry = None;
         proc.user_entry = Some(UserEntry {
@@ -224,7 +228,7 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
 /// own.  It shares the text the caller runs and the memory it has attached, at the same
 /// addresses.
-/// It has the caller's name and arguments until it execs.  It has the
+/// It has the caller's name, arguments and program until it execs.  It has the
 /// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
 /// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have
@@ -265,7 +269,8 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             None => return Err("rfork: out of kernel stacks"),
         };
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        let (name, args, mut note_group) = (parent.name, parent.args, parent.note_group);
+        let (name, args, program) = (parent.name, parent.args, parent.program);
+        let mut note_group = parent.note_group;
         if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
             child.inherit(parent);
         }
@@ -277,8 +282,10 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
+        proc.start_times();
         proc.name = name;
         proc.args = args;
+        proc.program = program;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;

@@ -76,6 +76,18 @@ impl UserContext {
     }
 }
 
+/// The registers of a program from which its stack is walked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Links {
+    /// The program counter.
+    pub pc: usize,
+    /// The link register: where the last call returns to.
+    pub lr: usize,
+    /// The frame pointer: the address of the newest frame record, which is that of the one
+    /// before it and then a return address.
+    pub fp: usize,
+}
+
 /// The floating-point and vector registers of a program.  The kernel is built not to
 /// use them, so while a program runs in the kernel they still hold what is its own.
 /// The layout belongs to the machine.
@@ -147,6 +159,8 @@ unsafe extern "Rust" {
     fn arch_idle();
     fn arch_interrupt_cpu(cpu: usize);
     fn arch_monotonic_ns() -> u64;
+    fn arch_counter() -> u64;
+    fn arch_counter_to_ns(steps: u64) -> u64;
     fn arch_aspace_make() -> usize;
     fn arch_aspace_map(
         aspace: usize,
@@ -178,6 +192,7 @@ unsafe extern "Rust" {
     fn arch_fork_state_free(handle: usize);
     fn arch_enter_user_state(handle: usize);
     fn arch_user_sp(frame: usize) -> usize;
+    fn arch_user_links(context: *const UserContext) -> Links;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
     fn arch_fp_save(state: *mut FpState);
@@ -224,7 +239,7 @@ pub fn preempt_after<R>(
     TEST_PREEMPTED.set(false);
     let result = op();
     if let Some(preempt) = TEST_PREEMPT.take() {
-        (preempt.other)();
+        test_other(preempt.other);
     }
     (result, TEST_PREEMPTED.get())
 }
@@ -257,6 +272,15 @@ unsafe fn arch_splx(enabled: bool) {
     }
 }
 
+/// Run `other`, what others do while the process under test waits.  The scheduler lets go of
+/// its address space first, and loads it again after.
+#[cfg(test)]
+fn test_other(other: std::boxed::Box<dyn FnOnce()>) {
+    let loaded = TEST_LOADED_ASPACE.take();
+    other();
+    TEST_LOADED_ASPACE.set(loaded);
+}
+
 /// Count a place where the tick can come, and run what [`preempt_after`] has for it.
 #[cfg(test)]
 fn test_tick() {
@@ -265,7 +289,7 @@ fn test_tick() {
             TEST_PREEMPT.set(Some(TestPreempt { after: preempt.after - 1, ..preempt }));
         }
         Some(preempt) => {
-            (preempt.other)();
+            test_other(preempt.other);
             TEST_PREEMPTED.set(true);
         }
         None => {}
@@ -342,6 +366,17 @@ unsafe fn arch_monotonic_ns() -> u64 {
     TEST_MONOTONIC_NS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// A step of the counter is a nanosecond in this test build.
+#[cfg(test)]
+unsafe fn arch_counter() -> u64 {
+    TEST_MONOTONIC_NS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+unsafe fn arch_counter_to_ns(steps: u64) -> u64 {
+    steps
+}
+
 #[cfg(test)]
 unsafe fn arch_context_new(_ctx: *mut ArchContext, _stack: usize, _entry: extern "C" fn() -> !) {}
 
@@ -351,7 +386,7 @@ unsafe fn arch_context_new(_ctx: *mut ArchContext, _stack: usize, _entry: extern
 unsafe fn arch_switch(_save: *mut ArchContext, _next: *const ArchContext) {
     if let Some(preempt) = TEST_PREEMPT.take() {
         let masked = TEST_MASKED.replace(false);
-        (preempt.other)();
+        test_other(preempt.other);
         TEST_MASKED.set(masked);
     }
 }
@@ -565,6 +600,14 @@ unsafe fn arch_user_sp(frame: usize) -> usize {
 }
 
 #[cfg(test)]
+unsafe fn arch_user_links(context: *const UserContext) -> Links {
+    // SAFETY: the context is a frame of a test, or a copy of one.
+    let frame = unsafe { &*context.cast::<TestFrame>() };
+    let [fp, lr] = [frame.regs[29], frame.regs[30]].map(|word| word as usize);
+    Links { pc: frame.pc as usize, lr, fp }
+}
+
+#[cfg(test)]
 unsafe fn arch_note_enter(
     frame: usize,
     kept: *mut UserContext,
@@ -667,6 +710,19 @@ pub fn islo() -> bool {
 /// The number of the CPU running the kernel.
 pub fn cpu_id() -> usize {
     unsafe { arch_cpu_id() }
+}
+
+/// The counter behind [`monotonic_ns`], which all CPUs share, in steps of the machine's own.  It
+/// is cheap to read, and may be read a little ahead of the instructions before it.
+pub fn counter() -> u64 {
+    // SAFETY: reads a counter, which has no preconditions.
+    unsafe { arch_counter() }
+}
+
+/// The nanoseconds that `steps` of [`counter`] take.
+pub fn counter_to_ns(steps: u64) -> u64 {
+    // SAFETY: only calculates.
+    unsafe { arch_counter_to_ns(steps) }
 }
 
 /// The machine's monotonic clock in nanoseconds, the time the timed sleeps
@@ -937,6 +993,18 @@ pub fn user_sp(frame: usize) -> usize {
     // SAFETY: the machine's trap path gave the handle, whose frame it keeps until it
     // returns to user mode.
     unsafe { arch_user_sp(frame) }
+}
+
+/// Where the program is that the machine's handle `frame` belongs to.
+pub fn user_links(frame: usize) -> Links {
+    // SAFETY: as for `user_sp`, and a frame is laid out as a context.
+    unsafe { arch_user_links(frame as *const UserContext) }
+}
+
+/// Where the program was whose registers [`note_enter`] kept in `kept`.
+pub fn kept_links(kept: &UserContext) -> Links {
+    // SAFETY: the context lives, and any words in it are registers.
+    unsafe { arch_user_links(kept) }
 }
 
 /// Keep the user context `frame` holds in `kept`, and change it so that the return to

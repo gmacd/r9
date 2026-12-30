@@ -198,6 +198,11 @@ impl Notes {
         self.count > 0 && !self.is_handling
     }
 
+    /// Where the program was that a handler has interrupted, or `None` when none runs.
+    pub(super) fn interrupted(&self) -> Option<arch::Links> {
+        self.is_handling.then(|| arch::kept_links(&self.context))
+    }
+
     /// Whether the process caused itself a note that ends it.
     pub(super) fn is_fatal(&self) -> bool {
         self.fatal.is_some()
@@ -374,6 +379,7 @@ enum Next {
 /// handle to what the return to user mode restores.  Every way to user mode calls this
 /// with interrupts masked, and keeps them masked until user mode is entered.  One that
 /// restores no frame gives `None`, and the handler is called at the next that does.
+/// From here on, time is the program's.
 /// The caller holds no lock, and nothing on its stack that must be released, as
 /// [`user_died`] says.
 pub fn before_user(frame: Option<usize>) {
@@ -398,6 +404,7 @@ pub fn before_user(frame: Option<usize>) {
         (Next::Handle(handler, note), Some(frame)) => enter_handler(frame, handler, &note),
         _ => {}
     }
+    times::leave_kernel();
 }
 
 /// Have the return to user mode that restores `frame` go to `handler` with `note`.

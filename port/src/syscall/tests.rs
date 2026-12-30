@@ -1,6 +1,7 @@
 use super::*;
 use alloc::string::String;
 
+mod crash;
 mod exec;
 mod groups;
 mod interrupt;
@@ -48,20 +49,26 @@ fn the_rfork_flags_are_plan_9s() {
     assert_eq!(flags, [0x1, 0x2, 0x4, 0x8, 0x10, 0x40, 0x400, 0x800, 0x1000]);
 }
 
-/// The wait message is the pid in decimal, a space, and the reason's
-/// bytes, and its length is what the call returns.
-#[test]
-fn await_message_is_pid_space_reason() {
-    let reason = crate::proc::DeathReason::from_bytes(b"one");
-    let mut msg = [0u8; AWAIT_MSG_LEN];
-    assert_eq!(format_await(5, &reason, &mut msg), Some(5));
-    assert_eq!(&msg[..5], b"5 one");
+/// A child that ended with `reason`.
+fn ended(pid: crate::proc::Pid, reason: &[u8], user: u64) -> crate::proc::Ended {
+    let spent = crate::proc::Spent { user, system: 2_999_999, real: 3_000_000 };
+    crate::proc::Ended { pid, reason: crate::proc::DeathReason::from_bytes(reason), spent }
+}
 
-    let long = crate::proc::DeathReason::from_bytes(&[b'x'; crate::proc::DEATH_REASON_LEN]);
-    let mut msg = [0u8; AWAIT_MSG_LEN];
-    let n = format_await(1234567890, &long, &mut msg).expect("the message fits");
-    assert_eq!(n, "1234567890 ".len() + crate::proc::DEATH_REASON_LEN);
-    assert!(msg.starts_with(b"1234567890 "));
+/// The wait message is the pid, the times in whole milliseconds and the quoted reason, and its
+/// length is what the call returns.  The longest fits.
+#[test]
+fn await_message_is_pid_times_reason() {
+    let mut msg = [0u8; AWAIT_LEN];
+    let n = format_await(&ended(5, b"it's", 1_000_000), &mut msg).expect("it fits");
+    assert_eq!(&msg[..n], b"5 1 2 3 'it''s'");
+    let n = format_await(&ended(5, b"", 0), &mut msg).expect("it fits");
+    assert_eq!(&msg[..n], b"5 0 2 3 ''");
+
+    let long = ended(usize::MAX, &[b'\''; crate::proc::DEATH_REASON_LEN], u64::MAX);
+    let n = format_await(&long, &mut msg).expect("it fits");
+    assert!(msg.starts_with(b"18446744073709551615 18446744073709 2 3 '"));
+    assert!(msg[n - 2 * crate::proc::DEATH_REASON_LEN - 2..n].iter().all(|&byte| byte == b'\''));
 }
 
 /// A message for `exits` that is too long is cut at a whole character, and one that is not
@@ -89,9 +96,10 @@ fn exits_messages_are_cut_at_a_character() {
 /// call returns -1 rather than write part of it.
 #[test]
 fn await_message_that_does_not_fit_is_refused() {
-    let reason = crate::proc::DeathReason::from_bytes(b"one");
-    let mut msg = [0u8; 4];
-    assert_eq!(format_await(5, &reason, &mut msg), None);
+    for len in 0..13 {
+        assert_eq!(format_await(&ended(5, b"one", 0), &mut [0; 13][..len]), None);
+    }
+    assert_eq!(format_await(&ended(5, b"one", 0), &mut [0; 13]), Some(13));
 }
 
 /// A seek counts the signed offset from the start, the current offset or the end,

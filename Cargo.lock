@@ -179,6 +179,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "debug"
+version = "0.1.0"
+
+[[package]]
 name = "diskfs"
 version = "0.1.0"
 dependencies = [
@@ -679,6 +683,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "debug",
  "diskfs",
  "disktable",
  "fileserver",

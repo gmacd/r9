@@ -508,6 +508,25 @@ Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md`
 in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
 call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
 
+Frame pointers were to be looked at again above 3 %. Measured in M17-T1, in instructions under QEMU: `sed` takes 4.2 % more, the command checks as a whole 0.7 %.
+It was looked at, and all functions keep them, also those that call nothing: a crash in such a function then has a sure caller. With records only in
+functions that call others `sed` would take about 1.7 % more. The time on the Pi is still to be measured. Graham may change this.
+
+## 72. The times of processes are counted at each way into and out of the kernel
+
+2026-12-30, M17-T11. Each CPU reads the generic timer's counter when a program enters the kernel, when it goes back, and at each switch. It adds up in its own `Mach`,
+and `sched` puts the sum into the process's slot, in the hold of `procs` that it had already. The other way was to ask at each tick what runs, which costs nothing at a call.
+But a program that sleeps and wakes with the ticks would show no time, or far too much, and a short command always none.
+
+- Cost, in instructions, counted by QEMU with `-icount`, on one CPU: a null call (`nsec`) 488 before and 541 after, a `sleep(0)` with its two switches 2158 and 2214, a byte through a pipe to
+  another process and one back 18420 and 18516. The time on the board is not measured.
+- An interrupt counts for the process that it comes in, and so does a wait for a lock. The scheduler and an idle CPU count for nobody.
+- `status` of a process that another CPU runs is behind by a slice at most. To look into the other CPU's `Mach` would need an order between its fields.
+- `status` has six times now, as Plan 9 has them: user, system and real, and the same of the children that were waited for. The line is 136 bytes and not 100; what was there is where it was.
+- The wait message is that of wait(2): pid, three times, and the exit string in quotes. Nothing read it but `libr9`, whose `await_child` still gives `<pid> <message>`, and whose `wait` has the times too.
+  A buffer that is too small for the message is still an error, where Plan 9 cuts the text.
+- `ps` shows the user and the system time after the pid, as minutes and seconds, and with `-r` the real time before them. Our `ps` has the pid first, as before.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),
@@ -522,3 +541,25 @@ as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails en
 2026-12-30, M19-T7. Plan 9 looks through the text of the window, which is gone with the window, and M19 wants history across restarts. So an interactive `rc` adds each
 line of commands to `$home/lib/history`, which is only added to and which only its owner may read; until M20 that isn't checked. `"` and `""` are as in Plan 9.
 All shells share the file. Nothing shortens it: 100 commands a day are about 1 MB a year. There are no keys to go back through it, as the text of a window can be edited and sent.
+
+## 83. The arguments of a program: 512 KiB
+
+2026-12-30, S-101. The limit is by size and not by count: a quarter of the stack, 16 bytes for each argument included. It replaces 64 arguments and 8 KiB. Plan 9 has
+400 KiB on a PC and 1 MiB on the Pi. More would need a larger stack, whose pages every process has from the start.
+
+## 90. Which programs replace a file whole, and which write in place
+
+2026-12-30, M15-T4.
+
+- `cp`, `mv`, `ed` and `sort -o` have all of a file's new contents before the old one goes, so they write beside it. `>` in `rc`, `tee`, `sed`'s `w` and C's `fopen` give a stream to others, which may read it while it grows, and have no moment at which the file is done: they write in place, as in Plan 9. A script that wants a file whole writes another and uses `mv`.
+- A replaced file is a new one: its qid changes, it belongs to who wrote it, and who has the old one open keeps that. It needs room for both on the disk. Plan 9's `cp` and `ed` write in place.
+- What can't be replaced is written in place without a word: a device, a file that something is bound to (for `mv` in one directory that is an error), a directory that takes no new files. A full or broken disk is an error, and the old file stays.
+- The new file is `name.~PID.N`. One that a loss of power leaves is not removed by anything (S-90).
+
+## 91. `diskfs -r` ends a replacement that was cut short
+
+2026-12-30, M15-T4. 9P has no rename over a file that is there, so there is a moment in which nothing has the name: the old file is `name.~old`, and the new one has its own name for now. Only a program that wrote the file again put that right, so another found no file. Now `-r`, which `init` uses at each start, gives `name.~old` its name back if nothing has it.
+
+- It is done at the start and not by whoever misses the file, as another program may be in the middle of a replacement then.
+- Nothing is removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
+- The check of the disk sees all names anyway, so a start without such a name costs nothing more, and one with it reads only the directories that have one.

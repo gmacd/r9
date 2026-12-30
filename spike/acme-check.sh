@@ -29,6 +29,7 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+. spike/room.sh
 dir=$(mktemp -d)
 pid=
 reader=
@@ -768,7 +769,7 @@ wait_for "the window is still there" has_pixels 500,400,304050
 start a
 command "$clean" "rc /n/disk/left /tmp/left3" first
 wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
-shell "x=\`{ps | grep acme}; kill -x \$x(7); echo reader^' was killed'" "reader was killed"
+shell "x=\`{ps | grep acme}; kill -x \$x(11); echo reader^' was killed'" "reader was killed"
 until_shell "has /tmp/left3 over" "a read waits for files that are gone"
 wait_for "nothing is said of the files" has_output
 sweep_right " " Del

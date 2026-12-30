@@ -463,7 +463,7 @@ impl Bar {
 }
 
 /// What the device tree says about the link to RP1.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     outbound: Outbound,
 
@@ -1234,6 +1234,7 @@ pub mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc as Shared;
+    use std::sync::OnceLock;
 
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
@@ -1302,13 +1303,16 @@ pub mod tests {
     const MIP_END: u64 = MIP + 0xc0;
 
     /// What the stock tree says, which Miri takes as given, because it reads the
-    /// tree too slowly.
-    fn stock_plan() -> Plan {
-        if cfg!(miri) {
-            return expected_plan();
-        }
-        let dt = DeviceTree::new(PI500_DTB).unwrap();
-        Plan::new(&dt, find(&dt).unwrap()).unwrap()
+    /// tree too slowly.  Emulation is slow at it too, so it is read once.
+    fn stock_plan() -> &'static Plan {
+        static PLAN: OnceLock<Plan> = OnceLock::new();
+        PLAN.get_or_init(|| {
+            if cfg!(miri) {
+                return expected_plan();
+            }
+            let dt = DeviceTree::new(PI500_DTB).unwrap();
+            Plan::new(&dt, find(&dt).unwrap()).unwrap()
+        })
     }
 
     /// What the stock tree must say.
@@ -1406,6 +1410,9 @@ pub mod tests {
     /// The USB controllers' registers, by offset in BAR1.
     const USB: core::ops::Range<u64> = 0x20_0000..0x40_0000;
 
+    /// The Ethernet MAC's.
+    const ETHERNET: core::ops::Range<u64> = 0x10_0000..0x10_4000;
+
     /// The root complex, its resets, RP1 and the MIP as the firmware leaves them,
     /// with the link up.  It checks that each access is one the hardware can take,
     /// and records the writes to the root complex by offset, and others by CPU
@@ -1443,8 +1450,9 @@ pub mod tests {
         /// RP1's registers but those of its interrupts, by offset in BAR1.
         pub rp1_regs: HashMap<u64, u32>,
 
-        /// RP1's USB controllers, for the tests that use them.
+        /// RP1's USB controllers, for the tests that use them, and its Ethernet.
         pub usb: Option<Box<dyn Peripheral>>,
+        pub ethernet: Option<Box<dyn Peripheral>>,
 
         pub regs: HashMap<usize, u32>,
         pub config: HashMap<usize, u32>,
@@ -1516,6 +1524,7 @@ pub mod tests {
                 bridge_stuck: false,
                 rp1_regs: RP1_RESET_REGS.into(),
                 usb: None,
+                ethernet: None,
                 regs,
                 config,
                 bar_sizes,
@@ -1777,6 +1786,9 @@ pub mod tests {
                 (1, offset) if USB.contains(&offset) => {
                     self.usb.as_mut().expect("no usb").read(self.now, offset)
                 }
+                (1, offset) if ETHERNET.contains(&offset) => {
+                    self.ethernet.as_mut().expect("no ethernet").read(self.now, offset)
+                }
                 place => panic!("a read of rp1 at {place:x?}"),
             }
         }
@@ -1811,6 +1823,9 @@ pub mod tests {
                 }
                 (1, offset) if USB.contains(&offset) => {
                     self.usb.as_mut().expect("no usb").write(self.now, offset, value)
+                }
+                (1, offset) if ETHERNET.contains(&offset) => {
+                    self.ethernet.as_mut().expect("no ethernet").write(self.now, offset, value)
                 }
                 place => panic!("a write to rp1 at {place:x?}"),
             }
@@ -1943,7 +1958,7 @@ pub mod tests {
     fn try_init(board: Board) -> (Result<Rp1<FakeRegisters>>, Shared<RefCell<Board>>) {
         let board = Shared::new(RefCell::new(board));
         let rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
-        let rp1 = Rp1::new(rc, &stock_plan(), &wait_on(&board));
+        let rp1 = Rp1::new(rc, stock_plan(), &wait_on(&board));
         (rp1, board)
     }
 

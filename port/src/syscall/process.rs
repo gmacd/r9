@@ -71,15 +71,15 @@ pub(super) fn rfork_flags_ok(flags: u64) -> bool {
 /// message, as Plan 9's `await` does: the child's death is collected and
 /// the call comes back [`ERR`].
 pub(super) fn r#await(buf: u64, len: u64) -> u64 {
-    if let Err(err) = crate::umem::check_writable(buf as usize, (len as usize).min(AWAIT_MSG_LEN)) {
+    if let Err(err) = crate::umem::check_writable(buf as usize, (len as usize).min(AWAIT_LEN)) {
         return failed(err);
     }
-    let (pid, reason) = match crate::proc::wait(0) {
-        Ok(pair) => pair,
+    let ended = match crate::proc::wait_ended(0) {
+        Ok(ended) => ended,
         Err(err) => return failed(err),
     };
-    let mut msg = [0u8; AWAIT_MSG_LEN];
-    let Some(n) = format_await(pid, &reason, &mut msg) else {
+    let mut msg = [0u8; AWAIT_LEN];
+    let Some(n) = format_await(&ended, &mut msg) else {
         return failed("message too long");
     };
     if (len as usize) < n {
@@ -91,38 +91,24 @@ pub(super) fn r#await(buf: u64, len: u64) -> u64 {
     }
 }
 
-/// Write the wait message `<pid> <message>` — the pid in decimal, a
-/// space, and the reason's bytes — into `dst`, and return its length, or
+/// Write the wait message of `ended` into `dst`, as [`AWAIT`] says, and return its length, or
 /// `None` when it does not fit.
-pub(super) fn format_await(
-    pid: crate::proc::Pid,
-    reason: &crate::proc::DeathReason,
-    dst: &mut [u8],
-) -> Option<usize> {
-    use core::fmt::Write as _;
-    struct MsgWriter<'a> {
-        bytes: &'a mut [u8],
-        len: usize,
+pub(super) fn format_await(ended: &crate::proc::Ended, dst: &mut [u8]) -> Option<usize> {
+    let [user, system, real] = ended.spent.in_ms();
+    let numbers = format_args!("{} {user} {system} {real} ", ended.pid);
+    let numbers = crate::dev::Text::<{ 4 * 21 }>::format(numbers);
+    let quoted = ended.reason.as_bytes().iter().flat_map(|&byte| {
+        let times = if byte == b'\'' { 2 } else { 1 };
+        core::iter::repeat_n(byte, times)
+    });
+    let quote = || core::iter::once(b'\'');
+    let message = numbers.as_bytes().iter().copied().chain(quote()).chain(quoted).chain(quote());
+    let mut len = 0;
+    for byte in message {
+        *dst.get_mut(len)? = byte;
+        len += 1;
     }
-    impl MsgWriter<'_> {
-        fn write_bytes(&mut self, bytes: &[u8]) -> core::fmt::Result {
-            if self.len + bytes.len() > self.bytes.len() {
-                return Err(core::fmt::Error);
-            }
-            self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-            self.len += bytes.len();
-            Ok(())
-        }
-    }
-    impl core::fmt::Write for MsgWriter<'_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.write_bytes(s.as_bytes())
-        }
-    }
-    let mut writer = MsgWriter { bytes: dst, len: 0 };
-    write!(writer, "{pid} ").ok()?;
-    writer.write_bytes(reason.as_bytes()).ok()?;
-    Some(writer.len)
+    Some(len)
 }
 
 /// Move the running process's data segment end to `new_top`, returning 0 or
@@ -149,7 +135,7 @@ pub(super) fn brk(new_top: u64) -> u64 {
         while va < end {
             if !crate::arch::aspace_map(aspace, va, crate::mem::PAGE_SIZE_4K, perms) {
                 crate::arch::aspace_unmap(aspace, base, va - base);
-                return failed("bad brk");
+                return failed(crate::dev::ERR_NOMEM);
             }
             va += crate::mem::PAGE_SIZE_4K;
         }

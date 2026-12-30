@@ -49,6 +49,11 @@ impl<'a> Layout<'a> {
         self.iter().find(|seg| seg.contains(addr))
     }
 
+    /// The segment of the stack, or `None` for a process without one.
+    pub fn stack(&self) -> Option<&'a Segment> {
+        self.own.find_kind(Kind::Stack)
+    }
+
     /// The [`segment::brk_move`] of the process, which is refused too when it would map
     /// pages where something is attached.
     pub fn brk_move(&self, new_top: usize) -> crate::Result<BrkMove> {

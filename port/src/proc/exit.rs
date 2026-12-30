@@ -19,6 +19,15 @@ pub fn user_died(reason: DeathReason) -> ! {
     unreachable!("user_died: a dead process was scheduled again");
 }
 
+/// End the running process with `reason` as [`user_died`] does, for a fault in user mode whose
+/// trap frame the machine's handle `frame` names, and leave a [record](crash) of it.  Its
+/// parent finds the record once it has collected the process.
+pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
+    splx(IntrStatus::Enabled);
+    crash::record(reason, crate::arch::user_links(frame));
+    user_died(reason)
+}
+
 /// Take the notes, the file-descriptor group, the current directory, the
 /// name-space group and the environment group out of the running process `pid`, in
 /// one hold of the table lock, and drop them after releasing it.  A group's drop
@@ -135,6 +144,20 @@ pub fn check_interrupted() -> crate::Result<()> {
 /// waiting for it waits while the caller has any other child.  Panics when
 /// called with no process running.
 pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
+    wait_ended(pid).map(|ended| (ended.pid, ended.reason))
+}
+
+/// A child that was collected, and the time that it and the children it waited for took.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ended {
+    pub pid: Pid,
+    pub reason: DeathReason,
+    pub spent: Spent,
+}
+
+/// [`wait`], with the time the child took, which from now on counts as that of the caller's
+/// children.
+pub fn wait_ended(pid: Pid) -> crate::Result<Ended> {
     let me = up().expect("wait: no process to wait");
     loop {
         let outcome = with_table(|table| {
@@ -155,7 +178,7 @@ pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
             Outcome::Asleep
         });
         match outcome {
-            Outcome::Collected((child, reason)) => return Ok((child, reason)),
+            Outcome::Collected(ended) => return Ok(ended),
             Outcome::NoChildren => return Err("wait: no children"),
             Outcome::Interrupted => return Err(ERR_INTERRUPTED),
             Outcome::Asleep => sched(),
@@ -165,8 +188,8 @@ pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
 
 /// What one hold of the table lock in [`wait`] decided.
 enum Outcome {
-    /// A zombie child was collected: its pid and reason.
-    Collected((Pid, DeathReason)),
+    /// A zombie child was collected.
+    Collected(Ended),
     /// The caller has no child to wait for.
     NoChildren,
     /// The caller must not stay asleep.
@@ -181,15 +204,19 @@ fn has_child(table: &Table, pid: Pid) -> bool {
     table.procs.iter().any(|proc| proc.parent == pid)
 }
 
-/// Free the slot of a zombie child of the process `me` that matches `pid`, and return its
-/// pid and reason, or `None` when no such child is in the table: `pid` 0 matches any child.
+/// Free the slot of a zombie child of the process `me` that matches `pid`, add its times to those
+/// of the children of `me`, and return what is told of it, or `None` when no such child is in the
+/// table: `pid` 0 matches any child.
 /// Called in one hold of the table lock.
-pub(super) fn collect_zombie(table: &mut Table, me: Pid, pid: Pid) -> Option<(Pid, DeathReason)> {
+pub(super) fn collect_zombie(table: &mut Table, me: Pid, pid: Pid) -> Option<Ended> {
     let is_it = |proc: &&mut Proc| {
         proc.parent == me && proc.state == State::Zombie && (pid == 0 || proc.pid == pid)
     };
     let child = table.procs.iter_mut().find(is_it)?;
-    let collected = (child.pid, child.reason);
+    let ended = Ended { pid: child.pid, reason: child.reason, spent: child.times.total() };
     child.vacate();
-    Some(collected)
+    if let Some(parent) = table.slot_of(me) {
+        table.procs[parent].times.add_child(ended.spent);
+    }
+    Some(ended)
 }

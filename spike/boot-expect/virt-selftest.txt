@@ -40,8 +40,9 @@ usage: kill name ... | kill -x pid ...
 : process does not exist
 kill: 1: permission denied
 kill: 99999999: process does not exist
-usage: ps
+usage: ps [-r]
 usage: kill name ... | kill -x pid ...
+times: ok
 usage: ramfs [-m megabytes] [-s name | old]
 usage: ramfs [-m megabytes] [-s name | old]
 ramfs: file ok
@@ -112,6 +113,7 @@ comm, join and split: ok
 chmod, time and cal: ok
 diff: ok
 awk: ok
+many arguments: ok
 man: ok
 history: ok
 diskfs: format ok
@@ -128,6 +130,8 @@ scripts: shrunk fork ok
 scripts: stat ok
 scripts: seek ok
 segments: ok
+crashes: ok
+stack: ok
 vectors: ok
 hello from bind
 unmount:  /bin: bad path
@@ -181,43 +185,6 @@ cons: type gone and ^C
 gone^C
 cons: interrupt ok
 selftest: ok
-usb: unplug 1
-usb: plug 200 high
-usb: 200 unplugs ok
-usb: input ok
-qwerty
-hubs
-no hubs
-keys
-pipeline 1
-script a b
-x is mine
-in the foreground
-!not ended
-after an interrupt
-!file does not exist
-after a dropped line
-the background goes on
-killed in the background
-in ed
-echo script $*
-?
-echo edited $*
-edited c
-init: rc ended
-x is gone
-init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-rc: cd: /loop: file does not exist
-a third shell
-chello: argument 1 is a
-chello: argument 2 is b
-chello: 14, 0xbeef, 2.928968
-chello: 1 2 3 4 5 6 7 1 2 3 4 5 6 7 8 9.5 1099511627776 end
-chello: too lon of 15
-!no end
-chello: the library is right
-chello status 2
-bin lib
 !init: rc ended
 init: exited: init: halt
 init: all memory was given back

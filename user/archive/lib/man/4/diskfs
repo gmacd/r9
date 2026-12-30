@@ -45,6 +45,11 @@ All files are lost.
 Every change is on the disk before it is answered, so the machine can stop at any time, and
 .B -r
 sets right what was half done.
+It also gives a file that is called
+.I name.~old
+its name back if nothing has that, as
+.IR cp (1)
+says.
 A disk that is locked can be read.
 .SH EXAMPLES
 .EX

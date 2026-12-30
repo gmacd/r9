@@ -14,7 +14,9 @@ cp, mv \- copy and move files
 The
 .I target
 is a directory, which gets the files under their own names, or else a file, for a single one.
-What is there with that name is replaced.
+What is there with that name is replaced once the new file is whole, so there has to be room for
+both, and a loss of power leaves one of them.
+A device is written in place.
 A file that can't be copied or moved is reported, and the others are done.
 .PP
 .I Cp
@@ -27,6 +29,16 @@ that has those of the first too.
 .I Mv
 within a directory only changes the name, also of a directory.
 To another one it copies a plain file and removes the first, and refuses a directory.
+.SH FILES
+.TP
+.I name.~old
+The old file for a moment, while
+.I name
+is replaced.
+After a loss of power
+.B diskfs -r
+gives it its name back if nothing has that.
+One's own files shouldn't be called so.
 .SH SEE ALSO
 .IR cat (1),
 .IR rm (1)

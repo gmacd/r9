@@ -22,13 +22,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 /// The handler of the tests, which nothing runs.
-const HANDLER: u64 = 0x1_2340;
+pub(super) const HANDLER: u64 = 0x1_2340;
 
 /// Nanoseconds in a millisecond.
 const MS: u64 = 1_000_000;
 
 /// Make a new process with `page` as its memory run, and give its pid.
-fn start(page: &mut UserPage) -> Pid {
+pub(super) fn start(page: &mut UserPage) -> Pid {
     current_process_with(0, page);
     let me = up().expect("a process");
     set_running(me);
@@ -37,7 +37,7 @@ fn start(page: &mut UserPage) -> Pid {
 
 /// What a program that has its stack at the end of `page` was doing when it came to the
 /// kernel, with a different value in each register.
-fn program_in(page: &mut UserPage) -> TestFrame {
+pub(super) fn program_in(page: &mut UserPage) -> TestFrame {
     let end = page.as_mut_ptr() as u64 + page.len() as u64;
     TestFrame {
         regs: core::array::from_fn(|i| 0x1000 + i as u64),
@@ -49,20 +49,20 @@ fn program_in(page: &mut UserPage) -> TestFrame {
 }
 
 /// The handle the machine would give for `frame`.
-fn handle(frame: &mut TestFrame) -> usize {
+pub(super) fn handle(frame: &mut TestFrame) -> usize {
     (&raw mut *frame).expose_provenance()
 }
 
 /// Return to user mode with `frame`.
-fn go_back(frame: &mut TestFrame) {
+pub(super) fn go_back(frame: &mut TestFrame) {
     before_user(Some(handle(frame)));
 }
 
-fn call(number: u64, arg: u64) -> u64 {
+pub(super) fn call(number: u64, arg: u64) -> u64 {
     dispatch(number, [arg, 0, 0, 0, 0, 0], 0)
 }
 
-fn noted_call(frame: &mut TestFrame, how: u64) -> u64 {
+pub(super) fn noted_call(frame: &mut TestFrame, how: u64) -> u64 {
     dispatch(NOTED, [how, 0, 0, 0, 0, 0], handle(frame))
 }
 
@@ -74,7 +74,7 @@ fn send(pid: Pid, file: &str, text: &[u8]) -> crate::Result<usize> {
     crate::dev::write(&chan, 0, text)
 }
 
-fn note(pid: Pid, text: &str) {
+pub(super) fn note(pid: Pid, text: &str) {
     assert_eq!(send(pid, "note", text.as_bytes()), Ok(text.len()));
 }
 
@@ -87,7 +87,7 @@ fn given(page: &UserPage, frame: &TestFrame) -> String {
 }
 
 /// What the running process ends with in `f`, which must not come back.
-fn dies<R>(f: impl FnOnce() -> R) -> String {
+pub(super) fn dies<R>(f: impl FnOnce() -> R) -> String {
     let me = up().expect("a process");
     let ended = catch_unwind(AssertUnwindSafe(f));
     assert!(ended.is_err(), "it goes on");
