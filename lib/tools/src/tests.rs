@@ -684,7 +684,7 @@ fn xd_leaves_out_equal_lines() {
         format!("0000000 {a}\n*\n0000020 {b}\n*\n0000040  62000000\n0000041\n")
     );
     let zeros = [&[b'a'; 1][..], &[0; 15], b"a"].concat();
-    assert_eq!(xd_of("-r", &zeros).lines().count(), 3);
+    assert!(xd_of("-r", &zeros).ends_with("\n0000010  61000000\n0000011\n"));
 }
 
 /// The rest of a rune is left blank after a line that was left out, too.
