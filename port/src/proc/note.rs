@@ -251,7 +251,7 @@ fn post_in(table: &mut Table, idx: usize, note: &Note) -> crate::Result<()> {
     if !proc.is_live() || proc.is_dying() {
         return Err(ERR_GONE);
     }
-    if proc.aspace.is_none() {
+    if proc.space.is_none() {
         return Err(ERR_PERM);
     }
     proc.notes.as_mut().ok_or(ERR_GONE)?.push(note)?;

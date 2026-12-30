@@ -269,6 +269,8 @@ matters since `procs` is a busy lock (S-37).
 - **Notes** go to one process. A note to a group goes to each member, threads too. A thread stays in the group, so
   that ^C also reaches the commands it starts.
 - Children belong to the process that forked them. When a thread ends, nobody can wait for its commands.
+- **Open for T5**, from the review of T2: what is attached to a Broken one. 7.3 keeps it, for a debugger; `proc/broken.rs` lets go of it, as the memory of a device may need a close, which may sleep, and freeing a Broken one must need nobody. With two members today neither is done: the faulting one is not alone, so
+  it leaves the attached memory, the other is not the last, and `release` finds it there and stops the test build. No program can bring that about before T4, which must not be merged without an answer.
 - `exec` closes the `OCEXEC` descriptors of a shared group for all (`syscall/exec.rs:159`), so whoever starts a command takes `RFFDG`.
 - The first stack stays until the space goes: `args` points there.
 
@@ -296,8 +298,51 @@ sleep. The last **reference** goes in `give_back`, after that CPU has unloaded t
 look again under `space`. Three plain copies in `aarch64/src/aspace.rs` don't go through the new routine: `arch_aspace_copy_in` (exec, into a space that nobody runs in), `arch_aspace_copy_out`
 (`/proc/n/mem`) and `copy_page` in `own_page`. The last two need `space` as soon as a neighbour can unmap.
 
-**For M20** (`users.md`): a process can't change its user while it shares its memory or its descriptor table. So `Space` can say, under a lock, whether it has more than one member, and a join takes the same lock, so that none slips
-in between the question and the change. M20-T3 has `/proc/n/mem` keep the memory of the moment of the open, by the reference that T2 gives.
+**For M20** (`users.md`): see the interface below, `is_alone` and `SpaceId`.
+
+**The interface of `Space`, for T2** (2026-12-30, before the code). Where it differs from the text above, this holds.
+
+```
+pub struct Space { number: SpaceId, aspace: AddrSpace, changing: QLock<()>, layout: IrqLock<Contents> }
+struct Contents { segments: Segments, attached: Vec<Attached>, text: Option<Hold> }
+
+Proc.space: Option<Arc<Space>>      in place of segments, aspace, text, attached; None for a kernel process
+Proc.has_left: bool                 set when it leaves the space as it ends; an exec changes the space in one hold instead
+Table::is_alone(idx) -> bool        whether no other process is a member of the space of that one
+proc::space_of(pid) -> Result<Option<SpaceId>>      None for a kernel process
+proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
+```
+
+- **Members are not counted, but looked up.** A member is a process in the table that has the space and has not left it. `procs` guards both, so a walk of the 64 slots in one hold tells how many there are, and no count can go
+  wrong. A join (`rfork` with `RFMEM`) puts the child into the table in one hold. So whoever asks `is_alone` and acts on it in the same hold can't have a join come between. M20 asks it like that for a change of user, and in the same
+  hold whether the descriptor group is its own.
+- **Leaving** sets `has_left` in one hold, which also tells whether it was the last. The last one unmaps what is attached and the text, as a process. A process that is Broken stays a member until it is freed.
+- **Freeing.** Each member gives back its reference by `space::release`, after its CPU has unloaded the root. Whoever drops the last one calls `aspace_free`, with no lock held and interrupts enabled. That is a function and not `Drop`, since a
+  drop could come in any hold. A `Space` that is dropped without it is an error that the test build reports.
+- **Three locks and not two.** `changing` as above. `layout` is for the lists alone: it is held shortly, takes nothing inside and **may be taken inside `procs`**, as a debugger looks at the lists there. The lock for the **entries** comes with
+  T3. It is held while a page is copied, and is never taken inside `procs`. Order: `changing`, `procs`, `layout`; and `changing`, entries, `page_alloc`.
+- **An open `mem` keeps no memory.** It keeps the `SpaceId` of the open, which is never used again. A read or write fails with `process runs another program now` if the process has another space by then, and as before if it has ended. So
+  nothing opened on one program ever reaches the next one, which is what M20 wants, and nobody can hold the memory of ended processes, so no limit is needed. What is lost: the memory of a process that has ended can't be read any
+  more through a file that is still open. Nothing in r9 does that; a debugger has the Broken one.
+- Read by r9-spike1-da against `users.md`: it does for M20. A change of user without an exec keeps the space and its number, so M20 refuses a `mem` from before by the user.
+- Until T3 a read of another's memory stays as it is, in one hold of `procs` with the process still. With T3 it takes a reference for each piece and the lock of the entries.
+
+**T3 is done** (2026-12-30). The lock for the entries is in `aarch64/src/aspace.rs` and not in `Space`, because all that needs it is there, and `own_page` knows only what is loaded. It may be taken inside `procs`, which this section excluded: `/proc/<pid>/mem` copies up to a page under `procs`
+as it did before, and nothing is taken inside but `page_alloc`, so there is no cycle. So reads of `mem` take no reference either. A page that the program can write already, as the CPU translates it, needs no lock. A fault for want of a translation looks again, for reads, fetches and writes, by the program and by the kernel's copies. Not tested until T4: a **program** that meets a page in motion, as two
+programs can't have one space before that.
+
+**Settled for T4** (2026-12-30), after the review of T3. None of it can happen while a space has one member, and none of it is written yet.
+
+1. **A write to text needs all members off their CPUs.** `write_memory` to a text segment looks, in its one hold of `procs`, whether any member of the space has a CPU, and fails with `process is running` if one has. No process gets a CPU without `procs` (`pick_next`), so none can start meanwhile. All come
+   back to their programs by an exception return, which does what the `isb` is for. So no CPU is interrupted for this, and an instruction is never changed under one that runs it, which the Arm ARM allows only from and to a few kinds. A write to data needs no such thing.
+   - What this leaves: a breakpoint is in the text of **all** members, and one that nobody debugs ends the program there, as a breakpoint without a debugger is a fault. The step over a breakpoint takes it out for a moment, in which a neighbour could pass. So `db` has to stop all members and wait for
+     all. That is a task of its own after T5, **wanted**: `db` and threads. Until then `db` can look at a program with threads and at its crash, but not run it with breakpoints.
+2. **A copy that fails after a sleep fails the call.** The call gives `no memory` or `bad address`, and what it took from a pipe is gone. A neighbour that unmaps the buffer has a fault in the program. One that forks at the wrong moment while memory is short is nobody's fault, but then a plain write of the
+   program would end it. The program hears of it, so nothing is lost in silence. Holding `changing` over the call is no way out: a read of the console would keep every neighbour's `brk` waiting. The comment at `check_writable` is to say so. Test: a fork by a neighbour while a read sleeps, with memory and without.
+3. **A fork has what the forker could know of.** Whatever a neighbour wrote before something that the forker has seen, by a lock or an atomic, is in the child, as it was written before the fork began. Other writes of neighbours during the fork may be there or not, one by one, in any order. So data under a lock that the
+   forker holds is whole in the child, and that is all that T8 needs for the heap. Data that neighbours share without a lock isn't, and the child, which has only the one thread, must not count on it. A picture of one moment would need all members stopped for the whole fork. Goes into fork(2).
+4. **The kernel copies memory that a neighbour may write only by the assembly of `usercopy.rs`**, which Rust's rules for races don't reach. Two places have to change: `arch_aspace_copy_out` and the write to a page of data in `arch_aspace_write`. `copy_page` may stay a plain copy: a page that is
+   to be copied is read-only in every space that has it, and the lock keeps it so. The words "no process runs in the space meanwhile" at `aspace_copy_out`, `aspace_write`, `aspace_fork_pages` and `own_page` in `port/src/arch.rs`, and in the head of `inspect.rs`, go with that.
 
 Copies to and from user memory are made by a routine that may fault: unprivileged loads and stores (`ldtr`, `sttr`), so that
 the hardware checks what the program may do, and a table that sends a fault there to an error return. The copy then resolves the fault as a
@@ -379,10 +424,11 @@ Each is about a day of an agent's work or less. All architectures build without 
 | # | Work | Done when |
 |---|---|---|
 | T1 | Copies of user memory that may fault, in `umem` and aarch64 | A self-test unmaps the page under a copy and gets `bad address`; the timing of `read` is no worse |
-| T2 | `Space` with its counts and `changing`, still one member each; reads of `/proc/<pid>/mem` hold a reference | No test changes its meaning; a target that ends during a read does no harm; the leak checks pass; the audit has the new locks |
+| T2 | `Space` with `changing` and `layout`, still one member each; `/proc/<pid>/mem` is of the space of the open | No test changes its meaning; a target that ends during a read does no harm; the leak checks pass; the audit has the new locks |
 | T3 | The lock `space`, and faults that look again | Two kernel processes write and read the same copied pages on 2 CPUs with no fault and no lost page; without the lock it fails |
-| T4 | `RFMEM`: entry, stack, argument; `exits` of one; the last one frees | A self-test starts and ends 10 000 of them and all memory is back; a stack that overflows faults |
-| T5 | The end of all, `exitsall`, `exec` of one | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
+| T4 | `RFMEM`: entry, stack, argument; `exits` of one; the last one frees; the four points of 7.4 | A self-test starts and ends 10 000 of them and all memory is back; a stack that overflows faults |
+| T5 | The end of all, `exitsall`, `exec` of one; what is attached to a Broken member | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
+| after T5 | `db` and threads: it stops all members and waits for all | A breakpoint in a program with two threads stops both, no thread passes it during a step over it, and the program ends as without `db` |
 | T6 | `waitword`, `wakeword` | Host tests of 7.2, 1 to 4, also with a wake and the deadline in one tick; two programs meet in a `#g` segment; two processes pass a turn a million times |
 | T7 | `libr9`: the block, notes, output buffers | The self-tests pass; a note in one thread doesn't stop another's allocation |
 | T8 | `libr9`: heap, `sbrk`, reports, `fork`, `exits` | 4 processes allocate for a minute while one forks and execs |
@@ -391,7 +437,7 @@ Each is about a day of an agent's work or less. All architectures build without 
 | T11 | Channels and `select` | loom for 2 senders and a receiver, close and limit; a prime sieve on r9 |
 | T12 | Stress, the Pi, the audit, timings against pipes | 500 boots and an hour on the board; the table of timings is in this sheet |
 
-T1 to T3 change nothing that a program sees, and can be merged by themselves. T9 needs only the interface of T6 and can run beside T2 to T5.
+T1 to T3 change nothing that a program sees, but for an open `mem` after an exec, and can be merged by themselves. T9 needs only the interface of T6 and can run beside T2 to T5.
 
 ## 10. Decisions for the user
 

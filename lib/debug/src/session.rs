@@ -49,11 +49,12 @@ pub trait Process {
     /// The registers of its program.
     fn registers(&mut self) -> Result<Registers, Self::Error>;
 
-    /// Read its memory at `at` into the start of `buf`, and give how much that was: 0 where it has
+    /// Read the memory of the program that it runs now, at `at`, into the start of `buf`, and give how much that was: 0 where it has
     /// none.
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Self::Error>;
 
-    /// Write all of `bytes` to its memory at `at`.
+    /// Write all of `bytes` at `at` to the memory that was last read, or fail if that is another
+    /// program's by now.
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Self::Error>;
 
     /// Send it a message for its `ctl`.

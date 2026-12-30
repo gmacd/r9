@@ -101,13 +101,15 @@ fn a_fault_leaves_the_memory() {
     let pid = child();
     let file = Chan::new_open(crate::dev::COUNTING, crate::chan::Qid::default(), b"x", 0);
     set_file_for_test(pid, file.expect("there is memory"));
-    let own = with_table(|table| table.procs[table.slot_of(pid).expect("a slot")].aspace);
+    let own = with_table(|table| {
+        table.procs[table.slot_of(pid).expect("a slot")].space.as_ref().map(|its| its.aspace())
+    });
     let own = test_aspace_number(own.expect("a space"));
     let text = crate::testspace::bytes(own, UZERO, 16);
 
     fault_and(pid, move || {
         assert_eq!(state(pid), Some(State::Broken));
-        assert_eq!(read_memory(pid, UZERO, &mut [0; 16]), Err(ERR_RUNNING));
+        assert_eq!(read_now(pid, UZERO, &mut [0; 16]), Err(ERR_RUNNING));
         set_running(1);
         assert_eq!(collected(0), None);
         mach().current.store(pid, Ordering::Relaxed);
@@ -115,7 +117,7 @@ fn a_fault_leaves_the_memory() {
     leave(pid);
 
     let mut buf = [0; 16];
-    assert_eq!(read_memory(pid, UZERO, &mut buf), Ok(16));
+    assert_eq!(read_now(pid, UZERO, &mut buf), Ok(16));
     assert_eq!(buf[..], text[..]);
     assert!(registers(pid).is_ok());
     let left = files(pid).expect("it is there");

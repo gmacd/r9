@@ -27,7 +27,9 @@ pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     splx(IntrStatus::Enabled);
     crash::record(reason, crate::arch::user_links(frame));
     let pid = up().expect("user_faulted: no process to end");
-    attach::detach_all(pid);
+    if let Some(space) = space::only_of(pid) {
+        space.detach_all();
+    }
     give_up_files(pid);
     if with_table(|table| broken::keep(table, pid, reason)) {
         sched();
@@ -36,11 +38,14 @@ pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     user_died(reason)
 }
 
-/// Unmap what shared memory the process `pid`, which is ending, has, and its text, and then
-/// [close](give_up_files) its files, since a close may wait.
+/// Have the process `pid`, which is ending, [leave](space::leave) its space, unmap the shared
+/// memory and the text there when it was the last member, and then [close](give_up_files) its
+/// files, since a close may wait.
 pub(super) fn close_files(pid: Pid) {
-    attach::detach_all(pid);
-    attach::drop_text(pid);
+    if let Some(space) = space::leave(pid) {
+        space.detach_all();
+        space.drop_text();
+    }
     give_up_files(pid);
 }
 
@@ -83,8 +88,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].ns.is_none()
             && table.procs[idx].env.is_none()
             && table.procs[idx].notes.is_none()
-            && table.procs[idx].attached.is_empty()
-            && table.procs[idx].text.is_none()
+            && (table.procs[idx].space.is_none() || table.procs[idx].has_left)
     );
     table.procs[idx].reason = reason;
     stop::tell(table, idx, Err(ERR_GONE));
@@ -122,7 +126,7 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
     let ending = with_table(|table| {
         let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
         let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
-        if table.procs[idx].aspace.is_none() {
+        if table.procs[idx].space.is_none() {
             return Err(ERR_PERM);
         }
         if table.procs[idx].state == State::Broken {

@@ -108,28 +108,30 @@ mod info;
 mod inspect;
 pub mod note;
 mod sched;
+mod space;
 mod stop;
 pub mod text;
 mod times;
 mod user;
 
-pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
+pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, attach, detach};
 pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
 pub use calls::{Call, Traced, call, trace, traced};
 pub use exec::{
     ARGS_MAX, Arguments, ERR_CHANGED, ERR_CUT_SHORT, ERR_MANYARGS, Image, Loaded, PAIR_LEN,
-    discard_aspace, load_image, load_program, replace_image,
+    load_image, load_program, replace_image,
 };
 pub use exit::{Ended, check_interrupted, kill, user_died, user_faulted, wait, wait_ended};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
 pub use inspect::{
-    ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, Files, Surroundings, files, fp_registers,
-    read_memory, registers, segments, set_fp_registers, set_registers, surroundings, text_file,
-    write_memory,
+    ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_REPLACED, ERR_RUNNING, Files, Surroundings, files,
+    fp_registers, read_memory, registers, segments, set_fp_registers, set_registers, surroundings,
+    text_file, write_memory,
 };
 pub use sched::{preempt_check, sched, scheduler, yield_now};
+pub use space::{Replaced, Space, SpaceId, current_space, discard_aspace, free_replaced, space_of};
 pub use stop::{
     ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, step, stop,
     stop_after_step, stop_at_breakpoint, stop_reason, wait_stopped,
@@ -383,21 +385,15 @@ pub(crate) struct Proc {
     /// Whether the registers of the program are at the top of `stack` while the process sleeps
     /// or is stopped: it has been in the program it runs now.
     has_registers: bool,
-    /// The process's own user segments: the view of its user memory without what it
-    /// has attached.
-    /// A kernel process holds none.
-    segments: Segments,
-    /// The process's user address space, or `None` for a kernel process:
+    /// The process's user memory, or `None` for a kernel process:
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
-    aspace: Option<AddrSpace>,
-    /// The hold on the text the process maps, for one that runs a program that was loaded.
-    text: Option<text::Hold>,
+    space: Option<Arc<Space>>,
+    /// Whether it is a member of that space no more, as it is ending.
+    has_left: bool,
     /// The file that program was loaded from, open since the exec, or `None` for a program that
     /// was loaded from memory.  It goes as `cwd` does.
     file: Option<Arc<Chan>>,
-    /// The shared memory the process maps.
-    attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
     /// reference count with the children a fork gives it to: a fork
     /// without `RFFDG` shares the group itself, and one with it copies
@@ -463,16 +459,23 @@ impl Proc {
             fp: FpState::new(),
             stack: None,
             has_registers: false,
-            segments: Segments::new(),
-            aspace: None,
-            text: None,
+            space: None,
+            has_left: false,
             file: None,
-            attached: Vec::new(),
             fdg: None,
             cwd: None,
             ns: None,
             env: None,
             errstr: ErrStr::new(),
+        }
+    }
+
+    /// Run `f` with the layout of its user memory, which is empty for a kernel process.  `f` takes
+    /// no lock.
+    fn with_layout<R>(&self, f: impl FnOnce(Layout) -> R) -> R {
+        match &self.space {
+            Some(space) => space.with_layout(f),
+            None => f(Layout::empty()),
         }
     }
 
@@ -506,6 +509,7 @@ impl Proc {
         self.parent = 0;
         self.reason = DeathReason::new();
         self.has_registers = false;
+        self.has_left = false;
         self.broken_number = 0;
         self.stops = stop::Stops::NONE;
         self.state = State::Free;
@@ -657,19 +661,18 @@ pub fn with_layout<R>(f: impl FnOnce(Layout) -> R) -> R {
     let me = up().expect("with_layout: no process to read");
     with_table(|table| {
         let idx = table.slot_of(me).expect("with_layout: process has no slot");
-        f(Layout::of(&table.procs[idx]))
+        table.procs[idx].with_layout(f)
     })
 }
 
 /// The address space of the process running on this CPU, a copy taken under
-/// the table lock: the space the `brk` call maps and unmaps pages in.  A
-/// kernel process holds none, so `None` comes back for it.  Panics when no
+/// the table lock.  A kernel process holds none, so `None` comes back for it.  Panics when no
 /// process runs.
 pub fn current_aspace() -> Option<AddrSpace> {
     let me = up().expect("current_aspace: no process to read");
     with_table(|table| {
         let idx = table.slot_of(me).expect("current_aspace: process has no slot");
-        table.procs[idx].aspace
+        table.procs[idx].space.as_ref().map(|space| space.aspace())
     })
 }
 
@@ -760,21 +763,6 @@ pub fn current_errstr() -> ErrStr {
     })
 }
 
-/// Set the end of the running process's data segment to `top`, in one hold
-/// of the table lock: the `brk` call does this once the pages the move maps
-/// or unmaps are in place, so the segment's recorded end always matches the
-/// pages the address space holds.  A process with no data segment holds
-/// none to set, so nothing changes.  Panics when no process runs.
-pub fn set_bss_top(top: usize) {
-    let me = up().expect("set_bss_top: no process to update");
-    with_table(|table| {
-        let idx = table.slot_of(me).expect("set_bss_top: process has no slot");
-        if let Some(bss) = table.procs[idx].segments.find_kind_mut(Kind::Bss) {
-            bss.top = top;
-        }
-    })
-}
-
 /// The lock the tests of this crate's process table take, so the tests
 /// that share the one static table and this CPU's [`Mach`] run one at a
 /// time.  The tests in [`crate::sleep`], [`crate::qlock`], [`crate::cons`],
@@ -798,10 +786,11 @@ pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
 /// left held drops after the hold.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
-    let left = TABLE.with(|table| core::mem::replace(table, Table::new()));
+    let mut left = TABLE.with(|table| core::mem::replace(table, Table::new()));
     crate::mach::reset_for_test();
     crate::arch::forget_test_interrupts();
     tests::forget_picks();
+    left.procs.iter_mut().filter_map(|proc| proc.space.take()).for_each(space::forget_for_test);
     drop(left);
 }
 
@@ -826,10 +815,18 @@ pub(crate) fn set_call_for_test(pid: Pid, call: Call) {
 #[cfg(test)]
 pub(crate) fn set_segments_for_test(segments: Segments) {
     let me = up().expect("a process");
-    with_table(|table| {
-        let idx = table.slot_of(me).expect("it has a slot");
-        table.procs[idx].segments = segments;
-    });
+    set_segments_of_for_test(me, segments);
+}
+
+/// Give the process `pid` the segments `segments`.
+#[cfg(test)]
+pub(crate) fn set_segments_of_for_test(pid: Pid, segments: Segments) {
+    let set = |proc: &mut Proc| {
+        let space = proc.space.as_ref().expect("a space");
+        space.layout.with_leaf(|contents| contents.segments = segments);
+        Ok(())
+    };
+    info::with_live(pid, set).expect("it lives");
 }
 
 /// Have the CPU `cpu`, or none, have the process `pid`.
@@ -851,6 +848,13 @@ pub(crate) fn set_file_for_test(pid: Pid, file: Arc<Chan>) {
     drop(before);
 }
 
+/// A space with nothing in it.
+#[cfg(test)]
+pub(crate) fn new_space_for_test() -> Arc<Space> {
+    let aspace = crate::arch::aspace_make().expect("a space");
+    Space::new(aspace, Segments::new(), None).expect("there is memory")
+}
+
 /// Make a user process that enters at `entry` with the stack pointer `sp`, without text or
 /// arguments, as [`uproc_loaded`] does.
 #[cfg(test)]
@@ -863,8 +867,8 @@ pub(crate) fn uproc(
     fdg: Option<Arc<FdGroup>>,
 ) -> Pid {
     let args = Args::new();
-    let loaded =
-        Loaded { aspace, text: None, file: None, segments, entry, sp, argc: 0, argv: 0, args };
+    let space = Space::new(aspace, segments, None).expect("there is memory");
+    let loaded = Loaded { space, file: None, entry, sp, argc: 0, argv: 0, args };
     uproc_loaded(name, loaded, fdg)
 }
 
@@ -896,14 +900,14 @@ pub(crate) fn edition_for_test(pid: Pid) -> Option<std::string::String> {
 /// The segments of the running process.
 #[cfg(test)]
 pub(crate) fn segments_for_test() -> Segments {
-    info::with_live(up().expect("a process"), |proc| Ok(proc.segments)).expect("it lives")
+    current_space().expect("a space").with_layout(|layout| *layout.own())
 }
 
 /// Give the running process a hold on `text`, which its space maps.
 #[cfg(test)]
 pub(crate) fn set_text_for_test(text: text::Hold) {
-    let me = up().expect("a process");
-    let old = info::with_live(me, |proc| Ok(proc.text.replace(text))).expect("it lives");
+    let space = current_space().expect("a space");
+    let old = space.layout.with_leaf(|contents| contents.text.replace(text));
     drop(old);
 }
 
@@ -911,9 +915,8 @@ pub(crate) fn set_text_for_test(text: text::Hold) {
 #[cfg(test)]
 pub(crate) fn end_program_for_test() {
     let me = up().expect("a process");
-    let program = info::with_live(me, |proc| Ok((proc.text.take(), proc.file.take())));
-    let (text, file) = program.expect("it lives");
-    text.expect("it has a text").unmap(current_aspace().expect("a space"));
+    let file = info::with_live(me, |proc| Ok(proc.file.take())).expect("it lives");
+    current_space().expect("a space").drop_text();
     drop(file);
 }
 

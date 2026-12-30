@@ -171,7 +171,7 @@ pub(super) fn record(reason: DeathReason, links: Links) {
         crash.name = proc.name;
         crash.program = proc.program;
         let interrupted = proc.notes.as_ref().and_then(|notes| notes.interrupted());
-        (Layout::of(proc).stack().copied(), interrupted)
+        (proc.with_layout(|layout| layout.stack().copied()), interrupted)
     });
     if let Some(stack) = &stack {
         crash.walk(stack, links.fp);

@@ -45,6 +45,7 @@ use crate::devmnt::Mounted;
 use crate::devusb::Asked;
 use crate::mcslock::IrqLock;
 use crate::namespace::NUNION;
+use crate::proc::SpaceId;
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
@@ -141,6 +142,8 @@ pub enum Private {
     Mount(Mounted),
     /// The request that an open endpoint 0 of the USB device has to answer.
     Usb(Arc<Asked>),
+    /// The memory that an open file of a process's is of, or `None` for a kernel process.
+    Memory(Option<SpaceId>),
     /// The number the test device gave the Chan.
     #[cfg(test)]
     Counted(u64),

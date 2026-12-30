@@ -44,14 +44,18 @@ pub struct Traced {
     pub info: Info,
 }
 
-/// Do `call` of the running process, which `run` does and gives the result of.  One that is traced
-/// stops first.  The machine calls this with interrupts masked, and they are so when `run` begins
+/// Do a system call of the running process, which `run` does and gives the result of.  One that is
+/// traced stops first, and only for that `call` tells which it is.  The machine calls this with interrupts masked, and they are so when `run` begins
 /// and is to have them so when it returns.  The caller goes to user mode by
 /// [`before_user`](note::before_user), which does the stop at the end.
-pub fn call(call: Call, run: impl FnOnce() -> u64) -> u64 {
-    if !mach().traces.load(Ordering::Relaxed) {
-        return run();
-    }
+#[inline]
+pub fn call(call: impl FnOnce() -> Call, run: impl FnOnce() -> u64) -> u64 {
+    if mach().traces.load(Ordering::Relaxed) { call_traced(call(), run) } else { run() }
+}
+
+/// Do what [`call`] says for a process that is traced.
+#[cold]
+fn call_traced(call: Call, run: impl FnOnce() -> u64) -> u64 {
     if with_me(|proc| stop::is_to_stop_at(proc, call)) {
         sched();
     }

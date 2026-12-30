@@ -18,6 +18,7 @@ preempt: self-test ok
 addrspace: self-test ok
 fork: self-test ok
 text: self-test ok
+neighbours: self-test ok
 user: self-test ok
 call: self-test ok
 memory: self-test ok

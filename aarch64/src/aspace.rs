@@ -19,24 +19,24 @@
 //! [`arch_aspace_share`] map it.  Only a debugger's write gives a space a page of text that is its
 //! own, a copy of the one that it had.  A fork leaves that out, as all text.
 //!
-//! Only the process whose space it is changes the entries, or the scheduler once that has
-//! ended, with interrupts masked.  Others read a space through [`arch_aspace_copy_out`], with the
-//! process table locked and its process asleep, so that it does not change meanwhile.  The one
-//! exception is [`arch_aspace_write`], with the table locked and the process stopped, which may
-//! have the space own the page that it writes.  Only a
+//! Several processes may have one space, on several CPUs.  So the entries are read and changed with
+//! the lock that [`with_entries`] takes, but for two spaces that nobody else has: the new one of a
+//! fork, and one that is freed.  While a page is copied for a write its entry is invalid for a
+//! moment, and a neighbour's access faults then.  Whoever has such a fault takes the lock and looks
+//! again, by [`arch_own_page`] or [`arch_is_user_page`].  Others read a space through
+//! [`arch_aspace_copy_out`] and write it through [`arch_aspace_write`].  Only a
 //! space that has a page can add another to its count, so a page that no other has stays so
-//! until its own process forks.
+//! as long as the lock is held.
 //!
 //! A user root table is reachable only while it is loaded into TTBR0: the
 //! tables below it are walked recursively through its own recursive entry,
 //! and a freshly allocated page is mapped nowhere else.  Every function here
 //! that touches a space loads its table into TTBR0 first, which also
 //! re-enables the TTBR0 walks; after freeing, the walks are disabled again
-//! so no freed table stays loaded.  [`arch_aspace_map`], [`arch_aspace_unmap`],
-//! [`arch_aspace_copy_in`] and [`arch_aspace_free`] mask interrupts themselves
+//! so no freed table stays loaded.  They all mask interrupts themselves
 //! for as long as they hold a user root loaded for walking, and restore the
-//! state they found, a bounded number of pages at a time in the free and in
-//! [`arch_aspace_fork_pages`], so no caller is preempted partway through and resumed
+//! state they found, a bounded number of pages at a time where they map, unmap, fork or
+//! free, so no caller is preempted partway through and resumed
 //! under another space's table.  [`arch_aspace_switch`] masks them too, so
 //! the table loaded and the record of it change together.
 //!
@@ -83,6 +83,43 @@ const NO_USER_ROOT: u64 = u64::MAX;
 /// [`NO_USER_ROOT`] when none is loaded and its TTBR0 walks are disabled.  Only
 /// [`change_root`] changes it.
 static LOADED_USER_ROOTS: Roots = no_roots();
+
+/// The locks for the entries of the spaces.  A space has one by the page of its root table, so two
+/// may have the same, and then wait for each other for nothing.  So nobody takes two.
+static ENTRIES: [IrqLock<()>; MAX_AS] = [const { IrqLock::new("entries", ()) }; MAX_AS];
+
+/// Run `f` with the space that has the root table `root` loaded, which is loaded after that too,
+/// while nobody else changes its entries, and with interrupts masked.  `f` takes no lock but the page
+/// allocator's.
+fn with_entries<R>(root: PhysAddr, f: impl FnOnce() -> R) -> R {
+    let page = root.addr() as usize / PAGE_SIZE_4K;
+    ENTRIES[page % MAX_AS].with(|()| {
+        load_root(root);
+        f()
+    })
+}
+
+/// [`with_entries`] for the space that this CPU has loaded, or `None` when it has none.
+fn with_loaded_entries<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let status = port::arch::splhi();
+    let root = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
+    let result = (root != NO_USER_ROOT).then(|| with_entries(PhysAddr::new(root), f));
+    port::arch::splx(status);
+    result
+}
+
+/// [`with_entries`], and then load what was loaded before.
+fn with_entries_aside<R>(root: PhysAddr, f: impl FnOnce() -> R) -> R {
+    let status = port::arch::splhi();
+    let before = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
+    let result = with_entries(root, || {
+        let result = f();
+        change_root(&Ttbr0, &LOADED_USER_ROOTS, before);
+        result
+    });
+    port::arch::splx(status);
+    result
+}
 
 /// A root for each CPU, by number.
 type Roots = [AtomicU64; MAX_CPUS];
@@ -228,7 +265,8 @@ fn user_entry(perms: port::segment::Perms) -> vm::Entry {
 /// [`port::segment::UZERO`] up to [`port::segment::USTKTOP`], above which the
 /// top root table index owns the addresses.  Returns
 /// whether every page was mapped; a page already mapped makes the call fail,
-/// leaving the pages mapped before it in place.
+/// leaving the pages mapped before it in place.  Interrupts are masked for [`STRETCH_PAGES`] pages
+/// at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_map(
     aspace: usize,
@@ -255,30 +293,21 @@ pub unsafe extern "Rust" fn arch_aspace_map(
         return false;
     }
 
-    let status = port::arch::splhi();
-    load_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     let entry = user_entry(perms);
-    let mut va = base;
-    let mut mapped = true;
-    while mapped && va < end {
-        let page_pa = match pagealloc::allocate_physpage() {
-            Ok(pa) => pa,
-            Err(_) => {
-                mapped = false;
-                break;
-            }
+    let map = |va| {
+        let Ok(page_pa) = pagealloc::allocate_physpage() else {
+            return false;
         };
         vmtrait.clear_unmapped_page(page_pa);
-        if !map_user_leaf(va, entry.with_phys_addr(page_pa).with_page_or_table(true), &vmtrait) {
+        let leaf = entry.with_phys_addr(page_pa).with_page_or_table(true);
+        let is_mapped = map_user_leaf(va, leaf, &vmtrait);
+        if !is_mapped {
             pagealloc::free_physpage(page_pa).ok();
-            mapped = false;
-            break;
         }
-        va += PAGE_SIZE_4K;
-    }
-    port::arch::splx(status);
-    mapped
+        is_mapped
+    };
+    in_stretches(root_pa, base, end, |mut pages| pages.all(map))
 }
 
 /// Unmap the pages of `[base, base + len)` from the space: each leaf entry
@@ -289,7 +318,7 @@ pub unsafe extern "Rust" fn arch_aspace_map(
 /// not a multiple of [`port::mem::PAGE_SIZE_4K`], or when an entry on the
 /// walk to a page is missing or is not a table: the pages unmapped before
 /// the failure stay unmapped, as [`arch_aspace_map`] leaves the pages mapped
-/// before its failure.  Interrupts are masked across the walk, as
+/// before its failure.  Interrupts are masked for a stretch at a time, as
 /// [`arch_aspace_map`] masks them.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: usize) -> bool {
@@ -309,29 +338,40 @@ pub unsafe extern "Rust" fn arch_aspace_unmap(aspace: usize, base: usize, len: u
         return false;
     }
 
-    let status = port::arch::splhi();
-    load_root(root_pa);
+    in_stretches(root_pa, base, end, unmap_pages)
+}
+
+/// The most pages that are mapped or unmapped while others wait for the entries.
+const STRETCH_PAGES: usize = 64;
+
+/// The address of each page of a range.
+type Pages = core::iter::StepBy<core::ops::Range<usize>>;
+
+/// Run `f` with [`with_entries`] for [`STRETCH_PAGES`] pages at a time of `[base, end)`, until it
+/// gives `false`.  Interrupts are as the caller had them in between.
+fn in_stretches(root: PhysAddr, base: usize, end: usize, f: impl Fn(Pages) -> bool) -> bool {
+    const LEN: usize = STRETCH_PAGES * PAGE_SIZE_4K;
+    (base..end).step_by(LEN).all(|from| {
+        let pages = (from..end.min(from + LEN)).step_by(PAGE_SIZE_4K);
+        with_entries(root, || f(pages))
+    })
+}
+
+/// Unmap `pages` from the loaded space, as [`arch_aspace_unmap`] says.
+fn unmap_pages(mut pages: Pages) -> bool {
     let vmtrait = vm::VmTraitImpl {};
-    let mut va = base;
-    let mut unmapped = true;
-    while unmapped && va < end {
-        let Some(slot) = user_leaf_entry_slot(va) else {
-            unmapped = false;
-            break;
+    pages.all(|va| {
+        let slot = user_leaf_entry_slot(va).filter(|slot| slot.valid() && slot.page_or_table());
+        let Some(slot) = slot else {
+            return false;
         };
         let entry = *slot;
-        if !entry.valid() || !entry.page_or_table() {
-            unmapped = false;
-            break;
-        }
         vmtrait.clear_entry(slot, va);
         if !entry.shared() {
             pagealloc::free_physpage(entry.phys_addr()).ok();
         }
-        va += PAGE_SIZE_4K;
-    }
-    port::arch::splx(status);
-    unmapped
+        true
+    })
 }
 
 /// Allocate a zeroed page that no space maps, and return its physical address, or
@@ -419,19 +459,18 @@ pub unsafe extern "Rust" fn arch_aspace_share(
         entry = entry.with_mair_index(vm::Mair::Uncached);
     }
 
-    let status = port::arch::splhi();
-    load_root(root_pa);
     let vmtrait = vm::VmTraitImpl {};
     let map = |(va, page): (usize, &u64)| {
         map_user_leaf(va, entry.with_phys_addr(PhysAddr::new(*page)), &vmtrait)
     };
-    let mapped = (base..).step_by(PAGE_SIZE_4K).zip(pages).take_while(|page| map(*page)).count();
-    if mapped < count {
-        // SAFETY: the handle names a space, and these pages were just mapped in it.
-        unsafe { arch_aspace_unmap(aspace, base, mapped * PAGE_SIZE_4K) };
-    }
-    port::arch::splx(status);
-    mapped == count
+    with_entries(root_pa, || {
+        let places = (base..).step_by(PAGE_SIZE_4K).zip(pages);
+        let mapped = places.take_while(|page| map(*page)).count();
+        if mapped < count {
+            unmap_pages((base..base + mapped * PAGE_SIZE_4K).step_by(PAGE_SIZE_4K));
+        }
+        mapped == count
+    })
 }
 
 /// Walk the user table loaded in TTBR0 to the level-3 entry for `va`, and
@@ -516,38 +555,32 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
         return false;
     }
 
-    let status = port::arch::splhi();
-    load_root(root_pa);
-    let mut offset = 0;
-    let mut copied = true;
-    while copied && offset < len {
-        let page_va = addr + offset;
-        let Some(leaf) = user_leaf_entry(page_va) else {
-            copied = false;
-            break;
-        };
-        if !matches!(leaf.access_permission(), vm::AccessPermission::AllRw) {
-            copied = false;
-            break;
+    with_entries(root_pa, || {
+        let mut offset = 0;
+        while offset < len {
+            let page_va = addr + offset;
+            let is_writable =
+                |leaf: vm::Entry| matches!(leaf.access_permission(), vm::AccessPermission::AllRw);
+            if !user_leaf_entry(page_va).is_some_and(is_writable) {
+                return false;
+            }
+            let chunk = (PAGE_SIZE_4K - page_va % PAGE_SIZE_4K).min(len - offset);
+            // SAFETY: the leaf found above maps `page_va` read-write in the space
+            // loaded in TTBR0, and nobody changes the entries or loads another before the copy
+            // is done.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.add(offset), page_va as *mut u8, chunk);
+            }
+            offset += chunk;
         }
-        let within = PAGE_SIZE_4K - (page_va & (PAGE_SIZE_4K - 1));
-        let chunk = within.min(len - offset);
-        // SAFETY: the leaf found above maps `page_va` read-write in the space
-        // loaded in TTBR0, and this call masks interrupts across the copy, so
-        // the mapping cannot change while these bytes are written.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.add(offset), page_va as *mut u8, chunk);
-        }
-        offset += chunk;
-    }
-    port::arch::splx(status);
-    copied
+        true
+    })
 }
 
 /// Copy `len` bytes at the user address `addr` of the space to `dst`, or give `false` when the
 /// range is not mapped there.  They are read through the user mapping, so the space is loaded for
 /// that, and then what was loaded before is again.  Interrupts are masked for as long as it takes,
-/// and the caller sees to it that nobody changes the space meanwhile.
+/// and the caller sees to it that nobody writes that memory meanwhile.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_copy_out(
     aspace: usize,
@@ -563,22 +596,19 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
         return false;
     }
 
-    let status = port::arch::splhi();
-    let before = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
-    load_root(root_pa);
-    let mut offset = 0;
-    while offset < len && user_leaf_entry(addr + offset).is_some() {
-        let from = addr + offset;
-        let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
-        // SAFETY: the leaf found above maps the page of `from` in the loaded space, and every
-        // user page is readable.  Interrupts are masked and nobody changes the space, so it stays
-        // mapped, and the caller's `dst` has room for `len` bytes.
-        unsafe { core::ptr::copy_nonoverlapping(from as *const u8, dst.add(offset), chunk) };
-        offset += chunk;
-    }
-    change_root(&Ttbr0, &LOADED_USER_ROOTS, before);
-    port::arch::splx(status);
-    offset >= len
+    with_entries_aside(root_pa, || {
+        let mut offset = 0;
+        while offset < len && user_leaf_entry(addr + offset).is_some() {
+            let from = addr + offset;
+            let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
+            // SAFETY: the leaf found above maps the page of `from` in the loaded space, and every
+            // user page is readable.  Interrupts are masked and nobody changes the entries, so it
+            // stays mapped, and the caller's `dst` has room for `len` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, dst.add(offset), chunk) };
+            offset += chunk;
+        }
+        offset >= len
+    })
 }
 
 /// Write `len` bytes from the kernel's `src` at the user address `addr` of the space, all in one
@@ -601,25 +631,21 @@ pub unsafe extern "Rust" fn arch_aspace_write(
         return Owned::NotWritable;
     }
 
-    let status = port::arch::splhi();
-    let before = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
-    load_root(root_pa);
-    let va = addr - offset;
-    let is_text = user_leaf_entry(va).is_some_and(|leaf| !leaf.uxn());
-    let owned = if is_text { own_text(va) } else { own_page(va) };
-    if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
-        let page = leaf.phys_addr().addr();
-        // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to which
-        // the kernel has no reference, and the caller's `src` has `len` bytes, which fit in it.
-        unsafe { arch_page_write(page, offset, src, len) };
-        if is_text {
-            // SAFETY: the pointer is to one page's address.
-            unsafe { arch_pages_to_text(&page, 1) };
+    with_entries_aside(root_pa, || {
+        let va = addr - offset;
+        if user_leaf_entry(va).is_some_and(|leaf| !leaf.uxn()) {
+            // SAFETY: the caller's `src` has `len` bytes, which fit in the page.
+            return unsafe { write_text(va, offset, src, len) };
         }
-    }
-    change_root(&Ttbr0, &LOADED_USER_ROOTS, before);
-    port::arch::splx(status);
-    owned
+        let owned = own_page(va);
+        if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
+            // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to
+            // which the kernel has no reference, and the caller's `src` has `len` bytes, which fit
+            // in it.
+            unsafe { arch_page_write(leaf.phys_addr().addr(), offset, src, len) };
+        }
+        owned
+    })
 }
 
 /// The most pages one call of [`arch_aspace_fork_pages`] shares.  With [`FORK_ENTRIES`] it
@@ -658,9 +684,30 @@ pub unsafe extern "Rust" fn arch_aspace_fork_pages(from: usize, to: usize, at: u
 /// the second.  By then no CPU can write them any more through a translation it had.
 /// The share of a page that does not get into `to` is given up here, and the entry in `from`
 /// stays copy on write, which its next write ends without a copy.
+///
+/// Only the first part needs the lock for the entries of `from`.  A page that is written after it
+/// is copied first, as its count says, and `to` is a space that nobody else knows yet.
 fn fork_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Forked {
-    load_root(from);
     let mut pages = [(0, vm::Entry::empty()); FORK_PAGES];
+    let (count, forked) = with_entries(from, || count_pages(&mut pages, at));
+    let pages = &pages[..count];
+
+    let mut mapped = 0;
+    if forked != Forked::Failed {
+        load_root(to);
+        let vmtrait = vm::VmTraitImpl {};
+        let map = |&&(va, entry): &&(usize, vm::Entry)| map_user_leaf(va, entry, &vmtrait);
+        mapped = pages.iter().take_while(map).count();
+    }
+    for (_, entry) in &pages[mapped..] {
+        pagealloc::free_physpage(entry.phys_addr()).ok();
+    }
+    if mapped < count { Forked::Failed } else { forked }
+}
+
+/// Count the next pages of the loaded space, from the address `at` up, once more, and take their
+/// write permission.  Returns how many are in `pages` now, and where to go on.
+fn count_pages(pages: &mut [(usize, vm::Entry); FORK_PAGES], at: usize) -> (usize, Forked) {
     let mut count = 0;
     let mut left = FORK_ENTRIES;
     let mut forked = Forked::To(at);
@@ -681,20 +728,8 @@ fn fork_pages(from: PhysAddr, to: PhysAddr, at: usize) -> Forked {
             Ok(Leaf::Page(..)) | Err(()) => Forked::Failed,
         };
     }
-    let pages = &pages[..count];
-    vm::invalidate_user_pages(pages.iter().map(|&(va, _)| va));
-
-    let mut mapped = 0;
-    if forked != Forked::Failed {
-        load_root(to);
-        let vmtrait = vm::VmTraitImpl {};
-        let map = |&&(va, entry): &&(usize, vm::Entry)| map_user_leaf(va, entry, &vmtrait);
-        mapped = pages.iter().take_while(map).count();
-    }
-    for (_, entry) in &pages[mapped..] {
-        pagealloc::free_physpage(entry.phys_addr()).ok();
-    }
-    if mapped < count { Forked::Failed } else { forked }
+    vm::invalidate_user_pages(pages[..count].iter().map(|&(va, _)| va));
+    (count, forked)
 }
 
 /// Have the page that holds the user address `addr` be written by the running process,
@@ -705,10 +740,34 @@ pub unsafe extern "Rust" fn arch_own_page(addr: usize) -> Owned {
     if !(port::segment::UZERO..port::segment::USTKTOP).contains(&addr) {
         return Owned::NotWritable;
     }
+    if can_write(addr) {
+        return Owned::Yes;
+    }
+    let page = addr & !(PAGE_SIZE_4K - 1);
+    with_loaded_entries(|| own_page(page)).unwrap_or(Owned::NotWritable)
+}
+
+/// Whether a program with the loaded space can write at `addr` now, as the CPU itself translates
+/// it (Arm ARM DDI 0487, AT S1E0W and PAR_EL1).  This needs no lock, as it says no more than
+/// [`arch_own_page`] does with it: a neighbour may fork right after either.
+fn can_write(addr: usize) -> bool {
     let status = port::arch::splhi();
-    let owned = own_page(addr & !(PAGE_SIZE_4K - 1));
+    let result: u64;
+    // SAFETY: this translates an address and has no access to it, and with interrupts masked
+    // nobody else on this CPU writes the result in between.
+    unsafe {
+        asm!("at s1e0w, {addr}", "isb", "mrs {result}, par_el1", addr = in(reg) addr,
+            result = out(reg) result, options(nostack, preserves_flags));
+    }
     port::arch::splx(status);
-    owned
+    result & 1 == 0
+}
+
+/// Whether the space that is loaded maps a page at the user address `addr` now.  All are readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_is_user_page(addr: usize) -> bool {
+    (port::segment::UZERO..port::segment::USTKTOP).contains(&addr)
+        && with_loaded_entries(|| user_leaf_entry(addr).is_some()) == Some(true)
 }
 
 /// Do what [`arch_own_page`] says for the page at `va`.
@@ -750,22 +809,33 @@ fn own_page(va: usize) -> Owned {
     Owned::Yes
 }
 
-/// Have the page of text at `va` of the loaded space be the space's own, with a copy when it is
-/// shared, by the steps that [`own_page`] takes.  It stays read-only.
-fn own_text(va: usize) -> Owned {
+/// Write `len` bytes from `src` at `offset` in the page of text at `va` of the loaded space, which
+/// is the space's own first, with a copy when it is shared.  It stays read-only.  A copy is mapped
+/// only when it is ready to execute, since a neighbour may run in it right after.
+///
+/// # Safety
+///
+/// `src` has `len` bytes, which fit in the page from `offset` on.
+unsafe fn write_text(va: usize, offset: usize, src: *const u8, len: usize) -> Owned {
     let Some(slot) = user_leaf_entry_slot(va) else {
         return Owned::NotWritable;
     };
     let entry = *slot;
-    if !entry.shared() {
-        return Owned::Yes;
-    }
-    let Some(copy) = copy_page(va) else {
+    let copy = if entry.shared() { copy_page(va) } else { Some(entry.phys_addr()) };
+    let Some(page) = copy else {
         return Owned::NoMemory;
     };
-    let vmtrait = vm::VmTraitImpl {};
-    vmtrait.clear_entry(slot, va);
-    vmtrait.write_entry(slot, entry.with_shared(false).with_phys_addr(copy));
+    // SAFETY: the page is the space's own or a copy that nobody else knows, and the caller's bytes
+    // fit in it.  The second pointer is to one page's address.
+    unsafe {
+        arch_page_write(page.addr(), offset, src, len);
+        arch_pages_to_text(&page.addr(), 1);
+    }
+    if entry.shared() {
+        let vmtrait = vm::VmTraitImpl {};
+        vmtrait.clear_entry(slot, va);
+        vmtrait.write_entry(slot, entry.with_shared(false).with_phys_addr(page));
+    }
     Owned::Yes
 }
 

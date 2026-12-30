@@ -28,6 +28,7 @@ mod kmem;
 mod kstack;
 mod mailbox;
 mod mip;
+mod neighbours;
 mod pagealloc;
 mod param;
 mod pcie;
@@ -249,6 +250,7 @@ fn boot_process(dtb_va: usize) {
     addrspace_selftest();
     aspace::selftest();
     aspace::text_selftest();
+    neighbours::selftest();
     user_selftest();
     call_selftest();
     memory_selftest();
@@ -786,11 +788,10 @@ fn user_selftest_proc(
         assert!(segments.push(seg).is_ok(), "user: self-test failed: the data segment of {name}");
     }
     assert!(segments.push(stack).is_ok(), "user: self-test failed: the stack segment of {name}");
+    let space = port::proc::Space::new(aspace, segments, Some(hold));
     let loaded = port::proc::Loaded {
-        aspace,
-        text: Some(hold),
+        space: space.expect("user: self-test failed: no memory for a space"),
         file: None,
-        segments,
         entry: text.base,
         sp: stack.top,
         argc: 0,

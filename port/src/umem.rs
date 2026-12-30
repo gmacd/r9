@@ -7,7 +7,8 @@
 //! The access itself is a copy that stops at a fault, while the process's address space is
 //! loaded, as the machine's trap path keeps it for a system call.  The caller must therefore run
 //! with that loaded.  The machine checks the access as one of the program's.  So a page that is
-//! gone since the range was checked gives [`ERR_BADADDR`], as one that never was there does.
+//! gone since the range was checked gives [`ERR_BADADDR`], as one that never was there does.  One that
+//! is only gone for a moment, while it is moved for a neighbour in the same space, is waited for.
 //!
 //! A page that a fork left in several spaces is read-only until one of them writes it.
 //! The kernel does not wait for the fault: it has each page of the range be the process's
@@ -32,8 +33,15 @@ pub fn copy_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
 
 /// Fill `dst` from `user_addr`, once the range is checked.
 fn read_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
-    let is_copied = arch::user_copy_in(user_addr, dst).done == dst.len();
-    is_copied.then_some(()).ok_or(ERR_BADADDR)
+    let mut done = 0;
+    while done < dst.len() {
+        let copied = arch::user_copy_in(user_addr + done, &mut dst[done..]);
+        done += copied.done;
+        if done < dst.len() && !arch::is_user_page(copied.fault) {
+            return Err(ERR_BADADDR);
+        }
+    }
+    Ok(())
 }
 
 /// Copy `src` into user memory at `user_addr`: the whole range is checked
@@ -150,7 +158,7 @@ mod tests {
     }
 
     /// A copy whose page is gone by the time of the access gives [`ERR_BADADDR`], and one that was
-    /// shared again is made after all, or fails when there is no memory.
+    /// moved or shared again is made after all, or fails when there is no memory.
     #[test]
     fn a_fault_of_a_copy_is_no_panic() {
         use crate::arch::test_fault;
@@ -158,8 +166,6 @@ mod tests {
         let mut memory = [0; 200];
         let at = memory.as_mut_ptr().addr();
         let mut read = [0; 200];
-        test_fault(at + 100, 1, Owned::Yes);
-        assert_eq!(read_in(at, &mut read), Err(ERR_BADADDR));
         for (owned, result) in [
             (Owned::Yes, Ok(())),
             (Owned::NotWritable, Err(ERR_BADADDR)),
@@ -167,6 +173,12 @@ mod tests {
         ] {
             test_fault(at + 100, 3, owned);
             assert_eq!(write_out(at, &source), result);
+        }
+        for (owned, result) in [(Owned::Yes, Ok(())), (Owned::NotWritable, Err(ERR_BADADDR))] {
+            test_fault(at + 100, 3, owned);
+            read.fill(0);
+            assert_eq!(read_in(at, &mut read), result);
+            assert_eq!(read[..] == source, result.is_ok());
         }
         test_fault(0, 0, Owned::Yes);
         assert_eq!(read_in(at, &mut read), Ok(()));

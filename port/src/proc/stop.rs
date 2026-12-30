@@ -241,7 +241,7 @@ pub(super) fn tell_if_still(table: &mut Table, idx: usize) {
 fn user_slot(table: &Table, pid: Pid) -> crate::Result<usize> {
     let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
     let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
-    if table.procs[idx].aspace.is_some() { Ok(idx) } else { Err(ERR_PERM) }
+    if table.procs[idx].space.is_some() { Ok(idx) } else { Err(ERR_PERM) }
 }
 
 /// Have the process in the slot `idx`, which must be stopped, go on.
@@ -745,10 +745,13 @@ mod tests {
         }
         let status = crate::arch::splhi();
         let is_done = Cell::new(false);
-        let result = call(CALL, || {
-            is_done.set(true);
-            5
-        });
+        let result = call(
+            || CALL,
+            || {
+                is_done.set(true);
+                5
+            },
+        );
         crate::arch::splx(status);
         (result, is_done.get())
     }
