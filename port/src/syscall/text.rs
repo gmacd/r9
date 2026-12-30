@@ -1,6 +1,6 @@
 //! A system call of a traced process as text.
 
-use core::fmt::{self, Display, Formatter};
+use core::fmt::{self, Display, Formatter, Write as _};
 
 use super::ERR;
 use crate::proc::{Pid, Traced, read_memory};
@@ -61,19 +61,24 @@ const CALLS: [(&str, &[Arg]); 31] = [
     ("segdetach", &[Hex]),
 ];
 
-/// Shows a call in one line: the pid, the name of the process, that of the call, the address where
-/// the program goes on in hex, and the arguments.  Once the call has returned `=` follows with the
-/// result, the error in quotes, which is empty when there is none, and when it began and ended, in
-/// nanoseconds.  A path is in quotes, and so is what is read or written, with its address before it
-/// and its length after it.  What the text leaves out is `...`, and memory that can't be read is
-/// shown by its address alone.  The memory is that of the process now.
+/// Shows a call in one line: the pid, the name of the process, with a dot for a blank, that of the
+/// call, the address where the program goes on in hex, and the arguments.  Once the call has
+/// returned `=` follows with the result, the error in quotes, which is empty when there is none,
+/// and when it began and ended, in nanoseconds.  A path is in quotes, and so is what is read or
+/// written, with its address before it and its length after it.  What the text leaves out is
+/// `...`, and memory that can't be read is shown by its address alone.  The memory is that of the
+/// process now.
 pub(crate) struct CallText<'a>(pub(crate) &'a Traced);
 
 impl Display for CallText<'_> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let Traced { call, error, info } = self.0;
         let pid = info.pid;
-        write!(f, "{pid} {} ", info.name(usize::MAX))?;
+        write!(f, "{pid} ")?;
+        for char in info.name(usize::MAX).chars() {
+            f.write_char(if char.is_whitespace() || char.is_control() { '.' } else { char })?;
+        }
+        f.write_str(" ")?;
         let known = usize::try_from(call.number).ok().and_then(|number| CALLS.get(number));
         let kinds = match known {
             Some((name, kinds)) => {
@@ -199,6 +204,19 @@ mod tests {
 
         let call = Call::new(6, [0x4000, 5, 0x10, 0, 0, 0], 0);
         assert_eq!(text(call, "").as_ref(), std::format!("{pid} cat open 0x0 0x4000 5 0x10"));
+        for (number, shown) in [
+            (17, "exec 0x0 0x10 2 0x30 4"),
+            (23, "mount 0x0 16 2 0x30 4 0x5 0x6"),
+            (24, "wstat 0x0 0x10 2 0x30 4"),
+            (25, "fwstat 0x0 16 0x2 48"),
+            (19, "bind 0x0 0x10 2 0x30 4 0x5"),
+            (20, "unmount 0x0 0x10 2 0x30 4"),
+            (15, "fd2path 0x0 16 0x2 48"),
+            (16, "dup 0x0 16 2"),
+        ] {
+            let call = Call::new(number, [16, 2, 48, 4, 5, 6], 0);
+            assert_eq!(text(call, "").as_ref(), std::format!("{pid} cat {shown}"));
+        }
         let call = Call::new(77, [0; 6], 0);
         assert_eq!(text(call, "").as_ref(), std::format!("{pid} cat 77 0x0"));
     }
@@ -220,16 +238,37 @@ mod tests {
         let known = [
             (EXITS, "exits"),
             (RFORK, "rfork"),
+            (AWAIT, "await"),
+            (BRK, "brk"),
+            (SLEEP, "sleep"),
+            (NSEC, "nsec"),
             (OPEN, "open"),
+            (CLOSE, "close"),
             (PREAD, "pread"),
             (PWRITE, "pwrite"),
+            (SEEK, "seek"),
             (ERRSTR, "errstr"),
+            (STATH, "stath"),
+            (FSTAT, "fstat"),
+            (CHDIR, "chdir"),
+            (FD2PATH, "fd2path"),
+            (DUP, "dup"),
             (EXEC, "exec"),
+            (PIPE, "pipe"),
             (BIND, "bind"),
+            (UNMOUNT, "unmount"),
+            (CREATE, "create"),
+            (REMOVE, "remove"),
             (MOUNT, "mount"),
+            (WSTAT, "wstat"),
+            (FWSTAT, "fwstat"),
             (NOTIFY, "notify"),
+            (NOTED, "noted"),
+            (ALARM, "alarm"),
+            (SEGATTACH, "segattach"),
             (SEGDETACH, "segdetach"),
         ];
+        assert_eq!(known.len(), CALLS.len());
         for (number, name) in known {
             assert_eq!(CALLS[number as usize].0, name);
         }

@@ -37,7 +37,7 @@ nanoseconds.
 Paths are in quotes, and so are the first 32 bytes of what is read or written.
 What is left out is shown as
 .LR ... .
-A call that has not returned, as the process ended in it, has no
+A call that had not returned when the process or the trace ended has no
 .LR = .
 .PP
 The status is that of
@@ -46,6 +46,14 @@ which also gets an interrupt that is typed.
 When a
 .I pid
 is traced, an interrupt ends the trace, and the process goes on.
+.PP
+Each child is traced by a process of its own, which ends with it.
+.I Ratrace
+ends with
+.IR program ,
+and doesn't wait for children that
+.I program
+has not waited for.
 .SH EXAMPLES
 .TP
 .L "ratrace cat /proc/broken"
@@ -74,3 +82,9 @@ A process under
 .IR db (1)
 can't be traced as well.
 A breakpoint ends the trace of its process.
+.br
+If
+.I ratrace
+is killed, or a process is killed while it forks, a process can be left stopped, or stop at its next call.
+.L "echo start >/proc/"\fIpid\fL/ctl
+has it go on.

@@ -790,6 +790,12 @@ pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
     group
 }
 
+/// Have `call` be the one that the live process `pid` was stopped at.
+#[cfg(test)]
+pub(crate) fn set_call_for_test(pid: Pid, call: Call) {
+    info::with_live(pid, |proc| Ok(proc.stops.call = Some(call))).expect("it lives");
+}
+
 /// Give the running process `segments`.
 #[cfg(test)]
 pub(crate) fn set_segments_for_test(segments: Segments) {

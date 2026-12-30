@@ -312,7 +312,7 @@ of the context that the note interrupted, which the kernel keeps. Both chains to
 | `fd` | the current directory, then Plan 9's line for each descriptor | |
 | `text` | the file that was executed, opened to read | |
 | `syscall` | the call the process is in or was stopped at, as text | |
-| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `broken <why>` | the messages below |
+| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `syscall done`, `note <text>`, `broken <why>` | the messages below |
 | `/proc/crash` (in the root) | the last 8 crashes | `clear` |
 | `/proc/broken` (in the root) | how many Broken processes are kept at most | a number, 0 to 8 |
 

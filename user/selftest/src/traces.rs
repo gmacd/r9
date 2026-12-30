@@ -10,8 +10,17 @@ use super::*;
 const DATA: &str = "/tmp/traced";
 const TRACE: &str = "/tmp/trace";
 
+/// What a program that is traced writes.
+const COPY: &str = "/tmp/copied";
+
 /// How often the process that is joined does its calls.
 const TURNS: usize = 50;
+
+/// How many children a program has, one after another.  That is more than there can be processes.
+const CHILDREN: usize = 80;
+
+/// How often a process that forks is left at some moment.
+const JOINS: u64 = 12;
 
 /// Run every check.
 pub fn check() {
@@ -22,7 +31,12 @@ pub fn check() {
     check_the_children();
     check_the_ends();
     check_a_running_process();
-    remove_all(&[DATA, TRACE]);
+    check_many_children();
+    check_a_long_call();
+    check_a_closed_pipe();
+    check_the_forks();
+    check_a_done_call();
+    remove_all(&[DATA, TRACE, COPY]);
     libr9::println!("traces: ok");
 }
 
@@ -85,7 +99,7 @@ fn check_the_stops() {
         expect(has(&begun, &[&alloc::format!("{pid} ")]), "a call has another pid");
         expect(!begun.contains(" = "), "a call is done at its entry");
         expect_sent(pid, "startsyscall");
-        expect_reason(pid, " syscall");
+        expect_reason(pid, " syscall done");
         let done = call_of(pid);
         expect(done.starts_with(begun.trim_end()), "a call has changed");
         let result = done.split_once(" = ").and_then(|(_, end)| end.split(' ').next());
@@ -194,26 +208,131 @@ fn check_a_running_process() {
             libr9::sleep(1);
         }
     });
-    let number = alloc::format!("{pid}");
-    let tracer = child(libr9::RFFDG | libr9::RFNOTEG, || {
-        libr9::exec("/boot/bin/ratrace", &["-o", TRACE, &number]);
-    });
-    let sleeps = || {
-        let trace = libr9::File::open(TRACE, libr9::OREAD).ok().map(|_| read_file(TRACE));
-        trace.map_or(0, |trace| trace.split(|&byte| byte == b'\n').count())
-    };
-    while sleeps() < TURNS {
-        libr9::sleep(1);
-    }
-    let note = libr9::File::open(&alloc::format!("/proc/{tracer}/note"), libr9::OWRITE);
-    let is_sent = note.and_then(|note| note.write(b"interrupt")).is_ok();
-    expect(is_sent, "the note was not sent");
+    let tracer = join(pid);
+    wait_for_lines(TURNS);
+    interrupt(tracer);
     collect("");
-    expect_trace(&[&[&number, " sleep 0x", " 1 = 0 \"\" "]]);
+    expect_trace(&[&[&alloc::format!("{pid} "), " sleep 0x", " 1 = 0 \"\" "]]);
     expect(falls_asleep(pid), "the process ended with its trace");
     while !call_of(pid).is_empty() {
         libr9::sleep(1);
     }
+    expect_sent(pid, "kill");
+    collect("killed");
+}
+
+/// Have a child trace the process `pid`, in a note group of its own, into a new file.
+fn join(pid: u64) -> u64 {
+    write_file(TRACE, b"");
+    child(libr9::RFFDG | libr9::RFNOTEG, || {
+        libr9::exec("/boot/bin/ratrace", &["-o", TRACE, &alloc::format!("{pid}")]);
+    })
+}
+
+/// Wait until the trace has `count` lines.
+fn wait_for_lines(count: usize) {
+    while read_file(TRACE).iter().filter(|&&byte| byte == b'\n').count() < count {
+        libr9::sleep(1);
+    }
+}
+
+fn interrupt(pid: u64) {
+    let note = libr9::File::open(&alloc::format!("/proc/{pid}/note"), libr9::OWRITE);
+    expect(note.and_then(|note| note.write(b"interrupt")).is_ok(), "the note was not sent");
+}
+
+/// Whether a process is stopped.
+fn is_any_stopped() -> bool {
+    let all = libr9::processes().unwrap_or_default();
+    all.iter().any(|process| process.state == "Stopped")
+}
+
+/// Those that trace the children end with them.
+fn check_many_children() {
+    let turns = "x ".repeat(CHILDREN);
+    let command = alloc::format!("for(i in {turns}) /boot/bin/test a '=' a");
+    capture("/boot/bin/ratrace", &["-o", TRACE, "/boot/bin/rc", "-c", &command], b"").expect_ok("");
+    let trace = String::from_utf8_lossy(&read_file(TRACE)).into_owned();
+    let ends = trace.lines().filter(|line| line.contains(" test exits 0x")).count();
+    expect(ends == CHILDREN, "a child is not in the trace to its end");
+}
+
+/// An interrupt ends the trace also when the process stays in its call, which goes on.
+fn check_a_long_call() {
+    let pid = child(libr9::RFFDG, || _ = libr9::sleep(60 * 60 * 1000));
+    falls_asleep(pid);
+    let tracer = join(pid);
+    while !read_file(&alloc::format!("/proc/{pid}/ctl")).ends_with(b" pending\n") {
+        libr9::sleep(1);
+    }
+    falls_asleep(tracer);
+    interrupt(tracer);
+    collect("");
+    expect_reason(pid, "");
+    expect(falls_asleep(pid), "the call was interrupted");
+    expect_sent(pid, "kill");
+    collect("killed");
+}
+
+/// A program goes on, untraced, when nobody reads the trace.
+fn check_a_closed_pipe() {
+    let Ok((reader, writer)) = libr9::File::pipe() else { return expect(false, "no pipe") };
+    child(libr9::RFFDG, || {
+        _ = writer.dup_to(2);
+        _ = reader.close();
+        _ = writer.close();
+        libr9::exec("/boot/bin/ratrace", &["/boot/bin/cp", DATA, COPY]);
+    });
+    _ = libr9::await_child(&mut [0; AWAIT_BUF_LEN]);
+    expect(!is_any_stopped(), "a program is left stopped without its trace");
+    expect(read_file(COPY) == read_file(DATA), "a program did nothing without its trace");
+}
+
+/// No child is left stopped when the trace ends while the process forks.
+fn check_the_forks() {
+    for turn in 0..JOINS {
+        let pid = child(libr9::RFFDG, || {
+            loop {
+                if let Some(libr9::Forked::Child) = libr9::rfork(libr9::RFPROC) {
+                    libr9::exits("");
+                }
+                _ = libr9::await_child(&mut [0; AWAIT_BUF_LEN]);
+            }
+        });
+        let tracer = join(pid);
+        wait_for_lines(1);
+        libr9::sleep(turn);
+        interrupt(tracer);
+        collect("");
+        while is_any_stopped() {
+            libr9::sleep(1);
+        }
+        expect_sent(pid, "kill");
+        collect("killed");
+    }
+}
+
+/// A process that is stopped at the end of a call is joined at its next one.
+fn check_a_done_call() {
+    let pid = child(libr9::RFFDG, || {
+        loop {
+            libr9::sleep(1);
+        }
+    });
+    expect_sent(pid, "stop");
+    while !process(pid, &mut [0; PROC_BUF_LEN]).is_some_and(|(_, state, _)| state == "Stopped") {
+        libr9::sleep(1);
+    }
+    expect_sent(pid, "stop");
+    expect_sent(pid, "startsyscall");
+    expect_sent(pid, "startsyscall");
+    let tracer = join(pid);
+    wait_for_lines(TURNS);
+    interrupt(tracer);
+    collect("");
+    let trace = String::from_utf8_lossy(&read_file(TRACE)).into_owned();
+    let without = trace.lines().filter(|line| !line.contains(" = ")).count();
+    expect(without <= 1, "a call that is done has no result in the trace");
     expect_sent(pid, "kill");
     collect("killed");
 }

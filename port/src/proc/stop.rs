@@ -13,7 +13,8 @@
 //! - It was [traced](super::calls) to the end of its call, which is done.
 //! - [`stop`] asked for it.  The stop uses that up.
 //! - It [hangs](set_hang) after an exec, and the program it is about to enter is new.
-//! - A note is due and somebody waits for a stop, but not for that at a system call.  The note is delivered once the process is
+//! - A note is due and somebody waits for a stop, but not for that at a system call.  The
+//!   note is delivered once the process is
 //!   started, and only the next one stops it again.
 //!
 //! A stop does not end a sleep, so that a debugger changes nothing that it looks at.  The process
@@ -128,8 +129,10 @@ pub enum Reason {
     Pending,
     Breakpoint,
     Step,
-    /// It is at the entry of a system call or at the end of one.
+    /// It is at the entry of a system call.
     Call,
+    /// Its system call is done.
+    CallDone,
     Asked,
     Exec,
     Note(Note),
@@ -243,8 +246,8 @@ pub(super) fn go_on(table: &mut Table, idx: usize) -> crate::Result<()> {
     Ok(())
 }
 
-/// Have the process `pid` go on, or take back a stop, a step or a trace that has not come yet.  Who waits
-/// for it is told [`ERR_NOT_STOPPED`].
+/// Have the process `pid` go on, or take back a stop, a step or a trace that has not come yet.  Who
+/// waits for it is told [`ERR_NOT_STOPPED`].
 pub fn start(pid: Pid) -> crate::Result<()> {
     with_table(|table| {
         let idx = user_slot(table, pid)?;
@@ -294,8 +297,8 @@ pub fn start_and_wait(pid: Pid) -> crate::Result<()> {
 }
 
 /// Have the process `pid`, which must be stopped, go on for one instruction, and wait until it is
-/// still again.  A system call is one, however long it takes.  When the wait is interrupted the
-/// process is asked to stop.
+/// still again.  A system call is one, however long it takes, but from the entry of a call this
+/// does that and one instruction more.  When the wait is interrupted the process is asked to stop.
 pub fn step(pid: Pid) -> crate::Result<()> {
     wait_after(pid, true, |table, idx| {
         go_on(table, idx)?;
@@ -366,7 +369,8 @@ pub fn stop_reason(pid: Pid) -> crate::Result<Option<Reason>> {
         Ok(match proc.stops.why {
             Why::Breakpoint => Some(Reason::Breakpoint),
             Why::Step => Some(Reason::Step),
-            Why::Entry | Why::Done => Some(Reason::Call),
+            Why::Entry => Some(Reason::Call),
+            Why::Done => Some(Reason::CallDone),
             Why::Asked => Some(Reason::Asked),
             Why::Exec => Some(Reason::Exec),
             Why::Note => proc.notes.as_ref().and_then(|notes| notes.oldest()).map(Reason::Note),
@@ -442,6 +446,7 @@ mod tests {
             Reason::Breakpoint => Why::Breakpoint,
             Reason::Step => Why::Step,
             Reason::Call => Why::Entry,
+            Reason::CallDone => Why::Done,
             Reason::Asked => Why::Asked,
             Reason::Exec => Why::Exec,
             Reason::Note(_) => Why::Note,
@@ -777,8 +782,7 @@ mod tests {
             });
         });
         assert_eq!(trace(target), Ok(()));
-        assert_eq!((state(target), reason(target)), (State::Stopped, Some(Why::Entry)));
-        assert!(with_proc(target, |proc| proc.stops.why == Why::Done));
+        assert_eq!((state(target), reason(target)), (State::Stopped, Some(Why::Done)));
         assert!(call_of(target).is_some());
 
         assert_eq!(start(target), Ok(()));
@@ -787,8 +791,9 @@ mod tests {
         assert_eq!(calls(target, None::<fn()>), (5, true));
     }
 
-    /// A process that is started before a call does it, and is then not traced any more.  One that is
-    /// killed there doesn't do it.  A start takes the trace back when the process has not stopped.
+    /// A process that is started before a call does it, and is then not traced any more.  One that
+    /// is killed there doesn't do it.  A start takes the trace back when the process has not
+    /// stopped.
     #[test]
     fn a_traced_call_is_done_once_or_not_at_all() {
         let (_guard, me, target) = setup();
@@ -820,6 +825,40 @@ mod tests {
             set_running(target);
         };
         assert_eq!(calls(target, Some(killed)), (u64::MAX, false));
+    }
+
+    /// A stop that is asked for is used up by the one at a call, at both ends.  A process that is
+    /// killed just before a call doesn't stop there, as nobody would start it.  A wait that is
+    /// interrupted leaves a stop that is to come.
+    #[test]
+    fn a_trace_goes_with_a_stop_and_a_kill() {
+        let (_guard, me, target) = setup();
+        let mark = |trace| {
+            with_proc(target, |proc| (proc.stops.trace, proc.stops.is_asked) = (trace, true));
+        };
+        mark(Trace::ToEntry);
+        assert!(with_proc(target, |proc| is_to_stop_at(proc, CALL)));
+        assert!(!with_proc(target, |proc| proc.stops.is_pending()));
+        mark(Trace::ToEnd);
+        assert!(with_proc(target, is_to_stop));
+        assert_eq!(reason(target), Some(Why::Done));
+        assert!(!with_proc(target, |proc| proc.stops.is_pending()));
+
+        with_proc(target, |proc| (proc.state, proc.cpu) = (State::Stopped, None));
+        at_next_switch(move || {
+            kill_for_test(me);
+            set_running(me);
+        });
+        assert_eq!(trace(target), Err(ERR_INTERRUPTED));
+        assert!(with_proc(target, |proc| proc.stops.is_asked));
+
+        let (_guard, _me, target) = {
+            drop(_guard);
+            setup()
+        };
+        with_proc(target, |proc| proc.stops.trace = Trace::ToEntry);
+        kill_for_test(target);
+        assert!(!with_proc(target, |proc| is_to_stop_at(proc, CALL)));
     }
 
     /// A note under a trace is delivered without a stop, though somebody waits.  A child of a
