@@ -107,7 +107,7 @@ pub fn check_elem(name: &[u8]) -> crate::Result<()> {
 }
 
 /// Check that `text` has no control character in it.
-fn check_chars(text: &[u8]) -> crate::Result<()> {
+pub(crate) fn check_chars(text: &[u8]) -> crate::Result<()> {
     if text.iter().any(u8::is_ascii_control) { Err(ERR_BADCHAR) } else { Ok(()) }
 }
 
