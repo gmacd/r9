@@ -77,7 +77,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | done with S-93, as far as can be told |
 | S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | open, after M9-T18 |
-| S-69 | RP1's Ethernet may still receive into memory after a network boot | done but for the board |
+| S-69 | RP1's Ethernet may still receive into memory after a network boot | done; on the board the firmware stops it itself |
 | S-73 | A program that runs keeps its disk in use, and its file after a removal | open |
 | S-80 | `kill name \| rc` stops at the first process that has already ended | done |
 | S-81 | A program with many small allocations gets slow with their square | done |
@@ -94,3 +94,5 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-95 | A read or write of 8 KiB spends most of its time zeroing a buffer | done, but for the time on the board |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
+| S-102 | A window shows the last program's picture before the next one draws | open |
+| S-104 | A test can take all of the machine's memory | done |
