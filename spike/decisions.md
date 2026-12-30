@@ -438,3 +438,46 @@ which rio, without titles, has not.
 - With no window hidden Resize is under the mouse when the menu comes. A stray click there asks for a window, with the cross. Nothing changes until a window was clicked and a rectangle of 8
   pixels was swept out, and the left button gives up at either.
 - Between the two questions the cross is gone for the start of one `cat`. A press of the right button in that time opens another menu.
+
+## 61. Selecting text
+
+2026-12-29, M9-T19. After `rio(1)`, by its manual page alone.
+
+- A place is the gap between two characters nearest to the mouse. Two clicks select what is in brackets or quotes just inside of one, else the line at one of its ends, else the word. Quotes count within
+  a line, brackets over lines. A line comes **without its newline**, so that pasting it runs nothing.
+- The first click in another window only raises it, as before.
+- Past an edge the text scrolls. There is no timer: while the button is held a frame stays due, and the text moves when one is composed and 40 ms are over.
+- The selection stays when a key is typed. In rio the key would replace it, but here text that a program wrote isn't changed.
+
+## 62. What cut, paste and send do
+
+2026-12-29, M9-T19. Text that a program wrote, or read, stays as it is, as the design leaves changing it out.
+
+- **Cut** copies, and takes out only what of the selection is in the line that is typed and not complete. If output came into that line, it only copies.
+- **Paste** types at the end, not over the selection. **Send** types what `snarf` has, not the selection, with a newline if it has none, before the pending line, which is there again after it.
+- What is pasted holds no keys: control characters are left out but for tabs and newlines, a return is a newline, and this is so in a raw terminal too.
+- A text with a line of more than 256 bytes is refused whole, as the line's end would be lost and its start run. More lines than the 4096 bytes of input wait, and go on with each read. Other keys are dropped
+  meanwhile, and ^C and Delete drop the rest. One paste for each window waits at a time.
+- A paste goes to `cons`, also when a program reads `kbd`.
+
+## 63. The menu for text
+
+2026-12-29, M9-T19. Cut, Snarf, Scroll, Paste, Send, by `textmenu`, which writes the word to the window's `wctl`. Scroll is under the mouse: it loses nothing and runs nothing.
+
+- **Scroll** has the view stay where it is though more text comes, or go to the end and follow again. rio stops the program instead.
+- With no middle button, **Shift and the right button** are it.
+- The middle button beside all windows starts nothing now. Its script had nothing to do there, and the mouse would have waited 2 seconds for its menu.
+- An empty selection leaves `snarf` as it is.
+
+## 64. The scroll bar
+
+2026-12-29, M9-T19. One column wide, so that the text keeps its grid. The left button scrolls towards the start by the rows above the mouse, the right one towards the end, both again and again, first after 400 ms
+and then every 80. The middle one goes to that part of the text. Only the current window's bar takes the buttons; on another's the menus come.
+
+## 65. `snarf` and `text` are read as they were at the open
+
+2026-12-29, M9-T19. It costs a copy of `text` for each opening, so there are 16 at once. `snarf` changes at the close. Whoever keeps 16 open keeps others from the files, but not from the menu.
+
+## 66. Programs move the mouse, four times for each thing the user does
+
+2026-12-29, M9-T19. The limit isn't in Plan 9. `mousein` takes `A x y` without buttons for it: with them, a press that came at the same moment would be lost.
