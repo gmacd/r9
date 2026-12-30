@@ -76,8 +76,10 @@ hasnt "did not end"
 cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
 
 window='while(! {mount /srv/wsys /mnt && test -d /mnt/1} >[2]/dev/null) sleep 1; cat /mnt/1/wctl; ps'
-run "$window"'; cat $home/note; echo a b c d | wc; halt' "$halted" "$drive"
+run "$window"'; cat $home/note; echo a b c d | wc; ls -l $history; " ls; halt' "$halted" "$drive"
 has "40 60 900 600 visible"
+has "^a-rw------- .*/lib/history"
+has "^ls /boot/bin/wc; echo a b c | wc; "
 has " wsys"
 has "kept"
 has " 1 *4 *8"

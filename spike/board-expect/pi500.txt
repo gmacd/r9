@@ -127,6 +127,7 @@ chmod, time and cal: ok
 diff: ok
 awk: ok
 man: ok
+history: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok

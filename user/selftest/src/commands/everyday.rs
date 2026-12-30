@@ -15,6 +15,7 @@ pub fn check() {
     check_diff();
     check_awk();
     check_man();
+    check_history();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -407,4 +408,29 @@ fn check_man() {
     manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
     expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");
     libr9::println!("man: ok");
+}
+
+/// A shell that keeps what it reads, and `"`, which finds that again.
+fn check_history() {
+    enter("/tmp/history");
+    let shell = |arguments: &str, input: &[u8]| {
+        let script = format!(
+            "rfork ne; /boot/bin/bind /boot/bin /bin; bind -a /boot/rc/bin /bin
+             history=/tmp/history/kept; {arguments}"
+        );
+        capture("/boot/bin/rc", &["-c", &script], input)
+    };
+    let typed = b"echo a\n\nfor(i in b){\n\techo $i\n}\n\"\necho a\necho c\n";
+    let ran = shell("rc -i", typed);
+    expect(
+        ran.output == "a\nb\nfor(i in b){\n\techo $i\n}\na\nc\n",
+        "the shell did something else",
+    );
+    let kept = b"echo a\nfor(i in b){\x01\techo $i\x01}\n\"\necho a\necho c\n";
+    expect_file("kept", kept, 0o666);
+    shell("'\"'", b"").expect_ok("echo c\n");
+    shell("'\"' ec", b"").expect_ok("echo a\necho c\n");
+    shell("'\"' -1 for", b"").expect_ok("for(i in b){\n\techo $i\n}\n");
+    shell("'\"' x", b"").expect_ok("");
+    libr9::println!("history: ok");
 }

@@ -8,6 +8,9 @@ use crate::{Command, Error, Mode, Parsed, World, decode, parse};
 /// The bytes that one read of standard input asks for.
 const PIECE: usize = 8 * 1024;
 
+/// What a newline in a command is in the history, where each line is a command.
+const LINE_END: u8 = 1;
+
 /// The profile of a user who has none.
 const PROFILE: &[u8] = b"/rc/lib/profile";
 
@@ -195,7 +198,7 @@ impl Shell<'_> {
     pub(super) fn text(&mut self, text: &[u8]) -> Run {
         let (mut at, mut line) = (0, 0);
         while at < text.len() {
-            let (len, result) = self.next_command(&text[at..], true, &mut line);
+            let (len, result) = self.next_command(&text[at..], true, &mut line, false);
             result?;
             at += len;
         }
@@ -203,8 +206,14 @@ impl Shell<'_> {
     }
 
     /// Run the first line of commands of `input`, and return its length too, which is 0 if
-    /// it needs more.  `line` counts the lines before it.
-    fn next_command(&mut self, input: &[u8], is_last: bool, line: &mut usize) -> (usize, Run) {
+    /// it needs more.  `line` counts the lines before it.  With `is_kept` it goes to the history.
+    fn next_command(
+        &mut self,
+        input: &[u8],
+        is_last: bool,
+        line: &mut usize,
+        is_kept: bool,
+    ) -> (usize, Run) {
         let before = *line;
         let (len, commands) = match parse(input, is_last) {
             Parsed::Complete(list, len) => (len, Ok(list)),
@@ -220,13 +229,38 @@ impl Shell<'_> {
             let _ = self.machine.write(2, &input[..len]);
         }
         let result = match commands {
-            Ok(list) => self.list(&list),
+            Ok(list) => {
+                if is_kept && !list.items.is_empty() {
+                    self.keep(&input[..len]);
+                }
+                self.list(&list)
+            }
             Err(error) => {
                 let number = before + error.line().unwrap_or(1);
                 Err(self.give_up(b"", &Error::on_line(number, error.message())))
             }
         };
         (len, result)
+    }
+
+    /// Add `command` to the file `$history`, if there is one, as a line in which [`LINE_END`] is
+    /// for each newline.  When that fails, the shell says so and keeps no more.
+    fn keep(&mut self, command: &[u8]) {
+        let Some(path) = self.variable(b"history").first().cloned() else { return };
+        let mut line = command.trim_ascii().to_vec();
+        for byte in line.iter_mut().filter(|byte| **byte == b'\n') {
+            *byte = LINE_END;
+        }
+        line.push(b'\n');
+        let status = self.variable(b"status").to_vec();
+        let added = self.machine.open(&path, Mode::Append).and_then(|file| {
+            let written = self.machine.write(file, &line);
+            self.machine.close(file).and(written)
+        });
+        if self.check(&path, added).is_none() {
+            self.set(b"history", Vec::new());
+        }
+        self.set_private(b"status", status);
     }
 
     /// Run what standard input gives, as it gives it.  An interactive shell goes on after
@@ -239,7 +273,8 @@ impl Shell<'_> {
             let mut done = 0;
             if !input.is_empty() {
                 self.unless_interrupted(|shell| {
-                    let (len, result) = shell.next_command(&input, is_last, &mut line);
+                    let is_kept = shell.state.is_interactive;
+                    let (len, result) = shell.next_command(&input, is_last, &mut line, is_kept);
                     done = if result == Err(Stop::Interrupted) { input.len() } else { len };
                     result
                 })?;

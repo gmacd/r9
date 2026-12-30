@@ -1,0 +1,20 @@
+#!/bin/rc
+# Print the commands in the file $history that start with the arguments, each once and the last one
+# last. With -1, or without arguments, it is only the last. Commands that start with " don't count.
+one=()
+if(~ $#* 0) one=1
+if(~ $1 -1){
+	one=1
+	shift
+}
+start=$"*
+awk '
+	/^"/ || substr($0, 1, length(ENVIRON["start"])) != ENVIRON["start"] { next }
+	{ text[++n] = $0; last[$0] = n }
+	END {
+		for(i = ENVIRON["one"] ? n : 1; i > 0 && i <= n; i++)
+			if(last[text[i]] == i){
+				gsub(/\001/, "\n", text[i])
+				print text[i]
+			}
+	}' $history

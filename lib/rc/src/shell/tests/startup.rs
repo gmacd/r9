@@ -2,12 +2,14 @@
 
 use super::*;
 
-const PROFILE: &str = include_str!("../../../../../user/archive/rc/lib/profile");
+pub const PROFILE: &str = include_str!("../../../../../user/archive/rc/lib/profile");
 const WINSTART: &str = include_str!("../../../../../user/archive/rc/bin/winstart");
 
 const COMMANDS: &str = "fn test {args test $* >>/tmp/ran; ~ $has_scripts yes}
 fn bind {args bind $* >>/tmp/ran}
 fn wsys {args wsys $* >>/tmp/ran}
+fn mkdir {args mkdir $* >>/tmp/made}
+fn chmod {args chmod $* >>/tmp/made}
 ";
 
 /// Run the profile with the variables `set` and then the line `then`, and return what it ran, what
@@ -15,7 +17,9 @@ fn wsys {args wsys $* >>/tmp/ran}
 #[track_caller]
 fn log_in(set: &[(&str, &str)], then: &str) -> (String, String, String) {
     let mut fake = Fake::new(&[]);
-    fake.files.insert("/proc/7/".to_string(), (Vec::new(), false));
+    for directory in ["/proc/7/", "/tmp/lib/"] {
+        fake.files.insert(directory.to_string(), (Vec::new(), false));
+    }
     for (name, value) in [("home", "/tmp"), ("init", "7")].iter().chain(set) {
         fake.process.environment.insert(name.as_bytes().to_vec(), value.as_bytes().to_vec());
     }
@@ -31,7 +35,7 @@ fn log_in(set: &[(&str, &str)], then: &str) -> (String, String, String) {
 
 #[test]
 fn the_profile_starts_the_windows_unless_told_not_to() {
-    let test = "<test><-d></tmp/bin/rc>\n";
+    let test = "<test><-e></tmp/lib/history>\n<test><-d></tmp/lib>\n<test><-d></tmp/bin/rc>\n";
     let bind = "<bind><-b></tmp/bin/rc></bin>\n";
     let wsys = "<wsys><-i><winstart>\n";
     for (set, ran) in [
@@ -41,6 +45,11 @@ fn the_profile_starts_the_windows_unless_told_not_to() {
         (&[("has_scripts", "yes")], [test, bind, wsys].concat()),
         (&[("has_scripts", "yes"), ("windows", "no")], [test, bind].concat()),
     ] {
+        let ran = if set.contains(&("has_scripts", "yes")) {
+            ran.replace("<test><-d></tmp/lib>\n", "")
+        } else {
+            ran
+        };
         assert_eq!(log_in(set, "").0, ran, "{set:?}");
     }
 }

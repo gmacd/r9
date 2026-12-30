@@ -176,6 +176,19 @@ second when more lines are needed); `$status`; `$cdpath`.
 - By default rc exits on any note, except when interactive, where an
   interrupt stops what it is doing and it reads a new command.
 
+## History
+
+The page has none. Plan 9 has two scripts for it, `"` and `""`: 9front's `rc/bin/"` and `rc/bin/""`, read on 2026-12-30. They find the lines of the window's text,
+`/dev/text`, that start with a prompt. `" prefix ...` prints those commands that start with the arguments, each once, and without one the last. `"" prefix ...` prints
+the last of them and runs it in a shell of its own. Commands that start with `"` don't count.
+
+r9 differs, as history is to outlast the window and the machine:
+
+- An interactive shell adds what it reads to the file `$history`, if that is set. The profile sets it to `$home/lib/history`.
+  There it is made a file that is only added to, so that shells which write at once lose nothing. A `ramfs`, which is the home without a disk, has no such files.
+- The scripts look in that file. So they need no prompt of a certain form, and find commands of several lines.
+- `""` runs the command in the shell itself, so that `cd` and assignments work.
+
 ## Bugs the page lists
 
 No way to match a pattern against a whole list. Using `~` to test

@@ -516,3 +516,9 @@ as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails en
 ## 81. `dd` has no EBCDIC
 
 2026-12-30, M19-T1. `-conv ascii`, `ebcdic` and `ibm` are refused by name. They need three tables of 256 codes for tapes that nobody will read here.
+
+## 82. The shell keeps its history in a file, `$history`
+
+2026-12-30, M19-T7. Plan 9 looks through the text of the window, which is gone with the window, and M19 wants history across restarts. So an interactive `rc` adds each
+line of commands to `$home/lib/history`, which is only added to and which only its owner may read; until M20 that isn't checked. `"` and `""` are as in Plan 9.
+All shells share the file. Nothing shortens it: 100 commands a day are about 1 MB a year. There are no keys to go back through it, as the text of a window can be edited and sent.

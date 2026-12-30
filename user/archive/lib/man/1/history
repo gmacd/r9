@@ -1,0 +1,61 @@
+.TH HISTORY 1
+.SH NAME
+history, ", "" \- find commands again
+.SH SYNOPSIS
+.B \&"
+[
+.B -1
+] [
+.I start ...
+]
+.PP
+.B \&""
+[
+.I start ...
+]
+.SH DESCRIPTION
+A shell that is typed to adds each command to the file
+.LR $history ,
+which is one for all windows, and stays when the machine is stopped if there is a disk.
+.PP
+.B \&"
+prints the commands in it that start with the arguments, the latest last, and each only once.
+Without arguments, or with
+.BR -1 ,
+it prints only the latest.
+.PP
+.B \&""
+prints the latest that starts with the arguments, and runs it again in this shell.
+.PP
+Commands that start with a
+.B \&"
+are passed over.
+.SH EXAMPLES
+.EX
+" cp
+"" man
+grep diskfs $history
+.EE
+.SH FILES
+.TP
+.B $home/lib/history
+Each line is a command; where one had several lines there is the character 1 between them.
+To keep no history, put
+.L history=()
+in
+.BR $home/lib/profile .
+.SH SEE ALSO
+.IR rc (1),
+.IR grep (1),
+.IR init (8)
+.SH DIAGNOSTICS
+The status of
+.B \&""
+is
+.L "no such command"
+if there is none.
+.SH BUGS
+The file only grows.
+It takes additions only, so remove it to start again.
+.PP
+What is typed to a program, and not to the shell, isn't in it.

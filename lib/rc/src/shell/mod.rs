@@ -51,6 +51,14 @@
 //! `prompt` until they are assigned.  An assignment before a command is undone in the
 //! environment too, except that of `status`.
 //!
+//! # History
+//!
+//! An interactive shell adds each line of commands that it reads from standard input to the end of
+//! the file `$history`, before it runs them, if that variable has a value.  It is one write of one
+//! line, so that several shells can share a file that is only added to.  A newline in the commands
+//! is the byte 1 there.  Lines without a command or with an error of syntax aren't added.  When the
+//! file can't be written the shell says so and empties the variable.
+//!
 //! # Notes
 //!
 //! The shell looks for a note before each command, before it reads standard input, and

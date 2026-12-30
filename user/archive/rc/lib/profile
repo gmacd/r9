@@ -3,5 +3,20 @@ fn halt {
 	if(~ $#init 1) @{ echo halt $pid >/proc/$init/note }
 	exit halt
 }
+fn '""' {
+	ifs=() {again=`{'"' -1 $*}}
+	if(~ $again '') status='no such command'
+	if not {
+		echo -n $again >[1=2]
+		eval $again
+	}
+}
+if(~ $#home 1){
+	history=$home/lib/history
+	if(! test -e $history){
+		test -d $home/lib || mkdir $home/lib
+		>$history && {chmod 600 $history && chmod +a $history} >[2]/dev/null
+	}
+}
 if(~ $#home 1 && test -d $home/bin/rc) bind -b $home/bin/rc /bin
 if(! ~ $windows no) wsys -i winstart &

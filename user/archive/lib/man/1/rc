@@ -263,6 +263,7 @@ Scripts for all.
 One's own, which come first.
 .SH SEE ALSO
 .IR test (1),
+.IR history (1),
 .IR echo (1),
 .IR bind (1),
 .IR init (8)
