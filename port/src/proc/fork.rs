@@ -35,7 +35,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.dying = false;
         proc.notes = None;
         proc.note_group = 0;
-        proc.user = owner;
+        (proc.user, proc.is_closed) = (owner, false);
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -103,7 +103,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.dying = false;
         proc.notes = Some(notes);
         proc.note_group = note_group;
-        proc.user = user;
+        (proc.user, proc.is_closed) = (user, false);
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -292,6 +292,7 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
         let (name, args, program) = (parent.name, parent.args, parent.program);
         let (mut note_group, user) = (parent.note_group, parent.user);
+        let is_closed = parent.is_closed;
         let stops = parent.stops.inherited();
         if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
             child.inherit(parent);
@@ -317,7 +318,7 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.dying = false;
         proc.notes = child_notes.take();
         proc.note_group = note_group;
-        proc.user = user;
+        (proc.user, proc.is_closed) = (user, is_closed);
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;

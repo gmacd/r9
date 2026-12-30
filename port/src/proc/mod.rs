@@ -137,8 +137,8 @@ pub use stop::{
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
 pub use user::{
-    ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, host_owner, is_host_owner,
-    places, set_host_owner, user,
+    ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, group_to_interrupt,
+    host_owner, is_host_owner, owner_of, places, set_host_owner, user,
 };
 
 include!("../../../lib/syscalls.rs");
@@ -353,6 +353,9 @@ pub(crate) struct Proc {
     note_group: usize,
     /// Whom it belongs to.
     user: User,
+    /// Whether it, or the process that it was forked from, has changed its user since the last exec.
+    /// Its memory is the host's owner's until the next, as it may hold what that user gave it.
+    is_closed: bool,
     /// The reason this process died, held in its slot from then on until its parent collects
     /// it with [`wait`].
     reason: DeathReason,
@@ -450,6 +453,7 @@ impl Proc {
             notes: None,
             note_group: 0,
             user: User::FIRST,
+            is_closed: false,
             reason: DeathReason::new(),
             wait_rendez: crate::sleep::Rendez::new(),
             timeout: None,

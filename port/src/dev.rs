@@ -623,7 +623,7 @@ pub fn wstat(chan: &Chan, buf: &[u8]) -> crate::Result<()> {
 /// Fail unless the running process may do with the file `qid` of `dev` what the bits `needs` say:
 /// 4 to read, 2 to write and 1 to execute.  Everybody has the rights of others, the host's owner
 /// also those of the group, and the owner all three.  What any of them allows is allowed.
-fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
+pub(crate) fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
     let classes = match dev.owner(qid) {
         Owner::Server => return Ok(()),
         Owner::Caller => 0o111,

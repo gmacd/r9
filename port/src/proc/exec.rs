@@ -418,6 +418,7 @@ pub fn replace_image(
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&name[..len]);
         proc.args = loaded.args;
+        proc.is_closed = false;
         proc.program.set(path, edition);
         if let Some(notes) = &mut proc.notes {
             notes.forget_handler();

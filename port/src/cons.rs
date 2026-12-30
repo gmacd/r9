@@ -8,14 +8,14 @@
 //!   open file or that is closed.  The mode lasts while any open file asks for it.
 //!   `notegroup`, r9's own, has the interrupt key send its note to the note group the
 //!   writer is in then, and `notegroup N` to the one the process N is in then.  A process
-//!   that has ended is refused with [`ERR_GONE`](proc::ERR_GONE) and a kernel process,
-//!   which is in no group, with [`ERR_PERM`]; the key stays with the group that had it.
+//!   that has ended is refused with [`ERR_GONE`](proc::ERR_GONE), and a kernel process,
+//!   which is in no group, and one that the writer may not send a note to, with [`ERR_PERM`]; the key stays with the group that had it.
 //! - `pid` and `ppid`: the pid of the process that reads, and of its parent, or 0 when
 //!   that has gone.  It is a decimal number and nothing after it.
 //! - `time`: the seconds and the nanoseconds since the epoch, the ticks of the monotonic
 //!   clock and how many of them a second has.  They are decimal, the first right-aligned
 //!   in 11 columns and the others in 21, each with a blank after it.  A decimal number
-//!   written to it sets the seconds, which anybody may.  Until then the machine's clock,
+//!   written to it sets the seconds, which only the host's owner may.  Until then the machine's clock,
 //!   if [`set_time`] was given one, says what the time is, and else it is since boot.
 //! - `user`: the user that the process belongs to that reads.  A write has the writer belong to
 //!   the user it names, as [`proc::become_user`] says.
@@ -36,9 +36,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
-use crate::dev::{
-    self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Owner, Text,
-};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Owner, Text};
 use crate::devcons::{self, RawHold};
 use crate::proc::{self, Pid, User};
 use crate::qlock::QLock;
@@ -151,11 +149,7 @@ fn control(chan: &Chan, buf: &[u8]) -> crate::Result<()> {
 
 /// Have the interrupt key send its note to the group that the process `pid` is in.
 fn set_note_group_of(pid: Pid) -> crate::Result<()> {
-    let group = proc::note::group(pid)?;
-    if group == 0 {
-        return Err(ERR_PERM);
-    }
-    devcons::set_note_group(group);
+    devcons::set_note_group(proc::group_to_interrupt(pid)?);
     Ok(())
 }
 
@@ -423,7 +417,7 @@ pub(crate) mod tests {
         assert_eq!(dev::write(&user, 0, b"none"), Ok(4));
         assert_eq!((read(&user), read(&owner)), ("none".into(), "eve".into()));
         for file in [&user, &owner] {
-            assert_eq!(dev::write(file, 0, b"eve"), Err(ERR_PERM));
+            assert_eq!(dev::write(file, 0, b"eve"), Err(dev::ERR_PERM));
         }
         crate::proc::reset_for_test();
     }

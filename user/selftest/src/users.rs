@@ -7,6 +7,7 @@ use alloc::string::String;
 use libr9::{Error, File, Forked, ORDWR, OREAD, OWRITE, RFENVG, RFFDG, RFNAMEG, RFPROC};
 
 use super::harness::expect;
+use super::windows::wait_quietly;
 
 /// The error for a name that may not be taken.
 const ERR_PERM: &str = "permission denied";
@@ -69,6 +70,7 @@ pub fn check() {
         expect(own.is_some_and(|own| own.owner == "none"), "the status has another user");
     });
     check_names(&user);
+    check_processes(&user);
     expect(read("/dev/user") == owner, "a child changed its parent's user");
     libr9::println!("users: ok");
 }
@@ -116,6 +118,45 @@ fn check_names(user: &File) {
         for path in ["/srv/users", "/srv/shared", "#g/users"] {
             expect(libr9::path_remove(path).is_ok(), "the host's owner can't remove a name");
         }
+    }
+}
+
+/// A program that waits: only its user looks into it and ends it, for `none` in the same note group,
+/// and the host's owner.
+fn check_processes(user: &File) {
+    let look = |pid: u64, may: bool| {
+        for (name, mode) in [("ctl", ORDWR), ("mem", OREAD), ("fd", OREAD), ("note", OWRITE)] {
+            let opened = File::open(&format!("/proc/{pid}/{name}"), mode);
+            expect(opened.map_or_else(|err| !may && err == ERR_PERM, |_| may), name);
+        }
+        expect(!read(&format!("/proc/{pid}/status")).is_empty(), "no status");
+    };
+    let become_one = |name: &str| {
+        expect(user.write(name.as_bytes()).is_ok(), "the owner can't change");
+    };
+    for name in ["ann", "none"] {
+        let child = libr9::fork(RFPROC | OWN).unwrap_or_else(|err| libr9::fail("a child", err));
+        let Forked::Parent(pid) = child else {
+            become_one(name);
+            let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("a pid", err));
+            in_child(0, || look(own, false));
+            libr9::exec("/boot/bin/sleep", &["100"]);
+            libr9::exits("no sleep")
+        };
+        let runs = wait_quietly(|| read(&format!("/proc/{pid}/args")).ends_with("sleep 100"));
+        expect(runs, "sleep doesn't run");
+        look(pid, true);
+        in_child(OWN, || {
+            become_one("ann");
+            look(pid, name == "ann");
+        });
+        in_child(OWN, || {
+            become_one("none");
+            look(pid, false);
+        });
+        let kill =
+            File::open(&format!("/proc/{pid}/ctl"), OWRITE).and_then(|ctl| ctl.write(b"kill"));
+        expect(kill.is_ok() && libr9::wait().is_ok(), "the host's owner can't end it");
     }
 }
 

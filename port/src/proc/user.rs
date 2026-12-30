@@ -94,20 +94,30 @@ pub struct Maker {
 impl Maker {
     /// The running process, unless it is the host's owner's.
     pub fn caller() -> Option<Maker> {
-        with_table(|table| {
-            let proc = &table.procs[up().and_then(|me| table.slot_of(me))?];
-            let maker = Maker { user: proc.user, note_group: proc.note_group };
-            (proc.user != table.owner).then_some(maker)
-        })
+        with_table(|table| Maker::of(table, up().and_then(|me| table.slot_of(me))?))
+    }
+
+    /// The process in the slot `idx`, unless it is the host's owner's.
+    fn of(table: &Table, idx: usize) -> Option<Maker> {
+        let proc = &table.procs[idx];
+        let maker = Maker { user: proc.user, note_group: proc.note_group };
+        (proc.user != table.owner).then_some(maker)
+    }
+
+    /// Who has an owner's rights to look into and control the process in the slot `idx`, or `None`
+    /// for the host's owner alone.
+    pub(super) fn who_controls(table: &Table, idx: usize) -> Option<Maker> {
+        Maker::of(table, idx).filter(|_| !table.procs[idx].is_closed)
     }
 
     /// Whether the running process counts as the one that made it.
     pub fn is_caller(&self) -> bool {
-        let same = |other: Maker| {
-            other.user == self.user
-                && (self.user.as_str() != NOBODY || other.note_group == self.note_group)
-        };
-        Maker::caller().is_some_and(same)
+        Maker::caller().is_some_and(|caller| caller.is_same(self))
+    }
+
+    fn is_same(&self, other: &Maker) -> bool {
+        self.user == other.user
+            && (self.user.as_str() != NOBODY || self.note_group == other.note_group)
     }
 
     pub fn user(&self) -> User {
@@ -115,8 +125,40 @@ impl Maker {
     }
 }
 
-/// Have the running process belong to `user` from now on, in a new note group, and stop after an
-/// exec no more.  Only the host's owner may become another than [`NOBODY`].  A process that shares
+/// Who has an owner's rights to look into and control the process `pid`: its user, for [`NOBODY`]
+/// only in its note group.  `None` is the host's owner alone, who has those of a process that has
+/// changed its user until it runs another program, and of one that is gone.
+pub fn owner_of(pid: Pid) -> Option<Maker> {
+    with_table(|table| {
+        let idx = table.procs.iter().position(|proc| proc.is_live() && proc.pid == pid)?;
+        Maker::who_controls(table, idx)
+    })
+}
+
+/// The note group of the process `pid`, for the running one to have the interrupt key send its note
+/// there.  Fails with [`ERR_PERM`] for a kernel process, which is in none, and for one that the
+/// running process may not control and that isn't itself.
+pub fn group_to_interrupt(pid: Pid) -> crate::Result<usize> {
+    with_table(|table| {
+        let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
+        let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
+        let own = up().and_then(|me| table.slot_of(me));
+        let may = own.is_none_or(|own| own == idx || may_control(table, own, idx));
+        match table.procs[idx].note_group {
+            0 => Err(ERR_PERM),
+            group => may.then_some(group).ok_or(ERR_PERM),
+        }
+    })
+}
+
+/// Whether the process in the slot `sender` may control the one in the slot `idx`.
+pub(super) fn may_control(table: &Table, sender: usize, idx: usize) -> bool {
+    let Some(sender) = Maker::of(table, sender) else { return true };
+    Maker::who_controls(table, idx).is_some_and(|controls| controls.is_same(&sender))
+}
+
+/// Have the running process belong to `user` from now on, in a new note group, and forget what
+/// debuggers want of it.  Only the host's owner may become another than [`NOBODY`].  A process that shares
 /// its open files, its name space or its environment with another may not: what one of them opens,
 /// binds or sets would be the other's.
 pub fn become_user(user: User) -> crate::Result<()> {
@@ -137,8 +179,8 @@ pub fn become_user(user: User) -> crate::Result<()> {
         }
         let note_group = table.new_note_group();
         let proc = &mut table.procs[idx];
-        (proc.user, proc.note_group) = (user, note_group);
-        proc.stops.pass_execs();
+        (proc.user, proc.note_group, proc.is_closed) = (user, note_group, true);
+        stop::forget(table, idx);
         Ok(())
     })
 }
