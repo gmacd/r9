@@ -12,6 +12,7 @@ pub fn check() {
     check_dd();
     check_pairs();
     check_chmod();
+    check_diff();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -237,4 +238,61 @@ fn check_chmod() {
     misused("cal", "[-s 1..7] [month] [year]", &[&["0"], &["1", "2", "3"]]);
     leave("/tmp/chmod");
     libr9::println!("chmod, time and cal: ok");
+}
+
+/// `diff` of files, of standard input and of directories, its status, and a script that `ed` does.
+fn check_diff() {
+    enter("/tmp/diff");
+    make_dir("a");
+    make_dir("b");
+    let (old, new) = (b"1\n2\n3\n4\n", b"0\n1\n2\nx\n");
+    make_file("a/f", old, 0o644);
+    make_file("b/f", new, 0o644);
+    let gives = |args: &[&str], input: &[u8], output: &str, status: &str| {
+        let ran = capture("/boot/bin/diff", args, input);
+        if (ran.output.as_str(), ran.status.as_str()) != (output, status) {
+            libr9::println!("diff {args:?}: {:?} {:?} {:?}", ran.output, ran.errors, ran.status);
+            libr9::exits("selftest: diff did something else");
+        }
+    };
+    let plain = "0a1\n> 0\n3,4c4\n< 3\n< 4\n---\n> x\n";
+    gives(&["a/f", "b/f"], b"", plain, "some");
+    gives(&["a/f", "b"], b"", plain, "some");
+    gives(&["a", "b/f"], b"", plain, "some");
+    gives(&["-", "b/f"], old, plain, "some");
+    gives(&["-", "a/f"], old, "", "");
+    gives(&["-m", "a/f", "b/f"], b"", &format!("diff a/f b/f\n{plain}"), "some");
+    let script = capture("/boot/bin/diff", &["-e", "a/f", "b/f"], b"").output;
+    works("cp", &["a/f", "copy"]);
+    capture("/boot/bin/ed", &["-", "copy"], format!("{script}w\nq\n").as_bytes());
+    expect_file("copy", new, 0o644);
+
+    make_file("a/bin", b"\0a", 0o644);
+    make_file("b/bin", b"\0b", 0o644);
+    make_file("a/one", b"", 0o644);
+    make_file("b/two", b"", 0o644);
+    make_dir("a/mixed");
+    make_file("b/mixed", b"", 0o644);
+    for dir in ["a/sub", "b/sub"] {
+        make_dir(dir);
+        make_file(&format!("{dir}/g"), dir.as_bytes(), 0o644);
+    }
+    let start = "binary files a/bin b/bin differ\n";
+    let mixed = "a/mixed is a directory and b/mixed is not\n";
+    let sub = "diff a/sub/g b/sub/g\n1c1\n< a/sub\n---\n> b/sub\n";
+    let (one, two) = ("Only in a: one\n", "Only in b: two\n");
+    let common = "Common subdirectories: a/sub and b/sub\n";
+    let files = format!("{start}diff a/f b/f\n{plain}{mixed}{one}");
+    gives(&["a", "b"], b"", &format!("{files}{common}{two}"), "some");
+    gives(&["-r", "a", "b"], b"", &format!("{files}{sub}{two}"), "some");
+    gives(
+        &["a", "a"],
+        b"",
+        "Common subdirectories: a/mixed and a/mixed\nCommon subdirectories: a/sub and a/sub\n",
+        "",
+    );
+    gives(&["none", "a/f", "b/f"], b"", &format!("diff a/f b/f\n{plain}"), "error");
+    misused("diff", "[-abcefmnruw] file1 ... file2", &[&[], &["a"], &["-q", "a", "b"]]);
+    leave("/tmp/diff");
+    libr9::println!("diff: ok");
 }

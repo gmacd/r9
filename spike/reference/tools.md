@@ -151,3 +151,27 @@ above 12 is a year, and all its months are printed. The calendar is England's: `
 - **9f** (`cal.c`) A month is a line with three blanks, the name's first three letters and the year; the days of the week `S M Tu W Th F S`, each in 2 places, with a space between; and a line for each of 6 weeks, with nothing
   after the last day. A year has three months side by side, with three blanks between, each under its name, and the year alone above. Years up to 1752 are Julian.
 - **r9** `sept` is a month too, and a name may have capital letters. A year has no empty lines at its start and end, and a month none after its last week. The date is GMT, as `date` has it. `-s` is taken from 9front.
+
+## diff
+
+`diff [-abcefmnrw] file1 ... file2`: which lines have to change to make `file2` from `file1`. For what the page leaves open Plan 9's and 9front's `sys/src/cmd/diff` were read on 2026-12-30.
+
+- If one of the two is a directory, the file in it that has the other's last name is taken. Of two directories the files of the same name are compared, text as text and others as by `cmp`;
+  `-r` goes into directories that both have. With more than two names each is compared with the last.
+- A change is a line `n1an3,n4`, `n1,n2dn3` or `n1,n2cn3,n4`, where a range of one line is one number. For `a`, `n1` is the line after which the new ones come, and for `d`, `n3` the
+  same in the second file. Then come the lines of the first file after `< `, and those of the second after `> `.
+- `-m`, or more than one pair: before the first change of a pair is a line `diff file1 file2`.
+- `-b`: blanks (spaces and tabs) at the end don't count, and other runs of blanks are equal. `-w`: no white space counts.
+- `-n`: `file1:n1,n2 c file2:n3,n4`. `-e`: a script for `ed` that makes the second file of the first. `-f`: a similar one in the opposite order, not for `ed`.
+- `-c`: three lines of context around each change, with changes joined whose contexts overlap, and `- ` and `+ ` before the lines. `-a`: the whole file as context.
+- `-u`, from 9front's page: `--- file1` and `+++ file2`, then for each group `@@ -line,len +line,len @@` and the lines with ` `, `-` or `+` directly before them.
+- It finds a smallest set of changes, but for rare cases. The status is empty without differences, else `some`, and `error` for trouble.
+- Not mended, says the page: a line of only `.` spoils a script of `-e` or `-f`.
+- **From the sources**: between `<` and `>` lines of a `c` is a line `---`. `-e` prints the last change first, `n1,n2c` and the new lines and then `.`; `-f` prints `cn1 n2`. With `-c` a group starts with
+  `file1:n1,n2 - file2:n3,n4`, and lines of context have two blanks. The line of `-m` has the letter of the form, `diff -c file1 file2`. In directories: `Only in dir: name`, in the default form and with `-n` only, and `Common subdirectories: a and b`
+  without `-r`. Names are in the order of their bytes. Files that aren't text and differ: `binary files a b differ`. `-` is standard input. Of several forms the last one counts. A last line without a newline is as one with it.
+- **r9** A file is text if its first 8192 bytes have no zero byte and none that is no part of a rune. Several names may be compared with a last one that is no
+  directory, as the page has it. After an error the other pairs are still compared, and the status is `error`. The changes are found by the algorithm
+  of E. Myers, "An O(ND) Difference Algorithm and Its Variations", 1986, and are always a smallest set.
+- **r9** A file that only one directory has is a difference for the status, in every form. Where one directory has a file and the other a directory of that name the line is
+  `dir is a directory and file is not`; Plan 9 looks in the directory for a file of that name.

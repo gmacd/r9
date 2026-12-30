@@ -8,7 +8,7 @@ use alloc::{format, vec};
 use command::{Date, Error, OwnedStat};
 use ninep::Stat;
 
-use crate::{cal, chmod, comm, dd, dump, join, split, strings, sum, tail, tr, usage};
+use crate::{cal, chmod, comm, dd, diff, dump, join, split, strings, sum, tail, tr, usage};
 
 /// The lengths of the blocks that input is given in.
 const STEPS: [usize; 6] = [1, 2, 3, 5, 16, 100_000];
@@ -814,5 +814,148 @@ fn chmod_changes_the_bits_asked_for() {
     }
     for wrong in ["", "8", "1000", "77777777777777", "u", "x+r", "+z", "u+r,g+w", "+r-w", "é"] {
         assert_eq!(chmod::Change::parse(wrong), None, "{wrong}");
+    }
+}
+
+/// The output of `diff` with the flags of `line` for two texts.
+fn diff_of(line: &str, old: &str, new: &str) -> String {
+    let line = format!("{line} a b");
+    let (options, names) = diff::Options::parse(words(&line).into_iter()).expect("it is right");
+    let [old, new] = [old, new].map(|text| diff::lines(text.as_bytes()).expect("memory"));
+    let changes = diff::changes(&old, &new, options.blanks).expect("memory");
+    let printer =
+        diff::Printer { names: [names[0], names[1]], old: &old, new: &new, changes: &changes };
+    let mut out = Vec::new();
+    printer.print(options.form, &mut |bytes| out.extend(bytes));
+    text(&out)
+}
+
+#[test]
+fn diff_prints_each_kind_of_change() {
+    let (old, new) = ("1\n2\n3\n4\n5\n6\n", "0\n1\n2\nx\ny\n5\n");
+    for (flags, output) in [
+        ("", "0a1\n> 0\n3,4c4,5\n< 3\n< 4\n---\n> x\n> y\n6d6\n< 6\n"),
+        ("-n", "a:0 a b:1\n> 0\na:3,4 c b:4,5\n< 3\n< 4\n---\n> x\n> y\na:6 d b:6\n< 6\n"),
+        ("-e", "6d\n3,4c\nx\ny\n.\n0a\n0\n.\n"),
+        ("-f", "a0\n0\n.\nc3 4\nx\ny\n.\nd6\n"),
+        ("-c", "a:1,6 - b:1,6\n+ 0\n  1\n  2\n- 3\n- 4\n+ x\n+ y\n  5\n- 6\n"),
+        ("-u", "--- a\n+++ b\n@@ -1,6 +1,6 @@\n+0\n 1\n 2\n-3\n-4\n+x\n+y\n 5\n-6\n"),
+    ] {
+        assert_eq!(diff_of(flags, old, new), output, "{flags}");
+        assert_eq!(diff_of(flags, old, old), "", "{flags}");
+    }
+    assert_eq!(diff_of("", "", "a\nb"), "0a1,2\n> a\n> b\n");
+    assert_eq!(diff_of("", "a\n", ""), "1d0\n< a\n");
+    assert_eq!(diff_of("-u", "", "a\n"), "--- a\n+++ b\n@@ -0,0 +1,1 @@\n+a\n");
+    assert_eq!(diff_of("", "a\n", "a"), "");
+    assert_eq!(diff_of("", "a\n", "a\n\n"), "1a2\n> \n");
+}
+
+#[test]
+fn diff_joins_changes_whose_contexts_overlap() {
+    let numbers = |changed: &[usize]| -> String {
+        (1..=30)
+            .map(|n| if changed.contains(&n) { "x\n".into() } else { format!("{n}\n") })
+            .collect()
+    };
+    let old = numbers(&[]);
+    let headers = |flags, changed: &[usize]| -> Vec<String> {
+        let out = diff_of(flags, &old, &numbers(changed));
+        out.lines().filter(|line| line.starts_with("a:")).map(String::from).collect()
+    };
+    assert_eq!(headers("-c", &[10]), ["a:7,13 - b:7,13"]);
+    assert_eq!(headers("-c", &[10, 16]), ["a:7,19 - b:7,19"]);
+    assert_eq!(headers("-c", &[10, 17]), ["a:7,13 - b:7,13", "a:14,20 - b:14,20"]);
+    assert_eq!(headers("-c", &[1, 30]), ["a:1,4 - b:1,4", "a:27,30 - b:27,30"]);
+    assert_eq!(headers("-a", &[1, 30]), ["a:1,30 - b:1,30"]);
+    assert_eq!(diff_of("-a", &old, &numbers(&[2])).lines().count(), 32);
+}
+
+#[test]
+fn diff_can_pass_over_white_space() {
+    let same = |flags, old, new| diff_of(flags, old, new).is_empty();
+    for (old, new, is_squeezed, is_ignored) in [
+        ("a b", "a \t b", true, true),
+        ("a ", "a", true, true),
+        (" a", "a", false, true),
+        (" a", "\t\ta", true, true),
+        ("ab", "a b", false, true),
+        ("  \n", "\n", true, true),
+        ("a\r", "a", false, true),
+        ("a", "b", false, false),
+    ] {
+        assert!(!same("", old, new));
+        assert_eq!(same("-b", old, new), is_squeezed, "{old:?} {new:?}");
+        assert_eq!(same("-w", old, new), is_ignored, "{old:?} {new:?}");
+        assert_eq!(same("-wb", old, new), is_ignored, "{old:?} {new:?}");
+    }
+    assert_eq!(diff_of("-cb", "a  1\nb\n", "a 1\nc\n"), "a:1,2 - b:1,2\n  a  1\n- b\n+ c\n");
+}
+
+/// The length of the longest text that both have in common, by the table of all pairs.
+fn common(old: &[&[u8]], new: &[&[u8]]) -> usize {
+    let mut row = vec![0; new.len() + 1];
+    for a in old {
+        let mut corner = 0;
+        for (at, b) in new.iter().enumerate() {
+            let next = if a == b { corner + 1 } else { row[at + 1].max(row[at]) };
+            corner = core::mem::replace(&mut row[at + 1], next);
+        }
+    }
+    row[new.len()]
+}
+
+#[test]
+fn diff_finds_the_fewest_changes_and_they_are_right() {
+    let mut seed = 7u32;
+    let mut random = |below: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % below
+    };
+    for round in 0..30_000 {
+        let letters = 1 + random(6);
+        let most = if round % 100 == 0 { 120 } else { 12 };
+        let mut file =
+            || -> String { (0..random(most)).map(|_| format!("{}\n", random(letters))).collect() };
+        let (old, new) = (file(), file());
+        let [a, b] = [&old, &new].map(|text| diff::lines(text.as_bytes()).expect("memory"));
+        let changes = diff::changes(&a, &b, diff::Blanks::Kept).expect("memory");
+        let (mut made, mut at) = (Vec::<&[u8]>::new(), 0);
+        for change in &changes {
+            assert!(!change.old.is_empty() || !change.new.is_empty());
+            assert!(at == 0 || change.old.start > at, "two changes touch");
+            made.extend(&a[at..change.old.start]);
+            assert_eq!(made.len(), change.new.start);
+            made.extend(&b[change.new.clone()]);
+            at = change.old.end;
+        }
+        made.extend(&a[at..]);
+        assert_eq!(made, b, "{old:?} {new:?}");
+        let count: usize = changes.iter().map(|change| change.old.len() + change.new.len()).sum();
+        assert_eq!(count, a.len() + b.len() - 2 * common(&a, &b), "{old:?} {new:?}");
+    }
+}
+
+#[test]
+fn diff_knows_text() {
+    assert!(diff::is_text(b"") && diff::is_text("é\n\x07".as_bytes()));
+    assert!(!diff::is_text(b"a\0") && !diff::is_text(b"\xff") && !diff::is_text(b"a\xc3"));
+    let long = [&[b'a'; 8191][..], "é".as_bytes(), b"\0"].concat();
+    assert!(diff::is_text(&long));
+}
+
+#[test]
+fn diff_reads_its_command_line() {
+    let parse = |line| diff::Options::parse(words(line).into_iter());
+    let (options, files) = parse("-rm -cu - x").expect("it is right");
+    assert!(options.is_recursive && options.has_header);
+    assert_eq!((options.form, files), (diff::Form::Unified, vec!["-", "x"]));
+    assert_eq!(options.header(["a", "b"]), "diff -u a b\n");
+    let (options, _) = parse("a b c").expect("it is right");
+    assert!(options.has_header);
+    assert_eq!(options.header(["a", "b"]), "diff a b\n");
+    assert!(!parse("a b").expect("it is right").0.has_header);
+    for line in ["", "a", "-x a b", "-h a b"] {
+        assert_eq!(parse(line), None, "{line}");
     }
 }

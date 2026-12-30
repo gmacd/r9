@@ -120,6 +120,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "diff"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "diskfs"
 version = "0.1.0"
 dependencies = [

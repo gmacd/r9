@@ -12,6 +12,7 @@ pub mod cal;
 pub mod chmod;
 pub mod comm;
 pub mod dd;
+pub mod diff;
 pub mod dump;
 pub mod join;
 mod runes;
@@ -33,7 +34,7 @@ use command::{ERR_NOMEM, Error};
 pub type NextLine<'a> = dyn FnMut(&mut Vec<u8>) -> bool + 'a;
 
 /// Add `bytes` to `buffer`, or fail when there is no memory.
-fn append(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+pub fn append(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
     buffer.try_reserve(bytes.len()).map_err(|_| ERR_NOMEM)?;
     buffer.extend_from_slice(bytes);
     Ok(())
