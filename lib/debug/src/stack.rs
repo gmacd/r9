@@ -3,7 +3,7 @@
 use core::fmt::{self, Write};
 
 use crate::elf::CALL_LEN;
-use crate::{Chain, Crash, Names};
+use crate::{Chain, Crash, Function, Names};
 
 /// The most bytes that are printed of a name.
 const NAME_MAX: usize = 256;
@@ -99,20 +99,34 @@ impl<'a, W: Write + ?Sized, F: FnMut(u64) -> bool> Lines<'a, W, F> {
 
     /// Write the line of `address`, by the name of the function that has `known`.
     fn line(&mut self, address: u64, known: Option<u64>, note: &str) -> fmt::Result {
-        match known.and_then(|known| self.names?.find(known)) {
-            Some(function) => {
-                let name = &function.name[..function.name.floor_char_boundary(NAME_MAX)];
-                let cut = if name.len() < function.name.len() { "..." } else { "" };
-                let offset = address - function.start;
-                writeln!(self.out, "    {}{cut}+{offset:#x}{note}", Clean(name))
-            }
-            None => writeln!(self.out, "    {address:#x}{note}"),
-        }
+        let function = known.and_then(|known| self.names?.find(known));
+        writeln!(self.out, "    {}{note}", Place { address, function })
+    }
+}
+
+/// An address, written as the name of its function and how far into that it is, if that is known.
+pub(crate) struct Place<'a> {
+    address: u64,
+    function: Option<Function<'a>>,
+}
+
+impl<'a> Place<'a> {
+    pub(crate) fn new(names: Option<&Names<'a>>, address: u64) -> Self {
+        Place { address, function: names.and_then(|names| names.find(address)) }
+    }
+}
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(function) = self.function else { return write!(f, "{:#x}", self.address) };
+        let name = &function.name[..function.name.floor_char_boundary(NAME_MAX)];
+        let cut = if name.len() < function.name.len() { "..." } else { "" };
+        write!(f, "{}{cut}+{:#x}", Clean(name), self.address - function.start)
     }
 }
 
 /// A text without its control characters, each of which is written as `?`.
-struct Clean<'a>(&'a str);
+pub(crate) struct Clean<'a>(pub(crate) &'a str);
 
 impl fmt::Display for Clean<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -121,4 +135,4 @@ impl fmt::Display for Clean<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

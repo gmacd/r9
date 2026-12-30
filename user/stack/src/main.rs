@@ -16,7 +16,7 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use core::fmt;
 
-use debug::{Code, Crash, Identity, Names, names_range, records, write_stack};
+use debug::{Code, Crash, Identity, Names, read_names, records, write_stack};
 use libr9::{Error, File, Output, OwnedStat};
 
 /// The file of the crashes.
@@ -27,9 +27,6 @@ const CRASHES_MAX: usize = 64 << 10;
 
 /// How often it is read, as long as crashes come meanwhile that shift the text.
 const TRIES: usize = 8;
-
-/// The bytes of a table of names that are read at once.
-const PIECE: usize = 64 << 10;
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -147,19 +144,7 @@ impl Program {
         let file = File::open(path, libr9::OREAD).map_err(Failure)?;
         check(file.stat())?;
         let read = |at, buf: &mut [u8]| read_all(&file, at, buf);
-        let (code, range) = (Code::find(read)?, names_range(read)?);
-        let mut names = Vec::new();
-        let mut at = range.start;
-        while at < range.end {
-            let len = usize::try_from(range.end - at).map_or(PIECE, |rest| rest.min(PIECE));
-            names.try_reserve(len).map_err(|_| Failure(libr9::ERR_NOMEM.into()))?;
-            let done = names.len();
-            names.resize(done + len, 0);
-            if fill(&file, at, &mut names[done..]).map_err(Failure)? < len {
-                return Err(debug::Error::BadNames.into());
-            }
-            at += len as u64;
-        }
+        let (code, names) = (Code::find(read)?, read_names(read)?);
         check(file.stat())?;
         Ok(Program { file, code, names })
     }

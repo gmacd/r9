@@ -36,6 +36,7 @@
 
 extern crate alloc;
 
+mod breaks;
 mod broken;
 mod commands;
 mod cons;
@@ -57,6 +58,7 @@ mod segments;
 mod shares;
 mod shell;
 mod stacks;
+mod steps;
 mod stops;
 mod texts;
 mod times;
@@ -183,10 +185,11 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 62] = [
+const BOOT_PROGRAMS: [&str; 67] = [
     "acme",
     "awk",
     "basename",
+    "bc",
     "bind",
     "cal",
     "cat",
@@ -196,6 +199,7 @@ const BOOT_PROGRAMS: [&str; 62] = [
     "comm",
     "cp",
     "date",
+    "db",
     "dd",
     "diff",
     "diskfs",
@@ -204,6 +208,8 @@ const BOOT_PROGRAMS: [&str; 62] = [
     "ed",
     "fbflip",
     "fbtext",
+    "file",
+    "fmt",
     "grep",
     "init",
     "join",
@@ -215,6 +221,7 @@ const BOOT_PROGRAMS: [&str; 62] = [
     "mkdir",
     "mount",
     "mv",
+    "ns",
     "pbd",
     "prep",
     "ps",
@@ -295,6 +302,7 @@ extern "C" fn main() {
             shares::check();
             inspect::stress();
             stops::stress();
+            breaks::stress();
             broken::stress();
             return;
         }
@@ -399,6 +407,8 @@ fn check_all() {
     texts::check();
     inspect::check();
     stops::check();
+    breaks::check();
+    steps::check();
     broken::check();
     vectors::check();
     check_namespace();

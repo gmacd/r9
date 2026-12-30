@@ -97,13 +97,37 @@ pub struct FpState([u64; FP_WORDS]);
 
 /// The words of an [`FpState`]: 32 vector registers of 16 bytes, the control register
 /// and the status register.
-const FP_WORDS: usize = 66;
+pub const FP_WORDS: usize = 66;
+
+/// Which words a debugger finds the status and the control register in.
+const STATUS: usize = FP_WORDS - 2;
+const CONTROL: usize = FP_WORDS - 1;
 
 impl FpState {
     /// What a program starts with: every register zero, which rounds to the nearest
     /// and traps nothing.
     pub const fn new() -> FpState {
         FpState([0; FP_WORDS])
+    }
+
+    /// The word `i` of the vector registers, each with its lower word first, then the status
+    /// register and then the control register.
+    pub fn word(&self, i: usize) -> u64 {
+        self.0[FpState::place(i)]
+    }
+
+    /// The state with such [`word`](FpState::word)s.
+    pub fn from_words(words: &[u64; FP_WORDS]) -> FpState {
+        FpState(core::array::from_fn(|i| words[FpState::place(i)]))
+    }
+
+    /// Where the word `i` is, since the machine keeps the control register before the status.
+    const fn place(i: usize) -> usize {
+        match i {
+            STATUS => STATUS + 1,
+            CONTROL => STATUS,
+            _ => i,
+        }
     }
 }
 
@@ -183,6 +207,7 @@ unsafe extern "Rust" {
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
     fn arch_aspace_copy_out(aspace: usize, addr: usize, dst: *mut u8, len: usize) -> bool;
+    fn arch_aspace_write(aspace: usize, addr: usize, src: *const u8, len: usize) -> Owned;
     fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
     fn arch_own_page(addr: usize) -> Owned;
     fn arch_aspace_free(aspace: usize);
@@ -195,6 +220,9 @@ unsafe extern "Rust" {
     fn arch_enter_user_state(handle: usize);
     fn arch_user_sp(frame: usize) -> usize;
     fn arch_user_registers(stack: usize, registers: *mut UserRegisters);
+    fn arch_set_user_registers(stack: usize, registers: *const UserRegisters);
+    fn arch_set_user_step(stack: usize);
+    fn arch_step_user();
     fn arch_user_links(context: *const UserContext) -> Links;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
@@ -518,6 +546,12 @@ unsafe fn arch_aspace_copy_out(aspace: usize, addr: usize, dst: *mut u8, len: us
 }
 
 #[cfg(test)]
+unsafe fn arch_aspace_write(aspace: usize, addr: usize, src: *const u8, len: usize) -> Owned {
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    crate::testspace::write(aspace, addr, unsafe { core::slice::from_raw_parts(src, len) })
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked {
     let status = splhi();
     let forked = crate::testspace::fork_pages(from, to, at);
@@ -612,7 +646,51 @@ unsafe fn arch_user_sp(frame: usize) -> usize {
 #[cfg(test)]
 unsafe fn arch_user_registers(stack: usize, registers: *mut UserRegisters) {
     // SAFETY: the caller's array is writable.
-    unsafe { registers.write(core::array::from_fn(|i| (stack << 8 | i) as u64)) };
+    unsafe { registers.write(test_registers(stack)) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The registers that were set, by the stack.
+    static TEST_REGISTERS: core::cell::RefCell<std::collections::BTreeMap<usize, UserRegisters>> =
+        const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+#[cfg(test)]
+fn test_registers(stack: usize) -> UserRegisters {
+    let set = TEST_REGISTERS.with_borrow(|all| all.get(&stack).copied());
+    set.unwrap_or(core::array::from_fn(|i| (stack << 8 | i) as u64))
+}
+
+#[cfg(test)]
+unsafe fn arch_set_user_registers(stack: usize, registers: *const UserRegisters) {
+    // SAFETY: the caller's array is readable.
+    TEST_REGISTERS.with_borrow_mut(|all| all.insert(stack, unsafe { *registers }));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The stacks whose programs are to do one instruction, and how many returns were to trap.
+    static TEST_STEPS: core::cell::RefCell<(std::vec::Vec<usize>, usize)> =
+        const { core::cell::RefCell::new((std::vec::Vec::new(), 0)) };
+}
+
+#[cfg(test)]
+unsafe fn arch_set_user_step(stack: usize) {
+    TEST_STEPS.with_borrow_mut(|steps| steps.0.push(stack));
+}
+
+#[cfg(test)]
+unsafe fn arch_step_user() {
+    TEST_STEPS.with_borrow_mut(|steps| steps.1 += 1);
+}
+
+/// How often this thread set a program to do one instruction, and how many returns were to trap,
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_test_steps() -> (usize, usize) {
+    let (stacks, returns) = TEST_STEPS.take();
+    (stacks.len(), returns)
 }
 
 #[cfg(test)]
@@ -903,6 +981,15 @@ pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
     unsafe { arch_aspace_copy_out(aspace.0, addr, dst.as_mut_ptr(), dst.len()) }
 }
 
+/// Write `src` at the user address `addr` of `aspace`, all in one page, for a debugger.  The page
+/// is the space's own first, as [`own_page`] says, and so is one of text, which no other space sees
+/// the change of.  The space is one that no process runs in meanwhile, on any CPU, and
+/// this leaves loaded what was.  Interrupts are masked for as long as it takes.
+pub fn aspace_write(aspace: AddrSpace, addr: usize, src: &[u8]) -> Owned {
+    // SAFETY: as for `aspace_copy_in`.
+    unsafe { arch_aspace_write(aspace.0, addr, src.as_ptr(), src.len()) }
+}
+
 /// Map the next pages of `from`, from the address `at` up, in `to` too, which has none
 /// there, but for those of [`aspace_share`].  Those that `from` may write are copied when
 /// either space first writes them, as [`own_page`] says, so each space sees only what it
@@ -1051,6 +1138,29 @@ pub fn user_registers(stack: KStackHandle) -> UserRegisters {
     registers
 }
 
+/// Have the program of the process with the kernel stack `stack` go on with `registers`, of whose
+/// last only the flags that a comparison sets are taken.  The process is as for
+/// [`user_registers`], and about to return to its program.
+pub fn set_user_registers(stack: KStackHandle, registers: &UserRegisters) {
+    // SAFETY: as for `user_registers`.
+    unsafe { arch_set_user_registers(stack.0, registers) };
+}
+
+/// Have the program of the process with the kernel stack `stack` do one instruction when it goes
+/// on, if [`step_user`] is called before each return to it.  The process is as for
+/// [`set_user_registers`].
+pub fn set_user_step(stack: KStackHandle) {
+    // SAFETY: as for `user_registers`.
+    unsafe { arch_set_user_step(stack.0) };
+}
+
+/// Have the return to user mode that comes next trap after one instruction, or at once when the
+/// program has done the one that [`set_user_step`] allowed.  Interrupts are masked and stay so.
+pub fn step_user() {
+    // SAFETY: the next entry from user mode ends it, and the kernel itself is never stepped.
+    unsafe { arch_step_user() };
+}
+
 /// Where the program is that the machine's handle `frame` belongs to.
 pub fn user_links(frame: usize) -> Links {
     // SAFETY: as for `user_sp`, and a frame is laid out as a context.
@@ -1077,4 +1187,18 @@ pub fn note_enter(frame: usize, kept: &mut UserContext, handler: usize, sp: usiz
 pub fn note_leave(frame: usize, kept: &UserContext) -> u64 {
     // SAFETY: as for `note_enter`.
     unsafe { arch_note_leave(frame, kept) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A debugger has the status register before the control register, and the machine after it.
+    #[test]
+    fn a_debugger_has_the_status_first() {
+        let words = core::array::from_fn(|i| i as u64);
+        let state = FpState::from_words(&words);
+        assert_eq!((state.0[..64] == words[..64], &state.0[64..]), (true, &[65, 64][..]));
+        assert!((0..FP_WORDS).all(|i| state.word(i) == words[i]));
+    }
 }

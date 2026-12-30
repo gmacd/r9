@@ -202,7 +202,16 @@ Cortex-A76 manual, r3p1 (.../static/602fa9141e2cbd4091013c48), and AAPCS64 6.4.6
   this was Arm's file as kept at kib.kiev.ua/x86docs/ARM/XML/2026-09/SysReg_xml_A_profile_2026-03_96-2026-03_rel/xhtml/AArch64-esr_el1.html.
 - **Step**: set MDSCR_EL1.SS and SPSR_EL1.SS, and `eret`: one instruction runs, and then EL1 is entered. It needs the OS lock
   clear. The A76 sets that lock at a cold reset (C1.3.2), and nothing in r9 touches it or MDSCR_EL1. The class of the exception from user mode is
-  0x32 (9front's list of classes; 9front itself never steps by hardware). SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (**search**).
+  0x32 (9front's list of classes; 9front itself never steps by hardware). SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (read in Arm's register descriptions of 2026-03, as above).
+- **What a step does**, read in the Arm ARM, DDI 0487 issue C.a, D2.12 (www.cs.princeton.edu/courses/archive/spr19/cos217/reading/ArmArchitectureReferenceManual.pdf, Arm's text as kept for a course;
+  a later issue could not be fetched):
+  - An `eret` takes SS from SPSR_EL1 only if MDSCR_EL1.SS is 1 by then, the OS lock is clear, and debug exceptions go to EL1. Else it is 0 (D2.12.4). MDSCR_EL1 must be followed by an `isb` for that (D2.12.10).
+  - With SS 1, the instruction runs, and then comes the step exception. With SS 0 the step exception comes at once, and no instruction runs (D2.12.7).
+  - **The saved SPSR_EL1.SS tells whether the instruction was done** (table D2-25): 1 for an interrupt that came before it and for a fault of its own, whose return address is the instruction; 0 after an `svc`. An interrupt after it finds SS 0 already.
+    So the frame can go back as it is, whatever came first.
+  - The step exception comes before all other synchronous ones. Against an interrupt that is pending no order is defined. ELR is the instruction that has not run. The class is 0x32; ISS bit 24 says that bit 6 is valid, and bit 6 that the instruction was a load-exclusive.
+  - The monitors are cleared by each step, so the store-exclusive after a stepped load-exclusive fails.
+  - A cold reset sets the OS lock (D1.9).
 - An exception between a load-exclusive and its store-exclusive makes the store fail, so **a stepped atomic loop never ends**.
   GDB steps over the whole sequence instead (**search**: sourceware.org/ml/gdb-patches/2014-03/msg00624.html).
 - **Hardware**: the A76 has six breakpoints and four watchpoints (C1.2.2). They are registers of a CPU, so they must move with the process.
@@ -366,7 +375,7 @@ a wrong address can pass for a right one. `perhaps` is left out when x30 leads i
 
 A message in the wrong state fails with `process not stopped`. A wait can be interrupted by a note, as any sleep. While somebody waits for a
 stop, a note stops the process before it is delivered, as Plan 9's manual has it for all waits (its kernel does it for `startstop` only); `start` then delivers it. A system call never
-stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted wait leaves the stop pending. If the debugger dies, the process stays
+stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted `stop` leaves the stop pending, and an interrupted `startstop` asks for one, so that a program with breakpoints doesn't run on alone. If the debugger dies, the process stays
 Stopped, and a `start` from the shell frees it.
 
 What that leaves open, settled for T6:
@@ -434,6 +443,33 @@ What this means:
 - The debugger must not step into a load-exclusive loop: it puts a breakpoint after the store-exclusive and runs to it.
 - Hardware breakpoints and watchpoints: not in M17's first round. A `watchpt` file like 9front's can come later; until then there is no such file, rather than one that does nothing.
 
+What that leaves open, settled for T8:
+
+- **Which state.** All writes need Stopped, else `process not stopped`, also for a process asleep in a call: its call may be reading the memory or about to set x0. A Broken one isn't written either, since it never runs again.
+- **`regs`** takes exactly 272 bytes at offset 0, else `bad argument`. All words are taken as they are, but for pstate, of which N, Z, C and V are taken and the rest stays. So what was read can be written back. A pc or sp
+  that is no use gives a fault of the program, not of the kernel.
+- **`fpregs`** is read as `regs` is, of any process that is still, and written whole. The kernel saves these registers at each switch, so they are in the process's slot.
+- **`mem`.** Each page is written in one hold. A write ends early where a read does, and says how much it wrote. The memory of a device gives `bad address`, a page that is never written and isn't text `permission denied`. Shared memory is written for all who have it.
+  When no page is left for a copy, the Broken ones are ended and the write is tried again, as for a program's own write.
+- **A text page** is copied at the first write to it. The copy belongs to the space, so it goes with it, and a second write finds it. A fork leaves it out and maps the shared text, as it does today. An exec replaces the space. Each write to it cleans the
+  data cache and drops the instruction caches of all CPUs, as a load does.
+- **A `brk`** also stops a process that has a stop pending, when the one that asked was interrupted. The reason is `breakpoint` then, and the pending stop is used up. The pc is at the `brk`: with `start` alone the process hits it again.
+- **The panic's `brk`** never stops: it is an end that the program chose, and it leaves a record.
+- **For T9:** a process that is asleep in a call can't be written, so `db` can set a breakpoint in it only when the call has returned. `db` keeps those that are wanted and writes them at the next stop, and says so.
+
+Settled for T9, with what the Arm ARM says (section 5):
+
+- **`step`** is `startstop` for one instruction, with the same waiter and the same errors. The reason is `step` when the instruction was done. When a note is due, it stops with `note`. Nothing was run then, unless the note came in the call that is stepped or right after the instruction, which the pc tells. The next `step` delivers the note and stops at the first instruction of the handler.
+- **A system call** under `step` runs whole, and the process stops after it. If it sleeps, `step` waits for as long, as `startstop` does. An interrupt of the wait asks for a stop. An `exec` stops before the first instruction of the new program; a fork's child doesn't step.
+- **An interrupt** may come before the instruction or after it. `step` sets SS in the frame once, and nobody else touches it: each way out goes on where the last one was cut off. The slot has a mark that a step is under way, until the step exception, an `svc` that is done, or another stop.
+- **`MDSCR_EL1` belongs to a CPU**, so it is set for each way out of a process that has the mark, with an `isb` before the `eret`, and cleared at its next entry, before anything else can be scheduled. Interrupts are masked between.
+- **At the start** each CPU clears its OS lock and, where it comes from EL2, has debug exceptions go to EL1 (MDCR_EL2.TDE 0), whose value after a reset may be anything.
+- **`db`** is a user of `/proc` only. `db <pid>` stops a process and takes it; `db <program> [arguments]` starts one with `hang`. Commands come from the standard input a line at a time, so a script can drive it. An address is a number in hex, a name, or a name `+` a number.
+- **Its breakpoints** are in the program only while it runs: they are taken out at each stop, so `mem` and `stack` show the real instructions, and a `db` that is killed at its prompt leaves none behind.
+  `cont` from a breakpoint steps once with none in, then puts all in and goes on. `quit` takes them out and starts the process.
+  They can't be taken out of a process that is asleep in a call when the wait is interrupted. Then `mem` shows the instructions in their place, and the next `cont`, `step` or `quit` waits for the call. One whose instruction isn't as it was, as after an exec, is left alone.
+- **An atomic on the way.** Before a `step`, `db` looks at the instruction. At a load-exclusive it looks for the store-exclusive in the next 16 instructions, puts a breakpoint behind it and behind each branch that leaves the sequence, and runs to one of them. If it finds none, it says so and doesn't step.
+
 ### Names
 
 - Made by `xtask` on the host from the unstripped ELF: demangled, sorted by address, each with a 4-byte offset. Later the line table follows.
@@ -487,8 +523,7 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 
 ## 10. Not verified
 
-- Everything marked above. The Arm facts marked so must be read in the Arm ARM (DDI 0487) before T9: what
-  an `eret` does with SPSR.SS when an interrupt comes first.
+- Everything marked above.
 - Why 9front made its changes: neither its manuals nor the files read say so.
 - That the kernel's kept context of a note can be walked as T3 now says: seen in the comments of `note.rs`, not tried.
 - Whether the Pi's firmware leaves the OS lock set, and whether QEMU models it. T9 clears it in any case.

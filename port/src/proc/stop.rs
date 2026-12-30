@@ -5,6 +5,11 @@
 //! the top of its kernel stack.  It stops there for one of these reasons, in this order, and a
 //! kill goes before them all:
 //!
+//! - It came to a breakpoint, and somebody waits for a stop or has asked for one that has not come,
+//!   which this one uses up.  Without either a breakpoint is a fault.
+//! - It was to go on for one instruction, which is done.  That is so too when a call or an exec has
+//!   returned, or a note's handler is entered, and the next instruction is another program's or the
+//!   handler's.
 //! - [`stop`] asked for it.  The stop uses that up.
 //! - It [hangs](set_hang) after an exec, and the program it is about to enter is new.
 //! - A note is due and somebody waits for a stop.  The note is delivered once the process is
@@ -19,7 +24,9 @@
 //! One process at a time waits for another, whose slot has its pid.  What becomes of the wait is
 //! put into the slot of the one that waits, in the hold of the table lock in which it happens: the
 //! process is still, it has ended, or somebody has started it.  So the wait does not depend on what
-//! the process does after that.  A wait that is interrupted leaves what was asked for as it is.
+//! the process does after that.  A wait that is interrupted leaves what was asked for as it is, and
+//! the process that it had started is to stop, so that it does not come to a breakpoint which
+//! nobody waits for.
 
 use super::note::Note;
 use super::*;
@@ -35,6 +42,8 @@ pub const ERR_IN_USE: &str = "in use";
 /// Why a process is stopped.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Why {
+    Breakpoint,
+    Step,
     Asked,
     Exec,
     Note,
@@ -45,6 +54,10 @@ enum Why {
 pub(super) struct Stops {
     /// Whether it is to stop at its next way to user mode.
     is_asked: bool,
+    /// Whether it is to stop for a breakpoint that it has come to or for its step, which is done.
+    trapped: Option<Why>,
+    /// Whether it goes on for one instruction only, until it stops for whatever reason.
+    pub(super) steps: bool,
     /// Whether it stops after each exec.
     hangs: bool,
     /// Why it stopped last.
@@ -60,11 +73,13 @@ pub(super) struct Stops {
 impl Stops {
     /// Forget that the process is to stop.
     pub(super) fn take_back(&mut self) {
-        self.is_asked = false;
+        (self.is_asked, self.steps) = (false, false);
     }
 
     pub(super) const NONE: Stops = Stops {
         is_asked: false,
+        trapped: None,
+        steps: false,
         hangs: false,
         why: Why::Asked,
         passes_note: false,
@@ -83,6 +98,8 @@ impl Stops {
 pub enum Reason {
     /// It was asked to stop and has not yet.
     Pending,
+    Breakpoint,
+    Step,
     Asked,
     Exec,
     Note(Note),
@@ -95,7 +112,10 @@ pub enum Reason {
 pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
     let is_note_due = proc.notes.as_ref().is_some_and(|notes| notes.is_due());
     let stops = &mut proc.stops;
-    stops.why = if core::mem::take(&mut stops.is_asked) {
+    let is_asked = core::mem::take(&mut stops.is_asked);
+    stops.why = if let Some(why) = stops.trapped.take() {
+        why
+    } else if is_asked {
         Why::Asked
     } else if stops.hangs && !proc.has_registers {
         Why::Exec
@@ -104,9 +124,32 @@ pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
     } else {
         return false;
     };
+    stops.steps = false;
     proc.has_registers = true;
     proc.state = State::Stopped;
     true
+}
+
+/// Have the running process, which has come to a breakpoint, stop on its way back to user mode, and
+/// return whether it will: only when somebody waits for that or has asked for a stop.  The
+/// program goes on at the breakpoint itself.
+pub fn stop_at_breakpoint() -> bool {
+    note::with_me(|proc| {
+        let stops = &mut proc.stops;
+        let is_to_stop = stops.waiter != 0 || stops.is_asked;
+        stops.trapped = is_to_stop.then_some(Why::Breakpoint);
+        is_to_stop
+    })
+}
+
+/// Have the running process, which has done the one instruction that it was to go on for, stop on
+/// its way back to user mode, unless that was taken back meanwhile.
+pub fn stop_after_step() {
+    note::with_me(|proc| {
+        if proc.stops.steps {
+            proc.stops.trapped = Some(Why::Step);
+        }
+    });
 }
 
 /// Whether `proc` runs no instruction of its program until it is started, and no CPU has it.
@@ -156,12 +199,15 @@ fn go_on(table: &mut Table, idx: usize) -> crate::Result<()> {
     Ok(())
 }
 
-/// Have the process `pid` go on, or take back a stop that has not come yet.  Who waits for it is
-/// told [`ERR_NOT_STOPPED`].
+/// Have the process `pid` go on, or take back a stop or a step that has not come yet.  Who waits
+/// for it is told [`ERR_NOT_STOPPED`].
 pub fn start(pid: Pid) -> crate::Result<()> {
     with_table(|table| {
         let idx = user_slot(table, pid)?;
-        if !core::mem::take(&mut table.procs[idx].stops.is_asked) {
+        let stops = &mut table.procs[idx].stops;
+        let was_to_stop = stops.is_asked || stops.steps || stops.trapped.is_some();
+        (stops.is_asked, stops.steps, stops.trapped) = (false, false, None);
+        if !was_to_stop {
             go_on(table, idx)?;
         }
         tell(table, idx, Err(ERR_NOT_STOPPED));
@@ -178,29 +224,49 @@ pub fn set_hang(pid: Pid, hangs: bool) -> crate::Result<()> {
     })
 }
 
+/// Have `proc` stop at its next way to user mode, unless it has stopped.
+fn ask(proc: &mut Proc) {
+    proc.stops.is_asked = !matches!(proc.state, State::Stopped | State::Broken);
+}
+
 /// Ask the process `pid` to stop, unless it has, and wait until it is still.
 pub fn stop(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, |table, idx| {
-        let proc = &mut table.procs[idx];
-        proc.stops.is_asked = !matches!(proc.state, State::Stopped | State::Broken);
+    wait_after(pid, false, |table, idx| {
+        ask(&mut table.procs[idx]);
         Ok(())
     })
 }
 
 /// Wait until the process `pid` is still, or fail with [`ERR_GONE`] once it has ended.
 pub fn wait_stopped(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, |_, _| Ok(()))
+    wait_after(pid, false, |_, _| Ok(()))
 }
 
-/// Have the process `pid`, which must be stopped, go on, and wait until it is still again.
+/// Have the process `pid`, which must be stopped, go on, and wait until it is still again.  When the
+/// wait is interrupted the process is asked to stop.
 pub fn start_and_wait(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, go_on)
+    wait_after(pid, true, go_on)
+}
+
+/// Have the process `pid`, which must be stopped, go on for one instruction, and wait until it is
+/// still again.  A system call is one, however long it takes.  When the wait is interrupted the
+/// process is asked to stop.
+pub fn step(pid: Pid) -> crate::Result<()> {
+    wait_after(pid, true, |table, idx| {
+        go_on(table, idx)?;
+        let proc = &mut table.procs[idx];
+        proc.stops.steps = true;
+        crate::arch::set_user_step(proc.stack.expect("stop: a stopped process has a stack"));
+        Ok(())
+    })
 }
 
 /// Do `first` with the slot of the process `pid`, and wait in the same hold of the table lock, so
-/// that no stop is missed, until the process is still.  Nothing is done while another waits.
+/// that no stop is missed, until the process is still.  Nothing is done while another waits.  When
+/// `asks` says so, a wait that is interrupted leaves a stop that is to come.
 fn wait_after(
     pid: Pid,
+    asks: bool,
     first: impl FnOnce(&mut Table, usize) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let me = up().expect("stop: no process to wait");
@@ -228,6 +294,9 @@ fn wait_after(
             if table.procs[own].must_wake() {
                 let target = table.slot_of(pid).expect("stop: nobody told of the end");
                 table.procs[target].stops.waiter = 0;
+                if asks {
+                    ask(&mut table.procs[target]);
+                }
                 return Some(Err(ERR_INTERRUPTED));
             }
             crate::sleep::sleep_process(table, me, Wait::Interruptible, None);
@@ -247,9 +316,12 @@ pub fn stop_reason(pid: Pid) -> crate::Result<Option<Reason>> {
             return Ok(Some(Reason::Broken(proc.reason)));
         }
         if proc.state != State::Stopped {
-            return Ok(proc.stops.is_asked.then_some(Reason::Pending));
+            let is_pending = proc.stops.is_asked || proc.stops.steps;
+            return Ok(is_pending.then_some(Reason::Pending));
         }
         Ok(match proc.stops.why {
+            Why::Breakpoint => Some(Reason::Breakpoint),
+            Why::Step => Some(Reason::Step),
             Why::Asked => Some(Reason::Asked),
             Why::Exec => Some(Reason::Exec),
             Why::Note => proc.notes.as_ref().and_then(|notes| notes.oldest()).map(Reason::Note),
@@ -266,7 +338,7 @@ mod tests {
     use std::sync::MutexGuard;
 
     use super::*;
-    use crate::arch::at_next_switch;
+    use crate::arch::{at_next_switch, take_test_steps};
     use crate::proc::note::{before_user, post};
     use crate::proc::tests::set_running;
 
@@ -322,6 +394,8 @@ mod tests {
     fn reason(pid: Pid) -> Option<Why> {
         stop_reason(pid).expect("it lives").map(|reason| match reason {
             Reason::Pending | Reason::Broken(_) => panic!("it has not stopped"),
+            Reason::Breakpoint => Why::Breakpoint,
+            Reason::Step => Why::Step,
             Reason::Asked => Why::Asked,
             Reason::Exec => Why::Exec,
             Reason::Note(_) => Why::Note,
@@ -556,6 +630,162 @@ mod tests {
         let (_guard, _me, target) = setup();
         post(target, &Note::new(b"alone").expect("a note")).expect("it lives");
         assert_eq!(dies(target, || {}), "alone");
+    }
+
+    /// A process at a breakpoint stops when somebody waits or a stop is pending, which that uses
+    /// up, and comes to it again after a start.  Else it is not to stop.
+    #[test]
+    fn a_breakpoint_stops_a_process_that_is_waited_for() {
+        let (_guard, me, target) = setup();
+        let at_breakpoint = move || {
+            set_running(target);
+            stop_at_breakpoint()
+        };
+        assert!(!at_breakpoint());
+        enter(target, || panic!("nobody waits for it"));
+
+        with_proc(target, |proc| proc.stops.is_asked = true);
+        for waits in [false, true] {
+            with_proc(target, |proc| proc.stops.waiter = if waits { me } else { 0 });
+            assert!(at_breakpoint());
+            enter(target, move || {
+                assert_eq!(reason(target), Some(Why::Breakpoint));
+                leave(target);
+                assert_eq!((start(target), state(target)), (Ok(()), State::Ready));
+                set_running(target);
+            });
+        }
+        for (waits, asks) in [(false, true), (true, false), (true, true)] {
+            with_proc(target, |proc| {
+                (proc.stops.waiter, proc.stops.is_asked) = (if waits { me } else { 0 }, asks);
+            });
+            assert!(at_breakpoint());
+            set_running(me);
+            assert_eq!(start(target), Ok(()));
+            enter(target, || panic!("it stopped after a start"));
+        }
+        set_running(me);
+        assert_eq!(start(target), Err(ERR_NOT_STOPPED));
+        assert!(!at_breakpoint());
+        with_proc(target, |proc| proc.stops.is_asked = true);
+        enter(target, move || {
+            assert_eq!(reason(target), Some(Why::Asked));
+            leave(target);
+            assert_eq!(start(target), Ok(()));
+            set_running(target);
+        });
+    }
+
+    /// Have the process `me` wait for a step of `target`, which `then` makes on its CPU.
+    fn step_and(me: Pid, target: Pid, then: impl FnOnce() + 'static) -> crate::Result<()> {
+        set_running(me);
+        with_proc(target, |proc| (proc.state, proc.cpu) = (State::Stopped, None));
+        at_next_switch(move || {
+            assert_eq!(state(target), State::Ready);
+            with_proc(target, |proc| proc.cpu = Some(CPU));
+            then();
+        });
+        step(target)
+    }
+
+    /// A step sets the frame once, has every return trap until the instruction is done, and then
+    /// the process stops, once.  A trap that nobody wants any more does nothing.
+    #[test]
+    fn a_step_ends_with_a_stop() {
+        let (_guard, me, target) = setup();
+        take_test_steps();
+        assert_eq!(step(target), Err(ERR_NOT_STOPPED));
+        assert_eq!(take_test_steps(), (0, 0));
+
+        let done = step_and(me, target, move || {
+            for _ in 0..2 {
+                enter(target, || panic!("it stopped before the instruction"));
+            }
+            assert_eq!(take_test_steps(), (1, 2));
+            stop_after_step();
+            enter(target, move || {
+                leave(target);
+                set_running(me);
+            });
+        });
+        assert_eq!(done, Ok(()));
+        assert_eq!((reason(target), start(target)), (Some(Why::Step), Ok(())));
+        set_running(target);
+        stop_after_step();
+        enter(target, || panic!("it stopped though it doesn't step"));
+        assert_eq!(take_test_steps(), (0, 0));
+    }
+
+    /// A breakpoint, a note or a stop that comes first ends the step.  A start takes it back, and a
+    /// wait that is interrupted leaves it, with a stop that is to come.
+    #[test]
+    fn a_step_ends_with_any_stop() {
+        for why in [Why::Breakpoint, Why::Note, Why::Asked] {
+            let (_guard, me, target) = setup();
+            let done = step_and(me, target, move || {
+                set_running(target);
+                match why {
+                    Why::Breakpoint => assert!(stop_at_breakpoint()),
+                    Why::Note => post(target, &Note::new(b"x").expect("a note")).expect("it lives"),
+                    _ => with_proc(target, |proc| proc.stops.is_asked = true),
+                }
+                enter(target, move || {
+                    leave(target);
+                    set_running(me);
+                });
+            });
+            assert_eq!((done, reason(target)), (Ok(()), Some(why)));
+            assert!(!with_proc(target, |proc| proc.stops.steps));
+        }
+
+        let (_guard, me, target) = setup();
+        let done = step_and(me, target, move || {
+            set_running(me);
+            assert!(is_pending(target));
+            assert_eq!(start(target), Ok(()));
+        });
+        assert_eq!((done, is_pending(target)), (Err(ERR_NOT_STOPPED), false));
+        set_running(target);
+        stop_after_step();
+        enter(target, || panic!("the step was taken back"));
+
+        let done = step_and(me, target, move || {
+            kill_for_test(me);
+            set_running(me);
+        });
+        assert_eq!((done, is_pending(target)), (Err(ERR_INTERRUPTED), true));
+    }
+
+    /// An interrupted wait leaves a process that it had started with a stop that is to come, and one
+    /// that it only waited for as it was.  One that has stopped by then, though its CPU still has it,
+    /// goes on at the next start.
+    #[test]
+    fn an_interrupted_start_leaves_a_stop() {
+        for starts in [false, true] {
+            let (_guard, me, target) = setup();
+            with_proc(target, |proc| {
+                if starts {
+                    (proc.state, proc.cpu) = (State::Stopped, None);
+                }
+            });
+            at_next_switch(move || {
+                kill_for_test(me);
+                set_running(me);
+            });
+            let wait = if starts { start_and_wait } else { wait_stopped };
+            assert_eq!(wait(target), Err(ERR_INTERRUPTED));
+            assert_eq!(is_pending(target), starts);
+        }
+
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| (proc.state, proc.cpu) = (State::Stopped, None));
+        at_next_switch(move || {
+            with_proc(target, |proc| (proc.state, proc.cpu) = (State::Stopped, Some(CPU)));
+            kill_for_test(me);
+            set_running(me);
+        });
+        assert_eq!(start_and_wait(target), Err(ERR_INTERRUPTED));
+        assert_eq!((start(target), state(target)), (Ok(()), State::Ready));
     }
 
     /// A process that hangs stops once for each program, and one that has no frame yet does not

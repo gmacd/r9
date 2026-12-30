@@ -115,6 +115,8 @@ many arguments: ok
 man: ok
 history: ok
 tar and dircp: ok
+bc, fmt and file: ok
+ns: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok
@@ -133,6 +135,9 @@ crashes: ok
 stack: ok
 inspect: ok
 stops: ok
+breaks: ok
+steps: ok
+db: ok
 broken: ok
 vectors: ok
 hello from bind

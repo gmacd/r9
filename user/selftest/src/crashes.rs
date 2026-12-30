@@ -30,7 +30,7 @@ const LONG_MS: u64 = 60 * 60 * 1000;
 const MORE_THAN_A_PIPE: usize = 60_000;
 
 /// The number in a `brk` that ends a program as a panic does, and what it ends with.
-const PANIC_TRAP: u16 = 0x7239;
+pub(super) const PANIC_TRAP: u16 = 0x7239;
 const PANIC: &str = "panic";
 
 global_asm!(

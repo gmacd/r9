@@ -1,0 +1,33 @@
+.TH FILE 1
+.SH NAME
+file \- say what is in a file
+.SH SYNOPSIS
+.B file
+[
+.B -m
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I File
+says of each
+.IR file ,
+or of the standard input, what is in it.
+It knows directories, devices, programs, archives, compressed files, images, sounds, scripts, pages of the manual, mail, HTML,
+sources in C and Rust, and English text.
+Of other text it says which characters occur, and all else is binary.
+.TP
+.B -m
+Print the MIME type.
+.PP
+It goes by the first 6000 bytes, and not by the name.
+Nothing is read from a device.
+.SH EXAMPLES
+.TP
+.L "file *"
+.SH SEE ALSO
+.IR ls (1),
+.IR strings (1),
+.IR xd (1)
+.SH BUGS
+It guesses, and can be wrong.

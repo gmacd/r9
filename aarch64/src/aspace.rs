@@ -16,11 +16,14 @@
 //!
 //! Text is never a space's own.  [`arch_page_write`] writes it in pages that no space maps,
 //! [`arch_pages_to_text`] has every CPU see it as instructions, and only then does
-//! [`arch_aspace_share`] map it.
+//! [`arch_aspace_share`] map it.  Only a debugger's write gives a space a page of text that is its
+//! own, a copy of the one that it had.  A fork leaves that out, as all text.
 //!
 //! Only the process whose space it is changes the entries, or the scheduler once that has
 //! ended, with interrupts masked.  Others read a space through [`arch_aspace_copy_out`], with the
-//! process table locked and its process asleep, so that it does not change meanwhile.  Only a
+//! process table locked and its process asleep, so that it does not change meanwhile.  The one
+//! exception is [`arch_aspace_write`], with the table locked and the process stopped, which may
+//! have the space own the page that it writes.  Only a
 //! space that has a page can add another to its count, so a page that no other has stays so
 //! until its own process forks.
 //!
@@ -350,13 +353,14 @@ pub unsafe extern "Rust" fn arch_page_free(page: u64) {
     freed.expect("aspace: a shared page was already free");
 }
 
-/// Write `len` bytes from the kernel's `src` at `offset` in the page at `page`, which no
-/// space maps, through a temporary mapping.
+/// Write `len` bytes from the kernel's `src` at `offset` in the page at `page` through a temporary
+/// mapping.  No space maps the page, or its process is stopped, or the page is shared memory, which
+/// other programs may write at the same time, as they may each other's.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
     vm::with_tmp_page(PhysAddr::new(page), |page| {
         // SAFETY: the temporary mapping maps the page read-write for the length of the
-        // call, the caller's bytes fit in it from the offset on, and nothing else uses it.
+        // call, the caller's bytes fit in it from the offset on, and no reference to it exists.
         unsafe { core::ptr::copy_nonoverlapping(src, page.add(offset), len) };
     });
 }
@@ -577,6 +581,47 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
     offset >= len
 }
 
+/// Write `len` bytes from the kernel's `src` at the user address `addr` of the space, all in one
+/// page, which becomes the space's own first, text too, but for shared memory.  What was loaded
+/// before is again at the end, and interrupts are masked for as long as it takes.  Text is made
+/// ready to execute again.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_write(
+    aspace: usize,
+    addr: usize,
+    src: *const u8,
+    len: usize,
+) -> Owned {
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
+        return Owned::NotWritable;
+    };
+    let offset = addr % PAGE_SIZE_4K;
+    let is_user = (port::segment::UZERO..port::segment::USTKTOP).contains(&addr);
+    if !is_user || len > PAGE_SIZE_4K - offset {
+        return Owned::NotWritable;
+    }
+
+    let status = port::arch::splhi();
+    let before = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
+    load_root(root_pa);
+    let va = addr - offset;
+    let is_text = user_leaf_entry(va).is_some_and(|leaf| !leaf.uxn());
+    let owned = if is_text { own_text(va) } else { own_page(va) };
+    if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
+        let page = leaf.phys_addr().addr();
+        // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to which
+        // the kernel has no reference, and the caller's `src` has `len` bytes, which fit in it.
+        unsafe { arch_page_write(page, offset, src, len) };
+        if is_text {
+            // SAFETY: the pointer is to one page's address.
+            unsafe { arch_pages_to_text(&page, 1) };
+        }
+    }
+    change_root(&Ttbr0, &LOADED_USER_ROOTS, before);
+    port::arch::splx(status);
+    owned
+}
+
 /// The most pages one call of [`arch_aspace_fork_pages`] shares.  With [`FORK_ENTRIES`] it
 /// bounds the call's time with interrupts masked: for each page a count, two entries and a TLB
 /// invalidation, and at most the tables above it to make, the entries looked at, and
@@ -702,6 +747,25 @@ fn own_page(va: usize) -> Owned {
     vmtrait.clear_entry(slot, va);
     vmtrait.write_entry(slot, entry.for_one().with_phys_addr(copy));
     pagealloc::free_physpage(page).ok();
+    Owned::Yes
+}
+
+/// Have the page of text at `va` of the loaded space be the space's own, with a copy when it is
+/// shared, by the steps that [`own_page`] takes.  It stays read-only.
+fn own_text(va: usize) -> Owned {
+    let Some(slot) = user_leaf_entry_slot(va) else {
+        return Owned::NotWritable;
+    };
+    let entry = *slot;
+    if !entry.shared() {
+        return Owned::Yes;
+    }
+    let Some(copy) = copy_page(va) else {
+        return Owned::NoMemory;
+    };
+    let vmtrait = vm::VmTraitImpl {};
+    vmtrait.clear_entry(slot, va);
+    vmtrait.write_entry(slot, entry.with_shared(false).with_phys_addr(copy));
     Owned::Yes
 }
 
@@ -949,8 +1013,9 @@ enum Leaf {
 }
 
 /// Find the first page at or above `va`, the address of a page, that the user table
-/// loaded in TTBR0 maps and the space owns, which shared memory is not, looking at no more than `left` entries, which this counts
-/// down.  Fails for an entry that no user space this machine built holds.
+/// loaded in TTBR0 maps and the space owns, which shared memory is not, and which is not text,
+/// looking at no more than `left` entries, which this counts down.  Fails for an entry that no user
+/// space this machine built holds.
 fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
     let mut level = vm::Level::Level0;
     while va < port::segment::USTKTOP {
@@ -964,8 +1029,9 @@ fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
         let table = unsafe { &mut *(user_table_va(va, level) as *mut vm::Table) };
         let slot = &mut table.entries[vm::va_index(va, level)];
         let entry = *slot;
+        let is_left_out = level.next().is_none() && (entry.shared() || !entry.uxn());
         match level.next() {
-            _ if !entry.valid() || (level.next().is_none() && entry.shared()) => {
+            _ if !entry.valid() || is_left_out => {
                 va = (va | ((1 << level_shift(level)) - 1)) + 1;
                 if vm::va_index(va, level) == 0 {
                     level = vm::Level::Level0;
@@ -979,8 +1045,8 @@ fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
     Ok(Leaf::None)
 }
 
-/// A new page with the bytes of the one the user table loaded in TTBR0 maps at `va`, which
-/// is not text, or `None` when there is none to be had.
+/// A new page with the bytes of the one the user table loaded in TTBR0 maps at `va`, or `None`
+/// when there is none to be had.
 fn copy_page(va: usize) -> Option<PhysAddr> {
     let pa = pagealloc::allocate_physpage().ok()?;
     vm::with_tmp_page(pa, |page| {

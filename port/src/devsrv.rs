@@ -19,6 +19,7 @@
 //! after.  A qid path is given out once, so a file that was removed is never
 //! taken for a later one of its name.
 
+use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
@@ -75,6 +76,14 @@ fn with_post<R>(chan: &Chan, f: impl FnOnce(&mut Post) -> crate::Result<R>) -> c
     let path = chan.qid().path;
     POSTS.with(|posts| {
         f(posts.iter_mut().flatten().find(|post| post.path == path).ok_or(ERR_NOENT)?)
+    })
+}
+
+/// The name of the file that holds `chan`, if there is one.
+pub fn name_of(chan: &Chan) -> Option<Name> {
+    POSTS.with(|posts| {
+        let holds = |post: &&Post| post.chan.as_deref().is_some_and(|held| ptr::eq(held, chan));
+        posts.iter().flatten().find(holds).map(|post| post.name)
     })
 }
 

@@ -295,13 +295,13 @@ const TABLE_LEN: usize = 512 * PAGE_SIZE_4K;
 /// Map up to [`FORK_PAGES`] pages of `from`, from `at` up, in `to` too, each to be copied
 /// when one of the two writes it.  A page is taken for each table that `to` needs, as
 /// on the machine, which counts all the pages before it maps the first.  Shared memory is
-/// left out, as the space doesn't own it.
+/// left out, as the space doesn't own it, and so is text.
 pub(crate) fn fork_pages(from: usize, to: usize, at: usize) -> Forked {
     aside(|| {
         SPACES.with_borrow_mut(|spaces| {
             let next: Vec<usize> = spaces[&from]
                 .range(at..)
-                .filter(|(_, page)| page.shared.is_none())
+                .filter(|(_, page)| page.shared.is_none() && !page.perms.exec)
                 .take(FORK_PAGES)
                 .map(|(&va, _)| va)
                 .collect();
@@ -370,6 +370,42 @@ pub(crate) fn own_page(aspace: usize, addr: usize) -> Owned {
         Owned::Yes
     };
     aside(|| with_space(aspace, own)).unwrap_or(Owned::Yes)
+}
+
+/// Write `src` at `addr`, all in one page, which becomes the space's own first, text too, as on the
+/// machine.
+pub(crate) fn write(aspace: usize, addr: usize, src: &[u8]) -> Owned {
+    let offset = addr % PAGE_SIZE_4K;
+    assert!(offset + src.len() <= PAGE_SIZE_4K, "a write over the end of a page");
+    let Some(old) = pages(aspace).remove(&(addr - offset)) else {
+        return Owned::NotWritable;
+    };
+    let is_new = old.perms.exec && old.shared.is_some();
+    let owned = if old.perms.exec { Owned::Yes } else { own_page(aspace, addr) };
+    if owned != Owned::Yes {
+        return owned;
+    }
+    let write = |bytes: &mut Vec<u8>| {
+        bytes.resize(PAGE_SIZE_4K, 0);
+        bytes[offset..offset + src.len()].copy_from_slice(src);
+    };
+    let change = |space: &mut Space| {
+        let page = space.get_mut(&(addr - offset)).expect("it was just there");
+        if is_new {
+            let Some(number) = take_page() else {
+                return Owned::NoMemory;
+            };
+            (page.shared, page.number, page.bytes) = (None, number, old.bytes);
+        }
+        match page.shared {
+            Some(number) => SHARED.with_borrow_mut(|shared| {
+                write(&mut shared.get_mut(&number).expect("the page is there").bytes);
+            }),
+            None => write(&mut page.bytes),
+        }
+        Owned::Yes
+    };
+    aside(|| with_space(aspace, change)).unwrap_or(Owned::NotWritable)
 }
 
 /// Unmap the pages of `[base, base + len)`, up to the first that is not mapped.

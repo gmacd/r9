@@ -1,0 +1,8 @@
+[package]
+name = "db"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+debug = { path = "../../lib/debug" }
+libr9 = { path = "../libr9" }
