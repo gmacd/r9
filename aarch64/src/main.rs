@@ -47,6 +47,8 @@ mod trap;
 mod uartmini;
 mod uartpl011;
 mod usb;
+#[cfg(not(test))]
+mod usercopy;
 mod v2m;
 mod virtio;
 mod vm;

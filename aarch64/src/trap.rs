@@ -6,6 +6,8 @@ use core::mem::offset_of;
 
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
 use crate::stack::Place;
+#[cfg(not(test))]
+use crate::usercopy;
 use crate::{fatal, gic};
 use port::arch::Owned;
 use port::mach::MAX_CPUS;
@@ -377,6 +379,10 @@ pub unsafe extern "C" fn trap_unsafe(frame: *mut TrapFrame, vector: u64) {
     unsafe { trap(frame.as_mut().unwrap(), vector) }
 }
 
+/// Index in the vector table of a synchronous exception from EL1 with SP_EL1.
+#[cfg(not(test))]
+const VECTOR_EL1_SYNC: usize = 4;
+
 /// Index in the vector table of an IRQ from EL1 with SP_EL1.
 const VECTOR_EL1_IRQ: usize = 5;
 
@@ -407,6 +413,19 @@ const ABORT_WRITE: u32 = 1 << 6;
 fn is_write_to_read_only(esr: &EsrEl1) -> bool {
     esr.exception_class_enum() == Ok(ExceptionClass::DataAbortLowerEl)
         && esr.iss() & (ABORT_STATUS | ABORT_WRITE) == PERMISSION_FAULT_LEVEL3 | ABORT_WRITE
+}
+
+/// Have a copy of user memory that took the exception in `frame` return, with the address of the fault
+/// in x1.  Returns whether it was one.
+#[cfg(not(test))]
+fn end_user_copy(frame: &mut TrapFrame) -> bool {
+    let is_abort = frame.esr_el1.exception_class_enum() == Ok(ExceptionClass::DataAbortSameEl);
+    let resumed = usercopy::resume(frame.elr_el1, frame.esr_el1.iss() & ABORT_STATUS);
+    let Some(pc) = resumed.filter(|_| is_abort) else {
+        return false;
+    };
+    (frame.elr_el1, frame.x1) = (pc, frame.far_el1);
+    true
 }
 
 /// The number in the instruction, in the ISS of a `brk` (Arm's System Registers for A-profile,
@@ -529,7 +548,8 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// dispatch comes back, so every call that reaches the return is one that returns.  An FIQ or
 /// SError taken from EL0 is a kernel fault, taken as it is from EL1: an SError is asynchronous and
 /// need not belong to the process that was running, and the kernel never enables FIQ, so both stop
-/// the kernel on the fatal path below, as they do from EL1.
+/// the kernel on the fatal path below, as they do from EL1.  So does a synchronous exception from
+/// EL1, but for a fault of a [copy of user memory](crate::usercopy), which returns.
 fn trap(frame: &mut TrapFrame, vector: u64) {
     const SOURCES: [&str; 4] = ["EL1 with SP_EL0", "EL1", "EL0", "EL0 (AArch32)"];
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
@@ -576,6 +596,11 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             port::proc::user_faulted(reason, &raw mut *frame as usize);
         }
         port::proc::note::before_user(Some(&raw mut *frame as usize));
+        return;
+    }
+
+    #[cfg(not(test))]
+    if vector == VECTOR_EL1_SYNC && end_user_copy(frame) {
         return;
     }
 

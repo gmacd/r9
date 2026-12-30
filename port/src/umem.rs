@@ -4,17 +4,17 @@
 //! touching it.  A range that wraps, falls outside the segments or starts
 //! below [`UZERO`] is refused, so no copy has a null user address.
 //!
-//! The access itself is a plain copy while the process's address space is
-//! loaded, as the machine's trap path keeps it for a system call: a fault
-//! in the kernel on a user address that passed validation is a kernel bug
-//! and may panic.  The caller must therefore run with the process's
-//! address space loaded.
+//! The access itself is a copy that stops at a fault, while the process's address space is
+//! loaded, as the machine's trap path keeps it for a system call.  The caller must therefore run
+//! with that loaded.  The machine checks the access as one of the program's.  So a page that is
+//! gone since the range was checked gives [`ERR_BADADDR`], as one that never was there does.
 //!
 //! A page that a fork left in several spaces is read-only until one of them writes it.
 //! The kernel does not wait for the fault: it has each page of the range be the process's
-//! own before it writes the first byte.
+//! own before it writes the first byte.  One that is shared again by the time of the write
+//! faults, and is made the process's own then.
 
-use crate::arch::Owned;
+use crate::arch::{self, Owned};
 use crate::dev::{ERR_BADADDR, ERR_NOMEM};
 use crate::mem::PAGE_SIZE_4K;
 use crate::proc;
@@ -27,35 +27,45 @@ use crate::segment::{Segment, UZERO};
 /// is readable.
 pub fn copy_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
     check_current(user_addr, dst.len(), false)?;
-    if dst.is_empty() {
-        return Ok(());
-    }
-    // SAFETY: the range was just checked to lie in the calling process's
-    // segments, and the caller runs with the process's address space
-    // loaded, so the read stays inside mapped user memory.  A fault on an
-    // address that passed the check is a kernel bug and may panic.
-    unsafe { core::ptr::copy_nonoverlapping(user_addr as *const u8, dst.as_mut_ptr(), dst.len()) };
-    Ok(())
+    read_in(user_addr, dst)
+}
+
+/// Fill `dst` from `user_addr`, once the range is checked.
+fn read_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
+    let is_copied = arch::user_copy_in(user_addr, dst).done == dst.len();
+    is_copied.then_some(()).ok_or(ERR_BADADDR)
 }
 
 /// Copy `src` into user memory at `user_addr`: the whole range is checked
 /// against the calling process's segments and their write permission
 /// before the first byte is written, so a write to a text segment is
 /// refused.  A range that wraps or falls outside the segments is refused.  Fails as
-/// [`check_writable`] does, with nothing written.
+/// [`check_writable`] does, with nothing written unless the memory changed after the check.
 pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
     check_writable(user_addr, src.len())?;
-    if src.is_empty() {
-        return Ok(());
+    write_out(user_addr, src)
+}
+
+/// Write `src` to `user_addr`, once the range is checked.
+fn write_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
+    let mut done = 0;
+    while done < src.len() {
+        let copied = arch::user_copy_out(user_addr + done, &src[done..]);
+        done += copied.done;
+        if done < src.len() {
+            own_page(copied.fault)?;
+        }
     }
-    // SAFETY: the range was just checked to lie in the calling process's
-    // segments and to allow writes, its pages are the process's own, and the
-    // caller runs with the process's address space loaded, so the write
-    // stays inside mapped user memory that is writable.
-    // A fault on an address that passed the check is a kernel bug and may
-    // panic.
-    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), user_addr as *mut u8, src.len()) };
     Ok(())
+}
+
+/// Have the page at `addr` be the calling process's own, to be written.
+fn own_page(addr: usize) -> crate::Result<()> {
+    match proc::own_page(addr) {
+        Owned::Yes => Ok(()),
+        Owned::NotWritable => Err(ERR_BADADDR),
+        Owned::NoMemory => Err(ERR_NOMEM),
+    }
 }
 
 /// Check that `[user_addr, user_addr + len)` is user memory the calling
@@ -72,14 +82,7 @@ pub fn copy_out(user_addr: usize, src: &[u8]) -> crate::Result<()> {
 pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
     check_current(user_addr, len, true).map_err(|_| ERR_BADADDR)?;
     let first = user_addr - user_addr % PAGE_SIZE_4K;
-    for page in (first..user_addr + len).step_by(PAGE_SIZE_4K).filter(|_| len > 0) {
-        match proc::own_page(page) {
-            Owned::Yes => {}
-            Owned::NotWritable => return Err(ERR_BADADDR),
-            Owned::NoMemory => return Err(ERR_NOMEM),
-        }
-    }
-    Ok(())
+    (first..user_addr + len).step_by(PAGE_SIZE_4K).filter(|_| len > 0).try_for_each(own_page)
 }
 
 /// [`check_range`] with the segments of the calling process.
@@ -128,6 +131,8 @@ fn check_range<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
+
     use crate::segment::{Kind, Perms, Segments};
 
     fn check_range(segs: &Segments, addr: usize, len: usize, write: bool) -> crate::Result<()> {
@@ -142,6 +147,30 @@ mod tests {
         segs.push(Segment::new(Kind::Text, 0x1_1000, 0x1_2000, Perms::of(Kind::Text))).unwrap();
         segs.push(Segment::new(Kind::Data, 0x1_2000, 0x1_3000, Perms::of(Kind::Data))).unwrap();
         segs
+    }
+
+    /// A copy whose page is gone by the time of the access gives [`ERR_BADADDR`], and one that was
+    /// shared again is made after all, or fails when there is no memory.
+    #[test]
+    fn a_fault_of_a_copy_is_no_panic() {
+        use crate::arch::test_fault;
+        let source: Vec<u8> = (0..200).collect();
+        let mut memory = [0; 200];
+        let at = memory.as_mut_ptr().addr();
+        let mut read = [0; 200];
+        test_fault(at + 100, 1, Owned::Yes);
+        assert_eq!(read_in(at, &mut read), Err(ERR_BADADDR));
+        for (owned, result) in [
+            (Owned::Yes, Ok(())),
+            (Owned::NotWritable, Err(ERR_BADADDR)),
+            (Owned::NoMemory, Err(ERR_NOMEM)),
+        ] {
+            test_fault(at + 100, 3, owned);
+            assert_eq!(write_out(at, &source), result);
+        }
+        test_fault(0, 0, Owned::Yes);
+        assert_eq!(read_in(at, &mut read), Ok(()));
+        assert_eq!(read[..], source);
     }
 
     /// A range inside one segment passes the check.
