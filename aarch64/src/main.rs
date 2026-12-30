@@ -28,6 +28,7 @@ mod kmem;
 mod kstack;
 mod mailbox;
 mod mip;
+mod neighbours;
 mod pagealloc;
 mod param;
 mod pcie;
@@ -249,6 +250,7 @@ fn boot_process(dtb_va: usize) {
     addrspace_selftest();
     aspace::selftest();
     aspace::text_selftest();
+    neighbours::selftest();
     user_selftest();
     call_selftest();
     memory_selftest();

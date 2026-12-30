@@ -201,6 +201,12 @@ pub unsafe extern "Rust" fn arch_own_page(_addr: usize) -> port::arch::Owned {
     panic!("riscv64: address spaces are not implemented");
 }
 
+/// Whether the space that is loaded has a page at the user address `addr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_is_user_page(_addr: usize) -> bool {
+    panic!("riscv64: address spaces are not implemented");
+}
+
 /// Copy from the user address `addr` to the kernel's `dst`, until a fault.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_user_copy_in(
