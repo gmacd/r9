@@ -150,6 +150,7 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
         fs.device_mut().set_memory(memory(CACHE_MAX));
         let mut clock = Clock::open();
         let mut server = Box::new(Server::new(*fs, move || clock.now()));
+        server.set_checks(false);
         let read = |buf: &mut [u8]| connection.read(buf).ok();
         let served = fileserver::serve(&mut server, read, |buf| connection.write(buf).is_ok());
         let flushed = server.tree_mut().device_mut().flush();

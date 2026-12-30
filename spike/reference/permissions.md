@@ -3,6 +3,8 @@
 Written on 2026-12-30 for the checks in `lib/fileserver`, before any code. From the manual of Plan 9: `sys/man/5` 0intro, open, remove, stat and walk, and `sys/man/6/users`. The design is in `users.md`, section 7.
 The tests of T6 are made from this sheet, and the code after them. Where the manual leaves something open the line says what r9 does. Reviewed on 2026-12-30, `reviews/M20-T6.md`, and corrected after that.
 
+The code is in `lib/fileserver`, the tests in `lib/fileserver/tests/access.rs` (T6). "Today" is what was before that.
+
 Where permission is missing the answer is `permission denied`, before any other reason that would tell what is there.
 
 "Today" is r9 at 947f7a0, by reading `lib/fileserver`, `lib/diskfs` and `lib/memfs`. **No server checks a permission today**: whatever must be refused below for want of one is allowed. The column names only what differs besides that.
@@ -28,14 +30,14 @@ eve:eve:eve:
 - `none` is never an owner, a member or a leader, whatever the file or `/adm/users` says. That is r9's rule.
 - A name that isn't in `/adm/users` is a user who is in no group but the one of their own name.
 - **A leader who isn't among the members hasn't the group's rights**: the manual calls only those members. So `cat` may change the mode of a file of `dev`, and not its content. Who wants both lists the leader.
-- A user is in the group of their own name, also if its line doesn't say so, and leads it only if the line names them or no other. So a user called `dev` would be in `dev`, and not lead it.
+- A user is in the group of their own name, also if its line doesn't say so, and leads it only if the line has them as its leader, or has neither a leader nor members. So a user called `dev` would be in `dev`, and not lead it.
 
 | # | Case | Result |
 |---|---|---|
 | U1 | `ann` and `bob` attach on one connection, `bob` last | each fid, and each walked from it, keeps its own user |
 | U2 | attach as `zed`, who isn't in `/adm/users` | allowed, with others' bits only |
 | U3 | attach with an empty name, or one over 27 bytes | refused |
-| U4 | more different users in a session than the server has room for, 8 today | the next is refused, until a new version. Before T9 the room is made enough for the 64 processes |
+| U4 | more different users in a session than the server has room for, 64 | the next is refused, until a new version |
 | U5 | `/adm/users` is read again, and `bob` is no longer in `dev` | the next request on a fid that isn't open goes by the new list. Open fids go on (A1) |
 | U6 | attach as `dev` | in the group `dev`, and not its leader |
 
@@ -81,7 +83,7 @@ Whoever asks is allowed if **any** of their sets of bits allows it. Read, write 
 | W12 | `.` or an empty name | | as a name that isn't there |
 | W13 | from a fid whose file was removed | | refused. The fid can be clunked |
 
-- W8 is r9's choice, as the other answer tells what is in the directory.
+- W8 is r9's choice, as the other answer tells what is in the directory. With `w` and no `x` a create still tells that a name is there (C1, C8).
 - A file at the end of a path needs nothing by itself. A directory that can be walked and not read (711) shows nothing, and gives what one knows the name of.
 - W6 is seen by raw clients only: r9's kernel goes by the text of a path and never sends `..`.
 
@@ -155,7 +157,7 @@ C3 to C10 are so today in `diskfs`. `ramfs` lacks C3, C4 and C10.
 | R5 | a file that others have open | removed. Their fids go on until the last clunk; that is r9's choice, which the manual leaves to the server |
 | R6 | on a fid opened with remove on close, whose directory lost `w` since | allowed by the right it had at the open; the file is gone |
 | R7 | a directory with something in it, without `w` above | `permission denied`, not that it isn't empty |
-| R8 | on an open fid, whose directory lost `w` since | refused, and the fid is gone. Only remove on close has its right from the open |
+| R8 | on an open fid, whose directory lost `w` since | refused, and the fid is gone. Only remove on close has its right from the open. That is r9's choice: `remove(5)` asks for `w`, and `open(5)` says that an open file stays removable |
 | R9 | a file that is removed already | an error, and the fid is gone |
 
 So in a directory that several users may write, such as `/tmp`, each can remove or rename the others' files. Plan 9 has no bit against that. A `/tmp` for each user is the answer there.
@@ -203,7 +205,7 @@ With `ann`'s file of mode 660, group `dev`, in a directory of `ann`'s with 755:
 - S25: `bob` leads `all` and is in `dev`, but doesn't lead `dev`. `ann` owns the file and isn't in `all`.
 - S35: `ann`'s file with the group `all`, to the group `dev`: `ann` may; `cat` not, who leads only the new one; `bob` not.
 - S29: with the group `all` on the file, `bob` may change the mode, as a member of a group without a leader.
-- S30: a value equal to the present one is no change and needs nothing. That holds for owner, `muid` and qid too, so a stat that is sent back whole works. Today it is refused, as the kernel's type and number are in it (S14).
+- S30: a value equal to the present one is no change and needs nothing. With a new length a given mtime or `muid` is a change in any case, as the length sets both. That holds for owner, `muid` and qid too, so a stat that is sent back whole works. Today it is refused, as the kernel's type and number are in it (S14).
 - S31: a group that isn't in `/adm/users` is refused, but for one's own name.
 - S32: on a file that was removed while open, length, mode and mtime go on as before; the name is refused.
 - S33: a wstat works on a fid that isn't open, and its rights don't come from the open: a fid open to write whose file has lost `w` can write and can't set the length by a wstat.
@@ -226,7 +228,7 @@ By `stat(5)` the `muid` follows the mtime:
 ## 8. With the checks off
 
 `diskfs -a` allows whatever the permissions refuse, and S9 and S10 besides, so that files can be given to a user. `none` may then do all that others may. A user or group that isn't in `/adm/users` may be given too, as a card may have no such file yet.
-What is refused for all stays refused: O9, O10, O11, C8, C9, C13 to C15, C18, R4, S2, S4, S6, S11, the length of an append-only file (S3), and names that are no names.
+What is refused for all stays refused: O9, O10, O11, C8, C9, C13 to C15, C18, R4, S2, S4, S6, S11, the length of an append-only file (S3), the root's name (S43), what is refused for a fid (W9, W12, W13, A3, A5, R9) or a user name (U3, U4), and names that are no names.
 
 ## 9. What this changes for our programs
 

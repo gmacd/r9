@@ -188,6 +188,9 @@ const TRIES: usize = 20;
 /// The file for `Dump` and `Load` when none is named.
 const DUMP: &str = "acme.dump";
 
+/// Where a dump goes when the home has no room.  It is lost when the machine is halted.
+const IN_MEMORY: &str = "/tmp";
+
 /// The bits of a mode that are permissions.
 const PERMISSIONS: u32 = 0o777;
 
@@ -1095,14 +1098,15 @@ impl Session {
         let number = next_number(&self.home, files);
         let whole = dump::write(&self.editor, &self.dir, &tag, number).ok();
         let (mut faults, mut parts) = (String::new(), String::new());
-        for dir in [&self.home[..], "/tmp"] {
+        for dir in [&self.home[..], IN_MEMORY] {
             match self.rescue_in(dir, whole.as_deref(), &tag, &mut parts, files) {
                 Ok((path, is_loadable)) => {
+                    let end = if dir == IN_MEMORY { ", which a halt empties" } else { "" };
                     let limit = if is_loadable { "" } else { ", which is too large for Load" };
                     let why = if faults.is_empty() { "" } else { "; not in " };
                     let faults = faults.trim_end_matches("; ");
                     return Ok(Some(format!(
-                        "what isn't saved is in {path}{limit}{why}{faults}{parts}"
+                        "what isn't saved is in {path}{end}{limit}{why}{faults}{parts}"
                     )));
                 }
                 Err(why) => faults += &format!("{dir}: {why}; "),

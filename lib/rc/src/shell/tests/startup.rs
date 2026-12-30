@@ -53,6 +53,10 @@ fn the_profile_starts_the_windows_unless_told_not_to() {
 fn halt_tells_init_and_ends_the_shell() {
     let (_, told, status) = log_in(&[], "halt; true");
     assert_eq!((&*told, &*status), ("halt 1\n", "halt"));
+    for word in ["shutdown", "reboot"] {
+        let (_, told, status) = log_in(&[], &[word, "; true"].concat());
+        assert_eq!((told, &*status), ([word, " 1\n"].concat(), word));
+    }
     let (_, told, _) = log_in(&[], "rc -c halt");
     assert!(
         told.starts_with("halt ") && told != "halt 1\n",

@@ -1,14 +1,16 @@
 //! Makes the user programs that r9 carries from those that cargo built, which keep their symbols
 //! for a debugger on the host.
 
+use crate::lines::Call;
 use crate::names::Function;
-use crate::{Result, frames, llvm_tool, names, output_text, records};
+use crate::{Result, frames, lines, llvm_tool, names, output_text, records, workspace};
 use debug::names::SECTION;
 use std::{ffi::OsString, fs, num::NonZero, path::Path, process::Command, thread};
 
 /// Make the programs `names` of the directory `built` into what the boot archive and the card
 /// hold, and return them in that order: each is checked for its frame records, stripped, and given
-/// a table of its functions' names.  They are left in `out/bin` too, and the tables in `out/names`.
+/// a table of its functions' names and its calls' lines.  They are left in `out/bin` too, and the
+/// tables in `out/names`.
 pub fn ship(built: &Path, names: &[String], out: &Path, verbose: bool) -> Result<Vec<Vec<u8>>> {
     let (bin, tables) = (out.join("bin"), out.join("names"));
     fs::create_dir_all(&bin)?;
@@ -35,39 +37,52 @@ pub fn ship(built: &Path, names: &[String], out: &Path, verbose: bool) -> Result
 /// and return its bytes.  No segment holds the table, so the kernel doesn't load it.
 fn ship_one(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<Vec<u8>> {
     records::check(&frames::disassembly(built, verbose)?, &[])?;
-    let functions = names::functions(built, verbose)?;
-    fs::write(table, names::table(&functions)?)?;
+    let (functions, calls) = write_table(built, table, verbose)?;
     let mut section = OsString::from(format!("{SECTION}="));
     section.push(table);
     let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
     cmd.arg("--strip-all").arg("--add-section").arg(section).arg(built).arg(out);
-    finish(&mut cmd, out, &functions, verbose)
+    finish(&mut cmd, out, &functions, &calls, verbose)
 }
 
 /// Make the kernel `built` into `out`, with the names of its functions in the room that it has for
 /// them, and the table in the file `table` on the way.  A table that is too long is an error.
 pub fn name_kernel(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<()> {
-    let functions = names::functions(built, verbose)?;
-    fs::write(table, names::table(&functions)?)?;
+    let (functions, calls) = write_table(built, table, verbose)?;
     let mut section = OsString::from(format!("{SECTION}="));
     section.push(table);
     let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
     cmd.arg("--update-section").arg(section).arg(built).arg(out);
-    finish(&mut cmd, out, &functions, verbose).map(|_| ())
+    finish(&mut cmd, out, &functions, &calls, verbose).map(|_| ())
 }
 
-/// Have `cmd` make the program `out`, and return its bytes if its table has `functions`.
-fn finish(cmd: &mut Command, out: &Path, functions: &[Function], verbose: bool) -> Result<Vec<u8>> {
+/// Write the table of the program `built` into the file `table`, and return what it has.
+fn write_table(built: &Path, table: &Path, verbose: bool) -> Result<(Vec<Function>, Vec<Call>)> {
+    let functions = names::functions(built, verbose)?;
+    let calls = lines::calls(&fs::read(built)?, &workspace())?;
+    fs::write(table, names::table(&functions, &calls)?)?;
+    Ok((functions, calls))
+}
+
+/// Have `cmd` make the program `out`, and return its bytes if its table has `functions`
+/// and `calls`.
+fn finish(
+    cmd: &mut Command,
+    out: &Path,
+    functions: &[Function],
+    calls: &[Call],
+    verbose: bool,
+) -> Result<Vec<u8>> {
     output_text(cmd, verbose)?;
     let program = fs::read(out)?;
-    names::check(&program, functions)?;
+    names::check(&program, functions, calls)?;
     Ok(program)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{USER_TARGET, testdir::TestDir, workspace};
+    use crate::{USER_TARGET, testdir::TestDir};
     use debug::{Code, Error, Names, names_range};
     use std::ops::Range;
 
@@ -101,10 +116,53 @@ mod tests {
         fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
     "#;
 
+    /// A program with calls of each kind.
+    const CALLS: &str = r#"
+        #![no_std]
+        #![no_main]
+        use core::{fmt, hint::black_box};
+        #[inline(never)]
+        fn leaf(x: u64) -> u64 { black_box(x) }
+        #[inline(always)]
+        fn small(x: u64) -> u64 {
+            leaf(x) ^ 2
+        }
+        #[inline(never)]
+        fn has_small(x: u64) -> u64 {
+            small(x) ^ 1
+        }
+        #[inline(never)]
+        fn has_library(x: Option<u64>) -> u64 {
+            x.map(leaf).unwrap_or(7) ^ 1
+        }
+        #[inline(never)]
+        fn by_pointer(x: u64) -> u64 {
+            black_box(leaf as fn(u64) -> u64)(x) ^ 1
+        }
+        struct Sink;
+        impl fmt::Write for Sink {
+            fn write_str(&mut self, text: &str) -> fmt::Result { black_box(text); Ok(()) }
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn _start(x: u64) -> ! {
+            loop {
+                black_box(has_small(x) ^ has_library(black_box(Some(x))) ^ by_pointer(x));
+                _ = fmt::write(&mut Sink, format_args!("{x} {:?}", black_box("a")));
+            }
+        }
+        #[panic_handler]
+        fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+    "#;
+
     /// Compile [`SOURCE`] into the directory `dir` as the program `name`, linked as r9's are.
     fn compile(dir: &Path, name: &str, frame_pointers: &str) {
+        compile_source(SOURCE, dir, name, frame_pointers);
+    }
+
+    /// The same for the program `source`.
+    fn compile_source(text: &str, dir: &Path, name: &str, frame_pointers: &str) {
         let source = dir.join("source.rs");
-        fs::write(&source, SOURCE).unwrap();
+        fs::write(&source, text).unwrap();
         let script = workspace().join("user/lib/user.ld");
         let mut cmd = Command::new("rustc");
         cmd.args(["--edition=2024", "--crate-type=bin", "--crate-name", name, "--target"]);
@@ -112,6 +170,7 @@ mod tests {
             USER_TARGET,
             "-Cpanic=abort",
             "-Copt-level=1",
+            "-Cdebuginfo=line-tables-only",
             "-Clink-args=-zmax-page-size=4096",
         ]);
         cmd.arg(format!("-Clink-args=-T{}", script.display()));
@@ -191,6 +250,35 @@ mod tests {
         assert!(has_symbols(&built) && !has_symbols(&shipped));
     }
 
+    /// The place of a call is in the function that has it, whatever the compiler put into that, and
+    /// a function of the library has none.
+    #[test]
+    fn each_call_is_in_the_line_that_makes_it() {
+        let dir = TestDir::new("ship-lines");
+        compile_source(CALLS, dir.path(), "made", "yes");
+        let made = dir.path().join("made");
+        let functions = names::functions(&made, false).unwrap();
+        let calls = lines::calls(&fs::read(&made).unwrap(), dir.path()).unwrap();
+        let table = names::table(&functions, &calls).unwrap();
+        let names = Names::parse(&table).unwrap();
+        let places = |name: &str| -> Vec<_> {
+            let is_in = |address| names.find(address).is_some_and(|found| found.name == name);
+            let own = calls.iter().map(|call| call.address).filter(|&address| is_in(address));
+            own.map(|address| names.line(address).map(|line| (line.file, line.line))).collect()
+        };
+        for (name, text) in [
+            ("made::has_small", "small(x) ^ 1"),
+            ("made::has_library", "x.map(leaf)"),
+            ("made::by_pointer", "black_box(leaf as"),
+        ] {
+            let line = CALLS.lines().position(|line| line.contains(text)).unwrap() as u32 + 1;
+            assert_eq!(places(name), [Some(("source.rs", line))], "{name}");
+        }
+        let library = places("core::fmt::write");
+        assert!(!library.is_empty() && library.iter().all(|place| place.is_none()), "{library:?}");
+        ship(dir.path(), &["made".into()], dir.path(), false).unwrap();
+    }
+
     #[test]
     fn programs_are_shipped_in_the_order_of_their_names() {
         let dir = TestDir::new("ship-order");
@@ -211,7 +299,7 @@ mod tests {
         compile(dir.path(), "made", "yes");
         let made = dir.path().join("made");
         let functions = names::functions(&made, false).unwrap();
-        let said = finish(&mut Command::new("true"), &made, &functions, false).unwrap_err();
+        let said = finish(&mut Command::new("true"), &made, &functions, &[], false).unwrap_err();
         assert_eq!(said.to_string(), Error::NoNames.as_str());
     }
 

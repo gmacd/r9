@@ -86,6 +86,7 @@ impl Teller {
             let write = |buf: &[u8]| libr9::write_all(theirs, buf);
             if let Ok(tree) = memfs::Tree::new(BUDGET) {
                 let mut server = fileserver::Server::new(tree, || 0);
+                server.set_checks(false);
                 let _ = fileserver::serve_holding(&mut server, tell, read, write);
             }
             libr9::exits("served")

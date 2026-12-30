@@ -1,8 +1,11 @@
 prompt=('% ' ' ')
-fn halt {
-	if(~ $#init 1) @{ echo halt $pid >/proc/$init/note }
-	exit halt
+fn endwork {
+	if(~ $#init 1) @{ echo $1 $pid >/proc/$init/note }
+	exit $1
 }
+fn halt { endwork halt }
+fn shutdown { endwork shutdown }
+fn reboot { endwork reboot }
 fn '""' {
 	again=() {
 		ifs=() {again=`{'"' -1 $*}}

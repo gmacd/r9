@@ -34,6 +34,7 @@ run spike/screen-check.sh virt
 run spike/desktop-check.sh
 run spike/acme-check.sh
 run spike/acme-check.sh windows
+run spike/halt-check.sh
 run cargo xtask stop-check
 # This one builds another kernel, so it comes last.
 run spike/card-check.sh

@@ -579,6 +579,7 @@ that is short of memory. So:
 A place for every instruction would take 2.33 MB (`checkpoints/M17-T13-cost.md`). What is given up is the line of a fault that isn't at a call; the function and the distance into it are still shown.
 
 - The place is the line in r9's own code where the compiler has put a function of Rust's library there. A C program has its own files.
+- Where the compiler has put a small function of r9's own into another, the place is that in the outer one, whose name the line has. This was chosen by the agent after the review, and not asked: the place in the inner one was in another file for 41 % of the kernel's calls.
 - Paths are short and from the top of the tree, as `port/src/proc/text.rs:41`, so that a click can find the file (M21).
 - A return address belongs to the call before it, so 4 is taken from it first, as for the names.
 - A program that isn't the one that ran gives no lines, as it gives no names. A panic prints its stack also when the table is damaged.
@@ -628,6 +629,17 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - Stacks have file and line: M17-T13 is decided so, and with r9-spike1-4d.
 - The windows' menu gets `Plumb`, and `acme` sends with button 3.
 - M21 starts after M20-T4.
+
+## 86. `halt` waits up to 10 s, for shells and for programs with a window
+
+2026-12-30, S-82 and S-68. The user decided: 10 s, a word after 2 s, a second `halt` ends the wait, and `acme` saves its text. How it is done:
+
+- `init` has the windows deleted by a process of its own, as a window system that hangs must not hold `init`. `wsys` has a new file, `groups`, with a process of the note group of each window.
+- The window of a shell that halts stays until its `sigexit` is done.
+- A second `halt` counts from the moment that the word was said. One that comes in the first 2 s ends the wait then, and so two at nearly the same time have as long as before.
+- The kernel's console isn't on the screen. So the word is in a window too, which takes the second `halt`. At the serial console the first shell takes it, or `init` when that shell is gone.
+- The server of a disk has its own 15 s after that.
+- `spike/halt-check.sh` tries all this, and is in the gate.
 
 ## 87. A post for mounts only
 

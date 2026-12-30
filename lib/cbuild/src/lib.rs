@@ -24,6 +24,7 @@ const FLAGS: &[&str] = &[
     "-mno-omit-leaf-frame-pointer",
     "-ffunction-sections",
     "-fdata-sections",
+    "-gline-tables-only",
 ];
 
 /// The flags for our own C, which has no warnings.

@@ -79,8 +79,11 @@ half a drawing.
   served over 9P has no memory, so it attaches the path in `/dev/fbmem`. If that fails
   too, as on another machine, it draws in its own memory and writes the changed rows
   to `fb`. Programs see no difference.
-- A segment serves one opening of `fb`. The next opening for writing gets a new one,
-  with the picture copied, so a program that was there before can't draw in it.
+- A segment serves one opening of `fb`. When that is closed the window gets a new one,
+  all black, so the next program sees nothing of the last one, which can't draw in it either. One
+  that opens `fb` again after another size of the window has its picture copied.
+- The text of the window stays until the first write to `fb` or the first flip. A program that
+  only draws in the segment, and never says so, is not seen.
 - `wsys` removes the segment's name at `double`, when the program has attached it. Until
   then another program could open it.
 

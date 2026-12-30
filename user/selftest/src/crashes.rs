@@ -351,6 +351,9 @@ fn check_overflow() {
     expect(own.at == [deep; FRAMES], "an overflow's callers");
 }
 
+/// The line in which [`handle`] calls what faults.
+pub const HANDLER_CALL: u32 = line!() + 4;
+
 /// A note handler that faults, three calls deep.
 extern "C" fn handle(_: *const u8, _: usize) -> ! {
     crash_now();

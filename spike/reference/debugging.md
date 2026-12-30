@@ -477,7 +477,7 @@ Settled for T9, with what the Arm ARM says (section 5):
 - Made by `xtask` on the host from the unstripped ELF: demangled, sorted by address, each with a 4-byte offset. Later the line table follows.
 - **In the ELF, not beside it.** The loader reads only `PT_LOAD`, so a section costs no memory in a process. It can't be of another build. It grows the boot image by
   about 290 KB for the core, and the card by 430 KB more. A beside-file would be smaller to load, but can go stale, which gives wrong names without a sign.
-- Inlined functions don't appear in a stack by names alone. With opt-level 1 that hides few; the line table shows the innermost place. A full list of inlined
+- Inlined functions don't appear in a stack by names alone. With opt-level 1 that hides few; the lines of T13 show the place in the function that is named. A full list of inlined
   frames needs more of the DWARF, and is left for later.
 - The unstripped ELFs stay on the host under `user/target`, for `gdb`.
 
@@ -518,7 +518,7 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 | 2 | Names in each program, or beside it on the card? | **In it.** About 11 % more file. Doom's image doesn't matter here |
 | 3 | Keep Broken processes by default? | **Yes, at most 4**, as Plan 9 and 9front, none above 64 MiB. `/proc/broken` changes it; the automatic checks set 0 where they look for leaks |
 | 4 | Should a crash print its stack by itself? | **No**: the shell says the status as now, and `stack` shows the rest. A print would run over the desktop |
-| 5 | Lines (T13) in every program, 15 to 23 % more? | **Decided on 2026-12-30: for calls only, about 6 % (decision 76).** For panics the place is in the message already |
+| 5 | Lines (T13) in every program, 15 to 23 % more? | **Decided on 2026-12-30: for calls only, about 6 % (decision 76), and done: 1.5 % (`checkpoints/M17-T13.md`).** For panics the place is in the message already |
 | 6 | A stop that also returns for a process asleep in a call, unlike Plan 9? | **Yes**: hung programs are half of why M17 exists |
 | 7 | A small `db`, or something like acid? | **Small `db`** |
 | 8 | May anybody debug any process until M20? | **Yes**, as with `kill` and `note` today. M20 then puts an owner on these files |
