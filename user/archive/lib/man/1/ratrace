@@ -1,0 +1,76 @@
+.TH RATRACE 1
+.SH NAME
+ratrace \- print the system calls of a program
+.SH SYNOPSIS
+.B ratrace
+[
+.B \-o
+.I file
+]
+.I pid
+.br
+.B ratrace
+[
+.B \-o
+.I file
+]
+.I program
+[
+.I arg ...
+]
+.SH DESCRIPTION
+.I Ratrace
+starts
+.IR program ,
+or stops the process
+.IR pid ,
+and prints each system call when it is done, a line each, on the standard error or into
+.IR file .
+Children that are forked meanwhile are traced too.
+.PP
+A line has the pid, the name of the process, the name of the call, the address where the program
+goes on, in hex, and the arguments.
+After
+.L =
+follow the result, the error in quotes, empty if there is none, and when the call began and ended, in
+nanoseconds.
+Paths are in quotes, and so are the first 32 bytes of what is read or written.
+What is left out is shown as
+.LR ... .
+A call that has not returned, as the process ended in it, has no
+.LR = .
+.PP
+The status is that of
+.IR program ,
+which also gets an interrupt that is typed.
+When a
+.I pid
+is traced, an interrupt ends the trace, and the process goes on.
+.SH EXAMPLES
+.TP
+.L "ratrace cat /proc/broken"
+Print what
+.I cat
+does.
+.TP
+.L "ratrace -o /tmp/calls rc -c 'ls | wc'"
+Trace a shell and its children into a file.
+.SH FILES
+.B /proc/*/ctl
+.br
+.B /proc/*/syscall
+.SH SEE ALSO
+.IR db (1),
+.IR ps (1),
+.IR stack (1)
+.SH BUGS
+The call by which
+.I program
+itself is executed is not shown.
+.br
+A traced program runs much more slowly, so its times tell little about it.
+.br
+A process under
+.IR db (1)
+can't be traced as well.
+A breakpoint ends the trace of its process.

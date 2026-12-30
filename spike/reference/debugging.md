@@ -388,6 +388,8 @@ What that leaves open, settled for T6:
 - **`hang`.** The registers must be there at the stop, but an exec used to enter its program with no frame. It now writes the program's first registers over the frame of its own call, and goes back through that.
   So any stop that is pending at an exec comes before the first instruction, too.
 - **A process that has not run yet** (a fork's child, a program of the boot) has no frame, so it can't stop before its first instruction. It enters its program and stops at its next interrupt or call.
+- **`startsyscall`** (T10). At the entry the process has begun nothing, and a `kill` there keeps the call from being done. The call goes with the arguments that it came with, whatever is written to `regs`. `start`, `startstop` or `step` from there runs the call without a stop at its end; `step` then does one instruction more. The mark is for one stop of any kind. A child has it if the parent's fork is traced, and shows as `pending` until its first call.
+- **`syscall`** is made from the record when it is read, with the memory as it is then. A traced exec has its path at the entry only. When the process isn't traced, or its program goes on, it is empty.
 - **The read of `ctl`** gives the pid, then a blank and the reason when there is one, and a newline. A stop that is pending shows as `pending`, so that `stack` can tell whether somebody else asked. Of a note, the text up to the first newline.
 - **`status`** says `Stopped`. **Kernel processes** refuse all these messages, as `kill`: `permission denied`.
 - **Who may write.** Anybody, as with `kill`; `ctl` opens to read, to write, or both.

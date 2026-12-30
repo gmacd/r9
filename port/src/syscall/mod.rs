@@ -38,12 +38,14 @@ pub const IOUNIT: usize = 8 * 1024;
 mod exec;
 mod file;
 mod process;
+mod text;
 
 use exec::*;
 use file::*;
 use process::*;
 
 pub(crate) use file::bounce_buffer;
+pub(crate) use text::CallText;
 
 /// Dispatch the system call `number` with `args`, the arguments in the user's x0-x5,
 /// and `frame`, the machine's opaque handle to the trap frame of this call — the frame

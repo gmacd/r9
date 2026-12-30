@@ -24,9 +24,11 @@
 //! for one and waits until the process is still, `waitstop` only waits, `start` has a stopped
 //! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.
 //! `step` does that for one instruction, and a system call is one.
+//! `startsyscall` does it up to the entry of the next system call, and from there to the end of
+//! that one.  A child that is forked meanwhile stops at its own first call.
 //! `hang` has the process, and children that it forks from then on, stop after each exec, and
 //! `nohang` ends that.  A read gives the pid and, when it is stopped, why: `stop`, `hang`,
-//! `breakpoint`, `step`, or `note` and the note, or `pending` when it is to stop, or `broken` and
+//! `breakpoint`, `step`, `syscall`, or `note` and the note, or `pending` when it is to stop, or `broken` and
 //! the reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all
 //! that still does something.  It has given back all it had when the write returns, unless a CPU
 //! still has it or another process is ending it.
@@ -48,7 +50,8 @@
 //! write ends at the end of a segment at the latest.  A write to the text is seen by that process
 //! alone, and not by a child that it forks.  So a breakpoint is a `brk` that is written there: the
 //! process stops at it when somebody waits for a stop, and else it is a fault.  The other files
-//! are only read.  `segment` has a line for each segment: its type, `R` when it is only read, where
+//! are only read.  `syscall` has the call that a traced process is in or was stopped at, as
+//! [`CallText`] says, and is empty for any other.  `segment` has a line for each segment: its type, `R` when it is only read, where
 //! it starts and ends, in hex, and how many hold its memory.  `fd` has the name of the current
 //! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
 //! device, which of its trees the file is in, the file's qid, the most that one call moves, the
@@ -87,7 +90,7 @@ use crate::proc::crash;
 use crate::proc::note::{self, Note};
 use crate::proc::{self, Pid, Reason, State};
 use crate::segment::{Kind, Segment};
-use crate::syscall::{IOUNIT, ORDWR, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{CallText, IOUNIT, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The device of processes.
 pub struct Processes;
@@ -141,6 +144,7 @@ enum File {
     Crash = 12,
     Broken = 13,
     FpRegisters = 14,
+    Call = 15,
 }
 
 impl File {
@@ -161,7 +165,7 @@ impl File {
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 12] = [
+const FILES: [(File, &str); 13] = [
     (File::Status, "status"),
     (File::Ctl, "ctl"),
     (File::Args, "args"),
@@ -173,6 +177,7 @@ const FILES: [(File, &str); 12] = [
     (File::Memory, "mem"),
     (File::Segments, "segment"),
     (File::Descriptors, "fd"),
+    (File::Call, "syscall"),
     (File::Text, "text"),
 ];
 
@@ -277,6 +282,7 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
         None => Text::format(format_args!("{pid}\n")),
         Some(Reason::Pending) => Text::format(format_args!("{pid} pending\n")),
         Some(Reason::Breakpoint) => Text::format(format_args!("{pid} breakpoint\n")),
+        Some(Reason::Call) => Text::format(format_args!("{pid} syscall\n")),
         Some(Reason::Step) => Text::format(format_args!("{pid} step\n")),
         Some(Reason::Asked) => Text::format(format_args!("{pid} stop\n")),
         Some(Reason::Exec) => Text::format(format_args!("{pid} hang\n")),
@@ -285,6 +291,15 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
         }
         Some(Reason::Broken(why)) => Text::format(format_args!("{pid} broken {why}\n")),
     })
+}
+
+/// Read the `syscall` of the process `pid` at `offset` into `buf`.
+#[inline(never)]
+fn read_call(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let Some(traced) = proc::traced(pid)? else { return Ok(0) };
+    let mut lines = Lines::new(offset, buf);
+    _ = writeln!(lines, "{}", CallText(&traced));
+    Ok(lines.len())
 }
 
 /// Read the `regs` of the process `pid` at `offset` into `buf`.
@@ -501,6 +516,7 @@ impl Dev for Processes {
             File::Memory => proc::read_memory(pid, address(offset)?, buf),
             File::Segments => read_segments(pid, offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
+            File::Call => read_call(pid, offset, buf),
             File::Text => dev::read(&*proc::text_file(pid)?, offset, buf),
             File::Ctl => Ok(dev::read_at(ctl_line(pid)?.as_bytes(), offset, buf)),
             File::Note | File::NoteGroup => Err(ERR_UNSUPPORTED),
@@ -538,6 +554,7 @@ impl Dev for Processes {
                 b"start" => proc::start(pid)?,
                 b"startstop" => proc::start_and_wait(pid)?,
                 b"step" => proc::step(pid)?,
+                b"startsyscall" => proc::trace(pid)?,
                 b"hang" => proc::set_hang(pid, true)?,
                 b"nohang" => proc::set_hang(pid, false)?,
                 _ => return Err(ERR_BADCTL),

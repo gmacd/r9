@@ -157,6 +157,7 @@ stops: ok
 breaks: ok
 steps: ok
 db: ok
+traces: ok
 broken: ok
 vectors: ok
 hello from bind

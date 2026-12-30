@@ -99,6 +99,7 @@ use crate::sleep::Wait;
 
 mod attach;
 mod broken;
+mod calls;
 pub mod crash;
 mod exec;
 mod exit;
@@ -113,6 +114,7 @@ mod times;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
+pub use calls::{Call, Traced, call, trace, traced};
 pub use exec::{
     ARGS_MAX, Arguments, ERR_CHANGED, ERR_CUT_SHORT, ERR_MANYARGS, Image, Loaded, PAIR_LEN,
     discard_aspace, load_image, load_program, replace_image,

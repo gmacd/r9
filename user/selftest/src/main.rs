@@ -62,6 +62,7 @@ mod steps;
 mod stops;
 mod texts;
 mod times;
+mod traces;
 mod usb;
 mod vectors;
 mod windows;
@@ -185,7 +186,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 63] = [
+const BOOT_PROGRAMS: [&str; 64] = [
     "acme",
     "awk",
     "basename",
@@ -223,6 +224,7 @@ const BOOT_PROGRAMS: [&str; 63] = [
     "ps",
     "pwd",
     "ramfs",
+    "ratrace",
     "rc",
     "rm",
     "screentest",
@@ -405,6 +407,7 @@ fn check_all() {
     stops::check();
     breaks::check();
     steps::check();
+    traces::check();
     broken::check();
     vectors::check();
     check_namespace();
