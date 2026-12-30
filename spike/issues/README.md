@@ -87,5 +87,6 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-92 | While a file is replaced, there is a moment without it | open |
 | S-93 | On a busy host a script of a few commands takes half a minute, or r9 stands still | done, but for the board |
 | S-94 | Near the end of its stack, a panic can't print the stack | open |
+| S-95 | A read or write of 8 KiB spends most of its time zeroing a buffer | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
