@@ -39,7 +39,7 @@ with digits is a character by its number in octal, or after
 in hexadecimal, and before another character it is that one.
 .SH EXAMPLES
 .TP
-.L "tr A-Z a-z"
+.L "tr ' ' _ <names"
 .TP
 .L "tr -cs A-Za-z '\e012' <text | sort | uniq -c"
 How often each word is in a text.

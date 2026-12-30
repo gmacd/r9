@@ -113,7 +113,7 @@ or
 .L >
 before it, the command has the selected text as its input, its output takes the place of that,
 or one of both.
-.SH OPTION
+.SH OPTIONS
 .TP
 .BI -l " file"
 Begin with what

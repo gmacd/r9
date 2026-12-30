@@ -18,8 +18,8 @@ pub struct Layout {
     /// Whether the next word follows the last without a blank.
     is_joined: bool,
     is_filled: bool,
-    /// The empty lines before the next line.
-    space: usize,
+    /// Whether an empty line comes before the next.
+    has_space: bool,
     /// Whether the last line is a heading, which no empty line follows.
     is_after_heading: bool,
 }
@@ -34,7 +34,7 @@ impl Layout {
             len: 0,
             is_joined: false,
             is_filled: true,
-            space: 0,
+            has_space: false,
             is_after_heading: false,
         }
     }
@@ -73,20 +73,20 @@ impl Layout {
             return;
         }
         self.is_after_heading = false;
-        let space = core::mem::take(&mut self.space);
-        if !self.out.is_empty() && space > 0 {
+        let has_space = core::mem::take(&mut self.has_space);
+        if !self.out.is_empty() && has_space {
             self.out.push('\n');
         }
-        self.out.extend(line.chars().map(|c| if c == FIXED_BLANK { ' ' } else { c }));
+        self.out.extend(
+            line.chars().filter(|&c| c != JOINED).map(|c| if c == FIXED_BLANK { ' ' } else { c }),
+        );
         self.out.push('\n');
     }
 
-    /// Have `lines` empty lines before the next, of which one is written, and none after a heading.
-    pub fn space(&mut self, lines: usize) {
+    /// Have an empty line before the next, but not after a heading.
+    pub fn space(&mut self) {
         self.end_line();
-        if !self.is_after_heading {
-            self.space = self.space.max(lines);
-        }
+        self.has_space |= !self.is_after_heading;
     }
 
     pub fn set_filled(&mut self, is_filled: bool) {
@@ -135,7 +135,7 @@ impl Layout {
             return;
         }
         if text.is_empty() {
-            self.space(1);
+            self.space();
             return;
         }
         if self.len == 0 {

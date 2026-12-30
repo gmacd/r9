@@ -24,11 +24,14 @@ writes the file, or its standard input, to files of 1000 lines called
 and so on.
 .TP
 .BI -n " lines"
-Have so many lines in each.
+Have so many lines in each;
+.B -l
+is the same.
 .TP
 .BI -e " expression"
 Start a piece at each line that matches.
 It is called what the first parentheses of the expression match, if there are any, with the suffix.
+There may be several of these.
 .TP
 .BI -f " stem"
 Begin the names with this, and not with
@@ -44,6 +47,12 @@ Leave out the lines that match.
 .TP
 .B -i
 Upper and lower case match each other, and names are in lower case.
+.PP
+After
+.B xzz
+there are no more names: the rest goes there too, and
+.I split
+says so.
 .SH SEE ALSO
 .IR sed (1),
 .IR regexp (6)

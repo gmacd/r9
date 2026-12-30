@@ -56,6 +56,7 @@ extern "C" fn main() {
     let mut out = Output::stdout();
     let mut is_first = true;
     let mut is_missing = false;
+    let mut shown = Vec::new();
     for title in titles {
         let paths = find(title, &sections, names_only);
         if paths.is_empty() {
@@ -63,11 +64,11 @@ extern "C" fn main() {
             is_missing = true;
         }
         for path in paths {
-            if paths_only {
-                writeln!(out, "{path}");
+            if shown.contains(&path) {
                 continue;
             }
             match read(&path) {
+                Ok(_) if paths_only => writeln!(out, "{path}"),
                 Ok(page) => {
                     if !core::mem::take(&mut is_first) {
                         out.write(b"\n");
@@ -76,6 +77,7 @@ extern "C" fn main() {
                 }
                 Err(err) => libr9::report(&path, err),
             }
+            shown.push(path);
         }
     }
     if is_missing {
@@ -93,7 +95,7 @@ fn is_section(word: &str) -> bool {
 /// The paths of the pages for `title` in the `sections`.
 fn find(title: &str, sections: &[String], names_only: bool) -> Vec<String> {
     if title.contains('/') {
-        return is_file(title).then(|| title.into()).into_iter().collect();
+        return Vec::from([title.into()]);
     }
     let title = title.to_lowercase();
     let file = if title == "intro" { "0intro" } else { &title };

@@ -72,13 +72,13 @@ enum Next {
 
 struct Setter {
     layout: Layout,
-    /// The most that a line is indented by.
+    /// The most that a paragraph is indented by from the edge, and the edge from the left.
     width: usize,
     next: Next,
     /// The indent of paragraphs that is remembered.
     indent: usize,
-    /// The empty lines between paragraphs.
-    distance: usize,
+    /// Whether there are empty lines between paragraphs.
+    is_spaced: bool,
     /// How far the edge has been moved in.
     edge: usize,
     /// The edges and indents around that one.
@@ -92,7 +92,7 @@ impl Setter {
             width,
             next: Next::Text,
             indent: INDENT,
-            distance: 1,
+            is_spaced: true,
             edge: 0,
             outer: Vec::new(),
         }
@@ -150,9 +150,9 @@ impl Setter {
             "TF" => {
                 self.paragraph(0);
                 self.indent = width.min(word(0).chars().count() + 2);
-                self.distance = 0;
+                self.is_spaced = false;
             }
-            "PD" => self.distance = number(0).unwrap_or(1),
+            "PD" => self.is_spaced = number(0) != Some(0),
             "RS" => {
                 self.outer.push((self.edge, self.indent));
                 self.edge = width.min(self.edge + number(0).unwrap_or(self.indent));
@@ -171,7 +171,7 @@ impl Setter {
             "EX" | "nf" => self.layout.set_filled(false),
             "EE" | "fi" => self.layout.set_filled(true),
             "br" => self.layout.end_line(),
-            "sp" => self.layout.space(number(0).unwrap_or(1)),
+            "sp" => self.layout.space(),
             "B" | "I" | "R" | "SM" | "L" | "DT" | "ft" => {}
             _ => return false,
         }
@@ -194,20 +194,23 @@ impl Setter {
     }
 
     fn heading(&mut self, words: &str, at: usize) {
-        self.distance = 1;
+        self.is_spaced = true;
         self.indent = INDENT;
         self.edge = 0;
         self.outer.clear();
         self.next = Next::Text;
         self.layout.set_filled(true);
-        self.layout.space(1);
+        self.layout.space();
         self.layout.heading(words, at);
         self.layout.set_indent(INDENT);
     }
 
     fn paragraph(&mut self, indent: usize) {
         self.next = Next::Text;
-        self.layout.space(self.distance);
+        self.layout.end_line();
+        if self.is_spaced {
+            self.layout.space();
+        }
         self.layout.set_indent(INDENT + self.edge + indent);
     }
 

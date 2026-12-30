@@ -21,6 +21,7 @@ xd \- print the bytes of a file
 prints 16 bytes on a line after their place in the file, once for each format given.
 Without one it is as with
 .BR -4x .
+If there are several files, the name of each comes first.
 .TP
 .B -c
 As characters, or with

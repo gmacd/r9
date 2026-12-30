@@ -392,7 +392,8 @@ fn check_man() {
     let head = format!("PAGE(1){0}r9{0}PAGE(1)\n", " ".repeat(27));
     let set = format!("{head}\nNAME\n     page - one page\n\nFILES\n     x    has y(2)\n");
     prints("man", &["./page"], &set);
-    prints("man", &["./page", "./page"], &format!("{set}\n{set}"));
+    prints("man", &["./page", "./page"], &set);
+    prints("man", &["./page", "../man/page"], &format!("{set}\n{set}"));
     misused("man", "[-Snw] [section ...] title ...", &[&[], &["-x"]]);
 
     let manual = |command: &str| {
@@ -404,6 +405,8 @@ fn check_man() {
         "man: 1: no manual page\n",
         "no man",
     );
+    manual("-w cp MV 1").expect_error("/lib/man/1/cp\n", "man: 1: no manual page\n", "no man");
+    fails("man", &["./none"], &[("./none", NOT_FOUND)]);
     manual("-w 1 4 man ramfs").expect_ok("/lib/man/1/man\n/lib/man/4/ramfs\n");
     manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
     expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");

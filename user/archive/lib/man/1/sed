@@ -123,8 +123,8 @@ are for these lines
 .PD
 .SH EXAMPLES
 .TP
-.L "sed 10q file"
-The first ten lines.
+.L "sed 3q notes"
+The first three lines.
 .TP
 .L "sed -n '/^BEGIN/,/^END/p' file"
 .TP

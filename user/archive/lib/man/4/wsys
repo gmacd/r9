@@ -25,7 +25,8 @@ The left button moves a window by its title, and changes its size at an edge or 
 Two clicks on the title have it fill the screen, or go back.
 In the text of a window it selects, and in the bar at the left it scrolls, as the wheel does.
 .PP
-The middle button has a menu for the text: to cut, snarf, paste and send it.
+The middle button has a menu for the text: to cut, snarf, paste and send it, and to
+have it follow what is printed, or stay.
 .PP
 The right one has a menu for windows: to make, delete, resize, move and hide them.
 Hidden ones are in it by their titles.

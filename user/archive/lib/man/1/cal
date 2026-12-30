@@ -26,5 +26,6 @@ The month that lost eleven days.
 .SH SEE ALSO
 .IR date (1)
 .SH BUGS
-.L "cal 26"
-is not this century.
+A year is written in full:
+.L "cal 85"
+is one of the Romans.

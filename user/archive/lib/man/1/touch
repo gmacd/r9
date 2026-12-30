@@ -18,6 +18,8 @@ Don't make it.
 .TP
 .BI -t " time"
 Set this time, in seconds since the start of 1970.
+.PP
+A directory is an error.
 .SH SEE ALSO
 .IR ls (1),
 .IR date (1)

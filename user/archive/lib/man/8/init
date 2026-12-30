@@ -42,11 +42,12 @@ or
 if there is no disk that can be written.
 .PP
 The shell reads
-.B /rc/lib/profile
-and
 .BR $home/lib/profile ,
-and the first of them starts the windows.
-If shells keep ending at once, the next reads neither.
+or
+.B /rc/lib/profile
+if the user has none, which starts the windows.
+One's own profile is best begun as a copy of that.
+If shells keep ending at once, the next reads none.
 .PP
 .I Halt
 is a function of the shell.
@@ -59,7 +60,7 @@ the files that the machine started with, in memory
 .B /rc/lib/profile
 .TP
 .B $home/lib/profile
-one's own commands for each login
+one's own, in place of that
 .SH SEE ALSO
 .IR rc (1),
 .IR diskfs (4),

@@ -37,7 +37,7 @@ The page that begins section 1.
 .TP
 .L "man mv | grep -n target"
 .TP
-.L "grep -l window /lib/man/1/*"
+.L "grep -l window /lib/man/4/*"
 Which pages have a word in them.
 .SH FILES
 .B /lib/man/*/*
