@@ -16,9 +16,7 @@ nowarn cargo xtask dist --arch riscv64
 nowarn cargo xtask clippy --arch x86-64
 nowarn cargo xtask clippy --arch riscv64
 nowarn cargo xtask test
-for m in $(ls spike/boot-expect | grep '\.txt$' | sed 's/\.txt$//'); do
-    run spike/boot-check.sh "$m"
-done
+run spike/boot-check.sh raspi4b raspi4b-sd virt virt-8g
 run spike/reset-check.sh
 run spike/disk-check.sh virt
 run spike/disk-check.sh virt fs

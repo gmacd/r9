@@ -25,6 +25,7 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+. spike/room.sh
 dir=$(mktemp -d)
 pid=
 reader=

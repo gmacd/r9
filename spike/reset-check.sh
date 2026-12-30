@@ -5,6 +5,7 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+. spike/room.sh
 log=$(mktemp)
 limit=${BOOT_TIMEOUT:-90}
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"

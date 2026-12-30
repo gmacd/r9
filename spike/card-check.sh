@@ -8,6 +8,7 @@
 set -u
 PATH=$PATH:/usr/sbin
 cd "$(dirname "$0")/.." || exit 1
+. spike/room.sh
 dir=$(mktemp -d)
 log="$dir/console"
 pid=

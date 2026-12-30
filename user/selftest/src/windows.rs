@@ -421,7 +421,8 @@ fn check_resize(screen: &Shown) {
     sleeper.expect_all("r");
     end(&[sleeper]);
 
-    let segments = names("#g");
+    let has_no_memory = || wait_quietly(|| names("#g").is_empty());
+    expect(has_no_memory(), "the memory of a window that is gone stays");
     for is_far in [false, true] {
         let drawer = libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG);
         if let Ok(Forked::Child) = drawer {
@@ -450,7 +451,7 @@ fn check_resize(screen: &Shown) {
         write_file(&format!("/proc/{drawer}/ctl"), b"kill");
         expect(libr9::wait().is_ok(), "the program that draws is lost");
         screen.expect_all(&[(20, 219, BACKGROUND), (319, 219, BACKGROUND)]);
-        expect(names("#g") == segments, "the memory of a window with many sizes stays");
+        expect(has_no_memory(), "the memory of a window with many sizes stays");
     }
 }
 

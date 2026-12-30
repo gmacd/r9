@@ -12,6 +12,7 @@ virt) width=1024 height=768 ;;
 esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+. spike/room.sh
 dir=$(mktemp -d)
 pid=
 # End QEMU and take the directory away, however the script ends.

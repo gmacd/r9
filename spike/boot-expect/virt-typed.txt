@@ -1,0 +1,67 @@
+!!the keyboard isn't quiet
+!!doesn't refuse a descriptor
+!!configuration is odd
+main9: started
+gic: self-test ok
+timer: self-test ok
+usb: xhci 1.00 on pci, 64 slots, 8 ports
+cpu 1: up
+cpu 2: up
+cpu 3: up
+cpus: self-test ok, 4 run
+r9 from the Internet
+console: ready
+sched: self-test ok
+sleep: self-test ok
+qlock: self-test ok
+preempt: self-test ok
+addrspace: self-test ok
+fork: self-test ok
+text: self-test ok
+user: self-test ok
+call: self-test ok
+memory: self-test ok
+crowd: self-test ok, 4 cpus ran processes
+speed: 4 processes compute for
+usb: 10000 commands ok, each by an interrupt
+init: starting rc
+usb: unplug 1
+usb: plug 200 high
+usb: 200 unplugs ok
+usb: input ok
+qwerty
+hubs
+no hubs
+keys
+pipeline 1
+script a b
+x is mine
+in the foreground
+!not ended
+after an interrupt
+!file does not exist
+after a dropped line
+the background goes on
+killed in the background
+in ed
+echo script $*
+?
+echo edited $*
+edited c
+init: rc ended
+x is gone
+init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+rc: cd: /loop: file does not exist
+a third shell
+chello: argument 1 is a
+chello: argument 2 is b
+chello: 14, 0xbeef, 2.928968
+chello: 1 2 3 4 5 6 7 1 2 3 4 5 6 7 8 9.5 1099511627776 end
+chello: too lon of 15
+!no end
+chello: the library is right
+chello status 2
+bin lib
+!init: rc ended
+init: exited: init: halt
+init: all memory was given back

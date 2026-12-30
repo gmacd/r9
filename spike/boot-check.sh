@@ -1,6 +1,11 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
-# usage: boot-check.sh <machine>   (raspi4b | raspi4b-sd | virt | virt-8g)
+# usage: boot-check.sh <machine> ...   (raspi4b | raspi4b-sd | virt | virt-8g)
+# Several machines run side by side.  Each one's output is printed whole when all have ended, and one that
+# fails, is killed or hangs fails the check.
+# virt is two such boots, since one would take most of the time limit: virt-selftest runs the
+# selftest, and virt-typed the USB checks and what is typed.  The others do all of theirs in one boot,
+# so what the selftest leaves behind is found there.
 # raspi4b-sd has an SD card, which is as the first disk of virt-8g.
 # The machines start without the windows, as the checks need the whole screen, but for virt-8g, which
 # has no screen: there the window system says so.
@@ -32,6 +37,31 @@
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root" || exit 1
+. spike/room.sh
+if [ $# -gt 1 ] || [ "$machine" = virt ]; then
+    # shellcheck disable=SC2046
+    set -- $(printf '%s\n' "$@" | sed 's/^virt$/virt-selftest virt-typed/')
+    parts=$(mktemp -d)
+    jobs=
+    trap 'rm -rf "$parts"' EXIT
+    trap 'kill $jobs 2>/dev/null; wait; exit 1' HUP INT TERM
+    for part; do
+        KEEP_LOG="${KEEP_LOG:+$parts/$part.log}" "$root/spike/boot-check.sh" "$part" >"$parts/$part" 2>&1 &
+        jobs="$jobs $!"
+    done
+    failed=
+    for job in $jobs; do
+        wait "$job" || failed="$failed $1"
+        echo "-- $1"
+        cat "$parts/$1"
+        shift
+    done
+    [ -n "${KEEP_LOG:-}" ] && cat "$parts"/*.log >"$KEEP_LOG"
+    [ -z "$failed" ] || echo "boot-check: failed:$failed"
+    [ -z "$failed" ]
+    exit
+fi
 expect="$root/spike/boot-expect/$machine.txt"
 log=$(mktemp)
 # raspi4b takes twice as long as virt, and longer on a busy host.
@@ -42,7 +72,7 @@ esac
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
-raspi4b | raspi4b-sd | virt | virt-8g) ;;
+raspi4b | raspi4b-sd | virt-selftest | virt-typed | virt-8g) ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
@@ -87,16 +117,19 @@ make_disk() {
         printf 'r9 disk: last sector\n' | dd of="$1" bs=512 seek=32767 conv=notrunc 2>/dev/null
 }
 
-cd "$root"
 # virt-8g is the machine without a screen and USB, and with disks.
 disk=
 files=
+tree=
+fifo=
+pid=
+followers=
+trap 'kill -9 $pid $followers 2>/dev/null; rm -rf "$log" "$disk" "$files" "$tree" "${fifo%/*}"' EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$machine" = virt-8g ]; then
     disk=$(mktemp)
     files=$(mktemp)
     tree=$(mktemp -d)
-    trap 'rm -rf "$disk" "$files" "$tree"' EXIT
-    trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
     mkdir "$tree/sub" && echo "made by the host" >"$tree/hello" && seq 5000 >"$tree/sub/numbers" &&
         cargo xtask mkfs "$files" 16M "$tree" >/dev/null 2>&1 ||
@@ -116,13 +149,11 @@ if [ "$machine" = virt-8g ]; then
     set -- -drive "if=none,file=$file,format=raw,id=d1" -device virtio-blk-device,drive=d1 "$@"
 elif [ "$machine" = raspi4b-sd ]; then
     disk=$(mktemp)
-    trap 'rm -f "$disk"' EXIT
-    trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
     args=$(qemu_args raspi4b --no-windows) || exit 1
     set -- $args -drive "if=sd,file=$(printf '%s' "$disk" | sed 's/,/,,/g'),format=raw"
 else
-    args=$(qemu_args "$machine" --no-windows) || exit 1
+    args=$(qemu_args "${machine%-*}" --no-windows) || exit 1
     set -- $args
 fi
 
@@ -133,7 +164,7 @@ AGAIN=100
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
-if [ "$machine" = virt ]; then
+if [ "$machine" != "${machine#virt-[st]}" ]; then
     mkfifo "$fifo.in" "$fifo.out"
     # Opened to read as well, so that neither side waits for the other to open its end.
     exec 4<>"$fifo.in" 5<>"$fifo.out"
@@ -166,8 +197,7 @@ plug_as_told() {
         esac
     done
 }
-followers=
-if [ "$machine" = virt ]; then
+if [ "$machine" != "${machine#virt-[st]}" ]; then
     mkfifo "$fifo.log"
     tail -n +1 --pid=$pid -f "$log" >"$fifo.log" 2>/dev/null &
     followers=$!
@@ -207,11 +237,17 @@ while [ $i -lt $((limit * 5)) ]; do
     i=$((i + 1))
 done
 kill $pid 2>/dev/null
+# One that is stopped or stuck doesn't end by that.
+ticks=0
+while kill -0 $pid 2>/dev/null && [ $ticks -lt 50 ]; do sleep 0.1; ticks=$((ticks + 1)); done
+kill -9 $pid 2>/dev/null
 wait $pid 2>/dev/null
+pid=
 exec 3>&-
 if [ -n "$followers" ]; then
     kill $followers 2>/dev/null
     wait $followers 2>/dev/null
+    followers=
     exec 4>&- 5>&-
 fi
 rm -r "${fifo%/*}"

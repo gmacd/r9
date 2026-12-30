@@ -16,6 +16,7 @@ machine=${1:-virt}
 part=${2:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+. spike/room.sh
 dir=$(mktemp -d)
 log="$dir/console"
 limit=${BOOT_TIMEOUT:-90}
