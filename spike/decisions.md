@@ -593,6 +593,17 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 2026-12-30, S-101. The limit is by size and not by count: a quarter of the stack, 16 bytes for each argument included. It replaces 64 arguments and 8 KiB. Plan 9 has
 400 KiB on a PC and 1 MiB on the Pi. More would need a larger stack, whose pages every process has from the start.
 
+## 86. `halt` waits up to 10 s, for shells and for programs with a window
+
+2026-12-30, S-82 and S-68. The user decided: 10 s, a word after 2 s, a second `halt` ends the wait, and `acme` saves its text. How it is done:
+
+- `init` has the windows deleted by a process of its own, as a window system that hangs must not hold `init`. `wsys` has a new file, `groups`, with a process of the note group of each window.
+- The window of a shell that halts stays until its `sigexit` is done.
+- A second `halt` counts from the moment that the word was said. One that comes in the first 2 s ends the wait then, and so two at nearly the same time have as long as before.
+- The kernel's console isn't on the screen. So the word is in a window too, which takes the second `halt`. At the serial console the first shell takes it, or `init` when that shell is gone.
+- The server of a disk has its own 15 s after that.
+- `spike/halt-check.sh` tries all this, and is in the gate.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.

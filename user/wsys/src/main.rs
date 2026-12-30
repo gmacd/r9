@@ -6,8 +6,9 @@
 //! `delete`, and for the text `cut`, `snarf`, `paste`, `send` and `scroll`.  Beside them are `sweep`, whose read gives the `x y width height` of what is drawn
 //! with the right button down, `pick`, whose read gives the number of the window that is clicked
 //! with it, `drag`, whose read gives that of the window that is moved with it, and `hidden`, with
-//! the number and the label of each hidden window on a line.  With another button the first three
-//! are empty.
+//! the number and the label of each hidden window on a line, and `groups`, with the number of each
+//! window on a line, and a process of the note group that its keys send notes to.  With another
+//! button the first three are empty.
 //!
 //! The current window, whose frame is the bright one, has the keyboard, and the mouse
 //! while that is over it.  A click with the left button in another makes that the current

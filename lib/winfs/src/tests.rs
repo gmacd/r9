@@ -1073,7 +1073,7 @@ fn the_files_say_what_the_window_is() {
     client.attach("new").unwrap();
     let mut paths = Vec::new();
     const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl text snarf";
-    for (path, wanted) in [("", "sweep pick drag hidden 1 2"), ("1", FILES)] {
+    for (path, wanted) in [("", "sweep pick drag hidden groups 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
         let mut rest = &data[..];

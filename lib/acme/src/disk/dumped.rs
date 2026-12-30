@@ -507,6 +507,7 @@ fn a_rescue_does_what_it_can() {
         let is_home = whole[0].starts_with("/h/");
         assert!(is_home || why == "disk error", "{at} {why}: {said}");
         assert_eq!(said.contains("not in /h: disk error"), !is_home, "{said}");
+        assert_eq!(said.contains(", which a halt empties"), !is_home, "{said}");
         assert!(!is_home || parts.is_empty(), "{said}");
         steps
     };

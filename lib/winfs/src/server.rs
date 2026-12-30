@@ -147,13 +147,16 @@ enum Shared {
     Ask(Question),
     /// The number and the label of each hidden window, on a line.
     Hidden,
+    /// The number of each window, on a line, and the process whose note group it has.
+    Groups,
 }
 
-const SHARED: [(Shared, &str); 4] = [
+const SHARED: [(Shared, &str); 5] = [
     (Shared::Ask(Question::Sweep), "sweep"),
     (Shared::Ask(Question::Pick), "pick"),
     (Shared::Ask(Question::Drag), "drag"),
     (Shared::Hidden, "hidden"),
+    (Shared::Groups, "groups"),
 ];
 
 /// A file or directory.
@@ -176,6 +179,7 @@ impl Node {
             Node::Root => (0, QTDIR),
             Node::Shared(Shared::Ask(question)) => (8 + question as u64, 0),
             Node::Shared(Shared::Hidden) => (11, 0),
+            Node::Shared(Shared::Groups) => (12, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
             Node::Window(id) => (u64::from(id) << 4, QTDIR),
@@ -706,6 +710,10 @@ impl<M: Memory> Server<M> {
                 data.extend_from_slice(part(&self.desk.hidden_list(), offset, count));
                 return Ok(true);
             }
+            Node::Shared(Shared::Groups) => {
+                data.extend_from_slice(part(&self.consoles.group_list(), offset, count));
+                return Ok(true);
+            }
             Node::Link(Link::Start) => return self.hand.read_start(tag).map(|()| false),
             _ => return self.read_dir(fid, offset, count, data).map(|()| true),
         };
@@ -774,6 +782,9 @@ impl<M: Memory> Server<M> {
             }
             Node::Shared(Shared::Hidden) => {
                 ("hidden".into(), 0o444, self.desk.hidden_list().len() as u64)
+            }
+            Node::Shared(Shared::Groups) => {
+                ("groups".into(), 0o444, self.consoles.group_list().len() as u64)
             }
             Node::Shared(shared) => {
                 let (_, name) =

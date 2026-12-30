@@ -22,6 +22,7 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -196,6 +197,14 @@ impl Consoles {
         }
         console.reads.push_back(Read { tag, fid, count, is_noted: false });
         Ok(())
+    }
+
+    /// The number of each window on a line, those made first first, and the process whose note
+    /// group gets its notes, if it has one.
+    pub fn group_list(&self) -> String {
+        let group = |console: &Console| console.group.map(|pid| format!(" {pid}"));
+        let line = |(window, console)| format!("{window}{}\n", group(console).unwrap_or_default());
+        self.windows.iter().map(line).collect()
     }
 
     /// Print `data`, and return whether the write is to be answered now.

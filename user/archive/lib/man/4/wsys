@@ -72,6 +72,9 @@ gives that of the window that is moved with it
 .TP
 .B /mnt/hidden
 has a line for each hidden window, with its number and title
+.TP
+.B /mnt/groups
+has a line for each window, with its number and a process of the note group that gets its notes
 .PD
 .PP
 A program in a window finds its own in
