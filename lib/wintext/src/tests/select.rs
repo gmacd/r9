@@ -268,6 +268,31 @@ fn what_is_sent_comes_before_the_line_that_is_typed() {
     assert_eq!(window.reads().concat().len(), LINE_LEN + 1);
 }
 
+#[test]
+fn what_is_sent_changes_nothing_of_the_line_that_is_typed() {
+    let mut window = Window::new();
+    let keys: String =
+        (1..' ' as u8).filter(|b| !b"\x03\x04\x08\n\r\x15".contains(b)).map(char::from).collect();
+    window.type_all(&keys);
+    send(&mut window, "a\x01b").unwrap();
+    assert_eq!(window.reads(), ["ab\n"]);
+    window.type_all("\u{85}\n");
+    assert_eq!(window.reads(), [format!("{keys}\u{85}\n")]);
+}
+
+#[test]
+fn what_is_sent_leaves_what_was_printed() {
+    let mut window = Window::new();
+    window.terminal.write(b"% ");
+    window.type_all("ab");
+    window.terminal.write(b"out");
+    send(&mut window, "date").unwrap();
+    assert_eq!(window.reads(), ["date\n"]);
+    assert_eq!(window.rows()[..3], ["% aboutdate", "ab", ""]);
+    window.type_all("c\n");
+    assert_eq!(window.reads(), ["abc\n"]);
+}
+
 /// What `text` types: no other control characters than newlines and tabs, and a return as newline.
 fn cleaned(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");

@@ -250,7 +250,7 @@ impl Line {
     }
 
     /// Remove the pending line, and return how many columns its echo took.
-    fn remove_pending(&mut self) -> usize {
+    pub fn remove_pending(&mut self) -> usize {
         let mut columns = 0;
         while self.pending() > 0 {
             columns += self.remove_last();

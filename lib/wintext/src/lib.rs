@@ -158,7 +158,8 @@ impl Terminal {
     }
 
     /// Paste `text` with a newline at its end before the line that is not complete, which is typed
-    /// again after it.
+    /// again after it as it was.  What was printed since that was typed stays on the screen, and so
+    /// does the echo then.
     pub fn send(&mut self, text: Rc<[u8]>) -> Result<(), &'static str> {
         if text.is_empty() {
             return Ok(());
@@ -170,8 +171,9 @@ impl Terminal {
         rest.extend(self.line.pending_bytes());
         let paste = Paste::new(text, rest);
         self.check_paste(&paste, 0)?;
-        if self.line.pending() > 0 {
-            self.type_char(KILL);
+        let columns = self.line.remove_pending();
+        if self.is_apart {
+            self.text.rub_out(columns);
         }
         self.start_paste(paste)
     }
