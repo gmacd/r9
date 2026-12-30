@@ -198,6 +198,8 @@ while [ $i -lt $((limit * 5)) ]; do
     sleep 0.2
     i=$((i + 1))
 done
+# The stack comes after the message of a panic.
+if grep -q "panic" "$log"; then sleep 1; fi
 kill $pid 2>/dev/null
 wait $pid 2>/dev/null
 exec 3>&-

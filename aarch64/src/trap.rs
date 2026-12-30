@@ -2,8 +2,10 @@ use core::arch::asm;
 #[cfg(not(test))]
 use core::cell::SyncUnsafeCell;
 use core::fmt;
+use core::mem::offset_of;
 
 use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
+use crate::stack::Place;
 use crate::{fatal, gic};
 use port::arch::Owned;
 use port::mach::MAX_CPUS;
@@ -38,7 +40,9 @@ mod entry {
 
     use port::mach::Mach;
 
-    use super::{EMERGENCY_STACK_SIZE, EMERGENCY_STACKS, TrapFrame, stack_overflow, trap_unsafe};
+    use super::{
+        EMERGENCY_STACK_SIZE, EMERGENCY_STACKS, RECORD, TrapFrame, stack_overflow, trap_unsafe,
+    };
 
     /// The exception vector table for exceptions taken to EL1: 16 entries of
     /// 128 bytes (Arm ARM DDI 0487 M.d, D1.4.1.6).  Each entry makes room for
@@ -86,6 +90,8 @@ mod entry {
         add x1, x1, :lo12:{stacks}
         add x0, x1, x0, lsl #{stack_shift}
         mov sp, x0
+        mov x0, x29
+        mov x1, x30
         b {stack_overflow}
         "#,
             frame_size = const size_of::<TrapFrame>(),
@@ -102,7 +108,7 @@ mod entry {
     /// frame and return from the exception.  On entry SP points to the frame,
     /// x0 and x1 are saved in it, and x1 holds the vector index.
     #[unsafe(naked)]
-    unsafe extern "C" fn trap_entry() {
+    pub(super) unsafe extern "C" fn trap_entry() {
         naked_asm!(
             r#"
         stp x2, x3, [sp, #{x2}]
@@ -135,8 +141,9 @@ mod entry {
         mrs x3, far_el1
         stp x2, x3, [sp, #{esr_el1}]
 
-        // trap_unsafe(frame, vector)
+        // trap_unsafe(frame, vector), and x29 and x30 in the frame are a frame record
         mov x0, sp
+        add x29, sp, #{x29}
         bl {trap_unsafe}
 
         ldp x2, x3, [sp, #{elr_el1}]
@@ -183,6 +190,7 @@ mod entry {
             x24 = const offset_of!(TrapFrame, x24),
             x26 = const offset_of!(TrapFrame, x26),
             x28 = const offset_of!(TrapFrame, x28),
+            x29 = const RECORD,
             x30 = const offset_of!(TrapFrame, x30),
             sp_el0 = const offset_of!(TrapFrame, sp_el0),
             elr_el1 = const offset_of!(TrapFrame, elr_el1),
@@ -194,12 +202,52 @@ mod entry {
 
 /// Called from the exception vector entry when the entry test finds SP out
 /// of a kernel stack: SP has been switched to this CPU's [`EmergencyStack`], and this
-/// panics with a message that names the overflow.  The panic handler prints
-/// it and halts.
+/// ends the kernel with a message that names the overflow and the stack that did, whose x29 and x30
+/// these are.
 #[cfg(not(test))]
-fn stack_overflow() -> ! {
-    panic!("kernel stack overflow")
+extern "C" fn stack_overflow(fp: u64, lr: u64) -> ! {
+    let pc: u64;
+    // SAFETY: this reads where the exception came from.
+    unsafe { asm!("mrs {}, elr_el1", out(reg) pc, options(nomem, nostack, preserves_flags)) };
+    fatal::die(format_args!("panic: kernel stack overflow\n"), Some(Place { pc, lr, fp }))
 }
+
+/// Where the addresses of the emergency stacks are.
+#[cfg(not(test))]
+pub fn emergency_stacks() -> core::ops::Range<usize> {
+    let start = EMERGENCY_STACKS.get().addr();
+    start..start + MAX_CPUS * EMERGENCY_STACK_SIZE
+}
+
+/// Where the record of what was interrupted is in a [`TrapFrame`]: its x29 and x30.
+const RECORD: usize = offset_of!(TrapFrame, x29);
+const _: () = assert!(offset_of!(TrapFrame, x30) == RECORD + 8);
+
+/// The bytes of `trap_entry` up to behind its only call, that of [`trap_unsafe`]: 28 instructions.
+#[cfg(not(test))]
+const ENTRY_LEN: u64 = 28 * 4;
+
+/// Whether `address` is where [`trap_unsafe`] returns to.
+#[cfg(not(test))]
+pub fn is_from_trap(address: u64) -> bool {
+    address == entry::trap_entry as *const () as u64 + ENTRY_LEN
+}
+
+/// Where the kernel was when it took an exception, or `None` if a program did.  `read` reads a word
+/// of the [`TrapFrame`], by how far it is from the frame's record.
+pub fn interrupted(read: impl Fn(i64) -> Option<u64>) -> Option<Place> {
+    let read = |offset: usize| read(offset as i64 - RECORD as i64);
+    let is_kernel = read(offset_of!(TrapFrame, spsr_el1))? & SPSR_MODE != 0;
+    let [pc, lr, fp] = [
+        read(offset_of!(TrapFrame, elr_el1))?,
+        read(offset_of!(TrapFrame, x30))?,
+        read(offset_of!(TrapFrame, x29))?,
+    ];
+    is_kernel.then_some(Place { pc, lr, fp })
+}
+
+/// The bits of SPSR_EL1 that are 0 for an exception from user mode in AArch64.
+const SPSR_MODE: u64 = 0x1f;
 
 /// IRQ mask bit in DAIF.
 #[cfg(not(test))]
@@ -503,7 +551,9 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     }
 
     let (kind, source) = (KINDS[vector % 4], SOURCES[(vector / 4) % 4]);
-    fatal::die(format_args!("{frame:#?}\npanic: Unhandled {kind} from {source}\n"));
+    let place = Place { pc: frame.elr_el1, lr: frame.x30, fp: frame.x29 };
+    let place = (!from_el0).then_some(place);
+    fatal::die(format_args!("{frame:#?}\npanic: Unhandled {kind} from {source}\n"), place);
 }
 
 /// Unmask IRQs.

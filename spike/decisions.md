@@ -552,3 +552,20 @@ as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails en
 - It is done at the start and not by whoever misses the file, as another program may be in the middle of a replacement then.
 - Nothing is removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
 - The check of the disk sees all names anyway, so a start without such a name costs nothing more, and one with it reads only the directories that have one.
+
+## 92. The kernel has frame records only in functions that call others
+
+2026-12-30, M17-T12. Programs have them in all functions (67). For the kernel that was measured, and is far over the 3 % at which 67 says to look again. Instructions, counted by
+QEMU with `-icount` on one CPU, the same programs in each kernel; `checkpoints/M17-T12.md` has how.
+
+| | none | all functions | only those that call |
+|---|---|---|---|
+| a null call (`nsec`) | 484 | 558, +15 % | 510, +5.4 % |
+| `sleep(0)` | 1929 | 2222, +15 % | 2009, +4.1 % |
+| a byte through a pipe and one back | 19190 | 21132, +10 % | 19710, +2.7 % |
+| `ls -l /rc/bin`, 100 times | 0.39 s | 0.43 s | 0.42 s |
+| `sort`, 100 times | 1.24 s | 1.30 s, +4.8 % | 1.28 s, +3.2 % |
+| `cat` through a pipe into a file, 100 times | 2.15 s | 2.22 s, +3.3 % | 2.19 s, +1.9 % |
+
+What is lost: when a function that calls nothing faults, its caller is only in x30, and is printed as `perhaps`. A `panic!` is always in a function that calls. The other way out is
+no records at all, and then no stacks. It is still over 3 % for a bare call, so it is Graham's to confirm. The time on the board is not measured.

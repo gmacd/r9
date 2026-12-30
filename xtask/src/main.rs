@@ -285,7 +285,9 @@ fn stop_check(matches: &clap::ArgMatches) -> Result<()> {
     let (elf, image) = (dir.join("aarch64"), dir.join("aarch64-qemu.gz"));
     let said = stopcheck::check(&Arch::Aarch64.qemu_system(), &args, &elf, &image)
         .map_err(|err| format!("stop-check {machine:?}: {err}"))?;
-    println!("stop-check {machine:?}: {said}");
+    for line in said {
+        println!("stop-check {machine:?}: {line}");
+    }
     Ok(())
 }
 
@@ -884,16 +886,25 @@ impl DistStep {
     fn run(self) -> Result<()> {
         match self.arch {
             Arch::Aarch64 => {
+                let dir = workspace().join("target").join(self.arch.target());
+                let dir = dir.join(self.profile.dir());
+                let text = frames::disassembly(&dir.join("aarch64"), self.verbose)?;
                 if self.profile == Profile::Debug {
-                    let kernel = format!("target/{}/debug/aarch64", self.arch.target());
-                    frames::check(&workspace().join(kernel), self.verbose)?;
+                    frames::check(&text)?;
                 }
+                records::check(&text, &records::KERNEL)?;
+                programs::name_kernel(
+                    &dir.join("aarch64"),
+                    &dir.join("aarch64-named"),
+                    &dir.join("aarch64.names"),
+                    self.verbose,
+                )?;
 
                 // Qemu needs a flat binary in order to handle device tree files correctly
                 let mut cmd = Command::new(objcopy());
                 cmd.arg("-O");
                 cmd.arg("binary");
-                cmd.arg(format!("target/{}/{}/aarch64", self.arch.target(), self.profile.dir()));
+                cmd.arg(dir.join("aarch64-named"));
                 cmd.arg(format!(
                     "target/{}/{}/aarch64-qemu",
                     self.arch.target(),

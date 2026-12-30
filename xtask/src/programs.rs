@@ -34,7 +34,7 @@ pub fn ship(built: &Path, names: &[String], out: &Path, verbose: bool) -> Result
 /// Make the program `built` into `out`, with its table of names in the file `table` on the way,
 /// and return its bytes.  No segment holds the table, so the kernel doesn't load it.
 fn ship_one(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<Vec<u8>> {
-    records::check(&frames::disassembly(built, verbose)?)?;
+    records::check(&frames::disassembly(built, verbose)?, &[])?;
     let functions = names::functions(built, verbose)?;
     fs::write(table, names::table(&functions)?)?;
     let mut section = OsString::from(format!("{SECTION}="));
@@ -42,6 +42,18 @@ fn ship_one(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<Vec
     let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
     cmd.arg("--strip-all").arg("--add-section").arg(section).arg(built).arg(out);
     finish(&mut cmd, out, &functions, verbose)
+}
+
+/// Make the kernel `built` into `out`, with the names of its functions in the room that it has for
+/// them, and the table in the file `table` on the way.  A table that is too long is an error.
+pub fn name_kernel(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<()> {
+    let functions = names::functions(built, verbose)?;
+    fs::write(table, names::table(&functions)?)?;
+    let mut section = OsString::from(format!("{SECTION}="));
+    section.push(table);
+    let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
+    cmd.arg("--update-section").arg(section).arg(built).arg(out);
+    finish(&mut cmd, out, &functions, verbose).map(|_| ())
 }
 
 /// Have `cmd` make the program `out`, and return its bytes if its table has `functions`.

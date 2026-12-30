@@ -201,7 +201,7 @@ other_core:
 first_core:
 	// Set up the initial stack using the physical address: SP at the top
 	// of the slot, with the guard half of the slot below it unused.
-	ldr	x0, =stack
+	ldr	x0, =boot_stack
 	ldr	x2, =(KZERO)
 	sub	x0, x0, x2
 	add	x0, x0, x19
@@ -246,7 +246,7 @@ first_core:
 	// In the higher half, go on in main9 at the top of the same stack with
 	// its virtual address, and pass the DTB at the virtual address the kernel
 	// mappings give it: KZERO + physical address - load offset.
-	ldr	x21, =stack
+	ldr	x21, =boot_stack
 	add	x21, x21, #SLOTSZ
 	ldr	x22, =(KZERO)
 	add	x22, x22, x27
@@ -288,6 +288,7 @@ higher_half:
 
 	// Jump to rust
 	mov	sp, x21
+	mov	x29, xzr		// No frame record before this
 	mov	x0, x22
 	blr	x23
 
@@ -318,4 +319,5 @@ dnr:	wfe
 
 .bss
 .balign	SLOTSZ
-stack:	.space SLOTSZ
+.globl boot_stack
+boot_stack:	.space SLOTSZ
