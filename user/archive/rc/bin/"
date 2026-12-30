@@ -1,7 +1,7 @@
 #!/bin/rc
 # Print the commands in the file $history that start with the arguments, each once and the last one
 # last. With -1, or without arguments, it is only the last. Commands that start with " don't count.
-if(~ $#history 0){
+if(~ $"history ''){
 	echo '": there is no $history' >[1=2]
 	exit 'no history'
 }

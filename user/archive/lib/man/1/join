@@ -10,6 +10,8 @@ join \- put together the lines of two files that have a field in common
 ] [
 .BI -e " s"
 ] [
+.BI -j "n m"
+] [
 .BI -1 " m"
 ] [
 .BI -2 " m"

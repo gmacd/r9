@@ -7,7 +7,8 @@
 //!   section of a page gives.  With `-S` it is only that of a file.  One with a `/` is a path.
 //! - `-w` prints the paths of the pages, and `-n` is how it is without a flag.
 //!
-//! A title without a page is reported, and the status is then `no man`.
+//! A title without a page is reported, and the status is then `no man`.  A page that can't be read
+//! is reported with its error, which is the status when each title has a page.
 
 #![no_std]
 #![no_main]
@@ -142,6 +143,9 @@ fn entries(dir: &str) -> Result<Vec<String>, Error> {
 }
 
 fn read(path: &str) -> Result<String, Error> {
+    if libr9::path_stat(path)?.is_dir() {
+        return Err("is a directory".into());
+    }
     let mut input = Input::open(path)?;
     let mut bytes = Vec::new();
     while let Some(block) = input.block()? {

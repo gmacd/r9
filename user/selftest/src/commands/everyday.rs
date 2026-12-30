@@ -407,6 +407,8 @@ fn check_man() {
     );
     manual("-w cp MV 1").expect_error("/lib/man/1/cp\n", "man: 1: no manual page\n", "no man");
     fails("man", &["./none"], &[("./none", NOT_FOUND)]);
+    fails("man", &["../man"], &[("../man", IS_DIR)]);
+    fails("man", &["-w", "../man"], &[("../man", IS_DIR)]);
     manual("-w 1 4 man ramfs").expect_ok("/lib/man/1/man\n/lib/man/4/ramfs\n");
     manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
     expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");
@@ -436,5 +438,6 @@ fn check_history() {
     shell("'\"' -1 for", b"").expect_ok("for(i in b){\n\techo $i\n}\n");
     shell("'\"' x", b"").expect_ok("");
     shell("history=(); '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
+    shell("history=''; '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
     libr9::println!("history: ok");
 }

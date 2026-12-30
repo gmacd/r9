@@ -72,6 +72,10 @@ The shell empties it when it can't write to the file.
 The file only grows.
 It takes additions only, so remove it to start again.
 .PP
+Shells that write at the same time can lose commands when there is no disk, and with a file that
+wasn't made by the shell and so isn't one for additions only.
+Remove such a file.
+.PP
 Until files have owners that are checked, others can read it.
 .PP
 A command with the character 1 in it comes back with a newline there.

@@ -77,9 +77,7 @@ impl Layout {
         if !self.out.is_empty() && has_space {
             self.out.push('\n');
         }
-        self.out.extend(
-            line.chars().filter(|&c| c != JOINED).map(|c| if c == FIXED_BLANK { ' ' } else { c }),
-        );
+        self.out.extend(line.chars().map(|c| if c == FIXED_BLANK { ' ' } else { c }));
         self.out.push('\n');
     }
 
@@ -120,7 +118,8 @@ impl Layout {
 
     pub fn text(&mut self, text: &str) {
         let is_open = text.ends_with(JOINED);
-        let text = text.trim_end_matches(JOINED);
+        let text: String = text.chars().filter(|&c| c != JOINED).collect();
+        let text = text.as_str();
         if self.is_filled && !text.is_empty() {
             if text.starts_with([' ', '\t']) {
                 self.end_line();
@@ -171,8 +170,10 @@ impl Layout {
     }
 
     fn put(&mut self, text: &str) {
-        self.line += text;
-        self.len += text.chars().count();
+        for c in text.chars().filter(|&c| c != JOINED) {
+            self.line.push(c);
+            self.len += 1;
+        }
     }
 
     fn pad(&mut self, count: usize) {

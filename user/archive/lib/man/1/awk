@@ -24,7 +24,7 @@ The program is an argument, or in the files of
 .BR -f .
 An operand
 .I var=value
-sets a variable when its turn comes.
+sets a variable when its turn comes; the shell wants quotes around it.
 .TP
 .BI -F " fs"
 What separates fields;

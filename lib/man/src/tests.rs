@@ -131,7 +131,8 @@ fn what_was_set_is_reset() {
     let expected =
         "\n     a        b\n              c\n\n              d    e\n\n     f        g\n";
     assert_eq!(set(inside), expected);
-    assert_eq!(set(".TP\n.PP\na b\n.TP\n.SH B\nc"), "\n     a b\n\nB\n     c\n");
+    assert_eq!(set(".TP\n.PP\na\nb\n.TP\n.SH B\nc"), "\n     a b\n\nB\n     c\n");
+    assert_eq!(set(".TP 9\na\nb\n.SH C\n.TP\nd\ne"), "\n     a        b\n\nC\n     d    e\n");
 }
 
 #[test]
@@ -139,6 +140,10 @@ fn what_only_the_setter_sees_is_not_printed() {
     assert_eq!(set("a\\ b\\0c\\c d\n.L x\\c\n"), "     a b c d `x'\n");
     assert_eq!(set(".nf\na  \nb\\c\nc"), "     a\n     bc\n");
     assert_eq!(format("\n\n.sp\na", 30), "     a\n");
+    let full = "aaaa\\cb bbbbb ccccc ddddddd \\c eee";
+    assert_eq!(format(full, 30), "     aaaab bbbbb ccccc ddddddd\n     eee\n");
+    assert_eq!(set(".TP 9\n.B a\\cb\nc"), "\n     ab       c\n");
+    assert_eq!(set(".IP \\c\n.SH \\c\na"), "\n     a\n");
 }
 
 #[test]

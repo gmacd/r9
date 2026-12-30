@@ -1757,6 +1757,12 @@ fn a_history_is_kept_command_by_command() {
     let mut fake = with_history(&["false\n", &too_long, &too_long], WINDOW);
     let (output, errors, _) = outcome(&mut fake, &["-i"]);
     assert_eq!((&*output, errors.matches("bad argument").count()), ("false 0\n 0\n", 1));
+
+    let mut fake = with_history(&["echo $#history\n", "echo $#history\n"], WINDOW);
+    fake.window_interrupts = 1;
+    let descriptors = fake.process.descriptors.len();
+    assert_eq!(outcome(&mut fake, &["-i"]).0, "1\n", "the second, as the first is given up");
+    assert_eq!((fake.window_interrupts, fake.process.descriptors.len()), (0, descriptors));
 }
 
 /// `""` of the profile prints the command that `"` gives it, and runs it in the shell.

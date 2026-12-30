@@ -30,7 +30,9 @@ to allow,
 .B -
 to forbid and
 .B =
-to allow this and nothing else
+to allow this and nothing else;
+the shell wants quotes around one with
+.B =
 .TP
 .I what
 letters of

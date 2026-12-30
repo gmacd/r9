@@ -70,7 +70,7 @@ The older
 .B -m.n
 for a key counts from 0, and the second place is the first that isn't in it.
 .B -T
-does nothing.
+takes the name of a directory and does nothing with it.
 .SH EXAMPLES
 .TP
 .L "du -a | sort -rn | sed 10q"
