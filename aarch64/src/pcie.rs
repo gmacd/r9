@@ -463,7 +463,7 @@ impl Bar {
 }
 
 /// What the device tree says about the link to RP1.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     outbound: Outbound,
 
@@ -1234,6 +1234,7 @@ pub mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc as Shared;
+    use std::sync::OnceLock;
 
     static PI500_DTB: &[u8] = include_bytes!("../lib/bcm2712-rpi-500.dtb");
     static RPI4_DTB: &[u8] = include_bytes!("../lib/bcm2711-rpi-4-b.dtb");
@@ -1302,13 +1303,16 @@ pub mod tests {
     const MIP_END: u64 = MIP + 0xc0;
 
     /// What the stock tree says, which Miri takes as given, because it reads the
-    /// tree too slowly.
-    fn stock_plan() -> Plan {
-        if cfg!(miri) {
-            return expected_plan();
-        }
-        let dt = DeviceTree::new(PI500_DTB).unwrap();
-        Plan::new(&dt, find(&dt).unwrap()).unwrap()
+    /// tree too slowly.  Emulation is slow at it too, so it is read once.
+    fn stock_plan() -> &'static Plan {
+        static PLAN: OnceLock<Plan> = OnceLock::new();
+        PLAN.get_or_init(|| {
+            if cfg!(miri) {
+                return expected_plan();
+            }
+            let dt = DeviceTree::new(PI500_DTB).unwrap();
+            Plan::new(&dt, find(&dt).unwrap()).unwrap()
+        })
     }
 
     /// What the stock tree must say.
@@ -1943,7 +1947,7 @@ pub mod tests {
     fn try_init(board: Board) -> (Result<Rp1<FakeRegisters>>, Shared<RefCell<Board>>) {
         let board = Shared::new(RefCell::new(board));
         let rc = Rc { regs: FakeRegisters { board: board.clone(), at: None } };
-        let rp1 = Rp1::new(rc, &stock_plan(), &wait_on(&board));
+        let rp1 = Rp1::new(rc, stock_plan(), &wait_on(&board));
         (rp1, board)
     }
 
