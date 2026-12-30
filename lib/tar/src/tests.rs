@@ -156,6 +156,43 @@ fn a_header_is_as_the_format_says() {
     assert_eq!(block[148..156], *format!("{:06o}\0 ", sum - own + 8 * 32).as_bytes());
 }
 
+/// Names at the limits of the two fields take one block, and others an extended header.  All are
+/// read again as they were.
+#[test]
+fn names_at_the_limits() {
+    let part = |len: usize| "n".repeat(len);
+    for (name, blocks) in [
+        (part(100), 1),
+        (part(101), 3),
+        (format!("{}/{}", part(155), part(100)), 1),
+        (format!("{}/{}", part(156), part(100)), 3),
+        (format!("{}/{}", part(155), part(101)), 3),
+        (format!("/{}", part(100)), 3),
+        (format!("{}/", part(100)), 3),
+        (format!("{}/", part(99)), 1),
+    ] {
+        let made = header(&file(&name, 0), &POSIX).expect("a header");
+        assert_eq!(made.len(), blocks * BLOCK, "{name}");
+        assert_eq!(members(&made, 512, false).expect("an archive").0[0].0.name, name);
+    }
+}
+
+#[test]
+fn what_has_no_room_or_no_place_is_left_out() {
+    for (owner, wanted) in [("é".repeat(20), "é".repeat(15)), ("u".repeat(32), "u".repeat(31))] {
+        let member = Member { mode: 0o100644, user: owner.clone(), group: owner, ..file("a", 0) };
+        let made = header(&member, &POSIX).expect("a header");
+        assert_eq!(&made[100..108], b"0000644\0");
+        let found = &members(&made, 512, false).expect("an archive").0[0].0;
+        assert_eq!((&found.user, &found.group), (&wanted, &wanted));
+    }
+    let good = archive(&[(file("a", 0), b"")]);
+    let gnu = changed(&changed(&good, 345, b"12345"), 257, b"ustar  \0");
+    assert_eq!(&*members(&gnu, 512, false).expect("an archive").0[0].0.name, "a");
+    let blank = changed(&good, 124, b"            ");
+    assert_eq!(members(&blank, 512, false).expect("an archive").0.len(), 1);
+}
+
 /// An old header has no names of owners and no room for a long name.
 #[test]
 fn the_old_format() {
@@ -205,6 +242,7 @@ fn members_of_other_kinds() {
         (b'2', Kind::Other("symbolic link")),
         (b'3', Kind::Other("device")),
         (b'6', Kind::Other("pipe")),
+        (b's', Kind::Other("symbolic link")),
         (b'S', Kind::Other("member of an unknown kind")),
     ] {
         let (found, _) = members(&changed(&good, 156, &[kind]), 512, false).expect("an archive");
@@ -214,8 +252,18 @@ fn members_of_other_kinds() {
     assert_eq!(found[0].0.kind, Kind::Directory);
     let (found, _) = members(&changed(&good, 100, b"0040755\0"), 512, false).expect("an archive");
     assert_eq!((found[0].0.kind, found[0].0.mode), (Kind::Directory, 0o755));
-    let link = changed(&changed(&good, 124, b"00000001000\0"), 156, b"1");
-    assert_eq!(members(&link, 512, false).expect("an archive").0.len(), 2);
+    for kind in [b"1", b"2", b"s", b"5"] {
+        for size in [b"00000001000\0", b"junk\0\0\0\0\0\0\0\0"] {
+            let alone = changed(&changed(&good, 124, size), 156, kind);
+            assert_eq!(members(&alone, 512, false).expect("an archive").0.len(), 2);
+        }
+    }
+    let listed = archive(&[(file("a", 700), &[b'x'; 700]), (file("b", 0), b"")]);
+    for listed in [changed(&listed, 156, b"D"), listed.clone()] {
+        let (found, _) = members(&changed(&listed, 0, b"a/"), 512, false).expect("an archive");
+        assert_eq!((found[0].0.kind, found[0].0.size), (Kind::Directory, 0));
+        assert_eq!(&*found[1].0.name, "b");
+    }
 }
 
 #[test]
@@ -234,6 +282,25 @@ fn what_describes_the_next_member() {
         assert_eq!((&*found[0].1, &*found[1].0.name), (&b"xy"[..], "b"));
         assert_eq!(found[1].0.mtime, 1_700_000_000);
     }
+    for (time, wanted) in [("-5", 0), ("99999999999", u32::MAX), ("x", 1_700_000_000)] {
+        let line = format!("{} mtime={time}\n", time.len() + 10);
+        let line = if line.len() == time.len() + 10 { line } else { line.replacen("12", "11", 1) };
+        let timed = [special(b'x', line.as_bytes()), rest.clone()].concat();
+        assert_eq!(members(&timed, 512, false).expect("an archive").0[0].0.mtime, wanted);
+    }
+    for empty in [special(b'x', b"8 path=\n"), special(b'L', b"\0")] {
+        let (found, _) = members(&[empty, rest.clone()].concat(), 512, false).expect("an archive");
+        assert_eq!(&*found[0].0.name, "a");
+    }
+    let huge = [special(b'x', b"28 size=9223372036854775808\n"), rest.clone()].concat();
+    assert_eq!(members(&huge, 512, false), Err("bad size in a header".into()));
+    let sparse = [special(b'x', b"22 GNU.sparse.major=1\n"), rest.clone()].concat();
+    let (found, _) = members(&sparse, 512, false).expect("an archive");
+    assert_eq!(found[0].0.kind, Kind::Other("sparse file"));
+    let sized = [special(b'x', b"10 size=2\n"), changed(&rest, 124, &[0xff; 12])].concat();
+    assert_eq!(members(&sized, 512, false).expect("an archive").0[0].1, b"xy");
+    let nothing = [special(b'g', lines), vec![0; 1024]].concat();
+    assert_eq!(members(&nothing, 512, false), Ok((vec![], true)));
     let sized = [special(b'x', b"10 size=2\n"), changed(&rest, 124, b"00000000000\0")].concat();
     assert_eq!(members(&sized, 512, false).expect("an archive").0[0].1, b"xy");
     for bad in
@@ -244,6 +311,11 @@ fn what_describes_the_next_member() {
     }
     let huge = changed(&special(b'x', b""), 124, b"00004000001\0");
     assert_eq!(members(&huge, 512, false), Err("bad extended header".into()));
+}
+
+/// A file whose bytes are two whole blocks.
+fn archive_of_blocks() -> Vec<u8> {
+    archive(&[(file("a", 1024), &[b'x'; 1024])])
 }
 
 #[test]
@@ -259,6 +331,10 @@ fn archives_that_end_too_early() {
         }
     }
     assert!(members(&archive[..5 * BLOCK], 512, false).expect("an archive").1);
+    let full = archive_of_blocks();
+    for len in (512..1536).step_by(256) {
+        assert!(members(&full[..len], 512, false).is_err(), "{len}");
+    }
     let alone = special(b'L', b"name");
     assert!(members(&alone, 512, false).is_err());
 }
@@ -271,6 +347,27 @@ fn damage_is_passed_over_when_asked() {
     assert_eq!(members(&bad, 512, false), Err("bad checksum in a header".into()));
     let (found, _) = members(&bad, 512, true).expect("the rest");
     assert_eq!((found.len(), &*found[0].0.name), (1, "b"));
+    let names = |archive: &[u8]| {
+        let mut reader = Reader::new(Bytes { bytes: archive, piece: 512, can_skip: false }, true);
+        let mut names = Vec::new();
+        while let Some(member) = reader.next_member().expect("the rest") {
+            names.push(member.name);
+        }
+        (names.join(" "), reader.was_damaged())
+    };
+    assert_eq!(names(&good), ("a b".into(), false));
+    assert_eq!(names(&bad), ("b".into(), true));
+    let line = b"22 path=of the damaged\n10 size=2\n";
+    let line = [b"23".as_slice(), &line[2..]].concat();
+    for extra in [special(b'x', &line), special(b'L', b"of the damaged\0")] {
+        let archive = [extra, bad.clone()].concat();
+        assert_eq!(names(&archive), ("b".into(), true), "the name went to another file");
+    }
+    assert_eq!(names(&changed(&good, 124, &[0xff; 12])), ("b".into(), true));
+    let wrong = [special(b'x', b"99 path=q\n"), good.clone()].concat();
+    assert_eq!(names(&wrong), ("a b".into(), true));
+    let huge = [changed(&special(b'x', b""), 124, b"00004000001\0"), good.clone()].concat();
+    assert_eq!(names(&huge), ("a b".into(), true));
     let high = changed(&good, 0, "é".as_bytes());
     let signed: i32 = (0..BLOCK)
         .map(|i| if (148..156).contains(&i) { 32 } else { i32::from(high[i].cast_signed()) })
@@ -298,6 +395,10 @@ fn passing_over_members() {
         let mut reader = Reader::new(cut, false);
         assert!(reader.next_member().is_ok());
         assert!(reader.next_member().is_err());
+        let full = archive_of_blocks();
+        let mut reader = Reader::new(Bytes { bytes: &full[..1535], piece: 512, can_skip }, false);
+        assert!(reader.next_member().is_ok());
+        assert!(reader.next_member().is_err(), "the last byte is missing");
     }
 }
 
@@ -364,6 +465,7 @@ fn the_letters() {
     assert!(options.is_keeping && options.sets_times && options.is_free);
     assert!(options.skips_damage && options.ignores_errors && options.is_compressed);
     assert!(!parse(&["cf", "a.tgz"]).expect("right").0.is_compressed);
+    assert!(parse(&["cPp"]).expect("right").0.format.is_posix);
     assert!(!parse(&["xTm"]).expect("right").0.sets_times);
     for both in [&["cr"], &["rc"]] {
         assert_eq!(parse(both).expect("right").0.verb, Verb::Create);

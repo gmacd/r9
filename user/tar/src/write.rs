@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use libr9::{Dir, Error, File, OwnedStat, path, report};
 use tar::{Format, Kind, Member, Options, RECORD, Reader, Verb, end, header, padding};
 
-use crate::source::Archive;
+use crate::source::{Archive, ERRORS_MAX, identity};
 
 /// The permissions of a new archive.
 const PERMISSIONS: u32 = 0o666;
@@ -34,7 +34,7 @@ pub fn write(options: &Options, files: &[&str]) -> Result<(), Error> {
         Some(name) => at_end(File::open(name, libr9::ORDWR)?)?,
     };
     let mut writer = Writer {
-        stat: file.stat().ok().filter(|_| !file.is_pipe() && !file.is_console() && !file.is_null()),
+        stat: identity(&file),
         file,
         record: Vec::with_capacity(RECORD),
         position,
@@ -119,31 +119,35 @@ impl Writer<'_> {
         let mut buf = alloc::vec![0; RECORD];
         let mut left = size;
         let mut is_short = false;
+        let mut errors = 0;
         while left > 0 {
             let most = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
             let mut len = 0;
             if !is_short {
-                len = match file.read(&mut buf[..most]) {
-                    Ok(len) => len,
-                    Err(err) if self.ignores_errors => {
-                        report(name, err);
-                        file.seek((size - left + most as u64) as i64, 0)?;
-                        buf[..most].fill(0);
-                        most
+                match file.read(&mut buf[..most]) {
+                    Ok(0) => {
+                        report(name, "has got shorter, and zeros are in its place".into());
+                        is_short = true;
                     }
-                    Err(err) => libr9::fail(name, err),
-                };
-                is_short = len == 0;
+                    Ok(count) => (len, errors) = (count, 0),
+                    Err(err) => {
+                        report(name, err);
+                        errors += 1;
+                        buf[..most].fill(0);
+                        len = most;
+                        let next = (size - left + most as u64) as i64;
+                        is_short = !self.ignores_errors
+                            || errors == ERRORS_MAX
+                            || file.seek(next, 0).is_err();
+                    }
+                }
             }
-            if is_short {
+            if len == 0 {
                 buf[..most].fill(0);
                 len = most;
             }
             self.put(&buf[..len])?;
             left -= len as u64;
-        }
-        if is_short {
-            report(name, "has got shorter, and zeros are in its place".into());
         }
         self.put(&[0; tar::BLOCK][..padding(size)])?;
         if self.is_verbose {

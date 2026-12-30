@@ -30,9 +30,10 @@ The header, all in text; a number is octal digits, after blanks or zeros, and en
 - A size of 8 GB or more isn't octal: the first byte is 0x80, and the last bytes are the number, the highest first. A first byte of 0xff is a negative number, which makes no sense as a size.
   **r9** All 11 bytes after the first are the number. Plan 9 writes a blank as the last one, which other tars read as part of it. A size that doesn't fit in 63 bits is an error.
 - A directory and a link have no bytes after the header, whatever the size says.
+  **r9** That goes by the kind. A directory of another kind (`D` of GNU's incremental archives, or a file whose name ends with `/`) can have bytes, which are passed over. From the review: GNU's tar does so.
 - `x` (POSIX's pax) comes before the member that it is about. Its bytes are lines `length key=value`, where the length is decimal and counts the whole line, itself and the newline too. Keys: `path`, `size`, `mtime` (may have a fraction), `uname`, `gname`, `linkpath` and others. `g` is the same for all members after it. GNU's `L` is a member whose bytes are the name of the next, and `K` the same for the name of a link.
   Plan 9 doesn't know these and takes them for files. 9front reads them.
-  **r9** Takes `path`, `size`, `mtime`, `uname` and `gname` from `x`, and the name from `L`; passes over `g` and `K` and all other keys. They have at most 1 MiB, or it is an error.
+  **r9** Takes `path`, `size`, `mtime`, `uname` and `gname` from `x`, and the name from `L`; passes over `g` and `K` and all other keys. They have at most 1 MiB, or it is an error. An empty name in them says nothing. A key that starts with `GNU.sparse.` means a file with holes, which isn't made.
 
 ## What it does
 
@@ -53,7 +54,7 @@ Others:
 - `T`: `x` sets the time and the mode, and if it can the user and the group. `m` is the default, not to.
 - `R`: `x` takes a name with `/` at its start as it is. Without it, it is under the current directory.
 - `i`: go on after an error of reading, with zeros for what is missing.
-- `s`: after a bad header, look for the next good one.
+- `s`: after a bad header, look for the next good one. **r9** So too after a bad size or bad lines of an `x`. What an `x` or `L` said of the member whose header is bad is forgotten.
 - `P`: write no magic, names of owners or prefix, so names have at most 100 bytes. `p` is the default.
 - `z`: through `gzip`, `compress` or `bzip2`, by the ending of the archive's name. With `x` and `t` the ending is enough.
   **r9** has none of these programs, so it says so and ends.
@@ -66,7 +67,7 @@ Writing:
 - A name over 100 bytes is cut at the last `/` that leaves at most 155 bytes before it and 100 after it. Without such a one it is reported and left out.
   **r9** writes an `x` with the `path`, as 9front does, since `dircp` would lose the file otherwise. The header after it has the end of the name.
 - A file has as many bytes as its header says: one that has got shorter meanwhile is filled with zeros, and one that has got longer is cut.
-  **r9** also reports one that is shorter.
+  **r9** also reports one that is shorter. A read error is reported, and the rest is zeros; with `i` it goes on behind the error. Plan 9 ends there without `i`.
 - **r9** An archive that is among the files is left out with a warning, since it would grow for ever.
 
 Reading:
@@ -79,6 +80,6 @@ Reading:
 - **r9** A name with `..` as one of its parts is reported and left out, but for `R`, so an archive can't write outside the directory. Plan 9 follows it.
 - **r9** A file that is the archive itself is reported and left alone.
 - A file that can't be made is reported, and its bytes are passed over.
-- With `T` Plan 9 sets a directory's time before its files are made, which changes it again. **r9** sets those of directories at the end, the deepest first.
+- With `T` Plan 9 sets a directory's time before its files are made, which changes it again. **r9** sets those of directories at the end, the last made first, also of one that a file in it needed before its own member came.
 
 `dircp from to` is `tar c .` in one directory piped to `tar xT` in the other. It takes exactly two arguments, or prints its usage and ends with `usage`. Append-only and exclusive-use bits aren't in an archive.

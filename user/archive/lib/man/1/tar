@@ -48,6 +48,9 @@ come after that, in the order of the letters.
 .TP
 .B f
 The archive, which is the standard input or output without it.
+Also
+.L -
+is the name of a file here.
 .TP
 .B v
 Print the names of the files that are written or made on descriptor 2, or with
@@ -66,7 +69,9 @@ Leave files alone that are there.
 Make files where their names say, also outside the current directory.
 .TP
 .B i
-Go on after an error of reading, with zeros.
+Go on after an error of reading, with zeros for what is missing.
+Without it such an error ends the reading of an archive, and a file that is written has zeros from
+there on.
 .TP
 .B s
 Go on after damage in the archive, with the next file that is found.
@@ -103,6 +108,10 @@ a name that has
 in it is left out.
 .SH BUGS
 Links, pipes and devices in an archive can't be made.
+.PP
+Files with holes, as GNU's
+.B tar -S
+writes them, are not made, and those in its own format can end the reading as damage.
 .PP
 There is no program for compressed archives, so
 .B z

@@ -1,5 +1,6 @@
 //! Reading an archive.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -8,7 +9,7 @@ use libr9::{
 };
 use tar::{Kind, Member, Options, RECORD, Reader, Verb, destination, is_asked_for};
 
-use crate::source::Archive;
+use crate::source::{Archive, identity};
 
 /// What the files are made from.
 struct Extraction<'a> {
@@ -17,6 +18,8 @@ struct Extraction<'a> {
     archive: Option<OwnedStat>,
     options: &'a Options<'a>,
     buf: Vec<u8>,
+    /// The directories that were made because something is in them.
+    parents: BTreeSet<String>,
     /// The directories that were made, whose times are set when nothing is made in them any more.
     directories: Vec<(String, Member)>,
 }
@@ -27,13 +30,14 @@ pub fn read(options: &Options, asked: &[&str]) -> Result<(), Error> {
         Some(name) => File::open(name, libr9::OREAD)?,
         None => File::stdin(),
     };
-    let archive = options.archive.and_then(|_| file.stat().ok());
+    let archive = identity(&file);
     let source = Archive::new(file, options.ignores_errors);
     let mut extraction = Extraction {
         reader: Reader::new(source, options.skips_damage),
         archive,
         options,
         buf: alloc::vec![0; RECORD],
+        parents: BTreeSet::new(),
         directories: Vec::new(),
     };
     let mut out = Output::stdout();
@@ -124,19 +128,19 @@ impl Extraction<'_> {
         Ok(())
     }
 
-    /// Make the directory at `path`, and return whether it wasn't there.
-    fn make_directory(&self, path: &str, member: &Member) -> Result<bool, Error> {
+    /// Make the directory at `path`, and return whether it wasn't there before the extraction.
+    fn make_directory(&mut self, path: &str, member: &Member) -> Result<bool, Error> {
         match path_stat(path) {
-            Ok(stat) if stat.is_dir() => return Ok(false),
+            Ok(stat) if stat.is_dir() => return Ok(self.parents.remove(path)),
             Ok(_) if self.options.is_keeping => return Ok(false),
             Ok(_) => return Err("is there and is no directory".into()),
             Err(_) => {}
         }
-        make_with_parents(path, libr9::OREAD, DMDIR | 0o700 | member.mode).map(|_| true)
+        self.make_with_parents(path, libr9::OREAD, DMDIR | 0o700 | member.mode).map(|_| true)
     }
 
     /// The file at `path`, empty, or `None` when it is there and stays.
-    fn create(&self, path: &str, mode: u32) -> Result<Option<File>, Error> {
+    fn create(&mut self, path: &str, mode: u32) -> Result<Option<File>, Error> {
         if let Ok(stat) = path_stat(path) {
             if self.options.is_keeping {
                 return Ok(None);
@@ -144,11 +148,11 @@ impl Extraction<'_> {
             if stat.is_dir() {
                 return Err("is a directory".into());
             }
-            if self.archive.as_ref().is_some_and(|archive| archive.is_same_file(&stat)) {
+            if self.archive.as_ref().is_some_and(|archive| archive.may_be_same_file(&stat)) {
                 return Err("is the archive, and is left alone".into());
             }
         }
-        make_with_parents(path, libr9::OWRITE, mode).map(Some)
+        self.make_with_parents(path, libr9::OWRITE, mode).map(Some)
     }
 
     /// Copy the bytes of the member to `file`, which is at `path`.
@@ -161,6 +165,26 @@ impl Extraction<'_> {
         }
     }
 
+    /// Create the file at `path`, and the directories above it that aren't there.
+    fn make_with_parents(
+        &mut self,
+        path: &str,
+        open_mode: u64,
+        permissions: u32,
+    ) -> Result<File, Error> {
+        let made = File::create(path, open_mode, permissions);
+        if made.is_ok() || !path.contains('/') {
+            return made;
+        }
+        for (at, _) in path.match_indices('/').filter(|(at, _)| *at > 0) {
+            if path_stat(&path[..at]).is_err() {
+                File::create(&path[..at], libr9::OREAD, DMDIR | 0o777)?;
+                self.parents.insert(path[..at].into());
+            }
+        }
+        File::create(path, open_mode, permissions)
+    }
+
     /// Set the times of the directories that were made, those in others first.
     fn finish_directories(&mut self) {
         for (path, member) in self.directories.drain(..).rev() {
@@ -169,20 +193,6 @@ impl Extraction<'_> {
             }
         }
     }
-}
-
-/// Create the file at `path`, and the directories above it that aren't there.
-fn make_with_parents(path: &str, open_mode: u64, permissions: u32) -> Result<File, Error> {
-    let made = File::create(path, open_mode, permissions);
-    if made.is_ok() || !path.contains('/') {
-        return made;
-    }
-    for (at, _) in path.match_indices('/').filter(|(at, _)| *at > 0) {
-        if path_stat(&path[..at]).is_err() {
-            File::create(&path[..at], libr9::OREAD, DMDIR | 0o777)?;
-        }
-    }
-    File::create(path, open_mode, permissions)
 }
 
 /// Set the time and the mode of `member` with `wstat`, and the group and the owner if that can be.

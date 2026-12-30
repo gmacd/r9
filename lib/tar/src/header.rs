@@ -157,6 +157,12 @@ impl<'a> Header<'a> {
         if is_blank(field) { Some(0) } else { octal(field) }
     }
 
+    /// Whether no bytes follow, whatever the size is.  A directory of another kind than its own,
+    /// such as GNU's with a list of its files, has bytes.
+    pub fn is_alone(&self) -> bool {
+        matches!(self.kind(), b'1' | b'2' | b's' | b'5')
+    }
+
     /// The member that the header describes, with `name` and `size` in place of its own.
     pub fn member(&self, name: String, size: u64) -> Member {
         let mode = octal(&self.0[MODE]).unwrap_or(0);
@@ -170,14 +176,13 @@ impl<'a> Header<'a> {
             b'6' => Kind::Other("pipe"),
             _ => Kind::Other("member of an unknown kind"),
         };
-        let is_empty = kind == Kind::Directory || matches!(self.kind(), b'1' | b'2' | b's');
         let owner = |field| if self.is_ustar() { text(&self.0[field]) } else { String::new() };
         Member {
             name,
             kind,
             mode: mode as u32 & 0o777,
-            size: if is_empty { 0 } else { size },
-            mtime: octal(&self.0[MTIME]).and_then(|time| time.try_into().ok()).unwrap_or(0),
+            size: if kind == Kind::Directory { 0 } else { size },
+            mtime: octal(&self.0[MTIME]).map_or(0, |time| time.try_into().unwrap_or(u32::MAX)),
             user: owner(USER),
             group: owner(GROUP),
         }

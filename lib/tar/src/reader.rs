@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use command::{ERR_NOMEM, Error};
 
 use crate::header::{Header, text};
-use crate::{BLOCK, Member, padding};
+use crate::{BLOCK, Kind, Member, padding};
 
 /// The most bytes of a member that describes the next one.
 const EXTRA_MAX: u64 = 1024 * 1024;
@@ -39,6 +39,14 @@ pub struct Reader<S> {
     was_damaged: bool,
 }
 
+/// Why there is no member.
+enum Fault {
+    /// Something is wrong in a header, and another may follow.
+    Damage(&'static str),
+    /// The archive can't be read, or has ended.
+    Read(Error),
+}
+
 /// What an extended header says about the next member.
 #[derive(Default)]
 struct Extra {
@@ -47,6 +55,7 @@ struct Extra {
     mtime: Option<u32>,
     user: Option<String>,
     group: Option<String>,
+    is_sparse: bool,
 }
 
 impl<S: Source> Reader<S> {
@@ -86,46 +95,66 @@ impl<S: Source> Reader<S> {
     /// The next member, or `None` at the end of the archive.  What wasn't read of the last one is
     /// passed over.
     pub fn next_member(&mut self) -> Result<Option<Member>, Error> {
-        let mut extra = Extra::default();
-        let mut has_extra = false;
+        let mut extra = None;
         loop {
             self.pass_over()?;
             let mut block = [0; BLOCK];
             let len = self.fill(&mut block)?;
             if len == 0 || (len == BLOCK && block == [0; BLOCK]) {
                 self.has_end = len > 0;
-                return if has_extra { Err(ERR_CUT.into()) } else { Ok(None) };
+                return if extra.is_some() { Err(ERR_CUT.into()) } else { Ok(None) };
             }
             if len < BLOCK {
                 return Err(ERR_CUT.into());
             }
-            let Some(header) = Header::new(&block) else {
-                if self.skips_damage {
+            match self.header(&block, &mut extra) {
+                Ok(None) => {}
+                Err(Fault::Damage(_)) if self.skips_damage => {
                     self.was_damaged = true;
-                    continue;
+                    extra = None;
                 }
-                return Err(ERR_SUM.into());
-            };
-            let size = header.size().ok_or(ERR_SIZE)?;
-            if let kind @ (b'x' | b'g' | b'L' | b'K') = header.kind() {
-                self.expect(size);
-                let bytes = self.extra(size)?;
-                has_extra = true;
-                match kind {
-                    b'x' => extra.parse(&bytes)?,
-                    b'L' => extra.name = Some(text(&bytes)),
-                    _ => {}
-                }
-                continue;
+                Ok(member) => return Ok(member),
+                Err(Fault::Damage(why)) => return Err(why.into()),
+                Err(Fault::Read(err)) => return Err(err),
             }
-            let name = extra.name.take().unwrap_or_else(|| header.name());
-            let mut member = header.member(name, extra.size.unwrap_or(size));
-            member.mtime = extra.mtime.unwrap_or(member.mtime);
-            member.user = extra.user.take().unwrap_or(member.user);
-            member.group = extra.group.take().unwrap_or(member.group);
-            self.expect(member.size);
-            return Ok(Some(member));
         }
+    }
+
+    /// The member whose header is in `block`, or `None` when that only adds to `extra`.
+    fn header(
+        &mut self,
+        block: &[u8; BLOCK],
+        extra: &mut Option<Extra>,
+    ) -> Result<Option<Member>, Fault> {
+        let header = Header::new(block).ok_or(Fault::Damage(ERR_SUM))?;
+        if let kind @ (b'x' | b'g' | b'L' | b'K') = header.kind() {
+            let size = header.size().ok_or(Fault::Damage(ERR_SIZE))?;
+            if size > EXTRA_MAX {
+                return Err(Fault::Damage(ERR_EXTRA));
+            }
+            self.expect(size);
+            let bytes = self.extra(size).map_err(Fault::Read)?;
+            match kind {
+                b'g' => {}
+                b'x' => extra.get_or_insert_default().parse(&bytes).map_err(Fault::Damage)?,
+                b'L' => extra.get_or_insert_default().name = Some(text(&bytes)),
+                _ => _ = extra.get_or_insert_default(),
+            }
+            return Ok(None);
+        }
+        let extra = extra.take().unwrap_or_default();
+        let size = if header.is_alone() { Some(0) } else { extra.size.or(header.size()) };
+        let size = size.ok_or(Fault::Damage(ERR_SIZE))?;
+        let name = extra.name.filter(|name| !name.is_empty()).unwrap_or_else(|| header.name());
+        let mut member = header.member(name, size);
+        if extra.is_sparse {
+            member.kind = Kind::Other("sparse file");
+        }
+        member.mtime = extra.mtime.unwrap_or(member.mtime);
+        member.user = extra.user.unwrap_or(member.user);
+        member.group = extra.group.unwrap_or(member.group);
+        self.expect(size);
+        Ok(Some(member))
     }
 
     /// Read some bytes of the member into `buf` and return how many, which is 0 after the last.
@@ -178,11 +207,8 @@ impl<S: Source> Reader<S> {
         Ok(len)
     }
 
-    /// The bytes of a member that describes the next one.
+    /// The bytes of a member that describes the next one, which are at most [`EXTRA_MAX`].
     fn extra(&mut self, size: u64) -> Result<Vec<u8>, Error> {
-        if size > EXTRA_MAX {
-            return Err(ERR_EXTRA.into());
-        }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size as usize).map_err(|_| ERR_NOMEM)?;
         let mut block = [0; BLOCK];
@@ -197,7 +223,7 @@ impl<S: Source> Reader<S> {
 
 impl Extra {
     /// Take what is known of the lines `length key=value` in `bytes`.
-    fn parse(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+    fn parse(&mut self, mut bytes: &[u8]) -> Result<(), &'static str> {
         while !bytes.is_empty() {
             let (line, rest) = split_line(bytes).ok_or(ERR_EXTRA)?;
             bytes = rest;
@@ -211,10 +237,12 @@ impl Extra {
                 }
                 b"mtime" => {
                     let seconds = value.split_once('.').map_or(&*value, |(seconds, _)| seconds);
-                    self.mtime = seconds.parse().ok();
+                    let seconds = seconds.parse::<i64>().ok();
+                    self.mtime = seconds.map(|time| time.clamp(0, u32::MAX.into()) as u32);
                 }
                 b"uname" => self.user = Some(value.into_owned()),
                 b"gname" => self.group = Some(value.into_owned()),
+                key if key.starts_with(b"GNU.sparse.") => self.is_sparse = true,
                 _ => {}
             }
         }
