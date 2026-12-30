@@ -10,6 +10,7 @@ dependencies = [
  "edittext",
  "font",
  "input",
+ "ninep",
  "sam",
 ]
 
@@ -20,6 +21,7 @@ dependencies = [
  "acme",
  "input",
  "libr9",
+ "ninep",
 ]
 
 [[package]]

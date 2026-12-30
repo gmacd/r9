@@ -235,6 +235,7 @@ const BOOT_PROGRAMS: [&str; 58] = [
 
 /// The most records of the union of `/boot/bin` and `/dev`.
 const UNION_RECORDS: usize = BOOT_PROGRAMS.len() + DEV_FILES.len();
+const _: () = assert!(UNION_RECORDS < 128, "each has a bit of a number");
 
 /// A buffer that holds any one record of that union but never two.
 const ONE_RECORD_LEN: usize = 100;
@@ -2793,7 +2794,8 @@ fn check_command_usage() {
 
 /// Two children that read `/bin` through one descriptor, a record at a time
 /// and yielding between, get each record once between them.  Each exits with
-/// the places its records have in the listing, a digit for each.
+/// a number in hexadecimal that has a bit for the place of each of its records in the listing.
+/// A name may be there twice, as that of a program and of a device's file.
 fn check_two_readers_share_a_union() {
     let Some(bin) = libr9::open("/bin", libr9::OREAD) else {
         libr9::exits("selftest: the open of the shared /bin failed")
@@ -2805,23 +2807,16 @@ fn check_two_readers_share_a_union() {
             None => libr9::exits("selftest: the fork of a union reader failed"),
         }
     }
-    let mut seen = [0; UNION_RECORDS];
-    for _ in 0..2 {
+    let readers = [(); 2].map(|()| {
         let mut buf = [0u8; AWAIT_BUF_LEN];
         let places = libr9::await_child(&mut buf).and_then(|msg| msg.split_once(' '));
-        let Some((_, places)) = places else {
-            libr9::exits("selftest: the await of a union reader failed")
-        };
-        for place in places.bytes() {
-            match seen.get_mut(usize::from(place.wrapping_sub(b'0'))) {
-                Some(count) => *count += 1,
-                None => libr9::exits("selftest: a union reader failed"),
-            }
-        }
-    }
-    let records = BOOT_PROGRAMS.len() + dev_files().len();
-    let is_wrong = |(place, &count): (usize, &usize)| count != usize::from(place < records);
-    if seen.iter().enumerate().any(is_wrong) {
+        places.and_then(|(_, places)| u128::from_str_radix(places, 16).ok())
+    });
+    let [Some(first), Some(second)] = readers else {
+        libr9::exits("selftest: a union reader failed")
+    };
+    let all = (1 << (BOOT_PROGRAMS.len() + dev_files().len())) - 1;
+    if first & second != 0 || first | second != all {
         libr9::exits("selftest: two readers did not share the union");
     }
     if !libr9::close(bin) {
@@ -2832,18 +2827,24 @@ fn check_two_readers_share_a_union() {
 /// One child of [`check_two_readers_share_a_union`].
 fn union_reader(bin: u64) -> ! {
     let dev_files = dev_files();
-    let mut places = [0u8; UNION_RECORDS];
-    for got in 0..=UNION_RECORDS {
+    let mut places = 0u128;
+    for _ in 0..=UNION_RECORDS {
         let mut buf = [0u8; ONE_RECORD_LEN];
         let n = match libr9::read(bin, &mut buf) {
-            Some(0) => libr9::exits(core::str::from_utf8(&places[..got]).unwrap_or("not text")),
+            Some(0) => libr9::exits(&alloc::format!("{places:x}")),
             Some(n) => n,
             None => libr9::exits("read failed"),
         };
-        let name = libr9::Stat::decode(&buf[..n]).map_or("", |st| st.name);
-        let place = BOOT_PROGRAMS.iter().chain(&dev_files).position(|&known| known == name);
-        match (places.get_mut(got), place) {
-            (Some(slot), Some(place)) => *slot = b'0' + place as u8,
+        let place = libr9::Stat::decode(&buf[..n]).ok().and_then(|stat| {
+            if stat.ty == u16::from(b'r') {
+                BOOT_PROGRAMS.iter().position(|&known| known == stat.name)
+            } else {
+                let place = dev_files.iter().position(|&known| known == stat.name)?;
+                Some(BOOT_PROGRAMS.len() + place)
+            }
+        });
+        match place.map(|place| 1 << place) {
+            Some(bit) if places & bit == 0 => places |= bit,
             _ => libr9::exits("wrong record"),
         }
         libr9::sleep(0);

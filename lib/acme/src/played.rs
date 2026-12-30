@@ -86,7 +86,7 @@ impl Player {
     /// Send the mouse, and leave what is wrong to the caller.
     pub fn send(&mut self) -> Result<(), Error> {
         self.pointer.ms = self.pointer.ms.wrapping_add(10);
-        let task = self.editor.mouse(self.pointer);
+        let task = self.editor.mouse(self.pointer, &mut || None);
         self.hear(&task);
         self.tasks.extend(task?);
         Ok(())
@@ -279,6 +279,10 @@ impl Player {
     /// Draw what changed, and expect it to be the picture that is drawn anew.
     pub fn check_picture(&mut self) {
         let drawn = self.editor.draw(&mut self.pictures[0]);
+        let screen = self.editor.desk.screen();
+        for area in drawn.areas() {
+            assert_eq!(area.and(&screen), *area, "it is beside the screen");
+        }
         let (width, height) = (self.pictures[0].width, self.pictures[0].pixels.len());
         let mut anew = Screen::new(width, height / width);
         self.editor.draw_part(self.editor.desk.screen(), &mut anew);
@@ -467,7 +471,7 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             let last = p.editor.last;
             let bodies = text.window().or(last.and_then(TextId::window)).map(Body);
             let result = if p.editor.text(text).is_ok() {
-                let result = p.editor.run(command, None).map(drop);
+                let result = p.editor.run(command, None, &mut || None).map(drop);
                 p.hear(&result);
                 result.and(p.editor.settle())
             } else {
@@ -481,6 +485,7 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             (result, nothing)
         }
         41 => (p.editor.reveal(id), nothing),
+        44 => (p.editor.set_notice(["Get", ""][random.below(2)]), nothing),
         42 | 43 if ids.contains(&id) && ids.len() < 9 => {
             (p.editor.open_twin(id).map(drop), (vec![], true))
         }
@@ -565,7 +570,8 @@ fn poor_act(random: &mut Random, p: &mut Player, limit: usize) -> (Result<(), Er
         1 => with_allocations(limit, || p.editor.key(Key::Typed(ESC))),
         2 => {
             p.pointer.buttons ^= 1 << random.below(3);
-            let result = with_allocations(limit, || p.editor.mouse(p.pointer)).map(drop);
+            let result =
+                with_allocations(limit, || p.editor.mouse(p.pointer, &mut || None)).map(drop);
             p.hear(&result);
             result
         }

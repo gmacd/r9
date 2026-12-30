@@ -1,6 +1,9 @@
 //! What goes between the process that has the editor and those that run commands: a [`Request`]
 //! to run one, and each [`Report`] of what it does.
 //!
+//! A request of a program that uses the editor's files comes as a report too, of the command 0, which
+//! there is none of: [`Report::Message`].
+//!
 //! Each of the two has a pipe of its own.  A report is one write, so those of several commands
 //! don't mix.  It begins with [`HEAD`] bytes: a mark, a hash of what it says, a letter for its
 //! kind, the number of the command, and the length of the rest.  It ends with a zero, as the mark
@@ -53,6 +56,10 @@ pub enum Report<'a> {
     Failed(&'a str),
     /// Nothing more comes of it.
     Gone,
+    /// It has to do without the editor's files, for this reason.
+    Unserved(&'a str),
+    /// A 9P message for the [`Server`](crate::Server) of the files, whoever sent it.
+    Message(&'a [u8]),
 }
 
 impl<'a> Report<'a> {
@@ -76,6 +83,8 @@ impl<'a> Report<'a> {
             Report::Ended(status) => (b'x', status.as_bytes()),
             Report::Failed(why) => (b'f', why.as_bytes()),
             Report::Gone => (b'g', b""),
+            Report::Unserved(why) => (b'u', why.as_bytes()),
+            Report::Message(message) => (b'm', message),
         };
         let len = rest.len().min(OUTPUT_MAX);
         to[HASHED] = letter;
@@ -99,6 +108,13 @@ impl<'a> Report<'a> {
     /// all there.
     pub fn command(bytes: &[u8]) -> Option<u32> {
         bytes.get(HASHED + 1..HASHED + 5)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    /// The bytes to leave out at the start of `bytes` when a request for the files is there that isn't
+    /// whole, and whose rest never comes.
+    pub fn cut_message(bytes: &[u8]) -> Option<usize> {
+        let is_cut = Report::command(bytes) == Some(0) && Report::parse(bytes).is_none();
+        is_cut.then(|| Report::skip(bytes))
     }
 
     /// The first report in `bytes` with the number of its command, and its length, or `None` when
@@ -131,6 +147,8 @@ impl<'a> Report<'a> {
             b'x' => Some(Report::Ended(text())),
             b'f' => Some(Report::Failed(text())),
             b'g' => Some(Report::Gone),
+            b'u' => Some(Report::Unserved(text())),
+            b'm' => Some(Report::Message(rest)),
             _ => None,
         };
         let id = u32::from_le_bytes([a, b, c, d]);
@@ -231,6 +249,21 @@ mod tests {
     use super::*;
     use std::vec;
 
+    /// What comes after a request that was cut isn't held back by it.
+    #[test]
+    fn a_cut_message_is_left_out() {
+        let (mut to, mut bytes) = ([0; REPORT_MAX], vec![]);
+        let message = [7; 6000];
+        bytes.extend_from_slice(&Report::Message(&message).write(0, &mut to)[..4000]);
+        bytes.extend_from_slice(Report::Gone.write(3, &mut to));
+        assert_eq!(Report::parse(&bytes), None);
+        let at = Report::cut_message(&bytes).unwrap();
+        assert_eq!(Report::parse(&bytes[at..]), Some((Some((3, Report::Gone)), bytes.len() - at)));
+        assert_eq!(Report::cut_message(&bytes[at..]), None);
+        let cut = &Report::Output(&message).write(3, &mut to)[..4000];
+        assert_eq!(Report::cut_message(cut), None);
+    }
+
     /// However the bytes are cut, all reports come, in order and whole.
     #[test]
     fn reports_are_found_wherever_the_bytes_are_cut() {
@@ -243,6 +276,8 @@ mod tests {
             (2, Report::Long),
             (2, Report::Ended("no matches")),
             (3, Report::Failed("no")),
+            (3, Report::Unserved("no pipe")),
+            (0, Report::Message(b"\x07\0\0\0")),
             (2, Report::Gone),
         ];
         let mut bytes = vec![];

@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use libr9::screen::{PIXEL_LEN, Pixels, Screen, open_window};
+use libr9::screen::{Flipped, PIXEL_LEN, Pixels, RESIZED, Screen, open_window};
 use libr9::{Dir, File, Forked, ORDWR, OREAD};
 
 use super::harness::{capture, expect, read_file, write_file};
@@ -17,6 +17,8 @@ const CURRENT_FRAME: u32 = 0xff40_80d0;
 const FRAME: u32 = 0xff70_7880;
 pub const WHITE: u32 = 0xffff_ffff;
 pub const BLACK: u32 = 0xff00_0000;
+/// What is behind text that is selected.
+const SELECTED: u32 = 0xff30_5888;
 const RED: u32 = 0xffff_0000;
 const GREEN: u32 = 0xff00_ff00;
 const GREY: u32 = 0xff40_4040;
@@ -119,6 +121,9 @@ pub fn check(screen: &Screen) {
     expect(names("#g") == segments, "a window's segment stays");
     check_input();
     check_text(&screen);
+    check_selected(&screen);
+    check_resize(&screen);
+    check_text_resized(&screen);
     check_flood(&screen);
     check_interrupt();
     check_burst();
@@ -344,23 +349,161 @@ fn check_text(screen: &Shown) {
     let first = listen("-r 20 60 100 80", "/dev/cons");
     let second = listen("-r 200 60 100 80", "/dev/cons");
     press("ca\0c\x08\0cb\0");
-    screen.expect_all(&[(211, 61, WHITE), (221, 61, BLACK), (21, 61, WHITE)]);
+    screen.expect_all(&[(221, 61, WHITE), (231, 61, BLACK), (31, 61, WHITE)]);
     press("c\n\0");
     second.expect_all("b\n");
-    screen.expect_all(&[(201, 81, WHITE), (211, 61, BLACK)]);
+    screen.expect_all(&[(211, 81, WHITE), (221, 61, BLACK)]);
     for _ in 0..5 {
         press("c\n\0");
     }
     second.expect_all("\n\n\n\n\n");
-    screen.expect_all(&[(201, 121, WHITE), (201, 81, BLACK)]);
+    screen.expect_all(&[(211, 121, WHITE), (211, 81, BLACK)]);
     write_file("/dev/mousein", b"A 250 90 8");
-    screen.expect_all(&[(201, 121, BLACK)]);
+    screen.expect_all(&[(211, 121, BLACK)]);
     write_file("/dev/mousein", b"A 250 90 16");
-    screen.expect_all(&[(201, 121, WHITE)]);
+    screen.expect_all(&[(211, 121, WHITE)]);
     end(&[second]);
     press("cx\0c\n\0");
     first.expect_all("x\n");
     end(&[first]);
+}
+
+/// Text that is selected with the mouse in one window is pasted in another, and `text` has all of
+/// it.  A program moves the mouse in its window, and that is told so.
+fn check_selected(screen: &Shown) {
+    let first = listen("-r 20 60 100 80", "/dev/cons");
+    let (place, other) = ("20 60 100 80 ", "200 60 100 80 ");
+    tell(place, "cons", "one two\nx");
+    screen.expect_all(&[(41, 81, WHITE)]);
+    let mousein = File::open("/dev/mousein", libr9::OWRITE);
+    let Ok(mousein) = mousein else { libr9::exits("selftest: no /dev/mousein") };
+    for message in ["A 72 70 0", "A 72 70 1", "A 45 90 1", "A 45 90 0", "A 150 300 0"] {
+        expect(mousein.write(message.as_bytes()).is_ok(), "a move");
+    }
+    screen.expect_all(&[
+        (118, 61, SELECTED),
+        (68, 61, BLACK),
+        (150, 300, BLACK),
+        (151, 301, WHITE),
+    ]);
+    tell(place, "wctl", "snarf");
+    let second = listen("-r 200 60 100 80", "/dev/cons");
+    tell(other, "wctl", "send");
+    second.expect_all("two\nx\n");
+    tell(other, "snarf", "a\x03b\x04\n");
+    tell(place, "wctl", "paste");
+    first.expect_all("ab\n");
+    expect(ask(place, "text") == b"one two\nxab\n", "the text of a window");
+    end(&[second]);
+    let mouse = listen("-r 200 60 100 80", "/dev/mouse");
+    tell(other, "mouse", "m 30 40");
+    mouse.expect_all(&format!("m{:11} {:11} {:11} ", 30, 40, 0));
+    end(&[mouse, first]);
+}
+
+/// A window gets other sizes: with a program that draws there, one that sleeps until its mouse
+/// says so, and ones that draw without end, on this machine and as if on another.
+fn check_resize(screen: &Shown) {
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
+        Ok(Forked::Child) => {
+            draw_through(screen)
+                .unwrap_or_else(|err| libr9::fail("a program in a window with another size", err));
+            libr9::exits("")
+        }
+        Ok(Forked::Parent(_)) => {
+            let ended = libr9::wait();
+            expect(ended.is_ok_and(|ended| ended.status.is_empty()), "a window with another size");
+        }
+        Err(err) => libr9::fail("a window with another size", err),
+    }
+    let sleeper = listen("-r 20 60 100 80", "/dev/mouse");
+    tell("20 60 100 80 ", "wctl", "resize 20 60 110 80");
+    sleeper.expect_all("r");
+    end(&[sleeper]);
+
+    let segments = names("#g");
+    for is_far in [false, true] {
+        let drawer = libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG);
+        if let Ok(Forked::Child) = drawer {
+            let opened = File::open("/srv/wsys", ORDWR)
+                .and_then(|server| open_window(&server, "-r 20 60 100 80"));
+            expect(opened.is_ok(), "no window");
+            if is_far {
+                let hidden = libr9::path_bind("/dev/null", "/dev/fbmem", libr9::MREPL);
+                expect(hidden.is_ok(), "/dev/fbmem");
+            }
+            libr9::exec("/boot/bin/fbflip", &["100000000"]);
+            libr9::fail("/boot/bin/fbflip", libr9::last_error())
+        }
+        let Ok(Forked::Parent(drawer)) = drawer else { libr9::exits("selftest: no process") };
+        screen.expect_all(&[(20, 139, GREY), (119, 139, GREY)]);
+        let mut place = String::from("20 60 100 80 ");
+        for round in 0..40 {
+            let next = format!("20 60 {} {} ", 20 + round * 37 % 200, 10 + round * 23 % 150);
+            tell(&place, "wctl", &format!("resize {next}"));
+            place = next;
+        }
+        tell(&place, "wctl", "resize 20 60 300 160");
+        screen.expect_all(&[(20, 219, GREY), (319, 219, GREY), (321, 219, CURRENT_FRAME)]);
+        let is_running = libr9::process(drawer).is_ok_and(|process| process.is_some());
+        expect(is_running, "a program ends when its window gets another size");
+        write_file(&format!("/proc/{drawer}/ctl"), b"kill");
+        expect(libr9::wait().is_ok(), "the program that draws is lost");
+        screen.expect_all(&[(20, 219, BACKGROUND), (319, 219, BACKGROUND)]);
+        expect(names("#g") == segments, "the memory of a window with many sizes stays");
+    }
+}
+
+/// Draw in a new window, which gets another size meanwhile, and end after it is gone.
+fn draw_through(screen: &Shown) -> Result<(), libr9::Error> {
+    let fill = |pixels: &mut Pixels, colour| {
+        (0..pixels.screen().height).for_each(|y| pixels.row(y).fill(colour));
+    };
+    open_window(&File::open("/srv/wsys", ORDWR)?, "-r 20 60 100 80")?;
+    let mut pixels = Pixels::open()?;
+    fill(&mut pixels, RED);
+    expect(pixels.flip()? == Flipped::Shown, "a flip in a window");
+    write_file("/dev/wctl", b"resize 40 90 200 150");
+    screen.expect_all(&[
+        (30, 70, BACKGROUND),
+        (38, 100, CURRENT_FRAME),
+        (40, 90, RED),
+        (139, 169, RED),
+        (140, 169, 0),
+        (139, 170, 0),
+    ]);
+    fill(&mut pixels, GREEN);
+    screen.expect_all(&[(40, 90, RED), (239, 239, 0)]);
+    expect(pixels.show().is_err_and(|err| err == RESIZED), "a flip of the old size");
+    expect(pixels.flip()? == Flipped::Resized, "a flip that takes the window again");
+    let Screen { width, height, .. } = pixels.screen();
+    expect((width, height) == (200, 150), "the new size");
+    for colour in [GREEN, RED, GREEN] {
+        fill(&mut pixels, colour);
+        expect(pixels.flip()? == Flipped::Shown, "a flip of the new size");
+    }
+    screen.expect_all(&[(40, 90, GREEN), (239, 239, GREEN), (241, 239, CURRENT_FRAME)]);
+    write_file("/dev/wctl", b"resize 40 90 50 50");
+    write_file("/dev/wctl", b"delete");
+    fill(&mut pixels, RED);
+    expect(pixels.flip().is_err(), "a flip in a window that is gone");
+    screen.expect_all(&[(40, 90, BACKGROUND)]);
+    Ok(())
+}
+
+/// Text is wrapped anew, and what is typed before that stays one line.  The cursor says where it
+/// ends.
+fn check_text_resized(screen: &Shown) {
+    let listener = listen("-r 20 300 100 80", "/dev/cons");
+    press("ca\0cb\0cc\0cd\0ce\0cf\0");
+    screen.expect_all(&[(91, 301, WHITE), (31, 321, BLACK)]);
+    tell("20 300 100 80 ", "wctl", "resize 20 300 50 80");
+    screen.expect_all(&[(51, 321, WHITE), (61, 321, BLACK), (91, 301, BACKGROUND)]);
+    press("c\x08\0cg\0c\n\0");
+    listener.expect_all("abcdeg\n");
+    tell("20 300 50 80 ", "wctl", "resize 20 300 100 80");
+    screen.expect_all(&[(31, 321, WHITE), (41, 321, BLACK)]);
+    end(&[listener]);
 }
 
 /// While one program prints without end, keys get to another, and its window moves.  That one
@@ -389,7 +532,7 @@ fn check_flood(screen: &Shown) {
     tell("20 60 100 80 ", "consctl", &itself);
     press("c\x03\0");
     tell("20 60 100 80 ", "wctl", "move 20 300");
-    screen.expect_all(&[(21, 341, WHITE), (21, 81, BACKGROUND)]);
+    screen.expect_all(&[(31, 341, WHITE), (31, 81, BACKGROUND)]);
     let is_running = libr9::process(flood).is_ok_and(|process| process.is_some());
     expect(is_running, "the program that prints has ended");
     end(&[listener]);
@@ -399,14 +542,24 @@ fn check_flood(screen: &Shown) {
 
 /// Write `message` to `file` of the window whose `wctl` starts with `place`.
 fn tell(place: &str, file: &str, message: &str) {
+    with_file(place, file, |path| write_file(path, message.as_bytes()));
+}
+
+/// What `file` of that window says.
+fn ask(place: &str, file: &str) -> Vec<u8> {
+    with_file(place, file, read_file)
+}
+
+fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> T) -> T {
     let server = File::open("/srv/wsys", ORDWR);
     let mounted = server.and_then(|s| libr9::path_mount(&s, "/mnt", libr9::MREPL, None));
     expect(mounted.is_ok(), "no mount of /srv/wsys");
     let is_its =
         |number: &String| read_file(&format!("/mnt/{number}/wctl")).starts_with(place.as_bytes());
     let number = names("/mnt").into_iter().find(is_its).unwrap_or_default();
-    write_file(&format!("/mnt/{number}/{file}"), message.as_bytes());
+    let done = with(&format!("/mnt/{number}/{file}"));
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
+    done
 }
 
 /// Start a child that has `window` run `command`, with `/dev/null` as its descriptor `null`,
