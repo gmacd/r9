@@ -282,12 +282,15 @@ under the mouse. With that rule alone a click let go just after, or a button hel
 - It also has to be let go 200 ms after the items came or later. That still does something: a hand that is on its way
   as it clicks gets to another item, or lets go on it, before anybody could read that.
 - A press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double click. The menu stays then.
-- A click that begins later counts at once, without a move.
+- A click that begins later counts at once, but with the mouse still where it lay when the items came (less than 8 pixels away) only on the
+  middle item. A double click can be slower than 200 ms, and near an edge of the screen the menu is pushed away from there, so that the mouse lies on Send,
+  Cut or Delete. Elsewhere it lies on the middle one, which the scripts choose with care: Scroll, or Resize, Move and Hide. On any other item such a click chooses nothing and the menu
+  stays; a move of 8 pixels, also within the item, is enough. Added with M9-T19, after its review.
 
 The numbers are `SEEN_MS` and `MOVED` in `lib/menu`. As literally designed both would be 0, and no other item be asked for.
 
-The order is New, Delete, Move, Hide and the hidden windows, so that Delete is not in the middle, where a late second click would be: that is Move with 4 or 5 items and Hide with 6 or 7.
-With T18 it is New, Delete, Resize, Move, Hide. Near the top and the bottom of the screen the menu is pushed away from there, and another item is under the mouse.
+The order is New, Delete, Resize, Move, Hide and the hidden windows, so that Delete is not in the middle: that is Resize with 5 items, Move with 6 or 7 and Hide with 8 or 9.
+Of an even number the lower one of the two in the middle counts, where the mouse is; the upper one, a pixel higher, chooses nothing without a move.
 
 ## 48. `menu` makes its window itself, and its errors go where the script's do
 
@@ -393,6 +396,112 @@ sender reads `notes` again, which it does only after its write to `notepg`. Othe
   such as a key or a move of the mouse. If a flush takes longer than the second, the line can be lost as before.
 - A read that starts after the note was given and before it is posted is not passed over, and can still get the line.
 
+## 57. What a program sees of a window's new size
+
+2026-12-29, M9-T18. Each opening of `fb` and `fbctl` is of the size that the window had then. After a resize it fails with `window resized`, and
+a new one works. `M9-windows.md` has the rest.
+
+- `fb` can be opened anew while the old opening is there. If a program had to close it first, the window would show its text for a frame.
+  Only one of the same attach may do so. Two programs of one mount look alike to `wsys`; `M9-windows.md` has the rule for them.
+- The error stays for the old files also after somebody opened new ones, so an old program can't flip another's picture.
+- `Pixels::flip` returns `Flipped::Shown` or `Flipped::Resized`, which the compiler wants looked at. Nothing else in it is new, so a program has one way to find out.
+- `mouse` says it by an `r` in place of the `m` of the next message, or in a message of its own when there is none. `Pointer::parse` takes both letters, so
+  a program that doesn't care needs no change. The kernel's `mouse` never says it.
+- The size isn't in the message, as rio's isn't: it could be old by the time it is read.
+
+## 58. The mouse on a window's border and title
+
+2026-12-29, M9-T18. As in rio button 1 or 2 on an edge or a corner moves that, and button 3 on the border or the title moves the window. In addition **button 1 on the title moves the window**,
+which rio, without titles, has not.
+
+- The border is 2 pixels wide, so an edge can be held up to 4 pixels beside the window too, with buttons 1 and 2 only. There the window goes before those below it. `REACH` in `lib/winfs/src/edges.rs`.
+- A corner is the last 16 pixels of an edge.
+- An outline shows the new place, and the window gets it when the button is up: each size takes new memory. Another button gives up, and so does
+  another size that the window gets by `wctl` meanwhile, as the edge isn't under the mouse then. Moving is seen at once, as before.
+- With buttons 1 and 2 nothing moves before the mouse has gone 4 pixels, as a hand trembles in a click.
+- Each of these presses makes the window the current one and the highest, but not that of button 3.
+- The upper border of a window at the top of the screen counts as its title, since there the mouse is easily pushed as far up as it goes.
+- The least size is that of sweeping, 8 pixels each way. `window -r` can still make a smaller one, as before.
+
+## 59. Two clicks on a title
+
+2026-12-29, M9-T18. They have the window fill the screen with its title and border in sight, and two more have it go back.
+
+- They are two clicks when less than 500 ms lie between the presses, by the time in the mouse's messages, so a busy machine doesn't change it, and less than 4 pixels
+  each way, as a click may move. The second press counts, not its release.
+- The first is an ordinary press on the title: the window is raised, and moves if the mouse does. Then it was no click. Nor is it when another button, a click elsewhere or `hide` comes between.
+- A window has an old place from when it fills the screen until it goes back or gets another size. So one that was moved, hidden or brought back meanwhile goes back to its old size and place,
+  and one that was resized fills the screen again and then goes back to the new one. A `resize` to the size it has is no other size.
+- Without the memory for it nothing happens.
+
+## 60. Resize in the menu
+
+2026-12-29, M9-T18. New, Delete, Resize, Move, Hide. It reads `pick`, then `sweep`, and writes `resize` to the window's `wctl`. An error is shown in a menu of one item, as for New.
+
+- With no window hidden Resize is under the mouse when the menu comes. A stray click there asks for a window, with the cross. Nothing changes until a window was clicked and a rectangle of 8
+  pixels was swept out, and the left button gives up at either.
+- Between the two questions the cross is gone for the start of one `cat`. A press of the right button in that time opens another menu.
+
+## 61. Selecting text
+
+2026-12-29, M9-T19. After `rio(1)`, by its manual page alone.
+
+- A place is the gap between two characters nearest to the mouse. Two clicks select what is in brackets or quotes just inside of one, else the line at one of its ends, else the word. Quotes count within
+  a line, brackets over lines. A line comes **without its newline**, so that pasting it runs nothing.
+- The first click in another window only raises it, as before.
+- Past an edge the text scrolls. There is no timer: while the button is held a frame stays due, and the text moves when one is composed and 40 ms are over.
+- The selection stays when a key is typed. In rio the key would replace it, but here text that a program wrote isn't changed.
+
+## 62. What cut, paste and send do
+
+2026-12-29, M9-T19. Text that a program wrote, or read, stays as it is, as the design leaves changing it out.
+
+- **Cut** copies, and takes out only what of the selection is in the line that is typed and not complete. If output came into that line, it only copies.
+- **Paste** types at the end, not over the selection. **Send** types what `snarf` has, not the selection, with a newline if it has none, before the pending line, which is there again after it.
+- What is pasted holds no keys: control characters are left out but for tabs and newlines, a return is a newline, and this is so in a raw terminal too.
+- A text with a line of more than 256 bytes is refused whole, as the line's end would be lost and its start run. More lines than the 4096 bytes of input wait, and go on with each read. Other keys are dropped
+  meanwhile, and ^C and Delete drop the rest. One paste for each window waits at a time.
+- A paste goes to `cons`, also when a program reads `kbd`.
+
+## 63. The menu for text
+
+2026-12-29, M9-T19. Cut, Snarf, Scroll, Paste, Send, by `textmenu`, which writes the word to the window's `wctl`. Scroll is under the mouse: it loses nothing and runs nothing.
+
+- **Scroll** has the view stay where it is though more text comes, or go to the end and follow again. rio stops the program instead.
+- With no middle button, **Shift and the right button** are it.
+- The middle button beside all windows starts nothing now. Its script had nothing to do there, and the mouse would have waited 2 seconds for its menu.
+- An empty selection leaves `snarf` as it is.
+
+## 64. The scroll bar
+
+2026-12-29, M9-T19. One column wide, so that the text keeps its grid. The left button scrolls towards the start by the rows above the mouse, the right one towards the end, both again and again, first after 400 ms
+and then every 80. The middle one goes to that part of the text. Only the current window's bar takes the buttons; on another's the menus come.
+
+## 65. `snarf` and `text` are read as they were at the open
+
+2026-12-29, M9-T19. It costs a copy of `text` for each opening, so there are 16 at once. `snarf` changes at the close. Whoever keeps 16 open keeps others from the files, but not from the menu.
+
+## 66. Programs move the mouse, four times for each thing the user does
+
+2026-12-29, M9-T19. The limit isn't in Plan 9. `mousein` takes `A x y` without buttons for it: with them, a press that came at the same moment would be lost.
+
+## 70. acme reads `/dev/snarf` at each paste and writes it after each cut
+
+2026-12-30, M10-T8. It is read only when something is pasted, also by the chord, and written before a command runs or acme waits. What was cut and couldn't be written yet
+is newer than the file, so that is pasted.
+
+- **Too much for the file** (512 KiB): what a write that breaks off leaves is a part of the text, so acme then empties the file. It says so in `+Errors` and pastes its own copy. Leaving the older text there would have
+  other windows, and acme too, paste something else than what was cut last.
+  For a moment the file has the part: a write that is refused doesn't undo those before it (decision 65).
+- **An empty file means acme's own copy only after that**, and else nothing: another acme may have emptied it for a text of its own.
+  Of two that each had too much, the first can't tell.
+- A file that can't be read is told of, and acme's own copy is pasted.
+
+## 71. acme lays out anew before it takes a press in a window of another size
+
+2026-12-30, M10-T8. The process that reads `mouse` passes on that the size changed, in front of the message that said so. acme draws all then, which finds the new size. A size that
+leaves room for only one column loses how the columns shared the width, as each layout starts from the one before.
+
 ## 67. Debugging: frame pointers, names in the programs, a few Broken processes
 
 Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md` has the choices. All programs have frame pointers, and a table of names
@@ -413,3 +522,8 @@ But a program that sleeps and wakes with the ticks would show no time, or far to
 - The wait message is that of wait(2): pid, three times, and the exit string in quotes. Nothing read it but `libr9`, whose `await_child` still gives `<pid> <message>`, and whose `wait` has the times too.
   A buffer that is too small for the message is still an error, where Plan 9 cuts the text.
 - `ps` shows the user and the system time after the pid, as minutes and seconds, and with `-r` the real time before them. Our `ps` has the pid first, as before.
+
+## 80. `kill` prints each command in a subshell
+
+2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),
+as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails ends only its subshell.

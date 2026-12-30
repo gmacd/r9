@@ -38,6 +38,7 @@ use input::Pointer;
 use crate::area::{Damage, Rect};
 use crate::body::{Body, BodyId};
 use crate::desk::{Column, Desk, Window};
+use crate::events::Watch;
 use crate::keys::Keys;
 use crate::mouse::{Click, Hold};
 use crate::pane::Run;
@@ -97,6 +98,9 @@ pub enum Task {
     /// where, and `wanted` what a click of button 2 would run, which may be nothing: the
     /// text there may say more.
     Look { wanted: Piece, click: Option<usize> },
+    /// Tell the program that reads the events of the window what button 2 pointed at, if it
+    /// `is_run`, or button 3.  All else is as for these.
+    Tell { is_run: bool, wanted: Piece, click: Option<usize>, argument: Option<Piece> },
 }
 
 /// Why something was not done.
@@ -162,11 +166,32 @@ pub enum Side {
     Right,
 }
 
+/// Who has what was cut or copied last in an editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Other programs don't have it yet, and if `is_told` the user knows.
+    New { is_told: bool },
+    /// They have it, or had it until something else was cut.
+    Shared,
+    /// It is too large for them, and they have nothing until something else is cut.
+    Alone,
+}
+
+/// Gives what was cut or copied last in any program, or `None` when that is not known.
+pub type Shared<'a> = &'a mut dyn FnMut() -> Option<Vec<u8>>;
+
 pub struct Editor {
     pub(crate) desk: Desk,
     last_id: u64,
+    /// The number of the last tracked range.
+    last_track: u64,
+    /// How many times a window was used.
+    uses: u64,
+    /// The windows whose events programs read.
+    pub(crate) watches: Vec<Watch>,
     /// What was cut or copied last.
     snarf: Vec<u8>,
+    held: Held,
     /// The text in which something was selected or typed last, if it is still there.
     pub(crate) last: Option<TextId>,
     /// The column where the user did that last, which may be gone.
@@ -191,7 +216,11 @@ impl Editor {
         let mut editor = Editor {
             desk: Desk::new(SCREEN_TAG)?,
             last_id: 0,
+            last_track: 0,
+            uses: 0,
+            watches: Vec::new(),
             snarf: Vec::new(),
+            held: Held::Shared,
             last: None,
             active: None,
             era: 0,
@@ -299,6 +328,13 @@ impl Editor {
         if warn(self.desk.bodies.of_mut(id)?) { Err(Error::Unsaved(id)) } else { Ok(()) }
     }
 
+    /// Say whether the user was told that the text of a window isn't saved, and return whether that
+    /// was so before.
+    pub(crate) fn set_warned(&mut self, id: WindowId, is_warned: bool) -> Result<bool, Error> {
+        let sheet = &mut self.desk.bodies.of_mut(id)?.sheet;
+        Ok(core::mem::replace(&mut sheet.is_warned, is_warned))
+    }
+
     /// The windows of a column that have changes which would be lost with it, from the top, one for
     /// each text.
     pub fn unsaved_in(&self, id: ColumnId) -> Result<impl Iterator<Item = WindowId>, Error> {
@@ -358,8 +394,26 @@ impl Editor {
 
     /// Have `id` be the text that the user selects or types in.
     pub(crate) fn enter(&mut self, id: TextId) {
-        self.last = Some(id);
+        self.set_last(id);
         self.active = self.desk.column_of(id).or(self.active);
+    }
+
+    /// Have `id` be the text where something was selected last.
+    fn set_last(&mut self, id: TextId) {
+        self.last = Some(id);
+        if let Some(window) = id.window().and_then(|id| self.desk.window_mut(id).ok()) {
+            self.uses += 1;
+            window.used = self.uses;
+        }
+    }
+
+    /// Of the windows that show the text of the window `id` the one that was used last, or the
+    /// first.
+    pub(crate) fn used_last(&self, id: WindowId) -> Result<WindowId, Error> {
+        let used = |id: &WindowId| self.desk.window(*id).map_or(0, |window| window.used);
+        let first =
+            self.twins(id)?.reduce(|last, id| if used(&id) > used(&last) { id } else { last });
+        first.ok_or(Error::Gone)
     }
 
     /// Have new windows go to a column.
@@ -373,10 +427,21 @@ impl Editor {
     /// and more is put in there, the new end is, unless the text was empty: [`show`](Editor::show)
     /// does that then.
     pub fn change(&mut self, id: TextId, range: Range<usize>, new: &[u8]) -> Result<(), Error> {
+        self.replace(id, range, new, true)
+    }
+
+    /// Do as [`change`](Editor::change), but have a new end be in sight only if this `may_follow`.
+    pub(crate) fn replace(
+        &mut self,
+        id: TextId,
+        range: Range<usize>,
+        new: &[u8],
+        may_follow: bool,
+    ) -> Result<(), Error> {
         let sheet = self.desk.sheet_mut(id)?;
         let len = sheet.text().len();
         let range = range.start.min(len)..range.end.min(len);
-        let is_followed = len > 0 && range.start == len;
+        let is_followed = may_follow && len > 0 && range.start == len;
         if is_followed {
             sheet.note_end();
         }
@@ -397,9 +462,9 @@ impl Editor {
     /// Keep `range` at its text, for a change that comes later, until
     /// [`untrack`](Editor::untrack) or until the window is closed.
     pub fn track(&mut self, id: TextId, range: Range<usize>) -> Result<Track, Error> {
-        let track = Track { text: id, id: self.last_id + 1 };
+        let track = Track { text: id, id: self.last_track + 1 };
         self.desk.pane_mut(id)?.track(track.id, range)?;
-        self.last_id += 1;
+        self.last_track += 1;
         Ok(track)
     }
 
@@ -462,6 +527,57 @@ impl Editor {
         Ok(())
     }
 
+    /// Take the body of a window as it is for saved, or with `false` for changed, whatever is in
+    /// its file.
+    pub(crate) fn set_clean(&mut self, id: WindowId, is_clean: bool) -> Result<(), Error> {
+        if is_clean {
+            self.desk.keep_name(id)?;
+        }
+        let body = self.desk.bodies.of_mut(id)?;
+        body.is_from_file = false;
+        body.sheet.is_warned = false;
+        let text = body.sheet.text_mut();
+        let mark = text.mark();
+        text.mark_saved(is_clean.then_some(mark));
+        self.arrange();
+        Ok(())
+    }
+
+    /// Select `range` in a body, as the program does it, and leave all else that the user did.
+    pub(crate) fn set_dot(&mut self, id: WindowId, range: Range<usize>) -> Result<(), Error> {
+        let body = TextId::Body(id);
+        let is_held = self.end_sweep(body);
+        let mut pane = self.desk.pane_mut(body)?;
+        pane.end_typing();
+        pane.select(if is_held { range.end..range.end } else { range });
+        self.arrange();
+        Ok(())
+    }
+
+    /// Have some of the selection in a body be in sight, and the window too.
+    pub(crate) fn show_dot(&mut self, id: WindowId) -> Result<(), Error> {
+        self.reveal(id)?;
+        let start = self.selection(TextId::Body(id))?.start;
+        if self.spot(TextId::Body(id), start)?.is_none() {
+            self.show(TextId::Body(id), start)?;
+        }
+        Ok(())
+    }
+
+    /// Take away all that is after the bar in the tag of a window.
+    pub(crate) fn clear_tag(&mut self, id: WindowId) -> Result<(), Error> {
+        let tag = self.desk.pane(TextId::Tag(id))?;
+        let range = tag.fixed()..tag.text().len();
+        self.change(TextId::Tag(id), range, b"")
+    }
+
+    /// Say whether the editor has `Undo`, `Redo` and `Put` in the tag of a window.
+    pub(crate) fn set_menu(&mut self, id: WindowId, has_menu: bool) -> Result<(), Error> {
+        self.desk.window_mut(id)?.has_menu = Some(has_menu);
+        self.arrange();
+        Ok(())
+    }
+
     /// Take it that the text of a window is what is in its file.
     pub(crate) fn set_from_file(&mut self, id: WindowId) -> Result<(), Error> {
         self.desk.bodies.of_mut(id)?.is_from_file = true;
@@ -497,7 +613,7 @@ impl Editor {
         pane.end_typing();
         pane.seek(range.start);
         pane.select(range);
-        self.last = Some(id);
+        self.set_last(id);
         self.desk.reveal(id);
         self.arrange();
         Ok(())
@@ -626,6 +742,28 @@ impl Editor {
 
     pub fn set_snarf(&mut self, bytes: Vec<u8>) {
         self.snarf = bytes;
+        self.held = Held::New { is_told: false };
+    }
+
+    /// What was cut or copied here, until one of the next two says what became of it.
+    pub fn new_snarf(&self) -> Option<&[u8]> {
+        matches!(self.held, Held::New { .. }).then_some(&self.snarf)
+    }
+
+    /// Take it that other programs have what was cut or copied here.
+    pub fn share_snarf(&mut self) {
+        self.held = Held::Shared;
+    }
+
+    /// Take it that they can't have it, and have nothing now.
+    pub fn keep_snarf(&mut self) {
+        self.held = Held::Alone;
+    }
+
+    /// Take it that they can't have it yet, and return whether the user is to be told.
+    pub(crate) fn delay_snarf(&mut self) -> bool {
+        core::mem::replace(&mut self.held, Held::New { is_told: true })
+            != Held::New { is_told: true }
     }
 
     /// A copy of what is selected in `id`, if anything is.
@@ -643,14 +781,21 @@ impl Editor {
         pane.begin(run);
         pane.edit(range.clone(), b"")?;
         pane.move_to(range.start);
-        self.snarf = bytes;
+        self.set_snarf(bytes);
         Ok(true)
     }
 
     /// Put what was cut or copied last in place of the selection, and select it.  Return
-    /// false when there is nothing.
-    pub(crate) fn paste(&mut self, id: TextId, run: Run) -> Result<bool, Error> {
+    /// false when there is nothing.  That is what `shared` gives, unless something was cut here
+    /// that others don't have.
+    pub(crate) fn paste(&mut self, id: TextId, run: Run, shared: Shared) -> Result<bool, Error> {
         let mut pane = self.desk.pane_mut(id)?;
+        if !matches!(self.held, Held::New { .. })
+            && let Some(bytes) = shared()
+            && !(bytes.is_empty() && self.held == Held::Alone)
+        {
+            (self.snarf, self.held) = (bytes, Held::Shared);
+        }
         if self.snarf.is_empty() {
             return Ok(false);
         }

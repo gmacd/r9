@@ -17,6 +17,7 @@
 //! | `Kill [name ...]` | the running commands with these names end, or all |
 //! | `Dump [file]` | the state of the editor is written to the file, or to `$home/acme.dump` |
 //! | `Load [file]` | the state that `Dump` wrote takes the place of all there is |
+//! | `ID` | the number of the window is said |
 //! | `Exit` | the program is to end |
 //!
 //! They are for the window whose tag or body they are in, or in another tag for the one where
@@ -98,6 +99,8 @@
 //! - Names without a directory, and commands in the tag at the top, are then in the directory that
 //!   the dumped editor was started in.
 //! - The first `Put` of a text that was unsaved asks, as the file may be another by now.
+//! - A window that a program made may have a command that makes it again: `Load` runs that in place
+//!   of the window, unless the window has changes that aren't saved or the command can't start.
 //! - Commands go on running, and a text that waited for the output of one is gone.  Their names in
 //!   the tag at the top are not dumped.
 //!
@@ -126,6 +129,15 @@
 //! What can be undone, the marks of `Edit`, what was cut last and where something was selected last
 //! are not in a dump.  Windows get new numbers.
 //!
+//! # What was cut
+//!
+//! `Cut`, `Snarf` and the like write what was cut to `/dev/snarf`, by [`Session::share_snarf`], and
+//! `Paste` takes what is there, so that it goes from any window to any other.  The editor has its
+//! own copy, which is pasted when there is no such file or it can't be read or written.  A text that
+//! is too large for it is only in the editor, which is said, and then the file is emptied, so
+//! that no older text is pasted for it anywhere.  For a moment before that it has a part of the
+//! text.  When another program empties the file, `Paste` does nothing.
+//!
 //! # What takes long
 //!
 //! All of this is done before the next message is taken.  Before a file of [`LONG`] bytes or
@@ -149,9 +161,10 @@ use edittext::Patterns;
 use input::{Key, Pointer};
 
 use crate::body::BodyId;
-use crate::commands::Commands;
+use crate::commands::{Commands, Job};
 use crate::dump::{self, Dump, TopTag, Wanted};
-use crate::editor::{Editor, Error, Piece, Side, Task, TextId, Track, WindowId};
+use crate::editor::{Editor, Error, Piece, Shared, Side, Task, TextId, Track, WindowId, copied};
+use crate::events::{IS_OWN, Origin, Pointed};
 use crate::names;
 
 /// The permissions of a new file.
@@ -184,6 +197,13 @@ const ASIDE: &str = ".~old";
 /// What is said after an error in the middle of the only copy.
 const DAMAGED: &str = "; the file is damaged, and the whole text is only in the window";
 
+/// The file with what was cut or copied last in any window, as messages name it.
+const SNARF: &str = "/dev/snarf";
+
+/// What is said when that can't be read, and when it doesn't take a text.
+const OWN: &str = "; what was cut in acme last is pasted";
+const ALONE: &str = "; what was cut can be pasted only in acme";
+
 /// The bytes of a file that may take long to read or write.
 const LONG: usize = 128 << 10;
 
@@ -206,12 +226,28 @@ const REFUSALS: [&str; 8] = [
     "file already exists",
 ];
 
+/// The names of the commands that are done here, besides those of [`command`](crate::command).
+const COMMANDS: [&[u8]; 11] = [
+    b"Exit", b"Putall", b"Dump", b"Load", b"Get", b"Put", b"Edit", b"Look", b"Zerox", b"Kill",
+    b"ID",
+];
+
+/// Whether the first word of `command` is the name of a command that is no program.
+fn is_own(command: &[u8]) -> bool {
+    let name = command.split(u8::is_ascii_whitespace).find(|word| !word.is_empty());
+    name.is_some_and(|name| crate::command::OWN.contains(&name) || COMMANDS.contains(&name))
+}
+
 /// The files, as the system calls reach them by their paths.
 pub trait Files {
     /// Show what has changed in the editor, before something that takes long.
     fn show(&mut self, editor: &mut Editor);
     /// Move the mouse to a point of the screen, if that can be done.
     fn point(&mut self, x: i32, y: i32);
+    /// What was cut or copied last in any program, or `None` when there is no place for that.
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Reason>;
+    /// Have that be `bytes`.  After an error it may be a part of them.
+    fn set_snarf(&mut self, bytes: &[u8]) -> Result<(), Reason>;
     /// The number of this program, which no other has while it lives.
     fn pid(&mut self) -> u64;
     /// The time in milliseconds, from any start.
@@ -241,7 +277,7 @@ pub trait Files {
 }
 
 /// What differs between two states of a file.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Version {
     ty: u16,
     dev: u32,
@@ -259,10 +295,13 @@ impl Version {
 
 /// A file as a text may be written over it: as it was read or written from there last, or as it
 /// was when the user was told that it is another.
-struct Known {
+#[derive(Clone, PartialEq)]
+pub(crate) struct Known {
     body: BodyId,
     path: String,
     version: Version,
+    /// Whether the user was told, and hasn't read or written it since.
+    is_told: bool,
 }
 
 /// What gives the pieces of a file to what it is given.
@@ -440,6 +479,11 @@ impl Session {
         }
     }
 
+    /// The directory of the tags that are no window's.
+    pub(crate) fn dir(&self) -> &String {
+        &self.dir
+    }
+
     /// Have the file for `Dump` be in this directory, and not in the one that was given at first.
     pub fn set_home(&mut self, home: String) {
         self.home = home;
@@ -447,14 +491,97 @@ impl Session {
 
     /// Take a message of the mouse, and return whether the program is to end.
     pub fn mouse(&mut self, message: Pointer, files: &mut impl Files) -> bool {
-        let result = self.editor.mouse(message);
-        match self.heed(result).flatten() {
-            Some(Task::Run { command, argument }) => self.run(&command, argument.as_ref(), files),
-            Some(Task::Look { wanted, click }) => {
-                self.look(&wanted, click, files);
-                false
+        let result = self.with_snarf(files, |editor, shared| editor.mouse(message, shared));
+        let is_end = self.heed(result).flatten().is_some_and(|task| self.perform(task, files));
+        self.tell_changes(Origin::Mouse);
+        is_end
+    }
+
+    /// Do `work`, which may paste what was cut in any program.
+    pub(crate) fn with_snarf<T>(
+        &mut self,
+        files: &mut impl Files,
+        work: impl FnOnce(&mut Editor, Shared) -> T,
+    ) -> T {
+        self.share_snarf(files);
+        let mut why = None;
+        let mut shared = || {
+            files.snarf().unwrap_or_else(|err| {
+                why = Some(err);
+                None
+            })
+        };
+        let result = work(&mut self.editor, &mut shared);
+        if let Some(why) = why {
+            self.say(&self.dir.clone(), &format!("{SNARF}: {why}{OWN}\n"));
+        }
+        result
+    }
+
+    /// Do what the editor can't, and return whether the program is to end.
+    pub(crate) fn perform(&mut self, task: Task, files: &mut impl Files) -> bool {
+        match task {
+            Task::Run { command, argument } => return self.run(&command, argument.as_ref(), files),
+            Task::Look { wanted, click } => self.look(&wanted, click, files),
+            Task::Tell { is_run, wanted, click, argument } => {
+                let result = self.tell(is_run, wanted, click, argument, files);
+                self.heed(result);
             }
-            None => false,
+        }
+        false
+    }
+
+    /// Tell the program that reads the events of a window what a button pointed at.
+    fn tell(
+        &mut self,
+        is_run: bool,
+        wanted: Piece,
+        click: Option<usize>,
+        argument: Option<Piece>,
+        files: &mut impl Files,
+    ) -> Result<(), Error> {
+        let (flag, range) = if is_run {
+            (if is_own(&wanted.bytes) { IS_OWN } else { 0 }, wanted.range.clone())
+        } else {
+            self.foresee(&wanted, click, files)?
+        };
+        if range.is_empty() && click.is_some() {
+            return Ok(());
+        }
+        let place = argument.as_ref().and_then(|piece| self.place(piece)).unwrap_or_default();
+        let argument = argument.map(|piece| (piece, &place[..]));
+        self.editor.tell(Pointed { text: wanted.text, is_run, flag, click, range, argument })
+    }
+
+    /// Tell the programs that read events what has changed, and why, and the user of one that
+    /// doesn't read.
+    pub(crate) fn tell_changes(&mut self, origin: Origin) {
+        self.editor.tell_changes(origin);
+        while let Some(id) = self.editor.next_lost() {
+            let dir = self.directory(TextId::Tag(id));
+            let name = lossy(self.editor.name(id).unwrap_or_default());
+            self.say(&dir, &format!("{name}: the program that has its events doesn't read them\n"));
+            self.editor.tell_changes(Origin::File);
+        }
+    }
+
+    /// Have other programs get what was cut or copied here since the last call.  When that fails,
+    /// as it is too large, they are to get nothing rather than what was cut before it, and this
+    /// editor pastes its own.  If that fails too, the next call tries again, and until one succeeds
+    /// what they cut isn't pasted here.  Either is said once.
+    pub fn share_snarf(&mut self, files: &mut impl Files) {
+        let Some(bytes) = self.editor.new_snarf() else { return };
+        match files.set_snarf(bytes) {
+            Err(why) if !why.is_not_found() => {
+                let is_empty = files.set_snarf(b"").is_ok();
+                if self.editor.delay_snarf() {
+                    self.say(&self.dir.clone(), &format!("{SNARF}: {why}{ALONE}\n"));
+                }
+                if is_empty {
+                    self.editor.keep_snarf();
+                }
+            }
+            _ => self.editor.share_snarf(),
         }
     }
 
@@ -462,12 +589,14 @@ impl Session {
     pub fn key(&mut self, key: Key) {
         let result = self.editor.key(key);
         self.heed(result);
+        self.tell_changes(Origin::Keyboard);
     }
 
     /// Repeat what is held, as [`Editor::tick`] does.
     pub fn tick(&mut self) {
         let result = self.editor.tick();
         self.heed(result);
+        self.tell_changes(Origin::Keyboard);
     }
 
     /// Say why an event was not done.
@@ -530,7 +659,11 @@ impl Session {
                 let id = argument.and_then(|piece| piece.text.window()).unwrap_or(id);
                 self.editor.open_twin(id).map(drop).map_err(with("Zerox"))
             }
-            (b"Get" | b"Put" | b"Look" | b"Zerox", None) => {
+            (b"ID", Some(id)) => {
+                self.say(&dir, &format!("{}\n", id.0));
+                Ok(())
+            }
+            (b"Get" | b"Put" | b"Look" | b"Zerox" | b"ID", None) => {
                 Err(with(&String::from_utf8_lossy(name))("no window"))
             }
             (b"Kill", _) => {
@@ -606,7 +739,7 @@ impl Session {
         Ok(())
     }
 
-    fn get(
+    pub(crate) fn get(
         &mut self,
         id: WindowId,
         dir: &str,
@@ -741,6 +874,45 @@ impl Session {
             self.say(dir, &said);
         }
         Ok(())
+    }
+
+    /// Do as `Put` for a program.  What it is refused, which `refused` keeps, is news to the user
+    /// still.
+    pub(crate) fn put_for_program(
+        &mut self,
+        id: WindowId,
+        dir: &str,
+        refused: &mut Option<Known>,
+        files: &mut impl Files,
+    ) -> Result<(), Fault> {
+        let before = self.known_of(id);
+        let own = before.clone().filter(|known| !known.is_told);
+        self.set_known_of(id, own.clone());
+        let mut result = self.put(id, dir, None, files);
+        let now = self.known_of(id);
+        if result.is_err() && now != own {
+            if now == *refused {
+                result = self.put(id, dir, None, files);
+            }
+            *refused = now;
+        }
+        if result.is_err() {
+            self.set_known_of(id, before);
+        }
+        result
+    }
+
+    /// The file that a window may write over, of its own name.
+    fn known_of(&mut self, id: WindowId) -> Option<Known> {
+        let (body, path) = (self.editor.body_id(id).ok()?, self.path(id).ok()?);
+        self.known.iter().find(|known| known.body == body && known.path == path).cloned()
+    }
+
+    fn set_known_of(&mut self, id: WindowId, new: Option<Known>) {
+        if let (Ok(body), Ok(path)) = (self.editor.body_id(id), self.path(id)) {
+            self.known.retain(|known| known.body != body || known.path != path);
+            self.known.extend(new);
+        }
     }
 
     /// Write `range` of a text over the file `path`, which isn't the window's.
@@ -1165,7 +1337,27 @@ impl Session {
         read.iter().for_each(|(id, path, stat)| self.know(*id, path, stat));
         let dir = self.dir.clone();
         faults.into_iter().for_each(|fault| self.report(&dir, Err(fault)));
+        self.windows().into_iter().for_each(|id| self.remake(id));
         Ok(())
+    }
+
+    /// Run the command that makes a window again, if it has one, in place of the window.
+    fn remake(&mut self, id: WindowId) {
+        let window = self.editor.desk.window(id);
+        let own = window.map_or(&b""[..], |window| &window.remake);
+        let Ok(bytes) = copied([own, b""]) else { return };
+        if bytes.is_empty() {
+            return;
+        }
+        let dir = window.map_or(&b""[..], |window| &window.remake_dir);
+        let dir = names::resolve(&self.dir, dir);
+        let dir = dir.unwrap_or_else(|_| self.directory(TextId::Tag(id)));
+        let count = self.commands().count();
+        let text = &bytes[..];
+        self.launch(Job { first: None, text, argument: None, own: None, on: None, dir: &dir });
+        if self.commands().count() > count && self.editor.is_unsaved(id) == Ok(false) {
+            let _ = self.editor.close(id);
+        }
     }
 
     /// The file of a window that was dumped without its text.  For an empty one there may be none.
@@ -1202,6 +1394,9 @@ impl Session {
             None => "not written, as there is such a file; Put again to do so",
         };
         self.know(id, path, now);
+        if let Some(known) = self.known.last_mut() {
+            known.is_told = true;
+        }
         Err(why.into())
     }
 
@@ -1213,7 +1408,7 @@ impl Session {
             let is_there = editor.desk.bodies.iter().any(|other| other.id == known.body);
             is_there && (known.body != body || known.path != path)
         });
-        known.push(Known { body, path: path.into(), version: Version::of(stat) });
+        known.push(Known { body, path: path.into(), version: Version::of(stat), is_told: false });
     }
 
     pub(crate) fn report(&mut self, dir: &str, result: Result<(), Fault>) {

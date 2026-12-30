@@ -38,7 +38,7 @@ type Told = (u32, i32, u32);
 /// What `buttons` say to the message `told`, over `menu`.
 fn is_end(buttons: &mut Buttons, menu: &Menu, (held, y, ms): Told) -> bool {
     let now = Pointer { x: 60, y, buttons: held, ms };
-    buttons.is_end(&now, menu.item_at(now.x, now.y))
+    buttons.is_end(&now, menu)
 }
 
 /// Tell `buttons` each of `messages`, none of which may end `menu`.
@@ -138,8 +138,8 @@ fn a_button_let_go_before_the_items_are_read_ends_nothing() {
             let pressed = (4, 77, shown.wrapping_sub(50));
             expect_none(&mut buttons, &menu, &[pressed, (0, 137, let_go), (0, 137, let_go)]);
             let click = shown.wrapping_add(300);
-            expect_none(&mut buttons, &menu, &[(1, 137, click)]);
-            assert!(is_end(&mut buttons, &menu, (0, 137, click)), "a click does not end it");
+            expect_none(&mut buttons, &menu, &[(0, 47, click), (1, 47, click)]);
+            assert!(is_end(&mut buttons, &menu, (0, 47, click)), "a click does not end it");
         }
     }
 }
@@ -155,11 +155,45 @@ fn a_button_held_without_a_move_ends_nothing() {
                 let held = [(4, y, 900), (4, y + by, 1100), (4, y, 1200)];
                 expect_none(&mut buttons, &menu, &held);
                 expect_none(&mut buttons, &menu, &[(0, y + by, 1350), (0, y, 1360)]);
-                expect_none(&mut buttons, &menu, &[(4, y, 1400)]);
-                assert!(is_end(&mut buttons, &menu, (0, y, 1400)), "a click at {y} is lost");
             }
         }
     }
+}
+
+/// The menus of both scripts, on any row of which the mouse can lie, as they are pushed away from
+/// the edges of the screen.
+#[test]
+fn a_click_where_the_mouse_lay_chooses_only_the_middle_item() {
+    static TEXT: [&str; 5] = ["Cut", "Snarf", "Scroll", "Paste", "Send"];
+    let menus = [(Menu::new(&TEXT, 1024, 768), 2), (menu_of(1), 2), (menu_of(2), 3)];
+    for (menu, middle) in menus {
+        for y in 0..menu.size().1 as i32 {
+            for (down, up) in [(0, 0), (1, -1), (-7, 7), (7, 0), (0, -7)] {
+                let mut buttons = Buttons::new(1000);
+                expect_none(&mut buttons, &menu, &[(2, y, 900), (0, y, 950)]);
+                expect_none(&mut buttons, &menu, &[(2, y + down, 1300)]);
+                let is_middle = menu.item_at(0, y + up) == Some(middle);
+                assert_eq!(is_end(&mut buttons, &menu, (0, y + up, 1350)), is_middle, "at {y}");
+                if is_middle {
+                    continue;
+                }
+                let to = if y < 20 { y + 8 } else { y - 8 };
+                expect_none(&mut buttons, &menu, &[(0, to, 1400), (2, to, 1500)]);
+                assert!(is_end(&mut buttons, &menu, (0, to, 1550)), "a click at {to} is lost");
+            }
+        }
+    }
+}
+
+/// The first messages can be from before the items came, while the mouse was on its way.
+#[test]
+fn the_mouse_lay_where_it_was_when_the_items_came() {
+    let menu = menu_of(1);
+    let mut buttons = Buttons::new(1000);
+    let messages = [(4, 77, 900), (0, 137, 990), (4, 137, 1300), (0, 137, 1350)];
+    expect_none(&mut buttons, &menu, &messages);
+    expect_none(&mut buttons, &menu, &[(4, 137, 1400), (4, 110, 1450)]);
+    assert!(is_end(&mut buttons, &menu, (0, 137, 1500)), "it was moved away and back");
 }
 
 #[test]

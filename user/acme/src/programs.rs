@@ -13,7 +13,8 @@
 //! # Pipes
 //!
 //! One brings requests to the starter, and only the first process and the starter have it, so that
-//! each sees when the other has ended.  One brings the reports of all keepers.
+//! each sees when the other has ended.  One brings the reports of all keepers.  One is for the
+//! editor's [`files`], and a keeper mounts its end for its command.
 //! For each report the pipe of the input gets one byte, and the first process looks at the reports
 //! only when no input waits.  While it doesn't, the reports fill their pipe, and the keepers and
 //! then the commands wait.
@@ -36,7 +37,7 @@
 //!
 //! The commands have no files of the editor's window: a window is there for as long as somebody has
 //! them, and what a command leaves behind would keep it.  In their place are those that `window`
-//! left there, which give nothing.  A command can have a window of its own by `window`.  What was
+//! left there, and the editor's own.  A command can have a window of its own by `window`.  What was
 //! bound before `/dev` in the window is not there for commands either.
 //!
 //! When the first process ends, each keeper sends the note `kill` to its command's group, and after
@@ -54,6 +55,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use acme::{Action, OUTPUT_MAX, REPORT_MAX, Report, Request, Session};
 use libr9::{Dir, ERR_NOMEM, Error, File, Forked};
 
+use crate::disk::Disk;
+use crate::files::{self, Files};
 use crate::processes::{DETACHED, close_but, start, waiting, within};
 
 const SHELL: &str = "/bin/rc";
@@ -78,7 +81,7 @@ const NOTE: &str = "kill";
 const HOLD: u64 = 2000;
 
 /// The nanoseconds from one look for the keepers to the next.
-const LOOK: i64 = 1_000_000_000;
+pub const LOOK: i64 = 1_000_000_000;
 
 /// The descriptors that a command has.  They are never closed by a [`File`], so in the processes
 /// here they are always something, and no pipe.
@@ -110,6 +113,11 @@ pub struct Programs {
     look_at: i64,
     /// The command whose keeper was missing at the last look.
     missing: Option<u32>,
+    /// The editor's files, or why there are none, until that is said.
+    files: Result<Files, Error>,
+    is_told: bool,
+    /// Whether some of `bytes` may be whole reports that were held back.
+    is_held: bool,
 }
 
 impl Programs {
@@ -117,11 +125,16 @@ impl Programs {
     pub fn start(input: &File) -> Result<Programs, Error> {
         let (requests, from) = File::pipe()?;
         let (reports, to) = File::pipe()?;
-        start(DETACHED | libr9::RFNAMEG, &[&from, &to, input], || {
-            let result = leave_window().and_then(|()| serve(&from, &to, input));
+        let connection = File::pipe();
+        let client = connection.as_ref().ok().map(|(client, _)| client);
+        let own = [&from, &to, input];
+        let shared = [&from, &to, input, client.unwrap_or(input)];
+        start(DETACHED | libr9::RFNAMEG, if client.is_some() { &shared } else { &own }, || {
+            let result = leave_window().and_then(|()| serve(&from, [&to, input], client));
             end_others()?;
             result
         })?;
+        let files = connection.and_then(|(_, pipe)| Files::start(pipe, &to, input));
         Ok(Programs {
             requests,
             reports,
@@ -129,11 +142,34 @@ impl Programs {
             len: 0,
             look_at: 0,
             missing: None,
+            files,
+            is_told: false,
+            is_held: false,
         })
     }
 
     pub fn is_waiting(&self) -> bool {
-        waiting(&self.reports) > 0
+        self.is_held || waiting(&self.reports) > 0
+    }
+
+    /// Have the editor's files be there no longer, or say why they aren't.
+    fn give_up(&mut self, why: Error, session: &mut Session) {
+        if let Ok(files) = &mut self.files {
+            files.end(session);
+            self.is_held = true;
+        }
+        self.files = Err(why);
+        if !core::mem::replace(&mut self.is_told, true) {
+            session.say_unserved(why.as_str());
+        }
+    }
+
+    /// Reply to requests that waited for what has happened now.
+    pub fn answer(&mut self, session: &mut Session) {
+        let result = self.files.as_mut().map_or(Ok(()), |files| files.answer(session));
+        if let Err(why) = result {
+            self.give_up(why, session);
+        }
     }
 
     /// Look for commands whose keeper has been killed, if it is time for that, and end them.  One
@@ -144,13 +180,18 @@ impl Programs {
             return;
         }
         self.look_at = now + LOOK;
+        match &self.files {
+            Ok(files) if files.is_served() => {}
+            Ok(_) => self.give_up("what reads requests has ended".into(), session),
+            Err(why) => self.give_up(*why, session),
+        }
         let lost = session
             .commands()
             .find(|&(_, keeper, _)| keeper.is_some_and(|keeper| group_of(keeper).is_err()));
         let before = core::mem::replace(&mut self.missing, lost.map(|(id, ..)| id));
         let Some((id, _, pid)) = lost.filter(|&(id, ..)| before == Some(id)) else { return };
         if Report::command(&self.bytes[..self.len]) == Some(id) {
-            self.take(Report::skip(&self.bytes[..self.len]), session);
+            self.drop_bytes(Report::skip(&self.bytes[..self.len]));
         }
         if let Some(Ok(group)) = pid.map(group_of) {
             end_group(group);
@@ -159,24 +200,53 @@ impl Programs {
         session.take_report(id, Report::Gone);
     }
 
-    /// Read some reports, of which some must wait, and do what they ask for.
-    pub fn hear(&mut self, session: &mut Session) -> Result<(), Error> {
-        self.len += self.reports.read(&mut self.bytes[self.len..])?;
-        self.take(0, session);
+    /// Read some reports, of which some must wait, do what they ask for, and return whether the
+    /// program is to end.
+    pub fn hear(&mut self, session: &mut Session, disk: &mut Disk) -> Result<bool, Error> {
+        if waiting(&self.reports) > 0 {
+            self.len += self.reports.read(&mut self.bytes[self.len..])?;
+        }
+        self.is_held = false;
+        if self.take(session, disk) {
+            return Ok(true);
+        }
         self.carry_out(session);
-        Ok(())
+        self.answer(session);
+        Ok(false)
     }
 
-    /// Take the reports that are all there, from the byte `at` on, and leave the rest.
-    fn take(&mut self, mut at: usize, session: &mut Session) {
-        while let Some((report, len)) = Report::parse(&self.bytes[at..self.len]) {
-            if let Some((id, report)) = report {
-                session.take_report(id, report);
-            }
+    /// Take the reports that are all there, and leave the rest.
+    fn take(&mut self, session: &mut Session, disk: &mut Disk) -> bool {
+        let (mut at, mut is_end) = (0, false);
+        while !is_end {
+            let left = &self.bytes[at..self.len];
+            let Some((report, len)) = Report::parse(left) else {
+                match Report::cut_message(left).filter(|_| self.files.is_err()) {
+                    Some(len) => at += len,
+                    None => break,
+                }
+                continue;
+            };
             at += len;
+            match (report, &mut self.files) {
+                (Some((_, Report::Message(message))), Ok(files)) => {
+                    match files.request(message, session, disk) {
+                        Ok(is_last) => is_end = is_last,
+                        Err(why) => self.give_up(why, session),
+                    }
+                }
+                (Some((id, report)), _) => session.take_report(id, report),
+                (None, _) => {}
+            }
         }
-        self.bytes.copy_within(at..self.len, 0);
-        self.len -= at;
+        self.drop_bytes(at);
+        is_end
+    }
+
+    /// Let go of the first `count` bytes that came.
+    fn drop_bytes(&mut self, count: usize) {
+        self.bytes.copy_within(count..self.len, 0);
+        self.len -= count;
     }
 
     /// Do what the session wants done for its commands.
@@ -209,7 +279,7 @@ fn send_note(pid: u64) -> Result<(), Error> {
 }
 
 /// The number of the note group of the process `pid`, which must run.
-fn group_of(pid: u64) -> Result<u64, Error> {
+pub fn group_of(pid: u64) -> Result<u64, Error> {
     libr9::file_number(&format!("#p/{pid}/noteid"))
 }
 
@@ -222,9 +292,12 @@ fn members(group: u64) -> Vec<u64> {
 
 /// End all processes in the note group `group`, whatever they do with notes.
 fn end_group(group: u64) {
-    for pid in members(group) {
-        let _ = write_to(&format!("#p/{pid}/ctl"), "kill");
-    }
+    members(group).into_iter().for_each(kill);
+}
+
+/// End the process `pid`, whatever it does with notes.
+pub fn kill(pid: u64) {
+    let _ = write_to(&format!("#p/{pid}/ctl"), "kill");
 }
 
 /// Tell the other processes of the editor that it ends.
@@ -232,16 +305,18 @@ pub fn end_others() -> Result<(), Error> {
     write_to(&format!("#p/{}/notepg", libr9::own_pid()?), "hangup")
 }
 
-/// Take the files of the window out of this process's name space.
+/// Take the files of the window, and of an editor that started this one, out of this process's name space.
 fn leave_window() -> Result<(), Error> {
+    files::leave_outer();
     while libr9::path_stat(WINDOW).is_ok() {
         libr9::path_unmount(Some("/dev"), "/dev")?;
     }
     Ok(())
 }
 
-/// Take requests from `requests` until its other end is closed.
-fn serve(requests: &File, reports: &File, input: &File) -> Result<(), Error> {
+/// Take requests from `requests` until its other end is closed.  The keepers write to the two
+/// `ways`, and mount the editor's files with `client`.
+fn serve(requests: &File, ways: [&File; 2], client: Option<&File>) -> Result<(), Error> {
     let null = File::open("#c/null", libr9::ORDWR)?;
     STANDARD.into_iter().try_for_each(|fd| null.dup_to(fd))?;
     let mut head = [0; Request::HEAD];
@@ -251,26 +326,39 @@ fn serve(requests: &File, reports: &File, input: &File) -> Result<(), Error> {
         let result = if bytes.try_reserve_exact(len).is_ok() {
             bytes.resize(len, 0);
             read_whole(requests, &mut bytes)?;
-            start_keeper(id, &bytes, reports, input)
+            start_keeper(id, &bytes, ways, client)
         } else {
             skip(requests, len)?;
             Err(ERR_NOMEM.into())
         };
         if let Err(err) = result {
-            input.write(format!("f{id} {err}\0").as_bytes())?;
+            ways[1].write(format!("f{id} {err}\0").as_bytes())?;
         }
     }
     Ok(())
 }
 
-fn start_keeper(id: u32, request: &[u8], pipe: &File, input: &File) -> Result<u64, Error> {
+fn start_keeper(
+    id: u32,
+    request: &[u8],
+    [pipe, input]: [&File; 2],
+    client: Option<&File>,
+) -> Result<u64, Error> {
     let flags = DETACHED | libr9::RFNAMEG | libr9::RFENVG;
     let [stdin, stdout, stderr] = STANDARD.map(File::from_fd);
-    start(flags, &[&stdin, &stdout, &stderr, pipe, input], || {
+    let last = client.unwrap_or(input);
+    start(flags, &[&stdin, &stdout, &stderr, pipe, input, last], || {
         IS_KEEPER.store(true, Ordering::Relaxed);
         let teller = Teller { id, pipe, input };
         teller.tell(Report::Kept(libr9::own_pid()?))?;
-        let begun = Request::parse(id, request).ok_or_else(|| "bad request".into());
+        let request = Request::parse(id, request);
+        if let (Some(client), Some(request)) = (client, &request)
+            && let Err(why) = files::mount(client, request.dir)
+        {
+            check_over()?;
+            teller.tell(Report::Unserved(why.as_str()))?;
+        }
+        let begun = request.ok_or_else(|| "bad request".into());
         match begun.and_then(|request| Running::begin(&request, &teller)) {
             Ok(mut running) => {
                 let result = running.follow(&teller);
@@ -446,7 +534,7 @@ impl Running {
             }
         }
         if let Some(feeder) = self.feeder {
-            let _ = write_to(&format!("#p/{feeder}/ctl"), "kill");
+            kill(feeder);
         }
         let mut left = if is_open { waiting(&self.output) } else { 0 };
         while left > 0

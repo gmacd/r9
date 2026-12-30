@@ -44,6 +44,15 @@ pub struct Window {
     pub tag: Sheet,
     pub area: Rect,
     is_marked: bool,
+    /// Whether `Undo`, `Redo` and `Put` are in the tag when they would do something, if a program
+    /// said that.  Otherwise they are for a text that is to be saved.
+    pub has_menu: Option<bool>,
+    /// When it was used last, in uses of any window.
+    pub used: u64,
+    /// The command that makes the window again, instead of what is in it, after a `Load`, and the
+    /// directory for that.
+    pub remake: Vec<u8>,
+    pub remake_dir: Vec<u8>,
 }
 
 pub struct Column {
@@ -102,7 +111,16 @@ impl Window {
     pub fn new(id: WindowId, text: Vec<u8>, fixed: usize) -> Result<Window, NoMemory> {
         let mut tag = new_tag(text)?;
         tag.pane_mut().set_fixed(fixed);
-        Ok(Window { id, tag, area: Rect::default(), is_marked: false })
+        Ok(Window {
+            id,
+            tag,
+            area: Rect::default(),
+            is_marked: false,
+            has_menu: None,
+            used: 0,
+            remake: Vec::new(),
+            remake_dir: Vec::new(),
+        })
     }
 
     /// Give the window another name.
@@ -246,6 +264,7 @@ impl Desk {
         self.damage.add(self.screen());
         self.last_damage = self.damage;
         self.is_loose = true;
+        self.notice = self.notice.take().and_then(|notice| self.placed(notice).ok());
     }
 
     pub fn screen(&self) -> Rect {
@@ -587,7 +606,8 @@ impl Desk {
             let end = tag::name_end(&window.tag);
             body.is_kept = body.is_kept || tag::is_kept(window.tag.text_mut().bytes(0..end));
             let file = body.is_kept.then_some(body.file());
-            tag::repair(&mut window.tag, body.sheet.text(), file)
+            let has_menu = window.has_menu.unwrap_or(body.is_kept);
+            tag::repair(&mut window.tag, body.sheet.text(), file, has_menu)
         });
         repaired.fold(shared, Result::and)
     }
@@ -663,22 +683,31 @@ impl Desk {
             self.damage.add(notice.pane().area());
         }
         if !text.is_empty() {
-            let mut notice = Sheet::new(copied([b" ", text.as_bytes()])?, 0, look::NOTICE, 0)?;
-            let Rect { right, .. } = self.screen();
-            let left = right - ((text.chars().count() + 2) * WIDTH) as i32;
-            notice.pane_mut().fit(Rect { left, top: 0, right, bottom: ROW }.and(&self.screen()))?;
-            notice.update();
+            let notice = Sheet::new(copied([b" ", text.as_bytes()])?, 0, look::NOTICE, 0)?;
+            let notice = self.placed(notice)?;
             self.damage.add(notice.pane().area());
             self.notice = Some(notice);
         }
         Ok(())
     }
 
+    /// A notice, whose characters have one byte each, at the end of the first row.
+    fn placed(&self, mut notice: Sheet) -> Result<Sheet, NoMemory> {
+        let Rect { right, .. } = self.screen();
+        let left = right - ((notice.text().len() + 1) * WIDTH) as i32;
+        notice.pane_mut().fit(Rect { left, top: 0, right, bottom: ROW }.and(&self.screen()))?;
+        notice.update();
+        Ok(notice)
+    }
+
     /// Draw what changed in the last two pictures, this one and the one before, and return what
-    /// changed in this one.  When that is nothing, nothing is drawn.
+    /// changed in this one, all of it on the screen.  When that is nothing, nothing is drawn.
     pub fn draw(&mut self, surface: &mut impl Surface) -> Damage {
-        let mut damage = core::mem::take(&mut self.damage);
-        self.sheets_mut().for_each(|sheet| sheet.damage(|area| damage.add(area)));
+        let screen = self.screen();
+        let mut damage = Damage::default();
+        let mut add = |area: Rect| damage.add(area.and(&screen));
+        core::mem::take(&mut self.damage).areas().iter().copied().for_each(&mut add);
+        self.sheets_mut().for_each(|sheet| sheet.damage(&mut add));
         if !damage.is_empty() {
             let mut all = core::mem::replace(&mut self.last_damage, damage);
             damage.areas().iter().for_each(|&area| all.add(area));
@@ -687,7 +716,8 @@ impl Desk {
         damage
     }
 
-    /// Draw what is in `part`.
+    /// Draw what is in `part`.  The tag at the top draws whole characters, which may reach into the
+    /// notice, so of that more is drawn.
     pub fn draw_part(&self, part: Rect, surface: &mut impl Surface) {
         let part = part.and(&self.screen());
         let is_marked = self.is_marked.then_some(true);
@@ -698,7 +728,8 @@ impl Desk {
         }
         self.columns.iter().for_each(|column| column.draw(&self.bodies, &part, surface));
         if let Some(notice) = &self.notice {
-            notice.pane().draw(&part, surface);
+            let [left, right] = [part.left - WIDTH as i32, part.right + WIDTH as i32];
+            notice.pane().draw(&Rect { left, right, ..part }, surface);
         }
     }
 

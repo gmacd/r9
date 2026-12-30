@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot the aarch64 kernel on QEMU's virt machine with a disk, and edit files with acme in a
 # window, with the machine's USB mouse and keyboard, by QEMU's monitor.
-# usage: acme-check.sh
+# usage: acme-check.sh [windows]
+# With `windows` it does what acme-windows.sh says, and else this:
 # Passes when a file is opened from a directory by the mouse, changed, saved and undone; one
 # that somebody else changed, and text that isn't saved, need to be asked for twice; a file of
 # 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
@@ -17,9 +18,13 @@
 # What is typed in a window made by Zerox is in the other too, Putall saves it once for both, and after
 # Dump, which saves no file, and Exit, `acme -l` shows both windows with the text that wasn't saved.
 # A text that isn't saved when the window is deleted or acme killed comes back with `acme -l` too.
+# Commands have the editor's files: a script makes a window by /mnt/acme/new, writes its tag and body,
+# has its events, does one itself and writes another back; two acmes have each their own, and a read
+# that waits for an event ends with an error when acme ends by Exit, an event or a kill; one acme in another
+# has its own files in /dev; and without the process that takes the requests acme says so and goes on.
 # With KEEP_SHOT the last screenshot is kept in that file when the check fails.  With KEEP_RUN one of
 # the output of `grep -n` is, with KEEP_EDIT the one after the first Edit, and with KEEP_LOAD the one
-# after `acme -l`.  EDIT_LINES says how many
+# after `acme -l`, and with KEEP_LOST the one without the files.  EDIT_LINES says how many
 # lines the loop has, as "3000 24000", and has the times printed.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,8 +46,53 @@ mkdir "$dir/files"
 seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
 head -n 3200 "$dir/files/big" >"$dir/files/middle"
 seq 20 | sed '12s/.*/ needle/; 14s/.*/word/; 17s/.*/word/; 19s/.*/word/' >"$dir/files/c"
+cat >"$dir/files/script" <<'end of script'
+# A window of its own, with a command in its tag that this script does, and all others done as ever.
+x=`{cat /mnt/acme/new/ctl}
+w=/mnt/acme/$x(1)
+echo name /tmp/t/made >$w/ctl
+echo -n Hello >$w/tag
+{ echo line 1; echo line 2; echo line 3 } >$w/body
+echo clean >$w/ctl
+fn next { e=`{sed -n '/^M[xXlL]/{p;q;}'} }
+{
+	echo $x(1) >/tmp/id
+	next
+	while(! ~ $#e 0) {
+		if(~ $e(5) Hello) {
+			echo 2 >$w/addr
+			echo two >$w/data
+			echo again >/dev/cons
+			echo clean >$w/ctl
+			cat /dev/index >/tmp/index
+			cat $w/body >/tmp/seen
+		}
+		if not echo $e(1) $e(2) >$w/event
+		next
+	}
+	echo over >/tmp/over
+} <$w/event
+end of script
+cat >"$dir/files/leave" <<'end of script'
+# Have the editor end by an event, while something waits for one.
+x=`{cat /mnt/acme/new/ctl}
+w=/mnt/acme/$x(1)
+echo -n Exit >$w/body
+echo clean >$w/ctl
+cat $w/event >/tmp/events &
+sleep 1
+echo MX0 4 >$w/event
+end of script
+echo 'window -r 10 30 1000 700 acme b' >"$dir/files/nest"
+cat >"$dir/files/left" <<'end of script'
+# Wait for an event that never comes, in a note group that acme doesn't know.
+rfork s
+cat /dev/new/event
+echo over >$1
+end of script
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt --no-windows --disk "$dir/disk") || exit 1
+part=${1:-}
 set -- $args
 
 mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"
@@ -115,6 +165,13 @@ go() {
     wait_for "no cursor at $1 $2" has_pixels "$1,$2,000000" "$(($1 + 1)),$(($2 + 1)),ffffff"
 }
 
+# See that acme has moved the mouse to the character whose left upper corner is $1, $2.
+expect_moved() {
+    mouse_x=$(($1 + 5)) mouse_y=$(($2 + 10))
+    wait_for "the mouse is not moved to $mouse_x $mouse_y" \
+        has_pixels "$mouse_x,$mouse_y,000000" "$((mouse_x + 1)),$((mouse_y + 1)),ffffff"
+}
+
 # Click a button at a place.  The monitor has 4 for the middle one and 2 for the right.
 left=1 middle=4 right=2
 click() {
@@ -165,13 +222,24 @@ command() {
     click $middle $((end_x + 5)) 84
 }
 
-tag=e4f8fc body=fffee6 blank=f4f4f0 filled=101870
+tag=e4f8fc body=fffee6 blank=f4f4f0 filled=101870 selection=ece494
+# Open the files $1 in a new window, whose first tag is at the height 74.
+start() {
+    echo "window -r 10 30 1000 700 acme $1 &" >&4
+    wait_for "no window for $1" has_pixels 500,84,$tag "16,84,ffffff" 800,400,$blank
+}
+
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
 shell "acme" "acme: no window: run it as"
 shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
 shell "fn has { x=\`{cat \$1}; ~ \$\"x \$2 }; echo can^' look'" "can look"
 shell "fn gone { ! ps | grep acme >/dev/null }; echo can^' count'" "can count"
 shell "mkdir /tmp/t /tmp/t/s; echo one >/tmp/t/a; cd /tmp/t; echo files^' are there'" "files are there"
+
+if [ "$part" = windows ]; then
+    . spike/acme-windows.sh
+    exit
+fi
 
 # A directory, and in it the file a, which gets the room under the names.
 echo "window -r 10 30 1000 700 acme &" >&4
@@ -180,6 +248,7 @@ click $right 30 104
 top=196
 box="16,$((top + 10))"
 wait_for "the file is not opened" has_pixels "500,$((top + 10)),$tag" "$box,ffffff" "500,$((top - 1)),404048"
+expect_moved 26 $((top + 20))
 
 go 200 600
 type_keys x y ret
@@ -216,12 +285,6 @@ shell "if(! gone) echo it^' is there'" "it is there"
 run "Newcol Kill Exit" 30 Exit
 until_shell gone "Exit leaves a process"
 wait_for "the window is still there" has_pixels 500,400,304050
-
-# Open the files $1 in a new window, whose first tag is at the height 74.
-start() {
-    echo "window -r 10 30 1000 700 acme $1 &" >&4
-    wait_for "no window for $1" has_pixels 500,84,$tag "16,84,ffffff" 800,400,$blank
-}
 
 # 200 keys, 8 of them at once, as QEMU keeps no more that the machine hasn't asked for.  The
 # caret goes through rows of 48 columns.
@@ -267,18 +330,21 @@ until_shell gone "a kill leaves a process"
 # Button 3 at a line that grep printed opens the file there, and has the line selected.  Three
 # clicks at one word go to the next one, the one after it, and around the end to the word itself.
 shell "cp /n/disk/c c; grep -n needle c /dev/null >g; has g 'c:12: needle' && echo g^' is made'" "g is made"
-selection=ece494
 row() { echo $((top + 20 + 20 * ($1 - 1) + 1)); }
 start g
 click $right 50 104
 wait_for "line 12 is not selected" has_pixels "500,$((top + 10)),$tag" "26,$(row 12),$selection" \
     "26,$(row 11),$body" "26,$(row 13),$body"
+expect_moved 26 $(($(row 12) - 1))
 click $right 40 $(($(row 14) + 9))
 wait_for "the next word is not found" has_pixels "26,$(row 17),$selection" "26,$(row 14),$body"
+expect_moved 26 $(($(row 17) - 1))
 click $right 40 $(($(row 14) + 9))
 wait_for "the word after it is not found" has_pixels "26,$(row 19),$selection" "26,$(row 17),$body"
+expect_moved 26 $(($(row 19) - 1))
 click $right 40 $(($(row 14) + 9))
 wait_for "the first word is not found again" has_pixels "26,$(row 14),$selection" "26,$(row 19),$body"
+expect_moved 26 $(($(row 14) - 1))
 shell "kill acme | rc; echo finders^' were killed'" "finders were killed"
 until_shell gone "a kill leaves a process"
 
@@ -454,6 +520,8 @@ has_output() {
     done
     return 1
 }
+# Whether there is a second column with only one window.
+lacks_output() { ! has_output && has_pixels 1000,84,$tag; }
 wait_for "the output of the second |slow is nowhere" has_output
 run "/tmp/t/a Del Snarf Undo Put" 74 Put
 until_shell "has a 'b c a end'" "two commands on one selection do more than one"
@@ -624,5 +692,91 @@ for name in a b; do
     shell "kill acme | rc; echo $name^' was killed'" "$name was killed"
     until_shell gone "a kill leaves a process"
 done
+
+# A script makes a window, has its events, does what the word Hello in its tag is for, and writes all
+# others back, which are done then.  What it says to /dev/cons is in +Errors.
+start a
+command "$clean" "rc /n/disk/script" first
+wait_for "the script makes no window" has_pixels 1000,84,$tag 800,400,$body
+until_shell "{ls /tmp/id >/dev/null >[2]/dev/null}" "the script reads no events"
+# Sweep button 2 over the word $2 in the tag of the second column that says $1.
+sweep_right() {
+    go $((528 + 10 * ${#1} + 2)) 84
+    echo "mouse_button $middle" >&3
+    go $((528 + 10 * (${#1} + ${#2}) + 3)) 84
+    echo "mouse_button 0" >&3
+}
+sweep_right "/tmp/t/made Del Snarf Undo | Look " Hello
+wait_for "an event does nothing" has_output
+until_shell "{grep '^two\$' /tmp/seen >/dev/null >[2]/dev/null}" "the script changes nothing"
+shell "grep '/tmp/t/made .*Hello' /tmp/index >/dev/null && grep '/tmp/t/.Errors' /tmp/index >/dev/null && echo index^' has both'" \
+    "index has both"
+shell "grep ' 6 *0 *0 /tmp/t/.Errors' /tmp/index >/dev/null && echo only^' again is there'" "only again is there"
+sweep_right "/tmp/t/made " Del
+until_shell "has /tmp/over over" "an event that is written back is not done"
+command "$clean" "cat /dev/index >/tmp/index"
+until_shell "{grep '/tmp/t/a ' /tmp/index >/dev/null >[2]/dev/null}" "the files are gone with the window"
+shell "! grep /tmp/t/made /tmp/index >/dev/null && echo made^' is gone'" "made is gone"
+shell "kill acme | rc; echo script^' was killed'" "script was killed"
+until_shell gone "a kill leaves a process"
+
+# Each of two has its own files.  When one ends, by Exit or a kill, what waits for an event there gets an
+# error, whatever group it is in, and the other goes on.
+shell "echo two >b; rm -f /tmp/left*; echo b^' is there'" "b is there"
+start a
+command "$clean" "rc /n/disk/left /tmp/left1" first
+wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
+shell "runs '/bin/cat /dev/new/event' && echo cat^' waits'" "cat waits"
+shell "for(w in /mnt/[0-9]*) echo hide >\$w/wctl; echo first^' is hidden'" "first is hidden"
+wait_for "the window is still there" has_pixels 500,400,304050
+start b
+command "/tmp/t/b Del Snarf | Look " "cat /dev/index >/tmp/two" first
+until_shell "{grep /tmp/t/b /tmp/two >/dev/null >[2]/dev/null}" "the second has no files"
+shell "! grep /tmp/t/a /tmp/two >/dev/null && ! ls /tmp/left1 >[2]/dev/null && echo apart^' they are'" "apart they are"
+command "/tmp/t/b Del Snarf | Look " "rc /n/disk/left /tmp/left2"
+wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
+until_shell "{~ \`{{for(i in /proc/*/args) {cat \$i; echo}} >[2]/dev/null | grep '^/bin/cat /dev/new/event' | wc -l} 2}" \
+    "cat doesn't wait in both"
+run "Newcol Kill Exit" 30 Exit
+until_shell "has /tmp/left2 over" "Exit leaves a read that waits"
+wait_for "the window is still there" has_pixels 500,400,304050
+shell "! ls /tmp/left1 >[2]/dev/null && echo other^' waits'" "other waits"
+shell "kill acme | rc; echo first^' was killed'" "first was killed"
+until_shell "has /tmp/left1 over" "a kill leaves a read that waits"
+until_shell "{gone && ! runs '/bin/cat'}" "a kill leaves a process"
+
+# An acme that a command of another starts has its own files in /dev too.
+shell "rm -f /tmp/two; echo two^' is gone'" "two is gone"
+start a
+command "$clean" "rc /n/disk/nest" first
+nested="$((26 + 10 * ${#clean} + 9)),75"
+wait_for "no second acme is there" has_pixels 500,84,$tag $nested,$tag 800,400,$blank
+command "/tmp/t/b Del Snarf | Look " "cat /dev/index /mnt/acme/index >/tmp/two" first
+until_shell "{~ \`{grep /tmp/t/b /tmp/two >[2]/dev/null | wc -l} 2}" "the second has not its own files"
+shell "! grep /tmp/t/a /tmp/two >/dev/null && echo none^' of the first'" "none of the first"
+until_shell "{kill acme | rc >[2]/dev/null; gone}" "a kill leaves a process of two"
+wait_for "the window is still there" has_pixels 500,400,304050
+
+# A program ends the editor by an event.
+start a
+command "$clean" "rc /n/disk/leave" first
+until_shell "{gone && ! runs '/bin/cat'}" "Exit as an event leaves a process"
+wait_for "the window is still there" has_pixels 500,400,304050
+
+# Without the process that takes requests acme says so, and runs commands all the same.  What waited
+# gets an error, and a window whose events a program had is the user's again.
+start a
+command "$clean" "rc /n/disk/left /tmp/left3" first
+wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
+shell "x=\`{ps | grep acme}; kill -x \$x(11); echo reader^' was killed'" "reader was killed"
+until_shell "has /tmp/left3 over" "a read waits for files that are gone"
+wait_for "nothing is said of the files" has_output
+sweep_right " " Del
+wait_for "Del does nothing in a window that a program had" lacks_output
+command "$clean" "echo so >/tmp/so"
+until_shell "has /tmp/so so" "a command needs the files"
+[ -n "${KEEP_LOST:-}" ] && cp "$dir/shot.ppm" "$KEEP_LOST"
+shell "kill acme | rc; echo last^' was killed'" "last was killed"
+until_shell gone "a kill leaves a process"
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

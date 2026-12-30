@@ -19,6 +19,8 @@
 //! | `unsaved NAMELEN LEN` | a name, a text | one with changes, and the name that it had before |
 //! | `saved NAMELEN LEN` | a name, a text | one without, that is in no file of that name |
 //! | `other CHANGED LEN` | a text | one that isn't to be saved, and 1 if it was changed |
+//! | `command LEN DIRLEN` | a command, a path | what makes the last window again, instead of its |
+//! | | | text, and the directory for that.  Most windows have none |
 //! | `end` | | the last line |
 //!
 //! Texts have the numbers 0, 1 and so on.  The one that a window is the first to have follows after
@@ -91,6 +93,8 @@ struct DumpedWindow<'a> {
     selection: Range<usize>,
     origin: usize,
     tag: Tag<'a>,
+    /// The command that makes it again, and the directory for that.
+    remake: [&'a [u8]; 2],
 }
 
 /// A state that was read, and can be [built](Dump::build).
@@ -252,6 +256,12 @@ pub fn write_to(
                 numbers.push(body.id);
                 out.content(&copied(window.name()).map_err(|_| ERR_NOMEM)?, body)?;
             }
+            let (command, dir) = (&window.remake[..], &window.remake_dir[..]);
+            if !command.is_empty() {
+                out.line(format_args!("command {} {}", command.len(), dir.len()))?;
+                out.text([command, b""])?;
+                out.text([dir, b""])?;
+            }
         }
     }
     out.line(format_args!("end"))
@@ -364,7 +374,12 @@ impl<'a> Dump<'a> {
                 if text == contents.len() {
                     push(&mut contents, reader.content()?)?;
                 }
-                push(&mut windows, DumpedWindow { height, text, selection, origin, tag })?;
+                let remake = match reader.line_if("command")? {
+                    Some([len, dir]) => [reader.bytes(len)?, reader.bytes(dir)?],
+                    None => [&b""[..]; 2],
+                };
+                let window = DumpedWindow { height, text, selection, origin, tag, remake };
+                push(&mut windows, window)?;
             }
             let count = windows.len() - before;
             if width > SIDE_MAX || alone > usize::from(count > 0) || !is_first(first, count) {
@@ -403,7 +418,9 @@ impl<'a> Dump<'a> {
             for dumped in windows.by_ref().take(dumped.count) {
                 let id = WindowId(next_id());
                 let DumpedWindow { tag, .. } = dumped;
-                let window = Window::new(id, copied([tag.text, b""])?, tag.fixed)?;
+                let mut window = Window::new(id, copied([tag.text, b""])?, tag.fixed)?;
+                window.remake = copied([dumped.remake[0], b""])?;
+                window.remake_dir = copied([dumped.remake[1], b""])?;
                 let first = firsts.get(dumped.text).copied();
                 let body = match first {
                     Some(_) => None,

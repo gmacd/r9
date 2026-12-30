@@ -184,7 +184,9 @@ Free carets are not inserted next to keywords.
 
 ## Silent
 
-How a pipeline's status is formed and shown; a name with an inner
+What a redirection that fails does to a shell that is not interactive:
+9front's `sys/src/cmd/rc/exec.c`, read on 2026-12-30, ends the shell, as
+r9 does (decision 23). How a pipeline's status is formed and shown; a name with an inner
 slash; `&&` against `||`; concatenation of unequal lists; the
 defaults of `$home` and `$cdpath`; `-V`; what an interactive rc does
 on hangup or alarm.

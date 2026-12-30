@@ -100,6 +100,48 @@ fn addresses_are_as_in_the_manual() {
     check("é\u{20ac}x", 0..0, &[("#1", "é[]€x"), ("#2,#3", "é€[x]"), ("$-#1", "é€[]x")]);
 }
 
+/// Matches are in the limit wherever dot is, and lines are counted in all of the text.
+#[test]
+fn expressions_are_looked_for_in_a_limit() {
+    let plain = "a1\na2\na3\na4\n";
+    let find = |address: &str, dot: Range<usize>, limit: Range<usize>| {
+        let parsed = Address::parse(address.as_bytes()).unwrap();
+        text(plain).find_address_in(&parsed, dot, limit, &mut Patterns::default())
+    };
+    for (address, dot, want) in [
+        ("/a./", 0..0, Ok(3..5)),
+        ("/a./", 3..5, Ok(6..8)),
+        ("/a./", 6..8, Ok(3..5)),
+        ("/a./", 11..11, Ok(3..5)),
+        ("?a.?", 0..0, Ok(6..8)),
+        ("?a.?", 6..8, Ok(3..5)),
+        ("?a.?", 3..5, Ok(6..8)),
+        ("?a.?", 11..11, Ok(6..8)),
+        ("/a.\\n/", 3..5, Ok(3..6)),
+        ("/a.\\na/", 0..0, Ok(3..7)),
+        ("/a4/", 0..0, Err(NoMatch)),
+        ("?a1?", 11..11, Err(NoMatch)),
+        ("4", 0..0, Ok(9..12)),
+        (",", 0..0, Ok(0..12)),
+        ("#1", 0..0, Ok(1..1)),
+    ] {
+        assert_eq!(find(address, dot, 3..8), want, "{address}");
+    }
+    assert_eq!(find("/a1/", 3..3, 0..12), Ok(0..2));
+    assert_eq!(find("/x*/", 5..5, 5..5), Ok(5..5));
+    for start in 0..=plain.len() {
+        for end in start..=plain.len() {
+            for (address, dot) in
+                ["/a/", "?a?", "/a.\\n/", "?^?", "/$/"].iter().zip([0, 4, 12, 5, 3])
+            {
+                if let Ok(found) = find(address, dot..dot, start..end) {
+                    assert!(start <= found.start && found.end <= end, "{address} {start} {end}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn what_is_not_there_is_an_error() {
     let expression = |error| Expression(error);
