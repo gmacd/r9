@@ -495,7 +495,9 @@ fn fail_one(gdb: &mut Gdb, places: &Places) -> Result<String> {
 
     let who = format!("cpu {failing} to fail, {quiet} without ticks, {user} in user mode");
     let start = Instant::now();
+    let mut looks = 0;
     loop {
+        looks += 1;
         gdb.run(PAUSE)?;
         let states = gdb.states()?;
         let mut others = states.iter().enumerate().filter(|&(cpu, _)| cpu != failing);
@@ -503,7 +505,10 @@ fn fail_one(gdb: &mut Gdb, places: &Places) -> Result<String> {
             return Ok(format!("ok, all stopped: {who}"));
         }
         if start.elapsed() > STOP {
-            return Err(format!("not all stopped: {who}: the cpus are at {states:x?}").into());
+            let looks = format!("{looks} looks in {:?}", start.elapsed());
+            return Err(
+                format!("not all stopped: {who}: {looks}: the cpus are at {states:x?}").into()
+            );
         }
         // One that is idle has not failed, whatever it was told.
         if places.is_idle(states[failing]) {

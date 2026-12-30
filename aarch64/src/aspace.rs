@@ -725,8 +725,27 @@ pub unsafe extern "Rust" fn arch_own_page(addr: usize) -> Owned {
     if !(port::segment::UZERO..port::segment::USTKTOP).contains(&addr) {
         return Owned::NotWritable;
     }
+    if can_write(addr) {
+        return Owned::Yes;
+    }
     let page = addr & !(PAGE_SIZE_4K - 1);
     with_loaded_entries(|| own_page(page)).unwrap_or(Owned::NotWritable)
+}
+
+/// Whether a program with the loaded space can write at `addr` now, as the CPU itself translates
+/// it (Arm ARM DDI 0487, AT S1E0W and PAR_EL1).  This needs no lock, as it says no more than
+/// [`arch_own_page`] does with it: a neighbour may fork right after either.
+fn can_write(addr: usize) -> bool {
+    let status = port::arch::splhi();
+    let result: u64;
+    // SAFETY: this translates an address and has no access to it, and with interrupts masked
+    // nobody else on this CPU writes the result in between.
+    unsafe {
+        asm!("at s1e0w, {addr}", "isb", "mrs {result}, par_el1", addr = in(reg) addr,
+            result = out(reg) result, options(nostack, preserves_flags));
+    }
+    port::arch::splx(status);
+    result & 1 == 0
 }
 
 /// Whether the space that is loaded maps a page at the user address `addr` now.  All are readable.

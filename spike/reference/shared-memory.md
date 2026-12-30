@@ -328,7 +328,7 @@ proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
 - Until T3 a read of another's memory stays as it is, in one hold of `procs` with the process still. With T3 it takes a reference for each piece and the lock of the entries.
 
 **T3 is done** (2026-12-30). The lock for the entries is in `aarch64/src/aspace.rs` and not in `Space`, because all that needs it is there, and `own_page` knows only what is loaded. It may be taken inside `procs`, which this section excluded: `/proc/<pid>/mem` copies up to a page under `procs`
-as it did before, and nothing is taken inside but `page_alloc`, so there is no cycle. So reads of `mem` take no reference either. A fault for want of a translation looks again, for reads, fetches and writes, by the program and by the kernel's copies. Not tested until T4: a **program** that meets a page in motion, as two
+as it did before, and nothing is taken inside but `page_alloc`, so there is no cycle. So reads of `mem` take no reference either. A page that the program can write already, as the CPU translates it, needs no lock. A fault for want of a translation looks again, for reads, fetches and writes, by the program and by the kernel's copies. Not tested until T4: a **program** that meets a page in motion, as two
 programs can't have one space before that.
 
 Copies to and from user memory are made by a routine that may fault: unprivileged loads and stores (`ldtr`, `sttr`), so that
