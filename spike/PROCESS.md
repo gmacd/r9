@@ -39,13 +39,17 @@ memory: run `xtask dist` before measuring or checking anything else.
 
 - Clean room: nothing is read or copied from another branch, remote, stash
   or older commit of this repository, nor from another project. An agent
-  that does so has its change rejected. The exceptions are Plan 9 and 9front, below.
+  that does so has its change rejected. The exceptions are Plan 9, 9front and Linux, below.
 - Plan 9 and 9front may be read for ideas, since 2026-12-30: Graham put them in
   `~/code/r9/plan9` and `~/code/r9/9front`. No code is copied or translated from them, comments and
   tables neither. Read them to learn how a thing is done and why, close them,
   and write r9's own from a brief or a sheet in our own words. A sheet or a review
   names the files that were read. The manuals, `sys/man`, come first. Both
   trees are only read: nothing is changed, built or committed there.
+- Linux may be used as a reference too, since 2026-12-30, in `~/code/r9/linux`, mainly for
+  hardware that has no public manual. It is under the GPL and r9 is not, so the way of M11 and M13 holds:
+  one agent reads it and writes a sheet of facts in our own words (registers, orders, times, reasons), and
+  another, who has not read it, writes the code from the sheet. Nothing is copied or translated.
 - No inline comments in new code. A concise doc comment on a module,
   function or struct is fine. Existing comments stay, and are updated when
   the code under them changes. A `SAFETY:` comment on an unsafe block is

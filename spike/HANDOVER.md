@@ -82,7 +82,7 @@ and review the file server; then M7-T5 to T7.
   inline asm for new aarch64 register code.
 - Clean room: nothing from other kernels' sources; specifications
   and manuals are read and cited. Plan 9 and 9front may be read for ideas, never
-  copied (`PROCESS.md`, Code rules).
+  copied, and Linux through a sheet (`PROCESS.md`, Code rules).
 - Log reversible decisions in `decisions.md` and go on; ask about
   ones that change architecture or scope.
 - Confirmed: Opus may implement locking and lifetime work; the env
