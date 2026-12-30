@@ -8,7 +8,7 @@
 //! - It may set and read atomics, make system calls, send the program another
 //!   [`alarm`](crate::alarm), and end the program with [`exits`](crate::exits).
 //!   What is buffered is written then, unless the program was changing that.
-//! - It must not allocate or free memory, print, or use [`Output`](crate::Output),
+//! - It must not allocate or free memory, print, call [`exec`](crate::exec), or use [`Output`](crate::Output),
 //!   [`report`](crate::report) or [`fork`](crate::fork), whose state may be half
 //!   changed.  Doing so ends the program, with a line on descriptor 2 that says so.
 //! - It may use floating point and vectors: the kernel keeps what the program has in

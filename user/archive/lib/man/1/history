@@ -1,0 +1,90 @@
+.TH HISTORY 1
+.SH NAME
+history, ", "" \- find commands again
+.SH SYNOPSIS
+.B \&"
+[
+.B -1
+] [
+.I start ...
+]
+.PP
+.B \&""
+[
+.I start ...
+]
+.SH DESCRIPTION
+A shell that is typed to adds each command to the file
+.LR $history ,
+which is one for all windows, and stays when the machine is stopped if there is a disk.
+The shell makes it when it isn't there, for its owner only.
+A secret that is typed in a command is in it too.
+.PP
+.B \&"
+prints the commands in it that start with the arguments, the latest last, and each only once.
+Without arguments, or with
+.BR -1 ,
+it prints only the latest.
+.PP
+.B \&""
+prints the latest that starts with the arguments, and runs it again in this shell.
+.PP
+Commands that start with a
+.B \&"
+are passed over.
+.SH EXAMPLES
+.EX
+" cp
+"" man
+grep diskfs $history
+.EE
+.SH FILES
+.TP
+.B $home/lib/history
+Each line is a command; where one had several lines there is the character 1 between them.
+.PP
+To keep no history, have these lines in
+.BR $home/lib/profile ,
+which is read in place of
+.BR /rc/lib/profile :
+.EX
+\&. /rc/lib/profile
+history=()
+.EE
+.SH SEE ALSO
+.IR rc (1),
+.IR grep (1),
+.IR init (8)
+.SH DIAGNOSTICS
+The status of
+.B \&""
+is
+.L "no such command"
+if there is none, and that of
+.B \&"
+is
+.L "no history"
+if
+.L $history
+is empty.
+The shell empties it when it can't write to the file.
+.SH BUGS
+The file only grows.
+It takes additions only, so remove it to start again.
+.PP
+Shells that write at the same time can lose commands when there is no disk, and with a file that
+wasn't made by the shell and so isn't one for additions only.
+Remove such a file.
+.PP
+Until files have owners that are checked, others can read it.
+.PP
+A command with the character 1 in it comes back with a newline there.
+In one that
+.B \&""
+runs,
+.L $*
+is what
+.B \&""
+was given.
+.PP
+What is typed to a program, and not to the shell, isn't in it.

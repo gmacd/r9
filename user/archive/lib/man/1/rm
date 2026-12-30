@@ -1,0 +1,23 @@
+.TH RM 1
+.SH NAME
+rm \- remove files
+.SH SYNOPSIS
+.B rm
+[
+.B -fr
+]
+.I file ...
+.SH DESCRIPTION
+.I Rm
+removes files, and directories that are empty.
+.TP
+.B -r
+Remove what is in a directory first, and all in that.
+.TP
+.B -f
+Don't report files that aren't there.
+.SH SEE ALSO
+.IR cp (1),
+.IR mkdir (1)
+.SH BUGS
+There is no way to get a file back.

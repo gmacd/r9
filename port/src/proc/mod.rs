@@ -109,7 +109,8 @@ mod times;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use exec::{
-    ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
+    ARGS_MAX, Arguments, ERR_CHANGED, ERR_CUT_SHORT, ERR_MANYARGS, Image, Loaded, PAIR_LEN,
+    discard_aspace, load_image, load_program, replace_image,
 };
 pub use exit::{Ended, check_interrupted, kill, user_died, user_faulted, wait, wait_ended};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};

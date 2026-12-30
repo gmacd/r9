@@ -1,0 +1,26 @@
+.TH STACK 1
+.SH NAME
+stack \- print where programs crashed
+.SH SYNOPSIS
+.B stack
+[
+.I pid
+]
+.SH DESCRIPTION
+.I Stack
+prints, for each of the programs that crashed last, or for the process
+.IR pid ,
+the number, the program and the reason, and then a line for each function that it was in, the
+newest first.
+.PP
+The names come from the file of the program, and only from the very one that ran.
+When that can't be had there are addresses in their place, with the reason.
+A function with
+.L perhaps
+is one that the processor may just have come from.
+.SH FILES
+.B /proc/crash
+.SH SEE ALSO
+.IR ps (1)
+.SH BUGS
+The kernel keeps only some of the last crashes, until the machine stops.

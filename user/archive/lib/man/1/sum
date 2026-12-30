@@ -1,0 +1,29 @@
+.TH SUM 1
+.SH NAME
+sum \- print checksums
+.SH SYNOPSIS
+.B sum
+[
+.B -5r
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Sum
+prints a checksum of 32 bits, the length in bytes and the name of each file, or of its standard
+input.
+Two copies of a file have the same one.
+.TP
+.B -r
+Print what
+.B "sum -r"
+of System V does.
+.TP
+.B -5
+Print what its
+.B sum
+does.
+.SH SEE ALSO
+.IR cmp (1)
+.SH BUGS
+It finds errors, not forgeries.

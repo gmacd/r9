@@ -1,0 +1,132 @@
+.TH MAN 6
+.SH NAME
+man \- how pages of this manual are written
+.SH DESCRIPTION
+A page is a file
+.BI /lib/man/ section / title
+of text.
+Lines that start with
+.L .
+are requests, and the others are words that
+.IR man (1)
+fills into lines.
+These are the requests of Plan 9's manual that it knows.
+An argument with blanks is in double quotes, and a quote in it is written twice.
+.TF "RS n, RE"
+.TP
+.BI TH " title section words"
+begins the page, with the words in the middle of its first line
+.TP
+.BI SH " words"
+a heading, and
+.B SS
+one below it
+.TP
+.B PP
+a paragraph; also
+.B LP
+and
+.B P
+.TP
+.BI TP " n"
+a paragraph whose first line is a tag at its left; it is indented by
+.I n
+.TP
+.BI IP " tag n"
+the same with the tag as an argument, or without one
+.TP
+.BI HP " n"
+a paragraph whose first line stands out
+.TP
+.BI TF " word"
+make room for tags as long as the word, without empty lines, up to
+.B PD
+.TP
+.BI PD " n"
+have
+.I n
+empty lines between paragraphs, or one
+.TP
+.BI RS " n"
+move all that follows in, up to
+.B RE
+.TP
+.BI B " words"
+bold, for what is typed as it is;
+.B I
+is italic, for what stands for something, and
+.B SM
+is small
+.TP
+.BI L " words"
+a literal, in quotes
+.TP
+.BI BR " words"
+the words joined, in turn bold and roman; so also
+.BR BI ,
+.BR IB ,
+.BR IR ,
+.BR RB ,
+.BR RI ,
+.B LR
+and
+.B RL
+.TP
+.B EX
+lines that stay as they are, up to
+.BR EE ;
+also
+.B nf
+and
+.B fi
+.TP
+.B br
+a new line, and
+.BI sp " n"
+an empty one
+.TP
+.B DT
+and
+.B ft
+do nothing
+.PD
+.PP
+Without words, a font is that of the next line.
+In text,
+.L \e-
+is a minus,
+.L \ee
+a backslash,
+.L "\e "
+a blank that no line ends at, and
+.L \e&
+nothing, to begin a line with a dot.
+.L \ec
+at the end of a line joins the next to it,
+.L \efB
+changes the font,
+.L \e(em
+is a dash,
+.L \e*R
+the sign of a registered name, and
+.L \e"
+starts a comment.
+.LR \e0 ,
+.LR \e| ,
+.L \e^
+and
+.L \e%
+are for a printer: the first is a blank and the others nothing here.
+.PP
+The first section is NAME, with
+.IP
+.EX
+name, name \e- what it is
+.EE
+.PP
+where
+.IR man (1)
+finds the names.
+Others are SYNOPSIS, DESCRIPTION, OPTIONS, EXAMPLES, FILES, SEE ALSO, DIAGNOSTICS and BUGS, in this order.
+.SH SEE ALSO
+.IR man (1)

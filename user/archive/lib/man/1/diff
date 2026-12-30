@@ -1,0 +1,70 @@
+.TH DIFF 1
+.SH NAME
+diff \- differences between files
+.SH SYNOPSIS
+.B diff
+[
+.B -abcefmnruw
+]
+.I file1 ... file2
+.SH DESCRIPTION
+.I Diff
+prints which lines to change to make
+.I file2
+of each of the others.
+A change is as in
+.IR ed (1),
+such as
+.LR 3,4c3 ,
+with the lines of the first file after
+.L <
+and those of the second after
+.LR > .
+.PP
+A directory stands for the file in it with the name of the other one.
+Of two directories, the files with the same names are compared.
+.L -
+is the standard input.
+.TP
+.B -r
+Compare the directories in directories too.
+.TP
+.B -b
+Blanks are the same however many there are.
+.TP
+.B -w
+Pass over all white space.
+.TP
+.B -c
+Print three lines around the changes.
+.TP
+.B -a
+Print the whole file with the changes.
+.TP
+.B -u
+Print what the
+.B patch
+of other systems reads.
+.TP
+.B -e
+Print a script for
+.IR ed (1).
+.TP
+.B -f
+Print a similar one from the first line on.
+.TP
+.B -n
+Print the files' names with each change.
+.TP
+.B -m
+Print the names before the changes, as is done for more than two files.
+.SH SEE ALSO
+.IR cmp (1),
+.IR comm (1),
+.IR ed (1)
+.SH DIAGNOSTICS
+The status is empty if there is no difference,
+.L some
+if there is, and
+.L error
+if something couldn't be compared.

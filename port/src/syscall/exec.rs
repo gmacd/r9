@@ -3,13 +3,9 @@ use super::*;
 use crate::chan::Chan;
 use crate::dev::PATH_MAX;
 use crate::proc::text::Edition;
-use crate::proc::{ERR_CHANGED, Image, MAX_ARGS};
+use crate::proc::{ARGS_MAX, Arguments, ERR_CHANGED, ERR_MANYARGS, Image, PAIR_LEN};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-
-/// The bytes of one (pointer, length) argument pair in user memory.
-const PAIR_LEN: usize = 2 * core::mem::size_of::<u64>();
 
 /// The most bytes of the first line of a script, with its newline.
 const LINE_MAX: usize = 256;
@@ -20,9 +16,6 @@ const SCRIPT_MARK: &[u8] = b"#!";
 /// The error string for a script whose first line names no interpreter, or one that
 /// is a script too.
 const ERR_BADHEADER: &str = "exec header invalid";
-
-/// The error string for more than [`MAX_ARGS`] arguments.
-const ERR_MANYARGS: &str = "too many arguments";
 
 /// The name of a script's interpreter, and the argument for it when there is one.
 type Interpreter<'a> = (&'a [u8], Option<&'a [u8]>);
@@ -117,13 +110,12 @@ impl Program {
 
 /// Replace the running process with the program the path at `path`, a
 /// pointer, and `len` its byte length names: `argv` points to `argc`
-/// pairs of (pointer, length) in the caller's memory, at most
-/// [`MAX_ARGS`] arguments carrying at most
-/// [`EXEC_ARGS_MAX`] bytes between them.  The call opens the file with
+/// pairs of (pointer, length) in the caller's memory, which with the
+/// bytes they name take at most [`ARGS_MAX`].  The call opens the file with
 /// [`OEXEC`] and builds the new address space from it with
-/// [`load_image`](crate::proc::load_image), a piece at a time and with no lock
+/// [`load_program`](crate::proc::load_program), a piece at a time and with no lock
 /// held, with the arguments placed at the top of the new stack as an
-/// array of (pointer, length) pairs followed by the bytes.  Only when all
+/// array of (pointer, length) pairs with the bytes below it.  Only when all
 /// of that has succeeded does it close the descriptors opened with
 /// [`OCEXEC`], replace the process's address space and segments, set the
 /// process's name to the last path element and its recorded arguments to
@@ -147,7 +139,7 @@ impl Program {
 /// [`text`](crate::proc::text) says.  When the file changes meanwhile the call starts again
 /// and reads all of it.
 pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
-    if argc > MAX_ARGS as u64 {
+    if argc > (ARGS_MAX / PAIR_LEN) as u64 {
         return failed(ERR_MANYARGS);
     }
     let load = |shares| load_path(path, len, argv, argc as usize, shares);
@@ -176,7 +168,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     crate::arch::splhi();
     crate::proc::note::before_user(None);
     // SAFETY: `aspace_switch` loaded the new address space, and `entry`,
-    // `sp` and the pair array at `argv` are the addresses `load_image`
+    // `sp` and the pair array at `argv` are the addresses `load_program`
     // placed in it.
     unsafe { crate::arch::enter_user_args(entry, sp, entered_argc, entered_argv) };
     unreachable!("exec entered the program")
@@ -192,17 +184,16 @@ fn load_path(path: u64, len: u64, argv: u64, argc: usize, shares: bool) -> crate
     let path = copy_path(path, len, &mut raw)?;
     let file = Program::open(path)?;
     let (loaded, program, edition) = match file.interpreter()? {
-        None => {
-            let none = core::iter::empty();
-            (load_exec(&file, none, argv, argc, shares)?, Arc::clone(&file.chan), file.edition)
-        }
+        None => (load_exec(&file, &[], argv, argc, shares)?, Arc::clone(&file.chan), file.edition),
         Some((name, arg)) => {
             let interpreter = Program::open(name)?;
             if interpreter.start().starts_with(SCRIPT_MARK) {
                 return Err(ERR_BADHEADER);
             }
-            let first = [Some(name), arg, Some(path)].into_iter().flatten();
-            let loaded = load_exec(&interpreter, first, argv, argc, shares)?;
+            let loaded = match arg {
+                None => load_exec(&interpreter, &[name, path], argv, argc, shares)?,
+                Some(arg) => load_exec(&interpreter, &[name, arg, path], argv, argc, shares)?,
+            };
             (loaded, Arc::clone(&interpreter.chan), interpreter.edition)
         }
     };
@@ -210,51 +201,16 @@ fn load_path(path: u64, len: u64, argv: u64, argc: usize, shares: bool) -> crate
 }
 
 /// Build a new address space from `file` and the arguments: `first`, in place of the
-/// caller's first when there are any, and then the caller's, whose pairs and bytes are
-/// copied out of user memory into heap buffers of this call's own.  The slices of the
-/// arguments are in the heap too, since [`MAX_ARGS`] of them are large for a stack.
-/// The caller's address space is still loaded for the copies, which the checked
-/// copies read through.
-fn load_exec<'a>(
+/// caller's first when there are any, and then the caller's.
+fn load_exec(
     file: &Program,
-    first: impl Iterator<Item = &'a [u8]> + Clone,
+    first: &[&[u8]],
     argv: u64,
     argc: usize,
     shares: bool,
 ) -> crate::Result<crate::proc::Loaded> {
-    let before = first.clone().count();
-    let given = before.min(1).min(argc)..argc;
-    if before + given.len() > MAX_ARGS {
-        return Err(ERR_MANYARGS);
-    }
-    let mut pair_bytes = bounce_buffer(argc * PAIR_LEN)?;
-    crate::umem::copy_in(argv as usize, &mut pair_bytes).map_err(|_| crate::dev::ERR_BADADDR)?;
-    let mut total = 0usize;
-    for i in given.clone() {
-        total = total.saturating_add(arg_len(&pair_bytes, i));
-    }
-    if total.saturating_add(first.clone().map(<[u8]>::len).sum()) > EXEC_ARGS_MAX {
-        return Err("too many argument bytes");
-    }
-    let mut args_buf = bounce_buffer(total)?;
-    let mut args: Vec<&[u8]> = Vec::new();
-    args.try_reserve_exact(before + given.len()).map_err(|_| crate::dev::ERR_NOMEM)?;
-    args.extend(first);
-    let mut rest = &mut args_buf[..];
-    for i in given {
-        let pair = &pair_bytes[i * PAIR_LEN..];
-        let ptr = usize::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
-        let (arg, after) = rest.split_at_mut(arg_len(&pair_bytes, i));
-        crate::umem::copy_in(ptr, arg).map_err(|_| crate::dev::ERR_BADADDR)?;
-        args.push(arg);
-        rest = after;
-    }
-    crate::proc::load_image(file, file.edition.filter(|_| shares), &args)
-}
-
-/// The length of argument `i` in the copied pair bytes: the second u64 of
-/// its pair, little-endian.
-fn arg_len(pair_bytes: &[u8], i: usize) -> usize {
-    let pair = &pair_bytes[i * PAIR_LEN..];
-    usize::from_le_bytes(pair[8..PAIR_LEN].try_into().expect("eight bytes"))
+    let replaced = first.len().min(1).min(argc);
+    let pairs = (argv as usize).wrapping_add(replaced * PAIR_LEN);
+    let args = Arguments { first, pairs, count: argc - replaced };
+    crate::proc::load_program(file, file.edition.filter(|_| shares), &args)
 }

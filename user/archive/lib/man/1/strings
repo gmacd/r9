@@ -1,0 +1,20 @@
+.TH STRINGS 1
+.SH NAME
+strings \- find text in a file that isn't text
+.SH SYNOPSIS
+.B strings
+[
+.BI -m " min"
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Strings
+prints each run of 6 characters or more, or
+.IR min ,
+that can be printed, after its place in the file.
+If there are several files, the name of each comes first.
+Three dots at the end of a line say that the next goes on with it.
+.SH SEE ALSO
+.IR xd (1),
+.IR grep (1)

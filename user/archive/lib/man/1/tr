@@ -1,0 +1,47 @@
+.TH TR 1
+.SH NAME
+tr \- replace characters
+.SH SYNOPSIS
+.B tr
+[
+.B -cds
+] [
+.I string1
+[
+.I string2
+] ]
+.SH DESCRIPTION
+.I Tr
+copies its standard input to its standard output, with each character of
+.I string1
+replaced by the one in its place in
+.IR string2 ,
+or by the last one there if that is shorter.
+.TP
+.B -d
+Delete the characters of
+.IR string1 .
+.TP
+.B -s
+Write one of several of the same character of
+.I string2
+that follow each other.
+.TP
+.B -c
+Take all characters that aren't in
+.IR string1 .
+.PP
+.L a-z
+is all characters from one to the other.
+.L \e
+with digits is a character by its number in octal, or after
+.L \ex
+in hexadecimal, and before another character it is that one.
+.SH EXAMPLES
+.TP
+.L "tr ' ' _ <names"
+.TP
+.L "tr -cs A-Za-z '\e012' <text | sort | uniq -c"
+How often each word is in a text.
+.SH SEE ALSO
+.IR sed (1)

@@ -1,0 +1,15 @@
+.TH SLEEP 1
+.SH NAME
+sleep \- wait
+.SH SYNOPSIS
+.B sleep
+.I seconds
+.SH DESCRIPTION
+.I Sleep
+does nothing for so many seconds, which can have a fraction, as in
+.LR 0.5 .
+.SH EXAMPLES
+.TP
+.L "while(sleep 60) date"
+.SH SEE ALSO
+.IR time (1)

@@ -51,6 +51,7 @@ pub(crate) fn set_running(pid: Pid) {
         table.procs[idx].state = State::Running;
     });
     mach().current.store(pid, Ordering::Relaxed);
+    current_aspace().map_or_else(crate::arch::aspace_kernel, crate::arch::aspace_switch);
 }
 
 /// Take the oldest process off the run queue.

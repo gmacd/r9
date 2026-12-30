@@ -1,0 +1,37 @@
+.TH KILL 1
+.SH NAME
+kill \- print commands that end processes
+.SH SYNOPSIS
+.B kill
+.I name ...
+.PP
+.B kill -x
+.I pid ...
+.PP
+.B kill -n
+.I note pid ...
+.SH DESCRIPTION
+.I Kill
+prints, for each process with one of the names, a command for
+.IR rc (1)
+that ends it, so that one can see first what it would do.
+.PP
+With
+.B -x
+it ends the processes with these numbers itself, and with
+.B -n
+it sends them the note, which a program can take in its own way.
+.SH EXAMPLES
+.TP
+.L "kill cat | rc"
+End every
+.BR cat .
+.TP
+.L "kill -n interrupt 31"
+.SH FILES
+.B /proc/*/ctl
+.br
+.B /proc/*/note
+.SH SEE ALSO
+.IR ps (1),
+.IR rc (1)

@@ -1,0 +1,75 @@
+.TH REGEXP 6
+.SH NAME
+regexp \- patterns for text
+.SH DESCRIPTION
+The commands that look for text, such as
+.IR grep (1),
+.IR sed (1),
+.IR ed (1),
+.IR awk (1)
+and
+.IR acme (1),
+take these patterns.
+.TF (e)
+.TP
+.L c
+a character stands for itself, but for
+.L ".*+?[]()|\e^$"
+.TP
+.L \ec
+that character without a special meaning;
+.L \en
+is a newline
+.TP
+.L .
+any character but a newline
+.TP
+.L [a-z]
+one of these characters, or those from one to the other
+.TP
+.L [^a-z]
+one that is none of these, and no newline
+.TP
+.L ^
+the start of a line
+.TP
+.L $
+the end of a line
+.TP
+.L (e)
+the pattern in it as one
+.TP
+.L e*
+any number of these, also none
+.TP
+.L e+
+one or more
+.TP
+.L e?
+one or none
+.TP
+.L ef
+one after the other
+.TP
+.L e|f
+one or the other
+.PD
+.PP
+The match that starts first counts, and of those the longest.
+.L \e1
+to
+.L \e9
+in the new text of
+.B s
+in
+.I sed
+and
+.I ed
+are what the parentheses matched, counted by where they open.
+.PP
+The names in a directory are matched by the simpler patterns of
+.IR rc (1).
+.SH SEE ALSO
+.IR grep (1),
+.IR sed (1),
+.IR rc (1)

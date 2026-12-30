@@ -108,7 +108,7 @@ impl Hold {
     /// Read the segments of `loads` that execute from `image`, which is at `edition`, through
     /// `buf`.  A page is added only when the bytes for it have come.  Nobody else can take
     /// the text before it is [offered](Hold::offer).  This may sleep, and stops as
-    /// [`load_image`](super::load_image) says.
+    /// [`load_program`](super::load_program) says.
     pub fn read(
         image: &dyn Image,
         edition: Option<Edition>,

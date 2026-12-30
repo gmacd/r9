@@ -1,0 +1,140 @@
+.TH ACME 1
+.SH NAME
+acme \- an editor, shell and window system for text
+.SH SYNOPSIS
+.B acme
+[
+.B -l
+[
+.I file
+] |
+.I file ...
+]
+.SH DESCRIPTION
+.I Acme
+shows files and directories in windows, which are in columns.
+It opens the files named, or the current directory.
+It runs in a window of
+.IR wsys (4),
+as with
+.L "window acme file"
+at the shell's prompt, or on the whole screen without one.
+.PP
+Each window has a line at its top, the tag, and its text, the body.
+The tag has the name of the file, then commands.
+Both are text that can be changed, and any text can be a command.
+.SS Mouse
+The left button selects text, and a double click a word, a line or what is in brackets.
+The middle button runs the text it is swept over, or the word it is clicked on.
+The right button looks for the text: it opens a file or directory, at the line in
+.LR name:line ,
+or finds the next place of the text in the body.
+With the left button held, the middle one cuts what is selected and the right one pastes.
+.SS Commands
+Those that acme does itself start with a capital letter.
+.TF Newcol
+.TP
+.B Cut
+.TP
+.B Snarf
+.TP
+.B Paste
+Move or copy the selected text to and from
+.BR /dev/snarf ,
+which all windows of the screen share.
+.TP
+.B Undo
+.TP
+.B Redo
+.TP
+.B Get
+Read the file of the window again.
+.TP
+.B Put
+Write the body to the file.
+.TP
+.B Putall
+Write all files that were changed.
+.TP
+.B New
+.TP
+.B Newcol
+Make a window or a column.
+.TP
+.B Del
+Close the window, if its text is saved; a second time in any case.
+.TP
+.B Delete
+Close it in any case.
+.TP
+.B Delcol
+Close a column.
+.TP
+.B Sort
+Put the windows of a column in the order of their names.
+.TP
+.B Dump
+Write what is open to a file, for
+.BR -l .
+.TP
+.B Load
+Go back to what
+.B Dump
+wrote.
+.TP
+.BI Edit " command"
+Change the text with a command like those of
+.BR sam .
+.TP
+.B Look
+Find the next place of the text that is given or selected.
+.TP
+.B Zerox
+Open a second window on the same text.
+.TP
+.BI Kill " name"
+End a command that was started here.
+.TP
+.B ID
+Print the number of the window.
+.TP
+.B Exit
+End, if all is saved.
+.PD
+.PP
+Anything else is run by
+.IR rc (1)
+in the directory of the window's file, and what it prints is in the window
+.BR +Errors .
+With a
+.LR | ,
+.L <
+or
+.L >
+before it, the command has the selected text as its input, its output takes the place of that,
+or one of both.
+.SH OPTIONS
+.TP
+.BI -l " file"
+Begin with what
+.B Dump
+wrote to the file, or without a name the newest such file in
+.BR $home .
+.SH FILES
+.TP
+.B $home/acme.dump
+.TP
+.B $home/acme.dump.N.PID
+What wasn't saved when the window was deleted or a note ended the program.
+Nobody removes these files.
+.SH SEE ALSO
+.IR ed (1),
+.IR window (1),
+.IR regexp (6)
+.SH BUGS
+.L "kill acme | rc"
+saves nothing;
+.L "kill acme | sed s/ctl/note/ | rc"
+has it write what isn't saved first.
+.PP
+A file server that doesn't answer holds up the program.

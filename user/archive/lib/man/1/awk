@@ -1,0 +1,256 @@
+.TH AWK 1
+.SH NAME
+awk \- a language for lines with fields
+.SH SYNOPSIS
+.B awk
+[
+.BI -F " fs"
+] [
+.B -safe
+] [
+.BI -v " var=value"
+] [
+.BI -f " file"
+|
+.I program
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Awk
+reads records, which are lines, from the files or its standard input, and does what the program
+says for each.
+The program is an argument, or in the files of
+.BR -f .
+An operand
+.I var=value
+sets a variable when its turn comes; the shell wants quotes around it.
+.TP
+.BI -F " fs"
+What separates fields;
+.L t
+is a tab.
+.TP
+.BI -v " var=value"
+Set a variable before the start.
+The shell wants quotes here, as in
+.LR "-v 'x=3'" .
+.TP
+.BI -f " file"
+The program is in this file, or in several one after another;
+.L -
+is the standard input.
+.TP
+.B -safe
+Allow no commands, and no files but the operands.
+.PP
+.BI -mf " n"
+and
+.BI -mr " n"
+do nothing.
+.SS Program
+A program is lines of
+.IP
+.EX
+pattern { statements }
+.EE
+.PP
+Without a pattern the statements are done for every record, and without statements the record is
+printed.
+.L BEGIN
+is before the first record,
+.L END
+after the last, and two patterns with a comma are for all records from one to the other.
+A pattern is an expression, often
+.LR /re/ ,
+which is true if the record matches.
+.PP
+.L $1
+is the first field,
+.L $NF
+the last and
+.L $0
+the record.
+All can be set.
+.SS Statements
+.EX
+if(e) statement else statement
+while(e) statement
+do statement while(e)
+for(e; e; e) statement
+for(name in array) statement
+{ statements }
+break  continue  next  nextfile
+exit e  return e
+delete array[e]
+print e, e >file
+printf format, e, e | command
+function name(a, b) { statements }
+.EE
+.PP
+After
+.L print
+a
+.L >
+empties a file at its first use,
+.L >>
+adds to it and
+.L |
+writes to a command.
+Parameters without an argument are local variables.
+.SS Expressions
+These are as in C, with
+.L ^
+for powers,
+.L ~
+and
+.L !~
+for matches with an expression, blanks between two values to join them, and
+.L "x in a"
+for whether an array has an element.
+Values are numbers and strings.
+Two are compared as numbers if both are numbers or fields that look like some.
+An array can have any string as its subscript.
+.SS Variables
+.TF FILENAME
+.TP
+.B NF
+how many fields there are
+.TP
+.B NR
+the number of the record, or in its file
+.B FNR
+.TP
+.B FS
+what separates fields: one character, an expression, or a blank for any white space
+.TP
+.B RS
+what separates records: a character, or nothing for empty lines
+.TP
+.B OFS
+what
+.B print
+puts between values, and
+.B ORS
+at the end
+.TP
+.B OFMT
+how it prints numbers;
+.B CONVFMT
+is how they become strings
+.TP
+.B FILENAME
+the name of the file
+.TP
+.B SUBSEP
+what is between several subscripts
+.TP
+.B ARGV
+the arguments, and
+.B ARGC
+their number
+.TP
+.B ENVIRON
+the variables of the shell
+.TP
+.B RSTART
+the place that
+.B match
+found, and
+.B RLENGTH
+its length
+.PD
+.SS Functions
+.TF "split(s, a, fs)"
+.TP
+.B length(s)
+the length of a string, or of an array
+.TP
+.B substr(s, m, n)
+.I n
+characters from the place
+.IR m ,
+which starts at 1
+.TP
+.B index(s, t)
+where
+.I t
+is in
+.IR s ,
+or 0
+.TP
+.B match(s, re)
+where the expression matches, or 0
+.TP
+.B split(s, a, fs)
+make an array of the parts, and give their number
+.TP
+.B sub(re, t, s)
+replace the first match in
+.I s
+or the record, where
+.L &
+in the text is the match;
+.B gsub
+does all
+.TP
+.B sprintf(f, ...)
+what
+.B printf
+would print
+.TP
+.B tolower(s)
+and
+.B toupper(s)
+.TP
+.B utf(n)
+the character with that number
+.TP
+.B int(x)
+and
+.BR sqrt ,
+.BR exp ,
+.BR log ,
+.BR sin ,
+.BR cos ,
+.B atan2(y, x)
+.TP
+.B rand()
+a number from 0 to 1;
+.B srand(n)
+starts the row of them
+.TP
+.B system(c)
+run a command, and give its status as a number
+.TP
+.B close(f)
+close a file or command
+.TP
+.B fflush(f)
+write what is held back
+.TP
+.B getline
+read the next record;
+.LR "getline x <file" ,
+.L "command | getline x"
+from elsewhere.
+It gives 1, 0 at the end and -1 for an error
+.PD
+.SH EXAMPLES
+.TP
+.L "ls -l | awk '{ print $6, $NF }'"
+The sizes of files, and their names.
+.TP
+.L "awk 'length > n { n = length } END { print n }' file"
+How long the longest line is.
+.TP
+.L "awk -F: '{ n[$4]++ } END { for(g in n) print g, n[g] }' users"
+How often each word is in the fourth field.
+.SH SEE ALSO
+.IR sed (1),
+.IR grep (1),
+.IR regexp (6)
+.SH DIAGNOSTICS
+An error is printed with its line, and the status is
+.LR error ,
+or the number that the program ended with if that isn't 0.

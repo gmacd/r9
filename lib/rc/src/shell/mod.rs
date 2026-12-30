@@ -51,6 +51,14 @@
 //! `prompt` until they are assigned.  An assignment before a command is undone in the
 //! environment too, except that of `status`.
 //!
+//! # History
+//!
+//! An interactive shell adds each line of commands that it reads from standard input to the end of
+//! the file `$history`, before it runs them, if that variable has a value.  It is one write of one
+//! line, so that several shells can share a file that is only added to.  A newline in the commands
+//! is the byte 1 there.  Lines without a command or with an error of syntax aren't added.  When the
+//! file can't be written the shell says so and empties the variable.
+//!
 //! # Notes
 //!
 //! The shell looks for a note before each command, before it reads standard input, and
@@ -143,6 +151,10 @@ pub trait Machine: Directories {
     /// Open the file at `path`, on the lowest descriptor there is.  [`Mode::Write`] makes
     /// or empties it, and [`Mode::Append`] makes it or goes to its end.
     fn open(&mut self, path: &[u8], mode: Mode) -> Result<u32, Error>;
+
+    /// Open the file at `path` to add to it, on the lowest descriptor there is.  One that isn't
+    /// there is made for its owner only, and to be added to only if its server has that.
+    fn open_private(&mut self, path: &[u8]) -> Result<u32, Error>;
 
     /// Make a pipe, and return the end to read and the end to write.
     fn pipe(&mut self) -> Result<(u32, u32), Error>;
