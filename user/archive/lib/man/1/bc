@@ -1,0 +1,203 @@
+.TH BC 1
+.SH NAME
+bc \- calculate with numbers of any length
+.SH SYNOPSIS
+.B bc
+[
+.B -l
+] [
+.B -s
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Bc
+runs the programs in the
+.IR files ,
+and then what it reads from the standard input, in a language like C.
+The value of an expression is printed, unless it is an assignment.
+.TP
+.B -l
+Begin with the mathematical library, and with 50 digits after the point.
+.TP
+.B -s
+Print only what
+.B print
+and texts say.
+.PP
+A name is one letter,
+.B a
+to
+.BR z .
+The same one can be a variable, an array and a function.
+.TP
+.B Expressions
+.RS
+.TP
+.L "+ - * / % ^"
+.L ^
+is the power, and
+.L %
+what is left of a division.
+.TP
+.L "= += -= *= /= %= ^= ++ --"
+.TP
+.BI a[ E ]
+An element of an array, from 0 to 65535.
+.TP
+.BI sqrt( E )
+.TP
+.BI length( E )
+How many digits it has.
+.TP
+.BI scale( E )
+How many of them are after the point.
+.TP
+.BI f( E , \fR...\fP , " a[])"
+A call.
+Arguments are copied, arrays too.
+.TP
+.L .
+What was printed last.
+.RE
+.TP
+.B Statements
+A newline or
+.L ;
+ends each.
+.RS
+.TP
+.IB E
+.TP
+.BI "print " E
+.TP
+.L """text""
+Print the text, without a newline after it.
+.TP
+.BI if( C ") " S
+.TP
+.BI while( C ") " S
+.TP
+.BI for( E "; " C "; " E ") " S
+.I C
+is an expression that isn't 0, or two with one of
+.L "== != < <= > >="
+between them.
+.TP
+.L { ... }
+.TP
+.L break
+.TP
+.BI "return " E
+.TP
+.L quit
+Ends
+.I bc
+as soon as it is read.
+.TP
+.L "define f(a, b[]) { auto c, d[] ... }
+Make a function.
+Its
+.L auto
+variables are its own, and seen by the functions that it calls.
+All others are common to all.
+.RE
+.TP
+.B Settings
+.RS
+.TP
+.L scale
+How many digits a division or a root has after the point.
+At first there are none, and at most 100000.
+A product has as many as its factors, or as
+.L scale
+says if that is more, but none that it doesn't need.
+Digits are cut off, not rounded.
+.TP
+.L ibase
+In which base numbers are read, 2 to 16.
+The digits above 9 are
+.L A
+to
+.LR F .
+.L "ibase = A
+always goes back to ten.
+.TP
+.L obase
+In which base numbers are printed, 2 to 1000000.
+Above 16 each digit is a group of decimal digits.
+.RE
+.PP
+A long number is printed on several lines, with
+.L \e
+at the end of each but the last, and can be read like that.
+A comment stands between
+.L /*
+and
+.LR */ .
+.PP
+The library has
+.L s(x)
+(sine),
+.L c(x)
+(cosine),
+.L a(x)
+(arctangent),
+.L e(x)
+(exponential),
+.L l(x)
+(logarithm to e), and
+.L j(n,x)
+(Bessel function of whole order).
+Angles are in radians.
+.PP
+After an error
+.I bc
+goes on with the next line.
+In the middle of a
+.L define
+this is the rest of the function, whose statements then run at once.
+An interrupt ends a calculation, once
+.I bc
+reads from a terminal.
+Before that, in the
+.IR files ,
+it ends
+.IR bc .
+.SH EXAMPLES
+.TP
+.L "echo 2^100 | bc"
+.TP
+.L "echo 'scale=30; 4*a(1)' | bc -l"
+.TP
+.L "echo 'obase=16; 48879' | bc"
+.SH DIAGNOSTICS
+The status is
+.L error
+if there was one.
+.SH SEE ALSO
+.IR awk (1)
+.SH BUGS
+There is no
+.LR else ,
+.LR && ,
+.L ||
+or
+.LR ! .
+.PP
+A
+.L for
+needs all three parts.
+.PP
+The size of a number isn't limited by
+.L scale
+but by a million digits, and large powers take long.
+.PP
+The library needs some digits more than
+.L scale
+says, for
+.L e(x)
+about 44 for each 100 of
+.LR x ,
+and fails if that is more than 100000.
+Its last digit can be one too low, where a long row of nines ends the exact result.

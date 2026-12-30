@@ -136,6 +136,7 @@ many arguments: ok
 man: ok
 history: ok
 tar and dircp: ok
+bc, fmt and file: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok

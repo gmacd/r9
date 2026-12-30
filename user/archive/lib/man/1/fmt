@@ -1,0 +1,61 @@
+.TH FMT 1
+.SH NAME
+fmt \- fill lines of text
+.SH SYNOPSIS
+.B fmt
+[
+.B -j
+] [
+.B -l
+.I n
+] [
+.B -w
+.I n
+] [
+.B -i
+.I n
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Fmt
+copies the
+.IR files ,
+or the standard input, and fills the lines.
+Empty lines and the indent of the text stay, and a line with another indent than the one before
+begins a new line.
+Two spaces follow the end of a sentence.
+An empty line comes between two files.
+Text that is formatted already isn't changed.
+.TP
+.BI -l " n\fR, " -w " n
+A line has at most
+.I n
+characters, with the text's own indent.
+Without it there are 70.
+.TP
+.BI -i " n
+Indent all by
+.I n
+spaces more.
+They don't count for
+.BR -l .
+.TP
+.B -j
+Join no lines, and only fold long ones.
+.PP
+Tabs are 8 wide, or as
+.B $tabstop
+says.
+In
+.IR acme (1)
+and
+.IR ed (1)
+a part of the text can be sent through
+.IR fmt .
+.SH EXAMPLES
+.TP
+.L "fmt -l 60 letter"
+.SH SEE ALSO
+.IR sed (1),
+.IR tr (1)
