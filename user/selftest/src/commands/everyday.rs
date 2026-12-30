@@ -571,9 +571,9 @@ fn check_tar() {
 /// none.  A process whose name space changes all the time, and that then ends, is read meanwhile.
 fn check_ns() {
     let line = "path=/boot/bin; rfork n; unmount /tmp \\
-        bind -bc '#s' /bin; bind -a /boot/lib /bin; bind -c /boot/lib /mnt; bind -a '#e' /mnt \\
+        bind -bc '#s' /bin; bind -a /boot/lib /bin; bind -c /boot/lib /mnt; bind -a '#e' /mnt; bind /mnt /fd \\
         cd /boot/lib; ns >/env/space; ns $pid >/env/other \\
-        rfork N; . /env/space; ns >/env/again; cmp /env/space /env/again && cmp /env/space /env/other \\
+        rfork N; path=(/boot/bin /bin); . /env/space; ns >/env/again; cmp /env/space /env/again && cmp /env/space /env/other \\
         cat /env/again; rm /env/space /env/again /env/other"
         .replace("\\\n", "\n");
     let ran = capture("/boot/bin/rc", &["-c", &line], b"");
@@ -581,7 +581,7 @@ fn check_ns() {
         && ran.output.starts_with("bind '#c' /dev\n")
         && ran.output.contains(
             "\nbind -bc '#s' /bin\nbind -a /boot/lib /bin\n\
-             bind -c /boot/lib /mnt\nbind -a '#e' /mnt\ncd /boot/lib\n",
+             bind -c /boot/lib /mnt\nbind -a '#e' /mnt\nbind /mnt /fd\ncd /boot/lib\n",
         );
     if !is_right {
         libr9::eprintln!("{}{}", ran.output, ran.errors);

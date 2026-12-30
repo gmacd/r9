@@ -90,8 +90,8 @@ use ninep::msg::{
 
 use crate::chan::{Chan, NAME_LEN, Node, Private, Qid};
 use crate::dev::{
-    self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_NOMEM,
-    ERR_SERVER,
+    self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_LONGNAME,
+    ERR_NOMEM, ERR_SERVER,
 };
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
@@ -923,18 +923,20 @@ const ROOT_NAME: &[u8] = b"#M";
 /// A new Chan, not open, for the root of the tree `aname` that the server at the
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
 /// connection share its session.  From the first on, the connection is the
-/// kernel's: no process reads or writes it.
+/// kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
+/// refused before the server is asked.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
+    let len = ROOT_NAME.len() + aname.len();
+    let mut name = [0; NAME_LEN];
+    let (start, end) = name.get_mut(..len).ok_or(ERR_LONGNAME)?.split_at_mut(ROOT_NAME.len());
+    start.copy_from_slice(ROOT_NAME);
+    end.copy_from_slice(aname.as_bytes());
     let root = Session::on(conn)?.new_file()?;
     let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: UNAME, aname };
     let qid = root.make(&request, |reply| match reply {
         R::Attach { qid } => Some(qid),
         _ => None,
     })?;
-    let mut name = [0; NAME_LEN];
-    let len = (ROOT_NAME.len() + aname.len()).min(NAME_LEN);
-    name[..ROOT_NAME.len()].copy_from_slice(ROOT_NAME);
-    name[ROOT_NAME.len()..len].copy_from_slice(&aname.as_bytes()[..len - ROOT_NAME.len()]);
     let node = Node { qid, private: Private::Mount(root) };
     Chan::root(dev::MOUNT, dev::new_instance(), node, &name[..len])
 }

@@ -378,7 +378,10 @@ fn read_space(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     let mut lines = Lines::new(offset, buf);
     let binds = space.map_or(Ok(Vec::new()), |space| space.binds())?;
     for bind in &binds {
-        let origin = devmnt::origin(bind.chan());
+        let origin = match bind.union() {
+            Some(_) => None,
+            None => devmnt::origin(bind.chan()),
+        };
         lines.add_bytes(if origin.is_some() { b"mount" } else { b"bind" });
         lines.add_bytes(match (bind.order, bind.is_creator) {
             (Order::Replace, false) => b"",
@@ -406,7 +409,7 @@ fn read_space(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
                 }
             }
             None => {
-                add_name(&mut lines, bind.chan().name());
+                add_name(&mut lines, bind.union().unwrap_or(bind.chan().name()));
                 add_name(&mut lines, bind.old());
             }
         }
@@ -1111,14 +1114,42 @@ mod tests {
         let want = "bind -bc '#e' /mnt\nbind -a '/it''s a' /mnt\ncd /\n";
         let want = [start.strip_suffix("cd /\n").expect("a directory"), want].concat();
         assert_eq!(contents(&format!("{maker}/ns")).as_ref(), Ok(&want));
-        let chan = open(&format!("{maker}/ns"), OREAD).expect("it opens");
-        let mut got = Vec::new();
-        let mut buf = [0; 7];
-        while let n @ 1.. = chan.read_next(&mut buf).expect("it reads") {
-            got.extend_from_slice(&buf[..n]);
-        }
-        assert_eq!(got, want.as_bytes());
+        let in_pieces = || {
+            let chan = open(&format!("{maker}/ns"), OREAD).expect("it opens");
+            let mut got = Vec::new();
+            let mut buf = [0; 7];
+            while let n @ 1.. = chan.read_next(&mut buf).expect("it reads") {
+                got.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(got).expect("text")
+        };
+        assert_eq!(in_pieces(), want);
         assert_eq!(Arc::strong_count(&odd), held);
+
+        let quoted = |name: &[u8]| {
+            let mut buf = [0; 64];
+            let mut lines = Lines::new(0, &mut buf);
+            add_name(&mut lines, name);
+            let len = lines.len();
+            String::from_utf8(buf[..len].to_vec()).expect("text")
+        };
+        for byte in b' '..=b'~' {
+            let name = [b'/', byte, b'a'];
+            let text = core::str::from_utf8(&name).expect("text");
+            let is_plain = byte.is_ascii_alphanumeric() || b"/._-+:,%@".contains(&byte);
+            let want = if is_plain {
+                format!(" {text}")
+            } else {
+                format!(" '{}'", text.replace('\'', "''"))
+            };
+            assert_eq!(quoted(&name), want);
+        }
+        assert_eq!(quoted(b""), " ''");
+        ns.bind(&find(b"#s"), &find(b"/tmp"), MAFTER | MCREATE).expect("it binds");
+        crate::proc::set_cwd(Arc::clone(&odd));
+        let text = in_pieces();
+        assert!(text.ends_with("\nbind -ac '#s' /tmp\ncd '/it''s a'\n"), "{text}");
+        crate::proc::set_cwd(find(b"/"));
         let kernel = kproc("kernel", |_| {}, 0);
         assert_eq!(contents(&format!("{kernel}/ns")).as_deref(), Ok(""));
     }
