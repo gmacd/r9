@@ -4,10 +4,12 @@
 //! `status` reads as one line of fixed-width fields with a space between: the
 //! name, 27 bytes, and the state, 11, both filled up with spaces, and then, 11
 //! wide and to the right, the pid, the parent's pid, 0 for none, and the user,
-//! system and real times in milliseconds.  The kernel keeps no times yet, so
-//! those are 0.  A number too wide for its field makes the line longer.  Of
+//! system and real times in milliseconds, and the same three of the children that it has
+//! waited for and of theirs, but for the real time, which is the children's alone.  Those of a
+//! process that runs while another reads them may be a time slice old.
+//! A number too wide for its field makes the line longer.  Of
 //! Plan 9's fields the user is left out, since there are no users, and so are
-//! the times of the children, the memory size and the priorities, which the
+//! the memory size and the priorities, which the
 //! kernel does not keep; the pids are r9's own.
 //!
 //! `args` reads as the arguments the process's last exec was given, as
@@ -65,8 +67,8 @@ pub const ERR_BADCTL: &str = "bad process control message";
 /// The width of the name in a status line.
 const NAME_WIDTH: usize = 27;
 
-/// The most bytes a status line holds, with both pids of twenty digits.
-const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 3 * 12;
+/// The most bytes a status line holds, with both pids of twenty digits and times of up to three years.
+const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 6 * 12;
 
 /// The bits of a qid path below the pid, which hold the [`File`].
 const FILE_BITS: u32 = 5;
@@ -241,9 +243,13 @@ fn status_line(info: &proc::Info) -> Text<LINE_MAX> {
     let fill = NAME_WIDTH - name.len();
     let state = state_name(info.state);
     let (pid, parent) = (info.pid, info.parent);
+    let [user, system, real] = info.times.own.in_ms();
+    let [their_user, their_system, their_real] = info.times.children.in_ms();
     Text::new(format_args!(
-        "{name}{:fill$} {state:<11} {pid:>11} {parent:>11} {:>11} {:>11} {:>11}\n",
-        "", 0, 0, 0
+        "{name}{:fill$} {state:<11} {pid:>11} {parent:>11} \
+         {user:>11} {system:>11} {real:>11} \
+         {their_user:>11} {their_system:>11} {their_real:>11}\n",
+        ""
     ))
 }
 
@@ -458,7 +464,7 @@ mod tests {
         assert_eq!(
             contents("1/status").as_deref(),
             Ok(
-                "maker                       Ready                 1           0           0           0           0\n"
+                "maker                       Ready                 1           0           0           0           0           0           0           0\n"
             )
         );
         let pid = child(&format!("{}\u{e9}long", "n".repeat(26)));
@@ -469,28 +475,36 @@ mod tests {
         ] {
             set_state(pid, state);
             let line = contents(&format!("{pid}/status")).expect("it reads");
-            assert_eq!(line.len(), 100);
+            assert_eq!(line.len(), 136);
             assert_eq!(line[..28], format!("{}  ", "n".repeat(26)));
             assert_eq!(line[28..40], format!("{word}    "));
             assert_eq!(line[40..64], format!("{pid:>11} {maker:>11} "));
-            assert_eq!(line[64..], format!("{0:>11} {0:>11} {0:>11}\n", 0));
+            assert_eq!(line[64..], format!("{}\n", ["          0"; 6].join(" ")));
         }
         let short = child("\u{e9}");
         let line = contents(&format!("{short}/status")).expect("it reads");
-        assert_eq!((line.len(), &line[..3], &line[28..33]), (100, "\u{e9} ", "Ready"));
+        assert_eq!((line.len(), &line[..3], &line[28..33]), (136, "\u{e9} ", "Ready"));
     }
 
-    /// The longest line there is, with two pids of twenty digits, fits whole.
+    /// The longest line there is, with two pids of twenty digits, fits whole, and has the times
+    /// in their order, in milliseconds.
     #[test]
     fn a_status_line_holds_the_widest_pids() {
         let (_guard, maker) = setup();
         let mut info = proc::info(maker).expect("it lives");
         info.pid = Pid::MAX;
         info.parent = Pid::MAX - 1;
+        let spent = |first: u64| proc::Spent {
+            user: first * 1_000_000,
+            system: (first + 1) * 1_000_000,
+            real: (first + 2) * 1_000_000,
+        };
+        info.times = proc::Times { own: spent(1), children: spent(4) };
         let text = status_line(&info);
         let line = core::str::from_utf8(text.as_bytes()).expect("it is text");
         assert_eq!(line.len(), LINE_MAX);
-        let numbers = format!("{} {} {2:>11} {2:>11} {2:>11}\n", Pid::MAX, Pid::MAX - 1, 0);
+        let numbers = [1, 2, 3, 4, 5, 6].map(|time| format!("{time:>11}")).join(" ");
+        let numbers = format!("{} {} {numbers}\n", Pid::MAX, Pid::MAX - 1);
         assert_eq!(line[40..], numbers);
     }
 

@@ -74,6 +74,17 @@ pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
     0
 }
 
+/// The counter behind the monotonic clock, which this machine does not read yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_counter() -> u64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_counter_to_ns(_steps: u64) -> u64 {
+    0
+}
+
 /// Make a user address space, or [`port::arch::NO_AS`] when the machine
 /// has none left.
 #[unsafe(no_mangle)]

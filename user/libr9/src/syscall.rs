@@ -7,6 +7,7 @@
 //! call is an `svc #0`.
 
 use core::arch::asm;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 include!("../../../lib/syscalls.rs");
@@ -93,14 +94,10 @@ pub fn rfork(flags: u64) -> Option<Forked> {
     }
 }
 
-/// Wait for any child of the caller to exit and write its wait message
-/// `<pid> <message>` — the pid in decimal, a space, and the child's
-/// message — into `buf` as text, returning it; `None` when the caller has
-/// no children, the message does not fit in `buf`, or the buffer fails
-/// the kernel's checked copy-out.  What is no text in the message is `?`, a byte each, as
-/// the child has been collected whatever it said.
-#[must_use]
-pub fn await_child(buf: &mut [u8]) -> Option<&str> {
+/// Wait for any child of the caller to exit, write its wait message, which takes no more than
+/// [`AWAIT_LEN`] bytes, into `buf`, and return its length, or `None` when the caller has no
+/// children or the call fails.
+pub(crate) fn await_message(buf: &mut [u8; AWAIT_LEN]) -> Option<usize> {
     crate::output::flush();
     // SAFETY: the call is the kernel's convention: the `await` number in
     // x8, the buffer's address in x0 and its length in x1, and an `svc
@@ -111,21 +108,50 @@ pub fn await_child(buf: &mut [u8]) -> Option<&str> {
         asm!(
             "svc #0",
             inlateout("x8") AWAIT => _,
-            inlateout("x0") buf.as_ptr() => n,
+            inlateout("x0") buf.as_mut_ptr() => n,
             in("x1") buf.len(),
             options(nostack)
         );
     }
-    if n == u64::MAX {
-        return None;
+    (n != u64::MAX).then_some(n as usize)
+}
+
+/// The characters of `bytes`, with a `?` for each byte that is no text.
+pub(crate) fn text_of(bytes: &[u8]) -> impl Iterator<Item = char> {
+    bytes
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().chars().chain(chunk.invalid().iter().map(|_| '?')))
+}
+
+/// Wait for any child of the caller to exit and write `<pid> <message>` — the pid in decimal, a
+/// space, and the child's message — into `buf` as text, returning it; `None` when the caller has
+/// no children, or when that does not fit in `buf`.  What is no text in the message is `?`, a
+/// byte each, as the child has been collected whatever it said.  [`wait`](crate::wait) has the
+/// times as well.
+#[must_use]
+pub fn await_child(buf: &mut [u8]) -> Option<&str> {
+    let mut message = [0; AWAIT_LEN];
+    let len = await_message(&mut message)?;
+    let waited = crate::Waited::from_message(&mut message[..len])?;
+    let mut text = Written { bytes: buf, len: 0 };
+    write!(text, "{} ", waited.pid).ok()?;
+    text_of(waited.status).try_for_each(|c| text.write_char(c)).ok()?;
+    core::str::from_utf8(&text.bytes[..text.len]).ok()
+}
+
+/// Text that is written into a buffer, as long as there is room.
+struct Written<'a> {
+    bytes: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for Written<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let room = self.bytes.get_mut(self.len..self.len + text.len());
+        room.ok_or(core::fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.len += text.len();
+        Ok(())
     }
-    let message = &mut buf[..n as usize];
-    while let Err(err) = core::str::from_utf8(message) {
-        let wrong = &mut message[err.valid_up_to()..];
-        let len = err.error_len().unwrap_or(wrong.len());
-        wrong[..len].fill(b'?');
-    }
-    core::str::from_utf8(message).ok()
 }
 
 unsafe extern "C" {

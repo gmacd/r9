@@ -116,6 +116,7 @@ pub struct Info {
     pub pid: Pid,
     pub parent: Pid,
     pub state: State,
+    pub times: Times,
     name: [u8; NAME_LEN],
 }
 
@@ -140,9 +141,24 @@ pub(super) fn with_live<R>(
     })
 }
 
-/// The live process `pid`.
+/// The live process `pid`.  Its times are up to now when it is the caller, and else as of its
+/// last switch, as [`times`] says.
 pub fn info(pid: Pid) -> crate::Result<Info> {
-    with_live(pid, |proc| Ok(Info { pid, parent: proc.parent, state: proc.state, name: proc.name }))
+    with_live(pid, |proc| {
+        let mach = mach();
+        if proc.cpu == Some(mach.cpu) {
+            mach.clock.settle(&mut proc.times);
+        }
+        let mut info = Info {
+            pid,
+            parent: proc.parent,
+            state: proc.state,
+            times: proc.times,
+            name: proc.name,
+        };
+        info.times.own.real = proc.age();
+        Ok(info)
+    })
 }
 
 /// The arguments the live process `pid` was given by its last exec, or by that

@@ -7,6 +7,7 @@ use core::sync::atomic::AtomicUsize;
 pub(crate) mod load;
 mod smp;
 mod text;
+mod times;
 
 fn noop(_arg: usize) {}
 

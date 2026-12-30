@@ -20,6 +20,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
+        proc.start_times();
         let bytes = name.as_bytes();
         let len = bytes.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
@@ -81,6 +82,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
+        proc.start_times();
         let bytes = name.as_bytes();
         let len = bytes.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
@@ -280,6 +282,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
+        proc.start_times();
         proc.name = name;
         proc.args = args;
         proc.program = program;
