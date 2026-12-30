@@ -118,7 +118,9 @@ fn a_mount_that_fails_leaves_nothing() {
         failed_with(dispatch(MOUNT, [0, u64::MAX, at, 4, 0, 1], 0), crate::dev::ERR_BADADDR);
         failed_with(mount_call(page, 9, b"/bin", MREPL, b""), ERR_BADFD);
         failed_with(mount_call(page, 0, b"/none", MREPL, b""), ERR_NOENT);
-        failed_with(mount_call(page, 0, b"/bin", MREPL, &[b'x'; 257]), ERR_LONGNAME);
+        for len in [255, 256, 257] {
+            failed_with(mount_call(page, 0, b"/bin", MREPL, &alloc::vec![b'x'; len]), ERR_LONGNAME);
+        }
         failed_with(mount_call(page, 0, b"/bin", MREPL, b"\xff"), ERR_BADARG);
         failed_with(mount_call(page, 0, b"/bin", MBEFORE | MAFTER, b""), ERR_BADARG);
         failed_with(mount_call(page, 0, b"/bin", 1 << 9, b""), ERR_BADARG);
@@ -710,4 +712,41 @@ fn a_seek_from_the_end_of_a_kernel_file() {
     assert_eq!(seek_end(0, -2), 3);
     assert_eq!(path_call(&mut page, OPEN, b"/dev/cons", [ORDWR, 0]), 1);
     failed_with(seek_end(1, 0), crate::dev::ERR_UNSUPPORTED);
+}
+
+/// The name space says what was mounted: the server by its name in `/srv` once it is posted, and
+/// the tree.
+#[test]
+fn a_mount_is_in_the_name_space() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/mnt", MREPL | MCREATE, b"d7"), 0);
+        let read = || {
+            let path = alloc::format!("/proc/{}/ns", up().expect("a process"));
+            let file = lookup(&current_ns(), path.as_bytes(), true).expect("it is there");
+            let file = crate::dev::open(file, OREAD).expect("it opens");
+            let mut buf = [0; 1024];
+            let len = file.read_next(&mut buf).expect("it reads");
+            alloc::string::String::from_utf8(buf[..len].to_vec()).expect("text")
+        };
+        let own = alloc::string::String::from_utf8_lossy(conn.name());
+        assert!(read().contains(&alloc::format!("\nmount -c {own} /mnt d7\n")), "{}", read());
+        assert!(!read().contains("/d1 "), "{}", read());
+        let dir = lookup(&current_ns(), b"/mnt/d1", true).expect("it is there");
+        let tmp = lookup(&current_ns(), b"/tmp", false).expect("it is there");
+        current_ns().bind(&dir, &tmp, MREPL).expect("it binds");
+        assert!(read().contains("\nbind /mnt/d1 /tmp\n"), "{}", read());
+        current_ns().unmount(None, &tmp).expect("it goes");
+        drop(dir);
+        let null = path_call(page, OPEN, b"/dev/null", [ORDWR, 0]);
+        let other = create(&current_ns(), b"/srv/another", OWRITE, 0o600).expect("it is made");
+        other.write_next(alloc::format!("{null}").as_bytes()).expect("it is posted");
+        let post = create(&current_ns(), b"/srv/a b", OWRITE, 0o600).expect("it is made");
+        post.write_next(b"0").expect("it is posted");
+        assert!(read().contains("\nmount -c '/srv/a b' /mnt d7\n"), "{}", read());
+        drop((post, other));
+        for path in [&b"/srv/a b"[..], b"/srv/another"] {
+            crate::namespace::remove(&current_ns(), path).expect("it goes");
+        }
+        assert_eq!(unmount_call(page, b"/mnt"), 0);
+    });
 }

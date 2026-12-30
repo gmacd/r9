@@ -401,6 +401,13 @@ name = "ninep"
 version = "0.1.0"
 
 [[package]]
+name = "ns"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "pbd"
 version = "0.1.0"
 dependencies = [

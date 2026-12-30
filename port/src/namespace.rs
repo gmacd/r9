@@ -15,10 +15,14 @@
 //! with the lock released, because a device walk may sleep.  No `Arc<Chan>`
 //! is dropped under the lock, because a close or a release may sleep too: a
 //! displaced member is carried out of the hold and dropped after.
+//!
+//! Each member has a number that says when it was bound, and the names it was bound by, so that [`Nspace::binds`] can say how the name space is made again.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::chan::{Chan, Members, Place};
+use crate::chan::{Chan, Members, NAME_LEN, Place};
 use crate::dev::{
     self, ERR_BADARG, ERR_BADPATH, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, KeptError,
     PATH_MAX,
@@ -42,14 +46,93 @@ pub const ERR_NOCREATE: &str = "mounted directory forbids creation";
 /// The error string for removing a file something is mounted on.
 pub const ERR_MOUNTPOINT: &str = "is a mount point";
 
-/// One member of a union: the Chan bound and the flags of its bind.
+/// One member of a union: the Chan bound, the flags of its bind, and when that was, as a number
+/// that later binds have a higher one of.
 struct Member {
     chan: Arc<Chan>,
     flags: u64,
+    serial: u64,
+    names: Names,
 }
+
+/// The names that a bind was made with.
+#[derive(Clone)]
+struct Names {
+    /// That of the file bound on.
+    old: Arc<PathName>,
+    /// That of the union bound, which all members have that came with it.
+    union: Option<Arc<PathName>>,
+}
+
+impl Names {
+    /// The names of a bind of `new` onto `old`, or an error when there is no memory.
+    fn of(new: &Chan, old: &Chan) -> crate::Result<Names> {
+        let union = new.members().map(|_| PathName::of(new)).transpose()?;
+        Ok(Names { old: PathName::of(old)?, union })
+    }
+}
+
+/// The number that the next member gets.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// The members of a union in order, the empty slots last.
 type Union = [Option<Member>; NUNION];
+
+/// The name by which a file was reached.
+struct PathName {
+    bytes: [u8; NAME_LEN],
+    len: usize,
+}
+
+impl PathName {
+    /// The name of `chan`, or an error when there is no memory.
+    fn of(chan: &Chan) -> crate::Result<Arc<PathName>> {
+        let name = chan.name();
+        let mut bytes = [0; NAME_LEN];
+        bytes[..name.len()].copy_from_slice(name);
+        Arc::try_new(PathName { bytes, len: name.len() }).map_err(|_| ERR_NOMEM)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// How a member of a union is put where it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Order {
+    /// It takes the place of all that was there.
+    Replace,
+    Before,
+    After,
+}
+
+/// One bind of those that make a name space again.
+pub struct Bind {
+    chan: Arc<Chan>,
+    names: Names,
+    pub order: Order,
+    /// Whether files can be created there.
+    pub is_creator: bool,
+    serial: u64,
+}
+
+impl Bind {
+    /// What is bound, or the first of its members to be bound if it is a union.
+    pub fn chan(&self) -> &Chan {
+        &self.chan
+    }
+
+    /// The name of what is bound, if it is a union.
+    pub fn union(&self) -> Option<&[u8]> {
+        self.names.union.as_deref().map(PathName::as_bytes)
+    }
+
+    /// The name of what it is bound on.
+    pub fn old(&self) -> &[u8] {
+        self.names.old.as_bytes()
+    }
+}
 
 /// One mount point: the file mounted on, and the union mounted there.
 struct Mount {
@@ -67,6 +150,74 @@ impl Mount {
     fn is_bare(&self) -> bool {
         let mut members = self.members.iter().flatten();
         members.next().is_none_or(|member| self.is_on(&member.chan)) && members.next().is_none()
+    }
+
+    /// The binds that make the union again, in no order.  Members are only added at an end, so
+    /// each one was before or after all that came earlier.  The place itself needs no bind when it
+    /// was there first and no file can be created in it, as the next one brings it along.  A union
+    /// that was bound whole is one bind, if it still [is whole](Mount::is_whole) in `table`.
+    fn binds<'a>(&'a self, table: &'a [Option<Mount>]) -> impl Iterator<Item = Bind> + 'a {
+        let first = self.members.iter().flatten().map(|member| member.serial).min();
+        let is_implied = move |member: &Member| {
+            Some(member.serial) == first
+                && member.flags & MCREATE == 0
+                && self.is_on(&member.chan)
+                && !self.is_bare()
+        };
+        self.members.iter().flatten().enumerate().filter_map(move |(at, member)| {
+            let union = member.names.union.as_ref().filter(|union| self.is_whole(union, table));
+            let is_creator = match union {
+                Some(union) => {
+                    if self.came_with(union).any(|other| other.serial < member.serial) {
+                        return None;
+                    }
+                    self.came_with(union).any(|member| member.flags & MCREATE != 0)
+                }
+                None if is_implied(member) => return None,
+                None => member.flags & MCREATE != 0,
+            };
+            let mut before = self.members[..at].iter().flatten();
+            let order = if Some(member.serial) == first {
+                Order::Replace
+            } else if before.any(|other| other.serial < member.serial) {
+                Order::After
+            } else {
+                Order::Before
+            };
+            Some(Bind {
+                chan: Arc::clone(&member.chan),
+                names: Names { old: Arc::clone(&member.names.old), union: union.cloned() },
+                order,
+                is_creator,
+                serial: member.serial,
+            })
+        })
+    }
+
+    /// The members that came with the bind of a union that `union` is the name of, in order.
+    fn came_with<'a>(&'a self, union: &'a Arc<PathName>) -> impl Iterator<Item = &'a Member> {
+        let is_same = |member: &&Member| {
+            member.names.union.as_ref().is_some_and(|other| Arc::ptr_eq(other, union))
+        };
+        self.members.iter().flatten().filter(is_same)
+    }
+
+    /// Whether the members that came with the bind of a union are those that its own mount point
+    /// in `table` had then and still has, so that the same bind gives them again.
+    fn is_whole(&self, union: &Arc<PathName>, table: &[Option<Mount>]) -> bool {
+        let Some(serial) = self.came_with(union).map(|member| member.serial).min() else {
+            return false;
+        };
+        table.iter().flatten().any(|mount| {
+            let mut members = mount.members.iter().flatten();
+            let mut then = mount.members.iter().flatten().filter(|member| member.serial < serial);
+            let mut now = self.came_with(union);
+            members.any(|member| member.names.old.as_bytes() == union.as_bytes())
+                && now.by_ref().all(|member| {
+                    then.next().is_some_and(|then| then.chan.place().is(member.chan.place()))
+                })
+                && then.next().is_none()
+        })
     }
 }
 
@@ -106,6 +257,8 @@ impl Nspace {
                             slot.as_ref().map(|member| Member {
                                 chan: Arc::clone(&member.chan),
                                 flags: member.flags,
+                                serial: member.serial,
+                                names: member.names.clone(),
                             })
                         }),
                     });
@@ -132,7 +285,8 @@ impl Nspace {
             return Err("bind: file and directory mismatch");
         }
         let order = check_flags(old, flags)?;
-        let mut bound = members_of(new, flags);
+        let names = Names::of(new, old)?;
+        let mut bound = members_of(new, flags, &names);
         let added = bound.iter().flatten().count();
         self.mounts.with(|table| {
             let at = table
@@ -144,10 +298,20 @@ impl Nspace {
             if order != 0 && held + added > NUNION {
                 return Err(ERR_NOMEM);
             }
+            let serial = NEXT_SERIAL.fetch_add(added as u64 + 1, Ordering::Relaxed);
+            for (at, member) in bound.iter_mut().flatten().enumerate() {
+                let place = if order == MBEFORE { added - at } else { at + 1 };
+                member.serial = serial + place as u64;
+            }
             let mount = table[at].get_or_insert_with(|| {
                 let mut members = [const { None }; NUNION];
                 if order != 0 {
-                    members[0] = Some(Member { chan: Arc::clone(old), flags: 0 });
+                    members[0] = Some(Member {
+                        chan: Arc::clone(old),
+                        flags: 0,
+                        serial,
+                        names: Names { union: None, ..names.clone() },
+                    });
                 }
                 Mount { place: old.place(), members }
             });
@@ -168,6 +332,28 @@ impl Nspace {
         Ok(())
     }
 
+    /// The binds that make the name space again when they are done in this order, which is that
+    /// of the binds that made it.  The table can change as soon as this returns.  What it gives is
+    /// dropped with no lock held, as closing a file may sleep.
+    pub fn binds(&self) -> crate::Result<Vec<Bind>> {
+        let mut binds = Vec::new();
+        loop {
+            let count = self.mounts.with(|table| {
+                let count = table.iter().flatten().map(|mount| mount.binds(table).count()).sum();
+                if count <= binds.capacity() {
+                    binds.extend(table.iter().flatten().flat_map(|mount| mount.binds(table)));
+                }
+                count
+            });
+            if binds.len() == count {
+                break;
+            }
+            binds.try_reserve_exact(count).map_err(|_| ERR_NOMEM)?;
+        }
+        binds.sort_unstable_by_key(|bind| bind.serial);
+        Ok(binds)
+    }
+
     /// Remove what is mounted on the file `old` names: the whole union, or
     /// with `new` the first member that is the file `new` names, and no more
     /// than that one, even when `new` is a union that was bound whole.  A union
@@ -175,12 +361,12 @@ impl Nspace {
     /// the table as it was, when nothing is mounted on `old` or `new` is not
     /// there.  What is removed is dropped after the hold.
     pub fn unmount(&self, new: Option<&Chan>, old: &Chan) -> crate::Result<()> {
-        let removed = self.mounts.with(|table| {
+        let (mut member, mut whole) = (None, None);
+        self.mounts.with(|table| {
             let slot = table
                 .iter_mut()
                 .find(|slot| slot.as_ref().is_some_and(|mount| mount.is_on(old)))
                 .ok_or(ERR_NOTMOUNTED)?;
-            let mut member = None;
             if let (Some(new), Some(mount)) = (new, slot.as_mut()) {
                 let at = mount
                     .members
@@ -191,10 +377,12 @@ impl Nspace {
                 member = mount.members[at].take();
                 mount.members[at..].rotate_left(1);
             }
-            let whole = slot.take_if(|mount| new.is_none() || mount.is_bare());
-            Ok((member, whole))
+            if new.is_none() || slot.as_ref().is_some_and(Mount::is_bare) {
+                core::mem::swap(slot, &mut whole);
+            }
+            Ok(())
         })?;
-        drop(removed);
+        drop((member, whole));
         Ok(())
     }
 
@@ -237,15 +425,16 @@ pub fn check_flags(old: &Chan, flags: u64) -> crate::Result<u64> {
 
 /// The members a bind of `new` with `flags` adds: `new` itself, or each
 /// member of the union it is.
-fn members_of(new: &Arc<Chan>, flags: u64) -> Union {
+fn members_of(new: &Arc<Chan>, flags: u64, names: &Names) -> Union {
     let Some(members) = new.members() else {
         let mut one = [const { None }; NUNION];
-        one[0] = Some(Member { chan: Arc::clone(new), flags });
+        one[0] = Some(Member { chan: Arc::clone(new), flags, serial: 0, names: names.clone() });
         return one;
     };
     let mut flags = flags;
     members.each_ref().map(|slot| {
-        let member = Member { chan: Arc::clone(slot.as_ref()?), flags };
+        let member =
+            Member { chan: Arc::clone(slot.as_ref()?), flags, serial: 0, names: names.clone() };
         flags &= !MCREATE;
         Some(member)
     })
@@ -1009,7 +1198,7 @@ mod tests {
         op: impl Fn() -> crate::Result<R>,
         unchanged: impl Fn() -> bool,
     ) -> usize {
-        for allocations in 0..32 {
+        for allocations in 0..64 {
             match crate::testalloc::with_allocations(allocations, &op) {
                 Ok(_) => return allocations,
                 Err(err) => assert_eq!(err, ERR_NOMEM),
@@ -1019,8 +1208,8 @@ mod tests {
         panic!("the operation always fails");
     }
 
-    /// A lookup, an open of a union, a create, a copy of the group and a boot
-    /// group fail when any of their allocations does, and leave nothing made,
+    /// A lookup, an open of a union, a create, a copy of the group, its binds and a
+    /// boot group fail when any of their allocations does, and leave nothing made,
     /// open or changed.
     #[test]
     fn running_out_of_memory_changes_nothing() {
@@ -1036,8 +1225,9 @@ mod tests {
 
         assert_eq!(at_every_failure(|| lookup(&ns, b"/env/v", true), || true), 3);
         assert_eq!(at_every_failure(|| lookup(&ns, b"/bin", true), || true), 4);
-        assert_eq!(at_every_failure(boot, || true), 26);
+        assert_eq!(at_every_failure(boot, || true), 38);
         assert_eq!(at_every_failure(|| ns.copy(), || true), 1);
+        assert_eq!(at_every_failure(|| ns.binds(), || true), 1);
 
         let unopened = || lookup(&ns, b"/bin", true).expect("bin walks");
         for allocations in 0..2 {
@@ -1078,5 +1268,153 @@ mod tests {
             let file = dev::open(file, OREAD).expect("it opens");
             assert_eq!(dev::read(&file, 0, &mut [0u8; 8]), Ok(5));
         }
+    }
+
+    /// The mount points of `ns` that the paths name, each with its members and whether files can be
+    /// created there.  A member is its device, instance and qid path.
+    fn unions(ns: &Nspace, paths: &[&[u8]]) -> Vec<Vec<(usize, u64, u64, bool)>> {
+        let union_at = |path: &&[u8]| {
+            let place = lookup(ns, path, false).expect("it is there");
+            ns.mounts.with(|table| {
+                let mount = table.iter().flatten().find(|mount| mount.is_on(&place));
+                let members = mount.iter().flat_map(|mount| mount.members.iter().flatten());
+                let of = |member: &Member| {
+                    let place = member.chan.place();
+                    (place.dev, place.instance, place.qid.path, member.flags & MCREATE != 0)
+                };
+                members.map(of).collect()
+            })
+        };
+        paths.iter().map(union_at).collect()
+    }
+
+    /// Do the binds of `ns` in a new name space, by nothing but their names.
+    fn made_again(ns: &Nspace) -> Nspace {
+        let again = Nspace::new();
+        for bind in ns.binds().expect("there is memory") {
+            let new = bind.union().unwrap_or(bind.chan().name());
+            let new = lookup(&again, new, true).expect("it is there");
+            let old = lookup(&again, bind.old(), false).expect("it is there");
+            let order = match bind.order {
+                Order::Replace => MREPL,
+                Order::Before => MBEFORE,
+                Order::After => MAFTER,
+            };
+            let flags = order | if bind.is_creator { MCREATE } else { 0 };
+            again.bind(&new, &old, flags).expect("there is room");
+        }
+        again
+    }
+
+    /// Binds of unions, also onto places that they have in them, are made again by their names.
+    #[test]
+    fn the_names_make_the_name_space_again() {
+        let _guard = with_process();
+        let old: [&[u8]; 3] = [b"/bin", b"/mnt", b"/tmp"];
+        let new: [&[u8]; 6] = [b"#e", b"#s", b"#c", b"/bin", b"/mnt", b"/tmp"];
+        let mut random = 1u64;
+        let mut below = |n: usize| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (random >> 33) as usize % n
+        };
+        let mut unions = 0;
+        for _ in 0..300 {
+            let ns = boot().expect("there is memory");
+            for _ in 0..below(9) {
+                let place = lookup(&ns, old[below(3)], false).expect("it is there");
+                let file = lookup(&ns, new[below(6)], true).expect("it is there");
+                let _ =
+                    ns.bind(&file, &place, [MBEFORE, MAFTER][below(2)] | [0, MCREATE][below(2)]);
+            }
+            unions += ns
+                .binds()
+                .expect("there is memory")
+                .iter()
+                .filter(|bind| bind.union().is_some())
+                .count();
+            assert_eq!(self::unions(&made_again(&ns), &old), self::unions(&ns, &old));
+        }
+        assert!(unions > 100);
+    }
+
+    /// A union that has lost what a copy of it was made of is no longer a way to make the copy,
+    /// and a bind goes by its own name, not by that of an earlier one.
+    #[test]
+    fn a_bind_has_its_own_names() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        let bind = |new: &[u8], old: &[u8], flags| {
+            let new = lookup(&ns, new, true).expect("it is there");
+            ns.bind(&new, &lookup(&ns, old, false).expect("it is there"), flags).expect("it binds");
+        };
+        bind(b"#e", b"/mnt", MAFTER);
+        bind(b"/mnt", b"/tmp", MREPL);
+        let names = || {
+            let binds = ns.binds().expect("there is memory");
+            let last = &binds[binds.len() - 2..];
+            last.iter()
+                .map(|bind| (bind.union().map(<[u8]>::to_vec), bind.old().to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let bound = |union: Option<&[u8]>, old: &[u8]| (union.map(<[u8]>::to_vec), old.to_vec());
+        assert_eq!(names(), [bound(None, b"/mnt"), bound(Some(b"/mnt"), b"/tmp")]);
+        ns.unmount(None, &lookup(&ns, b"/mnt", false).expect("it is there")).expect("it goes");
+        assert_eq!(names(), [bound(None, b"/tmp"), bound(None, b"/tmp")]);
+        assert_eq!(unions(&made_again(&ns), &[b"/tmp"]), unions(&ns, &[b"/tmp"]));
+
+        bind(b"#s", b"/bin", MREPL);
+        let place = lookup(&ns, b"/bin", false).expect("it is there");
+        let renamed = place.again(b"/other").expect("there is memory");
+        ns.bind(&lookup(&ns, b"#e", true).expect("it is there"), &renamed, MREPL)
+            .expect("it binds");
+        assert_eq!(names()[1], bound(None, b"/other"));
+    }
+
+    /// The binds that a name space gives make the same one, whatever binds and unmounts made it.
+    #[test]
+    fn the_binds_make_the_name_space_again() {
+        let _guard = with_process();
+        let old: [&[u8]; 4] = [b"/bin", b"/env", b"/mnt", b"/tmp"];
+        let new: [&[u8]; 7] = [b"#e", b"#s", b"#c", b"/bin", b"/env", b"/mnt", b"/tmp"];
+        let mut random = 1u64;
+        let mut below = |n: usize| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (random >> 33) as usize % n
+        };
+        let mut most = 0;
+        for _ in 0..300 {
+            let ns = boot().expect("there is memory");
+            for _ in 0..below(16) {
+                let place = lookup(&ns, old[below(4)], false).expect("it is there");
+                let file = lookup(&ns, new[below(7)], true).expect("it is there");
+                if below(5) == 0 {
+                    let one = (below(2) == 0).then_some(&*file);
+                    let _ = ns.unmount(one, &place);
+                } else {
+                    let flags = [MREPL, MBEFORE, MAFTER][below(3)] | [0, MCREATE][below(2)];
+                    let _ = ns.bind(&file, &place, flags);
+                }
+            }
+            let copy = ns.copy().expect("there is memory");
+            let again = Nspace::new();
+            for bind in copy.binds().expect("there is memory") {
+                let place = lookup(&again, bind.old(), false).expect("it is there");
+                let order = match bind.order {
+                    Order::Replace => MREPL,
+                    Order::Before => MBEFORE,
+                    Order::After => MAFTER,
+                };
+                let flags = order | if bind.is_creator { MCREATE } else { 0 };
+                let union =
+                    bind.union().map(|name| lookup(&again, name, true).expect("it is there"));
+                again
+                    .bind(union.as_ref().unwrap_or(&bind.chan), &place, flags)
+                    .expect("there is room");
+            }
+            let want = unions(&ns, &old);
+            most = most.max(want.iter().map(Vec::len).max().unwrap_or(0));
+            assert_eq!(unions(&again, &old), want);
+        }
+        assert!(most > 4);
     }
 }
