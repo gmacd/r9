@@ -253,11 +253,12 @@ fn check_a_removed_program() {
 
 /// Processes that read all that `/proc` has of all others, again and again, while those they read
 /// fork, exec and end.  What is read of a page while its process is asleep is what one process
-/// wrote, all of it, and a read fails only for a reason there is.
+/// wrote, all of it, and a read fails only for a reason there is.  The targets start only once
+/// every reader has found them asleep.
 pub fn stress() {
     let mut page = Box::new(Page([0; WORDS]));
     let at = &raw const *page as usize;
-    let Some((ready, readies)) = libr9::pipe() else {
+    let (Some((ready, readies)), Some((looked, looks))) = (libr9::pipe(), libr9::pipe()) else {
         libr9::exits("selftest: a pipe was not made")
     };
     let targets: [u64; TARGETS] = core::array::from_fn(|target| {
@@ -268,17 +269,21 @@ pub fn stress() {
             libr9::exits("")
         })
     });
-    for reader in 0..READERS {
+    for _ in 0..READERS {
         child(0, || {
             read_until_gone(&targets, at, || {
-                let is_told = reader >= TARGETS || libr9::write_all(readies, b"x");
-                expect(is_told, "a target was not told");
+                expect(libr9::write_all(looks, b"x"), "a reader did not tell that it has looked");
             });
             libr9::exits("")
         });
     }
+    for _ in 0..READERS {
+        expect(libr9::read(looked, &mut [0; 1]) == Some(1), "a reader has not looked");
+    }
+    expect(libr9::write_all(readies, &[0; TARGETS]), "the targets were not told");
     (0..READERS + TARGETS).for_each(|_| collect(""));
-    expect(libr9::close(ready) && libr9::close(readies), "a pipe was not closed");
+    let is_closed = [ready, readies, looked, looks].map(libr9::close);
+    expect(is_closed == [true; 4], "a pipe was not closed");
 }
 
 /// Have a child that writes the page, sleeps, and goes on as another program.

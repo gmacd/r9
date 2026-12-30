@@ -6,7 +6,8 @@
 //! what it takes to keep track of them; past that the tree is full.
 //!
 //! The server is a child, which answers one request at a time.  It ends when nothing is
-//! mounted from it and it is not posted, and the files with it.
+//! mounted from it, it is not posted, and nobody has a file of it open, as a program that was
+//! started from it has its own for as long as it runs.  The files end with it.
 //!
 //! A server that has ended leaves the file it was posted as in `/srv`, where a
 //! mount of it fails until somebody removes it.
