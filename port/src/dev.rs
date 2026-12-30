@@ -638,8 +638,10 @@ fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
     if needs & !allowed == 0 { Ok(()) } else { Err(ERR_PERM) }
 }
 
-/// Fail with [`ERR_PERM`] unless the running process may remove the file `qid`, now or at a close.
+/// Fail with [`ERR_PERM`] unless the running process may remove the file `qid`, now or at a
+/// close.  One that is gone gives the error of its device.
 fn check_remove(dev: &dyn Dev, qid: Qid) -> crate::Result<()> {
+    dev.perm(qid)?;
     let is_owner = match dev.owner(qid) {
         Owner::Caller | Owner::Server => true,
         Owner::Host => false,

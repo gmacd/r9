@@ -133,3 +133,18 @@ fn the_owner_is_named_once() {
     assert_eq!(become_user(user("bob")), Ok(()));
     reset_for_test();
 }
+
+/// A user can't take the last processes, which are the host's owner's.
+#[test]
+fn the_owner_finds_a_process() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [ann, host] = ["ann", "r9"].map(process);
+    switch_to(ann);
+    become_user(user("ann")).expect("the owner may");
+    let forks = || (0..NPROC).take_while(|_| rfork(RFPROC, 1).is_ok()).count();
+    assert_eq!(forks(), NPROC - NPROC_KEPT - 2);
+    switch_to(host);
+    assert_eq!(forks(), NPROC_KEPT);
+    reset_for_test();
+}

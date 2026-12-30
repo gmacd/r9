@@ -99,6 +99,10 @@ fn check_names(user: &File) {
     };
     let is_refused = |result: Result<(), Error>| result.is_err_and(|err| err == ERR_PERM);
     let open = |path| File::open(path, ORDWR).map(drop);
+    let posted = post("/srv/hosts", 0o666);
+    posted.unwrap_or_else(|err| libr9::fail("/srv/hosts", err));
+    as_user("ann", &|| expect(libr9::open_post("/srv/hosts").is_ok(), "ann trusts not the host"));
+    expect(libr9::path_remove("/srv/hosts").is_ok(), "the host's name stays");
     for (maker, other) in [("ann", "bob"), ("ann", "none"), ("none", "none"), ("none", "ann")] {
         as_user(maker, &make_names);
         as_user(other, &|| {
@@ -126,6 +130,14 @@ fn make_names() {
     let segment = File::create("#g/users", OREAD, libr9::DMDIR | 0o700);
     let ctl = segment.and_then(|_| File::open("#g/users/ctl", OWRITE));
     expect(ctl.and_then(|ctl| ctl.write(b"size 4096")).is_ok(), "a segment is not one's own");
+}
+
+/// Have another user post a pipe that nobody answers at `path`, open to all.
+pub fn squat(path: &str) {
+    in_child(OWN, || {
+        let user = File::open("/dev/user", ORDWR).and_then(|user| user.write(b"ann"));
+        expect(user.is_ok() && post(path, libr9::DMMOUNT | 0o666).is_ok(), "nobody squats");
+    });
 }
 
 /// Post an end of a new pipe at `path`, which then can't be posted at another name.

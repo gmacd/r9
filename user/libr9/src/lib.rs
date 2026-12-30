@@ -90,8 +90,8 @@ pub use dir::Dir;
 pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
-    File, TIME, file_number, finish_replace, open_post, path_bind, path_chdir, path_current,
-    path_mount, path_remove, path_replace, path_stat, path_unmount, path_wstat,
+    ERR_OTHERS_POST, File, TIME, file_number, finish_replace, open_post, path_bind, path_chdir,
+    path_current, path_mount, path_remove, path_replace, path_stat, path_unmount, path_wstat,
 };
 pub use input::{Input, each_input};
 pub use newfile::{NewFile, remove_unfinished, replace_file};

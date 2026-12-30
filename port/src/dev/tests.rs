@@ -208,6 +208,12 @@ fn what_is_made_belongs_to_its_maker() {
         assert_eq!(open(&ns, "#g/seg/ctl", ORDWR), None, "{maker}");
         assert_ne!(open(&ns, "/srv/post", ORDWR), Some(ERR_PERM), "{maker}");
 
+        if maker == "ann" {
+            let anns = run_as("ann");
+            assert_eq!(open(&anns, "#g/seg/ctl", ORDWR), None);
+            drop(namespace::create(&ns, b"/srv/other", OWRITE, 0o600).expect("it is made"));
+            assert_eq!(namespace::remove(&anns, b"/srv/other"), Ok(()));
+        }
         let others = run_as(other);
         for path in ["#g/seg/ctl", "/srv/post"] {
             assert_eq!(open(&others, path, OREAD), Some(ERR_PERM), "{maker} {other} {path}");
@@ -220,6 +226,58 @@ fn what_is_made_belongs_to_its_maker() {
             assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{maker} {path}");
         }
     }
+    reset_for_test();
+}
+
+/// The host's owner has the rights of the group and of all others on a user's file.
+#[test]
+fn the_hosts_owner_is_in_every_group() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let ns = run_as("ann");
+    let modes = [(0o600, false), (0o060, true), (0o006, true)];
+    for (perm, _) in modes {
+        let path = std::format!("/srv/{perm}");
+        drop(namespace::create(&ns, path.as_bytes(), OWRITE, perm).expect("it is made"));
+    }
+    drop(run_for_test("owner"));
+    for (perm, may) in modes {
+        let path = std::format!("/srv/{perm}");
+        let chan = namespace::lookup(&ns, path.as_bytes(), true).expect("it is there");
+        assert_eq!(open(Arc::clone(&chan), OREAD).err() != Some(ERR_PERM), may, "{perm:o}");
+        assert_eq!(remove(Arc::clone(&chan)), Ok(()));
+        let again = namespace::lookup(&ns, path.as_bytes(), true).err();
+        assert_eq!(again, Some(ERR_NOENT));
+    }
+    reset_for_test();
+}
+
+/// A name that is gone says so, and not that it is another's.
+#[test]
+fn a_name_that_is_gone_says_so() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let ns = run_as("ann");
+    drop(namespace::create(&ns, b"/srv/gone", OWRITE, 0o600).expect("it is made"));
+    let [one, other] =
+        [(); 2].map(|()| namespace::lookup(&ns, b"/srv/gone", true).expect("it is there"));
+    assert_eq!((remove(one), remove(other)), (Ok(()), Err(ERR_NOENT)));
+    reset_for_test();
+}
+
+/// Four pipes are left for the host's owner too.
+#[test]
+fn the_owner_finds_a_pipe() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    drop(run_as("ann"));
+    let pipes =
+        || core::iter::from_fn(|| crate::devpipe::make().ok()).collect::<std::vec::Vec<_>>();
+    let anns = pipes();
+    drop(run_for_test("owner"));
+    let owners = pipes();
+    assert_eq!((anns.len(), owners.len()), (crate::devpipe::NPIPES - 4, 4));
+    drop((anns, owners));
     reset_for_test();
 }
 

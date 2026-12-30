@@ -277,11 +277,11 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         }
     };
     let child = TABLE.with(|table| {
-        if table.procs[table.slot_of(me).expect("rfork: process has no slot")].must_wake() {
+        let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
+        if parent.must_wake() {
             return Err(crate::dev::ERR_INTERRUPTED);
         }
-        let user = table.procs[table.slot_of(me).expect("rfork: process has no slot")].user;
-        let kept = if user == table.owner { 0 } else { NPROC_KEPT };
+        let kept = if parent.user == table.owner { 0 } else { NPROC_KEPT };
         let Some(idx) = table.free_slot_in(NPROC - kept) else {
             return Err(ERR_NOPROCS);
         };

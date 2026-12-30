@@ -802,6 +802,22 @@ fn a_mount_refuses_other_versions() {
     assert_over(conn);
 }
 
+/// Two sessions are left for the host's owner, and a connection that found no place finds one of them.
+#[test]
+fn the_owner_finds_a_session() {
+    let _guard = setup();
+    drop(crate::proc::run_for_test("ann"));
+    let ann = crate::proc::User::new(b"ann").expect("a name");
+    crate::proc::become_user(ann).expect("the owner may");
+    let anns: Vec<_> = (0..NSESSION - 2).map(|_| mount(&connection())).collect();
+    let conn = connection();
+    assert_eq!(attach(&conn, "").err(), Some(ERR_FULL));
+    drop(crate::proc::run_for_test("owner"));
+    let owners = [mount(&conn), mount(&connection())];
+    assert_eq!(attach(&connection(), "").err(), Some(ERR_FULL));
+    drop((anns, owners));
+}
+
 /// Only a pipe that is open both ways carries a session, and no file of a mounted
 /// tree or another device, and there are [`NSESSION`] at once.
 #[test]

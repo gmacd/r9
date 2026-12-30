@@ -178,20 +178,20 @@ pub fn file_number(path: &str) -> Result<u64, Error> {
     number.ok_or_else(|| "not a number".into())
 }
 
-/// Open the server posted at `path` in `/srv`, unless its name was made by somebody who is neither the
-/// user of this process nor the host's owner, as they could serve anything there.  What `none` has
-/// posted is nobody's to trust, as any program can be that user.
+/// The error of [`open_post`] for a name that another user made.
+pub const ERR_OTHERS_POST: &str = "posted by another user";
+
+/// Open the server posted at `path` in `/srv`, unless its name was made by somebody who is neither
+/// the user of this process nor the host's owner, as they could serve anything there.  What `none`
+/// has posted is nobody's to trust, as any program can be that user.
 pub fn open_post(path: &str) -> Result<File, Error> {
     let before = path_stat(path)?;
-    let server = File::open(path, crate::ORDWR)?;
-    let is_same = path_stat(path)?.qid == before.qid;
     let is_owner = |file| Ok::<_, Error>(short_text(file)? == before.uid);
-    let is_trusted = is_same && before.uid != "none";
-    if is_trusted && (is_owner("/dev/hostowner")? || is_owner("/dev/user")?) {
-        Ok(server)
-    } else {
-        Err("posted by another user".into())
+    if before.uid == "none" || !is_owner("/dev/hostowner")? && !is_owner("/dev/user")? {
+        return Err(ERR_OTHERS_POST.into());
     }
+    let server = File::open(path, crate::ORDWR)?;
+    if path_stat(path)?.qid == before.qid { Ok(server) } else { Err(ERR_OTHERS_POST.into()) }
 }
 
 /// The text of the file at `path`, which is a name.

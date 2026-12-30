@@ -51,6 +51,7 @@ pub fn check(screen: &Screen) {
     let posts = libr9::path_bind("#s", "/srv", libr9::MREPL | libr9::MCREATE);
     expect(posts.is_ok(), "no /srv");
     let segments = names("#g");
+    super::users::squat("/srv/wsys");
     start();
     let stripes = hold("-r 20 60 200 120 -l stripes", "/boot/bin/screentest", &[], false);
     let bar = hold("-r 340 60 200 100 -l bar", "/boot/bin/fbflip", &["40"], false);

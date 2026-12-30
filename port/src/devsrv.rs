@@ -46,7 +46,7 @@ pub const NSRV: usize = 32;
 /// How many of them only the host's owner can make.
 const KEPT: usize = 4;
 
-/// The error string for making a file when there are [`NSRV`].
+/// The error string for making a file when there are [`NSRV`], or as many as the user may use.
 pub const ERR_FULL: &str = "too many posted files";
 
 /// The error string for a descriptor whose Chan has a name already.
@@ -243,13 +243,14 @@ impl Dev for Srv {
         let path = chan.qid().path;
         POSTS.with(|posts| {
             let holds = |post: &Post| post.chan.as_ref().is_some_and(|c| Arc::ptr_eq(c, &posted));
-            if posts.iter().flatten().any(holds) {
-                return Err(ERR_TWICE);
-            }
+            let is_posted = posts.iter().flatten().any(holds);
             let post = posts.iter_mut().flatten().find(|post| post.path == path);
             let post = post.ok_or(ERR_NOENT)?;
             if post.chan.is_some() {
                 return Err(ERR_POSTED);
+            }
+            if is_posted {
+                return Err(ERR_TWICE);
             }
             if post.is_for_mounts {
                 crate::devmnt::check_connection(&posted)?;
