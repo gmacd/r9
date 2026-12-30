@@ -47,7 +47,7 @@ if ! taskset -a -cp "$cpu" "$pid" >/dev/null; then
     echo "few-cpus-check: QEMU can't be bound to cpu $cpu" >&2
     exit 1
 fi
-echo "cd /tmp; for(i in 1 2 3 4 5) cat /rc/bin/* >>big; sed 700q big >lines; echo ma''de lines" >&3
+echo "mkdir /tmp/few; cd /tmp/few; for(i in 1 2 3 4 5) cat /rc/bin/* >>big; sed 700q big >lines; echo ma''de lines" >&3
 wait_for "made lines" 60
 echo "split -n1 -f w lines; ls | wc -l; rm w*; echo rem''oved" >&3
 wait_for "removed" 60
