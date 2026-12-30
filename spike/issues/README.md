@@ -77,7 +77,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | open |
 | S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | open, after M9-T18 |
-| S-69 | RP1's Ethernet may still receive into memory after a network boot | open, needs the board |
+| S-69 | RP1's Ethernet may still receive into memory after a network boot | done but for the board |
 | S-80 | `kill name \| rc` stops at the first process that has already ended | done |
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
