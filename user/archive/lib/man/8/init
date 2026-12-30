@@ -52,6 +52,24 @@ If shells keep ending at once, the next reads none.
 .I Halt
 is a function of the shell.
 It ends every process, and the servers of disks last, so that the machine can be switched off.
+.PP
+Before that all windows are deleted, so that programs there can save what they have, and the shell that halts does its
+.IR sigexit .
+They have 10 seconds.
+After 2 the console and a window name those that still run.
+Another
+.IR halt ,
+typed in that window, then ends the wait, and one that was typed before does so too.
+It can be typed at the console if the first shell has ended or halts itself.
+.PP
+Programs without a window are ended without a word, and so are those that a shell started with
+.BR & .
+.IR Acme (1)
+is waited for all the same.
+A
+.I sigexit
+should ask nothing at the console, as what is typed there may be taken for a
+.IR halt .
 .SH FILES
 .TP
 .B /boot

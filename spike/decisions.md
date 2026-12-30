@@ -629,6 +629,17 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - The windows' menu gets `Plumb`, and `acme` sends with button 3.
 - M21 starts after M20-T4.
 
+## 86. `halt` waits up to 10 s, for shells and for programs with a window
+
+2026-12-30, S-82 and S-68. The user decided: 10 s, a word after 2 s, a second `halt` ends the wait, and `acme` saves its text. How it is done:
+
+- `init` has the windows deleted by a process of its own, as a window system that hangs must not hold `init`. `wsys` has a new file, `groups`, with a process of the note group of each window.
+- The window of a shell that halts stays until its `sigexit` is done.
+- A second `halt` counts from the moment that the word was said. One that comes in the first 2 s ends the wait then, and so two at nearly the same time have as long as before.
+- The kernel's console isn't on the screen. So the word is in a window too, which takes the second `halt`. At the serial console the first shell takes it, or `init` when that shell is gone.
+- The server of a disk has its own 15 s after that.
+- `spike/halt-check.sh` tries all this, and is in the gate.
+
 ## 87. A post for mounts only
 
 2026-12-30, S-85 and the first part of M20-T4. A file in `/srv` that is made with `DMMOUNT` (0x10000000) in its permissions is only for mounts.

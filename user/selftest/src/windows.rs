@@ -223,34 +223,30 @@ const ENDING_MS: u64 = 50;
 
 /// When the server and the one that shows the frames are killed before either can end the
 /// others, the screen is free at once, and the mouse and the keyboard with their next event.
+/// Both are stopped first, so neither does anything after the other's end.  The keyboard's reader
+/// shows that nobody ended the group.  The mouse's may have ended by itself, as the mouse is put in
+/// the middle when `wsys` starts, and the server may have been stopped before it was told.
 fn check_both_killed() {
-    let open_ctl = |pid: &u64| {
-        let path = format!("/proc/{pid}/ctl");
-        File::open(&path, libr9::OWRITE).unwrap_or_else(|err| libr9::fail(&path, err))
-    };
     let is_free = |path: &str, mode| wait_until(|| File::open(path, mode).is_ok());
-    let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
-    let mut is_done = false;
-    while !is_done {
-        expect(libr9::nsec() < end, "one of the two always ended the others");
-        capture("/boot/bin/wsys", &[], b"").expect_ok("");
-        let ours = processes();
-        expect(ours.len() == PROCESSES, "wsys has too few processes");
-        for ctl in [0, 1].map(|which: usize| open_ctl(&ours[which])) {
-            let _ = ctl.write(b"kill");
+    capture("/boot/bin/wsys", &[], b"").expect_ok("");
+    let ours = processes();
+    expect(ours.len() == PROCESSES, "wsys has too few processes");
+    for message in [b"stop", b"kill"] {
+        for pid in &ours[..2] {
+            write_file(&format!("/proc/{pid}/ctl"), message);
         }
-        expect(wait_until(|| !processes().iter().any(|pid| ours[..2].contains(pid))), "a kill");
-        expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
-        expect(wait_until(|| !processes().contains(&ours[4])), "wsys sends notes yet");
-        libr9::sleep(ENDING_MS);
-        is_done = processes().starts_with(&ours[2..4]);
-        write_file("/dev/mousein", b"A 5 5 0");
-        write_file("/dev/mousein", b"A 6 6 0");
-        expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
-        write_file("/dev/kbdin", b"K\0");
-        expect(is_free("/dev/kbd", OREAD), "wsys has the keyboard after a key");
-        expect(wait_until(|| processes().is_empty()), "wsys goes on");
     }
+    expect(wait_until(|| !processes().iter().any(|pid| ours[..2].contains(pid))), "a kill");
+    expect(is_free("/dev/fb", libr9::OWRITE), "wsys has the screen after both were killed");
+    expect(wait_until(|| !processes().contains(&ours[4])), "wsys sends notes yet");
+    libr9::sleep(ENDING_MS);
+    expect(processes().contains(&ours[3]), "one of the two ended the others");
+    write_file("/dev/mousein", b"A 5 5 0");
+    write_file("/dev/mousein", b"A 6 6 0");
+    expect(is_free("/dev/mouse", OREAD), "wsys has the mouse after it moved");
+    write_file("/dev/kbdin", b"K\0");
+    expect(is_free("/dev/kbd", OREAD), "wsys has the keyboard after a key");
+    expect(wait_until(|| processes().is_empty()), "wsys goes on");
 }
 
 /// The keys go to the current window, and a click in another makes that the current one.
