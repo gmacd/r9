@@ -403,6 +403,8 @@ fn check_man() {
         "man: 1: no manual page\n",
         "no man",
     );
+    manual("-w cp MV 1").expect_error("/lib/man/1/cp\n", "man: 1: no manual page\n", "no man");
+    fails("man", &["./none"], &[("./none", NOT_FOUND)]);
     manual("-w 1 4 man ramfs").expect_ok("/lib/man/1/man\n/lib/man/4/ramfs\n");
     manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
     expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");

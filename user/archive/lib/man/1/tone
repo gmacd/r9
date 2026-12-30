@@ -10,9 +10,9 @@ tone \- play a tone
 ] ]
 .SH DESCRIPTION
 .I Tone
-plays a tone of 440 Hz for one second, or of the frequency and for the time given.
+plays a tone of 440 Hz for one second, or of the frequency and for that many whole seconds.
 .SH EXAMPLES
 .TP
-.L "tone 880 0.2"
+.L "tone 880 2"
 .SH SEE ALSO
 .IR sleep (1)

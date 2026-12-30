@@ -114,6 +114,33 @@ fn lines_that_are_not_filled() {
     assert_eq!(set(".EX\n.B a b\n.I c\n.EE"), "     a b\n     c\n");
 }
 
+/// A paragraph and a heading end what the requests before them have set.
+#[test]
+fn what_was_set_is_reset() {
+    assert_eq!(
+        set(".TP 9\na\nb\n.PP\nc\n.TP\nd\ne"),
+        "\n     a        b\n\n     c\n\n     d    e\n"
+    );
+    let distances = "a\n.PD 0\n.PP\nb\n.PD\n.PP\nc\n.PD 3\n.PP\nd";
+    assert_eq!(set(distances), "     a\n     b\n\n     c\n\n     d\n");
+    let open =
+        ".RS 3\n.TP 9\na\n.RS\n.PD 0\n.nf\nb\n.TP\n.SH C\nd\ne\n.PP\nf\n.TP\ng\nh\n.RE\n.PP\ni";
+    let expected = "\nC\n     d e\n\n     f\n\n     g    h\n\n     i\n";
+    assert!(set(open).ends_with(expected), "{}", set(open));
+    let inside = ".TP 9\na\nb\n.RS\nc\n.TP\nd\ne\n.RE\n.TP\nf\ng";
+    let expected =
+        "\n     a        b\n              c\n\n              d    e\n\n     f        g\n";
+    assert_eq!(set(inside), expected);
+    assert_eq!(set(".TP\n.PP\na b\n.TP\n.SH B\nc"), "\n     a b\n\nB\n     c\n");
+}
+
+#[test]
+fn what_only_the_setter_sees_is_not_printed() {
+    assert_eq!(set("a\\ b\\0c\\c d\n.L x\\c\n"), "     a b c d `x'\n");
+    assert_eq!(set(".nf\na  \nb\\c\nc"), "     a\n     bc\n");
+    assert_eq!(format("\n\n.sp\na", 30), "     a\n");
+}
+
 #[test]
 fn the_head() {
     assert_eq!(format(".TH A 2 more\nb", 20), "A(2)    more    A(2)\n     b\n");
@@ -215,6 +242,12 @@ fn faults(section: &str, title: &str, text: &str, all: &BTreeSet<(String, String
     for (number, line) in text.lines().enumerate() {
         if !setter.line(line) || line.is_empty() || line.ends_with(' ') || !line.is_ascii() {
             faults.push(format!("line {}: {line}", number + 1));
+        }
+        let too_many = [(".LR ", 2), (".RL ", 3)].iter().any(|(request, most)| {
+            line.strip_prefix(request).is_some_and(|rest| arguments(rest).len() > *most)
+        });
+        if too_many {
+            faults.push(format!("line {}: too many words: {line}", number + 1));
         }
         let words = line.strip_prefix(".IR ").map(arguments).unwrap_or_default();
         let place = words.get(1).and_then(|word| word.strip_prefix('(')?.split_once(')'));

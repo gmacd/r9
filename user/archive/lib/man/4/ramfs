@@ -6,15 +6,15 @@ ramfs \- files in memory
 [
 .BI -m " megabytes"
 ] [
-.BI -s " name"
-] [
 .I directory
+|
+.BI -s " name"
 ]
 .SH DESCRIPTION
 .I Ramfs
 serves files that are kept in memory, none at first, and mounts them on the directory, or on
 .BR /tmp .
-It ends when that is done, while a process goes on serving until nobody has the files mounted.
+It ends when that is done, while a process goes on serving for as long as the files are mounted or posted somewhere.
 Then they are gone.
 .TP
 .BI -m " megabytes"

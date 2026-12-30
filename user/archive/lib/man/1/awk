@@ -33,9 +33,21 @@ is a tab.
 .TP
 .BI -v " var=value"
 Set a variable before the start.
+The shell wants quotes here, as in
+.LR "-v 'x=3'" .
+.TP
+.BI -f " file"
+The program is in this file, or in several one after another;
+.L -
+is the standard input.
 .TP
 .B -safe
 Allow no commands, and no files but the operands.
+.PP
+.BI -mf " n"
+and
+.BI -mr " n"
+do nothing.
 .SS Program
 A program is lines of
 .IP
@@ -226,10 +238,11 @@ It gives 1, 0 at the end and -1 for an error
 .PD
 .SH EXAMPLES
 .TP
-.L "awk '{ print $2, $1 }' file"
+.L "ls -l | awk '{ print $6, $NF }'"
+The sizes of files, and their names.
 .TP
-.L "awk '{ s += $1 } END { print s/NR }' file"
-The mean of a column.
+.L "awk 'length > n { n = length } END { print n }' file"
+How long the longest line is.
 .TP
 .L "awk -F: '{ n[$4]++ } END { for(g in n) print g, n[g] }' users"
 How often each word is in the fourth field.

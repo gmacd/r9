@@ -1,6 +1,6 @@
 .TH RC 1
 .SH NAME
-rc, cd, eval, exec, exit, flag, rfork, shift, wait, whatis, ., ~ \- the shell
+rc, builtin, cd, eval, exec, exit, flag, rfork, shift, wait, whatis, ., ~ \- the shell
 .SH SYNOPSIS
 .B rc
 [
@@ -41,6 +41,8 @@ for one and
 .L [a-z]
 for one of these.
 A
+.L =
+in an argument needs quotes, and a
 .L #
 starts a comment.
 .SS Variables
@@ -230,10 +232,10 @@ doesn't.
 .TP
 .B -l
 Run
-.B /rc/lib/profile
-and
 .B $home/lib/profile
-first.
+first, or
+.B /rc/lib/profile
+if that isn't there.
 .TP
 .B -s
 Print each status that isn't empty.
@@ -254,7 +256,10 @@ fn ll { ls -l $* }
 .EE
 .SH FILES
 .TP
+.B $home/lib/profile
+.TP
 .B /rc/lib/profile
+What a login shell runs first.
 .TP
 .B /rc/bin/*
 Scripts for all.

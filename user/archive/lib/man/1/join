@@ -35,6 +35,13 @@ The join field of the first file is the one with this number, and not the first.
 .BI -2 " m"
 The same for the second file.
 .TP
+.BI -j " m"
+The same for both, or with
+.B -j1
+and
+.B -j2
+for one.
+.TP
 .BI -a " n"
 Print the lines of file 1 or 2 that have no pair too.
 .TP

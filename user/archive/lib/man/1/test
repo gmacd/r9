@@ -10,7 +10,12 @@ ends with an empty status if the expression is true, and with
 .L false
 if it isn't.
 It is for the conditions of
-.IR rc (1).
+.IR rc (1),
+where
+.LR = ,
+.L !=
+and parentheses need quotes, as in
+.LR "test $x '=' yes" .
 .TF "a -older time"
 .TP
 .BI -e " file"
@@ -84,7 +89,7 @@ both are;
 one of them
 .TP
 .BI ( " e " )
-to put them together, in quotes for the shell
+to put them together
 .PD
 .SH EXAMPLES
 .TP
