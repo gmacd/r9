@@ -230,7 +230,7 @@ fn many_arguments_need_no_more_of_the_heap() {
         let many = vec![&b""[..]; most + 1];
         let long_and_more = [&long[..], b"x"];
         let cases = [&many[..most], &[&long[1..], b"x"], &many[..1]];
-        for args in &cases[if cfg!(miri) { 1 } else { 0 }..] {
+        for args in if cfg!(miri) { &cases[1..2] } else { &cases[..] } {
             let loaded = without_allocation(4, || load_image(&image, None, args));
             let loaded = loaded.expect("the same four allocations");
             let aspace = test_aspace_number(loaded.aspace);
@@ -245,6 +245,14 @@ fn many_arguments_need_no_more_of_the_heap() {
             }
             assert_eq!(loaded.args.as_bytes(), Args::join(args).as_bytes());
             taken(loaded);
+        }
+        for shift in 0..if cfg!(miri) { 0 } else { 11 } {
+            let text = "x".repeat(shift) + &"a\u{e9}\u{20ac}\u{1f600}b".repeat(20);
+            for args in [&[text.as_bytes(), b"yz"][..], &[b"n", text.as_bytes(), b"yz"]] {
+                let loaded = load_image(&image, None, args).expect("it loads");
+                assert_eq!(loaded.args.as_bytes(), Args::join(args).as_bytes(), "{shift}");
+                taken(loaded);
+            }
         }
         for args in [&many[..], &long_and_more] {
             assert_eq!(load_image(&image, None, args).err(), Some(ERR_MANYARGS));

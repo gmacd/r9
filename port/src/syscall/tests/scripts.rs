@@ -192,8 +192,8 @@ fn the_limit_is_for_all_the_arguments() {
             exec_pairs(page, b"/bin/f1", at, MANY as u64 + 1)
         };
         let usage = testspace::usage();
-        for len in [last + 1, ARGS_MAX, usize::MAX] {
-            failed_with(exec(len).expect_err("it is refused"), ERR_MANYARGS);
+        for len in &[last + 1, ARGS_MAX, usize::MAX][..if cfg!(miri) { 1 } else { 3 }] {
+            failed_with(exec(*len).expect_err("it is refused"), ERR_MANYARGS);
             assert_eq!(testspace::usage(), usage);
         }
         let entered = exec(last).expect("it is entered");

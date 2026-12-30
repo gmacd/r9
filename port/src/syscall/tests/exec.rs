@@ -158,16 +158,21 @@ fn bad_arguments_leave_nothing() {
         for count in [(ARGS_MAX / PAIR_LEN) as u64 + 1, u64::MAX / 16 + 2, u64::MAX] {
             failed_with(exec_pairs(page, b"/none", 0, count).expect_err("many"), ERR_MANYARGS);
         }
+        let most = exec_pairs(page, b"/none", 0, (ARGS_MAX / PAIR_LEN) as u64);
+        failed_with(most.expect_err("no file"), "file does not exist");
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
         serve(conn, program(UZERO, 0, &PARTS), usize::MAX);
         let (at, end) = (page.as_ptr() as u64, page.as_ptr() as u64 + page.len() as u64);
         let usage = (testspace::usage(), live(conn));
-        for (pairs, count) in [(end - 16, 2), (end, 1), (0, 1), (u64::MAX - 15, 2)] {
+        let few = if cfg!(miri) { 1 } else { 4 };
+        let bad = [(end - 16, 2), (end, 1), (0, 1), (u64::MAX - 15, 2)];
+        for &(pairs, count) in &bad[..few] {
             let called = exec_pairs(page, b"/bin/f1", pairs, count);
             failed_with(called.expect_err("bad pairs"), ERR_BADADDR);
             assert_eq!((testspace::usage(), live(conn)), usage);
         }
-        for (addr, len) in [(end - 1, 2u64), (0, 1), (u64::MAX, 2), (end - 9000, 9001)] {
+        let bad = [(end - 1, 2u64), (0, 1), (u64::MAX, 2), (end - 9000, 9001)];
+        for &(addr, len) in &bad[..few] {
             page[PAIRS..PAIRS + 8].copy_from_slice(&addr.to_le_bytes());
             page[PAIRS + 8..PAIRS + 16].copy_from_slice(&len.to_le_bytes());
             let called = exec_pairs(page, b"/bin/f1", at + PAIRS as u64, 1);
@@ -184,7 +189,7 @@ fn bad_arguments_leave_nothing() {
 #[test]
 fn arguments_that_change_meanwhile_are_whole() {
     let (mut olds, mut news) = (0, 0);
-    for after in (0..).step_by(if cfg!(miri) { 40 } else { 1 }) {
+    for after in (0..).step_by(if cfg!(miri) { 150 } else { 1 }) {
         let mut is_over = false;
         in_a_process(|page, conn| {
             assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);

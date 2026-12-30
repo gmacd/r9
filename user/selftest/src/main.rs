@@ -121,11 +121,13 @@ const EXEC_CHILDREN: usize = 4;
 const EXEC_ROUNDS: usize = 2;
 
 /// The failing execs each child of the concurrent exec check makes before
-/// the one that succeeds, and the empty arguments each carries.  One exec is
-/// shorter than a tick; this many, with the most arguments the kernel takes,
-/// make the children cut into each other's inside the call.
+/// the one that succeeds: those of a file that is no program, and those that
+/// have three arguments of [`EXEC_LONG`] bytes, one more than fit.  One exec is
+/// shorter than a tick; this many make the children cut into each other's
+/// inside the call, the second kind also while arguments are copied.
 const EXEC_FAILS: usize = 500;
-const EXEC_FAIL_ARGS: usize = 63;
+const EXEC_LONG_FAILS: usize = 20;
+const EXEC_LONG: usize = 200 * 1024;
 
 /// How long after the first fork the children of the concurrent exec check
 /// all exec, in milliseconds: time enough to fork them all.
@@ -1223,11 +1225,12 @@ fn check_boot_exec_echo() {
 }
 
 /// Children that exec at the same time: in each round four children sleep
-/// until one moment, make [`EXEC_FAILS`] execs of a file that is no program,
+/// until one moment, make [`EXEC_FAILS`] and [`EXEC_LONG_FAILS`] execs that fail,
 /// and then each exec `/boot/bin/echo` with `-n`, which prints nothing.  They
 /// load side by side, each with a new address space beside its own, and each
 /// must exit with an empty message.
 fn check_concurrent_execs() {
+    let long = "x".repeat(EXEC_LONG);
     for _ in 0..EXEC_ROUNDS {
         let start = libr9::nsec() + EXEC_START_MS * NS_PER_MS;
         for _ in 0..EXEC_CHILDREN {
@@ -1236,7 +1239,10 @@ fn check_concurrent_execs() {
                     let wait = (start - libr9::nsec()) / NS_PER_MS;
                     libr9::sleep(wait.max(0) as u64);
                     for _ in 0..EXEC_FAILS {
-                        libr9::exec("/boot/lib/motd", &[""; EXEC_FAIL_ARGS]);
+                        libr9::exec("/boot/lib/motd", &[]);
+                    }
+                    for _ in 0..EXEC_LONG_FAILS {
+                        libr9::exec("/boot/bin/echo", &[long.as_str(); 3]);
                     }
                     libr9::exec("/boot/bin/echo", &["-n"]);
                     libr9::exits("concurrent exec failed")

@@ -121,7 +121,7 @@ impl Loaded {
     }
 }
 
-/// A file that holds a program, which [`load_image`] reads a piece at a time.
+/// A file that holds a program, which [`load_program`] reads a piece at a time.
 pub trait Image {
     /// Read up to `buf.len()` bytes of the file at `offset` into `buf` and
     /// return the number read, which may be fewer; zero is the end of the
@@ -233,7 +233,7 @@ pub fn load_image(
     load_program(image, edition, &Arguments { first: args, pairs: 0, count: 0 })
 }
 
-/// Fill the new space `aspace` as [`load_image`] says, and return the hold on its text, which
+/// Fill the new space `aspace` as [`load_program`] says, and return the hold on its text, which
 /// is mapped last, and what [`place_args`] gives.  After a failure `aspace` maps no text.
 fn fill(
     aspace: AddrSpace,
@@ -289,6 +289,9 @@ struct Placed {
 
 /// How many pairs [`place_args`] reads at once.
 const PAIRS_AT_ONCE: usize = 128;
+
+/// Most of the buffer is for the text.
+const _: () = assert!(PAIRS_AT_ONCE * PAIR_LEN <= IOUNIT / 2);
 
 /// Place `args` in the new stack of `aspace`: the array of (pointer, length) pairs at the top, and
 /// the bytes of each argument below those of the one before.  The stack pointer is below them
