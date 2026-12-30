@@ -266,7 +266,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 - Three have a meaning: the host's owner, whatever they are called; `none`; and `adm`, who owns `/adm`. The owner can't be called `none` or `adm`.
 - `none` never counts as an owner. A file of `none` is open to what its mode gives to others, and no more.
 - The kernel knows no groups. For its own files the host's owner has the group's rights, as in Plan 9.
-- **One rule for kernel and servers**, that of `intro(5)`: who fits several sets of bits may do what any of them allows. That is different from the table above, which follows Unix.
+- **One rule for kernel and servers**, that of `intro(5)`: who fits several sets of bits may do what any of them allows, and the owner has the group's bits also without being in the group. That is different from the table above, which follows Unix.
 
 ### 7.3 The kernel
 
