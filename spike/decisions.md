@@ -282,12 +282,15 @@ under the mouse. With that rule alone a click let go just after, or a button hel
 - It also has to be let go 200 ms after the items came or later. That still does something: a hand that is on its way
   as it clicks gets to another item, or lets go on it, before anybody could read that.
 - A press that begins in those 200 ms chooses nothing, however long it is held: it is the second one of a double click. The menu stays then.
-- A click that begins later counts at once, without a move.
+- A click that begins later counts at once, but with the mouse still where it lay when the items came (less than 8 pixels away) only on the
+  middle item. A double click can be slower than 200 ms, and near an edge of the screen the menu is pushed away from there, so that the mouse lies on Send,
+  Cut or Delete. Elsewhere it lies on the middle one, which the scripts choose with care: Scroll, or Resize, Move and Hide. On any other item such a click chooses nothing and the menu
+  stays; a move of 8 pixels, also within the item, is enough. Added with M9-T19, after its review.
 
 The numbers are `SEEN_MS` and `MOVED` in `lib/menu`. As literally designed both would be 0, and no other item be asked for.
 
-The order is New, Delete, Move, Hide and the hidden windows, so that Delete is not in the middle, where a late second click would be: that is Move with 4 or 5 items and Hide with 6 or 7.
-With T18 it is New, Delete, Resize, Move, Hide. Near the top and the bottom of the screen the menu is pushed away from there, and another item is under the mouse.
+The order is New, Delete, Resize, Move, Hide and the hidden windows, so that Delete is not in the middle: that is Resize with 5 items, Move with 6 or 7 and Hide with 8 or 9.
+Of an even number the lower one of the two in the middle counts, where the mouse is; the upper one, a pixel higher, chooses nothing without a move.
 
 ## 48. `menu` makes its window itself, and its errors go where the script's do
 
