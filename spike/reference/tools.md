@@ -1,0 +1,123 @@
+# Everyday tools: what the manual pages say
+
+For M19. From section 1 of the Plan 9 4th edition manual, fetched from `9p.io/magic/man2html/1/<name>` on 2026-12-30, and from the same
+pages of 9front, `sys/man/1/<name>` in the clone that PROCESS.md names, all paraphrased. Where they differ it is said. Where both are silent, the ruling
+is r9's and is marked **r9**. For a few facts that no page gives, such as a column's width, 9front's `tail.c`, `tr.c`, `du.c`, `xd.c`, `strings.c`, `sum.c`,
+`dd.c`, `comm.c`, `join.c` and `split.c` in `sys/src/cmd` were read on the same day, before anything was written. They are marked **9f**. No code is taken from them.
+
+An error is printed and is the exit status as for r9's other commands.
+
+## tail
+
+`tail [+-number[lbc][rf]] [file]`, `tail [-fr] [-n nlines] [-c nbytes] [file]`: copies the file, or standard input, from a place on.
+
+- `+number` is from the beginning, `-number` from the end. `l` lines, `b` 1024-byte blocks, `c` bytes. Default `-10l`.
+- Lines from the beginning count from 1, blocks and bytes from 0. `+0f` prints all and goes on watching.
+- `r`: the lines from the end in reverse order. `f`: at the end, watch and print what is added.
+- In the second form the numbers have the sign.
+- It knows nothing of UTF.
+- **9f** `r` with no number is all lines. `r` can't go with bytes, `f` or a place from the beginning. A file that gets shorter is
+  read from its start again. A pipe is not watched past its end.
+- **r9** A last line without a newline is a line. It gets a newline with `r` only. Two numbers are a usage error.
+  It looks once a second.
+
+## tr
+
+`tr [-cds] [string1 [string2]]`: copies standard input. A character of `string1` becomes the one in the same place in `string2`, whose last
+character is repeated when it is the shorter.
+
+- `-c` `string1` is all characters not in it, in order. `-d` deletes those in `string1`. `-s` of a run of one output character that
+  is in `string2` leaves one.
+- `-x` that isn't first is the range from the successor of the character before up to `x`, and may be empty. `\` and 1 to 3 octal digits, or
+  `\x` and 1 to 6 hexadecimal digits (4 in 9front), are a character's number. `\` and another character is that character.
+- **9f** `-d` takes one string, `-ds` two, and all else two.
+- **r9** For a character that is twice in `string1` the first counts. A `string2` with nothing in it is a usage error where something is to
+  become one of its characters, and so is a number that is no character. A byte that is no part of a rune is as U+FFFD for the strings, and is copied as it
+  is if it isn't changed. A `-` at the end is itself.
+
+## du
+
+`du [-aefhnqstu] [-b size] [-p SI-prefix] [file ...]`: the Kbytes of each file, and of all in a directory, the current one by default. A directory has
+the sum of what is in it. Sizes are rounded up to 1024 bytes, or to `-b size`, which may end with `k`.
+
+- Prints a line for each directory in it and for each operand. `-a` for each file too, `-s` only for the operands.
+- `-f` no warnings. `-n` bytes, and sets `-a`. `-t` the time of last change, `-tu` of last access, `-q` the qid's path, instead of the size.
+- `-e` as `%g`. `-h` below 1024 with a prefix of 1024s. `-p` in units of the prefix, in upper or lower case; the empty one is 1.
+- **9f** A line is the number, a tab and the name. The names under an operand have it before them. `-n` doesn't round. A qid's path is
+  16 hexadecimal digits. `%g` has 6 digits. With `-t`, `-q` and `-h` the unit is 1. A directory that was already seen is passed over. (`-r` of 9front is left out.)
+- **r9** `-u` alone is as `-tu`. The prefixes are `k M G T P E`.
+
+## xd
+
+`xd [option ...] [-format ...] [file ...]`: dumps in groups of 16 bytes, a line for each format, after the address, which later lines of the group
+have padded with blanks and not zeros. A format is a size, `1 b`, `2 w`, `4 l` or `8 v`, big-endian, and a style, `o x d`. `4x` if none is given.
+
+- `-c` as `1x`, with ASCII characters and C's escapes where possible. `-R` the same with runes. `-a` and a style: that of the addresses.
+- `-u` writes after each group. `-r` prints a run of equal groups as the first and a line `*`.
+- `-s`: 9front has little-endian units. Plan 9 reverses the bytes in each group of 4. **r9** as 9front: for `4` they are the same.
+- **9f** The address has 7 places, and a space after it. A unit has a space before it and zeros up to the width of its largest value; a character has 3
+  places. The escapes are `\t \r \n \b`. A last group that is short is filled with zeros to a whole unit. At the end is a line with the length. With several files
+  each has its name before it.
+- **r9** `-R` has the rune in the place of its first byte and blanks in the others. A rune that two groups share is shown as bytes. There is no
+  space after the last address. Size or style may be missing, and is 4 or `x`.
+
+## strings
+
+`strings [-m min] [file ...]`: the runs of `min`, 6 by default, or more characters that can be printed: U+0020 to U+007E, and from U+00A0 on (to
+U+FFFF in Plan 9's page, all in 9front's). Prints the offset in decimal and the text. After 70 characters the line ends with three dots, and the next has the offset where it goes on.
+
+- **9f** The offset has 8 places, then a colon and a space. With several files each has its name and a colon before it.
+
+## sum
+
+`sum [-5r] [file ...]`: a 32-bit checksum in hexadecimal that depends on the length too, the number of bytes, and the name.
+
+- `-r` System V's `sum -r`, with the length in blocks of 1024. `-5` System V's default, in blocks of 512.
+- **9f** The default is the CRC with the reflected polynomial `edb88320`, that starts at 0 and has no last complement, of the bytes and then of the
+  length's low 4 bytes, highest first, each xored with `cc 55 cc 55`. It has 8 digits, a space and the length in 6 places. The others have 5
+  digits and the blocks in 6 places. Then a space and the name.
+- `-r`: 16 bits, rotated right by one before each byte is added. `-5`: the sum of the bytes, with its high 16 bits added to the low, twice.
+- `md5sum` and `sha1sum` are on the page too, and not in this task.
+
+## dd
+
+`dd [-option value] ...`: copies standard input to standard output, by blocks.
+
+- `-if f`, `-of f`; `-ibs n`, `-obs n` 512 by default; `-bs n` both, and then blocks are written as they were read if there is no conversion.
+- `-skip n` reads n blocks and drops them. `-iseek n`, `-iseekb n` seek forward n blocks or bytes of the input, `-oseek n`, `-oseekb n` from the start of the
+  output. `-count n` only n input blocks. `-files n` joins n inputs. `-trunc 0` leaves the output's length. `-quiet 1` no summary.
+- `-conv` with a list of `block unblock lcase ucase swab noerror sync ascii ebcdic ibm`. `block` makes lines into blocks of `-cbs n`, filled
+  with blanks; `unblock` takes the blanks off again and adds a newline; without `cbs` they do nothing. `sync` fills each input block. `noerror` goes on after an error.
+- A number may end with `k`, `b` (512) or, in 9front, `m`, and `x` multiplies.
+- **9f** The summary is `2+1 records in`, `records out`, and `truncated records` if `block` cut any, on descriptor 2.
+- **r9** `ascii`, `ebcdic` and `ibm` are refused (decision 81). `-count 0` copies nothing. A read that failed with `noerror` is an empty block, or one of zeros with
+  `sync`, and the input goes on behind it. A last line or block that is short is finished as the others.
+
+## comm
+
+`comm [-123] file1 file2`: of two files in order, three columns: lines only in the first, only in the second, and in both. A flag leaves its column out.
+`-` is standard input. A column has a tab before it for each that is printed left of it. The order is by bytes.
+
+## join
+
+`join [options] file1 file2`: a line for each pair of lines whose join fields, the first by default, are the same: that field, the rest of the first line, the rest of
+the second. Both files are in order by that field. `-` is standard input.
+
+- Fields are separated by spaces and tabs, several as one and none at the start; the output has a space. With `-t c` each `c` counts, and the output has it too.
+- `-a n` has also the lines of file n without a pair, `-v n` only those. `-e s` is for an empty output field. `-1 m`, `-2 m`: the field of each file; `-j1 m`,
+  `-j2 m` the same.
+- `-o list`: the output's fields, `0` for the join field or `n.m`, with commas between, or as separate arguments.
+- **9f** `-j m` is for both.
+- **r9** Lines of the second file with one join field are kept in memory, so neither has to be a file that can be read again. A field
+  that a line doesn't have is empty.
+
+## split
+
+`split [option ...] [file]`: pieces of 1000 lines in `xaa`, `xab` to `xzz`.
+
+- `-n n` or `-l n` lines. `-e expression` starts a piece at each line that matches, and there may be several; if there is a subexpression in parentheses
+  the piece has the name that it matched. `-f stem` instead of `x`. `-s suffix` is added to names from `-e`. `-x` leaves the matching line out. `-i` ignores case, and
+  has the names, but for the suffix, in lower case.
+- **9f** The suffix is only for names from a subexpression, which have no stem. What comes before the first match goes to the first of `xaa` and on. After `xzz` the
+  rest goes to the last file, and `split` says so.
+- **r9** An empty file makes no piece. A name that comes twice is the later piece's.

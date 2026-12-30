@@ -403,3 +403,7 @@ call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),
 as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails ends only its subshell.
+
+## 81. `dd` has no EBCDIC
+
+2026-12-30, M19-T1. `-conv ascii`, `ebcdic` and `ibm` are refused by name. They need three tables of 256 codes for tapes that nobody will read here.
