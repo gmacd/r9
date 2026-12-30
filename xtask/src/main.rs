@@ -1390,7 +1390,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 25] = [
+const TESTED: [&str; 26] = [
     "port",
     "ninep",
     "heap",
@@ -1409,6 +1409,7 @@ const TESTED: [&str; 25] = [
     "acme",
     "rc",
     "tools",
+    "awk",
     "diskfs",
     "disktable",
     "fileserver",
@@ -1512,6 +1513,7 @@ impl TestStep {
         runs.push((strings(&["--package", "acme"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
         runs.push((strings(&["--package", "tools"]), vec![]));
+        runs.push((strings(&["--package", "awk"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));

@@ -31,7 +31,7 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 
 - A number is decimal with fraction and exponent. `.5`, `1.` and `1e3` are numbers; in `1e` the `e` is a name.
 - Strings have `\" \\ \/ \n \t \r \f \b \v \a`, one to three octal digits, `\x` with hexadecimal digits. Another character after `\` stands for itself. A string ends on its line.
-  **r9** `\x` takes at most 6 digits and gives that rune, an octal number a byte. `\` with a newline is nothing.
+  **r9** `\x` takes at most 6 digits and gives that character, an octal number a byte. `\` with a newline is nothing.
 - `/` starts an expression where an operand is expected, and divides otherwise. In it `\/` is `/`. It ends on its line.
 - `^` and `**` are the power, `^=` and `**=` its assignment.
 - A `(` right after a name makes it a call of a function that the program defines. Built-in functions may have a blank there.
@@ -55,13 +55,14 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 - In `print` and `printf` without parentheses `>` is where the output goes. **src** What follows `>`, `>>`, `|` and `getline <` goes up to `+ -`, but isn't a concatenation.
   **src** In such a list there are no comparisons at all; **r9** has them, but for `>`, and has no `cmd | getline` there.
 - An expression in `/ /` alone is a match with `$0`. As an operand of `~`, and as an argument of `match`, `split`, `sub` and `gsub`, it is the expression.
+  **src** Right behind `~` it is all of the right side, so `$1 ~ /a/ $2` is a concatenation.
 - **src** An assignment does its right side first, then the subscripts at its left.
 
 ## Values
 
 - A value is a number, a string, or both. Both are: a variable nobody has set, which is 0 and the empty string; and what comes from outside and looks like a number: fields, `$0`,
   elements by `split`, `ARGV`, `ENVIRON`, assignments on the command line, and in **r9** variables set by `getline`.
-- It looks like a number if it is one with blanks before and after. **r9** Only decimal numbers count, neither `inf` nor `nan`.
+- It looks like a number if it is one with blanks before and after. **r9** Only decimal numbers count, neither `inf` nor `nan`, and none that is too large to be one.
 - Two values are compared as numbers if both are numbers or both, or else as strings, by their bytes.
 - A condition is false for the number 0 and for the empty string. What is both goes by the number, so a field `0` is false and the string `"0"` true.
 - A string in arithmetic is the number it starts with, or 0. A number as a string is `%.30g` if it is whole, and else as `CONVFMT` says. **src** `print` uses `CONVFMT` too;
@@ -117,7 +118,7 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 
 ## Expressions of regexp(6)
 
-- As in our `lib/regexp`. **src** `.` is as in `regexp(6)`, and also these work: `\t \n \f \r \b`, octal and `\x` numbers, which are then literal characters, `()` for nothing, and in a class `-` at its start or end without a `\`.
+- As in our `lib/regexp`, so without `{n}` and `[:name:]`. **src** `.` is as in `regexp(6)`, and also these work: `\t \n \f \r \b`, octal and `\x` numbers, which are then literal characters (**r9** an octal number is that of a character here, not a byte), `()` for nothing, and in a class `-` at its start or end without a `\`.
 - **r9** `^` and `$` match only at the ends of the whole string, and `.` and a negated class match a newline too, since a record or string may have several lines. If `lib/regexp` lacks that, it gets an option.
   Without it `^` in paragraph mode would match in the middle.
 - **r9** An empty expression, also as an alternative, matches the empty string: `$0 ~ s` is true for an empty `s`.

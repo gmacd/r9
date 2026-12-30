@@ -25,6 +25,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "awk"
+version = "0.1.0"
+dependencies = [
+ "cformat",
+ "regexp",
+]
+
+[[package]]
+name = "awk-cmd"
+version = "0.1.0"
+dependencies = [
+ "awk",
+ "libr9",
+]
+
+[[package]]
 name = "basename"
 version = "0.1.0"
 dependencies = [

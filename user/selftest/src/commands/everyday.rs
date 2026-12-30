@@ -13,6 +13,7 @@ pub fn check() {
     check_pairs();
     check_chmod();
     check_diff();
+    check_awk();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -325,4 +326,58 @@ fn check_diff() {
     misused("diff", "[-abcefmnruw] file1 ... file2", &[&[], &["a"], &["-q", "a", "b"]]);
     leave("/tmp/diff");
     libr9::println!("diff: ok");
+}
+
+/// `awk` with operands and options, its mathematics, its own files, commands in both directions, and
+/// what it says when something is wrong.
+fn check_awk() {
+    enter("/tmp/awk");
+    make_file("few", b"a 1\nb 2\nc 3\n", 0o644);
+    make_file("sum", b"{ n += $2 }\n", 0o644);
+    make_file("last", b"END { print n, x\n print 1 / y }\n", 0o644);
+    makes("awk", &["$2 > 1 { print NR, $1 }", "few"], b"", "2 b\n3 c\n");
+    makes("awk", &["-F:", "-v", "x=\\t", "{ print x $2 }"], b"a:b\n", "\tb\n");
+    makes("awk", &["-Ft", "{ print $2 }", "-", "few"], b"a b\tc\n", "c\n\n\n\n");
+    makes("awk", &["-f", "sum", "-f", "last", "few", "x=end", "y=2"], b"", "6 end\n0.5\n");
+    let numbers = "BEGIN { printf \"%.4f %.4f %.4f %.4f %.4f %.4f %g\", sin(1), cos(1), exp(1), \
+                   log(2), sqrt(2), atan2(1, 2), 2 ^ 0.5 }";
+    makes("awk", &[numbers], b"", "0.8415 0.5403 2.7183 0.6931 1.4142 0.4636 1.41421");
+    let copy =
+        "{ print > \"copy\" } END { close(\"copy\"); print \"d\" >> \"copy\"; close(\"copy\")
+                while ((getline line < \"copy\") > 0) n++; print n }";
+    makes("awk", &[copy, "few"], b"", "4\n");
+    expect_file("copy", b"a 1\nb 2\nc 3\nd\n", 0o666);
+
+    let faults = |args: &[&str], output: &str, errors: &str, status: &str| {
+        let ran = capture("/boot/bin/awk", args, b"");
+        if (&ran.output[..], &ran.errors[..], &ran.status[..]) != (output, errors, status) {
+            libr9::println!("awk {args:?}: {:?} {:?} {:?}", ran.output, ran.errors, ran.status);
+            libr9::exits("selftest: awk did something else");
+        }
+    };
+    faults(&["-f", "sum", "-f", "last", "few"], "6 \n", "awk: last:2: division by zero\n", "error");
+    faults(&["{ print", "few"], "", "awk: 1: syntax error at the end of the program\n", "error");
+    faults(&["{ print }", "none"], "", &format!("awk: none: {NOT_FOUND}\n"), "error");
+    faults(
+        &["-safe", "{ print > $1 }"],
+        "",
+        "awk: 1: commands and files aren't allowed\n",
+        "error",
+    );
+    faults(&["BEGIN { exit 3 }"], "", "", "3");
+    let synopsis = "[-F fs] [-safe] [-v var=value] [-f progfile | prog] [file ...]";
+    misused("awk", synopsis, &[&[], &["-x"], &["-f"], &["-v", "x", "1"]]);
+
+    let script = "rfork ne; /boot/bin/bind /boot/bin /bin; x=here; awk '
+        BEGIN {
+            print \"b\" | \"sort\"; print \"first\" | \"cat\"; print \"a\" | \"sort\"
+            print close(\"cat\") close(\"sort\")
+            while ((\"echo 1; echo 2\" | getline n) > 0) sum += n
+            print sum, system(\"echo in rc; exit 4\"), system(\"exit no\"), ENVIRON[\"x\"]
+            print \"last\" | \"cat\"
+        }'";
+    let expected = "first\na\nb\n00\nin rc\n3 4 1 here\nlast\n";
+    capture("/boot/bin/rc", &["-c", script], b"").expect_ok(expected);
+    leave("/tmp/awk");
+    libr9::println!("awk: ok");
 }
