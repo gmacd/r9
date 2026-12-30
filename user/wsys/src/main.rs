@@ -2,8 +2,8 @@
 //! ends once that is done.  `window` runs a command in a window.  With `-i` it has `/bin/program`
 //! make the first windows, and does nothing, without an error, if it runs already: each login does
 //! this.  `mount /srv/wsys /mnt` gives a directory for each window, by its number, where `label`
-//! can be changed, and `wctl` takes `move x y`, `top`, `bottom`, `current`, `hide`, `unhide` and
-//! `delete`.  Beside them are `sweep`, whose read gives the `x y width height` of what is drawn
+//! can be changed, and `wctl` takes `move x y`, `resize x y width height`, `top`, `bottom`, `current`, `hide`, `unhide` and
+//! `delete`, and for the text `cut`, `snarf`, `paste`, `send` and `scroll`.  Beside them are `sweep`, whose read gives the `x y width height` of what is drawn
 //! with the right button down, `pick`, whose read gives the number of the window that is clicked
 //! with it, `drag`, whose read gives that of the window that is moved with it, and `hidden`, with
 //! the number and the label of each hidden window on a line.  With another button the first three
@@ -11,10 +11,18 @@
 //!
 //! The current window, whose frame is the bright one, has the keyboard, and the mouse
 //! while that is over it.  A click with the left button in another makes that the current
-//! one and the highest.  The right button moves a window by its border.
+//! one and the highest.  The left button moves a window by its title, and the right one also by its
+//! border.  The left and the middle one move an edge or a corner, which is the border there and a
+//! few pixels beside it.  Two clicks on the title have the window fill the screen, but for the
+//! title, and two more have it go back.
+//!
+//! A window that gets another size has other memory, with as much of its picture as fits.  A
+//! program that draws there finds out by an error, and by its mouse.
 //!
 //! The keys that no program in the window reads are its console's, whose text the window
-//! shows until a program draws there.  The wheel moves that text.
+//! shows until a program draws there.  The wheel moves that text, and so do the buttons in the
+//! scroll bar at its left.  While no program reads the mouse there the left button selects text.
+//! `text` of a window has all its text, and `snarf` of any what was cut or copied last.
 //!
 //! Six processes stay.  The server answers all requests and draws the frames, and waits
 //! for nothing but a request.  The others wait, and tell the server, each by a private file:
@@ -338,7 +346,11 @@ fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
     let read = |buf: &mut [u8]| connection.read(buf).ok();
     let write = |buf: &[u8]| connection.write(buf).is_ok();
     let clock = || (libr9::nsec() / 1_000_000) as u32;
-    winfs::serve(server, &mut Display(pixels), read, write, clock)
+    let mouse = File::open("#i/mousein", libr9::OWRITE);
+    let move_mouse = |x, y| {
+        let _ = mouse.as_ref().map(|mouse| mouse.write(format!("A {x} {y}").as_bytes()));
+    };
+    winfs::serve(server, &mut Display(pixels), read, write, clock, move_mouse)
 }
 
 struct Display(Pixels);

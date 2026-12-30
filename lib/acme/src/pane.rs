@@ -13,6 +13,7 @@ use font::{HEIGHT, WIDTH};
 
 use crate::area::{Rect, distance};
 use crate::editor::Error;
+use crate::events::{Log, Span};
 use crate::look;
 use crate::view::{Colours, Ink, Spot, Surface, View};
 
@@ -77,6 +78,8 @@ pub struct Sheet {
     /// The change that was refused last, if the text is still the same: what it belonged to, its
     /// range, and how many bytes it was to put there.
     refused: Option<(Run, Range<usize>, usize)>,
+    /// The changes, while somebody is to be told of them.
+    pub log: Option<Log>,
     /// There is always one.
     faces: Vec<Face>,
 }
@@ -208,6 +211,7 @@ impl Sheet {
             tracked: Vec::new(),
             is_warned: false,
             refused: None,
+            log: None,
             faces,
         })
     }
@@ -307,16 +311,32 @@ impl Sheet {
         }
     }
 
-    /// Keep all places at the text they are at.
-    fn adjust(tracked: &mut [Tracked], faces: &mut [Face], change: Change) {
+    /// Keep all places at the text they are at, and have `span` be about the change too.
+    fn adjust(
+        tracked: &mut [Tracked],
+        faces: &mut [Face],
+        span: &mut Option<Span>,
+        change: Change,
+    ) {
+        if let Some(span) = span {
+            span.cover(change);
+        }
         for tracked in tracked {
             tracked.range = without_new(change, tracked.range.clone());
         }
         faces.iter_mut().for_each(|face| face.adjust(change));
     }
 
-    /// Take it that the text has changed.
-    fn renew(&mut self) {
+    /// The text as it is before a change, if somebody is to be told of that.
+    fn begin_span(&self) -> Option<Span> {
+        self.log.as_ref().map(|_| Span::new(&self.text))
+    }
+
+    /// Take it that the text has changed, in the part `span` if somebody is to be told.
+    fn renew(&mut self, span: Option<Span>) {
+        if let (Some(log), Some(span)) = (&mut self.log, span) {
+            log.add(&self.text, span);
+        }
         self.is_warned = false;
         self.refused = None;
     }
@@ -551,13 +571,14 @@ impl<S: DerefMut<Target = Sheet>> Pane<S> {
     pub fn change(&mut self, range: Range<usize>, new: &[u8]) -> Result<Change, NoMemory> {
         let range = self.sheet.whole(range);
         self.make_undoable(range.clone(), new.len());
+        let mut span = self.sheet.begin_span();
         let Sheet { text, tracked, faces, .. } = &mut *self.sheet;
         let Changed { change, is_undoable } = text.change(range, new)?;
         if !is_undoable {
             text.end_group();
         }
-        Sheet::adjust(tracked, faces, change);
-        self.sheet.renew();
+        Sheet::adjust(tracked, faces, &mut span, change);
+        self.sheet.renew(span);
         Ok(change)
     }
 
@@ -567,9 +588,10 @@ impl<S: DerefMut<Target = Sheet>> Pane<S> {
         if is_first {
             self.begin(Run::Chord);
         }
+        let mut span = self.sheet.begin_span();
         let Sheet { text, tracked, faces, .. } = &mut *self.sheet;
-        text.change_all(batch, |change| Sheet::adjust(tracked, faces, change))?;
-        self.sheet.renew();
+        text.change_all(batch, |change| Sheet::adjust(tracked, faces, &mut span, change))?;
+        self.sheet.renew(span);
         Ok(())
     }
 
@@ -615,8 +637,9 @@ impl<S: DerefMut<Target = Sheet>> Pane<S> {
     }
 
     fn replay(&mut self, what: Replay) -> bool {
+        let mut span = self.sheet.begin_span();
         let Sheet { text, tracked, faces, .. } = &mut *self.sheet;
-        let adjust = |change| Sheet::adjust(tracked, faces, change);
+        let adjust = |change| Sheet::adjust(tracked, faces, &mut span, change);
         let changed = match what {
             Replay::Undo => text.undo(adjust),
             Replay::Redo => text.redo(adjust),
@@ -624,7 +647,7 @@ impl<S: DerefMut<Target = Sheet>> Pane<S> {
         };
         self.sheet.run = Run::Single;
         let Some(range) = changed else { return false };
-        self.sheet.renew();
+        self.sheet.renew(span);
         self.seek(range.start);
         self.select(range);
         true

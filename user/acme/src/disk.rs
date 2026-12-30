@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use acme::{Editor, Files, Give, Rect, Surface};
-use libr9::screen::Pixels;
+use libr9::screen::{Flipped, Pixels, Screen};
 use libr9::{Dir, ERR_NOMEM, Error, File, OwnedStat, Stat};
 
 use crate::processes::{begin_alarm, end_alarm};
@@ -16,6 +16,9 @@ const LARGEST: usize = 256 << 20;
 const PATIENCE: u64 = 5000;
 
 const BLOCK: usize = 8192;
+
+/// What was cut or copied last in any window.
+const SNARF: &str = "/dev/snarf";
 
 /// The files, and the screen for what is to be seen before they are read or written.
 pub struct Disk {
@@ -29,13 +32,34 @@ impl Disk {
         Disk { pixels, pid }
     }
 
-    /// Draw what has changed, if anything has, and show it.
+    /// Draw what has changed, if anything has, and show it.  When the window has got another size
+    /// since the last picture, lay out all in that, and draw it.
     pub fn draw(&mut self, editor: &mut Editor) -> Result<(), Error> {
-        let damage = editor.draw(&mut Picture(&mut self.pixels));
-        let all = damage.areas().iter().copied().reduce(|all, area| all.around(&area));
-        let Some(all) = all else { return Ok(()) };
-        let Rect { left, top, .. } = all;
-        self.pixels.flip_part([left as usize, top as usize], [all.width(), all.height()])
+        loop {
+            let damage = editor.draw(&mut Picture(&mut self.pixels));
+            let all = damage.areas().iter().copied().reduce(|all, area| all.around(&area));
+            let Some(all) = all else { return Ok(()) };
+            let Rect { left, top, .. } = all;
+            let corner = [left as usize, top as usize];
+            if self.pixels.flip_part(corner, [all.width(), all.height()])? == Flipped::Shown {
+                return Ok(());
+            }
+            self.lay_out(editor);
+        }
+    }
+
+    /// Draw all and show it, which is how a window that got another size is noticed when nothing
+    /// else has changed.
+    pub fn draw_all(&mut self, editor: &mut Editor) -> Result<(), Error> {
+        self.lay_out(editor);
+        self.draw(editor)
+    }
+
+    /// Have the editor be as large as the pictures, which are to be drawn whole.  When there is no
+    /// memory for a text in its new place, that is blank, and the next event tries again.
+    fn lay_out(&self, editor: &mut Editor) {
+        let Screen { width, height, .. } = self.pixels.screen();
+        let _ = editor.resize(width, height);
     }
 }
 
@@ -57,6 +81,20 @@ impl Files for Disk {
     fn point(&mut self, x: i32, y: i32) {
         let mouse = File::open("/dev/mouse", libr9::OWRITE);
         let _ = mouse.and_then(|mouse| mouse.write(format!("m {x} {y}").as_bytes()));
+    }
+
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        match self.read(SNARF) {
+            Err(err) if err.is_not_found() => Ok(None),
+            read => read.map(Some),
+        }
+    }
+
+    /// The others get it at the close, all at once.
+    fn set_snarf(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let file = File::open(SNARF, libr9::OWRITE | libr9::OTRUNC)?;
+        file.write(bytes)?;
+        file.close()
     }
 
     fn pid(&mut self) -> u64 {

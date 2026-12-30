@@ -8,6 +8,7 @@ autobins = false
 libr9 = { path = "../libr9" }
 acme = { path = "../../lib/acme" }
 input = { path = "../../lib/input" }
+ninep = { path = "../../lib/ninep" }
 
 [[bin]]
 name = "acme"

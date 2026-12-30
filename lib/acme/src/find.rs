@@ -43,6 +43,7 @@ use core::ops::Range;
 use edittext::{Address, AddressError};
 
 use crate::editor::{Error, Piece, TextId, WindowId};
+use crate::events::{IS_NAME, IS_OWN};
 use crate::names;
 use crate::pointed::{self, Place, REACH, Target};
 use crate::session::{Fault, Files, Session, lossy, with};
@@ -88,7 +89,7 @@ impl Session {
         let around = at.saturating_sub(REACH)..at.saturating_add(REACH);
         let start = self.editor.text(text).map_err(with("Look"))?.floor(around.start);
         let around = self.editor.piece(text, around).map_err(with("Look"))?;
-        let target = pointed::clicked(&around.bytes, at - start);
+        let target = pointed::clicked(&around.bytes, at - start).map(|(target, _)| target);
         if let Some(target) = target
             && let Some(id) = self.visit(dir, text, target, files)?
         {
@@ -106,6 +107,62 @@ impl Session {
             return Ok(Some(id));
         }
         self.search(text, word, wanted.range.start + word.len())
+    }
+
+    /// What [`look`](Session::look) would do, as the flag of an event, and the text that a click
+    /// stands for.  It asks for the same files.
+    pub(crate) fn foresee(
+        &mut self,
+        wanted: &Piece,
+        click: Option<usize>,
+        files: &mut impl Files,
+    ) -> Result<(u32, Range<usize>), Error> {
+        let Piece { bytes, text, range } = wanted;
+        let dir = self.directory(*text);
+        let whole = bytes.trim_ascii();
+        let selection = self.editor.selection(*text)?;
+        let Some(at) = click.filter(|at| !selection.contains(at)) else {
+            let targets = pointed::swept(whole).into_iter().chain([unsaid(whole)]);
+            let mut flags = targets.filter_map(|target| self.flag(&dir, *text, target, files));
+            return Ok((flags.next().unwrap_or(IS_OWN), range.clone()));
+        };
+        let around = at.saturating_sub(REACH)..at.saturating_add(REACH);
+        let start = self.editor.text(*text)?.floor(around.start);
+        let around = self.editor.piece(*text, around)?;
+        let target = pointed::clicked(&around.bytes, at - start);
+        let asked = target.as_ref().map(|(target, _)| target.name);
+        if let Some((target, found)) = target
+            && let Some(flag) = self.flag(&dir, *text, target, files)
+        {
+            return Ok((flag, start + found.start..start + found.end));
+        }
+        let word = pointed::trimmed(whole);
+        for name in [whole, word].into_iter().skip(usize::from(whole == word)) {
+            let is_asked = if name == word { asked == Some(word) } else { asked.is_some() };
+            if !is_asked && let Some(flag) = self.flag(&dir, *text, unsaid(name), files) {
+                return Ok((flag, range.start..range.start + name.len()));
+            }
+        }
+        Ok((IS_OWN, range.start..range.start + word.len()))
+    }
+
+    /// The flag of an event for `target`, or `None` when there is no such file.
+    fn flag(
+        &mut self,
+        dir: &str,
+        from: TextId,
+        target: Target,
+        files: &mut impl Files,
+    ) -> Option<u32> {
+        if target.name.is_empty() {
+            let has_place = target.place != Place::Unsaid && self.window(from).is_some();
+            return has_place.then_some(IS_OWN);
+        }
+        let path = names::resolve(dir, target.name).ok()?;
+        match self.holder(&path) {
+            Some(_) => Some(IS_OWN | IS_NAME),
+            None => files.stat(&path).is_ok().then_some(IS_NAME),
+        }
     }
 
     /// Show the file and the place of `target`, which is in the text `from`.  Return the

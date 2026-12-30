@@ -1,12 +1,13 @@
 //! What the processes that wait for input write to the pipe of the one that has the editor.
 //!
 //! A message begins with a letter that says what it is, and how long: one of the mouse has the
-//! length that `mouse` gives, `o` is all of its message, and all others end with a zero byte.
+//! length that `mouse` gives, `o` and `r` are all of theirs, and all others end with a zero byte.
 //!
 //! | Letter | What |
 //! |---|---|
 //! | `m` | what a read of `mouse` gave |
 //! | `k`, `K`, `c` | one message of those that a read of `kbd` gave |
+//! | `r` | the window has another size, and the places of the mouse after this are in that |
 //! | `t` | the reader of the mouse waits for a byte, which says that all before this was taken |
 //! | `o` | a report of a command waits in the pipe for those |
 //! | `f` | the command with this number could not be started, and why |
@@ -26,6 +27,7 @@ use input::{Key, MOUSE_LEN, Pointer};
 pub enum Message<'a> {
     Mouse(Pointer),
     Key(Key<'a>),
+    Resized,
     Turn,
     Reported,
     Failed(u32, &'a str),
@@ -83,7 +85,7 @@ impl Relay {
 pub fn message_len(bytes: &[u8]) -> Option<usize> {
     let len = match bytes.first()? {
         b'm' => MOUSE_LEN,
-        b'o' => 1,
+        b'o' | b'r' => 1,
         _ => bytes.iter().position(|&b| b == 0)? + 1,
     };
     (len <= bytes.len()).then_some(len)
@@ -101,6 +103,7 @@ impl Message<'_> {
         let message = &bytes[..len];
         let message = match message[0] {
             b'm' => Message::Mouse(Pointer::parse(message)?),
+            b'r' => Message::Resized,
             b't' => Message::Turn,
             b'o' => Message::Reported,
             b'f' => {
@@ -127,13 +130,14 @@ mod tests {
         let pointer = Pointer { x: 640, y: -2, buttons: 5, ms: 77 };
         let mut bytes = "kaé\0cé\0".as_bytes().to_vec();
         bytes.extend(pointer.message());
-        bytes.extend("ot\0of12 no pipe\0K\0egone\0".as_bytes());
+        bytes.extend("ot\0rof12 no pipe\0K\0egone\0".as_bytes());
         let wanted = [
             Message::Key(Key::Down("aé")),
             Message::Key(Key::Typed('é')),
             Message::Mouse(pointer),
             Message::Reported,
             Message::Turn,
+            Message::Resized,
             Message::Reported,
             Message::Failed(12, "no pipe"),
             Message::Key(Key::Up("")),

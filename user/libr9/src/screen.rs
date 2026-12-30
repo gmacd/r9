@@ -12,6 +12,10 @@ pub const PIXEL_LEN: usize = 4;
 /// The variable that a script has which `wsys` starts for a press of a button: its number.
 pub const PRESS: &str = "wsyspress";
 
+/// The error of a window's `fb` and `fbctl` that were opened before it got another size.  Opened
+/// again, `fb` first, they are of the new one.
+pub const RESIZED: &str = "window resized";
+
 /// The sizes of the screen.
 #[derive(Clone, Copy)]
 pub struct Screen {
@@ -46,7 +50,10 @@ pub fn screen_of(ctl: &str) -> Result<Screen, Error> {
 /// hidden, so that nothing draws or reads there once the window is gone: `/dev/fb`, `/dev/cons`
 /// and the like are then `/dev/null`.  What is open stays as it is.
 pub fn open_window(server: &File, spec: &str) -> Result<(), Error> {
-    for name in ["fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl", "wctl", "label"] {
+    const HIDDEN: [&str; 11] = [
+        "fb", "fbctl", "fbmem", "mouse", "kbd", "cons", "consctl", "wctl", "label", "text", "snarf",
+    ];
+    for name in HIDDEN {
         let path = alloc::format!("/dev/{name}");
         if crate::path_stat(&path).is_ok() {
             crate::path_bind("/dev/null", &path, MREPL)?;
@@ -87,6 +94,17 @@ pub struct Pixels {
     screen: Screen,
 }
 
+/// What became of a picture that was to be shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub enum Flipped {
+    Shown,
+    /// The window has got another size since the picture was begun.  Nothing of the picture is
+    /// shown, [`screen`](Pixels::screen) says the new size, and both pictures of that are to be
+    /// drawn whole.
+    Resized,
+}
+
 /// Where the hidden picture is drawn.
 enum Memory {
     /// In the screen's own memory, which is attached at `at`, from `hidden` bytes on.
@@ -114,6 +132,16 @@ impl Picture {
 impl Pixels {
     /// Take the screen.  The hidden picture is an unknown one at first.
     pub fn open() -> Result<Pixels, Error> {
+        loop {
+            match Pixels::open_once() {
+                Err(err) if err == RESIZED => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Take the screen, if it does not get another size meanwhile.
+    fn open_once() -> Result<Pixels, Error> {
         let fb = File::open("/dev/fb", ORDWR)?;
         let ctl = File::open("/dev/fbctl", ORDWR)?;
         let screen = describe(&ctl)?.0;
@@ -171,18 +199,32 @@ impl Pixels {
 
     /// Show the hidden picture, and hide the one that was shown.  That is then the one
     /// from before the picture now shown.
-    pub fn flip(&mut self) -> Result<(), Error> {
+    ///
+    /// When the screen is a window that got another size, take it again instead.  The memory that
+    /// this drew in until now was of no use to anybody since then, and is given back.
+    pub fn flip(&mut self) -> Result<Flipped, Error> {
         self.flip_as(b"flip")
     }
 
     /// Do as [`flip`](Pixels::flip) when the two pictures are the same but for a part, whose left
     /// top corner is at `corner` and which has the width and height `size`.
-    pub fn flip_part(&mut self, corner: [usize; 2], size: [usize; 2]) -> Result<(), Error> {
+    pub fn flip_part(&mut self, corner: [usize; 2], size: [usize; 2]) -> Result<Flipped, Error> {
         let ([x, y], [width, height]) = (corner, size);
         self.flip_as(alloc::format!("flip {x} {y} {width} {height}").as_bytes())
     }
 
-    fn flip_as(&mut self, message: &[u8]) -> Result<(), Error> {
+    fn flip_as(&mut self, message: &[u8]) -> Result<Flipped, Error> {
+        match self.flip_same(message) {
+            Ok(()) => Ok(Flipped::Shown),
+            Err(err) if err == RESIZED => {
+                *self = Pixels::open()?;
+                Ok(Flipped::Resized)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn flip_same(&mut self, message: &[u8]) -> Result<(), Error> {
         if let Memory::Own { pictures, hidden } = &mut self.memory {
             send(&mut pictures[*hidden], &self.screen, &self.fb)?;
             *hidden = 1 - *hidden;
@@ -192,7 +234,8 @@ impl Pixels {
     }
 
     /// Show the hidden picture for another process, which shares the screen's memory and
-    /// calls [`find_hidden`](Pixels::find_hidden) before it draws again.
+    /// calls [`find_hidden`](Pixels::find_hidden) before it draws again.  The error is [`RESIZED`]
+    /// when [`flip`](Pixels::flip) would take the window again.
     pub fn show(&self) -> Result<(), Error> {
         self.ctl.write(b"flip")
     }

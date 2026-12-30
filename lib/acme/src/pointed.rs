@@ -28,6 +28,8 @@
 //! more after the address, as in a whole line of `grep -n`, that is as for a click.  When no
 //! address is after the `:`, it is a text to be searched for.
 
+use core::ops::Range;
+
 use edittext::{Address, name_start};
 
 /// The bytes on each side of a click that are looked at.
@@ -50,8 +52,8 @@ pub enum Place<'a> {
     Lines(Address<'a>, Address<'a>),
 }
 
-/// What a click at the offset `at` in `text` points at, if there is a `:`.
-pub fn clicked(text: &[u8], at: usize) -> Option<Target<'_>> {
+/// What a click at the offset `at` in `text` points at, if there is a `:`, and where all of that is.
+pub fn clicked(text: &[u8], at: usize) -> Option<(Target<'_>, Range<usize>)> {
     let is_newline = |&byte: &u8| byte == b'\n';
     let start = text[..at].iter().rposition(is_newline).map_or(0, |newline| newline + 1);
     let end = text[at..].iter().position(is_newline).map_or(text.len(), |len| at + len);
@@ -66,7 +68,8 @@ pub fn clicked(text: &[u8], at: usize) -> Option<Target<'_>> {
         }
         let (place, len) = place(&line[colon + 1..], is_own)?;
         let is_in = at <= colon + 1 + len;
-        is_in.then_some(Target { name: &line[name..colon], place })
+        let range = start + name..start + colon + 1 + len;
+        is_in.then_some((Target { name: &line[name..colon], place }, range))
     })
 }
 
@@ -232,7 +235,12 @@ mod tests {
             let start = marked.find('[').unwrap();
             let end = marked.find(']').unwrap() - 1;
             for at in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
-                let found = show(clicked(text.as_bytes(), at));
+                let clicked = clicked(text.as_bytes(), at);
+                assert!(
+                    clicked.as_ref().is_none_or(|(_, range)| *range == (start..end)),
+                    "{marked}"
+                );
+                let found = show(clicked.map(|(target, _)| target));
                 let want = if (start..=end).contains(&at) { want } else { "none" };
                 assert_eq!(found, want, "{marked} at {at}");
             }
@@ -268,12 +276,12 @@ mod tests {
             "a\n:b",
         ] {
             for at in 0..=text.len() {
-                assert_eq!(show(clicked(text.as_bytes(), at)), "none", "{text} at {at}");
+                assert!(clicked(text.as_bytes(), at).is_none(), "{text} at {at}");
             }
         }
-        assert_eq!(show(clicked(b"a:1 b:2", 6)), "b|2");
-        assert_eq!(show(clicked(b"a:1 b:2", 3)), "a|1");
-        assert_eq!(show(clicked(b"a:1\nb:2", 4)), "b|2");
+        assert_eq!(show(clicked(b"a:1 b:2", 6).map(|(target, _)| target)), "b|2");
+        assert_eq!(show(clicked(b"a:1 b:2", 3).map(|(target, _)| target)), "a|1");
+        assert_eq!(show(clicked(b"a:1\nb:2", 4).map(|(target, _)| target)), "b|2");
     }
 
     #[test]
@@ -344,7 +352,7 @@ mod tests {
             }
             let at = random.below(text.len() + 1);
             swept(&text);
-            if let Some(Target { name, place: Place::At(address, _) }) = clicked(&text, at) {
+            if let Some((Target { name, place: Place::At(address, _) }, _)) = clicked(&text, at) {
                 let whole = [name, b":", address.as_bytes()].concat();
                 let is_there = |start: usize| text[start..].starts_with(&whole);
                 assert!((0..=at).any(is_there), "{text:?} at {at}");

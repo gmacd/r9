@@ -22,7 +22,8 @@ impl Player {
 
     /// Run a command as if it were in this text.
     fn order(&mut self, text: TextId, command: &str) -> Result<(), Error> {
-        let result = self.editor.run(Piece { bytes: command.into(), text, range: 0..0 }, None);
+        let result =
+            self.editor.run(Piece { bytes: command.into(), text, range: 0..0 }, None, &mut || None);
         self.editor.settle().unwrap();
         self.check();
         result.map(drop)

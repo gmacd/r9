@@ -69,10 +69,10 @@ impl Pointer {
         message
     }
 
-    /// What [`message`](Pointer::message) said.
+    /// What [`message`](Pointer::message) said, also in a message that [`says_resized`].
     pub fn parse(message: &[u8]) -> Result<Pointer> {
         let message = core::str::from_utf8(message).map_err(|_| ERR_BADINPUT)?;
-        let numbers = message.strip_prefix('m').ok_or(ERR_BADINPUT)?;
+        let numbers = message.strip_prefix(['m', 'r']).ok_or(ERR_BADINPUT)?;
         let mut words = numbers.split_ascii_whitespace();
         let mut next = || words.next().ok_or(ERR_BADINPUT);
         let (x, y, buttons, ms) = (next()?, next()?, next()?, next()?);
@@ -99,6 +99,16 @@ impl Pointer {
     }
 }
 
+/// The letter that a message of `mouse` begins with, in place of `m`, when it is the first one after
+/// the window has got another size.
+const RESIZED: u8 = b'r';
+
+/// Whether `message`, which a read of `mouse` gave, says that the window has another size than
+/// before.  The rest of it is as in any other.
+pub fn says_resized(message: &[u8]) -> bool {
+    message.first() == Some(&RESIZED)
+}
+
 /// Put `number` in `column` in decimal, with a blank after it.
 fn put_number(column: &mut [u8; COLUMN_LEN], number: i64) {
     let mut left = number.unsigned_abs();
@@ -119,7 +129,8 @@ pub struct Motion {
     is_absolute: bool,
     x: i32,
     y: i32,
-    buttons: u32,
+    /// Those that are down, or none when nothing is said about them.
+    buttons: Option<u32>,
 }
 
 impl Motion {
@@ -134,12 +145,15 @@ impl Motion {
             _ => return Err(ERR_BADINPUT),
         };
         let mut number = || words.next()?.parse::<i32>().ok();
-        let (Some(x), Some(y), Some(buttons), None) = (number(), number(), number(), words.next())
-        else {
+        let (Some(x), Some(y)) = (number(), number()) else { return Err(ERR_BADINPUT) };
+        let buttons = words.next().map(|word| {
+            let buttons = word.parse::<u32>().ok().filter(|buttons| buttons & !BUTTONS == 0);
+            buttons.ok_or(ERR_BADINPUT)
+        });
+        if words.next().is_some() || (buttons.is_none() && !is_absolute) {
             return Err(ERR_BADINPUT);
-        };
-        let buttons = u32::try_from(buttons).ok().filter(|buttons| buttons & !BUTTONS == 0);
-        Ok(Motion { is_absolute, x, y, buttons: buttons.ok_or(ERR_BADINPUT)? })
+        }
+        Ok(Motion { is_absolute, x, y, buttons: buttons.transpose()? })
     }
 }
 
@@ -153,6 +167,8 @@ pub struct Mouse {
     len: usize,
     /// It is not now as the last message says, waiting or read.
     is_changed: bool,
+    /// The window has another size, and no message has said so.
+    is_resized: bool,
     /// Somebody has `mouse` open.
     is_open: bool,
 }
@@ -166,6 +182,7 @@ impl Mouse {
             first: 0,
             len: 0,
             is_changed: false,
+            is_resized: false,
             is_open: false,
         }
     }
@@ -176,9 +193,9 @@ impl Mouse {
             let to = if motion.is_absolute { given } else { now.saturating_add(given) };
             to.clamp(0, size - 1)
         };
-        let Pointer { x, y, .. } = self.now;
+        let Pointer { x, y, buttons, .. } = self.now;
         let (x, y) = (place(x, motion.x, screen.0), place(y, motion.y, screen.1));
-        self.put(Pointer { x, y, buttons: motion.buttons, ms });
+        self.put(Pointer { x, y, buttons: motion.buttons.unwrap_or(buttons), ms });
     }
 
     /// Be where `to` says, with those buttons and turns of the wheel.
@@ -207,11 +224,27 @@ impl Mouse {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.len > 0 || self.is_changed
+    /// Have the next message say that the window has another size.
+    pub fn resize(&mut self) {
+        self.is_resized = self.is_open;
     }
 
-    /// Take the next message.
+    pub fn is_ready(&self) -> bool {
+        self.len > 0 || self.is_changed || self.is_resized
+    }
+
+    /// Take the next message as a read gives it, which may be one that [`says_resized`].
+    pub fn take_message(&mut self) -> Option<[u8; MOUSE_LEN]> {
+        let is_resized = core::mem::take(&mut self.is_resized);
+        let pointer = self.take().or(is_resized.then_some(self.now))?;
+        let mut message = pointer.message();
+        if is_resized {
+            message[0] = RESIZED;
+        }
+        Some(message)
+    }
+
+    /// Take where the mouse was next, and what was pressed there.
     pub fn take(&mut self) -> Option<Pointer> {
         if self.len > 0 {
             let change = self.changes[self.first];
@@ -228,12 +261,13 @@ impl Mouse {
             return Err(ERR_INUSE);
         }
         (self.is_open, self.len, self.is_changed) = (true, 0, self.now.buttons != 0);
+        self.is_resized = false;
         Ok(())
     }
 
     /// Have no program read any more.
     pub fn close(&mut self) {
-        self.is_open = false;
+        (self.is_open, self.is_resized) = (false, false);
     }
 
     /// Whether a program reads.
@@ -460,7 +494,7 @@ mod tests {
             b"m",
             b"m 1 2 3",
             b"m 1 2 3 4 5",
-            b"r 1 2 3 4",
+            b"M 1 2 3 4",
             b"m 1 2 32 4",
             b"m 1 2 -1 4",
             b"m 2147483648 2 0 4",
@@ -472,13 +506,42 @@ mod tests {
     }
 
     #[test]
-    fn a_motion_is_a_letter_and_three_numbers() {
+    fn the_first_message_after_a_new_size_says_so() {
+        let mut mouse = Mouse::new();
+        mouse.resize();
+        assert!(!mouse.is_ready(), "nobody is there to be told");
+        mouse.open().expect("nobody has it");
+        assert_eq!(mouse.take_message(), None, "the size is known to who opens the file later");
+        let at = |x, buttons| Pointer { x, y: 2, buttons, ms: 7 };
+        mouse.put(at(1, 1));
+        mouse.put(at(1, 0));
+        mouse.resize();
+        for (letter, pointer) in [(b'r', at(1, 1)), (b'm', at(1, 0))] {
+            let message = mouse.take_message().expect("a button changed");
+            assert_eq!((message[0], Pointer::parse(&message)), (letter, Ok(pointer)));
+            assert_eq!(says_resized(&message), letter == b'r');
+        }
+        assert!(!mouse.is_ready());
+        mouse.resize();
+        mouse.resize();
+        assert!(mouse.is_ready(), "a mouse that is still tells nobody");
+        let message = mouse.take_message().expect("the size changed");
+        assert_eq!((message[0], Pointer::parse(&message)), (b'r', Ok(at(1, 0))));
+        assert_eq!(mouse.take_message(), None);
+        mouse.resize();
+        mouse.close();
+        assert!(!mouse.is_ready());
+    }
+
+    #[test]
+    fn a_motion_is_a_letter_and_numbers() {
         let motion = |is_absolute, x, y, buttons| Ok(Motion { is_absolute, x, y, buttons });
         for (message, want) in [
-            ("m 1 -2 4", motion(false, 1, -2, 4)),
-            ("A 30 40 0\n", motion(true, 30, 40, 0)),
-            ("m          -5           6          31 ", motion(false, -5, 6, 31)),
-            ("m 2147483647 -2147483648 0", motion(false, i32::MAX, i32::MIN, 0)),
+            ("m 1 -2 4", motion(false, 1, -2, Some(4))),
+            ("A 30 40 0\n", motion(true, 30, 40, Some(0))),
+            ("A 30 40", motion(true, 30, 40, None)),
+            ("m          -5           6          31 ", motion(false, -5, 6, Some(31))),
+            ("m 2147483647 -2147483648 0", motion(false, i32::MAX, i32::MIN, Some(0))),
         ] {
             assert_eq!(Motion::parse(message.as_bytes()), want, "{message}");
         }
@@ -488,6 +551,8 @@ mod tests {
             b"m",
             b"m 1 2",
             b"m 1 2 3 4",
+            b"A 1",
+            b"A 1 2 x",
             b"a 1 2 3",
             b"M 1 2 3",
             b"mm 1 2 3",
@@ -520,6 +585,13 @@ mod tests {
         assert_eq!(mouse.next(), None);
         mouse.say("m 0 0 0");
         assert_eq!(mouse.next(), None, "nothing changed");
+    }
+
+    #[test]
+    fn a_place_alone_leaves_the_buttons() {
+        let mut mouse = opened_mouse();
+        ["m 10 20 1", "A 30 40", "m 1 1 1", "A 5 5", "m 0 0 0"].iter().for_each(|m| mouse.say(m));
+        assert_eq!([mouse.next(), mouse.next()], [Some((10, 20, 1)), Some((5, 5, 0))]);
     }
 
     #[test]
