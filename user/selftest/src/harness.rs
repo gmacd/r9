@@ -84,17 +84,24 @@ pub fn expect(is_right: bool, what: &str) {
 
 /// Make the file `path` with `data` in it.
 pub fn write_file(path: &str, data: &[u8]) {
-    let made = File::create(path, libr9::OWRITE, 0o644).and_then(|file| {
-        data.chunks(PIECE).try_for_each(|piece| file.write(piece))?;
-        file.close()
-    });
-    made.unwrap_or_else(|err| libr9::fail(path, err));
+    try_write_file(path, data).unwrap_or_else(|err| libr9::fail(path, err));
+}
+
+/// Do as [`write_file`] does, or say why not.
+pub fn try_write_file(path: &str, data: &[u8]) -> Result<(), Error> {
+    let file = File::create(path, libr9::OWRITE, 0o644)?;
+    data.chunks(PIECE).try_for_each(|piece| file.write(piece))?;
+    file.close()
 }
 
 /// All that the file `path` holds.
 pub fn read_file(path: &str) -> Vec<u8> {
-    let read = File::open(path, libr9::OREAD).and_then(read_to_end);
-    read.unwrap_or_else(|err| libr9::fail(path, err))
+    try_read_file(path).unwrap_or_else(|err| libr9::fail(path, err))
+}
+
+/// All that the file `path` holds, or why it can't be read.
+pub fn try_read_file(path: &str) -> Result<Vec<u8>, Error> {
+    File::open(path, libr9::OREAD).and_then(read_to_end)
 }
 
 /// Remove the files and empty directories `paths`, in that order.

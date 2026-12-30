@@ -250,6 +250,7 @@ fn boot_process(dtb_va: usize) {
     memory_selftest();
     crowd_selftest();
     speed_selftest();
+    heap_speed();
     check_none_left();
     usb::test();
     boot_init(dtb_va);
@@ -1108,6 +1109,54 @@ fn speed_selftest() {
         cpus::count(),
         alone / 1_000_000
     );
+}
+
+/// The free blocks that [`heap_speed`] makes are in this many chains, so that two that lie together
+/// aren't freed one after the other, and this many bytes of the heap stay as they are.
+const HEAP_CHAINS: usize = 61;
+const HEAP_LEFT: usize = 128 * 1024;
+
+/// Print how long the heap takes, with interrupts off, to join what was freed when that is most: it
+/// was used up in its smallest blocks, and a larger one is wanted.  This checks nothing.
+#[inline(never)]
+fn heap_speed() {
+    use ::alloc::alloc::{Layout, alloc, dealloc};
+    let small = Layout::new::<[u64; 8]>();
+    let large = Layout::new::<[u64; 2 * HEAP_LEFT / 8]>();
+    let free = allocator::SIZE - allocator::used_bytes();
+    let mut chains = [core::ptr::null_mut::<*mut u8>(); HEAP_CHAINS];
+    let mut count = 0;
+    while count < free.saturating_sub(HEAP_LEFT) / small.size() {
+        // SAFETY: the block has room for a pointer, which is how it is kept in its chain.
+        unsafe {
+            let block = alloc(small).cast::<*mut u8>();
+            if block.is_null() {
+                break;
+            }
+            block.write(chains[count % HEAP_CHAINS].cast());
+            chains[count % HEAP_CHAINS] = block;
+        }
+        count += 1;
+    }
+    for mut block in chains {
+        while !block.is_null() {
+            // SAFETY: each block of a chain is from `alloc`, and is freed once.
+            unsafe {
+                let next = block.read();
+                dealloc(block.cast(), small);
+                block = next.cast();
+            }
+        }
+    }
+    let start = timer::monotonic_ns();
+    // SAFETY: the size isn't 0.
+    let block = core::hint::black_box(unsafe { alloc(large) });
+    let took = timer::monotonic_ns() - start;
+    if !block.is_null() {
+        // SAFETY: it is from `alloc` with this layout.
+        unsafe { dealloc(block, large) };
+    }
+    println!("heap: {count} free blocks are joined in {} us", took / 1000);
 }
 
 /// How many nanoseconds `procs` processes take, [`SPEED_PROCS`] at most, that each compute for

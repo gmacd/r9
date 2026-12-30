@@ -1,6 +1,11 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
-# usage: boot-check.sh <machine>   (raspi4b | raspi4b-sd | virt | virt-8g)
+# usage: boot-check.sh <machine> ...   (raspi4b | raspi4b-sd | virt | virt-8g)
+# Several machines run side by side.  Each one's output is printed whole when all have ended, and one that
+# fails, is killed or hangs fails the check.
+# virt is two such boots, since one would take most of the time limit: virt-selftest runs the
+# selftest, and virt-typed the USB checks and what is typed.  The others do all of theirs in one boot,
+# so what the selftest leaves behind is found there.
 # raspi4b-sd has an SD card, which is as the first disk of virt-8g.
 # The machines start without the windows, as the checks need the whole screen, but for virt-8g, which
 # has no screen: there the window system says so.
@@ -13,7 +18,8 @@
 # printf's %b, such as \0010 for a backspace.  One that starts with "!" is a text
 # that must not appear between the line before it and the one after it, and one that starts
 # with "!!" is a text that must not appear at all.
-# The log of a boot that fails is kept in target/boot-check.
+# The log of a boot that fails is kept in target/boot-check.  A kernel without the selftest is
+# refused before it is booted.
 # If spike/boot-expect/<machine>.in exists, it says what to type.  Each line is
 # a text to wait for on the console, a "|", and the keys to type once it has
 # been printed, with the escapes of printf's %b, such as \0003 for ^C.  The text
@@ -31,8 +37,32 @@
 set -u
 machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root" || exit 1
+. spike/room.sh
+if [ $# -gt 1 ] || [ "$machine" = virt ]; then
+    # shellcheck disable=SC2046
+    set -- $(printf '%s\n' "$@" | sed 's/^virt$/virt-selftest virt-typed/')
+    parts=$(mktemp -d)
+    jobs=
+    trap 'rm -rf "$parts"' EXIT
+    trap 'kill $jobs 2>/dev/null; wait; exit 1' HUP INT TERM
+    for part; do
+        KEEP_LOG="${KEEP_LOG:+$parts/$part.log}" "$root/spike/boot-check.sh" "$part" >"$parts/$part" 2>&1 &
+        jobs="$jobs $!"
+    done
+    failed=
+    for job in $jobs; do
+        wait "$job" || failed="$failed $1"
+        echo "-- $1"
+        cat "$parts/$1"
+        shift
+    done
+    [ -n "${KEEP_LOG:-}" ] && cat "$parts"/*.log >"$KEEP_LOG"
+    [ -z "$failed" ] || echo "boot-check: failed:$failed"
+    [ -z "$failed" ]
+    exit
+fi
 expect="$root/spike/boot-expect/$machine.txt"
-log=$(mktemp)
 # raspi4b takes twice as long as virt, and longer on a busy host.
 case "$machine" in
 raspi4b*) limit=${BOOT_TIMEOUT:-240} ;;
@@ -41,10 +71,17 @@ esac
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
-raspi4b | raspi4b-sd | virt | virt-8g) ;;
+raspi4b | raspi4b-sd | virt-selftest | virt-typed | virt-8g) ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
+
+# `cargo xtask image` and card-check.sh leave a kernel without the selftest, which no machine passes with.
+[ -f "$kernel" ] || { echo "boot-check: no kernel: run cargo xtask dist --arch aarch64" >&2; exit 1; }
+if ! gzip -dc "$kernel" | grep -aqF bin/selftest; then
+    echo "boot-check: the kernel in target has no selftest: run cargo xtask dist --arch aarch64" >&2
+    exit 1
+fi
 
 # Print QEMU's arguments for a machine and the options after it. On a loaded
 # macOS host the tool has stuck in the dynamic loader before running, so it gets
@@ -79,16 +116,21 @@ make_disk() {
         printf 'r9 disk: last sector\n' | dd of="$1" bs=512 seek=32767 conv=notrunc 2>/dev/null
 }
 
-cd "$root"
 # virt-8g is the machine without a screen and USB, and with disks.
+log=
 disk=
 files=
+tree=
+fifo=
+pid=
+followers=
+trap 'kill -9 $pid $followers 2>/dev/null; rm -rf "$log" "$disk" "$files" "$tree" "${fifo%/*}"' EXIT
+trap 'exit 1' HUP INT TERM
+log=$(mktemp)
 if [ "$machine" = virt-8g ]; then
     disk=$(mktemp)
     files=$(mktemp)
     tree=$(mktemp -d)
-    trap 'rm -rf "$disk" "$files" "$tree"' EXIT
-    trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
     mkdir "$tree/sub" && echo "made by the host" >"$tree/hello" && seq 5000 >"$tree/sub/numbers" &&
         cargo xtask mkfs "$files" 16M "$tree" >/dev/null 2>&1 ||
@@ -108,24 +150,21 @@ if [ "$machine" = virt-8g ]; then
     set -- -drive "if=none,file=$file,format=raw,id=d1" -device virtio-blk-device,drive=d1 "$@"
 elif [ "$machine" = raspi4b-sd ]; then
     disk=$(mktemp)
-    trap 'rm -f "$disk"' EXIT
-    trap 'exit 1' HUP INT TERM
     make_disk "$disk" || { echo "boot-check: no disk image" >&2; exit 1; }
     args=$(qemu_args raspi4b --no-windows) || exit 1
     set -- $args -drive "if=sd,file=$(printf '%s' "$disk" | sed 's/,/,,/g'),format=raw"
 else
-    args=$(qemu_args "$machine" --no-windows) || exit 1
+    args=$(qemu_args "${machine%-*}" --no-windows) || exit 1
     set -- $args
 fi
 
 input="$root/spike/boot-expect/$machine.in"
 # How often to look, five times a second, before keys are typed again.
 AGAIN=100
-# In a directory of its own, so that a grep over /tmp/* does not read the keys.
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
-if [ "$machine" = virt ]; then
+if [ "$machine" = virt-selftest ] || [ "$machine" = virt-typed ]; then
     mkfifo "$fifo.in" "$fifo.out"
     # Opened to read as well, so that neither side waits for the other to open its end.
     exec 4<>"$fifo.in" 5<>"$fifo.out"
@@ -158,8 +197,7 @@ plug_as_told() {
         esac
     done
 }
-followers=
-if [ "$machine" = virt ]; then
+if [ "$machine" = virt-selftest ] || [ "$machine" = virt-typed ]; then
     mkfifo "$fifo.log"
     tail -n +1 --pid=$pid -f "$log" >"$fifo.log" 2>/dev/null &
     followers=$!
@@ -174,8 +212,12 @@ last=$(tail -n 1 "$expect")
 again=
 typed=0
 i=0
+# QEMU can end while keys are typed.
+trap '' PIPE
+ended=
 while [ $i -lt $((limit * 5)) ]; do
     if grep -q -e "panic" -e "selftest: failed" "$log" || grep -qF -e "$last" "$log"; then break; fi
+    kill -0 $pid 2>/dev/null || { ended=yes; break; }
     wanted=${next%%|*}
     if [ -n "$next" ] && grep -qF -e "${wanted#[~+]}$cr" "$log"; then
         printf '%b' "${next#*|}" >&3
@@ -198,19 +240,31 @@ while [ $i -lt $((limit * 5)) ]; do
     sleep 0.2
     i=$((i + 1))
 done
+trap - PIPE
+# It may have printed the last line and ended since that was looked for.
+if grep -qF -e "$last" "$log"; then ended=; fi
 # The stack comes after the message of a panic.
 if grep -q "panic" "$log"; then sleep 1; fi
 kill $pid 2>/dev/null
+# One that is stopped or stuck doesn't end by that.
+ticks=0
+while kill -0 $pid 2>/dev/null && [ $ticks -lt 50 ]; do sleep 0.1; ticks=$((ticks + 1)); done
+kill -9 $pid 2>/dev/null
 wait $pid 2>/dev/null
+pid=
 exec 3>&-
 if [ -n "$followers" ]; then
     kill $followers 2>/dev/null
     wait $followers 2>/dev/null
+    followers=
     exec 4>&- 5>&-
 fi
 rm -r "${fifo%/*}"
 
 status=0
+if [ -n "$ended" ]; then
+    echo "boot-check $machine: QEMU ended by itself"; status=1
+fi
 if grep -q -i "panic" "$log"; then
     echo "boot-check $machine: panic"; status=1
 fi

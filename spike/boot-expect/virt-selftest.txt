@@ -181,50 +181,6 @@ cons: type gone and ^C
 gone^C
 cons: interrupt ok
 selftest: ok
-usb: unplug 1
-usb: plug 200 high
-usb: 200 unplugs ok
-usb: input ok
-qwerty
-hubs
-no hubs
-keys
-pipeline 1
-script a b
-x is mine
-in the foreground
-!not ended
-after an interrupt
-!file does not exist
-after a dropped line
-the background goes on
-killed in the background
-in ed
-echo script $*
-?
-echo edited $*
-edited c
-init: rc ended
-x is gone
-init: rc ended: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-rc: cd: /loop: file does not exist
-a third shell
-chello: argument 1 is a
-chello: argument 2 is b
-chello: 14, 0xbeef, 2.928968
-chello: 1 2 3 4 5 6 7 1 2 3 4 5 6 7 8 9.5 1099511627776 end
-chello: too lon of 15
-!no end
-chello: the library is right
-chello status 2
- selftest: fault: data abort at 0x0 pc 0x
-    crashes_inner+0xc
-    crashes_middle+0xc
-    crashes_outer+0xc
-    main+0x
-    _start+0x
-no more names
-bin lib
 !init: rc ended
 init: exited: init: halt
 init: all memory was given back
