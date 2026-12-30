@@ -36,6 +36,9 @@ const FIFO: usize = 8;
 /// the core's registers never ends.
 const CORE_CLOCK: u32 = 13;
 
+/// The rate in Hz that the firmware gives [`CORE_CLOCK`] when the power is switched on.
+const CORE_RATE: u32 = 648_000_000;
+
 /// The register with a bit for each port that stops its audio clock, and port 0's bit.
 const GATES: usize = 0x08;
 const GATE_SHIFT: usize = 3;
@@ -222,8 +225,9 @@ impl Output for Sound {
     }
 }
 
-/// Have the clock of the port's registers run, without which to read one stops the CPU.  The
-/// firmware leaves it off when the board was restarted from Linux.
+/// Have the clock of the port's registers run, without which to read one stops the CPU.  When the
+/// board was restarted from Linux the firmware leaves it off or without a rate.  Then the rate
+/// that it is set to isn't enough: the firmware must have measured one too.
 fn start_clock() -> Result<()> {
     let clock = || mailbox::get_clock(CORE_CLOCK).map_err(|_| "HDMI's clock is not known");
     let runs = |clock: mailbox::Clock| clock.on && clock.rate > 0;
@@ -231,10 +235,17 @@ fn start_clock() -> Result<()> {
     if runs(before) {
         return Ok(());
     }
-    mailbox::turn_clock_on(CORE_CLOCK).map_err(|_| "HDMI's clock is off for good")?;
+    let turned_on = mailbox::turn_clock_on(CORE_CLOCK);
+    let set = mailbox::set_clock_rate(CORE_CLOCK, CORE_RATE);
     let after = clock()?;
-    println!("hdmi: clock before: {before:?}, after: {after:?}");
-    if runs(after) { Ok(()) } else { Err("HDMI's clock stays off") }
+    let measured = mailbox::measure_clock(CORE_CLOCK);
+    println!("hdmi: clock before: {before:?}, turned on: {turned_on:?}, rate set: {set:?}");
+    println!("hdmi: clock after: {after:?}, measured: {measured:?}");
+    if runs(after) && measured.is_ok_and(|rate| rate > 0) {
+        Ok(())
+    } else {
+        Err("HDMI's clock stays off")
+    }
 }
 
 impl Sound {
