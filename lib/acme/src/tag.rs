@@ -6,7 +6,7 @@
 //! deleted together with what is on both sides, what is typed in its place is the name.
 //!
 //! `Undo` and `Redo` are there when they would do something, and `Put` when there is a name and
-//! the text isn't saved, or was saved under another name.
+//! the text isn't saved, or was saved under another name.  A program can have them not be there.
 
 use alloc::vec::Vec;
 
@@ -53,16 +53,21 @@ pub fn is_kept(name: &[u8]) -> bool {
 }
 
 /// Write the commands that fit `body`, where they aren't there.  `file` is the name that a text
-/// to be saved was opened or saved with last.
-pub fn repair(tag: &mut Sheet, body: &Text, file: Option<&[u8]>) -> Result<(), NoMemory> {
+/// to be saved was opened or saved with last.  `Undo`, `Redo` and `Put` are there only with a menu.
+pub fn repair(
+    tag: &mut Sheet,
+    body: &Text,
+    file: Option<&[u8]>,
+    has_menu: bool,
+) -> Result<(), NoMemory> {
     let end = name_end(tag);
     let is_named = |file: &[u8]| tag.text().slices(0..end).iter().copied().flatten().eq(file);
     let is_put = end > 0 && file.is_some_and(|file| body.is_changed() || !is_named(file));
     let words = [
         (" Del Snarf", true),
-        (" Undo", body.can_undo()),
-        (" Redo", body.can_redo()),
-        (" Put", is_put),
+        (" Undo", has_menu && body.can_undo()),
+        (" Redo", has_menu && body.can_redo()),
+        (" Put", has_menu && is_put),
         (" |", true),
     ];
     let mut commands = [0; COMMANDS_MAX];

@@ -1,31 +1,41 @@
 # Status
 
-Updated: 2026-12-28
+Updated: 2026-12-30
 
-- M7 (storage, `milestones/M7.md`) is done: all of T1 to T8 is merged.
-- M8 (SMP, `milestones/M8.md`) is done, on the Pi 500+ too, and merged.
-- M13 (USB, `milestones/M13.md`) and M14 (Doom, `milestones/M14.md`) work on the Pi 500+ on four CPUs, and are merged.
-- M15 (an SD card image, `milestones/M15.md`): `xtask image` makes a card that starts the Pi 500+ without a network, also with Doom. The card is only read there; writing to it is next (T3), on the card Graham gave for it.
-- M9 (the desktop) goes on in the session that did M8, on `spike/m9-desktop`; its shared memory, windows, screen and scheduler are merged here.
-- Done: M0, M1, M2, M3, M4, M5, M6, M7.
-- Hardware: H3 (netboot served by xtask) is merged and checked against Raspberry Pi OS. H1 (netboot, `hardware/H1.md`) and H4 (console on the header UART, `hardware/H4.md`) passed on the Pi 500+ on 2026-12-27. The kernel with M5-T3a printed every line of `boot-expect/raspi4b.txt` there, exec and typed input included. The debug connector inside the case is untested. M11 (`milestones/M11.md`) runs beside M5 on `spike/m11-pcie`: r9 brings up the PCIe link and the header UART itself, with the stock device tree and no firmware settings.
-- Netboot confirmed working on the Pi 500+ on 2026-12-28, served from the Linux build machine.
-- On the board: `r9-spike1` at 76b62c9, with M7-T4, passed `netboot --header-uart --expect spike/boot-expect/raspi4b.txt` on the Pi 500+ on 2026-12-28, served from the Linux build machine.
-- Waiting on Graham: nothing.
+## Where things are
 
-## Left by M7
+| Milestone | State |
+|---|---|
+| M0 to M8, M11 | done |
+| M9, the desktop | all code is merged, T12 to T19. Left: T17 and T20 on the Pi, and what `milestones/M9-desktop.md` lists under "To try on the Pi" |
+| M10, `acme` | done and merged, T8 and T10b too. Those two haven't been on the Pi |
+| M12, the Pi 500+ | T1 is done. What else belongs in it is not written down yet |
+| M13, USB | done; no real external hub was tried |
+| M14, Doom | done |
+| M15, the SD card image | T1 to T3 and T6 are merged; T3, writing to the card, was only tried in QEMU. T4 (loss of power) and the measuring for T5 are on `spike/m15-t4-power` |
+| M16, Bluetooth | an outline. It needs the board from its first step |
+| M17, debugging | in work: `spike/m17-t1-names`, `spike/m17-t3-crash`, `spike/m17-t11-times` |
+| M18, shared memory | planned and decided; after M17 |
+| M19, everyday tools | in work: `spike/m19-tools` |
+| M20, users; M21, the plumber | outlines; after M18 |
+| M22, networking | a review and Graham's decisions; after M17 to M21 |
 
-- The board: M7-T4 is done with the Pi 500+; M13-T1 is next.
-- The SD card was only tried under QEMU (S-50), and is slow (S-33). The Pi 500+ has another
-  controller, with which it works (M12-T1; written since M15-T3).
-- `diskfs` is at version 2 of its format: an image made before T7 has to be made again.
-- All command checks: 6.3 s in memory, 31.3 s on a virtio disk, 26.1 s with
-  flushes free on the host (one run each). Flushing is not the main cost, so
-  it stays; a block cache is left to S-29.
-- T4 adds 3.3 s to a boot on `raspi4b`.
+## Waiting for Graham
+
+- The board: the desktop, `acme`, writing to the card, sound after a restart from Raspberry Pi OS (S-65), and the
+  Ethernet after a network boot (S-69). One list for one sitting is to be made once M15-T4 is merged.
+- A choice: whether a window goes when its program has ended and one with `&` goes on (S-67).
+- A choice, once it is timed on the board: records of calls in all functions, or only in those that call others (decision 67).
+
+## On the board so far
+
+- `r9-spike1` at 3a28a25 passed `spike/board-expect/pi500.txt` on 2026-12-29 by remote reset, the slot empty (`hardware/rp1-usb.md`).
+- The desktop with its menus and `acme` were used by Graham the same evening, at 136c723 (`milestones/M9-desktop.md`, `milestones/M10.md`).
+- The board starts from the SD card alone, and Doom plays from it.
+- The debug connector inside the case is untested; the console is on the header UART.
 
 ## How to resume
 
-Read `PLAN.md`, `PROCESS.md`, then the current milestone file. `git log
-r9-spike1` shows what has merged. Branches named `spike/m*-t*` are subtasks
-in flight.
+Read `PLAN.md`, `PROCESS.md`, then the milestone. `git log r9-spike1` shows what is merged, and the branches
+`spike/m*-t*` that aren't are in work. Several sessions share the build machine: the gate and stress runs go one at a time, under
+`flock "$(git rev-parse --path-format=absolute --git-common-dir)/r9-gate.lock"`. Nothing is pushed without Graham's leave.

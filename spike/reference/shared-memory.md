@@ -1,8 +1,9 @@
 # Processes that share memory: a review for M18
 
 Written on 2026-12-30 for `milestones/M18.md`, from manuals, papers, specifications and design documents, in our own
-words. No source code of a kernel or another project was opened. **Unverified** marks what is from memory or was
-not found in a source. File and line numbers are of `plan-m17` at 5977378.
+words. No source code of a kernel or another project was opened for it. Later that day the parts about Plan 9 were checked
+against the trees of Plan 9 and 9front, their sources too. **Unverified** marks what is from memory or was
+not found in a source, **corrected** what was wrong or open before the check. File and line numbers are of `plan-m17` at 5977378.
 
 In short:
 
@@ -14,10 +15,42 @@ In short:
 - Most of the work is in the kernel: a page fault that is harmless today would kill a neighbour, and an unmap by a
   neighbour in the middle of a kernel copy would panic.
 
+## Checked against Plan 9 and 9front, 2026-12-30
+
+- **Nothing found speaks against the five decisions.** Two are confirmed from an unexpected side. When memory runs out, both kernels kill
+  **all** that share the heap of the one they chose. And the private stack at one address is what Plan 9's C library builds its data for each process on, so it is a
+  convenience for C, not something that sharing needs.
+- **`RFMEM` is 1 << 5** in both, as assumed.
+- **Changed, 7.2 and T6:** a waiter that a wake has taken off its sleep returns 0 even if the deadline has passed too. Plan 9's semaphore with a limit needs the same rule, and passes the wake on instead.
+- **Changed, 7.3 and T5:** Broken processes (M17) are written into the ends: the end of all leaves one Broken process, the one that faulted, and it keeps the space.
+- **Changed, T2:** `Space` is counted, so `/proc/<pid>/mem` of M17 can hold a reference while it copies. 9front reads memory that way.
+- **Noted, 7.4:** Plan 9 refuses to shrink a heap that is shared, since a neighbour may be in a system call with an address in it. We allow it, because copies may fault after T1. If T1 fails or is late, refuse it too.
+
+Files read, in both trees unless noted. `sys/man/2`: brk, exec, exits, fork, ioproc, lock, notify, rendezvous, segattach, semacquire, thread; of brk, exec, lock, notify and thread only parts, and ioproc only where the two differ. `sys/doc`: 9.ms, in
+parts. `sys/src/9/port`: proc.c, sysproc.c, segment.c, in parts; in 9front also fault.c. `sys/include/libc.h` for the flags. 9front only: `sys/src/9/arm64/mmu.c`, `sys/src/libthread/note.c`,
+`sys/src/libc/9sys/callmain.c`.
+
 ## 1. Plan 9 and 9front
 
 **rfork(2)** <https://9p.io/magic/man2html/2/fork>
-- `RFMEM` shares data and bss, and goes only with `RFPROC`. Stack segments are not affected.
+- `RFMEM` shares data and bss, and goes only with `RFPROC`. Stack segments are not affected. Its value is 1 << 5.
+- What is shared is each segment, not the space (source). Each process has its own list of them, so a `segattach` or `segdetach` by one is **not seen** by
+  the others, while growth of the heap is. In r9 all is shared, attached memory too.
+- 9front: `RFNOMNT` also closes all `#` devices but those for pipes, descriptors, the environment, the console and processes. A fork fails when there is no process slot, where Plan 9 waits.
+
+**What happens to those who share** (source, as the manuals don't say)
+- `exits`: the one ends and gives up its references. The others go on. `atexit` functions run only in the process that registered them (exits(2)).
+- `exec`: the one gets new segments and the others keep the old ones. Attached memory goes along, unless it is marked to be left.
+- A fault, or a note that nobody handles: only the one ends, or stays Broken with its references. The others go on, and may wait for ever for a lock it held.
+- No memory: the kernel picks the largest process and kills it **and all that share its heap**.
+- `brk`: growth is seen by all. A shrink fails with an error while the segment is shared.
+- A plain fork copies each segment under its lock, one after another, so the copy isn't of one instant there either.
+
+**TLBs** (source)
+- Before a page is given back, its entries are cleared, all processes with that segment are marked, and the kernel **waits** until each CPU that runs one has switched or
+  taken a clock tick, and so flushed. Only then the page is freed. The same is done after a fork has made shared pages copy-on-write.
+- 9front also starts a page fault again if a flush came while it was being resolved, since the entry it made may be old.
+- On arm64 each process has its own tables and ASID, so a broadcast for one doesn't reach its neighbours; hence the marks. r9 has one table for a space, and a broadcast is enough.
 
 **The paper** <https://9p.io/sys/doc/9.html>
 - One kind of process; what is shared is chosen bit by bit. The stack is always copied on write.
@@ -26,11 +59,14 @@ In short:
 
 **rendezvous(2)** <https://9p.io/magic/man2html/2/rendezvous>
 - The first of two with one tag sleeps; the second wakes it and they exchange a value. Interrupted, it gives `~0`.
+- Tags belong to a group, which a fork shares unless it has `RFREND`.
 
 **semacquire(2)** <https://9p.io/magic/man2html/2/semacquire>
 - `semacquire(addr, block)` waits until the integer is positive and takes 1. It gives 1, 0 (not to be had, and not to
   block) or -1 (interrupted). `tsemacquire(addr, ms)` waits that long at most. `semrelease(addr, count)` adds, never
   blocks, and gives the new value. The memory may be shared by `RFMEM` or by `segattach`.
+- The sleepers are kept with the segment and found by their virtual address (source). So two programs that attached one segment at different addresses don't meet; with our key they do.
+- One that is woken but leaves for a note or a timeout wakes the next in its place (source).
 
 ***Semaphores in Plan 9***, Mullender and Cox <https://swtch.com/semaphore.pdf>
 - Reason: a real-time process must wake another without a risk of blocking, which `rendezvous` can't promise.
@@ -47,25 +83,25 @@ In short:
   a sleep. The authors want automatic checks of such code, not only tests.
 
 **lock(2)** <https://9p.io/magic/man2html/2/lock>
-- Spin locks are discouraged. After failures `lock` sleeps, first 0 ms, later up to a second.
+- Spin locks are discouraged. After failures `lock` sleeps: a thousand times 0 ms, then a thousand times 100 ms, then a second each.
 - `rsleep` gives up its `QLock` and sleeps in one step. A fork with a lock held in shared memory is an error.
 
 **thread(2)**, **ioproc(2)** <https://9p.io/magic/man2html/2/thread> <https://9p.io/magic/man2html/2/ioproc>
-- Procs are processes made with shared memory. Threads are coroutines in one proc and switch only when they wait.
+- Procs are processes made with `RFPROC`, `RFMEM` and `RFNOWAIT`. Threads are coroutines in one proc and switch only when they wait.
 - Thread stacks are in shared memory, so pointers to variables on them are good in every proc.
 - Channels carry messages of one size, with or without a buffer. `alt` waits for one of several.
 - A blocking system call stops all threads of its proc, so an `ioproc` makes it in a proc of its own.
 - `threadexits` ends a thread, `threadexitsall` the program. `procexec` replaces one proc, which has only one thread.
 
 **notify(2)** <https://9p.io/magic/man2html/2/notify>
-- The handler belongs to a process, and a fork keeps it. The page doesn't say what notes do to those who share memory.
+- The handler belongs to a process, and a fork keeps it. A note is for one process, also among those who share memory (source).
+- **exec(2)**: data private to each process is at one address, since each has its own stack there. r9 has `TPIDR_EL0` for it.
 
-**9front**: its manual (man.9front.org) refused the download, so all of it is unverified: the same calls, with
-`semacquire` and `tsemacquire`, and `RFNOMNT` in `rfork`.
+**9front**: the calls are the same, with the same meaning. **Corrected**: this was all unverified. rendezvous(2), semacquire(2) and segattach(2) have not changed by a word.
 
 **Go on Plan 9** <https://go.dev/wiki/Plan9>
 - It needs a kernel with `tsemacquire` and `nsec`: a runtime wants a wait with a limit and a monotonic clock. That each
-  of its threads is an `RFMEM` process with a semaphore of its own is unverified.
+  of its threads is an `RFMEM` process with a semaphore of its own is unverified: neither tree has Go, and no manual speaks of its needs.
 
 ## 2. QNX
 
@@ -152,7 +188,7 @@ In short:
 | An absolute deadline (Fuchsia) | An interrupted wait goes on without sums |
 | Thread stacks in shared memory (thread(2)) | Rust needs it, and one page table is enough |
 | `scope` and join as the usual way | No thread outlives what it borrows |
-| `exec` of one leaves the others (Plan 9) | A thread can start a command without a copy of the memory |
+| `exec` of one leaves the others (Plan 9, confirmed) | A thread can start a command without a copy of the memory |
 
 | Avoid | Why |
 |---|---|
@@ -170,7 +206,7 @@ In short:
 ### 7.1 rfork with RFMEM
 
 `rfork(flags, entry, stack_len, arg)`, with `flags` in x0 as now and the rest in x1 to x3. `RFMEM` is 1 << 5, Plan 9's
-number (unverified). Without it the call is as today.
+number. Without it the call is as today.
 
 - Only with `RFPROC`. All other flags mean what they do now. The child is an ordinary process with a pid, its own error
   string, current directory, alarm and notes.
@@ -203,8 +239,8 @@ segment meet. Not the physical page: a copy on write changes that.
    where Plan 9 could not, since user memory is always resident. If the read faults it lets go, resolves the fault and starts again.
 2. The waker changes the word first and then takes `procs`. If its hold is first, the waiter's read sees the change. If the
    waiter's is first, the waker finds it asleep.
-3. A process that a wake has taken off its sleep returns 0, also if a note is due by then. The note comes after the return.
-   So a wake is never spent on one who reports `interrupted`. `sleep.rs:134` has the same order.
+3. A process that a wake has taken off its sleep returns 0, also if a note is due or the deadline has passed by then. The note comes after the return.
+   So a wake is never spent on one who reports `interrupted` or 2. `sleep.rs:134` has the same order.
 4. A wake is lost with a process that is killed before it acts on it. In one space all die, so nobody waits for it. In a
    shared segment another program can hang, as with any lock there.
 
@@ -223,11 +259,13 @@ matters since `procs` is a busy lock (S-37).
 | `exec` that succeeds | leaves with a new space; its old stack is unmapped | go on |
 | `exec` that fails | goes on as before | nothing |
 
-- **Why all die**, unlike Plan 9: the dead one may hold a lock, or have half changed the heap. Its stack may be lent to others,
+- **Why all die**, unlike Plan 9 (except when memory runs out): the dead one may hold a lock, or have half changed the heap. Its stack may be lent to others,
   who would read freed memory. And the parent waits for the first process and must hear of the fault.
 - The end of all: in one hold of `procs` the reason is put in the space, and each member is marked to die and woken. `rfork`
   looks for the mark in the hold that makes the child (`fork.rs:257`), so none is born after. The CPUs they run on are interrupted,
   or it takes until the next tick. One in a sleep that can't be interrupted ends later, and the memory stays until then.
+- **Broken** (M17): after a fault the one that faulted stays Broken with a reference to the space; the others end. So it is one of the four, and its memory is what the fault left, but for what the others did
+  until they ended. Its parent hears at once, but it stays a **member** until it is freed: else the last of the others would unmap the text and the attached memory that a debugger wants to see.
 - **Notes** go to one process. A note to a group goes to each member, threads too. A thread stays in the group, so
   that ^C also reaches the commands it starts.
 - Children belong to the process that forked them. When a thread ends, nobody can wait for its commands.
@@ -324,11 +362,11 @@ Each is about a day of an agent's work or less. All architectures build without 
 | # | Work | Done when |
 |---|---|---|
 | T1 | Copies of user memory that may fault, in `umem` and aarch64 | A self-test unmaps the page under a copy and gets `bad address`; the timing of `read` is no worse |
-| T2 | `Space` with its counts and `changing`, still one member each | No test changes its meaning; the leak checks pass; the audit has the new locks |
+| T2 | `Space` with its counts and `changing`, still one member each; reads of `/proc/<pid>/mem` hold a reference | No test changes its meaning; a target that ends during a read does no harm; the leak checks pass; the audit has the new locks |
 | T3 | The lock `space`, and faults that look again | Two kernel processes write and read the same copied pages on 2 CPUs with no fault and no lost page; without the lock it fails |
 | T4 | `RFMEM`: entry, stack, argument; `exits` of one; the last one frees | A self-test starts and ends 10 000 of them and all memory is back; a stack that overflows faults |
-| T5 | The end of all, `exitsall`, `exec` of one | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU |
-| T6 | `waitword`, `wakeword` | Host tests of 7.2, 1 to 4; two programs meet in a `#g` segment; two processes pass a turn a million times |
+| T5 | The end of all, `exitsall`, `exec` of one | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
+| T6 | `waitword`, `wakeword` | Host tests of 7.2, 1 to 4, also with a wake and the deadline in one tick; two programs meet in a `#g` segment; two processes pass a turn a million times |
 | T7 | `libr9`: the block, notes, output buffers | The self-tests pass; a note in one thread doesn't stop another's allocation |
 | T8 | `libr9`: heap, `sbrk`, reports, `fork`, `exits` | 4 processes allocate for a minute while one forks and execs |
 | T9 | `lib/thread`: `Mutex`, `Condvar`, `Semaphore`, `Once`, the names of semacquire(2) | loom and Miri pass; an ordering that is made weaker fails |
@@ -340,7 +378,7 @@ T1 to T3 change nothing that a program sees, and can be merged by themselves. T9
 
 ## 10. Decisions for the user
 
-1. **A fault or a kill of one ends all.** Recommended. Plan 9 lets the others go on (its manual doesn't promise either).
+1. **A fault or a kill of one ends all.** Recommended. Plan 9 lets the others go on after a fault or a kill, and kills all of them when memory runs out (seen in its source; the manual says neither).
 2. **The stack is shared, and the child starts at an entry**, not after the call as in Plan 9. Recommended: safe Rust needs it. C written for Plan 9's `rfork(RFMEM)` would have to change.
 3. **The kernel has `waitword` and `wakeword`; semaphores and `rendezvous` are functions.** Recommended. The other way is Plan 9's three calls,
    closer in name, with more in the kernel and timeouts that are harder to get right. `rendezvous` is written only when a program wants it.
@@ -350,7 +388,7 @@ T1 to T3 change nothing that a program sees, and can be merged by themselves. T9
 
 ## 11. Not verified
 
-- All of 9front, and how Go's threads are made on Plan 9.
-- The numbers and facts marked above: `RFMEM`, the Cortex-A72 without LSE, what `std` needs in full, QNX's fault of a thread.
+- How Go's threads are made on Plan 9.
+- The facts marked above: the Cortex-A72 without LSE, what `std` needs in full, QNX's fault of a thread.
 - Two searches for Go on Plan 9 gave links to source code with a summary by the search tool. None was opened, and nothing here is from them.
 - No code was run for this sheet. That `ldtr` and `sttr` are as fast as the copy now is for T1 to measure.
