@@ -1,6 +1,6 @@
 #!/bin/rc
 # How fast the disk is, for a card that r9 started from: a program is started, a file is saved and
-# much is read, each three times. The first number is the seconds it took. On the
+# much is read, each three times. The number with r is the seconds it took. On the
 # disk only $home/speed is written.
 rfork e
 small=/tmp/speed.$pid
