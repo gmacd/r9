@@ -29,7 +29,7 @@ pub trait World {
     fn write(&mut self, bytes: &[u8]);
     /// Tell of `err` in the line `line`.
     fn report(&mut self, line: usize, err: Error);
-    /// Whether what is being done should end.  It counts once.
+    /// Whether what is being done should end.  It counts once, and is asked very often.
     fn is_interrupted(&mut self) -> bool;
 }
 
@@ -189,9 +189,10 @@ impl Calculator {
     /// Do one step, and return where to go on if that isn't the next one.
     fn step(&mut self, step: &Step, world: &mut dyn World) -> Result<Option<usize>, Error> {
         let scale = self.scale as usize;
+        let stop = &mut || world.is_interrupted();
         match step {
             Step::Number(number) => self.push(number.clone()),
-            Step::Digits(digits) => self.push(Rc::new(Number::parse(digits, self.ibase)?)),
+            Step::Digits(digits) => self.push(Rc::new(Number::parse(digits, self.ibase, stop)?)),
             Step::Last => self.push(self.last.clone()),
             &Step::Load(place, keeps_index) => {
                 let index = self.index(place)?;
@@ -219,10 +220,10 @@ impl Calculator {
                 let result = match operator {
                     b'+' => a.add(&b),
                     b'-' => a.subtract(&b),
-                    b'*' => a.multiply(&b, scale),
-                    b'/' => a.divide(&b, scale),
-                    b'%' => a.remainder(&b, scale),
-                    _ => a.power(&b, scale),
+                    b'*' => a.multiply(&b, scale, stop),
+                    b'/' => a.divide(&b, scale, stop),
+                    b'%' => a.remainder(&b, scale, stop),
+                    _ => a.power(&b, scale, stop),
                 };
                 self.push(Rc::new(result?));
             }
@@ -231,7 +232,7 @@ impl Calculator {
                 self.push(Rc::new(number));
             }
             Step::Root => {
-                let root = self.pop().root(scale)?;
+                let root = self.pop().root(scale, stop)?;
                 self.push(Rc::new(root));
             }
             Step::Length => {
@@ -257,9 +258,10 @@ impl Calculator {
             Step::Drop => _ = self.pop(),
             Step::Print => {
                 self.last = self.pop();
-                print(&self.last.text(self.obase), world);
+                let text = self.last.text(self.obase, stop)?;
+                print(&text, world)?;
             }
-            Step::Text(text) => world.write(text.as_bytes()),
+            Step::Text(text) => world.write(text),
             Step::Jump(to) => return Ok(Some(*to)),
             Step::JumpUnless(comparison, to) => {
                 let (b, a) = (self.pop(), self.pop());
@@ -375,10 +377,14 @@ impl Calculator {
 }
 
 /// Print a number, on as many lines as it needs.
-fn print(text: &str, world: &mut dyn World) {
+fn print(text: &str, world: &mut dyn World) -> Result<(), Error> {
     let mut lines = text.as_bytes().chunks(LINE_LEN).peekable();
     while let Some(line) = lines.next() {
         world.write(line);
         world.write(if lines.peek().is_some() { b"\\\n" } else { b"\n" });
+        if lines.peek().is_some() && world.is_interrupted() {
+            return Err(ERR_INTERRUPTED);
+        }
     }
+    Ok(())
 }

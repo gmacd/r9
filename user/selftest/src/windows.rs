@@ -107,6 +107,15 @@ pub fn check(screen: &Screen) {
         (122, 132, 0xff00_00ff),
         (321, 200, FRAME),
     ]);
+    let dir = wctl.trim_end_matches("wctl");
+    let files = ["mouse", "kbd", "cons", "label"].map(|name| format!("{dir}{name}"));
+    let kinds = capture("/boot/bin/file", &files.each_ref().map(String::as_str), b"").output;
+    let kinds: Vec<&str> = kinds
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(_, kind)| kind.trim())
+        .collect();
+    expect(kinds == ["device", "device", "device", "ASCII text"], "file reads from a window");
     write_file(&wctl, b"delete");
     screen.expect_all(&[(70, 70, BACKGROUND), (122, 132, BLACK)]);
 

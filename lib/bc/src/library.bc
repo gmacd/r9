@@ -1,13 +1,15 @@
 /* The mathematical library.  Each function calculates with more digits than are wanted, and
  * drops them at the end. */
 
-/* e to the power of x: the series for x / 2^n, which is then squared n times. */
+/* e to the power of x: the series for x / 2^n, which is then squared n times.  A power that has
+ * no digit but 0 is known before. */
 define e(x) {
 	auto i, m, n, s, t, y
 	t = scale
 	if (x < 0) {
 		m = 1
 		x = -x
+		if (.43 * x > t + 1) return 0
 	}
 	scale = t + .44 * x + 2 * length(x) + 10
 	while (x > .1) {

@@ -610,9 +610,9 @@ fn check_bc_fmt_file() {
     misused("fmt", "[-j] [-l n] [-w n] [-i n] [file ...]", &[&["-l"], &["-l0"], &["-ix"], &["-q"]]);
 
     make_file("empty", b"", 0o644);
-    shell("tar cf a.tar text; file a.tar empty text /tmp /dev/null /boot/rc/bin/dircp")
+    shell("tar cf a.tar text; file a.tar empty text /tmp /dev/null /dev/consctl /boot/rc/bin/dircp")
         .expect_ok(
-            "a.tar:              tar archive\nempty:              empty\ntext:               ASCII text\n/tmp:               directory\n/dev/null:          device\n/boot/rc/bin/dircp: rc script\n",
+            "a.tar:              tar archive\nempty:              empty\ntext:               ASCII text\n/tmp:               directory\n/dev/null:          device\n/dev/consctl:       device\n/boot/rc/bin/dircp: rc script\n",
     );
     makes("file", &["-m", "text"], b"", "text: text/plain\n");
     shell("cat text | file; file </dev/cons; echo x | file -m")

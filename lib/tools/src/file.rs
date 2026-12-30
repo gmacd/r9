@@ -17,6 +17,7 @@ pub struct Kind {
 
 const BYTES: &str = "application/octet-stream";
 const PLAIN: &str = "text/plain";
+const LATIN: &str = "text/plain;charset=iso-8859-1";
 const TROFF: &str = "text/troff";
 
 /// A directory, which is asked for before anything is read.
@@ -25,55 +26,62 @@ pub const DIRECTORY: Kind = Kind::new("directory", BYTES);
 /// A device, from which nothing is read.
 pub const DEVICE: Kind = Kind::new("device", BYTES);
 
-/// What files of a kind begin with, or have at a place near the beginning.
-const MARKS: [(usize, &[u8], Kind); 37] = [
-    (0, b"\x1f\x8b", Kind::new("gzip compressed", "application/gzip")),
-    (0, b"\x1f\x9d", Kind::new("compress compressed", "application/x-compress")),
-    (0, b"BZh", Kind::new("bzip2 compressed", "application/x-bzip2")),
-    (0, b"\xfd7zXZ\0", Kind::new("xz compressed", "application/x-xz")),
-    (0, b"\x28\xb5\x2f\xfd", Kind::new("zstd compressed", "application/zstd")),
-    (0, b"PK\x03\x04", Kind::new("zip archive", "application/zip")),
-    (0, b"PK\x05\x06", Kind::new("empty zip archive", "application/zip")),
-    (0, b"!<arch>\n", Kind::new("ar archive", "application/x-archive")),
-    (0, b"070701", Kind::new("cpio archive", "application/x-cpio")),
-    (0, b"070702", Kind::new("cpio archive", "application/x-cpio")),
-    (0, b"070707", Kind::new("cpio archive", "application/x-cpio")),
-    (0, b"\x89PNG\r\n\x1a\n", Kind::new("PNG image", "image/png")),
-    (0, b"GIF87a", Kind::new("GIF image", "image/gif")),
-    (0, b"GIF89a", Kind::new("GIF image", "image/gif")),
-    (0, b"\xff\xd8\xff", Kind::new("JPEG image", "image/jpeg")),
-    (0, b"II\x2a\0", Kind::new("TIFF image", "image/tiff")),
-    (0, b"MM\0\x2a", Kind::new("TIFF image", "image/tiff")),
-    (0, b"compressed\n", Kind::new("compressed Plan 9 image", BYTES)),
-    (0, b"%PDF-", Kind::new("PDF", "application/pdf")),
-    (0, b"%!PS", Kind::new("PostScript", "application/postscript")),
-    (8, b"WAVEfmt ", Kind::new("WAVE sound", "audio/wav")),
-    (8, b"AVI LIST", Kind::new("AVI video", "video/x-msvideo")),
-    (8, b"WEBPVP8", Kind::new("WebP image", "image/webp")),
-    (8, b"AIFF", Kind::new("AIFF sound", "audio/aiff")),
-    (0, b"fLaC", Kind::new("FLAC sound", "audio/flac")),
-    (0, b"OggS", Kind::new("Ogg stream", "application/ogg")),
-    (0, b"ID3", Kind::new("MP3 sound", "audio/mpeg")),
-    (4, b"ftyp", Kind::new("MP4 video or sound", "video/mp4")),
-    (0, b"\xd0\x0d\xfe\xed", Kind::new("device tree", BYTES)),
-    (0, b"IWAD", Kind::new("Doom game data", BYTES)),
-    (0, b"PWAD", Kind::new("Doom game data", BYTES)),
-    (0, b"\0asm", Kind::new("WebAssembly program", "application/wasm")),
-    (0, b"\xef\xbb\xbf", Kind::new("UTF-8 text with a byte order mark", PLAIN)),
-    (0, b"\xff\xfe\0\0", Kind::new("UTF-32 text, little-endian", "text/plain;charset=utf-32")),
-    (0, b"\0\0\xfe\xff", Kind::new("UTF-32 text, big-endian", "text/plain;charset=utf-32")),
-    (0, b"\xff\xfe", Kind::new("UTF-16 text, little-endian", "text/plain;charset=utf-16")),
-    (0, b"\xfe\xff", Kind::new("UTF-16 text, big-endian", "text/plain;charset=utf-16")),
+/// What containers begin with and have at a place behind it, between which is a length.
+const CONTAINERS: [(&[u8], usize, &[u8], Kind); 5] = [
+    (b"RIFF", 8, b"WAVEfmt ", Kind::new("WAVE sound", "audio/wav")),
+    (b"RIFF", 8, b"AVI LIST", Kind::new("AVI video", "video/x-msvideo")),
+    (b"RIFF", 8, b"WEBPVP8", Kind::new("WebP image", "image/webp")),
+    (b"FORM", 8, b"AIFF", Kind::new("AIFF sound", "audio/aiff")),
+    (b"\0\0", 4, b"ftyp", Kind::new("MP4 video or sound", "video/mp4")),
 ];
 
-/// The scripts that are told apart, by their blocks in Unicode.
-const SCRIPTS: [(u32, u32, &str); 25] = [
+/// What files of a kind begin with.
+const MARKS: [(&[u8], Kind); 31] = [
+    (b"\x1f\x8b", Kind::new("gzip compressed", "application/gzip")),
+    (b"\x1f\x9d", Kind::new("compress compressed", "application/x-compress")),
+    (b"BZh", Kind::new("bzip2 compressed", "application/x-bzip2")),
+    (b"\xfd7zXZ\0", Kind::new("xz compressed", "application/x-xz")),
+    (b"\x28\xb5\x2f\xfd", Kind::new("zstd compressed", "application/zstd")),
+    (b"PK\x03\x04", Kind::new("zip archive", "application/zip")),
+    (b"PK\x05\x06", Kind::new("empty zip archive", "application/zip")),
+    (b"!<arch>\n", Kind::new("ar archive", "application/x-archive")),
+    (b"070701", Kind::new("cpio archive", "application/x-cpio")),
+    (b"070702", Kind::new("cpio archive", "application/x-cpio")),
+    (b"070707", Kind::new("cpio archive", "application/x-cpio")),
+    (b"\x89PNG\r\n\x1a\n", Kind::new("PNG image", "image/png")),
+    (b"GIF87a", Kind::new("GIF image", "image/gif")),
+    (b"GIF89a", Kind::new("GIF image", "image/gif")),
+    (b"\xff\xd8\xff", Kind::new("JPEG image", "image/jpeg")),
+    (b"II\x2a\0", Kind::new("TIFF image", "image/tiff")),
+    (b"MM\0\x2a", Kind::new("TIFF image", "image/tiff")),
+    (b"%PDF-", Kind::new("PDF", "application/pdf")),
+    (b"%!PS", Kind::new("PostScript", "application/postscript")),
+    (b"fLaC", Kind::new("FLAC sound", "audio/flac")),
+    (b"OggS", Kind::new("Ogg stream", "application/ogg")),
+    (b"ID3", Kind::new("MP3 sound", "audio/mpeg")),
+    (b"\xd0\x0d\xfe\xed", Kind::new("device tree", BYTES)),
+    (b"IWAD", Kind::new("Doom game data", BYTES)),
+    (b"PWAD", Kind::new("Doom game data", BYTES)),
+    (b"\0asm", Kind::new("WebAssembly program", "application/wasm")),
+    (b"\xef\xbb\xbf", Kind::new("UTF-8 text with a byte order mark", PLAIN)),
+    (b"\xff\xfe\0\0", Kind::new("UTF-32 text, little-endian", "text/plain;charset=utf-32")),
+    (b"\0\0\xfe\xff", Kind::new("UTF-32 text, big-endian", "text/plain;charset=utf-32")),
+    (b"\xff\xfe", Kind::new("UTF-16 text, little-endian", "text/plain;charset=utf-16")),
+    (b"\xfe\xff", Kind::new("UTF-16 text, big-endian", "text/plain;charset=utf-16")),
+];
+
+/// The scripts that are told apart, by the names and the ranges of Unicode's blocks.
+const SCRIPTS: [(u32, u32, &str); 39] = [
     (0x0080, 0x024f, "Latin"),
     (0x0370, 0x03ff, "Greek"),
     (0x0400, 0x052f, "Cyrillic"),
     (0x0530, 0x058f, "Armenian"),
     (0x0590, 0x05ff, "Hebrew"),
     (0x0600, 0x06ff, "Arabic"),
+    (0x0700, 0x074f, "Syriac"),
+    (0x0750, 0x077f, "Arabic"),
+    (0x0780, 0x07bf, "Thaana"),
+    (0x07c0, 0x07ff, "NKo"),
     (0x0900, 0x097f, "Devanagari"),
     (0x0980, 0x09ff, "Bengali"),
     (0x0a00, 0x0a7f, "Gurmukhi"),
@@ -83,16 +91,26 @@ const SCRIPTS: [(u32, u32, &str); 25] = [
     (0x0c00, 0x0c7f, "Telugu"),
     (0x0c80, 0x0cff, "Kannada"),
     (0x0d00, 0x0d7f, "Malayalam"),
+    (0x0d80, 0x0dff, "Sinhala"),
     (0x0e00, 0x0e7f, "Thai"),
     (0x0e80, 0x0eff, "Lao"),
     (0x0f00, 0x0fff, "Tibetan"),
+    (0x1000, 0x109f, "Myanmar"),
     (0x10a0, 0x10ff, "Georgian"),
-    (0x1100, 0x11ff, "Korean"),
+    (0x1100, 0x11ff, "Hangul"),
+    (0x1200, 0x137f, "Ethiopic"),
+    (0x13a0, 0x13ff, "Cherokee"),
+    (0x1780, 0x17ff, "Khmer"),
+    (0x1800, 0x18af, "Mongolian"),
     (0x1e00, 0x1eff, "Latin"),
-    (0x3040, 0x30ff, "Japanese"),
-    (0x3100, 0x312f, "Chinese"),
-    (0x4e00, 0x9fff, "Chinese characters"),
-    (0xac00, 0xd7af, "Korean"),
+    (0x1f00, 0x1fff, "Greek"),
+    (0x3040, 0x309f, "Hiragana"),
+    (0x30a0, 0x30ff, "Katakana"),
+    (0x3100, 0x312f, "Bopomofo"),
+    (0x3400, 0x4dbf, "CJK"),
+    (0x4e00, 0x9fff, "CJK"),
+    (0xac00, 0xd7af, "Hangul"),
+    (0xf900, 0xfaff, "CJK"),
 ];
 
 /// How many scripts are named.
@@ -104,7 +122,10 @@ const REQUESTS: [&[u8]; 12] =
 
 /// Words at the start of lines, without what is before them, that Rust and C have.
 const RUST: [&[u8]; 10] =
-    [b"use ", b"pub ", b"fn ", b"impl ", b"impl<", b"mod ", b"let ", b"#[", b"#![", b"///"];
+    [b"pub ", b"fn ", b"impl ", b"impl<", b"mod ", b"#[", b"#![", b"use ", b"let ", b"///"];
+
+/// How many of the [`RUST`] words, from the first on, few other languages have.
+const RUST_ONLY: usize = 7;
 const C: [&[u8]; 11] = [
     b"#include",
     b"#define",
@@ -137,7 +158,13 @@ impl Kind {
         }
         let is_there =
             |at: usize, mark: &[u8]| head.get(at..).is_some_and(|at| at.starts_with(mark));
-        if let Some((_, _, kind)) = MARKS.iter().find(|(at, mark, _)| is_there(*at, mark)) {
+        if let Some((_, kind)) = MARKS.iter().find(|(mark, _)| head.starts_with(mark)) {
+            return kind.clone();
+        }
+        if let Some((.., kind)) = CONTAINERS
+            .iter()
+            .find(|(start, at, mark, _)| head.starts_with(start) && is_there(*at, mark))
+        {
             return kind.clone();
         }
         let found = [elf, dos, tar, image, script];
@@ -146,7 +173,10 @@ impl Kind {
         }
         let Some(text) = text(head) else { return Kind::new("binary", BYTES) };
         let found = [manual, mail, html, source, font, english];
-        found.iter().find_map(|kind| kind(text)).unwrap_or_else(|| characters(text))
+        let is_utf8 = matches!(text, Cow::Borrowed(_));
+        found.iter().find_map(|kind| kind(&text)).unwrap_or_else(|| {
+            if is_utf8 { characters(&text) } else { Kind::new("Latin-1 text", LATIN) }
+        })
     }
 }
 
@@ -193,8 +223,12 @@ fn tar(head: &[u8]) -> Option<Kind> {
     Some(Kind::new("tar archive", "application/x-tar"))
 }
 
-/// Five fields of eleven places and a blank: the depth or the channels, and the corners.
+/// Five fields of eleven places and a blank: the depth or the channels, and the corners.  A word in
+/// front says that what follows them is compressed.
 fn image(head: &[u8]) -> Option<Kind> {
+    if let Some(head) = head.strip_prefix(b"compressed\n") {
+        return image(head).map(|_| Kind::new("compressed Plan 9 image", BYTES));
+    }
     let mut fields = head.get(..60)?.chunks(12).map(|field| {
         let (text, blank) = field.split_at(11);
         let text = core::str::from_utf8(text).ok()?.trim_start();
@@ -217,24 +251,40 @@ fn script(head: &[u8]) -> Option<Kind> {
     let line = head.strip_prefix(b"#!")?.split(|&byte| byte == b'\n').next()?;
     let line = core::str::from_utf8(line).ok()?;
     let mut words = line.split_ascii_whitespace();
-    let mut program = words.next()?.rsplit('/').next()?;
+    let mut program = words.next().filter(|path| path.starts_with('/'))?.rsplit('/').next()?;
     if program == "env" {
-        program = words.next().unwrap_or(program);
+        program =
+            words.find(|word| !word.starts_with('-') && !word.contains('=')).unwrap_or(program);
     }
     let is_plain = !program.is_empty() && program.bytes().all(|byte| byte.is_ascii_graphic());
     is_plain.then(|| Kind { words: format!("{program} script").into(), mime: PLAIN })
 }
 
-/// All of `head` as text, but for a character that is cut at its end.
-fn text(head: &[u8]) -> Option<&str> {
+/// All of `head` as text, but for a character that is cut at its end.  What isn't UTF-8 can be Latin-1.
+fn text(head: &[u8]) -> Option<Cow<'_, str>> {
     let text = match core::str::from_utf8(head) {
         Ok(text) => text,
         Err(err) if err.error_len().is_none() => {
             core::str::from_utf8(&head[..err.valid_up_to()]).ok()?
         }
-        Err(_) => return None,
+        Err(_) => return latin(head).map(Cow::Owned),
     };
-    (!text.is_empty() && !text.contains('\0')).then_some(text)
+    (!text.is_empty() && !text.contains('\0')).then_some(Cow::Borrowed(text))
+}
+
+/// `head` as Latin-1, if no byte is a control character and three of four are ASCII.
+fn latin(head: &[u8]) -> Option<String> {
+    let is_control = |byte: &u8| char::from(*byte).is_control() && !byte.is_ascii_whitespace();
+    let ascii = head.iter().filter(|byte| byte.is_ascii()).count();
+    let is_latin = !head.iter().any(is_control) && ascii * 4 >= head.len() * 3;
+    is_latin.then(|| head.iter().copied().map(char::from).collect())
+}
+
+/// The lines of `text`, without the last one if the end of what was looked at may have cut it.
+fn whole_lines(text: &str) -> core::str::Lines<'_> {
+    let is_cut = text.len() + 4 > HEAD_LEN;
+    let end = if is_cut { text.rfind('\n').unwrap_or(0) } else { text.len() };
+    text[..end].lines()
 }
 
 fn manual(text: &str) -> Option<Kind> {
@@ -242,14 +292,20 @@ fn manual(text: &str) -> Option<Kind> {
     if request.starts_with(b"TH ") {
         return Some(Kind::new("manual page", TROFF));
     }
-    REQUESTS.iter().any(|name| request.starts_with(name)).then(|| Kind::new("troff text", TROFF))
+    let is_request = |name: &&[u8]| {
+        let rest = request.strip_prefix(*name);
+        rest.is_some_and(|rest| {
+            *name == b"\\\"" || rest.first().is_none_or(u8::is_ascii_whitespace)
+        })
+    };
+    REQUESTS.iter().any(is_request).then(|| Kind::new("troff text", TROFF))
 }
 
 fn mail(text: &str) -> Option<Kind> {
     if text.starts_with("From ") {
         return Some(Kind::new("mailbox", "application/mbox"));
     }
-    let lines = text.lines().take_while(|line| !line.is_empty());
+    let lines = whole_lines(text).take_while(|line| !line.is_empty());
     let mut count = 0;
     for line in lines.filter(|line| !line.starts_with([' ', '\t'])) {
         let (name, _) = line.split_once(':')?;
@@ -271,10 +327,11 @@ fn source(text: &str) -> Option<Kind> {
         lines.filter(|line| words.iter().any(|word| line.starts_with(word))).count()
     };
     let (rust, c) = (count(&RUST), count(&C));
-    if rust.max(c) < LINES_MIN || !text.contains([';', '{']) {
+    let is_rust = rust > c && count(&RUST[..RUST_ONLY]) > 0;
+    if (if is_rust { rust } else { c }) < LINES_MIN || !text.contains([';', '{']) {
         return None;
     }
-    Some(if rust > c {
+    Some(if is_rust {
         Kind::new("Rust source", "text/x-rust")
     } else {
         Kind::new("C source", "text/x-c")
@@ -283,18 +340,23 @@ fn source(text: &str) -> Option<Kind> {
 
 /// A height and an ascent, and then lines of a range, perhaps an offset, and a file.
 fn font(text: &str) -> Option<Kind> {
-    let is_number = |word: &str| {
-        let digits = word.strip_prefix("0x").unwrap_or(word);
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    let is_number = |word: &&str| {
+        word.strip_prefix("0x")
+            .map_or_else(|| word.parse(), |hex| u32::from_str_radix(hex, 16))
+            .is_ok()
     };
-    let mut lines = text.lines();
+    let mut lines = whole_lines(text);
     let sizes: Vec<&str> = lines.next()?.split_ascii_whitespace().collect();
     if sizes.len() != 2 || !sizes.iter().all(|size| size.parse::<u32>().is_ok()) {
         return None;
     }
-    let mut words = lines.next()?.split_ascii_whitespace();
-    let is_range = words.next().is_some_and(is_number) && words.next().is_some_and(is_number);
-    (is_range && words.next().is_some()).then(|| Kind::new("Plan 9 font", PLAIN))
+    let is_range = |line: &str| {
+        let words: Vec<&str> = line.split_ascii_whitespace().collect();
+        words.split_last().is_some_and(|(name, numbers)| {
+            matches!(numbers.len(), 2 | 3) && numbers.iter().all(is_number) && !is_number(name)
+        })
+    };
+    (is_range(lines.next()?) && lines.all(is_range)).then(|| Kind::new("Plan 9 font", PLAIN))
 }
 
 fn english(text: &str) -> Option<Kind> {
@@ -372,6 +434,18 @@ mod tests {
             (b"#!/bin/rc\necho", "rc script"),
             (b"#! /usr/bin/env python3 -I\n", "python3 script"),
             (b"#!\n", "ASCII text"),
+            (b"#!/usr/bin/env -S A=b python3 -I\n", "python3 script"),
+            (b"#![no_std]\n", "ASCII text"),
+            (b"RIFF\x10\0\0\0AVI LIST", "AVI video"),
+            (b"RIFF\x10\0\0\0WEBPVP8 ", "WebP image"),
+            (b"FORM\0\0\0\x10AIFFCOMM", "AIFF sound"),
+            (b"\0\0\0\x18ftypisom", "MP4 video or sound"),
+            (b"the new AIFF format", "ASCII text"),
+            (b"the ftyp box", "ASCII text"),
+            (b"compressed\nor not", "ASCII text"),
+            (b"070701", "cpio archive"),
+            (b"Gr\xfc\xdfe aus K\xf6ln, viele", "Latin-1 text"),
+            (b"Gr\xfc\xdfe aus K\x81ln, viele", "binary"),
             (b"          8           0           0          10          10 x", "ASCII text"),
         ] {
             assert_eq!(words(head), wanted, "{head:?}");
@@ -387,6 +461,7 @@ mod tests {
         };
         assert_eq!(elf(2, 1, [2, 0, 183, 0]), "ELF program, 64 bits, aarch64");
         assert_eq!(elf(2, 1, [1, 0, 243, 0]), "ELF object, 64 bits, RISC-V");
+        assert_eq!(elf(2, 1, [4, 0, 62, 0]), "ELF dump, 64 bits, x86-64");
         assert_eq!(elf(1, 2, [0, 3, 0, 20]), "ELF library or program, 32 bits, PowerPC");
         assert_eq!(elf(2, 1, [2, 0, 0, 1]), "ELF program, 64 bits, machine 256");
         assert_eq!(words(b"\x7fELF"), "ELF file, 32 bits, unknown machine");
@@ -399,10 +474,17 @@ mod tests {
         assert_eq!(words(image("k8").as_bytes()), "Plan 9 image or subfont, k8");
         assert_eq!(words(image("r5g6b5").as_bytes()), "Plan 9 image or subfont, r5g6b5");
         assert_eq!(words(image("3").as_bytes()), "Plan 9 image or subfont, 3");
+        let compressed = ["compressed\n", &image("k8")].concat();
+        assert_eq!(words(compressed.as_bytes()), "compressed Plan 9 image");
+        assert_eq!(words(image("3").replace("-1", " x").as_bytes()), "ASCII text");
         assert_eq!(words(image("9").as_bytes()), "ASCII text");
         assert_eq!(words(image("q8").as_bytes()), "ASCII text");
         assert_eq!(words(b"16 12\n0x0000 0x00ff latin1.8x16\n"), "Plan 9 font");
-        assert_eq!(words(b"16 12\n1 2\n"), "ASCII text");
+        assert_eq!(words(b"16 12\n0 255 0 a\n256 511 b\n"), "Plan 9 font");
+        for text in ["16 12\n1 2\n", "2 3\n1 2 3\n4 5 6\n", "2 3\n1 2 a\n4 5 6\n", "2 3 4\n1 2 a\n"]
+        {
+            assert_eq!(words(text.as_bytes()), "ASCII text");
+        }
     }
 
     #[test]
@@ -416,6 +498,13 @@ mod tests {
             (".TH LS 1\n", "manual page"),
             (".\\\" a\n", "troff text"),
             (".profile", "ASCII text"),
+            (".debug { color: red }", "ASCII text"),
+            (".SH\nx", "troff text"),
+            (".THE", "ASCII text"),
+            ("use a;\nuse b;\nuse c;\n", "ASCII text"),
+            ("/// a\n/// b\n/// c\n/// d\nint a;\nint b;\nint c;\n", "C source"),
+            ("#![no_std]\nuse a;\nuse b;\n", "Rust source"),
+            ("use a;\nfn b() {}\n", "ASCII text"),
             ("From a Mon\nTo: b\n", "mailbox"),
             ("From: a\nTo: b\n c\nSubject: d\n\nx", "mail"),
             ("From: a\nTo: b\n\nSubject: d\n", "ASCII text"),
@@ -428,6 +517,7 @@ mod tests {
             ("да, για", "UTF-8 text, Cyrillic and Greek"),
             ("“a”", "UTF-8 text"),
             ("é да για 한", "UTF-8 text, many scripts"),
+            ("é да για", "UTF-8 text, Latin and Cyrillic and Greek"),
         ] {
             assert_eq!(words(text.as_bytes()), wanted, "{text:?}");
         }
@@ -438,6 +528,9 @@ mod tests {
         let text = "é".repeat(HEAD_LEN);
         assert_eq!(words(&text.as_bytes()[..HEAD_LEN - 1]), "UTF-8 text, Latin");
         assert_eq!(words(b"\xc3"), "binary");
+        let mail = format!("From: a\nTo: b\nDate: c\n{:5980}", "X").replace(' ', "x");
+        assert!(mail.len() > HEAD_LEN);
+        assert_eq!(words(&mail.as_bytes()[..HEAD_LEN]), "mail");
     }
 
     #[test]

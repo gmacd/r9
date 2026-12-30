@@ -19,7 +19,7 @@ pub enum Token {
     Array(u8),
     Word(Word),
     Number(String),
-    Text(String),
+    Text(Vec<u8>),
     Point,
     /// A character that means something alone, such as `(`.
     Mark(u8),
@@ -260,7 +260,7 @@ impl Scanner {
             text.extend_from_slice(&rest[..end.unwrap_or(rest.len())]);
             if let Some(end) = end {
                 self.at += end + 1;
-                return Ok(Token::Text(String::from_utf8_lossy(&text).into()));
+                return Ok(Token::Text(text));
             }
             self.at = self.line.len();
             if !self.fill(world)? {

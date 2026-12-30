@@ -108,7 +108,7 @@ All others are common to all.
 .TP
 .L scale
 How many digits a division or a root has after the point.
-At first there are none.
+At first there are none, and at most 100000.
 A product has as many as its factors, or as
 .L scale
 says if that is more, but none that it doesn't need.
@@ -124,7 +124,7 @@ to
 always goes back to ten.
 .TP
 .L obase
-In which base numbers are printed, from 2 on.
+In which base numbers are printed, 2 to 1000000.
 Above 16 each digit is a group of decimal digits.
 .RE
 .PP
@@ -154,7 +154,16 @@ Angles are in radians.
 After an error
 .I bc
 goes on with the next line.
-An interrupt ends a calculation, if the standard input is a terminal.
+In the middle of a
+.L define
+this is the rest of the function, whose statements then run at once.
+An interrupt ends a calculation, once
+.I bc
+reads from a terminal.
+Before that, in the
+.IR files ,
+it ends
+.IR bc .
 .SH EXAMPLES
 .TP
 .L "echo 2^100 | bc"
@@ -183,3 +192,12 @@ needs all three parts.
 The size of a number isn't limited by
 .L scale
 but by a million digits, and large powers take long.
+.PP
+The library needs some digits more than
+.L scale
+says, for
+.L e(x)
+about 44 for each 100 of
+.LR x ,
+and fails if that is more than 100000.
+Its last digit can be one too low, where a long row of nines ends the exact result.

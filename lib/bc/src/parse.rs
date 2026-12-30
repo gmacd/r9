@@ -52,7 +52,7 @@ pub enum Step {
     Return,
     Drop,
     Print,
-    Text(String),
+    Text(Vec<u8>),
     Jump(usize),
     /// Compare the two topmost numbers, and go there unless it holds.
     JumpUnless(Comparison, usize),
@@ -413,14 +413,13 @@ impl<'a> Parser<'a> {
     fn binary(&mut self, level: usize) -> Parsed<bool> {
         const LEVELS: [&[u8]; 2] = [b"+-", b"*/%"];
         let Some(operators) = LEVELS.get(level) else { return self.power() };
-        let mut is_assignment = self.binary(level + 1)?;
+        let is_assignment = self.binary(level + 1)?;
         while let Token::Operator(operator) = *self.peek()?
             && operators.contains(&operator)
         {
             self.next()?;
             self.binary(level + 1)?;
             self.steps.push(Step::Operate(operator));
-            is_assignment = false;
         }
         Ok(is_assignment)
     }
@@ -444,7 +443,7 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Parsed<bool> {
         match self.next()? {
             Token::Number(digits) if self.is_decimal => {
-                self.steps.push(Step::Number(Rc::new(Number::parse(&digits, 10)?)));
+                self.steps.push(Step::Number(Rc::new(Number::parse(&digits, 10, &mut || false)?)));
             }
             Token::Number(digits) => self.steps.push(Step::Digits(digits)),
             Token::Point => self.steps.push(Step::Last),

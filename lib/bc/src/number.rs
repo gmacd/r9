@@ -4,7 +4,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::Error;
+use crate::{ERR_INTERRUPTED, Error};
+
+/// Asked again and again in what can take long: whether to end it.
+pub type Stop<'a> = &'a mut dyn FnMut() -> bool;
+
+fn go_on(stop: Stop) -> Result<(), Error> {
+    if stop() { Err(ERR_INTERRUPTED) } else { Ok(()) }
+}
 
 /// How many digits a number can have.
 pub const DIGITS_MAX: usize = 1_000_000;
@@ -86,9 +93,10 @@ impl Whole {
         Whole(rest).trim()
     }
 
-    fn multiply(&self, other: &Whole) -> Whole {
+    fn multiply(&self, other: &Whole, stop: Stop) -> Result<Whole, Error> {
         let mut product = alloc::vec![0u32; self.0.len() + other.0.len()];
         for (at, &a) in self.0.iter().enumerate() {
+            go_on(stop)?;
             let mut carry = 0;
             for (limb, &b) in product[at..].iter_mut().zip(&other.0) {
                 let value = u64::from(*limb) + u64::from(a) * u64::from(b) + carry;
@@ -99,7 +107,7 @@ impl Whole {
                 *limb = carry as u32;
             }
         }
-        Whole(product).trim()
+        Ok(Whole(product).trim())
     }
 
     /// Multiply by `factor` and add `more`.
@@ -150,14 +158,14 @@ impl Whole {
     }
 
     /// Divide by `divisor`, which isn't 0, and drop what is left.
-    fn divide(&self, divisor: &Whole) -> Whole {
+    fn divide(&self, divisor: &Whole, stop: Stop) -> Result<Whole, Error> {
         if self.order(divisor).is_lt() {
-            return Whole::default();
+            return Ok(Whole::default());
         }
         if let [divisor] = divisor.0[..] {
             let mut quotient = self.clone();
             quotient.step_back(divisor);
-            return quotient;
+            return Ok(quotient);
         }
         let len = divisor.0.len();
         let factor = (LIMB / (u64::from(divisor.0[len - 1]) + 1)) as u32;
@@ -169,6 +177,7 @@ impl Whole {
         let places = rest.0.len() - len;
         let mut quotient = alloc::vec![0; places];
         for at in (0..places).rev() {
+            go_on(stop)?;
             let limb = |back: usize| u64::from(rest.0[at + len - back]);
             let top = limb(0) * LIMB + limb(1);
             let (mut guess, mut left) = (top / first, top % first);
@@ -185,23 +194,23 @@ impl Whole {
             }
             quotient[at] = guess as u32;
         }
-        Whole(quotient).trim()
+        Ok(Whole(quotient).trim())
     }
 
     /// The whole part of the square root.
-    fn root(&self) -> Whole {
+    fn root(&self, stop: Stop) -> Result<Whole, Error> {
         if self.is_zero() {
-            return Whole::default();
+            return Ok(Whole::default());
         }
         let half = self.digits().div_ceil(2);
         let mut limbs = alloc::vec![0; half / LIMB_DIGITS];
         limbs.push(10u32.pow((half % LIMB_DIGITS) as u32));
         let mut root = Whole(limbs);
         loop {
-            let mut next = root.add(&self.divide(&root));
+            let mut next = root.add(&self.divide(&root, stop)?);
             next.step_back(2);
             if next.order(&root).is_ge() {
-                return root;
+                return Ok(root);
             }
             root = next;
         }
@@ -268,7 +277,7 @@ impl Number {
 
     /// The number that `text` is in `base`: digits, and a point somewhere or nowhere.  It has as
     /// many decimal digits after the point as it has digits there.
-    pub fn parse(text: &str, base: u32) -> Result<Number, Error> {
+    pub fn parse(text: &str, base: u32, stop: Stop) -> Result<Number, Error> {
         let scale = text.find('.').map_or(0, |at| text.len() - at - 1);
         if text.len() > DIGITS_MAX {
             return Err(ERR_DIGITS);
@@ -282,14 +291,16 @@ impl Number {
             return Ok(Number::new(false, Whole(limbs.collect()).trim(), scale));
         }
         for byte in digits {
+            go_on(stop)?;
             whole.step(base, digit(byte));
         }
         if scale > 0 && base != 10 {
             let mut places = Whole(Vec::from([1]));
             for _ in 0..scale {
+                go_on(stop)?;
                 places.step(base, 0);
             }
-            whole = whole.shift(scale)?.divide(&places);
+            whole = whole.shift(scale)?.divide(&places, stop)?;
         }
         Ok(Number::new(false, whole, scale))
     }
@@ -364,38 +375,39 @@ impl Number {
     }
 
     /// The product with all its digits.
-    fn product(&self, other: &Number) -> Result<Number, Error> {
+    fn product(&self, other: &Number, stop: Stop) -> Result<Number, Error> {
         if self.length() + other.length() > DIGITS_MAX || self.scale + other.scale > DIGITS_MAX {
             return Err(ERR_DIGITS);
         }
         let is_negative = self.is_negative != other.is_negative;
-        Ok(Number::new(is_negative, self.whole.multiply(&other.whole), self.scale + other.scale))
+        let whole = self.whole.multiply(&other.whole, stop)?;
+        Ok(Number::new(is_negative, whole, self.scale + other.scale))
     }
 
-    pub fn multiply(&self, other: &Number, scale: usize) -> Result<Number, Error> {
-        Ok(self.product(other)?.cut(scale.max(self.scale).max(other.scale)))
+    pub fn multiply(&self, other: &Number, scale: usize, stop: Stop) -> Result<Number, Error> {
+        Ok(self.product(other, stop)?.cut(scale.max(self.scale).max(other.scale)))
     }
 
-    pub fn divide(&self, other: &Number, scale: usize) -> Result<Number, Error> {
+    pub fn divide(&self, other: &Number, scale: usize, stop: Stop) -> Result<Number, Error> {
         if other.is_zero() {
             return Err(ERR_ZERO);
         }
         let wanted = scale + other.scale;
         let quotient = if wanted >= self.scale {
-            self.whole.shift(wanted - self.scale)?.divide(&other.whole)
+            self.whole.shift(wanted - self.scale)?.divide(&other.whole, stop)?
         } else {
-            self.whole.cut(self.scale - wanted).divide(&other.whole)
+            self.whole.cut(self.scale - wanted).divide(&other.whole, stop)?
         };
         Ok(Number::new(self.is_negative != other.is_negative, quotient, scale))
     }
 
     /// What is left of a division whose quotient has `scale` digits after the point.
-    pub fn remainder(&self, other: &Number, scale: usize) -> Result<Number, Error> {
-        self.subtract(&self.divide(other, scale)?.product(other)?)
+    pub fn remainder(&self, other: &Number, scale: usize, stop: Stop) -> Result<Number, Error> {
+        self.subtract(&self.divide(other, scale, stop)?.product(other, stop)?)
     }
 
     /// This to the power of the whole part of `exponent`.
-    pub fn power(&self, exponent: &Number, scale: usize) -> Result<Number, Error> {
+    pub fn power(&self, exponent: &Number, scale: usize, stop: Stop) -> Result<Number, Error> {
         let mut size = exponent.clone();
         size.is_negative = false;
         let is_small = self.scale == 0 && self.length() <= 1 && self.whole.0.first() <= Some(&1);
@@ -409,31 +421,31 @@ impl Number {
         }
         let mut power = Number::from(1);
         for bit in (0..u32::BITS - times.leading_zeros()).rev() {
-            power = power.product(&power)?;
+            power = power.product(&power, stop)?;
             if times >> bit & 1 == 1 {
-                power = power.product(self)?;
+                power = power.product(self, stop)?;
             }
         }
-        let power = power.cut(scale.max(self.scale));
         if exponent.is_negative && times > 0 {
-            return Number::from(1).divide(&power, scale);
+            return Number::from(1).divide(&power, scale, stop);
         }
-        Ok(power)
+        Ok(power.cut(scale.max(self.scale)))
     }
 
-    pub fn root(&self, scale: usize) -> Result<Number, Error> {
+    pub fn root(&self, scale: usize, stop: Stop) -> Result<Number, Error> {
         if self.is_negative {
             return Err(ERR_ROOT);
         }
         let scale = scale.max(self.scale);
-        Ok(Number::new(false, self.whole.shift(2 * scale - self.scale)?.root(), scale))
+        let root = self.whole.shift(2 * scale - self.scale)?.root(stop)?;
+        Ok(Number::new(false, root, scale))
     }
 
     /// The number in `base`.  Up to 16 a digit is a character, and above it is a group of decimal
     /// digits with a blank in front.
-    pub fn text(&self, base: u32) -> String {
+    pub fn text(&self, base: u32, stop: Stop) -> Result<String, Error> {
         if self.is_zero() {
-            return "0".into();
+            return Ok("0".into());
         }
         let mut text = String::new();
         if self.is_negative {
@@ -448,7 +460,7 @@ impl Number {
             if self.scale > 0 {
                 text.insert(text.len() - self.scale, '.');
             }
-            return text;
+            return Ok(text);
         }
         let width = (base - 1).ilog10() as usize + 1;
         let mut push = |digit: u32| match char::from_digit(digit, 16) {
@@ -459,11 +471,12 @@ impl Number {
         let mut fraction = self.whole.subtract(&whole.shift(self.scale).unwrap_or_default());
         let mut digits = Vec::new();
         while !whole.is_zero() {
+            go_on(stop)?;
             digits.push(whole.step_back(base));
         }
         digits.into_iter().rev().for_each(&mut push);
         if self.scale == 0 {
-            return text;
+            return Ok(text);
         }
         text.push('.');
         let mut push = |digit: u32| match char::from_digit(digit, 16) {
@@ -472,12 +485,13 @@ impl Number {
         };
         let mut places = Whole(Vec::from([1]));
         while places.digits() <= self.scale {
+            go_on(stop)?;
             places.step(base, 0);
             fraction.step(base, 0);
             let digit = fraction.cut(self.scale);
             push(digit.0.first().copied().unwrap_or(0));
             fraction = fraction.subtract(&digit.shift(self.scale).unwrap_or_default());
         }
-        text
+        Ok(text)
     }
 }

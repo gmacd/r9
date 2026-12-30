@@ -9,7 +9,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use libr9::{Error, File, Output, report};
+use libr9::{Error, File, Output, OwnedStat, report};
 use tools::file::{DEVICE, DIRECTORY, HEAD_LEN, Kind};
 
 /// The letters of what holds files with bytes of their own: servers, the boot archive, variables and
@@ -30,7 +30,7 @@ extern "C" fn main() {
     let mut out = Output::stdout();
     let names: Vec<&str> = flags.operands().collect();
     if names.is_empty() {
-        let kind = kind(&File::stdin()).unwrap_or_else(|err| libr9::fail("stdin", err));
+        let kind = stdin().unwrap_or_else(|err| libr9::fail("stdin", err));
         if is_mime {
             writeln!(out, "{}", kind.mime);
         } else {
@@ -41,7 +41,7 @@ extern "C" fn main() {
     let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0) + 2;
     let mut status = None;
     for name in names {
-        match File::open(name, libr9::OREAD).and_then(|file| kind(&file)) {
+        match kind_at(name) {
             Ok(kind) => {
                 let what = if is_mime { kind.mime } else { &kind.words };
                 let gap = width - name.chars().count() - 1;
@@ -58,15 +58,29 @@ extern "C" fn main() {
     }
 }
 
-fn kind(file: &File) -> Result<Kind, Error> {
-    let stat = file.stat()?;
+fn stdin() -> Result<Kind, Error> {
+    let file = File::stdin();
+    known(&file.stat()?).map_or_else(|| read(&file), Ok)
+}
+
+/// The kind of the file at `path`, which is opened only if it is to be read, as an open alone can
+/// change something, or fail for a device.
+fn kind_at(path: &str) -> Result<Kind, Error> {
+    known(&libr9::path_stat(path)?).map_or_else(|| read(&File::open(path, libr9::OREAD)?), Ok)
+}
+
+/// What a stat alone says.  A server that makes up a file as it is read, as the window system does with
+/// `mouse`, gives it neither a length nor a time.  Such a read may wait for ever.
+fn known(stat: &OwnedStat) -> Option<Kind> {
     if stat.is_dir() {
-        return Ok(DIRECTORY);
+        return Some(DIRECTORY);
     }
     let has_bytes = u8::try_from(stat.ty).is_ok_and(|letter| WITH_BYTES.contains(&letter));
-    if !has_bytes || file.is_console() {
-        return Ok(DEVICE);
-    }
+    let is_made_up = stat.ty == u16::from(b'M') && stat.length == 0 && stat.mtime == 0;
+    (!has_bytes || is_made_up).then_some(DEVICE)
+}
+
+fn read(file: &File) -> Result<Kind, Error> {
     let mut head = alloc::vec![0; HEAD_LEN];
     let mut len = 0;
     while len < HEAD_LEN {

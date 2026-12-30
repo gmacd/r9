@@ -35,7 +35,7 @@ An error is printed on the standard error and is the exit status as for r9's oth
 - `-m`: the MIME type in place of the words. **p9** With one file or none the name isn't left out, except for standard input.
 - It looks for a directory, a device, an empty file, programs, archives, images, fonts, sources, scripts and mail. If nothing fits, it goes by the
   characters: ASCII, Latin, or UTF with the scripts that occur. If that doesn't fit either, it is binary. It can make mistakes.
-- **p9** The first 6000 bytes are looked at. A file that can't be opened or read is reported in the place of the answer.
+- **p9** The first 6000 bytes are looked at. A file that can't be opened or read is reported in the place of the answer. **r9** It is reported as by the other commands, and has no line among the answers.
 - **p9** The order: a number or text at the start, a program, mail, `tar`, HTML, sources, fonts and images, then what looks random, then English.
 - **p9** A character that is cut at the end of what was read doesn't count.
 
@@ -44,19 +44,20 @@ An error is printed on the standard error and is the exit status as for r9's oth
 - At the start: ELF, with its machine and whether it is a program, an object, a library or a dump; gzip, bzip2, xz, zstd, zip; `ar`; PNG, GIF, JPEG,
   TIFF, BMP; PDF, PostScript; WAVE, AVI, AIFF, FLAC, Ogg, MP3 with an ID3 tag; a flattened device tree; Doom's game data; WebAssembly; WebP, MP4; `cpio` with a header in ASCII; a DOS program;
   UTF-16 and UTF-8 with a mark of the byte order.
-- `#!` and a path is a script of the program whose name ends the path.
+- `#!` and a path that begins with `/` is a script of the program whose name ends the path. For `env` it is the first word behind it that is no flag and no setting.
 - A `tar` archive by the sum in its header, as `lib/tar` knows it.
 - Images of Plan 9: five fields of 11 places, each with a blank after it, the first the depth or the channels, the others the corners. A subfont begins in the same way
-  and isn't told from an image. A font is a text with two numbers on the first line, and then lines of two or three numbers and a name.
-- A page of the manual or another text for `troff`: the first line begins with `.` and one of its common requests.
+  and isn't told from an image. A font is a text with two numbers on the first line, and then lines of two or three numbers and a name that is none, all of them.
+- A page of the manual or another text for `troff`: the first line begins with `.` and one of its common requests, with nothing or a blank after the request.
 - Mail: three or more header lines at the start, among them of `from`, `to`, `date`, `subject`, `received`. A mailbox begins with `From `.
 - HTML: the text begins with `<!doctype html` or `<html`, in letters of either case.
 - Sources, from words at the start of lines. Rust: `use`, `pub`, `fn`, `impl`, `mod`, `let`, `#[` and `///`. C: `#include`, `#define`, `typedef`, `static`, `struct`, `void`, `int`, `char`.
-  Three such lines are needed, and a `;` or a `{`. The language with more of them is taken.
+  Three such lines are needed, and a `;` or a `{`. The language with more of them is taken. `use`, `let` and `///` stand in other languages too, so Rust needs one of the others.
+- Latin-1: no UTF-8, no control characters, and three of four bytes ASCII.
 - English: ASCII, at least 100 bytes, four of five of them letters or blanks, a blank for every 12 bytes or more, and `e` and `t` among the five most frequent letters.
 - Random bytes, as of an unknown compressed or encrypted file, are called binary, like other bytes. Plan 9 calls them encrypted, which is a guess.
-- What is no file of a server or of the boot archive, no pipe and no variable is a device, and so is a window's console. It isn't read, as that can wait or change something.
-- An error is printed on the standard error too, and is the status.
+- What is no file of a server or of the boot archive, no pipe and no variable is a device. So is a file of a server that has neither a length nor a time, as those of a window
+  have. A device isn't opened, as that can fail or change something, and not read, as that can wait.
 
 ## bc
 
@@ -103,7 +104,8 @@ An error is printed on the standard error and is the exit status as for r9's oth
 
 - `+ -`: max(sa, sb), exact. `*`: min(sa+sb, max(s, sa, sb)). `/`: s. `sqrt`: max(s, sa).
 - `%`: a - b * (a/b), with the quotient at s digits. **p9** Its scale is max(s+sb, sa). It has the sign of a.
-- `^`: the fraction of the exponent is dropped. min(sa*|b|, max(s, sa)). **p9** For a negative exponent, 1 is divided by that, at s digits.
+- `^`: the fraction of the exponent is dropped. min(sa*|b|, max(s, sa)). For a negative exponent, 1 is divided by the power, at s digits. **p9** The power is cut before that.
+  **r9** Only the quotient is cut, since `.1^-3` would be a division by 0 otherwise.
 - **p9** A number read in another base has as many decimal digits after the point as it has digits there, cut.
 - `scale` is 0 at first, `ibase` and `obase` are 10. **r9** An assignment to them takes the whole part. `scale` goes from 0 to 100000 (99 in Plan 9), `ibase` from 2 to 16,
   `obase` from 2 to 1000000. All else is an error.
@@ -114,7 +116,7 @@ An error is printed on the standard error and is the exit status as for r9's oth
 
 - **r9** An error is printed with the file's name and the line. What was typed or read of that statement is dropped, what the functions had put aside is back in place,
   and it goes on with the next line. At the end the status says so. Plan 9 prints errors among the results.
-- **r9** An interrupt ends what is being calculated, and not `bc`, if it reads from a terminal.
+- **r9** An interrupt ends what is being calculated, also in the middle of one operation, and not `bc`, while it reads from a terminal. While it runs the files, it ends `bc`.
 - **r9** There are limits, so that a slip of the finger doesn't use up the memory or the time: digits in a number (1000000), calls in each other (1000), and brackets and statements in each other (100).
 
 ### The library

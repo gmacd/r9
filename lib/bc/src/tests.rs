@@ -1,7 +1,9 @@
+use std::cmp::Ordering;
 use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
+use crate::number::Stop;
 use crate::{CALLS_MAX, Calculator, ERR_INTERRUPTED, Error, Number, World};
 
 /// A program in memory, and what it prints.  It is interrupted after `patience` steps.
@@ -42,6 +44,11 @@ fn run(program: &str) -> String {
     run_on(&mut Calculator::default(), program)
 }
 
+/// `number` in `base`, with nobody to interrupt it.
+fn text(number: &Number, base: u32) -> String {
+    number.text(base, &mut || false).expect("a text")
+}
+
 /// The results of `program`, with blanks between them.
 fn values(program: &str) -> String {
     run(program).trim_end().replace('\n', " ")
@@ -55,6 +62,8 @@ fn operators_have_their_scales() {
         ("scale=3; 7/2; 1/3; -1/3; 2/3; 7%2; 1%.3", "3.500 .333 -.333 .666 0 .0001"),
         ("1.5+1.25; 1.50; .5-.5; 1.25*1.25; 1.25*2; 1.5*1.5", "2.75 1.50 0 1.56 2.50 2.2"),
         ("scale=3; 1.25*1.25; 1.5*1.5; 1.5^3; 1.5^-1; 2^-2; 2^.9", "1.562 2.25 3.375 .666 .250 1"),
+        (".1^-3; .5^-2; scale=3; .01^-2; .3^-1", "1000 4 10000.000 3.333"),
+        ("1^99999999999.7; .1^0; 4^-.5; 1.10*2.1", "1 1 1 2.31"),
         ("1.5^2; 1.55^2; 2^-1; 0^0; 0^3; 1^99999999999; (-1)^99999999999", "2.2 2.40 0 1 0 1 -1"),
         ("sqrt(2); sqrt(16); sqrt(0); sqrt(2.00); scale=5; sqrt(2)", "1 4 0 1.41 1.41421"),
         ("length(0); length(.05); length(100); length(12.340)", "0 1 3 5"),
@@ -80,6 +89,7 @@ fn places_are_assigned_and_changed() {
         ("scale=2.9; scale; scale++; scale; scale+=4; scale", "2 2 3 7"),
         ("7; .; .+1; a=9; .", "7 7 8 8"),
         ("a[65535]=1; a[65535]", "1"),
+        ("a[2]=1; a[2]+=5; a[2]; a[0]; a[5]", "6 0 0"),
     ] {
         assert_eq!(values(program), wanted, "{program}");
     }
@@ -90,6 +100,7 @@ fn bases_are_read_and_printed() {
     for (program, wanted) in [
         ("ibase=16; FF; .8; A.8; ibase=A; 10", "255 .5 10.5 10"),
         ("FF; 1A", "165 20"),
+        ("FFFFFFFFF", "1666666665"),
         ("ibase=2; 101; 1.1; .01; .011", "5 1.5 .25 .375"),
         ("obase=16; 255; -255; 0; 3.5; .1; .05", "FF -FF 0 3.8 .1 .0C"),
         ("obase=2; 5; .5; -2.25", "101 .1000 -10.0100000"),
@@ -207,6 +218,10 @@ fn errors_are_told_and_leave_the_rest() {
         ("for(;;) 1", "<1: syntax error>"),
         ("9^9^9^9", "<1: too many digits>"),
         ("10^1000000", "<1: too many digits>"),
+        (
+            "scale=5\ndefine f() { scale=9; return 1/0 }\nf()\nscale\nscale=7; 1/0\nscale",
+            "<3: division by zero>5\n<5: division by zero>7\n",
+        ),
     ] {
         assert_eq!(run(program), wanted, "{program}");
     }
@@ -281,7 +296,13 @@ fn the_library_is_right_to_the_last_digit() {
             "s(-1); s(100); s(10^20); c(100); c(-1)",
             "-.8414709848 -.5063656411 -.6452512852 .8623188722 .5403023058",
         ),
-        ("a(-1); a(1000); a(.001)", "-.7853981633 1.5697963271 .0009999996"),
+        ("e(-1000000); e(-25); e(-23)", "0 0 .0000000001"),
+        ("j(-2,3); j(2.7,3)", ".4860912605 .4860912605"),
+        (
+            "ibase=2; s(1); c(1); a(1); l(10); j(0,1)",
+            ".8414709848 .5403023058 .7853981633 .6931471805 .7651976865",
+        ),
+        ("ibase=A; a(-1); a(1000); a(.001)", "-.7853981633 1.5697963271 .0009999996"),
         (
             "l(10); l(.1); l(10^50); l(.000000000000000000001)",
             "2.3025850929 -2.3025850929 115.1292546497 -48.3542869528",
@@ -291,7 +312,7 @@ fn the_library_is_right_to_the_last_digit() {
             ".5767248077 -.5767248077 .4860912605 -.3090627222 -.0863679835",
         ),
         ("ibase=2; e(1); ibase; ibase=A; e(1); scale", "2.7182818284 2 2.7182818284 10"),
-        ("a=5; t=6; e(1); a; t", "2.7182818284 5 6"),
+        ("a=5; t=6; n=7; z=8; e(1); a(1); a; t; n; z", "2.7182818284 .7853981633 5 6 7 8"),
     ] {
         assert_eq!(
             run_on(&mut calculator, program).trim_end().replace('\n', " "),
@@ -330,32 +351,90 @@ fn quotients_and_remainders_fit() {
                 _ => char::from(b'0' + random(10) as u8),
             });
             let digits: String = digits.collect();
-            Number::parse(&digits, 10).expect("a number")
+            Number::parse(&digits, 10, &mut || false).expect("a number")
         };
         let (a, b) = (make(), make());
         if b.is_zero() {
             continue;
         }
-        let quotient = a.divide(&b, 0).expect("a quotient");
-        let rest = a.remainder(&b, 0).expect("a rest");
-        assert!(rest.compare(&b).expect("an order").is_lt() && !rest.text(10).starts_with('-'));
-        let back = quotient.multiply(&b, 0).and_then(|product| product.add(&rest));
-        assert_eq!(back.expect("the first").text(10), a.text(10));
-        let root = a.root(0).expect("a root");
+        let quotient = a.divide(&b, 0, &mut || false).expect("a quotient");
+        let rest = a.remainder(&b, 0, &mut || false).expect("a rest");
+        assert!(rest.compare(&b).expect("an order").is_lt() && !text(&rest, 10).starts_with('-'));
+        let back = quotient.multiply(&b, 0, &mut || false).and_then(|product| product.add(&rest));
+        assert_eq!(back.expect("the first").compare(&a), Ok(Ordering::Equal));
+        let root = a.root(0, &mut || false).expect("a root");
         let next = root.add(&1.into()).expect("the next");
-        let square = |number: &Number| number.multiply(number, 0).expect("a square");
+        let square = |number: &Number| number.multiply(number, 0, &mut || false).expect("a square");
         assert!(square(&root).compare(&a).expect("an order").is_le());
         assert!(square(&next).compare(&a).expect("an order").is_gt());
-        assert_eq!(Number::parse(&a.text(16), 16).expect("read again").text(10), a.text(10));
+        assert_eq!(
+            Number::parse(&text(&a, 16), 16, &mut || false).expect("read again").compare(&a),
+            Ok(Ordering::Equal)
+        );
     }
 }
 
 #[test]
 fn whole_numbers_become_indices() {
-    let number = |text: &str| Number::parse(text, 10).expect("a number");
+    let number = |text: &str| Number::parse(text, 10, &mut || false).expect("a number");
     assert_eq!(number("4294967295.9").index(), Some(u32::MAX));
     assert_eq!(number("4294967296").index(), None);
     assert_eq!(number("0.5").negate().index(), Some(0));
     assert_eq!(number("1").negate().index(), None);
-    assert_eq!(Number::from(u32::MAX).text(10), u32::MAX.to_string());
+    assert_eq!(text(&Number::from(u32::MAX), 10), u32::MAX.to_string());
+}
+
+/// An interrupt ends a calculation in the middle of one operation, at whatever point it comes.
+#[test]
+fn an_interrupt_ends_one_operation() {
+    let number = |text| Number::parse(text, 10, &mut || false).expect("a number");
+    let (long, exponent) = (number(&"7".repeat(400)), number("40"));
+    let calculate = |stop: Stop| {
+        let power = long.power(&exponent, 0, stop)?;
+        let rest = power.remainder(&long, 5, stop)?;
+        let root = power.root(9, stop)?.multiply(&power, 0, stop)?.add(&rest)?;
+        Number::parse(&long.text(2, stop)?, 2, stop)?.compare(&long)?;
+        root.divide(&long, 5, stop)?.text(2, stop)
+    };
+    let mut asked = 0;
+    let whole = calculate(&mut || {
+        asked += 1;
+        false
+    });
+    assert!(whole.is_ok() && asked > 10_000, "asked {asked} times");
+    for end in (1..asked).step_by(if cfg!(miri) { asked } else { asked / 9 }) {
+        let mut count = 0;
+        let cut = calculate(&mut || {
+            count += 1;
+            count == end
+        });
+        assert_eq!((cut, count), (Err(ERR_INTERRUPTED), end));
+    }
+}
+
+#[test]
+fn a_text_is_printed_as_it_is() {
+    struct Raw(Option<&'static [u8]>, Vec<u8>);
+    impl World for Raw {
+        fn read_line(&mut self, line: &mut Vec<u8>) -> Result<bool, Error> {
+            let next = self.0.take();
+            line.extend_from_slice(next.unwrap_or_default());
+            Ok(next.is_some())
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.1.extend_from_slice(bytes);
+        }
+
+        fn report(&mut self, _: usize, err: Error) {
+            panic!("{err}");
+        }
+
+        fn is_interrupted(&mut self) -> bool {
+            false
+        }
+    }
+    let mut raw = Raw(Some(b"\"\xff\xfe\""), Vec::new());
+    Calculator::default().run(&mut raw);
+    assert_eq!(raw.1, b"\xff\xfe");
 }
