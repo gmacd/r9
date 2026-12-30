@@ -460,10 +460,10 @@ fn a_line_that_is_typed_stays_whole_with_another_size() {
     let root = client.attach("new -r 10 30 100 60").unwrap();
     let cons = client.open(root, "cons", ORDWR).unwrap();
     client.press("ca|cb|cc|cd|ce|cf|");
-    client.put(root, "wctl", "resize 10 30 40 60").unwrap();
+    client.put(root, "wctl", "resize 10 30 50 60").unwrap();
     client.frame();
     let cursor = |client: &Client, column: usize, row: usize| {
-        (0..20).all(|y| client.pixel(10 + column * 10, 30 + row * 20 + y) == 0xffff_ffff)
+        (0..20).all(|y| client.pixel(20 + column * 10, 30 + row * 20 + y) == 0xffff_ffff)
     };
     assert!(cursor(&client, 2, 1), "the cursor is not after the fold");
     client.press("c\x08|cg|c\n|");

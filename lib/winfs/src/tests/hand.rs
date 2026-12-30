@@ -402,7 +402,7 @@ fn a_script_is_told_the_button_and_the_window() {
         ((12, 33, 4), "3 % 1\n"),
         ((12, 33, 2), "2 % 1\n"),
         ((150, 110, 4), "3 %\n"),
-        ((150, 110, 2), "2 %\n"),
+        ((150, 110, 2), ""),
         ((12, 33, 6), ""),
         ((12, 33, 8), ""),
         ((62, 33, 4), ""),
@@ -513,7 +513,7 @@ fn one_script_at_a_time_is_told() {
     assert!(drag(&mut client, &[(100, 90, 4), (100, 90, 0)]).is_empty());
     client.clunk(mouse);
     client.clunk(root);
-    assert_eq!(client.point(100, 90, 2), told("2 2\n"));
+    assert_eq!(client.point(100, 90, 4), told("3 2\n"));
 }
 
 #[test]
@@ -732,13 +732,13 @@ fn a_late_popup_does_not_take_the_next_press() {
     client.point(20, 90, 0);
     client.server.set_time(1000 + KEEP_MS);
     assert!(client.start_read(START_TAG, START).is_empty());
-    assert_eq!(client.point(100, 90, 2), told("2 2\n"));
+    assert_eq!(client.point(100, 90, 4), told("3 2\n"));
     for late in ["new -p 1 -m", "new -m -p 3"] {
         let refused = client.attach(late).unwrap_err();
         assert_eq!(refused, "popup is not for the last press", "{late}");
     }
     let [root, mouse] = popup(&mut client, 2);
-    assert_eq!(client.drain(mouse), ["10 10 2"]);
+    assert_eq!(client.drain(mouse), ["10 10 4"]);
     client.point(100, 90, 0);
     client.clunk(mouse);
     client.clunk(root);

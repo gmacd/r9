@@ -16,6 +16,7 @@ use wintext::{PAPER, Terminal};
 
 mod consoles;
 mod resize;
+mod select;
 
 use crate::cursor::Shape;
 use crate::{MSIZE, Memory, PIXEL_LEN, Pictures, Rect, Server, Surface, WINDOWS_MAX};
@@ -1071,7 +1072,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(all, "2/label").unwrap_err(), "file does not exist");
     client.attach("new").unwrap();
     let mut paths = Vec::new();
-    const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl";
+    const FILES: &str = "fb fbctl fbmem label wctl mouse kbd cons consctl text snarf";
     for (path, wanted) in [("", "sweep pick drag hidden 1 2"), ("1", FILES)] {
         let dir = client.open(all, path, OREAD).unwrap();
         let data = client.call(&T::Read { fid: dir, offset: 0, count: 8000 }).unwrap();
@@ -1429,15 +1430,22 @@ fn a_flushed_read_leaves_what_comes_for_the_next() {
 }
 
 #[test]
-fn a_file_has_one_reader_and_only_reads() {
+fn a_file_has_one_reader() {
     let mut client = Client::new();
     let [root, mouse, kbd] = with_inputs(&mut client, 10);
     for (name, fid) in [("mouse", mouse), ("kbd", kbd)] {
         assert_eq!(client.open(root, name, OREAD).unwrap_err(), "file is in use");
-        for mode in [OWRITE, ORDWR] {
-            assert_eq!(client.open(root, name, mode).unwrap_err(), "permission denied");
-        }
         assert!(client.start_read(7, fid).is_empty());
+        if name == "mouse" {
+            assert_eq!(client.open(root, name, ORDWR).unwrap_err(), "file is in use");
+            let writer = client.open(root, name, OWRITE).unwrap();
+            assert_eq!(client.read(writer).unwrap_err(), "fid not open for that");
+            assert!(client.send(9, &T::Clunk { fid: writer }).len() < 10, "the reader is told");
+        } else {
+            for mode in [OWRITE, ORDWR] {
+                assert_eq!(client.open(root, name, mode).unwrap_err(), "permission denied");
+            }
+        }
         assert_eq!(client.start_read(8, fid), [say(8, "a read of the file waits already")]);
         let out = client.send(9, &T::Clunk { fid });
         let closed = R::Error { name: "file was closed" };
@@ -1559,7 +1567,7 @@ fn a_mouse_and_a_keyboard_that_go_let_go() {
     assert_eq!(client.drain(mouse), ["2 3 4", "2 3 0"]);
     assert_eq!(client.drain(kbd), ["ka|K|"]);
     assert!(client.frame());
-    assert_eq!(client.pixel(13, 34), PAPER, "the cursor stays");
+    assert_eq!(client.pixel(13, 34), 0xffa8_b0b8, "the cursor stays above the scroll bar");
     assert!(!client.server.is_over());
 }
 

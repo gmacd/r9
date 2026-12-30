@@ -144,8 +144,23 @@ impl Line {
     }
 
     /// How many bytes the pending line has.
-    fn pending(&self) -> usize {
+    pub fn pending(&self) -> usize {
         self.end.wrapping_sub(self.ready)
+    }
+
+    /// The bytes of the pending line.
+    pub fn pending_bytes(&self) -> impl Iterator<Item = u8> {
+        (0..self.pending()).filter_map(|at| {
+            match self.ring[self.ready.wrapping_add(at) % RING_LEN] {
+                Slot::Byte(b) => Some(b),
+                Slot::Stop | Slot::End => None,
+            }
+        })
+    }
+
+    /// Whether a character of `len` bytes has to wait until a read has taken something.
+    pub fn is_full(&self, len: usize) -> bool {
+        !self.has_room(len + 1)
     }
 
     /// Whether the ring has room for `count` more.

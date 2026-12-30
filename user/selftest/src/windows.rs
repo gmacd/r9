@@ -17,6 +17,8 @@ const CURRENT_FRAME: u32 = 0xff40_80d0;
 const FRAME: u32 = 0xff70_7880;
 pub const WHITE: u32 = 0xffff_ffff;
 pub const BLACK: u32 = 0xff00_0000;
+/// What is behind text that is selected.
+const SELECTED: u32 = 0xff30_5888;
 const RED: u32 = 0xffff_0000;
 const GREEN: u32 = 0xff00_ff00;
 const GREY: u32 = 0xff40_4040;
@@ -119,6 +121,7 @@ pub fn check(screen: &Screen) {
     expect(names("#g") == segments, "a window's segment stays");
     check_input();
     check_text(&screen);
+    check_selected(&screen);
     check_resize(&screen);
     check_text_resized(&screen);
     check_flood(&screen);
@@ -346,23 +349,51 @@ fn check_text(screen: &Shown) {
     let first = listen("-r 20 60 100 80", "/dev/cons");
     let second = listen("-r 200 60 100 80", "/dev/cons");
     press("ca\0c\x08\0cb\0");
-    screen.expect_all(&[(211, 61, WHITE), (221, 61, BLACK), (21, 61, WHITE)]);
+    screen.expect_all(&[(221, 61, WHITE), (231, 61, BLACK), (31, 61, WHITE)]);
     press("c\n\0");
     second.expect_all("b\n");
-    screen.expect_all(&[(201, 81, WHITE), (211, 61, BLACK)]);
+    screen.expect_all(&[(211, 81, WHITE), (221, 61, BLACK)]);
     for _ in 0..5 {
         press("c\n\0");
     }
     second.expect_all("\n\n\n\n\n");
-    screen.expect_all(&[(201, 121, WHITE), (201, 81, BLACK)]);
+    screen.expect_all(&[(211, 121, WHITE), (211, 81, BLACK)]);
     write_file("/dev/mousein", b"A 250 90 8");
-    screen.expect_all(&[(201, 121, BLACK)]);
+    screen.expect_all(&[(211, 121, BLACK)]);
     write_file("/dev/mousein", b"A 250 90 16");
-    screen.expect_all(&[(201, 121, WHITE)]);
+    screen.expect_all(&[(211, 121, WHITE)]);
     end(&[second]);
     press("cx\0c\n\0");
     first.expect_all("x\n");
     end(&[first]);
+}
+
+/// Text that is selected with the mouse in one window is pasted in another, and `text` has all of
+/// it.  A program moves the mouse in its window, and that is told so.
+fn check_selected(screen: &Shown) {
+    let first = listen("-r 20 60 100 80", "/dev/cons");
+    let (place, other) = ("20 60 100 80 ", "200 60 100 80 ");
+    tell(place, "cons", "one two\nx");
+    screen.expect_all(&[(41, 81, WHITE)]);
+    let mousein = File::open("/dev/mousein", libr9::OWRITE);
+    let Ok(mousein) = mousein else { libr9::exits("selftest: no /dev/mousein") };
+    for message in [b"A 72 70 0", b"A 72 70 1", b"A 45 90 1", b"A 45 90 0"] {
+        expect(mousein.write(message).is_ok(), "a move");
+    }
+    screen.expect_all(&[(118, 61, SELECTED), (68, 61, BLACK)]);
+    tell(place, "wctl", "snarf");
+    let second = listen("-r 200 60 100 80", "/dev/cons");
+    tell(other, "wctl", "send");
+    second.expect_all("two\nx\n");
+    tell(other, "snarf", "a\x03b\x04\n");
+    tell(place, "wctl", "paste");
+    first.expect_all("ab\n");
+    expect(ask(place, "text") == b"one two\nxab\n", "the text of a window");
+    end(&[second]);
+    let mouse = listen("-r 200 60 100 80", "/dev/mouse");
+    tell(other, "mouse", "m 30 40");
+    mouse.expect_all(&format!("m{:11} {:11} {:11} ", 30, 40, 0));
+    end(&[mouse, first]);
 }
 
 /// A window gets other sizes: with a program that draws there, one that sleeps until its mouse
@@ -460,13 +491,13 @@ fn draw_through(screen: &Shown) -> Result<(), libr9::Error> {
 fn check_text_resized(screen: &Shown) {
     let listener = listen("-r 20 300 100 80", "/dev/cons");
     press("ca\0cb\0cc\0cd\0ce\0cf\0");
-    screen.expect_all(&[(81, 301, WHITE), (21, 321, BLACK)]);
-    tell("20 300 100 80 ", "wctl", "resize 20 300 40 80");
-    screen.expect_all(&[(41, 321, WHITE), (51, 321, BLACK), (81, 301, BACKGROUND)]);
+    screen.expect_all(&[(91, 301, WHITE), (31, 321, BLACK)]);
+    tell("20 300 100 80 ", "wctl", "resize 20 300 50 80");
+    screen.expect_all(&[(51, 321, WHITE), (61, 321, BLACK), (91, 301, BACKGROUND)]);
     press("c\x08\0cg\0c\n\0");
     listener.expect_all("abcdeg\n");
-    tell("20 300 40 80 ", "wctl", "resize 20 300 100 80");
-    screen.expect_all(&[(21, 321, WHITE), (31, 321, BLACK)]);
+    tell("20 300 50 80 ", "wctl", "resize 20 300 100 80");
+    screen.expect_all(&[(31, 321, WHITE), (41, 321, BLACK)]);
     end(&[listener]);
 }
 
@@ -496,7 +527,7 @@ fn check_flood(screen: &Shown) {
     tell("20 60 100 80 ", "consctl", &itself);
     press("c\x03\0");
     tell("20 60 100 80 ", "wctl", "move 20 300");
-    screen.expect_all(&[(21, 341, WHITE), (21, 81, BACKGROUND)]);
+    screen.expect_all(&[(31, 341, WHITE), (31, 81, BACKGROUND)]);
     let is_running = libr9::process(flood).is_ok_and(|process| process.is_some());
     expect(is_running, "the program that prints has ended");
     end(&[listener]);
@@ -506,14 +537,24 @@ fn check_flood(screen: &Shown) {
 
 /// Write `message` to `file` of the window whose `wctl` starts with `place`.
 fn tell(place: &str, file: &str, message: &str) {
+    with_file(place, file, |path| write_file(path, message.as_bytes()));
+}
+
+/// What `file` of that window says.
+fn ask(place: &str, file: &str) -> Vec<u8> {
+    with_file(place, file, read_file)
+}
+
+fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> T) -> T {
     let server = File::open("/srv/wsys", ORDWR);
     let mounted = server.and_then(|s| libr9::path_mount(&s, "/mnt", libr9::MREPL, None));
     expect(mounted.is_ok(), "no mount of /srv/wsys");
     let is_its =
         |number: &String| read_file(&format!("/mnt/{number}/wctl")).starts_with(place.as_bytes());
     let number = names("/mnt").into_iter().find(is_its).unwrap_or_default();
-    write_file(&format!("/mnt/{number}/{file}"), message.as_bytes());
+    let done = with(&format!("/mnt/{number}/{file}"));
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
+    done
 }
 
 /// Start a child that has `window` run `command`, with `/dev/null` as its descriptor `null`,
