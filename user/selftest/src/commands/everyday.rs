@@ -14,12 +14,41 @@ pub fn check() {
     check_chmod();
     check_diff();
     check_awk();
+    check_many_arguments();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
 #[track_caller]
 fn makes(name: &str, args: &[&str], input: &[u8], output: &str) {
     capture(&format!("/boot/bin/{name}"), args, input).expect_ok(output);
+}
+
+/// A program gets every argument of thousands, also from the shell.  One more than fit is an error
+/// that the program at fault says.
+fn check_many_arguments() {
+    let names: Vec<String> =
+        (0..10_000).map(|n| format!("a_name_of_thirty_bytes_{n:07}")).collect();
+    let mut args: Vec<&str> = names.iter().map(String::as_str).collect();
+    prints("echo", &args, &(args.join(" ") + "\n"));
+    args.clear();
+    args.resize(32_766, "");
+    let ran = capture("/boot/bin/echo", &args, b"");
+    expect(ran.status.is_empty() && ran.output.len() == args.len(), "echo of the most arguments");
+    args.push("");
+    let ran = capture("/boot/bin/echo", &args, b"");
+    expect(ran.status == "too many arguments" && ran.output.is_empty(), "one argument too many");
+
+    enter("/tmp/many");
+    for n in 0..200 {
+        make_file(&format!("file{n}"), b"a word\n", 0o644);
+    }
+    let run = |line: &str, output: &str| {
+        capture("/boot/bin/rc", &["-c", line], b"").expect_ok(output);
+    };
+    run("/boot/bin/cat * | /boot/bin/wc -l", "    200 \n");
+    run("/boot/bin/rm *; /boot/bin/ls", "");
+    leave("/tmp/many");
+    libr9::println!("many arguments: ok");
 }
 
 /// `tail` of short and long files, of a pipe and of the rest of a file, and with `-f`; and `tr`.
