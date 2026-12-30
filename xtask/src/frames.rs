@@ -11,11 +11,8 @@
 //!
 //! The limits are for the debug profile, whose kernel is the one the gate boots.
 
-use crate::{Result, llvm_tool};
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use crate::{Result, llvm_tool, output_text};
+use std::{path::Path, process::Command};
 
 /// The most bytes a frame takes.
 const LIMIT: u64 = 2048;
@@ -79,17 +76,7 @@ pub fn disassembly(elf: &Path, verbose: bool) -> Result<String> {
     let mut cmd = Command::new(llvm_tool("OBJDUMP", "llvm-objdump"));
     cmd.args(["-d", "--demangle", "--no-show-raw-insn", "--no-leading-addr"]);
     cmd.arg(elf);
-    if verbose {
-        println!("Executing {cmd:?}");
-    }
-    let output = cmd
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    if !output.status.success() {
-        return Err("objdump failed".into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    output_text(&mut cmd, verbose)
 }
 
 /// Fail when one of `names` is not a function of `frames`.

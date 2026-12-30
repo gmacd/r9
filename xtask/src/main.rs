@@ -6,7 +6,7 @@ use std::{
     io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::{self, Command, Stdio},
     str::FromStr,
     sync::Mutex,
     time::Instant,
@@ -23,6 +23,7 @@ mod expect;
 mod fat;
 mod frames;
 mod gdb;
+mod names;
 mod programs;
 mod records;
 mod serve;
@@ -676,7 +677,7 @@ fn build_user(
     names.sort();
 
     let built = workspace().join(format!("user/target/{USER_TARGET}/{}", profile.dir()));
-    let shipped = programs::ship(&built, &names, &workspace().join("target/user/bin"), verbose)?;
+    let shipped = programs::ship(&built, &names, &workspace().join("target/user"), verbose)?;
     let paths = names.iter().map(|name| format!("bin/{name}"));
     let mut files: Vec<ArchiveFile> = paths.zip(shipped).collect();
     add_tree(&workspace().join("user/archive"), "", &mut files)?;
@@ -1388,7 +1389,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 24] = [
+const TESTED: [&str; 25] = [
     "port",
     "ninep",
     "heap",
@@ -1410,6 +1411,7 @@ const TESTED: [&str; 24] = [
     "disktable",
     "fileserver",
     "cformat",
+    "debug",
     "doomport",
     "usb",
     "xtask",
@@ -1512,6 +1514,7 @@ impl TestStep {
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", "cformat"]), vec![]));
+        runs.push((strings(&["--package", "debug"]), vec![]));
         runs.push((strings(&["--package", "doomport"]), vec![]));
         runs.push((strings(&["--package", "usb"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
@@ -1757,6 +1760,19 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+/// Runs `cmd`, which must succeed, and returns what it prints.
+fn output_text(cmd: &mut Command, verbose: bool) -> Result<String> {
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let output = cmd.stderr(Stdio::inherit()).output().map_err(|e| format!("{program}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{program} failed").into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
