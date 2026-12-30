@@ -156,7 +156,9 @@ enum TagId {
     GetPhysicalSize = 0x0004_0003,
     GetClockState = 0x0003_0001,
     GetClockRate = 0x0003_0002,
+    GetClockRateMeasured = 0x0003_0047,
     SetClockState = 0x0003_8001,
+    SetClockRate = 0x0003_8002,
 }
 
 /// A value from the firmware, or why there is none.
@@ -282,6 +284,32 @@ pub fn turn_clock_on(id: u32) -> Answer<()> {
     ask(TagId::SetClockState, [id, CLOCK_ON], 8).map(|_| ())
 }
 
+/// The rate of the clock `id` in Hz as the firmware measures it, whatever it was set to.
+pub fn measure_clock(id: u32) -> Answer<u32> {
+    ask(TagId::GetClockRateMeasured, [id, 0], 8).map(|[_, rate]| rate)
+}
+
+/// The message that sets the clock `id` to `rate` Hz.  Its value is a word longer than that of
+/// the other tags: 0 there leaves the firmware's other settings as they are.
+fn clock_rate_request(id: u32, rate: u32) -> [u32; 9] {
+    [36, 0, TagId::SetClockRate as u32, 12, 0, id, rate, 0, 0]
+}
+
+/// Have the firmware run the clock `id` at `rate` Hz, or as near to it as it can.
+/// [`get_clock`] and [`measure_clock`] say what came of it.
+pub fn set_clock_rate(id: u32, rate: u32) -> Answer<()> {
+    let response = MAILBOX
+        .with(|mailbox| mailbox.as_ref().map(|mb| mb.exchange(&clock_rate_request(id, rate))))
+        .ok_or(Error::NoMailbox)?;
+    if response[1] != RESPONSE_OK {
+        return Err(Error::Refused(response[1]));
+    }
+    if response[4] & TAG_ANSWERED == 0 {
+        return Err(Error::Unanswered(response[4]));
+    }
+    Ok(())
+}
+
 /// The firmware's framebuffer: the screen's sizes, and the memory it shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Framebuffer {
@@ -367,6 +395,9 @@ mod tests {
         assert_eq!(message, [32, 0, 0x0001_0004, 8, 0, 0, 0, 0]);
         let message = request_message(TagId::SetClockState, [13, CLOCK_ON]);
         assert_eq!(message, [32, 0, 0x0003_8001, 8, 0, 13, 1, 0]);
+        let message = clock_rate_request(13, 648_000_000);
+        assert_eq!(size_of_val(&message), 36);
+        assert_eq!(message, [36, 0, 0x0003_8002, 12, 0, 13, 648_000_000, 0, 0]);
     }
 
     #[test]
