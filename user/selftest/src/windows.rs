@@ -55,8 +55,9 @@ pub fn check(screen: &Screen) {
     let posts = libr9::path_bind("#s", "/srv", libr9::MREPL | libr9::MCREATE);
     expect(posts.is_ok(), "no /srv");
     let segments = names("#g");
-    super::users::squat("/srv/wsys");
-    start();
+    let silent = super::users::squat("/srv/wsys");
+    start("wsys: /srv/wsys was made by ann: removed\n");
+    drop(silent);
     let stripes = hold("-r 20 60 200 120 -l stripes", "/boot/bin/screentest", &[], false);
     let bar = hold("-r 340 60 200 100 -l bar", "/boot/bin/fbflip", &[ENDLESS], false);
     let copied = hold("-r 340 220 100 60 -l copied", "/boot/bin/fbflip", &[ENDLESS], true);
@@ -163,10 +164,10 @@ pub fn check(screen: &Screen) {
 
 /// Start the window system from a note group that then gets a note, as from a ^C, which
 /// must not end it.  The sender does not get it.
-fn start() {
+fn start(errors: &str) {
     match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG) {
         Ok(Forked::Child) => {
-            capture("/boot/bin/wsys", &[], b"").expect_ok("");
+            capture("/boot/bin/wsys", &[], b"").expect_error("", errors, "");
             let pid = libr9::own_pid().unwrap_or_else(|err| libr9::fail("#c/pid", err));
             write_file(&format!("/proc/{pid}/notepg"), b"interrupt");
             libr9::exits("")
