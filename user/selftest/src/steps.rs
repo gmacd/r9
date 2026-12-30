@@ -143,8 +143,11 @@ fn check_an_atomic() {
         libr9::sleep(5);
     }
 
-    child(libr9::RFNOWAIT, || interrupt_db(pid));
+    let Some((r, w)) = libr9::pipe() else { libr9::exits("selftest: a pipe was not made") };
+    child(libr9::RFNOWAIT | libr9::RFFDG, || interrupt_db(pid));
+    expect(libr9::close(w), "a pipe was not closed");
     db(&[&alloc::format!("{pid}")], "break steps_atomic\nstep 1000000000\nquit\n");
+    expect(libr9::read(r, &mut [0; 1]) == Some(0) && libr9::close(r), "the pipe has bytes");
     let before = counted();
     while counted() == before {
         libr9::sleep(5);
@@ -153,20 +156,20 @@ fn check_an_atomic() {
     collect("killed");
 }
 
-/// Send interrupts to the `db` that has stopped the process `pid`, until it has ended.
+/// Send interrupts to the `db` that has stopped the process `pid`, until it has ended.  The end of
+/// this process closes the pipe that the test waits for, so no later `db` gets one.
 fn interrupt_db(pid: u64) {
     wait_stopped_by_other(pid);
-    loop {
-        let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-        let Some(db) = processes.iter().find(|process| process.name == "db") else {
-            libr9::exits("")
-        };
-        if let Ok(note) = libr9::File::open(&alloc::format!("/proc/{}/note", db.pid), libr9::OWRITE)
-        {
+    let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
+    let db = processes.iter().find(|process| process.name == "db").map(|process| process.pid);
+    let db = db.unwrap_or_else(|| libr9::exits("selftest: db is not there"));
+    while !libr9::has_ended(db) {
+        if let Ok(note) = libr9::File::open(&alloc::format!("/proc/{db}/note"), libr9::OWRITE) {
             _ = note.write(b"interrupt");
         }
         libr9::sleep(20);
     }
+    libr9::exits("")
 }
 
 /// Wait until somebody has the process `pid` stopped.

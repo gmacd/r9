@@ -25,6 +25,8 @@ struct Fake {
     sleeps: usize,
     /// Whether a processor still has it, until somebody waits for a stop.
     is_held: bool,
+    /// Whether a pending stop comes as soon as somebody has seen it.
+    is_late: bool,
     /// Whether the user has interrupted the command.
     is_interrupted: bool,
 }
@@ -40,6 +42,8 @@ enum Event {
     Reason(&'static str),
     /// The wait is interrupted while it is asleep.
     Asleep,
+    /// The same, but the call is done right after.
+    Awake,
     /// The wait is interrupted, but the instruction is done.
     Interrupted,
     /// It ends.
@@ -111,6 +115,10 @@ impl Process for Shared {
                         (fake.reason, fake.sleeps) = ("pending".into(), 3);
                         return Err("interrupted");
                     }
+                    Some(Event::Awake) => {
+                        (fake.reason, fake.is_late) = ("pending".into(), true);
+                        return Err("interrupted");
+                    }
                     Some(Event::Interrupted) => {
                         fake.registers[PC] += 4;
                         (fake.reason, fake.is_interrupted) = ("step".into(), true);
@@ -148,9 +156,13 @@ impl Process for Shared {
     }
 
     fn reason<'a>(&mut self, buf: &'a mut [u8; REASON_LEN]) -> Result<&'a str, &'static str> {
-        let reason = &self.0.borrow().reason;
+        let mut fake = self.0.borrow_mut();
+        let reason = fake.reason.clone();
         if reason == "ended" {
             return Err("process does not exist");
+        }
+        if reason == "pending" && core::mem::take(&mut fake.is_late) {
+            (fake.reason, fake.is_held) = ("stop".into(), true);
         }
         buf[..reason.len()].copy_from_slice(reason.as_bytes());
         Ok(str::from_utf8(&buf[..reason.len()]).expect("text"))
@@ -186,6 +198,7 @@ fn with(text: &[u32], f: impl FnOnce(&mut Session<Shared>, &Shared)) {
         messages: Vec::new(),
         sleeps: 0,
         is_held: false,
+        is_late: false,
         is_interrupted: false,
     })));
     f(&mut Session::new(fake.clone(), Some(&names)), &fake);
@@ -336,6 +349,7 @@ fn an_interrupt_ends_a_command() {
         expect(session, "break 10010", "break ls::show+0x0\n");
         fake.0.borrow_mut().events.push_back(Event::Interrupted);
         expect(session, "cont", "step: ls::main+0x8\n");
+        assert!(fake.0.borrow().text.iter().all(|&word| word == NOP));
         assert_eq!(fake.0.borrow().messages, ["step", "step"]);
         fake.0.borrow_mut().is_interrupted = false;
         expect(session, "cont", "breakpoint: ls::show+0x0\n");
@@ -374,6 +388,32 @@ fn breakpoints_are_put_in_together() {
         fake.0.borrow_mut().text[5] = NOP + 1;
         expect_wrong(session, "cont", "another program is there: delete the breakpoints");
         assert!(fake.0.borrow().messages.is_empty());
+    });
+}
+
+/// A process shows as stopped before the processor has let go of it, and can't be read until then.
+#[test]
+fn it_waits_for_the_processor() {
+    with(&[NOP; 24], |session, fake| {
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        fake.0.borrow_mut().events.push_back(Event::Awake);
+        expect(session, "cont", "stop: ls::main+0x0\n");
+        for line in ["stack", "regs", "mem 10000", "break 10004", "cont"] {
+            fake.0.borrow_mut().is_held = true;
+            assert_eq!(run(session, line).1, Ok(Next::Command), "{line}");
+        }
+    });
+}
+
+/// Commands about the breakpoints alone leave the process as it is.
+#[test]
+fn it_lists_without_a_stop() {
+    with(&[NOP; 24], |session, fake| {
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        fake.0.borrow_mut().reason = String::new();
+        expect(session, "break", "10010 ls::show+0x0\n");
+        expect(session, "delete ls::show", "");
+        assert_eq!(fake.0.borrow().reason, "");
     });
 }
 

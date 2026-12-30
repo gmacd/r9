@@ -105,7 +105,7 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
                 Ok(line) => session.command(line, out),
                 Err(_) => Err(Failure::Command("that is no text")),
             },
-            Ok(false) => session.leave().map(|()| Next::Quit),
+            Ok(false) => at_end(session),
             Err(err) if err.is_interrupted() => {
                 if is_typed {
                     out.0.write(b"\n");
@@ -114,7 +114,7 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
             }
             Err(err) => {
                 libr9::report("input", err);
-                session.leave().map(|()| Next::Quit)
+                at_end(session)
             }
         };
         match next {
@@ -129,12 +129,22 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
     }
 }
 
+/// Have the process go on at the end of the input.  This is tried again when it fails, after a while.
+fn at_end(session: &mut Session<Files>) -> Result<Next, Failure<Error>> {
+    let left = session.leave();
+    if left.is_err() {
+        libr9::sleep(PAUSE);
+    }
+    left.map(|()| Next::Quit)
+}
+
 /// Have the process go on when nobody reads what is printed.  It may have to end a call first.
 fn hang_up(session: &mut Session<Files>) {
     if let Ok(null) = File::open("/dev/null", libr9::OWRITE) {
         _ = null.dup_to(1).and_then(|()| null.dup_to(2));
     }
     IS_INTERRUPTED.store(false, Ordering::Relaxed);
+    IS_HUNG_UP.store(false, Ordering::Relaxed);
     _ = session.leave();
 }
 
@@ -308,6 +318,6 @@ impl Process for Files {
     }
 
     fn is_interrupted(&mut self) -> bool {
-        IS_INTERRUPTED.load(Ordering::Relaxed)
+        IS_INTERRUPTED.load(Ordering::Relaxed) || IS_HUNG_UP.load(Ordering::Relaxed)
     }
 }

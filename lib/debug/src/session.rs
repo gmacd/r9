@@ -176,7 +176,7 @@ impl<'a, P: Process> Session<'a, P> {
         let line = line.trim();
         let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
-        if !["", "kill"].contains(&command) {
+        if ["stack", "regs", "mem"].contains(&command) || command == "break" && !rest.is_empty() {
             self.settle()?;
         }
         match command {
@@ -450,7 +450,9 @@ impl<'a, P: Process> Session<'a, P> {
         let mut fp = registers[FP];
         while count < FRAMES_MAX && fp != 0 && fp.is_multiple_of(8) {
             let mut record = [0; 16];
-            let Ok(16) = self.read(fp, &mut record) else { break };
+            if self.read(fp, &mut record)? < record.len() {
+                break;
+            }
             let [next, address] = [0, 1].map(|i| u64::from_le_bytes(record.as_chunks().0[i]));
             if address == 0 {
                 break;
