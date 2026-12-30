@@ -22,10 +22,10 @@
 //! process to die as [`kill`](crate::proc::kill) says: one that is asleep dies when something else
 //! wakes it.  The others are for debuggers, and [`proc::stop`] says what a stop is.  `stop` asks
 //! for one and waits until the process is still, `waitstop` only waits, `start` has a stopped
-//! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.
+//! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.  `step` does that for one instruction, and a system call is one.
 //! `hang` has the process, and children that it forks from then on, stop after each exec, and
 //! `nohang` ends that.  A read gives the pid and, when it is stopped, why: `stop`, `hang`,
-//! `breakpoint`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
+//! `breakpoint`, `step`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
 //! reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all that
 //! still does something.  It has given back all it had when the write returns, unless a CPU still
 //! has it or another process is ending it.
@@ -276,6 +276,7 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
         None => Text::format(format_args!("{pid}\n")),
         Some(Reason::Pending) => Text::format(format_args!("{pid} pending\n")),
         Some(Reason::Breakpoint) => Text::format(format_args!("{pid} breakpoint\n")),
+        Some(Reason::Step) => Text::format(format_args!("{pid} step\n")),
         Some(Reason::Asked) => Text::format(format_args!("{pid} stop\n")),
         Some(Reason::Exec) => Text::format(format_args!("{pid} hang\n")),
         Some(Reason::Note(note)) => {
@@ -535,6 +536,7 @@ impl Dev for Processes {
                 b"waitstop" => proc::wait_stopped(pid)?,
                 b"start" => proc::start(pid)?,
                 b"startstop" => proc::start_and_wait(pid)?,
+                b"step" => proc::step(pid)?,
                 b"hang" => proc::set_hang(pid, true)?,
                 b"nohang" => proc::set_hang(pid, false)?,
                 _ => return Err(ERR_BADCTL),

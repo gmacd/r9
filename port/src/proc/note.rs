@@ -236,7 +236,7 @@ impl Notes {
 }
 
 /// Run `f` with the running process.  This holds the table lock.
-fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> R {
+pub(super) fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> R {
     let me = up().expect("note: no process runs");
     with_table(|table| {
         let idx = table.slot_of(me).expect("note: process has no slot");
@@ -393,6 +393,7 @@ enum Next {
 /// restores no frame gives `None`, and the handler is called at the next that does.
 /// Before a note is delivered the process stops, if a debugger wants that, as
 /// [`stop`](super::stop) says, which needs the frame too, and goes on here when it is started.
+/// One that is to go on for one instruction has its return trap after that.
 /// From here on, time is the program's, and what is at the top of the kernel stack when the
 /// process next sleeps is its registers.
 /// The caller holds no lock, and nothing on its stack that must be released, as
@@ -401,9 +402,9 @@ pub fn before_user(frame: Option<usize>) {
     if up().is_none() {
         return;
     }
-    let next = loop {
-        match with_me(|proc| next_step(proc, frame.is_some())) {
-            Next::Stop => sched(),
+    let (next, steps) = loop {
+        match with_me(|proc| (next_step(proc, frame.is_some()), proc.stops.steps)) {
+            (Next::Stop, _) => sched(),
             next => break next,
         }
     };
@@ -413,6 +414,9 @@ pub fn before_user(frame: Option<usize>) {
         _ => {}
     }
     times::leave_kernel();
+    if steps {
+        arch::step_user();
+    }
 }
 
 /// What the running process `proc` does on its way to user mode, for which it has a frame or

@@ -58,6 +58,7 @@ mod segments;
 mod shares;
 mod shell;
 mod stacks;
+mod steps;
 mod stops;
 mod texts;
 mod times;
@@ -401,6 +402,7 @@ fn check_all() {
     inspect::check();
     stops::check();
     breaks::check();
+    steps::check();
     broken::check();
     vectors::check();
     check_namespace();

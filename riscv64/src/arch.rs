@@ -290,6 +290,18 @@ pub unsafe extern "Rust" fn arch_set_user_registers(
     panic!("riscv64: user mode is not implemented");
 }
 
+/// Have the program with the kernel stack `stack` do one instruction.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_set_user_step(_stack: usize) {
+    panic!("riscv64: user mode is not implemented");
+}
+
+/// Have the next return to user mode trap after one instruction.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_step_user() {
+    panic!("riscv64: user mode is not implemented");
+}
+
 /// Where the program with the registers in `context` is.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_user_links(

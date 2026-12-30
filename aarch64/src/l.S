@@ -26,6 +26,9 @@ CNTHCTL_EL2_EL1PCEN		= (1<<1)
 
 CPTR_EL2_RES1			= 0x33ff
 
+// TDRA, TDOSA, TDA and TDE
+MDCR_EL2_DEBUG			= 0xf00
+
 SPSR_EL2_M_EL1H			= (1<<2) | (1<<0)	// Exception level and SP: EL1h
 SPSR_EL2_F			= (1<<6)		// FIQ
 SPSR_EL2_I			= (1<<7)		// IRQ
@@ -150,6 +153,12 @@ el2:	// Now in EL2, so prepare jump to EL1
 
 	ldr	x0, =CPTR_EL2_RES1
 	msr	cptr_el2, x0
+
+	// Debug exceptions, and the accesses of EL1 to the debug registers, don't come here.  These
+	// bits may have any value after a reset (Arm ARM DDI 0487 C.a, D10.3.17).
+	mrs	x0, mdcr_el2
+	bic	x0, x0, #MDCR_EL2_DEBUG
+	msr	mdcr_el2, x0
 
 	// These reset to UNKNOWN values when EL2 is implemented (Arm ARM DDI
 	// 0487 M.d, D24.2.174, D24.2.218 and D24.2.220).  EL1 must start with

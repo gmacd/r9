@@ -221,6 +221,8 @@ unsafe extern "Rust" {
     fn arch_user_sp(frame: usize) -> usize;
     fn arch_user_registers(stack: usize, registers: *mut UserRegisters);
     fn arch_set_user_registers(stack: usize, registers: *const UserRegisters);
+    fn arch_set_user_step(stack: usize);
+    fn arch_step_user();
     fn arch_user_links(context: *const UserContext) -> Links;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
@@ -664,6 +666,31 @@ fn test_registers(stack: usize) -> UserRegisters {
 unsafe fn arch_set_user_registers(stack: usize, registers: *const UserRegisters) {
     // SAFETY: the caller's array is readable.
     TEST_REGISTERS.with_borrow_mut(|all| all.insert(stack, unsafe { *registers }));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The stacks whose programs are to do one instruction, and how many returns were to trap.
+    static TEST_STEPS: core::cell::RefCell<(std::vec::Vec<usize>, usize)> =
+        const { core::cell::RefCell::new((std::vec::Vec::new(), 0)) };
+}
+
+#[cfg(test)]
+unsafe fn arch_set_user_step(stack: usize) {
+    TEST_STEPS.with_borrow_mut(|steps| steps.0.push(stack));
+}
+
+#[cfg(test)]
+unsafe fn arch_step_user() {
+    TEST_STEPS.with_borrow_mut(|steps| steps.1 += 1);
+}
+
+/// How often this thread set a program to do one instruction, and how many returns were to trap,
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_test_steps() -> (usize, usize) {
+    let (stacks, returns) = TEST_STEPS.take();
+    (stacks.len(), returns)
 }
 
 #[cfg(test)]
@@ -1117,6 +1144,21 @@ pub fn user_registers(stack: KStackHandle) -> UserRegisters {
 pub fn set_user_registers(stack: KStackHandle, registers: &UserRegisters) {
     // SAFETY: as for `user_registers`.
     unsafe { arch_set_user_registers(stack.0, registers) };
+}
+
+/// Have the program of the process with the kernel stack `stack` do one instruction when it goes
+/// on, if [`step_user`] is called before each return to it.  The process is as for
+/// [`set_user_registers`].
+pub fn set_user_step(stack: KStackHandle) {
+    // SAFETY: as for `user_registers`.
+    unsafe { arch_set_user_step(stack.0) };
+}
+
+/// Have the return to user mode that comes next trap after one instruction, or at once when the
+/// program has done the one that [`set_user_step`] allowed.  Interrupts are masked and stay so.
+pub fn step_user() {
+    // SAFETY: the next entry from user mode ends it, and the kernel itself is never stepped.
+    unsafe { arch_step_user() };
 }
 
 /// Where the program is that the machine's handle `frame` belongs to.

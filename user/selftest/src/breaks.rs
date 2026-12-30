@@ -11,7 +11,7 @@ use super::stops::{expect_reason, expect_refused, expect_sent, last_error, may_s
 use super::*;
 
 /// The instruction `brk` with the number `number`.
-const fn brk(number: u32) -> u32 {
+pub(super) const fn brk(number: u32) -> u32 {
     0xd420_0000 | number << 5
 }
 
@@ -90,7 +90,7 @@ fn write(pid: u64, name: &str, at: u64, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[track_caller]
-fn expect_written(pid: u64, name: &str, at: u64, bytes: &[u8]) {
+pub(super) fn expect_written(pid: u64, name: &str, at: u64, bytes: &[u8]) {
     if let Err(err) = write(pid, name, at, bytes) {
         libr9::eprintln!("selftest: breaks: {name}: {err}");
         expect(false, "a write was refused");
@@ -99,7 +99,7 @@ fn expect_written(pid: u64, name: &str, at: u64, bytes: &[u8]) {
 
 /// The `N` bytes at `at` in the memory of the process `pid`, which is stopped.
 #[track_caller]
-fn memory<const N: usize>(pid: u64, at: u64) -> [u8; N] {
+pub(super) fn memory<const N: usize>(pid: u64, at: u64) -> [u8; N] {
     let mut bytes = [0; N];
     expect(libr9::pread(open(pid, "mem").fd(), &mut bytes, at as i64) == Some(N), "no memory");
     bytes
@@ -109,7 +109,7 @@ fn word(pid: u64, of: &AtomicU64) -> u64 {
     u64::from_le_bytes(memory(pid, of.as_ptr() as u64))
 }
 
-fn set_registers(pid: u64, registers: &[u64; 34]) {
+pub(super) fn set_registers(pid: u64, registers: &[u64; 34]) {
     let bytes: Vec<u8> = registers.iter().flat_map(|word| word.to_le_bytes()).collect();
     expect_written(pid, "regs", 0, &bytes);
 }
@@ -261,7 +261,7 @@ fn bother(pid: u64, number: usize) {
     // SAFETY: the instruction is in the text of this program, which can be read.
     let whole = unsafe { (turn() as *const [u8; 4]).read() };
     if may_send(pid, "stop") && may_write(brk(1).to_le_bytes()) && may_send(pid, "startstop") {
-        may_write(whole);
+        _ = may_write(whole) && may_send(pid, "step") && may_send(pid, "step");
     }
     _ = may_send(pid, "start");
 }

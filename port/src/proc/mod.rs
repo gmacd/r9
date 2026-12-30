@@ -127,8 +127,8 @@ pub use inspect::{
 };
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 pub use stop::{
-    ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, stop, stop_at_breakpoint,
-    stop_reason, wait_stopped,
+    ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, step, stop,
+    stop_after_step, stop_at_breakpoint, stop_reason, wait_stopped,
 };
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};

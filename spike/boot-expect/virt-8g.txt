@@ -133,6 +133,7 @@ stack: ok
 inspect: ok
 stops: ok
 breaks: ok
+steps: ok
 broken: ok
 vectors: ok
 hello from bind
