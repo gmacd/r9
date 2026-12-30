@@ -1,8 +1,10 @@
 //! Each operation and each limit.
 
 use super::*;
+use crate::fs::{ERR_GROUPS, GROUPS_MAX};
 use crate::layout::{BITS, DIRECT, FANOUT, FILE_BLOCKS, Inode, SLOTS, SUPER};
-use ninep::{DMAPPEND, DMAUTH, DMEXCL, DMTMP, QTAPPEND, QTDIR};
+use fileserver::Groups;
+use ninep::{DMAPPEND, DMAUTH, DMDIR, DMEXCL, DMTMP, QTAPPEND, QTDIR};
 
 const LATER: By<'static> = By { uid: "bootes", time: 200 };
 
@@ -734,4 +736,63 @@ fn a_check_needs_its_memory() {
 #[test]
 fn the_longest_files_are_no_longer_than_their_pointers() {
     assert_eq!(FILE_BLOCKS, 12 + 1024 + 1024 * 1024);
+}
+
+/// The groups are read when their file is new or has changed, and a file that can't be used leaves
+/// those that the server has.
+#[test]
+fn the_groups_are_those_of_adm_users() {
+    let mut fs = new_fs(400);
+    let has = |groups: Option<Groups>| groups.map(|groups| groups.has_member("dev", "ann"));
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    let users = fs.create(adm, "users", 0o644, BY).unwrap();
+    let text = format!("#{}\n1:dev::ann\n", "x".repeat(2 * BLOCK));
+    for (at, part) in (0..).step_by(BLOCK).zip(text.as_bytes().chunks(BLOCK)) {
+        fs.write(users, at, part, BY).unwrap();
+    }
+    assert_eq!(fs.new_groups().map(has), Ok(Some(true)));
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    fs.write(users, 1, b"\xff", BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Err(ERR_GROUPS));
+    assert_eq!(fs.new_groups().map(has), Err(ERR_GROUPS));
+    fs.set_len(users, 0, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    fs.set_len(users, GROUPS_MAX as u64 + 1, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Err(ERR_GROUPS));
+    fs.remove(users, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    fs.create(adm, "users", DMDIR | 0o755, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Err(ERR_ISDIR));
+}
+
+/// All files of some users and groups go to another, those of the others stay, and doing it again
+/// finds nothing.  When the disk fails half way the rest can be given later.
+#[test]
+fn files_are_given_to_another_user() {
+    let mut fs = new_fs(400);
+    let who = |uid| By { uid, time: 100 };
+    let files: Vec<Id> = (0..60)
+        .map(|n| {
+            let uid = ["none", "ann", "old"][n % 3];
+            fs.create(ROOT, &format!("f{n}"), 0o644, who(uid)).unwrap()
+        })
+        .collect();
+    fs.wstat(files[1], &Stat { gid: "none", ..wanted() }, who("ann")).unwrap();
+    let gone = fs.create(ROOT, "gone", 0o644, who("none")).unwrap();
+    fs.remove(gone, BY).unwrap();
+    assert_eq!(fs.give(&["none"], "a\n"), Err(ERR_BADOWNER));
+    assert_eq!(fs.give(&["none", "old", "r9"], "r9"), Ok(41));
+    for (n, &id) in files.iter().enumerate() {
+        let file = fs.attributes(id).unwrap();
+        let is_anns = n % 3 == 1;
+        assert_eq!(file.uid.as_str(), if is_anns { "ann" } else { "r9" });
+        assert_eq!(file.gid.as_str(), if n == 1 { "r9" } else { "glenda" });
+        assert_eq!(file.muid.as_str(), ["none", "ann", "old"][n % 3]);
+    }
+    assert_eq!(fs.give(&["none", "old"], "r9"), Ok(0));
+    let mut fs = fs.read_only();
+    assert_eq!(fs.give(&["r9"], "ann"), Err(ERR_READONLY));
 }

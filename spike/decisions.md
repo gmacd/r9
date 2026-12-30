@@ -650,6 +650,13 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - The bit is Plan 9's for a mounted channel, and is in the file's record. `ls -l` doesn't show it.
 - The owner and the mode of a post, and one post for a Chan, are left for the rest of T4.
 
+## 88. The root of a new file system is 755
+
+2026-12-30, M20-T7. `diskfs -f` and `cargo xtask mkfs` made it 777, which said nothing while nothing was checked. With the checks on, everybody could make files in it, and remove or rename those of others.
+
+- It belongs to who makes the file system, as before. `ramfs` keeps 777, as it is for `/tmp`; T8 looks at that.
+- A file system that is there keeps its mode. So the user's card needs a `chmod 755` of its root when it is handed over (T9), besides `diskfs -g`.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.

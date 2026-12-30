@@ -38,10 +38,7 @@ impl Files for System {
     }
 
     fn user(&mut self) -> String {
-        let mut name = [0; 64];
-        let len = File::open("/dev/user", libr9::OREAD).and_then(|file| file.read(&mut name));
-        let len = len.unwrap_or_else(|err| libr9::fail("/dev/user", err));
-        String::from_utf8_lossy(&name[..len]).into()
+        libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err))
     }
 
     fn is_console(&mut self, fd: u64) -> bool {

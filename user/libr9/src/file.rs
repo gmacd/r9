@@ -187,11 +187,16 @@ pub const ERR_OTHERS_POST: &str = "posted by another user";
 pub fn open_post(path: &str) -> Result<File, Error> {
     let before = path_stat(path)?;
     let is_owner = |file| Ok::<_, Error>(short_text(file)? == before.uid);
-    if before.uid == "none" || !is_owner("/dev/hostowner")? && !is_owner("/dev/user")? {
+    if before.uid == "none" || !is_owner("/dev/hostowner")? && before.uid != own_user()? {
         return Err(ERR_OTHERS_POST.into());
     }
     let server = File::open(path, crate::ORDWR)?;
     if path_stat(path)?.qid == before.qid { Ok(server) } else { Err(ERR_OTHERS_POST.into()) }
+}
+
+/// The user that this process belongs to.
+pub fn own_user() -> Result<String, Error> {
+    short_text("/dev/user")
 }
 
 /// The text of the file at `path`, which is a name.

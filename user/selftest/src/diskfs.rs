@@ -25,6 +25,7 @@ pub fn check() {
     check_format();
     check_serve();
     check_commands();
+    check_users();
     check_repair();
     remove_all(&[IMAGE]);
 }
@@ -54,8 +55,10 @@ fn check_format() {
     fails(&["-f", IMAGE], "", "has a file system already: -F replaces it");
     libr9::path_wstat(IMAGE, &size).unwrap_or_else(|err| libr9::fail(IMAGE, err));
     capture(DISKFS, &["-F", IMAGE], b"").expect_ok("");
-    for args in [&[][..], &["-f"], &["-r", "-f", IMAGE], &["-s"], &[IMAGE, IMAGE]] {
-        let errors = "usage: diskfs [-r] [-s name] file | diskfs -f|-F file\n";
+    for args in
+        [&[][..], &["-f"], &["-r", "-f", IMAGE], &["-s"], &[IMAGE, IMAGE], &["-g", "ann", IMAGE]]
+    {
+        let errors = "usage: diskfs [-ar] [-s name] file | diskfs -f|-F file | diskfs -g user,... new file\n";
         capture(DISKFS, args, b"").expect_error("", errors, "usage");
     }
     libr9::println!("diskfs: format ok");
@@ -75,6 +78,12 @@ fn mount(args: &[&str], name: &str) {
 #[track_caller]
 fn unmount() {
     capture("/boot/bin/unmount", &["/mnt"], b"").expect_ok("");
+    wait_for_end();
+}
+
+/// Wait until the server that this process has started has ended.
+#[track_caller]
+fn wait_for_end() {
     let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
     let is_served = || {
         let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
@@ -125,11 +134,70 @@ fn check_interrupted() {
     unmount();
 }
 
-/// Commands do on a disk what they do in memory.  All of them take a minute or more on a
+/// Another user, by a mount of their own, is held by the modes of files and by the groups of
+/// `/adm/users`, and by nothing with `-a`.  All files of a user can be given to another.
+fn check_users() {
+    let write = |path: &str, text: &[u8]| {
+        File::open(path, libr9::OWRITE | libr9::OTRUNC).and_then(|file| file.write(text))
+    };
+    let set = |path: &str, mode: u32, gid: &str| {
+        let stat = Stat { mode, gid, ..Stat::unchanged() };
+        libr9::path_wstat(path, &stat).unwrap_or_else(|err| libr9::fail(path, err));
+    };
+    let owner = libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err));
+    mount(&["-a", IMAGE], "tmpimage");
+    capture("/boot/bin/mkdir", &["/mnt/adm"], b"").expect_ok("");
+    write_file("/mnt/adm/users", b"1:dev::ann\n");
+    for name in ["own", "shared", "open"] {
+        write_file(&format!("/mnt/{name}"), b"text");
+    }
+    set("/mnt/own", 0o600, &owner);
+    set("/mnt/shared", 0o660, "dev");
+    set("/mnt/open", 0o666, &owner);
+    unmount();
+
+    for flags in ["-s", "-as"] {
+        let has_checks = flags == "-s";
+        capture(DISKFS, &[flags, "disk", IMAGE], b"").expect_ok("");
+        let server = File::open("/srv/disk", libr9::ORDWR);
+        let server = server.unwrap_or_else(|err| libr9::fail("/srv/disk", err));
+        remove_all(&["/srv/disk"]);
+        in_child(libr9::RFNAMEG | libr9::RFFDG | libr9::RFENVG, || {
+            let user = File::open("/dev/user", libr9::ORDWR);
+            expect(user.is_ok_and(|user| user.write(b"ann").is_ok()), "not ann");
+            let mounted = libr9::path_mount(&server, "/mnt", libr9::MREPL | libr9::MCREATE, None);
+            expect(mounted.is_ok(), "ann mounts nothing");
+            expect(write("/mnt/own", b"ann").is_err() == has_checks, "a file of another");
+            expect(write("/mnt/shared", b"ann").is_ok(), "a file of one's group");
+            expect(write("/mnt/open", b"ann").is_ok(), "a file for everybody");
+            let made = File::create("/mnt/new", libr9::OWRITE, 0o644);
+            expect(made.is_err() == has_checks, "a file in another's directory");
+            let muid = path_stat("/mnt/shared").map(|stat| stat.muid);
+            expect(muid.is_ok_and(|muid| muid == "ann"), "ann wrote it");
+        });
+        drop(server);
+        wait_for_end();
+    }
+
+    let said = format!("diskfs: {IMAGE}: 1 files given to bob\n");
+    capture(DISKFS, &["-g", "ann", "bob", IMAGE], b"").expect_ok(&said);
+    mount(&["-a", IMAGE], "tmpimage");
+    let uid = path_stat("/mnt/new").map(|stat| stat.uid);
+    expect(uid.is_ok_and(|uid| uid == "bob"), "it isn't bob's");
+    remove_all(&["/mnt/own", "/mnt/shared", "/mnt/open", "/mnt/new", "/mnt/adm/users", "/mnt/adm"]);
+    unmount();
+    libr9::println!("diskfs: users ok");
+}
+
+/// Commands do on a disk what they do in memory, when its root is open to all as `/tmp` is.  All of them take a minute or more on a
 /// disk that is a file, so these are a few.
 fn check_commands() {
     mount(&[IMAGE], "tmpimage");
+    let open = Stat { mode: libr9::DMDIR | 0o777, ..Stat::unchanged() };
+    libr9::path_wstat("/mnt", &open).unwrap_or_else(|err| libr9::fail("/mnt", err));
     commands::check_some_in("/mnt");
+    let closed = Stat { mode: libr9::DMDIR | 0o755, ..Stat::unchanged() };
+    libr9::path_wstat("/mnt", &closed).unwrap_or_else(|err| libr9::fail("/mnt", err));
     unmount();
     libr9::println!("diskfs: commands ok");
 }

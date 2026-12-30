@@ -358,6 +358,9 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
             return Err(ERR_NOTREE);
         }
         self.check_new_fid(fid)?;
+        if let Ok(Some(groups)) = self.tree.new_groups() {
+            self.groups = groups;
+        }
         let root = self.tree.root();
         let qid = self.tree.attributes(root)?.qid;
         let users = self.user_count;
