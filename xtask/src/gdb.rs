@@ -22,6 +22,7 @@ const PSTATE_AT: usize = 8 * (PC + 1);
 /// What a CPU is about to do.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct State {
+    pub fp: u64,
     pub sp: u64,
     pub pc: u64,
     pub pstate: u32,
@@ -56,6 +57,20 @@ impl Gdb {
         std::thread::sleep(time);
         self.stream.write_all(&[3])?;
         self.receive().map(|_| ())
+    }
+
+    /// Have all CPUs go on until one is at `at`, before it runs what is there.  The others may be
+    /// anywhere.
+    pub fn run_to(&mut self, at: u64) -> Result<()> {
+        self.order(&format!("Z0,{at:x},4"))?;
+        self.ask("c").map_err(|err| format!("no cpu came to {at:x}: {err}"))?;
+        self.order(&format!("z0,{at:x},4"))
+    }
+
+    /// Have the CPU `cpu` run one instruction while the others stand still.
+    pub fn step(&mut self, cpu: usize) -> Result<()> {
+        let order = format!("vCont;s:{}", self.threads[cpu]);
+        self.ask(&order).map(|_| ())
     }
 
     /// The state of each CPU.
@@ -98,6 +113,17 @@ impl Gdb {
     pub fn write(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
         self.select(0)?;
         self.order(&format!("M{at:x},{:x}:{}", bytes.len(), hex(bytes)))
+    }
+
+    /// Read `N` words of 8 bytes at the virtual address `at` of the CPU `cpu`.
+    pub fn read<const N: usize>(&mut self, cpu: usize, at: u64) -> Result<[u64; N]> {
+        self.select(cpu)?;
+        let answer = self.ask(&format!("m{at:x},{:x}", 8 * N))?;
+        let bytes = bytes(&answer).filter(|bytes| bytes.len() == 8 * N);
+        let bytes = bytes.ok_or_else(|| format!("no memory at {at:x}: {answer:?}"))?;
+        Ok(std::array::from_fn(|word| {
+            u64::from_le_bytes(bytes[8 * word..][..8].try_into().expect("eight bytes"))
+        }))
     }
 
     fn select(&mut self, cpu: usize) -> Result<()> {
@@ -154,15 +180,18 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The bytes that `digits` are in hexadecimal.
+fn bytes(digits: &str) -> Option<Vec<u8>> {
+    let byte = |at| u8::from_str_radix(digits.get(at..at + 2)?, 16).ok();
+    (0..digits.len()).step_by(2).map(byte).collect()
+}
+
 /// The state in `registers`, all of a CPU's in hexadecimal.
 fn state(registers: &str) -> Option<State> {
-    let bytes = |at: usize, len: usize| -> Option<Vec<u8>> {
-        let digits = registers.get(2 * at..2 * (at + len))?;
-        (0..len).map(|at| u8::from_str_radix(&digits[2 * at..2 * at + 2], 16).ok()).collect()
-    };
+    let bytes = |at: usize, len: usize| bytes(registers.get(2 * at..2 * (at + len))?);
     let word = |register| Some(u64::from_le_bytes(bytes(8 * register, 8)?.try_into().ok()?));
     let pstate = u32::from_le_bytes(bytes(PSTATE_AT, 4)?.try_into().ok()?);
-    Some(State { sp: word(SP)?, pc: word(PC)?, pstate })
+    Some(State { fp: word(FP)?, sp: word(SP)?, pc: word(PC)?, pstate })
 }
 
 #[cfg(test)]
@@ -179,7 +208,7 @@ mod tests {
     fn a_state_is_read_from_the_registers() {
         let registers = "00".repeat(256) + "7868090000 80ffff".replace(' ', "").as_str();
         assert_eq!(state(&(registers.clone() + "c5")), None);
-        let expected = State { sp: 0, pc: 0xffff_8000_0009_6878, pstate: 0x6000_03c5 };
+        let expected = State { fp: 0, sp: 0, pc: 0xffff_8000_0009_6878, pstate: 0x6000_03c5 };
         assert_eq!(state(&(registers + "c5030060" + "00")), Some(expected));
     }
 }
