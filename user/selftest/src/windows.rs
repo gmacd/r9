@@ -404,8 +404,8 @@ fn check_selected(screen: &Shown) {
 /// A window gets other sizes: with a program that draws there, one that sleeps until its mouse
 /// says so, and ones that draw without end, on this machine and as if on another.
 ///
-/// The second of those is where the first never was.  A buffer of the screen may have an old frame,
-/// and what the first drew there would pass for a sign that the second has started.  That one ends
+/// Each program that draws without end has a place of its own.  A buffer of the screen may have an
+/// old frame, and what the first drew would pass for a sign that the second has started, which ends
 /// if its window is too small by then.
 fn check_resize(screen: &Shown) {
     match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
@@ -599,7 +599,8 @@ fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> Result<T, Error>
 
 /// Print what is mounted at `/mnt`: each window with its place, and the programs that run.
 fn tell_windows() {
-    for name in names("/mnt") {
+    let is_window = |name: &String| name.parse::<u32>().is_ok();
+    for name in names("/mnt").into_iter().filter(is_window) {
         let wctl = try_read_file(&format!("/mnt/{name}/wctl"));
         let label = try_read_file(&format!("/mnt/{name}/label"));
         let text = |file: Result<Vec<u8>, Error>| {
