@@ -217,7 +217,6 @@ fn errors_are_told_and_leave_the_rest() {
         ("\"a", "<1: unexpected end of the file>"),
         ("for(;;) 1", "<1: syntax error>"),
         ("9^9^9^9", "<1: too many digits>"),
-        ("10^1000000", "<1: too many digits>"),
         (
             "scale=5\ndefine f() { scale=9; return 1/0 }\nf()\nscale\nscale=7; 1/0\nscale",
             "<3: division by zero>5\n<5: division by zero>7\n",
@@ -225,6 +224,13 @@ fn errors_are_told_and_leave_the_rest() {
     ] {
         assert_eq!(run(program), wanted, "{program}");
     }
+}
+
+/// The estimate lets this one through, so it ends in the middle of the calculation.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_power_that_gets_too_long_is_an_error() {
+    assert_eq!(run("10^1000000"), "<1: too many digits>");
 }
 
 #[test]
@@ -388,7 +394,7 @@ fn whole_numbers_become_indices() {
 #[test]
 fn an_interrupt_ends_one_operation() {
     let number = |text| Number::parse(text, 10, &mut || false).expect("a number");
-    let (long, exponent) = (number(&"7".repeat(400)), number("40"));
+    let (long, exponent) = (number(&"7".repeat(if cfg!(miri) { 40 } else { 400 })), number("40"));
     let calculate = |stop: Stop| {
         let power = long.power(&exponent, 0, stop)?;
         let rest = power.remainder(&long, 5, stop)?;
@@ -401,8 +407,8 @@ fn an_interrupt_ends_one_operation() {
         asked += 1;
         false
     });
-    assert!(whole.is_ok() && asked > 10_000, "asked {asked} times");
-    for end in (1..asked).step_by(if cfg!(miri) { asked } else { asked / 9 }) {
+    assert!(whole.is_ok() && asked > if cfg!(miri) { 1000 } else { 10_000 }, "asked {asked} times");
+    for end in (1..asked).step_by(if cfg!(miri) { asked / 2 } else { asked / 9 }) {
         let mut count = 0;
         let cut = calculate(&mut || {
             count += 1;
