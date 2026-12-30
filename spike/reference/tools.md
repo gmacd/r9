@@ -175,3 +175,29 @@ above 12 is a year, and all its months are printed. The calendar is England's: `
   of E. Myers, "An O(ND) Difference Algorithm and Its Variations", 1986, and are always a smallest set.
 - **r9** A file that only one directory has is a difference for the status, in every form. Where one directory has a file and the other a directory of that name the line is
   `dir is a directory and file is not`; Plan 9 looks in the directory for a file of that name.
+
+## ns, and /proc/n/ns
+
+`ns [-r] [pid]` prints the name space of a process, by default its own, as commands of `rc` that could make it again. Read on 2026-12-30: ns(1), proc(3), namespace(6), `sys/src/cmd/ns.c`, and
+for the file `devproc.c`, `devsrv.c` in `sys/src/9/port` of both systems.
+
+The command:
+
+- It reads `/proc/pid/ns`, writes its lines anew, and quotes a name that `rc` would take apart. A mount from `/net/x/n/data` gets the address that it is connected to; `-r` leaves these as they are.
+- Names are wrong if a file has been renamed since, says the page.
+
+The file, read only:
+
+- One line for each member of each mount point, `bind flags new old` or `mount flags server old spec`, and last `cd dir`. Flags are `-` and letters: `a` after, `b` before, `c` create. A plain bind has none.
+- **From the sources** The lines are in the order in which the binds and mounts were made, not in that of the table. So the script makes unions in the right order.
+- **From the sources** Names are those from the time of the bind. The server is `#s/name` if it is posted, or else the name of the pipe. Plan 9 looks through the posted files at each read;
+  9front keeps the name with the channel when it is posted, so it stays after the file is removed.
+- **From the sources** Plan 9 gives one line for each read, whatever the offset, and looks for the next in the table as it is then. 9front quotes names in the file.
+
+What r9 has and lacks:
+
+- A member has the name that was walked and its flags. A mount point has only the file's identity, not its name, and no order: a free place in the table is used again.
+- The mount call gets a descriptor and a spec. The spec goes to the server and is not kept. Opening a posted file gives the posted channel itself, with the pipe's name; nothing leads from it to the name in `/srv`.
+- The working directory is kept with its name.
+
+To decide in the task: names in the file are quoted, as in 9front, since a name may have a blank; and the name of a posted server is kept with the channel, as in 9front, since a mount outlives the file in `/srv`.
