@@ -556,7 +556,9 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         keep_equal(&mut changes.gid, now.gid.as_str(), KEEP.gid);
         if changes.length == KEEP.length {
             keep_equal(&mut changes.mtime, now.mtime, KEEP.mtime);
-            keep_equal(&mut changes.muid, now.muid.as_str(), KEEP.muid);
+            if self.has_checks || changes.mtime == KEEP.mtime {
+                keep_equal(&mut changes.muid, now.muid.as_str(), KEEP.muid);
+            }
         }
         if changes.name != KEEP.name {
             let len = self.tree.stat(id, records)?;

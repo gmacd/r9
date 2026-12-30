@@ -277,7 +277,7 @@ impl<D: Device> Fs<D> {
         Ok(self.inode(id)?.1.mode)
     }
 
-    /// What the file `id` is.
+    /// What the file `id` is.  The length of a directory is 0, as in its stat.
     pub fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str> {
         let (_, inode) = self.inode(id)?;
         let name = |owner: &Owner| Name::new(owner.as_str());
@@ -286,7 +286,7 @@ impl<D: Device> Fs<D> {
             mode: inode.mode,
             atime: inode.atime,
             mtime: inode.mtime,
-            length: inode.length,
+            length: if inode.is_dir() { 0 } else { inode.length },
             uid: name(&inode.uid)?,
             gid: name(&inode.gid)?,
             muid: name(&inode.muid)?,
