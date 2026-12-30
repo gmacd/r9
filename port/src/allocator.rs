@@ -38,18 +38,6 @@ impl Block {
         Block { ptr, len }
     }
 
-    /// Splits a block into two sub-blocks.
-    pub fn split_at_mut(self, offset: usize) -> Option<(Block, Block)> {
-        let len = self.len();
-        if offset > len {
-            return None;
-        }
-        let ptr = self.as_ptr();
-        let a = unsafe { Block::new_from_raw_parts(ptr, offset) };
-        let b = unsafe { Block::new_from_raw_parts(ptr.wrapping_add(offset), len - offset) };
-        Some((a, b))
-    }
-
     /// Returns a raw mutable pointer to the beginning of the
     /// owned region.
     pub fn as_ptr(self) -> *mut u8 {
@@ -173,8 +161,12 @@ pub struct QuickFit {
 unsafe impl Send for QuickFit {}
 
 impl QuickFit {
-    /// Constructs a QuickFit that owns `arena`, which must start at a multiple of 64.
-    pub const fn new(arena: Block) -> QuickFit {
+    /// Constructs a QuickFit that owns `arena`.
+    ///
+    /// # Safety
+    /// `arena` starts at a multiple of 64, can be read and written for as long as the allocator or
+    /// a block from it is in use, and nothing else uses it.
+    pub const unsafe fn new(arena: Block) -> QuickFit {
         let units = arena.len / ALLOC_UNIT_SIZE;
         let map = (units.div_ceil(WORD_UNITS) * 8).next_multiple_of(ALLOC_UNIT_SIZE);
         let arena = Block { ptr: arena.ptr, len: units * ALLOC_UNIT_SIZE };
@@ -401,7 +393,7 @@ pub mod global {
             let block =
                 unsafe { Block::new_from_raw_parts(heap.cast(), mem::size_of::<GlobalHeap>()) };
             Self {
-                quick: IrqLock::new("global_alloc", QuickFit::new(block)),
+                quick: IrqLock::new("global_alloc", unsafe { QuickFit::new(block) }),
                 used: AtomicUsize::new(0),
             }
         }
@@ -486,7 +478,8 @@ mod tests {
         }
 
         fn quickfit(&mut self) -> QuickFit {
-            QuickFit::new(self.block())
+            // SAFETY: the arena is aligned to a page, and outlives the allocator.
+            unsafe { QuickFit::new(self.block()) }
         }
     }
 
@@ -698,22 +691,54 @@ mod tests {
         }
     }
 
+    /// `realloc` keeps the bytes, and a block only where that is the one for the new size, and
+    /// gives back what it leaves.
     #[test]
-    fn realloc_keeps_the_bytes_and_a_block_that_is_enough() {
-        let galloc = global::GlobalQuickAlloc::global();
-        let small = layout(100, 1);
-        // SAFETY: each block is used as large as its layout, and freed with it.
+    fn realloc_keeps_the_bytes_and_loses_no_memory() {
+        let of_heap = Layout::new::<global::GlobalHeap>();
+        // SAFETY: the heap is freed last, and each block is used as large as its layout and freed
+        // with that.
         unsafe {
-            let block = galloc.alloc(small);
+            let heap = std::alloc::alloc_zeroed(of_heap);
+            let galloc = global::GlobalQuickAlloc::new(heap.cast());
+            let block = galloc.alloc(layout(100, 1));
             (0..100).for_each(|i| block.add(i).write(i as u8));
-            assert_eq!(galloc.realloc(block, small, 120), block);
+            assert_eq!(galloc.realloc(block, layout(100, 1), 120), block);
+            assert_eq!(galloc.used_bytes(), 120);
             let large = galloc.realloc(block, layout(120, 1), 1000);
             assert_ne!(large, block);
+            assert_eq!(galloc.used_bytes(), 1000);
             assert!((0..100).all(|i| large.add(i).read() == i as u8));
-            let back = galloc.realloc(large, layout(1000, 1), 50);
-            assert!((0..50).all(|i| back.add(i).read() == i as u8));
-            galloc.dealloc(back, layout(50, 1));
+            assert_eq!(galloc.alloc(layout(100, 1)), block, "the old block was not freed");
+            let small = galloc.realloc(large, layout(1000, 1), 50);
+            assert_ne!(small, large, "a smaller block is one of its size");
+            assert!((0..50).all(|i| small.add(i).read() == i as u8));
+            assert_eq!(galloc.alloc(layout(1000, 1)), large, "the old block was not freed");
+            for (block, size) in [(block, 100), (small, 50), (large, 1000)] {
+                galloc.dealloc(block, layout(size, 1));
+            }
+            assert_eq!(galloc.used_bytes(), 0);
+            std::alloc::dealloc(heap, of_heap);
         }
+    }
+
+    /// Free blocks are joined only when nothing else helps, and not again before one is freed.
+    #[test]
+    fn blocks_are_joined_only_when_that_can_help() {
+        let mut arena = Arena::new();
+        let mut q = arena.quickfit();
+        let large = q.malloc(layout(20_000, 64));
+        let blocks = fill(&mut q, layout(64, 8));
+        q.free(large, layout(20_000, 64));
+        let pair = (100..).find(|&at| blocks[at].addr() % 128 == 0).unwrap();
+        q.free(blocks[pair], layout(64, 8));
+        q.free(blocks[pair + 1], layout(64, 8));
+        let block = q.malloc(layout(128, 8));
+        assert!(overlaps(block, 128, large, 20_000), "two were joined where one could be split");
+        assert!(q.malloc(layout(ARENA_SIZE, 8)).is_null());
+        assert!(q.is_joined);
+        q.free(blocks[0], layout(64, 8));
+        assert!(!q.is_joined);
     }
 
     /// The global allocator hands its heap to one caller at a time, so
