@@ -5,6 +5,7 @@ Taken on 2026-12-30, as an addition to `sd.md`. **P** and **H** are the same two
 `sdhci-iproc.c` (Pi 4), `sdhci-brcmstb.c` (Pi 5), the history of the last two, `drivers/pinctrl/bcm/pinctrl-brcmstb-bcm2712.c`, and the boards' device trees. **T** is r9's own
 trees in `aarch64/lib`, **Q** the source of QEMU 10.2.1 (`hw/sd/sd.c`, `sdhci.c`, `hw/arm/bcm2835_peripherals.c`, `bcm2838_peripherals.c`).
 **Inferred** is our conclusion, which no source says. Nothing here was run. Who wrote this sheet has read Linux and doesn't write the code.
+A second reader checked the controller's order and divider, the two `cfg` registers, the CSD bit and CMD6 against the sources on the same day; the wording below has their corrections. The claims on QEMU and on the way back were not checked again.
 The simplified P leaves out the timing of the bus (6.6.6, 6.6.7), the levels (6.6), CMD6 against other commands (4.3.10.5) and its examples (4.3.10.6 to 8).
 
 ## The card: whether it can
@@ -34,7 +35,7 @@ The status comes with its highest bit first, so bit b is in byte (511 - b) / 8. 
 | 415:400 | 12, 13 | what group 1 supports; **high speed is bit 401, bit 1 of byte 13** |
 | 379:376 | 16, low half | **group 1: after a check what it would be, after a set what it is.** F: not supported |
 | 375:368 | 17 | 1 if the busy bits below count, 0 if not |
-| 287:272 | 28, 29 | functions of group 1 that are busy; high speed is bit 1 of byte 29 |
+| 287:272 | 28, 29 | functions of group 1 that are busy; high speed is bit 1 of byte 29. P has them as reserved, so a card may not set them |
 
 - **Go on after the check** if bit 401 is set, the result is 1 and the current is neither 0 nor more than 200 mA. A busy function gives the current one, 0, as its result.
 - **After the set** only a result of 1 means that the card has changed. With F in any group nothing has changed in any, and the rest of the status is to be ignored.
@@ -54,10 +55,10 @@ application command (P 4.3.9.1). CMD6 for the speed has no CMD55. A driver needs
 - **Host control 1 (28), bit 2:** at 0 the controller puts commands and data out at the falling edge of the clock, at 1 at the rising edge (H 2.2.11). H gives no other effect. The card
   must have changed first (H 3.9). The register is in the word with the power control, so four lines, power and this bit are written together, and no later write may drop it.
 - **Host control 2 (3E):** all 0 for this mode: no 1.8 V, no preset values, no tuning (H table 2-44). A full reset leaves it so. The driver strength in it counts at 1.8 V only.
-- **Order** (H 3.2.3, 3.9, 2.2.11; L does the same). Nothing may be in progress: both inhibit bits are 0.
+- **Order** (H 3.2.3, 3.9, 2.2.11; L sets the bit with the clock off too, but turns it on again at the old rate and changes the rate in a second step). Nothing may be in progress: both inhibit bits are 0.
   1. Card clock off (clock control, bit 2), then the high-speed bit on. H demands the stopped clock only with preset values, but L always stops it, against glitches.
   2. New divider with the internal clock on. Wait until it is stable, 150 ms at most. (PLL enable is for controllers from version 4.10 on; both boards say 3.)
-     Then card clock on.
+     Then card clock on. L stops the internal clock as well before a new divider. If it goes on running, which H allows, "stable" may still be 1 from before when it is looked at.
 - **Bit first, then speed**, never more than 25 MHz without it. Linux's history tells of a Pi 5 whose pads refused new settings while the clock was above 52 MHz, with CRC errors after it (eMMC only).
 - **Divider:** the smallest N with base / 2N at most 50 MHz. That is r9's formula already.
 
@@ -78,13 +79,13 @@ The tree has two supplies, one of 3.3 V for the slot and one for the lines, 3.3 
 - **Pi 5 and Pi 500+,** `brcm,bcm2712-sdhci`: 200 MHz, in the tree and in the capabilities (0x55eec832, 0x8000a527, version 0x1002, read on r9's board, `milestones/M12.md`).
   - Linux's history says that with 200 MHz, DDR50 and everything below it works without tuning of the phase. DDR50 has the same 50 MHz.
   - A second range of registers, `cfg` in the tree, is outside H. Two of them matter here, which L writes and r9 doesn't:
-    **0x44**, bits 1:0, the timing of the pads: 2 for SD, 1 for eMMC; it is changed only while the card has no clock, and L sets it to 2 before each change of the clock.
-    **0x1ac**, bit 0 limits the slot to 50 MHz and keeps the delay line out; bit 31 makes that bit count in place of the chip's default. L clears bit 0 and sets bit 31 as the tree
-    allows SDR50 and SDR104, so there high speed runs *with* the delay line on. What the firmware leaves in both is not known: **read and print them on the board.**
+    **0x44**, bits 1:0, the timing of the pads: 2 for SD, 1 for eMMC; it is changed only while the card has no clock, and L sets it to 2 before each change of the clock. Mainline Linux never writes it on this chip. The field also decides whether the controller's own card detect works, so "card inserted" is not to be trusted after a write.
+    **0x1ac**, bit 0 limits the slot to 50 MHz and keeps the delay line out; bit 31 makes that bit count in place of the chip's default. This is read from names and comments in L, as there is no manual. L clears bit 0 and sets bit 31 as the tree
+    allows SDR50 and SDR104, so there high speed runs *with* the delay line on. Nothing says that 50 MHz needs it. What the firmware leaves in both is not known: **read and print them on the board.**
   - The tree wants pull-ups on the command and the four data lines. L's driver of the pins knows no strength for them.
   - With a card clock under 400 kHz, writes to registers can be lost (L).
 - **Pi 4,** `brcm,bcm2711-emmc2`: 100 MHz. The capabilities in a dump in Linux's history are 0x45ee6432 and 0x0000a525, version 0x1002. The tree names a clock of the firmware, without a rate, and another
-  note there says that the capabilities don't follow when that clock is changed. The dump has the high-speed bit on and N = 1, though for a mode at 1.8 V.
+  note there says that the capabilities don't follow when that clock is changed. The dump has the high-speed bit on and N = 1, in a mode of UHS-I (SDR25).
   - Accesses of 32 bits only (L). Of two writes to one register within two card clocks one may be lost; L waits four clocks after each write at 400 kHz and below.
   - It may hang when the card clock is under 200 kHz (L).
 - **The older controller,** `brcm,bcm2835-sdhci`, the radio's on the board and the card's in QEMU: L leaves the high-speed bit at 0 even at 50 MHz. For its relatives the reason is given: with the bit the data
