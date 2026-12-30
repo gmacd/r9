@@ -403,6 +403,10 @@ fn check_selected(screen: &Shown) {
 
 /// A window gets other sizes: with a program that draws there, one that sleeps until its mouse
 /// says so, and ones that draw without end, on this machine and as if on another.
+///
+/// The second of those is where the first never was.  A buffer of the screen may have an old frame,
+/// and what the first drew there would pass for a sign that the second has started.  That one ends
+/// if its window is too small by then.
 fn check_resize(screen: &Shown) {
     match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG) {
         Ok(Forked::Child) => {
@@ -423,11 +427,11 @@ fn check_resize(screen: &Shown) {
 
     let has_no_memory = || wait_quietly(|| names("#g").is_empty());
     expect(has_no_memory(), "the memory of a window that is gone stays");
-    for is_far in [false, true] {
+    for (is_far, top) in [(false, 60), (true, 240)] {
         let drawer = libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG);
         if let Ok(Forked::Child) = drawer {
             let opened = File::open("/srv/wsys", ORDWR)
-                .and_then(|server| open_window(&server, "-r 20 60 100 80"));
+                .and_then(|server| open_window(&server, &format!("-r 20 {top} 100 80")));
             expect(opened.is_ok(), "no window");
             if is_far {
                 let hidden = libr9::path_bind("/dev/null", "/dev/fbmem", libr9::MREPL);
@@ -437,20 +441,21 @@ fn check_resize(screen: &Shown) {
             libr9::fail("/boot/bin/fbflip", libr9::last_error())
         }
         let Ok(Forked::Parent(drawer)) = drawer else { libr9::exits("selftest: no process") };
-        screen.expect_all(&[(20, 139, GREY), (119, 139, GREY)]);
-        let mut place = String::from("20 60 100 80 ");
+        screen.expect_all(&[(20, top + 79, GREY), (119, top + 79, GREY)]);
+        let mut place = format!("20 {top} 100 80 ");
         for round in 0..40 {
-            let next = format!("20 60 {} {} ", 20 + round * 37 % 200, 10 + round * 23 % 150);
+            let next = format!("20 {top} {} {} ", 20 + round * 37 % 200, 10 + round * 23 % 150);
             tell(&place, "wctl", &format!("resize {next}"));
             place = next;
         }
-        tell(&place, "wctl", "resize 20 60 300 160");
-        screen.expect_all(&[(20, 219, GREY), (319, 219, GREY), (321, 219, CURRENT_FRAME)]);
+        tell(&place, "wctl", &format!("resize 20 {top} 300 160"));
+        let last = top + 159;
+        screen.expect_all(&[(20, last, GREY), (319, last, GREY), (321, last, CURRENT_FRAME)]);
         let is_running = libr9::process(drawer).is_ok_and(|process| process.is_some());
         expect(is_running, "a program ends when its window gets another size");
         write_file(&format!("/proc/{drawer}/ctl"), b"kill");
         expect(libr9::wait().is_ok(), "the program that draws is lost");
-        screen.expect_all(&[(20, 219, BACKGROUND), (319, 219, BACKGROUND)]);
+        screen.expect_all(&[(20, last, BACKGROUND), (319, last, BACKGROUND)]);
         expect(has_no_memory(), "the memory of a window with many sizes stays");
     }
 }
@@ -571,6 +576,7 @@ fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> Result<T, Error>
         }
     };
     let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
+    let mut last = None;
     let done = loop {
         let its: Vec<String> = names("/mnt").into_iter().filter(is_its).collect();
         if let [number] = &its[..] {
@@ -578,14 +584,33 @@ fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> Result<T, Error>
             if !done.as_ref().is_err_and(is_gone) {
                 break done;
             }
+            last = done.err();
         }
         if libr9::nsec() > end {
+            tell_windows();
+            libr9::eprintln!("in that place: {its:?}, last: {last:?}");
             break Err("not one window alone".into());
         }
         libr9::sleep(1);
     };
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
     done.unwrap_or_else(|err| libr9::fail(&format!("{place}{file}"), err))
+}
+
+/// Print what is mounted at `/mnt`: each window with its place, and the programs that run.
+fn tell_windows() {
+    for name in names("/mnt") {
+        let wctl = try_read_file(&format!("/mnt/{name}/wctl"));
+        let label = try_read_file(&format!("/mnt/{name}/label"));
+        let text = |file: Result<Vec<u8>, Error>| {
+            file.map(|text| String::from_utf8_lossy(&text).trim_end().into())
+        };
+        let (wctl, label): (Result<String, _>, Result<String, _>) = (text(wctl), text(label));
+        libr9::eprintln!("window {name}: {wctl:?} {label:?}");
+    }
+    for process in libr9::processes().unwrap_or_default() {
+        libr9::eprintln!("process {} {} of {}", process.pid, process.name, process.parent);
+    }
 }
 
 /// Start a child that has `window` run `command`, with `/dev/null` as its descriptor `null`,

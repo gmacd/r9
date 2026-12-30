@@ -21,6 +21,7 @@ is one that the processor may just have come from.
 .SH FILES
 .B /proc/crash
 .SH SEE ALSO
+.IR broke (1),
 .IR ps (1)
 .SH BUGS
 The kernel keeps only some of the last crashes, until the machine stops.

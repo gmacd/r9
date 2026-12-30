@@ -98,7 +98,9 @@ pub use newfile::{NewFile, remove_unfinished, replace_file};
 pub use ninep::{DMAPPEND, DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
-pub use process::{Ended, change_groups, fork, new_note_group, own_pid, process, processes, wait};
+pub use process::{
+    Ended, change_groups, fork, has_ended, new_note_group, own_pid, process, processes, wait,
+};
 pub use server::{Clock, post_server, start_server};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
@@ -192,19 +194,32 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// Nothing keeps the program from that end: notes are ignored from here on, that of a closed
 /// pipe too, and what is not written after about a second is lost.
 ///
-/// A note handler may call this, but there the kernel gives the program no notes.  So when
-/// nobody reads the pipe at descriptor 2 any more, the program ends with
-/// [`NOTE_CLOSED_PIPE`] and without a record, and when that pipe is full, the program waits
-/// until somebody reads it or kills the program.
+/// A note handler may call this, but there the kernel gives the program no notes, and one that it
+/// causes itself ends it.  So a child writes in its place, which the program doesn't wait for: what
+/// it says can come after its end.  The child has all the program's descriptors, and stays while a
+/// pipe is full that somebody may still read; only a kill ends it then.  When it can't be made
+/// nothing is printed.
 pub fn abort(why: core::fmt::Arguments) -> ! {
     if !IS_ABORTING.swap(true, Ordering::Relaxed) {
-        note::begin_last_words();
-        let name = raw_args().next().and_then(|name| core::str::from_utf8(name).ok());
-        let name = path::base_name(name.unwrap_or("?"));
-        let _ = print_now(2, format_args!("{name}: {why}\n"));
-        output::flush_if_able();
+        if syscall::is_handling_note() {
+            if let Some(Forked::Child) = syscall::rfork_as_it_is(RFPROC | RFNOWAIT) {
+                write_last_words(why);
+                syscall::exits("")
+            }
+        } else {
+            note::begin_last_words();
+            write_last_words(why);
+        }
     }
     syscall::trap_panic()
+}
+
+/// Write `program: why` to descriptor 2, and what is buffered, as far as that goes.
+fn write_last_words(why: core::fmt::Arguments) {
+    let name = raw_args().next().and_then(|name| core::str::from_utf8(name).ok());
+    let name = path::base_name(name.unwrap_or("?"));
+    let _ = print_now(2, format_args!("{name}: {why}\n"));
+    output::flush_if_able();
 }
 
 /// The most bytes the print buffer holds at once.

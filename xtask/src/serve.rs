@@ -41,6 +41,9 @@ const FALLBACK_LIMIT: Duration = Duration::from_secs(120);
 /// How often to ask for a reset until the board fetches the fallback kernel.
 const FALLBACK_RETRY: Duration = Duration::from_secs(10);
 
+/// How long the console is shown after a panic.
+const AFTER_PANIC: Duration = Duration::from_secs(2);
+
 /// The arguments of the `netboot` subcommand that concern serving.
 pub fn args() -> [clap::Arg; 9] {
     [
@@ -255,6 +258,9 @@ impl ServeStep {
                     };
                     if let Some((script, _)) = &mut check {
                         device.write_all(&script.feed(bytes))?;
+                        if script.matcher.verdict() == Some(&Verdict::Panic) {
+                            listen_on(&terminal, &events, log)?;
+                        }
                         if script.matcher.verdict().is_some() {
                             break conclude(&terminal, &script.matcher);
                         }
@@ -345,6 +351,21 @@ fn recover(
     }
     terminal.fresh_line();
     Err("netboot: the board did not boot the fallback kernel: power-cycle it".into())
+}
+
+/// Shows and logs what comes for [`AFTER_PANIC`] more, as the kernel prints its stack after the
+/// message of a panic.
+fn listen_on(terminal: &Terminal, events: &mpsc::Receiver<Event>, log: &mut File) -> Result<()> {
+    let end = Instant::now() + AFTER_PANIC;
+    while let Some(left) = end.checked_duration_since(Instant::now())
+        && let Ok(event) = events.recv_timeout(left)
+    {
+        if let Event::Console(bytes) = event {
+            log.write_all(&bytes)?;
+            terminal.console(&bytes);
+        }
+    }
+    Ok(())
 }
 
 /// Reports the result of a console check.  No verdict means it ran out of time.

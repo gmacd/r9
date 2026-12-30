@@ -1,0 +1,16 @@
+#!/bin/rc
+# What frame pointers cost `sed`, for an image that `spike/two-seds.sh` was run for: `sed` has them
+# in all functions, and `sednonleaf` only in those that call others. Each number is seconds.
+rfork e
+text=/tmp/sed.$pid
+if(! test -x /bin/sednonleaf) {
+	echo sedspeed: there is no /bin/sednonleaf >[1=2]
+	exit 'no other sed'
+}
+for(i in 1 2 3 4 5 6 7 8 9 10) cat /rc/bin/* >>$text
+all=()
+for(i in 1 2 3 4 5 6 7 8) all=($all $text $text $text $text $text)
+echo '#' $#all times `{wc -c <$text} bytes
+for(i in 1 2 3 4 5) for(s in sed sednonleaf) time $s 's/[a-z]*e[a-z]*/<&>/g; s/ +/ /g; /^#/d' $all >/dev/null
+rm -f $text
+echo '# done'

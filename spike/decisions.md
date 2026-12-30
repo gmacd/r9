@@ -527,6 +527,52 @@ But a program that sleeps and wakes with the ticks would show no time, or far to
   A buffer that is too small for the message is still an error, where Plan 9 cuts the text.
 - `ps` shows the user and the system time after the pid, as minutes and seconds, and with `-r` the real time before them. Our `ps` has the pid first, as before.
 
+
+## 73. A process keeps the file of its program open, and `text` reads through that
+
+`/proc/<pid>/text` must read as the program that runs. Three ways were weighed:
+
+- **The name.** Costs nothing until it is read, but after a rebuild it is another file, and its names would be wrong without a sign.
+- **A second Chan that isn't open.** Costs a message or two at each exec from a file server, and a removed file can't be opened through it any more.
+- **The Chan that the exec opened.** Costs nothing at the exec, and a removed file can be read for as long as it runs. It holds one open file at its server for each program that runs, and a removed program's blocks
+  are free only when it ends. A child of a fork shares the Chan.
+
+The third. A read goes through the kernel at the reader's own offset, so readers don't disturb each other. For a script it is the interpreter, whose memory it is. The programs of the kernel's own boot have
+no file, as they are loaded from the archive in memory; a read says `process has no text`.
+
+What that changes outside `/proc`, tried on both kernels in the review:
+
+- A program that runs keeps its file server alive, as an open file or a current directory does. After an unmount, `diskfs` goes on until the last program from it has ended, and a second one on the same disk is refused with `file in use`.
+  `halt` is as before: it ends the programs first, and the disk is clean.
+- A power cut while a removed program runs leaves its inode and blocks to repair, as with any removed file that is open. Both are S-73.
+- A file that only one may have open (`DMEXCL`) can't be executed a second time while the first runs.
+- `cp` over a running program writes in the same file, so `text` gives the new bytes without a sign. `mv` and `path_replace` make another file. A mark can be made later from the `Edition` that the exec has already.
+
+The name with that `Edition` is the way back, if the unmount turns out to be a nuisance. The name alone isn't: it would show another program without a sign.
+
+`mem` loads the other space for each copy, rather than map its page by its address: a walk by hand needs a temporary mapping, with its own invalidation, for each of four tables and the page.
+
+## 74. A new program is entered through the frame of its exec
+
+2026-12-30, M17-T6. A process that hangs after an exec must have registers when it stops, and T8 will write them. An exec used to jump to its program and leave the frame of its call unused. Now it writes the
+program's first registers over that frame, and returns as any call does. So there is one way back to user mode for a process that came from there, notes and stops need no case for an exec, and nothing has to be dropped by hand
+before a jump. The first run of a process still jumps, as it has no frame, and can't be stopped before its first instruction.
+
+Where we leave Plan 9 in the stops: a wait is over for a process asleep in a call too (decision 67); a `start` takes back a stop that has not come, and ends another's wait with `process not stopped`.
+
+## 75. A process that is kept after a fault has nothing that others wait for
+
+2026-12-30, M17-T7. The design had a Broken process close its files and sleep in the kernel until a `kill` wakes it, and a caller that is short of memory wait for its end. That end could need a file server, which may be the one
+that is short of memory. So:
+
+- It gives back at the fault all that it shares: its files, the file of its program too, and attached memory, which may be a device's or keep one open. Its own memory, its text and its registers stay. So `text` of a Broken process
+  says `process has no text`, and a crash doesn't keep a disk in use (S-73). `/proc/crash` has the program's path and edition, from which a debugger gets the names.
+- It never runs again. Whoever ends it frees it on the spot: the write of `kill` returns when its memory is back, unless its CPU hasn't let go of it yet or another process is ending it.
+- A shortage ends all of them, and the request is tried once more, also when another process has just ended them: a fork, an exec, `brk`, a page to be copied for a write, shared memory. The kernel heap isn't among these, as they hold almost nothing there.
+- So "it is in `/proc`" isn't "it runs" any more. `libr9::has_ended` tells, and `init`, `rc` and `doom` use it. `halt` doesn't wait for a `diskfs` that crashed.
+- 4 are kept, `/proc/broken` takes 0 to 8, and one of more than 64 MiB is not kept. During the kernel's own checks at boot the number is 0.
+- `ps` shows them as `Broken`, and they count as processes: `kill name` prints their line too. `broke` prints the lines for all of them.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),
@@ -563,3 +609,20 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - It is done at the start and not by whoever misses the file, as another program may be in the middle of a replacement then.
 - Nothing is removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
 - The check of the disk sees all names anyway, so a start without such a name costs nothing more, and one with it reads only the directories that have one.
+
+## 92. The kernel has frame records only in functions that call others
+
+2026-12-30, M17-T12. Programs have them in all functions (67). For the kernel that was measured, and is far over the 3 % at which 67 says to look again. Instructions, counted by
+QEMU with `-icount` on one CPU, the same programs in each kernel; `checkpoints/M17-T12.md` has how.
+
+| | none | all functions | only those that call |
+|---|---|---|---|
+| a null call (`nsec`) | 484 | 558, +15 % | 510, +5.4 % |
+| `sleep(0)` | 1929 | 2222, +15 % | 2009, +4.1 % |
+| a byte through a pipe and one back | 19190 | 21132, +10 % | 19710, +2.7 % |
+| `ls -l /rc/bin`, 100 times | 0.39 s | 0.43 s | 0.42 s |
+| `sort`, 100 times | 1.24 s | 1.30 s, +4.8 % | 1.28 s, +3.2 % |
+| `cat` through a pipe into a file, 100 times | 2.15 s | 2.22 s, +3.3 % | 2.19 s, +1.9 % |
+
+What is lost: when a function that calls nothing faults, its caller is only in x30, and is printed as `perhaps`. A `panic!` is always in a function that calls. The other way out is
+no records at all, and then no stacks. It is still over 3 % for a bare call, so it is Graham's to confirm. The time on the board is not measured.

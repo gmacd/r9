@@ -152,10 +152,7 @@ impl<const MAX: usize> Text<MAX> {
     /// Copy what follows `offset` into `buf`, as a read of a file does, and
     /// return how much that is.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
-        let start = usize::try_from(offset).unwrap_or(self.len).min(self.len);
-        let n = buf.len().min(self.len - start);
-        buf[..n].copy_from_slice(&self.bytes[start..start + n]);
-        n
+        read_at(self.as_bytes(), offset, buf)
     }
 }
 
@@ -172,6 +169,55 @@ impl<const MAX: usize> core::fmt::Write for Text<MAX> {
         self.len = end;
         Ok(())
     }
+}
+
+/// Puts lines after one another into the part of a file that a read is for.
+pub(crate) struct Lines<'a> {
+    offset: u64,
+    buf: &'a mut [u8],
+
+    /// The bytes of the file before the next line, and those that are in `buf`.
+    before: u64,
+    done: usize,
+}
+
+impl<'a> Lines<'a> {
+    /// For a read at `offset` into `buf`.
+    pub(crate) fn new(offset: u64, buf: &'a mut [u8]) -> Self {
+        Self { offset, buf, before: 0, done: 0 }
+    }
+
+    pub(crate) fn add<const MAX: usize>(&mut self, line: Text<MAX>) {
+        self.add_bytes(line.as_bytes());
+    }
+
+    /// Add `bytes`, which may be a part of a line.
+    pub(crate) fn add_bytes(&mut self, bytes: &[u8]) {
+        let skip = self.offset.saturating_add(self.done as u64).saturating_sub(self.before);
+        self.done += read_at(bytes, skip, &mut self.buf[self.done..]);
+        self.before += bytes.len() as u64;
+    }
+
+    /// How much is in the buffer.
+    pub(crate) fn len(&self) -> usize {
+        self.done
+    }
+}
+
+/// Text is added as it is written, and that ends early once the buffer is full.
+impl core::fmt::Write for Lines<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.add_bytes(text.as_bytes());
+        if self.done == self.buf.len() { Err(core::fmt::Error) } else { Ok(()) }
+    }
+}
+
+/// Copy what `bytes`, the whole of a file, holds from `offset` on into `buf`, and return how much.
+pub(crate) fn read_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> usize {
+    let start = usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len());
+    let n = buf.len().min(bytes.len() - start);
+    buf[..n].copy_from_slice(&bytes[start..start + n]);
+    n
 }
 
 /// The owner's name a device gives its files, until there are users.

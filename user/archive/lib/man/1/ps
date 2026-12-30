@@ -17,5 +17,6 @@ the time since its start comes before the two others.
 .SH FILES
 .B /proc/*/status
 .SH SEE ALSO
+.IR broke (1),
 .IR kill (1),
 .IR time (1)

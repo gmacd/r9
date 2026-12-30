@@ -33,6 +33,7 @@ The rules:
 | `session` | `fid` |
 | `srv` | `chan` |
 | `fd`, `ns` | the same lock of a new copy, which nobody else has yet |
+| `procs` | in the read of another process's memory: `as_roots` |
 | `as_roots` | `page_alloc` |
 | `kernel_pagetable` | `page_alloc` |
 | `rp1` | `gic`; `cons`, when it prints |
@@ -58,7 +59,7 @@ Sleeping locks inside each other:
 
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
-| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack |
+| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
@@ -67,7 +68,7 @@ Sleeping locks inside each other:
 | `srv`, `segments`, `mnt` | tables of names | no | a walk |
 | `session`, `fid` | tags and clunks of a 9P session | no | a walk of the tags |
 | `pipe` | one pipe's state and rings | no | a copy of 8 KiB or less; leaf |
-| `fd`, `ns` | a descriptor group, a mount table | no | a copy of the table |
+| `fd`, `ns` | a descriptor group, a mount table | no | a copy of the table, or a reference to each Chan in it |
 | `chan` | a Chan's state | no | a few fields; leaf |
 | `watchdog` | the countdown and its registers | no | a few registers |
 | `virtio-blk`, `sd events` | what a disk has said | yes | a walk of the slots; leaves |
@@ -159,6 +160,44 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 Two CPUs that write to one device: a lock, or the switch of a process, is enough to have the writes arrive in
 order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that takes `write32_and_wait`.
 
+## Reads of another process
+
+`regs` and `mem` of `/proc` read a process that may have run on any CPU a moment before (`proc/inspect.rs`).
+
+- **Still** means asleep or Stopped, and `cpu` is `None`. Both are read in the hold in which the copy is made. A CPU clears `cpu` in `leave`, after it has
+  switched away and unloaded the space, so then the registers are in memory and no CPU can walk the space. It takes the same lock to be woken, picked, or ended.
+- The frame of the last entry from user mode is at the top of the kernel stack, since every way to user mode leaves the stack pointer there: the trap's return, which an exec takes too, and the first run of a process.
+  `has_registers` says that there is one. It is set in the hold of `before_user`, and cleared in the hold of an exec that changes the program. After the first the process is either Stopped, with the frame that it is about to
+  return through, or can't sleep before it was in user mode.
+- The space: only its own process changes the entries, and that sleeps outside of any change. So nobody else writes the tables or frees a page of it during the copy.
+  An `attach` lists the segment before it maps it, and one that ends unmaps what is still listed, so an address in a segment may have no page. The walk finds that out, and the read fails.
+- The reader's own space is loaded again before interrupts come on, so the scheduler finds loaded what it left. Each of the two changes flushes this CPU's TLB, as at a switch.
+
+## Stops
+
+`stop` and its like (`proc/stop.rs`) take no lock but `procs`, and add none to the order.
+
+- A process becomes Stopped in the hold of `before_user` that finds the reason, with interrupts masked until it has switched away. A kill, a note and a wait that come before that hold are seen in it. One that comes after finds it Stopped.
+- **No wake is lost.** What was asked, who waits and what the waiter is told are read and written under `procs`. The waiter tests what it was told in the hold in which it goes to sleep.
+- The waiter is told in the hold in which it happens: `leave`, when the process is still; `die`; or a `start`. So it never looks for the process afterwards, whose slot may be another's by then.
+  A pid names the waiter, and it takes its pid out of the slot before it returns, whatever woke it. So a slot never names a waiter that doesn't wait.
+- A Stopped process that is started or killed while its CPU still has it is Ready with `cpu` set, as one that is woken early, and `leave` puts it on the queue.
+- A Stopped process holds no lock and is in no call. But it keeps its files open, and whoever waits for its end or for an answer of it waits until it is started.
+  A kill doesn't end the wait for an answer of a file server: `devmnt` then waits for the answer to its flush, as with any server that hangs. So a client of a stopped server, also a debugger that uses its files, goes on only after a `start` or a `kill` of the server.
+
+## Processes that are kept after a fault
+
+`proc/broken.rs` takes no lock but `procs`, and adds none to the order.
+
+- The process becomes Broken in one hold, with interrupts on before it and then `sched`. From then on nobody makes it Ready: it is on no queue, has no notes and sleeps on nothing.
+- **Who frees it.** Whoever changes Broken to Dead under `procs`, so it is one only: a `kill`, a new limit, a shortage, or the CPU of the next that faults. While its own CPU still has it (`cpu` set), that CPU's `leave` finds Dead and frees it. Else the one that made the change does,
+  with no lock held and interrupts as they were. It is off every CPU then, so nobody has its space loaded.
+- **The free unloads the space of the caller.** A process that does it loads its own again after; the scheduler has none.
+- **The parent** collects it only when no CPU has it, and is woken in `leave`, as at the end of any process. Then the slot has no parent. If it is ended first, it becomes a Zombie, and the parent is woken again.
+- **A shortage** frees outside `procs`, and waits, by yielding, for those that others are freeing. They need no lock that the caller may hold: only `texts`, `as_roots`, `page_alloc` and `procs`, all held shortly.
+- **A shortage that another ends.** The other can be done between the failure and the look, so that there is nothing left to end. `freed_broken` counts, in the hold that ends the process, after its memory is back. When it has changed since before the request, that is tried again.
+- `own_page` at a fault in user mode has interrupts masked. They are enabled while the kept processes are freed, which can take long; no lock is held there.
+
 ## Two holds, where the second acts on what the first saw
 
 | Where | Why it is right |
@@ -168,6 +207,9 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 | `create`: a file is looked for and then made | when another made it since, that one is opened |
 | `remove` with a mount on the file | a bind that comes in between is not held off. It says so, as in Plan 9 |
 | `/proc`: a pid is looked up at each read and write | pids are not used again, so it is that process or none |
+| `mem` of `/proc`: each page is a hold of its own | each looks again whether the process is still, and where its segments are. What was read before is given |
+| `segment` of `/proc`: the segments, then the holders of the text | the first hold gives a hold on the text. The number is of a moment later |
+| `text` of `/proc`: a reference to the file, then the read | the reference keeps it open. If the process ends meanwhile, the reader closes it, with no lock held |
 | `#s`, `#g`: made in one hold, filled in the next | the number is not used again, and the second looks for it |
 | segments of a process | only the process itself changes them |
 | a write at the Chan's own offset: the range is taken, then given back if the write is short | **wrong**, and older than M8: another may have written the next range, and the write after that goes over it. S-24 |
@@ -217,6 +259,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 |---|---|
 | `memory` | the heap, with small and large blocks, and pages, each its own |
 | `crowd` | processes, copies on write, a segment; then one descriptor group, one name space, a server that is mounted, one pipe and many |
+| `crowd`, stops | three processes stop, start, kill and send notes to the children of three others, which compute, sleep, exec and end; a fourth starts them all |
 | in `user` | a process is killed, and is all gone after the wait before a leak check |
 | in boot | no other CPU schedules before it may |
 

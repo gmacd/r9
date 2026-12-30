@@ -161,6 +161,15 @@ impl Hold {
         other.unwrap_or(self)
     }
 
+    /// The number of holds on the text beside this one.
+    pub(super) fn others(&self) -> usize {
+        let text = self.text();
+        TEXTS.with_leaf(|texts| {
+            let is_offered = texts.iter().flatten().any(|other| Arc::ptr_eq(other, text));
+            Arc::strong_count(text) - 1 - usize::from(is_offered)
+        })
+    }
+
     /// Whether `other` is a hold on the same text.
     #[cfg(test)]
     pub(super) fn is_one_with(&self, other: &Hold) -> bool {

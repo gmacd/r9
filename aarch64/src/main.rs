@@ -40,6 +40,7 @@ mod rp1;
 mod rtc;
 mod sched;
 mod screen;
+mod stack;
 mod swtch;
 mod timer;
 mod trap;
@@ -251,6 +252,7 @@ fn boot_process(dtb_va: usize) {
     memory_selftest();
     crowd_selftest();
     speed_selftest();
+    heap_speed();
     check_none_left();
     usb::test();
     boot_init(dtb_va);
@@ -337,6 +339,7 @@ const INIT_OK: &str = "init: halt";
 fn boot_init(dtb_va: usize) {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
+    port::proc::set_broken_limit(port::proc::BROKEN_DEFAULT).expect("it is a limit");
     let pid = {
         // SAFETY: `main9` read the DTB there, and its pages are never given out.
         let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };
@@ -775,6 +778,7 @@ fn user_selftest_proc(
     let loaded = port::proc::Loaded {
         aspace,
         text: Some(hold),
+        file: None,
         segments,
         entry: text.base,
         sp: stack.top,
@@ -1059,7 +1063,8 @@ const CROWD_TRIES: usize = 5;
 
 /// The crowd self-test: a program has more processes than there are CPUs compute, sleep, fork,
 /// exec, write memory they share and end, all at once.  Then they use one descriptor group, one
-/// name space, a mounted server and a pipe together.  It ends well only if each did it right.
+/// name space, a mounted server and a pipe together, and last some read all that `/proc` has of
+/// others that fork, exec and end.  It ends well only if each did it right.
 /// Every CPU must have run some of them, and all memory be given back.  Then it prints how many
 /// CPUs did.
 fn crowd_selftest() {
@@ -1109,6 +1114,54 @@ fn speed_selftest() {
         cpus::count(),
         alone / 1_000_000
     );
+}
+
+/// The free blocks that [`heap_speed`] makes are in this many chains, so that two that lie together
+/// aren't freed one after the other, and this many bytes of the heap stay as they are.
+const HEAP_CHAINS: usize = 61;
+const HEAP_LEFT: usize = 128 * 1024;
+
+/// Print how long the heap takes, with interrupts off, to join what was freed when that is most: it
+/// was used up in its smallest blocks, and a larger one is wanted.  This checks nothing.
+#[inline(never)]
+fn heap_speed() {
+    use ::alloc::alloc::{Layout, alloc, dealloc};
+    let small = Layout::new::<[u64; 8]>();
+    let large = Layout::new::<[u64; 2 * HEAP_LEFT / 8]>();
+    let free = allocator::SIZE - allocator::used_bytes();
+    let mut chains = [core::ptr::null_mut::<*mut u8>(); HEAP_CHAINS];
+    let mut count = 0;
+    while count < free.saturating_sub(HEAP_LEFT) / small.size() {
+        // SAFETY: the block has room for a pointer, which is how it is kept in its chain.
+        unsafe {
+            let block = alloc(small).cast::<*mut u8>();
+            if block.is_null() {
+                break;
+            }
+            block.write(chains[count % HEAP_CHAINS].cast());
+            chains[count % HEAP_CHAINS] = block;
+        }
+        count += 1;
+    }
+    for mut block in chains {
+        while !block.is_null() {
+            // SAFETY: each block of a chain is from `alloc`, and is freed once.
+            unsafe {
+                let next = block.read();
+                dealloc(block.cast(), small);
+                block = next.cast();
+            }
+        }
+    }
+    let start = timer::monotonic_ns();
+    // SAFETY: the size isn't 0.
+    let block = core::hint::black_box(unsafe { alloc(large) });
+    let took = timer::monotonic_ns() - start;
+    if !block.is_null() {
+        // SAFETY: it is from `alloc` with this layout.
+        unsafe { dealloc(block, large) };
+    }
+    println!("heap: {count} free blocks are joined in {} us", took / 1000);
 }
 
 /// How many nanoseconds `procs` processes take, [`SPEED_PROCS`] at most, that each compute for

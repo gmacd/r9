@@ -24,3 +24,6 @@ pub use global::used_bytes;
 pub fn used_bytes() -> usize {
     0
 }
+
+/// The size of the heap in bytes.
+pub const SIZE: usize = size_of::<port::allocator::global::GlobalHeap>();

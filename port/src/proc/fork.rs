@@ -111,6 +111,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.segments = loaded.segments;
         proc.aspace = Some(loaded.aspace);
         proc.text = loaded.text;
+        proc.file = loaded.file;
         proc.fdg = fdg;
         proc.cwd = Some(cwd);
         proc.ns = Some(ns);
@@ -123,6 +124,12 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         pid
     })
 }
+
+/// The error strings of a fork that is short of something.
+pub(super) const ERR_NOCOPY: &str = "rfork: cannot copy the address space";
+pub(super) const ERR_NOSTATE: &str = "rfork: cannot make the child's saved state";
+pub(super) const ERR_NOPROCS: &str = "rfork: out of processes";
+pub(super) const ERR_NOSTACKS: &str = "rfork: out of kernel stacks";
 
 /// The groups a process has or is given: its descriptors, its name space and its
 /// environment.  They drop in this order, as [`close_files`](super::exit::close_files)
@@ -226,35 +233,43 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  It shares the text the caller runs and the memory it has attached, at the same
-/// addresses.
+/// own.  It shares the text the caller runs, with the file that came from, and the memory it
+/// has attached, at the same addresses.
 /// It has the caller's name, arguments and program until it execs.  It has the
-/// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
+/// caller's note handler, stops after an exec if the caller would, and is in its note group
+/// unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
 /// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have
 /// missed the child.
 /// On failure everything made so far is
 /// freed, the caller's own address space is loaded again, and the error
-/// returned.  Panics when called with no process running.
+/// returned.  When something was short it is tried again [without](broken::with_room) the
+/// processes that are kept after a fault.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
+    broken::with_room(|| try_rfork(flags, frame))
+}
+
+/// Try [`rfork`] once.
+#[inline(never)]
+fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, mut child_text, mut child_cwd) = with_table(|table| {
+    let (parent_aspace, parent_segments, mut child_text, mut child_files) = with_table(|table| {
         let proc = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        (proc.aspace, proc.segments, proc.text.clone(), proc.cwd.clone())
+        let files = (proc.file.clone(), proc.cwd.clone());
+        (proc.aspace, proc.segments, proc.text.clone(), files)
     });
     let Some(parent_aspace) = parent_aspace else {
         return Err("rfork: the caller has no address space");
     };
     let mut groups = Groups::new(flags)?;
     let mut child_notes = Some(note::Notes::new()?);
-    let child_aspace = fork_aspace(parent_aspace, child_text.as_ref())
-        .ok_or("rfork: cannot copy the address space")?;
+    let child_aspace = fork_aspace(parent_aspace, child_text.as_ref()).ok_or(ERR_NOCOPY)?;
     let mut child_attached = attach::share(parent_aspace, child_aspace)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
             attach::discard_child(child_attached, child_aspace);
-            return Err("rfork: cannot make the child's saved state");
+            return Err(ERR_NOSTATE);
         }
     };
     let child = TABLE.with(|table| {
@@ -262,15 +277,16 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
             return Err(crate::dev::ERR_INTERRUPTED);
         }
         let Some(idx) = table.free_slot() else {
-            return Err("rfork: out of processes");
+            return Err(ERR_NOPROCS);
         };
         let stack = match kstack_alloc() {
             Some(stack) => stack,
-            None => return Err("rfork: out of kernel stacks"),
+            None => return Err(ERR_NOSTACKS),
         };
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
         let (name, args, program) = (parent.name, parent.args, parent.program);
         let mut note_group = parent.note_group;
+        let stops = parent.stops.inherited();
         if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
             child.inherit(parent);
         }
@@ -285,6 +301,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.start_times();
         proc.name = name;
         proc.args = args;
+        proc.stops = stops;
         proc.program = program;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
@@ -305,7 +322,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.aspace = Some(child_aspace);
         proc.text = child_text.take();
         proc.attached = core::mem::take(&mut child_attached);
-        proc.cwd = child_cwd.take();
+        (proc.file, proc.cwd) = core::mem::take(&mut child_files);
         groups.swap(proc);
         proc.errstr = ErrStr::new();
         start_context(idx, stack);
@@ -316,7 +333,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     match child {
         Ok(pid) => Ok(pid),
         Err(err) => {
-            drop((groups, child_cwd, child_notes));
+            drop((groups, child_files, child_notes));
             fork_state_free(child_state);
             attach::discard_child(child_attached, child_aspace);
             drop(child_text);
