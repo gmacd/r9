@@ -4,19 +4,18 @@ use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use core::{ptr, slice, str};
 
-use crate::file::{check_beside, check_place, split};
+use crate::file::{ASIDE, check_beside, check_place, split};
 use crate::{
-    ERR_BOUND, ERR_ELSEWHERE, Error, File, OWRITE, OwnedStat, Stat, finish_replace, own_pid,
-    path_remove, path_replace, path_stat,
+    ERR_BOUND, ERR_ELSEWHERE, Error, File, OREAD, OWRITE, OwnedStat, Stat, finish_replace, own_pid,
+    path_remove, path_replace, path_stat, path_wstat,
 };
 
 /// The error for a file that isn't a plain one of a mounted server.
 const ERR_NOT_PLAIN: &str = "not a plain file";
 
 /// The errors for a file that can't take the place of another, or of a directory that takes no new
-/// ones.  A full or broken disk has others.  `file already exists` is said where the directory for
-/// new files, of several bound together, has one that the old hides.
-const REFUSALS: [&str; 10] = [
+/// ones.  A full or broken disk has others.
+const REFUSALS: [&str; 9] = [
     ERR_BOUND,
     ERR_ELSEWHERE,
     ERR_NOT_PLAIN,
@@ -26,7 +25,6 @@ const REFUSALS: [&str; 10] = [
     "is a mount point",
     "name too long",
     "bad file name",
-    "file already exists",
 ];
 
 /// The text of the path of the new file of a [`NewFile`], from before it is there until it is in its
@@ -94,8 +92,8 @@ impl NewFile {
         if old.ty != u16::from(b'M') || old.qid.ty != 0 {
             return Err(ERR_NOT_PLAIN.into());
         }
-        let (dir, name) = split(path);
-        check_place(dir, name, &old)?;
+        let (_, name) = split(path);
+        check_place(path, &old)?;
         let new = free_path(path)?;
         UNFINISHED_LEN.store(new.len(), Ordering::SeqCst);
         UNFINISHED.store(new.as_ptr().cast_mut(), Ordering::SeqCst);
@@ -135,19 +133,57 @@ impl NewFile {
     }
 
     /// Put the file, which is whole now, in its place.  When that fails the old one has its name,
-    /// or both are there under other names, as [`path_replace`] says.
+    /// or both are there under other names, as [`path_replace`] says.  Where it is refused with
+    /// [`ERR_ELSEWHERE`] the old one is written in place, and the new one goes only once that is
+    /// done.
     pub fn finish(mut self) -> Result<(), Error> {
         self.file.take().map_or(Ok(()), File::close)?;
         let Some(new) = &self.beside else { return Ok(()) };
-        IS_RENAMING.store(true, Ordering::SeqCst);
-        let replaced = path_replace(&self.path, new);
-        let _ = finish_replace(&self.path);
-        if replaced.is_ok() || path_stat(&self.path).is_err() {
+        let mut replaced = replace_file(&self.path, new);
+        if replaced.is_err_and(|err| err == ERR_ELSEWHERE) {
+            forget();
+            replaced = copy_over(new, &self.path);
+            if replaced.is_err() {
+                self.beside = None;
+            }
+        } else if replaced.is_ok() || path_stat(&self.path).is_err() {
             forget();
             self.beside = None;
         }
-        IS_RENAMING.store(false, Ordering::SeqCst);
         replaced
+    }
+}
+
+/// Do as [`path_replace`] does, in a program that has [`remove_unfinished`] handle notes: an
+/// `interrupt` waits until one of the files has the name.  `new` may be what a replacement that was
+/// cut short left of the old file.
+pub fn replace_file(path: &str, new: &str) -> Result<(), Error> {
+    IS_RENAMING.store(true, Ordering::SeqCst);
+    let replaced = if new.strip_suffix(ASIDE) == Some(path) && path_stat(path).is_ok() {
+        free_path(path).and_then(|other| {
+            path_wstat(new, &Stat { name: split(&other).1, ..Stat::unchanged() })?;
+            path_replace(path, &other).inspect_err(|_| {
+                let _ = path_wstat(&other, &Stat { name: split(new).1, ..Stat::unchanged() });
+            })
+        })
+    } else {
+        let replaced = path_replace(path, new);
+        let _ = finish_replace(path);
+        replaced
+    };
+    IS_RENAMING.store(false, Ordering::SeqCst);
+    replaced
+}
+
+/// Write what the file `new` holds to the one at `path`, in place.
+fn copy_over(new: &str, path: &str) -> Result<(), Error> {
+    let (input, output) = (File::open(new, OREAD)?, File::create(path, OWRITE, 0o666)?);
+    let mut block = [0; 8192];
+    loop {
+        match input.read(&mut block)? {
+            0 => return output.close(),
+            len => output.write(&block[..len])?,
+        }
     }
 }
 

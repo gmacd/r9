@@ -3,7 +3,9 @@
 //! within one directory is a rename.  A plain file goes to another directory as
 //! `cp -x` copies it, and is then removed; a directory does not.  A file that is
 //! there already is replaced once the other is whole, so that also a loss of power leaves one of
-//! them, though `diskfs -r` may have to give the old one its name back.  A file that cannot be
+//! them, though `diskfs -r` may have to give the old one its name back.  The name
+//! `name.~old` is for this: a file called so counts as what a loss of power left of `name`, and goes
+//! when `name` is replaced.  A file that cannot be
 //! moved is reported and the next gets its turn.
 //!
 //! `cannot move a file onto itself` can also mean two files on two mounts that have the same
@@ -65,7 +67,7 @@ fn move_file<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
 /// same directory.  It is copied there if it can't: a path in one directory can lead to another
 /// one that is bound there.
 fn replace<'a>(source: &'a str, new: &str, dest: &'a str, path: &str) -> Result<(), Fault<'a>> {
-    match libr9::path_replace(path, new) {
+    match libr9::replace_file(path, new) {
         Err(err) if err == ERR_ELSEWHERE => copy(source, dest),
         Err(err) if err == ERR_BOUND => Err((dest, err)),
         Err(err) => {
@@ -79,7 +81,7 @@ fn replace<'a>(source: &'a str, new: &str, dest: &'a str, path: &str) -> Result<
 }
 
 /// Copy `source` to `dest` and remove it.  When the copy fails, what there is of a new `dest` is
-/// removed instead, and an old one is as it was.
+/// removed instead, and an old one is as it was unless it can only be written in place.
 fn copy<'a>(source: &'a str, dest: &'a str) -> Result<(), Fault<'a>> {
     let copying = Copying::start(source, dest)?;
     let is_made = copying.is_made();

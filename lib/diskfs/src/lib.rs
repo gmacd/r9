@@ -114,7 +114,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
-pub use check::{Finding, Summary, check, repair, scratch_len};
+pub use check::{Aside, Finding, Summary, check, repair, scratch_len};
 pub use fileserver::{By, ERR_GONE, Id};
 pub use fs::{Fs, NOPEN, ROOT, format};
 pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER_MAX};

@@ -10,7 +10,8 @@
 //! prints `?` and goes back to taking commands.
 //!
 //! `w` writes a new file beside the old one, which it then replaces.  When that fails, `?name`, and
-//! also when the power goes, the old one is as it was.  What can't be replaced, such as a device, is
+//! also when the power goes, the old one is as it was.  A file called `name.~old` counts as what is left
+//! of `name` after that, and goes when `name` is written.  What can't be replaced, such as a device, is
 //! emptied and written, and `W` writes to the end of the file that is there: those can fail
 //! halfway, with the text still in the buffer to be written elsewhere.
 //!

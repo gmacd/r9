@@ -660,24 +660,59 @@ impl<D: Device> Fs<D> {
     /// else has that, and tell `report` the name.  The power went then after the old file had been
     /// put aside and before the new one was in its place.  Nothing is removed: where there is a
     /// file of the name, the one put aside stays.
-    pub fn settle(&mut self, by: By<'_>, mut report: impl FnMut(&str)) -> Result<(), &'static str> {
-        for ino in ROOT_INO..self.layout.inodes {
-            let dir = self.read_inode(ino)?;
-            if !dir.is_used || !dir.is_dir() {
+    ///
+    /// `aside` is what [`check`] or [`repair`] found.  Only those directories are read, or, when
+    /// they are too many, all inodes.
+    pub fn settle(
+        &mut self,
+        aside: &Aside,
+        by: By<'_>,
+        mut report: impl FnMut(&str),
+    ) -> Result<(), &'static str> {
+        if let Some(dirs) = aside.dirs() {
+            return dirs.iter().try_for_each(|&dir| self.settle_dir(dir, by, &mut report));
+        }
+        for first in (0..self.layout.inodes).step_by(BLOCK / INODE_LEN) {
+            let dirs = self.dirs_among(first)?;
+            for (ino, _) in (first..).zip(dirs).filter(|&(_, is_dir)| is_dir) {
+                self.settle_dir(ino, by, &mut report)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Which inodes of the block that starts with the inode `first` are of directories.
+    #[inline(never)]
+    fn dirs_among(&mut self, first: u32) -> Result<[bool; BLOCK / INODE_LEN], &'static str> {
+        let mut block = [0; BLOCK];
+        self.dev.read(self.layout.inode_place(first).0, &mut block)?;
+        let mut are_dirs = [false; BLOCK / INODE_LEN];
+        for (is_dir, bytes) in are_dirs.iter_mut().zip(block.as_chunks::<INODE_LEN>().0) {
+            let inode = Inode::decode(bytes, &self.layout);
+            *is_dir = inode.is_ok_and(|inode| inode.is_used && inode.is_dir());
+        }
+        Ok(are_dirs)
+    }
+
+    /// Do [`settle`](Fs::settle) for the directory with the inode `ino`.
+    fn settle_dir(
+        &mut self,
+        ino: u32,
+        by: By<'_>,
+        report: &mut impl FnMut(&str),
+    ) -> Result<(), &'static str> {
+        let dir = self.read_used(ino)?;
+        for at in 0..blocks_in(dir.length) * SLOTS {
+            let Some(entry) = self.read_entry(&dir, at)? else { continue };
+            let name = entry.name().strip_suffix(ASIDE).filter(|name| check_name(name).is_ok());
+            let Some(name) = name else { continue };
+            let file = self.read_used(entry.ino)?;
+            if file.is_dir() || self.find(&dir, Want::Name(name))?.entry.is_some() {
                 continue;
             }
-            for at in 0..blocks_in(dir.length) * SLOTS {
-                let Some(entry) = self.read_entry(&dir, at)? else { continue };
-                let name = entry.name().strip_suffix(ASIDE).filter(|name| check_name(name).is_ok());
-                let Some(name) = name else { continue };
-                let file = self.read_used(entry.ino)?;
-                if file.is_dir() || self.find(&dir, Want::Name(name))?.entry.is_some() {
-                    continue;
-                }
-                let wanted = Stat { name, muid: file.muid.as_str(), ..Stat::unchanged() };
-                self.wstat(file.id(entry.ino), &wanted, by)?;
-                report(name);
-            }
+            let wanted = Stat { name, muid: file.muid.as_str(), ..Stat::unchanged() };
+            self.wstat(file.id(entry.ino), &wanted, by)?;
+            report(name);
         }
         Ok(())
     }

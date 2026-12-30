@@ -428,8 +428,62 @@ fn check_cp() {
     let wrong: [&[&str]; 5] = [&[], &["-x"], &["a"], &["-g", "a", "c"], &["a", "b", "c"]];
     misused("cp", "[-x] file ... target", &wrong);
     expect(is_gone("c"), "cp made a file when it was used wrongly");
+    make_dir("new.~old");
+    works("cp", &["a", "new"]);
+    expect_file("new", &data, 0o640);
+    expect(path_stat("new.~old").is_ok(), "cp removed a directory");
+    make_dir("front");
+    make_dir("back");
+    make_file("front/f", b"front", 0o644);
+    make_file("back/f", b"back", 0o644);
+    make_dir("both");
+    for (dir, flag) in [("front", libr9::MREPL), ("back", libr9::MAFTER | libr9::MCREATE)] {
+        let bound = libr9::path_bind(dir, "both", flag);
+        bound.unwrap_or_else(|err| libr9::fail(dir, err));
+    }
+    works("cp", &["b", "both/f"]);
+    unbind("both");
+    expect_file("front/f", b"", 0o644);
+    expect_file("back/f", b"back", 0o644);
+    prints("ls", &["back"], "back/f\n");
+    ends_whole_when_interrupted("cp");
     leave("/tmp/cp");
     libr9::println!("cp: ok");
+}
+
+/// Interrupt the program `name` again and again while it replaces a file: later after each time that
+/// was too early, and earlier after one that was too late, so most come close to the renames.  One of
+/// the two files has the name afterwards, whole, and nothing else is left.
+fn ends_whole_when_interrupted(name: &str) {
+    const TRIES: i64 = 150;
+    let (mut replaced, mut wait, mut step) = (0, 2_000_000, 1_000_000);
+    make_dir("int");
+    for _ in 0..TRIES {
+        make_file("int/new", b"new", 0o644);
+        make_file("int/f", b"old", 0o644);
+        let pid = tools::start(name, &["int/new", "int/f"], [None, None], &[]);
+        while matches!(libr9::process(pid), Ok(Some(process)) if process.name != name) {}
+        let from = libr9::nsec();
+        while libr9::nsec() - from < wait {}
+        let note = File::open(&format!("/proc/{pid}/note"), libr9::OWRITE);
+        let _ = note.and_then(|file| file.write(b"interrupt"));
+        let _ = libr9::wait();
+        let text = if is_gone("int/f") { Vec::new() } else { read_file("int/f") };
+        expect(text == b"old" || text == b"new", "an interrupt left no whole file");
+        if text == b"new" {
+            replaced += 1;
+            wait -= step;
+            step = (step / 2).max(20_000);
+        } else {
+            wait += step;
+            step = step * 3 / 2;
+        }
+        let _ = libr9::path_remove("int/new");
+        prints("ls", &["int"], "int/f\n");
+    }
+    let is_near = (TRIES / 10..TRIES * 9 / 10).contains(&replaced);
+    libr9::println!("{name}: {replaced} of {TRIES} interrupts came too late, after {wait} ns");
+    expect(is_near, "the interrupts were not near the renames");
 }
 
 /// What `mv` renames, moves across directories, and refuses.
@@ -492,6 +546,13 @@ fn check_mv() {
     let is_whole = path_stat("large").is_ok_and(|stat| stat.length == LARGE);
     expect(is_whole, "mv changed a file it could not move");
     unbind("full");
+
+    make_file("g", b"new", 0o644);
+    make_file("g.~old", b"old", 0o644);
+    works("mv", &["g.~old", "g"]);
+    expect_file("g", b"old", 0o644);
+    expect(is_gone("g.~old"), "mv left what it moved back");
+    ends_whole_when_interrupted("mv");
 
     let wrong: [&[&str]; 4] = [&[], &["large"], &["-z", "large", "c"], &["large", "e/f", "c"]];
     misused("mv", "file ... target", &wrong);

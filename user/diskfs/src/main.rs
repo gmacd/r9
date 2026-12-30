@@ -34,7 +34,7 @@ extern crate alloc;
 
 use alloc::{boxed::Box, format, vec::Vec};
 
-use diskfs::{BLOCK, Block, By, Device, Finding, Fs};
+use diskfs::{Aside, BLOCK, Block, By, Device, Finding, Fs};
 use fileserver::Server;
 use libr9::{Clock, Error, File, path};
 
@@ -122,11 +122,14 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
     let data = disk.file.fd();
     let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
     let mut fs = Fs::mount(disk)?;
-    if is_repair && aside > 0 {
+    if is_repair && !aside.is_empty() {
         let by = By { uid: USER, time: Clock::open().now() };
-        fs.settle(by, |name| {
+        let settled = fs.settle(&aside, by, |name| {
             libr9::eprintln!("diskfs: {file}: {name}: the old one, as the new one was cut short");
-        })?;
+        });
+        settled.unwrap_or_else(|err| {
+            libr9::eprintln!("diskfs: {file}: files put aside: {err}");
+        });
     }
     let fs = Box::new(if is_writable { fs } else { fs.read_only() });
     let server = libr9::start_server(&keep, move |connection| {
@@ -141,9 +144,9 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
 }
 
 /// Look over the file system on `disk`, which is in `file`, and print what is wrong with
-/// it, which must be nothing unless it `is_repair` and that has put it right.  Return how many files
+/// it, which must be nothing unless it `is_repair` and that has put it right.  Return where files
 /// may have been put aside.
-fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<u32, Error> {
+fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<Aside, Error> {
     let len = diskfs::scratch_len(disk)?;
     let mut scratch: Vec<u8> = Vec::new();
     scratch.try_reserve_exact(len).map_err(|_| diskfs::ERR_SCRATCH)?;

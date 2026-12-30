@@ -6,6 +6,8 @@
 # after that.  The next start repairs the card, and
 # `powertest check` must find every file whole, and none older than what was said to be done.  There
 # are 20 cuts, or as many as the first argument says, spread over 4 cards that are used at once.
+# Before each cut a file is given the name that it has in the middle of a replacement, and must have
+# its own again after the start.
 # At the end `cargo xtask fsck` must find each card in order.
 # What QEMU has written stays when it is killed, in the order it was written, as on a card that is
 # told of each write.  What a card does with a write that the power cuts is not tried.
@@ -41,9 +43,12 @@ card() {
             echo "powertest check; echo check^ed" >&3
             await "checked" || return 1
             compare "$1" || return 1
+            echo "cat \$home/cut && rm -f \$home/cut && echo re^moved" >&3
+            await "put aside" || return 1
+            await "removed" || return 1
         fi
         if [ $n -lt "$2" ]; then
-            echo "powertest write" >&3
+            echo "echo put a^side >\$home/cut; mv \$home/cut \$home/cut.~old; powertest write" >&3
             await "^mv [0-9.]* is on the disk" || return 1
             sleep "$(awk -v seed="$(od -An -N4 -tu4 /dev/urandom)" 'BEGIN { srand(seed); print 3 * rand() }')"
             [ $((n % 2)) = 0 ] || await_write "$dir/card.$1"
@@ -54,7 +59,7 @@ card() {
         cp "$log" "$dir/before.$1"
         n=$((n + 1))
     done
-    found=$(cargo -q xtask fsck -r "$dir/card.$1" 2>&1) || { wrong "$found"; return 1; }
+    found=$(cargo -q xtask fsck "$dir/card.$1" 2>&1) || { wrong "$found"; return 1; }
 }
 
 # Wait until the file $1 is written to, for a few seconds at most.
@@ -95,7 +100,7 @@ compare() {
             { wrong "$file: $done was done, and it is $now"; return 1; }
         [ "$done" = "$now" ] || echo "newer" >>"$dir/said.$1"
     done
-    grep -a "repaired\|the old one" "$log" >>"$dir/said.$1"
+    grep -a "repaired\|data: the old one" "$log" >>"$dir/said.$1"
     return 0
 }
 

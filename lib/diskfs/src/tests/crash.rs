@@ -489,8 +489,8 @@ fn a_cut_while_a_file_is_replaced_leaves_the_old_or_the_new_one() {
             let aside = check_disk(&mut cut).1.aside;
             let mut cut = Fs::mount(cut).unwrap();
             let mut names = Vec::new();
-            if aside > 0 {
-                cut.settle(BY, |name| names.push(name.to_string())).unwrap();
+            if !aside.is_empty() {
+                cut.settle(&aside, BY, |name| names.push(name.to_string())).unwrap();
             }
             assert!(names.iter().all(|name| name == "large") && names.len() < 2);
             settled += names.len();
@@ -512,9 +512,28 @@ fn settling_changes_no_other_name() {
     }
     fs.create(ROOT, "dir.~old", DMDIR | 0o755, BY).unwrap();
     let mut names = Vec::new();
-    fs.settle(BY, |name| names.push(name.to_string())).unwrap();
+    let aside = check_disk(&mut fs.dev).1.aside;
+    fs.settle(&aside, BY, |name| names.push(name.to_string())).unwrap();
     assert_eq!(names, ["alone"]);
     let mut left: Vec<_> = all_files(&mut fs).into_keys().collect();
     left.sort();
     assert_eq!(left, ["/.~old", "/alone", "/both", "/both.~old", "/dir.~old", "/other.~older"]);
+}
+
+/// Files are found in as many directories as there may be, and few blocks are read for few.
+#[test]
+fn settling_reaches_every_directory() {
+    for count in [1, 8, 9, 40] {
+        let mut fs = new_fs(400);
+        for index in 0..count {
+            let dir = fs.create(ROOT, &format!("d{index}"), DMDIR | 0o755, BY).unwrap();
+            fs.create(dir, "f.~old", 0o644, BY).unwrap();
+        }
+        let aside = check_disk(&mut fs.dev).1.aside;
+        assert_eq!(aside.dirs().is_some(), count <= 8);
+        let mut settled = 0;
+        fs.settle(&aside, BY, |_| settled += 1).unwrap();
+        assert_eq!(settled, count);
+        assert!((0..count).all(|index| all_files(&mut fs).contains_key(&format!("/d{index}/f"))));
+    }
 }

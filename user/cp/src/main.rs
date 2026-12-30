@@ -7,7 +7,8 @@
 //!
 //! A file that is there is replaced only once the copy is whole, so it is the old one or the new
 //! one also when the power goes, and there must be room for both.  What can't be replaced, such as
-//! a device, is written in place.
+//! a device, is written in place.  The name `name.~old` is for this: a file
+//! called so counts as what a loss of power left of `name`, and goes when `name` is replaced.
 //!
 //! `cannot copy a file onto itself` can also mean two files on two mounts that have the same
 //! number and name, when they are alike in all else, with what is in them, or while the first is

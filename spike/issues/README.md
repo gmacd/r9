@@ -78,3 +78,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
+| S-92 | While a file is replaced, there is a moment without it | open |

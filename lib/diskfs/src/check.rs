@@ -77,6 +77,38 @@ impl fmt::Display for Finding {
     }
 }
 
+/// How many directories an [`Aside`] knows by their numbers.
+const ASIDE_DIRS: usize = 8;
+
+/// The directories that have a name with [`ASIDE`] at the end, for
+/// [`Fs::settle`](crate::Fs::settle).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Aside {
+    dirs: [u32; ASIDE_DIRS],
+    count: usize,
+}
+
+impl Aside {
+    fn add(&mut self, dir: u32) {
+        if self.dirs().is_none_or(|dirs| !dirs.contains(&dir)) {
+            if let Some(room) = self.dirs.get_mut(self.count) {
+                *room = dir;
+            }
+            self.count += 1;
+        }
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Their inodes, or `None` when there are too many to know.
+    pub(crate) fn dirs(&self) -> Option<&[u32]> {
+        self.dirs.get(..self.count)
+    }
+}
+
 /// What a file system holds, and how much is wrong with it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Summary {
@@ -90,8 +122,8 @@ pub struct Summary {
     pub repairable: u32,
     /// The other findings.
     pub damage: u32,
-    /// The names that have [`ASIDE`] at their end, for [`Fs::settle`](crate::Fs::settle).
-    pub aside: u32,
+    /// Where names have [`ASIDE`] at their end.
+    pub aside: Aside,
 }
 
 /// The bytes of memory that a check of `dev` needs: a bit for each block, a byte for
@@ -388,7 +420,9 @@ impl<D: Device> Checker<'_, D> {
                 }
             };
             self.marks[dir as usize] |= FULL;
-            self.summary.aside += entry.name().ends_with(ASIDE) as u32;
+            if entry.name().ends_with(ASIDE) {
+                self.summary.aside.add(dir);
+            }
             let ino = entry.ino;
             let marks = self.marks[ino as usize];
             if marks & USED == 0 || self.read_inode(ino)?.parent != dir {

@@ -20,22 +20,22 @@ case write
 	for(i in 0 1 2 3 4 5 6 7 8 9) for(j in 0 1 2 3 4 5 6 7 8 9) for(k in 0 1 2 3 4 5 6 7 8 9) {
 		n=$start(1).$i$j$k
 		version $n >$new
-		cp $new $dir/cp && echo cp $n is on the disk
-		{ echo ,d; echo r $new; echo w } | ed - $dir/ed >/dev/null && echo ed $n is on the disk
-		sort -o $dir/sort $new && echo sort $n is on the disk
-		cp $new $dir/next && mv $dir/next $dir/mv && echo mv $n is on the disk
+		cp $new $dir/cp.data && echo cp $n is on the disk
+		{ echo ,d; echo r $new; echo w } | ed - $dir/ed.data >/dev/null && echo ed $n is on the disk
+		sort -o $dir/sort.data $new && echo sort $n is on the disk
+		cp $new $dir/next && mv $dir/next $dir/mv.data && echo mv $n is on the disk
 	}
 case check
 	bad=()
 	old=/tmp/power.$pid
 	for(f in $files) {
-		if(! test -s $dir/$f) { echo $f is not there; bad=($bad $f) }
+		if(! test -s $dir/$f.data) { echo $f is not there; bad=($bad $f) }
 		if not {
 			n=`{sed 's/ .*//
-1q' $dir/$f}
+1q' $dir/$f.data}
 			version $"n >$old
 			if(~ $f sort) sort -o $old $old
-			if(~ $#n 1 && cmp -s $old $dir/$f) echo $f $n is whole
+			if(~ $#n 1 && cmp -s $old $dir/$f.data) echo $f $n is whole
 			if not { echo $f is not whole; bad=($bad $f) }
 		}
 	}

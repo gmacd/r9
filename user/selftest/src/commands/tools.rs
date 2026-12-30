@@ -21,7 +21,12 @@ pub fn check() {
 /// Start the program `name` on `args`, with `input` and `output` as its descriptors 0 and 1
 /// where there is one, and without the descriptors `ours`.
 #[track_caller]
-fn start(name: &str, args: &[&str], [input, output]: [Option<&File>; 2], ours: &[&File]) -> u64 {
+pub fn start(
+    name: &str,
+    args: &[&str],
+    [input, output]: [Option<&File>; 2],
+    ours: &[&File],
+) -> u64 {
     let forked = libr9::fork(libr9::RFPROC | libr9::RFFDG);
     if let Ok(Forked::Child) = forked {
         for (fd, file) in (0..).zip([input, output]) {
