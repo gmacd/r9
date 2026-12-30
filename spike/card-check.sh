@@ -109,7 +109,8 @@ run 'rm -r $home/bin; halt' "$halted" "$drive"
 # A shell that halts the machine runs its sigexit, also one that another started, but one that hangs
 # doesn't keep the machine.  A shell that can't tell init ends all the same.  Under load a shell can
 # need longer than init waits.  Init says so then, and the run is repeated, as it shows nothing.
-cut="^init: no longer waits for process"
+# The prompt of the shell may stand before it.
+cut="^\(% \)*init: no longer waits for process"
 says_bye() {
     for _ in 1 2 3 4 5; do
         run "$1" "$halted" "$drive"
