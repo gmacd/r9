@@ -257,7 +257,7 @@ pub trait Files {
 }
 
 /// What differs between two states of a file.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Version {
     ty: u16,
     dev: u32,
@@ -275,7 +275,8 @@ impl Version {
 
 /// A file as a text may be written over it: as it was read or written from there last, or as it
 /// was when the user was told that it is another.
-struct Known {
+#[derive(Clone, PartialEq)]
+pub(crate) struct Known {
     body: BodyId,
     path: String,
     version: Version,
@@ -517,6 +518,7 @@ impl Session {
             let dir = self.directory(TextId::Tag(id));
             let name = lossy(self.editor.name(id).unwrap_or_default());
             self.say(&dir, &format!("{name}: the program that has its events doesn't read them\n"));
+            self.editor.tell_changes(Origin::File);
         }
     }
 
@@ -809,6 +811,42 @@ impl Session {
             self.say(dir, &said);
         }
         Ok(())
+    }
+
+    /// Do as `Put` for a program.  What it is refused, which `refused` keeps, is news to the user
+    /// still.
+    pub(crate) fn put_for_program(
+        &mut self,
+        id: WindowId,
+        dir: &str,
+        refused: &mut Option<Known>,
+        files: &mut impl Files,
+    ) -> Result<(), Fault> {
+        let before = self.known_of(id);
+        let result = self.put(id, dir, None, files);
+        let now = self.known_of(id);
+        if result.is_ok() || now == before {
+            return result;
+        }
+        if now.is_some() && now == *refused {
+            return self.put(id, dir, None, files);
+        }
+        self.set_known_of(id, before);
+        *refused = now;
+        result
+    }
+
+    /// The file that a window may write over, of its own name.
+    fn known_of(&mut self, id: WindowId) -> Option<Known> {
+        let (body, path) = (self.editor.body_id(id).ok()?, self.path(id).ok()?);
+        self.known.iter().find(|known| known.body == body && known.path == path).cloned()
+    }
+
+    fn set_known_of(&mut self, id: WindowId, new: Option<Known>) {
+        if let (Ok(body), Ok(path)) = (self.editor.body_id(id), self.path(id)) {
+            self.known.retain(|known| known.body != body || known.path != path);
+            self.known.extend(new);
+        }
     }
 
     /// Write `range` of a text over the file `path`, which isn't the window's.

@@ -19,8 +19,8 @@
 # A text that isn't saved when the window is deleted or acme killed comes back with `acme -l` too.
 # Commands have the editor's files: a script makes a window by /mnt/acme/new, writes its tag and body,
 # has its events, does one itself and writes another back; two acmes have each their own, and a read
-# that waits for an event ends with an error when acme ends by Exit or a kill; and without the process
-# that takes the requests acme says so and goes on.
+# that waits for an event ends with an error when acme ends by Exit, an event or a kill; one acme in another
+# has its own files in /dev; and without the process that takes the requests acme says so and goes on.
 # With KEEP_SHOT the last screenshot is kept in that file when the check fails.  With KEEP_RUN one of
 # the output of `grep -n` is, with KEEP_EDIT the one after the first Edit, and with KEEP_LOAD the one
 # after `acme -l`, and with KEEP_LOST the one without the files.  EDIT_LINES says how many
@@ -72,6 +72,17 @@ fn next { e=`{sed -n '/^M[xXlL]/{p;q;}'} }
 	echo over >/tmp/over
 } <$w/event
 end of script
+cat >"$dir/files/leave" <<'end of script'
+# Have the editor end by an event, while something waits for one.
+x=`{cat /mnt/acme/new/ctl}
+w=/mnt/acme/$x(1)
+echo -n Exit >$w/body
+echo clean >$w/ctl
+cat $w/event >/tmp/events &
+sleep 1
+echo MX0 4 >$w/event
+end of script
+echo 'window -r 10 30 1000 700 acme b' >"$dir/files/nest"
 cat >"$dir/files/left" <<'end of script'
 # Wait for an event that never comes, in a note group that acme doesn't know.
 rfork s
@@ -491,6 +502,8 @@ has_output() {
     done
     return 1
 }
+# Whether there is a second column with only one window.
+lacks_output() { ! has_output && has_pixels 1000,84,$tag; }
 wait_for "the output of the second |slow is nowhere" has_output
 run "/tmp/t/a Del Snarf Undo Put" 74 Put
 until_shell "has a 'b c a end'" "two commands on one selection do more than one"
@@ -680,8 +693,12 @@ wait_for "an event does nothing" has_output
 until_shell "{grep '^two\$' /tmp/seen >/dev/null >[2]/dev/null}" "the script changes nothing"
 shell "grep '/tmp/t/made .*Hello' /tmp/index >/dev/null && grep '/tmp/t/.Errors' /tmp/index >/dev/null && echo index^' has both'" \
     "index has both"
+shell "grep ' 6 *0 *0 /tmp/t/.Errors' /tmp/index >/dev/null && echo only^' again is there'" "only again is there"
 sweep_right "/tmp/t/made " Del
 until_shell "has /tmp/over over" "an event that is written back is not done"
+command "$clean" "cat /dev/index >/tmp/index"
+until_shell "{grep '/tmp/t/a ' /tmp/index >/dev/null >[2]/dev/null}" "the files are gone with the window"
+shell "! grep /tmp/t/made /tmp/index >/dev/null && echo made^' is gone'" "made is gone"
 shell "kill acme | rc; echo script^' was killed'" "script was killed"
 until_shell gone "a kill leaves a process"
 
@@ -690,14 +707,16 @@ until_shell gone "a kill leaves a process"
 shell "echo two >b; rm -f /tmp/left*; echo b^' is there'" "b is there"
 start a
 command "$clean" "rc /n/disk/left /tmp/left1" first
-until_shell "{runs '/bin/cat /dev/new/event'}" "cat doesn't wait"
-shell "for(w in /mnt/[0-9]*) echo hide >\$w/wctl; echo a^' is hidden'" "a is hidden"
+wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
+shell "runs '/bin/cat /dev/new/event' && echo cat^' waits'" "cat waits"
+shell "for(w in /mnt/[0-9]*) echo hide >\$w/wctl; echo first^' is hidden'" "first is hidden"
 wait_for "the window is still there" has_pixels 500,400,304050
 start b
 command "/tmp/t/b Del Snarf | Look " "cat /dev/index >/tmp/two" first
 until_shell "{grep /tmp/t/b /tmp/two >/dev/null >[2]/dev/null}" "the second has no files"
 shell "! grep /tmp/t/a /tmp/two >/dev/null && ! ls /tmp/left1 >[2]/dev/null && echo apart^' they are'" "apart they are"
 command "/tmp/t/b Del Snarf | Look " "rc /n/disk/left /tmp/left2"
+wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
 until_shell "{~ \`{{for(i in /proc/*/args) {cat \$i; echo}} >[2]/dev/null | grep '^/bin/cat /dev/new/event' | wc -l} 2}" \
     "cat doesn't wait in both"
 run "Newcol Kill Exit" 30 Exit
@@ -708,13 +727,35 @@ shell "kill acme | rc; echo first^' was killed'" "first was killed"
 until_shell "has /tmp/left1 over" "a kill leaves a read that waits"
 until_shell "{gone && ! runs '/bin/cat'}" "a kill leaves a process"
 
-# Without the process that takes requests acme says so, and runs commands all the same.
+# An acme that a command of another starts has its own files in /dev too.
+shell "rm -f /tmp/two; echo two^' is gone'" "two is gone"
 start a
+command "$clean" "rc /n/disk/nest" first
+nested="$((26 + 10 * ${#clean} + 9)),75"
+wait_for "no second acme is there" has_pixels 500,84,$tag $nested,$tag 800,400,$blank
+command "/tmp/t/b Del Snarf | Look " "cat /dev/index /mnt/acme/index >/tmp/two" first
+until_shell "{~ \`{grep /tmp/t/b /tmp/two >[2]/dev/null | wc -l} 2}" "the second has not its own files"
+shell "! grep /tmp/t/a /tmp/two >/dev/null && echo none^' of the first'" "none of the first"
+until_shell "{kill acme | rc >[2]/dev/null; gone}" "a kill leaves a process of two"
+wait_for "the window is still there" has_pixels 500,400,304050
+
+# A program ends the editor by an event.
+start a
+command "$clean" "rc /n/disk/leave" first
+until_shell "{gone && ! runs '/bin/cat'}" "Exit as an event leaves a process"
+wait_for "the window is still there" has_pixels 500,400,304050
+
+# Without the process that takes requests acme says so, and runs commands all the same.  What waited
+# gets an error, and a window whose events a program had is the user's again.
+start a
+command "$clean" "rc /n/disk/left /tmp/left3" first
+wait_for "cat makes no window" has_pixels 1000,84,$tag 800,400,$body
 shell "x=\`{ps | grep acme}; kill -x \$x(7); echo reader^' was killed'" "reader was killed"
-sleep 1
-go 200 600
-wait_for "nothing is said of the files" has_pixels 1000,84,$tag 800,400,$body
-command "$clean" "echo so >/tmp/so" first
+until_shell "has /tmp/left3 over" "a read waits for files that are gone"
+wait_for "nothing is said of the files" has_output
+sweep_right " " Del
+wait_for "Del does nothing in a window that a program had" lacks_output
+command "$clean" "echo so >/tmp/so"
 until_shell "has /tmp/so so" "a command needs the files"
 [ -n "${KEEP_LOST:-}" ] && cp "$dir/shot.ppm" "$KEEP_LOST"
 shell "kill acme | rc; echo last^' was killed'" "last was killed"

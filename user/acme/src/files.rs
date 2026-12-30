@@ -10,7 +10,8 @@
 //!
 //! - Keys and the mouse never wait behind requests: these are taken when no input waits, and for a
 //!   moment only before the next picture.
-//! - A request comes in the right place among the other things that commands do.
+//! - What a command asks for is done in the order that it asks.  What it prints comes by its
+//!   keeper, and so may come before or after that.
 //! - It takes no more than one pipe, of the 32 that there are.
 //!
 //! # Why nobody waits for the other
@@ -26,14 +27,21 @@
 //! # Where commands have them
 //!
 //! On `/mnt/acme` and `/mnt/wsys`, whatever else is in `/mnt`, and in `/dev` after all that is
-//! there. Only `/dev/cons` and `/dev/consctl` are in place of others.  When that can't be done, a
-//! command runs without them, and `+Errors` says so once.
+//! there. Only `/dev/cons` and `/dev/consctl` are in place of others.  When this editor was started
+//! by a command of another, that one's files are taken out of `/dev` first.  When that can't be done,
+//! a command runs without them, and `+Errors` says so once.
 //!
 //! # The end
 //!
 //! Only the first process and the reader have the server's end.  The reader ends with the others,
 //! and looks now and then for the first, for the case that nobody tells it.  Then what is left of a
-//! mount somewhere gives errors, and nothing that uses it hangs.
+//! mount somewhere gives errors, and nothing that uses it hangs.  A program that lives on has such a
+//! mount at the head of its `/mnt`, which can't be listed then, but what is below it is found.
+//!
+//! When the reader ends before the others, the first process finds that out with the next input, or
+//! within [`LOOK`](crate::programs::LOOK) while a command runs, and closes the files.  All that a
+//! command left behind may wait until then.  A keeper that is killed in the middle of its mount can
+//! end the connection for all.
 
 use alloc::vec::Vec;
 
@@ -68,8 +76,11 @@ impl Files {
     /// Start the reader, which passes on what comes from `pipe`.
     pub fn start(pipe: File, reports: &File, input: &File) -> Result<Files, Error> {
         let first = libr9::own_pid()?;
-        let reader =
-            start(BARE, &[&pipe, reports, input], || pass_requests(&pipe, reports, input, first))?;
+        let reader = start(BARE, &[&pipe, reports, input], || {
+            let result = pass_requests(&pipe, reports, input, first);
+            input.write(b"o")?;
+            result
+        })?;
         Ok(Files { pipe, reader, server: Server::default(), replies: Vec::new() })
     }
 
@@ -90,6 +101,11 @@ impl Files {
             self.reply()?;
         }
         Ok(is_end)
+    }
+
+    /// Have the windows be as if no program had the files.
+    pub fn end(&mut self, session: &mut Session) {
+        self.server.end(session);
     }
 
     /// Reply to what waited for something that has happened now.
@@ -144,6 +160,11 @@ fn pass_requests(pipe: &File, reports: &File, input: &File, first: u64) -> Resul
             len -= wanted;
         }
     }
+}
+
+/// Take the files of the editor that started this one, if one did, out of `/dev`.
+pub fn leave_outer() {
+    while libr9::path_unmount(Some(MOUNTED), "/dev").is_ok() {}
 }
 
 /// Put the files, whose client's end is `client`, in the name space of this process, for a command

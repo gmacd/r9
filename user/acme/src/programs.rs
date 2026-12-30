@@ -81,7 +81,7 @@ const NOTE: &str = "kill";
 const HOLD: u64 = 2000;
 
 /// The nanoseconds from one look for the keepers to the next.
-const LOOK: i64 = 1_000_000_000;
+pub const LOOK: i64 = 1_000_000_000;
 
 /// The descriptors that a command has.  They are never closed by a [`File`], so in the processes
 /// here they are always something, and no pipe.
@@ -116,6 +116,8 @@ pub struct Programs {
     /// The editor's files, or why there are none, until that is said.
     files: Result<Files, Error>,
     is_told: bool,
+    /// Whether some of `bytes` may be whole reports that were held back.
+    is_held: bool,
 }
 
 impl Programs {
@@ -142,15 +144,20 @@ impl Programs {
             missing: None,
             files,
             is_told: false,
+            is_held: false,
         })
     }
 
     pub fn is_waiting(&self) -> bool {
-        waiting(&self.reports) > 0
+        self.is_held || waiting(&self.reports) > 0
     }
 
     /// Have the editor's files be there no longer, or say why they aren't.
     fn give_up(&mut self, why: Error, session: &mut Session) {
+        if let Ok(files) = &mut self.files {
+            files.end(session);
+            self.is_held = true;
+        }
         self.files = Err(why);
         if !core::mem::replace(&mut self.is_told, true) {
             session.say_unserved(why.as_str());
@@ -196,17 +203,30 @@ impl Programs {
     /// Read some reports, of which some must wait, do what they ask for, and return whether the
     /// program is to end.
     pub fn hear(&mut self, session: &mut Session, disk: &mut Disk) -> Result<bool, Error> {
-        self.len += self.reports.read(&mut self.bytes[self.len..])?;
-        let is_end = self.take(session, disk);
+        if waiting(&self.reports) > 0 {
+            self.len += self.reports.read(&mut self.bytes[self.len..])?;
+        }
+        self.is_held = false;
+        if self.take(session, disk) {
+            return Ok(true);
+        }
         self.carry_out(session);
         self.answer(session);
-        Ok(is_end)
+        Ok(false)
     }
 
     /// Take the reports that are all there, and leave the rest.
     fn take(&mut self, session: &mut Session, disk: &mut Disk) -> bool {
         let (mut at, mut is_end) = (0, false);
-        while !is_end && let Some((report, len)) = Report::parse(&self.bytes[at..self.len]) {
+        while !is_end {
+            let left = &self.bytes[at..self.len];
+            let Some((report, len)) = Report::parse(left) else {
+                match Report::cut_message(left).filter(|_| self.files.is_err()) {
+                    Some(len) => at += len,
+                    None => break,
+                }
+                continue;
+            };
             at += len;
             match (report, &mut self.files) {
                 (Some((_, Report::Message(message))), Ok(files)) => {
@@ -285,8 +305,9 @@ pub fn end_others() -> Result<(), Error> {
     write_to(&format!("#p/{}/notepg", libr9::own_pid()?), "hangup")
 }
 
-/// Take the files of the window out of this process's name space.
+/// Take the files of the window, and of an editor that started this one, out of this process's name space.
 fn leave_window() -> Result<(), Error> {
+    files::leave_outer();
     while libr9::path_stat(WINDOW).is_ok() {
         libr9::path_unmount(Some("/dev"), "/dev")?;
     }

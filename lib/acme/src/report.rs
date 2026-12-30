@@ -110,6 +110,13 @@ impl<'a> Report<'a> {
         bytes.get(HASHED + 1..HASHED + 5)?.try_into().ok().map(u32::from_le_bytes)
     }
 
+    /// The bytes to leave out at the start of `bytes` when a request for the files is there that isn't
+    /// whole, and whose rest never comes.
+    pub fn cut_message(bytes: &[u8]) -> Option<usize> {
+        let is_cut = Report::command(bytes) == Some(0) && Report::parse(bytes).is_none();
+        is_cut.then(|| Report::skip(bytes))
+    }
+
     /// The first report in `bytes` with the number of its command, and its length, or `None` when
     /// it isn't all there yet, which [`REPORT_MAX`] bytes always are.  What is no whole report, or
     /// of no known kind, has only a length.
@@ -241,6 +248,21 @@ mod tests {
 
     use super::*;
     use std::vec;
+
+    /// What comes after a request that was cut isn't held back by it.
+    #[test]
+    fn a_cut_message_is_left_out() {
+        let (mut to, mut bytes) = ([0; REPORT_MAX], vec![]);
+        let message = [7; 6000];
+        bytes.extend_from_slice(&Report::Message(&message).write(0, &mut to)[..4000]);
+        bytes.extend_from_slice(Report::Gone.write(3, &mut to));
+        assert_eq!(Report::parse(&bytes), None);
+        let at = Report::cut_message(&bytes).unwrap();
+        assert_eq!(Report::parse(&bytes[at..]), Some((Some((3, Report::Gone)), bytes.len() - at)));
+        assert_eq!(Report::cut_message(&bytes[at..]), None);
+        let cut = &Report::Output(&message).write(3, &mut to)[..4000];
+        assert_eq!(Report::cut_message(cut), None);
+    }
 
     /// However the bytes are cut, all reports come, in order and whole.
     #[test]

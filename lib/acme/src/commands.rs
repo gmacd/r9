@@ -110,7 +110,7 @@ pub enum Action {
 }
 
 /// The bytes of a character that isn't all there yet.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Tail {
     bytes: [u8; 3],
     len: usize,
@@ -168,7 +168,7 @@ pub(crate) struct Commands {
     list: Vec<Command>,
     last_id: u32,
     actions: Vec<Action>,
-    /// Whether it was said that commands have no files of the editor.
+    /// Whether it was said that a command has no files of the editor.
     is_unserved: bool,
 }
 
@@ -353,11 +353,11 @@ impl Session {
         self.tell_changes(Origin::File);
     }
 
-    /// Say once that commands have to do without the editor's files.
+    /// Say that commands have to do without the editor's files from now on.  Then no command says it
+    /// of itself.
     pub fn say_unserved(&mut self, why: &str) {
-        if !core::mem::replace(&mut self.commands.is_unserved, true) {
-            self.say(&self.dir().clone(), &format!("commands have no {MOUNTED}: {why}\n"));
-        }
+        self.commands.is_unserved = true;
+        self.say(&self.dir().clone(), &format!("commands have no {MOUNTED}: {why}\n"));
     }
 
     fn heed_report(&mut self, id: u32, report: Report) {
@@ -373,7 +373,8 @@ impl Session {
                     self.commands.actions.push(Action::Kill { pid, is_forced: false });
                 }
             }
-            Report::Unserved(why) => self.say_unserved(why),
+            Report::Unserved(why) if !self.commands.is_unserved => self.say_unserved(why),
+            Report::Unserved(_) => (),
             Report::Message(_) => (),
             Report::Long => self.show_name(at),
             Report::Output(bytes) if command.target.is_some() => self.collect(at, bytes),
@@ -625,14 +626,25 @@ impl Session {
         Ok(())
     }
 
-    /// The window for messages of the directory `dir`, which is brought in sight if this
-    /// `is_news`.
-    pub(crate) fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
-        let name = names::of_directory(dir) + names::ERRORS;
+    /// The windows for messages with a name.
+    fn message_windows(&mut self, name: &str) -> Vec<WindowId> {
         let mut ids: Vec<_> = self.editor.windows().collect();
         ids.retain(|&id| {
             self.editor.is_kept(id) == Ok(false) && self.editor.name(id) == Ok(name.as_bytes())
         });
+        ids
+    }
+
+    /// Whether there is a window for messages of the directory `dir`.
+    pub(crate) fn has_errors_window(&mut self, dir: &str) -> bool {
+        !self.message_windows(&(names::of_directory(dir) + names::ERRORS)).is_empty()
+    }
+
+    /// The window for messages of the directory `dir`, which is brought in sight if this
+    /// `is_news`.
+    pub(crate) fn errors_window(&mut self, dir: &str, is_news: bool) -> Result<WindowId, Error> {
+        let name = names::of_directory(dir) + names::ERRORS;
+        let ids = self.message_windows(&name);
         let is_seen = |id| self.editor.desk.pane(TextId::Tag(id)).is_ok_and(|tag| tag.is_seen());
         let seen = ids.iter().find(|&&id| is_seen(id));
         match seen.or(ids.first()).copied() {

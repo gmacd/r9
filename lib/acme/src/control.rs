@@ -18,8 +18,13 @@
 //! - `clean` says nothing of the window's file: `Dump` keeps the text.  `dirty` does nothing for a
 //!   directory and `+Errors`, which are never saved.
 //! - A window that gets another name before `menu` or `nomenu` is said has what is usual for that.
-//! - `del`, `get` and `put` fail where the commands say something in `+Errors`, and so `del` and
-//!   `get` fail the first time when changes would be lost.
+//! - `del`, `get` and `put` fail where the commands say something in `+Errors`, and so fail the first
+//!   time when changes, or those of somebody else to the file, would be lost.  Only the same message
+//!   for the same text and file does it then.  The user is warned all the same when it is the user
+//!   who asks.
+//! - A read of no bytes from `data` leaves the address, and a write of none deletes what is there.
+//! - Of the messages that take long, which are `get`, `put` and all of `event`, one write can have
+//!   [`LONG_MAX`].
 //! - `dot=addr` leaves the text alone that the user types in, and `show` brings back a window that
 //!   is out of sight.
 //! - The last message of a write may lack its newline.  After one that fails the others aren't
@@ -35,16 +40,23 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use command::{ERR_NOMEM, Error as Reason};
-use edittext::{Address, AddressError};
+use edittext::{Address, AddressError, Mark};
 use font::WIDTH;
 
 use crate::editor::{Editor, Error, Task, TextId, Track, WindowId, copied};
-use crate::session::{Files, Session, lossy};
+use crate::server::{ERR_WINDOWS, WINDOWS_MAX};
+use crate::session::{Files, Known, Session, lossy};
 use crate::wrap::TAB;
 
 /// The most bytes of a body and of a tag that programs write to.
 pub(crate) const BODY_MAX: usize = 64 << 20;
 pub(crate) const TAG_MAX: usize = 8 << 10;
+
+/// The most messages of one write that may take long.
+pub(crate) const LONG_MAX: usize = 8;
+
+/// The commands that make a window each time.
+const MAKERS: [&[u8]; 2] = [b"New", b"Zerox"];
 
 /// The name of the font that everything is drawn in.
 const FONT: &str = "fixed";
@@ -60,11 +72,52 @@ pub(crate) struct Control {
     is_joined: bool,
     /// Whether the window doesn't follow what is written.
     is_still: bool,
+    /// The text that a program was told isn't saved, and the file that it was told has changed.
+    unsaved: Option<Mark>,
+    refused: Option<Known>,
 }
 
 impl Control {
     pub fn new(window: WindowId) -> Control {
-        Control { window, addr: None, limit: None, opens: 0, is_joined: false, is_still: false }
+        Control {
+            window,
+            addr: None,
+            limit: None,
+            opens: 0,
+            is_joined: false,
+            is_still: false,
+            unsaved: None,
+            refused: None,
+        }
+    }
+
+    /// Find out whether a program may have the text be lost.  It is an error when that isn't saved,
+    /// but only once for a text as it is.
+    fn check_saved(&mut self, editor: &mut Editor) -> Result<(), Error> {
+        if !editor.is_unsaved(self.window)? {
+            return Ok(());
+        }
+        let mark = editor.mark(self.window)?;
+        let is_told = self.unsaved.replace(mark) == Some(mark);
+        if is_told { Ok(()) } else { Err(Error::Unsaved(self.window)) }
+    }
+
+    fn delete(&mut self, editor: &mut Editor) -> Result<(), Error> {
+        if editor.twins(self.window)?.nth(1).is_none() {
+            self.check_saved(editor)?;
+        }
+        editor.close(self.window)
+    }
+
+    /// Whether a message may take long.
+    pub fn is_long(line: &[u8]) -> bool {
+        matches!(line.trim_ascii(), b"get" | b"put")
+    }
+
+    /// Have the address be the end of what it was, for text that belongs before a new place.
+    pub fn leave_addr(&mut self, editor: &mut Editor) -> Result<(), Error> {
+        let end = self.addr(editor).end;
+        self.set_addr(editor, end..end)
     }
 
     fn body(&self) -> TextId {
@@ -164,9 +217,12 @@ impl Control {
     ) -> Result<(), Reason> {
         let Range { start, end } = self.addr(editor);
         let text = editor.text(self.body())?;
+        if count == 0 {
+            return Ok(());
+        }
         let end = if is_bounded { end } else { text.len() };
         let to = end.min(text.floor(start.saturating_add(count)));
-        if to <= start && start < end && count > 0 {
+        if to <= start && start < end {
             return Err("count too small for a character".into());
         }
         let pieces = text.slices(start..to);
@@ -213,7 +269,7 @@ impl Control {
             b"clean" => editor.set_clean(id, true)?,
             b"dirty" => editor.set_clean(id, false)?,
             b"cleartag" => editor.clear_tag(id)?,
-            b"del" => editor.delete(id)?,
+            b"del" => self.delete(editor)?,
             b"delete" => editor.close(id)?,
             b"show" => editor.show_dot(id)?,
             b"menu" => editor.set_menu(id, true)?,
@@ -240,11 +296,16 @@ impl Control {
             }
             b"get" | b"put" => {
                 let dir = session.directory(TextId::Tag(id));
-                let done = if name == b"get" {
-                    session.get(id, &dir, None, files)
-                } else {
-                    session.put(id, &dir, None, files)
-                };
+                if name == b"put" {
+                    let done = session.put_for_program(id, &dir, &mut self.refused, files);
+                    return done.map_err(|fault| fault.why);
+                }
+                self.check_saved(&mut session.editor)?;
+                let is_warned = session.editor.set_warned(id, true)?;
+                let done = session.get(id, &dir, None, files);
+                if done.is_err() {
+                    session.editor.set_warned(id, is_warned)?;
+                }
                 done.map_err(|fault| fault.why)?;
             }
             b"" => (),
@@ -275,7 +336,14 @@ impl Control {
             None => given.clone(),
         };
         let wanted = editor.piece(text, range.clone())?;
-        let task = if letter.eq_ignore_ascii_case(&b'L') {
+        let is_look = letter.eq_ignore_ascii_case(&b'L');
+        let name = wanted.bytes.split(u8::is_ascii_whitespace).find(|word| !word.is_empty());
+        if (is_look || name.is_some_and(|name| MAKERS.contains(&name)))
+            && editor.windows().count() >= WINDOWS_MAX
+        {
+            return Err(ERR_WINDOWS.into());
+        }
+        let task = if is_look {
             Some(Task::Look { wanted, click })
         } else if range.is_empty() {
             None

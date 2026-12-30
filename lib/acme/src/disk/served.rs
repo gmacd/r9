@@ -1,5 +1,7 @@
 //! The files of the editor, as a program reads and writes them.
 
+mod hard;
+
 use super::*;
 use crate::commands::Action;
 use crate::editor::Side;
@@ -816,6 +818,24 @@ fn a_program_that_does_not_read_loses_its_events() {
     assert_eq!(client.read(event), Err("events were lost, as nobody read them".into()));
     client.close(event);
     client.open(&format!("{}/event", id.0), OREAD).unwrap();
+}
+
+/// When programs have the files no longer, the user has all again.
+#[test]
+fn the_end_of_the_files_leaves_the_windows_to_the_user() {
+    let (mut client, id) = Client::with_file("ls\n");
+    let event = client.open(&format!("{}/event", id.0), ORDWR).unwrap();
+    client.echo("1", &format!("{}/addr", id.0)).unwrap();
+    let request = T::Read { fid: event, offset: 0, count: 10 };
+    assert_eq!(client.ask_as(700, &request), []);
+    client.server.end(&mut client.user.session);
+    assert_eq!(client.answer(), []);
+    assert!(client.user.session.editor.watches.is_empty());
+    client.click(TextId::Body(id), 1, 2);
+    assert_eq!(client.started(), ["ls"]);
+    client.type_all("x");
+    assert_eq!(client.answer(), []);
+    assert_eq!(client.read(event), Err("unknown fid".into()));
 }
 
 /// What takes text away and can't be undone is refused once.

@@ -61,7 +61,7 @@ use ninep::msg::{
 use ninep::{DMDIR, QTDIR, Qid, Stat};
 
 use crate::commands::Tail;
-use crate::control::Control;
+use crate::control::{Control, LONG_MAX};
 use crate::editor::{Editor, Error, Side, TextId, WindowId};
 use crate::events::Origin;
 use crate::names;
@@ -85,6 +85,9 @@ const WAITING_MAX: usize = 128;
 /// The most windows that programs can make, as many as a dump can have.
 pub(crate) const WINDOWS_MAX: usize = 1000;
 
+/// The most bytes that are kept for all files that were read from their start.
+const SAID_MAX: usize = 32 << 20;
+
 const HEADER: usize = 7;
 
 const ERR_TAG: &str = "bad tag";
@@ -104,7 +107,9 @@ const ERR_PERM: &str = "permission denied";
 const ERR_DIROFFSET: &str = "bad offset in directory";
 const ERR_COUNT: &str = "count too small for a directory entry";
 const ERR_WAITING: &str = "too many reads wait";
-const ERR_WINDOWS: &str = "too many windows";
+pub(crate) const ERR_WINDOWS: &str = "too many windows";
+const ERR_LONG: &str = "too many messages in one write";
+const ERR_SAID: &str = "too much is being read";
 const ERR_CLOSED: &str = "file was closed";
 
 /// The files of a window, in the order its directory lists them.
@@ -241,6 +246,14 @@ struct Waiting {
     count: usize,
 }
 
+#[cfg(test)]
+impl Server {
+    /// The tags of the reads that wait.
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = u16> {
+        self.waiting.iter().map(|waiting| waiting.tag)
+    }
+}
+
 /// The server of one connection.
 pub struct Server {
     fids: BTreeMap<u32, Fid>,
@@ -266,6 +279,22 @@ impl Default for Server {
 }
 
 impl Server {
+    /// Let go of all that programs have, as nothing comes from them any more: buttons 2 and 3 do
+    /// again what they do in each window.
+    pub fn end(&mut self, session: &mut Session) {
+        self.close_all(session);
+        self.controls.drain(..).for_each(|mut control| control.end(&mut session.editor));
+        self.has_version = false;
+    }
+
+    /// Close every fid, and answer nothing.
+    fn close_all(&mut self, session: &mut Session) {
+        self.waiting.clear();
+        while let Some((&fid, _)) = self.fids.first_key_value() {
+            let _ = self.close(fid, session, &mut Vec::new());
+        }
+    }
+
     /// Take the request `message`, add the replies that there are now to `out`, one after the
     /// other, and return whether the program is to end.  Fails only when `message` is not the
     /// length that it says.
@@ -405,10 +434,7 @@ impl Server {
         version: &str,
         session: &mut Session,
     ) -> Result<R<'static>, Reason> {
-        self.waiting.clear();
-        while let Some((&fid, _)) = self.fids.first_key_value() {
-            self.close(fid, session, &mut Vec::new())?;
-        }
+        self.close_all(session);
         (self.has_version, self.msize) = (false, MSIZE);
         let msize = MSIZE.min(msize as usize);
         if version != VERSION {
@@ -526,6 +552,11 @@ impl Server {
         let Some(mode) = closed.mode else { return Ok(()) };
         if !closed.tail.is_empty() {
             let tail = core::mem::take(&mut closed.tail);
+            if let Node::File(id, Kind::Data | Kind::Xdata) = closed.node
+                && let Ok(control) = control(&mut self.controls, id)
+            {
+                let _ = control.leave_addr(&mut session.editor);
+            }
             let _ = self.write_text(&mut closed, tail.bytes(), session);
             session.tell_changes(origin(closed.node));
         }
@@ -600,6 +631,10 @@ impl Server {
                         }
                         _ => session.list_windows(&mut said)?,
                     }
+                    let kept = self.fids.values().filter_map(|fid| fid.said.as_ref());
+                    if kept.map(Vec::capacity).sum::<usize>() + said.len() > SAID_MAX {
+                        return Err(ERR_SAID.into());
+                    }
                     self.open_fid(number, OWRITE)?.said = Some(said);
                 }
                 let said = self.fid(number)?.said.as_deref().unwrap_or_default();
@@ -627,8 +662,19 @@ impl Server {
             Node::Label => Ok(()),
             _ => {
                 let mut held = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
+                let before = held.tail;
                 let whole = held.tail.join(bytes).map_err(|_| Reason::from(ERR_NOMEM));
-                let result = whole.and_then(|whole| self.write_text(&mut held, &whole, session));
+                let is_cut = !held.tail.is_empty();
+                let result = whole.and_then(|whole| match node {
+                    _ if !whole.is_empty() => self.write_text(&mut held, &whole, session),
+                    Node::File(_, Kind::Data | Kind::Xdata) if !is_cut => {
+                        self.write_text(&mut held, b"", session)
+                    }
+                    _ => Ok(()),
+                });
+                if result.is_err() {
+                    held.tail = before;
+                }
                 self.fids.insert(fid, held);
                 result
             }
@@ -651,7 +697,12 @@ impl Server {
         if kind == Kind::Addr {
             return control.write_addr(session, bytes);
         }
+        let mut long = 0;
         for line in bytes.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+            long += usize::from(kind == Kind::Event || Control::is_long(line));
+            if long > LONG_MAX {
+                return Err(ERR_LONG.into());
+            }
             session.editor.desk.window(id)?;
             if kind == Kind::Ctl {
                 control.command(session, line, files)?;
@@ -669,9 +720,6 @@ impl Server {
         bytes: &[u8],
         session: &mut Session,
     ) -> Result<(), Reason> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
         let dir = match fid.node {
             Node::Cons if fid.dir.is_empty() => session.dir().clone(),
             Node::Cons => String::from(&*fid.dir),
@@ -691,6 +739,9 @@ impl Server {
             }
             _ => return Err(ERR_PERM.into()),
         };
+        if session.editor.windows().count() >= WINDOWS_MAX && !session.has_errors_window(&dir) {
+            return Err(ERR_WINDOWS.into());
+        }
         let is_news = !core::mem::replace(&mut fid.is_heard, true);
         Ok(session.add_errors(&dir, bytes, is_news)?)
     }

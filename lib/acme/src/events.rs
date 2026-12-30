@@ -30,7 +30,7 @@ use crate::pane::Sheet;
 const LONG: usize = 256;
 
 /// The most bytes that wait for a program.
-pub(crate) const QUEUE_MAX: usize = 64 << 10;
+pub(crate) const QUEUE_MAX: usize = 256 << 10;
 
 /// What caused something.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,7 +97,7 @@ impl Log {
 
     fn try_add(&mut self, text: &Text, span: Span) -> Result<(), NoMemory> {
         let Some(range) = span.range else { return Ok(()) };
-        let range = text.floor(range.start)..text.floor(range.end);
+        let range = whole(text, range);
         let (start, end) = (text.chars_before(range.start), text.chars_before(range.end));
         let now = text.chars_before(text.len());
         let deleted = (span.chars + (end - start)).saturating_sub(now);
@@ -112,6 +112,25 @@ impl Log {
         }
         Ok(())
     }
+}
+
+/// The characters of which `range` has a part, and those beside it that are bad bytes: these may have
+/// been a part of others before.
+fn whole(text: &Text, range: Range<usize>) -> Range<usize> {
+    let is_bad = |at| text.char_at(at) == Some((char::REPLACEMENT_CHARACTER, 1));
+    let (mut start, mut end) = (text.floor(range.start), text.floor(range.end));
+    if end < range.end {
+        end = text.next(end);
+    }
+    for _ in 0..3 {
+        if start > 0 && is_bad(text.previous(start)) {
+            start = text.previous(start);
+        }
+        if is_bad(end) {
+            end = text.next(end);
+        }
+    }
+    start..end
 }
 
 /// What button 2 was told to have pointed at, with an argument.

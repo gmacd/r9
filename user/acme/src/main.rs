@@ -141,7 +141,9 @@ fn serve(
         let is_repeating = session.editor.is_repeating();
         tick = tick.or(Some(now + i64::from(TICK) * NS_PER_MS)).filter(|_| is_repeating);
         if !input.is_waiting()? && !programs.is_waiting() {
-            input.wait(tick.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
+            let look = session.commands().next().is_some().then_some(now + programs::LOOK);
+            let until = tick.or(look);
+            input.wait(until.map(|at| ((at - now) / NS_PER_MS).max(1) as u64))?;
         }
         if tick.take_if(|at| libr9::nsec() >= *at).is_some() {
             session.tick();

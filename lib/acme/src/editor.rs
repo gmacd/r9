@@ -312,6 +312,13 @@ impl Editor {
         if warn(self.desk.bodies.of_mut(id)?) { Err(Error::Unsaved(id)) } else { Ok(()) }
     }
 
+    /// Say whether the user was told that the text of a window isn't saved, and return whether that
+    /// was so before.
+    pub(crate) fn set_warned(&mut self, id: WindowId, is_warned: bool) -> Result<bool, Error> {
+        let sheet = &mut self.desk.bodies.of_mut(id)?.sheet;
+        Ok(core::mem::replace(&mut sheet.is_warned, is_warned))
+    }
+
     /// The windows of a column that have changes which would be lost with it, from the top, one for
     /// each text.
     pub fn unsaved_in(&self, id: ColumnId) -> Result<impl Iterator<Item = WindowId>, Error> {
