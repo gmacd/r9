@@ -1,17 +1,23 @@
 //! What a debugger needs to know of a program: the names of its functions, which `cargo xtask`
-//! puts into the program's file as a table.
+//! puts into the program's file as a table, and where it crashed.
 //!
 //! [`names_range`] finds the table in the file, and [`Names`] reads it.  [`names`] says what the
-//! table is made of.  The file isn't trusted: what is wrong with it is an [`Error`].
+//! table is made of.  [`Code`] looks at the instructions in the file.  [`records`] reads the
+//! kernel's records of crashes, and [`write_stack`] writes one with the names.  Neither files nor
+//! records are trusted: what is wrong with a file is an [`Error`].
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod crash;
 mod elf;
 pub mod names;
+mod stack;
 
-pub use elf::names_range;
+pub use crash::{Chain, Crash, records};
+pub use elf::{Code, names_range};
 pub use names::{Function, Names};
+pub use stack::write_stack;
 
 use core::fmt;
 
