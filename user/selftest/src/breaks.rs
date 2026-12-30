@@ -126,8 +126,8 @@ fn to_breakpoint(pid: u64) -> [u64; 34] {
 
 /// A breakpoint in one of two processes of the same program stops that one alone, each time.  It
 /// goes on with the registers that it is given, and the flags are all that is taken of a state.
-/// Its child runs on.  Without a breakpoint it runs as before, and with one that nobody waits for it
-/// ends.
+/// Its child runs on.  Without a breakpoint it runs as before, and with one that nobody waits for
+/// it ends.
 fn check_a_breakpoint() {
     let [pid, other] = [(); 2].map(|()| child(0, || spin()));
     libr9::sleep(5);

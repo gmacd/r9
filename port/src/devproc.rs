@@ -18,14 +18,14 @@
 //! are joined with single spaces, so where one ends is ambiguous when an argument
 //! is empty or holds a space, and they may hold any bytes.
 //!
-//! `ctl` takes a message, with space around it or not, and opens to read too.  `kill` marks
-//! the process to die as [`kill`](crate::proc::kill) says: one that is asleep
-//! dies when something else wakes it.  The others are for debuggers, and [`proc::stop`] says what
-//! a stop is.  `stop` asks for one and waits until the process is still, `waitstop` only waits,
-//! `start` has a stopped process go on or takes back a stop that has not come yet, and
-//! `startstop` starts one and waits.  `hang` has the process, and children that it forks from then
-//! on, stop after each exec, and `nohang` ends that.  A read gives the pid and, when it is stopped,
-//! why: `stop`, `hang`, `breakpoint`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
+//! `ctl` takes a message, with space around it or not, and opens to read too.  `kill` marks the
+//! process to die as [`kill`](crate::proc::kill) says: one that is asleep dies when something else
+//! wakes it.  The others are for debuggers, and [`proc::stop`] says what a stop is.  `stop` asks
+//! for one and waits until the process is still, `waitstop` only waits, `start` has a stopped
+//! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.
+//! `hang` has the process, and children that it forks from then on, stop after each exec, and
+//! `nohang` ends that.  A read gives the pid and, when it is stopped, why: `stop`, `hang`,
+//! `breakpoint`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
 //! reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all that
 //! still does something.  It has given back all it had when the write returns, unless a CPU still
 //! has it or another process is ending it.
@@ -38,22 +38,21 @@
 //! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
 //! out.
 //!
-//! The rest is for debuggers.  `regs`, `fpregs` and `mem` can be read while the process is
-//! still, as [`inspect`](crate::proc::read_memory) says, and written while it is stopped.  `regs` is
-//! x0 to x30, the stack pointer, the program counter and the processor's state, each in 8 bytes, the
-//! lowest first.  `fpregs` is the 32 vector registers of 16 bytes, and then the status and the control
-//! register in 8 bytes each.  A write to either is of the whole, and of the processor's state it
-//! changes only the flags N, Z, C and V.  `mem` is the
-//! memory, by address: a read or a write ends at the end of a segment at the latest.  A write to the
-//! text is seen by that process alone, and not by a child that it forks.  So a breakpoint is a `brk`
-//! that is written there: the process stops at it when somebody waits for a stop, and else it is a
-//! fault.  The files below only read.
-//! `segment` has a line for each segment: its type, `R` when it is only read, where it starts and
-//! ends, in hex, and how many hold its memory.  `fd` has the name of the current
+//! The rest is for debuggers.  `regs`, `fpregs` and `mem` can be read while the process is still,
+//! as [`inspect`](crate::proc::read_memory) says, and written while it is stopped.  `regs` is x0 to
+//! x30, the stack pointer, the program counter and the processor's state, each in 8 bytes, the
+//! lowest first.  `fpregs` is the 32 vector registers of 16 bytes, and then the status and the
+//! control register in 8 bytes each.  A write to either is of the whole, and of the processor's
+//! state it changes only the flags N, Z, C and V.  `mem` is the memory, by address: a read or a
+//! write ends at the end of a segment at the latest.  A write to the text is seen by that process
+//! alone, and not by a child that it forks.  So a breakpoint is a `brk` that is written there: the
+//! process stops at it when somebody waits for a stop, and else it is a fault.  The other files
+//! are only read.  `segment` has a line for each segment: its type, `R` when it is only read, where it
+//! starts and ends, in hex, and how many hold its memory.  `fd` has the name of the current
 //! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
 //! device, which of its trees the file is in, the file's qid, the most that one call moves, the
-//! offset, and the name.  `text` is the file that the process runs, which its last exec opened;
-//! it reads whatever became of the name since.  One that is kept after a fault has its `regs`, `mem`
+//! offset, and the name.  `text` is the file that the process runs, which its last exec opened; it
+//! reads whatever became of the name since.  One that is kept after a fault has its `regs`, `mem`
 //! and `segment`, but no file any more; `crash` has the name of its program.
 //!
 //! `crash` reads as the last programs that a fault ended, the oldest first, each as
@@ -507,8 +506,8 @@ impl Dev for Processes {
     }
 
     /// Send the note in `buf`, change the registers or the memory to it, or do what the message in
-    /// it says to the process, which is looked up again in the hold that does it.  A message that waits for a stop returns
-    /// after it.
+    /// it says to the process, which is looked up again in the hold that does it.  A message that
+    /// waits for a stop returns after it.
     fn write(&self, chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let (pid, file) = file_of(chan);
         if file == File::Crash {

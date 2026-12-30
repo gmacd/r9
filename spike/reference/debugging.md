@@ -202,7 +202,16 @@ Cortex-A76 manual, r3p1 (.../static/602fa9141e2cbd4091013c48), and AAPCS64 6.4.6
   this was Arm's file as kept at kib.kiev.ua/x86docs/ARM/XML/2026-09/SysReg_xml_A_profile_2026-03_96-2026-03_rel/xhtml/AArch64-esr_el1.html.
 - **Step**: set MDSCR_EL1.SS and SPSR_EL1.SS, and `eret`: one instruction runs, and then EL1 is entered. It needs the OS lock
   clear. The A76 sets that lock at a cold reset (C1.3.2), and nothing in r9 touches it or MDSCR_EL1. The class of the exception from user mode is
-  0x32 (9front's list of classes; 9front itself never steps by hardware). SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (**search**).
+  0x32 (9front's list of classes; 9front itself never steps by hardware). SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (read in Arm's register descriptions of 2026-03, as above).
+- **What a step does**, read in the Arm ARM, DDI 0487 issue C.a, D2.12 (www.cs.princeton.edu/courses/archive/spr19/cos217/reading/ArmArchitectureReferenceManual.pdf, Arm's text as kept for a course;
+  a later issue could not be fetched):
+  - An `eret` takes SS from SPSR_EL1 only if MDSCR_EL1.SS is 1 by then, the OS lock is clear, and debug exceptions go to EL1. Else it is 0 (D2.12.4). MDSCR_EL1 must be followed by an `isb` for that (D2.12.10).
+  - With SS 1, the instruction runs, and then comes the step exception. With SS 0 the step exception comes at once, and no instruction runs (D2.12.7).
+  - **The saved SPSR_EL1.SS tells whether the instruction was done** (table D2-25): 1 for an interrupt that came before it and for a fault of its own, whose return address is the instruction; 0 after an `svc`. An interrupt after it finds SS 0 already.
+    So the frame can go back as it is, whatever came first.
+  - The step exception comes before all other synchronous ones. Against an interrupt that is pending no order is defined. ELR is the instruction that has not run. The class is 0x32; ISS bit 24 says that bit 6 is valid, and bit 6 that the instruction was a load-exclusive.
+  - The monitors are cleared by each step, so the store-exclusive after a stepped load-exclusive fails.
+  - A cold reset sets the OS lock (D1.9).
 - An exception between a load-exclusive and its store-exclusive makes the store fail, so **a stepped atomic loop never ends**.
   GDB steps over the whole sequence instead (**search**: sourceware.org/ml/gdb-patches/2014-03/msg00624.html).
 - **Hardware**: the A76 has six breakpoints and four watchpoints (C1.2.2). They are registers of a CPU, so they must move with the process.
@@ -448,12 +457,13 @@ What that leaves open, settled for T8:
 - **The panic's `brk`** never stops: it is an end that the program chose, and it leaves a record.
 - **For T9:** a process that is asleep in a call can't be written, so `db` can set a breakpoint in it only when the call has returned. `db` keeps those that are wanted and writes them at the next stop, and says so.
 
-Settled for T9, as far as it can be before the Arm ARM is read:
+Settled for T9, with what the Arm ARM says (section 5):
 
 - **`step`** is `startstop` for one instruction, with the same waiter and the same errors. The reason is `step` when the instruction was done. When a note is due, it stops with `note` and nothing was run; the next `step` delivers the note and stops at the first instruction of the handler.
 - **A system call** under `step` runs whole, and the process stops after it. If it sleeps, the process is still, as with `stop`, and the step is pending. An `exec` stops before the first instruction of the new program; a fork's child doesn't step.
-- **An interrupt** may come before the instruction. The step then stays wanted: the mark is in the slot, not only in the frame, and the next way out sets both bits again. That is right only if the frame tells whether the instruction was done. **To be read** in the ARM, D2, "Software Step exceptions".
-- **`MDSCR_EL1` belongs to a CPU**, so it is set for the way out of a process that steps, and cleared at its next entry, before anything else can be scheduled. Interrupts are masked between.
+- **An interrupt** may come before the instruction or after it. `step` sets SS in the frame once, and nobody else touches it: each way out goes on where the last one was cut off. The slot has a mark that a step is under way, until the step exception, an `svc` that is done, or another stop.
+- **`MDSCR_EL1` belongs to a CPU**, so it is set for each way out of a process that has the mark, with an `isb` before the `eret`, and cleared at its next entry, before anything else can be scheduled. Interrupts are masked between.
+- **At the start** each CPU clears its OS lock and, where it comes from EL2, has debug exceptions go to EL1 (MDCR_EL2.TDE 0), whose value after a reset may be anything.
 - **`db`** is a user of `/proc` only. `db <pid>` stops a process and takes it; `db <program> [arguments]` starts one with `hang`. Commands come from the standard input a line at a time, so a script can drive it. An address is a number in hex, a name, or a name `+` a number.
 - **Its breakpoints** are in the program only while it runs: they are taken out at each stop, so `mem` and `stack` show the real instructions, and a `db` that is killed at its prompt leaves none behind.
   `cont` from a breakpoint steps once with none in, then puts all in and goes on. `quit` takes them out and starts the process.
@@ -512,8 +522,7 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 
 ## 10. Not verified
 
-- Everything marked above. The Arm facts marked so must be read in the Arm ARM (DDI 0487) before T9: what
-  an `eret` does with SPSR.SS when an interrupt comes first.
+- Everything marked above.
 - Why 9front made its changes: neither its manuals nor the files read say so.
 - That the kernel's kept context of a note can be walked as T3 now says: seen in the comments of `note.rs`, not tried.
 - Whether the Pi's firmware leaves the OS lock set, and whether QEMU models it. T9 clears it in any case.
