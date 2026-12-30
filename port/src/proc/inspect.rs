@@ -1,9 +1,8 @@
 //! What a debugger reads of a process: its registers, its memory, its segments, its open files
 //! and the file it runs.
 //!
-//! Registers and memory are read only from a process that is still: asleep or stopped, and no CPU
-//! has it.
-//! Then its registers are at the top of its kernel stack, no CPU has its space loaded, and
+//! Registers and memory are read only from a process that is still: asleep, stopped or kept after a
+//! fault, and no CPU has it.  Then its registers are at the top of its kernel stack, no CPU has its space loaded, and
 //! nothing changes either while the table lock is held.  So each piece is copied in one hold of
 //! that lock, a page at most, into a buffer of the kernel: the process can neither run nor end
 //! meanwhile, and there is nothing to give back.  Between two pieces it may do both.
@@ -32,7 +31,8 @@ pub const ERR_NO_TEXT: &str = "process has no text";
 /// holds the table lock.
 fn with_still<R>(pid: Pid, f: impl FnOnce(&Proc) -> crate::Result<R>) -> crate::Result<R> {
     with_live(pid, |proc| {
-        if !matches!(proc.state, State::Sleeping | State::Stopped) || proc.cpu.is_some() {
+        let is_out = matches!(proc.state, State::Sleeping | State::Stopped | State::Broken);
+        if !is_out || proc.cpu.is_some() {
             return Err(ERR_RUNNING);
         }
         f(proc)
@@ -111,7 +111,7 @@ pub fn files(pid: Pid) -> crate::Result<Files> {
 }
 
 /// The file that the last exec of the process `pid`, or of the one it was forked from, opened
-/// and loaded.
+/// and loaded.  One that is kept after a fault has closed it.
 pub fn text_file(pid: Pid) -> crate::Result<Arc<Chan>> {
     with_live(pid, |proc| proc.file.clone().ok_or(ERR_NO_TEXT))
 }

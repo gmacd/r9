@@ -19,7 +19,7 @@ pub const ERR_CUT_SHORT: &str = "load: the file ends early";
 pub const ERR_CHANGED: &str = "load: the file changed";
 
 /// The error string for a load that finds no page.
-const ERR_NOPAGES: &str = "load: out of memory for pages";
+pub(super) const ERR_NOPAGES: &str = "load: out of memory for pages";
 
 /// The most bytes a load maps in one call, which zeroes them with interrupts
 /// masked: 64 pages.

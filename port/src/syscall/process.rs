@@ -116,7 +116,7 @@ pub(super) fn format_await(ended: &crate::proc::Ended, dst: &mut [u8]) -> Option
 /// [`Layout::brk_move`](crate::proc::Layout::brk_move), the machine maps the growing pages eagerly
 /// one page at a time and unmaps and frees the shrinking ones, and the
 /// segment's end is set only once the pages are in place.  A grow that runs
-/// out partway frees the pages mapped so far and changes nothing.  A shrink
+/// out partway, when no process that is kept after a fault is left to end, frees the pages mapped so far and changes nothing.  A shrink
 /// cannot fail: the range it unmaps is always fully mapped, every accepted
 /// move leaving the data segment mapped up to its end and no other path
 /// unmapping its pages, so the unmap check is a guard rather than a failure
@@ -133,7 +133,12 @@ pub(super) fn brk(new_top: u64) -> u64 {
     if let Some((base, end)) = mv.grow() {
         let mut va = base;
         while va < end {
-            if !crate::arch::aspace_map(aspace, va, crate::mem::PAGE_SIZE_4K, perms) {
+            let map = || {
+                let is_mapped =
+                    crate::arch::aspace_map(aspace, va, crate::mem::PAGE_SIZE_4K, perms);
+                is_mapped.then_some(()).ok_or(crate::dev::ERR_NOMEM)
+            };
+            if crate::proc::with_room(map).is_err() {
                 crate::arch::aspace_unmap(aspace, base, va - base);
                 return failed("bad brk");
             }
@@ -155,7 +160,8 @@ pub(super) fn segattach(fd: u64) -> u64 {
     let attach = || {
         let chan = crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd)?;
         let memory = crate::dev::memory(&chan)?;
-        crate::proc::attach(memory, chan.check_writable().is_ok())
+        let write = chan.check_writable().is_ok();
+        crate::proc::with_room(|| crate::proc::attach(memory.clone(), write))
     };
     attach().map_or_else(failed, |base| base as u64)
 }

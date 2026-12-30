@@ -1,5 +1,6 @@
 //! The device of processes `#p`: Plan 9's `proc(3)`, a directory for each
-//! process, named by its pid in decimal, with the files below, and the file `crash`.
+//! process, named by its pid in decimal, with the files below, and the files `crash`
+//! and `broken`.
 //!
 //! `status` reads as one line of fixed-width fields with a space between: the
 //! name, 27 bytes, and the state, 11, both filled up with spaces, and then, 11
@@ -24,7 +25,9 @@
 //! `start` has a stopped process go on or takes back a stop that has not come yet, and
 //! `startstop` starts one and waits.  `hang` has the process, and children that it forks from then
 //! on, stop after each exec, and `nohang` ends that.  A read gives the pid and, when it is stopped,
-//! why: `stop`, `hang`, or `note` and the note, or `pending` when it is to stop; and a newline.
+//! why: `stop`, `hang`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
+//! reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all that
+//! still does something, and it has given back all it had when the write returns.
 //!
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
@@ -43,12 +46,16 @@
 //! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
 //! device, which of its trees the file is in, the file's qid, the most that one call moves, the
 //! offset, and the name.  `text` is the file that the process runs, which its last exec opened;
-//! it reads whatever became of the name since.
+//! it reads whatever became of the name since.  One that is kept after a fault has its `regs`, `mem`
+//! and `segment`, but no file any more; `crash` has the name of its program.
 //!
 //! `crash` reads as the last programs that a fault ended, the oldest first, each as
 //! [`Crash`](crate::proc::crash::Crash) says.  Writing `clear` to it, with space around it
 //! or not, forgets them.  An open that truncates does not.  One read is of one moment, but in a
 //! file read in pieces a crash that comes meanwhile can push the oldest out and shift the rest.
+//!
+//! `broken` reads as how many processes are kept at most after a fault, in decimal, and a newline,
+//! and takes another number, up to 8.  The oldest end when there are more.
 //!
 //! The device keeps no state.  A qid holds the pid, and every call looks the
 //! process up again, so a file outlives its process but then only fails.  A
@@ -102,11 +109,11 @@ const DESCRIPTOR_MAX: usize = 3 + 3 + 2 + 21 + " ( )".len() + 16 + 11 + 3 + 6 + 
 /// The bits of a qid path below the pid, which hold the [`File`].
 const FILE_BITS: u32 = 5;
 
-/// The name of the file of the crashes, in the root.
-const CRASH_NAME: &str = "crash";
+/// The files that only the root has, and their names.
+const ROOT_FILES: [(File, &str); 2] = [(File::Crash, "crash"), (File::Broken, "broken")];
 
-/// What there is for each process, by the low bits of its qid path, and the file of the
-/// crashes, which only the root has.
+/// What there is for each process, by the low bits of its qid path, and the
+/// [`ROOT_FILES`].
 #[derive(Clone, Copy, PartialEq)]
 enum File {
     Dir = 0,
@@ -122,16 +129,22 @@ enum File {
     Descriptors = 10,
     Text = 11,
     Crash = 12,
+    Broken = 13,
 }
 
 impl File {
     /// Whether the file opens to read, and whether to write.
     fn ways(self) -> (bool, bool) {
         match self {
-            File::Ctl | File::Crash => (true, true),
+            File::Ctl | File::Crash | File::Broken => (true, true),
             File::Note | File::NoteGroup => (false, true),
             _ => (true, false),
         }
+    }
+
+    /// The name of one that only the root has.
+    fn root_name(self) -> Option<&'static str> {
+        ROOT_FILES.iter().find(|(file, _)| *file == self).map(|(_, name)| *name)
     }
 }
 
@@ -150,7 +163,10 @@ const FILES: [(File, &str); 11] = [
     (File::Text, "text"),
 ];
 
-const _: () = assert!(FILES.len() + 1 < 1 << FILE_BITS, "a qid path has no room for another file");
+const _: () = assert!(
+    FILES.len() + ROOT_FILES.len() < 1 << FILE_BITS,
+    "a qid path has no room for another file"
+);
 
 /// The qid of `file` of the process `pid`.
 fn qid_of(pid: Pid, file: File) -> Qid {
@@ -169,9 +185,8 @@ fn file_at(qid: Qid) -> (Pid, File) {
     let path = qid.path;
     let file = match path & ((1 << FILE_BITS) - 1) {
         0 => File::Dir,
-        number if number == File::Crash as u64 => File::Crash,
         number => {
-            let found = FILES.iter().find(|(file, _)| *file as u64 == number);
+            let found = FILES.iter().chain(&ROOT_FILES).find(|(file, _)| *file as u64 == number);
             found.expect("file_at: no file has the number").0
         }
     };
@@ -182,11 +197,6 @@ fn file_at(qid: Qid) -> (Pid, File) {
 /// path no process has.
 pub fn root_qid() -> Qid {
     qid_of(0, File::Dir)
-}
-
-/// The qid of the file of the crashes.
-fn crash_qid() -> Qid {
-    qid_of(0, File::Crash)
 }
 
 /// Whether `chan` names the root.
@@ -224,6 +234,7 @@ fn state_name(state: State) -> &'static str {
         State::Running => "Running",
         State::Sleeping => "Sleeping",
         State::Stopped => "Stopped",
+        State::Broken => "Broken",
         State::Dead => "Dead",
         State::Zombie => "Zombie",
     }
@@ -257,6 +268,7 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
         Some(Reason::Note(note)) => {
             Text::format(format_args!("{pid} note {}\n", note.first_line()))
         }
+        Some(Reason::Broken(why)) => Text::format(format_args!("{pid} broken {why}\n")),
     })
 }
 
@@ -340,8 +352,9 @@ impl Dev for Processes {
 
     fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         if is_root(dir) {
-            if elem == CRASH_NAME.as_bytes() {
-                return Ok(crash_qid().into());
+            let is_it = |(_, name): &&(File, &str)| name.as_bytes() == elem;
+            if let Some((file, _)) = ROOT_FILES.iter().find(is_it) {
+                return Ok(qid_of(0, *file).into());
             }
             let pid = pid_of(elem).ok_or(ERR_NOENT)?;
             proc::info(pid)?;
@@ -359,8 +372,8 @@ impl Dev for Processes {
             return dev::record_of(dev::PROC, chan.qid(), name.map_err(|_| ERR_NOENT)?).encode(buf);
         }
         let (pid, file) = file_of(chan);
-        if file == File::Crash {
-            return dev::record_of(dev::PROC, chan.qid(), CRASH_NAME).encode(buf);
+        if let Some(name) = file.root_name() {
+            return dev::record_of(dev::PROC, chan.qid(), name).encode(buf);
         }
         proc::info(pid)?;
         let dir = dir_name(pid)?;
@@ -368,7 +381,7 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    /// Each file goes one way, but `ctl` and that of the crashes.
+    /// Each file goes one way, but `ctl` and those of the root.
     fn perm(&self, qid: Qid) -> u32 {
         match file_at(qid).1 {
             File::Dir => 0o555,
@@ -385,7 +398,7 @@ impl Dev for Processes {
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if !is_root(&chan) {
             let (pid, file) = file_of(&chan);
-            if file != File::Crash {
+            if file.root_name().is_none() {
                 proc::info(pid)?;
             }
             let (is_read, is_written) = file.ways();
@@ -403,13 +416,12 @@ impl Dev for Processes {
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         if is_root(chan) {
             let pids = proc::pids().into_iter().filter(|&pid| pid != 0);
-            let entries = core::iter::once(None).chain(pids.map(Some)).map(|pid| {
-                let name = |args| Text::<20>::format(args);
-                match pid {
-                    None => (crash_qid(), name(format_args!("{CRASH_NAME}")), 0),
-                    Some(pid) => (qid_of(pid, File::Dir), name(format_args!("{pid}")), 0),
-                }
-            });
+            type Number = Text<20>;
+            let files = ROOT_FILES
+                .iter()
+                .map(|&(file, text)| (0, file, Number::format(format_args!("{text}"))));
+            let dirs = pids.map(|pid| (pid, File::Dir, Number::format(format_args!("{pid}"))));
+            let entries = files.chain(dirs).map(|(pid, file, name)| (qid_of(pid, file), name, 0));
             return dev::read_records_with_len(dev::PROC, offset, buf, entries);
         }
         let (pid, file) = file_of(chan);
@@ -420,6 +432,10 @@ impl Dev for Processes {
                 dev::read_records(dev::PROC, offset, buf, &files)
             }
             File::Crash => read_crashes(offset, buf),
+            File::Broken => {
+                let limit = Text::<21>::format(format_args!("{}\n", proc::broken_limit()));
+                Ok(dev::read_at(limit.as_bytes(), offset, buf))
+            }
             File::Status => {
                 Ok(dev::read_at(status_line(&proc::info(pid)?).as_bytes(), offset, buf))
             }
@@ -451,6 +467,11 @@ impl Dev for Processes {
                 return Err(ERR_BADCTL);
             }
             crash::clear();
+            return Ok(buf.len());
+        }
+        if file == File::Broken {
+            let number = core::str::from_utf8(buf.trim_ascii()).ok().and_then(|n| n.parse().ok());
+            proc::set_broken_limit(number.ok_or(ERR_BADARG)?)?;
             return Ok(buf.len());
         }
         proc::info(pid)?;
@@ -631,17 +652,17 @@ mod tests {
     fn the_root_lists_the_live_processes() {
         let (_guard, _maker) = setup();
         let pids = [child("a"), child("dead"), kproc("kernel", |_| {}, 0)];
-        assert_eq!(listing(""), ["crash", "1", "2", "3", "4"]);
+        assert_eq!(listing(""), ["crash", "broken", "1", "2", "3", "4"]);
         end_for_test(pids[1]);
         assert!(with_table(|table| table.slot_of(pids[1]).is_some()));
-        assert_eq!(listing(""), ["crash", "1", "2", "4"]);
-        for pid in &listing("")[1..] {
+        assert_eq!(listing(""), ["crash", "broken", "1", "2", "4"]);
+        for pid in &listing("")[2..] {
             assert_eq!(listing(pid), FILES.map(|(_, name)| name));
         }
         for _ in 3..NPROC - 1 {
             child("filler");
         }
-        assert_eq!(listing("").len(), NPROC);
+        assert_eq!(listing("").len(), NPROC + 1);
     }
 
     /// The root reads in pieces, a whole record at a time and each once.
@@ -653,7 +674,10 @@ mod tests {
         }
         let root = open("", OREAD).expect("it opens");
         let mut buf = [0u8; 80];
-        for want in ["crash".to_string()].into_iter().chain((1..=12).map(|pid| pid.to_string())) {
+        for want in ["crash".to_string(), "broken".to_string()]
+            .into_iter()
+            .chain((1..=12).map(|pid| pid.to_string()))
+        {
             let n = root.read_next(&mut buf).expect("it reads");
             let stat = ninep::Stat::decode(&buf[..n]).expect("one record");
             assert_eq!(stat.name, want);
@@ -1093,6 +1117,25 @@ mod tests {
         assert_eq!(made(b"/proc/1/ctl"), None);
         assert_eq!(made(b"/proc/1/new"), Some(ERR_UNSUPPORTED));
         assert_eq!(made(b"/proc/2/ctl"), Some(ERR_GONE));
+    }
+
+    /// `broken` has the number of processes that are kept after a fault, and one that is kept says
+    /// so in its files.
+    #[test]
+    fn a_kept_process_shows_in_its_files() {
+        let (_guard, _maker) = setup();
+        let written = |bytes: &[u8]| dev::write(&*open("broken", OWRITE)?, 0, bytes);
+        assert_eq!(contents("broken"), Ok("0\n".into()));
+        assert_eq!((written(b" 8\n"), contents("broken")), (Ok(3), Ok("8\n".into())));
+        for wrong in ["9", "-1", " ", "x", "1 2"] {
+            assert_eq!(written(wrong.as_bytes()), Err(ERR_BADARG));
+        }
+        assert_eq!(contents("broken"), Ok("8\n".into()));
+        let pid = proc::tests::broken::keep_one();
+        assert_eq!(contents(&format!("{pid}/ctl")), Ok(format!("{pid} broken fault: test\n")));
+        assert_eq!(contents(&format!("{pid}/status")).expect("it reads")[28..39], *"Broken     ");
+        assert_eq!(contents(&format!("{pid}/fd")), Ok(String::new()));
+        assert_eq!((written(b"0"), contents(&format!("{pid}/ctl"))), (Ok(1), Err(ERR_GONE)));
     }
 
     /// Nothing under `/proc` can be removed, and the process lives on.

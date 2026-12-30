@@ -443,7 +443,7 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// the handle a call that makes a child of the running process builds the
 /// child's saved state from — and the result written back to x0, a write
 /// from EL0 to a page that is to be copied first is made again once
-/// [`port::arch::own_page`] has done that, with interrupts masked all the while, and any
+/// [`port::proc::own_page`] has done that, with interrupts masked unless memory is short, and any
 /// other synchronous exception from EL0 ends the process with a short
 /// reason.  An IRQ from EL0 that finds the process killed ends it after the
 /// preemption check, so a process killed while it was switched out there
@@ -491,7 +491,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             return;
         }
         let owned = if is_write_to_read_only(&frame.esr_el1) {
-            port::arch::own_page(frame.far_el1 as usize)
+            port::proc::own_page(frame.far_el1 as usize)
         } else {
             Owned::NotWritable
         };

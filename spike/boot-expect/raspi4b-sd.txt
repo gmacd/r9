@@ -126,6 +126,7 @@ crashes: ok
 stack: ok
 inspect: ok
 stops: ok
+broken: ok
 vectors: ok
 hello from bind
 unmount:  /bin: bad path

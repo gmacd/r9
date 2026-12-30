@@ -560,6 +560,18 @@ before a jump. The first run of a process still jumps, as it has no frame, and c
 
 Where we leave Plan 9 in the stops: a wait is over for a process asleep in a call too (decision 67); a `start` takes back a stop that has not come, and ends another's wait with `process not stopped`.
 
+## 75. A process that is kept after a fault has nothing that others wait for
+
+2026-12-30, M17-T7. The design had a Broken process close its files and sleep in the kernel until a `kill` wakes it, and a caller that is short of memory wait for its end. That end could need a file server, which may be the one
+that is short of memory. So:
+
+- It gives back at the fault all that it shares: its files, the file of its program too, and attached memory, which may be a device's or keep one open. Its own memory, its text and its registers stay. So `text` of a Broken process
+  says `process has no text`, and a crash doesn't keep a disk in use (S-73). `/proc/crash` has the program's path and edition, from which a debugger gets the names.
+- It never runs again. Whoever ends it frees it on the spot: the write of `kill` returns when its memory is back.
+- A shortage ends all of them, and the request is tried once more: a fork, an exec, `brk`, a page to be copied for a write, shared memory. The kernel heap isn't among these, as they hold almost nothing there.
+- 4 are kept, `/proc/broken` takes 0 to 8, and one of more than 64 MiB is not kept. During the kernel's own checks at boot the number is 0.
+- `ps` shows them as `Broken`, and they count as processes: `kill name` prints their line too. `broke` prints the lines for all of them.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),

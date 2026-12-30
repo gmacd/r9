@@ -150,7 +150,8 @@ pub(super) fn exec([path, len, argv, argc]: [u64; 4], frame: usize) -> u64 {
     if argc > MAX_ARGS as u64 {
         return failed(ERR_MANYARGS);
     }
-    let load = |shares| load_path(path, len, argv, argc as usize, shares);
+    let load =
+        |shares| crate::proc::with_room(|| load_path(path, len, argv, argc as usize, shares));
     let loaded = match load(true) {
         Err(ERR_CHANGED) => load(false),
         loaded => loaded,

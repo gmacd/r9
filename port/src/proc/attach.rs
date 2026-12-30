@@ -144,19 +144,29 @@ pub fn detach(addr: usize) -> crate::Result<()> {
     Ok(())
 }
 
+/// Run `f` with the process `pid`, under the table's lock.
+fn with_ending<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> R) -> R {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("attach: an ending process has no slot");
+        f(&mut table.procs[idx])
+    })
+}
+
 /// Unmap all shared memory from the process `pid`, which is ending and so runs its program
-/// no more, and the text of that program, and let go of them.
+/// no more, and let go of it.
 pub(super) fn detach_all(pid: Pid) {
-    let (attached, text, aspace) = with_table(|table| {
-        let idx = table.slot_of(pid).expect("detach_all: process has no slot");
-        let proc = &mut table.procs[idx];
-        (core::mem::take(&mut proc.attached), proc.text.take(), proc.aspace)
-    });
+    let (attached, aspace) =
+        with_ending(pid, |proc| (core::mem::take(&mut proc.attached), proc.aspace));
     if let Some(aspace) = aspace {
         unmap_all(attached, aspace);
-        if let Some(text) = text {
-            text.unmap(aspace);
-        }
+    }
+}
+
+/// Unmap the text of its program from the process `pid`, which is ending, and let go of it.
+pub(super) fn drop_text(pid: Pid) {
+    let (text, aspace) = with_ending(pid, |proc| (proc.text.take(), proc.aspace));
+    if let (Some(text), Some(aspace)) = (text, aspace) {
+        text.unmap(aspace);
     }
 }
 

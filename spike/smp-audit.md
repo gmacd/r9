@@ -185,6 +185,18 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - A Stopped process holds no lock and is in no call. But it keeps its files open, and whoever waits for its end or for an answer of it waits until it is started.
   A kill doesn't end the wait for an answer of a file server: `devmnt` then waits for the answer to its flush, as with any server that hangs. So a client of a stopped server, also a debugger that uses its files, goes on only after a `start` or a `kill` of the server.
 
+## Processes that are kept after a fault
+
+`proc/broken.rs` takes no lock but `procs`, and adds none to the order.
+
+- The process becomes Broken in one hold, with interrupts on before it and then `sched`. From then on nobody makes it Ready: it is on no queue, has no notes and sleeps on nothing.
+- **Who frees it.** Whoever changes Broken to Dead under `procs`, so it is one only: a `kill`, a new limit, a shortage, or the CPU of the next that faults. While its own CPU still has it (`cpu` set), that CPU's `leave` finds Dead and frees it. Else the one that made the change does,
+  with no lock held and interrupts as they were. It is off every CPU then, so nobody has its space loaded.
+- **The free unloads the space of the caller.** A process that does it loads its own again after; the scheduler has none.
+- **The parent** collects it only when no CPU has it, and is woken in `leave`, as at the end of any process. Then the slot has no parent. If it is ended first, it becomes a Zombie, and the parent is woken again.
+- **A shortage** frees outside `procs`, and waits, by yielding, for those that others are freeing. They need no lock that the caller may hold: only `texts`, `as_roots`, `page_alloc` and `procs`, all held shortly.
+- `own_page` at a fault in user mode has interrupts masked. They are enabled while the kept processes are freed, which can take long; no lock is held there.
+
 ## Two holds, where the second acts on what the first saw
 
 | Where | Why it is right |

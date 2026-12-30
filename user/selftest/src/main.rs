@@ -36,6 +36,7 @@
 
 extern crate alloc;
 
+mod broken;
 mod commands;
 mod cons;
 mod cost;
@@ -290,6 +291,7 @@ extern "C" fn main() {
             shares::check();
             inspect::stress();
             stops::stress();
+            broken::stress();
             return;
         }
         _ => {}
@@ -337,13 +339,14 @@ fn posts() -> Vec<String> {
 }
 
 /// What the checks leave behind, if it doesn't go in the time it is given: a process that
-/// is younger than this one, or a post that is not one of `posts`.  The shell's `halt`
+/// is younger than this one and not kept after a fault, or a post that is not one of `posts`.  The shell's `halt`
 /// would clear it away before the kernel looks for leaks.
 fn left_behind(posts: &[String]) -> Option<String> {
     let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
+    let is_left = |process: &libr9::Process| process.pid > own && process.state != "Broken";
     let find = || {
         let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-        let process = processes.into_iter().find(|process| process.pid > own);
+        let process = processes.into_iter().find(is_left);
         let process = process.map(|process| alloc::format!("{} {}", process.pid, process.name));
         let post = || self::posts().into_iter().find(|post| !posts.contains(post));
         process.or_else(|| post().map(|post| alloc::format!("/srv/{post}")))
@@ -392,6 +395,7 @@ fn check_all() {
     texts::check();
     inspect::check();
     stops::check();
+    broken::check();
     vectors::check();
     check_namespace();
     check_watchdog();

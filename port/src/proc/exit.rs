@@ -21,11 +21,27 @@ pub fn user_died(reason: DeathReason) -> ! {
 
 /// End the running process with `reason` as [`user_died`] does, for a fault in user mode whose
 /// trap frame the machine's handle `frame` names, and leave a [record](crash) of it.  Its
-/// parent finds the record once it has collected the process.
+/// parent finds the record once it has collected the process.  The process may be
+/// [kept](broken) with its memory.
 pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     splx(IntrStatus::Enabled);
     crash::record(reason, crate::arch::user_links(frame));
+    let pid = up().expect("user_faulted: no process to end");
+    attach::detach_all(pid);
+    give_up_files(pid);
+    if with_table(|table| broken::keep(table, pid, reason)) {
+        sched();
+        unreachable!("user_faulted: a broken process was scheduled again");
+    }
     user_died(reason)
+}
+
+/// Unmap what shared memory the process `pid`, which is ending, has, and its text, and then
+/// [close](give_up_files) its files, since a close may wait.
+pub(super) fn close_files(pid: Pid) {
+    attach::detach_all(pid);
+    attach::drop_text(pid);
+    give_up_files(pid);
 }
 
 /// Take the notes, the file-descriptor group, the file of the program, the current
@@ -40,10 +56,7 @@ pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
 /// release of its program's file, of its current directory or of a mount in the tree it
 /// serves finds the connection gone, where it would otherwise wait for an answer from the
 /// process that is making it.
-///
-/// What shared memory it has and its text go before all that, since a close may wait.
-pub(super) fn close_files(pid: Pid) {
-    attach::detach_all(pid);
+fn give_up_files(pid: Pid) {
     let (notes, files) = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");
         let proc = &mut table.procs[idx];
@@ -84,7 +97,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
 /// child that is [`Dead`](State::Dead) keeps its slot, because a scheduler still gives back
 /// what it had, and frees the slot then.  Called in the one hold of the table lock in which
 /// `pid` is marked dead.
-fn free_children(table: &mut Table, pid: Pid) {
+pub(super) fn free_children(table: &mut Table, pid: Pid) {
     for child in table.procs.iter_mut().filter(|proc| proc.parent == pid) {
         if child.state == State::Zombie {
             child.vacate();
@@ -98,20 +111,29 @@ fn free_children(table: &mut Table, pid: Pid) {
 /// [`note::before_user`] ends it.  A process in a system call runs the call to
 /// its end first, and one asleep in a call is woken when its sleep can be
 /// interrupted: the sleep fails, and the call with it.  A sleep that cannot be ends
-/// with its own wakeup.  One that is [`Stopped`](State::Stopped) goes on, to end.  Success means the process is marked, not that it will end as
+/// with its own wakeup.  One that is [`Stopped`](State::Stopped)
+/// goes on, to end, and one that is [kept after a fault](broken) is freed before this returns.
+/// Success means the process is marked, not that it will end as
 /// `killed`: one that exits or faults first ends with that reason.  Fails with
 /// [`ERR_GONE`] when no live process is `pid`, and with
 /// [`ERR_PERM`] for a kernel process, which never returns to user mode.
 pub fn kill(pid: Pid) -> crate::Result<()> {
-    with_table(|table| {
+    let ending = with_table(|table| {
         let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
         let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
         if table.procs[idx].aspace.is_none() {
             return Err(ERR_PERM);
         }
+        if table.procs[idx].state == State::Broken {
+            return Ok(broken::end(table, idx));
+        }
         mark_to_die(table, idx);
-        Ok(())
-    })
+        Ok(None)
+    })?;
+    if let Some(ending) = ending {
+        broken::free(ending);
+    }
+    Ok(())
 }
 
 /// Mark the process in the slot `idx` to die, and end its sleep or its stop.
@@ -146,7 +168,8 @@ pub fn check_interrupted() -> crate::Result<()> {
 /// zombie after the hold finds the sleeper and wakes it.  A caller that must
 /// not stay asleep fails with [`ERR_INTERRUPTED`] instead of sleeping, having
 /// collected nobody.  A child that is a zombie before the call is collected at
-/// once.  A pid that is not a child of the caller is never collected, so
+/// once, and so is one that is [kept after a fault](broken), which stays without a parent.  A
+/// pid that is not a child of the caller is never collected, so
 /// waiting for it waits while the caller has any other child.  Panics when
 /// called with no process running.
 pub fn wait(pid: Pid) -> crate::Result<(Pid, DeathReason)> {
@@ -210,17 +233,27 @@ fn has_child(table: &Table, pid: Pid) -> bool {
     table.procs.iter().any(|proc| proc.parent == pid)
 }
 
-/// Free the slot of a zombie child of the process `me` that matches `pid`, add its times to those
+/// Free the slot of a child of the process `me` that has ended and matches `pid`, or leave it
+/// there without a parent when it is [kept](broken), add its times to those
 /// of the children of `me`, and return what is told of it, or `None` when no such child is in the
 /// table: `pid` 0 matches any child.
 /// Called in one hold of the table lock.
 pub(super) fn collect_zombie(table: &mut Table, me: Pid, pid: Pid) -> Option<Ended> {
     let is_it = |proc: &&mut Proc| {
-        proc.parent == me && proc.state == State::Zombie && (pid == 0 || proc.pid == pid)
+        let has_ended = match proc.state {
+            State::Zombie => true,
+            State::Broken => proc.cpu.is_none(),
+            _ => false,
+        };
+        has_ended && proc.parent == me && (pid == 0 || proc.pid == pid)
     };
     let child = table.procs.iter_mut().find(is_it)?;
     let ended = Ended { pid: child.pid, reason: child.reason, spent: child.times.total() };
-    child.vacate();
+    if child.state == State::Zombie {
+        child.vacate();
+    } else {
+        child.parent = 0;
+    }
     if let Some(parent) = table.slot_of(me) {
         table.procs[parent].times.add_child(ended.spent);
     }

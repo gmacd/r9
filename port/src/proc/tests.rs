@@ -4,6 +4,7 @@ use super::*;
 use crate::mach::MAX_CPUS;
 use core::sync::atomic::AtomicUsize;
 
+pub(crate) mod broken;
 pub(crate) mod load;
 mod smp;
 mod text;

@@ -338,6 +338,7 @@ const INIT_OK: &str = "init: halt";
 fn boot_init(dtb_va: usize) {
     let start_used = pagealloc::usage_bytes().0;
     let start_heap = allocator::used_bytes();
+    port::proc::set_broken_limit(port::proc::BROKEN_DEFAULT).expect("it is a limit");
     let pid = {
         // SAFETY: `main9` read the DTB there, and its pages are never given out.
         let dt = unsafe { DeviceTree::from_usize(dtb_va).unwrap() };

@@ -13,7 +13,8 @@
 //! A stop does not end a sleep, so that a debugger changes nothing that it looks at.  The process
 //! stops when its call is done.  But one that is asleep when a stop was asked for is as *still* as
 //! one that has stopped, since it runs no instruction of its program before it stops, so a wait
-//! for a stop is over then too.  A process is still only once no CPU has it.
+//! for a stop is over then too.  A process is still only once no CPU has it.  One that is kept
+//! [after a fault](super::broken) is still for good, and is not to be started.
 //!
 //! One process at a time waits for another, whose slot has its pid.  What becomes of the wait is
 //! put into the slot of the one that waits, in the hold of the table lock in which it happens: the
@@ -80,6 +81,8 @@ pub enum Reason {
     Asked,
     Exec,
     Note(Note),
+    /// A fault ended it, and it is kept.
+    Broken(DeathReason),
 }
 
 /// Whether the running process `proc`, on its way to user mode with a frame, stops now.  If so it
@@ -104,7 +107,7 @@ pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
 /// Whether `proc` runs no instruction of its program until it is started, and no CPU has it.
 fn is_still(proc: &Proc) -> bool {
     let is_out = match proc.state {
-        State::Stopped => true,
+        State::Stopped | State::Broken => true,
         State::Sleeping => proc.stops.is_asked,
         _ => false,
     };
@@ -174,7 +177,7 @@ pub fn set_hang(pid: Pid, hangs: bool) -> crate::Result<()> {
 pub fn stop(pid: Pid) -> crate::Result<()> {
     wait_after(pid, |table, idx| {
         let proc = &mut table.procs[idx];
-        proc.stops.is_asked = proc.state != State::Stopped;
+        proc.stops.is_asked = !matches!(proc.state, State::Stopped | State::Broken);
         Ok(())
     })
 }
@@ -235,6 +238,9 @@ fn wait_after(
 /// Why the live process `pid` is stopped or will be, or `None` when it is not.
 pub fn stop_reason(pid: Pid) -> crate::Result<Option<Reason>> {
     info::with_live(pid, |proc| {
+        if proc.state == State::Broken {
+            return Ok(Some(Reason::Broken(proc.reason)));
+        }
         if proc.state != State::Stopped {
             return Ok(proc.stops.is_asked.then_some(Reason::Pending));
         }
@@ -310,7 +316,7 @@ mod tests {
 
     fn reason(pid: Pid) -> Option<Why> {
         stop_reason(pid).expect("it lives").map(|reason| match reason {
-            Reason::Pending => panic!("it has not stopped"),
+            Reason::Pending | Reason::Broken(_) => panic!("it has not stopped"),
             Reason::Asked => Why::Asked,
             Reason::Exec => Why::Exec,
             Reason::Note(_) => Why::Note,

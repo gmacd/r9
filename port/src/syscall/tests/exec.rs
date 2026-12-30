@@ -128,8 +128,11 @@ fn a_failed_exec_returns_to_the_caller() {
             serve(conn, file[..at].to_vec(), usize::MAX);
             refused(ERR_CUT_SHORT);
         }
-        serve(conn, file, usize::MAX);
+        serve(conn, file.clone(), usize::MAX);
         with_free_pages(9, || refused("load: out of memory for pages"));
+        crate::proc::tests::broken::keep_one();
+        serve(conn, file, usize::MAX);
+        with_free_pages(9, || assert!(exec_call(page, b"/bin/f1", &[b"f1"]).is_ok()));
     });
     let failures = without_each_allocation(|page, conn| {
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);

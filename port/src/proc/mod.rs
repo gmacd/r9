@@ -54,7 +54,8 @@
 //! from the parent's saved register state with the call's return value
 //! zeroed.  An exception from user mode that is not an interrupt ends the
 //! process with a short [`DeathReason`] the machine formats from the trap
-//! frame, and leaves a record in [`crash`].
+//! frame, and leaves a record in [`crash`].  A few such processes are kept with their memory
+//! for a debugger, as [`broken`] says.
 //!
 //! Every process records the pid of its maker, its parent, and a process
 //! that dies leaves its slot in the table as a zombie holding its reason
@@ -97,6 +98,7 @@ use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 
 mod attach;
+mod broken;
 pub mod crash;
 mod exec;
 mod exit;
@@ -110,6 +112,7 @@ pub mod text;
 mod times;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
+pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
 pub use exec::{
     ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
 };
@@ -258,6 +261,9 @@ pub enum State {
     /// Kept out of its program for a debugger, as [`stop`](mod@stop) says, until it is started or
     /// killed.
     Stopped,
+    /// Ended by a fault, with a reason in its slot, and kept with its memory for a debugger, as
+    /// [`broken`] says.  It never runs again.
+    Broken,
     /// Ended, with a reason in its slot.  The scheduler frees its stack and address space
     /// after switching away from it, never while running on it, and then frees the slot, or
     /// makes it a [`Zombie`](State::Zombie) when the process has a parent.
@@ -324,6 +330,8 @@ pub(crate) struct Proc {
     /// Set by [`kill`] on a process marked to die at its next return to
     /// user mode, where [`note::before_user`] checks the mark.
     dying: bool,
+    /// Its number among those that have become [`Broken`](State::Broken), from 1 on, or 0.
+    broken_number: usize,
     /// What debuggers want of it, and what it waits for as one.
     stops: stop::Stops,
     /// What a user process has for notes, until it ends.  A kernel process has none.
@@ -423,6 +431,7 @@ impl Proc {
             made_at: 0,
             user_state: None,
             dying: false,
+            broken_number: 0,
             stops: stop::Stops::NONE,
             notes: None,
             note_group: 0,
@@ -461,7 +470,7 @@ impl Proc {
         self.dying || self.notes.as_ref().is_some_and(|notes| notes.is_fatal())
     }
 
-    /// Whether the slot holds a process that has not ended.
+    /// Whether the slot holds a process that has not ended, or one that is kept after a fault.
     fn is_live(&self) -> bool {
         !matches!(self.state, State::Free | State::Dead | State::Zombie)
     }
@@ -478,6 +487,7 @@ impl Proc {
         self.parent = 0;
         self.reason = DeathReason::new();
         self.has_registers = false;
+        self.broken_number = 0;
         self.stops = stop::Stops::NONE;
         self.state = State::Free;
     }
@@ -517,6 +527,11 @@ pub(crate) struct Table {
     /// Whether each CPU found the run queue empty when it last looked, and has not been called
     /// since.  One that does not run the scheduler is never marked.
     is_idle: [bool; MAX_CPUS],
+    /// How many [`Broken`](State::Broken) processes are kept at most: none until
+    /// [`set_broken_limit`] says so.
+    broken_limit: usize,
+    /// The number of the next.
+    next_broken: usize,
 }
 
 impl Table {
@@ -527,6 +542,8 @@ impl Table {
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
             is_idle: [false; MAX_CPUS],
+            broken_limit: 0,
+            next_broken: 1,
         }
     }
 

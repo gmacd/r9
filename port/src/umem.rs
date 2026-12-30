@@ -14,7 +14,7 @@
 //! The kernel does not wait for the fault: it has each page of the range be the process's
 //! own before it writes the first byte.
 
-use crate::arch::{Owned, own_page};
+use crate::arch::Owned;
 use crate::dev::{ERR_BADADDR, ERR_NOMEM};
 use crate::mem::PAGE_SIZE_4K;
 use crate::proc;
@@ -73,7 +73,7 @@ pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
     check_current(user_addr, len, true).map_err(|_| ERR_BADADDR)?;
     let first = user_addr - user_addr % PAGE_SIZE_4K;
     for page in (first..user_addr + len).step_by(PAGE_SIZE_4K).filter(|_| len > 0) {
-        match own_page(page) {
+        match proc::own_page(page) {
             Owned::Yes => {}
             Owned::NotWritable => return Err(ERR_BADADDR),
             Owned::NoMemory => return Err(ERR_NOMEM),

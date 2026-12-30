@@ -293,7 +293,7 @@ of the context that the note interrupted, which the kernel keeps. Both chains to
 | `fd` | the current directory, then Plan 9's line for each descriptor | |
 | `text` | the file that was executed, opened to read | |
 | `syscall` | the call the process is in or was stopped at, as text | |
-| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `fault: ...` | the messages below |
+| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `broken <why>` | the messages below |
 | `/proc/crash` (in the root) | the last 8 crashes | `clear` |
 | `/proc/broken` (in the root) | how many Broken processes are kept at most | a number, 0 to 8 |
 
@@ -382,10 +382,11 @@ What that leaves open, settled for T6:
   thing to look at, so `stop` and `waitstop` also return when the process is asleep with the mark set. Such a process is *still*: it runs
   no instruction of its own before it stops. Here we leave Plan 9, where they wait until the call ends. Plan 9 allows reads in any state and so doesn't need this; our reads need
   a process that is still.
-- **Broken**: after a fault, the process closes its files, gives its status to its parent, and then sleeps in the kernel with its memory, text and
-  registers kept. Only a fault leaves one, never a kill or a note. Only `kill` wakes it, and it ends by the usual way. Its pid stays in `/proc`, and `fd` is empty. When there are too many, the oldest is
-  killed. **When there is no page or no process slot left, all are killed**, and a request that may sleep waits for their end and is tried once more; one that may not fails as today. `stop` and `waitstop` return at once for it, notes to it are refused, and its children are those of a
-  process that has ended. The parent's `await` takes the status without freeing the slot.
+- **Broken**: after a fault, the process closes its files, gives its status to its parent, and stays with its memory, text and
+  registers. Only a fault leaves one, never a kill or a note. Its pid stays in `/proc`, and `fd` is empty. When there are too many, the oldest is
+  ended. **When there is no page or no process slot left, all are ended**, and the request is tried once more. `stop` and `waitstop` return at once for it, notes to it are refused, and its children are those of a
+  process that has ended. The parent's `await` takes the status without freeing the slot. **As built** (T7, decision 75): it never runs again, and whoever ends it frees it at once. It also closes the file of its program and lets go of attached memory, so
+  `text` fails and its end waits for nobody. The read of `ctl` gives `broken` and the reason.
 
 ### Locks, when the process is on another CPU
 
