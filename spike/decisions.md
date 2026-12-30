@@ -603,7 +603,10 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - `nologin` on the user's card for now. Passwords are in M20, and only the host's owner sets them.
 - One's own processes may read each other's memory, unless a program closes itself with `private`.
 - The cards that exist are changed once by hand by the user, after a copy. Nobody writes to a card before T9 is ready and that step is written.
-- Argon2id from the crate `argon2`, in `login` and `passwd` only. Before it goes in the user is shown its version, licence, size and what it brings with it.
+- Argon2id from the crate `argon2`, in `login` and `passwd` only. The user has seen the facts and agreed to 0.6.0, pinned to exact versions, when T9 comes. First the RFC's vectors are run on our targets, and the time for one password
+  is measured on the Pi.
+  - It is MIT or Apache-2.0, and so are the 10 crates that it brings: base64ct, blake2, block-buffer, cmov, crypto-common, ctutils, digest, hybrid-array, typenum, and cpufeatures, which is for x86-64 only.
+  - Without its default features it builds without std and without an allocator for all three architectures. It takes about 32 KB in a program on aarch64.
 
 ## 85. The plumber (M21), decided by the user
 
