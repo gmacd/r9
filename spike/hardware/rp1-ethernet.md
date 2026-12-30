@@ -93,7 +93,7 @@ In `eth_cfg` [rp1 7.1]:
   nor `eth_cfg`, in either tree, and still uses the MAC, also after a reset of the PCIe link. So on every start that Linux knows, the
   MAC is out of reset [ours].
 - By default RP1 hides the MAC's bus errors [rp1 table 134]. So a wrong offset reads as some value and doesn't fault. **Check the
-  identity at 0x0fc before believing anything else**: all zeros, all ones, or a kind below 2 mean that this isn't a MAC that answers.
+  identity at 0x0fc before believing anything else**: all zeros, all ones, or a kind below 2 mean that this isn't a MAC that answers as expected.
 
 If r9 finds one of the two clocks off, it should print that and go on. Turning a clock on is not needed for the stop as far as is
 known, and refusing would leave a receiver on. The check for a pending SError that `usb.rs` makes belongs after the first read of
@@ -104,7 +104,10 @@ known, and refusing would leave a receiver on. The check for a pending SError th
 Before RP1 becomes a bus master, on every boot, whether or not there are USB controllers:
 
 1. Find the node and map the MAC. Print the two clocks and `eth_cfg`'s control, status and clock generator.
-2. Read 0x0fc and check it. If it is wrong, treat the MAC as one that can't be stopped (step 9).
+2. Read 0x0fc and check it. If it is all zeros or all ones, no MAC answers: say so, write nothing, and leave out steps 3 to 9 [ours].
+   Such a block is most likely in reset or without its bus clock, and then has no DMA, or the access itself failed. `keep_from_memory` would
+   take USB away for nothing, above all on a start from the SD card, where the firmware may not have used the MAC. With any other unknown
+   identity something does answer, and the offsets may be wrong: treat the MAC as one that can't be stopped (step 9).
 3. Read and print what the firmware left, **before anything is written**, as later steps destroy it: 0x000, 0x004, 0x010, 0x014,
    0x018, 0x01c, 0x020, 0x030, 0x054, 0x280, 0x294, 0x4c8, 0x4d4, and the pointers of the queues that 0x294 names. Read 0x024 last,
    as reading may clear it.
@@ -115,7 +118,7 @@ Before RP1 becomes a bus master, on every boot, whether or not there are USB con
    clear, 0x014 has bit 3 clear, and the receive pointer is the same twice.
 8. Clear what is pending: all ones to 0x014 and 0x020; read each queue's interrupt status and, if bit 23 of 0x280 is 0, write all ones
    to it. Read any register of the MAC, to push the writes.
-9. If a check fails, call `keep_from_memory`, as for a USB controller that can't be stopped, and say why.
+9. If a check of step 7 fails, or step 2 found an unknown identity that is neither all zeros nor all ones [ours], call `keep_from_memory`, as for a USB controller that can't be stopped, and say why.
 
 Then RP1 may become a bus master. Leave the PHY, MDIO, the clocks and `eth_cfg` as they are.
 
