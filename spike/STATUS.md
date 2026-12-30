@@ -14,7 +14,7 @@ Updated: 2026-12-30
 | M14, Doom | done |
 | M15, the SD card image | all code is merged, T4 (loss of power) too. Writing to the card was only tried in QEMU; T5, its speed, needs the board |
 | M16, Bluetooth | an outline. It needs the board from its first step |
-| M17, debugging | in work. Merged: T1 to T7, T11 and T12. T8 and T9, writes and the debugger `db`, are reviewed on `spike/m17-t9-step` and wait for their stress. Left: T10 (`ratrace`), T13 (lines in stacks) |
+| M17, debugging | in work. Merged: T1 to T7, T11 and T12. T8 and T9, writes and the debugger `db`, are reviewed on `spike/m17-t9-step` and wait for their stress. T10, `ratrace`, is in review. T13, file and line in stacks for calls only, was agreed by Graham on 2026-12-30 |
 | M18, shared memory | planned and decided; after M17 |
 | M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar`, `dircp` and `time` with user and system times too. `bc`, `fmt`, `file` and `ns` are reviewed and come next |
 | M20, users; M21, the plumber | outlines; after M18 |
@@ -24,6 +24,8 @@ Updated: 2026-12-30
 
 - The board: the desktop, `acme`, writing to the card, sound after a restart from Raspberry Pi OS (S-65), and the
   Ethernet after a network boot (S-69). One list for one sitting is `checkpoints/next-board-session.md`, ready to be used.
+- M20, users: the eight decisions of `reference/users.md` section 9 (branch `spike/m20-users`). The user is called `r9`; the rest is open.
+- M21, the plumber: the decisions of `reference/plumber.md` section 9 (branch `spike/m21-plumber`).
 - A choice: whether a window goes when its program has ended and one with `&` goes on (S-67).
 - A choice, once it is timed on the board: records of calls in all functions, or only in those that call others (decision 67).
 
