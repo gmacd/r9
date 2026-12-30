@@ -1,6 +1,7 @@
 //! Plan 9's `time`: `time command [arg ...]` runs the command, and then prints on descriptor 2 how many seconds it
-//! took, as in `1.50r`, with the start of the command line, and its status if that isn't empty.  This is also the status
-//! of `time`.  The user and system times, which Plan 9 prints first, aren't known.
+//! ran itself, the kernel ran for it, and went by, as in `0.01u 0.02s 1.50r`, with the start of the command line, and its
+//! status if that isn't empty.  This is also the status of `time`.  The first two are also those of the children
+//! that the command waited for.
 //!
 //! A command whose name has no `/` is in `/bin`.  An interrupt ends it, and its time is printed then.
 
@@ -22,7 +23,6 @@ const WORDS: usize = 5;
 extern "C" fn main() {
     let args: Vec<&str> = libr9::args().skip(1).collect();
     let Some((&command, rest)) = args.split_first() else { libr9::usage("time command [arg ...]") };
-    let start = libr9::nsec();
     let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
         Ok(Forked::Child) => {
             if command.contains('/') {
@@ -37,8 +37,9 @@ extern "C" fn main() {
     };
     let _ = libr9::on_note(|note| note == "interrupt");
     let ended = wait(pid);
-    let hundredths = (libr9::nsec() - start) / 10_000_000;
-    let mut line = format!("{}.{:02}r \t", hundredths / 100, hundredths % 100);
+    let seconds = |ms: u64| format!("{}.{:02}", ms / 1000, ms % 1000 / 10);
+    let (user, system, real) = (seconds(ended.user), seconds(ended.system), seconds(ended.real));
+    let mut line = format!("{user}u {system}s {real}r \t");
     for word in args.iter().take(WORDS) {
         line.extend([" ", word]);
     }

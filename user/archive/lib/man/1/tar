@@ -1,0 +1,123 @@
+.TH TAR 1
+.SH NAME
+tar, dircp \- put trees of files into an archive, or copy them
+.SH SYNOPSIS
+.B tar
+.I letters
+[
+.I value ...
+] [
+.I file ...
+]
+.PP
+.B dircp
+.I from to
+.SH DESCRIPTION
+.I Tar
+writes files into an archive, prints what is in one, or makes the files that are in one.
+Other systems have the same archives.
+One of these letters says what to do:
+.TP
+.B c
+Write a new archive of the files, and of all that is in those that are directories.
+.TP
+.B r
+Write them at the end of an archive that is there.
+.TP
+.B t
+Print the names of the files in an archive.
+.TP
+.B x
+Make the files that are in an archive, in the current directory.
+One that is there is written anew.
+.PP
+With
+.B t
+and
+.B x
+the operands are the files, or directories with all that is in them, to print or to make, which
+are all without operands.
+.PP
+These can be with it, in one word.
+The values of
+.BR f ,
+.B u
+and
+.B g
+come after that, in the order of the letters.
+.TP
+.B f
+The archive, which is the standard input or output without it.
+Also
+.L -
+is the name of a file here.
+.TP
+.B v
+Print the names of the files that are written or made on descriptor 2, or with
+.B t
+the mode, the size and the time before the name.
+.TP
+.B T
+Set the time and the mode, and if it can be the group and the owner, of what is made.
+.B m
+doesn't, as without a letter.
+.TP
+.B k
+Leave files alone that are there.
+.TP
+.B R
+Make files where their names say, also outside the current directory.
+.TP
+.B i
+Go on after an error of reading, with zeros for what is missing.
+Without it such an error ends the reading of an archive, and a file that is written has zeros from
+there on.
+Zeros where a header should be end the archive, unless
+.B s
+is given too and there was damage before.
+.TP
+.B s
+Go on after damage in the archive, with the next file that is found.
+.TP
+.B u g
+The numbers of the owner and the group for other systems, which are 0 otherwise.
+.TP
+.B P
+Write the oldest format, which has no names of owners, and names of at most 100 bytes.
+.B p
+is the usual one.
+.PP
+.I Dircp
+copies all that is in one directory to another that is there, with the times and the modes.
+.SH EXAMPLES
+.TP
+.L "tar cf /n/disk/home.tar lib src"
+.TP
+.L "tar tvf home.tar"
+.TP
+.L "tar xTf home.tar src"
+Get one directory back.
+.SH SEE ALSO
+.IR cp (1),
+.IR du (1)
+.SH DIAGNOSTICS
+What can't be read or made is told of, and the others get their turn.
+The status is then the last such error.
+.PP
+Without
+.B R
+a name that has
+.L ..
+in it is left out.
+.SH BUGS
+Links, pipes and devices in an archive can't be made.
+.PP
+Files with holes, as GNU's
+.B tar -S
+writes them, are not made, and those in its own format can end the reading as damage.
+.PP
+There is no program for compressed archives, so
+.B z
+only says that.
+.PP
+That a file is append only, or for one user at a time, isn't in an archive.

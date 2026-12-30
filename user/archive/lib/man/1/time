@@ -9,10 +9,12 @@ time \- say how long a command takes
 ]
 .SH DESCRIPTION
 .I Time
-runs the command, and then prints on descriptor 2 how many seconds it took, as in
-.LR 1.50r ,
+runs the command, and then prints on descriptor 2 how many seconds it ran itself, the kernel ran
+for it, and went by, as in
+.LR "0.01u 0.02s 1.50r" ,
 the start of the command line, and its status if that isn't empty.
 It ends with the same status.
+The first two have in them the times of the processes that the command waited for.
 .SH EXAMPLES
 .TP
 .L "time rc -c 'ls | wc'"
@@ -20,6 +22,4 @@ It ends with the same status.
 .IR date (1),
 .IR ps (1)
 .SH BUGS
-The time that the processor worked isn't printed.
-.PP
 It can't run what is built into the shell.
