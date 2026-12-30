@@ -29,6 +29,7 @@ unsafe extern "C" {
     static text_pa: [u64; 0];
     static etext_pa: [u64; 0];
     static rodata_pa: [u64; 0];
+    #[cfg(not(test))]
     static names_pa: [u64; 0];
     static erodata_pa: [u64; 0];
     static data_pa: [u64; 0];
@@ -64,12 +65,14 @@ pub fn boot_code() -> VirtRange {
 }
 
 /// The addresses of the code.
+#[cfg(not(test))]
 pub fn text() -> VirtRange {
     let code = unsafe { text_pa.as_ptr().addr()..etext_pa.as_ptr().addr() };
     VirtRange::new(KZERO + code.start, KZERO + code.end)
 }
 
 /// The room for the names of the functions, at the start of which `cargo xtask dist` puts them.
+#[cfg(not(test))]
 pub fn names() -> &'static [u8] {
     let (start, end) = unsafe { (names_pa.as_ptr().addr(), erodata_pa.as_ptr().addr()) };
     let start = core::ptr::with_exposed_provenance(KZERO + start);
