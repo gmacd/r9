@@ -1,6 +1,6 @@
 # The plan for S-91, S-90 and S-92: files on the disk
 
-2026-12-30, on `spike/s91-speed` from 153195e. No code yet. What Plan 9's servers do is in `reference/disk-speed.md`.
+2026-12-30, on `spike/s91-speed` from 153195e. Step 1 is made; the others wait for the user's answer. What Plan 9's servers do is in `reference/disk-speed.md`.
 
 ## Where the time goes
 
@@ -42,7 +42,14 @@ A cache of blocks between the file system and the card, the least recently used 
 | save a new file | 0.14 s | 0.03 s | 0.2 s |
 | read | 1.4 MB/s | 5 to 6 MB/s | |
 
-This alone should reach both aims. A block whose write failed leaves the cache.
+This alone should reach both aims. A block is changed in the cache only once its write has succeeded; after one that failed it is dropped, and read from the card again.
+
+**When there is no memory for it**, the server takes half as much, then half of that, down to none. On virt with 256 MB, nearly all of it taken, a second server started with 128, 64, 32 and almost no blocks in turn, and each time files were read whole and written. With less memory than that the server's process can't be made at all, as before.
+
+**A program that writes to the partition past `diskfs`** would leave the cache wrong. For a disk it can't: `devsd` refuses to open a partition for writing while another program has it, or one that overlaps it, open for that. So `prep` can't change a partition in use, and `diskfs -f` and `cp` to it fail with "file in use". The cache makes nothing worse there. `cargo xtask mkfs` runs on the host, with the machine off. Two cases are left:
+
+- A file that isn't a partition, given to `diskfs` to serve, has no such guard. To write to it meanwhile was wrong before too, as a block of the bitmap is kept and a change could be half made. It is now wrong for reads as well. The manual says so.
+- A card that is changed for another while it is served. The new card has not been set up and should answer no request, so reads of what isn't in the cache and all writes should fail, as before. Files that are in the cache can still be read. This follows from the driver, which never sets a card up again; it has not been tried on the board.
 
 ## Step 2: a rename that takes the place of a file (S-92, S-90)
 
@@ -79,7 +86,7 @@ Proposed: `diskfs` writes it only if the one that is there is older than the las
 
 - The host tests of `lib/diskfs` cut the power between any two writes and in one. They run with the cache too, and get the replacement: old or new, whole, under its name, after each cut.
 - `spike/power-check.sh`, with more cuts than usual. It gets a program that looks for the file all the time, and never may miss it.
-- The counts above again, with the same script, which goes into the tree as a check of the number of requests. It counts and measures no time, so a busy host doesn't matter.
+- The counts above again, with the same script, which goes into the tree as `spike/reads-check.sh`. It counts and measures no time, so a busy host doesn't matter.
 - On the board `cardspeed` and `powertest`, when a card is in.
 
 Each step is merged by itself, the first one first. Decisions 120 (the cache), 121 (the rename), 122 (temporary files) and 123 (the access time) follow the answer.

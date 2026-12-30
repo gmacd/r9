@@ -693,3 +693,13 @@ as on the Pi, one waits for the turn under way and one of each other CPU, as bef
 Missed ticks count as one, and the next is always ahead of now. S-9 had them taken one after another, so that none was lost. But a tick whose handler takes longer than a period then
 never lets its CPU go on. The changed lock alone cures the standstill that was seen, so only unit tests cover this part. If what follows the handler takes as long as is left of the
 period, the next tick comes at once, but how much is left varies, so that doesn't last. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.
+
+## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
+
+2026-12-30, S-91. The server kept one block of the bitmap and read all else again for each message: 540 reads of the card to save 2.7 KB over a file, of ten different blocks. The cache
+stands between the file system and the disk (`diskfs::Cache`), so nothing in the file system changed. A write goes to the disk at once and is kept only when it has succeeded. The tests run the same
+changes with the cache and without, and the disk gets the same writes in the same order, up to one that fails and after it. So what a loss of power can leave is the same too.
+
+1 MB holds the largest programs nearly whole. 16 blocks would do for the saves, and 256 also keep a program that is started again. Without room for 256 the server takes half, and so on down to none.
+
+Not chosen: writes that are put off, as Plan 9's servers do, which lose what was said to be saved; and to read ahead, which is looked at again with the board's figures.
