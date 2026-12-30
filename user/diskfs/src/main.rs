@@ -27,10 +27,10 @@
 //! fails to write, or to read in the middle of a change, all changes are refused from then on,
 //! and files can still be read.
 //!
-//! The server keeps the blocks that it used last in memory, 1 MB of them, or as much of that
-//! as there is room for.  With none it is slow, and serves all the same.  Only one program at
-//! a time can have a partition open for writing, so nothing else changes what it keeps.
-//! Another file has no such guard, and must be left alone while it is served.
+//! The server keeps the blocks that it used last in memory, 1 MB of them, or less when that
+//! would take nearly all that is left.  With none it is slow, and serves all the same.
+//! Only one program at a time can have a partition open for writing, so nothing else changes
+//! what it keeps.  Another file has no such guard, and must be left alone while it is served.
 
 #![no_std]
 #![no_main]
@@ -46,6 +46,10 @@ use libr9::{Clock, Error, File, path};
 
 /// The blocks that are kept while the file system is checked.  More save little there.
 const CHECK_BLOCKS: usize = 16;
+
+/// The bytes of memory that the cache leaves to others, and to the server for the pages that it
+/// shares until it writes to them.
+const SPARE: usize = 512 * 1024;
 
 /// The error for a file that `-f` would wipe.
 const ERR_FORMATTED: &str = "has a file system already: -F replaces it";
@@ -182,15 +186,22 @@ fn check(file: &str, disk: &mut impl Device, is_repair: bool) -> Result<Aside, E
     }
 }
 
-/// Memory for `count` blocks, or for half as many, or half of that, down to none, when there
-/// is no room for more.
+/// Memory for `count` blocks, or for half as many, or half of that, down to none, so that
+/// [`SPARE`] bytes are left when it is taken.
 fn memory(mut count: usize) -> Vec<Block> {
     let mut blocks = Vec::new();
-    while count > 0 && blocks.try_reserve_exact(count).is_err() {
+    while count > 0 && !(has_room(count * BLOCK + SPARE) && blocks.try_reserve_exact(count).is_ok())
+    {
         count /= 2;
     }
     blocks.resize(count, [0; BLOCK]);
     blocks
+}
+
+/// Whether the machine has `len` bytes of memory, by taking them and giving them back.
+fn has_room(len: usize) -> bool {
+    let len = len.next_multiple_of(BLOCK) as isize;
+    libr9::sbrk(len).is_some() && libr9::sbrk(-len).is_some()
 }
 
 /// The blocks of a file.  When it is a partition of a disk, the disk may hold back what is

@@ -44,7 +44,7 @@ A cache of blocks between the file system and the card, the least recently used 
 
 This alone should reach both aims. A block is changed in the cache only once its write has succeeded; after one that failed it is dropped, and read from the card again.
 
-**When there is no memory for it**, the server takes half as much, then half of that, down to none. On virt with 256 MB, nearly all of it taken, a second server started with 128, 64, 32 and almost no blocks in turn, and each time files were read whole and written. With less memory than that the server's process can't be made at all, as before.
+**When there is little memory**, the server takes half as much, then half of that, down to none, and always leaves 512 KB. The spare is needed: a server that took the last pages died when it wrote to one that it shared with its parent. On virt with 256 MB and all but a chosen number of pages taken, the disk was served at each of the 20 sizes tried from 572 free pages up, and not at 570. Before the cache it was served from 572 up too.
 
 **A program that writes to the partition past `diskfs`** would leave the cache wrong. For a disk it can't: `devsd` refuses to open a partition for writing while another program has it, or one that overlaps it, open for that. So `prep` can't change a partition in use, and `diskfs -f` and `cp` to it fail with "file in use". The cache makes nothing worse there. `cargo xtask mkfs` runs on the host, with the machine off. Two cases are left:
 
@@ -121,7 +121,7 @@ At 25 MHz the bus itself ends at 12.3 MB/s. So 16 KB gets most of what larger re
 
 ## How it is checked
 
-- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run with the cache too, and get the replacement: old or new, whole, under its name, after each cut.
+- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run without the cache. In its place a test makes the same changes with it and without, up to a write that fails, and repairs what that leaves; the disk gets the same writes in the same order, so the cuts are the same. Step 2 adds the replacement: old or new, whole, under its name, after each cut.
 - `spike/power-check.sh`, with more cuts than usual. It gets a program that looks for the file all the time, and never may miss it.
 - The counts above again, with the same script, which goes into the tree as `spike/reads-check.sh`. It counts and measures no time, so a busy host doesn't matter.
 - On the board `cardspeed` and `powertest`, when a card is in.

@@ -68,6 +68,22 @@ fn what_was_used_last_is_kept() {
     assert_eq!(disk.dev.reads_left, 0);
 }
 
+/// A read that fails leaves nothing of what it had begun in the place of another block.
+#[test]
+fn a_failed_read_spoils_no_other_block() {
+    let mut disk = cached(Disk::new(20), 2);
+    let mut data = [0; BLOCK];
+    for at in [1, 2] {
+        disk.write(at, &[at as u8; BLOCK]).unwrap();
+    }
+    disk.dev.failing.insert(3);
+    assert_eq!(disk.read(3, &mut data), Err(ERR_DISK));
+    for at in [1, 2] {
+        disk.read(at, &mut data).unwrap();
+        assert!(data == [at as u8; BLOCK]);
+    }
+}
+
 /// What the device may have lost, or had before other memory was given, is read again.
 #[test]
 fn a_flush_that_fails_keeps_nothing() {
@@ -90,6 +106,7 @@ fn a_flush_that_fails_keeps_nothing() {
 
 /// The device has the same writes in the same order as without the memory, so a loss of power can
 /// leave nothing else, and each request has the same answer, up to a write that fails and after it.
+/// So does a repair of what that leaves.
 #[test]
 fn the_writes_are_the_same() {
     for seed in 1..=rounds("DISKFS_CACHE_WRITES", 40, 1) {
@@ -106,7 +123,19 @@ fn the_writes_are_the_same() {
         let (log, wanted) = (fs.dev.dev.log.as_ref(), plain.dev.log.as_ref());
         assert!(log.is_some_and(|log| log.len() > 200) && log == wanted, "seed {seed}");
         assert!(fs.dev.dev.is_like(&plain.dev));
+
+        let mut plain = plain.into_device();
+        plain.writes_left = usize::MAX;
+        let mut disk = cached(plain.clone(), blocks);
+        assert_eq!(repair_device(&mut disk), repair_device(&mut plain));
+        assert!(disk.dev.is_like(&plain) && disk.dev.log == plain.log);
     }
+}
+
+fn repair_device(dev: &mut impl Device) -> (Result<Summary, &'static str>, Vec<Finding>) {
+    let mut found = Vec::new();
+    let mut scratch = vec![0xff; scratch_len(dev).unwrap()];
+    (repair(dev, &mut scratch, |finding| found.push(finding)), found)
 }
 
 /// Make changes by chance to `fs`, and give what each says.

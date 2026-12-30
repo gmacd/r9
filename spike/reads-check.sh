@@ -64,7 +64,7 @@ qemu-system-aarch64 $args -drive "if=sd,format=raw,file=$dir/card" -display none
 pid=$!
 exec 3>"$dir/keys"
 await "init: starting rc"
-run "the first command" "sed 200q /rc/bin/powertest >/tmp/file" 60 12
+run "the first command" "sed 200q /rc/bin/powertest >/tmp/file" 60 16
 # Its 66 blocks, the pointers to them, and what leads to it.
 run "a program" "cat /n/disk/program >/tmp/copy" 72 6
 run "the same again" "cat /n/disk/program >/tmp/copy" 0 6

@@ -20,7 +20,7 @@ pub(super) struct Disk {
     pub(super) writes_left: usize,
     /// How many reads there may be: one more fails the test.
     pub(super) reads_left: u64,
-    /// The blocks that can't be read, and whether a flush fails.
+    /// The blocks that can't be read, but for a part that is wrong, and whether a flush fails.
     pub(super) failing: BTreeSet<u32>,
     pub(super) is_flush_failing: bool,
 }
@@ -72,6 +72,7 @@ impl Device for Disk {
         assert!(block < self.count, "read of block {block} of {}", self.count);
         self.reads_left = self.reads_left.checked_sub(1).expect("not so many reads");
         if self.failing.contains(&block) {
+            data[..SECTOR].fill(0xee);
             return Err(ERR_DISK);
         }
         match self.blocks.get(&block) {

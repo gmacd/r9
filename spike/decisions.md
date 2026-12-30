@@ -700,6 +700,6 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 stands between the file system and the disk (`diskfs::Cache`), so nothing in the file system changed. A write goes to the disk at once and is kept only when it has succeeded. The tests run the same
 changes with the cache and without, and the disk gets the same writes in the same order, up to one that fails and after it. So what a loss of power can leave is the same too.
 
-1 MB holds the largest programs nearly whole. 16 blocks would do for the saves, and 256 also keep a program that is started again. Without room for 256 the server takes half, and so on down to none.
+1 MB holds the largest programs nearly whole. 16 blocks would do for the saves, and 256 also keep a program that is started again. When 256 would leave less than 512 KB of the machine's memory the server takes half, and so on down to none.
 
 Not chosen: writes that are put off, as Plan 9's servers do, which lose what was said to be saved; and to read ahead, which is looked at again with the board's figures.
