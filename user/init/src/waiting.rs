@@ -166,7 +166,7 @@ fn group_of(pid: u64) -> Option<u64> {
 /// that isn't done.  Lines that a read of the list has no room for have their turn when others are
 /// gone.
 fn delete_windows(to: &File, init: u64) -> Result<(), Error> {
-    let posted = File::open(POSTED, libr9::ORDWR)?;
+    let posted = libr9::open_post(POSTED)?;
     libr9::path_mount(&posted, "/mnt", libr9::MREPL, None)?;
     drop(posted);
     let own = libr9::own_pid().ok().and_then(group_of);
@@ -216,7 +216,7 @@ fn delete_windows(to: &File, init: u64) -> Result<(), Error> {
 
 /// Have a window that shows `said`, and read it.
 fn read_window(said: &str, init: u64) -> Result<(), Error> {
-    let posted = File::open(POSTED, libr9::ORDWR)?;
+    let posted = libr9::open_post(POSTED)?;
     libr9::path_mount(&posted, "/mnt", libr9::MREPL, Some(WINDOW))?;
     let control = File::open("/mnt/consctl", libr9::OWRITE)?;
     control.write(format!("notegroup {}", libr9::own_pid()?).as_bytes())?;

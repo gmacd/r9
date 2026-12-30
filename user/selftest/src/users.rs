@@ -173,17 +173,25 @@ fn make_names() {
     expect(ctl.and_then(|ctl| ctl.write(b"size 4096")).is_ok(), "a segment is not one's own");
 }
 
-/// Have another user post a pipe that nobody answers at `path`, open to all.
-pub fn squat(path: &str) {
+/// Have another user post a pipe at `path`, open to all, that nobody answers for as long as what this
+/// gives is kept.
+pub fn squat(path: &str) -> File {
+    let (end, other_end) = File::pipe().unwrap_or_else(|err| libr9::fail("a pipe", err));
     in_child(OWN, || {
         let user = File::open("/dev/user", ORDWR).and_then(|user| user.write(b"ann"));
-        expect(user.is_ok() && post(path, libr9::DMMOUNT | 0o666).is_ok(), "nobody squats");
+        let perm = libr9::DMMOUNT | 0o666;
+        expect(user.is_ok() && post_end(&end, path, perm).is_ok(), "nobody squats");
     });
+    other_end
 }
 
-/// Post an end of a new pipe at `path`, which then can't be posted at another name.
+/// Post an end of a new pipe at `path`.
 fn post(path: &str, perm: u32) -> Result<(), Error> {
-    let (end, _other_end) = File::pipe()?;
+    post_end(&File::pipe()?.0, path, perm)
+}
+
+/// Post `end`, of a pipe, at `path`, which then can't be posted at another name.
+fn post_end(end: &File, path: &str, perm: u32) -> Result<(), Error> {
     let number = format!("{}", end.fd());
     File::create(path, OWRITE, perm)?.write(number.as_bytes())?;
     let again = File::create("/srv/again", OWRITE, 0o600)?.write(number.as_bytes());

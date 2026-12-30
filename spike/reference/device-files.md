@@ -96,7 +96,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 
 **At the console** a program run by `none` beside the owner's shell can read what is typed, have the console raw for as long as it lives, and take `^C`. That is accepted for now and is on `none`'s page: for what one doesn't trust there is a window. `none` and `login` claim `^C` for the new note group.
 
-**A false server.** Anybody can make `/srv/wsys` before the owner's window system does, and then has the keys of who mounts it. So `libr9` gets a function that opens a posted name only if it belongs to the one who asks or to the host. `window`, `menu` and `wsys` use it (T4).
+**A false server.** Anybody can make `/srv/wsys` before the owner's window system does, and then has the keys of who mounts it. So `libr9` gets a function that opens a posted name only if it belongs to the one who asks or to the host. `window`, `menu`, `wsys` and `init` use it (T4).
 
 **Kept for the host**, beside the list of 7.3: some of the 64 segments. Not kept: the 8 records of crashes and the processes that are kept after a fault, which others can push out.
 
@@ -111,7 +111,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 - T4: names in `/srv` and segments of `#g` belong to who made them. For `none` that is the note group too, so two programs that run as `none` don't open each other's. The host's owner may remove all, and opens them as the group does, or by the mode's last bits.
 - T4: a Chan is posted once.
 - T4: places that only the host's owner can take: 4 of the 32 names in `/srv`, 8 of the 64 segments, 4 of the 32 pipes, 2 of the 16 mounted connections, 6 of the 64 processes. The kernel's own processes count for the host's owner.
-- T4: `open_post` of `libr9` opens a server's name only if the host's owner or the user of the process made it, and never one of `none`. `window`, `menu` and `wsys` use it, and `wsys` of the host's owner takes away a `/srv/wsys` that another user made. `mount` doesn't, as its user names the server. `winmenu` and `textmenu` mount with it, but `wsys` runs them after its own post.
+- T4: `open_post` of `libr9` opens a server's name only if the host's owner or the user of the process made it, and never one of `none`. `window`, `menu`, `wsys` and `init` at a halt use it, and `wsys` of the host's owner takes away a `/srv/wsys` that another user made, and says whose it was. It does so with a name in `#g` too that it needs for a window. `mount` doesn't, as its user names the server. `winmenu` and `textmenu` mount with it, but `wsys` runs them after its own post.
 - Kept places are counted from the start of the table. So the owner has these places in all, not as many that are free, and where the owner's own entries fill the first ones a user gets none.
 - Who may open a posted name can post its Chan under a name of their own once the first name is gone, and `ns` then says that one. So a name that is open to others, as the disk's will be, must never be removed.
 - Names and segments outlive their makers. The end of a login must remove what isn't the host's: T9.

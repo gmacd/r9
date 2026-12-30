@@ -100,3 +100,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-104 | A test can take all of the machine's memory | done |
 | S-105 | A disk that fails to read can leave a wstat half done | open |
 | S-106 | An open `/proc/n/mem` doesn't keep the memory of its moment | done |
+| S-107 | A `mount` of a server that doesn't answer needs two `^C`, and stays asleep | open |
