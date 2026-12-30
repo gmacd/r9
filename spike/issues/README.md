@@ -78,3 +78,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | open, after M9-T18 |
 | S-69 | RP1's Ethernet may still receive into memory after a network boot | open, needs the board |
+| S-80 | `kill name \| rc` stops at the first process that has already ended | open |
