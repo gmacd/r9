@@ -13,7 +13,9 @@
 # text is wrapped anew and the programs that draw go on, a shell in a window does what is typed there, which it shows, ^C ends the
 # shell's command and not the shell, what is typed before a ^C and not read is dropped, the
 # label of the window is the name of the program that the shell waits for and then its own again
-# or the one that the program set, a window moves while a program prints without end in
+# or the one that the program set, a command that is selected in one window runs in another, by
+# Paste and Enter and by Send, the scroll bar goes to both ends, `text` has all the text of its
+# window, a program puts the mouse at a place in its window, a window moves while a program prints without end in
 # another, the text is there again after a program has drawn, `window` says at the machine's
 # shell that there is no such command, New shows it when there are too many windows, the console has
 # the keyboard again when the window system has ended, and `halt` in a window, beside others with
@@ -108,8 +110,8 @@ has_said() { grep -qaF "$1" "$dir/log"; }
 # row: the bar of the first e, and the tail of the last y, where it is if no key was lost.
 has_stray() {
     for y in $(seq 81 20 341); do
-        has_pixels 561,$y,$white 569,$y,$white 571,$y,$black \
-            561,$((y - 10)),$white 777,$((y - 5)),$white && return
+        has_pixels 571,$y,$white 579,$y,$white 581,$y,$black \
+            571,$((y - 10)),$white 787,$((y - 5)),$white && return
     done
     return 1
 }
@@ -191,8 +193,7 @@ shell "if(! test -d /mnt/2) echo no^' second window'" "no second window"
 shell "window -w -r 40 60 100 80 rc -c 'wsys -i winstart' >[2]/tmp/said; cat /tmp/said; if(! test -s /tmp/said) echo quiet^' in a window'" \
     "quiet in a window"
 
-# Scripts for the other buttons go here, in place of those of the machine, which has none for
-# the middle one.
+# Scripts for the other buttons go here, in place of those of the machine.
 own=/tmp/bin/rc
 shell "mkdir /tmp/bin && mkdir $own && echo scripts^' can come'" "scripts can come"
 put() { echo "echo '$2' >>$own/$1" >&4; }
@@ -276,7 +277,7 @@ press 900 300 901,301,$white 896,301,$white
 go 950 400
 wait_for "no outline" has_pixels 901,350,$outline 930,301,$outline 930,350,$background
 echo "mouse_button 0" >&3
-wait_for "no window where it was swept" has_pixels 915,310,$black 899,310,$current 930,275,$current
+wait_for "no window where it was swept" has_pixels 925,310,$black 899,310,$current 930,275,$current
 
 # Click in the first window and leave it at once, and see whether the menu is told of the press.
 # That is kept for a while only, so on a slow machine it takes more than one.  The script before
@@ -312,14 +313,14 @@ echo "mouse_button 0" >&3
 shell "while(~ \`{cat /mnt/1/wctl} 100) sleep 1; echo one^' was moved'" "one was moved"
 wait_for "a border does not move the window" has_pixels 116,300,$background 118,300,$frame
 
-go 850 650; click $middle
+go 300 300; click $middle
 shell "while(! test -s /tmp/died) sleep 1; echo menu^' has died'" "menu has died"
 go 200 200
 wait_for "the mouse is lost with a script that dies" is_current 1 dead
 
-# The menu on the right button, which the machine's own script makes from here on.  The windows
+# The menus, which the machine's own scripts make from here on.  The windows
 # there are: 1, at 118 120, one that was swept, and 2, hidden.
-shell "rm $own/winmenu; echo own^' menu'" "own menu"
+shell "rm $own/winmenu $own/textmenu; echo own^' menu'" "own menu"
 paper=e8ecf0 chosen=4080d0
 # Say where a menu of $1 items is whose middle is at $2, $3.
 place_menu() {
@@ -345,13 +346,14 @@ go_to_item() {
     go $((left + 90)) $((top + 30 * $1 - 20))
     wait_for "the item $1 is not under the mouse" has_menu "$1"
 }
-# Choose the item $1 of $2 with a press at $3, $4, and call its screenshot $5.  The mouse is moved
+# Choose the item $1 of $2 with a press of $button at $3, $4, and call its screenshot $5.  The mouse is moved
 # to the first one before, as a button that is held where the mouse lay chooses nothing.  Nor does
 # one that is let go too early for the menu on a busy machine, and then a click must.
+button=$right
 choose() {
     go "$3" "$4"
     place_menu "$2" "$3" "$4"
-    echo "mouse_button $right" >&3
+    echo "mouse_button $button" >&3
     is_there() { has_menu 0 || has_menu $((items / 2)) || has_menu $((items / 2 + 1)); }
     wait_for "no menu of $2 items for $5" is_there
     [ "$1" = 1 ] || go_to_item 1
@@ -366,7 +368,7 @@ choose() {
 }
 # Wait until no process of a menu is there, and print the word $1 for the wait.
 is_over() {
-    echo "ps | grep -e '(menu|winmenu)\$' >/dev/null || grep -e '/mnt/(sweep|pick|drag)' /proc/*/args >/dev/null >[2]/dev/null || echo $1^' is over'" >&4
+    echo "ps | grep -e '(menu|winmenu|textmenu)\$' >/dev/null || grep -e '/mnt/(sweep|pick|drag)' /proc/*/args >/dev/null >[2]/dev/null || echo $1^' is over'" >&4
     is_soon has_said "$1 is over"
 }
 wait_over() { wait_for "a menu leaves a process: $1" is_over "$1"; }
@@ -579,17 +581,17 @@ grey=404040
 shell "for(i in 1 2 3) echo -n dddddddddd >>/tmp/long; echo >>/tmp/long; echo long^' line'" "long line"
 wide="560 60 440 300"
 shell "window -r $wide rc -c 'cat /tmp/long; sleep 100000'; echo text^' runs'" "text runs"
-one_row="857,64,$white 577,84,$black 561,81,$white"
+one_row="867,64,$white 587,84,$black 571,81,$white"
 wait_for "the line is not in one row" has_pixels $one_row 1001,200,$current
 find_window lines
 pull 1001 200 761 200 758,300,$outline 759,100,$outline
-wait_for "the text is not wrapped anew" has_pixels 757,64,$white 567,84,$white 657,84,$white \
-    667,84,$black 561,101,$white 761,300,$current 880,250,$background
+wait_for "the text is not wrapped anew" has_pixels 757,64,$white 577,84,$white 677,84,$white \
+    687,84,$black 571,101,$white 761,300,$current 880,250,$background
 keep_shot narrow
-click_twice 660 45 299,30,$white 1,400,$current 1023,400,$current 1000,10,$current 500,760,$black
+click_twice 660 45 309,30,$white 1,400,$current 1023,400,$current 1000,10,$current 500,760,$black
 keep_shot whole
 await "grep '^2 26 1020 740 visible current' /mnt/*/wctl" whole
-click_twice 660 0 657,84,$white 761,300,$current 880,250,$background 1,400,$background
+click_twice 660 0 677,84,$white 761,300,$current 880,250,$background 1,400,$background
 await "grep '^560 60 200 300 visible current' /mnt/*/wctl" back
 shell "kill sleep | rc; echo text^' is over'" "text is over"
 wait_for "the window with the text stays" has_pixels 561,300,$background
@@ -628,13 +630,13 @@ shell "window -r $place -l shell; while(! grep '^560 60 .*current' /mnt/*/wctl >
 shell "for(w in /mnt/[0-9]*) if(grep '^560 60 ' \$w/wctl >/dev/null >[2]/dev/null) echo the^' shell has' \$w" \
     "the shell has /mnt/"
 number=$(tr -d '\r' <"$dir/log" | sed -n 's|.*the shell has /mnt/\([0-9]*\)$|\1|p')
-wait_for "the shell shows no prompt" has_pixels 581,61,$white 591,61,$black
+wait_for "the shell shows no prompt" has_pixels 591,61,$white 601,61,$black
 # The stem of the d, and the cursor after it.
 shows_text() {
     echo "sendkey ctrl-u 20" >&3
     sleep 0.05
     type_text pwd
-    is_soon has_pixels 607,64,$white 611,61,$white 621,61,$black
+    is_soon has_pixels 617,64,$white 621,61,$white 631,61,$black
 }
 wait_for "what is typed is not shown" shows_text
 enter_for_file "pwd >/tmp/typed" /tmp/typed '$home'
@@ -671,12 +673,108 @@ interrupt 100000 "the program that draws"
 # The prompt and the cursor, in the row where the text ends.
 has_prompt() {
     for y in $(seq 61 20 341); do
-        has_pixels 581,$y,$white 591,$y,$black 980,300,$black && return
+        has_pixels 591,$y,$white 601,$y,$black 980,300,$black && return
     done
     return 1
 }
 wait_for "the text is not there again" has_prompt
 enter_for_file "echo again >/tmp/again" /tmp/again again
+
+# A command that one window shows is copied there and run in the shell of the other.
+selected=305888 bar=404850 view=a8b0b8
+shell "echo 'echo copied >/tmp/copied' >/tmp/command; window -r 20 60 500 200 rc -c 'cat /tmp/command; sleep 100000'; echo command^' runs'" \
+    "command runs"
+wide="20 60 500 200"
+wait_for "the command is not shown" has_pixels 31,81,$white 22,70,$view 519,45,$current
+find_window command
+source=$(tr -d '\r' <"$dir/log" | sed -n 's|.*command is /mnt/\([0-9]*\)$|\1|p')
+# Two clicks beside the end of the line select it, without the prompt's cursor below.
+click_twice 450 70 30,61,$selected 268,61,$selected 271,61,$black
+button=$middle
+choose 2 5 300 200 snarf
+await "~ \`{cat \$win/snarf} copied" snarf
+wait_over snarf
+# Click in the shell's window until it is the current one, and type an Enter until the line ran.
+press_enter() { echo "sendkey ret 40" >&3; is_soon has_said "$1 came"; }
+go 800 200
+wait_for "the shell is not the current window" is_current $number shell
+choose 4 5 800 200 paste
+wait_over paste
+shell "if(! test -f /tmp/copied) echo nothing^' ran yet'" "nothing ran yet"
+watch_for paste "~ \`{cat /tmp/copied} copied"
+wait_for "what is pasted does not run" press_enter paste
+shell "rm /tmp/copied; echo copy^' is gone'" "copy is gone"
+choose 5 5 800 200 send
+await "~ \`{cat /tmp/copied} copied" send
+wait_over send
+
+# Shift and the right button are the middle one.
+is_shifted() {
+    go 600 660; click 1; sleep 0.5
+    echo "sendkey shift 4000" >&3; sleep 1
+    go 800 200; click $right
+    place_menu 5 800 200
+    is_soon has_menu 3
+}
+wait_for "Shift does not make the right button the middle one" is_shifted
+go 600 660; click 1
+wait_over shifted
+
+# Press at $1, $2 and move to $3, $4, until the pixels after those are there, and let go then.
+sweep_text() {
+    from="$1 $2" to="$3 $4"
+    shift 4
+    is_swept() {
+        echo "mouse_button 0" >&3
+        go $from; sleep 0.3
+        echo "mouse_button 1" >&3; sleep 0.3
+        go $to
+        is_soon has_pixels "$@"
+    }
+    wait_for "nothing is selected from $from to $to" is_swept "$@"
+    echo "mouse_button 0" >&3
+}
+go 450 230
+wait_for "the command is not the current window" is_current "$source" command
+sweep_text 81 70 124 72 80,61,$selected 118,61,$selected 121,61,$black 78,61,$black
+button=$middle
+choose 2 5 300 200 part
+await "~ \`{cat \$win/snarf} copi" part
+wait_over part
+shell "kill sleep | rc; echo command^' is over'" "command is over"
+
+# The scroll bar, and all the text of a window.
+shell "echo first >/tmp/many; for(i in 1 2 3 4 5 6 7 8 9) for(j in 1 2 3 4 5 6 7 8 9) echo line \$i \$j >>/tmp/many; window -r 20 60 500 200 rc -c 'cat /tmp/many; sleep 100000'; echo many^' lines'" \
+    "many lines"
+wait_for "the text does not end" has_pixels 22,62,$bar 22,258,$view 31,241,$white 519,45,$current
+find_window many
+shell "a=\`{cat \$win/text}; b=\`{cat /tmp/many}; if(~ \$\"a \$\"b) echo all^' the text'" "all the text"
+# Hold the button $1 in the bar at $2 until the pixels after that are there.
+hold_in_bar() {
+    held=$1
+    go 25 "$2"
+    shift 2
+    is_held() {
+        echo "mouse_button 0" >&3; sleep 0.3
+        echo "mouse_button $held" >&3
+        is_soon has_pixels "$@"
+    }
+    wait_for "the button $held in the scroll bar" is_held "$@"
+    echo "mouse_button 0" >&3
+}
+hold_in_bar 1 200 22,62,$view 22,258,$bar 31,241,$black
+keep_shot bar
+hold_in_bar $right 200 22,62,$bar 22,258,$view 31,241,$white
+hold_in_bar $middle 62 22,62,$view 22,258,$bar
+hold_in_bar $middle 255 22,62,$bar 22,258,$view
+
+# A program puts the mouse at a place in its window, from where it goes on.
+shell "echo m 300 100 >\$win/mouse; echo mouse^' is moved'" "mouse is moved"
+wait_for "the mouse is not where a program put it" has_pixels 320,160,$black 321,161,$white
+at_x=320 at_y=160
+go 420 210
+wait_for "the mouse does not go on from there" has_pixels 420,210,$black 421,211,$white
+shell "kill sleep | rc; echo many^' are over'" "many are over"
 shell "window nosuch" "window: nosuch: "
 shell "kill wsys | rc; while(ps | grep wsys >/dev/null) sleep 1; echo wsys^' is gone'" "wsys is gone"
 types() {
