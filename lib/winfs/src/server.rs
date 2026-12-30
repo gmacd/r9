@@ -236,7 +236,8 @@ pub struct Server<M: Memory> {
     attaches: u32,
     /// The fid that has each window's `fb` open for writing.
     writers: BTreeMap<u32, u32>,
-    /// The windows whose memory a program may have.
+    /// The windows whose memory a program may have, or that have the picture of one that is
+    /// done, as there was no memory for another.
     given: Vec<u32>,
     flips: Vec<Flip>,
     inputs: Inputs,
@@ -596,11 +597,10 @@ impl<M: Memory> Server<M> {
                 return Err(ERR_INUSE);
             }
             if self.given.contains(&id) || self.desk.window(id)?.pictures.path().is_empty() {
-                self.desk.renew(id)?;
+                self.desk.renew(id, self.writers.contains_key(&id))?;
                 self.given.retain(|&given| given != id);
             }
             self.writers.insert(id, fid);
-            self.desk.set_drawn(id, true)?;
         }
         if let Node::File(id, kind @ (Kind::Text | Kind::Snarf)) = node {
             self.copies.check_room()?;
@@ -631,6 +631,13 @@ impl<M: Memory> Server<M> {
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
     }
 
+    /// Have the window `id` get other memory when a program is to draw there.
+    fn give(&mut self, id: u32) {
+        if !self.given.contains(&id) {
+            self.given.push(id);
+        }
+    }
+
     /// Let go of `fid`, and of its window when it was the last that owned it.
     fn close(&mut self, fid: u32, out: &mut Vec<u8>) -> Result<(), &'static str> {
         let closed = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
@@ -638,7 +645,11 @@ impl<M: Memory> Server<M> {
             && self.writers.get(&id) == Some(&fid)
         {
             self.writers.remove(&id);
-            let _ = self.desk.set_double(id, false).and_then(|()| self.desk.set_drawn(id, false));
+            let _ = self.desk.set_double(id, false).and_then(|()| self.desk.show_text(id));
+            match self.desk.renew(id, false) {
+                Ok(()) => self.given.retain(|&given| given != id),
+                Err(_) => self.give(id),
+            }
         }
         match closed.node {
             _ if closed.mode.is_none() => {}
@@ -741,8 +752,8 @@ impl<M: Memory> Server<M> {
             return Ok(true);
         }
         let text = self.text(id, kind)?;
-        if kind == Kind::Fbmem && !text.is_empty() && !self.given.contains(&id) {
-            self.given.push(id);
+        if kind == Kind::Fbmem && !text.is_empty() {
+            self.give(id);
         }
         data.extend_from_slice(part(&text, offset, count));
         Ok(true)
@@ -1059,7 +1070,9 @@ impl<M: Memory> Server<M> {
     /// of another size, and who draws there has to open the files for that again.
     fn place(&mut self, id: u32, area: Rect, old_area: Option<Rect>) -> Result<(), &'static str> {
         if self.desk.place(id, area, old_area)? {
-            self.given.retain(|&given| given != id);
+            if self.writers.contains_key(&id) {
+                self.given.retain(|&given| given != id);
+            }
             self.inputs.resize(id);
             self.hand.forget_edges(id);
         }

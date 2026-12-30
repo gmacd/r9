@@ -21,16 +21,17 @@ pub const BLACK: u32 = 0xff00_0000;
 const SELECTED: u32 = 0xff30_5888;
 const RED: u32 = 0xffff_0000;
 const GREEN: u32 = 0xff00_ff00;
+const BLUE: u32 = 0xff00_00ff;
 const GREY: u32 = 0xff40_4040;
 
 /// How long a change may take to be on the screen, on a machine that is busy.
 const PATIENCE_MS: i64 = 20_000;
 
-/// A child that has a window of its own, in which a program has run and ended.
+/// A child that has a window of its own, with a picture in it.
 struct Holder {
     /// Takes a byte to have the child end, and its window with it.
     go: File,
-    /// Says that the program has ended.
+    /// Says that the program that draws has ended well, or runs.
     done: File,
 }
 
@@ -44,6 +45,9 @@ struct Listener {
 /// The number of processes of the window system.
 pub const PROCESSES: usize = 6;
 
+/// More frames than `fbflip` gets to while a check looks at them.
+const ENDLESS: &str = "100000000";
+
 /// Run every check, on a machine with the screen `screen`.
 ///
 /// The checks of name spaces have left something else on `/srv`.
@@ -53,8 +57,8 @@ pub fn check(screen: &Screen) {
     let segments = names("#g");
     start();
     let stripes = hold("-r 20 60 200 120 -l stripes", "/boot/bin/screentest", &[], false);
-    let bar = hold("-r 340 60 200 100 -l bar", "/boot/bin/fbflip", &["40"], false);
-    let copied = hold("-r 340 220 100 60 -l copied", "/boot/bin/fbflip", &["10"], true);
+    let bar = hold("-r 340 60 200 100 -l bar", "/boot/bin/fbflip", &[ENDLESS], false);
+    let copied = hold("-r 340 220 100 60 -l copied", "/boot/bin/fbflip", &[ENDLESS], true);
     for holder in [&stripes, &bar, &copied] {
         expect(holder.done.read(&mut [0; 8]) == Ok(2), "a program in a window failed");
     }
@@ -104,7 +108,7 @@ pub fn check(screen: &Screen) {
         (30, 70, BACKGROUND),
         (70, 70, RED),
         (59, 100, CURRENT_FRAME),
-        (122, 132, 0xff00_00ff),
+        (122, 132, BLUE),
         (321, 200, FRAME),
     ]);
     let dir = wctl.trim_end_matches("wctl");
@@ -752,8 +756,9 @@ pub fn stop(which: usize) {
     expect(mounted.is_err(), "a mount of a server that is gone");
 }
 
-/// Start a child with the window that `spec` describes, in which it runs `program`, and keep
-/// the picture of that, which else gives way to the text of the window.  With
+/// Start a child with the window that `spec` describes, in which `program` runs until the holder is
+/// told to go.  The picture of `screentest`, which ends by itself, gives way to the text of the
+/// window, so the child then draws a pixel of each of four colours where that had them.  With
 /// `is_far` the program cannot attach the window's memory, as on another machine.
 fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
     let (Ok((go, wait)), Ok((done, say))) = (File::pipe(), File::pipe()) else {
@@ -772,18 +777,57 @@ fn hold(spec: &str, program: &str, args: &[&str], is_far: bool) -> Holder {
             if let Err(err) = mounted {
                 libr9::fail("a window", err)
             }
-            let input: &[u8] = if program.ends_with("fbtext") { b"in a window\n" } else { b"" };
-            let ran = capture(program, args, input);
-            if !ran.status.is_empty() {
-                libr9::exits(&ran.status)
-            }
-            let picture = File::open("/dev/fb", libr9::OWRITE);
-            expect(picture.is_ok(), "no picture stays when its program has ended");
+            let running = if program.ends_with("screentest") {
+                let ran = capture(program, args, b"");
+                if !ran.status.is_empty() {
+                    libr9::exits(&ran.status)
+                }
+                Err(draw_stripes())
+            } else {
+                Ok(run_on(program, args, b"in a window\n"))
+            };
             let _ = say.write(b"ok");
             let _ = wait.read(&mut [0; 8]);
+            if let Ok((pid, _input)) = running {
+                write_file(&format!("/proc/{pid}/ctl"), b"kill");
+                expect(libr9::wait().is_ok(), "a program in a window is lost");
+            }
             libr9::exits("")
         }
         Err(err) => libr9::fail("a holder", err),
+    }
+}
+
+/// Draw where `screentest` has its white border and its red, green and blue bars, and return the file
+/// that keeps the picture.
+fn draw_stripes() -> File {
+    let picture = File::open("/dev/fb", libr9::OWRITE);
+    let picture = picture.unwrap_or_else(|err| libr9::fail("/dev/fb", err));
+    let screen = libr9::screen::screen().unwrap_or_else(|err| libr9::fail("/dev/fbctl", err));
+    for (x, y, pixel) in [(0, 0, WHITE), (10, 10, RED), (30, 10, GREEN), (62, 72, BLUE)] {
+        let drawn = picture.write_at(&pixel.to_le_bytes(), screen.offset(x, y));
+        expect(drawn.is_ok(), "a pixel in a window");
+    }
+    picture
+}
+
+/// Start `program` with `input` to read, and return its pid and the file that keeps its input
+/// open.
+fn run_on(program: &str, args: &[&str], input: &[u8]) -> (u64, File) {
+    let Ok((ours, theirs)) = File::pipe() else { libr9::exits("selftest: no pipe") };
+    match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
+        Ok(Forked::Parent(pid)) => {
+            drop(theirs);
+            expect(ours.write(input).is_ok(), "no input for a program");
+            (pid, ours)
+        }
+        Ok(Forked::Child) => {
+            let _ = theirs.dup_to(0);
+            drop((ours, theirs));
+            libr9::exec(program, args);
+            libr9::fail(program, libr9::last_error())
+        }
+        Err(err) => libr9::fail(program, err),
     }
 }
 

@@ -43,6 +43,8 @@ type Shared = Rc<RefCell<Vec<u8>>>;
 struct Segments {
     made: Rc<RefCell<Vec<Shared>>>,
     live: Rc<Cell<usize>>,
+    /// Nobody gets any more.
+    is_full: Rc<Cell<bool>>,
 }
 
 struct Segment {
@@ -55,6 +57,9 @@ impl Memory for Segments {
     type Pictures = Segment;
 
     fn make(&mut self, len: usize) -> Result<Segment, &'static str> {
+        if self.is_full.get() {
+            return Err("no memory");
+        }
         let bytes = Rc::new(RefCell::new(vec![0; len]));
         self.made.borrow_mut().push(bytes.clone());
         self.live.set(self.live.get() + 1);
@@ -335,7 +340,6 @@ impl Client {
 struct Model {
     root: u32,
     ctl: u32,
-    /// While it is closed the text is to be seen.
     fb: Option<u32>,
     fbctl: u32,
     cons: u32,
@@ -350,7 +354,7 @@ struct Model {
     mouse: u32,
     kbd: u32,
     is_popup: bool,
-    /// Its program has drawn a picture, without which a popup is not seen.
+    /// Its program has drawn a picture.  Until then the text is seen, and a popup is not.
     is_drawn: bool,
     /// What `mouse` and `kbd` are to give, one message after another.
     clicks: Vec<String>,
@@ -662,7 +666,7 @@ impl Model {
             return None;
         }
         if x >= left && x < right && y >= top && y < bottom {
-            if self.fb.is_none() {
+            if !self.is_drawn {
                 let mut pixel = [0];
                 self.terminal.pixels((x - left) as usize, (y - top) as usize, &mut pixel);
                 return Some(pixel[0]);
@@ -882,6 +886,10 @@ fn add_popup(client: &mut Client, world: &mut World, random: &mut Random) {
 
 /// Open `fb` of `model`, and `fbctl` again.
 fn open_fb(client: &mut Client, model: &mut Model) {
+    if model.fb.is_none() {
+        model.shown.fill(0);
+        model.hidden.fill(0);
+    }
     model.fb = Some(client.open(model.root, "fb", ORDWR).unwrap());
     client.clunk(model.fbctl);
     model.fbctl = client.open(model.root, "fbctl", ORDWR).unwrap();
@@ -1180,7 +1188,65 @@ fn only_one_program_draws_and_the_next_has_other_memory() {
     assert_eq!(client.segments.live.get(), 1);
     client.segments.made.borrow()[0].borrow_mut().fill(b'x');
     let shown = client.open(root, "fb", OREAD).unwrap();
-    assert_eq!(&client.read(shown).unwrap()[..5], "abcd\0");
+    assert_eq!(&client.read(shown).unwrap()[..5], "\0\0\0\0\0");
+}
+
+/// The screen as it is now.
+fn picture(client: &mut Client) -> Vec<u32> {
+    if client.frame() {
+        client.say_shown();
+    }
+    client.buffers[client.shown].0.to_vec()
+}
+
+/// The text stays until the next program draws, and nothing of the last one's picture is left.
+#[test]
+fn a_new_program_shows_nothing_of_the_last_one() {
+    let mut client = Client::new();
+    let root = client.attach("new -r 0 30 8 4").unwrap();
+    let text = picture(&mut client);
+    let fb = client.open(root, "fb", OWRITE).unwrap();
+    assert_eq!(picture(&mut client), text);
+    client.write(fb, "abcdabcd").unwrap();
+    let first = picture(&mut client);
+    assert_ne!(first, text);
+    client.clunk(fb);
+    assert_eq!(picture(&mut client), text);
+    let reader = client.open(root, "fb", OREAD).unwrap();
+    assert_eq!(client.read(reader).unwrap()[..4], *"\0\0\0\0");
+    let fb = client.open(root, "fb", ORDWR).unwrap();
+    assert_eq!(picture(&mut client), text);
+    client.write(fb, "abcd").unwrap();
+    let second = picture(&mut client);
+    assert!(second != text && second != first);
+    assert_eq!(client.read(fb).unwrap()[..9], *"abcd\0\0\0\0\0");
+    client.clunk(fb);
+    client.put(root, "wctl", "resize 0 30 48 24").unwrap();
+    let fb = client.open(root, "fb", ORDWR).unwrap();
+    assert_eq!(client.read(fb).unwrap()[..4], *"\0\0\0\0", "nor after another size");
+    client.write(fb, "abcd").unwrap();
+    client.put(root, "wctl", "resize 0 30 50 24").unwrap();
+    client.get(root, "fbmem").unwrap();
+    let again = client.open(root, "fb", ORDWR).unwrap();
+    client.clunk(fb);
+    assert_eq!(client.read(again).unwrap()[..5], *"abcd\0", "one's own stays");
+}
+
+/// Without memory for another picture the next program can't draw, until there is some.
+#[test]
+fn a_picture_waits_for_memory() {
+    let mut client = Client::new();
+    let root = client.attach("new -r 0 30 8 4").unwrap();
+    let text = picture(&mut client);
+    let fb = client.open(root, "fb", OWRITE).unwrap();
+    client.write(fb, "abcd").unwrap();
+    client.segments.is_full.set(true);
+    client.clunk(fb);
+    assert_eq!(client.open(root, "fb", ORDWR).unwrap_err(), "no memory");
+    assert_eq!(picture(&mut client), text);
+    client.segments.is_full.set(false);
+    let fb = client.open(root, "fb", ORDWR).unwrap();
+    assert_eq!(client.read(fb).unwrap()[..4], *"\0\0\0\0");
 }
 
 #[test]
@@ -1297,7 +1363,7 @@ fn a_flushed_read_of_a_frame_gets_none() {
 }
 
 #[test]
-fn the_next_program_has_the_picture_that_was_shown() {
+fn the_next_program_starts_with_one_black_picture() {
     let mut client = Client::new();
     let root = client.attach("new -r 0 30 8 4").unwrap();
     let fb = client.open(root, "fb", OWRITE).unwrap();
@@ -1311,7 +1377,7 @@ fn the_next_program_has_the_picture_that_was_shown() {
     assert_eq!(client.get(root, "fbmem").unwrap(), "1\n", "memory it can attach");
     assert!(client.get(root, "fbctl").unwrap().ends_with(" 0\n"));
     let shown = client.open(root, "fb", OREAD).unwrap();
-    assert_eq!(&client.read(shown).unwrap()[..5], "new!\0");
+    assert_eq!(&client.read(shown).unwrap()[..5], "\0\0\0\0\0");
 }
 
 #[test]
